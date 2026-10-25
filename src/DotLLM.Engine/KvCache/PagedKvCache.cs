@@ -12,7 +12,7 @@ namespace DotLLM.Engine.KvCache;
 /// Attention kernel compatibility is maintained via staging buffers that gather blocks into
 /// contiguous views for <see cref="GetKeysRef"/>/<see cref="GetValuesRef"/>.
 /// </summary>
-public sealed unsafe class PagedKvCache : IKvCache, IHostStagedKvCache
+public sealed unsafe class PagedKvCache : IPagedKvCache, IHostStagedKvCache
 {
     private readonly KvBlockPool _pool;
     private readonly KvBlockTable _blockTable;
@@ -21,8 +21,8 @@ public sealed unsafe class PagedKvCache : IKvCache, IHostStagedKvCache
     private readonly int _maxSeqLen;
 
     // Pre-allocated staging buffers for contiguous view (reused across GetKeysRef/GetValuesRef calls)
-    private readonly nint _keyStagingPtr;
-    private readonly nint _valueStagingPtr;
+    private nint _keyStagingPtr;
+    private nint _valueStagingPtr;
     private readonly long _stagingBytes;
 
     private bool _disposed;
@@ -33,11 +33,47 @@ public sealed unsafe class PagedKvCache : IKvCache, IHostStagedKvCache
     /// <inheritdoc/>
     public int MaxLength => _maxSeqLen;
 
+    /// <inheritdoc/>
+    public int BlockSize => _pool.BlockSize;
+
+    /// <inheritdoc/>
+    public int KvStride => _kvStride;
+
+    /// <inheritdoc/>
+    public ReadOnlySpan<int> BlockIds => _blockTable.BlockIds;
+
+    /// <summary>Bytes in optional legacy contiguous staging buffers.</summary>
+    public long StagingBytes => (_keyStagingPtr == 0 ? 0 : _stagingBytes) +
+                                (_valueStagingPtr == 0 ? 0 : _stagingBytes);
+
+    /// <inheritdoc/>
+    public TensorRef GetKeyBlocksRef(int layerIndex)
+    {
+        ValidateLayer(layerIndex);
+        return new TensorRef(checked(_pool.TotalBlocks * BlockSize), _kvStride,
+            DType.Float32, -1, (nint)_pool.GetKeyPtr(0, layerIndex));
+    }
+
+    /// <inheritdoc/>
+    public TensorRef GetValueBlocksRef(int layerIndex)
+    {
+        ValidateLayer(layerIndex);
+        return new TensorRef(checked(_pool.TotalBlocks * BlockSize), _kvStride,
+            DType.Float32, -1, (nint)_pool.GetValuePtr(0, layerIndex));
+    }
+
+    private void ValidateLayer(int layerIndex)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if ((uint)layerIndex >= (uint)_numLayers)
+            throw new ArgumentOutOfRangeException(nameof(layerIndex));
+    }
+
     /// <summary>
     /// Unmanaged bytes reserved for this cache's contiguous K/V staging buffers.
     /// Shared block-pool bytes are reported separately by <see cref="KvBlockPool.AllocatedBytes"/>.
     /// </summary>
-    public long AllocatedBytes => 2 * _stagingBytes;
+    public long AllocatedBytes => StagingBytes;
 
     /// <summary>The block table mapping logical positions to physical blocks.</summary>
     internal KvBlockTable BlockTable => _blockTable;
@@ -83,16 +119,20 @@ public sealed unsafe class PagedKvCache : IKvCache, IHostStagedKvCache
         _maxSeqLen = maxSeqLen;
         _blockTable = new KvBlockTable(pool);
 
-        // Pre-allocate staging buffers (one per K and V, sized for maxSeqLen)
-        _stagingBytes = (long)maxSeqLen * kvStride * sizeof(float);
-        _keyStagingPtr = (nint)NativeMemory.AlignedAlloc((nuint)_stagingBytes, 64);
-        _valueStagingPtr = (nint)NativeMemory.AlignedAlloc((nuint)_stagingBytes, 64);
+        // Legacy contiguous access allocates staging lazily. Direct paged attention never needs it.
+        _stagingBytes = checked((long)maxSeqLen * kvStride * sizeof(float));
     }
 
     /// <inheritdoc/>
     public void Update(TensorRef keys, TensorRef values, ReadOnlySpan<int> positions, int layerIndex)
     {
+        ValidateLayer(layerIndex);
         int seqLen = positions.Length;
+        if (keys.DType != DType.Float32 || values.DType != DType.Float32 ||
+            keys.DeviceId != -1 || values.DeviceId != -1 ||
+            keys.Dim0 != seqLen || values.Dim0 != seqLen ||
+            keys.Dim1 != _kvStride || values.Dim1 != _kvStride)
+            throw new ArgumentException("Expected CPU Float32 [tokens, kvStride] projections.");
         if (seqLen == 0) return;
 
         int maxPos = _blockTable.CurrentLength - 1;
@@ -160,7 +200,7 @@ public sealed unsafe class PagedKvCache : IKvCache, IHostStagedKvCache
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public TensorRef GetKeysRef(int layerIndex)
     {
-        GatherIntoStaging(_keyStagingPtr, layerIndex, isKey: true);
+        GatherIntoStaging(ref _keyStagingPtr, layerIndex, isKey: true);
         return new TensorRef(_blockTable.CurrentLength, _kvStride, DType.Float32, -1, _keyStagingPtr);
     }
 
@@ -168,14 +208,14 @@ public sealed unsafe class PagedKvCache : IKvCache, IHostStagedKvCache
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public TensorRef GetValuesRef(int layerIndex)
     {
-        GatherIntoStaging(_valueStagingPtr, layerIndex, isKey: false);
+        GatherIntoStaging(ref _valueStagingPtr, layerIndex, isKey: false);
         return new TensorRef(_blockTable.CurrentLength, _kvStride, DType.Float32, -1, _valueStagingPtr);
     }
 
     /// <inheritdoc/>
     public ITensor GetKeys(int layerIndex)
     {
-        GatherIntoStaging(_keyStagingPtr, layerIndex, isKey: true);
+        GatherIntoStaging(ref _keyStagingPtr, layerIndex, isKey: true);
         var shape = new TensorShape(_blockTable.CurrentLength, _kvStride);
         return new TensorView(shape, DType.Float32, -1, _keyStagingPtr);
     }
@@ -183,7 +223,7 @@ public sealed unsafe class PagedKvCache : IKvCache, IHostStagedKvCache
     /// <inheritdoc/>
     public ITensor GetValues(int layerIndex)
     {
-        GatherIntoStaging(_valueStagingPtr, layerIndex, isKey: false);
+        GatherIntoStaging(ref _valueStagingPtr, layerIndex, isKey: false);
         var shape = new TensorShape(_blockTable.CurrentLength, _kvStride);
         return new TensorView(shape, DType.Float32, -1, _valueStagingPtr);
     }
@@ -207,9 +247,9 @@ public sealed unsafe class PagedKvCache : IKvCache, IHostStagedKvCache
         if (count == 0) return;
         // Gather the paged blocks into the contiguous (host) staging buffers, then copy out. The
         // staging buffers are reused across layers, so each layer is consumed before the next gather.
-        GatherIntoStaging(_keyStagingPtr, layerIndex, isKey: true);
+        GatherIntoStaging(ref _keyStagingPtr, layerIndex, isKey: true);
         new ReadOnlySpan<float>((void*)_keyStagingPtr, count).CopyTo(keys);
-        GatherIntoStaging(_valueStagingPtr, layerIndex, isKey: false);
+        GatherIntoStaging(ref _valueStagingPtr, layerIndex, isKey: false);
         new ReadOnlySpan<float>((void*)_valueStagingPtr, count).CopyTo(values);
     }
 
@@ -264,8 +304,14 @@ public sealed unsafe class PagedKvCache : IKvCache, IHostStagedKvCache
     /// Gathers block data into a contiguous staging buffer for attention kernel consumption.
     /// Copies block-by-block in logical order.
     /// </summary>
-    private void GatherIntoStaging(nint stagingPtr, int layerIndex, bool isKey)
+    private void GatherIntoStaging(ref nint stagingPtr, int layerIndex, bool isKey)
     {
+        ValidateLayer(layerIndex);
+        if (stagingPtr == 0)
+        {
+            stagingPtr = (nint)NativeMemory.AlignedAlloc((nuint)_stagingBytes, 64);
+            if (stagingPtr == 0) throw new OutOfMemoryException();
+        }
         int currentLength = _blockTable.CurrentLength;
         if (currentLength == 0) return;
 
