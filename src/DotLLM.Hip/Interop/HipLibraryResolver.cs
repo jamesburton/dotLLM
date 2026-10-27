@@ -41,8 +41,14 @@ internal static class HipLibraryResolver
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
-                if (NativeLibrary.TryLoad("amdhip64.dll", out nint handle))
-                    return handle;
+                // Prefer the versioned runtimes. System32\amdhip64.dll is a legacy HIP 5.7 shim
+                // (hipRuntimeGetVersion 50732000) that rejects gfx1151 code objects with
+                // hipErrorInvalidKernelFile (218); amdhip64_7.dll / _6.dll load them fine (#1336).
+                foreach (var name in new[] { "amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll" })
+                {
+                    if (NativeLibrary.TryLoad(name, out nint handle))
+                        return handle;
+                }
             }
             else
             {
