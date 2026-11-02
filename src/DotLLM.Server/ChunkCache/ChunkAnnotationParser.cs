@@ -8,7 +8,7 @@ namespace DotLLM.Server.ChunkCache;
 
 /// <summary>
 /// Parses and validates the <c>chunk_cache</c> annotations of a chat request (spec §5.1–5.3, §5.8; contract
-/// <c>docs/contracts/chunk-cache-v1</c>, rulings 1–32 and the Task 10 review amendments). It reads only the request: no
+/// <c>docs/contracts/chunk-cache-v1</c>, rulings 1–35 and the Task 10 review amendments). It reads only the request: no
 /// store, no tokenizer, no reuse. Every accepted span is checked against the text the server received (UTF-8 byte range
 /// on character boundaries, hash recomputed over the decoded text) and mapped to the engine message it lands in.
 /// </summary>
@@ -22,8 +22,10 @@ namespace DotLLM.Server.ChunkCache;
 /// <c>tool_result</c> split are the converter's, not a copy.
 /// </para>
 /// <para>
-/// <b>Defects.</b> One defect per annotation, the first in the check order (amended ruling 24): structure, version, id
-/// (and chunker), range/boundary, overlap, then hash. Non-strict: a warning per code with a count, and the span is plain
+/// <b>Defects.</b> One defect per annotation, the first in the check order (ruling 33): structure, version, id,
+/// wire eligibility of the named chunker, range/boundary, overlap, then hash (an ineligible span reserves no range).
+/// Request options with a wrong type or an unknown value (<c>report</c>, <c>on_miss</c>, an out-of-range
+/// <c>query.message</c>) are malformed and fall back to the default (ruling 34). Non-strict: a warning per code with a count, and the span is plain
 /// text. Strict: <see cref="ParsedChunkRequest.Error"/> is the first defect in document order (ruling 4 as amended:
 /// request-level first, then inline annotations in (message, part) order, then manifest entries in array order).
 /// </para>
@@ -292,13 +294,13 @@ internal static class ChunkAnnotationParser
                     acc.Request(ChunkCacheCodes.NamespaceIgnored, "chunk_cache.namespace is assigned by the server; the body value was ignored");
             }
 
-            // Unknown report / on_miss values fall back to the default silently; a wrong type is malformed.
+            // Ruling 34: a wrong type or an unknown value is malformed; the default applies.
             if (Present(cc, "report", out var rep))
             {
-                if (!TryString(rep, out string? r))
-                    acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.report must be a string");
-                else if (r is "none" or "summary" or "per_chunk")
+                if (TryString(rep, out string? r) && r is "none" or "summary" or "per_chunk")
                     report = r;
+                else
+                    acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.report must be \"none\", \"summary\" or \"per_chunk\"");
             }
 
             if (Present(cc, "min_chunk_tokens", out var mct))
@@ -311,14 +313,14 @@ internal static class ChunkAnnotationParser
 
             if (Present(cc, "on_miss", out var om))
             {
-                if (!TryString(om, out string? o))
-                    acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.on_miss must be a string");
-                else if (o is "prefill" or "encode")
+                if (TryString(om, out string? o) && o is "prefill" or "encode")
                     onMiss = o;
+                else
+                    acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.on_miss must be \"prefill\" or \"encode\"");
             }
 
             if (Present(cc, "query", out var q) && !TryQuery(q, messages, out query))
-                acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.query must be {text: string} or {message: integer}");
+                acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.query must be {text: string} or {message: index of a request message}");
 
             if (Present(cc, "chunks", out var chunks))
             {
@@ -569,10 +571,10 @@ internal static class ChunkAnnotationParser
             return TryString(t, out query);
         if (Present(q, "message", out var m))
         {
-            if (m.ValueKind != JsonValueKind.Number || !m.TryGetInt32(out int mi))
+            // Ruling 34: an index outside the request's messages is malformed (the caller sees the default query applied).
+            if (m.ValueKind != JsonValueKind.Number || !m.TryGetInt32(out int mi) || mi < 0 || mi >= messages.Count)
                 return false;
-            if (mi >= 0 && mi < messages.Count) // out of range: the default query applies
-                query = string.Join('\n', messages[mi].Parts.Where(p => p.IsText).Select(p => p.Text));
+            query = string.Join('\n', messages[mi].Parts.Where(p => p.IsText).Select(p => p.Text));
             return true;
         }
         return true;

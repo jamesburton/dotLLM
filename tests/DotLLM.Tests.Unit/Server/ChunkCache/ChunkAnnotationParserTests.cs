@@ -354,8 +354,11 @@ public sealed class ChunkAnnotationParserTests
             OpenAi($$$$"""{"messages":{{{{messages}}}},"chunk_cache":{"query":{"text":"explicit"}}}"""), On, Ns)!.QueryText);
         Assert.Equal("first task", ChunkAnnotationParser.Parse(
             OpenAi($$$$"""{"messages":{{{{messages}}}},"chunk_cache":{"query":{"message":1}}}"""), On, Ns)!.QueryText);
-        Assert.Equal("the task", ChunkAnnotationParser.Parse(
-            OpenAi($$$$"""{"messages":{{{{messages}}}},"chunk_cache":{"query":{"message":99}}}"""), On, Ns)!.QueryText);
+        // Ruling 34: an out-of-range query.message is malformed (warning); the default query still applies.
+        var outOfRange = ChunkAnnotationParser.Parse(
+            OpenAi($$$$"""{"messages":{{{{messages}}}},"chunk_cache":{"query":{"message":99}}}"""), On, Ns)!;
+        Assert.Equal("the task", outOfRange.QueryText);
+        Assert.Equal([$"{ChunkCacheCodes.AnnotationMalformed}x1"], Codes(outOfRange));
 
         // Anthropic: tool results arrive in a user turn, but the converter makes them `tool` messages; the query is
         // the last real user text.
@@ -1023,6 +1026,78 @@ public sealed class ChunkAnnotationParserTests
             """), On, Ns)!;
         Assert.Equal(["a"], p.Spans.Select(s => s.Id));
         Assert.Equal(["1:overlap"], p.Defects.Select(d => $"{d.Index}:{d.Kind}"));
+    }
+
+    /// <summary>
+    /// Ruling 34: an unknown <c>report</c> or <c>on_miss</c> string, and a <c>query.message</c> outside the request's
+    /// messages, are malformed annotations: a warning and the default otherwise, a 400 when strict. Spans are kept.
+    /// </summary>
+    [Theory]
+    [InlineData("\"report\":\"verbose\"")]
+    [InlineData("\"report\":\"\"")]
+    [InlineData("\"report\":\"SUMMARY\"")]
+    [InlineData("\"on_miss\":\"skip\"")]
+    [InlineData("\"on_miss\":\"Encode\"")]
+    [InlineData("\"query\":{\"message\":99}")]
+    [InlineData("\"query\":{\"message\":1}")]
+    [InlineData("\"query\":{\"message\":-1}")]
+    [InlineData("\"query\":{\"message\":2147483648}")]
+    public void UnknownOptionValue_IsMalformed_DefaultApplies_StrictIs400(string option)
+    {
+        string Body(bool strict) => $$$"""
+            {"messages":[{"role":"user","content":"hello"}],"chunk_cache":{{{{option}}},"strict":{{{(strict ? "true" : "false")}}},
+             "chunks":[{"id":"a","hash":"{{{Sha("hello")}}}","at":{"message":0,"part":0}}]}}
+            """;
+
+        var lax = ChunkAnnotationParser.Parse(OpenAi(Body(false)), On, Ns)!;
+        Assert.Equal([$"{ChunkCacheCodes.AnnotationMalformed}x1"], Codes(lax));
+        Assert.Equal("summary", lax.Report);
+        Assert.Equal("prefill", lax.OnMiss);
+        Assert.Equal("hello", lax.QueryText);
+        Assert.Equal(["a"], lax.Spans.Select(s => s.Id));
+        Assert.Null(lax.Error);
+
+        var strict = ChunkAnnotationParser.Parse(OpenAi(Body(true)), On, Ns)!;
+        Assert.Equal((400, "invalid_request_error", ChunkCacheCodes.AnnotationMalformed),
+            (strict.Error!.Status, strict.Error.Type, strict.Error.Code));
+    }
+
+    /// <summary>The known values of the same options stay accepted with no warning (ruling 34 does not over-reach).</summary>
+    [Theory]
+    [InlineData("\"report\":\"none\"", "none", "prefill")]
+    [InlineData("\"report\":\"per_chunk\"", "per_chunk", "prefill")]
+    [InlineData("\"report\":\"summary\"", "summary", "prefill")]
+    [InlineData("\"on_miss\":\"encode\"", "summary", "encode")]
+    [InlineData("\"on_miss\":\"prefill\"", "summary", "prefill")]
+    [InlineData("\"query\":{\"message\":0}", "summary", "prefill")]
+    [InlineData("\"query\":{}", "summary", "prefill")]
+    public void KnownOptionValues_NoWarning(string option, string report, string onMiss)
+    {
+        var p = ChunkAnnotationParser.Parse(OpenAi($$$"""
+            {"messages":[{"role":"user","content":"hello"}],"chunk_cache":{{{{option}}},"strict":true}}
+            """), On, Ns)!;
+        Assert.Empty(p.Warnings);
+        Assert.Null(p.Error);
+        Assert.Equal((report, onMiss, "hello"), (p.Report, p.OnMiss, p.QueryText));
+    }
+
+    /// <summary>
+    /// Ruling 33: the check order is structure, version, id, <b>eligibility</b>, range/boundary, overlap, hash. An
+    /// ineligible span is reported as such even when its range is also bad, a bad id wins over eligibility, and an
+    /// ineligible span never reserves its range (a later eligible span over the same bytes is accepted).
+    /// </summary>
+    [Fact]
+    public void CheckOrder_EligibilityAfterId_BeforeRange_ReservesNoRange()
+    {
+        var p = ChunkAnnotationParser.Parse(OpenAi($$$"""
+            {"messages":[{"role":"user","content":"abcdefgh"}],"chunk_cache":{"chunks":[
+              {"id":"bad-range","hash":"{{{Sha("abcd")}}}","chunker":"fixed-512","at":{"message":0,"part":0,"start":0,"end":99}},
+              {"id":"","hash":"{{{Sha("abcd")}}}","chunker":"fixed-512","at":{"message":0,"part":0,"start":0,"end":4}},
+              {"id":"ineligible","hash":"{{{Sha("abcd")}}}","chunker":"fixed-512","at":{"message":0,"part":0,"start":0,"end":4}},
+              {"id":"eligible","hash":"{{{Sha("abcd")}}}","chunker":"symbol-512","at":{"message":0,"part":0,"start":0,"end":4}}]}}
+            """), On, Ns)!;
+        Assert.Equal(["0:not_wire_eligible", "1:id_invalid", "2:not_wire_eligible"], p.Defects.Select(d => $"{d.Index}:{d.Kind}"));
+        Assert.Equal(["eligible"], p.Spans.Select(s => s.Id));
     }
 
     /// <summary>Amended ruling 4: manifest entries count in array order, not in (message, part) order.</summary>

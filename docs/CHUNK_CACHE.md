@@ -43,31 +43,34 @@ exactly: text blocks joined with one `'\n'` (written only once text has accumula
 becoming its own `tool` message, the text after it starting a new message at offset 0, a `tool_result` content array
 joined with `'\n'`. The parser then checks that the engine message holds the span text at that position.
 
-### Validation, in order (one defect per annotation; contract rulings 23–32 and the Task 10 review amendments)
+### Validation, in order (one defect per annotation; contract rulings 23–35 and the Task 10 review amendments)
 
 1. Request level. Structural defects (ruling 23) are `chunk_annotation_malformed`: `chunk_cache` not an object or `chunks`
    not an array (nothing accepted); a wrong JSON type for `v`, `strict`, `policy`, `namespace`, `report`, `on_miss`,
-   `min_chunk_tokens` (or a negative value) or `query`; a string System.Text.Json cannot decode. `v` other than 1 →
+   `min_chunk_tokens` (or a negative value) or `query`; a string System.Text.Json cannot decode; an unknown `report` or
+   `on_miss` value, or a `query.message` that is not the index of a request message (ruling 34; the default applies).
+   `v` other than 1 →
    `chunk_version_unsupported` (nothing accepted); an unknown `policy` name → `chunk_policy_unavailable` (`exact`
-   applies, spans kept); a `namespace` other than the caller's → `chunk_namespace_ignored` (spans kept); unknown
-   `report` / `on_miss` values fall back to the default silently. Inline and manifest placements together →
+   applies, spans kept); a `namespace` other than the caller's → `chunk_namespace_ignored` (spans kept). Inline and
+   manifest placements together →
    `chunk_manifest_conflict`, served unannotated (an options-only `chunk_cache` next to inline annotations is not a
    conflict). More than `--chunk-cache-max-chunks` annotations → `chunk_too_many`: the first *n* in document order are
    read, the rest are counted from the array length and never read.
-2. Per annotation, in this order (amended ruling 24):
+2. Per annotation, in this order (ruling 33):
    1. **structure** → `chunk_annotation_malformed`: not an object; inline without `v`; `v` not a number; `id` or `hash`
       missing or not a string; `chunker` / `positioning` / `stability` not strings; `no_store` not a boolean; `at` not
       `{message, part[, start, end]}` with integers; any string that cannot be decoded (a lone-surrogate escape);
    2. **version** → `chunk_version_unsupported`: `v` ≠ 1, or `positioning` other than `isolated`;
-   3. **id** → `chunk_span_invalid`: not 1–256 characters (Unicode scalar values); then the **chunker**: a name outside
-      the wire-eligible list (`symbol-512` today) → `chunk_not_wire_eligible` (ruling 26: a warning, 400 when strict);
-   4. **range / boundary** → `chunk_span_invalid`: message or part out of range, a non-text part, an empty or
+   3. **id** → `chunk_span_invalid`: not 1–256 characters (Unicode scalar values);
+   4. **eligibility** → `chunk_not_wire_eligible`: a `chunker` outside the wire-eligible list (`symbol-512` today); the
+      span is dropped (rulings 26, 35: a warning, 400 when strict) and reserves no range;
+   5. **range / boundary** → `chunk_span_invalid`: message or part out of range, a non-text part, an empty or
       out-of-range byte range, an offset inside a multi-byte character;
-   5. **overlap** → `chunk_span_invalid`: overlaps an earlier span of the same part (the later one is dropped; a span
+   6. **overlap** → `chunk_span_invalid`: overlaps an earlier span of the same part (the later one is dropped; a span
       that then fails its hash still holds its range);
-   6. **hash**, last → `chunk_hash_mismatch`: not `"sha256:"` + lowercase hex of the span's UTF-8 bytes (decoded JSON
+   7. **hash**, last → `chunk_hash_mismatch`: not `"sha256:"` + lowercase hex of the span's UTF-8 bytes (decoded JSON
       text, no normalisation: CRLF stays CRLF);
-   7. a span the engine message does not hold at the mapped position → `chunk_span_invalid` (defect kind
+   8. a span the engine message does not hold at the mapped position → `chunk_span_invalid` (defect kind
       `not_carried`; a converter/mapping bug guard).
 3. Non-strict: one warning per code with the number of annotations (or requests) it covers; a dropped span is plain
    text. `strict: true`: `Error` is the first defect in document order (amended ruling 4: request-level first, then
