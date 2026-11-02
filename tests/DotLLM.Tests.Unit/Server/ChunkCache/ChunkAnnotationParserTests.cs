@@ -1084,6 +1084,16 @@ public sealed class ChunkAnnotationParserTests
         Assert.Null(ChunkAnnotationParser.Parse(request, On, Ns));
     }
 
+    /// <summary>Nit N1: client JSON echoed into an error message is clipped.</summary>
+    [Fact]
+    public void ErrorMessage_ClipsEchoedClientJson()
+    {
+        string longPolicy = new string('p', 10_000);
+        var p = ChunkAnnotationParser.Parse(OpenAi($$$"""{"messages":[{"role":"user","content":"x"}],"chunk_cache":{"strict":true,"policy":"{{{longPolicy}}}"}}"""), On, Ns)!;
+        Assert.Equal(ChunkCacheCodes.PolicyUnavailable, p.Error!.Code);
+        Assert.True(p.Error.Message.Length < 200, $"message is {p.Error.Message.Length} chars");
+    }
+
     /// <summary>Nit N2: the records' ToString never prints span text, hashes, the query or the namespace (spec §10).</summary>
     [Fact]
     public void ToString_RedactsTextHashQueryAndNamespace()
