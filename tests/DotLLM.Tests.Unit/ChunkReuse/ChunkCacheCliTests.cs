@@ -421,6 +421,54 @@ public sealed class ChunkCacheCliTests : IClassFixture<ChunkCacheCliTests.Fixtur
     }
 
     [Fact]
+    public void Evict_KeepsServerLedgerKeys_AndAnUnreadableLedgerBlocksIt_StatusReportsTheLedger()
+    {
+        string tree = NewTree();
+        string store = NewDir("store");
+        (HashSet<string> orphans, _) = MakeOrphan(tree, store);
+        var fs = new FileChunkStore(store);
+        int entries = fs.GetStats().Entries;
+        // The server wrote (and the ledger records) one of the unreferenced entries, in a tenant namespace.
+        string serverKey = orphans.Order(StringComparer.Ordinal).First();
+        ServerLedger ledger = ServerLedger.Load(store);
+        ledger.Record(new ChunkKey(serverKey), "k-0123456789abcdef", "src/Calc.cs", 1, DateTimeOffset.UtcNow);
+        ledger.Save();
+
+        JsonElement st = Json(Cli(["status", "--model", _fx.ModelA, "--store", store, "--chunk-tokens", "64", "--no-scan", "--json"]));
+        Assert.Equal("ok", st.GetProperty("ledger").GetProperty("state").GetString());
+        Assert.Equal(1, st.GetProperty("ledger").GetProperty("rows").GetInt32());
+        Assert.DoesNotContain("k-0123456789abcdef", st.ToString(), StringComparison.Ordinal); // no namespace values in output
+
+        JsonElement dry = Json(Cli(["evict", "--store", store, "--json"]));
+        string[] expected = orphans.Where(o => o != serverKey).Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal(expected, dry.GetProperty("keys").EnumerateArray().Select(k => k.GetString()!));
+        Assert.Equal(entries - expected.Length, dry.GetProperty("kept_referenced").GetInt32());
+        Assert.Contains("server ledger", Cli(["evict", "--store", store]).Out, StringComparison.Ordinal);
+
+        // An unreadable ledger: status still answers (read-only) and says so; evict refuses, exit 1, nothing deleted.
+        string ledgerFile = ServerLedger.DefaultPath(store);
+        File.WriteAllText(ledgerFile, """{"formatVersion": 99, "rows": []}""");
+        var stText = Cli(["status", "--model", _fx.ModelA, "--store", store, "--chunk-tokens", "64", "--no-scan"]);
+        Assert.Equal(0, stText.Code);
+        Assert.Contains("ledger UNREADABLE", stText.Out, StringComparison.Ordinal);
+        JsonElement bad = Json(Cli(["status", "--model", _fx.ModelA, "--store", store, "--chunk-tokens", "64", "--no-scan", "--json"]));
+        Assert.Equal("unreadable", bad.GetProperty("ledger").GetProperty("state").GetString());
+        Assert.Contains("format version 99", bad.GetProperty("ledger").GetProperty("error").GetString(), StringComparison.Ordinal);
+        var refused = Cli(["evict", "--store", store, "--apply"]);
+        Assert.Equal(1, refused.Code);
+        Assert.Contains(ledgerFile, refused.Err, StringComparison.Ordinal);
+        Assert.Equal(1, Cli(["evict", "--store", store]).Code); // the dry run refuses too: it cannot list what it would delete
+        Assert.Equal(entries, fs.GetStats().Entries);
+        Assert.All(orphans, o => Assert.True(fs.Contains(new ChunkKey(o))));
+
+        // No ledger at all: the state is "absent" and the server's entry is an orphan like any other.
+        File.Delete(ledgerFile);
+        JsonElement none = Json(Cli(["status", "--model", _fx.ModelA, "--store", store, "--chunk-tokens", "64", "--no-scan", "--json"]));
+        Assert.Equal("absent", none.GetProperty("ledger").GetProperty("state").GetString());
+        Assert.Equal(orphans.Count, Json(Cli(["evict", "--store", store, "--json"])).GetProperty("evicted").GetInt32());
+    }
+
+    [Fact]
     public void Evict_AllForModel_RemovesOnlyThatModelsEntriesAndIndexes()
     {
         string tree = NewTree();

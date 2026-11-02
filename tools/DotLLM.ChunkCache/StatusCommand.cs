@@ -6,6 +6,13 @@ namespace DotLLM.ChunkCache;
 /// <summary>A missing chunk (<c>chunkcache_status.missing[]</c>).</summary>
 internal sealed record MissingJson(string Path, int StartLine, int EndLine, int Tokens);
 
+/// <summary>
+/// The store's server ledger (<see cref="ServerLedger"/>) as <c>status</c> sees it. <c>State</c>: <c>absent</c> (no ledger
+/// file), <c>ok</c>, or <c>unreadable</c> (orphan eviction refuses until it is repaired; <c>Error</c> says why). Namespace
+/// values are never reported.
+/// </summary>
+internal sealed record LedgerJson(string State, int? Rows, int? RowsWithoutEntry, string? Error);
+
 /// <summary>Result of <c>status</c>: the <c>chunkcache_status</c> output schema plus extras.</summary>
 internal sealed record StatusResult
 {
@@ -28,6 +35,7 @@ internal sealed record StatusResult
     public string? IndexLoadNote { get; init; }
     public string? Root { get; init; }
     public string? Chunker { get; init; }
+    public LedgerJson? Ledger { get; init; }
 }
 
 /// <summary>
@@ -87,6 +95,7 @@ internal static class StatusCommand
                 ctx.Info($"warning: the index paths are relative to {record.Root}; the scanned tree's root is {tree.Root}");
         }
         StatusReport report = index.Status(layout.Existing, tree?.Files);
+        LedgerJson ledger = ReadLedger(storeRoot);
         StoreStats stats = layout.Stats;
         var missing = report.Files.SelectMany(f => f.Missing).Select(r => new MissingJson(r.FilePath, r.StartLine, r.EndLine, r.TokenCount ?? 0)).ToList();
         string[] Of(FileState s) => report.Files.Where(f => f.State == s).Select(f => f.Path).ToArray();
@@ -96,7 +105,7 @@ internal static class StatusCommand
             StaleFiles = Of(FileState.Stale), NewFiles = Of(FileState.New), DeletedFiles = Of(FileState.Deleted),
             Missing = args.Flag("list-missing") || !ctx.Json ? missing : null, StoreBytes = stats.EntryBytes, Entries = stats.Entries,
             TempFiles = stats.TempFiles, TempBytes = stats.TempBytes, Scanned = tree is not null, IndexPath = indexPath, IndexLoadNote = index.LoadNote,
-            Root = record?.Root, Chunker = chunker.Name,
+            Root = record?.Root, Chunker = chunker.Name, Ledger = ledger,
         };
 
         if (ctx.Json) ctx.WriteJson(result);
@@ -112,6 +121,12 @@ internal static class StatusCommand
             if (missing.Count > show) o.WriteLine($"  ... {missing.Count - show} more missing chunks (--show N)");
             o.WriteLine($"store {storeRoot}: {result.Entries} entries, {Common.Bytes(result.StoreBytes)}"
                 + (result.TempFiles > 0 ? $"; {result.TempFiles} leftover temp files ({Common.Bytes(result.TempBytes)})" : ""));
+            o.WriteLine(ledger.State switch
+            {
+                "ok" => $"server ledger: {ledger.Rows} entries" + (ledger.RowsWithoutEntry > 0 ? $" ({ledger.RowsWithoutEntry} rows without an entry file, dropped on the next server save)" : ""),
+                "absent" => "server ledger: none",
+                _ => $"server ledger UNREADABLE: {ledger.Error} (evict refuses until it is repaired)",
+            });
         }
         if (args.Flag("strict") && !report.IsUpToDate)
         {
@@ -119,5 +134,20 @@ internal static class StatusCommand
             return ExitCodes.StrictFailure;
         }
         return ExitCodes.Ok;
+    }
+
+    /// <summary>Reads the ledger for reporting only: an unreadable ledger is a state here, not an error (status is read-only).</summary>
+    private static LedgerJson ReadLedger(string storeRoot)
+    {
+        if (!File.Exists(ServerLedger.DefaultPath(storeRoot))) return new LedgerJson("absent", null, null, null);
+        try
+        {
+            ServerLedger ledger = ServerLedger.Load(storeRoot);
+            return new LedgerJson("ok", ledger.Rows.Count, ledger.DroppedOnLoad, null);
+        }
+        catch (LedgerUnreadableException ex)
+        {
+            return new LedgerJson("unreadable", null, null, ex.Message);
+        }
     }
 }

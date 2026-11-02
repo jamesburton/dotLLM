@@ -138,8 +138,11 @@ public sealed class FileChunkStore : IChunkStore
     public string PathOf(ChunkKey key)
     {
         if (!ChunkKey.IsWellFormed(key.Hex)) throw new ArgumentException($"Malformed chunk key '{key.Hex}'.", nameof(key));
-        return Path.Combine(_root, key.Hex[..2], key.Hex + Extension);
+        return EntryPath(_root, key.Hex);
     }
+
+    /// <summary>Entry file of a well-formed key under a full store root (the layout <see cref="PathOf"/> uses).</summary>
+    internal static string EntryPath(string fullRoot, string keyHex) => Path.Combine(fullRoot, keyHex[..2], keyHex + Extension);
 
     /// <inheritdoc/>
     public bool Contains(ChunkKey key)

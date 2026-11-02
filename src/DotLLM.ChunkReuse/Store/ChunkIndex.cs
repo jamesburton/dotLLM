@@ -144,7 +144,8 @@ public sealed record StatusReport(IReadOnlyList<FileStatus> Files, int TotalChun
 /// do not merge: the last rename wins and the other's update is lost. A tool that updates an index from several processes
 /// must serialise them. Eviction is store-wide: every process that updates, saves or evicts in a store must hold the
 /// store-wide lock (<see cref="AcquireStoreLock"/>) from its update through encode/put and save to eviction, since all of a
-/// store's indexes share its entries.
+/// store's indexes share its entries. The server's entries are referenced by the server ledger (<see cref="ServerLedger"/>)
+/// instead of an index; the server holds the same lock from a put through the ledger save.
 /// </para>
 /// <para>
 /// <b>Known behaviour.</b> A case-only rename on Windows keeps the old spelling (the first one seen). An index saved on a
@@ -263,8 +264,8 @@ public sealed class ChunkIndex
     }
 
     /// <summary>
-    /// Mark-and-sweep: the keys in <paramref name="store"/> that no index file under <paramref name="storeRoot"/> references
-    /// (<see cref="ReferencedKeysUnder"/>). Unlike <see cref="EvictableOrphans"/>, this also finds orphans left by earlier
+    /// Mark-and-sweep: the keys in <paramref name="store"/> that neither an index file under <paramref name="storeRoot"/> nor
+    /// the server ledger (<see cref="ServerLedger"/>) references (<see cref="ReferencedKeysUnder"/>). Unlike <see cref="EvictableOrphans"/>, this also finds orphans left by earlier
     /// updates that were saved but not evicted. Call it only after every index has been saved, and evict its result while
     /// holding <see cref="AcquireStoreLock"/>, held across every index's update, encode/put and save, so that no other process
     /// can reference a key between this check and the delete.
@@ -273,6 +274,7 @@ public sealed class ChunkIndex
     /// <param name="storeRoot">The store directory (where the index files are).</param>
     /// <returns>Keys to evict, in ordinal order.</returns>
     /// <exception cref="InvalidDataException">An index file under the store cannot be read.</exception>
+    /// <exception cref="LedgerUnreadableException">The server ledger exists but cannot be read (fail closed: nothing is an orphan).</exception>
     public static IReadOnlyList<ChunkKey> StoreWideOrphans(IChunkStore store, string storeRoot)
     {
         ArgumentNullException.ThrowIfNull(store);
@@ -285,8 +287,8 @@ public sealed class ChunkIndex
 
     /// <summary>
     /// Takes the store-wide writer lock: an exclusively opened <see cref="StoreLockFileName"/> in the store root, released
-    /// on dispose (or when the process dies). Every process that updates or saves an index of the store, puts entries, or
-    /// evicts must hold it, from <see cref="Update"/> through encode/put and <see cref="Save"/> to eviction; readers
+    /// on dispose (or when the process dies). Every process that updates or saves an index of the store, puts entries, saves
+    /// the server ledger, or evicts must hold it, from <see cref="Update"/> through encode/put and <see cref="Save"/> to eviction; readers
     /// (status, assembly) need not.
     /// </summary>
     /// <param name="storeRoot">The store directory.</param>
@@ -480,12 +482,15 @@ public sealed class ChunkIndex
 
     /// <summary>
     /// Union of the keys referenced by every index file (<c>index-*.json</c>) directly under <paramref name="storeRoot"/>,
-    /// whatever its producer or chunker. Use it before evicting from a store that several indexes share.
+    /// whatever its producer or chunker, and by the server ledger (<see cref="ServerLedger"/>, every namespace). Use it
+    /// before evicting from a store that several indexes or the server share.
     /// </summary>
     /// <param name="storeRoot">The store directory.</param>
-    /// <param name="exceptPath">An index file to skip (typically the caller's own, about to be rewritten), or null.</param>
+    /// <param name="exceptPath">An index file to skip (typically the caller's own, about to be rewritten), or null. The
+    /// ledger is never skipped.</param>
     /// <returns>The keys.</returns>
     /// <exception cref="InvalidDataException">An index file cannot be read or parsed (conservative: no guess).</exception>
+    /// <exception cref="LedgerUnreadableException">The server ledger exists but cannot be read (conservative: no guess).</exception>
     public static IReadOnlySet<ChunkKey> ReferencedKeysUnder(string storeRoot, string? exceptPath = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(storeRoot);
@@ -523,6 +528,7 @@ public sealed class ChunkIndex
                 }
             }
         }
+        keys.UnionWith(ServerLedger.ReadKeys(root));
         return keys;
     }
 
@@ -644,7 +650,7 @@ public sealed class ChunkIndex
         }
     }
 
-    private static void SweepStaleTemps(string dir, string indexFileName)
+    internal static void SweepStaleTemps(string dir, string indexFileName)
     {
         DateTime cutoff = DateTime.UtcNow - TimeSpan.FromHours(1);
         foreach (string tmp in Directory.EnumerateFiles(dir, indexFileName + ".*.tmp", SearchOption.TopDirectoryOnly))
@@ -752,7 +758,7 @@ public sealed class ChunkIndex
 
     // Windows refuses to rename over a file that is open, even when the reader shares delete; readers hold the index only for
     // the length of one Load, so retry briefly on sharing/access errors only, then fail (the caller removes the temp file).
-    private static void MoveWithRetry(string temp, string full)
+    internal static void MoveWithRetry(string temp, string full)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         while (true)
@@ -766,7 +772,7 @@ public sealed class ChunkIndex
                 || (ex is IOException && ex.HResult is ErrorAccessDenied or ErrorSharingViolation or ErrorLockViolation))
             {
                 if (sw.Elapsed >= SaveRetryBudget)
-                    throw new IOException($"Index file '{full}' could not be replaced within {SaveRetryBudget.TotalSeconds:0.#} s "
+                    throw new IOException($"File '{full}' could not be replaced within {SaveRetryBudget.TotalSeconds:0.#} s "
                         + $"(sharing violation or access denied; e.g. a reader holds it open, or the file is read-only): {ex.Message}", ex);
                 Thread.Sleep(20);
             }

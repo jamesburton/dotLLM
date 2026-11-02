@@ -21,8 +21,8 @@ internal sealed record EvictResult
 }
 
 /// <summary>
-/// <c>chunkcache evict</c>: by default a dry run that lists the store-wide orphans (entries no <c>index-*.json</c> of the
-/// store references: <see cref="ChunkIndex.StoreWideOrphans"/>, a mark-and-sweep); <c>--apply</c> deletes them while holding
+/// <c>chunkcache evict</c>: by default a dry run that lists the store-wide orphans (entries that no <c>index-*.json</c> of the
+/// store and not the server ledger reference: <see cref="ChunkIndex.StoreWideOrphans"/>, a mark-and-sweep); <c>--apply</c> deletes them while holding
 /// the exclusive store lock, so no build can reference a key between the check and the delete. <c>--all-for-model</c>
 /// removes every entry written for one model (by the fingerprint in each entry's header) and that model's index files.
 /// </summary>
@@ -41,7 +41,8 @@ internal static class EvictCommand
         chunkcache evict --store DIR [--apply] [--all-for-model --model M.gguf] [options]
 
           Default: a dry run listing the store-wide orphans: entries that no index of the store (any chunker, any model)
-          references. An unreadable index-*.json blocks eviction (exit 1): nothing is guessed.
+          and not the server ledger (ledger-server.json, entries a server wrote) reference. An unreadable index-*.json or
+          ledger blocks eviction (exit 1): nothing is guessed.
           --apply            delete them, holding the exclusive store lock (builds wait; --lock-timeout S, default 30)
           --all-for-model    every entry written for --model (by the fingerprint in its header) and that model's index files
           --strict-model-id  identify --model by a full hash (must match how it was built)
@@ -70,7 +71,7 @@ internal static class EvictCommand
         var dropIndexes = new List<string>();
         if (model is null)
         {
-            victims = ChunkIndex.StoreWideOrphans(store, storeRoot); // throws InvalidDataException on an unreadable index
+            victims = ChunkIndex.StoreWideOrphans(store, storeRoot); // throws on an unreadable index or server ledger
         }
         else
         {
@@ -132,7 +133,7 @@ internal static class EvictCommand
         TextWriter o = ctx.Out;
         string verb = apply ? "evicted" : "would evict";
         o.WriteLine($"{(apply ? "" : "dry run: ")}{verb} {result.Evicted} {(model is null ? "orphaned" : "model")} entries ({Common.Bytes(freed)}); "
-            + $"kept {result.KeptReferenced} entries{(model is null ? " referenced by an index" : " of other models")}"
+            + $"kept {result.KeptReferenced} entries{(model is null ? " referenced by an index or the server ledger" : " of other models")}"
             + (unreadable > 0 ? $" and {unreadable} unreadable entries" : ""));
         foreach (string k in result.Keys.Take(show)) o.WriteLine($"  {k}");
         if (result.Keys.Count > show) o.WriteLine($"  ... {result.Keys.Count - show} more (--show N)");
