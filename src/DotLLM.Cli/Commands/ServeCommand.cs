@@ -340,13 +340,13 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
 
         /// <summary>Turns on the <c>chunk_cache</c> wire convention (off by default; docs/CHUNK_CACHE.md).</summary>
         [CommandOption("--chunk-cache")]
-        [Description("Read chunk_cache annotations on /v1/chat/completions and /v1/messages (chunk-level K/V reuse convention, docs/CHUNK_CACHE.md). " +
-                     "Off by default: annotations are ignored like any unknown field.")]
+        [Description("Parse and validate chunk_cache annotations on /v1/chat/completions and /v1/messages (chunk-level K/V reuse convention, docs/CHUNK_CACHE.md); " +
+                     "reuse arrives with the next server tasks, so today no response changes. Off by default: annotations are ignored like any unknown field.")]
         public bool ChunkCache { get; set; }
 
         /// <summary>Most chunk annotations accepted per request.</summary>
         [CommandOption("--chunk-cache-max-chunks")]
-        [Description("Most chunk annotations accepted per request (default 4096); more is chunk_too_many.")]
+        [Description("Most chunk annotations read per request (default 4096, at least 1); the rest are dropped with chunk_too_many without being read.")]
         public int? ChunkCacheMaxChunks { get; set; }
 
         /// <inheritdoc/>

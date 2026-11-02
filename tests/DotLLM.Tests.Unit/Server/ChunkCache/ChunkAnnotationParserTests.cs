@@ -321,7 +321,7 @@ public sealed class ChunkAnnotationParserTests
     }
 
     [Fact]
-    public void UnknownChunker_NotWireEligibleWarning()
+    public void UnknownChunker_NotWireEligible_WarningAndStrict400()
     {
         string Body(string chunker, bool strict) =>
             $$$"""{"messages":[{"role":"user","content":"hello"}],"chunk_cache":{"strict":{{{(strict ? "true" : "false")}}},"chunks":[{"id":"a","hash":"{{{Sha("hello")}}}","chunker":"{{{chunker}}}","at":{"message":0,"part":0}}]}}""";
@@ -331,7 +331,8 @@ public sealed class ChunkAnnotationParserTests
         Assert.Equal([$"{ChunkCacheCodes.NotWireEligible}x1"], Codes(fixedChunks));
 
         var strict = ChunkAnnotationParser.Parse(OpenAi(Body("fixed-512", true)), On, Ns)!;
-        Assert.Null(strict.Error); // warning only (§5.8), never a strict error
+        // Ruling 26: a warning, and a 400 when strict.
+        Assert.Equal(new ChunkCacheError(400, "invalid_request_error", ChunkCacheCodes.NotWireEligible, strict.Error!.Message), strict.Error);
 
         var symbol = ChunkAnnotationParser.Parse(OpenAi(Body("symbol-512", false)), On, Ns)!;
         Assert.Equal("symbol-512", symbol.Spans.Single().Chunker);
@@ -396,11 +397,11 @@ public sealed class ChunkAnnotationParserTests
 
         // No authentication yet: the caller's namespace defaults to the single-user one.
         Assert.Equal(ChunkCacheWire.DefaultNamespace, ChunkAnnotationParser.Parse(
-            OpenAi("""{"messages":[{"role":"user","content":"x"}],"chunk_cache":{}}"""), On)!.Namespace);
+            OpenAi("""{"messages":[{"role":"user","content":"x"}],"chunk_cache":{}}"""), On, ChunkCacheWire.DefaultNamespace)!.Namespace);
     }
 
     /// <summary>
-    /// The namespace is server-assigned (§5.2): a body <c>chunk_cache.namespace</c> naming anyone else (or not a string)
+    /// The namespace is server-assigned (§5.2): a body <c>chunk_cache.namespace</c> naming anyone else
     /// is ignored with <c>chunk_namespace_ignored</c>, the caller's own namespace stays, spans are kept; strict is a 400.
     /// </summary>
     [Fact]
@@ -409,7 +410,7 @@ public sealed class ChunkAnnotationParserTests
         string Body(string ns, bool strict) =>
             $$$"""{"messages":[{"role":"user","content":"hello"}],"chunk_cache":{"namespace":{{{ns}}},"strict":{{{(strict ? "true" : "false")}}},"chunks":[{"id":"a","hash":"{{{Sha("hello")}}}","at":{"message":0,"part":0}}]}}""";
 
-        foreach (string ns in new[] { "\"k-0123456789abcdef\"", "\"\"", "\"K-1\"", "5" })
+        foreach (string ns in new[] { "\"k-0123456789abcdef\"", "\"\"", "\"K-1\"" })
         {
             var lax = ChunkAnnotationParser.Parse(OpenAi(Body(ns, false)), On, "k-1")!;
             Assert.Equal("k-1", lax.Namespace);
@@ -423,7 +424,7 @@ public sealed class ChunkAnnotationParserTests
 
         // Anthropic surface, default caller namespace: a body value that is not the default is ignored too.
         var anthropic = ChunkAnnotationParser.Parse(Anthropic(
-            """{"max_tokens":1,"messages":[{"role":"user","content":"x"}],"chunk_cache":{"namespace":"team-a"}}"""), On)!;
+            """{"max_tokens":1,"messages":[{"role":"user","content":"x"}],"chunk_cache":{"namespace":"team-a"}}"""), On, ChunkCacheWire.DefaultNamespace)!;
         Assert.Equal(ChunkCacheWire.DefaultNamespace, anthropic.Namespace);
         Assert.Equal([$"{ChunkCacheCodes.NamespaceIgnored}x1"], Codes(anthropic));
     }
@@ -438,7 +439,7 @@ public sealed class ChunkAnnotationParserTests
         Assert.Null(own.Error);
 
         var defaultNs = ChunkAnnotationParser.Parse(OpenAi(
-            """{"messages":[{"role":"user","content":"x"}],"chunk_cache":{"namespace":"","strict":true}}"""), On)!;
+            """{"messages":[{"role":"user","content":"x"}],"chunk_cache":{"namespace":"","strict":true}}"""), On, ChunkCacheWire.DefaultNamespace)!;
         Assert.Empty(defaultNs.Warnings);
 
         var nullNs = ChunkAnnotationParser.Parse(OpenAi(
@@ -447,15 +448,15 @@ public sealed class ChunkAnnotationParserTests
     }
 
     [Theory]
-    [InlineData("exact", ChunkPolicy.Exact)]
-    [InlineData("shadow", ChunkPolicy.Shadow)]
-    [InlineData("balanced", ChunkPolicy.Balanced)]
-    [InlineData("fast", ChunkPolicy.Fast)]
-    [InlineData("auto", ChunkPolicy.Auto)]
-    public void Policy_ParsesToItsEnumValue_NoWarning(string wire, ChunkPolicy expected)
+    [InlineData("exact", nameof(ChunkPolicy.Exact))]
+    [InlineData("shadow", nameof(ChunkPolicy.Shadow))]
+    [InlineData("balanced", nameof(ChunkPolicy.Balanced))]
+    [InlineData("fast", nameof(ChunkPolicy.Fast))]
+    [InlineData("auto", nameof(ChunkPolicy.Auto))]
+    public void Policy_ParsesToItsEnumValue_NoWarning(string wire, string expected)
     {
         var p = ChunkAnnotationParser.Parse(OpenAi($$$"""{"messages":[{"role":"user","content":"x"}],"chunk_cache":{"policy":"{{{wire}}}"}}"""), On, Ns)!;
-        Assert.Equal(expected, p.Requested);
+        Assert.Equal(Enum.Parse<ChunkPolicy>(expected), p.Requested);
         Assert.Empty(p.Warnings);
     }
 
@@ -477,13 +478,20 @@ public sealed class ChunkAnnotationParserTests
         Assert.Empty(v2.Spans);
         Assert.Equal([$"{ChunkCacheCodes.VersionUnsupported}x1"], Codes(v2));
 
-        // Inline v is required (ruling 12); a manifest entry inherits chunk_cache.v.
+        // A manifest entry restating another version is a version defect for that entry only.
+        var entryV2 = ChunkAnnotationParser.Parse(OpenAi($$$"""
+            {"messages":[{"role":"user","content":"hello"}],"chunk_cache":{"chunks":[{"v":2,"id":"a","hash":"{{{Sha("hello")}}}","at":{"message":0,"part":0}}]}}
+            """), On, Ns)!;
+        Assert.Equal("version", entryV2.Defects.Single().Kind);
+        Assert.Equal([$"{ChunkCacheCodes.VersionUnsupported}x1"], Codes(entryV2));
+
+        // Inline v is required (ruling 12): missing is a malformed annotation (ruling 23).
         var noV = ChunkAnnotationParser.Parse(Anthropic($$$"""
             {"max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"hello","chunk":{"id":"a","hash":"{{{Sha("hello")}}}"}}]}]}
             """), On, Ns)!;
         Assert.Empty(noV.Spans);
-        Assert.Equal("version", noV.Defects.Single().Kind);
-        Assert.Equal([$"{ChunkCacheCodes.VersionUnsupported}x1"], Codes(noV));
+        Assert.Equal("malformed", noV.Defects.Single().Kind);
+        Assert.Equal([$"{ChunkCacheCodes.AnnotationMalformed}x1"], Codes(noV));
     }
 
     [Fact]
@@ -553,27 +561,40 @@ public sealed class ChunkAnnotationParserTests
     }
 
     [Fact]
-    public void MalformedManifest_IsSpanInvalid_NotAThrow()
+    public void MalformedAnnotations_AreAnnotationMalformed_NotAThrow()
     {
+        string h = Sha("hello");
         foreach (string chunks in new[]
                  {
-                     """[5]""", """[{"id":"a","hash":"sha256:00"}]""", """[{"id":"a","hash":"sha256:00","at":{"message":"0","part":0}}]""",
-                     """[{"id":"a","hash":"sha256:00","at":{"message":0,"part":0,"start":1.5}}]""", """[{"id":7,"hash":"sha256:00","at":{"message":0,"part":0}}]""",
+                     """[5]""", $$$"""[{"id":"a","hash":"{{{h}}}"}]""", $$$"""[{"id":"a","hash":"{{{h}}}","at":{"message":"0","part":0}}]""",
+                     $$$"""[{"id":"a","hash":"{{{h}}}","at":{"message":0,"part":0,"start":1.5}}]""", $$$"""[{"id":7,"hash":"{{{h}}}","at":{"message":0,"part":0}}]""",
+                     """[{"id":"a","at":{"message":0,"part":0}}]""", """[{"id":"a","hash":5,"at":{"message":0,"part":0}}]""",
+                     $$$"""[{"v":"1","id":"a","hash":"{{{h}}}","at":{"message":0,"part":0}}]""", $$$"""[{"id":"a","hash":"{{{h}}}","chunker":5,"at":{"message":0,"part":0}}]""",
+                     $$$"""[{"id":"a","hash":"{{{h}}}","no_store":"yes","at":{"message":0,"part":0}}]""", $$$"""[{"id":"a","hash":"{{{h}}}","at":[0,0]}]""",
                  })
         {
-            var p = ChunkAnnotationParser.Parse(OpenAi($$$"""{"messages":[{"role":"user","content":"hello"}],"chunk_cache":{"chunks":{{{chunks}}}}}"""), On, Ns)!;
-            Assert.Empty(p.Spans);
-            Assert.Equal([$"{ChunkCacheCodes.SpanInvalid}x1"], Codes(p));
+            foreach (bool strict in new[] { false, true })
+            {
+                var p = ChunkAnnotationParser.Parse(OpenAi($$$"""{"messages":[{"role":"user","content":"hello"}],"chunk_cache":{"strict":{{{(strict ? "true" : "false")}}},"chunks":{{{chunks}}}}}"""), On, Ns)!;
+                Assert.Empty(p.Spans);
+                Assert.Equal([$"{ChunkCacheCodes.AnnotationMalformed}x1"], Codes(p));
+                Assert.Equal("malformed", p.Defects.Single().Kind);
+                if (strict)
+                    Assert.Equal((400, "invalid_request_error", ChunkCacheCodes.AnnotationMalformed), (p.Error!.Status, p.Error.Type, p.Error.Code));
+            }
         }
 
-        var noHash = ChunkAnnotationParser.Parse(OpenAi("""{"messages":[{"role":"user","content":"hello"}],"chunk_cache":{"chunks":[{"id":"a","at":{"message":0,"part":0}}]}}"""), On, Ns)!;
-        Assert.Equal([$"{ChunkCacheCodes.HashMismatch}x1"], Codes(noHash));
+        // A well-formed but wrong hash string is a mismatch, not malformed.
+        var wrongHash = ChunkAnnotationParser.Parse(OpenAi("""{"messages":[{"role":"user","content":"hello"}],"chunk_cache":{"chunks":[{"id":"a","hash":"sha256:00","at":{"message":0,"part":0}}]}}"""), On, Ns)!;
+        Assert.Equal([$"{ChunkCacheCodes.HashMismatch}x1"], Codes(wrongHash));
 
-        foreach (string cc in new[] { "5", "\"x\"", "[]", """{"chunks":{}}""" })
+        foreach (string cc in new[] { "5", "\"x\"", "[]", """{"chunks":{}}""", """{"strict":"yes"}""", """{"v":"1"}""",
+                     """{"policy":3}""", """{"report":true}""", """{"on_miss":1}""", """{"min_chunk_tokens":-1}""", """{"query":"x"}""",
+                     """{"query":{"message":"0"}}""", """{"namespace":5}""" })
         {
             var p = ChunkAnnotationParser.Parse(OpenAi($$$"""{"messages":[{"role":"user","content":"hello"}],"chunk_cache":{{{cc}}}}"""), On, Ns)!;
             Assert.Empty(p.Spans);
-            Assert.Single(p.Warnings);
+            Assert.Equal([$"{ChunkCacheCodes.AnnotationMalformed}x1"], Codes(p));
         }
 
         Assert.Null(ChunkAnnotationParser.Parse(OpenAi("""{"messages":[{"role":"user","content":"hello"}],"chunk_cache":null}"""), On, Ns));
@@ -783,7 +804,7 @@ public sealed class ChunkAnnotationParserTests
                 int nBlocks = rng.Next(1, 6);
                 for (int b = 0; b < nBlocks; b++)
                 {
-                    switch (rng.Next(5))
+                    switch (rng.Next(6))
                     {
                         case 0:
                             blocks.Add(new JsonObject { ["type"] = "tool_use", ["id"] = $"t{m}{b}", ["name"] = "f", ["input"] = new JsonObject() });
@@ -806,6 +827,10 @@ public sealed class ChunkAnnotationParserTests
                             blocks.Add(new JsonObject { ["type"] = "tool_result", ["tool_use_id"] = $"t{m}{b}", ["content"] = inner });
                             break;
                         }
+                        case 3:
+                            // thinking: replayed as reasoning, never part of the content, so it must not shift offsets
+                            blocks.Add(new JsonObject { ["type"] = "thinking", ["thinking"] = Text() + "x" });
+                            break;
                         case 2:
                         {
                             string t = Text();
@@ -878,6 +903,198 @@ public sealed class ChunkAnnotationParserTests
                 ["at"] = new JsonObject { ["message"] = message, ["part"] = part, ["start"] = Utf8(prefix), ["end"] = Utf8(prefix + span) },
             };
         }
+    }
+
+    // ------------------------------------------------------------------------------------------ review fix round
+
+    /// <summary>
+    /// B2: System.Text.Json parses a lone-surrogate escape but cannot return it as a string. In any annotation field the
+    /// parser reads, that is <c>chunk_annotation_malformed</c> (400 when strict), never an exception (a 500 once wired).
+    /// </summary>
+    [Theory]
+    [InlineData("id")]
+    [InlineData("hash")]
+    [InlineData("chunker")]
+    [InlineData("positioning")]
+    [InlineData("stability")]
+    [InlineData("policy")]
+    [InlineData("namespace")]
+    [InlineData("report")]
+    [InlineData("on_miss")]
+    [InlineData("query.text")]
+    public void LoneSurrogateEscape_InAnnotationField_IsMalformed_NeverThrows(string field)
+    {
+        const string bad = "\"x\\ud800y\"";
+        var entry = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["id"] = "\"a\"", ["hash"] = $"\"{Sha("hello")}\"", ["at"] = """{"message":0,"part":0}""",
+        };
+        var request = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (field == "query.text")
+            request["query"] = $$$"""{"text":{{{bad}}}}""";
+        else if (field is "policy" or "namespace" or "report" or "on_miss")
+            request[field] = bad;
+        else
+            entry[field] = bad;
+
+        foreach (bool strict in new[] { false, true })
+        {
+            request["strict"] = strict ? "true" : "false";
+            request["chunks"] = "[{" + string.Join(",", entry.Select(kv => $"\"{kv.Key}\":{kv.Value}")) + "}]";
+            string body = """{"messages":[{"role":"user","content":"hello"}],"chunk_cache":{"""
+                + string.Join(",", request.Select(kv => $"\"{kv.Key}\":{kv.Value}")) + "}}";
+            Assert.Contains("\\ud800", body, StringComparison.Ordinal);
+
+            var parsed = ChunkAnnotationParser.Parse(OpenAi(body), On, Ns)!; // must not throw
+            Assert.Contains(parsed.Warnings, w => w.Code == ChunkCacheCodes.AnnotationMalformed && w.Count == 1);
+            if (strict)
+                Assert.Equal(ChunkCacheCodes.AnnotationMalformed, parsed.Error!.Code);
+        }
+
+        // Same through the Anthropic inline placement for the per-entry fields.
+        if (entry.ContainsKey(field) && field != "at")
+        {
+            string chunk = "{\"v\":1," + string.Join(",", entry.Where(kv => kv.Key != "at").Select(kv => $"\"{kv.Key}\":{kv.Value}")) + "}";
+            var anthropic = ChunkAnnotationParser.Parse(Anthropic(
+                $$$"""{"max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"hello","chunk":{{{chunk}}}}]}]}"""), On, Ns)!;
+            Assert.Equal([$"{ChunkCacheCodes.AnnotationMalformed}x1"], Codes(anthropic));
+        }
+    }
+
+    /// <summary>
+    /// B3: 4096 whole-part spans on one 4 MiB part. The part is encoded once and only the first span is hashed (the
+    /// rest are overlaps, rejected before hashing), so the parse is fast and allocates about one copy of the part.
+    /// </summary>
+    [Fact]
+    public void CostBound_ManyWholePartSpansOnALargePart_EncodeOnceHashOnce()
+    {
+        string content = new string('a', 4 << 20);
+        var chunks = new StringBuilder("[");
+        string hash = Sha(content);
+        for (int i = 0; i < 4096; i++)
+            chunks.Append(i == 0 ? "" : ",").Append($$$"""{"id":"c{{{i}}}","hash":"{{{hash}}}","at":{"message":0,"part":0}}""");
+        chunks.Append(']');
+        var request = OpenAi($$$"""{"messages":[{"role":"user","content":"{{{content}}}"}],"chunk_cache":{"chunks":{{{chunks}}}}}""");
+
+        ChunkAnnotationParser.HashComputations = 0;
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var parsed = ChunkAnnotationParser.Parse(request, On, Ns)!;
+        sw.Stop();
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Equal(["c0"], parsed.Spans.Select(s => s.Id));
+        Assert.Equal(4095, parsed.Defects.Count(d => d.Kind == "overlap"));
+        Assert.Equal(1, ChunkAnnotationParser.HashComputations);
+        Assert.True(allocated < 64L << 20, $"allocated {allocated >> 20} MiB (one copy of the part is 4 MiB)");
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"took {sw.Elapsed}");
+    }
+
+    /// <summary>B3: a manifest far longer than the cap is cut by its array length; the extra entries are never read.</summary>
+    [Fact]
+    public void CostBound_HugeManifest_OnlyTheCapIsRead()
+    {
+        const int entries = 1_000_000;
+        var chunks = new StringBuilder("[");
+        for (int i = 0; i < entries; i++)
+            chunks.Append(i == 0 ? "{}" : ",{}");
+        chunks.Append(']');
+        var request = OpenAi($$$"""{"messages":[{"role":"user","content":"hello"}],"chunk_cache":{"chunks":{{{chunks}}}}}""");
+        var cap = new ChunkCacheOptions(true, 16);
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        var parsed = ChunkAnnotationParser.Parse(request, cap, Ns)!;
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Equal(16, parsed.Defects.Count);
+        Assert.Equal([$"{ChunkCacheCodes.TooMany}x{entries - 16}", $"{ChunkCacheCodes.AnnotationMalformed}x16"], Codes(parsed));
+        Assert.Equal(entries, parsed.Annotated);
+        Assert.True(allocated < 4L << 20, $"allocated {allocated >> 10} KiB for 16 entries");
+    }
+
+    /// <summary>Amended ruling 24: overlap is checked before the hash, so an overlapping span with a bad hash is an overlap.</summary>
+    [Fact]
+    public void CheckOrder_OverlapBeforeHash()
+    {
+        var p = ChunkAnnotationParser.Parse(OpenAi($$$"""
+            {"messages":[{"role":"user","content":"abcdefgh"}],"chunk_cache":{"chunks":[
+              {"id":"a","hash":"{{{Sha("abcd")}}}","at":{"message":0,"part":0,"start":0,"end":4}},
+              {"id":"b","hash":"sha256:00","at":{"message":0,"part":0,"start":2,"end":6}}]}}
+            """), On, Ns)!;
+        Assert.Equal(["a"], p.Spans.Select(s => s.Id));
+        Assert.Equal(["1:overlap"], p.Defects.Select(d => $"{d.Index}:{d.Kind}"));
+    }
+
+    /// <summary>Amended ruling 4: manifest entries count in array order, not in (message, part) order.</summary>
+    [Fact]
+    public void Strict_ManifestDefects_InArrayOrder()
+    {
+        var p = ChunkAnnotationParser.Parse(OpenAi($$$"""
+            {"messages":[{"role":"user","content":"hello"},{"role":"user","content":"world"}],"chunk_cache":{"strict":true,"chunks":[
+              {"id":"late","hash":"{{{Sha("world")}}}","at":{"message":1,"part":0,"start":0,"end":99}},
+              {"id":"early","hash":"sha256:00","at":{"message":0,"part":0}}]}}
+            """), On, Ns)!;
+        Assert.Equal(ChunkCacheCodes.SpanInvalid, p.Error!.Code);
+    }
+
+    /// <summary>S7: the engine-substring check catches a mapping that is off by one char (the only guard if a converter edit
+    /// bypassed the recorder).</summary>
+    [Fact]
+    public void WrongEngineOffset_IsNotCarried()
+    {
+        var engine = new List<ChatMessage> { new() { Role = "user", Content = "xhello" } };
+        foreach (int offset in new[] { 0, 2 })
+        {
+            var wire = new List<ChunkAnnotationParser.WireMessage>
+            {
+                new("user", [new ChunkAnnotationParser.WirePart(true, "hello", null, 0, offset)]),
+            };
+            var cc = JsonSerializer.Deserialize<JsonElement>($$$"""{"chunks":[{"id":"a","hash":"{{{Sha("hello")}}}","at":{"message":0,"part":0}}]}""");
+            var p = ChunkAnnotationParser.ParseCore(wire, engine, cc, On, Ns)!;
+            Assert.Empty(p.Spans);
+            Assert.Equal("not_carried", p.Defects.Single().Kind);
+        }
+
+        var right = ChunkAnnotationParser.ParseCore(
+            [new("user", [new ChunkAnnotationParser.WirePart(true, "hello", null, 0, 1)])], engine,
+            JsonSerializer.Deserialize<JsonElement>($$$"""{"chunks":[{"id":"a","hash":"{{{Sha("hello")}}}","at":{"message":0,"part":0}}]}"""), On, Ns)!;
+        Assert.Equal(new EngineSpan(0, 1, 6), right.Spans.Single().Engine);
+    }
+
+    /// <summary>S5: missing messages or null entries (rejected later by the validators) never throw here.</summary>
+    [Fact]
+    public void NullMessages_ReturnNull()
+    {
+        var cc = JsonSerializer.Deserialize<JsonElement>("""{"chunks":[]}""");
+        Assert.Null(ChunkAnnotationParser.Parse(new ChatCompletionRequest { Messages = null!, ChunkCache = cc }, On, Ns));
+        Assert.Null(ChunkAnnotationParser.Parse(new ChatCompletionRequest { Messages = [null!], ChunkCache = cc }, On, Ns));
+        Assert.Null(ChunkAnnotationParser.Parse(Anthropic("""{"max_tokens":1,"messages":null,"chunk_cache":{}}"""), On, Ns));
+        Assert.Null(ChunkAnnotationParser.Parse(Anthropic("""{"max_tokens":1,"messages":[null],"chunk_cache":{}}"""), On, Ns));
+    }
+
+    /// <summary>
+    /// S4: an unannotated Anthropic request is not converted at all. Observable: content System.Text.Json cannot decode
+    /// (a lone surrogate) would throw in the converter, but the pre-scan returns first.
+    /// </summary>
+    [Fact]
+    public void Anthropic_Unannotated_SkipsTheConversion()
+    {
+        var request = Anthropic("""{"max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"x\ud800y"}]}]}""");
+        Assert.Throws<InvalidOperationException>(() => AnthropicConverter.ToMessages(request)); // control
+        Assert.Null(ChunkAnnotationParser.Parse(request, On, Ns));
+    }
+
+    /// <summary>Nit N2: the records' ToString never prints span text, hashes, the query or the namespace (spec §10).</summary>
+    [Fact]
+    public void ToString_RedactsTextHashQueryAndNamespace()
+    {
+        var parsed = ChunkAnnotationParser.Parse(OpenAi($$$"""
+            {"messages":[{"role":"user","content":"SECRET-TEXT"}],"chunk_cache":{"query":{"text":"SECRET-QUERY"},"chunks":[{"id":"a","hash":"{{{Sha("SECRET-TEXT")}}}","at":{"message":0,"part":0}}]}}
+            """), On, "k-secretns")!;
+        string all = parsed + " " + parsed.Spans.Single();
+        foreach (string secret in new[] { "SECRET-TEXT", "SECRET-QUERY", "k-secretns", Sha("SECRET-TEXT")[7..] })
+            Assert.DoesNotContain(secret, all, StringComparison.Ordinal);
+        Assert.Contains("Spans = 1", all, StringComparison.Ordinal);
     }
 
     // ------------------------------------------------------------------------------------------ helpers

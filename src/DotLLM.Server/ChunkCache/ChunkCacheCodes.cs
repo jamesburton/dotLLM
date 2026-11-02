@@ -5,7 +5,7 @@ namespace DotLLM.Server.ChunkCache;
 /// <c>400 invalid_request_error</c> with one of these as <c>code</c>, except <see cref="StoreUnavailable"/>
 /// (<c>503 api_error</c>). No code maps to 422.
 /// </summary>
-public static class ChunkCacheCodes
+internal static class ChunkCacheCodes
 {
     // Errors when strict, warnings otherwise.
 
@@ -45,13 +45,22 @@ public static class ChunkCacheCodes
     /// </summary>
     public const string NamespaceIgnored = "chunk_namespace_ignored";
 
+    /// <summary>
+    /// A structurally malformed annotation (ruling 23): a wrong JSON type, a missing required field, an unknown
+    /// <c>at</c> shape, or a string System.Text.Json cannot decode (a lone-surrogate escape).
+    /// </summary>
+    public const string AnnotationMalformed = "chunk_annotation_malformed";
+
+    /// <summary>
+    /// The named <c>chunker</c> is not text-first (spec §5.3 item 4); the annotation is dropped (ruling 26: a warning,
+    /// 400 when strict).
+    /// </summary>
+    public const string NotWireEligible = "chunk_not_wire_eligible";
+
     // Warnings only.
 
     /// <summary>The span is shorter than <c>min_chunk_tokens</c> and is treated as plain text (Task 13).</summary>
     public const string IgnoredTooShort = "chunk_ignored_too_short";
-
-    /// <summary>The named <c>chunker</c> is not text-first (spec §5.3 item 4); the annotation is dropped.</summary>
-    public const string NotWireEligible = "chunk_not_wire_eligible";
 
     /// <summary>Encode admission refused (spec §5.10).</summary>
     public const string EncodeSkipped = "chunk_encode_skipped";
@@ -63,7 +72,7 @@ public static class ChunkCacheCodes
     /// True for codes that never become a strict-mode error (spec §5.8 "warnings only").
     /// </summary>
     public static bool IsWarningOnly(string code) =>
-        code is IgnoredTooShort or NotWireEligible or EncodeSkipped or EncodeQueued;
+        code is IgnoredTooShort or EncodeSkipped or EncodeQueued;
 
     /// <summary>
     /// The strict-mode error for a code: <c>503 api_error</c> for <see cref="StoreUnavailable"/>, else

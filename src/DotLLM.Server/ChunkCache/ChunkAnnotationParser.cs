@@ -8,9 +8,9 @@ namespace DotLLM.Server.ChunkCache;
 
 /// <summary>
 /// Parses and validates the <c>chunk_cache</c> annotations of a chat request (spec §5.1–5.3, §5.8; contract
-/// <c>docs/contracts/chunk-cache-v1</c>). It reads only the request: no store, no tokenizer, no reuse. Every accepted
-/// span is checked against the text the server received (UTF-8 byte range on character boundaries, hash recomputed
-/// over the decoded text) and mapped to the engine message it lands in.
+/// <c>docs/contracts/chunk-cache-v1</c>, rulings 1–32 and the Task 10 review amendments). It reads only the request: no
+/// store, no tokenizer, no reuse. Every accepted span is checked against the text the server received (UTF-8 byte range
+/// on character boundaries, hash recomputed over the decoded text) and mapped to the engine message it lands in.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -22,34 +22,55 @@ namespace DotLLM.Server.ChunkCache;
 /// <c>tool_result</c> split are the converter's, not a copy.
 /// </para>
 /// <para>
-/// <b>Defects.</b> Each dropped annotation records one defect (the first found). Non-strict: a warning per code with a
-/// count, and the span is plain text. Strict: <see cref="ParsedChunkRequest.Error"/> is the first defect in document
-/// order (ruling 4), request-level defects first. Warnings-only codes never become errors.
+/// <b>Defects.</b> One defect per annotation, the first in the check order (amended ruling 24): structure, version, id
+/// (and chunker), range/boundary, overlap, then hash. Non-strict: a warning per code with a count, and the span is plain
+/// text. Strict: <see cref="ParsedChunkRequest.Error"/> is the first defect in document order (ruling 4 as amended:
+/// request-level first, then inline annotations in (message, part) order, then manifest entries in array order).
+/// </para>
+/// <para>
+/// <b>Never throws on body content.</b> Every string the parser itself reads goes through a guarded read: a lone-surrogate
+/// escape (which System.Text.Json parses but cannot return as a string) makes the annotation
+/// <c>chunk_annotation_malformed</c>, never an exception.
+/// </para>
+/// <para>
+/// <b>Bounded work.</b> The manifest is capped by its array length before any entry is read; each annotated part is
+/// encoded to UTF-8 once, with a checkpoint table for byte-to-char offsets; overlapping spans are rejected before they are
+/// hashed, so the bytes hashed per request never exceed the request's own text.
 /// </para>
 /// </remarks>
-public static class ChunkAnnotationParser
+internal static class ChunkAnnotationParser
 {
+    /// <summary>SHA-256 computations on this thread (test hook for the cost bound).</summary>
+    [ThreadStatic]
+    internal static int HashComputations;
+
+    private const int MaxEchoChars = 64;
+
     /// <summary>Parses an OpenAI <c>/v1/chat/completions</c> request.</summary>
     /// <param name="request">The bound request.</param>
     /// <param name="options">The server's chunk-cache options.</param>
     /// <param name="ns">
-    /// The caller's store namespace, server-assigned (API key, else <see cref="ChunkCacheWire.DefaultNamespace"/>; no
-    /// authentication exists yet, so callers pass the default). A body <c>chunk_cache.namespace</c> other than this one is
+    /// The caller's store namespace, always server-assigned (API key, else <see cref="ChunkCacheWire.DefaultNamespace"/>).
+    /// Required on purpose: the authentication step must pass it. A body <c>chunk_cache.namespace</c> other than this one is
     /// ignored with <c>chunk_namespace_ignored</c>. Its format is validated where it is assigned, not here.
     /// </param>
-    /// <returns>Null when the flag is off or the request carries no annotation; otherwise the parse.</returns>
-    public static ParsedChunkRequest? Parse(ChatCompletionRequest request, ChunkCacheOptions options, string ns = ChunkCacheWire.DefaultNamespace)
+    /// <returns>Null when the flag is off, the request carries no annotation, or its messages are missing (the request
+    /// validator rejects those); otherwise the parse.</returns>
+    public static ParsedChunkRequest? Parse(ChatCompletionRequest request, ChunkCacheOptions options, string ns)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(ns);
         if (!options.Enabled || IsAbsent(request.ChunkCache))
             return null; // an inline `chunk` cannot occur on this surface (string content only)
+        if (request.Messages is null || Array.IndexOf(request.Messages, null) >= 0)
+            return null;
 
         var wire = new WireMessage[request.Messages.Length];
         for (int i = 0; i < wire.Length; i++)
         {
             var dto = request.Messages[i];
-            wire[i] = new WireMessage(dto.Role,
+            wire[i] = new WireMessage(dto.Role ?? "",
                 dto.Content is null ? [] : [new WirePart(true, dto.Content, null, i, 0)]);
         }
         return ParseCore(wire, RequestConverter.ToMessages(request.Messages), request.ChunkCache, options, ns);
@@ -58,17 +79,19 @@ public static class ChunkAnnotationParser
     /// <summary>Parses an Anthropic <c>/v1/messages</c> request.</summary>
     /// <param name="request">The bound request.</param>
     /// <param name="options">The server's chunk-cache options.</param>
-    /// <param name="ns">
-    /// The caller's store namespace, server-assigned (API key, else <see cref="ChunkCacheWire.DefaultNamespace"/>; no
-    /// authentication exists yet, so callers pass the default). A body <c>chunk_cache.namespace</c> other than this one is
-    /// ignored with <c>chunk_namespace_ignored</c>. Its format is validated where it is assigned, not here.
-    /// </param>
-    /// <returns>Null when the flag is off or the request carries no annotation; otherwise the parse.</returns>
-    public static ParsedChunkRequest? Parse(AnthropicMessagesRequest request, ChunkCacheOptions options, string ns = ChunkCacheWire.DefaultNamespace)
+    /// <param name="ns">The caller's store namespace (see the OpenAI overload).</param>
+    /// <returns>Null when the flag is off, the request carries no annotation, or its messages are missing; otherwise the
+    /// parse.</returns>
+    public static ParsedChunkRequest? Parse(AnthropicMessagesRequest request, ChunkCacheOptions options, string ns)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(options);
-        if (!options.Enabled)
+        ArgumentNullException.ThrowIfNull(ns);
+        if (!options.Enabled || request.Messages is null || Array.IndexOf(request.Messages, null) >= 0)
+            return null;
+
+        // Cheap pre-scan: an unannotated request never pays for the conversion or the wire view.
+        if (IsAbsent(request.ChunkCache) && !HasInlineChunk(request.Messages))
             return null;
 
         var origins = new AnthropicTextOrigins();
@@ -76,39 +99,59 @@ public static class ChunkAnnotationParser
         var wire = new WireMessage[request.Messages.Length];
         for (int m = 0; m < wire.Length; m++)
             wire[m] = AnthropicMessage(request.Messages[m], m, origins);
-
-        if (IsAbsent(request.ChunkCache) && !HasInline(wire))
-            return null;
         return ParseCore(wire, engine, request.ChunkCache, options, ns);
+    }
+
+    private static bool HasInlineChunk(AnthropicMessageDto[] messages)
+    {
+        foreach (var msg in messages)
+        {
+            if (msg.Content.ValueKind != JsonValueKind.Array)
+                continue;
+            foreach (var block in msg.Content.EnumerateArray())
+            {
+                if (InlineOf(block) is not null)
+                    return true;
+                if (block.ValueKind == JsonValueKind.Object && block.TryGetProperty("content", out var inner)
+                    && inner.ValueKind == JsonValueKind.Array)
+                    foreach (var item in inner.EnumerateArray())
+                        if (InlineOf(item) is not null)
+                            return true;
+            }
+        }
+        return false;
     }
 
     private static WireMessage AnthropicMessage(AnthropicMessageDto msg, int m, AnthropicTextOrigins origins)
     {
+        // The converter has already read every string below (it would have thrown first), so plain reads are safe here.
         var content = msg.Content;
         if (content.ValueKind == JsonValueKind.String)
-            return new WireMessage(msg.Role, [TextPart(content.GetString() ?? "", null, origins, m, 0, -1)]);
+            return new WireMessage(msg.Role ?? "", [TextPart(content.GetString() ?? "", null, origins, m, 0, -1)]);
         if (content.ValueKind != JsonValueKind.Array)
-            return new WireMessage(msg.Role, []);
+            return new WireMessage(msg.Role ?? "", []);
 
         var parts = new List<WirePart>();
         int b = 0;
         foreach (var block in content.EnumerateArray())
         {
             JsonElement? inline = InlineOf(block);
-            string? type = block.ValueKind == JsonValueKind.Object && block.TryGetProperty("type", out var t)
-                && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
+            bool isText = block.ValueKind == JsonValueKind.Object && block.TryGetProperty("type", out var t)
+                && t.ValueKind == JsonValueKind.String && t.ValueEquals("text");
+            bool isToolResult = block.ValueKind == JsonValueKind.Object && block.TryGetProperty("type", out var t2)
+                && t2.ValueKind == JsonValueKind.String && t2.ValueEquals("tool_result");
 
-            if (type == "text" && block.TryGetProperty("text", out var txt) && txt.ValueKind == JsonValueKind.String)
+            if (isText && block.TryGetProperty("text", out var txt) && txt.ValueKind == JsonValueKind.String)
             {
                 parts.Add(TextPart(txt.GetString()!, inline, origins, m, b, -1));
             }
-            else if (type == "tool_result" && block.TryGetProperty("content", out var rc) && rc.ValueKind == JsonValueKind.String)
+            else if (isToolResult && block.TryGetProperty("content", out var rc) && rc.ValueKind == JsonValueKind.String)
             {
                 parts.Add(TextPart(rc.GetString()!, inline, origins, m, b, -1));
             }
-            else if (type == "tool_result" && block.TryGetProperty("content", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            else if (isToolResult && block.TryGetProperty("content", out var arr) && arr.ValueKind == JsonValueKind.Array)
             {
-                // Inner blocks are reachable inline only: the manifest's `at` has no inner index.
+                // Inner blocks are reachable inline only: the manifest's `at` has no inner index (ruling 30).
                 var inner = new List<WirePart>();
                 int k = 0;
                 foreach (var item in arr.EnumerateArray())
@@ -128,7 +171,7 @@ public static class ChunkAnnotationParser
             }
             b++;
         }
-        return new WireMessage(msg.Role, parts);
+        return new WireMessage(msg.Role ?? "", parts);
     }
 
     private static WirePart TextPart(string text, JsonElement? inline, AnthropicTextOrigins origins, int m, int b, int k) =>
@@ -142,15 +185,6 @@ public static class ChunkAnnotationParser
             : null;
 
     private static bool IsAbsent(JsonElement? e) => e is null || e.Value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined;
-
-    private static bool HasInline(IReadOnlyList<WireMessage> wire)
-    {
-        foreach (var m in wire)
-            foreach (var p in m.Parts)
-                if (p.Inline is not null || (p.Inner?.Any(x => x.Inline is not null) ?? false))
-                    return true;
-        return false;
-    }
 
     // ------------------------------------------------------------------------------------------------ core
 
@@ -200,7 +234,7 @@ public static class ChunkAnnotationParser
         bool ccObject = hasCc && cc.ValueKind == JsonValueKind.Object;
 
         // Request-level options. `strict` is read first: it decides whether defects are errors.
-        bool strict = ccObject && cc.TryGetProperty("strict", out var st) && st.ValueKind == JsonValueKind.True;
+        bool strict = false;
         var policy = ChunkPolicy.Exact;
         string report = "summary";
         int minChunkTokens = ChunkCacheWire.DefaultMinChunkTokens;
@@ -208,199 +242,358 @@ public static class ChunkAnnotationParser
         string? query = null;
         bool dropAll = false;
         JsonElement manifest = default;
-        bool hasManifest = false;
+        int manifestLength = 0;
 
         if (hasCc && !ccObject)
         {
-            acc.Request(ChunkCacheCodes.VersionUnsupported, "chunk_cache must be an object");
+            acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache must be an object");
             dropAll = true;
         }
         else if (ccObject)
         {
-            if (cc.TryGetProperty("v", out var v) && !(v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int vi) && vi == ChunkCacheWire.Version))
+            if (Present(cc, "strict", out var st))
             {
-                acc.Request(ChunkCacheCodes.VersionUnsupported, $"chunk_cache.v {v.GetRawText()} is not supported; this server speaks v1");
-                dropAll = true;
+                if (st.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    strict = st.ValueKind == JsonValueKind.True;
+                else
+                    acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.strict must be a boolean");
             }
 
-            if (cc.TryGetProperty("policy", out var pol))
+            if (Present(cc, "v", out var v))
             {
-                ChunkPolicy? parsedPolicy = pol.ValueKind == JsonValueKind.String ? PolicyOf(pol.GetString()) : null;
-                if (parsedPolicy is { } pp)
+                if (v.ValueKind != JsonValueKind.Number)
+                {
+                    acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.v must be a number");
+                    dropAll = true;
+                }
+                else if (!(v.TryGetInt32(out int vi) && vi == ChunkCacheWire.Version))
+                {
+                    acc.Request(ChunkCacheCodes.VersionUnsupported, $"chunk_cache.v {Echo(v)} is not supported; this server speaks v1");
+                    dropAll = true;
+                }
+            }
+
+            if (Present(cc, "policy", out var pol))
+            {
+                if (!TryString(pol, out string? polName))
+                    acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.policy must be a string");
+                else if (PolicyOf(polName) is { } pp)
                     policy = pp;
                 else
-                    acc.Request(ChunkCacheCodes.PolicyUnavailable, $"chunk_cache.policy {pol.GetRawText()} is not a known policy; exact applies");
+                    acc.Request(ChunkCacheCodes.PolicyUnavailable, $"chunk_cache.policy {Echo(pol)} is not a known policy; exact applies");
             }
 
             // The namespace is server-assigned (§5.2); a body value is only ever compared with the caller's own.
-            if (cc.TryGetProperty("namespace", out var bodyNs) && bodyNs.ValueKind != JsonValueKind.Null
-                && !(bodyNs.ValueKind == JsonValueKind.String && string.Equals(bodyNs.GetString(), ns, StringComparison.Ordinal)))
-                acc.Request(ChunkCacheCodes.NamespaceIgnored, "chunk_cache.namespace is assigned by the server; the body value was ignored");
+            if (Present(cc, "namespace", out var bodyNs))
+            {
+                if (!TryString(bodyNs, out string? bodyNsValue))
+                    acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.namespace must be a string");
+                else if (!string.Equals(bodyNsValue, ns, StringComparison.Ordinal))
+                    acc.Request(ChunkCacheCodes.NamespaceIgnored, "chunk_cache.namespace is assigned by the server; the body value was ignored");
+            }
 
-            if (cc.TryGetProperty("report", out var rep) && rep.ValueKind == JsonValueKind.String
-                && rep.GetString() is "none" or "summary" or "per_chunk")
-                report = rep.GetString()!;
-            if (cc.TryGetProperty("min_chunk_tokens", out var mct) && mct.ValueKind == JsonValueKind.Number
-                && mct.TryGetInt32(out int mctv) && mctv >= 0)
-                minChunkTokens = mctv;
-            if (cc.TryGetProperty("on_miss", out var om) && om.ValueKind == JsonValueKind.String && om.GetString() is "prefill" or "encode")
-                onMiss = om.GetString()!;
-            query = QueryOf(cc, messages);
+            // Unknown report / on_miss values fall back to the default silently; a wrong type is malformed.
+            if (Present(cc, "report", out var rep))
+            {
+                if (!TryString(rep, out string? r))
+                    acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.report must be a string");
+                else if (r is "none" or "summary" or "per_chunk")
+                    report = r;
+            }
 
-            if (cc.TryGetProperty("chunks", out var chunks) && chunks.ValueKind != JsonValueKind.Null)
+            if (Present(cc, "min_chunk_tokens", out var mct))
+            {
+                if (mct.ValueKind == JsonValueKind.Number && mct.TryGetInt32(out int mctv) && mctv >= 0)
+                    minChunkTokens = mctv;
+                else
+                    acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.min_chunk_tokens must be a non-negative integer");
+            }
+
+            if (Present(cc, "on_miss", out var om))
+            {
+                if (!TryString(om, out string? o))
+                    acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.on_miss must be a string");
+                else if (o is "prefill" or "encode")
+                    onMiss = o;
+            }
+
+            if (Present(cc, "query", out var q) && !TryQuery(q, messages, out query))
+                acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.query must be {text: string} or {message: integer}");
+
+            if (Present(cc, "chunks", out var chunks))
             {
                 if (chunks.ValueKind == JsonValueKind.Array)
                 {
                     manifest = chunks;
-                    hasManifest = chunks.GetArrayLength() > 0;
+                    manifestLength = chunks.GetArrayLength(); // O(1): nothing is materialised before the cap
                 }
                 else if (!dropAll)
                 {
-                    acc.Request(ChunkCacheCodes.SpanInvalid, "chunk_cache.chunks must be an array");
+                    acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.chunks must be an array");
                     dropAll = true;
                 }
             }
         }
 
         // Both placements (ruling 2: an options-only chunk_cache is not a conflict): served as unannotated.
-        int annotated = inline.Count + (hasManifest ? manifest.GetArrayLength() : 0);
-        if (!dropAll && inline.Count > 0 && hasManifest)
+        long annotated = (long)inline.Count + manifestLength;
+        if (!dropAll && inline.Count > 0 && manifestLength > 0)
         {
             acc.Request(ChunkCacheCodes.ManifestConflict, "inline chunk annotations and chunk_cache.chunks in one request");
             dropAll = true;
         }
 
-        var all = new List<Annotation>(inline);
-        if (hasManifest)
-            foreach (var entry in manifest.EnumerateArray())
-                all.Add(new Annotation(entry, false, -1, -1, -1, null));
-
-        if (!dropAll && all.Count > options.MaxChunks)
-        {
-            acc.Request(ChunkCacheCodes.TooMany, $"{all.Count} chunk annotations; at most {options.MaxChunks} per request",
-                all.Count - options.MaxChunks);
-            all.RemoveRange(options.MaxChunks, all.Count - options.MaxChunks);
-        }
-
         var spans = new List<ChunkSpanRef>();
         if (!dropAll)
         {
-            var taken = new Dictionary<(int, int, int), List<(int Start, int End)>>();
-            for (int i = 0; i < all.Count; i++)
+            int keep = (int)Math.Min(annotated, options.MaxChunks);
+            if (annotated > options.MaxChunks)
+                acc.Request(ChunkCacheCodes.TooMany, $"{annotated} chunk annotations; at most {options.MaxChunks} per request",
+                    (int)Math.Min(int.MaxValue, annotated - options.MaxChunks));
+
+            var state = new SpanState();
+            int index = 0;
+            foreach (var a in inline)
             {
-                var span = Validate(i, all[i], messages, engine, taken, acc);
-                if (span is not null)
+                if (index >= keep)
+                    break;
+                if (Validate(index++, a, messages, engine, state, acc) is { } span)
                     spans.Add(span);
+            }
+            if (manifestLength > 0)
+            {
+                foreach (var entry in manifest.EnumerateArray())
+                {
+                    if (index >= keep)
+                        break; // the rest are never read
+                    if (Validate(index++, new Annotation(entry, false, -1, -1, -1, null), messages, engine, state, acc) is { } span)
+                        spans.Add(span);
+                }
             }
         }
 
         return new ParsedChunkRequest(policy, spans, query ?? LastUserText(engine), strict, report, ns, acc.Warnings,
             strict ? acc.FirstError : null)
         {
-            Annotated = annotated,
+            Annotated = (int)Math.Min(int.MaxValue, annotated),
             MinChunkTokens = minChunkTokens,
             OnMiss = onMiss,
             Defects = acc.Defects,
         };
     }
 
+    /// <summary>Per-request state: per-part UTF-8 encodings (built once) and the ranges taken for the overlap rule.</summary>
+    private sealed class SpanState
+    {
+        public readonly Dictionary<WirePart, PartText> Parts = new(ReferenceEqualityComparer.Instance);
+        public readonly Dictionary<(int, int, int), List<(int Start, int End)>> Taken = [];
+
+        public PartText Of(WirePart part)
+        {
+            if (!Parts.TryGetValue(part, out var t))
+                Parts[part] = t = new PartText(part.Text!);
+            return t;
+        }
+    }
+
+    /// <summary>
+    /// A part's UTF-8 bytes (encoded once per request) and a byte-to-char checkpoint table every
+    /// <see cref="Step"/> chars, so a byte offset maps to a char offset by scanning at most one step.
+    /// </summary>
+    private sealed class PartText
+    {
+        private const int Step = 1024;
+        private readonly int[] _cpByte;
+        private readonly int[] _cpChar;
+
+        public PartText(string text)
+        {
+            Bytes = Encoding.UTF8.GetBytes(text); // a lone surrogate encodes as U+FFFD (ruling 17, in-process only)
+            var bytesAt = new List<int> { 0 };
+            var charsAt = new List<int> { 0 };
+            int b = 0, c = 0;
+            while (c < text.Length)
+            {
+                int next = Math.Min(text.Length, c + Step);
+                if (next < text.Length && char.IsLowSurrogate(text[next]) && char.IsHighSurrogate(text[next - 1]))
+                    next--; // never split a surrogate pair
+                b += Encoding.UTF8.GetByteCount(text.AsSpan(c, next - c));
+                c = next;
+                bytesAt.Add(b);
+                charsAt.Add(c);
+            }
+            _cpByte = [.. bytesAt];
+            _cpChar = [.. charsAt];
+        }
+
+        public byte[] Bytes { get; }
+
+        /// <summary>The char offset of a byte offset that lies on a UTF-8 character boundary.</summary>
+        public int CharOffset(int byteOffset)
+        {
+            int i = Array.BinarySearch(_cpByte, byteOffset);
+            if (i < 0)
+                i = ~i - 1;
+            return _cpChar[i] + Encoding.UTF8.GetCharCount(Bytes, _cpByte[i], byteOffset - _cpByte[i]);
+        }
+    }
+
     private static ChunkSpanRef? Validate(int index, Annotation a, IReadOnlyList<WireMessage> messages,
-        IReadOnlyList<ChatMessage> engine, Dictionary<(int, int, int), List<(int Start, int End)>> taken, Accumulator acc)
+        IReadOnlyList<ChatMessage> engine, SpanState state, Accumulator acc)
     {
         var ch = a.Chunk;
+
+        // 1. Structure: types and required fields (ruling 23). No string is read unguarded.
         if (ch.ValueKind != JsonValueKind.Object)
-            return acc.Drop(index, ChunkCacheCodes.SpanInvalid, "malformed", "a chunk annotation must be an object");
+            return acc.Drop(index, ChunkCacheCodes.AnnotationMalformed, "malformed", "a chunk annotation must be an object");
+        bool hasV = Present(ch, "v", out var v);
+        if ((a.Inline && !hasV) || (hasV && v.ValueKind != JsonValueKind.Number))
+            return acc.Drop(index, ChunkCacheCodes.AnnotationMalformed, "malformed", "chunk.v must be a number (required inline)");
+        if (!Present(ch, "id", out var idEl) || !TryString(idEl, out string? id))
+            return acc.Drop(index, ChunkCacheCodes.AnnotationMalformed, "malformed", "chunk.id must be a string");
+        if (!Present(ch, "hash", out var hashEl) || !TryString(hashEl, out string? claimedHash))
+            return acc.Drop(index, ChunkCacheCodes.AnnotationMalformed, "malformed", "chunk.hash must be a string");
+        string? chunker = null, positioning = null, stability = null;
+        if ((Present(ch, "chunker", out var ck) && !TryString(ck, out chunker))
+            || (Present(ch, "positioning", out var pos) && !TryString(pos, out positioning))
+            || (Present(ch, "stability", out var stab) && !TryString(stab, out stability))
+            || (Present(ch, "no_store", out var nsEl) && nsEl.ValueKind is not (JsonValueKind.True or JsonValueKind.False)))
+            return acc.Drop(index, ChunkCacheCodes.AnnotationMalformed, "malformed", "chunk.chunker / positioning / stability must be strings, no_store a boolean");
 
-        // v: required inline (ruling 12); a manifest entry inherits chunk_cache.v but may restate it.
-        bool hasV = ch.TryGetProperty("v", out var v);
-        if ((a.Inline && !hasV) || (hasV && !(v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int vi) && vi == ChunkCacheWire.Version)))
-            return acc.Drop(index, ChunkCacheCodes.VersionUnsupported, "version", "chunk.v must be 1");
-
-        if (!ch.TryGetProperty("id", out var idEl) || idEl.ValueKind != JsonValueKind.String
-            || idEl.GetString() is not { Length: > 0 } id || CountRunes(id) > ChunkCacheWire.MaxIdLength)
-            return acc.Drop(index, ChunkCacheCodes.SpanInvalid, "id_invalid", $"id must be a string of 1..{ChunkCacheWire.MaxIdLength} characters");
-
-        if (ch.TryGetProperty("positioning", out var pos) && !(pos.ValueKind == JsonValueKind.String && pos.GetString() == "isolated"))
-            return acc.Drop(index, ChunkCacheCodes.VersionUnsupported, "positioning", "v1 accepts only positioning \"isolated\"");
-
-        // Location: the part itself (inline) or `at` (manifest).
         int message = a.Message, part = a.Part, inner = a.Inner;
         WirePart? target = a.Target;
         int? start = null, end = null;
         if (!a.Inline)
         {
-            if (!ch.TryGetProperty("at", out var at) || at.ValueKind != JsonValueKind.Object
+            if (!Present(ch, "at", out var at) || at.ValueKind != JsonValueKind.Object
                 || !TryInt(at, "message", required: true, out int? mi) || !TryInt(at, "part", required: true, out int? pi)
                 || !TryInt(at, "start", required: false, out start) || !TryInt(at, "end", required: false, out end))
-                return acc.Drop(index, ChunkCacheCodes.SpanInvalid, "malformed", "at must be {message, part[, start, end]} with integer values");
-
+                return acc.Drop(index, ChunkCacheCodes.AnnotationMalformed, "malformed", "at must be {message, part[, start, end]} with integer values");
             message = mi!.Value;
             part = pi!.Value;
+        }
+
+        // 2. Version.
+        if (hasV && !(v.TryGetInt32(out int vi) && vi == ChunkCacheWire.Version))
+            return acc.Drop(index, ChunkCacheCodes.VersionUnsupported, "version", "chunk.v must be 1");
+        if (positioning is not null && positioning != "isolated")
+            return acc.Drop(index, ChunkCacheCodes.VersionUnsupported, "positioning", "v1 accepts only positioning \"isolated\"");
+
+        // 3. Id, and the chunker it names.
+        if (id is not { Length: > 0 } || CountRunes(id) > ChunkCacheWire.MaxIdLength)
+            return acc.Drop(index, ChunkCacheCodes.SpanInvalid, "id_invalid", $"id must be a string of 1..{ChunkCacheWire.MaxIdLength} characters");
+        if (chunker is not null && !ChunkCacheWire.WireChunkers.Contains(chunker))
+            return acc.Drop(index, ChunkCacheCodes.NotWireEligible, "not_wire_eligible", $"chunker {Echo(ck)} is not wire-eligible (text-first)");
+
+        // 4. Range and boundary. The part is encoded once per request, whatever the number of annotations on it.
+        if (!a.Inline)
+        {
             if (message < 0 || message >= messages.Count || part < 0 || part >= messages[message].Parts.Count)
                 return acc.Drop(index, ChunkCacheCodes.SpanInvalid, "part_out_of_range", $"at {{message {message}, part {part}}} is out of range");
             target = messages[message].Parts[part];
         }
-
         if (target is not { IsText: true, Text: { } text })
             return acc.Drop(index, ChunkCacheCodes.SpanInvalid, "non_text", "a chunk span must lie in a text part");
 
-        byte[] bytes = Encoding.UTF8.GetBytes(text);
+        var partText = state.Of(target);
+        byte[] bytes = partText.Bytes;
         int s = start ?? 0, e = end ?? bytes.Length;
         if (!(0 <= s && s < e && e <= bytes.Length))
             return acc.Drop(index, ChunkCacheCodes.SpanInvalid, "range_invalid", $"byte range [{s}, {e}) is empty or outside the part's {bytes.Length} bytes");
         if (!OnBoundary(bytes, s) || !OnBoundary(bytes, e))
             return acc.Drop(index, ChunkCacheCodes.SpanInvalid, "multibyte_boundary", $"byte range [{s}, {e}) is not on UTF-8 character boundaries");
 
-        // Overlap: the later span (document order) is dropped (ruling 1). A span that fails later checks still holds
-        // its range, as in the contract's reference parse.
+        // 5. Overlap: the later span (document order) is dropped (ruling 1). A span that then fails its hash still holds
+        //    its range, as in the contract's reference parse.
         var key = (message, part, inner);
-        if (!taken.TryGetValue(key, out var ranges))
-            taken[key] = ranges = [];
+        if (!state.Taken.TryGetValue(key, out var ranges))
+            state.Taken[key] = ranges = [];
         foreach (var (rs, re) in ranges)
             if (s < re && rs < e)
                 return acc.Drop(index, ChunkCacheCodes.SpanInvalid, "overlap", $"byte range [{s}, {e}) overlaps an earlier span");
         ranges.Add((s, e));
 
+        // 6. Hash, last: only spans that passed every cheap check are hashed, and accepted ranges never overlap.
+        HashComputations++;
         string hash = ChunkCacheWire.HashPrefix + Convert.ToHexStringLower(SHA256.HashData(bytes.AsSpan(s, e - s)));
-        if (!ch.TryGetProperty("hash", out var h) || h.ValueKind != JsonValueKind.String || !string.Equals(h.GetString(), hash, StringComparison.Ordinal))
+        if (!string.Equals(claimedHash, hash, StringComparison.Ordinal))
             return acc.Drop(index, ChunkCacheCodes.HashMismatch, "hash_mismatch", "hash does not match the received text");
 
-        string? chunker = null;
-        if (ch.TryGetProperty("chunker", out var ck) && ck.ValueKind != JsonValueKind.Null)
-        {
-            chunker = ck.ValueKind == JsonValueKind.String ? ck.GetString() : null;
-            if (chunker is null || !ChunkCacheWire.WireChunkers.Contains(chunker))
-                return acc.Drop(index, ChunkCacheCodes.NotWireEligible, "not_wire_eligible", $"chunker {ck.GetRawText()} is not wire-eligible (text-first)");
-        }
-
-        // Byte offsets to char offsets: on boundaries, the UTF-8 prefix decodes to exactly the text's prefix (a lone
-        // surrogate encodes as U+FFFD, one char either way).
-        int startChar = Encoding.UTF8.GetCharCount(bytes, 0, s);
-        int endChar = startChar + Encoding.UTF8.GetCharCount(bytes, s, e - s);
+        int startChar = partText.CharOffset(s);
+        int endChar = partText.CharOffset(e);
         string spanText = text[startChar..endChar];
 
+        // Defence in depth: the engine message must hold the span text where the mapping says.
         if (target.EngineMessage < 0 || target.EngineMessage >= engine.Count)
             return acc.Drop(index, ChunkCacheCodes.SpanInvalid, "not_carried", "the part is not carried into the prompt as text");
         var engineSpan = new EngineSpan(target.EngineMessage, target.EngineOffset + startChar, target.EngineOffset + endChar);
-        string engineContent = engine[engineSpan.EngineMessage].Content;
-        if (engineSpan.EndChar > engineContent.Length
+        string engineContent = engine[engineSpan.EngineMessage].Content ?? "";
+        if (engineSpan.StartChar < 0 || engineSpan.EndChar > engineContent.Length
             || !engineContent.AsSpan(engineSpan.StartChar, engineSpan.EndChar - engineSpan.StartChar).SequenceEqual(spanText))
             return acc.Drop(index, ChunkCacheCodes.SpanInvalid, "not_carried", "the span is not where the converter put the part's text");
 
-        bool isVolatile = ch.TryGetProperty("stability", out var stab) && stab.ValueKind == JsonValueKind.String && stab.GetString() == "volatile";
-        bool noStore = ch.TryGetProperty("no_store", out var ns) && ns.ValueKind == JsonValueKind.True;
-        return new ChunkSpanRef(message, part, s, e, id, hash, chunker, isVolatile, noStore, spanText, engineSpan, inner);
+        bool noStore = Present(ch, "no_store", out var nsv) && nsv.ValueKind == JsonValueKind.True;
+        return new ChunkSpanRef(message, part, s, e, id, hash, chunker, stability == "volatile", noStore, spanText, engineSpan, inner);
+    }
+
+    /// <summary>A property that is present and not JSON <c>null</c> (null means "use the default").</summary>
+    private static bool Present(JsonElement obj, string name, out JsonElement value) =>
+        obj.TryGetProperty(name, out value) && value.ValueKind != JsonValueKind.Null;
+
+    /// <summary>
+    /// Reads a JSON string without throwing: a lone-surrogate escape (<c>"\ud800"</c>) parses, but System.Text.Json
+    /// cannot return it as a string; that is a malformed annotation, not a server error.
+    /// </summary>
+    private static bool TryString(JsonElement e, out string? value)
+    {
+        value = null;
+        if (e.ValueKind != JsonValueKind.String)
+            return false;
+        try
+        {
+            value = e.GetString();
+            return value is not null;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryQuery(JsonElement q, IReadOnlyList<WireMessage> messages, out string? query)
+    {
+        query = null;
+        if (q.ValueKind != JsonValueKind.Object)
+            return false;
+        if (Present(q, "text", out var t))
+            return TryString(t, out query);
+        if (Present(q, "message", out var m))
+        {
+            if (m.ValueKind != JsonValueKind.Number || !m.TryGetInt32(out int mi))
+                return false;
+            if (mi >= 0 && mi < messages.Count) // out of range: the default query applies
+                query = string.Join('\n', messages[mi].Parts.Where(p => p.IsText).Select(p => p.Text));
+            return true;
+        }
+        return true;
     }
 
     private static bool TryInt(JsonElement obj, string name, bool required, out int? value)
     {
         value = null;
-        if (!obj.TryGetProperty(name, out var p) || p.ValueKind == JsonValueKind.Null)
+        if (!Present(obj, name, out var p))
             return !required;
         if (p.ValueKind != JsonValueKind.Number || !p.TryGetInt32(out int v))
             return false;
         value = v;
         return true;
+    }
+
+    /// <summary>Client JSON echoed into an error message, clipped so a body cannot inflate the response or a log.</summary>
+    private static string Echo(JsonElement e)
+    {
+        string raw = e.GetRawText();
+        return raw.Length <= MaxEchoChars ? raw : raw[..MaxEchoChars] + "…";
     }
 
     private static bool OnBoundary(byte[] bytes, int i) => i == 0 || i == bytes.Length || (bytes[i] & 0xC0) != 0x80;
@@ -422,19 +615,6 @@ public static class ChunkAnnotationParser
         "auto" => ChunkPolicy.Auto,
         _ => null,
     };
-
-    /// <summary><c>query.text</c>, or the text parts of wire message <c>query.message</c>; null for the default.</summary>
-    private static string? QueryOf(JsonElement cc, IReadOnlyList<WireMessage> messages)
-    {
-        if (!cc.TryGetProperty("query", out var q) || q.ValueKind != JsonValueKind.Object)
-            return null;
-        if (q.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String)
-            return t.GetString();
-        if (q.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.Number && m.TryGetInt32(out int mi)
-            && mi >= 0 && mi < messages.Count)
-            return string.Join('\n', messages[mi].Parts.Where(p => p.IsText).Select(p => p.Text));
-        return null;
-    }
 
     /// <summary>The last engine message with role <c>user</c> (Anthropic tool results are <c>tool</c> messages there).</summary>
     private static string? LastUserText(IReadOnlyList<ChatMessage> engine)

@@ -1,7 +1,7 @@
 namespace DotLLM.Server.ChunkCache;
 
 /// <summary>Constants of the <c>chunk_cache</c> wire convention, v1 (spec §5.2, §5.3).</summary>
-public static class ChunkCacheWire
+internal static class ChunkCacheWire
 {
     /// <summary>The only convention version this server speaks.</summary>
     public const int Version = 1;
@@ -30,7 +30,7 @@ public static class ChunkCacheWire
 }
 
 /// <summary>The requested reuse policy (spec §5.5). Only <see cref="Exact"/> and <see cref="Shadow"/> run in v1.</summary>
-public enum ChunkPolicy
+internal enum ChunkPolicy
 {
     /// <summary>Output identical to the unannotated request (the default).</summary>
     Exact,
@@ -57,7 +57,7 @@ public enum ChunkPolicy
 /// <param name="EngineMessage">Index into the converter's output.</param>
 /// <param name="StartChar">First char of the span in that message's content.</param>
 /// <param name="EndChar">One past the last char.</param>
-public readonly record struct EngineSpan(int EngineMessage, int StartChar, int EndChar);
+internal readonly record struct EngineSpan(int EngineMessage, int StartChar, int EndChar);
 
 /// <summary>An accepted chunk annotation, validated against the text the server received.</summary>
 /// <param name="Message">Wire index into the request's <c>messages</c>.</param>
@@ -74,12 +74,21 @@ public readonly record struct EngineSpan(int EngineMessage, int StartChar, int E
 /// <param name="InnerPart">
 /// Anthropic only: index of a text block inside a <c>tool_result</c>'s content array (inline placement), else -1.
 /// </param>
-public sealed record ChunkSpanRef(
+internal sealed record ChunkSpanRef(
     int Message, int Part, int StartByte, int EndByte, string Id, string Hash, string? Chunker, bool Volatile,
-    bool NoStore, string Text, EngineSpan Engine, int InnerPart = -1);
+    bool NoStore, string Text, EngineSpan Engine, int InnerPart = -1)
+{
+    // Never print the span text or its hash (spec 10: chunk content stays out of logs).
+    private bool PrintMembers(System.Text.StringBuilder builder)
+    {
+        builder.Append(System.Globalization.CultureInfo.InvariantCulture,
+            $"Message = {Message}, Part = {Part}, InnerPart = {InnerPart}, StartByte = {StartByte}, EndByte = {EndByte}, Engine = {Engine}, TextLength = {Text.Length}");
+        return true;
+    }
+}
 
 /// <summary>A warning code and how many annotations (or requests, for request-level codes) it covers.</summary>
-public sealed record ChunkWarning(string Code, int Count);
+internal sealed record ChunkWarning(string Code, int Count);
 
 /// <summary>
 /// Why one annotation was dropped. <see cref="Index"/> counts annotations in document order, inline first then
@@ -88,10 +97,10 @@ public sealed record ChunkWarning(string Code, int Count);
 /// <c>hash_mismatch</c>, <c>id_invalid</c>, <c>malformed</c>, <c>version</c>, <c>positioning</c>,
 /// <c>not_wire_eligible</c>, <c>too_many</c>, <c>not_carried</c>).
 /// </summary>
-public sealed record ChunkDefect(int Index, string Code, string Kind);
+internal sealed record ChunkDefect(int Index, string Code, string Kind);
 
 /// <summary>A strict-mode error: the HTTP status, the error type and the §5.8 code.</summary>
-public sealed record ChunkCacheError(int Status, string Type, string Code, string Message);
+internal sealed record ChunkCacheError(int Status, string Type, string Code, string Message);
 
 /// <summary>
 /// The parsed <c>chunk_cache</c> annotations of one request. Produced only with <c>--chunk-cache</c> on and at least
@@ -105,7 +114,7 @@ public sealed record ChunkCacheError(int Status, string Type, string Code, strin
 /// <param name="Namespace">The store namespace, from the caller's credentials (never from the body).</param>
 /// <param name="Warnings">Warning codes with counts, in order of first occurrence.</param>
 /// <param name="Error">With <see cref="Strict"/>: the error for the first defect in document order; else null.</param>
-public sealed record ParsedChunkRequest(
+internal sealed record ParsedChunkRequest(
     ChunkPolicy Requested, IReadOnlyList<ChunkSpanRef> Spans, string? QueryText, bool Strict, string Report,
     string Namespace, IReadOnlyList<ChunkWarning> Warnings, ChunkCacheError? Error)
 {
@@ -120,4 +129,12 @@ public sealed record ParsedChunkRequest(
 
     /// <summary>Every dropped annotation with its cause, in document order.</summary>
     public IReadOnlyList<ChunkDefect> Defects { get; init; } = [];
+
+    // Never print the namespace, the query or span text (spec 10); counts and codes only.
+    private bool PrintMembers(System.Text.StringBuilder builder)
+    {
+        builder.Append(System.Globalization.CultureInfo.InvariantCulture,
+            $"Requested = {Requested}, Spans = {Spans.Count}, Annotated = {Annotated}, Strict = {Strict}, Report = {Report}, Warnings = [{string.Join(", ", Warnings.Select(w => $"{w.Code}x{w.Count}"))}], Error = {Error?.Code}");
+        return true;
+    }
 }

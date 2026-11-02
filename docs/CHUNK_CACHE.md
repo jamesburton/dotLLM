@@ -10,8 +10,8 @@ request and response is what it was before the convention, for any body.
 
 | flag | default | meaning |
 |---|---|---|
-| `--chunk-cache` | off | read `chunk_cache` annotations on `/v1/chat/completions` and `/v1/messages`. Off: the annotations are never read; the body behaves exactly as without them (pinned over HTTP by `ChunkCacheFlagHttpTests`) |
-| `--chunk-cache-max-chunks <n>` | 4096 | most annotations per request (≥ 1); the rest are dropped with `chunk_too_many` |
+| `--chunk-cache` | off | parse and validate `chunk_cache` annotations on `/v1/chat/completions` and `/v1/messages` (reuse arrives with the next server tasks; today no response changes). Off: the annotations are never read; the body behaves exactly as without them (pinned over HTTP by `ChunkCacheFlagHttpTests`) |
+| `--chunk-cache-max-chunks <n>` | 4096 | most annotations read per request (≥ 1; no upper bound, so `int.MaxValue` disables the cap); the rest are counted from the array length and dropped with `chunk_too_many` without being read |
 
 Both exist on `dotllm serve` and on `ServerOptions.Parse` (`ServerOptions.ChunkCache`).
 
@@ -21,6 +21,9 @@ The parser reads the request and nothing else: no store, no tokenizer, no reuse.
 `ParsedChunkRequest` (accepted spans, warnings with counts, the strict-mode error, the request options), or returns null
 when the flag is off or the request carries no annotation. **It is not yet called by the endpoints**: the next server
 task applies the parse (strict 400s, the `chunk_cache` response object); until then the flag changes no response.
+**Packaging:** this step does not ship alone: the parser, span location and `exact` / `shadow` execution (plan Tasks 10,
+11 and 13) go upstream as one PR, so the flag does something when it is merged. The parser and its records are
+`internal` until then.
 
 ### Where a span can be
 
@@ -40,33 +43,59 @@ exactly: text blocks joined with one `'\n'` (written only once text has accumula
 becoming its own `tool` message, the text after it starting a new message at offset 0, a `tool_result` content array
 joined with `'\n'`. The parser then checks that the engine message holds the span text at that position.
 
-### Validation, in order (one defect per annotation)
+### Validation, in order (one defect per annotation; contract rulings 23–32 and the Task 10 review amendments)
 
-1. Request level: `chunk_cache` not an object, or `v` other than 1 → `chunk_version_unsupported`, nothing accepted; an
-   unknown `policy` → `chunk_policy_unavailable` (`exact` applies, spans kept); a `namespace` other than the caller's →
-   `chunk_namespace_ignored` (spans kept); `chunks` not an array →
-   `chunk_span_invalid`; inline and manifest placements together → `chunk_manifest_conflict`, served unannotated (an
-   options-only `chunk_cache` next to inline annotations is not a conflict); more than `--chunk-cache-max-chunks` →
-   `chunk_too_many`, the first *n* in document order kept.
-2. Per annotation, in document order (inline first, then manifest): not an object, `at` malformed → `chunk_span_invalid`;
-   inline without `v`, or `v` ≠ 1 → `chunk_version_unsupported`; `id` not a string of 1–256 characters (Unicode scalar
-   values) → `chunk_span_invalid`; `positioning` other than `isolated` → `chunk_version_unsupported`; message or part out
-   of range, a non-text part, an empty or out-of-range byte range, an offset inside a multi-byte character, an overlap
-   with an earlier span of the same part (the later one is dropped) → `chunk_span_invalid`; `hash` ≠ `"sha256:"` +
-   lowercase hex of the span's UTF-8 bytes (decoded JSON text, no normalisation: CRLF stays CRLF; a lone surrogate
-   hashes as U+FFFD) → `chunk_hash_mismatch`; a `chunker` outside the wire-eligible list (`symbol-512` today) →
-   `chunk_not_wire_eligible` (warning only).
+1. Request level. Structural defects (ruling 23) are `chunk_annotation_malformed`: `chunk_cache` not an object or `chunks`
+   not an array (nothing accepted); a wrong JSON type for `v`, `strict`, `policy`, `namespace`, `report`, `on_miss`,
+   `min_chunk_tokens` (or a negative value) or `query`; a string System.Text.Json cannot decode. `v` other than 1 →
+   `chunk_version_unsupported` (nothing accepted); an unknown `policy` name → `chunk_policy_unavailable` (`exact`
+   applies, spans kept); a `namespace` other than the caller's → `chunk_namespace_ignored` (spans kept); unknown
+   `report` / `on_miss` values fall back to the default silently. Inline and manifest placements together →
+   `chunk_manifest_conflict`, served unannotated (an options-only `chunk_cache` next to inline annotations is not a
+   conflict). More than `--chunk-cache-max-chunks` annotations → `chunk_too_many`: the first *n* in document order are
+   read, the rest are counted from the array length and never read.
+2. Per annotation, in this order (amended ruling 24):
+   1. **structure** → `chunk_annotation_malformed`: not an object; inline without `v`; `v` not a number; `id` or `hash`
+      missing or not a string; `chunker` / `positioning` / `stability` not strings; `no_store` not a boolean; `at` not
+      `{message, part[, start, end]}` with integers; any string that cannot be decoded (a lone-surrogate escape);
+   2. **version** → `chunk_version_unsupported`: `v` ≠ 1, or `positioning` other than `isolated`;
+   3. **id** → `chunk_span_invalid`: not 1–256 characters (Unicode scalar values); then the **chunker**: a name outside
+      the wire-eligible list (`symbol-512` today) → `chunk_not_wire_eligible` (ruling 26: a warning, 400 when strict);
+   4. **range / boundary** → `chunk_span_invalid`: message or part out of range, a non-text part, an empty or
+      out-of-range byte range, an offset inside a multi-byte character;
+   5. **overlap** → `chunk_span_invalid`: overlaps an earlier span of the same part (the later one is dropped; a span
+      that then fails its hash still holds its range);
+   6. **hash**, last → `chunk_hash_mismatch`: not `"sha256:"` + lowercase hex of the span's UTF-8 bytes (decoded JSON
+      text, no normalisation: CRLF stays CRLF);
+   7. a span the engine message does not hold at the mapped position → `chunk_span_invalid` (defect kind
+      `not_carried`; a converter/mapping bug guard).
 3. Non-strict: one warning per code with the number of annotations (or requests) it covers; a dropped span is plain
-   text. `strict: true`: `Error` is the first defect in document order (request-level first): `400
-   invalid_request_error` with the code (`chunk_store_unavailable` alone is `503 api_error`; nothing is 422).
+   text. `strict: true`: `Error` is the first defect in document order (amended ruling 4: request-level first, then
+   inline annotations in (message, part) order, then manifest entries in array order): `400 invalid_request_error` with
+   the code (`chunk_store_unavailable` alone is `503 api_error`; nothing is 422). Only `chunk_ignored_too_short`,
+   `chunk_encode_skipped` and `chunk_encode_queued` are never errors.
+
+**Lone surrogates (ruling 17).** In-process callers only: a string with a lone surrogate hashes as UTF-8 with U+FFFD.
+Over HTTP it cannot happen: System.Text.Json parses a lone-surrogate escape but refuses to return it as a string, so
+message text with one fails before the parser (as it always did), and an annotation field with one is
+`chunk_annotation_malformed`, never an exception.
+
+**Cost bounds.** The parser never throws on body content and does bounded work: the manifest is cut at its array length
+before any entry is read; each annotated part is encoded to UTF-8 once per request, with a byte-to-char checkpoint table
+(one per 1,024 chars); overlapping spans are rejected before hashing, so the bytes hashed per request never exceed the
+request's own text (4,096 whole-part spans on a 4 MiB part hash once: `CostBound_*` tests). An unannotated Anthropic
+request is detected by a pre-scan and never converted twice.
+
+**`report: per_chunk`** is accepted from any caller here; restricting it to an authenticated caller in its own
+namespace (§10) is the authentication task's job.
 
 Request options: `policy` (`exact` default; `balanced` / `fast` / `auto` parse to their own values and are degraded
 later), `strict`, `report` (`summary` default), `min_chunk_tokens` (32), `on_miss` (`prefill`), `query` (`{text}` or
 `{message}`; default: the last engine message with role `user`, so Anthropic tool results never count as the query).
-**Namespace.** The store namespace is always server-assigned: the parser takes the caller's namespace as an argument
-(the API key's namespace once authentication exists; until then every caller gets the default, `""`). A body
-`chunk_cache.namespace` equal to the caller's own is accepted silently; any other value (another name, a non-string) is
-ignored with `chunk_namespace_ignored` (strict: `400 invalid_request_error` with that code), and the spans stay. The
+**Namespace.** The store namespace is always server-assigned: the parser takes the caller's namespace as a
+**required** argument (the API key's namespace once authentication exists; until then callers pass the default, `""`).
+A body `chunk_cache.namespace` equal to the caller's own is accepted silently; another name is
+ignored with `chunk_namespace_ignored` (strict: `400 invalid_request_error` with that code), and the spans stay (a non-string is `chunk_annotation_malformed`). The
 namespace's format is validated where it is assigned (the authentication step), not here.
 
 The contract's request fixtures are copied byte for byte under `tests/DotLLM.Tests.Unit/ChunkCache/Fixtures/v1/`
