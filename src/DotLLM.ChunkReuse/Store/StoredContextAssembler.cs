@@ -75,6 +75,8 @@ public sealed record StoredAssembly(ChunkedContext Context, AssemblyStats Stats,
 /// <see cref="Backend"/> is rejected and replaced like any other wrong entry, so CPU and Vulkan K/V never mix (by key, and by the
 /// <c>.ckv</c> header tag). The constructor and <see cref="ForModel(ModelConfig, string, string, string)"/> without a backend mean the
 /// CPU backend (<see cref="CpuChunkBackend"/>), with the same fingerprint and keys as before the backend seam existed.
+/// Each call works in one store partition (<see cref="ChunkNamespace"/>; the <c>namespace</c> argument of <see cref="Assemble"/>
+/// and <see cref="KeyOf"/>), hashed into every key: one namespace's entries are invisible to another's lookups.
 /// The instance holds no mutable state, so concurrent calls are safe as long as each uses its own <see cref="IModel"/> (a CPU model's
 /// forward is not re-entrant); several calls may share one store root.
 /// </para>
@@ -163,11 +165,14 @@ public sealed class StoredContextAssembler
     /// <summary>The store key of a chunk with <paramref name="tokenIds"/> for a model with <paramref name="config"/>.</summary>
     /// <param name="config">Model configuration (RoPE parameters).</param>
     /// <param name="tokenIds">The chunk's token ids.</param>
+    /// <param name="namespace">Store partition (<see cref="ChunkNamespace"/>); <see cref="ChunkNamespace.Default"/> by default.</param>
     /// <returns>The key (<see cref="ChunkPositioning.Isolated"/>).</returns>
-    public ChunkKey KeyOf(ModelConfig config, ReadOnlySpan<int> tokenIds)
+    public ChunkKey KeyOf(ModelConfig config, ReadOnlySpan<int> tokenIds, string @namespace = ChunkNamespace.Default)
     {
         ArgumentNullException.ThrowIfNull(config);
-        return ChunkKey.Create(ModelFingerprint, TokenizerId, RopeParameters.FromConfig(config), Backend, KvDtype.F32, tokenIds);
+        ArgumentNullException.ThrowIfNull(@namespace);
+        return ChunkKey.Create(ModelFingerprint, TokenizerId, RopeParameters.FromConfig(config), Backend, KvDtype.F32, tokenIds,
+            @namespace: @namespace);
     }
 
     /// <summary>
@@ -183,16 +188,19 @@ public sealed class StoredContextAssembler
     /// <param name="store">The chunk store.</param>
     /// <param name="destination">Optional cache of the backend to append to (CPU: exact host-F32 <c>SimpleKvCache</c>).</param>
     /// <param name="query">Tokens that follow the context, recorded in <see cref="StoredAssembly.Context"/>.</param>
+    /// <param name="namespace">Store partition every chunk is looked up and stored in (<see cref="ChunkNamespace"/>; the
+    /// <see cref="ChunkNamespace.Default"/> partition by default). Entries of another namespace are never hits, rejects or evictions.</param>
     /// <returns>The context, the counts and the entry used for each chunk.</returns>
     /// <exception cref="ArgumentException">There are no chunks, a chunk is null or empty, the model does not match a
     /// <see cref="ForModel(ModelConfig, string, string, string)"/> identity, or the chunks do not fit the destination.</exception>
     /// <exception cref="NotSupportedException">The model's RoPE variant or the destination cache is not supported.</exception>
     public StoredAssembly Assemble(IReadOnlyList<Chunk> chunks, IModel model, IChunkStore store, IKvCache? destination = null,
-        ReadOnlySpan<int> query = default)
+        ReadOnlySpan<int> query = default, string @namespace = ChunkNamespace.Default)
     {
         ArgumentNullException.ThrowIfNull(chunks);
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(store);
+        ArgumentNullException.ThrowIfNull(@namespace);
 
         // Validates the chunks (non-empty list, no null or empty chunk) before the store is touched.
         var tokenIds = new int[chunks.Count][];
@@ -226,7 +234,7 @@ public sealed class StoredContextAssembler
         for (int c = 0; c < chunks.Count; c++)
         {
             int[] ids = tokenIds[c];
-            ChunkKey key = KeyOf(config, ids);
+            ChunkKey key = KeyOf(config, ids, @namespace);
             if (resolved.TryGetValue(key, out ChunkKvEntry? known))
             {
                 entries[c] = known;

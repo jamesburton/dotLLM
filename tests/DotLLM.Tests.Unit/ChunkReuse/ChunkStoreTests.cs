@@ -1,6 +1,7 @@
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using DotLLM.ChunkReuse;
+using DotLLM.ChunkReuse.CodeCorpus;
 using DotLLM.ChunkReuse.Store;
 using DotLLM.Core.Configuration;
 using Xunit;
@@ -80,14 +81,103 @@ public sealed class ChunkStoreTests : IDisposable
                         ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, [1]));
     }
 
+    // chunk-key/v3 (before the namespace field) of ChunkStoreTests' default inputs; v3 stores are rebuilt, never read.
+    private const string GoldenV3Key = "b0f13424a15549bb98aeff929c34318dbb47586ed3056d1dc177a0e6ef1c80de";
+
     [Fact]
-    public void Key_GoldenValue_PinsTheEncoding()
+    public void Key_DefaultNamespace_GoldenV4()
     {
         // Pins the canonical encoding (scheme string, field order, widths, endianness). An accidental change would orphan every
         // persistent store (misses, not wrong hits); a deliberate one bumps the scheme string and updates this value.
+        // chunk-key/v4 hashes the namespace (length-prefixed, right after the scheme) even when it is the default "", so the
+        // default namespace never collapses to the v3 encoding.
         ChunkKey key = ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens);
-        // Cross-checked when pinned by an independent re-implementation of the encoding (Python hashlib/struct, 2026-11-02).
-        Assert.Equal("b0f13424a15549bb98aeff929c34318dbb47586ed3056d1dc177a0e6ef1c80de", key.Hex);
+        // Both values cross-checked when pinned by an independent re-implementation of the encoding (Python hashlib/struct,
+        // 2026-11-02), which also reproduces GoldenV3Key under the v3 encoding.
+        Assert.Equal("8be78abfcdcf2194b9cf662cdc6e1384d1d0808c5f492b720d65ce487935cd69", key.Hex);
+        Assert.Equal(key, ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: ChunkNamespace.Default));
+        Assert.Equal(key, ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: ""));
+        Assert.NotEqual(GoldenV3Key, key.Hex);
+        Assert.Equal("2c4b35eac74ee8c32a65c5974f92fba80a4880b8024b21a935b8b79621be3a41",
+            ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: "tenant-a").Hex);
+    }
+
+    [Fact]
+    public void Key_DiffersByNamespace()
+    {
+        ChunkKey def = ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens);
+        ChunkKey a = ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: "tenant-a");
+        ChunkKey b = ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: "tenant-b");
+        ChunkKey k1 = ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: ChunkNamespace.ForApiKey("key-1"));
+        ChunkKey k2 = ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: ChunkNamespace.ForApiKey("key-2"));
+        Assert.Equal(5, new[] { def, a, b, k1, k2 }.Distinct().Count());
+        // Same namespace, same key.
+        Assert.Equal(a, ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: new string("tenant-a".AsSpan())));
+
+        // Length-prefixed: moving characters between the namespace and the fingerprint (the next field) changes the key.
+        Assert.NotEqual(ChunkKey.Create("b", Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: "a"),
+                        ChunkKey.Create("ab", Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: ""));
+
+        // Another namespace is a store miss, never a hit on the other tenant's entry.
+        var store = new FileChunkStore(_root);
+        store.Put(a, NewEntry(Tokens, Fingerprint, layers: 2, stride: 4, seed: 1));
+        foreach (ChunkKey other in new[] { def, b, k1 })
+        {
+            Assert.False(store.Contains(other));
+            Assert.False(store.TryGet(other, out _));
+        }
+        Assert.True(store.Contains(a));
+
+        Assert.Throws<ArgumentNullException>(() => ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: null!));
+    }
+
+    [Fact]
+    public void ForApiKey_IsStable_AndNeverEqualsDefault()
+    {
+        // "k-" + the first 16 lowercase hex of SHA-256(UTF-8 key); golden cross-checked with Python hashlib (2026-11-02).
+        Assert.Equal("k-e0dbaa0c6455768b", ChunkNamespace.ForApiKey("sk-test-123"));
+        Assert.Equal(ChunkNamespace.ForApiKey("sk-test-123"), ChunkNamespace.ForApiKey(new string("sk-test-123".AsSpan())));
+        Assert.Equal("k-2bb80d537b1da3e3", ChunkNamespace.ForApiKey("secret"));
+        Assert.Equal("", ChunkNamespace.Default);
+        foreach (string apiKey in new[] { "sk-test-123", "secret", " ", "é" })
+        {
+            string ns = ChunkNamespace.ForApiKey(apiKey);
+            Assert.NotEqual(ChunkNamespace.Default, ns);
+            Assert.Matches("^k-[0-9a-f]{16}$", ns); // a digest, never the key itself
+        }
+        Assert.NotEqual(ChunkNamespace.ForApiKey("sk-test-123"), ChunkNamespace.ForApiKey("sk-test-124"));
+        Assert.Throws<ArgumentNullException>(() => ChunkNamespace.ForApiKey(null!));
+        Assert.Throws<ArgumentException>(() => ChunkNamespace.ForApiKey("")); // no key: the caller uses Default
+    }
+
+    [Fact]
+    public void Index_SavedUnderOtherNamespace_LoadsEmptyWithNote()
+    {
+        // The index producer identity is keyOf([]), which includes the namespace: an index saved under one namespace is not
+        // trusted under another (its keys would point at the other tenant's entries).
+        ChunkKey KeyIn(string ns, ReadOnlySpan<int> ids) => ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, ids, @namespace: ns);
+        string nsA = ChunkNamespace.ForApiKey("key-a");
+        string nsB = ChunkNamespace.ForApiKey("key-b");
+        var chunker = new FixedSizeChunker(new CharTokenizer(), chunkTokens: 10);
+        var files = new[] { new SourceFile("A.txt", "012345678\nAAAAAAAAA\n") };
+        string path = ChunkIndex.DefaultPath(_root, chunker.Name);
+        Directory.CreateDirectory(_root);
+
+        var index = new ChunkIndex(ids => KeyIn(nsA, ids));
+        index.Update(files, chunker);
+        Assert.Equal(2, index.ChunksOf("A.txt").Count);
+        index.Save(path);
+
+        ChunkIndex same = ChunkIndex.Load(path, ids => KeyIn(nsA, ids));
+        Assert.Null(same.LoadNote);
+        Assert.Equal(index.ChunksOf("A.txt"), same.ChunksOf("A.txt"));
+
+        foreach (string other in new[] { nsB, ChunkNamespace.Default })
+        {
+            ChunkIndex loaded = ChunkIndex.Load(path, ids => KeyIn(other, ids));
+            Assert.NotNull(loaded.LoadNote);
+            Assert.Empty(loaded.Paths);
+        }
     }
 
     [Fact]
@@ -101,6 +191,8 @@ public sealed class ChunkStoreTests : IDisposable
         Assert.Equal(a, ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, ChunkReuseSchema.KvOutputVersion));
         // The default positioning is Isolated.
         Assert.Equal(a, ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, positioning: ChunkPositioning.Isolated));
+        // The default namespace is ChunkNamespace.Default.
+        Assert.Equal(a, ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: ChunkNamespace.Default));
         Assert.Equal(64, a.Hex.Length);
         Assert.Matches("^[0-9a-f]{64}$", a.Hex);
     }
@@ -357,7 +449,8 @@ public sealed class ChunkStoreTests : IDisposable
 
     // A version-1 file (no backend tag) as FileChunkStore wrote it before format version 2: tokens [3, 17], one layer, stride 1,
     // K [1, -2], V [0.5, 4], fingerprint "fp-model-a", under GoldenV1Key. Captured from the store at dotLLM aa11975a and re-derived
-    // byte for byte from the documented v1 layout with Python struct (2026-11-02).
+    // byte for byte from the documented v1 layout with Python struct (2026-11-02). GoldenV1Key is the chunk-key/v3 key of those
+    // inputs (v1 files were written under v3 keys); the test places the file under that key's name.
     private const string GoldenV1Key = "121e11e83c5294bccd77b5be9ca1de2568a677c018039dbced6ed29896645ca4";
     private const string GoldenV1Hex =
         "434b5653010000000000000000000000"
@@ -373,8 +466,8 @@ public sealed class ChunkStoreTests : IDisposable
         // assembler), never read as "cpu".
         Assert.Equal(2, FileChunkStore.FormatVersion);
         int[] tokens = [3, 17];
-        ChunkKey key = ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, tokens);
-        Assert.Equal(GoldenV1Key, key.Hex);
+        var key = new ChunkKey(GoldenV1Key); // a v3 key; under chunk-key/v4 these inputs key elsewhere
+        Assert.NotEqual(key, ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, tokens));
         byte[] v1 = Convert.FromHexString(GoldenV1Hex);
         Assert.Equal(142, v1.Length);
 

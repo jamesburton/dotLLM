@@ -587,10 +587,53 @@ public sealed class StoredAssemblyTests : IDisposable
 
     // ------------------------------------------------------------------------------------------------ backend tag (Phase I Task 1, L4)
 
-    // Pinned before the backend seam was merged (dotLLM aa11975a, CPU only): the CPU fingerprint and key of the tiny model are
-    // unchanged by it, so CPU stores written before format version 2 differ only in the file format, not in their keys.
+    // The fingerprint was pinned before the backend seam was merged (dotLLM aa11975a, CPU only) and is unchanged by it. The key
+    // was pinned there too as chunk-key/v3 (b7ee7e3b...); Phase I Task 2 (L8) moved keys to chunk-key/v4 (namespace field), so it
+    // is now the v4 key of the same inputs in the default namespace, derived by an independent Python re-implementation of the
+    // encoding that reproduces the v3 value from the same inputs (RoPE dim 16, theta 100, NeoX).
     private const string GoldenCpuFingerprint = "b724e6231aebff3569a81501051d493e3b81fbacf26377d5ea52e5e5c9bbbf90";
-    private const string GoldenCpuKeyOfTokA = "b7ee7e3b0d140948eb5172b2611978f8853ea040fd7504b1852361a27081ac6e";
+    private const string GoldenCpuKeyOfTokA = "281f606930c15d50fe837cc871d6864fe11f46591ca18b7859b7b7ec74a90d81";
+
+    // ------------------------------------------------------------------------------------------------ namespace (Phase I Task 2, L8)
+
+    [Fact]
+    public void Assemble_OtherNamespace_AllMisses()
+    {
+        // Namespaces partition the store: entries written in one are never hits in another (nor rejected or evicted there), and
+        // each namespace hits its own entries afterwards.
+        using var tiny = TinyModel.Load(_scratch, seed: 1);
+        var assembler = new StoredContextAssembler(tiny.Fingerprint, Tokenizer);
+        string ns = ChunkNamespace.ForApiKey("key-a");
+        var rope = RopeParameters.FromConfig(tiny.Config);
+        Assert.Equal(ChunkKey.Create(tiny.Fingerprint, Tokenizer, rope, "cpu", KvDtype.F32, TokA, @namespace: ns), assembler.KeyOf(tiny.Config, TokA, ns));
+        Assert.Equal(assembler.KeyOf(tiny.Config, TokA), assembler.KeyOf(tiny.Config, TokA, ChunkNamespace.Default));
+        Assert.NotEqual(assembler.KeyOf(tiny.Config, TokA), assembler.KeyOf(tiny.Config, TokA, ns));
+
+        var store = new DictionaryStore();
+        Assert.Equal(new AssemblyStats(0, 3, TokA.Length + TokB.Length + TokC.Length, 0), assembler.Assemble(Context3, tiny.Model, store).Stats);
+        Assert.Equal(new AssemblyStats(3, 0, 0, 0), assembler.Assemble(Context3, tiny.Model, store).Stats);
+
+        using SimpleKvCache cache = NewCache(tiny);
+        StoredAssembly other = assembler.Assemble(Context3, tiny.Model, store, cache, @namespace: ns);
+        Assert.Equal(new AssemblyStats(0, 3, TokA.Length + TokB.Length + TokC.Length, 0), other.Stats);
+        Assert.Equal(0, other.Rejected);
+        Assert.Empty(store.Evicted);
+        Assert.Equal(6, store.Keys().Count());
+        foreach (Chunk c in Context3) Assert.True(store.Contains(assembler.KeyOf(tiny.Config, c.TokenIds, ns)));
+        Assert.Equal(TokA.Length + TokB.Length + TokC.Length, cache.CurrentLength);
+
+        Assert.Equal(new AssemblyStats(3, 0, 0, 0), assembler.Assemble(Context3, tiny.Model, store, @namespace: ns).Stats);
+        Assert.Equal(new AssemblyStats(3, 0, 0, 0), assembler.Assemble(Context3, tiny.Model, store).Stats);
+        Assert.Equal(new AssemblyStats(0, 3, TokA.Length + TokB.Length + TokC.Length, 0),
+            assembler.Assemble(Context3, tiny.Model, store, @namespace: ChunkNamespace.ForApiKey("key-b")).Stats);
+
+        // A null namespace is refused before the store is touched.
+        var untouched = new DictionaryStore();
+        Assert.Throws<ArgumentNullException>(() => assembler.Assemble(Context3, tiny.Model, untouched, @namespace: null!));
+        Assert.Throws<ArgumentNullException>(() => assembler.KeyOf(tiny.Config, TokA, null!));
+        Assert.Equal(0, untouched.Gets);
+        Assert.Empty(untouched.Keys());
+    }
 
     [Fact]
     public void StoreHeader_PersistsBackendTag()

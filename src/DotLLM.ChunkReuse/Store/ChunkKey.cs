@@ -37,16 +37,16 @@ public enum ChunkPositioning
 }
 
 /// <summary>
-/// Content address of one encoded chunk: SHA-256 (lowercase hex) over every input that changes the chunk's K/V. Two chunks get
-/// the same key only when producer and tokens are identical; the key holds no file path, so identical chunk text in two files
-/// shares one entry. Entries an assembler places must be <see cref="ChunkPositioning.Isolated"/> encodes (<see cref="ChunkEncoder"/>
+/// Content address of one encoded chunk: SHA-256 (lowercase hex) over every input that changes the chunk's K/V, plus the store
+/// partition (<see cref="ChunkNamespace"/>). Two chunks get the same key only when namespace, producer and tokens are identical;
+/// the key holds no file path, so identical chunk text in two files of one namespace shares one entry. Entries an assembler places must be <see cref="ChunkPositioning.Isolated"/> encodes (<see cref="ChunkEncoder"/>
 /// at <c>0..n-1</c>, no preceding context); K/V computed with context belong under a <see cref="ChunkPositioning.Contextual"/> key.
 /// </summary>
 /// <param name="Hex">64 lowercase hex characters.</param>
 public readonly record struct ChunkKey(string Hex)
 {
     // Bumped when the canonical encoding below changes; old keys then simply never match.
-    private const string Scheme = "chunk-key/v3"; // v3: positioning
+    private const string Scheme = "chunk-key/v4"; // v3: positioning; v4: namespace
 
     /// <summary>Computes the key.</summary>
     /// <param name="modelFingerprint">
@@ -60,18 +60,23 @@ public readonly record struct ChunkKey(string Hex)
     /// <param name="tokenIds">The chunk's token ids.</param>
     /// <param name="kvOutputVersion">K/V schema version (<see cref="ChunkReuseSchema.KvOutputVersion"/>); callers pass the default except in tests.</param>
     /// <param name="positioning">How the K/V were computed; store entries are <see cref="ChunkPositioning.Isolated"/> encodes.</param>
+    /// <param name="namespace">Store partition (<see cref="ChunkNamespace"/>): <see cref="ChunkNamespace.Default"/> for a single-user
+    /// store, <see cref="ChunkNamespace.ForApiKey"/> per API key. Always hashed, so equal inputs in two namespaces never share a key.</param>
     /// <returns>The key.</returns>
     public static ChunkKey Create(string modelFingerprint, string tokenizerId, RopeParameters rope, string backend, KvDtype kvDtype,
-        ReadOnlySpan<int> tokenIds, int kvOutputVersion = ChunkReuseSchema.KvOutputVersion, ChunkPositioning positioning = ChunkPositioning.Isolated)
+        ReadOnlySpan<int> tokenIds, int kvOutputVersion = ChunkReuseSchema.KvOutputVersion, ChunkPositioning positioning = ChunkPositioning.Isolated,
+        string @namespace = ChunkNamespace.Default)
     {
         ArgumentNullException.ThrowIfNull(modelFingerprint);
         ArgumentNullException.ThrowIfNull(tokenizerId);
         ArgumentException.ThrowIfNullOrEmpty(backend);
+        ArgumentNullException.ThrowIfNull(@namespace);
 
         // Canonical encoding: length-prefixed UTF-8 strings and fixed-width little-endian integers, so no value can forge a
-        // field boundary.
+        // field boundary. The namespace is always written, the default "" as a zero length, so no namespace collapses to v3.
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         AppendString(hash, Scheme);
+        AppendString(hash, @namespace);
         AppendString(hash, modelFingerprint);
         AppendString(hash, tokenizerId);
         AppendInt(hash, rope.RopeDim);
