@@ -1084,6 +1084,33 @@ public sealed class ChunkAnnotationParserTests
         Assert.Null(ChunkAnnotationParser.Parse(request, On, Ns));
     }
 
+    /// <summary>
+    /// The codes are wire strings (spec §5.8, rulings 23, 26, 32): pinned literally, because every other test compares
+    /// against the constants and could not see a constant with the wrong value. Also pins which codes are warnings only.
+    /// </summary>
+    [Fact]
+    public void Codes_AreTheSpecStrings()
+    {
+        Assert.Equal(
+            ["chunk_version_unsupported", "chunk_hash_mismatch", "chunk_span_invalid", "chunk_manifest_conflict",
+             "chunk_template_altered", "chunk_special_tokens", "chunk_model_unsupported", "chunk_policy_unavailable",
+             "chunk_too_many", "chunk_store_unavailable", "chunk_namespace_ignored", "chunk_annotation_malformed",
+             "chunk_not_wire_eligible", "chunk_ignored_too_short", "chunk_encode_skipped", "chunk_encode_queued"],
+            [ChunkCacheCodes.VersionUnsupported, ChunkCacheCodes.HashMismatch, ChunkCacheCodes.SpanInvalid,
+             ChunkCacheCodes.ManifestConflict, ChunkCacheCodes.TemplateAltered, ChunkCacheCodes.SpecialTokens,
+             ChunkCacheCodes.ModelUnsupported, ChunkCacheCodes.PolicyUnavailable, ChunkCacheCodes.TooMany,
+             ChunkCacheCodes.StoreUnavailable, ChunkCacheCodes.NamespaceIgnored, ChunkCacheCodes.AnnotationMalformed,
+             ChunkCacheCodes.NotWireEligible, ChunkCacheCodes.IgnoredTooShort, ChunkCacheCodes.EncodeSkipped,
+             ChunkCacheCodes.EncodeQueued]);
+
+        string[] warningOnly = ["chunk_ignored_too_short", "chunk_encode_skipped", "chunk_encode_queued"];
+        foreach (string code in new[] { "chunk_annotation_malformed", "chunk_not_wire_eligible", "chunk_namespace_ignored", "chunk_span_invalid" })
+            Assert.False(ChunkCacheCodes.IsWarningOnly(code), code);
+        foreach (string code in warningOnly)
+            Assert.True(ChunkCacheCodes.IsWarningOnly(code), code);
+        Assert.Equal((503, "api_error"), (ChunkCacheCodes.ErrorFor("chunk_store_unavailable", "m").Status, ChunkCacheCodes.ErrorFor("chunk_store_unavailable", "m").Type));
+    }
+
     /// <summary>Nit N1: client JSON echoed into an error message is clipped.</summary>
     [Fact]
     public void ErrorMessage_ClipsEchoedClientJson()
