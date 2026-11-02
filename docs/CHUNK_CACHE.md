@@ -105,6 +105,46 @@ The contract's request fixtures are copied byte for byte under `tests/DotLLM.Tes
 (checked against `fixtures.sha256`); `ChunkAnnotationParserTests` checks every one against `expected.json`, in the
 contract's message model and translated to the Anthropic surface.
 
+## Span location in the rendered prompt (`ChunkSpanLocator`)
+
+`ChunkSpanLocator.Locate(template, messages, options, rendered, spans, engineMessageOffset)` finds each accepted span in
+the rendered prompt string (spec §5.3 item 5, contract ruling 20). Like the parser it is not yet called by the endpoints;
+the `exact` / `shadow` task calls it with the prompt the endpoint has already rendered, so it adds no render of its own
+for that. It returns `LocatedSpan(Span, RenderedStartChar, RenderedEndChar)` (UTF-16 chars into the rendered string,
+including any BOS text the template writes) for each located span, and warnings for the rest.
+
+- **Sentinel render.** Every span is replaced in its engine message by a sentinel: `U+E000`, a fresh GUID per
+  request, the span's index, the probe characters `"` `\` LF, then `U+E001`. The template is rendered once with all of
+  them. A span is located only if its sentinel comes out intact exactly once and putting the span texts back into that
+  render gives the real prompt around it exactly. Otherwise it is `chunk_template_altered`, and it stays plain text.
+- **Markers.** The real prompt holds the *marked* span text (#1339: U+FDD0 after the first character of each special
+  spelling), so the comparison skips U+FDD0 on both sides. A located range is the marked copy:
+  `rendered[start..end]` equals `MarkUntrustedSpecials(text)`. A span whose own text contains U+FDD0 is ignored
+  (`chunk_template_altered`): encode drops the marker, so the span's characters are not what the prompt's tokens encode.
+- **What this means per template** (pinned with the real fixtures):
+
+  | template | located | altered |
+  |---|---|---|
+  | Qwen3-4B-Instruct-2507 | spans in user, system and tool content (rendered verbatim) | none seen |
+  | Llama-3.1 | spans in user and system content whose text the trim does not touch | **every span in a tool result** (`\| tojson` escapes the probe characters, even when the span's own characters need no escaping); a span at a message edge where the trim removes whitespace |
+
+- **Attribution.** The comparison walks once from the start and once from the end. A span inside the common prefix or
+  suffix is located: everything before or after it is identical, so its offsets are exact. Where the two differ, the
+  first and last spans not yet proven are ignored, and the spans between them are tried again in another render.
+  Spans whose sentinel broke are dropped from that render as well. This is conservative: a span is never located on a
+  guess, and an innocent span between template-altered ones may be ignored once the render budget is spent.
+- **Cost.** At most `MaxSentinelRenders` (4) sentinel renders per request, whatever the number of spans. Each pass is
+  linear in the prompt length, plus O(spans log spans): it never renders once per span. 4,096 spans on a 4 MiB message
+  take one sentinel render (`CostBound_ManySpans_BoundedRenders`).
+- **Profile system prompt (ruling 31).** Engine positions are counted before `ProfileSystemPrompt.Apply` prepends a
+  message. The caller passes `engineMessageOffset` (the number of messages prepended), and the parameter is required.
+  A span that is not at its stated position is `chunk_span_invalid`, never located elsewhere.
+- **Never throws on request content.** If a template throws on the sentinel render, or drops or duplicates content,
+  every span it covers is ignored. Positions out of range, overlaps and lone surrogates are handled without a throw.
+- Character equality is not token equality at a span's edges (BPE merges with neighbouring template text; a
+  SentencePiece leading space; live reasoning tags in assistant turns). The `exact` / `shadow` task checks the span's
+  token ids against the whole-prompt tokenisation over the located range before counting a span as reusable.
+
 ## Pinned server behaviour (before the convention)
 
 What the server does **today** with the three things the convention leans on. Each fact is pinned by a test in
