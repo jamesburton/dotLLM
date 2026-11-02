@@ -11,7 +11,7 @@ internal sealed record MissingJson(string Path, int StartLine, int EndLine, int 
 /// file), <c>ok</c>, or <c>unreadable</c> (orphan eviction refuses until it is repaired; <c>Error</c> says why). Namespace
 /// values are never reported.
 /// </summary>
-internal sealed record LedgerJson(string State, int? Rows, int? RowsWithoutEntry, string? Error);
+internal sealed record LedgerJson(string State, int? Rows, int? RowsWithoutEntry, int? RowsUndetermined, string? Error);
 
 /// <summary>Result of <c>status</c>: the <c>chunkcache_status</c> output schema plus extras.</summary>
 internal sealed record StatusResult
@@ -123,10 +123,16 @@ internal static class StatusCommand
                 + (result.TempFiles > 0 ? $"; {result.TempFiles} leftover temp files ({Common.Bytes(result.TempBytes)})" : ""));
             o.WriteLine(ledger.State switch
             {
-                "ok" => $"server ledger: {ledger.Rows} entries" + (ledger.RowsWithoutEntry > 0 ? $" ({ledger.RowsWithoutEntry} rows without an entry file, dropped on the next server save)" : ""),
+                "ok" => $"server ledger: {ledger.Rows} entries" + (ledger.RowsWithoutEntry > 0 ? $" ({ledger.RowsWithoutEntry} rows without an entry file, dropped on the next server save)" : "")
+                    + (ledger.RowsUndetermined > 0 ? $" ({ledger.RowsUndetermined} rows whose entry file could not be checked; kept)" : ""),
                 "absent" => "server ledger: none",
                 _ => $"server ledger UNREADABLE: {ledger.Error} (evict refuses until it is repaired)",
             });
+        }
+        if (args.Flag("strict") && ledger.State == "unreadable")
+        {
+            ctx.Info("strict: the server ledger is unreadable; orphan eviction refuses until it is repaired.");
+            return ExitCodes.StrictFailure;
         }
         if (args.Flag("strict") && !report.IsUpToDate)
         {
@@ -139,15 +145,15 @@ internal static class StatusCommand
     /// <summary>Reads the ledger for reporting only: an unreadable ledger is a state here, not an error (status is read-only).</summary>
     private static LedgerJson ReadLedger(string storeRoot)
     {
-        if (!File.Exists(ServerLedger.DefaultPath(storeRoot))) return new LedgerJson("absent", null, null, null);
         try
         {
-            ServerLedger ledger = ServerLedger.Load(storeRoot);
-            return new LedgerJson("ok", ledger.Rows.Count, ledger.DroppedOnLoad, null);
+            if (!Path.Exists(ServerLedger.DefaultPath(storeRoot))) return new LedgerJson("absent", null, null, null, null);
+            ServerLedger ledger = ServerLedger.Load(storeRoot); // tri-state: an unprobeable or directory path is unreadable
+            return new LedgerJson("ok", ledger.Rows.Count, ledger.DroppedOnLoad, ledger.UndeterminedOnLoad, null);
         }
         catch (LedgerUnreadableException ex)
         {
-            return new LedgerJson("unreadable", null, null, ex.Message);
+            return new LedgerJson("unreadable", null, null, null, ex.Message);
         }
     }
 }

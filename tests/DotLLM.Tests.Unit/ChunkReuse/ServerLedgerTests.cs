@@ -123,7 +123,7 @@ public sealed class ServerLedgerTests : IDisposable
         ServerLedger ledger = ServerLedger.Load(_root);
         ledger.Record(kept, TenantA, null, 1, T0);
         ledger.Record(gone, TenantA, null, 1, T0);
-        ledger.Record(neverWritten, TenantB, null, 1, T0); // e.g. a crash after the ledger save, before the file
+        ledger.Record(neverWritten, TenantB, null, 1, T0); // e.g. a manual delete or an out-of-band eviction
         ledger.Save();
         store.Evict(gone);
 
@@ -189,6 +189,9 @@ public sealed class ServerLedgerTests : IDisposable
         Assert.Equal(Sorted(c), Under("lib/**"));
         Assert.Empty(Under("App/"));
         Assert.Throws<ArgumentException>(() => ledger.UnderPath("/src/**").ToList());
+        // A negated glob selects the rows with provenance that do not match; rows without provenance never match.
+        Assert.Equal(caseInsensitive ? Sorted(c) : Sorted(b, c), Under("!src/App/"));
+        Assert.Equal(caseInsensitive ? Sorted(c) : Sorted(b, c), Under("! src/**"));
         // UnderPath crosses namespaces (an admin view); a tenant scopes it with InNamespace.
         Assert.Equal(Sorted(d), ledger.UnderPath("src/App/").Intersect(ledger.InNamespace(TenantB)).Select(r => r.KeyHex).ToArray());
     }
@@ -274,6 +277,8 @@ public sealed class ServerLedgerTests : IDisposable
         { "no-last-used", """{"formatVersion": 1, "rows": [{"key": "@KEY", "namespace": "", "bytes": 1, "firstSeen": "2026-11-02T10:00:00+00:00"}]}""" },
         { "rooted-source", """{"formatVersion": 1, "rows": [{"key": "@KEY", "namespace": "", "sourcePath": "/etc/x", "bytes": 1, "firstSeen": "2026-11-02T10:00:00+00:00", "lastUsed": "2026-11-02T10:00:00+00:00"}]}""" },
         { "duplicate-key", """{"formatVersion": 1, "rows": [{"key": "@KEY", "namespace": "", "bytes": 1, "firstSeen": "2026-11-02T10:00:00+00:00", "lastUsed": "2026-11-02T10:00:00+00:00"}, {"key": "@KEY", "namespace": "", "bytes": 2, "firstSeen": "2026-11-02T10:00:00+00:00", "lastUsed": "2026-11-02T10:00:00+00:00"}]}""" },
+        { "duplicate-property", """{"formatVersion": 1, "rows": [{"key": "@KEY", "namespace": "", "bytes": 1, "bytes": 2, "firstSeen": "2026-11-02T10:00:00+00:00", "lastUsed": "2026-11-02T10:00:00+00:00"}]}""" },
+        { "duplicate-version", """{"formatVersion": 1, "formatVersion": 1, "rows": []}""" },
         { "truncated", """{"formatVersion": 1, "rows": [{"key": "@KEY", "namesp""" },
     };
 
@@ -417,6 +422,112 @@ public sealed class ServerLedgerTests : IDisposable
         {
             stop.Cancel();
             await saving;
+        }
+    }
+
+    [Fact]
+    public void Ledger_PathIsADirectory_IsUnreadable_NotAbsent()
+    {
+        var store = new FileChunkStore(_root);
+        ChunkKey stray = Key(ChunkNamespace.Default, 901);
+        Put(store, stray);
+        Directory.CreateDirectory(LedgerFile);
+        Assert.Throws<LedgerUnreadableException>(() => ServerLedger.Load(_root));
+        var ex = Assert.Throws<LedgerUnreadableException>(() => ChunkIndex.StoreWideOrphans(store, _root));
+        Assert.Equal(LedgerFile, ex.Path);
+        Assert.True(store.Contains(stray));
+    }
+
+    [Fact]
+    public void Ledger_UnprobeablePath_IsUnreadable_OnlyNotFoundIsAbsent()
+    {
+        var store = new FileChunkStore(_root);
+        ChunkKey server = Key(TenantA, 900);
+        Put(store, server);
+        ServerLedger ledger = ServerLedger.Load(_root);
+        ledger.Record(server, TenantA, null, 1, T0);
+        ledger.Save();
+        string ledgerFile = LedgerFile;
+        try
+        {
+            foreach (Exception fault in new Exception[] { new UnauthorizedAccessException("acl"), new IOException("device") })
+            {
+                ServerLedger.ProbeHook = p => p == ledgerFile ? throw fault : File.GetAttributes(p);
+                Assert.Throws<LedgerUnreadableException>(() => ServerLedger.Load(_root));
+                Assert.Throws<LedgerUnreadableException>(() => ChunkIndex.StoreWideOrphans(store, _root));
+            }
+            foreach (Exception absent in new Exception[] { new FileNotFoundException("gone"), new DirectoryNotFoundException("gone") })
+            {
+                ServerLedger.ProbeHook = p => p == ledgerFile ? throw absent : File.GetAttributes(p);
+                Assert.Empty(ServerLedger.Load(_root).Rows);
+                Assert.Equal([server], ChunkIndex.StoreWideOrphans(store, _root));
+            }
+        }
+        finally
+        {
+            ServerLedger.ProbeHook = null;
+        }
+    }
+
+    [Fact]
+    public void Ledger_EntryStateUnknown_RowKeptAndReported_OnlyNotFoundDrops()
+    {
+        var store = new FileChunkStore(_root);
+        ChunkKey unknown = Key(TenantA, 1), gone = Key(TenantA, 2), present = Key(TenantA, 3), dirGone = Key(TenantA, 4);
+        foreach (ChunkKey k in new[] { unknown, gone, present, dirGone }) Put(store, k);
+        ServerLedger ledger = ServerLedger.Load(_root);
+        foreach (ChunkKey k in new[] { unknown, gone, present, dirGone }) ledger.Record(k, TenantA, null, 1, T0);
+        ledger.Save();
+        string Entry(ChunkKey k) => store.PathOf(k);
+        try
+        {
+            ServerLedger.ProbeHook = p =>
+                p == Entry(unknown) ? throw new UnauthorizedAccessException("shard acl")
+                : p == Entry(gone) ? throw new FileNotFoundException("gone")
+                : p == Entry(dirGone) ? throw new DirectoryNotFoundException("shard gone")
+                : File.GetAttributes(p);
+            ServerLedger back = ServerLedger.Load(_root);
+            Assert.Equal(2, back.DroppedOnLoad);
+            Assert.Equal(1, back.UndeterminedOnLoad);
+            Assert.Equal(new[] { unknown.Hex, present.Hex }.Order(StringComparer.Ordinal), back.Rows.Select(r => r.KeyHex).Order(StringComparer.Ordinal));
+
+            ServerLedger.ProbeHook = p => p == Entry(unknown) ? throw new IOException("sharing") : File.GetAttributes(p);
+            Assert.Equal(1, ServerLedger.Load(_root).UndeterminedOnLoad);
+            Assert.Contains(unknown.Hex, ServerLedger.Load(_root).Rows.Select(r => r.KeyHex));
+        }
+        finally
+        {
+            ServerLedger.ProbeHook = null;
+        }
+        // Without faults every entry exists: nothing dropped, nothing undetermined.
+        ServerLedger clean = ServerLedger.Load(_root);
+        Assert.Equal((0, 0, 4), (clean.DroppedOnLoad, clean.UndeterminedOnLoad, clean.Rows.Count));
+    }
+
+    [Fact]
+    public void Ledger_SaveFailure_IsNotMaskedByTempCleanup()
+    {
+        new FileChunkStore(_root);
+        ServerLedger ledger = ServerLedger.Load(_root);
+        ledger.Record(Key(TenantA, 1), TenantA, null, 1, T0);
+        string? held = null;
+        FileStream? lockTemp = null;
+        ledger.BeforeRename = temp =>
+        {
+            held = temp;
+            // Hold the temp file open without delete sharing, so the cleanup's delete fails too (on Windows).
+            lockTemp = new FileStream(temp, FileMode.Open, FileAccess.Read, FileShare.Read);
+            throw new IOException("original failure");
+        };
+        try
+        {
+            var ex = Assert.Throws<IOException>(() => ledger.Save());
+            Assert.Equal("original failure", ex.Message);
+        }
+        finally
+        {
+            lockTemp?.Dispose();
+            if (held is not null && File.Exists(held)) File.Delete(held);
         }
     }
 

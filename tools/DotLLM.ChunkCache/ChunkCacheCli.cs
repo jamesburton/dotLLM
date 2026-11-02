@@ -1,3 +1,4 @@
+using DotLLM.ChunkReuse.Store;
 using DotLLM.ChunkReuse.Tooling;
 
 namespace DotLLM.ChunkCache;
@@ -94,6 +95,10 @@ internal static class ChunkCacheCli
         catch (TimeoutException ex)
         {
             return Fail(ExitCodes.Error, "store_busy", $"error: store busy: {ex.Message}", ex);
+        }
+        catch (LedgerUnreadableException ex)
+        {
+            return Fail(ExitCodes.Error, "ledger_unreadable", $"error: {ex.Message}", ex);
         }
         catch (SymbolNotFoundException ex)
         {

@@ -48,7 +48,8 @@ public sealed class LedgerUnreadableException : IOException
 /// <b>Format</b> (version <see cref="FormatVersion"/>): <c>{"formatVersion": 1, "rows": [{"key", "namespace", "sourcePath",
 /// "bytes", "firstSeen", "lastUsed"}]}</c>, camelCase, rows sorted by namespace then key (ordinal), so each namespace's rows
 /// form one contiguous section and identical content gives identical bytes. Unknown properties are ignored (a later writer
-/// of the same version may add fields); any other version, a missing field, a malformed or duplicate row is
+/// of the same version may add fields); any other version, a missing field, a repeated property, a malformed or duplicate row,
+/// a directory at the ledger path, or a probe failure other than "not found" is
 /// <see cref="LedgerUnreadableException"/>, never an empty ledger: reading less than the writer wrote would make its entries
 /// orphans.
 /// </para>
@@ -60,6 +61,10 @@ public sealed class LedgerUnreadableException : IOException
 /// hold <see cref="ChunkIndex.AcquireStoreLock"/> from the put through the ledger save (one short scope per batch): an
 /// eviction pass holds the same lock from <see cref="ChunkIndex.StoreWideOrphans"/> to its deletes, so it never sees a new
 /// entry without its row. A row whose file is missing (crash between the two, or a manual delete) is dropped on load.
+/// </para>
+/// <para>
+/// <b>Size.</b> No cap: the whole file is read on <see cref="Load"/> (one entry probe per row) and on every eviction pass.
+/// The ledger is server-written and bounded by the store budget (~100k rows is tens of MB), which is acceptable.
 /// </para>
 /// <para>An instance is not thread-safe.</para>
 /// </remarks>
@@ -88,13 +93,31 @@ public sealed class ServerLedger
     /// <summary>Rows dropped by <see cref="Load"/> because their entry file was missing; the next <see cref="Save"/> persists the drop.</summary>
     public int DroppedOnLoad { get; private set; }
 
+    private static readonly AsyncLocal<Func<string, FileAttributes>?> s_probeHook = new();
+
+    /// <summary>Test hook (per async flow): replaces <see cref="File.GetAttributes(string)"/> for the ledger and entry probes.</summary>
+    internal static Func<string, FileAttributes>? ProbeHook
+    {
+        get => s_probeHook.Value;
+        set => s_probeHook.Value = value;
+    }
+
+    private static FileAttributes Probe(string path) => (ProbeHook ?? File.GetAttributes)(path);
+
+    /// <summary>
+    /// Rows kept by <see cref="Load"/> although their entry file's state could not be determined (access denied, a sharing or
+    /// device error, a directory at the entry path). Kept rather than dropped: dropping would make a live entry an orphan.
+    /// </summary>
+    public int UndeterminedOnLoad { get; private set; }
+
     /// <summary>Test hook: called with the flushed temp file just before the rename in <see cref="Save"/>.</summary>
     internal Action<string>? BeforeRename { get; set; }
 
     /// <summary>
     /// Loads the ledger of <paramref name="storeRoot"/>. A missing file (or store directory) is an empty ledger; nothing is
-    /// created. Rows whose entry file (<c>&lt;root&gt;/&lt;xx&gt;/&lt;key&gt;.ckv</c>) does not exist are dropped
-    /// (<see cref="DroppedOnLoad"/>).
+    /// created. Rows whose entry file (<c>&lt;root&gt;/&lt;xx&gt;/&lt;key&gt;.ckv</c>) is reported not found (file or shard
+    /// directory) are dropped (<see cref="DroppedOnLoad"/>); rows whose entry state cannot be determined are kept
+    /// (<see cref="UndeterminedOnLoad"/>).
     /// </summary>
     /// <param name="storeRoot">Store directory.</param>
     /// <returns>The ledger.</returns>
@@ -105,8 +128,16 @@ public sealed class ServerLedger
         var ledger = new ServerLedger(System.IO.Path.GetDirectoryName(path)!);
         foreach (LedgerRow row in ReadRows(path))
         {
-            if (File.Exists(FileChunkStore.EntryPath(ledger._root, row.KeyHex))) ledger._rows.Add(row.KeyHex, row);
-            else ledger.DroppedOnLoad++;
+            switch (EntryState(FileChunkStore.EntryPath(ledger._root, row.KeyHex)))
+            {
+                case false:
+                    ledger.DroppedOnLoad++;
+                    continue;
+                case null:
+                    ledger.UndeterminedOnLoad++;
+                    break;
+            }
+            ledger._rows.Add(row.KeyHex, row);
         }
         return ledger;
     }
@@ -115,10 +146,41 @@ public sealed class ServerLedger
     /// <exception cref="LedgerUnreadableException">The file exists but cannot be read.</exception>
     internal static IEnumerable<ChunkKey> ReadKeys(string storeRoot) => ReadRows(DefaultPath(storeRoot)).Select(r => new ChunkKey(r.KeyHex));
 
+    /// <summary>True: the entry file exists; false: it (or its shard directory) is not found; null: cannot be determined.</summary>
+    private static bool? EntryState(string entryPath)
+    {
+        try
+        {
+            return (Probe(entryPath) & FileAttributes.Directory) == 0 ? true : null;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     private static List<LedgerRow> ReadRows(string path)
     {
         var rows = new List<LedgerRow>();
-        if (!File.Exists(path)) return rows;
+        // Only "not found" means no ledger; any other probe failure, or a directory at the path, is unreadable (fail closed).
+        FileAttributes attributes;
+        try
+        {
+            attributes = Probe(path);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return rows;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new LedgerUnreadableException(path, "its state cannot be read: " + ex.Message, ex);
+        }
+        if ((attributes & FileAttributes.Directory) != 0) throw new LedgerUnreadableException(path, "it is a directory");
         LedgerDocument? doc;
         try
         {
@@ -214,8 +276,12 @@ public sealed class ServerLedger
     }
 
     /// <summary>
-    /// Drops <paramref name="key"/>'s row (forget, budget eviction). After the next <see cref="Save"/> its entry is no longer
-    /// protected and is an orphan unless an index references it; the caller usually evicts the file too.
+    /// Drops <paramref name="key"/>'s row (forget, budget eviction). After the next <see cref="Save"/> the entry is no longer
+    /// protected by the ledger, but it may still be in use: keys are content-addressed, so a server entry (notably in the
+    /// default namespace) can be the very key a CLI index references. Delete the entry file only if
+    /// <see cref="ChunkIndex.ReferencedKeysUnder"/> (computed after this save, under the store lock) no longer contains it;
+    /// otherwise drop the row and keep the file. For the same reason a row's <see cref="LedgerRow.Bytes"/> can count an entry
+    /// the server does not own alone.
     /// </summary>
     /// <param name="key">The key.</param>
     /// <returns>Whether a row was removed.</returns>
@@ -280,7 +346,9 @@ public sealed class ServerLedger
         }
         finally
         {
-            if (File.Exists(temp)) File.Delete(temp);
+            // Best effort: a failed cleanup must not replace the save's own exception (the sweep removes the temp later).
+            try { if (File.Exists(temp)) File.Delete(temp); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
     }
 
@@ -303,6 +371,6 @@ public sealed class ServerLedger
     }
 }
 
-[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, WriteIndented = true)]
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, WriteIndented = true, AllowDuplicateProperties = false)]
 [JsonSerializable(typeof(ServerLedger.LedgerDocument))]
 internal sealed partial class ServerLedgerJsonContext : JsonSerializerContext;

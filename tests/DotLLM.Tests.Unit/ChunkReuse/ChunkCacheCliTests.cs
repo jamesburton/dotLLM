@@ -436,6 +436,7 @@ public sealed class ChunkCacheCliTests : IClassFixture<ChunkCacheCliTests.Fixtur
 
         JsonElement st = Json(Cli(["status", "--model", _fx.ModelA, "--store", store, "--chunk-tokens", "64", "--no-scan", "--json"]));
         Assert.Equal("ok", st.GetProperty("ledger").GetProperty("state").GetString());
+        Assert.Equal(0, Cli(["status", "--model", _fx.ModelA, "--store", store, "--chunk-tokens", "64", "--no-scan", "--strict"]).Code);
         Assert.Equal(1, st.GetProperty("ledger").GetProperty("rows").GetInt32());
         Assert.DoesNotContain("k-0123456789abcdef", st.ToString(), StringComparison.Ordinal); // no namespace values in output
 
@@ -458,6 +459,11 @@ public sealed class ChunkCacheCliTests : IClassFixture<ChunkCacheCliTests.Fixtur
         Assert.Equal(1, refused.Code);
         Assert.Contains(ledgerFile, refused.Err, StringComparison.Ordinal);
         Assert.Equal(1, Cli(["evict", "--store", store]).Code); // the dry run refuses too: it cannot list what it would delete
+        var refusedJson = Cli(["evict", "--store", store, "--json"]);
+        Assert.Equal(1, refusedJson.Code);
+        Assert.Equal("ledger_unreadable", JsonDocument.Parse(refusedJson.Out).RootElement.GetProperty("error").GetProperty("code").GetString());
+        // status --strict is not up to date while the ledger is unreadable (CI must notice it).
+        Assert.Equal(3, Cli(["status", "--model", _fx.ModelA, "--store", store, "--chunk-tokens", "64", "--no-scan", "--strict"]).Code);
         Assert.Equal(entries, fs.GetStats().Entries);
         Assert.All(orphans, o => Assert.True(fs.Contains(new ChunkKey(o))));
 
