@@ -190,6 +190,9 @@ public sealed class VulkanRecomputeTestsGpu : IDisposable
     private const float SameBackendTol = 1e-4f;
     private const float Layer0Tol = 1e-5f;
     private const float CrossBackendDeepTol = 1e-2f;
+    // A row whose single-pass and per-run recomputes run on different attention kernels (tiled per-query-position vs the ordinary tail):
+    // ~5x the observed 7.9e-4 (G2b fix round). Row 0 stays at SameBackendTol under both kernels (observed 1.3e-6 tiled, 1.2e-6 reference).
+    private const float CrossKernelRowTol = 4e-3f;
     private static readonly int[] Context = VulkanRecomputeTests.Context;
     private static readonly int L = Context.Length;
     private readonly string _scratch = Path.Combine(Path.GetTempPath(), "dotllm-chunkrecompute-gpu-" + Guid.NewGuid().ToString("N"));
@@ -487,15 +490,28 @@ public sealed class VulkanRecomputeTestsGpu : IDisposable
         // Not the full prefill's logits: the middle of the cache is stale.
         Assert.True(BackendSeamTests.MaxAbsDiff(fullLast, s.LastPositionLogits!) > 1e-3f, "fixture: stale middle should change the last logits");
 
+        // Row 0 attends only to itself (vs the full prefill's row 0, and single vs per-run); rows 1..L-2 are untouched by both paths and must
+        // stay bit-identical; row L-1 differs across kernels when the tiled kernel ran (per-run sends it through the ordinary tail kernel).
+        float row0Full = 0, row0Paths = 0, lastRow = 0;
+        int mid = (L - 2) * rig.Stride;
         for (int l = 0; l < rig.Layers; l++)
         {
             (float[] fk, float[] fv) = rig.Read(full, l, 1);
-            (float[] sk, float[] sv) = rig.Read(single, l, 1);
-            // Position 0 attends only to itself: its recompute equals the full prefill's row 0 at every layer.
-            Assert.True(BackendSeamTests.MaxAbsDiff(fk, sk) <= row0Tol && BackendSeamTests.MaxAbsDiff(fv, sv) <= row0Tol, $"row 0, layer {l}");
-            Assert.True(BackendSeamTests.MaxAbsDiff(rig.Read(perRun, l).K, rig.Read(single, l).K) <= row0Tol, $"K layer {l}");
-            Assert.True(BackendSeamTests.MaxAbsDiff(rig.Read(perRun, l).V, rig.Read(single, l).V) <= row0Tol, $"V layer {l}");
+            (float[] sk, float[] sv) = rig.Read(single, l);
+            (float[] pk, float[] pv) = rig.Read(perRun, l);
+            row0Full = MathF.Max(row0Full, MathF.Max(BackendSeamTests.MaxAbsDiff(fk, sk.AsSpan(0, rig.Stride)), BackendSeamTests.MaxAbsDiff(fv, sv.AsSpan(0, rig.Stride))));
+            row0Paths = MathF.Max(row0Paths, MathF.Max(BackendSeamTests.MaxAbsDiff(pk.AsSpan(0, rig.Stride), sk.AsSpan(0, rig.Stride)),
+                BackendSeamTests.MaxAbsDiff(pv.AsSpan(0, rig.Stride), sv.AsSpan(0, rig.Stride))));
+            Assert.Equal(pk.AsSpan(rig.Stride, mid).ToArray(), sk.AsSpan(rig.Stride, mid).ToArray());
+            Assert.Equal(pv.AsSpan(rig.Stride, mid).ToArray(), sv.AsSpan(rig.Stride, mid).ToArray());
+            lastRow = MathF.Max(lastRow, MathF.Max(BackendSeamTests.MaxAbsDiff(pk.AsSpan((L - 1) * rig.Stride), sk.AsSpan((L - 1) * rig.Stride)),
+                BackendSeamTests.MaxAbsDiff(pv.AsSpan((L - 1) * rig.Stride), sv.AsSpan((L - 1) * rig.Stride))));
         }
+        bool tiled = row0Tol != SameBackendTol;
+        _output.WriteLine($"edge (tiled {tiled}): row 0 vs full prefill {row0Full:E3}, row 0 single vs per-run {row0Paths:E3}, row L-1 single vs per-run {lastRow:E3}");
+        Assert.True(row0Full <= SameBackendTol, $"row 0 vs full prefill {row0Full} (tiled {tiled})");
+        Assert.True(row0Paths <= SameBackendTol, $"row 0 single vs per-run {row0Paths} (tiled {tiled})");
+        Assert.True(lastRow <= (tiled ? CrossKernelRowTol : SameBackendTol), $"row L-1 single vs per-run {lastRow} (tiled {tiled})");
 
         // The last position alone is a run ending at the cache length: the ordinary kernel, and the same forward as per-run.
         using IKvCache last = rig.Naive();
