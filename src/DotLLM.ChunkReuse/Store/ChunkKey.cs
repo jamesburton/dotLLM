@@ -61,7 +61,9 @@ public readonly record struct ChunkKey(string Hex)
     /// <param name="kvOutputVersion">K/V schema version (<see cref="ChunkReuseSchema.KvOutputVersion"/>); callers pass the default except in tests.</param>
     /// <param name="positioning">How the K/V were computed; store entries are <see cref="ChunkPositioning.Isolated"/> encodes.</param>
     /// <param name="namespace">Store partition (<see cref="ChunkNamespace"/>): <see cref="ChunkNamespace.Default"/> for a single-user
-    /// store, <see cref="ChunkNamespace.ForApiKey"/> per API key. Always hashed, so equal inputs in two namespaces never share a key.</param>
+    /// store, <see cref="ChunkNamespace.ForApiKey"/> per API key; must be valid (<see cref="ChunkNamespace.IsValid"/>). Always hashed,
+    /// so equal inputs in two namespaces never share a key.</param>
+    /// <exception cref="ArgumentException">The namespace is not valid (<see cref="ChunkNamespace.IsValid"/>).</exception>
     /// <returns>The key.</returns>
     public static ChunkKey Create(string modelFingerprint, string tokenizerId, RopeParameters rope, string backend, KvDtype kvDtype,
         ReadOnlySpan<int> tokenIds, int kvOutputVersion = ChunkReuseSchema.KvOutputVersion, ChunkPositioning positioning = ChunkPositioning.Isolated,
@@ -70,13 +72,15 @@ public readonly record struct ChunkKey(string Hex)
         ArgumentNullException.ThrowIfNull(modelFingerprint);
         ArgumentNullException.ThrowIfNull(tokenizerId);
         ArgumentException.ThrowIfNullOrEmpty(backend);
-        ArgumentNullException.ThrowIfNull(@namespace);
+        ChunkNamespace.Validate(@namespace, nameof(@namespace));
 
         // Canonical encoding: length-prefixed UTF-8 strings and fixed-width little-endian integers, so no value can forge a
         // field boundary. The namespace is always written, the default "" as a zero length, so no namespace collapses to v3.
+        // It is encoded strictly (a lone surrogate throws instead of becoming U+FFFD, which would let two namespaces share
+        // keys); the validity rule above already admits ASCII only, so this is defence in depth.
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         AppendString(hash, Scheme);
-        AppendString(hash, @namespace);
+        AppendString(hash, @namespace, StrictUtf8);
         AppendString(hash, modelFingerprint);
         AppendString(hash, tokenizerId);
         AppendInt(hash, rope.RopeDim);
@@ -119,9 +123,13 @@ public readonly record struct ChunkKey(string Hex)
         hash.AppendData(buf);
     }
 
-    private static void AppendString(IncrementalHash hash, string value)
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    private static void AppendString(IncrementalHash hash, string value) => AppendString(hash, value, Encoding.UTF8);
+
+    private static void AppendString(IncrementalHash hash, string value, Encoding encoding)
     {
-        byte[] bytes = Encoding.UTF8.GetBytes(value);
+        byte[] bytes = encoding.GetBytes(value);
         AppendInt(hash, bytes.Length);
         hash.AppendData(bytes);
     }

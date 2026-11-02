@@ -9,7 +9,8 @@ namespace DotLLM.ChunkReuse.Store;
 
 /// <summary>
 /// Store key of a chunk from its token ids, with every producer field (model fingerprint, tokenizer, RoPE, backend, dtype) and
-/// the namespace fixed by the caller, e.g. <c>ids =&gt; ChunkKey.Create(fingerprint, tokenizerId, rope, "cpu", KvDtype.F32, ids)</c>.
+/// the namespace fixed by the caller, e.g.
+/// <c>ids =&gt; ChunkKey.Create(fingerprint, tokenizerId, rope, "cpu", KvDtype.F32, ids, @namespace: ns)</c>.
 /// The index's producer identity is the key of no tokens, so it changes with any of them, the namespace included.
 /// </summary>
 /// <param name="tokenIds">The chunk's token ids.</param>

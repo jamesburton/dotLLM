@@ -16,6 +16,39 @@ public static class ChunkNamespace
 
     private const int DigestHexChars = 16;
 
+    /// <summary>Longest valid namespace, in characters (all ASCII, so also in bytes).</summary>
+    public const int MaxLength = 64;
+
+    /// <summary>
+    /// True when <paramref name="value"/> is a valid namespace: <c>^(|k-[0-9a-f]{16}|[a-z0-9._-]{1,64})$</c>, i.e. the empty
+    /// <see cref="Default"/>, a <see cref="ForApiKey"/> value, or 1-64 characters of <c>[a-z0-9._-]</c>. Valid namespaces are
+    /// plain ASCII, so they can go into a key, a file name, a JSON ledger or a log line without escaping, and no two distinct
+    /// strings encode to the same bytes.
+    /// </summary>
+    /// <param name="value">Candidate; null is not valid.</param>
+    /// <returns>Whether it is valid.</returns>
+    public static bool IsValid(string? value)
+    {
+        if (value is null || value.Length > MaxLength) return false;
+        foreach (char c in value)
+            if (c is not ((>= 'a' and <= 'z') or (>= '0' and <= '9') or '.' or '_' or '-')) return false;
+        return true; // k-[0-9a-f]{16} is a subset of [a-z0-9._-]{1,64}
+    }
+
+    /// <summary>Throws unless <paramref name="value"/> is a valid namespace (<see cref="IsValid"/>).</summary>
+    /// <param name="value">Candidate.</param>
+    /// <param name="paramName">Parameter name reported in the exception.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="value"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="value"/> is not a valid namespace.</exception>
+    public static void Validate(string value, string paramName = "namespace")
+    {
+        ArgumentNullException.ThrowIfNull(value, paramName);
+        if (!IsValid(value))
+            throw new ArgumentException(
+                $"A chunk namespace is empty, k-<16 hex> or 1-{MaxLength} characters of [a-z0-9._-]; got {value.Length} characters that are not.",
+                paramName);
+    }
+
     /// <summary>
     /// The namespace of an API key: <c>"k-"</c> + the first 16 lowercase hex characters of SHA-256 over the key's UTF-8 bytes.
     /// It holds a digest, never the key, is stable across processes, and never equals <see cref="Default"/>.

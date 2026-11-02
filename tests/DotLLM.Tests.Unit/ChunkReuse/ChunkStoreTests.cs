@@ -114,7 +114,10 @@ public sealed class ChunkStoreTests : IDisposable
         // Same namespace, same key.
         Assert.Equal(a, ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: new string("tenant-a".AsSpan())));
 
-        // Length-prefixed: moving characters between the namespace and the fingerprint (the next field) changes the key.
+        // Moving characters between the namespace and the fingerprint (the next field) changes the key. (This pair would differ
+        // even without the namespace's length prefix, because the fingerprint carries its own; a real prefix-free forgery would
+        // need the fingerprint's 4 length bytes to be valid namespace characters, i.e. a fingerprint of >= 0x2d2d2d2d bytes. The
+        // prefix is pinned by the golden values instead.)
         Assert.NotEqual(ChunkKey.Create("b", Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: "a"),
                         ChunkKey.Create("ab", Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: ""));
 
@@ -129,6 +132,65 @@ public sealed class ChunkStoreTests : IDisposable
         Assert.True(store.Contains(a));
 
         Assert.Throws<ArgumentNullException>(() => ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: null!));
+    }
+
+    [Fact]
+    public void Namespace_LoneSurrogates_NeverShareAKey()
+    {
+        // The hazard: the default UTF-8 encoder replaces every lone surrogate with U+FFFD, so two different namespace strings
+        // would hash to the same bytes and share every key.
+        Assert.Equal(System.Text.Encoding.UTF8.GetBytes("\uD800"), System.Text.Encoding.UTF8.GetBytes("\uDC00"));
+        foreach (string ns in new[] { "\uD800", "\uDC00", "a\uD800", "a\uDC00" })
+        {
+            Assert.False(ChunkNamespace.IsValid(ns));
+            Assert.Throws<ArgumentException>(() => ChunkNamespace.Validate(ns));
+            Assert.ThrowsAny<ArgumentException>(() => ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: ns));
+        }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("a")]
+    [InlineData("tenant-a")]
+    [InlineData("a.b_c-9")]
+    [InlineData("k-0123456789abcdef")]
+    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")] // 64
+    public void Namespace_Valid_IsAccepted(string ns)
+    {
+        Assert.True(ChunkNamespace.IsValid(ns));
+        ChunkNamespace.Validate(ns);
+        Assert.Equal(64, ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: ns).Hex.Length);
+    }
+
+    [Theory]
+    [InlineData("Tenant")]
+    [InlineData("K-0123456789ABCDEF")]
+    [InlineData("a/b")]
+    [InlineData("a\\b")]
+    [InlineData("a b")]
+    [InlineData(" ")]
+    [InlineData("tenant\n")]
+    [InlineData("a\0")]
+    [InlineData("é")]
+    // Lone surrogates are in Namespace_LoneSurrogates_NeverShareAKey: xUnit serialises them identically, so as InlineData they
+    // would collapse into one theory case.
+    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")] // 65
+    public void Namespace_Invalid_IsRefusedEverywhere(string ns)
+    {
+        // Rule: ^(|k-[0-9a-f]{16}|[a-z0-9._-]{1,64})$ (empty = Default). Enforced by ChunkNamespace and by ChunkKey.Create, so a
+        // namespace that reaches a key can also go into a file name, a JSON ledger or a log line unescaped.
+        Assert.False(ChunkNamespace.IsValid(ns));
+        Assert.Throws<ArgumentException>(() => ChunkNamespace.Validate(ns));
+        Assert.ThrowsAny<ArgumentException>(() => ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: ns));
+    }
+
+    [Fact]
+    public void Namespace_Null_IsNotValid()
+    {
+        Assert.False(ChunkNamespace.IsValid(null));
+        Assert.Throws<ArgumentNullException>(() => ChunkNamespace.Validate(null!));
+        Assert.True(ChunkNamespace.IsValid(ChunkNamespace.Default));
+        Assert.True(ChunkNamespace.IsValid(ChunkNamespace.ForApiKey("sk-test-123")));
     }
 
     [Fact]

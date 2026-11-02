@@ -200,7 +200,7 @@ public sealed class StoredContextAssembler
         ArgumentNullException.ThrowIfNull(chunks);
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(store);
-        ArgumentNullException.ThrowIfNull(@namespace);
+        ChunkNamespace.Validate(@namespace, nameof(@namespace));
 
         // Validates the chunks (non-empty list, no null or empty chunk) before the store is touched.
         var tokenIds = new int[chunks.Count][];

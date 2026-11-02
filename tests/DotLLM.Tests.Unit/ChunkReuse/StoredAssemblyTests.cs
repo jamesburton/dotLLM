@@ -631,6 +631,19 @@ public sealed class StoredAssemblyTests : IDisposable
         var untouched = new DictionaryStore();
         Assert.Throws<ArgumentNullException>(() => assembler.Assemble(Context3, tiny.Model, untouched, @namespace: null!));
         Assert.Throws<ArgumentNullException>(() => assembler.KeyOf(tiny.Config, TokA, null!));
+        // So is a namespace outside the rule (ChunkNamespace.IsValid), including a lone surrogate.
+        foreach (string bad in new[] { "Tenant", "a/b", "\uD800" })
+        {
+            Assert.Throws<ArgumentException>(() => assembler.Assemble(Context3, tiny.Model, untouched, @namespace: bad));
+            Assert.ThrowsAny<ArgumentException>(() => assembler.KeyOf(tiny.Config, TokA, bad));
+        }
+        // The namespace is checked first, before the destination: with a destination too small for the chunks as well, the
+        // error names the namespace.
+        using (var tooSmall = new SimpleKvCache(KvGeometry.FromConfig(tiny.Config, compactSlidingWindows: false), 2))
+        {
+            Assert.Equal("destination", Assert.Throws<ArgumentException>(() => assembler.Assemble(Context3, tiny.Model, untouched, tooSmall)).ParamName);
+            Assert.Equal("namespace", Assert.Throws<ArgumentException>(() => assembler.Assemble(Context3, tiny.Model, untouched, tooSmall, @namespace: "Tenant")).ParamName);
+        }
         Assert.Equal(0, untouched.Gets);
         Assert.Empty(untouched.Keys());
     }
