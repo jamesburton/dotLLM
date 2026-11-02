@@ -3,7 +3,70 @@
 Server-side notes for the `chunk_cache` wire convention (chunk-level K/V reuse for agent harnesses). The convention, its
 fields and its error codes are specified outside this repo (ChunkedkvCache, spec `2026-11-02-chunk-cache-integration.md`,
 wire contract `docs/contracts/chunk-cache-v1/`). This page records what the dotLLM server does; it grows with each server
-task. Nothing here is behind a flag yet: there is no `--chunk-cache` option today.
+task. Everything the convention adds sits behind `dotllm serve --chunk-cache` (off by default); with the flag off, every
+request and response is what it was before the convention, for any body.
+
+## Switches
+
+| flag | default | meaning |
+|---|---|---|
+| `--chunk-cache` | off | read `chunk_cache` annotations on `/v1/chat/completions` and `/v1/messages`. Off: the annotations are never read; the body behaves exactly as without them (pinned over HTTP by `ChunkCacheFlagHttpTests`) |
+| `--chunk-cache-max-chunks <n>` | 4096 | most annotations per request (≥ 1); the rest are dropped with `chunk_too_many` |
+
+Both exist on `dotllm serve` and on `ServerOptions.Parse` (`ServerOptions.ChunkCache`).
+
+## Request parsing (`ChunkAnnotationParser`)
+
+The parser reads the request and nothing else: no store, no tokenizer, no reuse. It turns the annotations into
+`ParsedChunkRequest` (accepted spans, warnings with counts, the strict-mode error, the request options), or returns null
+when the flag is off or the request carries no annotation. **It is not yet called by the endpoints**: the next server
+task applies the parse (strict 400s, the `chunk_cache` response object); until then the flag changes no response.
+
+### Where a span can be
+
+| surface | placement | addresses |
+|---|---|---|
+| OpenAI `/v1/chat/completions` | manifest `chunk_cache.chunks[]`, `at: {message, part: 0[, start, end]}` | a message's **string** `content`. Array content stays the binding 400 with the flag on (general array support is a separate issue). A `chunk` field on a message object is an unknown field, ignored |
+| Anthropic `/v1/messages` | inline `chunk` on a `text` block, or on a text block inside a `tool_result`'s content array | that block's text |
+| Anthropic | manifest, `at: {message, part[, start, end]}` | a top-level `text` block, string message content (`part: 0`), or a `tool_result` with **string** content. A `tool_result` with array content, `tool_use`, `thinking`: not a text part (`chunk_span_invalid`); its inner blocks are reachable inline only |
+
+`message` / `part` index the request's own `messages` and `content` arrays (the Anthropic top-level `system` is not
+addressable). `start` / `end` are UTF-8 byte offsets into the decoded text, end exclusive; omitted means the whole part.
+
+Each accepted span also carries `EngineSpan(EngineMessage, StartChar, EndChar)`: where it lies in the converter's
+`ChatMessage` list (before `ProfileSystemPrompt.Apply` may prepend a profile system message), in UTF-16 chars. On
+Anthropic the converter records these positions itself while it joins (`AnthropicTextOrigins`), so they follow its rules
+exactly: text blocks joined with one `'\n'` (written only once text has accumulated), a `tool_result` ending the turn and
+becoming its own `tool` message, the text after it starting a new message at offset 0, a `tool_result` content array
+joined with `'\n'`. The parser then checks that the engine message holds the span text at that position.
+
+### Validation, in order (one defect per annotation)
+
+1. Request level: `chunk_cache` not an object, or `v` other than 1 → `chunk_version_unsupported`, nothing accepted; an
+   unknown `policy` → `chunk_policy_unavailable` (`exact` applies, spans kept); `chunks` not an array →
+   `chunk_span_invalid`; inline and manifest placements together → `chunk_manifest_conflict`, served unannotated (an
+   options-only `chunk_cache` next to inline annotations is not a conflict); more than `--chunk-cache-max-chunks` →
+   `chunk_too_many`, the first *n* in document order kept.
+2. Per annotation, in document order (inline first, then manifest): not an object, `at` malformed → `chunk_span_invalid`;
+   inline without `v`, or `v` ≠ 1 → `chunk_version_unsupported`; `id` not a string of 1–256 characters (Unicode scalar
+   values) → `chunk_span_invalid`; `positioning` other than `isolated` → `chunk_version_unsupported`; message or part out
+   of range, a non-text part, an empty or out-of-range byte range, an offset inside a multi-byte character, an overlap
+   with an earlier span of the same part (the later one is dropped) → `chunk_span_invalid`; `hash` ≠ `"sha256:"` +
+   lowercase hex of the span's UTF-8 bytes (decoded JSON text, no normalisation: CRLF stays CRLF; a lone surrogate
+   hashes as U+FFFD) → `chunk_hash_mismatch`; a `chunker` outside the wire-eligible list (`symbol-512` today) →
+   `chunk_not_wire_eligible` (warning only).
+3. Non-strict: one warning per code with the number of annotations (or requests) it covers; a dropped span is plain
+   text. `strict: true`: `Error` is the first defect in document order (request-level first): `400
+   invalid_request_error` with the code (`chunk_store_unavailable` alone is `503 api_error`; nothing is 422).
+
+Request options: `policy` (`exact` default; `balanced` / `fast` / `auto` parse to their own values and are degraded
+later), `strict`, `report` (`summary` default), `min_chunk_tokens` (32), `on_miss` (`prefill`), `query` (`{text}` or
+`{message}`; default: the last engine message with role `user`, so Anthropic tool results never count as the query).
+`namespace` in the body is ignored: the namespace comes from the caller's credentials.
+
+The contract's request fixtures are copied byte for byte under `tests/DotLLM.Tests.Unit/ChunkCache/Fixtures/v1/`
+(checked against `fixtures.sha256`); `ChunkAnnotationParserTests` checks every one against `expected.json`, in the
+contract's message model and translated to the Anthropic surface.
 
 ## Pinned server behaviour (before the convention)
 

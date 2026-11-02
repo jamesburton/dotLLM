@@ -61,6 +61,11 @@ name concepts this server has no equivalent for, and a client that always sends 
 get a 400. Genuinely unknown fields are tolerated too (STJ source-gen skips unmapped members) —
 declaring these makes the intent explicit and guards against a future strict-DTO pass.
 
+**`chunk_cache`** (chunk-level K/V reuse convention, fork-only): read only with `dotllm serve --chunk-cache` (off by
+default; `--chunk-cache-max-chunks`, default 4096, caps annotations per request). With the flag off it is ignored like
+any unknown field, so an annotated body behaves byte for byte like the plain one. On this surface a span addresses a
+message's string `content` through the manifest; array `content` stays a 400. See [CHUNK_CACHE.md](CHUNK_CACHE.md).
+
 Also accepted (not shown above): `top_k`, `min_p`, `repetition_penalty` — see [SAMPLING.md](SAMPLING.md)
 for the full parameter reference, including the DRY/top-nσ/logit-bias/frequency/presence-penalty
 processors these fields drive. `POST /v1/completions` accepts the same sampling parameter set.
@@ -142,6 +147,9 @@ without generating, computed from the same templated prompt `/v1/messages` bills
 `anthropic-version` is honoured (unknown value → `400`), `anthropic-beta` is
 accepted and ignored, and `x-api-key` is accepted — dotLLM performs no
 authentication (see [Security](#security)).
+
+With `--chunk-cache` (off by default) a top-level `chunk_cache` manifest and an inline `chunk` on `text` blocks are read
+(chunk-level K/V reuse convention, [CHUNK_CACHE.md](CHUNK_CACHE.md)); with the flag off both are ignored as before.
 
 Full reference: **[ANTHROPIC_API.md](ANTHROPIC_API.md)**.
 
