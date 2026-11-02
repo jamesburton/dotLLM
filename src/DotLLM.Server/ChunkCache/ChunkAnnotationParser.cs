@@ -32,9 +32,13 @@ public static class ChunkAnnotationParser
     /// <summary>Parses an OpenAI <c>/v1/chat/completions</c> request.</summary>
     /// <param name="request">The bound request.</param>
     /// <param name="options">The server's chunk-cache options.</param>
-    /// <param name="ns">The caller's store namespace (from its credentials; the body never chooses it).</param>
+    /// <param name="ns">
+    /// The caller's store namespace, server-assigned (API key, else <see cref="ChunkCacheWire.DefaultNamespace"/>; no
+    /// authentication exists yet, so callers pass the default). A body <c>chunk_cache.namespace</c> other than this one is
+    /// ignored with <c>chunk_namespace_ignored</c>. Its format is validated where it is assigned, not here.
+    /// </param>
     /// <returns>Null when the flag is off or the request carries no annotation; otherwise the parse.</returns>
-    public static ParsedChunkRequest? Parse(ChatCompletionRequest request, ChunkCacheOptions options, string ns)
+    public static ParsedChunkRequest? Parse(ChatCompletionRequest request, ChunkCacheOptions options, string ns = ChunkCacheWire.DefaultNamespace)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(options);
@@ -54,9 +58,13 @@ public static class ChunkAnnotationParser
     /// <summary>Parses an Anthropic <c>/v1/messages</c> request.</summary>
     /// <param name="request">The bound request.</param>
     /// <param name="options">The server's chunk-cache options.</param>
-    /// <param name="ns">The caller's store namespace (from its credentials; the body never chooses it).</param>
+    /// <param name="ns">
+    /// The caller's store namespace, server-assigned (API key, else <see cref="ChunkCacheWire.DefaultNamespace"/>; no
+    /// authentication exists yet, so callers pass the default). A body <c>chunk_cache.namespace</c> other than this one is
+    /// ignored with <c>chunk_namespace_ignored</c>. Its format is validated where it is assigned, not here.
+    /// </param>
     /// <returns>Null when the flag is off or the request carries no annotation; otherwise the parse.</returns>
-    public static ParsedChunkRequest? Parse(AnthropicMessagesRequest request, ChunkCacheOptions options, string ns)
+    public static ParsedChunkRequest? Parse(AnthropicMessagesRequest request, ChunkCacheOptions options, string ns = ChunkCacheWire.DefaultNamespace)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(options);
@@ -223,6 +231,11 @@ public static class ChunkAnnotationParser
                 else
                     acc.Request(ChunkCacheCodes.PolicyUnavailable, $"chunk_cache.policy {pol.GetRawText()} is not a known policy; exact applies");
             }
+
+            // The namespace is server-assigned (§5.2); a body value is only ever compared with the caller's own.
+            if (cc.TryGetProperty("namespace", out var bodyNs) && bodyNs.ValueKind != JsonValueKind.Null
+                && !(bodyNs.ValueKind == JsonValueKind.String && string.Equals(bodyNs.GetString(), ns, StringComparison.Ordinal)))
+                acc.Request(ChunkCacheCodes.NamespaceIgnored, "chunk_cache.namespace is assigned by the server; the body value was ignored");
 
             if (cc.TryGetProperty("report", out var rep) && rep.ValueKind == JsonValueKind.String
                 && rep.GetString() is "none" or "summary" or "per_chunk")

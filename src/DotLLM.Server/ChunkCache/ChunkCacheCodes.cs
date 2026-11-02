@@ -39,6 +39,12 @@ public static class ChunkCacheCodes
     /// <summary>The chunk store is missing, over budget or locked. Strict: <c>503 api_error</c>.</summary>
     public const string StoreUnavailable = "chunk_store_unavailable";
 
+    /// <summary>
+    /// The body named a <c>chunk_cache.namespace</c> other than the caller's own. The namespace is always server-assigned
+    /// (API key, else the default), so the body value is ignored.
+    /// </summary>
+    public const string NamespaceIgnored = "chunk_namespace_ignored";
+
     // Warnings only.
 
     /// <summary>The span is shorter than <c>min_chunk_tokens</c> and is treated as plain text (Task 13).</summary>

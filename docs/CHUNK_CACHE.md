@@ -43,7 +43,8 @@ joined with `'\n'`. The parser then checks that the engine message holds the spa
 ### Validation, in order (one defect per annotation)
 
 1. Request level: `chunk_cache` not an object, or `v` other than 1 → `chunk_version_unsupported`, nothing accepted; an
-   unknown `policy` → `chunk_policy_unavailable` (`exact` applies, spans kept); `chunks` not an array →
+   unknown `policy` → `chunk_policy_unavailable` (`exact` applies, spans kept); a `namespace` other than the caller's →
+   `chunk_namespace_ignored` (spans kept); `chunks` not an array →
    `chunk_span_invalid`; inline and manifest placements together → `chunk_manifest_conflict`, served unannotated (an
    options-only `chunk_cache` next to inline annotations is not a conflict); more than `--chunk-cache-max-chunks` →
    `chunk_too_many`, the first *n* in document order kept.
@@ -62,7 +63,11 @@ joined with `'\n'`. The parser then checks that the engine message holds the spa
 Request options: `policy` (`exact` default; `balanced` / `fast` / `auto` parse to their own values and are degraded
 later), `strict`, `report` (`summary` default), `min_chunk_tokens` (32), `on_miss` (`prefill`), `query` (`{text}` or
 `{message}`; default: the last engine message with role `user`, so Anthropic tool results never count as the query).
-`namespace` in the body is ignored: the namespace comes from the caller's credentials.
+**Namespace.** The store namespace is always server-assigned: the parser takes the caller's namespace as an argument
+(the API key's namespace once authentication exists; until then every caller gets the default, `""`). A body
+`chunk_cache.namespace` equal to the caller's own is accepted silently; any other value (another name, a non-string) is
+ignored with `chunk_namespace_ignored` (strict: `400 invalid_request_error` with that code), and the spans stay. The
+namespace's format is validated where it is assigned (the authentication step), not here.
 
 The contract's request fixtures are copied byte for byte under `tests/DotLLM.Tests.Unit/ChunkCache/Fixtures/v1/`
 (checked against `fixtures.sha256`); `ChunkAnnotationParserTests` checks every one against `expected.json`, in the

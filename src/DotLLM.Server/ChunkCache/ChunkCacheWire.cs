@@ -12,6 +12,13 @@ public static class ChunkCacheWire
     /// <summary>Default of <c>min_chunk_tokens</c>.</summary>
     public const int DefaultMinChunkTokens = 32;
 
+    /// <summary>
+    /// The single-user namespace (<c>ChunkNamespace.Default</c> in <c>DotLLM.ChunkReuse</c>, copied until the server
+    /// references it). The caller's namespace is server-assigned: until authentication exists (a later task), every
+    /// caller gets this one.
+    /// </summary>
+    public const string DefaultNamespace = "";
+
     /// <summary>Prefix of every <c>hash</c>: <c>"sha256:"</c> + 64 lowercase hex digits.</summary>
     public const string HashPrefix = "sha256:";
 

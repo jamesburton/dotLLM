@@ -383,15 +383,67 @@ public sealed class ChunkAnnotationParserTests
 
         var o = ChunkAnnotationParser.Parse(OpenAi("""
             {"messages":[{"role":"user","content":"x"}],"chunk_cache":{"v":1,"policy":"shadow","strict":true,"report":"none",
-             "min_chunk_tokens":8,"on_miss":"encode","namespace":"someone-else"}}
+             "min_chunk_tokens":8,"on_miss":"encode"}}
             """), On, "k-1")!;
         Assert.Equal(ChunkPolicy.Shadow, o.Requested);
         Assert.True(o.Strict);
         Assert.Equal("none", o.Report);
         Assert.Equal(8, o.MinChunkTokens);
         Assert.Equal("encode", o.OnMiss);
-        Assert.Equal("k-1", o.Namespace); // the body never chooses the namespace (§10)
+        Assert.Equal("k-1", o.Namespace);
         Assert.Null(o.Error);
+        Assert.Empty(o.Warnings);
+
+        // No authentication yet: the caller's namespace defaults to the single-user one.
+        Assert.Equal(ChunkCacheWire.DefaultNamespace, ChunkAnnotationParser.Parse(
+            OpenAi("""{"messages":[{"role":"user","content":"x"}],"chunk_cache":{}}"""), On)!.Namespace);
+    }
+
+    /// <summary>
+    /// The namespace is server-assigned (§5.2): a body <c>chunk_cache.namespace</c> naming anyone else (or not a string)
+    /// is ignored with <c>chunk_namespace_ignored</c>, the caller's own namespace stays, spans are kept; strict is a 400.
+    /// </summary>
+    [Fact]
+    public void BodyNamespace_OtherThanCallers_IgnoredWithWarning_StrictIs400()
+    {
+        string Body(string ns, bool strict) =>
+            $$$"""{"messages":[{"role":"user","content":"hello"}],"chunk_cache":{"namespace":{{{ns}}},"strict":{{{(strict ? "true" : "false")}}},"chunks":[{"id":"a","hash":"{{{Sha("hello")}}}","at":{"message":0,"part":0}}]}}""";
+
+        foreach (string ns in new[] { "\"k-0123456789abcdef\"", "\"\"", "\"K-1\"", "5" })
+        {
+            var lax = ChunkAnnotationParser.Parse(OpenAi(Body(ns, false)), On, "k-1")!;
+            Assert.Equal("k-1", lax.Namespace);
+            Assert.Equal([$"{ChunkCacheCodes.NamespaceIgnored}x1"], Codes(lax));
+            Assert.Equal(["a"], lax.Spans.Select(s => s.Id));
+            Assert.Null(lax.Error);
+
+            var strict = ChunkAnnotationParser.Parse(OpenAi(Body(ns, true)), On, "k-1")!;
+            Assert.Equal(new ChunkCacheError(400, "invalid_request_error", ChunkCacheCodes.NamespaceIgnored, strict.Error!.Message), strict.Error);
+        }
+
+        // Anthropic surface, default caller namespace: a body value that is not the default is ignored too.
+        var anthropic = ChunkAnnotationParser.Parse(Anthropic(
+            """{"max_tokens":1,"messages":[{"role":"user","content":"x"}],"chunk_cache":{"namespace":"team-a"}}"""), On)!;
+        Assert.Equal(ChunkCacheWire.DefaultNamespace, anthropic.Namespace);
+        Assert.Equal([$"{ChunkCacheCodes.NamespaceIgnored}x1"], Codes(anthropic));
+    }
+
+    [Fact]
+    public void BodyNamespace_EqualToCallers_Accepted()
+    {
+        var own = ChunkAnnotationParser.Parse(OpenAi(
+            """{"messages":[{"role":"user","content":"x"}],"chunk_cache":{"namespace":"k-1","strict":true}}"""), On, "k-1")!;
+        Assert.Equal("k-1", own.Namespace);
+        Assert.Empty(own.Warnings);
+        Assert.Null(own.Error);
+
+        var defaultNs = ChunkAnnotationParser.Parse(OpenAi(
+            """{"messages":[{"role":"user","content":"x"}],"chunk_cache":{"namespace":"","strict":true}}"""), On)!;
+        Assert.Empty(defaultNs.Warnings);
+
+        var nullNs = ChunkAnnotationParser.Parse(OpenAi(
+            """{"messages":[{"role":"user","content":"x"}],"chunk_cache":{"namespace":null}}"""), On, "k-1")!;
+        Assert.Empty(nullNs.Warnings);
     }
 
     [Theory]
