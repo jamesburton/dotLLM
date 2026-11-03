@@ -410,7 +410,12 @@ public sealed class ChunkCacheExactNeutralityTests : IDisposable
     [Fact]
     public async Task Metrics_CountersIncrement()
     {
-        await using var server = await ChunkCacheTestServer.StartAsync(_model, On());
+        string root = Path.Combine(_scratch, "metrics-store");
+        Directory.CreateDirectory(root);
+        await using var server = await ChunkCacheTestServer.StartAsync(_model, On(root));
+        var identity = server.State.ChunkCacheRuntime.IdentityFor(server.State);
+        int[] ids = ChunkTokenization.Encode(server.State.Tokenizer!, ChunkA);
+        new FileChunkStore(root).Put(identity.KeyOf(ids, ChunkNamespace.Default), new ChunkEncoder(identity.Fingerprint).Encode(server.State.Model!, ids));
         long Value(string text, string series)
         {
             string? line = text.Split('\n').FirstOrDefault(l => l.StartsWith(series + " ", StringComparison.Ordinal));
@@ -419,7 +424,7 @@ public sealed class ChunkCacheExactNeutralityTests : IDisposable
 
         string before = await server.GetAsync("/metrics");
         var bad = Manifest("exact");
-        bad["chunks"]![1]!["hash"] = ChunkAnnotationParserTests.Sha("not the text"); // one ignored (hash mismatch), one miss
+        bad["chunks"]![1]!["hash"] = ChunkAnnotationParserTests.Sha("not the text"); // chunk A a store hit, chunk B ignored (hash)
         var r1 = JsonNode.Parse((await server.PostAsync("/v1/chat/completions", Body("openai", bad, false))).Body)!["chunk_cache"]!;
         var r2 = JsonNode.Parse((await server.PostAsync("/v1/chat/completions", Body("openai", null, false))).Body)!;
         Assert.Null(r2["chunk_cache"]);
@@ -431,6 +436,7 @@ public sealed class ChunkCacheExactNeutralityTests : IDisposable
             Assert.Equal(r1["chunks"]![status]!.GetValue<int>(), Value(after, series) - Value(before, series));
         }
         Assert.Equal(1, r1["chunks"]!["ignored"]!.GetValue<int>());
+        Assert.Equal(1, r1["chunks"]!["hit"]!.GetValue<int>());
         foreach (string kind in new[] { "prompt", "prefix_reused", "prefilled" })
         {
             string series = $"dotllm_chunk_cache_tokens_total{{kind=\"{kind}\"}}";

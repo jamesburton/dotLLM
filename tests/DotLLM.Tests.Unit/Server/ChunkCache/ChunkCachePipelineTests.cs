@@ -530,6 +530,22 @@ public sealed class ChunkCachePipelineTests : IClassFixture<ChunkCachePipelineTe
         Assert.Equal(1500, run.Plan.Spans.Count); // byte-level: no merges, all verified
         long promptChars = run.Prompt.Length;
         Assert.True(counting.EncodedChars <= 8 * promptChars + 200_000, $"{counting.EncodedChars} chars encoded for a {promptChars}-char prompt");
+
+        // Worst case: every span glued so the tokenizer merges across its first edge (":" + "s"): the glue never matches
+        // alone, every span needs the prefix fallback, and the prefix encodes stop at the cap (those spans: unverified).
+        var (merging, template) = MergingTokenizer();
+        var glued = new StringBuilder("files:\n");
+        var gluedSpans = new List<(int, string)>();
+        for (int i = 0; i < 1500; i++)
+        {
+            string s = $"span {i:D5} with enough characters to pass the minimum\n";
+            glued.Append("glue:").Append(s);
+            gluedSpans.Add((1, s));
+        }
+        var counting2 = new CountingTokenizer(merging);
+        var worst = Apply(Body(Conversation(glued.Append("end").ToString()), "shadow", gluedSpans.ToArray()), counting2, template, _fx.Identity, null);
+        Assert.Empty(worst.Plan.Spans);
+        Assert.True(counting2.EncodedChars <= 8L * worst.Prompt.Length + 200_000, $"{counting2.EncodedChars} chars encoded for a {worst.Prompt.Length}-char prompt");
     }
 
     /// <summary>Never throws on content: a tokenizer failure while planning ignores every annotation.</summary>
