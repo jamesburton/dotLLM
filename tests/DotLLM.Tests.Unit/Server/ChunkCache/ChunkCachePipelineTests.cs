@@ -391,6 +391,9 @@ public sealed class ChunkCachePipelineTests : IClassFixture<ChunkCachePipelineTe
         Assert.Equal(1, Report(g.Plan).Chunks.Ignored);
         Assert.Equal(ChunkCacheCodes.TemplateAltered,
             Apply(Body(Conversation(glued), "shadow", [(1, span)], """{"strict":true}"""), tok, template, identity, null).Plan.Error!.Code);
+        // Strict precedence: a request-level defect (the policy) wins over a span-level one (the altered span).
+        Assert.Equal(ChunkCacheCodes.PolicyUnavailable,
+            Apply(Body(Conversation(glued), "balanced", [(1, span)], """{"strict":true}"""), tok, template, identity, null).Plan.Error!.Code);
 
         string clean = "head:\n" + span + "tail";
         var c = Apply(Body(Conversation(clean), "shadow", [(1, span)]), tok, template, identity, null);
