@@ -14,18 +14,33 @@ internal sealed class ChunkCacheExchange
     private ChunkCacheReportDto? _report;
     private bool _finished;
 
-    private ChunkCacheExchange(ParsedChunkRequest parsed) => Parsed = parsed;
+    private ChunkCacheExchange(ParsedChunkRequest parsed, ChunkCaller caller)
+    {
+        Parsed = parsed;
+        Caller = caller;
+    }
 
     /// <summary>The parse.</summary>
     public ParsedChunkRequest Parsed { get; }
+
+    /// <summary>
+    /// Who is asking (<see cref="ChunkCacheAuth"/>). An unauthenticated caller's chunks are never looked up in the store
+    /// (all misses, no warning: the store is a membership oracle) and it gets the summary even for <c>per_chunk</c>.
+    /// </summary>
+    public ChunkCaller Caller { get; }
 
     /// <summary>The plan, once <see cref="Prepare"/> ran.</summary>
     public ChunkCachePlan? Plan { get; private set; }
 
     /// <summary>Starts an exchange; null when there is nothing to do (flag off or no annotation).</summary>
-    /// <param name="parsed">The parser's result.</param>
+    /// <param name="parsed">The parser's result (parsed with <paramref name="caller"/>'s namespace).</param>
+    /// <param name="caller">The caller.</param>
     /// <returns>The exchange or null.</returns>
-    public static ChunkCacheExchange? Begin(ParsedChunkRequest? parsed) => parsed is null ? null : new ChunkCacheExchange(parsed);
+    public static ChunkCacheExchange? Begin(ParsedChunkRequest? parsed, ChunkCaller caller)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+        return parsed is null ? null : new ChunkCacheExchange(parsed, caller);
+    }
 
     /// <summary>
     /// Locates the accepted spans in the rendered prompt, verifies their ids and looks them up in the store. Never throws on
@@ -53,7 +68,7 @@ internal sealed class ChunkCacheExchange
                 ? ChunkSpanLocator.Locate(state.ChatTemplate!, messages, options, prompt, Parsed.Spans, engineMessageOffset)
                 : null;
             bool unavailable = false;
-            var store = identity.Supported ? runtime.Store(state.Options.ChunkCache, out unavailable) : null;
+            var store = identity.Supported && Caller.Authenticated ? runtime.Store(state.Options.ChunkCache, out unavailable) : null;
             Plan = ChunkCachePipeline.Apply(Parsed, located, identity, tokenizer, prompt, promptIds, store, unavailable);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -93,9 +108,28 @@ internal sealed class ChunkCacheExchange
             return null;
         }
         ChunkCacheMetrics.Record(report.Chunks, report.Tokens);
+        if (string.Equals(plan.Report, "per_chunk", StringComparison.Ordinal) && Caller.Authenticated)
+            report = report with { PerChunk = PerChunk(plan.Statuses, cached) };
         _report = string.Equals(plan.Report, "none", StringComparison.Ordinal) ? null : report;
         return _report;
     }
+
+    /// <summary>
+    /// Per-chunk status DTOs: a verified chunk wholly inside the first <paramref name="cachedTokens"/> prompt ids (the exact
+    /// prefix the prompt cache restored) is <c>prefix</c>, as in the counts.
+    /// </summary>
+    /// <param name="statuses">The plan's statuses.</param>
+    /// <param name="cachedTokens">Exact rows restored (0 when not known, e.g. for <c>explain</c>).</param>
+    /// <returns>The DTOs, in document order.</returns>
+    internal static ChunkCacheChunkStatusDto[] PerChunk(IReadOnlyList<SpanStatus> statuses, int cachedTokens) =>
+        statuses.Select(s => new ChunkCacheChunkStatusDto
+        {
+            Id = s.Id,
+            Status = s.Status != SpanStatus.Ignored && s.TokenStart >= 0 && (long)s.TokenStart + s.TokenCount <= cachedTokens
+                ? SpanStatus.Prefix
+                : s.Status,
+            Why = s.Status == SpanStatus.Ignored ? s.Code : null,
+        }).ToArray();
 
     /// <summary>The timings extension of an annotated request: <c>chunk_n</c> and <c>chunk_recomputed_n</c> present (0 in v1).</summary>
     /// <param name="timings">The timings DTO, or null.</param>

@@ -176,6 +176,12 @@ public sealed class RateLimitMiddleware
     /// harmless) rather than a silent hole in the limiter.
     /// </para>
     /// <para>
+    /// <b>Chunk cache.</b> <c>/v1/chunk-cache</c> and everything under it (capabilities, explain, and the
+    /// later prewarm / evict) are deliberately <i>not</i> exempt: prewarm queues GPU work and disk
+    /// writes, explain tokenises and renders, so they carry the inference limits (spec §10). Do not
+    /// add them to the list above.
+    /// </para>
+    /// <para>
     /// Non-<c>/v1/</c> paths — health probes, <c>/props</c>, the chat UI and its assets — are
     /// never metered.
     /// </para>
