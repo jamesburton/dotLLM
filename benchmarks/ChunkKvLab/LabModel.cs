@@ -63,6 +63,12 @@ internal sealed unsafe class LabModel : IDisposable
     /// <summary>Forward device id: -1 (CPU) or 0 (Vulkan).</summary>
     public int DeviceId { get; }
 
+    /// <summary>
+    /// The Vulkan backend tag the self-loading <c>floor</c> and <c>recompute</c> commands use: <see cref="ChunkBackendTags.Vulkan"/>
+    /// (F32 KV, default) or <see cref="ChunkBackendTags.VulkanF16"/> (<c>--vk-storage f16</c>, the dense Vulkan default KV format).
+    /// </summary>
+    public static string VulkanTag { get; set; } = ChunkBackendTags.Vulkan;
+
     /// <summary>Backend chosen with the global <c>--backend</c> option (set by <c>Program</c> before a command runs).</summary>
     public static string SelectedBackend { get; set; } = ChunkBackendTags.Cpu;
 
@@ -94,17 +100,19 @@ internal sealed unsafe class LabModel : IDisposable
                     chunkBackend = new CpuChunkBackend(config);
                     break;
                 case ChunkBackendTags.Vulkan:
+                case ChunkBackendTags.VulkanF16:
                 {
                     var features = ChunkModelFeatures.FromGguf(gguf);
                     VulkanChunkBackend.CheckModelSupported(config, features);
                     string spvDir = VulkanModelLoader.ResolveSpvDir();
                     device = VulkanDevice.Create();
                     model = VulkanTransformerModel.LoadFromGguf(device, gguf, config, spvDir);
-                    chunkBackend = new VulkanChunkBackend(device, spvDir, config, features);
+                    chunkBackend = new VulkanChunkBackend(device, spvDir, config, features,
+                        backend == ChunkBackendTags.VulkanF16 ? VulkanKvStorage.F16 : VulkanKvStorage.F32);
                     break;
                 }
                 default:
-                    throw new ArgumentException($"--backend must be cpu or vulkan; got '{backend}'.");
+                    throw new ArgumentException($"--backend must be cpu, vulkan or vulkan-f16; got '{backend}'.");
             }
             string file = Path.GetFileNameWithoutExtension(path);
             // Content-based identities: a renamed file keeps its chunks, a re-quantized or edited file with the same name does not.

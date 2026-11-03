@@ -61,7 +61,7 @@ internal static class E1Runner
             lastBeatMin = now;
         }, null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
         using LabModel lab = LabModel.Load(o.ModelPath, o.Threads);
-        bool vulkan = lab.Backend.Tag == ChunkBackendTags.Vulkan;
+        bool vulkan = ChunkBackendTags.IsVulkan(lab.Backend.Tag);
         if (o.CrossCheck && !vulkan)
             throw new ArgumentException("--cross-check cpu needs --backend vulkan (it compares the CPU path against it).");
         Console.WriteLine($"backend {lab.Backend.Tag}, device {lab.DeviceName}");

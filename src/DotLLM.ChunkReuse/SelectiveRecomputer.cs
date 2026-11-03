@@ -147,7 +147,7 @@ public static class SelectiveRecomputer
         if (contextTokens.IsEmpty)
             throw new ArgumentException("The context is empty.", nameof(contextTokens));
         backend.RequireCache(cache);
-        bool onVulkan = backend.Tag == ChunkBackendTags.Vulkan;
+        bool onVulkan = ChunkBackendTags.IsVulkan(backend.Tag);
         VulkanTransformerModel? vulkan = model as VulkanTransformerModel;
         if (onVulkan && vulkan is null)
             throw new NotSupportedException(

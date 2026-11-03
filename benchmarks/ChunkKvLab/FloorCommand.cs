@@ -39,7 +39,7 @@ internal static class FloorCommand
         if (o.Names.Length != o.CorpusDirs.Length || o.Names.Length != o.Hashes.Length || o.Names.Length != o.Contexts.Length)
             throw new ArgumentException("--names, --corpus-dirs, --hashes and --contexts must have one entry per corpus.");
 
-        using LabModel vk = LabModel.Load(o.ModelPath, o.Threads, ChunkBackendTags.Vulkan);
+        using LabModel vk = LabModel.Load(o.ModelPath, o.Threads, LabModel.VulkanTag);
         Console.WriteLine($"vulkan device: {vk.DeviceName}");
         using LabModel cpu = LabModel.Load(o.ModelPath, o.Threads, ChunkBackendTags.Cpu);
         int vocab = vk.Config.VocabSize;
