@@ -141,11 +141,36 @@ public sealed record StatusReport(IReadOnlyList<FileStatus> Files, int TotalChun
 /// rename, so a reader (<see cref="Load"/>, <see cref="OpenForRead"/>) sees either the old or the new file, never a mix.
 /// Readers share the file for read, write and delete; on Windows a rename over an open file is still refused, so Save retries
 /// for up to two seconds (a Load holds the file for milliseconds) and then throws, leaving the old file intact. Two writers
-/// do not merge: the last rename wins and the other's update is lost. A tool that updates an index from several processes
-/// must serialise them. Eviction is store-wide: every process that updates, saves or evicts in a store must hold the
-/// store-wide lock (<see cref="AcquireStoreLock"/>) from its update through encode/put and save to eviction, since all of a
-/// store's indexes share its entries. The server's entries are referenced by the server ledger (<see cref="ServerLedger"/>)
-/// instead of an index; the server holds the same lock from a put through the ledger save.
+/// do not merge: the last rename wins and the other's update is lost, so writers serialise on the index lock.
+/// </para>
+/// <para>
+/// <b>Lock model</b> (integration spec L3). Two kinds of exclusive lock files (<see cref="FileShare.None"/>, released on
+/// dispose or when the process dies; the files themselves are never deleted, and a file left on disk is not a held lock):
+/// <list type="bullet">
+/// <item><b>Index lock</b> (<see cref="AcquireIndexLock(string, string, TimeSpan)"/>, one per index file): held from
+/// <see cref="Load"/> through <see cref="Update"/> to <see cref="Save"/> by every writer of that index. Index-only updates
+/// (a build without encoding) take only this lock.</item>
+/// <item><b>Store lock</b> (<see cref="AcquireStoreLock"/>, one per store): held for short scopes only: one put batch
+/// (<see cref="LockingChunkStore"/>); one server-ledger write (the batch's puts, <see cref="ServerLedger.Record"/> and
+/// <see cref="ServerLedger.Save"/> in one scope, so no eviction sees an entry without its row); one registry save; one eviction
+/// pass (<see cref="EvictStoreWideOrphans"/>, from reading the indexes and the ledger to the last delete).</item>
+/// </list>
+/// <b>Lock order:</b> an index lock, then the store lock; never an index lock while holding the store lock (refused with
+/// <see cref="InvalidOperationException"/> in the same execution flow; work started inside a store-lock scope inherits the
+/// flow and is refused too). <b>Publication rule:</b> a writer saves its index (under the index lock) <i>before</i> putting the
+/// entries it references, and decides which referenced entries are already stored (e.g. <see cref="Status"/>) under the store
+/// lock <i>after</i> that save. An eviction pass that started earlier has then finished, and every later pass reads the new
+/// index, so a key the writer saw stored is never evicted under it. A key evicted before that check is simply missing and is
+/// encoded again; nothing is ever corrupt, only a miss. A lock timeout is <see cref="ChunkStoreLockTimeoutException"/>
+/// (a <see cref="ChunkStoreBusyException"/>). The server's entries are referenced by the server ledger
+/// (<see cref="ServerLedger"/>) instead of an index.
+/// </para>
+/// <para>
+/// <b>Platforms.</b> Verified on Windows (NTFS): an exclusive handle refuses every other open, readers included, and the OS
+/// closes a killed holder's handle. On Linux and macOS .NET emulates <see cref="FileShare.None"/> with an advisory
+/// <c>flock</c>, which other .NET processes honour and the kernel releases on process exit, but this is not verified here, does
+/// not bind non-.NET programs, and is disabled by <c>DOTNET_SYSTEM_IO_DISABLEFILELOCKING</c>; network file systems are not
+/// supported.
 /// </para>
 /// <para>
 /// <b>Known behaviour.</b> A case-only rename on Windows keeps the old spelling (the first one seen). An index saved on a
@@ -266,9 +291,9 @@ public sealed class ChunkIndex
     /// <summary>
     /// Mark-and-sweep: the keys in <paramref name="store"/> that neither an index file under <paramref name="storeRoot"/> nor
     /// the server ledger (<see cref="ServerLedger"/>) references (<see cref="ReferencedKeysUnder"/>). Unlike <see cref="EvictableOrphans"/>, this also finds orphans left by earlier
-    /// updates that were saved but not evicted. Call it only after every index has been saved, and evict its result while
-    /// holding <see cref="AcquireStoreLock"/>, held across every index's update, encode/put and save, so that no other process
-    /// can reference a key between this check and the delete.
+    /// updates that were saved but not evicted. To evict, use <see cref="EvictStoreWideOrphans"/>, which computes this and deletes
+    /// the result inside one store-lock scope (or hold <see cref="AcquireStoreLock"/> yourself from this call to the last
+    /// delete); see the class remarks for why concurrent index-only updates are then safe.
     /// </summary>
     /// <param name="store">The store.</param>
     /// <param name="storeRoot">The store directory (where the index files are).</param>
@@ -285,21 +310,106 @@ public sealed class ChunkIndex
     /// <summary>Name of the store-wide lock file (<see cref="AcquireStoreLock"/>), in the store root.</summary>
     public const string StoreLockFileName = ".chunkstore.lock";
 
+    /// <summary>Extension of an index lock file (<see cref="IndexLockPath"/>); not <c>.json</c>, so never read as an index.</summary>
+    public const string IndexLockSuffix = ".lock";
+
+    /// <summary>Store locks held by the current execution flow (lock-order check; see <see cref="AcquireIndexLock(string, string, TimeSpan)"/>).</summary>
+    private static readonly AsyncLocal<int> s_storeLocksHeld = new();
+
     /// <summary>
-    /// Takes the store-wide writer lock: an exclusively opened <see cref="StoreLockFileName"/> in the store root, released
-    /// on dispose (or when the process dies). Every process that updates or saves an index of the store, puts entries, saves
-    /// the server ledger, or evicts must hold it, from <see cref="Update"/> through encode/put and <see cref="Save"/> to eviction; readers
-    /// (status, assembly) need not.
+    /// Takes the store-wide writer lock: an exclusively opened (<see cref="FileShare.None"/>) <see cref="StoreLockFileName"/> in
+    /// the store root, released on dispose or when the process dies. Hold it for <b>short scopes only</b> (integration spec L3):
+    /// one put batch (<see cref="LockingChunkStore"/>), one server-ledger write (put, record and <see cref="ServerLedger.Save"/>
+    /// of one batch in one scope), one store-registry save, one eviction pass (<see cref="EvictStoreWideOrphans"/>: from reading
+    /// the indexes and the ledger to the last delete). Index-only updates do not take it (<see cref="AcquireIndexLock(string, string, TimeSpan)"/>).
+    /// Readers (status, assembly, select) need no lock. See the class remarks for the full contract and the lock order.
     /// </summary>
-    /// <param name="storeRoot">The store directory.</param>
-    /// <param name="timeout">How long to wait for another holder.</param>
-    /// <returns>The lock; dispose to release.</returns>
-    /// <exception cref="TimeoutException">Another process (or holder) kept the lock for <paramref name="timeout"/>.</exception>
+    /// <param name="storeRoot">The store directory (created if missing).</param>
+    /// <param name="timeout">How long to wait for another holder; <see cref="TimeSpan.Zero"/> tries once.</param>
+    /// <returns>The lock; dispose to release (idempotent). Use it in a <c>using</c> so an exception releases it too.</returns>
+    /// <exception cref="ChunkStoreLockTimeoutException">Another holder (process, or handle in this process) kept the lock for
+    /// <paramref name="timeout"/>. The store lock is not re-entrant: a second acquire in the same flow waits and times out.</exception>
     public static IDisposable AcquireStoreLock(string storeRoot, TimeSpan timeout)
     {
         ArgumentException.ThrowIfNullOrEmpty(storeRoot);
-        Directory.CreateDirectory(storeRoot);
-        string path = Path.Combine(Path.GetFullPath(storeRoot), StoreLockFileName);
+        ArgumentOutOfRangeException.ThrowIfLessThan(timeout, TimeSpan.Zero);
+        string root = Path.GetFullPath(storeRoot);
+        Directory.CreateDirectory(root);
+        FileStream stream = OpenLockFile(Path.Combine(root, StoreLockFileName), timeout);
+        s_storeLocksHeld.Value++;
+        return new LockHandle(stream, isStoreLock: true);
+    }
+
+    /// <summary>
+    /// The lock file of the index of <paramref name="chunkerName"/>: <c>&lt;storeRoot&gt;/index-&lt;chunkerName&gt;.lock</c>
+    /// (next to <see cref="DefaultPath(string, string)"/>).
+    /// </summary>
+    /// <param name="storeRoot">The store directory.</param>
+    /// <param name="chunkerName">Chunker name, e.g. <c>symbol-512</c>.</param>
+    /// <returns>The path.</returns>
+    /// <exception cref="ArgumentException">The chunker name is not a plain file name part.</exception>
+    public static string IndexLockPath(string storeRoot, string chunkerName) => LockPathOf(DefaultPath(storeRoot, chunkerName));
+
+    /// <summary>
+    /// Takes the writer lock of one index (<see cref="IndexLockPath"/>): exclusive like the store lock, but per index, so
+    /// index-only updates (load, <see cref="Update"/>, <see cref="Save"/> of an index without encoding) of different
+    /// indexes never block each other, and never wait for the store lock (a server's put batches, an eviction pass).
+    /// Every process that saves an index must hold its index lock from <see cref="Load"/> through <see cref="Save"/>, or two
+    /// writers lose each other's updates (the last rename wins).
+    /// </summary>
+    /// <param name="storeRoot">The store directory (created if missing).</param>
+    /// <param name="chunkerName">Chunker name, e.g. <c>symbol-512</c>.</param>
+    /// <param name="timeout">How long to wait for another holder; <see cref="TimeSpan.Zero"/> tries once.</param>
+    /// <returns>The lock; dispose to release (idempotent).</returns>
+    /// <exception cref="ChunkStoreLockTimeoutException">Another holder kept this index's lock for <paramref name="timeout"/>.</exception>
+    /// <exception cref="InvalidOperationException">The current flow holds the store lock: the lock order is index lock first,
+    /// then the store lock, never the reverse (a store-lock holder waiting for an index lock whose holder waits for the store
+    /// lock is a deadlock). Refused at once, without waiting.</exception>
+    public static IDisposable AcquireIndexLock(string storeRoot, string chunkerName, TimeSpan timeout) =>
+        AcquireIndexLockAt(IndexLockPath(storeRoot, chunkerName), timeout);
+
+    /// <summary>
+    /// Takes the index lock of the index file <paramref name="indexPath"/> (an <c>index-*.json</c> path; its lock is the same
+    /// path with <see cref="IndexLockSuffix"/>), with the semantics of <see cref="AcquireIndexLock(string, string, TimeSpan)"/>.
+    /// </summary>
+    /// <param name="indexPath">The index file (need not exist).</param>
+    /// <param name="timeout">How long to wait for another holder.</param>
+    /// <returns>The lock; dispose to release (idempotent).</returns>
+    /// <exception cref="ArgumentException">The path is not an <c>index-*.json</c> file name.</exception>
+    /// <exception cref="ChunkStoreLockTimeoutException">Another holder kept this index's lock for <paramref name="timeout"/>.</exception>
+    /// <exception cref="InvalidOperationException">The current flow holds the store lock (lock order).</exception>
+    public static IDisposable AcquireIndexLockFor(string indexPath, TimeSpan timeout)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(indexPath);
+        string full = Path.GetFullPath(indexPath);
+        string name = Path.GetFileName(full);
+        if (!name.StartsWith(IndexFilePrefix, StringComparison.Ordinal) || !name.EndsWith(IndexFileSuffix, StringComparison.Ordinal)
+            || name.Length <= IndexFilePrefix.Length + IndexFileSuffix.Length)
+            throw new ArgumentException($"'{indexPath}' is not an index file (index-*.json).", nameof(indexPath));
+        return AcquireIndexLockAt(LockPathOf(full), timeout);
+    }
+
+    /// <summary>Takes the index lock at <paramref name="lockPath"/> (see <see cref="AcquireIndexLock(string, string, TimeSpan)"/>).</summary>
+    private static IDisposable AcquireIndexLockAt(string lockPath, TimeSpan timeout)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(timeout, TimeSpan.Zero);
+        if (s_storeLocksHeld.Value > 0)
+            throw new InvalidOperationException($"Lock order violation: the index lock '{lockPath}' was requested while this flow holds "
+                + "the chunk store lock. Take index locks before the store lock (and release the store lock first).");
+        Directory.CreateDirectory(Path.GetDirectoryName(lockPath)!);
+        return new LockHandle(OpenLockFile(lockPath, timeout), isStoreLock: false);
+    }
+
+    /// <summary>The lock file of an index file: its <c>.json</c> extension replaced by <see cref="IndexLockSuffix"/>.</summary>
+    private static string LockPathOf(string indexPath) => Path.ChangeExtension(indexPath, IndexLockSuffix);
+
+    /// <summary>
+    /// Opens <paramref name="path"/> exclusively, retrying every 20 ms until <paramref name="timeout"/>. The file is created if
+    /// missing and never deleted: an existing lock file is not a held lock, only an open handle is (the OS closes a crashed
+    /// holder's handle). Deleting a lock file would break the lock on POSIX (a new file at the same path is another inode).
+    /// </summary>
+    private static FileStream OpenLockFile(string path, TimeSpan timeout)
+    {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         while (true)
         {
@@ -309,11 +419,55 @@ public sealed class ChunkIndex
             }
             catch (IOException ex) when (ex is not FileNotFoundException and not DirectoryNotFoundException)
             {
-                if (sw.Elapsed >= timeout)
-                    throw new TimeoutException($"The chunk store lock '{path}' is held by another writer (waited {timeout.TotalSeconds:0.#} s).", ex);
+                if (sw.Elapsed >= timeout) throw new ChunkStoreLockTimeoutException(path, timeout, ex);
                 Thread.Sleep(20);
             }
         }
+    }
+
+    /// <summary>An acquired lock: the exclusive handle, plus the flow's store-lock count for the lock-order check.</summary>
+    private sealed class LockHandle(FileStream stream, bool isStoreLock) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            try
+            {
+                stream.Dispose();
+            }
+            finally
+            {
+                if (isStoreLock && s_storeLocksHeld.Value > 0) s_storeLocksHeld.Value--;
+            }
+        }
+    }
+
+    /// <summary>Test hook: runs inside <see cref="EvictStoreWideOrphans"/>, under the store lock, before the first delete.</summary>
+    internal static Action<IReadOnlyList<ChunkKey>>? BeforeOrphanDeletes { get; set; }
+
+    /// <summary>
+    /// One eviction pass: takes the store lock, computes <see cref="StoreWideOrphans"/> and evicts them, all inside the one lock
+    /// scope, so no put batch (which also takes the store lock) or registry or ledger save interleaves with it. An index-only
+    /// update may run concurrently: it never references a key the pass deletes unless that key's entry was already stored, and
+    /// a writer that relies on stored entries checks them under the store lock after saving its index (class remarks).
+    /// </summary>
+    /// <param name="store">The store at <paramref name="storeRoot"/> (unlocked; the pass holds the lock).</param>
+    /// <param name="storeRoot">The store directory.</param>
+    /// <param name="lockTimeout">How long to wait for the store lock.</param>
+    /// <returns>The evicted keys, in ordinal order.</returns>
+    /// <exception cref="ChunkStoreLockTimeoutException">The store lock was not obtained; nothing was deleted.</exception>
+    /// <exception cref="InvalidDataException">An index file cannot be read; nothing was deleted.</exception>
+    /// <exception cref="LedgerUnreadableException">The server ledger cannot be read; nothing was deleted.</exception>
+    public static IReadOnlyList<ChunkKey> EvictStoreWideOrphans(IChunkStore store, string storeRoot, TimeSpan lockTimeout)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        using IDisposable held = AcquireStoreLock(storeRoot, lockTimeout);
+        IReadOnlyList<ChunkKey> victims = StoreWideOrphans(store, storeRoot);
+        BeforeOrphanDeletes?.Invoke(victims);
+        foreach (ChunkKey k in victims) store.Evict(k);
+        return victims;
     }
 
     /// <summary>Number of indexed chunks.</summary>
@@ -590,7 +744,7 @@ public sealed class ChunkIndex
     {
         ArgumentException.ThrowIfNullOrEmpty(storeRoot);
         ArgumentException.ThrowIfNullOrEmpty(chunkerName);
-        if (chunkerName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        if (chunkerName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || chunkerName.IndexOfAny(['/', '\\', ':']) >= 0)
             throw new ArgumentException($"Chunker name '{chunkerName}' is not a valid file name part.", nameof(chunkerName));
         return Path.Combine(Path.GetFullPath(storeRoot), IndexFilePrefix + chunkerName + IndexFileSuffix);
     }

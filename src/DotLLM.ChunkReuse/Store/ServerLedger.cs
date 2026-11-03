@@ -57,10 +57,13 @@ public sealed class LedgerUnreadableException : IOException
 /// <b>Writers.</b> The server that owns the store is the only writer (L1). <see cref="Save"/> writes a temp file next to the
 /// ledger, flushes it and renames it over the ledger in one step, so a reader sees the old or the new ledger, never a part; a
 /// crash leaves at most a temp file, which no reader looks at and a later save sweeps after an hour. Two instances saving
-/// the same ledger do not merge (the last rename wins). Order: put the entry file first, then record and save the row, and
-/// hold <see cref="ChunkIndex.AcquireStoreLock"/> from the put through the ledger save (one short scope per batch): an
-/// eviction pass holds the same lock from <see cref="ChunkIndex.StoreWideOrphans"/> to its deletes, so it never sees a new
-/// entry without its row. A row whose file is missing (crash between the two, or a manual delete) is dropped on load.
+/// the same ledger do not merge (the last rename wins). Order: put the entry file first, then record and save the row, all
+/// inside <b>one</b> <see cref="ChunkIndex.AcquireStoreLock"/> scope per batch (put, <see cref="Record"/>, <see cref="Save"/>;
+/// never release the lock between the put and the save, and never encode while holding it): an eviction pass
+/// (<see cref="ChunkIndex.EvictStoreWideOrphans"/>) holds the same lock from reading the ledger to its last delete, so it never
+/// sees a new entry without its row. A row whose file is missing (crash between the two, or a manual delete) is dropped on
+/// load. The ledger needs no index lock; a writer that also takes an index lock takes it before the store lock
+/// (<see cref="ChunkIndex"/> remarks, lock order). The CLI never writes the ledger.
 /// </para>
 /// <para>
 /// <b>Size.</b> No cap: the whole file is read on <see cref="Load"/> (one entry probe per row) and on every eviction pass.
@@ -318,7 +321,7 @@ public sealed class ServerLedger
     /// <summary>
     /// Writes the ledger atomically (temp file, flush, one rename; see the class remarks), retrying the rename briefly while a
     /// reader holds the file. Call it under <see cref="ChunkIndex.AcquireStoreLock"/>, in the same lock scope as the puts it
-    /// records.
+    /// records (one short scope per batch; see the class remarks).
     /// </summary>
     public void Save()
     {

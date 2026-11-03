@@ -555,7 +555,7 @@ public sealed class ChunkIndexTests : IDisposable
 
         using (IDisposable held = ChunkIndex.AcquireStoreLock(_root, TimeSpan.FromSeconds(1)))
         {
-            Assert.Throws<TimeoutException>(() => { using IDisposable second = ChunkIndex.AcquireStoreLock(_root, TimeSpan.FromMilliseconds(100)); });
+            Assert.Throws<ChunkStoreLockTimeoutException>(() => { using IDisposable second = ChunkIndex.AcquireStoreLock(_root, TimeSpan.FromMilliseconds(100)); });
         }
         using (ChunkIndex.AcquireStoreLock(_root, TimeSpan.FromMilliseconds(100))) { }
         Assert.Equal([stray], ChunkIndex.StoreWideOrphans(store, _root)); // the lock file is not an index

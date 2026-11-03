@@ -123,11 +123,18 @@ internal static class Common
         throw new UsageException($"{args.Verb}: give --solution or --directory (the store has no index for this model and chunker to take the source from).");
     }
 
-    /// <summary>Takes the store lock, mapping a timeout to a clear error.</summary>
+    /// <summary>Takes the store lock (short scopes only: a registry save, an eviction pass); a timeout is <c>store_busy</c>.</summary>
     public static IDisposable Lock(CliContext ctx, string storeRoot, TimeSpan timeout)
     {
         ctx.Info($"waiting up to {timeout.TotalSeconds:0.#} s for the store lock ...");
         return ChunkIndex.AcquireStoreLock(storeRoot, timeout);
+    }
+
+    /// <summary>Takes the lock of the index at <paramref name="indexPath"/> (before any store lock); a timeout is <c>store_busy</c>.</summary>
+    public static IDisposable IndexLock(CliContext ctx, string indexPath, TimeSpan timeout)
+    {
+        ctx.Info($"waiting up to {timeout.TotalSeconds:0.#} s for the index lock of {Path.GetFileName(indexPath)} ...");
+        return ChunkIndex.AcquireIndexLockFor(indexPath, timeout);
     }
 
     /// <summary>A chunk's text (the file text between its offsets).</summary>

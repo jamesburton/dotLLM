@@ -23,7 +23,7 @@ internal sealed record EvictResult
 /// <summary>
 /// <c>chunkcache evict</c>: by default a dry run that lists the store-wide orphans (entries that no <c>index-*.json</c> of the
 /// store and not the server ledger reference: <see cref="ChunkIndex.StoreWideOrphans"/>, a mark-and-sweep); <c>--apply</c> deletes them while holding
-/// the exclusive store lock, so no build can reference a key between the check and the delete. <c>--all-for-model</c>
+/// the exclusive store lock for the whole pass (one eviction pass, integration spec L3), so no put interleaves; a build publishes its index before relying on stored entries (ChunkIndex remarks). <c>--all-for-model</c>
 /// removes every entry written for one model (by the fingerprint in each entry's header) and that model's index files.
 /// </summary>
 internal static class EvictCommand
@@ -43,7 +43,7 @@ internal static class EvictCommand
           Default: a dry run listing the store-wide orphans: entries that no index of the store (any chunker, any model)
           and not the server ledger (ledger-server.json, entries a server wrote) reference. An unreadable index-*.json or
           ledger blocks eviction (exit 1): nothing is guessed.
-          --apply            delete them, holding the exclusive store lock (builds wait; --lock-timeout S, default 30)
+          --apply            delete them in one pass holding the exclusive store lock (puts wait; --lock-timeout S, default 30)
           --all-for-model    every entry written for --model (by the fingerprint in its header) and that model's index files
           --strict-model-id  identify --model by a full hash (must match how it was built)
           --json --show N (keys to print, default 20)

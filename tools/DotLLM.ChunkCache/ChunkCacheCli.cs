@@ -25,7 +25,7 @@ internal static class ChunkCacheCli
                     projects/load failures/excluded files; status --strict: not up to date)
 
         Store layout: <store>/<2 hex>/<key>.ckv entries (F32 K/V), one index-<chunker>.<model>.json per chunker and model,
-        and chunkcache.json (each index's tree root and source). Writers (build, evict --apply) hold <store>/.chunkstore.lock.
+        and chunkcache.json (each index's tree root and source). build holds index-<chunker>.<model>.lock while it updates its index and <store>/.chunkstore.lock only briefly (registry save, each put); evict --apply holds .chunkstore.lock for its pass.
         --json prints the result as one JSON document on stdout (snake_case names of the chunkcache_* MCP tool schemas);
         progress and warnings go to stderr.
         """;
@@ -92,7 +92,7 @@ internal static class ChunkCacheCli
         {
             return Fail(ExitCodes.StrictFailure, "strict", $"strict: {ex.Message}", ex);
         }
-        catch (TimeoutException ex)
+        catch (ChunkStoreLockTimeoutException ex)
         {
             return Fail(ExitCodes.Error, "store_busy", $"error: store busy: {ex.Message}", ex);
         }

@@ -506,14 +506,20 @@ public sealed class ChunkCacheCliTests : IClassFixture<ChunkCacheCliTests.Fixtur
         string store = NewDir("store");
         (HashSet<string> orphans, _) = MakeOrphan(tree, store);
         string index = Directory.GetFiles(store, "index-*.json").Single();
-        DateTime indexStamp = File.GetLastWriteTimeUtc(index);
-        using (ChunkIndex.AcquireStoreLock(store, TimeSpan.FromSeconds(5)))
+        string[] keysBefore = new FileChunkStore(store).Keys().Select(k => k.Hex).Order(StringComparer.Ordinal).ToArray();
+        // Another process's store lock: an exclusive handle on the lock file (not this flow's AcquireStoreLock, which would make
+        // the in-process build's index lock a lock-order violation).
+        using (new FileStream(Path.Combine(store, ChunkIndex.StoreLockFileName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
         {
             File.WriteAllText(Path.Combine(tree, "src", "Late.cs"), "class Late { }\n");
-            var build = Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64", "--lock-timeout", "0.3"]);
+            var build = Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64", "--lock-timeout", "0.3", "--json"]);
             Assert.Equal(1, build.Code);
-            Assert.Contains("busy", build.Err, StringComparison.Ordinal);
-            Assert.Equal(indexStamp, File.GetLastWriteTimeUtc(index));
+            Assert.Equal("store_busy", JsonDocument.Parse(build.Out).RootElement.GetProperty("error").GetProperty("code").GetString());
+            // L3: the index-only update does not need the store lock, so the index was published (it lists Late.cs); the
+            // registry save and every put do, so nothing was encoded.
+            using (var m = OpenModel(_fx.ModelA))
+                Assert.Contains("src/Late.cs", ChunkIndex.Load(index, m.KeyOf).Paths);
+            Assert.Equal(keysBefore, new FileChunkStore(store).Keys().Select(k => k.Hex).Order(StringComparer.Ordinal).ToArray());
             Assert.Equal(1, Cli(["evict", "--store", store, "--apply", "--lock-timeout", "0.3"]).Code);
             Assert.All(orphans, o => Assert.True(new FileChunkStore(store).Contains(new ChunkKey(o))));
             Assert.Equal(0, Cli(["evict", "--store", store]).Code); // dry run: no lock
@@ -524,16 +530,24 @@ public sealed class ChunkCacheCliTests : IClassFixture<ChunkCacheCliTests.Fixtur
     }
 
     [Fact]
-    public void Lock_BuildHoldsItFromIndexSaveThroughEncoding()
+    public void Lock_EvictAfterIndexPublished_KeepsReReferencedKeys_AndDoesNotWaitForTheBuild()
     {
         string tree = NewTree();
         string store = NewDir("store");
         (HashSet<string> orphans, string revert) = MakeOrphan(tree, store);
-        // Revert the edit: the next build references the orphaned key again and skips encoding it (the store has it). An
-        // eviction between that build's index update and its end would delete it: the lock must keep evict out.
+        // Revert the edit: the next build references the orphaned key again and skips encoding it (the store has it). Under
+        // L3 the build no longer holds the store lock, so an eviction pass may run right after its index save: it reads the
+        // published index and must keep the key; it is not blocked (0, not busy).
         File.WriteAllText(Path.Combine(tree, "src", "Calc.cs"), revert);
         int? evictCode = null;
-        BuildCommand.TestHookAfterIndexSave = () => evictCode = Cli(["evict", "--store", store, "--apply", "--lock-timeout", "0.2"]).Code;
+        string? indexLockHeld = null;
+        BuildCommand.TestHookAfterIndexSave = () =>
+        {
+            evictCode = Cli(["evict", "--store", store, "--apply", "--lock-timeout", "0.2"]).Code;
+            // The build holds its index lock here: a second build of the same index would wait.
+            string index = Directory.GetFiles(store, "index-*.json").Single();
+            indexLockHeld = Record.Exception(() => ChunkIndex.AcquireIndexLockFor(index, TimeSpan.Zero).Dispose())?.GetType().Name;
+        };
         try
         {
             Assert.Equal(0, Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64"]).Code);
@@ -542,9 +556,32 @@ public sealed class ChunkCacheCliTests : IClassFixture<ChunkCacheCliTests.Fixtur
         {
             BuildCommand.TestHookAfterIndexSave = null;
         }
-        Assert.Equal(1, evictCode); // the build held the lock
+        Assert.Equal(0, evictCode); // not blocked by the build
+        Assert.Equal(nameof(ChunkStoreLockTimeoutException), indexLockHeld);
         Assert.All(orphans, o => Assert.True(new FileChunkStore(store).Contains(new ChunkKey(o))));
         Assert.Equal(0, Cli(["status", "--model", _fx.ModelA, "--store", store, "--chunk-tokens", "64", "--strict"]).Code);
+    }
+
+    [Fact]
+    public void Lock_IndexLockHeld_BuildIsBusy_DryRunIsNot()
+    {
+        string tree = NewTree();
+        string store = NewDir("store");
+        Assert.Equal(0, Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64"]).Code);
+        string index = Directory.GetFiles(store, "index-*.json").Single();
+        byte[] before = File.ReadAllBytes(index);
+        File.WriteAllText(Path.Combine(tree, "src", "Late.cs"), "class Late { }\n");
+        using (ChunkIndex.AcquireIndexLockFor(index, TimeSpan.Zero))
+        {
+            var build = Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64", "--lock-timeout", "0.3"]);
+            Assert.Equal(1, build.Code);
+            Assert.Contains("busy", build.Err, StringComparison.Ordinal);
+            Assert.Equal(before, File.ReadAllBytes(index));
+            Assert.Equal(0, Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64", "--dry-run"]).Code);
+            // The index lock does not block an eviction pass (it takes only the store lock).
+            Assert.Equal(0, Cli(["evict", "--store", store, "--apply", "--lock-timeout", "0.3"]).Code);
+        }
+        Assert.Equal(0, Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64"]).Code);
     }
 
     [Fact]

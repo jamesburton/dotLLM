@@ -70,9 +70,10 @@ internal sealed record BuildResult
 /// </summary>
 /// <remarks>
 /// Encoding is driven from <see cref="ChunkIndex.Status"/> (everything missing, so an interrupted build resumes), not from the
-/// diff's added chunks. The store lock is held from the index update through every put to the end (the
-/// <see cref="ChunkIndex.AcquireStoreLock"/> contract), and the index is saved before encoding starts, so an interrupted build
-/// leaves a correct index and a partly filled store. Memory is bounded by one chunk's K/V: files are re-chunked one at a time
+/// diff's added chunks. Locks (integration spec L3): the index lock from the index load through its save and the publication
+/// check; the store lock only around the registry save plus that check, then around each put (<see cref="LockingChunkStore"/>),
+/// never across an encode. The index is saved before encoding starts, so an interrupted build leaves a correct index and a
+/// partly filled store. Memory is bounded by one chunk's K/V: files are re-chunked one at a time
 /// and each chunk is encoded, stored and dropped.
 /// </remarks>
 internal static class BuildCommand
@@ -106,12 +107,13 @@ internal static class BuildCommand
                                       attributed, or a file is on another volume than the root
           --strict-model-id           identify the model by a hash of every byte (default: header + tensor head/tail samples)
           --reroot                    accept a different tree root than the index recorded (re-paths every file)
-          --lock-timeout S            seconds to wait for the store lock (default 30)
+          --lock-timeout S            seconds to wait for the index lock and for each store-lock scope (default 30)
           --threads N                 CPU threads (default min(8, cores))       --show N   dry-run lines to print (50)
           --json                      result as JSON on stdout (chunkcache_build schema plus extras)
         """;
 
-    /// <summary>Test hook: runs after the index and config are saved, under the store lock, before encoding.</summary>
+    /// <summary>Test hook: runs after the index is saved (index lock held, store lock not), before the registry save and the
+    /// publication check.</summary>
     internal static Action? TestHookAfterIndexSave { get; set; }
 
     public static int Run(CliContext ctx, CliArgs args)
@@ -167,40 +169,64 @@ internal static class BuildCommand
             foreach (string u in sel.UnmatchedPatterns) ctx.Info($"  unmatched pattern: {u}");
         }
 
-        // The lock is held from the index update through every put (AcquireStoreLock contract); a dry run writes nothing,
-        // takes no lock and does not create the store directory.
-        using IDisposable? held = dryRun ? null : Common.Lock(ctx, storeRoot, lockTimeout);
-        StoreLayout layout = StoreLayout.Open(storeRoot, create: !dryRun); // the config as of now, under the lock
+        // Lock model (integration spec L3; ChunkIndex remarks): the index lock is held from the index load to the publication
+        // check; the store lock only for the registry save plus that check, and then per put. A dry run writes nothing, takes no
+        // lock and does not create the store directory.
+        StoreLayout layout = StoreLayout.Open(storeRoot, create: !dryRun);
         string indexPath = layout.IndexPath(chunker.Name, model.Producer);
-        IndexRecord? record = layout.Find(chunker.Name, model.Producer);
-        if (record is not null && !ChunkIndex.PathComparer.Equals(Path.TrimEndingDirectorySeparator(record.Root), Path.TrimEndingDirectorySeparator(tree.Root)) && !args.Flag("reroot"))
-            throw new InvalidOperationException($"The store's {chunker.Name} index for this model tracks the tree at '{record.Root}', not '{tree.Root}'. "
-                + "Use another --store for another tree, or --reroot to move the index (every file is re-pathed; nothing is re-encoded).");
-
-        sw.Restart();
-        ChunkIndex index = ChunkIndex.Load(indexPath, model.KeyOf);
-        if (index.LoadNote is not null) ctx.Info($"index note: {index.LoadNote}");
-        IndexDiff diff = index.Update(tree.Files, chunker);
-        if (!dryRun)
+        IDisposable? indexHeld = dryRun ? null : Common.IndexLock(ctx, indexPath, lockTimeout);
+        ChunkIndex index;
+        IndexDiff diff;
+        StatusReport status;
+        double indexMs;
+        try
         {
-            index.Save(indexPath);
-            layout.Upsert(new IndexRecord
+            if (!dryRun) layout = StoreLayout.Open(storeRoot, create: true); // the registry as of now, under the index lock
+            IndexRecord? record = layout.Find(chunker.Name, model.Producer);
+            if (record is not null && !ChunkIndex.PathComparer.Equals(Path.TrimEndingDirectorySeparator(record.Root), Path.TrimEndingDirectorySeparator(tree.Root)) && !args.Flag("reroot"))
+                throw new InvalidOperationException($"The store's {chunker.Name} index for this model tracks the tree at '{record.Root}', not '{tree.Root}'. "
+                    + "Use another --store for another tree, or --reroot to move the index (every file is re-pathed; nothing is re-encoded).");
+
+            sw.Restart();
+            index = ChunkIndex.Load(indexPath, model.KeyOf);
+            if (index.LoadNote is not null) ctx.Info($"index note: {index.LoadNote}");
+            diff = index.Update(tree.Files, chunker);
+            if (dryRun)
             {
-                IndexFile = Path.GetFileName(indexPath), Chunker = chunker.Name, Producer = model.Producer, ModelFingerprint = model.Fingerprint,
-                ModelId = model.ModelId, ModelPath = model.Path, SourceKind = spec.Kind, SourcePath = spec.Path, Configuration = spec.Configuration,
-                Root = tree.Root, UpdatedUtc = DateTime.UtcNow,
-            });
-            layout.Save();
-            TestHookAfterIndexSave?.Invoke();
+                status = index.Status(layout.Entries);
+            }
+            else
+            {
+                // Publish the index first (index lock only), then, in one short store-lock scope, record it in the registry
+                // (read-modify-write, so other writers' rows survive) and decide what is already stored: an eviction pass that
+                // read the old index has finished by then, and every later pass reads this one.
+                index.Save(indexPath);
+                TestHookAfterIndexSave?.Invoke();
+                using (Common.Lock(ctx, storeRoot, lockTimeout))
+                {
+                    StoreLayout registry = StoreLayout.Open(storeRoot, create: true);
+                    registry.Upsert(new IndexRecord
+                    {
+                        IndexFile = Path.GetFileName(indexPath), Chunker = chunker.Name, Producer = model.Producer, ModelFingerprint = model.Fingerprint,
+                        ModelId = model.ModelId, ModelPath = model.Path, SourceKind = spec.Kind, SourcePath = spec.Path, Configuration = spec.Configuration,
+                        Root = tree.Root, UpdatedUtc = DateTime.UtcNow,
+                    });
+                    registry.Save();
+                    status = index.Status(layout.Entries);
+                }
+            }
+            indexMs = sw.Elapsed.TotalMilliseconds;
         }
-        double indexMs = sw.Elapsed.TotalMilliseconds;
+        finally
+        {
+            indexHeld?.Dispose(); // encoding needs no index lock: the index is saved
+        }
 
         // Everything the store lacks for this index, one chunk per distinct key, in path then text order.
         var all = index.Paths.SelectMany(index.ChunksOf).ToList();
         long tokens = all.Sum(r => (long)(r.TokenCount ?? 0));
         var distinct = all.DistinctBy(r => r.KeyHex, StringComparer.Ordinal).ToList();
         long distinctTokens = distinct.Sum(r => (long)(r.TokenCount ?? 0));
-        StatusReport status = index.Status(layout.Entries);
         // Missing chunks in path then text order; restricted to the selection FIRST, then one per distinct key, so a selected
         // chunk whose text also occurs in an unselected (earlier) file is still encoded.
         IEnumerable<ChunkRef> candidates = status.Files.SelectMany(f => f.Missing);
@@ -244,6 +270,7 @@ internal static class BuildCommand
 
         // Encode: one file at a time (re-chunked to recover the token ids), one chunk at a time.
         var files = tree.Files.ToDictionary(f => f.Path, ChunkIndex.PathComparer);
+        var lockedStore = new LockingChunkStore(layout.Existing, storeRoot, lockTimeout); // each put takes the store lock briefly
         int encoded = 0, hits = 0, failures = 0, ineligible = 0, done = 0;
         long encodedTokens = 0, doneTokens = 0;
         var encodeSw = Stopwatch.StartNew();
@@ -258,7 +285,7 @@ internal static class BuildCommand
                     throw new InvalidOperationException($"Chunk {r.Id} is in the index but the chunker no longer produces it; the file changed during the build?");
                 if (!ChunkTokenization.Encode(model.Tokenizer, Common.TextOf(file, r)).AsSpan().SequenceEqual(chunk.TokenIds)) ineligible++;
                 if (chunk.TokenIds.Length == 0) continue;
-                var assembly = model.Assembler.Assemble([chunk], model.Model, layout.Existing);
+                var assembly = model.Assembler.Assemble([chunk], model.Model, lockedStore);
                 encoded += assembly.Stats.Misses;
                 hits += assembly.Stats.Hits;
                 encodedTokens += assembly.Stats.EncodedTokens;
