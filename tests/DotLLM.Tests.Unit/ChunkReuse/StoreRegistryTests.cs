@@ -241,8 +241,11 @@ public sealed class StoreRegistryTests : IDisposable
         Assert.Equal(ChunkIndex.DefaultPath(_root, Chunker.Name, ModelA, TenantA), rebuilt.Find(Chunker.Name, ModelA, TenantA));
         Assert.False(File.Exists(StoreRegistry.DefaultPath(_root))); // Load writes nothing
 
-        // A row whose index file is gone is dropped on load.
+        // A row whose index file is gone is dropped on load (the registry on disk lists it first).
+        StoreRegistry.Update(_root, Wait, _ => { });
+        Assert.Contains(TenantA, File.ReadAllText(StoreRegistry.DefaultPath(_root)), StringComparison.Ordinal);
         File.Delete(ChunkIndex.DefaultPath(_root, Chunker.Name, ModelA, TenantA));
+        Assert.Contains("dropped 1 row", StoreRegistry.Load(_root).LoadNote, StringComparison.Ordinal);
         StoreRegistry.Update(_root, Wait, _ => { });
         Assert.Equal(2, StoreRegistry.Load(_root).Entries.Count);
         Assert.DoesNotContain(TenantA, File.ReadAllText(StoreRegistry.DefaultPath(_root)), StringComparison.Ordinal);
