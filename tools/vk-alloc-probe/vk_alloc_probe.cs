@@ -18,7 +18,12 @@
 // Run:
 //   dotnet run tools/vk-alloc-probe/vk_alloc_probe.cs -- [options]
 // Options:
-//   --mode info|ramp|cumul|bigblocks|mapwrite|all   (default: all)
+//   --mode info|ramp|cumul|bigblocks|mapwrite|hold|submit|all   (default: all)
+//   --target-gib <N>      submit mode: allocate 1 GiB chunks up to N GiB, bind a buffer per chunk,
+//                         and after every --submit-every-gib (default 4) GiB record+submit a
+//                         vkCmdFillBuffer over ALL buffers so far (whole set must be resident)
+//   --type2 <N>           submit mode: alternate chunks between --type and this type (heap0+heap1)
+//   --min-avail-gib <G>   submit mode: abort if Windows Available RAM drops below G (default 4)
 //   --type <N>            memory type index to allocate from (default: auto = first
 //                         strictly-DEVICE_LOCAL type, mirroring AllocateInternal)
 //   --chunk <MiB>         cumul chunk size (default 8)
@@ -42,6 +47,9 @@ int maxCount = 1200;
 double hostPressureGiB = 0;
 int holdSec = 60;
 bool noBuffer = false;
+int targetGiB = 0, submitEveryGiB = 4, type2Arg = -1;
+double minAvailGiB = 4;
+uint gQueueFamily = 0;
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -54,6 +62,10 @@ for (int i = 0; i < args.Length; i++)
         case "--hold-sec": holdSec = int.Parse(args[++i]); break;
         case "--host-pressure": hostPressureGiB = double.Parse(args[++i]); break;
         case "--no-buffer": noBuffer = true; break;
+        case "--target-gib": targetGiB = int.Parse(args[++i]); break;
+        case "--submit-every-gib": submitEveryGiB = int.Parse(args[++i]); break;
+        case "--type2": type2Arg = int.Parse(args[++i]); break;
+        case "--min-avail-gib": minAvailGiB = double.Parse(args[++i]); break;
         default: Console.Error.WriteLine($"unknown arg {args[i]}"); return 2;
     }
 }
@@ -181,6 +193,7 @@ unsafe
         enabledExtensionCount = budgetExt ? 1u : 0u,
         ppEnabledExtensionNames = budgetExt ? (nint)extArr : 0,
     };
+    gQueueFamily = family;
     Check(vkCreateDevice(phys, &dci, 0, out device), "vkCreateDevice");
 }
 
@@ -188,6 +201,8 @@ PrintBudget("baseline");
 Console.WriteLine();
 
 var allocs = new List<Alloc>();
+int exitCode = 0;
+double lastSubmitMs = 0;
 try
 {
     if (mode is "ramp" or "all") Ramp();
@@ -195,7 +210,8 @@ try
     if (mode == "hold") Hold();
     if (mode is "bigblocks" or "all") BigBlocks();
     if (mode is "mapwrite" or "all") MapWrite();
-    if (mode is not ("info" or "ramp" or "cumul" or "bigblocks" or "mapwrite" or "all" or "hold"))
+    if (mode == "submit") { exitCode = Submit(); }
+    if (mode is not ("info" or "ramp" or "cumul" or "bigblocks" or "mapwrite" or "all" or "hold" or "submit"))
     {
         Console.Error.WriteLine($"unknown mode {mode}");
         return 2;
@@ -208,7 +224,7 @@ finally
     vkDestroyInstance(instance, 0);
     unsafe { if (hostBlock != 0) NativeMemory.Free((void*)hostBlock); }
 }
-return 0;
+return exitCode;
 
 // =========================== experiments ====================================
 
@@ -372,6 +388,123 @@ void Forensics(long bytes)
     Console.WriteLine($"  same size after freeing all    -> {ResName(r3)}   (fail => PROCESS POISONED)");
     if (r3 == VK_SUCCESS) Free(a3);
 }
+
+
+// (5) submit: allocate 1 GiB chunks (each with a bound VkBuffer) and, every N GiB, record + submit a
+//     vkCmdFillBuffer over ALL buffers so far and wait on a fence. Per the 2026-10-10 finding the
+//     allocation succeeds beyond the real residency cap and the NEXT vkQueueSubmit fails with
+//     VK_ERROR_OUT_OF_DEVICE_MEMORY (sticky). Each fill command covers 1 GiB; one submit per checkpoint.
+int Submit()
+{
+    if (targetGiB <= 0) { Console.Error.WriteLine("submit mode needs --target-gib N"); return 2; }
+    Console.WriteLine($"=== submit: target {targetGiB} GiB, 1 GiB chunks, submit every {submitEveryGiB} GiB, "
+        + $"types {probeType}" + (type2Arg >= 0 ? $"+{type2Arg} (alternating)" : "") + " ===");
+    nint queue, pool = 0, cb = 0, fence = 0;
+    unsafe
+    {
+        vkGetDeviceQueue(device, gQueueFamily, 0, out queue);
+        var pci = new VkCommandPoolCreateInfo { sType = 39, flags = 0x2, queueFamilyIndex = gQueueFamily };
+        Check(vkCreateCommandPool(device, &pci, 0, out pool), "vkCreateCommandPool");
+        var cai = new VkCommandBufferAllocateInfo { sType = 40, commandPool = pool, level = 0, commandBufferCount = 1 };
+        Check(vkAllocateCommandBuffers(device, &cai, out cb), "vkAllocateCommandBuffers");
+        var fci = new VkFenceCreateInfo { sType = 8 };
+        Check(vkCreateFence(device, &fci, 0, out fence), "vkCreateFence");
+    }
+    const long gib = 1L << 30;
+    int rc = 0;
+    long lastGoodGiB = 0;
+    bool hardExit = false;
+    try
+    {
+        for (int i = 0; i < targetGiB; i++)
+        {
+            int t = (type2Arg >= 0 && (i & 1) == 1) ? type2Arg : probeType;
+            var (res, a) = TryAlloc(gib, t);
+            if (res != VK_SUCCESS)
+            {
+                Console.WriteLine($"  ALLOC FAILED at chunk #{i + 1} ({i} GiB allocated): {ResName(res)} type {t}");
+                PrintBudget("  at alloc failure");
+                rc = 10; break;
+            }
+            allocs.Add(a);
+            if (HostMem().availGiB < minAvailGiB)
+            {
+                Console.WriteLine($"  ABORT: Available RAM {HostMem().availGiB:F1} GiB < {minAvailGiB} GiB at {allocs.Count} GiB allocated");
+                rc = 11; break;
+            }
+            if (allocs.Count % submitEveryGiB == 0 || allocs.Count == targetGiB)
+            {
+                int sr = DoSubmit(queue, pool, cb, fence, out bool timedOut);
+                StepReport(allocs.Count, sr);
+                if (sr != VK_SUCCESS)
+                {
+                    Console.WriteLine($"  FIRST SUBMIT FAILURE: {ResName(sr)} at {allocs.Count} GiB (last good {lastGoodGiB} GiB)");
+                    rc = 12; hardExit = timedOut; break;
+                }
+                lastGoodGiB = allocs.Count;
+                if (HostMem().availGiB < minAvailGiB)
+                {
+                    Console.WriteLine($"  ABORT: Available RAM below {minAvailGiB} GiB after submit"); rc = 11; break;
+                }
+            }
+        }
+    }
+    finally
+    {
+        Console.WriteLine($"RESULT submit target={targetGiB} GiB allocated={allocs.Count} GiB max-submitted-ok={lastGoodGiB} GiB rc={rc}");
+        Console.Out.Flush();
+        if (hardExit) Environment.Exit(rc); // fence timed out: GPU may still use memory, do not free
+        unsafe { vkDeviceWaitIdle(device); }
+        FreeAll();
+        vkDestroyFence(device, fence, 0);
+        vkDestroyCommandPool(device, pool, 0);
+    }
+    return rc;
+}
+
+int DoSubmit(nint queue, nint pool, nint cb, nint fence, out bool timedOut)
+{
+    timedOut = false;
+    var sw = Stopwatch.StartNew();
+    unsafe
+    {
+        int r = vkResetCommandPool(device, pool, 0);
+        if (r != VK_SUCCESS) return r;
+        var bi = new VkCommandBufferBeginInfo { sType = 42, flags = 0x1 };
+        r = vkBeginCommandBuffer(cb, &bi);
+        if (r != VK_SUCCESS) return r;
+        foreach (var a in allocs) vkCmdFillBuffer(cb, a.buffer, 0, (ulong)a.bytes, 0xA5A5A5A5u); // one 1 GiB fill each
+        r = vkEndCommandBuffer(cb);
+        if (r != VK_SUCCESS) return r;
+        nint cbl = cb;
+        var si = new VkSubmitInfo { sType = 4, commandBufferCount = 1, pCommandBuffers = (nint)(&cbl) };
+        r = vkQueueSubmit(queue, 1, &si, fence);
+        if (r != VK_SUCCESS) return r;
+        nint f = fence;
+        r = vkWaitForFences(device, 1, &f, 1, 60_000_000_000UL);
+        if (r == 2) { timedOut = true; return r; } // VK_TIMEOUT
+        if (r != VK_SUCCESS) return r;
+        r = vkResetFences(device, 1, &f);
+        lastSubmitMs = sw.Elapsed.TotalMilliseconds;
+        return r;
+    }
+}
+
+void StepReport(int gibNow, int sr)
+{
+    var (avail, ws) = HostMem();
+    Console.WriteLine($"  [{gibNow,4} GiB] submit {ResName(sr)} in {lastSubmitMs:F0} ms | availRAM {avail:F1} GiB | WS {ws:F1} GiB");
+    PrintBudget("      budget");
+}
+
+static (double availGiB, double wsGiB) HostMem()
+{
+    var m = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
+    GlobalMemoryStatusEx(ref m);
+    return (m.ullAvailPhys / (double)(1L << 30), Process.GetCurrentProcess().WorkingSet64 / (double)(1L << 30));
+}
+
+[DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX m);
 
 // =========================== plumbing =======================================
 
@@ -590,6 +723,27 @@ struct VkMemoryAllocateInfo
     public uint sType; public nint pNext; public ulong allocationSize; public uint memoryTypeIndex;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+struct MEMORYSTATUSEX
+{
+    public uint dwLength, dwMemoryLoad;
+    public ulong ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual;
+}
+[StructLayout(LayoutKind.Sequential)]
+struct VkCommandPoolCreateInfo { public uint sType; public nint pNext; public uint flags; public uint queueFamilyIndex; }
+[StructLayout(LayoutKind.Sequential)]
+struct VkCommandBufferAllocateInfo { public uint sType; public nint pNext; public nint commandPool; public uint level; public uint commandBufferCount; }
+[StructLayout(LayoutKind.Sequential)]
+struct VkCommandBufferBeginInfo { public uint sType; public nint pNext; public uint flags; public nint pInheritanceInfo; }
+[StructLayout(LayoutKind.Sequential)]
+struct VkFenceCreateInfo { public uint sType; public nint pNext; public uint flags; }
+[StructLayout(LayoutKind.Sequential)]
+struct VkSubmitInfo
+{
+    public uint sType; public nint pNext; public uint waitSemaphoreCount; public nint pWaitSemaphores; public nint pWaitDstStageMask;
+    public uint commandBufferCount; public nint pCommandBuffers; public uint signalSemaphoreCount; public nint pSignalSemaphores;
+}
+
 static unsafe class VkApi
 {
     const string L = "vulkan-1";
@@ -612,4 +766,18 @@ static unsafe class VkApi
     [DllImport(L)] public static extern int vkBindBufferMemory(nint device, nint buffer, nint memory, ulong offset);
     [DllImport(L)] public static extern int vkMapMemory(nint device, nint memory, ulong offset, ulong size, uint flags, out nint ppData);
     [DllImport(L)] public static extern void vkUnmapMemory(nint device, nint memory);
+    [DllImport(L)] public static extern void vkGetDeviceQueue(nint device, uint family, uint index, out nint pQueue);
+    [DllImport(L)] public static extern int vkCreateCommandPool(nint device, VkCommandPoolCreateInfo* ci, nint a, out nint pool);
+    [DllImport(L)] public static extern void vkDestroyCommandPool(nint device, nint pool, nint a);
+    [DllImport(L)] public static extern int vkResetCommandPool(nint device, nint pool, uint flags);
+    [DllImport(L)] public static extern int vkAllocateCommandBuffers(nint device, VkCommandBufferAllocateInfo* ai, out nint cb);
+    [DllImport(L)] public static extern int vkBeginCommandBuffer(nint cb, VkCommandBufferBeginInfo* bi);
+    [DllImport(L)] public static extern int vkEndCommandBuffer(nint cb);
+    [DllImport(L)] public static extern void vkCmdFillBuffer(nint cb, nint buffer, ulong offset, ulong size, uint data);
+    [DllImport(L)] public static extern int vkCreateFence(nint device, VkFenceCreateInfo* ci, nint a, out nint fence);
+    [DllImport(L)] public static extern void vkDestroyFence(nint device, nint fence, nint a);
+    [DllImport(L)] public static extern int vkWaitForFences(nint device, uint count, nint* fences, uint waitAll, ulong timeout);
+    [DllImport(L)] public static extern int vkResetFences(nint device, uint count, nint* fences);
+    [DllImport(L)] public static extern int vkQueueSubmit(nint queue, uint count, VkSubmitInfo* si, nint fence);
+    [DllImport(L)] public static extern int vkDeviceWaitIdle(nint device);
 }
