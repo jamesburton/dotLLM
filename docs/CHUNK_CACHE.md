@@ -12,11 +12,14 @@ request and response is what it was before the convention, for any body.
 |---|---|---|
 | `--chunk-cache` | off | honour `chunk_cache` annotations on `/v1/chat/completions` and `/v1/messages`: policies `exact` (default) and `shadow`, whose output is identical to the unannotated request, plus a `chunk_cache` report in the response (below). Off: the annotations are never read; the body behaves exactly as without them (pinned over HTTP by `ChunkCacheFlagHttpTests` and `FlagOff_AnnotatedBodies_AnsweredLikePlain_EverySurface`, blocking and streaming, both surfaces) |
 | `--chunk-cache-max-chunks <n>` | 4096 | most annotations read per request (≥ 1; no upper bound, so `int.MaxValue` disables the cap); the rest are counted from the array length and dropped with `chunk_too_many` without being read |
-| `--chunk-store <dir>` | none | the chunk store (e.g. built by `chunkcache build` from the same GGUF, without `--strict-model-id`) the server looks annotated chunks up in. **Read-only**: the server never writes, encodes into or creates it (the sole-writer encode path, its budget and admission rules come with a later task). Needs `--chunk-cache` (rejected without it); a relative path is resolved at startup. No store: every verified chunk is a miss, no warning. A configured root that does not exist: misses plus `chunk_store_unavailable` (strict: 503) |
+| `--chunk-store <dir>` | none | the chunk store (e.g. built by `chunkcache build` from the same GGUF, without `--strict-model-id`) the server looks annotated chunks up in. **Read-only unless `--chunk-store-write`**: the server then never writes, encodes into or creates it. Needs `--chunk-cache` (rejected without it); a relative path is resolved at startup. No store: every verified chunk is a miss, no warning. A configured root that does not exist (read-only): misses plus `chunk_store_unavailable` (strict: 503) |
+| `--chunk-store-write` | off | the server becomes the store's **sole writer** ([Store writes](#store-writes-the-sole-writer)): it owns the directory (created if missing; a second server on it refuses to start), keeps the server ledger, and encodes admitted misses in the background while idle. Needs `--chunk-store` and `--chunk-store-budget` |
+| `--chunk-store-budget <bytes>` | none | the store's byte budget (bytes or units: `20GiB`, `500MB`), **required** with `--chunk-store-write` (no unlimited default) and rejected without it; above 0 |
+| `--chunk-store-index-only` | off | with `--chunk-store-write`: store only chunks that an index file in the store (`index-*.json`, from `chunkcache build` over a scanned, deny-listed tree) references, so text from ad-hoc reads is never persisted (spec §10). Rejected without `--chunk-store-write` |
 | `--chunk-cache-api-keys <file>` | none | the API keys of the chunk-cache surface (below, [Authentication and namespaces](#authentication-and-namespaces)): `<key> [admin] [ns=<namespace>]` per line, keys of at least 32 characters; each key is its own store namespace unless `ns=` names one. Needs `--chunk-cache`. Unset: the control plane answers local callers only, all in the default namespace. Read once at startup (revoking a key = restart). **Security-sensitive** |
 | `--chunk-cache-allow-short-keys` | off | accept keys shorter than 32 characters, each with a startup warning (otherwise they refuse startup). Needs `--chunk-cache-api-keys` |
 
-All five exist on `dotllm serve` and on `ServerOptions.Parse` (`ServerOptions.ChunkCache`).
+All eight exist on `dotllm serve` and on `ServerOptions.Parse` (`ServerOptions.ChunkCache`).
 
 ## Request parsing (`ChunkAnnotationParser`)
 
@@ -262,6 +265,92 @@ fields are unchanged: no `cache_read_input_tokens`, rulings 40 and 46). Shapes m
 `dotllm_chunk_cache_chunks_total{status}` (`prefix`, `hit`, `miss`, `ignored`) and
 `dotllm_chunk_cache_tokens_total{kind}` (each key of `tokens`), counted for every annotated request (also with
 `report: "none"`). Labels carry no namespace, text or hash.
+
+## Store writes: the sole writer
+
+With `--chunk-store-write` (spec §5.10, §10, §14 L1/L2; `ChunkStoreService`, `ChunkEncodeQueue`, `SightingTable`) the
+server is the only process that writes K/V into the store. Without it nothing below happens and the store is read-only
+exactly as before.
+
+**Ownership.** At startup (before listening) the server takes `<store>/.chunkstore.owner.lock` exclusively for its
+lifetime (`StoreOwnerLock`; the OS releases it if the process dies). A second server with `--chunk-store-write` on the
+same directory refuses to start with a message naming the lock; a read-only server on it is fine. Offline `chunkcache`
+writers are to check the same lock (a later task, `StoreOwnerLock.IsHeldByAnother`). The owner lock is not the store
+lock: every write still takes the short store lock (`.chunkstore.lock`), so a CLI index update or orphan pass
+interleaves with the server between entries.
+
+**Admission** (request thread; never blocks and never touches a lock file). After `exact` / `shadow` planning, each
+verified **miss** of an **authenticated** caller (a local caller without keys, or a valid key: the control plane's rule;
+anyone else gets no lookups and no side effects) on an inference request (never `explain`, never a request that fails
+strict) is queued for a background encode only when all of these hold:
+
+1. not `no_store` (no sighting is recorded either) and not `stability: "volatile"`;
+2. its `source.path`, when the annotation carries one, is not on the secrets deny-list (`ChunkDenyList`: `.env*`,
+   `*.pem`, `*.key`, `*.pfx`, `id_*`, `secrets.json`, `appsettings.*.Development.json` by file name at any depth, and
+   anything under a `.git` directory; case-insensitive on every platform). A `source` that is not an object, or a
+   non-string `path`, cannot be checked and is never admitted. The server cannot see files: it trusts `no_store` and
+   matches only the path it is told (`source` never affects lookup and is never an annotation defect);
+3. the served backend is CPU (a Vulkan server writes nothing until the per-backend schema question is settled: Vulkan
+   K/V also depends on the shader binaries and the driver) and the chunk has at most 2048 tokens (this bounds how long a
+   request can wait behind one encode);
+4. it has been seen in at least **2 requests** in the caller's namespace (`SightingTable`: in memory, keyed by namespace
+   and text hash, at most 100,000 rows, least recently seen dropped first; one sighting per request and text).
+   `on_miss: "encode"` bypasses this rule only (the request itself is still served `exact`);
+5. the writer is not stopped (unreadable ledger, budget exhausted: below);
+6. with `--chunk-store-index-only`, an index references its key (a snapshot refreshed when the index files change,
+   checked again under the store lock before the put);
+7. the queue has room: at most 256 items (the one being encoded included) and 16 Mi characters of text; a text already
+   queued is not queued twice.
+
+The response's `chunk_cache.warnings` then carry `chunk_encode_queued` and / or `chunk_encode_skipped` with counts (one
+per verified miss), and `tokens.encode_queued` counts the queued tokens. Hits refresh their ledger rows' last use. The
+refusal reason is not reported per chunk (it would be a membership probe on the deny-list and on the sightings).
+
+**Background encode** (`ChunkEncodeQueue`: one dedicated, below-normal-priority thread). An item is encoded only when
+the server is idle (`ServerState.TryAcquireIdleModel`: the request gate is free with nobody waiting, no model is loading
+or being activated, and the continuous-batch scheduler has no active or queued sequence). The worker then holds the gate
+and the scheduler's model lease for **one** chunk's forward pass and releases them before any disk I/O, so a request
+arriving meanwhile waits for at most one encode; while the server is busy the worker re-checks every 25 ms on its own
+thread. The chunk is tokenised again with `ChunkTokenization.Encode` (ruling 21: the wire path's tokenisation), its key
+is recomputed with the served model's identity (an item whose key no longer matches, e.g. after a model swap, is
+dropped), and it is encoded in isolation at positions `0..n-1` on the server's own model (`ChunkEncoder`,
+`CpuChunkBackend`). The entry is F32 (the store's only dtype; capabilities `kv_dtype`), stamped with the model
+fingerprint and the backend tag: exactly what `chunkcache build` writes for the same GGUF, so a CLI reader and the
+server's own lookups agree (`EntriesTaggedWithServerBackend` compares the K/V bit for bit). Shutdown cancels the worker
+(an encode in progress finishes) and drops what is queued.
+
+**Writing** (worker thread only, so the store lock's 20 ms retry loop never runs on a request thread). Per entry,
+**one** store-lock scope holds: budget eviction if needed, the put (temp file + rename), the ledger row
+(`ServerLedger.Record`) and the ledger save (temp file + rename; it requires the held lock handle). The file comes first,
+then its row, so no other lock holder ever sees a row without a file; a crash leaves at most a file without a row (an
+orphan, removable by an orphans pass), and a row whose file is gone is dropped on the next load. A failed put (disk
+full, I/O error) stores nothing and records nothing. A failed ledger save leaves the old ledger file, reloads it, and
+deletes the just-written file unless an index references its key. The store is never wrapped in `LockingChunkStore`
+(the lock is not re-entrant). The lock timeout is 10 s; a timeout drops the item (a later sighting can queue it again).
+
+**Budget.** The byte total of all entry files in the store (CLI entries included) stays within `--chunk-store-budget`.
+When an entry does not fit, ledger rows are evicted in least-recently-used order (last write or hit, then key). Keys are
+content-addressed, so a CLI index may reference the same key as a ledger row: such a row is removed but its file is kept
+and frees nothing (decided under the lock, after the ledger save, from every index and the remaining ledger). Entries
+only an index references are never evicted by the server. If the server's own entries cannot free enough, nothing is
+evicted and encoding stops; the store size is re-checked every 30 s and encoding resumes once there is room (e.g. after
+an evict). Per-namespace budgets are a later task; until then all namespaces share one LRU.
+
+**Store problems in responses.** While the writer cannot store, responses with at least one verified miss of an
+authenticated caller carry `chunk_store_unavailable` (a warning, never a strict-mode error here: the request itself is
+unaffected) with an additive `detail`: `ledger_unreadable` (writes disabled until restart), `budget_exhausted` (encoding
+stopped), `lock_timeout` (another writer held the store lock past the timeout; never reported as a plain busy store) or
+`write_failed` (the last put or ledger save failed). `lock_timeout` and `write_failed` clear on the next successful
+write. A configured root that is missing in read-only mode keeps its earlier behaviour (strict: 503).
+
+**Unreadable ledger at startup** (`ledger-server.json` exists but cannot be read): the server starts and inference runs,
+but writes stay disabled for its lifetime: the ledger is never replaced by an empty one and never saved over (an empty
+ledger would turn every server-written entry into an orphan). The startup log names the file. Repair or restore it, then
+restart.
+
+**Privacy.** Nothing here logs chunk text, hashes, keys or namespaces (log lines carry exception types, sizes and
+counts). The ledger records each row's namespace and first `source.path` (tree-relative paths only; others are dropped),
+and the sighting table holds text hashes, in memory only. Treat the store root like the repository (spec §10).
 
 ## Control plane: capabilities and explain (spec §5.9, §7.2)
 

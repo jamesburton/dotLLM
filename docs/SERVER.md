@@ -62,7 +62,8 @@ get a 400. Genuinely unknown fields are tolerated too (STJ source-gen skips unma
 declaring these makes the intent explicit and guards against a future strict-DTO pass.
 
 **`chunk_cache`** (chunk-level K/V reuse convention, fork-only): with `dotllm serve --chunk-cache` (off by default;
-`--chunk-cache-max-chunks`, default 4096, caps annotations per request; `--chunk-store <dir>` names a read-only store) the
+`--chunk-cache-max-chunks`, default 4096, caps annotations per request; `--chunk-store <dir>` names a store, read-only
+unless `--chunk-store-write` makes the server its sole writer with a required `--chunk-store-budget`) the
 annotations are validated and run under `exact` (default) or `shadow`: the output is identical to the unannotated
 request, and the response gains a `chunk_cache` report (blocking response; the finish-reason chunk when streaming) and
 `timings.chunk_n` / `chunk_recomputed_n` (0). `balanced` / `fast` / `auto` are served `exact` with a reason. With the
@@ -71,8 +72,11 @@ addresses a message's string `content` through the manifest; array `content` sta
 server-assigned namespace (its `--chunk-cache-api-keys` key, or the default for a local caller); a caller the chunk-cache
 control plane would refuse is still served, but with no store lookups, and `report: "per_chunk"` adds per-chunk status
 only for an authenticated caller ([Chunk-cache authentication](#chunk-cache-authentication-opt-in)). The control plane,
-`GET /v1/chunk-cache` (capabilities) and `POST /v1/chunk-cache/explain` (dry run), exists only with the flag. See
-[CHUNK_CACHE.md](CHUNK_CACHE.md).
+`GET /v1/chunk-cache` (capabilities) and `POST /v1/chunk-cache/explain` (dry run), exists only with the flag. With
+`--chunk-store-write`, an authenticated caller's misses are queued for a background encode under the admission rules
+(seen in 2+ requests, not `volatile` / `no_store`, `source.path` not deny-listed, under budget) and the response warns
+`chunk_encode_queued` / `chunk_encode_skipped`; the encode runs only while the server is idle. See
+[CHUNK_CACHE.md](CHUNK_CACHE.md#store-writes-the-sole-writer).
 
 Also accepted (not shown above): `top_k`, `min_p`, `repetition_penalty` — see [SAMPLING.md](SAMPLING.md)
 for the full parameter reference, including the DRY/top-nσ/logit-bias/frequency/presence-penalty
@@ -1189,7 +1193,10 @@ Prompt caching is **enabled by default** in both `chat` and `serve` commands.
 | `--prompt-cache-step-keep` | 8 | Most `--prompt-cache-step` checkpoints kept (deepest first) |
 | `--chunk-cache` | off | Honour `chunk_cache` annotations on `/v1/chat/completions` and `/v1/messages` (chunk-level K/V reuse convention): `exact` (default) and `shadow`, output identical to the unannotated request, plus a `chunk_cache` report and `/metrics` counters (`dotllm_chunk_cache_chunks_total`, `dotllm_chunk_cache_tokens_total`). Off: annotations are ignored like any unknown field ([CHUNK_CACHE.md](CHUNK_CACHE.md)) |
 | `--chunk-cache-max-chunks` | 4096 | Most chunk annotations read per request (≥ 1, no upper bound); the rest are dropped with `chunk_too_many` without being read |
-| `--chunk-store` | none | With `--chunk-cache` (rejected without it): a chunk store (e.g. from `chunkcache build`) to look annotated chunks up in. Read-only (never written or created); a relative path is resolved at startup; a missing directory is reported as `chunk_store_unavailable` |
+| `--chunk-store` | none | With `--chunk-cache` (rejected without it): a chunk store (e.g. from `chunkcache build`) to look annotated chunks up in. Read-only unless `--chunk-store-write` (never written or created); a relative path is resolved at startup; a missing directory is reported as `chunk_store_unavailable` |
+| `--chunk-store-write` | off | With `--chunk-store`: the server becomes the store's only writer (owns the directory, creating it if missing; a second server on it refuses to start; keeps the server ledger; encodes admitted misses in the background while idle). Needs `--chunk-store-budget` ([CHUNK_CACHE.md](CHUNK_CACHE.md#store-writes-the-sole-writer)) |
+| `--chunk-store-budget` | none | Required with `--chunk-store-write` (rejected without it): the store's byte budget (`20GiB`, `500MB`, bytes; above 0). Over it the server evicts its own least-recently-used entries, never an entry a `chunkcache` index references; when nothing can be freed, encoding stops and responses warn `chunk_store_unavailable` |
+| `--chunk-store-index-only` | off | With `--chunk-store-write`: store only chunks an index file in the store references, so ad-hoc text is never persisted |
 | `--chunk-cache-allow-short-keys` | off | With `--chunk-cache-api-keys`: accept keys shorter than 32 characters (a startup warning each) instead of refusing to start |
 | `--chunk-cache-api-keys` | none | With `--chunk-cache` (rejected without it): a file of API keys for the chunk-cache surface (`GET /v1/chunk-cache`, `POST /v1/chunk-cache/explain`), one per line (`<key> [admin] [ns=<namespace>]`, `#` comments), keys of at least 32 characters. Each key gets its own store namespace unless `ns=` names one. Read once at startup (revoke = restart). Without it only local callers may use that surface. **Security-sensitive** opt-in: see [Security](#chunk-cache-authentication-opt-in) and [CHUNK_CACHE.md](CHUNK_CACHE.md#authentication-and-namespaces) |
 
