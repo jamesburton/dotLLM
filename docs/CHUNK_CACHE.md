@@ -16,10 +16,11 @@ request and response is what it was before the convention, for any body.
 | `--chunk-store-write` | off | the server becomes the store's **sole writer** ([Store writes](#store-writes-the-sole-writer)): it owns the directory (created if missing; a second server on it refuses to start), keeps the server ledger, and encodes admitted misses in the background while idle. Needs `--chunk-store` and `--chunk-store-budget` |
 | `--chunk-store-budget <bytes>` | none | the store's byte budget (bytes or units: `20GiB`, `500MB`), **required** with `--chunk-store-write` (no unlimited default) and rejected without it; above 0 |
 | `--chunk-store-index-only` | off | with `--chunk-store-write`: store only chunks that an index file in the store (`index-*.json`, from `chunkcache build` over a scanned, deny-listed tree) references, so text from ad-hoc reads is never persisted (spec §10). Rejected without `--chunk-store-write` |
+| `--chunk-store-namespace-budget <bytes>` | off | with `--chunk-store-write`: the most bytes of ledger entries one namespace (API key) may hold. When set, budget eviction takes **only the writing namespace's own** rows ([Budget](#store-writes-the-sole-writer)), so one tenant's prewarm or encodes never evict another tenant's entries; non-admin capabilities report it as `budget_bytes`. Off: one shared LRU. Rejected without `--chunk-store-write`; above 0 |
 | `--chunk-cache-api-keys <file>` | none | the API keys of the chunk-cache surface (below, [Authentication and namespaces](#authentication-and-namespaces)): `<key> [admin] [ns=<namespace>]` per line, keys of at least 32 characters; each key is its own store namespace unless `ns=` names one. Needs `--chunk-cache`. Unset: the control plane answers local callers only, all in the default namespace. Read once at startup (revoking a key = restart). **Security-sensitive** |
 | `--chunk-cache-allow-short-keys` | off | accept keys shorter than 32 characters, each with a startup warning (otherwise they refuse startup). Needs `--chunk-cache-api-keys` |
 
-All eight exist on `dotllm serve` and on `ServerOptions.Parse` (`ServerOptions.ChunkCache`).
+All nine exist on `dotllm serve` and on `ServerOptions.Parse` (`ServerOptions.ChunkCache`).
 
 ## Request parsing (`ChunkAnnotationParser`)
 
@@ -375,6 +376,13 @@ may evict, i.e. the store is genuinely full of entries the server may not evict.
 entry is dropped (`entry_too_large`; the writer keeps running, so no caller can stop it for everyone). An entry larger
 than the whole budget is dropped before the store is even counted. An unreadable CLI index file also stops it (eviction cannot be decided; fail closed).
 
+**Per-namespace budget** (`--chunk-store-namespace-budget`, off by default). Each namespace's ledger bytes must also stay
+within it. Budget eviction then takes **only the writing namespace's own rows** (least recently used first), for both
+limits: a namespace over its share evicts its own rows, and when the store is full of other namespaces' rows an entry
+that does not fit without evicting them is dropped (`entry_too_large`), never another tenant's entry and never a writer
+stop (`NamespaceBudget_PrewarmEvictsOnlyOwnRows`). Admission refuses (`over_budget`) a chunk that could never fit the
+smaller of the two budgets. Without the option the shared LRU above applies (own rows first, then the others').
+
 **Store problems in responses.** While the writer cannot store, responses with at least one verified miss of an
 authenticated caller carry `chunk_store_unavailable` (a warning, never a strict-mode error here: the request itself is
 unaffected) with an additive `detail`: `ledger_unreadable` (writes disabled until a verified reload), `budget_exhausted`
@@ -406,13 +414,14 @@ inherited permissions.
 may hold at most 64 of its 256 items, one request at most 16); (b) the sighting table is shared (each namespace at most
 25,000 of its 100,000 rows); (c) memory per sighting row is bounded by the 256-character path cap; (d) the byte budget
 and its LRU are shared: eviction takes the writing namespace's own rows first, but a tenant with no rows of its own
-evicts others' least recently used entries. Per-namespace budgets (`--chunk-store-namespace-budget`) are a later task.
+evicts others' least recently used entries, unless `--chunk-store-namespace-budget` is set (then only its own).
 The writer-wide `detail` values above are visible to every authenticated tenant.
 
 ## Control plane: capabilities and explain (spec §5.9, §7.2)
 
 Both routes are **mapped only with `--chunk-cache`**: with the flag off they do not exist (the usual bare 404 for any
-method, pinned by `FlagOff_404`). Both authenticate (below). Neither writes the store, generates, or counts in `/metrics`.
+method, pinned by `FlagOff_404`). Both authenticate (below). Neither writes the store, generates, or counts in `/metrics`
+(prewarm and evict, which do write, are [below](#control-plane-prewarm-and-evict-spec-72-10-the-store-tasks)).
 
 **Rate limiting** applies to them only when it is configured (`--rate-limit-*`; off by default): `/v1/` paths are
 metered unless exempted, and these are deliberately not exempt. The limiter's buckets are keyed by the raw presented key
@@ -445,10 +454,13 @@ The contract's `capabilities.json` shape (`Capabilities_MatchesFixtureShape`), p
   index from `model.id` and `model.producer`: `index-<chunker>.<ModelTag(model.id)>.<producer[..8]>.<ns-or-default>.json`.
   The namespace itself is never in a response; the CLI derives it from its own key (`ChunkNamespace.ForApiKey`), or
   is told the `ns=` name by its operator, or uses `default`.
-- `store` is always an object (ruling 52). Its figures are the caller's own namespace's (non-admin callers never see
-  store-wide figures); they are all 0 until the server keeps a ledger of what it wrote (the sole-writer task), and
-  `budget_bytes` is 0 until a budget exists. Without `--chunk-store` it carries `"configured": false`; with one,
-  `configured` is absent (`Capabilities_StoreConfiguredFalse_WithoutStore`).
+- `store` is always an object (ruling 52). With `--chunk-store-write`, a **non-admin** sees its own namespace's figures:
+  `entries` and `bytes` of its ledger rows (what the server wrote for it; a CLI's offline entries are not counted) and
+  `budget_bytes` = the per-namespace budget when set, else the store budget. An **admin** sees store-wide figures: every
+  entry file in the store (CLI entries and orphans included) and the store budget (`Capabilities_ReportsStoreFigures`).
+  Without a writer there is no ledger: a non-admin sees 0, an admin the read-only store's files, and `budget_bytes` is 0.
+  `dtype` is `f32`. Without `--chunk-store` it carries `"configured": false`; with one, `configured` is absent
+  (`Capabilities_StoreConfiguredFalse_WithoutStore`).
 - `wire_chunkers` is the server's wire-eligible list (`symbol-512`; `lines-512` joins in a later task).
 
 ### `POST /v1/chunk-cache/explain`
@@ -484,6 +496,97 @@ body is 400, never 500) (`Explain_ConcurrencyCapped_429_BodyLimited_413`).
   default rate (`chunk-cost-model.json`). `warnings` lists the codes (counts are in the inference report only).
 - OpenAI surface only in v1 (the CLI's `select --server` sends OpenAI string-content messages, ruling 19).
 
+## Control plane: prewarm and evict (spec §7.2, §10; the store tasks)
+
+Both routes exist only with `--chunk-cache`, change the store only through the sole writer, and need
+`--chunk-store-write` (without it they answer `503 api_error` / `chunk_store_unavailable`). The gates run in this order:
+`Sec-Fetch-Site: cross-site` is `403`; a `Content-Type` other than `application/json` is `415` (a browser must preflight,
+which the `Origin` rule refuses: no web page can drive them, CSRF); authentication as for the other routes (`401` /
+`403`); then at most `MaxConcurrentWrites` (2) prewarm / evict calls per server at once (`429 chunk_control_busy`,
+`Retry-After: 1`). When rate limiting is configured they are metered like inference. Bodies are parsed strictly: an
+unknown or repeated field, a wrong type or a body that is not a JSON object is `400 invalid_request_error`, whose message
+never echoes the content. Responses carry **counts only**: no text, hash, key, namespace or path, and so do the logs
+(`WriteRoutes_NoNamespaceKeyTextOrPathInBodiesOrLogs`).
+
+### `POST /v1/chunk-cache/prewarm`
+
+Queues texts for a background encode in the caller's namespace. **Text only** (no hash list exists: a hash-only API
+would be a membership oracle):
+
+```json
+{"texts": [{"id": "Program.cs#3", "text": "...", "source": {"path": "src/Program.cs"}}], "max_tokens": 20000}
+→ {"requested": 1, "already_stored": 0, "queued": 1, "queued_tokens": 431, "refused": 0, "refused_reasons": []}
+```
+
+- Each text is tokenised as the chat path tokenises chunk text (`ChunkTokenization.Encode`, ruling 21) and keyed with the
+  served model's identity in the caller's namespace. A text whose entry is already stored counts as `already_stored`
+  (and refreshes its ledger row's last use). Every other text goes through the sole writer's admission
+  (`ChunkStoreService.AdmitPrewarm`) with **every rule of [Store writes](#store-writes-the-sole-writer) except
+  "seen in 2 requests"**, and **without recording a sighting**: the deny-list on `source.path` (`source` is advisory,
+  ruling 14: `{path}` only; the server cannot rely on it), the PEM private-key sniff, CPU only and at most 512 tokens
+  (ruling 65), the budget (`over_budget`), the writer not stopped, index-only, and the queue's bounds (256 items, 64 per
+  namespace). Encodes then run under the idle rule exactly as encodes on miss.
+- **Caps**: at most `MaxPrewarmItems` (256) texts per call (more is `400 chunk_too_many`, nothing queued); a body over
+  `MaxPrewarmBodyBytes` (4 MiB) is `413`; `max_tokens` (optional, a positive integer) bounds the tokens one call queues:
+  a text that would pass it is refused with `max_tokens`. The same text twice in one call is decided once.
+- `refused_reasons` lists the distinct admission reasons (the `dotllm_chunk_store_skips_total` reason labels, plus
+  `max_tokens` and `empty`), not per text. An unsupported model or backend is `400 chunk_model_unsupported`; no model
+  loaded is `503 model_not_loaded`.
+
+### `POST /v1/chunk-cache/evict`
+
+```json
+{"mode": "path", "path": "src/**", "dry_run": false}
+→ {"evicted": 12, "freed_bytes": 48211968, "kept_referenced": 1, "dry_run": false,
+   "removed": {"ledger_rows": 13, "index_files": 0, "sightings": 40, "queued": 2}}
+```
+
+- **`dry_run` defaults to `true`**: the counts of what would go, and nothing changes. Only an explicit JSON `false`
+  deletes (a string `"false"` is a 400). `mode` defaults to `orphans`. `removed` and `warnings` are additive to the spec's
+  output (`evicted`, `freed_bytes`, `kept_referenced`, `dry_run`).
+- **Namespaces are the caller's** (server-assigned). The body's `namespace` is honoured only for an **admin** (an `admin`
+  key, or the local user of a server without keys): `default` names the default namespace, otherwise a valid namespace
+  name (`ns=` names, `k-<16 hex>`), else 400. From anyone else it is ignored with the warning `chunk_namespace_ignored`
+  and the call acts on the caller's own namespace (`NonAdmin_EvictBodyNamespace_Ignored`).
+- **Modes**:
+  - `orphans`: entry files that neither an index file nor the server ledger references (store-wide, so **admin only**;
+    others get `403 chunk_cache_admin_only`). Ledger keys and index keys stay (`Evict_Orphans_KeepsLedgerAndIndexKeys`).
+  - `path` ("forget this repo"): in the namespace, the ledger rows whose first-seen `source.path` matches the glob
+    (`PathGlob`: relative, `**` any depth, a pattern without `/` matches a file name at any depth, case-insensitive on
+    Windows; rooted, `..` and negated `!` globs are a 400), their entry files, the sighting rows and queued encodes with
+    a matching provenance. Paths over 256 characters are held in the sighting table as a prefix plus a hash; forget also
+    compares the requested path in that stored form, so a long literal path matches (`Evict_Path_LongPath_MatchesStoredForm`).
+  - `namespace`: everything of the namespace: its ledger rows, its own **index files** (current names,
+    `index-<chunker>.<model12>.<p8>.<ns-or-default>.json`; their index locks are taken first), the entries those rows
+    and indexes referenced, its sighting rows and queued encodes
+    (`EvictNamespaceMode_RemovesThatNamespacesIndexFilesRowsAndSightingsOnly`). Another namespace is never touched
+    (`Evict_Namespace_CannotTouchOtherNamespace`).
+  - `all`: the caller's namespace as `namespace` for a non-admin; for an admin without a body namespace, the **whole
+    store**: every ledger row, every current-name index file, every sighting and queued encode, and every entry file
+    (orphans and CLI entries too) except those a remaining (legacy-named) index references.
+- **What forget keeps** (Task 15 rule (c)): an entry file whose key an index the call does not remove still references
+  (a CLI index, which the server never edits; a legacy-named index, never deleted) keeps its file and is counted in
+  `kept_referenced`; its ledger row still goes. So `path` removes K/V, ledger rows and sightings, and **reports** rather
+  than edits the index references (the server owns none): rebuild or forget them with `chunkcache` (Task 17).
+  The store registry (`chunkcache.json`) is advisory and drops rows of deleted index files on its next load.
+- **No marker**: removing the rows and saving suffices. A later request with the same text is a first sighting again,
+  so it is re-admitted only after two more requests (`Forget_ClearsSightings_NoMarker`). An encode already running when
+  its namespace is forgotten is dropped before its write by a fence (the queue's sequence number), so nothing forgotten
+  comes back (`Forget_DropsQueuedAndInFlightItems`); for `path` the fence drops every in-flight item of the namespace
+  (more than needed; it is queued again by a later sighting).
+- **Fail closed** (Review Focus): with writes disabled (an unreadable ledger at startup or after a failed save), a ledger
+  file that no longer reads, or an unreadable index file, **nothing is deleted**, dry runs included: `503 api_error` /
+  `chunk_store_unavailable` with the cause (`ledger_unreadable`, `index_unreadable`) in the message
+  (`Evict_UnreadableLedger_FailsClosed`, `Evict_UnreadableIndex_FailsClosed`). A ledger found unreadable here also
+  disables writes until it reads back.
+- **Locks** (lock order index then store): the index locks of the index files it deletes, then the writer's in-memory
+  ledger gate (shared with the background writer), then the store lock for **one short scope**: verify the ledger and the
+  indexes, save the ledger without the forgotten rows, delete the index files, re-read every reference from disk, delete
+  the entry files no longer referenced. All are waited for asynchronously within the writer's lock timeout (10 s), never
+  by sleeping on a request thread; a timeout is `503` (`lock_timeout`) with nothing deleted
+  (`Evict_StoreLockHeld_LockTimeout_NothingDeleted`). A dry run takes no lock file.
+- Deleted entry files count in `dotllm_chunk_store_evictions_total`; one log line per call gives the counts and the mode.
+
 ### Authentication and namespaces
 
 dotLLM has no authentication anywhere else (`docs/SERVER.md` § Security). This is opt-in, covers the chunk-cache surface
@@ -507,7 +610,9 @@ membership probe on source code (spec §10).
   ```powershell
   [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).TrimEnd('=').Replace('+','-').Replace('/','_')
   ```
-- **`admin`**: store-wide figures and operations, from the store tasks (it grants nothing yet).
+- **`admin`**: store-wide capabilities figures, `evict` of `orphans`, `evict` of another namespace (the body's
+  `namespace`) and of the whole store (`all` without a namespace). Without a keys file the local caller is the admin
+  (a single-user server; the write routes' CSRF gates make that safe from web pages).
 - **`ns=<namespace>`**: the key uses that namespace (`ChunkNamespace.IsValid`, not empty, never `default`) instead of
   the one derived from it. Two keys may name the same namespace on purpose (a team; a rotated key keeping the old
   key's entries). A named namespace is not derived from the key, so the store's file names say nothing about the key
@@ -516,7 +621,7 @@ membership probe on source code (spec §10).
   fall-back to `Bearer`) or `Authorization: Bearer`. Matching is constant-time
   (`CryptographicOperations.FixedTimeEquals` over the digests of every key, no early exit). Otherwise
   `401 authentication_error` (`WWW-Authenticate: Bearer`). A loopback caller needs a key too.
-- **Without keys**: local callers only, in the default namespace, else `403 permission_error`. Local means all of: the
+- **Without keys**: local callers only, in the default namespace and admin, else `403 permission_error`. Local means all of: the
   connection's remote address is loopback (IPv4-mapped too; an unknown address, as on a Unix socket, is not local); the
   `Host` header is `localhost` or a loopback address (any port); and there is no `Origin` header. The last two stop a
   web page in the user's browser: the server's CORS policy allows any origin, and DNS rebinding reaches loopback under a
@@ -545,8 +650,8 @@ membership probe on source code (spec §10).
   the inference request (scheduler fairness). None of these is logged.
 - **Inference** stays unauthenticated: an annotated request is never refused here. A caller the control plane would
   refuse is served normally, but its chunks are never looked up in the store (all misses, no warning) and
-  `report: "per_chunk"` gives it the summary (`ReportPerChunk_UnauthenticatedGetsSummary`). The same rule will gate store
-  writes (prewarm, background encode).
+  `report: "per_chunk"` gives it the summary (`ReportPerChunk_UnauthenticatedGetsSummary`). The same rule gates store
+  writes (prewarm, background encode, evict).
 - **Stack traces**: the server runs `UseDeveloperExceptionPage()` unconditionally (pre-existing). The chunk-cache handlers
   catch their own failures (explain answers 500 `api_error` with a fixed message, capabilities degrades to an
   unsupported model), so no stack trace leaves them; other endpoints may still return one.

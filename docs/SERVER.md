@@ -72,7 +72,10 @@ addresses a message's string `content` through the manifest; array `content` sta
 server-assigned namespace (its `--chunk-cache-api-keys` key, or the default for a local caller); a caller the chunk-cache
 control plane would refuse is still served, but with no store lookups, and `report: "per_chunk"` adds per-chunk status
 only for an authenticated caller ([Chunk-cache authentication](#chunk-cache-authentication-opt-in)). The control plane,
-`GET /v1/chunk-cache` (capabilities) and `POST /v1/chunk-cache/explain` (dry run), exists only with the flag. With
+`GET /v1/chunk-cache` (capabilities), `POST /v1/chunk-cache/explain` (dry run) and, with `--chunk-store-write`,
+`POST /v1/chunk-cache/prewarm` (queue text for a background encode) and `POST /v1/chunk-cache/evict` (orphans, forget a
+path or a namespace; `dry_run` by default; [CHUNK_CACHE.md](CHUNK_CACHE.md#control-plane-prewarm-and-evict-spec-72-10-the-store-tasks)),
+exists only with the flag. With
 `--chunk-store-write`, an authenticated caller's misses are queued for a background encode under the admission rules
 (seen in 2+ requests, not `volatile` / `no_store`, `source.path` not deny-listed, under budget) and the response warns
 `chunk_encode_queued` / `chunk_encode_skipped`; the encode runs only while the server is idle. See
@@ -1197,8 +1200,9 @@ Prompt caching is **enabled by default** in both `chat` and `serve` commands.
 | `--chunk-store-write` | off | With `--chunk-store`: the server becomes the store's only writer (owns the directory, creating it if missing; a second server on it refuses to start; keeps the server ledger; encodes admitted misses in the background while idle). Needs `--chunk-store-budget` ([CHUNK_CACHE.md](CHUNK_CACHE.md#store-writes-the-sole-writer)) |
 | `--chunk-store-budget` | none | Required with `--chunk-store-write` (rejected without it): the store's byte budget (`20GiB`, `500MB`, bytes; above 0). Over it the server evicts its own least-recently-used entries, never an entry a `chunkcache` index references; when nothing can be freed, encoding stops and responses warn `chunk_store_unavailable` |
 | `--chunk-store-index-only` | off | With `--chunk-store-write`: store only chunks an index file in the store references, so ad-hoc text is never persisted |
+| `--chunk-store-namespace-budget` | off | With `--chunk-store-write` (rejected without it): the most bytes of entries one namespace (API key) may hold (`2GiB`, bytes; above 0). When set, budget eviction takes only the writing namespace's own entries, so one tenant's prewarm never evicts another's; off: one shared LRU |
 | `--chunk-cache-allow-short-keys` | off | With `--chunk-cache-api-keys`: accept keys shorter than 32 characters (a startup warning each) instead of refusing to start |
-| `--chunk-cache-api-keys` | none | With `--chunk-cache` (rejected without it): a file of API keys for the chunk-cache surface (`GET /v1/chunk-cache`, `POST /v1/chunk-cache/explain`), one per line (`<key> [admin] [ns=<namespace>]`, `#` comments), keys of at least 32 characters. Each key gets its own store namespace unless `ns=` names one. Read once at startup (revoke = restart). Without it only local callers may use that surface. **Security-sensitive** opt-in: see [Security](#chunk-cache-authentication-opt-in) and [CHUNK_CACHE.md](CHUNK_CACHE.md#authentication-and-namespaces) |
+| `--chunk-cache-api-keys` | none | With `--chunk-cache` (rejected without it): a file of API keys for the chunk-cache surface (`GET /v1/chunk-cache`, `POST /v1/chunk-cache/explain`, `/prewarm`, `/evict`), one per line (`<key> [admin] [ns=<namespace>]`, `#` comments; `admin` = store-wide figures, orphan eviction, other namespaces), keys of at least 32 characters. Each key gets its own store namespace unless `ns=` names one. Read once at startup (revoke = restart). Without it only local callers may use that surface. **Security-sensitive** opt-in: see [Security](#chunk-cache-authentication-opt-in) and [CHUNK_CACHE.md](CHUNK_CACHE.md#authentication-and-namespaces) |
 
 ### API
 
@@ -1420,8 +1424,8 @@ No built-in auth. For network-exposed deployments, configure your reverse proxy 
 
 ### Chunk-cache authentication (opt-in)
 
-The one exception, and only for the chunk-cache control plane (`GET /v1/chunk-cache`, `POST /v1/chunk-cache/explain`;
-both exist only with `--chunk-cache`): a per-chunk store answer is a membership probe on cached source text, so that
+The one exception, and only for the chunk-cache control plane (`GET /v1/chunk-cache`, `POST /v1/chunk-cache/explain`,
+and with `--chunk-store-write` `POST /v1/chunk-cache/prewarm` and `/evict`; all exist only with `--chunk-cache`): a per-chunk store answer is a membership probe on cached source text, so that
 surface authenticates even though nothing else does. **Security-sensitive; off unless `--chunk-cache` is given.**
 
 - `--chunk-cache-api-keys <file>`: the request must carry a listed key in `X-API-Key` or `Authorization: Bearer`
@@ -1430,7 +1434,10 @@ surface authenticates even though nothing else does. **Security-sensitive; off u
   or named with `ns=`. Keys, their digests and namespaces never appear in responses or logs (namespaces do appear in
   the store's file names). The file is read once: revoking a key needs a restart.
 - Control-plane POSTs must be `application/json` (else 415) and `Sec-Fetch-Site: cross-site` is refused (403), so a web
-  page cannot drive the surface. Explain is capped at 2 concurrent calls (429) and 4 MiB bodies (413).
+  page cannot drive the surface (prewarm and evict write the store, so this is their CSRF defence). Explain is capped at
+  2 concurrent calls (429) and 4 MiB bodies (413); prewarm and evict at 2 concurrent calls together, prewarm at 256
+  texts and 4 MiB. Evict is a dry run unless the body says `"dry_run": false`; `orphans`, other namespaces and a
+  store-wide `all` need an `admin` key (or the local user of a server without keys).
 - Namespace isolation covers the chunk store only: the prompt (prefix) cache, `cached_tokens` and `/metrics` are shared
   by every caller, as they always were.
 - Without a keys file: local callers only (loopback remote address, a `localhost` / loopback `Host`, no `Origin`
