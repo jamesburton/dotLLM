@@ -1200,7 +1200,7 @@ Prompt caching is **enabled by default** in both `chat` and `serve` commands.
 | `--chunk-store-write` | off | With `--chunk-store`: the server becomes the store's only writer (owns the directory, creating it if missing; a second server on it refuses to start; keeps the server ledger; encodes admitted misses in the background while idle). Needs `--chunk-store-budget` ([CHUNK_CACHE.md](CHUNK_CACHE.md#store-writes-the-sole-writer)) |
 | `--chunk-store-budget` | none | Required with `--chunk-store-write` (rejected without it): the store's byte budget (`20GiB`, `500MB`, bytes; above 0). Over it the server evicts its own least-recently-used entries, never an entry a `chunkcache` index references; when nothing can be freed, encoding stops and responses warn `chunk_store_unavailable` |
 | `--chunk-store-index-only` | off | With `--chunk-store-write`: store only chunks an index file in the store references, so ad-hoc text is never persisted |
-| `--chunk-store-namespace-budget` | off | With `--chunk-store-write` (rejected without it): the most bytes of entries one namespace (API key) may hold (`2GiB`, bytes; above 0). When set, budget eviction takes only the writing namespace's own entries, so one tenant's prewarm never evicts another's; off: one shared LRU |
+| `--chunk-store-namespace-budget` | off | With `--chunk-store-write` (rejected without it): the most bytes of entries one namespace (API key) may hold (`2GiB`, bytes; above 0, below `--chunk-store-budget`). A cap, not a reservation: budget eviction takes only the writing namespace's own entries, so one tenant's prewarm never evicts another's, and a namespace that finds the store full of others' entries is refused (`namespace_budget_blocked`) until space frees; a startup warning when the caps add up to more than the store budget. Off: one shared LRU |
 | `--chunk-cache-allow-short-keys` | off | With `--chunk-cache-api-keys`: accept keys shorter than 32 characters (a startup warning each) instead of refusing to start |
 | `--chunk-cache-api-keys` | none | With `--chunk-cache` (rejected without it): a file of API keys for the chunk-cache surface (`GET /v1/chunk-cache`, `POST /v1/chunk-cache/explain`, `/prewarm`, `/evict`), one per line (`<key> [admin] [ns=<namespace>]`, `#` comments; `admin` = store-wide figures, orphan eviction, other namespaces), keys of at least 32 characters. Each key gets its own store namespace unless `ns=` names one. Read once at startup (revoke = restart). Without it only local callers may use that surface. **Security-sensitive** opt-in: see [Security](#chunk-cache-authentication-opt-in) and [CHUNK_CACHE.md](CHUNK_CACHE.md#authentication-and-namespaces) |
 
@@ -1435,9 +1435,15 @@ surface authenticates even though nothing else does. **Security-sensitive; off u
   the store's file names). The file is read once: revoking a key needs a restart.
 - Control-plane POSTs must be `application/json` (else 415) and `Sec-Fetch-Site: cross-site` is refused (403), so a web
   page cannot drive the surface (prewarm and evict write the store, so this is their CSRF defence). Explain is capped at
-  2 concurrent calls (429) and 4 MiB bodies (413); prewarm and evict at 2 concurrent calls together, prewarm at 256
-  texts and 4 MiB. Evict is a dry run unless the body says `"dry_run": false`; `orphans`, other namespaces and a
-  store-wide `all` need an `admin` key (or the local user of a server without keys).
+  2 concurrent calls (429) and 4 MiB bodies (413); prewarm and evict at 2 concurrent calls together and one per caller,
+  prewarm at 256 texts and 4 MiB; every POST body must arrive within 10 s (408) and is read before any slot is taken.
+  Evict is a dry run unless the body says `"dry_run": false`; deleting store-wide (`orphans`, `all`) or in another
+  namespace needs an `admin` key: a server without keys allows its local user dry runs of those and deletes in its own
+  namespace only.
+- **Reverse-proxy hazard (keyless servers).** A request carrying `Forwarded`, any `X-Forwarded-*` or `X-Real-IP` is never
+  "local". A same-host proxy that adds none of them (e.g. nginx's bare `proxy_pass http://127.0.0.1:...`) makes every
+  caller look local, so anything that reaches it could use the keyless control plane, including prewarm and forget of
+  the default namespace. Configure `--chunk-cache-api-keys` whenever anything but local processes can reach the server.
 - Namespace isolation covers the chunk store only: the prompt (prefix) cache, `cached_tokens` and `/metrics` are shared
   by every caller, as they always were.
 - Without a keys file: local callers only (loopback remote address, a `localhost` / loopback `Host`, no `Origin`

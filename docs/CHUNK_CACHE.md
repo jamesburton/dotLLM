@@ -16,7 +16,7 @@ request and response is what it was before the convention, for any body.
 | `--chunk-store-write` | off | the server becomes the store's **sole writer** ([Store writes](#store-writes-the-sole-writer)): it owns the directory (created if missing; a second server on it refuses to start), keeps the server ledger, and encodes admitted misses in the background while idle. Needs `--chunk-store` and `--chunk-store-budget` |
 | `--chunk-store-budget <bytes>` | none | the store's byte budget (bytes or units: `20GiB`, `500MB`), **required** with `--chunk-store-write` (no unlimited default) and rejected without it; above 0 |
 | `--chunk-store-index-only` | off | with `--chunk-store-write`: store only chunks that an index file in the store (`index-*.json`, from `chunkcache build` over a scanned, deny-listed tree) references, so text from ad-hoc reads is never persisted (spec §10). Rejected without `--chunk-store-write` |
-| `--chunk-store-namespace-budget <bytes>` | off | with `--chunk-store-write`: the most bytes of ledger entries one namespace (API key) may hold. When set, budget eviction takes **only the writing namespace's own** rows ([Budget](#store-writes-the-sole-writer)), so one tenant's prewarm or encodes never evict another tenant's entries; non-admin capabilities report it as `budget_bytes`. Off: one shared LRU. Rejected without `--chunk-store-write`; above 0 |
+| `--chunk-store-namespace-budget <bytes>` | off | with `--chunk-store-write`: the most bytes of ledger entries one namespace (API key) may hold, a **cap, not a reservation**. When set, budget eviction takes **only the writing namespace's own** rows ([Budget](#store-writes-the-sole-writer)), so one tenant's prewarm or encodes never evict another tenant's entries; non-admin capabilities report it as `budget_bytes`. Off: one shared LRU. Rejected without `--chunk-store-write`; above 0 and **below `--chunk-store-budget`** (startup error otherwise); a startup warning when the caps of all namespaces (the keys file's, or 2 without one) add up to more than the store budget |
 | `--chunk-cache-api-keys <file>` | none | the API keys of the chunk-cache surface (below, [Authentication and namespaces](#authentication-and-namespaces)): `<key> [admin] [ns=<namespace>]` per line, keys of at least 32 characters; each key is its own store namespace unless `ns=` names one. Needs `--chunk-cache`. Unset: the control plane answers local callers only, all in the default namespace. Read once at startup (revoking a key = restart). **Security-sensitive** |
 | `--chunk-cache-allow-short-keys` | off | accept keys shorter than 32 characters, each with a startup warning (otherwise they refuse startup). Needs `--chunk-cache-api-keys` |
 
@@ -376,12 +376,18 @@ may evict, i.e. the store is genuinely full of entries the server may not evict.
 entry is dropped (`entry_too_large`; the writer keeps running, so no caller can stop it for everyone). An entry larger
 than the whole budget is dropped before the store is even counted. An unreadable CLI index file also stops it (eviction cannot be decided; fail closed).
 
-**Per-namespace budget** (`--chunk-store-namespace-budget`, off by default). Each namespace's ledger bytes must also stay
-within it. Budget eviction then takes **only the writing namespace's own rows** (least recently used first), for both
-limits: a namespace over its share evicts its own rows, and when the store is full of other namespaces' rows an entry
-that does not fit without evicting them is dropped (`entry_too_large`), never another tenant's entry and never a writer
-stop (`NamespaceBudget_PrewarmEvictsOnlyOwnRows`). Admission refuses (`over_budget`) a chunk that could never fit the
-smaller of the two budgets. Without the option the shared LRU above applies (own rows first, then the others').
+**Per-namespace budget** (`--chunk-store-namespace-budget`, off by default). **A cap, not a reservation.** Each
+namespace's ledger bytes must also stay within it. Budget eviction then takes **only the writing namespace's own rows**
+(least recently used first), for both limits: a namespace over its share evicts its own rows. Nothing is reserved for a
+namespace: when the store is full of **other** namespaces' rows, the entry is dropped (never another tenant's entry,
+never a writer stop) and the namespace is **blocked** at admission (`chunk_encode_skipped` with `detail:
+"namespace_budget_blocked"`, reason label `namespace_budget_blocked`; queued items of it are not encoded either), so no
+encode is spent and thrown away, until a minimum-size entry fits again (re-checked every 30 s, and at once after an evict
+that freed space) (`NamespaceBudget_PrewarmEvictsOnlyOwnRows`). Only `namespaces x namespace budget <= store budget` (minus
+CLI entries and orphans, which are not counted per namespace, ruling 69) is a real quota: the budget must be below the
+store budget (startup error), and the server warns at startup when the keys file's namespaces (or 2 without a keys file)
+times the namespace budget exceed it. Admission refuses (`over_budget`) a chunk that could never fit the smaller of the two
+budgets. Without the option the shared LRU above applies (own rows first, then the others').
 
 **Store problems in responses.** While the writer cannot store, responses with at least one verified miss of an
 authenticated caller carry `chunk_store_unavailable` (a warning, never a strict-mode error here: the request itself is
@@ -408,7 +414,7 @@ inherited permissions.
 `too_large`), `dotllm_chunk_store_evictions_total`, `dotllm_chunk_store_skips_total{reason}` (the admission reasons:
 `no_store`, `volatile`, `denied_path`, `source_unreadable`, `secret_content`, `backend_not_writable`, `too_long`,
 `not_seen_twice`, `index_only`, `writes_disabled`, `budget_exhausted`, `queue_full`, `namespace_queue_share`,
-`request_cap`, `over_budget`, `too_large_for_cpu`) and the gauge `dotllm_chunk_store_queue_depth`.
+`request_cap`, `over_budget`, `too_large_for_cpu`, `namespace_budget_blocked`) and the gauge `dotllm_chunk_store_queue_depth`.
 
 **Known limits (multi-tenant).** Isolation between API keys stops at fairness: (a) the queue is shared (each namespace
 may hold at most 64 of its 256 items, one request at most 16); (b) the sighting table is shared (each namespace at most
@@ -477,7 +483,8 @@ exactly as an inference request. A strict request's defect is returned with the 
 **Bounds** (explain renders and tokenises on the request thread, outside the scheduler): at most
 `MaxConcurrentExplains` (2) per server at once, the next gets `429 rate_limit_error` (`chunk_explain_busy`,
 `Retry-After: 1`); a body over `MaxExplainBodyBytes` (4 MiB) is `413`, with or without a `Content-Length` (a truncated
-body is 400, never 500) (`Explain_ConcurrencyCapped_429_BodyLimited_413`).
+body is 400, never 500) (`Explain_ConcurrencyCapped_429_BodyLimited_413`). The body is read before a slot is taken,
+within `BodyReadTimeout` (10 s; later is `408`), so a slow body never holds one.
 
 ```json
 {"policy_would_apply": "exact", "reason": null,
@@ -502,8 +509,10 @@ Both routes exist only with `--chunk-cache`, change the store only through the s
 `--chunk-store-write` (without it they answer `503 api_error` / `chunk_store_unavailable`). The gates run in this order:
 `Sec-Fetch-Site: cross-site` is `403`; a `Content-Type` other than `application/json` is `415` (a browser must preflight,
 which the `Origin` rule refuses: no web page can drive them, CSRF); authentication as for the other routes (`401` /
-`403`); then at most `MaxConcurrentWrites` (2) prewarm / evict calls per server at once (`429 chunk_control_busy`,
-`Retry-After: 1`). When rate limiting is configured they are metered like inference. Bodies are parsed strictly: an
+`403`); the body is then read **before any slot is taken**, within `BodyReadTimeout` (10 s, a constant: later is `408
+request_timeout`) and the size cap (`413`), so a trickling body holds nothing; then **one call per namespace at a time**
+and at most `MaxConcurrentWrites` (2) prewarm / evict calls per server at once (`429 chunk_control_busy`, `Retry-After:
+1`) (`WriteRoutes_BodyReadBeforeTheGate_PerNamespaceAndGlobalSlots`). When rate limiting is configured they are metered like inference. Bodies are parsed strictly: an
 unknown or repeated field, a wrong type or a body that is not a JSON object is `400 invalid_request_error`, whose message
 never echoes the content. Responses carry **counts only**: no text, hash, key, namespace or path, and so do the logs
 (`WriteRoutes_NoNamespaceKeyTextOrPathInBodiesOrLogs`).
@@ -530,7 +539,8 @@ would be a membership oracle):
   `MaxPrewarmBodyBytes` (4 MiB) is `413`; `max_tokens` (optional, a positive integer) bounds the tokens one call queues:
   a text that would pass it is refused with `max_tokens`. The same text twice in one call is decided once.
 - `refused_reasons` lists the distinct admission reasons (the `dotllm_chunk_store_skips_total` reason labels, plus
-  `max_tokens` and `empty`), not per text. An unsupported model or backend is `400 chunk_model_unsupported`; no model
+  `max_tokens` and `empty`), not per text. `queued` counts every text that is queued, a repeat of a text in the same call
+  included, while `queued_tokens` counts each distinct text once. An unsupported model or backend is `400 chunk_model_unsupported`; no model
   loaded is `503 model_not_loaded`.
 
 ### `POST /v1/chunk-cache/evict`
@@ -548,13 +558,25 @@ would be a membership oracle):
   key, or the local user of a server without keys): `default` names the default namespace, otherwise a valid namespace
   name (`ns=` names, `k-<16 hex>`), else 400. From anyone else it is ignored with the warning `chunk_namespace_ignored`
   and the call acts on the caller's own namespace (`NonAdmin_EvictBodyNamespace_Ignored`).
+- **Deleting store-wide or in another namespace needs an admin key** (ruling on the security review): `orphans`, an
+  admin's store-wide `all`, or a body namespace other than the caller's, with `dry_run: false`, need a key marked `admin`
+  in `--chunk-cache-api-keys`. The local user of a server **without keys** may prewarm, delete in its own (default)
+  namespace, and dry-run anything, but gets `403 chunk_cache_admin_key_required` for those deletes
+  (`Keyless_StoreWideDestructive_NeedsAdminKey`). **Proxy hazard:** without keys, anything that reaches the server through
+  a same-host reverse proxy looks local. A request carrying `Forwarded`, any `X-Forwarded-*` or `X-Real-IP` is never
+  local (`Keyless_ForwardedHeaders_NotLocal`), but a proxy that adds none of them (nginx's bare `proxy_pass`) passes
+  every caller through as local: with keys off, such a caller could prewarm and forget the default namespace. Configure
+  keys whenever anything other than local processes can reach the server.
+- The default `mode` is `orphans`, which is admin-only: a non-admin's `{}` is a 403; send `"mode": "namespace"` (or
+  `path`).
 - **Modes**:
   - `orphans`: entry files that neither an index file nor the server ledger references (store-wide, so **admin only**;
     others get `403 chunk_cache_admin_only`). Ledger keys and index keys stay (`Evict_Orphans_KeepsLedgerAndIndexKeys`).
   - `path` ("forget this repo"): in the namespace, the ledger rows whose first-seen `source.path` matches the glob
     (`PathGlob`: relative, `**` any depth, a pattern without `/` matches a file name at any depth, case-insensitive on
-    Windows; rooted, `..` and negated `!` globs are a 400), their entry files, the sighting rows and queued encodes with
-    a matching provenance. Paths over 256 characters are held in the sighting table as a prefix plus a hash; forget also
+    Windows; rooted, `..` and negated `!` globs and globs over 1,024 characters are a 400), their entry files, the
+    sighting rows and queued encodes with a matching provenance. Rows and sightings that carry no `source.path` (an
+    annotation without `source`) are never reached by a path: use `namespace` for a full forget. Paths over 256 characters are held in the sighting table as a prefix plus a hash; forget also
     compares the requested path in that stored form, so a long literal path matches (`Evict_Path_LongPath_MatchesStoredForm`).
   - `namespace`: everything of the namespace: its ledger rows, its own **index files** (current names,
     `index-<chunker>.<model12>.<p8>.<ns-or-default>.json`; their index locks are taken first), the entries those rows
@@ -572,19 +594,37 @@ would be a membership oracle):
 - **No marker**: removing the rows and saving suffices. A later request with the same text is a first sighting again,
   so it is re-admitted only after two more requests (`Forget_ClearsSightings_NoMarker`). An encode already running when
   its namespace is forgotten is dropped before its write by a fence (the queue's sequence number), so nothing forgotten
-  comes back (`Forget_DropsQueuedAndInFlightItems`); for `path` the fence drops every in-flight item of the namespace
-  (more than needed; it is queued again by a later sighting).
+  comes back (`Forget_DropsQueuedAndInFlightItems`). A forgotten item is checked again before it is encoded, so it is
+  never encoded only to be thrown away. `namespace` / `all` drop every queued and in-flight item of the namespace (or the
+  store); `path` drops only the items whose provenance matches, queued or in flight
+  (`Forget_WriteTimeFence_InFlightOnly_PathDropsMatchingItemsOnly`). A request whose second sighting was counted before
+  a forget but whose item is queued after it is a later request: its entry is stored.
 - **Fail closed** (Review Focus): with writes disabled (an unreadable ledger at startup or after a failed save), a ledger
   file that no longer reads, or an unreadable index file, **nothing is deleted**, dry runs included: `503 api_error` /
   `chunk_store_unavailable` with the cause (`ledger_unreadable`, `index_unreadable`) in the message
-  (`Evict_UnreadableLedger_FailsClosed`, `Evict_UnreadableIndex_FailsClosed`). A ledger found unreadable here also
-  disables writes until it reads back.
+  (`Evict_UnreadableLedger_FailsClosed`, `Evict_UnreadableIndex_FailsClosed`). The ledger file is retried briefly first
+  (4 x 100 ms, awaited, a sharing violation is not corruption); a real (non-dry) evict that still cannot read it disables
+  writes until it reads back, exactly as the writer's own failed save; a dry run never changes the writer's state.
+  Fail-closed is store-wide: one unreadable index file (perhaps another tenant's CLI index) blocks every tenant's forget
+  until it is repaired or removed.
+- **Partial deletes are reported** (counts only): an index or entry file that cannot be deleted (held open by a scanner
+  or a reader) is left in place, and the response adds the warning `chunk_evict_partial` and `failed: {entry_files,
+  index_files}` (an index left in place keeps its entries referenced; an entry left in place is an orphan for a later
+  `orphans` pass). A ledger save that fails is a 503 whose message says that no entry or index file was deleted and the
+  rows stay, but the matching sightings and queued encodes (counted in the message) were already dropped: they come back
+  with new sightings (`Evict_PartialDelete_WarnsWithCounts_FailedSave_SaysWhatWasDropped`). The rollback after a failed
+  save re-reads the ledger with brief retries on the request thread (failure path only).
 - **Locks** (lock order index then store): the index locks of the index files it deletes, then the writer's in-memory
   ledger gate (shared with the background writer), then the store lock for **one short scope**: verify the ledger and the
   indexes, save the ledger without the forgotten rows, delete the index files, re-read every reference from disk, delete
-  the entry files no longer referenced. All are waited for asynchronously within the writer's lock timeout (10 s), never
-  by sleeping on a request thread; a timeout is `503` (`lock_timeout`) with nothing deleted
-  (`Evict_StoreLockHeld_LockTimeout_NothingDeleted`). A dry run takes no lock file.
+  the entry files no longer referenced. Each index file is read once for that decision, and every reference again just
+  before the entry files are deleted. All locks are waited for asynchronously within the writer's lock timeout (10 s),
+  never by sleeping on a request thread; a timeout is `503` (`lock_timeout`) with nothing deleted
+  (`Evict_StoreLockHeld_LockTimeout_NothingDeleted`, `Evict_WhileWriterHoldsLedgerGate_WaitsThenSeesRow_OrTimesOutCleanly`:
+  an evict that starts while the writer is mid-write waits for it and then sees its row). A **dry run** takes no lock
+  file and reads the index files and the ledger file once, before the ledger gate, so it never stalls the writer on disk
+  reads. Matching sightings holds the sighting table's lock while it scans (at most 100,000 rows), briefly delaying
+  inference sightings.
 - Deleted entry files count in `dotllm_chunk_store_evictions_total`; one log line per call gives the counts and the mode.
 
 ### Authentication and namespaces
@@ -611,8 +651,9 @@ membership probe on source code (spec §10).
   [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).TrimEnd('=').Replace('+','-').Replace('/','_')
   ```
 - **`admin`**: store-wide capabilities figures, `evict` of `orphans`, `evict` of another namespace (the body's
-  `namespace`) and of the whole store (`all` without a namespace). Without a keys file the local caller is the admin
-  (a single-user server; the write routes' CSRF gates make that safe from web pages).
+  `namespace`) and of the whole store (`all` without a namespace). Without a keys file the local caller is admin for
+  figures, dry runs and its own namespace only: store-wide or cross-namespace **deletes** always need an `admin` key
+  (proxy hazard: a same-host reverse proxy makes every caller look local).
 - **`ns=<namespace>`**: the key uses that namespace (`ChunkNamespace.IsValid`, not empty, never `default`) instead of
   the one derived from it. Two keys may name the same namespace on purpose (a team; a rotated key keeping the old
   key's entries). A named namespace is not derived from the key, so the store's file names say nothing about the key
@@ -621,9 +662,11 @@ membership probe on source code (spec §10).
   fall-back to `Bearer`) or `Authorization: Bearer`. Matching is constant-time
   (`CryptographicOperations.FixedTimeEquals` over the digests of every key, no early exit). Otherwise
   `401 authentication_error` (`WWW-Authenticate: Bearer`). A loopback caller needs a key too.
-- **Without keys**: local callers only, in the default namespace and admin, else `403 permission_error`. Local means all of: the
+- **Without keys**: local callers only, in the default namespace (admin for figures and dry runs, not for store-wide
+  deletes), else `403 permission_error`. Local means all of: the
   connection's remote address is loopback (IPv4-mapped too; an unknown address, as on a Unix socket, is not local); the
-  `Host` header is `localhost` or a loopback address (any port); and there is no `Origin` header. The last two stop a
+  `Host` header is `localhost` or a loopback address (any port); there is no `Origin` header; and there is no
+  forwarding header (`Forwarded`, any `X-Forwarded-*`, `X-Real-IP`: a same-host proxy). The last two stop a
   web page in the user's browser: the server's CORS policy allows any origin, and DNS rebinding reaches loopback under a
   foreign host name. "Local" still admits **every process on the machine**, including a service that can be made to
   fetch URLs for someone else (SSRF), and behind a reverse proxy on the same host every caller is local: configure keys
