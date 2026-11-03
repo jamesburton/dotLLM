@@ -54,10 +54,10 @@ internal sealed record IndexRecord
 /// and namespace, and the store registry (<see cref="StoreRegistry"/>), whose rows carry the CLI's tree root and source.</summary>
 /// <remarks>
 /// <para>
-/// <b>Index files</b> (integration spec L9): <c>index-&lt;chunker&gt;.&lt;model12&gt;.default.json</c>
-/// (<see cref="ChunkIndex.DefaultPath(string, string, string, string)"/>; the CLI writes the default namespace only), so two
-/// models sharing a store keep separate indexes and eviction (which unions every <c>index-*.json</c>) protects both. Indexes
-/// written before Phase I Task 4b (<c>index-&lt;chunker&gt;.&lt;producer12&gt;.json</c>) are renamed by the next build of the
+/// <b>Index files</b> (integration spec L9): <c>index-&lt;chunker&gt;.&lt;model12&gt;.&lt;p8&gt;.default.json</c>
+/// (<see cref="ChunkIndex.DefaultPath(string, string, string, string, string)"/>; the CLI writes the default namespace only), so two
+/// models (or producers) sharing a store keep separate indexes and eviction (which unions every <c>index-*.json</c>) protects both. Indexes
+/// written under older names (<c>index-&lt;chunker&gt;.&lt;producer12&gt;.json</c>, the Task 4b name without <c>p8</c>) are renamed by the next build of the
 /// same producer (<see cref="ChunkIndex.MigrateLegacyIndex"/>) and read in place by read-only verbs until then.
 /// </para>
 /// <para>
@@ -111,7 +111,7 @@ internal sealed class StoreLayout
     }
 
     /// <summary>The (current-form) index file of <paramref name="chunker"/> for the model <paramref name="model"/>.</summary>
-    public string IndexPath(string chunker, ModelHandle model) => ChunkIndex.DefaultPath(Root, chunker, model.ModelId, ChunkNamespace.Default);
+    public string IndexPath(string chunker, ModelHandle model) => ChunkIndex.DefaultPath(Root, chunker, model.ModelId, model.Producer, ChunkNamespace.Default);
 
     /// <summary>The index file a read-only verb opens: the current one, or a not-yet-migrated legacy one of this producer.</summary>
     public string ReadPath(string chunker, ModelHandle model) => ChunkIndex.ResolveIndexPath(Root, chunker, model.ModelId, ChunkNamespace.Default, model.KeyOf);
@@ -128,8 +128,8 @@ internal sealed class StoreLayout
     /// <summary>Adds or replaces the record with the same index file.</summary>
     public void Upsert(IndexRecord record) => Registry.Upsert(ToEntry(record));
 
-    /// <summary>Writes the registry (call under the store lock).</summary>
-    public void Save() => Registry.Save();
+    /// <summary>Writes the registry under the held store lock <paramref name="storeLock"/>.</summary>
+    public void Save(StoreLockHandle storeLock) => Registry.Save(storeLock);
 
     /// <summary>
     /// Whether <paramref name="name"/> (from <see cref="ConfigFileName"/>) is a plain index file name of this store: no
@@ -156,12 +156,12 @@ internal sealed class StoreLayout
 
     private static RegistryEntry ToEntry(IndexRecord r)
     {
-        RegistryEntry fresh = StoreRegistry.EntryFor(r.Chunker, r.ModelId, ChunkNamespace.Default);
+        RegistryEntry fresh = StoreRegistry.EntryFor(r.Chunker, r.ModelId, r.Producer, ChunkNamespace.Default);
         if (!string.Equals(fresh.File, r.IndexFile, StringComparison.Ordinal))
             throw new InvalidOperationException($"Index file '{r.IndexFile}' is not the {r.Chunker} index of model {ModelHandle.Short(r.ModelId)}.");
         return fresh with
         {
-            TokenizerId = r.TokenizerId, Backend = r.Backend, Producer = r.Producer,
+            TokenizerId = r.TokenizerId, Backend = r.Backend,
             Updated = r.UpdatedUtc == default ? null : new DateTimeOffset(DateTime.SpecifyKind(r.UpdatedUtc, DateTimeKind.Utc)),
             Tool = new Dictionary<string, string?>(StringComparer.Ordinal)
             {

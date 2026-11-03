@@ -67,7 +67,9 @@ public sealed record StoredAssembly(ChunkedContext Context, AssemblyStats Stats,
 /// checks), and a structurally valid entry that fails the checks above is evicted and replaced. When the store cannot write (Put
 /// throws <see cref="ChunkStoreBusyException"/>, or evicting a rejected entry throws <see cref="IOException"/> or
 /// <see cref="UnauthorizedAccessException"/>) the freshly encoded entry is used without storing it; a later call repairs the entry.
-/// Any other store exception propagates.
+/// A store-lock timeout (<see cref="ChunkStoreLockTimeoutException"/>, e.g. from <see cref="LockingChunkStore"/>) is not a busy
+/// entry: it propagates, so the caller stops at once (CLI <c>store_busy</c>, server <c>chunk_store_unavailable</c>) instead of
+/// encoding every remaining chunk and waiting the timeout for each. Any other store exception propagates.
 /// </para>
 /// <para>
 /// Entries are keyed with the backend's tag (<see cref="Backend"/>; <see cref="IChunkBackend.Tag"/>) and dtype <see cref="KvDtype.F32"/>,
@@ -257,7 +259,7 @@ public sealed class StoredContextAssembler
                 {
                     store.Evict(key);
                 }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                catch (Exception e) when ((e is IOException or UnauthorizedAccessException) && e is not ChunkStoreLockTimeoutException)
                 {
                     writable = false; // Put would keep the wrong entry; use the fresh one, a later call retries
                 }
@@ -272,7 +274,7 @@ public sealed class StoredContextAssembler
                 {
                     store.Put(key, encoded);
                 }
-                catch (ChunkStoreBusyException)
+                catch (ChunkStoreBusyException e) when (e is not ChunkStoreLockTimeoutException)
                 {
                     writable = false; // a reader holds a damaged file; use the fresh entry, a later call stores it
                 }

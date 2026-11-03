@@ -7,9 +7,10 @@ namespace DotLLM.ChunkReuse.Store;
 /// whole timeout. Either way nothing was written; retrying later is safe.
 /// </summary>
 /// <remarks>
-/// A caller that tolerates a busy entry on <c>Put</c> (e.g. <see cref="StoredContextAssembler"/>, which serves the encoded K/V
-/// and leaves the key a miss) also tolerates a lock timeout of a locking store (<see cref="LockingChunkStore"/>) in the same
-/// way. A caller that must report "the store is unavailable" (the server's <c>chunk_store_unavailable</c>) catches this type.
+/// A busy <i>entry</i> is transient and local: <see cref="StoredContextAssembler"/> serves the encoded K/V and leaves the key a
+/// miss. A <see cref="ChunkStoreLockTimeoutException"/> is not tolerated that way (another writer kept the store lock past the
+/// timeout): the assembler lets it propagate, and callers stop and report "the store is unavailable" (CLI <c>store_busy</c>,
+/// server <c>chunk_store_unavailable</c>). Catch this base type to report either.
 /// </remarks>
 public class ChunkStoreBusyException : IOException
 {
@@ -33,7 +34,7 @@ public class ChunkStoreBusyException : IOException
 }
 
 /// <summary>
-/// A store lock (<see cref="ChunkIndex.AcquireStoreLock"/>) or an index lock (<see cref="ChunkIndex.AcquireIndexLock(string, string, string, string, TimeSpan)"/>)
+/// A store lock (<see cref="ChunkIndex.AcquireStoreLock"/>) or an index lock (<see cref="ChunkIndex.AcquireIndexLock(string, string, string, string, string, TimeSpan)"/>)
 /// was held by another writer (another process, or another handle in this one) for the whole timeout. Nothing was written.
 /// </summary>
 public sealed class ChunkStoreLockTimeoutException : ChunkStoreBusyException

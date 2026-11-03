@@ -318,15 +318,15 @@ public sealed class ChunkIndexTests : IDisposable
         IndexDiff deleted = symIndex.Update([], symbol);
         ChunkKey orphan = Assert.Single(deleted.OrphanedKeys); // orphaned within the symbol index...
         Assert.Contains(orphan, ChunkIndex.ReferencedKeysUnder(store.Root));
-        Assert.Empty(symIndex.EvictableOrphans(deleted, store.Root)); // ...but the fixed index still uses it
+        Assert.Empty(symIndex.EvictableOrphans(deleted, store.Root, ChunkIndex.DefaultPath(store.Root, symbol.Name))); // ...but the fixed index still uses it
 
         // The symbol index's own (stale) file does not protect the key; another index's file does.
         File.Delete(ChunkIndex.DefaultPath(store.Root, fixedChunker.Name));
-        Assert.Equal([orphan], symIndex.EvictableOrphans(deleted, store.Root));
+        Assert.Equal([orphan], symIndex.EvictableOrphans(deleted, store.Root, ChunkIndex.DefaultPath(store.Root, symbol.Name)));
 
         // An unreadable index under the store: eviction cannot be decided, so it throws rather than guess.
         File.WriteAllText(Path.Combine(store.Root, "index-other-1.json"), "{ not json");
-        Assert.Throws<InvalidDataException>(() => symIndex.EvictableOrphans(deleted, store.Root));
+        Assert.Throws<InvalidDataException>(() => symIndex.EvictableOrphans(deleted, store.Root, ChunkIndex.DefaultPath(store.Root, symbol.Name)));
     }
 
     public static TheoryData<string> StructurallyBadIndexFiles() => new()

@@ -176,7 +176,7 @@ internal static class BuildCommand
         // check; the store lock only for the registry save plus that check, and then per put. A dry run writes nothing, takes no
         // lock and does not create the store directory.
         StoreLayout layout = StoreLayout.Open(storeRoot, create: !dryRun);
-        string indexPath = layout.IndexPath(chunker.Name, model); // index-<chunker>.<model12>.default.json (L9)
+        string indexPath = layout.IndexPath(chunker.Name, model); // index-<chunker>.<model12>.<p8>.default.json (L9)
         IDisposable? indexHeld = dryRun ? null : Common.IndexLock(ctx, indexPath, lockTimeout);
         ChunkIndex index;
         IndexDiff diff;
@@ -196,10 +196,11 @@ internal static class BuildCommand
                 if (migration.MigratedFrom is not null) ctx.Info($"index note: migrated {Path.GetFileName(migration.MigratedFrom)} to {Path.GetFileName(indexPath)}");
                 foreach (string left in migration.LeftBehind) ctx.Info($"index note: legacy index left in place: {left}");
                 layout = StoreLayout.Open(storeRoot, create: true); // the registry as of now, under the index lock
-                // The name has no tokenizer, RoPE, backend or dtype: never save over another producer's index.
+                // The name carries 32 bits of the producer: a prefix collision with another producer's index is refused, never
+                // overwritten (another producer otherwise writes its own file).
                 string? onDisk = ChunkIndex.ProducerOf(indexPath);
                 if (onDisk is not null && !string.Equals(onDisk, model.Producer, StringComparison.Ordinal))
-                    throw new InvalidOperationException($"Index '{Path.GetFileName(indexPath)}' was written by another producer of this model (tokenizer, RoPE, backend or dtype); "
+                    throw new InvalidOperationException($"Index '{Path.GetFileName(indexPath)}' was written by another producer whose identity shares its first 8 hex digits; "
                         + "it is not overwritten. Use another --store, or delete that index if it is no longer needed.");
             }
             IndexRecord? record = layout.Find(chunker.Name, model);
@@ -222,7 +223,7 @@ internal static class BuildCommand
                 // read the old index has finished by then, and every later pass reads this one.
                 index.Save(indexPath);
                 TestHookAfterIndexSave?.Invoke();
-                using (Common.Lock(ctx, storeRoot, lockTimeout))
+                using (StoreLockHandle storeLock = Common.Lock(ctx, storeRoot, lockTimeout))
                 {
                     StoreLayout registry = StoreLayout.Open(storeRoot, create: true);
                     registry.Upsert(new IndexRecord
@@ -231,7 +232,7 @@ internal static class BuildCommand
                         ModelId = model.ModelId, TokenizerId = model.TokenizerId, Backend = model.Assembler.Backend, ModelPath = model.Path,
                         SourceKind = spec.Kind, SourcePath = spec.Path, Configuration = spec.Configuration, Root = tree.Root, UpdatedUtc = DateTime.UtcNow,
                     });
-                    registry.Save();
+                    registry.Save(storeLock);
                     status = index.Status(layout.Entries);
                 }
             }

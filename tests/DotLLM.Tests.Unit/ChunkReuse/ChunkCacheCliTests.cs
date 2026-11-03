@@ -432,7 +432,7 @@ public sealed class ChunkCacheCliTests : IClassFixture<ChunkCacheCliTests.Fixtur
         string serverKey = orphans.Order(StringComparer.Ordinal).First();
         ServerLedger ledger = ServerLedger.Load(store);
         ledger.Record(new ChunkKey(serverKey), "k-0123456789abcdef", "src/Calc.cs", 1, DateTimeOffset.UtcNow);
-        ledger.Save();
+        using (StoreLockHandle held = ChunkIndex.AcquireStoreLock(store, TimeSpan.FromSeconds(30))) ledger.Save(held);
 
         JsonElement st = Json(Cli(["status", "--model", _fx.ModelA, "--store", store, "--chunk-tokens", "64", "--no-scan", "--json"]));
         Assert.Equal("ok", st.GetProperty("ledger").GetProperty("state").GetString());
@@ -563,21 +563,26 @@ public sealed class ChunkCacheCliTests : IClassFixture<ChunkCacheCliTests.Fixtur
     }
 
     [Fact]
-    public void Lock_EachPutTakesTheStoreLock_AHeldLockFailsThePutsNotTheIndex()
+    public void Lock_EachPutTakesTheStoreLock_AHeldLockFailsTheBuildFast_StoreBusy()
     {
         string tree = NewTree();
         string store = NewDir("store");
-        // Another process starts an eviction pass (holds the store lock) after the build's publication check: every put waits,
-        // times out, and is counted as a store failure (exit 1); the index is published, nothing half-written.
+        // Another process holds the store lock (past the timeout) after the build's publication check: the first put waits one
+        // timeout and the build stops at once with store_busy (exit 1): no further chunk is encoded or waited for (review S1).
+        // The index is published; nothing is half-written.
         FileStream? held = null;
         BuildCommand.TestHookBeforeEncode = () =>
             held = new FileStream(Path.Combine(store, ChunkIndex.StoreLockFileName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         try
         {
-            var build = Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64", "--lock-timeout", "0.05", "--max-chunks", "3", "--json"]);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var build = Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64", "--lock-timeout", "1", "--json"]);
+            sw.Stop();
             Assert.Equal(1, build.Code);
-            JsonElement r = JsonDocument.Parse(build.Out).RootElement;
-            Assert.Equal(3, r.GetProperty("store_failures").GetInt32());
+            JsonElement err = JsonDocument.Parse(build.Out).RootElement.GetProperty("error");
+            Assert.Equal("store_busy", err.GetProperty("code").GetString());
+            // More than ten chunks are missing; per-put waiting would take > 10 s. One wait is about 1 s.
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(6), $"build took {sw.Elapsed.TotalSeconds:F1} s: it waited per put");
             Assert.Empty(new FileChunkStore(store).Keys());
             Assert.Single(Directory.GetFiles(store, "index-*.json"));
         }
@@ -600,7 +605,7 @@ public sealed class ChunkCacheCliTests : IClassFixture<ChunkCacheCliTests.Fixtur
         Assert.Equal(0, Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64"]).Code);
         using var model = OpenModel(_fx.ModelA);
         string current = Directory.GetFiles(store, "index-*.json").Single();
-        Assert.Equal($"index-symbol-64.{ChunkIndex.ModelTag(model.ModelId)}.default.json", Path.GetFileName(current));
+        Assert.Equal($"index-symbol-64.{ChunkIndex.ModelTag(model.ModelId)}.{model.Producer[..8]}.default.json", Path.GetFileName(current));
 
         // Turn it into a Phase S store: index-<chunker>.<producer12>.json and a version-1 chunkcache.json.
         string legacyName = $"index-symbol-64.{model.Producer[..12]}.json";
@@ -637,14 +642,39 @@ public sealed class ChunkCacheCliTests : IClassFixture<ChunkCacheCliTests.Fixtur
     }
 
     [Fact]
-    public void Build_NeverOverwritesAnotherProducersIndexAtItsName()
+    public void Build_AnotherProducersIndex_IsLeftAlone_ThisProducerWritesItsOwn()
     {
+        // Review ruling S3: the producer is in the name, so another producer of this model (e.g. a Vulkan server's index under
+        // the Task 4b name, which had no producer segment) is neither refused nor overwritten: the build writes its own file.
+        string tree = NewTree();
+        string store = NewDir("store");
+        using var model = OpenModel(_fx.ModelA);
+        string t4bName = Path.Combine(store, $"index-symbol-64.{ChunkIndex.ModelTag(model.ModelId)}.default.json");
+        Directory.CreateDirectory(store);
+        var other = new ChunkIndex(_ => new ChunkKey(new string('e', 64)));
+        other.Save(t4bName);
+        byte[] before = File.ReadAllBytes(t4bName);
+        var build = Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64"]);
+        Assert.Equal(0, build.Code);
+        Assert.Contains("another producer", build.Err, StringComparison.Ordinal); // reported as left in place
+        Assert.Equal(before, File.ReadAllBytes(t4bName));
+        string mine = Path.Combine(store, $"index-symbol-64.{ChunkIndex.ModelTag(model.ModelId)}.{model.Producer[..8]}.default.json");
+        Assert.Null(ChunkIndex.Load(mine, model.KeyOf).LoadNote);
+        Assert.Equal(2, Directory.GetFiles(store, "index-*.json").Length);
+    }
+
+    [Fact]
+    public void Build_NeverOverwritesAProducerPrefixCollision()
+    {
+        // Only 8 hex of the producer are in the name: an index at this producer's name whose recorded producer differs is
+        // refused, never overwritten.
         string tree = NewTree();
         string store = NewDir("store");
         Assert.Equal(0, Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64"]).Code);
         string index = Directory.GetFiles(store, "index-*.json").Single();
-        // Same model, other producer field (e.g. a Vulkan producer of this model): the name cannot tell them apart.
-        var other = new ChunkIndex(_ => new ChunkKey(new string('e', 64)));
+        using var model = OpenModel(_fx.ModelA);
+        string collider = model.Producer[..8] + new string(model.Producer[8] == '0' ? '1' : '0', 56);
+        var other = new ChunkIndex(_ => new ChunkKey(collider));
         other.Save(index);
         byte[] before = File.ReadAllBytes(index);
         var build = Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64"]);

@@ -529,6 +529,22 @@ public sealed class StoredAssemblyTests : IDisposable
         odd.Put(keyB, encoder.Encode(tiny.Model, [8, 22, 1, 36]));
         Assert.Throws<InvalidOperationException>(() =>
             new StoredContextAssembler(tiny.Fingerprint, Tokenizer).Assemble([Ch("b.cs", TokB)], tiny.Model, odd));
+
+        // A store-lock timeout on the evict (LockingChunkStore) is not a busy entry: it propagates (review S1).
+        var locked = new DictionaryStore { EvictFailure = () => new ChunkStoreLockTimeoutException("x.lock", TimeSpan.FromMilliseconds(5), null) };
+        locked.Put(keyB, encoder.Encode(tiny.Model, [8, 22, 1, 36]));
+        Assert.Throws<ChunkStoreLockTimeoutException>(() =>
+            new StoredContextAssembler(tiny.Fingerprint, Tokenizer).Assemble([Ch("b.cs", TokB)], tiny.Model, locked));
+    }
+
+    [Fact]
+    public void Assemble_StoreLockTimeoutOnPut_Propagates_NotCountedAsBusy()
+    {
+        // Review S1: a lock timeout means another writer holds the store lock past the timeout; the caller must stop at once
+        // (CLI store_busy, server chunk_store_unavailable), not encode every remaining chunk and wait the timeout for each.
+        using var tiny = TinyModel.Load(_scratch, seed: 1);
+        var store = new DictionaryStore { PutFailure = () => new ChunkStoreLockTimeoutException("x.lock", TimeSpan.FromMilliseconds(5), null) };
+        Assert.Throws<ChunkStoreLockTimeoutException>(() => new StoredContextAssembler(tiny.Fingerprint, Tokenizer).Assemble(Context3, tiny.Model, store));
     }
 
     [Fact]

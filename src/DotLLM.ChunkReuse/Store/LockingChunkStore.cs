@@ -9,9 +9,9 @@ namespace DotLLM.ChunkReuse.Store;
 /// </summary>
 /// <remarks>
 /// Do not use it inside a scope that already holds the store lock in the same flow: the store lock is not re-entrant, so the
-/// write would wait for itself and fail with <see cref="ChunkStoreLockTimeoutException"/>. A lock timeout derives from
-/// <see cref="ChunkStoreBusyException"/>, so <see cref="StoredContextAssembler"/> counts it as a store failure (the fresh entry
-/// is used, not stored) exactly like a busy entry.
+/// write would wait for itself and fail with <see cref="ChunkStoreLockTimeoutException"/>. A lock timeout is not swallowed by
+/// <see cref="StoredContextAssembler"/> (unlike a busy entry): it propagates, so a writer stops after one timeout instead of
+/// waiting it once per chunk.
 /// </remarks>
 /// <param name="inner">The store to write to (typically a <see cref="FileChunkStore"/> at <paramref name="storeRoot"/>).</param>
 /// <param name="storeRoot">The store directory whose lock is taken.</param>

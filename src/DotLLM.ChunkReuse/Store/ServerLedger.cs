@@ -320,11 +320,15 @@ public sealed class ServerLedger
 
     /// <summary>
     /// Writes the ledger atomically (temp file, flush, one rename; see the class remarks), retrying the rename briefly while a
-    /// reader holds the file. Call it under <see cref="ChunkIndex.AcquireStoreLock"/>, in the same lock scope as the puts it
-    /// records (one short scope per batch; see the class remarks).
+    /// reader holds the file. Call it under the store lock (<see cref="ChunkIndex.AcquireStoreLock"/>), in the same lock scope as
+    /// the puts it records (one short scope per batch; see the class remarks), and pass that lock as proof.
     /// </summary>
-    public void Save()
+    /// <param name="storeLock">The held store lock of this ledger's store root.</param>
+    /// <exception cref="InvalidOperationException">The lock was released or is another store's.</exception>
+    public void Save(StoreLockHandle storeLock)
     {
+        ArgumentNullException.ThrowIfNull(storeLock);
+        storeLock.EnsureHeldFor(_root);
         var doc = new LedgerDocument
         {
             FormatVersion = FormatVersion,

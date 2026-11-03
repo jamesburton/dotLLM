@@ -41,6 +41,13 @@ public sealed class ServerLedgerTests : IDisposable
 
     private string LedgerFile => ServerLedger.DefaultPath(_root);
 
+    /// <summary>Saves under the store lock, passing it as proof (the server's put + record + save scope).</summary>
+    private void SaveLocked(ServerLedger ledger)
+    {
+        using StoreLockHandle held = ChunkIndex.AcquireStoreLock(_root, TimeSpan.FromSeconds(30));
+        ledger.Save(held);
+    }
+
     // ------------------------------------------------------------------------------------------------ format and round trip
 
     [Fact]
@@ -62,7 +69,7 @@ public sealed class ServerLedgerTests : IDisposable
         ledger.Record(a1, TenantA, "other/Z.cs", 150, T0.AddMinutes(10));
         // A sighting with an older clock does not move LastUsed backwards.
         ledger.Record(a2, TenantA, "late/P.cs", 200, T0.AddMinutes(-5));
-        ledger.Save();
+        SaveLocked(ledger);
 
         // Independent oracle: the file itself.
         JsonNode doc = JsonNode.Parse(File.ReadAllText(LedgerFile))!;
@@ -88,7 +95,7 @@ public sealed class ServerLedgerTests : IDisposable
 
         // Saving the loaded ledger again writes the same bytes.
         byte[] before = File.ReadAllBytes(LedgerFile);
-        back.Save();
+        SaveLocked(back);
         Assert.Equal(before, File.ReadAllBytes(LedgerFile));
     }
 
@@ -124,13 +131,13 @@ public sealed class ServerLedgerTests : IDisposable
         ledger.Record(kept, TenantA, null, 1, T0);
         ledger.Record(gone, TenantA, null, 1, T0);
         ledger.Record(neverWritten, TenantB, null, 1, T0); // e.g. a manual delete or an out-of-band eviction
-        ledger.Save();
+        SaveLocked(ledger);
         store.Evict(gone);
 
         ServerLedger back = ServerLedger.Load(_root);
         Assert.Equal(2, back.DroppedOnLoad);
         Assert.Equal([kept.Hex], back.Rows.Select(r => r.KeyHex));
-        back.Save();
+        SaveLocked(back);
         Assert.Single(JsonNode.Parse(File.ReadAllText(LedgerFile))!["rows"]!.AsArray()); // the next save persists the drop
     }
 
@@ -161,7 +168,7 @@ public sealed class ServerLedgerTests : IDisposable
             keys[0].Hex,                                                                  // +10 h
         ];
         Assert.Equal(expected, ledger.LeastRecentlyUsed().Select(r => r.KeyHex));
-        ledger.Save();
+        SaveLocked(ledger);
         Assert.Equal(expected, ServerLedger.Load(_root).LeastRecentlyUsed().Select(r => r.KeyHex)); // same after a reload
     }
 
@@ -218,7 +225,7 @@ public sealed class ServerLedgerTests : IDisposable
         // A's entries become orphans.
         foreach (LedgerRow r in ledger.InNamespace(TenantA).ToList()) Assert.True(ledger.Remove(new ChunkKey(r.KeyHex)));
         Assert.False(ledger.Remove(a1)); // already gone
-        ledger.Save();
+        SaveLocked(ledger);
         Assert.Equal(new[] { a1, a2 }.OrderBy(k => k.Hex, StringComparer.Ordinal), ChunkIndex.StoreWideOrphans(store, _root));
         ServerLedger back = ServerLedger.Load(_root);
         Assert.Equal([b1.Hex], back.InNamespace(TenantB).Select(r => r.KeyHex));
@@ -246,7 +253,7 @@ public sealed class ServerLedgerTests : IDisposable
         ServerLedger ledger = ServerLedger.Load(_root);
         ledger.Record(serverA, TenantA, null, 1, T0);
         ledger.Record(serverB, TenantB, "src/B.cs", 1, T0);
-        ledger.Save();
+        SaveLocked(ledger);
         Assert.Equal([stray], ChunkIndex.StoreWideOrphans(store, _root));
         IReadOnlySet<ChunkKey> referenced = ChunkIndex.ReferencedKeysUnder(_root);
         Assert.Contains(serverA, referenced);
@@ -258,7 +265,7 @@ public sealed class ServerLedgerTests : IDisposable
 
         // A ledger key leaves protection only when the ledger itself drops it (forget / budget eviction).
         ledger.Remove(serverB);
-        ledger.Save();
+        SaveLocked(ledger);
         Assert.Equal(new[] { serverB, stray }.OrderBy(k => k.Hex, StringComparer.Ordinal), ChunkIndex.StoreWideOrphans(store, _root));
     }
 
@@ -314,7 +321,7 @@ public sealed class ServerLedgerTests : IDisposable
         Put(store, server);
         ServerLedger ledger = ServerLedger.Load(_root);
         ledger.Record(server, TenantA, null, 1, T0);
-        ledger.Save();
+        SaveLocked(ledger);
         using (new FileStream(LedgerFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
             if (OperatingSystem.IsWindows()) // POSIX has no mandatory sharing modes
@@ -350,7 +357,7 @@ public sealed class ServerLedgerTests : IDisposable
         Put(store, k2);
         ServerLedger ledger = ServerLedger.Load(_root);
         ledger.Record(k1, TenantA, null, 1, T0);
-        ledger.Save();
+        SaveLocked(ledger);
         byte[] good = File.ReadAllBytes(LedgerFile);
 
         // A crashed writer's truncated temp file is never read and never replaces the ledger.
@@ -370,14 +377,14 @@ public sealed class ServerLedgerTests : IDisposable
             Assert.Equal(2, JsonNode.Parse(File.ReadAllText(temp))!["rows"]!.AsArray().Count); // complete and flushed
             throw new IOException("simulated crash before rename");
         };
-        Assert.Throws<IOException>(() => ledger.Save());
+        Assert.Throws<IOException>(() => SaveLocked(ledger));
         Assert.Equal(good, File.ReadAllBytes(LedgerFile));
         ledger.BeforeRename = null;
         string[] temps = Directory.GetFiles(_root, Path.GetFileName(LedgerFile) + ".*.tmp");
         Assert.Equal([fresh], temps); // the failed save's temp is gone; the fresh one may belong to a live writer
 
         // The next save succeeds and sweeps the stale temp file.
-        ledger.Save();
+        SaveLocked(ledger);
         Assert.False(File.Exists(stale));
         Assert.Equal(new[] { k1.Hex, k2.Hex }.Order(StringComparer.Ordinal), ServerLedger.Load(_root).Rows.Select(r => r.KeyHex).Order(StringComparer.Ordinal));
         // Temp files and the ledger are not index files and not store entries.
@@ -395,7 +402,7 @@ public sealed class ServerLedgerTests : IDisposable
         foreach (ChunkKey k in extra) Put(store, k, seed: 7);
         ServerLedger writer = ServerLedger.Load(_root);
         writer.Record(pinned, TenantA, null, 1, T0);
-        writer.Save();
+        SaveLocked(writer);
 
         using var stop = new CancellationTokenSource();
         Task saving = Task.Run(() =>
@@ -406,7 +413,7 @@ public sealed class ServerLedgerTests : IDisposable
                 // Alternate between a small and a large ledger; the pinned key is in both.
                 if (i++ % 2 == 0) foreach (ChunkKey k in extra) writer.Record(k, TenantB, "src/x.cs", 1, T0);
                 else foreach (ChunkKey k in extra) writer.Remove(k);
-                writer.Save();
+                SaveLocked(writer);
             }
         });
         try
@@ -446,7 +453,7 @@ public sealed class ServerLedgerTests : IDisposable
         Put(store, server);
         ServerLedger ledger = ServerLedger.Load(_root);
         ledger.Record(server, TenantA, null, 1, T0);
-        ledger.Save();
+        SaveLocked(ledger);
         string ledgerFile = LedgerFile;
         try
         {
@@ -477,7 +484,7 @@ public sealed class ServerLedgerTests : IDisposable
         foreach (ChunkKey k in new[] { unknown, gone, present, dirGone }) Put(store, k);
         ServerLedger ledger = ServerLedger.Load(_root);
         foreach (ChunkKey k in new[] { unknown, gone, present, dirGone }) ledger.Record(k, TenantA, null, 1, T0);
-        ledger.Save();
+        SaveLocked(ledger);
         string Entry(ChunkKey k) => store.PathOf(k);
         try
         {
@@ -521,7 +528,7 @@ public sealed class ServerLedgerTests : IDisposable
         };
         try
         {
-            var ex = Assert.Throws<IOException>(() => ledger.Save());
+            var ex = Assert.Throws<IOException>(() => SaveLocked(ledger));
             Assert.Equal("original failure", ex.Message);
         }
         finally

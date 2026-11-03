@@ -61,7 +61,7 @@ internal static class EvictCommand
         if (!Directory.Exists(storeRoot)) throw new DirectoryNotFoundException($"Store not found: {storeRoot}");
 
         using ModelHandle? model = allForModel ? Common.OpenModel(ctx, args) : null;
-        using IDisposable? held = apply ? Common.Lock(ctx, storeRoot, lockTimeout) : null;
+        using StoreLockHandle? held = apply ? Common.Lock(ctx, storeRoot, lockTimeout) : null;
         StoreLayout layout = StoreLayout.Open(storeRoot, create: false);
         FileChunkStore store = layout.Existing;
         List<ChunkKey> all = store.Keys().ToList();
@@ -118,7 +118,7 @@ internal static class EvictCommand
                     if (File.Exists(p)) File.Delete(p);
                 }
                 foreach (string f in dropIndexes) layout.Registry.Remove(f);
-                layout.Save();
+                layout.Save(held!);
             }
             foreach (ChunkKey k in victims) store.Evict(k);
             tempRemoved = store.SweepTempFiles(TimeSpan.FromHours(1));

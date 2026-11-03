@@ -124,7 +124,7 @@ internal static class Common
     }
 
     /// <summary>Takes the store lock (short scopes only: a registry save, an eviction pass); a timeout is <c>store_busy</c>.</summary>
-    public static IDisposable Lock(CliContext ctx, string storeRoot, TimeSpan timeout)
+    public static StoreLockHandle Lock(CliContext ctx, string storeRoot, TimeSpan timeout)
     {
         ctx.Info($"waiting up to {timeout.TotalSeconds:0.#} s for the store lock ...");
         return ChunkIndex.AcquireStoreLock(storeRoot, timeout);

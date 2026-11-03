@@ -32,6 +32,9 @@ public sealed record RegistryEntry(string File, string Chunker, string? ModelTag
     /// </summary>
     public IReadOnlyDictionary<string, string?>? Tool { get; init; }
 
+    /// <summary>The file name's producer component (<see cref="ChunkIndex.ProducerTag"/>), or null for an older name.</summary>
+    public string? ProducerTag { get; init; }
+
     /// <summary>Whether the file name is of the current form (<see cref="ChunkIndex.TryParseIndexFileName"/>), not a legacy name.</summary>
     public bool IsCurrentName => ChunkIndex.TryParseIndexFileName(File, out _);
 
@@ -49,18 +52,20 @@ public sealed record RegistryEntry(string File, string Chunker, string? ModelTag
 /// <see cref="ChunkIndex.StoreWideOrphans"/>) reads every <c>index-*.json</c> in the store root whether or not the registry
 /// lists it; the registry only answers "which index is for this chunker, model and namespace, and what else do we know about
 /// it". <see cref="Load"/> therefore never fails on content: a missing, unreadable or newer-format registry is rebuilt from the
-/// index file names on disk (chunker, model tag and namespace; the other fields unknown), rows whose file is gone are dropped,
+/// index file names on disk (chunker, model tag, producer tag and namespace) and the producer each index file records (the
+/// other fields unknown), rows whose file is gone are dropped,
 /// and index files the registry does not list are added. The name is not <c>index-*</c>, so it is never read as an index.
 /// </para>
 /// <para>
 /// <b>Writes</b> (<see cref="Save"/>) happen only under the store lock (<see cref="ChunkIndex.AcquireStoreLock"/>, one short
 /// scope; enforced for the current flow) as load, change, save (<see cref="Update"/>), so concurrent writers never lose each
 /// other's rows. The file is replaced atomically (temp file, flush, one rename). An unreadable registry is copied to
-/// <c>chunkcache.json.bad</c> before it is replaced; a registry of a newer format version is never overwritten
-/// (<see cref="Save"/> throws).
+/// <c>chunkcache.json.bad-&lt;utc time&gt;</c> before it is replaced (earlier copies kept); a registry of a newer format
+/// version, or one that could not be read even after a short retry, is never overwritten by that instance
+/// (<see cref="Save"/> throws; the next <see cref="Load"/> reads it again).
 /// </para>
 /// <para>
-/// <b>Format</b> (snake_case JSON): version 2, <c>{"format_version": 2, "indexes": [{"file", "chunker", "model12", "model_id",
+/// <b>Format</b> (snake_case JSON): version 2, <c>{"format_version": 2, "indexes": [{"file", "chunker", "model12", "producer8", "model_id",
 /// "tokenizer_id", "backend", "namespace", "producer", "updated", "tool": {...}}]}</c>; unknown row properties are kept.
 /// Version 1 (written by <c>chunkcache</c> before Phase I Task 4b: <c>index_file</c>, <c>producer</c>, <c>model_id</c>,
 /// <c>updated_utc</c> and the CLI's fields) is read and rewritten as version 2, the CLI's fields moving into <c>tool</c>.
@@ -74,8 +79,11 @@ public sealed class StoreRegistry
     /// <summary>The format version this build writes.</summary>
     public const int FormatVersion = 2;
 
-    /// <summary>Where an unreadable registry is copied before it is replaced.</summary>
-    public const string BadCopySuffix = ".bad";
+    /// <summary>
+    /// Where an unreadable registry is copied before it is replaced: <c>chunkcache.json.bad-&lt;yyyyMMddTHHmmssfffZ&gt;</c>, one
+    /// file per replacement (earlier copies are kept).
+    /// </summary>
+    public const string BadCopyPrefix = ".bad-";
 
     private static readonly StringComparer FileComparer = ChunkIndex.PathComparer;
     private static readonly string[] V1ToolFields = ["model_fingerprint", "model_path", "source_kind", "source_path", "configuration", "root"];
@@ -132,7 +140,7 @@ public sealed class StoreRegistry
         {
             try
             {
-                byte[] bytes = File.ReadAllBytes(path);
+                byte[] bytes = ReadWithRetry(path);
                 try
                 {
                     doc = JsonSerializer.Deserialize(bytes, StoreRegistryJsonContext.Default.RegistryDocument);
@@ -155,7 +163,7 @@ public sealed class StoreRegistry
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 notes.Add($"the registry cannot be read ({ex.Message}); rebuilt from the index files");
-                registry._newerVersion = -1; // unknown content: never overwrite it blindly
+                registry._newerVersion = -1; // unknown content: never overwritten by this instance; the next Load reads again
             }
         }
         else
@@ -193,7 +201,12 @@ public sealed class StoreRegistry
             {
                 string name = Path.GetFileName(file);
                 if (registry._rows.ContainsKey(name) || !ChunkIndex.TryParseIndexFileName(name, out IndexFileName parts)) continue;
-                registry._rows.Add(name, new RegistryEntry(name, parts.Chunker, parts.ModelTag, parts.Namespace));
+                string? producer = ChunkIndex.ProducerOf(file);
+                registry._rows.Add(name, new RegistryEntry(name, parts.Chunker, parts.ModelTag, parts.Namespace)
+                {
+                    ProducerTag = parts.ProducerTag,
+                    Producer = producer is not null && producer.StartsWith(parts.ProducerTag, StringComparison.Ordinal) ? producer : null,
+                });
                 added++;
             }
         }
@@ -205,6 +218,27 @@ public sealed class StoreRegistry
         return registry;
     }
 
+    /// <summary>How long <see cref="Load"/> retries a read refused by a sharing violation or access denied (an AV scanner, an
+    /// indexer, a writer's rename in progress) before treating the registry as unreadable.</summary>
+    internal static TimeSpan ReadRetryBudget { get; set; } = TimeSpan.FromSeconds(2);
+
+    private static byte[] ReadWithRetry(string path)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                return File.ReadAllBytes(path);
+            }
+            catch (Exception ex) when ((ex is IOException and not FileNotFoundException and not DirectoryNotFoundException) || ex is UnauthorizedAccessException)
+            {
+                if (sw.Elapsed >= ReadRetryBudget) throw;
+                Thread.Sleep(20);
+            }
+        }
+    }
+
     private static RegistryEntry? FromRow(RowDocument r, int version)
     {
         string? file = version == 1 ? r.IndexFile : r.File;
@@ -214,13 +248,17 @@ public sealed class StoreRegistry
         string? modelId = string.IsNullOrEmpty(r.ModelId) ? null : r.ModelId;
         string? tag = r.Model12 ?? (modelId is null ? null : ChunkIndex.ModelTag(modelId));
         string chunker = r.Chunker;
+        string? producer = ChunkKey.IsWellFormed(r.Producer) ? r.Producer : null;
+        string? p8 = null;
         if (ChunkIndex.TryParseIndexFileName(file, out IndexFileName parts))
         {
             // The file name is authoritative for the parts it encodes.
             chunker = parts.Chunker;
             tag = parts.ModelTag;
+            p8 = parts.ProducerTag;
             ns = parts.Namespace;
             if (modelId is not null && ChunkIndex.ModelTag(modelId) != parts.ModelTag) modelId = null;
+            if (producer is not null && !producer.StartsWith(p8, StringComparison.Ordinal)) producer = null;
         }
         Dictionary<string, string?>? tool = r.Tool is null ? null : new Dictionary<string, string?>(r.Tool, StringComparer.Ordinal);
         Dictionary<string, JsonElement>? extra = r.Extra is null ? null : new Dictionary<string, JsonElement>(r.Extra, StringComparer.Ordinal);
@@ -240,7 +278,7 @@ public sealed class StoreRegistry
         }
         return new RegistryEntry(file!, chunker, tag, ns)
         {
-            ModelId = modelId, TokenizerId = r.TokenizerId, Backend = r.Backend, Producer = r.Producer, Updated = updated, Tool = tool, Extra = extra,
+            ModelId = modelId, TokenizerId = r.TokenizerId, Backend = r.Backend, Producer = producer, ProducerTag = p8, Updated = updated, Tool = tool, Extra = extra,
         };
     }
 
@@ -258,16 +296,18 @@ public sealed class StoreRegistry
     }
 
     /// <summary>
-    /// The index file for this chunker, model and namespace (<see cref="ChunkIndex.DefaultPath(string, string, string, string)"/>)
-    /// when the registry lists it or the file exists, else null.
+    /// The index file for this chunker, model, producer and namespace
+    /// (<see cref="ChunkIndex.DefaultPath(string, string, string, string, string)"/>) when the registry lists it or the file
+    /// exists, else null.
     /// </summary>
     /// <param name="chunker">Chunker name.</param>
     /// <param name="modelId">Content model id.</param>
+    /// <param name="producer">Producer identity (64 hex; a server-backed client takes it from the server).</param>
     /// <param name="ns">Namespace.</param>
     /// <returns>The path, or null.</returns>
-    public string? Find(string chunker, string modelId, string ns)
+    public string? Find(string chunker, string modelId, string producer, string ns)
     {
-        string path = ChunkIndex.DefaultPath(_root, chunker, modelId, ns);
+        string path = ChunkIndex.DefaultPath(_root, chunker, modelId, producer, ns);
         return _rows.ContainsKey(Path.GetFileName(path)) || File.Exists(path) ? path : null;
     }
 
@@ -277,17 +317,21 @@ public sealed class StoreRegistry
     public RegistryEntry? Get(string file) => _rows.GetValueOrDefault(file);
 
     /// <summary>
-    /// A new row for this chunker, model and namespace (file name per <see cref="ChunkIndex.DefaultPath(string, string, string, string)"/>);
-    /// add the other fields with <c>with</c>.
+    /// A new row for this chunker, model, producer and namespace (file name per
+    /// <see cref="ChunkIndex.DefaultPath(string, string, string, string, string)"/>); add the other fields with <c>with</c>.
     /// </summary>
     /// <param name="chunker">Chunker name.</param>
     /// <param name="modelId">Content model id.</param>
+    /// <param name="producer">Producer identity (64 hex).</param>
     /// <param name="ns">Namespace.</param>
     /// <returns>The row.</returns>
-    public static RegistryEntry EntryFor(string chunker, string modelId, string ns)
+    public static RegistryEntry EntryFor(string chunker, string modelId, string producer, string ns)
     {
-        string file = Path.GetFileName(ChunkIndex.DefaultPath(Path.GetTempPath(), chunker, modelId, ns));
-        return new RegistryEntry(file, chunker, ChunkIndex.ModelTag(modelId), ns) { ModelId = modelId };
+        string file = Path.GetFileName(ChunkIndex.DefaultPath(Path.GetTempPath(), chunker, modelId, producer, ns));
+        return new RegistryEntry(file, chunker, ChunkIndex.ModelTag(modelId), ns)
+        {
+            ModelId = modelId, Producer = producer, ProducerTag = ChunkIndex.ProducerTag(producer),
+        };
     }
 
     /// <summary>Adds or replaces the row of <paramref name="entry"/>'s file.</summary>
@@ -300,8 +344,10 @@ public sealed class StoreRegistry
         ChunkNamespace.Validate(entry.Namespace, nameof(entry));
         if (ChunkIndex.TryParseIndexFileName(entry.File, out IndexFileName parts)
             && (parts.Chunker != entry.Chunker || parts.ModelTag != entry.ModelTag || parts.Namespace != entry.Namespace
-                || (entry.ModelId is not null && ChunkIndex.ModelTag(entry.ModelId) != parts.ModelTag)))
-            throw new ArgumentException($"The row for '{entry.File}' disagrees with its file name (chunker, model or namespace).", nameof(entry));
+                || parts.ProducerTag != entry.ProducerTag
+                || (entry.ModelId is not null && ChunkIndex.ModelTag(entry.ModelId) != parts.ModelTag)
+                || (entry.Producer is not null && !entry.Producer.StartsWith(parts.ProducerTag, StringComparison.Ordinal))))
+            throw new ArgumentException($"The row for '{entry.File}' disagrees with its file name (chunker, model, producer or namespace).", nameof(entry));
         _rows[entry.File] = entry;
     }
 
@@ -311,28 +357,32 @@ public sealed class StoreRegistry
     public bool Remove(string file) => _rows.Remove(file);
 
     /// <summary>Moves the row of a renamed (migrated) index file to its new name, keeping its other fields.</summary>
-    internal void Rename(string from, string to, string chunker, string modelId, string ns, string producer)
+    internal void Rename(string from, string to, string chunker, string modelId, string producer, string ns)
     {
         RegistryEntry? old = Get(from);
         _rows.Remove(from);
-        RegistryEntry fresh = EntryFor(chunker, modelId, ns);
-        if (fresh.File != to) throw new InvalidOperationException($"'{to}' is not the index file of this chunker, model and namespace.");
+        RegistryEntry fresh = EntryFor(chunker, modelId, producer, ns);
+        if (fresh.File != to) throw new InvalidOperationException($"'{to}' is not the index file of this chunker, model, producer and namespace.");
         _rows[to] = old is null
-            ? fresh with { Producer = producer }
-            : old with { File = to, Chunker = chunker, ModelTag = fresh.ModelTag, Namespace = ns, ModelId = modelId, Producer = producer };
+            ? fresh
+            : old with
+            {
+                File = to, Chunker = chunker, ModelTag = fresh.ModelTag, Namespace = ns, ModelId = modelId, Producer = producer, ProducerTag = fresh.ProducerTag,
+            };
     }
 
     /// <summary>
     /// Writes the registry atomically (temp file, flush, one rename), after copying an unreadable registry to
-    /// <c>chunkcache.json.bad</c>. Call it holding the store lock in this flow (<see cref="Update"/> does).
+    /// <c>chunkcache.json.bad-&lt;utc time&gt;</c>. Call it holding the store lock and pass it as proof (<see cref="Update"/> does).
     /// </summary>
-    /// <exception cref="InvalidOperationException">This flow does not hold the store lock.</exception>
+    /// <param name="storeLock">The held store lock of this registry's store root.</param>
+    /// <exception cref="InvalidOperationException">The lock was released or is another store's.</exception>
     /// <exception cref="InvalidDataException">The registry on disk has a newer format version, or could not be read: it is
     /// never overwritten.</exception>
-    public void Save()
+    public void Save(StoreLockHandle storeLock)
     {
-        if (!ChunkIndex.StoreLockHeldByThisFlow)
-            throw new InvalidOperationException("The store registry is written only under the store lock (ChunkIndex.AcquireStoreLock or StoreRegistry.Update).");
+        ArgumentNullException.ThrowIfNull(storeLock);
+        storeLock.EnsureHeldFor(_root);
         string path = DefaultPath(_root);
         if (_newerVersion is int v)
             throw new InvalidDataException(v > 0
@@ -341,7 +391,9 @@ public sealed class StoreRegistry
         Directory.CreateDirectory(_root);
         if (_unreadableBytes is not null)
         {
-            File.WriteAllBytes(path + BadCopySuffix, _unreadableBytes);
+            string bad = path + BadCopyPrefix + DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmssfff'Z'", System.Globalization.CultureInfo.InvariantCulture);
+            for (int n = 1; File.Exists(bad); n++) bad = bad.Split('~')[0] + "~" + n;
+            File.WriteAllBytes(bad, _unreadableBytes);
             _unreadableBytes = null;
         }
         var doc = new RegistryDocument
@@ -349,7 +401,7 @@ public sealed class StoreRegistry
             FormatVersion = FormatVersion,
             Indexes = _rows.Values.Select(e => (RowDocument?)new RowDocument
             {
-                File = e.File, Chunker = e.Chunker, Model12 = e.ModelTag, ModelId = e.ModelId, TokenizerId = e.TokenizerId,
+                File = e.File, Chunker = e.Chunker, Model12 = e.ModelTag, Producer8 = e.ProducerTag, ModelId = e.ModelId, TokenizerId = e.TokenizerId,
                 Backend = e.Backend, Namespace = e.Namespace, Producer = e.Producer, Updated = e.Updated,
                 Tool = e.Tool is null ? null : new Dictionary<string, string?>(e.Tool, StringComparer.Ordinal), Extra = e.Extra,
             }).ToList(),
@@ -385,10 +437,10 @@ public sealed class StoreRegistry
     public static StoreRegistry Update(string storeRoot, TimeSpan lockTimeout, Action<StoreRegistry> change)
     {
         ArgumentNullException.ThrowIfNull(change);
-        using IDisposable held = ChunkIndex.AcquireStoreLock(storeRoot, lockTimeout);
+        using StoreLockHandle held = ChunkIndex.AcquireStoreLock(storeRoot, lockTimeout);
         StoreRegistry registry = Load(storeRoot);
         change(registry);
-        registry.Save();
+        registry.Save(held);
         return registry;
     }
 
@@ -409,6 +461,8 @@ public sealed class StoreRegistry
         public string? Chunker { get; set; }
 
         public string? Model12 { get; set; }
+
+        public string? Producer8 { get; set; }
 
         public string? ModelId { get; set; }
 

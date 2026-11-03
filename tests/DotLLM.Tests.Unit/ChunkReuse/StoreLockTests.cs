@@ -10,7 +10,7 @@ namespace DotLLM.Tests.Unit.ChunkReuse;
 /// <summary>
 /// The store lock model (Phase I Task 4, integration spec L3): the exclusive store lock (<see cref="ChunkIndex.AcquireStoreLock"/>)
 /// is held only for short scopes (one put batch, one ledger or index save, one eviction pass); index-only updates take a
-/// per-index lock (<see cref="ChunkIndex.AcquireIndexLock(string, string, string, string, TimeSpan)"/>) instead. Lock order: an index lock before the store lock, never
+/// per-index lock (<see cref="ChunkIndex.AcquireIndexLock(string, string, string, string, string, TimeSpan)"/>) instead. Lock order: an index lock before the store lock, never
 /// the reverse. "Another holder" is simulated with a raw exclusive <see cref="FileStream"/> on the lock file (exactly what
 /// another process holds) or with a child process that is killed (a crashed holder).
 /// </summary>
@@ -31,6 +31,7 @@ public sealed class StoreLockTests : IDisposable
 
     private const string Model = "gguf-sha256:test-model-a";
     private const string Ns = ChunkNamespace.Default;
+    private static readonly string Producer = Key([]).Hex;
 
     private static ChunkKey Key(ReadOnlySpan<int> ids) => ChunkKey.Create("fp-a", "tok", Rope, "cpu", KvDtype.F32, ids);
 
@@ -66,10 +67,10 @@ public sealed class StoreLockTests : IDisposable
     public void IndexOnlyUpdate_DoesNotNeedStoreLock()
     {
         FixedSizeChunker chunker = Fixed(10);
-        string indexPath = ChunkIndex.DefaultPath(_root, chunker.Name, Model, Ns);
+        string indexPath = ChunkIndex.DefaultPath(_root, chunker.Name, Model, Producer, Ns);
         using (HoldExclusively(StoreLockFile)) // e.g. a server's put batch or an eviction pass
         {
-            using IDisposable indexLock = ChunkIndex.AcquireIndexLock(_root, chunker.Name, Model, Ns, Short);
+            using IDisposable indexLock = ChunkIndex.AcquireIndexLock(_root, chunker.Name, Model, Producer, Ns, Short);
             ChunkIndex index = ChunkIndex.Load(indexPath, Key);
             index.Update([new SourceFile("A.txt", "0123456789abcdefghij\n")], chunker);
             index.Save(indexPath);
@@ -77,22 +78,22 @@ public sealed class StoreLockTests : IDisposable
             Assert.Throws<ChunkStoreLockTimeoutException>(() => ChunkIndex.AcquireStoreLock(_root, Short).Dispose());
         }
         Assert.Equal(["A.txt"], ChunkIndex.Load(indexPath, Key).Paths);
-        Assert.NotEqual(Path.GetFullPath(StoreLockFile), Path.GetFullPath(ChunkIndex.IndexLockPath(_root, chunker.Name, Model, Ns)));
+        Assert.NotEqual(Path.GetFullPath(StoreLockFile), Path.GetFullPath(ChunkIndex.IndexLockPath(_root, chunker.Name, Model, Producer, Ns)));
     }
 
     [Fact]
     public void SameChunkerIndexUpdates_Serialise()
     {
         FixedSizeChunker chunker = Fixed(10);
-        string lockPath = ChunkIndex.IndexLockPath(_root, chunker.Name, Model, Ns);
-        Assert.Equal(Path.Combine(Path.GetFullPath(_root), $"index-fixed-10.{ChunkIndex.ModelTag(Model)}.default.lock"), lockPath);
+        string lockPath = ChunkIndex.IndexLockPath(_root, chunker.Name, Model, Producer, Ns);
+        Assert.Equal(Path.Combine(Path.GetFullPath(_root), $"index-fixed-10.{ChunkIndex.ModelTag(Model)}.{Producer[..8]}.default.lock"), lockPath);
 
         // Deterministic: a second acquirer of the same index lock times out, with the busy exception naming the lock file.
-        using (IDisposable first = ChunkIndex.AcquireIndexLock(_root, chunker.Name, Model, Ns, Short))
+        using (IDisposable first = ChunkIndex.AcquireIndexLock(_root, chunker.Name, Model, Producer, Ns, Short))
         {
             var sw = Stopwatch.StartNew();
             ChunkStoreLockTimeoutException ex = Assert.Throws<ChunkStoreLockTimeoutException>(
-                () => ChunkIndex.AcquireIndexLock(_root, chunker.Name, Model, Ns, TimeSpan.FromMilliseconds(300)).Dispose());
+                () => ChunkIndex.AcquireIndexLock(_root, chunker.Name, Model, Producer, Ns, TimeSpan.FromMilliseconds(300)).Dispose());
             Assert.True(sw.Elapsed >= TimeSpan.FromMilliseconds(250), $"gave up after {sw.Elapsed.TotalMilliseconds:F0} ms, before its timeout");
             Assert.IsAssignableFrom<ChunkStoreBusyException>(ex);
             Assert.IsAssignableFrom<IOException>(ex);
@@ -100,14 +101,14 @@ public sealed class StoreLockTests : IDisposable
             Assert.Equal(TimeSpan.FromMilliseconds(300), ex.Timeout);
             Assert.Contains(lockPath, ex.Message, StringComparison.Ordinal);
         }
-        using (ChunkIndex.AcquireIndexLock(_root, chunker.Name, Model, Ns, TimeSpan.Zero)) { } // released: free at once
+        using (ChunkIndex.AcquireIndexLock(_root, chunker.Name, Model, Producer, Ns, TimeSpan.Zero)) { } // released: free at once
 
         // Behavioural: N writers doing load-update-save of the same index under its lock lose no update.
-        string indexPath = ChunkIndex.DefaultPath(_root, chunker.Name, Model, Ns);
+        string indexPath = ChunkIndex.DefaultPath(_root, chunker.Name, Model, Producer, Ns);
         const int Writers = 6;
         Parallel.For(0, Writers, new ParallelOptions { MaxDegreeOfParallelism = Writers }, w =>
         {
-            using IDisposable held = ChunkIndex.AcquireIndexLock(_root, chunker.Name, Model, Ns, TimeSpan.FromSeconds(30));
+            using IDisposable held = ChunkIndex.AcquireIndexLock(_root, chunker.Name, Model, Producer, Ns, TimeSpan.FromSeconds(30));
             ChunkIndex index = ChunkIndex.Load(indexPath, Key);
             Thread.Sleep(30); // widen the read-modify-write window
             index.Update([new SourceFile($"F{w}.txt", $"file {w} text\n")], chunker, removeMissingFiles: false);
@@ -119,8 +120,8 @@ public sealed class StoreLockTests : IDisposable
     [Fact]
     public void DifferentChunkers_DoNotBlock()
     {
-        using IDisposable a = ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Ns, Short);
-        using IDisposable b = ChunkIndex.AcquireIndexLock(_root, "symbol-512", Model, Ns, TimeSpan.Zero);
+        using IDisposable a = ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Producer, Ns, Short);
+        using IDisposable b = ChunkIndex.AcquireIndexLock(_root, "symbol-512", Model, Producer, Ns, TimeSpan.Zero);
         // Neither is the store lock.
         using IDisposable store = ChunkIndex.AcquireStoreLock(_root, TimeSpan.Zero);
     }
@@ -134,7 +135,7 @@ public sealed class StoreLockTests : IDisposable
         files.Put(orphan, Entry(7));
         var index = new ChunkIndex(Key);
         index.Update([new SourceFile("A.txt", "\u0001\u0002")], new IdsChunker([1, 2]));
-        index.Save(ChunkIndex.DefaultPath(_root, "ids", Model, Ns));
+        index.Save(ChunkIndex.DefaultPath(_root, "ids", Model, Producer, Ns));
 
         var locked = new LockingChunkStore(files, _root, Short);
         Exception? putFailure = null, indexLockFailure = null;
@@ -144,7 +145,7 @@ public sealed class StoreLockTests : IDisposable
             // Inside the pass: another writer's put batch waits for the store lock and times out.
             putFailure = OnOtherFlow(() => locked.Put(late, Entry(9)));
             // An index lock is still free (index-only updates are not blocked by an eviction pass).
-            indexLockFailure = OnOtherFlow(() => ChunkIndex.AcquireIndexLock(_root, "ids", Model, Ns, TimeSpan.Zero).Dispose());
+            indexLockFailure = OnOtherFlow(() => ChunkIndex.AcquireIndexLock(_root, "ids", Model, Producer, Ns, TimeSpan.Zero).Dispose());
         };
         IReadOnlyList<ChunkKey> evicted;
         try
@@ -186,10 +187,10 @@ public sealed class StoreLockTests : IDisposable
 
         Assert.Same(boom, Record.Exception((Action)(() =>
         {
-            using IDisposable held = ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Ns, Short);
+            using IDisposable held = ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Producer, Ns, Short);
             throw boom;
         })));
-        using (ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Ns, TimeSpan.Zero)) { }
+        using (ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Producer, Ns, TimeSpan.Zero)) { }
 
         // A put that throws inside the locking decorator releases the lock too.
         var failing = new LockingChunkStore(new ThrowingStore(boom), _root, Short);
@@ -200,7 +201,7 @@ public sealed class StoreLockTests : IDisposable
         IDisposable twice = ChunkIndex.AcquireStoreLock(_root, Short);
         twice.Dispose();
         twice.Dispose();
-        using (ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Ns, Short)) { }
+        using (ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Producer, Ns, Short)) { }
     }
 
     // ------------------------------------------------------------------------------------------------ order, mode, crashes
@@ -213,18 +214,119 @@ public sealed class StoreLockTests : IDisposable
         using (ChunkIndex.AcquireStoreLock(_root, Short))
         {
             var sw = Stopwatch.StartNew();
-            Assert.Throws<InvalidOperationException>(() => ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Ns, TimeSpan.FromSeconds(10)).Dispose());
+            Assert.Throws<InvalidOperationException>(() => ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Producer, Ns, TimeSpan.FromSeconds(10)).Dispose());
             Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5));
         }
         // The documented order works, and the index lock is not affected by releasing the store lock first.
-        using (IDisposable index = ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Ns, Short))
+        using (IDisposable index = ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Producer, Ns, Short))
         {
             using (ChunkIndex.AcquireStoreLock(_root, Short)) { }
             using (ChunkIndex.AcquireStoreLock(_root, Short)) { }
         }
         // Another flow (thread) holding the store lock does not restrict this flow.
         using IDisposable elsewhere = await Task.Run(() => ChunkIndex.AcquireStoreLock(_root, Short));
-        using (ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Ns, Short)) { }
+        using (ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Producer, Ns, Short)) { }
+    }
+
+    // ------------------------------------------------------------------------------------------------ review S2: proof by handle
+
+    [Fact]
+    public void StoreLockHandle_IsProofForItsLiveRootOnly_LedgerAndRegistry()
+    {
+        string other = Path.Combine(_root, "other");
+        var files = new FileChunkStore(_root);
+        ChunkKey k = Key([1, 2]);
+        files.Put(k, Entry(1));
+        ServerLedger ledger = ServerLedger.Load(_root);
+        ledger.Record(k, Ns, null, 10, DateTimeOffset.UnixEpoch);
+        StoreRegistry registry = StoreRegistry.Load(_root);
+
+        using (StoreLockHandle otherLock = ChunkIndex.AcquireStoreLock(other, Short))
+        {
+            Assert.Throws<InvalidOperationException>(() => ledger.Save(otherLock));
+            Assert.Throws<InvalidOperationException>(() => registry.Save(otherLock));
+        }
+        StoreLockHandle mine = ChunkIndex.AcquireStoreLock(_root + Path.DirectorySeparatorChar, Short); // same root, other spelling
+        ledger.Save(mine);
+        registry.Save(mine);
+        mine.Dispose();
+        Assert.False(mine.IsHeld);
+        Assert.Throws<InvalidOperationException>(() => ledger.Save(mine));
+        Assert.Throws<InvalidOperationException>(() => registry.Save(mine));
+        Assert.Single(ServerLedger.Load(_root).Rows);
+    }
+
+    [Fact]
+    public void LockOrder_IsPerStoreRoot()
+    {
+        string other = Path.Combine(_root, "other");
+        using (ChunkIndex.AcquireStoreLock(_root, Short))
+        {
+            // Another store's index lock is not an order violation.
+            using (ChunkIndex.AcquireIndexLock(other, "fixed-10", Model, Producer, Ns, Short)) { }
+            Assert.Throws<InvalidOperationException>(() => ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Producer, Ns, Short).Dispose());
+        }
+    }
+
+    [Fact]
+    public async Task HandleFromAChildFlow_IsValidProof()
+    {
+        // Review S2 case 1: a handle acquired in Task.Run (or an async helper) and used by the parent is still proof.
+        using StoreLockHandle h = await Task.Run(() => ChunkIndex.AcquireStoreLock(_root, Short));
+        StoreRegistry.Load(_root).Save(h);
+        Assert.True(File.Exists(StoreRegistry.DefaultPath(_root)));
+    }
+
+    [Fact]
+    public async Task ChildFlowStartedInsideAScope_IsNotRefusedAfterTheScopeEnds()
+    {
+        // Review S2 case 2: a child flow started inside a store-lock scope inherits it; once the handle is disposed the child
+        // may take index locks (the old per-flow count kept refusing it for its lifetime).
+        var go = new TaskCompletionSource();
+        Task<Exception?> child;
+        using (ChunkIndex.AcquireStoreLock(_root, Short))
+        {
+            child = Task.Run<Exception?>(async () =>
+            {
+                await go.Task;
+                return Record.Exception(() => ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Producer, Ns, Short).Dispose());
+            });
+        }
+        go.SetResult();
+        Assert.Null(await child);
+    }
+
+    [Fact]
+    public async Task ChildDisposesTheParentsHandle_ParentNoLongerHoldsIt()
+    {
+        // Review S2 case 3: the child disposes the parent's handle; the parent's flow must not still count it (the old count
+        // stayed 1, allowing registry saves without the lock and refusing index locks).
+        StoreLockHandle h = ChunkIndex.AcquireStoreLock(_root, Short);
+        await Task.Run(h.Dispose);
+        Assert.False(h.IsHeld);
+        using (ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Producer, Ns, Short)) { }
+        Assert.Throws<InvalidOperationException>(() => StoreRegistry.Load(_root).Save(h));
+        using (ChunkIndex.AcquireStoreLock(_root, TimeSpan.Zero)) { } // really released
+    }
+
+    [Fact]
+    public async Task LockFile_AccessDenied_IsRetriedWithinTheTimeout_ThenBusy()
+    {
+        // Review N5: an access-denied open (read-only attribute here; an ACL change or a delete-pending file on Windows) is
+        // waited out like a sharing violation, and a timeout is the busy exception, not UnauthorizedAccessException.
+        using (ChunkIndex.AcquireStoreLock(_root, Short)) { } // create the file
+        File.SetAttributes(StoreLockFile, FileAttributes.ReadOnly);
+        try
+        {
+            Assert.Throws<ChunkStoreLockTimeoutException>(() => ChunkIndex.AcquireStoreLock(_root, Short).Dispose());
+            var clear = Task.Run(async () => { await Task.Delay(200); File.SetAttributes(StoreLockFile, FileAttributes.Normal); });
+            using (ChunkIndex.AcquireStoreLock(_root, TimeSpan.FromSeconds(10))) { }
+            await clear;
+        }
+        finally
+        {
+            File.SetAttributes(StoreLockFile, FileAttributes.Normal);
+        }
     }
 
     [Fact]
@@ -234,8 +336,8 @@ public sealed class StoreLockTests : IDisposable
         {
             Assert.ThrowsAny<IOException>(() => new FileStream(StoreLockFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete).Dispose());
         }
-        string indexLock = ChunkIndex.IndexLockPath(_root, "fixed-10", Model, Ns);
-        using (ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Ns, Short))
+        string indexLock = ChunkIndex.IndexLockPath(_root, "fixed-10", Model, Producer, Ns);
+        using (ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Producer, Ns, Short))
         {
             Assert.ThrowsAny<IOException>(() => new FileStream(indexLock, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete).Dispose());
         }
@@ -247,10 +349,10 @@ public sealed class StoreLockTests : IDisposable
         // A lock file left on disk (crash, or simply every earlier holder: lock files are never deleted) is not a held lock:
         // only an open exclusive handle is.
         File.WriteAllText(StoreLockFile, "left by a crashed writer");
-        string indexLock = ChunkIndex.IndexLockPath(_root, "fixed-10", Model, Ns);
+        string indexLock = ChunkIndex.IndexLockPath(_root, "fixed-10", Model, Producer, Ns);
         File.WriteAllText(indexLock, "left by a crashed writer");
         using (ChunkIndex.AcquireStoreLock(_root, TimeSpan.Zero)) { }
-        using (ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Ns, TimeSpan.Zero)) { }
+        using (ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Producer, Ns, TimeSpan.Zero)) { }
         Assert.True(File.Exists(StoreLockFile));
         Assert.True(File.Exists(indexLock));
         // Lock files are not index files: eviction and the index enumeration ignore them.
@@ -261,7 +363,7 @@ public sealed class StoreLockTests : IDisposable
     public void CrashedHolder_ItsLockIsFreedByTheOs()
     {
         Skip.IfNot(OperatingSystem.IsWindows(), "Child-process lock holder uses Windows PowerShell; Linux/macOS flock semantics are not verified here.");
-        foreach (string lockPath in new[] { StoreLockFile, ChunkIndex.IndexLockPath(_root, "fixed-10", Model, Ns) })
+        foreach (string lockPath in new[] { StoreLockFile, ChunkIndex.IndexLockPath(_root, "fixed-10", Model, Producer, Ns) })
         {
             string script = $"$f = [System.IO.File]::Open('{lockPath.Replace("'", "''", StringComparison.Ordinal)}', 'OpenOrCreate', 'ReadWrite', 'None'); "
                 + "[Console]::Out.WriteLine('held'); [Console]::Out.Flush(); Start-Sleep -Seconds 120";
@@ -290,14 +392,14 @@ public sealed class StoreLockTests : IDisposable
 
         IDisposable Acquire(string lockPath, TimeSpan timeout) => lockPath == StoreLockFile
             ? ChunkIndex.AcquireStoreLock(_root, timeout)
-            : ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Ns, timeout);
+            : ChunkIndex.AcquireIndexLock(_root, "fixed-10", Model, Producer, Ns, timeout);
     }
 
     [Fact]
     public void IndexLock_RefusesChunkerNamesThatAreNotAFileNamePart()
     {
         foreach (string bad in new[] { "", "a/b", "a\\b", "x:y" })
-            Assert.ThrowsAny<ArgumentException>(() => ChunkIndex.AcquireIndexLock(_root, bad, Model, Ns, Short).Dispose());
+            Assert.ThrowsAny<ArgumentException>(() => ChunkIndex.AcquireIndexLock(_root, bad, Model, Producer, Ns, Short).Dispose());
         foreach (string notIndex in new[] { "ledger-server.json", "chunkcache.json", "index-.json", "index-a.lock", ".chunkstore.lock" })
             Assert.Throws<ArgumentException>(() => ChunkIndex.AcquireIndexLockFor(Path.Combine(_root, notIndex), Short).Dispose());
         using (ChunkIndex.AcquireIndexLockFor(Path.Combine(_root, "index-symbol-64.0123456789ab.json"), Short))
