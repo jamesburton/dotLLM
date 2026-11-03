@@ -14,7 +14,7 @@ namespace DotLLM.Tests.Unit.ChunkReuse;
 /// GPU half of <see cref="F16ChunkBackendTests"/>: the F16 mode of <see cref="VulkanChunkBackend"/> on a device. Written as the device
 /// twin of the CPU stand-in, so the same semantics hold on the real <see cref="VulkanKvCache"/>. The tolerances below are this task's
 /// own choices (binary16 has 11 significant bits: one rounding is at most 4.9e-4 relative, the encode-then-shift path rounds twice and
-/// a plain prefill once), to be confirmed on the first device run; none of these tests has been run yet.
+/// a plain prefill once), confirmed on the first device run (2026-11-03, see the calibration comments).
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection("VulkanKernels")]
@@ -112,7 +112,10 @@ public sealed class F16ChunkBackendTestsGpu : IDisposable
         string msg = Assert.Throws<NotSupportedException>(() => rig.Backend.RequireCache(f32)).Message;
         Assert.Contains("mismatch", msg, StringComparison.OrdinalIgnoreCase);
 
-        using var f32Rig = new Rig(_scratch, spvDir, VulkanKvStorage.F32);
+        // Own scratch subdirectory: the first rig still maps qwen3-r0.gguf in _scratch (Windows refuses to rewrite a mapped file).
+        string f32Scratch = Path.Combine(_scratch, "f32");
+        Directory.CreateDirectory(f32Scratch);
+        using var f32Rig = new Rig(f32Scratch, spvDir, VulkanKvStorage.F32);
         Assert.Equal(ChunkBackendTags.Vulkan, f32Rig.Backend.Tag);
         using IKvCache f16Cache = new VulkanKvCache(f32Rig.Device, KvGeometry.FromConfig(f32Rig.Tiny.Config, compactSlidingWindows: false), 16, VulkanKvStorage.F16);
         Assert.Contains("mismatch", Assert.Throws<NotSupportedException>(() => f32Rig.Backend.RequireCache(f16Cache)).Message, StringComparison.OrdinalIgnoreCase);
@@ -184,6 +187,7 @@ public sealed class F16ChunkBackendTestsGpu : IDisposable
         (float[] pk, float[] pv) = rig.Read(plain, 0, 0, ab.Length);
         float ek = MaxExcess(tk, pk), ev = MaxExcess(tv, pv);
         _output.WriteLine($"layer 0, two chunks vs F16 plain prefill: K {ek:F2}, V {ev:F2} (<= 1 inside tolerance)");
+        // Calibrated 2026-11-03 (gfx1151, driver 26.10.1): measured K 0.28, V 0.00 of the tolerance; kept (2.5e-3 rel is ~2.5x two binary16 roundings, 2 x 4.9e-4).
         Assert.True(ek <= 1f && ev <= 1f, $"K {ek} V {ev}");
 
         // Next-token logits over the assembled cache are finite.
@@ -247,7 +251,8 @@ public sealed class F16ChunkBackendTestsGpu : IDisposable
         float worstLogit = 0;
         for (int i = 0; i < fullLast.Length; i++) worstLogit = MathF.Max(worstLogit, MathF.Abs(fullLast[i] - r.LastPositionLogits![i]));
         _output.WriteLine($"last-row logits vs F16 plain prefill: max abs diff {worstLogit:E3}");
-        Assert.True(worstLogit <= 5e-2f, $"logits differ by {worstLogit}");
+        // Calibrated 2026-11-03 (gfx1151, driver 26.10.1, tiny synthetic qwen3): measured 0 (bit-identical); 1e-3 leaves headroom for other devices.
+        Assert.True(worstLogit <= 1e-3f, $"logits differ by {worstLogit}");
     }
 
     private static unsafe bool IsFinite(ITensor t)
