@@ -13,8 +13,9 @@ request and response is what it was before the convention, for any body.
 | `--chunk-cache` | off | honour `chunk_cache` annotations on `/v1/chat/completions` and `/v1/messages`: policies `exact` (default) and `shadow`, whose output is identical to the unannotated request, plus a `chunk_cache` report in the response (below). Off: the annotations are never read; the body behaves exactly as without them (pinned over HTTP by `ChunkCacheFlagHttpTests` and `FlagOff_AnnotatedBodies_AnsweredLikePlain_EverySurface`, blocking and streaming, both surfaces) |
 | `--chunk-cache-max-chunks <n>` | 4096 | most annotations read per request (≥ 1; no upper bound, so `int.MaxValue` disables the cap); the rest are counted from the array length and dropped with `chunk_too_many` without being read |
 | `--chunk-store <dir>` | none | the chunk store (e.g. built by `chunkcache build` from the same GGUF, without `--strict-model-id`) the server looks annotated chunks up in. **Read-only**: the server never writes, encodes into or creates it (the sole-writer encode path, its budget and admission rules come with a later task). Needs `--chunk-cache` (rejected without it); a relative path is resolved at startup. No store: every verified chunk is a miss, no warning. A configured root that does not exist: misses plus `chunk_store_unavailable` (strict: 503) |
+| `--chunk-cache-api-keys <file>` | none | the API keys of the chunk-cache surface (below, [Authentication and namespaces](#authentication-and-namespaces)); each key is its own store namespace. Needs `--chunk-cache`. Unset: the control plane answers local callers only, all in the default namespace. **Security-sensitive** |
 
-All three exist on `dotllm serve` and on `ServerOptions.Parse` (`ServerOptions.ChunkCache`).
+All four exist on `dotllm serve` and on `ServerOptions.Parse` (`ServerOptions.ChunkCache`).
 
 ## Request parsing (`ChunkAnnotationParser`)
 
@@ -90,8 +91,8 @@ before any entry is read; each annotated part is encoded to UTF-8 once per reque
 request's own text (4,096 whole-part spans on a 4 MiB part hash once: `CostBound_*` tests). An unannotated Anthropic
 request is detected by a pre-scan and never converted twice.
 
-**`report: per_chunk`** is accepted from any caller here; restricting it to an authenticated caller in its own
-namespace (§10) is the authentication task's job.
+**`report: per_chunk`** is accepted from any caller by the parser; the response carries per-chunk status only for an
+authenticated caller, in its own namespace (see [Authentication and namespaces](#authentication-and-namespaces)).
 
 Request options: `policy` (`exact` default; `balanced` / `fast` / `auto` parse to their own values and are degraded
 later), `strict`, `report` (`summary` default), `min_chunk_tokens` (32), `on_miss` (`prefill`), `query` (`{text}` or
@@ -99,7 +100,8 @@ later), `strict`, `report` (`summary` default), `min_chunk_tokens` (32), `on_mis
 A valid `query.message` that points at a message with no text parts (e.g. an assistant turn with only tool calls) gives
 an empty query and no warning (ruling 34 asks only for the index of a request message).
 **Namespace.** The store namespace is always server-assigned: the parser takes the caller's namespace as a
-**required** argument (the API key's namespace once authentication exists; until then callers pass the default, `""`).
+**required** argument, from `ChunkCacheAuth` (the API key's namespace, or the default `""` for a local caller or an
+unauthenticated one).
 A body `chunk_cache.namespace` equal to the caller's own is accepted silently; another name is
 ignored with `chunk_namespace_ignored` (strict: `400 invalid_request_error` with that code), and the spans stay (a non-string is `chunk_annotation_malformed`). The
 namespace's format is validated where it is assigned (the authentication step), not here.
@@ -187,8 +189,9 @@ not); the tests wire it in to check warm-slot neutrality on the trie path too.
      ignored with **`chunk_verification_skipped`** (ruling 49: a warning only, never a strict error; never reported as
      altered);
   4. store lookup (`IChunkStore.Contains`, which reads at most the first 8 KiB of an entry: its header) under
-     `ChunkKey` of the server's identity (below), `isolated` positioning and the caller's namespace (server-assigned; the
-     default namespace until authentication exists). A store failure is a miss.
+     `ChunkKey` of the server's identity (below), `isolated` positioning and the caller's namespace (server-assigned by
+     `ChunkCacheAuth`). An unauthenticated caller's chunks are never looked up (each is a miss, no warning: the store is a
+     membership oracle). A store failure is a miss.
 - **Cost before generation.** All of this runs on the request thread before the scheduler queue or model gate, under
   `exact` too (ruling 5 counts hits): up to 4 sentinel renders (locator), one extra whole-prompt encode, the glue and
   span encodes (linear in the prompt), prefix encodes up to the cap above, and at most 1,024 store header reads
@@ -208,11 +211,11 @@ not); the tests wire it in to check warm-slot neutrality on the trie path too.
     fingerprint;
   - a CPU-built store served on Vulkan, or the reverse (the backend tag is in the key and the entry header);
   - a quantisation label of `unknown` on one side only.
-  To diagnose, compare the fingerprint inputs. The capabilities endpoint (next task) must expose them: `model.id`
-  (`GgufIdentity.ModelId`, and whether it is sampled or full), `model.tokenizer_id`, the quantisation label, the backend
-  tag, the K/V dtype (F32), `model.producer` (the producer hash, the key of the empty sequence in the caller's namespace,
-  which folds in the model fingerprint, RoPE parameters, schema version, backend, dtype and namespace) and the RoPE
-  parameters (`rope_dim`, `theta`, pairing) that enter the key.
+  To diagnose, compare the fingerprint inputs, which `GET /v1/chunk-cache` exposes (below): `model.id`
+  (`GgufIdentity.ModelId`) with `model.id_kind` (`sampled`), `model.tokenizer_id`, `model.quantization`, `model.backend`,
+  `model.kv_dtype`, `model.producer` (the producer hash, the key of the empty sequence in the caller's namespace, which
+  folds in the model fingerprint, RoPE parameters, schema version, backend, dtype and namespace) and `model.rope`
+  (`dim`, `theta`, `type`).
 - **Strict mode.** Parser defects are returned before rendering. After it, the error is the first of the request-level
   defects (`chunk_model_unsupported`, `chunk_policy_unavailable`, `chunk_store_unavailable`), else the span-level defect
   of the span first in document order (ruling 4; locator and token-check defects alike). Warning-only codes
@@ -224,8 +227,10 @@ not); the tests wire it in to check warm-slot neutrality on the trie path too.
 
 ### The response `chunk_cache` object (spec §5.9; contract rulings 5–10, 46–50)
 
-Written on annotated requests only (flag on), unless the request asked for `report: "none"` (`per_chunk` gives the
-summary for now: per-chunk reports need authentication, ruling 45). Where: the blocking response (both surfaces), the
+Written on annotated requests only (flag on), unless the request asked for `report: "none"`. With `report:
+"per_chunk"` from an authenticated caller the object also carries `per_chunk`: one `{id, status, why}` per annotation the
+server read, in document order (`status` `prefix` / `hit` / `miss` / `ignored`; `why`, for `ignored` only, is the §5.8
+code that dropped it, or absent when none applies). Any other caller gets the summary (spec §10, ruling 45). Where: the blocking response (both surfaces), the
 OpenAI streaming **finish-reason chunk**, the one that carries `timings` (ruling 47; dotLLM emits `usage` on a separate
 trailing `include_usage` chunk, which stays SDK-shaped), and the Anthropic `message_delta` event beside `usage` (whose
 fields are unchanged: no `cache_read_input_tokens`, rulings 40 and 46). Shapes match the contract fixtures
@@ -256,6 +261,101 @@ fields are unchanged: no `cache_read_input_tokens`, rulings 40 and 46). Shapes m
 `dotllm_chunk_cache_chunks_total{status}` (`prefix`, `hit`, `miss`, `ignored`) and
 `dotllm_chunk_cache_tokens_total{kind}` (each key of `tokens`), counted for every annotated request (also with
 `report: "none"`). Labels carry no namespace, text or hash.
+
+## Control plane: capabilities and explain (spec §5.9, §7.2)
+
+Both routes are **mapped only with `--chunk-cache`**: with the flag off they do not exist (the usual bare 404 for any
+method, pinned by `FlagOff_404`). Both authenticate (below) and both are rate-limited like inference (`/v1/` paths are
+metered unless exempted; these are deliberately not exempt). Neither writes the store, generates, or counts in `/metrics`.
+
+### `GET /v1/chunk-cache`
+
+The contract's `capabilities.json` shape (`Capabilities_MatchesFixtureShape`), plus the chunk-key identity in `model`:
+
+```json
+{"versions": [1], "policies": ["exact", "shadow", "balanced", "fast", "auto"],
+ "selectors": ["chunk_starts"], "wire_chunkers": ["symbol-512"], "auto_validated": [],
+ "model": {"id": "<GgufIdentity.ModelId>", "supported": true, "reason": null, "id_kind": "sampled",
+           "tokenizer_id": "<GgufIdentity.TokenizerId>", "producer": "<64 hex: keyOf([]) in the caller's namespace>",
+           "quantization": "ftype-15", "backend": "cpu", "kv_dtype": "f32",
+           "rope": {"dim": 128, "theta": 1000000, "type": "neox"}},
+ "store": {"entries": 0, "bytes": 0, "budget_bytes": 0, "dtype": "f32"}, "max_chunks_per_request": 4096}
+```
+
+- `model.id` is the content model id, not the served model name. On an unsupported model or backend: `id` null,
+  `supported: false`, `reason: "chunk_model_unsupported"`, and no identity fields.
+- `model.producer` is per caller: the key of no tokens in the caller's namespace. A server-backed `chunkcache` finds its
+  index from `model.id` and `model.producer`: `index-<chunker>.<ModelTag(model.id)>.<producer[..8]>.<ns-or-default>.json`.
+  The namespace part is not sent (namespaces never leave the server); the CLI derives it from its own key
+  (`ChunkNamespace.ForApiKey`) or uses `default`.
+- `store` figures are the caller's own namespace's (non-admin callers never see store-wide figures). They are all 0
+  until the server keeps a ledger of what it wrote (the sole-writer task); `budget_bytes` is 0 until a budget exists.
+  With no `--chunk-store` the object is still present, with zeros.
+- `wire_chunkers` is the server's wire-eligible list (`symbol-512`; `lines-512` joins in a later task).
+
+### `POST /v1/chunk-cache/explain`
+
+A dry run of the request's annotations. Body: `{"request": <a /v1/chat/completions body>}` (contract ruling 15) and
+nothing else: any other top-level field, a non-object `request`, a body that is not JSON, or a `request` the chat endpoint
+could not bind (e.g. array `content`) is `400 invalid_request_error` (`Explain_HashListBody_Rejected`). There is no hash
+lookup: the text must be sent. The request is validated, parsed in the caller's namespace (a body `namespace` other than
+the caller's is ignored with `chunk_namespace_ignored`), rendered by the chat endpoint's own render (`TryRender`), checked
+against the context length, then located, token-checked and looked up exactly as an inference request. A strict
+request's defect is returned with the same status and error as `/v1/chat/completions` would return. The model named in
+the body is not loaded: explain uses the model being served.
+
+```json
+{"policy_would_apply": "exact", "reason": null,
+ "chunks": [{"id": "a", "status": "hit"}, {"id": "b", "status": "miss"}, {"id": "c", "status": "ignored", "why": "chunk_hash_mismatch"}],
+ "counts": {"annotated": 3, "prefix": 0, "hit": 1, "miss": 1, "ignored": 1},
+ "predicted_ms": {"reuse": 12.0, "full_prefill": 40.0}, "warnings": ["chunk_hash_mismatch"]}
+```
+
+- `chunks` (per-annotation status) is returned to an authenticated caller only, for its own namespace; `counts` always.
+  Every caller the control plane admits is authenticated, so in practice `chunks` is always present here; the builder
+  still enforces it (`Explain_PerChunkOnlyForOwnNamespace`).
+- Explain does not probe the prompt cache, so nothing is `prefix`.
+- `predicted_ms` is the shadow plan's prediction whatever the requested policy: `reuse` = assembly + recompute (the
+  request's `recompute.budget`, else 0.05) + prefill of the rest; `full_prefill` = the whole prompt at the backend's
+  default rate (`chunk-cost-model.json`). `warnings` lists the codes (counts are in the inference report only).
+- OpenAI surface only in v1 (the CLI's `select --server` sends OpenAI string-content messages, ruling 19).
+
+### Authentication and namespaces
+
+dotLLM has no authentication anywhere else (`docs/SERVER.md` § Security). This is opt-in, covers the chunk-cache surface
+only, and is **security-sensitive**: a per-chunk store answer tells the caller whether some text was cached, i.e. a
+membership probe on source code (spec §10).
+
+- **`--chunk-cache-api-keys <file>`**: UTF-8, one key per line; blank lines and `#` comments are skipped; each line is
+  trimmed (spaces, tabs); `<key>` or `<key> admin` (an admin key: store-wide figures and operations, from the store
+  tasks). A key is printable ASCII without spaces. Any other character (non-ASCII, a control character, a no-break
+  space) refuses the file at startup with the line number, never the key; so do a repeated key, an unknown role word and
+  a file with no key. A key shorter than 16 characters starts with a warning naming its line. Only SHA-256 digests are
+  kept in memory.
+- **With keys**: the request must carry a listed key in `X-API-Key` (exactly one value) or `Authorization: Bearer`.
+  Matching is constant-time (`CryptographicOperations.FixedTimeEquals` over the digests of every key, no early exit).
+  Otherwise `401 authentication_error` (`WWW-Authenticate: Bearer`). A loopback caller needs a key too.
+- **Without keys**: local callers only, in the default namespace, else `403 permission_error`. Local means all of: the
+  connection's remote address is loopback (IPv4-mapped too; an unknown address, as on a Unix socket, is not local); the
+  `Host` header is `localhost` or a loopback address; and there is no `Origin` header. The last two stop a web page in
+  the user's browser: the server's CORS policy allows any origin, and DNS rebinding reaches loopback under a foreign
+  host name. Behind a reverse proxy on the same host every caller is local: configure keys there.
+- **Namespaces** are server-assigned, never caller-chosen: `ChunkNamespace.ForApiKey(key)` (`k-` + the first 16 hex of
+  SHA-256 of the key) or `ChunkNamespace.Default`. They are hashed into every chunk key, so one key's entries are never
+  hits for another (`TwoKeys_CannotSeeOrEvictEachOthersEntries`). They never appear in a response or a log line, nor do
+  keys or key digests (`NamespaceNeverInResponseBodiesOrLogs` checks every body and the console and `ILogger` output).
+  They do appear in store file names (`index-*.<ns>.json`) and, later, the server ledger: treat the store root like
+  the repository (spec §10).
+- **Inference** stays unauthenticated: an annotated request is never refused here. A caller the control plane would
+  refuse is served normally, but its chunks are never looked up in the store (all misses, no warning) and
+  `report: "per_chunk"` gives it the summary (`ReportPerChunk_UnauthenticatedGetsSummary`). The same rule will gate store
+  writes (prewarm, background encode).
+- **Known limit: the namespace derivation is unsalted.** `ForApiKey` is a plain SHA-256 prefix, so anyone who can read
+  the store root (its file names) can test guessed keys offline, and a short key is cheap to guess (hence the warning).
+  The alternative is `HMAC-SHA256(server secret, key)` with the secret outside the store root: it makes offline guessing
+  need the secret, but changing or losing the secret (or the derivation) re-keys every namespace (a key-scheme bump,
+  `chunk-key/v5`) and orphans every stored entry, and a server-backed CLI could no longer derive its own namespace from
+  its key. Left to the maintainer; v1 ships the unsalted form.
 
 ### Packaging and dependencies
 
