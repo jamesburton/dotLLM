@@ -27,11 +27,17 @@ public sealed record ChunkCacheOptions(bool Enabled, int MaxChunks, string? Stor
     /// <param name="maxChunks"><c>--chunk-cache-max-chunks</c>; null = <see cref="DefaultMaxChunks"/>.</param>
     /// <param name="storeRoot"><c>--chunk-store</c>; null or blank = no store.</param>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxChunks"/> is below 1.</exception>
+    /// <exception cref="ArgumentException">A store is given without <c>--chunk-cache</c>.</exception>
     public static ChunkCacheOptions Create(bool enabled, int? maxChunks, string? storeRoot = null)
     {
         int max = maxChunks ?? DefaultMaxChunks;
         if (max < 1)
             throw new ArgumentOutOfRangeException(nameof(maxChunks), max, "--chunk-cache-max-chunks must be at least 1.");
-        return new ChunkCacheOptions(enabled, max, string.IsNullOrWhiteSpace(storeRoot) ? null : storeRoot);
+        if (string.IsNullOrWhiteSpace(storeRoot))
+            return new ChunkCacheOptions(enabled, max);
+        if (!enabled)
+            throw new ArgumentException("--chunk-store needs --chunk-cache (the store is only read for chunk_cache requests).", nameof(storeRoot));
+        // Resolved once, at startup, against the working directory of that moment (not lazily per request).
+        return new ChunkCacheOptions(enabled, max, Path.GetFullPath(storeRoot));
     }
 }

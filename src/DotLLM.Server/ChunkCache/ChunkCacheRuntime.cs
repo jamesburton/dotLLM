@@ -1,16 +1,16 @@
 using DotLLM.ChunkReuse.Store;
-using DotLLM.Core.Models;
 using DotLLM.Models.Gguf;
 
 namespace DotLLM.Server.ChunkCache;
 
 /// <summary>
-/// Per-server chunk-cache state: the (read-only) chunk store and the identity of the loaded model, computed once per model.
-/// Thread-safe. Holds no request data.
+/// Per-server chunk-cache state: the (read-only) chunk store and the identity of the loaded model, computed once per model
+/// (single flight; a failure is cached too). Thread-safe. Holds no request data.
 /// </summary>
 internal sealed class ChunkCacheRuntime
 {
-    private readonly object _gate = new();
+    private readonly object _storeGate = new();
+    private readonly object _identityGate = new();
     private IChunkStore? _store;
     private string? _storeRootOpened;
     private object? _identityKey;
@@ -21,6 +21,9 @@ internal sealed class ChunkCacheRuntime
 
     /// <summary>An identity injected by a test; wins over the computed one.</summary>
     internal ServerModelIdentity? IdentityOverride { get; set; }
+
+    /// <summary>How an identity is computed from a loaded GGUF (a seam for tests); <see cref="ServerModelIdentity.FromGguf"/>.</summary>
+    internal Func<GgufFile, DotLLM.Core.Models.ModelConfig, string, ServerModelIdentity> IdentityFactory { get; set; } = ServerModelIdentity.FromGguf;
 
     /// <summary>
     /// The store to look chunks up in. <paramref name="unavailable"/> is true when a store is configured but cannot be used
@@ -38,11 +41,11 @@ internal sealed class ChunkCacheRuntime
         string? root = options.StoreRoot;
         if (root is null)
             return null;
-        lock (_gate)
+        lock (_storeGate)
         {
             try
             {
-                // Never created here (FileChunkStore's constructor would): a missing root is a deployment error to report.
+                // Never created here: a missing root is a deployment error to report, also if it disappears later.
                 if (!Directory.Exists(root))
                 {
                     unavailable = true;
@@ -50,7 +53,7 @@ internal sealed class ChunkCacheRuntime
                 }
                 if (_store is null || !string.Equals(_storeRootOpened, root, StringComparison.Ordinal))
                 {
-                    _store = new FileChunkStore(root);
+                    _store = FileChunkStore.OpenExisting(root);
                     _storeRootOpened = root;
                 }
                 return _store;
@@ -63,7 +66,11 @@ internal sealed class ChunkCacheRuntime
         }
     }
 
-    /// <summary>The identity of the model <paramref name="state"/> serves, computed once per loaded model.</summary>
+    /// <summary>
+    /// The identity of the model <paramref name="state"/> serves, computed once per loaded model under a lock (concurrent
+    /// first requests hash the model once). Never throws: any failure gives an unsupported identity, which is cached for
+    /// that model too.
+    /// </summary>
     /// <param name="state">The server state (its model, configuration, GGUF and device).</param>
     /// <returns>The identity; unsupported when chunk reuse cannot apply to the model or backend.</returns>
     public ServerModelIdentity IdentityFor(ServerState state)
@@ -74,31 +81,28 @@ internal sealed class ChunkCacheRuntime
             return ServerModelIdentity.Unsupported(reason);
 
         GgufFile gguf = state.CurrentGguf!;
-        ModelConfig config = state.Config!;
         string backend = ServerModelIdentity.BackendTagFor(state.Options.ResolvedDevice ?? state.Options.Device)!;
-        object key = gguf;
-        lock (_gate)
+        lock (_identityGate)
         {
-            if (_identity is not null && ReferenceEquals(_identityKey, key) && string.Equals(_identity.Backend, backend, StringComparison.Ordinal))
+            if (_identity is not null && ReferenceEquals(_identityKey, gguf)
+                && (!_identity.Supported || string.Equals(_identity.Backend, backend, StringComparison.Ordinal)))
                 return _identity;
-        }
 
-        ServerModelIdentity identity;
-        try
-        {
-            identity = ServerModelIdentity.FromGguf(gguf, config, backend);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or ObjectDisposedException)
-        {
-            return ServerModelIdentity.Unsupported("model identity unreadable");
-        }
-
-        lock (_gate)
-        {
-            _identityKey = key;
+            ServerModelIdentity identity;
+            try
+            {
+                identity = IdentityFactory(gguf, state.Config!, backend);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // E.g. an unreadable or malformed GGUF, a geometry the fingerprint cannot describe: never a 500.
+                ServerLog.Info($"chunk_cache: model identity unavailable ({ex.GetType().Name}); annotations are ignored for this model");
+                identity = ServerModelIdentity.Unsupported("model identity unavailable");
+            }
+            _identityKey = gguf;
             _identity = identity;
+            return identity;
         }
-        return identity;
     }
 
     /// <summary>

@@ -191,16 +191,16 @@ public sealed class ChunkCachePipelineTests : IClassFixture<ChunkCachePipelineTe
         Assert.Equal(run.Ids.Length, r.Tokens.Prefilled);
         int n0 = plan.Spans[0].TokenCount, n2 = plan.Spans[2].TokenCount;
         Assert.Equal(n0 + n2, r.Plan!.Tokens.ChunkReused);
-        Assert.Equal((int)Math.Ceiling(n0 * ChunkCacheReport.PlanBudget) + (int)Math.Ceiling(n2 * ChunkCacheReport.PlanBudget), r.Plan.Tokens.ChunkRecomputed);
+        Assert.Equal((int)Math.Ceiling(n0 * ChunkCacheReport.DefaultPlanBudget) + (int)Math.Ceiling(n2 * ChunkCacheReport.DefaultPlanBudget), r.Plan.Tokens.ChunkRecomputed);
         Assert.Equal(ChunkCacheReport.PlanSelector, r.Plan.Selector);
-        Assert.Equal(ChunkCacheReport.PlanBudget, r.Plan.Budget);
+        Assert.Equal(ChunkCacheReport.DefaultPlanBudget, r.Plan.Budget);
 
         // The cost model: prefill at the request's measured rate; assembly and recompute from the backend's constants.
         var cost = ChunkCostModel.For("cpu");
         double rate = run.Ids.Length / 0.1; // 100 ms for the whole prompt
         double predicted = cost.AssemblyMs(n0 + n2)
-            + cost.RecomputeMs(plan.Spans[0].TokenStart, (long)Math.Ceiling(n0 * ChunkCacheReport.PlanBudget))
-            + cost.RecomputeMs(plan.Spans[2].TokenStart, (long)Math.Ceiling(n2 * ChunkCacheReport.PlanBudget))
+            + cost.RecomputeMs(plan.Spans[0].TokenStart, (long)Math.Ceiling(n0 * ChunkCacheReport.DefaultPlanBudget))
+            + cost.RecomputeMs(plan.Spans[2].TokenStart, (long)Math.Ceiling(n2 * ChunkCacheReport.DefaultPlanBudget))
             + ChunkCostModel.PrefillMs(run.Ids.Length - n0 - n2, rate);
         Assert.Equal((long)Math.Round(predicted), r.Plan.PredictedTtftMs);
         Assert.Equal(100, r.Plan.FullPrefillEstimateMs);
@@ -509,7 +509,7 @@ public sealed class ChunkCachePipelineTests : IClassFixture<ChunkCachePipelineTe
     }
 
     /// <summary>
-    /// Bounded work: thousands of spans in a long prompt cost a bounded number of tokenizer characters (one pass over the
+    /// Bounded work: a thousand spans in a long prompt cost a bounded number of tokenizer characters (one pass over the
     /// glue and the spans, plus a capped number of prefix encodes), whatever the layout.
     /// </summary>
     [Fact]
@@ -517,7 +517,7 @@ public sealed class ChunkCachePipelineTests : IClassFixture<ChunkCachePipelineTe
     {
         var sb = new StringBuilder("files:\n");
         var spans = new List<(int, string)>();
-        for (int i = 0; i < 1500; i++)
+        for (int i = 0; i < 1000; i++)
         {
             string s = $"chunk {i:D5} with enough characters to pass the minimum\n";
             sb.Append(i % 2 == 0 ? "glue\n" : "glue:"); // half the spans glued without a newline
@@ -527,7 +527,7 @@ public sealed class ChunkCachePipelineTests : IClassFixture<ChunkCachePipelineTe
         string user = sb.Append("end").ToString();
         var counting = new CountingTokenizer(_fx.Tok);
         var run = Apply(Body(Conversation(user), "shadow", spans.ToArray()), counting, _fx.Template, _fx.Identity, null);
-        Assert.Equal(1500, run.Plan.Spans.Count); // byte-level: no merges, all verified
+        Assert.Equal(1000, run.Plan.Spans.Count); // byte-level: no merges, all verified (under MaxPlannedSpans)
         long promptChars = run.Prompt.Length;
         Assert.True(counting.EncodedChars <= 8 * promptChars + 200_000, $"{counting.EncodedChars} chars encoded for a {promptChars}-char prompt");
 
@@ -536,7 +536,7 @@ public sealed class ChunkCachePipelineTests : IClassFixture<ChunkCachePipelineTe
         var (merging, template) = MergingTokenizer();
         var glued = new StringBuilder("files:\n");
         var gluedSpans = new List<(int, string)>();
-        for (int i = 0; i < 1500; i++)
+        for (int i = 0; i < 1000; i++)
         {
             string s = $"span {i:D5} with enough characters to pass the minimum\n";
             glued.Append("glue:").Append(s);
@@ -572,10 +572,228 @@ public sealed class ChunkCachePipelineTests : IClassFixture<ChunkCachePipelineTe
         Assert.Same(report, exchange.Finish(100, null)); // built once
     }
 
+    // ------------------------------------------------------------------------------------------------ fix round (review)
+
+    /// <summary>Ruling 50: the plan's budget is 0.05 by default; <c>recompute.budget</c> overrides it; an invalid one is malformed.</summary>
+    [Fact]
+    public void Plan_Budget_DefaultsTo005_RequestOverrides_InvalidIsMalformed()
+    {
+        var store = new FileChunkStore(_fx.NewDir("store"));
+        _fx.Put(store, Chunks[0]);
+        var def = Report(Apply(Body(Conversation(User), "shadow", AllChunks()), store).Plan);
+        Assert.Equal(0.05, def.Plan!.Budget);
+        int n0 = ChunkTokenization.Encode(_fx.Tok, Chunks[0]).Length;
+        Assert.Equal((int)Math.Ceiling(n0 * 0.05), def.Plan.Tokens.ChunkRecomputed);
+
+        var run = Apply(Body(Conversation(User), "shadow", AllChunks(), """{"recompute":{"selector":"chunk_starts","budget":0.3}}"""), store);
+        Assert.Empty(run.Plan.Warnings);
+        var over = Report(run.Plan);
+        Assert.Equal(0.3, over.Plan!.Budget);
+        Assert.Equal((int)Math.Ceiling(n0 * 0.3), over.Plan.Tokens.ChunkRecomputed);
+        Assert.Equal(0, Report(Apply(Body(Conversation(User), "shadow", AllChunks(), """{"recompute":{"budget":0}}"""), store).Plan).Plan!.Tokens.ChunkRecomputed);
+
+        foreach (string bad in new[] { """{"recompute":{"budget":1.5}}""", """{"recompute":{"budget":-0.1}}""", """{"recompute":{"budget":"x"}}""", """{"recompute":5}""" })
+        {
+            var p = Apply(Body(Conversation(User), "shadow", AllChunks(), bad), store).Plan;
+            Assert.Equal([$"{ChunkCacheCodes.AnnotationMalformed}x1"], Codes(p.Warnings));
+            Assert.Equal(0.05, Report(p).Plan!.Budget);
+        }
+        var request = JsonSerializer.Deserialize(Body(Conversation(User), "shadow", AllChunks(), """{"strict":true,"recompute":{"budget":2}}"""),
+            ServerJsonContext.Default.ChatCompletionRequest)!;
+        Assert.Equal(ChunkCacheCodes.AnnotationMalformed, ChunkAnnotationParser.Parse(request, new ChunkCacheOptions(true, 4096), "")!.Error!.Code);
+    }
+
+    /// <summary>
+    /// Ruling 48: <c>full_prefill_estimate</c> estimates the unannotated prefill of the non-prefix rows. Under exact it equals
+    /// the measured prefill when the request prefilled something; with nothing measured it is the backend's default rate.
+    /// </summary>
+    [Fact]
+    public void FullPrefillEstimate_IsAnEstimate_OfTheNonPrefixRows()
+    {
+        var plan = Apply(Body(Conversation(User), "shadow", AllChunks())).Plan;
+        var cost = ChunkCostModel.For("cpu");
+        var measured = Report(plan, cached: 10, prefillMs: 250);
+        Assert.Equal(250, measured.TimingsMs.FullPrefillEstimate);
+        Assert.Equal(250, measured.Plan!.FullPrefillEstimateMs);
+        var unmeasured = Report(plan, cached: 10, prefillMs: 0);
+        long expected = (long)Math.Round((plan.PromptTokens - 10) * 1000.0 / cost.PrefillTokensPerSec);
+        Assert.Equal(expected, unmeasured.TimingsMs.FullPrefillEstimate);
+        Assert.Equal(0, unmeasured.TimingsMs.Prefill);
+    }
+
+    /// <summary>
+    /// SentencePiece with a dummy space prefix (<c>add_dummy_prefix</c>): every glue encoded alone gains a leading piece, so
+    /// the glue path must tolerate it. 150 valid spans (each starting with a space, as such a tokenizer needs) are all
+    /// verified, with no prefix encode after the first span, and a strict request is not an error.
+    /// </summary>
+    [Fact]
+    public void SentencePieceLeadingSpace_ManyValidSpans_AllVerified_StrictOk()
+    {
+        var (tok, template) = MergingTokenizer(addBosSpace: true);
+        var sb = new StringBuilder("files:\n");
+        var spans = new List<(int, string)>();
+        for (int i = 0; i < 150; i++)
+        {
+            string span = $" span {i:D4} that is long enough to count as a whole chunk\n";
+            sb.Append(i % 3 == 0 ? "glue\n" : i % 3 == 1 ? "// next file\n" : "").Append(span);
+            spans.Add((1, span));
+        }
+        string user = sb.Append("end").ToString();
+        var counting = new CountingTokenizer(tok);
+        var run = Apply(Body(Conversation(user), "shadow", spans.ToArray(), """{"strict":true}"""), counting, template, _fx.Identity, null);
+        Assert.Null(run.Plan.Error);
+        Assert.Empty(run.Plan.Warnings);
+        Assert.Equal(150, run.Plan.Spans.Count);
+        foreach (var (planned, (_, text)) in run.Plan.Spans.Zip(spans))
+            Assert.Equal(ChunkTokenization.Encode(tok, text), run.Ids.AsSpan(planned.TokenStart, planned.TokenCount).ToArray());
+        Assert.True(counting.EncodedChars <= 3L * run.Prompt.Length, $"{counting.EncodedChars} chars encoded for a {run.Prompt.Length}-char prompt");
+    }
+
+    /// <summary>
+    /// Ruling 49: valid spans the check cannot place once its prefix budget is spent are ignored with
+    /// <c>chunk_verification_skipped</c>, never <c>chunk_template_altered</c>, and a strict request is not an error. (A
+    /// tokenizer whose glue never encodes alone as it does in the prompt forces the prefix fallback at every span.)
+    /// </summary>
+    [Fact]
+    public void ValidSpansPastTheVerificationBudget_Skipped_NeverAltered_StrictOk()
+    {
+        var tok = new GlueBreakingTokenizer(_fx.Tok);
+        var sb = new StringBuilder("files:\n");
+        var spans = new List<(int, string)>();
+        for (int i = 0; i < 300; i++)
+        {
+            string span = $"chunk {i:D4} that is long enough to count as a whole chunk with padding text\n";
+            sb.Append("glue line ").Append(i).Append('\n').Append(span);
+            spans.Add((1, span));
+        }
+        var run = Apply(Body(Conversation(sb.Append("end").ToString()), "shadow", spans.ToArray(), """{"strict":true}"""), tok, _fx.Template, _fx.Identity, null);
+        Assert.Null(run.Plan.Error);
+        int verified = run.Plan.Spans.Count;
+        Assert.InRange(verified, 1, 299); // the budget verified some and skipped the rest
+        Assert.Equal([$"{ChunkCacheCodes.VerificationSkipped}x{300 - verified}"], Codes(run.Plan.Warnings));
+        var r = Report(run.Plan);
+        Assert.Equal(300 - verified, r.Chunks.Ignored);
+        AssertPartition(r);
+    }
+
+    /// <summary>Bounded planning: at most <see cref="ChunkCachePipeline.MaxPlannedSpans"/> spans are verified and looked up per
+    /// request; the rest are <c>chunk_verification_skipped</c> (warning only).</summary>
+    [Fact]
+    public void ManySpans_CappedAtMaxPlannedSpans_RestSkipped()
+    {
+        int n = ChunkCachePipeline.MaxPlannedSpans + 40;
+        var sb = new StringBuilder("files:\n");
+        var spans = new List<(int, string)>();
+        for (int i = 0; i < n; i++)
+        {
+            string span = $"chunk {i:D5} with enough characters to pass the minimum\n";
+            sb.Append(span);
+            spans.Add((1, span));
+        }
+        var store = new CountingStore();
+        var run = Apply(Body(Conversation(sb.Append("end").ToString()), "exact", spans.ToArray(), """{"strict":true}"""), store);
+        Assert.Null(run.Plan.Error);
+        Assert.Equal(ChunkCachePipeline.MaxPlannedSpans, run.Plan.Spans.Count);
+        Assert.Equal(ChunkCachePipeline.MaxPlannedSpans, store.ContainsCalls);
+        Assert.Equal([$"{ChunkCacheCodes.VerificationSkipped}x40"], Codes(run.Plan.Warnings));
+    }
+
+    /// <summary>
+    /// Ruling 4 (review S6): among span-level defects the strict error is the one of the span first in document order,
+    /// whether the locator or the token check found it.
+    /// </summary>
+    [Fact]
+    public void Strict_SpanLevelError_FollowsDocumentOrder()
+    {
+        var (tok, template) = MergingTokenizer();
+        string altered = "some code that is long enough to count as a chunk\n"; // glued after ':' → ids differ
+        string fine = "other code that is long enough to count as a chunk\n";
+        string user = "head:" + altered + "x\n" + fine + "tail";
+        string body = Body(Conversation(user), "shadow", [(1, altered), (1, fine)], """{"strict":true}""");
+        var request = JsonSerializer.Deserialize(body, ServerJsonContext.Default.ChatCompletionRequest)!;
+        var parsed = ChunkAnnotationParser.Parse(request, new ChunkCacheOptions(true, 4096), "")!;
+        var messages = RequestConverter.ToMessages(request.Messages!);
+        var options = ReasoningSupport.BuildTemplateOptions(null, null, null, null, false);
+        Assert.True(ReasoningSupport.TryApply(template, messages, options, out string prompt, out _, out _));
+        var located = ChunkSpanLocator.Locate(template, messages, options, prompt, parsed.Spans, 0);
+        Assert.Equal(2, located.Located.Count);
+        // Make the locator report the LATER span (document index 1) as invalid: the token-check defect of span 0 must win.
+        var mixed = located with { Located = [located.Located[0]], Warnings = [new ChunkWarning(ChunkCacheCodes.SpanInvalid, 1)], Codes = [null, ChunkCacheCodes.SpanInvalid] };
+        var plan = ChunkCachePipeline.Apply(parsed, mixed, _fx.Identity, tok, prompt, tok.Encode(prompt), null, false);
+        Assert.Equal(ChunkCacheCodes.TemplateAltered, plan.Error!.Code);
+        // And the other way round: a locator defect on span 0 wins over nothing later.
+        var first = located with { Located = [located.Located[1]], Codes = [ChunkCacheCodes.SpanInvalid, null] };
+        Assert.Equal(ChunkCacheCodes.SpanInvalid, ChunkCachePipeline.Apply(parsed, first, _fx.Identity, tok, prompt, tok.Encode(prompt), null, false).Error!.Code);
+    }
+
+    /// <summary>Review S1: a failing identity computation is an unsupported model (warning, strict 400), never a throw, and is computed once per model.</summary>
+    [Fact]
+    public void IdentityFailure_IsModelUnsupported_CachedPerModel_NeverThrows()
+    {
+        var state = new ServerState // not disposed: it borrows the fixture's model and GGUF
+        {
+            Options = new ServerOptions { Model = "m", ChunkCache = new ChunkCacheOptions(true, 4096) },
+            Model = _fx.Model,
+            Config = _fx.Config,
+            Tokenizer = _fx.Tok,
+            ChatTemplate = _fx.Template,
+            CurrentGguf = _fx.Gguf,
+        };
+        int calls = 0;
+        state.ChunkCacheRuntime.IdentityFactory = (_, _, _) => { calls++; throw new KeyNotFoundException("shard"); };
+        foreach (bool strict in new[] { false, true, false })
+        {
+            var request = JsonSerializer.Deserialize(Body(Conversation(User), "shadow", AllChunks(), strict ? """{"strict":true}""" : ""),
+                ServerJsonContext.Default.ChatCompletionRequest)!;
+            var exchange = ChunkCacheExchange.Begin(ChunkAnnotationParser.Parse(request, state.Options.ChunkCache, ChunkNamespace.Default))!;
+            var messages = RequestConverter.ToMessages(request.Messages!);
+            var options = ReasoningSupport.BuildTemplateOptions(null, null, null, null, false);
+            Assert.True(ReasoningSupport.TryApply(_fx.Template, messages, options, out string prompt, out _, out _));
+            var error = exchange.Prepare(state, messages, 0, options, prompt);
+            Assert.Equal(strict ? ChunkCacheCodes.ModelUnsupported : null, error?.Code);
+            Assert.Contains(exchange.Plan!.Warnings, w => w.Code == ChunkCacheCodes.ModelUnsupported);
+        }
+        Assert.Equal(1, calls);
+    }
+
+    /// <summary>
+    /// Review S4: the server keys exactly as the <c>chunkcache</c> CLI for the same GGUF: the CLI's own model handle has the
+    /// same quantisation label (one shared helper) and fingerprint as the server identity.
+    /// </summary>
+    [Fact]
+    public void ServerIdentity_EqualsCliModelHandle()
+    {
+        using var handle = ModelHandle.Open(new CliContext(TextWriter.Null, TextWriter.Null, _fx.Scratch), _fx.ModelPath, fullHash: false, threads: 1);
+        Assert.Equal(GgufIdentity.QuantizationLabel(_fx.Gguf.Metadata), handle.Quant);
+        Assert.Equal(handle.Quant, _fx.Identity.Quantization);
+        Assert.Equal(handle.ModelId, _fx.Identity.ModelId);
+        Assert.Equal(handle.TokenizerId, _fx.Identity.TokenizerId);
+        Assert.Equal(handle.Fingerprint, _fx.Identity.Fingerprint);
+        Assert.Equal(handle.Producer, _fx.Identity.KeyOf([], ChunkNamespace.Default).Hex);
+    }
+
+    private sealed class CountingStore : IChunkStore
+    {
+        public int ContainsCalls { get; private set; }
+        public bool TryGet(ChunkKey key, out ChunkKvEntry entry) { entry = null!; return false; }
+        public void Put(ChunkKey key, ChunkKvEntry entry) => throw new NotSupportedException("read-only");
+        public bool Contains(ChunkKey key) { ContainsCalls++; return false; }
+        public IEnumerable<ChunkKey> Keys() => [];
+        public long TotalBytes => 0;
+        public void Evict(ChunkKey key) => throw new NotSupportedException("read-only");
+    }
+
+    /// <summary>Encodes text that starts with <c>glue</c> with two extra leading ids when encoded alone: the glue path never matches.</summary>
+    private sealed class GlueBreakingTokenizer(ITokenizer inner) : Delegating(inner)
+    {
+        public override int[] EncodeRaw(string text) =>
+            text.StartsWith("glue", StringComparison.Ordinal) ? [7, 7, .. base.EncodeRaw(text)] : base.EncodeRaw(text);
+    }
+
     // ------------------------------------------------------------------------------------------------ tokenizers
 
     /// <summary>The Task 9 SentencePiece vocabulary plus one merged piece <c>:s</c>, and the Qwen3 template over it.</summary>
-    private static (BpeTokenizer, JinjaChatTemplate) MergingTokenizer()
+    private static (BpeTokenizer, JinjaChatTemplate) MergingTokenizer(bool addBosSpace = false)
     {
         var tokens = new List<string> { "<unk>" };
         var types = new List<int> { 2 };
@@ -597,7 +815,7 @@ public sealed class ChunkCachePipelineTests : IClassFixture<ChunkCachePipelineTe
             types.Add(3);
         }
         var scores = tokens.Select(t => t == ":s" ? 10f : 0f).ToArray();
-        var tok = BpeTokenizer.CreateSentencePiece(tokens.ToArray(), scores, types.ToArray(), bos, eos, addBosSpace: false);
+        var tok = BpeTokenizer.CreateSentencePiece(tokens.ToArray(), scores, types.ToArray(), bos, eos, addBosSpace: addBosSpace);
         var data = new GgufTestData(version: 3);
         data.AddString("tokenizer.chat_template", ServerPinTests.FixtureTemplate(ServerPinTests.Qwen3Fixture));
         using var stream = new MemoryStream(data.Build());

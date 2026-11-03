@@ -41,11 +41,12 @@ internal sealed class ChunkCacheExchange
         ChatTemplateOptions options, string prompt)
     {
         ArgumentNullException.ThrowIfNull(state);
-        var runtime = state.ChunkCacheRuntime;
-        var identity = runtime.IdentityFor(state);
-        string backend = identity.Supported ? identity.Backend : "cpu";
+        string backend = "cpu";
         try
         {
+            var runtime = state.ChunkCacheRuntime;
+            var identity = runtime.IdentityFor(state); // never throws; a failure is an unsupported identity, cached per model
+            backend = identity.Supported ? identity.Backend : "cpu";
             ITokenizer tokenizer = state.Tokenizer!;
             int[] promptIds = tokenizer.Encode(prompt);
             LocatedSpans? located = identity.Supported && Parsed.Spans.Count > 0

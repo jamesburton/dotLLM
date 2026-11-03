@@ -21,9 +21,11 @@ internal readonly record struct PlannedSpan(int TokenStart, int TokenCount, bool
 /// <param name="Report">The requested report level (<c>none</c>, <c>summary</c>, <c>per_chunk</c>).</param>
 /// <param name="Backend">The backend tag the cost model is chosen by.</param>
 /// <param name="PromptTokens">Ids of the whole rendered prompt (the plain request's tokenisation).</param>
+/// <param name="Budget">The shadow plan's recompute budget: the request's <c>recompute.budget</c>, else the default (ruling 50).</param>
 internal sealed record ChunkCachePlan(
     ChunkPolicy Requested, string? Reason, bool Shadow, int Annotated, IReadOnlyList<PlannedSpan> Spans,
-    IReadOnlyList<ChunkWarning> Warnings, ChunkCacheError? Error, string Report, string Backend, int PromptTokens);
+    IReadOnlyList<ChunkWarning> Warnings, ChunkCacheError? Error, string Report, string Backend, int PromptTokens,
+    double Budget = ChunkCacheReport.DefaultPlanBudget);
 
 /// <summary>
 /// Runs <c>exact</c> / <c>shadow</c> for one annotated request (spec §5.5, §5.9; Phase I Task 13). Nothing here changes
@@ -32,25 +34,31 @@ internal sealed record ChunkCachePlan(
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Per located span</b> (Task 11), in prompt order: its ids are <c>ChunkTokenization.Encode(text)</c> (ruling 21, Task
-/// 5b); shorter than <c>min_chunk_tokens</c> is <c>chunk_ignored_too_short</c>; then the <b>token check</b>: equal text is
-/// not equal tokens at a span's edges (BPE merges with the text around it, a SentencePiece leading space, a live reasoning
-/// tag in assistant content), so a span counts only when its ids occur in the whole-prompt ids exactly where its
-/// characters are, else <c>chunk_template_altered</c>; then the store lookup under
-/// <see cref="ServerModelIdentity.KeyOf"/> in the caller's (server-assigned) namespace.
+/// <b>Per located span</b> (Task 11), in prompt order, at most <see cref="MaxPlannedSpans"/> per request: its ids are
+/// <c>ChunkTokenization.Encode(text)</c> (ruling 21, Task 5b); shorter than <c>min_chunk_tokens</c> is
+/// <c>chunk_ignored_too_short</c>; then the <b>token check</b>: equal text is not equal tokens at a span's edges (BPE merges
+/// with the text around it, a SentencePiece leading space, a live reasoning tag in assistant content), so a span counts
+/// only when its ids occur in the whole-prompt ids exactly where its characters are; else <c>chunk_template_altered</c>;
+/// then the store lookup under <see cref="ServerModelIdentity.KeyOf"/> in the caller's (server-assigned) namespace.
 /// </para>
 /// <para>
-/// <b>The token check</b> walks the prompt once. With a known token boundary at the end of the previous verified span, the
-/// glue up to the next span is encoded alone (<c>EncodeRaw</c>) and must match the prompt's ids there; otherwise the
-/// prefix up to the span is encoded (<c>Encode</c>, as the prompt) and must be a prefix of the prompt's ids. Either way
-/// the prompt's ids before the span are proven to encode exactly the text before it, so the span's ids at that index are
-/// the ids the span occupies. Prefix encodes are capped (<see cref="PrefixBudgetFactor"/> × the prompt length), so the
-/// work is linear in the prompt whatever the number or layout of spans; spans past the cap are unverified (ignored).
+/// <b>The token check</b> walks the prompt once and only ever counts a span whose ids equal the prompt's ids at the chosen
+/// index. With a token boundary proven at the end of the previous verified span, the glue up to the next span is encoded
+/// alone (<c>EncodeRaw</c>) and compared with the prompt's ids there. A tokenizer that adds a leading-space piece to the
+/// start of an encode (SentencePiece <c>add_dummy_prefix</c>) makes the glue's first piece differ while the rest match, so
+/// the glue is also accepted when everything after its first piece matches within two ids of the boundary. Otherwise the
+/// prefix up to the span is encoded (<c>Encode</c>, as the prompt) and must be a prefix of the prompt's ids: that proves a
+/// token boundary at the span start, and differing ids there are <c>chunk_template_altered</c>. Prefix encodes are capped
+/// at <see cref="PrefixBudgetFactor"/> × the prompt length (+64 Ki chars); a span the walk cannot place once the cap is
+/// spent, and every span past <see cref="MaxPlannedSpans"/>, is ignored with <c>chunk_verification_skipped</c> (ruling 49:
+/// a warning only, never a strict error). So the work before the scheduler queue is linear in the prompt, plus at most
+/// <see cref="MaxPlannedSpans"/> store header reads.
 /// </para>
 /// <para>
 /// <b>Strict mode</b>: the error is the first of the request-level defects (<c>chunk_model_unsupported</c>,
-/// <c>chunk_policy_unavailable</c>, <c>chunk_store_unavailable</c>) and then the span-level ones (locator, token check).
-/// <c>chunk_ignored_too_short</c> is a warning only. Parser errors were returned before the prompt was rendered.
+/// <c>chunk_policy_unavailable</c>, <c>chunk_store_unavailable</c>), else the span-level defect of the span first in
+/// document order (ruling 4: locator and token-check defects alike). Warning-only codes (<c>chunk_ignored_too_short</c>,
+/// <c>chunk_verification_skipped</c>) never become an error. Parser errors were returned before the prompt was rendered.
 /// </para>
 /// </remarks>
 internal static class ChunkCachePipeline
@@ -58,11 +66,18 @@ internal static class ChunkCachePipeline
     /// <summary>Prefix encodes for the token check stop after this many times the prompt length (plus a constant).</summary>
     internal const int PrefixBudgetFactor = 4;
 
+    /// <summary>Most located spans tokenised, verified and looked up per request; the rest are <c>chunk_verification_skipped</c>.</summary>
+    internal const int MaxPlannedSpans = 1024;
+
     private const int PrefixBudgetConstant = 64 * 1024;
+
+    /// <summary>How far past the boundary the glue's tail may start when its first piece differs (a leading-space piece).</summary>
+    private const int LeadingPieceSlack = 2;
 
     /// <summary>Builds the plan.</summary>
     /// <param name="parsed">The parser's result (Task 10).</param>
-    /// <param name="located">The locator's result (Task 11); null when not run (unsupported model, no accepted span).</param>
+    /// <param name="located">The locator's result (Task 11) for <c>parsed.Spans</c>; null when not run (unsupported model, no
+    /// accepted span).</param>
     /// <param name="identity">The served model's identity.</param>
     /// <param name="tokenizer">The model's tokenizer.</param>
     /// <param name="prompt">The rendered prompt.</param>
@@ -80,16 +95,17 @@ internal static class ChunkCachePipeline
         ArgumentNullException.ThrowIfNull(promptIds);
 
         var warnings = new WarningList(parsed.Warnings);
-        var requestErrors = new List<string>();   // request-level codes, in precedence order
-        var spanErrors = new List<string>();      // span-level codes, in order
+        var requestErrors = new List<string>();          // request-level codes, in precedence order
+        var spanErrors = new List<(int Doc, string Code)>(); // span-level codes with the span's document index
         var spans = new List<PlannedSpan>();
         bool shadow = parsed.Requested == ChunkPolicy.Shadow;
         string? reason = null;
         string backend = identity.Supported ? identity.Backend : "cpu";
+        double budget = parsed.RecomputeBudget ?? ChunkCacheReport.DefaultPlanBudget;
 
         if (!identity.Supported)
         {
-            // Every policy degrades to exact; every annotation is plain text.
+            // Every policy degrades to exact; every annotation is plain text (ruling 41: reason only when not exact).
             warnings.Add(ChunkCacheCodes.ModelUnsupported, 1);
             requestErrors.Add(ChunkCacheCodes.ModelUnsupported);
             if (parsed.Requested != ChunkPolicy.Exact)
@@ -100,7 +116,7 @@ internal static class ChunkCachePipeline
         {
             if (parsed.Requested is ChunkPolicy.Balanced or ChunkPolicy.Fast or ChunkPolicy.Auto)
             {
-                // Applied reuse arrives in Phase I5: parse, then serve exact with the reason.
+                // Applied reuse arrives in Phase I5: parse, then serve exact with the reason (ruling 42: and one warning).
                 reason = ChunkCacheCodes.PolicyUnavailable;
                 warnings.Add(ChunkCacheCodes.PolicyUnavailable, 1);
                 requestErrors.Add(ChunkCacheCodes.PolicyUnavailable);
@@ -108,14 +124,18 @@ internal static class ChunkCachePipeline
 
             if (located is not null)
             {
+                var docIndex = new Dictionary<ChunkSpanRef, int>(ReferenceEqualityComparer.Instance);
+                for (int i = 0; i < parsed.Spans.Count; i++)
+                    docIndex.TryAdd(parsed.Spans[i], i);
+
                 foreach (var w in located.Warnings)
-                {
                     warnings.Add(w.Code, w.Count);
-                    if (!ChunkCacheCodes.IsWarningOnly(w.Code))
-                        spanErrors.Add(w.Code);
-                }
+                for (int i = 0; i < located.Codes.Count; i++)
+                    if (located.Codes[i] is { } code && !ChunkCacheCodes.IsWarningOnly(code))
+                        spanErrors.Add((i, code));
+
                 PlanSpans(parsed, located, identity, tokenizer, prompt, promptIds, store, storeUnavailable, spans, warnings,
-                    spanErrors, out bool lookedUp);
+                    spanErrors, docIndex, out bool lookedUp);
                 if (storeUnavailable && lookedUp)
                 {
                     warnings.Add(ChunkCacheCodes.StoreUnavailable, 1);
@@ -125,28 +145,43 @@ internal static class ChunkCachePipeline
         }
 
         ChunkCacheError? error = null;
-        if (parsed.Strict && (requestErrors.Count > 0 || spanErrors.Count > 0))
+        if (parsed.Strict)
         {
-            string code = requestErrors.Count > 0 ? requestErrors[0] : spanErrors[0];
-            error = ChunkCacheCodes.ErrorFor(code, MessageFor(code));
+            string? code = requestErrors.Count > 0 ? requestErrors[0]
+                : spanErrors.Count > 0 ? spanErrors.MinBy(e => e.Doc).Code
+                : null;
+            if (code is not null)
+                error = ChunkCacheCodes.ErrorFor(code, MessageFor(code));
         }
 
         return new ChunkCachePlan(parsed.Requested, reason, shadow, parsed.Annotated, spans, warnings.ToList(), error,
-            parsed.Report, backend, promptIds.Count);
+            parsed.Report, backend, promptIds.Count, budget);
     }
 
     private static void PlanSpans(ParsedChunkRequest parsed, LocatedSpans located, ServerModelIdentity identity,
         ITokenizer tokenizer, string prompt, IReadOnlyList<int> promptIds, IChunkStore? store, bool storeUnavailable,
-        List<PlannedSpan> spans, WarningList warnings, List<string> spanErrors, out bool lookedUp)
+        List<PlannedSpan> spans, WarningList warnings, List<(int Doc, string Code)> spanErrors,
+        Dictionary<ChunkSpanRef, int> docIndex, out bool lookedUp)
     {
         lookedUp = false;
         var order = located.Located
             .Where(l => l.RenderedStartChar >= 0 && l.RenderedStartChar < l.RenderedEndChar && l.RenderedEndChar <= prompt.Length)
             .OrderBy(l => l.RenderedStartChar)
             .ToList();
+        int malformedRanges = located.Located.Count - order.Count;
+        if (malformedRanges > 0)
+            warnings.Add(ChunkCacheCodes.VerificationSkipped, malformedRanges); // a locator bug: never counted, never an error
+
         var checker = new TokenChecker(tokenizer, prompt, promptIds);
+        int planned = 0;
         foreach (var l in order)
         {
+            if (planned++ >= MaxPlannedSpans)
+            {
+                warnings.Add(ChunkCacheCodes.VerificationSkipped, 1);
+                continue;
+            }
+
             int[] ids = ChunkTokenization.Encode(tokenizer, l.Span.Text);
             if (ids.Length == 0 || ids.Length < parsed.MinChunkTokens)
             {
@@ -154,11 +189,16 @@ internal static class ChunkCachePipeline
                 continue;
             }
 
-            int start = checker.Locate(l.RenderedStartChar, l.RenderedEndChar, ids);
-            if (start < 0)
+            var (start, outcome) = checker.Locate(l.RenderedStartChar, l.RenderedEndChar, ids);
+            if (outcome == Outcome.Skipped)
+            {
+                warnings.Add(ChunkCacheCodes.VerificationSkipped, 1);
+                continue;
+            }
+            if (outcome == Outcome.Altered)
             {
                 warnings.Add(ChunkCacheCodes.TemplateAltered, 1);
-                spanErrors.Add(ChunkCacheCodes.TemplateAltered);
+                spanErrors.Add((docIndex.TryGetValue(l.Span, out int d) ? d : int.MaxValue, ChunkCacheCodes.TemplateAltered));
                 continue;
             }
 
@@ -196,42 +236,71 @@ internal static class ChunkCachePipeline
         _ => "chunk_cache: " + code,
     };
 
+    internal enum Outcome : byte { Verified, Altered, Skipped }
+
     /// <summary>The token check (see the class remarks).</summary>
-    private sealed class TokenChecker(ITokenizer tokenizer, string prompt, IReadOnlyList<int> promptIds)
+    internal sealed class TokenChecker(ITokenizer tokenizer, string prompt, IReadOnlyList<int> promptIds)
     {
         private readonly long _budget = (long)PrefixBudgetFactor * prompt.Length + PrefixBudgetConstant;
         private long _spent;
-        private int _syncChar = -1; // a char position of the prompt with a proven token boundary ...
+        private int _syncChar = -1; // a char position of the prompt with a known token boundary ...
         private int _syncToken = -1; // ... at this index of the prompt's ids
 
-        /// <summary>The index of <paramref name="ids"/> in the prompt's ids for the span at chars [start, end), or -1.</summary>
-        public int Locate(int start, int end, int[] ids)
+        /// <summary>Characters encoded by prefix fallbacks so far (tests).</summary>
+        internal long PrefixCharsEncoded => _spent;
+
+        /// <summary>Where the span at chars [start, end) with <paramref name="ids"/> sits in the prompt's ids.</summary>
+        public (int Start, Outcome Outcome) Locate(int start, int end, int[] ids)
         {
-            int at = -1;
+            // 1. Glue from the last known boundary, encoded alone.
             if (_syncChar >= 0 && _syncChar <= start)
             {
                 int[] glue = start > _syncChar ? tokenizer.EncodeRaw(prompt.Substring(_syncChar, start - _syncChar)) : [];
                 if (Matches(_syncToken, glue))
-                    at = _syncToken + glue.Length;
+                {
+                    // The prompt's ids before the span are proven: the span starts at a token boundary here.
+                    int at = _syncToken + glue.Length;
+                    if (Matches(at, ids))
+                        return Verified(at, end, ids);
+                    _syncChar = -1;
+                    return (-1, Outcome.Altered);
+                }
+                if (glue.Length > 0)
+                {
+                    // A leading piece the encoder adds to every encode (SentencePiece's dummy space prefix): everything after
+                    // the glue's first piece must match, starting within LeadingPieceSlack ids of the boundary.
+                    var tail = glue.AsSpan(1);
+                    for (int d = 0; d <= LeadingPieceSlack; d++)
+                    {
+                        int from = _syncToken + d;
+                        if (Matches(from, tail) && Matches(from + tail.Length, ids))
+                            return Verified(from + tail.Length, end, ids);
+                    }
+                }
             }
-            if (at < 0 && _spent + start <= _budget)
+
+            // 2. Prefix fallback: proves (or disproves) a token boundary at the span start.
+            if (_spent + start > _budget)
             {
-                _spent += start;
-                int[] prefix = start > 0 ? tokenizer.Encode(prompt[..start]) : [];
-                if (Matches(0, prefix))
-                    at = prefix.Length;
+                _syncChar = -1;
+                return (-1, Outcome.Skipped);
             }
-            if (at >= 0 && Matches(at, ids))
-            {
-                _syncChar = end;
-                _syncToken = at + ids.Length;
-                return at;
-            }
+            _spent += start;
+            int[] prefix = start > 0 ? tokenizer.Encode(prompt[..start]) : [];
+            if (Matches(0, prefix) && Matches(prefix.Length, ids))
+                return Verified(prefix.Length, end, ids);
             _syncChar = -1;
-            return -1;
+            return (-1, Outcome.Altered);
         }
 
-        private bool Matches(int offset, int[] ids)
+        private (int, Outcome) Verified(int at, int end, int[] ids)
+        {
+            _syncChar = end;
+            _syncToken = at + ids.Length;
+            return (at, Outcome.Verified);
+        }
+
+        private bool Matches(int offset, ReadOnlySpan<int> ids)
         {
             if (offset < 0 || offset + ids.Length > promptIds.Count)
                 return false;

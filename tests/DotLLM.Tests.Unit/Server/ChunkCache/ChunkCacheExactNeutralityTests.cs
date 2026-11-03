@@ -165,16 +165,22 @@ public sealed class ChunkCacheExactNeutralityTests : IDisposable
     /// <c>cached_tokens</c> as the unannotated request on an identical server; only the chunk-cache fields are added.
     /// </summary>
     [Theory]
-    [InlineData("openai", false, true)]
-    [InlineData("openai", true, true)]
-    [InlineData("openai", false, false)]
-    [InlineData("openai", true, false)]
-    [InlineData("anthropic", false, true)]
-    [InlineData("anthropic", true, false)]
-    public async Task Exact_IsBitIdenticalToUnannotated(string surface, bool stream, bool paged)
+    [InlineData("openai", false, "paged")]
+    [InlineData("openai", true, "paged")]
+    [InlineData("openai", false, "trie")]
+    [InlineData("openai", true, "trie")]
+    [InlineData("openai", false, "single")]
+    [InlineData("openai", true, "single")]
+    [InlineData("anthropic", false, "paged")]
+    [InlineData("anthropic", true, "trie")]
+    [InlineData("anthropic", false, "single")]
+    public async Task Exact_IsBitIdenticalToUnannotated(string surface, bool stream, string path)
     {
-        await using var annotated = await ChunkCacheTestServer.StartAsync(_model, On(), paged);
-        await using var plain = await ChunkCacheTestServer.StartAsync(_model, On(), paged);
+        await using var annotated = await Start(path);
+        await using var plain = await Start(path);
+        // Anthropic usage cannot show prefix reuse: an OpenAI twin of the same conversation (same rendered prompt) on a third
+        // identical server gives the cached_tokens the annotated Anthropic report's prefix_reused must equal.
+        await using var twin = surface == "anthropic" ? await Start(path) : null;
         for (int turn = 0; turn < 2; turn++)
         {
             var a = await annotated.PostAsync(PathOf(surface), Body(surface, Manifest("exact"), stream));
@@ -184,10 +190,42 @@ public sealed class ChunkCacheExactNeutralityTests : IDisposable
             Assert.Contains("\"chunk_cache\"", a.Body, StringComparison.Ordinal);
             Assert.DoesNotContain("chunk_", p.Body, StringComparison.Ordinal);
             Assert.Equal(WithoutChunkFields(p.Body), WithoutChunkFields(a.Body));
-            if (surface == "openai" && turn == 1 && !paged)
-                Assert.True(CachedTokens(surface, a.Body) > 0, "the warm turn must reuse the exact prefix");
+            int cached;
+            if (twin is not null)
+            {
+                var t = await twin.PostAsync("/v1/chat/completions", Body("openai", null, stream: false));
+                var report = Report(a.Body);
+                var usage = JsonNode.Parse(t.Body)!["usage"]!;
+                Assert.Equal(usage["prompt_tokens"]!.GetValue<int>(), report["tokens"]!["prompt"]!.GetValue<int>());
+                cached = usage["prompt_tokens_details"]!["cached_tokens"]!.GetValue<int>();
+                Assert.Equal(cached, report["tokens"]!["prefix_reused"]!.GetValue<int>());
+            }
+            else
+            {
+                cached = CachedTokens(surface, a.Body);
+                Assert.Equal(CachedTokens(surface, p.Body), cached);
+            }
+            if (turn == 1 && path != "paged")
+                Assert.True(cached > 0, "the warm turn must reuse the exact prefix");
         }
     }
+
+    /// <summary>
+    /// The three prompt-cache configurations: <c>single</c> (single-slot prefix cache, generator path), <c>paged</c> (the
+    /// default: paged KV + scheduler, which <c>ServerStartup</c> runs without the prefix trie, so there is no cross-request
+    /// prefix reuse: <c>cached_tokens</c> 0 both ways) and <c>trie</c> (paged + scheduler with the trie wired in).
+    /// </summary>
+    private Task<ChunkCacheTestServer> Start(string path, string? store = null) => path switch
+    {
+        "single" => ChunkCacheTestServer.StartAsync(_model, On(store), paged: false),
+        "trie" => ChunkCacheTestServer.StartAsync(_model, On(store), paged: true, schedulerTrie: true),
+        _ => ChunkCacheTestServer.StartAsync(_model, On(store), paged: true),
+    };
+
+    /// <summary>The <c>chunk_cache</c> object of a blocking body or of the event that carries it in a stream.</summary>
+    private static JsonNode Report(string body) => body.StartsWith("{", StringComparison.Ordinal)
+        ? JsonNode.Parse(body)!["chunk_cache"]!
+        : ChunkCacheTestServer.SseData(body).Single(d => d["chunk_cache"] is not null)["chunk_cache"]!;
 
     /// <summary><c>cached_tokens</c> / <c>cache_n</c> are the prefix cache's, annotated or not, and the report's
     /// <c>prefix_reused</c> equals them.</summary>
@@ -216,14 +254,16 @@ public sealed class ChunkCacheExactNeutralityTests : IDisposable
     /// <c>cached_tokens</c> as the unannotated request after an unannotated request.
     /// </summary>
     [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    public async Task Exact_AfterShadow_SameSlot_Identical(bool stream, bool paged)
+    [InlineData(false, "paged")]
+    [InlineData(true, "paged")]
+    [InlineData(false, "trie")]
+    [InlineData(true, "trie")]
+    [InlineData(false, "single")]
+    [InlineData(true, "single")]
+    public async Task Exact_AfterShadow_SameSlot_Identical(bool stream, string path)
     {
-        await using var annotated = await ChunkCacheTestServer.StartAsync(_model, On(), paged);
-        await using var plain = await ChunkCacheTestServer.StartAsync(_model, On(), paged);
+        await using var annotated = await Start(path);
+        await using var plain = await Start(path);
 
         var shadow = await annotated.PostAsync("/v1/chat/completions", Body("openai", Manifest("shadow"), stream));
         await plain.PostAsync("/v1/chat/completions", Body("openai", null, stream));
@@ -233,7 +273,7 @@ public sealed class ChunkCacheExactNeutralityTests : IDisposable
         var reference = await plain.PostAsync("/v1/chat/completions", Body("openai", null, stream));
         Assert.Equal(WithoutChunkFields(reference.Body), WithoutChunkFields(exact.Body));
         Assert.Equal(CachedTokens("openai", reference.Body), CachedTokens("openai", exact.Body));
-        if (!paged) // the scheduler path has no cross-request prefix reuse in this configuration (cached_tokens 0 both ways)
+        if (path != "paged") // the default scheduler path has no cross-request prefix reuse (cached_tokens 0 both ways)
             Assert.True(CachedTokens("openai", exact.Body) > 0);
     }
 
@@ -344,7 +384,7 @@ public sealed class ChunkCacheExactNeutralityTests : IDisposable
         Assert.Equal(0, cc["chunks"]!["ignored"]!.GetValue<int>());
         var plan = cc["plan"]!;
         Assert.Equal(ids.Length, plan["tokens"]!["chunk_reused"]!.GetValue<int>());
-        Assert.Equal((int)Math.Ceiling(ids.Length * ChunkCacheReport.PlanBudget), plan["tokens"]!["chunk_recomputed"]!.GetValue<int>());
+        Assert.Equal((int)Math.Ceiling(ids.Length * ChunkCacheReport.DefaultPlanBudget), plan["tokens"]!["chunk_recomputed"]!.GetValue<int>());
         Assert.Equal(0, cc["tokens"]!["chunk_reused"]!.GetValue<int>()); // nothing applied
 
         // exact (on a cold server over the same store) counts the same hit (ruling 5) and has no plan.

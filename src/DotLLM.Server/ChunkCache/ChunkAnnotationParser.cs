@@ -242,6 +242,7 @@ internal static class ChunkAnnotationParser
         int minChunkTokens = ChunkCacheWire.DefaultMinChunkTokens;
         string onMiss = "prefill";
         string? query = null;
+        double? recomputeBudget = null;
         bool dropAll = false;
         JsonElement manifest = default;
         int manifestLength = 0;
@@ -319,6 +320,21 @@ internal static class ChunkAnnotationParser
                     acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.on_miss must be \"prefill\" or \"encode\"");
             }
 
+            // Ruling 50: recompute.budget (0.0-1.0) overrides the shadow plan's budget; selector and max_tokens are read by
+            // applied reuse (Phase I5) only. A wrong type or a value out of range is malformed; the default applies.
+            if (Present(cc, "recompute", out var rc))
+            {
+                if (rc.ValueKind != JsonValueKind.Object)
+                    acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.recompute must be an object");
+                else if (Present(rc, "budget", out var rb))
+                {
+                    if (rb.ValueKind == JsonValueKind.Number && rb.TryGetDouble(out double b) && double.IsFinite(b) && b is >= 0.0 and <= 1.0)
+                        recomputeBudget = b;
+                    else
+                        acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.recompute.budget must be a number from 0 to 1");
+                }
+            }
+
             if (Present(cc, "query", out var q) && !TryQuery(q, messages, out query))
                 acc.Request(ChunkCacheCodes.AnnotationMalformed, "chunk_cache.query must be {text: string} or {message: index of a request message}");
 
@@ -380,6 +396,7 @@ internal static class ChunkAnnotationParser
             Annotated = (int)Math.Min(int.MaxValue, annotated),
             MinChunkTokens = minChunkTokens,
             OnMiss = onMiss,
+            RecomputeBudget = recomputeBudget,
             Defects = acc.Defects,
         };
     }

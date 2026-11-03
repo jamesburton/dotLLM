@@ -17,11 +17,14 @@ namespace DotLLM.Server.ChunkCache;
 /// <b>Tokens.</b> v1 never applies reuse, so the actual partition is <c>prompt = prefix_reused + prefilled</c> with
 /// <c>prefix_reused</c> = <c>cached_tokens</c> (exact rows only) and every chunk counter 0. Under <c>shadow</c>, <c>plan</c>
 /// has its own partition (ruling 7): the hits outside the prefix become <c>chunk_reused</c>, of which the first
-/// ⌈<see cref="PlanBudget"/> × n⌉ rows of each chunk are <c>chunk_recomputed</c> (the <see cref="PlanSelector"/> selector).
+/// ⌈budget × n⌉ rows of each chunk are <c>chunk_recomputed</c> (the <see cref="PlanSelector"/> selector; budget = the
+/// request's <c>recompute.budget</c>, else <see cref="DefaultPlanBudget"/>, ruling 50).
 /// </para>
 /// <para>
-/// <b>Times.</b> <c>timings_ms.prefill</c> is the measured prefill. Predictions use the request's own prefill rate when it
-/// prefilled anything (the backend default otherwise): <c>full_prefill_estimate</c> prefills the non-prefix rows;
+/// <b>Times.</b> <c>timings_ms.prefill</c> is the measured prefill. <c>full_prefill_estimate</c> is an estimate of the
+/// unannotated request's prefill (ruling 48): its non-prefix rows at the request's own measured prefill rate (v1 applies no
+/// chunk reuse, so that rate is the unannotated one and the estimate equals <c>prefill</c>), or at the backend's default
+/// rate when nothing was measured. A future policy that applies reuse must not use its own (faster) measured rate here.
 /// <c>predicted_ttft_ms</c> assembles the reused rows, recomputes the selected ones (cost per row × visible key) and
 /// prefills the rest.
 /// </para>
@@ -31,8 +34,8 @@ internal static class ChunkCacheReport
     /// <summary>Recompute selector the shadow plan assumes (the only one on every backend today).</summary>
     public const string PlanSelector = "chunk_starts";
 
-    /// <summary>Recompute budget the shadow plan assumes (<c>balanced</c>'s default, spec §5.5).</summary>
-    public const double PlanBudget = 0.2;
+    /// <summary>Recompute budget the shadow plan assumes when the request gives no <c>recompute.budget</c> (ruling 50).</summary>
+    public const double DefaultPlanBudget = 0.05;
 
     /// <summary>Builds the report.</summary>
     /// <param name="plan">The pipeline's plan.</param>
@@ -68,7 +71,7 @@ internal static class ChunkCacheReport
             // A hit that starts inside the restored prefix is reused only beyond it.
             long first = Math.Max(s.TokenStart, cached);
             long rows = end - first;
-            long selected = Math.Min(rows, (long)Math.Ceiling(rows * PlanBudget));
+            long selected = Math.Min(rows, (long)Math.Ceiling(rows * plan.Budget));
             reused += rows;
             recomputed += selected;
             recomputeMs += cost.RecomputeMs(first, selected);
@@ -89,7 +92,7 @@ internal static class ChunkCacheReport
             planDto = new ChunkCachePlanDto
             {
                 Selector = PlanSelector,
-                Budget = PlanBudget,
+                Budget = plan.Budget,
                 Tokens = new ChunkCacheTokensDto
                 {
                     Prompt = prompt,

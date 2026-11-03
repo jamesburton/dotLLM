@@ -1,4 +1,3 @@
-using System.Globalization;
 using DotLLM.ChunkReuse;
 using DotLLM.ChunkReuse.Backends;
 using DotLLM.ChunkReuse.Store;
@@ -81,8 +80,7 @@ internal sealed record ServerModelIdentity(
         ArgumentNullException.ThrowIfNull(gguf);
         string modelId = GgufIdentity.ModelId(gguf);
         string tokenizerId = GgufIdentity.TokenizerId(gguf.Metadata);
-        string quant = gguf.Metadata.TryGetValue("general.file_type", out var ft)
-            ? "ftype-" + Convert.ToString(ft.Value, CultureInfo.InvariantCulture) : "unknown";
+        string quant = GgufIdentity.QuantizationLabel(gguf.Metadata);
         return Create(config, modelId, quant, tokenizerId, backend);
     }
 
