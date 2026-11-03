@@ -305,8 +305,10 @@ strict) is queued for a background encode only when all of these hold:
    trusts `no_store` and matches only the path it is told (`source` never affects lookup and is never an annotation
    defect). When the same text occurs twice in one request, the most restrictive occurrence decides;
 3. the served backend is CPU (a Vulkan server writes nothing until the per-backend schema question is settled: Vulkan
-   K/V also depends on the shader binaries and the driver) and the chunk has at most 2048 tokens (this bounds how long a
-   request can wait behind one encode);
+   K/V also depends on the shader binaries and the driver) and the chunk has at most **512 tokens** (`MaxCpuEncodeTokens`,
+   a constant; ruling after the Task 15 re-review): a longer chunk is refused at admission and the response's
+   `chunk_encode_skipped` carries `detail: "too_large_for_cpu"`. This bounds how long a request can wait behind one
+   encode (below);
 4. it has been seen in at least **2 requests** in the caller's namespace (`SightingTable`: in memory, keyed by namespace
    and text hash, at most 100,000 rows and 25,000 per namespace, least recently seen dropped first, a namespace at its
    share dropping its own; one sighting per request and text; `source.path` stored verbatim up to 256 characters, longer
@@ -331,11 +333,12 @@ the continuous-batch scheduler idle, and no request started meanwhile, counted b
 request between two 25 ms polls also restarts the wait), and then only through `ServerState.TryAcquireIdleModel`. The
 worker holds the gate and the scheduler's model lease for **one** chunk's forward pass and releases them before any disk
 I/O. After 4 encodes in one quiet window it pauses 10 s. **Worst-case wait for a request:** one encode, i.e. a request
-that arrives just after the worker took the model waits for that chunk (at most 2048 tokens) to finish. Measured on the
+that arrives just after the worker took the model waits for that chunk (at most 512 tokens on CPU) to finish. Measured on the
 synthetic test model (CPU, 1 thread): 86 tokens about 35 ms, 2048 tokens about 2.0-2.2 s. **Measured on the reference
 model** (Qwen3-4B-Instruct-2507 Q4_K_M, CPU, 8 threads, Strix Halo, one run, CPU otherwise lightly loaded): a 512-token
-chunk 8.4 s, a 2048-token chunk 43.5 s. So on a CPU server a request can wait up to about 45 s behind one maximal
-background encode, and about 8 s behind a `symbol-512` / `lines-512` chunk (at most 512 tokens): keep chunks small.
+chunk 8.35 s, a 2048-token chunk 43.5 s. With the 512-token CPU cap the worst-case request wait on that model and
+machine is therefore about **8.4 s** (the 2048-token figure is why the cap exists). Other models, thread counts and
+hardware are **unmeasured**; the wait scales roughly with model size and chunk length.
 The quiet-period and window clocks are monotonic (`Stopwatch`), so a wall-clock step never shortens or extends them. Transient memory per encode is about twice the chunk's F32
 K/V (the encode cache plus the host copy), e.g. about 1 GiB for 2048 tokens of an 8B model. The chunk is tokenised again with `ChunkTokenization.Encode` (ruling 21: the wire path's tokenisation), its key
 is recomputed with the served model's identity (an item whose key no longer matches, e.g. after a model swap, is
@@ -397,7 +400,7 @@ inherited permissions.
 `too_large`), `dotllm_chunk_store_evictions_total`, `dotllm_chunk_store_skips_total{reason}` (the admission reasons:
 `no_store`, `volatile`, `denied_path`, `source_unreadable`, `secret_content`, `backend_not_writable`, `too_long`,
 `not_seen_twice`, `index_only`, `writes_disabled`, `budget_exhausted`, `queue_full`, `namespace_queue_share`,
-`request_cap`, `over_budget`) and the gauge `dotllm_chunk_store_queue_depth`.
+`request_cap`, `over_budget`, `too_large_for_cpu`) and the gauge `dotllm_chunk_store_queue_depth`.
 
 **Known limits (multi-tenant).** Isolation between API keys stops at fairness: (a) the queue is shared (each namespace
 may hold at most 64 of its 256 items, one request at most 16); (b) the sighting table is shared (each namespace at most
