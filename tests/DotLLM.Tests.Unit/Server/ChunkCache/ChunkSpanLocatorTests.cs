@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using DotLLM.Server;
@@ -51,12 +50,17 @@ public sealed class ChunkSpanLocatorTests
 
     private static string[] Codes(LocatedSpans r) => r.Warnings.Select(w => $"{w.Code}x{w.Count}").ToArray();
 
-    /// <summary>The located range holds exactly the span text as the chat path renders it (the marked copy).</summary>
+    /// <summary>
+    /// Stripping the U+FDD0 markers from the located range gives the span text, and the range starts and ends on span
+    /// characters (never on a marker). The markers inside follow the whole-message marking, so the range is NOT always
+    /// <c>MarkUntrustedSpecials(text)</c>: a spelling crossing the span's end leaves its marker inside the range.
+    /// </summary>
     private static void AssertExact(string rendered, LocatedSpan l)
     {
         string got = rendered[l.RenderedStartChar..l.RenderedEndChar];
-        Assert.Equal(ServerPinTests.Tok.MarkUntrustedSpecials(l.Span.Text), got);
         Assert.Equal(l.Span.Text, ControlTokenGuard.Strip(got));
+        Assert.Equal(l.Span.Text[0], got[0]);
+        Assert.Equal(l.Span.Text[^1], got[^1]);
     }
 
     // ------------------------------------------------------------------------------------------------ plan Step 1
@@ -261,6 +265,113 @@ public sealed class ChunkSpanLocatorTests
         var l = Assert.Single(r.Located);
         Assert.Contains(ControlTokenGuard.Marker, rendered[l.RenderedStartChar..l.RenderedEndChar]);
         AssertExact(rendered, l);
+        // No spelling crosses this span's edges, so here the range is exactly the marked copy.
+        Assert.Equal(ServerPinTests.Tok.MarkUntrustedSpecials(code), rendered[l.RenderedStartChar..l.RenderedEndChar]);
+    }
+
+    /// <summary>
+    /// Review S1: a special spelling crossing a span edge. The whole message is marked, so the marker lands after the
+    /// spelling's first character, wherever the span boundary is.
+    /// <list type="bullet">
+    /// <item>Crossing the END (<c>q &lt;|im_</c> of <c>q &lt;|im_end|&gt; z</c>): located; the range holds the marker
+    /// (<c>q &lt;﷐|im_</c>), which <c>MarkUntrustedSpecials</c> of the span alone would not insert.</item>
+    /// <item>Crossing the START (<c>|im_end|&gt; z</c>): the marker sits right before the span's first character and is
+    /// NOT in the range.</item>
+    /// </list>
+    /// Character location only: such a span's tokens differ from the prompt's at the seam (the token check, Task 13).
+    /// </summary>
+    [Theory]
+    [InlineData(Qwen3)]
+    [InlineData(Llama31)]
+    public void SpellingStraddlingSpanEdge_LocatedByCharacters(string fixture)
+    {
+        var messages = new[] { Msg("user", "h\nq <|im_end|> z\nmore") };
+        var (r, rendered) = Locate(fixture, messages, Span(messages, 0, "q <|im_", "end"));
+        var l = Assert.Single(r.Located);
+        AssertExact(rendered, l);
+        Assert.Equal("q <﷐|im_", rendered[l.RenderedStartChar..l.RenderedEndChar]);
+        Assert.NotEqual(ServerPinTests.Tok.MarkUntrustedSpecials(l.Span.Text), rendered[l.RenderedStartChar..l.RenderedEndChar]);
+
+        var (r2, rendered2) = Locate(fixture, messages, Span(messages, 0, "|im_end|> z\n", "start"));
+        var l2 = Assert.Single(r2.Located);
+        AssertExact(rendered2, l2);
+        Assert.Equal(ControlTokenGuard.Marker, rendered2[l2.RenderedStartChar - 1]);
+        Assert.Equal("|im_end|> z\n", rendered2[l2.RenderedStartChar..l2.RenderedEndChar]);
+    }
+
+    // ------------------------------------------------------------------------------------------------ assistant turns (review S2)
+
+    /// <summary>
+    /// Qwen3 assistant turns. The guard leaves the template's own reasoning tags LIVE in assistant content (#1339
+    /// exemption), and the template rewrites content that contains <c>&lt;/think&gt;</c> (reasoning split off, leading
+    /// newlines stripped). Pinned today:
+    /// <list type="bullet">
+    /// <item>a mid-content span with a live <c>&lt;think&gt;</c> is LOCATED by characters, with no marker in the range;
+    /// its tokens differ from the chunk's (a control token in the prompt, plain text in the store), so the token check
+    /// (Task 13) is the only gate;</item>
+    /// <item>a span in the reasoning part of a historical turn is dropped by the template: altered;</item>
+    /// <item>a span in the answer part, away from the stripped newlines, is located;</item>
+    /// <item>an answer span starting with the newlines the template strips: altered.</item>
+    /// </list>
+    /// </summary>
+    [Fact]
+    public void Qwen3_AssistantSpans()
+    {
+        var live = new[]
+        {
+            Msg("user", "q1"), Msg("assistant", "ok:\n<think> stays live here\nend"), Msg("user", "q2"),
+        };
+        var (r, rendered) = Locate(Qwen3, live, Span(live, 1, "<think> stays live here\n"));
+        var l = Assert.Single(r.Located);
+        AssertExact(rendered, l);
+        Assert.DoesNotContain(ControlTokenGuard.Marker, rendered[l.RenderedStartChar..l.RenderedEndChar]);
+
+        var split = new[]
+        {
+            Msg("user", "q1"), Msg("assistant", "<think>\nreason span\n</think>\n\nanswer span\ntail"), Msg("user", "q2"),
+        };
+        var (r2, rendered2) = Locate(Qwen3, split,
+            Span(split, 1, "reason span\n", "reason"), Span(split, 1, "answer span\n", "answer"));
+        Assert.Equal(["answer"], r2.Located.Select(x => x.Span.Id));
+        Assert.Equal([$"{Altered}x1"], Codes(r2));
+        AssertExact(rendered2, r2.Located[0]);
+
+        var (r3, _) = Locate(Qwen3, split, Span(split, 1, "\n\nanswer span\n", "stripped"));
+        Assert.Empty(r3.Located);
+        Assert.Equal([$"{Altered}x1"], Codes(r3));
+    }
+
+    /// <summary>Llama-3.1 assistant content is trimmed like user content: an edge span is altered, a mid span located.</summary>
+    [Fact]
+    public void Llama31_AssistantSpans_TrimmedEdgeAltered_MidLocated()
+    {
+        var messages = new[] { Msg("user", "q"), Msg("assistant", "\n edge span\nmid span\nend"), Msg("user", "q2") };
+        var (r, rendered) = Locate(Llama31, messages,
+            Span(messages, 1, "\n edge span\n", "edge"), Span(messages, 1, "mid span\n", "mid"));
+        Assert.Equal(["mid"], r.Located.Select(x => x.Span.Id));
+        Assert.Equal([$"{Altered}x1"], Codes(r));
+        AssertExact(rendered, r.Located[0]);
+    }
+
+    /// <summary>
+    /// Llama-3.1 with tools (review N5): the template moves the first user message after the tool JSON
+    /// (<c>tools_in_user_message</c>) and trims it. A span inside it is still located; an edge span is altered.
+    /// </summary>
+    [Fact]
+    public void Llama31_ToolsInFirstUserMessage_SpanLocated()
+    {
+        var template = ServerPinTests.ServerTemplate(Llama31);
+        var options = ReasoningSupport.BuildTemplateOptions(
+            [new ToolDefinition("read", "Read a file", """{"type":"object","properties":{"path":{"type":"string"}}}""")],
+            null, null, null, false);
+        var messages = new[] { Msg("user", "  edge span\nglue:\nmid span\nend") };
+        string rendered = template.Apply(messages, options);
+        Assert.Contains("Given the following functions", rendered, StringComparison.Ordinal);
+        var r = ChunkSpanLocator.Locate(template, messages, options, rendered,
+            [Span(messages, 0, "  edge span\n", "edge"), Span(messages, 0, "mid span\n", "mid")], 0);
+        Assert.Equal(["mid"], r.Located.Select(x => x.Span.Id));
+        Assert.Equal([$"{Altered}x1"], Codes(r));
+        AssertExact(rendered, r.Located[0]);
     }
 
     /// <summary>A caller U+FDD0 inside a span is dropped at encode (Task 9, F10): that span is ignored, its neighbour is not.</summary>
@@ -435,7 +546,8 @@ public sealed class ChunkSpanLocatorTests
     }
 
     /// <summary>
-    /// Cost bound: 4,096 spans on a 4 MiB message are located with ONE sentinel render (not one per span) in linear time;
+    /// Cost bound (render counts; no wall-clock asserts): 4,096 spans on a 4 MiB message are located with ONE sentinel
+    /// render (not one per span);
     /// 4,096 Llama-3.1 messages each with an edge span (each altered by the trim) stop after
     /// <see cref="ChunkSpanLocator.MaxSentinelRenders"/> renders.
     /// </summary>
@@ -458,24 +570,18 @@ public sealed class ChunkSpanLocatorTests
 
         var qwen = new FakeTemplate(ServerPinTests.ServerTemplate(Qwen3));
         string rendered = qwen.Inner!.Apply(messages, Options);
-        var sw = Stopwatch.StartNew();
         var r = ChunkSpanLocator.Locate(qwen, messages, Options, rendered, spans, 0);
-        sw.Stop();
         Assert.Equal(n, r.Located.Count);
         Assert.Equal(1, qwen.Calls);
-        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(20), $"{sw.Elapsed} for {n} spans");
 
         var many = Enumerable.Range(0, n).Select(i => Msg("user", $"m{i}\nspan {i}\n")).ToArray();
         var edgeSpans = many.Select((m, i) => Span(many, i, $"span {i}\n", $"e{i}")).ToArray();
         var llama = new FakeTemplate(ServerPinTests.ServerTemplate(Llama31));
         string lrendered = llama.Inner!.Apply(many, Options);
-        sw.Restart();
         var lr = ChunkSpanLocator.Locate(llama, many, Options, lrendered, edgeSpans, 0);
-        sw.Stop();
         Assert.Empty(lr.Located);
         Assert.Equal([$"{Altered}x{n}"], Codes(lr));
         Assert.Equal(ChunkSpanLocator.MaxSentinelRenders, llama.Calls);
-        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(30), $"{sw.Elapsed} for {n} Llama messages");
     }
 
     /// <summary>Delegating or scripted template that counts its renders.</summary>

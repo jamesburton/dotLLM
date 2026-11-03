@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using DotLLM.Tokenizers;
@@ -7,8 +8,11 @@ namespace DotLLM.Server.ChunkCache;
 /// <summary>A span located in the rendered prompt.</summary>
 /// <param name="Span">The accepted annotation (from <see cref="ChunkAnnotationParser"/>).</param>
 /// <param name="RenderedStartChar">First UTF-16 char of the span in the rendered prompt string.</param>
-/// <param name="RenderedEndChar">One past its last char. <c>rendered[start..end]</c> is the span text as the chat path
-/// renders it: the text itself, with U+FDD0 markers inside any special-token spelling (#1339).</param>
+/// <param name="RenderedEndChar">One past its last char. Stripping the U+FDD0 markers (#1339) from
+/// <c>rendered[start..end]</c> gives the span text, and the range starts and ends on span characters. The markers inside
+/// follow the marking of the whole message, so the range is not always <c>MarkUntrustedSpecials(text)</c>: a special
+/// spelling that crosses the span's end leaves its marker inside the range. Equal characters are not equal tokens at
+/// the edges; the token check is the caller's.</param>
 internal sealed record LocatedSpan(ChunkSpanRef Span, int RenderedStartChar, int RenderedEndChar);
 
 /// <summary>The result of <see cref="ChunkSpanLocator.Locate(IChatTemplate, IReadOnlyList{ChatMessage}, ChatTemplateOptions, string, IReadOnlyList{ChunkSpanRef}, int)"/>.</summary>
@@ -33,8 +37,10 @@ internal sealed record LocatedSpans(IReadOnlyList<LocatedSpan> Located, IReadOnl
 /// caught by the comparison: the sentinel is not whitespace, so the trim happens in the real prompt only.
 /// </para>
 /// <para>
-/// <b>Comparison.</b> The real prompt holds the <i>marked</i> span text (special-token spellings carry U+FDD0, #1339),
-/// so U+FDD0 is skipped on both sides (ruling 20). A span whose own text contains U+FDD0 is ignored: the marker is
+/// <b>Comparison.</b> The real prompt holds caller text marked as a whole message (U+FDD0 after the first character of
+/// each special-token spelling, #1339), so U+FDD0 is skipped on both sides (ruling 20); stripping the markers from a
+/// located range gives the span text. Assistant content keeps the template's reasoning tags live (unmarked): such a span
+/// is located by characters while its tokens differ, so the caller's token check decides reuse. A span whose own text contains U+FDD0 is ignored: the marker is
 /// dropped at encode (Task 9, F10), so the span's text is not what the prompt's tokens encode.
 /// </para>
 /// <para>
@@ -307,6 +313,7 @@ internal static class ChunkSpanLocator
         foreach (int k in order)
         {
             sb.Append(s, at, pos[k] - at);
+            Debug.Assert(!spans[k].Text.Contains(Marker), "a span with U+FDD0 must be ignored before Walk (its proof relies on it)");
             aS[k] = sb.Length;
             sb.Append(spans[k].Text);
             bS[k] = sb.Length;
@@ -322,7 +329,10 @@ internal static class ChunkSpanLocator
     /// </summary>
     private static bool Walk(string r, string t, List<int> order, int[] aS, int[] bS, int[] startR, int[] endR, bool[] proven)
     {
-        // From the start. Span texts carry no marker, so every span char is matched, never skipped.
+        // From the start. CORRECTNESS DEPENDS ON span texts carrying no U+FDD0 (spans with one are ignored before any
+        // render): every span char of t is then matched, never skipped, so the first and last span chars are always
+        // visited at aS and bS - 1, and a span is proven only when all its chars matched. Markers in r are skipped
+        // before a match, so a recorded start is never a marker.
         int i = 0, j = 0, ps = 0, pe = 0;
         while (true)
         {
