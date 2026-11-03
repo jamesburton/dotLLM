@@ -397,7 +397,7 @@ inherited permissions.
 `too_large`), `dotllm_chunk_store_evictions_total`, `dotllm_chunk_store_skips_total{reason}` (the admission reasons:
 `no_store`, `volatile`, `denied_path`, `source_unreadable`, `secret_content`, `backend_not_writable`, `too_long`,
 `not_seen_twice`, `index_only`, `writes_disabled`, `budget_exhausted`, `queue_full`, `namespace_queue_share`,
-`request_cap`) and the gauge `dotllm_chunk_store_queue_depth`.
+`request_cap`, `over_budget`) and the gauge `dotllm_chunk_store_queue_depth`.
 
 **Known limits (multi-tenant).** Isolation between API keys stops at fairness: (a) the queue is shared (each namespace
 may hold at most 64 of its 256 items, one request at most 16); (b) the sighting table is shared (each namespace at most
