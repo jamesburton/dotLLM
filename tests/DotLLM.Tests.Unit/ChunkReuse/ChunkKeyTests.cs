@@ -8,7 +8,7 @@ namespace DotLLM.Tests.Unit.ChunkReuse;
 /// <summary>
 /// Content-addressed chunk key (<see cref="ChunkKey"/>, scheme <c>chunk-key/v4</c>) and store namespaces
 /// (<see cref="ChunkNamespace"/>). Pure: no store, no model. The store-side checks (a changed key is a miss) are in
-/// <see cref="ChunkStoreTests"/>.
+/// <c>ChunkStoreTests</c>.
 /// </summary>
 public sealed class ChunkKeyTests
 {
