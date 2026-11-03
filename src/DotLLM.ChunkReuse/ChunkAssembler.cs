@@ -5,10 +5,17 @@ using DotLLM.Core.Models;
 namespace DotLLM.ChunkReuse;
 
 /// <summary>
-/// Writes cached chunks into a KV-cache back to back, starting at the cache's current length, re-rotating each chunk's keys
-/// from its encoded positions <c>0..n-1</c> to its new offset (<see cref="RopeShift"/>). Values are copied unchanged. The
-/// result is the E1 "naive concatenation" cache: per-chunk KV with correct positions but no cross-chunk attention.
+/// Writes cached chunks into a KV-cache, re-rotating each chunk's keys from its encoded positions <c>0..n-1</c> to its new position
+/// (<see cref="RopeShift"/>); values are copied unchanged. <see cref="Assemble(IKvCache, IReadOnlyList{ChunkKvEntry}, string)"/> places
+/// chunks back to back from the cache's current length: the E1 "naive concatenation" cache (per-chunk KV with correct positions but no
+/// cross-chunk attention). <see cref="AssembleAt(IKvCache, IReadOnlyList{ChunkKvEntry}, ReadOnlySpan{int}, string, ReadOnlySpan{int})"/>
+/// places them at given positions, leaving holes (glue, misses) for a later recompute: the applied-reuse form.
 /// </summary>
+/// <remarks>
+/// The assembler is storage-agnostic: every row moves through the <see cref="IChunkBackend"/> (host F32 rows in and out, stored in whatever
+/// element type the destination uses; <see cref="IPositionedHostKvCache"/> on Vulkan). Which destinations are accepted is the backend's
+/// decision (<see cref="IChunkBackend.RequireCache"/>).
+/// </remarks>
 public sealed class ChunkAssembler
 {
     private readonly ModelConfig _config;
@@ -54,19 +61,109 @@ public sealed class ChunkAssembler
     /// (device or allocation error) rolls the cache back to its start length. Entries are not modified, so the same entry may appear
     /// several times.
     /// </summary>
-    /// <param name="destination">A cache the backend accepts (<see cref="IChunkBackend.RequireCache"/>; CPU: an exact host-F32 <c>SimpleKvCache</c>).</param>
+    /// <param name="destination">A cache the backend accepts (<see cref="IChunkBackend.RequireCache"/>).</param>
     /// <param name="chunks">Chunks to place, in order.</param>
     /// <param name="expectedFingerprint">Fingerprint every chunk must carry (ordinal comparison).</param>
-    /// <exception cref="NotSupportedException">The backend cannot write the destination exactly, or the layer map differs.</exception>
+    /// <exception cref="NotSupportedException">The backend cannot write the destination, or the layer map differs.</exception>
     /// <exception cref="ArgumentException">A chunk has the wrong fingerprint or backend, is empty, has the wrong shape, or the chunks do not fit.</exception>
     public void Assemble(IKvCache destination, IReadOnlyList<ChunkKvEntry> chunks, string expectedFingerprint)
+        => PlaceHost(destination, chunks, ReadOnlySpan<int>.Empty, explicitPositions: false, expectedFingerprint, ReadOnlySpan<int>.Empty);
+
+    /// <summary>
+    /// As <see cref="Assemble(IKvCache, IReadOnlyList{ChunkKvEntry}, string)"/>, for chunks still held in their encode caches: the rows
+    /// are copied cache to cache (<see cref="IChunkBackend.CopyRows"/>; on Vulkan device to device), then the keys are re-rotated by the
+    /// offset. Fingerprint, backend tag, capacity, disposal and the source caches' type, layers, strides and lengths are validated before
+    /// anything is written. A source cache on another device cannot be detected up front (no public device identity on
+    /// <c>VulkanKvCache</c>); it, and any device error, fails during the copy and the destination is rolled back to its start length.
+    /// </summary>
+    /// <param name="destination">A cache the backend accepts.</param>
+    /// <param name="chunks">Resident chunks to place, in order; they are not modified.</param>
+    /// <param name="expectedFingerprint">Fingerprint every chunk must carry (ordinal comparison).</param>
+    /// <exception cref="NotSupportedException">The backend cannot write the destination or read a source, or the layer map differs.</exception>
+    /// <exception cref="ArgumentException">A chunk has the wrong fingerprint or backend, the wrong shape, or the chunks do not fit.</exception>
+    public void Assemble(IKvCache destination, IReadOnlyList<ResidentChunkKvEntry> chunks, string expectedFingerprint)
+        => PlaceResident(destination, chunks, ReadOnlySpan<int>.Empty, explicitPositions: false, expectedFingerprint, ReadOnlySpan<int>.Empty);
+
+    /// <summary>
+    /// Places one chunk at <paramref name="position"/> (see <see cref="AssembleAt(IKvCache, IReadOnlyList{ChunkKvEntry}, ReadOnlySpan{int}, string, ReadOnlySpan{int})"/>).
+    /// </summary>
+    /// <param name="destination">A cache the backend accepts.</param>
+    /// <param name="position">Target position of the chunk's first row; at least <see cref="IKvCache.CurrentLength"/>.</param>
+    /// <param name="entry">The chunk.</param>
+    /// <param name="expectedFingerprint">Fingerprint the chunk must carry (ordinal comparison).</param>
+    /// <param name="promptTokens">When not empty: the destination sequence's token ids by position; the chunk's tokens must equal
+    /// <c>promptTokens[position .. position + n)</c>.</param>
+    /// <exception cref="NotSupportedException">The backend cannot write the destination, or the layer map differs.</exception>
+    /// <exception cref="ArgumentException">The chunk is refused (fingerprint, backend, shape, tokens), the position is below the current
+    /// length, or the chunk does not fit. Nothing is written.</exception>
+    public void AssembleAt(IKvCache destination, int position, ChunkKvEntry entry, string expectedFingerprint, ReadOnlySpan<int> promptTokens = default)
+        => PlaceHost(destination, [entry], [position], explicitPositions: true, expectedFingerprint, promptTokens);
+
+    /// <summary>
+    /// Places one resident chunk at <paramref name="position"/> (see
+    /// <see cref="AssembleAt(IKvCache, IReadOnlyList{ResidentChunkKvEntry}, ReadOnlySpan{int}, string, ReadOnlySpan{int})"/>).
+    /// </summary>
+    /// <param name="destination">A cache the backend accepts.</param>
+    /// <param name="position">Target position of the chunk's first row; at least <see cref="IKvCache.CurrentLength"/>.</param>
+    /// <param name="entry">The resident chunk; not modified.</param>
+    /// <param name="expectedFingerprint">Fingerprint the chunk must carry (ordinal comparison).</param>
+    /// <param name="promptTokens">When not empty: the destination sequence's token ids by position, checked against the chunk's tokens.</param>
+    /// <exception cref="NotSupportedException">The backend cannot write the destination or read the source, or the layer map differs.</exception>
+    /// <exception cref="ArgumentException">The chunk is refused, the position is below the current length, or the chunk does not fit.</exception>
+    /// <exception cref="ObjectDisposedException">The entry was disposed.</exception>
+    public void AssembleAt(IKvCache destination, int position, ResidentChunkKvEntry entry, string expectedFingerprint, ReadOnlySpan<int> promptTokens = default)
+        => PlaceResident(destination, [entry], [position], explicitPositions: true, expectedFingerprint, promptTokens);
+
+    /// <summary>
+    /// Places <paramref name="chunks"/> at <paramref name="positions"/>, leaving the rows between them (holes) unwritten: chunk <c>c</c>'s rows
+    /// go to <c>[positions[c], positions[c] + n_c)</c> and its keys are re-rotated by <c>positions[c]</c> (entries are encoded at
+    /// <c>0..n-1</c>). Positions must be ascending and non-overlapping, and the first at least <see cref="IKvCache.CurrentLength"/>: rows
+    /// already in the cache are never overwritten, and rows in <c>[CurrentLength, positions[0])</c> and in every hole keep their previous
+    /// content. On success <c>CurrentLength = positions[^1] + n_last</c>; holes below it are stale until the caller recomputes them.
+    /// </summary>
+    /// <remarks>
+    /// Atomic: the destination, every chunk (fingerprint, backend tag, shape, tokens) and every position are validated before the first
+    /// write, so a refused call leaves the cache unchanged, and only rows inside each entry are read. A failure while writing (device or
+    /// allocation error) rolls the cache back to its start length; rows at or above it may then hold partial data but are outside the cache.
+    /// </remarks>
+    /// <param name="destination">A cache the backend accepts.</param>
+    /// <param name="chunks">Chunks to place, ascending by position.</param>
+    /// <param name="positions">Target position of each chunk's first row; same count as <paramref name="chunks"/>.</param>
+    /// <param name="expectedFingerprint">Fingerprint every chunk must carry (ordinal comparison).</param>
+    /// <param name="promptTokens">When not empty: the destination sequence's token ids by position; every chunk's tokens must equal
+    /// <c>promptTokens[positions[c] .. positions[c] + n_c)</c>, so a chunk never lands on other text.</param>
+    /// <exception cref="NotSupportedException">The backend cannot write the destination, or the layer map differs.</exception>
+    /// <exception cref="ArgumentException">A chunk is refused, the positions are not ascending and disjoint from each other and from the
+    /// cached rows, or the chunks do not fit. Nothing is written.</exception>
+    public void AssembleAt(IKvCache destination, IReadOnlyList<ChunkKvEntry> chunks, ReadOnlySpan<int> positions, string expectedFingerprint,
+        ReadOnlySpan<int> promptTokens = default)
+        => PlaceHost(destination, chunks, positions, explicitPositions: true, expectedFingerprint, promptTokens);
+
+    /// <summary>
+    /// As <see cref="AssembleAt(IKvCache, IReadOnlyList{ChunkKvEntry}, ReadOnlySpan{int}, string, ReadOnlySpan{int})"/>, for resident chunks:
+    /// rows are copied cache to cache (<see cref="IChunkBackend.CopyRows"/>; on Vulkan device to device), then the keys are re-rotated.
+    /// </summary>
+    /// <param name="destination">A cache the backend accepts.</param>
+    /// <param name="chunks">Resident chunks to place, ascending by position; they are not modified.</param>
+    /// <param name="positions">Target position of each chunk's first row.</param>
+    /// <param name="expectedFingerprint">Fingerprint every chunk must carry (ordinal comparison).</param>
+    /// <param name="promptTokens">When not empty: the destination sequence's token ids by position, checked against every chunk's tokens.</param>
+    /// <exception cref="NotSupportedException">The backend cannot write the destination or read a source, or the layer map differs.</exception>
+    /// <exception cref="ArgumentException">A chunk is refused, the positions are invalid, or the chunks do not fit. Nothing is written.</exception>
+    /// <exception cref="ObjectDisposedException">An entry was disposed. Nothing is written.</exception>
+    public void AssembleAt(IKvCache destination, IReadOnlyList<ResidentChunkKvEntry> chunks, ReadOnlySpan<int> positions, string expectedFingerprint,
+        ReadOnlySpan<int> promptTokens = default)
+        => PlaceResident(destination, chunks, positions, explicitPositions: true, expectedFingerprint, promptTokens);
+
+    private void PlaceHost(IKvCache destination, IReadOnlyList<ChunkKvEntry> chunks, ReadOnlySpan<int> positions, bool explicitPositions,
+        string expectedFingerprint, ReadOnlySpan<int> promptTokens)
     {
         ArgumentNullException.ThrowIfNull(chunks);
-        (IPerLayerKvCache perLayer, int start) = Validate(destination, chunks.Count, expectedFingerprint, c =>
+        (IPerLayerKvCache perLayer, int start, int[] at) = Validate(destination, chunks.Count, expectedFingerprint, c =>
         {
             ChunkKvEntry chunk = chunks[c] ?? throw new ArgumentException($"Chunk {c} is null.", nameof(chunks));
             return (chunk.ModelFingerprint, chunk.Backend, chunk.TokenIds?.Length ?? 0);
-        });
+        }, positions, explicitPositions);
         int layers = perLayer.LayerCount;
         for (int c = 0; c < chunks.Count; c++)
         {
@@ -82,20 +179,20 @@ public sealed class ChunkAssembler
                     throw new ArgumentException(
                         $"Chunk {c} layer {l}: expected {expected} K and V floats ({n} tokens x stride {perLayer.KvStrideOf(l)}).", nameof(chunks));
             }
+            CheckTokens(c, at[c], chunk.TokenIds, promptTokens);
         }
 
-        int offset = start;
         try
         {
-            foreach (ChunkKvEntry chunk in chunks)
+            for (int c = 0; c < chunks.Count; c++)
             {
-                int n = chunk.TokenIds.Length;
+                ChunkKvEntry chunk = chunks[c];
+                int offset = at[c], n = chunk.TokenIds.Length;
                 for (int l = 0; l < layers; l++)
                     _backend.WriteRows(destination, l, offset, chunk.KeysPerLayer[l], chunk.ValuesPerLayer[l]);
                 // Keys were encoded at 0..n-1; rotate the placed rows by the offset (NoPE layers are skipped by the backend).
                 if (offset != 0)
                     _backend.ShiftKeys(destination, offset, n, offset, _rope);
-                offset += n;
             }
         }
         catch
@@ -106,27 +203,16 @@ public sealed class ChunkAssembler
         }
     }
 
-    /// <summary>
-    /// As <see cref="Assemble(IKvCache, IReadOnlyList{ChunkKvEntry}, string)"/>, for chunks still held in their encode caches: the rows
-    /// are copied cache to cache (<see cref="IChunkBackend.CopyRows"/>; on Vulkan device to device), then the keys are re-rotated by the
-    /// offset. Fingerprint, backend tag, capacity, disposal and the source caches' type, layers, strides and lengths are validated before
-    /// anything is written. A source cache on another device cannot be detected up front (no public device identity on
-    /// <c>VulkanKvCache</c>); it, and any device error, fails during the copy and the destination is rolled back to its start length.
-    /// </summary>
-    /// <param name="destination">A cache the backend accepts.</param>
-    /// <param name="chunks">Resident chunks to place, in order; they are not modified.</param>
-    /// <param name="expectedFingerprint">Fingerprint every chunk must carry (ordinal comparison).</param>
-    /// <exception cref="NotSupportedException">The backend cannot write the destination or read a source exactly, or the layer map differs.</exception>
-    /// <exception cref="ArgumentException">A chunk has the wrong fingerprint or backend, the wrong shape, or the chunks do not fit.</exception>
-    public void Assemble(IKvCache destination, IReadOnlyList<ResidentChunkKvEntry> chunks, string expectedFingerprint)
+    private void PlaceResident(IKvCache destination, IReadOnlyList<ResidentChunkKvEntry> chunks, ReadOnlySpan<int> positions, bool explicitPositions,
+        string expectedFingerprint, ReadOnlySpan<int> promptTokens)
     {
         ArgumentNullException.ThrowIfNull(chunks);
-        (IPerLayerKvCache perLayer, int start) = Validate(destination, chunks.Count, expectedFingerprint, c =>
+        (IPerLayerKvCache perLayer, int start, int[] at) = Validate(destination, chunks.Count, expectedFingerprint, c =>
         {
             ResidentChunkKvEntry chunk = chunks[c] ?? throw new ArgumentException($"Chunk {c} is null.", nameof(chunks));
             ObjectDisposedException.ThrowIf(chunk.IsDisposed, chunk);
             return (chunk.ModelFingerprint, chunk.Backend, chunk.Length);
-        });
+        }, positions, explicitPositions);
         int layers = perLayer.LayerCount;
         for (int c = 0; c < chunks.Count; c++)
         {
@@ -144,19 +230,19 @@ public sealed class ChunkAssembler
             }
             if (chunk.Cache.CurrentLength < chunk.Length)
                 throw new ArgumentException($"Chunk {c}'s cache holds {chunk.Cache.CurrentLength} rows for {chunk.Length} tokens.", nameof(chunks));
+            CheckTokens(c, at[c], chunk.TokenIds, promptTokens);
         }
 
-        int offset = start;
         try
         {
-            foreach (ResidentChunkKvEntry chunk in chunks)
+            for (int c = 0; c < chunks.Count; c++)
             {
-                int n = chunk.Length;
+                ResidentChunkKvEntry chunk = chunks[c];
+                int offset = at[c], n = chunk.Length;
                 for (int l = 0; l < layers; l++)
                     _backend.CopyRows(chunk.Cache, l, 0, destination, offset, n);
                 if (offset != 0)
                     _backend.ShiftKeys(destination, offset, n, offset, _rope);
-                offset += n;
             }
         }
         catch
@@ -166,10 +252,23 @@ public sealed class ChunkAssembler
         }
     }
 
-    // Checks shared by both forms: the backend vets the destination; the layer map and strides; per chunk the fingerprint, the backend tag
-    // (a mismatch is a miss, never a silent cross-backend placement) and non-emptiness; the total capacity.
-    private (IPerLayerKvCache PerLayer, int Start) Validate(IKvCache destination, int count, string expectedFingerprint,
-        Func<int, (string Fingerprint, string Backend, int Tokens)> describe)
+    // A chunk placed over a prompt must be the prompt's own tokens at that position (else it is other text: never placed).
+    private static void CheckTokens(int c, int position, ReadOnlySpan<int> chunkTokens, ReadOnlySpan<int> promptTokens)
+    {
+        if (promptTokens.IsEmpty)
+            return;
+        if ((long)position + chunkTokens.Length > promptTokens.Length)
+            throw new ArgumentException(
+                $"Chunk {c} at position {position} ({chunkTokens.Length} tokens) runs past the {promptTokens.Length} prompt tokens.", "chunks");
+        if (!chunkTokens.SequenceEqual(promptTokens.Slice(position, chunkTokens.Length)))
+            throw new ArgumentException($"Chunk {c}'s token ids differ from the prompt's tokens at position {position}.", "chunks");
+    }
+
+    // Checks shared by every form: the backend vets the destination; the layer map and strides; per chunk the fingerprint, the backend tag
+    // (a mismatch is a miss, never a silent cross-backend placement) and non-emptiness; the positions (running offsets from the current
+    // length, or explicit ones that are ascending, disjoint and at or after the current length); the capacity.
+    private (IPerLayerKvCache PerLayer, int Start, int[] Positions) Validate(IKvCache destination, int count, string expectedFingerprint,
+        Func<int, (string Fingerprint, string Backend, int Tokens)> describe, ReadOnlySpan<int> positions, bool explicitPositions)
     {
         ArgumentNullException.ThrowIfNull(destination);
         ArgumentNullException.ThrowIfNull(expectedFingerprint);
@@ -187,8 +286,12 @@ public sealed class ChunkAssembler
             if (perLayer.KvStrideOf(l) % headDim != 0)
                 throw new ArgumentException($"Layer {l} KV stride {perLayer.KvStrideOf(l)} is not a multiple of head dim {headDim}.", nameof(destination));
         }
+        if (explicitPositions && positions.Length != count)
+            throw new ArgumentException($"{positions.Length} positions for {count} chunks.", nameof(positions));
+
         int start = destination.CurrentLength;
-        long total = start;
+        int[] at = new int[count];
+        long next = start; // the first position the next chunk may use
         for (int c = 0; c < count; c++)
         {
             (string fingerprint, string backend, int n) = describe(c);
@@ -200,10 +303,20 @@ public sealed class ChunkAssembler
                     + "convert it explicitly or treat it as a miss.", "chunks");
             if (n == 0)
                 throw new ArgumentException($"Chunk {c} is empty.", "chunks");
-            total += n;
+            long position = next;
+            if (explicitPositions)
+            {
+                position = positions[c];
+                if (position < next)
+                    throw new ArgumentException(c == 0
+                        ? $"Chunk 0 position {position} is below the destination's current length {start}; cached rows are never overwritten."
+                        : $"Chunk {c} position {position} overlaps or precedes chunk {c - 1}, which ends at {next}.", nameof(positions));
+            }
+            at[c] = (int)position;
+            next = position + n;
         }
-        if (total > destination.MaxLength)
-            throw new ArgumentException($"Chunks need positions up to {total - 1} but the destination holds {destination.MaxLength}.", "chunks");
-        return (perLayer, start);
+        if (next > destination.MaxLength)
+            throw new ArgumentException($"Chunks need positions up to {next - 1} but the destination holds {destination.MaxLength}.", "chunks");
+        return (perLayer, start, at);
     }
 }
