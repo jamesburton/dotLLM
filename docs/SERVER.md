@@ -1185,7 +1185,7 @@ Prompt caching is **enabled by default** in both `chat` and `serve` commands.
 | `--prompt-cache-step-keep` | 8 | Most `--prompt-cache-step` checkpoints kept (deepest first) |
 | `--chunk-cache` | off | Honour `chunk_cache` annotations on `/v1/chat/completions` and `/v1/messages` (chunk-level K/V reuse convention): `exact` (default) and `shadow`, output identical to the unannotated request, plus a `chunk_cache` report and `/metrics` counters (`dotllm_chunk_cache_chunks_total`, `dotllm_chunk_cache_tokens_total`). Off: annotations are ignored like any unknown field ([CHUNK_CACHE.md](CHUNK_CACHE.md)) |
 | `--chunk-cache-max-chunks` | 4096 | Most chunk annotations read per request (≥ 1, no upper bound); the rest are dropped with `chunk_too_many` without being read |
-| `--chunk-store` | none | With `--chunk-cache`: a chunk store (e.g. from `chunkcache build`) to look annotated chunks up in. Read-only (never written or created); a missing directory is reported as `chunk_store_unavailable` |
+| `--chunk-store` | none | With `--chunk-cache` (rejected without it): a chunk store (e.g. from `chunkcache build`) to look annotated chunks up in. Read-only (never written or created); a relative path is resolved at startup; a missing directory is reported as `chunk_store_unavailable` |
 
 ### API
 
