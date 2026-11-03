@@ -283,6 +283,13 @@ public sealed class ChunkCacheEndpointTests : IDisposable
         Assert.Equal(ChunkAuthFailure.None, failure);
         Assert.Equal(new ChunkCaller(true, ChunkNamespace.ForApiKey(KeyB)) { IsAdmin = true }, caller);
         Assert.DoesNotContain(caller.Namespace, caller.ToString(), StringComparison.Ordinal);
+
+        // Two X-API-Key values (HttpClient folds them into one line; a raw client can send two) are ambiguous: no key.
+        var two = new DefaultHttpContext();
+        two.Request.Headers["X-API-Key"] = new Microsoft.Extensions.Primitives.StringValues([KeyA, KeyB]);
+        Assert.Null(ChunkCacheAuth.PresentedKey(two.Request.Headers));
+        ChunkCacheAuth.Resolve(two, server.State.Options.ChunkCache, out var twoFailure);
+        Assert.Equal(ChunkAuthFailure.Unauthorized, twoFailure);
     }
 
     /// <summary>
