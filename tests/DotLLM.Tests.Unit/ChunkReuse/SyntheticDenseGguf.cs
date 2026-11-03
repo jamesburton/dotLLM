@@ -29,9 +29,14 @@ internal static class SyntheticDenseGguf
     /// exactly, and a context length of <see cref="ByteContext"/>: a whole-tool test model (chunkcache) that reads source files.
     /// </param>
     /// <param name="ropeDim">When positive, writes <c>rope.dimension_count</c> (partial rotary: only the leading dims of each head rotate).</param>
-    public static byte[] Build(string arch, int seed = 20261031, bool byteLevelVocab = false, int ropeDim = 0)
+    /// <param name="specials">Control tokens (type 3) appended after the base vocabulary, e.g. <c>&lt;think&gt;</c> (chunk-cache server tests).</param>
+    /// <param name="chatTemplate">Written as <c>tokenizer.chat_template</c> when given.</param>
+    public static byte[] Build(string arch, int seed = 20261031, bool byteLevelVocab = false, int ropeDim = 0,
+        IReadOnlyList<string>? specials = null, string? chatTemplate = null)
     {
-        int vocab = byteLevelVocab ? ByteVocab : Vocab;
+        specials ??= [];
+        int baseVocab = byteLevelVocab ? ByteVocab : Vocab;
+        int vocab = baseVocab + specials.Count;
         bool qkNorm = arch switch
         {
             "qwen3" => true,
@@ -62,10 +67,13 @@ internal static class SyntheticDenseGguf
         if (!byteLevelVocab)
             for (int i = 0; i < Vocab; i++)
                 tokens[i] = "t" + i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        tokens = [.. tokens, .. specials];
         w.AddString("tokenizer.ggml.model", "gpt2");
         w.AddStringArray("tokenizer.ggml.tokens", tokens);
-        w.AddInt32Array("tokenizer.ggml.token_type", Enumerable.Repeat(1, vocab).ToArray());
+        w.AddInt32Array("tokenizer.ggml.token_type", [.. Enumerable.Repeat(1, baseVocab), .. Enumerable.Repeat(3, specials.Count)]);
         w.AddStringArray("tokenizer.ggml.merges", []);
+        if (chatTemplate is not null)
+            w.AddString("tokenizer.chat_template", chatTemplate);
 
         Matrix(w, rng, "token_embd.weight", Hidden, vocab, 0.6f);
         Norm(w, rng, "output_norm.weight", Hidden);

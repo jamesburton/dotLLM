@@ -340,14 +340,21 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
 
         /// <summary>Turns on the <c>chunk_cache</c> wire convention (off by default; docs/CHUNK_CACHE.md).</summary>
         [CommandOption("--chunk-cache")]
-        [Description("Parse and validate chunk_cache annotations on /v1/chat/completions and /v1/messages (chunk-level K/V reuse convention, docs/CHUNK_CACHE.md); " +
-                     "reuse arrives with the next server tasks, so today no response changes. Off by default: annotations are ignored like any unknown field.")]
+        [Description("Honour chunk_cache annotations on /v1/chat/completions and /v1/messages (chunk-level K/V reuse convention, docs/CHUNK_CACHE.md): " +
+                     "policies exact (default) and shadow, whose output is identical to the unannotated request; responses gain a chunk_cache report. " +
+                     "Off by default: annotations are ignored like any unknown field and responses are unchanged.")]
         public bool ChunkCache { get; set; }
 
         /// <summary>Most chunk annotations accepted per request.</summary>
         [CommandOption("--chunk-cache-max-chunks")]
         [Description("Most chunk annotations read per request (default 4096, at least 1); the rest are dropped with chunk_too_many without being read.")]
         public int? ChunkCacheMaxChunks { get; set; }
+
+        /// <summary>The chunk store the server looks chunks up in (read-only for now).</summary>
+        [CommandOption("--chunk-store")]
+        [Description("With --chunk-cache: the chunk store (e.g. built by chunkcache build) the server looks annotated chunks up in, to count hits " +
+                     "and plan shadow reuse. Read-only: the server never writes or creates it; a missing directory is reported as chunk_store_unavailable.")]
+        public string? ChunkStore { get; set; }
 
         /// <inheritdoc/>
         public override ValidationResult Validate()
@@ -568,7 +575,7 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
             AllowModelAdminApi = settings.AllowModelAdmin,
             Metrics = settings.NoMetrics ? false : settings.Metrics ? true : null,
             AllowLoraAdminApi = settings.AllowLoraAdmin,
-            ChunkCache = DotLLM.Server.ChunkCache.ChunkCacheOptions.Create(settings.ChunkCache, settings.ChunkCacheMaxChunks),
+            ChunkCache = DotLLM.Server.ChunkCache.ChunkCacheOptions.Create(settings.ChunkCache, settings.ChunkCacheMaxChunks, settings.ChunkStore),
             // #457: nothing in src/ ever assigned RateLimit, so the entire RateLimiting
             // subsystem was unreachable — no invocation of `dotllm serve` could produce a 429,
             // and the limiter was exercised only by unit tests constructing the config directly.

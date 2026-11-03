@@ -81,6 +81,20 @@ public sealed class ChunkCacheOptionsTests
         Assert.False(new ServeCommand.Settings { ChunkCacheMaxChunks = max }.Validate().Successful);
     }
 
+    /// <summary><c>--chunk-store</c> (Task 13, read-only lookups) on both option paths; blank means none.</summary>
+    [Fact]
+    public void ChunkStore_ParsedOnBothPaths()
+    {
+        Assert.Null(ChunkCacheOptions.Disabled.StoreRoot);
+        Assert.Equal(new ChunkCacheOptions(true, 4096, "s"), ServerOptions.Parse(["--model", "m.gguf", "--chunk-cache", "--chunk-store", "s"]).ChunkCache);
+        Assert.Null(ChunkCacheOptions.Create(true, null, "  ").StoreRoot);
+        Assert.Throws<ArgumentException>(() => ServerOptions.Parse(["--model", "m.gguf", "--chunk-store"]));
+        var names = typeof(ServeCommand.Settings).GetProperties()
+            .Select(p => p.GetCustomAttribute<CommandOptionAttribute>())
+            .Where(a => a is not null).SelectMany(a => a!.LongNames).ToHashSet(StringComparer.Ordinal);
+        Assert.Contains("chunk-store", names);
+    }
+
     [Fact]
     public void ServeCommand_DeclaresBothFlags_AndValidatesDefaults()
     {

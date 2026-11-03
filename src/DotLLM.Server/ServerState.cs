@@ -89,6 +89,9 @@ public sealed class ServerState : IDisposable
     /// <summary>Interval between SSE keep-alive comments for a waiting streaming request (#1023); settable for tests.</summary>
     internal TimeSpan KeepAliveInterval { get; set; } = Endpoints.SseKeepAlive.DefaultInterval;
 
+    /// <summary>Chunk-cache state (store, model identity) for <c>--chunk-cache</c> requests; idle when the flag is off.</summary>
+    internal ChunkCache.ChunkCacheRuntime ChunkCacheRuntime { get; } = new();
+
     /// <summary>The loader an activation uses (<see cref="ServerStartup.LoadModel"/>); settable so tests can observe the state at load time.</summary>
     internal Func<string, ServerOptions, ServerState> ModelLoader { get; set; } = ServerStartup.LoadModel;
 
