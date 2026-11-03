@@ -290,12 +290,18 @@ strict) is queued for a background encode only when all of these hold:
 1. not `no_store` (no sighting is recorded either) and not `stability: "volatile"`;
 2. its `source.path`, when the annotation carries one, is not on the secrets deny-list (`ChunkDenyList`, by file name
    at any depth: `.env*`, `*.env`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `id_*`, `id_rsa*`, `secrets.*`,
-   `appsettings*.json`, `credentials*`, `.npmrc`, `.netrc`, `.pgpass`; and anything under a `.git` or `.ssh` directory;
+   `appsettings*.json`, `credentials*` (so `.aws/credentials`), `.npmrc`, `.netrc`, `.pgpass`, `*.keystore`, `*.jks`,
+   `kubeconfig*`, `*.tfvars`, `*.tfstate`; and anything under a `.git`, `.ssh`, `.kube` or `.docker` directory;
    case-insensitive on every platform). Windows spellings of the same file are normalised first: trailing dots and
-   spaces per segment are dropped, a path containing `::` (an alternate data stream) is denied, a `:stream` suffix is
-   dropped, and an 8.3 short name (`SECRET~1.JSO`) is denied when its stem could be a denied name. A `source` that is not
-   an object, or a non-string or over-long `path`, cannot be checked and is never admitted. The chunk **text** is also
-   refused when it holds a PEM private-key header (`-----BEGIN ... PRIVATE KEY-----`). The server cannot see files: it
+   spaces per segment are dropped, a path containing `::` (an alternate data stream) is denied, a segment with a colon
+   is checked on both sides of it (`secrets.json:stream`, and the drive-relative `C:secrets.json`), and an 8.3 short
+   name is denied when its stem could be a denied name (`SECRET~1.JSO`) or, in NTFS's hashed form (`SE1A2B~1.JSO`),
+   when its extension could be a denied one. A `source` that is not an object, or a non-string or over-long `path`,
+   cannot be checked and is never admitted. The chunk **text** is also refused when a PEM armour line
+   (`-----BEGIN ` or `-----END `) says `PRIVATE KEY` (RSA, EC, OPENSSH, ENCRYPTED, PGP `PRIVATE KEY BLOCK`); a key body
+   that a chunker split into a chunk with neither armour line is not detected (known limit: harnesses set `no_store`,
+   and the path list covers key files). Not on the list (a later deny-list flag): `*.kdbx`, `*.p8`, `.pypirc`,
+   `.gnupg/`. The server cannot see files: it
    trusts `no_store` and matches only the path it is told (`source` never affects lookup and is never an annotation
    defect). When the same text occurs twice in one request, the most restrictive occurrence decides;
 3. the served backend is CPU (a Vulkan server writes nothing until the per-backend schema question is settled: Vulkan
@@ -304,13 +310,16 @@ strict) is queued for a background encode only when all of these hold:
 4. it has been seen in at least **2 requests** in the caller's namespace (`SightingTable`: in memory, keyed by namespace
    and text hash, at most 100,000 rows and 25,000 per namespace, least recently seen dropped first, a namespace at its
    share dropping its own; one sighting per request and text; `source.path` stored verbatim up to 256 characters, longer
-   as a prefix plus a 16-hex-digit hash). `on_miss: "encode"` bypasses this rule only (the request itself is still served
-   `exact`);
+   as a prefix plus `#` and 16 hex digits of its SHA-256, cut at a character boundary; a later forget must compare
+   `SightingTable.StoredPath(requested)`, not the raw path). `on_miss: "encode"` bypasses this rule only (the request
+   itself is still served `exact`). Texts past a request's cap of 16 queued texts record no sighting in that request;
 5. the writer is not stopped (unreadable ledger, budget exhausted: below);
 6. with `--chunk-store-index-only`, an index references its key (a snapshot refreshed when the index files change,
    checked again under the store lock before the put);
 7. the queue has room: at most 256 items (the one being encoded included), at most 64 of them from one namespace, and
-   16 Mi characters of text; one request queues at most 16 texts; a text already queued is not queued twice.
+   16 Mi characters of text; one request queues at most 16 texts; a text already queued is not queued twice;
+8. once the writer has stored an entry (so it knows this model's bytes per token), a chunk whose entry could never fit
+   the budget is refused before any encode (`over_budget`).
 
 The response's `chunk_cache.warnings` then carry `chunk_encode_queued` and / or `chunk_encode_skipped` with counts (one
 per verified miss), and `tokens.encode_queued` counts the queued tokens. Hits refresh their ledger rows' last use. The
@@ -323,9 +332,11 @@ request between two 25 ms polls also restarts the wait), and then only through `
 worker holds the gate and the scheduler's model lease for **one** chunk's forward pass and releases them before any disk
 I/O. After 4 encodes in one quiet window it pauses 10 s. **Worst-case wait for a request:** one encode, i.e. a request
 that arrives just after the worker took the model waits for that chunk (at most 2048 tokens) to finish. Measured on the
-synthetic test model (CPU, 1 thread): 86 tokens about 35 ms, 2048 tokens about 2.0-2.2 s. For a real CPU model this is
-**not measured** (a 2048-token prefill of a 7-8B model on CPU is plausibly tens of seconds); keep chunks small
-(`symbol-512` / `lines-512` chunks are at most 512 tokens). Transient memory per encode is about twice the chunk's F32
+synthetic test model (CPU, 1 thread): 86 tokens about 35 ms, 2048 tokens about 2.0-2.2 s. **Measured on the reference
+model** (Qwen3-4B-Instruct-2507 Q4_K_M, CPU, 8 threads, Strix Halo, one run, CPU otherwise lightly loaded): a 512-token
+chunk 8.4 s, a 2048-token chunk 43.5 s. So on a CPU server a request can wait up to about 45 s behind one maximal
+background encode, and about 8 s behind a `symbol-512` / `lines-512` chunk (at most 512 tokens): keep chunks small.
+The quiet-period and window clocks are monotonic (`Stopwatch`), so a wall-clock step never shortens or extends them. Transient memory per encode is about twice the chunk's F32
 K/V (the encode cache plus the host copy), e.g. about 1 GiB for 2048 tokens of an 8B model. The chunk is tokenised again with `ChunkTokenization.Encode` (ruling 21: the wire path's tokenisation), its key
 is recomputed with the served model's identity (an item whose key no longer matches, e.g. after a model swap, is
 dropped), and it is encoded in isolation at positions `0..n-1` on the server's own model (`ChunkEncoder`,
@@ -354,10 +365,12 @@ When an entry does not fit, ledger rows are evicted: the writing namespace's own
 least-recently-used order (last write or hit, then key). Keys are content-addressed, so a CLI index may reference the
 same key as a ledger row: such a row is removed but its file is kept and frees nothing (decided under the lock, after the
 ledger save, from every index and the remaining ledger). Entries only an index references are never evicted by the
-server. When evicting cannot make room, **nothing is evicted**: an entry larger than the budget, or than what the
-server's own rows could free, is dropped alone (`entry_too_large`; the writer keeps running, so no caller can stop it
-for everyone); only a store with nothing the server may evict (full of CLI entries) stops encoding, re-checked every
-30 s until there is room. An unreadable CLI index file also stops it (eviction cannot be decided; fail closed).
+server. When evicting cannot make room, **nothing is evicted**, and the decision never depends on how large the current
+entry is: the writer stops (`budget_exhausted`, re-checked every 30 s until a minimum-size entry fits) only when not even
+a **minimum-size entry** (`min_chunk_tokens` = 32 tokens of this model) would fit after evicting everything the server
+may evict, i.e. the store is genuinely full of entries the server may not evict. In every other case only the current
+entry is dropped (`entry_too_large`; the writer keeps running, so no caller can stop it for everyone). An entry larger
+than the whole budget is dropped before the store is even counted. An unreadable CLI index file also stops it (eviction cannot be decided; fail closed).
 
 **Store problems in responses.** While the writer cannot store, responses with at least one verified miss of an
 authenticated caller carry `chunk_store_unavailable` (a warning, never a strict-mode error here: the request itself is
