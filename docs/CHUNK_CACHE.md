@@ -272,12 +272,15 @@ With `--chunk-store-write` (spec §5.10, §10, §14 L1/L2; `ChunkStoreService`, 
 server is the only process that writes K/V into the store. Without it nothing below happens and the store is read-only
 exactly as before.
 
-**Ownership.** At startup (before listening) the server takes `<store>/.chunkstore.owner.lock` exclusively for its
-lifetime (`StoreOwnerLock`; the OS releases it if the process dies). A second server with `--chunk-store-write` on the
-same directory refuses to start with a message naming the lock; a read-only server on it is fine. Offline `chunkcache`
-writers are to check the same lock (a later task, `StoreOwnerLock.IsHeldByAnother`). The owner lock is not the store
-lock: every write still takes the short store lock (`.chunkstore.lock`), so a CLI index update or orphan pass
-interleaves with the server between entries.
+**Ownership.** `dotllm serve` takes `<store>/.chunkstore.owner.lock` exclusively **before the model loads** and holds it
+for the process lifetime (`StoreOwnerLock`; the OS releases it if the process dies). A second server with
+`--chunk-store-write` on the same directory refuses to start within seconds, with a message naming the lock; a read-only
+server on it is fine. An offline `chunkcache` writer must take the same lock with `StoreOwnerLock.TryAcquire` and **hold
+it for its whole write**; `StoreOwnerLock.IsHeldByAnother` is a racy probe (a server can start between the probe and the
+write), for status display only. The owner lock is not the store lock: every write still takes the short store lock
+(`.chunkstore.lock`), so a CLI index update or orphan pass interleaves with the server between entries. **Local file
+systems only:** the lock relies on the OS releasing an exclusive handle when its process dies (verified on NTFS; `flock`
+on local Linux file systems); on network shares (SMB, NFS) two servers may both believe they own the store.
 
 **Admission** (request thread; never blocks and never touches a lock file). After `exact` / `shadow` planning, each
 verified **miss** of an **authenticated** caller (a local caller without keys, or a valid key: the control plane's rule;
@@ -285,39 +288,54 @@ anyone else gets no lookups and no side effects) on an inference request (never 
 strict) is queued for a background encode only when all of these hold:
 
 1. not `no_store` (no sighting is recorded either) and not `stability: "volatile"`;
-2. its `source.path`, when the annotation carries one, is not on the secrets deny-list (`ChunkDenyList`: `.env*`,
-   `*.pem`, `*.key`, `*.pfx`, `id_*`, `secrets.json`, `appsettings.*.Development.json` by file name at any depth, and
-   anything under a `.git` directory; case-insensitive on every platform). A `source` that is not an object, or a
-   non-string `path`, cannot be checked and is never admitted. The server cannot see files: it trusts `no_store` and
-   matches only the path it is told (`source` never affects lookup and is never an annotation defect);
+2. its `source.path`, when the annotation carries one, is not on the secrets deny-list (`ChunkDenyList`, by file name
+   at any depth: `.env*`, `*.env`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `id_*`, `id_rsa*`, `secrets.*`,
+   `appsettings*.json`, `credentials*`, `.npmrc`, `.netrc`, `.pgpass`; and anything under a `.git` or `.ssh` directory;
+   case-insensitive on every platform). Windows spellings of the same file are normalised first: trailing dots and
+   spaces per segment are dropped, a path containing `::` (an alternate data stream) is denied, a `:stream` suffix is
+   dropped, and an 8.3 short name (`SECRET~1.JSO`) is denied when its stem could be a denied name. A `source` that is not
+   an object, or a non-string or over-long `path`, cannot be checked and is never admitted. The chunk **text** is also
+   refused when it holds a PEM private-key header (`-----BEGIN ... PRIVATE KEY-----`). The server cannot see files: it
+   trusts `no_store` and matches only the path it is told (`source` never affects lookup and is never an annotation
+   defect). When the same text occurs twice in one request, the most restrictive occurrence decides;
 3. the served backend is CPU (a Vulkan server writes nothing until the per-backend schema question is settled: Vulkan
    K/V also depends on the shader binaries and the driver) and the chunk has at most 2048 tokens (this bounds how long a
    request can wait behind one encode);
 4. it has been seen in at least **2 requests** in the caller's namespace (`SightingTable`: in memory, keyed by namespace
-   and text hash, at most 100,000 rows, least recently seen dropped first; one sighting per request and text).
-   `on_miss: "encode"` bypasses this rule only (the request itself is still served `exact`);
+   and text hash, at most 100,000 rows and 25,000 per namespace, least recently seen dropped first, a namespace at its
+   share dropping its own; one sighting per request and text; `source.path` stored verbatim up to 256 characters, longer
+   as a prefix plus a 16-hex-digit hash). `on_miss: "encode"` bypasses this rule only (the request itself is still served
+   `exact`);
 5. the writer is not stopped (unreadable ledger, budget exhausted: below);
 6. with `--chunk-store-index-only`, an index references its key (a snapshot refreshed when the index files change,
    checked again under the store lock before the put);
-7. the queue has room: at most 256 items (the one being encoded included) and 16 Mi characters of text; a text already
-   queued is not queued twice.
+7. the queue has room: at most 256 items (the one being encoded included), at most 64 of them from one namespace, and
+   16 Mi characters of text; one request queues at most 16 texts; a text already queued is not queued twice.
 
 The response's `chunk_cache.warnings` then carry `chunk_encode_queued` and / or `chunk_encode_skipped` with counts (one
 per verified miss), and `tokens.encode_queued` counts the queued tokens. Hits refresh their ledger rows' last use. The
 refusal reason is not reported per chunk (it would be a membership probe on the deny-list and on the sightings).
 
-**Background encode** (`ChunkEncodeQueue`: one dedicated, below-normal-priority thread). An item is encoded only when
-the server is idle (`ServerState.TryAcquireIdleModel`: the request gate is free with nobody waiting, no model is loading
-or being activated, and the continuous-batch scheduler has no active or queued sequence). The worker then holds the gate
-and the scheduler's model lease for **one** chunk's forward pass and releases them before any disk I/O, so a request
-arriving meanwhile waits for at most one encode; while the server is busy the worker re-checks every 25 ms on its own
-thread. The chunk is tokenised again with `ChunkTokenization.Encode` (ruling 21: the wire path's tokenisation), its key
+**Background encode** (`ChunkEncodeQueue`: one dedicated, below-normal-priority thread). An item is encoded only after
+the server has been **quiet for 2 s** (a fixed constant: no request running or waiting, no model loading or activating,
+the continuous-batch scheduler idle, and no request started meanwhile, counted by `ServerState.ActivityStamp` so a
+request between two 25 ms polls also restarts the wait), and then only through `ServerState.TryAcquireIdleModel`. The
+worker holds the gate and the scheduler's model lease for **one** chunk's forward pass and releases them before any disk
+I/O. After 4 encodes in one quiet window it pauses 10 s. **Worst-case wait for a request:** one encode, i.e. a request
+that arrives just after the worker took the model waits for that chunk (at most 2048 tokens) to finish. Measured on the
+synthetic test model (CPU, 1 thread): 86 tokens about 35 ms, 2048 tokens about 2.0-2.2 s. For a real CPU model this is
+**not measured** (a 2048-token prefill of a 7-8B model on CPU is plausibly tens of seconds); keep chunks small
+(`symbol-512` / `lines-512` chunks are at most 512 tokens). Transient memory per encode is about twice the chunk's F32
+K/V (the encode cache plus the host copy), e.g. about 1 GiB for 2048 tokens of an 8B model. The chunk is tokenised again with `ChunkTokenization.Encode` (ruling 21: the wire path's tokenisation), its key
 is recomputed with the served model's identity (an item whose key no longer matches, e.g. after a model swap, is
 dropped), and it is encoded in isolation at positions `0..n-1` on the server's own model (`ChunkEncoder`,
 `CpuChunkBackend`). The entry is F32 (the store's only dtype; capabilities `kv_dtype`), stamped with the model
 fingerprint and the backend tag: exactly what `chunkcache build` writes for the same GGUF, so a CLI reader and the
-server's own lookups agree (`EntriesTaggedWithServerBackend` compares the K/V bit for bit). Shutdown cancels the worker
-(an encode in progress finishes) and drops what is queued.
+server's own lookups agree (`EntriesTaggedWithServerBackend` compares the K/V bit for bit). **Shutdown** cancels the
+worker and drops what is queued; an encode in progress cannot be interrupted (the forward takes no cancellation). The
+server waits up to 30 s for it; if the worker is still encoding after that, the model, the request gate and the store's
+ownership are **not** freed (the model is left for the process exit, logged by type only), so a running forward never
+touches freed memory and no second writer can start on the store before the encode has ended.
 
 **Writing** (worker thread only, so the store lock's 20 ms retry loop never runs on a request thread). Per entry,
 **one** store-lock scope holds: budget eviction if needed, the put (temp file + rename), the ledger row
@@ -325,32 +343,55 @@ server's own lookups agree (`EntriesTaggedWithServerBackend` compares the K/V bi
 then its row, so no other lock holder ever sees a row without a file; a crash leaves at most a file without a row (an
 orphan, removable by an orphans pass), and a row whose file is gone is dropped on the next load. A failed put (disk
 full, I/O error) stores nothing and records nothing. A failed ledger save leaves the old ledger file, reloads it, and
-deletes the just-written file unless an index references its key. The store is never wrapped in `LockingChunkStore`
-(the lock is not re-entrant). The lock timeout is 10 s; a timeout drops the item (a later sighting can queue it again).
+deletes the just-written file unless an index references its key. If the ledger cannot be read back then (after brief
+retries for a sharing violation), the unsaved row leaves memory and **writes stop** (`ledger_unreadable`): no admission,
+no encode, no write, and the file is never written over; the worker retries a read every 30 s and only a successful
+(verified) read re-enables writes. The store is never wrapped in `LockingChunkStore` (the lock is not re-entrant). The
+lock timeout is 10 s; a timeout drops the item (a later sighting can queue it again).
 
 **Budget.** The byte total of all entry files in the store (CLI entries included) stays within `--chunk-store-budget`.
-When an entry does not fit, ledger rows are evicted in least-recently-used order (last write or hit, then key). Keys are
-content-addressed, so a CLI index may reference the same key as a ledger row: such a row is removed but its file is kept
-and frees nothing (decided under the lock, after the ledger save, from every index and the remaining ledger). Entries
-only an index references are never evicted by the server. If the server's own entries cannot free enough, nothing is
-evicted and encoding stops; the store size is re-checked every 30 s and encoding resumes once there is room (e.g. after
-an evict). Per-namespace budgets are a later task; until then all namespaces share one LRU.
+When an entry does not fit, ledger rows are evicted: the writing namespace's own rows first, then the others', each in
+least-recently-used order (last write or hit, then key). Keys are content-addressed, so a CLI index may reference the
+same key as a ledger row: such a row is removed but its file is kept and frees nothing (decided under the lock, after the
+ledger save, from every index and the remaining ledger). Entries only an index references are never evicted by the
+server. When evicting cannot make room, **nothing is evicted**: an entry larger than the budget, or than what the
+server's own rows could free, is dropped alone (`entry_too_large`; the writer keeps running, so no caller can stop it
+for everyone); only a store with nothing the server may evict (full of CLI entries) stops encoding, re-checked every
+30 s until there is room. An unreadable CLI index file also stops it (eviction cannot be decided; fail closed).
 
 **Store problems in responses.** While the writer cannot store, responses with at least one verified miss of an
 authenticated caller carry `chunk_store_unavailable` (a warning, never a strict-mode error here: the request itself is
-unaffected) with an additive `detail`: `ledger_unreadable` (writes disabled until restart), `budget_exhausted` (encoding
-stopped), `lock_timeout` (another writer held the store lock past the timeout; never reported as a plain busy store) or
-`write_failed` (the last put or ledger save failed). `lock_timeout` and `write_failed` clear on the next successful
-write. A configured root that is missing in read-only mode keeps its earlier behaviour (strict: 503).
+unaffected) with an additive `detail`: `ledger_unreadable` (writes disabled until a verified reload), `budget_exhausted`
+(encoding stopped: the store is full of entries the server may not evict), `entry_too_large` (the last encoded entry
+could not fit and was dropped), `lock_timeout` (another writer held the store lock past the timeout; never reported as a
+plain busy store) or `write_failed` (the last put or ledger save failed). `entry_too_large`, `lock_timeout` and
+`write_failed` clear on the next successful write. These details are writer-wide (every authenticated tenant sees
+them). A configured root that is missing in read-only mode keeps its earlier behaviour (strict: 503).
 
-**Unreadable ledger at startup** (`ledger-server.json` exists but cannot be read): the server starts and inference runs,
-but writes stay disabled for its lifetime: the ledger is never replaced by an empty one and never saved over (an empty
-ledger would turn every server-written entry into an orphan). The startup log names the file. Repair or restore it, then
-restart.
+**Unreadable ledger at startup** (`ledger-server.json` exists but cannot be read after brief retries): the server starts
+and inference runs, but writes stay disabled: the ledger is never replaced by an empty one and never saved over (an
+empty ledger would turn every server-written entry into an orphan). The startup log names the file. Writes resume only
+when a later read of the file succeeds (every 30 s), e.g. after it is repaired or restored.
 
 **Privacy.** Nothing here logs chunk text, hashes, keys or namespaces (log lines carry exception types, sizes and
 counts). The ledger records each row's namespace and first `source.path` (tree-relative paths only; others are dropped),
-and the sighting table holds text hashes, in memory only. Treat the store root like the repository (spec §10).
+and the sighting table holds text hashes, in memory only. **The store holds the source code**: every entry stores the
+chunk's token ids beside its K/V, so treat the store root like the repository: the same access controls, outside synced
+folders, git-ignored, and excluded from crash dumps and telemetry (spec §10). The writer creates a missing root with
+inherited permissions.
+
+**Metrics** (`/metrics`, fixed label sets, no namespace): `dotllm_chunk_store_writes_total{result}` (`stored`, `failed`,
+`too_large`), `dotllm_chunk_store_evictions_total`, `dotllm_chunk_store_skips_total{reason}` (the admission reasons:
+`no_store`, `volatile`, `denied_path`, `source_unreadable`, `secret_content`, `backend_not_writable`, `too_long`,
+`not_seen_twice`, `index_only`, `writes_disabled`, `budget_exhausted`, `queue_full`, `namespace_queue_share`,
+`request_cap`) and the gauge `dotllm_chunk_store_queue_depth`.
+
+**Known limits (multi-tenant).** Isolation between API keys stops at fairness: (a) the queue is shared (each namespace
+may hold at most 64 of its 256 items, one request at most 16); (b) the sighting table is shared (each namespace at most
+25,000 of its 100,000 rows); (c) memory per sighting row is bounded by the 256-character path cap; (d) the byte budget
+and its LRU are shared: eviction takes the writing namespace's own rows first, but a tenant with no rows of its own
+evicts others' least recently used entries. Per-namespace budgets (`--chunk-store-namespace-budget`) are a later task.
+The writer-wide `detail` values above are visible to every authenticated tenant.
 
 ## Control plane: capabilities and explain (spec §5.9, §7.2)
 
