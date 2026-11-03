@@ -376,6 +376,12 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
                      "so text from ad-hoc reads is never persisted.")]
         public bool ChunkStoreIndexOnly { get; set; }
 
+        /// <summary>Per-namespace byte budget (optional; off by default).</summary>
+        [CommandOption("--chunk-store-namespace-budget")]
+        [Description("With --chunk-store-write: the most bytes of entries one namespace (API key) may hold, e.g. 2GiB. When set, budget eviction " +
+                     "takes only the writing namespace's own entries, so one tenant's prewarm never evicts another's. Off by default: one shared LRU.")]
+        public string? ChunkStoreNamespaceBudget { get; set; }
+
         /// <summary>The API keys of the chunk-cache surface (off by default: loopback callers only).</summary>
         [CommandOption("--chunk-cache-api-keys")]
         [Description("With --chunk-cache: a file of API keys (one per line, '<key> [admin] [ns=<namespace>]', keys of 32+ characters, e.g. 32 random bytes base64url; '#' comments; read once at startup) that may use /v1/chunk-cache/* " +
@@ -395,7 +401,7 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
             try { ServerOptions.BuildPrefixSnapshotOptions(PrefixSnapshots, PrefixSnapshotHostBudget, PrefixSnapshotDiskDirectory, PrefixSnapshotDiskBudget, PromptCacheStep, PromptCacheStepKeep); }
             catch (ArgumentException ex) { return ValidationResult.Error(ex.Message); }
             try { DotLLM.Server.ChunkCache.ChunkCacheOptions.Create(ChunkCache, ChunkCacheMaxChunks, ChunkStore, ChunkCacheApiKeys, ChunkCacheAllowShortKeys,
-                ChunkStoreWrite, ChunkStoreBudget, ChunkStoreIndexOnly); }
+                ChunkStoreWrite, ChunkStoreBudget, ChunkStoreIndexOnly, ChunkStoreNamespaceBudget); }
             catch (ArgumentException ex) { return ValidationResult.Error(ex.Message); }
             return base.Validate();
         }
@@ -610,7 +616,7 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
             Metrics = settings.NoMetrics ? false : settings.Metrics ? true : null,
             AllowLoraAdminApi = settings.AllowLoraAdmin,
             ChunkCache = DotLLM.Server.ChunkCache.ChunkCacheOptions.Create(settings.ChunkCache, settings.ChunkCacheMaxChunks, settings.ChunkStore, settings.ChunkCacheApiKeys, settings.ChunkCacheAllowShortKeys,
-                settings.ChunkStoreWrite, settings.ChunkStoreBudget, settings.ChunkStoreIndexOnly),
+                settings.ChunkStoreWrite, settings.ChunkStoreBudget, settings.ChunkStoreIndexOnly, settings.ChunkStoreNamespaceBudget),
             // #457: nothing in src/ ever assigned RateLimit, so the entire RateLimiting
             // subsystem was unreachable — no invocation of `dotllm serve` could produce a 429,
             // and the limiter was exercised only by unit tests constructing the config directly.

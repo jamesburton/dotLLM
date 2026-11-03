@@ -58,6 +58,9 @@ internal sealed class ChunkCacheRuntime : IDisposable
     /// <summary>Slots for concurrent <c>explain</c> calls (<see cref="Endpoints.ChunkCacheEndpoint.MaxConcurrentExplains"/>).</summary>
     internal SemaphoreSlim ExplainGate { get; } = new(Endpoints.ChunkCacheEndpoint.MaxConcurrentExplains, Endpoints.ChunkCacheEndpoint.MaxConcurrentExplains);
 
+    /// <summary>Slots for concurrent <c>prewarm</c> / <c>evict</c> calls (<see cref="Endpoints.ChunkCacheEndpoint.MaxConcurrentWrites"/>).</summary>
+    internal SemaphoreSlim WriteGate { get; } = new(Endpoints.ChunkCacheEndpoint.MaxConcurrentWrites, Endpoints.ChunkCacheEndpoint.MaxConcurrentWrites);
+
     /// <summary>A store injected by the host or a test; wins over <c>--chunk-store</c>.</summary>
     internal IChunkStore? StoreOverride { get; set; }
 
