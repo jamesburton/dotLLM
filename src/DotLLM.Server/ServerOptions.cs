@@ -299,7 +299,7 @@ public sealed record ServerOptions
     public bool AllowLoraAdminApi { get; init; }
 
     /// <summary>
-    /// The <c>chunk_cache</c> wire convention (<c>--chunk-cache</c>, <c>--chunk-cache-max-chunks</c>, <c>--chunk-store</c>; docs/CHUNK_CACHE.md).
+    /// The <c>chunk_cache</c> wire convention (<c>--chunk-cache</c>, <c>--chunk-cache-max-chunks</c>, <c>--chunk-store</c>, <c>--chunk-cache-api-keys</c>; docs/CHUNK_CACHE.md).
     /// Off by default: annotations are then never read, and every body behaves as it did before the convention.
     /// </summary>
     public DotLLM.Server.ChunkCache.ChunkCacheOptions ChunkCache { get; init; } = DotLLM.Server.ChunkCache.ChunkCacheOptions.Disabled;
@@ -469,6 +469,7 @@ public sealed record ServerOptions
         bool chunkCache = false;
         int? chunkCacheMaxChunks = null;
         string? chunkStore = null;
+        string? chunkCacheApiKeys = null;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -597,6 +598,8 @@ public sealed record ServerOptions
                     chunkCacheMaxChunks = int.Parse(next ?? throw new ArgumentException("--chunk-cache-max-chunks requires a count."), System.Globalization.CultureInfo.InvariantCulture); i++; break;
                 case "--chunk-store":
                     chunkStore = next ?? throw new ArgumentException("--chunk-store requires a directory."); i++; break;
+                case "--chunk-cache-api-keys":
+                    chunkCacheApiKeys = next ?? throw new ArgumentException("--chunk-cache-api-keys requires a file."); i++; break;
                 case "--max-messages":
                     maxMessagesCli = int.Parse(next!, System.Globalization.CultureInfo.InvariantCulture); i++; break;
                 default:
@@ -671,7 +674,7 @@ public sealed record ServerOptions
             AllowModelAdminApi = allowModelAdmin,
             Metrics = metrics,
             AllowLoraAdminApi = allowLoraAdmin,
-            ChunkCache = DotLLM.Server.ChunkCache.ChunkCacheOptions.Create(chunkCache, chunkCacheMaxChunks, chunkStore),
+            ChunkCache = DotLLM.Server.ChunkCache.ChunkCacheOptions.Create(chunkCache, chunkCacheMaxChunks, chunkStore, chunkCacheApiKeys),
             MaxMessages = ResolveMaxMessages(maxMessagesCli, Environment.GetEnvironmentVariable(MaxMessagesEnvVar)),
             ModelId = modelId,
             RopeOverride = BuildRopeOverride(ropeScaling, ropeFreqBase, ropeScale,
