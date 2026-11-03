@@ -409,6 +409,62 @@ public sealed class StoreLockTests : IDisposable
 
     // ------------------------------------------------------------------------------------------------ helpers
 
+    /// <summary>
+    /// The owner lock (Task 15): one holder per store root, a second try fails at once (null, no wait), a probe sees it held,
+    /// another root is independent, it is released on dispose and the file is never deleted. It is not the store lock.
+    /// </summary>
+    [Fact]
+    public void OwnerLock_OneHolderPerRoot_ProbeSeesIt_NotTheStoreLock()
+    {
+        Assert.False(StoreOwnerLock.IsHeldByAnother(_root)); // no file yet
+        using (var owner = StoreOwnerLock.TryAcquire(_root))
+        {
+            Assert.NotNull(owner);
+            var sw = Stopwatch.StartNew();
+            Assert.Null(StoreOwnerLock.TryAcquire(_root));
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(1));
+            Assert.True(StoreOwnerLock.IsHeldByAnother(_root));
+            string other = Path.Combine(_root, "other");
+            using (var second = StoreOwnerLock.TryAcquire(other))
+                Assert.NotNull(second);
+            // Ownership does not hold the short-scope store lock.
+            using (ChunkIndex.AcquireStoreLock(_root, TimeSpan.Zero)) { }
+            Assert.True(owner!.IsHeld);
+        }
+        Assert.True(File.Exists(Path.Combine(_root, StoreOwnerLock.FileName)));
+        Assert.False(StoreOwnerLock.IsHeldByAnother(_root));
+        // A raw exclusive handle (what another process holds) is a holder too.
+        using (new FileStream(Path.Combine(_root, StoreOwnerLock.FileName), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.Null(StoreOwnerLock.TryAcquire(_root));
+            Assert.True(StoreOwnerLock.IsHeldByAnother(_root));
+        }
+        using var again = StoreOwnerLock.TryAcquire(_root);
+        Assert.NotNull(again);
+    }
+
+    /// <summary><c>IndexReferencedKeysUnder</c> = index keys only; <c>ReferencedKeysUnder</c> adds the ledger's (Task 15 rule (c)).</summary>
+    [Fact]
+    public void IndexReferencedKeys_ExcludeLedgerKeys()
+    {
+        var indexed = new ChunkKey(new string('a', 64));
+        var ledgerOnly = new ChunkKey(new string('b', 64));
+        var store = new FileChunkStore(_root);
+        var entry = new ChunkKvEntry("fp", [1], [[0f]], [[0f]]);
+        store.Put(indexed, entry);
+        store.Put(ledgerOnly, entry);
+        File.WriteAllText(Path.Combine(_root, "index-x.json"),
+            "{\"formatVersion\":1,\"producer\":\"p\",\"chunker\":\"x\",\"files\":[{\"path\":\"a.cs\",\"sha256\":\"0\",\"chunks\":[{\"key\":\"" + indexed.Hex + "\"}]}]}");
+        var ledger = ServerLedger.Load(_root);
+        ledger.Record(ledgerOnly, ChunkNamespace.Default, null, 1, DateTimeOffset.UnixEpoch);
+        using (var held = ChunkIndex.AcquireStoreLock(_root, Short))
+            ledger.Save(held);
+
+        Assert.Equal(new[] { indexed }, ChunkIndex.IndexReferencedKeysUnder(_root));
+        Assert.Equal(new[] { indexed.Hex, ledgerOnly.Hex }, ChunkIndex.ReferencedKeysUnder(_root).Select(k => k.Hex).Order(StringComparer.Ordinal));
+        Assert.Empty(ChunkIndex.IndexReferencedKeysUnder(Path.Combine(_root, "missing")));
+    }
+
     /// <summary>One chunk holding the given token ids over the whole text (one char per id).</summary>
     private sealed class IdsChunker(int[] ids) : IChunker
     {

@@ -631,6 +631,30 @@ public sealed partial class ChunkIndex
     public static IReadOnlySet<ChunkKey> ReferencedKeysUnder(string storeRoot, string? exceptPath = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(storeRoot);
+        var keys = IndexKeysUnder(storeRoot, exceptPath);
+        string root = Path.GetFullPath(storeRoot);
+        if (!Directory.Exists(root)) return keys;
+        keys.UnionWith(ServerLedger.ReadKeys(root));
+        return keys;
+    }
+
+    /// <summary>
+    /// The keys referenced by the index files (<c>index-*.json</c>) directly under <paramref name="storeRoot"/> only, without
+    /// the server ledger: what the server's budget eviction must never delete the file of (Phase I Task 15, rule (c): a
+    /// ledger row may go, but a key an index references keeps its entry file). For "may this key be deleted" use
+    /// <see cref="ReferencedKeysUnder"/>, which adds the ledger.
+    /// </summary>
+    /// <param name="storeRoot">The store directory.</param>
+    /// <returns>The keys (empty when the store root does not exist).</returns>
+    /// <exception cref="InvalidDataException">An index file cannot be read or parsed (conservative: no guess).</exception>
+    public static IReadOnlySet<ChunkKey> IndexReferencedKeysUnder(string storeRoot)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(storeRoot);
+        return IndexKeysUnder(storeRoot, null);
+    }
+
+    private static HashSet<ChunkKey> IndexKeysUnder(string storeRoot, string? exceptPath)
+    {
         var keys = new HashSet<ChunkKey>();
         string root = Path.GetFullPath(storeRoot);
         if (!Directory.Exists(root)) return keys;
@@ -665,7 +689,6 @@ public sealed partial class ChunkIndex
                 }
             }
         }
-        keys.UnionWith(ServerLedger.ReadKeys(root));
         return keys;
     }
 
