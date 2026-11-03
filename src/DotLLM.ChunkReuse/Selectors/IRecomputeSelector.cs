@@ -1,6 +1,6 @@
 namespace DotLLM.ChunkReuse.Selectors;
 
-/// <summary>Chooses which context tokens of a naive-concatenation chunk cache to recompute (<see cref="SelectiveRecomputer"/>).</summary>
+/// <summary>Chooses which context tokens of a naive-concatenation chunk cache to recompute (<c>SelectiveRecomputer</c>).</summary>
 public interface IRecomputeSelector
 {
     /// <summary>
@@ -18,7 +18,7 @@ public interface IRecomputeSelector
 /// A selector defined by a priority order over all context tokens: the selection at budget <c>b</c> is the first <c>b</c>
 /// tokens of <see cref="Rank"/>, sorted. Selections are therefore nested across budgets (a larger budget only adds tokens),
 /// which keeps quality-versus-budget curves free of re-selection noise, and the order can be re-shaped by decorators
-/// (<see cref="ContiguousRuns"/>).
+/// (<c>ContiguousRuns</c>).
 /// </summary>
 public interface IRankedSelector : IRecomputeSelector
 {

@@ -91,12 +91,12 @@ public sealed class ChunkAssembler
     /// <param name="position">Target position of the chunk's first row; at least <see cref="IKvCache.CurrentLength"/>.</param>
     /// <param name="entry">The chunk.</param>
     /// <param name="expectedFingerprint">Fingerprint the chunk must carry (ordinal comparison).</param>
-    /// <param name="promptTokens">When not empty: the destination sequence's token ids by position; the chunk's tokens must equal
+    /// <param name="promptTokens">Required, not empty: the destination sequence's token ids by position; the chunk's tokens must equal
     /// <c>promptTokens[position .. position + n)</c>.</param>
     /// <exception cref="NotSupportedException">The backend cannot write the destination, or the layer map differs.</exception>
     /// <exception cref="ArgumentException">The chunk is refused (fingerprint, backend, shape, tokens), the position is below the current
     /// length, or the chunk does not fit. Nothing is written.</exception>
-    public void AssembleAt(IKvCache destination, int position, ChunkKvEntry entry, string expectedFingerprint, ReadOnlySpan<int> promptTokens = default)
+    public void AssembleAt(IKvCache destination, int position, ChunkKvEntry entry, string expectedFingerprint, ReadOnlySpan<int> promptTokens)
         => PlaceHost(destination, [entry], [position], explicitPositions: true, expectedFingerprint, promptTokens);
 
     /// <summary>
@@ -107,11 +107,11 @@ public sealed class ChunkAssembler
     /// <param name="position">Target position of the chunk's first row; at least <see cref="IKvCache.CurrentLength"/>.</param>
     /// <param name="entry">The resident chunk; not modified.</param>
     /// <param name="expectedFingerprint">Fingerprint the chunk must carry (ordinal comparison).</param>
-    /// <param name="promptTokens">When not empty: the destination sequence's token ids by position, checked against the chunk's tokens.</param>
+    /// <param name="promptTokens">Required, not empty: the destination sequence's token ids by position, checked against the chunk's tokens.</param>
     /// <exception cref="NotSupportedException">The backend cannot write the destination or read the source, or the layer map differs.</exception>
     /// <exception cref="ArgumentException">The chunk is refused, the position is below the current length, or the chunk does not fit.</exception>
     /// <exception cref="ObjectDisposedException">The entry was disposed.</exception>
-    public void AssembleAt(IKvCache destination, int position, ResidentChunkKvEntry entry, string expectedFingerprint, ReadOnlySpan<int> promptTokens = default)
+    public void AssembleAt(IKvCache destination, int position, ResidentChunkKvEntry entry, string expectedFingerprint, ReadOnlySpan<int> promptTokens)
         => PlaceResident(destination, [entry], [position], explicitPositions: true, expectedFingerprint, promptTokens);
 
     /// <summary>
@@ -122,7 +122,7 @@ public sealed class ChunkAssembler
     /// content. On success <c>CurrentLength = positions[^1] + n_last</c>; holes below it are stale until the caller recomputes them.
     /// </summary>
     /// <remarks>
-    /// Atomic: the destination, every chunk (fingerprint, backend tag, shape, tokens) and every position are validated before the first
+    /// Atomic: the prompt tokens (required), the destination, every chunk (fingerprint, backend tag, shape, tokens) and every position are validated before the first
     /// write, so a refused call leaves the cache unchanged, and only rows inside each entry are read. A failure while writing (device or
     /// allocation error) rolls the cache back to its start length; rows at or above it may then hold partial data but are outside the cache.
     /// </remarks>
@@ -130,13 +130,13 @@ public sealed class ChunkAssembler
     /// <param name="chunks">Chunks to place, ascending by position.</param>
     /// <param name="positions">Target position of each chunk's first row; same count as <paramref name="chunks"/>.</param>
     /// <param name="expectedFingerprint">Fingerprint every chunk must carry (ordinal comparison).</param>
-    /// <param name="promptTokens">When not empty: the destination sequence's token ids by position; every chunk's tokens must equal
-    /// <c>promptTokens[positions[c] .. positions[c] + n_c)</c>, so a chunk never lands on other text.</param>
+    /// <param name="promptTokens">Required, not empty: the destination sequence's token ids by position; every chunk's tokens must equal
+    /// <c>promptTokens[positions[c] .. positions[c] + n_c)</c>, so a chunk never lands on other text (an empty span is refused).</param>
     /// <exception cref="NotSupportedException">The backend cannot write the destination, or the layer map differs.</exception>
     /// <exception cref="ArgumentException">A chunk is refused, the positions are not ascending and disjoint from each other and from the
     /// cached rows, or the chunks do not fit. Nothing is written.</exception>
     public void AssembleAt(IKvCache destination, IReadOnlyList<ChunkKvEntry> chunks, ReadOnlySpan<int> positions, string expectedFingerprint,
-        ReadOnlySpan<int> promptTokens = default)
+        ReadOnlySpan<int> promptTokens)
         => PlaceHost(destination, chunks, positions, explicitPositions: true, expectedFingerprint, promptTokens);
 
     /// <summary>
@@ -147,18 +147,19 @@ public sealed class ChunkAssembler
     /// <param name="chunks">Resident chunks to place, ascending by position; they are not modified.</param>
     /// <param name="positions">Target position of each chunk's first row.</param>
     /// <param name="expectedFingerprint">Fingerprint every chunk must carry (ordinal comparison).</param>
-    /// <param name="promptTokens">When not empty: the destination sequence's token ids by position, checked against every chunk's tokens.</param>
+    /// <param name="promptTokens">Required, not empty: the destination sequence's token ids by position, checked against every chunk's tokens.</param>
     /// <exception cref="NotSupportedException">The backend cannot write the destination or read a source, or the layer map differs.</exception>
     /// <exception cref="ArgumentException">A chunk is refused, the positions are invalid, or the chunks do not fit. Nothing is written.</exception>
     /// <exception cref="ObjectDisposedException">An entry was disposed. Nothing is written.</exception>
     public void AssembleAt(IKvCache destination, IReadOnlyList<ResidentChunkKvEntry> chunks, ReadOnlySpan<int> positions, string expectedFingerprint,
-        ReadOnlySpan<int> promptTokens = default)
+        ReadOnlySpan<int> promptTokens)
         => PlaceResident(destination, chunks, positions, explicitPositions: true, expectedFingerprint, promptTokens);
 
     private void PlaceHost(IKvCache destination, IReadOnlyList<ChunkKvEntry> chunks, ReadOnlySpan<int> positions, bool explicitPositions,
         string expectedFingerprint, ReadOnlySpan<int> promptTokens)
     {
         ArgumentNullException.ThrowIfNull(chunks);
+        RequirePromptTokens(explicitPositions, promptTokens);
         (IPerLayerKvCache perLayer, int start, int[] at) = Validate(destination, chunks.Count, expectedFingerprint, c =>
         {
             ChunkKvEntry chunk = chunks[c] ?? throw new ArgumentException($"Chunk {c} is null.", nameof(chunks));
@@ -207,6 +208,7 @@ public sealed class ChunkAssembler
         string expectedFingerprint, ReadOnlySpan<int> promptTokens)
     {
         ArgumentNullException.ThrowIfNull(chunks);
+        RequirePromptTokens(explicitPositions, promptTokens);
         (IPerLayerKvCache perLayer, int start, int[] at) = Validate(destination, chunks.Count, expectedFingerprint, c =>
         {
             ResidentChunkKvEntry chunk = chunks[c] ?? throw new ArgumentException($"Chunk {c} is null.", nameof(chunks));
@@ -250,6 +252,15 @@ public sealed class ChunkAssembler
             destination.Rollback(start);
             throw;
         }
+    }
+
+    // Placement at explicit positions is only safe against the prompt's own tokens: the check is mandatory there.
+    private static void RequirePromptTokens(bool explicitPositions, ReadOnlySpan<int> promptTokens)
+    {
+        if (explicitPositions && promptTokens.IsEmpty)
+            throw new ArgumentException(
+                "AssembleAt needs the destination sequence's token ids (promptTokens) to check every chunk against the prompt; got none.",
+                nameof(promptTokens));
     }
 
     // A chunk placed over a prompt must be the prompt's own tokens at that position (else it is other text: never placed).

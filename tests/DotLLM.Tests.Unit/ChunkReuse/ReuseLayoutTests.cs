@@ -250,7 +250,60 @@ public sealed class ReuseLayoutTests
     {
         ReuseLayout layout = ReuseLayout.Plan(100, 0, [new(10, 50)], Ids(99), 0.2, minPlacedTokens: 1);
         Assert.False(layout.IsReuse);
+        Assert.Equal(ReuseLayout.Reasons.PromptLengthChanged, layout.Reason);
+        Assert.Equal([new DroppedHit(0, ReuseLayout.Reasons.PromptLengthChanged)], layout.Dropped);
+    }
+
+    [Fact]
+    public void Plan_ExpectedIdsDiffer_SameLength_NoReuse()
+    {
+        // Re-tokenised to the same length with one different id: only a comparison with the planned ids can see it.
+        int[] planned = Ids(100);
+        int[] actual = (int[])planned.Clone();
+        actual[30] += 1;
+        ReuseLayout layout = ReuseLayout.Plan(100, 0, [new(10, 50)], actual, 0.2, minPlacedTokens: 1, expectedPromptIds: planned);
+        Assert.False(layout.IsReuse);
         Assert.Equal(ReuseLayout.Reasons.PromptIdsChanged, layout.Reason);
+        Assert.Empty(layout.Selection);
+
+        // Without the planned ids the plan checks the length only (placement re-checks the tokens).
+        Assert.True(ReuseLayout.Plan(100, 0, [new(10, 50)], actual, 0.2, minPlacedTokens: 1).IsReuse);
+        // Equal ids: reuse.
+        Assert.True(ReuseLayout.Plan(100, 0, [new(10, 50)], planned, 0.2, minPlacedTokens: 1, expectedPromptIds: planned).IsReuse);
+        // A different length of planned ids is a difference too.
+        Assert.Equal(ReuseLayout.Reasons.PromptIdsChanged,
+            ReuseLayout.Plan(100, 0, [new(10, 50)], planned, 0.2, minPlacedTokens: 1, expectedPromptIds: planned[..99]).Reason);
+    }
+
+    [Fact]
+    public void Plan_DroppedHits_CarryReasons()
+    {
+        // restored 25, prompt 120: inside, straddling, kept, overlapping, invalid, at the end.
+        ReuseLayout layout = Plan(120, 25, [new(0, 20), new(20, 20), new(30, 30), new(50, 20), new(5, 0), new(100, 20), new(70, 10)], budget: 0);
+        Assert.Equal([2, 6], layout.Placements.Select(p => p.SpanIndex));
+        Assert.Equal(
+        [
+            new DroppedHit(0, ReuseLayout.DropReasons.InsidePrefix),
+            new DroppedHit(1, ReuseLayout.DropReasons.StraddlesPrefix),
+            new DroppedHit(3, ReuseLayout.DropReasons.Overlap),
+            new DroppedHit(4, ReuseLayout.DropReasons.Invalid),
+            new DroppedHit(5, ReuseLayout.DropReasons.AtPromptEnd),
+        ], layout.Dropped);
+        // Out of range and negative are invalid too.
+        ReuseLayout bad = Plan(100, 0, [new(95, 10), new(-3, 10), new(10, 40)], budget: 0);
+        Assert.Equal([new DroppedHit(0, ReuseLayout.DropReasons.Invalid), new DroppedHit(1, ReuseLayout.DropReasons.Invalid)], bad.Dropped);
+    }
+
+    [Fact]
+    public void Plan_TooLittleReuse_KeptHitsReportedWithLayoutReason()
+    {
+        ReuseLayout layout = ReuseLayout.Plan(1000, 0, [new(100, 100), new(150, 10), new(300, 155)], Ids(1000), 0.2, minPlacedTokens: 256);
+        Assert.Equal(
+        [
+            new DroppedHit(0, ReuseLayout.Reasons.TooLittleReuse),
+            new DroppedHit(1, ReuseLayout.DropReasons.Overlap),
+            new DroppedHit(2, ReuseLayout.Reasons.TooLittleReuse),
+        ], layout.Dropped);
     }
 
     [Fact]
@@ -259,6 +312,7 @@ public sealed class ReuseLayoutTests
         // restoredRows >= promptLength cannot happen with a 1-token tail; be defensive: no region, nothing selected.
         ReuseLayout layout = Plan(100, 100, [new(10, 50)], budget: 0.2);
         Assert.False(layout.IsReuse);
+        Assert.Equal(ReuseLayout.Reasons.PrefixCoversPrompt, layout.Reason);
         Assert.Empty(layout.Selection);
     }
 

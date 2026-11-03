@@ -19,7 +19,8 @@ namespace DotLLM.Tests.Unit.ChunkReuse;
 /// on every layer and row), so wherever the flow recomputes rows with exact inputs the result must be <b>bit-identical</b>. Layer 0 K/V
 /// depend only on token and position, so there a shifted chunk must equal the model's own row within the RoPE-shift rounding bound, and
 /// a recomputed hole must equal it exactly. The bit-exact checks pin the <b>CPU F32 oracle</b> only; storage in a narrower type is judged
-/// by tolerance (<see cref="AssembleAt_F16Storage_WithinRounding_BelowReuseFloor"/>, an F16-rounding backend: the CPU has no F16 KV cache).
+/// by tolerance (<see cref="AssembleAt_F16Storage_WithinRounding_BelowReuseFloor"/>, an F16-rounding backend that rounds only chunk-backend
+/// writes: the CPU has no F16 KV cache).
 /// </para>
 /// </summary>
 public sealed class ChunkAssemblerAtTests : IDisposable
@@ -70,7 +71,7 @@ public sealed class ChunkAssemblerAtTests : IDisposable
         float[][] keysBefore = Snapshot(cache, keys: true, upTo: 20);
         float[][] valuesBefore = Snapshot(cache, keys: false, upTo: 20);
 
-        new ChunkAssembler(tiny.Config).AssembleAt(cache, 12, a, Fingerprint);
+        new ChunkAssembler(tiny.Config).AssembleAt(cache, 12, a, Fingerprint, TokensAt((12, ChunkA)));
 
         Assert.Equal(12 + ChunkA.Length, cache.CurrentLength);
         int stride = tiny.KvStride;
@@ -92,7 +93,7 @@ public sealed class ChunkAssemblerAtTests : IDisposable
         ChunkKvEntry a = Encode(tiny, ChunkA);
         int stride = tiny.KvStride;
         using var cache = NewCache(tiny);
-        new ChunkAssembler(tiny.Config).AssembleAt(cache, PosA, a, Fingerprint);
+        new ChunkAssembler(tiny.Config).AssembleAt(cache, PosA, a, Fingerprint, Prompt);
         Assert.Equal(PosA + ChunkA.Length, cache.CurrentLength);
 
         // Layer 0: the model's own key at PosA.. (it depends only on token and position) within the E1 RoPE bound, 3e-5 of the head norm.
@@ -119,10 +120,11 @@ public sealed class ChunkAssemblerAtTests : IDisposable
         using var expected = NewCache(tiny);
         assembler.Assemble(expected, [a, b], Fingerprint);
         using var actual = NewCache(tiny);
-        assembler.AssembleAt(actual, 0, a, Fingerprint);
-        assembler.AssembleAt(actual, ChunkA.Length, b, Fingerprint);
+        int[] ab = TokensAt((0, ChunkA), (ChunkA.Length, ChunkB));
+        assembler.AssembleAt(actual, 0, a, Fingerprint, ab);
+        assembler.AssembleAt(actual, ChunkA.Length, b, Fingerprint, ab);
         using var many = NewCache(tiny);
-        assembler.AssembleAt(many, [a, b], [0, ChunkA.Length], Fingerprint);
+        assembler.AssembleAt(many, [a, b], [0, ChunkA.Length], Fingerprint, ab);
         AssertRowsBitEqual(expected, actual, tiny.Config.NumLayers, expected.CurrentLength);
         AssertRowsBitEqual(expected, many, tiny.Config.NumLayers, expected.CurrentLength);
     }
@@ -176,11 +178,11 @@ public sealed class ChunkAssemblerAtTests : IDisposable
         ChunkKvEntry a = Encode(tiny, ChunkA);
         var assembler = new ChunkAssembler(tiny.Config);
         using SimpleKvCache cache = DirtyCache(tiny, keep: 10);
-        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, 9, a, Fingerprint));
-        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, -1, a, Fingerprint));
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, 9, a, Fingerprint, TokensAt((9, ChunkA))));
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, -1, a, Fingerprint, Prompt));
 
         // The boundary (position == CurrentLength) is accepted.
-        assembler.AssembleAt(cache, 10, a, Fingerprint);
+        assembler.AssembleAt(cache, 10, a, Fingerprint, TokensAt((10, ChunkA)));
         Assert.Equal(10 + ChunkA.Length, cache.CurrentLength);
     }
 
@@ -191,7 +193,7 @@ public sealed class ChunkAssemblerAtTests : IDisposable
         ChunkKvEntry other = new ChunkEncoder("other-model").Encode(tiny.Model, ChunkA);
         var assembler = new ChunkAssembler(tiny.Config);
         using SimpleKvCache cache = DirtyCache(tiny, keep: 7);
-        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, PosA, other, Fingerprint));
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, PosA, other, Fingerprint, Prompt));
     }
 
     [Fact]
@@ -201,7 +203,7 @@ public sealed class ChunkAssemblerAtTests : IDisposable
         ChunkKvEntry a = Encode(tiny, ChunkA) with { Backend = ChunkBackendTags.Vulkan };
         var assembler = new ChunkAssembler(tiny.Config);
         using SimpleKvCache cache = DirtyCache(tiny, keep: 7);
-        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, PosA, a, Fingerprint));
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, PosA, a, Fingerprint, Prompt));
     }
 
     [Fact]
@@ -234,9 +236,9 @@ public sealed class ChunkAssemblerAtTests : IDisposable
         ChunkKvEntry bad = a with { KeysPerLayer = keys };
         var assembler = new ChunkAssembler(tiny.Config);
         using SimpleKvCache cache = DirtyCache(tiny, keep: 7);
-        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, PosA, bad, Fingerprint));
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, PosA, bad, Fingerprint, Prompt));
         ChunkKvEntry missingLayer = a with { ValuesPerLayer = a.ValuesPerLayer[..2] };
-        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, PosA, missingLayer, Fingerprint));
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, PosA, missingLayer, Fingerprint, Prompt));
     }
 
     [Fact]
@@ -249,9 +251,9 @@ public sealed class ChunkAssemblerAtTests : IDisposable
         var assembler = new ChunkAssembler(tiny.Config, cpu);
         using SimpleKvCache cache = DirtyCache(tiny, keep: 7);
         ra.Cache.Rollback(ChunkA.Length - 1); // the entry's cache no longer holds all of its rows
-        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, PosA, ra, Fingerprint));
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, PosA, ra, Fingerprint, Prompt));
         ra.Dispose();
-        AssertRefusedUnchanged<ObjectDisposedException>(tiny, cache, () => assembler.AssembleAt(cache, PosA, ra, Fingerprint));
+        AssertRefusedUnchanged<ObjectDisposedException>(tiny, cache, () => assembler.AssembleAt(cache, PosA, ra, Fingerprint, Prompt));
     }
 
     [Fact]
@@ -261,8 +263,8 @@ public sealed class ChunkAssemblerAtTests : IDisposable
         ChunkKvEntry a = Encode(tiny, ChunkA);
         var assembler = new ChunkAssembler(tiny.Config);
         using var cache = new SimpleKvCache(KvGeometry.FromConfig(tiny.Config, compactSlidingWindows: false), 16);
-        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, 11, a, Fingerprint));
-        assembler.AssembleAt(cache, 10, a, Fingerprint); // ends exactly at capacity
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, 11, a, Fingerprint, TokensAt((11, ChunkA))));
+        assembler.AssembleAt(cache, 10, a, Fingerprint, TokensAt((10, ChunkA))); // ends exactly at capacity
         Assert.Equal(16, cache.CurrentLength);
     }
 
@@ -273,11 +275,11 @@ public sealed class ChunkAssemblerAtTests : IDisposable
         ChunkKvEntry a = Encode(tiny, ChunkA), b = Encode(tiny, ChunkB);
         var assembler = new ChunkAssembler(tiny.Config);
         using SimpleKvCache cache = DirtyCache(tiny, keep: 7);
-        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, [a, b], [PosA, PosA + ChunkA.Length - 1], Fingerprint));
-        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, [b, a], [PosB, PosA], Fingerprint));
-        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, [a, b], [PosA], Fingerprint));
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, [a, b], [PosA, PosA + ChunkA.Length - 1], Fingerprint, Prompt));
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, [b, a], [PosB, PosA], Fingerprint, Prompt));
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, [a, b], [PosA], Fingerprint, Prompt));
         // Adjacent (no hole) is accepted.
-        assembler.AssembleAt(cache, [a, b], [PosA, PosA + ChunkA.Length], Fingerprint);
+        assembler.AssembleAt(cache, [a, b], [PosA, PosA + ChunkA.Length], Fingerprint, TokensAt((PosA, ChunkA), (PosA + ChunkA.Length, ChunkB)));
     }
 
     [Theory]
@@ -293,16 +295,81 @@ public sealed class ChunkAssemblerAtTests : IDisposable
         using SimpleKvCache cache = DirtyCache(tiny, keep: 7);
         float[][] keysBefore = Snapshot(cache, keys: true, upTo: 7);
 
-        Assert.Throws<IOException>(() => assembler.AssembleAt(cache, [a, b, c], [PosA, PosB, PosC], Fingerprint));
+        Assert.Throws<IOException>(() => assembler.AssembleAt(cache, [a, b, c], [PosA, PosB, PosC], Fingerprint, Prompt));
         Assert.Equal(7, cache.CurrentLength);
         for (int l = 0; l < tiny.Config.NumLayers; l++)
             Assert.True(Bits(keysBefore[l]).SequenceEqual(Bits(cache.KeysSpan(l))), $"layer {l} rows below the start length changed");
 
         // Single form, same rule.
         var failingSingle = new FailingBackend(new CpuChunkBackend(tiny.Config), Math.Min(failAt, 2));
-        Assert.Throws<IOException>(() => new ChunkAssembler(tiny.Config, failingSingle).AssembleAt(cache, PosA, a, Fingerprint));
+        Assert.Throws<IOException>(() => new ChunkAssembler(tiny.Config, failingSingle).AssembleAt(cache, PosA, a, Fingerprint, Prompt));
         Assert.Equal(7, cache.CurrentLength);
     }
+
+    [Fact]
+    public void AssembleAt_EmptyPromptTokens_Refused_EveryOverload()
+    {
+        // The token check is mandatory: placing at explicit positions without the prompt's ids could put a chunk on other text.
+        using var tiny = BackendSeamTests.TinyModel.Load(_scratch, "qwen3");
+        var cpu = new CpuChunkBackend(tiny.Config);
+        ChunkKvEntry a = Encode(tiny, ChunkA);
+        using ResidentChunkKvEntry ra = new ChunkEncoder(Fingerprint).EncodeResident(tiny.Model, cpu, ChunkA);
+        var assembler = new ChunkAssembler(tiny.Config, cpu);
+        using SimpleKvCache cache = DirtyCache(tiny, keep: 7);
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, PosA, a, Fingerprint, ReadOnlySpan<int>.Empty));
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, PosA, ra, Fingerprint, ReadOnlySpan<int>.Empty));
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, [a], [PosA], Fingerprint, ReadOnlySpan<int>.Empty));
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, [ra], [PosA], Fingerprint, ReadOnlySpan<int>.Empty));
+        // Assemble (running offsets, no prompt) is unchanged.
+        assembler.Assemble(cache, [a], Fingerprint);
+        Assert.Equal(7 + ChunkA.Length, cache.CurrentLength);
+    }
+
+    [Fact]
+    public void AssembleAt_SameLengthPromptWithDifferentIds_Refused()
+    {
+        // A prompt re-tokenised to the same length but with one different id inside chunk B: a length-only plan cannot see it; placement
+        // must refuse it, and nothing is written, not even chunk A before it.
+        using var tiny = BackendSeamTests.TinyModel.Load(_scratch, "qwen3");
+        ChunkKvEntry a = Encode(tiny, ChunkA), b = Encode(tiny, ChunkB);
+        int[] retokenised = (int[])Prompt.Clone();
+        retokenised[PosB + 2] = (retokenised[PosB + 2] + 1) % SyntheticDenseGguf.Vocab;
+        Assert.Equal(Prompt.Length, retokenised.Length);
+        Assert.True(ReuseLayout.Plan(retokenised.Length, 7, Hits, retokenised, 0.2, minPlacedTokens: 1).IsReuse); // length-only plan
+        var assembler = new ChunkAssembler(tiny.Config);
+        using SimpleKvCache cache = DirtyCache(tiny, keep: 7);
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, [a, b], [PosA, PosB], Fingerprint, retokenised));
+        AssertRefusedUnchanged<ArgumentException>(tiny, cache, () => assembler.AssembleAt(cache, PosB, b, Fingerprint, retokenised));
+    }
+
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(0.2)]
+    [InlineData(1.0)]
+    public void Seeded_NaNFilledCache_HolesAndFutureRowsNeverRead(double budget)
+    {
+        // Every float of the cache buffers (all layers, K and V, every position up to capacity) is NaN before the flow starts. A read of a
+        // hole before its recompute, or of a row past a query's position with zero weight (0 * NaN = NaN), would poison the output.
+        using var tiny = BackendSeamTests.TinyModel.Load(_scratch, "qwen3");
+        (SimpleKvCache seeded, float[] logits, ReuseLayout layout) = Seed(tiny, restored: 7, budget, nanFill: true);
+        using (seeded)
+        {
+            Assert.True(layout.HoleRows > 0);
+            Assert.All(logits, v => Assert.True(float.IsFinite(v), "first-token logits are not finite"));
+            int stride = tiny.KvStride;
+            for (int l = 0; l < tiny.Config.NumLayers; l++)
+            {
+                float[] k = seeded.KeysSpan(l)[..(Prompt.Length * stride)].ToArray();
+                float[] v = seeded.ValuesSpan(l)[..(Prompt.Length * stride)].ToArray();
+                for (int i = 0; i < k.Length; i++)
+                {
+                    Assert.True(float.IsFinite(k[i]), $"layer {l} K row {i / stride} not finite");
+                    Assert.True(float.IsFinite(v[i]), $"layer {l} V row {i / stride} not finite");
+                }
+            }
+        }
+    }
+
 
     // ---------------------------------------------------------------- the applied flow: plan → AssembleAt → recompute → tail
 
@@ -378,15 +445,18 @@ public sealed class ChunkAssemblerAtTests : IDisposable
     {
         // The library moves rows only through IChunkBackend, so storage width is the backend's business. An F16-rounding backend (the
         // CPU has no F16 KV cache; Vulkan's F16 VulkanKvCache rounds the same way through IPositionedHostKvCache) must (1) place rows within
-        // F16 rounding of the F32 placement, (2) be fully erased by a 100 % recompute (the CPU F32 oracle again), and (3) at a partial budget
-        // move the first-token logits by much less than reuse itself does (the storage error sits below the reuse floor).
+        // F16 rounding of the F32 placement, (2) leave no trace after a 100 % recompute, and (3) at a partial budget move the first-token
+        // logits by much less than reuse itself does (the storage error sits below the reuse floor).
+        // Limit of the simulation: only rows that pass through the chunk backend are rounded; the model's own writes (prefix, holes,
+        // recompute, tail) stay F32. Claim (2) is therefore exact here only because recompute writes F32; on a real F16 cache every forward
+        // write is F16 too, and the GPU test (B4) must compare with an F16 plain prefill within the G0 / G2b floors, not bits and not F32.
         using var tiny = BackendSeamTests.TinyModel.Load(_scratch, "qwen3");
         var f16 = new F16RoundingBackend(new CpuChunkBackend(tiny.Config), tiny.Config);
         ChunkKvEntry a = Encode(tiny, ChunkA);
         using SimpleKvCache exact = DirtyCache(tiny, keep: 7);
         using SimpleKvCache rounded = DirtyCache(tiny, keep: 7);
-        new ChunkAssembler(tiny.Config).AssembleAt(exact, PosA, a, Fingerprint);
-        new ChunkAssembler(tiny.Config, f16).AssembleAt(rounded, PosA, a, Fingerprint);
+        new ChunkAssembler(tiny.Config).AssembleAt(exact, PosA, a, Fingerprint, Prompt);
+        new ChunkAssembler(tiny.Config, f16).AssembleAt(rounded, PosA, a, Fingerprint, Prompt);
         int stride = tiny.KvStride;
         for (int l = 0; l < tiny.Config.NumLayers; l++)
         {
@@ -430,9 +500,11 @@ public sealed class ChunkAssemblerAtTests : IDisposable
     /// recompute the selection (CPU per run), prefill the tail; returns the cache, the last row's logits and the layout.
     /// </summary>
     private static (SimpleKvCache Cache, float[] Logits, ReuseLayout Layout) Seed(BackendSeamTests.TinyModel tiny, int restored, double budget,
-        IChunkBackend? backend = null)
+        IChunkBackend? backend = null, bool nanFill = false)
     {
         SimpleKvCache cache = DirtyCache(tiny, keep: 0);
+        if (nanFill)
+            FillNaN(cache);
         if (restored > 0)
             using (ITensor _ = tiny.Model.Forward(Prompt[..restored], Enumerable.Range(0, restored).ToArray(), -1, cache, lastTokenLogitsOnly: true)) { }
 
@@ -447,6 +519,26 @@ public sealed class ChunkAssemblerAtTests : IDisposable
         float[] logits = LastRow(tiny, Prompt[layout.RegionEnd..], layout.RegionEnd, cache);
         return (cache, logits, layout);
     }
+
+    /// <summary>Fills every float of every layer's K and V buffer (the whole capacity) with NaN.</summary>
+    private static unsafe void FillNaN(SimpleKvCache cache)
+    {
+        for (int l = 0; l < cache.NumLayers; l++)
+        {
+            int elems = cache.MaxLength * cache.KvStrideOf(l);
+            new Span<float>((void*)cache.GetKeysRef(l).DataPointer, elems).Fill(float.NaN);
+            new Span<float>((void*)cache.GetValuesRef(l).DataPointer, elems).Fill(float.NaN);
+        }
+    }
+
+    /// <summary>A token sequence of the cache's capacity holding <paramref name="parts"/> at their positions (other positions: a filler id).</summary>
+    private static int[] TokensAt(params (int Position, int[] Ids)[] parts)
+    {
+        int[] tokens = Enumerable.Repeat(SyntheticDenseGguf.Vocab - 1, SyntheticDenseGguf.Context).ToArray();
+        foreach ((int position, int[] ids) in parts) ids.CopyTo(tokens, position);
+        return tokens;
+    }
+
 
     private static (SimpleKvCache Cache, float[] Logits) FullPrefill(BackendSeamTests.TinyModel tiny)
     {
