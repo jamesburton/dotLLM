@@ -31,11 +31,12 @@ public sealed record ChunkCacheOptions(bool Enabled, int MaxChunks, string? Stor
     /// <param name="enabled"><c>--chunk-cache</c>.</param>
     /// <param name="maxChunks"><c>--chunk-cache-max-chunks</c>; null = <see cref="DefaultMaxChunks"/>.</param>
     /// <param name="storeRoot"><c>--chunk-store</c>; null or blank = no store.</param>
+    /// <param name="allowShortKeys"><c>--chunk-cache-allow-short-keys</c> (needs a keys file).</param>
     /// <param name="apiKeysFile"><c>--chunk-cache-api-keys</c>; null or blank = none (loopback only). Read and parsed here.</param>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxChunks"/> is below 1.</exception>
     /// <exception cref="ArgumentException">A store or keys file is given without <c>--chunk-cache</c>, or the keys file is
     /// unreadable or invalid (<see cref="ChunkCacheKeys.Load"/>; the message names the line, never a key).</exception>
-    public static ChunkCacheOptions Create(bool enabled, int? maxChunks, string? storeRoot = null, string? apiKeysFile = null)
+    public static ChunkCacheOptions Create(bool enabled, int? maxChunks, string? storeRoot = null, string? apiKeysFile = null, bool allowShortKeys = false)
     {
         int max = maxChunks ?? DefaultMaxChunks;
         if (max < 1)
@@ -45,7 +46,21 @@ public sealed record ChunkCacheOptions(bool Enabled, int MaxChunks, string? Stor
         {
             if (!enabled)
                 throw new ArgumentException("--chunk-cache-api-keys needs --chunk-cache (the keys guard only the chunk-cache surface).", nameof(apiKeysFile));
-            keys = ChunkCacheKeys.Load(Path.GetFullPath(apiKeysFile));
+            string full;
+            try
+            {
+                full = Path.GetFullPath(apiKeysFile);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException or System.Security.SecurityException)
+            {
+                // A clean configuration error, never a startup stack trace (ServeCommand.Validate catches ArgumentException).
+                throw new ArgumentException($"--chunk-cache-api-keys: not a usable path ({ex.GetType().Name}).", nameof(apiKeysFile), ex);
+            }
+            keys = ChunkCacheKeys.Load(full, allowShortKeys);
+        }
+        else if (allowShortKeys)
+        {
+            throw new ArgumentException("--chunk-cache-allow-short-keys needs --chunk-cache-api-keys.", nameof(allowShortKeys));
         }
         if (string.IsNullOrWhiteSpace(storeRoot))
             return new ChunkCacheOptions(enabled, max, null, keys);

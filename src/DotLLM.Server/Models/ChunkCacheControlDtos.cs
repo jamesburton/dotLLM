@@ -119,6 +119,10 @@ public sealed record ChunkCacheRopeDto
 /// </summary>
 public sealed record ChunkCacheStoreDto
 {
+    /// <summary><c>false</c> when the server has no <c>--chunk-store</c> (ruling 52); omitted otherwise (absent = configured).</summary>
+    [JsonPropertyName("configured")]
+    public bool? Configured { get; init; }
+
     /// <summary>Entries in the caller's namespace.</summary>
     [JsonPropertyName("entries")]
     public long Entries { get; init; }

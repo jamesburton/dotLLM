@@ -470,6 +470,7 @@ public sealed record ServerOptions
         int? chunkCacheMaxChunks = null;
         string? chunkStore = null;
         string? chunkCacheApiKeys = null;
+        bool chunkCacheAllowShortKeys = false;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -600,6 +601,8 @@ public sealed record ServerOptions
                     chunkStore = next ?? throw new ArgumentException("--chunk-store requires a directory."); i++; break;
                 case "--chunk-cache-api-keys":
                     chunkCacheApiKeys = next ?? throw new ArgumentException("--chunk-cache-api-keys requires a file."); i++; break;
+                case "--chunk-cache-allow-short-keys":
+                    chunkCacheAllowShortKeys = true; break;
                 case "--max-messages":
                     maxMessagesCli = int.Parse(next!, System.Globalization.CultureInfo.InvariantCulture); i++; break;
                 default:
@@ -674,7 +677,7 @@ public sealed record ServerOptions
             AllowModelAdminApi = allowModelAdmin,
             Metrics = metrics,
             AllowLoraAdminApi = allowLoraAdmin,
-            ChunkCache = DotLLM.Server.ChunkCache.ChunkCacheOptions.Create(chunkCache, chunkCacheMaxChunks, chunkStore, chunkCacheApiKeys),
+            ChunkCache = DotLLM.Server.ChunkCache.ChunkCacheOptions.Create(chunkCache, chunkCacheMaxChunks, chunkStore, chunkCacheApiKeys, chunkCacheAllowShortKeys),
             MaxMessages = ResolveMaxMessages(maxMessagesCli, Environment.GetEnvironmentVariable(MaxMessagesEnvVar)),
             ModelId = modelId,
             RopeOverride = BuildRopeOverride(ropeScaling, ropeFreqBase, ropeScale,

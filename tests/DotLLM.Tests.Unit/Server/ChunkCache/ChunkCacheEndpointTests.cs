@@ -28,8 +28,9 @@ namespace DotLLM.Tests.Unit.Server.ChunkCache;
 [Collection(ChunkCacheServerCollection.Name)]
 public sealed class ChunkCacheEndpointTests : IDisposable
 {
-    private const string KeyA = "test-key-alpha-0123456789";
-    private const string KeyB = "test-key-bravo-9876543210";
+    private const string KeyA = "test-key-alpha-0123456789abcdef0123";
+    private const string KeyB = "test-key-bravo-9876543210fedcba9876";
+    private const string KeyC = "test-key-charlie-5555555555aaaaaaaa";
 
     private static readonly string ChunkA =
         "public static int Add(int a, int b)\n{\n    return a + b; // the sum of both operands\n}\n";
@@ -63,8 +64,18 @@ public sealed class ChunkCacheEndpointTests : IDisposable
         return path;
     }
 
-    private ChunkCacheOptions On(string? store = null, string? keysFile = null) =>
-        ChunkCacheOptions.Create(true, null, store, keysFile);
+    private ChunkCacheOptions On(string? store = null, string? keysFile = null, bool allowShortKeys = false) =>
+        ChunkCacheOptions.Create(true, null, store, keysFile, allowShortKeys);
+
+    /// <summary>A POST with an explicit content type and extra headers.</summary>
+    private static async Task<(int Status, string Body)> PostRaw(ChunkCacheTestServer server, string path, HttpContent content, params (string Name, string Value)[] headers)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = content };
+        foreach (var (n, v) in headers)
+            request.Headers.TryAddWithoutValidation(n, v);
+        using var resp = await server.Http.SendAsync(request);
+        return ((int)resp.StatusCode, await resp.Content.ReadAsStringAsync());
+    }
 
     private static JsonObject Manifest(string policy, string extra = "")
     {
@@ -134,8 +145,9 @@ public sealed class ChunkCacheEndpointTests : IDisposable
         Assert.Equal(fixture.Select(p => p.Key).Order(StringComparer.Ordinal), got.Select(p => p.Key).Order(StringComparer.Ordinal));
         foreach (string list in new[] { "versions", "policies", "selectors", "wire_chunkers", "auto_validated" })
             Assert.Equal(fixture[list]!.ToJsonString(), got[list]!.ToJsonString());
-        Assert.Equal(fixture["store"]!.AsObject().Select(p => p.Key).Order(StringComparer.Ordinal),
+        Assert.Equal(fixture["store"]!.AsObject().Select(p => p.Key).Append("configured").Order(StringComparer.Ordinal),
             got["store"]!.AsObject().Select(p => p.Key).Order(StringComparer.Ordinal));
+        Assert.False(got["store"]!["configured"]!.GetValue<bool>()); // ruling 52: no --chunk-store
         Assert.Equal(0, got["store"]!["entries"]!.GetValue<long>());
         Assert.Equal(0, got["store"]!["bytes"]!.GetValue<long>());
         Assert.Equal(0, got["store"]!["budget_bytes"]!.GetValue<long>());
@@ -216,6 +228,11 @@ public sealed class ChunkCacheEndpointTests : IDisposable
         Assert.False(Local("192.168.1.20", "localhost"));
         Assert.False(Local("127.0.0.1", "evil.example"));
         Assert.False(Local("127.0.0.1", "localhost", origin: "null"));
+        Assert.True(Local("127.0.0.1", "127.0.0.1:5000"));
+        Assert.True(Local("127.0.0.1", "localhost:8080"));
+        Assert.True(Local("::1", "[::1]:80"));
+        Assert.False(Local("127.0.0.1", "evil.example:80"));
+        Assert.False(Local("127.0.0.1", "127.0.0.1.evil.example:80"));
 
         static bool Local(string? remote, string host, string? origin = null)
         {
@@ -351,6 +368,8 @@ public sealed class ChunkCacheEndpointTests : IDisposable
         Assert.Equal("miss", Status(a, "b"));
         Assert.Equal("ignored", Status(a, "c"));
         Assert.Equal(ChunkCacheCodes.HashMismatch, a["chunks"]![2]!["why"]!.GetValue<string>());
+        Assert.True(a["chunks"]![0]!.AsObject().ContainsKey("why")); // ruling 55: a code or null
+        Assert.Null(a["chunks"]![0]!["why"]);
         Assert.Equal(3, a["counts"]!["annotated"]!.GetValue<int>());
         Assert.True(a["predicted_ms"]!["full_prefill"]!.GetValue<double>() > 0);
 
@@ -428,7 +447,7 @@ public sealed class ChunkCacheEndpointTests : IDisposable
         Console.SetError(console);
         try
         {
-            await using var server = await ChunkCacheTestServer.StartAsync(_model, On(root, KeysFile(KeyA, "short-key")), logs: logs);
+            await using var server = await ChunkCacheTestServer.StartAsync(_model, On(root, KeysFile(KeyA, "tiny-qz7"), allowShortKeys: true), logs: logs);
             PutChunkA(server, root, ChunkNamespace.ForApiKey(KeyA));
             bodies.Add((await server.SendAsync(HttpMethod.Get, "/v1/chunk-cache", null, Key(KeyA))).Body);
             bodies.Add((await server.SendAsync(HttpMethod.Get, "/v1/chunk-cache", null, Key(KeyA + "x"))).Body);
@@ -449,7 +468,7 @@ public sealed class ChunkCacheEndpointTests : IDisposable
         string all = string.Join("\n", bodies) + "\n" + console + "\n" + logs.Text;
         Assert.Contains("hit", bodies[2], StringComparison.Ordinal); // the bodies are real answers
         Assert.Contains("line 2", console.ToString(), StringComparison.Ordinal); // the short-key warning names the line
-        foreach (string key in new[] { KeyA, "short-key" })
+        foreach (string key in new[] { KeyA, "tiny-qz7" })
         {
             string ns = ChunkNamespace.ForApiKey(key);
             string digest = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(key)));
@@ -465,13 +484,21 @@ public sealed class ChunkCacheEndpointTests : IDisposable
     /// <summary>
     /// The keys file: keys are trimmed (spaces, tabs); comments and blank lines skipped; <c>admin</c> marks an admin key;
     /// a non-ASCII or control character (also a no-break space) refuses the file naming the line, never the key; a key
-    /// under 16 characters warns with its line number; duplicates, an unknown role and an empty file are refused; both
-    /// option paths read the flag, which needs <c>--chunk-cache</c>.
+    /// under 32 characters is refused (line number, never the key) unless <c>--chunk-cache-allow-short-keys</c>, which
+    /// turns it into a warning; duplicates, an unknown field and an empty file are refused; both option paths read the
+    /// flags, which need <c>--chunk-cache</c> (and the short-key override needs a keys file).
     /// </summary>
     [Fact]
     public void KeysFile_TrimsKeys_RefusesNonAscii_WarnsShortKeys()
     {
-        var keys = ChunkCacheKeys.Parse(["# comment", "", "   " + KeyA + " \t", "\t" + KeyB + "  admin ", "tiny"], "k.txt");
+        var shortRefused = Assert.Throws<ArgumentException>(() => ChunkCacheKeys.Parse([KeyA, "only-twenty-chars-xx"], "k.txt", allowShortKeys: false));
+        Assert.Contains("line 2", shortRefused.Message, StringComparison.Ordinal);
+        Assert.Contains("--chunk-cache-allow-short-keys", shortRefused.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("only-twenty-chars-xx", shortRefused.Message, StringComparison.Ordinal);
+        Assert.Throws<ArgumentException>(() => ChunkCacheKeys.Parse([new string('k', 31)], "k.txt", allowShortKeys: false));
+        Assert.Equal(1, ChunkCacheKeys.Parse([new string('k', 32)], "k.txt", allowShortKeys: false).Count);
+
+        var keys = ChunkCacheKeys.Parse(["# comment", "", "   " + KeyA + " \t", "\t" + KeyB + "  admin ", "tiny"], "k.txt", allowShortKeys: true);
         Assert.Equal(3, keys.Count);
         Assert.Equal(1, keys.AdminCount);
         Assert.True(keys.TryMatch(KeyA, out bool adminA) && !adminA);
@@ -480,7 +507,7 @@ public sealed class ChunkCacheEndpointTests : IDisposable
         Assert.False(keys.TryMatch("   " + KeyA + " x", out _));
         Assert.False(keys.TryMatch(KeyA[..10], out _));
         Assert.False(keys.TryMatch("# comment", out _));
-        Assert.Equal(["--chunk-cache-api-keys: k.txt, line 5: key shorter than 16 characters (guessable; namespaces derive from keys)."], keys.Warnings);
+        Assert.Equal(["--chunk-cache-api-keys: k.txt, line 5: key shorter than 32 characters, accepted because of --chunk-cache-allow-short-keys (guessable offline from the store's file names)."], keys.Warnings);
         Assert.DoesNotContain("tiny", keys.ToString(), StringComparison.Ordinal);
 
         foreach (var (lines, line) in new (string[], int)[]
@@ -492,14 +519,20 @@ public sealed class ChunkCacheEndpointTests : IDisposable
             ([KeyA, KeyB, KeyA], 3),
             ([KeyA + " root"], 1),
             ([KeyA + " admin extra"], 1),
+            ([KeyA + " admin admin"], 1),
+            ([KeyA + " ns=default"], 1),
+            ([KeyA + " ns="], 1),
+            ([KeyA + " ns=Team/X"], 1),
+            ([KeyA + " ns=a ns=b"], 1),
+            ([KeyB, KeyA + " ns=" + new string('n', 65)], 2),
         })
         {
-            var ex = Assert.Throws<ArgumentException>(() => ChunkCacheKeys.Parse(lines, "k.txt"));
+            var ex = Assert.Throws<ArgumentException>(() => ChunkCacheKeys.Parse(lines, "k.txt", allowShortKeys: true));
             Assert.Contains($"line {line}", ex.Message, StringComparison.Ordinal);
             foreach (string l in lines)
                 Assert.DoesNotContain(l.Trim(), ex.Message, StringComparison.Ordinal);
         }
-        Assert.Throws<ArgumentException>(() => ChunkCacheKeys.Parse(["# only a comment", ""], "k.txt"));
+        Assert.Throws<ArgumentException>(() => ChunkCacheKeys.Parse(["# only a comment", ""], "k.txt", allowShortKeys: false));
 
         string file = KeysFile(KeyA);
         Assert.Equal(1, ServerOptions.Parse(["--model", "m.gguf", "--chunk-cache", "--chunk-cache-api-keys", file]).ChunkCache.ApiKeys!.Count);
@@ -508,10 +541,144 @@ public sealed class ChunkCacheEndpointTests : IDisposable
         Assert.True(new ServeCommand.Settings { ChunkCache = true, ChunkCacheApiKeys = file }.Validate().Successful);
         Assert.False(new ServeCommand.Settings { ChunkCacheApiKeys = file }.Validate().Successful);
         Assert.False(new ServeCommand.Settings { ChunkCache = true, ChunkCacheApiKeys = KeysFile("bad key here") }.Validate().Successful);
+
+        // Short keys: refused by default on both paths, accepted with the override (which needs a keys file).
+        string shortFile = KeysFile("short-key-0123");
+        Assert.Throws<ArgumentException>(() => ServerOptions.Parse(["--model", "m.gguf", "--chunk-cache", "--chunk-cache-api-keys", shortFile]));
+        Assert.Equal(1, ServerOptions.Parse(["--model", "m.gguf", "--chunk-cache", "--chunk-cache-api-keys", shortFile, "--chunk-cache-allow-short-keys"]).ChunkCache.ApiKeys!.Count);
+        Assert.Throws<ArgumentException>(() => ServerOptions.Parse(["--model", "m.gguf", "--chunk-cache", "--chunk-cache-allow-short-keys"]));
+        Assert.False(new ServeCommand.Settings { ChunkCache = true, ChunkCacheApiKeys = shortFile }.Validate().Successful);
+        Assert.True(new ServeCommand.Settings { ChunkCache = true, ChunkCacheApiKeys = shortFile, ChunkCacheAllowShortKeys = true }.Validate().Successful);
+
+        // An unusable path is a clean configuration error (ArgumentException), never another exception type.
+        Assert.Throws<ArgumentException>(() => ChunkCacheOptions.Create(true, null, null, "bad\0path"));
+        Assert.Throws<ArgumentException>(() => ChunkCacheOptions.Create(true, null, null, Path.Combine(_scratch, "no-such-dir", "keys.txt")));
+        Assert.False(new ServeCommand.Settings { ChunkCache = true, ChunkCacheApiKeys = "bad\0path" }.Validate().Successful);
         var names = typeof(ServeCommand.Settings).GetProperties()
             .Select(p => p.GetCustomAttribute<CommandOptionAttribute>())
             .Where(a => a is not null).SelectMany(a => a!.LongNames).ToHashSet(StringComparer.Ordinal);
         Assert.Contains("chunk-cache-api-keys", names);
+        Assert.Contains("chunk-cache-allow-short-keys", names);
+    }
+
+    /// <summary>
+    /// <c>ns=&lt;namespace&gt;</c> on a key line maps the key to that namespace instead of the derived one (the rotation path:
+    /// a new key keeps the old entries); two keys may share one deliberately; a key without it keeps its own.
+    /// </summary>
+    [Fact]
+    public async Task KeysFile_NsField_MapsKeyToNamedNamespace()
+    {
+        var keys = ChunkCacheKeys.Parse([KeyA + " ns=team-x", KeyB + " admin ns=team-x", KeyC], "k.txt", allowShortKeys: false);
+        Assert.True(keys.TryMatch(KeyA, out bool adminA, out string? nsA) && !adminA);
+        Assert.Equal("team-x", nsA);
+        Assert.True(keys.TryMatch(KeyB, out bool adminB, out string? nsB) && adminB);
+        Assert.Equal("team-x", nsB);
+        Assert.True(keys.TryMatch(KeyC, out _, out string? nsC));
+        Assert.Null(nsC);
+
+        string root = NewStore();
+        await using var server = await ChunkCacheTestServer.StartAsync(_model, On(root, KeysFile(KeyA + " ns=team-x", KeyB + "\tns=team-x  admin", KeyC)));
+        PutChunkA(server, root, "team-x");
+        var identity = server.State.ChunkCacheRuntime.IdentityFor(server.State);
+        foreach (string key in new[] { KeyA, KeyB })
+        {
+            var e = JsonNode.Parse((await server.SendAsync(HttpMethod.Post, "/v1/chunk-cache/explain", ExplainBody(Manifest("exact")), Key(key))).Body)!;
+            Assert.Equal("hit", Status(e, "a"));
+            string producer = JsonNode.Parse((await server.SendAsync(HttpMethod.Get, "/v1/chunk-cache", null, Key(key))).Body)!["model"]!["producer"]!.GetValue<string>();
+            Assert.Equal(identity.KeyOf([], "team-x").Hex, producer);
+        }
+        var c = JsonNode.Parse((await server.SendAsync(HttpMethod.Post, "/v1/chunk-cache/explain", ExplainBody(Manifest("exact")), Key(KeyC))).Body)!;
+        Assert.Equal("miss", Status(c, "a"));
+        var ctx = new DefaultHttpContext();
+        ctx.Request.Headers["X-API-Key"] = KeyC;
+        Assert.Equal(ChunkNamespace.ForApiKey(KeyC), ChunkCacheAuth.Resolve(ctx, server.State.Options.ChunkCache, out _).Namespace);
+    }
+
+    /// <summary>Ruling 52: <c>store</c> is always an object; <c>configured: false</c> without <c>--chunk-store</c>, absent with one.</summary>
+    [Fact]
+    public async Task Capabilities_StoreConfiguredFalse_WithoutStore()
+    {
+        await using (var none = await ChunkCacheTestServer.StartAsync(_model, On()))
+        {
+            var store = JsonNode.Parse((await none.SendAsync(HttpMethod.Get, "/v1/chunk-cache", null)).Body)!["store"]!.AsObject();
+            Assert.False(store["configured"]!.GetValue<bool>());
+            Assert.Equal(0, store["entries"]!.GetValue<long>());
+        }
+        await using var with = await ChunkCacheTestServer.StartAsync(_model, On(NewStore()));
+        var s2 = JsonNode.Parse((await with.SendAsync(HttpMethod.Get, "/v1/chunk-cache", null)).Body)!["store"]!.AsObject();
+        Assert.False(s2.ContainsKey("configured"));
+    }
+
+    /// <summary>
+    /// CSRF hardening (before prewarm / evict): a control-plane POST must be <c>application/json</c> (else 415, so a
+    /// browser must preflight); <c>Sec-Fetch-Site: cross-site</c> is refused (403) on both routes, even with a valid key.
+    /// </summary>
+    [Fact]
+    public async Task ControlPlane_RequiresJson_RefusesCrossSite()
+    {
+        await using var server = await ChunkCacheTestServer.StartAsync(_model, On(keysFile: KeysFile(KeyA)));
+        string body = ExplainBody(Manifest("exact"));
+        Assert.Equal(415, (await PostRaw(server, "/v1/chunk-cache/explain", new StringContent(body, Encoding.UTF8, "text/plain"), Key(KeyA))).Status);
+        var form = new StringContent(body, Encoding.UTF8);
+        form.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-www-form-urlencoded");
+        Assert.Equal(415, (await PostRaw(server, "/v1/chunk-cache/explain", form, Key(KeyA))).Status);
+        var none = new ByteArrayContent(Encoding.UTF8.GetBytes(body));
+        Assert.Equal(415, (await PostRaw(server, "/v1/chunk-cache/explain", none, Key(KeyA))).Status);
+        Assert.Equal(200, (await PostRaw(server, "/v1/chunk-cache/explain", new StringContent(body, Encoding.UTF8, "application/json"), Key(KeyA))).Status);
+
+        Assert.Equal(403, (await server.SendAsync(HttpMethod.Post, "/v1/chunk-cache/explain", body, Key(KeyA), ("Sec-Fetch-Site", "cross-site"))).Status);
+        Assert.Equal(403, (await server.SendAsync(HttpMethod.Get, "/v1/chunk-cache", null, Key(KeyA), ("Sec-Fetch-Site", "cross-site"))).Status);
+        Assert.Equal(200, (await server.SendAsync(HttpMethod.Get, "/v1/chunk-cache", null, Key(KeyA), ("Sec-Fetch-Site", "same-origin"))).Status);
+        Assert.Equal(200, (await server.SendAsync(HttpMethod.Get, "/v1/chunk-cache", null, Key(KeyA), ("Sec-Fetch-Site", "none"))).Status);
+    }
+
+    /// <summary>
+    /// Explain is bounded: at most <c>MaxConcurrentExplains</c> (2) run at once, the next gets 429 with <c>Retry-After</c>;
+    /// a body over <c>MaxExplainBodyBytes</c> is 413, with or without a <c>Content-Length</c>.
+    /// </summary>
+    [Fact]
+    public async Task Explain_ConcurrencyCapped_429_BodyLimited_413()
+    {
+        await using var server = await ChunkCacheTestServer.StartAsync(_model, On());
+        string body = ExplainBody(Manifest("exact"));
+        var gate = server.State.ChunkCacheRuntime.ExplainGate;
+        Assert.Equal(ChunkCacheEndpoint.MaxConcurrentExplains, gate.CurrentCount);
+        Assert.True(gate.Wait(0) && gate.Wait(0));
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/v1/chunk-cache/explain") { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+            using var resp = await server.Http.SendAsync(request);
+            Assert.Equal(HttpStatusCode.TooManyRequests, resp.StatusCode);
+            Assert.NotNull(resp.Headers.RetryAfter);
+        }
+        finally
+        {
+            gate.Release(2);
+        }
+        Assert.Equal(200, (await server.SendAsync(HttpMethod.Post, "/v1/chunk-cache/explain", body)).Status);
+
+        string big = "{\"request\":{\"messages\":[{\"role\":\"user\",\"content\":\"" + new string('x', ChunkCacheEndpoint.MaxExplainBodyBytes) + "\"}]}}";
+        var sized = await PostRaw(server, "/v1/chunk-cache/explain", new StringContent(big, Encoding.UTF8, "application/json"));
+        Assert.Equal(413, sized.Status);
+        var streamed = new StreamContent(new MemoryStream(Encoding.UTF8.GetBytes(big)));
+        streamed.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+        using (var chunked = new HttpRequestMessage(HttpMethod.Post, "/v1/chunk-cache/explain") { Content = streamed })
+        {
+            chunked.Headers.TransferEncodingChunked = true;
+            using var resp = await server.Http.SendAsync(chunked);
+            Assert.Equal(HttpStatusCode.RequestEntityTooLarge, resp.StatusCode);
+        }
+        Assert.Equal(200, (await server.SendAsync(HttpMethod.Post, "/v1/chunk-cache/explain", body)).Status);
+        Assert.Equal(ChunkCacheEndpoint.MaxConcurrentExplains, gate.CurrentCount); // every path released its slot
+    }
+
+    /// <summary>The exchange's two namespace sources (the parse and the caller) must agree.</summary>
+    [Fact]
+    public void ExchangeBegin_NamespaceMismatch_Refused()
+    {
+        var parsed = new ParsedChunkRequest(ChunkPolicy.Exact, [], null, false, "summary", ChunkNamespace.ForApiKey(KeyA), [], null);
+        Assert.Throws<ArgumentException>(() => ChunkCacheExchange.Begin(parsed, new ChunkCaller(true, ChunkNamespace.Default)));
+        Assert.NotNull(ChunkCacheExchange.Begin(parsed, new ChunkCaller(true, ChunkNamespace.ForApiKey(KeyA))));
     }
 
     /// <summary>

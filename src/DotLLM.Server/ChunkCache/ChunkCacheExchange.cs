@@ -39,6 +39,10 @@ internal sealed class ChunkCacheExchange
     public static ChunkCacheExchange? Begin(ParsedChunkRequest? parsed, ChunkCaller caller)
     {
         ArgumentNullException.ThrowIfNull(caller);
+        // One source of truth: lookups use parsed.Namespace, the lookup gate uses the caller. A call site that parsed in
+        // another namespace than the caller's is a bug (the message never names either namespace).
+        if (parsed is not null && !string.Equals(parsed.Namespace, caller.Namespace, StringComparison.Ordinal))
+            throw new ArgumentException("The parse and the caller name different chunk namespaces.", nameof(caller));
         return parsed is null ? null : new ChunkCacheExchange(parsed, caller);
     }
 
@@ -51,9 +55,10 @@ internal sealed class ChunkCacheExchange
     /// <param name="engineMessageOffset">1 when a profile system prompt was prepended to the converter's messages, else 0.</param>
     /// <param name="options">The template options exactly as rendered.</param>
     /// <param name="prompt">The rendered prompt.</param>
+    /// <param name="promptIds">The prompt's ids when the caller already has <c>tokenizer.Encode(prompt)</c> (explain); null encodes here.</param>
     /// <returns>The strict-mode error, or null.</returns>
     public ChunkCacheError? Prepare(ServerState state, IReadOnlyList<ChatMessage> messages, int engineMessageOffset,
-        ChatTemplateOptions options, string prompt)
+        ChatTemplateOptions options, string prompt, int[]? promptIds = null)
     {
         ArgumentNullException.ThrowIfNull(state);
         string backend = "cpu";
@@ -63,13 +68,13 @@ internal sealed class ChunkCacheExchange
             var identity = runtime.IdentityFor(state); // never throws; a failure is an unsupported identity, cached per model
             backend = identity.Supported ? identity.Backend : "cpu";
             ITokenizer tokenizer = state.Tokenizer!;
-            int[] promptIds = tokenizer.Encode(prompt);
+            int[] ids = promptIds ?? tokenizer.Encode(prompt);
             LocatedSpans? located = identity.Supported && Parsed.Spans.Count > 0
                 ? ChunkSpanLocator.Locate(state.ChatTemplate!, messages, options, prompt, Parsed.Spans, engineMessageOffset)
                 : null;
             bool unavailable = false;
             var store = identity.Supported && Caller.Authenticated ? runtime.Store(state.Options.ChunkCache, out unavailable) : null;
-            Plan = ChunkCachePipeline.Apply(Parsed, located, identity, tokenizer, prompt, promptIds, store, unavailable);
+            Plan = ChunkCachePipeline.Apply(Parsed, located, identity, tokenizer, prompt, ids, store, unavailable);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {

@@ -54,8 +54,8 @@ internal sealed record ChunkCaller(bool Authenticated, string Namespace)
 /// <para>
 /// <b>With <c>--chunk-cache-api-keys</c>:</b> the request must carry a configured key, in <c>X-API-Key</c> or
 /// <c>Authorization: Bearer</c> (checked in that order; a request with two <c>X-API-Key</c> values is refused). The key is
-/// matched in constant time (<see cref="ChunkCacheKeys.TryMatch"/>). Otherwise the control plane answers
-/// <c>401 authentication_error</c>. The caller's namespace is <see cref="ChunkNamespace.ForApiKey"/> of the key.
+/// matched in constant time (<see cref="ChunkCacheKeys.TryMatch(string, out bool, out string?)"/>). Otherwise the control plane answers
+/// <c>401 authentication_error</c>. The caller's namespace is the key's <c>ns=</c> name, else <see cref="ChunkNamespace.ForApiKey"/> of the key.
 /// </para>
 /// <para>
 /// <b>Without keys:</b> local callers only, all in <see cref="ChunkNamespace.Default"/>; anyone else gets
@@ -92,11 +92,13 @@ internal static class ChunkCacheAuth
         ArgumentNullException.ThrowIfNull(options);
         if (options.ApiKeys is { } keys)
         {
+            // A blank X-API-Key gives no key here (no fall-back to Bearer); the rate limiter may still bucket by the Bearer
+            // value. That divergence fails closed (401) and is harmless.
             string? key = PresentedKey(context.Request.Headers);
-            if (key is not null && keys.TryMatch(key, out bool admin))
+            if (key is not null && keys.TryMatch(key, out bool admin, out string? named))
             {
                 failure = ChunkAuthFailure.None;
-                return new ChunkCaller(true, ChunkNamespace.ForApiKey(key.Trim(' ', '\t'))) { IsAdmin = admin };
+                return new ChunkCaller(true, named ?? ChunkNamespace.ForApiKey(key.Trim(' ', '\t'))) { IsAdmin = admin };
             }
             failure = ChunkAuthFailure.Unauthorized;
             return ChunkCaller.Anonymous;
@@ -156,6 +158,16 @@ internal static class ChunkCacheAuth
         context.Response.StatusCode = status;
         return context.Response.WriteAsJsonAsync(body, ServerJsonContext.Default.ErrorResponse, cancellationToken: context.RequestAborted);
     }
+
+    /// <summary>
+    /// A browser request from another site (<c>Sec-Fetch-Site: cross-site</c>, sent by current browsers): refused on the
+    /// control plane whatever the key, so a page can never drive it (CSRF), also once prewarm and evict exist.
+    /// </summary>
+    /// <param name="context">The request.</param>
+    /// <returns>Whether the request says it is cross-site.</returns>
+    internal static bool IsCrossSite(HttpContext context) =>
+        context.Request.Headers.TryGetValue("Sec-Fetch-Site", out var v)
+        && v.Any(x => string.Equals(x?.Trim(), "cross-site", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>The key a request presents: <c>X-API-Key</c> (exactly one value), else <c>Authorization: Bearer</c>; null when none.</summary>
     internal static string? PresentedKey(IHeaderDictionary headers)

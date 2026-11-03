@@ -10,8 +10,8 @@ namespace DotLLM.Server.Endpoints;
 /// The chunk-cache control plane (spec §5.9, §7.2; plan Task 14): <c>GET /v1/chunk-cache</c> (capabilities) and
 /// <c>POST /v1/chunk-cache/explain</c> (a dry run of a request's annotations). Mapped only with <c>--chunk-cache</c>: with
 /// the flag off the routes do not exist (404, exactly as before the convention). Every call is authenticated by
-/// <see cref="ChunkCacheAuth"/> (401 / 403) and metered by the rate limiter like inference (<c>/v1/</c> paths are metered
-/// unless exempted, and these are not).
+/// <see cref="ChunkCacheAuth"/> (401 / 403) and, when rate limiting is configured, metered like inference (<c>/v1/</c> paths are metered
+/// unless exempted, and these are not). Explain also bounds its own concurrency (429) and body size (413), and both routes refuse cross-site browser requests; explain reads only <c>application/json</c> (415).
 /// </summary>
 /// <remarks>
 /// Nothing here writes the store, generates, or counts in <c>/metrics</c>; responses and logs never carry a namespace, a key
@@ -24,6 +24,12 @@ public static class ChunkCacheEndpoint
 
     /// <summary>The explain route.</summary>
     public const string ExplainPath = "/v1/chunk-cache/explain";
+
+    /// <summary>Explain calls that may run at once per server; more get 429.</summary>
+    public const int MaxConcurrentExplains = 2;
+
+    /// <summary>Largest explain body, bytes; larger is 413.</summary>
+    public const int MaxExplainBodyBytes = 4 * 1024 * 1024;
 
     /// <summary>Maps the routes when the server runs with <c>--chunk-cache</c>; otherwise maps nothing.</summary>
     /// <param name="app">The web application (its services hold the <see cref="ServerState"/>).</param>
@@ -55,6 +61,11 @@ public static class ChunkCacheEndpoint
         if (!options.Enabled)
         {
             context.Response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+        }
+        if (ChunkCacheAuth.IsCrossSite(context))
+        {
+            await WriteCrossSiteAsync(context);
             return;
         }
         var caller = ChunkCacheAuth.Resolve(context, options, out var failure);
@@ -112,7 +123,15 @@ public static class ChunkCacheEndpoint
             Model = model,
             // Per-namespace figures need the server ledger (plan Tasks 15-16); until then every caller sees 0, and no caller
             // ever sees store-wide figures (IChunkStore.Keys / TotalBytes span every namespace).
-            Store = new ChunkCacheStoreDto { Entries = 0, Bytes = 0, BudgetBytes = 0, Dtype = DtypeName(KvDtype.F32) },
+            Store = new ChunkCacheStoreDto
+            {
+                // Ruling 52: always an object; configured: false without --chunk-store (absent otherwise).
+                Configured = options.StoreRoot is null && state.ChunkCacheRuntime.StoreOverride is null ? false : null,
+                Entries = 0,
+                Bytes = 0,
+                BudgetBytes = 0,
+                Dtype = DtypeName(KvDtype.F32),
+            },
             MaxChunksPerRequest = options.MaxChunks,
         };
 
@@ -127,6 +146,13 @@ public static class ChunkCacheEndpoint
         try
         {
             await ExplainCoreAsync(context, state);
+        }
+        catch (Microsoft.AspNetCore.Http.BadHttpRequestException ex)
+        {
+            // The server's own body limit, or a truncated body: the client's fault, not a 500.
+            if (!context.Response.HasStarted)
+                await WriteAsync(context, ex.StatusCode == StatusCodes.Status413PayloadTooLarge ? StatusCodes.Status413PayloadTooLarge : StatusCodes.Status400BadRequest,
+                    ErrorResponse.InvalidRequest("explain: the request body could not be read (too large or truncated)", param: "request"));
         }
         catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
         {
@@ -145,6 +171,19 @@ public static class ChunkCacheEndpoint
             context.Response.StatusCode = StatusCodes.Status404NotFound;
             return;
         }
+        // CSRF (before auth, before the body): a cross-site browser request is refused, and only application/json is read,
+        // so a page cannot send a "simple" (unpreflighted) POST here.
+        if (ChunkCacheAuth.IsCrossSite(context))
+        {
+            await WriteCrossSiteAsync(context);
+            return;
+        }
+        if (!IsJson(context.Request.ContentType))
+        {
+            await WriteAsync(context, StatusCodes.Status415UnsupportedMediaType,
+                ErrorResponse.InvalidRequest("explain takes Content-Type: application/json", code: "unsupported_media_type"));
+            return;
+        }
         var caller = ChunkCacheAuth.Resolve(context, options, out var failure);
         if (failure != ChunkAuthFailure.None)
         {
@@ -152,7 +191,41 @@ public static class ChunkCacheEndpoint
             return;
         }
 
-        var (request, bodyError) = await ReadBodyAsync(context);
+        // Bounded: explain renders and tokenises on the request thread, outside the scheduler.
+        var gate = state.ChunkCacheRuntime.ExplainGate;
+        if (!gate.Wait(0))
+        {
+            context.Response.Headers.RetryAfter = "1";
+            await WriteAsync(context, StatusCodes.Status429TooManyRequests,
+                ErrorResponse.RateLimit($"explain: at most {MaxConcurrentExplains} run at once; retry shortly", code: "chunk_explain_busy"));
+            return;
+        }
+        try
+        {
+            await ExplainAdmittedAsync(context, state, caller);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private static async Task ExplainAdmittedAsync(HttpContext context, ServerState state, ChunkCaller caller)
+    {
+        var options = state.Options.ChunkCache;
+        if (context.Request.ContentLength > MaxExplainBodyBytes)
+        {
+            await WriteTooLargeAsync(context);
+            return;
+        }
+        var body = await ReadLimitedAsync(context);
+        if (body is null)
+        {
+            await WriteTooLargeAsync(context);
+            return;
+        }
+
+        var (request, bodyError) = ParseBody(body.Value);
         if (request is null)
         {
             await WriteAsync(context, StatusCodes.Status400BadRequest, ErrorResponse.InvalidRequest(bodyError!, param: "request"));
@@ -189,18 +262,19 @@ public static class ChunkCacheEndpoint
             await WriteAsync(context, StatusCodes.Status400BadRequest, ErrorResponse.InvalidRequest(templateError!, param: templateParam));
             return;
         }
-        var promptError = RequestValidator.ValidatePromptLength(rendered.Prompt, state.Tokenizer, state.Config.MaxSequenceLength,
-            0, out _, out _);
-        if (promptError is not null)
+        // One encode serves the context-length check and the plan (the chat path's ValidatePromptLength would be a second).
+        int[] promptIds = state.Tokenizer.Encode(rendered.Prompt);
+        if (promptIds.Length >= state.Config.MaxSequenceLength)
         {
-            await WriteAsync(context, StatusCodes.Status400BadRequest,
-                ErrorResponse.InvalidRequest(promptError, param: "messages", code: "context_length_exceeded"));
+            await WriteAsync(context, StatusCodes.Status400BadRequest, ErrorResponse.InvalidRequest(
+                $"prompt ({promptIds.Length} tokens) exceeds model context length ({state.Config.MaxSequenceLength})",
+                param: "messages", code: "context_length_exceeded"));
             return;
         }
 
         var exchange = ChunkCacheExchange.Begin(parsed, caller)!;
         if (exchange.Prepare(state, rendered.Messages, rendered.Messages.Length - rendered.EngineMessages.Length,
-                rendered.TemplateOptions, rendered.Prompt) is { } planError)
+                rendered.TemplateOptions, rendered.Prompt, promptIds) is { } planError)
         {
             await WriteChunkErrorAsync(context, planError);
             return;
@@ -243,13 +317,13 @@ public static class ChunkCacheEndpoint
     /// Reads <c>{"request": &lt;chat completion request&gt;}</c> (ruling 15). Any other top-level field is refused, so a hash
     /// list (a membership probe without the text) has no way in. Never throws on content.
     /// </summary>
-    private static async Task<(ChatCompletionRequest? Request, string? Error)> ReadBodyAsync(HttpContext context)
+    private static (ChatCompletionRequest? Request, string? Error) ParseBody(ReadOnlyMemory<byte> body)
     {
         const string shape = "explain takes {\"request\": <a /v1/chat/completions body>} and nothing else (no hash lists: send the text)";
         JsonDocument doc;
         try
         {
-            doc = await JsonDocument.ParseAsync(context.Request.Body, default, context.RequestAborted);
+            doc = JsonDocument.Parse(body);
         }
         catch (JsonException)
         {
@@ -279,6 +353,47 @@ public static class ChunkCacheEndpoint
                 return (null, "request is not a valid /v1/chat/completions body (string message content only)");
             }
         }
+    }
+
+    /// <summary>
+    /// Reads the body, at most <see cref="MaxExplainBodyBytes"/> (also without a <c>Content-Length</c>, e.g. chunked);
+    /// null when it is larger.
+    /// </summary>
+    private static async Task<ReadOnlyMemory<byte>?> ReadLimitedAsync(HttpContext context)
+    {
+        var buffer = new MemoryStream();
+        byte[] chunk = new byte[64 * 1024];
+        int read;
+        while ((read = await context.Request.Body.ReadAsync(chunk, context.RequestAborted)) > 0)
+        {
+            if (buffer.Length + read > MaxExplainBodyBytes)
+                return null;
+            buffer.Write(chunk, 0, read);
+        }
+        return buffer.GetBuffer().AsMemory(0, (int)buffer.Length);
+    }
+
+    /// <summary>Whether a <c>Content-Type</c> is <c>application/json</c> (parameters such as <c>charset</c> allowed).</summary>
+    private static bool IsJson(string? contentType) =>
+        Microsoft.Net.Http.Headers.MediaTypeHeaderValue.TryParse(contentType, out var media)
+        && string.Equals(media.MediaType.Value, "application/json", StringComparison.OrdinalIgnoreCase);
+
+    private static Task WriteTooLargeAsync(HttpContext context) =>
+        WriteAsync(context, StatusCodes.Status413PayloadTooLarge,
+            ErrorResponse.InvalidRequest($"explain: the body is larger than {MaxExplainBodyBytes} bytes", param: "request", code: "request_too_large"));
+
+    private static Task WriteCrossSiteAsync(HttpContext context)
+    {
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        return context.Response.WriteAsJsonAsync(new ErrorResponse
+        {
+            Error = new ErrorDetail
+            {
+                Message = "The chunk-cache API refuses cross-site browser requests (Sec-Fetch-Site: cross-site).",
+                Type = ChunkCacheAuth.PermissionErrorType,
+                Code = "chunk_cache_cross_site",
+            },
+        }, ServerJsonContext.Default.ErrorResponse, cancellationToken: context.RequestAborted);
     }
 
     private static Task WriteExplainAsync(HttpContext context, ChunkCacheExplainDto body) =>

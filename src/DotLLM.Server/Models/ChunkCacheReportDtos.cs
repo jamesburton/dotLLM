@@ -72,9 +72,9 @@ public sealed record ChunkCacheChunkStatusDto
     [JsonPropertyName("status")]
     public required string Status { get; init; }
 
-    /// <summary>For <c>ignored</c>: the §5.8 code that dropped it (omitted when none applies, and for the other statuses).</summary>
+    /// <summary>For <c>ignored</c>: the §5.8 code that dropped it; null (written) when none applies and for the other statuses (ruling 55).</summary>
     [JsonPropertyName("why")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public string? Why { get; init; }
 }
 
