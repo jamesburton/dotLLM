@@ -10,17 +10,18 @@ request and response is what it was before the convention, for any body.
 
 | flag | default | meaning |
 |---|---|---|
-| `--chunk-cache` | off | parse and validate `chunk_cache` annotations on `/v1/chat/completions` and `/v1/messages` (reuse arrives with the next server tasks; today no response changes). Off: the annotations are never read; the body behaves exactly as without them (pinned over HTTP by `ChunkCacheFlagHttpTests`) |
+| `--chunk-cache` | off | honour `chunk_cache` annotations on `/v1/chat/completions` and `/v1/messages`: policies `exact` (default) and `shadow`, whose output is identical to the unannotated request, plus a `chunk_cache` report in the response (below). Off: the annotations are never read; the body behaves exactly as without them (pinned over HTTP by `ChunkCacheFlagHttpTests` and `FlagOff_AnnotatedBodies_AnsweredLikePlain_EverySurface`, blocking and streaming, both surfaces) |
 | `--chunk-cache-max-chunks <n>` | 4096 | most annotations read per request (≥ 1; no upper bound, so `int.MaxValue` disables the cap); the rest are counted from the array length and dropped with `chunk_too_many` without being read |
+| `--chunk-store <dir>` | none | the chunk store (e.g. built by `chunkcache build` from the same GGUF, without `--strict-model-id`) the server looks annotated chunks up in. **Read-only**: the server never writes, encodes into or creates it (the sole-writer encode path, its budget and admission rules come with a later task). No store: every verified chunk is a miss, no warning. A configured root that does not exist: misses plus `chunk_store_unavailable` (strict: 503) |
 
-Both exist on `dotllm serve` and on `ServerOptions.Parse` (`ServerOptions.ChunkCache`).
+All three exist on `dotllm serve` and on `ServerOptions.Parse` (`ServerOptions.ChunkCache`).
 
 ## Request parsing (`ChunkAnnotationParser`)
 
 The parser reads the request and nothing else: no store, no tokenizer, no reuse. It turns the annotations into
 `ParsedChunkRequest` (accepted spans, warnings with counts, the strict-mode error, the request options), or returns null
-when the flag is off or the request carries no annotation. **It is not yet called by the endpoints**: the next server
-task applies the parse (strict 400s, the `chunk_cache` response object); until then the flag changes no response.
+when the flag is off or the request carries no annotation. Both chat endpoints call it right after request validation;
+a strict-mode defect is returned there (see "Execution" below for the error shapes).
 **Packaging:** this step does not ship alone: the parser, span location and `exact` / `shadow` execution (plan Tasks 10,
 11 and 13) go upstream as one PR, so the flag does something when it is merged. The parser and its records are
 `internal` until then.
@@ -110,9 +111,8 @@ contract's message model and translated to the Anthropic surface.
 ## Span location in the rendered prompt (`ChunkSpanLocator`)
 
 `ChunkSpanLocator.Locate(template, messages, options, rendered, spans, engineMessageOffset)` finds each accepted span in
-the rendered prompt string (spec §5.3 item 5, contract ruling 20). Like the parser it is not yet called by the endpoints;
-the `exact` / `shadow` task calls it with the prompt the endpoint has already rendered, so it adds no render of its own
-for that. It returns `LocatedSpan(Span, RenderedStartChar, RenderedEndChar)` (UTF-16 chars into the rendered string,
+the rendered prompt string (spec §5.3 item 5, contract ruling 20). The endpoints call it (through
+`ChunkCacheExchange.Prepare`) with the prompt they have already rendered, so it adds no render of its own for that. It returns `LocatedSpan(Span, RenderedStartChar, RenderedEndChar)` (UTF-16 chars into the rendered string,
 including any BOS text the template writes) for each located span, and warnings for the rest.
 
 - **Sentinel render.** Every span is replaced in its engine message by a sentinel: `U+E000`, a fresh GUID per
@@ -148,8 +148,81 @@ including any BOS text the template writes) for each located span, and warnings 
 - **Never throws on request content.** If a template throws on the sentinel render, or drops or duplicates content,
   every span it covers is ignored. Positions out of range, overlaps and lone surrogates are handled without a throw.
 - Character equality is not token equality at a span's edges (BPE merges with neighbouring template text; a
-  SentencePiece leading space; live reasoning tags in assistant turns). The `exact` / `shadow` task checks the span's
-  token ids against the whole-prompt tokenisation over the located range before counting a span as reusable.
+  SentencePiece leading space; live reasoning tags in assistant turns). Execution (below) checks the span's token ids
+  against the whole-prompt tokenisation over the located range before counting a span as reusable.
+
+## Execution: `exact` and `shadow` (`ChunkCachePipeline`, `ChunkCacheReport`)
+
+Only `exact` (the default) and `shadow` run. **Both generate exactly what the unannotated request generates**: the prompt
+is rendered and tokenised as a plain request (spec §5.3 item 7), the same dispatch runs (scheduler or generator), and the
+prompt cache is looked up with exact lineage only (Task 12: a snapshot's approximate rows are never restored, so
+`cached_tokens` / `timings.cache_n` keep meaning exact prefix reuse). The annotations only produce counts, and under
+`shadow` a plan. Pinned over HTTP on a synthetic model, blocking and streaming, both prompt-cache paths:
+`Exact_IsBitIdenticalToUnannotated`, `Exact_AfterShadow_SameSlot_Identical`, `CachedTokens_UnchangedByAnnotations`,
+`Exact_WithApproxSnapshotOnSlot_RestoresExactRowsOnly`.
+
+- **Policies.** `balanced`, `fast` and `auto` parse and are served `exact` with `reason: "chunk_policy_unavailable"`
+  and that warning (strict: 400) until applied reuse ships. On a model or backend that cannot assemble chunks
+  (recurrent or hybrid layers, a diffusion model, a backend other than CPU or Vulkan, a RoPE variant the re-rotation does
+  not reproduce) every annotation is ignored with `chunk_model_unsupported` (strict: 400); `reason` carries it when the
+  requested policy was not `exact` (ruling 6: `reason` is null when applied = requested). Diffusion models get no report.
+- **Per located span**, in prompt order:
+  1. ids = `ChunkTokenization.Encode(text)` (`EncodeRaw(MarkUntrustedSpecials(text))`, ruling 21);
+  2. fewer than `min_chunk_tokens` (default 32) ids: `chunk_ignored_too_short` (warning only);
+  3. **token check**: the span counts only if those ids occur in the whole-prompt ids exactly where its characters are;
+     otherwise `chunk_template_altered` (strict: 400). Cases this catches: a span glued to the text before it where the
+     tokenizer merges across the edge, a SentencePiece leading space, a Qwen3 assistant span holding a live `<think>`
+     (`Span_TokenIdsDifferAtBoundary_NotCountedReusable`, `AssistantSpanWithThinkTag_VerifiedByIds`). How: with a token
+     boundary proven at the end of the previous verified span, the glue up to the next span is encoded alone and must
+     match the prompt's ids; otherwise the prefix up to the span is encoded (as the prompt) and must be a prefix of the
+     prompt's ids. Prefix encodes are capped at 4 × the prompt length (+64 Ki chars), so the work is linear in the prompt
+     whatever the number and layout of spans; spans past the cap are ignored as unverified;
+  4. store lookup (`IChunkStore.Contains`) under `ChunkKey` of the server's identity (below), `isolated` positioning and
+     the caller's namespace (server-assigned; the default namespace until authentication exists). A store failure is
+     a miss.
+- **Identity.** `ServerModelIdentity`: content model id (`GgufIdentity.ModelId`, sampled), tokenizer id
+  (`GgufIdentity.TokenizerId`), quantisation label (`ftype-N`), backend tag (`cpu` / `vulkan`) and stored K/V type F32,
+  folded into the same fingerprint the `chunkcache` CLI uses, so a CLI-built entry is a hit here and nothing else is
+  (`ShadowKey_ChunkWithThinkTag_HitsStoreEntryFromCli`: the CLI's index loads under the server's identity). Computed
+  once per loaded model.
+- **Strict mode.** Parser defects are returned before rendering. After it, the error is the first of the request-level
+  defects (`chunk_model_unsupported`, `chunk_policy_unavailable`, `chunk_store_unavailable`), then the span-level ones
+  (locator, token check). OpenAI: the usual error body with `code` (and `param: "chunk_cache"`); 400
+  `invalid_request_error`, or 503 `api_error` for `chunk_store_unavailable`. Anthropic: the usual envelope with
+  `error.code` (ruling 29; omitted on every other error).
+- **Never throws on request content.** An unexpected failure while planning ignores every annotation (the request is
+  served as plain) and logs only the exception type; reports and logs never carry chunk text, hashes or namespaces.
+
+### The response `chunk_cache` object (spec §5.9; contract rulings 5–10)
+
+Written on annotated requests only (flag on), unless the request asked for `report: "none"` (`per_chunk` gives the
+summary for now: per-chunk reports need authentication). Where: the blocking response (both surfaces), the OpenAI
+streaming **finish-reason chunk** next to `timings` (not on the separate `include_usage` chunk), the Anthropic
+`message_delta` event beside `usage` (whose fields are unchanged). Shapes match the contract fixtures
+(`Report_PartitionHolds`):
+
+- `chunks`: `annotated = prefix + hit + miss + ignored`. `prefix`: a verified chunk wholly inside the exact prefix the
+  prompt cache restored. `hit` / `miss`: the store lookup, under `exact` too (ruling 5). `ignored`: everything else
+  (dropped by the parser, altered, too short, unverified, unsupported model).
+- `tokens`: nothing is applied in v1, so `prompt = prefix_reused + prefilled`, `prefix_reused` = `cached_tokens`
+  (exact rows), `prefix_reused_approx`, `chunk_reused`, `chunk_recomputed`, `encode_queued` are 0. `timings` gains
+  `chunk_n` and `chunk_recomputed_n`, present (0) on annotated requests only.
+- `shadow` adds `plan` (ruling 7) with its own partition: hits outside the prefix become `chunk_reused`, the first
+  ⌈0.2 × n⌉ rows of each are `chunk_recomputed` (`selector: "chunk_starts"`, `budget: 0.2`, the `balanced` default),
+  `predicted_ttft_ms` = assembly + recompute (µs per recomputed row × visible key) + prefill of the rest, and
+  `full_prefill_estimate_ms` = prefill of the non-prefix rows without chunk reuse. Prefill time uses the request's own
+  measured rate when it prefilled anything, the backend default otherwise. The constants are provisional
+  (`ChunkCache/chunk-cost-model.json`, embedded, with sources: Vulkan 16 µs per row × key from G2, CPU from E1); they
+  are a prediction, calibrated later.
+- `timings_ms`: `assembly`, `probe`, `recompute` 0; `prefill` measured; `full_prefill_estimate` as above.
+- `warnings`: parser, locator and execution warnings merged per code with counts, in order of first occurrence
+  (ruling 38).
+
+### `/metrics`
+
+`dotllm_chunk_cache_chunks_total{status}` (`prefix`, `hit`, `miss`, `ignored`) and
+`dotllm_chunk_cache_tokens_total{kind}` (each key of `tokens`), counted for every annotated request (also with
+`report: "none"`). Labels carry no namespace, text or hash.
 
 ## Pinned server behaviour (before the convention)
 
