@@ -202,7 +202,7 @@ internal static class CompareCommand
         foreach (string chunkerName in chunkers)
         {
             IChunker chunker = Common.Chunker(chunkerName, args, model.Tokenizer);
-            SourceSpec spec = Common.SourceFor(ctx, args, layout.Find(chunker.Name, model.Producer));
+            SourceSpec spec = Common.SourceFor(ctx, args, layout.Find(chunker.Name, model));
             if (!trees.TryGetValue(spec, out SourceTree? tree))
             {
                 trees[spec] = tree = SourceTree.Load(ctx, spec, model.Tokenizer);

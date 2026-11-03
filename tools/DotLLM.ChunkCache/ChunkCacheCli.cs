@@ -24,8 +24,8 @@ internal static class ChunkCacheCli
                     2 usage (unknown verb/option, missing or bad value); 3 strict failure (build --strict: skipped
                     projects/load failures/excluded files; status --strict: not up to date)
 
-        Store layout: <store>/<2 hex>/<key>.ckv entries (F32 K/V), one index-<chunker>.<model>.json per chunker and model,
-        and chunkcache.json (each index's tree root and source). build holds index-<chunker>.<model>.lock while it updates its index and <store>/.chunkstore.lock only briefly (registry save, each put); evict --apply holds .chunkstore.lock for its pass.
+        Store layout: <store>/<2 hex>/<key>.ckv entries (F32 K/V), one index-<chunker>.<model12>.default.json per chunker and model (older index names are migrated by the next build),
+        and chunkcache.json (the store registry: each index's model, tree root and source). build holds index-<chunker>.<model12>.default.lock while it updates its index and <store>/.chunkstore.lock only briefly (registry save, each put); evict --apply holds .chunkstore.lock for its pass.
         --json prints the result as one JSON document on stdout (snake_case names of the chunkcache_* MCP tool schemas);
         progress and warnings go to stderr.
         """;

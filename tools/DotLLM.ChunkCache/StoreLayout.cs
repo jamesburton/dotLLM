@@ -1,11 +1,16 @@
-using System.Text.Json;
 using DotLLM.ChunkReuse.Store;
 
 namespace DotLLM.ChunkCache;
 
-/// <summary>One index the CLI keeps in a store (a row of <see cref="StoreLayout.ConfigFileName"/>).</summary>
+/// <summary>One index the CLI keeps in a store (a row of the store registry, <see cref="StoreLayout.ConfigFileName"/>).</summary>
 internal sealed record IndexRecord
 {
+    /// <summary>Content-based tokenizer id.</summary>
+    public string? TokenizerId { get; init; }
+
+    /// <summary>Backend tag of the index's keys.</summary>
+    public string? Backend { get; init; }
+
     /// <summary>Index file name in the store root.</summary>
     public string IndexFile { get; init; } = "";
 
@@ -44,37 +49,39 @@ internal sealed record IndexRecord
     public SourceSpec Source => new(SourceKind, SourcePath, Configuration);
 }
 
-/// <summary>The CLI's view of a store directory: the entries (<see cref="FileChunkStore"/>), one index file per chunker and
-/// model, and a small config file that records each index's tree root and source.</summary>
+
+/// <summary>The CLI's view of a store directory: the entries (<see cref="FileChunkStore"/>), one index file per chunker, model
+/// and namespace, and the store registry (<see cref="StoreRegistry"/>), whose rows carry the CLI's tree root and source.</summary>
 /// <remarks>
 /// <para>
-/// <b>Index files.</b> <c>index-&lt;chunker&gt;.&lt;producer12&gt;.json</c>: one per chunker <i>and</i> producer (model,
-/// tokenizer, RoPE, backend, dtype), so two models sharing a store keep separate indexes, and eviction (which unions every
-/// <c>index-*.json</c>) protects both. A plain <c>index-&lt;chunker&gt;.json</c> would be overwritten by the second model's
-/// build, orphaning the first model's entries.
+/// <b>Index files</b> (integration spec L9): <c>index-&lt;chunker&gt;.&lt;model12&gt;.default.json</c>
+/// (<see cref="ChunkIndex.DefaultPath(string, string, string, string)"/>; the CLI writes the default namespace only), so two
+/// models sharing a store keep separate indexes and eviction (which unions every <c>index-*.json</c>) protects both. Indexes
+/// written before Phase I Task 4b (<c>index-&lt;chunker&gt;.&lt;producer12&gt;.json</c>) are renamed by the next build of the
+/// same producer (<see cref="ChunkIndex.MigrateLegacyIndex"/>) and read in place by read-only verbs until then.
 /// </para>
 /// <para>
-/// <b>Config.</b> <see cref="ConfigFileName"/> is not named <c>index-*</c>, so <see cref="ChunkIndex.ReferencedKeysUnder"/>
-/// ignores it. It is written (temp file + rename) only under the store lock.
+/// <b>Registry.</b> <see cref="ConfigFileName"/> is the library's <see cref="StoreRegistry"/> (advisory; written only under the
+/// store lock). The CLI keeps its own fields (tree root, source, model path and fingerprint) in each row's <c>tool</c> object.
 /// </para>
 /// </remarks>
 internal sealed class StoreLayout
 {
-    /// <summary>The config file in the store root.</summary>
-    public const string ConfigFileName = "chunkcache.json";
+    /// <summary>The registry file in the store root.</summary>
+    public const string ConfigFileName = StoreRegistry.FileName;
 
-    /// <summary>Config format version.</summary>
-    public const int ConfigVersion = 1;
-
-    private StoreLayout(string root, List<IndexRecord> records, FileChunkStore? files)
+    private StoreLayout(string root, StoreRegistry registry, FileChunkStore? files)
     {
         Root = root;
-        Records = records;
+        Registry = registry;
         Files = files;
     }
 
     /// <summary>Store directory (absolute).</summary>
     public string Root { get; }
+
+    /// <summary>The store registry as loaded.</summary>
+    public StoreRegistry Registry { get; }
 
     /// <summary>The entry store, or null when the directory does not exist (opened without creating it).</summary>
     public FileChunkStore? Files { get; }
@@ -88,8 +95,8 @@ internal sealed class StoreLayout
     /// <summary>The entry store of a layout whose directory exists.</summary>
     public FileChunkStore Existing => Files ?? throw new DirectoryNotFoundException($"Store not found: {Root}");
 
-    /// <summary>The indexes recorded in the config.</summary>
-    public List<IndexRecord> Records { get; }
+    /// <summary>The indexes the registry lists, as CLI records.</summary>
+    public IReadOnlyList<IndexRecord> Records => Registry.Entries.Select(ToRecord).ToList();
 
     /// <summary>
     /// Opens the store at <paramref name="root"/>. With <paramref name="create"/> the directory is created if needed (writers);
@@ -97,70 +104,32 @@ internal sealed class StoreLayout
     /// </summary>
     public static StoreLayout Open(string root, bool create)
     {
-        if (create) Directory.CreateDirectory(root);
-        else if (!Directory.Exists(root)) return new StoreLayout(Path.GetFullPath(root), [], null);
-        string path = Path.Combine(root, ConfigFileName);
-        var records = new List<IndexRecord>();
-        if (File.Exists(path))
-        {
-            ConfigDocument? doc;
-            try
-            {
-                using FileStream s = ChunkIndex.OpenForRead(path);
-                doc = JsonSerializer.Deserialize<ConfigDocument>(s, CliContext.JsonOptions);
-            }
-            catch (JsonException ex)
-            {
-                throw new InvalidDataException($"Store config '{path}' is not valid JSON ({ex.Message}). Repair or remove it.", ex);
-            }
-            if (doc is null || doc.FormatVersion != ConfigVersion)
-                throw new InvalidDataException($"Store config '{path}' has format version {doc?.FormatVersion}, not {ConfigVersion}.");
-            records.AddRange(doc.Indexes ?? []);
-        }
-        return new StoreLayout(Path.GetFullPath(root), records, new FileChunkStore(root));
+        string full = Path.GetFullPath(root);
+        if (create) Directory.CreateDirectory(full);
+        else if (!Directory.Exists(full)) return new StoreLayout(full, StoreRegistry.Load(full), null);
+        return new StoreLayout(full, StoreRegistry.Load(full), new FileChunkStore(full));
     }
 
-    /// <summary>Index file of <paramref name="chunker"/> for <paramref name="producer"/>.</summary>
-    public string IndexPath(string chunker, string producer) => ChunkIndex.DefaultPath(Root, $"{chunker}.{producer[..12]}");
+    /// <summary>The (current-form) index file of <paramref name="chunker"/> for the model <paramref name="model"/>.</summary>
+    public string IndexPath(string chunker, ModelHandle model) => ChunkIndex.DefaultPath(Root, chunker, model.ModelId, ChunkNamespace.Default);
 
-    /// <summary>The record of <paramref name="chunker"/> for <paramref name="producer"/>, or null.</summary>
-    public IndexRecord? Find(string chunker, string producer) =>
-        Records.FirstOrDefault(r => r.Chunker == chunker && r.Producer == producer);
+    /// <summary>The index file a read-only verb opens: the current one, or a not-yet-migrated legacy one of this producer.</summary>
+    public string ReadPath(string chunker, ModelHandle model) => ChunkIndex.ResolveIndexPath(Root, chunker, model.ModelId, ChunkNamespace.Default, model.KeyOf);
+
+    /// <summary>The record of <paramref name="chunker"/> for <paramref name="model"/> (current or legacy file name), or null.</summary>
+    public IndexRecord? Find(string chunker, ModelHandle model)
+    {
+        string file = Path.GetFileName(IndexPath(chunker, model));
+        if (Registry.Get(file) is RegistryEntry e) return ToRecord(e);
+        string legacy = Path.GetFileName(ReadPath(chunker, model));
+        return Registry.Get(legacy) is RegistryEntry l ? ToRecord(l) : null;
+    }
 
     /// <summary>Adds or replaces the record with the same index file.</summary>
-    public void Upsert(IndexRecord record)
-    {
-        Records.RemoveAll(r => string.Equals(r.IndexFile, record.IndexFile, StringComparison.OrdinalIgnoreCase));
-        Records.Add(record);
-        Records.Sort((a, b) => string.CompareOrdinal(a.IndexFile, b.IndexFile));
-    }
+    public void Upsert(IndexRecord record) => Registry.Upsert(ToEntry(record));
 
-    /// <summary>Writes the config (call under the store lock).</summary>
-    public void Save()
-    {
-        string path = Path.Combine(Root, ConfigFileName);
-        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            File.WriteAllText(temp, JsonSerializer.Serialize(new ConfigDocument { FormatVersion = ConfigVersion, Indexes = Records }, CliContext.JsonOptions));
-            for (int attempt = 0; ; attempt++)
-            {
-                try
-                {
-                    File.Move(temp, path, overwrite: true);
-                    break;
-                }
-                catch (Exception e) when ((e is IOException or UnauthorizedAccessException) && attempt < 100)
-                {
-                    Thread.Sleep(20); // a reader holds it briefly (Windows refuses a rename over an open file)
-                }
-            }
-        }
-        finally
-        {
-            if (File.Exists(temp)) File.Delete(temp);
-        }
-    }
+    /// <summary>Writes the registry (call under the store lock).</summary>
+    public void Save() => Registry.Save();
 
     /// <summary>
     /// Whether <paramref name="name"/> (from <see cref="ConfigFileName"/>) is a plain index file name of this store: no
@@ -168,18 +137,38 @@ internal sealed class StoreLayout
     /// </summary>
     public bool IsIndexFileName(string? name)
     {
-        if (string.IsNullOrEmpty(name) || name.IndexOfAny(['/', '\\', ':']) >= 0 || name.Contains("..", StringComparison.Ordinal)) return false;
-        if (!name.StartsWith("index-", StringComparison.Ordinal) || !name.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) return false;
-        if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || Path.GetFileName(name) != name) return false;
-        string full = Path.GetFullPath(Path.Combine(Root, name));
+        if (!StoreRegistry.IsPlainIndexFileName(name)) return false;
+        string full = Path.GetFullPath(Path.Combine(Root, name!));
         return string.Equals(Path.GetDirectoryName(full), Path.TrimEndingDirectorySeparator(Root), StringComparison.OrdinalIgnoreCase);
     }
 
-    private sealed class ConfigDocument
+    private static IndexRecord ToRecord(RegistryEntry e)
     {
-        public int FormatVersion { get; set; }
+        string? Tool(string k) => e.Tool is not null && e.Tool.TryGetValue(k, out string? v) ? v : null;
+        return new IndexRecord
+        {
+            IndexFile = e.File, Chunker = e.Chunker, Producer = e.Producer ?? "", ModelId = e.ModelId ?? "", TokenizerId = e.TokenizerId, Backend = e.Backend,
+            ModelFingerprint = Tool("model_fingerprint") ?? "", ModelPath = Tool("model_path") ?? "", SourceKind = Tool("source_kind") ?? "",
+            SourcePath = Tool("source_path") ?? "", Configuration = Tool("configuration"), Root = Tool("root") ?? "",
+            UpdatedUtc = e.Updated?.UtcDateTime ?? default,
+        };
+    }
 
-        public List<IndexRecord>? Indexes { get; set; }
+    private static RegistryEntry ToEntry(IndexRecord r)
+    {
+        RegistryEntry fresh = StoreRegistry.EntryFor(r.Chunker, r.ModelId, ChunkNamespace.Default);
+        if (!string.Equals(fresh.File, r.IndexFile, StringComparison.Ordinal))
+            throw new InvalidOperationException($"Index file '{r.IndexFile}' is not the {r.Chunker} index of model {ModelHandle.Short(r.ModelId)}.");
+        return fresh with
+        {
+            TokenizerId = r.TokenizerId, Backend = r.Backend, Producer = r.Producer,
+            Updated = r.UpdatedUtc == default ? null : new DateTimeOffset(DateTime.SpecifyKind(r.UpdatedUtc, DateTimeKind.Utc)),
+            Tool = new Dictionary<string, string?>(StringComparer.Ordinal)
+            {
+                ["model_fingerprint"] = r.ModelFingerprint, ["model_path"] = r.ModelPath, ["source_kind"] = r.SourceKind,
+                ["source_path"] = r.SourcePath, ["configuration"] = r.Configuration, ["root"] = r.Root,
+            },
+        };
     }
 }
 

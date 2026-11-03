@@ -79,8 +79,8 @@ internal static class StatusCommand
         using ModelHandle model = Common.OpenModel(ctx, args);
         IChunker chunker = Common.Chunker(chunkerName, args, model.Tokenizer);
         StoreLayout layout = StoreLayout.Open(storeRoot, create: false);
-        string indexPath = layout.IndexPath(chunker.Name, model.Producer);
-        IndexRecord? record = layout.Find(chunker.Name, model.Producer);
+        string indexPath = layout.ReadPath(chunker.Name, model);
+        IndexRecord? record = layout.Find(chunker.Name, model);
         if (record is null && !File.Exists(indexPath))
             throw new InvalidOperationException($"The store has no {chunker.Name} index for this model ({ModelHandle.Short(model.ModelId)}); run build first.");
         ChunkIndex index = ChunkIndex.Load(indexPath, model.KeyOf);

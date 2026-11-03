@@ -175,6 +175,7 @@ public sealed class ChunkStoreTests : IDisposable
     // Lone surrogates are in Namespace_LoneSurrogates_NeverShareAKey: xUnit serialises them identically, so as InlineData they
     // would collapse into one theory case.
     [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")] // 65
+    [InlineData("default")] // reserved (Phase I Task 4b): the index file name tag of the empty Default namespace
     public void Namespace_Invalid_IsRefusedEverywhere(string ns)
     {
         // Rule: ^(|k-[0-9a-f]{16}|[a-z0-9._-]{1,64})$ (empty = Default). Enforced by ChunkNamespace and by ChunkKey.Create, so a

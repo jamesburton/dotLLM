@@ -84,16 +84,21 @@ internal static class EvictCommand
             victims = mine.OrderBy(k => k.Hex, StringComparer.Ordinal).ToList();
             if (victims.Count == 0)
                 ctx.Info("note: no entry carries this model's fingerprint; if the store was built with (or without) --strict-model-id, pass the same here.");
-            string suffix = "." + model.Producer[..12] + ".json";
-            dropIndexes.AddRange(Directory.EnumerateFiles(storeRoot, "index-*" + suffix).Select(Path.GetFileName)!);
-            dropIndexes.AddRange(layout.Records.Where(r => r.ModelFingerprint == model.Fingerprint).Select(r => r.IndexFile));
+            // This model's indexes: current names by model tag (any chunker, any namespace), legacy names by producer, and the
+            // registry rows recorded for this model.
+            string tag = ChunkIndex.ModelTag(model.ModelId);
+            dropIndexes.AddRange(Directory.EnumerateFiles(storeRoot, "index-*.json").Select(Path.GetFileName)
+                .Where(f => ChunkIndex.TryParseIndexFileName(f, out IndexFileName p) && p.ModelTag == tag)!);
+            dropIndexes.AddRange(Directory.EnumerateFiles(storeRoot, "index-*." + model.Producer[..12] + ".json").Select(Path.GetFileName)!);
+            dropIndexes.AddRange(layout.Records.Where(r => r.ModelFingerprint == model.Fingerprint || r.ModelId == model.ModelId).Select(r => r.IndexFile));
             dropIndexes = dropIndexes.Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal).ToList();
             // The registry is data: a name that is not a plain index-*.json in the store root is refused before anything is
-            // deleted (e.g. "..\\x", an absolute path, a subdirectory).
-            string[] bad = dropIndexes.Where(f => !layout.IsIndexFileName(f)).ToArray();
+            // deleted (e.g. "..\\x", an absolute path, a subdirectory); the registry refuses such rows on load, and a registry
+            // with refused rows blocks this destructive mode.
+            string[] bad = dropIndexes.Where(f => !layout.IsIndexFileName(f)).Concat(layout.Registry.InvalidRows).ToArray();
             if (bad.Length > 0)
-                throw new InvalidDataException($"Store config '{StoreLayout.ConfigFileName}' names index files outside the store or not of the form index-*.json: "
-                    + string.Join(", ", bad.Select(b => $"'{b}'")) + ". Nothing was deleted; repair the config.");
+                throw new InvalidDataException($"Store registry '{StoreLayout.ConfigFileName}' names index files outside the store or not of the form index-*.json: "
+                    + string.Join(", ", bad.Select(b => $"'{b}'")) + ". Nothing was deleted; repair the registry.");
         }
         long freed = 0;
         foreach (ChunkKey k in victims)
@@ -112,7 +117,7 @@ internal static class EvictCommand
                     string p = Path.Combine(storeRoot, f);
                     if (File.Exists(p)) File.Delete(p);
                 }
-                layout.Records.RemoveAll(r => dropIndexes.Contains(r.IndexFile, StringComparer.OrdinalIgnoreCase));
+                foreach (string f in dropIndexes) layout.Registry.Remove(f);
                 layout.Save();
             }
             foreach (ChunkKey k in victims) store.Evict(k);

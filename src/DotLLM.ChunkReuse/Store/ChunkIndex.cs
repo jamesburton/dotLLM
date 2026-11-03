@@ -116,8 +116,9 @@ public sealed record StatusReport(IReadOnlyList<FileStatus> Files, int TotalChun
 /// <summary>
 /// Which chunks a source tree has, per file, with their store keys: the basis for incremental invalidation (an edit re-keys only
 /// the chunks whose tokens changed) and for status (which chunks the store lacks). One index holds one chunker's chunks for one
-/// producer (model, tokenizer, RoPE, backend, dtype). It persists as JSON next to the store (<see cref="DefaultPath"/>); a
-/// store can host one index per chunker.
+/// producer (model, tokenizer, RoPE, backend, dtype, namespace). It persists as JSON next to the store
+/// (<see cref="DefaultPath(string, string, string, string)"/>: one index per chunker, model and namespace, listed in the store
+/// registry, <see cref="StoreRegistry"/>).
 /// </summary>
 /// <remarks>
 /// <para>
@@ -147,7 +148,7 @@ public sealed record StatusReport(IReadOnlyList<FileStatus> Files, int TotalChun
 /// <b>Lock model</b> (integration spec L3). Two kinds of exclusive lock files (<see cref="FileShare.None"/>, released on
 /// dispose or when the process dies; the files themselves are never deleted, and a file left on disk is not a held lock):
 /// <list type="bullet">
-/// <item><b>Index lock</b> (<see cref="AcquireIndexLock(string, string, TimeSpan)"/>, one per index file): held from
+/// <item><b>Index lock</b> (<see cref="AcquireIndexLock(string, string, string, string, TimeSpan)"/>, one per index file): held from
 /// <see cref="Load"/> through <see cref="Update"/> to <see cref="Save"/> by every writer of that index. Index-only updates
 /// (a build without encoding) take only this lock.</item>
 /// <item><b>Store lock</b> (<see cref="AcquireStoreLock"/>, one per store): held for short scopes only: one put batch
@@ -179,7 +180,7 @@ public sealed record StatusReport(IReadOnlyList<FileStatus> Files, int TotalChun
 /// chunker.
 /// </para>
 /// </remarks>
-public sealed class ChunkIndex
+public sealed partial class ChunkIndex
 {
     /// <summary>JSON format version; any other version loads as an empty index.</summary>
     public const int FormatVersion = 1;
@@ -313,7 +314,7 @@ public sealed class ChunkIndex
     /// <summary>Extension of an index lock file (<see cref="IndexLockPath"/>); not <c>.json</c>, so never read as an index.</summary>
     public const string IndexLockSuffix = ".lock";
 
-    /// <summary>Store locks held by the current execution flow (lock-order check; see <see cref="AcquireIndexLock(string, string, TimeSpan)"/>).</summary>
+    /// <summary>Store locks held by the current execution flow (lock-order check; see <see cref="AcquireIndexLock(string, string, string, string, TimeSpan)"/>).</summary>
     private static readonly AsyncLocal<int> s_storeLocksHeld = new();
 
     /// <summary>
@@ -321,7 +322,7 @@ public sealed class ChunkIndex
     /// the store root, released on dispose or when the process dies. Hold it for <b>short scopes only</b> (integration spec L3):
     /// one put batch (<see cref="LockingChunkStore"/>), one server-ledger write (put, record and <see cref="ServerLedger.Save"/>
     /// of one batch in one scope), one store-registry save, one eviction pass (<see cref="EvictStoreWideOrphans"/>: from reading
-    /// the indexes and the ledger to the last delete). Index-only updates do not take it (<see cref="AcquireIndexLock(string, string, TimeSpan)"/>).
+    /// the indexes and the ledger to the last delete). Index-only updates do not take it (<see cref="AcquireIndexLock(string, string, string, string, TimeSpan)"/>).
     /// Readers (status, assembly, select) need no lock. See the class remarks for the full contract and the lock order.
     /// </summary>
     /// <param name="storeRoot">The store directory (created if missing).</param>
@@ -341,36 +342,10 @@ public sealed class ChunkIndex
     }
 
     /// <summary>
-    /// The lock file of the index of <paramref name="chunkerName"/>: <c>&lt;storeRoot&gt;/index-&lt;chunkerName&gt;.lock</c>
-    /// (next to <see cref="DefaultPath(string, string)"/>).
-    /// </summary>
-    /// <param name="storeRoot">The store directory.</param>
-    /// <param name="chunkerName">Chunker name, e.g. <c>symbol-512</c>.</param>
-    /// <returns>The path.</returns>
-    /// <exception cref="ArgumentException">The chunker name is not a plain file name part.</exception>
-    public static string IndexLockPath(string storeRoot, string chunkerName) => LockPathOf(DefaultPath(storeRoot, chunkerName));
-
-    /// <summary>
-    /// Takes the writer lock of one index (<see cref="IndexLockPath"/>): exclusive like the store lock, but per index, so
-    /// index-only updates (load, <see cref="Update"/>, <see cref="Save"/> of an index without encoding) of different
-    /// indexes never block each other, and never wait for the store lock (a server's put batches, an eviction pass).
-    /// Every process that saves an index must hold its index lock from <see cref="Load"/> through <see cref="Save"/>, or two
-    /// writers lose each other's updates (the last rename wins).
-    /// </summary>
-    /// <param name="storeRoot">The store directory (created if missing).</param>
-    /// <param name="chunkerName">Chunker name, e.g. <c>symbol-512</c>.</param>
-    /// <param name="timeout">How long to wait for another holder; <see cref="TimeSpan.Zero"/> tries once.</param>
-    /// <returns>The lock; dispose to release (idempotent).</returns>
-    /// <exception cref="ChunkStoreLockTimeoutException">Another holder kept this index's lock for <paramref name="timeout"/>.</exception>
-    /// <exception cref="InvalidOperationException">The current flow holds the store lock: the lock order is index lock first,
-    /// then the store lock, never the reverse (a store-lock holder waiting for an index lock whose holder waits for the store
-    /// lock is a deadlock). Refused at once, without waiting.</exception>
-    public static IDisposable AcquireIndexLock(string storeRoot, string chunkerName, TimeSpan timeout) =>
-        AcquireIndexLockAt(IndexLockPath(storeRoot, chunkerName), timeout);
-
-    /// <summary>
     /// Takes the index lock of the index file <paramref name="indexPath"/> (an <c>index-*.json</c> path; its lock is the same
-    /// path with <see cref="IndexLockSuffix"/>), with the semantics of <see cref="AcquireIndexLock(string, string, TimeSpan)"/>.
+    /// path with <see cref="IndexLockSuffix"/>), with the semantics of
+    /// <see cref="AcquireIndexLock(string, string, string, string, TimeSpan)"/>. Use it for an index whose path is not a
+    /// <see cref="DefaultPath(string, string, string, string)"/> (a legacy name being migrated, a test fixture).
     /// </summary>
     /// <param name="indexPath">The index file (need not exist).</param>
     /// <param name="timeout">How long to wait for another holder.</param>
@@ -389,7 +364,7 @@ public sealed class ChunkIndex
         return AcquireIndexLockAt(LockPathOf(full), timeout);
     }
 
-    /// <summary>Takes the index lock at <paramref name="lockPath"/> (see <see cref="AcquireIndexLock(string, string, TimeSpan)"/>).</summary>
+    /// <summary>Takes the index lock at <paramref name="lockPath"/> (see <see cref="AcquireIndexLock(string, string, string, string, TimeSpan)"/>).</summary>
     private static IDisposable AcquireIndexLockAt(string lockPath, TimeSpan timeout)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(timeout, TimeSpan.Zero);
@@ -619,17 +594,19 @@ public sealed class ChunkIndex
     /// <summary>
     /// The keys of <paramref name="diff"/>'s <see cref="IndexDiff.OrphanedKeys"/> that are safe to evict from the store at
     /// <paramref name="storeRoot"/>: referenced neither by this index nor by any other index file under the store root
-    /// (<c>index-*.json</c>, e.g. the other chunker's). This index's own file (<see cref="DefaultPath"/> for
-    /// <see cref="ChunkerName"/>) is skipped, since it may still hold the references this update removed.
+    /// (<c>index-*.json</c>, e.g. the other chunker's). This index's own file (<paramref name="ownIndexPath"/>, or when null the
+    /// legacy <see cref="DefaultPath(string, string)"/> of <see cref="ChunkerName"/>) is skipped, since it may still hold the
+    /// references this update removed. Passing the wrong own path is safe but conservative (a stale own file keeps its keys).
     /// </summary>
     /// <param name="diff">A diff returned by <see cref="Update"/> on this index.</param>
     /// <param name="storeRoot">The store directory.</param>
+    /// <param name="ownIndexPath">This index's file (e.g. <see cref="DefaultPath(string, string, string, string)"/>), or null.</param>
     /// <returns>Keys to evict, in ordinal order.</returns>
     /// <exception cref="InvalidDataException">Another index file under the store cannot be read: eviction cannot be decided.</exception>
-    public IReadOnlyList<ChunkKey> EvictableOrphans(IndexDiff diff, string storeRoot)
+    public IReadOnlyList<ChunkKey> EvictableOrphans(IndexDiff diff, string storeRoot, string? ownIndexPath = null)
     {
         ArgumentNullException.ThrowIfNull(diff);
-        string? own = ChunkerName is null ? null : DefaultPath(storeRoot, ChunkerName);
+        string? own = ownIndexPath ?? (ChunkerName is null ? null : DefaultPath(storeRoot, ChunkerName));
         IReadOnlySet<ChunkKey> elsewhere = ReferencedKeysUnder(storeRoot, own);
         return diff.OrphanedKeys.Where(k => !_refCounts.ContainsKey(k.Hex) && !elsewhere.Contains(k)).ToList();
     }
@@ -736,9 +713,14 @@ public sealed class ChunkIndex
         return new StatusReport(report, total, missingChunks, missingTokens);
     }
 
-    /// <summary>The index file for a store: <c>&lt;storeRoot&gt;/index-&lt;chunkerName&gt;.json</c> (one index per chunker).</summary>
+    /// <summary>
+    /// The <b>legacy</b> (before Phase I Task 4b) index file name <c>&lt;storeRoot&gt;/index-&lt;chunkerName&gt;.json</c>, one
+    /// per chunker for every model and namespace. New indexes use <see cref="DefaultPath(string, string, string, string)"/>; a
+    /// legacy file is still an index (it protects its keys from eviction) and is renamed once by
+    /// <see cref="MigrateLegacyIndex"/> when its producer matches.
+    /// </summary>
     /// <param name="storeRoot">Store directory.</param>
-    /// <param name="chunkerName">Chunker name, e.g. <c>symbol-512</c>.</param>
+    /// <param name="chunkerName">Chunker name, e.g. <c>symbol-512</c>; any plain file name part.</param>
     /// <returns>The path.</returns>
     public static string DefaultPath(string storeRoot, string chunkerName)
     {

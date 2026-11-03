@@ -20,16 +20,23 @@ public static class ChunkNamespace
     public const int MaxLength = 64;
 
     /// <summary>
-    /// True when <paramref name="value"/> is a valid namespace: <c>^(|k-[0-9a-f]{16}|[a-z0-9._-]{1,64})$</c>, i.e. the empty
-    /// <see cref="Default"/>, a <see cref="ForApiKey"/> value, or 1-64 characters of <c>[a-z0-9._-]</c>. Valid namespaces are
-    /// plain ASCII, so they can go into a key, a file name, a JSON ledger or a log line without escaping, and no two distinct
-    /// strings encode to the same bytes.
+    /// The one reserved name, <c>default</c>: it stands for <see cref="Default"/> in index file names
+    /// (<see cref="ChunkIndex.DefaultPath(string, string, string, string)"/>), so no namespace may be called that (else the
+    /// default namespace and a namespace named <c>default</c> would share, and clobber, one index file).
+    /// </summary>
+    public const string ReservedDefaultName = "default";
+
+    /// <summary>
+    /// True when <paramref name="value"/> is a valid namespace: <c>^(|k-[0-9a-f]{16}|[a-z0-9._-]{1,64})$</c> except the reserved
+    /// <see cref="ReservedDefaultName"/>, i.e. the empty <see cref="Default"/>, a <see cref="ForApiKey"/> value, or 1-64
+    /// characters of <c>[a-z0-9._-]</c>. Valid namespaces are plain ASCII, so they can go into a key, a file name, a JSON ledger
+    /// or a log line without escaping, and no two distinct strings encode to the same bytes.
     /// </summary>
     /// <param name="value">Candidate; null is not valid.</param>
     /// <returns>Whether it is valid.</returns>
     public static bool IsValid(string? value)
     {
-        if (value is null || value.Length > MaxLength) return false;
+        if (value is null || value.Length > MaxLength || value == ReservedDefaultName) return false;
         foreach (char c in value)
             if (c is not ((>= 'a' and <= 'z') or (>= '0' and <= '9') or '.' or '_' or '-')) return false;
         return true; // k-[0-9a-f]{16} is a subset of [a-z0-9._-]{1,64}
@@ -45,7 +52,7 @@ public static class ChunkNamespace
         ArgumentNullException.ThrowIfNull(value, paramName);
         if (!IsValid(value))
             throw new ArgumentException(
-                $"A chunk namespace is empty, k-<16 hex> or 1-{MaxLength} characters of [a-z0-9._-]; got {value.Length} characters that are not.",
+                $"A chunk namespace is empty, k-<16 hex> or 1-{MaxLength} characters of [a-z0-9._-] other than '{ReservedDefaultName}'; got {value.Length} characters that are not.",
                 paramName);
     }
 

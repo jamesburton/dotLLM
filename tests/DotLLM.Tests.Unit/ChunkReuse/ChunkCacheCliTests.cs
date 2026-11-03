@@ -590,6 +590,69 @@ public sealed class ChunkCacheCliTests : IClassFixture<ChunkCacheCliTests.Fixtur
         Assert.Equal(0, Cli(["status", "--model", _fx.ModelA, "--store", store, "--chunk-tokens", "64", "--strict"]).Code);
     }
 
+    // ------------------------------------------------------------------------------------------------ index names (L9)
+
+    [Fact]
+    public void Build_MigratesAPhaseSStore_IndexRenamedOnce_RegistryKeepsRootAndSource()
+    {
+        string tree = NewTree();
+        string store = NewDir("store");
+        Assert.Equal(0, Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64"]).Code);
+        using var model = OpenModel(_fx.ModelA);
+        string current = Directory.GetFiles(store, "index-*.json").Single();
+        Assert.Equal($"index-symbol-64.{ChunkIndex.ModelTag(model.ModelId)}.default.json", Path.GetFileName(current));
+
+        // Turn it into a Phase S store: index-<chunker>.<producer12>.json and a version-1 chunkcache.json.
+        string legacyName = $"index-symbol-64.{model.Producer[..12]}.json";
+        File.Move(current, Path.Combine(store, legacyName));
+        string esc(string s) => s.Replace("\\", "\\\\", StringComparison.Ordinal);
+        File.WriteAllText(Path.Combine(store, StoreLayout.ConfigFileName), $$"""
+            {
+              "format_version": 1,
+              "indexes": [
+                { "index_file": "{{legacyName}}", "chunker": "symbol-64", "producer": "{{model.Producer}}", "model_fingerprint": "{{esc(model.Fingerprint)}}",
+                  "model_id": "{{esc(model.ModelId)}}", "model_path": "{{esc(model.Path)}}", "source_kind": "directory", "source_path": "{{esc(tree)}}",
+                  "root": "{{esc(tree)}}", "updated_utc": "2026-11-02T10:00:00Z" }
+              ]
+            }
+            """);
+        string[] legacyFiles = ChunkIndex.Load(Path.Combine(store, legacyName), model.KeyOf).Paths.ToArray();
+        Assert.NotEmpty(legacyFiles);
+
+        // Read-only verbs read it in place (no rename), and still find the recorded source (no --directory).
+        Assert.Equal(0, Cli(["status", "--model", _fx.ModelA, "--store", store, "--chunk-tokens", "64", "--strict"]).Code);
+        Assert.True(File.Exists(Path.Combine(store, legacyName)));
+        Assert.Equal(0, Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64", "--dry-run"]).Code);
+        Assert.True(File.Exists(Path.Combine(store, legacyName)));
+
+        // The next build renames it once (nothing re-encoded) and moves the registry row with the CLI's fields.
+        JsonElement r = Json(Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64", "--json"]));
+        Assert.Equal(0, r.GetProperty("encoded_chunks").GetInt32());
+        Assert.False(File.Exists(Path.Combine(store, legacyName)));
+        Assert.True(legacyFiles.SequenceEqual(ChunkIndex.Load(current, model.KeyOf).Paths, StringComparer.Ordinal)); // the same index, at the current name
+        Assert.Equal(Path.GetFileName(current), Path.GetFileName(Directory.GetFiles(store, "index-*.json").Single()));
+        RegistryEntry row = Assert.Single(StoreRegistry.Load(store).Entries);
+        Assert.Equal((Path.GetFileName(current), model.ModelId, tree), (row.File, row.ModelId, row.Tool!["root"]));
+        Assert.Equal(0, Cli(["status", "--model", _fx.ModelA, "--store", store, "--chunk-tokens", "64", "--strict"]).Code); // no --directory
+    }
+
+    [Fact]
+    public void Build_NeverOverwritesAnotherProducersIndexAtItsName()
+    {
+        string tree = NewTree();
+        string store = NewDir("store");
+        Assert.Equal(0, Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64"]).Code);
+        string index = Directory.GetFiles(store, "index-*.json").Single();
+        // Same model, other producer field (e.g. a Vulkan producer of this model): the name cannot tell them apart.
+        var other = new ChunkIndex(_ => new ChunkKey(new string('e', 64)));
+        other.Save(index);
+        byte[] before = File.ReadAllBytes(index);
+        var build = Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64"]);
+        Assert.Equal(1, build.Code);
+        Assert.Contains("another producer", build.Err, StringComparison.Ordinal);
+        Assert.Equal(before, File.ReadAllBytes(index));
+    }
+
     [Fact]
     public void Lock_IndexLockHeld_BuildIsBusy_DryRunIsNot()
     {

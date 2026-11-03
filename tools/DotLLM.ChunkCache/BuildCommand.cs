@@ -176,7 +176,7 @@ internal static class BuildCommand
         // check; the store lock only for the registry save plus that check, and then per put. A dry run writes nothing, takes no
         // lock and does not create the store directory.
         StoreLayout layout = StoreLayout.Open(storeRoot, create: !dryRun);
-        string indexPath = layout.IndexPath(chunker.Name, model.Producer);
+        string indexPath = layout.IndexPath(chunker.Name, model); // index-<chunker>.<model12>.default.json (L9)
         IDisposable? indexHeld = dryRun ? null : Common.IndexLock(ctx, indexPath, lockTimeout);
         ChunkIndex index;
         IndexDiff diff;
@@ -184,14 +184,31 @@ internal static class BuildCommand
         double indexMs;
         try
         {
-            if (!dryRun) layout = StoreLayout.Open(storeRoot, create: true); // the registry as of now, under the index lock
-            IndexRecord? record = layout.Find(chunker.Name, model.Producer);
+            string loadPath = indexPath;
+            if (dryRun)
+            {
+                loadPath = layout.ReadPath(chunker.Name, model); // a legacy index is read in place, never renamed
+            }
+            else
+            {
+                // A pre-L9 index of this producer is renamed to the current name once (under the store lock, briefly).
+                IndexMigration migration = ChunkIndex.MigrateLegacyIndex(storeRoot, chunker.Name, model.ModelId, ChunkNamespace.Default, model.KeyOf, lockTimeout);
+                if (migration.MigratedFrom is not null) ctx.Info($"index note: migrated {Path.GetFileName(migration.MigratedFrom)} to {Path.GetFileName(indexPath)}");
+                foreach (string left in migration.LeftBehind) ctx.Info($"index note: legacy index left in place: {left}");
+                layout = StoreLayout.Open(storeRoot, create: true); // the registry as of now, under the index lock
+                // The name has no tokenizer, RoPE, backend or dtype: never save over another producer's index.
+                string? onDisk = ChunkIndex.ProducerOf(indexPath);
+                if (onDisk is not null && !string.Equals(onDisk, model.Producer, StringComparison.Ordinal))
+                    throw new InvalidOperationException($"Index '{Path.GetFileName(indexPath)}' was written by another producer of this model (tokenizer, RoPE, backend or dtype); "
+                        + "it is not overwritten. Use another --store, or delete that index if it is no longer needed.");
+            }
+            IndexRecord? record = layout.Find(chunker.Name, model);
             if (record is not null && !ChunkIndex.PathComparer.Equals(Path.TrimEndingDirectorySeparator(record.Root), Path.TrimEndingDirectorySeparator(tree.Root)) && !args.Flag("reroot"))
                 throw new InvalidOperationException($"The store's {chunker.Name} index for this model tracks the tree at '{record.Root}', not '{tree.Root}'. "
                     + "Use another --store for another tree, or --reroot to move the index (every file is re-pathed; nothing is re-encoded).");
 
             sw.Restart();
-            index = ChunkIndex.Load(indexPath, model.KeyOf);
+            index = ChunkIndex.Load(loadPath, model.KeyOf);
             if (index.LoadNote is not null) ctx.Info($"index note: {index.LoadNote}");
             diff = index.Update(tree.Files, chunker);
             if (dryRun)
@@ -211,8 +228,8 @@ internal static class BuildCommand
                     registry.Upsert(new IndexRecord
                     {
                         IndexFile = Path.GetFileName(indexPath), Chunker = chunker.Name, Producer = model.Producer, ModelFingerprint = model.Fingerprint,
-                        ModelId = model.ModelId, ModelPath = model.Path, SourceKind = spec.Kind, SourcePath = spec.Path, Configuration = spec.Configuration,
-                        Root = tree.Root, UpdatedUtc = DateTime.UtcNow,
+                        ModelId = model.ModelId, TokenizerId = model.TokenizerId, Backend = model.Assembler.Backend, ModelPath = model.Path,
+                        SourceKind = spec.Kind, SourcePath = spec.Path, Configuration = spec.Configuration, Root = tree.Root, UpdatedUtc = DateTime.UtcNow,
                     });
                     registry.Save();
                     status = index.Status(layout.Entries);

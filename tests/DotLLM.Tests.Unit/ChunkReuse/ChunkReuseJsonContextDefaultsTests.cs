@@ -10,18 +10,19 @@ namespace DotLLM.Tests.Unit.ChunkReuse;
 
 /// <summary>
 /// The <c>JsonContextDefaultsTests</c> guard (dotLLM CLAUDE.md, #462) for the store's source-generated contexts
-/// (<see cref="ServerLedgerJsonContext"/>, <see cref="ChunkIndexJsonContext"/>): a property initializer on an <c>init</c>
+/// (<see cref="ServerLedgerJsonContext"/>, <see cref="ChunkIndexJsonContext"/>, <see cref="StoreRegistryJsonContext"/>): a property initializer on an <c>init</c>
 /// property is silently dropped on deserialization. Every DTO reachable from a context must have no <c>init</c> setter, and
 /// must round-trip its construction defaults through <c>{}</c>.
 /// </summary>
 public sealed class ChunkReuseJsonContextDefaultsTests
 {
-    public static TheoryData<string> Contexts => new() { nameof(ServerLedgerJsonContext), nameof(ChunkIndexJsonContext) };
+    public static TheoryData<string> Contexts => new() { nameof(ServerLedgerJsonContext), nameof(ChunkIndexJsonContext), nameof(StoreRegistryJsonContext) };
 
     private static JsonSerializerContext ContextOf(string name) => name switch
     {
         nameof(ServerLedgerJsonContext) => ServerLedgerJsonContext.Default,
         nameof(ChunkIndexJsonContext) => ChunkIndexJsonContext.Default,
+        nameof(StoreRegistryJsonContext) => StoreRegistryJsonContext.Default,
         _ => throw new ArgumentException(name),
     };
 

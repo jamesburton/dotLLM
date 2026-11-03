@@ -84,7 +84,7 @@ internal static class SelectCommand
         IChunker chunker = Common.Chunker(args, model.Tokenizer);
         SelectionRequest request = Common.Selection(args, chunker);
         StoreLayout? layout = storeArg is null ? null : OpenExisting(ctx.FullPath(storeArg));
-        IndexRecord? record = layout?.Find(chunker.Name, model.Producer);
+        IndexRecord? record = layout?.Find(chunker.Name, model);
         SourceTree tree = SourceTree.Load(ctx, Common.SourceFor(ctx, args, record), model.Tokenizer);
         ctx.Info(tree.Summary);
 
