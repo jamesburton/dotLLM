@@ -123,6 +123,13 @@ public sealed record ServerOptions
     public static long ParsePrefixSnapshotDiskBudget(string? value)
         => ParsePrefixSnapshotByteBudget(value, "--prefix-snapshot-disk-budget");
 
+    /// <summary>Parses a nonnegative byte size (bytes, or decimal / binary units such as 8GB or 8GiB) for <paramref name="flag"/>.</summary>
+    /// <param name="value">The value; null = 0.</param>
+    /// <param name="flag">The flag named in the error message.</param>
+    /// <returns>The size in bytes.</returns>
+    /// <exception cref="ArgumentException">Not a nonnegative whole number of bytes.</exception>
+    public static long ParseByteSize(string? value, string flag) => ParsePrefixSnapshotByteBudget(value, flag);
+
     private static long ParsePrefixSnapshotByteBudget(string? value, string flag)
     {
         if (value is null) return 0;
@@ -471,6 +478,9 @@ public sealed record ServerOptions
         string? chunkStore = null;
         string? chunkCacheApiKeys = null;
         bool chunkCacheAllowShortKeys = false;
+        bool chunkStoreWrite = false;
+        string? chunkStoreBudget = null;
+        bool chunkStoreIndexOnly = false;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -603,6 +613,12 @@ public sealed record ServerOptions
                     chunkCacheApiKeys = next ?? throw new ArgumentException("--chunk-cache-api-keys requires a file."); i++; break;
                 case "--chunk-cache-allow-short-keys":
                     chunkCacheAllowShortKeys = true; break;
+                case "--chunk-store-write":
+                    chunkStoreWrite = true; break;
+                case "--chunk-store-budget":
+                    chunkStoreBudget = next ?? throw new ArgumentException("--chunk-store-budget requires a byte size."); i++; break;
+                case "--chunk-store-index-only":
+                    chunkStoreIndexOnly = true; break;
                 case "--max-messages":
                     maxMessagesCli = int.Parse(next!, System.Globalization.CultureInfo.InvariantCulture); i++; break;
                 default:
@@ -677,7 +693,8 @@ public sealed record ServerOptions
             AllowModelAdminApi = allowModelAdmin,
             Metrics = metrics,
             AllowLoraAdminApi = allowLoraAdmin,
-            ChunkCache = DotLLM.Server.ChunkCache.ChunkCacheOptions.Create(chunkCache, chunkCacheMaxChunks, chunkStore, chunkCacheApiKeys, chunkCacheAllowShortKeys),
+            ChunkCache = DotLLM.Server.ChunkCache.ChunkCacheOptions.Create(chunkCache, chunkCacheMaxChunks, chunkStore, chunkCacheApiKeys, chunkCacheAllowShortKeys,
+                chunkStoreWrite, chunkStoreBudget, chunkStoreIndexOnly),
             MaxMessages = ResolveMaxMessages(maxMessagesCli, Environment.GetEnvironmentVariable(MaxMessagesEnvVar)),
             ModelId = modelId,
             RopeOverride = BuildRopeOverride(ropeScaling, ropeFreqBase, ropeScale,
