@@ -563,6 +563,34 @@ public sealed class ChunkCacheCliTests : IClassFixture<ChunkCacheCliTests.Fixtur
     }
 
     [Fact]
+    public void Lock_EachPutTakesTheStoreLock_AHeldLockFailsThePutsNotTheIndex()
+    {
+        string tree = NewTree();
+        string store = NewDir("store");
+        // Another process starts an eviction pass (holds the store lock) after the build's publication check: every put waits,
+        // times out, and is counted as a store failure (exit 1); the index is published, nothing half-written.
+        FileStream? held = null;
+        BuildCommand.TestHookBeforeEncode = () =>
+            held = new FileStream(Path.Combine(store, ChunkIndex.StoreLockFileName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            var build = Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64", "--lock-timeout", "0.05", "--max-chunks", "3", "--json"]);
+            Assert.Equal(1, build.Code);
+            JsonElement r = JsonDocument.Parse(build.Out).RootElement;
+            Assert.Equal(3, r.GetProperty("store_failures").GetInt32());
+            Assert.Empty(new FileChunkStore(store).Keys());
+            Assert.Single(Directory.GetFiles(store, "index-*.json"));
+        }
+        finally
+        {
+            BuildCommand.TestHookBeforeEncode = null;
+            held?.Dispose();
+        }
+        Assert.Equal(0, Cli(["build", "--model", _fx.ModelA, "--store", store, "--directory", tree, "--chunk-tokens", "64"]).Code);
+        Assert.Equal(0, Cli(["status", "--model", _fx.ModelA, "--store", store, "--chunk-tokens", "64", "--strict"]).Code);
+    }
+
+    [Fact]
     public void Lock_IndexLockHeld_BuildIsBusy_DryRunIsNot()
     {
         string tree = NewTree();

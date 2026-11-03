@@ -116,6 +116,9 @@ internal static class BuildCommand
     /// publication check.</summary>
     internal static Action? TestHookAfterIndexSave { get; set; }
 
+    /// <summary>Test hook: runs after the publication check, with no lock held, before the first encode.</summary>
+    internal static Action? TestHookBeforeEncode { get; set; }
+
     public static int Run(CliContext ctx, CliArgs args)
     {
         var total = Stopwatch.StartNew();
@@ -271,6 +274,7 @@ internal static class BuildCommand
         // Encode: one file at a time (re-chunked to recover the token ids), one chunk at a time.
         var files = tree.Files.ToDictionary(f => f.Path, ChunkIndex.PathComparer);
         var lockedStore = new LockingChunkStore(layout.Existing, storeRoot, lockTimeout); // each put takes the store lock briefly
+        TestHookBeforeEncode?.Invoke();
         int encoded = 0, hits = 0, failures = 0, ineligible = 0, done = 0;
         long encodedTokens = 0, doneTokens = 0;
         var encodeSw = Stopwatch.StartNew();
