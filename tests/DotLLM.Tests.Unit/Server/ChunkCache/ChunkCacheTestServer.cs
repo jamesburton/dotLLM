@@ -67,14 +67,16 @@ internal sealed class ChunkCacheTestServer : IAsyncDisposable
     /// </param>
     /// <param name="configure">Runs on the app before the endpoints are mapped (test middleware: a remote address, the rate limiter).</param>
     /// <param name="logs">Receives the host's <c>ILogger</c> output (every level).</param>
+    /// <param name="device">The serving device (<c>cpu</c> by default; GPU-gated tests pass <c>vulkan</c>).</param>
     public static async Task<ChunkCacheTestServer> StartAsync(string modelPath, ChunkCacheOptions chunkCache, bool paged = true,
-        bool schedulerTrie = false, Action<WebApplication>? configure = null, Microsoft.Extensions.Logging.ILoggerProvider? logs = null)
+        bool schedulerTrie = false, Action<WebApplication>? configure = null, Microsoft.Extensions.Logging.ILoggerProvider? logs = null,
+        string device = "cpu")
     {
         var options = new ServerOptions
         {
             Model = modelPath,
             ModelId = "tiny",
-            Device = "cpu",
+            Device = device,
             Threads = 1,
             UsePaged = paged,
             ChunkCache = chunkCache,
