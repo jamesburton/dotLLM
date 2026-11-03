@@ -88,6 +88,21 @@ public static class GgufIdentity
     }
 
     /// <summary>
+    /// The quantisation label hashed into the fingerprint: <c>ftype-</c> + <c>general.file_type</c>, or <c>unknown</c> when the
+    /// key is absent. The one definition shared by the <c>chunkcache</c> CLI and the chunk-cache server, so their keys cannot
+    /// drift apart.
+    /// </summary>
+    /// <param name="metadata">The GGUF metadata.</param>
+    /// <returns>The label.</returns>
+    public static string QuantizationLabel(GgufMetadata metadata)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        return metadata.TryGetValue("general.file_type", out GgufMetadataValue ft)
+            ? "ftype-" + Convert.ToString(ft.Value, CultureInfo.InvariantCulture)
+            : "unknown";
+    }
+
+    /// <summary>
     /// SHA-256 over the <c>tokenizer.ggml.*</c> metadata (model, pre-tokenizer, vocabulary, token types, scores, merges, special ids,
     /// add-BOS/EOS flags) in key order, length-prefixed. These decide how text maps to token ids; the chat template and other keys
     /// do not take part.

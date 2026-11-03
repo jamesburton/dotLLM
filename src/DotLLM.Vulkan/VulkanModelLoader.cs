@@ -95,7 +95,11 @@ public static class VulkanModelLoader
 
         // #1038: Vulkan NVFP4 runs on the Nemotron-H path only (packed matmul + X.scale). Every other
         // architecture would widen it and drop the scale, so refuse before any upload.
-        if (config.Architecture is not (Architecture.NemotronH or Architecture.NemotronHMoe))
+        // #1579: the generic VulkanTransformerModel (default arm below; Flint, MiMo-V2, dense llama-style) also applies NVFP4 scales; the shared
+        // loader still refuses any scale it cannot apply.
+        if (config.Architecture is (Architecture.Qwen3MoeHybrid or Architecture.Lfm2Moe or Architecture.Qwen3HybridDense
+                                    or Architecture.Qwen4Exp or Architecture.Mamba3)
+            || config.MlaConfig is not null || config.Gemma4DualFfn || config.PerLayerEmbedding is not null)
             Nvfp4Support.RejectAny(gguf.TensorsByName, "Vulkan");
 
         switch (config.Architecture)
@@ -151,6 +155,9 @@ public static class VulkanModelLoader
 
             // MiMo-V2 (#955) falls through to `default`: the generic VulkanTransformerModel implements zero-padded-V attention, per-layer
             // KV heads / rope, sink attention and the IQ routed banks.
+
+            case Architecture.Glm4Moe:
+                throw new NotSupportedException(ModelConfig.Glm4MoeUnsupportedMessage("Vulkan"));
 
             case Architecture.Mamba3:
                 throw new NotSupportedException(

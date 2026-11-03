@@ -14,7 +14,7 @@ public sealed class LinesChunkerTests
 {
     private static int[] Raw(ITokenizer tokenizer, string text) => tokenizer.EncodeRaw(text);
 
-    private static string Fields(int count, string eol = "\n")
+    internal static string Fields(int count, string eol = "\n")
     {
         var sb = new StringBuilder();
         for (int i = 0; i < count; i++) sb.Append("    int field").Append(i).Append(" = ").Append(i * 7).Append(';').Append(eol);

@@ -44,7 +44,7 @@ public sealed class ChunkTokenizationTests
             bosId: tokens.IndexOf("<|im_start|>"), eosId: tokens.IndexOf("<|im_end|>"), addBosSpace: false);
     });
 
-    private static BpeTokenizer Tok => Vocab.Value;
+    internal static BpeTokenizer Tok => Vocab.Value;
 
     private static int SpecialId(string s) => Assert.Single(Tok.EncodeRaw(s));
 
@@ -129,7 +129,7 @@ public sealed class ChunkTokenizationTests
 
     // ------------------------------------------------------------------------------------------------ every chunker uses it
 
-    private const string CodeWithThink = """
+    internal const string CodeWithThink = """
         namespace Demo;
 
         public static class Reasoning
@@ -142,7 +142,7 @@ public sealed class ChunkTokenizationTests
 
         """;
 
-    private static void AssertChunksUseChunkTokenization(SourceFile file, IReadOnlyList<Chunk> chunks)
+    internal static void AssertChunksUseChunkTokenization(SourceFile file, IReadOnlyList<Chunk> chunks)
     {
         int withSpelling = 0;
         foreach (Chunk c in chunks)

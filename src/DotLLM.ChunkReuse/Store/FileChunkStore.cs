@@ -35,9 +35,9 @@ namespace DotLLM.ChunkReuse.Store;
 /// </para>
 /// <para>
 /// <b>Locking.</b> This class takes no lock: each put is atomic on its own. Writers sharing a store root with an eviction
-/// pass must put under the store lock (<see cref="ChunkIndex.AcquireStoreLock"/>), one short scope per batch: wrap the store
-/// in <see cref="LockingChunkStore"/>, or hold the lock around the batch (and its ledger save) yourself. See the
-/// <see cref="ChunkIndex"/> remarks for the lock model.
+/// pass must put under the store lock (<c>ChunkIndex.AcquireStoreLock</c>), one short scope per batch: wrap the store
+/// in <c>LockingChunkStore</c>, or hold the lock around the batch (and its ledger save) yourself. See the
+/// <c>ChunkIndex</c> remarks for the lock model.
 /// </para>
 /// </summary>
 public sealed class FileChunkStore : IChunkStore
@@ -60,13 +60,27 @@ public sealed class FileChunkStore : IChunkStore
     /// <summary>Opens (creating if needed) a store rooted at <paramref name="root"/>.</summary>
     /// <param name="root">Store directory.</param>
     public FileChunkStore(string root)
+        : this(root, createRoot: true)
+    {
+    }
+
+    private FileChunkStore(string root, bool createRoot)
     {
         ArgumentException.ThrowIfNullOrEmpty(root);
         if (!BitConverter.IsLittleEndian)
             throw new PlatformNotSupportedException("FileChunkStore writes raw little-endian rows; big-endian hosts are not supported.");
         _root = Path.GetFullPath(root);
-        Directory.CreateDirectory(_root);
+        if (createRoot)
+            Directory.CreateDirectory(_root);
+        else if (!Directory.Exists(_root))
+            throw new DirectoryNotFoundException($"Chunk store root not found: {_root}");
     }
+
+    /// <summary>Opens an existing store without ever creating its root (a read-only consumer such as the chunk-cache server).</summary>
+    /// <param name="root">Store directory; must exist.</param>
+    /// <returns>The store.</returns>
+    /// <exception cref="DirectoryNotFoundException">The root does not exist.</exception>
+    public static FileChunkStore OpenExisting(string root) => new(root, createRoot: false);
 
     /// <summary>Header size of an entry with this fingerprint, backend tag and layer count; the file is this plus the payload (the token
     /// ids and the F32 K and V rows).</summary>
@@ -157,7 +171,12 @@ public sealed class FileChunkStore : IChunkStore
     /// <summary>Entry file of a well-formed key under a full store root (the layout <see cref="PathOf"/> uses).</summary>
     internal static string EntryPath(string fullRoot, string keyHex) => Path.Combine(fullRoot, keyHex[..2], keyHex + Extension);
 
+    /// <summary>Bytes <see cref="Contains"/> reads first: a real header is under 1 KiB for a few dozen layers (chunk-cache server
+    /// lookups, Phase I Task 13 review S7); only a header that does not fit is read again at its maximum size.</summary>
+    internal const int ContainsProbeBytes = 8 * 1024;
+
     /// <inheritdoc/>
+    /// <remarks>Reads at most <see cref="ContainsProbeBytes"/> of the file unless the header is larger than that.</remarks>
     public bool Contains(ChunkKey key)
     {
         string path = PathOf(key);
@@ -165,9 +184,17 @@ public sealed class FileChunkStore : IChunkStore
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             long length = fs.Length;
-            byte[] head = new byte[(int)Math.Min(length, MaxHeaderBytes)];
+            byte[] head = new byte[(int)Math.Min(length, ContainsProbeBytes)];
             fs.ReadExactly(head);
-            return TryParseHeader(head, length, key, out _);
+            if (TryParseHeader(head, length, key, out _))
+                return true;
+            if (length <= ContainsProbeBytes || MaxHeaderBytes <= ContainsProbeBytes)
+                return false;
+            // A header longer than the probe (many layers): read it whole.
+            byte[] full = new byte[(int)Math.Min(length, MaxHeaderBytes)];
+            fs.Position = 0;
+            fs.ReadExactly(full);
+            return TryParseHeader(full, length, key, out _);
         }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
