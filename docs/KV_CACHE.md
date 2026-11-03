@@ -763,6 +763,38 @@ yet, so every existing caller sees unchanged behaviour (all rows exact, all defa
   snapshots (`RecurrentPrefixSnapshotCache`) carry no tag: chunk reuse rejects recurrent and hybrid
   models (`chunk_model_unsupported`).
 
+#### Seeded prompt rows: `IPromptKvSeeder` (chunk-cache applied reuse)
+
+The producer of approximate rows is a per-request hook, `InferenceOptions.KvSeeder`
+(`DotLLM.Core.Attention.IPromptKvSeeder`). **Experimental:** the seam serves chunk-cache applied reuse (#1542) and may
+change without a deprecation period. `TextGenerator` calls it once, after the prefix restore and
+before the prefill; the seeder writes rows `[restored, SeededRows)` into the request's own cache and the
+generator prefills only `[SeededRows, prompt)`. With `KvSeeder = null` (the default) nothing changes.
+
+- **Where it runs.** Only on the plain dense `TextGenerator` path with the `PrefixCache` (multi-entry LRU,
+  `--prompt-cache-size`; not the trie) or no prefix cache. Ignored (never called) with a LoRA adapter, a recurrent model, the prefix trie, a draft
+  model, a hybrid prefill strategy or an MTP decode, and by the batch scheduler. Not called when the restore
+  already covers the whole prompt.
+- **Restore.** `AcceptsApproximatePrefix` turns on `FindMatch(..., allowApprox: true, ...)`; the approximate
+  restored rows are reported as `InferenceTimings.ApproxPrefixTokens`, never in `CachedTokenCount`.
+- **Lineage.** Seeded rows are stored approximate from `PromptSeedResult.FirstApproxRow` (default: the
+  restored length). Setting the tag is the seeder's promise that the seeded rows below it are exact (the engine
+  cannot check it); set it only when rows were seeded; the store passes the earlier of that and the restored entry's first approximate row.
+  Before seeding into a restored cache, its prefix-cache entry is narrowed to the restored rows, so a
+  failed or cancelled request never leaves a snapshot claiming rows it overwrote.
+- **Fallback.** An exception (reported by type only), a `FallbackReason`, or a result that breaks the
+  contract (`invalid_seed_result`) rolls the cache back to the **exact** restored rows (approximate restored
+  rows are dropped too) and the request runs as the plain request; a cache that cannot roll back is
+  replaced by a fresh one (the old cache's entry is dropped and disposed first). Cancellation propagates and is not
+  a fallback: the entry stays narrowed to the restored rows. The reason is in `InferenceTimings.SeedFallbackReason`
+  (codes only; free text is replaced by `seeder_fallback`).
+- **Counting.** `CachedTokenCount` stays exact. Prefill throughput, the timing log and the prefill-token metric
+  count only computed rows (`InferenceTimings.ComputedPromptTokenCount`: prompt minus exact cached, approximate
+  restored and seeded rows); the seed time is `SeedMilliseconds`, outside `PrefillTimeMs`.
+- **KV dtype.** The generator never reads or converts rows: the seeder writes through the cache's own
+  write path, so the rows are in that cache's dtype (F32, F16, quantised). Nothing assumes F32 or
+  `SupportsExactF32PrefixCopy`.
+
 ### Bonsai-2 quality gate and recommended format (#973)
 
 RTX 3060 12 GB, Bonsai-2 27B PQ2_0, flash prefill (#962), v2 decode + fused quantized decode (#988).

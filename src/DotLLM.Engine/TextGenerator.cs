@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Constraints;
 using DotLLM.Core.Lora;
@@ -428,7 +429,9 @@ public sealed partial class TextGenerator
         }
 
         // Resolve KV-cache: reuse from prefix cache or allocate fresh
-        var (kvCache, cachedTokenCount, ownsKvCache) = ResolveKvCache(promptIds, promptLen, maxTokens, out int snapshotAt, options.GenerationPromptSuffix, adapter);
+        var seeder = SeederFor(options, adapter, captureLogprobs);
+        var (kvCache, restoredTokenCount, ownsKvCache) = ResolveKvCache(promptIds, promptLen, maxTokens, out int snapshotAt, out int cachedTokenCount,
+            options.GenerationPromptSuffix, adapter, allowApprox: seeder?.AcceptsApproximatePrefix == true);
         _recurrentPrefixRequestPending = _recurrentPrefixEnabled;
 
         // Hybrid mode is enabled when a strategy is wired up, the prompt is short enough,
@@ -438,14 +441,14 @@ public sealed partial class TextGenerator
         // snapshot kept the head state that absorbed that prefix (issue #1088).
         var mtpGate = GateFor(pipeline.IsStochastic);
         var resumedMtp = TakeResumedMtpState();
-        bool useMtp = ShouldUseMtp(captureLogprobs) && (cachedTokenCount == 0 || resumedMtp is not null)
+        bool useMtp = ShouldUseMtp(captureLogprobs) && (restoredTokenCount == 0 || resumedMtp is not null)
             && (mtpGate?.ShouldUseMtp(maxTokens) ?? true);
-        TraceGate(mtpGate, pipeline.IsStochastic, useMtp, captureLogprobs, cachedTokenCount);
+        TraceGate(mtpGate, pipeline.IsStochastic, useMtp, captureLogprobs, restoredTokenCount);
         if (useMtp)
             _model.TrySetAllRowLogitsLimit(_mtpCandidates + 1);
         bool useHybrid = _hybridStrategy is not null
             && _hybridStrategy.ShouldRunHybrid(promptLen)
-            && cachedTokenCount == 0
+            && restoredTokenCount == 0
             && _draftModel is null
             && !useMtp;
 
@@ -453,7 +456,7 @@ public sealed partial class TextGenerator
         // the zero-GC-pressure guarantee on the inference hot path.
         int stopTailSize = ComputeStopTailSize(stopConditions);
         char[] stopScratch = ArrayPool<char>.Shared.Rent(stopTailSize);
-        DotLLM.Core.Models.IMtpState? mtpState = AcquireRequestMtpState(useMtp, snapshotAt, cachedTokenCount, resumedMtp, useHybrid, mtpGate, kvCache);
+        DotLLM.Core.Models.IMtpState? mtpState = AcquireRequestMtpState(useMtp, snapshotAt, restoredTokenCount, resumedMtp, useHybrid, mtpGate, kvCache);
 
         try
         {
@@ -462,6 +465,11 @@ public sealed partial class TextGenerator
             long prefillTicks = 0;
             long decodeTicks = 0;
             long samplerTicks = 0;
+            // Chunk-cache applied reuse: an eligible seeder may fill prompt rows past the restored prefix.
+            int prefillStart = restoredTokenCount;
+            if (seeder is not null)
+                (kvCache, ownsKvCache, prefillStart, cachedTokenCount) = SeedPrompt(seeder, kvCache, ownsKvCache, promptIds, restoredTokenCount, cachedTokenCount, cancellationToken);
+
             int cacheSize = kvCache.MaxLength;
 
             // Incremental detokenizer keeps stop-check cost O(1) amortized per token
@@ -539,7 +547,6 @@ public sealed partial class TextGenerator
             }
 
             // Prefill: run only new suffix tokens through the model
-            int prefillStart = cachedTokenCount;
             int prefillLen = promptLen - prefillStart;
 
             int firstTokenId;
@@ -667,7 +674,7 @@ public sealed partial class TextGenerator
                 telemetry.Complete(promptLen, cachedTokenCount, generatedIds.Count,
                     prefillTicks * 1000.0 / Stopwatch.Frequency,
                     decodeTicks * 1000.0 / Stopwatch.Frequency,
-                    finishReason);
+                    finishReason, SeedSkippedPromptTokens);
                 return BuildResponse(promptLen, generatedIds, finishReason,
                     prefillTicks, decodeTicks, samplerTicks, GetKvCacheBytes(kvCache), cachedTokenCount,
                     logprobs: logprobsList?.ToArray(),
@@ -686,7 +693,7 @@ public sealed partial class TextGenerator
                 telemetry.Complete(promptLen, cachedTokenCount, generatedIds.Count,
                     prefillTicks * 1000.0 / Stopwatch.Frequency,
                     decodeTicks * 1000.0 / Stopwatch.Frequency,
-                    FinishReason.Stop);
+                    FinishReason.Stop, SeedSkippedPromptTokens);
                 return BuildResponse(promptLen, generatedIds, FinishReason.Stop,
                     prefillTicks, decodeTicks, samplerTicks, GetKvCacheBytes(kvCache), cachedTokenCount,
                     logprobs: logprobsList?.ToArray(),
@@ -967,7 +974,7 @@ public sealed partial class TextGenerator
             telemetry.Complete(promptLen, cachedTokenCount, generatedIds.Count,
                 prefillTicks * 1000.0 / Stopwatch.Frequency,
                 decodeTicks * 1000.0 / Stopwatch.Frequency,
-                finishReason);
+                finishReason, SeedSkippedPromptTokens);
             RecordMtpGate(mtpGate, useMtp, generatedIds.Count, mtpTicks, mtpTokens, decodeTicks, samplerTicks);
             return BuildResponse(promptLen, generatedIds, finishReason,
                 prefillTicks, decodeTicks, samplerTicks, GetKvCacheBytes(kvCache), cachedTokenCount,
@@ -1058,21 +1065,23 @@ public sealed partial class TextGenerator
         }
 
         // Resolve KV-cache: reuse from prefix cache or allocate fresh
-        var (kvCache, cachedTokenCount, ownsKvCache) = ResolveKvCache(promptIds, promptLen, maxTokens, out int snapshotAt, options.GenerationPromptSuffix, adapter);
+        var seeder = SeederFor(options, adapter, captureLogprobs);
+        var (kvCache, restoredTokenCount, ownsKvCache) = ResolveKvCache(promptIds, promptLen, maxTokens, out int snapshotAt, out int cachedTokenCount,
+            options.GenerationPromptSuffix, adapter, allowApprox: seeder?.AcceptsApproximatePrefix == true);
         _recurrentPrefixRequestPending = _recurrentPrefixEnabled;
         long kvBytes = GetKvCacheBytes(kvCache);
 
         // Hybrid mode: same gating as the non-streaming path, MTP on a prefix hit included (issue #1088).
         var mtpGate = GateFor(pipeline.IsStochastic);
         var resumedMtp = TakeResumedMtpState();
-        bool useMtp = ShouldUseMtp(captureLogprobs) && (cachedTokenCount == 0 || resumedMtp is not null)
+        bool useMtp = ShouldUseMtp(captureLogprobs) && (restoredTokenCount == 0 || resumedMtp is not null)
             && (mtpGate?.ShouldUseMtp(maxTokens) ?? true);
-        TraceGate(mtpGate, pipeline.IsStochastic, useMtp, captureLogprobs, cachedTokenCount);
+        TraceGate(mtpGate, pipeline.IsStochastic, useMtp, captureLogprobs, restoredTokenCount);
         if (useMtp)
             _model.TrySetAllRowLogitsLimit(_mtpCandidates + 1);
         bool useHybrid = _hybridStrategy is not null
             && _hybridStrategy.ShouldRunHybrid(promptLen)
-            && cachedTokenCount == 0
+            && restoredTokenCount == 0
             && _draftModel is null
             && !useMtp;
 
@@ -1081,7 +1090,7 @@ public sealed partial class TextGenerator
         // normal completion, exception, or consumer-side cancellation (Dispose of the enumerator).
         int stopTailSize = ComputeStopTailSize(stopConditions);
         char[] stopScratch = ArrayPool<char>.Shared.Rent(stopTailSize);
-        DotLLM.Core.Models.IMtpState? mtpState = AcquireRequestMtpState(useMtp, snapshotAt, cachedTokenCount, resumedMtp, useHybrid, mtpGate, kvCache);
+        DotLLM.Core.Models.IMtpState? mtpState = AcquireRequestMtpState(useMtp, snapshotAt, restoredTokenCount, resumedMtp, useHybrid, mtpGate, kvCache);
         var generatedIds = new List<int>(maxTokens);
         long prefillTicks = 0;
         long decodeTicks = 0;
@@ -1090,6 +1099,14 @@ public sealed partial class TextGenerator
 
         try
         {
+            // Chunk-cache applied reuse: an eligible seeder may fill prompt rows past the restored prefix.
+            int prefillStart = restoredTokenCount;
+            if (seeder is not null)
+            {
+                (kvCache, ownsKvCache, prefillStart, cachedTokenCount) = SeedPrompt(seeder, kvCache, ownsKvCache, promptIds, restoredTokenCount, cachedTokenCount, cancellationToken);
+                kvBytes = GetKvCacheBytes(kvCache);
+            }
+
             int cacheSize = kvCache.MaxLength;
 
             // Incremental detokenizer: O(1) amortized per token for stop-check + streaming delta,
@@ -1112,7 +1129,6 @@ public sealed partial class TextGenerator
             }
 
             // Prefill: run only new suffix tokens through the model
-            int prefillStart = cachedTokenCount;
             int prefillLen = promptLen - prefillStart;
 
             int firstTokenId;
@@ -1543,7 +1559,7 @@ public sealed partial class TextGenerator
             telemetry.Complete(promptLen, cachedTokenCount, generatedIds.Count,
                 prefillTicks * 1000.0 / Stopwatch.Frequency,
                 decodeTicks * 1000.0 / Stopwatch.Frequency,
-                FinishReason.Length);
+                FinishReason.Length, SeedSkippedPromptTokens);
             RecordMtpGate(mtpGate, useMtp, generatedIds.Count, mtpTicks, mtpTokens, decodeTicks, samplerTicks);
             DropRecurrentPrefixIfRequestFailed();
             ArrayPool<char>.Shared.Return(stopScratch);
@@ -1576,10 +1592,25 @@ public sealed partial class TextGenerator
     /// Resolves the KV-cache to use: either from the prefix cache (on hit) or freshly allocated.
     /// Returns the cache, number of cached tokens, and whether the caller owns (should dispose) the cache.
     /// </summary>
+    /// <remarks><c>exactCachedTokens</c>: of the restored rows, the exact ones (<c>cached_tokens</c>); equal to the restored count
+    /// unless <c>allowApprox</c> (set only for a seeder that accepts approximate rows) let the prefix cache (multi-entry LRU) restore
+    /// approximate rows.</remarks>
     private (Core.Attention.IKvCache KvCache, int CachedTokenCount, bool OwnsKvCache) ResolveKvCache(
-        int[] promptIds, int promptLen, int maxTokens, out int snapshotAt, string? generationPromptSuffix,
-        ILoraAdapter? adapter = null)
+        int[] promptIds, int promptLen, int maxTokens, out int snapshotAt, out int exactCachedTokens, string? generationPromptSuffix,
+        ILoraAdapter? adapter = null, bool allowApprox = false)
     {
+        var resolved = ResolveKvCacheCore(promptIds, promptLen, maxTokens, out snapshotAt, generationPromptSuffix, adapter, allowApprox,
+            out int approxRows);
+        exactCachedTokens = resolved.CachedTokenCount - approxRows;
+        return resolved;
+    }
+
+    private (Core.Attention.IKvCache KvCache, int CachedTokenCount, bool OwnsKvCache) ResolveKvCacheCore(
+        int[] promptIds, int promptLen, int maxTokens, out int snapshotAt, string? generationPromptSuffix,
+        ILoraAdapter? adapter, bool allowApprox, out int approxRows)
+    {
+        _requestSeed = default;
+        approxRows = 0;
         snapshotAt = -1;
         _resumedMtp = null;
         _requestStepTokens = 0;
@@ -1611,7 +1642,10 @@ public sealed partial class TextGenerator
 
         if (_prefixCache != null && !recurrent)
         {
-            var (entry, matchedTokens) = _prefixCache.FindMatch(promptIds);
+            int approx = 0;
+            var (entry, matchedTokens) = allowApprox
+                ? _prefixCache.FindMatch(promptIds, allowApprox: true, out approx)
+                : _prefixCache.FindMatch(promptIds);
 
             if (entry != null && matchedTokens > 0)
             {
@@ -1636,7 +1670,10 @@ public sealed partial class TextGenerator
                 // causes silent truncation once pos >= MaxLength in the decode loop.
                 int requiredSize = promptLen + maxTokens;
                 if (entry.KvCache.MaxLength >= requiredSize)
+                {
+                    approxRows = approx;
                     return (entry.KvCache, matchedTokens, false);
+                }
 
                 // Cache too small — fall through to allocate fresh
             }
@@ -1714,7 +1751,9 @@ public sealed partial class TextGenerator
         Array.Copy(promptIds, fullSequence, promptIds.Length);
         CollectionsMarshal.AsSpan(generatedIds).CopyTo(fullSequence.AsSpan(promptIds.Length));
 
-        _prefixCache.Store(fullSequence, kvCache);
+        // Lineage (chunk-cache L7): rows from the first approximate one (restored or seeded) are stored tagged; null when the
+        // request used no approximate rows, which is every request without a seeder.
+        _prefixCache.Store(fullSequence, kvCache, _requestSeed.FirstApproxRow);
         ownsKvCache = false;
     }
 
@@ -2181,6 +2220,154 @@ public sealed partial class TextGenerator
         => _mtpEnabled && _draftModel is null && _model.SupportsMtp && !captureLogprobs;
 
     /// <summary>
+    /// The request's <see cref="InferenceOptions.KvSeeder"/> when this generator can honour it, else null (ignored). Only the
+    /// plain dense path qualifies: no LoRA adapter, recurrent state, shared-block prefix trie, draft model, hybrid strategy or
+    /// MTP decode, each of which either owns state the seeded rows would bypass or does not run the single prefill this seam
+    /// sits in front of.
+    /// </summary>
+    internal IPromptKvSeeder? SeederFor(InferenceOptions options, ILoraAdapter? adapter, bool captureLogprobs)
+        => options.KvSeeder is { } seeder
+           && adapter is null
+           && !_model.RequiresPerSequenceState
+           && _prefixTrieManager is null
+           && _draftModel is null
+           && _hybridStrategy is null
+           && !ShouldUseMtp(captureLogprobs)
+            ? seeder
+            : null;
+
+    /// <summary>Per-request seeding state, reset by <see cref="ResolveKvCache"/>; read by the timings and the prefix-cache store.</summary>
+    private struct RequestSeedState
+    {
+        public int? FirstApproxRow;
+        public int ApproxPrefixTokens;
+        public int SeededTokens;
+        public int ChunkRows;
+        public int ChunkRowsRecomputed;
+        public double Milliseconds;
+        public string? FallbackReason;
+    }
+
+    private RequestSeedState _requestSeed;
+
+    /// <summary>Prompt rows of the running request that were neither cached exactly nor computed by its prefill.</summary>
+    private int SeedSkippedPromptTokens => _requestSeed.ApproxPrefixTokens + _requestSeed.SeededTokens;
+
+    /// <summary>
+    /// Runs the request's seeder between the prefix restore and the prefill (see <see cref="IPromptKvSeeder"/>). Returns the
+    /// cache to use (a fresh one when the fallback cannot cut the current one back), its ownership, the prefill start and the
+    /// exact cached rows. On any failure the request continues as the plain request: rows at or above the exact restored rows
+    /// are discarded, approximate restored rows included. The rows are never read here, so any KV dtype works.
+    /// </summary>
+    private (Core.Attention.IKvCache Cache, bool Owns, int PrefillStart, int ExactRows) SeedPrompt(IPromptKvSeeder seeder,
+        Core.Attention.IKvCache kvCache, bool ownsKvCache, int[] promptIds, int restoredRows, int exactRows,
+        CancellationToken cancellationToken)
+    {
+        int promptLen = promptIds.Length;
+        int? restoredApproxFrom = restoredRows > exactRows ? exactRows : null;
+        _requestSeed.FirstApproxRow = restoredApproxFrom;
+        _requestSeed.ApproxPrefixTokens = restoredRows - exactRows;
+        if (restoredRows >= promptLen)
+            return (kvCache, ownsKvCache, restoredRows, exactRows);   // nothing left to seed: the whole prompt was restored
+
+        // A restored cache belongs to a prefix-cache entry that still claims its old sequence. Narrow the claim to the rows that
+        // stay valid before the seeder writes past them, so a failed or cancelled request cannot leave a snapshot whose tokens
+        // describe rows it no longer holds.
+        bool entryBacked = restoredRows > 0 && _prefixCache is not null && !ownsKvCache;
+        if (entryBacked)
+            _prefixCache!.Store(promptIds[..restoredRows], kvCache, restoredApproxFrom);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        long t0 = EngineClock.GetTimestamp();
+        PromptSeedResult result = default;
+        string? failure;
+        try
+        {
+            result = seeder.Seed(_model, kvCache, promptIds, restoredRows, cancellationToken);
+            failure = CheckSeedResult(result, kvCache.CurrentLength, restoredRows, promptLen);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _requestSeed.Milliseconds = (EngineClock.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+            throw;
+        }
+        catch (Exception ex) when (!IsFatal(ex))
+        {
+            // The type only: a message may quote the prompt.
+            failure = "seeder_exception:" + ex.GetType().Name;
+        }
+        _requestSeed.Milliseconds = (EngineClock.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+
+        if (failure is null)
+        {
+            if (result.SeededRows > restoredRows)
+            {
+                int seededApproxFrom = result.FirstApproxRow ?? restoredRows;
+                _requestSeed.FirstApproxRow = Math.Min(restoredApproxFrom ?? int.MaxValue, seededApproxFrom);
+            }
+            _requestSeed.SeededTokens = result.SeededRows - restoredRows;
+            _requestSeed.ChunkRows = result.ChunkRows;
+            _requestSeed.ChunkRowsRecomputed = result.ChunkRowsRecomputed;
+            return (kvCache, ownsKvCache, result.SeededRows, exactRows);
+        }
+
+        // Fallback: the plain request, from the exact restored rows (never the approximate ones, never the seeded ones).
+        _requestSeed.FallbackReason = failure;
+        _requestSeed.FirstApproxRow = null;
+        _requestSeed.ApproxPrefixTokens = 0;
+        if (kvCache.CurrentLength >= exactRows && TryRollback(kvCache, exactRows))
+        {
+            if (entryBacked)
+                _prefixCache!.Store(promptIds[..exactRows], kvCache);
+            return (kvCache, ownsKvCache, exactRows, exactRows);
+        }
+
+        // The cache cannot return to the exact rows (the seeder cut it below them, or a windowed layer dropped rows): start over.
+        // The old cache goes first (its entry dropped and disposed, or just disposed), so the peak never holds two of them.
+        int maxLength = kvCache.MaxLength;
+        if (!entryBacked || !_prefixCache!.Remove(kvCache))
+            kvCache.Dispose();
+        return (AllocateKvCache(maxLength), _prefixCache is null, 0, 0);
+    }
+
+    private static string? CheckSeedResult(PromptSeedResult result, int cacheLength, int restoredRows, int promptLen)
+    {
+        if (result.FallbackReason is { } reason)
+            return IsReasonCode(reason) ? reason : "seeder_fallback";
+        if (result.SeededRows < restoredRows || result.SeededRows >= promptLen || cacheLength != result.SeededRows)
+            return "invalid_seed_result";
+        if (result.FirstApproxRow is int first && (first < restoredRows || first >= result.SeededRows))
+            return "invalid_seed_result";
+        return null;
+    }
+
+    /// <summary>A short machine-readable code: never free text, which could carry prompt content into logs or responses.</summary>
+    private static bool IsReasonCode(string reason)
+    {
+        if (reason.Length is 0 or > 64) return false;
+        foreach (char c in reason)
+            if (!(char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or ':' or '-')) return false;
+        return true;
+    }
+
+    private static bool TryRollback(Core.Attention.IKvCache kvCache, int length)
+    {
+        try
+        {
+            kvCache.Rollback(length);
+            return kvCache.CurrentLength == length;
+        }
+        catch (Exception ex) when (!IsFatal(ex))
+        {
+            return false;   // any backend refusal: the caller starts from a fresh cache
+        }
+    }
+
+    /// <summary>Exceptions a seeder fallback must never swallow.</summary>
+    private static bool IsFatal(Exception ex) => ex is OutOfMemoryException or InsufficientExecutionStackException
+        or AccessViolationException or SEHException;
+
+    /// <summary>
     /// Runs the prompt-suffix prefill forward pass(es) against <paramref name="kvCache"/>.
     /// When <see cref="_prefillChunkSize"/> is 0 the whole suffix runs in a single forward pass
     /// (behavior unchanged); otherwise the suffix is split into chunks of at most that many tokens
@@ -2356,6 +2543,12 @@ public sealed partial class TextGenerator
             KvCacheBytes = kvCacheBytes,
             CachedTokenCount = cachedTokenCount,
             CacheTier = LastPrefixCacheTier,
+            ApproxPrefixTokens = _requestSeed.ApproxPrefixTokens,
+            SeededTokens = _requestSeed.SeededTokens,
+            ChunkReusedTokens = _requestSeed.ChunkRows,
+            ChunkRecomputedTokens = _requestSeed.ChunkRowsRecomputed,
+            SeedMilliseconds = _requestSeed.Milliseconds,
+            SeedFallbackReason = _requestSeed.FallbackReason,
             CacheRestoreMilliseconds = LastPrefixRestoreMilliseconds,
             SpeculativeDraftTokens = specDrafted,
             SpeculativeAcceptedTokens = specAccepted,

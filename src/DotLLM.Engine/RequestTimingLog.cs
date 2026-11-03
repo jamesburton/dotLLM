@@ -71,7 +71,7 @@ public static class RequestTimingLog
     /// <returns>The single-line summary.</returns>
     public static string Format(in InferenceTimings t)
     {
-        int computed = Math.Max(0, t.PrefillTokenCount - t.CachedTokenCount);
+        int computed = t.ComputedPromptTokenCount;   // seeded and approximate restored rows were not computed either
         var ci = CultureInfo.InvariantCulture;
         string line = string.Format(ci,
             "timing: prompt eval {0:F1} ms / {1} tokens ({2:F2} ms/tok, {3:F1} tok/s) | eval {4:F1} ms / {5} tokens ({6:F2} ms/tok, {7:F1} tok/s)",

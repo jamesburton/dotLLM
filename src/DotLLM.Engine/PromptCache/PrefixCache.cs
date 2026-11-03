@@ -122,6 +122,24 @@ public sealed class PrefixCache : IDisposable
     }
 
     /// <summary>
+    /// Drops the entry holding <paramref name="kvCache"/> and disposes it. Returns false (and disposes nothing) when no entry
+    /// holds that cache.
+    /// </summary>
+    internal bool Remove(IKvCache kvCache)
+    {
+        for (int i = 0; i < _entries.Count; i++)
+        {
+            if (ReferenceEquals(_entries[i].KvCache, kvCache))
+            {
+                _entries[i].Dispose();
+                _entries.RemoveAt(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Removes all entries and disposes their KV-caches.
     /// </summary>
     public void Clear()

@@ -160,4 +160,12 @@ public record InferenceOptions
     /// when it re-renders the generation prompt differently (issue #1093). Null keeps the previous snapshot placement.
     /// </summary>
     public string? GenerationPromptSuffix { get; init; }
+
+    /// <summary>
+    /// Optional per-request K/V seeder (chunk-cache applied reuse): <c>TextGenerator</c> lets it write prompt rows after the
+    /// prefix restore and prefills only the rest. Null (default) leaves generation unchanged. Ignored by the batch scheduler
+    /// and on the paths listed on <see cref="Attention.IPromptKvSeeder"/>. Not serialised. <b>Experimental</b> (chunk-cache
+    /// applied reuse, #1542): may change, e.g. into a <c>Generate</c> parameter like the LoRA adapter.
+    /// </summary>
+    public Attention.IPromptKvSeeder? KvSeeder { get; init; }
 }

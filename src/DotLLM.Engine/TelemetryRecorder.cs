@@ -86,13 +86,17 @@ internal struct TelemetryRecorder
     /// Records final inference counters/histograms and finishes the request span.
     /// Safe to call multiple times — only the first call emits.
     /// </summary>
+    /// <remarks><c>skippedPromptTokens</c>: prompt rows neither cached exactly nor computed by the prefill (seeded or
+    /// approximate restored rows), kept out of the prefill token count and rate.</remarks>
     public void Complete(int promptTokens, int cachedTokens, int generatedTokens,
-        double prefillMs, double decodeMs, FinishReason finishReason)
+        double prefillMs, double decodeMs, FinishReason finishReason, int skippedPromptTokens = 0)
     {
         if (_metricsEnabled)
         {
             double totalMs = _requestStartTicks == 0 ? 0 : (Stopwatch.GetTimestamp() - _requestStartTicks) * 1000.0 / Stopwatch.Frequency;
-            EngineTelemetry.RecordCompletion((string)_modelTag.Value!, promptTokens, cachedTokens, generatedTokens,
+            // RecordCompletion uses the prompt figure only for the computed-token count (prompt - cached), so the skipped rows
+            // come off it here.
+            EngineTelemetry.RecordCompletion((string)_modelTag.Value!, promptTokens - skippedPromptTokens, cachedTokens, generatedTokens,
                 prefillMs, decodeMs, totalMs, finishReason.ToString());
         }
 
