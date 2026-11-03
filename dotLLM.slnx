@@ -37,7 +37,10 @@
   </Folder>
   <Folder Name="/src/">
     <Project Path="src/DotLLM.ChunkReuse/DotLLM.ChunkReuse.csproj" />
+    <Project Path="src/DotLLM.ChunkReuse.CSharp/DotLLM.ChunkReuse.CSharp.csproj" />
+    <Project Path="src/DotLLM.ChunkReuse.Research/DotLLM.ChunkReuse.Research.csproj" />
     <Project Path="src/DotLLM.ChunkReuse.Solution/DotLLM.ChunkReuse.Solution.csproj" />
+    <Project Path="src/DotLLM.ChunkReuse.Vulkan/DotLLM.ChunkReuse.Vulkan.csproj" />
     <Project Path="src/DotLLM.Cli/DotLLM.Cli.csproj" />
     <Project Path="src/DotLLM.Core/DotLLM.Core.csproj" />
     <Project Path="src/DotLLM.Cpu/DotLLM.Cpu.csproj" />

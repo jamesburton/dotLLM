@@ -12,12 +12,12 @@ namespace DotLLM.ChunkReuse.Tooling;
 /// segment any number of segments (zero included). Every other character is literal (<c>[</c>, <c>{</c>, <c>+</c>, <c>(</c>…).</item>
 /// <item>A pattern with no '/' matches the file name at any depth (<c>*.cs</c> = <c>**/*.cs</c>); a trailing '/' means
 /// everything below that directory (<c>src/App/</c> = <c>src/App/**</c>).</item>
-/// <item>A leading <c>!</c> negates (see <see cref="SelectionRequest.Paths"/>).</item>
+/// <item>A leading <c>!</c> negates (see <c>SelectionRequest.Paths</c>).</item>
 /// <item>'\' is a separator (Windows), <c>.</c> and empty segments are dropped. Patterns that are rooted (<c>/x</c>,
 /// <c>C:\x</c>, <c>c:x</c>, UNC) or contain a <c>..</c> segment are rejected: globs are relative to the corpus root and never
 /// leave it. For the same reason a path outside the root (<c>../x</c>, or rooted, as a scan can produce for linked files) never
 /// matches any glob.</item>
-/// <item>Case-insensitive on Windows, ordinal elsewhere (as <see cref="Graph.RoslynGraphBuilder.PathComparer"/>).</item>
+/// <item>Case-insensitive on Windows, ordinal elsewhere (as <c>RoslynGraphBuilder.PathComparer</c>).</item>
 /// <item>Matching uses a non-backtracking regex, so a pattern cannot make it slow.</item>
 /// </list>
 /// </remarks>

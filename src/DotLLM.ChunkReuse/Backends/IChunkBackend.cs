@@ -5,7 +5,7 @@ namespace DotLLM.ChunkReuse.Backends;
 /// <summary>
 /// Where chunk K/V lives and how it is placed: the seam between the chunk-reuse algorithms (assembly, later encode, recompute and
 /// probe) and a compute backend. The CPU backend (<see cref="CpuChunkBackend"/>) is the reference; the Vulkan backend
-/// (<see cref="VulkanChunkBackend"/>) moves rows through <see cref="IPositionedHostKvCache"/> and shifts keys on the device.
+/// (<c>VulkanChunkBackend</c>) moves rows through <see cref="IPositionedHostKvCache"/> and shifts keys on the device.
 /// </summary>
 /// <remarks>
 /// Rows are host F32 <c>[count, kvStride(layer)]</c>; K is post-RoPE. A backend writes only caches it vetted with

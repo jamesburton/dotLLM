@@ -10,7 +10,7 @@ public enum ChunkKind
     /// (<see cref="LinesChunker"/>); boundaries can fall mid-line.</summary>
     Fixed = 0,
 
-    /// <summary>One member per chunk from the Roslyn syntax tree (<see cref="SymbolChunker"/>); whole lines.</summary>
+    /// <summary>One member per chunk from the Roslyn syntax tree (<c>SymbolChunker</c>); whole lines.</summary>
     Symbol = 1,
 
     /// <summary>Any other chunker (its name is not <c>symbol-*</c>, <c>fixed-*</c> or <c>lines-*</c>).</summary>

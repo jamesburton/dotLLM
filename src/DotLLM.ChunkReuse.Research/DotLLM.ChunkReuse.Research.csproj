@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- FORK ONLY: never part of an upstream PR as is. Holds the research-only code (lab task generation, token roles) and the
+       code deferred to Phase I5 applied reuse (selective recompute, recompute selectors, KV deviation, top-k capture).
+       Namespaces are unchanged from when these files lived in DotLLM.ChunkReuse. -->
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <Description>Research and deferred code for dotLLM chunk-level KV reuse (fork only): selective recompute, recompute selectors, KV deviation, cross-file task generation.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\DotLLM.ChunkReuse\DotLLM.ChunkReuse.csproj" />
+    <ProjectReference Include="..\DotLLM.ChunkReuse.CSharp\DotLLM.ChunkReuse.CSharp.csproj" />
+    <ProjectReference Include="..\DotLLM.ChunkReuse.Vulkan\DotLLM.ChunkReuse.Vulkan.csproj" />
+    <ProjectReference Include="..\DotLLM.Models\DotLLM.Models.csproj" />
+    <ProjectReference Include="..\DotLLM.Vulkan\DotLLM.Vulkan.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="DotLLM.Tests.Unit" />
+  </ItemGroup>
+
+</Project>

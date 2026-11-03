@@ -14,7 +14,7 @@ public sealed class LinesChunkerTests
 {
     private static int[] Raw(ITokenizer tokenizer, string text) => tokenizer.EncodeRaw(text);
 
-    private static string Fields(int count, string eol = "\n")
+    internal static string Fields(int count, string eol = "\n")
     {
         var sb = new StringBuilder();
         for (int i = 0; i < count; i++) sb.Append("    int field").Append(i).Append(" = ").Append(i * 7).Append(';').Append(eol);
@@ -265,16 +265,5 @@ public sealed class LinesChunkerTests
 
         IReadOnlyList<Chunk> textFirst = new LinesChunker(tok, 4).Chunk(file);
         Assert.All(textFirst, c => Assert.Equal(Raw(tok, tok.Decode(c.TokenIds)), c.TokenIds));
-    }
-
-    [Fact]
-    public void Corpus_UsesTheChunker_AndTheHashNamesIt()
-    {
-        var tok = new CharTokenizer();
-        var files = new[] { new SourceFile("a.cs", Fields(10)), new SourceFile("b.cs", Fields(3)) };
-        var corpus = new Corpus(files, new LinesChunker(tok, 64), tok);
-        var other = new Corpus(files, new FixedSizeChunker(tok, 64), tok);
-        Assert.All(corpus.Chunks, c => Assert.Equal(Raw(tok, corpus.TextOf(c)), c.TokenIds));
-        Assert.NotEqual(other.ChunkIdHash, corpus.ChunkIdHash);
     }
 }

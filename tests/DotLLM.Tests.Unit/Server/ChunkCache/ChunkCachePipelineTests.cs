@@ -1,7 +1,6 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using DotLLM.ChunkCache;
 using DotLLM.ChunkReuse;
 using DotLLM.ChunkReuse.CodeCorpus;
 using DotLLM.ChunkReuse.Store;
@@ -91,10 +90,10 @@ public sealed class ChunkCachePipelineTests : IClassFixture<ChunkCachePipelineTe
         }
     }
 
-    private sealed record Run(ChunkCachePlan Plan, string Prompt, int[] Ids, ParsedChunkRequest Parsed);
+    internal sealed record Run(ChunkCachePlan Plan, string Prompt, int[] Ids, ParsedChunkRequest Parsed);
 
     /// <summary>The endpoint path for an OpenAI body: parse, convert, render, locate, plain tokenisation, then the pipeline.</summary>
-    private static Run Apply(string body, ITokenizer tok, IChatTemplate template, ServerModelIdentity identity, IChunkStore? store,
+    internal static Run Apply(string body, ITokenizer tok, IChatTemplate template, ServerModelIdentity identity, IChunkStore? store,
         bool storeUnavailable = false)
     {
         var request = JsonSerializer.Deserialize(body, ServerJsonContext.Default.ChatCompletionRequest)!;
@@ -113,7 +112,7 @@ public sealed class ChunkCachePipelineTests : IClassFixture<ChunkCachePipelineTe
     private Run Apply(string body, IChunkStore? store = null, bool storeUnavailable = false) =>
         Apply(body, _fx.Tok, _fx.Template, _fx.Identity, store, storeUnavailable);
 
-    private static string Body((string Role, string Content)[] messages, string policy, (int Message, string Text)[] spans, string extra = "")
+    internal static string Body((string Role, string Content)[] messages, string policy, (int Message, string Text)[] spans, string extra = "")
     {
         var cc = new JsonObject
         {
@@ -137,7 +136,7 @@ public sealed class ChunkCachePipelineTests : IClassFixture<ChunkCachePipelineTe
 
     private static (int, string)[] AllChunks() => Chunks.Select(c => (1, c)).ToArray();
 
-    private static ChunkCacheReportDto Report(ChunkCachePlan plan, int cached = 0, double prefillMs = 100) =>
+    internal static ChunkCacheReportDto Report(ChunkCachePlan plan, int cached = 0, double prefillMs = 100) =>
         ChunkCacheReport.Build(plan, plan.PromptTokens, cached, prefillMs, ChunkCostModel.For(plan.Backend));
 
     private static void AssertPartition(ChunkCacheReportDto r)
@@ -423,48 +422,6 @@ public sealed class ChunkCachePipelineTests : IClassFixture<ChunkCachePipelineTe
         var planned = Assert.Single(u.Plan.Spans);
         Assert.DoesNotContain(think, u.Ids);
         Assert.Equal(ChunkTokenization.Encode(_fx.Tok, span), u.Ids.AsSpan(planned.TokenStart, planned.TokenCount).ToArray());
-    }
-
-    /// <summary>
-    /// Ruling 21: a chunk containing <c>&lt;think&gt;</c>, built into a store by the <c>chunkcache</c> CLI from a source tree
-    /// with the same GGUF, is a hit for the server: the CLI's index loads under the server's identity (same producer), the
-    /// server's key for the span equals the index's key, and <c>shadow</c> finds the entry.
-    /// </summary>
-    [Fact]
-    public void ShadowKey_ChunkWithThinkTag_HitsStoreEntryFromCli()
-    {
-        string tree = _fx.NewDir("tree");
-        string source = """
-            namespace Demo;
-
-            /// <summary>Reasoning tags.</summary>
-            public static class Tags
-            {
-                /// <summary>The model writes <think> before it reasons, then </think>.</summary>
-                public const string Open = "<think>";
-            }
-
-            """.Replace("\r\n", "\n", StringComparison.Ordinal);
-        Directory.CreateDirectory(Path.Combine(tree, "src"));
-        File.WriteAllText(Path.Combine(tree, "src", "Tags.cs"), source);
-        string store = _fx.NewDir("clistore");
-        var o = new StringWriter();
-        var e = new StringWriter();
-        Assert.True(0 == ChunkCacheCli.Run(["build", "--model", _fx.ModelPath, "--store", store, "--directory", tree, "--json"], o, e, _fx.Scratch), e.ToString());
-
-        var index = ChunkIndex.Load(Directory.GetFiles(store, "index-*.json").Single(), ids => _fx.Identity.KeyOf(ids, ChunkNamespace.Default));
-        Assert.Null(index.LoadNote); // the CLI's producer identity is the server's
-        var chunk = index.ChunksOf("src/Tags.cs").First(c => source[c.StartOffset..c.EndOffset].Contains("<think>", StringComparison.Ordinal));
-        string text = source[chunk.StartOffset..chunk.EndOffset];
-        int[] ids = ChunkTokenization.Encode(_fx.Tok, text);
-        Assert.DoesNotContain(_fx.Tok.EncodeRaw("<think>").Single(), ids); // plain text, as on the chat path
-        Assert.Equal(chunk.KeyHex, _fx.Identity.KeyOf(ids, ChunkNamespace.Default).Hex);
-
-        string user = "Look:\n" + text + "\nWhy?";
-        var run = Apply(Body([("user", user)], "shadow", [(0, text)]), new FileChunkStore(store));
-        var planned = Assert.Single(run.Plan.Spans);
-        Assert.True(planned.Hit);
-        Assert.Equal(1, Report(run.Plan).Chunks.Hit);
     }
 
     /// <summary>Warnings from the parser, the locator and the token check merge per code with counts (ruling 38).</summary>
@@ -754,22 +711,6 @@ public sealed class ChunkCachePipelineTests : IClassFixture<ChunkCachePipelineTe
             Assert.Contains(exchange.Plan!.Warnings, w => w.Code == ChunkCacheCodes.ModelUnsupported);
         }
         Assert.Equal(1, calls);
-    }
-
-    /// <summary>
-    /// Review S4: the server keys exactly as the <c>chunkcache</c> CLI for the same GGUF: the CLI's own model handle has the
-    /// same quantisation label (one shared helper) and fingerprint as the server identity.
-    /// </summary>
-    [Fact]
-    public void ServerIdentity_EqualsCliModelHandle()
-    {
-        using var handle = ModelHandle.Open(new CliContext(TextWriter.Null, TextWriter.Null, _fx.Scratch), _fx.ModelPath, fullHash: false, threads: 1);
-        Assert.Equal(GgufIdentity.QuantizationLabel(_fx.Gguf.Metadata), handle.Quant);
-        Assert.Equal(handle.Quant, _fx.Identity.Quantization);
-        Assert.Equal(handle.ModelId, _fx.Identity.ModelId);
-        Assert.Equal(handle.TokenizerId, _fx.Identity.TokenizerId);
-        Assert.Equal(handle.Fingerprint, _fx.Identity.Fingerprint);
-        Assert.Equal(handle.Producer, _fx.Identity.KeyOf([], ChunkNamespace.Default).Hex);
     }
 
     private sealed class CountingStore : IChunkStore

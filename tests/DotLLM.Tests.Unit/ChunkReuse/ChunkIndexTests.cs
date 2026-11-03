@@ -26,6 +26,36 @@ public sealed class ChunkIndexTests : IDisposable
     private static ChunkKey KeyA(ReadOnlySpan<int> ids) => ChunkKey.Create("fp-a", "tok", Rope, "cpu", KvDtype.F32, ids);
     private static ChunkKey KeyB(ReadOnlySpan<int> ids) => ChunkKey.Create("fp-b", "tok", Rope, "cpu", KvDtype.F32, ids);
 
+    [Fact]
+    public void Index_SavedUnderOtherNamespace_LoadsEmptyWithNote()
+    {
+        // Moved from ChunkStoreTests (needs the index). The index producer identity is keyOf([]), which includes the namespace: an index saved under one namespace is not
+        // trusted under another (its keys would point at the other tenant's entries).
+        ChunkKey KeyIn(string ns, ReadOnlySpan<int> ids) => ChunkKey.Create("fp-model-a", "tok-a", Rope, "cpu", KvDtype.F32, ids, @namespace: ns);
+        string nsA = ChunkNamespace.ForApiKey("key-a");
+        string nsB = ChunkNamespace.ForApiKey("key-b");
+        var chunker = new FixedSizeChunker(new CharTokenizer(), chunkTokens: 10);
+        var files = new[] { new SourceFile("A.txt", "012345678\nAAAAAAAAA\n") };
+        string path = ChunkIndex.DefaultPath(_root, chunker.Name);
+        Directory.CreateDirectory(_root);
+
+        var index = new ChunkIndex(ids => KeyIn(nsA, ids));
+        index.Update(files, chunker);
+        Assert.Equal(2, index.ChunksOf("A.txt").Count);
+        index.Save(path);
+
+        ChunkIndex same = ChunkIndex.Load(path, ids => KeyIn(nsA, ids));
+        Assert.Null(same.LoadNote);
+        Assert.Equal(index.ChunksOf("A.txt"), same.ChunksOf("A.txt"));
+
+        foreach (string other in new[] { nsB, ChunkNamespace.Default })
+        {
+            ChunkIndex loaded = ChunkIndex.Load(path, ids => KeyIn(other, ids));
+            Assert.NotNull(loaded.LoadNote);
+            Assert.Empty(loaded.Paths);
+        }
+    }
+
     private const string Calc = """
         namespace Demo;
 

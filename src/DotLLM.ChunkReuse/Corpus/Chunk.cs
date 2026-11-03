@@ -26,7 +26,7 @@ public sealed record Chunk(string FilePath, int StartLine, int EndLine, int[] To
 
     /// <summary>
     /// Whether the chunk may be sent on the wire as text: its text, tokenised alone, gives exactly <see cref="TokenIds"/> by
-    /// construction (default true). Token-id slices are not (<see cref="SymbolChunker"/>'s pieces of an over-long line, every
+    /// construction (default true). Token-id slices are not (<c>SymbolChunker</c>'s pieces of an over-long line, every
     /// <see cref="FixedSizeChunker"/> chunk): a slice can end inside a multi-byte character or a BPE merge. Whether the
     /// <i>chunker</i> is allowed on the wire is <see cref="WireChunking.IsWireChunker"/>.
     /// </summary>

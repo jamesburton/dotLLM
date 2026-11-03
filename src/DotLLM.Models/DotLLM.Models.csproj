@@ -11,7 +11,7 @@
     <InternalsVisibleTo Include="DotLLM.Tests.Integration" />
     <InternalsVisibleTo Include="DotLLM.Benchmarks" />
     <InternalsVisibleTo Include="EmbeddingBench" />
-    <InternalsVisibleTo Include="DotLLM.ChunkReuse" />
+    <InternalsVisibleTo Include="DotLLM.ChunkReuse.Research" />
   </ItemGroup>
 
   <ItemGroup>

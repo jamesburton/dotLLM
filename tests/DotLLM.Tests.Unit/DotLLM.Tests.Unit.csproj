@@ -27,6 +27,9 @@
     <ProjectReference Include="..\..\src\DotLLM.HuggingFace\DotLLM.HuggingFace.csproj" />
     <ProjectReference Include="..\..\src\DotLLM.Cli\DotLLM.Cli.csproj" />
     <ProjectReference Include="..\..\src\DotLLM.ChunkReuse\DotLLM.ChunkReuse.csproj" />
+    <ProjectReference Include="..\..\src\DotLLM.ChunkReuse.CSharp\DotLLM.ChunkReuse.CSharp.csproj" />
+    <ProjectReference Include="..\..\src\DotLLM.ChunkReuse.Vulkan\DotLLM.ChunkReuse.Vulkan.csproj" />
+    <ProjectReference Include="..\..\src\DotLLM.ChunkReuse.Research\DotLLM.ChunkReuse.Research.csproj" />
     <ProjectReference Include="..\..\src\DotLLM.ChunkReuse.Solution\DotLLM.ChunkReuse.Solution.csproj" />
     <ProjectReference Include="..\..\benchmarks\ChunkKvLab\ChunkKvLab.csproj" />
     <ProjectReference Include="..\..\tools\DotLLM.ChunkCache\DotLLM.ChunkCache.csproj" />

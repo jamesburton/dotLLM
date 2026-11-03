@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <Description>Chunk-level KV reuse for dotLLM (research) — encode a token chunk's per-layer K/V in isolation, then assemble cached chunks into a KV-cache at new offsets with RoPE re-rotation of the keys.</Description>
+    <Description>Chunk-level KV reuse for dotLLM — encode a token chunk's per-layer K/V in isolation, then assemble cached chunks into a KV-cache at new offsets with RoPE re-rotation of the keys; chunk keys, text-first chunkers and the on-disk chunk store. No Roslyn and no Vulkan dependency (see DotLLM.ChunkReuse.CSharp and DotLLM.ChunkReuse.Vulkan).</Description>
   </PropertyGroup>
 
   <ItemGroup>
@@ -9,19 +9,18 @@
     <ProjectReference Include="..\DotLLM.Cpu\DotLLM.Cpu.csproj" />
     <ProjectReference Include="..\DotLLM.Engine\DotLLM.Engine.csproj" />
     <ProjectReference Include="..\DotLLM.Models\DotLLM.Models.csproj" />
-    <!-- Phase G backend seam: VulkanKvCache positioned row IO and the device RoPE delta shift (#1531). -->
-    <ProjectReference Include="..\DotLLM.Vulkan\DotLLM.Vulkan.csproj" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <!-- Code corpus (Corpus/): Roslyn syntax for the symbol chunker, semantic model for cross-file task generation. -->
-    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
     <ProjectReference Include="..\DotLLM.Tokenizers\DotLLM.Tokenizers.csproj" />
   </ItemGroup>
 
   <ItemGroup>
     <!-- FileChunkStore.BeforeRenameForTest: lets tests hold the destination open between write and rename. -->
     <InternalsVisibleTo Include="DotLLM.Tests.Unit" />
+    <!-- SymbolChunker uses the internal LineIndex of the text-first chunkers. -->
+    <InternalsVisibleTo Include="DotLLM.ChunkReuse.CSharp" />
+    <!-- VulkanChunkBackend reads CpuChunkBackend.RowCount. -->
+    <InternalsVisibleTo Include="DotLLM.ChunkReuse.Vulkan" />
+    <!-- Fork only (research/deferred code, never upstream as is). -->
+    <InternalsVisibleTo Include="DotLLM.ChunkReuse.Research" />
   </ItemGroup>
 
 </Project>

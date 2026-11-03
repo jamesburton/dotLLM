@@ -49,7 +49,7 @@ public static class WireChunking
     /// </summary>
     /// <param name="chunks">Chunks to check.</param>
     /// <param name="textOf">The text the wire would carry for a chunk: its character range of the file
-    /// (e.g. <see cref="Corpus.TextOf"/>), not its decoded ids.</param>
+    /// (e.g. <c>Corpus.TextOf</c>), not its decoded ids.</param>
     /// <param name="tokenizer">The model's tokenizer.</param>
     /// <returns>Counts and the failing chunks' <see cref="Chunk.Id"/>s, in input order.</returns>
     public static RoundTripReport VerifyRoundTrip(IReadOnlyList<Chunk> chunks, Func<Chunk, string> textOf, ITokenizer tokenizer)

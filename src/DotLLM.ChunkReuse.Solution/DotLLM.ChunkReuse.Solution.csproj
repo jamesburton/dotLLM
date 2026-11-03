@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\DotLLM.ChunkReuse\DotLLM.ChunkReuse.csproj" />
+    <ProjectReference Include="..\DotLLM.ChunkReuse.CSharp\DotLLM.ChunkReuse.CSharp.csproj" />
   </ItemGroup>
 
   <ItemGroup>

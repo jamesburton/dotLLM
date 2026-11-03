@@ -98,7 +98,7 @@ public sealed class ReferenceGraph
     /// <summary>
     /// Edges whose use name starts in the file characters [<paramref name="start"/>, <paramref name="end"/>) of
     /// <paramref name="filePath"/>, with that start as a file offset. For a query that is a prefix of a corpus file (a Task 8
-    /// <see cref="CodeTask"/>), pass the prefix's range, which ends where the masked call begins, so the masked call — the
+    /// <c>CodeTask</c>), pass the prefix's range, which ends where the masked call begins, so the masked call — the
     /// answer — is excluded. Map <see cref="QueryEdge.UseOffset"/> into the query's own tokenisation by character offset (the
     /// file's chunk tokens are not the query's tokens); keep the edges whose <see cref="QueryEdge.DefinitionChunk"/> is in the
     /// context. Sorted by (offset, definition chunk, definition token, kind).
