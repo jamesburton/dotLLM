@@ -31,6 +31,13 @@ public sealed record ChunkCacheOptions(bool Enabled, int MaxChunks, string? Stor
     /// <summary>Default of <c>--chunk-cache-max-chunks</c> (advertised as <c>max_chunks_per_request</c>).</summary>
     public const int DefaultMaxChunks = 4096;
 
+    /// <summary>
+    /// With <c>--chunk-store-write</c>: takes ownership of the store before the model loads (<c>dotllm serve</c>), so a second
+    /// writer fails fast; the writer started at map time uses the claim. No-op otherwise.
+    /// </summary>
+    /// <exception cref="InvalidServerOptionException">Another server owns the store, or it cannot be created or locked.</exception>
+    public void ClaimStoreOwnership() => ChunkStoreService.ClaimOwnership(this);
+
     /// <summary>The convention switched off (the default).</summary>
     public static ChunkCacheOptions Disabled { get; } = new(false, DefaultMaxChunks);
 
