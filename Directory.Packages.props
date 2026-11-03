@@ -24,6 +24,12 @@
     <PackageVersion Include="Meziantou.Analyzer" Version="3.0.123" />
     <!-- Windows DirectStorage redistributable DLLs (native-only; see DotLLM.Vulkan.csproj, #1304) -->
     <PackageVersion Include="Microsoft.Direct3D.DirectStorage" Version="1.3.0" />
+    <!-- Roslyn syntax/semantic model for the chunk-reuse code corpus (src/DotLLM.ChunkReuse only; not the engine) -->
+    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.9.0" />
+    <!-- Solution scanner (src/DotLLM.ChunkReuse.Solution only): MSBuildWorkspace (out-of-proc BuildHost), C# workspace layer, solution file reader -->
+    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp.Workspaces" Version="5.9.0" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.Workspaces.MSBuild" Version="5.9.0" />
+    <PackageVersion Include="Microsoft.VisualStudio.SolutionPersistence" Version="1.0.52" />
     <!-- Versioning -->
     <PackageVersion Include="MinVer" Version="6.0.0" />
   </ItemGroup>

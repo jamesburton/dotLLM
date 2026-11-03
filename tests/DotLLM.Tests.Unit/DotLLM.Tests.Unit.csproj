@@ -26,6 +26,10 @@
     <ProjectReference Include="..\..\src\DotLLM.Server\DotLLM.Server.csproj" />
     <ProjectReference Include="..\..\src\DotLLM.HuggingFace\DotLLM.HuggingFace.csproj" />
     <ProjectReference Include="..\..\src\DotLLM.Cli\DotLLM.Cli.csproj" />
+    <ProjectReference Include="..\..\src\DotLLM.ChunkReuse\DotLLM.ChunkReuse.csproj" />
+    <ProjectReference Include="..\..\src\DotLLM.ChunkReuse.Solution\DotLLM.ChunkReuse.Solution.csproj" />
+    <ProjectReference Include="..\..\benchmarks\ChunkKvLab\ChunkKvLab.csproj" />
+    <ProjectReference Include="..\..\tools\DotLLM.ChunkCache\DotLLM.ChunkCache.csproj" />
   </ItemGroup>
 
   <ItemGroup>
@@ -51,8 +55,8 @@
     <!-- #409: chat-template fixtures are read at runtime from the output dir. [CallerFilePath] is
          deterministic-path-mapped to "/_/..." in CI, so it cannot locate source files. -->
     <None Include="Tokenizers\ChatTemplates\Fixtures\**\*" CopyToOutputDirectory="PreserveNewest" />
-    <!-- chunk_cache wire-contract fixtures: byte-exact copies of ChunkedkvCache docs/contracts/chunk-cache-v1 (ContractFixtureTests). -->
-    <None Include="ChunkCache\Fixtures\v1\**\*" CopyToOutputDirectory="PreserveNewest" />
+    <!-- chunk-cache wire contract v1 (ChunkedkvCache docs/contracts/chunk-cache-v1), checked against its fixtures.sha256. -->
+    <None Include="ChunkCache\Fixtures\**\*" CopyToOutputDirectory="PreserveNewest" />
     <!-- #815: header-only dump (metadata + tensor tables) of the real Qwen3.8-Flash-Next GGUFs; the contract test reads it at runtime. -->
     <None Include="Models\Gguf\TestData\**\*" CopyToOutputDirectory="PreserveNewest" />
     <!-- #832: LittleBit spike fixture (generated offline from the paper equations). -->
@@ -66,6 +70,11 @@
     <None Include="Cpu\Kernels\NanoQuantData\oracle_p*.json" CopyToOutputDirectory="PreserveNewest" />
     <!-- #816: HF-generated Qwen4-Exp reference fixtures (generators in Models\Qwen4Exp\Reference; CI has no torch). -->
     <None Include="Models\Qwen4Exp\Fixtures\**\*" CopyToOutputDirectory="PreserveNewest" />
+    <!-- SolutionScannerTests: a small solution read with MSBuildWorkspace from a temp copy. Its sources are data, never compiled
+         into this project (Compile Remove); its own Directory.Build.props/Directory.Packages.props stop the repo's from applying. -->
+    <Compile Remove="ChunkReuse\Fixtures\MiniSolution\**" />
+    <None Remove="ChunkReuse\Fixtures\MiniSolution\**" />
+    <None Include="ChunkReuse\Fixtures\MiniSolution\**\*" Exclude="ChunkReuse\Fixtures\MiniSolution\**\bin\**;ChunkReuse\Fixtures\MiniSolution\**\obj\**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

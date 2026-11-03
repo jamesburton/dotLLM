@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/ChunkKvLab/ChunkKvLab.csproj" />
     <Project Path="benchmarks/DotLLM.Benchmarks/DotLLM.Benchmarks.csproj" />
     <Project Path="benchmarks/EmbeddingBench/EmbeddingBench.csproj" />
   </Folder>
@@ -35,6 +36,8 @@
     <Project Path="samples/DotLLM.Sample.ToolCalling/DotLLM.Sample.ToolCalling.csproj" />
   </Folder>
   <Folder Name="/src/">
+    <Project Path="src/DotLLM.ChunkReuse/DotLLM.ChunkReuse.csproj" />
+    <Project Path="src/DotLLM.ChunkReuse.Solution/DotLLM.ChunkReuse.Solution.csproj" />
     <Project Path="src/DotLLM.Cli/DotLLM.Cli.csproj" />
     <Project Path="src/DotLLM.Core/DotLLM.Core.csproj" />
     <Project Path="src/DotLLM.Cpu/DotLLM.Cpu.csproj" />
@@ -55,5 +58,8 @@
     <Project Path="tests/DotLLM.Tests.Integration/DotLLM.Tests.Integration.csproj" />
     <Project Path="tests/DotLLM.Tests.Unit/DotLLM.Tests.Unit.csproj" />
     <Project Path="tests/DotLLM.Tray.Tests/DotLLM.Tray.Tests.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/DotLLM.ChunkCache/DotLLM.ChunkCache.csproj" />
   </Folder>
 </Solution>
