@@ -132,3 +132,11 @@ what would hit). Measured quality of reuse is tracked in #1542.
 
 `ChunkKvEntry` holds F32 rows because the CPU reference cache (`SimpleKvCache`) is F32; the encoder reads them unchanged.
 The KV dtype is part of the key, so compact formats (F16, Q8_0) can be added later without colliding with F32 entries.
+
+The Vulkan backend has two store tags: `vulkan` (F32 KV) and `vulkan-f16` (F16 KV; rows are stored round-to-nearest-even and
+saturated at +-65504, never an infinity, both on row writes and in the device key shift).
+
+TODO (Vulkan schema question, not implemented): `ServerModelIdentity.BackendTagFor` tags every `vulkan*` device as `vulkan`
+(F32), but the dense Vulkan serving KV has defaulted to F16 since #1597. No live bug while the server only encodes CPU entries;
+once Vulkan execution lands it must choose the tag from the actual KV storage (`vulkan-f16` by default), or it will hit
+F32-tagged entries that `RequireCache` refuses on an F16 cache.

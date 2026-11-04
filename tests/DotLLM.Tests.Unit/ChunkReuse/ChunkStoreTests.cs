@@ -260,6 +260,46 @@ public sealed class ChunkStoreTests : IDisposable
         Assert.Matches("^[0-9a-f]{64}$", a.Hex);
     }
 
+    [Theory]
+    [InlineData("model")]
+    [InlineData("tokenizer")]
+    [InlineData("rope-dim")]
+    [InlineData("rope-theta")]
+    [InlineData("rope-type")]
+    [InlineData("kv-output-version")]
+    [InlineData("backend")]
+    [InlineData("dtype")]
+    [InlineData("tokens")]
+    [InlineData("positioning")]
+    public void Store_ChangedProducerKey_IsMiss(string field)
+    {
+        // A changed producer must be a store miss, never a wrong hit: same chunk text, different fingerprint.
+        ChunkKey baseKey = ChunkKeyTests.BaseKey();
+        ChunkKey changed = ChunkKeyTests.Variant(field);
+        var store = new FileChunkStore(_root);
+        store.Put(baseKey, NewEntry(Tokens, Fingerprint, layers: 2, stride: 4, seed: 1));
+        Assert.False(store.Contains(changed));
+        Assert.False(store.TryGet(changed, out _));
+    }
+
+    [Fact]
+    public void Store_OtherNamespaceKey_IsMiss()
+    {
+        // Another namespace is a store miss, never a hit on the other tenant's entry.
+        ChunkKey def = ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens);
+        ChunkKey a = ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: "tenant-a");
+        ChunkKey b = ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: "tenant-b");
+        ChunkKey k1 = ChunkKey.Create(Fingerprint, Tokenizer, Rope, Backend, Dtype, Tokens, @namespace: ChunkNamespace.ForApiKey("key-1"));
+        var store = new FileChunkStore(_root);
+        store.Put(a, NewEntry(Tokens, Fingerprint, layers: 2, stride: 4, seed: 1));
+        foreach (ChunkKey other in new[] { def, b, k1 })
+        {
+            Assert.False(store.Contains(other));
+            Assert.False(store.TryGet(other, out _));
+        }
+        Assert.True(store.Contains(a));
+    }
+
     // ---------------------------------------------------------------- store
 
     [Fact]

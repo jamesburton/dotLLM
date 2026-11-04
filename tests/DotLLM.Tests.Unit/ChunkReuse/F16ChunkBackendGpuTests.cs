@@ -2,6 +2,7 @@ using DotLLM.ChunkReuse;
 using DotLLM.ChunkReuse.Backends;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Models;
+using DotLLM.Core.PositionEncoding;
 using DotLLM.Core.Tensors;
 using DotLLM.Tests.Unit.Vulkan;
 using DotLLM.Vulkan;
@@ -193,6 +194,79 @@ public sealed class F16ChunkBackendTestsGpu : IDisposable
         // Next-token logits over the assembled cache are finite.
         using ITensor t = ((IModel)rig.Model).Forward([7], [ab.Length], 0, two, lastTokenLogitsOnly: true);
         Assert.True(IsFinite(t));
+    }
+
+    /// <summary>
+    /// The device key shift stores through the same rule as every other F16 K write: round to nearest even, saturate at +-65504. The
+    /// reference is the CPU shift of the stored (exactly widened) rows, rounded with <see cref="F16RoundingBackend.Round"/>. The device
+    /// sin/cos may differ from the CPU's by an F32 ulp, so a result one binary16 step off is accepted ONLY when the CPU value sits
+    /// within 4e-6 relative of the midpoint between the two halves (a genuine tie-flip); a truncating store is off by a step on about
+    /// half of all elements, far from midpoints, and fails.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(1)]
+    [InlineData(-7)]
+    [InlineData(37)]
+    [InlineData(512)]
+    public void F16Shift_EqualsRneOfCpuShift_Exactly(int delta)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var rig = new Rig(_scratch, spvDir);
+        int n = 8, layer = 1, stride = rig.Stride;
+        float[] k = F16ChunkBackendTests.Wide(n * stride, 31), v = F16ChunkBackendTests.Wide(n * stride, 32);
+        using IKvCache cache = rig.Backend.CreateCache(16);
+        rig.Backend.WriteRows(cache, layer, 0, k, v);
+        (float[] stored, _) = rig.Read(cache, layer, 0, n);
+
+        RopeParameters rope = RopeParameters.FromConfig(rig.Tiny.Config);
+        float[] cpu = (float[])stored.Clone();
+        RopeShift.Apply(cpu, rig.Tiny.Config.HeadDim, delta, in rope);
+        rig.Backend.ShiftKeys(cache, 0, n, delta, rope);
+        (float[] dev, _) = rig.Read(cache, layer, 0, n);
+
+        int off = 0, flips = 0;
+        for (int i = 0; i < dev.Length; i++)
+        {
+            Assert.True(float.IsFinite(dev[i]), $"element {i} is {dev[i]}");
+            float want = F16RoundingBackend.Round(cpu[i]);
+            if (dev[i] == want) continue;
+            bool tie = MathF.Abs(cpu[i] - (dev[i] + want) / 2f) <= 4e-6f * MathF.Abs(cpu[i]) + 1e-9f
+                       && MathF.Abs((float)(Half)dev[i] - (float)(Half)want) <= MathF.Abs(want) * 1.2e-3f + 1e-7f;
+            if (tie) flips++; else off++;
+        }
+        _output.WriteLine($"delta {delta}: {dev.Length} elements, {off} off, {flips} tie flips");
+        Assert.Equal(0, off);
+    }
+
+    /// <summary>
+    /// Rotation keeps the pair norm, so a component can reach sqrt(2) * 65504: at 60000 per component a 1 rad turn gives ~82800. Under a
+    /// plain conversion that is +Inf (poisons a whole softmax row); the F16 store rule saturates it.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(1)]
+    [InlineData(-1)]
+    [InlineData(3)]
+    public void F16Shift_NearSaturation_IsFiniteAndSaturated_NeverInfinity(int delta)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var rig = new Rig(_scratch, spvDir);
+        int layer = 1, stride = rig.Stride;
+        float[] k = Enumerable.Repeat(60000f, stride).ToArray(), v = new float[stride];
+        using IKvCache cache = rig.Backend.CreateCache(16);
+        rig.Backend.WriteRows(cache, layer, 0, k, v);
+        (float[] stored, _) = rig.Read(cache, layer, 0, 1);
+
+        RopeParameters rope = RopeParameters.FromConfig(rig.Tiny.Config);
+        float[] cpu = (float[])stored.Clone();
+        RopeShift.Apply(cpu, rig.Tiny.Config.HeadDim, delta, in rope);
+        Assert.Contains(cpu, x => MathF.Abs(x) > 65504f); // the fixture must really overflow
+        rig.Backend.ShiftKeys(cache, 0, 1, delta, rope);
+        (float[] dev, _) = rig.Read(cache, layer, 0, 1);
+
+        Assert.All(dev, x => Assert.True(float.IsFinite(x), $"non-finite {x}"));
+        Assert.Contains(dev, x => MathF.Abs(x) == 65504f);
+        for (int i = 0; i < dev.Length; i++)
+            if (MathF.Abs(cpu[i]) > 65520f) Assert.Equal(MathF.CopySign(65504f, cpu[i]), dev[i]);
     }
 
     [SkippableFact]

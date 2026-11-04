@@ -365,7 +365,7 @@ internal sealed class F16RoundingBackend : IChunkBackend
             float[] k = new float[elems], v = new float[elems];
             ReadRows(c, l, startPos, count, k, v);
             RopeShift.Apply(k, _config.HeadDim, delta, in rope);
-            WriteRows(c, l, startPos, k, v); // the device shift rounds once at its store, like this
+            WriteRows(c, l, startPos, k, v); // the device shift rounds once at its store, RNE + saturate at +-65504 (rope_shift_kv_f16.comp toHalfRne); proven exact on the device by F16Shift_* in F16ChunkBackendTestsGpu
         }
     }
 }
