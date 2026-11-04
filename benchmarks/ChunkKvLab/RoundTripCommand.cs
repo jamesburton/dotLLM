@@ -30,6 +30,7 @@ internal static class RoundTripCommand
         {
             Corpus corpus = TasksRunner.LoadCorpus(corpusDir, chunker, chunkTokens, tok, null);
             int n = 0, decodedFail = 0, fffd = 0, rangeFail = 0, edgeOnly = 0, special = 0;
+            int edges = 0, unstable = 0, unstableNl = 0, endNl = 0, unstableBoth = 0;
             var failFiles = new HashSet<string>(StringComparer.Ordinal);
             foreach (SourceFile f in corpus.Files)
             {
@@ -44,6 +45,18 @@ internal static class RoundTripCommand
                         if (c.TokenIds.Length > chunkTokens || c.TokenIds.Length == 0) { violations++; Console.WriteLine($"  VIOLATION size {c.Id} {c.TokenIds.Length}"); }
                         if (char.IsLowSurrogate(t[0]) || char.IsHighSurrogate(t[^1])) { violations++; Console.WriteLine($"  VIOLATION surrogate {c.Id}"); }
                     }
+                }
+                // Edge census (Task 19): adjacent chunks of one file, shown back to back and with an inserted "\n" (Anthropic inline join).
+                for (int k = 0; k + 1 < chunks.Count; k++)
+                {
+                    string a = corpus.TextOf(chunks[k]), b = corpus.TextOf(chunks[k + 1]);
+                    edges++;
+                    bool u = !ChunkBoundary.IsStable(tok, a, b);
+                    bool un = !ChunkBoundary.IsStable(tok, a, b, "\n");
+                    if (u) unstable++;
+                    if (un) unstableNl++;
+                    if (u && un) unstableBoth++;
+                    if (a.EndsWith('\n')) endNl++;
                 }
                 for (int k = 0; k < chunks.Count; k++)
                 {
@@ -78,6 +91,8 @@ internal static class RoundTripCommand
             Console.WriteLine($"roundtrip {name} {corpus.Chunker.Name}: {n} chunks; decoded-text round trip fails {decodedFail} ({100.0 * decodedFail / n:F1} %; "
                 + $"{failFiles.Count}/{corpus.Files.Count} files; U+FFFD in decoded text {fffd}; mismatch confined to the first/last 3 ids {edgeOnly}); "
                 + $"file-range text round trip fails {rangeFail} ({100.0 * rangeFail / n:F1} %); chunks with a special-token spelling {special}");
+            Console.WriteLine($"edges {name} {corpus.Chunker.Name}: {edges} boundaries; token-unstable back to back {unstable}; unstable under newline join {unstableNl}; "
+                + $"both {unstableBoth}; chunks ending in a newline {endNl} (of {edges} left-hand chunks)");
         }
         Console.WriteLine(violations == 0 ? "text-first invariants: OK" : $"text-first invariants: {violations} VIOLATIONS");
         return violations == 0 ? 0 : 1;
