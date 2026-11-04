@@ -81,6 +81,8 @@ internal sealed class ChunkCacheTestServer : IAsyncDisposable
             UsePaged = paged,
             ChunkCache = chunkCache,
             Metrics = true,
+            // Since #1596 the Vulkan single-request path gets a device PrefixCache that would serve a repeated chunk as `prefix`, not `miss`/`hit`.
+            PromptCacheEnabled = device != "vulkan",
         };
         var state = ServerStartup.LoadModel(modelPath, options);
         if (schedulerTrie)
