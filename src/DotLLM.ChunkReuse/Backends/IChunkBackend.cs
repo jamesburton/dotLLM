@@ -26,7 +26,7 @@ public interface IChunkBackend
     /// </summary>
     RopeParameters? Rope { get; }
 
-    /// <summary>Creates an empty exact-F32 KV-cache of this backend for the backend's model.</summary>
+    /// <summary>Creates an empty KV-cache of this backend (exact F32 rows; F16 storage on an F16 Vulkan backend) for the backend's model.</summary>
     /// <param name="maxSeqLen">Positions the cache holds.</param>
     /// <returns>The cache.</returns>
     IKvCache CreateCache(int maxSeqLen);
@@ -83,6 +83,18 @@ public static class ChunkBackendTags
     /// <summary>The CPU reference backend.</summary>
     public const string Cpu = "cpu";
 
-    /// <summary>The Vulkan backend.</summary>
+    /// <summary>The Vulkan backend with exact F32 KV rows.</summary>
     public const string Vulkan = "vulkan";
+
+    /// <summary>
+    /// The Vulkan backend with F16 KV rows (the dense Vulkan default since #1597): rows are rounded to binary16 (RNE, saturating at
+    /// +-65504) on write, so its entries are not F32-exact and are never interchangeable with <see cref="Vulkan"/> entries.
+    /// </summary>
+    public const string VulkanF16 = "vulkan-f16";
+
+    /// <summary>True for any Vulkan-device backend tag (<see cref="Vulkan"/> or <see cref="VulkanF16"/>).</summary>
+    /// <param name="tag">A backend tag.</param>
+    /// <returns>Whether the tag names a Vulkan backend.</returns>
+    public static bool IsVulkan(string? tag)
+        => string.Equals(tag, Vulkan, StringComparison.Ordinal) || string.Equals(tag, VulkanF16, StringComparison.Ordinal);
 }

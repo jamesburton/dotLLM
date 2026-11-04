@@ -36,17 +36,28 @@ public readonly record struct ChunkModelFeatures(bool HasRopeFreqFactors, bool H
 }
 
 /// <summary>
-/// The Vulkan backend: rows move through <see cref="IPositionedHostKvCache"/> on a <see cref="VulkanKvCache"/> with F32 storage, and
-/// keys are re-rotated on the device with <see cref="RopeShiftKvKernel"/>. Only plain RoPE is accepted
-/// (<see cref="CheckModelSupported"/>); a model with YaRN, frequency factors, MLA or attention sinks is refused at construction.
+/// The Vulkan backend: rows move through <see cref="IPositionedHostKvCache"/> on a <see cref="VulkanKvCache"/> with F32 or F16
+/// storage (one mode per backend, <see cref="Storage"/>), and keys are re-rotated on the device with <see cref="RopeShiftKvKernel"/>.
+/// Only plain RoPE is accepted (<see cref="CheckModelSupported"/>); a model with YaRN, frequency factors, MLA or attention sinks is
+/// refused at construction.
 /// </summary>
 /// <remarks>
+/// <para>
+/// <b>Storage modes.</b> <see cref="VulkanKvStorage.F32"/> (default) keeps rows exact. <see cref="VulkanKvStorage.F16"/> matches the
+/// dense Vulkan KV default since #1597: <c>WriteRows</c> rounds F32 to binary16 (round-to-nearest-even, saturating at +-65504, never an
+/// infinity) and <c>ReadRows</c> widens exactly, so a write-read round trip is idempotent (a second write of what was read changes
+/// nothing). Entries stay host F32 arrays in both modes; an F16 backend's entries hold exact widenings of F16 values, and assembling an
+/// F32-valued entry into an F16 cache rounds it once (the device key shift then rounds once more at its store). The mode is part of
+/// <see cref="Tag"/> (<see cref="ChunkBackendTags.Vulkan"/> vs <see cref="ChunkBackendTags.VulkanF16"/>), hence of the fingerprint,
+/// the store key and every entry, so an F16-encoded entry is never taken for an F32-exact one (the assembler refuses a tag mismatch).
+/// </para>
 /// The backend does not own <see cref="Device"/>. Caches it creates live on that device, so the model that runs on them must be
 /// loaded on the same device (<c>VulkanTransformerModel.LoadFromGguf(device, gguf, config, spvDir)</c>).
 /// </remarks>
 public sealed class VulkanChunkBackend : IChunkBackend, IDisposable
 {
     private readonly ModelConfig _config;
+    private readonly VulkanKvStorage _storage;
     private readonly RopeShiftKvKernel _shift;
     private readonly VulkanDevice.SubmitContext _submit;
     private readonly RopeParameters _rope;
@@ -58,12 +69,17 @@ public sealed class VulkanChunkBackend : IChunkBackend, IDisposable
     /// <param name="spvDir">Directory holding <c>rope_shift_kv_f32.spv</c>.</param>
     /// <param name="config">The model configuration.</param>
     /// <param name="features">Features read from the weights (<see cref="ChunkModelFeatures.FromGguf"/>).</param>
-    /// <exception cref="NotSupportedException">The model is not plain RoPE (see <see cref="CheckModelSupported"/>).</exception>
-    public VulkanChunkBackend(VulkanDevice device, string spvDir, ModelConfig config, ChunkModelFeatures features)
+    /// <param name="storage">Element format of the caches this backend creates and accepts: <see cref="VulkanKvStorage.F32"/> (default,
+    /// exact rows) or <see cref="VulkanKvStorage.F16"/> (the dense Vulkan KV default; rows rounded to binary16).</param>
+    /// <exception cref="NotSupportedException">The model is not plain RoPE (see <see cref="CheckModelSupported"/>), or <paramref name="storage"/> is neither F32 nor F16.</exception>
+    public VulkanChunkBackend(VulkanDevice device, string spvDir, ModelConfig config, ChunkModelFeatures features,
+        VulkanKvStorage storage = VulkanKvStorage.F32)
     {
         ArgumentNullException.ThrowIfNull(device);
         ArgumentException.ThrowIfNullOrEmpty(spvDir);
+        _ = TagFor(storage);
         RopeParameters rope = CheckModelSupported(config, features);
+        _storage = storage;
         Device = device;
         _config = config;
         _rope = rope;
@@ -83,8 +99,22 @@ public sealed class VulkanChunkBackend : IChunkBackend, IDisposable
     /// <summary>The device caches are allocated on.</summary>
     public VulkanDevice Device { get; }
 
+    /// <summary>The element format of the caches this backend creates and accepts.</summary>
+    public VulkanKvStorage Storage => _storage;
+
     /// <inheritdoc/>
-    public string Tag => ChunkBackendTags.Vulkan;
+    public string Tag => TagFor(_storage);
+
+    /// <summary>The backend tag of a storage mode: <see cref="ChunkBackendTags.Vulkan"/> (F32) or <see cref="ChunkBackendTags.VulkanF16"/> (F16).</summary>
+    /// <param name="storage">The storage mode.</param>
+    /// <returns>The tag.</returns>
+    /// <exception cref="NotSupportedException">The storage is neither F32 nor F16.</exception>
+    public static string TagFor(VulkanKvStorage storage) => storage switch
+    {
+        VulkanKvStorage.F32 => ChunkBackendTags.Vulkan,
+        VulkanKvStorage.F16 => ChunkBackendTags.VulkanF16,
+        _ => throw new NotSupportedException($"The Vulkan chunk backend supports F32 and F16 KV storage; {storage} is not supported."),
+    };
 
     /// <inheritdoc/>
     public int ForwardDeviceId => 0;
@@ -115,7 +145,16 @@ public sealed class VulkanChunkBackend : IChunkBackend, IDisposable
 
     /// <summary>
     /// Throws <see cref="NotSupportedException"/> unless <paramref name="cache"/> has positioned row IO and stores exact F32 rows: a
-    /// <see cref="VulkanKvCache"/> with F32 storage and no compact sliding windows.
+    /// <see cref="VulkanKvCache"/> with F32 storage and no compact sliding windows. Same as
+    /// <see cref="CheckCacheSupported(IKvCache, VulkanKvStorage)"/> with <see cref="VulkanKvStorage.F32"/>.
+    /// </summary>
+    /// <param name="cache">The destination.</param>
+    public static void CheckCacheSupported(IKvCache cache) => CheckCacheSupported(cache, VulkanKvStorage.F32);
+
+    /// <summary>
+    /// Throws <see cref="NotSupportedException"/> unless <paramref name="cache"/> has positioned row IO, is a
+    /// <see cref="VulkanKvCache"/> whose storage is exactly <paramref name="expected"/> (F32 or F16; a mismatch is refused, never
+    /// converted) and has no compact sliding windows.
     /// </summary>
     /// <remarks>
     /// It cannot check that the cache lives on this backend's <see cref="Device"/>: <see cref="VulkanKvCache"/> exposes no device
@@ -123,7 +162,8 @@ public sealed class VulkanChunkBackend : IChunkBackend, IDisposable
     /// assembler then rolls the destination back to its start length.
     /// </remarks>
     /// <param name="cache">The destination.</param>
-    public static void CheckCacheSupported(IKvCache cache)
+    /// <param name="expected">The backend's configured storage mode.</param>
+    public static void CheckCacheSupported(IKvCache cache, VulkanKvStorage expected)
     {
         ArgumentNullException.ThrowIfNull(cache);
         if (cache is not IPositionedHostKvCache)
@@ -131,10 +171,24 @@ public sealed class VulkanChunkBackend : IChunkBackend, IDisposable
                 $"The Vulkan chunk backend needs a cache with {nameof(IPositionedHostKvCache)} positioned row IO; {cache.GetType().Name} has none.");
         if (cache is not VulkanKvCache vk)
             throw new NotSupportedException($"The Vulkan chunk backend shifts keys on the device and needs a {nameof(VulkanKvCache)}; got {cache.GetType().Name}.");
-        if (vk.Storage != VulkanKvStorage.F32)
+        CheckStorage(vk.Storage, expected, vk.HasCompactWindows);
+    }
+
+    /// <summary>The storage rules of <see cref="CheckCacheSupported(IKvCache, VulkanKvStorage)"/>, on plain values (testable without a device).</summary>
+    /// <param name="actual">The cache's storage.</param>
+    /// <param name="expected">The backend's configured storage mode.</param>
+    /// <param name="hasCompactWindows">Whether the cache uses compact sliding windows.</param>
+    /// <exception cref="NotSupportedException">The mode is unsupported or differs, or the cache has compact windows.</exception>
+    public static void CheckStorage(VulkanKvStorage actual, VulkanKvStorage expected, bool hasCompactWindows)
+    {
+        _ = TagFor(expected);
+        if (actual is not (VulkanKvStorage.F32 or VulkanKvStorage.F16))
+            throw new NotSupportedException($"The Vulkan chunk backend supports F32 and F16 KV caches; a {actual} cache is not supported.");
+        if (actual != expected)
             throw new NotSupportedException(
-                $"The Vulkan chunk backend writes exact F32 rows; a {vk.Storage} cache would round them (F16 KV is not supported for chunk reuse).");
-        if (vk.HasCompactWindows)
+                $"Storage mismatch: the Vulkan chunk backend is configured for {expected} rows ('{TagFor(expected)}') but the cache stores {actual}. "
+                + "Create the cache with the backend (CreateCache) or construct the backend with the cache's storage; rows are never converted silently.");
+        if (hasCompactWindows)
             throw new NotSupportedException("The Vulkan chunk backend addresses rows by absolute position; a compact sliding-window cache is not supported.");
     }
 
@@ -142,11 +196,11 @@ public sealed class VulkanChunkBackend : IChunkBackend, IDisposable
     public IKvCache CreateCache(int maxSeqLen)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        return new VulkanKvCache(Device, KvGeometry.FromConfig(_config, compactSlidingWindows: false), maxSeqLen, VulkanKvStorage.F32);
+        return new VulkanKvCache(Device, KvGeometry.FromConfig(_config, compactSlidingWindows: false), maxSeqLen, _storage);
     }
 
     /// <inheritdoc/>
-    public void RequireCache(IKvCache cache) => CheckCacheSupported(cache);
+    public void RequireCache(IKvCache cache) => CheckCacheSupported(cache, _storage);
 
     /// <inheritdoc/>
     public void WriteRows(IKvCache cache, int layer, int startPos, ReadOnlySpan<float> k, ReadOnlySpan<float> v)
@@ -217,7 +271,7 @@ public sealed class VulkanChunkBackend : IChunkBackend, IDisposable
 
     private VulkanKvCache Checked(IKvCache cache)
     {
-        CheckCacheSupported(cache);
+        CheckCacheSupported(cache, _storage);
         return (VulkanKvCache)cache;
     }
 }

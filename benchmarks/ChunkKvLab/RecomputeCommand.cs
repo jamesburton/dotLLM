@@ -51,7 +51,7 @@ internal static class RecomputeCommand
             lastBeatMin = now;
         }, null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
 
-        using LabModel vk = LabModel.Load(o.ModelPath, o.Threads, ChunkBackendTags.Vulkan);
+        using LabModel vk = LabModel.Load(o.ModelPath, o.Threads, LabModel.VulkanTag);
         var vtm = (DotLLM.Vulkan.VulkanTransformerModel)vk.Model;
         Console.WriteLine($"vulkan device: {vk.DeviceName}; eval {(o.Eval ? "on" : "off (timing run: all-row logits never widened)")}; "
             + $"single-pass row cap {(o.MaxRows > 0 ? o.MaxRows.ToString(ci) : "none")}; per-query-position attention: loaded "

@@ -45,7 +45,7 @@ namespace ChunkKvLab;
 ///               [--repeats 3] [--eval 0|1] [--cpu-contexts 0] [--max-rows 0 (no cap)] [--full-blocks 512,2048]
 ///               (Vulkan; with --eval 1 and --cpu-contexts n also the CPU model; no --backend)
 /// </code>
-/// Global option on every model-loading command: <c>--backend cpu|vulkan</c> (default cpu). On vulkan the model and the chunk
+/// Global option on every model-loading command: <c>--backend cpu|vulkan|vulkan-f16</c> (default cpu); <c>floor</c> and <c>recompute</c> load Vulkan themselves and take <c>--vk-storage f32|f16</c> (default f32) instead. On vulkan the model and the chunk
 /// backend share one device and all-row logits are enabled on demand (<c>TrySetAllRowLogitsLimit</c>); the experiment runners
 /// other than e1 still need the CPU <c>SimpleKvCache</c> and refuse vulkan (e1 runs on either backend since Phase G Task 3).
 /// </summary>
@@ -80,10 +80,18 @@ internal static class Program
             Console.Error.WriteLine($"'{args[0]}' loads the Vulkan (and CPU) model itself; drop --backend.");
             return 2;
         }
-        string backend = Get("backend", DotLLM.ChunkReuse.Backends.ChunkBackendTags.Cpu);
-        if (backend is not (DotLLM.ChunkReuse.Backends.ChunkBackendTags.Cpu or DotLLM.ChunkReuse.Backends.ChunkBackendTags.Vulkan))
+        string vkStorage = Get("vk-storage", "f32");
+        if (vkStorage is not ("f32" or "f16"))
         {
-            Console.Error.WriteLine($"--backend must be cpu or vulkan; got '{backend}'");
+            Console.Error.WriteLine($"--vk-storage must be f32 or f16; got '{vkStorage}'");
+            return 2;
+        }
+        LabModel.VulkanTag = vkStorage == "f16" ? DotLLM.ChunkReuse.Backends.ChunkBackendTags.VulkanF16 : DotLLM.ChunkReuse.Backends.ChunkBackendTags.Vulkan;
+        string backend = Get("backend", DotLLM.ChunkReuse.Backends.ChunkBackendTags.Cpu);
+        if (backend is not (DotLLM.ChunkReuse.Backends.ChunkBackendTags.Cpu or DotLLM.ChunkReuse.Backends.ChunkBackendTags.Vulkan
+            or DotLLM.ChunkReuse.Backends.ChunkBackendTags.VulkanF16))
+        {
+            Console.Error.WriteLine($"--backend must be cpu, vulkan or vulkan-f16; got '{backend}'");
             return 2;
         }
         LabModel.SelectedBackend = backend;

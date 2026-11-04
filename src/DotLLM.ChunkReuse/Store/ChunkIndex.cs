@@ -426,8 +426,17 @@ public sealed partial class ChunkIndex
         }
     }
 
-    /// <summary>Test hook: runs inside <see cref="EvictStoreWideOrphans"/>, under the store lock, before the first delete.</summary>
-    internal static Action<IReadOnlyList<ChunkKey>>? BeforeOrphanDeletes { get; set; }
+    private static readonly AsyncLocal<Action<IReadOnlyList<ChunkKey>>?> s_beforeOrphanDeletes = new();
+
+    /// <summary>
+    /// Test hook (per async flow, like <c>ServerLedger.ProbeHook</c>): runs inside <see cref="EvictStoreWideOrphans"/>, under the
+    /// store lock, before the first delete. Flow-local so a parallel test's eviction pass never runs another test's hook.
+    /// </summary>
+    internal static Action<IReadOnlyList<ChunkKey>>? BeforeOrphanDeletes
+    {
+        get => s_beforeOrphanDeletes.Value;
+        set => s_beforeOrphanDeletes.Value = value;
+    }
 
     /// <summary>
     /// One eviction pass: takes the store lock, computes <see cref="StoreWideOrphans"/> and evicts them, all inside the one lock

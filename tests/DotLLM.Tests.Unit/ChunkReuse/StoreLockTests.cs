@@ -126,6 +126,32 @@ public sealed class StoreLockTests : IDisposable
         using IDisposable store = ChunkIndex.AcquireStoreLock(_root, TimeSpan.Zero);
     }
 
+    /// <summary>Starts <paramref name="work"/> without flowing this flow's async-locals (a parallel test is an unrelated flow).</summary>
+    private static Task RunOnUnrelatedFlow(Action work)
+    {
+        using (ExecutionContext.SuppressFlow()) return Task.Run(work);
+    }
+
+    [Fact]
+    public async Task BeforeOrphanDeletes_IsPerAsyncFlow_AParallelPassDoesNotRunIt()
+    {
+        var files = new FileChunkStore(_root);
+        files.Put(Key([7, 7]), Entry(7));
+        bool ran = false;
+        ChunkIndex.BeforeOrphanDeletes = _ => ran = true;
+        try
+        {
+            // A pass on another flow (a parallel test) must not see this flow's hook.
+            await RunOnUnrelatedFlow(() => ChunkIndex.EvictStoreWideOrphans(files, _root, Short)).ConfigureAwait(true);
+            Assert.False(ran);
+            ChunkIndex.EvictStoreWideOrphans(files, _root, Short); // this flow's own pass would run it (nothing left to evict)
+        }
+        finally
+        {
+            ChunkIndex.BeforeOrphanDeletes = null;
+        }
+    }
+
     [Fact]
     public void EvictionPass_HoldsStoreLock_PutTimesOut()
     {
