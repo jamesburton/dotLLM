@@ -37,6 +37,13 @@ void sincosRed(float a, out float c, out float s) {
     s = sin(r);
 }
 
+// F16 store rule: round to nearest even, saturate at +-65504 (never an infinity). Rotation preserves the pair norm, so a component can
+// reach sqrt(2) * 65504; a plain conversion would turn that into +-Inf. NaN passes through. Matches the F16 row-write rule on the host.
+float16_t toHalfRne(float x) {
+    if (isnan(x)) return float16_t(x);
+    return float16_t(clamp(x, -65504.0, 65504.0));
+}
+
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     uint halfRope = pc.ropeDim >> 1u;
@@ -59,6 +66,6 @@ void main() {
 
     float v0 = float(k[i0]);
     float v1 = float(k[i1]);
-    k[i0] = float16_t(v0 * c - v1 * s);
-    k[i1] = float16_t(v0 * s + v1 * c);
+    k[i0] = toHalfRne(v0 * c - v1 * s);
+    k[i1] = toHalfRne(v0 * s + v1 * c);
 }
