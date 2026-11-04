@@ -66,7 +66,7 @@ internal static class Common
     public static ModelHandle OpenModel(CliContext ctx, CliArgs args) =>
         ModelHandle.Open(ctx, args.Required("model"), args.Flag("strict-model-id"), Threads(args));
 
-    /// <summary>The chunker of <c>--chunker</c> (<c>symbol</c> default, or <c>fixed</c>) and <c>--chunk-tokens</c> (512).</summary>
+    /// <summary>The chunker of <c>--chunker</c> (<c>symbol</c> default, <c>fixed</c> or <c>lines</c>) and <c>--chunk-tokens</c> (512).</summary>
     public static IChunker Chunker(CliArgs args, ITokenizer tokenizer) => Chunker(args.Value("chunker") ?? "symbol", args, tokenizer);
 
     /// <summary>The named chunker with <c>--chunk-tokens</c>.</summary>
@@ -77,13 +77,14 @@ internal static class Common
         {
             "symbol" => new SymbolChunker(tokenizer, tokens),
             "fixed" => new FixedSizeChunker(tokenizer, tokens),
-            _ => throw new UsageException($"{args.Verb}: unknown chunker '{name}' (symbol|fixed)."),
+            "lines" => new LinesChunker(tokenizer, tokens),
+            _ => throw new UsageException($"{args.Verb}: unknown chunker '{name}' (symbol|fixed|lines)."),
         };
     }
 
-    /// <summary>The chunker kind name (<c>symbol</c>/<c>fixed</c>) validated, for a list option.</summary>
-    public static string CheckChunkerName(CliArgs args, string name) => name is "symbol" or "fixed"
-        ? name : throw new UsageException($"{args.Verb}: unknown chunker '{name}' (symbol|fixed).");
+    /// <summary>The chunker kind name (<c>symbol</c>/<c>fixed</c>/<c>lines</c>) validated, for a list option.</summary>
+    public static string CheckChunkerName(CliArgs args, string name) => name is "symbol" or "fixed" or "lines"
+        ? name : throw new UsageException($"{args.Verb}: unknown chunker '{name}' (symbol|fixed|lines).");
 
     /// <summary>Whether any selection criterion was given.</summary>
     public static bool HasSelection(CliArgs args) =>

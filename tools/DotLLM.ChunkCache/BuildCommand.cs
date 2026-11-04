@@ -96,7 +96,7 @@ internal static class BuildCommand
           Scans the source, chunks it, updates the store's index for this model and chunker, and encodes (CPU) every indexed
           chunk the store lacks. A rerun re-chunks only changed files and encodes only what is missing.
 
-          --chunker symbol|fixed      chunker (default symbol)       --chunk-tokens N   max tokens per chunk (default 512)
+          --chunker symbol|fixed|lines chunker (default symbol)       --chunk-tokens N   max tokens per chunk (default 512)
           --configuration C           MSBuild configuration for --solution (default Release)
           --path G --symbol S --hops H --since REF [--merge-base] --exclude G --budget T --max-per-hop N
                                       encode only the chunks this selection picks (the whole tree is still indexed);

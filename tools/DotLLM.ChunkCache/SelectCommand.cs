@@ -65,7 +65,7 @@ internal static class SelectCommand
           --since REF [--merge-base]  files changed since REF (or since the merge base of REF and HEAD), plus untracked
           --budget T                  token budget
           --order document|rank       output order (default document)    --include-text   include each chunk's text
-          --chunker symbol|fixed --chunk-tokens N --configuration C --json --show N (lines, default 40)
+          --chunker symbol|fixed|lines --chunk-tokens N --configuration C --json --show N (lines, default 40)
         """;
 
     public static int Run(CliContext ctx, CliArgs args)

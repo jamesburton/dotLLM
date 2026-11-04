@@ -64,7 +64,7 @@ internal static class StatusCommand
           --no-scan          check the store against the index only (edits since the last build are not seen)
           --strict           exit 3 when not up to date (CI)
           --list-missing     include every missing chunk in the JSON (text output always lists up to --show, default 40)
-          --chunker symbol|fixed --chunk-tokens N --configuration C --json
+          --chunker symbol|fixed|lines --chunk-tokens N --configuration C --json
         """;
 
     public static int Run(CliContext ctx, CliArgs args)
