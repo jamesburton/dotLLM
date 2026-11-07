@@ -11,6 +11,7 @@ namespace DotLLM.Tests.Unit.Models.Architectures;
 /// are byte-identical to the format's own conversion, attention reads them in place and agrees with the F32 kernel run on the
 /// dequantized rows, and the footprint shrinks by the format's ratio. Non-degenerate shape (2 KV heads, 8 query heads, hd 64).
 /// </summary>
+[Collection("CpuKvInt8Qk")] // the Q8_0 arm pins the exact-decode dot, so it toggles Attention.KvInt8QkEnabled (#1120)
 public sealed unsafe class CpuMtpKvFormatTests
 {
     private const int Hidden = 8, KvHeads = 2, HeadDim = 64, NumHeads = 8, Stride = KvHeads * HeadDim, Rows = 37;
@@ -104,7 +105,18 @@ public sealed unsafe class CpuMtpKvFormatTests
         var expected = new float[NumHeads * HeadDim];
         Attention.Execute(q.AsSpan(0, NumHeads * HeadDim), kd, vd, expected, 1, Rows, NumHeads, KvHeads, HeadDim, Rows - 1, (int?)null);
         var actual = new float[NumHeads * HeadDim];
-        st.AttendOver(q.AsSpan(0, NumHeads * HeadDim), actual, Rows, NumHeads, Rows - 1);
+        // Exact-decode reference arm: the int8 QK^T over Q8_0 rows quantizes Q and is gated separately
+        // (KvInt8QkAttentionTests.Int8Qk_ContiguousQ8Rows_HonoursExplicitScale, #1120).
+        bool savedInt8 = Attention.KvInt8QkEnabled;
+        Attention.KvInt8QkEnabled = false;
+        try
+        {
+            st.AttendOver(q.AsSpan(0, NumHeads * HeadDim), actual, Rows, NumHeads, Rows - 1);
+        }
+        finally
+        {
+            Attention.KvInt8QkEnabled = savedInt8;
+        }
 
         for (int i = 0; i < expected.Length; i++)
             Assert.True(MathF.Abs(expected[i] - actual[i]) <= 1e-5f, $"[{i}] ref {expected[i]} vs in-place {actual[i]}");
