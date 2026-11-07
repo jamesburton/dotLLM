@@ -1,3 +1,4 @@
+using System.Numerics.Tensors;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
@@ -7,14 +8,25 @@ namespace DotLLM.Engine.KvCache;
 
 /// <summary>
 /// Simple pre-allocated KV-cache. Stores per-layer K and V projections in contiguous
-/// FP32 buffers of shape <c>[maxSeqLen, numKvHeads * headDim]</c>, 64-byte aligned.
+/// buffers of shape <c>[maxSeqLen, numKvHeads * headDim]</c>, 64-byte aligned, in one element type:
+/// <see cref="DType.Float32"/> (exact rows; the reference / A-B baseline) or <see cref="DType.Float16"/>
+/// (half the bytes; the engine default for models that read it in place, #978 / #1107 rule 1). F32 rows
+/// written through <see cref="Update(TensorRef, TensorRef, ReadOnlySpan{int}, int)"/> are narrowed once at
+/// the store; attention reads the stored halves in place and accumulates in F32.
 /// A geometry with sliding windows (<see cref="KvGeometry.HasSlidingWindows"/>) keeps only the recent rows of those
 /// layers (<see cref="IWindowedKvCache"/>, issue #1169).
 /// </summary>
 public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowedKvCache
 {
     /// <inheritdoc/>
-    public bool SupportsExactF32PrefixCopy => _rows is null;
+    /// <remarks>Only an F32 cache without compact windows holds the exact rows a host-F32 prefix copy needs.</remarks>
+    public bool SupportsExactF32PrefixCopy => _rows is null && _elementType == DType.Float32;
+
+    /// <summary>Element type of the stored rows: <see cref="DType.Float32"/> or <see cref="DType.Float16"/>.</summary>
+    public DType ElementType => _elementType;
+
+    /// <summary>Bytes of one stored element (4 or 2).</summary>
+    public int ElementBytes => _elementBytes;
 
     private readonly nint[] _keys;   // [numLayers] pointers to K buffers
     private readonly nint[] _values; // [numLayers] pointers to V buffers
@@ -23,6 +35,8 @@ public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowed
     private readonly bool _uniform;      // _geom.IsUniform, hoisted for the hot path
     private readonly int _uniformStride; // _geom.UniformStride when _uniform; else 0
     private readonly SlidingWindowRows? _rows; // null unless the geometry has compact sliding-window layers
+    private readonly DType _elementType;
+    private readonly int _elementBytes;
     private int _maxSeqLen;
     private int _currentLength;
     private bool _disposed;
@@ -39,11 +53,11 @@ public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowed
         get
         {
             if (_rows is not null)
-                return _rows.AllocatedBytes(i => 2L * _geom.KvStrideOf(i) * sizeof(float));
+                return _rows.AllocatedBytes(i => 2L * _geom.KvStrideOf(i) * _elementBytes);
             long rows = 0;
             for (int i = 0; i < _numLayers; i++)
                 rows += _geom.KvStrideOf(i);
-            return rows * 2 * _maxSeqLen * sizeof(float);
+            return rows * 2 * _maxSeqLen * _elementBytes;
         }
     }
 
@@ -56,10 +70,11 @@ public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowed
     /// <param name="numKvHeads">Number of KV attention heads per layer.</param>
     /// <param name="headDim">Dimension per attention head.</param>
     /// <param name="maxSeqLen">Maximum number of positions this cache can hold.</param>
+    /// <param name="elementType">Stored element type: <see cref="DType.Float32"/> (default) or <see cref="DType.Float16"/>.</param>
     /// <exception cref="ArgumentOutOfRangeException">A dimension is not positive.</exception>
     /// <exception cref="OverflowException">The row stride or a layer's byte count overflows.</exception>
-    public SimpleKvCache(int numLayers, int numKvHeads, int headDim, int maxSeqLen)
-        : this(KvGeometry.Uniform(numLayers, numKvHeads, headDim), maxSeqLen)
+    public SimpleKvCache(int numLayers, int numKvHeads, int headDim, int maxSeqLen, DType? elementType = null)
+        : this(KvGeometry.Uniform(numLayers, numKvHeads, headDim), maxSeqLen, elementType)
     {
     }
 
@@ -71,16 +86,26 @@ public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowed
     /// </summary>
     /// <param name="geometry">Per-layer KV-cache geometry (see <see cref="KvGeometry.FromConfig(DotLLM.Core.Models.ModelConfig)"/>).</param>
     /// <param name="maxSeqLen">Maximum number of positions this cache can hold.</param>
+    /// <param name="elementType">
+    /// Stored element type: <see cref="DType.Float32"/> (default; exact rows, the parity baseline) or
+    /// <see cref="DType.Float16"/> (rows narrowed at the store, read in place by the dense attention kernels).
+    /// </param>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxSeqLen"/> is not positive.</exception>
+    /// <exception cref="ArgumentException"><paramref name="elementType"/> is neither F32 nor F16.</exception>
     /// <exception cref="OverflowException">A layer's buffer byte count does not fit in 64 bits.</exception>
-    public SimpleKvCache(KvGeometry geometry, int maxSeqLen)
+    public SimpleKvCache(KvGeometry geometry, int maxSeqLen, DType? elementType = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxSeqLen);
+        DType et = elementType ?? DType.Float32;
+        if (et != DType.Float32 && et != DType.Float16)
+            throw new ArgumentException($"SimpleKvCache stores F32 or F16 rows, not {et}.", nameof(elementType));
+        _elementType = et;
+        _elementBytes = et == DType.Float16 ? 2 : sizeof(float);
 
         // Validate before recording a layer count, so a rejected construction leaves the finalizer
         // nothing to walk. Window rows never exceed maxSeqLen, so this bounds every allocation below.
         for (int i = 0; i < geometry.LayerCount; i++)
-            _ = checked((long)maxSeqLen * geometry.KvStrideOf(i) * sizeof(float));
+            _ = checked((long)maxSeqLen * geometry.KvStrideOf(i) * _elementBytes);
 
         _numLayers = geometry.LayerCount;
         _geom = geometry;
@@ -96,7 +121,7 @@ public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowed
         for (int i = 0; i < _numLayers; i++)
         {
             int rows = _rows?.CapacityOf(i) ?? maxSeqLen;
-            nuint bufferBytes = (nuint)((long)rows * geometry.KvStrideOf(i) * sizeof(float));
+            nuint bufferBytes = (nuint)((long)rows * geometry.KvStrideOf(i) * _elementBytes);
             _keys[i] = (nint)NativeMemory.AlignedAlloc(bufferBytes, 64);
             _values[i] = (nint)NativeMemory.AlignedAlloc(bufferBytes, 64);
         }
@@ -106,25 +131,38 @@ public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowed
     ~SimpleKvCache() => Dispose(disposing: false);
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// Source rows are host F32 (the projections) or host F16 (another F16 cache's rows, e.g. a KV handoff); each is
+    /// converted once to this cache's <see cref="ElementType"/> at the store (F32 -> F16 rounds to nearest even).
+    /// </remarks>
     public void Update(TensorRef keys, TensorRef values, ReadOnlySpan<int> positions, int layerIndex)
     {
         int seqLen = positions.Length;
         int maxPos = -1;
 
-        float* kSrc = (float*)keys.DataPointer;
-        float* vSrc = (float*)values.DataPointer;
-        float* kDst = (float*)_keys[layerIndex];
-        float* vDst = (float*)_values[layerIndex];
+        if (keys.DType != values.DType || (keys.DType != DType.Float32 && keys.DType != DType.Float16))
+            throw new ArgumentException(
+                $"SimpleKvCache.Update takes host F32 or F16 K/V rows of one type, got K {keys.DType} / V {values.DType}.");
+        if (keys.DeviceId != -1 || values.DeviceId != -1)
+            throw new ArgumentException("SimpleKvCache.Update takes host rows (DeviceId -1).");
+        bool srcF16 = keys.DType == DType.Float16;
+        int srcElemBytes = srcF16 ? 2 : sizeof(float);
+
+        byte* kSrc = (byte*)keys.DataPointer;
+        byte* vSrc = (byte*)values.DataPointer;
+        byte* kDst = (byte*)_keys[layerIndex];
+        byte* vDst = (byte*)_values[layerIndex];
 
         int stride = _uniform ? _uniformStride : _geom.KvStrideOf(layerIndex);
-        int rowBytes = stride * sizeof(float);
+        int rowBytes = stride * _elementBytes;
+        int srcRowBytes = stride * srcElemBytes;
 
         int rowBase = 0;
         if (_rows is not null && _rows.IsWindowed(layerIndex))
         {
             PrepareWindow(positions, layerIndex, rowBytes);
-            kDst = (float*)_keys[layerIndex];
-            vDst = (float*)_values[layerIndex];
+            kDst = (byte*)_keys[layerIndex];
+            vDst = (byte*)_values[layerIndex];
             rowBase = _rows.BaseOf(layerIndex);
         }
 
@@ -138,20 +176,26 @@ public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowed
             if (pos > maxPos) maxPos = pos;
             long row = pos - rowBase;
 
-            Buffer.MemoryCopy(
-                kSrc + i * stride,
-                kDst + row * stride,
-                rowBytes, rowBytes);
-
-            Buffer.MemoryCopy(
-                vSrc + i * stride,
-                vDst + row * stride,
-                rowBytes, rowBytes);
+            StoreRow(kSrc + (long)i * srcRowBytes, kDst + row * rowBytes, stride, srcF16, rowBytes);
+            StoreRow(vSrc + (long)i * srcRowBytes, vDst + row * rowBytes, stride, srcF16, rowBytes);
         }
 
         int newLength = maxPos + 1;
         if (newLength > _currentLength)
             _currentLength = newLength;
+    }
+
+    /// <summary>Copies or converts one row of <paramref name="elements"/> values into this cache's element type.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void StoreRow(byte* src, byte* dst, int elements, bool srcF16, int dstRowBytes)
+    {
+        bool dstF16 = _elementType == DType.Float16;
+        if (srcF16 == dstF16)
+            Buffer.MemoryCopy(src, dst, dstRowBytes, dstRowBytes);
+        else if (dstF16)
+            TensorPrimitives.ConvertToHalf(new ReadOnlySpan<float>(src, elements), new Span<Half>(dst, elements));
+        else
+            TensorPrimitives.ConvertToSingle(new ReadOnlySpan<Half>(src, elements), new Span<float>(dst, elements));
     }
 
     /// <inheritdoc/>
@@ -166,12 +210,12 @@ public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowed
     /// <inheritdoc/>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public TensorRef GetKeysRef(int layerIndex)
-        => new(LiveRows(layerIndex), _uniform ? _uniformStride : _geom.KvStrideOf(layerIndex), DType.Float32, -1, _keys[layerIndex]);
+        => new(LiveRows(layerIndex), _uniform ? _uniformStride : _geom.KvStrideOf(layerIndex), _elementType, -1, _keys[layerIndex]);
 
     /// <inheritdoc/>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public TensorRef GetValuesRef(int layerIndex)
-        => new(LiveRows(layerIndex), _uniform ? _uniformStride : _geom.KvStrideOf(layerIndex), DType.Float32, -1, _values[layerIndex]);
+        => new(LiveRows(layerIndex), _uniform ? _uniformStride : _geom.KvStrideOf(layerIndex), _elementType, -1, _values[layerIndex]);
 
     /// <inheritdoc/>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -196,7 +240,7 @@ public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowed
     public ITensor GetKeys(int layerIndex)
     {
         var shape = new TensorShape(LiveRows(layerIndex), _uniform ? _uniformStride : _geom.KvStrideOf(layerIndex));
-        return new TensorView(shape, DType.Float32, -1, _keys[layerIndex]);
+        return new TensorView(shape, _elementType, -1, _keys[layerIndex]);
     }
 
     /// <summary>
@@ -208,16 +252,20 @@ public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowed
     int IPerLayerKvCache.LayerCount => _numLayers;
 
     /// <summary>
-    /// Per-row stride (<c>numKvHeads * headDim</c>, FP32 elements) of layer 0. For a
+    /// Per-row stride (<c>numKvHeads * headDim</c>, elements) of layer 0. For a
     /// per-layer (Gemma-4) geometry use <see cref="KvStrideOf(int)"/> instead.
     /// </summary>
     public int KvStride => _uniform ? _uniformStride : _geom.KvStrideOf(0);
 
     /// <summary>
-    /// Per-row stride (FP32 elements) for <paramref name="layerIndex"/>. Equals
+    /// Per-row stride (elements) for <paramref name="layerIndex"/>. Equals
     /// <see cref="KvStride"/> for every uniform model; differs per layer for Gemma-4.
     /// </summary>
     public int KvStrideOf(int layerIndex) => _geom.KvStrideOf(layerIndex);
+
+    /// <summary>Bytes of one stored K (or V) row of <paramref name="layerIndex"/>: <see cref="KvStrideOf"/> x <see cref="ElementBytes"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public int KvRowBytesOf(int layerIndex) => _geom.KvStrideOf(layerIndex) * _elementBytes;
 
     /// <summary>
     /// Returns a <see cref="ReadOnlySpan{T}"/> over the contiguous FP32 keys
@@ -230,6 +278,7 @@ public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowed
         if ((uint)layerIndex >= (uint)_numLayers)
             throw new ArgumentOutOfRangeException(nameof(layerIndex));
         ThrowIfWindowed(layerIndex);
+        ThrowIfNotF32();
         int floats = _currentLength * (_uniform ? _uniformStride : _geom.KvStrideOf(layerIndex));
         return new ReadOnlySpan<float>((void*)_keys[layerIndex], floats);
     }
@@ -243,6 +292,7 @@ public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowed
         if ((uint)layerIndex >= (uint)_numLayers)
             throw new ArgumentOutOfRangeException(nameof(layerIndex));
         ThrowIfWindowed(layerIndex);
+        ThrowIfNotF32();
         int floats = _currentLength * (_uniform ? _uniformStride : _geom.KvStrideOf(layerIndex));
         return new ReadOnlySpan<float>((void*)_values[layerIndex], floats);
     }
@@ -252,7 +302,7 @@ public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowed
     public ITensor GetValues(int layerIndex)
     {
         var shape = new TensorShape(LiveRows(layerIndex), _uniform ? _uniformStride : _geom.KvStrideOf(layerIndex));
-        return new TensorView(shape, DType.Float32, -1, _values[layerIndex]);
+        return new TensorView(shape, _elementType, -1, _values[layerIndex]);
     }
 
     /// <summary>
@@ -294,6 +344,14 @@ public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowed
         _currentLength = length;
     }
 
+    private void ThrowIfNotF32()
+    {
+        if (_elementType != DType.Float32)
+            throw new NotSupportedException(
+                $"This SimpleKvCache stores {_elementType} rows; KeysSpan/ValuesSpan expose F32 rows only. Read GetKeysRef/GetValuesRef "
+                + "(ElementType tells the format) or build the cache with DType.Float32 for host-F32 consumers.");
+    }
+
     private void ThrowIfWindowed(int layerIndex)
     {
         if (_rows is not null && _rows.IsWindowed(layerIndex))
@@ -313,8 +371,8 @@ public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowed
             // Window buffers do not depend on the context length.
             if (_rows is not null && _rows.IsWindowed(i)) continue;
             long stride = _geom.KvStrideOf(i);
-            nuint newBytes = (nuint)(maxLength * stride * sizeof(float));
-            nuint keepBytes = (nuint)(_currentLength * stride * sizeof(float));
+            nuint newBytes = (nuint)(maxLength * stride * _elementBytes);
+            nuint keepBytes = (nuint)(_currentLength * stride * _elementBytes);
             _keys[i] = Regrow(_keys[i], newBytes, keepBytes);
             _values[i] = Regrow(_values[i], newBytes, keepBytes);
         }

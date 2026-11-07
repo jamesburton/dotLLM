@@ -270,7 +270,8 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                     // THE shared per-architecture CPU dispatch (#135) — routes hybrid
                     // architectures (Nemotron-H, Qwen3MoeHybrid) to their dedicated loaders.
                     model = ModelLoader.CreateCpuModelFromGguf(gguf, config, threading);
-                    kvFactory = size => new SimpleKvCache(KvGeometry.FromConfig(config, model.SupportsCompactSlidingKv), size);
+                    // Engine default storage (F16 for models that read it in place; DOTLLM_CPU_KV=f32|q8_0 overrides, #978/#1120).
+                    kvFactory = size => CpuKvDefaults.Create(model, KvGeometry.FromConfig(config, model.SupportsCompactSlidingKv), size);
                     deviceLabel = $"cpu-{threading.EffectiveThreadCount}t";
                     break;
 

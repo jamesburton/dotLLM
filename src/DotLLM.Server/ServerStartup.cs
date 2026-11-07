@@ -724,6 +724,14 @@ public static class ServerStartup
                 DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, model?.SupportsCompactSlidingKv == true), size,
                 kvConfig.KeyDType, kvConfig.ValueDType, kvConfig.MixedPrecisionWindowSize);
         }
+        else if (CpuKvDefaults.TryFromExplicitTexts(options.CacheTypeK, options.CacheTypeV, out var cpuKvMode))
+        {
+            // Explicit f16 / f32 on the CPU engine cache (#978): the option wins over DOTLLM_CPU_KV and the F16 default.
+            var cpuModel = model;
+            kvFactory = (cfg, size) => CpuKvDefaults.Create(cpuModel,
+                DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, cpuModel.SupportsCompactSlidingKv), size, cpuKvMode);
+            Console.WriteLine($"[dotllm] CPU KV-cache storage: {CpuKvDefaults.Label(CpuKvDefaults.Effective(cpuModel, cpuKvMode))}");
+        }
         else if (kvConfig.IsTurboQuant)
         {
             Console.WriteLine($"[dotllm] Using TurboQuant KV-cache ({kvConfig.TurboQuantBits}-bit, data-oblivious" +

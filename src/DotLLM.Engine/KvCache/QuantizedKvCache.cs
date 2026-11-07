@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Tensors;
+using DotLLM.Cpu.Kernels;
 
 namespace DotLLM.Engine.KvCache;
 
@@ -432,86 +433,18 @@ public sealed unsafe class QuantizedKvCache : IQuantizedKvCache, IPerLayerKvCach
     };
 
     /// <summary>
-    /// Quantizes a single FP32 row to Q8_0 or Q4_0. Simple scalar implementation
-    /// since this runs once per eviction (not on the hot attention path).
+    /// Quantizes a single FP32 row to Q8_0 or Q4_0 through the shared CPU KV quantizers. Q8_0 rows follow the
+    /// audited activation-quantizer contract (#1340: <c>d = amax / 127</c> IEEE, <c>id = 1 / d</c> IEEE,
+    /// round-half-even, clamp to +-127), the same quantizer the int8 QK^T applies to Q (#1120), so K and Q
+    /// blocks are produced by one rounding rule.
     /// </summary>
     [SkipLocalsInit]
     private static void QuantizeRow(float* src, byte* dest, int elementCount, KvCacheDType dtype)
     {
         if (dtype == KvCacheDType.F32) return; // no-op
         if (dtype == KvCacheDType.Q8_0)
-            QuantizeRowQ8_0(src, dest, elementCount);
+            KvQuantize.F32ToQ8_0(src, dest, elementCount);
         else
-            QuantizeRowQ4_0(src, dest, elementCount);
-    }
-
-    [SkipLocalsInit]
-    private static void QuantizeRowQ8_0(float* src, byte* dest, int elementCount)
-    {
-        int blockCount = elementCount / BlockSize;
-        for (int block = 0; block < blockCount; block++)
-        {
-            float* bs = src + block * BlockSize;
-            byte* bd = dest + block * Q8_0BlockBytes;
-
-            float maxAbs = 0;
-            for (int i = 0; i < BlockSize; i++)
-            {
-                float abs = MathF.Abs(bs[i]);
-                if (abs > maxAbs) maxAbs = abs;
-            }
-
-            float scale = maxAbs / 127.0f;
-            Unsafe.WriteUnaligned(bd, (Half)scale);
-            sbyte* qs = (sbyte*)(bd + 2);
-
-            if (scale == 0)
-            {
-                for (int i = 0; i < BlockSize; i++) qs[i] = 0;
-            }
-            else
-            {
-                float invScale = 1.0f / scale;
-                for (int i = 0; i < BlockSize; i++)
-                    qs[i] = (sbyte)Math.Clamp((int)MathF.Round(bs[i] * invScale), -127, 127);
-            }
-        }
-    }
-
-    [SkipLocalsInit]
-    private static void QuantizeRowQ4_0(float* src, byte* dest, int elementCount)
-    {
-        int blockCount = elementCount / BlockSize;
-        for (int block = 0; block < blockCount; block++)
-        {
-            float* bs = src + block * BlockSize;
-            byte* bd = dest + block * Q4_0BlockBytes;
-
-            float maxAbs = 0;
-            for (int i = 0; i < BlockSize; i++)
-            {
-                float abs = MathF.Abs(bs[i]);
-                if (abs > maxAbs) maxAbs = abs;
-            }
-
-            float d = maxAbs / 7.0f;
-            Unsafe.WriteUnaligned(bd, (Half)d);
-            byte* qs = bd + 2;
-
-            if (d == 0)
-            {
-                for (int j = 0; j < 16; j++) qs[j] = 0x88;
-            }
-            else
-            {
-                float invD = 1.0f / d;
-                for (int j = 0; j < 16; j++)
-                {
-                    int lo = Math.Clamp((int)MathF.Round(bs[2 * j] * invD) + 8, 0, 15);
-                    int hi = Math.Clamp((int)MathF.Round(bs[2 * j + 1] * invD) + 8, 0, 15);
-                    qs[j] = (byte)((hi << 4) | lo);
-                }
-            }
-        }
+            KvQuantize.F32ToQ4_0(src, dest, elementCount);
     }
 }

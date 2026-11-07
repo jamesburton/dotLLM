@@ -1698,7 +1698,8 @@ public sealed partial class TextGenerator
             // KvGeometry.FromConfig is byte-identical to the scalar
             // (NumLayers, NumKvHeads, HeadDim) form for every uniform model and
             // supplies distinct per-layer strides for Gemma-4 (sliding vs global).
-            : new SimpleKvCache(
+            // Storage: F16 rows for models that read them in place, else F32; DOTLLM_CPU_KV overrides (#978, #1120).
+            : CpuKvDefaults.Create(_model,
                 Core.Attention.KvGeometry.FromConfig(_model.Config, _model.SupportsCompactSlidingKv),
                 cacheSize);
     }
@@ -2333,7 +2334,7 @@ public sealed partial class TextGenerator
         if (_draftKvCacheFactory != null)
             return _draftKvCacheFactory(_draftModel!.Config, cacheSize);
 
-        return new SimpleKvCache(
+        return CpuKvDefaults.Create(_draftModel!,
             Core.Attention.KvGeometry.FromConfig(_draftModel!.Config, _draftModel.SupportsCompactSlidingKv),
             cacheSize);
     }

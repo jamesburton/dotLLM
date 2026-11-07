@@ -966,6 +966,23 @@ public static class Attention
 
     // ──────────────────── Tiled attention over cached KV rows (quantized, ring, paged) ────────────────────
 
+    /// <summary>Largest head dimension the int8 QK^T path handles (bounds the per-worker quantized-Q scratch).</summary>
+    private const int MaxInt8QkHeadDim = 512;
+
+    /// <summary>Environment variable; <c>0</c> turns <see cref="KvInt8QkEnabled"/> off (the F32-dequant reference arm).</summary>
+    public const string KvInt8QkEnvVar = "DOTLLM_CPU_KV_INT8_QK";
+
+    /// <summary>
+    /// Score <c>Q·K^T</c> over Q8_0 K rows with an integer dot straight off the stored blocks (#1120): Q is quantized once
+    /// per query row and head group to Q8_0 with the audited CPU quantizer (<see cref="MatMul.QuantizeF32ToQ8_0"/>, the
+    /// #1340 contract), each K block contributes <c>d_k * d_q * sum(q_i * k_i)</c> accumulated in F32, and no K row is
+    /// widened to scratch. Softmax, its running max / sum and the P·V accumulation stay F32. Default on; the F32-dequant
+    /// dot is the reference arm (<c>DOTLLM_CPU_KV_INT8_QK=0</c>). Applies to every tiled path whose K segment is Q8_0
+    /// (quantized cache, Q8_0 paged blocks, Q8_0 contiguous rows); F16/F32/Q4_0 K segments are unaffected.
+    /// </summary>
+    public static bool KvInt8QkEnabled { get; set; } =
+        Environment.GetEnvironmentVariable(KvInt8QkEnvVar) is not ("0" or "false" or "off");
+
     /// <summary>Element format of a cached K or V row, decoded one head slice at a time into F32 scratch.</summary>
     public enum KvRowFormat : byte
     {
@@ -1197,6 +1214,19 @@ public static class Attention
                                                     float* output, int seqQ, int seqKv, int numHeads, int numKvHeads,
                                                     int headDim, int positionOffset, ComputeThreadPool? pool,
                                                     int? slidingWindowSize = null)
+        => ExecuteContiguousRows(q, keys, values, format, rowBytes, output, seqQ, seqKv, numHeads, numKvHeads, headDim,
+                                 positionOffset, 1.0f / MathF.Sqrt(headDim), pool, slidingWindowSize, 0f, null);
+
+    /// <summary>
+    /// <see cref="ExecuteContiguousRows(float*, byte*, byte*, KvRowFormat, int, float*, int, int, int, int, int, int, ComputeThreadPool?, int?)"/>
+    /// with a caller-provided score scale, Gemma soft-cap and gpt-oss sink logits: the form the dense model's cached
+    /// attention takes over an F16 <c>SimpleKvCache</c> (#978), reading the halves in place with F32 accumulation.
+    /// </summary>
+    [SkipLocalsInit]
+    public static unsafe void ExecuteContiguousRows(float* q, byte* keys, byte* values, KvRowFormat format, int rowBytes,
+                                                    float* output, int seqQ, int seqKv, int numHeads, int numKvHeads,
+                                                    int headDim, int positionOffset, float scale, ComputeThreadPool? pool,
+                                                    int? slidingWindowSize, float softCap, float[]? sinks)
     {
         ValidateHeads(numHeads, numKvHeads, headDim);
         if (seqQ <= 0 || seqKv <= 0 || positionOffset < 0 || (long)positionOffset + seqQ > seqKv)
@@ -1209,11 +1239,11 @@ public static class Attention
             V0 = KvRows.Create(values, rowBytes, format, headDim),
             Split = seqKv,
             SeqKv = seqKv,
-            Scale = 1.0f / MathF.Sqrt(headDim),
+            Scale = scale,
             OneShot = true,
         };
         RunTiled(ref ctx, q, output, seqQ, numHeads, numKvHeads, headDim, positionOffset, pool,
-                 slidingWindowSize, 0f, null);
+                 slidingWindowSize, softCap, sinks);
     }
 
     private static void ValidateHeads(int numHeads, int numKvHeads, int headDim)
@@ -1251,6 +1281,9 @@ public static class Attention
         ctx.TileSize = ComputeTileSize(headDim);
         ctx.SlidingWindowSize = slidingWindowSize ?? 0;
         ctx.SoftCap = softCap;
+        // Integer QK^T applies only where a K segment is Q8_0 and the head fits the quantized-Q scratch.
+        ctx.Int8Qk = KvInt8QkEnabled && headDim % KvQuantize.BlockSize == 0 && headDim <= MaxInt8QkHeadDim
+            && (ctx.K0.Format == KvRowFormat.Q8_0 || (ctx.Split < ctx.SeqKv && ctx.K1.Format == KvRowFormat.Q8_0));
 
         fixed (float* sinksPtr = sinks)
         fixed (TiledKvCtx* ctxPtr = &ctx)
@@ -1296,6 +1329,8 @@ public static class Attention
         /// path does, so F32 paged rows reproduce it bit for bit (#530). The quantized-cache path keeps tiling every row.
         /// </summary>
         public bool OneShot;
+        /// <summary>Score Q8_0 K segments with the integer dot (<see cref="KvInt8QkEnabled"/>, resolved per call).</summary>
+        public bool Int8Qk;
     }
 
     /// <summary>Query heads sharing one KV head that are processed together, so each cached row is decoded once for all of them.</summary>
@@ -1313,13 +1348,16 @@ public static class Attention
         int scoreStride = ctx.OneShot ? OneShotMaxKeys : MaxTileSize;
         float* scores = stackalloc float[MaxGroupHeads * scoreStride];
         float* rowScratch = stackalloc float[ctx.HeadDim];
+        // Quantized Q for the int8 QK^T: one Q8_0 row per head of the group (headDim / 32 blocks each); null = F32 dot.
+        byte* qQuantBuf = stackalloc byte[MaxGroupHeads * (MaxInt8QkHeadDim / KvQuantize.BlockSize) * KvQuantize.Q8_0BlockBytes];
+        byte* qQuant = ctx.Int8Qk ? qQuantBuf : null;
 
         for (int h = startHead; h < endHead;)
         {
             // Run of consecutive heads on the same KV head (capped), never crossing the worker's range.
             int groupEnd = Math.Min(endHead, (h / ctx.GroupSize + 1) * ctx.GroupSize);
             int count = Math.Min(MaxGroupHeads, groupEnd - h);
-            ExecuteHeadGroup(ref ctx, h, count, scores, scoreStride, rowScratch);
+            ExecuteHeadGroup(ref ctx, h, count, scores, scoreStride, rowScratch, qQuant);
             h += count;
         }
     }
@@ -1332,7 +1370,7 @@ public static class Attention
     /// </summary>
     [SkipLocalsInit]
     private static unsafe void ExecuteHeadGroup(ref TiledKvCtx ctx, int firstHead, int count, float* scores, int scoreStride,
-                                                float* rowScratch)
+                                                float* rowScratch, byte* qQuant)
     {
         int headDim = ctx.HeadDim;
         int kvHeadIdx = firstHead / ctx.GroupSize;
@@ -1350,14 +1388,19 @@ public static class Attention
             int visibleStart = window > 0 ? Math.Max(0, ctx.PositionOffset + i - window + 1) : 0;
             if (visibleStart >= visibleEnd) continue;
 
+            // The group's heads are contiguous in the query row, so one call quantizes all `count` Q8_0 rows; head g's
+            // blocks start at g * (headDim / 32) * 34. Done once per query row, whatever the segment split.
+            if (qQuant != null)
+                MatMul.QuantizeF32ToQ8_0(q, qQuant, count * headDim);
+
             int split = Math.Clamp(ctx.Split, visibleStart, visibleEnd);
             if (ctx.OneShot && visibleEnd - visibleStart <= OneShotMaxKeys)
             {
                 // Mirrors OneShotRow per head: score every visible key, soft-cap, softmax, then accumulate.
                 int n = visibleEnd - visibleStart;
                 int mid = split - visibleStart;
-                ScoreRows(in ctx.K0, visibleStart, split, kvHeadIdx, q, count, scores, scoreStride, rowScratch, ctx.Scale, headDim);
-                ScoreRows(in ctx.K1, split, visibleEnd, kvHeadIdx, q, count, scores + mid, scoreStride, rowScratch, ctx.Scale, headDim);
+                ScoreRows(in ctx.K0, visibleStart, split, kvHeadIdx, q, qQuant, count, scores, scoreStride, rowScratch, ctx.Scale, headDim);
+                ScoreRows(in ctx.K1, split, visibleEnd, kvHeadIdx, q, qQuant, count, scores + mid, scoreStride, rowScratch, ctx.Scale, headDim);
                 for (int g = 0; g < count; g++)
                 {
                     var row = new Span<float>(scores + g * scoreStride, n);
@@ -1385,9 +1428,9 @@ public static class Attention
                 sumExp[g] = hasSink ? 1f : 0f;
             }
 
-            AttendSegment(in ctx.K0, in ctx.V0, visibleStart, split, kvHeadIdx, q, outRows, count,
+            AttendSegment(in ctx.K0, in ctx.V0, visibleStart, split, kvHeadIdx, q, qQuant, outRows, count,
                           scores, scoreStride, rowScratch, ref ctx, maxSoFar, sumExp);
-            AttendSegment(in ctx.K1, in ctx.V1, split, visibleEnd, kvHeadIdx, q, outRows, count,
+            AttendSegment(in ctx.K1, in ctx.V1, split, visibleEnd, kvHeadIdx, q, qQuant, outRows, count,
                           scores, scoreStride, rowScratch, ref ctx, maxSoFar, sumExp);
 
             for (int g = 0; g < count; g++)
@@ -1404,7 +1447,7 @@ public static class Attention
     /// <summary>Online-softmax accumulation of keys <c>[start, end)</c> of one segment, for each head of the group.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe void AttendSegment(in KvRows k, in KvRows v, int start, int end, int kvHeadIdx,
-                                             float* q, float* outRows, int count, float* scores, int scoreStride,
+                                             float* q, byte* qQuant, float* outRows, int count, float* scores, int scoreStride,
                                              float* rowScratch, ref TiledKvCtx ctx, float* maxSoFar, float* sumExp)
     {
         int headDim = ctx.HeadDim;
@@ -1415,7 +1458,7 @@ public static class Attention
         {
             int tileLen = Math.Min(tileSize, end - tileBase);
 
-            ScoreRows(in k, tileBase, tileBase + tileLen, kvHeadIdx, q, count, scores, scoreStride, rowScratch, ctx.Scale, headDim);
+            ScoreRows(in k, tileBase, tileBase + tileLen, kvHeadIdx, q, qQuant, count, scores, scoreStride, rowScratch, ctx.Scale, headDim);
 
             for (int g = 0; g < count; g++)
             {
@@ -1447,15 +1490,34 @@ public static class Attention
 
     /// <summary>
     /// <c>scores[g * scoreStride + j] = dot(q_g, K[start + j]) * scale</c> for keys <c>[start, end)</c> and each of the
-    /// <paramref name="count"/> heads; each K row is decoded once and paged blocks are resolved once per run.
+    /// <paramref name="count"/> heads; each K row is decoded once and paged blocks are resolved once per run. When the
+    /// segment is Q8_0 and <paramref name="qQuant"/> holds the group's quantized queries, the dot is the integer
+    /// <see cref="MatMul.VecDotQ8_0Row"/> over the stored blocks (no K decode, <see cref="KvInt8QkEnabled"/>).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void ScoreRows(in KvRows k, int start, int end, int kvHeadIdx, float* q, int count,
+    private static unsafe void ScoreRows(in KvRows k, int start, int end, int kvHeadIdx, float* q, byte* qQuant, int count,
                                          float* scores, int scoreStride, float* rowScratch, float scale, int headDim)
     {
         long headOffset = (long)kvHeadIdx * k.HeadBytes;
         int rowBytes = k.RowBytes;
         KvRowFormat format = k.Format;
+        if (format == KvRowFormat.Q8_0 && qQuant != null)
+        {
+            // Head g's quantized query is headBlocks consecutive Q8_0 blocks; a K head slice is the same count of blocks.
+            int headBlocks = headDim / KvQuantize.BlockSize;
+            int qHeadBytes = headBlocks * KvQuantize.Q8_0BlockBytes;
+            for (int j = 0, n = end - start; j < n;)
+            {
+                byte* row = k.Run(start + j, n - j, out int run) + headOffset;
+                for (int r = 0; r < run; r++, j++, row += rowBytes)
+                {
+                    for (int g = 0; g < count; g++)
+                        scores[g * scoreStride + j] = MatMul.VecDotQ8_0Row(row, qQuant + g * qHeadBytes, headBlocks) * scale;
+                }
+            }
+            return;
+        }
+
         for (int j = 0, n = end - start; j < n;)
         {
             byte* row = k.Run(start + j, n - j, out int run) + headOffset;

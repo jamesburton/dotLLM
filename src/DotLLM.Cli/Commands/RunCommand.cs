@@ -853,6 +853,13 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, model?.SupportsCompactSlidingKv == true), size,
                     kvConfig.KeyDType, kvConfig.ValueDType, kvConfig.MixedPrecisionWindowSize);
             }
+            else if (DotLLM.Engine.KvCache.CpuKvDefaults.TryFromExplicitTexts(kvStorageRequest.KeyText, kvStorageRequest.ValueText, out var cpuKvMode))
+            {
+                // Explicit f16 / f32 on the CPU engine cache (#978): the flag wins over DOTLLM_CPU_KV and the F16 default.
+                var cpuModel = model;
+                kvFactory = (cfg, size) => DotLLM.Engine.KvCache.CpuKvDefaults.Create(cpuModel,
+                    DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, cpuModel.SupportsCompactSlidingKv), size, cpuKvMode);
+            }
 
             // Load speculative draft model if requested
             IModel? draftModel = null;

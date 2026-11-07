@@ -941,9 +941,15 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel
     /// <remarks>Every cached read goes through <see cref="AttendCachedF32"/> or the quantized kernel, which both apply the row base.</remarks>
     public bool SupportsCompactSlidingKv => true;
 
+    /// <inheritdoc/>
+    /// <remarks>Every cached read goes through <see cref="AttendCachedF32"/>, which reads F16 rows in place (#978).</remarks>
+    public bool SupportsF16KvCache => true;
+
     /// <summary>
-    /// Causal attention of <paramref name="seqQ"/> queries over the F32 rows cached for <paramref name="cacheLayer"/>,
-    /// or over an <see cref="IPagedKvCache"/>'s blocks in place (F16/Q8_0, no staging). Applies a compact sliding-window cache's row base (<see cref="IWindowedKvCache"/>, #1169): the kernel sees rows
+    /// Causal attention of <paramref name="seqQ"/> queries over the rows cached for <paramref name="cacheLayer"/>: F32 rows
+    /// through the contiguous kernel, F16 rows (an F16 <see cref="DotLLM.Core.Tensors.DType.Float16"/> <c>SimpleKvCache</c>,
+    /// #978) read in place with F32 accumulation, or an <see cref="IPagedKvCache"/>'s blocks in place (F16/Q8_0, no staging).
+    /// Applies a compact sliding-window cache's row base (<see cref="IWindowedKvCache"/>, #1169): the kernel sees rows
     /// <c>[base, CurrentLength)</c> and a query offset shifted by the same base.
     /// </summary>
     private void AttendCachedF32(float* q, IKvCache kvCache, int cacheLayer, float* output, int seqQ, int positionOffset,
@@ -960,6 +966,14 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel
         int rowBase = (kvCache as IWindowedKvCache)?.RowBaseOf(cacheLayer) ?? 0;
         var cachedK = kvCache.GetKeysRef(cacheLayer);
         var cachedV = kvCache.GetValuesRef(cacheLayer);
+        if (cachedK.DType == DType.Float16)
+        {
+            // F16 rows (#978): no F32 copy of the history; each K/V head slice is widened in registers / per-row scratch.
+            Attention.ExecuteContiguousRows(q, (byte*)cachedK.DataPointer, (byte*)cachedV.DataPointer, Attention.KvRowFormat.F16,
+                cachedK.Dim1 * 2, output, seqQ, kvCache.CurrentLength - rowBase, numHeads, numKvHeads, headDim,
+                positionOffset - rowBase, scale, _threadPool, slidingWindow, softCap, sinks);
+            return;
+        }
         Attention.Execute(q, (float*)cachedK.DataPointer, (float*)cachedV.DataPointer, output,
             seqQ, kvCache.CurrentLength - rowBase, numHeads, numKvHeads, headDim, positionOffset - rowBase, scale,
             _threadPool, slidingWindow, softCap, AttentionMaskMode.Causal, 0, sinks);

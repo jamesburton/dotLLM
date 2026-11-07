@@ -247,6 +247,14 @@ public interface IModel : IDisposable
     bool SupportsCompactSlidingKv => false;
 
     /// <summary>
+    /// <see langword="true"/> when every cached-attention read in this model accepts F16 K/V rows from a
+    /// <c>SimpleKvCache</c> built with <c>DType.Float16</c> (read in place, F32 accumulation), so the engine may
+    /// allocate that half-size cache by default (#978, #1107 rule 1). Default <see langword="false"/>: the model
+    /// reads cached rows as F32 pointers and must be given an F32 cache.
+    /// </summary>
+    bool SupportsF16KvCache => false;
+
+    /// <summary>
     /// Re-zeroes any <em>model-owned</em> recurrent state, so the next <c>Forward</c> that does not
     /// carry a caller-threaded state container starts a genuinely fresh sequence.
     /// </summary>

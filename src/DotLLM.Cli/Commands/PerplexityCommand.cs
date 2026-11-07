@@ -4,6 +4,7 @@ using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Evaluation;
 using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
 using DotLLM.Engine;
 using DotLLM.Engine.Evaluation;
 using DotLLM.Engine.KvCache;
@@ -128,7 +129,7 @@ internal sealed class PerplexityCommand : AsyncCommand<PerplexityCommand.Setting
         public float? YarnAttnFactor { get; set; }
 
         [CommandOption("--kv-cache")]
-        [Description("KV-cache storage format for perplexity scoring: 'none' (cacheless, exact K/V baseline — the default), 'f32' (FP32 cache), 'q8_0', 'q4_0'. When set, the forward pass reads K/V from the cache, so perplexity reflects the quantization quality of KV storage.")]
+        [Description("KV-cache storage format for perplexity scoring: 'none' (cacheless, exact K/V baseline — the default), 'f32' (FP32 cache), 'f16' (the engine's default half-size rows, dense models), 'q8_0', 'q4_0'. When set, the forward pass reads K/V from the cache, so perplexity reflects the quantization quality of KV storage.")]
         [DefaultValue("none")]
         public string KvCache { get; set; } = "none";
 
@@ -425,8 +426,15 @@ internal sealed class PerplexityCommand : AsyncCommand<PerplexityCommand.Setting
             var geom = KvGeometry.FromConfig(config, model.SupportsCompactSlidingKv);
             if (kvKeyDType == KvCacheDType.F32)
             {
-                kvCache = new SimpleKvCache(geom, effectiveContext);
-                kvCacheLabel = "f32";
+                // "f16" asks for the half-size rows the engine stores by default (#978); "f32" is the exact baseline.
+                bool f16 = settings.KvCache.Trim().ToLowerInvariant() is "f16" or "fp16";
+                if (f16 && !model.SupportsF16KvCache)
+                {
+                    AnsiConsole.MarkupLine("[red]--kv-cache f16 needs a model whose cached attention reads F16 rows (dense TransformerModel); use f32 or q8_0 here.[/]");
+                    return 1;
+                }
+                kvCache = new SimpleKvCache(geom, effectiveContext, f16 ? DType.Float16 : DType.Float32);
+                kvCacheLabel = f16 ? "f16" : "f32";
             }
             else
             {
@@ -869,6 +877,8 @@ internal sealed class PerplexityCommand : AsyncCommand<PerplexityCommand.Setting
                 return true;
             case "f32":
             case "fp32":
+            case "f16":
+            case "fp16":
                 keyDType = KvCacheDType.F32;
                 valueDType = KvCacheDType.F32;
                 return true;
