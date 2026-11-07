@@ -10,7 +10,10 @@ namespace DotLLM.Tests.Unit.Cpu.Kernels;
 /// Direct paged-KV attention (#1268): the paged kernel reading F32/F16/Q8_0 blocks in place must match the contiguous
 /// kernel over the same (decoded) rows. Pages are interleaved with another live sequence's pages so logical and physical
 /// order differ; lengths cross both block and tile boundaries. Adapted from Cheongroach's PagedAttention tests.
+/// The Q8_0 arm pins block addressing with the exact (F32-dequant) dot, so it runs with the int8 QK^T off; the int8 arm over
+/// paged Q8_0 blocks is gated by <c>KvInt8QkAttentionTests</c> (#1120). Toggling that flag puts the class in the sequential collection.
 /// </summary>
+[Collection("CpuKvInt8Qk")]
 public sealed unsafe class PagedAttentionTests
 {
     private const int BlockSize = 16;
@@ -67,12 +70,21 @@ public sealed unsafe class PagedAttentionTests
         float[] q = RandomValues(rng, queries * Heads * HeadDim);
         float[] expected = new float[q.Length];
         float[] actual = new float[q.Length];
-        fixed (float* qp = q, kp = keys, vp = values, ep = expected, ap = actual)
+        bool savedInt8 = Attention.KvInt8QkEnabled;
+        Attention.KvInt8QkEnabled = false; // exact-decode reference arm (#1120); the int8 arm has its own gate
+        try
         {
-            Attention.Execute(qp, kp, vp, ep, queries, length, Heads, KvHeads, HeadDim, offset, scale,
-                pool: null, window, softCap, sinks: sinks);
-            Attention.Execute(qp, cache, 0, ap, queries, Heads, KvHeads, HeadDim, offset, scale,
-                pool: null, window, softCap, sinks);
+            fixed (float* qp = q, kp = keys, vp = values, ep = expected, ap = actual)
+            {
+                Attention.Execute(qp, kp, vp, ep, queries, length, Heads, KvHeads, HeadDim, offset, scale,
+                    pool: null, window, softCap, sinks: sinks);
+                Attention.Execute(qp, cache, 0, ap, queries, Heads, KvHeads, HeadDim, offset, scale,
+                    pool: null, window, softCap, sinks);
+            }
+        }
+        finally
+        {
+            Attention.KvInt8QkEnabled = savedInt8;
         }
 
         // F32 rows run the contiguous arithmetic exactly (#530); F16/Q8_0 rows are decoded per head slice, also exactly
