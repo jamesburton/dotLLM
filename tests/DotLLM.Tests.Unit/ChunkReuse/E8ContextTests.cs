@@ -15,7 +15,7 @@ public sealed class E8ContextTests
         public string Apply(IReadOnlyList<ChatMessage> messages, ChatTemplateOptions options)
         {
             var sb = new StringBuilder();
-            if (!appendOnly) sb.Append($"[{messages.Count} messages]");
+            if (!appendOnly && messages.Count >= 4) sb.Append("[long conversation]"); // rewrites the start once the history grows
             foreach (ChatMessage m in messages)
             {
                 sb.Append("<|").Append(m.Role).Append("|>").Append(m.Content);
@@ -136,7 +136,8 @@ public sealed class E8ContextTests
         // history = user + assistant call; the long tool result is the query here, so move it into history by adding a user turn.
         t.Messages.Add(new E8Message { Role = "user", Content = "next" });
         p = E8Context.Build(new FakeTemplate(), tok, t.System, t.Tools, t);
-        Assert.All(p.Messages, m => Assert.True(m.Tokens.Length <= E8Context.SubChunkTokens));
+        Assert.Equal(512, E8Context.SubChunkTokens);
+        Assert.All(p.Messages, m => Assert.True(m.Tokens.Length <= 512));
         Assert.True(p.Messages.Count(m => m.Message == 3) > 1, "the long tool result was not split");
         string rebuilt = string.Concat(p.Messages.Where(m => m.Message == 3).Select(m => tok.Decode(m.Tokens)));
         Assert.Equal("<|tool|>" + t.Messages[2].Content + "<|end|>", rebuilt);
