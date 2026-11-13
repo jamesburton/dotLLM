@@ -256,6 +256,14 @@ internal static class Program
                     Int("repeats", 3), Int("eval", 0) != 0, Int("cpu-contexts", 0), Int("max-rows", 0), Ints("full-blocks", "512,2048"),
                     Int("threads", 0), Get("label", "2k"), Get("out-dir")));
             }
+            case "e8":
+            {
+                string[] List(string key, string fallback) =>
+                    Get(key, fallback).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                return E8Command.Run(new E8Options(
+                    Get("model"), Get("transcripts"), List("edits", string.Join(',', E8Edits.All)), List("arms", "naive,chunk_starts,query,random"),
+                    Ints("budgets", "5,10,20,40"), Int("seed", 0), Int("max-instances", 0), Int("threads", 0), Get("out")));
+            }
             case "backend-check":
                 return BackendCheck.Run(Get("model"), Int("tokens", 64), Int("threads", 0));
             default:

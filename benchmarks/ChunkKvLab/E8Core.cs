@@ -111,6 +111,8 @@ internal static class E8Core
         QueryAttentionSource? qr = null;
 
         var results = new List<E8Arm>();
+        // Reference row: full prefill scored against itself (reference NLL and exact-match of the recorded turn).
+        results.Add(new E8Arm("full", 100, reused, reused, 0, 0, E4Command.Score(refRows, refRows, task, vocab, 0)));
         foreach (string arm in arms)
         {
             foreach (int pct in arm == "naive" ? new[] { 0 } : budgetsPct.ToArray())

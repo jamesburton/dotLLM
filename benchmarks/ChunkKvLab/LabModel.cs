@@ -42,6 +42,9 @@ internal sealed unsafe class LabModel : IDisposable
     public ModelConfig Config { get; }
     public IModel Model { get; }
     public ITokenizer Tokenizer { get; }
+
+    /// <summary>GGUF metadata (chat template, tokenizer keys).</summary>
+    internal GgufMetadata Metadata => _gguf.Metadata;
     public string Fingerprint { get; }
 
     /// <summary>Content-based model id (<see cref="GgufIdentity.ModelId"/>), not the file name.</summary>
