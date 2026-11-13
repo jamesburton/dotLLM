@@ -3,6 +3,7 @@ using System.Globalization;
 using DotLLM.ChunkReuse;
 using DotLLM.Models.Gguf;
 using DotLLM.Tokenizers;
+using DotLLM.Tokenizers.ChatTemplates;
 
 namespace ChunkKvLab;
 

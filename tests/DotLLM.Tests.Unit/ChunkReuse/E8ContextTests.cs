@@ -92,6 +92,29 @@ public sealed class E8ContextTests
         Assert.NotEmpty(c.Continuation);
     }
 
+    /// <summary>A template whose message text depends on the system prompt (the prefix leaks into the history).</summary>
+    private sealed class LeakyTemplate : IChatTemplate
+    {
+        public string Apply(IReadOnlyList<ChatMessage> messages, ChatTemplateOptions options)
+        {
+            string sys = messages[0].Content;
+            var sb = new StringBuilder();
+            foreach (ChatMessage m in messages)
+                sb.Append("<|").Append(m.Role).Append("|>").Append(m.Role == "system" ? m.Content : $"[{sys.Length}]{m.Content}").Append("<|end|>");
+            if (options.AddGenerationPrompt) sb.Append("<|assistant|>");
+            return sb.ToString();
+        }
+    }
+
+    [Fact]
+    public void BuildCase_HistoryThatChangesWithThePrefix_IsRejected_AndAnUnchangedPrefixIsAccepted()
+    {
+        E8Transcript t = Transcript();
+        Assert.Throws<InvalidDataException>(() => E8Context.BuildCase(new LeakyTemplate(), new CharTokenizer(), t, "sys_small"));
+        E8Case control = E8Context.BuildCase(new LeakyTemplate(), new CharTokenizer(), t, "none"); // same prefix: nothing leaks
+        Assert.Equal(2, control.Chunks.Length);
+    }
+
     [Fact]
     public void ToolsEdit_ReversesTheList_AndExtendsTheFirstDescription_WithoutMutatingTheInput()
     {
