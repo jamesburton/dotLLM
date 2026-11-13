@@ -31,6 +31,7 @@ internal static class E8Command
         if (files.Length == 0) throw new ArgumentException($"no *.json transcripts under {o.TranscriptDir}");
         if (o.MaxInstances > 0) files = files.Take(o.MaxInstances).ToArray();
 
+        E8Core.DiagPrefixFromContext = Environment.GetEnvironmentVariable("E8_DIAG_PREFIX") == "1";
         using LabModel lab = LabModel.Load(o.ModelPath, o.Threads);
         JinjaChatTemplate? template = GgufChatTemplateFactory.TryCreate(lab.Metadata, lab.Tokenizer);
         if (template is null) throw new InvalidOperationException("the model has no chat template");
