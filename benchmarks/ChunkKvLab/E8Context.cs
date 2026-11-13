@@ -10,7 +10,7 @@ namespace ChunkKvLab;
 /// <param name="Query">Fresh tail: the last message plus the generation prompt.</param>
 /// <param name="Continuation">The recorded assistant turn as the template renders it.</param>
 /// <param name="MaskCount">Leading continuation tokens that count as the tool call / answer proper.</param>
-internal sealed record E8Parts(int[] Prefix, IReadOnlyList<(int Message, int[] Tokens)> Messages, int[] Query, int[] Continuation, int MaskCount);
+internal sealed record E8Parts(int[] Prefix, IReadOnlyList<(int Message, int[] Tokens)> Messages, int[] Query, int[] Continuation, int MaskCount, int RewrittenCuts = 0);
 
 /// <summary>Renders a transcript with the model's chat template into per-message token segments.</summary>
 internal static class E8Context
@@ -33,33 +33,39 @@ internal static class E8Context
         string Render(IReadOnlyList<ChatMessage> msgs, bool genPrompt) =>
             template.Apply(msgs, new ChatTemplateOptions { AddGenerationPrompt = genPrompt, Tools = defs });
 
-        var cut = new string[n + 1]; // cut[i] = render of the first i messages (no generation prompt); cut[0] = ""
-        cut[0] = "";
+        // Boundaries come from the request's own render (with generation prompt): bound[i] = how far the render of the first i
+        // messages agrees with it. Templates may rewrite a message once later ones exist (Qwen3 drops the empty think block of an
+        // assistant message that is no longer last): the rewritten tail then belongs to the NEXT segment, so every segment is a
+        // slice of the real render and the pieces concatenate to it exactly.
+        string withPrompt = Render(all, genPrompt: true);
+        var bound = new int[n + 1];
+        int rewritten = 0;
         for (int i = 1; i <= n; i++)
         {
-            cut[i] = Render(all.Take(i).ToList(), genPrompt: false);
-            if (!cut[i].StartsWith(cut[i - 1], StringComparison.Ordinal))
-                throw new InvalidDataException($"chat template is not append-only at message {i} of '{t.Id}'");
+            string cutI = Render(all.Take(i).ToList(), genPrompt: false);
+            int d = 0;
+            while (d < cutI.Length && d < withPrompt.Length && cutI[d] == withPrompt[d]) d++;
+            if (d < cutI.Length) rewritten++;
+            bound[i] = Math.Max(bound[i - 1], d);
+            if (i < n && bound[i] == bound[i - 1])
+                throw new InvalidDataException($"message boundary {i} of '{t.Id}' is ill-defined: the template rewrites the render from char {d} on");
         }
-        string withPrompt = Render(all, genPrompt: true);
-        if (!withPrompt.StartsWith(cut[n], StringComparison.Ordinal))
-            throw new InvalidDataException($"generation prompt is not appended to the render of '{t.Id}'");
         var full = new List<ChatMessage>(all) { t.Next.ToChat() };
         string afterNext = Render(full, genPrompt: false);
         if (!afterNext.StartsWith(withPrompt, StringComparison.Ordinal))
             throw new InvalidDataException($"the assistant turn is not appended after the generation prompt in '{t.Id}'");
 
         int[] Tok(string text) => text.Length == 0 ? [] : ChunkTokenization.Encode(tokenizer, text);
-        int[] prefix = Tok(cut[1]);
+        int[] prefix = Tok(withPrompt[..bound[1]]);
         var chunker = new LinesChunker(tokenizer, SubChunkTokens);
         var messages = new List<(int, int[])>();
         for (int i = 2; i <= n - 1; i++) // messages 1..n-2 of the transcript (all[1..n-2]); the last message is the query
         {
-            string seg = cut[i][cut[i - 1].Length..];
+            string seg = withPrompt[bound[i - 1]..bound[i]];
             foreach (Chunk ch in chunker.Chunk(new SourceFile($"m{i - 1}", seg)))
                 messages.Add((i - 1, ch.TokenIds));
         }
-        int[] query = Tok(withPrompt[cut[n - 1].Length..]);
+        int[] query = Tok(withPrompt[bound[n - 1]..]);
         string contText = afterNext[withPrompt.Length..];
         int[] continuation = Tok(contText);
         int mask;
@@ -72,7 +78,7 @@ internal static class E8Context
         {
             mask = Math.Min(continuation.Length, MaskCapForPlainAnswers);
         }
-        return new E8Parts(prefix, messages, query, continuation, Math.Max(mask, 1));
+        return new E8Parts(prefix, messages, query, continuation, Math.Max(mask, 1), rewritten);
     }
 
     /// <summary>Builds the E8 case for one transcript: OLD parts under the recorded prefix, NEW parts under the edited one.

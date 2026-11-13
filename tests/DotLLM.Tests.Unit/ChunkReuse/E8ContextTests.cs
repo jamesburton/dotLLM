@@ -77,6 +77,43 @@ public sealed class E8ContextTests
         Assert.Throws<InvalidDataException>(() => E8Context.Build(new FakeTemplate(appendOnly: false), new CharTokenizer(), t.System, t.Tools, t));
     }
 
+    /// <summary>Like Qwen3-Instruct-2507: an assistant message carries an empty think block only while it is the LAST message.</summary>
+    private sealed class QwenLikeTemplate : IChatTemplate
+    {
+        public string Apply(IReadOnlyList<ChatMessage> messages, ChatTemplateOptions options)
+        {
+            var sb = new StringBuilder();
+            for (int i = 0; i < messages.Count; i++)
+            {
+                ChatMessage m = messages[i];
+                sb.Append("<|").Append(m.Role).Append("|>");
+                if (m.Role == "assistant" && i == messages.Count - 1) sb.Append("<think></think>");
+                sb.Append(m.Content);
+                if (m.ToolCalls is { Length: > 0 }) sb.Append(string.Join("", m.ToolCalls.Select(c => $"CALL {c.FunctionName}{{{c.Arguments}}}")));
+                sb.Append("<|end|>");
+            }
+            if (options.AddGenerationPrompt) sb.Append("<|assistant|>");
+            return sb.ToString();
+        }
+    }
+
+    [Fact]
+    public void Build_TemplateThatDropsAnEarlierThinkBlock_StillConcatenatesToTheRealRender_AndCountsTheRewrite()
+    {
+        var tok = new CharTokenizer();
+        E8Transcript t = Transcript();
+        E8Parts p = E8Context.Build(new QwenLikeTemplate(), tok, t.System, t.Tools, t);
+
+        string full = new QwenLikeTemplate().Apply(
+            [new ChatMessage { Role = "system", Content = t.System }, .. t.Messages.Select(m => m.ToChat())],
+            new ChatTemplateOptions { AddGenerationPrompt = true, Tools = t.Tools.Select(x => x.ToDefinition()).ToArray() });
+        string all = tok.Decode(p.Prefix) + string.Concat(p.Messages.Select(m => tok.Decode(m.Tokens))) + tok.Decode(p.Query);
+        Assert.Equal(full, all);
+        Assert.DoesNotContain("<think>", all, StringComparison.Ordinal); // the real request render has no think block here
+        Assert.True(p.RewrittenCuts > 0, "the rewrite was not detected");
+        Assert.All(p.Messages, m => Assert.NotEmpty(m.Tokens));
+    }
+
     [Theory]
     [InlineData("none", false)]
     [InlineData("sys_small", true)]
