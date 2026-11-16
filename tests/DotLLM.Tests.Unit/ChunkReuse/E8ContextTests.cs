@@ -87,7 +87,7 @@ public sealed class E8ContextTests
             {
                 ChatMessage m = messages[i];
                 sb.Append("<|").Append(m.Role).Append("|>");
-                if (m.Role == "assistant" && i == messages.Count - 1) sb.Append("<think></think>");
+                if (m.Role == "assistant" && i == messages.Count - 1) sb.Append("<think>\n\n</think>\n\n");
                 sb.Append(m.Content);
                 if (m.ToolCalls is { Length: > 0 }) sb.Append(string.Join("", m.ToolCalls.Select(c => $"CALL {c.FunctionName}{{{c.Arguments}}}")));
                 sb.Append("<|end|>");
@@ -112,6 +112,17 @@ public sealed class E8ContextTests
         Assert.DoesNotContain("<think>", all, StringComparison.Ordinal); // the real request render has no think block here
         Assert.True(p.RewrittenCuts > 0, "the rewrite was not detected");
         Assert.All(p.Messages, m => Assert.NotEmpty(m.Tokens));
+    }
+
+    [Fact]
+    public void Build_TheTemplateAddedEmptyThinkBlockOfTheLastTurn_IsNotPartOfTheScoredContinuation()
+    {
+        var tok = new CharTokenizer();
+        E8Transcript t = Transcript();
+        E8Parts p = E8Context.Build(new QwenLikeTemplate(), tok, t.System, t.Tools, t);
+        string cont = tok.Decode(p.Continuation);
+        Assert.DoesNotContain("<think>", cont, StringComparison.Ordinal); // the model never emitted it
+        Assert.StartsWith("CALL", cont, StringComparison.Ordinal);
     }
 
     [Theory]

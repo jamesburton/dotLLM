@@ -55,19 +55,32 @@ internal static class E8Context
         if (!afterNext.StartsWith(withPrompt, StringComparison.Ordinal))
             throw new InvalidDataException($"the assistant turn is not appended after the generation prompt in '{t.Id}'");
 
-        int[] Tok(string text) => text.Length == 0 ? [] : ChunkTokenization.Encode(tokenizer, text);
+        // The rendered prompt carries the template's own control tokens (<|im_start|> ...): encode them as the server does. The production
+        // chunk encoder (ChunkTokenization) neutralises specials in untrusted text, which here would inflate the prompt ~4% and shift every position.
+        int[] Tok(string text) => text.Length == 0 ? [] : tokenizer.EncodeRaw(text);
         int[] prefix = Tok(withPrompt[..bound[1]]);
-        var chunker = new LinesChunker(tokenizer, SubChunkTokens);
         var messages = new List<(int, int[])>();
         for (int i = 2; i <= n - 1; i++) // messages 1..n-2 of the transcript (all[1..n-2]); the last message is the query
         {
             string seg = withPrompt[bound[i - 1]..bound[i]];
-            foreach (Chunk ch in chunker.Chunk(new SourceFile($"m{i - 1}", seg)))
-                messages.Add((i - 1, ch.TokenIds));
+            int[] segIds = Tok(seg);
+            for (int s0 = 0; s0 < segIds.Length; s0 += SubChunkTokens)
+                messages.Add((i - 1, segIds[s0..Math.Min(segIds.Length, s0 + SubChunkTokens)]));
         }
         int[] query = Tok(withPrompt[bound[n - 1]..]);
         string contText = afterNext[withPrompt.Length..];
+        // Qwen3 templates prepend an empty think block to the LAST assistant message; the model never generated it (the generation prompt
+        // does not contain it), so scoring it would add a forced, impossible prefix. Score what the model actually emitted.
+        const string EmptyThink = "<think>\n\n</think>\n\n";
+        if (!(t.Next.Content ?? "").Contains("<think>", StringComparison.Ordinal) && contText.StartsWith(EmptyThink, StringComparison.Ordinal))
+            contText = contText[EmptyThink.Length..];
         int[] continuation = Tok(contText);
+        if (Environment.GetEnvironmentVariable("E8_DUMP_DIR") is { Length: > 0 } dd)
+        {
+            File.WriteAllText(Path.Combine(dd, t.Id + ".prompt.txt"), withPrompt);
+            File.WriteAllText(Path.Combine(dd, t.Id + ".cont.txt"), contText);
+            File.WriteAllText(Path.Combine(dd, t.Id + ".counts.txt"), $"whole={Tok(withPrompt).Length} parts={prefix.Length + messages.Sum(x => x.Item2.Length) + query.Length}");
+        }
         int mask;
         if (t.Next.ToolCalls is { Count: > 0 })
         {
