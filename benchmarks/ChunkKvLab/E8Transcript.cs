@@ -52,6 +52,8 @@ internal sealed class E8Transcript
     [JsonPropertyName("tools")] public List<E8Tool> Tools { get; set; } = [];
     [JsonPropertyName("messages")] public List<E8Message> Messages { get; set; } = [];
     [JsonPropertyName("next")] public E8Message Next { get; set; } = new();
+    [JsonPropertyName("server_prompt_tokens")] public int? ServerPromptTokens { get; set; }
+    [JsonPropertyName("server_completion_tokens")] public int? ServerCompletionTokens { get; set; }
 
     public static E8Transcript Load(string path)
     {

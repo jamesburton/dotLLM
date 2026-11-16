@@ -18,7 +18,7 @@ internal sealed record E8Options(
 internal static class E8Command
 {
     private const string Header = "instance,transcript,edit,arm,pct,budget,selected,reused_tokens,prefix_old,prefix_new,context_tokens,forward_calls,recompute_ms,"
-        + "mask_nll,cont_nll,mask_em,greedy_run,kl_cont,top1_cont,kl_mask,top1_mask,model_id,seed";
+        + "mask_nll,cont_nll,mask_em,greedy_run,kl_cont,top1_cont,kl_mask,top1_mask,model_id,seed,query_tokens,continuation_tokens,mask_count,harness_prompt_tokens,server_prompt_tokens";
 
     public static int Run(E8Options o)
     {
@@ -79,9 +79,12 @@ internal static class E8Command
                         (c.NewPrefix.Length + reused).ToString(ci), a.ForwardCalls.ToString(ci), a.RecomputeMs.ToString("F1", ci),
                         e.MaskNll.ToString("G6", ci), e.ContNll.ToString("G6", ci), e.MaskEm ? "1" : "0", e.GreedyRun.ToString(ci),
                         e.KlCont.ToString("G6", ci), e.Top1Cont.ToString("G6", ci), e.KlMask.ToString("G6", ci), e.Top1Mask.ToString("G6", ci),
-                        lab.ModelId, o.Seed.ToString(ci)));
+                        lab.ModelId, o.Seed.ToString(ci), c.Query.Length.ToString(ci), c.Continuation.Length.ToString(ci), c.MaskCount.ToString(ci),
+                        (c.NewPrefix.Length + reused + c.Query.Length).ToString(ci), t.ServerPromptTokens?.ToString(ci) ?? ""));
                 }
                 ran++;
+                if (edit == "none" && t.ServerPromptTokens is int sp)
+                    Console.WriteLine($"[e8] {instance}: harness prompt {c.NewPrefix.Length + reused + c.Query.Length} tokens vs server {sp}");
                 Console.WriteLine($"[e8] {instance}: reused {reused} tokens, new prefix {c.NewPrefix.Length}, {arms.Count} rows in {sw.Elapsed.TotalSeconds:F0} s");
             }
         }
