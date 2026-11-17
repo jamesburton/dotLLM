@@ -19,7 +19,32 @@ namespace ChunkKvLab;
 internal sealed record E8Case(string Id, int[] OldPrefix, int[] NewPrefix, int[][] Chunks, int[] Query, int[] Continuation, int MaskCount);
 
 /// <summary>One scored arm of one instance.</summary>
-internal sealed record E8Arm(string Arm, int Pct, int Budget, int Selected, int ForwardCalls, double RecomputeMs, E4Command.Eval Eval);
+internal sealed record E8Arm(string Arm, int Pct, int Budget, int Selected, int ForwardCalls, double RecomputeMs, E4Command.Eval Eval, int Seed = 0);
+
+/// <summary>The arms of one instance plus what the harness learned about the reference (full-prefill) run.</summary>
+/// <param name="refContinuation">The reference continuation every arm is teacher-forced on and compared with: the greedy output of a FULL prefill of the NEW context.</param>
+/// <param name="refMaskCount">Leading reference tokens that form the scored mask (tool call up to the closing brace, else the first 32 tokens).</param>
+/// <param name="refMatchesRecorded">The reference's mask-length prefix equals the recorded turn's mask tokens (fidelity gate; only a failure under the <c>none</c> edit is a harness problem).</param>
+/// <param name="fullPrefillMs">Wall time of the full prefill of the NEW context (the TTFT baseline).</param>
+/// <param name="refGenMs">Wall time of the greedy reference generation.</param>
+/// <param name="arms">The scored arms.</param>
+internal sealed class E8Result(IReadOnlyList<E8Arm> arms, int[] refContinuation, int refMaskCount, bool refMatchesRecorded, double fullPrefillMs, double refGenMs,
+    float[]? refMargins = null)
+    : IReadOnlyList<E8Arm>
+{
+    public IReadOnlyList<E8Arm> Arms { get; } = arms;
+    public int[] RefContinuation { get; } = refContinuation;
+    public int RefMaskCount { get; } = refMaskCount;
+    public bool RefMatchesRecorded { get; } = refMatchesRecorded;
+    public double FullPrefillMs { get; } = fullPrefillMs;
+    public double RefGenMs { get; } = refGenMs;
+    /// <summary>Per reference token: logit of the chosen token minus the runner-up (small = a knife-edge tie that any tiny numeric difference can flip).</summary>
+    public float[] RefMargins { get; } = refMargins ?? [];
+    public E8Arm this[int index] => Arms[index];
+    public int Count => Arms.Count;
+    public IEnumerator<E8Arm> GetEnumerator() => Arms.GetEnumerator();
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+}
 
 /// <summary>
 /// E8 core: rows computed in context under an OLD prefix are stored in position-independent form (keys de-rotated to position
@@ -71,7 +96,8 @@ internal static class E8Core
     /// case. Arms: <c>naive</c> (no recompute), <c>chunk_starts</c>, <c>query</c> (query-relevance), <c>random</c> (control).
     /// The new prefix is chunk 0 of the selector context, so selectors never pick it.
     /// </remarks>
-    public static IReadOnlyList<E8Arm> Run(LabModel lab, E8Case c, IReadOnlyList<string> arms, IReadOnlyList<int> budgetsPct, int seed, int shiftError = 0)
+    public static E8Result Run(LabModel lab, E8Case c, IReadOnlyList<string> arms, IReadOnlyList<int> budgetsPct, int seed, int shiftError = 0,
+        bool generateReference = false, int maxReference = 96)
     {
         ArgumentNullException.ThrowIfNull(lab);
         ArgumentNullException.ThrowIfNull(c);
@@ -83,17 +109,33 @@ internal static class E8Core
         int[] context = NewContext(c);
         int L = context.Length;
         int reused = L - c.NewPrefix.Length;
-        var task = new CodeTask("", "", [], [])
-        {
-            PrefixTokenIds = c.Query,
-            ContinuationTokenIds = c.Continuation,
-            MaskTokenCount = c.MaskCount,
-        };
-        int capacity = L + c.Query.Length + c.Continuation.Length + 2;
+        int capacity = L + c.Query.Length + Math.Max(c.Continuation.Length, generateReference ? maxReference : 0) + 2;
 
         // Reference: full prefill of the NEW context.
         using SimpleKvCache full = lab.NewCache(capacity);
+        var fullSw = Stopwatch.StartNew();
         lab.Prefill(full, context, 0, 512);
+        double fullMs = fullSw.Elapsed.TotalMilliseconds;
+        // What every arm is scored against: the greedy output a full prefill of the NEW context gives (generateReference), so the
+        // edit's own effect on the output is not charged to reuse. Otherwise the recorded turn is teacher-forced (unit tests).
+        int[] refCont = c.Continuation;
+        float[]? margins = null;
+        int refMask = c.MaskCount;
+        double genMs = 0;
+        if (generateReference)
+        {
+            var genSw = Stopwatch.StartNew();
+            (refCont, margins) = GreedyContinuation(lab, full, L, c.Query, maxReference);
+            genMs = genSw.Elapsed.TotalMilliseconds;
+            refMask = MaskCount(lab.Tokenizer, refCont);
+        }
+        bool matches = refCont.Length >= c.MaskCount && refCont.AsSpan(0, c.MaskCount).SequenceEqual(c.Continuation.AsSpan(0, c.MaskCount));
+        var task = new CodeTask("", "", [], [])
+        {
+            PrefixTokenIds = c.Query,
+            ContinuationTokenIds = refCont,
+            MaskTokenCount = refMask,
+        };
         float[] refRows = E4Command.ForwardTask(lab, full, L, task);
 
         // Stored rows (OLD context) + the exact new prefix; assembled behind it.
@@ -134,12 +176,24 @@ internal static class E8Core
         QueryAttentionSource? qr = null;
 
         var results = new List<E8Arm>();
-        // Reference row: full prefill scored against itself (reference NLL and exact-match of the recorded turn).
+        // Reference row: full prefill scored against itself (reference NLL; exact-match by construction).
         results.Add(new E8Arm("full", 100, reused, reused, 0, 0, E4Command.Score(refRows, refRows, task, vocab, 0)));
         foreach (string arm in arms)
         {
+            if (arm == "split")
+            {
+                // Batching-noise floor: the same NEW context prefilled in different blocks (no reuse at all).
+                using SimpleKvCache alt = lab.NewCache(capacity);
+                lab.Prefill(alt, context, 0, 257);
+                var ss = Stopwatch.StartNew();
+                float[] altRows = E4Command.ForwardTask(lab, alt, L, task);
+                results.Add(new E8Arm("split", 0, 0, 0, 0, 0, E4Command.Score(altRows, refRows, task, vocab, ss.Elapsed.TotalMilliseconds)));
+                continue;
+            }
             foreach (int pct in arm == "naive" ? new[] { 0 } : budgetsPct.ToArray())
             {
+              foreach (int sd in arm == "random" ? new[] { seed, seed + 1, seed + 2 } : new[] { seed })
+              {
                 int budget = (int)Math.Round(reused * pct / 100.0, MidpointRounding.AwayFromZero);
                 int[] selection;
                 switch (arm)
@@ -148,10 +202,10 @@ internal static class E8Core
                         selection = [];
                         break;
                     case "chunk_starts":
-                        selection = new ChunkStartsSelector().Select(ctxBase, budget, seed);
+                        selection = new ChunkStartsSelector().Select(ctxBase, budget, sd);
                         break;
                     case "random":
-                        selection = new RandomSelector().Select(ctxBase, budget, seed);
+                        selection = new RandomSelector().Select(ctxBase, budget, sd);
                         break;
                     case "query":
                         if (qr is null)
@@ -171,10 +225,51 @@ internal static class E8Core
                 var es = Stopwatch.StartNew();
                 float[] rows = E4Command.ForwardTask(lab, work, L, task);
                 E4Command.Eval eval = E4Command.Score(rows, refRows, task, vocab, es.Elapsed.TotalMilliseconds);
-                results.Add(new E8Arm(arm, pct, budget, selection.Length, rr.ForwardCalls, recomputeMs, eval));
+                results.Add(new E8Arm(arm, pct, budget, selection.Length, rr.ForwardCalls, recomputeMs, eval, sd));
+              }
             }
         }
-        return results;
+        return new E8Result(results, refCont, refMask, matches, fullMs, genMs, margins);
+    }
+
+    /// <summary>Greedy decode of up to <paramref name="max"/> tokens after the context <c>[0, L)</c> in <paramref name="cache"/> and the
+    /// <paramref name="query"/>; stops after an end-of-turn token. The cache is rolled back to <c>L</c>.</summary>
+    internal static (int[] Tokens, float[] Margins) GreedyContinuation(LabModel lab, SimpleKvCache cache, int L, int[] query, int max)
+    {
+        var generated = new List<int>();
+        var margins = new List<float>();
+        try
+        {
+            lab.Prefill(cache, query.AsSpan(0, query.Length - 1), L, 512);
+            int token = query[^1], pos = L + query.Length - 1;
+            for (int i = 0; i < max; i++)
+            {
+                float[] logits = lab.ForwardLogits(cache, [token], pos++, allRows: false);
+                token = Metrics.ArgMax(logits);
+                float second = float.NegativeInfinity;
+                for (int v = 0; v < logits.Length; v++)
+                    if (v != token && logits[v] > second) second = logits[v];
+                margins.Add(logits[token] - second);
+                generated.Add(token);
+                string piece = lab.Tokenizer.DecodeToken(token);
+                if (token == lab.Tokenizer.EosTokenId || piece.Contains("<|im_end|>", StringComparison.Ordinal)
+                    || piece.Contains("<|end_of_text|>", StringComparison.Ordinal)) break;
+            }
+        }
+        finally { cache.Rollback(L); }
+        return (generated.ToArray(), margins.ToArray());
+    }
+
+    /// <summary>Tokens that count as the answer proper: a tool call up to its closing brace, else the first 32 tokens (at least 1).</summary>
+    internal static int MaskCount(DotLLM.Tokenizers.ITokenizer tokenizer, int[] tokens)
+    {
+        if (tokens.Length == 0) return 1;
+        string text = tokenizer.Decode(tokens);
+        int end = text.Contains("<tool_call>", StringComparison.Ordinal) ? text.LastIndexOf('}') : -1;
+        if (end < 0) return Math.Min(tokens.Length, 32);
+        for (int m = 1; m <= tokens.Length; m++)
+            if (tokenizer.Decode(tokens.AsSpan(0, m)).Length >= end + 1) return m;
+        return tokens.Length;
     }
 
     /// <summary>Set by <c>E8_DIAG_PREFIX=1</c>: see <see cref="Run"/>.</summary>

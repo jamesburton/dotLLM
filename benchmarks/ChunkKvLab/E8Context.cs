@@ -17,6 +17,14 @@ internal static class E8Context
 {
     public const int SubChunkTokens = 512;
     private const int MaskCapForPlainAnswers = 32;
+    private const string EmptyThink = "<think>\n\n</think>\n\n";
+
+    private static int CommonPrefix(string a, string b)
+    {
+        int d = 0;
+        while (d < a.Length && d < b.Length && a[d] == b[d]) d++;
+        return d;
+    }
 
     /// <exception cref="InvalidDataException">The template is not append-only (a later render changes an earlier one), so message
     /// boundaries are not well defined for this transcript.</exception>
@@ -43,9 +51,20 @@ internal static class E8Context
         for (int i = 1; i <= n; i++)
         {
             string cutI = Render(all.Take(i).ToList(), genPrompt: false);
-            int d = 0;
-            while (d < cutI.Length && d < withPrompt.Length && cutI[d] == withPrompt[d]) d++;
+            int d = CommonPrefix(cutI, withPrompt);
             if (d < cutI.Length) rewritten++;
+            // Qwen3 templates add an empty think block to the assistant message while it is the LAST one. A tool call starts with the
+            // same "<t" as "<think>", so the plain diff would stop inside "<tool_call>": drop the template-added block first, so the
+            // boundary falls after the whole message.
+            if (d < cutI.Length && all[i - 1].Role == "assistant")
+            {
+                int th = cutI.IndexOf(EmptyThink, Math.Max(0, d - EmptyThink.Length), StringComparison.Ordinal);
+                if (th >= 0 && th <= d)
+                {
+                    cutI = cutI.Remove(th, EmptyThink.Length);
+                    d = CommonPrefix(cutI, withPrompt);
+                }
+            }
             bound[i] = Math.Max(bound[i - 1], d);
             if (i < n && bound[i] == bound[i - 1])
                 throw new InvalidDataException($"message boundary {i} of '{t.Id}' is ill-defined: the template rewrites the render from char {d} on");
@@ -71,7 +90,6 @@ internal static class E8Context
         string contText = afterNext[withPrompt.Length..];
         // Qwen3 templates prepend an empty think block to the LAST assistant message; the model never generated it (the generation prompt
         // does not contain it), so scoring it would add a forced, impossible prefix. Score what the model actually emitted.
-        const string EmptyThink = "<think>\n\n</think>\n\n";
         if (!(t.Next.Content ?? "").Contains("<think>", StringComparison.Ordinal) && contText.StartsWith(EmptyThink, StringComparison.Ordinal))
             contText = contText[EmptyThink.Length..];
         int[] continuation = Tok(contText);
@@ -81,6 +99,12 @@ internal static class E8Context
             File.WriteAllText(Path.Combine(dd, t.Id + ".cont.txt"), contText);
             File.WriteAllText(Path.Combine(dd, t.Id + ".counts.txt"), $"whole={Tok(withPrompt).Length} parts={prefix.Length + messages.Sum(x => x.Item2.Length) + query.Length}");
         }
+        // The pieces must tokenize exactly like the whole render, otherwise the harness prompt is not the prompt the server sees
+        // (a boundary inside a multi-char token, or a token spanning two messages): refuse the instance rather than score it.
+        int[] whole = Tok(withPrompt);
+        int partsLen = prefix.Length + messages.Sum(x => x.Item2.Length) + query.Length;
+        if (partsLen != whole.Length || !prefix.Concat(messages.SelectMany(x => x.Item2)).Concat(query).SequenceEqual(whole))
+            throw new InvalidDataException($"the per-message token pieces of '{t.Id}' ({partsLen} tokens) do not equal the tokenization of the whole render ({whole.Length} tokens)");
         int mask;
         if (t.Next.ToolCalls is { Count: > 0 })
         {
