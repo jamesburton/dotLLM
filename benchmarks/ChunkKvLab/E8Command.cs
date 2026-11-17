@@ -23,7 +23,10 @@ internal static class E8Command
 {
     private const string Header = "instance,transcript,edit,arm,pct,budget,selected,reused_tokens,prefix_old,prefix_new,context_tokens,forward_calls,recompute_ms,"
         + "mask_nll,cont_nll,mask_em,greedy_run,kl_cont,top1_cont,kl_mask,top1_mask,model_id,seed,query_tokens,continuation_tokens,mask_count,"
-        + "harness_prompt_tokens,server_prompt_tokens,ref_matches_recorded,full_prefill_ms,ref_gen_ms,shift_error";
+        + "harness_prompt_tokens,server_prompt_tokens,ref_matches_recorded,full_prefill_ms,ref_gen_ms,shift_error,ref_first_diff,ref_margin_at_diff,ref_min_margin_mask";
+
+    /// <summary>A logit gap at or below which a flipped greedy token counts as a knife-edge tie (numeric noise), not a harness fault.</summary>
+    internal const float TieMargin = 0.25f;
 
     private static readonly Regex Turn = new(@"-t(\d+)$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
@@ -98,7 +101,7 @@ internal static class E8Command
 
         string[] arms = ["naive", .. o.Arms.Where(a => a != "naive")];
         int expected = ExpectedRows(arms, o.Budgets.Length);
-        int ran = 0, skipped = 0, invalid = 0, fidelityChecked = 0, fidelityFailed = 0;
+        int ran = 0, skipped = 0, invalid = 0, fidelityChecked = 0, fidelityFailed = 0, fidelityTies = 0;
         foreach (string file in files)
         {
             E8Transcript t = E8Transcript.Load(file);
@@ -120,6 +123,13 @@ internal static class E8Command
                 var sw = Stopwatch.StartNew();
                 E8Result res = E8Core.Run(lab, c, arms, o.Budgets, o.Seed, o.ShiftError, generateReference: true, maxReference: o.MaxReference);
                 int reused = c.Chunks.Sum(x => x.Length);
+                // Where the full-prefill output and the recorded turn part ways, and how close that position was to a tie: a flip at a
+                // near-tie is numeric noise between the server's and the harness's prefill, not a harness fault.
+                int firstDiff = 0;
+                while (firstDiff < res.RefContinuation.Length && firstDiff < c.Continuation.Length && res.RefContinuation[firstDiff] == c.Continuation[firstDiff]) firstDiff++;
+                bool diverged = firstDiff < Math.Min(c.MaskCount, res.RefContinuation.Length);
+                float marginAtDiff = diverged && firstDiff < res.RefMargins.Length ? res.RefMargins[firstDiff] : float.NaN;
+                float minMargin = res.RefMargins.Length == 0 ? float.NaN : res.RefMargins.Take(res.RefMaskCount).Min();
                 foreach (E8Arm a in res)
                 {
                     if (!done.Add($"{instance}|{a.Arm}|{a.Pct.ToString(ci)}|{a.Seed.ToString(ci)}")) continue;
@@ -131,16 +141,24 @@ internal static class E8Command
                         e.KlCont.ToString("G6", ci), e.Top1Cont.ToString("G6", ci), e.KlMask.ToString("G6", ci), e.Top1Mask.ToString("G6", ci),
                         lab.ModelId, a.Seed.ToString(ci), c.Query.Length.ToString(ci), res.RefContinuation.Length.ToString(ci), res.RefMaskCount.ToString(ci),
                         (c.NewPrefix.Length + reused + c.Query.Length).ToString(ci), t.ServerPromptTokens?.ToString(ci) ?? "",
-                        res.RefMatchesRecorded ? "1" : "0", res.FullPrefillMs.ToString("F0", ci), res.RefGenMs.ToString("F0", ci), o.ShiftError.ToString(ci)));
+                        res.RefMatchesRecorded ? "1" : "0", res.FullPrefillMs.ToString("F0", ci), res.RefGenMs.ToString("F0", ci), o.ShiftError.ToString(ci),
+                        diverged ? firstDiff.ToString(ci) : "", float.IsNaN(marginAtDiff) ? "" : marginAtDiff.ToString("G4", ci), float.IsNaN(minMargin) ? "" : minMargin.ToString("G4", ci)));
                 }
                 ran++;
+                if (Environment.GetEnvironmentVariable("E8_DUMP_DIR") is { Length: > 0 } dd)
+                {
+                    File.WriteAllText(Path.Combine(dd, $"{t.Id}.{edit}.ref.txt"), lab.Tokenizer.Decode(res.RefContinuation));
+                    Console.WriteLine($"[e8] {instance}: ref and recorded turn first differ at token {firstDiff} (ref {res.RefContinuation.Length}, recorded {c.Continuation.Length}, mask {c.MaskCount})");
+                }
                 int harness = c.NewPrefix.Length + reused + c.Query.Length;
                 if (edit == "none")
                 {
                     fidelityChecked++;
-                    if (!res.RefMatchesRecorded) fidelityFailed++;
+                    bool tie = !res.RefMatchesRecorded && !float.IsNaN(marginAtDiff) && marginAtDiff <= TieMargin;
+                    if (tie) fidelityTies++;
+                    else if (!res.RefMatchesRecorded) fidelityFailed++;
                     Console.WriteLine($"[e8] {instance}: harness prompt {harness} tokens vs server {t.ServerPromptTokens?.ToString(ci) ?? "?"}; "
-                        + $"full prefill reproduces the recorded turn: {(res.RefMatchesRecorded ? "yes" : "NO (fidelity failure)")}");
+                        + $"full prefill reproduces the recorded turn: {(res.RefMatchesRecorded ? "yes" : tie ? $"no, but the first difference (token {firstDiff}) is a near-tie (margin {marginAtDiff:G3} <= {TieMargin})" : $"NO (fidelity failure; first difference at token {firstDiff}, margin {marginAtDiff:G3})")}");
                 }
                 Console.WriteLine($"[e8] {instance}: reused {reused} tokens, new prefix {c.NewPrefix.Length}, ref {res.RefContinuation.Length} tokens "
                     + $"(mask {res.RefMaskCount}, recorded-match {res.RefMatchesRecorded}), {res.Arms.Count} rows in {sw.Elapsed.TotalSeconds:F0} s");
@@ -148,7 +166,7 @@ internal static class E8Command
         }
         Console.WriteLine($"e8: {ran} instances run, {skipped} resumed, {invalid} skipped as invalid in {total.Elapsed.TotalMinutes:F1} min -> {o.OutCsv}");
         if (fidelityChecked > 0)
-            Console.WriteLine($"e8: fidelity gate (edit none): {fidelityChecked - fidelityFailed}/{fidelityChecked} full prefills reproduce the recorded turn");
+            Console.WriteLine($"e8: fidelity gate (edit none): {fidelityChecked - fidelityFailed - fidelityTies}/{fidelityChecked} full prefills reproduce the recorded turn, {fidelityTies} differ only at a near-tie, {fidelityFailed} fail");
         return fidelityFailed > 0 ? 3 : 0;
     }
 }

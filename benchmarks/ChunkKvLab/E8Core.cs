@@ -28,7 +28,8 @@ internal sealed record E8Arm(string Arm, int Pct, int Budget, int Selected, int 
 /// <param name="fullPrefillMs">Wall time of the full prefill of the NEW context (the TTFT baseline).</param>
 /// <param name="refGenMs">Wall time of the greedy reference generation.</param>
 /// <param name="arms">The scored arms.</param>
-internal sealed class E8Result(IReadOnlyList<E8Arm> arms, int[] refContinuation, int refMaskCount, bool refMatchesRecorded, double fullPrefillMs, double refGenMs)
+internal sealed class E8Result(IReadOnlyList<E8Arm> arms, int[] refContinuation, int refMaskCount, bool refMatchesRecorded, double fullPrefillMs, double refGenMs,
+    float[]? refMargins = null)
     : IReadOnlyList<E8Arm>
 {
     public IReadOnlyList<E8Arm> Arms { get; } = arms;
@@ -37,6 +38,8 @@ internal sealed class E8Result(IReadOnlyList<E8Arm> arms, int[] refContinuation,
     public bool RefMatchesRecorded { get; } = refMatchesRecorded;
     public double FullPrefillMs { get; } = fullPrefillMs;
     public double RefGenMs { get; } = refGenMs;
+    /// <summary>Per reference token: logit of the chosen token minus the runner-up (small = a knife-edge tie that any tiny numeric difference can flip).</summary>
+    public float[] RefMargins { get; } = refMargins ?? [];
     public E8Arm this[int index] => Arms[index];
     public int Count => Arms.Count;
     public IEnumerator<E8Arm> GetEnumerator() => Arms.GetEnumerator();
@@ -116,12 +119,13 @@ internal static class E8Core
         // What every arm is scored against: the greedy output a full prefill of the NEW context gives (generateReference), so the
         // edit's own effect on the output is not charged to reuse. Otherwise the recorded turn is teacher-forced (unit tests).
         int[] refCont = c.Continuation;
+        float[]? margins = null;
         int refMask = c.MaskCount;
         double genMs = 0;
         if (generateReference)
         {
             var genSw = Stopwatch.StartNew();
-            refCont = GreedyContinuation(lab, full, L, c.Query, maxReference);
+            (refCont, margins) = GreedyContinuation(lab, full, L, c.Query, maxReference);
             genMs = genSw.Elapsed.TotalMilliseconds;
             refMask = MaskCount(lab.Tokenizer, refCont);
         }
@@ -225,14 +229,15 @@ internal static class E8Core
               }
             }
         }
-        return new E8Result(results, refCont, refMask, matches, fullMs, genMs);
+        return new E8Result(results, refCont, refMask, matches, fullMs, genMs, margins);
     }
 
     /// <summary>Greedy decode of up to <paramref name="max"/> tokens after the context <c>[0, L)</c> in <paramref name="cache"/> and the
     /// <paramref name="query"/>; stops after an end-of-turn token. The cache is rolled back to <c>L</c>.</summary>
-    internal static int[] GreedyContinuation(LabModel lab, SimpleKvCache cache, int L, int[] query, int max)
+    internal static (int[] Tokens, float[] Margins) GreedyContinuation(LabModel lab, SimpleKvCache cache, int L, int[] query, int max)
     {
         var generated = new List<int>();
+        var margins = new List<float>();
         try
         {
             lab.Prefill(cache, query.AsSpan(0, query.Length - 1), L, 512);
@@ -241,6 +246,10 @@ internal static class E8Core
             {
                 float[] logits = lab.ForwardLogits(cache, [token], pos++, allRows: false);
                 token = Metrics.ArgMax(logits);
+                float second = float.NegativeInfinity;
+                for (int v = 0; v < logits.Length; v++)
+                    if (v != token && logits[v] > second) second = logits[v];
+                margins.Add(logits[token] - second);
                 generated.Add(token);
                 string piece = lab.Tokenizer.DecodeToken(token);
                 if (token == lab.Tokenizer.EosTokenId || piece.Contains("<|im_end|>", StringComparison.Ordinal)
@@ -248,7 +257,7 @@ internal static class E8Core
             }
         }
         finally { cache.Rollback(L); }
-        return generated.ToArray();
+        return (generated.ToArray(), margins.ToArray());
     }
 
     /// <summary>Tokens that count as the answer proper: a tool call up to its closing brace, else the first 32 tokens (at least 1).</summary>
