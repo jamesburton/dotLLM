@@ -262,7 +262,8 @@ internal static class Program
                     Get(key, fallback).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
                 return E8Command.Run(new E8Options(
                     Get("model"), Get("transcripts"), List("edits", string.Join(',', E8Edits.All)), List("arms", "naive,chunk_starts,query,random"),
-                    Ints("budgets", "5,10,20,40"), Int("seed", 0), Int("max-instances", 0), Int("threads", 0), Get("out")));
+                    Ints("budgets", "5,10,20,40"), Int("seed", 0), Int("max-instances", 0), Int("threads", 0), Get("out"),
+                    Int("shift-error", 0), Int("max-reference", 96)));
             }
             case "backend-check":
                 return BackendCheck.Run(Get("model"), Int("tokens", 64), Int("threads", 0));

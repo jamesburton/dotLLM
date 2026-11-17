@@ -209,6 +209,10 @@ public sealed class E8ContextTests
     [InlineData("sys_small", true)]
     [InlineData("sys_large", true)]
     [InlineData("tools", true)]
+    [InlineData("tool_rename", true)]
+    [InlineData("tool_remove", true)]
+    [InlineData("sys_rewrite", true)]
+    [InlineData("format", true)]
     public void BuildCase_PrefixEditChangesOnlyThePrefix(string edit, bool prefixChanges)
     {
         E8Transcript t = Transcript();
@@ -240,6 +244,36 @@ public sealed class E8ContextTests
         Assert.Throws<InvalidDataException>(() => E8Context.BuildCase(new LeakyTemplate(), new CharTokenizer(), t, "sys_small"));
         E8Case control = E8Context.BuildCase(new LeakyTemplate(), new CharTokenizer(), t, "none"); // same prefix: nothing leaks
         Assert.Equal(2, control.Chunks.Length);
+    }
+
+    [Fact]
+    public void BehaviouralEdits_RenameRemoveRewriteAndAddAFormatRule_WithoutMutatingTheInput()
+    {
+        E8Transcript t = Transcript();
+        (_, List<E8Tool> renamed) = E8Edits.Apply("tool_rename", t.System, t.Tools);
+        Assert.Equal(["open_file", "grep"], renamed.Select(x => x.Name));
+        (_, List<E8Tool> removed) = E8Edits.Apply("tool_remove", t.System, t.Tools);
+        Assert.Equal(["read_file"], removed.Select(x => x.Name));
+        (string rewritten, _) = E8Edits.Apply("sys_rewrite", t.System, t.Tools);
+        Assert.DoesNotContain(t.System, rewritten, StringComparison.Ordinal);
+        (string formatted, _) = E8Edits.Apply("format", t.System, t.Tools);
+        Assert.StartsWith(t.System, formatted, StringComparison.Ordinal);
+        Assert.Contains("Output format:", formatted, StringComparison.Ordinal);
+        Assert.Equal(["read_file", "grep"], t.Tools.Select(x => x.Name)); // original untouched
+        Assert.All(E8Edits.Every, e => Assert.NotNull(E8Edits.Apply(e, t.System, t.Tools).Tools));
+    }
+
+    [Fact]
+    public void MaskCount_IsTheToolCallUpToItsClosingBrace_OrTheFirst32TokensOfPlainText()
+    {
+        var tok = new SpecialsTokenizer("<tool_call>", "</tool_call>");
+        int[] call = tok.Encode("<tool_call>\n{\"name\": \"grep\", \"arguments\": {\"q\": \"Foo\"}}\n</tool_call>");
+        int m = E8Core.MaskCount(tok, call);
+        Assert.EndsWith("}", tok.Decode(call.AsSpan(0, m)), StringComparison.Ordinal);
+        Assert.True(m < call.Length);
+        int[] plain = tok.Encode(new string('x', 100));
+        Assert.Equal(32, E8Core.MaskCount(tok, plain));
+        Assert.Equal(5, E8Core.MaskCount(tok, tok.Encode("hello")));
     }
 
     [Fact]

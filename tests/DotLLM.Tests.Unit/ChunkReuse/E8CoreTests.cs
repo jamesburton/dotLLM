@@ -85,6 +85,25 @@ public sealed class E8CoreTests : IDisposable
     }
 
     [Fact]
+    public void ExactMatch_IsAgainstTheFullPrefillGreedyOutput_NotTheRecordedTurn()
+    {
+        using LabModel lab = Load();
+        // The recorded continuation is arbitrary: the reference must be what a full prefill generates, and an unchanged-prefix
+        // control must reproduce it exactly.
+        E8Result ok = E8Core.Run(lab, Case(OldPrefix), ["naive"], [0], seed: 1, generateReference: true, maxReference: 6);
+        Assert.NotEmpty(ok.RefContinuation);
+        Assert.False(ok.RefContinuation.AsSpan().SequenceEqual(Continuation), "fixture: the reference equals the arbitrary recorded turn");
+        Assert.False(ok.RefMatchesRecorded);
+        E4Command.Eval control = Find(ok, "naive", 0).Eval;
+        Assert.True(control.MaskEm, "unchanged-prefix naive must reproduce the full-prefill greedy output on the mask");
+        Assert.Equal(1.0, control.Top1Mask);
+        // Failing control: a wrong shift must flip at least one reference token on the mask (EM 0) or at least blow up the KL.
+        E4Command.Eval bad = Find(E8Core.Run(lab, Case(OldPrefix), ["naive"], [0], seed: 1, shiftError: 1, generateReference: true, maxReference: 6), "naive", 0).Eval;
+        _output.WriteLine($"shift error: EM {bad.MaskEm}, mask top-1 {bad.Top1Mask:F2}, KL mask {bad.KlMask:E3}");
+        Assert.True(!bad.MaskEm || bad.KlMask > 1e-4, "a mis-shifted reuse is indistinguishable from exact on the reference-based EM");
+    }
+
+    [Fact]
     public void StoredRows_AreDeRotatedToPositionZero()
     {
         using LabModel lab = Load();

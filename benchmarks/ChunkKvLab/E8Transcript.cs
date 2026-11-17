@@ -47,6 +47,8 @@ internal sealed class E8Transcript
 {
     [JsonPropertyName("id")] public string Id { get; set; } = "";
     [JsonPropertyName("model")] public string Model { get; set; } = "";
+    /// <summary>Content id of the GGUF the transcript was recorded on (from the server's /props); empty for older recordings.</summary>
+    [JsonPropertyName("model_id")] public string ModelId { get; set; } = "";
     [JsonPropertyName("source")] public string Source { get; set; } = "";
     [JsonPropertyName("system")] public string System { get; set; } = "";
     [JsonPropertyName("tools")] public List<E8Tool> Tools { get; set; } = [];
@@ -67,7 +69,22 @@ internal sealed class E8Transcript
 /// <summary>The prefix edits E8 applies between the OLD and the NEW request.</summary>
 internal static class E8Edits
 {
+    /// <summary>The benign edits of the first pilot (the correct next action does not change).</summary>
     public static readonly string[] All = ["none", "sys_small", "sys_large", "tools"];
+
+    /// <summary>Edits that can change what the model should do next: a tool renamed or removed, a rewritten system prompt, an output-format rule.</summary>
+    public static readonly string[] Behavioural = ["tool_rename", "tool_remove", "sys_rewrite", "format"];
+
+    /// <summary>Every edit the harness knows.</summary>
+    public static readonly string[] Every = [.. All, .. Behavioural];
+
+    private const string RewrittenSystem =
+        "You are a terse repository assistant. Never read more than two files per question: after two tool results you must answer in plain "
+        + "text from what you have seen, even if the answer is incomplete. Prefer list_dir over read_file when unsure.";
+
+    private const string FormatRule =
+        "\n\nOutput format: before every tool call write one sentence starting with 'Plan:'; give the final answer as exactly three bullet "
+        + "points, each starting with '- ', and nothing else.";
 
     private const string LargeBlock =
         "You are an autonomous software agent working inside a repository you cannot see all of. Read before you write, prefer the "
@@ -93,8 +110,24 @@ internal static class E8Edits
                 edited[0].Description += " (read-only)";
                 return (system, edited);
             }
+            case "tool_rename":
+            {
+                if (tools.Count == 0) throw new InvalidOperationException("the 'tool_rename' edit needs a transcript with tools");
+                var edited = tools.Select(t => new E8Tool { Name = t.Name, Description = t.Description, Parameters = t.Parameters }).ToList();
+                edited[0].Name = "open_" + edited[0].Name.Replace("read_", "", StringComparison.Ordinal);
+                return (system, edited);
+            }
+            case "tool_remove":
+            {
+                if (tools.Count < 2) throw new InvalidOperationException("the 'tool_remove' edit needs at least two tools");
+                return (system, tools.Take(tools.Count - 1).ToList());
+            }
+            case "sys_rewrite":
+                return (RewrittenSystem, tools);
+            case "format":
+                return (system.TrimEnd() + FormatRule, tools);
             default:
-                throw new ArgumentException($"unknown edit '{edit}'; expected one of {string.Join(", ", All)}");
+                throw new ArgumentException($"unknown edit '{edit}'; expected one of {string.Join(", ", Every)}");
         }
     }
 }
