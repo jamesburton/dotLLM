@@ -125,6 +125,85 @@ public sealed class E8ContextTests
         Assert.StartsWith("CALL", cont, StringComparison.Ordinal);
     }
 
+    /// <summary>One token per listed special string (longest match), one token per char otherwise: like a real BPE vocabulary where
+    /// <c>&lt;tool_call&gt;</c> and <c>&lt;think&gt;</c> are single tokens, so a cut inside them changes the token count.</summary>
+    private sealed class SpecialsTokenizer(params string[] specials) : ITokenizer
+    {
+        private readonly string[] _specials = specials.OrderByDescending(s => s.Length).ToArray();
+        public int[] Encode(string text)
+        {
+            var ids = new List<int>();
+            for (int i = 0; i < text.Length;)
+            {
+                int k = Array.FindIndex(_specials, s => string.CompareOrdinal(text, i, s, 0, s.Length) == 0);
+                if (k >= 0) { ids.Add(0x10000 + k); i += _specials[k].Length; }
+                else ids.Add(text[i++]);
+            }
+            return ids.ToArray();
+        }
+        public string Decode(ReadOnlySpan<int> tokenIds)
+        {
+            var sb = new StringBuilder();
+            foreach (int id in tokenIds) sb.Append(id >= 0x10000 ? _specials[id - 0x10000] : ((char)id).ToString());
+            return sb.ToString();
+        }
+        public string Decode(ReadOnlySpan<int> tokenIds, bool stripBosSpace) => Decode(tokenIds);
+        public string DecodeToken(int tokenId) => Decode([tokenId]);
+        public int BosTokenId => -1;
+        public int EosTokenId => -1;
+        public int VocabSize => 0x20000;
+        public int CountTokens(string text) => Encode(text).Length;
+    }
+
+    /// <summary>Qwen3-Instruct-2507 shape: the LAST assistant message gets an empty think block, and a tool call renders as
+    /// <c>&lt;tool_call&gt;</c> JSON, so it shares the characters <c>&lt;t</c> with <c>&lt;think&gt;</c>.</summary>
+    private sealed class QwenCallTemplate : IChatTemplate
+    {
+        public string Apply(IReadOnlyList<ChatMessage> messages, ChatTemplateOptions options)
+        {
+            var sb = new StringBuilder();
+            for (int i = 0; i < messages.Count; i++)
+            {
+                ChatMessage m = messages[i];
+                sb.Append("<|im_start|>").Append(m.Role).Append('\n');
+                if (m.Role == "assistant" && i == messages.Count - 1) sb.Append("<think>\n\n</think>\n\n");
+                sb.Append(m.Content);
+                if (m.ToolCalls is { Length: > 0 })
+                    sb.Append(string.Join("", m.ToolCalls.Select(c => $"<tool_call>\n{{\"name\": \"{c.FunctionName}\"}}\n</tool_call>")));
+                sb.Append("<|im_end|>\n");
+            }
+            if (options.AddGenerationPrompt) sb.Append("<|im_start|>assistant\n");
+            return sb.ToString();
+        }
+    }
+
+    [Fact]
+    public void Build_AssistantCallThatSharesItsFirstCharsWithTheTemplateThinkBlock_IsNotCutInsideTheCall()
+    {
+        var tok = new SpecialsTokenizer("<tool_call>", "</tool_call>", "<think>", "</think>", "<|im_start|>", "<|im_end|>");
+        E8Transcript t = Transcript();
+        E8Parts p = E8Context.Build(new QwenCallTemplate(), tok, t.System, t.Tools, t);
+
+        string full = new QwenCallTemplate().Apply(
+            [new ChatMessage { Role = "system", Content = t.System }, .. t.Messages.Select(m => m.ToChat())],
+            new ChatTemplateOptions { AddGenerationPrompt = true, Tools = t.Tools.Select(x => x.ToDefinition()).ToArray() });
+        int[] whole = tok.Encode(full);
+        int[] parts = [.. p.Prefix, .. p.Messages.SelectMany(m => m.Tokens), .. p.Query];
+        Assert.Equal(whole, parts); // same token count AND same ids: the harness prompt is the server prompt
+        string assistant = tok.Decode(p.Messages[1].Tokens);
+        Assert.StartsWith("<|im_start|>assistant\n<tool_call>", assistant, StringComparison.Ordinal);
+        Assert.EndsWith("</tool_call><|im_end|>\n", assistant, StringComparison.Ordinal); // the whole call is the assistant chunk
+    }
+
+    [Fact]
+    public void Build_PartsThatDoNotTokenizeLikeTheWholeRender_Throw()
+    {
+        // "<|end|><|user|>" contains the special "|><|": the token straddles the message boundary, so per-message tokenization differs.
+        var tok = new SpecialsTokenizer("|><|");
+        E8Transcript t = Transcript();
+        Assert.Throws<InvalidDataException>(() => E8Context.Build(new FakeTemplate(), tok, t.System, t.Tools, t));
+    }
+
     [Theory]
     [InlineData("none", false)]
     [InlineData("sys_small", true)]
