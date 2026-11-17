@@ -269,11 +269,21 @@ public sealed class E8ContextTests
         var tok = new SpecialsTokenizer("<tool_call>", "</tool_call>");
         int[] call = tok.Encode("<tool_call>\n{\"name\": \"grep\", \"arguments\": {\"q\": \"Foo\"}}\n</tool_call>");
         int m = E8Core.MaskCount(tok, call);
-        Assert.EndsWith("}", tok.Decode(call.AsSpan(0, m)), StringComparison.Ordinal);
+        Assert.EndsWith("\"Foo\"}}", tok.Decode(call.AsSpan(0, m)), StringComparison.Ordinal); // the OUTER closing brace, not the first one
         Assert.True(m < call.Length);
         int[] plain = tok.Encode(new string('x', 100));
         Assert.Equal(32, E8Core.MaskCount(tok, plain));
         Assert.Equal(5, E8Core.MaskCount(tok, tok.Encode("hello")));
+    }
+
+    [Fact]
+    public void Select_IsRoundRobinOverTaskFamilies_DeepestTurnFirst_AndExpectedRowsCountsThreeRandomSeeds()
+    {
+        string[] files = ["a-t2.json", "a-t3.json", "a-t4.json", "b-t2.json", "b-t3.json"];
+        Assert.Equal(["a-t4.json", "b-t3.json", "a-t3.json"], E8Command.Select(files, 3));
+        Assert.Equal(5, E8Command.Select(files, 0).Length);
+        // full + naive + split + chunk_starts x2 budgets + random 3 seeds x 2 budgets
+        Assert.Equal(1 + 1 + 1 + 2 + 6, E8Command.ExpectedRows(["naive", "split", "chunk_starts", "random"], 2));
     }
 
     [Fact]
