@@ -8,14 +8,16 @@ namespace DotLLM.Server.ChunkCache;
 /// sources); a later calibration task replaces them per model and kernel.
 /// </summary>
 /// <param name="UsPerRowKey">Microseconds per (recomputed row × visible key), whole forward.</param>
+/// <param name="MsPerRow">Milliseconds per recomputed row, independent of the visible keys (the per-row matmuls; dominant on the tiled
+/// Vulkan kernel, where attention over the visible keys is cheap). Zero for a model fitted without it.</param>
 /// <param name="AssemblyMsPerKTokens">Milliseconds to assemble 1,000 stored chunk tokens into the KV cache.</param>
 /// <param name="PrefillTokensPerSec">Ordinary prefill throughput, used when the request itself measured none.</param>
-internal sealed record ChunkCostModel(double UsPerRowKey, double AssemblyMsPerKTokens, double PrefillTokensPerSec)
+internal sealed record ChunkCostModel(double UsPerRowKey, double MsPerRow, double AssemblyMsPerKTokens, double PrefillTokensPerSec)
 {
     private static readonly Lazy<IReadOnlyDictionary<string, ChunkCostModel>> Defaults = new(LoadDefaults);
 
     /// <summary>The model for the CPU backend when the embedded defaults are unreadable (never expected).</summary>
-    internal static ChunkCostModel Fallback { get; } = new(0.9, 111.0, 140.0);
+    internal static ChunkCostModel Fallback { get; } = new(0.9, 0.0, 111.0, 140.0);
 
     /// <summary>The default model for a backend tag; the CPU model for an unknown tag.</summary>
     /// <param name="backend">Backend tag (<c>cpu</c>, <c>vulkan</c>).</param>
@@ -44,7 +46,7 @@ internal sealed record ChunkCostModel(double UsPerRowKey, double AssemblyMsPerKT
         if (rows <= 0)
             return 0;
         double rowKeys = rows * (double)start + rows * (rows + 1) / 2.0;
-        return UsPerRowKey * rowKeys / 1000.0;
+        return MsPerRow * rows + UsPerRowKey * rowKeys / 1000.0;
     }
 
     private static IReadOnlyDictionary<string, ChunkCostModel> LoadDefaults()
@@ -61,6 +63,7 @@ internal sealed record ChunkCostModel(double UsPerRowKey, double AssemblyMsPerKT
                 var b = backend.Value;
                 table[backend.Name] = new ChunkCostModel(
                     b.GetProperty("us_per_row_key").GetDouble(),
+                    b.TryGetProperty("ms_per_row", out var perRow) ? perRow.GetDouble() : 0.0,
                     b.GetProperty("assembly_ms_per_ktokens").GetDouble(),
                     b.GetProperty("prefill_tokens_per_sec").GetDouble());
             }

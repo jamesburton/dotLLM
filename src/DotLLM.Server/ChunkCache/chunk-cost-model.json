@@ -1,12 +1,13 @@
 {
-  "version": 1,
-  "note": "Provisional defaults for the chunk_cache shadow plan, measured on Qwen3-4B (F32 K/V) on one AMD Strix Halo box. Calibrated per model and kernel later; a prediction, never a promise.",
+  "version": 2,
+  "note": "Provisional defaults for the chunk_cache shadow plan, measured on Qwen3-4B (F32 K/V) on one AMD Strix Halo box (vulkan: tiled kernel, G2b; cpu: E1). Calibrated per model and kernel later; a prediction, never a promise.",
   "backends": {
     "vulkan": {
-      "us_per_row_key": 16.0,
-      "assembly_ms_per_ktokens": 14.3,
-      "prefill_tokens_per_sec": 1400.0,
-      "source": "G2 (ATTN_QPOS selective recompute: 13-19 us per recomputed row x visible key, whole forward); G1 (device-copy assembly ~70,000 tok/s; full prefill ~10x the CPU)"
+      "us_per_row_key": 0.04,
+      "ms_per_row": 0.78,
+      "assembly_ms_per_ktokens": 58.8,
+      "prefill_tokens_per_sec": 1300.0,
+      "source": "G2b (tiled ATTN_QPOS, 132 single-pass rows, 2K and 8K; experiments/I1-shadow-cost/fit.py): ms = 0.78 * rows + 0.04 us * rows * L/2; assembly = median device-copy ms per 1,000 tokens (22 asm_device rows); full prefill ~1,300 tok/s (ordinary kernel, 1.56 s at 2K)"
     },
     "cpu": {
       "us_per_row_key": 0.9,
