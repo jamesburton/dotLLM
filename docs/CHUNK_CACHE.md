@@ -276,7 +276,7 @@ fields are unchanged: no `cache_read_input_tokens`, rulings 40 and 46). Shapes m
   request's `chunk_cache.recompute.budget`, a number from 0 to 1, ruling 50; any other value is
   `chunk_annotation_malformed` and the default applies), `predicted_ttft_ms` = assembly + recompute (µs per recomputed
   row × visible key) + prefill of the rest, and `full_prefill_estimate_ms` as below. The constants are provisional
-  (`ChunkCache/chunk-cost-model.json`, embedded, with sources: Vulkan 16 µs per row × key from G2, CPU from E1); they
+  (`ChunkCache/chunk-cost-model.json`, embedded, with sources: Vulkan 0.78 ms per recomputed row + 0.04 µs per row × key and 58.8 ms per 1,000 assembled tokens from G2b (tiled kernel; the earlier 16 µs per row × key was the reference kernel), CPU from E1); they
   are a prediction, calibrated later.
 - `timings_ms`: `assembly`, `probe`, `recompute` 0; `prefill` measured; `full_prefill_estimate` is an **estimate** of the
   unannotated request's prefill of the non-prefix rows (ruling 48): at this request's own measured prefill rate (v1
