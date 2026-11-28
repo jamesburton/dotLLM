@@ -55,4 +55,84 @@ public sealed class BonsaiVisionEncoderTests
                     }
         }
     }
+    private static float[] ReadF32(string path) { var b = File.ReadAllBytes(path); var f = new float[b.Length / 4]; Buffer.BlockCopy(b, 0, f, 0, b.Length); return f; }
+
+    /// <summary>
+    /// The F32-weights control (INKLING2 section 12): the mmproj with its Q8_0 matrices dequantised to F32 (<c>mmproj-f32-control.gguf</c>, made by
+    /// <c>tools/bonsai25-vision-oracle/f32_mmproj.py</c>) removes the Q8_0 activation quantisation on both sides. A systematic error would survive it.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("rainbow80")]
+    [InlineData("news224x168")]
+    [InlineData("news640x488")]
+    public void Control_F32WeightsMmproj_IsAtTheF16StorageFloor(string name)
+    {
+        string dir = BonsaiVisionFixtures.OracleDir;
+        string ctl = Path.Combine(dir, "mmproj-f32-control.gguf"), emb = Path.Combine(dir, "control", "f32-" + name, "embd.f32");
+        Skip.If(!File.Exists(ctl) || !File.Exists(emb), "F32-weights control oracle not generated");
+        var o = BonsaiVisionFixtures.LoadOracle(name);
+        using var enc = QwenVlVisionEncoder.Load(ctl, ThreadingConfig.Auto, embedPrecision: VisionEmbedPrecision.F32);
+        using var e = enc.Encode(o.Image);
+        var (rel, cos) = BonsaiVisionFixtures.Compare(e, ReadF32(emb));
+        _out.WriteLine($"{name} F32-weights control: relRMS {rel:E3} minRowCos {cos:F6}");
+        foreach (bool exact in new[] { true })
+        foreach (bool skip in new[] { false, true })
+        {
+            enc.ExactGelu = exact; enc.SkipIm2colF16Rounding = skip;
+            using var e2 = enc.Encode(o.Image);
+            var (r2, c2) = BonsaiVisionFixtures.Compare(e2, ReadF32(emb));
+            _out.WriteLine($"{name} F32-weights control exactGelu={exact} skipIm2colF16={skip}: relRMS {r2:E3} minRowCos {c2:F6}");
+        }
+        Assert.True(rel < ControlGate(name), $"relRMS {rel} (gate {ControlGate(name):E1})");
+    }
+
+    [SkippableFact]
+    public void Report_OneLsbPerturbation()
+    {
+        string dir = BonsaiVisionFixtures.OracleDir;
+        string lsb = Path.Combine(dir, "control", "lsb-news224x168", "embd.f32");
+        Skip.If(!File.Exists(lsb), "LSB control oracle not generated");
+        var o = BonsaiVisionFixtures.LoadOracle("news224x168");
+        var a = o.Embd; var b = ReadF32(lsb);
+        double num = 0, den = 0;
+        for (int i = 0; i < a.Length; i++) { num += (a[i] - b[i]) * (double)(a[i] - b[i]); den += (double)a[i] * a[i]; }
+        _out.WriteLine($"llama.cpp itself, one input byte +-1 LSB (news224x168): relRMS {Math.Sqrt(num / den):E3}");
+    }
+
+    /// <summary>The control gate per image: the F32-weights control sits at 4e-4 / 8e-3 / 1.5e-3 (relRMS), so a bound of about 2-3x each separates a real error.</summary>
+    private static double ControlGate(string name) => name switch { "news224x168" => 1.5e-2, _ => 4e-3 };
+
+    /// <summary>
+    /// Prove-the-test-can-fail (CLAUDE.md): every deliberately wrong encoder must leave the control gate at one image at least. The control removes the Q8_0 activation
+    /// noise that hides most errors in the shipped-mmproj gate, so this is the sharp instrument; mutants that survive are listed in docs/INKLING2.md section 12d.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(QwenVlVisionMutant.PosembHalfPixel)]
+    [InlineData(QwenVlVisionMutant.RasterOrder)]
+    [InlineData(QwenVlVisionMutant.RopeAxesSwapped)]
+    [InlineData(QwenVlVisionMutant.RopeAdjacentPairs)]
+    [InlineData(QwenVlVisionMutant.FirstPatchKernelOnly)]
+    [InlineData(QwenVlVisionMutant.NoPostLn)]
+    [InlineData(QwenVlVisionMutant.GeluErf)]
+    [InlineData(QwenVlVisionMutant.WrongAttnScale)]
+    public void Control_Mutants_AreKilled(QwenVlVisionMutant mutant)
+    {
+        string dir = BonsaiVisionFixtures.OracleDir;
+        string ctl = Path.Combine(dir, "mmproj-f32-control.gguf");
+        Skip.If(!File.Exists(ctl), "F32-weights control not generated");
+        using var enc = QwenVlVisionEncoder.Load(ctl, ThreadingConfig.Auto, embedPrecision: VisionEmbedPrecision.F32);
+        enc.Mutant = mutant;
+        bool killed = false;
+        foreach (string name in BonsaiVisionFixtures.Images)
+        {
+            string emb = Path.Combine(dir, "control", "f32-" + name, "embd.f32");
+            Skip.If(!File.Exists(emb), "F32-weights control oracle not generated");
+            var o = BonsaiVisionFixtures.LoadOracle(name);
+            using var e = enc.Encode(o.Image);
+            var (rel, _) = BonsaiVisionFixtures.Compare(e, ReadF32(emb));
+            _out.WriteLine($"{mutant} {name}: relRMS {rel:E3} (gate {ControlGate(name):E1})");
+            killed |= rel > ControlGate(name);
+        }
+        Assert.True(killed, $"mutant {mutant} stayed inside the control gate on every image");
+    }
 }

@@ -566,6 +566,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
         float* attnOut = (float*)_state.AttnOutput;
 
         initialHidden.CopyTo(new Span<float>(hidden, seqLen * hiddenSize));
+        _ropeMode = RopeMode.Plain;   // the partial-offload tail never carries image rows or a rope delta (#2073): do not reuse the last trunk forward's mode
 
         var kinds = _layout.LayerKind;
         // The tail's layer indices are LOCAL (the config is a re-sliced view), so a global-index modifier cannot be applied here.
@@ -1232,7 +1233,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
         float* attnOut = (float*)_state.AttnOutput;
 
         EmbedTokens(tokenIds, hidden, hiddenSize);
-        PrepareVision(positions, kvCache, hidden, hiddenSize);   // #2073: image rows + the rope mode (plain / delta-shifted / M-RoPE)
+        PrepareVision(positions, kvCache, hidden, hiddenSize, mtpState is not null);   // #2073: image rows + the rope mode (plain / delta-shifted / M-RoPE)
 
         if (TensorDump.Enabled)
             TensorDump.Dump2D("token_embd", hidden, seqLen, hiddenSize);

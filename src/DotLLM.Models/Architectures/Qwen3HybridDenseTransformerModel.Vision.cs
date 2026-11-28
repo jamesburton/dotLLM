@@ -56,7 +56,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IImageInpu
     }
 
     /// <summary>Runs at the top of every trunk forward after the embeddings: injects image rows and decides the rope mode.</summary>
-    private void PrepareVision(ReadOnlySpan<int> positions, IKvCache? kvCache, float* hidden, int hiddenSize)
+    private void PrepareVision(ReadOnlySpan<int> positions, IKvCache? kvCache, float* hidden, int hiddenSize, bool hasMtpState)
     {
         object key = (object?)kvCache ?? this;
         int seqLen = positions.Length;
@@ -88,6 +88,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IImageInpu
             }
             if (Mutant == VisionMutant.SwapYx) for (int r = 0; r < seqLen; r++) (_ropeY[r], _ropeX[r]) = (_ropeX[r], _ropeY[r]);
             _ropeMode = RopeMode.Mrope;
+            ThrowIfMtp(hasMtpState);
             return;
         }
         // No images in this call: a new sequence clears the delta; a continuation (decode, a later prefill chunk) applies it.
@@ -97,6 +98,14 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IImageInpu
         if (d == 0) { _ropeMode = RopeMode.Plain; return; }
         _ropeMode = RopeMode.Shifted;
         _ropeShift = d;
+        ThrowIfMtp(hasMtpState);
+    }
+
+    /// <summary>The MTP head / absorb path rotates at the slot position and knows no image grid or rope delta: refuse rather than draft from a wrongly rotated head.</summary>
+    private static void ThrowIfMtp(bool hasMtpState)
+    {
+        if (hasMtpState)
+            throw new NotSupportedException("MTP cannot run on a sequence that holds an image (its head rotates at the slot position, not the M-RoPE position); the engine disables MTP for image requests.");
     }
 
     private void EnsureRopeBuffers(int n)
