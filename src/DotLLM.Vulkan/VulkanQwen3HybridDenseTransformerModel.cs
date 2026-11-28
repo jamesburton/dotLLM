@@ -232,6 +232,8 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         _iqF16Prefill?.InvalidateDescriptorCache();
         _gumbelKernel?.InvalidateDescriptorCache();
         _gumbelRowsKernel?.InvalidateDescriptorCache();
+        _mropeKernel?.InvalidateDescriptorCache();
+        _injectKernel?.InvalidateDescriptorCache();
     }
 
     /// <summary>
@@ -593,7 +595,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         // kernel's descriptor cache. That path calls vkResetDescriptorPool, which frees sets an
         // already-recorded dispatch still references (DescriptorSetCache's own remarks document
         // exactly this hazard), so it must never run against an open command buffer.
-        int headRows = seqLen <= _allRowLogitsLimit ? seqLen : 1;
+        int headRows = seqLen <= _allRowLogitsLimit && !_lastRowOnly ? seqLen : 1;
 
         // A tile too deep for one attention layer to fit the submission budget runs as row slices (issue #1100).
         if (ForwardInRowSlices(tokenIds, positions, deviceId, kvCache, gdnState, mtpState) is { } sliced)
@@ -623,7 +625,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         _pendingCommitRows = 0;
         _rowSnapshotValidRows = 0;
 
-        UploadPositions(positions);
+        PrepareRopeAndImages(positions, kvCache, mtpState);   // #2073: image rows, M-RoPE / rope-delta positions
 
         var kinds = _layout.LayerKind;
 
@@ -649,6 +651,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         ProfBeginSubmit(cmdBuf);
         if (commitRows > 0) RecordCommitRows(cmdBuf, commitRows);
         RecordEmbeddingGather(cmdBuf, tokenIds);
+        if (_injectCount > 0) RecordImageInject(cmdBuf, seqLen);   // #2073: image rows replace the token rows (primal basis)
         KernelSupport.TransferToComputeBarrier(cmdBuf);
         if (!fuse)
         {
@@ -1534,7 +1537,13 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             requests[i].TokenIds.Span.CopyTo(tokens.AsSpan(offsets[i]));
             requests[i].Positions.Span.CopyTo(positionsAll.AsSpan(offsets[i]));
         }
-        _device.Upload(MemoryMarshal.AsBytes(positionsAll.AsSpan()), _batchPositions!);
+        // #2073: rope positions are slot - the sequence's image rope delta (KV placement and attention masks keep the slot positions).
+        var ropePositionsAll = new int[sumN];
+        for (int i = 0; i < n; i++)
+            FillBatchRopePositions(requests[i].Positions.Span, requests[i].KvCache, ropePositionsAll.AsSpan(offsets[i], offsets[i + 1] - offsets[i]));
+        _ropeMropeActive = false;
+        _injectCount = 0;
+        _device.Upload(MemoryMarshal.AsBytes(ropePositionsAll.AsSpan()), _batchPositions!);
         // #1434: a pending batched Gumbel draw replaces the logits readback with one token id per sequence (single-token rows only).
         var gumbelBatch = _pendingGumbelBatch;
         _pendingGumbelBatch = null;
@@ -2161,8 +2170,11 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
 
         // 5. RoPE — NeoX pair pattern over the first ropeDim of each head, mirroring
         //    the CPU reference's choice so device output matches CPU output.
-        _kernels.RecordRopeNeoX(cmdBuf, _state.Q, _state.K, _state.PositionsBuffer,
-            seqLen, numHeads, numKvHeads, headDim, _ropeDim, _ropeTheta);
+        if (_ropeMropeActive)   // #2073: prefill rows that include image rows rotate on their (t, y, x) grid positions
+            _mropeKernel!.Record(cmdBuf, _state.Q, _state.K, _mropePos!, _mropeAxisBuf!, seqLen, numHeads, numKvHeads, headDim, _ropeDim, _ropeTheta);
+        else
+            _kernels.RecordRopeNeoX(cmdBuf, _state.Q, _state.K, _state.PositionsBuffer,
+                seqLen, numHeads, numKvHeads, headDim, _ropeDim, _ropeTheta);
 
         // 6. Attention.
         VulkanDevice.Buffer kSrc, vSrc;
@@ -3347,6 +3359,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         _weights.Dispose();
         _gdnCache.Dispose();
         _hadamard?.Dispose();
+        DisposeVision();
         _embedGather?.Dispose();
         _gumbelKernel?.Dispose();
         _gumbelIds?.Dispose();
