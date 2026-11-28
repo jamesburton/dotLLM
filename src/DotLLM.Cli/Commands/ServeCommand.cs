@@ -300,7 +300,7 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
 
         /// <summary>Image input: policy for an image over the model's image-token limit (#2035).</summary>
         [CommandOption("--image-over-limit")]
-        [Description("Image input: what to do with an image that needs more image tokens than the model allows (Inkling 2: 4096). " +
+        [Description("Image input: what to do with an image that needs more image tokens than the model allows (4096 for Inkling 2 and Bonsai 2.5). " +
                      "'refuse' (default) answers 400; 'downscale' resizes it to fit with a bicubic filter, as llama.cpp does. Falls back to DOTLLM_IMAGE_OVER_LIMIT.")]
         public string? ImageOverLimit { get; set; }
 

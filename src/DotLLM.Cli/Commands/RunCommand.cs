@@ -37,19 +37,19 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         public string? Prompt { get; set; }
 
         [CommandOption("--image")]
-        [Description("Image file (PNG or binary PPM) to include in the prompt; repeatable. Needs a vision model (Inkling 2) and its mmproj GGUF " +
-                     "(--mmproj, or an mmproj*.gguf next to the model). The prompt is wrapped as one user turn: the images first, then the text.")]
+        [Description("Image file (PNG or binary PPM) to include in the prompt; repeatable. Needs a vision model (Inkling 2 or Bonsai 2.5) and its mmproj GGUF " +
+                     "(--mmproj, or an *mmproj*.gguf next to the model). The prompt is wrapped as one user turn: the images first, then the text.")]
         public string[] Images { get; set; } = Array.Empty<string>();
 
         [CommandOption("--image-over-limit")]
-        [Description("What to do with an --image that needs more image tokens than the model allows (Inkling 2: 4096): 'refuse' (default) stops with an error; " +
+        [Description("What to do with an --image that needs more image tokens than the model allows (4096 for Inkling 2 and Bonsai 2.5): 'refuse' (default) stops with an error; " +
                      "'downscale' resizes it to fit with a bicubic filter, as llama.cpp does. Default: refuse. Falls back to DOTLLM_IMAGE_OVER_LIMIT. " +
                      "The other image bounds are the DOTLLM_IMAGE_* variables (docs/CLI.md).")]
         public string? ImageOverLimit { get; set; }
 
         /// <summary>Vision projector GGUF for <c>--image</c>.</summary>
         [CommandOption("--mmproj")]
-        [Description("Vision projector GGUF (mmproj) for --image. Default: the first mmproj*.gguf in the model's directory.")]
+        [Description("Vision projector GGUF (mmproj) for --image. Default: the first *mmproj*.gguf in the model's directory.")]
         public string? Mmproj { get; set; }
 
         [CommandOption("--prompt-file")]
@@ -797,7 +797,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             try
             {
                 if (model is not DotLLM.Core.Vision.IImageInputModel)
-                    throw new NotSupportedException($"--image: the {config.Architecture} model does not accept image input (supported: Inkling 2 on the CPU and Vulkan backends).");
+                    throw new NotSupportedException($"--image: the {config.Architecture} model does not accept image input (supported: Inkling 2 and Bonsai 2.5 / Qwen3.5+ hybrid with a Qwen3-VL mmproj).");
                 if (gguf is null) throw new NotSupportedException("--image needs a GGUF model with an embedded chat template.");
                 // The image prefill (IImageInputModel.ForwardWithImages) takes no adapter and would silently run the base model: refuse, as the server does.
                 if (loraAdapter is not null) throw new NotSupportedException("--image cannot be combined with --lora: the image prefill would not apply the adapter.");
@@ -885,7 +885,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             ResponseFormat = responseFormat,
             Threading = threadingInfo,
             Images = imageEmbeddings,
-            ImagePlaceholderTokenId = imageEmbeddings is null ? null : tokenizer.Encode(DotLLM.Models.Vision.VisionSupport.Inkling2ImageToken) is { Length: 1 } ph ? ph[0]
+            ImagePlaceholderTokenId = imageEmbeddings is null ? null : tokenizer.Encode(DotLLM.Models.Vision.VisionSupport.ImagePlaceholderText(config.Architecture)) is { Length: 1 } ph ? ph[0]
                 : throw new InvalidOperationException("the tokenizer does not map the image placeholder to a single token")
         };
 

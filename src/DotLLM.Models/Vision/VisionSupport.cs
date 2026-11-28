@@ -10,6 +10,13 @@ public static class VisionSupport
     /// <summary>The chat template's single image placeholder token of Inkling 2 (<c>processor_config.json</c> <c>image_token</c>).</summary>
     public const string Inkling2ImageToken = "<|unused_200054|>";
 
+    /// <summary>The Qwen3-VL image placeholder (<c>&lt;|image_pad|&gt;</c>) the Qwen3.5+ chat template renders between <c>&lt;|vision_start|&gt;</c> and <c>&lt;|vision_end|&gt;</c> (issue #2073).</summary>
+    public const string QwenVlImageToken = "<|image_pad|>";
+
+    /// <summary>The token text the chat template of <paramref name="architecture"/> renders once per image, which the engine widens to the image's token count.</summary>
+    public static string ImagePlaceholderText(DotLLM.Core.Configuration.Architecture architecture)
+        => architecture == DotLLM.Core.Configuration.Architecture.Qwen3HybridDense ? QwenVlImageToken : Inkling2ImageToken;
+
     /// <summary>
     /// The mmproj GGUF next to <paramref name="modelPath"/> (the layout of a Hugging Face GGUF repo snapshot and of a local folder): the first
     /// <c>mmproj*.gguf</c> in the same directory, or null.
@@ -18,7 +25,9 @@ public static class VisionSupport
     {
         string? dir = Path.GetDirectoryName(Path.GetFullPath(modelPath));
         if (dir is null || !Directory.Exists(dir)) return null;
-        return Directory.EnumerateFiles(dir, "mmproj*.gguf").OrderBy(p => p, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
+        return Directory.EnumerateFiles(dir, "*mmproj*.gguf")
+            .OrderBy(p => Path.GetFileName(p).StartsWith("mmproj", StringComparison.OrdinalIgnoreCase) ? 0 : 1)   // the llama.cpp convention first; Bonsai 2.5 ships <model>-mmproj-Q8_0.gguf
+            .ThenBy(p => p, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
     }
 
     /// <summary>Environment variable that forces the CPU vision encoder even when the model can build a device encoder (<c>cpu</c>).</summary>
