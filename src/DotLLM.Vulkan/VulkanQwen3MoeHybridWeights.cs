@@ -298,33 +298,34 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
             outputW, outputDeviceQt, outputOutputDim, outputInputDim, total);
     }
 
+    /// <summary>#2082: lossless BF16 narrowing of exactly-BF16 F32 GDN gates is ON unless <c>DOTLLM_VK_GDN_GATE_BF16_NARROW=0</c>.</summary>
+    internal static bool GdnGateNarrowEnabled { get; set; } = DotLLM.Models.Architectures.GdnGateNarrowing.EnvEnabled("DOTLLM_VK_GDN_GATE_BF16_NARROW", defaultOn: true);
+
     /// <summary>
     /// Uploads a GDN alpha/beta gate projection. An F32 source whose every value is exactly representable in BF16 (the low 16 bits of each
-    /// word are zero, as in Bonsai 2.5's F32-declared tensors that were BF16 in Bonsai 2) is uploaded as BF16: lossless per request, half the bytes. OPT-IN (DOTLLM_VK_GDN_GATE_BF16_NARROW=1): the BF16 gate GEMM is not batch-invariant against the F32 route (VulkanQwen3HybridDenseForwardBatchTests.ForwardBatchFused_SameGemmRoute fails at 9e-3), and the saving is 45 MiB.
+    /// word are zero, as in Bonsai 2.5's F32-declared tensors that were BF16 in Bonsai 2) is uploaded as BF16: lossless per request, half the bytes. ON by default (#2082; DOTLLM_VK_GDN_GATE_BF16_NARROW=0 opts out): rule 1 (#1107) forbids a wider stored copy of a BF16 tensor, and the saving is 45 MiB on Bonsai 2.5. The ForwardBatchFused_SameGemmRoute mismatch that held this back was the BF16 multi-column GEMV ignoring SmallRowGemvEnabled, not the narrowing. The narrowed copy is a staged upload, so the F32 source pages are dead afterwards and are noted for the #438 release.
     /// Anything else goes through <see cref="UploadProjectionMatrix"/> unchanged.
     /// </summary>
-    private static unsafe VulkanDevice.Buffer UploadGdnGateProjection(
+    internal static unsafe VulkanDevice.Buffer UploadGdnGateProjection(
         VulkanDevice device, VulkanStagingBuffer staging, nint src, QuantizationType qt, int outputDim, int inputDim, bool allowNarrow,
         out QuantizationType deviceQt, out long uploadedBytes)
     {
         long count = (long)outputDim * inputDim;
-        if (allowNarrow && qt == QuantizationType.F32 && (inputDim & 1) == 0 && Environment.GetEnvironmentVariable("DOTLLM_VK_GDN_GATE_BF16_NARROW") == "1")
+        if (allowNarrow && qt == QuantizationType.F32 && (inputDim & 1) == 0 && GdnGateNarrowEnabled)
         {
-            uint* words = (uint*)src;
-            bool exact = true;
-            for (long i = 0; i < count; i++)
-                if ((words[i] & 0xFFFFu) != 0) { exact = false; break; }
-            if (exact)
+            if (DotLLM.Models.Architectures.GdnGateNarrowing.IsExactlyBf16(src, count))
             {
                 nint tmp = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)(count * 2), 64);
                 try
                 {
                     ushort* dst = (ushort*)tmp;
-                    for (long i = 0; i < count; i++) dst[i] = (ushort)(words[i] >> 16);
+                    DotLLM.Models.Architectures.GdnGateNarrowing.NarrowToBf16(src, dst, count);
                     // Staged copy, never the zero-copy host import: tmp is freed on return (UploadBytes memcpys into the staging slot first).
                     uploadedBytes = count * 2;
                     var buf = device.AllocateDeviceLocal(uploadedBytes);
                     staging.UploadBytes(tmp, uploadedBytes, buf);
+                    // The F32 source is dead after this copy (never imported zero-copy): count it as staged so the #438 ledger and the source-page release see it.
+                    VulkanWeightImportPolicy.NoteStaged(src, count * sizeof(float), "gdn_gate_bf16_narrowed");
                     deviceQt = QuantizationType.BF16;
                     return buf;
                 }
@@ -344,7 +345,7 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
         var gate = UploadProjectionMatrix(device, staging, gdnW.GateWeight, gdnW.GateQuantType,
             gdnW.GateOutputDim, gdnW.GateInputDim, forceF32: false, out var gateQt, out long gateBytes);
         // Bonsai 2.5 declares ssm_alpha/ssm_beta F32 where Bonsai 2 declared BF16; every value is exactly BF16-representable (checked at upload),
-        // so an opt-in (DOTLLM_VK_GDN_GATE_BF16_NARROW=1) narrows the device copy to BF16 (half the bytes, the kernels Bonsai 2 used). Off by default: see UploadGdnGateProjection (#2072).
+        // so the device copy is narrowed to BF16 by default (half the bytes, the kernels Bonsai 2 used; DOTLLM_VK_GDN_GATE_BF16_NARROW=0 opts out): see UploadGdnGateProjection (#2072, #2082).
         var alpha = UploadGdnGateProjection(device, staging, gdnW.AlphaWeight, gdnW.AlphaQuantType,
             gdnW.AlphaOutputDim, gdnW.AlphaInputDim, allowNarrow: true, out var alphaQt, out long alphaBytes);
         var beta = UploadGdnGateProjection(device, staging, gdnW.BetaWeight, gdnW.BetaQuantType,
