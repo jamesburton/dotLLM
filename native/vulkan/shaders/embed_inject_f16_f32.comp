@@ -1,0 +1,30 @@
+#version 450
+// Image-row injection into the hidden stream (issue #2073): rows whose selector is not 0xFFFFFFFF are REPLACED by the F16 row `sel[t]` of a compact
+// staging buffer, widened to F32 at the hidden-stream write (no F32 copy of the image rows exists anywhere). Rows with the sentinel are untouched.
+// The F16 rows are read as packed halves (two per uint, hidden is even) so no 16-bit storage extension is needed.
+//
+// Dispatch: local_size_x = 256, groupCount.x = ceil(nRows * hidden / 2 / 256).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430)         buffer BufHidden { float hidden[]; };          // [nRows, hidden]
+layout(set = 0, binding = 1, std430) readonly buffer BufRows   { uint rowsF16[]; };         // [nCompact, hidden] halves, packed in pairs
+layout(set = 0, binding = 2, std430) readonly buffer BufSel    { uint sel[]; };             // [nRows]
+
+layout(push_constant) uniform PushConstants {
+    uint nRows;
+    uint hiddenSize;   // even
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint halfH = pc.hiddenSize >> 1u;
+    if (idx >= pc.nRows * halfH) return;
+    uint t = idx / halfH;
+    uint p = idx % halfH;
+    uint s = sel[t];
+    if (s == 0xFFFFFFFFu) return;
+    vec2 v = unpackHalf2x16(rowsF16[s * halfH + p]);
+    hidden[t * pc.hiddenSize + 2u * p]      = v.x;
+    hidden[t * pc.hiddenSize + 2u * p + 1u] = v.y;
+}
