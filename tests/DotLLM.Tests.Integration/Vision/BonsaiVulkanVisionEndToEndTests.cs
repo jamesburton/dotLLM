@@ -58,7 +58,7 @@ public sealed class BonsaiVulkanVisionEndToEndTests : IDisposable
         var prompt = o.Before.Concat(Enumerable.Repeat(ImagePad, emb.Tokens)).Concat(o.After).ToArray();
         var spans = new[] { new ImageSpan(o.Before.Length, emb) };
         var cfg = model.Config;
-        using var kv = new SimpleKvCache(model.AttentionLayerCount, cfg.NumKvHeads, cfg.HeadDim, prompt.Length + o.Gen.Length + 8);
+        using var kv = model.CreateKvCache(prompt.Length + o.Gen.Length + 8);
         model.ResetSequenceState();
         float[] ours;
         using (var t = model.ForwardWithImages(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, spans, kv, lastTokenLogitsOnly: true)) ours = Row(t);
@@ -97,9 +97,9 @@ public sealed class BonsaiVulkanVisionEndToEndTests : IDisposable
         var (rows, mism) = RunRows(o, model, emb);
         var s = BonsaiVisionEndToEndTests.ScoreRows(o, rows, mism);
         _out.WriteLine($"{name} [Vulkan ViT + Vulkan PQ2_0]: mean KL {s.MeanKl:E2} max {s.MaxKl:E2} top1 {s.Top1}/{s.Rows} greedy mismatches {s.GreedyMismatch}/{o.Gen.Length}");
-        Assert.True(s.MeanKl < 8e-3, $"mean KL {s.MeanKl:E2}");
+        Assert.True(s.MeanKl < 8e-3, $"mean KL {s.MeanKl:E2}");  // measured 5.1e-4 / 3.0e-3 / 1.1e-3
         Assert.True(s.Top1 >= s.Rows - 1, $"top-1 {s.Top1}/{s.Rows}");
-        Assert.True(s.GreedyMismatch <= 1, $"greedy mismatches {s.GreedyMismatch}");
+        Assert.Equal(0, s.GreedyMismatch);
     }
 
     /// <summary>The Vulkan text model alone on llama.cpp's own image embeddings: isolates the text side (M-RoPE kernel, injection, rope delta) from the encoder.</summary>
@@ -116,8 +116,9 @@ public sealed class BonsaiVulkanVisionEndToEndTests : IDisposable
         for (int i = 0; i < emb.Rows.Length; i++) emb.Rows[i] = (Half)o.Embd[i];
         var (rows, mism) = RunRows(o, model, emb);
         var s = BonsaiVisionEndToEndTests.ScoreRows(o, rows, mism);
+        _out.WriteLine("per-row KL: " + string.Join(" ", Enumerable.Range(0, rows.Length).Select(r => BonsaiVisionEndToEndTests.FullKl(o.Logits.AsSpan(r * o.NVocab, o.NVocab), rows[r]).Kl.ToString("E1"))));
         _out.WriteLine($"{name} [Vulkan PQ2_0, oracle embeddings]: mean KL {s.MeanKl:E2} max {s.MaxKl:E2} top1 {s.Top1}/{s.Rows} greedy mismatches {s.GreedyMismatch}/{o.Gen.Length}");
-        Assert.True(s.MeanKl < 5e-3, $"mean KL {s.MeanKl:E2}");
+        Assert.True(s.MeanKl < 5e-4, $"mean KL {s.MeanKl:E2}");  // measured 5.7e-5 / 3.6e-5 / 9.4e-6
         Assert.True(s.Top1 >= s.Rows - 1, $"top-1 {s.Top1}/{s.Rows}");
     }
 }
