@@ -31,6 +31,10 @@ public enum QwenVlVisionMutant
     GeluErf,
     /// <summary>Attention scale 1/sqrt(64) instead of 1/sqrt(72).</summary>
     WrongAttnScale,
+    /// <summary>GPU encoders only (the CPU encoder ignores it): <c>ffn_down</c> contributes nothing (read as zeros).</summary>
+    FfnDownZero,
+    /// <summary>GPU encoders only (the CPU encoder ignores it): <c>ffn_down</c> is applied in block 0 only.</summary>
+    FfnDownFirstBlockOnly,
 }
 
 /// <summary>
