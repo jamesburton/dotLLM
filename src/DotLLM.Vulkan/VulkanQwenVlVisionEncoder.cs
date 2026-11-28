@@ -92,6 +92,20 @@ public sealed unsafe class VulkanQwenVlVisionEncoder : IImageEncoder
     /// <summary>Resident weight bytes on the device (Q8_0 / F16 matrices count their imported size; the converted embeddings their converted size).</summary>
     public long WeightBytes { get; private set; }
 
+    /// <summary>
+    /// Bytes of this encoder's weights that reached the device through the model weight route (<see cref="VulkanWeightImportPolicy"/>: DirectStorage or zero-copy import).
+    /// With <see cref="StagedBytes"/> it accounts for <see cref="WeightBytes"/> (CLAUDE.md rule 3, issue #2073).
+    /// </summary>
+    public long DirectOrImportedBytes { get; private set; }
+
+    /// <summary>Bytes of this encoder's weights copied through the host staging ring: the converted tensors and the tensors the weight route declines.</summary>
+    public long StagedBytes { get; private set; }
+
+    /// <summary>Every tensor that was staged, with its device bytes and why (a format conversion, or the weight route's own refusal reason).</summary>
+    public IReadOnlyList<(string Name, long Bytes, string Reason)> StagedTensors => _staged;
+
+    private readonly List<(string Name, long Bytes, string Reason)> _staged = [];
+
     /// <summary>Storage format of the patch and position embeddings in force.</summary>
     public VisionEmbedPrecision EmbedPrecision => _embedPrecision;
 
@@ -153,14 +167,24 @@ public sealed unsafe class VulkanQwenVlVisionEncoder : IImageEncoder
         {
             using var staging = VulkanStagingBuffer.Create(device, 64L * 1024 * 1024);
 
+            // One place for every tensor whose device bytes are its file bytes: the weight route first (DirectStorage, then zero-copy import), staging only when it declines;
+            // the ledger records which happened and why, so nothing is copied silently (rule 3).
+            VulkanDevice.Buffer Up(string n, nint ptr, QuantizationType qt, int outDim, int inDim)
+            {
+                long stagedBefore = VulkanWeightImportPolicy.StagedBytes;
+                var b = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, ptr, qt, outDim, inDim, out long up);
+                WeightBytes += up;
+                if (VulkanWeightImportPolicy.StagedBytes > stagedBefore) { StagedBytes += up; _staged.Add((n, up, VulkanWeightImportPolicy.LastFallbackReason)); }
+                else DirectOrImportedBytes += up;
+                return b;
+            }
+
             VulkanDevice.Buffer F32(string n)
             {
                 if (!t.TryGetValue(n, out var d)) throw new InvalidDataException($"mmproj tensor {n} missing");
                 if (d.QuantizationType != QuantizationType.F32) throw new InvalidDataException($"{n} is {d.QuantizationType}; the vision contract keeps it F32");
                 long cnt = 1; for (int i = 0; i < d.Shape.Rank; i++) cnt *= d.Shape[i];
-                var b = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, gguf.TensorDataPointer(d), QuantizationType.F32, 1, checked((int)cnt), out long up);
-                WeightBytes += up;
-                return Own(b);
+                return Own(Up(n, gguf.TensorDataPointer(d), QuantizationType.F32, 1, checked((int)cnt)));
             }
             Mat M(string n)
             {
@@ -175,26 +199,19 @@ public sealed unsafe class VulkanQwenVlVisionEncoder : IImageEncoder
                 else if (d.QuantizationType == QuantizationType.F16) wt = 1;   // read in place by the GEMM's F16 path (ffn_down: K = 4304)
                 else throw new NotSupportedException($"{n} is {d.QuantizationType}; the Vulkan vision tower reads Q8_0 / F16 matrices in place and refuses to widen anything else (CLAUDE.md precision rule 2).");
                 if (inDim % 8 != 0) throw new NotSupportedException($"{n}: K = {inDim} is not a multiple of 8");
-                var b = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, gguf.TensorDataPointer(d), d.QuantizationType, outDim, inDim, out long up);
-                WeightBytes += up;
-                return new Mat { Buf = Own(b), In = inDim, Out = outDim, Wt = wt };
+                return new Mat { Buf = Own(Up(n, gguf.TensorDataPointer(d), d.QuantizationType, outDim, inDim)), In = inDim, Out = outDim, Wt = wt };
             }
             // Converts (and for the patch kernel folds) an F32 table to the embed precision through one transient native buffer (the only host copy; F32 position table is read in place).
-            VulkanDevice.Buffer Embed(ReadOnlySpan<float> src, bool inPlaceF32Ptr, nint ptr)
+            VulkanDevice.Buffer Embed(string name, ReadOnlySpan<float> src, bool inPlaceF32Ptr, nint ptr)
             {
                 long cnt = src.Length;
                 if (embedPrecision == VisionEmbedPrecision.F32)
                 {
-                    VulkanDevice.Buffer b;
-                    long up;
-                    if (inPlaceF32Ptr) b = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, ptr, QuantizationType.F32, 1, checked((int)cnt), out up);
-                    else
-                    {
-                        up = cnt * 4;
-                        b = device.AllocateDeviceLocal(up);
-                        fixed (float* s = src) staging.UploadBytes((nint)s, up, b);
-                    }
-                    WeightBytes += up;
+                    if (inPlaceF32Ptr) return Own(Up(name, ptr, QuantizationType.F32, 1, checked((int)cnt)));
+                    long up = cnt * 4;
+                    var b = device.AllocateDeviceLocal(up);
+                    fixed (float* s = src) staging.UploadBytes((nint)s, up, b);
+                    WeightBytes += up; StagedBytes += up; _staged.Add((name, up, "folded on the host (W0 + W1): not the source bytes"));
                     return Own(b);
                 }
                 long nb = cnt * 2;
@@ -206,7 +223,7 @@ public sealed unsafe class VulkanQwenVlVisionEncoder : IImageEncoder
                     else for (int i = 0; i < dst.Length; i++) dst[i] = Bf16(src[i]);
                     var buf = device.AllocateDeviceLocal(nb);
                     staging.UploadBytes(tmp, nb, buf);
-                    WeightBytes += nb;
+                    WeightBytes += nb; StagedBytes += nb; _staged.Add((name, nb, $"converted F32 -> {embedPrecision}: not the source bytes"));
                     return Own(buf);
                 }
                 finally { NativeMemory.AlignedFree((void*)tmp); }
@@ -220,11 +237,11 @@ public sealed unsafe class VulkanQwenVlVisionEncoder : IImageEncoder
             var w0 = new ReadOnlySpan<float>((void*)gguf.TensorDataPointer(d0), (int)kCount);
             var w1 = new ReadOnlySpan<float>((void*)gguf.TensorDataPointer(d1), (int)kCount);
             for (long i = 0; i < kCount; i++) fold[i] = w0[(int)i] + w1[(int)i];
-            _patchW = Embed(fold, false, 0);
+            _patchW = Embed("v.patch_embd.weight+.1 (folded)", fold, false, 0);
             var dp = t["v.position_embd.weight"];
             if (dp.QuantizationType != QuantizationType.F32) throw new InvalidDataException("position_embd is expected F32");
             int posCount = GridPos * GridPos * E;
-            _posW = Embed(new ReadOnlySpan<float>((void*)gguf.TensorDataPointer(dp), posCount), true, gguf.TensorDataPointer(dp));
+            _posW = Embed("v.position_embd.weight", new ReadOnlySpan<float>((void*)gguf.TensorDataPointer(dp), posCount), true, gguf.TensorDataPointer(dp));
             _patchB = F32("v.patch_embd.bias");
             _postLnW = F32("v.post_ln.weight"); _postLnB = F32("v.post_ln.bias");
             _blocks = new Block[_nLayer];
