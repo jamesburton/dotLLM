@@ -8,7 +8,8 @@ Run from anywhere; rewrites shaders/vit_*.comp.
 import os
 
 SHADERS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shaders")
-BODIES = ["vit_cls", "vit_layernorm", "vit_patch_embd", "vit_attn", "vit_gemm_q8"]
+BODIES = ["vit_cls", "vit_layernorm", "vit_patch_embd", "vit_attn", "vit_gemm_q8",
+          "qvl_gemm", "qvl_layernorm", "qvl_rope", "qvl_attn", "qvl_patch_embd"]   # qvl_* = the Qwen3-VL tower (issue #2073)
 ARMS = [("", []), ("_f16act", ["#define ACT_F16 1"]), ("_f32act", ["#define ACT_F32 1"])]
 
 for body in BODIES:
