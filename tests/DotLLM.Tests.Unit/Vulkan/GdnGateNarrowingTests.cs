@@ -79,11 +79,11 @@ public sealed unsafe class GdnGateNarrowingTests
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out _);
         nint src = (nint)NativeMemory.AlignedAlloc((nuint)(values.Length * sizeof(float)), 64);
-        bool saved = VulkanQwen3MoeHybridWeights.GdnGateNarrowEnabled;
+        var saved = VulkanQwen3MoeHybridWeights.GdnGateNarrowMode;
         try
         {
             new ReadOnlySpan<float>(values).CopyTo(new Span<float>((void*)src, values.Length));
-            VulkanQwen3MoeHybridWeights.GdnGateNarrowEnabled = narrow;
+            VulkanQwen3MoeHybridWeights.GdnGateNarrowMode = narrow ? GdnGateNarrowing.Mode.Force : GdnGateNarrowing.Mode.Off;
             using var device = VulkanDevice.Create();
             using var staging = VulkanStagingBuffer.Create(device, (long)values.Length * sizeof(float));
             VulkanWeightImportPolicy.Reset();
@@ -97,7 +97,7 @@ public sealed unsafe class GdnGateNarrowingTests
         }
         finally
         {
-            VulkanQwen3MoeHybridWeights.GdnGateNarrowEnabled = saved;
+            VulkanQwen3MoeHybridWeights.GdnGateNarrowMode = saved;
             NativeMemory.AlignedFree((void*)src);
         }
     }
@@ -141,10 +141,40 @@ public sealed unsafe class GdnGateNarrowingTests
     }
 
     [Fact]
-    public void NarrowingIsDefaultOn()
+    public void NarrowingDefaultIsAuto()
     {
-        // The static initializer reads the environment once at type load; with the variable unset (the CI default) it must be on.
+        // The static initializer reads the environment once at type load; with the variable unset (the CI default) the policy is Auto.
         if (Environment.GetEnvironmentVariable("DOTLLM_VK_GDN_GATE_BF16_NARROW") is not null) return;
-        Assert.True(VulkanQwen3MoeHybridWeights.GdnGateNarrowEnabled);
+        Assert.Equal(GdnGateNarrowing.Mode.Auto, VulkanQwen3MoeHybridWeights.GdnGateNarrowMode);
     }
+
+    [Theory]
+    [InlineData(null, GdnGateNarrowing.Mode.Auto)]
+    [InlineData("", GdnGateNarrowing.Mode.Auto)]
+    [InlineData("1", GdnGateNarrowing.Mode.Force)]
+    [InlineData("0", GdnGateNarrowing.Mode.Off)]
+    [InlineData("true", GdnGateNarrowing.Mode.Auto)]
+    public void ParseMode_IsTriState(string? value, GdnGateNarrowing.Mode expected)
+        => Assert.Equal(expected, GdnGateNarrowing.ParseMode(value));
+
+    // (mode, isF32, even, exact, importAccepted) -> narrow. Written out as a table, not re-derived from the implementation's expression.
+    [Theory]
+    // Auto: narrow only where the import declined the F32 original
+    [InlineData(GdnGateNarrowing.Mode.Auto, true, true, true, false, true)]
+    [InlineData(GdnGateNarrowing.Mode.Auto, true, true, true, true, false)]
+    // Force: narrow even an aliased original
+    [InlineData(GdnGateNarrowing.Mode.Force, true, true, true, false, true)]
+    [InlineData(GdnGateNarrowing.Mode.Force, true, true, true, true, true)]
+    // Off: never
+    [InlineData(GdnGateNarrowing.Mode.Off, true, true, true, false, false)]
+    [InlineData(GdnGateNarrowing.Mode.Off, true, true, true, true, false)]
+    // Preconditions hold in every mode
+    [InlineData(GdnGateNarrowing.Mode.Force, false, true, true, false, false)]
+    [InlineData(GdnGateNarrowing.Mode.Force, true, false, true, false, false)]
+    [InlineData(GdnGateNarrowing.Mode.Force, true, true, false, false, false)]
+    [InlineData(GdnGateNarrowing.Mode.Auto, false, true, true, false, false)]
+    [InlineData(GdnGateNarrowing.Mode.Auto, true, false, true, false, false)]
+    [InlineData(GdnGateNarrowing.Mode.Auto, true, true, false, false, false)]
+    public void ShouldNarrow_PolicyTable(GdnGateNarrowing.Mode mode, bool isF32, bool even, bool exact, bool imported, bool expected)
+        => Assert.Equal(expected, GdnGateNarrowing.ShouldNarrow(mode, isF32, even, exact, imported));
 }

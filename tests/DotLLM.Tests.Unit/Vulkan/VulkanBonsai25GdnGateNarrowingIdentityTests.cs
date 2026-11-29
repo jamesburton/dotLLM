@@ -22,8 +22,8 @@ public sealed class VulkanBonsai25GdnGateNarrowingIdentityTests(ITestOutputHelpe
     private (float[] Logits, long LiveBytes, long StagedBytes) Run(string path, bool narrow)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
-        bool saved = VulkanQwen3MoeHybridWeights.GdnGateNarrowEnabled;
-        VulkanQwen3MoeHybridWeights.GdnGateNarrowEnabled = narrow;
+        var saved = VulkanQwen3MoeHybridWeights.GdnGateNarrowMode;
+        VulkanQwen3MoeHybridWeights.GdnGateNarrowMode = narrow ? DotLLM.Models.Architectures.GdnGateNarrowing.Mode.Force : DotLLM.Models.Architectures.GdnGateNarrowing.Mode.Off;
         try
         {
             using var gguf = GgufFile.Open(path);
@@ -46,7 +46,7 @@ public sealed class VulkanBonsai25GdnGateNarrowingIdentityTests(ITestOutputHelpe
             }
             finally { (kv as IDisposable)?.Dispose(); }
         }
-        finally { VulkanQwen3MoeHybridWeights.GdnGateNarrowEnabled = saved; }
+        finally { VulkanQwen3MoeHybridWeights.GdnGateNarrowMode = saved; }
     }
 
     [SkippableFact]
