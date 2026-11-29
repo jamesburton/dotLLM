@@ -19,11 +19,11 @@ public sealed class VulkanBonsai25GdnGateNarrowingIdentityTests(ITestOutputHelpe
 {
     private static readonly int[] Prompt = [.. Enumerable.Range(0, 40).Select(i => 1000 + i * 37 % 5000)];
 
-    private (float[] Logits, long LiveBytes, long StagedBytes) Run(string path, bool narrow)
+    private (float[] Logits, long LiveBytes, long StagedBytes, long Imported) Run(string path, bool narrow, bool auto = false)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         var saved = VulkanQwen3MoeHybridWeights.GdnGateNarrowMode;
-        VulkanQwen3MoeHybridWeights.GdnGateNarrowMode = narrow ? DotLLM.Models.Architectures.GdnGateNarrowing.Mode.Force : DotLLM.Models.Architectures.GdnGateNarrowing.Mode.Off;
+        VulkanQwen3MoeHybridWeights.GdnGateNarrowMode = auto ? DotLLM.Models.Architectures.GdnGateNarrowing.Mode.Auto : narrow ? DotLLM.Models.Architectures.GdnGateNarrowing.Mode.Force : DotLLM.Models.Architectures.GdnGateNarrowing.Mode.Off;
         try
         {
             using var gguf = GgufFile.Open(path);
@@ -33,6 +33,7 @@ public sealed class VulkanBonsai25GdnGateNarrowingIdentityTests(ITestOutputHelpe
             using var model = VulkanQwen3HybridDenseTransformerModel.BuildFromGguf(device, gguf, config, spvDir);
             long live = device.TotalLiveBytes();
             long staged = VulkanWeightImportPolicy.StagedBytes;
+            long imported = VulkanWeightImportPolicy.ImportedBytes + VulkanWeightImportPolicy.DirectBytes;   // zero-copy import or DirectStorage heap
             using var gdn = model.CreateGdnStateCache();
             var kv = model.CreateKvCache(Prompt.Length + 4);
             try
@@ -42,7 +43,7 @@ public sealed class VulkanBonsai25GdnGateNarrowingIdentityTests(ITestOutputHelpe
                 int rows = logits.Shape[0];
                 var all = new float[rows * config.VocabSize];
                 unsafe { new ReadOnlySpan<float>((float*)logits.DataPointer, all.Length).CopyTo(all); }
-                return (all, live, staged);
+                return (all, live, staged, imported);
             }
             finally { (kv as IDisposable)?.Dispose(); }
         }
@@ -68,5 +69,28 @@ public sealed class VulkanBonsai25GdnGateNarrowingIdentityTests(ITestOutputHelpe
         // Narrowed gates also halve the resident gate bytes when they are staged (47,185,920 on Bonsai 2.5); with the zero-copy import they cost that much extra.
         if (VulkanWeightImportPolicy.ImportedTensorCount == 0 && off.StagedBytes > 0 && on.StagedBytes == off.StagedBytes)
             Assert.Equal(47_185_920L, off.LiveBytes - on.LiveBytes);
+    }
+
+    /// <summary>
+    /// The default policy against the REAL import decision: when the zero-copy import takes the F32 gates (default on this UMA box), Auto keeps the aliases, so
+    /// the device holds exactly the bytes the opt-out run holds, with identical logits. When the import is unavailable it must narrow (saving 47,185,920).
+    /// </summary>
+    [SkippableFact]
+    public void AutoMode_KeepsAliasedGates_WhenImportAccepts_AndCostsNoDeviceBytes()
+    {
+        string? path = KnownTestFixtures.TernaryBonsai27B_Q2_0.Path;
+        Skip.If(path is null, "Bonsai 2.5 27B PQ2_0-mtp GGUF not found.");
+        var off = Run(path!, narrow: false);
+        var auto = Run(path!, narrow: false, auto: true);
+        output.WriteLine($"imported bytes: off {off.Imported:N0}, auto {auto.Imported:N0}; live bytes: off {off.LiveBytes:N0}, auto {auto.LiveBytes:N0}; staged: off {off.StagedBytes:N0}, auto {auto.StagedBytes:N0}");
+        for (int i = 0; i < off.Logits.Length; i++)
+            Assert.True(BitConverter.SingleToUInt32Bits(off.Logits[i]) == BitConverter.SingleToUInt32Bits(auto.Logits[i]), $"logit {i}");
+        if (off.Imported > 0)
+        {
+            Assert.Equal(off.LiveBytes, auto.LiveBytes);                 // alias kept: no extra device bytes
+            Assert.Equal(off.StagedBytes, auto.StagedBytes);             // and nothing newly staged
+        }
+        else
+            Assert.Equal(47_185_920L, off.LiveBytes - auto.LiveBytes);   // import unavailable: staged anyway, so Auto narrows
     }
 }
