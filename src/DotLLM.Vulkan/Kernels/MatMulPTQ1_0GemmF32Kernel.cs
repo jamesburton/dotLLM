@@ -32,7 +32,7 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
     /// <summary>Elements per PTQ1_0 group.</summary>
     public const int PTQ1_0GroupSize = QuantFormat.TernaryGroupSize;
 
-    private const int PushConstantBytes = 5 * sizeof(uint); // M, K, N, blocksPerRow, rowUints
+    private const int PushConstantBytes = 5 * sizeof(uint); // M, K, N, blocksPerRow, tokenBase
 
     private readonly VulkanDevice _device;
     private readonly VulkanModule _module;
@@ -98,8 +98,11 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
     public unsafe void Record(
         nint cmdBuf,
         VulkanDevice.Buffer weightsPTQ1_0, VulkanDevice.Buffer inputB, VulkanDevice.Buffer outputC,
-        int m, int k, int n)
+        int m, int k, int n, int tokenBase = 0, int tokenCount = -1)
     {
+        if (tokenCount < 0) tokenCount = n - tokenBase;
+        if (tokenBase < 0 || tokenCount <= 0 || tokenBase + tokenCount > n)
+            throw new ArgumentOutOfRangeException(nameof(tokenBase), $"token slice [{tokenBase}, {tokenBase + tokenCount}) is outside n = {n}");
         if (m <= 0) throw new ArgumentOutOfRangeException(nameof(m));
         if (k <= 0) throw new ArgumentOutOfRangeException(nameof(k));
         if (n <= 0) throw new ArgumentOutOfRangeException(nameof(n));
@@ -108,7 +111,6 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
 
         int blocksPerRow = k / PTQ1_0GroupSize;
         long rowBytes = (long)blocksPerRow * PTQ1_0GroupBytes;
-        int rowUints = (int)((rowBytes + 3) / 4);
 
         long weightsMin = (long)m * rowBytes;
         if (weightsPTQ1_0.Size < weightsMin)
@@ -134,7 +136,7 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
             (uint)k,
             (uint)n,
             (uint)blocksPerRow,
-            (uint)rowUints,
+            (uint)tokenBase,
         };
         fixed (uint* pcPtr = pc)
         {
@@ -143,7 +145,7 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
                 0, PushConstantBytes, (nint)pcPtr);
         }
 
-        VulkanApi.vkCmdDispatch(cmdBuf, (uint)m, (uint)n, 1);
+        VulkanApi.vkCmdDispatch(cmdBuf, (uint)m, (uint)tokenCount, 1);
     }
 
     /// <inheritdoc/>
