@@ -37,11 +37,15 @@ public sealed class BonsaiVulkanVisionLoadLedgerTests
     [SkippableFact]
     public void Report_LoadLedger()
     {
+        // "forced staging" (DOTLLM_VULKAN_DISABLE_HOST_IMPORT=1: every tensor through the ring) is the all-copied baseline the weight route is compared with.
+        foreach (bool forceStaging in new[] { true, false })
         foreach (var arm in new[] { VisionEmbedPrecision.BF16, VisionEmbedPrecision.F32 })
             for (int rep = 0; rep < 3; rep++)
             {
-                var m = Measure(arm);
-                _out.WriteLine($"LEDGER arm={arm} rep={rep}: load {m.Ms:F0} ms | direct {m.DirectN} tensors {m.Direct / 1048576.0:F2} MiB | imported {m.ImportedN} tensors {m.Imported / 1048576.0:F2} MiB | staged {m.StagedN} tensors {m.Staged / 1048576.0:F2} MiB | resident weights {m.Weight / 1048576.0:F2} MiB | last fallback '{m.Reason}' first direct decline '{m.Decline}' | {m.Staged2}");
+                Environment.SetEnvironmentVariable("DOTLLM_VULKAN_DISABLE_HOST_IMPORT", forceStaging ? "1" : null);
+                (long Direct, int DirectN, long Imported, int ImportedN, long Staged, int StagedN, double Ms, string Reason, string Decline, long Weight, string Staged2) m;
+                try { m = Measure(arm); } finally { Environment.SetEnvironmentVariable("DOTLLM_VULKAN_DISABLE_HOST_IMPORT", null); }
+                _out.WriteLine($"LEDGER forceStaging={forceStaging} arm={arm} rep={rep}: load {m.Ms:F0} ms | direct {m.DirectN} tensors {m.Direct / 1048576.0:F2} MiB | imported {m.ImportedN} tensors {m.Imported / 1048576.0:F2} MiB | staged {m.StagedN} tensors {m.Staged / 1048576.0:F2} MiB | resident weights {m.Weight / 1048576.0:F2} MiB | last fallback '{m.Reason}' first direct decline '{m.Decline}' | {m.Staged2}");
             }
     }
 
