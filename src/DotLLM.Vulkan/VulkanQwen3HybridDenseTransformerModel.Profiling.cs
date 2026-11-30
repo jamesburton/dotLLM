@@ -357,11 +357,16 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         DotLLM.Core.Configuration.QuantizationType qt, int outputDim, int inputDim, int seqLen)
     {
         bool gemv = seqLen == 1;
+        // #2094: the census names the kernel the dispatch actually picks, not "gemm" for every seqLen > 1 (#2083 misread a 4-row PQ2_0 verify as the 128x128 GEMM).
+        bool multiPq2 = !gemv && qt == DotLLM.Core.Configuration.QuantizationType.PQ2_0 && seqLen <= Math.Min(Kernels.PQ2_0SmallNDispatch.MultiColumnMaxN, _kernels.MatMulPQ2_0.MaxColumnsAvailable);
+        bool multiPtq1 = !gemv && qt == DotLLM.Core.Configuration.QuantizationType.PTQ1_0 && SmallRowGemvEnabled && Kernels.MatMulPTQ1_0GemvMultiF32Kernel.Accepts(seqLen, inputDim);
         string kernel = qt switch
         {
             DotLLM.Core.Configuration.QuantizationType.PQ2_0 => gemv
                 ? "matmul_pq2_0_gemv"
+                : multiPq2 ? $"matmul_pq2_0_gemv_multicol{seqLen}"
                 : $"matmul_pq2_0_gemm[{_kernels.MatMulPQ2_0Gemm.VariantName}]",
+            DotLLM.Core.Configuration.QuantizationType.PTQ1_0 when multiPtq1 => $"matmul_ptq1_0_gemv_multicol{seqLen}",
             DotLLM.Core.Configuration.QuantizationType.Q8_0 when gemv =>
                 $"matmul_q8_0_gemv[{_kernels.MatMulQ8.VariantName}]",
             DotLLM.Core.Configuration.QuantizationType.Q8_0 when !gemv =>

@@ -1,0 +1,6 @@
+#version 450
+// Issue #2094 - 7-column PTQ1_0 GEMV. See matmul_ptq1_0_f32_gemv_multicol.glsl.
+#define NCOLS 7
+
+#extension GL_GOOGLE_include_directive : require
+#include "matmul_ptq1_0_f32_gemv_multicol.glsl"

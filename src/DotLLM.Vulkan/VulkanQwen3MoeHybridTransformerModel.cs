@@ -3422,6 +3422,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 // but present, so no sequence length reaches the default and throws.
                 if (seqLen == 1)
                     _kernels.MatMulPTQ1_0.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim);
+                else if (SmallRowGemvEnabled && MatMulPTQ1_0GemvMultiF32Kernel.Accepts(seqLen, inputDim))
+                    _kernels.MatMulPTQ1_0Multi.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);   // #2094: 2..8 verify rows read the packed trits once
                 else
                     _kernels.MatMulPTQ1_0Gemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
                 break;
