@@ -141,7 +141,7 @@ public static class ImageInput
                 // A malformed DOTLLM_VISION_DEVICE is reported as such; any other ArgumentException from the loader is a bug and must not be dressed up as a client error.
                 try { VisionSupport.ForceCpuFromEnvironment(); }
                 catch (ArgumentException ex) { throw new ImageInputException(ex.Message); }
-                try { holder.Encoder = VisionSupport.LoadEncoderFor(state.Model, mmproj, new ThreadingConfig(state.Options.Threads, state.Options.DecodeThreads), limits.OverLimit); }
+                try { holder.Encoder = VisionSupport.LoadEncoderForChecked(state.Model!, mmproj, new ThreadingConfig(state.Options.Threads, state.Options.DecodeThreads), limits.OverLimit); }
                 catch (NotSupportedException ex) { throw new ImageInputException(ex.Message); }
                 holder.EncoderFor = state.LoadedModelPath;
                 holder.OverLimit = limits.OverLimit;

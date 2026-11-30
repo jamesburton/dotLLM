@@ -12,8 +12,8 @@ public readonly record struct ImageGeometry(int Start, int Tokens, int GridWidth
     /// <summary>One past the last slot of the image.</summary>
     public int End => Start + Tokens;
 
-    /// <summary>How far the image makes the logical position trail the slot (<see cref="MropePositions.Delta"/>).</summary>
-    public int Delta => Tokens - Math.Max(GridWidth, GridHeight);
+    /// <summary>How far the image makes the logical position trail the slot (<see cref="MropePositions.Delta(int, int, int)"/>).</summary>
+    public int Delta => MropePositions.Delta(Tokens, GridWidth, GridHeight);
 }
 
 /// <summary>
@@ -58,23 +58,48 @@ public sealed class ImageRopeRegistry
     /// <summary>
     /// Logical positions for a forward that carries no images. Drops the images that start at or after the first slot (a restart or a rollback below them), then fills
     /// <paramref name="logical"/> and returns <see langword="true"/> when an image remains in front of the slots (the forward needs the shifted positions); returns
-    /// <see langword="false"/> (and leaves <paramref name="logical"/> untouched) when nothing shifts them.
+    /// <see langword="false"/> (and leaves <paramref name="logical"/> untouched) when nothing shifts them. A refused forward leaves the registry exactly as it was.
     /// </summary>
     /// <exception cref="InvalidOperationException">A slot lies inside a recorded image: the image rows would have to be re-fed as text.</exception>
     public bool TryLogicalPositions(object key, ReadOnlySpan<int> slots, Span<int> logical)
     {
         if (slots.Length == 0 || !_entries.TryGetValue(key, out var e)) return false;
+        int keep = KeptImages(e, slots);
+        bool shifts = keep > 0 && Fill(e, keep, slots, logical);   // may throw: nothing has been truncated yet
+        if (keep < e.Images.Length) e.Images = e.Images[..keep];   // the rest are no longer in the cache
+        if (keep == 0) _entries.Remove(key);
+        return shifts;
+    }
+
+    /// <summary>
+    /// <see cref="TryLogicalPositions"/> without any side effect (a test seam and a query for callers that must not change the sequence): the logical positions the forward over
+    /// <paramref name="slots"/> WOULD use, with the same drop rule applied to a copy.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">A slot lies inside a recorded image.</exception>
+    public bool PeekLogicalPositions(object key, ReadOnlySpan<int> slots, Span<int> logical)
+    {
+        if (slots.Length == 0 || !_entries.TryGetValue(key, out var e)) return false;
+        int keep = KeptImages(e, slots);
+        return keep > 0 && Fill(e, keep, slots, logical);
+    }
+
+    private static int KeptImages(Entry e, ReadOnlySpan<int> slots)
+    {
         int first = slots[0];
         foreach (int s in slots) if (s < first) first = s;
         int keep = 0;
         while (keep < e.Images.Length && e.Images[keep].Start < first) keep++;
-        if (keep < e.Images.Length) e.Images = e.Images[..keep];   // the rest are no longer in the cache
-        if (keep == 0) { _entries.Remove(key); return false; }
+        return keep;
+    }
+
+    private static bool Fill(Entry e, int keep, ReadOnlySpan<int> slots, Span<int> logical)
+    {
         for (int i = 0; i < slots.Length; i++)
         {
             int p = slots[i], shift = 0;
-            foreach (var g in e.Images)
+            for (int k = 0; k < keep; k++)
             {
+                var g = e.Images[k];
                 if (p >= g.End) shift += g.Delta;
                 else if (p >= g.Start)
                     throw new InvalidOperationException($"slot {p} lies inside an image of this sequence (slots {g.Start}..{g.End - 1}): the image rows cannot be re-fed as text.");

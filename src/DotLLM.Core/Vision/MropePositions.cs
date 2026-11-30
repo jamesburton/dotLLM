@@ -10,14 +10,17 @@ namespace DotLLM.Core.Vision;
 /// <c>gw x gh</c> that starts at slot <c>s</c> with logical base <c>b</c>, token <c>i</c> of the image has
 /// <c>t = b</c>, <c>y = b + i / gw</c>, <c>x = b + i % gw</c>, and the text after the image resumes at <c>b + max(gw, gh)</c>.
 /// A text token's three axes are equal. So after an image the logical position trails the slot by
-/// <c>tokens - max(gw, gh)</c> (<see cref="Delta"/>), which the model keeps as the sequence's "rope delta" for the decode steps.</para>
+/// <c>tokens - max(gw, gh)</c> (<see cref="Delta(ImageEmbeddings)"/>), which the model keeps as the sequence's "rope delta" for the decode steps.</para>
 /// <para>The image spans are in absolute slot positions and sorted by <see cref="ImageSpan.Start"/> (what
 /// <see cref="ImagePlaceholders.Expand"/> returns), so any prefill chunk can be positioned without seeing the others.</para>
 /// </remarks>
 public static class MropePositions
 {
     /// <summary>How far one image makes the logical position trail the slot index: <c>tokens - max(gridWidth, gridHeight)</c>.</summary>
-    public static int Delta(ImageEmbeddings e) => e.Tokens - Math.Max(e.GridWidth, e.GridHeight);
+    public static int Delta(ImageEmbeddings e) => Delta(e.Tokens, e.GridWidth, e.GridHeight);
+
+    /// <summary>The same from the geometry alone: <c>tokens - max(gridWidth, gridHeight)</c>.</summary>
+    public static int Delta(int tokens, int gridWidth, int gridHeight) => tokens - Math.Max(gridWidth, gridHeight);
 
     /// <summary>The total rope delta once every image of the request has been consumed (what the decode steps subtract from the slot).</summary>
     public static int TotalDelta(IReadOnlyList<ImageSpan> images)

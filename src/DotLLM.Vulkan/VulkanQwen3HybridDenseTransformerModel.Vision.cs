@@ -71,7 +71,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IImageInput
     internal int LogicalPositionFor(IKvCache? kvCache, int slot)
     {
         Span<int> l = stackalloc int[1];
-        return _imageRope.TryLogicalPositions((object?)kvCache ?? this, [slot], l) ? l[0] : slot;
+        return _imageRope.PeekLogicalPositions((object?)kvCache ?? this, [slot], l) ? l[0] : slot;   // read-only: a query must not drop the image
     }
 
     /// <summary>

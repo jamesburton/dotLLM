@@ -64,6 +64,39 @@ public sealed class ImageRopeRegistryTests
     }
 
     [Fact]
+    public void AForwardStartingAtTheImagesFirstSlot_DropsIt()
+    {
+        // The image starts at slot 4: a forward whose first slot IS 4 (a rollback to the start of the image) no longer has it. Kills `Start < first` becoming `Start <= first`.
+        var r = new ImageRopeRegistry(); var k = new object();
+        r.Register(k, [Span(4, 3, 2)]);
+        Assert.Equal([4, 5], Logical(r, k, 4, 5));
+        Assert.Equal(0, r.DeltaFor(k));
+    }
+
+    [Fact]
+    public void PeekLogicalPositions_ChangesNothing()
+    {
+        var r = new ImageRopeRegistry(); var k = new object();
+        r.Register(k, [Span(4, 3, 2)]);
+        var l = new int[2];
+        Assert.False(r.PeekLogicalPositions(k, [3, 4], l));          // would drop the image (rollback below it) ...
+        Assert.Equal(3, r.DeltaFor(k));                               // ... but the query did not
+        Assert.True(r.PeekLogicalPositions(k, [10, 11], l));
+        Assert.Equal([7, 8], l);
+        Assert.Equal(3, r.DeltaFor(k));
+    }
+
+    [Fact]
+    public void ARefusedForward_LeavesTheRegistryAsItWas()
+    {
+        var r = new ImageRopeRegistry(); var k = new object();
+        r.Register(k, [Span(4, 3, 2), Span(20, 2, 2)]);
+        // slots 12 (before the second image: it is dropped) and 6 (inside the first): the whole forward is refused, nothing may be truncated by it
+        Assert.Throws<InvalidOperationException>(() => r.TryLogicalPositions(k, [6, 12], new int[2]));
+        Assert.Equal(5, r.DeltaFor(k));
+    }
+
+    [Fact]
     public void SequencesAreIndependent()
     {
         var r = new ImageRopeRegistry(); object a = new(), b = new();

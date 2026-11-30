@@ -52,14 +52,15 @@ public sealed class QwenVlServerBudgetTests
     }
 
     /// <summary>
-    /// The server answers an image the encoder refuses (over 4096 tokens under the refuse policy) with HTTP 400 and the OpenAI code <c>invalid_image</c>
-    /// (<c>ChatCompletionEndpoint</c> writes <see cref="ImageInputException.Code"/>): landscape, portrait and a thin extreme-aspect image, none of them mistaken for a context overflow.
+    /// The admission check of an image the encoder refuses (over 4096 tokens under the refuse policy) raises <see cref="ImageInputException"/> with the OpenAI code
+    /// <c>invalid_image</c> (the code <c>ChatCompletionEndpoint</c> writes into its 400 body; this test stops at the exception and does NOT exercise the HTTP path): landscape,
+    /// portrait and a thin extreme-aspect image, none of them mistaken for a context overflow.
     /// </summary>
     [Theory]
     [InlineData(3000, 2000)]    // landscape, 5828 tokens
     [InlineData(2000, 3000)]    // portrait
     [InlineData(200_000, 1)]    // extreme aspect: refused under every policy
-    public void OverLimitImage_IsInvalidImage_NotContextLengthExceeded(int w, int h)
+    public void OverLimitImage_RaisesInvalidImage_NotContextLengthExceeded(int w, int h)
     {
         var ex = Assert.Throws<ImageInputException>(() => ImageInput.CheckTokenBudget(new CountingEncoder(ImageOverLimit.Refuse), [Img(w, h)], int.MaxValue / 2));
         Assert.Equal("invalid_image", ex.Code);

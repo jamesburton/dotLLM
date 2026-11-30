@@ -99,6 +99,27 @@ public sealed class QwenVlPreprocessorTests
     }
 
     [Fact]
+    public void FindMmproj_SiblingModelsOfDifferentSizes_NeverGetEachOthersProjector()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "dotllm-mmproj-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string m27 = Path.Combine(dir, "Foo-27B-Q4_K_M.gguf"), m9 = Path.Combine(dir, "Foo-9B-Q4_K_M.gguf");
+            string p27 = Path.Combine(dir, "Foo-27B-mmproj-F16.gguf"), p9 = Path.Combine(dir, "Foo-9B-mmproj-F16.gguf");
+            foreach (var f in new[] { m27, m9, p27, p9 }) File.WriteAllBytes(f, []);
+            Assert.Equal(p27, VisionSupport.FindMmproj(m27));   // a 12-character common prefix would have matched both (and sorted "9B" first)
+            Assert.Equal(p9, VisionSupport.FindMmproj(m9));
+            Assert.True(VisionSupport.MmprojRank(p27, m27) < VisionSupport.MmprojRank(p9, m27));
+            // a model with no projector of its own and no generic one still gets a last-resort file (the encoder width is checked before it is used)
+            string m4 = Path.Combine(dir, "Foo-4B-Q4_K_M.gguf");
+            File.WriteAllBytes(m4, []);
+            Assert.NotNull(VisionSupport.FindMmproj(m4));
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
     public void FindMmproj_InAFlatFolder_PrefersTheProjectorOfThisModel()
     {
         string dir = Path.Combine(Path.GetTempPath(), "dotllm-mmproj-" + Guid.NewGuid().ToString("N"));

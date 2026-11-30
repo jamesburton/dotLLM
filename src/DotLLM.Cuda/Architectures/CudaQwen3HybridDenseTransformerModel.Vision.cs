@@ -26,16 +26,23 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IImage
     internal int RopeDeltaFor(IKvCache? kvCache) => _vision.DeltaFor((object?)kvCache ?? this);
 
     /// <inheritdoc/>
+    public void EnsureImagesSupported()
+    {
+        // Admission (before any image is decoded or encoded): the server turns this into a 400, not a 500 after the encode.
+        if (_isHeadOnly)
+            throw new NotSupportedException("Image input is not supported on a head-only (partial-offload) instance.");
+        if (!_kernels.HasMropeF32)
+            throw new NotSupportedException("Image input on CUDA needs rope_mrope_f32.ptx, which is not built (no nvcc on the dev host). " +
+                "Regenerate the PTX on a CUDA box (native/build_ptx.bat) and rebuild DotLLM.Cuda.");
+    }
+
+    /// <inheritdoc/>
     public ITensor ForwardWithImages(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IReadOnlyList<ImageSpan> images,
         IKvCache? kvCache, bool lastTokenLogitsOnly)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(images);
-        if (_isHeadOnly)
-            throw new NotSupportedException("Image input is not supported on a head-only (partial-offload) instance.");
-        if (images.Count > 0 && !_kernels.HasMropeF32)
-            throw new NotSupportedException("Image input on CUDA needs rope_mrope_f32.ptx, which is not built (no nvcc on the dev host). " +
-                "Regenerate the PTX on a CUDA box (native/build_ptx.bat) and rebuild DotLLM.Cuda.");
+        if (images.Count > 0) EnsureImagesSupported();   // defensive: callers go through the admission check first
         _pendingImages = images.Count > 0 ? images : null;
         try { return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly); }
         finally { _pendingImages = null; _vision.SetPlain(); }

@@ -6,6 +6,7 @@ using DotLLM.Models;
 using DotLLM.Models.Architectures;
 using DotLLM.Models.Gguf;
 using DotLLM.Models.Vision;
+using DotLLM.Tests.Integration.Fixtures;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -260,6 +261,23 @@ public sealed class BonsaiVisionEndToEndTests : IClassFixture<BonsaiTextFixture>
         Assert.Equal(start - 1, model.LogicalPositionFor(kv, start - 1));
         Assert.Equal(0, model.RopeDeltaFor(kv));
         Assert.Equal(end + 3, model.LogicalPositionFor(kv, end + 3));
+    }
+
+    /// <summary>
+    /// A projector of another model (the Inkling 2 mmproj is 2304 wide, this model's hidden size is 5120) is refused with a clear message when the encoder is loaded for the model,
+    /// not later inside the forward pass; the right projector passes the same check.
+    /// </summary>
+    [SkippableFact]
+    public void ProjectorOfAnotherModel_IsRefusedAtAdmission()
+    {
+        var model = Model();
+        var other = TestFixtureResolver.ResolveFile("DOTLLM_INKLING2_MMPROJ_GGUF", "ggml-org", "Inkling-2-Mini-GGUF", "mmproj-Inkling-2-Mini-Q8_0.gguf");
+        Skip.If(!other.Found, other.SkipMessage("mmproj-Inkling-2-Mini-Q8_0.gguf"));
+        var ex = Assert.Throws<NotSupportedException>(() => VisionSupport.LoadEncoderForChecked(model, other.Path!, ThreadingConfig.Auto));
+        Assert.Contains("2304", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("5120", ex.Message, StringComparison.Ordinal);
+        using var right = VisionSupport.LoadEncoderForChecked(model, BonsaiVisionFixtures.ResolveMmproj(), ThreadingConfig.Auto);
+        Assert.Equal(5120, right.EmbeddingDimension);
     }
 
     private static void RunImageOn(BonsaiVisionFixtures.Oracle o, Qwen3HybridDenseTransformerModel model, ImageEmbeddings emb, SimpleKvCache kv)

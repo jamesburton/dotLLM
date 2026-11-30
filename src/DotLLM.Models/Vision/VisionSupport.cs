@@ -1,4 +1,5 @@
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Models;
 using DotLLM.Core.Vision;
 using DotLLM.Models.Gguf;
 
@@ -31,17 +32,18 @@ public static class VisionSupport
     }
 
     /// <summary>
-    /// Preference among the <c>*mmproj*.gguf</c> files of one directory (lower is better): a file that shares a long name prefix with the model (at least 12 characters:
-    /// Bonsai 2.5 ships <c>Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf</c> beside <c>Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf</c>) first, longest prefix first, so a flat folder
-    /// holding several models cannot hand one model another's projector; then the llama.cpp convention <c>mmproj*.gguf</c>; then the rest.
+    /// Preference among the <c>*mmproj*.gguf</c> files of one directory (lower is better). A projector is <b>named after the model</b> when the part of its file name before
+    /// <c>mmproj</c>, trimmed of <c>-_.</c>, is a non-empty prefix of the model's file name (<c>Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf</c> beside
+    /// <c>Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf</c>; <c>Foo-9B-mmproj</c> is NOT a projector of <c>Foo-27B-Q4.gguf</c>): those first, longest name first; then the llama.cpp
+    /// convention <c>mmproj*.gguf</c> (no model name); then any other file, which is only a last resort (the encoder's width is checked against the model before it is used).
     /// </summary>
-    private static int MmprojRank(string candidate, string modelPath)
+    internal static int MmprojRank(string candidate, string modelPath)
     {
         string c = Path.GetFileName(candidate), m = Path.GetFileName(modelPath);
-        int common = 0;
-        while (common < c.Length && common < m.Length && char.ToLowerInvariant(c[common]) == char.ToLowerInvariant(m[common])) common++;
-        if (common >= 12) return -common;
-        return c.StartsWith("mmproj", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+        int at = c.IndexOf("mmproj", StringComparison.OrdinalIgnoreCase);
+        string name = at > 0 ? c[..at].Trim('-', '_', '.') : "";
+        if (name.Length > 0 && m.StartsWith(name, StringComparison.OrdinalIgnoreCase)) return -name.Length;
+        return at == 0 ? 0 : 1;
     }
 
     /// <summary>Environment variable that forces the CPU vision encoder even when the model can build a device encoder (<c>cpu</c>).</summary>
@@ -62,6 +64,24 @@ public static class VisionSupport
             catch (NotSupportedException ex) { Console.Error.WriteLine($"[vision] device encoder declined ({ex.Message}); using the CPU encoder."); }
         }
         return LoadEncoder(mmprojPath, threading, overLimit);
+    }
+
+    /// <summary>
+    /// <see cref="LoadEncoderFor"/> plus the compatibility check: the projector must produce rows as wide as the text model's hidden size, else a projector of another model
+    /// (a flat folder, an explicit wrong <c>--mmproj</c>) would only fail later inside the forward pass.
+    /// </summary>
+    /// <exception cref="NotSupportedException">The projector's output width differs from the model's hidden size.</exception>
+    public static IImageEncoder LoadEncoderForChecked(IModel model, string mmprojPath, ThreadingConfig threading, ImageOverLimit overLimit = ImageOverLimit.Refuse)
+    {
+        var encoder = LoadEncoderFor(model, mmprojPath, threading, overLimit);
+        if (encoder.EmbeddingDimension != model.Config.HiddenSize)
+        {
+            int got = encoder.EmbeddingDimension;
+            encoder.Dispose();
+            throw new NotSupportedException($"the vision projector '{Path.GetFileName(mmprojPath)}' produces {got}-wide image embeddings but this model's hidden size is {model.Config.HiddenSize}: " +
+                "it belongs to a different model (pass the right one with --mmproj / DOTLLM_MMPROJ).");
+        }
+        return encoder;
     }
 
     /// <summary>
