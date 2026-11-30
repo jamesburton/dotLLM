@@ -29,8 +29,9 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
     private static InferenceOptions Opts() => new() { Temperature = 0f, MaxTokens = 24 };
 
     /// <summary>The real model, optionally claiming recurrent state that cannot be checkpointed.</summary>
-    private sealed class Wrapped(IModel inner, bool recurrent = false, bool checkpoint = false) : IModel
+    private sealed class Wrapped(IModel inner, bool recurrent = false, bool checkpoint = false, string? declared = null) : IModel
     {
+        public string? SpeculationBlocker => declared;
         public ModelConfig Config => inner.Config;
         public long ComputeMemoryBytes => 0;
         public bool RequiresPerSequenceState => recurrent;
@@ -119,6 +120,27 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
         Assert.True(Drafted(target, _tiny.Model, lookup) > 0, "control arm drafted nothing");
         using var adapter = new EmptyAdapter();
         Assert.Equal(0, Drafted(target, _tiny.Model, lookup, adapter: adapter));
+    }
+
+    // #2085: a model that says it cannot speculate (dense CUDA) must not, even though it returns every verify row.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TargetThatDeclaresABlocker_DoesNotSpeculate(bool lookup)
+    {
+        Assert.True(Drafted(new Wrapped(_tiny.Model), _tiny.Model, lookup) > 0, "control arm drafted nothing");
+        Assert.Equal(0, Drafted(new Wrapped(_tiny.Model, declared: "its verify rows differ from decode"), _tiny.Model, lookup));
+    }
+
+    [Fact]
+    public void DraftLoader_LoadsNothingForATargetThatDeclaresABlocker_AndSaysWhy()
+    {
+        var warnings = new List<string>();
+        var result = DraftModelLoader.LoadWith(new Wrapped(_tiny.Model, declared: "its verify rows differ from decode"), "cpu",
+            _tiny.Config, speculativeCandidates: 3, warnings.Add, _ => throw new InvalidOperationException("must not load"));
+
+        Assert.Null(result);
+        Assert.Contains("its verify rows differ from decode", Assert.Single(warnings));
     }
 
     [Fact]

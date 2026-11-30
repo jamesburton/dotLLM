@@ -305,6 +305,20 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     private nint _rowLogitsF16;     // [MaxLogitRows, vocab] F16, allocated by the first multi-row forward
     private bool _lastLogitsOnly;
 
+    /// <summary>Developer opt-in for draft-model and prompt-lookup speculation on this host (#2085):
+    /// <c>DOTLLM_CUDA_SPECULATION=1</c>. Mutable for tests.</summary>
+    internal static bool SpeculationOptIn = Environment.GetEnvironmentVariable("DOTLLM_CUDA_SPECULATION") == "1";
+
+    /// <summary>
+    /// Non-null unless opted in. Measured on an RTX 3060 (#2085): verify rows differ from one-token decode (at every depth with
+    /// Q8_0 and F16 weights; from 512 cached tokens with Q4_K, where decode switches attention kernel), so near-ties flip and
+    /// greedy output changes.
+    /// </summary>
+    public string? SpeculationBlocker => SpeculationOptIn
+        ? null
+        : "speculation is off on dense CUDA: its verify rows differ from one-token decode, which changes greedy output (#2085); " +
+          "DOTLLM_CUDA_SPECULATION=1 turns it on anyway";
+
     /// <summary>
     /// Longest forward that returns a logit row per token: 1 until a caller widens it with
     /// <see cref="TrySetAllRowLogitsLimit"/> (speculative verification, #2030). Longer forwards return the last row only.

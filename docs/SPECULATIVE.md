@@ -294,12 +294,30 @@ configuration. Vocabulary compatibility (above) is validated at startup with a c
 on all three surfaces.
 
 **When speculation is refused** (`SpeculationSupport`, draft models and prompt lookup; #2030): a recurrent target with no
-state checkpoint, a request with a LoRA adapter (the speculative forwards do not apply it), and a quantized KV-cache with
-an FP16 window (`--cache-window`; rows that left the window cannot be restored). Each decodes plain and says why.
+state checkpoint, a request with a LoRA adapter (the speculative forwards do not apply it), a quantized KV-cache with
+an FP16 window (`--cache-window`; rows that left the window cannot be restored), and a target that declares
+`IModel.SpeculationBlocker`, which dense CUDA does (below). Each decodes plain and says why.
+
+### Dense CUDA: off by default (#2085)
+
+`CudaTransformerModel` can return a logit row per token (up to 8), but on an RTX 3060 speculation on it changed greedy
+output in 9 of 24 arms, and every draft-model arm was slower than plain decode (1B Q8_0: 73-80 against 168-170 tok/s).
+Prompt lookup was slower in 3 of 4. A trace of five diverging arms found no sign of a state bug: each flipped between two
+tokens that plain decode separates by 0.016-0.063.
+
+- Q4_K: from 512 cached tokens, one-token decode switches to dense decode v2 and verify does not. With
+  `DOTLLM_CUDA_DENSE_DECODE_V2=0`, two 700-token Q4_K draft arms matched plain.
+- Q8_0 and F16: verify rows differ from plain at every depth, including through the KV they wrote. The dequantize and
+  F16-accumulate projection path (#495) is the likely source; it has not been isolated.
+
+The flips happen at margins that small, so identity needs bit-identical rows, not closer ones. `DOTLLM_CUDA_SPECULATION=1`
+turns speculation on for development. What has to be fixed first is in #2091. Perplexity scoring still uses the multi-row
+forward.
 
 **Where the draft runs** (`DraftModelLoader`, shared by `run`, `chat` and `serve`; #2064): on the target's device (CPU, the
 same Vulkan device, or the same CUDA ordinal). It runs on the CPU, with a warning, when it is not a dense-host architecture,
-when it is an MLA model on CUDA, or when loading it on the GPU fails. A target that cannot verify drafts loads no draft at all. A draft the size of the
+when it is an MLA model on CUDA, or when loading it on the GPU fails (on CUDA this placement applies only with
+`DOTLLM_CUDA_SPECULATION=1`). A target that cannot verify drafts loads no draft at all. A draft the size of the
 target cannot be faster than plain decode, because it costs one forward per output token; use a much smaller one.
 
 Note: when a draft model is configured, `serve` uses the single-request `TextGenerator`
@@ -326,10 +344,10 @@ plain step, with no recurrent checkpoint.
   and confirms each by comparing tokens, so bucket collisions never match. Buffers are pooled and sized once to the KV
   capacity; the decode loop allocates nothing.
 - **When it engages**: greedy requests with no logprobs, no draft model and no MTP round (both take priority), on a backend
-  whose verify forward returns every row's logits (`IModel.MaxAllRowLogitsLength > 1` after `TrySetAllRowLogitsLimit`). CPU,
-  Vulkan and the dense CUDA model qualify. Dense CUDA widens to at most 8 rows, projecting each with its own in-place GEMV
-  (#2030); its Gemma forwards, its MLA models (their K/V cache cannot be rolled back), the CUDA pipeline, the CUDA hybrid
-  hosts and Mamba-3 return one row, so lookup and draft models stay off there. `serve` takes the continuous-batch scheduler offline while it is on, as for a draft model. Settings: `ServerOptions.PromptLookup`; per-request override not yet.
+  whose verify forward returns every row's logits (`IModel.MaxAllRowLogitsLength > 1` after `TrySetAllRowLogitsLimit`) and
+  that declares no `SpeculationBlocker`. CPU and Vulkan qualify. Dense CUDA is off by default (#2085, above); its Gemma
+  forwards, its MLA models (their K/V cache cannot be rolled back), the CUDA pipeline, the CUDA hybrid hosts and Mamba-3
+  return one row, so lookup and draft models stay off there even with the opt-in. `serve` takes the continuous-batch scheduler offline while it is on, as for a draft model. Settings: `ServerOptions.PromptLookup`; per-request override not yet.
 - **Stats**: `speculative_draft_tokens` / `speculative_accepted_tokens` count drafts and accepted drafts only (the round's
   bonus/correction token is the target's own); this now holds for the draft-model loop too.
 
