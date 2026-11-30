@@ -193,4 +193,34 @@ public sealed class VulkanBonsai25GdnGateNarrowingIdentityTests(ITestOutputHelpe
             Assert.Equal(GateF32Bytes - GateBf16Bytes, off.AllocatedBytes - auto.AllocatedBytes);   // staged anyway: narrowed on the host
         }
     }
+
+    /// <summary>Weight-load time, Auto vs Off, alternated (4 rounds each after one warm-up pair) so the file cache and clocks treat both arms alike. Printed, not asserted.</summary>
+    [SkippableFact]
+    public void LoadTime_AutoVsOff_Alternated()
+    {
+        string? path = Path_();
+        Skip.If(path is null, "Bonsai 2.5 27B PQ2_0-mtp GGUF not found.");
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        double Load(GdnGateNarrowing.Mode mode)
+        {
+            var saved = VulkanQwen3MoeHybridWeights.GdnGateNarrowMode;
+            VulkanQwen3MoeHybridWeights.GdnGateNarrowMode = mode;
+            try
+            {
+                using var gguf = GgufFile.Open(path!);
+                var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+                using var device = VulkanDevice.Create();
+                VulkanWeightImportPolicy.Reset();
+                long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                using var model = VulkanQwen3HybridDenseTransformerModel.BuildFromGguf(device, gguf, config, spvDir);
+                return System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            }
+            finally { VulkanQwen3MoeHybridWeights.GdnGateNarrowMode = saved; }
+        }
+        Load(GdnGateNarrowing.Mode.Off); Load(GdnGateNarrowing.Mode.Auto);   // warm-up
+        var off = new List<double>(); var auto = new List<double>();
+        for (int i = 0; i < 4; i++) { off.Add(Load(GdnGateNarrowing.Mode.Off)); auto.Add(Load(GdnGateNarrowing.Mode.Auto)); }
+        double Med(List<double> l) { var c = l.OrderBy(x => x).ToList(); return (c[1] + c[2]) / 2; }
+        output.WriteLine($"load ms off: {string.Join(", ", off.Select(x => x.ToString("F0")))} (median {Med(off):F0}); auto: {string.Join(", ", auto.Select(x => x.ToString("F0")))} (median {Med(auto):F0}); auto/off {Med(auto) / Med(off):F3}");
+    }
 }

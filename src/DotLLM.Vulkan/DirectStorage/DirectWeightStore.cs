@@ -126,8 +126,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         public required VulkanDevice.Buffer Slab;
         public long Used;
         public bool Dedicated;
-        public bool Transient;
-        public VulkanDevice.Buffer? TransientBuffer;
+        public bool Scratch;
         public long LastCarveOffset = -1;
         public long UsedBeforeLastCarve;
 
@@ -297,7 +296,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     /// <summary>
     /// Loads a small tensor into a TRANSIENT, exactly-sized device buffer of its own (never a shared slab) and waits for the read to land, so the caller can
     /// run a device kernel on it straight away. The caller must hand the buffer back to <see cref="ReleaseTransient"/>; the heap is then freed at once,
-    /// not at <see cref="Seal"/> and not as slab slack. Not counted in <see cref="LoadedTensorCount"/>. Used to narrow GDN gates on the device (#2082).
+    /// the heap itself is a reused scratch heap freed at <see cref="Seal"/>. Not counted in <see cref="LoadedTensorCount"/>. Used to narrow GDN gates on the device (#2082).
     /// </summary>
     internal bool TryLoadTransient(nint srcPtr, long bytes, out VulkanDevice.Buffer? buf) => TryLoadCore(srcPtr, bytes, transient: true, out buf);
 
@@ -334,14 +333,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     /// <summary>Frees a buffer from <see cref="TryLoadTransient"/> and its heap (immediately; this store's reference is dropped too).</summary>
     internal void ReleaseTransient(VulkanDevice.Buffer buf)
     {
-        Heap? owner = null;
-        foreach (var h in _heaps)
-            if (h.Transient && ReferenceEquals(h.TransientBuffer, buf)) { owner = h; break; }
-        buf.Dispose();                       // drops the sub-buffer's slab reference
-        if (owner is null) return;
-        _heaps.Remove(owner);
-        owner.ReleaseD3d();
-        owner.Slab.ReleaseSlabRef();         // this store's reference: the VkDeviceMemory is freed here
+        buf.Dispose();                       // drops the sub-buffer's slab reference; the scratch heap itself stays for the next transient load
     }
 
     private bool TryLoadCore(nint srcPtr, long bytes, bool transient, out VulkanDevice.Buffer? buf)
@@ -408,8 +400,6 @@ internal sealed unsafe class DirectWeightStore : IDisposable
 
         if (transient)
         {
-            heap.Transient = true;
-            heap.TransientBuffer = subBuffer;
             try { WaitAll(); }               // the caller reads it on the device right away
             catch
             {
@@ -461,10 +451,33 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// ONE reusable scratch heap serves every transient load (one heap creation per load instead of one per tensor: 96 GDN gates of Bonsai 2.5 would
+    /// otherwise each create, import and free a D3D12 heap). Grown (replaced) when a larger tensor arrives; freed at <see cref="Seal"/>. Each load carves a
+    /// fresh sub-buffer at offset 0, so the previous one must have been released (callers load, narrow and release one at a time).
+    /// </summary>
+    private Heap? _scratch;
+
     private (Heap Heap, VulkanDevice.Buffer Buffer, long Offset)? PlaceTransient(long padded, out string why)
     {
-        var heap = OpenHeap(AlignUp(padded, HeapAlignment), dedicated: true, out why);
-        return heap is null ? null : CarveSubBuffer(heap, padded, out why);
+        why = string.Empty;
+        if (_scratch is not null && _scratch.Slab.Size < padded)
+        {
+            var old = _scratch;
+            _scratch = null;
+            _heaps.Remove(old);
+            old.ReleaseD3d();
+            old.Slab.ReleaseSlabRef();
+        }
+        if (_scratch is null)
+        {
+            var heap = OpenHeap(AlignUp(padded, HeapAlignment), dedicated: false, out why);
+            if (heap is null) return null;
+            heap.Scratch = true;
+            _scratch = heap;
+        }
+        _scratch.Used = 0;
+        return CarveSubBuffer(_scratch, padded, out why);
     }
 
     private (Heap Heap, VulkanDevice.Buffer Buffer, long Offset)? Place(long padded, out string why)
@@ -481,7 +494,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         // keeps the unused bytes - allocated device memory - to a fraction of one slab), then a fresh slab.
         foreach (var open in _heaps)
         {
-            if (open.Dedicated) continue;
+            if (open.Dedicated || open.Scratch) continue;
             var carved = CarveSubBuffer(open, padded, out why);
             if (carved is not null) return carved;
             if (why != "slab_full") return null;
@@ -626,7 +639,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     {
         WaitAll();
         foreach (var h in _heaps)
-            if (h.Dedicated) h.ReleaseD3d();
+            if (h.Dedicated) h.ReleaseD3d();   // the transient scratch heap is deliberately kept: it is reused until Seal
     }
 
     private void DrainQueue()
@@ -696,6 +709,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
             _pendingRequests = 0;
             foreach (var h in _heaps) h.Slab.ReleaseSlabRef();
             _heaps.Clear();
+            _scratch = null;
         }
     }
 

@@ -93,6 +93,8 @@ internal sealed class GdnGateNarrowF32Kernel : IDisposable
     internal const long MaxGuaranteedGroupCount = 65535;
 
     private readonly object _gate = new();
+    private VulkanDevice.Buffer? _flag;                  // one 4 B host-readable flag word, reused (under _gate)
+    private VulkanDevice.SubmitContext? _ctx;                           // one submit context, reused (under _gate)
 
     /// <summary>
     /// Narrows <paramref name="count"/> (even) F32 values of <paramref name="src"/> into a BF16 buffer. <paramref name="src"/> is untouched. The
@@ -112,14 +114,13 @@ internal sealed class GdnGateNarrowF32Kernel : IDisposable
         lock (_gate)
         {
             var dst = allocate?.Invoke(words * sizeof(uint)) ?? _device.AllocateDeviceLocal(words * sizeof(uint));
-            VulkanDevice.Buffer? flag = null;
             bool keep = false;
             try
             {
-                flag = _device.AllocateHostReadback(sizeof(uint));
+                var flag = _flag ??= _device.AllocateHostReadback(sizeof(uint));
                 _device.Upload(new byte[sizeof(uint)], flag);
                 _descriptorCache.Reset();   // the three buffers are fresh handles; never reuse a set keyed on a recycled one
-                using var ctx = _device.CreateSubmitContext();
+                var ctx = _ctx ??= _device.CreateSubmitContext();
                 ctx.Begin();
                 nint cmdBuf = ctx.CommandBuffer;
                 Span<nint> buffers = stackalloc nint[3] { src.Handle, dst.Handle, flag.Handle };
@@ -140,7 +141,6 @@ internal sealed class GdnGateNarrowF32Kernel : IDisposable
             }
             finally
             {
-                flag?.Dispose();
                 if (!keep)
                 {
                     if (release is not null) release(dst); else dst.Dispose();
@@ -161,6 +161,8 @@ internal sealed class GdnGateNarrowF32Kernel : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _flag?.Dispose();
+        _ctx?.Dispose();
         if (_descriptorPool != 0)
             VulkanApi.vkDestroyDescriptorPool(_device.Handle, _descriptorPool, 0);
         _pipeline.Dispose();
