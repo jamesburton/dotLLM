@@ -27,7 +27,7 @@ public sealed class VulkanBonsai25GdnGateNarrowingIdentityTests(ITestOutputHelpe
     private sealed record Arm(
         float[] Logits, long LiveBytes, long AllocatedBytes, long StagedBytes,
         int ImportedCount, int DirectCount, long DirectBytes, int DirectNarrowedCount, long DirectNarrowedBytes, int InexactCount,
-        List<float[]> Trace, List<int> Greedy);
+        List<float[]> Trace, List<int> Greedy, double LoadMs = 0);
 
     private static GdnGateNarrowing.Mode ModeOf(string arm) => arm switch { "off" => GdnGateNarrowing.Mode.Off, "force" => GdnGateNarrowing.Mode.Force, _ => GdnGateNarrowing.Mode.Auto };
 
@@ -58,7 +58,9 @@ public sealed class VulkanBonsai25GdnGateNarrowingIdentityTests(ITestOutputHelpe
             int vocab = config.VocabSize;
             using var device = VulkanDevice.Create();
             VulkanWeightImportPolicy.Reset();
+            long loadStart = System.Diagnostics.Stopwatch.GetTimestamp();
             using var model = VulkanQwen3HybridDenseTransformerModel.BuildFromGguf(device, gguf, config, spvDir);
+            double loadMs = System.Diagnostics.Stopwatch.GetElapsedTime(loadStart).TotalMilliseconds;
             long live = device.TotalLiveBytes();
             long allocated = model.Weights.AllocatedBytes;
             var counters = (VulkanWeightImportPolicy.StagedBytes, VulkanWeightImportPolicy.ImportedTensorCount, VulkanWeightImportPolicy.DirectTensorCount,
@@ -96,7 +98,7 @@ public sealed class VulkanBonsai25GdnGateNarrowingIdentityTests(ITestOutputHelpe
                 using ITensor v = model.Forward(verify, vpos, -1, kv, gdn, mtp);
                 trace.Add(Rows(v, vocab));
                 return new Arm(trace[0], live, allocated, counters.StagedBytes, counters.ImportedTensorCount, counters.DirectTensorCount, counters.DirectBytes,
-                    counters.DirectNarrowedCount, counters.DirectNarrowedBytes, counters.DirectNarrowInexactCount, trace, greedy);
+                    counters.DirectNarrowedCount, counters.DirectNarrowedBytes, counters.DirectNarrowInexactCount, trace, greedy, loadMs);
             }
             finally { (kv as IDisposable)?.Dispose(); }
         }
@@ -134,7 +136,7 @@ public sealed class VulkanBonsai25GdnGateNarrowingIdentityTests(ITestOutputHelpe
     }
 
     private void Print(string name, Arm a)
-        => output.WriteLine($"{name,-6} live {a.LiveBytes,14:N0}  weights {a.AllocatedBytes,14:N0}  staged {a.StagedBytes,14:N0}  imported#{a.ImportedCount}  direct#{a.DirectCount}/{a.DirectBytes:N0}  directNarrowed#{a.DirectNarrowedCount}/{a.DirectNarrowedBytes:N0}  inexact#{a.InexactCount}");
+        => output.WriteLine($"{name,-6} live {a.LiveBytes,14:N0}  weights {a.AllocatedBytes,14:N0}  staged {a.StagedBytes,14:N0}  imported#{a.ImportedCount}  direct#{a.DirectCount}/{a.DirectBytes:N0}  directNarrowed#{a.DirectNarrowedCount}/{a.DirectNarrowedBytes:N0}  inexact#{a.InexactCount}  load {a.LoadMs:F0} ms");
 
     private static string? Path_() => KnownTestFixtures.TernaryBonsai27B_Q2_0.Path;
 

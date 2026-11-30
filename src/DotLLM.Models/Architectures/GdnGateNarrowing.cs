@@ -78,6 +78,9 @@ public static class GdnGateNarrowing
 
         /// <summary>Loaded by DirectStorage into a transient device buffer and narrowed by a device kernel (no host copy).</summary>
         DirectNarrowed,
+
+        /// <summary>DirectStorage is on but the transient load or the device narrowing could not run: the gate stays F32 in the persistent DirectStorage tier (never host-staged).</summary>
+        DirectF32Kept,
     }
 
     /// <summary>Maps the device kernel's verdict (it produced a BF16 buffer only when its flag word stayed clear) to a <see cref="DirectResult"/>.</summary>
@@ -89,6 +92,9 @@ public static class GdnGateNarrowing
     {
         /// <summary>DirectStorage into a transient device buffer, exactness check and BF16 narrowing on the device; frees the transient copy.</summary>
         DirectResult TryDirectNarrow(out TBuf? narrowed);
+
+        /// <summary>The persistent DirectStorage tier (F32, unnarrowed); true when DirectStorage took the tensor. Only reached after <see cref="TryDirectNarrow"/> declined.</summary>
+        bool TryDirectF32(out TBuf? kept);
 
         /// <summary>Offers the F32 tensor to the zero-copy host import only (never DirectStorage); true when it is aliased.</summary>
         bool TryHostAlias(out TBuf? alias);
@@ -133,6 +139,12 @@ public static class GdnGateNarrowing
             case DirectResult.Inexact:
                 kind = UploadKind.KeptF32;
                 return u.KeepF32(importTried: false);   // DirectStorage already took this tensor once; the normal path loads it persistently
+        }
+        // DirectStorage is enabled but the transient path could not run (declined, kernel/SPIR-V unavailable, dispatch unsupported): keep the tier, never bounce via the host.
+        if (u.TryDirectF32(out var directKept))
+        {
+            kind = UploadKind.DirectF32Kept;
+            return directKept!;
         }
         if (u.TryHostAlias(out var alias))
         {

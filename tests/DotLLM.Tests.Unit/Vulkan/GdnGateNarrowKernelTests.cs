@@ -54,18 +54,29 @@ public sealed class GdnGateNarrowKernelTests
         }
     }
 
-    // One value that needs 21 mantissa bits (1 + 2^-20), at the first, a middle and the very last position, in the low and the high half of its word.
+    // One inexact value at the first, a middle and the very last position, in the low and the high half of its word. The values differ in WHICH low bit they
+    // set, so a shader that masks the dropped half narrowly (0xFF, 0x7FFF, ...) cannot pass: 1 + 2^-20 (bit 3), 1 + 2^-23 (only bit 0), 1 + 2^-8 (only bit 15).
     [SkippableTheory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(1000)]
-    [InlineData(1001)]
-    [InlineData(1553)]
-    public void OneInexactValue_FlagSet_NothingKept(int position)
+    [InlineData(0, 20)]
+    [InlineData(1, 20)]
+    [InlineData(1000, 20)]
+    [InlineData(1001, 20)]
+    [InlineData(1553, 20)]
+    [InlineData(0, 23)]
+    [InlineData(1, 23)]
+    [InlineData(1000, 23)]
+    [InlineData(1001, 23)]
+    [InlineData(1553, 23)]
+    [InlineData(0, 8)]
+    [InlineData(1, 8)]
+    [InlineData(1000, 8)]
+    [InlineData(1001, 8)]
+    [InlineData(1553, 8)]
+    public void OneInexactValue_FlagSet_NothingKept(int position, int mantissaBit)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out _);
         float[] v = Exact(2 * 777, 2);
-        v[position] = 1.0f + MathF.Pow(2, -20);
+        v[position] = 1.0f + MathF.Pow(2, -mantissaBit);
         Assert.NotEqual(0u, BitConverter.SingleToUInt32Bits(v[position]) & 0xFFFFu);   // the fixture really is inexact
         using var device = VulkanDevice.Create();
         var kernel = GdnGateNarrowF32Kernel.For(device);
@@ -98,6 +109,8 @@ public sealed class GdnGateNarrowKernelTests
     private sealed class Scripted(DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult direct) : DotLLM.Models.Architectures.GdnGateNarrowing.IGateUploader<string>
     {
         public DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult TryDirectNarrow(out string? narrowed) { narrowed = "bf16"; return direct; }
+
+        public bool TryDirectF32(out string? kept) { kept = null; return false; }
 
         public bool TryHostAlias(out string? alias) { alias = null; return false; }
 

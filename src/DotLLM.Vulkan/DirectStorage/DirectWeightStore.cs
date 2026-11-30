@@ -128,6 +128,8 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         public bool Dedicated;
         public bool Transient;
         public VulkanDevice.Buffer? TransientBuffer;
+        public long LastCarveOffset = -1;
+        public long UsedBeforeLastCarve;
 
         /// <summary>Drops the D3D12 heap + resource (idempotent). Vulkan's import holds its own reference to the allocation.</summary>
         public void ReleaseD3d()
@@ -313,6 +315,22 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         return sub?.Buffer;
     }
 
+    /// <summary>
+    /// Frees a buffer from <see cref="TryAllocateInSlab"/> that was not needed. If it was the last carve of its slab the room is handed back
+    /// (<c>Used</c> rewinds), otherwise only the buffer goes (its bytes stay as slab slack).
+    /// </summary>
+    internal void ReleaseSlabCarve(VulkanDevice.Buffer buf)
+    {
+        foreach (var h in _heaps)
+            if (!h.Dedicated && h.Slab.Memory == buf.Memory && h.LastCarveOffset == buf.MemoryOffset)
+            {
+                h.Used = h.UsedBeforeLastCarve;
+                h.LastCarveOffset = -1;
+                break;
+            }
+        buf.Dispose();
+    }
+
     /// <summary>Frees a buffer from <see cref="TryLoadTransient"/> and its heap (immediately; this store's reference is dropped too).</summary>
     internal void ReleaseTransient(VulkanDevice.Buffer buf)
     {
@@ -390,9 +408,14 @@ internal sealed unsafe class DirectWeightStore : IDisposable
 
         if (transient)
         {
-            WaitAll();                       // the caller reads it on the device right away
             heap.Transient = true;
             heap.TransientBuffer = subBuffer;
+            try { WaitAll(); }               // the caller reads it on the device right away
+            catch
+            {
+                ReleaseTransient(subBuffer); // a failed read must not leak the sub-buffer or its heap
+                throw;
+            }
             LastFallbackReason = string.Empty;
             buf = subBuffer;
             return true;
@@ -506,6 +529,8 @@ internal sealed unsafe class DirectWeightStore : IDisposable
             why = $"vkBindBufferMemory({br})";
             return null;
         }
+        heap.UsedBeforeLastCarve = heap.Used;
+        heap.LastCarveOffset = offset;
         heap.Used = offset + (long)req.size;
         return (heap, new VulkanDevice.Buffer(_device, buffer, heap.Slab, offset, padded), offset);
     }

@@ -76,46 +76,84 @@ internal sealed class GdnGateNarrowF32Kernel : IDisposable
         return new GdnGateNarrowF32Kernel(device, module, pipeline, pool);
     }
 
-    /// <summary>
-    /// Narrows <paramref name="count"/> (even) F32 values of <paramref name="src"/> into a new device-local BF16 buffer. Returns null, with nothing
-    /// kept, when any value is not exactly BF16 (<paramref name="src"/> is untouched either way).
-    /// </summary>
-    internal unsafe VulkanDevice.Buffer? TryNarrow(VulkanDevice.Buffer src, long count, Func<long, VulkanDevice.Buffer>? allocate = null)
+    /// <summary>Verdict of <see cref="TryNarrow(VulkanDevice.Buffer, long, Func{long, VulkanDevice.Buffer}?, Action{VulkanDevice.Buffer}?, out VulkanDevice.Buffer?)"/>.</summary>
+    internal enum NarrowResult
     {
+        /// <summary>Every value was exactly BF16; the narrowed buffer was produced.</summary>
+        Narrowed,
+
+        /// <summary>The flag word was set: some value is not exactly BF16; nothing is kept.</summary>
+        Inexact,
+
+        /// <summary>The dispatch would exceed the guaranteed <c>maxComputeWorkGroupCount</c>; nothing ran.</summary>
+        Unsupported,
+    }
+
+    /// <summary>Guaranteed minimum of <c>maxComputeWorkGroupCount[0]</c> in the Vulkan spec.</summary>
+    internal const long MaxGuaranteedGroupCount = 65535;
+
+    private readonly object _gate = new();
+
+    /// <summary>
+    /// Narrows <paramref name="count"/> (even) F32 values of <paramref name="src"/> into a BF16 buffer. <paramref name="src"/> is untouched. The
+    /// destination is taken from <paramref name="allocate"/> (default: a new device-local buffer) and handed to <paramref name="release"/> (default:
+    /// disposed) when the verdict is not <see cref="NarrowResult.Narrowed"/>. Serialised: the descriptor cache and flag buffer are shared.
+    /// </summary>
+    internal unsafe NarrowResult TryNarrow(VulkanDevice.Buffer src, long count, Func<long, VulkanDevice.Buffer>? allocate,
+        Action<VulkanDevice.Buffer>? release, out VulkanDevice.Buffer? narrowed)
+    {
+        narrowed = null;
         if (count <= 0 || (count & 1) != 0) throw new ArgumentOutOfRangeException(nameof(count));
         if (src.Size < count * sizeof(float)) throw new ArgumentException("src buffer too small.", nameof(src));
         long words = count / 2;
-        var dst = allocate?.Invoke(words * sizeof(uint)) ?? _device.AllocateDeviceLocal(words * sizeof(uint));
-        VulkanDevice.Buffer? flag = null;
-        bool keep = false;
-        try
-        {
-            flag = _device.AllocateHostReadback(sizeof(uint));
-            _device.Upload(new byte[sizeof(uint)], flag);
-            _descriptorCache.Reset();   // the three buffers are fresh handles; never reuse a set keyed on a recycled one
-            using var ctx = _device.CreateSubmitContext();
-            ctx.Begin();
-            nint cmdBuf = ctx.CommandBuffer;
-            Span<nint> buffers = stackalloc nint[3] { src.Handle, dst.Handle, flag.Handle };
-            nint set = _descriptorCache.GetOrCreate(buffers);
-            VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Pipeline);
-            VulkanApi.vkCmdBindDescriptorSets(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Layout, 0, 1, set, 0, 0);
-            uint pushWords = checked((uint)words);
-            VulkanApi.vkCmdPushConstants(cmdBuf, _pipeline.Layout, VkShaderStageFlags.Compute, 0, sizeof(uint), (nint)(&pushWords));
-            VulkanApi.vkCmdDispatch(cmdBuf, (uint)((words + WorkgroupSize - 1) / WorkgroupSize), 1, 1);
-            KernelSupport.ComputeToHostBarrier(cmdBuf);
-            ctx.SubmitAndWait();
+        long groups = (words + WorkgroupSize - 1) / WorkgroupSize;
+        if (groups > MaxGuaranteedGroupCount) return NarrowResult.Unsupported;
 
-            var raw = new float[1];
-            _device.Download(flag, raw);
-            keep = BitConverter.SingleToUInt32Bits(raw[0]) == 0;
-            return keep ? dst : null;
-        }
-        finally
+        lock (_gate)
         {
-            flag?.Dispose();
-            if (!keep) dst.Dispose();
+            var dst = allocate?.Invoke(words * sizeof(uint)) ?? _device.AllocateDeviceLocal(words * sizeof(uint));
+            VulkanDevice.Buffer? flag = null;
+            bool keep = false;
+            try
+            {
+                flag = _device.AllocateHostReadback(sizeof(uint));
+                _device.Upload(new byte[sizeof(uint)], flag);
+                _descriptorCache.Reset();   // the three buffers are fresh handles; never reuse a set keyed on a recycled one
+                using var ctx = _device.CreateSubmitContext();
+                ctx.Begin();
+                nint cmdBuf = ctx.CommandBuffer;
+                Span<nint> buffers = stackalloc nint[3] { src.Handle, dst.Handle, flag.Handle };
+                nint set = _descriptorCache.GetOrCreate(buffers);
+                VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Pipeline);
+                VulkanApi.vkCmdBindDescriptorSets(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Layout, 0, 1, set, 0, 0);
+                uint pushWords = checked((uint)words);
+                VulkanApi.vkCmdPushConstants(cmdBuf, _pipeline.Layout, VkShaderStageFlags.Compute, 0, sizeof(uint), (nint)(&pushWords));
+                VulkanApi.vkCmdDispatch(cmdBuf, (uint)groups, 1, 1);
+                KernelSupport.ComputeToHostBarrier(cmdBuf);
+                ctx.SubmitAndWait();
+
+                var raw = new float[1];
+                _device.Download(flag, raw);
+                keep = BitConverter.SingleToUInt32Bits(raw[0]) == 0;
+                if (keep) narrowed = dst;
+                return keep ? NarrowResult.Narrowed : NarrowResult.Inexact;
+            }
+            finally
+            {
+                flag?.Dispose();
+                if (!keep)
+                {
+                    if (release is not null) release(dst); else dst.Dispose();
+                }
+            }
         }
+    }
+
+    /// <summary>Convenience for tests: the narrowed buffer, or null when the values are not exactly BF16 (or the dispatch is unsupported).</summary>
+    internal VulkanDevice.Buffer? TryNarrow(VulkanDevice.Buffer src, long count)
+    {
+        TryNarrow(src, count, null, null, out var narrowed);
+        return narrowed;
     }
 
     /// <inheritdoc/>

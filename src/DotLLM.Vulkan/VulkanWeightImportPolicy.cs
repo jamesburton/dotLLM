@@ -329,7 +329,7 @@ internal static class VulkanWeightImportPolicy
     /// into device-local memory (no page-cache or process-private duplicate, device-local speed under weight reuse; file-backed host pages
     /// cost ~19% decode / ~33% prefill, #1991). Not an alias of the mmap, so it does not block releasing the whole host mapping (#438).
     /// </summary>
-    private static bool TryDirect(VulkanDevice device, nint srcPtr, long bytes, out VulkanDevice.Buffer? buf)
+    private static bool TryDirect(VulkanDevice device, nint srcPtr, long bytes, out VulkanDevice.Buffer? buf, bool countDecline = true)
     {
         buf = null;
         if (IsDisabled || bytes < DirectMinTensorBytes || !DirectStorage.DirectWeightStore.EnabledFor(device))
@@ -342,13 +342,29 @@ internal static class VulkanWeightImportPolicy
             LastFallbackReason = string.Empty;
             return true;
         }
+        if (countDecline) CountDirectDecline(device, direct, bytes);
+        return false;
+    }
+
+    private static void CountDirectDecline(VulkanDevice device, DirectStorage.DirectWeightStore? direct, long bytes)
+    {
         DirectDeclinedCount++;
         DirectDeclinedBytes += bytes;
         if (FirstDirectDecline.Length == 0)
             FirstDirectDecline = direct is null ? "unavailable:" + DirectStorage.DirectWeightStore.UnavailableReason(device) : direct.LastFallbackReason;
         NoteDirectDeclined(bytes, FirstDirectDecline);
         LastFallbackReason = "direct_storage:" + FirstDirectDecline;
-        return false;
+    }
+
+    /// <summary>
+    /// #2082: the persistent DirectStorage tier alone (F32, unnarrowed), for a gate whose transient load or device narrowing could not run: the DirectStorage
+    /// tier must never fall through to host staging while DirectStorage still takes the tensor. Does not count a second decline for a tensor the transient
+    /// attempt already counted.
+    /// </summary>
+    internal static bool TryDirectPersistent(VulkanDevice device, nint srcPtr, long bytes, out VulkanDevice.Buffer? buf)
+    {
+        ThrowIfHostOnly(srcPtr, bytes);
+        return TryDirect(device, srcPtr, bytes, out buf, countDecline: false);
     }
 
     /// <summary>
@@ -363,7 +379,10 @@ internal static class VulkanWeightImportPolicy
         if (IsDisabled || bytes < DirectMinTensorBytes || !DirectStorage.DirectWeightStore.EnabledFor(device))
             return false;
         var direct = DirectStorage.DirectWeightStore.For(device);
-        return direct is not null && direct.TryLoadTransient(srcPtr, bytes, out buf);
+        if (direct is not null && direct.TryLoadTransient(srcPtr, bytes, out buf))
+            return true;
+        CountDirectDecline(device, direct, bytes);   // never silent: a transient decline is a DirectStorage decline
+        return false;
     }
 
     /// <summary>#2082: a device-local buffer carved from the DirectStorage slabs (see <c>DirectWeightStore.TryAllocateInSlab</c>), or null when DirectStorage is not in use.</summary>
@@ -373,6 +392,13 @@ internal static class VulkanWeightImportPolicy
     /// <summary>Frees a buffer from <see cref="TryDirectTransient"/> together with its heap.</summary>
     internal static void ReleaseDirectTransient(VulkanDevice device, VulkanDevice.Buffer buf)
         => DirectStorage.DirectWeightStore.TryGet(device)?.ReleaseTransient(buf);
+
+    /// <summary>Releases a buffer from <see cref="TryAllocateInDirectSlab"/> that turned out not to be needed, handing its slab room back when it was the last carve.</summary>
+    internal static void ReleaseDirectSlabCarve(VulkanDevice device, VulkanDevice.Buffer buf)
+    {
+        var store = DirectStorage.DirectWeightStore.TryGet(device);
+        if (store is null) buf.Dispose(); else store.ReleaseSlabCarve(buf);
+    }
 
     /// <summary>Records a gate narrowed on the device after a transient DirectStorage load (<paramref name="f32Bytes"/> = the F32 source size).</summary>
     internal static void NoteDirectNarrowed(long f32Bytes) { DirectNarrowedCount++; DirectNarrowedBytes += f32Bytes; }

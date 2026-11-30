@@ -339,13 +339,19 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
             var kernel = Kernels.GdnGateNarrowF32Kernel.For(device);
             if (kernel is null || !VulkanWeightImportPolicy.TryDirectTransient(device, src, _count * sizeof(float), out var transient))
                 return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Declined;
+            Kernels.GdnGateNarrowF32Kernel.NarrowResult verdict;
             try
             {
-                // The BF16 result takes room in the DirectStorage slabs (where the F32 original would have lived), not a new allocation beside them.
-                narrowed = kernel.TryNarrow(transient!, _count,
-                    bytes => VulkanWeightImportPolicy.TryAllocateInDirectSlab(device, bytes) ?? device.AllocateDeviceLocal(bytes));
+                // The BF16 result takes room in the DirectStorage slabs (where the F32 original would have lived), not a new allocation beside them;
+                // an unneeded carve is handed back (rewound when it was the last one).
+                verdict = kernel.TryNarrow(transient!, _count,
+                    bytes => VulkanWeightImportPolicy.TryAllocateInDirectSlab(device, bytes) ?? device.AllocateDeviceLocal(bytes),
+                    unneeded => VulkanWeightImportPolicy.ReleaseDirectSlabCarve(device, unneeded),
+                    out narrowed);
             }
             finally { VulkanWeightImportPolicy.ReleaseDirectTransient(device, transient!); }
+            if (verdict == Kernels.GdnGateNarrowF32Kernel.NarrowResult.Unsupported)
+                return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Declined;
             if (DotLLM.Models.Architectures.GdnGateNarrowing.FromKernelVerdict(narrowed is not null) == DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Inexact)
             {
                 VulkanWeightImportPolicy.NoteDirectNarrowInexact();
@@ -355,6 +361,17 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
             DeviceQt = QuantizationType.BF16;
             UploadedBytes = _count * 2;
             return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Narrowed;
+        }
+
+        public bool TryDirectF32(out VulkanDevice.Buffer? kept)
+        {
+            if (VulkanWeightImportPolicy.TryDirectPersistent(device, src, _count * sizeof(float), out kept))
+            {
+                DeviceQt = QuantizationType.F32;
+                UploadedBytes = _count * sizeof(float);
+                return true;
+            }
+            return false;
         }
 
         public bool TryHostAlias(out VulkanDevice.Buffer? alias)

@@ -158,7 +158,7 @@ public sealed unsafe class GdnGateNarrowingTests
         => Assert.Equal(expected, GdnGateNarrowing.ParseMode(value));
 
     /// <summary>Scripted uploader: records every call so the policy's sequencing, not just its result, can be asserted.</summary>
-    private sealed class FakeUploader(GdnGateNarrowing.DirectResult direct, bool alias, bool exact) : GdnGateNarrowing.IGateUploader<string>
+    private sealed class FakeUploader(GdnGateNarrowing.DirectResult direct, bool alias, bool exact, bool directF32 = false) : GdnGateNarrowing.IGateUploader<string>
     {
         public readonly List<string> Calls = [];
 
@@ -168,6 +168,8 @@ public sealed unsafe class GdnGateNarrowingTests
             narrowed = direct == GdnGateNarrowing.DirectResult.Narrowed ? "device-bf16" : null;
             return direct;
         }
+
+        public bool TryDirectF32(out string? kept) { Calls.Add("directF32"); kept = directF32 ? "direct-f32" : null; return directF32; }
 
         public bool TryHostAlias(out string? a) { Calls.Add("alias"); a = alias ? "alias-f32" : null; return alias; }
 
@@ -179,9 +181,9 @@ public sealed unsafe class GdnGateNarrowingTests
     }
 
     private static (string Buf, GdnGateNarrowing.UploadKind Kind, string Calls) Run(GdnGateNarrowing.Mode mode, bool isF32, bool even,
-        GdnGateNarrowing.DirectResult direct, bool alias, bool exact)
+        GdnGateNarrowing.DirectResult direct, bool alias, bool exact, bool directF32 = false)
     {
-        var u = new FakeUploader(direct, alias, exact);
+        var u = new FakeUploader(direct, alias, exact, directF32);
         string buf = GdnGateNarrowing.Upload(mode, isF32, even, u, out var kind);
         return (buf, kind, string.Join(",", u.Calls));
     }
@@ -224,14 +226,20 @@ public sealed unsafe class GdnGateNarrowingTests
     // Auto, DirectStorage declined: an aliased tensor stays an alias (no host narrowing, no device bytes), else it is staged anyway and narrowed on the host.
     [Fact]
     public void Auto_HostAlias_IsKept()
-        => Assert.Equal(("alias-f32", GdnGateNarrowing.UploadKind.HostAliasKept, "direct,alias"), Run(GdnGateNarrowing.Mode.Auto, true, true, Dec, alias: true, exact: true));
+        => Assert.Equal(("alias-f32", GdnGateNarrowing.UploadKind.HostAliasKept, "direct,directF32,alias"), Run(GdnGateNarrowing.Mode.Auto, true, true, Dec, alias: true, exact: true));
 
     [Fact]
     public void Auto_NoImport_ExactTensor_NarrowsOnHost()
-        => Assert.Equal(("host-bf16", GdnGateNarrowing.UploadKind.HostNarrowed, "direct,alias,exact?,hostNarrow"), Run(GdnGateNarrowing.Mode.Auto, true, true, Dec, alias: false, exact: true));
+        => Assert.Equal(("host-bf16", GdnGateNarrowing.UploadKind.HostNarrowed, "direct,directF32,alias,exact?,hostNarrow"), Run(GdnGateNarrowing.Mode.Auto, true, true, Dec, alias: false, exact: true));
+
+    // DirectStorage is on but the transient path could not run (decline, missing kernel/SPIR-V, unsupported dispatch): the tensor stays in the persistent
+    // DirectStorage tier as F32 and is never offered to the host alias or host-staged.
+    [Fact]
+    public void Auto_TransientDeclined_FallsBackToPersistentDirectStorage_NeverToHost()
+        => Assert.Equal(("direct-f32", GdnGateNarrowing.UploadKind.DirectF32Kept, "direct,directF32"), Run(GdnGateNarrowing.Mode.Auto, true, true, Dec, alias: true, exact: true, directF32: true));
 
     // Item 7: a declined, inexact tensor is staged WITHOUT offering it to the import tiers a second time.
     [Fact]
     public void Auto_NoImport_InexactTensor_KeepsF32_AndDoesNotRetryImport()
-        => Assert.Equal(("f32", GdnGateNarrowing.UploadKind.KeptF32, "direct,alias,exact?,keepF32(importTried)"), Run(GdnGateNarrowing.Mode.Auto, true, true, Dec, alias: false, exact: false));
+        => Assert.Equal(("f32", GdnGateNarrowing.UploadKind.KeptF32, "direct,directF32,alias,exact?,keepF32(importTried)"), Run(GdnGateNarrowing.Mode.Auto, true, true, Dec, alias: false, exact: false));
 }
