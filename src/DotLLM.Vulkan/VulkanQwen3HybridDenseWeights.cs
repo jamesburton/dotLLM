@@ -175,6 +175,8 @@ internal sealed class VulkanQwen3HybridDenseWeights : IDisposable
         // and the gather runs as a compute dispatch (pq2_0_embed_gather_f32.comp) instead. Q8_0 / Q4_K / Q6_K tables stay
         // packed too when the caller has their gather (keepEmbedPacked, #1174): Qwen3.8-27B's Q4_K table is 682 MiB packed
         // and 4.85 GiB widened (#919).
+        // #2082: narrow every GDN gate in one DirectStorage drain + one command buffer before the layer loop (a per-gate path remains the fallback).
+        using var gateBatch = VulkanQwen3MoeHybridWeights.GdnGateBatch.Begin(device, cpuLayers.Select(l => l.Gdn).OfType<GdnTokenMixingWeights>());
         bool packedEmbed = tokenEmbedQt is QuantizationType.PQ2_0 or QuantizationType.PTQ1_0 || keepEmbedPacked;
         VulkanDevice.Buffer? tokenEmbed = null;
         VulkanChunkedRowTable? tokenEmbedRows = null;

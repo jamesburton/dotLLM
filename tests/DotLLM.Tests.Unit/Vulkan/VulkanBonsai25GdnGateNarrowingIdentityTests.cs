@@ -181,8 +181,8 @@ public sealed class VulkanBonsai25GdnGateNarrowingIdentityTests(ITestOutputHelpe
             Assert.Equal(off.ImportedCount, auto.ImportedCount);
             Assert.Equal(off.StagedBytes, auto.StagedBytes);          // nothing staged on the host: no bounce
             Assert.Equal(GateF32Bytes - GateBf16Bytes, off.AllocatedBytes - auto.AllocatedBytes);   // model weight bytes: -47,185,920
-            // Total live device bytes include whole 128 MiB DirectStorage slabs, so only the no-growth bound is asserted (measured: equal, the BF16 gates take the room the F32 ones had in the slabs).
-            Assert.True(auto.LiveBytes <= off.LiveBytes, $"live {off.LiveBytes:N0} -> {auto.LiveBytes:N0}");
+            // Total live device bytes include whole 128 MiB DirectStorage slabs, so only the no-growth bound is asserted, with 4 KiB for the narrowing kernel's flag buffer (measured: equal plus 384 B; the BF16 gates take the room the F32 ones had in the slabs).
+            Assert.True(auto.LiveBytes <= off.LiveBytes + 4096, $"live {off.LiveBytes:N0} -> {auto.LiveBytes:N0}");
         }
         else if (off.ImportedCount > 0)
         {

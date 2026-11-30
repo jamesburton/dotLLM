@@ -385,6 +385,28 @@ internal static class VulkanWeightImportPolicy
         return false;
     }
 
+    /// <summary>#2082: batch form of <see cref="TryDirectTransient"/>: every source into one transient heap, ONE drain. All or nothing; a decline is counted once per tensor.</summary>
+    internal static bool TryDirectTransientBatch(VulkanDevice device, IReadOnlyList<(nint Src, long Bytes)> items, out List<VulkanDevice.Buffer> buffers)
+    {
+        buffers = [];
+        foreach (var (src, bytes) in items) ThrowIfHostOnly(src, bytes);
+        if (IsDisabled || items.Any(i => i.Bytes < DirectMinTensorBytes) || !DirectStorage.DirectWeightStore.EnabledFor(device))
+            return false;
+        var direct = DirectStorage.DirectWeightStore.For(device);
+        if (direct is not null && direct.TryLoadTransientBatch(items, out buffers))
+            return true;
+        foreach (var (_, bytes) in items) CountDirectDecline(device, direct, bytes);
+        return false;
+    }
+
+    /// <summary>Frees the buffers and heap of <see cref="TryDirectTransientBatch"/>.</summary>
+    internal static void ReleaseDirectTransientBatch(VulkanDevice device, List<VulkanDevice.Buffer> buffers)
+    {
+        var store = DirectStorage.DirectWeightStore.TryGet(device);
+        if (store is null) { foreach (var b in buffers) b.Dispose(); buffers.Clear(); }
+        else store.ReleaseTransientBatch(buffers);
+    }
+
     /// <summary>#2082: a device-local buffer carved from the DirectStorage slabs (see <c>DirectWeightStore.TryAllocateInSlab</c>), or null when DirectStorage is not in use.</summary>
     internal static VulkanDevice.Buffer? TryAllocateInDirectSlab(VulkanDevice device, long bytes)
         => IsDisabled || !DirectStorage.DirectWeightStore.EnabledFor(device) ? null : DirectStorage.DirectWeightStore.TryGet(device)?.TryAllocateInSlab(bytes);

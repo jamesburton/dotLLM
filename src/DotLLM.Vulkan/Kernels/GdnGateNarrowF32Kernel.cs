@@ -9,7 +9,7 @@ namespace DotLLM.Vulkan.Kernels;
 internal sealed class GdnGateNarrowF32Kernel : IDisposable
 {
     private const int WorkgroupSize = 256;
-    private const int PushConstantBytes = sizeof(uint);
+    private const int PushConstantBytes = 2 * sizeof(uint);
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<VulkanDevice, GdnGateNarrowF32Kernel> s_byDevice = new();
     private static readonly object s_lock = new();
@@ -127,8 +127,8 @@ internal sealed class GdnGateNarrowF32Kernel : IDisposable
                 nint set = _descriptorCache.GetOrCreate(buffers);
                 VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Pipeline);
                 VulkanApi.vkCmdBindDescriptorSets(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Layout, 0, 1, set, 0, 0);
-                uint pushWords = checked((uint)words);
-                VulkanApi.vkCmdPushConstants(cmdBuf, _pipeline.Layout, VkShaderStageFlags.Compute, 0, sizeof(uint), (nint)(&pushWords));
+                uint* push = stackalloc uint[2] { checked((uint)words), 0u };
+                VulkanApi.vkCmdPushConstants(cmdBuf, _pipeline.Layout, VkShaderStageFlags.Compute, 0, 2 * sizeof(uint), (nint)push);
                 VulkanApi.vkCmdDispatch(cmdBuf, (uint)groups, 1, 1);
                 KernelSupport.ComputeToHostBarrier(cmdBuf);
                 ctx.SubmitAndWait();
@@ -149,6 +149,90 @@ internal sealed class GdnGateNarrowF32Kernel : IDisposable
         }
     }
 
+    private VulkanDevice.Buffer? _flags;        // host-readable flag words of a batch (grown on demand, under _gate)
+
+    /// <summary>
+    /// Narrows a batch of gates (<paramref name="srcs"/>[i] holds <paramref name="counts"/>[i] F32 values) in ONE command buffer with one flag word per gate
+    /// and a single submit. <paramref name="results"/>[i] / <paramref name="narrowed"/>[i] follow <see cref="NarrowResult"/>; destinations of gates that are
+    /// not narrowed are released in reverse order (so slab room is handed back). At most <see cref="KernelSupport.DefaultMaxSetsPerPool"/> gates.
+    /// </summary>
+    internal unsafe void TryNarrowBatch(IReadOnlyList<VulkanDevice.Buffer> srcs, IReadOnlyList<long> counts, Func<long, VulkanDevice.Buffer>? allocate,
+        Action<VulkanDevice.Buffer>? release, NarrowResult[] results, VulkanDevice.Buffer?[] narrowed)
+    {
+        int n = srcs.Count;
+        if (n == 0) return;
+        if (n > KernelSupport.DefaultMaxSetsPerPool) throw new ArgumentOutOfRangeException(nameof(srcs), "batch exceeds the descriptor pool");
+        for (int i = 0; i < n; i++)
+        {
+            results[i] = NarrowResult.Unsupported;
+            narrowed[i] = null;
+            long c = counts[i];
+            if (c <= 0 || (c & 1) != 0 || srcs[i].Size < c * sizeof(float)) throw new ArgumentException("bad gate " + i);
+        }
+        lock (_gate)
+        {
+            var dst = new VulkanDevice.Buffer?[n];
+            bool done = false;
+            try
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    long words = counts[i] / 2;
+                    if ((words + WorkgroupSize - 1) / WorkgroupSize > MaxGuaranteedGroupCount) continue;
+                    dst[i] = allocate?.Invoke(words * sizeof(uint)) ?? _device.AllocateDeviceLocal(words * sizeof(uint));
+                }
+                long flagBytes = (long)n * sizeof(uint);
+                if (_flags is null || _flags.Size < flagBytes)
+                {
+                    _flags?.Dispose();
+                    _flags = _device.AllocateHostReadback(flagBytes);
+                }
+                _device.Upload(new byte[flagBytes], _flags);
+                _descriptorCache.Reset();
+                var ctx = _ctx ??= _device.CreateSubmitContext();
+                ctx.Begin();
+                nint cmdBuf = ctx.CommandBuffer;
+                VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Pipeline);
+                nint* bufs = stackalloc nint[3];
+                uint* push = stackalloc uint[2];
+                for (int i = 0; i < n; i++)
+                {
+                    if (dst[i] is null) continue;
+                    bufs[0] = srcs[i].Handle; bufs[1] = dst[i]!.Handle; bufs[2] = _flags.Handle;
+                    Span<nint> buffers = new Span<nint>(bufs, 3);
+                    nint set = _descriptorCache.GetOrCreate(buffers);
+                    VulkanApi.vkCmdBindDescriptorSets(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Layout, 0, 1, set, 0, 0);
+                    long words = counts[i] / 2;
+                    push[0] = checked((uint)words); push[1] = (uint)i;
+                    VulkanApi.vkCmdPushConstants(cmdBuf, _pipeline.Layout, VkShaderStageFlags.Compute, 0, 2 * sizeof(uint), (nint)push);
+                    VulkanApi.vkCmdDispatch(cmdBuf, (uint)((words + WorkgroupSize - 1) / WorkgroupSize), 1, 1);
+                }
+                KernelSupport.ComputeToHostBarrier(cmdBuf);
+                ctx.SubmitAndWait();
+                var raw = new float[n];
+                _device.Download(_flags, raw);
+                for (int i = 0; i < n; i++)
+                {
+                    if (dst[i] is null) { results[i] = NarrowResult.Unsupported; continue; }
+                    if (BitConverter.SingleToUInt32Bits(raw[i]) == 0) { results[i] = NarrowResult.Narrowed; narrowed[i] = dst[i]; dst[i] = null; }
+                    else results[i] = NarrowResult.Inexact;
+                }
+                done = true;
+            }
+            finally
+            {
+                // anything still owned here (inexact, unsupported, or an exception) goes back, last carved first, so slab room is rewound
+                for (int i = n - 1; i >= 0; i--)
+                {
+                    if (dst[i] is null) continue;
+                    if (release is not null) release(dst[i]!); else dst[i]!.Dispose();
+                    dst[i] = null;
+                }
+                if (!done) for (int i = 0; i < n; i++) narrowed[i] = null;
+            }
+        }
+    }
+
     /// <summary>Convenience for tests: the narrowed buffer, or null when the values are not exactly BF16 (or the dispatch is unsupported).</summary>
     internal VulkanDevice.Buffer? TryNarrow(VulkanDevice.Buffer src, long count)
     {
@@ -162,6 +246,7 @@ internal sealed class GdnGateNarrowF32Kernel : IDisposable
         if (_disposed) return;
         _disposed = true;
         _flag?.Dispose();
+        _flags?.Dispose();
         _ctx?.Dispose();
         if (_descriptorPool != 0)
             VulkanApi.vkDestroyDescriptorPool(_device.Handle, _descriptorPool, 0);

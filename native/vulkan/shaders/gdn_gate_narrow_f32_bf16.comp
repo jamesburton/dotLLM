@@ -3,7 +3,7 @@
 //
 // The gate was loaded straight into a transient device buffer by DirectStorage (no host copy). Each invocation owns ONE output word (two BF16):
 //   dst[i] = (src[2i] >> 16) | (src[2i+1] & 0xFFFF0000)
-// and ORs the low halves it dropped into flag[0]. The host reads flag[0] after the dispatch: 0 means every value was exactly BF16 and dst is a
+// and ORs the low halves it dropped into flag[flagIndex]. The host reads that word after the dispatch: 0 means every value was exactly BF16 and dst is a
 // lossless copy; anything else means "not exact" and the caller keeps the F32 original. Same rule as GdnGateNarrowing.IsExactlyBf16 on the host.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -13,7 +13,8 @@ layout(set = 0, binding = 1, std430) writeonly buffer BufDst  { uint dst[]; };
 layout(set = 0, binding = 2, std430)           buffer BufFlag { uint flag[]; };
 
 layout(push_constant) uniform PushConstants {
-    uint words;   // number of output words = element count / 2 (the element count is even)
+    uint words;       // number of output words = element count / 2 (the element count is even)
+    uint flagIndex;   // which word of flag[] this gate ORs into (one word per gate in a batch)
 } pc;
 
 void main() {
@@ -23,6 +24,6 @@ void main() {
     uint a = src[2u * i];
     uint b = src[2u * i + 1u];
     uint low = (a | b) & 0xFFFFu;
-    if (low != 0u) atomicOr(flag[0], low);
+    if (low != 0u) atomicOr(flag[pc.flagIndex], low);
     dst[i] = (a >> 16) | (b & 0xFFFF0000u);
 }

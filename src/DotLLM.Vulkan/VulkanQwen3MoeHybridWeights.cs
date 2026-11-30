@@ -320,6 +320,85 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
         return buf;
     }
 
+    /// <summary>
+    /// Narrows every GDN gate of a model in one pass before the layer loop (#2082): all the gates are read by DirectStorage into ONE transient heap with a single
+    /// drain, narrowed by one command buffer with a flag word per gate, and the results are handed to <see cref="UploadGdnGateProjection"/> as it reaches each
+    /// gate. Without the batch every gate pays its own queue drain behind the persistent reads (+14 % on a 2.9 s Bonsai 2.5 load, +21 % with a shared queue).
+    /// Null (per-gate path) when the policy is not Auto, DirectStorage or the kernel is unavailable, or any gate is not eligible.
+    /// </summary>
+    internal sealed class GdnGateBatch : IDisposable
+    {
+        [ThreadStatic] private static GdnGateBatch? s_current;
+
+        internal static GdnGateBatch? Current => s_current;
+
+        private readonly VulkanDevice _device;
+        private readonly Dictionary<nint, (VulkanDevice.Buffer? Narrowed, bool Inexact)> _results = new();
+
+        private GdnGateBatch(VulkanDevice device) { _device = device; }
+
+        internal static GdnGateBatch? Begin(VulkanDevice device, IEnumerable<GdnTokenMixingWeights> layers)
+        {
+            if (GdnGateNarrowMode != DotLLM.Models.Architectures.GdnGateNarrowing.Mode.Auto) return null;
+            var items = new List<(nint Src, long Bytes)>();
+            var counts = new List<long>();
+            foreach (var g in layers)
+            {
+                foreach (var (w, qt, o, i) in new[] { (g.AlphaWeight, g.AlphaQuantType, g.AlphaOutputDim, g.AlphaInputDim), (g.BetaWeight, g.BetaQuantType, g.BetaOutputDim, g.BetaInputDim) })
+                {
+                    if (qt != QuantizationType.F32 || (i & 1) != 0) continue;
+                    items.Add((w, (long)o * i * sizeof(float)));
+                    counts.Add((long)o * i);
+                }
+            }
+            if (items.Count == 0 || items.Count > Kernels.KernelSupport.DefaultMaxSetsPerPool) return null;
+            var kernel = Kernels.GdnGateNarrowF32Kernel.For(device);
+            if (kernel is null || !VulkanWeightImportPolicy.TryDirectTransientBatch(device, items, out var transients))
+                return null;
+            var batch = new GdnGateBatch(device);
+            try
+            {
+                var results = new Kernels.GdnGateNarrowF32Kernel.NarrowResult[items.Count];
+                var narrowed = new VulkanDevice.Buffer?[items.Count];
+                kernel.TryNarrowBatch(transients, counts,
+                    bytes => VulkanWeightImportPolicy.TryAllocateInDirectSlab(device, bytes) ?? device.AllocateDeviceLocal(bytes),
+                    unneeded => VulkanWeightImportPolicy.ReleaseDirectSlabCarve(device, unneeded),
+                    results, narrowed);
+                for (int k = 0; k < items.Count; k++)
+                {
+                    if (results[k] == Kernels.GdnGateNarrowF32Kernel.NarrowResult.Unsupported) continue;   // per-gate path decides
+                    batch._results[items[k].Src] = (narrowed[k], results[k] == Kernels.GdnGateNarrowF32Kernel.NarrowResult.Inexact);
+                }
+            }
+            catch
+            {
+                batch.Dispose();
+                throw;
+            }
+            finally { VulkanWeightImportPolicy.ReleaseDirectTransientBatch(device, transients); }
+            s_current = batch;
+            return batch;
+        }
+
+        /// <summary>Hands out the prefetched verdict of the gate at <paramref name="src"/>; false when it was not part of the batch.</summary>
+        internal bool TryTake(nint src, out VulkanDevice.Buffer? narrowed, out bool inexact)
+        {
+            narrowed = null;
+            inexact = false;
+            if (!_results.Remove(src, out var r)) return false;
+            narrowed = r.Narrowed;
+            inexact = r.Inexact;
+            return true;
+        }
+
+        public void Dispose()
+        {
+            if (ReferenceEquals(s_current, this)) s_current = null;
+            foreach (var r in _results.Values) r.Narrowed?.Dispose();
+            _results.Clear();
+        }
+    }
+
     /// <summary>Test hook: what the last <see cref="UploadGdnGateProjection"/> did.</summary>
     internal static DotLLM.Models.Architectures.GdnGateNarrowing.UploadKind LastGateUploadKind { get; private set; }
 
@@ -336,6 +415,19 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
         public DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult TryDirectNarrow(out VulkanDevice.Buffer? narrowed)
         {
             narrowed = null;
+            if (GdnGateBatch.Current is { } batch && batch.TryTake(src, out var pre, out bool preInexact))
+            {
+                if (preInexact)
+                {
+                    VulkanWeightImportPolicy.NoteDirectNarrowInexact();
+                    return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Inexact;
+                }
+                narrowed = pre;
+                VulkanWeightImportPolicy.NoteDirectNarrowed(_count * sizeof(float));
+                DeviceQt = QuantizationType.BF16;
+                UploadedBytes = _count * 2;
+                return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Narrowed;
+            }
             var kernel = Kernels.GdnGateNarrowF32Kernel.For(device);
             if (kernel is null || !VulkanWeightImportPolicy.TryDirectTransient(device, src, _count * sizeof(float), out var transient))
                 return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Declined;
