@@ -520,10 +520,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
     {
-        if (adapter is not null)
-            throw new NotSupportedException(
-                "VulkanQwen3HybridDenseTransformerModel does not support LoRA adapters.");
-        return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState: mtpState);
+        return ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, mtpState);
     }
 
     /// <summary>
@@ -744,7 +741,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
             ProfMark(cmdBuf, VulkanOpProfiler.Cat.Norm);
 
-            RecordDenseFfn(cmdBuf, layerBuf.Ffn, seqLen, intermediateSize);
+            RecordDenseFfn(cmdBuf, layer, layerBuf.Ffn, seqLen, intermediateSize);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
 
             _kernels.Add.Record(cmdBuf, _state.Residual, _state.NormOutput, _state.AddScratch,
@@ -1702,7 +1699,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             _kernels.RmsNorm.Record(cmdBuf, _state.HiddenState, layerBuf.PostAttnNormWeight, batchNorm,
                 rowCount: sumN, n: hiddenSize, eps: eps);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
-            RecordDenseFfn(cmdBuf, layerBuf.Ffn, sumN, intermediateSize, batchNorm);
+            RecordDenseFfn(cmdBuf, layer, layerBuf.Ffn, sumN, intermediateSize, batchNorm);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
             _kernels.Add.Record(cmdBuf, _state.Residual, batchNorm, _state.AddScratch, sumN * hiddenSize);
             KernelSupport.ComputeToTransferBarrier(cmdBuf);
@@ -1813,7 +1810,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     /// device mirror of <c>Qwen3HybridDenseTransformerModel.ForwardDenseFfnBody</c>.
     /// </summary>
     private void RecordDenseFfn(
-        nint cmdBuf, in VulkanQwen3HybridDenseWeights.DenseFfnLayerBuffers ffn,
+        nint cmdBuf, int layer, in VulkanQwen3HybridDenseWeights.DenseFfnLayerBuffers ffn,
         int seqLen, int intermediateSize, VulkanDevice.Buffer? normIo = null)
     {
         // normIo: the stacked activation buffer of a fused batch forward (#687); null = the model's NormOutput.
@@ -1835,12 +1832,17 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             ffnIn, _state.FfnUp,
             outputDim: ffn.UpOutputDim, inputDim: ffn.UpInputDim, seqLen: seqLen);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        if (_currentLora is not null)   // LoRA (#2097): the adapter's input is the unrotated post-attn-norm activation
+        {
+            ApplyLoraVk(cmdBuf, layer, "gate_proj", nio, _state.FfnGate, seqLen, ffn.GateInputDim, ffn.GateOutputDim);
+            ApplyLoraVk(cmdBuf, layer, "up_proj", nio, _state.FfnUp, seqLen, ffn.UpInputDim, ffn.UpOutputDim);
+        }
         ProfMark(cmdBuf, VulkanOpProfiler.Cat.ProjFfn);
 
         // Wide-K down projection with large n: produce the SwiGLU result as F16 (half the activation traffic; numerically equivalent: the
         // GEMM stages B as F16 anyway) and run the F16-activation GEMM. See CoopmatF16Gemm for the measurements.
         int actElems = checked(seqLen * intermediateSize);
-        if (_hadamard is null && seqLen >= F16ActMinSeqLen && ffn.DownInputDim >= CoopmatF16Gemm.MinK
+        if (_hadamard is null && _currentLora is null && seqLen >= F16ActMinSeqLen && ffn.DownInputDim >= CoopmatF16Gemm.MinK
             && (ffn.DownInputDim & 3) == 0 && _kernels.SwiGlu.HasF16Out
             && F16ActivationGemmFor(ffn.DownDeviceQuantType, ffn.DownInputDim) is { } downF16)
         {
@@ -1872,6 +1874,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         RecordMatmul(cmdBuf, ffn.DownWeight, ffn.DownDeviceQuantType,
             downIn, nio,
             outputDim: ffn.DownOutputDim, inputDim: ffn.DownInputDim, seqLen: seqLen);
+        if (_currentLora is not null) ApplyLoraVk(cmdBuf, layer, "down_proj", _state.FfnSilu, nio, seqLen, ffn.DownInputDim, ffn.DownOutputDim);
         ProfMark(cmdBuf, VulkanOpProfiler.Cat.ProjFfn);
     }
 
@@ -1934,6 +1937,13 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
                 _state.NormOutput, _state.GdnBetaBuf,
                 outputDim: gdnW.BetaOutputDim, inputDim: gdnW.BetaInputDim, seqLen: seqLen);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            if (_currentLora is not null)   // LoRA (#2097): the adapter's input is the unrotated attn_norm output
+            {
+                ApplyLoraVk(cmdBuf, absoluteLayerIdx, "in_proj_qkv", _state.NormOutput, _state.GdnQkvBuf, seqLen, gdnW.QkvInputDim, gdnW.QkvOutputDim);
+                ApplyLoraVk(cmdBuf, absoluteLayerIdx, "in_proj_z", _state.NormOutput, _state.GdnZBuf, seqLen, gdnW.GateInputDim, gdnW.GateOutputDim);
+                ApplyLoraVk(cmdBuf, absoluteLayerIdx, "in_proj_a", _state.NormOutput, _state.GdnAlphaBuf, seqLen, gdnW.AlphaInputDim, gdnW.AlphaOutputDim);
+                ApplyLoraVk(cmdBuf, absoluteLayerIdx, "in_proj_b", _state.NormOutput, _state.GdnBetaBuf, seqLen, gdnW.BetaInputDim, gdnW.BetaOutputDim);
+            }
         }
         ProfMark(cmdBuf, VulkanOpProfiler.Cat.ProjGdn);
 
@@ -2084,6 +2094,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         RecordMatmul(cmdBuf, gdnW.OutWeight, gdnW.OutDeviceQuantType,
             ssmOutIn, _state.NormOutput,
             outputDim: gdnW.OutOutputDim, inputDim: gdnW.OutInputDim, seqLen: seqLen);
+        if (_currentLora is not null) ApplyLoraVk(cmdBuf, absoluteLayerIdx, "out_proj", _state.GdnOut, _state.NormOutput, seqLen, gdnW.OutInputDim, gdnW.OutOutputDim);
         ProfMark(cmdBuf, VulkanOpProfiler.Cat.ProjGdn);
     }
 
@@ -2118,6 +2129,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             attnProjIn, _state.QGateScratch,
             outputDim: attnW.QOutputDim, inputDim: attnW.QInputDim, seqLen: seqLen);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        if (_currentLora is not null) ApplyLoraVk(cmdBuf, absoluteLayerIdx, "q_proj", _state.NormOutput, _state.QGateScratch, seqLen, attnW.QInputDim, attnW.QOutputDim);
         ProfMark(cmdBuf, VulkanOpProfiler.Cat.ProjAttn);
 
         // 2. De-interleave per head into Q and Gate scratch buffers.
@@ -2160,6 +2172,11 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             attnProjIn, _state.V,
             outputDim: attnW.VOutputDim, inputDim: attnW.VInputDim, seqLen: seqLen);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        if (_currentLora is not null)
+        {
+            ApplyLoraVk(cmdBuf, absoluteLayerIdx, "k_proj", _state.NormOutput, _state.K, seqLen, attnW.KInputDim, attnW.KOutputDim);
+            ApplyLoraVk(cmdBuf, absoluteLayerIdx, "v_proj", _state.NormOutput, _state.V, seqLen, attnW.VInputDim, attnW.VOutputDim);
+        }
         ProfMark(cmdBuf, VulkanOpProfiler.Cat.ProjAttn);
 
         // 4. QK-norm — per-head RMSNorm with attn_q_norm / attn_k_norm weights.
@@ -2282,6 +2299,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         RecordMatmul(cmdBuf, attnW.OWeight, attnW.ODeviceQuantType,
             oProjIn, _state.NormOutput,
             outputDim: attnW.OOutputDim, inputDim: attnW.OInputDim, seqLen: seqLen);
+        if (_currentLora is not null) ApplyLoraVk(cmdBuf, absoluteLayerIdx, "o_proj", _state.AttnOutput, _state.NormOutput, seqLen, attnW.OInputDim, attnW.OOutputDim);
         ProfMark(cmdBuf, VulkanOpProfiler.Cat.ProjAttn);
     }
 

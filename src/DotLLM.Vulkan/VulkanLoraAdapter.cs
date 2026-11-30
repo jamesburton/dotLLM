@@ -358,6 +358,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
     private static bool IsStandardTransformerProj(string proj) =>
         proj is "q_proj" or "k_proj" or "v_proj" or "o_proj"
              or "gate_proj" or "up_proj" or "down_proj"
+             or "in_proj_qkv" or "in_proj_z" or "in_proj_a" or "in_proj_b" or "out_proj"   // Qwen3.5 hybrid Gated DeltaNet sites (#2097)
              or "q_a_proj" or "q_b_proj" or "kv_a_proj_with_mqa" or "kv_b_proj"
              || proj.StartsWith("mlp.experts.", StringComparison.Ordinal);
 

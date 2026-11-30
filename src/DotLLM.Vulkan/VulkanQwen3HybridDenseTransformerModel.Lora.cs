@@ -1,0 +1,123 @@
+using DotLLM.Core.Attention;
+using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Vulkan.Kernels;
+
+namespace DotLLM.Vulkan;
+
+/// <summary>
+/// Runtime LoRA for the Vulkan Qwen3.5 hybrid (Bonsai 2 / 2.5), issue #2097; the mirror of <c>Qwen3HybridDenseTransformerModel.Lora.cs</c>. The delta
+/// <c>y += (x B) A</c> (scale <c>alpha / rank</c> pre-folded into <c>B</c> at upload) runs as the fused two-dispatch LoRA-delta kernel in the same command
+/// buffer, right after the base projection of each adapted site, on the activation BEFORE any Hadamard rotation. The base weights stay packed (no merge, no
+/// expansion). A scale of 0 uploads <c>B = 0</c>, so the delta adds exactly 0 and the output is bit-identical to no adapter. Fast paths that would bypass the
+/// delta (the F16-activation down projection) are skipped while an adapter is active; the stacked batch forward refuses adapters (<c>ValidateBatch</c>).
+/// </summary>
+public sealed partial class VulkanQwen3HybridDenseTransformerModel
+{
+    private VulkanLoraAdapterCache? _loraCache;
+    private VulkanLoraAdapter? _currentLora;
+    private LoraDeltaGemvFusedF32Kernel? _loraFused;
+    private VulkanDevice.Buffer? _loraTmp;
+    private long _loraTmpFloats;
+    private ILoraAdapter? _loraValidated;
+
+    private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
+    {
+        if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState: mtpState);
+        if (mtpState is not null)
+            throw new NotSupportedException("Vulkan Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
+        ValidateLoraAdapter(adapter);
+        _loraFused ??= LoraDeltaGemvFusedF32Kernel.TryCreate(_device, _spvDir!)
+            ?? throw new NotSupportedException("Vulkan LoRA needs the fused LoRA-delta shaders (lora_delta_*.spv), which are missing from this build.");
+        _loraCache ??= new VulkanLoraAdapterCache(_device);
+        int before = _loraCache.Count;
+        var vk = _loraCache.GetOrAdd(adapter);
+        if (vk.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
+            throw new NotSupportedException($"Vulkan Qwen3.5 hybrid LoRA supports rank <= {LoraDeltaGemvFusedF32Kernel.MaxRank}; adapter '{adapter.Name}' has rank {vk.Rank}.");
+        long needed = (long)tokenIds.Length * vk.Rank;
+        bool changed = _loraCache.Count != before;
+        if (_loraTmp is null || _loraTmpFloats < needed)
+        {
+            _loraTmp?.Dispose();
+            _loraTmp = _device.AllocateDeviceLocal(needed * sizeof(float));
+            _loraTmpFloats = needed;
+            changed = true;
+        }
+        if (changed) { InvalidateDescriptorCaches(); _loraFused.InvalidateDescriptorCache(); }   // a recycled buffer handle must not bind a stale set
+        _currentLora = vk;
+        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState: null); }
+        finally { _currentLora = null; }
+    }
+
+    /// <summary>Every adapted site must be one the model has on that layer kind, with the base projection's shape (checked before any command buffer opens).</summary>
+    private void ValidateLoraAdapter(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _loraValidated)) return;
+        var entries = adapter.EnumerateWeights()
+            ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
+        var kinds = _layout.LayerKind;
+        foreach (var (layer, proj, region, w) in entries)
+        {
+            if (region != LoraRegion.Any)
+                throw new NotSupportedException($"LoRA adapter '{adapter.Name}': region-scoped entries ('{proj}', {region}) are not supported by the Qwen3.5 hybrid.");
+            if ((uint)layer >= (uint)kinds.Length)
+                throw new ArgumentException($"LoRA adapter '{adapter.Name}' targets layer {layer}; the model has {kinds.Length} layers.");
+            ref readonly var lb = ref _weights.Layers[layer];
+            bool gdn = kinds[layer] == HybridLayerKind.GatedDeltaNet;
+            (int inDim, int outDim) = proj switch
+            {
+                "in_proj_qkv" when gdn => (lb.Gdn!.Value.QkvInputDim, lb.Gdn.Value.QkvOutputDim),
+                "in_proj_z" when gdn => (lb.Gdn!.Value.GateInputDim, lb.Gdn.Value.GateOutputDim),
+                "in_proj_a" when gdn => (lb.Gdn!.Value.AlphaInputDim, lb.Gdn.Value.AlphaOutputDim),
+                "in_proj_b" when gdn => (lb.Gdn!.Value.BetaInputDim, lb.Gdn.Value.BetaOutputDim),
+                "out_proj" when gdn => (lb.Gdn!.Value.OutInputDim, lb.Gdn.Value.OutOutputDim),
+                "q_proj" when !gdn => (lb.Attention!.Value.QInputDim, lb.Attention.Value.QOutputDim),
+                "k_proj" when !gdn => (lb.Attention!.Value.KInputDim, lb.Attention.Value.KOutputDim),
+                "v_proj" when !gdn => (lb.Attention!.Value.VInputDim, lb.Attention.Value.VOutputDim),
+                "o_proj" when !gdn => (lb.Attention!.Value.OInputDim, lb.Attention.Value.OOutputDim),
+                "gate_proj" => (lb.Ffn.GateInputDim, lb.Ffn.GateOutputDim),
+                "up_proj" => (lb.Ffn.UpInputDim, lb.Ffn.UpOutputDim),
+                "down_proj" => (lb.Ffn.DownInputDim, lb.Ffn.DownOutputDim),
+                _ => throw new NotSupportedException(
+                    $"LoRA adapter '{adapter.Name}': '{proj}' is not an adaptable site on layer {layer} ({(gdn ? "Gated DeltaNet" : "full attention")}) of the Qwen3.5 hybrid."),
+            };
+            if (w.InputDim != inDim || w.OutputDim != outDim)
+                throw new ArgumentException(
+                    $"LoRA adapter '{adapter.Name}' layer {layer} '{proj}' is {w.InputDim}x{w.OutputDim}; the base projection is {inDim}x{outDim}.");
+        }
+        _loraValidated = adapter;
+    }
+
+    /// <summary>
+    /// Records the delta of <paramref name="proj"/> at <paramref name="layer"/> into <paramref name="y"/> (the base projection output) when the active adapter
+    /// targets it. A leading barrier orders it after the base projection's write of <paramref name="y"/>; a trailing one orders the shared tmp scratch and the
+    /// RMW of <paramref name="y"/> before the next dispatch.
+    /// </summary>
+    private void ApplyLoraVk(nint cmdBuf, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int seqLen, int inputDim, int outputDim)
+    {
+        if (_currentLora?.Get(layer, proj) is not { } w) return;
+        if (w.InputDim != inputDim || w.OutputDim != outputDim)
+            throw new InvalidOperationException($"LoRA layer {layer} '{proj}' is {w.InputDim}x{w.OutputDim}; the base projection is {inputDim}x{outputDim}.");
+        int passes = LoraMut == LoraMutantVk.ApplyTwice ? 2 : 1;
+        if (LoraMut == LoraMutantVk.SkipAll) return;
+        for (int p = 0; p < passes; p++)
+        {
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            _loraFused!.Record(cmdBuf, x, w.B, w.A, y, _loraTmp!, seqLen: seqLen, inputDim: inputDim, outputDim: outputDim, rank: w.Rank);
+        }
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+    }
+
+    /// <summary>Test seam (mutants): the deliberate defect to apply (default none). Image-row and text-row selectivity is covered on the CPU model.</summary>
+    internal enum LoraMutantVk { None, ApplyTwice, SkipAll }
+
+    internal LoraMutantVk LoraMut { get; set; }
+
+    private void DisposeLora()
+    {
+        _loraFused?.Dispose();
+        _loraTmp?.Dispose();
+        _loraCache?.Dispose();
+    }
+}
