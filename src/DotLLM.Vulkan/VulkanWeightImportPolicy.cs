@@ -329,7 +329,7 @@ internal static class VulkanWeightImportPolicy
     /// into device-local memory (no page-cache or process-private duplicate, device-local speed under weight reuse; file-backed host pages
     /// cost ~19% decode / ~33% prefill, #1991). Not an alias of the mmap, so it does not block releasing the whole host mapping (#438).
     /// </summary>
-    private static bool TryDirect(VulkanDevice device, nint srcPtr, long bytes, out VulkanDevice.Buffer? buf, bool countDecline = true)
+    private static bool TryDirect(VulkanDevice device, nint srcPtr, long bytes, out VulkanDevice.Buffer? buf)
     {
         buf = null;
         if (IsDisabled || bytes < DirectMinTensorBytes || !DirectStorage.DirectWeightStore.EnabledFor(device))
@@ -342,7 +342,7 @@ internal static class VulkanWeightImportPolicy
             LastFallbackReason = string.Empty;
             return true;
         }
-        if (countDecline) CountDirectDecline(device, direct, bytes);
+        CountDirectDecline(device, direct, bytes);
         return false;
     }
 
@@ -358,13 +358,13 @@ internal static class VulkanWeightImportPolicy
 
     /// <summary>
     /// #2082: the persistent DirectStorage tier alone (F32, unnarrowed), for a gate whose transient load or device narrowing could not run: the DirectStorage
-    /// tier must never fall through to host staging while DirectStorage still takes the tensor. Does not count a second decline for a tensor the transient
-    /// attempt already counted.
+    /// tier must never fall through to host staging while DirectStorage still takes the tensor. This is DirectStorage's FINAL answer for the gate, so a decline
+    /// is counted here (once), and only here: the transient attempts before it are not counted.
     /// </summary>
     internal static bool TryDirectPersistent(VulkanDevice device, nint srcPtr, long bytes, out VulkanDevice.Buffer? buf)
     {
         ThrowIfHostOnly(srcPtr, bytes);
-        return TryDirect(device, srcPtr, bytes, out buf, countDecline: false);
+        return TryDirect(device, srcPtr, bytes, out buf);
     }
 
     /// <summary>
@@ -379,11 +379,12 @@ internal static class VulkanWeightImportPolicy
         if (IsDisabled || bytes < DirectMinTensorBytes || !DirectStorage.DirectWeightStore.EnabledFor(device))
             return false;
         var direct = DirectStorage.DirectWeightStore.For(device);
-        if (direct is not null && direct.TryLoadTransient(srcPtr, bytes, out buf))
-            return true;
-        CountDirectDecline(device, direct, bytes);   // never silent: a transient decline is a DirectStorage decline
-        return false;
+        // An optimisation attempt, not DirectStorage's final answer: a decline here is NOT counted (the persistent attempt that follows counts it).
+        return direct is not null && direct.TryLoadTransient(srcPtr, bytes, out buf);
     }
+
+    /// <summary>Test hook: whether the DirectStorage tier would run for <paramref name="device"/>.</summary>
+    internal static bool TryDirectEnabledForTests(VulkanDevice device) => !IsDisabled && DirectStorage.DirectWeightStore.EnabledFor(device);
 
     /// <summary>#2082: batch form of <see cref="TryDirectTransient"/>: every source into one transient heap, ONE drain. All or nothing; a decline is counted once per tensor.</summary>
     internal static bool TryDirectTransientBatch(VulkanDevice device, IReadOnlyList<(nint Src, long Bytes)> items, out List<VulkanDevice.Buffer> buffers)
@@ -393,10 +394,8 @@ internal static class VulkanWeightImportPolicy
         if (IsDisabled || items.Any(i => i.Bytes < DirectMinTensorBytes) || !DirectStorage.DirectWeightStore.EnabledFor(device))
             return false;
         var direct = DirectStorage.DirectWeightStore.For(device);
-        if (direct is not null && direct.TryLoadTransientBatch(items, out buffers))
-            return true;
-        foreach (var (_, bytes) in items) CountDirectDecline(device, direct, bytes);
-        return false;
+        // Optimisation attempt: not counted (see TryDirectTransient).
+        return direct is not null && direct.TryLoadTransientBatch(items, out buffers);
     }
 
     /// <summary>Frees the buffers and heap of <see cref="TryDirectTransientBatch"/>.</summary>
@@ -414,13 +413,6 @@ internal static class VulkanWeightImportPolicy
     /// <summary>Frees a buffer from <see cref="TryDirectTransient"/> together with its heap.</summary>
     internal static void ReleaseDirectTransient(VulkanDevice device, VulkanDevice.Buffer buf)
         => DirectStorage.DirectWeightStore.TryGet(device)?.ReleaseTransient(buf);
-
-    /// <summary>Releases a buffer from <see cref="TryAllocateInDirectSlab"/> that turned out not to be needed, handing its slab room back when it was the last carve.</summary>
-    internal static void ReleaseDirectSlabCarve(VulkanDevice device, VulkanDevice.Buffer buf)
-    {
-        var store = DirectStorage.DirectWeightStore.TryGet(device);
-        if (store is null) buf.Dispose(); else store.ReleaseSlabCarve(buf);
-    }
 
     /// <summary>Records a gate narrowed on the device after a transient DirectStorage load (<paramref name="f32Bytes"/> = the F32 source size).</summary>
     internal static void NoteDirectNarrowed(long f32Bytes) { DirectNarrowedCount++; DirectNarrowedBytes += f32Bytes; }

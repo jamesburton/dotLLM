@@ -15,6 +15,7 @@ layout(set = 0, binding = 2, std430)           buffer BufFlag { uint flag[]; };
 layout(push_constant) uniform PushConstants {
     uint words;       // number of output words = element count / 2 (the element count is even)
     uint flagIndex;   // which word of flag[] this gate ORs into (one word per gate in a batch)
+    uint write;       // 0: verdict only (flag word, no dst access), 1: also write the BF16 words
 } pc;
 
 void main() {
@@ -25,5 +26,5 @@ void main() {
     uint b = src[2u * i + 1u];
     uint low = (a | b) & 0xFFFFu;
     if (low != 0u) atomicOr(flag[pc.flagIndex], low);
-    dst[i] = (a >> 16) | (b & 0xFFFF0000u);
+    if (pc.write != 0u) dst[i] = (a >> 16) | (b & 0xFFFF0000u);
 }

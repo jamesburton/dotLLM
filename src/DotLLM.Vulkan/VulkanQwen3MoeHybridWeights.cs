@@ -229,6 +229,8 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
             tokenEmbedWeight, tokenEmbedQt, hostTokenEmbedding ? 1 : config.VocabSize, config.HiddenSize);
         totalBytes += tokenEmbed.TotalBytes;
 
+        // #2082: narrow every GDN gate in one DirectStorage drain + one pair of command buffers before the layer loop (the per-gate path is the fallback).
+        using var gateBatch = GdnGateBatch.Begin(device, cpuLayers.Select(l => l.Gdn).OfType<GdnTokenMixingWeights>());
         var layers = new LayerBuffers[config.NumLayers];
         for (int i = 0; i < config.NumLayers; i++)
         {
@@ -347,6 +349,7 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
                 foreach (var (w, qt, o, i) in new[] { (g.AlphaWeight, g.AlphaQuantType, g.AlphaOutputDim, g.AlphaInputDim), (g.BetaWeight, g.BetaQuantType, g.BetaOutputDim, g.BetaInputDim) })
                 {
                     if (qt != QuantizationType.F32 || (i & 1) != 0) continue;
+                    if (!Kernels.GdnGateNarrowF32Kernel.Fits((long)o * i)) return null;   // checked before anything is loaded
                     items.Add((w, (long)o * i * sizeof(float)));
                     counts.Add((long)o * i);
                 }
@@ -362,7 +365,6 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
                 var narrowed = new VulkanDevice.Buffer?[items.Count];
                 kernel.TryNarrowBatch(transients, counts,
                     bytes => VulkanWeightImportPolicy.TryAllocateInDirectSlab(device, bytes) ?? device.AllocateDeviceLocal(bytes),
-                    unneeded => VulkanWeightImportPolicy.ReleaseDirectSlabCarve(device, unneeded),
                     results, narrowed);
                 for (int k = 0; k < items.Count; k++)
                 {
@@ -429,20 +431,21 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
                 return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Narrowed;
             }
             var kernel = Kernels.GdnGateNarrowF32Kernel.For(device);
-            if (kernel is null || !VulkanWeightImportPolicy.TryDirectTransient(device, src, _count * sizeof(float), out var transient))
+            // The dispatch limit is checked BEFORE anything is loaded: an unsupported size must not cost a transient read.
+            if (kernel is null || !Kernels.GdnGateNarrowF32Kernel.Fits(_count) || !VulkanWeightImportPolicy.TryDirectTransient(device, src, _count * sizeof(float), out var transient))
                 return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Declined;
-            Kernels.GdnGateNarrowF32Kernel.NarrowResult verdict;
+            var results = new Kernels.GdnGateNarrowF32Kernel.NarrowResult[1];
+            var outBufs = new VulkanDevice.Buffer?[1];
             try
             {
-                // The BF16 result takes room in the DirectStorage slabs (where the F32 original would have lived), not a new allocation beside them;
-                // an unneeded carve is handed back (rewound when it was the last one).
-                verdict = kernel.TryNarrow(transient!, _count,
-                    bytes => VulkanWeightImportPolicy.TryAllocateInDirectSlab(device, bytes) ?? device.AllocateDeviceLocal(bytes),
-                    unneeded => VulkanWeightImportPolicy.ReleaseDirectSlabCarve(device, unneeded),
-                    out narrowed);
+                // Two passes inside: a verdict first, and the BF16 destination (room in the DirectStorage slabs where the F32 original would have lived)
+                // is allocated only if the gate is exact, so a rejected gate leaves nothing behind.
+                kernel.TryNarrowBatch([transient!], [_count],
+                    bytes => VulkanWeightImportPolicy.TryAllocateInDirectSlab(device, bytes) ?? device.AllocateDeviceLocal(bytes), results, outBufs);
             }
             finally { VulkanWeightImportPolicy.ReleaseDirectTransient(device, transient!); }
-            if (verdict == Kernels.GdnGateNarrowF32Kernel.NarrowResult.Unsupported)
+            narrowed = outBufs[0];
+            if (results[0] == Kernels.GdnGateNarrowF32Kernel.NarrowResult.Unsupported)
                 return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Declined;
             if (DotLLM.Models.Architectures.GdnGateNarrowing.FromKernelVerdict(narrowed is not null) == DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Inexact)
             {

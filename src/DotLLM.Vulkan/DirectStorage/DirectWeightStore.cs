@@ -127,8 +127,6 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         public long Used;
         public bool Dedicated;
         public bool Scratch;
-        public long LastCarveOffset = -1;
-        public long UsedBeforeLastCarve;
 
         /// <summary>Drops the D3D12 heap + resource (idempotent). Vulkan's import holds its own reference to the allocation.</summary>
         public void ReleaseD3d()
@@ -301,9 +299,9 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     internal bool TryLoad(nint srcPtr, long bytes, out VulkanDevice.Buffer? buf) => TryLoadCore(srcPtr, bytes, transient: false, out buf);
 
     /// <summary>
-    /// Loads a small tensor into a TRANSIENT, exactly-sized device buffer of its own (never a shared slab) and waits for the read to land, so the caller can
-    /// run a device kernel on it straight away. The caller must hand the buffer back to <see cref="ReleaseTransient"/>; the heap is then freed at once,
-    /// the heap itself is a reused scratch heap freed at <see cref="Seal"/>. Not counted in <see cref="LoadedTensorCount"/>. Used to narrow GDN gates on the device (#2082).
+    /// Loads a small tensor into a TRANSIENT sub-buffer of the store's reusable scratch heap and waits for the read on the transient queue only, so the caller
+    /// can run a device kernel on it straight away. Hand the buffer back to <see cref="ReleaseTransient"/> before the next transient load (the scratch heap
+    /// is reused; it is freed at <see cref="Seal"/>). Not counted in <see cref="LoadedTensorCount"/>. Used to narrow GDN gates on the device (#2082).
     /// </summary>
     internal bool TryLoadTransient(nint srcPtr, long bytes, out VulkanDevice.Buffer? buf) => TryLoadCore(srcPtr, bytes, transient: true, out buf);
 
@@ -319,22 +317,6 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         if (padded >= DedicatedThresholdBytes) return null;
         var sub = Place(padded, out _);
         return sub?.Buffer;
-    }
-
-    /// <summary>
-    /// Frees a buffer from <see cref="TryAllocateInSlab"/> that was not needed. If it was the last carve of its slab the room is handed back
-    /// (<c>Used</c> rewinds), otherwise only the buffer goes (its bytes stay as slab slack).
-    /// </summary>
-    internal void ReleaseSlabCarve(VulkanDevice.Buffer buf)
-    {
-        foreach (var h in _heaps)
-            if (!h.Dedicated && h.Slab.Memory == buf.Memory && h.LastCarveOffset == buf.MemoryOffset)
-            {
-                h.Used = h.UsedBeforeLastCarve;
-                h.LastCarveOffset = -1;
-                break;
-            }
-        buf.Dispose();
     }
 
     /// <summary>
@@ -386,14 +368,27 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         heap.Scratch = true;
         _scratch = heap;
         heap.Used = 0;
+
+        // Carve EVERY sub-buffer first: a carve failure then leaves no read queued into a heap that is about to be freed.
+        var offsets = new long[planned.Count];
+        for (int i = 0; i < planned.Count; i++)
+        {
+            var carved = CarveSubBuffer(heap, planned[i].Padded, out why);
+            if (carved is null)
+            {
+                ReleaseTransientBatch(buffers);
+                buffers = [];
+                return Decline("batch carve failed: " + why);
+            }
+            buffers.Add(carved.Value.Item2);
+            offsets[i] = carved.Value.Item3;
+        }
+
         try
         {
             for (int i = 0; i < planned.Count; i++)
             {
-                var carved = CarveSubBuffer(heap, planned[i].Padded, out why);
-                if (carved is null) throw new IOException("batch carve failed: " + why);
-                buffers.Add(carved.Value.Item2);
-                long remaining = planned[i].Bytes, fileCursor = planned[i].FileOffset, destCursor = carved.Value.Item3;
+                long remaining = planned[i].Bytes, fileCursor = planned[i].FileOffset, destCursor = offsets[i];
                 while (remaining > 0)
                 {
                     uint chunk = (uint)Math.Min(remaining, RequestBytes);
@@ -418,11 +413,12 @@ internal sealed unsafe class DirectWeightStore : IDisposable
             DStorageNative.Submit(_dsQueueT);
             WaitTransient();
         }
-        catch (Exception e)
+        catch
         {
+            // Reads may still be queued into this heap: submit and wait them out before it is freed.
+            try { DStorageNative.Submit(_dsQueueT); WaitTransient(); } catch { /* the original failure is the one to report */ }
             ReleaseTransientBatch(buffers);
             buffers = [];
-            if (e is IOException io && io.Message.StartsWith("batch carve failed", StringComparison.Ordinal)) return Decline(io.Message);
             throw;
         }
         LastFallbackReason = string.Empty;
@@ -705,8 +701,6 @@ internal sealed unsafe class DirectWeightStore : IDisposable
             why = $"vkBindBufferMemory({br})";
             return null;
         }
-        heap.UsedBeforeLastCarve = heap.Used;
-        heap.LastCarveOffset = offset;
         heap.Used = offset + (long)req.size;
         return (heap, new VulkanDevice.Buffer(_device, buffer, heap.Slab, offset, padded), offset);
     }
