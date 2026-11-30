@@ -126,6 +126,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         public required VulkanDevice.Buffer Slab;
         public long Used;
         public bool Dedicated;
+        public bool Scratch;
 
         /// <summary>Drops the D3D12 heap + resource (idempotent). Vulkan's import holds its own reference to the allocation.</summary>
         public void ReleaseD3d()
@@ -181,6 +182,13 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     private ulong _fenceValue;
     private nint _dsFactory;
     private nint _dsQueue;
+
+    // Transient loads (#2082) use their OWN queue and fence: waiting for a one-tensor read must not drain the persistent queue, whose big reads would
+    // otherwise be serialized with the host 96 times (measured: +600 ms of a 2.9 s Bonsai 2.5 load with a shared queue).
+    private nint _dsQueueT;
+    private nint _fenceT;
+    private nint _eventT;
+    private ulong _fenceValueT;
     private int _pendingRequests;
     private long _inflightBytes;
     private bool _disposed;
@@ -288,7 +296,156 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     /// <param name="srcPtr">Address of the tensor inside an open <see cref="GgufFile"/>'s mapping.</param>
     /// <param name="bytes">Tensor size in bytes (as stored in the file).</param>
     /// <param name="buf">The tensor's device buffer; its size is <paramref name="bytes"/> rounded up to a uint.</param>
-    internal bool TryLoad(nint srcPtr, long bytes, out VulkanDevice.Buffer? buf)
+    internal bool TryLoad(nint srcPtr, long bytes, out VulkanDevice.Buffer? buf) => TryLoadCore(srcPtr, bytes, transient: false, out buf);
+
+    /// <summary>
+    /// Loads a small tensor into a TRANSIENT sub-buffer of the store's reusable scratch heap and waits for the read on the transient queue only, so the caller
+    /// can run a device kernel on it straight away. Hand the buffer back to <see cref="ReleaseTransient"/> before the next transient load (the scratch heap
+    /// is reused; it is freed at <see cref="Seal"/>). Not counted in <see cref="LoadedTensorCount"/>. Used to narrow GDN gates on the device (#2082).
+    /// </summary>
+    internal bool TryLoadTransient(nint srcPtr, long bytes, out VulkanDevice.Buffer? buf) => TryLoadCore(srcPtr, bytes, transient: true, out buf);
+
+    /// <summary>
+    /// A plain device-local buffer carved from the open DirectStorage slabs (first fit, else a fresh slab): no read is enqueued. The narrowed GDN gates (#2082)
+    /// take the room the F32 originals would have occupied instead of opening a separate allocation next to slabs whose slack is already paid for.
+    /// Null when the store is unusable, or the buffer would not fit a slab.
+    /// </summary>
+    internal VulkanDevice.Buffer? TryAllocateInSlab(long bytes)
+    {
+        if (_disposed || Failed || bytes <= 0) return null;
+        long padded = (bytes + 3) & ~3L;
+        if (padded >= DedicatedThresholdBytes) return null;
+        var sub = Place(padded, out _);
+        return sub?.Buffer;
+    }
+
+    /// <summary>
+    /// Loads SEVERAL small tensors into transient sub-buffers of one scratch heap, enqueues every read, and waits ONCE on the transient queue
+    /// (one drain for the whole batch instead of one per tensor). All or nothing: false (nothing kept) if any tensor cannot be placed or read.
+    /// Hand every buffer back with <see cref="ReleaseTransientBatch"/>; the heap is freed then, so the peak is the batch's total bytes.
+    /// </summary>
+    internal bool TryLoadTransientBatch(IReadOnlyList<(nint Src, long Bytes)> items, out List<VulkanDevice.Buffer> buffers)
+    {
+        buffers = [];
+        if (_disposed || Failed || items.Count == 0) return false;
+        long total = 0;
+        foreach (var (_, bytes) in items) total += AlignUp((bytes + 3) & ~3L, 256) + 256;
+        if (total >= (long)_device.MaxStorageBufferRange) return Decline("batch_too_large");
+        if (!EnsureTransientQueue(out string tWhy)) return Decline(tWhy);
+
+        var planned = new List<(long FileOffset, nint DsFile, long Bytes, long Padded)>();
+        try
+        {
+            foreach (var (src, bytes) in items)
+            {
+                if (!GgufFile.TryResolveFileRange(src, bytes, out string path, out long fileOffset)) return Decline("not_file_backed");
+                if (!_files.TryGetValue(path, out nint dsFile))
+                {
+                    int hr = DStorageNative.OpenFile(_dsFactory, path, out dsFile);
+                    if (hr < 0) return Decline($"OpenFile(0x{hr:X8})");
+                    _files[path] = dsFile;
+                }
+                planned.Add((fileOffset, dsFile, bytes, (bytes + 3) & ~3L));
+            }
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
+        {
+            FailureReason = e.Message;
+            return Decline("store_unavailable");
+        }
+
+        // A dedicated batch heap sized for the whole batch (replaces any scratch heap; freed again by ReleaseTransientBatch).
+        if (_scratch is not null)
+        {
+            var old = _scratch;
+            _scratch = null;
+            _heaps.Remove(old);
+            old.ReleaseD3d();
+            old.Slab.ReleaseSlabRef();
+        }
+        var heap = OpenHeap(AlignUp(total, HeapAlignment), dedicated: false, out string why);
+        if (heap is null) return Decline(why);
+        heap.Scratch = true;
+        _scratch = heap;
+        heap.Used = 0;
+
+        // Carve EVERY sub-buffer first: a carve failure then leaves no read queued into a heap that is about to be freed.
+        var offsets = new long[planned.Count];
+        for (int i = 0; i < planned.Count; i++)
+        {
+            var carved = CarveSubBuffer(heap, planned[i].Padded, out why);
+            if (carved is null)
+            {
+                ReleaseTransientBatch(buffers);
+                buffers = [];
+                return Decline("batch carve failed: " + why);
+            }
+            buffers.Add(carved.Value.Item2);
+            offsets[i] = carved.Value.Item3;
+        }
+
+        try
+        {
+            for (int i = 0; i < planned.Count; i++)
+            {
+                long remaining = planned[i].Bytes, fileCursor = planned[i].FileOffset, destCursor = offsets[i];
+                while (remaining > 0)
+                {
+                    uint chunk = (uint)Math.Min(remaining, RequestBytes);
+                    DStorageNative.EnqueueRequest(_dsQueueT, new DStorageNative.Request
+                    {
+                        OptionsWord0 = 0,
+                        OptionsWord1 = 2,
+                        SourceFile = planned[i].DsFile,
+                        SourceOffset = (ulong)fileCursor,
+                        SourceSize = chunk,
+                        DestResource = heap.Resource,
+                        DestOffset = (ulong)destCursor,
+                        DestSize = chunk,
+                        UncompressedSize = chunk,
+                    });
+                    remaining -= chunk;
+                    fileCursor += chunk;
+                    destCursor += chunk;
+                }
+                if ((i & 31) == 31) { DStorageNative.Submit(_dsQueueT); WaitTransient(); }   // bound the pending requests by the queue capacity
+            }
+            DStorageNative.Submit(_dsQueueT);
+            WaitTransient();
+        }
+        catch
+        {
+            // Reads may still be queued into this heap: submit and wait them out before it is freed.
+            try { DStorageNative.Submit(_dsQueueT); WaitTransient(); } catch { /* the original failure is the one to report */ }
+            ReleaseTransientBatch(buffers);
+            buffers = [];
+            throw;
+        }
+        LastFallbackReason = string.Empty;
+        return true;
+    }
+
+    /// <summary>Frees the buffers of <see cref="TryLoadTransientBatch"/> and the batch heap behind them.</summary>
+    internal void ReleaseTransientBatch(List<VulkanDevice.Buffer> buffers)
+    {
+        foreach (var b in buffers) b.Dispose();
+        buffers.Clear();
+        if (_scratch is { } h)
+        {
+            _scratch = null;
+            _heaps.Remove(h);
+            h.ReleaseD3d();
+            h.Slab.ReleaseSlabRef();
+        }
+    }
+
+    /// <summary>Frees a buffer from <see cref="TryLoadTransient"/> and its heap (immediately; this store's reference is dropped too).</summary>
+    internal void ReleaseTransient(VulkanDevice.Buffer buf)
+    {
+        buf.Dispose();                       // drops the sub-buffer's slab reference; the scratch heap itself stays for the next transient load
+    }
+
+    private bool TryLoadCore(nint srcPtr, long bytes, bool transient, out VulkanDevice.Buffer? buf)
     {
         buf = null;
         if (_disposed || Failed) return Decline("store_unavailable");
@@ -315,9 +472,18 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         }
 
         // Place it: a dedicated, exactly-sized heap for big tensors; otherwise first fit in the open slab.
-        var sub = Place(padded, out string placeWhy);
+        var sub = transient ? PlaceTransient(padded, out string placeWhy) : Place(padded, out placeWhy);
         if (sub is null) return Decline(placeWhy);
         var (heap, subBuffer, offset) = sub.Value;
+
+        nint queue = _dsQueue;
+        if (transient && !EnsureTransientQueue(out string tWhy))
+        {
+            buf = null;
+            subBuffer.Dispose();
+            return Decline(tWhy);
+        }
+        if (transient) queue = _dsQueueT;
 
         // Pending requests are bounded by the queue capacity: drain before it fills.
         long remaining = bytes;
@@ -325,7 +491,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         long destCursor = offset;
         while (remaining > 0)
         {
-            if (_pendingRequests >= MaxPendingRequests) DrainQueue();
+            if (!transient && _pendingRequests >= MaxPendingRequests) DrainQueue();
             uint chunk = (uint)Math.Min(remaining, RequestBytes);
             var req = new DStorageNative.Request
             {
@@ -339,22 +505,76 @@ internal sealed unsafe class DirectWeightStore : IDisposable
                 DestSize = chunk,
                 UncompressedSize = chunk,
             };
-            DStorageNative.EnqueueRequest(_dsQueue, req);
-            _pendingRequests++;
-            _inflightBytes += chunk;
+            DStorageNative.EnqueueRequest(queue, req);
+            if (!transient)
+            {
+                _pendingRequests++;
+                _inflightBytes += chunk;
+            }
             remaining -= chunk;
             fileCursor += chunk;
             destCursor += chunk;
         }
-        DStorageNative.Submit(_dsQueue);
+        DStorageNative.Submit(queue);
         if (s_trace && D3dNative.GetDeviceRemovedReason(_d3dDevice) != 0)
             Console.Error.WriteLine($"[ds-mem] DEVICE REMOVED right after enqueue of {bytes >> 20} MiB: {Diagnose()}");
+
+        if (transient)
+        {
+            try { WaitTransient(); }         // the caller reads it on the device right away; waits on the transient queue only
+            catch
+            {
+                ReleaseTransient(subBuffer); // a failed read must not leak the sub-buffer or its heap
+                throw;
+            }
+            LastFallbackReason = string.Empty;
+            buf = subBuffer;
+            return true;
+        }
 
         LoadedTensorCount++;
         LoadedBytes += bytes;
         LastFallbackReason = string.Empty;
         buf = subBuffer;
         return true;
+    }
+
+    private bool EnsureTransientQueue(out string why)
+    {
+        why = string.Empty;
+        if (_dsQueueT != 0) return true;
+        if (!EnsureSession(out why)) return false;     // the factory
+        int hr = D3dNative.CreateFence(_d3dDevice, out _fenceT);
+        if (hr < 0) { why = $"CreateFence(T)(0x{hr:X8})"; return false; }
+        _eventT = D3dNative.CreateEvent(0, 0, 0, 0);
+        if (_eventT == 0) { why = "CreateEvent(T)"; return false; }
+        var qd = new DStorageNative.QueueDesc { SourceType = 0, Capacity = DStorageNative.MaxQueueCapacity, Priority = 0, Device = _d3dDevice };
+        int qr = DStorageNative.CreateQueue(_dsFactory, qd, out _dsQueueT);
+        if (qr < 0) { why = $"CreateQueue(T)(0x{qr:X8})"; _dsQueueT = 0; return false; }
+        return true;
+    }
+
+    /// <summary>Waits for the reads enqueued on the transient queue only; throws on a failed request like <see cref="WaitAll"/>.</summary>
+    private void WaitTransient()
+    {
+        ulong value = ++_fenceValueT;
+        DStorageNative.EnqueueSignal(_dsQueueT, _fenceT, value);
+        DStorageNative.Submit(_dsQueueT);
+        if (D3dNative.FenceGetCompletedValue(_fenceT) < value)
+        {
+            int hr = D3dNative.FenceSetEventOnCompletion(_fenceT, value, _eventT);
+            if (hr < 0) throw new InvalidOperationException($"DirectStorage transient fence wait failed (0x{hr:X8}).");
+            D3dNative.WaitForSingleObject(_eventT, 0xFFFFFFFF);
+        }
+        byte* record = stackalloc byte[DStorageNative.ErrorRecordSize];
+        new Span<byte>(record, DStorageNative.ErrorRecordSize).Clear();
+        DStorageNative.RetrieveErrorRecord(_dsQueueT, record);
+        uint failures = *(uint*)(record + DStorageNative.ErrorRecordFailureCountOffset);
+        if (failures != 0)
+        {
+            int hr = *(int*)(record + DStorageNative.ErrorRecordHResultOffset);
+            throw new IOException($"DirectStorage failed {failures} transient read request(s); first failure 0x{hr:X8}.");
+        }
     }
 
     private bool Decline(string reason)
@@ -390,6 +610,35 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// ONE reusable scratch heap serves every transient load (one heap creation per load instead of one per tensor: 96 GDN gates of Bonsai 2.5 would
+    /// otherwise each create, import and free a D3D12 heap). Grown (replaced) when a larger tensor arrives; freed at <see cref="Seal"/>. Each load carves a
+    /// fresh sub-buffer at offset 0, so the previous one must have been released (callers load, narrow and release one at a time).
+    /// </summary>
+    private Heap? _scratch;
+
+    private (Heap Heap, VulkanDevice.Buffer Buffer, long Offset)? PlaceTransient(long padded, out string why)
+    {
+        why = string.Empty;
+        if (_scratch is not null && _scratch.Slab.Size < padded)
+        {
+            var old = _scratch;
+            _scratch = null;
+            _heaps.Remove(old);
+            old.ReleaseD3d();
+            old.Slab.ReleaseSlabRef();
+        }
+        if (_scratch is null)
+        {
+            var heap = OpenHeap(AlignUp(padded, HeapAlignment), dedicated: false, out why);
+            if (heap is null) return null;
+            heap.Scratch = true;
+            _scratch = heap;
+        }
+        _scratch.Used = 0;
+        return CarveSubBuffer(_scratch, padded, out why);
+    }
+
     private (Heap Heap, VulkanDevice.Buffer Buffer, long Offset)? Place(long padded, out string why)
     {
         why = string.Empty;
@@ -404,7 +653,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         // keeps the unused bytes - allocated device memory - to a fraction of one slab), then a fresh slab.
         foreach (var open in _heaps)
         {
-            if (open.Dedicated) continue;
+            if (open.Dedicated || open.Scratch) continue;
             var carved = CarveSubBuffer(open, padded, out why);
             if (carved is not null) return carved;
             if (why != "slab_full") return null;
@@ -547,7 +796,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     {
         WaitAll();
         foreach (var h in _heaps)
-            if (h.Dedicated) h.ReleaseD3d();
+            if (h.Dedicated) h.ReleaseD3d();   // the transient scratch heap is deliberately kept: it is reused until Seal
     }
 
     private void DrainQueue()
@@ -612,11 +861,15 @@ internal sealed unsafe class DirectWeightStore : IDisposable
             _files.Clear();
             DStorageNative.CloseQueue(_dsQueue);
             _dsQueue = 0;
+            if (_dsQueueT != 0) { DStorageNative.CloseQueue(_dsQueueT); _dsQueueT = 0; }
+            if (_eventT != 0) { D3dNative.CloseHandle(_eventT); _eventT = 0; }
+            ComVtbl.Release(_fenceT); _fenceT = 0;
             ComVtbl.Release(_dsFactory);
             _dsFactory = 0;
             _pendingRequests = 0;
             foreach (var h in _heaps) h.Slab.ReleaseSlabRef();
             _heaps.Clear();
+            _scratch = null;
         }
     }
 
