@@ -132,12 +132,25 @@ public sealed class RoPERotation
     public void ApplyMrope(Span<float> q, Span<float> k, ReadOnlySpan<int> posT, ReadOnlySpan<int> posY, ReadOnlySpan<int> posX,
         ReadOnlySpan<byte> axisPerPair, int numHeads, int numKvHeads, int headDim)
     {
+        int n = posT.Length;
+        var cos = new float[n * _invFreq.Length];
+        var sin = new float[n * _invFreq.Length];
+        var rowIndex = new int[n];
+        for (int i = 0; i < n; i++) rowIndex[i] = i;
+        FillMropeRows(posT, posY, posX, axisPerPair, cos, sin);
+        RoPE.Execute(q, k, rowIndex, numHeads, numKvHeads, headDim, RopeDim, cos, sin, RoPEType.NeoX);
+    }
+
+    /// <summary>
+    /// Writes the M-RoPE cos/sin rows (<c>n * ropeDim / 2</c> each) for the three position axes, so a forward builds them once and every full-attention layer reuses them
+    /// through <see cref="ApplyRows"/> (they depend on the positions only).
+    /// </summary>
+    public void FillMropeRows(ReadOnlySpan<int> posT, ReadOnlySpan<int> posY, ReadOnlySpan<int> posX, ReadOnlySpan<byte> axisPerPair, Span<float> cos, Span<float> sin)
+    {
         int half = _invFreq.Length;
         if (axisPerPair.Length != half) throw new ArgumentException($"axisPerPair must have {half} entries.", nameof(axisPerPair));
         int n = posT.Length;
         if (posY.Length != n || posX.Length != n) throw new ArgumentException("the three position axes must have the same length.");
-        var cos = new float[n * half];
-        var sin = new float[n * half];
         for (int t = 0; t < n; t++)
         {
             int row = t * half;
@@ -149,10 +162,11 @@ public sealed class RoPERotation
                 sin[row + i] = _scaled ? PortableMath.Sin(angle) * Mscale : PortableMath.Sin(angle);
             }
         }
-        var rowIndex = new int[n];
-        for (int i = 0; i < n; i++) rowIndex[i] = i;
-        RoPE.Execute(q, k, rowIndex, numHeads, numKvHeads, headDim, RopeDim, cos, sin, RoPEType.NeoX);
     }
+
+    /// <summary>Rotates Q and K in place with cos/sin rows built by <see cref="FillMropeRows"/> (row <c>t</c> belongs to token <c>t</c>); allocation-free.</summary>
+    public void ApplyRows(Span<float> q, Span<float> k, ReadOnlySpan<int> identityRowIndex, ReadOnlySpan<float> cos, ReadOnlySpan<float> sin, int numHeads, int numKvHeads, int headDim)
+        => RoPE.Execute(q, k, identityRowIndex, numHeads, numKvHeads, headDim, RopeDim, cos, sin, RoPEType.NeoX);
 
     private void EnsureRows(ReadOnlySpan<int> positions)
     {

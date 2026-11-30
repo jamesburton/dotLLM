@@ -22,6 +22,8 @@ public sealed class BonsaiVisionEncoderTests
     [InlineData("rainbow80", 9)]
     [InlineData("news224x168", 35)]
     [InlineData("news640x488", 300)]
+    [InlineData("news488x640", 300)]    // portrait: a tall 15x20 grid (gw < gh)
+    [InlineData("news1280x960", 1200)]  // large: 4800 patches, over 2048
     public void Embeddings_MatchLlamaCpp(string name, int tokens)
     {
         var o = BonsaiVisionFixtures.LoadOracle(name);
@@ -31,6 +33,7 @@ public sealed class BonsaiVisionEncoderTests
         using var e = enc.Encode(o.Image);
         Assert.Equal(tokens, e.Tokens);
         Assert.Equal(5120, e.Dimension);
+        foreach (var h in e.Rows) if (!Half.IsFinite(h)) Assert.Fail("the encoder produced a non-finite embedding");
         var (rel, cos) = BonsaiVisionFixtures.Compare(e, o.Embd);
         _out.WriteLine($"{name}: tokens {e.Tokens} grid {e.GridWidth}x{e.GridHeight} relRMS {rel:E3} minRowCos {cos:F5}");
         // Gross-error gates at the noise floor of the shipped Q8_0 mmproj (measured on the default BF16 arm: 1.8e-2 / 2.5e-1 / 8.1e-2): llama.cpp itself moves 11% on

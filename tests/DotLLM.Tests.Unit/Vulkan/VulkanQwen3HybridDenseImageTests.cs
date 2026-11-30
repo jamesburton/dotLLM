@@ -245,8 +245,10 @@ public sealed class VulkanQwen3HybridDenseImageTests : IClassFixture<VulkanQwen3
         RunVkOn(vk, kvB);                                  // image prompt + decode on kvB: its rope delta is non-zero now
         Assert.NotEqual(0, vk.RopeDeltaFor(kvB));
         var after = Text(kvB);                             // text-only at position 0 on the SAME cache object
-        Assert.Equal(0, vk.RopeDeltaFor(kvB));
+        Assert.Equal(0, vk.RopeDeltaFor(kvB));             // THE assertion that kills "delta not cleared at slot 0"
         double kl = Kl(reference, after);
+        // The KL check below cannot fail for that mutant: a uniform position shift of every token preserves RoPE scores (relative positions are unchanged), so a stale delta
+        // applied to a text-only prompt gives the same logits up to rounding. It only guards the rest of the forward; do not read it as evidence for the delta clearing.
         _out.WriteLine($"text-only decode logits after image run vs fresh: KL={kl:E2}");
         Assert.True(kl < 1e-6, $"KL={kl}");
     }

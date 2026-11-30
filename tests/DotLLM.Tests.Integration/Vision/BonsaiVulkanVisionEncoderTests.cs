@@ -235,6 +235,8 @@ public sealed class BonsaiVulkanVisionEncoderTests : IDisposable
     [InlineData("rainbow80")]
     [InlineData("news224x168")]
     [InlineData("news640x488")]
+    [InlineData("news488x640")]     // portrait
+    [InlineData("news1280x960")]    // 1200 tokens / 4800 patches: the large-image path (over 2048 patches)
     public void Parity_VsCpu(string name)
     {
         var o = BonsaiVisionFixtures.LoadOracle(name);

@@ -2505,8 +2505,9 @@ public sealed partial class TextGenerator
         // IImageInputModel.ForwardWithImages takes no adapter, so the image prefill would silently run the BASE model (user review of #2037).
         if (adapter is not null)
             throw new NotSupportedException("Image input cannot be combined with a LoRA adapter: the image prefill would not apply it.");
-        if (_model is not DotLLM.Core.Vision.IImageInputModel)
+        if (_model is not DotLLM.Core.Vision.IImageInputModel imageInputModel)
             throw new NotSupportedException($"The loaded model ({_model.Config.Architecture}) does not accept image input.");
+        imageInputModel.EnsureImagesSupported();
         if (options.ImagePlaceholderTokenId is not { } placeholder)
             throw new ArgumentException("InferenceOptions.Images requires ImagePlaceholderTokenId.", nameof(options));
         var (expanded, starts) = DotLLM.Core.Vision.ImagePlaceholders.Expand(promptIds, placeholder, images.Select(i => i.Tokens).ToArray());

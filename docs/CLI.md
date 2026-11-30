@@ -1158,7 +1158,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 
 | Variable | What the source says | Defined in |
 |---|---|---|
-| `DOTLLM_MMPROJ` | DOTLLM_MMPROJ: path of the vision projector GGUF for image input (default: the mmproj*.gguf next to the model file). | `ImageInput.cs` |
+| `DOTLLM_MMPROJ` | DOTLLM_MMPROJ: path of the vision projector GGUF for image input (default: the *mmproj*.gguf next to the model file). | `ImageInput.cs` |
 | `DOTLLM_VK_QWEN4EXP_QSA` | Issue #1324: qwen4exp on Vulkan sizes its K/V + indexer caches at load, so the serve options that decide the window are handed to it first: --ctx-size becomes the requested capacity (reduced to what fits the device) and the K/V... | `ServerStartup.cs` |
 
 #### Tray.Core

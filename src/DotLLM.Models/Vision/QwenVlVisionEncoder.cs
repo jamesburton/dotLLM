@@ -111,7 +111,11 @@ public sealed unsafe class QwenVlVisionEncoder : IImageEncoder
     /// <summary>Opens <paramref name="mmprojPath"/> and loads the encoder.</summary>
     public static QwenVlVisionEncoder Load(string mmprojPath, ThreadingConfig threading,
         ImageOverLimit overLimit = ImageOverLimit.Refuse, VisionEmbedPrecision? embedPrecision = null)
-        => Load(GgufFile.Open(mmprojPath), threading, ownsGguf: true, overLimit, embedPrecision);
+    {
+        var gguf = GgufFile.Open(mmprojPath);
+        try { return Load(gguf, threading, ownsGguf: true, overLimit, embedPrecision); }
+        catch { gguf.Dispose(); throw; }   // a refused projector must not keep the mapping open
+    }
 
     /// <summary>Loads from an opened mmproj GGUF.</summary>
     public static QwenVlVisionEncoder Load(GgufFile gguf, ThreadingConfig threading, bool ownsGguf = false,
@@ -172,18 +176,19 @@ public sealed unsafe class QwenVlVisionEncoder : IImageEncoder
             };
         }
         _mm0 = M("mm.0.weight"); _mm1 = M("mm.2.weight"); _mm0B = F32("mm.0.bias"); _mm1B = F32("mm.2.bias");
-        _pool = threading.IsParallel ? new ComputeThreadPool(threading.EffectiveThreadCount) : null;
 
-        // Fold the two temporal kernels (a still image feeds the same frame to both): W = W0 + W1, one pass, then store per the embed precision.
+        // Every lookup that can throw comes first; only then do the native allocations and the thread pool (created last), so a refused mmproj leaks nothing.
         long kCount = (long)_hidden * 3 * P * P;
         nint w0 = F32("v.patch_embd.weight"), w1 = F32("v.patch_embd.weight.1");
+        nint pos = F32("v.position_embd.weight");
+        _firstKernel = w0;
+        // Fold the two temporal kernels (a still image feeds the same frame to both): W = W0 + W1, one pass, then store per the embed precision.
         var fold = (float*)NativeMemory.AlignedAlloc((nuint)(kCount * 4), 64);
         for (long i = 0; i < kCount; i++) fold[i] = ((float*)w0)[i] + ((float*)w1)[i];
-        _firstKernel = w0;
         if (embedPrecision == VisionEmbedPrecision.F32) { _patchFold = (nint)fold; }
         else { _patchFold = ConvertTo((nint)fold, kCount, embedPrecision); NativeMemory.AlignedFree(fold); }
-        nint pos = F32("v.position_embd.weight");
         _posConv = embedPrecision == VisionEmbedPrecision.F32 ? pos : ConvertTo(pos, (long)GridPos * GridPos * _hidden, embedPrecision);
+        _pool = threading.IsParallel ? new ComputeThreadPool(threading.EffectiveThreadCount) : null;
     }
 
     private readonly nint _firstKernel;

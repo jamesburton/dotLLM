@@ -125,6 +125,12 @@ public sealed class BonsaiVisionEndToEndTests : IClassFixture<BonsaiTextFixture>
 
     private Qwen3HybridDenseTransformerModel Model() => _fx.Model(BonsaiVisionFixtures.ResolveTextQ2_0());
 
+    /// <summary>
+    /// Mean-KL bound of the text side on llama.cpp's own embeddings, per image: about 5x each image's measured floor (1.3e-4 / 7.2e-5 / 1.9e-5). One bound for the shipping
+    /// gate AND the mutant test, so a mutant that passes the mutant test's bound passes the shipping gate too and vice versa.
+    /// </summary>
+    internal static double TextSideBound(string name) => name switch { "news640x488" => 1e-4, "news224x168" => 4e-4, _ => 6e-4 };
+
     private static ImageEmbeddings OracleEmbeddings(BonsaiVisionFixtures.Oracle o)
     {
         var (w, h) = QwenVlImagePreprocessor.PlanSize(o.Image.Width, o.Image.Height);
@@ -142,6 +148,7 @@ public sealed class BonsaiVisionEndToEndTests : IClassFixture<BonsaiTextFixture>
     [InlineData("rainbow80")]
     [InlineData("news224x168")]
     [InlineData("news640x488")]
+    [InlineData("news488x640")]
     public void ImagePrompt_Logits_MatchLlamaCpp(string name)
     {
         var o = BonsaiVisionFixtures.LoadOracle(name);
@@ -166,6 +173,7 @@ public sealed class BonsaiVisionEndToEndTests : IClassFixture<BonsaiTextFixture>
     [InlineData("rainbow80")]
     [InlineData("news224x168")]
     [InlineData("news640x488")]
+    [InlineData("news488x640")]
     public void OracleEmbeddings_TextSide_IsAtTheFloor(string name)
     {
         var o = BonsaiVisionFixtures.LoadOracle(name);
@@ -173,7 +181,7 @@ public sealed class BonsaiVisionEndToEndTests : IClassFixture<BonsaiTextFixture>
         var (rows, mism) = RunRows(o, Model(), emb);
         var s = ScoreRows(o, rows, mism);
         _out.WriteLine($"{name} [oracle embeddings]: mean KL {s.MeanKl:E2} max {s.MaxKl:E2} top1 {s.Top1}/{s.Rows} greedy mismatches {s.GreedyMismatch}/{o.Gen.Length}");
-        Assert.True(s.MeanKl < 5e-4, $"mean KL {s.MeanKl:E2}");
+        Assert.True(s.MeanKl < TextSideBound(name), $"mean KL {s.MeanKl:E2} (bound {TextSideBound(name):E1})");
         Assert.True(s.Top1 >= s.Rows - 1, $"top-1 {s.Top1}/{s.Rows}");
     }
 
@@ -219,10 +227,37 @@ public sealed class BonsaiVisionEndToEndTests : IClassFixture<BonsaiTextFixture>
         Assert.Equal(28, model.RopeDeltaFor(reused));   // 35 tokens on a 7x5 grid: 35 - 7
         reused.Rollback(0);
         var got = Run(reused);
-        Assert.Equal(0, model.RopeDeltaFor(reused));
+        Assert.Equal(0, model.RopeDeltaFor(reused));   // THE assertion that kills "delta not cleared at slot 0"
         var (kl, same) = FullKl(expected, got);
         Assert.True(same);
+        // This KL check cannot fail for that mutant: a uniform shift of every position preserves RoPE scores, so a stale delta on a text-only prompt gives the same logits.
         Assert.True(kl < 1e-6, $"KL {kl:E2}");
+    }
+
+    /// <summary>
+    /// Slot-scoped delta: after the cache is rolled back below the image, text fed at the slot where the image used to start must rotate at its slot (no delta), and a slot
+    /// after the image end still gets the image's delta. A sequence-wide delta (the first implementation) applies 28 to the rolled-back slot. Kills: a delta that is not
+    /// scoped to the slots after the image.
+    /// </summary>
+    [SkippableFact]
+    public void Rollback_BelowTheImage_DropsItsDelta_AndSlotsAfterItKeepIt()
+    {
+        var o = BonsaiVisionFixtures.LoadOracle("news224x168");
+        using var emb = OracleEmbeddings(o);
+        var model = Model();
+        var cfg = model.Config;
+        using var kv = new SimpleKvCache(model.AttentionLayerCount, cfg.NumKvHeads, cfg.HeadDim, 256);
+        RunImageOn(o, model, emb, kv);
+        int start = o.Before.Length, end = start + emb.Tokens;     // image slots [4, 39), delta 35 - 7 = 28
+        Assert.Equal(28, model.RopeDeltaFor(kv));
+        Assert.Equal(end + 3 - 28, model.LogicalPositionFor(kv, end + 3));   // after the image: shifted back
+        Assert.Equal(start - 1, model.LogicalPositionFor(kv, start - 1));    // before it: its own slot
+        kv.Rollback(start - 1);
+        // a forward at the rolled-back slot drops the image: nothing shifts that slot, and the delta is gone
+        using (model.Forward([o.Before[^1]], [start - 1], -1, kv, lastTokenLogitsOnly: true)) { }
+        Assert.Equal(start - 1, model.LogicalPositionFor(kv, start - 1));
+        Assert.Equal(0, model.RopeDeltaFor(kv));
+        Assert.Equal(end + 3, model.LogicalPositionFor(kv, end + 3));
     }
 
     private static void RunImageOn(BonsaiVisionFixtures.Oracle o, Qwen3HybridDenseTransformerModel model, ImageEmbeddings emb, SimpleKvCache kv)
@@ -253,8 +288,9 @@ public sealed class BonsaiVisionEndToEndTests : IClassFixture<BonsaiTextFixture>
             var (rows, mism) = RunRows(o, model, emb);
             var s = ScoreRows(o, rows, mism);
             _out.WriteLine($"{mutantName}: mean KL {s.MeanKl:E2} max {s.MaxKl:E2} top1 {s.Top1}/{s.Rows} greedy mismatches {s.GreedyMismatch}/{o.Gen.Length}");
-            // measured: NoInject 1.1, SectionedRope 3.3e-3, SwapYx 2.3e-3, PlainRope 1.9e-3, NoDelta 2.3e-4 (12x the 1.9e-5 floor; a relative-position shift of the text only moves it slightly)
-            Assert.True(s.MeanKl > 1e-4, $"mutant {mutantName} stayed at mean KL {s.MeanKl:E2}");
+            // Measured: NoInject 1.1 (13 greedy mismatches), SectionedRope 3.3e-3, SwapYx 2.3e-3, PlainRope 1.9e-3, NoDelta 2.3e-4 (all four with 0 greedy mismatches of 24: only the
+            // missing injection trips the zero-mismatch check; the other four are visible in KL alone). The same bound as the shipping text-side gate.
+            Assert.True(s.MeanKl > TextSideBound("news640x488"), $"mutant {mutantName} stayed at mean KL {s.MeanKl:E2}");
         }
         finally { model.Mutant = Qwen3HybridDenseTransformerModel.VisionMutant.None; }
     }

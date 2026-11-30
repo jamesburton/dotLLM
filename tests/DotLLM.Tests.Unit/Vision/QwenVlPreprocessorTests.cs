@@ -79,7 +79,7 @@ public sealed class QwenVlPreprocessorTests
     }
 
     [Fact]
-    public void FindMmproj_AcceptsTheBonsaiNaming_AndPrefersTheLlamaCppPrefix()
+    public void FindMmproj_AcceptsTheBonsaiNaming_AndPrefersTheModelsOwnProjector()
     {
         string dir = Path.Combine(Path.GetTempPath(), "dotllm-mmproj-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -93,7 +93,30 @@ public sealed class QwenVlPreprocessorTests
             Assert.Equal(bonsai, VisionSupport.FindMmproj(model));
             string plain = Path.Combine(dir, "mmproj-other.gguf");
             File.WriteAllBytes(plain, []);
-            Assert.Equal(plain, VisionSupport.FindMmproj(model));
+            Assert.Equal(bonsai, VisionSupport.FindMmproj(model));   // the model's own projector beats the generic llama.cpp name
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public void FindMmproj_InAFlatFolder_PrefersTheProjectorOfThisModel()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "dotllm-mmproj-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string bonsai = Path.Combine(dir, "Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf");
+            string other = Path.Combine(dir, "Some-Other-Model-9B-Q4_K_M.gguf");
+            foreach (var f in new[] { bonsai, other }) File.WriteAllBytes(f, []);
+            // sorted order would hand "Another..." / "mmproj-..." first: the model's own projector must win over both
+            string otherProj = Path.Combine(dir, "Another-Model-mmproj-F16.gguf");
+            string generic = Path.Combine(dir, "mmproj-generic.gguf");
+            string own = Path.Combine(dir, "Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf");
+            foreach (var f in new[] { otherProj, generic, own }) File.WriteAllBytes(f, []);
+            Assert.Equal(own, VisionSupport.FindMmproj(bonsai));
+            File.Delete(own);
+            Assert.Equal(generic, VisionSupport.FindMmproj(bonsai));   // no projector of its own: the llama.cpp-convention file, not another model's name
+            Assert.Equal(generic, VisionSupport.FindMmproj(other));
         }
         finally { Directory.Delete(dir, recursive: true); }
     }

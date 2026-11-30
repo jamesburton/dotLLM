@@ -45,6 +45,8 @@ def rainbow(w, h):
 
 ppm(src, "news640x488")                                     # non-square, 640x480 after smart_resize: 20x15 merged = 300 tokens
 ppm(src.resize((224, 168), Image.BICUBIC), "news224x168")   # non-square and needs a 168 -> 160 resize: 7x5 merged = 35 tokens
+ppm(src.rotate(90, expand=True), "news488x640")             # portrait (taller than wide), 488x640 -> 480x640, 15x20 merged = 300 tokens: a tall grid (gw < gh)
+ppm(src.resize((1280, 960), Image.BICUBIC), "news1280x960")  # large: 40x30 merged = 1200 tokens (4800 patches, over 2048): the large-image paths
 ppm(rainbow(80, 80), "rainbow80")                           # square and below min_pixels: upscaled to 96x96, 3x3 merged = 9 tokens
 
 t = _compile_jinja_template(open(tpl, encoding="utf-8", newline="").read())

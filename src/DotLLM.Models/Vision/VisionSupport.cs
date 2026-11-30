@@ -26,8 +26,22 @@ public static class VisionSupport
         string? dir = Path.GetDirectoryName(Path.GetFullPath(modelPath));
         if (dir is null || !Directory.Exists(dir)) return null;
         return Directory.EnumerateFiles(dir, "*mmproj*.gguf")
-            .OrderBy(p => Path.GetFileName(p).StartsWith("mmproj", StringComparison.OrdinalIgnoreCase) ? 0 : 1)   // the llama.cpp convention first; Bonsai 2.5 ships <model>-mmproj-Q8_0.gguf
+            .OrderBy(p => MmprojRank(p, modelPath))
             .ThenBy(p => p, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
+    }
+
+    /// <summary>
+    /// Preference among the <c>*mmproj*.gguf</c> files of one directory (lower is better): a file that shares a long name prefix with the model (at least 12 characters:
+    /// Bonsai 2.5 ships <c>Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf</c> beside <c>Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf</c>) first, longest prefix first, so a flat folder
+    /// holding several models cannot hand one model another's projector; then the llama.cpp convention <c>mmproj*.gguf</c>; then the rest.
+    /// </summary>
+    private static int MmprojRank(string candidate, string modelPath)
+    {
+        string c = Path.GetFileName(candidate), m = Path.GetFileName(modelPath);
+        int common = 0;
+        while (common < c.Length && common < m.Length && char.ToLowerInvariant(c[common]) == char.ToLowerInvariant(m[common])) common++;
+        if (common >= 12) return -common;
+        return c.StartsWith("mmproj", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
     }
 
     /// <summary>Environment variable that forces the CPU vision encoder even when the model can build a device encoder (<c>cpu</c>).</summary>

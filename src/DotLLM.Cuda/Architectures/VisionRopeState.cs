@@ -22,7 +22,7 @@ internal enum VisionRopeMode
 /// </summary>
 internal sealed class VisionRopeState
 {
-    private readonly ConditionalWeakTable<object, StrongBox<int>> _deltas = new();
+    private readonly ImageRopeRegistry _registry = new();
     private int[] _axes = [];
 
     /// <summary>Rope mode of the last <see cref="Prepare"/>.</summary>
@@ -47,7 +47,7 @@ internal sealed class VisionRopeState
     public ReadOnlySpan<int> Axes => _axes.AsSpan(0, Mode == VisionRopeMode.Mrope ? 3 * Rows : Mode == VisionRopeMode.Shifted ? Rows : 0);
 
     /// <summary>The delta recorded for <paramref name="key"/> (0 when none).</summary>
-    public int DeltaFor(object key) => _deltas.TryGetValue(key, out var b) ? b.Value : 0;
+    public int DeltaFor(object key) => _registry.DeltaFor(key);
 
     /// <summary>Back to <see cref="VisionRopeMode.Plain"/> without touching the recorded deltas (paths that never carry images).</summary>
     public void SetPlain() { Mode = VisionRopeMode.Plain; Shift = 0; Rows = 0; }
@@ -62,9 +62,8 @@ internal sealed class VisionRopeState
         Rows = n;
         if (images is { Count: > 0 })
         {
-            int delta = MropePositions.TotalDelta(images);
-            _deltas.AddOrUpdate(key, new StrongBox<int>(delta));
-            LastDelta = delta;
+            _registry.Register(key, images);
+            LastDelta = _registry.DeltaFor(key);
             if (_axes.Length < 3 * n) _axes = new int[3 * n];
             MropePositions.Fill(slots, images, _axes.AsSpan(0, n), _axes.AsSpan(n, n), _axes.AsSpan(2 * n, n));
             Mode = VisionRopeMode.Mrope;
@@ -72,13 +71,11 @@ internal sealed class VisionRopeState
             return;
         }
 
-        int d = 0;
-        if (n > 0 && slots[0] == 0) { _deltas.Remove(key); LastDelta = 0; }
-        else { d = DeltaFor(key); LastDelta = d; }
-        if (d == 0) { Mode = VisionRopeMode.Plain; Shift = 0; return; }
-        Mode = VisionRopeMode.Shifted;
-        Shift = d;
+        // Slot-scoped (ImageRopeRegistry): a restart at / a rollback below an image drops it; text after a recorded image rotates at its logical position.
         if (_axes.Length < n) _axes = new int[n];
-        for (int i = 0; i < n; i++) _axes[i] = slots[i] - d;
+        if (!_registry.TryLogicalPositions(key, slots, _axes.AsSpan(0, n))) { LastDelta = 0; Mode = VisionRopeMode.Plain; Shift = 0; return; }
+        LastDelta = _registry.DeltaFor(key);
+        Mode = VisionRopeMode.Shifted;
+        Shift = LastDelta;
     }
 }

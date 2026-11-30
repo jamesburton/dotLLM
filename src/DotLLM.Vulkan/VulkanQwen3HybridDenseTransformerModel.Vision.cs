@@ -45,7 +45,8 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IImageInput
 
     private IReadOnlyList<ImageSpan>? _pendingImages;
     private bool _lastRowOnly;
-    private readonly ConditionalWeakTable<object, StrongBox<int>> _ropeDeltas = new();
+    private readonly ImageRopeRegistry _imageRope = new();
+    private int[] _batchHostTokens = [], _batchHostPositions = [], _batchHostRope = [];
     private MropeF32Kernel? _mropeKernel;
     private EmbedInjectF16Kernel? _injectKernel;
     private VulkanDevice.Buffer? _mropePos, _mropeAxisBuf, _injRows, _injSel;
@@ -56,8 +57,22 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IImageInput
     private uint[] _injSelHost = [];
     private byte[]? _mropeAxisCache;
 
+    /// <inheritdoc/>
+    public void EnsureImagesSupported()
+    {
+        if (_kernels.YarnRope is not null)
+            throw new NotSupportedException("Vulkan Qwen3.5 hybrid: image input (M-RoPE) is not implemented together with YaRN rope scaling; run without --rope-scaling yarn.");
+    }
+
     /// <summary>Rope delta currently recorded for <paramref name="kvCache"/> (test seam).</summary>
-    internal int RopeDeltaFor(IKvCache? kvCache) => _ropeDeltas.TryGetValue((object?)kvCache ?? this, out var b) ? b.Value : 0;
+    internal int RopeDeltaFor(IKvCache? kvCache) => _imageRope.DeltaFor((object?)kvCache ?? this);
+
+    /// <summary>Logical (rope) position of a text slot of the sequence of <paramref name="kvCache"/> (test seam).</summary>
+    internal int LogicalPositionFor(IKvCache? kvCache, int slot)
+    {
+        Span<int> l = stackalloc int[1];
+        return _imageRope.TryLogicalPositions((object?)kvCache ?? this, [slot], l) ? l[0] : slot;
+    }
 
     /// <summary>
     /// Forward with image embeddings: the F16 rows of every <see cref="ImageSpan"/> replace the token embeddings at the positions they cover (the token
@@ -99,8 +114,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IImageInput
         {
             if (mtpState is not null)
                 throw new NotSupportedException("Vulkan Qwen3.5 hybrid: MTP/DFlash cannot draft for a request with image input (the drafters rotate at slot positions, not M-RoPE positions).");
-            int delta = Mutant is VisionMutant.NoDelta or VisionMutant.PlainRope ? 0 : MropePositions.TotalDelta(images);
-            _ropeDeltas.AddOrUpdate(key, new StrongBox<int>(delta));
+            if (Mutant is VisionMutant.NoDelta or VisionMutant.PlainRope) _imageRope.Clear(key); else _imageRope.Register(key, images);
             if (Mutant != VisionMutant.NoInject) reallocated |= StageImageRows(images, positions);
             if (Mutant == VisionMutant.PlainRope) { UploadPositions(positions); }
             else
@@ -136,14 +150,11 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IImageInput
         }
 
         // No images in this call: a new sequence clears the delta; a continuation (decode, verify rows, a later prefill chunk) applies it.
-        int d = 0;
-        if (positions[0] == 0) _ropeDeltas.Remove(key);
-        else if (_ropeDeltas.TryGetValue(key, out var box)) d = box.Value;
-        if (d == 0) { UploadPositions(positions); return; }
-        if (mtpState is not null)
-            throw new NotSupportedException($"Vulkan Qwen3.5 hybrid: this sequence has an image rope delta ({d}); MTP/DFlash cannot draft for it (the drafters rotate at slot positions).");
+        // A restart at / a rollback below an image drops it; text after a recorded image rotates at its logical position (slot-scoped delta).
         if (_ropeScratch.Length < n) _ropeScratch = new int[n];
-        for (int i = 0; i < n; i++) _ropeScratch[i] = positions[i] - d;
+        if (!_imageRope.TryLogicalPositions(key, positions, _ropeScratch.AsSpan(0, n))) { UploadPositions(positions); return; }
+        if (mtpState is not null)
+            throw new NotSupportedException("Vulkan Qwen3.5 hybrid: this sequence holds an image (rope delta " + _imageRope.DeltaFor(key) + "); MTP/DFlash cannot draft for it (the drafters rotate at slot positions).");
         UploadPositions(_ropeScratch.AsSpan(0, n));
     }
 
@@ -151,10 +162,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IImageInput
     private void FillBatchRopePositions(ReadOnlySpan<int> positions, IKvCache? kvCache, Span<int> dst)
     {
         object key = (object?)kvCache ?? this;
-        int d = 0;
-        if (positions[0] == 0) _ropeDeltas.Remove(key);
-        else if (_ropeDeltas.TryGetValue(key, out var box)) d = box.Value;
-        for (int i = 0; i < positions.Length; i++) dst[i] = positions[i] - d;
+        if (!_imageRope.TryLogicalPositions(key, positions, dst)) positions.CopyTo(dst);
     }
 
     /// <summary>

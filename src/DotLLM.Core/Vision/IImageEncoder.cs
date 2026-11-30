@@ -38,6 +38,13 @@ public readonly record struct ImageSpan(int Start, ImageEmbeddings Embeddings)
 public interface IImageInputModel
 {
     /// <summary>
+    /// Admission check run BEFORE any image is decoded or encoded (server, CLI, engine): throws <see cref="NotSupportedException"/> when this model instance cannot run an
+    /// image prefill in its current configuration, so the refusal does not come mid-prefill after the encode (issue #2073: the Vulkan model refuses M-RoPE with YaRN).
+    /// The default accepts.
+    /// </summary>
+    void EnsureImagesSupported() { }
+
+    /// <summary>
     /// Forward over <paramref name="tokenIds"/> at <paramref name="positions"/>; for every position covered by an entry of
     /// <paramref name="images"/> the corresponding embedding row is used instead of the token embedding.
     /// </summary>

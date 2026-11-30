@@ -11,6 +11,9 @@ internal static class BonsaiVisionFixtures
     internal const string Org = "prism-ml", Repo = "Ternary-Bonsai-2.5-27B-GGUF";
     internal static readonly string[] Images = ["rainbow80", "news224x168", "news640x488"];
 
+    /// <summary>A portrait oracle (taller than wide, 15x20 merged grid) and a large one (1200 tokens, 4800 patches): extra shapes for the coverage tests, not part of <see cref="Images"/>.</summary>
+    internal const string PortraitImage = "news488x640", LargeImage = "news1280x960";
+
     /// <summary>The oracle cache (<c>tools/bonsai25-vision-oracle</c>): <c>DOTLLM_BONSAI25_VISION_ORACLE_DIR</c> or the default test cache.</summary>
     internal static string OracleDir => Environment.GetEnvironmentVariable("DOTLLM_BONSAI25_VISION_ORACLE_DIR") is { Length: > 0 } d
         ? d

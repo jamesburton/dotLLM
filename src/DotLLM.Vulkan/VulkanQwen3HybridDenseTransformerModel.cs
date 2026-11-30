@@ -1530,15 +1530,17 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         var batchNorm = _batchNorm!;
 
         // Stacked token ids and positions.
-        var tokens = new int[sumN];
-        var positionsAll = new int[sumN];
+        // Member arrays of exactly sumN ints (reallocated only when the stacked row count changes: a steady decode batch allocates nothing per step).
+        if (_batchHostTokens.Length != sumN) { _batchHostTokens = new int[sumN]; _batchHostPositions = new int[sumN]; _batchHostRope = new int[sumN]; }
+        var tokens = _batchHostTokens;
+        var positionsAll = _batchHostPositions;
         for (int i = 0; i < n; i++)
         {
             requests[i].TokenIds.Span.CopyTo(tokens.AsSpan(offsets[i]));
             requests[i].Positions.Span.CopyTo(positionsAll.AsSpan(offsets[i]));
         }
         // #2073: rope positions are slot - the sequence's image rope delta (KV placement and attention masks keep the slot positions).
-        var ropePositionsAll = new int[sumN];
+        var ropePositionsAll = _batchHostRope;
         for (int i = 0; i < n; i++)
             FillBatchRopePositions(requests[i].Positions.Span, requests[i].KvCache, ropePositionsAll.AsSpan(offsets[i], offsets[i + 1] - offsets[i]));
         _ropeMropeActive = false;

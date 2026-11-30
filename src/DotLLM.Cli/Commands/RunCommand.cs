@@ -796,6 +796,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         {
             try
             {
+                if (model is DotLLM.Core.Vision.IImageInputModel imageCapable) imageCapable.EnsureImagesSupported();   // before the encode
                 if (model is not DotLLM.Core.Vision.IImageInputModel)
                     throw new NotSupportedException($"--image: the {config.Architecture} model does not accept image input (supported: Inkling 2 and Bonsai 2.5 / Qwen3.5+ hybrid with a Qwen3-VL mmproj).");
                 if (gguf is null) throw new NotSupportedException("--image needs a GGUF model with an embedded chat template.");

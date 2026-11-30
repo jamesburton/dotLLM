@@ -209,10 +209,10 @@ public sealed unsafe class VulkanQwenVlVisionEncoder : IImageEncoder
                 {
                     if (inPlaceF32Ptr) return Own(Up(name, ptr, QuantizationType.F32, 1, checked((int)cnt)));
                     long up = cnt * 4;
-                    var b = device.AllocateDeviceLocal(up);
+                    var b = Own(device.AllocateDeviceLocal(up));   // registered before the upload: a failed upload must not leak it
                     fixed (float* s = src) staging.UploadBytes((nint)s, up, b);
                     WeightBytes += up; StagedBytes += up; _staged.Add((name, up, "folded on the host (W0 + W1): not the source bytes"));
-                    return Own(b);
+                    return b;
                 }
                 long nb = cnt * 2;
                 nint tmp = (nint)NativeMemory.AlignedAlloc((nuint)nb, 64);
@@ -221,10 +221,10 @@ public sealed unsafe class VulkanQwenVlVisionEncoder : IImageEncoder
                     var dst = new Span<ushort>((void*)tmp, checked((int)cnt));
                     if (embedPrecision == VisionEmbedPrecision.F16) for (int i = 0; i < dst.Length; i++) dst[i] = BitConverter.HalfToUInt16Bits((Half)src[i]);
                     else for (int i = 0; i < dst.Length; i++) dst[i] = Bf16(src[i]);
-                    var buf = device.AllocateDeviceLocal(nb);
+                    var buf = Own(device.AllocateDeviceLocal(nb));   // registered before the upload: a failed upload must not leak it
                     staging.UploadBytes(tmp, nb, buf);
                     WeightBytes += nb; StagedBytes += nb; _staged.Add((name, nb, $"converted F32 -> {embedPrecision}: not the source bytes"));
-                    return Own(buf);
+                    return buf;
                 }
                 finally { NativeMemory.AlignedFree((void*)tmp); }
             }
@@ -233,11 +233,15 @@ public sealed unsafe class VulkanQwenVlVisionEncoder : IImageEncoder
             long kCount = (long)E * 3 * P * P;
             var d0 = t["v.patch_embd.weight"]; var d1 = t["v.patch_embd.weight.1"];
             if (d0.QuantizationType != QuantizationType.F32 || d1.QuantizationType != QuantizationType.F32) throw new InvalidDataException("patch_embd kernels are expected F32");
-            var fold = new float[kCount];
-            var w0 = new ReadOnlySpan<float>((void*)gguf.TensorDataPointer(d0), (int)kCount);
-            var w1 = new ReadOnlySpan<float>((void*)gguf.TensorDataPointer(d1), (int)kCount);
-            for (long i = 0; i < kCount; i++) fold[i] = w0[(int)i] + w1[(int)i];
-            _patchW = Embed("v.patch_embd.weight+.1 (folded)", fold, false, 0);
+            var foldPtr = (float*)NativeMemory.AlignedAlloc((nuint)(kCount * sizeof(float)), 64);   // native, not a managed array (CLAUDE.md memory rules)
+            try
+            {
+                var w0 = new ReadOnlySpan<float>((void*)gguf.TensorDataPointer(d0), (int)kCount);
+                var w1 = new ReadOnlySpan<float>((void*)gguf.TensorDataPointer(d1), (int)kCount);
+                for (long i = 0; i < kCount; i++) foldPtr[i] = w0[(int)i] + w1[(int)i];
+                _patchW = Embed("v.patch_embd.weight+.1 (folded)", new ReadOnlySpan<float>(foldPtr, (int)kCount), false, 0);
+            }
+            finally { NativeMemory.AlignedFree(foldPtr); }
             var dp = t["v.position_embd.weight"];
             if (dp.QuantizationType != QuantizationType.F32) throw new InvalidDataException("position_embd is expected F32");
             int posCount = GridPos * GridPos * E;

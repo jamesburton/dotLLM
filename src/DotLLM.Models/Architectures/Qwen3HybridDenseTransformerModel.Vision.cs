@@ -18,10 +18,11 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IImageInpu
 
     private IReadOnlyList<ImageSpan>? _pendingImages;
     private RopeMode _ropeMode = RopeMode.Plain;
-    private int _ropeShift;
     private int[] _ropeT = [], _ropeY = [], _ropeX = [], _ropeScratch = [];
     private byte[]? _mropeAxis;
-    private readonly ConditionalWeakTable<object, StrongBox<int>> _ropeDeltas = new();
+    private readonly ImageRopeRegistry _imageRope = new();
+    private float[] _mCos = [], _mSin = [];
+    private int[] _rowIdentity = [];
 
     /// <summary>Test seam: deliberately wrong behaviour (CLAUDE.md "Prove the Test Can Fail").</summary>
     internal enum VisionMutant
@@ -43,7 +44,14 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IImageInpu
     internal VisionMutant Mutant { get; set; }
 
     /// <summary>Rope delta currently recorded for <paramref name="kvCache"/> (test seam).</summary>
-    internal int RopeDeltaFor(IKvCache? kvCache) => _ropeDeltas.TryGetValue((object?)kvCache ?? this, out var b) ? b.Value : 0;
+    internal int RopeDeltaFor(IKvCache? kvCache) => _imageRope.DeltaFor((object?)kvCache ?? this);
+
+    /// <summary>Logical (rope) position of a text slot of the sequence of <paramref name="kvCache"/> (test seam; the slot itself when no image precedes it).</summary>
+    internal int LogicalPositionFor(IKvCache? kvCache, int slot)
+    {
+        Span<int> l = stackalloc int[1];
+        return _imageRope.TryLogicalPositions((object?)kvCache ?? this, [slot], l) ? l[0] : slot;
+    }
 
     /// <inheritdoc/>
     public ITensor ForwardWithImages(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IReadOnlyList<ImageSpan> images,
@@ -76,8 +84,8 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IImageInpu
                         break;
                     }
                 }
-            int delta = Mutant == VisionMutant.NoDelta ? 0 : MropePositions.TotalDelta(images);
-            _ropeDeltas.AddOrUpdate(key, new StrongBox<int>(delta));
+            // PlainRope and NoDelta both leave the sequence without a recorded delta (decode rotates at the slot), as on the Vulkan and CUDA models.
+            if (Mutant is VisionMutant.NoDelta or VisionMutant.PlainRope) _imageRope.Clear(key); else _imageRope.Register(key, images);
             if (Mutant == VisionMutant.PlainRope) { _ropeMode = RopeMode.Plain; return; }
             EnsureRopeBuffers(seqLen);
             MropePositions.Fill(positions, images, _ropeT, _ropeY, _ropeX);
@@ -88,17 +96,24 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IImageInpu
             }
             if (Mutant == VisionMutant.SwapYx) for (int r = 0; r < seqLen; r++) (_ropeY[r], _ropeX[r]) = (_ropeX[r], _ropeY[r]);
             _ropeMode = RopeMode.Mrope;
+            BuildMropeRows(seqLen);
             ThrowIfMtp(hasMtpState);
             return;
         }
-        // No images in this call: a new sequence clears the delta; a continuation (decode, a later prefill chunk) applies it.
-        int d = 0;
-        if (positions[0] == 0) _ropeDeltas.Remove(key);
-        else if (_ropeDeltas.TryGetValue(key, out var box)) d = box.Value;
-        if (d == 0) { _ropeMode = RopeMode.Plain; return; }
+        // No images in this call: a restart at / a rollback below an image drops it; text after a recorded image rotates at its logical position (slot-scoped delta).
+        if (_ropeScratch.Length < seqLen) _ropeScratch = new int[seqLen];
+        if (!_imageRope.TryLogicalPositions(key, positions, _ropeScratch.AsSpan(0, seqLen))) { _ropeMode = RopeMode.Plain; return; }
         _ropeMode = RopeMode.Shifted;
-        _ropeShift = d;
         ThrowIfMtp(hasMtpState);
+    }
+
+    /// <summary>Builds the M-RoPE cos/sin rows once per forward; every full-attention layer reuses them.</summary>
+    private void BuildMropeRows(int seqLen)
+    {
+        int half = _ropeDim / 2;
+        if (_mCos.Length < seqLen * half) { _mCos = new float[seqLen * half]; _mSin = new float[seqLen * half]; }
+        if (_rowIdentity.Length < seqLen) { _rowIdentity = new int[seqLen]; for (int i = 0; i < seqLen; i++) _rowIdentity[i] = i; }
+        _rope.FillMropeRows(_ropeT.AsSpan(0, seqLen), _ropeY.AsSpan(0, seqLen), _ropeX.AsSpan(0, seqLen), MropeAxis(), _mCos.AsSpan(0, seqLen * half), _mSin.AsSpan(0, seqLen * half));
     }
 
     /// <summary>The MTP head / absorb path rotates at the slot position and knows no image grid or rope delta: refuse rather than draft from a wrongly rotated head.</summary>
@@ -120,12 +135,10 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IImageInpu
         switch (_ropeMode)
         {
             case RopeMode.Mrope:
-                _rope.ApplyMrope(q, k, _ropeT.AsSpan(0, positions.Length), _ropeY.AsSpan(0, positions.Length), _ropeX.AsSpan(0, positions.Length),
-                    MropeAxis(), numHeads, numKvHeads, headDim);
+                _rope.ApplyRows(q, k, _rowIdentity.AsSpan(0, positions.Length), _mCos.AsSpan(0, positions.Length * (_ropeDim / 2)), _mSin.AsSpan(0, positions.Length * (_ropeDim / 2)),
+                    numHeads, numKvHeads, headDim);
                 break;
             case RopeMode.Shifted:
-                if (_ropeScratch.Length < positions.Length) _ropeScratch = new int[positions.Length];
-                for (int i = 0; i < positions.Length; i++) _ropeScratch[i] = positions[i] - _ropeShift;
                 _rope.Apply(q, k, _ropeScratch.AsSpan(0, positions.Length), numHeads, numKvHeads, headDim, RoPEType.NeoX);
                 break;
             default:
