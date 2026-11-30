@@ -179,7 +179,7 @@ public static class ChatCompletionEndpoint
                 // A LoRA adapter would be silently dropped by the image prefill (IImageInputModel.ForwardWithImages takes none): refuse.
                 if (adapter is not null)
                     throw new ImageInputException("Image input cannot be combined with a LoRA adapter yet.");
-                var placeholder = state.Tokenizer!.Encode(DotLLM.Models.Vision.VisionSupport.Inkling2ImageToken);
+                var placeholder = state.Tokenizer!.Encode(DotLLM.Models.Vision.VisionSupport.ImagePlaceholderText(state.Config!.Architecture));
                 if (placeholder.Length != 1) throw new ImageInputException("The tokenizer does not define the image placeholder token.");
                 // Every image needs exactly one rendered placeholder (an image in a turn the template does not render would otherwise fail
                 // in the engine after the encode): checked on the rendered prompt before anything is decoded or encoded.

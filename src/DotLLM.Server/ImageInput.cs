@@ -119,8 +119,10 @@ public static class ImageInput
 
     private static List<ImageEmbeddings> Encode(ServerState state, IReadOnlyList<string> urls, int extraTokenBudget, CancellationToken ct)
     {
-        if (state.Model is not IImageInputModel)
+        if (state.Model is not IImageInputModel imageModel)
             throw new ImageInputException($"The loaded model ({state.Config?.Architecture}) does not accept image input.");
+        try { imageModel.EnsureImagesSupported(); }   // before anything is decoded or encoded
+        catch (NotSupportedException ex) { throw new ImageInputException(ex.Message); }
         var limits = state.Options.ImageLimits;
         var decoded = DecodeAll(urls, limits);
 
@@ -131,15 +133,15 @@ public static class ImageInput
             {
                 holder.Encoder?.Dispose();
                 holder.Encoder = null;
-                // DOTLLM_MMPROJ: path of the vision projector GGUF for image input (default: the mmproj*.gguf next to the model file).
+                // DOTLLM_MMPROJ: path of the vision projector GGUF for image input (default: the *mmproj*.gguf next to the model file, preferring one named after the model).
                 string? mmproj = Environment.GetEnvironmentVariable("DOTLLM_MMPROJ");
                 if (string.IsNullOrEmpty(mmproj)) mmproj = VisionSupport.FindMmproj(state.LoadedModelPath);
                 if (mmproj is null || !File.Exists(mmproj))
-                    throw new ImageInputException("This model has no vision projector: place its mmproj*.gguf next to the model file (or set DOTLLM_MMPROJ).");
+                    throw new ImageInputException("This model has no vision projector: place its *mmproj*.gguf next to the model file (or set DOTLLM_MMPROJ).");
                 // A malformed DOTLLM_VISION_DEVICE is reported as such; any other ArgumentException from the loader is a bug and must not be dressed up as a client error.
                 try { VisionSupport.ForceCpuFromEnvironment(); }
                 catch (ArgumentException ex) { throw new ImageInputException(ex.Message); }
-                try { holder.Encoder = VisionSupport.LoadEncoderFor(state.Model, mmproj, new ThreadingConfig(state.Options.Threads, state.Options.DecodeThreads), limits.OverLimit); }
+                try { holder.Encoder = VisionSupport.LoadEncoderForChecked(state.Model!, mmproj, new ThreadingConfig(state.Options.Threads, state.Options.DecodeThreads), limits.OverLimit); }
                 catch (NotSupportedException ex) { throw new ImageInputException(ex.Message); }
                 holder.EncoderFor = state.LoadedModelPath;
                 holder.OverLimit = limits.OverLimit;

@@ -664,6 +664,114 @@ The ViT recomputes in BF16 and throws if the BF16 result is non-finite too; the 
 **Drafter A/B, F16 vs BF16 activations** (same session, interleaved F16, BF16, F16, BF16; `Report_DrafterMsAndConstrainedDownload_F32VsF16`, both locks held): median ms of a K = 3 draft, F32-logits / F16-logits arm: F16 activations 11.61 / 11.88 and 10.86 / 11.46, BF16 activations 12.14 / 11.84 and 11.75 / 11.63 (no difference beyond about 0.6 ms); the constrained-round 3-row logits download is 19.1 to 19.6 ms (F32) against 6.9 to 8.1 ms (F16 logits) in every run. Quality, one run each: F16 activations 570/594 = 96.0% draft agreement with llama.cpp, 168 rounds, 1.89 tokens/round, 30.6% acceptance; BF16 activations 568/594 = 95.6%, 164 rounds, 1.93 tokens/round, 31.8% (a difference of two drafts and four rounds); greedy identity 8/8 identical at 40 tokens in both.
 
 
+## 12d. Bonsai 2.5 27B vision: the Qwen3-VL mmproj (issue #2073, epic #2071)
+
+`Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf` (0.63 GB, `general.architecture = clip`, `clip.projector_type = qwen3vl_merger`) pairs with the Qwen3.5 hybrid text model of #2072
+(`Qwen3HybridDense`). The vision stack of sections 12 to 12c is reused unchanged (`IImageEncoder`, `IImageInputModel`, `ImageEmbeddings`, `ImageInput`, the chat-completions
+plumbing); what is new is a second projector, the M-RoPE positions of the text model, and a Vulkan ViT for this projector.
+Code: `src/DotLLM.Models/Vision/QwenVlVisionEncoder.cs`, `QwenVlImagePreprocessor.cs`, `src/DotLLM.Core/Vision/MropePositions.cs`,
+`src/DotLLM.Models/Architectures/Qwen3HybridDenseTransformerModel.Vision.cs`, `src/DotLLM.Vulkan/VulkanQwenVlVisionEncoder.cs`,
+`VulkanQwen3HybridDenseTransformerModel.Vision.cs`, `src/DotLLM.Cuda/Architectures/CudaQwen3HybridDenseTransformerModel.Vision.cs`; oracle tooling in `tools/bonsai25-vision-oracle/`.
+
+**Projector (llama.cpp b12780 `tools/mtmd/models/qwen3vl.cpp`).** SigLIP2-style ViT: hidden 1152, 16 heads x 72, FFN 4304, **27 blocks**, patch 16, spatial merge 2, output 5120
+(the text hidden size), LayerNorm eps 1e-6, **no CLS, no pre-LN, post-LN, no deepstack** (`clip.vision.is_deepstack_layers` is all false; a deepstack checkpoint is refused).
+Two 16x16x3x1152 patch kernels are summed (the temporal-2 Conv3D split into two Conv2D; a still image feeds both the same frame, so they fold into one kernel at load) plus a bias.
+Tokens are reordered into 2x2 merge blocks (`t = (block * 2 + ky) * 2 + kx`, blocks in raster order) **before** the position embeddings (48x48 table, bilinear with
+`align_corners`, same order) and the vision RoPE are applied, so the final merge is just four consecutive rows concatenated to 4608. Block: LN, fused QKV + bias, **vision RoPE**
+(ggml `GGML_ROPE_TYPE_VISION`, n_dims 36: element `i` pairs with `i + 36`, pairs 0-17 rotate by the patch row, pairs 18-35 by the patch column, theta 1e4, `theta_scale = 10000^(-2/36)`
+by repeated multiplication), full attention scale 1/sqrt(72), out-proj + bias, residual, LN, up + bias, **tanh** GELU, down + bias, residual. Post-LN, then `mm.0` (4608 -> 4608) + bias, tanh GELU,
+`mm.2` (4608 -> 5120) + bias. `ffn_down` is **F16** in the file (K = 4304 is not a multiple of 32, so it cannot be Q8_0); everything else big is Q8_0. Both are read in place (rule 2).
+Parity details kept: ggml quantises the activations of an F16 matmul to F16 (replicated before the F16 GEMM) and its CPU GELU is `f16(gelu(f16(x)))` through a lookup table
+(replicated; the exact-tanh arm is worse on the F32-weights control, 2.6e-2 vs 8.1e-3 on news224x168); the patch conv goes through an F16 im2col.
+
+**Preprocessing (`mtmd_image_preprocessor_qwen3vl` = `dyn_size`).** Every image is resized (Pillow-compatible bicubic, `ImageResampler`) to `smart_resize`: each side rounded to a multiple of 32 **half-to-even** in single
+precision (`std::nearbyint`; 2000 / 32 = 62.5 -> 62), budget `[8, 4096]` tokens x 1024 px (an image under the minimum is enlarged: 80x80 -> 96x96, 9 tokens), then `(v / 255 - 0.5) / 0.5`. Over 4096 tokens the
+default is **refuse** (user ruling 2026-11-27, as for Inkling 2; `--image-over-limit downscale` shrinks it like the reference). Tokens = `(W/32) * (H/32)`.
+
+**Text side: M-RoPE.** `qwen35.rope.dimension_sections = [11, 11, 10, 0]`, **interleaved** (ggml `IMROPE`): rotary pair `j` (of 32) has `sector = j % 32`; `sector % 3 == 1` (and `< 33`) uses the y axis, `% 3 == 2` (`< 30`) the x axis,
+`% 3 == 0` (`< 33`) the t axis (`MropePositions.AxisPerPair`), NeoX pairing (j, j + 32), the existing frequency table. A text token has t = y = x = its logical position. An image of merged grid `gw x gh` starting at slot `s` with logical
+base `b` gives token `i` (t, y, x) = (b, b + i / gw, b + i % gw), and the text after it resumes at `b + max(gw, gh)` (llama.cpp `mtmd_image_tokens_get_n_pos`). The KV cache and the recurrent state stay indexed by **slot**;
+only the rotary angle uses the logical position, so after an image the model keeps a per-KV-cache **rope delta** (`sum(tokens - max(gw, gh))`) that decode and later prefill chunks subtract from the slot (cleared by a forward at slot 0 without
+images). The image spans carry absolute slots, so any prefill chunking positions correctly. Image rows are **primal-basis embeddings** injected after the embedding gather **and** the inverse Hadamard (`prism.hadamard.inverse_weight_names =
+token_embd.weight`): they are never rotated (verified, the oracle-embedding arm below). Attention over image tokens is causal (as llama.cpp). MTP/DFlash cannot run on such a sequence (their head rotates at the slot): the engine disables MTP for image
+requests and a trunk forward that carries an MTP state on an image sequence throws on all backends.
+
+**Memory / precision.** Activations of the CPU tower are per-call F32 transients in native scratch (`Inkling2Arena`, released after each call down to 128 MB); the stored result is F16. The folded patch kernel (3.5 MB) and position table (10.6 MB) follow the
+`VisionEmbedPrecision` arms of section 12 (default BF16: 1.8 + 5.3 MB resident; F32 and F16 are A/B arms, `DOTLLM_VISION_EMBD_PRECISION`). The Vulkan tower runs F16 activations with F32 accumulation (`DOTLLM_VISION_ACT=bf16|f32`), with the
+F16-overflow guard and a BF16 re-encode fallback exactly as for Inkling 2 (largest residual-stream magnitude measured: 2938 / 5600 / 7812 of 65504; no guard event).
+
+**Oracle.** `tools/bonsai25-vision-oracle/` (`oracle.c`, the Inkling program unchanged: llama.cpp b12780 `llama.dll` + `mtmd.dll`, `-fa off`, CPU; `gen_inputs.py`; `f32_mmproj.py`). Three images (`rainbow80` 80x80 -> 9 tokens, `news224x168` 224x168 -> 35 tokens on a
+7x5 grid, `news640x488` 640x488 -> 300 tokens on a 20x15 grid: llama.cpp `tools/mtmd/test-1.jpeg`, a newspaper front page) with the chat-template prompt (thinking off), 24 greedy steps. It ran on the upstream **Q2_0** file (b12780 cannot load PQ2_0), which
+carries the same `prism.hadamard.*` metadata and is greedy-identical to the PQ2_0 file on text (#2074). Cached under `~/.dotllm/test-cache/token-oracles/bonsai25-vision/` (`inputs/`, one directory per image with `embd.f32` and `logits.f32`, `control/`,
+`mmproj-f32-control.gguf`). Fixtures resolve through `TestFixtureResolver` (`DOTLLM_BONSAI25_MMPROJ_GGUF`, `DOTLLM_BONSAI25_Q2_0_GGUF`, `DOTLLM_BONSAI25_PQ2_0_GGUF`, `DOTLLM_BONSAI25_VISION_ORACLE_DIR`).
+
+**Results.**
+
+| gate (CPU, vs llama.cpp b12780 CPU) | rainbow80 | news224x168 | news640x488 |
+|---|---|---|---|
+| encoder embeddings, shipped Q8_0 mmproj, F32 arm: relRMS / min row cos | 1.2e-2 / 0.99994 | 1.4e-2 / 0.9994 | 6.4e-2 / 0.954 |
+| encoder embeddings, **F32-weights control** (Q8_0 noise removed; default arm): relRMS / min row cos | 4.1e-4 / 1.0000 | 8.1e-3 / 0.99996 | 1.5e-3 / 0.9999 |
+| llama.cpp against itself, one input byte +1 LSB (Q8 mmproj): relRMS | | 1.1e-1 | |
+| text side alone: oracle embeddings into dotLLM, mean KL (25 rows) / top-1 / greedy mismatches | 1.3e-4 / 25 / 0 | 7.2e-5 / 24 / 1 | 1.9e-5 / 25 / 0 |
+| **end to end, default encoder (BF16 tables): mean KL / max KL / top-1 / greedy mismatches of 24** | 4.2e-4 / 2.5e-3 / 25 / 0 | 9.7e-4 / 8.5e-3 / 25 / 0 | 2.4e-3 / 3.9e-2 / 25 / 0 |
+| end to end, F32 tables | 1.8e-4 / 6.1e-4 / 25 / 0 | 9.4e-5 / 5.1e-4 / 24 / 1 | 2.6e-3 / 5.0e-2 / 25 / 0 |
+| end to end, F16 tables | 6.2e-4 / 4.9e-3 / 25 / 0 | 2.6e-4 / 1.8e-3 / 25 / 0 | 8.0e-4 / 4.0e-3 / 25 / 0 |
+
+Zero greedy mismatches over 24 teacher-forced steps is the same statement as a token-identical free-running greedy caption. The shipped-mmproj embedding gap is a **noise floor, not an error**: llama.cpp moves 11% when one input byte of news224x168 changes by 1 LSB (our encoder
+moves like it), and the F32-weights control (Q8_0 activation quantisation gone on both sides) collapses the gap to 4e-4 to 8e-3. The embedding gate on the shipped file (relRMS / min cosine 0.04 / 0.99 on rainbow80, 0.40 / 0.80 on news224x168, 0.15 / 0.80 on news640x488) therefore catches gross errors only; the sharp gates are the control and the end-to-end KL.
+The F32 / F16 / BF16 table arms do not order consistently (every arm is inside 1e-3 to 3e-3 of KL), so the BF16 default of section 12 stays.
+
+PQ2_0 file (the one the issue names) with llama.cpp's embeddings, against the Q2_0 oracle (the two files carry the same weights in two ternary formats): CPU mean KL 3.8e-5 (news640x488) and 4.8e-5 (news224x168), 25/25 top-1, 0 greedy mismatches.
+
+**Vulkan.** The ViT (`VulkanQwenVlVisionEncoder`, shaders `qvl_*`, picked through `IImageEncoderProvider` on the Vulkan Qwen3.5 model) reads the Q8_0 matrices in place and `ffn_down` through the F16 path of the same GEMM (K = 4304 tail masked); the patch kernel does the im2col in
+token order and the `align_corners` position resize on the GPU. **Weight route (CLAUDE.md rule 3).** Every mmproj tensor whose device bytes are its file bytes goes through `VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix` -> `VulkanWeightImportPolicy.TryImport`: the DirectStorage tier first (the default on Windows UMA, `dstorage.dll` is present on this box and the text model's load logs no decline), then the zero-copy host import, and only then a copy through the 64 MB `VulkanStagingBuffer` ring. The 110 tensors of 64 KiB or more (Q8_0 matrices and the F16 `ffn_down`, 581.6 MiB) take that route; the encoder records, per tensor, which happened (`DirectOrImportedBytes`, `StagedBytes`, `StagedTensors`). What is staged by design, per tensor class (BF16 tables, the default): the **folded patch kernel** (W0 + W1 summed on the host, 1,769,472 B = 1.69 MiB), the **position table** converted F32 -> BF16 (5,308,416 B = 5.06 MiB), both format conversions, and the **221 F32 bias / norm vectors** (largest 20,480 B, 1,637,312 B = 1.56 MiB in total), which are below the policy's `DirectMinTensorBytes` (64 KiB, #1304: the same rule every model's norms and biases follow). Total staged 8.31 MiB of 590 MiB. With F32 tables the position table (10.1 MiB) is eligible for the route and only the fold (3.38 MiB, not the source bytes) plus the vectors stage. `BonsaiVulkanVisionLoadLedgerTests` reports and gates the ledger (the gate skips where neither DirectStorage nor the import exists). Measured 2026-11-30 (`BonsaiVulkanVisionLoadLedgerTests.Report_LoadLedger`, Strix Halo, 3 reps each, `gpu` + `cpu-bench` held, tests serialised; the encoder attributes route vs staged bytes from each call's own return value, not from the policy's process-wide counters, which concurrent loads also move). **Route live (BF16 tables, default):** 110 tensors / 581.64 MiB through DirectStorage (0 imported: the driver refuses the read-only mmap pages, `vkAllocateMemory` -1000072003), 223 tensors / 8.311 MiB staged (the two BF16 conversions 6.75 MiB + the 221 sub-64 KiB vectors 1.56 MiB), load 556-645 ms. **Forced staging baseline (`DOTLLM_VULKAN_DISABLE_HOST_IMPORT=1`, every tensor through the ring):** 333 tensors / 589.95 MiB staged, load 487-502 ms. So the route moves 581.64 MiB (98.6%) off the host bounce and leaves 8.31 MiB; its load is not shorter (about +15-25% here, 60-150 ms on a 0.63 GB file). F32 tables: route 111 tensors / 591.77 MiB, staged 4.936 MiB (fold 3.375 MiB + the vectors), load 533-636 ms; forced staging 596.70 MiB staged, 498-506 ms. The gate `MmprojMatrices_TakeTheWeightRoute_NotTheStagingRing` passes. The text model
+(`VulkanQwen3HybridDenseTransformerModel.Vision.cs`, shaders `rope_mrope_f32`, `embed_inject_f16_f32`) injects the F16 rows at the hidden-stream write and rotates image batches with the M-RoPE kernel; every other forward uploads `slot - delta`.
+
+| Vulkan ViT, F16 activations, BF16 tables (agent run, Strix Halo) | rainbow80 | news224x168 | news640x488 |
+|---|---|---|---|
+| vs llama.cpp: relRMS / min row cos | 1.9e-2 / 0.9997 | 2.9e-1 / 0.889 | 9.0e-2 / 0.885 |
+| vs the F32-weights control (CPU, F32): relRMS / min row cos | 1.2e-3 / 1.0000 | 2.0e-3 / 1.0000 | 1.8e-2 / 0.987 |
+| the CPU Q8 encoder vs llama.cpp in the same session | 1.8e-2 | 2.5e-1 | 8.1e-2 |
+| encode time, warm median of 8, ABBA: CPU / Vulkan (GPU part, host part) | 86.7 / 25.7 ms (20.9, 4.1) = 3.4x | 247 / 45.9 ms (41.0, 4.8) = 5.4x | 2652 / 355 ms (336, 20.3) = 7.5x |
+
+Text model on synthetic F16 Gaussian embeddings (6x4 grid, delta 18), Vulkan vs CPU: M-RoPE kernel vs `ApplyMrope` max abs diff 2.4e-7 (equal axes bit-identical to the plain NeoX kernel; a swapped-yx / sectioned / plain mapping differs by 1.85 / 2.09 / 2.57); prompt KL 2.6e-4, decode steps up to 6.5e-4,
+chunked at 16 (a boundary inside the image) 2.5e-4 and up to 1.2e-3, greedy identical, a text-only forward at slot 0 afterwards equals a fresh run (KL 1.4e-10).
+
+End to end on Vulkan (Vulkan ViT picked through `IImageEncoderProvider` + Vulkan text model on the shipped **PQ2_0** file, against the Q2_0 llama.cpp oracle, same teacher-forced protocol): mean KL / max KL / top-1 / greedy mismatches of 24 =
+5.1e-4 / 2.2e-3 / 25 / 0 (rainbow80), 3.0e-3 / 4.0e-2 / 25 / 0 (news224x168), 1.1e-3 / 1.2e-2 / 25 / 0 (news640x488); the Vulkan text model alone on llama.cpp's embeddings: 5.7e-5 / 3.6e-5 / 9.4e-6. (CPU text model with the PQ2_0 file on llama.cpp's embeddings: 4.8e-5 on news224x168 and 3.8e-5 on news640x488, so the shipped file and its Hadamard path are covered end to end.)
+The Vulkan model owns its KV cache: a test must pass the cache it made (`CreateKvCache`), not a `SimpleKvCache` (with the wrong cache the prompt row is right and every decode row is wrong; found while writing these tests).
+
+**Live checks (Vulkan, PQ2_0, Strix Halo).** `dotllm run <model> --image news640x488.ppm` on `--device vulkan` and `--device cpu` produces the same text (a description of the NYT "MEN WALK ON MOON" front page). `dotllm serve --device vulkan` answers
+`/v1/chat/completions` with an `image_url` data URI: one 224x168 PNG (35 image tokens, `prompt_tokens` 56) is described correctly (headline read), two images work (93 prompt tokens), a 3000x2000 image is a 400 `invalid_image` (5828 tokens over the limit of 4096, refuse policy), and three 1800x1800 images against an 8192 context are a 400
+`context_length_exceeded` ("The images add 9405 prompt tokens, more than the 8127 the context has left").
+
+**CUDA.** `CudaQwen3HybridDenseTransformerModel.Vision.cs` + `native/kernels/rope_mrope_f32.cu` (PTX built by the normal pipeline, committed unedited) implement `ForwardWithImages`, the M-RoPE kernel and the rope delta (a forward with a delta never goes through a captured decode graph; MTP/DFlash throw).
+The vision encoder runs on the CPU for a CUDA text model. **Build-verified only**: framework answered ssh but its RTX 3060 was absent (`nvidia-smi` driver error) and the T5500 timed out, so no CUDA kernel or model run happened; `CudaMropeKernelTests` (kernel vs the CPU `ApplyMrope` oracle, y/x-swap control; equal axes vs `rope_f32` bit for bit) skip without a device and
+must be run on a CUDA box with the `framework:GPU` lock.
+
+**Mutants** (committed first; runtime seams, the source is never edited). Text side, `news640x488` with llama.cpp's embeddings (floor mean KL 1.9e-5, gate 1e-4): no injection 1.1, sectioned (non-interleaved) mapping 3.3e-3, y/x swap 2.3e-3, plain slot rope 1.9e-3, no rope delta 2.3e-4 (the weakest, 12x the floor: a shift in the relative distance of the text after the image moves the KL only slightly); chunked prefill (7 and 20 tokens, the image straddling the boundaries) is exactly equal to one pass (KL 0); a text-only prompt at slot 0 on a cache that held an image clears the delta (KL < 1e-6 vs a fresh run).
+Encoder, against the F32-weights control (gate 4e-3 / 1.5e-2 / 4e-3 per image, any image killing counts): raster token order, y/x RoPE swap, adjacent-pair RoPE, first patch kernel only, no post-LN, attention scale 1/8 all die; erf GELU dies on news224x168 (2.6e-2) and survives on rainbow80 (3.8e-4, the two GELUs differ by 4.7e-4 at most: below the F16 noise on a small image);
+half-pixel position embedding dies. Vulkan encoder (GPU seams `FfnDownZero`, `FfnDownFirstBlockOnly` plus the same list) against the control and the loose llama.cpp gate: all structural mutants die against the control; attention scale 1/8 survives the loose llama.cpp gate on rainbow80 and news224x168 (the control kills it); erf GELU as above. Vulkan text side (synthetic
+embeddings, `Mutants_FailTheParityCriterion`): no inject, plain rope, no delta die at prefill or decode step 2; y/x swap and sectioned mapping are invisible at prefill on noise embeddings and die only at decode step 2 (the kernel-level test separates them by 1.8 to 2.6).
+
+**Rope delta lifetime (review of #2086).** The delta is slot-scoped, not one number per sequence: `ImageRopeRegistry` (Core, shared by the CPU, Vulkan and CUDA models) keeps the geometry of the images a KV cache holds and a forward without images rotates each slot at `slot - (deltas of the images that end at or before it)`; a forward that begins at or before an image's first slot (a restart, or a `Rollback` below it) drops that image, one that begins inside an image is refused. The M-RoPE cos/sin rows are built once per CPU forward (not per layer), the Vulkan stacked-batch host arrays are members, the patch-kernel fold is native memory, and the Vulkan M-RoPE + YaRN refusal is an admission check (`IImageInputModel.EnsureImagesSupported`, called by the server, CLI and engine before any image is encoded). `FindMmproj` prefers the projector that shares a 12-character name prefix with the model. Extra shapes: a portrait image (`news488x640`, 15x20 grid; llama.cpp embeddings into the text model: mean KL 3.4e-5; default encoder end to end 4.2e-4, 25/25 top-1, 0 mismatches; CPU ViT vs llama.cpp relRMS 2.5e-2) and a large one (`news1280x960`, 1200 tokens / 4800 patches: CPU ViT vs llama.cpp 4.7e-2; Vulkan ViT vs CPU ViT 6.4e-2 / min cos 0.967, vs llama.cpp 6.0e-2).
+
+**Large-image accuracy (review of #2086): noise floor, not growth with the patch count.** ViT relRMS per image (tokens in brackets), CPU tower = F32 activations, Vulkan tower = F16 activations, both BF16 tables; the reference is llama.cpp b12780 CPU on the shipped Q8_0 mmproj, and on the F32-weights mmproj (the control: Q8_0 activation noise gone on both sides):
+
+| image (tokens) | CPU vs llama.cpp, Q8_0 | CPU vs llama.cpp, F32 control | Vulkan vs llama.cpp, Q8_0 | Vulkan vs llama.cpp, F32 control |
+|---|---|---|---|---|
+| rainbow80 (9) | 1.8e-2 | 4.1e-4 | 1.9e-2 | 4.2e-3 |
+| news224x168 (35) | 2.5e-1 | 8.1e-3 | 2.9e-1 | 6.8e-2 |
+| news640x488 (300) | 8.1e-2 | 1.5e-3 | 9.0e-2 | 1.5e-2 |
+| news488x640 (300, portrait) | 2.5e-2 | 5.5e-4 | 2.8e-2 | 8.1e-3 |
+| news1280x960 (1200, 4800 patches) | 4.7e-2 | 1.2e-3 | 6.0e-2 | 1.2e-2 |
+
+The Q8_0 columns do not grow with the token count (the 300-token images span 2.5e-2 to 8.1e-2; the 1200-token one sits between them) and the control column, which isolates our arithmetic, is 1.2e-3 on the 1200-token image against 1.5e-3 on the 300-token one: the 2D position-table interpolation on a 40x30 grid, the path past 2048 patches and the softmax over 4800 keys (F32 on the CPU) are not
+visible above the noise; the Vulkan F16 tower is 1.2e-2 on the large image against 1.5e-2 on news640x488. (llama.cpp itself moves 11% on one input LSB on news224x168, the chaotic image.) The Vulkan-vs-CPU figure of 6.4e-2 on the large image is the sum of the CPU tower's Q8_0 gap (4.7e-2) and the Vulkan tower's own F16 difference, against 2.9e-2 / 1.3e-1 / 9.4e-2 / 2.7e-2 on the others.
+End to end on news1280x960 against llama.cpp (24 teacher-forced steps): **CPU** default encoder mean KL 1.5e-4, max 1.5e-3, top-1 25/25, 0 greedy mismatches; llama.cpp embeddings into the CPU text model 1.2e-5 (bound 1e-4). **Vulkan** ViT + Vulkan PQ2_0: mean KL 4.5e-4, max 4.2e-3, top-1 24/25, **1 greedy mismatch** (a near-tie flip; the four smaller images have 0); llama.cpp embeddings into the Vulkan text model 1.2e-5. It is a gated case with its own bounds (CPU F32-control relRMS 3e-3, Vulkan-vs-control 3e-2, Vulkan e2e allows one flip on this image only).
+
+**Known limits.** Images with a LoRA adapter are refused (as for Inkling 2). M-RoPE with YaRN scaling is refused on Vulkan. Prefix-cache snapshots do not carry the rope delta (image requests never use the prefix cache). The Vulkan `ForwardBatch` stacked path applies the delta but has no test. Video input and deepstack mmprojs are not implemented.
+
 ## 13. DSpark drafter (issue #2039)
 
 The drafter is `unsloth/Inkling-2-Mini-GGUF` `dspark-Inkling-2-Mini-Q8_0.gguf` (504 MB, `general.architecture = dflash`, 58 tensors). `mtp.safetensors` is **not** needed: the GGUF already carries the converter's folds (`markov_w2 = unembed @ hidden_out`, softmaxed `ctx_mix`, the replicated `mask_embd`).

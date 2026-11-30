@@ -115,6 +115,59 @@ public sealed class RoPERotation
             _cos.AsSpan(0, positions.Length * half), _sin.AsSpan(0, positions.Length * half), ropeType);
     }
 
+    /// <summary>
+    /// Multimodal (M-RoPE) rotation of Q and K in place, NeoX pairing: pair <c>j</c> is rotated by the angle of axis
+    /// <paramref name="axisPerPair"/>[j] (0 = t, 1 = y, 2 = x, 3 = none/0), i.e. <c>pos_axis * invFreq[j]</c>. With three equal axes it is
+    /// exactly <see cref="Apply"/>. Does not touch the row cache used by <see cref="Apply"/>.
+    /// </summary>
+    /// <param name="q">Query rows <c>[seqLen, numHeads * headDim]</c>.</param>
+    /// <param name="k">Key rows <c>[seqLen, numKvHeads * headDim]</c>.</param>
+    /// <param name="posT">Temporal logical position per row.</param>
+    /// <param name="posY">Height logical position per row.</param>
+    /// <param name="posX">Width logical position per row.</param>
+    /// <param name="axisPerPair">Axis of each of the <c>ropeDim / 2</c> pairs (<see cref="DotLLM.Core.Vision.MropePositions.AxisPerPair"/>).</param>
+    /// <param name="numHeads">Query heads.</param>
+    /// <param name="numKvHeads">Key heads.</param>
+    /// <param name="headDim">Head width.</param>
+    public void ApplyMrope(Span<float> q, Span<float> k, ReadOnlySpan<int> posT, ReadOnlySpan<int> posY, ReadOnlySpan<int> posX,
+        ReadOnlySpan<byte> axisPerPair, int numHeads, int numKvHeads, int headDim)
+    {
+        int n = posT.Length;
+        var cos = new float[n * _invFreq.Length];
+        var sin = new float[n * _invFreq.Length];
+        var rowIndex = new int[n];
+        for (int i = 0; i < n; i++) rowIndex[i] = i;
+        FillMropeRows(posT, posY, posX, axisPerPair, cos, sin);
+        RoPE.Execute(q, k, rowIndex, numHeads, numKvHeads, headDim, RopeDim, cos, sin, RoPEType.NeoX);
+    }
+
+    /// <summary>
+    /// Writes the M-RoPE cos/sin rows (<c>n * ropeDim / 2</c> each) for the three position axes, so a forward builds them once and every full-attention layer reuses them
+    /// through <see cref="ApplyRows"/> (they depend on the positions only).
+    /// </summary>
+    public void FillMropeRows(ReadOnlySpan<int> posT, ReadOnlySpan<int> posY, ReadOnlySpan<int> posX, ReadOnlySpan<byte> axisPerPair, Span<float> cos, Span<float> sin)
+    {
+        int half = _invFreq.Length;
+        if (axisPerPair.Length != half) throw new ArgumentException($"axisPerPair must have {half} entries.", nameof(axisPerPair));
+        int n = posT.Length;
+        if (posY.Length != n || posX.Length != n) throw new ArgumentException("the three position axes must have the same length.");
+        for (int t = 0; t < n; t++)
+        {
+            int row = t * half;
+            for (int i = 0; i < half; i++)
+            {
+                float pos = axisPerPair[i] switch { 0 => posT[t], 1 => posY[t], 2 => posX[t], _ => 0 };
+                float angle = pos * _invFreq[i];
+                cos[row + i] = _scaled ? PortableMath.Cos(angle) * Mscale : PortableMath.Cos(angle);
+                sin[row + i] = _scaled ? PortableMath.Sin(angle) * Mscale : PortableMath.Sin(angle);
+            }
+        }
+    }
+
+    /// <summary>Rotates Q and K in place with cos/sin rows built by <see cref="FillMropeRows"/> (row <c>t</c> belongs to token <c>t</c>); allocation-free.</summary>
+    public void ApplyRows(Span<float> q, Span<float> k, ReadOnlySpan<int> identityRowIndex, ReadOnlySpan<float> cos, ReadOnlySpan<float> sin, int numHeads, int numKvHeads, int headDim)
+        => RoPE.Execute(q, k, identityRowIndex, numHeads, numKvHeads, headDim, RopeDim, cos, sin, RoPEType.NeoX);
+
     private void EnsureRows(ReadOnlySpan<int> positions)
     {
         int n = positions.Length;

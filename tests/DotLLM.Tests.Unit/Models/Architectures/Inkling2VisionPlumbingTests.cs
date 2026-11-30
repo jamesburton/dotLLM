@@ -245,7 +245,7 @@ public sealed class Inkling2VisionPlumbingTests
         public int PlainForwards;
         public ModelConfig Config { get; } = new()
         {
-            VocabSize = Vocab, NumLayers = 1, NumAttentionHeads = 1, NumKvHeads = 1, HiddenSize = 8, IntermediateSize = 32,
+            VocabSize = Vocab, NumLayers = 1, NumAttentionHeads = 1, NumKvHeads = 1, HiddenSize = 2304, IntermediateSize = 32,
             HeadDim = HeadDim, MaxSequenceLength = 256, Architecture = Architecture.Llama,
         };
         public long ComputeMemoryBytes => 0;
