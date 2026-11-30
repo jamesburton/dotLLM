@@ -39,14 +39,14 @@ public sealed class VulkanBonsai25MtpHeadResidencyTests
         using var device = VulkanDevice.Create();
         using var model = VulkanQwen3HybridDenseTransformerModel.BuildFromGguf(device, gguf, config, spvDir);
         Assert.True(model.SupportsMtp, "Checkpoint must carry an MTP head.");
-        return model.MtpHeadAllocatedBytes;
+        return model.MtpHeadWeightBytes;
     }
 
     [SkippableFact]
     public void Q4_0MtpHead_StaysPackedOnDevice()
     {
-        string? path = TestFixtureResolver.ResolveFile("DOTLLM_BONSAI2_MTP_GGUF", "prism-ml", "Ternary-Bonsai-2.5-27B-GGUF",
-            "Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf").Path;
+        string? path = TestFixtureResolver.ResolveFile(["DOTLLM_BONSAI2_MTP_GGUF", "DOTLLM_BONSAI25_PQ2_0_GGUF"], "prism-ml", "Ternary-Bonsai-2.5-27B-GGUF",
+            ["Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf"], extraDirectories: null).Path;
         Skip.If(path is null, "Bonsai 2.5 PQ2_0-mtp checkpoint not found.");
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
 
@@ -56,8 +56,8 @@ public sealed class VulkanBonsai25MtpHeadResidencyTests
         _out.WriteLine($"head block blk.{headBlock}: device AllocatedBytes = {packed:N0} ({packed / 1048576.0:F1} MiB), packed GGUF bytes = {source:N0} ({source / 1048576.0:F1} MiB), ratio {(double)packed / source:F3}");
 
         Assert.True(source > 0, "no blk.<head> tensors found");
-        // Packed residency: device bytes track the file bytes (norm vectors widen to F32, a rounding error).
-        Assert.InRange((double)packed / source, 0.95, 1.05);
+        // Packed residency, exact: the head tensors (norm vectors are F32 in the file) upload byte for byte.
+        Assert.Equal(source, packed);
 
         // Negative control (substitution): the F32 widening arm must be far larger, so the bound above can fail.
         bool old = VulkanQwen3MoeHybridWeights.LegacyPackedEnabled;

@@ -129,7 +129,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     /// Device bytes the MTP head's own tensors occupy (<see cref="VulkanQwen3HybridDenseMtpWeights.AllocatedBytes"/>), 0 when the model has no head.
     /// Not part of <see cref="ComputeMemoryBytes"/>. Exposed so a test can prove the head stays in its packed on-disk format (#2083, precision rule 2).
     /// </summary>
-    internal long MtpHeadAllocatedBytes => _mtpHead?.AllocatedBytes ?? 0;
+    internal long MtpHeadWeightBytes => _mtpHead?.AllocatedBytes ?? 0;
 
     /// <summary>Number of full-attention layers — the matching sparse KV-cache slot count.</summary>
     public int AttentionLayerCount => _attentionLayerCount;
