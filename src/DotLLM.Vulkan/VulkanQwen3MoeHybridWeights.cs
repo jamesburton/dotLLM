@@ -311,40 +311,89 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
         VulkanDevice device, VulkanStagingBuffer staging, nint src, QuantizationType qt, int outputDim, int inputDim, bool allowNarrow,
         out QuantizationType deviceQt, out long uploadedBytes)
     {
-        long count = (long)outputDim * inputDim;
-        var mode = GdnGateNarrowMode;
-        if (allowNarrow && mode != DotLLM.Models.Architectures.GdnGateNarrowing.Mode.Off && qt == QuantizationType.F32 && (inputDim & 1) == 0)
+        var mode = allowNarrow ? GdnGateNarrowMode : DotLLM.Models.Architectures.GdnGateNarrowing.Mode.Off;
+        var uploader = new GateUploader(device, staging, src, qt, outputDim, inputDim);
+        var buf = DotLLM.Models.Architectures.GdnGateNarrowing.Upload(mode, qt == QuantizationType.F32, (inputDim & 1) == 0, uploader, out var kind);
+        LastGateUploadKind = kind;
+        deviceQt = uploader.DeviceQt;
+        uploadedBytes = uploader.UploadedBytes;
+        return buf;
+    }
+
+    /// <summary>Test hook: what the last <see cref="UploadGdnGateProjection"/> did.</summary>
+    internal static DotLLM.Models.Architectures.GdnGateNarrowing.UploadKind LastGateUploadKind { get; private set; }
+
+    /// <summary>The Vulkan side of <see cref="DotLLM.Models.Architectures.GdnGateNarrowing.Upload{TBuf}"/>.</summary>
+    private sealed unsafe class GateUploader(VulkanDevice device, VulkanStagingBuffer staging, nint src, QuantizationType qt, int outputDim, int inputDim)
+        : DotLLM.Models.Architectures.GdnGateNarrowing.IGateUploader<VulkanDevice.Buffer>
+    {
+        private readonly long _count = (long)outputDim * inputDim;
+
+        public QuantizationType DeviceQt { get; private set; } = QuantizationType.F32;
+
+        public long UploadedBytes { get; private set; }
+
+        public DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult TryDirectNarrow(out VulkanDevice.Buffer? narrowed)
         {
-            // Auto: if the zero-copy import (or direct storage) takes the F32 tensor it stays an alias and costs no device memory, so it is not narrowed.
-            bool importAccepted = false;
-            if (mode == DotLLM.Models.Architectures.GdnGateNarrowing.Mode.Auto
-                && VulkanWeightImportPolicy.TryImport(device, src, count * sizeof(float), out var imported))
+            narrowed = null;
+            var kernel = Kernels.GdnGateNarrowF32Kernel.For(device);
+            if (kernel is null || !VulkanWeightImportPolicy.TryDirectTransient(device, src, _count * sizeof(float), out var transient))
+                return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Declined;
+            try
             {
-                deviceQt = QuantizationType.F32;
-                uploadedBytes = count * sizeof(float);
-                return imported!;
+                narrowed = kernel.TryNarrow(transient!, _count);
             }
-            if (DotLLM.Models.Architectures.GdnGateNarrowing.ShouldNarrow(mode, isF32: true, evenRowLength: true,
-                    DotLLM.Models.Architectures.GdnGateNarrowing.IsExactlyBf16(src, count), importAccepted))
+            finally { VulkanWeightImportPolicy.ReleaseDirectTransient(device, transient!); }
+            if (narrowed is null)
             {
-                nint tmp = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)(count * 2), 64);
-                try
-                {
-                    ushort* dst = (ushort*)tmp;
-                    DotLLM.Models.Architectures.GdnGateNarrowing.NarrowToBf16(src, dst, count);
-                    // Staged copy, never the zero-copy host import: tmp is freed on return (UploadBytes memcpys into the staging slot first).
-                    uploadedBytes = count * 2;
-                    var buf = device.AllocateDeviceLocal(uploadedBytes);
-                    staging.UploadBytes(tmp, uploadedBytes, buf);
-                    // The F32 source is dead after this copy (the import declined it or was bypassed): count it as staged so the #438 ledger and the source-page release see it.
-                    VulkanWeightImportPolicy.NoteStaged(src, count * sizeof(float), "gdn_gate_bf16_narrowed");
-                    deviceQt = QuantizationType.BF16;
-                    return buf;
-                }
-                finally { System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)tmp); }
+                VulkanWeightImportPolicy.NoteDirectNarrowInexact();
+                return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Inexact;
             }
+            VulkanWeightImportPolicy.NoteDirectNarrowed(_count * sizeof(float));
+            DeviceQt = QuantizationType.BF16;
+            UploadedBytes = _count * 2;
+            return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Narrowed;
         }
-        return UploadProjectionMatrix(device, staging, src, qt, outputDim, inputDim, forceF32: false, out deviceQt, out uploadedBytes);
+
+        public bool TryHostAlias(out VulkanDevice.Buffer? alias)
+        {
+            // DirectStorage was already offered by TryDirectNarrow (a transient load never counts as a decline); only the host alias is left.
+            if (VulkanWeightImportPolicy.TryImport(device, src, _count * sizeof(float), out alias, allowDirect: false))
+            {
+                DeviceQt = QuantizationType.F32;
+                UploadedBytes = _count * sizeof(float);
+                return true;
+            }
+            return false;
+        }
+
+        public bool IsExactlyBf16() => DotLLM.Models.Architectures.GdnGateNarrowing.IsExactlyBf16(src, _count);
+
+        public VulkanDevice.Buffer HostNarrow()
+        {
+            // Aligned native scratch (never a managed array); freed on return, UploadBytes copies into the staging slot first.
+            nint tmp = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)(_count * 2), 64);
+            try
+            {
+                DotLLM.Models.Architectures.GdnGateNarrowing.NarrowToBf16(src, (ushort*)tmp, _count);
+                UploadedBytes = _count * 2;
+                var buf = device.AllocateDeviceLocal(UploadedBytes);
+                staging.UploadBytes(tmp, UploadedBytes, buf);
+                // The F32 source is dead after this copy: count it as staged so the #438 ledger and the source-page release see it.
+                VulkanWeightImportPolicy.NoteStaged(src, _count * sizeof(float), "gdn_gate_bf16_narrowed");
+                DeviceQt = QuantizationType.BF16;
+                return buf;
+            }
+            finally { System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)tmp); }
+        }
+
+        public VulkanDevice.Buffer KeepF32(bool importTried)
+        {
+            var buf = UploadProjectionMatrix(device, staging, src, qt, outputDim, inputDim, forceF32: false, out var deviceQt, out long bytes, importTried);
+            DeviceQt = deviceQt;
+            UploadedBytes = bytes;
+            return buf;
+        }
     }
 
     internal static GdnLayerBuffers UploadGdnLayer(
@@ -645,7 +694,8 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
         nint srcPtr, QuantizationType qt, int outputDim, int inputDim,
         bool forceF32,
         out QuantizationType deviceQuantType,
-        out long uploadedBytes)
+        out long uploadedBytes,
+        bool importTried = false)
     {
         long elems = (long)outputDim * inputDim;
         long sourceBytes = Dequantize.RowByteSize(inputDim, qt) * outputDim;
@@ -673,7 +723,7 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
 
         // An F32 source reaches the device byte-for-byte even on the "widening" arm —
         // there is nothing to widen — so it is an import candidate too (#508).
-        if (qt == QuantizationType.F32
+        if (qt == QuantizationType.F32 && !importTried   // importTried: the caller already offered it to every import tier (#2082)
             && VulkanWeightImportPolicy.TryImport(device, srcPtr, uploadedBytes, out var importedF32))
             return importedF32!;
 

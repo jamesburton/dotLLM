@@ -110,6 +110,15 @@ internal static class VulkanWeightImportPolicy
     /// <summary>Tensors loaded straight from the GGUF into device-local memory with DirectStorage on the current load (#1304).</summary>
     public static int DirectTensorCount { get; private set; }
 
+    /// <summary>#2082: GDN gates DirectStorage loaded into a transient device buffer and a device kernel narrowed to BF16 (the F32 copy was freed at once).</summary>
+    public static int DirectNarrowedCount { get; private set; }
+
+    /// <summary>#2082: F32 source bytes of the gates counted in <see cref="DirectNarrowedCount"/> (the device keeps half of this).</summary>
+    public static long DirectNarrowedBytes { get; private set; }
+
+    /// <summary>#2082: gates DirectStorage loaded transiently whose device-side check found a value that is not exactly BF16 (kept as F32).</summary>
+    public static int DirectNarrowInexactCount { get; private set; }
+
     /// <summary>Bytes loaded with DirectStorage on the current load (#1304).</summary>
     public static long DirectBytes { get; private set; }
 
@@ -200,6 +209,9 @@ internal static class VulkanWeightImportPolicy
         ImportedTensorCount = 0;
         ImportedBytes = 0;
         DirectTensorCount = 0;
+        DirectNarrowedCount = 0;
+        DirectNarrowedBytes = 0;
+        DirectNarrowInexactCount = 0;
         DirectBytes = 0;
         FirstDirectDecline = string.Empty;
         DirectDeclinedCount = 0;
@@ -223,14 +235,15 @@ internal static class VulkanWeightImportPolicy
     /// <see cref="NoteStaged"/> so the #438 ledger stays complete.
     /// </summary>
     public static bool TryImport(
-        VulkanDevice device, nint srcPtr, long bytes, out VulkanDevice.Buffer? buf)
+        VulkanDevice device, nint srcPtr, long bytes, out VulkanDevice.Buffer? buf, bool allowDirect = true)
     {
         ArgumentNullException.ThrowIfNull(device);
         buf = null;
         ThrowIfHostOnly(srcPtr, bytes);
 
         // #1304 / #1994: the fast tier (default on Windows UMA when dstorage.dll is present). Anything it declines falls through below.
-        if (TryDirect(device, srcPtr, bytes, out buf))
+        // allowDirect = false: the caller already offered the tensor to DirectStorage (and must not have it counted as declined twice, #2082).
+        if (allowDirect && TryDirect(device, srcPtr, bytes, out buf))
             return true;
 
         // HasExternalMemoryHost also covers the #507 UMA gate indirectly: on a discrete
@@ -337,6 +350,31 @@ internal static class VulkanWeightImportPolicy
         LastFallbackReason = "direct_storage:" + FirstDirectDecline;
         return false;
     }
+
+    /// <summary>
+    /// #2082: loads a small tensor through DirectStorage into a transient device buffer (the read has landed on return). False when DirectStorage is
+    /// off, declines it, or the tensor is below the direct threshold; nothing is counted as declined (the caller falls back to the other tiers). Hand the
+    /// buffer back with <see cref="ReleaseDirectTransient"/>.
+    /// </summary>
+    internal static bool TryDirectTransient(VulkanDevice device, nint srcPtr, long bytes, out VulkanDevice.Buffer? buf)
+    {
+        buf = null;
+        ThrowIfHostOnly(srcPtr, bytes);
+        if (IsDisabled || bytes < DirectMinTensorBytes || !DirectStorage.DirectWeightStore.EnabledFor(device))
+            return false;
+        var direct = DirectStorage.DirectWeightStore.For(device);
+        return direct is not null && direct.TryLoadTransient(srcPtr, bytes, out buf);
+    }
+
+    /// <summary>Frees a buffer from <see cref="TryDirectTransient"/> together with its heap.</summary>
+    internal static void ReleaseDirectTransient(VulkanDevice device, VulkanDevice.Buffer buf)
+        => DirectStorage.DirectWeightStore.TryGet(device)?.ReleaseTransient(buf);
+
+    /// <summary>Records a gate narrowed on the device after a transient DirectStorage load (<paramref name="f32Bytes"/> = the F32 source size).</summary>
+    internal static void NoteDirectNarrowed(long f32Bytes) { DirectNarrowedCount++; DirectNarrowedBytes += f32Bytes; }
+
+    /// <summary>Records a transient gate whose device-side exactness check failed.</summary>
+    internal static void NoteDirectNarrowInexact() => DirectNarrowInexactCount++;
 
     /// <summary>
     /// DirectStorage-only load for a contiguous source range that is not a single weight tensor, namely a fused MoE expert bank

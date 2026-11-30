@@ -157,24 +157,81 @@ public sealed unsafe class GdnGateNarrowingTests
     public void ParseMode_IsTriState(string? value, GdnGateNarrowing.Mode expected)
         => Assert.Equal(expected, GdnGateNarrowing.ParseMode(value));
 
-    // (mode, isF32, even, exact, importAccepted) -> narrow. Written out as a table, not re-derived from the implementation's expression.
+    /// <summary>Scripted uploader: records every call so the policy's sequencing, not just its result, can be asserted.</summary>
+    private sealed class FakeUploader(GdnGateNarrowing.DirectResult direct, bool alias, bool exact) : GdnGateNarrowing.IGateUploader<string>
+    {
+        public readonly List<string> Calls = [];
+
+        public GdnGateNarrowing.DirectResult TryDirectNarrow(out string? narrowed)
+        {
+            Calls.Add("direct");
+            narrowed = direct == GdnGateNarrowing.DirectResult.Narrowed ? "device-bf16" : null;
+            return direct;
+        }
+
+        public bool TryHostAlias(out string? a) { Calls.Add("alias"); a = alias ? "alias-f32" : null; return alias; }
+
+        public bool IsExactlyBf16() { Calls.Add("exact?"); return exact; }
+
+        public string HostNarrow() { Calls.Add("hostNarrow"); return "host-bf16"; }
+
+        public string KeepF32(bool importTried) { Calls.Add(importTried ? "keepF32(importTried)" : "keepF32"); return "f32"; }
+    }
+
+    private static (string Buf, GdnGateNarrowing.UploadKind Kind, string Calls) Run(GdnGateNarrowing.Mode mode, bool isF32, bool even,
+        GdnGateNarrowing.DirectResult direct, bool alias, bool exact)
+    {
+        var u = new FakeUploader(direct, alias, exact);
+        string buf = GdnGateNarrowing.Upload(mode, isF32, even, u, out var kind);
+        return (buf, kind, string.Join(",", u.Calls));
+    }
+
+    private const GdnGateNarrowing.DirectResult Dec = GdnGateNarrowing.DirectResult.Declined;
+    private const GdnGateNarrowing.DirectResult Nar = GdnGateNarrowing.DirectResult.Narrowed;
+    private const GdnGateNarrowing.DirectResult Inx = GdnGateNarrowing.DirectResult.Inexact;
+
+    // Off / non-F32 / odd rows: straight to the normal upload, no probing of any tier.
     [Theory]
-    // Auto: narrow only where the import declined the F32 original
-    [InlineData(GdnGateNarrowing.Mode.Auto, true, true, true, false, true)]
-    [InlineData(GdnGateNarrowing.Mode.Auto, true, true, true, true, false)]
-    // Force: narrow even an aliased original
-    [InlineData(GdnGateNarrowing.Mode.Force, true, true, true, false, true)]
-    [InlineData(GdnGateNarrowing.Mode.Force, true, true, true, true, true)]
-    // Off: never
-    [InlineData(GdnGateNarrowing.Mode.Off, true, true, true, false, false)]
-    [InlineData(GdnGateNarrowing.Mode.Off, true, true, true, true, false)]
-    // Preconditions hold in every mode
-    [InlineData(GdnGateNarrowing.Mode.Force, false, true, true, false, false)]
-    [InlineData(GdnGateNarrowing.Mode.Force, true, false, true, false, false)]
-    [InlineData(GdnGateNarrowing.Mode.Force, true, true, false, false, false)]
-    [InlineData(GdnGateNarrowing.Mode.Auto, false, true, true, false, false)]
-    [InlineData(GdnGateNarrowing.Mode.Auto, true, false, true, false, false)]
-    [InlineData(GdnGateNarrowing.Mode.Auto, true, true, false, false, false)]
-    public void ShouldNarrow_PolicyTable(GdnGateNarrowing.Mode mode, bool isF32, bool even, bool exact, bool imported, bool expected)
-        => Assert.Equal(expected, GdnGateNarrowing.ShouldNarrow(mode, isF32, even, exact, imported));
+    [InlineData(GdnGateNarrowing.Mode.Off, true, true)]
+    [InlineData(GdnGateNarrowing.Mode.Auto, false, true)]
+    [InlineData(GdnGateNarrowing.Mode.Auto, true, false)]
+    [InlineData(GdnGateNarrowing.Mode.Force, false, true)]
+    [InlineData(GdnGateNarrowing.Mode.Force, true, false)]
+    public void Preconditions_KeepF32_WithoutProbing(GdnGateNarrowing.Mode mode, bool isF32, bool even)
+    {
+        var r = Run(mode, isF32, even, Nar, alias: true, exact: true);
+        Assert.Equal(("f32", GdnGateNarrowing.UploadKind.KeptF32, "keepF32"), r);
+    }
+
+    // Force narrows on the host and must NOT offer the tensor to DirectStorage or the alias tier first.
+    [Fact]
+    public void Force_NarrowsOnHost_WithoutOfferingAnyImportTier()
+        => Assert.Equal(("host-bf16", GdnGateNarrowing.UploadKind.HostNarrowed, "exact?,hostNarrow"), Run(GdnGateNarrowing.Mode.Force, true, true, Nar, alias: true, exact: true));
+
+    [Fact]
+    public void Force_InexactTensor_KeepsF32()
+        => Assert.Equal(("f32", GdnGateNarrowing.UploadKind.KeptF32, "exact?,keepF32"), Run(GdnGateNarrowing.Mode.Force, true, true, Nar, alias: true, exact: false));
+
+    // Auto: DirectStorage first.
+    [Fact]
+    public void Auto_DirectNarrowed_StopsThere()
+        => Assert.Equal(("device-bf16", GdnGateNarrowing.UploadKind.DirectNarrowed, "direct"), Run(GdnGateNarrowing.Mode.Auto, true, true, Nar, alias: true, exact: true));
+
+    [Fact]
+    public void Auto_DirectInexact_KeepsF32_WithoutAliasProbe()
+        => Assert.Equal(("f32", GdnGateNarrowing.UploadKind.KeptF32, "direct,keepF32"), Run(GdnGateNarrowing.Mode.Auto, true, true, Inx, alias: true, exact: true));
+
+    // Auto, DirectStorage declined: an aliased tensor stays an alias (no host narrowing, no device bytes), else it is staged anyway and narrowed on the host.
+    [Fact]
+    public void Auto_HostAlias_IsKept()
+        => Assert.Equal(("alias-f32", GdnGateNarrowing.UploadKind.HostAliasKept, "direct,alias"), Run(GdnGateNarrowing.Mode.Auto, true, true, Dec, alias: true, exact: true));
+
+    [Fact]
+    public void Auto_NoImport_ExactTensor_NarrowsOnHost()
+        => Assert.Equal(("host-bf16", GdnGateNarrowing.UploadKind.HostNarrowed, "direct,alias,exact?,hostNarrow"), Run(GdnGateNarrowing.Mode.Auto, true, true, Dec, alias: false, exact: true));
+
+    // Item 7: a declined, inexact tensor is staged WITHOUT offering it to the import tiers a second time.
+    [Fact]
+    public void Auto_NoImport_InexactTensor_KeepsF32_AndDoesNotRetryImport()
+        => Assert.Equal(("f32", GdnGateNarrowing.UploadKind.KeptF32, "direct,alias,exact?,keepF32(importTried)"), Run(GdnGateNarrowing.Mode.Auto, true, true, Dec, alias: false, exact: false));
 }

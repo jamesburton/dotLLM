@@ -9,9 +9,9 @@ using Xunit.Abstractions;
 namespace DotLLM.Tests.Unit.Vulkan;
 
 /// <summary>
-/// #2082 on the real file: Bonsai 2.5 27B declares its 96 <c>ssm_alpha</c>/<c>ssm_beta</c> gates F32 although every value is exactly BF16. With the
-/// narrowing on (the default) the logits must be BITWISE identical to the F32-gate run, and the device must hold fewer bytes. Skips when the file
-/// (<c>DOTLLM_BONSAI_PQ2_0_GGUF</c> or the HF cache) is absent.
+/// #2082 on the real file: Bonsai 2.5 27B declares its 96 <c>ssm_alpha</c>/<c>ssm_beta</c> gates F32 although every value is exactly BF16. In every narrowing
+/// mode (off, forced host narrowing, the Auto default that narrows a DirectStorage-loaded gate on the device) the logits must be BITWISE identical to the
+/// F32-gate run; the byte accounting of each tier is asserted separately. Skips when the file (<c>DOTLLM_BONSAI_PQ2_0_GGUF</c> or the HF cache) is absent.
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection("VulkanKernels")]

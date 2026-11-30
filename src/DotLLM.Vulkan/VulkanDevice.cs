@@ -3452,6 +3452,7 @@ public sealed class VulkanDevice : IDisposable
             lock (_queueLock) VulkanApi.vkDeviceWaitIdle(_device);
         }
 
+        DotLLM.Vulkan.Kernels.GdnGateNarrowF32Kernel.Forget(this);
         DotLLM.Vulkan.DirectStorage.DirectWeightStore.Forget(this);
 
         // #369: vkDestroyDevice/vkDestroyInstance are the teardown half of

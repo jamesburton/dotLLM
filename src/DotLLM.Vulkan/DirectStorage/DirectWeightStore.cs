@@ -126,6 +126,8 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         public required VulkanDevice.Buffer Slab;
         public long Used;
         public bool Dedicated;
+        public bool Transient;
+        public VulkanDevice.Buffer? TransientBuffer;
 
         /// <summary>Drops the D3D12 heap + resource (idempotent). Vulkan's import holds its own reference to the allocation.</summary>
         public void ReleaseD3d()
@@ -288,7 +290,29 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     /// <param name="srcPtr">Address of the tensor inside an open <see cref="GgufFile"/>'s mapping.</param>
     /// <param name="bytes">Tensor size in bytes (as stored in the file).</param>
     /// <param name="buf">The tensor's device buffer; its size is <paramref name="bytes"/> rounded up to a uint.</param>
-    internal bool TryLoad(nint srcPtr, long bytes, out VulkanDevice.Buffer? buf)
+    internal bool TryLoad(nint srcPtr, long bytes, out VulkanDevice.Buffer? buf) => TryLoadCore(srcPtr, bytes, transient: false, out buf);
+
+    /// <summary>
+    /// Loads a small tensor into a TRANSIENT, exactly-sized device buffer of its own (never a shared slab) and waits for the read to land, so the caller can
+    /// run a device kernel on it straight away. The caller must hand the buffer back to <see cref="ReleaseTransient"/>; the heap is then freed at once,
+    /// not at <see cref="Seal"/> and not as slab slack. Not counted in <see cref="LoadedTensorCount"/>. Used to narrow GDN gates on the device (#2082).
+    /// </summary>
+    internal bool TryLoadTransient(nint srcPtr, long bytes, out VulkanDevice.Buffer? buf) => TryLoadCore(srcPtr, bytes, transient: true, out buf);
+
+    /// <summary>Frees a buffer from <see cref="TryLoadTransient"/> and its heap (immediately; this store's reference is dropped too).</summary>
+    internal void ReleaseTransient(VulkanDevice.Buffer buf)
+    {
+        Heap? owner = null;
+        foreach (var h in _heaps)
+            if (h.Transient && ReferenceEquals(h.TransientBuffer, buf)) { owner = h; break; }
+        buf.Dispose();                       // drops the sub-buffer's slab reference
+        if (owner is null) return;
+        _heaps.Remove(owner);
+        owner.ReleaseD3d();
+        owner.Slab.ReleaseSlabRef();         // this store's reference: the VkDeviceMemory is freed here
+    }
+
+    private bool TryLoadCore(nint srcPtr, long bytes, bool transient, out VulkanDevice.Buffer? buf)
     {
         buf = null;
         if (_disposed || Failed) return Decline("store_unavailable");
@@ -315,7 +339,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         }
 
         // Place it: a dedicated, exactly-sized heap for big tensors; otherwise first fit in the open slab.
-        var sub = Place(padded, out string placeWhy);
+        var sub = transient ? PlaceTransient(padded, out string placeWhy) : Place(padded, out placeWhy);
         if (sub is null) return Decline(placeWhy);
         var (heap, subBuffer, offset) = sub.Value;
 
@@ -349,6 +373,16 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         DStorageNative.Submit(_dsQueue);
         if (s_trace && D3dNative.GetDeviceRemovedReason(_d3dDevice) != 0)
             Console.Error.WriteLine($"[ds-mem] DEVICE REMOVED right after enqueue of {bytes >> 20} MiB: {Diagnose()}");
+
+        if (transient)
+        {
+            WaitAll();                       // the caller reads it on the device right away
+            heap.Transient = true;
+            heap.TransientBuffer = subBuffer;
+            LastFallbackReason = string.Empty;
+            buf = subBuffer;
+            return true;
+        }
 
         LoadedTensorCount++;
         LoadedBytes += bytes;
@@ -388,6 +422,12 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         if (qr < 0) { why = $"CreateQueue(0x{qr:X8})"; _dsQueue = 0; return false; }
         _pendingRequests = 0;
         return true;
+    }
+
+    private (Heap Heap, VulkanDevice.Buffer Buffer, long Offset)? PlaceTransient(long padded, out string why)
+    {
+        var heap = OpenHeap(AlignUp(padded, HeapAlignment), dedicated: true, out why);
+        return heap is null ? null : CarveSubBuffer(heap, padded, out why);
     }
 
     private (Heap Heap, VulkanDevice.Buffer Buffer, long Offset)? Place(long padded, out string why)

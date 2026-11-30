@@ -51,17 +51,93 @@ public static class GdnGateNarrowing
     /// <summary>Parses a tri-state environment value: <c>"1"</c> = <see cref="Mode.Force"/>, <c>"0"</c> = <see cref="Mode.Off"/>, anything else (including unset) = <see cref="Mode.Auto"/>.</summary>
     public static Mode ParseMode(string? value) => value switch { "1" => Mode.Force, "0" => Mode.Off, _ => Mode.Auto };
 
+    /// <summary>Outcome of the device-side narrowing attempt on a gate DirectStorage loaded into a transient buffer.</summary>
+    public enum DirectResult
+    {
+        /// <summary>DirectStorage is off, declined the tensor, or the tensor is below its threshold: nothing was loaded.</summary>
+        Declined,
+
+        /// <summary>Loaded, every value was exactly BF16, and the narrowed BF16 buffer was produced (the transient F32 copy is freed).</summary>
+        Narrowed,
+
+        /// <summary>Loaded, but a value was not exactly BF16 (transient copy freed): the gate stays F32.</summary>
+        Inexact,
+    }
+
+    /// <summary>What <see cref="Upload{TBuf}"/> did.</summary>
+    public enum UploadKind
+    {
+        /// <summary>Kept as F32 through the normal upload (any tier).</summary>
+        KeptF32,
+
+        /// <summary>Kept as F32 because the zero-copy host import aliased it (costs no device memory).</summary>
+        HostAliasKept,
+
+        /// <summary>Narrowed on the host and staged (the F32 original was not going to be an alias).</summary>
+        HostNarrowed,
+
+        /// <summary>Loaded by DirectStorage into a transient device buffer and narrowed by a device kernel (no host copy).</summary>
+        DirectNarrowed,
+    }
+
+    /// <summary>The device-specific steps of one gate upload, so the policy that sequences them is testable without a device.</summary>
+    /// <typeparam name="TBuf">The device buffer type.</typeparam>
+    public interface IGateUploader<TBuf> where TBuf : class
+    {
+        /// <summary>DirectStorage into a transient device buffer, exactness check and BF16 narrowing on the device; frees the transient copy.</summary>
+        DirectResult TryDirectNarrow(out TBuf? narrowed);
+
+        /// <summary>Offers the F32 tensor to the zero-copy host import only (never DirectStorage); true when it is aliased.</summary>
+        bool TryHostAlias(out TBuf? alias);
+
+        /// <summary>Host-side exactness check of the F32 source.</summary>
+        bool IsExactlyBf16();
+
+        /// <summary>Narrows on the host and uploads a staged BF16 copy (also counts the F32 source as staged).</summary>
+        TBuf HostNarrow();
+
+        /// <summary>The normal F32 upload; <paramref name="importTried"/> says the import tiers were already offered the tensor and must not be asked again.</summary>
+        TBuf KeepF32(bool importTried);
+    }
+
     /// <summary>
-    /// The narrowing decision, separate from any device so it can be unit-tested. Only an F32 tensor with an even row length whose values are all exactly
-    /// BF16 can narrow; then <see cref="Mode.Force"/> always does, <see cref="Mode.Auto"/> only when the import declined the F32 original, and
-    /// <see cref="Mode.Off"/> never.
+    /// The narrowing policy (#2082), device-free. Only an F32 tensor with an even row length can narrow. <see cref="Mode.Off"/> keeps F32;
+    /// <see cref="Mode.Force"/> narrows an exactly-BF16 tensor on the host regardless of any import. <see cref="Mode.Auto"/> (the default) never costs device
+    /// memory and never adds a host bounce: DirectStorage is tried first (transient load, device narrowing); a tensor the zero-copy host import aliases is
+    /// kept as the alias; a tensor that would be staged anyway is narrowed on the host.
     /// </summary>
-    /// <param name="mode">Policy.</param>
-    /// <param name="isF32">The tensor is declared F32.</param>
-    /// <param name="evenRowLength">The contraction axis is even (two BF16 per word).</param>
-    /// <param name="exactlyBf16">Every value is exactly BF16 (<see cref="IsExactlyBf16"/>).</param>
-    /// <param name="importAccepted">The zero-copy import / direct storage took the F32 tensor (it would be an alias, not a copy).</param>
-    /// <returns>True to upload the tensor as BF16.</returns>
-    public static bool ShouldNarrow(Mode mode, bool isF32, bool evenRowLength, bool exactlyBf16, bool importAccepted)
-        => mode != Mode.Off && isF32 && evenRowLength && exactlyBf16 && (mode == Mode.Force || !importAccepted);
+    /// <returns>The uploaded buffer.</returns>
+    public static TBuf Upload<TBuf>(Mode mode, bool isF32, bool evenRowLength, IGateUploader<TBuf> u, out UploadKind kind) where TBuf : class
+    {
+        if (mode == Mode.Off || !isF32 || !evenRowLength)
+        {
+            kind = UploadKind.KeptF32;
+            return u.KeepF32(importTried: false);
+        }
+        if (mode == Mode.Force)
+        {
+            if (u.IsExactlyBf16()) { kind = UploadKind.HostNarrowed; return u.HostNarrow(); }
+            kind = UploadKind.KeptF32;
+            return u.KeepF32(importTried: false);
+        }
+
+        // Auto
+        switch (u.TryDirectNarrow(out var narrowed))
+        {
+            case DirectResult.Narrowed:
+                kind = UploadKind.DirectNarrowed;
+                return narrowed!;
+            case DirectResult.Inexact:
+                kind = UploadKind.KeptF32;
+                return u.KeepF32(importTried: false);   // DirectStorage already took this tensor once; the normal path loads it persistently
+        }
+        if (u.TryHostAlias(out var alias))
+        {
+            kind = UploadKind.HostAliasKept;
+            return alias!;
+        }
+        if (u.IsExactlyBf16()) { kind = UploadKind.HostNarrowed; return u.HostNarrow(); }
+        kind = UploadKind.KeptF32;
+        return u.KeepF32(importTried: true);
+    }
 }

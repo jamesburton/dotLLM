@@ -4860,6 +4860,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             AdmitDeviceGrowth(elems * sizeof(float), $"GDN gate BF16->F32 scratch ({elems:N0} elements)");
             _gateWidenScratch = AllocDevice(elems * sizeof(float));
             _gateWidenScratchElems = elems;
+            // CLAUDE.md rule 2: a widened scratch is an expansion; log its byte cost (bounded, grow-only, one gate at a time).
+            Console.Error.WriteLine(
+                $"[dotLLM.Cuda] GDN gates are stored BF16 (DOTLLM_CUDA_GDN_GATE_BF16_NARROW=1) and widened per call into an F32 scratch: {elems * sizeof(float):N0} bytes " +
+                $"({elems:N0} elements, grow-only, one gate at a time) (issue #2082).");
         }
         nint streamH = _stream.Handle;
         _kernels.LaunchDequantToF32(weightBf16, QuantizationType.BF16, _gateWidenScratch, checked((int)elems), streamH);
@@ -5677,15 +5681,17 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         if (!narrow)
             return UploadRawTensor(dataBase, desc, allocs);
         long count = desc.Shape.ElementCount;
-        ushort[] host = new ushort[count];
-        fixed (ushort* p = host)
+        // Aligned native scratch, never a managed array (CLAUDE.md memory rules); freed as soon as the copy is on the device.
+        nint host = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)(count * sizeof(ushort)), 64);
+        try
         {
-            GdnGateNarrowing.NarrowToBf16(dataBase.Of(desc), p, count);
+            GdnGateNarrowing.NarrowToBf16(dataBase.Of(desc), (ushort*)host, count);
             nint device = AllocDevice(count * sizeof(ushort), allocs);
-            CopyHtoD(device, (nint)p, count * sizeof(ushort));
+            CopyHtoD(device, host, count * sizeof(ushort));
             qt = QuantizationType.BF16;
             return device;
         }
+        finally { System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)host); }
     }
 
     private static nint UploadRawTensor(GgufDataBase dataBase, GgufTensorDescriptor desc, List<nint>? allocs = null)
