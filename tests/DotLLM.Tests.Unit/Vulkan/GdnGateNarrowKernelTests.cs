@@ -86,6 +86,44 @@ public sealed class GdnGateNarrowKernelTests
         Assert.Null(kernel!.TryNarrow(src, v.Length));
     }
 
+    // The batch entry point (the one the model load uses): one command buffer, one flag word per gate. Gates 0 and 2 are exact, 1 / 3 / 4 are not (bit 0 only,
+    // bit 15 only, bit 3), so a verdict taken from the wrong flag word (or one shared word) is caught.
+    [SkippableFact]
+    public void Batch_PerGateFlagWords_AndBitExactResults()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out _);
+        float[][] gates = [Exact(2 * 100, 11), Exact(2 * 100, 12), Exact(2 * 300, 13), Exact(2 * 100, 14), Exact(2 * 100, 15)];
+        gates[1][199] = 1.0f + MathF.Pow(2, -23);
+        gates[3][0] = 1.0f + MathF.Pow(2, -8);
+        gates[4][77] = 1.0f + MathF.Pow(2, -20);
+        using var device = VulkanDevice.Create();
+        var kernel = GdnGateNarrowF32Kernel.For(device);
+        Skip.If(kernel is null, "gdn_gate_narrow_f32_bf16.spv not found (rebuild).");
+        var srcs = gates.Select(g => Upload(device, g)).ToList();
+        try
+        {
+            var results = new GdnGateNarrowF32Kernel.NarrowResult[gates.Length];
+            var narrowed = new VulkanDevice.Buffer?[gates.Length];
+            kernel!.TryNarrowBatch(srcs, gates.Select(g => (long)g.Length).ToList(), null, null, results, narrowed);
+            Assert.Equal([GdnGateNarrowF32Kernel.NarrowResult.Narrowed, GdnGateNarrowF32Kernel.NarrowResult.Inexact, GdnGateNarrowF32Kernel.NarrowResult.Narrowed,
+                GdnGateNarrowF32Kernel.NarrowResult.Inexact, GdnGateNarrowF32Kernel.NarrowResult.Inexact], results);
+            foreach (int g in new[] { 0, 2 })
+            {
+                Assert.NotNull(narrowed[g]);
+                var words = new float[gates[g].Length / 2];
+                device.Download(narrowed[g]!, words);
+                for (int i = 0; i < gates[g].Length; i += 2)
+                {
+                    uint expect = (BitConverter.SingleToUInt32Bits(gates[g][i]) >> 16) | (BitConverter.SingleToUInt32Bits(gates[g][i + 1]) & 0xFFFF0000u);
+                    Assert.Equal(expect, BitConverter.SingleToUInt32Bits(words[i / 2]));
+                }
+                narrowed[g]!.Dispose();
+            }
+            foreach (int g in new[] { 1, 3, 4 }) Assert.Null(narrowed[g]);
+        }
+        finally { foreach (var b in srcs) b.Dispose(); }
+    }
+
     [SkippableFact]
     public void Inexact_MakesTheUploadPolicyKeepF32()
     {
