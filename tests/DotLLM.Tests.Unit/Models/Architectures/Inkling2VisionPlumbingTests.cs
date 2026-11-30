@@ -401,6 +401,47 @@ public sealed class Inkling2VisionPlumbingTests
         Assert.NotNull(gen.Generate("3 9", new InferenceOptions { MaxTokens = 1, Images = [emb], ImagePlaceholderTokenId = 9 }));
     }
 
+    /// <summary>An image model that applies adapters (<see cref="IImageInputModel.SupportsImageLora"/>): records the adapter every forward received (issue #2097).</summary>
+    private sealed class LoraImageStubModel : IModel, IImageInputModel
+    {
+        private readonly ImageStubModel _inner = new();
+        public readonly List<DotLLM.Core.Lora.ILoraAdapter?> ImagePrefillAdapters = [];
+        public readonly List<DotLLM.Core.Lora.ILoraAdapter?> DecodeAdapters = [];
+        public bool SupportsImageLora => true;
+        public ModelConfig Config => _inner.Config;
+        public long ComputeMemoryBytes => 0;
+        public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d) => throw new NotSupportedException();
+        public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, IKvCache? kv) { DecodeAdapters.Add(null); return _inner.Forward(t, p, d, kv); }
+        public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, IKvCache? kv, DotLLM.Core.Lora.ILoraAdapter? adapter) { DecodeAdapters.Add(adapter); return _inner.Forward(t, p, d, kv); }
+        public ITensor ForwardWithImages(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, IReadOnlyList<ImageSpan> images, IKvCache? kv, bool last)
+            => throw new InvalidOperationException("the adapter overload must be used for an image prefill that carries an adapter");
+        public ITensor ForwardWithImages(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, IReadOnlyList<ImageSpan> images, IKvCache? kv, bool last, DotLLM.Core.Lora.ILoraAdapter? adapter)
+        {
+            ImagePrefillAdapters.Add(adapter);
+            return _inner.ForwardWithImages(t, p, d, images, kv, last);
+        }
+        public void Dispose() { }
+    }
+
+    /// <summary>Issue #2097: a model that applies adapters on image prompts receives the request's adapter on the image prefill AND on every decode step after it.</summary>
+    [Fact]
+    public void Generator_PassesTheAdapterToTheImagePrefillAndTheDecodeAfterIt_WhenTheModelAppliesIt()
+    {
+        var model = new LoraImageStubModel();
+        var gen = new TextGenerator(model, new WordTokenizer(), kvCacheFactory: (cfg, size) => new SimpleKvCache(KvGeometry.FromConfig(cfg, false), size));
+        using var emb = new ImageEmbeddings(2, 1, 8, "h");
+        var adapter = new StubAdapter();
+        gen.Generate("3 9 4", new InferenceOptions { MaxTokens = 3, Temperature = 0, Images = [emb], ImagePlaceholderTokenId = 9 }, adapter: adapter);
+        Assert.Same(adapter, Assert.Single(model.ImagePrefillAdapters));
+        Assert.NotEmpty(model.DecodeAdapters);
+        Assert.All(model.DecodeAdapters, a => Assert.Same(adapter, a));
+        // control: without an adapter nothing carries one (the assertions above can fail)
+        model.ImagePrefillAdapters.Clear(); model.DecodeAdapters.Clear();
+        gen.Generate("3 9 4", new InferenceOptions { MaxTokens = 3, Temperature = 0, Images = [emb], ImagePlaceholderTokenId = 9 });
+        Assert.Null(Assert.Single(model.ImagePrefillAdapters));
+        Assert.All(model.DecodeAdapters, a => Assert.Null(a));
+    }
+
     /// <summary>An image-capable model that also offers MTP (the CPU Inkling 2 model with a DSpark drafter attached, #2039); counts the MTP states the engine opens.</summary>
     private sealed class MtpImageStubModel : IModel, IImageInputModel
     {
