@@ -9,7 +9,11 @@ namespace DotLLM.Vulkan.Kernels;
 /// <c>B</c> is <c>[N, K]</c> token-major, <c>C</c> is <c>[N, M]</c> token-major.
 /// </summary>
 /// <remarks>
-/// <b>Correctness-first, not tiled.</b> The shader is the GEMV body with a second dispatch
+/// <b>Two arms (#2096).</b> n &gt;= <see cref="TiledMinTokens"/> on a coopmat + wave64 device runs
+/// <c>matmul_ptq1_0_f32_gemm_coopmat128.comp</c> (128x128 tile, BK=32, packed blocks decoded in LDS, no expansion). The text below
+/// describes the untiled arm that remains for small slices and for devices without cooperative matrix.
+///
+/// <b>Untiled arm: correctness-first.</b> The shader is the GEMV body with a second dispatch
 /// dimension: one workgroup per (row, token) pair, so it re-reads the whole weight row once per
 /// token and moves N× the weight traffic a blocked kernel would. PQ2_0's prefill path has a
 /// register-block variant and two coopmat variants selected per device; PTQ1_0 has none of that.
@@ -33,21 +37,47 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
     public const int PTQ1_0GroupSize = QuantFormat.TernaryGroupSize;
 
     private const int PushConstantBytes = 5 * sizeof(uint); // M, K, N, blocksPerRow, tokenBase
+    private const int TiledPushConstantBytes = 6 * sizeof(uint); // + tokenEnd
+    private const int TileM = 128, TileN = 128;
+
+    /// <summary>
+    /// Smallest token slice routed to the 128x128 coopmat kernel (#2096). Below it the 128-row N tile is mostly padding and the
+    /// untiled one-workgroup-per-(row, token) kernel is cheaper; <c>DOTLLM_VK_PTQ1_TILED_MIN_N</c> overrides.
+    /// </summary>
+    internal static int TiledMinTokens { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_PTQ1_TILED_MIN_N"), out int minN) && minN >= 1 ? minN : 9;
 
     private readonly VulkanDevice _device;
     private readonly VulkanModule _module;
     private readonly ComputePipeline _pipeline;
     private readonly nint _descriptorPool;
     private readonly DescriptorSetCache _descriptorCache;
+    private readonly VulkanModule? _tiledModule;
+    private readonly ComputePipeline? _tiledPipeline;
+    private readonly nint _tiledPool;
+    private readonly DescriptorSetCache? _tiledCache;
     private bool _disposed;
 
-    private MatMulPTQ1_0GemmF32Kernel(VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool)
+    /// <summary>True when the 128x128 cooperative-matrix pipeline was created (coopmat + native wave64 + SPIR-V present, not disabled).</summary>
+    public bool HasTiledPipeline => _tiledPipeline is not null;
+
+    /// <summary>Test hook: true when the last <see cref="Record"/> dispatched the tiled kernel.</summary>
+    internal bool LastRecordWasTiled { get; private set; }
+
+    private MatMulPTQ1_0GemmF32Kernel(
+        VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool,
+        VulkanModule? tiledModule, ComputePipeline? tiledPipeline, nint tiledPool)
     {
         _device = device;
         _module = module;
         _pipeline = pipeline;
         _descriptorPool = pool;
         _descriptorCache = new DescriptorSetCache(device, pool, pipeline, buffersPerSet: 3);
+        _tiledModule = tiledModule;
+        _tiledPipeline = tiledPipeline;
+        _tiledPool = tiledPool;
+        if (tiledPipeline is not null)
+            _tiledCache = new DescriptorSetCache(device, tiledPool, tiledPipeline, buffersPerSet: 3);
     }
 
     /// <summary>Loads <c>matmul_ptq1_0_f32_gemm.spv</c> from the given directory and creates the pipeline.</summary>
@@ -78,19 +108,50 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
         }
 
         nint pool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: 3);
-        return new MatMulPTQ1_0GemmF32Kernel(device, module, pipeline, pool);
+
+        // #2096: tiled 128x128 coopmat arm. Needs VK_KHR_cooperative_matrix and a native 64-wide subgroup (the shader indexes a 2x2
+        // grid of NSG=4 wave64 subgroups by gl_SubgroupID; on a wave32 device the 256-thread group holds 8 subgroups and ids 4..7
+        // would read/write out of bounds -- the same gate the PQ2_0 ladder variants carry). DOTLLM_VK_PTQ1_GEMM_LEGACY=1 disables it.
+        VulkanModule? tiledModule = null;
+        ComputePipeline? tiledPipeline = null;
+        nint tiledPool = 0;
+        string tiledPath = Path.Combine(spvDir, "matmul_ptq1_0_f32_gemm_coopmat128.spv");
+        if (Environment.GetEnvironmentVariable("DOTLLM_VK_PTQ1_GEMM_LEGACY") != "1"
+            && device.HasCooperativeMatrix && device.SubgroupSize == 64 && File.Exists(tiledPath))
+        {
+            tiledModule = VulkanModule.LoadFromFile(device, tiledPath);
+            try
+            {
+                Span<VkDescriptorBinding> tb = stackalloc VkDescriptorBinding[3];
+                tb[0] = new VkDescriptorBinding(0);
+                tb[1] = new VkDescriptorBinding(1);
+                tb[2] = new VkDescriptorBinding(2);
+                tiledPipeline = tiledModule.CreateComputePipeline(
+                    entryPoint: "main", bindings: tb, pushConstantBytes: TiledPushConstantBytes);
+                tiledPool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: 3);
+            }
+            catch
+            {
+                tiledPipeline?.Dispose();
+                tiledModule.Dispose();
+                tiledModule = null;
+                tiledPipeline = null;
+            }
+        }
+
+        return new MatMulPTQ1_0GemmF32Kernel(device, module, pipeline, pool, tiledModule, tiledPipeline, tiledPool);
     }
 
-    internal void InvalidateDescriptorCache() => _descriptorCache.Reset();
+    internal void InvalidateDescriptorCache() { _descriptorCache.Reset(); _tiledCache?.Reset(); }
 
     /// <summary>Dispatches the GEMM synchronously.</summary>
     public void Launch(
         VulkanDevice.Buffer weightsPTQ1_0, VulkanDevice.Buffer inputB, VulkanDevice.Buffer outputC,
-        int m, int k, int n)
+        int m, int k, int n, bool forceUntiled = false)
     {
         using var ctx = _device.CreateSubmitContext();
         ctx.Begin();
-        Record(ctx.CommandBuffer, weightsPTQ1_0, inputB, outputC, m, k, n);
+        Record(ctx.CommandBuffer, weightsPTQ1_0, inputB, outputC, m, k, n, forceUntiled: forceUntiled);
         ctx.SubmitAndWait();
     }
 
@@ -98,7 +159,7 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
     public unsafe void Record(
         nint cmdBuf,
         VulkanDevice.Buffer weightsPTQ1_0, VulkanDevice.Buffer inputB, VulkanDevice.Buffer outputC,
-        int m, int k, int n, int tokenBase = 0, int tokenCount = -1)
+        int m, int k, int n, int tokenBase = 0, int tokenCount = -1, bool forceUntiled = false)
     {
         if (tokenCount < 0) tokenCount = n - tokenBase;
         if (tokenBase < 0 || tokenCount <= 0 || tokenBase + tokenCount > n)
@@ -123,12 +184,32 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
             throw new ArgumentException("Output buffer too small.", nameof(outputC));
 
         Span<nint> buffers = stackalloc nint[3] { weightsPTQ1_0.Handle, inputB.Handle, outputC.Handle };
-        nint descriptorSet = _descriptorCache.GetOrCreate(buffers);
 
-        VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Pipeline);
+        bool tiled = _tiledPipeline is not null && !forceUntiled && tokenCount >= TiledMinTokens;
+        LastRecordWasTiled = tiled;
+        ComputePipeline pipe = tiled ? _tiledPipeline! : _pipeline;
+        nint descriptorSet = (tiled ? _tiledCache! : _descriptorCache).GetOrCreate(buffers);
+
+        VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, pipe.Pipeline);
         VulkanApi.vkCmdBindDescriptorSets(
-            cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Layout,
+            cmdBuf, VkPipelineBindPoint.Compute, pipe.Layout,
             0, 1, descriptorSet, 0, 0);
+
+        if (tiled)
+        {
+            Span<uint> tpc = stackalloc uint[6]
+            {
+                (uint)m, (uint)k, (uint)n, (uint)blocksPerRow, (uint)tokenBase, (uint)(tokenBase + tokenCount),
+            };
+            fixed (uint* pcPtr = tpc)
+            {
+                VulkanApi.vkCmdPushConstants(
+                    cmdBuf, pipe.Layout, VkShaderStageFlags.Compute,
+                    0, TiledPushConstantBytes, (nint)pcPtr);
+            }
+            VulkanApi.vkCmdDispatch(cmdBuf, (uint)((m + TileM - 1) / TileM), (uint)((tokenCount + TileN - 1) / TileN), 1);
+            return;
+        }
 
         Span<uint> pc = stackalloc uint[5]
         {
@@ -141,7 +222,7 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
         fixed (uint* pcPtr = pc)
         {
             VulkanApi.vkCmdPushConstants(
-                cmdBuf, _pipeline.Layout, VkShaderStageFlags.Compute,
+                cmdBuf, pipe.Layout, VkShaderStageFlags.Compute,
                 0, PushConstantBytes, (nint)pcPtr);
         }
 
@@ -158,5 +239,9 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
             VulkanApi.vkDestroyDescriptorPool(_device.Handle, _descriptorPool, 0);
         _pipeline.Dispose();
         _module.Dispose();
+        if (_tiledPool != 0)
+            VulkanApi.vkDestroyDescriptorPool(_device.Handle, _tiledPool, 0);
+        _tiledPipeline?.Dispose();
+        _tiledModule?.Dispose();
     }
 }

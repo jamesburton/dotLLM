@@ -1,0 +1,208 @@
+#version 450
+// PTQ1_0 (PrismML Bonsai dense-trit ternary) prefill GEMM, 128x128 cooperative-matrix tile (#2096).
+//
+//   C[t, m] = sum_g scale(m,g) * sum_{e in group g} trit(m,g,e) * B[t, 128*g + e]
+//
+// REPLACES the untiled one-workgroup-per-(row, token) kernel (matmul_ptq1_0_f32_gemm.comp) for n > 8.
+// That kernel re-reads and re-unpacks the whole weight row once per token (layer submissions ~1 s at 512
+// rows, ~2 s at 1024). This one follows the PQ2_0 ladder (matmul_pq2_0_f32_gemm_ladder.glsl, #439): BM=BN=128,
+// BK=32, four wave64 subgroups in a 2x2 grid each owning a 64x64 warp tile = 4x4 coopmat fragments, F16
+// operands into an F32 accumulator. Weights are read PACKED and decoded in LDS inside the tile load (no
+// expanded copy anywhere), so the per-weight unpack cost is paid once per N-tile (M*K*N/BN), not once per
+// token.
+//
+// WHY THE F16 A OPERAND IS EXACT (same argument as PQ2_0): the group scale is stored as binary16 and the trit
+// is exactly {-1,0,+1}, so the staged product {-scale, +0, +scale} is a sign flip or a zero. Only the
+// activation cast to F16 loses precision.
+//
+// WEIGHT LAYOUT (28-byte group = 7 uint words, so every group is word-aligned; see matmul_ptq1_0_f32_gemv.comp):
+//   bytes  0..15 : 5 trits each, byte gp -> elements gp,    gp+16, ..., gp+64      (0..79)
+//   bytes 16..23 : 5 trits each, byte gp -> elements 80+(gp-16) + 8n               (80..119)
+//   bytes 24..25 : 4 trits each, byte gp -> elements 120+(gp-24) + 2n              (120..127)
+//   bytes 26..27 : binary16 group scale (LAST, unlike PQ2_0)
+// The base-3 recurrence  t_n = (v*3)>>8 ; v = (v*3)&255  has the closed form
+//   v_n = (byte * 3^n) & 255 ,  t_n = (v_n * 3) >> 8      (mod-256 arithmetic is a ring)
+// so each trit decodes independently of the others -- no serial dependency chain.
+//
+// STAGING: per group the tile's 128 rows x 7 words are copied to LDS once (sharedW); each of the four BK=32
+// K-slices of the group then decodes its 128x32 A tile out of LDS. Invalid rows (m >= M) stage zero words
+// and therefore a ZERO scale, so their A tile is exactly zero without a branch.
+//
+// SLICING (tokens): tokenBase/tokenEnd let a long all-row LM head be split across submissions, like the untiled
+// kernel's tokenBase. Dispatch Y = ceil((tokenEnd-tokenBase)/128); N stays the total (B/C strides).
+//
+// Requires native wave64 (4 subgroups x 64 = 256 threads, 2x2 grid indexed by gl_SubgroupID); the host gates on it.
+
+#extension GL_KHR_cooperative_matrix      : require
+#extension GL_KHR_memory_scope_semantics  : require
+#extension GL_KHR_shader_subgroup_basic   : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage    : require
+#extension GL_EXT_control_flow_attributes : require
+
+#define BM 128
+#define BN 128
+#define WM 64
+#define WN 64
+#define NSG 4
+#define WAVE 64
+#define BLOCK_SIZE (NSG * WAVE)
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufW { uint  weight[]; }; // PTQ1_0 blob (28 B groups = 7 words)
+layout(set = 0, binding = 1, std430) readonly  buffer BufB { vec4  b4[]; };     // [N*K], K % 128 == 0 so vec4-aligned
+layout(set = 0, binding = 2, std430) writeonly buffer BufC { float c[]; };      // [N*M]
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint K;
+    uint N;
+    uint blocksPerRow;   // = K / 128
+    uint tokenBase;      // first token of this dispatch
+    uint tokenEnd;       // one past the last token of this dispatch (<= N)
+} pc;
+
+const uint TM = 16u, TN = 16u, TK = 16u;
+const uint BK = 32u;
+const uint PAD = 8u;
+const uint STRIDE = BK + PAD;          // 40 f16 = 80 B per staged row (bank-conflict padding, as the PQ2_0 ladder)
+const uint GROUP_WORDS = 7u;           // 28 bytes
+const uint SG_ROWS     = BM / WM;
+const uint CMS_PER_ROW = WM / TM;
+const uint CMS_PER_COL = WN / TN;
+const uint B_VEC4_PER_THR = (BN * BK / 4u) / BLOCK_SIZE;   // 4
+const float16_t FS_ZERO = float16_t(0.0);
+
+const uint POW3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+
+shared float16_t sharedA[BM * STRIDE];
+shared float16_t sharedB[BN * STRIDE];
+shared uint      sharedW[BM * GROUP_WORDS];
+shared float     storeStage[NSG * TM * TN];
+
+void main() {
+    uint mBase = gl_WorkGroupID.x * BM;
+    uint tBase = pc.tokenBase + gl_WorkGroupID.y * BN;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint aRow = tid & (BM - 1u);        // weight row this thread unpacks (0..127)
+    uint aHalf = tid >> 7u;             // wave-uniform: threads 0..127 take slice positions 0..15, 128..255 take 16..31
+
+    uint warp_i = gl_SubgroupID;
+    uint warp_r = warp_i % SG_ROWS;
+    uint warp_c = warp_i / SG_ROWS;
+
+    coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> sums[CMS_PER_ROW * CMS_PER_COL];
+    [[unroll]] for (uint i = 0u; i < CMS_PER_ROW * CMS_PER_COL; i++)
+        sums[i] = coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint g = 0u; g < pc.blocksPerRow; g++) {
+        // ---- 0. Stage the group's 7 words for all 128 rows. ----
+        for (uint idx = tid; idx < BM * GROUP_WORDS; idx += BLOCK_SIZE) {
+            uint r = idx / GROUP_WORDS;
+            uint w = idx - r * GROUP_WORDS;
+            uint mG = mBase + r;
+            sharedW[idx] = (mG < pc.M) ? weight[(mG * pc.blocksPerRow + g) * GROUP_WORDS + w] : 0u;
+        }
+        barrier();
+
+        uint wBase = aRow * GROUP_WORDS;
+        float scale = unpackHalf2x16(sharedW[wBase + 6u] >> 16u).x;
+        float16_t fsPos = float16_t(scale);
+        float16_t fsNeg = -fsPos;
+
+        [[unroll]] for (uint s = 0u; s < 4u; s++) {
+            uint kBase = g * 128u + s * BK;
+
+            // ---- 1. Stage sharedB[BN, BK] as F16 (vec4 global loads). ----
+            for (uint i = 0u; i < B_VEC4_PER_THR; i++) {
+                uint idx4 = i * BLOCK_SIZE + tid;
+                uint row = idx4 >> 3u;              // 8 vec4 per 32-element row
+                uint col = (idx4 & 7u) << 2u;
+                uint tG = tBase + row;
+                vec4 v = (tG < pc.tokenEnd) ? b4[(tG * pc.K + kBase + col) >> 2u] : vec4(0.0);
+                uint o = row * STRIDE + col;
+                sharedB[o]      = float16_t(v.x);
+                sharedB[o + 1u] = float16_t(v.y);
+                sharedB[o + 2u] = float16_t(v.z);
+                sharedB[o + 3u] = float16_t(v.w);
+            }
+
+            // ---- 2. Decode sharedA[BM, BK]: 16 elements per thread. ----
+            for (uint k = 0u; k < 16u; k++) {
+                uint p = aHalf * 16u + k;           // position within the slice
+                uint e = s * BK + p;                // element within the group
+                uint gp, n;
+                if (e < 80u)       { gp = e & 15u;                 n = e >> 4u; }
+                else if (e < 120u) { uint j = e - 80u;  gp = 16u + (j & 7u); n = j >> 3u; }
+                else               { uint j = e - 120u; gp = 24u + (j & 1u); n = j >> 1u; }
+                uint byteV = (sharedW[wBase + (gp >> 2u)] >> ((gp & 3u) * 8u)) & 255u;
+                uint t = ((((byteV * POW3[n]) & 255u) * 3u) >> 8u);
+                sharedA[aRow * STRIDE + p] = (t == 1u) ? FS_ZERO : ((t == 2u) ? fsPos : fsNeg);
+            }
+
+            barrier();
+            memoryBarrierShared();
+
+            // ---- 3. BK/TK coopMatMulAdd per fragment (hoist A, sweep B). ----
+            [[unroll]] for (uint i = 0u; i < BK; i += TK) {
+                [[unroll]] for (uint cm_row = 0u; cm_row < CMS_PER_ROW; cm_row++) {
+                    coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a;
+                    coopMatLoad(cache_a, sharedA,
+                                (warp_r * WM + cm_row * TM) * STRIDE + i, STRIDE,
+                                gl_CooperativeMatrixLayoutRowMajor);
+
+                    [[unroll]] for (uint cm_col = 0u; cm_col < CMS_PER_COL; cm_col++) {
+                        coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b;
+                        coopMatLoad(cache_b, sharedB,
+                                    (warp_c * WN + cm_col * TN) * STRIDE + i, STRIDE,
+                                    gl_CooperativeMatrixLayoutColumnMajor);
+
+                        sums[cm_col * CMS_PER_ROW + cm_row] =
+                            coopMatMulAdd(cache_a, cache_b, sums[cm_col * CMS_PER_ROW + cm_row]);
+                    }
+                }
+            }
+
+            barrier();
+        }
+    }
+
+    // ---- 4. Store. C is [N, M] row-major; ColumnMajor + stride M places sums[m,t] at t*M + m. ----
+    uint dr = mBase + warp_r * WM;
+    uint dc = tBase + warp_c * WN;
+
+    // Workgroup-uniform fast/slow decision so the staged path's barriers are in uniform control flow.
+    bool tileAllIn = (mBase + BM) <= pc.M && (tBase + BN) <= pc.tokenEnd;
+
+    if (tileAllIn) {
+        [[unroll]] for (uint cm_row = 0u; cm_row < CMS_PER_ROW; cm_row++) {
+            [[unroll]] for (uint cm_col = 0u; cm_col < CMS_PER_COL; cm_col++) {
+                coopMatStore(sums[cm_col * CMS_PER_ROW + cm_row], c,
+                             (dc + cm_col * TN) * pc.M + dr + cm_row * TM, pc.M,
+                             gl_CooperativeMatrixLayoutColumnMajor);
+            }
+        }
+    } else {
+        [[unroll]] for (uint cm_row = 0u; cm_row < CMS_PER_ROW; cm_row++) {
+            [[unroll]] for (uint cm_col = 0u; cm_col < CMS_PER_COL; cm_col++) {
+                coopMatStore(sums[cm_col * CMS_PER_ROW + cm_row], storeStage, warp_i * TM * TN, TM,
+                             gl_CooperativeMatrixLayoutColumnMajor);
+                barrier();
+                memoryBarrierShared();
+
+                // Index-derived addressing (the PQ2_0 ladder found lane-mapped scatters miscompile at NSG=4).
+                for (uint z = tid; z < NSG * TM * TN; z += BLOCK_SIZE) {
+                    uint sg = z / (TM * TN);
+                    uint zz = z % (TM * TN);
+                    uint mG = mBase + (sg % SG_ROWS) * WM + cm_row * TM + (zz % TM);
+                    uint tG = tBase + (sg / SG_ROWS) * WN + cm_col * TN + (zz / TM);
+                    if (tG < pc.tokenEnd && mG < pc.M)
+                        c[tG * pc.M + mG] = storeStage[z];
+                }
+                barrier();
+            }
+        }
+    }
+}
