@@ -150,7 +150,9 @@ public sealed class VulkanBonsai25GdnGateNarrowingIdentityTests(ITestOutputHelpe
         var force = Run(path!, "force");
         Print("off", off); Print("force", force);
         AssertEquivalent(off, force, "force vs off");
-        Assert.True(force.StagedBytes >= off.StagedBytes + GateF32Bytes, $"staged ledger {off.StagedBytes:N0} -> {force.StagedBytes:N0}");
+        // With DirectStorage on the off run stages nothing and forced narrowing stages the 96 F32 sources; when everything is staged anyway (import/DirectStorage off) both stage the same bytes.
+        if (off.StagedBytes == 0) Assert.True(force.StagedBytes >= GateF32Bytes, $"staged ledger {off.StagedBytes:N0} -> {force.StagedBytes:N0}");
+        else Assert.Equal(off.StagedBytes, force.StagedBytes);
         Assert.Equal(GateBf16Bytes - GateF32Bytes, force.AllocatedBytes - off.AllocatedBytes);   // BF16 copy replaces the F32 one in the model's own accounting
     }
 
