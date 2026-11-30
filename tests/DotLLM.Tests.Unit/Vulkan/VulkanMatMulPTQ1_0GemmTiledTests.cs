@@ -99,15 +99,17 @@ public class VulkanMatMulPTQ1_0GemmTiledTests
     }
 
     /// <summary>The slice path (tokenBase/tokenCount, as the split LM head uses): only the slice is written, nothing outside it is touched.</summary>
-    [SkippableFact]
-    public unsafe void Tiled_TokenSlice_WritesOnlyItsSlice()
+    [SkippableTheory]
+    [InlineData(300, 70, 131)]
+    [InlineData(512, 0, 200)]    // last slice tile ends inside N but past tokenEnd: must NOT take the unguarded store
+    public unsafe void Tiled_TokenSlice_WritesOnlyItsSlice(int n, int tokenBase, int tokenCount)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var device = VulkanDevice.Create();
         using var kernel = MatMulPTQ1_0GemmF32Kernel.Create(device, spvDir);
         Skip.IfNot(kernel.HasTiledPipeline, "tiled PTQ1_0 GEMM needs cooperative matrix + native wave64");
 
-        const int m = 150, k = 256, n = 300, tokenBase = 70, tokenCount = 131;
+        const int m = 150, k = 256;
         var c = Build(m, k, n, 0x20961);
         var (expected, absSum) = Reference(c, tokenBase, tokenCount);
 
