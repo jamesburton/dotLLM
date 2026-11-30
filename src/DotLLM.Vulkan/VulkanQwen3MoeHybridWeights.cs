@@ -298,7 +298,7 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
             outputW, outputDeviceQt, outputOutputDim, outputInputDim, total);
     }
 
-    /// <summary>#2082: narrowing policy of exactly-BF16 F32 GDN gates; <c>DOTLLM_VK_GDN_GATE_BF16_NARROW</c> unset = only where staged anyway, <c>1</c> = force, <c>0</c> = off.</summary>
+    /// <summary>#2082: GDN gate BF16 narrowing. Unset: a gate DirectStorage takes is narrowed on the device (no host copy), an aliased gate is kept, a staged gate is narrowed on the host; 1: force host narrowing; 0: off.</summary>
     internal static DotLLM.Models.Architectures.GdnGateNarrowing.Mode GdnGateNarrowMode { get; set; } =
         DotLLM.Models.Architectures.GdnGateNarrowing.ParseMode(Environment.GetEnvironmentVariable("DOTLLM_VK_GDN_GATE_BF16_NARROW"));
 
