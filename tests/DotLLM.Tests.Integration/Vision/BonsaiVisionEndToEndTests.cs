@@ -129,7 +129,7 @@ public sealed class BonsaiVisionEndToEndTests : IClassFixture<BonsaiTextFixture>
     /// Mean-KL bound of the text side on llama.cpp's own embeddings, per image: about 5x each image's measured floor (1.3e-4 / 7.2e-5 / 1.9e-5). One bound for the shipping
     /// gate AND the mutant test, so a mutant that passes the mutant test's bound passes the shipping gate too and vice versa.
     /// </summary>
-    internal static double TextSideBound(string name) => name switch { "news640x488" => 1e-4, "news488x640" => 2e-4, "news224x168" => 4e-4, _ => 6e-4 };
+    internal static double TextSideBound(string name) => name switch { "news640x488" => 1e-4, "news488x640" => 2e-4, "news1280x960" => 1e-4, "news224x168" => 4e-4, _ => 6e-4 };
 
     private static ImageEmbeddings OracleEmbeddings(BonsaiVisionFixtures.Oracle o)
     {
@@ -149,6 +149,7 @@ public sealed class BonsaiVisionEndToEndTests : IClassFixture<BonsaiTextFixture>
     [InlineData("news224x168")]
     [InlineData("news640x488")]
     [InlineData("news488x640")]
+    [InlineData("news1280x960")]
     public void ImagePrompt_Logits_MatchLlamaCpp(string name)
     {
         var o = BonsaiVisionFixtures.LoadOracle(name);
@@ -174,6 +175,7 @@ public sealed class BonsaiVisionEndToEndTests : IClassFixture<BonsaiTextFixture>
     [InlineData("news224x168")]
     [InlineData("news640x488")]
     [InlineData("news488x640")]
+    [InlineData("news1280x960")]
     public void OracleEmbeddings_TextSide_IsAtTheFloor(string name)
     {
         var o = BonsaiVisionFixtures.LoadOracle(name);

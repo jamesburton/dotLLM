@@ -231,6 +231,35 @@ public sealed class BonsaiVulkanVisionEncoderTests : IDisposable
         Assert.DoesNotContain(survivors, s => s is not ("GeluErf" or "PosembHalfPixel"));
     }
 
+    /// <summary>
+    /// The Vulkan tower (F16 activations) against llama.cpp run on the F32-weights mmproj (<c>control/f32-*/embd.f32</c>: no Q8_0 activation noise on either side): the sharp
+    /// instrument for the large and portrait images, where the shipped-Q8_0 gap to llama.cpp is mostly the reference's own noise (docs/INKLING2.md section 12d).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("rainbow80")]
+    [InlineData("news224x168")]
+    [InlineData("news640x488")]
+    [InlineData("news488x640")]
+    [InlineData("news1280x960")]
+    public void Embeddings_MatchLlamaCppF32Control(string name)
+    {
+        string emb = Path.Combine(BonsaiVisionFixtures.OracleDir, "control", "f32-" + name, "embd.f32");
+        Skip.If(!File.Exists(emb), "F32-weights llama.cpp control not generated");
+        var o = BonsaiVisionFixtures.LoadOracle(name);
+        var bytes = File.ReadAllBytes(emb);
+        var want = new float[bytes.Length / 4];
+        Buffer.BlockCopy(bytes, 0, want, 0, bytes.Length);
+        using var enc = Load();
+        using var g = enc.Encode(o.Image);
+        var (rel, cos) = Cmp(Floats(g), want, g.Dimension);
+        _out.WriteLine($"{name}: Vulkan vs llama.cpp F32-weights control relRMS {rel:E3} minCos {cos:F5}");
+        // Measured (F16 activations, BF16 tables): 4.2e-3 / 6.8e-2 / 1.5e-2 / 8.1e-3 / 1.2e-2. news224x168 is the chaotic image (the CPU Q8 encoder sits at 2.5e-1 against the shipped
+        // reference too); the large image is no worse than news640x488, so there is no growth with the patch count.
+        double bound = name == "news224x168" ? 1e-1 : 3e-2;
+        Assert.True(rel < bound, $"relRMS {rel} (bound {bound})");
+        Assert.True(cos > 0.97, $"min cosine {cos}");
+    }
+
     [SkippableTheory]
     [InlineData("rainbow80")]
     [InlineData("news224x168")]

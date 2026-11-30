@@ -756,6 +756,20 @@ embeddings, `Mutants_FailTheParityCriterion`): no inject, plain rope, no delta d
 
 **Rope delta lifetime (review of #2086).** The delta is slot-scoped, not one number per sequence: `ImageRopeRegistry` (Core, shared by the CPU, Vulkan and CUDA models) keeps the geometry of the images a KV cache holds and a forward without images rotates each slot at `slot - (deltas of the images that end at or before it)`; a forward that begins at or before an image's first slot (a restart, or a `Rollback` below it) drops that image, one that begins inside an image is refused. The M-RoPE cos/sin rows are built once per CPU forward (not per layer), the Vulkan stacked-batch host arrays are members, the patch-kernel fold is native memory, and the Vulkan M-RoPE + YaRN refusal is an admission check (`IImageInputModel.EnsureImagesSupported`, called by the server, CLI and engine before any image is encoded). `FindMmproj` prefers the projector that shares a 12-character name prefix with the model. Extra shapes: a portrait image (`news488x640`, 15x20 grid; llama.cpp embeddings into the text model: mean KL 3.4e-5; default encoder end to end 4.2e-4, 25/25 top-1, 0 mismatches; CPU ViT vs llama.cpp relRMS 2.5e-2) and a large one (`news1280x960`, 1200 tokens / 4800 patches: CPU ViT vs llama.cpp 4.7e-2; Vulkan ViT vs CPU ViT 6.4e-2 / min cos 0.967, vs llama.cpp 6.0e-2).
 
+**Large-image accuracy (review of #2086): noise floor, not growth with the patch count.** ViT relRMS per image (tokens in brackets), CPU tower = F32 activations, Vulkan tower = F16 activations, both BF16 tables; the reference is llama.cpp b12780 CPU on the shipped Q8_0 mmproj, and on the F32-weights mmproj (the control: Q8_0 activation noise gone on both sides):
+
+| image (tokens) | CPU vs llama.cpp, Q8_0 | CPU vs llama.cpp, F32 control | Vulkan vs llama.cpp, Q8_0 | Vulkan vs llama.cpp, F32 control |
+|---|---|---|---|---|
+| rainbow80 (9) | 1.8e-2 | 4.1e-4 | 1.9e-2 | 4.2e-3 |
+| news224x168 (35) | 2.5e-1 | 8.1e-3 | 2.9e-1 | 6.8e-2 |
+| news640x488 (300) | 8.1e-2 | 1.5e-3 | 9.0e-2 | 1.5e-2 |
+| news488x640 (300, portrait) | 2.5e-2 | 5.5e-4 | 2.8e-2 | 8.1e-3 |
+| news1280x960 (1200, 4800 patches) | 4.7e-2 | 1.2e-3 | 6.0e-2 | 1.2e-2 |
+
+The Q8_0 columns do not grow with the token count (the 300-token images span 2.5e-2 to 8.1e-2; the 1200-token one sits between them) and the control column, which isolates our arithmetic, is 1.2e-3 on the 1200-token image against 1.5e-3 on the 300-token one: the 2D position-table interpolation on a 40x30 grid, the path past 2048 patches and the softmax over 4800 keys (F32 on the CPU) are not
+visible above the noise; the Vulkan F16 tower is 1.2e-2 on the large image against 1.5e-2 on news640x488. (llama.cpp itself moves 11% on one input LSB on news224x168, the chaotic image.) The Vulkan-vs-CPU figure of 6.4e-2 on the large image is the sum of the CPU tower's Q8_0 gap (4.7e-2) and the Vulkan tower's own F16 difference, against 2.9e-2 / 1.3e-1 / 9.4e-2 / 2.7e-2 on the others.
+End to end on news1280x960 against llama.cpp (24 teacher-forced steps): **CPU** default encoder mean KL 1.5e-4, max 1.5e-3, top-1 25/25, 0 greedy mismatches; llama.cpp embeddings into the CPU text model 1.2e-5 (bound 1e-4). **Vulkan** ViT + Vulkan PQ2_0: mean KL 4.5e-4, max 4.2e-3, top-1 24/25, **1 greedy mismatch** (a near-tie flip; the four smaller images have 0); llama.cpp embeddings into the Vulkan text model 1.2e-5. It is a gated case with its own bounds (CPU F32-control relRMS 3e-3, Vulkan-vs-control 3e-2, Vulkan e2e allows one flip on this image only).
+
 **Known limits.** Images with a LoRA adapter are refused (as for Inkling 2). M-RoPE with YaRN scaling is refused on Vulkan. Prefix-cache snapshots do not carry the rope delta (image requests never use the prefix cache). The Vulkan `ForwardBatch` stacked path applies the delta but has no test. Video input and deepstack mmprojs are not implemented.
 
 ## 13. DSpark drafter (issue #2039)

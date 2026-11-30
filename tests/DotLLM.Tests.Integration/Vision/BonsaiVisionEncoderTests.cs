@@ -71,6 +71,8 @@ public sealed class BonsaiVisionEncoderTests
     [InlineData("rainbow80")]
     [InlineData("news224x168")]
     [InlineData("news640x488")]
+    [InlineData("news488x640")]
+    [InlineData("news1280x960")]
     public void Control_F32WeightsMmproj_IsAtTheF16StorageFloor(string name)
     {
         string dir = BonsaiVisionFixtures.OracleDir;
@@ -106,7 +108,7 @@ public sealed class BonsaiVisionEncoderTests
     }
 
     /// <summary>The control gate per image: the F32-weights control sits at 4e-4 / 8e-3 / 1.5e-3 (relRMS), so a bound of about 2-3x each separates a real error.</summary>
-    private static double ControlGate(string name) => name switch { "news224x168" => 1.5e-2, _ => 4e-3 };
+    private static double ControlGate(string name) => name switch { "news224x168" => 1.5e-2, "news1280x960" => 3e-3, "news488x640" => 1.5e-3, _ => 4e-3 };
 
     /// <summary>
     /// Prove-the-test-can-fail (CLAUDE.md): every deliberately wrong encoder must leave the control gate at one image at least. The control removes the Q8_0 activation
