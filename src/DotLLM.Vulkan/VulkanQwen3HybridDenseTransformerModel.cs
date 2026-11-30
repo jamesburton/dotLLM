@@ -867,9 +867,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             ProfMark(cmdBuf, VulkanOpProfiler.Cat.Hadamard);
         }
 
-        RecordMatmul(cmdBuf, _weights.OutputWeight, _weights.OutputDeviceQuantType,
-            headIn, logitsBuf,
-            outputDim: _weights.OutputOutputDim, inputDim: _weights.OutputInputDim, seqLen: headRows);
+        RecordHeadMatmul(ref cmdBuf, headIn, logitsBuf, headRows);
         // #1382: draw the verify rows' Gumbel-max samples on the device, reading the logits in place; only the ids are read back.
         var gumbelReq = _pendingGumbel;
         _pendingGumbel = null;
@@ -897,7 +895,10 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             KernelSupport.TransferToHostBarrier(cmdBuf);
         ProfMark(cmdBuf, VulkanOpProfiler.Cat.LmHead);
         ProfBeforeSubmit(cmdBuf);
+        long headStart = Stopwatch.GetTimestamp();
         _submit.SubmitAndWait();
+        if (SubmitLogEnabled && headRows > 1)
+            Console.Error.WriteLine($"[vk-prefill] lm-head submission rows={headRows} quant={_weights.OutputDeviceQuantType} ms={Stopwatch.GetElapsedTime(headStart).TotalMilliseconds:F0} (not covered by the layer budget)");
         ProfAfterSubmit();
 
         // ── 4. Download logits (or, when the device drew the samples, just the ids) ─────────
@@ -1753,8 +1754,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             headRot.RecordForward(cmdBuf, batchNorm, headIn, headTotal, _weights.OutputInputDim);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
         }
-        RecordMatmul(cmdBuf, _weights.OutputWeight, _weights.OutputDeviceQuantType, headIn, logitsBuf,
-            outputDim: _weights.OutputOutputDim, inputDim: _weights.OutputInputDim, seqLen: headTotal);
+        RecordHeadMatmul(ref cmdBuf, headIn, logitsBuf, headTotal);
         if (gumbelBatch is not null)
         {
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
@@ -3009,6 +3009,49 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
 
     /// <summary>#921: legacy-quant decode GEMVs that took the dp4a MMVQ (Q8_1 activations) rather than the F32-in GEMV; test / proof hook.</summary>
     internal long LegacyQuantMmvqDispatchCount { get; private set; }
+
+    /// <summary>
+    /// PTQ1_0 LM-head rows per submission (#2081; <c>DOTLLM_VK_PTQ1_HEAD_ROWS</c>, 0 = never split). The PTQ1_0 prefill GEMM is the untiled
+    /// one-workgroup-per-(row, token) kernel, ~6 ms per head row on a 248k-row vocabulary (Strix, Bonsai 2 27B: 128 rows 0.80 s, 256 rows 1.57 s,
+    /// 1024 rows 6.3 s), and the all-row head is ONE submission the layer budget (<see cref="VulkanPrefillSubmitBudget"/>) never sees. Past ~1.5 s
+    /// the driver loses the device: ctx-1024 perplexity windows lost it 1/1, ctx-512 about half the time, ctx 128/256 never. 128 rows keeps each
+    /// slice at ~0.8 s. Other head formats run tiled coopmat GEMMs two orders faster and are not split.
+    /// </summary>
+    internal static int Ptq1HeadRowsPerSubmit { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_PTQ1_HEAD_ROWS"), out int ptq1HeadRows) && ptq1HeadRows >= 0 ? ptq1HeadRows : 128;
+
+    /// <summary>Test hook: submissions the last LM head used (1 = unsplit).</summary>
+    internal int LastHeadSubmissionsForTest { get; private set; }
+
+    /// <summary>
+    /// Records the LM-head projection. A PTQ1_0 head over more than <see cref="Ptq1HeadRowsPerSubmit"/> rows is split into row slices, one
+    /// submission each (the command buffer is submitted, waited on and re-opened between slices; <paramref name="cmdBuf"/> is updated). Rows are
+    /// independent and every slice runs the same GEMM kernel, so the logits are bit-identical to the unsplit head.
+    /// </summary>
+    private void RecordHeadMatmul(ref nint cmdBuf, VulkanDevice.Buffer headIn, VulkanDevice.Buffer logitsBuf, int headRows)
+    {
+        LastHeadSubmissionsForTest = 1;
+        int per = Ptq1HeadRowsPerSubmit;
+        if (_weights.OutputDeviceQuantType != QuantizationType.PTQ1_0 || per <= 0 || headRows <= per)
+        {
+            RecordMatmul(cmdBuf, _weights.OutputWeight, _weights.OutputDeviceQuantType, headIn, logitsBuf,
+                outputDim: _weights.OutputOutputDim, inputDim: _weights.OutputInputDim, seqLen: headRows);
+            return;
+        }
+        for (int r0 = 0; r0 < headRows; r0 += per)
+        {
+            int len = Math.Min(per, headRows - r0);
+            _kernels.MatMulPTQ1_0Gemm.Record(cmdBuf, _weights.OutputWeight, headIn, logitsBuf,
+                m: _weights.OutputOutputDim, k: _weights.OutputInputDim, n: headRows, tokenBase: r0, tokenCount: len);
+            if (r0 + len >= headRows) break;
+            KernelSupport.ComputeToHostBarrier(cmdBuf);
+            _submit.SubmitAndWait();
+            _submit.Begin();
+            cmdBuf = _submit.CommandBuffer;
+            KernelSupport.HostToComputeBarrier(cmdBuf);
+            LastHeadSubmissionsForTest++;
+        }
+    }
 
     /// <summary>
     /// Dispatches the GEMV (<paramref name="seqLen"/> == 1) or GEMM variant for the

@@ -34,7 +34,7 @@ layout(push_constant) uniform PushConstants {
     uint K;
     uint N;
     uint blocksPerRow;   // = K / 128
-    uint rowUints;       // unused here; kept for push-constant layout parity
+    uint tokenBase;      // first token this dispatch covers (#2081: lets a long all-row LM head be split across submissions)
 } pc;
 
 const uint PTQ1_GROUP_SIZE    = 128u;
@@ -60,7 +60,7 @@ shared float partials[128];
 
 void main() {
     uint m = gl_WorkGroupID.x;
-    uint t = gl_WorkGroupID.y;
+    uint t = gl_WorkGroupID.y + pc.tokenBase;   // dispatch Y = tokens in THIS slice; N stays the total
     if (m >= pc.M || t >= pc.N) return;
 
     uint tid = gl_LocalInvocationID.x;
