@@ -112,6 +112,36 @@ Short-convolution adapters use the GGUF B/C/X layout and are currently construct
 programmatically: the PEFT loader only maps standard `self_attn` and `mlp` names.
 Vulkan LFM2 LoRA remains unsupported and rejects adapters explicitly.
 
+## Qwen3.5 hybrid (Bonsai 2 / 2.5) runtime LoRA, with and without images (#2097)
+
+`Qwen3HybridDenseTransformerModel` (CPU), `VulkanQwen3HybridDenseTransformerModel` and `CudaQwen3HybridDenseTransformerModel` apply a runtime adapter (never merged,
+the packed PQ2_0 / PTQ1_0 / Q2_0 base is never expanded) after the base GEMM of: Gated DeltaNet `in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`, `out_proj`;
+full attention `q_proj` (the fused `[q | gate]`), `k_proj`, `v_proj`, `o_proj`; dense FFN `gate_proj`, `up_proj`, `down_proj`. The adapter's input is the activation
+BEFORE any Hadamard rotation (adapters are expressed in the unfolded basis; the rotation only feeds the base GEMM). Before this change the CPU and CUDA models
+accepted an adapter and silently ignored it and Vulkan refused it, so image requests were refused wholesale (the refusals in the engine, CLI and server were guarding a
+missing text path, not an image-only omission).
+
+**Format.** `GgufLoraAdapterLoader` (`--lora <file.gguf>`, `POST /v1/lora/load`) reads a llama.cpp adapter GGUF (`general.type = adapter`, `adapter.type = lora`,
+`adapter.lora_alpha`, tensors `blk.N.<site>.weight.lora_a [in, rank]` / `.lora_b [rank, out]`, scale `alpha / rank`) verbatim as F32/F16/BF16. Site names map `attn_q/k/v/output`,
+`attn_qkv`, `attn_gate` (z), `ssm_alpha/beta`, `ssm_out`, `ffn_gate/up/down`. A PEFT directory still loads through `PeftAdapterLoader`; `--lora` takes either. Every site and
+shape is validated before any compute. An adapter with `v.*` / `mm.*` (vision tower / projector) tensors, or any tensor that is not an adaptable text projection, is refused with a
+message naming it: the image encoder never carries an adapter.
+
+**Images.** `IImageInputModel.ForwardWithImages(..., adapter)` (`SupportsImageLora`) carries the adapter through the whole image prefill and the decode after it. Image-embedding
+rows run through the same adapted layers as text rows, so they get the delta (llama.cpp applies a context adapter to every row of the text graph; the mmproj encoder is a separate
+graph). A model that does not wire it (Inkling 2, which has no runtime LoRA at all, so its plain `Forward(adapter)` now throws too) refuses with a clear message instead of ignoring.
+MTP/DFlash are disabled while an adapter is active (their verify forwards carry none). Vulkan: rank <= 32 (fused delta kernel), factors uploaded F32; the stacked batch forward
+refuses adapters; the F16-activation down-projection fast path is skipped. CUDA: F32 factors and two cuBLAS GEMMs per site (`CudaLoraWeightsF32`), the decode CUDA graph is off
+while an adapter is active; build-verified only. A GPU/CPU partial-offload split refuses an adapter.
+
+**Evidence (CPU, Bonsai 2.5 27B PQ2_0-mtp, the real `Ternary-Bonsai-2.5-27B-Uncensored-LoRA` rank-1 adapter, 128 sites, synthetic 6x4 image, 36-token prompt + 4 decode steps,
+teacher-forced on the base run's tokens, `Bonsai25ImageLoraTests`).** A null adapter and a zero-scale adapter are bit-identical to no LoRA (max |dlogit| 0); the real adapter moves the
+distribution (max KL vs base 0.298, max |dlogit| 4.4) and scaling alpha by 2 moves it further (KL 6.5). Mutants, each compared with the correct adapter run: applied twice KL 6.24,
+LoRA skipped on image rows KL 0.157, LoRA skipped on text rows (including the decode after the image) KL 0.124: all detected. An adapter with a vision-tower tensor is refused
+(`GgufLoraAdapterLoaderTests`; the mutant that removes the refusal fails two tests). The engine hand-off is covered by `Generator_PassesTheAdapterToTheImagePrefillAndTheDecodeAfterIt_WhenTheModelAppliesIt`
+(a mutant that drops the adapter on the image prefill fails it). **Vulkan parity was NOT measured**: the iGPU was in VK_ERROR_DEVICE_LOST during the window (also for the canary
+`VulkanMatMulF32KernelTests`), so the Vulkan tests in `Bonsai25ImageLoraTests` are written but unrun.
+
 ## Design Decisions
 
 - **No weight merging**: Adapters are never merged into base weights (`W' = W + αBA`). This enables instant switching and concurrent adapters. Trade-off: small per-layer overhead vs. large flexibility gain.

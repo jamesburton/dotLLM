@@ -772,6 +772,12 @@ End to end on news1280x960 against llama.cpp (24 teacher-forced steps): **CPU** 
 
 **Known limits.** (Images with a LoRA adapter now work: see 12e.) M-RoPE with YaRN scaling is refused on Vulkan. Prefix-cache snapshots do not carry the rope delta (image requests never use the prefix cache). The Vulkan `ForwardBatch` stacked path applies the delta but has no test. Video input and deepstack mmprojs are not implemented.
 
+## 12e. LoRA together with images (issue #2097)
+
+Bonsai 2.5 (Qwen3.5 hybrid) applies LoRA on image requests on CPU, Vulkan and CUDA; see docs/LORA.md "Qwen3.5 hybrid (Bonsai 2 / 2.5) runtime LoRA". Inkling 2 stays refused for
+adapters (with or without images): it has no runtime LoRA path (its routed-expert scales are the model's own, see section 6), and its `Forward(adapter)` throws instead of silently
+running the base model. Wiring it means LoRA on the attention projections, the dense FFN, the routed experts and the loop controllers on the CPU and Vulkan models; not done.
+
 ## 13. DSpark drafter (issue #2039)
 
 The drafter is `unsloth/Inkling-2-Mini-GGUF` `dspark-Inkling-2-Mini-Q8_0.gguf` (504 MB, `general.architecture = dflash`, 58 tensors). `mtp.safetensors` is **not** needed: the GGUF already carries the converter's folds (`markov_w2 = unembed @ hidden_out`, softmaxed `ctx_mix`, the replicated `mask_embd`).
