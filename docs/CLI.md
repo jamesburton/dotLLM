@@ -1116,6 +1116,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 |---|---|---|
 | `DOTLLM_DEVICE_GUMBEL` | Env switch: DOTLLM_DEVICE_GUMBEL=0 keeps the verify rows' Gumbel draw on the host (logits read back) even when the model can draw on the device. | `MtpSpeculativeDecoder.cs` |
 | `DOTLLM_MTP_DRAFT_ARGMAX` | Env switch that forces full-logits draft steps even on models with a native draft argmax. | `MtpSpeculativeDecoder.cs` |
+| `DOTLLM_MTP_FALLBACK_Z` | Diagnostic override of FallbackConfidenceZ (DOTLLM_MTP_FALLBACK_Z): 0 reproduces the pre-#2095 point-estimate fall-back, so a same-session A/B of old against new gate needs no second build. Not a tuning knob. | `MtpCostModel.cs` |
 | `DOTLLM_MTP_GDN_SNAPSHOTS` | Env switch that forces checkpoint + replay even on snapshot-capable models. | `MtpSpeculativeDecoder.cs` |
 | `DOTLLM_MTP_TRACE` | #820: only what is NOT resident yet counts. The per-forward scratch (DOTLLM_VK_PLANNED_ROWS) is allocated at load and is already in `live`; the old estimate added a flat 1 GiB for it again (and KV at full capacity without the i... | `MtpAdaptiveGate.cs` |
 | `DOTLLM_PPL_LOGITS_DUMP` | Debug aid (#862): DOTLLM_PPL_LOGITS_DUMP= appends every window's raw float32 logits (all rows, [context][vocab], row i predicts token i+1) so a cross-engine KL can be computed offline over the FULL vocabulary (not a top-k trunc... | `PerplexityEvaluator.cs` |

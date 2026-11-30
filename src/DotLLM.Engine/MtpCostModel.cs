@@ -238,6 +238,14 @@ public sealed class MtpRoundController
     public const double FallbackConfidenceZ = 1.28;
 
     /// <summary>
+    /// Diagnostic override of <see cref="FallbackConfidenceZ"/> (<c>DOTLLM_MTP_FALLBACK_Z</c>): <c>0</c> reproduces the pre-#2095 point-estimate fall-back, so a
+    /// same-session A/B of old against new gate needs no second build. Not a tuning knob.
+    /// </summary>
+    public static double FallbackZ { get; } =
+        double.TryParse(Environment.GetEnvironmentVariable("DOTLLM_MTP_FALLBACK_Z"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var z) && z >= 0
+            ? z : FallbackConfidenceZ;
+
+    /// <summary>
     /// Zero-draft calibration rounds a request runs when its gate has no plain-decode sample yet (#906). The first <see cref="CalibrationColdRounds"/> are cold
     /// (clock ramp, first-use pipelines, cold n-gram pages: 140-260 ms against 45 ms warm on UD-IQ4_XS in a fresh process) and are not counted; the median of
     /// the rest is the request's plain reference and the gate's first plain sample.
@@ -359,7 +367,7 @@ public sealed class MtpRoundController
     {
         if (plainMsPerToken <= 0) plainMsPerToken = CalibratedPlainMsPerToken;
         if (plainMsPerToken <= 0 || _roundsThisRequest < MinRoundsForFallback) return false;
-        var (_, perTok) = _model.OptimisticBestK(_configuredK, FallbackConfidenceZ);
+        var (_, perTok) = _model.OptimisticBestK(_configuredK, FallbackZ);
         return perTok > 0 && perTok > plainMsPerToken * (1.0 + FallbackMargin);
     }
 }
