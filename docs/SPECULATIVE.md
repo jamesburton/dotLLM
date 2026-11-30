@@ -1823,3 +1823,54 @@ The subset is not ours to get wrong: the pack's `draft_vocab.bin` is byte-identi
 ## Inkling 2 DSpark drafter (issue #2039)
 
 `dspark-Inkling-2-Mini-Q8_0.gguf` (`unsloth/Inkling-2-Mini-GGUF`) is a block drafter with an rnn Markov head for the Inkling 2 target (CPU; Vulkan is #2046). It takes the model's MTP slot through `IDFlashDraftAttachable` / `IMtpState`, so the unmodified `MtpSpeculativeDecoder`, the adaptive gate and the KV rollback are reused; the target adds visit-indexed layer taps, per-row short-conv snapshots (`ForwardWithRecurrentSnapshots` / `RestoreRecurrentStateToRow`) and a row-count-invariant forward. `--dspark <path>` (run, chat, serve) attaches it explicitly (a failure refuses to start); a `dspark-*.gguf` beside the model is auto-attached (a failure is logged and ignored; `DOTLLM_DSPARK=0` opts out); `DOTLLM_DSPARK_DRAFT` sets the draft width (default 3). Semantics, parity against llama.cpp, mutants and measurements: `docs/INKLING2.md` sections 13-15. On the CPU it is a net loss (0.59-0.67x forced; a 4-row verify of the 128-expert MoE costs 3.5x a decode) and the gate keeps it off.
+
+## Bonsai 2.5 27B: DFlash2 drafter vs the official Q4_0 MTP head (issue #2083)
+
+Ternary-Bonsai-2.5-27B `PQ2_0-mtp` / `PTQ1_0-mtp`, `dotllm run --temp 0 -n 192` (CPU: `-n 128`), Strix Halo (8060S Vulkan; Zen 5 CPU). MTP head = the `blk.64` Q4_0 head embedded in the GGUF (K=3, 4 verify rows). DFlash2 = `naklitechie/Qwen3.8-27B-DFlash2-ternary-bonsai2` (`Qwen3.8-27B-DFlash2-r3-Q4_K_M.gguf`) via `--dflash` (K=7, 8 verify rows, drafter on the target's device, `VulkanDFlashBackend`). "Ungated" = `DOTLLM_MTP_ADAPTIVE=0`; "gated" = the default adaptive gate. Every run, on both backends and every arm, produced text **identical** to plain greedy decode.
+
+**Protocol (the trap).** Back-to-back runs on this UMA part throttle: plain decode fell from 21.9 to 8.5 tok/s after ~10 minutes of continuous GPU load, and a first sweep without gaps reported phantom speed-ups of 1.6-2.7x (plain was the throttled arm). Every number below used a fresh process per run, 45 s (Vulkan) / 30 s (CPU) idle before each run, arms rotated per repetition, one discarded warm-up. With that, the Vulkan PQ2_0 min-max spread is up to about 7% (typically 1-3%); PTQ1_0 3.1K plain spans 5.5-6.8 over its 2 reps.
+
+### Vulkan, PQ2_0 (decode tok/s, median of 3; speed-up over same-session plain; the 8.9K row has 2 reps, so its figure is the upper of the 2)
+
+| prompt (tokens) | plain | MTP ungated | DFlash2 ungated | MTP gated | DFlash2 gated |
+|---|---|---|---|---|---|
+| code (54) | 21.9 | 33.5 (1.53x) | 31.7 (1.45x) | 32.9 (1.50x) | 35.1 (1.60x) |
+| Q&A (40) | 21.9 | 32.1 (1.46x) | 29.1 (1.33x) | 30.6 (1.40x) | 31.7 (1.45x) |
+| prose (38) | 21.8 | 25.8 (1.18x) | 18.5 (0.85x) | 25.5 (1.17x) | 24.7 (1.13x) |
+| long 3.1K | 20.6 | 25.6 (1.24x) | 18.1 (0.88x) | 20.1 (0.98x) | 19.6 (0.95x) |
+| long 8.9K | 18.9 | 18.1 (0.96x) | 18.9 (1.00x) | 18.2 (0.96x) | 19.6 (1.04x) |
+
+Acceptance / tokens per round (ungated): MTP code 66% / 2.97, Q&A 61% / 2.84, prose 44% / 2.33, 3.1K 64% / 2.89, 8.9K 60% / 2.80. DFlash2: code 43% / 4.00, Q&A 38% / 3.71, prose 19% / 2.30, 3.1K 26% / 2.83, 8.9K 38% / 3.42. Verify round: MTP 77 ms (4 rows) vs a 45.6 ms plain step at short context; DFlash2 113 ms (8 rows). At 8.9K neither drafter pays on Vulkan: the verify round costs about as much as the tokens it saves (123-169 ms per round). At 3.1K the default gate turns MTP off after a few calibration rounds (0.98x) even though ungated MTP gives 1.24x; that is tracked in #2095.
+
+### PTQ1_0-mtp, Vulkan (MTP A/B; 3 reps; the 3.1K row has 2 reps, upper of 2 shown, plain 5.5-6.8)
+
+| prompt | plain | MTP ungated | MTP gated |
+|---|---|---|---|
+| code | 7.3 | 6.3 (0.86x) | 7.3 (1.00x, 0 drafts) |
+| Q&A | 7.3 | 6.0 (0.82x) | 7.3 (1.00x, 0 drafts) |
+| 3.1K | 6.8 | 5.1 (0.76x) | = plain (0 drafts) |
+
+Acceptance is the same as PQ2_0 (61-66%), but the 4-row verify costs 443-553 ms against ~137 ms for one plain token (3.2-4x for 4 rows: PTQ1_0 dispatches `seqLen == 1 ? GEMV : GEMM`, so a verify batch takes the untiled GEMM, `VulkanQwen3HybridDenseTransformerModel.cs` around :3300). The gate correctly declines, so MTP is harmless but useless on PTQ1_0 until it has a small-n path.
+
+### CPU, PQ2_0 (3 reps; the 3.1K row has 2 reps, upper of 2 shown)
+
+| prompt | plain | MTP ungated | DFlash2 ungated | MTP gated |
+|---|---|---|---|---|
+| code | 8.7 | 9.8 (1.13x) | 7.1 (0.82x) | 10.1 (1.16x) |
+| Q&A | 8.7 | 8.1 (0.93x) | 5.8 (0.66x) | 8.9 (1.02x) |
+| prose | 8.6 | 6.9 (0.80x) | 4.0 (0.47x) | 8.2 (0.96x) |
+| long 3.1K | 5.9 | 4.2 (0.72x) | 2.8 (0.48x) | 5.5 (0.92x) |
+
+On the CPU a 4-row verify costs 277-645 ms against 115-180 ms for one plain token. MTP wins on code (1.13-1.16x) and loses ungated on Q&A, prose and 3.1K (0.93x, 0.80x, 0.72x); the gate recovers most of that (1.02x, 0.96x, 0.92x). DFlash2 (8 rows, 499-1170 ms) loses everywhere.
+
+### Stage profile (Vulkan, PQ2_0, `DOTLLM_VULKAN_HYBRID_PROFILE=1`)
+
+One-row decode forward: 44.4 ms attributed (51.9 wall): FFN projections 25.1 ms (57%), GDN projections 8.8 (20%), attention projections 2.7, LM head 1.6, norms 1.3, GDN scan 1.1, Hadamard 1.1; all projections are `matmul_pq2_0_gemv`. Four-row verify forward: 74.0 ms attributed (85.0 wall), 1.67x one row: FFN 40.7 (55%), GDN projections 14.2, attention projections 4.2, LM head 2.7; the profile labels every projection as the `matmul_pq2_0_f32_gemm_ladder_128x128x4` GEMM at n=4, although `PQ2_0SmallNDispatch.Record` is meant to route n=2..16 to the multi-column GEMV (`VulkanQwen3HybridDenseTransformerModel.cs` around :3291); why the verify batch shows as the GEMM is being investigated in #2094. For PTQ1_0 the dispatch is `seqLen == 1 ? GEMV : GEMM` (around :3300), so there is no small-n path.
+
+### The MTP head on Vulkan keeps its Q4_0 blocks (precision rule 2)
+
+`VulkanBonsai25MtpHeadResidencyTests` loads the real checkpoint and compares the head's device bytes (`MtpHeadWeightBytes`, from `VulkanQwen3HybridDenseMtpWeights.AllocatedBytes`) to the packed `blk.64.*` bytes in the file: **238,983,168 B (227.9 MiB) on the device, 238,983,168 B in the file, ratio 1.000**: the head is uploaded packed, with no load-time widening. Negative control (`DOTLLM_VK_HYBRID_LEGACY_PACKED=0` semantics, the F32 widening arm): 1,698,797,568 B (7.11x), so the bound can fail. The per-sequence head KV (`VulkanMtpState`) is separate and small.
+
+### Which drafter attaches by default
+
+MTP (embedded head, auto-attached) is the default today and the data supports keeping it: DFlash2 is within +-0.1x of the gated MTP on every Vulkan cell (code +0.10, Q&A +0.05, prose -0.04, 3.1K -0.03, 8.9K +0.08), loses clearly when ungated on prose and long prompts, loses on the CPU, and needs a separate 1.1 GB file. `--dflash` stays an explicit opt-in for code-heavy Vulkan serving.
