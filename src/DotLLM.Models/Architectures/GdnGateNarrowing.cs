@@ -80,6 +80,9 @@ public static class GdnGateNarrowing
         DirectNarrowed,
     }
 
+    /// <summary>Maps the device kernel's verdict (it produced a BF16 buffer only when its flag word stayed clear) to a <see cref="DirectResult"/>.</summary>
+    public static DirectResult FromKernelVerdict(bool narrowedBufferProduced) => narrowedBufferProduced ? DirectResult.Narrowed : DirectResult.Inexact;
+
     /// <summary>The device-specific steps of one gate upload, so the policy that sequences them is testable without a device.</summary>
     /// <typeparam name="TBuf">The device buffer type.</typeparam>
     public interface IGateUploader<TBuf> where TBuf : class

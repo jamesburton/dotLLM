@@ -346,7 +346,7 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
                     bytes => VulkanWeightImportPolicy.TryAllocateInDirectSlab(device, bytes) ?? device.AllocateDeviceLocal(bytes));
             }
             finally { VulkanWeightImportPolicy.ReleaseDirectTransient(device, transient!); }
-            if (narrowed is null)
+            if (DotLLM.Models.Architectures.GdnGateNarrowing.FromKernelVerdict(narrowed is not null) == DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Inexact)
             {
                 VulkanWeightImportPolicy.NoteDirectNarrowInexact();
                 return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Inexact;

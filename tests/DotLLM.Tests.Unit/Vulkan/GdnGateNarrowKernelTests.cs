@@ -1,0 +1,110 @@
+using DotLLM.Vulkan;
+using DotLLM.Vulkan.Kernels;
+using Xunit;
+
+namespace DotLLM.Tests.Unit.Vulkan;
+
+/// <summary>
+/// #2082: the device kernel behind the DirectStorage narrowing tier (<c>gdn_gate_narrow_f32_bf16</c>), run directly on small synthetic tensors. The real gates are all
+/// exactly BF16, so only a synthetic one can show that the flag word is honoured: a kernel (or caller) that ignored it would silently truncate an inexact gate.
+/// </summary>
+[Trait("Category", "GPU")]
+[Collection("VulkanKernels")]
+public sealed class GdnGateNarrowKernelTests
+{
+    private static float Bf16(Random rng)
+    {
+        uint bits = (uint)rng.NextInt64(0, uint.MaxValue) & 0xFFFF0000u;
+        float f = BitConverter.UInt32BitsToSingle(bits);
+        return float.IsFinite(f) ? f : 0.5f;
+    }
+
+    private static float[] Exact(int n, int seed)
+    {
+        var rng = new Random(seed);
+        var v = new float[n];
+        for (int i = 0; i < n; i++) v[i] = Bf16(rng);
+        return v;
+    }
+
+    private static VulkanDevice.Buffer Upload(VulkanDevice device, float[] v)
+    {
+        var buf = device.Allocate((long)v.Length * sizeof(float));
+        device.Upload(v, buf);
+        return buf;
+    }
+
+    [SkippableFact]
+    public void AllExact_FlagClear_AndResultIsBitExact()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out _);
+        float[] v = Exact(2 * 777, 1);            // 777 output words: not a multiple of the 256 workgroup, so the tail guard is exercised
+        using var device = VulkanDevice.Create();
+        var kernel = GdnGateNarrowF32Kernel.For(device);
+        Skip.If(kernel is null, "gdn_gate_narrow_f32_bf16.spv not found (rebuild).");
+        using var src = Upload(device, v);
+        using var dst = kernel!.TryNarrow(src, v.Length);
+        Assert.NotNull(dst);
+        var words = new float[v.Length / 2];
+        device.Download(dst!, words);
+        for (int i = 0; i < v.Length; i += 2)
+        {
+            uint expect = (BitConverter.SingleToUInt32Bits(v[i]) >> 16) | (BitConverter.SingleToUInt32Bits(v[i + 1]) & 0xFFFF0000u);
+            Assert.Equal(expect, BitConverter.SingleToUInt32Bits(words[i / 2]));
+        }
+    }
+
+    // One value that needs 21 mantissa bits (1 + 2^-20), at the first, a middle and the very last position, in the low and the high half of its word.
+    [SkippableTheory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(1000)]
+    [InlineData(1001)]
+    [InlineData(1553)]
+    public void OneInexactValue_FlagSet_NothingKept(int position)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out _);
+        float[] v = Exact(2 * 777, 2);
+        v[position] = 1.0f + MathF.Pow(2, -20);
+        Assert.NotEqual(0u, BitConverter.SingleToUInt32Bits(v[position]) & 0xFFFFu);   // the fixture really is inexact
+        using var device = VulkanDevice.Create();
+        var kernel = GdnGateNarrowF32Kernel.For(device);
+        Skip.If(kernel is null, "gdn_gate_narrow_f32_bf16.spv not found (rebuild).");
+        using var src = Upload(device, v);
+        // TryNarrow reads the flag word the kernel ORs the dropped low halves into: null means "flag set, F32 original must be kept".
+        Assert.Null(kernel!.TryNarrow(src, v.Length));
+    }
+
+    [SkippableFact]
+    public void Inexact_MakesTheUploadPolicyKeepF32()
+    {
+        // The kernel's verdict (null) maps to DirectResult.Inexact in GateUploader, and the orchestrator keeps F32 on it (see GdnGateNarrowingTests
+        // Auto_DirectInexact_KeepsF32_WithoutAliasProbe); this pins the mapping end to end on a synthetic tensor with the real kernel verdict.
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out _);
+        float[] v = Exact(2 * 64, 3);
+        v[5] = 1.0f + MathF.Pow(2, -20);
+        using var device = VulkanDevice.Create();
+        var kernel = GdnGateNarrowF32Kernel.For(device);
+        Skip.If(kernel is null, "gdn_gate_narrow_f32_bf16.spv not found (rebuild).");
+        using var src = Upload(device, v);
+        using var narrowed = kernel!.TryNarrow(src, v.Length);
+        var result = DotLLM.Models.Architectures.GdnGateNarrowing.FromKernelVerdict(narrowed is not null);
+        var u = new Scripted(result);
+        string buf = DotLLM.Models.Architectures.GdnGateNarrowing.Upload(DotLLM.Models.Architectures.GdnGateNarrowing.Mode.Auto, true, true, u, out var kind);
+        Assert.Equal(DotLLM.Models.Architectures.GdnGateNarrowing.UploadKind.KeptF32, kind);
+        Assert.Equal("f32", buf);
+    }
+
+    private sealed class Scripted(DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult direct) : DotLLM.Models.Architectures.GdnGateNarrowing.IGateUploader<string>
+    {
+        public DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult TryDirectNarrow(out string? narrowed) { narrowed = "bf16"; return direct; }
+
+        public bool TryHostAlias(out string? alias) { alias = null; return false; }
+
+        public bool IsExactlyBf16() => true;
+
+        public string HostNarrow() => "host";
+
+        public string KeepF32(bool importTried) => "f32";
+    }
+}
