@@ -272,4 +272,15 @@ public sealed class MtpCostModelTests
         double manyGap = many.BestK(3).MsPerToken - many.OptimisticBestK(3, 1.28).MsPerToken;
         Assert.True(fewGap > 0 && manyGap >= 0 && manyGap < fewGap / 2, $"few {fewGap:F2} many {manyGap:F2}");
     }
+
+    [Fact]
+    public void FallBack_DoesNotFireWhenTheRecentRoundsActuallyWon_EvenIfTheModelSawAStall()
+    {
+        // Shape of the 512-token Vulkan run: a long winning stretch (113 ms rounds, ~2.9 tokens: 39 ms/token against 54 plain), then a few
+        // stalled rounds that drag the model's per-K cost and acceptance. The window of recent rounds still beats plain.
+        var ctl = new MtpRoundController(new MtpCostModel(), 3);
+        var rounds = Periodic(120, 3, 113.0, 3, 4, 3, 2, 4, 3, 3, 2).Concat(Periodic(3, 3, 250.0, 1));
+        int fell = FirstFallBack(ctl, 54.0, rounds);
+        Assert.Equal(0, fell);
+    }
 }

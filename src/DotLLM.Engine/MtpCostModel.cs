@@ -265,6 +265,12 @@ public sealed class MtpRoundController
     private readonly int _configuredK;
     private int _round;
     private int _roundsThisRequest;
+    private readonly Queue<(double Ms, int Tokens)> _window = new();
+    private double _windowMs;
+    private int _windowTokens;
+
+    /// <summary>Rounds of this request whose measured time and tokens back the fall-back (the model's prediction alone can be skewed by one stall).</summary>
+    public const int FallbackWindowRounds = 24;
     private int _calibrationLeft;
     private int _calibrationSeen;
     private readonly List<double> _calibrationSamples = new();
@@ -342,6 +348,8 @@ public sealed class MtpRoundController
             return;
         }
         _roundsThisRequest++;
+        _window.Enqueue((roundMs, emitted)); _windowMs += roundMs; _windowTokens += emitted;
+        if (_window.Count > FallbackWindowRounds) { var old = _window.Dequeue(); _windowMs -= old.Ms; _windowTokens -= old.Tokens; }
         if (MtpAdaptiveGate.TraceEnabled && _roundsThisRequest <= MinRoundsForFallback + 3)
             Console.Error.WriteLine($"[mtp] round {_roundsThisRequest}: K={k} emitted={emitted} {roundMs:F1} ms; best K now {_model.BestK(_configuredK).K}");
         _model.RecordRound(k, emitted - 1, roundMs);
@@ -368,6 +376,9 @@ public sealed class MtpRoundController
         if (plainMsPerToken <= 0) plainMsPerToken = CalibratedPlainMsPerToken;
         if (plainMsPerToken <= 0 || _roundsThisRequest < MinRoundsForFallback) return false;
         var (_, perTok) = _model.OptimisticBestK(_configuredK, FallbackZ);
-        return perTok > 0 && perTok > plainMsPerToken * (1.0 + FallbackMargin);
+        if (!(perTok > 0 && perTok > plainMsPerToken * (1.0 + FallbackMargin))) return false;
+        // Second opinion from what this request actually measured over its last rounds: after 140 good rounds (45 ms/token against 54 plain) one
+        // stalled stretch skewed the model to 71 ms/token and dropped a winning run (#2095). FallbackZ 0 keeps the old, model-only rule.
+        return FallbackZ <= 0 || _windowTokens <= 0 || _windowMs / _windowTokens > plainMsPerToken * (1.0 + FallbackMargin);
     }
 }
