@@ -89,23 +89,35 @@ public sealed class MtpCostModel
         lock (_lock) return ExpectedTokensLocked(k);
     }
 
-    private double ExpectedTokensLocked(int k)
+    // z > 0 swaps each observed acceptance for its Wilson upper bound (an optimistic estimate that tightens as observations accumulate).
+    private double ExpectedTokensLocked(int k, double z = 0)
     {
-        double prior = PriorLocked();
+        double prior = PriorLocked(z);
         double chain = 1.0, tokens = 1.0;
         for (int i = 1; i <= Math.Min(k, MaxK); i++)
         {
-            chain *= _accN[i] > 0 ? _acc[i] : prior;
+            chain *= _accN[i] > 0 ? AcceptanceLocked(i, z) : prior;
             tokens += chain;
         }
         return tokens;
     }
 
+    /// <summary>Observations after which a position's acceptance EMA stops tightening (its weight floor is <see cref="AcceptanceAlphaFloor"/>).</summary>
+    private const int MaxEffectiveSamples = 33;
+
+    private double AcceptanceLocked(int i, double z)
+    {
+        double p = _acc[i];
+        if (z <= 0) return p;
+        double n = Math.Min(_accN[i], MaxEffectiveSamples), z2 = z * z;
+        return Math.Min(1.0, (p + z2 / (2 * n) + z * Math.Sqrt(p * (1 - p) / n + z2 / (4 * n * n))) / (1 + z2 / n));
+    }
+
     // A position never observed inherits the observed positions' mean, so a long K that has only run short rounds is not judged on a fixed prior.
-    private double PriorLocked()
+    private double PriorLocked(double z = 0)
     {
         double sum = 0; int n = 0;
-        for (int i = 1; i <= MaxK; i++) if (_accN[i] > 0) { sum += _acc[i]; n++; }
+        for (int i = 1; i <= MaxK; i++) if (_accN[i] > 0) { sum += AcceptanceLocked(i, z); n++; }
         return n > 0 ? sum / n : PriorAcceptance;
     }
 
@@ -161,6 +173,28 @@ public sealed class MtpCostModel
         }
     }
 
+    /// <summary>
+    /// Like <see cref="BestK"/> but with every observed acceptance replaced by its Wilson upper bound at <paramref name="z"/> standard errors: the best
+    /// ms per token MTP could plausibly reach given the evidence so far. A handful of rounds leaves the bound wide, so a request cannot be judged a
+    /// loser on one unlucky stretch of drafts (#2095: 3 of 13 drafts accepted in the first rounds of a run that accepts 64%).
+    /// </summary>
+    public (int K, double MsPerToken) OptimisticBestK(int maxK, double z)
+    {
+        maxK = Math.Clamp(maxK, 1, MaxK);
+        lock (_lock)
+        {
+            int best = maxK; double bestMs = 0;
+            for (int k = 1; k <= maxK; k++)
+            {
+                double c = PredictRoundMsLocked(k);
+                if (c <= 0) continue;
+                double perTok = c / ExpectedTokensLocked(k, z);
+                if (bestMs == 0 || perTok < bestMs) { bestMs = perTok; best = k; }
+            }
+            return (best, bestMs);
+        }
+    }
+
     /// <summary>Predicted ms per generated token at draft length <paramref name="k"/>; 0 when unknown.</summary>
     public double MsPerToken(int k)
     {
@@ -195,6 +229,13 @@ public sealed class MtpRoundController
 
     /// <summary>MTP must be this much slower per token than plain before the request drops it (hysteresis against noise).</summary>
     public const double FallbackMargin = 0.04;
+
+    /// <summary>
+    /// Confidence (standard errors of a Wilson upper bound on each draft position's acceptance) at which the fall-back still sees MTP as losing. The
+    /// fall-back acts on the OPTIMISTIC cost, so only a loss that survives the benefit of the doubt drops MTP; the bound tightens each round, so a true
+    /// loser still falls back within a few more rounds (a losing round costs ~150 ms over plain on CPU and PTQ1_0).
+    /// </summary>
+    public const double FallbackConfidenceZ = 1.28;
 
     /// <summary>
     /// Zero-draft calibration rounds a request runs when its gate has no plain-decode sample yet (#906). The first <see cref="CalibrationColdRounds"/> are cold
@@ -318,7 +359,7 @@ public sealed class MtpRoundController
     {
         if (plainMsPerToken <= 0) plainMsPerToken = CalibratedPlainMsPerToken;
         if (plainMsPerToken <= 0 || _roundsThisRequest < MinRoundsForFallback) return false;
-        var (_, perTok) = _model.BestK(_configuredK);
+        var (_, perTok) = _model.OptimisticBestK(_configuredK, FallbackConfidenceZ);
         return perTok > 0 && perTok > plainMsPerToken * (1.0 + FallbackMargin);
     }
 }

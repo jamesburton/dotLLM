@@ -217,4 +217,59 @@ public sealed class MtpCostModelTests
         g.RecordSegment(false, MtpAdaptiveGate.MinSampleTokens - 1, 100);   // too short: ignored
         Assert.Equal(40, g.PlainMsPerToken, 1);
     }
+
+    // -- #2095: the fall-back must not judge MTP on an unlucky opening stretch, but must still drop a real loser quickly --
+
+    /// <summary>Feeds rounds of (K, emitted, ms) and returns the 1-based round after which ShouldFallBack first fired, or 0.</summary>
+    private static int FirstFallBack(MtpRoundController ctl, double plainMs, IEnumerable<(int K, int Emitted, double Ms)> rounds)
+    {
+        int n = 0;
+        foreach (var (k, e, ms) in rounds)
+        {
+            n++;
+            ctl.NextK(10_000);
+            ctl.Record(k, e, ms);
+            if (ctl.ShouldFallBack(plainMs)) return n;
+        }
+        return 0;
+    }
+
+    private static IEnumerable<(int K, int Emitted, double Ms)> Periodic(int count, int k, double ms, params int[] emittedCycle)
+    {
+        for (int i = 0; i < count; i++) yield return (k, emittedCycle[i % emittedCycle.Length], ms);
+    }
+
+    [Fact]
+    public void FallBack_DoesNotFireOnTheUnluckyOpeningOfAWinningRun_Bonsai25Vulkan3_1K()
+    {
+        // The real opening of Bonsai 2.5 PQ2_0 on Vulkan at a 3.1K prompt (3 of 13 drafts accepted), then the run's true profile: ~2.9 tokens per
+        // 113 ms round against 53.5 ms plain (1.24x faster). The 5-round point estimate said 73 ms/token and dropped MTP.
+        var ctl = new MtpRoundController(new MtpCostModel(), 3);
+        var opening = new (int K, int Emitted, double Ms)[] { (3, 1, 158.4), (3, 1, 117.8), (3, 4, 117.2), (3, 1, 89.3), (3, 1, 115.3) };
+        int fell = FirstFallBack(ctl, 53.5, opening.Concat(Periodic(60, 3, 113.0, 3, 4, 3, 2, 4, 3, 3, 2)));
+        Assert.Equal(0, fell);
+    }
+
+    [Theory]
+    [InlineData(645.0, 170.0, 8)]   // CPU PQ2_0 3.1K: 4-row verify round 645 ms, 2.78 tokens/round, plain 115-180 ms/token (0.72x)
+    [InlineData(553.0, 147.0, 12)]  // Vulkan PTQ1_0 3.1K: 4-row verify 553 ms, 2.89 tokens/round, plain 6.8 tok/s (0.76x)
+    [InlineData(105.0, 24.0, 8)]    // Tev1-4B Vulkan: 105 ms rounds at 73% acceptance against 24 ms plain (0.5x)
+    public void FallBack_StillDropsARealLoserQuickly(double roundMs, double plainMs, int maxRounds)
+    {
+        var ctl = new MtpRoundController(new MtpCostModel(), 3);
+        int fell = FirstFallBack(ctl, plainMs, Periodic(40, 3, roundMs, 3, 4, 2, 3, 4, 2, 3, 3));
+        Assert.InRange(fell, MtpRoundController.MinRoundsForFallback, maxRounds);
+    }
+
+    [Fact]
+    public void OptimisticBestK_IsNeverWorseThanTheMean_AndConvergesToItWithEvidence()
+    {
+        var few = new MtpCostModel();
+        var many = new MtpCostModel();
+        for (int r = 0; r < 4; r++) few.RecordRound(3, r % 2, 100);
+        for (int r = 0; r < 200; r++) many.RecordRound(3, r % 2, 100);
+        double fewGap = few.BestK(3).MsPerToken - few.OptimisticBestK(3, 1.28).MsPerToken;
+        double manyGap = many.BestK(3).MsPerToken - many.OptimisticBestK(3, 1.28).MsPerToken;
+        Assert.True(fewGap > 0 && manyGap >= 0 && manyGap < fewGap / 2, $"few {fewGap:F2} many {manyGap:F2}");
+    }
 }
