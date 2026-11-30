@@ -17,6 +17,7 @@ namespace DotLLM.Tests.Integration.Vision;
 /// text model on the shipped PQ2_0 file, against the llama.cpp b12780 CPU oracle that ran on the upstream Q2_0 file of the same model (teacher-forced over the oracle
 /// continuation, full-vocabulary KL). Needs the <c>gpu</c> lock.
 /// </summary>
+[Collection(GpuCollection.Name)]
 [Trait("Category", "Heavy")]
 public sealed class BonsaiVulkanVisionEndToEndTests : IDisposable
 {

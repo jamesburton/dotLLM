@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Vision;
+using DotLLM.Cpu.Kernels;
 using DotLLM.Models.Gguf;
 using DotLLM.Models.Vision;
 using DotLLM.Vulkan.Kernels;
@@ -171,11 +172,16 @@ public sealed unsafe class VulkanQwenVlVisionEncoder : IImageEncoder
             // the ledger records which happened and why, so nothing is copied silently (rule 3).
             VulkanDevice.Buffer Up(string n, nint ptr, QuantizationType qt, int outDim, int inDim)
             {
-                long stagedBefore = VulkanWeightImportPolicy.StagedBytes;
-                var b = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, ptr, qt, outDim, inDim, out long up);
+                // The same decision as UploadRawQuantMatrix (route first, ring only when it declines), written out so that the route / staged attribution comes from this call's
+                // own return value and not from the policy's process-wide counters, which concurrent loads (another model, another encoder) would also move.
+                long up = Dequantize.RowByteSize(inDim, qt) * outDim;
                 WeightBytes += up;
-                if (VulkanWeightImportPolicy.StagedBytes > stagedBefore) { StagedBytes += up; _staged.Add((n, up, VulkanWeightImportPolicy.LastFallbackReason)); }
-                else DirectOrImportedBytes += up;
+                if (VulkanWeightImportPolicy.TryImport(device, ptr, up, out var routed)) { DirectOrImportedBytes += up; return routed!; }
+                string reason = VulkanWeightImportPolicy.LastFallbackReason;   // text only: informational, may belong to a concurrent load
+                var b = device.AllocateDeviceLocal(up);
+                staging.UploadBytes(ptr, up, b);
+                VulkanWeightImportPolicy.NoteStaged(ptr, up);
+                StagedBytes += up; _staged.Add((n, up, reason));
                 return b;
             }
 

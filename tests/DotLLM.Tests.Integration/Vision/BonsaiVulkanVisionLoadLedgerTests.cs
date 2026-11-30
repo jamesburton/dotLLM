@@ -10,6 +10,7 @@ namespace DotLLM.Tests.Integration.Vision;
 /// Load ledger of the Vulkan Qwen3-VL encoder (issue #2073, CLAUDE.md rule 3): which mmproj tensors reach the device through the model weight route
 /// (<see cref="VulkanWeightImportPolicy"/>: DirectStorage or zero-copy import) and which are copied through the staging ring. Needs the <c>gpu</c> lock.
 /// </summary>
+[Collection(GpuCollection.Name)]
 [Trait("Category", "Heavy")]
 public sealed class BonsaiVulkanVisionLoadLedgerTests
 {
