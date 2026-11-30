@@ -341,7 +341,9 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
                 return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Declined;
             try
             {
-                narrowed = kernel.TryNarrow(transient!, _count);
+                // The BF16 result takes room in the DirectStorage slabs (where the F32 original would have lived), not a new allocation beside them.
+                narrowed = kernel.TryNarrow(transient!, _count,
+                    bytes => VulkanWeightImportPolicy.TryAllocateInDirectSlab(device, bytes) ?? device.AllocateDeviceLocal(bytes));
             }
             finally { VulkanWeightImportPolicy.ReleaseDirectTransient(device, transient!); }
             if (narrowed is null)

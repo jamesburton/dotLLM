@@ -80,12 +80,12 @@ internal sealed class GdnGateNarrowF32Kernel : IDisposable
     /// Narrows <paramref name="count"/> (even) F32 values of <paramref name="src"/> into a new device-local BF16 buffer. Returns null, with nothing
     /// kept, when any value is not exactly BF16 (<paramref name="src"/> is untouched either way).
     /// </summary>
-    internal unsafe VulkanDevice.Buffer? TryNarrow(VulkanDevice.Buffer src, long count)
+    internal unsafe VulkanDevice.Buffer? TryNarrow(VulkanDevice.Buffer src, long count, Func<long, VulkanDevice.Buffer>? allocate = null)
     {
         if (count <= 0 || (count & 1) != 0) throw new ArgumentOutOfRangeException(nameof(count));
         if (src.Size < count * sizeof(float)) throw new ArgumentException("src buffer too small.", nameof(src));
         long words = count / 2;
-        var dst = _device.AllocateDeviceLocal(words * sizeof(uint));
+        var dst = allocate?.Invoke(words * sizeof(uint)) ?? _device.AllocateDeviceLocal(words * sizeof(uint));
         VulkanDevice.Buffer? flag = null;
         bool keep = false;
         try

@@ -299,6 +299,20 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     /// </summary>
     internal bool TryLoadTransient(nint srcPtr, long bytes, out VulkanDevice.Buffer? buf) => TryLoadCore(srcPtr, bytes, transient: true, out buf);
 
+    /// <summary>
+    /// A plain device-local buffer carved from the open DirectStorage slabs (first fit, else a fresh slab): no read is enqueued. The narrowed GDN gates (#2082)
+    /// take the room the F32 originals would have occupied instead of opening a separate allocation next to slabs whose slack is already paid for.
+    /// Null when the store is unusable, or the buffer would not fit a slab.
+    /// </summary>
+    internal VulkanDevice.Buffer? TryAllocateInSlab(long bytes)
+    {
+        if (_disposed || Failed || bytes <= 0) return null;
+        long padded = (bytes + 3) & ~3L;
+        if (padded >= DedicatedThresholdBytes) return null;
+        var sub = Place(padded, out _);
+        return sub?.Buffer;
+    }
+
     /// <summary>Frees a buffer from <see cref="TryLoadTransient"/> and its heap (immediately; this store's reference is dropped too).</summary>
     internal void ReleaseTransient(VulkanDevice.Buffer buf)
     {

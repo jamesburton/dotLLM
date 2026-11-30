@@ -366,6 +366,10 @@ internal static class VulkanWeightImportPolicy
         return direct is not null && direct.TryLoadTransient(srcPtr, bytes, out buf);
     }
 
+    /// <summary>#2082: a device-local buffer carved from the DirectStorage slabs (see <c>DirectWeightStore.TryAllocateInSlab</c>), or null when DirectStorage is not in use.</summary>
+    internal static VulkanDevice.Buffer? TryAllocateInDirectSlab(VulkanDevice device, long bytes)
+        => IsDisabled || !DirectStorage.DirectWeightStore.EnabledFor(device) ? null : DirectStorage.DirectWeightStore.TryGet(device)?.TryAllocateInSlab(bytes);
+
     /// <summary>Frees a buffer from <see cref="TryDirectTransient"/> together with its heap.</summary>
     internal static void ReleaseDirectTransient(VulkanDevice device, VulkanDevice.Buffer buf)
         => DirectStorage.DirectWeightStore.TryGet(device)?.ReleaseTransient(buf);
