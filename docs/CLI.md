@@ -1070,6 +1070,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_CUDA_Q8_STAGED_GEMV` | when DOTLLM_CUDA_Q8_STAGED_GEMV=0 disables the staged kernel. | `CudaQ8_0StagedGemv.cs` |
 | `DOTLLM_CUDA_RESIDUAL_SCALE` | Power of two the F16 residual stream is carried at on architectures whose residual nears the F16 range (Flint, #1191): default 1/8 (DOTLLM_CUDA_RESIDUAL_SCALE; 1 disables it for A/B). Exact: every residual read is an RMSNorm. | `CudaTransformerModel.cs` |
 | `DOTLLM_CUDA_SMALL_S_MAX` | Environment variable overriding DefaultMaxColumns; 0 disables the path. | `CudaSmallSGemvDispatch.cs` |
+| `DOTLLM_CUDA_SPECULATION` | Developer opt-in for draft-model and prompt-lookup speculation on this host (#2085): DOTLLM_CUDA_SPECULATION=1. Mutable for tests. | `CudaTransformerModel.cs` |
 | `DOTLLM_CUDA_SPLIT_MIN_KV` | Minimum KV rows per split before further splitting stops paying for its own grid.sync + combine overhead. Override via DOTLLM_CUDA_SPLIT_MIN_KV. Issue #219 fix (was 128): at 128, this term was the BINDING clamp in ComputeAttent... | `CudaKernels.cs` |
 | `DOTLLM_CUDA_SPLIT_TARGET_BLOCKS` | Target total co-resident blocks for ComputeAttentionKvSplit's occupancy term (baseBlocks is numKvHeads for the combined kernel). Default derived from an RTX-3060 sweep against the real Bonsai-27B shape (numKvHeads=4, headDim=25... | `CudaKernels.cs` |
 | `DOTLLM_CUDA_STEP_GRAPH` | Kill switch for the step graph (default on). Mutable so tests can A/B in one process. | `CudaTransformerModel.StepGraph.cs` |
