@@ -158,7 +158,7 @@ public static class ServerStartup
     /// </summary>
     public static ILoraAdapterRegistry CreateLoraRegistry()
         => new LoraAdapterRegistry(
-            (name, path) => PeftAdapterLoader.LoadFromDirectory(name, path, baseConfig: null));
+            (name, path) => GgufLoraAdapterLoader.LoadAny(name, path, baseConfig: null));
 
     /// <summary>
     /// Loads a model from the given GGUF path and returns a fully populated <see cref="ServerState"/>.

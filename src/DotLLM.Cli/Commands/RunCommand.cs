@@ -713,7 +713,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             {
                 var (path, weight) = LoraSpec.Parse(settings.LoraPaths[i]);
                 string adapterName = $"cli[{i}]";
-                var inner = PeftAdapterLoader.LoadFromDirectory(adapterName, path, config);
+                var inner = GgufLoraAdapterLoader.LoadAny(adapterName, path, config);
                 innerAdapters.Add(inner);
                 if (!inner.IsCompatible(config))
                     throw new InvalidOperationException(
@@ -800,8 +800,9 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 if (model is not DotLLM.Core.Vision.IImageInputModel)
                     throw new NotSupportedException($"--image: the {config.Architecture} model does not accept image input (supported: Inkling 2 and Bonsai 2.5 / Qwen3.5+ hybrid with a Qwen3-VL mmproj).");
                 if (gguf is null) throw new NotSupportedException("--image needs a GGUF model with an embedded chat template.");
-                // The image prefill (IImageInputModel.ForwardWithImages) takes no adapter and would silently run the base model: refuse, as the server does.
-                if (loraAdapter is not null) throw new NotSupportedException("--image cannot be combined with --lora: the image prefill would not apply the adapter.");
+                // A LoRA adapter rides the image prefill (#2097) on a model that applies it there; any other model would silently run the base model: refuse, as the server does.
+                if (loraAdapter is not null && model is not DotLLM.Core.Vision.IImageInputModel { SupportsImageLora: true })
+                    throw new NotSupportedException($"--image cannot be combined with --lora on the {config.Architecture} model: its image prefill does not apply the adapter.");
                 var imageLimits = DotLLM.Core.Vision.ImageLimits.Resolve(overLimit: settings.ImageOverLimit);
                 if (settings.Images.Length > imageLimits.MaxImagesPerRequest)
                     throw new NotSupportedException($"--image: {settings.Images.Length} images given, at most {imageLimits.MaxImagesPerRequest} are accepted (DOTLLM_IMAGE_MAX_IMAGES).");
