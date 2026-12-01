@@ -60,7 +60,7 @@ stock file for a curated alternative build of the same base model, for example a
 The index is embedded in the build and overridable by `~/.dotllm/variants.json` (`DOTLLM_VARIANTS_FILE`); each entry pins the repo, exact file,
 git revision and sha256, plus the licence and notes. The file is picked by that pin, never by the quant-substring heuristic, and its sha256 is
 verified after download (a mismatch is an error and nothing is recorded). A variant the index lacks for that base or quant is an error that lists
-the variants that do exist; it never falls back to stock. When several entries share a tag the first listed wins; `--variant abliterated:kelsey`
+the variants that do exist; it never falls back to stock. When several entries share a tag the first listed wins (each of them must then name a `source`, or the index is refused); `--variant abliterated:kelsey`
 picks one by producer. The download sidecar `<mirror file>.dotllm.json` records which variant a file is, and `dotllm list` (a `Variant` column and
 `variant` in `--json`), `GET /v1/models/available`, `/v1/models` and `/api/tags` show it. List the index with `dotllm model variants`.
 
@@ -930,6 +930,7 @@ Some variables are read at process start, others per model load - set them befor
 |---|---|---|
 | `DOTLLM_MODELS_DIR` | `~/.dotllm/models` | Directory of the dotLLM model store (`model pull` target, `list` source). |
 | `DOTLLM_PROFILES_DIR` | `~/.dotllm/profiles` | Where `model create` stores profiles. |
+| `HF_ENDPOINT` | `https://huggingface.co` | Hub base URL the downloader resolves files against (huggingface_hub's own variable; mirrors, and tests pointing at a dead port). |
 | `DOTLLM_VARIANTS_FILE` | `~/.dotllm/variants.json` | Override/extension of the embedded model variants index (`--variant`): an entry with the same base, quant, variant and source replaces the built-in one, others are added. A malformed file is an error. |
 | `HF_HUB_CACHE`, `HF_HOME` | `~/.cache/huggingface/hub` | Hugging Face hub cache that is searched (read in place) and downloaded into. `HF_HUB_CACHE` wins over `HF_HOME/hub`. |
 | `HF_TOKEN` | unset | Token sent with Hugging Face requests (gated or private repos). |

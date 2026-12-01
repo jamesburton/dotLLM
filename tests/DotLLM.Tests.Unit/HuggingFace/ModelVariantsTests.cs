@@ -32,7 +32,7 @@ public sealed class ModelVariantsTests : IDisposable
 
     public ModelVariantsTests()
     {
-        foreach (string k in new[] { "DOTLLM_PROFILES_DIR", "DOTLLM_MODELS_DIR", "HF_HUB_CACHE", "DOTLLM_VARIANTS_FILE" })
+        foreach (string k in new[] { "DOTLLM_PROFILES_DIR", "DOTLLM_MODELS_DIR", "HF_HUB_CACHE", "DOTLLM_VARIANTS_FILE", "HF_ENDPOINT" })
             _env[k] = Environment.GetEnvironmentVariable(k);
         Environment.SetEnvironmentVariable("DOTLLM_PROFILES_DIR", Path.Combine(_root, "profiles"));
         Environment.SetEnvironmentVariable("DOTLLM_MODELS_DIR", ModelsDir);
@@ -125,11 +125,19 @@ public sealed class ModelVariantsTests : IDisposable
 
         Assert.Throws<ModelVariantIndexException>(() => Index(EntryJson("abliterated", "", VariantRepo, VariantFile, "abc")));                  // short sha
         Assert.Throws<ModelVariantIndexException>(() => Index(EntryJson("abliterated", "", VariantRepo, VariantFile, new string('z', 64))));   // non-hex sha
-        Assert.Throws<ModelVariantIndexException>(() => Index(EntryJson("abliterated", "", VariantRepo, VariantFile, Sha0, revision: "main")));  // unpinned revision
+        foreach (string badRev in new[] { "main", "dev", "../x", "0123456789abcdef", new string('g', 40), new string('a', 39), new string('a', 41) })
+            Assert.Throws<ModelVariantIndexException>(() => Index(EntryJson("abliterated", "", VariantRepo, VariantFile, Sha0, revision: badRev)));   // only a 40-hex commit pins
         Assert.Throws<ModelVariantIndexException>(() => Index(EntryJson("abl:iterated", "", VariantRepo, VariantFile, Sha0)));                // ':' would break tag:source
-        Assert.Throws<ModelVariantIndexException>(() => Index(EntryJson("abliterated", "", VariantRepo, "../x.gguf", Sha0)));                 // escapes the repo
+        foreach (string badFile in new[] { "../x.gguf", "a/../x.gguf", "a:ads.gguf", "a\\b.gguf", "dir//f.gguf", "./f.gguf", "/abs.gguf", "C:/x.gguf", " .gguf" })
+            Assert.Throws<ModelVariantIndexException>(() => Index(EntryJson("abliterated", "", VariantRepo, badFile, Sha0)));                  // escapes the repo or hides a stream
+        foreach (string badRepo in new[] { "x/../../../outside", "../a/b", "a/b/c", "a", "a/.", "a\\b", "/a/b", "C:/b", "a/b:s" })
+        {
+            Assert.Throws<ModelVariantIndexException>(() => Index(EntryJson("abliterated", "", badRepo, VariantFile, Sha0)));
+            Assert.Throws<ModelVariantIndexException>(() => Index(EntryJson("abliterated", "", VariantRepo, VariantFile, Sha0, @base: badRepo)));
+        }
+        Assert.Single(Index(EntryJson("abliterated", "", "Org-1/Repo_2.x", "sub/dir/m-PQ2_0.mtp.gguf", Sha0)).Entries);                      // legitimate shapes still parse
         Assert.Throws<ModelVariantIndexException>(() => Index(ok, ok));                                                                          // duplicate key
-        Assert.Throws<ModelVariantIndexException>(() => Index("""{"base":"a/b","quant":"Q","variant":"v","repo":"a/b","file":"f.gguf","revision":"0123456789abcdef","sha256":"%s"}""".Replace("%s", Sha0))); // no license
+        Assert.Throws<ModelVariantIndexException>(() => Index("""{"base":"a/b","quant":"Q","variant":"v","repo":"a/b","file":"f.gguf","revision":"0123456789abcdef0123456789abcdef01234567","sha256":"%s"}""".Replace("%s", Sha0))); // no license
     }
 
     // ───────────────────────────── override merge ─────────────────────────────
@@ -477,6 +485,246 @@ public sealed class ModelVariantsTests : IDisposable
         Assert.Null(ModelVariantStore.VariantOfModelId("plain", ModelsDir));
         Assert.Null(ModelVariantStore.VariantOfModelId("some/stock/model.gguf", ModelsDir));
         Assert.Null(ModelVariantStore.VariantOfModelId(null, ModelsDir));
+    }
+
+    // ───────────────────────────── review fixes ─────────────────────────────
+
+    [Fact]
+    public void Index_SourcelessEntryBesideSiblingsOfTheSameTag_IsRefused_SoEverySpecIsSelectable()
+    {
+        // Parse: the same document.
+        Assert.Throws<ModelVariantIndexException>(() => Index(
+            EntryJson("abliterated", "heretic", "a/h", "h.gguf", Sha0), EntryJson("abliterated", "", "b/k", "k.gguf", new string('b', 64))));
+        // An override that adds a source-less sibling to the embedded abliterated pair.
+        Directory.CreateDirectory(_root);
+        string o = Path.Combine(_root, "o2.json");
+        File.WriteAllText(o, IndexJson(EntryJson("abliterated", "", "mine/x", "x.gguf", Sha0, @base: "prism-ml/Ternary-Bonsai-2.5-27B-GGUF")));
+        var ex = Assert.Throws<ModelVariantIndexException>(() => ModelVariantIndex.Load(o));
+        Assert.Contains("source", ex.Message);
+        // Alone, or with a source, it is fine.
+        Assert.Single(Index(EntryJson("abliterated", "", "a/h", "h.gguf", Sha0)).Entries);
+        Assert.Equal(2, Index(EntryJson("abliterated", "one", "a/h", "h.gguf", Sha0), EntryJson("abliterated", "two", "b/k", "k.gguf", new string('b', 64))).Entries.Count);
+    }
+
+    [Fact]
+    public async Task PullAsync_AnOlderSameSizeFileAtTheStorePath_IsNotRecordedAsTheVariant()
+    {
+        // Review item 1: LinkOrCopy keeps an existing same-size file, so the store entry could be an older stock pull while the blob is the
+        // verified variant. The sidecar must describe what is at the returned path.
+        var bytes = Payload(7);
+        var older = Payload(8);   // same length, different content
+        string mirror = HubCache.MirrorPath(VariantRepo, VariantFile, ModelsDir);
+        Directory.CreateDirectory(Path.GetDirectoryName(mirror)!);
+        File.WriteAllBytes(mirror, older);
+        using var hub = new MiniHub(bytes);
+        var v = Pinned(bytes);
+
+        using var downloader = new HuggingFaceDownloader(cdnBase: hub.BaseUrl);
+        string path = await ModelVariantStore.PullAsync(v, downloader, null, default, CacheRoot, ModelsDir);
+
+        Assert.Equal(mirror, path);
+        Assert.Equal(Sha(bytes), ModelVariantStore.Sha256Hex(path));                         // the returned file IS the pinned build
+        Assert.Equal("abliterated:one", ModelVariantStore.ReadRecord(VariantRepo, VariantFile, ModelsDir)!.Spec);
+        string aside = Assert.Single(Directory.GetFiles(Path.GetDirectoryName(mirror)!, "*.stale-*"));
+        Assert.Equal(older, await File.ReadAllBytesAsync(aside));                            // the old file was moved aside, not deleted
+    }
+
+    [Fact]
+    public async Task PullAsync_AMatchingStoreEntryAlreadyThere_IsKeptAsIs()
+    {
+        var bytes = Payload();
+        string mirror = HubCache.MirrorPath(VariantRepo, VariantFile, ModelsDir);
+        Directory.CreateDirectory(Path.GetDirectoryName(mirror)!);
+        File.WriteAllBytes(mirror, bytes);
+        using var hub = new MiniHub(bytes);
+
+        using var downloader = new HuggingFaceDownloader(cdnBase: hub.BaseUrl);
+        await ModelVariantStore.PullAsync(Pinned(bytes), downloader, null, default, CacheRoot, ModelsDir);
+
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(mirror)!, "*.stale-*"));
+        Assert.NotNull(ModelVariantStore.ReadRecord(VariantRepo, VariantFile, ModelsDir));
+    }
+
+    [Fact]
+    public async Task PullAsync_ACorruptCachedBlob_IsRemoved_SoARetryDownloadsAgain()
+    {
+        // Review item 4: a blob that does not match its own content-hash name used to stay (and a retry made 0 downloads).
+        var bytes = Payload();
+        string blob = HubCache.BlobPath(VariantRepo, Sha(bytes), CacheRoot);
+        Directory.CreateDirectory(Path.GetDirectoryName(blob)!);
+        File.WriteAllBytes(blob, Payload(99));
+        using var hub = new MiniHub(bytes);
+        var v = Pinned(bytes);
+        using var downloader = new HuggingFaceDownloader(cdnBase: hub.BaseUrl);
+
+        var ex = await Assert.ThrowsAsync<ModelVariantChecksumException>(() => ModelVariantStore.PullAsync(v, downloader, null, default, CacheRoot, ModelsDir));
+
+        Assert.Contains("corrupt", ex.Message);
+        Assert.False(File.Exists(blob));
+        Assert.False(File.Exists(HubCache.SnapshotFilePath(VariantRepo, Commit, VariantFile, CacheRoot)));
+        Assert.False(File.Exists(HubCache.MirrorPath(VariantRepo, VariantFile, ModelsDir)));
+        Assert.Null(ModelVariantStore.ReadRecord(VariantRepo, VariantFile, ModelsDir));
+
+        string path = await ModelVariantStore.PullAsync(v, downloader, null, default, CacheRoot, ModelsDir);   // the retry works and downloads once
+        Assert.Equal(Sha(bytes), ModelVariantStore.Sha256Hex(path));
+        Assert.Equal(1, hub.GetCount);
+    }
+
+    [Fact]
+    public async Task PullAsync_StaleIndex_KeepsThePreExistingStoreEntry_AndNamesTheFilesToRemove()
+    {
+        var served = Payload(5);
+        var existing = Payload(6);
+        string mirror = HubCache.MirrorPath(VariantRepo, VariantFile, ModelsDir);
+        Directory.CreateDirectory(Path.GetDirectoryName(mirror)!);
+        File.WriteAllBytes(mirror, existing);
+        using var hub = new MiniHub(served);
+        using var downloader = new HuggingFaceDownloader(cdnBase: hub.BaseUrl);
+
+        var ex = await Assert.ThrowsAsync<ModelVariantChecksumException>(() =>
+            ModelVariantStore.PullAsync(Pinned(Payload(1)), downloader, null, default, CacheRoot, ModelsDir));
+
+        Assert.Equal(existing, await File.ReadAllBytesAsync(mirror));                       // not ours to remove
+        Assert.Contains(HubCache.BlobPath(VariantRepo, Sha(served), CacheRoot), ex.Message);   // the user is told exactly what to delete
+        Assert.Contains(HubCache.SnapshotFilePath(VariantRepo, Commit, VariantFile, CacheRoot), ex.Message);
+    }
+
+    [Fact]
+    public void FindVerifiedLocal_AnHfDownloadCopy_IsLinkedIntoTheStoreAndRecordedOnce()
+    {
+        // Review item 5: a copy fetched by `hf download` is adopted (hardlinked, never copied) so listings show it and it is not re-hashed.
+        var bytes = Payload();
+        var v = Pinned(bytes);
+        PutInHubCache(VariantRepo, VariantFile, bytes);
+        string mirror = HubCache.MirrorPath(VariantRepo, VariantFile, ModelsDir);
+        Assert.False(File.Exists(mirror));
+
+        Assert.Equal(mirror, ModelVariantStore.FindVerifiedLocal(v, ModelsDir, CacheRoot));
+
+        Assert.True(File.Exists(mirror));
+        Assert.Equal(mirror, ModelVariantStore.TryFindRecorded(v, ModelsDir));   // what /v1/models/variants reports as downloaded
+        Assert.Equal(bytes.Length, ModelResolver.FileLength(mirror));
+        // Second call is served from the sidecar: corrupt the snapshot copy and it still resolves (no re-hash of the source).
+        File.WriteAllBytes(HubCache.SnapshotFilePath(VariantRepo, Commit, VariantFile, CacheRoot), new byte[bytes.Length]);
+        Assert.Equal(mirror, ModelVariantStore.FindVerifiedLocal(v, ModelsDir, CacheRoot));
+    }
+
+    [Fact]
+    public void FindVerifiedLocal_ADifferentFileAtTheStorePath_IsLeftAlone_AndTheVerifiedCopyIsUsed()
+    {
+        var bytes = Payload();
+        string snap = PutInHubCache(VariantRepo, VariantFile, bytes);
+        string mirror = HubCache.MirrorPath(VariantRepo, VariantFile, ModelsDir);
+        Directory.CreateDirectory(Path.GetDirectoryName(mirror)!);
+        File.WriteAllBytes(mirror, Payload(9));
+
+        string? path = ModelVariantStore.FindVerifiedLocal(Pinned(bytes), ModelsDir, CacheRoot);
+
+        Assert.Equal(Path.GetFullPath(snap), path);                                          // verified bytes, not the same-named stranger
+        Assert.Equal(Payload(9), File.ReadAllBytes(mirror));
+        Assert.Null(ModelVariantStore.ReadRecord(VariantRepo, VariantFile, ModelsDir));      // and nothing recorded for the stranger
+    }
+
+    [Fact]
+    public void FindVerifiedLocal_ANewerSnapshotOfAnotherRevision_DoesNotHideTheValidPinnedOne()
+    {
+        // Review item 6: EnumerateLocal keeps only the newest snapshot of a repo/file; the pinned revision's snapshot must be tried too.
+        var bytes = Payload();
+        string pinned = PutInHubCache(VariantRepo, VariantFile, bytes);                       // snapshots/{Commit}/...
+        string other = HubCache.SnapshotFilePath(VariantRepo, new string('f', 40), VariantFile, CacheRoot);
+        Directory.CreateDirectory(Path.GetDirectoryName(other)!);
+        File.WriteAllBytes(other, Payload(77));
+        File.SetLastWriteTimeUtc(other, DateTime.UtcNow.AddHours(1));                        // the newer one wins the listing
+
+        string? path = ModelVariantStore.FindVerifiedLocal(Pinned(bytes), ModelsDir, CacheRoot);
+
+        Assert.NotNull(path);
+        Assert.Equal(Sha(bytes), ModelVariantStore.Sha256Hex(path!));
+    }
+
+    [Fact]
+    public void Codes_SurviveTheActivationStringPath()
+    {
+        // Review item 8: ServerState.EnsureActiveAsync returns the exception message; the HTTP layer recovers the code from it.
+        var notFound = Assert.Throws<ModelVariantNotFoundException>(() => Two().Select(BaseRepo, null, "nope"));
+        Assert.Equal("variant_not_found", AmbiguousModelReferenceException.CodeFor(notFound.Message));
+        Assert.Equal("variant_not_found", AmbiguousModelReferenceException.CodeFor(
+            Assert.Throws<ModelVariantNotFoundException>(() => ModelVariantIndex.SelectFor(@"C:\x.gguf", null, "v", Two())).Message));
+        Assert.Equal("variant_not_found", AmbiguousModelReferenceException.CodeFor(
+            Assert.Throws<ModelVariantNotFoundException>(() => Two().Select("x/y", null, "v")).Message));
+        var v = Pinned(Payload(1));
+        PutInHubCache(VariantRepo, VariantFile, Payload(2));
+        var sum = Assert.Throws<ModelVariantChecksumException>(() => ModelVariantStore.FindVerifiedLocal(v, ModelsDir, CacheRoot));
+        Assert.Equal("variant_checksum_mismatch", AmbiguousModelReferenceException.CodeFor(sum.Message));
+        Assert.Equal("variant_index_invalid", AmbiguousModelReferenceException.CodeFor(
+            Assert.Throws<ModelVariantIndexException>(() => ModelVariantIndex.Parse("{ nope", "t")).Message));
+        Assert.Equal("model_not_found", AmbiguousModelReferenceException.CodeFor("Model not found: x"));   // unchanged for everything else
+    }
+
+    [Fact]
+    public async Task ActivationOfAProfileWithAMissingVariant_ReportsVariantNotFound_NotModelNotFound()
+    {
+        ModelProfileStore.Save("bad", new ModelProfile { From = "prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0-mtp", Variant = "no-such-variant" });
+        var state = new ServerState { Options = new ServerOptions { Model = "x", ModelId = "x" } };
+
+        string? error = await state.EnsureActiveAsync("bad", null, default);
+
+        Assert.NotNull(error);
+        Assert.Equal("variant_not_found", AmbiguousModelReferenceException.CodeFor(error!));
+        Assert.Contains("abliterated:heretic", error);
+    }
+
+    [Fact]
+    public async Task Downloader_HonoursHfEndpoint_SoTestsCanPointItAtADeadPort()
+    {
+        var bytes = Payload();
+        using var hub = new MiniHub(bytes);
+        Environment.SetEnvironmentVariable("HF_ENDPOINT", hub.BaseUrl);
+        using var downloader = new HuggingFaceDownloader();   // no explicit cdnBase
+        await ModelVariantStore.PullAsync(Pinned(bytes), downloader, null, default, CacheRoot, ModelsDir);
+        Assert.Equal(1, hub.GetCount);
+
+        Environment.SetEnvironmentVariable("HF_ENDPOINT", "http://127.0.0.1:9");
+        using var dead = new HuggingFaceDownloader();
+        await Assert.ThrowsAnyAsync<HttpRequestException>(() => dead.DownloadToHubCacheAsync("a/b", "c.gguf", null, CacheRoot, ModelsDir));
+    }
+
+    /// <summary>
+    /// CLAUDE.md JSON rule for a new context: an <c>init</c> initializer is dropped by source generation, so every deserialisable type of
+    /// the internal <c>ModelVariantJsonContext</c> (reached by reflection) must equal direct construction when <c>{}</c> is read.
+    /// </summary>
+    [Theory]
+    [InlineData("DotLLM.HuggingFace.ModelVariantJsonContext")]
+    [InlineData("DotLLM.HuggingFace.ModelProfileJsonContext")]
+    public void JsonContexts_DefaultsGuard_EveryTypeRoundTripsItsConstructionDefaults(string contextTypeName)
+    {
+        var ctxType = typeof(ModelVariantIndex).Assembly.GetType(contextTypeName)!;
+        var context = (System.Text.Json.Serialization.JsonSerializerContext)ctxType.GetProperty("Default", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
+        // The same enumeration JsonContextDefaultsTests uses: every JsonTypeInfo<T> property of the generated context.
+        var types = ctxType.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Select(p => p.PropertyType)
+            .Where(t => t.IsGenericType && t.GetGenericTypeDefinition() == typeof(System.Text.Json.Serialization.Metadata.JsonTypeInfo<>))
+            .Select(t => t.GetGenericArguments()[0])
+            .Where(t => t is { IsClass: true, IsAbstract: false } && t != typeof(string) && !t.IsArray && !typeof(System.Collections.IEnumerable).IsAssignableFrom(t))
+            .Distinct().ToList();
+        Assert.NotEmpty(types);
+        if (contextTypeName.EndsWith("ModelVariantJsonContext", StringComparison.Ordinal))
+            Assert.Contains(typeof(ModelVariantDto), types);   // the nested entry DTO is covered too
+
+        var failures = new List<string>();
+        foreach (Type type in types)
+        {
+            object direct = Activator.CreateInstance(type, nonPublic: true)!;
+            object? parsed = JsonSerializer.Deserialize("{}", type, context);
+            Assert.NotNull(parsed);
+            foreach (PropertyInfo p in type.GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(p => p.CanRead && p.GetIndexParameters().Length == 0))
+            {
+                object? a = p.GetValue(direct), b = p.GetValue(parsed);
+                bool same = a is Array xa && b is Array xb ? xa.Length == xb.Length : Equals(a, b);
+                if (!same) failures.Add($"{type.Name}.{p.Name}: constructed {a ?? "null"} vs deserialised {b ?? "null"}");
+            }
+        }
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
     }
 
     // ───────────────────────────── loopback hub ─────────────────────────────

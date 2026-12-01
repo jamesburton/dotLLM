@@ -722,6 +722,16 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
     }
 
     /// <inheritdoc/>
+    /// <summary>
+    /// For <c>serve --variant</c> (#2105) the model is served under its own file id: <see cref="ServerOptions.Model"/> (the name a request may
+    /// use to mean "the model this server was started with") becomes that id instead of the BASE reference, so a request for the base
+    /// (stock) is not answered by the variant. Without a variant the options are returned unchanged.
+    /// </summary>
+    /// <param name="options">The options with <see cref="ServerOptions.ModelId"/> already set.</param>
+    /// <param name="variant">The <c>--variant</c> value.</param>
+    internal static ServerOptions WithVariantIdentity(ServerOptions options, string? variant) =>
+        string.IsNullOrWhiteSpace(variant) ? options : options with { Model = options.ModelId, Quant = null };
+
     public override async Task<int> ExecuteAsync(CommandContext context, Settings settings)
     {
         // Timestamp every "[dotllm] ..." line from here on, startup load included (#1021).
@@ -812,8 +822,7 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
             serverOptions = serverOptions with { ModelId = ServerStartup.ModelIdFor(settings.Model, resolvedPath) };
             // A variant is served under its own file id, never under the base name: a request for the base model (stock) must not be
             // answered by the variant just because the server was started with the base reference (#2105).
-            if (!string.IsNullOrWhiteSpace(settings.Variant))
-                serverOptions = serverOptions with { Model = serverOptions.ModelId, Quant = null };
+            serverOptions = WithVariantIdentity(serverOptions, settings.Variant);
 
             try
             {

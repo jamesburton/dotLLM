@@ -13,24 +13,23 @@ namespace DotLLM.Tests.Unit.Cli;
 public sealed class ModelVariantCliTests : IDisposable
 {
     private const string Base = "prism-ml/Ternary-Bonsai-2.5-27B-GGUF";
+    private const string DeadEndpoint = "http://127.0.0.1:9";
     private readonly string _root = Path.Combine(Path.GetTempPath(), "dotllm-2105-cli-" + Guid.NewGuid().ToString("N"));
     private readonly Dictionary<string, string?> _env = [];
 
     public ModelVariantCliTests()
     {
-        foreach (string k in new[] { "DOTLLM_PROFILES_DIR", "DOTLLM_MODELS_DIR", "HF_HUB_CACHE", "DOTLLM_VARIANTS_FILE", "OLLAMA_MODELS", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY" })
+        foreach (string k in new[] { "DOTLLM_PROFILES_DIR", "DOTLLM_MODELS_DIR", "HF_HUB_CACHE", "DOTLLM_VARIANTS_FILE", "OLLAMA_MODELS", "HF_ENDPOINT" })
             _env[k] = Environment.GetEnvironmentVariable(k);
         Environment.SetEnvironmentVariable("DOTLLM_PROFILES_DIR", Path.Combine(_root, "profiles"));
         Environment.SetEnvironmentVariable("DOTLLM_MODELS_DIR", Path.Combine(_root, "models"));
         Environment.SetEnvironmentVariable("HF_HUB_CACHE", Path.Combine(_root, "hub"));
         Environment.SetEnvironmentVariable("OLLAMA_MODELS", Path.Combine(_root, "ollama"));
         Environment.SetEnvironmentVariable("DOTLLM_VARIANTS_FILE", Path.Combine(_root, "absent-variants.json"));   // the embedded index only
-        // Guard rail: these tests must fail before any network use. If a regression ever lets one reach the Hub, a dead proxy turns a
-        // multi-gigabyte download into an immediate connection error (found when a mutant of Select let a pull run for minutes).
-        Environment.SetEnvironmentVariable("HTTPS_PROXY", "http://127.0.0.1:9");
-        Environment.SetEnvironmentVariable("HTTP_PROXY", "http://127.0.0.1:9");
-        Environment.SetEnvironmentVariable("ALL_PROXY", "http://127.0.0.1:9");
-        Environment.SetEnvironmentVariable("NO_PROXY", null);
+        // Guard rail: these tests must fail before any network use. The downloader reads HF_ENDPOINT (huggingface_hub's own override), so a
+        // regression that lets one reach the Hub talks to a dead port and fails at once instead of downloading gigabytes. (A dead HTTPS_PROXY
+        // does not work: HttpClient.DefaultProxy is cached per process.)
+        Environment.SetEnvironmentVariable("HF_ENDPOINT", DeadEndpoint);
     }
 
     /// <summary>
@@ -127,6 +126,38 @@ public sealed class ModelVariantCliTests : IDisposable
         var (rc, output) = Run("serve", Base, "--variant", "nope", "--no-ui");
         Assert.Equal(1, rc);
         Assert.Contains("No variant 'nope'", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void GuardRail_APullThatWouldReachTheHub_FailsFastAtTheDeadEndpoint()
+    {
+        // Proves the guard is live: a variant that DOES resolve (so the command proceeds to the download) hits the dead endpoint, not the Hub.
+        var (rc, output) = Run("model", "pull", Base + ":PQ2_0-mtp", "--variant", "abliterated");
+        Assert.Equal(1, rc);
+        Assert.Contains("127.0.0.1", output + "", StringComparison.Ordinal);   // the connection error names the dead endpoint
+        Assert.False(File.Exists(HubCache.MirrorPath("OS-Software/Ternary-Bonsai-2.5-27B-Uncensored-Heretic-GGUF", "Ternary-Bonsai-2.5-27B-Uncensored-Heretic-PQ2_0-mtp.gguf", Path.Combine(_root, "models"))));
+    }
+
+    [Fact]
+    public void ServeVariantIdentity_RewritesModelToTheFileId_SoTheBaseNameDoesNotNameTheVariant()
+    {
+        const string variantId = "OS-Software/Ternary-Bonsai-2.5-27B-Uncensored-Heretic-GGUF/Ternary-Bonsai-2.5-27B-Uncensored-Heretic-PQ2_0-mtp.gguf";
+        string variantPath = Path.Combine(_root, "variant.gguf"), stockPath = Path.Combine(_root, "stock.gguf");
+        var started = new DotLLM.Server.ServerOptions { Model = Base, Quant = "PQ2_0-mtp", ModelId = variantId };
+
+        var plain = DotLLM.Cli.Commands.ServeCommand.WithVariantIdentity(started, null);
+        var variant = DotLLM.Cli.Commands.ServeCommand.WithVariantIdentity(started, "abliterated");
+
+        Assert.Same(started, plain);                      // no --variant: untouched
+        Assert.Equal(variantId, variant.Model);
+        Assert.Null(variant.Quant);
+
+        // A request for the BASE (stock) must not be taken for the loaded variant; the variant's own id still is.
+        string? Resolve(string r) => r == Base ? stockPath : variantPath;
+        Assert.False(DotLLM.Server.ModelAliases.Names(Base, variant.ModelId, variant.Model, variantPath, Resolve));
+        Assert.True(DotLLM.Server.ModelAliases.Names(variantId, variant.ModelId, variant.Model, variantPath, Resolve));
+        // The hazard this prevents: with Model left as the base reference, the base name is "served as" the variant.
+        Assert.True(DotLLM.Server.ModelAliases.Names(Base, started.ModelId, started.Model, variantPath, Resolve));
     }
 
     [Fact]

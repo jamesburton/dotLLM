@@ -20,6 +20,20 @@ public class ModelVariantException : Exception
 
     /// <summary>Stable machine-readable error code.</summary>
     public string Code { get; }
+
+    /// <summary>
+    /// The error code of a variant failure that only survives as a message string (the server's activation path returns strings, not exceptions),
+    /// or null when <paramref name="message"/> is not a variant message. The messages of this family start with fixed prefixes.
+    /// </summary>
+    /// <param name="message">An activation error message.</param>
+    public static string? CodeForMessage(string? message)
+    {
+        if (message is null) return null;
+        if (message.StartsWith("No variant", StringComparison.Ordinal) || message.StartsWith("--variant ", StringComparison.Ordinal)) return "variant_not_found";
+        if (message.StartsWith("sha256 mismatch for variant", StringComparison.Ordinal)) return "variant_checksum_mismatch";
+        if (message.StartsWith("The variants index", StringComparison.Ordinal) || message.StartsWith("Cannot read the variants override", StringComparison.Ordinal)) return "variant_index_invalid";
+        return null;
+    }
 }
 
 /// <summary>The index (embedded or the user's override) is malformed.</summary>
@@ -226,6 +240,7 @@ public sealed class ModelVariantIndex
             int i = list.FindIndex(e => e.Key == u.Key);
             if (i >= 0) list[i] = u; else list.Add(u);
         }
+        RequireUnambiguousSpecs(list, "merged variants index (embedded + override)");
         return new ModelVariantIndex(list);
     }
 
@@ -253,26 +268,56 @@ public sealed class ModelVariantIndex
             string sha = Req(d.Sha256, "sha256").ToLowerInvariant();
             if (sha.Length != 64 || !sha.All(Uri.IsHexDigit))
                 throw new ModelVariantIndexException($"{at}: sha256 must be 64 hex characters.");
-            string rev = Req(d.Revision, "revision");
-            if (rev.Equals("main", StringComparison.OrdinalIgnoreCase))
-                throw new ModelVariantIndexException($"{at}: revision must be a pinned commit, not 'main'.");
+            string rev = Req(d.Revision, "revision").ToLowerInvariant();
+            if (!CommitRx.IsMatch(rev))
+                throw new ModelVariantIndexException($"{at}: revision '{rev}' must be a pinned 40-character lower-case hex commit (not a branch name or a path).");
             string tag = Req(d.Variant, "variant");
             if (tag.Contains(':') || tag.Contains(' ')) throw new ModelVariantIndexException($"{at}: variant '{tag}' must not contain ':' or spaces.");
             string source = d.Source?.Trim() ?? "";
             if (source.Contains(':') || source.Contains(' ')) throw new ModelVariantIndexException($"{at}: source '{source}' must not contain ':' or spaces.");
             string file1 = Req(d.File, "file");
-            if (file1.Contains("..", StringComparison.Ordinal) || Path.IsPathRooted(file1))
-                throw new ModelVariantIndexException($"{at}: file '{file1}' must be a relative name inside the repo.");
+            if (!IsSafeRepoFile(file1))
+                throw new ModelVariantIndexException($"{at}: file '{file1}' must be '/'-separated names of letters, digits, '.', '_' and '-' only (no '..', drive, stream or empty segments).");
+            string baseRepo = Req(d.Base, "base"), repo = Req(d.Repo, "repo");
+            if (!IsSafeRepoId(baseRepo)) throw new ModelVariantIndexException($"{at}: base '{baseRepo}' is not a Hugging Face repo id (owner/name).");
+            if (!IsSafeRepoId(repo)) throw new ModelVariantIndexException($"{at}: repo '{repo}' is not a Hugging Face repo id (owner/name).");
             var v = new ModelVariant
             {
-                Base = Req(d.Base, "base"), Quant = Req(d.Quant, "quant"), Tag = tag, Source = source,
-                Repo = Req(d.Repo, "repo"), File = file1, Revision = rev, Sha256 = sha, SizeBytes = d.SizeBytes,
+                Base = baseRepo, Quant = Req(d.Quant, "quant"), Tag = tag, Source = source,
+                Repo = repo, File = file1, Revision = rev, Sha256 = sha, SizeBytes = d.SizeBytes,
                 License = Req(d.License, "license"), Method = d.Method, Notes = d.Notes, Flags = d.Flags ?? [],
             };
             if (!seen.Add(v.Key)) throw new ModelVariantIndexException($"{at} duplicates an earlier entry (same base, quant, variant and source).");
             entries.Add(v);
         }
+        RequireUnambiguousSpecs(entries, origin);
         return new ModelVariantIndex(entries);
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex CommitRx = new("^[0-9a-f]{40}$", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromSeconds(2));
+    private static readonly System.Text.RegularExpressions.Regex RepoIdRx = new(@"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromSeconds(2));
+    private static readonly System.Text.RegularExpressions.Regex FileSegmentRx = new(@"^[A-Za-z0-9_][A-Za-z0-9_.-]*$", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromSeconds(2));
+
+    /// <summary>True for an <c>owner/name</c> Hugging Face repo id with no <c>..</c> (the id becomes folder names under the model stores).</summary>
+    internal static bool IsSafeRepoId(string id) => RepoIdRx.IsMatch(id) && !id.Contains("..", StringComparison.Ordinal);
+
+    /// <summary>True for a repo-relative file path of '/'-separated plain segments (no <c>..</c>, drive letters, NTFS <c>:stream</c> or backslashes).</summary>
+    internal static bool IsSafeRepoFile(string file) =>
+        file.Split('/').All(seg => seg.Length > 0 && FileSegmentRx.IsMatch(seg) && !seg.Contains("..", StringComparison.Ordinal));
+
+    /// <summary>
+    /// Entries that share base, quant and tag must each name a <c>source</c>: a source-less entry's spec would be the bare tag, which selects the
+    /// first entry of the group instead, so the source-less one could never be chosen (and would silently shadow its siblings' order).
+    /// </summary>
+    private static void RequireUnambiguousSpecs(IReadOnlyList<ModelVariant> entries, string origin)
+    {
+        foreach (var g in entries.GroupBy(e => $"{e.Base}|{e.Quant}|{e.Tag}".ToLowerInvariant()))
+        {
+            if (g.Count() > 1 && g.Any(e => e.Source.Length == 0))
+                throw new ModelVariantIndexException(
+                    $"The variants index '{origin}' has {g.Count()} entries for {g.First().Base} / {g.First().Quant} / '{g.First().Tag}' and one has no 'source': " +
+                    "give every entry of a shared tag its own 'source' so each can be selected as tag:source.");
+        }
     }
 
     /// <summary>Entries for a base repo (case-insensitive), in index order.</summary>
@@ -385,14 +430,18 @@ public static class ModelVariantStore
         return Convert.ToHexStringLower(h.GetHashAndReset());
     }
 
-    private static ModelVariantChecksumException Mismatch(ModelVariant v, string actual, string path) => new(
-        $"sha256 mismatch for variant '{v.Spec}' ({v.Repo}/{v.File}): expected {v.Sha256}, got {actual} ({path}). The file is not the pinned build.");
+    private static ModelVariantChecksumException Mismatch(ModelVariant v, string actual, string path, string? advice = null) => new(
+        $"sha256 mismatch for variant '{v.Spec}' ({v.Repo}/{v.File}): expected {v.Sha256}, got {actual} ({path}). The file is not the pinned build." + (advice is null ? "" : " " + advice));
+
+    private static bool IsHex64(string s) => s.Length == 64 && s.All(Uri.IsHexDigit);
 
     /// <summary>
     /// The verified local copy of a variant, or null when it is not on disk. A copy whose sidecar already records the pinned sha256
-    /// (and size) is trusted; any other copy (e.g. one fetched with <c>hf download</c>) is hashed once and, when it matches, recorded.
+    /// (and size) is trusted. Otherwise the candidates are hashed (the pinned revision's hub-cache snapshot first, then every other local
+    /// copy of that repo/file, so a newer snapshot of another revision cannot hide a valid pinned one); the first match is adopted: hardlinked
+    /// into the dotLLM model store (never copied) and recorded, so it is not hashed again.
     /// </summary>
-    /// <exception cref="ModelVariantChecksumException">A local copy exists but is not the pinned file.</exception>
+    /// <exception cref="ModelVariantChecksumException">Local copies exist but none is the pinned file.</exception>
     public static string? FindVerifiedLocal(ModelVariant v, string? modelsDir = null, string? cacheRoot = null, CancellationToken ct = default)
     {
         string mirror = HubCache.MirrorPath(v.Repo, v.File, modelsDir);
@@ -401,16 +450,28 @@ public static class ModelVariantStore
             && File.Exists(mirror) && rec.SizeBytes == ModelResolver.FileLength(mirror))
             return mirror;
 
-        var local = ModelResolver.EnumerateLocal(modelsDir, cacheRoot)
-            .FirstOrDefault(m => m.RepoId.Equals(v.Repo, StringComparison.OrdinalIgnoreCase)
-                && (m.Filename.Equals(v.File, StringComparison.OrdinalIgnoreCase)
-                    || Path.GetFileName(m.Filename).Equals(v.File, StringComparison.OrdinalIgnoreCase)));
-        if (local is null) return null;
+        var candidates = new List<string>();
+        void Add(string path)
+        {
+            string full = Path.GetFullPath(path);
+            if (File.Exists(full) && !candidates.Contains(full, StringComparer.OrdinalIgnoreCase)) candidates.Add(full);
+        }
+        Add(HubCache.SnapshotFilePath(v.Repo, v.Revision, v.File, cacheRoot));
+        foreach (var m in ModelResolver.EnumerateLocal(modelsDir, cacheRoot))
+            if (m.RepoId.Equals(v.Repo, StringComparison.OrdinalIgnoreCase)
+                && (m.Filename.Equals(v.File, StringComparison.OrdinalIgnoreCase) || Path.GetFileName(m.Filename).Equals(v.File, StringComparison.OrdinalIgnoreCase)))
+                Add(m.FullPath);
+        if (candidates.Count == 0) return null;
 
-        string actual = Sha256Hex(local.FullPath, ct);
-        if (!actual.Equals(v.Sha256, StringComparison.OrdinalIgnoreCase)) throw Mismatch(v, actual, local.FullPath);
-        WriteRecord(v, local.SizeBytes, modelsDir);
-        return local.FullPath;
+        string? firstBad = null, firstActual = null;
+        foreach (string c in candidates)
+        {
+            string actual = Sha256Hex(c, ct);
+            if (actual.Equals(v.Sha256, StringComparison.OrdinalIgnoreCase)) return Adopt(v, c, mirror, modelsDir, ct);
+            firstBad ??= c;
+            firstActual ??= actual;
+        }
+        throw Mismatch(v, firstActual!, firstBad!, "Remove that copy (or pull the variant again) to continue.");
     }
 
     /// <summary>
@@ -437,18 +498,62 @@ public static class ModelVariantStore
     }
 
     /// <summary>
-    /// Checks a freshly downloaded file against the pinned sha256 and records the sidecar. On a mismatch the dotLLM mirror link is removed
-    /// (the shared hub cache is left alone), no sidecar is written (so it is never listed as the variant) and the error is thrown.
+    /// Makes a verified file the dotLLM store entry of the variant and records it. An existing store entry is kept only when it is
+    /// itself the pinned file; a hardlink is never replaced by a copy (when none is possible the verified file is used in place, unrecorded).
     /// </summary>
+    private static string Adopt(ModelVariant v, string verifiedPath, string mirror, string? modelsDir, CancellationToken ct)
+    {
+        long size = ModelResolver.FileLength(verifiedPath);
+        if (File.Exists(mirror))
+        {
+            if (!string.Equals(Path.GetFullPath(mirror), Path.GetFullPath(verifiedPath), StringComparison.OrdinalIgnoreCase)
+                && !Sha256Hex(mirror, ct).Equals(v.Sha256, StringComparison.OrdinalIgnoreCase))
+                return verifiedPath;   // a different file sits at the store path (an older stock pull): leave it, use the verified copy
+            WriteRecord(v, size, modelsDir);
+            return mirror;
+        }
+        if (!HubCache.TryCreateHardLink(ModelResolver.ResolveLinks(verifiedPath), mirror)) return verifiedPath;
+        WriteRecord(v, size, modelsDir);
+        return mirror;
+    }
+
+    /// <summary>
+    /// Checks a freshly downloaded variant against the pinned sha256 and records the sidecar. The blob is hashed, and so is a store entry that
+    /// existed before the download (<paramref name="mirrorPreExisted"/>): the downloader keeps a same-size file already at that path, which may be
+    /// an older stock pull, so it is replaced by a link to the verified blob (the old file is moved aside, never deleted).
+    /// </summary>
+    /// <remarks>
+    /// On a mismatch: when the blob does not match its own content-hash name it is corrupt, so blob, snapshot link, store entry and any old
+    /// sidecar are removed and a retry downloads again; otherwise the Hub serves bytes other than the pinned ones (the index is stale), nothing is
+    /// recorded, a store entry created by this pull is removed, and the error names the files to remove.
+    /// </remarks>
     /// <exception cref="ModelVariantChecksumException">The bytes are not the pinned file.</exception>
-    public static void VerifyDownloaded(ModelVariant v, HuggingFaceDownloader.HubCacheDownloadResult r, string? modelsDir = null, CancellationToken ct = default)
+    public static void VerifyDownloaded(ModelVariant v, HuggingFaceDownloader.HubCacheDownloadResult r, string? modelsDir = null,
+        CancellationToken ct = default, bool mirrorPreExisted = false)
     {
         string actual = Sha256Hex(r.BlobPath, ct);
         if (!actual.Equals(v.Sha256, StringComparison.OrdinalIgnoreCase))
         {
-            // Only dotLLM's own mirror link is removed: the hub cache is shared with other tools and is left untouched.
-            try { if (File.Exists(r.ModelPath)) File.Delete(r.ModelPath); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-            throw Mismatch(v, actual, r.BlobPath);
+            string blobName = Path.GetFileName(r.BlobPath);
+            DeleteRecord(v.Repo, v.File, modelsDir);
+            if (IsHex64(blobName) && !blobName.Equals(actual, StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (string p in new[] { r.SnapshotPath, r.BlobPath, r.ModelPath })
+                    try { if (File.Exists(p)) File.Delete(p); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                throw Mismatch(v, actual, r.BlobPath, "The cached copy was corrupt (it does not match its own checksum) and was removed; pull again.");
+            }
+            if (!mirrorPreExisted)
+                try { if (File.Exists(r.ModelPath)) File.Delete(r.ModelPath); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            throw Mismatch(v, actual, r.BlobPath,
+                $"The Hub serves other bytes at the pinned revision than the index records; update the index. To retry from scratch remove {r.SnapshotPath} and {r.BlobPath}.");
+        }
+
+        if (mirrorPreExisted && File.Exists(r.ModelPath)
+            && !Sha256Hex(r.ModelPath, ct).Equals(v.Sha256, StringComparison.OrdinalIgnoreCase))
+        {
+            // An older same-size file at the store path (the downloader keeps those): move it aside, link the verified blob in its place.
+            File.Move(r.ModelPath, r.ModelPath + ".stale-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss", System.Globalization.CultureInfo.InvariantCulture));
+            if (!HubCache.TryCreateHardLink(r.BlobPath, r.ModelPath)) File.Copy(r.BlobPath, r.ModelPath);
         }
         WriteRecord(v, r.SizeBytes, modelsDir);
     }
@@ -458,8 +563,9 @@ public static class ModelVariantStore
     public static async Task<string> PullAsync(ModelVariant v, HuggingFaceDownloader downloader,
         IProgress<(long bytesDownloaded, long? totalBytes)>? progress, CancellationToken ct, string? cacheRoot = null, string? modelsDir = null)
     {
+        bool preExisted = File.Exists(HubCache.MirrorPath(v.Repo, v.File, modelsDir));
         var r = await downloader.DownloadToHubCacheAsync(v.Repo, v.File, v.Revision, cacheRoot, modelsDir, progress, ct).ConfigureAwait(false);
-        VerifyDownloaded(v, r, modelsDir, ct);
+        VerifyDownloaded(v, r, modelsDir, ct, preExisted);
         return r.ModelPath;
     }
 

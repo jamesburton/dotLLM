@@ -295,6 +295,7 @@ public static class OllamaApiEndpoint
         string? path;
         try { path = ServerStartup.ResolveModelPath(name, null); }
         catch (AmbiguousModelReferenceException ex) { await Error(c, 400, ex.Message); return; }
+        catch (ModelVariantException ex) { await Error(c, 400, ex.Message); return; }
         if (path is null) { await Error(c, 404, $"model '{name}' not found"); return; }
 
         var mf = new StringBuilder($"FROM {profile?.From ?? path}\n");

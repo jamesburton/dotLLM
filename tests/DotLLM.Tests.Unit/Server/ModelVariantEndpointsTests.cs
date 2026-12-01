@@ -171,6 +171,35 @@ public sealed class ModelVariantEndpointsTests : IAsyncLifetime
         Assert.Null(job.ToDto().VerifiedSha256);
     }
 
+    [Fact]
+    public async Task VariantPull_IsNeverAnsweredByARunningStockJobForTheSameFile()
+    {
+        // Review item 9: the dedupe key was repo@rev/file only, so a variant request could be handed a running stock job (no sha check, no sidecar).
+        _hub.DelayMs = 400;
+        var stock = _state.PullManager.Start(VariantRepo, VariantFile, Commit);
+        var variant = _state.PullManager.StartVariant(ModelVariantIndex.Load().Select(Base, "PQ2_0-mtp", "abliterated:heretic"));
+
+        Assert.NotSame(stock, variant);
+        await Task.WhenAll(stock.WaitAsync(), variant.WaitAsync());
+        Assert.Equal("completed", stock.ToDto().Status);
+        Assert.Null(stock.ToDto().VerifiedSha256);
+        Assert.Equal("completed", variant.ToDto().Status);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(_payload)), variant.ToDto().VerifiedSha256);
+        Assert.NotNull(ModelVariantStore.ReadRecord(VariantRepo, VariantFile, Path.Combine(_root, "models")));
+        Assert.Equal(1, _hub.GetCount);   // the variant job ran behind the stock one and reused its blob
+    }
+
+    [Fact]
+    public async Task VariantPull_TwiceWhileRunning_IsDeduplicatedToOneJob()
+    {
+        _hub.DelayMs = 300;
+        var v = ModelVariantIndex.Load().Select(Base, "PQ2_0-mtp", "abliterated:heretic");
+        var a = _state.PullManager.StartVariant(v);
+        var b = _state.PullManager.StartVariant(v);
+        Assert.Same(a, b);
+        await a.WaitAsync();
+    }
+
     // ───────────── loopback hub ─────────────
 
     private sealed class Hub : IDisposable
@@ -178,6 +207,7 @@ public sealed class ModelVariantEndpointsTests : IAsyncLifetime
         private readonly HttpListener _l = new();
         private readonly byte[] _p;
         public int GetCount;
+        public volatile int DelayMs;
         public string BaseUrl { get; }
 
         public Hub(byte[] payload)
@@ -204,7 +234,7 @@ public sealed class ModelVariantEndpointsTests : IAsyncLifetime
                             c.Response.Headers["X-Linked-Etag"] = $"\"{sha}\"";
                             c.Response.Headers["X-Repo-Commit"] = Commit;
                             c.Response.ContentLength64 = _p.Length;
-                            if (c.Request.HttpMethod != "HEAD") { Interlocked.Increment(ref GetCount); await c.Response.OutputStream.WriteAsync(_p); }
+                            if (c.Request.HttpMethod != "HEAD") { Interlocked.Increment(ref GetCount); if (DelayMs > 0) await Task.Delay(DelayMs); await c.Response.OutputStream.WriteAsync(_p); }
                             c.Response.Close();
                         }
                         catch { try { c.Response.Abort(); } catch { } }
