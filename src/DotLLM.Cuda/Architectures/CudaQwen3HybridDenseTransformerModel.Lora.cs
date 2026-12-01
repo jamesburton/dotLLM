@@ -8,7 +8,7 @@ namespace DotLLM.Cuda.Architectures;
 
 /// <summary>
 /// Runtime LoRA for the CUDA Qwen3.5 hybrid (Bonsai 2 / 2.5), issue #2097; the mirror of the CPU and Vulkan models. Factors are resident as F16
-/// (<see cref="CudaLoraWeightsF32"/>), widened per site into a small F32 scratch; the delta is two F32 cuBLAS GEMMs (F32 accumulate) after the
+/// (<see cref="CudaLoraWeightsF16"/>), widened per site into a small F32 scratch; the delta is two F32 cuBLAS GEMMs (F32 accumulate) after the
 /// base projection of each adapted site, on the activation before any Hadamard rotation; the packed base weights are untouched. A scale of 0 leaves <c>y</c>
 /// bit-identical (cuBLAS <c>beta = 1</c>, <c>alpha = 0</c>). Anything that would bypass the delta is disabled while an adapter is active: the decode CUDA graph
 /// (<c>DecodeGraphEligible</c>) and the MTP/DFlash speculation (the engine does not speculate with an adapter, and a verify here refuses one).
@@ -17,7 +17,7 @@ namespace DotLLM.Cuda.Architectures;
 public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
 {
     private ILoraAdapter? _lora;
-    private CudaLoraWeightsF32? _loraWeights;
+    private CudaLoraWeightsF16? _loraWeights;
     private nint _loraTmp;            // [rows, rank] F32
     private long _loraTmpFloats;
     private nint _loraWidenA, _loraWidenB;   // F32 widen scratch of ONE site's factors: rank * MaxDim floats each
@@ -35,7 +35,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         if (!ReferenceEquals(_loraWeights?.Source, adapter))
         {
             _loraWeights?.Dispose();
-            _loraWeights = CudaLoraWeightsF32.Stage(adapter);
+            _loraWeights = CudaLoraWeightsF16.Stage(adapter);
         }
         long need = (long)tokenIds.Length * adapter.Rank;
         if (_loraTmp == 0 || _loraTmpFloats < need)

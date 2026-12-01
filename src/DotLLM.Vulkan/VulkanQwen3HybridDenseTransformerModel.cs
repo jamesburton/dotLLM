@@ -1328,16 +1328,15 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             _rowSnapshotValidRows = _pendingCommitRows = 0;   // #1194: a pending verify commit belongs to the overwritten state
     }
 
-    /// <summary>Rejects LoRA adapters, and multi-sequence batches whose requests do not each carry their own GDN state.</summary>
+    /// <summary>Rejects LoRA adapters on the stacked batch forward (adapter requests go through the per-sequence <c>Forward</c>), and multi-sequence batches whose requests do not each carry their own GDN state.</summary>
     private void ValidateBatchRequests(IReadOnlyList<SequenceForwardRequest> requests)
     {
         for (int i = 0; i < requests.Count; i++)
         {
             if (requests[i].Adapter is not null)
                 throw new NotSupportedException(
-                    "VulkanQwen3HybridDenseTransformerModel.ForwardBatch does not support LoRA " +
-                    "adapters (no Qwen3HybridDense LoRA path today). Re-issue the request without " +
-                    "an adapter.");
+                    "VulkanQwen3HybridDenseTransformerModel.ForwardBatch (the stacked batch forward) does not apply LoRA " +
+                    "adapters; run an adapter request through the per-sequence Forward.");
         }
 
         // Multi-seq dispatch without per-seq GDN state would silently corrupt the

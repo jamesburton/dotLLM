@@ -15,6 +15,7 @@ namespace DotLLM.Vulkan;
 /// </summary>
 public sealed partial class VulkanQwen3HybridDenseTransformerModel
 {
+    private readonly VulkanLoraAdapter.FactorFormat _loraDefaultFormat = VulkanLoraAdapter.FormatFromEnvironment();   // 16-bit by default (precision rule 1)
     private VulkanLoraAdapterCache? _loraCache;
     private VulkanLoraAdapter? _currentLora;
     private readonly LoraDeltaGemvFusedF32Kernel?[] _loraKernels = new LoraDeltaGemvFusedF32Kernel?[3];   // by factor format: F32, F16, BF16
@@ -40,7 +41,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         ValidateLoraAdapter(adapter);
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
-        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? VulkanLoraAdapter.DefaultFormat);
+        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? _loraDefaultFormat);
         LoraKernel(vk.Format);
         LastLoraDeviceBytes = vk.DeviceBytes;
         if (vk.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
@@ -125,7 +126,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
 
     internal LoraMutantVk LoraMut { get; set; }
 
-    /// <summary>Test seam: the factor storage format for the next adapter upload (null = <see cref="VulkanLoraAdapter.DefaultFormat"/>).</summary>
+    /// <summary>Test seam: the factor storage format for the next adapter upload (null = the model's default, <c>DOTLLM_VK_LORA_FACTORS</c>).</summary>
     internal VulkanLoraAdapter.FactorFormat? FactorFormatOverride { get; set; }
 
     private void DisposeLora()

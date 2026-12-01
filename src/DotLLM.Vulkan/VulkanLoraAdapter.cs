@@ -50,15 +50,21 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// </summary>
     public enum FactorFormat { F32 = -1, F16 = 0, BF16 = 1 }
 
-    /// <summary>Format used when none is passed: <c>DOTLLM_VK_LORA_FACTORS</c> = f32 | f16 | bf16, default F16. Tests may set it.</summary>
-    internal static FactorFormat DefaultFormat { get; set; } = ParseFormat(Environment.GetEnvironmentVariable("DOTLLM_VK_LORA_FACTORS"));
-
-    private static FactorFormat ParseFormat(string? v) => v?.Trim().ToLowerInvariant() switch
+    /// <summary>
+    /// The factor format a model that has the 16-bit shaders (the Qwen3.5 hybrid) asks for: <c>DOTLLM_VK_LORA_FACTORS</c> = f32 | f16 | bf16, default F16; an unknown value throws.
+    /// The parameterless <see cref="Upload(VulkanDevice, ILoraAdapter)"/> / <c>GetOrAdd(adapter)</c> stay F32: every other model uses the F32 delta kernels.
+    /// </summary>
+    internal static FactorFormat FormatFromEnvironment()
     {
-        "f32" => FactorFormat.F32,
-        "bf16" => FactorFormat.BF16,
-        _ => FactorFormat.F16,
-    };
+        string? v = Environment.GetEnvironmentVariable("DOTLLM_VK_LORA_FACTORS");
+        return v?.Trim().ToLowerInvariant() switch
+        {
+            null or "" or "f16" => FactorFormat.F16,
+            "f32" => FactorFormat.F32,
+            "bf16" => FactorFormat.BF16,
+            _ => throw new ArgumentException($"DOTLLM_VK_LORA_FACTORS='{v}' is not one of f32, f16, bf16."),
+        };
+    }
 
     /// <summary>Storage format of this adapter's device factors.</summary>
     public FactorFormat Format { get; private set; }
@@ -105,7 +111,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// to <paramref name="device"/> as a pair of F32 row-major buffers, with
     /// <c>alpha / rank</c> pre-folded into the <c>B</c> weight.
     /// </summary>
-    public static VulkanLoraAdapter Upload(VulkanDevice device, ILoraAdapter adapter) => UploadAs(device, adapter, DefaultFormat);
+    public static VulkanLoraAdapter Upload(VulkanDevice device, ILoraAdapter adapter) => UploadAs(device, adapter, FactorFormat.F32);
 
     /// <summary>Uploads with an explicit factor storage format.</summary>
     public static unsafe VulkanLoraAdapter UploadAs(VulkanDevice device, ILoraAdapter adapter, FactorFormat format)
@@ -474,7 +480,7 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
     }
 
     /// <summary>Resolves an upload for <paramref name="adapter"/>, uploading on first use.</summary>
-    public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter) => GetOrAdd(adapter, VulkanLoraAdapter.DefaultFormat);
+    public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter) => GetOrAdd(adapter, VulkanLoraAdapter.FactorFormat.F32);
 
     /// <summary>Resolves an upload of <paramref name="adapter"/> in <paramref name="format"/>, uploading on first use.</summary>
     public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format)

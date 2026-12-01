@@ -10,7 +10,7 @@ public sealed class GgufLoraAdapterLoaderTests : IDisposable
 {
     private readonly List<string> _files = [];
 
-    private string Write(Action<GgufWriter> build, bool adapter = true, float alpha = 2f)
+    private string Write(Action<GgufWriter> build, bool adapter = true, float alpha = 2f, string alphaKey = "adapter.lora.alpha", bool withAlpha = true)
     {
         var w = new GgufWriter();
         w.AddString("general.architecture", "qwen35");
@@ -18,7 +18,7 @@ public sealed class GgufLoraAdapterLoaderTests : IDisposable
         {
             w.AddString("general.type", "adapter");
             w.AddString("adapter.type", "lora");
-            w.AddFloat32("adapter.lora_alpha", alpha);
+            if (withAlpha) w.AddFloat32(alphaKey, alpha);   // llama.cpp's key is "adapter.lora.alpha" (gguf-py Keys.Adapter.LORA_ALPHA)
         }
         build(w);
         string path = Path.Combine(Path.GetTempPath(), $"dotllm-lora-{Guid.NewGuid():N}.gguf");
@@ -46,7 +46,7 @@ public sealed class GgufLoraAdapterLoaderTests : IDisposable
             Site(w, "blk.0.ssm_out.weight", inDim: 4, rank: 2, outDim: 3, seed: 100f);
         }, alpha: 4f);
 
-        using var a = GgufLoraAdapterLoader.Load("t", path);
+        using var a = GgufLoraAdapterLoader.Load("t", path, narrowF32ToF16: false);
         Assert.Equal(2, a.Rank);
         Assert.Equal(4f, a.Alpha);   // scale alpha / rank = 2
         Assert.Equal(["down_proj", "o_proj", "out_proj"], a.TargetModules);
@@ -59,6 +59,39 @@ public sealed class GgufLoraAdapterLoaderTests : IDisposable
         Assert.NotNull(a.GetLayerWeights(3, "down_proj"));
         Assert.NotNull(a.GetLayerWeights(0, "out_proj"));
         Assert.Null(a.GetLayerWeights(0, "o_proj"));   // control: a site the file does not carry stays absent
+    }
+
+    [Fact]
+    public unsafe void Load_NarrowsF32FactorsToF16ByDefault_AndRefusesOutOfRangeValues()
+    {
+        string path = Write(w => Site(w, "blk.0.attn_output.weight", 4, 2, 3, 0.5f));
+        using var a = GgufLoraAdapterLoader.Load("t", path);
+        var o = a.GetLayerWeights(0, "o_proj")!.Value;
+        Assert.Equal(LoraWeightDType.F16, o.WeightDType);
+        Assert.Equal(LoraWeightDType.F16, o.ResolvedAWeightDType);
+        Assert.Equal(Enumerable.Range(0, 8).Select(i => (Half)(0.5f + i)), new ReadOnlySpan<Half>((void*)o.BHandle, 8).ToArray());
+        string big = Write(w => Site(w, "blk.0.attn_output.weight", 4, 1, 3, 70000f));
+        Assert.Contains("F16 range", Assert.Throws<InvalidDataException>(() => GgufLoraAdapterLoader.Load("t", big)).Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("adapter.lora.alpha", 8f, 8f)]     // llama.cpp's key
+    [InlineData("adapter.lora_alpha", 8f, 8f)]     // the underscore spelling still reads
+    [InlineData("adapter.lora.alpha", -4f, -4f)]   // negative honoured, as llama.cpp does
+    [InlineData("adapter.lora.alpha", 0f, 0f)]     // zero honoured: scale 0
+    public void Load_ReadsTheLlamaCppAlphaKey_AndHonoursAnyPresentValue(string key, float alpha, float expected)
+    {
+        string path = Write(w => Site(w, "blk.0.attn_output.weight", 4, 2, 3, 1f), alpha: alpha, alphaKey: key);
+        using var a = GgufLoraAdapterLoader.Load("t", path);
+        Assert.Equal(expected, a.Alpha);
+    }
+
+    [Fact]
+    public void Load_WithoutAnAlphaKey_MeansScaleOne()
+    {
+        string path = Write(w => Site(w, "blk.0.attn_output.weight", 4, 2, 3, 1f), withAlpha: false);
+        using var a = GgufLoraAdapterLoader.Load("t", path);
+        Assert.Equal(a.Rank, a.Alpha);
     }
 
     [Fact]

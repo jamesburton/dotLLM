@@ -59,7 +59,10 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
         public string SpvDir = "";
         public int[] Prompt = [];
         public int[] Text = [];                    // the same prompt without the image rows
-        public LoraAdapter? AdapterF16, AdapterBf16;   // the adapter's factors narrowed on the host (CPU-reference arms of the precision study)
+        public LoraAdapter? AdapterF32, AdapterBf16;   // measurement controls: the factors kept F32 / narrowed to BF16 (the shipping Adapter holds F16, precision rule 1)
+        public LoraAdapter? Synth;                      // synthetic all-12-site adapter (input-side sites included)
+        public ModelConfig? Config;
+        public IDictionary<string, (double Pre, double Post, long N)> Oracle { get; } = new Dictionary<string, (double Pre, double Post, long N)>();
         public int ImageStart;
         public ImageEmbeddings? Image;
         public LoraAdapter? Adapter;
@@ -97,8 +100,10 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
                 Text = pre.Concat(post).ToArray();
                 Image = MakeImage();
                 Adapter = GgufLoraAdapterLoader.Load("bonsai25-uncensored", AdapterPath!, config);
-                AdapterF16 = Narrowed(Adapter, LoraWeightDType.F16);
-                AdapterBf16 = Narrowed(Adapter, LoraWeightDType.BF16);
+                AdapterF32 = GgufLoraAdapterLoader.Load("bonsai25-uncensored-f32", AdapterPath!, config, narrowF32ToF16: false);
+                AdapterBf16 = Narrowed(AdapterF32, LoraWeightDType.BF16);
+                Synth = BuildSynthetic(config);
+                Config = config;
                 log.WriteLine($"prompt {Prompt.Length} tokens, image rows {ImageStart}..{ImageStart + GridW * GridH}; adapter rank {Adapter.Rank} alpha {Adapter.Alpha} sites {Adapter.EnumerateWeights()!.Count}");
 
                 var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -121,11 +126,17 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
                         finally { cpu.LoraMut = Qwen3HybridDenseTransformerModel.LoraMutant.None; }
                     }
                     // Precision study (rule 1): factors stored as F16 / BF16 vs F32, image and text-only prompts, CPU reference.
-                    Cpu["lora_f16"] = Drive(cpu, NewKv(cpu, config), spans, AdapterF16, forced, cpu.ResetSequenceState);
+                    Cpu["lora_f32"] = Drive(cpu, NewKv(cpu, config), spans, AdapterF32, forced, cpu.ResetSequenceState);
                     Cpu["lora_bf16"] = Drive(cpu, NewKv(cpu, config), spans, AdapterBf16, forced, cpu.ResetSequenceState);
                     Cpu["text_lora"] = DriveText(cpu, NewKv(cpu, config), Adapter, null, cpu.ResetSequenceState);
                     int[] tforced = Cpu["text_lora"].Greedy;
-                    Cpu["text_lora_f16"] = DriveText(cpu, NewKv(cpu, config), AdapterF16, tforced, cpu.ResetSequenceState);
+                    Cpu["text_lora_f32"] = DriveText(cpu, NewKv(cpu, config), AdapterF32, tforced, cpu.ResetSequenceState);
+                    // Reviewer oracle: the adapter removes ONE direction r (= -lora_b, unit norm, the same at every site) from every residual writer, so |r . y| after the adapted
+                    // ffn_down / ssm_out / attn_output must collapse. Observed through the site tap on a real text prompt, shipping (F16) factors.
+                    CollectOracle(cpu, NewKv(cpu, config));
+                    // Synthetic all-12-site adapter (q/k/v, in_proj_*, gate/up included) on CPU, image and text.
+                    Cpu["synth_img"] = Drive(cpu, NewKv(cpu, config), spans, Synth, forced, cpu.ResetSequenceState);
+                    Cpu["synth_text"] = DriveText(cpu, NewKv(cpu, config), Synth, tforced, cpu.ResetSequenceState);
                     Cpu["text_lora_bf16"] = DriveText(cpu, NewKv(cpu, config), AdapterBf16, tforced, cpu.ResetSequenceState);
                     Cpu["text_base"] = DriveText(cpu, NewKv(cpu, config), null, tforced, cpu.ResetSequenceState);
                     // Decode-vs-prefill consistency of the SAME model with and without the adapter (the LoRA delta must not depend on how the rows were batched).
@@ -146,6 +157,75 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
                 Vk = VulkanQwen3HybridDenseTransformerModel.BuildFromGguf(_device, _gguf, config, SpvDir);
                 log.WriteLine($"vulkan load {sw.Elapsed.TotalSeconds:F0}s");
             }
+        }
+
+        private unsafe void CollectOracle(Qwen3HybridDenseTransformerModel cpu, IKvCache kv)
+        {
+            var any = Adapter!.EnumerateWeights()!.First(e => e.Proj == "ffn_down" || e.Proj == "down_proj");
+            int n = any.Weights.OutputDim;
+            var r = new float[n];
+            double nrm = 0;
+            for (int i = 0; i < n; i++) { r[i] = -(float)((Half*)any.Weights.AHandle)[i]; nrm += (double)r[i] * r[i]; }
+            nrm = Math.Sqrt(nrm);
+            for (int i = 0; i < n; i++) r[i] /= (float)nrm;
+            Oracle["r_norm_before_normalising"] = (nrm, nrm, 1);
+            cpu.LoraSiteTap = (layer, proj, y, rows, outDim, after) =>
+            {
+                if (proj is not ("down_proj" or "out_proj" or "o_proj")) return;
+                double acc = 0;
+                for (int t = 0; t < rows; t++)
+                {
+                    double d = 0;
+                    float* row = (float*)y + (long)t * outDim;
+                    for (int i = 0; i < outDim; i++) d += r[i] * row[i];
+                    acc += Math.Abs(d);
+                }
+                var cur = Oracle.TryGetValue(proj, out var prev) ? prev : default;
+                Oracle[proj] = after ? (cur.Pre, cur.Post + acc, cur.N + rows) : (cur.Pre + acc, cur.Post, cur.N);
+            };
+            try { DriveText(cpu, kv, Adapter, null, cpu.ResetSequenceState); }
+            finally { cpu.LoraSiteTap = null; }
+        }
+
+        private static unsafe LoraAdapter BuildSynthetic(ModelConfig c)
+        {
+            var g = c.GdnConfig!.Value;
+            var kinds = c.HybridLayout!.LayerKind;
+            int H = c.HiddenSize, qOut = c.NumAttentionHeads * c.HeadDim, kvOut = c.NumKvHeads * c.HeadDim, inter = c.IntermediateSize, vDim = g.NVHead * g.DState;
+            const int Rank = 2;
+            var syn = new LoraAdapter("synthetic-all-sites", Rank, Rank, ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj", "gate_proj", "up_proj", "down_proj"]);
+            var rng = new Random(2097);
+            double Gauss() { double u1 = 1.0 - rng.NextDouble(), u2 = rng.NextDouble(); return Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2 * Math.PI * u2); }
+            void Add(int layer, string proj, int inDim, int outDim)
+            {
+                long bn = (long)Rank * inDim, an = (long)outDim * Rank;
+                nint b = LoraAdapter.AllocAligned(bn), a = LoraAdapter.AllocAligned(an);
+                for (long i = 0; i < bn; i++) ((float*)b)[i] = (float)(Gauss() / Math.Sqrt(inDim));   // x B ~ O(1) for a unit-scale activation
+                for (long i = 0; i < an; i++) ((float*)a)[i] = (float)(Gauss() * 0.02);
+                syn.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inDim, outDim));
+            }
+            for (int l = 0; l < kinds.Length; l++)
+            {
+                if (kinds[l] == HybridLayerKind.GatedDeltaNet)
+                {
+                    Add(l, "in_proj_qkv", H, (2 * g.NKHead + g.NVHead) * g.DState);
+                    Add(l, "in_proj_z", H, vDim);
+                    Add(l, "in_proj_a", H, g.NVHead);
+                    Add(l, "in_proj_b", H, g.NVHead);
+                    Add(l, "out_proj", vDim, H);
+                }
+                else
+                {
+                    Add(l, "q_proj", H, 2 * qOut);
+                    Add(l, "k_proj", H, kvOut);
+                    Add(l, "v_proj", H, kvOut);
+                    Add(l, "o_proj", qOut, H);
+                }
+                Add(l, "gate_proj", H, inter);
+                Add(l, "up_proj", H, inter);
+                Add(l, "down_proj", inter, H);
+            }
+            return syn;
         }
 
         private static IKvCache NewKv(Qwen3HybridDenseTransformerModel m, DotLLM.Core.Models.ModelConfig c) => new SimpleKvCache(m.AttentionLayerCount, c.NumKvHeads, c.HeadDim, 256);
@@ -258,7 +338,8 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
             _gguf?.Dispose();
             Image?.Dispose();
             Adapter?.Dispose();
-            AdapterF16?.Dispose();
+            AdapterF32?.Dispose();
+            Synth?.Dispose();
             AdapterBf16?.Dispose();
         }
     }
@@ -385,10 +466,10 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
     {
         _fx.EnsureBuilt(_out, vulkan: false);
         var c = _fx.Cpu;
-        foreach (var (name, f32, f16, bf16) in new[] { ("image", "lora", "lora_f16", "lora_bf16"), ("text", "text_lora", "text_lora_f16", "text_lora_bf16") })
+        foreach (var (name, f32, f16, bf16) in new[] { ("image", "lora_f32", "lora", "lora_bf16"), ("text", "text_lora_f32", "text_lora", "text_lora_bf16") })
         {
             var d16 = Diff(c[f32], c[f16]); var db = Diff(c[f32], c[bf16]);
-            double effect = MaxKl(c[name == "image" ? "base" : "text_base"], c[f32]);
+            double effect = MaxKl(c[name == "image" ? "base" : "text_base"], c[f32]);   // f32 = the F32-factor control arm
             _out.WriteLine($"CPU {name}: F16 factors vs F32 max KL {d16.MaxKl:E2} max|dlogit| {d16.MaxAbs:E2}; BF16 max KL {db.MaxKl:E2} max|dlogit| {db.MaxAbs:E2}; (adapter effect KL {effect:E2})");
             Assert.True(d16.MaxKl < VisionKlLimit, $"F16 factors lose too much on {name}: KL {d16.MaxKl:E2}");
             Assert.True(db.MaxKl < VisionKlLimit, $"BF16 factors lose too much on {name}: KL {db.MaxKl:E2}");
@@ -408,14 +489,14 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
         foreach (var f in new[] { VulkanLoraAdapter.FactorFormat.F32, VulkanLoraAdapter.FactorFormat.F16, VulkanLoraAdapter.FactorFormat.BF16 })
         {
             vk.FactorFormatOverride = f;
-            using (var kv = vk.CreateKvCache(256)) img[f] = _fx.Drive(vk, kv, spans, _fx.Adapter, forced, vk.ResetSequenceState);
+            using (var kv = vk.CreateKvCache(256)) img[f] = _fx.Drive(vk, kv, spans, _fx.AdapterF32, forced, vk.ResetSequenceState);
             long bytes = vk.LastLoraDeviceBytes;
-            using (var kv = vk.CreateKvCache(256)) txt[f] = _fx.DriveText(vk, kv, _fx.Adapter, tforced, vk.ResetSequenceState);
+            using (var kv = vk.CreateKvCache(256)) txt[f] = _fx.DriveText(vk, kv, _fx.AdapterF32, tforced, vk.ResetSequenceState);
             _out.WriteLine($"Vulkan {f}: device bytes {bytes:N0} ({bytes / 1048576.0:F2} MiB)");
         }
         vk.FactorFormatOverride = null;
         var failures = new List<string>();
-        foreach (var (name, runs, cpu32) in new[] { ("image", img, _fx.Cpu["lora"]), ("text", txt, _fx.Cpu["text_lora"]) })
+        foreach (var (name, runs, cpu32) in new[] { ("image", img, _fx.Cpu["lora_f32"]), ("text", txt, _fx.Cpu["text_lora_f32"]) })
         {
             var f32 = runs[VulkanLoraAdapter.FactorFormat.F32];
             _out.WriteLine($"Vulkan {name}: F32 factors vs CPU F32 max KL {MaxKl(cpu32, f32):E2}");
@@ -486,8 +567,8 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
         }
         vk.FactorFormatOverride = null;
         _out.WriteLine($"no adapter: KL(cpuBase||vkOff) per stage: {PerStage(_fx.Cpu["base"], off)}");
-        _out.WriteLine($"CPU F16 factors vs CPU F32 per stage: {PerStage(_fx.Cpu["lora"], _fx.Cpu["lora_f16"])}; BF16: {PerStage(_fx.Cpu["lora"], _fx.Cpu["lora_bf16"])}");
-        _out.WriteLine($"CPU text F16 vs F32 per stage: {PerStage(_fx.Cpu["text_lora"], _fx.Cpu["text_lora_f16"])}; BF16: {PerStage(_fx.Cpu["text_lora"], _fx.Cpu["text_lora_bf16"])}");
+        _out.WriteLine($"CPU F16 factors vs CPU F32 per stage: {PerStage(_fx.Cpu["lora_f32"], _fx.Cpu["lora"])}; BF16: {PerStage(_fx.Cpu["lora_f32"], _fx.Cpu["lora_bf16"])}");
+        _out.WriteLine($"CPU text F16 vs F32 per stage: {PerStage(_fx.Cpu["text_lora_f32"], _fx.Cpu["text_lora"])}; BF16: {PerStage(_fx.Cpu["text_lora_f32"], _fx.Cpu["text_lora_bf16"])}");
     }
 
     [SkippableFact]
@@ -539,6 +620,59 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
                 if (agree >= VisionKlLimit) fails.Add($"{tag} stage {st}: Vulkan-vs-CPU with adapter KL {agree:E1}");
             }
         _out.WriteLine($"greedy IMAGE cpu-base {string.Join(",", _fx.Cpu["base"].Greedy)} cpu-lora {string.Join(",", _fx.Cpu["lora"].Greedy)} vk-off {string.Join(",", vOff.Greedy)} vk-on {string.Join(",", vOn.Greedy)}");
+        Assert.Empty(fails);
+    }
+
+    [SkippableFact]
+    public void Oracle_TheAdapterRemovesItsDirectionFromEveryResidualWriter_OnRealActivations()
+    {
+        _fx.EnsureBuilt(_out, vulkan: false);
+        var o = _fx.Oracle;
+        _out.WriteLine($"|r| of lora_b (F16) {o["r_norm_before_normalising"].Pre:F4}");
+        var failures = new List<string>();
+        foreach (var proj in new[] { "down_proj", "out_proj", "o_proj" })
+        {
+            var (pre, post, n) = o[proj];
+            double mpre = pre / n, mpost = post / n;
+            _out.WriteLine($"{proj}: mean |r.y| before {mpre:F4} after {mpost:F5} over {n} rows");
+            if (mpre < 0.1) failures.Add($"{proj}: the base output barely contains the direction ({mpre:F3}), the oracle cannot discriminate");
+            if (mpost > 2e-2) failures.Add($"{proj}: |r.y| after the adapter is {mpost:F4}, expected < 2e-2");
+        }
+        Assert.Empty(failures);
+    }
+
+    [SkippableFact]
+    public void Real_Adapter_IsCompatibleWithTheBonsai25Config_ButAWrongShapeIsNot()
+    {
+        _fx.EnsureBuilt(_out, vulkan: false);
+        Assert.True(_fx.Adapter!.IsCompatible(_fx.Config!), "the real adapter must pass the generic compatibility check (dotllm run --lora)");
+        Assert.True(_fx.Synth!.IsCompatible(_fx.Config!), "all 12 site kinds, incl. the fused gated q and the GDN projections");
+        using var bad = new LoraAdapter("bad", 1, 1, ["out_proj"]);
+        bad.AddLayerWeights(0, "out_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(7), LoraAdapter.AllocAligned(7), 7, 7));
+        Assert.False(bad.IsCompatible(_fx.Config!), "control: a wrongly shaped GDN site must be rejected");
+    }
+
+    [SkippableFact]
+    public void Synthetic_AllTwelveSiteAdapter_VulkanMatchesCpu_ImageAndText()
+    {
+        _fx.EnsureBuilt(_out, vulkan: true);
+        var vk = _fx.Vk!;
+        var spans = new[] { new ImageSpan(_fx.ImageStart, _fx.Image!) };
+        Run vi, vt;
+        using (var k = vk.CreateKvCache(256)) vi = _fx.Drive(vk, k, spans, _fx.Synth, _fx.Cpu["base"].Greedy, vk.ResetSequenceState);
+        using (var k = vk.CreateKvCache(256)) vt = _fx.DriveText(vk, k, _fx.Synth, _fx.Cpu["text_lora"].Greedy, vk.ResetSequenceState);
+        _out.WriteLine($"synthetic effect KL(off||on) CPU image {PerStage(_fx.Cpu["base"], _fx.Cpu["synth_img"])}; text {PerStage(_fx.Cpu["text_base"], _fx.Cpu["synth_text"])}");
+        _out.WriteLine($"synthetic CPU vs Vulkan image {PerStage(_fx.Cpu["synth_img"], vi)}; text {PerStage(_fx.Cpu["synth_text"], vt)}");
+        var fails = new List<string>();
+        foreach (var (tag, off, on, v) in new[] { ("image", _fx.Cpu["base"], _fx.Cpu["synth_img"], vi), ("text", _fx.Cpu["text_base"], _fx.Cpu["synth_text"], vt) })
+        {
+            Assert.True(MaxKl(off, on) > 1e-3, $"{tag}: the synthetic adapter must visibly act on CPU (control)");
+            for (int st = 0; st < on.Logits.Length; st++)
+            {
+                double agree = Kl(on.Logits[st], v.Logits[st]);
+                if (agree >= VisionKlLimit) fails.Add($"{tag} stage {st}: KL {agree:E1}");
+            }
+        }
         Assert.Empty(fails);
     }
 }

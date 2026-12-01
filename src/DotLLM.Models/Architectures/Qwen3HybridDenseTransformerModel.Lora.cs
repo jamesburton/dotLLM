@@ -26,6 +26,9 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
 
     internal LoraMutant LoraMut { get; set; }
 
+    /// <summary>Test seam: called with (layer, proj, y, seqLen, outDim, afterDelta) around every applied delta, to observe the projection output without and with it.</summary>
+    internal Action<int, string, nint, int, int, bool>? LoraSiteTap { get; set; }
+
     /// <summary>Rows of the current forward that are image embeddings (set by <c>PrepareVision</c> only while a mutant is armed).</summary>
     private bool[]? _loraImageRowMask;
 
@@ -33,6 +36,8 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
                                 ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly, IGdnState? gdnState = null)
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState, lastTokenLogitsOnly);
+        if (mtpState is not null)
+            throw new NotSupportedException("Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         ValidateLoraAdapter(adapter);
         _lora = adapter;   // consulted by the projections for the duration of this call only (not reentrant, like every forward state here)
         try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState, lastTokenLogitsOnly); }
@@ -84,6 +89,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
         if (a is null) return;
         if (a.GetLayerWeights(layer, proj) is not { } w) return;
         float scale = a.Alpha / a.Rank;
+        LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, false);
         int passes = LoraMut == LoraMutant.ApplyTwice ? 2 : 1;
         for (int p = 0; p < passes; p++)
         {
@@ -107,6 +113,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
             }
             LoraDelta.Apply(x, (void*)w.BHandle, (void*)w.AHandle, y, seqLen, inDim, outDim, a.Rank, scale, w.WeightDType, w.ResolvedAWeightDType);
         }
+        LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, true);
     }
 
     private void FillLoraImageRowMask(ReadOnlySpan<int> positions, IReadOnlyList<ImageSpan> images)

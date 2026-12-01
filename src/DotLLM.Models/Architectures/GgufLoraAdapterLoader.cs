@@ -7,7 +7,7 @@ using DotLLM.Models.Gguf;
 namespace DotLLM.Models.Architectures;
 
 /// <summary>
-/// Loads a llama.cpp-format LoRA adapter GGUF (<c>general.type = adapter</c>, <c>adapter.type = lora</c>, <c>adapter.lora_alpha</c>,
+/// Loads a llama.cpp-format LoRA adapter GGUF (<c>general.type = adapter</c>, <c>adapter.type = lora</c>, <c>adapter.lora.alpha</c> (the underscore spelling is a fallback),
 /// tensors <c>blk.N.&lt;site&gt;.weight.lora_a</c> / <c>.lora_b</c>) into a runtime <see cref="LoraAdapter"/> (issue #2097). The factors are copied
 /// verbatim (no merge into the base weights, no widening): GGUF <c>lora_a</c> is <c>[in, rank]</c> = dotLLM's <c>B</c> (<c>[rank, in]</c> row-major) and
 /// <c>lora_b</c> is <c>[rank, out]</c> = dotLLM's <c>A</c> (<c>[out, rank]</c> row-major). The scale is <c>alpha / rank</c> like llama.cpp.
@@ -16,6 +16,16 @@ public static unsafe class GgufLoraAdapterLoader
 {
     /// <summary>True when <paramref name="path"/> is a file (not a PEFT directory).</summary>
     public static bool IsGgufAdapterPath(string path) => File.Exists(path) && path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase);
+
+    private static void NarrowToF16(float* src, Half* dst, long n, string path, (int Layer, string Proj) site)
+    {
+        for (long i = 0; i < n; i++)
+        {
+            float v = src[i];
+            if (Math.Abs(v) > 65504f) throw new InvalidDataException($"LoRA adapter '{path}': layer {site.Layer} '{site.Proj}' has a factor value {v} outside the F16 range.");
+            dst[i] = (Half)v;
+        }
+    }
 
     /// <summary>Loads a PEFT directory or a GGUF adapter file, whichever <paramref name="path"/> names.</summary>
     public static LoraAdapter LoadAny(string name, string path, ModelConfig? baseConfig)
@@ -41,13 +51,22 @@ public static unsafe class GgufLoraAdapterLoader
 
     /// <summary>Loads the adapter GGUF at <paramref name="path"/>.</summary>
     /// <exception cref="NotSupportedException">The file is not a LoRA adapter, targets the vision tower or an unsupported tensor, or mixes ranks.</exception>
-    public static LoraAdapter Load(string name, string path, ModelConfig? baseConfig = null)
+    /// <param name="name">Adapter name.</param>
+    /// <param name="path">The adapter GGUF.</param>
+    /// <param name="baseConfig">Unused (shape checks are the model's); kept for symmetry with the PEFT loader.</param>
+    /// <param name="narrowF32ToF16">
+    /// Store F32 factors as F16 (precision rule 1; the kernels widen per call, F32 accumulate). A value outside the F16 range is refused. Pass false only for a measurement control.
+    /// </param>
+    public static LoraAdapter Load(string name, string path, ModelConfig? baseConfig = null, bool narrowF32ToF16 = true)
     {
         using var file = GgufFile.Open(path);
         var md = file.Metadata;
         if (md.GetStringOrDefault("general.type", "") != "adapter" || md.GetStringOrDefault("adapter.type", "") != "lora")
             throw new NotSupportedException($"'{path}' is not a LoRA adapter GGUF (general.type = adapter, adapter.type = lora expected).");
-        float alpha = md.GetFloat32OrDefault("adapter.lora_alpha", 0f);
+        // llama.cpp writes and reads "adapter.lora.alpha" (gguf-py Keys.Adapter.LORA_ALPHA, llama-adapter.cpp); the underscore spelling is accepted as a fallback.
+        // Any present value is honoured as is (negative and zero included: scale = alpha / rank); only an absent key means scale 1.
+        bool hasAlpha = md.TryGetValue("adapter.lora.alpha", out _) || md.TryGetValue("adapter.lora_alpha", out _);
+        float alpha = md.TryGetValue("adapter.lora.alpha", out _) ? md.GetFloat32("adapter.lora.alpha") : md.GetFloat32OrDefault("adapter.lora_alpha", 0f);
 
         var pairs = new Dictionary<(int Layer, string Proj), (GgufTensorDescriptor A, GgufTensorDescriptor? B)>();
         var vision = new List<string>();
@@ -96,7 +115,7 @@ public static unsafe class GgufLoraAdapterLoader
             if (rank == 0) rank = r;
             else if (rank != r) throw new NotSupportedException($"LoRA adapter '{path}' mixes ranks ({rank} and {r}); one rank per adapter is supported.");
         }
-        if (alpha <= 0f) alpha = rank;   // llama.cpp: no alpha key -> scale 1
+        if (!hasAlpha) alpha = rank;   // no alpha key -> scale 1
 
         var targets = pairs.Keys.Select(k => k.Proj).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
         var adapter = new LoraAdapter(name, rank, alpha, targets);
@@ -114,6 +133,8 @@ public static unsafe class GgufLoraAdapterLoader
                     QuantizationType.BF16 => LoraWeightDType.BF16,
                     _ => throw new NotSupportedException($"LoRA adapter '{path}': factor type {aDesc.QuantizationType} is not supported (F32, F16 or BF16)."),
                 };
+                bool narrow = narrowF32ToF16 && dt == LoraWeightDType.F32;
+                if (narrow) dt = LoraWeightDType.F16;
                 int esz = dt == LoraWeightDType.F32 ? 4 : 2;
                 int inDim = aDesc.Shape[0], outDim = bDesc.Shape[1];
                 long aBytes = (long)inDim * rank * esz;      // dotLLM B [rank, in]
@@ -122,8 +143,16 @@ public static unsafe class GgufLoraAdapterLoader
                 nint aH = (nint)NativeMemory.AlignedAlloc((nuint)bBytes, 64);
                 try
                 {
-                    Buffer.MemoryCopy((void*)file.TensorDataPointer(aDesc), (void*)bH, aBytes, aBytes);
-                    Buffer.MemoryCopy((void*)file.TensorDataPointer(bDesc), (void*)aH, bBytes, bBytes);
+                    if (narrow)
+                    {
+                        NarrowToF16((float*)file.TensorDataPointer(aDesc), (Half*)bH, (long)inDim * rank, path, key);
+                        NarrowToF16((float*)file.TensorDataPointer(bDesc), (Half*)aH, (long)outDim * rank, path, key);
+                    }
+                    else
+                    {
+                        Buffer.MemoryCopy((void*)file.TensorDataPointer(aDesc), (void*)bH, aBytes, aBytes);
+                        Buffer.MemoryCopy((void*)file.TensorDataPointer(bDesc), (void*)aH, bBytes, bBytes);
+                    }
                     adapter.AddLayerWeights(key.Layer, key.Proj, new LoraLayerWeights(aH, bH, inDim, outDim, dt));
                 }
                 catch

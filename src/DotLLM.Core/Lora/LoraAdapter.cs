@@ -203,6 +203,26 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
             int qOut = baseConfig.NumAttentionHeads * baseConfig.GetLayerHeadDim(layer);
             int kvOut = baseConfig.GetLayerKvHeads(layer) * baseConfig.GetLayerHeadDim(layer);
 
+            // Qwen3.5-style hybrids (#2097): Gated DeltaNet layers carry in_proj_qkv / in_proj_z / in_proj_a / in_proj_b / out_proj, and the full-attention
+            // q_proj is the fused [q | gate] projection, twice as wide as the heads. Checked against the per-layer kind, like the models' own validators.
+            bool hybrid = baseConfig.HybridLayout is { } layout && baseConfig.GdnConfig is not null && layer >= 0 && layer < layout.LayerKind.Length;
+            bool gdnLayer = hybrid && baseConfig.HybridLayout!.LayerKind[layer] == HybridLayerKind.GatedDeltaNet;
+            if (gdnLayer && proj is "in_proj_qkv" or "in_proj_z" or "in_proj_a" or "in_proj_b" or "out_proj")
+            {
+                var g = baseConfig.GdnConfig!.Value;
+                int vDim = g.NVHead * g.DState;
+                (int gin, int gout) = proj switch
+                {
+                    "in_proj_qkv" => (baseConfig.HiddenSize, (2 * g.NKHead + g.NVHead) * g.DState),
+                    "in_proj_z" => (baseConfig.HiddenSize, vDim),
+                    "in_proj_a" or "in_proj_b" => (baseConfig.HiddenSize, g.NVHead),
+                    _ => (vDim, baseConfig.HiddenSize),
+                };
+                return w.InputDim == gin && w.OutputDim == gout;
+            }
+            if (hybrid && !gdnLayer && proj == "q_proj")
+                return w.InputDim == baseConfig.HiddenSize && w.OutputDim == 2 * qOut;
+
             // Validate the projection's input/output dimensions match the
             // base model's per-projection shape.
             switch (proj)

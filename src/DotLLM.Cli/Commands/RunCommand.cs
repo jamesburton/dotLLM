@@ -723,8 +723,8 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
 
             if (stack.Count == 1)
             {
-                // Single adapter: pass directly; avoids the F32-only composer constraint.
-                loraAdapter = stack[0].adapter;
+                // Single adapter: pass directly (avoids the F32-only composer constraint); a path=weight spec scales it at the application point.
+                loraAdapter = stack[0].weight == 1f ? stack[0].adapter : new ScaledLoraAdapter(stack[0].adapter, stack[0].weight);
             }
             else
             {

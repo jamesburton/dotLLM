@@ -11,7 +11,7 @@ namespace DotLLM.Cuda;
 /// hundred KB) right before its two F32 GEMMs, which accumulate in F32. Storage is half the F32 size and there is no resident expansion. Host factors (F32, F16,
 /// BF16; not Q8_0) are narrowed to F16 once at staging; a value outside the F16 range is refused (never silently clipped).
 /// </summary>
-public sealed unsafe class CudaLoraWeightsF32 : IDisposable
+public sealed unsafe class CudaLoraWeightsF16 : IDisposable
 {
     private readonly Dictionary<(int Layer, string Proj), (nint A, nint B, int In, int Out)> _sites;
     private bool _disposed;
@@ -31,7 +31,7 @@ public sealed unsafe class CudaLoraWeightsF32 : IDisposable
     /// <summary>Largest input / output width over all sites (sizes the widen scratch).</summary>
     public int MaxDim { get; private set; }
 
-    private CudaLoraWeightsF32(ILoraAdapter source, int rank, float scale, Dictionary<(int, string), (nint, nint, int, int)> sites)
+    private CudaLoraWeightsF16(ILoraAdapter source, int rank, float scale, Dictionary<(int, string), (nint, nint, int, int)> sites)
     {
         Source = source; Rank = rank; Scale = scale; _sites = sites;
     }
@@ -44,7 +44,7 @@ public sealed unsafe class CudaLoraWeightsF32 : IDisposable
     }
 
     /// <summary>Uploads every site of <paramref name="adapter"/> (enumerated, so any projection name) to the device as F16.</summary>
-    public static CudaLoraWeightsF32 Stage(ILoraAdapter adapter)
+    public static CudaLoraWeightsF16 Stage(ILoraAdapter adapter)
     {
         ArgumentNullException.ThrowIfNull(adapter);
         var entries = adapter.EnumerateWeights()
@@ -72,7 +72,7 @@ public sealed unsafe class CudaLoraWeightsF32 : IDisposable
             foreach (nint p in allocs) CudaDriverApi.cuMemFree_v2(p);
             throw;
         }
-        return new CudaLoraWeightsF32(adapter, rank, adapter.Alpha / rank, sites) { DeviceBytes = bytes, MaxDim = maxDim };
+        return new CudaLoraWeightsF16(adapter, rank, adapter.Alpha / rank, sites) { DeviceBytes = bytes, MaxDim = maxDim };
     }
 
     private static nint UploadF16(nint host, LoraWeightDType dtype, long elems, List<nint> allocs)
