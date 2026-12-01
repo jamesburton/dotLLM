@@ -31,12 +31,14 @@ public sealed class HuggingFaceDownloader : IDisposable
     /// <param name="httpClient">Optional pre-configured <see cref="HttpClient"/>.</param>
     /// <param name="token">Optional HuggingFace token. Falls back to <c>HF_TOKEN</c> env var.</param>
     /// <param name="cdnBase">
-    /// Base URL to resolve repo files against. Defaults to <c>https://huggingface.co</c>; tests
+    /// Base URL to resolve repo files against. Defaults to <c>HF_ENDPOINT</c> when set, else <c>https://huggingface.co</c>; tests
     /// point it at a local stub so no test ever reaches the real Hub.
     /// </param>
     public HuggingFaceDownloader(HttpClient? httpClient = null, string? token = null, string? cdnBase = null)
     {
-        _cdnBase = (cdnBase ?? DefaultCdnBase).TrimEnd('/');
+        // HF_ENDPOINT is huggingface_hub's own override of the Hub base URL (mirrors, and tests pointing at a dead port).
+        string? endpointEnv = Environment.GetEnvironmentVariable("HF_ENDPOINT");
+        _cdnBase = (cdnBase ?? (string.IsNullOrWhiteSpace(endpointEnv) ? DefaultCdnBase : endpointEnv.Trim())).TrimEnd('/');
         if (httpClient is not null)
         {
             _httpClient = httpClient;

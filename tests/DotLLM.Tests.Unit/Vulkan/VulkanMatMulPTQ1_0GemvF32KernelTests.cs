@@ -241,7 +241,7 @@ public class VulkanMatMulPTQ1_0GemvF32KernelTests
     /// the <c>qh</c> tail shifted up one trit because it holds only four. The scale goes at
     /// offset 26 — the END of the block.
     /// </summary>
-    private static byte[] PackPTQ1_0(sbyte[] ternary, Half[] scales, int m, int k)
+    internal static byte[] PackPTQ1_0(sbyte[] ternary, Half[] scales, int m, int k)
     {
         int groups = k / GroupSize;
         int rowBytes = groups * GroupBytes;
