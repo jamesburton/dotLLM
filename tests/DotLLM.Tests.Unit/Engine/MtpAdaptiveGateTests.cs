@@ -143,6 +143,21 @@ public sealed class MtpAdaptiveGateTests
     }
 
     /// <summary>
+    /// #2094: the Vulkan hybrid-dense host inherited the default size prior, which kept Bonsai 2.5 PTQ1_0 (~5.7 GiB, under the 6 GiB bar) on plain decode.
+    /// It must be MTP-first like the CUDA host; the per-request gate still measures and falls back where drafting loses.
+    /// </summary>
+    [Fact]
+    public void VulkanHybridDensePrior_TriesMtpFirst()
+    {
+        var model = (DotLLM.Core.Models.IModel)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(
+            typeof(DotLLM.Vulkan.VulkanQwen3HybridDenseTransformerModel));
+        Assert.True(model.MtpGatePriorBytes >= MtpAdaptiveGate.MtpPriorMinModelBytes);
+        Assert.True(new MtpAdaptiveGate(model.MtpGatePriorBytes).ShouldUseMtp(128));
+        // A 5.7 GiB model on the default prior (what the host used to inherit) does not try MTP first.
+        Assert.False(new MtpAdaptiveGate((long)(5.7 * (1L << 30))).ShouldUseMtp(128));
+    }
+
+    /// <summary>
     /// #1223: the CUDA hybrid-dense model's <c>ComputeMemoryBytes</c> leaves out its device weights, so a 7+ GiB Bonsai-2 fell on the plain-first
     /// side of the size prior and a one-shot run never drafted. The prior must put it MTP-first, like the Vulkan MTP models.
     /// </summary>

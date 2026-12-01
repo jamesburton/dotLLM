@@ -3013,6 +3013,9 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     /// <summary>#921: projections that ran on the packed legacy-quant arms (Q4_0 / Q4_1 / Q5_0 / Q5_1); test / proof hook.</summary>
     internal long LegacyQuantDispatchCount { get; private set; }
 
+    /// <summary>#2094: PTQ1_0 projections that took the multi-column GEMV (test / proof hook).</summary>
+    internal long Ptq1MultiDispatchCount { get; private set; }
+
     /// <summary>#921: legacy-quant decode GEMVs that took the dp4a MMVQ (Q8_1 activations) rather than the F32-in GEMV; test / proof hook.</summary>
     internal long LegacyQuantMmvqDispatchCount { get; private set; }
 
@@ -3297,12 +3300,19 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
                 // 28 bytes per group against PQ2_0's 34, with the fp16 scale at the END of the
                 // block. Prefill goes through the untiled correctness-first GEMM (#436) — slow,
                 // but present, so no sequence length reaches the default and throws.
-                if (seqLen == 1)
-                    _kernels.MatMulPTQ1_0.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim);
-                else if (SmallRowGemvEnabled && MatMulPTQ1_0GemvMultiF32Kernel.Accepts(seqLen, inputDim))
-                    _kernels.MatMulPTQ1_0Multi.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);   // #2094: 2..8 verify rows read the packed trits once
-                else
-                    _kernels.MatMulPTQ1_0Gemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
+                switch (MatMulPTQ1_0GemvMultiF32Kernel.Select(seqLen, inputDim, SmallRowGemvEnabled))
+                {
+                    case MatMulPTQ1_0GemvMultiF32Kernel.Route.Gemv:
+                        _kernels.MatMulPTQ1_0.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim);
+                        break;
+                    case MatMulPTQ1_0GemvMultiF32Kernel.Route.Multi:   // #2094: 2..8 verify rows read the packed trits once
+                        Ptq1MultiDispatchCount++;
+                        _kernels.MatMulPTQ1_0Multi.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
+                        break;
+                    default:
+                        _kernels.MatMulPTQ1_0Gemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
+                        break;
+                }
                 break;
             case QuantizationType.F16:
                 if (seqLen == 1)

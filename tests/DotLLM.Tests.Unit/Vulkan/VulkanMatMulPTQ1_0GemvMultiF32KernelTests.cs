@@ -87,6 +87,23 @@ public class VulkanMatMulPTQ1_0GemvMultiF32KernelTests
     }
 
     [Fact]
+    public void Select_RoutesByRowCountAndHonoursOptOut()
+    {
+        const MatMulPTQ1_0GemvMultiF32Kernel.Route G = MatMulPTQ1_0GemvMultiF32Kernel.Route.Gemv,
+            M = MatMulPTQ1_0GemvMultiF32Kernel.Route.Multi, X = MatMulPTQ1_0GemvMultiF32Kernel.Route.Gemm;
+        Assert.Equal(G, MatMulPTQ1_0GemvMultiF32Kernel.Select(1, 5120, true));
+        Assert.Equal(G, MatMulPTQ1_0GemvMultiF32Kernel.Select(1, 5120, false));
+        for (int n = 2; n <= 8; n++)
+        {
+            Assert.Equal(M, MatMulPTQ1_0GemvMultiF32Kernel.Select(n, 5120, true));
+            Assert.Equal(X, MatMulPTQ1_0GemvMultiF32Kernel.Select(n, 5120, false));   // DOTLLM_VK_SMALLROW_GEMV=0
+        }
+        Assert.Equal(X, MatMulPTQ1_0GemvMultiF32Kernel.Select(9, 5120, true));
+        Assert.Equal(X, MatMulPTQ1_0GemvMultiF32Kernel.Select(512, 5120, true));
+        Assert.Equal(X, MatMulPTQ1_0GemvMultiF32Kernel.Select(4, 200, true));         // k not group-aligned
+    }
+
+    [Fact]
     public void Accepts_CoversExactlyTwoToEight()
     {
         Assert.False(MatMulPTQ1_0GemvMultiF32Kernel.Accepts(1, 256));

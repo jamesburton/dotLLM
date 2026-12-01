@@ -57,6 +57,24 @@ public sealed class MatMulPTQ1_0GemvMultiF32Kernel : IDisposable
         _variants = variants;
     }
 
+    /// <summary>Which PTQ1_0 kernel a projection of <c>n</c> rows takes.</summary>
+    public enum Route
+    {
+        /// <summary>One row: the decode GEMV.</summary>
+        Gemv,
+        /// <summary>2..8 rows: this multi-column GEMV.</summary>
+        Multi,
+        /// <summary>Anything else: the prefill GEMM.</summary>
+        Gemm,
+    }
+
+    /// <summary>
+    /// The PTQ1_0 dispatch policy shared by every host: 1 row is the decode GEMV, 2..8 the multi-column GEMV (when <paramref name="smallRowEnabled"/>
+    /// and <paramref name="k"/> is group-aligned), everything else the prefill GEMM.
+    /// </summary>
+    public static Route Select(int n, int k, bool smallRowEnabled)
+        => n == 1 ? Route.Gemv : smallRowEnabled && Accepts(n, k) ? Route.Multi : Route.Gemm;
+
     /// <summary>Whether a <paramref name="n"/>-column batch of inner dimension <paramref name="k"/> is served by this kernel.</summary>
     public static bool Accepts(int n, int k) => n >= MinColumns && n <= MaxColumns && k > 0 && (k % GroupSize) == 0;
 
