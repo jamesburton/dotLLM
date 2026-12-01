@@ -19,6 +19,8 @@ internal sealed record ModelListJsonModel
     public required string Path { get; init; }
     /// <summary>Last-write time of the file, ISO 8601.</summary>
     public required string DownloadedAt { get; init; }
+    /// <summary>Variant tag (e.g. <c>abliterated</c>, or <c>abliterated:kelsey</c>) recorded when the file was pulled with --variant; null for a stock file.</summary>
+    public string? Variant { get; init; }
 }
 
 /// <summary>One model profile (<c>dotllm model create</c>).</summary>

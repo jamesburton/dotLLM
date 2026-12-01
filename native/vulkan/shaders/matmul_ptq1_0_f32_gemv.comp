@@ -91,7 +91,7 @@ void main() {
     // adjacent weight bytes (same or next uint word), so the weight loads coalesce; the x
     // reads for a fixed trit index n are likewise adjacent across adjacent lanes.
     uint totalPayloadBytes = pc.blocksPerRow * PTQ1_PAYLOAD_BYTES;
-    float acc = 0.0;
+    precise float acc = 0.0;
 
     for (uint pb = tid; pb < totalPayloadBytes; pb += threads) {
         uint g  = pb / PTQ1_PAYLOAD_BYTES;              // group index within the row
@@ -115,7 +115,7 @@ void main() {
         }
 
         uint xBase = g * PTQ1_GROUP_SIZE + eBase;
-        float part = 0.0;
+        precise float part = 0.0;
         for (uint n = 0u; n < tritCount; ++n) {
             float t = float(int((v * 3u) >> 8u) - 1);
             v = (v * 3u) & 0xFFu;

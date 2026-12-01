@@ -208,6 +208,16 @@ public sealed class DotLlmApiClient
             TrayJsonContext.Default.TrayPullJob, ct).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Lists the model-variants index (<c>GET /v1/models/variants</c>, ungated), optionally for one base model repo (#2105).
+    /// Feeds the pull dialog's variant dropdown.
+    /// </summary>
+    /// <param name="baseRepo">Base model repo (<c>owner/repo</c>); null lists every entry.</param>
+    /// <param name="ct">Cancellation token.</param>
+    public Task<TrayVariantList> GetVariantsAsync(string? baseRepo = null, CancellationToken ct = default) =>
+        GetAsync(string.IsNullOrWhiteSpace(baseRepo) ? "/v1/models/variants" : "/v1/models/variants?base=" + Uri.EscapeDataString(baseRepo.Trim()),
+            TrayJsonContext.Default.TrayVariantList, ct);
+
     /// <summary>Lists all known pull jobs (<c>GET /v1/models/pull</c>, ungated).</summary>
     /// <param name="ct">Cancellation token.</param>
     public Task<TrayPullJobList> GetPullJobsAsync(CancellationToken ct = default) =>

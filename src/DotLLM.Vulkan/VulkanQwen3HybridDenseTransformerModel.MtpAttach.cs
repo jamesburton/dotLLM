@@ -10,6 +10,12 @@ namespace DotLLM.Vulkan;
 /// </summary>
 public sealed partial class VulkanQwen3HybridDenseTransformerModel : IMtpHeadAttachable
 {
+    /// <summary>
+    /// MTP-first gate prior (#2094). The default prior is the model's device-memory size against a 6 GiB bar, which kept Bonsai 2.5 PTQ1_0 (~5.7 GiB)
+    /// on plain decode although its verify now costs ~1.3 plain steps. The gate still measures the request and drops to plain where drafting loses.
+    /// </summary>
+    public long MtpGatePriorBytes => long.MaxValue;
+
     /// <inheritdoc/>
     public bool HasMtpHead => _mtpHead is not null;
 

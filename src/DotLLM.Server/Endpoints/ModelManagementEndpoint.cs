@@ -66,6 +66,7 @@ public static class ModelManagementEndpoint
                         Filename = m.Filename,
                         FullPath = m.FullPath,
                         SizeBytes = m.SizeBytes,
+                        Variant = ModelVariantStore.ReadRecord(m)?.Spec,
                         // (#454) The key a tray correlates against GET /v1/models and passes to
                         // the enable/disable routes — the same id a load of this file produces.
                         ModelId = modelId,
@@ -93,6 +94,11 @@ public static class ModelManagementEndpoint
             {
                 // (#1021) Two repos' q4_k_m.gguf: name one, never guess.
                 return Results.BadRequest(ErrorResponse.InvalidRequest(ex.Message, param: "model", code: AmbiguousModelReferenceException.ErrorCode));
+            }
+            catch (ModelVariantException ex)
+            {
+                // (#2105) A profile's variant is missing from the index, or its file fails the sha256 check: never a silent stock load.
+                return Results.BadRequest(ErrorResponse.InvalidRequest(ex.Message, param: "model", code: ex.Code));
             }
             if (resolvedPath is null)
                 return Results.BadRequest(ErrorResponse.InvalidRequest(ServerStartup.NotFoundMessage(request.Model), param: "model", code: "model_not_found"));
@@ -255,6 +261,28 @@ public static class ModelManagementEndpoint
 
     private static void MapPull(WebApplication app)
     {
+        // The curated variants index (#2105): read-only, ungated. The tray's pull dropdown reads it.
+        app.MapGet("/v1/models/variants", (string? @base) =>
+        {
+            ModelVariantIndex index;
+            try { index = ModelVariantIndex.Load(); }
+            catch (ModelVariantException ex)
+            {
+                return Results.Json(ErrorResponse.Internal(ex.Message, code: ex.Code), statusCode: StatusCodes.Status500InternalServerError);
+            }
+            string? baseRepo = string.IsNullOrWhiteSpace(@base) ? null : ModelResolver.Parse(@base).RepoId ?? @base.Trim();
+            var entries = baseRepo is null ? index.Entries : index.For(baseRepo);
+            return Results.Ok(new ModelVariantListResponse
+            {
+                Variants = entries.Select(e => new ModelVariantInfoDto
+                {
+                    Base = e.Base, Quant = e.Quant, Variant = e.Spec, Repo = e.Repo, File = e.File, Revision = e.Revision, Sha256 = e.Sha256,
+                    SizeBytes = e.SizeBytes, License = e.License, Notes = e.Notes, Flags = e.Flags.ToArray(),
+                    Downloaded = ModelVariantStore.TryFindRecorded(e) is not null,
+                }).ToArray(),
+            });
+        });
+
         app.MapGet("/v1/models/pull", (ServerState state) =>
             Results.Ok(new ModelPullJobListResponse
             {
@@ -285,10 +313,31 @@ public static class ModelManagementEndpoint
                 return AdminGate.Forbidden("POST /v1/models/pull");
             if (string.IsNullOrWhiteSpace(request.RepoId))
                 return Results.BadRequest(ErrorResponse.InvalidRequest("repo_id is required", param: "repo_id"));
-            if (string.IsNullOrWhiteSpace(request.Filename))
-                return Results.BadRequest(ErrorResponse.InvalidRequest("filename is required", param: "filename"));
 
-            var job = state.PullManager.Start(request.RepoId, request.Filename, request.Revision);
+            PullJob job;
+            if (!string.IsNullOrWhiteSpace(request.Variant))
+            {
+                // (#2105) The index pins repo, file and revision: a client-supplied file or revision would defeat the pin, so it is refused.
+                if (!string.IsNullOrWhiteSpace(request.Filename) || !string.IsNullOrWhiteSpace(request.Revision))
+                    return Results.BadRequest(ErrorResponse.InvalidRequest("a variant pins its own file and revision; omit filename and revision", param: "variant"));
+                ModelVariant variant;
+                try
+                {
+                    variant = ModelVariantIndex.SelectFor(request.RepoId, request.Quant, request.Variant);
+                }
+                catch (ModelVariantException ex)
+                {
+                    // Never a silent stock pull: the message lists the variants that do exist.
+                    return Results.BadRequest(ErrorResponse.InvalidRequest(ex.Message, param: "variant", code: ex.Code));
+                }
+                job = state.PullManager.StartVariant(variant);
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(request.Filename))
+                    return Results.BadRequest(ErrorResponse.InvalidRequest("filename is required", param: "filename"));
+                job = state.PullManager.Start(request.RepoId, request.Filename, request.Revision);
+            }
 
             // Non-streaming: hand back the job and let the caller poll. The download keeps
             // running regardless.

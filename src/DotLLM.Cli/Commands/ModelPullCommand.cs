@@ -20,6 +20,10 @@ internal sealed class ModelPullCommand : AsyncCommand<ModelPullCommand.Settings>
         [Description("Specific GGUF filename to download. If omitted, lists available files for selection.")]
         public string? Filename { get; set; }
 
+        [CommandOption("--variant")]
+        [Description("Variant tag from the model variants index (e.g. 'abliterated', or 'abliterated:kelsey' to pick a producer). <repo-id> is then the BASE model, optionally with ':quant' (e.g. 'prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0-mtp'); the indexed file is downloaded at its pinned revision and its sha256 is verified. A variant the index lacks is an error (never stock). List them with 'dotllm model variants'.")]
+        public string? Variant { get; set; }
+
         [CommandOption("--dir|-d")]
         [Description("Destination directory. Defaults to ~/.dotllm/models/.")]
         public string? Directory { get; set; }
@@ -27,6 +31,19 @@ internal sealed class ModelPullCommand : AsyncCommand<ModelPullCommand.Settings>
 
     public override async Task<int> ExecuteAsync(CommandContext context, Settings settings)
     {
+        if (!string.IsNullOrWhiteSpace(settings.Variant))
+        {
+            if (!string.IsNullOrEmpty(settings.Filename) || !string.IsNullOrEmpty(settings.Directory))
+            {
+                AnsiConsole.MarkupLine("[red]--variant pins its own file and location: it cannot be combined with --file or --dir.[/]");
+                return 1;
+            }
+            string? variantPath = GgufFileResolver.ResolveVariant(settings.RepoId, null, settings.Variant, allowPull: true);
+            if (variantPath is null) return 1;
+            AnsiConsole.MarkupLine($"[green]Saved to:[/] {variantPath.EscapeMarkup()}");
+            return 0;
+        }
+
         // "ollama:llama3.2:3b" pulls from the ollama registry instead of the Hugging Face Hub.
         if (OllamaRef.TryParse(settings.RepoId) is { Explicit: true } ollamaRef)
         {
