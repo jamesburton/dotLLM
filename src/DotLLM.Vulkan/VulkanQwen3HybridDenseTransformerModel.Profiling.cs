@@ -1,4 +1,5 @@
 using DotLLM.Core.Attention;
+using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 
@@ -54,7 +55,55 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
 
     /// <inheritdoc/>
     /// <remarks>Bounds each forward the engine submits (issue #1100); see <see cref="PrefillChunkTokens"/>.</remarks>
-    public int PreferredPrefillChunkTokens => PrefillChunkTokens;
+    public int PreferredPrefillChunkTokens
+    {
+        get
+        {
+            int chunk = PrefillChunkTokens;
+            // #2096: the UNTILED PTQ1_0 GEMM costs ~2 ms per row per layer, so a 1024-row chunk is a 2 s single-layer submission (past the
+            // ~1.5 s device-loss threshold; layers cannot be split below one per submission). An explicit chunk setting is honoured.
+            if (HasPtq1Projections && !Ptq1TiledGemm
+                && Environment.GetEnvironmentVariable("DOTLLM_VULKAN_PREFILL_CHUNK") is null
+                && (chunk == 0 || chunk > Ptq1UntiledChunkTokens))
+                return Ptq1UntiledChunkTokens;
+            return chunk;
+        }
+    }
+
+    /// <summary>Rows per forward the untiled PTQ1_0 GEMM is capped at: ~0.26 s per layer submission on Strix (Bonsai 2.5 27B).</summary>
+    internal const int Ptq1UntiledChunkTokens = 128;
+
+    /// <summary>True when any FFN / output projection is kept packed as PTQ1_0 on the device.</summary>
+    private bool HasPtq1Projections
+    {
+        get
+        {
+            if (_hasPtq1 is { } known) return known;
+            bool has = _weights.OutputDeviceQuantType == QuantizationType.PTQ1_0;
+            foreach (var l in _weights.Layers)
+                if (l.Ffn.GateDeviceQuantType == QuantizationType.PTQ1_0 || l.Ffn.DownDeviceQuantType == QuantizationType.PTQ1_0) { has = true; break; }
+            _hasPtq1 = has;
+            return has;
+        }
+    }
+
+    private bool? _hasPtq1;
+
+    /// <summary>True when the tiled 128x128 PTQ1_0 GEMM is in use (coopmat + wave64, not disabled).</summary>
+    private bool Ptq1TiledGemm => _kernels.MatMulPTQ1_0Gemm.HasTiledPipeline;
+
+    /// <summary>
+    /// #2096: a PTQ1_0 model starts from a slow dense prior and a 0.6 s budget (unless <c>DOTLLM_VK_SUBMIT_BUDGET_MS</c> is set), so the
+    /// cold first submission (pipeline compile, weight page-in) is small instead of the 1 s / 1 TFLOP/s default.
+    /// </summary>
+    private void ConfigurePtq1SubmitBudget()
+    {
+        if (!HasPtq1Projections) return;
+        double budget = double.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_SUBMIT_BUDGET_MS"),
+            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double ms) && ms > 0
+            ? ms / 1000 : 0.6;
+        _submitBudget = new VulkanPrefillSubmitBudget(budget, priorDenseSecondsPerGflop: Ptq1TiledGemm ? 5e-3 : 1e-2);
+    }
 
     /// <summary>
     /// Fixed layers per submission for a prefill longer than <see cref="FuseMaxSeqLen"/> when <c>DOTLLM_VK_PREFILL_LAYERS_PER_SUBMIT</c>

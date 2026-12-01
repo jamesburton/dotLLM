@@ -283,6 +283,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         _attentionLayerCount = attentionLayerCount;
         _gdnLayerOrdinal = gdnLayerOrdinal;
         _ropeDim = ropeDim;
+        ConfigurePtq1SubmitBudget();
         _ropeTheta = ropeTheta;
         _hadamard = hadamard;
         _embedGather = embedGather;
@@ -3032,6 +3033,9 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     {
         LastHeadSubmissionsForTest = 1;
         int per = Ptq1HeadRowsPerSubmit;
+        // #2096: untiled head slices cost ~6 ms per row (128 rows = 0.8 s); halve them unless the user chose a size.
+        if (per > 64 && !_kernels.MatMulPTQ1_0Gemm.HasTiledPipeline
+            && Environment.GetEnvironmentVariable("DOTLLM_VK_PTQ1_HEAD_ROWS") is null) per = 64;
         if (_weights.OutputDeviceQuantType != QuantizationType.PTQ1_0 || per <= 0 || headRows <= per)
         {
             RecordMatmul(cmdBuf, _weights.OutputWeight, _weights.OutputDeviceQuantType, headIn, logitsBuf,

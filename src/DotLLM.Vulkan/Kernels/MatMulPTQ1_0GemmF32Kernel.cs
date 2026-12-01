@@ -139,7 +139,30 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
             }
         }
 
-        return new MatMulPTQ1_0GemmF32Kernel(device, module, pipeline, pool, tiledModule, tiledPipeline, tiledPool);
+        var kernel = new MatMulPTQ1_0GemmF32Kernel(device, module, pipeline, pool, tiledModule, tiledPipeline, tiledPool);
+        kernel.PreWarm();
+        return kernel;
+    }
+
+    /// <summary>
+    /// #2096: runs each pipeline once on a one-tile problem at load, so any lazy driver-side pipeline compile happens here and not inside
+    /// the first prefill submission (a 2.1 s cold first submission preceded the iGPU device loss). Best effort: a failure is ignored.
+    /// </summary>
+    private void PreWarm()
+    {
+        try
+        {
+            const int m = 128, k = 128, n = 128;
+            using var w = _device.Allocate((long)m * (k / PTQ1_0GroupSize) * PTQ1_0GroupBytes);
+            using var b = _device.Allocate((long)n * k * sizeof(float));
+            using var c = _device.Allocate((long)n * m * sizeof(float));
+            Launch(w, b, c, m, k, n, forceUntiled: true);
+            if (_tiledPipeline is not null) Launch(w, b, c, m, k, n);
+        }
+        catch (VulkanException)
+        {
+            // Pre-warm only; the real dispatch reports any genuine failure.
+        }
     }
 
     internal void InvalidateDescriptorCache() { _descriptorCache.Reset(); _tiledCache?.Reset(); }
