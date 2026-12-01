@@ -17,7 +17,17 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
 {
     private VulkanLoraAdapterCache? _loraCache;
     private VulkanLoraAdapter? _currentLora;
-    private LoraDeltaGemvFusedF32Kernel? _loraFused;
+    private readonly LoraDeltaGemvFusedF32Kernel?[] _loraKernels = new LoraDeltaGemvFusedF32Kernel?[3];   // by factor format: F32, F16, BF16
+
+    private LoraDeltaGemvFusedF32Kernel LoraKernel(VulkanLoraAdapter.FactorFormat f)
+    {
+        int i = f == VulkanLoraAdapter.FactorFormat.F32 ? 0 : (int)f + 1;
+        return _loraKernels[i] ??= LoraDeltaGemvFusedF32Kernel.TryCreate(_device, _spvDir!, (int)f)
+            ?? throw new NotSupportedException($"Vulkan LoRA ({f} factors) needs the lora_delta_* shaders, which are missing from this build.");
+    }
+
+    /// <summary>Device bytes of the factors of the adapter last used (test / reporting seam).</summary>
+    internal long LastLoraDeviceBytes { get; private set; }
     private VulkanDevice.Buffer? _loraTmp;
     private long _loraTmpFloats;
     private ILoraAdapter? _loraValidated;
@@ -28,11 +38,11 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         if (mtpState is not null)
             throw new NotSupportedException("Vulkan Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         ValidateLoraAdapter(adapter);
-        _loraFused ??= LoraDeltaGemvFusedF32Kernel.TryCreate(_device, _spvDir!)
-            ?? throw new NotSupportedException("Vulkan LoRA needs the fused LoRA-delta shaders (lora_delta_*.spv), which are missing from this build.");
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
-        var vk = _loraCache.GetOrAdd(adapter);
+        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? VulkanLoraAdapter.DefaultFormat);
+        LoraKernel(vk.Format);
+        LastLoraDeviceBytes = vk.DeviceBytes;
         if (vk.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
             throw new NotSupportedException($"Vulkan Qwen3.5 hybrid LoRA supports rank <= {LoraDeltaGemvFusedF32Kernel.MaxRank}; adapter '{adapter.Name}' has rank {vk.Rank}.");
         long needed = (long)tokenIds.Length * vk.Rank;
@@ -44,7 +54,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
             _loraTmpFloats = needed;
             changed = true;
         }
-        if (changed) { InvalidateDescriptorCaches(); _loraFused.InvalidateDescriptorCache(); }   // a recycled buffer handle must not bind a stale set
+        if (changed) { InvalidateDescriptorCaches(); foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); }   // a recycled buffer handle must not bind a stale set
         _currentLora = vk;
         try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState: null); }
         finally { _currentLora = null; }
@@ -99,12 +109,13 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         if (_currentLora?.Get(layer, proj) is not { } w) return;
         if (w.InputDim != inputDim || w.OutputDim != outputDim)
             throw new InvalidOperationException($"LoRA layer {layer} '{proj}' is {w.InputDim}x{w.OutputDim}; the base projection is {inputDim}x{outputDim}.");
+        var kernel = LoraKernel(_currentLora.Format);
         int passes = LoraMut == LoraMutantVk.ApplyTwice ? 2 : 1;
         if (LoraMut == LoraMutantVk.SkipAll) return;
         for (int p = 0; p < passes; p++)
         {
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
-            _loraFused!.Record(cmdBuf, x, w.B, w.A, y, _loraTmp!, seqLen: seqLen, inputDim: inputDim, outputDim: outputDim, rank: w.Rank);
+            kernel.Record(cmdBuf, x, w.B, w.A, y, _loraTmp!, seqLen: seqLen, inputDim: inputDim, outputDim: outputDim, rank: w.Rank);
         }
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
     }
@@ -114,9 +125,12 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
 
     internal LoraMutantVk LoraMut { get; set; }
 
+    /// <summary>Test seam: the factor storage format for the next adapter upload (null = <see cref="VulkanLoraAdapter.DefaultFormat"/>).</summary>
+    internal VulkanLoraAdapter.FactorFormat? FactorFormatOverride { get; set; }
+
     private void DisposeLora()
     {
-        _loraFused?.Dispose();
+        foreach (var k in _loraKernels) k?.Dispose();
         _loraTmp?.Dispose();
         _loraCache?.Dispose();
     }

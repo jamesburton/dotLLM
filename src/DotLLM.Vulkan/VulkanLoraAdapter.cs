@@ -44,6 +44,28 @@ namespace DotLLM.Vulkan;
 /// </remarks>
 internal sealed class VulkanLoraAdapter : IDisposable
 {
+    /// <summary>
+    /// Device storage of the A/B factors (issue #2097, precision rule 1): 16-bit by default, widened in registers by the <c>*_w16</c> delta shaders with F32
+    /// accumulate. <see cref="F32"/> is kept as the measurement control (<c>DOTLLM_VK_LORA_FACTORS=f32</c> or the test seam).
+    /// </summary>
+    public enum FactorFormat { F32 = -1, F16 = 0, BF16 = 1 }
+
+    /// <summary>Format used when none is passed: <c>DOTLLM_VK_LORA_FACTORS</c> = f32 | f16 | bf16, default F16. Tests may set it.</summary>
+    internal static FactorFormat DefaultFormat { get; set; } = ParseFormat(Environment.GetEnvironmentVariable("DOTLLM_VK_LORA_FACTORS"));
+
+    private static FactorFormat ParseFormat(string? v) => v?.Trim().ToLowerInvariant() switch
+    {
+        "f32" => FactorFormat.F32,
+        "bf16" => FactorFormat.BF16,
+        _ => FactorFormat.F16,
+    };
+
+    /// <summary>Storage format of this adapter's device factors.</summary>
+    public FactorFormat Format { get; private set; }
+
+    /// <summary>Total device bytes of all factor buffers.</summary>
+    public long DeviceBytes { get; private set; }
+
     /// <summary>Per-(layer, projection) device buffers + dimensions.</summary>
     public readonly record struct LayerBuffers(
         VulkanDevice.Buffer B,
@@ -83,7 +105,10 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// to <paramref name="device"/> as a pair of F32 row-major buffers, with
     /// <c>alpha / rank</c> pre-folded into the <c>B</c> weight.
     /// </summary>
-    public static unsafe VulkanLoraAdapter Upload(VulkanDevice device, ILoraAdapter adapter)
+    public static VulkanLoraAdapter Upload(VulkanDevice device, ILoraAdapter adapter) => UploadAs(device, adapter, DefaultFormat);
+
+    /// <summary>Uploads with an explicit factor storage format.</summary>
+    public static unsafe VulkanLoraAdapter UploadAs(VulkanDevice device, ILoraAdapter adapter, FactorFormat format)
     {
         ArgumentNullException.ThrowIfNull(device);
         ArgumentNullException.ThrowIfNull(adapter);
@@ -118,7 +143,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
                     string proj = kvp.Key.Proj;
                     if (!IsStandardTransformerProj(proj)) continue;
 
-                    var lb = UploadOne(device, kvp.Value, rank, scale);
+                    var lb = UploadOne(device, kvp.Value, rank, scale, format);
                     layers[kvp.Key] = lb;
                     if (lb.OutputDim > maxOutputDim) maxOutputDim = lb.OutputDim;
                 }
@@ -135,7 +160,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
                         var w = adapter.GetLayerWeights(layer, name);
                         if (w is null) continue;
 
-                        var lb = UploadOne(device, w.Value, rank, scale);
+                        var lb = UploadOne(device, w.Value, rank, scale, format);
                         layers[(layer, name)] = lb;
                         if (lb.OutputDim > maxOutputDim) maxOutputDim = lb.OutputDim;
                         any = true;
@@ -159,16 +184,48 @@ internal sealed class VulkanLoraAdapter : IDisposable
             throw;
         }
 
-        return new VulkanLoraAdapter(adapter, rank, scale, maxOutputDim, layers);
+        var made = new VulkanLoraAdapter(adapter, rank, scale, maxOutputDim, layers) { Format = format };
+        foreach (var lb in layers.Values) made.DeviceBytes += lb.B.Size + lb.A.Size;
+        return made;
+    }
+
+    /// <summary>Narrows F32 to the 16-bit storage format (round-to-nearest-even for BF16) and pads to a whole number of 32-bit words.</summary>
+    private static byte[] Narrow(ReadOnlySpan<float> src, FactorFormat f)
+    {
+        var bytes = new byte[((src.Length + 1) / 2) * 4];
+        var dst = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(new Span<byte>(bytes));
+        for (int i = 0; i < src.Length; i++)
+        {
+            if (f == FactorFormat.F16)
+            {
+                float v = src[i];
+                if (Math.Abs(v) > 65504f) throw new ArgumentException($"LoRA factor value {v} does not fit F16; use bf16 or f32 (DOTLLM_VK_LORA_FACTORS).");
+                dst[i] = BitConverter.HalfToUInt16Bits((Half)v);
+            }
+            else
+            {
+                uint u = BitConverter.SingleToUInt32Bits(src[i]);
+                u += 0x7FFFu + ((u >> 16) & 1u);   // round to nearest even
+                dst[i] = (ushort)(u >> 16);
+            }
+        }
+        return bytes;
+    }
+
+    private static void UploadBytes(VulkanDevice device, byte[] bytes, VulkanDevice.Buffer dst)
+    {
+        using var staging = device.Allocate(bytes.Length);
+        device.UploadToDeviceLocal(bytes, staging, dst);
     }
 
     private static unsafe LayerBuffers UploadOne(
-        VulkanDevice device, LoraLayerWeights w, int rank, float scale)
+        VulkanDevice device, LoraLayerWeights w, int rank, float scale, FactorFormat format)
     {
         long bElems = (long)rank * w.InputDim;
         long aElems = (long)w.OutputDim * rank;
-        long bBytes = bElems * sizeof(float);
-        long aBytes = aElems * sizeof(float);
+        long elemBytes = format == FactorFormat.F32 ? sizeof(float) : sizeof(ushort);
+        long bBytes = format == FactorFormat.F32 ? bElems * elemBytes : ((bElems + 1) / 2) * 4;
+        long aBytes = format == FactorFormat.F32 ? aElems * elemBytes : ((aElems + 1) / 2) * 4;
 
         var bBuf = device.AllocateDeviceLocal(bBytes);
         VulkanDevice.Buffer? aBuf = null;
@@ -193,7 +250,8 @@ internal sealed class VulkanLoraAdapter : IDisposable
                     rows: rank,
                     scale: scale,
                     dst: dst);
-                UploadF32ToDeviceLocal(device, new ReadOnlySpan<float>(scratch, 0, (int)bElems), bBuf);
+                if (format == FactorFormat.F32) UploadF32ToDeviceLocal(device, new ReadOnlySpan<float>(scratch, 0, (int)bElems), bBuf);
+                else UploadBytes(device, Narrow(new ReadOnlySpan<float>(scratch, 0, (int)bElems), format), bBuf);
             }
             finally
             {
@@ -210,7 +268,8 @@ internal sealed class VulkanLoraAdapter : IDisposable
             if (aDType == LoraWeightDType.F32)
             {
                 var aSrc = new ReadOnlySpan<float>((void*)w.AHandle, (int)aElems);
-                UploadF32ToDeviceLocal(device, aSrc, aBuf);
+                if (format == FactorFormat.F32) UploadF32ToDeviceLocal(device, aSrc, aBuf);
+                else UploadBytes(device, Narrow(aSrc, format), aBuf);
             }
             else
             {
@@ -225,7 +284,8 @@ internal sealed class VulkanLoraAdapter : IDisposable
                         rows: w.OutputDim,
                         scale: 1.0f,
                         dst: dst);
-                    UploadF32ToDeviceLocal(device, new ReadOnlySpan<float>(aScratch, 0, (int)aElems), aBuf);
+                    if (format == FactorFormat.F32) UploadF32ToDeviceLocal(device, new ReadOnlySpan<float>(aScratch, 0, (int)aElems), aBuf);
+                    else UploadBytes(device, Narrow(new ReadOnlySpan<float>(aScratch, 0, (int)aElems), format), aBuf);
                 }
                 finally
                 {
@@ -403,7 +463,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
 internal sealed class VulkanLoraAdapterCache : IDisposable
 {
     private readonly VulkanDevice _device;
-    private readonly ConcurrentDictionary<ILoraAdapter, VulkanLoraAdapter> _entries = new();
+    private readonly ConcurrentDictionary<(ILoraAdapter, VulkanLoraAdapter.FactorFormat), VulkanLoraAdapter> _entries = new();
     private readonly object _uploadLock = new();
     private bool _disposed;
 
@@ -414,21 +474,25 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
     }
 
     /// <summary>Resolves an upload for <paramref name="adapter"/>, uploading on first use.</summary>
-    public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter)
+    public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter) => GetOrAdd(adapter, VulkanLoraAdapter.DefaultFormat);
+
+    /// <summary>Resolves an upload of <paramref name="adapter"/> in <paramref name="format"/>, uploading on first use.</summary>
+    public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_entries.TryGetValue(adapter, out var existing)) return existing;
+        var key = (adapter, format);
+        if (_entries.TryGetValue(key, out var existing)) return existing;
 
         // Serialise uploads — the upload path uses a transient ArrayPool
         // scratch + per-buffer Allocate that we'd rather not race on.
         lock (_uploadLock)
         {
-            if (_entries.TryGetValue(adapter, out existing)) return existing;
-            var fresh = VulkanLoraAdapter.Upload(_device, adapter);
-            if (!_entries.TryAdd(adapter, fresh))
+            if (_entries.TryGetValue(key, out existing)) return existing;
+            var fresh = VulkanLoraAdapter.UploadAs(_device, adapter, format);
+            if (!_entries.TryAdd(key, fresh))
             {
                 fresh.Dispose();
-                return _entries[adapter];
+                return _entries[key];
             }
             return fresh;
         }

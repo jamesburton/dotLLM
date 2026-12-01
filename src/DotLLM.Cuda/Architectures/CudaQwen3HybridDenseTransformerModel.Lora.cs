@@ -7,7 +7,8 @@ using DotLLM.Cuda.Interop;
 namespace DotLLM.Cuda.Architectures;
 
 /// <summary>
-/// Runtime LoRA for the CUDA Qwen3.5 hybrid (Bonsai 2 / 2.5), issue #2097; the mirror of the CPU and Vulkan models. The delta is two F32 cuBLAS GEMMs after the
+/// Runtime LoRA for the CUDA Qwen3.5 hybrid (Bonsai 2 / 2.5), issue #2097; the mirror of the CPU and Vulkan models. Factors are resident as F16
+/// (<see cref="CudaLoraWeightsF32"/>), widened per site into a small F32 scratch; the delta is two F32 cuBLAS GEMMs (F32 accumulate) after the
 /// base projection of each adapted site, on the activation before any Hadamard rotation; the packed base weights are untouched. A scale of 0 leaves <c>y</c>
 /// bit-identical (cuBLAS <c>beta = 1</c>, <c>alpha = 0</c>). Anything that would bypass the delta is disabled while an adapter is active: the decode CUDA graph
 /// (<c>DecodeGraphEligible</c>) and the MTP/DFlash speculation (the engine does not speculate with an adapter, and a verify here refuses one).
@@ -19,6 +20,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     private CudaLoraWeightsF32? _loraWeights;
     private nint _loraTmp;            // [rows, rank] F32
     private long _loraTmpFloats;
+    private nint _loraWidenA, _loraWidenB;   // F32 widen scratch of ONE site's factors: rank * MaxDim floats each
+    private long _loraWidenFloats;
     private ILoraAdapter? _loraValidated;
 
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
@@ -40,6 +43,14 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
             if (_loraTmp != 0) CudaDriverApi.cuMemFree_v2(_loraTmp);
             CudaDriverApi.cuMemAlloc_v2(out _loraTmp, (nuint)(need * sizeof(float))).ThrowOnError();
             _loraTmpFloats = need;
+        }
+        long widen = (long)adapter.Rank * _loraWeights.MaxDim;
+        if (_loraWidenA == 0 || _loraWidenFloats < widen)
+        {
+            if (_loraWidenA != 0) { CudaDriverApi.cuMemFree_v2(_loraWidenA); CudaDriverApi.cuMemFree_v2(_loraWidenB); }
+            CudaDriverApi.cuMemAlloc_v2(out _loraWidenA, (nuint)(widen * sizeof(float))).ThrowOnError();
+            CudaDriverApi.cuMemAlloc_v2(out _loraWidenB, (nuint)(widen * sizeof(float))).ThrowOnError();
+            _loraWidenFloats = widen;
         }
         _lora = adapter;
         try { return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState: null); }
@@ -96,8 +107,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         if (LoraMutCuda == LoraMutantCuda.SkipAll) return;
         for (int p = 0; p < passes; p++)
         {
-            CudaGemm.LinearF32(_cublas.Handle, x, b, _loraTmp, seqLen, inDim, rank, s);                              // tmp[seqLen, rank] = x B^T
-            CudaGemm.LinearF32Accum(_cublas.Handle, _loraTmp, a, y, seqLen, rank, outDim, _loraWeights.Scale, s);   // y += scale * tmp A^T
+            _kernels.LaunchConvertF16ToF32(b, _loraWidenB, rank * inDim, s);                                            // widen this site's F16 factors
+            _kernels.LaunchConvertF16ToF32(a, _loraWidenA, outDim * rank, s);
+            CudaGemm.LinearF32(_cublas.Handle, x, _loraWidenB, _loraTmp, seqLen, inDim, rank, s);                      // tmp[seqLen, rank] = x B^T
+            CudaGemm.LinearF32Accum(_cublas.Handle, _loraTmp, _loraWidenA, y, seqLen, rank, outDim, _loraWeights.Scale, s);   // y += scale * tmp A^T
         }
     }
 
@@ -110,5 +123,6 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     {
         _loraWeights?.Dispose();
         if (_loraTmp != 0) { CudaDriverApi.cuMemFree_v2(_loraTmp); _loraTmp = 0; }
+        if (_loraWidenA != 0) { CudaDriverApi.cuMemFree_v2(_loraWidenA); CudaDriverApi.cuMemFree_v2(_loraWidenB); _loraWidenA = _loraWidenB = 0; }
     }
 }
