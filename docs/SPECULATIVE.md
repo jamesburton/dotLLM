@@ -1823,3 +1823,28 @@ The subset is not ours to get wrong: the pack's `draft_vocab.bin` is byte-identi
 ## Inkling 2 DSpark drafter (issue #2039)
 
 `dspark-Inkling-2-Mini-Q8_0.gguf` (`unsloth/Inkling-2-Mini-GGUF`) is a block drafter with an rnn Markov head for the Inkling 2 target (CPU; Vulkan is #2046). It takes the model's MTP slot through `IDFlashDraftAttachable` / `IMtpState`, so the unmodified `MtpSpeculativeDecoder`, the adaptive gate and the KV rollback are reused; the target adds visit-indexed layer taps, per-row short-conv snapshots (`ForwardWithRecurrentSnapshots` / `RestoreRecurrentStateToRow`) and a row-count-invariant forward. `--dspark <path>` (run, chat, serve) attaches it explicitly (a failure refuses to start); a `dspark-*.gguf` beside the model is auto-attached (a failure is logged and ignored; `DOTLLM_DSPARK=0` opts out); `DOTLLM_DSPARK_DRAFT` sets the draft width (default 3). Semantics, parity against llama.cpp, mutants and measurements: `docs/INKLING2.md` sections 13-15. On the CPU it is a net loss (0.59-0.67x forced; a 4-row verify of the 128-expert MoE costs 3.5x a decode) and the gate keeps it off.
+
+## Bonsai 2.5 27B small-n verify GEMV (issue #2094)
+
+**PQ2_0 already verified on the multi-column GEMV.** The #2083 stage profile labelled the 4-row verify `matmul_pq2_0_f32_gemm_ladder_128x128x4`; that was the profiler's label, not the dispatch (`ProfNoteMatmul` printed `gemm` for every `seqLen != 1`; it now names the kernel `PQ2_0SmallNDispatch` picks). Proof by perturbation, Bonsai 2.5 27B PQ2_0, MTP ungated, code prompt, 64 tokens: `DOTLLM_VK_PQ2_0_MULTICOL_MAX_N=0` (GEMM for n>=2) ran 20.7 tok/s, the default ran 32.6. No PQ2_0 kernel changed.
+
+**PTQ1_0 had no small-n kernel** (`seqLen == 1 ? GEMV : untiled GEMM`). `matmul_ptq1_0_f32_gemv_multicol_{2..8}` reads each packed byte once, unpacks its base-3 trits once and applies them to all 2..8 activation columns; the weights stay packed (rule 2). Lane map, accumulation order and tree reduce match the one-column decode GEMV, and the accumulators are `precise` in both shaders: without that, the two shaders contracted `fma` differently and 4 of 20 parity cases differed from the decode kernel by 1 ULP (a verify row must reproduce the decode step). `DOTLLM_VK_SMALLROW_GEMV=0` restores the GEMM path.
+
+Verify-round cost against rows (Strix 8060S, `DOTLLM_MTP_TRACE=1`, ungated, code prompt, 128 tokens, `--speculative-k n-1`; one run each, ms per verify; n=1 is one plain token):
+
+| rows n | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| PQ2_0 | 45 | 60 | 70 | 76 | 88 | 96 | 102 | 111 |
+| PTQ1_0 after | 137 | 152 | 158 | 178 | 209 | 234 | 271 | 320 |
+| PTQ1_0 before (GEMM) | 137 | 258 | - | 444 | - | - | - | 820 |
+
+MTP tok/s, PTQ1_0-mtp, Vulkan, ungated, `-n 128` (87 on the code prompt, which ends early), fresh process and 45 s idle per run, arms rotated, one discarded warm-up, 2 reps (prose 1). "before" is `DOTLLM_VK_SMALLROW_GEMV=0`. Text matched plain greedy decode in every arm (Q&A, 602-token and prose compared after stripping the trace; code compared by eye):
+
+| prompt (tokens) | plain | MTP before | MTP after | after / plain | verify ms before -> after |
+|---|---|---|---|---|---|
+| code (21) | 7.14-7.16 | 6.48-6.63 | 14.23-15.12 | 1.99-2.12x | 454-465 -> 180-195 |
+| Q&A (17) | 7.27-7.28 | 4.98-5.37 | 9.72-12.38 | 1.34-1.70x | 460-495 -> 185-236 |
+| prose (18) | 7.28 | 5.11 | 11.57 | 1.59x | 447 -> 183 |
+| 602-token | 6.56-7.15 | 5.21-6.01 | 13.29-13.48 | 1.9-2.1x | 470-554 -> 193-195 |
+
+PTQ1_0 prompts stay at or under 602 tokens on Vulkan: the untiled PTQ1_0 prefill GEMM loses the device at 3.1K until #2096 lands. Not re-measured: DFlash2 (its 8-row verify takes the same GEMVs; PQ2_0 unchanged, PTQ1_0 8 rows now 320 ms against 820), PQ2_0 MTP tok/s before and after (no code change), the MoE host's PTQ1_0 path (same kernels, no model to run). Q&A shows a wide range (verify 185 vs 236 ms between two reps), so treat PTQ1_0 speed-ups as +-15%.
