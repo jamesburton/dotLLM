@@ -103,7 +103,7 @@ public sealed class MtpCostModel
     }
 
     /// <summary>Observations after which a position's acceptance EMA stops tightening (its weight floor is <see cref="AcceptanceAlphaFloor"/>).</summary>
-    private const int MaxEffectiveSamples = 33;
+    private const int MaxEffectiveSamples = 33;   // the EMA's weight floor: the Wilson bound stops tightening here
 
     private double AcceptanceLocked(int i, double z)
     {
@@ -231,9 +231,11 @@ public sealed class MtpRoundController
     public const double FallbackMargin = 0.04;
 
     /// <summary>
-    /// Confidence (standard errors of a Wilson upper bound on each draft position's acceptance) at which the fall-back still sees MTP as losing. The
-    /// fall-back acts on the OPTIMISTIC cost, so only a loss that survives the benefit of the doubt drops MTP; the bound tightens each round, so a true
-    /// loser still falls back within a few more rounds (a losing round costs ~150 ms over plain on CPU and PTQ1_0).
+    /// Confidence (standard errors of a Wilson upper bound on each draft position's acceptance) used while the request is young: until its
+    /// <see cref="FallbackWindowRounds"/>-round window is full the fall-back acts on the OPTIMISTIC cost, so only a loss that survives the benefit of the
+    /// doubt drops MTP (a 3-of-13 opening must not condemn a run that accepts 64%). The bound cannot be left on for good: the cost model persists across
+    /// requests and its acceptance EMA stops tightening at about 33 observations, so a permanent optimism would hide a moderate (1.10-1.15x) loser
+    /// indefinitely. Once the window is full the rule is the plain point estimate AND the window's measured ms/token.
     /// </summary>
     public const double FallbackConfidenceZ = 1.28;
 
@@ -242,7 +244,7 @@ public sealed class MtpRoundController
     /// same-session A/B of old against new gate needs no second build. Not a tuning knob.
     /// </summary>
     public static double FallbackZ { get; } =
-        double.TryParse(Environment.GetEnvironmentVariable("DOTLLM_MTP_FALLBACK_Z"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var z) && z >= 0
+        double.TryParse(Environment.GetEnvironmentVariable("DOTLLM_MTP_FALLBACK_Z"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var z) && double.IsFinite(z) && z >= 0
             ? z : FallbackConfidenceZ;
 
     /// <summary>
@@ -356,15 +358,16 @@ public sealed class MtpRoundController
     }
 
     /// <summary>
-    /// Hands the gate the figure a fall-back was decided on (the cost model's best-K ms per generated token) as this context band's MTP sample, so the
+    /// Hands the gate the figure a fall-back was decided on (this request's measured ms per generated token over its last <see cref="FallbackWindowRounds"/> rounds) as this context band's MTP sample, so the
     /// loss is remembered and later requests stop retrying MTP (#2018): the fall-back floor leaves too few tokens for the gate's own minimum sample.
     /// </summary>
     public void RecordFallback()
     {
-        var (_, perTok) = _model.BestK(_configuredK);
+        // The figure the decision rested on: what this request measured over its recent rounds (the model's best-K estimate when there are none).
+        double perTok = _windowTokens > 0 ? _windowMs / _windowTokens : _model.BestK(_configuredK).MsPerToken;
         _gate?.RecordFallback(perTok);
         if (MtpAdaptiveGate.TraceEnabled)
-            Console.Error.WriteLine($"[mtp] fell back after {_roundsThisRequest} rounds: best-K MTP {perTok:F1} ms/token recorded as the MTP sample");
+            Console.Error.WriteLine($"[mtp] fell back after {_roundsThisRequest} rounds: recent-rounds MTP {perTok:F1} ms/token recorded as the MTP sample");
     }
 
     /// <summary>
@@ -375,7 +378,8 @@ public sealed class MtpRoundController
     {
         if (plainMsPerToken <= 0) plainMsPerToken = CalibratedPlainMsPerToken;
         if (plainMsPerToken <= 0 || _roundsThisRequest < MinRoundsForFallback) return false;
-        var (_, perTok) = _model.OptimisticBestK(_configuredK, FallbackZ);
+        // Optimism only while the window is still filling; afterwards point estimate AND window (see FallbackConfidenceZ).
+        var (_, perTok) = _model.OptimisticBestK(_configuredK, _window.Count >= FallbackWindowRounds ? 0 : FallbackZ);
         if (!(perTok > 0 && perTok > plainMsPerToken * (1.0 + FallbackMargin))) return false;
         // Second opinion from what this request actually measured over its last rounds: after 140 good rounds (45 ms/token against 54 plain) one
         // stalled stretch skewed the model to 71 ms/token and dropped a winning run (#2095). FallbackZ 0 keeps the old, model-only rule.

@@ -251,18 +251,18 @@ public sealed class MtpCostModelTests
     }
 
     [Theory]
-    [InlineData(645.0, 170.0, 8)]   // CPU PQ2_0 3.1K: 4-row verify round 645 ms, 2.78 tokens/round, plain 115-180 ms/token (0.72x)
-    [InlineData(553.0, 147.0, 12)]  // Vulkan PTQ1_0 3.1K: 4-row verify 553 ms, 2.89 tokens/round, plain 6.8 tok/s (0.76x)
-    [InlineData(105.0, 24.0, 8)]    // Tev1-4B Vulkan: 105 ms rounds at 73% acceptance against 24 ms plain (0.5x)
+    [InlineData(645.0, 170.0, 6)]   // CPU PQ2_0 3.1K: 4-row verify round 645 ms, 2.78 tokens/round, plain 115-180 ms/token (0.72x)
+    [InlineData(553.0, 147.0, 6)]  // Vulkan PTQ1_0 3.1K: 4-row verify 553 ms, 2.89 tokens/round, plain 6.8 tok/s (0.76x)
+    [InlineData(105.0, 24.0, 6)]    // Tev1-4B Vulkan: 105 ms rounds at 73% acceptance against 24 ms plain (0.5x)
     public void FallBack_StillDropsARealLoserQuickly(double roundMs, double plainMs, int maxRounds)
     {
         var ctl = new MtpRoundController(new MtpCostModel(), 3);
-        int fell = FirstFallBack(ctl, plainMs, Periodic(40, 3, roundMs, 3, 4, 2, 3, 4, 2, 3, 3));
+        int fell = FirstFallBack(ctl, plainMs, Periodic(40, 3, roundMs, 3, 4, 1, 2, 3, 1, 4, 2, 3, 3, 1));
         Assert.InRange(fell, MtpRoundController.MinRoundsForFallback, maxRounds);
     }
 
     [Fact]
-    public void OptimisticBestK_IsNeverWorseThanTheMean_AndConvergesToItWithEvidence()
+    public void OptimisticBestK_IsNeverWorseThanTheMean_AndTightensWithEvidence()
     {
         var few = new MtpCostModel();
         var many = new MtpCostModel();
@@ -283,4 +283,59 @@ public sealed class MtpCostModelTests
         int fell = FirstFallBack(ctl, 54.0, rounds);
         Assert.Equal(0, fell);
     }
+
+    /// <summary>Real controller, seeded Bernoulli acceptance at <paramref name="p"/> per position, K=3, round cost sized so MTP is <paramref name="slowdown"/>x plain. Returns the round a fall-back fired in (0 = never within <paramref name="rounds"/>).</summary>
+    private static int FallBackRound(double p, double slowdown, int rounds, int seed, double plainMs = 100.0)
+    {
+        var rng = new Random(seed);
+        var model = new MtpCostModel();
+        var ctl = new MtpRoundController(model, 3);
+        for (int r = 1; r <= rounds; r++)
+        {
+            int k = ctl.NextK(100_000);
+            int acc = 0;
+            while (acc < k && rng.NextDouble() < p) acc++;
+            // Every K carries the same slowdown: a round of K drafts costs plain * slowdown * its expected tokens.
+            double expTokens = 1, chain = 1;
+            for (int i = 1; i <= k; i++) { chain *= p; expTokens += chain; }
+            ctl.Record(k, acc + 1, plainMs * slowdown * expTokens * (1 + (rng.NextDouble() - 0.5) * 0.04));
+            if (ctl.ShouldFallBack(plainMs)) return r;
+        }
+        return 0;
+    }
+
+    [Theory]
+    [InlineData(1.10, 130)]   // observed worst of 100 seeds: 108
+    [InlineData(1.15, 110)]   // observed worst: 86
+    [InlineData(1.30, 35)]    // observed worst: 25
+    public void FallBack_DropsAModerateLoser_WithinAFewDozenRounds(double slowdown, int maxRound)
+    {
+        // The reviewer's probe: acceptance stops tightening the Wilson bound at ~33 observations, so a permanent optimism never fired on 1.10-1.15x losers.
+        for (int seed = 1; seed <= 40; seed++)
+            Assert.InRange(FallBackRound(0.64, slowdown, 600, seed), MtpRoundController.MinRoundsForFallback, maxRound);
+    }
+
+    [Fact]
+    public void FallBack_RarelyDropsAWinner()
+    {
+        int false0_8 = 0, false0_9 = 0;
+        for (int seed = 1; seed <= 100; seed++)
+        {
+            if (FallBackRound(0.64, 0.80, 600, seed) != 0) false0_8++;
+            if (FallBackRound(0.64, 0.90, 600, seed) != 0) false0_9++;
+        }
+        Assert.Equal(0, false0_8);                                   // observed 0/100
+        Assert.True(false0_9 <= 8, $"false fall-backs at 0.90x: {false0_9}/100");   // observed 4/100
+    }
+
+    [Fact]
+    public void FallBack_WindowEvictsOldRounds_ALongWinFollowedByARealLossFallsBack()
+    {
+        // 150 winning rounds, then the content turns: 40 rounds that lose by 2x. Without eviction the window stays dominated by the old wins.
+        var ctl = new MtpRoundController(new MtpCostModel(), 3);
+        var rounds = Periodic(150, 3, 113.0, 3, 4, 3, 2, 4, 3, 3, 2).Concat(Periodic(40, 3, 300.0, 1, 2, 1, 1));
+        int fell = FirstFallBack(ctl, 54.0, rounds);
+        Assert.InRange(fell, 151, 190);
+    }
+
 }
