@@ -27,7 +27,7 @@ equivalent, device selection, KV-cache sizing, and the environment variables the
 | Command | What it does |
 |---|---|
 | `dotllm list` | List local models (dotllm store, Hugging Face hub cache, ollama store) and model profiles. Alias of `model list`. |
-| `dotllm model search`, `pull`, `info`, `list`, `add`, `delete` (`rm`), `create`, `show`, `cp`, `import-ollama` | Find, download, register and manage models and named profiles. |
+| `dotllm model search`, `pull`, `variants`, `info`, `list`, `add`, `delete` (`rm`), `create`, `show`, `cp`, `import-ollama` | Find, download, register and manage models and named profiles. |
 | `dotllm run <model>` | One-shot text generation with a performance summary (`--json` for machine output). |
 | `dotllm chat <model>` | Interactive multi-turn REPL using the model's chat template. |
 | `dotllm serve [model]` | HTTP server: OpenAI-, Anthropic- and ollama-compatible APIs and a web chat UI. |
@@ -53,6 +53,16 @@ Every `<model>` argument of `run`, `chat`, `serve`, `bench`, `perplexity` and `e
 | a bare stem or filename | a local model, only when exactly one local model has that name (ambiguity is an error listing the candidates) |
 | `llama3.2:3b` | a model in your ollama store, loaded in place (`OLLAMA_MODELS`, else `~/.ollama/models`) |
 | a profile name | the profile's base model (`dotllm model create`) |
+
+**Variants (#2105).** `--variant <tag>` on `model pull`, `run` and `serve` (and a profile's `variant` field, and the tray's pull dialog) swaps the
+stock file for a curated alternative build of the same base model, for example an abliterated Bonsai 2.5. `<model>` then names the **base**
+(`prism-ml/Ternary-Bonsai-2.5-27B-GGUF`, optionally `:PQ2_0-mtp`). Stock is the default everywhere; a variant is used only when you ask for it.
+The index is embedded in the build and overridable by `~/.dotllm/variants.json` (`DOTLLM_VARIANTS_FILE`); each entry pins the repo, exact file,
+git revision and sha256, plus the licence and notes. The file is picked by that pin, never by the quant-substring heuristic, and its sha256 is
+verified after download (a mismatch is an error and nothing is recorded). A variant the index lacks for that base or quant is an error that lists
+the variants that do exist; it never falls back to stock. When several entries share a tag the first listed wins; `--variant abliterated:kelsey`
+picks one by producer. The download sidecar `<mirror file>.dotllm.json` records which variant a file is, and `dotllm list` (a `Variant` column and
+`variant` in `--json`), `GET /v1/models/available`, `/v1/models` and `/api/tags` show it. List the index with `dotllm model variants`.
 
 `run`, `chat` and `bench` download missing Hugging Face models (resumable, with progress). The server only does so with `--auto-pull`.
 Where models live: the dotLLM store `~/.dotllm/models/` (`DOTLLM_MODELS_DIR` relocates it), the Hugging Face hub cache
@@ -202,7 +212,7 @@ description says what happens when it is omitted. Arguments in `<angle>` bracket
 
 ### dotllm model
 
-Subcommands: `search`, `pull`, `info`, `list`, `add`, `delete` (alias `rm`), `create`, `show`, `cp`, `import-ollama`. Profiles live in `~/.dotllm/profiles/`
+Subcommands: `search`, `pull`, `variants`, `info`, `list`, `add`, `delete` (alias `rm`), `create`, `show`, `cp`, `import-ollama`. Profiles live in `~/.dotllm/profiles/`
 (`DOTLLM_PROFILES_DIR` overrides); the server applies a profile's system prompt, sampling defaults, device and keep-alive when a request names it.
 `run` and `chat` resolve a profile to its base model but do not apply its system prompt or sampling.
 
@@ -230,13 +240,38 @@ dotllm model pull TheBloke/Llama-2-7B-GGUF --file llama-2-7b.Q4_K_M.gguf
 
 Free disk space is checked before the download; see [SERVER.md](SERVER.md#model-names-the-hub-cache-and-pulling-714).
 
+`--variant` downloads a pinned variant of the base model instead (see [Model references](#model-references)):
+
+```text
+dotllm model pull prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0-mtp --variant abliterated
+dotllm model pull prism-ml/Ternary-Bonsai-2.5-27B-GGUF --variant abliterated:kelsey
+```
+
 <!-- BEGIN options:model pull -->
 | Option | Default | Env | Description |
 |---|---|---|---|
 | `<repo-id>` |  |  | HuggingFace repository ID (e.g. 'TheBloke/Llama-2-7B-GGUF'). |
 | `--dir`, `-d` `<text>` | unset |  | Destination directory. Defaults to ~/.dotllm/models/. |
 | `--file`, `-f` `<text>` | unset |  | Specific GGUF filename to download. If omitted, lists available files for selection. |
+| `--variant` `<text>` | unset |  | Variant tag from the model variants index (e.g. 'abliterated', or 'abliterated:kelsey' to pick a producer). <repo-id> is then the BASE model, optionally with ':quant' (e.g. 'prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0-mtp'); the indexed file is downloaded at its pinned revision and its sha256 is verified. A variant the index lacks is an error (never stock). List them with 'dotllm model variants'. |
 <!-- END options:model pull -->
+
+#### dotllm model variants
+
+```text
+dotllm model variants
+dotllm model variants prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+```
+
+Lists the variants index: base, quant, the `--variant` spec, source repo, licence, whether a verified copy is local, and flags. A flag is a
+known issue to read before choosing it (`empty-greedy-replies`: greedy decoding returned an empty reply on some prompts). Only Apache-2.0
+entries are listed for now; licence gating for others is undecided.
+
+<!-- BEGIN options:model variants -->
+| Option | Default | Env | Description |
+|---|---|---|---|
+| `[base]` |  |  | Only the variants of this base model (e.g. 'prism-ml/Ternary-Bonsai-2.5-27B-GGUF'). Omit to list every indexed base. |
+<!-- END options:model variants -->
 
 #### dotllm model list
 
@@ -245,7 +280,7 @@ Also available as the top-level [`dotllm list`](#dotllm-list).
 <!-- BEGIN options:model list -->
 | Option | Default | Env | Description |
 |---|---|---|---|
-| `--json` | off |  | Print one JSON object {"version": 1, "models": array, "profiles": array} instead of tables (model: repo, filename, quant, size_bytes, path, downloaded_at). Nothing else is written to stdout. |
+| `--json` | off |  | Print one JSON object {"version": 1, "models": array, "profiles": array} instead of tables (model: repo, filename, quant, size_bytes, path, downloaded_at, variant: the variants-index tag recorded at pull time, null for stock). Nothing else is written to stdout. |
 | `--paths` | off |  | Add a Path column (full file path) to the model table. Always present in --json output. |
 <!-- END options:model list -->
 
@@ -321,6 +356,7 @@ Creating an existing name overwrites it. A chain of profiles (`fast` -> `terse` 
 | `--temperature` `<number>` | unset |  | Default sampling temperature for requests that omit it. 0 = greedy. |
 | `--top-k` `<int>` | unset |  | Default top-K for requests that omit it. 0 = disabled. |
 | `--top-p` `<number>` | unset |  | Default top-P (nucleus) threshold, 0..1, for requests that omit it. |
+| `--variant` `<text>` | unset |  | Variant tag from the variants index (e.g. 'abliterated'): --from then names the BASE model and the profile loads the pinned variant file instead of stock. Checked against the index now; a variant it lacks is an error. Unset = stock. |
 <!-- END options:model create -->
 
 #### dotllm model show
@@ -368,7 +404,7 @@ dotllm list --json           # {"version":1,"models":[{repo,filename,quant,size_
 <!-- BEGIN options:list -->
 | Option | Default | Env | Description |
 |---|---|---|---|
-| `--json` | off |  | Print one JSON object {"version": 1, "models": array, "profiles": array} instead of tables (model: repo, filename, quant, size_bytes, path, downloaded_at). Nothing else is written to stdout. |
+| `--json` | off |  | Print one JSON object {"version": 1, "models": array, "profiles": array} instead of tables (model: repo, filename, quant, size_bytes, path, downloaded_at, variant: the variants-index tag recorded at pull time, null for stock). Nothing else is written to stdout. |
 | `--paths` | off |  | Add a Path column (full file path) to the model table. Always present in --json output. |
 <!-- END options:list -->
 
@@ -467,6 +503,7 @@ Option groups: sampling (`--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-*`
 | `--top-k` `<int>` | 0 |  | Top-K sampling. 0 = disabled. |
 | `--top-nsigma`, `--top-n-sigma` `<number>` | -1 |  | Top-nσ sampling threshold. Negative = disabled (default). |
 | `--top-p` `<number>` | 1 |  | Top-P (nucleus) sampling threshold. Default: 1. |
+| `--variant` `<text>` | unset |  | Run a variant of the base model from the variants index (e.g. 'abliterated'; 'abliterated:kelsey' picks a producer) instead of stock. <model> is then the BASE repo, optionally 'owner/repo:quant'. The pinned file is downloaded if missing and its sha256 is verified. A variant the index lacks is an error, never a fallback to stock. See 'dotllm model variants'. |
 | `--verbose` | off |  | Print extra diagnostics after the run (e.g. the MoE expert-offload summary: cache size, hit rate, H2D MB/token, copy wait). |
 | `--yarn-attn-factor` `<number>` | unset |  | YaRN attention factor override. |
 | `--yarn-beta-fast` `<number>` | unset |  | YaRN beta-fast parameter override. |
@@ -670,6 +707,7 @@ Notes on interplay:
 | `--tensor-overlay` `<text>` | unset |  | Overlay GGUF replacing named FFN tensors (blk.L.ffn_{gate,up,down}.weight, or blk.L.ffn_{gate,up,down}.E.weight for expert E), e.g. with TERN_B64_F16 ternary experts. Unknown names, shape mismatches and a base-hash mismatch are errors. CPU backend, plain transformer / MoE-GGUF models only. |
 | `--ternary-adapter` `<text>` | unset |  | Ternary residual adapter (.nsadapter or adapter GGUF, docs/TERNARY_ADAPTER.md) applied to every request; CPU and Vulkan models with a residual hook (see docs/TERNARY_ADAPTER.md), any other model fails the load; repeatable to compose. |
 | `--threads` `<int>` | 0 |  | CPU threads for inference. 0 = auto (all cores); 1 = single-threaded. |
+| `--variant` `<text>` | unset |  | Serve a variant of the base model from the variants index (e.g. 'abliterated'; 'abliterated:kelsey' picks a producer) instead of stock. The model argument is then the BASE repo, optionally 'owner/repo:quant'. The pinned file is downloaded if missing and its sha256 is verified. A variant the index lacks is an error, never a fallback to stock. A model profile's 'variant' does the same per model. See 'dotllm model variants'. |
 | `--warmup-iterations` `<int>` | 3 |  | Number of warm-up iterations (default: 3). More iterations improve JIT optimization via Dynamic PGO. |
 | `--yarn-attn-factor` `<number>` | unset |  | YaRN attention factor override. |
 | `--yarn-beta-fast` `<number>` | unset |  | YaRN beta-fast parameter override. |
@@ -892,6 +930,7 @@ Some variables are read at process start, others per model load - set them befor
 |---|---|---|
 | `DOTLLM_MODELS_DIR` | `~/.dotllm/models` | Directory of the dotLLM model store (`model pull` target, `list` source). |
 | `DOTLLM_PROFILES_DIR` | `~/.dotllm/profiles` | Where `model create` stores profiles. |
+| `DOTLLM_VARIANTS_FILE` | `~/.dotllm/variants.json` | Override/extension of the embedded model variants index (`--variant`): an entry with the same base, quant, variant and source replaces the built-in one, others are added. A malformed file is an error. |
 | `HF_HUB_CACHE`, `HF_HOME` | `~/.cache/huggingface/hub` | Hugging Face hub cache that is searched (read in place) and downloaded into. `HF_HUB_CACHE` wins over `HF_HOME/hub`. |
 | `HF_TOKEN` | unset | Token sent with Hugging Face requests (gated or private repos). |
 | `OLLAMA_MODELS` | `~/.ollama/models` | Location of the ollama store used for `llama3.2:3b`-style references and `import-ollama`. |

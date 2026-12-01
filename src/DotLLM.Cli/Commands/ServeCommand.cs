@@ -111,7 +111,7 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
 
         /// <summary>Model variant tag (#2105).</summary>
         [CommandOption("--variant")]
-        [Description("Serve a variant of the base model from the variants index (e.g. 'abliterated'; 'abliterated:kelsey' picks a producer) instead of stock. [model] is then the BASE repo, optionally 'owner/repo:quant'. The pinned file is downloaded if missing and its sha256 is verified. A variant the index lacks is an error, never a fallback to stock. A model profile's 'variant' does the same per model. See 'dotllm model variants'.")]
+        [Description("Serve a variant of the base model from the variants index (e.g. 'abliterated'; 'abliterated:kelsey' picks a producer) instead of stock. The model argument is then the BASE repo, optionally 'owner/repo:quant'. The pinned file is downloaded if missing and its sha256 is verified. A variant the index lacks is an error, never a fallback to stock. A model profile's 'variant' does the same per model. See 'dotllm model variants'.")]
         public string? Variant { get; set; }
 
         /// <summary>KV-cache key quantization type.</summary>
@@ -768,7 +768,7 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
 
         if (!string.IsNullOrWhiteSpace(settings.Variant) && string.IsNullOrEmpty(settings.Model))
         {
-            AnsiConsole.MarkupLine("[red]--variant needs the base model to serve: dotllm serve <owner/repo[:quant]> --variant <tag>.[/]");
+            AnsiConsole.MarkupLine("[red]--variant needs the base model to serve: dotllm serve owner/repo --variant TAG (optionally owner/repo:QUANT).[/]");
             return 1;
         }
 
