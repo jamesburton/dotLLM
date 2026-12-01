@@ -122,7 +122,8 @@ accepted an adapter and silently ignored it and Vulkan refused it, so image requ
 missing text path, not an image-only omission).
 
 **Format.** `GgufLoraAdapterLoader` (`--lora <file.gguf>`, `POST /v1/lora/load`) reads a llama.cpp adapter GGUF (`general.type = adapter`, `adapter.type = lora`,
-`adapter.lora.alpha` (llama.cpp's key; the underscore spelling is a fallback, any present value is honoured as is, absent = scale 1), tensors `blk.N.<site>.weight.lora_a [in, rank]` / `.lora_b [rank, out]`, scale `alpha / rank`) verbatim as F16/BF16, and F32 factors are narrowed to F16 at load (precision rule 1; an out-of-range value is refused; `narrowF32ToF16: false` is a measurement control). Site names map `attn_q/k/v/output`,
+`adapter.lora.alpha` (llama.cpp's key; a present non-zero value is honoured as is, negative included; absent or 0 = scale 1, as llama.cpp computes `alpha ? scale * alpha / rank : scale`. Deliberate difference: llama.cpp ignores the underscore key
+`adapter.lora_alpha`, we accept it as a fallback, so a rank-r file that has only that key gets scale alpha/rank from us and 1 from llama.cpp), tensors `blk.N.<site>.weight.lora_a [in, rank]` / `.lora_b [rank, out]`, scale `alpha / rank`) verbatim as F16/BF16, and F32 factors are narrowed to F16 at load (precision rule 1; an out-of-range value is refused; `narrowF32ToF16: false` is a measurement control). Site names map `attn_q/k/v/output`,
 `attn_qkv`, `attn_gate` (z), `ssm_alpha/beta`, `ssm_out`, `ffn_gate/up/down`. A PEFT directory still loads through `PeftAdapterLoader`; `--lora` takes either. Every site and
 shape is validated before any compute. An adapter with `v.*` / `mm.*` (vision tower / projector) tensors, or any tensor that is not an adaptable text projection, is refused with a
 message naming it: the image encoder never carries an adapter.
@@ -132,7 +133,8 @@ rows run through the same adapted layers as text rows, so they get the delta (ll
 graph). A model that does not wire it (Inkling 2, which has no runtime LoRA at all, so its plain `Forward(adapter)` now throws too) refuses with a clear message instead of ignoring.
 MTP/DFlash are disabled while an adapter is active (their verify forwards carry none). Vulkan: rank <= 32 (fused delta kernel), factors stored **F16** on the device (`DOTLLM_VK_LORA_FACTORS=f32|f16|bf16`, default f16, anything else is an error; every other Vulkan model keeps F32 factors and the F32 kernels; the `lora_delta_*_w16` shaders widen in registers and
 accumulate in F32); the stacked batch forward refuses adapters; the F16-activation down-projection fast path is skipped. CUDA: factors resident as F16, widened per site into a small F32
-scratch for two F32 cuBLAS GEMMs (`CudaLoraWeightsF16`), the decode CUDA graph is off while an adapter is active; build-verified only. Both Vulkan `Forward(adapter)` and the
+scratch for two F32 cuBLAS GEMMs (`CudaLoraWeightsF16`), the decode CUDA graph is off while an adapter is active. **CUDA status (RTX 3060, head 773fd90d):** image and text parity against CPU, null / zero-scale identity and the mutants pass; decode-graph bypass,
+VRAM budget, the `CudaQwen3HybridDense*` regression suites and the CLI path are still pending. Both Vulkan `Forward(adapter)` and the
 `(adapter, mtp)` overloads apply the adapter (the plain overload once fell through to the `IModel` default, which drops it; found by the text-only Vulkan run).
 
 **Factor precision (precision rule 1; real adapter, image and text prompts, 5 stages each).** Device bytes for this adapter (128 sites, rank 1): F32 8,650,752 (8.25 MiB), F16 or BF16 4,325,376
@@ -142,6 +144,10 @@ text 8.9e-7 / 5.4e-3 (F16 is the more accurate 16-bit format here; CUDA has only
 max |dlogit| 0.31, BF16 1.2e-3 / 0.36, text F16 8.0e-4 / 0.29, BF16 2.9e-4 / 0.15 (larger than the Vulkan figures for the same narrowing and not explained; both stay well under the 3e-3 vision bound).
 **CUDA** cannot use `cublasGemmEx` with F16 A/B against the F32 activations (mixed A/B types are not supported), so each adapted site widens its two F16 factors into an F32 scratch before the F32 GEMMs:
 the scratch is `2 * rank * max(in, out) * 4` bytes (139 KB for this rank-1 adapter, 2.2 MB at rank 16), reallocated only on growth, and re-widened each forward; flagged for sign-off.
+
+**Stacking and weights.** `--lora a.gguf --lora b.gguf` composes by rank concatenation; the composer widens F16 / BF16 factors (the GGUF loader narrows F32 to F16) into its F32 composite. A single `--lora path=weight` wraps the adapter in
+`ScaledLoraAdapter` (alpha x weight, factors and the CPU stage-2 cache shared); every uploader and validator walks `EnumerateWeights()`, never a name list, so a wrapped adapter loses no site (a name scan once dropped
+every GDN `ssm_out` and the MLA / per-expert sites).
 
 **Real-data oracle (CPU, text prompt).** The AtomicChat adapter removes one direction `r = -lora_b` (unit norm, the same at every site) from every residual writer. The mean `|r . y|` of the projection
 output before / after the delta: `ffn_down` 0.513 / 0.0010, `ssm_out` 0.382 / 0.0006, `attn_output` 0.473 / 0.0010, so the adapted math is right, not merely consistent across backends. A synthetic
