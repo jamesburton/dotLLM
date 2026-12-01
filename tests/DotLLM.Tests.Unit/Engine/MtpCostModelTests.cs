@@ -331,11 +331,11 @@ public sealed class MtpCostModelTests
     [Fact]
     public void FallBack_WindowEvictsOldRounds_ALongWinFollowedByARealLossFallsBack()
     {
-        // 150 winning rounds, then the content turns: 40 rounds that lose by 2x. Without eviction the window stays dominated by the old wins.
+        // 300 winning rounds, then the content turns: 40 rounds that lose by 2x. Without eviction the window stays dominated by the old wins.
         var ctl = new MtpRoundController(new MtpCostModel(), 3);
-        var rounds = Periodic(150, 3, 113.0, 3, 4, 3, 2, 4, 3, 3, 2).Concat(Periodic(40, 3, 300.0, 1, 2, 1, 1));
+        var rounds = Periodic(300, 3, 113.0, 3, 4, 3, 2, 4, 3, 3, 2).Concat(Periodic(40, 3, 300.0, 1, 2, 1, 1));
         int fell = FirstFallBack(ctl, 54.0, rounds);
-        Assert.InRange(fell, 151, 190);
+        Assert.InRange(fell, 301, 340);
     }
 
 }
