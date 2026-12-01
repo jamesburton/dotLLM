@@ -380,6 +380,11 @@ public sealed record ModelPullJobDto
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? VerifiedSha256 { get; init; }
 
+    /// <summary>A warning the job raised (a variant pull that moved an older same-size file aside: its path, size and that it is safe to delete); omitted otherwise.</summary>
+    [JsonPropertyName("warning")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Warning { get; init; }
+
     [JsonPropertyName("started_at")]
     public long StartedAt { get; init; }
 

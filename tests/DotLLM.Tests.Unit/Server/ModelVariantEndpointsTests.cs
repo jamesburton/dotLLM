@@ -190,6 +190,26 @@ public sealed class ModelVariantEndpointsTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task VariantPull_OverAnOlderSameSizeFile_ReportsAWarningOnTheJob()
+    {
+        string mirror = HubCache.MirrorPath(VariantRepo, VariantFile, Path.Combine(_root, "models"));
+        Directory.CreateDirectory(Path.GetDirectoryName(mirror)!);
+        var older = new byte[_payload.Length];
+        older[0] = 1;
+        File.WriteAllBytes(mirror, older);
+
+        var job = _state.PullManager.StartVariant(ModelVariantIndex.Load().Select(Base, "PQ2_0-mtp", "abliterated:heretic"));
+        await job.WaitAsync();
+
+        var dto = job.ToDto();
+        Assert.Equal("completed", dto.Status);
+        Assert.Contains("safe to delete", dto.Warning);
+        Assert.Contains(".stale-", dto.Warning);
+        Assert.Equal(mirror, dto.ModelPath);
+        Assert.Single(Directory.GetFiles(Path.GetDirectoryName(mirror)!, "*.stale-*"));
+    }
+
+    [Fact]
     public async Task VariantPull_TwiceWhileRunning_IsDeduplicatedToOneJob()
     {
         _hub.DelayMs = 300;

@@ -131,6 +131,8 @@ public sealed class PullJob
 
     private readonly ModelVariant? _variant;
     private string? _verifiedSha256;
+    private string? _usedPath;
+    private string? _warning;
 
     internal PullJob(string id, string repoId, string filename, string revision, ModelVariant? variant = null)
     {
@@ -233,7 +235,7 @@ public sealed class PullJob
                 // A variant is only "completed" once its bytes match the pinned sha256 (#2105): hashing happens before the state flips.
                 if (_variant is not null)
                 {
-                    ModelVariantStore.VerifyDownloaded(_variant, result, modelsDir, _cts.Token, mirrorPreExisted);
+                    _usedPath = ModelVariantStore.VerifyDownloaded(_variant, result, modelsDir, _cts.Token, mirrorPreExisted, w => { _warning = w; ServerLog.Info("WARNING: " + w); });
                     _verifiedSha256 = _variant.Sha256;
                 }
 
@@ -241,7 +243,7 @@ public sealed class PullJob
                 {
                     _blobPath = result.BlobPath;
                     _snapshotPath = result.SnapshotPath;
-                    _modelPath = result.ModelPath;
+                    _modelPath = _usedPath ?? result.ModelPath;
                     BytesDownloaded = result.SizeBytes;
                     TotalBytes = result.SizeBytes;
                     Status = "completed";
@@ -281,6 +283,7 @@ public sealed class PullJob
                 TotalBytes = TotalBytes,
                 Variant = _variant?.Spec,
                 VerifiedSha256 = Status == "completed" ? _verifiedSha256 : null,
+                Warning = _warning,
                 Percent = TotalBytes is > 0 ? Math.Round(100.0 * BytesDownloaded / TotalBytes.Value, 2) : null,
                 Error = _error,
                 BlobPath = _blobPath,

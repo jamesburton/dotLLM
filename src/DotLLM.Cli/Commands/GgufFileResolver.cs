@@ -95,6 +95,7 @@ internal static class GgufFileResolver
                 throw new ModelVariantNotDownloadedException($"Variant '{v.Spec}' of '{v.Base}' is not downloaded. Download it with `dotllm model pull {v.Base}:{v.Quant} --variant {v.Spec}`.");
 
             using var downloader = new HuggingFaceDownloader();
+            string? warning = null;
             string path = AnsiConsole.Progress()
                 .AutoClear(false)
                 .Columns(new TaskDescriptionColumn(), new ProgressBarColumn(), new PercentageColumn(), new TransferSpeedColumn(), new RemainingTimeColumn())
@@ -108,8 +109,9 @@ internal static class GgufFileResolver
                         if (lastTotal != p.totalBytes.Value) { task.MaxValue = p.totalBytes.Value; lastTotal = p.totalBytes.Value; }
                         task.Value = p.bytesDownloaded;
                     });
-                    return ModelVariantStore.PullAsync(v, downloader, progress, CancellationToken.None).GetAwaiter().GetResult();
+                    return ModelVariantStore.PullAsync(v, downloader, progress, CancellationToken.None, warn: w => warning = w).GetAwaiter().GetResult();
                 });
+            if (warning is not null) AnsiConsole.MarkupLine($"[bold yellow]WARNING:[/] {warning.EscapeMarkup()}");
             AnsiConsole.MarkupLine($"[green]Verified sha256[/] [grey]{v.Sha256.EscapeMarkup()}[/]");
             return path;
         }

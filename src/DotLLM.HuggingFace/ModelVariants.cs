@@ -528,8 +528,18 @@ public static class ModelVariantStore
     /// recorded, a store entry created by this pull is removed, and the error names the files to remove.
     /// </remarks>
     /// <exception cref="ModelVariantChecksumException">The bytes are not the pinned file.</exception>
-    public static void VerifyDownloaded(ModelVariant v, HuggingFaceDownloader.HubCacheDownloadResult r, string? modelsDir = null,
-        CancellationToken ct = default, bool mirrorPreExisted = false)
+    /// <param name="v">The pinned entry.</param>
+    /// <param name="r">The download result.</param>
+    /// <param name="modelsDir">Model store root.</param>
+    /// <param name="ct">Cancels hashing.</param>
+    /// <param name="mirrorPreExisted">The store entry existed before this download.</param>
+    /// <param name="warn">Receives a one-time warning when an older file was moved aside (path, size, safe to delete).</param>
+    /// <returns>
+    /// The path actually to use: the store entry (a hardlink of the blob), or, when no hardlink was possible (another volume), the hub-cache
+    /// snapshot/blob in place - a full copy is never made or kept. Only a store-entry result is recorded in a sidecar.
+    /// </returns>
+    public static string VerifyDownloaded(ModelVariant v, HuggingFaceDownloader.HubCacheDownloadResult r, string? modelsDir = null,
+        CancellationToken ct = default, bool mirrorPreExisted = false, Action<string>? warn = null)
     {
         string actual = Sha256Hex(r.BlobPath, ct);
         if (!actual.Equals(v.Sha256, StringComparison.OrdinalIgnoreCase))
@@ -548,25 +558,42 @@ public static class ModelVariantStore
                 $"The Hub serves other bytes at the pinned revision than the index records; update the index. To retry from scratch remove {r.SnapshotPath} and {r.BlobPath}.");
         }
 
+        // The path to hand out when the store entry cannot be (or stay) a link to the verified blob: the hub cache's own file, in place.
+        string inPlace = File.Exists(r.SnapshotPath) ? r.SnapshotPath : r.BlobPath;
+
         if (mirrorPreExisted && File.Exists(r.ModelPath)
             && !Sha256Hex(r.ModelPath, ct).Equals(v.Sha256, StringComparison.OrdinalIgnoreCase))
         {
             // An older same-size file at the store path (the downloader keeps those): move it aside, link the verified blob in its place.
-            File.Move(r.ModelPath, r.ModelPath + ".stale-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss", System.Globalization.CultureInfo.InvariantCulture));
-            if (!HubCache.TryCreateHardLink(r.BlobPath, r.ModelPath)) File.Copy(r.BlobPath, r.ModelPath);
+            string stale = r.ModelPath + ".stale-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss", System.Globalization.CultureInfo.InvariantCulture);
+            File.Move(r.ModelPath, stale);
+            if (!HubCache.TryCreateHardLink(r.BlobPath, r.ModelPath))
+            {
+                File.Move(stale, r.ModelPath);   // no hardlink possible (another volume): never copy 7 GB, leave things as they were
+                return inPlace;
+            }
+            warn?.Invoke($"An older file of the same size sat at the model-store path of this variant and was moved aside to '{stale}' " +
+                         $"({ModelResolver.FileLength(stale) / (1024.0 * 1024 * 1024):0.0} GiB). It is not the pinned file and is safe to delete; it is not used and is not hardlinked, so it holds that much disk until you do.");
+        }
+        else if (!r.Hardlinked && !mirrorPreExisted)
+        {
+            // The downloader fell back to copying into the store (hardlink impossible): drop that second copy, use the cache file in place.
+            try { if (File.Exists(r.ModelPath)) File.Delete(r.ModelPath); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            return inPlace;
         }
         WriteRecord(v, r.SizeBytes, modelsDir);
+        return r.ModelPath;
     }
 
     /// <summary>Downloads a variant by its pinned repo, file and revision, verifies its sha256 and records it. Returns the mirror path.</summary>
     /// <exception cref="ModelVariantChecksumException">The downloaded bytes are not the pinned file.</exception>
     public static async Task<string> PullAsync(ModelVariant v, HuggingFaceDownloader downloader,
-        IProgress<(long bytesDownloaded, long? totalBytes)>? progress, CancellationToken ct, string? cacheRoot = null, string? modelsDir = null)
+        IProgress<(long bytesDownloaded, long? totalBytes)>? progress, CancellationToken ct, string? cacheRoot = null, string? modelsDir = null,
+        Action<string>? warn = null)
     {
         bool preExisted = File.Exists(HubCache.MirrorPath(v.Repo, v.File, modelsDir));
         var r = await downloader.DownloadToHubCacheAsync(v.Repo, v.File, v.Revision, cacheRoot, modelsDir, progress, ct).ConfigureAwait(false);
-        VerifyDownloaded(v, r, modelsDir, ct, preExisted);
-        return r.ModelPath;
+        return VerifyDownloaded(v, r, modelsDir, ct, preExisted, warn);
     }
 
     /// <summary>
@@ -574,14 +601,15 @@ public static class ModelVariantStore
     /// </summary>
     /// <exception cref="ModelVariantNotDownloadedException">Not on disk and <paramref name="allowPull"/> is false.</exception>
     public static async Task<string> EnsureAsync(ModelVariant v, bool allowPull, Func<HuggingFaceDownloader>? downloaderFactory,
-        IProgress<(long bytesDownloaded, long? totalBytes)>? progress, CancellationToken ct, string? cacheRoot = null, string? modelsDir = null)
+        IProgress<(long bytesDownloaded, long? totalBytes)>? progress, CancellationToken ct, string? cacheRoot = null, string? modelsDir = null,
+        Action<string>? warn = null)
     {
         if (FindVerifiedLocal(v, modelsDir, cacheRoot, ct) is { } local) return local;
         if (!allowPull)
             throw new ModelVariantNotDownloadedException(
                 $"Variant '{v.Spec}' of '{v.Base}' is not downloaded. Download it with `dotllm model pull {v.Base}:{v.Quant} --variant {v.Spec}`.");
         using var d = (downloaderFactory ?? (() => new HuggingFaceDownloader()))();
-        return await PullAsync(v, d, progress, ct, cacheRoot, modelsDir).ConfigureAwait(false);
+        return await PullAsync(v, d, progress, ct, cacheRoot, modelsDir, warn).ConfigureAwait(false);
     }
 
     /// <summary>Removes the sidecar of a deleted model (no-op when there is none).</summary>

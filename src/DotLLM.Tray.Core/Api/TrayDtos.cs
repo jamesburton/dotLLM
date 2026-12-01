@@ -427,6 +427,10 @@ public sealed record TrayPullJob
     [JsonPropertyName("verified_sha256")]
     public string? VerifiedSha256 { get; init; }
 
+    /// <summary>A warning the job raised (for example an older file moved aside, safe to delete); null otherwise.</summary>
+    [JsonPropertyName("warning")]
+    public string? Warning { get; init; }
+
     /// <summary>Unix seconds at which the job started.</summary>
     [JsonPropertyName("started_at")]
     public long StartedAt { get; init; }

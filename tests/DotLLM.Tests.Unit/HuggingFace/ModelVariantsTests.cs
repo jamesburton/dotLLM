@@ -520,13 +520,45 @@ public sealed class ModelVariantsTests : IDisposable
         var v = Pinned(bytes);
 
         using var downloader = new HuggingFaceDownloader(cdnBase: hub.BaseUrl);
-        string path = await ModelVariantStore.PullAsync(v, downloader, null, default, CacheRoot, ModelsDir);
+        var warnings = new List<string>();
+        string path = await ModelVariantStore.PullAsync(v, downloader, null, default, CacheRoot, ModelsDir, warnings.Add);
 
         Assert.Equal(mirror, path);
         Assert.Equal(Sha(bytes), ModelVariantStore.Sha256Hex(path));                         // the returned file IS the pinned build
+        // The move is never silent: one warning naming the stale path, its size, and that it is safe to delete.
+        string warning = Assert.Single(warnings);
+        Assert.Contains(".stale-", warning);
+        Assert.Contains(Path.GetDirectoryName(mirror)!, warning);
+        Assert.Contains("GiB", warning);
+        Assert.Contains("safe to delete", warning);
         Assert.Equal("abliterated:one", ModelVariantStore.ReadRecord(VariantRepo, VariantFile, ModelsDir)!.Spec);
         string aside = Assert.Single(Directory.GetFiles(Path.GetDirectoryName(mirror)!, "*.stale-*"));
         Assert.Equal(older, await File.ReadAllBytesAsync(aside));                            // the old file was moved aside, not deleted
+    }
+
+    [Fact]
+    public void VerifyDownloaded_WhenNoHardlinkWasPossible_NeverKeepsACopy_AndUsesTheCacheFileInPlace()
+    {
+        // The downloader falls back to copying into the store when a hardlink is impossible (another volume). A variant keeps no second copy:
+        // the store copy is dropped and the hub-cache file is used in place (and, since it is not the store entry, no sidecar is written).
+        var bytes = Payload();
+        var v = Pinned(bytes);
+        string blob = HubCache.BlobPath(VariantRepo, Sha(bytes), CacheRoot);
+        string snap = HubCache.SnapshotFilePath(VariantRepo, Commit, VariantFile, CacheRoot);
+        string mirror = HubCache.MirrorPath(VariantRepo, VariantFile, ModelsDir);
+        foreach (string p in new[] { blob, snap, mirror })
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(p)!);
+            File.WriteAllBytes(p, bytes);
+        }
+        var result = new HuggingFaceDownloader.HubCacheDownloadResult(blob, snap, mirror, bytes.Length, Hardlinked: false);
+
+        string used = ModelVariantStore.VerifyDownloaded(v, result, ModelsDir);
+
+        Assert.Equal(snap, used);
+        Assert.False(File.Exists(mirror));
+        Assert.Null(ModelVariantStore.ReadRecord(VariantRepo, VariantFile, ModelsDir));
+        Assert.Equal(Sha(bytes), ModelVariantStore.Sha256Hex(used));
     }
 
     [Fact]
