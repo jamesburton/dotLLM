@@ -555,6 +555,25 @@ hint. `dotllm model pull owner/repo:Q4_K_M` selects the file by tag without a pr
 removes every link (mirror, snapshot) and the blob when it is unambiguous (same length and first MiB, exactly one candidate); it matches every
 file of a repo unless you narrow it with `--quant`.
 
+**Model variants (#2105).** A curated index of alternative builds of a base model (first: abliterated Bonsai 2.5 27B, producers `heretic` and
+`kelsey`) is embedded in the build and overridable by `~/.dotllm/variants.json` (`DOTLLM_VARIANTS_FILE`). Each entry pins repo, exact file,
+git revision, sha256 and licence; the file is chosen by that pin, not by the quant-substring heuristic, and its sha256 is checked after the
+download. Stock is the default everywhere and there is no server-wide preference (`/v1/settings` has none, on purpose: it would silently change
+what every pull returns). Where a variant is chosen:
+
+| Surface | How |
+|---|---|
+| `dotllm model pull\|run\|serve <base> --variant <tag>` | CLI; `serve` registers the model under the variant file's own id, so a request for the base name never reaches it |
+| model profile `variant` (`dotllm model create x --from <base> --variant <tag>`) | the profile loads the pinned variant file; a profile whose variant is not in the index (or whose file fails the sha256 check) fails the load with `variant_not_found` / `variant_checksum_mismatch` and never loads stock |
+| `POST /v1/models/pull {"repo_id": "<base>", "variant": "abliterated", "quant": "PQ2_0-mtp"}` | `filename` and `revision` must be omitted (the index pins them: 400). The job reports `variant` and, once completed, `verified_sha256`. An unknown variant or quant is 400 `variant_not_found` whose message lists the variants that exist; no job is started |
+| `GET /v1/models/variants[?base=owner/repo]` | the index (ungated): `variant` (`tag` or `tag:source`, what to send back), `quant`, `repo`, `file`, `revision`, `sha256`, `license`, `notes`, `flags`, `downloaded` |
+
+Which variant a file is, is recorded in a sidecar next to its model-store entry (`~/.dotllm/models/{owner}/{repo}/{file}.dotllm.json`: base, quant,
+variant, sha256 and size it was verified against; never written into the Hugging Face hub cache). `variant` then appears in `GET /v1/models/available`,
+`GET /v1/models` (resident models; a profile reports its own `variant`), the ollama `/api/tags` entries and `dotllm list`; it is omitted for stock files.
+A copy fetched by other tools (`hf download`) is hashed once on first use and recorded if it matches. The tray's pull dialog reads `/v1/models/variants`.
+Only Apache-2.0 entries are listed for now; there is no licence-acceptance flow.
+
 ## Custom models: `model add`, profiles (Modelfile equivalent), `ps` / `stop` (#716)
 
 **Add your own GGUF.** `dotllm model add C:\models\my-finetune.gguf [--name my-finetune]` links the file (hard link, no extra disk) into the model store as
