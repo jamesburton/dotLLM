@@ -243,8 +243,11 @@ public sealed class MtpRoundController
     /// Diagnostic override of <see cref="FallbackConfidenceZ"/> (<c>DOTLLM_MTP_FALLBACK_Z</c>): <c>0</c> reproduces the pre-#2095 point-estimate fall-back, so a
     /// same-session A/B of old against new gate needs no second build. Not a tuning knob.
     /// </summary>
-    public static double FallbackZ { get; } =
-        double.TryParse(Environment.GetEnvironmentVariable("DOTLLM_MTP_FALLBACK_Z"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var z) && double.IsFinite(z) && z >= 0
+    public static double FallbackZ { get; } = ParseFallbackZ(Environment.GetEnvironmentVariable("DOTLLM_MTP_FALLBACK_Z"));
+
+    /// <summary>Parses the override; anything that is not a finite number &gt;= 0 (empty, garbage, NaN, Infinity, negative) yields <see cref="FallbackConfidenceZ"/>.</summary>
+    public static double ParseFallbackZ(string? text)
+        => double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var z) && double.IsFinite(z) && z >= 0
             ? z : FallbackConfidenceZ;
 
     /// <summary>

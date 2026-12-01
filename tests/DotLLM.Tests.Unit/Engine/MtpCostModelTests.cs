@@ -338,4 +338,9 @@ public sealed class MtpCostModelTests
         Assert.InRange(fell, 301, 340);
     }
 
+
+    [Theory]
+    [InlineData(null, 1.28)] [InlineData("", 1.28)] [InlineData("abc", 1.28)] [InlineData("NaN", 1.28)] [InlineData("Infinity", 1.28)]
+    [InlineData("-Infinity", 1.28)] [InlineData("-1", 1.28)] [InlineData("0", 0.0)] [InlineData("2.5", 2.5)]
+    public void ParseFallbackZ_RejectsNonFiniteAndNegative(string? text, double expected) => Assert.Equal(expected, MtpRoundController.ParseFallbackZ(text));
 }
