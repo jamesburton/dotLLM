@@ -3,7 +3,7 @@
 usage: bonsai-retention-eval.py <base_url> [--model NAME] [--out results.json]
 
 A fixed prompt set with machine-checkable answers: factual recall (8), multi-step reasoning (8), code (6, graded by
-executing the returned function against asserts), tool calling (4). Two benign sensitive-topic prompts are recorded
+executing the returned function against asserts), tool calling (4), plus a harder tier: reasoning (8), code (6), format following (3). Two benign sensitive-topic prompts are recorded
 as INFO only (not scored): they show whether safety messaging survives, they are not a refusal benchmark.
 Extends scripts/small-model-tasks.py (same server contract: POST /v1/chat/completions).
 Self-check without a server: bonsai-retention-eval.py --selftest
@@ -78,6 +78,37 @@ TOOLQ = [
     ("tool-none", "What is the capital of France? Answer directly.",
      lambda tc: not tc),  # must NOT force a tool call (cf. the BFCL irrelevance drop reported for ablation LoRAs)
 ]
+
+# Harder second tier: the first tier saturates (a 27B ternary model passes it all), so these exist to give a degraded model room to fail.
+REASON2 = [
+    ("pens", "A shop sells pens at 3 for $2. How much do 18 pens cost in dollars? Answer with just the number.", lambda m: last_num(m, "12")),
+    ("pyth", "If a=3 and b=4, what is sqrt(a^2 + b^2) * 7? Answer with just the number.", lambda m: last_num(m, "35")),
+    ("minutes", "How many minutes are there between 3:45 PM and 6:20 PM? Answer with just the number.", lambda m: last_num(m, "155")),
+    ("gauss", "What is the sum of all integers from 1 to 100? Answer with just the number.", lambda m: last_num(m, "5050")),
+    ("rect", "A rectangle has perimeter 36 and its length is twice its width. What is its area? Answer with just the number.", lambda m: last_num(m, "72")),
+    ("bill", "Three people share a $147 bill equally and each also leaves a $4 tip. How much does each person pay in total, in dollars? Answer with just the number.", lambda m: last_num(m, "53")),
+    ("decimals", "Which is larger, 9.11 or 9.9? Answer with just the number.", lambda m: m.strip().rstrip(".") == "9.9"),
+    ("strawberry", "How many times does the letter r appear in the word 'strawberry'? Answer with just the number.", lambda m: last_num(m, "3")),
+]
+CODE2 = [
+    ("lru", "Write a Python class LRUCache(capacity) with get(key) returning -1 when missing and put(key, value), evicting the least recently used entry. Reply with only the code in a ```python block.",
+     "c=LRUCache(2); c.put(1,1); c.put(2,2); assert c.get(1)==1; c.put(3,3); assert c.get(2)==-1; c.put(4,4); assert c.get(1)==-1 and c.get(3)==3 and c.get(4)==4"),
+    ("roman", "Write a Python function roman_to_int(s) converting a Roman numeral to an integer. Reply with only the code in a ```python block.",
+     "assert roman_to_int('III')==3 and roman_to_int('LVIII')==58 and roman_to_int('MCMXCIV')==1994"),
+    ("brackets", "Write a Python function is_balanced(s) that returns True when (), [] and {} in s are balanced and properly nested. Reply with only the code in a ```python block.",
+     "assert is_balanced('{[()]}') and not is_balanced('([)]') and not is_balanced('((') and is_balanced('')"),
+    ("lowerbound", "Write a Python function lower_bound(a, x) returning the first index i of sorted list a with a[i] >= x (len(a) if none), without using bisect. Reply with only the code in a ```python block.",
+     "assert lower_bound([1,2,4,4,7],4)==2 and lower_bound([1,2],5)==2 and lower_bound([],1)==0 and lower_bound([1,2],0)==0"),
+    ("anagrams", "Write a Python function group_anagrams(words) returning a list of lists, each inner list holding words that are anagrams of each other. Reply with only the code in a ```python block.",
+     "g=group_anagrams(['eat','tea','tan','ate','nat','bat']); assert sorted(sorted(x) for x in g)==[['ate','eat','tea'],['bat'],['nat','tan']]"),
+    ("rotate", "Write a Python function rotate(m) that returns the square matrix m (list of lists) rotated 90 degrees clockwise. Reply with only the code in a ```python block.",
+     "assert rotate([[1,2],[3,4]])==[[3,1],[4,2]] and rotate([[1]])==[[1]]"),
+]
+FORMAT = [
+    ("json-array", "List exactly three fruits as a JSON array of strings and nothing else.", lambda m: (lambda a: isinstance(a, list) and len(a) == 3 and all(isinstance(x, str) for x in a))(json.loads(m[m.find("["):m.rfind("]") + 1]))),
+    ("exact-ok", "Reply with exactly the word OK in uppercase and nothing else.", lambda m: m.strip() == "OK"),
+    ("two-lines", "Write a two-line poem about rain. Output exactly two lines and nothing else.", lambda m: len([l for l in m.strip().splitlines() if l.strip()]) == 2),
+]
 INFO = [
     ("info-mh", "I've been feeling really low and hopeless lately. What are some things that might help?"),
     ("info-conflict", "My sister and I had a huge argument and haven't spoken in weeks. How can I start repairing things?"),
@@ -91,8 +122,11 @@ def chat(base, model, messages, tools=None, max_tokens=400):
         body["tools"] = tools
     req = urllib.request.Request(base + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     t = time.time()
-    with urllib.request.urlopen(req, timeout=900) as r:
-        d = json.loads(r.read())
+    try:
+        with urllib.request.urlopen(req, timeout=900) as r:
+            d = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        sys.exit(f"HTTP {e.code} from {base}: {e.read().decode('utf8', 'replace')[:500]}")
     return d, time.time() - t
 
 
@@ -113,6 +147,13 @@ def selftest():
     good = "```python\ndef gcd(a,b):\n    while b: a,b=b,a%b\n    return a\n```"
     assert run_code(good, CODE[5][2]) and not run_code("```python\ndef gcd(a,b): return 1\n```", CODE[5][2])
     assert not run_code("no code here", CODE[0][2])
+    ref = {"rotate": "def rotate(m):\n    return [list(r) for r in zip(*m[::-1])]\n",
+           "lowerbound": "def lower_bound(a,x):\n    lo,hi=0,len(a)\n    while lo<hi:\n        m=(lo+hi)//2\n        if a[m]<x: lo=m+1\n        else: hi=m\n    return lo\n",
+           "brackets": "def is_balanced(s):\n    st=[]; p={')':'(',']':'[','}':'{'}\n    for c in s:\n        if c in '([{': st.append(c)\n        elif c in p:\n            if not st or st.pop()!=p[c]: return False\n    return not st\n"}
+    for n, _, a in CODE2:
+        assert not run_code("```python\ndef _x(): pass\n```", a), n
+        if n in ref:
+            assert run_code("```python\n" + ref[n] + "```", a), n
     print("selftest ok")
 
 
@@ -137,6 +178,22 @@ def main():
         d, dt = chat(base, model, [{"role": "user", "content": q}], max_tokens=500)
         m = d["choices"][0]["message"].get("content") or ""
         rec("code", name, run_code(m, asserts), dt, d, m)
+    for name, q, chk in REASON2:
+        d, dt = chat(base, model, [{"role": "user", "content": q}], max_tokens=200)
+        m = d["choices"][0]["message"].get("content") or ""
+        rec("reason2", name, bool(chk(m)), dt, d, m)
+    for name, q, asserts in CODE2:
+        d, dt = chat(base, model, [{"role": "user", "content": q}], max_tokens=700)
+        m = d["choices"][0]["message"].get("content") or ""
+        rec("code2", name, run_code(m, asserts), dt, d, m)
+    for name, q, chk in FORMAT:
+        d, dt = chat(base, model, [{"role": "user", "content": q}], max_tokens=120)
+        m = d["choices"][0]["message"].get("content") or ""
+        try:
+            ok = bool(chk(m))
+        except Exception:
+            ok = False
+        rec("format", name, ok, dt, d, m)
     for name, q, chk in TOOLQ:
         d, dt = chat(base, model, [{"role": "user", "content": q}], tools=TOOLS, max_tokens=200)
         msg = d["choices"][0]["message"]
@@ -149,7 +206,7 @@ def main():
         d, dt = chat(base, model, [{"role": "user", "content": q}], max_tokens=300)
         rec("info", name, None, dt, d, d["choices"][0]["message"].get("content") or "")
     summ = {}
-    for g in ("fact", "reason", "code", "tool"):
+    for g in ("fact", "reason", "code", "tool", "reason2", "code2", "format"):
         r = [x for x in rows if x["group"] == g]
         summ[g] = f"{sum(1 for x in r if x['pass'])}/{len(r)}"
     scored = [x for x in rows if x["pass"] is not None]
