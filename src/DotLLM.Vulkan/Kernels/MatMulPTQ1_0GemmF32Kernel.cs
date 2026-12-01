@@ -48,36 +48,41 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_PTQ1_TILED_MIN_N"), out int minN) && minN >= 1 ? minN : 9;
 
     private readonly VulkanDevice _device;
+    private readonly string _spvDir;
     private readonly VulkanModule _module;
     private readonly ComputePipeline _pipeline;
     private readonly nint _descriptorPool;
     private readonly DescriptorSetCache _descriptorCache;
-    private readonly VulkanModule? _tiledModule;
-    private readonly ComputePipeline? _tiledPipeline;
-    private readonly nint _tiledPool;
-    private readonly DescriptorSetCache? _tiledCache;
+    private VulkanModule? _tiledModule;
+    private ComputePipeline? _tiledPipeline;
+    private nint _tiledPool;
+    private DescriptorSetCache? _tiledCache;
+    private bool _tiledTried;
     private bool _disposed;
+    private static int s_tiledFallbackLogged;
 
-    /// <summary>True when the 128x128 cooperative-matrix pipeline was created (coopmat + native wave64 + SPIR-V present, not disabled).</summary>
-    public bool HasTiledPipeline => _tiledPipeline is not null;
+    /// <summary>
+    /// True when the 128x128 cooperative-matrix arm CAN run here: coopmat, native wave64, SPIR-V present, not disabled by
+    /// <c>DOTLLM_VK_PTQ1_GEMM_LEGACY=1</c>. The pipeline itself is created by <see cref="EnsureTiled"/> (at model load for a PTQ1_0
+    /// model, else on first use), so a model with no PTQ1_0 projection never pays for it.
+    /// </summary>
+    public bool HasTiledPipeline => _tiledSupported;
+
+    private readonly bool _tiledSupported;
 
     /// <summary>Test hook: true when the last <see cref="Record"/> dispatched the tiled kernel.</summary>
     internal bool LastRecordWasTiled { get; private set; }
 
     private MatMulPTQ1_0GemmF32Kernel(
-        VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool,
-        VulkanModule? tiledModule, ComputePipeline? tiledPipeline, nint tiledPool)
+        VulkanDevice device, string spvDir, VulkanModule module, ComputePipeline pipeline, nint pool, bool tiledSupported)
     {
         _device = device;
+        _spvDir = spvDir;
         _module = module;
         _pipeline = pipeline;
         _descriptorPool = pool;
         _descriptorCache = new DescriptorSetCache(device, pool, pipeline, buffersPerSet: 3);
-        _tiledModule = tiledModule;
-        _tiledPipeline = tiledPipeline;
-        _tiledPool = tiledPool;
-        if (tiledPipeline is not null)
-            _tiledCache = new DescriptorSetCache(device, tiledPool, tiledPipeline, buffersPerSet: 3);
+        _tiledSupported = tiledSupported;
     }
 
     /// <summary>Loads <c>matmul_ptq1_0_f32_gemm.spv</c> from the given directory and creates the pipeline.</summary>
@@ -112,43 +117,58 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
         // #2096: tiled 128x128 coopmat arm. Needs VK_KHR_cooperative_matrix and a native 64-wide subgroup (the shader indexes a 2x2
         // grid of NSG=4 wave64 subgroups by gl_SubgroupID; on a wave32 device the 256-thread group holds 8 subgroups and ids 4..7
         // would read/write out of bounds -- the same gate the PQ2_0 ladder variants carry). DOTLLM_VK_PTQ1_GEMM_LEGACY=1 disables it.
-        VulkanModule? tiledModule = null;
-        ComputePipeline? tiledPipeline = null;
-        nint tiledPool = 0;
-        string tiledPath = Path.Combine(spvDir, "matmul_ptq1_0_f32_gemm_coopmat128.spv");
-        if (Environment.GetEnvironmentVariable("DOTLLM_VK_PTQ1_GEMM_LEGACY") != "1"
-            && device.HasCooperativeMatrix && device.SubgroupSize == 64 && File.Exists(tiledPath))
-        {
-            tiledModule = VulkanModule.LoadFromFile(device, tiledPath);
-            try
-            {
-                Span<VkDescriptorBinding> tb = stackalloc VkDescriptorBinding[3];
-                tb[0] = new VkDescriptorBinding(0);
-                tb[1] = new VkDescriptorBinding(1);
-                tb[2] = new VkDescriptorBinding(2);
-                tiledPipeline = tiledModule.CreateComputePipeline(
-                    entryPoint: "main", bindings: tb, pushConstantBytes: TiledPushConstantBytes);
-                tiledPool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: 3);
-            }
-            catch
-            {
-                tiledPipeline?.Dispose();
-                tiledModule.Dispose();
-                tiledModule = null;
-                tiledPipeline = null;
-            }
-        }
+        bool tiledSupported = Environment.GetEnvironmentVariable("DOTLLM_VK_PTQ1_GEMM_LEGACY") != "1"
+            && device.HasCooperativeMatrix && device.SubgroupSize == 64
+            && File.Exists(Path.Combine(spvDir, "matmul_ptq1_0_f32_gemm_coopmat128.spv"));
 
-        var kernel = new MatMulPTQ1_0GemmF32Kernel(device, module, pipeline, pool, tiledModule, tiledPipeline, tiledPool);
-        kernel.PreWarm();
+        var kernel = new MatMulPTQ1_0GemmF32Kernel(device, spvDir, module, pipeline, pool, tiledSupported);
+        kernel.PreWarmUntiled();
         return kernel;
     }
 
     /// <summary>
-    /// #2096: runs each pipeline once on a one-tile problem at load, so any lazy driver-side pipeline compile happens here and not inside
-    /// the first prefill submission (a 2.1 s cold first submission preceded the iGPU device loss). Best effort: a failure is ignored.
+    /// Creates the tiled pipeline (once) and runs it on a one-tile problem, so any lazy driver-side compile happens here and not inside
+    /// the first prefill submission (a 2.1 s cold first submission preceded an iGPU device loss). A model with PTQ1_0 projections calls
+    /// this at load; any other caller gets it lazily from <see cref="Record"/>. A creation failure falls back to the untiled arm and is
+    /// logged once.
     /// </summary>
-    private void PreWarm()
+    /// <returns>True when the tiled pipeline exists.</returns>
+    public bool EnsureTiled()
+    {
+        if (!_tiledSupported) return false;
+        if (_tiledTried) return _tiledPipeline is not null;
+        _tiledTried = true;
+
+        VulkanModule? module = null;
+        try
+        {
+            module = VulkanModule.LoadFromFile(_device, Path.Combine(_spvDir, "matmul_ptq1_0_f32_gemm_coopmat128.spv"));
+            Span<VkDescriptorBinding> tb = stackalloc VkDescriptorBinding[3];
+            tb[0] = new VkDescriptorBinding(0);
+            tb[1] = new VkDescriptorBinding(1);
+            tb[2] = new VkDescriptorBinding(2);
+            var pipeline = module.CreateComputePipeline(entryPoint: "main", bindings: tb, pushConstantBytes: TiledPushConstantBytes);
+            nint pool = KernelSupport.CreateDescriptorPool(_device, buffersPerSet: 3);
+            _tiledModule = module;
+            _tiledPipeline = pipeline;
+            _tiledPool = pool;
+            _tiledCache = new DescriptorSetCache(_device, pool, pipeline, buffersPerSet: 3);
+        }
+        catch (Exception ex) when (ex is VulkanException or IOException or InvalidOperationException)
+        {
+            module?.Dispose();
+            if (Interlocked.Exchange(ref s_tiledFallbackLogged, 1) == 0)
+                Console.Error.WriteLine($"[ptq1] tiled PTQ1_0 GEMM pipeline creation failed ({ex.GetType().Name}: {ex.Message}); using the untiled kernel.");
+            return false;
+        }
+
+        PreWarm(tiled: true);
+        return true;
+    }
+
+    private void PreWarmUntiled() => PreWarm(tiled: false);
+
+    private void PreWarm(bool tiled)
     {
         try
         {
@@ -156,8 +176,7 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
             using var w = _device.Allocate((long)m * (k / PTQ1_0GroupSize) * PTQ1_0GroupBytes);
             using var b = _device.Allocate((long)n * k * sizeof(float));
             using var c = _device.Allocate((long)n * m * sizeof(float));
-            Launch(w, b, c, m, k, n, forceUntiled: true);
-            if (_tiledPipeline is not null) Launch(w, b, c, m, k, n);
+            Launch(w, b, c, m, k, n, forceUntiled: !tiled);
         }
         catch (VulkanException)
         {
@@ -208,7 +227,9 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
 
         Span<nint> buffers = stackalloc nint[3] { weightsPTQ1_0.Handle, inputB.Handle, outputC.Handle };
 
-        bool tiled = _tiledPipeline is not null && !forceUntiled && tokenCount >= TiledMinTokens;
+        // The arm is chosen from the WHOLE problem (n), never from this slice: a split LM head must run one arm for every slice
+        // (a short tail slice on the untiled F32 kernel would differ from the tiled F16 rows around it).
+        bool tiled = Ptq1PrefillPolicy.UseTiled(_tiledSupported, forceUntiled, n, TiledMinTokens) && EnsureTiled();
         LastRecordWasTiled = tiled;
         ComputePipeline pipe = tiled ? _tiledPipeline! : _pipeline;
         nint descriptorSet = (tiled ? _tiledCache! : _descriptorCache).GetOrCreate(buffers);

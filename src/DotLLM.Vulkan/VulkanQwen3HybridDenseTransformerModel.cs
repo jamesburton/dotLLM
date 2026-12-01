@@ -3034,8 +3034,8 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         LastHeadSubmissionsForTest = 1;
         int per = Ptq1HeadRowsPerSubmit;
         // #2096: untiled head slices cost ~6 ms per row (128 rows = 0.8 s); halve them unless the user chose a size.
-        if (per > 64 && !_kernels.MatMulPTQ1_0Gemm.HasTiledPipeline
-            && Environment.GetEnvironmentVariable("DOTLLM_VK_PTQ1_HEAD_ROWS") is null) per = 64;
+        per = Ptq1PrefillPolicy.HeadRows(per, _kernels.MatMulPTQ1_0Gemm.HasTiledPipeline,
+            Environment.GetEnvironmentVariable("DOTLLM_VK_PTQ1_HEAD_ROWS") is not null);
         if (_weights.OutputDeviceQuantType != QuantizationType.PTQ1_0 || per <= 0 || headRows <= per)
         {
             RecordMatmul(cmdBuf, _weights.OutputWeight, _weights.OutputDeviceQuantType, headIn, logitsBuf,
@@ -3298,7 +3298,11 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
                 if (seqLen == 1)
                     _kernels.MatMulPTQ1_0.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim);
                 else
+                {
+                    if (!_kernels.MatMulPTQ1_0Gemm.HasTiledPipeline && seqLen > 2 * Ptq1PrefillPolicy.UntiledChunkTokens)
+                        WarnUntiledLargeForward(seqLen);
                     _kernels.MatMulPTQ1_0Gemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
+                }
                 break;
             case QuantizationType.F16:
                 if (seqLen == 1)

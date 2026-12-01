@@ -89,6 +89,8 @@ void main() {
     uint aRow = tid & (BM - 1u);        // weight row this thread unpacks (0..127)
     uint aHalf = tid >> 7u;             // wave-uniform: threads 0..127 take slice positions 0..15, 128..255 take 16..31
 
+    // Host gates on native wave64; if a driver still launches a different subgroup count, write nothing rather than index out of bounds.
+    if (gl_NumSubgroups != NSG) return;
     uint warp_i = gl_SubgroupID;
     uint warp_r = warp_i % SG_ROWS;
     uint warp_c = warp_i / SG_ROWS;

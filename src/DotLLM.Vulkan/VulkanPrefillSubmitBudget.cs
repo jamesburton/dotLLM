@@ -94,6 +94,8 @@ internal sealed class VulkanPrefillSubmitBudget
 
     /// <summary>
     /// The budget from <c>DOTLLM_VK_SUBMIT_BUDGET_MS</c> when it parses to a positive number, else <see cref="DefaultBudgetSeconds"/>.
+    /// <c>DOTLLM_VK_SUBMIT_BUDGET_MS</c> is the target GPU time per Vulkan prefill submission in milliseconds (default 1000; 600 for a
+    /// PTQ1_0 model); lower it if a device loses the device on long prefills, raise it for fewer, longer submissions.
     /// </summary>
     /// <returns>A new budget.</returns>
     public static VulkanPrefillSubmitBudget FromEnvironment()

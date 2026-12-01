@@ -1,0 +1,100 @@
+using DotLLM.Vulkan;
+using Xunit;
+
+namespace DotLLM.Tests.Unit.Vulkan;
+
+/// <summary>
+/// CPU-only tests of the PTQ1_0 submission-size safety logic (#2096). These decisions are what keep a cold or untiled prefill
+/// submission under the iGPU device-loss threshold, so each one is pinned at both sides of its boundary.
+/// </summary>
+public class Ptq1PrefillPolicyTests
+{
+    [Theory]
+    [InlineData(true, false, false, 1024, 128)]   // untiled PTQ1_0: the default 1024 chunk drops to 128
+    [InlineData(true, false, false, 0, 128)]      // unchunked (0) is also capped
+    [InlineData(true, false, false, 128, 128)]    // at the cap: unchanged
+    [InlineData(true, false, false, 64, 64)]      // below the cap: unchanged, never raised
+    [InlineData(true, false, true, 1024, 1024)]   // explicit DOTLLM_VULKAN_PREFILL_CHUNK wins
+    [InlineData(true, true, false, 1024, 1024)]   // tiled arm: untouched
+    [InlineData(false, false, false, 1024, 1024)] // not a PTQ1_0 model: untouched
+    public void ChunkTokens_CapsOnlyTheUntiledPtq1Arm(bool hasPtq1, bool tiled, bool envSet, int chunk, int expected)
+        => Assert.Equal(expected, Ptq1PrefillPolicy.ChunkTokens(hasPtq1, tiled, envSet, chunk));
+
+    [Fact]
+    public void SubmitBudget_IsNullForNonPtq1Models()
+        => Assert.Null(Ptq1PrefillPolicy.SubmitBudget(false, true, null));
+
+    [Fact]
+    public void SubmitBudget_DefaultsAndPriorFollowTheArm()
+    {
+        var tiled = Ptq1PrefillPolicy.SubmitBudget(true, true, null)!.Value;
+        var untiled = Ptq1PrefillPolicy.SubmitBudget(true, false, null)!.Value;
+        Assert.Equal(0.6, tiled.BudgetSeconds);
+        Assert.Equal(0.6, untiled.BudgetSeconds);
+        Assert.Equal(5e-3, tiled.PriorSecondsPerGflop);
+        Assert.Equal(1e-2, untiled.PriorSecondsPerGflop);
+        Assert.True(untiled.PriorSecondsPerGflop > tiled.PriorSecondsPerGflop);
+    }
+
+    [Theory]
+    [InlineData("250", 0.25)]
+    [InlineData("1500", 1.5)]
+    [InlineData("0", 0.6)]       // non-positive: ignored
+    [InlineData("-5", 0.6)]
+    [InlineData("abc", 0.6)]
+    [InlineData(null, 0.6)]
+    public void SubmitBudget_EnvOverrideNeedsAPositiveNumber(string? env, double expectedSeconds)
+        => Assert.Equal(expectedSeconds, Ptq1PrefillPolicy.SubmitBudget(true, true, env)!.Value.BudgetSeconds, 9);
+
+    [Theory]
+    [InlineData(128, false, false, 64)]   // untiled: the 128 default halves
+    [InlineData(64, false, false, 64)]
+    [InlineData(32, false, false, 32)]    // never raised
+    [InlineData(128, false, true, 128)]   // user chose a size
+    [InlineData(128, true, false, 128)]   // tiled: untouched
+    [InlineData(0, false, false, 0)]      // 0 = never split stays 0
+    public void HeadRows_HalvesOnlyTheUntiledDefault(int rows, bool tiled, bool envSet, int expected)
+        => Assert.Equal(expected, Ptq1PrefillPolicy.HeadRows(rows, tiled, envSet));
+
+    [Theory]
+    [InlineData(32, true, true, true)]     // short prompt, tiled: fuse all layers
+    [InlineData(33, true, true, false)]    // past the fuse limit
+    [InlineData(32, true, false, false)]   // untiled PTQ1_0: 9-32 rows over 64 layers is 1.2-4 s, never one submission
+    [InlineData(9, true, false, false)]
+    [InlineData(32, false, false, true)]   // not a PTQ1_0 model: unchanged
+    public void FuseAllLayers_NeverOnTheUntiledPtq1Arm(int rows, bool hasPtq1, bool tiled, bool expected)
+        => Assert.Equal(expected, Ptq1PrefillPolicy.FuseAllLayers(rows, 32, hasPtq1, tiled));
+
+    [Theory]
+    [InlineData(true, false, 200, 9, true)]
+    [InlineData(true, false, 9, 9, true)]
+    [InlineData(true, false, 8, 9, false)]   // below the minimum
+    [InlineData(false, false, 200, 9, false)] // not available
+    [InlineData(true, true, 200, 9, false)]  // forced untiled
+    public void UseTiled_IsDecidedFromTheTotalRows(bool available, bool forceUntiled, int total, int min, bool expected)
+        => Assert.Equal(expected, Ptq1PrefillPolicy.UseTiled(available, forceUntiled, total, min));
+
+    /// <summary>The fitted dense rate can never fall below prior/64, whatever the observations say (an absurdly fast one must not zero it).</summary>
+    [Fact]
+    public void Budget_DenseRateFloorIsPriorOver64()
+    {
+        const double prior = 1e-2;
+        var budget = new VulkanPrefillSubmitBudget(0.6, prior);
+        for (int i = 0; i < 200; i++) budget.Observe(denseGflops: 500, attentionGflops: 0, seconds: 1e-9);
+        Assert.Equal(prior / 64, budget.DenseSecondsPerGflop, 12);
+    }
+
+    /// <summary>A budget built from a slow prior starts there, so the first LayersInSubmission is conservative.</summary>
+    [Fact]
+    public void Budget_StartsFromTheGivenPrior()
+    {
+        var slow = new VulkanPrefillSubmitBudget(0.6, 1e-2);
+        var generic = new VulkanPrefillSubmitBudget(0.6);
+        Assert.Equal(1e-2, slow.DenseSecondsPerGflop);
+        Assert.Equal(VulkanPrefillSubmitBudget.PriorDenseSecondsPerGflop, generic.DenseSecondsPerGflop);
+        // 100 GFLOP per layer: 1 s at the slow prior (>0.6 s budget -> 1 layer), 0.1 s at the generic one (-> several layers).
+        bool[] attn = new bool[64];
+        Assert.Equal(1, slow.LayersInSubmission(attn, 0, 100, 0));
+        Assert.True(generic.LayersInSubmission(attn, 0, 100, 0) > 1);
+    }
+}

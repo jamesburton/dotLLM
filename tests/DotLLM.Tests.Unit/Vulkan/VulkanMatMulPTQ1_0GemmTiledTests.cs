@@ -89,7 +89,7 @@ public class VulkanMatMulPTQ1_0GemmTiledTests
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var device = VulkanDevice.Create();
         using var kernel = MatMulPTQ1_0GemmF32Kernel.Create(device, spvDir);
-        Skip.IfNot(kernel.HasTiledPipeline, "tiled PTQ1_0 GEMM needs cooperative matrix + native wave64");
+        Skip.IfNot(kernel.EnsureTiled(), "tiled PTQ1_0 GEMM needs cooperative matrix + native wave64");
 
         var c = Build(m, k, n, 0x2096 ^ (m * 7 + k * 11 + n * 13));
         var (expected, absSum) = Reference(c, 0, n);
@@ -107,7 +107,7 @@ public class VulkanMatMulPTQ1_0GemmTiledTests
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var device = VulkanDevice.Create();
         using var kernel = MatMulPTQ1_0GemmF32Kernel.Create(device, spvDir);
-        Skip.IfNot(kernel.HasTiledPipeline, "tiled PTQ1_0 GEMM needs cooperative matrix + native wave64");
+        Skip.IfNot(kernel.EnsureTiled(), "tiled PTQ1_0 GEMM needs cooperative matrix + native wave64");
 
         const int m = 150, k = 256;
         var c = Build(m, k, n, 0x20961);
@@ -145,7 +145,7 @@ public class VulkanMatMulPTQ1_0GemmTiledTests
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var device = VulkanDevice.Create();
         using var kernel = MatMulPTQ1_0GemmF32Kernel.Create(device, spvDir);
-        Skip.IfNot(kernel.HasTiledPipeline, "tiled PTQ1_0 GEMM needs cooperative matrix + native wave64");
+        Skip.IfNot(kernel.EnsureTiled(), "tiled PTQ1_0 GEMM needs cooperative matrix + native wave64");
 
         var small = Build(40, 256, 3, 11);
         RunLaunch(device, kernel, small, forceUntiled: false);
@@ -159,6 +159,51 @@ public class VulkanMatMulPTQ1_0GemmTiledTests
         float[] tiled = RunLaunch(device, kernel, c, forceUntiled: false);
         Assert.True(kernel.LastRecordWasTiled);
         AssertClose(expected, absSum, tiled, 0, "tiled");
+    }
+
+    /// <summary>
+    /// A split LM head must be bit-identical to the unsplit one: the arm is chosen from the WHOLE problem (n = 200), so the 8-row tail slice
+    /// (below <see cref="MatMulPTQ1_0GemmF32Kernel.TiledMinTokens"/> on its own) still runs the tiled kernel like the rows around it.
+    /// </summary>
+    [SkippableFact]
+    public void SplitSlices_AreBitIdenticalToWholeProblem()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var device = VulkanDevice.Create();
+        using var kernel = MatMulPTQ1_0GemmF32Kernel.Create(device, spvDir);
+        Skip.IfNot(kernel.EnsureTiled(), "tiled PTQ1_0 GEMM needs cooperative matrix + native wave64");
+
+        const int m = 150, k = 256, n = 200;
+        var c = Build(m, k, n, 0x20962);
+        using var bufW = device.Allocate(((long)c.Weights.Length + 3) & ~3L);
+        using var bufB = device.Allocate((long)n * k * sizeof(float));
+        using var bufWhole = device.Allocate((long)n * m * sizeof(float));
+        using var bufSplit = device.Allocate((long)n * m * sizeof(float));
+        device.Upload(new ReadOnlySpan<byte>(c.Weights), bufW);
+        device.Upload(c.B, bufB);
+        device.Upload(new float[(long)n * m], bufSplit);   // zero: a slice that wrote the wrong rows cannot hide
+
+        kernel.Launch(bufW, bufB, bufWhole, m, k, n);
+        Assert.True(kernel.LastRecordWasTiled);
+
+        int[] slices = [64, 64, 64, 8];
+        int start = 0;
+        foreach (int len in slices)
+        {
+            using var ctx = device.CreateSubmitContext();
+            ctx.Begin();
+            kernel.Record(ctx.CommandBuffer, bufW, bufB, bufSplit, m, k, n, start, len);
+            ctx.SubmitAndWait();
+            Assert.True(kernel.LastRecordWasTiled, $"slice [{start}, {start + len}) must take the same arm as the whole problem");
+            start += len;
+        }
+
+        float[] whole = new float[(long)n * m], split = new float[(long)n * m];
+        device.Download(bufWhole, whole);
+        device.Download(bufSplit, split);
+        for (int i = 0; i < whole.Length; i++)
+            Assert.True(BitConverter.SingleToUInt32Bits(whole[i]) == BitConverter.SingleToUInt32Bits(split[i]),
+                $"index {i} (row {i / m}): whole {whole[i]:G9} vs split {split[i]:G9}");
     }
 
     private static float[] RunLaunch(VulkanDevice device, MatMulPTQ1_0GemmF32Kernel kernel, Case c, bool forceUntiled)
