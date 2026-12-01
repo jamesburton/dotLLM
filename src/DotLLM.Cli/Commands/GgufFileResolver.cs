@@ -19,8 +19,15 @@ internal static class GgufFileResolver
     /// <param name="fileArg">File path, repo ID (optionally with :tag or /filename), or local model name.</param>
     /// <param name="quant">Optional quantization filter (e.g., "Q8_0"); equivalent to a <c>:tag</c>.</param>
     /// <param name="allowPull">Download a missing Hub model instead of failing (ollama-style <c>run</c> behaviour).</param>
-    public static string? Resolve(string fileArg, string? quant = null, bool allowPull = false)
+    /// <param name="variant">
+    /// Variant tag from the model variants index (<c>--variant</c>, #2105). When set, <paramref name="fileArg"/> names the BASE model and the
+    /// pinned variant file is resolved instead (verified, downloaded when <paramref name="allowPull"/>); a missing variant is an error, never stock.
+    /// </param>
+    public static string? Resolve(string fileArg, string? quant = null, bool allowPull = false, string? variant = null)
     {
+        if (!string.IsNullOrWhiteSpace(variant))
+            return ResolveVariant(fileArg, quant, variant, allowPull);
+
         if (File.Exists(fileArg))
             return Path.GetFullPath(fileArg);
 
@@ -68,6 +75,51 @@ internal static class GgufFileResolver
             ? $"[grey]Download it with:[/] dotllm model pull {fileArg.EscapeMarkup()}"
             : "[grey]Pass a .gguf path, an 'owner/repo' or 'owner/repo:quant' Hugging Face reference, or the name of a model from 'dotllm model list'.[/]");
         return null;
+    }
+
+    /// <summary>
+    /// Resolves <paramref name="baseReference"/> + <paramref name="variant"/> through the variants index to the verified local file (downloading
+    /// and sha256-checking it when <paramref name="allowPull"/>). Prints the failure and returns null when the variant does not exist.
+    /// </summary>
+    internal static string? ResolveVariant(string baseReference, string? quant, string variant, bool allowPull)
+    {
+        try
+        {
+            var v = ModelVariantIndex.SelectFor(baseReference, quant, variant);
+            AnsiConsole.MarkupLine($"[grey]Variant[/] [bold]{v.Spec.EscapeMarkup()}[/] [grey]of {v.Base.EscapeMarkup()} ({v.Quant.EscapeMarkup()}): {v.Repo.EscapeMarkup()}/{v.File.EscapeMarkup()} @ {v.Revision[..8]}, {v.License.EscapeMarkup()}[/]");
+            foreach (string flag in v.Flags)
+                AnsiConsole.MarkupLine($"[yellow]Flag {flag.EscapeMarkup()}:[/] {(v.Notes ?? "see the variants index").EscapeMarkup()}");
+
+            if (ModelVariantStore.FindVerifiedLocal(v) is { } local) return local;
+            if (!allowPull)
+                throw new ModelVariantNotDownloadedException($"Variant '{v.Spec}' of '{v.Base}' is not downloaded. Download it with `dotllm model pull {v.Base}:{v.Quant} --variant {v.Spec}`.");
+
+            using var downloader = new HuggingFaceDownloader();
+            string? warning = null;
+            string path = AnsiConsole.Progress()
+                .AutoClear(false)
+                .Columns(new TaskDescriptionColumn(), new ProgressBarColumn(), new PercentageColumn(), new TransferSpeedColumn(), new RemainingTimeColumn())
+                .Start(ctx =>
+                {
+                    var task = ctx.AddTask("[green]downloading[/]", maxValue: 100);
+                    long? lastTotal = null;
+                    var progress = new Progress<(long bytesDownloaded, long? totalBytes)>(p =>
+                    {
+                        if (!p.totalBytes.HasValue) return;
+                        if (lastTotal != p.totalBytes.Value) { task.MaxValue = p.totalBytes.Value; lastTotal = p.totalBytes.Value; }
+                        task.Value = p.bytesDownloaded;
+                    });
+                    return ModelVariantStore.PullAsync(v, downloader, progress, CancellationToken.None, warn: w => warning = w).GetAwaiter().GetResult();
+                });
+            if (warning is not null) AnsiConsole.MarkupLine($"[bold yellow]WARNING:[/] {warning.EscapeMarkup()}");
+            AnsiConsole.MarkupLine($"[green]Verified sha256[/] [grey]{v.Sha256.EscapeMarkup()}[/]");
+            return path;
+        }
+        catch (Exception ex) when (ex is ModelVariantException or HttpRequestException or IOException or InsufficientDiskSpaceException)
+        {
+            AnsiConsole.MarkupLine($"[red]{ex.Message.EscapeMarkup()}[/]");
+            return null;
+        }
     }
 
     /// <summary>Prints an ambiguous-name error with one candidate id per line (#1021).</summary>

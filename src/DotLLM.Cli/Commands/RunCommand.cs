@@ -258,6 +258,10 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         [Description("Quantization filter when multiple GGUF files exist (e.g., Q4_K_M, Q8_0).")]
         public string? Quant { get; set; }
 
+        [CommandOption("--variant")]
+        [Description("Run a variant of the base model from the variants index (e.g. 'abliterated'; 'abliterated:kelsey' picks a producer) instead of stock. <model> is then the BASE repo, optionally 'owner/repo:quant'. The pinned file is downloaded if missing and its sha256 is verified. A variant the index lacks is an error, never a fallback to stock. See 'dotllm model variants'.")]
+        public string? Variant { get; set; }
+
         [CommandOption("--json")]
         [Description("Output result as a single JSON object (suppresses all formatted output).")]
         [DefaultValue(false)]
@@ -494,8 +498,8 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         string? resolvedPath = null;
         if (settings.Auto)
         {
-            hfDir = TryResolveHfDirectory(settings.Model);
-            resolvedPath = hfDir ?? GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true);
+            hfDir = string.IsNullOrWhiteSpace(settings.Variant) ? TryResolveHfDirectory(settings.Model) : null;
+            resolvedPath = hfDir ?? GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true, variant: settings.Variant);
             if (resolvedPath is null)
                 return 1;
             var applied = DotLLM.Cli.Helpers.AutoCli.Resolve(DotLLM.Server.Tuning.AutoCommand.Run, settings.Model, resolvedPath, settings.Device,
@@ -530,14 +534,14 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         // safetensors path instead of GGUF. The GGUF path is unchanged.
         if (resolvedPath is null)
         {
-            hfDir = TryResolveHfDirectory(settings.Model);
+            hfDir = string.IsNullOrWhiteSpace(settings.Variant) ? TryResolveHfDirectory(settings.Model) : null;
             if (hfDir is not null)
             {
                 resolvedPath = hfDir;
             }
             else
             {
-                var ggufPath = GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true);
+                var ggufPath = GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true, variant: settings.Variant);
                 if (ggufPath is null)
                     return 1;
                 resolvedPath = ggufPath;

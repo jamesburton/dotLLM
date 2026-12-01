@@ -16,7 +16,7 @@ internal sealed partial class ModelListCommand : Command<ModelListCommand.Settin
     public sealed class Settings : CommandSettings
     {
         [CommandOption("--json")]
-        [Description("Print one JSON object {\"version\": 1, \"models\": array, \"profiles\": array} instead of tables (model: repo, filename, quant, size_bytes, path, downloaded_at). Nothing else is written to stdout.")]
+        [Description("Print one JSON object {\"version\": 1, \"models\": array, \"profiles\": array} instead of tables (model: repo, filename, quant, size_bytes, path, downloaded_at, variant: the variants-index tag recorded at pull time, null for stock). Nothing else is written to stdout.")]
         [DefaultValue(false)]
         public bool Json { get; set; }
 
@@ -49,7 +49,7 @@ internal sealed partial class ModelListCommand : Command<ModelListCommand.Settin
                 Models = models.OrderByDescending(m => m.DownloadedAt).Select(m => new ModelListJsonModel
                 {
                     Repo = m.RepoId, Filename = m.Filename, Quant = InferQuant(m.Filename), SizeBytes = m.SizeBytes,
-                    Path = m.FullPath, DownloadedAt = m.DownloadedAt.ToString("O"),
+                    Path = m.FullPath, DownloadedAt = m.DownloadedAt.ToString("O"), Variant = ModelVariantStore.ReadRecord(m)?.Spec,
                 }).ToArray(),
                 Profiles = profiles.Select(p => new ModelListJsonProfile
                 {
@@ -73,6 +73,7 @@ internal sealed partial class ModelListCommand : Command<ModelListCommand.Settin
         table.AddColumn("Repository");
         table.AddColumn("Filename");
         table.AddColumn("Quant");
+        table.AddColumn("Variant");
         table.AddColumn(new TableColumn("Size").RightAligned());
         table.AddColumn("Downloaded");
         if (settings.Paths) table.AddColumn("Path");
@@ -84,6 +85,7 @@ internal sealed partial class ModelListCommand : Command<ModelListCommand.Settin
                 $"[bold]{model.RepoId.EscapeMarkup()}[/]",
                 model.Filename.EscapeMarkup(),
                 InferQuant(model.Filename).EscapeMarkup(),
+                (ModelVariantStore.ReadRecord(model)?.Spec ?? "-").EscapeMarkup(),
                 FormatHelpers.FormatSize(model.SizeBytes),
                 model.DownloadedAt.LocalDateTime.ToString("yyyy-MM-dd HH:mm"),
             };
@@ -100,6 +102,7 @@ internal sealed partial class ModelListCommand : Command<ModelListCommand.Settin
             foreach (var (name, p) in profiles)
             {
                 var bits = new List<string>();
+                if (p.Variant is not null) bits.Add("variant " + p.Variant);
                 if (p.System is not null) bits.Add("system");
                 if (p.Temperature is { } t) bits.Add($"temp {t}");
                 if (p.Device is not null) bits.Add(p.Device);
