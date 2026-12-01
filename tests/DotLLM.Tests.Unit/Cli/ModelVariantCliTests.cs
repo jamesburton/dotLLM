@@ -18,13 +18,19 @@ public sealed class ModelVariantCliTests : IDisposable
 
     public ModelVariantCliTests()
     {
-        foreach (string k in new[] { "DOTLLM_PROFILES_DIR", "DOTLLM_MODELS_DIR", "HF_HUB_CACHE", "DOTLLM_VARIANTS_FILE", "OLLAMA_MODELS" })
+        foreach (string k in new[] { "DOTLLM_PROFILES_DIR", "DOTLLM_MODELS_DIR", "HF_HUB_CACHE", "DOTLLM_VARIANTS_FILE", "OLLAMA_MODELS", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY" })
             _env[k] = Environment.GetEnvironmentVariable(k);
         Environment.SetEnvironmentVariable("DOTLLM_PROFILES_DIR", Path.Combine(_root, "profiles"));
         Environment.SetEnvironmentVariable("DOTLLM_MODELS_DIR", Path.Combine(_root, "models"));
         Environment.SetEnvironmentVariable("HF_HUB_CACHE", Path.Combine(_root, "hub"));
         Environment.SetEnvironmentVariable("OLLAMA_MODELS", Path.Combine(_root, "ollama"));
         Environment.SetEnvironmentVariable("DOTLLM_VARIANTS_FILE", Path.Combine(_root, "absent-variants.json"));   // the embedded index only
+        // Guard rail: these tests must fail before any network use. If a regression ever lets one reach the Hub, a dead proxy turns a
+        // multi-gigabyte download into an immediate connection error (found when a mutant of Select let a pull run for minutes).
+        Environment.SetEnvironmentVariable("HTTPS_PROXY", "http://127.0.0.1:9");
+        Environment.SetEnvironmentVariable("HTTP_PROXY", "http://127.0.0.1:9");
+        Environment.SetEnvironmentVariable("ALL_PROXY", "http://127.0.0.1:9");
+        Environment.SetEnvironmentVariable("NO_PROXY", null);
     }
 
     /// <summary>
