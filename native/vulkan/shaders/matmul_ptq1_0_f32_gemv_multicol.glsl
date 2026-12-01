@@ -56,7 +56,7 @@ void main() {
     uint rowByteBase = m * (pc.blocksPerRow * PTQ1_GROUP_BYTES);
     uint totalPayloadBytes = pc.blocksPerRow * PTQ1_PAYLOAD_BYTES;
 
-    float acc[NCOLS];
+    precise float acc[NCOLS];
     for (uint c = 0u; c < NCOLS; ++c) acc[c] = 0.0;
 
     for (uint pb = tid; pb < totalPayloadBytes; pb += threads) {
@@ -79,7 +79,7 @@ void main() {
         }
 
         uint xBase = g * PTQ1_GROUP_SIZE + eBase;
-        float part[NCOLS];
+        precise float part[NCOLS];
         for (uint c = 0u; c < NCOLS; ++c) part[c] = 0.0;
         for (uint n = 0u; n < tritCount; ++n) {
             float t = float(int((v * 3u) >> 8u) - 1);
