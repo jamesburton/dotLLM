@@ -15,7 +15,7 @@ namespace DotLLM.Vulkan;
 /// </summary>
 public sealed partial class VulkanQwen3HybridDenseTransformerModel
 {
-    private readonly VulkanLoraAdapter.FactorFormat _loraDefaultFormat = VulkanLoraAdapter.FormatFromEnvironment();   // 16-bit by default (precision rule 1)
+    private VulkanLoraAdapter.FactorFormat? _loraDefaultFormat;   // read from the environment on first adapter use (a bad value must not fail a model load without an adapter); 16-bit by default (precision rule 1)
     private VulkanLoraAdapterCache? _loraCache;
     private VulkanLoraAdapter? _currentLora;
     private readonly LoraDeltaGemvFusedF32Kernel?[] _loraKernels = new LoraDeltaGemvFusedF32Kernel?[3];   // by factor format: F32, F16, BF16
@@ -41,7 +41,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         ValidateLoraAdapter(adapter);
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
-        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? _loraDefaultFormat);
+        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()));
         LoraKernel(vk.Format);
         LastLoraDeviceBytes = vk.DeviceBytes;
         if (vk.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
@@ -113,6 +113,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         var kernel = LoraKernel(_currentLora.Format);
         int passes = LoraMut == LoraMutantVk.ApplyTwice ? 2 : 1;
         if (LoraMut == LoraMutantVk.SkipAll) return;
+        if (LoraMut == LoraMutantVk.SkipInputSide && proj is "q_proj" or "k_proj" or "v_proj" or "in_proj_qkv" or "in_proj_z" or "in_proj_a" or "in_proj_b" or "gate_proj" or "up_proj") return;
         for (int p = 0; p < passes; p++)
         {
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
@@ -122,7 +123,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     }
 
     /// <summary>Test seam (mutants): the deliberate defect to apply (default none). Image-row and text-row selectivity is covered on the CPU model.</summary>
-    internal enum LoraMutantVk { None, ApplyTwice, SkipAll }
+    internal enum LoraMutantVk { None, ApplyTwice, SkipAll, SkipInputSide }
 
     internal LoraMutantVk LoraMut { get; set; }
 

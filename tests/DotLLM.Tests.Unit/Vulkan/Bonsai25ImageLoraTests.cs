@@ -60,7 +60,7 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
         public int[] Prompt = [];
         public int[] Text = [];                    // the same prompt without the image rows
         public LoraAdapter? AdapterF32, AdapterBf16;   // measurement controls: the factors kept F32 / narrowed to BF16 (the shipping Adapter holds F16, precision rule 1)
-        public LoraAdapter? Synth;                      // synthetic all-12-site adapter (input-side sites included)
+        public LoraAdapter? Synth, SynthInput;          // synthetic adapters: all 12 site kinds, and the input-side sites only (q/k/v, in_proj_*, gate/up)
         public ModelConfig? Config;
         public IDictionary<string, (double Pre, double Post, long N)> Oracle { get; } = new Dictionary<string, (double Pre, double Post, long N)>();
         public int ImageStart;
@@ -102,7 +102,8 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
                 Adapter = GgufLoraAdapterLoader.Load("bonsai25-uncensored", AdapterPath!, config);
                 AdapterF32 = GgufLoraAdapterLoader.Load("bonsai25-uncensored-f32", AdapterPath!, config, narrowF32ToF16: false);
                 AdapterBf16 = Narrowed(AdapterF32, LoraWeightDType.BF16);
-                Synth = BuildSynthetic(config);
+                Synth = BuildSynthetic(config, inputOnly: false, aStd: 0.02);
+                SynthInput = BuildSynthetic(config, inputOnly: true, aStd: 0.1);
                 Config = config;
                 log.WriteLine($"prompt {Prompt.Length} tokens, image rows {ImageStart}..{ImageStart + GridW * GridH}; adapter rank {Adapter.Rank} alpha {Adapter.Alpha} sites {Adapter.EnumerateWeights()!.Count}");
 
@@ -137,6 +138,11 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
                     // Synthetic all-12-site adapter (q/k/v, in_proj_*, gate/up included) on CPU, image and text.
                     Cpu["synth_img"] = Drive(cpu, NewKv(cpu, config), spans, Synth, forced, cpu.ResetSequenceState);
                     Cpu["synth_text"] = DriveText(cpu, NewKv(cpu, config), Synth, tforced, cpu.ResetSequenceState);
+                    Cpu["sin_img"] = Drive(cpu, NewKv(cpu, config), spans, SynthInput, forced, cpu.ResetSequenceState);
+                    Cpu["sin_text"] = DriveText(cpu, NewKv(cpu, config), SynthInput, tforced, cpu.ResetSequenceState);
+                    // path=weight: a weighted view must equal the inner adapter at the same effective scale (and keep every site).
+                    Cpu["text_w2"] = DriveText(cpu, NewKv(cpu, config), new ScaledLoraAdapter(Adapter, 2f), tforced, cpu.ResetSequenceState);
+                    Cpu["text_a2"] = DriveText(cpu, NewKv(cpu, config), new ScaledAdapter(Adapter, Adapter.Alpha * 2f), tforced, cpu.ResetSequenceState);
                     Cpu["text_lora_bf16"] = DriveText(cpu, NewKv(cpu, config), AdapterBf16, tforced, cpu.ResetSequenceState);
                     Cpu["text_base"] = DriveText(cpu, NewKv(cpu, config), null, tforced, cpu.ResetSequenceState);
                     // Decode-vs-prefill consistency of the SAME model with and without the adapter (the LoRA delta must not depend on how the rows were batched).
@@ -187,13 +193,13 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
             finally { cpu.LoraSiteTap = null; }
         }
 
-        private static unsafe LoraAdapter BuildSynthetic(ModelConfig c)
+        private static unsafe LoraAdapter BuildSynthetic(ModelConfig c, bool inputOnly, double aStd)
         {
             var g = c.GdnConfig!.Value;
             var kinds = c.HybridLayout!.LayerKind;
             int H = c.HiddenSize, qOut = c.NumAttentionHeads * c.HeadDim, kvOut = c.NumKvHeads * c.HeadDim, inter = c.IntermediateSize, vDim = g.NVHead * g.DState;
             const int Rank = 2;
-            var syn = new LoraAdapter("synthetic-all-sites", Rank, Rank, ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj", "gate_proj", "up_proj", "down_proj"]);
+            var syn = new LoraAdapter(inputOnly ? "synthetic-input-sites" : "synthetic-all-sites", Rank, Rank, ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj", "gate_proj", "up_proj", "down_proj"]);
             var rng = new Random(2097);
             double Gauss() { double u1 = 1.0 - rng.NextDouble(), u2 = rng.NextDouble(); return Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2 * Math.PI * u2); }
             void Add(int layer, string proj, int inDim, int outDim)
@@ -201,7 +207,7 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
                 long bn = (long)Rank * inDim, an = (long)outDim * Rank;
                 nint b = LoraAdapter.AllocAligned(bn), a = LoraAdapter.AllocAligned(an);
                 for (long i = 0; i < bn; i++) ((float*)b)[i] = (float)(Gauss() / Math.Sqrt(inDim));   // x B ~ O(1) for a unit-scale activation
-                for (long i = 0; i < an; i++) ((float*)a)[i] = (float)(Gauss() * 0.02);
+                for (long i = 0; i < an; i++) ((float*)a)[i] = (float)(Gauss() * aStd);
                 syn.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inDim, outDim));
             }
             for (int l = 0; l < kinds.Length; l++)
@@ -212,18 +218,18 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
                     Add(l, "in_proj_z", H, vDim);
                     Add(l, "in_proj_a", H, g.NVHead);
                     Add(l, "in_proj_b", H, g.NVHead);
-                    Add(l, "out_proj", vDim, H);
+                    if (!inputOnly) Add(l, "out_proj", vDim, H);
                 }
                 else
                 {
                     Add(l, "q_proj", H, 2 * qOut);
                     Add(l, "k_proj", H, kvOut);
                     Add(l, "v_proj", H, kvOut);
-                    Add(l, "o_proj", qOut, H);
+                    if (!inputOnly) Add(l, "o_proj", qOut, H);
                 }
                 Add(l, "gate_proj", H, inter);
                 Add(l, "up_proj", H, inter);
-                Add(l, "down_proj", inter, H);
+                if (!inputOnly) Add(l, "down_proj", inter, H);
             }
             return syn;
         }
@@ -340,6 +346,7 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
             Adapter?.Dispose();
             AdapterF32?.Dispose();
             Synth?.Dispose();
+            SynthInput?.Dispose();
             AdapterBf16?.Dispose();
         }
     }
@@ -674,5 +681,54 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
             }
         }
         Assert.Empty(fails);
+    }
+
+    [SkippableFact]
+    public void InputSideSites_CarryTheDelta_OnVulkan_AndTheSkipInputSideMutantDies()
+    {
+        _fx.EnsureBuilt(_out, vulkan: true);
+        var vk = _fx.Vk!;
+        var spans = new[] { new ImageSpan(_fx.ImageStart, _fx.Image!) };
+        var forced = _fx.Cpu["base"].Greedy;
+        var tforced = _fx.Cpu["text_lora"].Greedy;
+        double effImg = MaxKl(_fx.Cpu["base"], _fx.Cpu["sin_img"]), effText = MaxKl(_fx.Cpu["text_base"], _fx.Cpu["sin_text"]);
+        _out.WriteLine($"input-sites-only adapter, CPU effect KL(off||on): image {effImg:E2}, text {effText:E2}");
+        Assert.True(effImg > 3e-2 && effText > 3e-2, "the input-sites-only adapter must act far above the 3e-3 parity bound for the mutant to be detectable");
+        Run goodI, goodT, badI, badT;
+        using (var k = vk.CreateKvCache(256)) goodI = _fx.Drive(vk, k, spans, _fx.SynthInput, forced, vk.ResetSequenceState);
+        using (var k = vk.CreateKvCache(256)) goodT = _fx.DriveText(vk, k, _fx.SynthInput, tforced, vk.ResetSequenceState);
+        vk.LoraMut = VulkanQwen3HybridDenseTransformerModel.LoraMutantVk.SkipInputSide;
+        try
+        {
+            using (var k = vk.CreateKvCache(256)) badI = _fx.Drive(vk, k, spans, _fx.SynthInput, forced, vk.ResetSequenceState);
+            using (var k = vk.CreateKvCache(256)) badT = _fx.DriveText(vk, k, _fx.SynthInput, tforced, vk.ResetSequenceState);
+        }
+        finally { vk.LoraMut = VulkanQwen3HybridDenseTransformerModel.LoraMutantVk.None; }
+        double gi = MaxKl(_fx.Cpu["sin_img"], goodI), gt = MaxKl(_fx.Cpu["sin_text"], goodT), mi = MaxKl(_fx.Cpu["sin_img"], badI), mt = MaxKl(_fx.Cpu["sin_text"], badT);
+        _out.WriteLine($"Vulkan vs CPU, input-sites-only: correct image {gi:E2} text {gt:E2}; SkipInputSide mutant image {mi:E2} text {mt:E2}");
+        Assert.True(gi < VisionKlLimit && gt < VisionKlLimit, "the correct input-side delta must match CPU within the bound");
+        Assert.True(mi > VisionKlLimit && mt > VisionKlLimit, "the SkipInputSide mutant must fall outside the parity bound (the test can fail)");
+    }
+
+    [SkippableFact]
+    public void WeightedScaledAdapter_EqualsTheInnerAdapterAtTheSameEffectiveScale_AndUploadsEverySite()
+    {
+        _fx.EnsureBuilt(_out, vulkan: true);
+        var c = _fx.Cpu;
+        Assert.True(BitIdentical(c["text_a2"], c["text_w2"]), "CPU: ScaledLoraAdapter(inner, 2) must equal the inner adapter with alpha x2");
+        Assert.False(BitIdentical(c["text_lora"], c["text_w2"]), "control: weight 2 differs from weight 1");
+        var vk = _fx.Vk!;
+        var tforced = _fx.Cpu["text_lora"].Greedy;
+        Run w2, a2;
+        using (var k = vk.CreateKvCache(256)) w2 = _fx.DriveText(vk, k, new ScaledLoraAdapter(_fx.Adapter!, 2f), tforced, vk.ResetSequenceState);
+        using (var k = vk.CreateKvCache(256)) a2 = _fx.DriveText(vk, k, new ScaledAdapter(_fx.Adapter!, _fx.Adapter!.Alpha * 2f), tforced, vk.ResetSequenceState);
+        Assert.True(BitIdentical(a2, w2), "Vulkan: the weighted view must equal the inner adapter at the same effective scale (every site uploaded)");
+        // The upload itself: same sites, same bytes as the inner adapter (the name scan used to drop out_proj / in_proj_*).
+        using var dev = VulkanDevice.Create();
+        using var upInner = VulkanLoraAdapter.UploadAs(dev, _fx.Adapter!, VulkanLoraAdapter.FactorFormat.F16);
+        using var upView = VulkanLoraAdapter.UploadAs(dev, new ScaledLoraAdapter(_fx.Adapter!, 1f), VulkanLoraAdapter.FactorFormat.F16);
+        Assert.Equal(upInner.Layers.Keys.OrderBy(k => k.Layer).ThenBy(k => k.Proj, StringComparer.Ordinal), upView.Layers.Keys.OrderBy(k => k.Layer).ThenBy(k => k.Proj, StringComparer.Ordinal));
+        Assert.Equal(upInner.DeviceBytes, upView.DeviceBytes);
+        Assert.Equal(128, upView.Layers.Count);
     }
 }

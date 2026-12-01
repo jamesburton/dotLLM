@@ -8,6 +8,9 @@ namespace DotLLM.Core.Lora;
 /// </summary>
 public sealed class ScaledLoraAdapter(ILoraAdapter inner, float weight) : ILoraAdapter
 {
+    /// <summary>The wrapped adapter (its caches, e.g. the stage-2 transposed-A, are shared).</summary>
+    public ILoraAdapter Inner => inner;
+
     /// <inheritdoc/>
     public string Name => inner.Name + "@" + weight.ToString(System.Globalization.CultureInfo.InvariantCulture);
     /// <inheritdoc/>

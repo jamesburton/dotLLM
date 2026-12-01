@@ -64,7 +64,8 @@ public static unsafe class GgufLoraAdapterLoader
         if (md.GetStringOrDefault("general.type", "") != "adapter" || md.GetStringOrDefault("adapter.type", "") != "lora")
             throw new NotSupportedException($"'{path}' is not a LoRA adapter GGUF (general.type = adapter, adapter.type = lora expected).");
         // llama.cpp writes and reads "adapter.lora.alpha" (gguf-py Keys.Adapter.LORA_ALPHA, llama-adapter.cpp); the underscore spelling is accepted as a fallback.
-        // Any present value is honoured as is (negative and zero included: scale = alpha / rank); only an absent key means scale 1.
+        // A present non-zero value is honoured as is (negative included: scale = alpha / rank). llama.cpp computes `alpha ? scale * alpha / rank : scale`, so an absent key or an alpha of 0 means scale 1.
+        // Deliberate difference: llama.cpp ignores the underscore key "adapter.lora_alpha"; we honour it, so a rank-r file that only has that key gets alpha/rank from us and 1 from llama.cpp.
         bool hasAlpha = md.TryGetValue("adapter.lora.alpha", out _) || md.TryGetValue("adapter.lora_alpha", out _);
         float alpha = md.TryGetValue("adapter.lora.alpha", out _) ? md.GetFloat32("adapter.lora.alpha") : md.GetFloat32OrDefault("adapter.lora_alpha", 0f);
 
@@ -115,7 +116,7 @@ public static unsafe class GgufLoraAdapterLoader
             if (rank == 0) rank = r;
             else if (rank != r) throw new NotSupportedException($"LoRA adapter '{path}' mixes ranks ({rank} and {r}); one rank per adapter is supported.");
         }
-        if (!hasAlpha) alpha = rank;   // no alpha key -> scale 1
+        if (!hasAlpha || alpha == 0f) alpha = rank;   // no alpha key, or alpha 0 -> scale 1 (as llama.cpp)
 
         var targets = pairs.Keys.Select(k => k.Proj).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
         var adapter = new LoraAdapter(name, rank, alpha, targets);

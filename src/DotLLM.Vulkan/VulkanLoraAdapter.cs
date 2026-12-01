@@ -140,17 +140,16 @@ internal sealed class VulkanLoraAdapter : IDisposable
             string[] canonicalNames = ["q_proj", "k_proj", "v_proj", "o_proj",
                                        "gate_proj", "up_proj", "down_proj"];
 
-            // If the adapter is the concrete LoraAdapter we can iterate the
-            // dictionary directly — exact, no scan cap.
-            if (adapter is LoraAdapter concrete)
+            // Any adapter that can list its sites (the concrete LoraAdapter, a ScaledLoraAdapter view, ...) is walked exactly, no scan cap, no name list: a name scan would silently
+            // drop every site it does not know (the Qwen3.5 GDN projections, MLA, per-expert) - #2097 review N1.
+            if (adapter.EnumerateWeights() is { } entries)
             {
-                foreach (var kvp in concrete.LayerWeights)
+                foreach (var (layer, proj, region, w) in entries)
                 {
-                    string proj = kvp.Key.Proj;
-                    if (!IsStandardTransformerProj(proj)) continue;
+                    if (region != LoraRegion.Any || !IsStandardTransformerProj(proj)) continue;
 
-                    var lb = UploadOne(device, kvp.Value, rank, scale, format);
-                    layers[kvp.Key] = lb;
+                    var lb = UploadOne(device, w, rank, scale, format);
+                    layers[(layer, proj)] = lb;
                     if (lb.OutputDim > maxOutputDim) maxOutputDim = lb.OutputDim;
                 }
             }

@@ -164,6 +164,13 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
         }
     }
 
+    /// <summary>The concrete <see cref="LoraAdapter"/> behind <paramref name="adapter"/> (looking through <see cref="ScaledLoraAdapter"/> views), or null.</summary>
+    public static LoraAdapter? AsConcrete(ILoraAdapter? adapter)
+    {
+        while (adapter is ScaledLoraAdapter scaled) adapter = scaled.Inner;
+        return adapter as LoraAdapter;
+    }
+
     /// <inheritdoc/>
     public bool IsCompatible(ModelConfig baseConfig)
     {

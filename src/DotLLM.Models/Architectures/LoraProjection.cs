@@ -77,7 +77,7 @@ public static unsafe class LoraProjection
         // slower per-token GEMV stage 2 instead — a documented perf-only gap, not a
         // correctness one.
         nint aTransposedHandle = region == LoraRegion.Any
-            ? LoraStage2.EnsureATransposedF32(adapter as LoraAdapter, layer, projName, in w, adapter.Rank)
+            ? LoraStage2.EnsureATransposedF32(LoraAdapter.AsConcrete(adapter), layer, projName, in w, adapter.Rank)
             : 0;
 
         // Phase 4d.5 / Gap 2 — fast-path plumbing: when both base and adapter

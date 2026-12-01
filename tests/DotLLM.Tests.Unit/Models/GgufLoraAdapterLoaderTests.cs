@@ -78,12 +78,38 @@ public sealed class GgufLoraAdapterLoaderTests : IDisposable
     [InlineData("adapter.lora.alpha", 8f, 8f)]     // llama.cpp's key
     [InlineData("adapter.lora_alpha", 8f, 8f)]     // the underscore spelling still reads
     [InlineData("adapter.lora.alpha", -4f, -4f)]   // negative honoured, as llama.cpp does
-    [InlineData("adapter.lora.alpha", 0f, 0f)]     // zero honoured: scale 0
+    [InlineData("adapter.lora.alpha", 0f, 2f)]     // zero means scale 1 (llama.cpp: `alpha ? scale * alpha / rank : scale`); the file has rank 2, so alpha = rank
     public void Load_ReadsTheLlamaCppAlphaKey_AndHonoursAnyPresentValue(string key, float alpha, float expected)
     {
         string path = Write(w => Site(w, "blk.0.attn_output.weight", 4, 2, 3, 1f), alpha: alpha, alphaKey: key);
         using var a = GgufLoraAdapterLoader.Load("t", path);
         Assert.Equal(expected, a.Alpha);
+    }
+
+    [Fact]
+    public void Compose_StacksF16NarrowedGgufAdapters_IntoTheF32Composite()
+    {
+        // Two GGUF adapters are narrowed to F16 at load; the stacker widens them while concatenating (#2097 review N3).
+        string pa = Write(w => Site(w, "blk.0.attn_output.weight", inDim: 4, rank: 2, outDim: 3, seed: 1f), alpha: 4f);    // scale 2
+        string pb = Write(w => Site(w, "blk.0.attn_output.weight", inDim: 4, rank: 1, outDim: 3, seed: 10f), alpha: 3f);   // scale 3
+        using var a = GgufLoraAdapterLoader.Load("a", pa);
+        using var b = GgufLoraAdapterLoader.Load("b", pb);
+        Assert.Equal(LoraWeightDType.F16, a.GetLayerWeights(0, "o_proj")!.Value.WeightDType);
+        var cfg = new DotLLM.Core.Models.ModelConfig
+        {
+            Architecture = DotLLM.Core.Configuration.Architecture.Llama, VocabSize = 2, HiddenSize = 3, IntermediateSize = 4, NumLayers = 1, NumAttentionHeads = 1, NumKvHeads = 1, HeadDim = 3, MaxSequenceLength = 8,
+        };
+        using var c = LoraComposer.Compose([(a, 1f), (b, 0.5f)], cfg);
+        var w = c.GetLayerWeights(0, "o_proj")!.Value;
+        Assert.Equal(LoraWeightDType.F32, w.WeightDType);
+        Assert.Equal((4, 3), (w.InputDim, w.OutputDim));
+        unsafe
+        {
+            // B: a's [2, 4] rows (1..8) then b's [1, 4] row (10..13).
+            Assert.Equal(new float[] { 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13 }, new ReadOnlySpan<float>((void*)w.BHandle, 12).ToArray());
+            // A: [3, 3]; row o = a.A[o, 0..1] * (1 * 4/2) then b.A[o, 0] * (0.5 * 3/1); a.A = -(1..6) as [3,2], b.A = -(10..12) as [3,1].
+            Assert.Equal(new float[] { -2, -4, -15, -6, -8, -16.5f, -10, -12, -18 }, new ReadOnlySpan<float>((void*)w.AHandle, 9).ToArray());
+        }
     }
 
     [Fact]
