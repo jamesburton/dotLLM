@@ -1,3 +1,4 @@
+using DotLLM.HuggingFace;
 using DotLLM.Server.Models;
 
 namespace DotLLM.Server.Endpoints;
@@ -38,6 +39,7 @@ public static class ModelEndpoint
         var data = state.ListResidentModels().Select(m => new ModelInfoDto
         {
             Id = m.Key,
+            Variant = ModelVariantStore.VariantOfModelId(m.Key),
             Created = now.ToUnixTimeSeconds(),
             IsActive = m.IsActive,
             IdleSeconds = Math.Max(0, (now - m.LastUsedUtc).TotalSeconds),

@@ -274,14 +274,29 @@ public sealed record ModelPullRequest
     [JsonPropertyName("repo_id")]
     public required string RepoId { get; init; }
 
-    /// <summary>File within the repo, e.g. <c>Qwen2.5-3B-Instruct-Q4_K_M.gguf</c>.</summary>
+    /// <summary>File within the repo, e.g. <c>Qwen2.5-3B-Instruct-Q4_K_M.gguf</c>. Required unless <see cref="Variant"/> is set (a variant pins its file).</summary>
     [JsonPropertyName("filename")]
-    public required string Filename { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Filename { get; init; }
 
-    /// <summary>Git revision. Defaults to <c>main</c>.</summary>
+    /// <summary>Git revision. Defaults to <c>main</c>. Not allowed together with <see cref="Variant"/> (a variant pins its revision).</summary>
     [JsonPropertyName("revision")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Revision { get; init; }
+
+    /// <summary>
+    /// Variant tag from the model variants index (#2105), e.g. <c>abliterated</c> or <c>abliterated:kelsey</c>. <see cref="RepoId"/> is then the
+    /// BASE model repo (optionally narrowed by <see cref="Quant"/>), <see cref="Filename"/> must be omitted, and the pinned file is downloaded
+    /// at its pinned revision and sha256-verified. Unknown variant: 400 <c>variant_not_found</c> listing the available ones; never stock.
+    /// </summary>
+    [JsonPropertyName("variant")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Variant { get; init; }
+
+    /// <summary>Quant / file family of the base to take the variant for (e.g. <c>PQ2_0-mtp</c>); only with <see cref="Variant"/>.</summary>
+    [JsonPropertyName("quant")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Quant { get; init; }
 
     /// <summary>
     /// When true or omitted, the response is an SSE progress stream. When false the call returns
@@ -355,12 +370,58 @@ public sealed record ModelPullJobDto
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ModelPath { get; init; }
 
+    /// <summary>The variant tag (<c>abliterated</c>, <c>abliterated:kelsey</c>) when this job pulls a variant (#2105); omitted for a stock pull.</summary>
+    [JsonPropertyName("variant")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Variant { get; init; }
+
+    /// <summary>The sha256 the downloaded file was verified against (variant pulls only); set when the job completed, i.e. the check passed.</summary>
+    [JsonPropertyName("verified_sha256")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? VerifiedSha256 { get; init; }
+
     [JsonPropertyName("started_at")]
     public long StartedAt { get; init; }
 
     [JsonPropertyName("completed_at")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? CompletedAt { get; init; }
+}
+
+/// <summary>One entry of the model variants index, as <c>GET /v1/models/variants</c> reports it (#2105).</summary>
+public sealed record ModelVariantInfoDto
+{
+    /// <summary>Base model repo.</summary>
+    [JsonPropertyName("base")] public string? Base { get; init; }
+    /// <summary>Quant / file family of the base.</summary>
+    [JsonPropertyName("quant")] public string? Quant { get; init; }
+    /// <summary>Variant tag, as passed to <c>--variant</c> / the pull request's <c>variant</c>: <c>tag</c> or <c>tag:source</c>.</summary>
+    [JsonPropertyName("variant")] public string? Variant { get; init; }
+    /// <summary>Repo the file comes from.</summary>
+    [JsonPropertyName("repo")] public string? Repo { get; init; }
+    /// <summary>Pinned file name.</summary>
+    [JsonPropertyName("file")] public string? File { get; init; }
+    /// <summary>Pinned revision.</summary>
+    [JsonPropertyName("revision")] public string? Revision { get; init; }
+    /// <summary>Pinned sha256.</summary>
+    [JsonPropertyName("sha256")] public string? Sha256 { get; init; }
+    /// <summary>Size in bytes when known.</summary>
+    [JsonPropertyName("size_bytes")] [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? SizeBytes { get; init; }
+    /// <summary>Licence.</summary>
+    [JsonPropertyName("license")] public string? License { get; init; }
+    /// <summary>Notes.</summary>
+    [JsonPropertyName("notes")] [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Notes { get; init; }
+    /// <summary>Warning flags (e.g. <c>empty-greedy-replies</c>).</summary>
+    [JsonPropertyName("flags")] public string[]? Flags { get; init; }
+    /// <summary>True when a sha256-verified copy is already on disk.</summary>
+    [JsonPropertyName("downloaded")] public bool? Downloaded { get; init; }
+}
+
+/// <summary>Response for <c>GET /v1/models/variants</c>.</summary>
+public sealed record ModelVariantListResponse
+{
+    /// <summary>The index entries (for <c>?base=</c> only that base), preferred first.</summary>
+    [JsonPropertyName("variants")] public ModelVariantInfoDto[]? Variants { get; init; }
 }
 
 /// <summary>Response for <c>GET /v1/models/pull</c>.</summary>

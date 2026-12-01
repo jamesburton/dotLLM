@@ -53,7 +53,15 @@ public sealed class ModelPullManager : IDisposable
     /// The returned job is running in the background; await <see cref="PullJob.WaitAsync"/> or
     /// subscribe via <see cref="PullJob.Progress"/> to follow it.
     /// </summary>
-    public PullJob Start(string repoId, string filename, string? revision)
+    public PullJob Start(string repoId, string filename, string? revision) => Start(repoId, filename, revision, variant: null);
+
+    /// <summary>
+    /// Starts the download of an indexed variant (#2105): its pinned repo, file and revision, then a sha256 check against the index entry
+    /// (a mismatch fails the job and records nothing). Deduplicated like <see cref="Start(string, string, string?)"/>.
+    /// </summary>
+    public PullJob StartVariant(ModelVariant variant) => Start(variant.Repo, variant.File, variant.Revision, variant);
+
+    private PullJob Start(string repoId, string filename, string? revision, ModelVariant? variant)
     {
         revision ??= "main";
         string target = $"{repoId}@{revision}/{filename}";
@@ -63,7 +71,7 @@ public sealed class ModelPullManager : IDisposable
             if (_byTarget.TryGetValue(target, out var existing) && existing.Status == "running")
                 return existing;
 
-            var job = new PullJob(Guid.NewGuid().ToString("N"), repoId, filename, revision);
+            var job = new PullJob(Guid.NewGuid().ToString("N"), repoId, filename, revision, variant);
             _byId[job.Id] = job;
             _byTarget[target] = job;
             job.Run(_downloaderFactory(), _cacheRoot, _modelsDir);
@@ -111,8 +119,12 @@ public sealed class PullJob
     private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object _stateLock = new();
 
-    internal PullJob(string id, string repoId, string filename, string revision)
+    private readonly ModelVariant? _variant;
+    private string? _verifiedSha256;
+
+    internal PullJob(string id, string repoId, string filename, string revision, ModelVariant? variant = null)
     {
+        _variant = variant;
         Id = id;
         RepoId = repoId;
         Filename = filename;
@@ -206,6 +218,13 @@ public sealed class PullJob
                     RepoId, Filename, Revision, cacheRoot, modelsDir, progress, _cts.Token)
                     .ConfigureAwait(false);
 
+                // A variant is only "completed" once its bytes match the pinned sha256 (#2105): hashing happens before the state flips.
+                if (_variant is not null)
+                {
+                    ModelVariantStore.VerifyDownloaded(_variant, result, modelsDir, _cts.Token);
+                    _verifiedSha256 = _variant.Sha256;
+                }
+
                 lock (_stateLock)
                 {
                     _blobPath = result.BlobPath;
@@ -248,6 +267,8 @@ public sealed class PullJob
                 Status = Status,
                 BytesDownloaded = BytesDownloaded,
                 TotalBytes = TotalBytes,
+                Variant = _variant?.Spec,
+                VerifiedSha256 = Status == "completed" ? _verifiedSha256 : null,
                 Percent = TotalBytes is > 0 ? Math.Round(100.0 * BytesDownloaded / TotalBytes.Value, 2) : null,
                 Error = _error,
                 BlobPath = _blobPath,

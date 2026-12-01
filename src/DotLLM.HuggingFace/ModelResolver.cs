@@ -426,6 +426,7 @@ public static class ModelResolver
         }
 
         Remove(HubCache.MirrorPath(model.RepoId, model.Filename, modelsDir));
+        ModelVariantStore.DeleteRecord(model.RepoId, model.Filename, modelsDir);   // a variant sidecar goes with its file (#2105)
         Remove(model.FullPath);
         string snaps = Path.Combine(repoDir, "snapshots");
         if (Directory.Exists(snaps))

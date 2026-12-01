@@ -62,6 +62,8 @@ namespace DotLLM.Server;
 [JsonSerializable(typeof(DeviceInfoDto))]
 [JsonSerializable(typeof(ModelPullRequest))]
 [JsonSerializable(typeof(ModelPullJobDto))]
+[JsonSerializable(typeof(ModelVariantInfoDto))]
+[JsonSerializable(typeof(ModelVariantListResponse))]
 [JsonSerializable(typeof(ModelPullJobListResponse))]
 // Anthropic Messages API (#448) — fork-only surface. The request type is listed so
 // minimal-API body binding resolves it through the source-gen context (AOT-clean),

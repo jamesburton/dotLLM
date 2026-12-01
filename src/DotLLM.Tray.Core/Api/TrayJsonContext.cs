@@ -33,6 +33,8 @@ namespace DotLLM.Tray.Api;
 [JsonSerializable(typeof(TrayPullRequest))]
 [JsonSerializable(typeof(TrayPullJob))]
 [JsonSerializable(typeof(TrayPullJobList))]
+[JsonSerializable(typeof(TrayVariantList))]
+[JsonSerializable(typeof(TrayVariantInfo))]
 [JsonSerializable(typeof(TrayStatusResponse))]
 [JsonSerializable(typeof(TrayErrorResponse))]
 [JsonSerializable(typeof(TrayErrorDetail))]

@@ -176,16 +176,24 @@ public static class OllamaApiEndpoint
     // ───────────────────────────────────── tags / ps / show ─────────────────────────────────────
 
     /// <summary>The names a client can use: profiles first, then every local model (ollama-store ones as name:tag).</summary>
-    private static List<(string Name, string Path, long Size, DateTimeOffset Modified, string? Quant)> ListNames()
+    private static List<(string Name, string Path, long Size, DateTimeOffset Modified, string? Quant, string? Variant)> ListNames()
     {
-        var result = new List<(string, string, long, DateTimeOffset, string?)>();
+        var result = new List<(string, string, long, DateTimeOffset, string?, string?)>();
         foreach (var (name, profile) in ModelProfileStore.List())
         {
             string? path;
-            try { path = ModelResolver.ResolveLocal(profile.From ?? "", null, includeOllama: true); }
+            string? profileVariant = ModelProfileStore.Resolve(name) is { } pr ? ModelProfileStore.Merge(pr.Chain).Variant : profile.Variant;
+            try
+            {
+                // A variant profile lists its pinned variant file (sidecar-verified, never hashed here), not the stock one (#2105).
+                path = profileVariant is not null
+                    ? ModelVariantStore.TryFindRecorded(ModelVariantIndex.SelectFor(ModelProfileStore.Resolve(name)?.BaseReference ?? profile.From ?? "", null, profileVariant))
+                    : ModelResolver.ResolveLocal(profile.From ?? "", null, includeOllama: true);
+            }
             catch (AmbiguousModelReferenceException) { path = null; }   // listed unresolved; a request naming it gets the candidate list (#1021)
+            catch (ModelVariantException) { path = null; }              // listed unresolved; a request naming it gets the variant error
             long size = path is null ? 0 : ModelResolver.FileLength(path);
-            result.Add((name, path ?? profile.From ?? "", size, path is null ? DateTimeOffset.UtcNow : File.GetLastWriteTimeUtc(path), QuantOf(path ?? profile.From)));
+            result.Add((name, path ?? profile.From ?? "", size, path is null ? DateTimeOffset.UtcNow : File.GetLastWriteTimeUtc(path), QuantOf(path ?? profile.From), profileVariant));
         }
         foreach (var m in ModelResolver.EnumerateLocal(includeOllama: true))
         {
@@ -197,7 +205,7 @@ public static class OllamaApiEndpoint
                 if (stem.StartsWith(safe + "-", StringComparison.Ordinal)) name = safe.Replace('_', '/') + ":" + stem[(safe.Length + 1)..];
             }
             if (result.Any(r => r.Item1.Equals(name, StringComparison.OrdinalIgnoreCase))) continue;   // a profile of that name shadows it
-            result.Add((name, m.FullPath, m.SizeBytes, m.DownloadedAt, QuantOf(m.Filename)));
+            result.Add((name, m.FullPath, m.SizeBytes, m.DownloadedAt, QuantOf(m.Filename), ModelVariantStore.ReadRecord(m)?.Spec));
         }
         return result;
     }
@@ -243,7 +251,7 @@ public static class OllamaApiEndpoint
     private static void Tags(Utf8JsonWriter w, ServerState state)
     {
         w.WriteStartArray("models");
-        foreach (var (name, path, size, modified, quant) in ListNames())
+        foreach (var (name, path, size, modified, quant, variant) in ListNames())
         {
             w.WriteStartObject();
             w.WriteString("name", name); w.WriteString("model", name);
@@ -251,6 +259,7 @@ public static class OllamaApiEndpoint
             w.WriteNumber("size", size);
             w.WriteString("digest", Digest(path, size));
             Details(w, quant);
+            if (variant is not null) w.WriteString("variant", variant);   // dotLLM extension (#2105): absent for a stock model
             w.WriteEndObject();
         }
         w.WriteEndArray();
