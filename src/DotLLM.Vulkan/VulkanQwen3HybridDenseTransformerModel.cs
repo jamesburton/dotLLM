@@ -511,6 +511,14 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
 
     /// <inheritdoc/>
     /// <remarks>
+    /// The plain adapter overload (#2097). Without this override the <see cref="IModel"/> default drops the adapter silently, which is exactly what the engine's
+    /// decode steps call (<c>Forward(ids, pos, dev, kv, adapter)</c>).
+    /// </remarks>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
+        => ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, mtpState: null);
+
+    /// <inheritdoc/>
+    /// <remarks>
     /// MTP (issues #253 / #435): when <paramref name="mtpState"/> is a <see cref="VulkanMtpState"/>
     /// on a model with <see cref="SupportsMtp"/> true, this call additionally downloads the trunk's
     /// pre-final-norm hidden state — one row per input position — into that state, so a subsequent

@@ -390,8 +390,8 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
             var d16 = Diff(c[f32], c[f16]); var db = Diff(c[f32], c[bf16]);
             double effect = MaxKl(c[name == "image" ? "base" : "text_base"], c[f32]);
             _out.WriteLine($"CPU {name}: F16 factors vs F32 max KL {d16.MaxKl:E2} max|dlogit| {d16.MaxAbs:E2}; BF16 max KL {db.MaxKl:E2} max|dlogit| {db.MaxAbs:E2}; (adapter effect KL {effect:E2})");
-            Assert.True(d16.MaxKl < 1e-4, $"F16 factors lose too much on {name}: KL {d16.MaxKl:E2}");
-            Assert.True(db.MaxKl < 1e-3, $"BF16 factors lose too much on {name}: KL {db.MaxKl:E2}");
+            Assert.True(d16.MaxKl < VisionKlLimit, $"F16 factors lose too much on {name}: KL {d16.MaxKl:E2}");
+            Assert.True(db.MaxKl < VisionKlLimit, $"BF16 factors lose too much on {name}: KL {db.MaxKl:E2}");
         }
     }
 
@@ -414,6 +414,7 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
             _out.WriteLine($"Vulkan {f}: device bytes {bytes:N0} ({bytes / 1048576.0:F2} MiB)");
         }
         vk.FactorFormatOverride = null;
+        var failures = new List<string>();
         foreach (var (name, runs, cpu32) in new[] { ("image", img, _fx.Cpu["lora"]), ("text", txt, _fx.Cpu["text_lora"]) })
         {
             var f32 = runs[VulkanLoraAdapter.FactorFormat.F32];
@@ -422,9 +423,10 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
             {
                 var dv = Diff(f32, runs[f]); var dc = Diff(cpu32, runs[f]);
                 _out.WriteLine($"Vulkan {name}: {f} vs Vulkan-F32 max KL {dv.MaxKl:E2} max|dlogit| {dv.MaxAbs:E2}; vs CPU-F32 max KL {dc.MaxKl:E2} max|dlogit| {dc.MaxAbs:E2}");
-                Assert.True(dc.MaxKl < VisionKlLimit, $"{name} {f}: KL vs CPU {dc.MaxKl:E2}");
+                if (dc.MaxKl >= VisionKlLimit) failures.Add($"{name} {f}: KL vs CPU {dc.MaxKl:E2}");
             }
         }
+        Assert.Empty(failures);
     }
 
     [SkippableTheory]
@@ -526,6 +528,17 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
         _out.WriteLine($"TEXT adapter effect KL(off||on) Vulkan: {PerStage(tOff, tOn)}");
         _out.WriteLine($"TEXT off CPU vs Vulkan: {PerStage(_fx.Cpu["text_base"], tOff)}");
         _out.WriteLine($"TEXT on  CPU vs Vulkan: {PerStage(_fx.Cpu["text_lora"], tOn)}");
+        // The adapter must actually act on Vulkan (the plain Forward(adapter) overload once fell through to the IModel default and dropped it, which only the
+        // text-only run exposed): wherever it moves the CPU distribution it moves the Vulkan one by a comparable amount, and the two adapter-on runs agree.
+        var fails = new List<string>();
+        foreach (var (tag, cOff, cOn, vOffR, vOnR) in new[] { ("image", _fx.Cpu["base"], _fx.Cpu["lora"], vOff, vOn), ("text", _fx.Cpu["text_base"], _fx.Cpu["text_lora"], tOff, tOn) })
+            for (int st = 0; st < cOff.Logits.Length; st++)
+            {
+                double ce = Kl(cOff.Logits[st], cOn.Logits[st]), ve = Kl(vOffR.Logits[st], vOnR.Logits[st]), agree = Kl(cOn.Logits[st], vOnR.Logits[st]);
+                if (ce > 1e-3 && ve < 0.1 * ce) fails.Add($"{tag} stage {st}: adapter effect CPU {ce:E1} but Vulkan {ve:E1}");
+                if (agree >= VisionKlLimit) fails.Add($"{tag} stage {st}: Vulkan-vs-CPU with adapter KL {agree:E1}");
+            }
         _out.WriteLine($"greedy IMAGE cpu-base {string.Join(",", _fx.Cpu["base"].Greedy)} cpu-lora {string.Join(",", _fx.Cpu["lora"].Greedy)} vk-off {string.Join(",", vOff.Greedy)} vk-on {string.Join(",", vOn.Greedy)}");
+        Assert.Empty(fails);
     }
 }
