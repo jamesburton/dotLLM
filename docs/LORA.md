@@ -122,7 +122,7 @@ accepted an adapter and silently ignored it and Vulkan refused it, so image requ
 missing text path, not an image-only omission).
 
 **Format.** `GgufLoraAdapterLoader` (`--lora <file.gguf>`, `POST /v1/lora/load`) reads a llama.cpp adapter GGUF (`general.type = adapter`, `adapter.type = lora`,
-`adapter.lora.alpha` (llama.cpp's key; the underscore spelling is a fallback, any present value is honoured as is, absent = scale 1), tensors `blk.N.<site>.weight.lora_a [in, rank]` / `.lora_b [rank, out]`, scale `alpha / rank`) verbatim as F32/F16/BF16. Site names map `attn_q/k/v/output`,
+`adapter.lora.alpha` (llama.cpp's key; the underscore spelling is a fallback, any present value is honoured as is, absent = scale 1), tensors `blk.N.<site>.weight.lora_a [in, rank]` / `.lora_b [rank, out]`, scale `alpha / rank`) verbatim as F16/BF16, and F32 factors are narrowed to F16 at load (precision rule 1; an out-of-range value is refused; `narrowF32ToF16: false` is a measurement control). Site names map `attn_q/k/v/output`,
 `attn_qkv`, `attn_gate` (z), `ssm_alpha/beta`, `ssm_out`, `ffn_gate/up/down`. A PEFT directory still loads through `PeftAdapterLoader`; `--lora` takes either. Every site and
 shape is validated before any compute. An adapter with `v.*` / `mm.*` (vision tower / projector) tensors, or any tensor that is not an adaptable text projection, is refused with a
 message naming it: the image encoder never carries an adapter.
@@ -130,7 +130,7 @@ message naming it: the image encoder never carries an adapter.
 **Images.** `IImageInputModel.ForwardWithImages(..., adapter)` (`SupportsImageLora`) carries the adapter through the whole image prefill and the decode after it. Image-embedding
 rows run through the same adapted layers as text rows, so they get the delta (llama.cpp applies a context adapter to every row of the text graph; the mmproj encoder is a separate
 graph). A model that does not wire it (Inkling 2, which has no runtime LoRA at all, so its plain `Forward(adapter)` now throws too) refuses with a clear message instead of ignoring.
-MTP/DFlash are disabled while an adapter is active (their verify forwards carry none). Vulkan: rank <= 32 (fused delta kernel), factors stored **F16** on the device (`DOTLLM_VK_LORA_FACTORS=f32|f16|bf16`, default f16; the `lora_delta_*_w16` shaders widen in registers and
+MTP/DFlash are disabled while an adapter is active (their verify forwards carry none). Vulkan: rank <= 32 (fused delta kernel), factors stored **F16** on the device (`DOTLLM_VK_LORA_FACTORS=f32|f16|bf16`, default f16, anything else is an error; every other Vulkan model keeps F32 factors and the F32 kernels; the `lora_delta_*_w16` shaders widen in registers and
 accumulate in F32); the stacked batch forward refuses adapters; the F16-activation down-projection fast path is skipped. CUDA: factors resident as F16, widened per site into a small F32
 scratch for two F32 cuBLAS GEMMs (`CudaLoraWeightsF16`), the decode CUDA graph is off while an adapter is active; build-verified only. Both Vulkan `Forward(adapter)` and the
 `(adapter, mtp)` overloads apply the adapter (the plain overload once fell through to the `IModel` default, which drops it; found by the text-only Vulkan run).
@@ -138,9 +138,15 @@ scratch for two F32 cuBLAS GEMMs (`CudaLoraWeightsF16`), the decode CUDA graph i
 **Factor precision (precision rule 1; real adapter, image and text prompts, 5 stages each).** Device bytes for this adapter (128 sites, rank 1): F32 8,650,752 (8.25 MiB), F16 or BF16 4,325,376
 (4.12 MiB) on Vulkan; CUDA F16 4,325,376 plus a 139 KB widen scratch. Vulkan F16 vs Vulkan F32 factors: image max KL 7.8e-7 / max |dlogit| 1.4e-2, text 8.3e-8 / 2.8e-3; BF16: image 1.3e-6 / 1.3e-2,
 text 8.9e-7 / 5.4e-3 (F16 is the more accurate 16-bit format here; CUDA has only an F16 widen kernel). Against the CPU F32-factor reference the F16 run sits at the same distance as the F32 run
-(image 6.9e-4 vs 6.7e-4, text 2.0e-4 vs 1.9e-4; the no-adapter Vulkan-vs-CPU baseline is 6.6e-4). A host-side F16 / BF16 copy of the factors on the CPU path (the reference arm) loses more:
-F16 image 8.3e-4 / 0.31, BF16 1.2e-3 / 0.36, text F16 8.0e-4 / 0.29, BF16 2.9e-4 / 0.15 (KL / max |dlogit| vs the CPU F32 factors); the CPU path keeps F32 factors (host memory, not a
-device-bandwidth item) and this larger CPU figure is unexplained, so treat the CPU narrowing arm as a loose bound. A GPU/CPU partial-offload split refuses an adapter.
+(image 6.9e-4 vs 6.7e-4, text 2.0e-4 vs 1.9e-4; the no-adapter Vulkan-vs-CPU baseline is 6.6e-4). The CPU path now also stores F16 factors (widened per call into a transient per-site buffer, F32 accumulate). Its measured cost against the CPU F32-factor control: F16 image KL 8.3e-4 /
+max |dlogit| 0.31, BF16 1.2e-3 / 0.36, text F16 8.0e-4 / 0.29, BF16 2.9e-4 / 0.15 (larger than the Vulkan figures for the same narrowing and not explained; both stay well under the 3e-3 vision bound).
+**CUDA** cannot use `cublasGemmEx` with F16 A/B against the F32 activations (mixed A/B types are not supported), so each adapted site widens its two F16 factors into an F32 scratch before the F32 GEMMs:
+the scratch is `2 * rank * max(in, out) * 4` bytes (139 KB for this rank-1 adapter, 2.2 MB at rank 16), reallocated only on growth, and re-widened each forward; flagged for sign-off.
+
+**Real-data oracle (CPU, text prompt).** The AtomicChat adapter removes one direction `r = -lora_b` (unit norm, the same at every site) from every residual writer. The mean `|r . y|` of the projection
+output before / after the delta: `ffn_down` 0.513 / 0.0010, `ssm_out` 0.382 / 0.0006, `attn_output` 0.473 / 0.0010, so the adapted math is right, not merely consistent across backends. A synthetic
+all-12-site adapter (q/k/v, `in_proj_*`, gate/up included, rank 2) agrees between CPU and Vulkan (max KL 2.5e-4 image, 2.3e-4 text) and visibly acts on CPU (KL 3.8e-2). `IsCompatible` knows the GDN sites and
+the fused gated `q_proj`, so `dotllm run --lora` accepts the real adapter on the Bonsai 2.5 config (`Real_Adapter_IsCompatibleWithTheBonsai25Config_ButAWrongShapeIsNot`). A GPU/CPU partial-offload split refuses an adapter.
 
 **Evidence (CPU, Bonsai 2.5 27B PQ2_0-mtp, the real `Ternary-Bonsai-2.5-27B-Uncensored-LoRA` rank-1 adapter, 128 sites, synthetic 6x4 image, 36-token prompt + 4 decode steps,
 teacher-forced on the base run's tokens, `Bonsai25ImageLoraTests`).** A null adapter and a zero-scale adapter are bit-identical to no LoRA (max |dlogit| 0); the real adapter moves the
