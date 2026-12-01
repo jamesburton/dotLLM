@@ -76,7 +76,13 @@ internal static class CliConfiguration
             model.AddCommand<ModelPullCommand>("pull")
                 .WithDescription("Download a GGUF model from Hugging Face (resumable, with progress). Without --file, lists the repo's GGUF files and asks which one.")
                 .WithExample("model", "pull", "TheBloke/Llama-2-7B-GGUF", "--file", "llama-2-7b.Q4_K_M.gguf")
-                .WithExample("model", "pull", "QuantFactory/SmolLM-135M-GGUF");
+                .WithExample("model", "pull", "QuantFactory/SmolLM-135M-GGUF")
+                .WithExample("model", "pull", "prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0-mtp", "--variant", "abliterated");
+
+            model.AddCommand<ModelVariantsCommand>("variants")
+                .WithDescription("List the curated model variants index (e.g. abliterated builds of a base model): repo, licence, flags and whether each is downloaded. Use a tag with --variant on pull, run and serve.")
+                .WithExample("model", "variants")
+                .WithExample("model", "variants", "prism-ml/Ternary-Bonsai-2.5-27B-GGUF");
 
             model.AddCommand<ModelListCommand>("list")
                 .WithDescription("List locally available models (dotllm store, Hugging Face hub cache, ollama store) and model profiles. Same as top-level 'dotllm list'. Models loaded in a running server: 'dotllm ps'.")

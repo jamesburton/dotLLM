@@ -109,6 +109,11 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
         [Description("Quantization filter when multiple GGUF files exist (e.g., Q4_K_M, Q8_0).")]
         public string? Quant { get; set; }
 
+        /// <summary>Model variant tag (#2105).</summary>
+        [CommandOption("--variant")]
+        [Description("Serve a variant of the base model from the variants index (e.g. 'abliterated'; 'abliterated:kelsey' picks a producer) instead of stock. The model argument is then the BASE repo, optionally 'owner/repo:quant'. The pinned file is downloaded if missing and its sha256 is verified. A variant the index lacks is an error, never a fallback to stock. A model profile's 'variant' does the same per model. See 'dotllm model variants'.")]
+        public string? Variant { get; set; }
+
         /// <summary>KV-cache key quantization type.</summary>
         [CommandOption("--cache-type-k")]
         [Description(DotLLM.Cli.Helpers.KvStorageCli.CacheTypeKHelp)]
@@ -717,6 +722,16 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
     }
 
     /// <inheritdoc/>
+    /// <summary>
+    /// For <c>serve --variant</c> (#2105) the model is served under its own file id: <see cref="ServerOptions.Model"/> (the name a request may
+    /// use to mean "the model this server was started with") becomes that id instead of the BASE reference, so a request for the base
+    /// (stock) is not answered by the variant. Without a variant the options are returned unchanged.
+    /// </summary>
+    /// <param name="options">The options with <see cref="ServerOptions.ModelId"/> already set.</param>
+    /// <param name="variant">The <c>--variant</c> value.</param>
+    internal static ServerOptions WithVariantIdentity(ServerOptions options, string? variant) =>
+        string.IsNullOrWhiteSpace(variant) ? options : options with { Model = options.ModelId, Quant = null };
+
     public override async Task<int> ExecuteAsync(CommandContext context, Settings settings)
     {
         // Timestamp every "[dotllm] ..." line from here on, startup load included (#1021).
@@ -761,12 +776,18 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
             return 1;
         }
 
+        if (!string.IsNullOrWhiteSpace(settings.Variant) && string.IsNullOrEmpty(settings.Model))
+        {
+            AnsiConsole.MarkupLine("[red]--variant needs the base model to serve: dotllm serve owner/repo --variant TAG (optionally owner/repo:QUANT).[/]");
+            return 1;
+        }
+
         // --auto (#1902): resolve the model first so its saved tuning result can be looked up before anything loads. Without --auto this is
         // skipped entirely, so nothing below changes.
         string? autoResolvedPath = null;
         if (settings.Auto && !string.IsNullOrEmpty(settings.Model))
         {
-            autoResolvedPath = GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true);
+            autoResolvedPath = GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true, variant: settings.Variant);
             if (autoResolvedPath is null)
                 return 1;
         }
@@ -792,13 +813,16 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
         if (!string.IsNullOrEmpty(settings.Model))
         {
             // Resolve and load model
-            var resolvedPath = autoResolvedPath ?? GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true);
+            var resolvedPath = autoResolvedPath ?? GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true, variant: settings.Variant);
             if (resolvedPath is null)
                 return 1;
 
             // The stable id of this file (#1021): owner/repo/rel for a store file, the full path for a file outside the stores - the same
             // key a later load/request of it produces, and never a bare stem a client could persist and later see resolve elsewhere.
             serverOptions = serverOptions with { ModelId = ServerStartup.ModelIdFor(settings.Model, resolvedPath) };
+            // A variant is served under its own file id, never under the base name: a request for the base model (stock) must not be
+            // answered by the variant just because the server was started with the base reference (#2105).
+            serverOptions = WithVariantIdentity(serverOptions, settings.Variant);
 
             try
             {

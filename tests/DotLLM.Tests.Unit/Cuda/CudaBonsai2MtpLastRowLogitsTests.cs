@@ -132,8 +132,8 @@ public sealed class CudaBonsai2MtpLastRowLogitsTests
 
         string? ptxDir = FindPtxDir();
         Skip.If(ptxDir is null, "PTX files not found");
-        Skip.IfNot(File.Exists(Path.Combine(ptxDir!, "fwht.ptx")),
-            "fwht.ptx not generated (run native/build_ptx.bat on a CUDA box)");
+        Skip.IfNot(File.Exists(Path.Combine(ptxDir!, "hadamard_fwht.ptx")),
+            "hadamard_fwht.ptx not generated (run native/build_ptx.bat on a CUDA box)");
         return ptxDir!;
     }
 

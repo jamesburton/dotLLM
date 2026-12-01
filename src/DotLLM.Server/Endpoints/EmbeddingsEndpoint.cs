@@ -229,7 +229,9 @@ public static class EmbeddingsEndpoint
         return httpContext.Response.WriteAsJsonAsync(
             DotLLM.HuggingFace.AmbiguousModelReferenceException.IsMessage(message)
                 ? ErrorResponse.InvalidRequest(message, param: "model", code: DotLLM.HuggingFace.AmbiguousModelReferenceException.ErrorCode)
-                : ErrorForStatus(statusCode, message),
+                : DotLLM.HuggingFace.ModelVariantException.CodeForMessage(message) is { } variantCode
+                    ? ErrorResponse.InvalidRequest(message, param: "model", code: variantCode)
+                    : ErrorForStatus(statusCode, message),
             ServerJsonContext.Default.ErrorResponse,
             contentType: null,
             httpContext.RequestAborted);

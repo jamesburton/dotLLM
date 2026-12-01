@@ -16,6 +16,12 @@ public sealed record ModelProfile
     /// <summary>The base model: any reference <see cref="ModelResolver"/> accepts (path, <c>owner/repo[:tag]</c>, local stem), or another profile name.</summary>
     [JsonPropertyName("from")] public string? From { get; init; }
 
+    /// <summary>
+    /// Variant tag (<c>abliterated</c> or <c>abliterated:kelsey</c>) from the model variants index (#2105): <see cref="From"/> names the base
+    /// model and this selects the pinned variant file instead of stock. Null (the default) means stock; a variant the index lacks is an error.
+    /// </summary>
+    [JsonPropertyName("variant")] public string? Variant { get; init; }
+
     /// <summary>Free text shown by <c>model show</c>.</summary>
     [JsonPropertyName("description")] public string? Description { get; init; }
 
@@ -156,7 +162,7 @@ public static class ModelProfileStore
         return new ModelProfile
         {
             From = chain[^1].From,
-            Description = First(p => p.Description), System = First(p => p.System), Stop = First(p => p.Stop), Device = First(p => p.Device),
+            Description = First(p => p.Description), Variant = First(p => p.Variant), System = First(p => p.System), Stop = First(p => p.Stop), Device = First(p => p.Device),
             Temperature = FirstV(p => p.Temperature), TopP = FirstV(p => p.TopP), TopK = FirstV(p => p.TopK), MinP = FirstV(p => p.MinP),
             RepeatPenalty = FirstV(p => p.RepeatPenalty), MaxTokens = FirstV(p => p.MaxTokens), Seed = FirstV(p => p.Seed),
             GpuLayers = FirstV(p => p.GpuLayers), KeepAlive = FirstV(p => p.KeepAlive),

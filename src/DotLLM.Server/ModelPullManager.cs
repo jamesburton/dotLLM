@@ -53,20 +53,38 @@ public sealed class ModelPullManager : IDisposable
     /// The returned job is running in the background; await <see cref="PullJob.WaitAsync"/> or
     /// subscribe via <see cref="PullJob.Progress"/> to follow it.
     /// </summary>
-    public PullJob Start(string repoId, string filename, string? revision)
+    public PullJob Start(string repoId, string filename, string? revision) => Start(repoId, filename, revision, variant: null);
+
+    /// <summary>
+    /// Starts the download of an indexed variant (#2105): its pinned repo, file and revision, then a sha256 check against the index entry
+    /// (a mismatch fails the job and records nothing). Deduplicated like <see cref="Start(string, string, string?)"/>.
+    /// </summary>
+    public PullJob StartVariant(ModelVariant variant) => Start(variant.Repo, variant.File, variant.Revision, variant);
+
+    private PullJob Start(string repoId, string filename, string? revision, ModelVariant? variant)
     {
         revision ??= "main";
-        string target = $"{repoId}@{revision}/{filename}";
+        string fileTarget = $"{repoId}@{revision}/{filename}";
+        // A variant job also verifies the sha256, so it must never be answered by a running stock job for the same file (which would skip the
+        // check and record nothing); the two kinds are deduplicated separately (#2105).
+        string target = variant is null ? fileTarget : fileTarget + "|variant:" + variant.Spec;
+        string otherKind = variant is null ? fileTarget + "|variant:" : fileTarget;
 
         lock (_lock)
         {
             if (_byTarget.TryGetValue(target, out var existing) && existing.Status == "running")
                 return existing;
 
-            var job = new PullJob(Guid.NewGuid().ToString("N"), repoId, filename, revision);
+            // Both kinds write the same .incomplete file: run behind the other kind's running job instead of racing it.
+            Task? after = _byTarget.Where(kv => kv.Value.Status == "running"
+                    && (variant is null ? kv.Key.StartsWith(otherKind, StringComparison.OrdinalIgnoreCase)
+                                        : string.Equals(kv.Key, otherKind, StringComparison.OrdinalIgnoreCase)))
+                .Select(kv => kv.Value.WaitAsync()).FirstOrDefault();
+
+            var job = new PullJob(Guid.NewGuid().ToString("N"), repoId, filename, revision, variant);
             _byId[job.Id] = job;
             _byTarget[target] = job;
-            job.Run(_downloaderFactory(), _cacheRoot, _modelsDir);
+            job.Run(_downloaderFactory(), _cacheRoot, _modelsDir, after);
             return job;
         }
     }
@@ -111,8 +129,14 @@ public sealed class PullJob
     private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object _stateLock = new();
 
-    internal PullJob(string id, string repoId, string filename, string revision)
+    private readonly ModelVariant? _variant;
+    private string? _verifiedSha256;
+    private string? _usedPath;
+    private string? _warning;
+
+    internal PullJob(string id, string repoId, string filename, string revision, ModelVariant? variant = null)
     {
+        _variant = variant;
         Id = id;
         RepoId = repoId;
         Filename = filename;
@@ -193,12 +217,14 @@ public sealed class PullJob
         Progress?.Invoke(this);
     }
 
-    internal void Run(HuggingFaceDownloader downloader, string? cacheRoot, string? modelsDir)
+    internal void Run(HuggingFaceDownloader downloader, string? cacheRoot, string? modelsDir, Task? after = null)
     {
         _ = Task.Run(async () =>
         {
             try
             {
+                if (after is not null) await after.ConfigureAwait(false);
+                bool mirrorPreExisted = _variant is not null && File.Exists(HubCache.MirrorPath(RepoId, Filename, modelsDir));
                 var progress = new Progress<(long bytesDownloaded, long? totalBytes)>(
                     p => ApplyProgress(p.bytesDownloaded, p.totalBytes));
 
@@ -206,11 +232,18 @@ public sealed class PullJob
                     RepoId, Filename, Revision, cacheRoot, modelsDir, progress, _cts.Token)
                     .ConfigureAwait(false);
 
+                // A variant is only "completed" once its bytes match the pinned sha256 (#2105): hashing happens before the state flips.
+                if (_variant is not null)
+                {
+                    _usedPath = ModelVariantStore.VerifyDownloaded(_variant, result, modelsDir, _cts.Token, mirrorPreExisted, w => { _warning = w; ServerLog.Info("WARNING: " + w); });
+                    _verifiedSha256 = _variant.Sha256;
+                }
+
                 lock (_stateLock)
                 {
                     _blobPath = result.BlobPath;
                     _snapshotPath = result.SnapshotPath;
-                    _modelPath = result.ModelPath;
+                    _modelPath = _usedPath ?? result.ModelPath;
                     BytesDownloaded = result.SizeBytes;
                     TotalBytes = result.SizeBytes;
                     Status = "completed";
@@ -248,6 +281,9 @@ public sealed class PullJob
                 Status = Status,
                 BytesDownloaded = BytesDownloaded,
                 TotalBytes = TotalBytes,
+                Variant = _variant?.Spec,
+                VerifiedSha256 = Status == "completed" ? _verifiedSha256 : null,
+                Warning = _warning,
                 Percent = TotalBytes is > 0 ? Math.Round(100.0 * BytesDownloaded / TotalBytes.Value, 2) : null,
                 Error = _error,
                 BlobPath = _blobPath,
