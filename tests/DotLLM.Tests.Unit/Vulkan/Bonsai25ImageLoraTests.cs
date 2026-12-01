@@ -58,6 +58,8 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
         public string? AdapterPath { get; }
         public string SpvDir = "";
         public int[] Prompt = [];
+        public int[] Text = [];                    // the same prompt without the image rows
+        public LoraAdapter? AdapterF16, AdapterBf16;   // the adapter's factors narrowed on the host (CPU-reference arms of the precision study)
         public int ImageStart;
         public ImageEmbeddings? Image;
         public LoraAdapter? Adapter;
@@ -66,6 +68,7 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
         private VulkanDevice? _device;
         private GgufFile? _gguf;
         public int Vocab;
+        public double CpuConsistencyBase, CpuConsistencyLora;
         private bool _built;
 
         public Fixture()
@@ -91,8 +94,11 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
                 int[] post = tok.Encode("<|vision_end|>Describe.<|im_end|>\n<|im_start|>assistant\n");
                 (Prompt, int[] starts) = ImagePlaceholders.Expand(pre.Concat(pad).Concat(post).ToArray(), pad[0], [GridW * GridH]);
                 ImageStart = starts[0];
+                Text = pre.Concat(post).ToArray();
                 Image = MakeImage();
                 Adapter = GgufLoraAdapterLoader.Load("bonsai25-uncensored", AdapterPath!, config);
+                AdapterF16 = Narrowed(Adapter, LoraWeightDType.F16);
+                AdapterBf16 = Narrowed(Adapter, LoraWeightDType.BF16);
                 log.WriteLine($"prompt {Prompt.Length} tokens, image rows {ImageStart}..{ImageStart + GridW * GridH}; adapter rank {Adapter.Rank} alpha {Adapter.Alpha} sites {Adapter.EnumerateWeights()!.Count}");
 
                 var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -114,6 +120,18 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
                         try { Cpu[name] = Drive(cpu, NewKv(cpu, config), spans, Adapter, forced, cpu.ResetSequenceState); }
                         finally { cpu.LoraMut = Qwen3HybridDenseTransformerModel.LoraMutant.None; }
                     }
+                    // Precision study (rule 1): factors stored as F16 / BF16 vs F32, image and text-only prompts, CPU reference.
+                    Cpu["lora_f16"] = Drive(cpu, NewKv(cpu, config), spans, AdapterF16, forced, cpu.ResetSequenceState);
+                    Cpu["lora_bf16"] = Drive(cpu, NewKv(cpu, config), spans, AdapterBf16, forced, cpu.ResetSequenceState);
+                    Cpu["text_lora"] = DriveText(cpu, NewKv(cpu, config), Adapter, null, cpu.ResetSequenceState);
+                    int[] tforced = Cpu["text_lora"].Greedy;
+                    Cpu["text_lora_f16"] = DriveText(cpu, NewKv(cpu, config), AdapterF16, tforced, cpu.ResetSequenceState);
+                    Cpu["text_lora_bf16"] = DriveText(cpu, NewKv(cpu, config), AdapterBf16, tforced, cpu.ResetSequenceState);
+                    Cpu["text_base"] = DriveText(cpu, NewKv(cpu, config), null, tforced, cpu.ResetSequenceState);
+                    // Decode-vs-prefill consistency of the SAME model with and without the adapter (the LoRA delta must not depend on how the rows were batched).
+                    var (o0, d0) = Consistency(cpu, NewKv(cpu, config), NewKv(cpu, config), null, cpu.ResetSequenceState);
+                    var (o1, d1) = Consistency(cpu, NewKv(cpu, config), NewKv(cpu, config), Adapter, cpu.ResetSequenceState);
+                    CpuConsistencyBase = Kl(o0, d0); CpuConsistencyLora = Kl(o1, d1);
                     log.WriteLine($"cpu runs done {sw.Elapsed.TotalSeconds:F0}s; greedy base {string.Join(",", Cpu["base"].Greedy)} lora {string.Join(",", Cpu["lora"].Greedy)}");
                 }
                 _built = true;
@@ -168,6 +186,63 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
             return new Run(logits.ToArray(), greedy.ToArray());
         }
 
+        /// <summary>Text-only prompt (no image rows) through the plain adapter forward, then <see cref="DecodeSteps"/> decode steps.</summary>
+        public Run DriveText(IModel model, IKvCache kv, ILoraAdapter? adapter, int[]? forced, Action reset)
+        {
+            reset();
+            var logits = new List<float[]>();
+            var pos = Enumerable.Range(0, Text.Length).ToArray();
+            using (var t = adapter is null ? model.Forward(Text, pos, -1, kv) : model.Forward(Text, pos, -1, kv, adapter)) logits.Add(LastRow(t));
+            var greedy = new List<int> { Argmax(logits[0]) };
+            for (int s = 0; s < DecodeSteps; s++)
+            {
+                int tok = forced is null ? greedy[^1] : forced[s];
+                using var step = adapter is null ? model.Forward([tok], [Text.Length + s], -1, kv) : model.Forward([tok], [Text.Length + s], -1, kv, adapter);
+                logits.Add(LastRow(step));
+                greedy.Add(Argmax(logits[^1]));
+            }
+            return new Run(logits.ToArray(), greedy.ToArray());
+        }
+
+        /// <summary>
+        /// Last-row logits of text + one more token computed (a) in one prefill and (b) as a prefill of the text then a single decode step, for the same adapter.
+        /// </summary>
+        public (float[] OneShot, float[] ViaDecode) Consistency(IModel model, IKvCache kvA, IKvCache kvB, ILoraAdapter? adapter, Action reset)
+        {
+            int next = 198;
+            int[] all = Text.Concat([next]).ToArray();
+            reset();
+            float[] one;
+            using (var t = adapter is null ? model.Forward(all, Enumerable.Range(0, all.Length).ToArray(), -1, kvA) : model.Forward(all, Enumerable.Range(0, all.Length).ToArray(), -1, kvA, adapter)) one = LastRow(t);
+            reset();
+            using (var t = adapter is null ? model.Forward(Text, Enumerable.Range(0, Text.Length).ToArray(), -1, kvB) : model.Forward(Text, Enumerable.Range(0, Text.Length).ToArray(), -1, kvB, adapter)) { }
+            float[] dec;
+            using (var t = adapter is null ? model.Forward([next], [Text.Length], -1, kvB) : model.Forward([next], [Text.Length], -1, kvB, adapter)) dec = LastRow(t);
+            return (one, dec);
+        }
+
+        /// <summary>A copy of <paramref name="src"/> with its factors stored as <paramref name="dt"/> (F16 / BF16, round to nearest even).</summary>
+        private static unsafe LoraAdapter Narrowed(LoraAdapter src, LoraWeightDType dt)
+        {
+            var dst = new LoraAdapter(src.Name + "-" + dt, src.Rank, src.Alpha, src.TargetModules);
+            foreach (var (layer, proj, _, w) in src.EnumerateWeights()!)
+            {
+                nint Conv(nint host, long n)
+                {
+                    nint d = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)(n * 2), 64);
+                    for (long i = 0; i < n; i++)
+                    {
+                        float v = ((float*)host)[i];
+                        if (dt == LoraWeightDType.F16) ((Half*)d)[i] = (Half)v;
+                        else { uint u = BitConverter.SingleToUInt32Bits(v); u += 0x7FFFu + ((u >> 16) & 1u); ((ushort*)d)[i] = (ushort)(u >> 16); }
+                    }
+                    return d;
+                }
+                dst.AddLayerWeights(layer, proj, new LoraLayerWeights(Conv(w.AHandle, (long)w.OutputDim * src.Rank), Conv(w.BHandle, (long)src.Rank * w.InputDim), w.InputDim, w.OutputDim, dt));
+            }
+            return dst;
+        }
+
         private unsafe float[] LastRow(ITensor t)
         {
             int rows = t.Shape[0];
@@ -183,6 +258,8 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
             _gguf?.Dispose();
             Image?.Dispose();
             Adapter?.Dispose();
+            AdapterF16?.Dispose();
+            AdapterBf16?.Dispose();
         }
     }
 
@@ -299,5 +376,156 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
         Assert.True(BitIdentical(off, nul), "null adapter through the adapter overload must be bit-identical on Vulkan");
         Assert.True(BitIdentical(off, zero), "zero-scale adapter must be bit-identical on Vulkan");
         Assert.False(BitIdentical(off, real), "the real adapter must change the Vulkan output (control)");
+    }
+
+    private static (double MaxKl, double MaxAbs) Diff(Run a, Run b) => (MaxKl(a, b), MaxAbs(a, b));
+
+    [SkippableFact]
+    public void Cpu_FactorPrecisionStudy_F16AndBf16Factors_VsF32()
+    {
+        _fx.EnsureBuilt(_out, vulkan: false);
+        var c = _fx.Cpu;
+        foreach (var (name, f32, f16, bf16) in new[] { ("image", "lora", "lora_f16", "lora_bf16"), ("text", "text_lora", "text_lora_f16", "text_lora_bf16") })
+        {
+            var d16 = Diff(c[f32], c[f16]); var db = Diff(c[f32], c[bf16]);
+            double effect = MaxKl(c[name == "image" ? "base" : "text_base"], c[f32]);
+            _out.WriteLine($"CPU {name}: F16 factors vs F32 max KL {d16.MaxKl:E2} max|dlogit| {d16.MaxAbs:E2}; BF16 max KL {db.MaxKl:E2} max|dlogit| {db.MaxAbs:E2}; (adapter effect KL {effect:E2})");
+            Assert.True(d16.MaxKl < 1e-4, $"F16 factors lose too much on {name}: KL {d16.MaxKl:E2}");
+            Assert.True(db.MaxKl < 1e-3, $"BF16 factors lose too much on {name}: KL {db.MaxKl:E2}");
+        }
+    }
+
+    [SkippableFact]
+    public void Vulkan_FactorFormatStudy_AndBytes()
+    {
+        _fx.EnsureBuilt(_out, vulkan: true);
+        var vk = _fx.Vk!;
+        var spans = new[] { new ImageSpan(_fx.ImageStart, _fx.Image!) };
+        var forced = _fx.Cpu["base"].Greedy;
+        var tforced = _fx.Cpu["text_lora"].Greedy;
+        var img = new Dictionary<VulkanLoraAdapter.FactorFormat, Run>();
+        var txt = new Dictionary<VulkanLoraAdapter.FactorFormat, Run>();
+        foreach (var f in new[] { VulkanLoraAdapter.FactorFormat.F32, VulkanLoraAdapter.FactorFormat.F16, VulkanLoraAdapter.FactorFormat.BF16 })
+        {
+            vk.FactorFormatOverride = f;
+            using (var kv = vk.CreateKvCache(256)) img[f] = _fx.Drive(vk, kv, spans, _fx.Adapter, forced, vk.ResetSequenceState);
+            long bytes = vk.LastLoraDeviceBytes;
+            using (var kv = vk.CreateKvCache(256)) txt[f] = _fx.DriveText(vk, kv, _fx.Adapter, tforced, vk.ResetSequenceState);
+            _out.WriteLine($"Vulkan {f}: device bytes {bytes:N0} ({bytes / 1048576.0:F2} MiB)");
+        }
+        vk.FactorFormatOverride = null;
+        foreach (var (name, runs, cpu32) in new[] { ("image", img, _fx.Cpu["lora"]), ("text", txt, _fx.Cpu["text_lora"]) })
+        {
+            var f32 = runs[VulkanLoraAdapter.FactorFormat.F32];
+            _out.WriteLine($"Vulkan {name}: F32 factors vs CPU F32 max KL {MaxKl(cpu32, f32):E2}");
+            foreach (var f in new[] { VulkanLoraAdapter.FactorFormat.F16, VulkanLoraAdapter.FactorFormat.BF16 })
+            {
+                var dv = Diff(f32, runs[f]); var dc = Diff(cpu32, runs[f]);
+                _out.WriteLine($"Vulkan {name}: {f} vs Vulkan-F32 max KL {dv.MaxKl:E2} max|dlogit| {dv.MaxAbs:E2}; vs CPU-F32 max KL {dc.MaxKl:E2} max|dlogit| {dc.MaxAbs:E2}");
+                Assert.True(dc.MaxKl < VisionKlLimit, $"{name} {f}: KL vs CPU {dc.MaxKl:E2}");
+            }
+        }
+    }
+
+    [SkippableTheory]
+    [InlineData("twice")]
+    [InlineData("skipAll")]
+    public void Vulkan_Mutants_ChangeTheOutput(string mutant)
+    {
+        _fx.EnsureBuilt(_out, vulkan: true);
+        var vk = _fx.Vk!;
+        var spans = new[] { new ImageSpan(_fx.ImageStart, _fx.Image!) };
+        var forced = _fx.Cpu["base"].Greedy;
+        using var kv0 = vk.CreateKvCache(256);
+        var correct = _fx.Drive(vk, kv0, spans, _fx.Adapter, forced, vk.ResetSequenceState);
+        vk.LoraMut = mutant == "twice" ? VulkanQwen3HybridDenseTransformerModel.LoraMutantVk.ApplyTwice : VulkanQwen3HybridDenseTransformerModel.LoraMutantVk.SkipAll;
+        Run mut;
+        try { using var kv1 = vk.CreateKvCache(256); mut = _fx.Drive(vk, kv1, spans, _fx.Adapter, forced, vk.ResetSequenceState); }
+        finally { vk.LoraMut = VulkanQwen3HybridDenseTransformerModel.LoraMutantVk.None; }
+        double kl = MaxKl(correct, mut);
+        _out.WriteLine($"Vulkan {mutant}: max KL(correct||mutant) {kl:E3}");
+        Assert.False(BitIdentical(correct, mut));
+        Assert.True(kl > 1e-3, $"Vulkan {mutant} mutant too close to the correct run (KL {kl:E2})");
+    }
+
+    private static string PerStage(Run a, Run b) => string.Join(" ", Enumerable.Range(0, a.Logits.Length).Select(i => Kl(a.Logits[i], b.Logits[i]).ToString("E1")));
+
+    /// <summary>
+    /// Diagnostic for the LoRA-induced logit change itself (independent of base-model numerics): per stage, ||(vkLora - vkOff) - (cpuLora - cpuBase)|| / ||cpuLora - cpuBase||,
+    /// next to the no-adapter Vulkan-vs-CPU KL, and the per-stage KLs of the shipping comparison.
+    /// </summary>
+    [SkippableFact]
+    public void Vulkan_Diagnostic_LoraDeltaVsCpuDelta()
+    {
+        _fx.EnsureBuilt(_out, vulkan: true);
+        var vk = _fx.Vk!;
+        var spans = new[] { new ImageSpan(_fx.ImageStart, _fx.Image!) };
+        var forced = _fx.Cpu["base"].Greedy;
+        using var k0 = vk.CreateKvCache(256);
+        var off = _fx.Drive(vk, k0, spans, null, forced, vk.ResetSequenceState);
+        foreach (var f in new[] { VulkanLoraAdapter.FactorFormat.F32, VulkanLoraAdapter.FactorFormat.F16 })
+        {
+            vk.FactorFormatOverride = f;
+            using var k1 = vk.CreateKvCache(256);
+            var on = _fx.Drive(vk, k1, spans, _fx.Adapter, forced, vk.ResetSequenceState);
+            var rel = new List<string>();
+            for (int st = 0; st < on.Logits.Length; st++)
+            {
+                double num = 0, den = 0;
+                for (int i = 0; i < on.Logits[st].Length; i++)
+                {
+                    double dv = on.Logits[st][i] - off.Logits[st][i], dc = _fx.Cpu["lora"].Logits[st][i] - _fx.Cpu["base"].Logits[st][i];
+                    num += (dv - dc) * (dv - dc); den += dc * dc;
+                }
+                rel.Add(Math.Sqrt(num / den).ToString("E1"));
+            }
+            _out.WriteLine($"[{f}] relative error of the LoRA logit delta per stage (Vulkan vs CPU): {string.Join(" ", rel)}");
+            _out.WriteLine($"[{f}] KL(cpuLora||vkLora) per stage: {PerStage(_fx.Cpu["lora"], on)}");
+        }
+        vk.FactorFormatOverride = null;
+        _out.WriteLine($"no adapter: KL(cpuBase||vkOff) per stage: {PerStage(_fx.Cpu["base"], off)}");
+        _out.WriteLine($"CPU F16 factors vs CPU F32 per stage: {PerStage(_fx.Cpu["lora"], _fx.Cpu["lora_f16"])}; BF16: {PerStage(_fx.Cpu["lora"], _fx.Cpu["lora_bf16"])}");
+        _out.WriteLine($"CPU text F16 vs F32 per stage: {PerStage(_fx.Cpu["text_lora"], _fx.Cpu["text_lora_f16"])}; BF16: {PerStage(_fx.Cpu["text_lora"], _fx.Cpu["text_lora_bf16"])}");
+    }
+
+    [SkippableFact]
+    public void Lora_DecodeAfterPrefill_MatchesOneShotPrefill_OnEachBackend()
+    {
+        _fx.EnsureBuilt(_out, vulkan: true);
+        var vk = _fx.Vk!;
+        using var kvA = vk.CreateKvCache(256); using var kvB = vk.CreateKvCache(256); using var kvC = vk.CreateKvCache(256); using var kvD = vk.CreateKvCache(256);
+        var (o0, d0) = _fx.Consistency(vk, kvA, kvB, null, vk.ResetSequenceState);
+        var (o1, d1) = _fx.Consistency(vk, kvC, kvD, _fx.Adapter, vk.ResetSequenceState);
+        double vb = Kl(o0, d0), vl = Kl(o1, d1);
+        _out.WriteLine($"decode-vs-one-shot KL: CPU base {_fx.CpuConsistencyBase:E2}, CPU lora {_fx.CpuConsistencyLora:E2}, Vulkan base {vb:E2}, Vulkan lora {vl:E2}");
+        Assert.True(_fx.CpuConsistencyLora < 1e-3, $"CPU: decode after prefill disagrees with a one-shot prefill under the adapter ({_fx.CpuConsistencyLora:E2})");
+        Assert.True(vl < 1e-3, $"Vulkan: decode after prefill disagrees with a one-shot prefill under the adapter ({vl:E2})");
+    }
+
+    /// <summary>Per-stage report for the image and the text-only prompt: adapter effect on each backend and the cross-backend agreement (prints everything, asserts nothing).</summary>
+    [SkippableFact]
+    public void Vulkan_Report_PerStageEffectAndAgreement_ImageAndText()
+    {
+        _fx.EnsureBuilt(_out, vulkan: true);
+        var vk = _fx.Vk!;
+        var spans = new[] { new ImageSpan(_fx.ImageStart, _fx.Image!) };
+        var forced = _fx.Cpu["base"].Greedy;
+        var tforced = _fx.Cpu["text_lora"].Greedy;
+        vk.FactorFormatOverride = VulkanLoraAdapter.FactorFormat.F32;
+        Run vOff, vOn, tOff, tOn;
+        using (var k = vk.CreateKvCache(256)) vOff = _fx.Drive(vk, k, spans, null, forced, vk.ResetSequenceState);
+        using (var k = vk.CreateKvCache(256)) vOn = _fx.Drive(vk, k, spans, _fx.Adapter, forced, vk.ResetSequenceState);
+        using (var k = vk.CreateKvCache(256)) tOff = _fx.DriveText(vk, k, null, tforced, vk.ResetSequenceState);
+        using (var k = vk.CreateKvCache(256)) tOn = _fx.DriveText(vk, k, _fx.Adapter, tforced, vk.ResetSequenceState);
+        vk.FactorFormatOverride = null;
+        _out.WriteLine($"IMAGE adapter effect KL(off||on) CPU: {PerStage(_fx.Cpu["base"], _fx.Cpu["lora"])}");
+        _out.WriteLine($"IMAGE adapter effect KL(off||on) Vulkan: {PerStage(vOff, vOn)}");
+        _out.WriteLine($"IMAGE off CPU vs Vulkan: {PerStage(_fx.Cpu["base"], vOff)}");
+        _out.WriteLine($"IMAGE on  CPU vs Vulkan: {PerStage(_fx.Cpu["lora"], vOn)}");
+        _out.WriteLine($"TEXT adapter effect KL(off||on) CPU: {PerStage(_fx.Cpu["text_base"], _fx.Cpu["text_lora"])}");
+        _out.WriteLine($"TEXT adapter effect KL(off||on) Vulkan: {PerStage(tOff, tOn)}");
+        _out.WriteLine($"TEXT off CPU vs Vulkan: {PerStage(_fx.Cpu["text_base"], tOff)}");
+        _out.WriteLine($"TEXT on  CPU vs Vulkan: {PerStage(_fx.Cpu["text_lora"], tOn)}");
+        _out.WriteLine($"greedy IMAGE cpu-base {string.Join(",", _fx.Cpu["base"].Greedy)} cpu-lora {string.Join(",", _fx.Cpu["lora"].Greedy)} vk-off {string.Join(",", vOff.Greedy)} vk-on {string.Join(",", vOn.Greedy)}");
     }
 }
