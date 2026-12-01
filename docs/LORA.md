@@ -130,17 +130,26 @@ message naming it: the image encoder never carries an adapter.
 **Images.** `IImageInputModel.ForwardWithImages(..., adapter)` (`SupportsImageLora`) carries the adapter through the whole image prefill and the decode after it. Image-embedding
 rows run through the same adapted layers as text rows, so they get the delta (llama.cpp applies a context adapter to every row of the text graph; the mmproj encoder is a separate
 graph). A model that does not wire it (Inkling 2, which has no runtime LoRA at all, so its plain `Forward(adapter)` now throws too) refuses with a clear message instead of ignoring.
-MTP/DFlash are disabled while an adapter is active (their verify forwards carry none). Vulkan: rank <= 32 (fused delta kernel), factors uploaded F32; the stacked batch forward
-refuses adapters; the F16-activation down-projection fast path is skipped. CUDA: F32 factors and two cuBLAS GEMMs per site (`CudaLoraWeightsF32`), the decode CUDA graph is off
-while an adapter is active; build-verified only. A GPU/CPU partial-offload split refuses an adapter.
+MTP/DFlash are disabled while an adapter is active (their verify forwards carry none). Vulkan: rank <= 32 (fused delta kernel), factors stored **F16** on the device (`DOTLLM_VK_LORA_FACTORS=f32|f16|bf16`, default f16; the `lora_delta_*_w16` shaders widen in registers and
+accumulate in F32); the stacked batch forward refuses adapters; the F16-activation down-projection fast path is skipped. CUDA: factors resident as F16, widened per site into a small F32
+scratch for two F32 cuBLAS GEMMs (`CudaLoraWeightsF32`), the decode CUDA graph is off while an adapter is active; build-verified only. Both Vulkan `Forward(adapter)` and the
+`(adapter, mtp)` overloads apply the adapter (the plain overload once fell through to the `IModel` default, which drops it; found by the text-only Vulkan run).
+
+**Factor precision (precision rule 1; real adapter, image and text prompts, 5 stages each).** Device bytes for this adapter (128 sites, rank 1): F32 8,650,752 (8.25 MiB), F16 or BF16 4,325,376
+(4.12 MiB) on Vulkan; CUDA F16 4,325,376 plus a 139 KB widen scratch. Vulkan F16 vs Vulkan F32 factors: image max KL 7.8e-7 / max |dlogit| 1.4e-2, text 8.3e-8 / 2.8e-3; BF16: image 1.3e-6 / 1.3e-2,
+text 8.9e-7 / 5.4e-3 (F16 is the more accurate 16-bit format here; CUDA has only an F16 widen kernel). Against the CPU F32-factor reference the F16 run sits at the same distance as the F32 run
+(image 6.9e-4 vs 6.7e-4, text 2.0e-4 vs 1.9e-4; the no-adapter Vulkan-vs-CPU baseline is 6.6e-4). A host-side F16 / BF16 copy of the factors on the CPU path (the reference arm) loses more:
+F16 image 8.3e-4 / 0.31, BF16 1.2e-3 / 0.36, text F16 8.0e-4 / 0.29, BF16 2.9e-4 / 0.15 (KL / max |dlogit| vs the CPU F32 factors); the CPU path keeps F32 factors (host memory, not a
+device-bandwidth item) and this larger CPU figure is unexplained, so treat the CPU narrowing arm as a loose bound. A GPU/CPU partial-offload split refuses an adapter.
 
 **Evidence (CPU, Bonsai 2.5 27B PQ2_0-mtp, the real `Ternary-Bonsai-2.5-27B-Uncensored-LoRA` rank-1 adapter, 128 sites, synthetic 6x4 image, 36-token prompt + 4 decode steps,
 teacher-forced on the base run's tokens, `Bonsai25ImageLoraTests`).** A null adapter and a zero-scale adapter are bit-identical to no LoRA (max |dlogit| 0); the real adapter moves the
 distribution (max KL vs base 0.298, max |dlogit| 4.4) and scaling alpha by 2 moves it further (KL 6.5). Mutants, each compared with the correct adapter run: applied twice KL 6.24,
 LoRA skipped on image rows KL 0.157, LoRA skipped on text rows (including the decode after the image) KL 0.124: all detected. An adapter with a vision-tower tensor is refused
 (`GgufLoraAdapterLoaderTests`; the mutant that removes the refusal fails two tests). The engine hand-off is covered by `Generator_PassesTheAdapterToTheImagePrefillAndTheDecodeAfterIt_WhenTheModelAppliesIt`
-(a mutant that drops the adapter on the image prefill fails it). **Vulkan parity was NOT measured**: the iGPU was in VK_ERROR_DEVICE_LOST during the window (also for the canary
-`VulkanMatMulF32KernelTests`), so the Vulkan tests in `Bonsai25ImageLoraTests` are written but unrun.
+(a mutant that drops the adapter on the image prefill fails it). **Vulkan** (same prompt, F16 factors): a null or zero-scale adapter is bit-identical to no LoRA (max |dlogit| 0), the real adapter changes the output (max |dlogit| 4.44), Vulkan-vs-CPU with the
+adapter matches within the existing 3e-3 bound at every stage (image max 6.9e-4, text max 1.9e-4; the adapter effect KL(off||on) agrees between backends, e.g. image stage 0 0.28 vs 0.30), and the
+Vulkan mutants die (applied twice KL 6.2, skipped entirely KL 0.26). Decode after a prefill agrees with a one-shot prefill under the adapter on both backends (KL <= 7e-9).
 
 ## Design Decisions
 
