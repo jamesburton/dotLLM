@@ -5696,12 +5696,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// <summary>True when narrowing is enabled and BOTH gates are F32 tensors whose every value is exactly BF16 (and whose row length is even).</summary>
     private static bool CanNarrowGatePair(GgufDataBase dataBase, GgufTensorDescriptor alpha, GgufTensorDescriptor beta)
     {
+        static GdnGateNarrowing.GateTensor Of(GgufDataBase db, GgufTensorDescriptor d)
+            => new(d.QuantizationType, d.Shape[0], GdnGateBf16NarrowEnabled ? db.Of(d) : 0, d.Shape.ElementCount);
         if (!GdnGateBf16NarrowEnabled) return false;
-        foreach (var d in new[] { alpha, beta })
-            if (d.QuantizationType != QuantizationType.F32 || (d.Shape[0] & 1) != 0
-                || !GdnGateNarrowing.IsExactlyBf16(dataBase.Of(d), d.Shape.ElementCount))
-                return false;
-        return true;
+        return GdnGateNarrowing.CanNarrowPair(true, Of(dataBase, alpha), Of(dataBase, beta));
     }
 
     /// <summary>Uploads an alpha/beta gate tensor; with <paramref name="narrow"/> (a checked, exactly-BF16 F32 tensor) the device copy is BF16.</summary>
