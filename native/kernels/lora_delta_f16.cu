@@ -16,13 +16,23 @@
 #define ROWS 4
 #define BLOCK 128
 
+// Optional BF16 storage of the tmp intermediate (issue #2110 evaluation): round-to-nearest-even of the F32 sum, 2 bytes, widened on read.
+__device__ __forceinline__ unsigned short f32_to_bf16_bits(float v)
+{
+    unsigned int b = __float_as_uint(v);
+    b += 0x7FFFu + ((b >> 16) & 1u);
+    return (unsigned short)(b >> 16);
+}
+__device__ __forceinline__ float bf16_bits_to_f32(unsigned short h) { return __uint_as_float(((unsigned int)h) << 16); }
+
 extern "C" __global__ void __launch_bounds__(BLOCK) lora_delta_b_reduce_f16(
     const float* __restrict__ x,     // [rows, inDim]
     const half* __restrict__ B,      // [rank, inDim]
-    float* __restrict__ tmp,         // [rows, rank]
+    void* __restrict__ tmp,          // [rows, rank] F32, or BF16 bits when tmpBf16
     const int inDim,
     const int rank,
-    const int rows)
+    const int rows,
+    const int tmpBf16)
 {
     const int r = blockIdx.x;
     const int t0 = blockIdx.y * ROWS;
@@ -57,18 +67,21 @@ extern "C" __global__ void __launch_bounds__(BLOCK) lora_delta_b_reduce_f16(
         float s = 0.0f;
 #pragma unroll
         for (int w = 0; w < BLOCK / 32; w++) s += part[w][tid];
-        tmp[(size_t)(t0 + tid) * (size_t)rank + (size_t)r] = s;
+        const size_t ti = (size_t)(t0 + tid) * (size_t)rank + (size_t)r;
+        if (tmpBf16) ((unsigned short*)tmp)[ti] = f32_to_bf16_bits(s);
+        else ((float*)tmp)[ti] = s;
     }
 }
 
 extern "C" __global__ void __launch_bounds__(BLOCK) lora_delta_a_apply_f16(
-    const float* __restrict__ tmp,   // [rows, rank]
+    const void* __restrict__ tmp,    // [rows, rank] F32, or BF16 bits when tmpBf16
     const half* __restrict__ A,      // [outDim, rank]
     float* __restrict__ y,           // [rows, outDim], += in place
     const int outDim,
     const int rank,
     const int rows,
-    const float scale)
+    const float scale,
+    const int tmpBf16)
 {
     const int m = blockIdx.x * BLOCK + threadIdx.x;
     const int t0 = blockIdx.y * ROWS;
@@ -84,7 +97,12 @@ extern "C" __global__ void __launch_bounds__(BLOCK) lora_delta_a_apply_f16(
         const float av = __half2float(a[r]);
 #pragma unroll
         for (int j = 0; j < ROWS; j++)
-            if (t0 + j < rows) acc[j] += av * tmp[(size_t)(t0 + j) * (size_t)rank + (size_t)r];
+            if (t0 + j < rows)
+            {
+                const size_t ti = (size_t)(t0 + j) * (size_t)rank + (size_t)r;
+                const float tv = tmpBf16 ? bf16_bits_to_f32(((const unsigned short*)tmp)[ti]) : ((const float*)tmp)[ti];
+                acc[j] += av * tv;
+            }
     }
 #pragma unroll
     for (int j = 0; j < ROWS; j++)

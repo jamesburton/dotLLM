@@ -2290,22 +2290,22 @@ public sealed unsafe partial class CudaKernels : IDisposable
     /// <summary>
     /// Fused low-rank LoRA delta (#2110): <c>y[t,:] += scale * A (B x[t,:])</c> with F16 factors <paramref name="bF16"/> <c>[rank, inDim]</c> and
     /// <paramref name="aF16"/> <c>[outDim, rank]</c> widened in registers, F32 accumulation, F32 <paramref name="x"/>/<paramref name="y"/>. Two stream-ordered
-    /// launches through <paramref name="tmpF32"/> <c>[rows, rank]</c>; no allocation, no host sync (graph-capturable). Any rank. <paramref name="rankA"/> is
+    /// launches through <paramref name="tmpF32"/> <c>[rows, rank]</c> (F32, or BF16 when <paramref name="tmpBf16"/>); no allocation, no host sync (graph-capturable). Any rank. <paramref name="rankA"/> is
     /// defaults to the rank (it differs only in a test mutant).
     /// </summary>
     public void LaunchLoraDeltaF16(nint x, nint bF16, nint aF16, nint tmpF32, nint y, int rows, int inDim, int outDim, int rank, float scale, nint stream,
-        int rankA = -1)
+        int rankA = -1, bool tmpBf16 = false)
     {
         if (rankA < 0) rankA = rank;
         uint rowTiles = (uint)((rows + LoraRowsPerBlock - 1) / LoraRowsPerBlock);
         nint xArg = x, bArg = bF16, tmpArg = tmpF32;
-        int inArg = inDim, rankArg = rank, rowsArg = rows;
-        void** a1 = stackalloc void*[] { &xArg, &bArg, &tmpArg, &inArg, &rankArg, &rowsArg };
+        int inArg = inDim, rankArg = rank, rowsArg = rows, bf = tmpBf16 ? 1 : 0;
+        void** a1 = stackalloc void*[] { &xArg, &bArg, &tmpArg, &inArg, &rankArg, &rowsArg, &bf };
         CudaDriverApi.cuLaunchKernel(_loraBReduceF16Func, (uint)rank, rowTiles, 1, 128, 1, 1, 0, stream, (nint)a1, 0).ThrowOnError();
 
         nint t2 = tmpF32, aArg = aF16, yArg = y;
         int outArg = outDim, rankArgA = rankA; float scaleArg = scale;
-        void** a2 = stackalloc void*[] { &t2, &aArg, &yArg, &outArg, &rankArgA, &rowsArg, &scaleArg };
+        void** a2 = stackalloc void*[] { &t2, &aArg, &yArg, &outArg, &rankArgA, &rowsArg, &scaleArg, &bf };
         CudaDriverApi.cuLaunchKernel(_loraAApplyF16Func, (uint)((outDim + 127) / 128), rowTiles, 1, 128, 1, 1, 0, stream, (nint)a2, 0).ThrowOnError();
     }
 

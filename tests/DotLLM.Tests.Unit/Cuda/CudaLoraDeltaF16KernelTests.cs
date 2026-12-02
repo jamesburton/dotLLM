@@ -107,7 +107,7 @@ public sealed unsafe class CudaLoraDeltaF16KernelTests
     }
 
     /// <summary>Runs the kernel on a fresh copy of y0; <paramref name="viaGraph"/> captures the two launches into a graph and replays it.</summary>
-    private static float[] Run(CudaKernels k, CudaStream stream, Case c, float scale, int rankA = -1, bool viaGraph = false)
+    private static float[] Run(CudaKernels k, CudaStream stream, Case c, float scale, int rankA = -1, bool viaGraph = false, bool tmpBf16 = false)
     {
         nint dx = Upload(c.X), dy = Upload(c.Y0), da = Upload(c.A), db = Upload(c.B);
         CudaDriverApi.cuMemAlloc_v2(out nint dtmp, (nuint)Math.Max(4L, (long)c.Rows * c.Rank * sizeof(float))).ThrowOnError();
@@ -116,11 +116,11 @@ public sealed unsafe class CudaLoraDeltaF16KernelTests
         {
             nint s = stream.Handle;
             if (!viaGraph)
-                k.LaunchLoraDeltaF16(dx, db, da, dtmp, dy, c.Rows, c.In, c.Out, c.Rank, scale, s, rankA);
+                k.LaunchLoraDeltaF16(dx, db, da, dtmp, dy, c.Rows, c.In, c.Out, c.Rank, scale, s, rankA, tmpBf16);
             else
             {
                 CudaDriverApi.cuStreamBeginCapture_v2(s, CudaDriverApi.CU_STREAM_CAPTURE_MODE_RELAXED).ThrowOnError();
-                k.LaunchLoraDeltaF16(dx, db, da, dtmp, dy, c.Rows, c.In, c.Out, c.Rank, scale, s, rankA);
+                k.LaunchLoraDeltaF16(dx, db, da, dtmp, dy, c.Rows, c.In, c.Out, c.Rank, scale, s, rankA, tmpBf16);
                 CudaDriverApi.cuStreamEndCapture(s, out g).ThrowOnError();
                 CudaDriverApi.cuGraphInstantiateWithFlags(out exec, g, 0).ThrowOnError();
                 CudaDriverApi.cuGraphLaunch(exec, s).ThrowOnError();
@@ -188,6 +188,50 @@ public sealed unsafe class CudaLoraDeltaF16KernelTests
         // Determinism, and a graph replay of the launch equals the eager launch bit for bit.
         Assert.True(got.AsSpan().SequenceEqual(Run(k, stream, c, c.Scale)), "two eager launches differ");
         Assert.True(got.AsSpan().SequenceEqual(Run(k, stream, c, c.Scale, viaGraph: true)), "graph replay differs from the eager launch");
+    }
+
+    /// <summary>
+    /// #2110 evaluation: BF16 storage of tmp. The extra error over F32 tmp is one BF16 rounding (relative 2^-9) per tmp element, so the bound adds
+    /// 2^-8 * |scale| sum_r |A||tmp_r| to the F32 bound. It must also be MEASURABLY different from F32 tmp (the option is not silently inert), and deterministic.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(1, 5120, 5120, 1)]
+    [InlineData(3, 4000, 301, 16)]
+    [InlineData(5, 17408, 1024, 32)]
+    public void FusedKernel_Bf16Tmp_WithinBf16RoundingBound_AndDiffersFromF32Tmp(int rows, int inDim, int outDim, int rank)
+    {
+        Skip.IfNot(IsCudaDriverPresent(), "No CUDA GPU available");
+        string? ptx = FindPtxDir();
+        Skip.If(ptx is null, "lora_delta_f16.ptx not found");
+        using var ctx = CudaContext.Create(0);
+        using var stream = CudaStream.Create();
+        using var k = new CudaKernels(ptx!);
+        Skip.IfNot(k.HasLoraDeltaF16, "lora_delta_f16 not loaded");
+        var c = Make(rows, inDim, outDim, rank, 0.7f, 91 + rows + rank);
+        var (want, mag) = Reference(c);
+        var f32 = Run(k, stream, c, c.Scale);
+        var bf = Run(k, stream, c, c.Scale, tmpBf16: true);
+        double worstBf = 0, worstF32 = 0, maxAbsDelta = 0;
+        double eps = Math.Pow(2, -24), len = Math.Sqrt(c.In) + c.Rank;
+        for (int t = 0; t < rows; t++)
+        {
+            var tmp = new double[rank];
+            for (int r = 0; r < rank; r++) { double s = 0; for (int kk = 0; kk < inDim; kk++) s += (double)(float)c.B[r * inDim + kk] * c.X[t * inDim + kk]; tmp[r] = s; }
+            for (int m = 0; m < outDim; m++)
+            {
+                double aTmp = 0; for (int r = 0; r < rank; r++) aTmp += Math.Abs((float)c.A[m * rank + r]) * Math.Abs(tmp[r]);
+                int i = t * outDim + m;
+                double allowed = 4 * eps * len * mag[i] + 2 * eps * Math.Abs(want[i]) + Math.Abs(c.Scale) * aTmp * Math.Pow(2, -8) + 1e-30;
+                worstBf = Math.Max(worstBf, Math.Abs(bf[i] - want[i]) / allowed);
+                worstF32 = Math.Max(worstF32, Math.Abs(f32[i] - want[i]));
+                maxAbsDelta = Math.Max(maxAbsDelta, Math.Abs(bf[i] - f32[i]));
+            }
+        }
+        _out.WriteLine($"rows={rows} in={inDim} out={outDim} rank={rank}: BF16-tmp worst error/allowed {worstBf:F3}; max|BF16-tmp - F32-tmp| {maxAbsDelta:E2}");
+        Assert.True(worstBf <= 1.0, "BF16-tmp error over its rounding bound");
+        Assert.True(maxAbsDelta > 0, "BF16 tmp produced output identical to F32 tmp: the option is inert");
+        Assert.True(bf.AsSpan().SequenceEqual(Run(k, stream, c, c.Scale, tmpBf16: true)), "BF16-tmp launches are not deterministic");
+        Assert.True(bf.AsSpan().SequenceEqual(Run(k, stream, c, c.Scale, viaGraph: true, tmpBf16: true)), "BF16-tmp graph replay differs from eager");
     }
 
     [SkippableFact]

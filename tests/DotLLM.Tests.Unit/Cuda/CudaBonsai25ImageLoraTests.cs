@@ -257,6 +257,52 @@ public sealed class CudaBonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLora
         finally { CudaQwen3HybridDenseTransformerModel.DecodeGraphOverride = saved; m.LoraMutCuda = CudaQwen3HybridDenseTransformerModel.LoraMutantCuda.None; }
     }
 
+    /// <summary>
+    /// #2110 evaluation (precision rule 1): the stage-1 tmp stored as BF16 instead of F32, same kernels otherwise, real adapter on the real checkpoint, image and
+    /// text prompts, teacher-forced. Reports KL / max |dlogit| of BF16-tmp vs F32-tmp next to the F32 rerun noise and the adapter effect, and decode time per token
+    /// for both. The only assertion is the existing 3e-3 KL bound; the numbers are the point.
+    /// </summary>
+    [SkippableFact]
+    public void Cuda_Bf16Tmp_VsF32Tmp_KlLogitDeltaAndDecodeTime()
+    {
+        var m = Model();
+        try
+        {
+            foreach (bool image in new[] { true, false })
+            {
+                Bonsai25ImageLoraTests.Run Go(bool bf16)
+                {
+                    m.LoraTmpBf16Override = bf16;
+                    return image ? DriveImage(m, _fx.Adapter) : DriveText(m, _fx.Adapter);
+                }
+                var f32 = Go(false); var bf = Go(true); var f32b = Go(false);
+                double kl = MaxKl(f32, bf), noise = MaxKl(f32, f32b);
+                double abs = Enumerable.Range(0, f32.Logits.Length).Max(s => Enumerable.Range(0, f32.Logits[s].Length).Max(i => Math.Abs(f32.Logits[s][i] - bf.Logits[s][i])));
+                _out.WriteLine($"CUDA {(image ? "image" : "text")}: BF16-tmp vs F32-tmp max KL {kl:E2}, max|dlogit| {abs:E2}, bit-identical {BitIdentical(f32, bf)}; F32 rerun KL {noise:E2}; PerStage {PerStage(f32, bf)}");
+                Assert.True(kl < KlLimit);
+            }
+            // Decode time per token, alternated, graph engaged (adapter, text prompt).
+            double Time(bool bf16)
+            {
+                m.LoraTmpBf16Override = bf16;
+                var prompt = _fx.Text;
+                using var kv = m.CreateKvCache(256);
+                m.ResetSequenceState();
+                using (var t = m.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, kv, _fx.Adapter, (IMtpState?)null, true)) { }
+                for (int s = 0; s < 4; s++) { using var w = m.Forward([198], [prompt.Length + s], -1, kv, _fx.Adapter, (IMtpState?)null, true); }
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                const int n = 48;
+                for (int s = 4; s < 4 + n; s++) { using var w = m.Forward([198], [prompt.Length + s], -1, kv, _fx.Adapter, (IMtpState?)null, true); }
+                return sw.Elapsed.TotalMilliseconds / n;
+            }
+            var f = new List<double>(); var b = new List<double>();
+            Time(false); Time(true);
+            for (int rep = 0; rep < 4; rep++) { f.Add(Time(false)); b.Add(Time(true)); }
+            _out.WriteLine($"CUDA decode ms/token with adapter: F32-tmp {string.Join(" ", f.Select(x => x.ToString("F1")))}; BF16-tmp {string.Join(" ", b.Select(x => x.ToString("F1")))}");
+        }
+        finally { m.LoraTmpBf16Override = null; }
+    }
+
     [SkippableFact]
     public void Cuda_Synthetic_AllTwelveSiteAdapter_MatchesCpu_ImageAndText()
     {

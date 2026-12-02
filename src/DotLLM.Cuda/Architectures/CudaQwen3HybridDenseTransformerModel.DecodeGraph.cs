@@ -60,6 +60,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     private bool _aheadValid;
     private int _aheadPosition, _aheadLenBefore, _aheadLenAfter, _aheadEpoch;
     private IKvCache? _aheadKvCache;
+    private bool _aheadTmpBf16;
     private ILoraAdapter? _aheadLora;   // the adapter (or null) the ahead capture baked in (#2110)
     private int[]? _aheadCounters;   // the test counters the ahead capture bumped, credited only if it is launched
 
@@ -122,7 +123,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         }
         else if (_aheadValid && _aheadPosition == positions[0] && ReferenceEquals(_aheadKvCache, kvCache)
             && ReferenceEquals(_lastForwardKvCache, kvCache) && _aheadLenBefore == _f16CacheCurrentLength
-            && (LoraMutCuda == LoraMutantCuda.StaleGraphKey || ReferenceEquals(_aheadLora, _lora))
+            && (LoraMutCuda == LoraMutantCuda.StaleGraphKey || (ReferenceEquals(_aheadLora, _lora) && _aheadTmpBf16 == LoraTmpBf16))
             && _aheadEpoch == DeviceAllocEpoch)
         {
             slot = 1 - _decodeGraphSlot;
@@ -179,6 +180,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         _aheadEpoch = epoch;
         _aheadKvCache = kvCache;
         _aheadLora = _lora;
+        _aheadTmpBf16 = LoraTmpBf16;
         _aheadCounters = delta;
     }
 

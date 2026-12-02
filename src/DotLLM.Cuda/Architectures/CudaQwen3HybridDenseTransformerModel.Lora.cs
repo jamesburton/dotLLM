@@ -104,8 +104,19 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         int passes = LoraMutCuda == LoraMutantCuda.ApplyTwice ? 2 : 1;
         int rankA = LoraMutCuda == LoraMutantCuda.RankOffByOne && rank > 1 ? rank - 1 : rank;
         for (int p = 0; p < passes; p++)
-            _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmp, y, seqLen, inDim, outDim, rank, scale, _stream.Handle, rankA);
+            _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmp, y, seqLen, inDim, outDim, rank, scale, _stream.Handle, rankA, LoraTmpBf16);
     }
+
+    private static readonly bool s_loraTmpBf16Env = string.Equals(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"), "bf16", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Store the stage-1 <c>tmp[rows, rank]</c> as BF16 (2 bytes, widened on read, F32 accumulate) instead of F32 (#2110 evaluation). Default off (F32);
+    /// <c>DOTLLM_LORA_TMP=bf16</c> or this override (tests) turns it on. Part of the captured graph body, so a change takes effect on the next capture
+    /// (the ahead capture is invalidated when it flips).
+    /// </summary>
+    internal bool? LoraTmpBf16Override { get; set; }
+
+    private bool LoraTmpBf16 => LoraTmpBf16Override ?? s_loraTmpBf16Env;
 
     /// <summary>Test seam (mutants), default none.</summary>
     internal enum LoraMutantCuda { None, ApplyTwice, SkipAll, DropScale, RankOffByOne, StaleGraphKey }

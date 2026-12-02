@@ -18,14 +18,26 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     private VulkanLoraAdapter.FactorFormat? _loraDefaultFormat;   // read from the environment on first adapter use (a bad value must not fail a model load without an adapter); 16-bit by default (precision rule 1)
     private VulkanLoraAdapterCache? _loraCache;
     private VulkanLoraAdapter? _currentLora;
-    private readonly LoraDeltaGemvFusedF32Kernel?[] _loraKernels = new LoraDeltaGemvFusedF32Kernel?[3];   // by factor format: F32, F16, BF16
+    private readonly LoraDeltaGemvFusedF32Kernel?[] _loraKernels = new LoraDeltaGemvFusedF32Kernel?[6];   // by factor format (F32, F16, BF16), then the same three with BF16 tmp
 
     private LoraDeltaGemvFusedF32Kernel LoraKernel(VulkanLoraAdapter.FactorFormat f)
     {
         int i = f == VulkanLoraAdapter.FactorFormat.F32 ? 0 : (int)f + 1;
-        return _loraKernels[i] ??= LoraDeltaGemvFusedF32Kernel.TryCreate(_device, _spvDir!, (int)f)
+        bool tmp16 = LoraTmpBf16 && f != VulkanLoraAdapter.FactorFormat.F32;   // BF16 tmp needs 16-bit factors
+        if (tmp16) i += 3;
+        return _loraKernels[i] ??= LoraDeltaGemvFusedF32Kernel.TryCreate(_device, _spvDir!, (int)f, tmp16)
             ?? throw new NotSupportedException($"Vulkan LoRA ({f} factors) needs the lora_delta_* shaders, which are missing from this build.");
     }
+
+    private static readonly bool s_loraTmpBf16Env = string.Equals(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"), "bf16", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Store the LoRA stage-1 <c>tmp[rows, rank]</c> intermediate as BF16 (2 bytes, widened on read, F32 accumulate) instead of F32 (#2110 evaluation).
+    /// Default off (F32); <c>DOTLLM_LORA_TMP=bf16</c> or this override (tests) turns it on.
+    /// </summary>
+    internal bool? LoraTmpBf16Override { get; set; }
+
+    private bool LoraTmpBf16 => LoraTmpBf16Override ?? s_loraTmpBf16Env;
 
     /// <summary>Device bytes of the factors of the adapter last used (test / reporting seam).</summary>
     internal long LastLoraDeviceBytes { get; private set; }
