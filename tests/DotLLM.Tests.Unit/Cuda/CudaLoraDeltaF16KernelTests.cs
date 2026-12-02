@@ -177,11 +177,11 @@ public sealed unsafe class CudaLoraDeltaF16KernelTests
         Assert.True(ratio <= 1.0, $"error {ratio:F2}x over the length-scaled bound");
 
         // Controls: the same check must reject a dropped scale and a rank loop that stops one short (the test can fail).
+        var noScale = Run(k, stream, c, 1f);
+        Assert.True(WorstRatio(c, noScale, want, mag) > 1.0, "scale-dropped mutant was not detected");
         if (rank > 1)
         {
-            var noScale = Run(k, stream, c, 1f);
             var shortRank = Run(k, stream, c, c.Scale, rankA: rank - 1);
-            Assert.True(WorstRatio(c, noScale, want, mag) > 1.0, "scale-dropped mutant was not detected");
             Assert.True(WorstRatio(c, shortRank, want, mag) > 1.0, "rank-off-by-one mutant was not detected");
         }
 
