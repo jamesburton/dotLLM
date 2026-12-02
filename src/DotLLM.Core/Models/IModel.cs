@@ -115,12 +115,26 @@ public interface IModel : IDisposable
     /// <param name="adapter">
     /// Optional LoRA adapter. When null, behaves byte-equivalently to the
     /// adapter-less <see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?)"/>
-    /// overload (default implementation forwards to it).
+    /// overload (the default implementation forwards to it when null, and throws
+    /// <see cref="NotSupportedException"/> when non-null: a model never silently drops an adapter).
     /// </param>
     /// <returns>Logits tensor of shape [seq, vocab_size] for all input positions.</returns>
     ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
                     IKvCache? kvCache, ILoraAdapter? adapter)
-        => Forward(tokenIds, positions, deviceId, kvCache);
+        => adapter is null
+            ? Forward(tokenIds, positions, deviceId, kvCache)
+            : throw new LoraNotSupportedException(GetType());
+
+    /// <summary>
+    /// True when this model instance applies a runtime LoRA adapter passed to the adapter-aware
+    /// <c>Forward</c> (#2108). The default is <see langword="false"/>, matching the default
+    /// <c>Forward</c>, which throws <see cref="LoraNotSupportedException"/> on a non-null adapter: no
+    /// model silently ignores an adapter. A model that overrides the adapter-aware <c>Forward</c> to
+    /// apply the adapter also overrides this to <see langword="true"/>; engine, server and CLI use it
+    /// to refuse an adapter request up front (HTTP 400 <c>lora_not_supported</c>) instead of failing
+    /// mid-prefill.
+    /// </summary>
+    bool SupportsRuntimeLora => false;
 
     /// <summary>
     /// Runs a forward pass with an explicit attention-mask mode (causal / bidirectional / hybrid).

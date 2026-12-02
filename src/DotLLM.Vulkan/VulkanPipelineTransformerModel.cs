@@ -235,6 +235,10 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
         ArgumentNullException.ThrowIfNull(requests);
         int n = requests.Count;
         if (n == 0) return [];
+        // The two-device pipeline has no LoRA path (#2108): refuse up front instead of running the base model.
+        for (int i = 0; i < n; i++)
+            if (requests[i].Adapter is not null)
+                throw new DotLLM.Core.Lora.LoraNotSupportedException(typeof(VulkanPipelineTransformerModel));
         var results = new ITensor[n];
         if (n == 1)
         {

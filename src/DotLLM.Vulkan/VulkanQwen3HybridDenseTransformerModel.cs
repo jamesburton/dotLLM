@@ -50,6 +50,9 @@ namespace DotLLM.Vulkan;
 /// </remarks>
 public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, IContextLimitable, IVulkanResidualModifierHost
 {
+    /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
+    public bool SupportsRuntimeLora => true;
+
     private readonly VulkanDevice _device;
     internal VulkanDevice Device => _device;
     private readonly bool _ownsDevice;

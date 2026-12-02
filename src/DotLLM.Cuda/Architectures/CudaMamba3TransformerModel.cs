@@ -482,15 +482,14 @@ public sealed unsafe class CudaMamba3TransformerModel : IModel
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
 
-        _context.MakeCurrent();
-
+        // Refuse an adapter BEFORE touching the CUDA context (#2108): a refusal does no device work.
         for (int i = 0; i < requests.Count; i++)
         {
             if (requests[i].Adapter is not null)
-                throw new NotSupportedException(
-                    "CudaMamba3TransformerModel.ForwardBatch does not support LoRA adapters "
-                    + "(no Mamba-3 LoRA path today, matching the CPU host).");
+                throw new DotLLM.Core.Lora.LoraNotSupportedException(typeof(CudaMamba3TransformerModel), "(no Mamba-3 LoRA path today, matching the CPU host).");
         }
+
+        _context.MakeCurrent();
 
         if (requests.Count >= 2)
         {

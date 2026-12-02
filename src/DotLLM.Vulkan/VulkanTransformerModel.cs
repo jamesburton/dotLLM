@@ -58,6 +58,9 @@ namespace DotLLM.Vulkan;
 /// </remarks>
 public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IVulkanResidualModifierHost, DotLLM.Core.Diagnostics.IHiddenStateTapHost
 {
+    /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
+    public bool SupportsRuntimeLora => true;
+
     private readonly VulkanDevice _device;
     private readonly VulkanWeights _weights;
     private readonly VulkanForwardState _state;

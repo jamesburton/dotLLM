@@ -24,6 +24,9 @@ namespace DotLLM.Models.Architectures;
 /// </summary>
 public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotLLM.Core.Diagnostics.IResidualModifierHost, DotLLM.Core.Diagnostics.IHiddenStateTapHost
 {
+    /// <summary>Applies a runtime LoRA adapter (#2108): routed-expert projections only; other adapter entries are skipped (documented partial scope).</summary>
+    public bool SupportsRuntimeLora => true;
+
     private const int Q8_0BlockBytes = QuantFormat.Q8_0BlockBytes;
     private const int Q8_0GroupSize = QuantFormat.LegacyGroupSize;
 

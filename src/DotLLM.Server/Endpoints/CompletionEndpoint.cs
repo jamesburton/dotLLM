@@ -65,9 +65,9 @@ public static class CompletionEndpoint
         {
             adapter = LoraEndpoints.Resolve(request.LoraAdapter, state);
         }
-        catch (LoraAdapterNotFoundException ex)
+        catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException)
         {
-            await SseResponse.WriteOpenAiErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter"));
+            await SseResponse.WriteOpenAiErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter", code: ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : null));
             return;
         }
 

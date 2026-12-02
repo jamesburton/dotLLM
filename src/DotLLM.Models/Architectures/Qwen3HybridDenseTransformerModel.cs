@@ -32,6 +32,9 @@ namespace DotLLM.Models.Architectures;
 /// </summary>
 public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, DotLLM.Core.Diagnostics.IResidualModifierHost, DotLLM.Core.Diagnostics.IHiddenStateTapHost
 {
+    /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
+    public bool SupportsRuntimeLora => true;
+
     private readonly GgufFile? _gguf; // kept alive; null when built from prebuilt weights
     private readonly Qwen3HybridDenseLayerWeights[] _layers;
     private readonly float[] _outputNormWeight;

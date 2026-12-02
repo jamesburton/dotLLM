@@ -80,12 +80,15 @@ public sealed unsafe partial class Inkling2TransformerModel : IInkling2DSparkHos
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
-        => ForwardWithMtp(tokenIds, positions, deviceId, mtpState, lastTokenLogitsOnly: false, recordRows: false);
+        => adapter is not null ? throw RefuseAdapter() : ForwardWithMtp(tokenIds, positions, deviceId, mtpState, lastTokenLogitsOnly: false, recordRows: false);
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState,
                            bool lastTokenLogitsOnly)
-        => ForwardWithMtp(tokenIds, positions, deviceId, mtpState, lastTokenLogitsOnly, recordRows: false);
+        => adapter is not null ? throw RefuseAdapter() : ForwardWithMtp(tokenIds, positions, deviceId, mtpState, lastTokenLogitsOnly, recordRows: false);
+
+    private static NotSupportedException RefuseAdapter()
+        => new("Inkling 2 does not support LoRA adapters (no runtime LoRA path on this architecture); the request would silently run the base model.");
 
     /// <inheritdoc/>
     public bool SupportsRecurrentRowSnapshots => true;

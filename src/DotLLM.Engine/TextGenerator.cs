@@ -411,6 +411,7 @@ public sealed partial class TextGenerator
         CancellationToken cancellationToken = default)
     {
         options ??= new InferenceOptions();
+        LoraAdmission.EnsureSupported(_model, adapter);   // #2108: refuse before any prefill, never run the base model and drop the adapter
 
         int[] promptIds = _tokenizer.Encode(prompt);
         promptIds = ExpandImagePlaceholders(promptIds, options, adapter);
@@ -1056,6 +1057,7 @@ public sealed partial class TextGenerator
         ILoraAdapter? adapter = null)
     {
         options ??= new InferenceOptions();
+        LoraAdmission.EnsureSupported(_model, adapter);   // #2108: refuse before any prefill, never run the base model and drop the adapter
 
         int[] promptIds = _tokenizer.Encode(prompt);
         promptIds = ExpandImagePlaceholders(promptIds, options, adapter);

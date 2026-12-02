@@ -32,6 +32,9 @@ internal delegate void Qwen4ExpTraceSink(string name, ReadOnlySpan<float> data, 
 /// </remarks>
 public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
 {
+    /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
+    public bool SupportsRuntimeLora => true;
+
     private readonly record struct MatRef(nint Ptr, QuantizationType Qt, int In, int Out);
 
     private sealed class GrWeights

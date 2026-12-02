@@ -1827,15 +1827,17 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
     /// <inheritdoc/>
     /// <remarks>
-    /// Issue #493: this model has neither LoRA nor MTP support, so both extra arguments are
-    /// ignored (per the <see cref="IModel"/> contract) and the hint is honoured regardless. The
-    /// override exists because the interface default drops the hint whenever an adapter is
-    /// non-null, which a LoRA-configured <c>TextGenerator</c> would hit on every prefill.
+    /// Issue #493: this model has no MTP support, so the MTP state is ignored (per the
+    /// <see cref="IModel"/> contract) and the hint is honoured. It has no LoRA path either (#2108):
+    /// a non-null adapter is REFUSED, never silently dropped (this method used to discard it).
+    /// The CPU sibling applies routed-expert LoRA; CUDA parity is a tracked gap.
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter,
                            IMtpState? mtpState, bool lastTokenLogitsOnly)
-        => Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);
+        => adapter is null
+            ? Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly)
+            : throw new DotLLM.Core.Lora.LoraNotSupportedException(typeof(CudaQwen3MoeHybridTransformerModel), "The CPU model applies routed-expert LoRA; CUDA has no path yet (#2108).");
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
