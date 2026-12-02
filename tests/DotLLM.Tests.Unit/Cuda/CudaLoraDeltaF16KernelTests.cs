@@ -281,6 +281,102 @@ public sealed unsafe class CudaLoraDeltaF16KernelTests
         Assert.True(truncDiffers >= 3, $"the data must distinguish truncation from RNE (only {truncDiffers} values differ)");
     }
 
+    /// <summary>
+    /// Element-wise check of the BF16-tmp output against an exact host emulation of the same arithmetic: tmp = RNE_bf16(double sum), y = y0 + scale * sum_r A tmp,
+    /// on Bonsai-sized shapes with heavy-tailed activations (outlier channels) and a cancelling y0 (so the result is tiny next to the delta, as in the real
+    /// adapter, where |r.y| drops from 0.5 to 0.001). Allowed error = the F32 accumulation bound + one BF16 ulp of tmp only where the F32 sum sits within its own
+    /// accumulation error of a rounding boundary (the host and GPU sums can then legitimately round to neighbouring BF16 values). A stride / offset / rounding
+    /// bug fails this on real shapes; the F32-tmp output is checked against the F32 bound on the same data. Both modes are also compared with each other: their
+    /// difference must be explained by BF16 rounding of tmp (|d| &lt;= 2^-8 sum|A tmp| scale), never more.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(1, 5120, 5120, 1)]       // decode, attn / ssm out
+    [InlineData(1, 17408, 5120, 1)]      // decode, ffn_down
+    [InlineData(12, 17408, 5120, 1)]     // 12-row prefill, ffn_down
+    [InlineData(12, 5120, 17408, 1)]     // 12-row prefill, gate/up
+    [InlineData(4, 5120, 6144, 32)]
+    [InlineData(9, 17408, 5120, 32)]
+    public void FusedKernel_Bf16Tmp_MatchesHostBf16Emulation_Elementwise(int rows, int inDim, int outDim, int rank)
+    {
+        Skip.IfNot(IsCudaDriverPresent(), "No CUDA GPU available");
+        string? ptx = FindPtxDir();
+        Skip.If(ptx is null, "lora_delta_f16.ptx not found");
+        using var ctx = CudaContext.Create(0);
+        using var stream = CudaStream.Create();
+        using var k = new CudaKernels(ptx!);
+        Skip.IfNot(k.HasLoraDeltaF16, "lora_delta_f16 not loaded");
+
+        var rng = new Random(2110 + rows * 7 + rank);
+        double Gauss() { double u1 = 1.0 - rng.NextDouble(), u2 = rng.NextDouble(); return Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2 * Math.PI * u2); }
+        var c = new Case { Rows = rows, In = inDim, Out = outDim, Rank = rank, Scale = 1.7f };
+        c.X = new float[rows * inDim];
+        for (int i = 0; i < c.X.Length; i++) c.X[i] = (float)(Gauss() * (rng.NextDouble() < 0.01 ? 40.0 : 1.0));   // outlier channels
+        c.B = new Half[rank * inDim];
+        for (int i = 0; i < c.B.Length; i++) c.B[i] = (Half)(float)(Gauss() / Math.Sqrt(inDim));
+        c.A = new Half[outDim * rank];
+        for (int i = 0; i < c.A.Length; i++) c.A[i] = (Half)(float)(Gauss() / Math.Sqrt(rank));
+        c.Y0 = new float[rows * outDim];
+
+        // Host: exact tmp (double), and the delta it produces, then a y0 that cancels the F32 delta (leaves a small residual).
+        var tmp = new double[rows * rank];
+        var tmpMag = new double[rows * rank];
+        for (int t = 0; t < rows; t++)
+            for (int r = 0; r < rank; r++)
+            {
+                double sum = 0, mg = 0;
+                for (int kk = 0; kk < inDim; kk++) { double pr = (double)(float)c.B[r * inDim + kk] * c.X[t * inDim + kk]; sum += pr; mg += Math.Abs(pr); }
+                tmp[t * rank + r] = sum; tmpMag[t * rank + r] = mg;
+            }
+        for (int t = 0; t < rows; t++)
+            for (int m = 0; m < outDim; m++)
+            {
+                double d = 0; for (int r = 0; r < rank; r++) d += (float)c.A[m * rank + r] * tmp[t * rank + r];
+                c.Y0[t * outDim + m] = (float)(-c.Scale * d + 1e-3 * Gauss());
+            }
+
+        var f32 = Run(k, stream, c, c.Scale);
+        var bf = Run(k, stream, c, c.Scale, tmpBf16: true);
+        double eps = Math.Pow(2, -24);
+        double worstBf = 0, worstF32 = 0, worstDiff = 0, deltaMax = 0;
+        int nearTies = 0;
+        for (int t = 0; t < rows; t++)
+        {
+            var bfTmp = new double[rank]; var tieUlp = new double[rank];
+            for (int r = 0; r < rank; r++)
+            {
+                double tv = tmp[t * rank + r], slack = 4 * eps * Math.Sqrt(inDim) * tmpMag[t * rank + r];
+                float center = Bf16Rne((float)tv), lo = Bf16Rne((float)(tv - slack)), hi = Bf16Rne((float)(tv + slack));
+                bfTmp[r] = center;
+                if (lo != center || hi != center) { tieUlp[r] = Math.Abs((double)hi - lo); nearTies++; }
+            }
+            for (int m = 0; m < outDim; m++)
+            {
+                int i = t * outDim + m;
+                double want = c.Y0[i], wantF32 = c.Y0[i], mag = 0, aTmp = 0, flip = 0;
+                for (int r = 0; r < rank; r++)
+                {
+                    double a = (float)c.A[m * rank + r];
+                    want += c.Scale * a * bfTmp[r]; wantF32 += c.Scale * a * tmp[t * rank + r];
+                    mag += Math.Abs(c.Scale * a) * Math.Abs(tmp[t * rank + r]);
+                    aTmp += Math.Abs(c.Scale * a) * Math.Abs(tmp[t * rank + r]);
+                    flip += Math.Abs(c.Scale * a) * tieUlp[r];
+                }
+                double magMag = mag;
+                double allowedBf = 4 * eps * (Math.Sqrt(inDim) + rank) * (magMag + Math.Abs(c.Y0[i])) + 2 * eps * Math.Abs(want) + flip + 1e-30;
+                worstBf = Math.Max(worstBf, Math.Abs(bf[i] - want) / allowedBf);
+                double allowedF32 = 4 * eps * (Math.Sqrt(inDim) + rank) * (magMag + Math.Abs(c.Y0[i])) + 2 * eps * Math.Abs(wantF32) + 1e-30;
+                worstF32 = Math.Max(worstF32, Math.Abs(f32[i] - wantF32) / allowedF32);
+                double dAllowed = Math.Pow(2, -8) * aTmp + allowedF32;
+                worstDiff = Math.Max(worstDiff, Math.Abs(bf[i] - f32[i]) / dAllowed);
+                deltaMax = Math.Max(deltaMax, Math.Abs(bf[i] - f32[i]));
+            }
+        }
+        _out.WriteLine($"rows={rows} in={inDim} out={outDim} rank={rank}: BF16 vs host-BF16-emulation worst error/allowed {worstBf:F3}; F32 vs host worst {worstF32:F3}; BF16-vs-F32 worst diff/(2^-8 sum|A tmp|) {worstDiff:F3}, max|diff| {deltaMax:E2}; near-tie tmp {nearTies}");
+        Assert.True(worstF32 <= 1.0, "F32-tmp output over its accumulation bound");
+        Assert.True(worstBf <= 1.0, "BF16-tmp output differs from the host BF16 emulation beyond rounding-boundary flips: a store / load / stride bug");
+        Assert.True(worstDiff <= 1.0, "BF16 vs F32 tmp differ by more than one BF16 rounding of tmp can explain");
+    }
+
     [SkippableFact]
     public void FusedKernel_AccumulatesOntoExistingY_WithNegativeScale()
     {

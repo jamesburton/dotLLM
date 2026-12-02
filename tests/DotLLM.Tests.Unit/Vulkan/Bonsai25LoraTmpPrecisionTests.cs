@@ -59,7 +59,7 @@ public sealed class Bonsai25LoraTmpPrecisionTests : IClassFixture<Bonsai25ImageL
                     var off = Drive(null, bf16: false, f32.Greedy);
                     double klBf = MaxKl(f32, bf), absBf = MaxAbs(f32, bf), klNoise = MaxKl(f32, f32Again), effect = MaxKl(off, f32);
                     int agree = Enumerable.Range(0, f32.Logits.Length).Count(s => Bonsai25ImageLoraTests.Argmax(f32.Logits[s]) == Bonsai25ImageLoraTests.Argmax(bf.Logits[s]));
-                    _out.WriteLine($"{name} {(image ? "image" : "text ")}: BF16-tmp vs F32-tmp max KL {klBf:E2}, max|dlogit| {absBf:E2}, argmax agree {agree}/{f32.Logits.Length}; F32 rerun noise KL {klNoise:E2}; adapter effect KL(off||on) {effect:E2}");
+                    _out.WriteLine($"{name} {(image ? "image" : "text ")}: BF16-tmp vs F32-tmp max KL {klBf:E2}, max|dlogit| {absBf:E2}, argmax agree {agree}/{f32.Logits.Length}; per-stage KL {string.Join(" ", Enumerable.Range(0, f32.Logits.Length).Select(s => Bonsai25ImageLoraTests.Kl(f32.Logits[s], bf.Logits[s]).ToString("E1")))}; F32 rerun noise KL {klNoise:E2}; adapter effect KL(off||on) {effect:E2}");
                     if (klBf >= 3e-3) failures.Add($"{name} {(image ? "image" : "text")}: KL {klBf:E2}");
                     Assert.True(effect > 100 * Math.Max(klNoise, 1e-12) || effect > 1e-4, $"{name}: the adapter must visibly act (control)");
                 }

@@ -790,9 +790,21 @@ bytes only (and the 2.5 KB .. 512 KB scratch). The Vulkan scratch is now allocat
 per-row scale) was not tried: at decode the whole scratch is 1-64 B (rank 1-32), so there is no byte to save, and an 8-bit store would add a scale pass
 and a 2^-4-class rounding to every site for no measurable gain.
 
-CUDA arm: the same option is in the CUDA kernels (`tmpBf16`); `CudaLoraDeltaF16KernelTests.FusedKernel_Bf16Tmp_*` bounds the kernel error by one BF16
-rounding per `tmp` element (2^-8 relative, `sum_r |A||tmp|`) and `Cuda_Bf16Tmp_VsF32Tmp_KlLogitDeltaAndDecodeTime` reports the model-level KL /
-|dlogit| / decode time. **Pending the framework RTX 3060 run**; if CUDA BF16 is not lossless the default is revisited.
+CUDA arm (RTX 3060, framework, head 6e5bf673; real checkpoint, AtomicChat rank-1 adapter, teacher-forced, BF16 tmp vs F32 tmp): image max KL **1.08e-3**, max |dlogit| 0.47;
+text max KL **2.13e-3**, max |dlogit| 0.39 (text per stage 2.1e-3 1.1e-4 2.0e-6 2.3e-7 1.2e-4); F32 rerun KL 0. That is about 1000x the Vulkan figures and near the 3e-3 parity
+bound. Decode time is the same (28.8 ms/token both), so on CUDA BF16 buys only bytes. **The default is under review.**
+
+Why CUDA and Vulkan differ (investigation, 2026-12-02). The CUDA kernel arithmetic is correct: the exact-RNE test, the one-hot packing test and the random-data
+bound test pass on the 3060, and `FusedKernel_Bf16Tmp_MatchesHostBf16Emulation_Elementwise` checks the output element by element against a host emulation on Bonsai
+shapes with outlier activations and a cancelling y0. The model-level KL is a property of this adapter on this checkpoint at the first stage, not of the kernel. A CPU
+reference with no GPU involved (`Bonsai25LoraTmpBf16CpuReferenceTests`: scalar delta, tmp optionally rounded to BF16 with RNE, everything else identical, text prompt)
+gives BF16 vs F32 tmp max KL 3.4e-4 / max |dlogit| 0.30 (per stage 3.4e-4 1.6e-4 2.6e-6 3.0e-8 8.3e-5), the same stage pattern as CUDA. The same CPU test shows that merely
+changing the F32 summation order of tmp (scalar sequential vs the vectorised CPU kernel) already moves the logits by KL 1.9e-4 / |dlogit| 0.22, and CUDA-vs-CPU parity
+sits at 2.6e-4 .. 3.3e-4: the first stage is sensitive to relative errors of about 1e-3 in tmp (the adapter cancels a 0.5 component down to 0.001, and `x.B` sums with
+outlier channels carry cancellation), which is the size of one BF16 rounding (2^-9). Vulkan's 4.7e-7 at the same stage is therefore the outlier, not CUDA's figure,
+and it is not explained: BF16 is active in the Vulkan prefill (stage-0 KL 4.7e-7, not 0), the tmp rounding is the same RNE, so the low sensitivity must come from
+something else in the Vulkan forward (an F16 activation site absorbing the delta is the first suspect). Until that is understood the Vulkan figures should not be read as
+evidence that BF16 tmp is lossless in general.
 
 ## 6. Decision table: CLAUDE.md rule → evidence
 

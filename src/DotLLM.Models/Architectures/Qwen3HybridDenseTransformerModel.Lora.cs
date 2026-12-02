@@ -26,6 +26,46 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
 
     internal LoraMutant LoraMut { get; set; }
 
+    /// <summary>Measurement seam (#2110): 0 = the normal CPU delta, 1 = scalar delta with F32 tmp (control), 2 = scalar delta with the stage-1 tmp rounded to BF16 (RNE) like the GPU kernels.</summary>
+    internal int LoraTmpEmulation { get; set; }
+
+    private static float Bf16Rne(float v)
+    {
+        if (float.IsNaN(v)) return v;
+        uint u = BitConverter.SingleToUInt32Bits(v);
+        if ((u & 0x7F800000u) == 0x7F800000u) return v;
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return BitConverter.UInt32BitsToSingle(u & 0xFFFF0000u);
+    }
+
+    private static float LoraW(nint h, LoraWeightDType dt, long i) => dt switch
+    {
+        LoraWeightDType.F16 => (float)((Half*)h)[i],
+        LoraWeightDType.BF16 => BitConverter.UInt32BitsToSingle((uint)((ushort*)h)[i] << 16),
+        _ => ((float*)h)[i],
+    };
+
+    private void ApplyLoraTmpEmulated(float* x, LoraLayerWeights w, float* y, int seqLen, int inDim, int outDim, int rank, float scale)
+    {
+        bool round = LoraTmpEmulation == 2;
+        var tmp = new float[rank];
+        for (int t = 0; t < seqLen; t++)
+        {
+            for (int r = 0; r < rank; r++)
+            {
+                float acc = 0;
+                for (int i = 0; i < inDim; i++) acc += x[(long)t * inDim + i] * LoraW(w.BHandle, w.WeightDType, (long)r * inDim + i);
+                tmp[r] = round ? Bf16Rne(acc) : acc;
+            }
+            for (int o = 0; o < outDim; o++)
+            {
+                float d = 0;
+                for (int r = 0; r < rank; r++) d += LoraW(w.AHandle, w.ResolvedAWeightDType, (long)o * rank + r) * tmp[r];
+                y[(long)t * outDim + o] += scale * d;
+            }
+        }
+    }
+
     /// <summary>Test seam: called with (layer, proj, y, seqLen, outDim, afterDelta) around every applied delta, to observe the projection output without and with it.</summary>
     internal Action<int, string, nint, int, int, bool>? LoraSiteTap { get; set; }
 
@@ -90,6 +130,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
         if (a.GetLayerWeights(layer, proj) is not { } w) return;
         float scale = a.Alpha / a.Rank;
         LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, false);
+        if (LoraTmpEmulation != 0) { ApplyLoraTmpEmulated(x, w, y, seqLen, inDim, outDim, a.Rank, scale); LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, true); return; }
         int passes = LoraMut == LoraMutant.ApplyTwice ? 2 : 1;
         for (int p = 0; p < passes; p++)
         {
