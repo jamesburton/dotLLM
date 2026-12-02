@@ -5697,7 +5697,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     private static bool CanNarrowGatePair(GgufDataBase dataBase, GgufTensorDescriptor alpha, GgufTensorDescriptor beta)
     {
         static GdnGateNarrowing.GateTensor Of(GgufDataBase db, GgufTensorDescriptor d)
-            => new(d.QuantizationType, d.Shape[0], GdnGateBf16NarrowEnabled ? db.Of(d) : 0, d.Shape.ElementCount);
+            => GdnGateNarrowing.GateOf(d, GdnGateBf16NarrowEnabled ? db.Of(d) : 0);
         if (!GdnGateBf16NarrowEnabled) return false;
         return GdnGateNarrowing.CanNarrowPair(true, Of(dataBase, alpha), Of(dataBase, beta));
     }

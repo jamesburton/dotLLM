@@ -1,7 +1,9 @@
 using System.Runtime.InteropServices;
 using DotLLM.Core.Configuration;
 using DotLLM.Cuda.Architectures;
+using DotLLM.Core.Tensors;
 using DotLLM.Models.Architectures;
+using DotLLM.Models.Gguf;
 using Xunit;
 
 namespace DotLLM.Tests.Unit.Cuda;
@@ -86,5 +88,44 @@ public sealed unsafe class CudaGdnGateNarrowingPolicyTests
         Assert.Equal(expected, CudaQwen3HybridDenseTransformerModel.GdnGateBf16NarrowEnabled);
         if (Environment.GetEnvironmentVariable(Var) is null)
             Assert.False(CudaQwen3MoeHybridTransformerModel.GdnGateBf16NarrowEnabled);
+    }
+
+    // ── GGUF upload path (#2089 review): the descriptor -> policy / upload-argument construction both hosts share ──
+
+    private static GgufTensorDescriptor Desc(int shape0, int shape1, QuantizationType qt = QuantizationType.F32)
+        => new("blk.0.ssm_alpha.weight", new TensorShape(shape0, shape1), qt, 0);
+
+    /// <summary>The row length the policy sees is the contraction dim Shape[0], never the output rows Shape[1]; the element count is the product.</summary>
+    [Fact]
+    public void GateOf_UsesShape0AsTheRowLength()
+    {
+        var g = GdnGateNarrowing.GateOf(Desc(64, 4), 0x1000);
+        Assert.Equal(64, g.RowLength);
+        Assert.Equal(256, g.ElementCount);
+        Assert.Equal(QuantizationType.F32, g.Qt);
+        Assert.Equal(0x1000, g.HostPtr);
+    }
+
+    /// <summary>Upload dimensions are (m = Shape[1], k = Shape[0]): swapped, an upload would size the device buffer from the wrong row length.</summary>
+    [Fact]
+    public void UploadDims_AreOutputRowsThenContractionDim()
+    {
+        Assert.Equal((4, 64), GdnGateNarrowing.UploadDims(Desc(64, 4)));
+        Assert.Equal((64, 4), GdnGateNarrowing.UploadDims(Desc(4, 64)));
+    }
+
+    /// <summary>
+    /// End to end through the construction the hosts use: an even contraction dim with an ODD output-row count narrows; the swapped shape (odd Shape[0]) must
+    /// not. A host that read Shape[1] for the row length would decide the opposite on both.
+    /// </summary>
+    [Fact]
+    public void RowLengthParity_IsDecidedFromShape0_NotShape1()
+    {
+        using var a = new Gate(64, true); using var b = new Gate(64, true);
+        // Shape [32, 2]: even K = 32, rows 2 -> narrows. Shape [2, 32] is also even; use an odd count to separate the axes: [31, 2] (odd K) vs [2, 31] (even K).
+        using var odd = new Gate(62, true); using var odd2 = new Gate(62, true);
+        Assert.False(GdnGateNarrowing.CanNarrowPair(true, GdnGateNarrowing.GateOf(Desc(31, 2), odd.Ptr), GdnGateNarrowing.GateOf(Desc(31, 2), odd2.Ptr)));
+        Assert.True(GdnGateNarrowing.CanNarrowPair(true, GdnGateNarrowing.GateOf(Desc(2, 31), odd.Ptr), GdnGateNarrowing.GateOf(Desc(2, 31), odd2.Ptr)));
+        Assert.True(GdnGateNarrowing.CanNarrowPair(true, GdnGateNarrowing.GateOf(Desc(32, 2), a.Ptr), GdnGateNarrowing.GateOf(Desc(32, 2), b.Ptr)));
     }
 }

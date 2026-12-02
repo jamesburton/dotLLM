@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using DotLLM.Core.Configuration;
+using DotLLM.Models.Gguf;
 
 namespace DotLLM.Models.Architectures;
 
@@ -35,6 +36,21 @@ public static class GdnGateNarrowing
     /// <param name="HostPtr">Host pointer to the raw tensor bytes.</param>
     /// <param name="ElementCount">Total element count.</param>
     public readonly record struct GateTensor(QuantizationType Qt, int RowLength, nint HostPtr, long ElementCount);
+
+    /// <summary>
+    /// The policy's view of a GGUF gate tensor: the row length is the contraction dim <c>Shape[0]</c> (never <c>Shape[1]</c>, the output rows). Shared by the
+    /// dense and MoE CUDA hosts so a swapped dimension is caught by one test (#2089).
+    /// </summary>
+    /// <param name="desc">The gate tensor descriptor.</param>
+    /// <param name="hostPtr">Host pointer to its bytes (0 when the narrowing switch is off and the scan is skipped).</param>
+    /// <returns>The tensor as the policy sees it.</returns>
+    public static GateTensor GateOf(in GgufTensorDescriptor desc, nint hostPtr)
+        => new(desc.QuantizationType, desc.Shape[0], hostPtr, desc.Shape.ElementCount);
+
+    /// <summary>Upload dimensions of a gate tensor: output rows <c>Shape[1]</c> and contraction dim <c>Shape[0]</c>, in the (m, k) order the upload helpers take.</summary>
+    /// <param name="desc">The gate tensor descriptor.</param>
+    /// <returns>(m, k).</returns>
+    public static (int M, int K) UploadDims(in GgufTensorDescriptor desc) => (desc.Shape[1], desc.Shape[0]);
 
     /// <summary>
     /// CUDA narrowing policy (#2082, #2089), shared by the dense and MoE hybrid hosts: true when narrowing is <paramref name="enabled"/> and BOTH gates

@@ -1682,10 +1682,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         nint gateDevice = UploadRawTensor(dataBase, gateDesc, allocs);
         // #2089 (#2082): opt-in narrowing of exactly-BF16 F32 gates, both or neither (GemmGdnGateBf16 serves the pair).
         bool gatesNarrowed = GdnGateNarrowing.CanNarrowPair(GdnGateBf16NarrowEnabled,
-            new(alphaDesc.QuantizationType, alphaDesc.Shape[0], GdnGateBf16NarrowEnabled ? dataBase.Of(alphaDesc) : 0, alphaDesc.Shape.ElementCount),
-            new(betaDesc.QuantizationType, betaDesc.Shape[0], GdnGateBf16NarrowEnabled ? dataBase.Of(betaDesc) : 0, betaDesc.Shape.ElementCount));
-        nint alphaDevice = UploadGdnGate(dataBase.Of(alphaDesc), alphaDesc.Shape[1], alphaDesc.Shape[0], alphaDesc.QuantizationType, gatesNarrowed, allocs, out var alphaQt);
-        nint betaDevice = UploadGdnGate(dataBase.Of(betaDesc), betaDesc.Shape[1], betaDesc.Shape[0], betaDesc.QuantizationType, gatesNarrowed, allocs, out var betaQt);
+            GdnGateNarrowing.GateOf(alphaDesc, GdnGateBf16NarrowEnabled ? dataBase.Of(alphaDesc) : 0),
+            GdnGateNarrowing.GateOf(betaDesc, GdnGateBf16NarrowEnabled ? dataBase.Of(betaDesc) : 0));
+        var (alphaM, alphaK) = GdnGateNarrowing.UploadDims(alphaDesc);
+        var (betaM, betaK) = GdnGateNarrowing.UploadDims(betaDesc);
+        nint alphaDevice = UploadGdnGate(dataBase.Of(alphaDesc), alphaM, alphaK, alphaDesc.QuantizationType, gatesNarrowed, allocs, out var alphaQt);
+        nint betaDevice = UploadGdnGate(dataBase.Of(betaDesc), betaM, betaK, betaDesc.QuantizationType, gatesNarrowed, allocs, out var betaQt);
         nint outDevice = UploadRawTensor(dataBase, outDesc, allocs);
 
         // Conv1d weight — F32 [DConv, convDim]; CPU oracle host-dequants then we H2D.
