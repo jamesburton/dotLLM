@@ -3083,7 +3083,9 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
                 m: _weights.OutputOutputDim, k: _weights.OutputInputDim, n: headRows, tokenBase: r0, tokenCount: len);
             if (r0 + len >= headRows) break;
             KernelSupport.ComputeToHostBarrier(cmdBuf);
+            long headSubmitStart = Stopwatch.GetTimestamp();
             _submit.SubmitAndWait();
+            NoteSubmissionSeconds(Stopwatch.GetElapsedTime(headSubmitStart).TotalSeconds);
             _submit.Begin();
             cmdBuf = _submit.CommandBuffer;
             KernelSupport.HostToComputeBarrier(cmdBuf);
@@ -3125,15 +3127,25 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         for (int r0 = 0; r0 < seqLen; r0 += per)
         {
             int len = Math.Min(per, seqLen - r0);
+            // Submit what is already recorded before the first slice too (the layer's token mixer, or the previous projection's last slice): measured at
+            // 1024 rows the mixer alone is ~0.6 s, so a slice riding in its submission pushed it toward the limit.
+            if (r0 == 0) SubmitAndReopen(ref cmdBuf);
             _kernels.MatMulPTQ1_0Gemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen, tokenBase: r0, tokenCount: len);
             if (r0 + len >= seqLen) break;
-            KernelSupport.ComputeToHostBarrier(cmdBuf);
-            _submit.SubmitAndWait();
-            _submit.Begin();
-            cmdBuf = _submit.CommandBuffer;
-            KernelSupport.HostToComputeBarrier(cmdBuf);
-            Ptq1GemmSliceSubmissions++;
+            SubmitAndReopen(ref cmdBuf);
         }
+    }
+
+    private void SubmitAndReopen(ref nint cmdBuf)
+    {
+        KernelSupport.ComputeToHostBarrier(cmdBuf);
+        long submitStart = Stopwatch.GetTimestamp();
+        _submit.SubmitAndWait();
+        NoteSubmissionSeconds(Stopwatch.GetElapsedTime(submitStart).TotalSeconds);
+        _submit.Begin();
+        cmdBuf = _submit.CommandBuffer;
+        KernelSupport.HostToComputeBarrier(cmdBuf);
+        Ptq1GemmSliceSubmissions++;
     }
 
     /// <summary>

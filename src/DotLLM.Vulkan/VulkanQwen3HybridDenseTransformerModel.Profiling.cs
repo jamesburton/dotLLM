@@ -132,6 +132,19 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     /// <summary>Test hook: layer submissions the last forward or batch made.</summary>
     internal int LastForwardLayerSubmissionsForTest { get; private set; }
 
+    private double _longestSubmitSeconds;
+
+    /// <summary>Test / proof hook (#2109): longest single submission wall time (submit and wait) since <see cref="ResetLongestSubmissionForTest"/>, layer, FFN GEMM slice and LM-head slice alike.</summary>
+    internal double LongestSubmissionSecondsForTest => _longestSubmitSeconds;
+
+    /// <summary>Clears <see cref="LongestSubmissionSecondsForTest"/>.</summary>
+    internal void ResetLongestSubmissionForTest() => _longestSubmitSeconds = 0;
+
+    private void NoteSubmissionSeconds(double seconds)
+    {
+        if (seconds > _longestSubmitSeconds) _longestSubmitSeconds = seconds;
+    }
+
     /// <summary>Test hook: row-slice forwards <see cref="ForwardInRowSlices"/> ran.</summary>
     internal int RowSliceForwardsForTest { get; private set; }
 
@@ -250,6 +263,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         {
             _submissions++;
             if (seconds > _longest) _longest = seconds;
+            model.NoteSubmissionSeconds(seconds);
             if (Budgeted) model._submitBudget.Observe(_openDense, _openAttention, seconds);
             _openDense = 0;
             _openAttention = 0;
