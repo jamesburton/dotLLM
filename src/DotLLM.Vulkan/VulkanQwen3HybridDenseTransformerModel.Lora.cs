@@ -29,20 +29,25 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
             ?? throw new NotSupportedException($"Vulkan LoRA ({f} factors) needs the lora_delta_* shaders, which are missing from this build.");
     }
 
-    private static readonly bool s_loraTmpBf16Env = string.Equals(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"), "bf16", StringComparison.OrdinalIgnoreCase);
+    // LoRA stage-1 tmp[rows, rank] storage (#2110): BF16 by default (2 bytes, widened on read, F32 accumulate; Vulkan max KL 2.8e-6 vs F32 tmp, docs/PRECISION.md).
+    // DOTLLM_LORA_TMP=f32 opts out to F32 tmp (the measurement control).
+    private static readonly bool s_loraTmpBf16Env = !string.Equals(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"), "f32", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Store the LoRA stage-1 <c>tmp[rows, rank]</c> intermediate as BF16 (2 bytes, widened on read, F32 accumulate) instead of F32 (#2110 evaluation).
-    /// Default off (F32); <c>DOTLLM_LORA_TMP=bf16</c> or this override (tests) turns it on.
+    /// Default on (BF16, F16/BF16 factors only; F32 factors keep F32 tmp); <c>DOTLLM_LORA_TMP=f32</c> or this override (tests) turns it off.
     /// </summary>
     internal bool? LoraTmpBf16Override { get; set; }
 
     private bool LoraTmpBf16 => LoraTmpBf16Override ?? s_loraTmpBf16Env;
 
+    /// <summary>Bytes per tmp element for an adapter stored as <paramref name="f"/> under the current mode.</summary>
+    private int LoraTmpElemBytes(VulkanLoraAdapter.FactorFormat f) => LoraTmpBf16 && f != VulkanLoraAdapter.FactorFormat.F32 ? sizeof(ushort) : sizeof(float);
+
     /// <summary>Device bytes of the factors of the adapter last used (test / reporting seam).</summary>
     internal long LastLoraDeviceBytes { get; private set; }
     private VulkanDevice.Buffer? _loraTmp;
-    private long _loraTmpFloats;
+    private long _loraTmpBytes;
     private ILoraAdapter? _loraValidated;
 
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
@@ -60,11 +65,12 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
             throw new NotSupportedException($"Vulkan Qwen3.5 hybrid LoRA supports rank <= {LoraDeltaGemvFusedF32Kernel.MaxRank}; adapter '{adapter.Name}' has rank {vk.Rank}.");
         long needed = (long)tokenIds.Length * vk.Rank;
         bool changed = _loraCache.Count != before;
-        if (_loraTmp is null || _loraTmpFloats < needed)
+        long neededBytes = needed * LoraTmpElemBytes(vk.Format);
+        if (_loraTmp is null || _loraTmpBytes < neededBytes)
         {
             _loraTmp?.Dispose();
-            _loraTmp = _device.AllocateDeviceLocal(needed * sizeof(float));
-            _loraTmpFloats = needed;
+            _loraTmp = _device.AllocateDeviceLocal(neededBytes);
+            _loraTmpBytes = neededBytes;
             changed = true;
         }
         if (changed) { InvalidateDescriptorCaches(); foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); }   // a recycled buffer handle must not bind a stale set

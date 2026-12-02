@@ -20,8 +20,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
 {
     private ILoraAdapter? _lora;
     private CudaLoraWeightsF16? _loraWeights;
-    private nint _loraTmp;            // [rows, rank] F32
-    private long _loraTmpFloats;
+    private nint _loraTmp;            // [rows, rank], BF16 (default) or F32
+    private long _loraTmpBytes;
     private ILoraAdapter? _loraValidated;
 
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
@@ -41,11 +41,12 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
             DeviceAllocEpoch++;   // a graph captured ahead baked the old factor pointers
         }
         long need = (long)tokenIds.Length * adapter.Rank;
-        if (_loraTmp == 0 || _loraTmpFloats < need)
+        long needBytes = need * (LoraTmpBf16 ? sizeof(ushort) : sizeof(float));
+        if (_loraTmp == 0 || _loraTmpBytes < needBytes)
         {
             if (_loraTmp != 0) CudaDriverApi.cuMemFree_v2(_loraTmp);
-            CudaDriverApi.cuMemAlloc_v2(out _loraTmp, (nuint)(need * sizeof(float))).ThrowOnError();
-            _loraTmpFloats = need;
+            CudaDriverApi.cuMemAlloc_v2(out _loraTmp, (nuint)needBytes).ThrowOnError();
+            _loraTmpBytes = needBytes;
             DeviceAllocEpoch++;
         }
         _lora = adapter;
@@ -107,11 +108,13 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
             _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmp, y, seqLen, inDim, outDim, rank, scale, _stream.Handle, rankA, LoraTmpBf16);
     }
 
-    private static readonly bool s_loraTmpBf16Env = string.Equals(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"), "bf16", StringComparison.OrdinalIgnoreCase);
+    // LoRA stage-1 tmp[rows, rank] storage (#2110): BF16 by default (2 bytes, widened on read, F32 accumulate; Vulkan max KL 2.8e-6 vs F32 tmp, docs/PRECISION.md).
+    // DOTLLM_LORA_TMP=f32 opts out to F32 tmp (the measurement control).
+    private static readonly bool s_loraTmpBf16Env = !string.Equals(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"), "f32", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Store the stage-1 <c>tmp[rows, rank]</c> as BF16 (2 bytes, widened on read, F32 accumulate) instead of F32 (#2110 evaluation). Default off (F32);
-    /// <c>DOTLLM_LORA_TMP=bf16</c> or this override (tests) turns it on. Part of the captured graph body, so a change takes effect on the next capture
+    /// Store the stage-1 <c>tmp[rows, rank]</c> as BF16 (2 bytes, widened on read, F32 accumulate) instead of F32 (#2110 evaluation). Default on (BF16);
+    /// <c>DOTLLM_LORA_TMP=f32</c> or this override (tests) turns it off. Part of the captured graph body, so a change takes effect on the next capture
     /// (the ahead capture is invalidated when it flips).
     /// </summary>
     internal bool? LoraTmpBf16Override { get; set; }

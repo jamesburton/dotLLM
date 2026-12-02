@@ -761,6 +761,37 @@ Residual F32 cost (inventory V5): the partial scratch is still **allocated** at 
 passes, `numHeads x 256 x 256 x 4 B` = 8.4 MB at 32 query heads, one buffer for all layers; the v2 F16 pass uses about 0.66 MB of
 it. A separately sized F16 buffer when v2 is the only consumer is the follow-up.
 
+### E22 - LoRA stage-1 `tmp[rows, rank]`, F32 vs BF16 (#2110; James 2026-12-02: BF16 default, `DOTLLM_LORA_TMP=f32` opts out)
+
+The fused low-rank LoRA delta is two launches, `tmp[t, r] = sum_k B[r, k] x[t, k]` (K = in, 5,120 .. 17,408) then
+`y[t, m] += scale * sum_r A[m, r] tmp[t, r]`. The factors are F16 (read directly, widened in registers) and every sum accumulates in
+F32; the only stored partial is `tmp`. It is stored as **BF16** (round to nearest even, widened on read), `rows * rank * 2` bytes: 2 B at
+decode with rank 1, 64 B at rank 32, 256 KB for a 4096-row prefill at rank 32. BF16 rather than F16 because the 17k-term `x.B` sums can
+leave the F16 range; BF16 keeps the F32 exponent. F32 `tmp` is the control (`DOTLLM_LORA_TMP=f32`). F32-factor adapters (a measurement
+control on Vulkan) keep F32 `tmp`.
+
+Vulkan arm (Strix 8060S, Bonsai 2.5 27B PQ2_0-mtp, same kernels except the `tmp` storage, teacher-forced over the F32 run's greedy tokens, 5 stages per
+cell; `Bonsai25LoraTmpPrecisionTests`). The real AtomicChat adapter is rank 1; the synthetic adapters are all-site, rank 16 / 32, so the `x.B` sums are
+long and O(1):
+
+| adapter, prompt | KL(F32 tmp, BF16 tmp) max | max abs dlogit | argmax | adapter effect KL(off, on) |
+|---|---|---|---|---|
+| AtomicChat r1, image | 1.8e-6 | 9.9e-3 | 5/5 | 0.28 |
+| AtomicChat r1, text | 4.7e-7 | 7.0e-3 | 5/5 | 0.42 |
+| synthetic r16, image | 4.0e-7 | 4.3e-3 | 5/5 | 3.2e-2 |
+| synthetic r16, text | 1.1e-7 | 6.0e-3 | 5/5 | 2.3e-2 |
+| synthetic r32, image | 2.8e-6 | 2.1e-2 | 5/5 | 0.32 |
+| synthetic r32, text | 1.6e-7 | 4.1e-3 | 5/5 | 0.19 |
+
+Reading: the worst cell is KL 2.8e-6 and |dlogit| 0.021; the loss is about 1e-5 of the adapter's own effect and three orders under the 3e-3
+Vulkan/CPU parity bound. The F32 rerun is bit-identical (noise floor 0), so every difference above is the BF16 rounding. Time: decode ms/token
+(medians of 4 alternated reps, one process) 58.7 F32 vs 59.0 BF16 at rank 1 and 74.8 vs 75.2 at rank 32 - no measurable change, the saving is
+bytes only (and the 2.5 KB .. 512 KB scratch). The Vulkan scratch is now allocated at the BF16 size.
+
+CUDA arm: the same option is in the CUDA kernels (`tmpBf16`); `CudaLoraDeltaF16KernelTests.FusedKernel_Bf16Tmp_*` bounds the kernel error by one BF16
+rounding per `tmp` element (2^-8 relative, `sum_r |A||tmp|`) and `Cuda_Bf16Tmp_VsF32Tmp_KlLogitDeltaAndDecodeTime` reports the model-level KL /
+|dlogit| / decode time. **Pending the framework RTX 3060 run**; if CUDA BF16 is not lossless the default is revisited.
+
 ## 6. Decision table: CLAUDE.md rule → evidence
 
 | CLAUDE.md rule (Precision & Expansion) | evidence | verdict |
