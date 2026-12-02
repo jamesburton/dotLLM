@@ -145,6 +145,7 @@ public sealed class Inkling2ActivationPrecisionStudyTests : IDisposable
         "f32" => new Inkling2VulkanOptions(ActivationF32: true),
         "bf16+f32img" => new Inkling2VulkanOptions(ActivationF16: false, F32ImageChunks: true),
         "f16+f32img" => new Inkling2VulkanOptions(ActivationF16: true, F32ImageChunks: true),
+        _ when arm.StartsWith("sim=") => new Inkling2VulkanOptions(ActivationF32: true, SimRound: arm[4..]),   // #2122: F32 arm + the named stores rounded to F16 / BF16, e.g. sim=resid+norm:f16
         _ => throw new ArgumentException(arm),
     };
 
@@ -205,8 +206,13 @@ public sealed class Inkling2ActivationPrecisionStudyTests : IDisposable
 
     private static string NoiseFreeText(float[][] reference, float[][] got)
     {
-        double s = 0; for (int i = 0; i < reference.Length; i++) s += Inkling2VisionEndToEndTests.FullKl(reference[i], got[i]).Kl;
-        return $"vs-F32 KL x1e-3 {s / reference.Length * 1e3:F3} over {reference.Length} rows";
+        var kl = new double[reference.Length];
+        for (int i = 0; i < reference.Length; i++) kl[i] = Inkling2VisionEndToEndTests.FullKl(reference[i], got[i]).Kl;
+        double s = kl.Sum();
+        // #2122: where the loss sits: the five worst rows (index within the scored window : KL x1e-3) and the share of the total they carry
+        var top = kl.Select((v, i) => (v, i)).OrderByDescending(t => t.v).Take(5).ToArray();
+        string worst = string.Join(" ", top.Select(t => $"{t.i}:{t.v * 1e3:F1}"));
+        return $"vs-F32 KL x1e-3 {s / reference.Length * 1e3:F3} over {reference.Length} rows; worst rows {worst} (top5 share {top.Sum(t => t.v) / s:P0}, median row {kl.OrderBy(x => x).ElementAt(kl.Length / 2) * 1e3:F3})";
     }
 
     // ───────────────────────────── GPU: LLM arms ─────────────────────────────
@@ -258,7 +264,7 @@ public sealed class Inkling2ActivationPrecisionStudyTests : IDisposable
                 }
                 if (arm != "bf16+f32img")   // no image rows in the text gate: identical to bf16 by construction
                 {
-                    var (kl, mc, conf) = TextGate(V, (i, p) => vk.Forward(i, p, -1), (i, p) => vk.Forward(i, p, -1, null, true), vk.ResetSequenceState, greedy: true);
+                    var (kl, mc, conf) = TextGate(V, (i, p) => vk.Forward(i, p, -1), (i, p) => vk.Forward(i, p, -1, null, true), vk.ResetSequenceState, greedy: Environment.GetEnvironmentVariable("DOTLLM_INK_PREC_NOGREEDY") != "1");
                     var tr = TextRows(V, (i, p) => vk.Forward(i, p, -1), vk.ResetSequenceState);
                     if (arm == "f32") refText = tr;
                     Log($"LLMKL arm={arm} text-passage: oracle {kl}; greedy confident-mismatches {mc}/{conf}; {(refText is null ? "no f32 reference yet" : NoiseFreeText(refText, tr))}");
