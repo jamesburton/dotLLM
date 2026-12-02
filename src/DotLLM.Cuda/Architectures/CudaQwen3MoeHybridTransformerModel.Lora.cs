@@ -12,13 +12,13 @@ namespace DotLLM.Cuda.Architectures;
 /// projections <c>mlp.experts.{j}.{gate,up,down}_proj</c> carry an adapter, scale <c>alpha / rank</c>, delta added to each expert's gate / up GEMM output
 /// (before SwiGLU) and down GEMM output; the shared expert, router, GDN and attention are not adaptable and an adapter with any such entry is refused whole
 /// (<see cref="Qwen3MoeHybridLora.RequireExpertSitesOnly"/>, #2121). Factors are resident as F16 (<see cref="CudaLoraWeightsF16"/>, the #2101 approach) and the
-/// delta is two F32 cuBLAS GEMMs per site (<see cref="CudaMoeLoraHook"/>); it can move to the fused low-rank kernel later without changing this contract.
+/// delta is the fused low-rank kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110) per expert site with a BF16 stage-1 tmp by default (<see cref="CudaMoeLoraHook"/>); no F32 widen scratch.
 /// While an adapter is active the MoE layer takes the per-expert loop (no device-routed decode, no bucketed prefill, no grouped GEMV). There is no decode graph.
 /// <b>Build-verified only on the dev host (no NVIDIA GPU).</b>
 /// </summary>
 public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
 {
-    private CudaMoeLoraHook? _moeLora;          // the active adapter's hook while a forward runs; null otherwise
+    private CudaMoeLoraHook? _moeLora;          // the active adapter's hook while a forward runs; null otherwise (this model has no decode graph, so no capture is keyed on it)
     private CudaMoeLoraHook? _moeLoraStaged;    // cached staging of the last adapter (re-used while the same adapter object is passed)
 
     /// <summary>Applies a routed-expert runtime LoRA adapter (#2108); any other target is refused.</summary>
@@ -26,6 +26,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
 
     /// <summary>Test seam: a deliberately wrong delta (mutants); <see cref="CudaMoeLoraHook.Mutant.None"/> in production.</summary>
     internal CudaMoeLoraHook.Mutant LoraMutation { get; set; }
+
+    /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 by default, as the Qwen3.5 hybrid).</summary>
+    internal bool? LoraTmpBf16Override { get; set; }
 
     /// <summary>The staged hook of the last adapter, for tests (mutants, applied-site counts); null before the first adapter forward.</summary>
     internal CudaMoeLoraHook? StagedLoraHook => _moeLoraStaged;
@@ -41,12 +44,15 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         ObjectDisposedException.ThrowIf(_disposed, this);
         RequireAdapterAcceptable(adapter);   // before any device work or state change (cached per adapter)
         _context.MakeCurrent();
+        if (!_kernels.HasLoraDeltaF16)
+            throw new NotSupportedException("CUDA Qwen3.5 MoE hybrid: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
         if (!ReferenceEquals(_moeLoraStaged?.Source, adapter))
         {
             _moeLoraStaged?.Dispose();
             _moeLoraStaged = null;
             _moeLoraStaged = new CudaMoeLoraHook(adapter, MoeNumExperts());
         }
+        _moeLoraStaged.TmpBf16Override = LoraTmpBf16Override;
         _moeLora = _moeLoraStaged;
         try { return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly); }
         finally { _moeLora = null; }

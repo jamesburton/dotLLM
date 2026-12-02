@@ -25,7 +25,8 @@ namespace DotLLM.Tests.Unit.Cuda;
 public sealed unsafe class CudaQwen3MoeHybridLoraTests
 {
     private const int VocabSize = 8, HiddenSize = 32, NumExperts = 4, Rank = 4;
-    private const float AbsTol = 2e-3f, RelTol = 5e-3f;
+    // Looser than the F32-tmp bound: the default stage-1 tmp is BF16 (#2110) and the factors are narrowed to F16; the effect-size guard below is a fixed floor, not a multiple of the tolerance.
+    private const float AbsTol = 5e-3f, RelTol = 1e-2f, EffectMin = 0.14f;
     private readonly ITestOutputHelper _out;
     public CudaQwen3MoeHybridLoraTests(ITestOutputHelper output) => _out = output;
 
@@ -87,11 +88,12 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
     }
 
     private static float[] Gpu(Fixture fx, string ptx, int[] tok, int[] pos, ILoraAdapter? adapter, CudaMoeLoraHook.Mutant mutant = CudaMoeLoraHook.Mutant.None,
-        int[]? decodeTok = null, int[]? decodePos = null, Action<CudaQwen3MoeHybridTransformerModel>? inspect = null)
+        int[]? decodeTok = null, int[]? decodePos = null, Action<CudaQwen3MoeHybridTransformerModel>? inspect = null, bool? tmpBf16 = null)
     {
         using var m = CudaQwen3MoeHybridTransformerModel.BuildFromPrebuiltWeights(fx.Config, fx.Layers, fx.OutputNormWeight, fx.TokenEmbedPtr, QuantizationType.F32,
             fx.OutputWeightPtr, QuantizationType.F32, VocabSize, HiddenSize, deviceId: 0, ptxDir: ptx);
         m.LoraMutation = mutant;
+        m.LoraTmpBf16Override = tmpBf16;
         using var kv = new SimpleKvCache(m.AttentionLayerCount, fx.Config.NumKvHeads, fx.Config.HeadDim, fx.Config.MaxSequenceLength);
         using ITensor p = m.Forward(tok, pos, -1, kv, adapter);
         float[] result;
@@ -128,11 +130,28 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
         float[] gpuLora = Gpu(fx, ptx!, Tok, Pos, adapter, inspect: m => applied = m.StagedLoraHook!.AppliedSites);
         float effect = MaxDiff(cpuBase, cpuLora);
         _out.WriteLine($"CPU effect {effect:E3}, CUDA effect {MaxDiff(gpuBase, gpuLora):E3}, applied sites {applied}");
-        Assert.True(effect > 20 * (AbsTol + RelTol), $"the adapter barely moves the CPU logits ({effect:E3}); parity would be vacuous");
-        Assert.True(MaxDiff(gpuBase, gpuLora) > 20 * (AbsTol + RelTol), "the adapter barely moves the CUDA logits");
+        Assert.True(effect > EffectMin, $"the adapter barely moves the CPU logits ({effect:E3}); parity would be vacuous");
+        Assert.True(MaxDiff(gpuBase, gpuLora) > EffectMin, "the adapter barely moves the CUDA logits");
         Assert.True(applied >= 3, $"the hook ran on only {applied} expert projections");
         AssertClose(cpuBase, gpuBase, "base");
         AssertClose(cpuLora, gpuLora, "adapted prefill");
+    }
+
+    /// <summary>The F32-tmp control (<c>DOTLLM_LORA_TMP=f32</c>) and the default BF16 tmp both match the CPU oracle, and the two differ from each other only by the tmp rounding.</summary>
+    [SkippableTheory]
+    [InlineData(32)]
+    [InlineData(48)]
+    public void Prefill_WithExpertLora_BothTmpModesMatchCpu(int moeI)
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
+        using var fx = Fixture.Build(seed: 11, moeIntermediate: moeI);
+        using var adapter = ExpertAdapter(fx.Config, alpha: 8f);
+        float[] cpu = Cpu(fx, Tok, Pos, adapter);
+        float[] bf = Gpu(fx, ptx!, Tok, Pos, adapter, tmpBf16: true);
+        float[] f32 = Gpu(fx, ptx!, Tok, Pos, adapter, tmpBf16: false);
+        AssertClose(cpu, bf, "BF16 tmp");
+        AssertClose(cpu, f32, "F32 tmp");
+        _out.WriteLine($"BF16 vs F32 tmp max |dlogit| {MaxDiff(bf, f32):E3}");
     }
 
     /// <summary>Decode (one token, the path that used to take the device-routed / grouped GEMV bodies) with the adapter, after an adapted prefill.</summary>

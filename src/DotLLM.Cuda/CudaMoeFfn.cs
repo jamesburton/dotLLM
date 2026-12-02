@@ -434,8 +434,8 @@ public static unsafe class CudaMoeFfn
                 // LoRA (#2108), as the CPU MoeSwiGluMlp: the delta joins the expert's gate / up GEMM output before SwiGLU, from the gathered input rows.
                 if (lora is not null)
                 {
-                    lora.Apply(cublasHandle, kernels, stream, e, "gate_proj", scratch.GatheredInput, scratch.GateBatch, batch);
-                    lora.Apply(cublasHandle, kernels, stream, e, "up_proj", scratch.GatheredInput, scratch.UpBatch, batch);
+                    lora.Apply(kernels, stream, e, "gate_proj", scratch.GatheredInput, scratch.GateBatch, batch);
+                    lora.Apply(kernels, stream, e, "up_proj", scratch.GatheredInput, scratch.UpBatch, batch);
                 }
             }
             else
@@ -502,7 +502,7 @@ public static unsafe class CudaMoeFfn
             if (downRescale)
                 kernels.LaunchMoeScaleRows(scratch.DownBatch, scratch.DownRowScale, batch, hidden, stream);
             // LoRA (#2108): the down delta joins the expert's down GEMM output, from the SwiGLU output rows.
-            lora?.Apply(cublasHandle, kernels, stream, e, "down_proj", scratch.SiluBatch, scratch.DownBatch, batch);
+            lora?.Apply(kernels, stream, e, "down_proj", scratch.SiluBatch, scratch.DownBatch, batch);
             if (weights.DownExpsBiasF32 != 0)
                 kernels.LaunchMoeGateBiasAddF32(
                     scratch.DownBatch, weights.DownExpsBiasF32 + (nint)((long)e * hidden * sizeof(float)),
