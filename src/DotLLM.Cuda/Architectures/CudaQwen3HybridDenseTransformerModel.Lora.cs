@@ -8,10 +8,12 @@ namespace DotLLM.Cuda.Architectures;
 
 /// <summary>
 /// Runtime LoRA for the CUDA Qwen3.5 hybrid (Bonsai 2 / 2.5), issue #2097; the mirror of the CPU and Vulkan models. Factors are resident as F16
-/// (<see cref="CudaLoraWeightsF16"/>), widened per site into a small F32 scratch; the delta is two F32 cuBLAS GEMMs (F32 accumulate) after the
-/// base projection of each adapted site, on the activation before any Hadamard rotation; the packed base weights are untouched. A scale of 0 leaves <c>y</c>
-/// bit-identical (cuBLAS <c>beta = 1</c>, <c>alpha = 0</c>). Anything that would bypass the delta is disabled while an adapter is active: the decode CUDA graph
-/// (<c>DecodeGraphEligible</c>) and the MTP/DFlash speculation (the engine does not speculate with an adapter, and a verify here refuses one).
+/// (<see cref="CudaLoraWeightsF16"/>) and read directly by the fused low-rank kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110): widened in registers,
+/// F32 accumulate, no per-site F32 widen scratch. The delta runs after the base projection of each adapted site, on the activation before any Hadamard
+/// rotation; the packed base weights are untouched. A scale of 0 skips the launch, so <c>y</c> is bit-identical. The kernel launches are stream-ordered
+/// with no allocation or sync, so the decode CUDA graph stays engaged under an adapter: the graph is captured per step with the adapter's pointers baked in,
+/// and a capture-ahead step is keyed on the adapter identity (<c>_aheadLora</c>) so it can never replay under a different adapter or none. Only the MTP/DFlash
+/// speculation is refused (the engine does not speculate with an adapter, and a verify here refuses one).
 /// <b>Build-verified only on the dev host (no NVIDIA GPU); run the CUDA tests listed in the PR before merging.</b>
 /// </summary>
 public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
@@ -20,8 +22,6 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     private CudaLoraWeightsF16? _loraWeights;
     private nint _loraTmp;            // [rows, rank] F32
     private long _loraTmpFloats;
-    private nint _loraWidenA, _loraWidenB;   // F32 widen scratch of ONE site's factors: rank * MaxDim floats each
-    private long _loraWidenFloats;
     private ILoraAdapter? _loraValidated;
 
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
@@ -31,11 +31,14 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         if (mtpState is not null)
             throw new NotSupportedException("CUDA Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         _context.MakeCurrent();
+        if (!_kernels.HasLoraDeltaF16)
+            throw new NotSupportedException("CUDA Qwen3.5 hybrid: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
         ValidateLoraAdapter(adapter);
         if (!ReferenceEquals(_loraWeights?.Source, adapter))
         {
             _loraWeights?.Dispose();
             _loraWeights = CudaLoraWeightsF16.Stage(adapter);
+            DeviceAllocEpoch++;   // a graph captured ahead baked the old factor pointers
         }
         long need = (long)tokenIds.Length * adapter.Rank;
         if (_loraTmp == 0 || _loraTmpFloats < need)
@@ -43,14 +46,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
             if (_loraTmp != 0) CudaDriverApi.cuMemFree_v2(_loraTmp);
             CudaDriverApi.cuMemAlloc_v2(out _loraTmp, (nuint)(need * sizeof(float))).ThrowOnError();
             _loraTmpFloats = need;
-        }
-        long widen = (long)adapter.Rank * _loraWeights.MaxDim;
-        if (_loraWidenA == 0 || _loraWidenFloats < widen)
-        {
-            if (_loraWidenA != 0) { CudaDriverApi.cuMemFree_v2(_loraWidenA); CudaDriverApi.cuMemFree_v2(_loraWidenB); }
-            CudaDriverApi.cuMemAlloc_v2(out _loraWidenA, (nuint)(widen * sizeof(float))).ThrowOnError();
-            CudaDriverApi.cuMemAlloc_v2(out _loraWidenB, (nuint)(widen * sizeof(float))).ThrowOnError();
-            _loraWidenFloats = widen;
+            DeviceAllocEpoch++;
         }
         _lora = adapter;
         try { return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState: null); }
@@ -96,26 +92,23 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         _loraValidated = adapter;
     }
 
-    /// <summary><c>y += scale * (x B^T) A^T</c> for one site when the active adapter targets it (all operands F32 on device, stream-ordered after the base projection).</summary>
+    /// <summary><c>y += scale * (x B^T) A^T</c> for one site when the active adapter targets it: the fused F16-factor kernel, stream-ordered after the base projection.</summary>
     private void ApplyLoraF32(int layer, string proj, nint x, nint y, int seqLen)
     {
         if (_lora is null || _loraWeights is null) return;
         if (!_loraWeights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
         int rank = _loraWeights.Rank;
-        nint s = _stream.Handle;
+        float scale = _loraWeights.Scale;
+        if (LoraMutCuda == LoraMutantCuda.SkipAll || scale == 0f) return;   // scale 0: y stays bit-identical (y + 0 would turn -0 into +0)
+        if (LoraMutCuda == LoraMutantCuda.DropScale) scale = 1f;
         int passes = LoraMutCuda == LoraMutantCuda.ApplyTwice ? 2 : 1;
-        if (LoraMutCuda == LoraMutantCuda.SkipAll) return;
+        int rankA = LoraMutCuda == LoraMutantCuda.RankOffByOne && rank > 1 ? rank - 1 : rank;
         for (int p = 0; p < passes; p++)
-        {
-            _kernels.LaunchConvertF16ToF32(b, _loraWidenB, rank * inDim, s);                                            // widen this site's F16 factors
-            _kernels.LaunchConvertF16ToF32(a, _loraWidenA, outDim * rank, s);
-            CudaGemm.LinearF32(_cublas.Handle, x, _loraWidenB, _loraTmp, seqLen, inDim, rank, s);                      // tmp[seqLen, rank] = x B^T
-            CudaGemm.LinearF32Accum(_cublas.Handle, _loraTmp, _loraWidenA, y, seqLen, rank, outDim, _loraWeights.Scale, s);   // y += scale * tmp A^T
-        }
+            _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmp, y, seqLen, inDim, outDim, rank, scale, _stream.Handle, rankA);
     }
 
     /// <summary>Test seam (mutants), default none.</summary>
-    internal enum LoraMutantCuda { None, ApplyTwice, SkipAll }
+    internal enum LoraMutantCuda { None, ApplyTwice, SkipAll, DropScale, RankOffByOne, StaleGraphKey }
 
     internal LoraMutantCuda LoraMutCuda { get; set; }
 
@@ -123,6 +116,5 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     {
         _loraWeights?.Dispose();
         if (_loraTmp != 0) { CudaDriverApi.cuMemFree_v2(_loraTmp); _loraTmp = 0; }
-        if (_loraWidenA != 0) { CudaDriverApi.cuMemFree_v2(_loraWidenA); CudaDriverApi.cuMemFree_v2(_loraWidenB); _loraWidenA = _loraWidenB = 0; }
     }
 }

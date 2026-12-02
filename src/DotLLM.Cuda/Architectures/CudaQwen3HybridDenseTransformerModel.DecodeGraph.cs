@@ -1,4 +1,5 @@
 using DotLLM.Core.Attention;
+using DotLLM.Core.Lora;
 using DotLLM.Cuda.Interop;
 
 namespace DotLLM.Cuda.Architectures;
@@ -59,6 +60,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     private bool _aheadValid;
     private int _aheadPosition, _aheadLenBefore, _aheadLenAfter, _aheadEpoch;
     private IKvCache? _aheadKvCache;
+    private ILoraAdapter? _aheadLora;   // the adapter (or null) the ahead capture baked in (#2110)
     private int[]? _aheadCounters;   // the test counters the ahead capture bumped, credited only if it is launched
 
     private int _decodeGraphLaunches, _decodeGraphAheadHits, _decodeGraphInstantiations, _decodeGraphFallbacks;
@@ -84,8 +86,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
 
     private bool DecodeGraphEligible =>
         (DecodeGraphOverride ?? s_decodeGraphEnabled) && !_decodeGraphBroken
-        && !ProfileTrace && !DebugTrace && !DotLLM.Models.Architectures.TensorDump.Enabled
-        && _lora is null;   // #2097: the captured body has no LoRA delta, so a replay with an adapter would silently run the base model
+        && !ProfileTrace && !DebugTrace && !DotLLM.Models.Architectures.TensorDump.Enabled;
+    // #2110: a LoRA adapter no longer bypasses the graph. Every step is captured fresh (the delta kernels, with this adapter's factor pointers and scale,
+    // are part of the captured body), and the one reuse across calls, the step captured ahead, is keyed on the adapter identity (_aheadLora) and on
+    // DeviceAllocEpoch (bumped when the factors are re-staged or the delta scratch grows), so it cannot replay under a different adapter or none.
 
     /// <summary>
     /// Runs the layer loop of a one-token forward as one graph launch. Returns <see langword="false"/> — with nothing
@@ -118,6 +122,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         }
         else if (_aheadValid && _aheadPosition == positions[0] && ReferenceEquals(_aheadKvCache, kvCache)
             && ReferenceEquals(_lastForwardKvCache, kvCache) && _aheadLenBefore == _f16CacheCurrentLength
+            && (LoraMutCuda == LoraMutantCuda.StaleGraphKey || ReferenceEquals(_aheadLora, _lora))
             && _aheadEpoch == DeviceAllocEpoch)
         {
             slot = 1 - _decodeGraphSlot;
@@ -173,6 +178,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         _aheadLenAfter = lenAfter;
         _aheadEpoch = epoch;
         _aheadKvCache = kvCache;
+        _aheadLora = _lora;
         _aheadCounters = delta;
     }
 

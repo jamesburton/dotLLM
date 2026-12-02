@@ -163,13 +163,21 @@ public sealed class CudaBonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLora
     [SkippableTheory]
     [InlineData("twice")]
     [InlineData("skipAll")]
+    [InlineData("dropScale")]
     public void Cuda_Mutants_ChangeTheOutput(string mutant)
     {
         var m = Model();
-        var correct = DriveImage(m, _fx.Adapter);
-        m.LoraMutCuda = mutant == "twice" ? CudaQwen3HybridDenseTransformerModel.LoraMutantCuda.ApplyTwice : CudaQwen3HybridDenseTransformerModel.LoraMutantCuda.SkipAll;
+        // dropScale replaces alpha/rank by 1, so it needs an adapter whose scale is not already 1: a quarter-scale view of the real one.
+        ILoraAdapter adapter = mutant == "dropScale" ? new Bonsai25ImageLoraTests.ScaledAdapter(_fx.Adapter!, _fx.Adapter!.Rank * 0.25f) : _fx.Adapter!;
+        var correct = DriveImage(m, adapter);
+        m.LoraMutCuda = mutant switch
+        {
+            "twice" => CudaQwen3HybridDenseTransformerModel.LoraMutantCuda.ApplyTwice,
+            "dropScale" => CudaQwen3HybridDenseTransformerModel.LoraMutantCuda.DropScale,
+            _ => CudaQwen3HybridDenseTransformerModel.LoraMutantCuda.SkipAll,
+        };
         Bonsai25ImageLoraTests.Run mut;
-        try { mut = DriveImage(m, _fx.Adapter); }
+        try { mut = DriveImage(m, adapter); }
         finally { m.LoraMutCuda = CudaQwen3HybridDenseTransformerModel.LoraMutantCuda.None; }
         double kl = MaxKl(correct, mut);
         _out.WriteLine($"CUDA {mutant}: max KL(correct||mutant) {kl:E3}");
@@ -177,66 +185,76 @@ public sealed class CudaBonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLora
         Assert.True(kl > 1e-3, $"CUDA {mutant} mutant too close to the correct run (KL {kl:E2})");
     }
 
+    /// <summary>
+    /// #2110: the decode graph stays engaged under an adapter, graph output equals eager output exactly (through adapter switches), and a graph captured ahead
+    /// for one adapter is never replayed under another adapter or none. The <c>StaleGraphKey</c> mutant (the adapter identity dropped from the capture-ahead key)
+    /// must be caught by the same sequence.
+    /// </summary>
     [SkippableFact]
-    public void Cuda_DecodeGraph_IsBypassedUnderAnAdapter_AndStillEngagesWithout()
+    public void Cuda_DecodeGraph_EngagesUnderAnAdapter_MatchesEager_AndNeverReplaysAStaleGraph()
     {
         var m = Model();
         bool? saved = CudaQwen3HybridDenseTransformerModel.DecodeGraphOverride;
+        var twice = new Bonsai25ImageLoraTests.ScaledAdapter(_fx.Adapter!, _fx.Adapter!.Alpha * 2f);
         try
         {
-            const int steps = 12;
-            // The same token sequence in every arm: the CPU base greedy tokens first, then fixed filler ids.
-            int[] toks = Enumerable.Range(0, steps).Select(i => i < _fx.Cpu["base"].Greedy.Length ? _fx.Cpu["base"].Greedy[i] : 1000 + i).ToArray();
-            (List<float[]> Logits, (int Launches, int AheadHits, int Instantiations, int EagerFallbacks) Counts) Run(ILoraAdapter? adapter, bool graph, bool image)
+            const int steps = 14;
+            // Adapter per decode step: A x4, none x3, 2A x4, A x3. Every switch is a place where a stale ahead-capture could replay.
+            ILoraAdapter?[] plan = new ILoraAdapter?[steps];
+            for (int i = 0; i < steps; i++) plan[i] = i < 4 ? _fx.Adapter : i < 7 ? null : i < 11 ? twice : _fx.Adapter;
+            int[] toks = Enumerable.Range(0, steps).Select(i => i < _fx.Cpu["text_base"].Greedy.Length ? _fx.Cpu["text_base"].Greedy[i] : 1000 + i).ToArray();
+
+            (List<float[]> Logits, (int Launches, int AheadHits, int Instantiations, int EagerFallbacks) Counts) Run(bool graph, ILoraAdapter?[] adapters)
             {
                 CudaQwen3HybridDenseTransformerModel.DecodeGraphOverride = graph;
-                int[] prompt = image ? _fx.Prompt : _fx.Text;
+                var prompt = _fx.Text;
                 var pos = Enumerable.Range(0, prompt.Length).ToArray();
                 using var kv = m.CreateKvCache(256);
                 m.ResetSequenceState();
                 var before = m.DecodeGraphCounts;
                 var rows = new List<float[]>();
-                if (image)
-                {
-                    var spans = new[] { new ImageSpan(_fx.ImageStart, _fx.Image!) };
-                    using var t = m.ForwardWithImages(prompt, pos, -1, spans, kv, true, adapter);
-                    rows.Add(Row(t));
-                }
-                else
-                {
-                    using var t = m.Forward(prompt, pos, -1, kv, adapter, (IMtpState?)null, true);
-                    rows.Add(Row(t));
-                }
+                using (var t = m.Forward(prompt, pos, -1, kv, _fx.Adapter, (IMtpState?)null, true)) rows.Add(Row(t));
                 for (int s = 0; s < steps; s++)
                 {
-                    using var step = m.Forward([toks[s]], [prompt.Length + s], -1, kv, adapter, (IMtpState?)null, true);
+                    using var step = m.Forward([toks[s]], [prompt.Length + s], -1, kv, adapters[s], (IMtpState?)null, true);
                     rows.Add(Row(step));
                 }
                 var after = m.DecodeGraphCounts;
                 return (rows, (after.Launches - before.Launches, after.AheadHits - before.AheadHits, after.Instantiations - before.Instantiations, after.EagerFallbacks - before.EagerFallbacks));
             }
 
-            foreach (bool image in new[] { false, true })
-            {
-                string kind = image ? "image prefill" : "text prefill";
-                var eagerLora = Run(_fx.Adapter, graph: false, image);
-                var graphLora = Run(_fx.Adapter, graph: true, image);
-                var eagerBase = Run(null, graph: false, image);
-                var graphBase = Run(null, graph: true, image);
-                _out.WriteLine($"[{kind}] adapter, graph requested: launches {graphLora.Counts.Launches} instantiations {graphLora.Counts.Instantiations} fallbacks {graphLora.Counts.EagerFallbacks}");
-                _out.WriteLine($"[{kind}] no adapter, graph requested: launches {graphBase.Counts.Launches} instantiations {graphBase.Counts.Instantiations} fallbacks {graphBase.Counts.EagerFallbacks}");
-                Assert.Equal(0, graphLora.Counts.Launches);
-                // After an image prefill the rope delta is non-zero and the step runs eagerly by design, so the engages-without control is only meaningful on text.
-                if (!image) Assert.True(graphBase.Counts.Launches > 0, "without an adapter the decode graph must still engage (the control for the bypass assertion)");
-                for (int s = 0; s < eagerLora.Logits.Count; s++)
-                {
-                    Assert.True(eagerLora.Logits[s].AsSpan().SequenceEqual(graphLora.Logits[s]), $"[{kind}] adapter: graph-requested decode differs from eager at step {s}");
-                    Assert.True(eagerBase.Logits[s].AsSpan().SequenceEqual(graphBase.Logits[s]), $"[{kind}] no adapter: graphed decode differs from eager at step {s}");
-                }
-                Assert.False(eagerLora.Logits[^1].AsSpan().SequenceEqual(eagerBase.Logits[^1]), $"[{kind}] the adapter must change the decode logits (control)");
-            }
+            var eager = Run(graph: false, plan);
+            var graphed = Run(graph: true, plan);
+            _out.WriteLine($"adapter switch plan, graph: launches {graphed.Counts.Launches} aheadHits {graphed.Counts.AheadHits} instantiations {graphed.Counts.Instantiations} fallbacks {graphed.Counts.EagerFallbacks}; eager launches {eager.Counts.Launches}");
+            Assert.Equal(0, eager.Counts.Launches);
+            Assert.True(graphed.Counts.Launches >= steps - 2, "the decode graph must engage under an adapter (launches " + graphed.Counts.Launches + ")");
+            for (int s = 0; s < eager.Logits.Count; s++)
+                Assert.True(eager.Logits[s].AsSpan().SequenceEqual(graphed.Logits[s]), $"graph decode differs from eager at step {s} (adapter switches at 4, 7, 11)");
+
+            // Controls: switching adapters really changes the decode logits, so a stale replay would be visible.
+            var allA = new ILoraAdapter?[steps]; Array.Fill(allA, _fx.Adapter);
+            var eagerAllA = Run(graph: false, allA);
+            Assert.False(eager.Logits[1 + 5].AsSpan().SequenceEqual(eagerAllA.Logits[1 + 5]), "control: switching to no adapter must change the step-5 logits");
+            Assert.False(eager.Logits[1 + 8].AsSpan().SequenceEqual(eagerAllA.Logits[1 + 8]), "control: switching to a 2x adapter must change the step-8 logits");
+
+            // Mutant: drop the adapter identity from the capture-ahead key. The step after each switch then replays the previous adapter's graph.
+            m.LoraMutCuda = CudaQwen3HybridDenseTransformerModel.LoraMutantCuda.StaleGraphKey;
+            List<float[]> stale;
+            try { stale = Run(graph: true, plan).Logits; }
+            finally { m.LoraMutCuda = CudaQwen3HybridDenseTransformerModel.LoraMutantCuda.None; }
+            int differing = Enumerable.Range(0, stale.Count).Count(s => !eager.Logits[s].AsSpan().SequenceEqual(stale[s]));
+            _out.WriteLine($"StaleGraphKey mutant: {differing} of {stale.Count} steps differ from eager");
+            Assert.True(differing > 0, "the stale-graph mutant was not detected: the test cannot see a graph replayed under the wrong adapter");
+
+            // No adapter -> graph still engages and still equals eager (the plain path is untouched).
+            var none = new ILoraAdapter?[steps];
+            var eagerNone = Run(graph: false, none);
+            var graphNone = Run(graph: true, none);
+            Assert.True(graphNone.Counts.Launches > 0, "without an adapter the decode graph must still engage");
+            for (int s = 2; s < eagerNone.Logits.Count; s++)   // row 0 is the prefill, row 1 the first decode step (both ran under the prefill adapter)
+                Assert.True(eagerNone.Logits[s].AsSpan().SequenceEqual(graphNone.Logits[s]), $"no adapter: graphed decode differs from eager at step {s}");
         }
-        finally { CudaQwen3HybridDenseTransformerModel.DecodeGraphOverride = saved; }
+        finally { CudaQwen3HybridDenseTransformerModel.DecodeGraphOverride = saved; m.LoraMutCuda = CudaQwen3HybridDenseTransformerModel.LoraMutantCuda.None; }
     }
 
     [SkippableFact]

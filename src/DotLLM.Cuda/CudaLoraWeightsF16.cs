@@ -7,8 +7,8 @@ namespace DotLLM.Cuda;
 /// <summary>
 /// A runtime LoRA adapter staged on the device as F16 factors, for models whose activations are F32 (the Qwen3.5 hybrid, Bonsai 2 / 2.5; issue #2097, precision
 /// rule 1). <see cref="CudaLoraWeights"/> stages F16 for the F16-activation transformer and multiplies F16 x F16; the F32-activation models cannot hand cuBLAS an
-/// F16 factor against an F32 activation, so the caller widens the two factors of ONE site into a small F32 scratch (<c>rank * max(in, out)</c> floats each, a few
-/// hundred KB) right before its two F32 GEMMs, which accumulate in F32. Storage is half the F32 size and there is no resident expansion. Host factors (F32, F16,
+/// F16 factor against an F32 activation; this model reads the F16 factors directly in the fused low-rank kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110),
+/// widening in registers with F32 accumulation. Storage is half the F32 size; there is no resident or per-site scratch expansion. Host factors (F32, F16,
 /// BF16; not Q8_0) are narrowed to F16 once at staging; a value outside the F16 range is refused (never silently clipped).
 /// </summary>
 public sealed unsafe class CudaLoraWeightsF16 : IDisposable
@@ -28,7 +28,7 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
     /// <summary>Resident device bytes of all F16 factors.</summary>
     public long DeviceBytes { get; private set; }
 
-    /// <summary>Largest input / output width over all sites (sizes the widen scratch).</summary>
+    /// <summary>Largest input / output width over all sites.</summary>
     public int MaxDim { get; private set; }
 
     private CudaLoraWeightsF16(ILoraAdapter source, int rank, float scale, Dictionary<(int, string), (nint, nint, int, int)> sites)
