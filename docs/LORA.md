@@ -149,9 +149,10 @@ sites a dense host has no hook for, listed here: CUDA MLA attention and CUDA rou
 `mlp.experts.{j}.{gate,up,down}_proj` carry an adapter, scale `alpha / rank`, the delta is added to each expert's gate and up GEMM output before SwiGLU and to its
 down GEMM output; the shared expert, router, GDN and attention are not adaptable. An adapter with ANY other entry is refused whole, before any compute, with a message
 naming every unsupported site and pointing at #2121 (LoRA on the non-expert targets). The CUDA model (`CudaMoeLoraHook`, `CudaQwen3MoeHybridTransformerModel.Lora.cs`)
-stages the factors as F16 (the #2101 approach) and runs two F32 cuBLAS GEMMs per expert site after the base projection; the MoE layer takes the per-expert loop while
-an adapter is active (no device-routed decode, no bucketed prefill, no grouped GEMV; the packed expert weights are never expanded). It can move to the fused low-rank
-kernel (#2115) later without changing the contract. Verified by CUDA-vs-CPU parity, identity and mutants in `CudaQwen3MoeHybridLoraTests` on a square (hidden = MoE intermediate = 32) and a
+stages the factors as F16 and runs the fused low-rank kernel (`LaunchLoraDeltaF16`, #2110: widened in registers, F32 accumulate, BF16 stage-1 tmp by default, `DOTLLM_LORA_TMP=f32`
+opts out) per expert site after the base projection, so there is no F32 widen scratch; the MoE layer takes the per-expert loop while
+an adapter is active (no device-routed decode, no bucketed prefill, no grouped GEMV; the packed expert weights are never expanded). This model has no decode CUDA graph, so there is no capture to key on
+the adapter. Verified by CUDA-vs-CPU parity, identity and mutants in `CudaQwen3MoeHybridLoraTests` on a square (hidden = MoE intermediate = 32) and a
 non-square (32 / 48) synthetic fixture, so a swapped in/out dim is detectable (the `SwapDims` mutant is equivalent on the square one); RTX 3060 run pending, not run on the dev host.
 
 **Known gaps.**
