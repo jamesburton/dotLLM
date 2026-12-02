@@ -395,7 +395,7 @@ public sealed class Inkling2VisionPlumbingTests
         var gen = new TextGenerator(new ImageStubModel(), new WordTokenizer(), kvCacheFactory: (cfg, size) => new SimpleKvCache(KvGeometry.FromConfig(cfg, false), size));
         using var emb = new ImageEmbeddings(1, 1, 8, "h");
         var adapter = new StubAdapter();
-        var ex = Assert.Throws<NotSupportedException>(() => gen.Generate("3 9", new InferenceOptions { MaxTokens = 1, Images = [emb], ImagePlaceholderTokenId = 9 }, adapter: adapter));
+        var ex = Assert.ThrowsAny<NotSupportedException>(() => gen.Generate("3 9", new InferenceOptions { MaxTokens = 1, Images = [emb], ImagePlaceholderTokenId = 9 }, adapter: adapter));
         Assert.Contains("LoRA", ex.Message, StringComparison.Ordinal);
         // control: the same request without the adapter runs
         Assert.NotNull(gen.Generate("3 9", new InferenceOptions { MaxTokens = 1, Images = [emb], ImagePlaceholderTokenId = 9 }));
@@ -408,6 +408,7 @@ public sealed class Inkling2VisionPlumbingTests
         public readonly List<DotLLM.Core.Lora.ILoraAdapter?> ImagePrefillAdapters = [];
         public readonly List<DotLLM.Core.Lora.ILoraAdapter?> DecodeAdapters = [];
         public bool SupportsImageLora => true;
+        public bool SupportsRuntimeLora => true;
         public ModelConfig Config => _inner.Config;
         public long ComputeMemoryBytes => 0;
         public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d) => throw new NotSupportedException();

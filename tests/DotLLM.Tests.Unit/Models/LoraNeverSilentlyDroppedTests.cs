@@ -27,6 +27,7 @@ namespace DotLLM.Tests.Unit.Models;
 /// here. Models are NOT constructed (no GPU, no weights): <see cref="RuntimeHelpers.GetUninitializedObject"/>
 /// yields an instance whose refusal path (which must run before any state is touched) can be called directly.
 /// </remarks>
+[Collection(DotLLM.Tests.Unit.Server.ChunkCache.ChunkCacheServerCollection.Name)]
 public sealed class LoraNeverSilentlyDroppedTests
 {
     private readonly ITestOutputHelper _output;
@@ -201,6 +202,53 @@ public sealed class LoraNeverSilentlyDroppedTests
         var gen = new TextGenerator(model, new StubTokenizer());
         Assert.Throws<LoraNotSupportedException>(() => gen.Generate("hi", new InferenceOptions { MaxTokens = 2 }, adapter: Adapter));
         Assert.Equal(0, model.BaseCalls);   // refused before the prefill: no half-advanced state
+    }
+
+    /// <summary>
+    /// On the wire (#2108): a request naming a loaded adapter against a model that cannot apply it is a 400 with the stable code
+    /// <c>lora_not_supported</c> on every route that takes <c>lora_adapter</c> and carries no stack trace; the same request
+    /// against a model that applies adapters is admitted, and a request without an adapter is unaffected.
+    /// </summary>
+    [Fact]
+    public async Task Http_AdapterOnAModelThatCannotApplyIt_Is400WithCode_OnEveryRoute()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "dotllm-lora-2108-" + Guid.NewGuid().ToString("N")[..12]);
+        try
+        {
+            string gguf = DotLLM.Tests.Unit.Server.ChunkCache.ChunkCacheTestServer.WriteModel(Path.Combine(dir, "tiny.gguf"));
+            await using var server = await DotLLM.Tests.Unit.Server.ChunkCache.ChunkCacheTestServer.StartAsync(
+                gguf, DotLLM.Server.ChunkCache.ChunkCacheOptions.Create(true, null), paged: false);
+            var registry = new LoraAdapterRegistry((n, _) => new DotLLM.Core.Lora.LoraAdapter(n, rank: 4, alpha: 8f, targetModules: ["q_proj"]));
+            registry.Load("style", "synthetic");
+            server.State.LoraRegistry = registry;
+
+            var real = server.State.Model;
+            try
+            {
+                server.State.Model = new DefaultOnlyModel();   // stands for any model that does not apply adapters
+                foreach (var (route, body) in new[]
+                {
+                    ("/v1/chat/completions", """{"messages":[{"role":"user","content":"hi"}],"max_tokens":2,"lora_adapter":"style"}"""),
+                    ("/v1/chat/completions", """{"messages":[{"role":"user","content":"hi"}],"max_tokens":2,"stream":true,"lora_adapter":"style"}"""),
+                    ("/v1/completions", """{"prompt":"hi","max_tokens":2,"lora_adapter":"style"}"""),
+                })
+                {
+                    var (status, text) = await server.PostAsync(route, body);
+                    Assert.Equal(400, status);
+                    var err = System.Text.Json.Nodes.JsonNode.Parse(text)!["error"]!;
+                    Assert.Equal("lora_not_supported", err["code"]!.GetValue<string>());
+                    Assert.Equal("lora_adapter", err["param"]!.GetValue<string>());
+                    Assert.Contains("silently ignore", err["message"]!.GetValue<string>());
+                    Assert.DoesNotContain(" at DotLLM.", text);   // a message, not a stack trace
+                }
+            }
+            finally { server.State.Model = real; }
+
+            // control: the loaded (applying) model admits the same request, so the 400 above is the gate and not the route.
+            var (okStatus, _) = await server.PostAsync("/v1/chat/completions", """{"messages":[{"role":"user","content":"hi"}],"max_tokens":2,"lora_adapter":"style"}""");
+            Assert.Equal(200, okStatus);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
     }
 
     /// <summary>Overrides nothing adapter-related: exercises the interface defaults.</summary>
