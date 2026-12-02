@@ -26,7 +26,8 @@ namespace DotLLM.Cuda.Architectures;
 /// </para>
 /// <para>
 /// Nothing may allocate or free inside a capture. The known growable buffers are grown before it (state, KV); any
-/// other allocation trips <see cref="ThrowIfCapturing"/>, the capture is abandoned before anything ran, and the step
+/// other allocation trips <see cref="ThrowIfCapturing"/>, the capture is abandoned (nothing was enqueued, but the layers walked
+/// before the throw have bumped the host-side test launch counters, which <see cref="CaptureTrunkInto"/> rolls back, #2098), and the step
 /// runs eagerly (which performs the growth). <c>DOTLLM_CUDA_HYBRID_GRAPH=0</c> disables the path.
 /// </para>
 /// </remarks>
@@ -212,6 +213,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         nint s = _stream.Handle;
         nint graph = 0;
         bool captured = false;
+        int[] countersBeforeCapture = ReadCounters();
         CudaDriverApi.cuStreamBeginCapture_v2(s, CudaDriverApi.CU_STREAM_CAPTURE_MODE_RELAXED).ThrowOnError();
         t_capturingDecode = true;
         try
@@ -233,6 +235,15 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         {
             t_capturingDecode = false;
             if (CudaDriverApi.cuStreamEndCapture(s, out graph) != 0) captured = false;
+            if (!captured)
+            {
+                // #2098: an abandoned capture (a scratch buffer needed to grow mid-layer) enqueued nothing, but the layers that
+                // ran before the throw already bumped the launch counters; the eager re-run then bumps them all again, so a
+                // test comparing launches per forward saw phantom extras on the first forward at a new width.
+                int[] now = ReadCounters();
+                for (int i = 0; i < now.Length; i++) now[i] -= countersBeforeCapture[i];
+                AddCounters(now, -1);
+            }
         }
 
         try

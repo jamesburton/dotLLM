@@ -1,4 +1,6 @@
 using System.Runtime.CompilerServices;
+using DotLLM.Core.Configuration;
+using DotLLM.Models.Gguf;
 
 namespace DotLLM.Models.Architectures;
 
@@ -27,6 +29,39 @@ public static class GdnGateNarrowing
         uint* words = (uint*)src;
         for (long i = 0; i < count; i++) dst[i] = (ushort)(words[i] >> 16);
     }
+
+    /// <summary>One GDN gate tensor as the hosts see it before upload: declared type, row length, host bytes and element count.</summary>
+    /// <param name="Qt">Declared quantization type.</param>
+    /// <param name="RowLength">Elements per row (<c>Shape[0]</c>, the contraction dim).</param>
+    /// <param name="HostPtr">Host pointer to the raw tensor bytes.</param>
+    /// <param name="ElementCount">Total element count.</param>
+    public readonly record struct GateTensor(QuantizationType Qt, int RowLength, nint HostPtr, long ElementCount);
+
+    /// <summary>
+    /// The policy's view of a GGUF gate tensor: the row length is the contraction dim <c>Shape[0]</c> (never <c>Shape[1]</c>, the output rows). Shared by the
+    /// dense and MoE CUDA hosts so a swapped dimension is caught by one test (#2089).
+    /// </summary>
+    /// <param name="desc">The gate tensor descriptor.</param>
+    /// <param name="hostPtr">Host pointer to its bytes (0 when the narrowing switch is off and the scan is skipped).</param>
+    /// <returns>The tensor as the policy sees it.</returns>
+    public static GateTensor GateOf(in GgufTensorDescriptor desc, nint hostPtr)
+        => new(desc.QuantizationType, desc.Shape[0], hostPtr, desc.Shape.ElementCount);
+
+    /// <summary>Upload dimensions of a gate tensor: output rows <c>Shape[1]</c> and contraction dim <c>Shape[0]</c>, in the (m, k) order the upload helpers take.</summary>
+    /// <param name="desc">The gate tensor descriptor.</param>
+    /// <returns>(m, k).</returns>
+    public static (int M, int K) UploadDims(in GgufTensorDescriptor desc) => (desc.Shape[1], desc.Shape[0]);
+
+    /// <summary>
+    /// CUDA narrowing policy (#2082, #2089), shared by the dense and MoE hybrid hosts: true when narrowing is <paramref name="enabled"/> and BOTH gates
+    /// are F32 with an even row length and every value exactly BF16. The pair narrows together or not at all (one BF16 widening routine serves both).
+    /// The exactness scan is skipped when the cheap checks already fail.
+    /// </summary>
+    public static bool CanNarrowPair(bool enabled, in GateTensor alpha, in GateTensor beta)
+        => enabled && CanNarrowOne(alpha) && CanNarrowOne(beta);
+
+    private static bool CanNarrowOne(in GateTensor g)
+        => g.Qt == QuantizationType.F32 && (g.RowLength & 1) == 0 && IsExactlyBf16(g.HostPtr, g.ElementCount);
 
     /// <summary>Environment switch resolution shared by the hosts: <paramref name="defaultOn"/> unless the variable is set to the opposite of the default.</summary>
     public static bool EnvEnabled(string variable, bool defaultOn)
