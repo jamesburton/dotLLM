@@ -360,6 +360,13 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         => ForwardCore(tokenIds, positions, deviceId, _defaultState, lastTokenLogitsOnly: false);
 
     /// <inheritdoc/>
+    /// <remarks>Inkling 2 has no runtime LoRA path (#2097): a non-null adapter is refused instead of silently running the base model.</remarks>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
+        => adapter is null
+            ? Forward(tokenIds, positions, deviceId, kvCache)
+            : throw new NotSupportedException("Inkling 2 does not support LoRA adapters (no runtime LoRA path on this architecture); the request would silently run the base model.");
+
+    /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly)
         => ForwardCore(tokenIds, positions, deviceId, _defaultState, lastTokenLogitsOnly);
 

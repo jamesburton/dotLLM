@@ -485,7 +485,7 @@ public sealed partial class TextGenerator
         var mtpGate = GateFor(pipeline.IsStochastic)?.ForContext(promptLen);
         var resumedMtp = TakeResumedMtpState();
         // The prefix-hit condition goes first: a context-gated drafter (IContextGatedMtp) attaches inside ShouldUseMtp, and a hit without a resumed head cannot speculate anyway.
-        bool useMtp = (cachedTokenCount == 0 || resumedMtp is not null) && ShouldUseMtp(captureLogprobs, (int)Math.Min((long)promptLen + maxTokens, int.MaxValue))
+        bool useMtp = (cachedTokenCount == 0 || resumedMtp is not null) && ShouldUseMtp(captureLogprobs, (int)Math.Min((long)promptLen + maxTokens, int.MaxValue), adapter)
             && (mtpGate?.ShouldUseMtp(maxTokens) ?? true);
         TraceGate(mtpGate, pipeline.IsStochastic, useMtp, captureLogprobs, cachedTokenCount);
         if (useMtp)
@@ -1116,7 +1116,7 @@ public sealed partial class TextGenerator
         var mtpGate = GateFor(pipeline.IsStochastic)?.ForContext(promptLen);
         var resumedMtp = TakeResumedMtpState();
         // The prefix-hit condition goes first: a context-gated drafter (IContextGatedMtp) attaches inside ShouldUseMtp, and a hit without a resumed head cannot speculate anyway.
-        bool useMtp = (cachedTokenCount == 0 || resumedMtp is not null) && ShouldUseMtp(captureLogprobs, (int)Math.Min((long)promptLen + maxTokens, int.MaxValue))
+        bool useMtp = (cachedTokenCount == 0 || resumedMtp is not null) && ShouldUseMtp(captureLogprobs, (int)Math.Min((long)promptLen + maxTokens, int.MaxValue), adapter)
             && (mtpGate?.ShouldUseMtp(maxTokens) ?? true);
         TraceGate(mtpGate, pipeline.IsStochastic, useMtp, captureLogprobs, cachedTokenCount);
         if (useMtp)
@@ -2522,8 +2522,9 @@ public sealed partial class TextGenerator
 
     // Sampled requests speculate too (#900): the decoder does exact speculative sampling against the prepared distribution. Logprob capture still
     // opts out (no per-position logits to read back).
-    private bool ShouldUseMtp(bool captureLogprobs, int contextTokens)
+    private bool ShouldUseMtp(bool captureLogprobs, int contextTokens, ILoraAdapter? adapter = null)
         => _mtpEnabled && _draftModel is null && !captureLogprobs
+           && adapter is null   // the MTP/DFlash verify forwards carry no adapter (#2097): a speculated step would verify against the BASE model
            && _requestImages is null   // the image prefill carries no MTP state (IImageInputModel.ForwardWithImages), so MTP would draft from a stale head
            && (_model is IContextGatedMtp gated ? gated.PrepareMtpFor(contextTokens) : _model.SupportsMtp);   // last: a context-gated drafter (Vulkan DSpark) attaches here, above its threshold only
 
@@ -2536,11 +2537,11 @@ public sealed partial class TextGenerator
     {
         _requestImages = null;
         if (options.Images is not { Count: > 0 } images) return promptIds;
-        // IImageInputModel.ForwardWithImages takes no adapter, so the image prefill would silently run the BASE model (user review of #2037).
-        if (adapter is not null)
-            throw new NotSupportedException("Image input cannot be combined with a LoRA adapter: the image prefill would not apply it.");
         if (_model is not DotLLM.Core.Vision.IImageInputModel imageInputModel)
             throw new NotSupportedException($"The loaded model ({_model.Config.Architecture}) does not accept image input.");
+        // A model that does not apply the adapter on the image prefill would silently answer from the BASE model (user review of #2037): refuse up front (#2097).
+        if (adapter is not null && !imageInputModel.SupportsImageLora)
+            throw new NotSupportedException($"Image input cannot be combined with a LoRA adapter on the {_model.Config.Architecture} model: its image prefill does not apply the adapter.");
         imageInputModel.EnsureImagesSupported();
         if (options.ImagePlaceholderTokenId is not { } placeholder)
             throw new ArgumentException("InferenceOptions.Images requires ImagePlaceholderTokenId.", nameof(options));
@@ -2611,7 +2612,7 @@ public sealed partial class TextGenerator
                 // ignore the hint keep returning [len, vocab] and both call sites index
                 // Shape[0]-1, so the behaviour is unchanged for them.
                 logits = _requestImages is not null && _model is DotLLM.Core.Vision.IImageInputModel imageModel
-                    ? imageModel.ForwardWithImages(promptIds.AsSpan(prefillStart + offset, len), positions, -1, _requestImages, kvCache, lastTokenLogitsOnly: true)
+                    ? imageModel.ForwardWithImages(promptIds.AsSpan(prefillStart + offset, len), positions, -1, _requestImages, kvCache, lastTokenLogitsOnly: true, adapter)
                     : _model.Forward(promptIds.AsSpan(prefillStart + offset, len), positions,
                         deviceId: -1, kvCache, adapter, mtpState, lastTokenLogitsOnly: true);
                 offset += len;

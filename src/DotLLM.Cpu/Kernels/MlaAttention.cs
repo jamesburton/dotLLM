@@ -461,7 +461,7 @@ public static class MlaAttention
         // available (rank=16 + AVX-512). EnsureATransposedF32 is idempotent
         // and cheap on the cached path.
         nint aTransposedHandle = LoraStage2.EnsureATransposedF32(
-            adapter as LoraAdapter, layer, projection, in w, adapter.Rank);
+            LoraAdapter.AsConcrete(adapter), layer, projection, in w, adapter.Rank);
         fixed (float* x = input)
         fixed (float* y = output)
         {

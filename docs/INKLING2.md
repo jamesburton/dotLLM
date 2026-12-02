@@ -257,7 +257,7 @@ Attention over image tokens is causal (`mtmd_decode_use_non_causal` is false for
 
 **Image limits (user ruling 2026-11-27: the reviewer's defaults accepted, all configurable).** `ImageLimits` (`src/DotLLM.Core/Vision/ImageLimits.cs`): 16 images and 2^26 decoded
 pixels per request, 2^25 pixels and 65,536 px per side per image, a PNG stream too short for its declared size is refused before any allocation (the deflate-ratio bound), images with a
-LoRA adapter are refused (server 400, CLI error, engine `NotSupportedException`). Server: `--max-images`, `--max-request-image-pixels`, `--max-image-pixels`, `--max-image-side`,
+LoRA adapter are refused on Inkling 2 (it has no runtime LoRA path at all; server 400, CLI error, engine `NotSupportedException`); Bonsai 2.5 applies it (#2097, section 12d). Server: `--max-images`, `--max-request-image-pixels`, `--max-image-pixels`, `--max-image-side`,
 `--image-over-limit refuse|downscale`, or `DOTLLM_IMAGE_MAX_IMAGES`, `DOTLLM_IMAGE_MAX_REQUEST_PIXELS`, `DOTLLM_IMAGE_MAX_PIXELS`, `DOTLLM_IMAGE_MAX_SIDE`, `DOTLLM_IMAGE_OVER_LIMIT` (flag wins; a malformed
 value fails at startup); `dotllm run` reads the variables and has `--image-over-limit`. **Over-limit (more than 4,096 image tokens): refuse (default) or downscale.** An extreme aspect ratio
 that no downscale can fit is refused under both.
@@ -266,8 +266,8 @@ that no downscale can fit is refused under both.
 `TextGenerator`; CLI `dotllm run --image <png|ppm> [--mmproj <gguf>]` (mmproj defaults to the `mmproj*.gguf` next to the model); server `/v1/chat/completions` accepts `image_url` parts
 (`data:` URIs only, projector next to the model or `DOTLLM_MMPROJ`, loaded on first use; the continuous-batch scheduler is bypassed for such requests). PNG (all colour types, non-interlaced) and binary
 PPM are decoded without dependencies; JPEG is refused by name. A backend plugs in by implementing `IImageEncoder` (host F16 output) and `IImageInputModel`;
-`ForwardWithImages` takes the engine's `IKvCache` (review of #2037), so a model with an external KV handle (the Vulkan Inkling 2 model's `Inkling2KvHandle`) can implement it; there is no LoRA or MTP
-parameter, the engine refuses an adapter with images and does not run MTP for an image request. Chunk-cache annotations (`chunk` on a text part, `at.part`) are supported on array content (docs/CHUNK_CACHE.md).
+`ForwardWithImages` takes the engine's `IKvCache` (review of #2037), so a model with an external KV handle (the Vulkan Inkling 2 model's `Inkling2KvHandle`) can implement it; the base overload has no LoRA or MTP
+parameter; the adapter overload (#2097, `SupportsImageLora`) defaults to a refusal, so a model that has not wired adapters refuses instead of ignoring, and the engine does not run MTP for an image request. Chunk-cache annotations (`chunk` on a text part, `at.part`) are supported on array content (docs/CHUNK_CACHE.md).
 
 **Embedding precision (PR #2037, F32 vs F16 vs BF16 for `patch_embd` / `position_embd`; the user ruled BF16 the default on 2026-11-27).** relRMS of our F16 output embeddings:
 
@@ -344,7 +344,7 @@ not separately gated (the early checkpoints pin the F16 rounding: patch_embd mat
 Per prefill chunk the model gathers the F16 rows of the chunk's image positions into a compact host staging buffer, uploads it with a per-token selector (`0xFFFFFFFF` = token row), and after
 `inkling2_embed` runs one more dispatch, `inkling2_embed_rows` (`native/vulkan/shaders/inkling2_embed_rows.glsl`): selected tokens' rows are overwritten with the F16 row rounded once to the BF16 activation
 type, so image rows bypass `token_embd_norm` exactly like the CPU. A chunk with no image position runs the unchanged text path (no extra dispatch); decode never carries images. Spans are in absolute positions, so
-chunked prefill passes the same list for every chunk. LoRA with images stays refused by the engine, CLI and server; the engine does not run MTP/DSpark for an image request.
+chunked prefill passes the same list for every chunk. LoRA with images stays refused on Inkling 2 by the engine, CLI and server (the model has no runtime LoRA path, so its plain `Forward(adapter)` now throws too instead of silently running the base model; #2097); the engine does not run MTP/DSpark for an image request.
 
 **Byte costs** (allocated on the first image prefill only): `_imgRows` `chunk x 2304 x 2` = 589,824 B and `_imgSel` 512 B of host-visible device memory (chunk 128), plus the same rows as reused host staging
 (one `ushort[chunk x 2304]`, 590 KB, allocated once). No F32 is stored: the F16 payload is copied, never widened on the host. The image embeddings themselves stay the encoder's F16 (`tokens x 2304 x 2`).
@@ -770,7 +770,13 @@ The Q8_0 columns do not grow with the token count (the 300-token images span 2.5
 visible above the noise; the Vulkan F16 tower is 1.2e-2 on the large image against 1.5e-2 on news640x488. (llama.cpp itself moves 11% on one input LSB on news224x168, the chaotic image.) The Vulkan-vs-CPU figure of 6.4e-2 on the large image is the sum of the CPU tower's Q8_0 gap (4.7e-2) and the Vulkan tower's own F16 difference, against 2.9e-2 / 1.3e-1 / 9.4e-2 / 2.7e-2 on the others.
 End to end on news1280x960 against llama.cpp (24 teacher-forced steps): **CPU** default encoder mean KL 1.5e-4, max 1.5e-3, top-1 25/25, 0 greedy mismatches; llama.cpp embeddings into the CPU text model 1.2e-5 (bound 1e-4). **Vulkan** ViT + Vulkan PQ2_0: mean KL 4.5e-4, max 4.2e-3, top-1 24/25, **1 greedy mismatch** (a near-tie flip; the four smaller images have 0); llama.cpp embeddings into the Vulkan text model 1.2e-5. It is a gated case with its own bounds (CPU F32-control relRMS 3e-3, Vulkan-vs-control 3e-2, Vulkan e2e allows one flip on this image only).
 
-**Known limits.** Images with a LoRA adapter are refused (as for Inkling 2). M-RoPE with YaRN scaling is refused on Vulkan. Prefix-cache snapshots do not carry the rope delta (image requests never use the prefix cache). The Vulkan `ForwardBatch` stacked path applies the delta but has no test. Video input and deepstack mmprojs are not implemented.
+**Known limits.** (Images with a LoRA adapter now work: see 12e.) M-RoPE with YaRN scaling is refused on Vulkan. Prefix-cache snapshots do not carry the rope delta (image requests never use the prefix cache). The Vulkan `ForwardBatch` stacked path applies the delta but has no test. Video input and deepstack mmprojs are not implemented.
+
+## 12e. LoRA together with images (issue #2097)
+
+Bonsai 2.5 (Qwen3.5 hybrid) applies LoRA on image requests on CPU, Vulkan and CUDA; see docs/LORA.md "Qwen3.5 hybrid (Bonsai 2 / 2.5) runtime LoRA". Inkling 2 stays refused for
+adapters (with or without images): it has no runtime LoRA path (its routed-expert scales are the model's own, see section 6), and its `Forward(adapter)` throws instead of silently
+running the base model. Wiring it means LoRA on the attention projections, the dense FFN, the routed experts and the loop controllers on the CPU and Vulkan models; not done.
 
 ## 13. DSpark drafter (issue #2039)
 

@@ -1,0 +1,129 @@
+using DotLLM.Core.Attention;
+using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Core.Vision;
+using DotLLM.Cpu.Kernels;
+
+namespace DotLLM.Models.Architectures;
+
+/// <summary>
+/// Runtime LoRA for the dense Qwen3.5+ hybrid (Bonsai 2 / 2.5), issue #2097. The delta <c>y += (alpha / rank) (x B) A</c> is added in place after the
+/// base GEMM of every adapted projection - GDN <c>in_proj_qkv / in_proj_z / in_proj_a / in_proj_b / out_proj</c>, full-attention <c>q_proj</c> (the fused
+/// <c>[q | gate]</c>) <c>/ k_proj / v_proj / o_proj</c> and the dense FFN <c>gate_proj / up_proj / down_proj</c> - and never merged into the weights, so the
+/// packed ternary / Q2_0 base stays packed (precision rule 2). <c>x</c> is the activation BEFORE any Hadamard rotation (an adapter is expressed in the
+/// unfolded basis). Image-embedding rows and the text rows after them go through the same layers, so they carry the delta too, exactly as llama.cpp applies a
+/// context adapter to every row of the text graph (the mmproj encoder runs in its own graph with no adapter). The adapter is consulted for the duration of
+/// one forward only (<see cref="_lora"/>); the model is single-threaded per instance, like every other forward state here.
+/// </summary>
+public sealed unsafe partial class Qwen3HybridDenseTransformerModel
+{
+    private ILoraAdapter? _lora;
+    private ILoraAdapter? _loraValidated;
+
+    /// <summary>Test seam (mutants): which LoRA application the forward gets wrong. None in production.</summary>
+    internal enum LoraMutant { None, SkipImageRows, SkipTextRows, ApplyTwice }
+
+    internal LoraMutant LoraMut { get; set; }
+
+    /// <summary>Test seam: called with (layer, proj, y, seqLen, outDim, afterDelta) around every applied delta, to observe the projection output without and with it.</summary>
+    internal Action<int, string, nint, int, int, bool>? LoraSiteTap { get; set; }
+
+    /// <summary>Rows of the current forward that are image embeddings (set by <c>PrepareVision</c> only while a mutant is armed).</summary>
+    private bool[]? _loraImageRowMask;
+
+    private ITensor ForwardLora(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
+                                ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly, IGdnState? gdnState = null)
+    {
+        if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState, lastTokenLogitsOnly);
+        if (mtpState is not null)
+            throw new NotSupportedException("Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
+        ValidateLoraAdapter(adapter);
+        _lora = adapter;   // consulted by the projections for the duration of this call only (not reentrant, like every forward state here)
+        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState, lastTokenLogitsOnly); }
+        finally { _lora = null; }
+    }
+
+    private void ValidateLoraAdapter(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _loraValidated)) return;
+        var entries = adapter.EnumerateWeights()
+            ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
+        var kinds = _layout.LayerKind;
+        foreach (var (layer, proj, region, w) in entries)
+        {
+            if (region != LoraRegion.Any)
+                throw new NotSupportedException($"LoRA adapter '{adapter.Name}': region-scoped entries ('{proj}', {region}) are not supported by the Qwen3.5 hybrid.");
+            if ((uint)layer >= (uint)_layers.Length)
+                throw new ArgumentException($"LoRA adapter '{adapter.Name}' targets layer {layer}; the model has {_layers.Length} layers.");
+            var lw = _layers[layer];
+            bool gdn = kinds[layer] == HybridLayerKind.GatedDeltaNet;
+            (int inDim, int outDim) = proj switch
+            {
+                "in_proj_qkv" when gdn => (lw.Gdn!.QkvInputDim, lw.Gdn.QkvOutputDim),
+                "in_proj_z" when gdn => (lw.Gdn!.GateInputDim, lw.Gdn.GateOutputDim),
+                "in_proj_a" when gdn => (lw.Gdn!.AlphaInputDim, lw.Gdn.AlphaOutputDim),
+                "in_proj_b" when gdn => (lw.Gdn!.BetaInputDim, lw.Gdn.BetaOutputDim),
+                "out_proj" when gdn => (lw.Gdn!.OutInputDim, lw.Gdn.OutOutputDim),
+                "q_proj" when !gdn => (lw.FullAttn!.QInputDim, lw.FullAttn.QOutputDim),
+                "k_proj" when !gdn => (lw.FullAttn!.KInputDim, lw.FullAttn.KOutputDim),
+                "v_proj" when !gdn => (lw.FullAttn!.VInputDim, lw.FullAttn.VOutputDim),
+                "o_proj" when !gdn => (lw.FullAttn!.OInputDim, lw.FullAttn.OOutputDim),
+                "gate_proj" => (lw.GateInputDim, lw.GateOutputDim),
+                "up_proj" => (lw.UpInputDim, lw.UpOutputDim),
+                "down_proj" => (lw.DownInputDim, lw.DownOutputDim),
+                _ => throw new NotSupportedException(
+                    $"LoRA adapter '{adapter.Name}': '{proj}' is not an adaptable site on layer {layer} ({(gdn ? "Gated DeltaNet" : "full attention")}) of the Qwen3.5 hybrid."),
+            };
+            if (w.InputDim != inDim || w.OutputDim != outDim)
+                throw new ArgumentException(
+                    $"LoRA adapter '{adapter.Name}' layer {layer} '{proj}' is {w.InputDim}x{w.OutputDim}; the base projection is {inDim}x{outDim}.");
+        }
+        _loraValidated = adapter;
+    }
+
+    /// <summary>Adds the adapter's delta for <paramref name="proj"/> of <paramref name="layer"/> to <paramref name="y"/> when the current forward carries an adapter that targets it.</summary>
+    private void ApplyLora(int layer, string proj, float* x, float* y, int seqLen, int inDim, int outDim)
+    {
+        var a = _lora;
+        if (a is null) return;
+        if (a.GetLayerWeights(layer, proj) is not { } w) return;
+        float scale = a.Alpha / a.Rank;
+        LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, false);
+        int passes = LoraMut == LoraMutant.ApplyTwice ? 2 : 1;
+        for (int p = 0; p < passes; p++)
+        {
+            if (LoraMut is LoraMutant.SkipImageRows or LoraMutant.SkipTextRows)
+            {
+                // Mutant seam: apply the delta to only the rows the mutant keeps (contiguous runs).
+                var mask = _loraImageRowMask;   // null = no image rows in this call (every row is text, e.g. decode after an image)
+                bool keepImage = LoraMut == LoraMutant.SkipTextRows;
+                int t = 0;
+                while (t < seqLen)
+                {
+                    bool keep = (mask is not null && mask[t]) == keepImage;
+                    int e = t + 1;
+                    while (e < seqLen && ((mask is not null && mask[e]) == keepImage) == keep) e++;
+                    if (keep)
+                        LoraDelta.Apply(x + (long)t * inDim, (void*)w.BHandle, (void*)w.AHandle, y + (long)t * outDim, e - t, inDim, outDim, a.Rank, scale,
+                                        w.WeightDType, w.ResolvedAWeightDType);
+                    t = e;
+                }
+                continue;
+            }
+            LoraDelta.Apply(x, (void*)w.BHandle, (void*)w.AHandle, y, seqLen, inDim, outDim, a.Rank, scale, w.WeightDType, w.ResolvedAWeightDType);
+        }
+        LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, true);
+    }
+
+    private void FillLoraImageRowMask(ReadOnlySpan<int> positions, IReadOnlyList<ImageSpan> images)
+    {
+        if (_loraImageRowMask is null || _loraImageRowMask.Length < positions.Length) _loraImageRowMask = new bool[positions.Length];
+        for (int r = 0; r < positions.Length; r++)
+        {
+            bool img = false;
+            for (int i = 0; i < images.Count && !img; i++) img = positions[r] >= images[i].Start && positions[r] < images[i].End;
+            _loraImageRowMask[r] = img;
+        }
+    }
+}

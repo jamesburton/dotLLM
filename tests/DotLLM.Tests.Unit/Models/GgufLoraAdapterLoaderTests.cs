@@ -1,0 +1,167 @@
+using DotLLM.Core.Lora;
+using DotLLM.Models.Architectures;
+using DotLLM.Models.Gguf;
+using Xunit;
+
+namespace DotLLM.Tests.Unit.Models;
+
+/// <summary>llama.cpp-format LoRA adapter GGUF loading (issue #2097): name mapping, verbatim factors, scale, and the refusals (vision tower, unsupported tensors, rank mix).</summary>
+public sealed class GgufLoraAdapterLoaderTests : IDisposable
+{
+    private readonly List<string> _files = [];
+
+    private string Write(Action<GgufWriter> build, bool adapter = true, float alpha = 2f, string alphaKey = "adapter.lora.alpha", bool withAlpha = true)
+    {
+        var w = new GgufWriter();
+        w.AddString("general.architecture", "qwen35");
+        if (adapter)
+        {
+            w.AddString("general.type", "adapter");
+            w.AddString("adapter.type", "lora");
+            if (withAlpha) w.AddFloat32(alphaKey, alpha);   // llama.cpp's key is "adapter.lora.alpha" (gguf-py Keys.Adapter.LORA_ALPHA)
+        }
+        build(w);
+        string path = Path.Combine(Path.GetTempPath(), $"dotllm-lora-{Guid.NewGuid():N}.gguf");
+        File.WriteAllBytes(path, w.Build());
+        _files.Add(path);
+        return path;
+    }
+
+    private static byte[] F32(params float[] v) { var b = new byte[v.Length * 4]; Buffer.BlockCopy(v, 0, b, 0, b.Length); return b; }
+
+    /// <summary>GGUF dims are ggml order: lora_a [in, rank], lora_b [rank, out].</summary>
+    private static void Site(GgufWriter w, string name, int inDim, int rank, int outDim, float seed)
+    {
+        w.AddTensor($"{name}.lora_a", [inDim, rank], 0, F32(Enumerable.Range(0, inDim * rank).Select(i => seed + i).ToArray()));
+        w.AddTensor($"{name}.lora_b", [rank, outDim], 0, F32(Enumerable.Range(0, rank * outDim).Select(i => -seed - i).ToArray()));
+    }
+
+    [Fact]
+    public unsafe void Load_MapsSitesAndCopiesFactorsVerbatim_WithAlphaOverRankScale()
+    {
+        string path = Write(w =>
+        {
+            Site(w, "blk.3.attn_output.weight", inDim: 4, rank: 2, outDim: 3, seed: 1f);
+            Site(w, "blk.3.ffn_down.weight", inDim: 5, rank: 2, outDim: 3, seed: 10f);
+            Site(w, "blk.0.ssm_out.weight", inDim: 4, rank: 2, outDim: 3, seed: 100f);
+        }, alpha: 4f);
+
+        using var a = GgufLoraAdapterLoader.Load("t", path, narrowF32ToF16: false);
+        Assert.Equal(2, a.Rank);
+        Assert.Equal(4f, a.Alpha);   // scale alpha / rank = 2
+        Assert.Equal(["down_proj", "o_proj", "out_proj"], a.TargetModules);
+
+        var o = a.GetLayerWeights(3, "o_proj")!.Value;
+        Assert.Equal((4, 3), (o.InputDim, o.OutputDim));
+        // dotLLM B is [rank, in] = the GGUF lora_a bytes, A is [out, rank] = the GGUF lora_b bytes.
+        Assert.Equal(Enumerable.Range(0, 8).Select(i => 1f + i), new ReadOnlySpan<float>((void*)o.BHandle, 8).ToArray());
+        Assert.Equal(Enumerable.Range(0, 6).Select(i => -1f - i), new ReadOnlySpan<float>((void*)o.AHandle, 6).ToArray());
+        Assert.NotNull(a.GetLayerWeights(3, "down_proj"));
+        Assert.NotNull(a.GetLayerWeights(0, "out_proj"));
+        Assert.Null(a.GetLayerWeights(0, "o_proj"));   // control: a site the file does not carry stays absent
+    }
+
+    [Fact]
+    public unsafe void Load_NarrowsF32FactorsToF16ByDefault_AndRefusesOutOfRangeValues()
+    {
+        string path = Write(w => Site(w, "blk.0.attn_output.weight", 4, 2, 3, 0.5f));
+        using var a = GgufLoraAdapterLoader.Load("t", path);
+        var o = a.GetLayerWeights(0, "o_proj")!.Value;
+        Assert.Equal(LoraWeightDType.F16, o.WeightDType);
+        Assert.Equal(LoraWeightDType.F16, o.ResolvedAWeightDType);
+        Assert.Equal(Enumerable.Range(0, 8).Select(i => (Half)(0.5f + i)), new ReadOnlySpan<Half>((void*)o.BHandle, 8).ToArray());
+        string big = Write(w => Site(w, "blk.0.attn_output.weight", 4, 1, 3, 70000f));
+        Assert.Contains("F16 range", Assert.Throws<InvalidDataException>(() => GgufLoraAdapterLoader.Load("t", big)).Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("adapter.lora.alpha", 8f, 8f)]     // llama.cpp's key
+    [InlineData("adapter.lora_alpha", 8f, 8f)]     // the underscore spelling still reads
+    [InlineData("adapter.lora.alpha", -4f, -4f)]   // negative honoured, as llama.cpp does
+    [InlineData("adapter.lora.alpha", 0f, 2f)]     // zero means scale 1 (llama.cpp: `alpha ? scale * alpha / rank : scale`); the file has rank 2, so alpha = rank
+    public void Load_ReadsTheLlamaCppAlphaKey_AndHonoursAnyPresentValue(string key, float alpha, float expected)
+    {
+        string path = Write(w => Site(w, "blk.0.attn_output.weight", 4, 2, 3, 1f), alpha: alpha, alphaKey: key);
+        using var a = GgufLoraAdapterLoader.Load("t", path);
+        Assert.Equal(expected, a.Alpha);
+    }
+
+    [Fact]
+    public void Compose_StacksF16NarrowedGgufAdapters_IntoTheF32Composite()
+    {
+        // Two GGUF adapters are narrowed to F16 at load; the stacker widens them while concatenating (#2097 review N3).
+        string pa = Write(w => Site(w, "blk.0.attn_output.weight", inDim: 4, rank: 2, outDim: 3, seed: 1f), alpha: 4f);    // scale 2
+        string pb = Write(w => Site(w, "blk.0.attn_output.weight", inDim: 4, rank: 1, outDim: 3, seed: 10f), alpha: 3f);   // scale 3
+        using var a = GgufLoraAdapterLoader.Load("a", pa);
+        using var b = GgufLoraAdapterLoader.Load("b", pb);
+        Assert.Equal(LoraWeightDType.F16, a.GetLayerWeights(0, "o_proj")!.Value.WeightDType);
+        var cfg = new DotLLM.Core.Models.ModelConfig
+        {
+            Architecture = DotLLM.Core.Configuration.Architecture.Llama, VocabSize = 2, HiddenSize = 3, IntermediateSize = 4, NumLayers = 1, NumAttentionHeads = 1, NumKvHeads = 1, HeadDim = 3, MaxSequenceLength = 8,
+        };
+        using var c = LoraComposer.Compose([(a, 1f), (b, 0.5f)], cfg);
+        var w = c.GetLayerWeights(0, "o_proj")!.Value;
+        Assert.Equal(LoraWeightDType.F32, w.WeightDType);
+        Assert.Equal((4, 3), (w.InputDim, w.OutputDim));
+        unsafe
+        {
+            // B: a's [2, 4] rows (1..8) then b's [1, 4] row (10..13).
+            Assert.Equal(new float[] { 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13 }, new ReadOnlySpan<float>((void*)w.BHandle, 12).ToArray());
+            // A: [3, 3]; row o = a.A[o, 0..1] * (1 * 4/2) then b.A[o, 0] * (0.5 * 3/1); a.A = -(1..6) as [3,2], b.A = -(10..12) as [3,1].
+            Assert.Equal(new float[] { -2, -4, -15, -6, -8, -16.5f, -10, -12, -18 }, new ReadOnlySpan<float>((void*)w.AHandle, 9).ToArray());
+        }
+    }
+
+    [Fact]
+    public void Load_WithoutAnAlphaKey_MeansScaleOne()
+    {
+        string path = Write(w => Site(w, "blk.0.attn_output.weight", 4, 2, 3, 1f), withAlpha: false);
+        using var a = GgufLoraAdapterLoader.Load("t", path);
+        Assert.Equal(a.Rank, a.Alpha);
+    }
+
+    [Fact]
+    public void Load_RefusesAnAdapterTargetingTheVisionTower()
+    {
+        string path = Write(w =>
+        {
+            Site(w, "blk.0.attn_output.weight", 4, 1, 3, 1f);
+            Site(w, "v.blk.0.attn_out.weight", 4, 1, 3, 1f);
+        });
+        var ex = Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("t", path));
+        Assert.Contains("vision tower", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("v.blk.0.attn_out.weight", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Load_RefusesTheMultimodalProjector()
+    {
+        string path = Write(w => Site(w, "mm.0.weight", 4, 1, 3, 1f));
+        Assert.Contains("vision tower", Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("t", path)).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Load_RefusesNonAdapterFiles_UnsupportedTensorsAndMixedRanks()
+    {
+        string plain = Write(w => Site(w, "blk.0.attn_output.weight", 4, 1, 3, 1f), adapter: false);
+        Assert.Contains("not a LoRA adapter", Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("t", plain)).Message, StringComparison.Ordinal);
+
+        string emb = Write(w => Site(w, "token_embd.weight", 4, 1, 3, 1f));
+        Assert.Contains("token_embd", Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("t", emb)).Message, StringComparison.Ordinal);
+
+        string mixed = Write(w => { Site(w, "blk.0.attn_output.weight", 4, 1, 3, 1f); Site(w, "blk.0.ffn_down.weight", 4, 2, 3, 1f); });
+        Assert.Contains("mixes ranks", Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("t", mixed)).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LoadAny_DispatchesByPath_GgufFileVsDirectory()
+    {
+        string path = Write(w => Site(w, "blk.0.attn_output.weight", 4, 1, 3, 1f));
+        using var a = GgufLoraAdapterLoader.LoadAny("t", path, null);
+        Assert.IsAssignableFrom<ILoraAdapter>(a);
+        Assert.True(GgufLoraAdapterLoader.IsGgufAdapterPath(path));
+        Assert.False(GgufLoraAdapterLoader.IsGgufAdapterPath(Path.GetTempPath()));
+    }
+
+    public void Dispose() { foreach (var f in _files) { try { File.Delete(f); } catch (IOException) { } } }
+}

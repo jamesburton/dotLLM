@@ -84,7 +84,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
 
     private bool DecodeGraphEligible =>
         (DecodeGraphOverride ?? s_decodeGraphEnabled) && !_decodeGraphBroken
-        && !ProfileTrace && !DebugTrace && !DotLLM.Models.Architectures.TensorDump.Enabled;
+        && !ProfileTrace && !DebugTrace && !DotLLM.Models.Architectures.TensorDump.Enabled
+        && _lora is null;   // #2097: the captured body has no LoRA delta, so a replay with an adapter would silently run the base model
 
     /// <summary>
     /// Runs the layer loop of a one-token forward as one graph launch. Returns <see langword="false"/> — with nothing

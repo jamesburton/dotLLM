@@ -614,7 +614,7 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
         // hoisting it out of the per-Apply lazy path eliminates first-token
         // latency contamination AND smooths low-iteration BDN measurement
         // variance. No-op for rank != 16 or non-AVX-512 hosts.
-        LoraStage2.PrewarmAdapter(adapter as LoraAdapter);
+        LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(adapter));
 
         _currentAdapter = adapter;
         try
@@ -663,7 +663,7 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
             if (adapter is not null)
             {
                 ValidateAdapterForModel(adapter);
-                LoraStage2.PrewarmAdapter(adapter as LoraAdapter);
+                LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(adapter));
             }
             return Forward(tokenIds, positions, deviceId, kvCache: null);
         }
@@ -3792,7 +3792,7 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
                 if (r.Adapter is not null)
                 {
                     ValidateAdapterForModel(r.Adapter);
-                    LoraStage2.PrewarmAdapter(r.Adapter as LoraAdapter);
+                    LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(r.Adapter));
                     _currentAdapter = r.Adapter;
                 }
                 try

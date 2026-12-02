@@ -39,8 +39,11 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
     public const int MaxRank = 32;
 
     private const int WorkgroupTile = 64;
-    private const int BPushConstantBytes = 3 * sizeof(uint); // inputDim, rank, seqLen
-    private const int APushConstantBytes = 3 * sizeof(uint); // outputDim, rank, seqLen
+
+    /// <summary>Factor storage: -1 = F32 (the original shaders), 0 = F16, 1 = BF16 (the <c>_w16</c> shaders, issue #2097; F32 accumulate either way).</summary>
+    private readonly int _fmt;
+    private int PcWords => _fmt < 0 ? 3 : 4;
+    private int WeightBytes => _fmt < 0 ? sizeof(float) : sizeof(ushort);
 
     private readonly VulkanDevice _device;
     private readonly VulkanModule _moduleB;
@@ -54,10 +57,12 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
     private bool _disposed;
 
     private LoraDeltaGemvFusedF32Kernel(
+        int fmt,
         VulkanDevice device,
         VulkanModule moduleB, ComputePipeline pipelineB, nint poolB,
         VulkanModule moduleA, ComputePipeline pipelineA, nint poolA)
     {
+        _fmt = fmt;
         _device = device;
         _moduleB = moduleB;
         _pipelineB = pipelineB;
@@ -73,10 +78,15 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
     /// Loads <c>lora_delta_b_reduce_f32.spv</c> + <c>lora_delta_gemv_fused_f32.spv</c>
     /// from <paramref name="spvDir"/> and creates both pipelines.
     /// </summary>
-    public static LoraDeltaGemvFusedF32Kernel Create(VulkanDevice device, string spvDir)
+    public static LoraDeltaGemvFusedF32Kernel Create(VulkanDevice device, string spvDir) => Create(device, spvDir, fmt: -1);
+
+    /// <summary>Creates the kernel for factor storage <paramref name="fmt"/> (-1 F32, 0 F16, 1 BF16).</summary>
+    internal static LoraDeltaGemvFusedF32Kernel Create(VulkanDevice device, string spvDir, int fmt)
     {
-        string pathB = Path.Combine(spvDir, "lora_delta_b_reduce_f32.spv");
-        string pathA = Path.Combine(spvDir, "lora_delta_gemv_fused_f32.spv");
+        string sfx = fmt < 0 ? "f32" : "w16";
+        int pcBytes = (fmt < 0 ? 3 : 4) * sizeof(uint);
+        string pathB = Path.Combine(spvDir, $"lora_delta_b_reduce_{sfx}.spv");
+        string pathA = Path.Combine(spvDir, $"lora_delta_gemv_fused_{sfx}.spv");
         if (!File.Exists(pathB))
             throw new FileNotFoundException(
                 $"Vulkan SPIR-V not found: {pathB}. Run native/vulkan/build.sh (or build.ps1) after installing the Vulkan SDK.");
@@ -99,7 +109,7 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
             pipelineB = moduleB.CreateComputePipeline(
                 entryPoint: "main",
                 bindings: bindingsB,
-                pushConstantBytes: BPushConstantBytes);
+                pushConstantBytes: (uint)pcBytes);
             poolB = KernelSupport.CreateDescriptorPool(device, buffersPerSet: 3);
 
             moduleA = VulkanModule.LoadFromFile(device, pathA);
@@ -110,7 +120,7 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
             pipelineA = moduleA.CreateComputePipeline(
                 entryPoint: "main",
                 bindings: bindingsA,
-                pushConstantBytes: APushConstantBytes);
+                pushConstantBytes: (uint)pcBytes);
             poolA = KernelSupport.CreateDescriptorPool(device, buffersPerSet: 3);
         }
         catch
@@ -122,7 +132,7 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
             throw;
         }
 
-        return new LoraDeltaGemvFusedF32Kernel(device, moduleB, pipelineB, poolB, moduleA, pipelineA, poolA);
+        return new LoraDeltaGemvFusedF32Kernel(fmt, device, moduleB, pipelineB, poolB, moduleA, pipelineA, poolA);
     }
 
     /// <summary>
@@ -130,12 +140,16 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
     /// missing (older builds). Lets the caller fall back to the un-fused
     /// 4-dispatch path without throwing.
     /// </summary>
-    public static LoraDeltaGemvFusedF32Kernel? TryCreate(VulkanDevice device, string spvDir)
+    public static LoraDeltaGemvFusedF32Kernel? TryCreate(VulkanDevice device, string spvDir) => TryCreate(device, spvDir, fmt: -1);
+
+    /// <summary>Like <see cref="TryCreate(VulkanDevice, string)"/> for factor storage <paramref name="fmt"/> (-1 F32, 0 F16, 1 BF16).</summary>
+    internal static LoraDeltaGemvFusedF32Kernel? TryCreate(VulkanDevice device, string spvDir, int fmt)
     {
-        string pathB = Path.Combine(spvDir, "lora_delta_b_reduce_f32.spv");
-        string pathA = Path.Combine(spvDir, "lora_delta_gemv_fused_f32.spv");
+        string sfx = fmt < 0 ? "f32" : "w16";
+        string pathB = Path.Combine(spvDir, $"lora_delta_b_reduce_{sfx}.spv");
+        string pathA = Path.Combine(spvDir, $"lora_delta_gemv_fused_{sfx}.spv");
         if (!File.Exists(pathB) || !File.Exists(pathA)) return null;
-        return Create(device, spvDir);
+        return Create(device, spvDir, fmt);
     }
 
     /// <summary>Drops every cached descriptor set; call when scratch buffers have been re-allocated.</summary>
@@ -181,8 +195,8 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
                 nameof(rank), $"Rank {rank} exceeds fused-shader cap {MaxRank}; route through the un-fused path.");
 
         long xBytes = (long)seqLen * inputDim * sizeof(float);
-        long bBytes = (long)rank * inputDim * sizeof(float);
-        long aBytes = (long)outputDim * rank * sizeof(float);
+        long bBytes = (long)rank * inputDim * WeightBytes;
+        long aBytes = (long)outputDim * rank * WeightBytes;
         long yBytes = (long)seqLen * outputDim * sizeof(float);
         long tmpBytes = (long)seqLen * rank * sizeof(float);
         if (x.Size < xBytes) throw new ArgumentException("x buffer too small.", nameof(x));
@@ -200,12 +214,12 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
             cmdBuf, VkPipelineBindPoint.Compute, _pipelineB.Layout,
             0, 1, setB, 0, 0);
 
-        Span<uint> pcB = stackalloc uint[3] { (uint)inputDim, (uint)rank, (uint)seqLen };
+        Span<uint> pcB = stackalloc uint[4] { (uint)inputDim, (uint)rank, (uint)seqLen, (uint)Math.Max(_fmt, 0) };
         fixed (uint* pcPtr = pcB)
         {
             VulkanApi.vkCmdPushConstants(
                 cmdBuf, _pipelineB.Layout, VkShaderStageFlags.Compute,
-                0, BPushConstantBytes, (nint)pcPtr);
+                0, (uint)(PcWords * sizeof(uint)), (nint)pcPtr);
         }
         VulkanApi.vkCmdDispatch(cmdBuf, (uint)rank, (uint)seqLen, 1);
 
@@ -223,12 +237,12 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
             cmdBuf, VkPipelineBindPoint.Compute, _pipelineA.Layout,
             0, 1, setA, 0, 0);
 
-        Span<uint> pcA = stackalloc uint[3] { (uint)outputDim, (uint)rank, (uint)seqLen };
+        Span<uint> pcA = stackalloc uint[4] { (uint)outputDim, (uint)rank, (uint)seqLen, (uint)Math.Max(_fmt, 0) };
         fixed (uint* pcPtr = pcA)
         {
             VulkanApi.vkCmdPushConstants(
                 cmdBuf, _pipelineA.Layout, VkShaderStageFlags.Compute,
-                0, APushConstantBytes, (nint)pcPtr);
+                0, (uint)(PcWords * sizeof(uint)), (nint)pcPtr);
         }
 
         uint groupsX = (uint)((outputDim + WorkgroupTile - 1) / WorkgroupTile);

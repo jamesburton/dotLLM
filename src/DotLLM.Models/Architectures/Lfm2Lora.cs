@@ -9,9 +9,9 @@ internal static class Lfm2Lora
     public static void Validate(ILoraAdapter adapter, ModelConfig config)
     {
         if (adapter.Rank <= 0) throw new ArgumentException("LoRA rank must be positive.", nameof(adapter));
-        if (adapter is not LoraAdapter concrete)
-            throw new NotSupportedException("LFM2 LoRA requires an enumerable LoraAdapter so every target can be validated before state changes.");
-        foreach (var ((layer, proj), w) in concrete.LayerWeights)
+        var entries = adapter.EnumerateWeights()
+            ?? throw new NotSupportedException("LFM2 LoRA requires an enumerable adapter so every target can be validated before state changes.");
+        foreach (var (layer, proj, region, w) in entries)
         {
             string site = $"LoRA '{adapter.Name}' layer {layer} projection '{proj}'";
             if ((uint)layer >= (uint)config.NumLayers) throw new ArgumentException($"{site}: layer is outside the model.");
