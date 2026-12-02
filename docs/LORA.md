@@ -113,32 +113,37 @@ edit. Each model must either claim `SupportsRuntimeLora` AND override the adapte
 (5/6/7-argument, mask, `ForwardBatch`). The set of appliers is pinned: declaring support on a new model is a conscious change that must also update this table.
 
 **What applies, by model class and backend** (`applies` = adapter factors added after the base GEMM, never merged; `refuses` = `NotSupportedException`
-naming the model; `-` = the model has no implementation on that backend):
+naming the model; **None** = the model has no implementation on that backend):
 
 | Model class (architectures) | CPU | CUDA | Vulkan |
 |---|---|---|---|
-| Dense host, plain GQA architectures (Llama, Mistral, Phi, Qwen, Granite, SmolLM3, OLMo 2, BitNet, ...) on `TransformerModel`, `CudaTransformerModel`, `VulkanTransformerModel` | applies | applies | applies |
-| Dense host, MLA (DeepSeek-V2/V3, GLM-4.7-Flash) | applies | **refuses** (no CUDA MLA hook) | applies (q / o; a `kv_b_proj` target is refused on the absorbed path) |
-| Dense host, MoE FFN (Mixtral, QwenMoe, GraniteMoe, gpt-oss, GLM-4.5 MoE, MiMo, Flint, ...) | applies (routed experts) | **refuses** (no CUDA expert hook) | applies (routed experts; the grouped-MoE fast paths are bypassed while an adapter is active) |
-| Dense host, Gemma / Gemma 2 / 3 / 4 | `?` (not re-audited) | **refuses** | `?` (not re-audited); DiffusionGemma **refuses** |
-| CUDA/CPU partial-offload split of the dense host (`HybridTransformerModel`, `--gpu-layers N`) | - | applies | - |
+| Dense host, plain GQA architectures (Llama, Mistral, Phi, Qwen, Granite with foldable scalars, BitNet, ...) on `TransformerModel`, `CudaTransformerModel`, `VulkanTransformerModel` | applies | applies | applies |
+| Dense host, MLA (DeepSeek-V2/V3, GLM-4.7-Flash) | applies | applies the dense-FFN sites; any MLA attention entry is **refused** (no CUDA MLA hook) | applies (q / o; a `kv_b_proj` target is refused on the absorbed path) |
+| Dense host, MoE FFN (Mixtral, QwenMoe, GraniteMoe, gpt-oss, GLM-4.5 MoE, MiMo, Flint, ...) | applies (routed experts) | applies q/k/v/o and the dense layers' gate/up/down; any routed-expert entry is **refused** (no CUDA expert hook) | applies (routed experts; the grouped-MoE fast paths are bypassed while an adapter is active) |
+| Dense host, Gemma / Gemma 2 / 3 | applies | **refuses** | applies |
+| Dense host, Gemma 4 and DiffusionGemma | applies | **refuses** | **refuses** (`RecordGemma4Attention` / `RecordGemma4Ffn` have no hook) |
+| Dense host, OLMo 2, SmolLM3, Granite with non-foldable scalars | applies | **refuses** (they run the F32 dense forward, which has no hook) | applies |
+| CUDA/CPU partial-offload split of the dense host (`HybridTransformerModel`, `--gpu-layers N`) | None | applies | None |
 | Qwen3.5+ dense hybrid (Bonsai 2 / 2.5) | applies | applies | applies |
 | Qwen3.5 / 3.6 MoE hybrid (`Qwen3MoeHybrid`) | applies routed-expert projections; any other target is refused whole (#2121) | applies routed-expert projections (same contract; build-verified, RTX 3060 run pending) | **refuses** |
-| Qwen 4 experimental (`Qwen4Exp`) | applies | - | **refuses** (CPU only, #845) |
+| Qwen 4 experimental (`Qwen4Exp`) | applies | None | **refuses** (CPU only, #845) |
 | Liquid LFM2-MoE (`Lfm2Moe`) | applies | **refuses** | **refuses** |
-| Liquid LFM3 | **refuses** | - | **refuses** |
+| Liquid LFM3 | **refuses** | None | **refuses** |
 | Nemotron-H and Nemotron-H MoE | **refuses** | **refuses** | **refuses** |
 | Mamba-3 | **refuses** | **refuses** | **refuses** |
-| OVHcloud Olala | **refuses** | - | **refuses** |
-| Inkling 2 | **refuses** | - | **refuses** |
-| Qwen3.5 dense hybrid on a `--gpu-layers N` CUDA/CPU split (`HybridQwen3HybridDenseTransformerModel`) | - | **refuses** (run the model on one device) | - |
-| Multi-device pipeline (`CudaPipelineTransformerModel`, `VulkanPipelineTransformerModel`), `HybridVulkanCudaTransformerModel` | - | **refuses** | **refuses** |
-| Encoders (BERT / nomic-bert / EmbeddingGemma) | **refuses** | - | **refuses** |
+| OVHcloud Olala | **refuses** | None | **refuses** |
+| Inkling 2 | **refuses** | None | **refuses** |
+| Qwen3.5 dense hybrid on a `--gpu-layers N` CUDA/CPU split (`HybridQwen3HybridDenseTransformerModel`) | None | **refuses** (run the model on one device) | None |
+| Multi-device pipeline (`CudaPipelineTransformerModel`, `VulkanPipelineTransformerModel`), `HybridVulkanCudaTransformerModel` | None | **refuses** | **refuses** |
+| Encoders (BERT / nomic-bert / EmbeddingGemma) | **refuses** | None | **refuses** |
 
-`CudaTransformerModel.SupportsRuntimeLora` is config-dependent: it is false (and `Forward(adapter)` throws) for MLA, MoE, Gemma and the high-precision
-(IQ-quant) forward, none of which reach a LoRA hook; before #2108 these dropped the adapter (the MLA and MoE branches never read it). Cells marked `?` were
-not audited. Which adapter *sites* a class applies (attention q/k/v/o and the dense FFN on the dense host; routed experts on MoE hosts; the Gated DeltaNet
-projections on the Qwen3.5 hybrid) is described per model in the sections above.
+The dense GPU hosts decide **per site**, not per model. `CudaTransformerModel` applies q/k/v/o and dense gate/up/down; `RequireAdapterAcceptable` refuses, naming them, only the
+entries that have no hook (an MLA attention entry, a routed-expert or MoE-layer FFN entry, any other projection name), so an attention-only adapter still works on a Mixtral,
+QwenMoe, OLMoE or gpt-oss GGUF. Only the F32 dense forward (the Gemma family, OLMo 2, SmolLM3 and Granite with non-foldable scalars) has no hook at all, so it reports
+`SupportsRuntimeLora = false`; the uncached high-precision (IQ-quant) forward, which takes no KV cache, is refused per call (pass a cache). `VulkanTransformerModel` applies every
+layout except the Gemma 4 backbone (Gemma 4, DiffusionGemma). The server's diffusion route answers 400 `lora_not_supported` for an adapter, and the diffusion generator does not take
+the prompt-KV fast path while one is active. Which adapter *sites* a class applies is described per model in the sections above; the per-model (not per-site) gap is the set of
+sites a dense host has no hook for, listed here: CUDA MLA attention and CUDA routed experts, Vulkan Gemma 4 attention and FFN, and the Qwen3.5 MoE hybrid's non-expert targets (#2121).
 
 **Qwen3.5 / 3.6 MoE hybrid (CPU and CUDA).** Both apply the same contract (`Qwen3MoeHybridLora`): only the routed-expert projections
 `mlp.experts.{j}.{gate,up,down}_proj` carry an adapter, scale `alpha / rank`, the delta is added to each expert's gate and up GEMM output before SwiGLU and to its
@@ -152,7 +157,8 @@ non-square (32 / 48) synthetic fixture, so a swapped in/out dim is detectable (t
 **Known gaps.**
 
 1. LoRA on the GDN, attention and shared-expert targets of the qwen35moe models is not implemented on any backend (#2121); such an adapter is refused, not half applied.
-2. Vulkan qwen35moe refuses adapters (no Vulkan MoE LoRA path); Vulkan Gemma / Gemma 4 and CPU Gemma adapter site coverage was not audited (`?` above).
+2. Vulkan qwen35moe refuses adapters (no Vulkan MoE LoRA path); Vulkan Gemma 4 refuses (no hook in its recorders).
+3. Known pre-existing bug, not changed here: the CPU `MoeSwiGluMlp` adds the per-expert down delta before the NVFP4 per-expert output scale, so the delta is scaled too (Vulkan is correct).
 
 ## Qwen4-Exp CPU path (#845)
 

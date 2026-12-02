@@ -114,10 +114,12 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 
 | Architecture(s) | CPU | CUDA | Vulkan |
 |---|---|---|---|
-| Plain-GQA dense-host architectures (Llama, Mistral, Phi, Qwen, Granite, SmolLM3, OLMo 2, BitNet, ...) | applies | applies | applies |
-| MLA (`DeepSeekV2`, `DeepSeekV3`) | applies | refuses | applies |
-| MoE on the dense host (`Mixtral`, `QwenMoe`, `GraniteMoe`, `GptOss`, `Glm4Moe`, `MiMoV2`, `Flint`) | applies | refuses | applies |
-| Gemma family (`Gemma`..`Gemma4`) | `?` | refuses | `?` (`DiffusionGemma` refuses) |
+| Plain-GQA dense-host architectures (Llama, Mistral, Phi, Qwen, Granite with foldable scalars, BitNet, ...) | applies | applies | applies |
+| MLA (`DeepSeekV2`, `DeepSeekV3`) | applies | dense-FFN sites only; MLA attention entries refused | applies |
+| MoE on the dense host (`Mixtral`, `QwenMoe`, `GraniteMoe`, `GptOss`, `Glm4Moe`, `MiMoV2`, `Flint`) | applies | attention and dense-layer FFN only; routed-expert entries refused | applies |
+| `Gemma`, `Gemma2`, `Gemma3` | applies | refuses | applies |
+| `Gemma4`, `DiffusionGemma` | applies | refuses | refuses |
+| `Olmo2`, `SmolLM3`, Granite with non-foldable scalars | applies | refuses | applies |
 | `Qwen3HybridDense` (Bonsai 2 / 2.5) | applies | applies (refuses on a `--gpu-layers N` split) | applies |
 | `Qwen3MoeHybrid` | applies (routed experts; other targets refused, #2121) | applies (routed experts; RTX 3060 run pending) | refuses |
 | `Qwen4Exp` | applies | None | refuses |
