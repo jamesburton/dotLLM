@@ -581,13 +581,14 @@ public sealed class ModelAdapterVariantsTests : IDisposable
 
     private sealed class StubAdapter : ILoraAdapter
     {
+        public bool Disposed { get; private set; }
         public string Name => "stub";
         public int Rank => 1;
         public float Alpha => 1f;
         public IReadOnlyList<string> TargetModules => [];
         public LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, LoraRegion region = LoraRegion.Any) => null;
         public bool IsCompatible(ModelConfig baseConfig) => true;
-        public void Dispose() { }
+        public void Dispose() => Disposed = true;
     }
 
     private ServerState StateWithDefaultAdapter(bool withAdapter)
@@ -597,6 +598,7 @@ public sealed class ModelAdapterVariantsTests : IDisposable
         if (withAdapter) generator.DefaultAdapter = new StubAdapter();
         var state = new ServerState
         {
+            Config = model.Config,
             Options = new ServerOptions { Model = VariantId, ModelId = VariantId, Device = "cpu", VariantSpec = withAdapter ? "abliterated:lora" : null },
             Residency = new ModelResidencyManager { MaxResidentModels = 1 },
             Model = model, Generator = generator, IsReady = true,
@@ -618,6 +620,91 @@ public sealed class ModelAdapterVariantsTests : IDisposable
         var stock = StateWithDefaultAdapter(withAdapter: false);                                    // control: a stock model still reports an unknown adapter as before
         Assert.Null(LoraEndpoints.Resolve(null, stock));
         Assert.Contains("is not loaded", Assert.Throws<LoraAdapterNotFoundException>(() => LoraEndpoints.Resolve("someone-elses", stock)).Message);
+    }
+
+    [Fact]
+    public void LoadWithAnExplicitPath_IsRefusedForAVariantId_SoStockIsNeverServedUnderTheVariantsId()
+    {
+        InstallBothFiles();
+        string stockPath = HubCache.SnapshotFilePath(BaseRepo, BaseCommit, BaseFile, CacheRoot);
+
+        var ex = Assert.Throws<ModelVariantException>(() => ModelManagementEndpoint.ResolveLoadAdapter(VariantId, stockPath, null));
+        Assert.Equal("variant_path_conflict", ex.Code);
+        Assert.NotNull(ModelManagementEndpoint.ResolveLoadAdapter(VariantId, null, null));        // without a path the variant loads with its adapter
+        Assert.Null(ModelManagementEndpoint.ResolveLoadAdapter(StockId, stockPath, null));        // the stock id with its file is a plain stock load
+        Assert.Null(ModelManagementEndpoint.ResolveLoadAdapter(StockId, null, null));
+
+        ModelProfileStore.Save("lora-bonsai", new ModelProfile { From = BaseRepo + ":PQ2_0-mtp", Variant = "abliterated:lora" });
+        Assert.Throws<ModelVariantException>(() => ModelManagementEndpoint.ResolveLoadAdapter("lora-bonsai", stockPath, null));   // a variant profile too
+    }
+
+    [Fact]
+    public void SchedulerAllowed_IsFalseForAnyModelCarryingAnAdapter_AtLoadAndAtRebuild()
+    {
+        var plain = new ServerOptions { Model = "m", ModelId = "m" };
+        var withOptions = plain with { VariantAdapterPath = "x.gguf" };
+        var stateNo = StateWithDefaultAdapter(withAdapter: false);
+        var stateYes = StateWithDefaultAdapter(withAdapter: true);
+
+        Assert.True(ServerStartup.SchedulerAllowed(plain, null));
+        Assert.True(ServerStartup.SchedulerAllowed(plain, stateNo.Generator));
+        Assert.False(ServerStartup.SchedulerAllowed(withOptions, null));
+        Assert.False(ServerStartup.SchedulerAllowed(plain, stateYes.Generator));
+    }
+
+    [Fact]
+    public void ChunkCache_TreatsAnAdapterVariantAsUnsupported_AndAStockModelNotForThatReason()
+    {
+        Assert.Equal("LoRA adapter variant", DotLLM.Server.ChunkCache.ChunkCacheRuntime.UnsupportedReason(StateWithDefaultAdapter(withAdapter: true)));
+        Assert.NotEqual("LoRA adapter variant", DotLLM.Server.ChunkCache.ChunkCacheRuntime.UnsupportedReason(StateWithDefaultAdapter(withAdapter: false)));
+    }
+
+    [Fact]
+    public async Task Residency_AVariantStashedForAStockRequest_ComesBackWithItsAdapterStillLive()
+    {
+        InstallBothFiles();
+        var adapters = new List<StubAdapter>();
+        var state = new ServerState
+        {
+            Options = new ServerOptions { Model = "", ModelId = "none", Device = "cpu", UsePaged = false, PromptCacheEnabled = false },
+            Residency = new ModelResidencyManager { MaxResidentModels = 2 },
+        };
+        state.ModelLoader = (path, options) =>
+        {
+            var model = new StubModel();
+            var gen = new TextGenerator(model, new StubTokenizer(), (cfg, size) => throw new NotSupportedException());
+            if (options.VariantAdapterPath is not null) { var a = new StubAdapter(); adapters.Add(a); gen.DefaultAdapter = a; }
+            return new ServerState { Options = options, Model = model, Generator = gen, Config = model.Config, LoadedModelPath = path };
+        };
+        _states.Add(state);
+
+        Assert.Null(await state.EnsureActiveAsync(VariantId, null, CancellationToken.None));
+        var first = state.Generator!.DefaultAdapter;
+        Assert.Null(await state.EnsureActiveAsync(StockId, null, CancellationToken.None));       // the variant is stashed, not dropped
+        Assert.Null(state.Generator!.DefaultAdapter);
+        Assert.False(adapters[0].Disposed);
+
+        Assert.Null(await state.EnsureActiveAsync(VariantId, null, CancellationToken.None));     // and comes back as the same live adapter, not a reload
+        Assert.Same(first, state.Generator!.DefaultAdapter);
+        Assert.False(adapters[0].Disposed);
+        Assert.Single(adapters);
+    }
+
+    [Fact]
+    public void TheAdapterIsHashedOnEveryResolve_ASameSizeEditAfterVerificationIsRejected()
+    {
+        var v = Entry();
+        Put(BaseRepo, BaseCommit, BaseFile, BaseBytes);
+        string adapterPath = Put(AdapterRepo, AdapterCommit, AdapterFile, AdapterBytes);
+        Assert.NotNull(ModelVariantStore.FindResolvedLocal(v, ModelsDir, CacheRoot));          // verified and recorded
+        string mirror = HubCache.MirrorPath(AdapterRepo, AdapterFile, ModelsDir);
+
+        var edited = (byte[])AdapterBytes.Clone();
+        edited[10] ^= 0xFF;                                                                    // same length
+        File.WriteAllBytes(ModelResolver.ResolveLinks(File.Exists(mirror) ? mirror : adapterPath), edited);
+        File.WriteAllBytes(adapterPath, edited);
+
+        Assert.Throws<ModelVariantChecksumException>(() => ModelVariantStore.FindResolvedLocal(v, ModelsDir, CacheRoot));
     }
 
     [Fact]

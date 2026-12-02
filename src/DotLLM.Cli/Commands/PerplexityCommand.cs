@@ -397,6 +397,11 @@ internal sealed class PerplexityCommand : AsyncCommand<PerplexityCommand.Setting
 
         if (!TryResolvePlacement(settings, backend, gpuLayers, numLayers, out placement))
             return 1;
+        if (loraSpecs.Length > 0 && placement.UsesLayerWindows)
+        {
+            AnsiConsole.MarkupLine("[red]--lora / an adapter --variant cannot be combined with --cycle / --first-layer: the layer-window engine scores without the adapter, which would report the base model.[/]");
+            return 1;
+        }
 
         if (placement.UsesLayerWindows)
         {
@@ -555,6 +560,9 @@ internal sealed class PerplexityCommand : AsyncCommand<PerplexityCommand.Setting
         {
             if (loraSpecs.Length > 0)
             {
+                // A model that does not apply runtime adapters would silently score the BASE (or throw): refuse it by the same capability the server uses.
+                if (!DotLLM.Server.ServerStartup.ModelAppliesRuntimeAdapters(model))
+                    throw new NotSupportedException($"The {model.GetType().Name} ({config.Architecture}) does not apply runtime LoRA adapters on this device; --lora / an adapter --variant would score the base model.");
                 var stack = new List<(DotLLM.Core.Lora.ILoraAdapter adapter, float weight)>();
                 for (int li = 0; li < loraSpecs.Length; li++)
                 {

@@ -633,7 +633,9 @@ public static class ModelVariantStore
             // A stock file: verified by hashing once, then trusted while its length and write time are unchanged (never a variant sidecar).
             if (TrustedBasePath(v, modelsDir) is { } trusted) return trusted;
         }
-        var rec = v.IsBaseOfAdapter ? null : ReadRecord(v.Repo, v.File, modelsDir);
+        // The adapter of an adapter entry is small (a few MB), so it is hashed on every resolve rather than trusted on its sidecar and size (a same-size edit would pass);
+        // the stock base is trusted only through its length + write-time cache (above), and a whole-file variant through its sidecar as before.
+        var rec = v.IsBaseOfAdapter || v.ParentEntry is not null ? null : ReadRecord(v.Repo, v.File, modelsDir);
         if (rec is { Sha256: { } recSha } && recSha.Equals(v.Sha256, StringComparison.OrdinalIgnoreCase)
             && File.Exists(mirror) && rec.SizeBytes == ModelResolver.FileLength(mirror))
             return mirror;
@@ -954,7 +956,9 @@ public static class ModelVariantStore
                 Sha256 = v.Sha256, SizeBytes = ModelResolver.FileLength(path), Path = path,
                 LastWriteUtcTicks = File.GetLastWriteTimeUtc(ModelResolver.ResolveLinks(path)).Ticks,
             };
-            File.WriteAllText(cache, JsonSerializer.Serialize(rec, ModelVariantJsonContext.Default.BaseVerification));
+            string tmp = cache + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(rec, ModelVariantJsonContext.Default.BaseVerification));
+            File.Move(tmp, cache, overwrite: true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* a missing cache only costs one re-hash */ }
     }

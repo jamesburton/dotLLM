@@ -1203,7 +1203,7 @@ public static class ServerStartup
             && TextGenerator.ParseCloverDecodeOption(Environment.GetEnvironmentVariable("DOTLLM_CLOVER_DECODE") ?? "causal") == CloverDecodeMode.Block;
         // A model served as "base + adapter" (#2111) builds no scheduler: its batch forward carries no adapter, so a scheduled request would be answered by the BASE model.
         if ((pagedFactory is not null || vulkanScheduler) && kvFactory is not null && draftModel is null && !mtpActive && options.PromptLookup is null
-            && !cloverBlock && options.VariantAdapterPath is null)
+            && !cloverBlock && SchedulerAllowed(options, null))
         {
             var schedulerOptions = ResolveSchedulerOptions(options);
             if (vulkanScheduler)
@@ -1280,13 +1280,24 @@ public static class ServerStartup
     ];
 
     /// <summary>
+    /// Whether a continuous-batch scheduler may be built for a model (#2111): never for one served as "base + adapter" (<paramref name="options"/> name its adapter, or its
+    /// <paramref name="generator"/> carries one): the batch forward carries no adapter, so a scheduled request would be answered by the base model. Used at load and at rebuild.
+    /// </summary>
+    internal static bool SchedulerAllowed(ServerOptions options, TextGenerator? generator) =>
+        options.VariantAdapterPath is null && generator?.DefaultAdapter is null;
+
+    /// <summary>True when <paramref name="model"/> applies a runtime LoRA adapter on every projection (the Qwen3.5 hybrid on CPU, Vulkan and CUDA, #2097); any other model would ignore or reject one.</summary>
+    public static bool ModelAppliesRuntimeAdapters(IModel model) =>
+        AdapterVariantModelTypes.Contains(model.GetType().Name, StringComparer.Ordinal);
+
+    /// <summary>
     /// Loads the adapter of a "base + adapter" variant (#2111) for <paramref name="model"/>: the GGUF adapter, checked against the model's config,
     /// at the index entry's default scale. A model that does not apply adapters refuses here: a variant that silently answered from the stock
     /// model would be worse than a failed load.
     /// </summary>
     internal static ILoraAdapter LoadVariantAdapter(string path, float scale, ModelConfig config, IModel model, string? spec)
     {
-        if (!AdapterVariantModelTypes.Contains(model.GetType().Name, StringComparer.Ordinal))
+        if (!ModelAppliesRuntimeAdapters(model))
             throw new InvalidServerOptionException(
                 $"Variant '{spec}' is a LoRA adapter variant, but the loaded {model.GetType().Name} ({config.Architecture}) does not apply runtime LoRA adapters on this device " +
                 "(a partial GPU offload or another backend); it would answer from the stock model. Choose a device that holds the whole model.");

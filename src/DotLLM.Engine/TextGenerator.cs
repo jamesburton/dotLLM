@@ -108,6 +108,18 @@ public sealed partial class TextGenerator
     private long _legacyPrefixProtected;      // single-slot requests that ran cold to protect an unexpired conversation
     private IReadOnlyList<DotLLM.Core.Vision.ImageSpan>? _requestImages;   // image spans of the running request (#2035); null when it has none. Such a request reuses and stores no prefix
     private int _requestSavePoint = -1;       // the running request's save point (start of its last user message), or -1
+    /// <summary>
+    /// The adapter a request runs with: its own, else <see cref="DefaultAdapter"/>. On a generator that has a default, a DIFFERENT non-null adapter is refused: it
+    /// can only be an adapter resolved against another model (a request that raced a model swap), and running it would stack or replace the variant's own.
+    /// </summary>
+    private ILoraAdapter? EffectiveAdapter(ILoraAdapter? adapter)
+    {
+        var d = DefaultAdapter;
+        if (d is not null && adapter is not null && !ReferenceEquals(adapter, d))
+            throw new InvalidOperationException("This model is served with its own LoRA adapter (a base + adapter variant); a different adapter cannot be applied to it.");
+        return adapter ?? d;
+    }
+
     private bool _requestHadAdapter;          // the running request carries a LoRA adapter: it may not leave a recurrent checkpoint a base-model request could restore
     private bool _lastLookupProtected;        // the most recent request was a protected miss (telemetry)
 
@@ -412,7 +424,7 @@ public sealed partial class TextGenerator
         CancellationToken cancellationToken = default)
     {
         options ??= new InferenceOptions();
-        adapter ??= DefaultAdapter;   // a model served as "base + adapter" (#2111) applies it on EVERY path through this generator
+        adapter = EffectiveAdapter(adapter);   // a model served as "base + adapter" (#2111) applies it on EVERY path through this generator
 
         int[] promptIds = _tokenizer.Encode(prompt);
         promptIds = ExpandImagePlaceholders(promptIds, options, adapter);
@@ -1058,7 +1070,7 @@ public sealed partial class TextGenerator
         ILoraAdapter? adapter = null)
     {
         options ??= new InferenceOptions();
-        adapter ??= DefaultAdapter;   // see GenerateCore
+        adapter = EffectiveAdapter(adapter);   // see GenerateCore
 
         int[] promptIds = _tokenizer.Encode(prompt);
         promptIds = ExpandImagePlaceholders(promptIds, options, adapter);
@@ -1681,14 +1693,16 @@ public sealed partial class TextGenerator
         }
 
         // Cross-request prefix trie (Step 37) takes priority — multiple sessions share blocks.
-        if (_prefixTrieManager != null && !recurrent)
+        // An adapter request neither looks up nor stores in the dense prefix caches: they are keyed by tokens only, so adapter-conditioned KV would be served to
+        // a request without the adapter (and base KV to one with it).
+        if (_prefixTrieManager != null && !recurrent && adapter is null)
         {
             int cacheSize = Math.Min(promptLen + maxTokens, _model.Config.MaxSequenceLength);
             var admission = _prefixTrieManager.Admit(promptIds, cacheSize);
             return (admission.Cache, admission.CachedTokens, true);
         }
 
-        if (_prefixCache != null && !recurrent)
+        if (_prefixCache != null && !recurrent && adapter is null)
         {
             var (entry, matchedTokens) = _prefixCache.FindMatch(promptIds, out var protectedEntry, out int protectedShared);
 
@@ -1831,6 +1845,7 @@ public sealed partial class TextGenerator
         // Every normal end of a request passes through here (before its terminal token is yielded): the request succeeded.
         _recurrentPrefixRequestPending = false;
         if (_requestImages is not null) return;   // image requests are never retained (see ResolveKvCache)
+        if (_requestHadAdapter) return;           // adapter-conditioned KV / state is never filed under the base model's tokens (see ResolveKvCache)
 
         // Recurrent models never reuse a KV-only prefix (see ResolveKvCache): nothing to store. The agent-aware single slot does
         // checkpoint the state at the end of the reply, so the next turn skips the reply too (issue #1654).

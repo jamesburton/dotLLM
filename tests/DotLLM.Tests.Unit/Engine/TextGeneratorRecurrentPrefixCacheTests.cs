@@ -965,6 +965,64 @@ public sealed class TextGeneratorRecurrentPrefixCacheTests
         Assert.True(branch.Timings.CachedTokenCount > 0);
     }
 
+    [Fact]
+    public void DefaultAdapter_RefusesADifferentAdapter_AndAcceptsItsOwn_OnBothGenerationPaths()
+    {
+        // A request that raced a model swap can arrive carrying an adapter resolved against ANOTHER model: it must never replace or stack on the variant's own.
+        var (cached, _, model) = Build();
+        var own = new StubAdapter();
+        cached.DefaultAdapter = own;
+
+        Assert.Throws<InvalidOperationException>(() => cached.Generate(Prompt(30), Opts, adapter: new StubAdapter()));
+        Assert.Throws<InvalidOperationException>(() => cached.GenerateStreamingTokensAsync(Prompt(30), Opts, adapter: new StubAdapter()).ToBlockingEnumerable().ToList());
+        Assert.Empty(model.Adapters);                                              // nothing was forwarded
+
+        cached.Generate(Prompt(31), Opts, adapter: own);                          // the same instance is fine
+        Assert.All(model.Adapters, a => Assert.Same(own, a));
+    }
+
+    private static (TextGenerator Gen, HistoryModel Model, DotLLM.Engine.PromptCache.PrefixCache Cache) BuildDense()
+    {
+        var model = new HistoryModel { Recurrent = false };
+        var cache = new DotLLM.Engine.PromptCache.PrefixCache(4, DotLLM.Engine.PromptCache.PrefixCachePolicy.Lru);
+        Func<ModelConfig, int, IKvCache> kv = (cfg, size) => new SimpleKvCache(KvGeometry.FromConfig(cfg), size);
+        return (new TextGenerator(model, new CsvTokenizer(), kv, cache), model, cache);
+    }
+
+    [Fact]
+    public void DensePrefixCache_AnAdapterRequest_NeverLooksUp_AndNeverStores()
+    {
+        // The dense caches are keyed by tokens only: KV computed under an adapter must not be served to a request without it, nor base KV to one with it.
+        var (gen, _, cache) = BuildDense();
+        using var _c = cache;
+        gen.Generate(Prompt(30), Opts);
+        Assert.True(gen.Generate(Prompt(31), Opts).Timings.CachedTokenCount > 0);   // control: without an adapter the shared prefix IS reused
+
+        var withAdapter = gen.Generate(Prompt(32), Opts, adapter: new StubAdapter());
+        Assert.Equal(0, withAdapter.Timings.CachedTokenCount);                      // no lookup
+
+        var (gen2, _, cache2) = BuildDense();
+        using var _c2 = cache2;
+        gen2.Generate(Prompt(30), Opts, adapter: new StubAdapter());                // an adapter request ...
+        Assert.Equal(0, gen2.Generate(Prompt(31), Opts).Timings.CachedTokenCount);  // ... leaves nothing a base request could reuse
+    }
+
+    [Fact]
+    public void BackendPerplexityModel_ForwardsItsAdapter_AndWithoutOneForwardsNone()
+    {
+        var model = new HistoryModel();
+        var adapter = new StubAdapter();
+        int[] tokens = [2, 3, 4], positions = [0, 1, 2];
+
+        using (new DotLLM.Models.Evaluation.BackendPerplexityModel(model, -1, true, null, adapter).Forward(tokens, positions)) { }
+        Assert.Same(adapter, Assert.Single(model.Adapters));
+
+        model.Adapters.Clear();
+        using (new DotLLM.Models.Evaluation.BackendPerplexityModel(model, -1, true).Forward(tokens, positions)) { }
+        Assert.Empty(model.Adapters);                                              // the control: no adapter given, none forwarded
+        Assert.False(DotLLM.Server.ServerStartup.ModelAppliesRuntimeAdapters(model));   // a model outside the capability list is refused by perplexity --lora
+    }
+
     private sealed class CsvTokenizer : ITokenizer
     {
         public int VocabSize => Vocab;
@@ -1008,7 +1066,9 @@ public sealed class TextGeneratorRecurrentPrefixCacheTests
         public long ComputeMemoryBytes => 0;
         public void Dispose() { }
 
-        public bool RequiresPerSequenceState => true;
+        /// <summary>False makes the fake a dense (KV-only) model, for the dense prefix-cache tests.</summary>
+        public bool Recurrent { get; set; } = true;
+        public bool RequiresPerSequenceState => Recurrent;
         public void ResetSequenceState() => _state = 0;
         public bool SupportsRecurrentStateCheckpoint => true;
         public object? CheckpointRecurrentState() => _state;

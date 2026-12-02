@@ -1474,7 +1474,7 @@ public sealed class ServerState : IDisposable
         if (PagedFactory is null || KvCacheFactory is null || DraftModel is not null || Options.PromptLookup is not null || Model is null || Tokenizer is null)
             return;
         // A model served as "base + adapter" (#2111) never gets a scheduler: the batch forward carries no adapter (see ServerStartup.LoadModelCore).
-        if (Options.VariantAdapterPath is not null || Generator?.DefaultAdapter is not null)
+        if (!ServerStartup.SchedulerAllowed(Options, Generator))
             return;
 
         var schedulerOptions = ServerStartup.ResolveSchedulerOptions(Options);

@@ -50,6 +50,21 @@ public static class ModelManagementEndpoint
         return request.Length == 0 || string.Equals(request, "auto", StringComparison.OrdinalIgnoreCase) ? null : request;
     }
 
+    /// <summary>
+    /// The adapter a <c>/v1/models/load</c> of <paramref name="model"/> must carry (#2111): the variant id's (or a variant profile's) verified adapter, null for
+    /// any other model. An explicit <paramref name="explicitPath"/> names ONE file, so it cannot be combined with a base + adapter variant: that would register
+    /// the stock file under the variant's id (the id parses to the variant whatever file is loaded). Refused, never reinterpreted.
+    /// </summary>
+    /// <exception cref="ModelVariantException">The variant's adapter is missing or fails its pin, or a path is combined with the variant.</exception>
+    internal static (string AdapterPath, float Scale, string Spec)? ResolveLoadAdapter(string model, string? explicitPath, string? quant)
+    {
+        var adapter = ServerStartup.ResolveVariantAdapter(model, quant);
+        if (adapter is not null && !string.IsNullOrEmpty(explicitPath))
+            throw new ModelVariantException("variant_path_conflict",
+                $"'{model}' is a base + LoRA adapter variant (a base file plus an adapter), so it cannot be loaded from an explicit file path: that would serve the file without the adapter under the variant's id. Omit 'path', or load the file under its own id.");
+        return adapter;
+    }
+
     public static void Map(WebApplication app)
     {
         app.MapGet("/v1/models/available", (ServerState state) =>
@@ -128,7 +143,7 @@ public static class ModelManagementEndpoint
             // (#2111) The adapter of a base + adapter variant belongs to THIS load: it is resolved (and verified) here, and always set on the new options,
             // so a load of any other model (or of an explicit stock file path) can never inherit the previous model's adapter.
             (string AdapterPath, float Scale, string Spec)? loadAdapter;
-            try { loadAdapter = !string.IsNullOrEmpty(request.ModelPath) ? null : ServerStartup.ResolveVariantAdapter(request.Model, request.Quant); }
+            try { loadAdapter = ResolveLoadAdapter(request.Model, request.ModelPath, request.Quant); }
             catch (ModelVariantException ex)
             {
                 return Results.BadRequest(ErrorResponse.InvalidRequest(ex.Message, param: "model", code: ex.Code));
