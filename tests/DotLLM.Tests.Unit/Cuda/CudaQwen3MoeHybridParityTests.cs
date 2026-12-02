@@ -391,10 +391,13 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
         public nint TokenEmbedPtr;
         public nint OutputWeightPtr;
 
+        /// <summary>The routed-expert intermediate width of this fixture (default 32 = hidden; the LoRA tests also build 48 so in/out dims differ, #2108).</summary>
+        private int _moeI = MoeIntermediate;
+
         public static CudaQwen3MoeHybridFixture Build(
-            int seed, float sharedGateAmplitude = 0.05f, bool gdnOnly = false)
+            int seed, float sharedGateAmplitude = 0.05f, bool gdnOnly = false, int moeIntermediate = MoeIntermediate)
         {
-            var b = new CudaQwen3MoeHybridFixture();
+            var b = new CudaQwen3MoeHybridFixture { _moeI = moeIntermediate };
             b.BuildInternal(seed, sharedGateAmplitude, gdnOnly);
             return b;
         }
@@ -428,7 +431,7 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
             {
                 NumExperts = NumExperts,
                 NumExpertsPerTok = NumExpertsPerTok,
-                MoeIntermediateSize = MoeIntermediate,
+                MoeIntermediateSize = _moeI,
                 NormTopKProb = true,
                 SharedExpertIntermediateSize = SharedIntermediate,
                 NumSharedExperts = 1,
@@ -568,9 +571,9 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
             var w3 = new nint[NumExperts];
             for (int e = 0; e < NumExperts; e++)
             {
-                w1[e] = AllocFloatsUniform(MoeIntermediate * HiddenSize, rng, 0.05f);
-                w2[e] = AllocFloatsUniform(HiddenSize * MoeIntermediate, rng, 0.05f);
-                w3[e] = AllocFloatsUniform(MoeIntermediate * HiddenSize, rng, 0.05f);
+                w1[e] = AllocFloatsUniform(_moeI * HiddenSize, rng, 0.05f);
+                w2[e] = AllocFloatsUniform(HiddenSize * _moeI, rng, 0.05f);
+                w3[e] = AllocFloatsUniform(_moeI * HiddenSize, rng, 0.05f);
             }
             nint[] sharedGate = [AllocFloatsUniform(SharedIntermediate * HiddenSize, rng, 0.05f)];
             nint[] sharedUp = [AllocFloatsUniform(SharedIntermediate * HiddenSize, rng, 0.05f)];
@@ -583,7 +586,7 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
                 numExperts: NumExperts,
                 numExpertsPerTok: NumExpertsPerTok,
                 hiddenSize: HiddenSize,
-                intermediateSize: MoeIntermediate,
+                intermediateSize: _moeI,
                 normTopKProb: true,
                 sharedGateProj: sharedGate,
                 sharedUpProj: sharedUp,

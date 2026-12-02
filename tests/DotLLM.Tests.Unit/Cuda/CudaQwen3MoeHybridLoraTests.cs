@@ -114,11 +114,13 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
     private static readonly int[] Tok = [3, 1, 4, 2], Pos = [0, 1, 2, 3];
 
     /// <summary>Prefill parity against the CPU oracle, with proof the adapter did something (effect size) and the hook ran on every expert it was routed to.</summary>
-    [SkippableFact]
-    public void Prefill_WithExpertLora_MatchesCpu_AndTheAdapterHasARealEffect()
+    [SkippableTheory]
+    [InlineData(32)]   // hidden == MoE intermediate
+    [InlineData(48)]   // non-square: a swapped in/out dim is detectable
+    public void Prefill_WithExpertLora_MatchesCpu_AndTheAdapterHasARealEffect(int moeI)
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
-        using var fx = Fixture.Build(seed: 11);
+        using var fx = Fixture.Build(seed: 11, moeIntermediate: moeI);
         using var adapter = ExpertAdapter(fx.Config, alpha: 8f);
         float[] cpuBase = Cpu(fx, Tok, Pos, null), cpuLora = Cpu(fx, Tok, Pos, adapter);
         long applied = 0;
@@ -134,22 +136,26 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
     }
 
     /// <summary>Decode (one token, the path that used to take the device-routed / grouped GEMV bodies) with the adapter, after an adapted prefill.</summary>
-    [SkippableFact]
-    public void PrefillThenDecode_WithExpertLora_MatchesCpu()
+    [SkippableTheory]
+    [InlineData(32)]
+    [InlineData(48)]
+    public void PrefillThenDecode_WithExpertLora_MatchesCpu(int moeI)
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
-        using var fx = Fixture.Build(seed: 31);
+        using var fx = Fixture.Build(seed: 31, moeIntermediate: moeI);
         using var adapter = ExpertAdapter(fx.Config, alpha: 8f, seed: 3);
         int[] pt = [5, 0, 3], pp = [0, 1, 2], dt = [7], dp = [3];
         AssertClose(Cpu(fx, pt, pp, adapter, dt, dp), Gpu(fx, ptx!, pt, pp, adapter, decodeTok: dt, decodePos: dp), "adapted decode");
     }
 
     /// <summary>Null adapter is the base path bit for bit; a scale-0 adapter leaves every logit bit-identical (cuBLAS beta=1, alpha=0).</summary>
-    [SkippableFact]
-    public void NullAndZeroScaleAdapter_AreBitIdenticalToBase()
+    [SkippableTheory]
+    [InlineData(32)]
+    [InlineData(48)]
+    public void NullAndZeroScaleAdapter_AreBitIdenticalToBase(int moeI)
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
-        using var fx = Fixture.Build(seed: 11);
+        using var fx = Fixture.Build(seed: 11, moeIntermediate: moeI);
         using var zero = ExpertAdapter(fx.Config, alpha: 0f);
         float[] b = Gpu(fx, ptx!, Tok, Pos, null);
         Assert.Equal(b, Gpu(fx, ptx!, Tok, Pos, zero));
@@ -157,18 +163,52 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
 
     /// <summary>Each deliberate mistake must fail the parity check the real implementation passes (and must change the output, so it cannot pass by being inert).</summary>
     [SkippableTheory]
-    [InlineData(CudaMoeLoraHook.Mutant.WrongExpert)]
-    [InlineData(CudaMoeLoraHook.Mutant.DropScale)]
-    [InlineData(CudaMoeLoraHook.Mutant.SkipAll)]
-    public void Mutants_AreCaughtByTheCpuParityCheck(CudaMoeLoraHook.Mutant mutant)
+    [InlineData(CudaMoeLoraHook.Mutant.WrongExpert, 32)]
+    [InlineData(CudaMoeLoraHook.Mutant.WrongExpert, 48)]
+    [InlineData(CudaMoeLoraHook.Mutant.DropScale, 32)]
+    [InlineData(CudaMoeLoraHook.Mutant.DropScale, 48)]
+    [InlineData(CudaMoeLoraHook.Mutant.SkipAll, 32)]
+    [InlineData(CudaMoeLoraHook.Mutant.SkipAll, 48)]
+    [InlineData(CudaMoeLoraHook.Mutant.SwapDims, 48)]   // only the non-square fixture can see a swapped in/out dim
+    public void Mutants_AreCaughtByTheCpuParityCheck(CudaMoeLoraHook.Mutant mutant, int moeI)
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
-        using var fx = Fixture.Build(seed: 11);
+        using var fx = Fixture.Build(seed: 11, moeIntermediate: moeI);
         using var adapter = ExpertAdapter(fx.Config, alpha: 8f);
         float[] cpu = Cpu(fx, Tok, Pos, adapter);
         AssertClose(cpu, Gpu(fx, ptx!, Tok, Pos, adapter), "control (real implementation)");
         float[] bad = Gpu(fx, ptx!, Tok, Pos, adapter, mutant);
         Assert.True(MaxDiff(cpu, bad) > AbsTol + RelTol * 5, $"{mutant} survived: it stays within {MaxDiff(cpu, bad):E3} of the CPU oracle");
+    }
+
+    /// <summary>
+    /// Documents why the non-square fixture exists: with hidden == MoE intermediate the SwapDims mutant is EQUIVALENT (it still matches the CPU oracle), so the
+    /// square fixture alone could never catch a swapped in/out dim in the expert delta.
+    /// </summary>
+    [SkippableFact]
+    public void SwapDims_IsInvisibleOnTheSquareFixture()
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
+        using var fx = Fixture.Build(seed: 11, moeIntermediate: 32);
+        using var adapter = ExpertAdapter(fx.Config, alpha: 8f);
+        AssertClose(Cpu(fx, Tok, Pos, adapter), Gpu(fx, ptx!, Tok, Pos, adapter, CudaMoeLoraHook.Mutant.SwapDims), "SwapDims on a square fixture");
+    }
+
+    /// <summary>On the non-square fixture an adapter whose expert factors are declared with swapped in/out dims is refused before any compute, naming the site.</summary>
+    [SkippableFact]
+    public void SwappedInOutDims_AreRefusedOnTheNonSquareFixture()
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
+        using var fx = Fixture.Build(seed: 11, moeIntermediate: 48);
+        int hidden = fx.Config.HiddenSize, inter = fx.Config.Moe!.MoeIntermediateSize;
+        Assert.NotEqual(hidden, inter);
+        using var adapter = new LoraAdapter("swapped", Rank, 8f, ["experts.gate_proj"]);
+        nint b = LoraAdapter.AllocAligned((long)Rank * inter), a = LoraAdapter.AllocAligned((long)hidden * Rank);
+        Fill((float*)b, Rank * inter, new Random(1), 0.1f); Fill((float*)a, hidden * Rank, new Random(2), 0.1f);
+        adapter.AddLayerWeights(0, "mlp.experts.0.gate_proj", new LoraLayerWeights(a, b, inter, hidden));   // gate is hidden -> inter; this is inter -> hidden
+        var ex = Assert.Throws<ArgumentException>(() => Gpu(fx, ptx!, Tok, Pos, adapter));
+        Assert.Contains("mlp.experts.0.gate_proj", ex.Message);
+        Assert.Contains("shape", ex.Message);
     }
 
     /// <summary>An adapter with a non-expert target is refused whole, naming the site and #2121, before anything runs.</summary>

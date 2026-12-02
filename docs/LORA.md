@@ -146,7 +146,8 @@ down GEMM output; the shared expert, router, GDN and attention are not adaptable
 naming every unsupported site and pointing at #2121 (LoRA on the non-expert targets). The CUDA model (`CudaMoeLoraHook`, `CudaQwen3MoeHybridTransformerModel.Lora.cs`)
 stages the factors as F16 (the #2101 approach) and runs two F32 cuBLAS GEMMs per expert site after the base projection; the MoE layer takes the per-expert loop while
 an adapter is active (no device-routed decode, no bucketed prefill, no grouped GEMV; the packed expert weights are never expanded). It can move to the fused low-rank
-kernel (#2115) later without changing the contract. Verified by CUDA-vs-CPU parity, identity and mutants in `CudaQwen3MoeHybridLoraTests` (RTX 3060; not run on the dev host).
+kernel (#2115) later without changing the contract. Verified by CUDA-vs-CPU parity, identity and mutants in `CudaQwen3MoeHybridLoraTests` on a square (hidden = MoE intermediate = 32) and a
+non-square (32 / 48) synthetic fixture, so a swapped in/out dim is detectable (the `SwapDims` mutant is equivalent on the square one); RTX 3060 run pending, not run on the dev host.
 
 **Known gaps.**
 

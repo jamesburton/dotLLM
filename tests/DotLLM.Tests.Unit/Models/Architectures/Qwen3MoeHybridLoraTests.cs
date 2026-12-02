@@ -32,7 +32,7 @@ public sealed unsafe class Qwen3MoeHybridLoraTests
     private const int HeadDim = 8;
     private const int RopeDim = 8;
     private const int MaxSeqLen = 8;
-    private const int MoeIntermediate = 16;
+    private const int MoeIntermediate = 24;   // != HiddenSize (16): a swapped in/out dim in an expert delta is detectable (#2108)
     private const int NumExperts = 4;
     private const int NumExpertsPerTok = 2;
 
@@ -131,6 +131,33 @@ public sealed unsafe class Qwen3MoeHybridLoraTests
         }
     }
 
+    /// <summary>
+    /// #2108: with hidden != MoE intermediate, an expert factor declared with swapped in/out dims (gate/up as intermediate x hidden, down as hidden x intermediate)
+    /// is a hard error naming the site, never a silently wrong delta. On a square fixture the swap is invisible.
+    /// </summary>
+    [Fact]
+    public void Forward_WithSwappedInOutDimsOnAnExpertSite_IsRejected()
+    {
+        Assert.NotEqual(HiddenSize, MoeIntermediate);
+        int[] tokenIds = [0, 1, 2, 3];
+        int[] positions = [0, 1, 2, 3];
+        foreach (var (proj, inDim, outDim) in new[] { ("gate_proj", MoeIntermediate, HiddenSize), ("up_proj", MoeIntermediate, HiddenSize), ("down_proj", HiddenSize, MoeIntermediate) })
+        {
+            using var adapter = new LoraAdapter("swapped", rank: 4, alpha: 8f, targetModules: [proj]);
+            for (int e = 0; e < NumExperts; e++)
+                AddDenseEntry(adapter, layer: 0, proj: $"mlp.experts.{e}.{proj}", inputDim: inDim, outputDim: outDim, rank: 4);
+            using var fixture = Fixture.Build(seed: 5);
+            using var model = Qwen3MoeHybridTransformerModel.BuildFromPrebuiltWeights(
+                fixture.Config, fixture.Layers, fixture.OutputNormWeight,
+                fixture.TokenEmbedPtr, QuantizationType.F32,
+                fixture.OutputWeightPtr, QuantizationType.F32, VocabSize, HiddenSize);
+            // Routing may leave an expert unused, but every expert is routed to at least once over the 4 tokens x top-k with this seed; if one is not, its entry is simply unread.
+            var ex = Record.Exception(() => model.Forward(tokenIds, positions, deviceId: -1, kvCache: null, adapter).Dispose());
+            Assert.IsType<InvalidOperationException>(ex);
+            Assert.Contains("shape", ex!.Message, StringComparison.Ordinal);
+        }
+    }
+
     private static LoraAdapter BuildPerExpertMoeAdapter(int layer, int rank, float alpha)
     {
         var adapter = new LoraAdapter(
@@ -151,10 +178,12 @@ public sealed unsafe class Qwen3MoeHybridLoraTests
         LoraAdapter adapter, int layer, string proj, int inputDim, int outputDim, int rank, Random? rng = null)
     {
         rng ??= new Random(1234);
-        nint a = LoraAdapter.AllocAligned((long)rank * inputDim);
-        nint b = LoraAdapter.AllocAligned((long)outputDim * rank);
-        FillRandom((float*)a, rank * inputDim, rng, 0.05f);
-        FillRandom((float*)b, outputDim * rank, rng, 0.05f);
+        // LoraLayerWeights(AHandle, BHandle): B is the down-projection [rank, in], A the up-projection [out, rank]. This helper used to size them the other way
+        // round (harmless only while in == out); on a non-square projection that over-read the A buffer into uninitialised memory (#2108).
+        nint b = LoraAdapter.AllocAligned((long)rank * inputDim);
+        nint a = LoraAdapter.AllocAligned((long)outputDim * rank);
+        FillRandom((float*)b, rank * inputDim, rng, 0.05f);
+        FillRandom((float*)a, outputDim * rank, rng, 0.05f);
         adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inputDim, outputDim));
     }
 
@@ -171,6 +200,7 @@ public sealed unsafe class Qwen3MoeHybridLoraTests
         for (int i = 0; i < n; i++)
         {
             float d = MathF.Abs(a[i] - b[i]);
+            if (!float.IsFinite(d)) return float.PositiveInfinity;   // a NaN must never read as "no effect"
             if (d > maxDiff) maxDiff = d;
         }
         return maxDiff;

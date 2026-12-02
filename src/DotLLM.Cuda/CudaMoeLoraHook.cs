@@ -24,6 +24,8 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         DropScale,
         /// <summary>Applies nothing.</summary>
         SkipAll,
+        /// <summary>Swaps the site's input and output dims (invisible when hidden == expert intermediate).</summary>
+        SwapDims,
     }
 
     private readonly CudaLoraWeightsF16 _weights;
@@ -76,6 +78,7 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         if (Mutation == Mutant.SkipAll || rows <= 0) return;
         int e = Mutation == Mutant.WrongExpert ? (expert + 1) % _numExperts : expert;
         if (!_weights.TryGet(Layer, $"mlp.experts.{e}.{proj}", out nint a, out nint b, out int inDim, out int outDim)) return;
+        if (Mutation == Mutant.SwapDims) (inDim, outDim) = (outDim, inDim);
         int rank = _weights.Rank;
         EnsureScratch(rows, rank);
         float scale = Mutation == Mutant.DropScale ? 1f : _weights.Scale;
