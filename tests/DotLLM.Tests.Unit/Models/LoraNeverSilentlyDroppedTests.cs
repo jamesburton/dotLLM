@@ -182,12 +182,159 @@ public sealed class LoraNeverSilentlyDroppedTests
             () => model.Forward(Tok, Pos, 0, null, adapter, null, true),
         })
         {
-            var ex = Assert.Throws<NotSupportedException>(() => call());
+            var ex = Assert.Throws<LoraNotSupportedException>(() => call());
             Assert.Contains("layer 1 'q_proj'", ex.Message);
             Assert.Contains("layer 2 'mlp.shared_expert.down_proj'", ex.Message);
             Assert.DoesNotContain("mlp.experts.0.gate_proj'", ex.Message);   // the supported site is not blamed
             Assert.Contains("#2121", ex.Message);
         }
+    }
+
+    // ───────── per-site / per-config refusals of the shared GPU dense hosts (no GPU: uninitialised instances with the few fields the decision reads) ─────────
+
+    private static void SetField(object o, string name, object? value)
+    {
+        for (var t = o.GetType(); t is not null; t = t.BaseType)
+            if (t.GetField(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) is { } f) { f.SetValue(o, value); return; }
+        throw new MissingFieldException(o.GetType().Name, name);
+    }
+
+    private static DotLLM.Cuda.CudaTransformerModel UninitCuda(bool mla = false, int? moeLayer = null, bool f32DenseForward = false)
+    {
+        var model = (DotLLM.Cuda.CudaTransformerModel)Uninitialized(typeof(DotLLM.Cuda.CudaTransformerModel));
+        var wType = typeof(DotLLM.Cuda.CudaTransformerModel).GetField("_weights", BindingFlags.Instance | BindingFlags.NonPublic)!.FieldType;
+        object w = RuntimeHelpers.GetUninitializedObject(wType);
+        GC.SuppressFinalize(w);
+        if (mla)
+        {
+            var p = wType.GetProperty("MlaLayers")!;
+            SetField(w, "<MlaLayers>k__BackingField", Array.CreateInstance(p.PropertyType.GetElementType()!, 2));
+        }
+        if (moeLayer is { } ml)
+        {
+            var p = wType.GetProperty("MoeLayers")!;
+            var elem = p.PropertyType.GetElementType()!;   // CudaMoeLayerWeights? : all null = dense layers
+            var arr = Array.CreateInstance(elem, 2);
+            arr.SetValue(RuntimeHelpers.GetUninitializedObject(elem), ml);
+            SetField(w, "<MoeLayers>k__BackingField", arr);
+        }
+        SetField(model, "_weights", w);
+        SetField(model, "_isGemmaFamily", f32DenseForward);
+        return model;
+    }
+
+    private static DotLLM.Core.Lora.LoraAdapter SiteAdapter(params (int Layer, string Proj)[] sites)
+    {
+        var a = new DotLLM.Core.Lora.LoraAdapter("sites", rank: 1, alpha: 1f, targetModules: ["x"]);
+        nint f = DotLLM.Core.Lora.LoraAdapter.AllocAligned(4);
+        foreach (var (layer, proj) in sites) a.AddLayerWeights(layer, proj, new LoraLayerWeights(f, f, 4, 4));
+        return a;
+    }
+
+    /// <summary>
+    /// CUDA dense host (#2108 review B1): refusal is per SITE. An attention-only adapter on a MoE model is applied (it was before #2108 and must stay); only the entries
+    /// with no hook (routed-expert MoE FFN, MLA attention, unknown projection names) are refused, naming them.
+    /// </summary>
+    [Fact]
+    public void CudaDenseHost_RefusesPerSite_AndStillAppliesAttentionOnlyAdaptersOnMoeModels()
+    {
+        var moe = UninitCuda(moeLayer: 1);
+        Assert.True(moe.SupportsRuntimeLora);
+        moe.RequireAdapterAcceptable(SiteAdapter((0, "q_proj"), (1, "k_proj"), (0, "gate_proj"), (1, "o_proj")));   // attention anywhere + the dense layer's FFN: accepted
+        var ex = Assert.Throws<LoraNotSupportedException>(() =>
+            moe.RequireAdapterAcceptable(SiteAdapter((0, "q_proj"), (1, "gate_proj"), (1, "mlp.experts.0.gate_proj"))));
+        Assert.Contains("layer 1 'gate_proj'", ex.Message);
+        Assert.Contains("layer 1 'mlp.experts.0.gate_proj'", ex.Message);
+        Assert.DoesNotContain("layer 0 'q_proj'", ex.Message);
+
+        var mla = UninitCuda(mla: true);
+        mla.RequireAdapterAcceptable(SiteAdapter((0, "gate_proj")));   // MLA models' dense FFN is adapted
+        var mlaEx = Assert.Throws<LoraNotSupportedException>(() => mla.RequireAdapterAcceptable(SiteAdapter((0, "q_proj"), (0, "gate_proj"))));
+        Assert.Contains("layer 0 'q_proj'", mlaEx.Message);
+        Assert.DoesNotContain("layer 0 'gate_proj'", mlaEx.Message);
+    }
+
+    /// <summary>The F32 dense forward (Gemma family, non-foldable Granite, OLMo 2, SmolLM3) has no LoRA hook at all: the model reports no support and refuses any adapter.</summary>
+    [Fact]
+    public void CudaDenseHost_F32DenseForward_RefusesEveryAdapter()
+    {
+        var m = UninitCuda(f32DenseForward: true);
+        Assert.False(m.SupportsRuntimeLora);
+        var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(SiteAdapter((0, "q_proj"))));
+        Assert.Contains("Gemma family", ex.Message);
+        Assert.Contains("OLMo 2", ex.Message);
+        Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(m, SiteAdapter((0, "q_proj"))));
+    }
+
+    /// <summary>Vulkan dense host (#2108 review B2): Gemma 4 / DiffusionGemma recorders have no LoRA hook, so they refuse; Gemma 1-3 and every other layout apply.</summary>
+    [Theory]
+    [InlineData(DotLLM.Core.Configuration.Architecture.Gemma4, false)]
+    [InlineData(DotLLM.Core.Configuration.Architecture.DiffusionGemma, false)]
+    [InlineData(DotLLM.Core.Configuration.Architecture.Gemma3, true)]
+    [InlineData(DotLLM.Core.Configuration.Architecture.Llama, true)]
+    public void VulkanDenseHost_RefusesGemma4Only(DotLLM.Core.Configuration.Architecture arch, bool applies)
+    {
+        var m = (DotLLM.Vulkan.VulkanTransformerModel)Uninitialized(typeof(DotLLM.Vulkan.VulkanTransformerModel));
+        SetField(m, "<Config>k__BackingField", new ModelConfig { Architecture = arch, VocabSize = 8, HiddenSize = 8, NumLayers = 1, IntermediateSize = 8, NumAttentionHeads = 1, NumKvHeads = 1, HeadDim = 8, MaxSequenceLength = 8 });
+        Assert.Equal(applies, m.SupportsRuntimeLora);
+        if (applies) { ((IModel)m).RequireAdapterAcceptable(Adapter); return; }
+        Assert.Throws<LoraNotSupportedException>(() => ((IModel)m).RequireAdapterAcceptable(Adapter));
+        Assert.Throws<LoraNotSupportedException>(() => m.Forward(Tok, Pos, 0, null, Adapter));
+        Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(m, Adapter));
+    }
+
+    // ───────── appliers' other routes must carry the adapter ─────────
+
+    private static readonly byte[] NoIl = [];
+
+    private static bool ReachesRequestAdapter(MethodBase root, Type owner)
+    {
+        var target = typeof(SequenceForwardRequest).GetProperty(nameof(SequenceForwardRequest.Adapter))!.GetMethod!;
+        var seen = new HashSet<MethodBase>();
+        var work = new Stack<(MethodBase M, int Depth)>();
+        work.Push((root, 0));
+        while (work.Count > 0)
+        {
+            var (m, depth) = work.Pop();
+            if (!seen.Add(m)) continue;
+            byte[] il = m.GetMethodBody()?.GetILAsByteArray() ?? NoIl;
+            Type[]? typeArgs = m.DeclaringType is { IsGenericType: true } dt ? dt.GetGenericArguments() : null;
+            for (int i = 0; i + 4 < il.Length; i++)
+            {
+                bool call = il[i] is 0x28 or 0x6F;                                       // call, callvirt
+                bool ldftn = il[i] == 0xFE && i + 5 < il.Length && il[i + 1] == 0x06;    // ldftn (a lambda handed to a helper)
+                if (!call && !ldftn) continue;
+                int token = BitConverter.ToInt32(il, call ? i + 1 : i + 2);
+                MethodBase? callee;
+                try { callee = m.Module.ResolveMethod(token, typeArgs, m is MethodInfo mi && mi.IsGenericMethod ? mi.GetGenericArguments() : null); }
+                catch (Exception) { continue; }
+                if (callee is null) continue;
+                if (callee.MetadataToken == target.MetadataToken && callee.Module == target.Module) return true;
+                // follow calls into the same class (partial files, private helpers, closures) a few levels deep
+                bool sameOwner = callee.DeclaringType is { } cd && (cd == owner || cd.DeclaringType == owner);
+                if (sameOwner && depth < 4) work.Push((callee, depth + 1));
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Every applier that supplies its own <c>ForwardBatch</c> must read each request's adapter (and so pass it on, or refuse it): a ForwardBatch that drops
+    /// <c>r.Adapter</c> answers a batched request from the base model with no error, and the per-model overload checks above cannot see it.
+    /// </summary>
+    [Fact]
+    public void Appliers_OwnForwardBatch_ReadsTheRequestAdapter()
+    {
+        var checkedTypes = new List<string>();
+        foreach (var t in ConcreteModels().Where(t => Appliers.Contains(t.Name)))
+        {
+            if (!Overrides(t, nameof(IModel.ForwardBatch), _ => true)) continue;   // the interface default loops Forward(.., r.Adapter)
+            var fb = t.GetMethod(nameof(IModel.ForwardBatch), [typeof(IReadOnlyList<SequenceForwardRequest>), typeof(int)])!;
+            Assert.True(ReachesRequestAdapter(fb, t), $"{t.Name}.ForwardBatch never reads SequenceForwardRequest.Adapter: an adapter on a batched request would be dropped.");
+            checkedTypes.Add(t.Name);
+        }
+        _output.WriteLine("checked: " + string.Join(", ", checkedTypes));
+        Assert.True(checkedTypes.Count >= 5, $"only {checkedTypes.Count} appliers declare their own ForwardBatch; the scan looks vacuous");
     }
 
     [Fact]

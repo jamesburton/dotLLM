@@ -51,9 +51,8 @@ public sealed unsafe class Qwen3MoeHybridLoraTests
         int[] tokenIds = [0, 1, 2, 3];
         int[] positions = [0, 1, 2, 3];
 
-        // Two FRESH same-seed model instances — see the no-op test below for why reusing
-        // one instance across two Forward calls would confound the comparison with GDN
-        // recurrent-state drift instead of isolating the LoRA effect.
+        // Two FRESH same-seed model instances: reusing one instance across two Forward calls would
+        // confound the comparison with GDN recurrent-state drift instead of isolating the LoRA effect.
         float[] withoutAdapter;
         using (var fixture = Fixture.Build(seed: 5))
         using (var model = Qwen3MoeHybridTransformerModel.BuildFromPrebuiltWeights(
@@ -110,10 +109,10 @@ public sealed unsafe class Qwen3MoeHybridLoraTests
                 fixture.Config, fixture.Layers, fixture.OutputNormWeight,
                 fixture.TokenEmbedPtr, QuantizationType.F32,
                 fixture.OutputWeightPtr, QuantizationType.F32, VocabSize, HiddenSize);
-            var ex = Assert.Throws<NotSupportedException>(() => model.Forward(tokenIds, positions, deviceId: -1, kvCache: null, adapter));
+            var ex = Assert.Throws<LoraNotSupportedException>(() => model.Forward(tokenIds, positions, deviceId: -1, kvCache: null, adapter));
             Assert.Contains(proj, ex.Message, StringComparison.Ordinal);
             // The 7-argument overload (what a prefill reaches) refuses the same way.
-            Assert.Throws<NotSupportedException>(() => model.Forward(tokenIds, positions, -1, null, adapter, null, false));
+            Assert.Throws<LoraNotSupportedException>(() => model.Forward(tokenIds, positions, -1, null, adapter, null, false));
             using ITensor after = model.Forward(tokenIds, positions, deviceId: -1, kvCache: null);
             Assert.Equal(baseline, CopyLogits(after));   // the refusal ran no compute: GDN state is still pristine
         }
@@ -127,13 +126,13 @@ public sealed unsafe class Qwen3MoeHybridLoraTests
                 fixture.Config, fixture.Layers, fixture.OutputNormWeight,
                 fixture.TokenEmbedPtr, QuantizationType.F32,
                 fixture.OutputWeightPtr, QuantizationType.F32, VocabSize, HiddenSize);
-            Assert.Throws<NotSupportedException>(() => model.Forward(tokenIds, positions, deviceId: -1, kvCache: null, mixed));
+            Assert.Throws<LoraNotSupportedException>(() => model.Forward(tokenIds, positions, deviceId: -1, kvCache: null, mixed));
         }
     }
 
     /// <summary>
     /// #2108: with hidden != MoE intermediate, an expert factor declared with swapped in/out dims (gate/up as intermediate x hidden, down as hidden x intermediate)
-    /// is a hard error naming the site, never a silently wrong delta. On a square fixture the swap is invisible.
+    /// is refused up front with the site named, never a silently wrong delta. On a square fixture the swap is invisible.
     /// </summary>
     [Fact]
     public void Forward_WithSwappedInOutDimsOnAnExpertSite_IsRejected()
@@ -151,10 +150,11 @@ public sealed unsafe class Qwen3MoeHybridLoraTests
                 fixture.Config, fixture.Layers, fixture.OutputNormWeight,
                 fixture.TokenEmbedPtr, QuantizationType.F32,
                 fixture.OutputWeightPtr, QuantizationType.F32, VocabSize, HiddenSize);
-            // Routing may leave an expert unused, but every expert is routed to at least once over the 4 tokens x top-k with this seed; if one is not, its entry is simply unread.
-            var ex = Record.Exception(() => model.Forward(tokenIds, positions, deviceId: -1, kvCache: null, adapter).Dispose());
-            Assert.IsType<InvalidOperationException>(ex);
+                    var ex = Record.Exception(() => model.Forward(tokenIds, positions, deviceId: -1, kvCache: null, adapter).Dispose());
+            Assert.IsType<LoraNotSupportedException>(ex);   // up front (admission), not mid-kernel
             Assert.Contains("shape", ex!.Message, StringComparison.Ordinal);
+            Assert.Contains($"mlp.experts.0.{proj}", ex.Message, StringComparison.Ordinal);
+            Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(model, adapter));
         }
     }
 

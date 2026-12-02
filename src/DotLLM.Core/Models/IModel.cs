@@ -137,6 +137,14 @@ public interface IModel : IDisposable
     bool SupportsRuntimeLora => false;
 
     /// <summary>
+    /// Adapter-level admission, called by <see cref="LoraAdmission.EnsureSupported"/> after <see cref="SupportsRuntimeLora"/> and before any prefill: a model that
+    /// applies adapters only at some sites (or only some shapes) throws <see cref="LoraNotSupportedException"/> here for an adapter it cannot apply WHOLE, instead of
+    /// skipping the unsupported entries or failing mid-generation. The default accepts every adapter. Implementations cache the result per adapter instance.
+    /// </summary>
+    /// <param name="adapter">The adapter requested for a forward.</param>
+    void RequireAdapterAcceptable(ILoraAdapter adapter) { }
+
+    /// <summary>
     /// Runs a forward pass with an explicit attention-mask mode (causal / bidirectional / hybrid).
     /// </summary>
     /// <remarks>

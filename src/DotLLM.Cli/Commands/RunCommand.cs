@@ -746,6 +746,16 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 loraAdapter = compositeAdapter;
             }
         }
+        // #2108: adapter-level admission (sites / shapes the model cannot apply whole): one line before any prefill, no stack trace.
+        try { LoraAdmission.EnsureSupported(model, loraAdapter); }
+        catch (LoraNotSupportedException ex)
+        {
+            Console.Error.WriteLine($"--lora: {ex.Message}");
+            foreach (var inner in innerAdapters) inner.Dispose();
+            compositeAdapter?.Dispose();
+            model.Dispose(); gguf?.Dispose(); safetensorsSource?.Dispose();
+            return 1;
+        }
 
         // Ternary residual adapter(s) (#1616, #1711): attached through the shared TernaryAdapterAttach (CPU hook or Vulkan device modifier);
         // a model without a hook is a hard error, never a silent base-model run.

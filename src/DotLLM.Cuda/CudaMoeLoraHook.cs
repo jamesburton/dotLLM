@@ -78,12 +78,13 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         if (Mutation == Mutant.SkipAll || rows <= 0) return;
         int e = Mutation == Mutant.WrongExpert ? (expert + 1) % _numExperts : expert;
         if (!_weights.TryGet(Layer, $"mlp.experts.{e}.{proj}", out nint a, out nint b, out int inDim, out int outDim)) return;
-        if (Mutation == Mutant.SwapDims) (inDim, outDim) = (outDim, inDim);
         int rank = _weights.Rank;
         EnsureScratch(rows, rank);
         float scale = Mutation == Mutant.DropScale ? 1f : _weights.Scale;
+        // The widen always reads the staged factor's real extent (never past the F16 buffers); only the GEMM dims are swapped by the SwapDims mutant.
         kernels.LaunchConvertF16ToF32(b, _widenB, rank * inDim, stream);
         kernels.LaunchConvertF16ToF32(a, _widenA, outDim * rank, stream);
+        if (Mutation == Mutant.SwapDims) (inDim, outDim) = (outDim, inDim);
         CudaGemm.LinearF32(cublas, x, _widenB, _tmp, rows, inDim, rank, stream);                 // tmp[rows, rank] = x B^T
         CudaGemm.LinearF32Accum(cublas, _tmp, _widenA, y, rows, rank, outDim, scale, stream);    // y += scale * tmp A^T
         AppliedSites++;

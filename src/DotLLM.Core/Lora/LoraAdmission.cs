@@ -13,6 +13,12 @@ public sealed class LoraNotSupportedException : NotSupportedException
     /// <summary>Stable machine-readable error code surfaced on the wire (<c>error.code</c>).</summary>
     public const string ErrorCode = "lora_not_supported";
 
+    /// <summary>Creates the refusal with a complete message (an adapter the model accepts in principle but cannot apply as given).</summary>
+    /// <param name="message">The full message; it names what is unsupported.</param>
+    public LoraNotSupportedException(string message) : base(message)
+    {
+    }
+
     /// <summary>Creates the refusal for <paramref name="modelType"/>.</summary>
     /// <param name="modelType">The concrete model type that refuses the adapter.</param>
     /// <param name="detail">Optional extra context (the reason this configuration cannot apply it).</param>
@@ -38,5 +44,6 @@ public static class LoraAdmission
     {
         if (adapter is null || model is null) return;
         if (!model.SupportsRuntimeLora) throw new LoraNotSupportedException(model.GetType());
+        model.RequireAdapterAcceptable(adapter);   // per-adapter sites / shapes: an adapter the model cannot apply WHOLE is refused here, before prefill
     }
 }

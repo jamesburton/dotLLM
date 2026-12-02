@@ -39,7 +39,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);
         ObjectDisposedException.ThrowIf(_disposed, this);
-        ValidateLoraAdapter(adapter);   // before any device work or state change
+        RequireAdapterAcceptable(adapter);   // before any device work or state change (cached per adapter)
         _context.MakeCurrent();
         if (!ReferenceEquals(_moeLoraStaged?.Source, adapter))
         {
@@ -59,28 +59,20 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         throw new InvalidOperationException("The model has no routed-expert layer to adapt.");
     }
 
-    /// <summary>
-    /// Every entry must be a routed-expert site that exists on its layer with the expert projection's shape, checked before anything is staged or enqueued
-    /// (an adapter with any other target is refused whole, naming the sites).
-    /// </summary>
-    private void ValidateLoraAdapter(ILoraAdapter adapter)
+    private ILoraAdapter? _validatedAdapter;   // last adapter that passed validation: the per-forward check is one reference compare
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Every entry must be a routed-expert site that exists on its layer with the expert projection's shape, checked before anything is staged or enqueued (an
+    /// adapter with any other target is refused whole, naming the sites). Cached per adapter instance.
+    /// </remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
+        if (ReferenceEquals(adapter, _validatedAdapter)) return;
         Qwen3MoeHybridLora.RequireExpertSitesOnly(adapter, nameof(CudaQwen3MoeHybridTransformerModel));
-        if (adapter.Rank <= 0) throw new ArgumentException("LoRA rank must be positive.", nameof(adapter));
-        int hidden = Config.HiddenSize;
-        foreach (var (layer, proj, region, w) in adapter.EnumerateWeights()!)
-        {
-            string site = $"LoRA '{adapter.Name}' layer {layer} '{proj}'";
-            if (region != LoraRegion.Any) throw new NotSupportedException($"{site}: region-scoped entries are not supported.");
-            if ((uint)layer >= (uint)_layers.Length) throw new ArgumentException($"{site}: the model has {_layers.Length} layers.");
-            ref readonly DeviceMoe moe = ref _layers[layer].Moe;
-            if (moe.NumExperts == 0) throw new ArgumentException($"{site}: layer {layer} has no routed experts.");
-            Qwen3MoeHybridLora.TryParseExpertSite(proj, out int expert, out string kind);
-            if (expert >= moe.NumExperts) throw new ArgumentException($"{site}: expert {expert} is outside the layer's {moe.NumExperts} experts.");
-            (int inDim, int outDim) = kind == "down_proj" ? (moe.IntermediateSize, hidden) : (hidden, moe.IntermediateSize);
-            if (w.InputDim != inDim || w.OutputDim != outDim)
-                throw new ArgumentException($"{site}: factor shape {w.InputDim}x{w.OutputDim} differs from the expert projection {inDim}x{outDim}.");
-        }
+        Qwen3MoeHybridLora.RequireFit(adapter, nameof(CudaQwen3MoeHybridTransformerModel), _layers.Length, Config.HiddenSize,
+            layer => (_layers[layer].Moe.NumExperts, _layers[layer].Moe.IntermediateSize));
+        _validatedAdapter = adapter;
     }
 
     private void DisposeLora()
@@ -88,5 +80,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         _moeLoraStaged?.Dispose();
         _moeLoraStaged = null;
         _moeLora = null;
+        _validatedAdapter = null;
     }
 }

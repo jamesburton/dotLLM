@@ -206,7 +206,7 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
         nint b = LoraAdapter.AllocAligned((long)Rank * inter), a = LoraAdapter.AllocAligned((long)hidden * Rank);
         Fill((float*)b, Rank * inter, new Random(1), 0.1f); Fill((float*)a, hidden * Rank, new Random(2), 0.1f);
         adapter.AddLayerWeights(0, "mlp.experts.0.gate_proj", new LoraLayerWeights(a, b, inter, hidden));   // gate is hidden -> inter; this is inter -> hidden
-        var ex = Assert.Throws<ArgumentException>(() => Gpu(fx, ptx!, Tok, Pos, adapter));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => Gpu(fx, ptx!, Tok, Pos, adapter));
         Assert.Contains("mlp.experts.0.gate_proj", ex.Message);
         Assert.Contains("shape", ex.Message);
     }
@@ -221,7 +221,7 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
         nint b = LoraAdapter.AllocAligned((long)Rank * HiddenSize), a = LoraAdapter.AllocAligned((long)HiddenSize * Rank);
         Fill((float*)b, Rank * HiddenSize, new Random(1), 0.1f); Fill((float*)a, HiddenSize * Rank, new Random(2), 0.1f);
         adapter.AddLayerWeights(0, "o_proj", new LoraLayerWeights(a, b, HiddenSize, HiddenSize));
-        var ex = Assert.Throws<NotSupportedException>(() => Gpu(fx, ptx!, Tok, Pos, adapter));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => Gpu(fx, ptx!, Tok, Pos, adapter));
         Assert.Contains("o_proj", ex.Message);
         Assert.Contains("#2121", ex.Message);
     }

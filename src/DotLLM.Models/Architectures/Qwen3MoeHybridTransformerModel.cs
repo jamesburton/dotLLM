@@ -24,7 +24,7 @@ namespace DotLLM.Models.Architectures;
 /// </summary>
 public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotLLM.Core.Diagnostics.IResidualModifierHost, DotLLM.Core.Diagnostics.IHiddenStateTapHost
 {
-    /// <summary>Applies a runtime LoRA adapter (#2108): routed-expert projections only; other adapter entries are skipped (documented partial scope).</summary>
+    /// <summary>Applies a runtime LoRA adapter (#2108): routed-expert projections only; an adapter with any other entry is refused whole (<see cref="RequireAdapterAcceptable"/>, #2121).</summary>
     public bool SupportsRuntimeLora => true;
 
     private const int Q8_0BlockBytes = QuantFormat.Q8_0BlockBytes;
@@ -1002,8 +1002,21 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
     /// <c>mlp.experts.{j}.{gate,up,down}_proj</c> sites have a hook here; an entry for GDN, full-attention or shared-expert projections used to be skipped
     /// silently, which is a partly ignored adapter.
     /// </summary>
-    private static void ValidateAdapterSites(ILoraAdapter adapter)
-        => Qwen3MoeHybridLora.RequireExpertSitesOnly(adapter, nameof(Qwen3MoeHybridTransformerModel));
+    private void ValidateAdapterSites(ILoraAdapter adapter) => RequireAdapterAcceptable(adapter);
+
+    private ILoraAdapter? _validatedAdapter;   // the last adapter that passed validation: the per-forward call is one reference compare
+
+    /// <inheritdoc/>
+    /// <remarks>Sites first (no model state needed), then fit against this model's layers / experts / shapes; cached per adapter instance (no per-forward walk or allocation).</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _validatedAdapter)) return;
+        Qwen3MoeHybridLora.RequireExpertSitesOnly(adapter, nameof(Qwen3MoeHybridTransformerModel));
+        var moe = Config.Moe!;
+        Qwen3MoeHybridLora.RequireFit(adapter, nameof(Qwen3MoeHybridTransformerModel), Config.NumLayers, Config.HiddenSize,
+            layer => moe.IsMoeLayer(layer) ? (moe.NumExperts, moe.MoeIntermediateSize) : (0, 0));
+        _validatedAdapter = adapter;
+    }
 
     /// <summary>
     /// LoRA-aware forward. When <paramref name="adapter"/> is non-null, the routed MoE
@@ -1558,9 +1571,9 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
         for (int i = 0; i < requests.Count; i++)
         {
             if (requests[i].Adapter is not null)
-                throw new NotSupportedException(
-                    "Qwen3MoeHybridTransformerModel.ForwardBatch does not support LoRA adapters " +
-                    "(no Qwen3MoeHybrid LoRA path today). Re-issue the request without an adapter.");
+                throw new LoraNotSupportedException(
+                    "Qwen3MoeHybridTransformerModel.ForwardBatch (the packed batch) does not apply LoRA adapters; " +
+                    "the single-request Forward applies routed-expert LoRA. Run an adapter request through Forward.");
         }
 
         DotLLM.Core.Diagnostics.AbortableTapKvGuard.RefuseAbortableBatch(_taps.Current);

@@ -58,8 +58,21 @@ namespace DotLLM.Vulkan;
 /// </remarks>
 public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IVulkanResidualModifierHost, DotLLM.Core.Diagnostics.IHiddenStateTapHost
 {
-    /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
-    public bool SupportsRuntimeLora => true;
+    /// <summary>
+    /// Applies a runtime LoRA adapter (#2108) on every host layout except the Gemma 4 backbone (Gemma 4 and DiffusionGemma), whose attention and FFN recorders
+    /// (<c>RecordGemma4Attention</c> / <c>RecordGemma4Ffn</c>) have no LoRA hook: an adapter is refused there, never silently dropped. A model that is not yet
+    /// constructed (reflection) reports the class-level capability.
+    /// </summary>
+    public bool SupportsRuntimeLora => Config is null || !IsGemma4Backbone;
+
+    private bool IsGemma4Backbone => Config.Architecture is DotLLM.Core.Configuration.Architecture.Gemma4 or DotLLM.Core.Configuration.Architecture.DiffusionGemma;
+
+    /// <inheritdoc/>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (IsGemma4Backbone)
+            throw new LoraNotSupportedException(GetType(), "The Vulkan Gemma 4 attention / FFN recorders have no LoRA hook (CPU applies Gemma 4 adapters).");
+    }
 
     private readonly VulkanDevice _device;
     private readonly VulkanWeights _weights;
@@ -4271,6 +4284,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (adapter is null)
             return Forward(tokenIds, positions, deviceId, kvCache);
 
+        RequireAdapterAcceptable(adapter);   // #2108: Gemma 4 has no hook
         ValidateAdapterForModel(adapter);
 
         // Resolve / lazy-upload device-side LoRA buffers. Subsequent forwards
