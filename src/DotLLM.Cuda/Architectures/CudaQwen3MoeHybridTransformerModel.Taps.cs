@@ -79,10 +79,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         if (requests.Count == 0) return Array.Empty<ITensor>();
         // An abort of request i would leave requests 0..i-1 committed: refused up front (#1920 I-6), before any state changes.
         DotLLM.Core.Diagnostics.AbortableTapKvGuard.RefuseAbortableBatch(_tapState?.Registry.Current);
-        // No LoRA path on CUDA qwen35moe (#2108): refuse an adapter-bearing request up front rather than drop it.
-        for (int i = 0; i < requests.Count; i++)
-            if (requests[i].Adapter is not null)
-                throw new DotLLM.Core.Lora.LoraNotSupportedException(typeof(CudaQwen3MoeHybridTransformerModel), "The CPU model applies routed-expert LoRA; CUDA has no path yet (#2108).");
         var results = new ITensor[requests.Count];
         var ts = _tapState;
         int done = 0;
@@ -92,7 +88,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             {
                 var r = requests[i];
                 if (ts is not null) ts.SeqId = i;
-                results[i] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.LastTokenLogitsOnly);
+                results[i] = ForwardWithAdapter(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter, r.LastTokenLogitsOnly);   // each request carries its own adapter (#2108)
                 done++;
             }
         }

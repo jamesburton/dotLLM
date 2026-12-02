@@ -37,6 +37,7 @@ public sealed class LoraNeverSilentlyDroppedTests
     private static readonly string[] Appliers =
     [
         "CudaQwen3HybridDenseTransformerModel",
+        "CudaQwen3MoeHybridTransformerModel",
         "CudaTransformerModel",
         "HybridTransformerModel",
         "Lfm2MoeTransformerModel",
@@ -158,6 +159,35 @@ public sealed class LoraNeverSilentlyDroppedTests
         AssertRefuses($"{modelType.Name}.Forward(adapter, mtp, lastOnly:true)", () => model.Forward(Tok, Pos, 0, null, adapter, null, true).Dispose());
         var req = new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = null!, Adapter = adapter };
         AssertRefuses($"{modelType.Name}.ForwardBatch(adapter)", () => { foreach (var t in model.ForwardBatch([req], 0)) t.Dispose(); });
+    }
+
+    /// <summary>
+    /// The qwen35moe models (CPU and CUDA) apply routed-expert LoRA only; an adapter with any other target is refused WHOLE before any compute, naming every
+    /// unsupported site and the tracking issue (#2121), through every adapter-carrying overload.
+    /// </summary>
+    [Theory]
+    [InlineData(typeof(Qwen3MoeHybridTransformerModel))]
+    [InlineData(typeof(DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel))]
+    public void Qwen35Moe_RefusesAnAdapterWithNonExpertSites_NamingThemAndTheTracker(Type modelType)
+    {
+        var model = Uninitialized(modelType);
+        var adapter = new DotLLM.Core.Lora.LoraAdapter("mixed", rank: 1, alpha: 1f, targetModules: ["q_proj"]);
+        nint a = DotLLM.Core.Lora.LoraAdapter.AllocAligned(4), b = DotLLM.Core.Lora.LoraAdapter.AllocAligned(4);
+        adapter.AddLayerWeights(0, "mlp.experts.0.gate_proj", new LoraLayerWeights(a, b, 4, 4));
+        adapter.AddLayerWeights(1, "q_proj", new LoraLayerWeights(a, b, 4, 4));
+        adapter.AddLayerWeights(2, "mlp.shared_expert.down_proj", new LoraLayerWeights(a, b, 4, 4));
+        foreach (var call in new Func<ITensor>[]
+        {
+            () => model.Forward(Tok, Pos, 0, null, adapter),
+            () => model.Forward(Tok, Pos, 0, null, adapter, null, true),
+        })
+        {
+            var ex = Assert.Throws<NotSupportedException>(() => call());
+            Assert.Contains("layer 1 'q_proj'", ex.Message);
+            Assert.Contains("layer 2 'mlp.shared_expert.down_proj'", ex.Message);
+            Assert.DoesNotContain("mlp.experts.0.gate_proj'", ex.Message);   // the supported site is not blamed
+            Assert.Contains("#2121", ex.Message);
+        }
     }
 
     [Fact]

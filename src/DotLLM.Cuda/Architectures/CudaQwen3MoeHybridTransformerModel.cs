@@ -1828,16 +1828,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// <inheritdoc/>
     /// <remarks>
     /// Issue #493: this model has no MTP support, so the MTP state is ignored (per the
-    /// <see cref="IModel"/> contract) and the hint is honoured. It has no LoRA path either (#2108):
-    /// a non-null adapter is REFUSED, never silently dropped (this method used to discard it).
-    /// The CPU sibling applies routed-expert LoRA; CUDA parity is a tracked gap.
+    /// <see cref="IModel"/> contract) and the hint is honoured. A non-null adapter is applied as routed-expert LoRA (#2108, see the
+    /// <c>.Lora.cs</c> partial); this method used to discard it silently.
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter,
                            IMtpState? mtpState, bool lastTokenLogitsOnly)
-        => adapter is null
-            ? Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly)
-            : throw new DotLLM.Core.Lora.LoraNotSupportedException(typeof(CudaQwen3MoeHybridTransformerModel), "The CPU model applies routed-expert LoRA; CUDA has no path yet (#2108).");
+        => ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, lastTokenLogitsOnly);
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
@@ -2074,6 +2071,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
                 (nuint)hiddenBytes, streamH).ThrowOnError();
         }
 
+        if (_moeLora is { } moeLora) { moeLora.Layer = layerIdx; moeLora.Mutation = LoraMutation; }
         ForwardMoeBody(lw, seqLen, hiddenSize);
 
         // 4. Second residual add: hidden = residual + normOut.
@@ -2687,7 +2685,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             scratch: _moeScratch,
             cublasHandle: _cublas.Handle,
             kernels: _kernels,
-            stream: streamH);
+            stream: streamH,
+            lora: _moeLora);   // #2108: per-expert LoRA (null = the unchanged paths)
 
         // Shared expert(s) — F32 device-resident; one MLP per token, summed into moeOutput.
         // The shared-expert input is the captured pre-MoE normed tensor in
@@ -3250,6 +3249,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         _disposed = true;
         _context.MakeCurrent();
         _tapState?.Dispose();
+        DisposeLora();
 
         // Per-layer weight free.
         for (int i = 0; i < _layers.Length; i++)

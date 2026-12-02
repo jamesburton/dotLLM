@@ -382,7 +382,7 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
     /// state the caller retains ownership of the input pointers, so both models can be
     /// constructed and disposed inside this fixture's lifetime.
     /// </remarks>
-    private sealed unsafe class CudaQwen3MoeHybridFixture : IDisposable
+    internal sealed unsafe class CudaQwen3MoeHybridFixture : IDisposable
     {
         private readonly List<nint> _allocs = new();
         public ModelConfig Config = null!;

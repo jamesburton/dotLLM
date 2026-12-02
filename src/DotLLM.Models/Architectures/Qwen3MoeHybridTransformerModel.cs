@@ -1003,20 +1003,7 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
     /// silently, which is a partly ignored adapter.
     /// </summary>
     private static void ValidateAdapterSites(ILoraAdapter adapter)
-    {
-        var entries = adapter.EnumerateWeights()
-            ?? throw new NotSupportedException($"{nameof(Qwen3MoeHybridTransformerModel)} needs an enumerable LoRA adapter so every target can be validated before compute.");
-        foreach (var (layer, proj, _, _) in entries)
-        {
-            bool expert = proj.StartsWith("mlp.experts.", StringComparison.Ordinal)
-                && proj.EndsWith("_proj", StringComparison.Ordinal)
-                && proj.Split('.') is ["mlp", "experts", _, "gate_proj" or "up_proj" or "down_proj"];
-            if (!expert)
-                throw new NotSupportedException(
-                    $"LoRA '{adapter.Name}' layer {layer} projection '{proj}': {nameof(Qwen3MoeHybridTransformerModel)} applies only routed-expert "
-                    + "projections (mlp.experts.{j}.{gate,up,down}_proj); a GDN, attention or shared-expert target would be silently ignored, so the adapter is refused.");
-        }
-    }
+        => Qwen3MoeHybridLora.RequireExpertSitesOnly(adapter, nameof(Qwen3MoeHybridTransformerModel));
 
     /// <summary>
     /// LoRA-aware forward. When <paramref name="adapter"/> is non-null, the routed MoE

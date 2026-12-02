@@ -119,7 +119,7 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | MoE on the dense host (`Mixtral`, `QwenMoe`, `GraniteMoe`, `GptOss`, `Glm4Moe`, `MiMoV2`, `Flint`) | applies | refuses | applies |
 | Gemma family (`Gemma`..`Gemma4`) | `?` | refuses | `?` (`DiffusionGemma` refuses) |
 | `Qwen3HybridDense` (Bonsai 2 / 2.5) | applies | applies (refuses on a `--gpu-layers N` split) | applies |
-| `Qwen3MoeHybrid` | applies (routed experts; other targets refused) | refuses | refuses |
+| `Qwen3MoeHybrid` | applies (routed experts; other targets refused, #2121) | applies (routed experts; RTX 3060 run pending) | refuses |
 | `Qwen4Exp` | applies | None | refuses |
 | `Lfm2Moe` | applies | refuses | refuses |
 | `Lfm3`, `NemotronH`, `NemotronHMoe`, `Mamba3`, `Olala`, `Inkling2` | refuses | refuses (Mamba-3, Nemotron-H; others have no CUDA model) | refuses |

@@ -123,7 +123,7 @@ naming the model; `-` = the model has no implementation on that backend):
 | Dense host, Gemma / Gemma 2 / 3 / 4 | `?` (not re-audited) | **refuses** | `?` (not re-audited); DiffusionGemma **refuses** |
 | CUDA/CPU partial-offload split of the dense host (`HybridTransformerModel`, `--gpu-layers N`) | - | applies | - |
 | Qwen3.5+ dense hybrid (Bonsai 2 / 2.5) | applies | applies | applies |
-| Qwen3.5 / 3.6 MoE hybrid (`Qwen3MoeHybrid`) | applies routed-expert projections; any other target is refused | **refuses** (pending decision, see below) | **refuses** |
+| Qwen3.5 / 3.6 MoE hybrid (`Qwen3MoeHybrid`) | applies routed-expert projections; any other target is refused whole (#2121) | applies routed-expert projections (same contract; build-verified, RTX 3060 run pending) | **refuses** |
 | Qwen 4 experimental (`Qwen4Exp`) | applies | - | **refuses** (CPU only, #845) |
 | Liquid LFM2-MoE (`Lfm2Moe`) | applies | **refuses** | **refuses** |
 | Liquid LFM3 | **refuses** | - | **refuses** |
@@ -140,16 +140,18 @@ naming the model; `-` = the model has no implementation on that backend):
 not audited. Which adapter *sites* a class applies (attention q/k/v/o and the dense FFN on the dense host; routed experts on MoE hosts; the Gated DeltaNet
 projections on the Qwen3.5 hybrid) is described per model in the sections above.
 
-**Known gaps and pending decisions.**
+**Qwen3.5 / 3.6 MoE hybrid (CPU and CUDA).** Both apply the same contract (`Qwen3MoeHybridLora`): only the routed-expert projections
+`mlp.experts.{j}.{gate,up,down}_proj` carry an adapter, scale `alpha / rank`, the delta is added to each expert's gate and up GEMM output before SwiGLU and to its
+down GEMM output; the shared expert, router, GDN and attention are not adaptable. An adapter with ANY other entry is refused whole, before any compute, with a message
+naming every unsupported site and pointing at #2121 (LoRA on the non-expert targets). The CUDA model (`CudaMoeLoraHook`, `CudaQwen3MoeHybridTransformerModel.Lora.cs`)
+stages the factors as F16 (the #2101 approach) and runs two F32 cuBLAS GEMMs per expert site after the base projection; the MoE layer takes the per-expert loop while
+an adapter is active (no device-routed decode, no bucketed prefill, no grouped GEMV; the packed expert weights are never expanded). It can move to the fused low-rank
+kernel (#2115) later without changing the contract. Verified by CUDA-vs-CPU parity, identity and mutants in `CudaQwen3MoeHybridLoraTests` (RTX 3060; not run on the dev host).
 
-1. `CudaQwen3MoeHybridTransformerModel` **refuses** adapters (pending decision: implement vs keep refusing). Its CPU sibling applies routed-expert LoRA, so under the
-   cross-backend rule this is a parity gap. Implementing it means a per-expert delta in the CUDA grouped-MoE path, reusing the `CudaLoraWeightsF16` staging from the
-   Qwen3.5 dense hybrid (#2101), plus a CUDA-vs-CPU parity test. The #2108 change only turned the silent drop (its 7-argument `Forward` discarded the adapter) into a
-   loud refusal.
-2. `Qwen3MoeHybridTransformerModel` (CPU) used to skip an adapter entry for any non-expert projection without error (a partly ignored adapter, asserted by a test).
-   It now refuses such an adapter before any compute, naming the site (`ValidateAdapterSites`). A real PEFT adapter that also targets attention on this architecture is
-   therefore refused rather than half applied; wiring the GDN and attention hooks would let it through.
-3. Vulkan Gemma / Gemma 4 and CPU Gemma adapter site coverage was not audited (`?` above).
+**Known gaps.**
+
+1. LoRA on the GDN, attention and shared-expert targets of the qwen35moe models is not implemented on any backend (#2121); such an adapter is refused, not half applied.
+2. Vulkan qwen35moe refuses adapters (no Vulkan MoE LoRA path); Vulkan Gemma / Gemma 4 and CPU Gemma adapter site coverage was not audited (`?` above).
 
 ## Qwen4-Exp CPU path (#845)
 

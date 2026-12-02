@@ -82,14 +82,15 @@ public static unsafe class CudaMoeFfn
     /// runtime; this parameter exists so a single test can three-way-compare the CPU oracle against
     /// BOTH GPU paths without spawning separate processes. Ignored for non-BitNetI2S precisions.
     /// </param>
+    /// <param name="lora">Optional per-expert LoRA hook (#2108); non-null forces the per-expert loop and adds each expert's delta. Null = unchanged.</param>
     public static void Forward(
         nint hiddenF32, nint outputF32, int seqLen, CudaMoeLayerWeights weights,
         CudaMoeScratch scratch, nint cublasHandle, CudaKernels kernels, nint stream,
-        bool? forceUseI2SBatchedGemm = null)
-        => ForwardCore(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, forceUseI2SBatchedGemm, false, null, null);
+        bool? forceUseI2SBatchedGemm = null, CudaMoeLoraHook? lora = null)
+        => ForwardCore(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, forceUseI2SBatchedGemm, false, null, null, lora: lora);
 
     /// <summary>
-    /// <see cref="Forward(nint, nint, int, CudaMoeLayerWeights, CudaMoeScratch, nint, CudaKernels, nint, bool?)"/> for a model whose MoE layers may keep their routed experts on the CPU (<c>--cpu-moe</c>,
+    /// <see cref="Forward(nint, nint, int, CudaMoeLayerWeights, CudaMoeScratch, nint, CudaKernels, nint, bool?, CudaMoeLoraHook?)"/> for a model whose MoE layers may keep their routed experts on the CPU (<c>--cpu-moe</c>,
     /// #1187): a layer with <see cref="CudaMoeLayerWeights.HostExperts"/> runs them through <paramref name="hostExperts"/>.
     /// </summary>
     internal static void ForwardWithHostExperts(
@@ -111,8 +112,11 @@ public static unsafe class CudaMoeFfn
         CudaMoeScratch scratch, nint cublasHandle, CudaKernels kernels, nint stream,
         bool? forceUseI2SBatchedGemm, bool routingAlreadyComputed,
         Action<nint, nint, nint, int, int, int, nint>? packedQ4Projection, CudaMoeHostExperts? hostExperts,
-        DotLLM.Models.Architectures.MoeLayerWeights? nextHostLayer = null, bool graphSafe = false)
+        DotLLM.Models.Architectures.MoeLayerWeights? nextHostLayer = null, bool graphSafe = false, CudaMoeLoraHook? lora = null)
     {
+        if (lora is not null && (weights.Precision == MoePrecision.BitNetI2S || weights.HostExperts is not null || hostExperts is not null || graphSafe))
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(typeof(CudaMoeFfn),
+                "Per-expert LoRA runs on the resident routed-expert path only (not BitNet I2_S, CPU-resident experts or graph capture).");
         if (!kernels.HasMoeKernels)
             throw new InvalidOperationException(
                 "MoE kernels not available. Compile native/kernels/moe_ffn.cu to PTX.");
@@ -185,7 +189,7 @@ public static unsafe class CudaMoeFfn
 
         // Device-routed decode (#1182): a resident layer on the fully grouped Q4_1 body builds its pointer arrays from the
         // device top-k ids, so the host neither waits for the routing nor reads it back.
-        if (seqLen == 1 && weights.HostExperts is null && CanRouteOnDevice(weights, kernels, packedQ4Projection))
+        if (lora is null && seqLen == 1 && weights.HostExperts is null && CanRouteOnDevice(weights, kernels, packedQ4Projection))
         {
             kernels.LaunchMoeBuildGroupedPtrs(scratch.TopkIdx, scratch.ExpertTable(weights), scratch.GroupedPtrArrays,
                 E, K, scratch.GroupedGateF16, scratch.GroupedUpF16, (long)I * sizeof(ushort), stream);
@@ -239,7 +243,7 @@ public static unsafe class CudaMoeFfn
             return;
         }
 
-        if (CanRunBucketed(seqLen, weights, kernels))
+        if (lora is null && CanRunBucketed(seqLen, weights, kernels))   // an adapter takes the per-expert loop below, where each expert's rows are one GEMM
         {
             int[] rowOffsets = PrepareBuckets(hiddenF32, seqLen, weights, scratch, kernels, stream, topkIdxHost);
             RunBucketedExperts(0, E, weights.GateProj, weights.UpProj, weights.DownProj, rowOffsets,
@@ -322,7 +326,7 @@ public static unsafe class CudaMoeFfn
         // into _gateBatch / _upBatch (each laid out as [K_active, I]). The per-
         // expert loop below then skips the gate/up ProjectF32OrQuant calls and
         // just slices into the already-populated buffers.
-        bool useGrouped = weights.Precision == MoePrecision.Quantized
+        bool useGrouped = lora is null && weights.Precision == MoePrecision.Quantized
             && seqLen == 1
             && (hidden % CudaKernels.MoeGroupedGemvKAlignment(weights.GateProjQuantType)) == 0
             && kernels.HasMoeGroupedGemv(weights.GateProjQuantType)
@@ -427,6 +431,12 @@ public static unsafe class CudaMoeFfn
                     kernels.LaunchMoeGateBiasAddF32(
                         scratch.UpBatch, weights.UpExpsBiasF32 + (nint)((long)e * I * sizeof(float)),
                         seqLen: batch, numExperts: I, stream);
+                // LoRA (#2108), as the CPU MoeSwiGluMlp: the delta joins the expert's gate / up GEMM output before SwiGLU, from the gathered input rows.
+                if (lora is not null)
+                {
+                    lora.Apply(cublasHandle, kernels, stream, e, "gate_proj", scratch.GatheredInput, scratch.GateBatch, batch);
+                    lora.Apply(cublasHandle, kernels, stream, e, "up_proj", scratch.GatheredInput, scratch.UpBatch, batch);
+                }
             }
             else
             {
@@ -491,6 +501,8 @@ public static unsafe class CudaMoeFfn
                 outputF32: scratch.DownBatch, packedQ4Projection: packedQ4Projection);
             if (downRescale)
                 kernels.LaunchMoeScaleRows(scratch.DownBatch, scratch.DownRowScale, batch, hidden, stream);
+            // LoRA (#2108): the down delta joins the expert's down GEMM output, from the SwiGLU output rows.
+            lora?.Apply(cublasHandle, kernels, stream, e, "down_proj", scratch.SiluBatch, scratch.DownBatch, batch);
             if (weights.DownExpsBiasF32 != 0)
                 kernels.LaunchMoeGateBiasAddF32(
                     scratch.DownBatch, weights.DownExpsBiasF32 + (nint)((long)e * hidden * sizeof(float)),
