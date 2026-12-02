@@ -41,6 +41,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(),
                 "The CUDA F32 dense forward (Gemma family, Granite with non-foldable scalars, OLMo 2, SmolLM3) has no LoRA hook.");
         var entries = adapter.EnumerateWeights();
+        if (entries is null && (_weights.MlaLayers is not null || _weights.MoeLayers is not null))
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(
+                $"LoRA adapter '{adapter.Name}' cannot enumerate its sites, so it cannot be checked against this model's MLA / MoE layers; refusing it rather than risk dropping entries.");
         if (entries is not null)
         {
             bool mla = _weights.MlaLayers is not null;
@@ -60,7 +63,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             if (bad is not null)
                 throw new DotLLM.Core.Lora.LoraNotSupportedException(
                     $"LoRA '{adapter.Name}': {nameof(CudaTransformerModel)} cannot apply these adapter sites: {string.Join("; ", bad.Take(8))}{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. "
-                    + "The adapter is refused rather than partly applied (CPU and Vulkan apply MLA and MoE adapters).");
+                    + "The adapter is refused rather than partly applied (the CPU model applies MLA attention and routed-expert adapters; Vulkan applies MLA q / o / kv_b and routed experts).");
         }
         _loraValidated = adapter;
     }

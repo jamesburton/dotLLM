@@ -283,6 +283,160 @@ public sealed class LoraNeverSilentlyDroppedTests
         Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(m, Adapter));
     }
 
+    // ───────── Vulkan dense host: per-site admission and the batch route (#2108 delta review) ─────────
+
+    private const int VkH = 8, VkI = 12;
+
+    private static object Boxed(Type t, params (string Field, object Value)[] fields)
+    {
+        object o = RuntimeHelpers.GetUninitializedObject(t);
+        foreach (var (f, v) in fields) t.GetField(f, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!.SetValue(o, v);
+        return o;
+    }
+
+    /// <summary>An uninitialised Vulkan dense host whose layer table carries just the layout facts the site check reads (no GPU).</summary>
+    private static DotLLM.Vulkan.VulkanTransformerModel VulkanWithLayers(bool absorbed, params (string Kind, int Arg)[] layers)
+    {
+        var model = (DotLLM.Vulkan.VulkanTransformerModel)Uninitialized(typeof(DotLLM.Vulkan.VulkanTransformerModel));
+        var wType = typeof(DotLLM.Vulkan.VulkanTransformerModel).GetField("_weights", BindingFlags.Instance | BindingFlags.NonPublic)!.FieldType;
+        var lbArrType = wType.GetField("_layers", BindingFlags.Instance | BindingFlags.NonPublic)!.FieldType;
+        var lbType = lbArrType.GetElementType()!;
+        var mlaType = Nullable.GetUnderlyingType(lbType.GetField("Mla")!.FieldType)!;
+        var moeType = Nullable.GetUnderlyingType(lbType.GetField("Moe")!.FieldType)!;
+        var arr = Array.CreateInstance(lbType, layers.Length);
+        for (int i = 0; i < layers.Length; i++)
+        {
+            object lb = arr.GetValue(i)!;
+            if (layers[i].Kind == "moe")
+                lbType.GetField("Moe")!.SetValue(lb, Boxed(moeType, ("NumExperts", layers[i].Arg), ("HiddenSize", VkH), ("IntermediateSize", VkI)));
+            else if (layers[i].Kind == "mla")
+                lbType.GetField("Mla")!.SetValue(lb, Boxed(mlaType, ("QLoraRank", layers[i].Arg)));
+            arr.SetValue(lb, i);
+        }
+        object w = RuntimeHelpers.GetUninitializedObject(wType);
+        GC.SuppressFinalize(w);
+        SetField(w, "_layers", arr);
+        SetField(model, "_weights", w);
+        SetField(model, "_mlaAbsorbed", absorbed);
+        var kType = typeof(DotLLM.Vulkan.VulkanTransformerModel).GetField("_moeIndexedLoraDelta", BindingFlags.Instance | BindingFlags.NonPublic)!.FieldType;
+        SetField(model, "_moeIndexedLoraDelta", RuntimeHelpers.GetUninitializedObject(kType));
+        SetField(model, "<Config>k__BackingField", new ModelConfig
+        {
+            Architecture = DotLLM.Core.Configuration.Architecture.Llama, VocabSize = 8, HiddenSize = VkH, NumLayers = layers.Length, IntermediateSize = VkH,
+            NumAttentionHeads = 1, NumKvHeads = 1, HeadDim = VkH, MaxSequenceLength = 8,
+            Moe = new MoeConfig { NumExperts = 2, NumExpertsPerTok = 1, MoeIntermediateSize = VkI },
+            MlaConfig = new MlaConfig { KvLoraRank = 6, QLoraRank = 4, QkNopeHeadDim = 4, QkRopeHeadDim = 4, VHeadDim = 4 },
+        });
+        return model;
+    }
+
+    private static DotLLM.Core.Lora.LoraAdapter VkAdapter(params (int Layer, string Proj, int In, int Out)[] sites)
+    {
+        var a = new DotLLM.Core.Lora.LoraAdapter("vk", rank: 1, alpha: 1f, targetModules: ["x"]);
+        nint f = DotLLM.Core.Lora.LoraAdapter.AllocAligned(64);
+        foreach (var (layer, proj, i, o) in sites) a.AddLayerWeights(layer, proj, new LoraLayerWeights(f, f, i, o));
+        return a;
+    }
+
+    /// <summary>Vulkan MoE layers: routed experts are adapted (with the right shapes), the dense FFN names and any shared-expert target have no site and are refused by name.</summary>
+    [Fact]
+    public void VulkanDenseHost_MoeLayer_AcceptsExpertsOnly_AndRefusesSharedExpertAndDenseFfnNames()
+    {
+        var m = VulkanWithLayers(absorbed: false, ("dense", 0), ("moe", 2));
+        m.RequireAdapterAcceptable(VkAdapter((0, "q_proj", VkH, VkH), (0, "gate_proj", VkH, VkH), (1, "o_proj", VkH, VkH),
+            (1, "mlp.experts.1.gate_proj", VkH, VkI), (1, "mlp.experts.0.down_proj", VkI, VkH)));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(VkAdapter(
+            (0, "q_proj", VkH, VkH),
+            (1, "gate_proj", VkH, VkH),                      // dense name on a MoE layer
+            (1, "mlp.shared_expert.gate_proj", VkH, VkI),    // shared expert: skipped at upload before, refused now
+            (1, "mlp.experts.5.up_proj", VkH, VkI),          // expert index outside the layer
+            (1, "mlp.experts.0.down_proj", VkH, VkI))));     // swapped in/out dims
+        Assert.Contains("layer 1 'gate_proj'", ex.Message);
+        Assert.Contains("layer 1 'mlp.shared_expert.gate_proj'", ex.Message);
+        Assert.Contains("layer 1 'mlp.experts.5.up_proj'", ex.Message);
+        Assert.Contains("layer 1 'mlp.experts.0.down_proj'", ex.Message);
+        Assert.DoesNotContain("layer 0 'q_proj'", ex.Message);
+    }
+
+    /// <summary>
+    /// Vulkan MLA layers: q_a / q_b / o (and kv_b on the expanded path) are applied; <c>kv_a_proj_with_mqa</c> is uploaded but has no hook (the CPU applies it), so it is
+    /// refused by name; on the absorbed path kv_b is never materialised, so it is refused at ADMISSION (it used to throw mid-forward).
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void VulkanDenseHost_MlaLayer_RefusesKvAProjAndAbsorbedKvB_AtAdmission(bool absorbed)
+    {
+        var m = VulkanWithLayers(absorbed, ("mla", 4));
+        m.RequireAdapterAcceptable(VkAdapter((0, "q_a_proj", VkH, 4), (0, "q_b_proj", 4, VkH), (0, "o_proj", VkH, VkH)));
+        if (!absorbed) m.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH)));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(VkAdapter(
+            (0, "kv_a_proj_with_mqa", VkH, 10), (0, "q_proj", VkH, VkH), (0, "k_proj", VkH, VkH), (0, "kv_b_proj", 6, VkH))));
+        Assert.Contains("layer 0 'kv_a_proj_with_mqa'", ex.Message);
+        Assert.Contains("layer 0 'q_proj'", ex.Message);
+        Assert.Contains("layer 0 'k_proj'", ex.Message);
+        Assert.Equal(absorbed, ex.Message.Contains("layer 0 'kv_b_proj'"));
+        Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(m, VkAdapter((0, "kv_a_proj_with_mqa", VkH, 10))));
+    }
+
+    /// <summary>An adapter that cannot list its sites cannot be checked against MLA / MoE layers, so it is refused rather than risk dropping entries.</summary>
+    [Fact]
+    public void VulkanDenseHost_NonEnumerableAdapter_IsRefusedOnMoeLayers()
+    {
+        var m = VulkanWithLayers(false, ("moe", 2));
+        Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(new NonEnumerableAdapter()));
+    }
+
+    private sealed class NonEnumerableAdapter : ILoraAdapter
+    {
+        public string Name => "opaque";
+        public int Rank => 1;
+        public float Alpha => 1f;
+        public IReadOnlyList<string> TargetModules => ["q_proj"];
+        public LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, LoraRegion region = LoraRegion.Any) => null;
+        public bool IsCompatible(ModelConfig baseConfig) => true;
+        public void Dispose() { }
+    }
+
+    /// <summary>
+    /// The Vulkan fused-batch predicate (#2108 delta review): a request carrying an adapter is NEVER eligible for the fused batch (its layer loop has no LoRA sites), while
+    /// the same request without one is (control: the predicate is not simply always false). Fails if the <c>adapter is null</c> clause is removed.
+    /// </summary>
+    [Fact]
+    public void VulkanBatch_AnAdapterRequestIsNeverFusedEligible()
+    {
+        var cache = (DotLLM.Vulkan.VulkanKvCache)RuntimeHelpers.GetUninitializedObject(typeof(DotLLM.Vulkan.VulkanKvCache));
+        Assert.True(DotLLM.Vulkan.VulkanTransformerModel.IsFusedBatchEligible(false, null, cache, f16ScatterAvailable: false), "control: a plain F32-cache request is eligible");
+        Assert.False(DotLLM.Vulkan.VulkanTransformerModel.IsFusedBatchEligible(false, Adapter, cache, f16ScatterAvailable: false));
+        Assert.False(DotLLM.Vulkan.VulkanTransformerModel.IsFusedBatchEligible(true, null, cache, f16ScatterAvailable: false), "control: a model that blocks fusion is never eligible");
+    }
+
+    /// <summary>
+    /// The per-sequence fallback route of <c>VulkanTransformerModel.ForwardBatch</c> carries each request's own adapter: the helper every route goes through reads
+    /// <c>SequenceForwardRequest.Adapter</c>, and <c>ForwardBatch</c> reaches that helper. Fails if the fallback passes <c>null</c> instead of <c>r.Adapter</c>.
+    /// </summary>
+    [Fact]
+    public void VulkanBatch_FallbackRoutePassesTheRequestAdapter()
+    {
+        var t = typeof(DotLLM.Vulkan.VulkanTransformerModel);
+        var helper = t.GetMethod("ForwardRequest", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Assert.True(ReachesRequestAdapter(helper, t), "ForwardRequest never reads SequenceForwardRequest.Adapter");
+        Assert.True(CallsMethod(t.GetMethod(nameof(IModel.ForwardBatch), [typeof(IReadOnlyList<SequenceForwardRequest>), typeof(int)])!, helper, t),
+            "ForwardBatch does not route its fallback through ForwardRequest");
+    }
+
+    private static bool CallsMethod(MethodBase from, MethodBase target, Type owner)
+    {
+        byte[] il = from.GetMethodBody()!.GetILAsByteArray()!;
+        for (int i = 0; i + 4 < il.Length; i++)
+        {
+            if (il[i] is not (0x28 or 0x6F)) continue;
+            try { if (from.Module.ResolveMethod(BitConverter.ToInt32(il, i + 1)) is { } c && c.MetadataToken == target.MetadataToken && c.Module == target.Module) return true; }
+            catch (Exception) { /* not a method token */ }
+        }
+        return false;
+    }
+
     // ───────── appliers' other routes must carry the adapter ─────────
 
     private static readonly byte[] NoIl = [];

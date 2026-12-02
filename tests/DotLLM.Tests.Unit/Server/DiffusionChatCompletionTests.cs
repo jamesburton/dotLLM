@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Hosting;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
 using DotLLM.Engine;
@@ -176,6 +177,57 @@ public sealed class DiffusionChatCompletionTests : IDisposable
         DiffusionResult result = overridden.Generate("hello", targetLength: SynCanvas);
         Assert.Equal(SynCanvas, result.GeneratedTokenCount);
         Assert.DoesNotContain(SynMaskToken, result.GeneratedTokenIds);
+    }
+
+    // ───────────────────────── LoRA on the diffusion route (#2108) ─────────────────────────
+
+    /// <summary>
+    /// The diffusion route never hands an adapter to the generator, so admitting one would answer from the base model. On the wire (chat completions, streaming and not) a
+    /// request naming a loaded adapter is a 400 with <c>code: lora_not_supported</c>, <c>param: lora_adapter</c>; the same request without one is served (control).
+    /// </summary>
+    [Fact]
+    public async Task AdapterRequest_OnTheDiffusionRoute_Is400LoraNotSupported_AndAPlainRequestIsServed()
+    {
+        using var state = BuildDiffusionServerState(out _);
+        var registry = new DotLLM.Core.Lora.LoraAdapterRegistry((n, _) => new DotLLM.Core.Lora.LoraAdapter(n, rank: 4, alpha: 8f, targetModules: ["q_proj"]));
+        registry.Load("style", "synthetic");
+        state.LoraRegistry = registry;
+        state.ChatTemplate = new EchoChatTemplate();   // the chat route needs a template to render the prompt
+
+        var builder = Microsoft.AspNetCore.Builder.WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Services.AddDotLLM(state);
+        await using var app = builder.Build();
+        app.MapDotLLMEndpoints(serveUi: false);
+        await app.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri(app.Urls.First()), Timeout = TimeSpan.FromMinutes(1) };
+
+        async Task<(int Status, string Body)> Post(string json)
+        {
+            using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+            using var resp = await http.PostAsync("/v1/chat/completions", content);
+            return ((int)resp.StatusCode, await resp.Content.ReadAsStringAsync());
+        }
+
+        const string Msg = "\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":4";
+        var (okStatus, okBody) = await Post("{" + Msg + "}");
+        Assert.True(okStatus == 200, $"control: the diffusion route must serve a plain request, got {okStatus}: {okBody}");
+
+        foreach (string extra in new[] { "\"lora_adapter\":\"style\"", "\"lora_adapter\":\"style\",\"stream\":true" })
+        {
+            var (status, body) = await Post("{" + Msg + "," + extra + "}");
+            Assert.Equal(400, status);
+            var err = System.Text.Json.Nodes.JsonNode.Parse(body)!["error"]!;
+            Assert.Equal("lora_not_supported", err["code"]!.GetValue<string>());
+            Assert.Equal("lora_adapter", err["param"]!.GetValue<string>());
+            Assert.DoesNotContain(" at DotLLM.", body);
+        }
+    }
+
+    private sealed class EchoChatTemplate : IChatTemplate
+    {
+        public string Apply(IReadOnlyList<ChatMessage> messages, ChatTemplateOptions options)
+            => string.Concat(messages.Select(m => $"{m.Role}: {m.Content}" + (char)10)) + (options.AddGenerationPrompt ? "assistant:" + (char)10 : "");
     }
 
     // ───────────────────────── Warm-up (CPU, no GPU) ─────────────────────────
