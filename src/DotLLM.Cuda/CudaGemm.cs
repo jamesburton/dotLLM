@@ -228,4 +228,30 @@ public static class CudaGemm
             CublasApi.CUBLAS_GEMM_DEFAULT
         ).ThrowOnCublasError();
     }
+
+    /// <summary>
+    /// Accumulating scaled F32 projection: <c>y_f32[m, n] += alpha * X_f32[m, k] * W_f32[n, k]^T</c> (cuBLAS <c>beta = 1</c>), the F32 twin of
+    /// <see cref="LinearF16Accum"/>. Used by the F32-activation LoRA delta (#2097); <c>alpha = 0</c> leaves <paramref name="yF32"/> untouched.
+    /// </summary>
+    public static unsafe void LinearF32Accum(nint handle, nint xF32, nint wF32, nint yF32,
+                                              int m, int k, int n, float alpha, nint stream)
+    {
+        CublasApi.cublasSetStream_v2(handle, stream).ThrowOnCublasError();
+
+        float a = alpha;
+        float b = 1.0f;
+
+        CublasApi.cublasGemmEx(
+            handle,
+            CublasApi.CUBLAS_OP_T, CublasApi.CUBLAS_OP_N,
+            n, m, k,
+            (nint)(&a),
+            wF32, CublasApi.CUDA_R_32F, k,
+            xF32, CublasApi.CUDA_R_32F, k,
+            (nint)(&b),
+            yF32, CublasApi.CUDA_R_32F, n,
+            CublasApi.CUBLAS_COMPUTE_32F_PEDANTIC,
+            CublasApi.CUBLAS_GEMM_DEFAULT
+        ).ThrowOnCublasError();
+    }
 }

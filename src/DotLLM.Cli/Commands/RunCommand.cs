@@ -258,6 +258,10 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         [Description("Quantization filter when multiple GGUF files exist (e.g., Q4_K_M, Q8_0).")]
         public string? Quant { get; set; }
 
+        [CommandOption("--variant")]
+        [Description("Run a variant of the base model from the variants index (e.g. 'abliterated'; 'abliterated:kelsey' picks a producer) instead of stock. <model> is then the BASE repo, optionally 'owner/repo:quant'. The pinned file is downloaded if missing and its sha256 is verified. A variant the index lacks is an error, never a fallback to stock. See 'dotllm model variants'.")]
+        public string? Variant { get; set; }
+
         [CommandOption("--json")]
         [Description("Output result as a single JSON object (suppresses all formatted output).")]
         [DefaultValue(false)]
@@ -494,8 +498,8 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         string? resolvedPath = null;
         if (settings.Auto)
         {
-            hfDir = TryResolveHfDirectory(settings.Model);
-            resolvedPath = hfDir ?? GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true);
+            hfDir = string.IsNullOrWhiteSpace(settings.Variant) ? TryResolveHfDirectory(settings.Model) : null;
+            resolvedPath = hfDir ?? GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true, variant: settings.Variant);
             if (resolvedPath is null)
                 return 1;
             var applied = DotLLM.Cli.Helpers.AutoCli.Resolve(DotLLM.Server.Tuning.AutoCommand.Run, settings.Model, resolvedPath, settings.Device,
@@ -530,14 +534,14 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         // safetensors path instead of GGUF. The GGUF path is unchanged.
         if (resolvedPath is null)
         {
-            hfDir = TryResolveHfDirectory(settings.Model);
+            hfDir = string.IsNullOrWhiteSpace(settings.Variant) ? TryResolveHfDirectory(settings.Model) : null;
             if (hfDir is not null)
             {
                 resolvedPath = hfDir;
             }
             else
             {
-                var ggufPath = GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true);
+                var ggufPath = GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true, variant: settings.Variant);
                 if (ggufPath is null)
                     return 1;
                 resolvedPath = ggufPath;
@@ -713,7 +717,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             {
                 var (path, weight) = LoraSpec.Parse(settings.LoraPaths[i]);
                 string adapterName = $"cli[{i}]";
-                var inner = PeftAdapterLoader.LoadFromDirectory(adapterName, path, config);
+                var inner = GgufLoraAdapterLoader.LoadAny(adapterName, path, config);
                 innerAdapters.Add(inner);
                 if (!inner.IsCompatible(config))
                     throw new InvalidOperationException(
@@ -723,8 +727,8 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
 
             if (stack.Count == 1)
             {
-                // Single adapter: pass directly; avoids the F32-only composer constraint.
-                loraAdapter = stack[0].adapter;
+                // Single adapter: pass directly (avoids the F32-only composer constraint); a path=weight spec scales it at the application point.
+                loraAdapter = stack[0].weight == 1f ? stack[0].adapter : new ScaledLoraAdapter(stack[0].adapter, stack[0].weight);
             }
             else
             {
@@ -800,8 +804,9 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 if (model is not DotLLM.Core.Vision.IImageInputModel)
                     throw new NotSupportedException($"--image: the {config.Architecture} model does not accept image input (supported: Inkling 2 and Bonsai 2.5 / Qwen3.5+ hybrid with a Qwen3-VL mmproj).");
                 if (gguf is null) throw new NotSupportedException("--image needs a GGUF model with an embedded chat template.");
-                // The image prefill (IImageInputModel.ForwardWithImages) takes no adapter and would silently run the base model: refuse, as the server does.
-                if (loraAdapter is not null) throw new NotSupportedException("--image cannot be combined with --lora: the image prefill would not apply the adapter.");
+                // A LoRA adapter rides the image prefill (#2097) on a model that applies it there; any other model would silently run the base model: refuse, as the server does.
+                if (loraAdapter is not null && model is not DotLLM.Core.Vision.IImageInputModel { SupportsImageLora: true })
+                    throw new NotSupportedException($"--image cannot be combined with --lora on the {config.Architecture} model: its image prefill does not apply the adapter.");
                 var imageLimits = DotLLM.Core.Vision.ImageLimits.Resolve(overLimit: settings.ImageOverLimit);
                 if (settings.Images.Length > imageLimits.MaxImagesPerRequest)
                     throw new NotSupportedException($"--image: {settings.Images.Length} images given, at most {imageLimits.MaxImagesPerRequest} are accepted (DOTLLM_IMAGE_MAX_IMAGES).");

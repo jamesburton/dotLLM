@@ -9,8 +9,8 @@ namespace DotLLM.Tests.Unit.Vulkan;
 
 /// <summary>
 /// #2081: the all-row LM head of a PTQ1_0 model is one un-budgeted submission on the untiled PTQ1_0 GEMM (~6 ms per row on a 248k vocabulary), which the
-/// driver kills past ~1.5 s (VK_ERROR_DEVICE_LOST). The head is now split into row slices, one submission each. Skips when the Bonsai 2 27B PTQ1_0 file
-/// (<c>DOTLLM_BONSAI2_27B_PTQ1_0_GGUF</c> or the HF cache; the repro file of #2081) is absent.
+/// driver kills past ~1.5 s (VK_ERROR_DEVICE_LOST). The head is now split into row slices, one submission each. Skips when the Bonsai 2.5 27B PTQ1_0 file
+/// (<c>DOTLLM_BONSAI25_27B_PTQ1_0_GGUF</c> or the HF cache) is absent. #2096: the head GEMM arm is chosen from the whole head, so the tiled arm is bit-identical split or not.
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection("VulkanKernels")]
@@ -19,7 +19,7 @@ public sealed class VulkanPtq1HeadSplitTests(ITestOutputHelper output)
     private static readonly int[] Prompt = [.. Enumerable.Range(0, 200).Select(i => 1000 + i * 37 % 5000)];
 
     private static string? FindFile() =>
-        TestFixtureResolver.ResolveFile("DOTLLM_BONSAI2_27B_PTQ1_0_GGUF", "prism-ml", "Ternary-Bonsai-2-27B-gguf", "Ternary-Bonsai-2-27B-PTQ1_0.gguf").Path;
+        TestFixtureResolver.ResolveFile("DOTLLM_BONSAI25_27B_PTQ1_0_GGUF", "prism-ml", "Ternary-Bonsai-2.5-27B-GGUF", "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf").Path;
 
     private static unsafe float[] AllRows(VulkanQwen3HybridDenseTransformerModel model, int vocab, out int submissions)
     {
@@ -36,7 +36,7 @@ public sealed class VulkanPtq1HeadSplitTests(ITestOutputHelper output)
     public void SplitHead_IsBitIdenticalToUnsplit_AndUsesMoreSubmissions()
     {
         string? path = FindFile();
-        Skip.If(path is null, "Bonsai 2 27B PTQ1_0 GGUF not found.");
+        Skip.If(path is null, "Bonsai 2.5 27B PTQ1_0 GGUF not found.");
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         int savedRows = VulkanQwen3HybridDenseTransformerModel.Ptq1HeadRowsPerSubmit;
         try

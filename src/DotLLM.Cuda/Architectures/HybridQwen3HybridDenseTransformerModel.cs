@@ -171,6 +171,13 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
         => Forward(tokenIds, positions, deviceId, kvCache: null);
 
     /// <inheritdoc/>
+    /// <remarks>The CPU tail of the partial-offload split has no LoRA path (its layer indices are slice-local): a non-null adapter is refused, never dropped (#2097).</remarks>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
+        => adapter is null
+            ? Forward(tokenIds, positions, deviceId, kvCache)
+            : throw new NotSupportedException("A LoRA adapter is not supported on a GPU/CPU partial-offload split of the Qwen3.5 hybrid; run the model entirely on one device.");
+
+    /// <inheritdoc/>
     /// <remarks>
     /// Runs the GPU head (embedding + GPU-resident layers, <see cref="CudaQwen3HybridDenseTransformerModel.ForwardHead"/>),
     /// D2H-transfers the resulting <c>[seqLen, hiddenSize]</c> F32 boundary hidden state, then feeds

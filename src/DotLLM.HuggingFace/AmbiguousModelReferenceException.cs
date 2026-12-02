@@ -38,7 +38,8 @@ public sealed class AmbiguousModelReferenceException : Exception
     /// <summary>The error code for an activation error message: <see cref="ErrorCode"/> or <c>model_not_found</c>.</summary>
     /// <param name="message">The activation error.</param>
     /// <returns>The code.</returns>
-    public static string CodeFor(string message) => IsMessage(message) ? ErrorCode : "model_not_found";
+    public static string CodeFor(string message) =>
+        IsMessage(message) ? ErrorCode : ModelVariantException.CodeForMessage(message) ?? "model_not_found";
 
     private static string BuildMessage(string reference, IReadOnlyList<string> candidates) =>
         $"Model name '{reference}' is ambiguous: it matches {candidates.Count} local models. Use the full id of one of: "

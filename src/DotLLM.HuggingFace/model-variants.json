@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "variants": [
+    {
+      "base": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+      "quant": "PQ2_0-mtp",
+      "variant": "abliterated",
+      "source": "heretic",
+      "repo": "OS-Software/Ternary-Bonsai-2.5-27B-Uncensored-Heretic-GGUF",
+      "file": "Ternary-Bonsai-2.5-27B-Uncensored-Heretic-PQ2_0-mtp.gguf",
+      "revision": "41abd1799db20a4ea0e74c8d1bb167ca2867fba6",
+      "sha256": "815a3a626a087821d91b26944e1c6ecd562e243e311f6ccaa8017f0ef00dcabe",
+      "size_bytes": 7492338944,
+      "license": "Apache-2.0",
+      "method": "Heretic (OT-Ridge edit, layers 27-62, plus one removed refusal direction in layers 27-44), written into the ternary output projections; MTP head and vision projector unchanged",
+      "notes": "Retention measured in #2102: paired PPL +0.9% to +3.0% vs stock, KL 0.028, 40/43 task eval vs 39/43. Thinking mode can run long. Use the stock mmproj for vision.",
+      "flags": []
+    },
+    {
+      "base": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+      "quant": "PQ2_0-mtp",
+      "variant": "abliterated",
+      "source": "kelsey",
+      "repo": "kelsey1337/Ternary-Bonsai-2.5-27B-Uncensored-MTP-GGUF",
+      "file": "Ternary-Bonsai-2.5-27B-Uncensored-PQ2_0-mtp.gguf",
+      "revision": "ad67f3e0770aefcdac514848ee3595d7edcdf7ad",
+      "sha256": "d2761cd8929758d25793c27d5221e4f10e11952a0683db535272013f66e539e1",
+      "size_bytes": 7492338944,
+      "license": "Apache-2.0",
+      "method": "Repack of AtomicChat's residual-projection edit (36 tensors, layers 27-44) into PQ2_0; MTP head unchanged",
+      "notes": "Measured in #2102: wikitext PPL -1.5% vs stock, KL 0.022, 40/43 task eval. Known issue: greedy decoding returned an empty reply (end-of-turn as the first token) on some prompts, e.g. a raw 'run' code prompt; frequency not yet measured.",
+      "flags": ["empty-greedy-replies"]
+    }
+  ]
+}

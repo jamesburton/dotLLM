@@ -613,7 +613,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
                     new Span<float>(normOut + t * hiddenSize, hiddenSize));
             }
 
-            ForwardDenseFfnBody(lw, seqLen, hiddenSize, intermediateSize, normOut);
+            ForwardDenseFfnBody(lw, layer, seqLen, hiddenSize, intermediateSize, normOut);
 
             // Second residual add.
             for (int t = 0; t < seqLen; t++)
@@ -1015,15 +1015,12 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
         => Forward(tokenIds, positions, deviceId, kvCache, gdnState: null);
 
     /// <summary>
-    /// LoRA-aware forward, accepted for <see cref="IModel"/> parity with
-    /// <see cref="Qwen3MoeHybridTransformerModel"/>'s equivalent overload. Currently a no-op
-    /// pass-through: there is no per-expert MoE routing to hook a LoRA delta into on this
-    /// dense-FFN architecture, and GDN/full-attention projection LoRA is out of scope for this
-    /// first pass. <paramref name="adapter"/> is accepted but has no effect.
+    /// LoRA-aware forward (#2097): <paramref name="adapter"/> is applied as runtime LoRA after the base GEMM of every adapted projection
+    /// (see <c>Qwen3HybridDenseTransformerModel.Lora.cs</c>); null runs the base model.
     /// </summary>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
-        => Forward(tokenIds, positions, deviceId, kvCache, gdnState: null);
+        => ForwardLora(tokenIds, positions, deviceId, kvCache, adapter, null, false);
 
     /// <inheritdoc/>
     /// <remarks>
@@ -1035,7 +1032,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
-        => Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState);
+        => ForwardLora(tokenIds, positions, deviceId, kvCache, adapter, mtpState, false);
 
     /// <summary>
     /// Runs a forward pass with optional KV-cache (for the GQA layers) and optional
@@ -1074,11 +1071,11 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
                            int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly)
         => Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState: null, lastTokenLogitsOnly);
 
-    /// <summary>Hint-aware forward with an MTP state (#1485); see the overload above. The adapter is a no-op on this architecture.</summary>
+    /// <summary>Hint-aware forward with an MTP state (#1485); see the overload above. The adapter is applied as runtime LoRA (#2097).</summary>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState,
                            bool lastTokenLogitsOnly)
-        => Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState, lastTokenLogitsOnly);
+        => ForwardLora(tokenIds, positions, deviceId, kvCache, adapter, mtpState, lastTokenLogitsOnly);
 
     /// <summary>The trunk implementation behind every public <c>Forward</c> overload on this class.</summary>
     /// <exception cref="DotLLM.Core.Diagnostics.ForwardAbortedException">An abortable hidden-state tap aborted the pass (KV and recurrent state already restored).</exception>
@@ -1298,7 +1295,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
             if (TensorDump.Enabled)
                 TensorDump.Dump2D($"blk.{layer}.attn_post_norm", normOut, seqLen, hiddenSize);
 
-            ForwardDenseFfnBody(lw, seqLen, hiddenSize, intermediateSize, normOut);
+            ForwardDenseFfnBody(lw, layer, seqLen, hiddenSize, intermediateSize, normOut);
             if (TensorDump.Enabled)
                 TensorDump.Dump2D($"blk.{layer}.ffn_out", normOut, seqLen, hiddenSize);
 
@@ -1791,14 +1788,6 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
 
-        for (int i = 0; i < requests.Count; i++)
-        {
-            if (requests[i].Adapter is not null)
-                throw new NotSupportedException(
-                    "Qwen3HybridDenseTransformerModel.ForwardBatch does not support LoRA adapters yet. " +
-                    "Re-issue the request without an adapter.");
-        }
-
         DotLLM.Core.Diagnostics.AbortableTapKvGuard.RefuseAbortableBatch(_taps.Current);
         var results = new ITensor[requests.Count];
         int done = 0;
@@ -1808,7 +1797,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
             {
                 var r = requests[i];
                 _tapSeqId = i;
-                results[i] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.GdnState, null, r.LastTokenLogitsOnly);
+                results[i] = ForwardLora(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter, null, r.LastTokenLogitsOnly, r.GdnState);   // each request's own adapter (#2097)
                 done++;
             }
         }
@@ -1882,6 +1871,13 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
              gdnW.AlphaOutputDim, gdnW.AlphaInputDim, seqLen);
         Gemm(gdnW.BetaWeight, gdnW.BetaQuantType, normOut, betaBuf,
              gdnW.BetaOutputDim, gdnW.BetaInputDim, seqLen);
+        if (_lora is not null)   // LoRA (#2097): the adapter's input is the unrotated attn_norm output
+        {
+            ApplyLora(absoluteLayerIdx, "in_proj_qkv", normOut, qkvBuf, seqLen, gdnW.QkvInputDim, gdnW.QkvOutputDim);
+            ApplyLora(absoluteLayerIdx, "in_proj_z", normOut, zBuf, seqLen, gdnW.GateInputDim, gdnW.GateOutputDim);
+            ApplyLora(absoluteLayerIdx, "in_proj_a", normOut, alphaBuf, seqLen, gdnW.AlphaInputDim, gdnW.AlphaOutputDim);
+            ApplyLora(absoluteLayerIdx, "in_proj_b", normOut, betaBuf, seqLen, gdnW.BetaInputDim, gdnW.BetaOutputDim);
+        }
 
         if (TensorDump.Enabled)
         {
@@ -2050,6 +2046,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
 
         Gemm(gdnW.OutWeight, gdnW.OutQuantType, outIn, normOut,
              gdnW.OutOutputDim, gdnW.OutInputDim, seqLen);
+        if (_lora is not null) ApplyLora(absoluteLayerIdx, "out_proj", gdnOut, normOut, seqLen, gdnW.OutInputDim, gdnW.OutOutputDim);
 
         if (TensorDump.Enabled)
             TensorDump.Dump2D($"blk.{absoluteLayerIdx}.linear_attn_out", normOut, seqLen, hiddenSize);
@@ -2098,6 +2095,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
         }
 
         Gemm(attn.QWeight, attn.QQuantType, projIn, qgBuf, attn.QOutputDim, attn.QInputDim, seqLen);
+        if (_lora is not null) ApplyLora(layer, "q_proj", normOut, qgBuf, seqLen, attn.QInputDim, attn.QOutputDim);
         if (TensorDump.Enabled)
             TensorDump.Dump2D($"blk.{layer}.fa_qg", qgBuf, seqLen, qgElems);
 
@@ -2128,6 +2126,11 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
         // 3. K and V projections.
         Gemm(attn.KWeight, attn.KQuantType, projIn, k, attn.KOutputDim, attn.KInputDim, seqLen);
         Gemm(attn.VWeight, attn.VQuantType, projIn, v, attn.VOutputDim, attn.VInputDim, seqLen);
+        if (_lora is not null)
+        {
+            ApplyLora(layer, "k_proj", normOut, k, seqLen, attn.KInputDim, attn.KOutputDim);
+            ApplyLora(layer, "v_proj", normOut, v, seqLen, attn.VInputDim, attn.VOutputDim);
+        }
         if (TensorDump.Enabled)
         {
             TensorDump.Dump2D($"blk.{layer}.fa_k", k, seqLen, numKvHeads * headDim);
@@ -2232,6 +2235,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
         }
 
         Gemm(attn.OWeight, attn.OQuantType, oIn, normOut, attn.OOutputDim, attn.OInputDim, seqLen);
+        if (_lora is not null) ApplyLora(layer, "o_proj", attnOut, normOut, seqLen, attn.OInputDim, attn.OOutputDim);
     }
 
     /// <summary>
@@ -2241,7 +2245,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
     /// routing, no per-expert bucketing, every layer runs the same dense gate/up/down.
     /// </summary>
     private void ForwardDenseFfnBody(
-        Qwen3HybridDenseLayerWeights lw, int seqLen, int hiddenSize, int intermediateSize, float* normOut)
+        Qwen3HybridDenseLayerWeights lw, int layer, int seqLen, int hiddenSize, int intermediateSize, float* normOut)
     {
         float* ffnGate = (float*)_state.FfnGate;
         float* ffnUp = (float*)_state.FfnUp;
@@ -2257,6 +2261,11 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
 
         Gemm(lw.GateWeight, lw.GateQuantType, ffnIn, ffnGate, lw.GateOutputDim, lw.GateInputDim, seqLen);
         Gemm(lw.UpWeight, lw.UpQuantType, ffnIn, ffnUp, lw.UpOutputDim, lw.UpInputDim, seqLen);
+        if (_lora is not null)
+        {
+            ApplyLora(layer, "gate_proj", normOut, ffnGate, seqLen, lw.GateInputDim, lw.GateOutputDim);
+            ApplyLora(layer, "up_proj", normOut, ffnUp, seqLen, lw.UpInputDim, lw.UpOutputDim);
+        }
 
         for (int t = 0; t < seqLen; t++)
         {
@@ -2276,6 +2285,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
         }
 
         Gemm(lw.DownWeight, lw.DownQuantType, downIn, normOut, lw.DownOutputDim, lw.DownInputDim, seqLen);
+        if (_lora is not null) ApplyLora(layer, "down_proj", siluOut, normOut, seqLen, lw.DownInputDim, lw.DownOutputDim);
     }
 
     private void EmbedTokens(ReadOnlySpan<int> tokenIds, float* hidden, int hiddenSize)

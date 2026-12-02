@@ -61,6 +61,7 @@ internal sealed class VulkanPrefillSubmitBudget
     /// <summary>Weight kept per new observation (exponential forgetting): the fit tracks the last ~10 submissions.</summary>
     private const double Forget = 0.9;
 
+    private readonly double _priorDense;
     private double _sDD, _sDA, _sAA, _sDT, _sAT;
     private double _sA, _sAK;   // forgetting-weighted attention work and work x mean KV depth: the depth the attention rate was fitted at
 
@@ -80,16 +81,21 @@ internal sealed class VulkanPrefillSubmitBudget
 
     /// <summary>Creates a budget.</summary>
     /// <param name="budgetSeconds">Target GPU time per submission.</param>
-    public VulkanPrefillSubmitBudget(double budgetSeconds = DefaultBudgetSeconds)
+    /// <param name="priorDenseSecondsPerGflop">Dense prior rate; a model whose kernels run far below 1 TFLOP/s (the untiled PTQ1_0 GEMM, #2096) passes a slower one so its cold first submission stays small.</param>
+    public VulkanPrefillSubmitBudget(double budgetSeconds = DefaultBudgetSeconds, double priorDenseSecondsPerGflop = PriorDenseSecondsPerGflop)
     {
         if (!(budgetSeconds > 0)) throw new ArgumentOutOfRangeException(nameof(budgetSeconds));
+        if (!(priorDenseSecondsPerGflop > 0)) throw new ArgumentOutOfRangeException(nameof(priorDenseSecondsPerGflop));
         BudgetSeconds = budgetSeconds;
-        DenseSecondsPerGflop = PriorDenseSecondsPerGflop;
+        _priorDense = priorDenseSecondsPerGflop;
+        DenseSecondsPerGflop = priorDenseSecondsPerGflop;
         AttentionSecondsPerGflop = PriorAttentionSecondsPerGflop;
     }
 
     /// <summary>
     /// The budget from <c>DOTLLM_VK_SUBMIT_BUDGET_MS</c> when it parses to a positive number, else <see cref="DefaultBudgetSeconds"/>.
+    /// <c>DOTLLM_VK_SUBMIT_BUDGET_MS</c> is the target GPU time per Vulkan prefill submission in milliseconds (default 1000; 600 for a
+    /// PTQ1_0 model); lower it if a device loses the device on long prefills, raise it for fewer, longer submissions.
     /// </summary>
     /// <returns>A new budget.</returns>
     public static VulkanPrefillSubmitBudget FromEnvironment()
@@ -267,14 +273,14 @@ internal sealed class VulkanPrefillSubmitBudget
         // The priors as two fixed pseudo-observations: (PriorGflops, 0) and (0, PriorGflops) at the prior rates.
         double p2 = PriorGflops * PriorGflops;
         double dd = _sDD + p2, aa = _sAA + p2, da = _sDA;
-        double dt = _sDT + (p2 * PriorDenseSecondsPerGflop), at = _sAT + (p2 * PriorAttentionSecondsPerGflop);
+        double dt = _sDT + (p2 * _priorDense), at = _sAT + (p2 * PriorAttentionSecondsPerGflop);
         double det = (dd * aa) - (da * da);
         if (!(det > 0)) return;
         double dense = ((dt * aa) - (at * da)) / det;
         double attention = ((at * dd) - (dt * da)) / det;
 
         // A rate can never be free: floor each at 1/64 of its prior (64 TFLOP/s dense, 16 attention).
-        DenseSecondsPerGflop = Math.Max(dense, PriorDenseSecondsPerGflop / 64);
+        DenseSecondsPerGflop = Math.Max(dense, _priorDense / 64);
         AttentionSecondsPerGflop = Math.Max(attention, PriorAttentionSecondsPerGflop / 64);
     }
 }

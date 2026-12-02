@@ -1545,3 +1545,11 @@ Measured 2026-11-09 on a Strix Halo iGPU (gfx1151, Windows, Adrenalin `amdhip64_
   set `DOTLLM_CUDA_KVQ_FLASH_PREFILL=0 DOTLLM_CUDA_F16_FLASH_PREFILL=0 DOTLLM_CUDA_FLASH_ATTN=0`. A process that used
   ZLUDA may not exit after its work is done in a Python harness; `dotllm run` and `dotnet test` exited normally.
 - The real RTX 3060 (`framework`) and Kaggle T4 remain the parity gate. ZLUDA is a single-maintainer project.
+
+## GDN gate BF16 narrowing on the hybrid hosts (#2082, #2089)
+
+Bonsai 2.5 declares the GDN `ssm_alpha` / `ssm_beta` gates F32 although every value is exactly BF16. With `DOTLLM_CUDA_GDN_GATE_BF16_NARROW=1` both CUDA hybrid hosts
+(`CudaQwen3HybridDenseTransformerModel`, `CudaQwen3MoeHybridTransformerModel`) store the pair as BF16 on the device (half the bytes) when BOTH gates are F32, have an even
+row length and pass the exactness scan (`GdnGateNarrowing.CanNarrowPair`, shared with the Vulkan hosts' `IsExactlyBf16` / `NarrowToBf16`); otherwise both stay F32. Each call widens the one
+gate being run into a bounded, grow-only F32 scratch (admitted against free VRAM, byte cost logged once to stderr) and runs the same cuBLAS `LinearF32` as an F32 gate, so the result is bit-identical to
+the F32 route. Opt-in (default off) until it has run on a CUDA GPU: the MoE host is covered by `CudaForward_GdnGateBf16Narrowing_IsBitIdenticalToF32Route` (synthetic fixture), the real-model run is still owed.

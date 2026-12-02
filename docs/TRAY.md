@@ -201,6 +201,15 @@ CLI: `dotllm stop --server [--url ...]`.
 
 ## Testing
 
+### Variant dropdown in the pull dialog (#2105)
+
+The Models window's pull bar has a **Variant** dropdown next to the repo and file boxes. It is repopulated from `GET /v1/models/variants?base=<repo>`
+when the repo box loses focus; the first and selected entry is always **Stock (no variant)**, so a pull is stock unless a variant is picked. Choosing a
+variant disables the file box (the index pins the file) and sends `{repo_id: <base>, variant, quant}` with no filename or revision; an entry with
+flags (for example kelsey's `empty-greedy-replies`) shows its warning under the dropdown, and entries already on disk say "(downloaded)". The
+resident, available and download lists gain a **Variant** column. The logic (choices, request building) lives in `PullVariantViewModel` in
+`DotLLM.Tray.Core`, covered by `PullVariantViewModelTests`; the WinForms wiring on top of it is manual-only like the rest of the UI.
+
 ### Automated (105 tests, `dotnet test tests/DotLLM.Tray.Tests`)
 
 | Suite | Covers |

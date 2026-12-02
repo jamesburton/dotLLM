@@ -54,13 +54,25 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IImageInpu
     }
 
     /// <inheritdoc/>
+    public bool SupportsImageLora => true;
+
+    /// <inheritdoc/>
     public ITensor ForwardWithImages(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IReadOnlyList<ImageSpan> images,
         IKvCache? kvCache, bool lastTokenLogitsOnly)
+        => ForwardWithImages(tokenIds, positions, deviceId, images, kvCache, lastTokenLogitsOnly, adapter: null);
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// The adapter (#2097) is active for the whole call: image-embedding rows run through the same layers as text rows, so they get the delta too (llama.cpp applies a
+    /// context adapter to every row of the text graph; the mmproj encoder is a separate graph and is never adapted).
+    /// </remarks>
+    public ITensor ForwardWithImages(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IReadOnlyList<ImageSpan> images,
+        IKvCache? kvCache, bool lastTokenLogitsOnly, DotLLM.Core.Lora.ILoraAdapter? adapter)
     {
         ArgumentNullException.ThrowIfNull(images);
         _pendingImages = images.Count > 0 ? images : null;
-        try { return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly); }
-        finally { _pendingImages = null; _ropeMode = RopeMode.Plain; }
+        try { return ForwardLora(tokenIds, positions, deviceId, kvCache, adapter, null, lastTokenLogitsOnly); }
+        finally { _pendingImages = null; _ropeMode = RopeMode.Plain; _loraImageRowMask = null; }
     }
 
     /// <summary>Runs at the top of every trunk forward after the embeddings: injects image rows and decides the rope mode.</summary>
@@ -70,6 +82,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IImageInpu
         int seqLen = positions.Length;
         if (_pendingImages is { } images)
         {
+            if (LoraMut is LoraMutant.SkipImageRows or LoraMutant.SkipTextRows) FillLoraImageRowMask(positions, images);
             if (Mutant != VisionMutant.NoInject)
                 for (int r = 0; r < seqLen; r++)
                 {

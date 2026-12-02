@@ -1985,19 +1985,22 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         => ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState: null);
 
     /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
+                           int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
+        => ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, mtpState: null, lastTokenLogitsOnly: false);
+
+    /// <inheritdoc/>
     /// <remarks>
     /// MTP (issue #253): when <paramref name="mtpState"/> is a <see cref="CudaMtpState"/> on a
     /// model with <see cref="SupportsMtp"/> true, this call additionally D2H-copies the trunk's
     /// pre-final-norm hidden state for every position in <paramref name="tokenIds"/> into it — see
     /// the capture point inside <see cref="ForwardCore"/>. The returned logits are byte-identical
-    /// to calling without <paramref name="mtpState"/>. <paramref name="adapter"/> is accepted (per
-    /// the <see cref="IModel"/> contract) but has no effect — this model has no LoRA support, same
-    /// as every other overload here.
+    /// to calling without <paramref name="mtpState"/>. <paramref name="adapter"/> is applied as runtime LoRA
+    /// (#2097, see <c>CudaQwen3HybridDenseTransformerModel.Lora.cs</c>); a non-null adapter together with an MTP state throws.
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
-        => ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly: false,
-                        mtpState: mtpState);
+        => ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, mtpState, lastTokenLogitsOnly: false);
 
     /// <inheritdoc/>
     /// <remarks>
@@ -2009,8 +2012,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter,
                            IMtpState? mtpState, bool lastTokenLogitsOnly)
-        => ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly,
-                        mtpState: mtpState);
+        => ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, mtpState, lastTokenLogitsOnly);
 
     /// <summary>
     /// Default prefill tile, in tokens (issue #494). A prefill forward's working set — the F32
@@ -3543,7 +3545,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         }
         ProfMark("layer-resid1-norm2");
 
-        ForwardDenseFfnBody(lw, seqLen, hiddenSize);
+        ForwardDenseFfnBody(lw, layerIdx, seqLen, hiddenSize);
         if (debug) { _stream.Synchronize(); Console.Error.WriteLine($"[hybrid-debug] layer {layerIdx} ffn done"); Console.Error.Flush(); }
 
         ProfStart();
@@ -3698,6 +3700,13 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
                  gdnW.AlphaOutputDim, gdnW.AlphaInputDim, seqLen, xQuantized: abDp4aShared);
             Gemm(gdnW.BetaDevice, gdnW.BetaQt, normOut, betaBuf,
                  gdnW.BetaOutputDim, gdnW.BetaInputDim, seqLen, xQuantized: abDp4aShared);
+        }
+        if (_lora is not null)   // LoRA (#2097): the adapter's input is the unrotated attn_norm output
+        {
+            ApplyLoraF32(absoluteLayerIdx, "in_proj_qkv", normOut, qkvBuf, seqLen);
+            ApplyLoraF32(absoluteLayerIdx, "in_proj_z", normOut, zBuf, seqLen);
+            ApplyLoraF32(absoluteLayerIdx, "in_proj_a", normOut, alphaBuf, seqLen);
+            ApplyLoraF32(absoluteLayerIdx, "in_proj_b", normOut, betaBuf, seqLen);
         }
         ProfMark("gdn-1-proj");
 
@@ -3892,6 +3901,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         }
         Gemm(gdnW.OutDevice, gdnW.OutQt, outIn, normOut,
              gdnW.OutOutputDim, gdnW.OutInputDim, seqLen);
+        if (_lora is not null) ApplyLoraF32(absoluteLayerIdx, "out_proj", gdnOut, normOut, seqLen);
         ProfMark("gdn-7-outproj");
     }
 
@@ -3934,6 +3944,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             && SharesDp4aInput(attn.KQt, attn.VQt, attn.KInputDim, attn.VInputDim, seqLen);
         if (attnDp4aShared) QuantizeDp4aInput(projIn, attn.QInputDim, seqLen);
         Gemm(attn.QDevice, attn.QQt, projIn, qgBuf, attn.QOutputDim, attn.QInputDim, seqLen, xQuantized: attnDp4aShared);
+        if (_lora is not null) ApplyLoraF32(layer, "q_proj", normOut, qgBuf, seqLen);
         DumpDevice2D($"blk.{layer}.fa_qg", qgBuf, seqLen, qgElems);
         ProfMark("attn-1-qgproj");
 
@@ -3977,6 +3988,11 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         {
             Gemm(attn.KDevice, attn.KQt, projIn, k, attn.KOutputDim, attn.KInputDim, seqLen, xQuantized: attnDp4aShared);
             Gemm(attn.VDevice, attn.VQt, projIn, v, attn.VOutputDim, attn.VInputDim, seqLen, xQuantized: attnDp4aShared);
+        }
+        if (_lora is not null)
+        {
+            ApplyLoraF32(layer, "k_proj", normOut, k, seqLen);
+            ApplyLoraF32(layer, "v_proj", normOut, v, seqLen);
         }
         DumpDevice2D($"blk.{layer}.fa_k", k, seqLen, numKvHeads * headDim);
         DumpDevice2D($"blk.{layer}.fa_v", v, seqLen, numKvHeads * headDim);
@@ -4305,6 +4321,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         }
         Gemm(attn.ODevice, attn.OQt, oIn, _state.NormOutput,
              attn.OOutputDim, attn.OInputDim, seqLen);
+        if (_lora is not null) ApplyLoraF32(layer, "o_proj", attnOut, _state.NormOutput, seqLen);
         ProfMark("attn-8-outproj");
     }
 
@@ -4788,7 +4805,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// <see cref="CudaQwen3HybridDenseForwardState.NormOutput"/> and writes the FFN output
     /// back to the same buffer. Entirely on-device — no host round-trip.
     /// </summary>
-    private void ForwardDenseFfnBody(in DeviceLayer lw, int seqLen, int hiddenSize)
+    private void ForwardDenseFfnBody(in DeviceLayer lw, int layer, int seqLen, int hiddenSize)
     {
         nint streamH = _stream.Handle;
         nint normOut = _state.NormOutput;
@@ -4812,6 +4829,11 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             Gemm(lw.GateWeight, lw.GateQt, ffnIn, ffnGate, lw.GateOutputDim, lw.GateInputDim, seqLen);
             Gemm(lw.UpWeight, lw.UpQt, ffnIn, ffnUp, lw.UpOutputDim, lw.UpInputDim, seqLen);
         }
+        if (_lora is not null)   // LoRA (#2097): unrotated post-attn-norm input
+        {
+            ApplyLoraF32(layer, "gate_proj", normOut, ffnGate, seqLen);
+            ApplyLoraF32(layer, "up_proj", normOut, ffnUp, seqLen);
+        }
         ProfMark("ffn-1-gateup");
         _kernels.LaunchSwiGLUF32(ffnGate, ffnUp, siluOut, _intermediateSize, seqLen, streamH);
         ProfMark("ffn-2-swiglu");
@@ -4824,6 +4846,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
                 permuteGdnValueHeads: false, streamH);
         }
         Gemm(lw.DownWeight, lw.DownQt, downIn, normOut, lw.DownOutputDim, lw.DownInputDim, seqLen);
+        if (_lora is not null) ApplyLoraF32(layer, "down_proj", siluOut, normOut, seqLen);
         ProfMark("ffn-3-down");
     }
 
@@ -5447,6 +5470,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         if (_disposed) return;
         _disposed = true;
         _context.MakeCurrent();
+        DisposeLora();
         DisposeDecodeGraph();
         DisposeDFlash();
         _tapState?.Dispose();
@@ -5672,12 +5696,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// <summary>True when narrowing is enabled and BOTH gates are F32 tensors whose every value is exactly BF16 (and whose row length is even).</summary>
     private static bool CanNarrowGatePair(GgufDataBase dataBase, GgufTensorDescriptor alpha, GgufTensorDescriptor beta)
     {
+        static GdnGateNarrowing.GateTensor Of(GgufDataBase db, GgufTensorDescriptor d)
+            => GdnGateNarrowing.GateOf(d, GdnGateBf16NarrowEnabled ? db.Of(d) : 0);
         if (!GdnGateBf16NarrowEnabled) return false;
-        foreach (var d in new[] { alpha, beta })
-            if (d.QuantizationType != QuantizationType.F32 || (d.Shape[0] & 1) != 0
-                || !GdnGateNarrowing.IsExactlyBf16(dataBase.Of(d), d.Shape.ElementCount))
-                return false;
-        return true;
+        return GdnGateNarrowing.CanNarrowPair(true, Of(dataBase, alpha), Of(dataBase, beta));
     }
 
     /// <summary>Uploads an alpha/beta gate tensor; with <paramref name="narrow"/> (a checked, exactly-BF16 F32 tensor) the device copy is BF16.</summary>

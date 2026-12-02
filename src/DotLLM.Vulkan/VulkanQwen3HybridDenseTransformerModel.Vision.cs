@@ -85,8 +85,9 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IImageInput
     /// <param name="images">Image spans in absolute slots, sorted by start.</param>
     /// <param name="kvCache">The request's KV cache (also the key of its rope delta).</param>
     /// <param name="lastTokenLogitsOnly">Return only the last row's logits.</param>
+    /// <param name="adapter">Optional runtime LoRA adapter (#2097): applied to every row of the text graph, image-embedding rows included; never to the image encoder.</param>
     public ITensor ForwardWithImages(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IReadOnlyList<ImageSpan> images,
-        IKvCache? kvCache, bool lastTokenLogitsOnly)
+        IKvCache? kvCache, bool lastTokenLogitsOnly, DotLLM.Core.Lora.ILoraAdapter? adapter)
     {
         ArgumentNullException.ThrowIfNull(images);
         for (int i = 0; i < images.Count; i++)
@@ -94,9 +95,17 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IImageInput
                 throw new ArgumentException($"image embeddings are {images[i].Embeddings.Dimension}-wide, the model hidden size is {Config.HiddenSize}.", nameof(images));
         _pendingImages = images.Count > 0 ? images : null;
         _lastRowOnly = lastTokenLogitsOnly;
-        try { return Forward(tokenIds, positions, deviceId, kvCache); }
+        try { return ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, mtpState: null); }
         finally { _pendingImages = null; _lastRowOnly = false; }
     }
+
+    /// <inheritdoc/>
+    public bool SupportsImageLora => true;
+
+    /// <inheritdoc/>
+    public ITensor ForwardWithImages(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IReadOnlyList<ImageSpan> images,
+        IKvCache? kvCache, bool lastTokenLogitsOnly)
+        => ForwardWithImages(tokenIds, positions, deviceId, images, kvCache, lastTokenLogitsOnly, adapter: null);
 
     /// <summary>
     /// Runs before the command buffer opens: stages the image rows, decides the rope mode and uploads the rope positions (the plain positions buffer,
@@ -292,6 +301,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IImageInput
     {
         _mropeKernel?.Dispose();
         _injectKernel?.Dispose();
+        DisposeLora();
         _mropePos?.Dispose();
         _mropeAxisBuf?.Dispose();
         _injRows?.Dispose();

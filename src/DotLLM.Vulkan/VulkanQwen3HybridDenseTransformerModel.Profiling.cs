@@ -1,4 +1,5 @@
 using DotLLM.Core.Attention;
+using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 
@@ -54,7 +55,82 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
 
     /// <inheritdoc/>
     /// <remarks>Bounds each forward the engine submits (issue #1100); see <see cref="PrefillChunkTokens"/>.</remarks>
-    public int PreferredPrefillChunkTokens => PrefillChunkTokens;
+    public int PreferredPrefillChunkTokens
+        // #2096: an untiled PTQ1_0 single layer over 1024 rows is a ~2 s submission (layers cannot be split below one per submission).
+        => Ptq1PrefillPolicy.ChunkTokens(HasPtq1Projections, Ptq1TiledGemm,
+            Environment.GetEnvironmentVariable("DOTLLM_VULKAN_PREFILL_CHUNK") is not null, PrefillChunkTokens);
+
+    /// <summary>True when any FFN / output projection is kept packed as PTQ1_0 on the device.</summary>
+    private bool HasPtq1Projections
+    {
+        get
+        {
+            if (_hasPtq1 is { } known) return known;
+            bool has = _weights.OutputDeviceQuantType == QuantizationType.PTQ1_0;
+            foreach (var l in _weights.Layers)
+                if (l.Ffn.GateDeviceQuantType == QuantizationType.PTQ1_0 || l.Ffn.DownDeviceQuantType == QuantizationType.PTQ1_0) { has = true; break; }
+            _hasPtq1 = has;
+            return has;
+        }
+    }
+
+    private bool? _hasPtq1;
+
+    /// <summary>True when any layer's FFN gate, up or down projection is kept packed as PTQ1_0 (the GEMMs <see cref="RecordFfnMatmul"/> slices).</summary>
+    private bool HasPtq1Ffn
+    {
+        get
+        {
+            if (_hasPtq1Ffn is { } known) return known;
+            bool has = false;
+            foreach (var l in _weights.Layers)
+                if (l.Ffn.GateDeviceQuantType == QuantizationType.PTQ1_0 || l.Ffn.DownDeviceQuantType == QuantizationType.PTQ1_0 || l.Ffn.UpDeviceQuantType == QuantizationType.PTQ1_0) { has = true; break; }
+            _hasPtq1Ffn = has;
+            return has;
+        }
+    }
+
+    private bool? _hasPtq1Ffn;
+
+    private static int s_mixerWarned;
+
+    /// <summary>One-time warning (#2109): the FFN GEMMs of this forward are sliced across submissions, the token mixer is not.</summary>
+    private static void WarnUnslicedMixer(int rows)
+    {
+        if (Interlocked.Exchange(ref s_mixerWarned, 1) == 0)
+            Console.Error.WriteLine($"[ptq1] untiled PTQ1_0 forward over {rows} rows: the FFN GEMMs are split across submissions but the token mixer is not " +
+                                    "(~0.6 s at 1024 rows, past 1 s near 2048): a submission can reach the device-loss threshold. Use a smaller context or a device with cooperative matrix and wave64.");
+    }
+
+    private static int s_untiledWarned;
+
+    /// <summary>
+    /// One-time warning (#2096): a direct forward of more than twice <see cref="Ptq1PrefillPolicy.UntiledChunkTokens"/> rows on the untiled
+    /// PTQ1_0 GEMM (the perplexity harness bypasses the engine's chunking) runs single-layer submissions of ~1.5 s at 1024 rows, at the
+    /// iGPU device-loss threshold. The tiled arm is not affected.
+    /// </summary>
+    private static void WarnUntiledLargeForward(int rows)
+    {
+        if (Interlocked.Exchange(ref s_untiledWarned, 1) == 0)
+            Console.Error.WriteLine($"[ptq1] untiled PTQ1_0 GEMM over {rows} rows in one forward: single-layer submissions can reach ~1.5 s " +
+                                    "(device-loss threshold). Use a context <= 512 or a device with cooperative matrix and wave64.");
+    }
+
+    /// <summary>True when the tiled 128x128 PTQ1_0 GEMM can run on this device (coopmat + wave64, not disabled).</summary>
+    private bool Ptq1TiledGemm => _kernels.MatMulPTQ1_0Gemm.HasTiledPipeline;
+
+    /// <summary>
+    /// #2096: a PTQ1_0 model starts from a slow dense prior and a 0.6 s budget (see <see cref="Ptq1PrefillPolicy"/>), so the cold first
+    /// submission (pipeline compile, weight page-in) is small, and creates + pre-runs the tiled pipeline at load.
+    /// </summary>
+    private void ConfigurePtq1SubmitBudget()
+    {
+        if (!HasPtq1Projections) return;
+        _kernels.MatMulPTQ1_0Gemm.EnsureTiled();   // first: a creation failure clears HasTiledPipeline, which the prior below keys on
+        if (Ptq1PrefillPolicy.SubmitBudget(true, Ptq1TiledGemm, Environment.GetEnvironmentVariable("DOTLLM_VK_SUBMIT_BUDGET_MS")) is not { } cfg)
+            return;
+        _submitBudget = new VulkanPrefillSubmitBudget(cfg.BudgetSeconds, priorDenseSecondsPerGflop: cfg.PriorSecondsPerGflop);
+    }
 
     /// <summary>
     /// Fixed layers per submission for a prefill longer than <see cref="FuseMaxSeqLen"/> when <c>DOTLLM_VK_PREFILL_LAYERS_PER_SUBMIT</c>
@@ -83,6 +159,19 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     /// <summary>Test hook: layer submissions the last forward or batch made.</summary>
     internal int LastForwardLayerSubmissionsForTest { get; private set; }
 
+    private double _longestSubmitSeconds;
+
+    /// <summary>Test / proof hook (#2109): longest single submission wall time (submit and wait) since <see cref="ResetLongestSubmissionForTest"/>, layer, FFN GEMM slice and LM-head slice alike.</summary>
+    internal double LongestSubmissionSecondsForTest => _longestSubmitSeconds;
+
+    /// <summary>Clears <see cref="LongestSubmissionSecondsForTest"/>.</summary>
+    internal void ResetLongestSubmissionForTest() => _longestSubmitSeconds = 0;
+
+    private void NoteSubmissionSeconds(double seconds)
+    {
+        if (seconds > _longestSubmitSeconds) _longestSubmitSeconds = seconds;
+    }
+
     /// <summary>Test hook: row-slice forwards <see cref="ForwardInRowSlices"/> ran.</summary>
     internal int RowSliceForwardsForTest { get; private set; }
 
@@ -100,8 +189,11 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     /// <returns>The schedule.</returns>
     private SubmitSchedule BeginSubmitSchedule(int rows, double attentionGflopsPerLayer)
     {
-        int fixedLayers = !FuseForwardEnabled || _prof is not null ? 1
-            : rows <= FuseMaxSeqLen ? int.MaxValue
+        // #2109: sliced FFN GEMMs submit mid-layer, which the budget's layer packing and rate fit cannot model: one layer per submission.
+        int fixedLayers = !FuseForwardEnabled || _prof is not null || Ptq1PrefillPolicy.LayerPerSubmission(HasPtq1Ffn,
+                VulkanQwen3HybridDenseTransformerModel.Ptq1GemmRowsPerSubmit, Ptq1TiledGemm, rows,
+                DotLLM.Vulkan.Kernels.MatMulPTQ1_0GemmF32Kernel.TiledMinTokens) ? 1
+            : Ptq1PrefillPolicy.FuseAllLayers(rows, FuseMaxSeqLen, HasPtq1Projections, Ptq1TiledGemm) ? int.MaxValue
             : FixedPrefillLayersPerSubmit;
         if (_isAttentionLayer is null)
         {
@@ -198,6 +290,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         {
             _submissions++;
             if (seconds > _longest) _longest = seconds;
+            model.NoteSubmissionSeconds(seconds);
             if (Budgeted) model._submitBudget.Observe(_openDense, _openAttention, seconds);
             _openDense = 0;
             _openAttention = 0;
@@ -357,11 +450,21 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         DotLLM.Core.Configuration.QuantizationType qt, int outputDim, int inputDim, int seqLen)
     {
         bool gemv = seqLen == 1;
+        // #2094: the census names the kernel the dispatch actually picks, not "gemm" for every seqLen > 1 (#2083 misread a 4-row PQ2_0 verify as the 128x128 GEMM).
+        bool multiPq2 = !gemv && SmallRowGemvEnabled && qt == DotLLM.Core.Configuration.QuantizationType.PQ2_0 && seqLen <= Math.Min(Kernels.PQ2_0SmallNDispatch.MultiColumnMaxN, _kernels.MatMulPQ2_0.MaxColumnsAvailable);
+        bool loopPq2 = !gemv && SmallRowGemvEnabled && !multiPq2 && qt == DotLLM.Core.Configuration.QuantizationType.PQ2_0 && seqLen <= Kernels.PQ2_0SmallNDispatch.GemvLoopMaxN;
+        bool multiPtq1 = qt == DotLLM.Core.Configuration.QuantizationType.PTQ1_0 && Kernels.MatMulPTQ1_0GemvMultiF32Kernel.Select(seqLen, inputDim, SmallRowGemvEnabled) == Kernels.MatMulPTQ1_0GemvMultiF32Kernel.Route.Multi;
         string kernel = qt switch
         {
             DotLLM.Core.Configuration.QuantizationType.PQ2_0 => gemv
                 ? "matmul_pq2_0_gemv"
+                : multiPq2 ? $"matmul_pq2_0_gemv_multicol{seqLen}"
+                : loopPq2 ? $"matmul_pq2_0_gemv_loop{seqLen}"
                 : $"matmul_pq2_0_gemm[{_kernels.MatMulPQ2_0Gemm.VariantName}]",
+            DotLLM.Core.Configuration.QuantizationType.PTQ1_0 when multiPtq1 => $"matmul_ptq1_0_gemv_multicol{seqLen}",
+            DotLLM.Core.Configuration.QuantizationType.PTQ1_0 when !gemv =>
+                Ptq1PrefillPolicy.UseTiled(_kernels.MatMulPTQ1_0Gemm.HasTiledPipeline, false, seqLen, DotLLM.Vulkan.Kernels.MatMulPTQ1_0GemmF32Kernel.TiledMinTokens)
+                    ? "matmul_ptq1_0_gemm[coopmat128]" : "matmul_ptq1_0_gemm[untiled]",
             DotLLM.Core.Configuration.QuantizationType.Q8_0 when gemv =>
                 $"matmul_q8_0_gemv[{_kernels.MatMulQ8.VariantName}]",
             DotLLM.Core.Configuration.QuantizationType.Q8_0 when !gemv =>

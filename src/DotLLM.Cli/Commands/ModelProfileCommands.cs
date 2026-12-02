@@ -19,6 +19,10 @@ internal sealed class ModelCreateCommand : Command<ModelCreateCommand.Settings>
         [Description("Base model: a .gguf path, 'owner/repo' or 'owner/repo:quant', a local model name, or another profile.")]
         public string From { get; set; } = string.Empty;
 
+        [CommandOption("--variant")]
+        [Description("Variant tag from the variants index (e.g. 'abliterated'): --from then names the BASE model and the profile loads the pinned variant file instead of stock. Checked against the index now; a variant it lacks is an error. Unset = stock.")]
+        public string? Variant { get; set; }
+
         [CommandOption("--system")]
         [Description("System prompt prepended when a chat request has none.")]
         public string? System { get; set; }
@@ -91,6 +95,18 @@ internal sealed class ModelCreateCommand : Command<ModelCreateCommand.Settings>
             return 1;
         }
 
+        string? variant = string.IsNullOrWhiteSpace(s.Variant) ? null : s.Variant.Trim();
+        if (variant is not null)
+        {
+            // Fail now, not at first load: a profile must never be saved with a variant that cannot resolve (and so could not silently mean stock).
+            try { _ = ModelVariantIndex.SelectFor(ModelProfileStore.Resolve(s.From)?.BaseReference ?? s.From, null, variant); }
+            catch (ModelVariantException ex)
+            {
+                AnsiConsole.MarkupLine($"[red]{ex.Message.EscapeMarkup()}[/]");
+                return 1;
+            }
+        }
+
         string? system = s.System;
         if (s.SystemFile is not null)
         {
@@ -100,7 +116,7 @@ internal sealed class ModelCreateCommand : Command<ModelCreateCommand.Settings>
 
         var profile = new ModelProfile
         {
-            From = s.From, Description = s.Description, System = system,
+            From = s.From, Description = s.Description, Variant = variant, System = system,
             Temperature = s.Temperature, TopP = s.TopP, TopK = s.TopK, MinP = s.MinP, RepeatPenalty = s.RepeatPenalty,
             MaxTokens = s.MaxTokens, Seed = s.Seed, Stop = s.Stop is { Length: > 0 } ? s.Stop : null,
             Device = s.Device, GpuLayers = s.GpuLayers, KeepAlive = s.KeepAlive,
@@ -147,8 +163,15 @@ internal sealed class ModelShowCommand : Command<ModelShowCommand.Settings>
         var resolvedProfile = ModelProfileStore.Resolve(s.Model);
         string reference = resolvedProfile?.BaseReference ?? s.Model;
         string? path;
-        try { path = ModelResolver.ResolveLocal(reference); }
+        string? variantSpec = resolvedProfile is { } vp ? ModelProfileStore.Merge(vp.Chain).Variant : null;
+        try
+        {
+            path = variantSpec is not null
+                ? ModelVariantStore.FindVerifiedLocal(ModelVariantIndex.SelectFor(reference, null, variantSpec))
+                : ModelResolver.ResolveLocal(reference);
+        }
         catch (AmbiguousModelReferenceException ex) { GgufFileResolver.PrintAmbiguous(ex); return 1; }
+        catch (ModelVariantException ex) { AnsiConsole.MarkupLine($"[red]{ex.Message.EscapeMarkup()}[/]"); return 1; }
 
         var table = new Table().Border(TableBorder.Rounded).HideHeaders().AddColumn("k").AddColumn("v");
         table.AddRow("[bold]Name[/]", s.Model.EscapeMarkup());
@@ -158,7 +181,7 @@ internal sealed class ModelShowCommand : Command<ModelShowCommand.Settings>
             table.AddRow("[bold]Kind[/]", "profile" + (rp.Chain.Count > 1 ? $" ({rp.Chain.Count} levels)" : ""));
             table.AddRow("[bold]Base[/]", reference.EscapeMarkup());
             void Row(string k, object? v) { if (v is not null) table.AddRow($"[bold]{k}[/]", (v is string[] a ? string.Join(", ", a) : v.ToString() ?? "").EscapeMarkup()); }
-            Row("Description", m.Description); Row("System", m.System); Row("Temperature", m.Temperature); Row("Top-P", m.TopP); Row("Top-K", m.TopK);
+            Row("Description", m.Description); Row("Variant", m.Variant); Row("System", m.System); Row("Temperature", m.Temperature); Row("Top-P", m.TopP); Row("Top-K", m.TopK);
             Row("Min-P", m.MinP); Row("Repeat penalty", m.RepeatPenalty); Row("Max tokens", m.MaxTokens); Row("Seed", m.Seed); Row("Stop", m.Stop);
             Row("Device", m.Device); Row("GPU layers", m.GpuLayers switch { DotLLM.Core.Configuration.GpuOffloadPlanner.AutoGpuLayers => "auto", -1 => "all", var g => (object?)g }); Row("Keep-alive (s)", m.KeepAlive);
         }

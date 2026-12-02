@@ -45,6 +45,13 @@ public interface IImageInputModel
     void EnsureImagesSupported() { }
 
     /// <summary>
+    /// Whether <see cref="ForwardWithImages(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IReadOnlyList{ImageSpan}, DotLLM.Core.Attention.IKvCache?, bool, DotLLM.Core.Lora.ILoraAdapter?)"/>
+    /// applies a LoRA adapter on this model instance (issue #2097). Callers (engine, server, CLI) check it BEFORE the image encode so an unsupported combination is
+    /// refused up front. The default is false.
+    /// </summary>
+    bool SupportsImageLora => false;
+
+    /// <summary>
     /// Forward over <paramref name="tokenIds"/> at <paramref name="positions"/>; for every position covered by an entry of
     /// <paramref name="images"/> the corresponding embedding row is used instead of the token embedding.
     /// </summary>
@@ -57,12 +64,23 @@ public interface IImageInputModel
     /// keeps its own sequence state may ignore it (the CPU and Vulkan Inkling 2 models both do: the Vulkan model's <c>Inkling2KvHandle</c> only reports
     /// the length of the state the model owns); a model that stores K/V through the handle writes the image rows' K/V into it. Added in review of #2035
     /// so the interface is not CPU-only.
-    /// There is no LoRA adapter or MTP state parameter: the callers refuse an adapter together with images (server, CLI and engine), because a prefill
-    /// that silently dropped it would answer from the base model.
+    /// This overload has no LoRA adapter or MTP state parameter; use the adapter overload for a LoRA request (a model without it refuses, never ignores).
     /// </param>
     /// <param name="lastTokenLogitsOnly">Return only the last row's logits.</param>
     ITensor ForwardWithImages(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IReadOnlyList<ImageSpan> images,
         DotLLM.Core.Attention.IKvCache? kvCache, bool lastTokenLogitsOnly);
+
+    /// <summary>
+    /// <see cref="ForwardWithImages(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IReadOnlyList{ImageSpan}, DotLLM.Core.Attention.IKvCache?, bool)"/> with a runtime LoRA
+    /// <paramref name="adapter"/> (issue #2097). The adapter applies to EVERY row of the text graph (image-embedding rows and text rows alike), never to the image
+    /// encoder. The default accepts only a null adapter and throws <see cref="NotSupportedException"/> otherwise, so a model that has not wired adapters refuses
+    /// instead of silently answering from the base model.
+    /// </summary>
+    ITensor ForwardWithImages(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IReadOnlyList<ImageSpan> images,
+        DotLLM.Core.Attention.IKvCache? kvCache, bool lastTokenLogitsOnly, DotLLM.Core.Lora.ILoraAdapter? adapter)
+        => adapter is null
+            ? ForwardWithImages(tokenIds, positions, deviceId, images, kvCache, lastTokenLogitsOnly)
+            : throw new NotSupportedException($"{GetType().Name} does not apply a LoRA adapter on image prompts.");
 }
 
 /// <summary>

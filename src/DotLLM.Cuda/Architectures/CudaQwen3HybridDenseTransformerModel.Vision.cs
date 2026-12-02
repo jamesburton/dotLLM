@@ -37,14 +37,22 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IImage
     }
 
     /// <inheritdoc/>
+    public bool SupportsImageLora => true;
+
+    /// <inheritdoc/>
     public ITensor ForwardWithImages(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IReadOnlyList<ImageSpan> images,
         IKvCache? kvCache, bool lastTokenLogitsOnly)
+        => ForwardWithImages(tokenIds, positions, deviceId, images, kvCache, lastTokenLogitsOnly, adapter: null);
+
+    /// <inheritdoc/>
+    public ITensor ForwardWithImages(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IReadOnlyList<ImageSpan> images,
+        IKvCache? kvCache, bool lastTokenLogitsOnly, DotLLM.Core.Lora.ILoraAdapter? adapter)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(images);
         if (images.Count > 0) EnsureImagesSupported();   // defensive: callers go through the admission check first
         _pendingImages = images.Count > 0 ? images : null;
-        try { return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly); }
+        try { return ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, mtpState: null, lastTokenLogitsOnly); }
         finally { _pendingImages = null; _vision.SetPlain(); }
     }
 

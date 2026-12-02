@@ -1521,7 +1521,7 @@ public static unsafe partial class MoeSwiGluMlp
         // with no extra work; per-expert MoE projections each get their own
         // cached buffer, indexed by the synthetic projection name.
         nint aTransposedHandle = LoraStage2.EnsureATransposedF32(
-            adapter as LoraAdapter, layer, projection, in w, adapter.Rank);
+            LoraAdapter.AsConcrete(adapter), layer, projection, in w, adapter.Rank);
         LoraDelta.Apply(input, (void*)w.BHandle, (void*)w.AHandle, output,
             seqLen, inputDim, outputDim, adapter.Rank, scale,
             w.WeightDType, w.WeightDType, aTransposedHandle);

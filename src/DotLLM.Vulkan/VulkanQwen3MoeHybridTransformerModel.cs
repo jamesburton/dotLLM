@@ -106,7 +106,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     internal readonly long[] MoePathCounts = new long[Enum.GetValues<MoePath>().Length];
 
     /// <summary>Record-time counters for the 2..8-row fast paths (#876): prove a fast path ran by counting, not by IsSupported.</summary>
-    internal enum SmallRowPath { F32Multi, F16Multi, Q8Multi, MoeQ4KMr, MoeQ5_1Mr, QuantMulti }
+    internal enum SmallRowPath { F32Multi, F16Multi, Q8Multi, MoeQ4KMr, MoeQ5_1Mr, QuantMulti, Ptq1Multi }
     internal readonly long[] SmallRowPathCounts = new long[Enum.GetValues<SmallRowPath>().Length];
     private void CountSmallRow(SmallRowPath p) => SmallRowPathCounts[(int)p]++;
     private void CountMoePath(MoePath p) => MoePathCounts[(int)p]++;
@@ -3412,7 +3412,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 // which reads the weights once for all of them; the 128x128 GEMM tile costs
                 // 4-6 single-token GEMVs even at n = 2.
                 PQ2_0SmallNDispatch.Record(cmdBuf, _kernels.MatMulPQ2_0, _kernels.MatMulPQ2_0Gemm,
-                    weights, input, output, m: outputDim, k: inputDim, n: seqLen, hostMaxColumns: PQ2_0SmallNDispatch.UnvalidatedHostMaxColumns);
+                    weights, input, output, m: outputDim, k: inputDim, n: seqLen, hostMaxColumns: PQ2_0SmallNDispatch.UnvalidatedHostMaxColumns, smallRowGemv: SmallRowGemvEnabled);
                 break;
             case QuantizationType.PTQ1_0:
                 // PTQ1_0 (PrismML Bonsai dense-trit ternary, type 143): 128-element group
@@ -3420,10 +3420,19 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 // 28 bytes per group against PQ2_0's 34, with the fp16 scale at the END of the
                 // block. Prefill goes through the untiled correctness-first GEMM (#436) — slow,
                 // but present, so no sequence length reaches the default and throws.
-                if (seqLen == 1)
-                    _kernels.MatMulPTQ1_0.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim);
-                else
-                    _kernels.MatMulPTQ1_0Gemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
+                switch (MatMulPTQ1_0GemvMultiF32Kernel.Select(seqLen, inputDim, SmallRowGemvEnabled))
+                {
+                    case MatMulPTQ1_0GemvMultiF32Kernel.Route.Gemv:
+                        _kernels.MatMulPTQ1_0.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim);
+                        break;
+                    case MatMulPTQ1_0GemvMultiF32Kernel.Route.Multi:   // #2094: 2..8 verify rows read the packed trits once
+                        CountSmallRow(SmallRowPath.Ptq1Multi);
+                        _kernels.MatMulPTQ1_0Multi.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
+                        break;
+                    default:
+                        _kernels.MatMulPTQ1_0Gemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
+                        break;
+                }
                 break;
             case QuantizationType.F16:
                 if (seqLen == 1)

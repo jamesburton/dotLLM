@@ -78,9 +78,17 @@ public static class ServerStartup
     {
         // A profile name resolves to its base model (#716); profiles shadow a model that happens to share the name.
         if (ModelProfileStore.Resolve(modelArg) is { } resolved)
+        {
+            // A profile's `variant` (#2105) replaces the stock file by the index's pinned one - or fails loudly; it never falls back to stock.
+            if (ProfileVariant(resolved) is { } variant)
+                return ModelVariantStore.FindVerifiedLocal(ModelVariantIndex.SelectFor(resolved.BaseReference, quant, variant));
             return ModelResolver.ResolveLocal(resolved.BaseReference, quant, includeOllama: true);
+        }
         return ModelResolver.ResolveLocal(modelArg, quant, includeOllama: true);
     }
+
+    private static string? ProfileVariant((string BaseReference, IReadOnlyList<ModelProfile> Chain) resolved) =>
+        ModelProfileStore.Merge(resolved.Chain).Variant is { Length: > 0 } v ? v : null;
 
     /// <summary>
     /// The id a loaded model is known by: the profile name when <paramref name="requested"/> names a profile (so a request for that alias
@@ -104,6 +112,8 @@ public static class ServerStartup
         if (path is not null || !autoPull) return path;
 
         string baseRef = ModelProfileStore.Resolve(modelArg)?.BaseReference ?? modelArg;
+        if (ModelProfileStore.Resolve(modelArg) is { } vp && ProfileVariant(vp) is { } profileVariant)
+            return await ModelVariantStore.EnsureAsync(ModelVariantIndex.SelectFor(baseRef, quant, profileVariant), allowPull: true, null, null, ct).ConfigureAwait(false);
         if (OllamaRef.TryParse(baseRef) is { } ollamaRef && !ModelResolver.Parse(baseRef).IsRepo)
         {
             using var registry = new OllamaRegistry();
@@ -122,6 +132,8 @@ public static class ServerStartup
     public static string NotFoundMessage(string modelArg)
     {
         string baseRef = ModelProfileStore.Resolve(modelArg)?.BaseReference ?? modelArg;
+        if (ModelProfileStore.Resolve(modelArg) is { } vp && ProfileVariant(vp) is { } profileVariant)
+            return $"Model not found: {modelArg}. It is the '{profileVariant}' variant of {baseRef}; download it with `dotllm model pull {baseRef} --variant {profileVariant}` or POST /v1/models/pull with a variant, or start the server with --auto-pull.";
         bool hf = ModelResolver.Parse(baseRef).IsRepo;
         string pull = !hf && OllamaRef.TryParse(baseRef) is { } o ? $"dotllm model pull ollama:{o}" : $"dotllm model pull {modelArg}";
         return $"Model not found: {modelArg}. Download it with `{pull}` or POST /v1/models/pull" +
@@ -158,7 +170,7 @@ public static class ServerStartup
     /// </summary>
     public static ILoraAdapterRegistry CreateLoraRegistry()
         => new LoraAdapterRegistry(
-            (name, path) => PeftAdapterLoader.LoadFromDirectory(name, path, baseConfig: null));
+            (name, path) => GgufLoraAdapterLoader.LoadAny(name, path, baseConfig: null));
 
     /// <summary>
     /// Loads a model from the given GGUF path and returns a fully populated <see cref="ServerState"/>.
