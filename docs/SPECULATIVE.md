@@ -301,8 +301,8 @@ an FP16 window (`--cache-window`; rows that left the window cannot be restored),
 ### Dense CUDA: off by default (#2085)
 
 `CudaTransformerModel` can return a logit row per token (up to 8), but on an RTX 3060 speculation on it changed greedy
-output in 9 of 24 arms, and every draft-model arm was slower than plain decode (1B Q8_0: 73-80 against 168-170 tok/s).
-Prompt lookup was slower in 3 of 4. A trace of five diverging arms found no sign of a state bug: each flipped between two
+output in 9 of 24 arms. Every draft-model arm, and 3 of 4 prompt-lookup arms, also decoded slower than plain; treat that as
+indicative only (single runs on a host used for functional checks, not benchmarks). A trace of five diverging arms found no sign of a state bug: each flipped between two
 tokens that plain decode separates by 0.016-0.063.
 
 - Q4_K: from 512 cached tokens, one-token decode switches to dense decode v2 and verify does not. With
