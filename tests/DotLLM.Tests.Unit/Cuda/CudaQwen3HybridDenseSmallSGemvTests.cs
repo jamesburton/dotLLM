@@ -152,6 +152,9 @@ public sealed class CudaQwen3HybridDenseSmallSGemvTests : IDisposable
             var graphed = Measure(graph: true);
             _out.WriteLine($"graph off: S=3 {eager.S3}, S=1 {eager.S1}; graph on: S=3 {graphed.S3}, S=1 {graphed.S1}, " +
                            $"abandoned captures {graphed.Fallbacks}");
+            // Non-vacuity: the regression only exists if a capture was actually abandoned. Zero abandoned captures means the fixture no longer forces
+            // scratch growth at the first S = 3 forward, and the equalities below would pass whether or not the counters are rolled back.
+            Assert.True(graphed.Fallbacks > 0, "no decode-graph capture was abandoned: the fixture does not exercise the counter rollback (#2098)");
             Assert.Equal(eager.S1, eager.S3);
             Assert.Equal(eager.S3, graphed.S3);
             Assert.Equal(eager.S1, graphed.S1);

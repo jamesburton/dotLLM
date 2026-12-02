@@ -25,7 +25,8 @@ namespace DotLLM.Cuda.Architectures;
 /// </para>
 /// <para>
 /// Nothing may allocate or free inside a capture. The known growable buffers are grown before it (state, KV); any
-/// other allocation trips <see cref="ThrowIfCapturing"/>, the capture is abandoned before anything ran, and the step
+/// other allocation trips <see cref="ThrowIfCapturing"/>, the capture is abandoned (nothing was enqueued, but the layers walked
+/// before the throw have bumped the host-side test launch counters, which <see cref="CaptureTrunkInto"/> rolls back, #2098), and the step
 /// runs eagerly (which performs the growth). <c>DOTLLM_CUDA_HYBRID_GRAPH=0</c> disables the path.
 /// </para>
 /// </remarks>
