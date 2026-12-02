@@ -149,7 +149,10 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     /// <returns>The schedule.</returns>
     private SubmitSchedule BeginSubmitSchedule(int rows, double attentionGflopsPerLayer)
     {
-        int fixedLayers = !FuseForwardEnabled || _prof is not null ? 1
+        // #2109: sliced FFN GEMMs submit mid-layer, which the budget's layer packing and rate fit cannot model: one layer per submission.
+        int fixedLayers = !FuseForwardEnabled || _prof is not null || Ptq1PrefillPolicy.LayerPerSubmission(HasPtq1Projections,
+                VulkanQwen3HybridDenseTransformerModel.Ptq1GemmRowsPerSubmit, Ptq1TiledGemm, rows,
+                DotLLM.Vulkan.Kernels.MatMulPTQ1_0GemmF32Kernel.TiledMinTokens) ? 1
             : Ptq1PrefillPolicy.FuseAllLayers(rows, FuseMaxSeqLen, HasPtq1Projections, Ptq1TiledGemm) ? int.MaxValue
             : FixedPrefillLayersPerSubmit;
         if (_isAttentionLayer is null)
