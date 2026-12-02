@@ -380,6 +380,16 @@ public sealed record ModelPullJobDto
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? VerifiedSha256 { get; init; }
 
+    /// <summary>For a base + LoRA adapter variant (#2111): the path of the verified adapter GGUF (the job's own file is the stock base); omitted otherwise.</summary>
+    [JsonPropertyName("adapter_path")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AdapterPath { get; init; }
+
+    /// <summary>The sha256 the adapter was verified against (adapter variants only; set when the job completed).</summary>
+    [JsonPropertyName("adapter_sha256")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AdapterSha256 { get; init; }
+
     /// <summary>A warning the job raised (a variant pull that moved an older same-size file aside: its path, size and that it is safe to delete); omitted otherwise.</summary>
     [JsonPropertyName("warning")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -418,8 +428,34 @@ public sealed record ModelVariantInfoDto
     [JsonPropertyName("notes")] [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Notes { get; init; }
     /// <summary>Warning flags (e.g. <c>empty-greedy-replies</c>).</summary>
     [JsonPropertyName("flags")] public string[]? Flags { get; init; }
-    /// <summary>True when a sha256-verified copy is already on disk.</summary>
+    /// <summary>True when a sha256-verified copy is already on disk (for an adapter variant: the stock base AND the adapter).</summary>
     [JsonPropertyName("downloaded")] public bool? Downloaded { get; init; }
+    /// <summary>
+    /// For a "base + LoRA adapter" variant (#2111): the adapter pin. <see cref="Repo"/>, <see cref="File"/>, <see cref="Revision"/> and
+    /// <see cref="Sha256"/> then describe the stock BASE file; the adapter is applied at runtime and never merged. Omitted for a whole-file variant.
+    /// </summary>
+    [JsonPropertyName("adapter")] [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ModelVariantAdapterInfoDto? Adapter { get; init; }
+}
+
+/// <summary>The adapter pin of a "base + LoRA adapter" entry of <c>GET /v1/models/variants</c> (#2111).</summary>
+public sealed record ModelVariantAdapterInfoDto
+{
+    /// <summary>Adapter repo.</summary>
+    [JsonPropertyName("repo")] public string? Repo { get; init; }
+    /// <summary>Adapter file.</summary>
+    [JsonPropertyName("file")] public string? File { get; init; }
+    /// <summary>Pinned adapter revision.</summary>
+    [JsonPropertyName("revision")] public string? Revision { get; init; }
+    /// <summary>Pinned adapter sha256.</summary>
+    [JsonPropertyName("sha256")] public string? Sha256 { get; init; }
+    /// <summary>Adapter size in bytes when known.</summary>
+    [JsonPropertyName("size_bytes")] [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? SizeBytes { get; init; }
+    /// <summary>Adapter licence.</summary>
+    [JsonPropertyName("license")] public string? License { get; init; }
+    /// <summary>Default scale applied on top of the adapter's own alpha/rank scale.</summary>
+    [JsonPropertyName("scale")] public double? Scale { get; init; }
+    /// <summary>The model id this variant is served and requested as (the stock base's id plus the variant suffix).</summary>
+    [JsonPropertyName("model_id")] public string? ModelId { get; init; }
 }
 
 /// <summary>Response for <c>GET /v1/models/variants</c>.</summary>

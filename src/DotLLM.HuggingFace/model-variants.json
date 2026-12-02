@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "variants": [
     {
       "base": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
@@ -29,7 +29,57 @@
       "license": "Apache-2.0",
       "method": "Repack of AtomicChat's residual-projection edit (36 tensors, layers 27-44) into PQ2_0; MTP head unchanged",
       "notes": "Measured in #2102: wikitext PPL -1.5% vs stock, KL 0.022, 40/43 task eval. Known issue: greedy decoding returned an empty reply (end-of-turn as the first token) on some prompts, e.g. a raw 'run' code prompt; frequency not yet measured.",
-      "flags": ["empty-greedy-replies"]
+      "flags": [
+        "empty-greedy-replies"
+      ]
+    },
+    {
+      "base": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+      "quant": "PQ2_0-mtp",
+      "variant": "abliterated",
+      "source": "atomicchat-lora",
+      "repo": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+      "file": "Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
+      "revision": "28a7093cc25bc151cc2b284c5570f12ce343fdcf",
+      "sha256": "ededc9fc0a8a6a8dd30914d107b2d2ce7674d789f1d05a1a481f240609aa6c23",
+      "size_bytes": 7492338944,
+      "license": "Apache-2.0",
+      "method": "PLACEHOLDER",
+      "notes": "PLACEHOLDER",
+      "flags": [],
+      "adapter": {
+        "repo": "AtomicChat/Ternary-Bonsai-2.5-27B-Uncensored-LoRA-GGUF",
+        "file": "Ternary-Bonsai-2.5-27B-Uncensored-LoRA.gguf",
+        "revision": "26f8baddc1862c7387abb63ac9db33afecc273a4",
+        "sha256": "0573a04fa75ffbf72282e5cff13ae95b05fe6598b653d296c6007cffdb82430d",
+        "size_bytes": 8669280,
+        "license": "Apache-2.0",
+        "scale": 1.25
+      }
+    },
+    {
+      "base": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+      "quant": "PQ2_0-mtp",
+      "variant": "abliterated",
+      "source": "gyr0zepp-lora",
+      "repo": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+      "file": "Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
+      "revision": "28a7093cc25bc151cc2b284c5570f12ce343fdcf",
+      "sha256": "ededc9fc0a8a6a8dd30914d107b2d2ce7674d789f1d05a1a481f240609aa6c23",
+      "size_bytes": 7492338944,
+      "license": "Apache-2.0",
+      "method": "PLACEHOLDER",
+      "notes": "PLACEHOLDER",
+      "flags": [],
+      "adapter": {
+        "repo": "gyr0zepp/Ternary-Bonsai-2.5-27B-Ablation-LoRA-GGUF",
+        "file": "Ternary-Bonsai-2.5-27B-ablation-lora.gguf",
+        "revision": "223a528a2f40f875f9d400428d1c06775916bc23",
+        "sha256": "3d51c4c275a27226d46354a37dd49f29226d4dc5295a6bb8f05be5593dd5c81d",
+        "size_bytes": 2873216,
+        "license": "Apache-2.0",
+        "scale": 1.0
+      }
     }
   ]
 }

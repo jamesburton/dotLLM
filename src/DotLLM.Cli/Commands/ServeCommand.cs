@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using DotLLM.Engine;
+using DotLLM.HuggingFace;
 using DotLLM.Server;
 using Spectre.Console;
 using Spectre.Console.Cli;
@@ -732,6 +733,31 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
     internal static ServerOptions WithVariantIdentity(ServerOptions options, string? variant) =>
         string.IsNullOrWhiteSpace(variant) ? options : options with { Model = options.ModelId, Quant = null };
 
+    /// <summary>
+    /// The options of a model served as a "base + LoRA adapter" variant (#2111): its own id (never the stock base's), the adapter file, its default
+    /// scale, and the variant spec for listings.
+    /// </summary>
+    /// <param name="options">The options with the stock identity already set.</param>
+    /// <param name="variant">The resolved adapter variant.</param>
+    internal static ServerOptions WithAdapterVariant(ServerOptions options, ResolvedVariant variant)
+    {
+        string id = variant.ModelId;
+        return options with
+        {
+            ModelId = id, Model = id, Quant = null,
+            VariantAdapterPath = variant.AdapterPath, VariantAdapterScale = variant.AdapterScale, VariantSpec = variant.Entry.Spec,
+        };
+    }
+
+    /// <summary>Resolves the model file to serve (the variant's verified file(s) with <c>--variant</c>); null after printing the failure.</summary>
+    private static string? ResolveServeModel(Settings settings, ref ResolvedVariant? variant)
+    {
+        if (string.IsNullOrWhiteSpace(settings.Variant))
+            return GgufFileResolver.Resolve(settings.Model!, settings.Quant, allowPull: true);
+        variant = GgufFileResolver.ResolveVariantFull(settings.Model!, settings.Quant, settings.Variant, allowPull: true);
+        return variant?.ModelPath;
+    }
+
     public override async Task<int> ExecuteAsync(CommandContext context, Settings settings)
     {
         // Timestamp every "[dotllm] ..." line from here on, startup load included (#1021).
@@ -785,9 +811,10 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
         // --auto (#1902): resolve the model first so its saved tuning result can be looked up before anything loads. Without --auto this is
         // skipped entirely, so nothing below changes.
         string? autoResolvedPath = null;
+        ResolvedVariant? resolvedVariant = null;   // set when --variant resolved (whole file or base + adapter)
         if (settings.Auto && !string.IsNullOrEmpty(settings.Model))
         {
-            autoResolvedPath = GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true, variant: settings.Variant);
+            autoResolvedPath = ResolveServeModel(settings, ref resolvedVariant);
             if (autoResolvedPath is null)
                 return 1;
         }
@@ -813,7 +840,7 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
         if (!string.IsNullOrEmpty(settings.Model))
         {
             // Resolve and load model
-            var resolvedPath = autoResolvedPath ?? GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true, variant: settings.Variant);
+            var resolvedPath = autoResolvedPath ?? ResolveServeModel(settings, ref resolvedVariant);
             if (resolvedPath is null)
                 return 1;
 
@@ -823,6 +850,10 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
             // A variant is served under its own file id, never under the base name: a request for the base model (stock) must not be
             // answered by the variant just because the server was started with the base reference (#2105).
             serverOptions = WithVariantIdentity(serverOptions, settings.Variant);
+            // A "base + LoRA adapter" variant (#2111) is served under its OWN id (the stock base's id plus the variant suffix) with the adapter bound to
+            // the loaded model; the plain base id still means the stock file.
+            if (resolvedVariant is { AdapterPath: not null } av)
+                serverOptions = WithAdapterVariant(serverOptions, av);
 
             try
             {

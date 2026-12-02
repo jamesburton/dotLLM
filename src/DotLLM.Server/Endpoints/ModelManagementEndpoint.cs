@@ -54,7 +54,25 @@ public static class ModelManagementEndpoint
     {
         app.MapGet("/v1/models/available", (ServerState state) =>
         {
-            var models = ModelResolver.EnumerateLocal(includeOllama: true);
+            // The LoRA adapter GGUF of a base + adapter variant (#2111) is not a loadable model: it is listed through its variant's row below.
+            var models = ModelResolver.EnumerateLocal(includeOllama: true).Where(m => ModelVariantStore.ReadRecord(m) is not { IsAdapter: true }).ToList();
+            var adapterRows = new List<AvailableModelDto>();
+            try
+            {
+                foreach (var e in ModelVariantIndex.Load().Entries.Where(e => e.IsAdapter))
+                {
+                    if (ModelVariantStore.TryFindRecordedResolved(e) is not { } r) continue;
+                    string vid = AdapterVariantId.Of(e);
+                    adapterRows.Add(new AvailableModelDto
+                    {
+                        RepoId = e.Repo, Filename = e.File, FullPath = r.ModelPath,
+                        SizeBytes = ModelResolver.FileLength(r.ModelPath) + ModelResolver.FileLength(r.AdapterPath!),
+                        Variant = e.Spec, VariantAdapter = $"{e.Adapter!.Repo}/{e.Adapter.File}",
+                        ModelId = vid, Enabled = state.Catalog.IsEnabled(vid),
+                    });
+                }
+            }
+            catch (ModelVariantException) { /* a broken index is reported by /v1/models/variants; the listing of files still works */ }
             return new AvailableModelsResponse
             {
                 Models = models.Select(m =>
@@ -72,7 +90,7 @@ public static class ModelManagementEndpoint
                         ModelId = modelId,
                         Enabled = state.Catalog.IsEnabled(modelId),
                     };
-                }).ToArray(),
+                }).Concat(adapterRows).ToArray(),
             };
         });
 
@@ -107,6 +125,14 @@ public static class ModelManagementEndpoint
             // requested argument and the model id this load would produce, since a client may
             // legitimately name either.
             var loadKey = ServerStartup.ModelIdFor(request.Model, resolvedPath);
+            // (#2111) The adapter of a base + adapter variant belongs to THIS load: it is resolved (and verified) here, and always set on the new options,
+            // so a load of any other model (or of an explicit stock file path) can never inherit the previous model's adapter.
+            (string AdapterPath, float Scale, string Spec)? loadAdapter;
+            try { loadAdapter = !string.IsNullOrEmpty(request.ModelPath) ? null : ServerStartup.ResolveVariantAdapter(request.Model, request.Quant); }
+            catch (ModelVariantException ex)
+            {
+                return Results.BadRequest(ErrorResponse.InvalidRequest(ex.Message, param: "model", code: ex.Code));
+            }
             if (!state.Catalog.IsEnabled(request.Model) || !state.Catalog.IsEnabled(loadKey))
                 return Results.BadRequest(ErrorResponse.InvalidRequest($"Model is disabled: {request.Model}", param: "model", code: "model_disabled"));
 
@@ -134,6 +160,9 @@ public static class ModelManagementEndpoint
                         MtpEnabled = request.Mtp ?? state.Options.MtpEnabled,
                         SpeculativeCandidates = request.SpeculativeK ?? state.Options.SpeculativeCandidates,
                         ModelId = ServerStartup.ModelIdFor(request.Model, resolvedPath),
+                        VariantAdapterPath = loadAdapter?.AdapterPath,
+                        VariantAdapterScale = loadAdapter?.Scale,
+                        VariantSpec = loadAdapter?.Spec,
                         RopeOverride = ServerOptions.BuildRopeOverride(
                             request.RopeScaling, request.RopeFreqBase, request.RopeScale,
                             request.YarnOrigCtx, request.YarnAttnFactor,
@@ -278,7 +307,12 @@ public static class ModelManagementEndpoint
                 {
                     Base = e.Base, Quant = e.Quant, Variant = e.Spec, Repo = e.Repo, File = e.File, Revision = e.Revision, Sha256 = e.Sha256,
                     SizeBytes = e.SizeBytes, License = e.License, Notes = e.Notes, Flags = e.Flags.ToArray(),
-                    Downloaded = ModelVariantStore.TryFindRecorded(e) is not null,
+                    Downloaded = ModelVariantStore.TryFindRecordedResolved(e) is not null,
+                    Adapter = e.Adapter is { } ad ? new ModelVariantAdapterInfoDto
+                    {
+                        Repo = ad.Repo, File = ad.File, Revision = ad.Revision, Sha256 = ad.Sha256, SizeBytes = ad.SizeBytes, License = ad.License,
+                        Scale = ad.Scale, ModelId = AdapterVariantId.Of(e),
+                    } : null,
                 }).ToArray(),
             });
         });

@@ -37,13 +37,16 @@ internal sealed class ModelVariantsCommand : Command<ModelVariantsCommand.Settin
         table.AddColumn("Licence"); table.AddColumn("Local"); table.AddColumn("Flags");
         foreach (var e in entries)
         {
-            string local = ModelVariantStore.ReadRecord(e.Repo, e.File) is { } r && r.Sha256 == e.Sha256 ? "verified" : "-";
-            table.AddRow(e.Base.EscapeMarkup(), e.Quant.EscapeMarkup(), $"[bold]{e.Spec.EscapeMarkup()}[/]", e.Repo.EscapeMarkup(),
-                e.License.EscapeMarkup(), local, string.Join(", ", e.Flags).EscapeMarkup());
+            string local = ModelVariantStore.TryFindRecordedResolved(e) is not null ? "verified" : "-";
+            // An adapter entry is the stock base plus a LoRA adapter, applied at runtime (never merged): say so in the source column.
+            string source = e.Adapter is { } ad ? $"base + LoRA {ad.Repo} (x{ad.Scale.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)})" : e.Repo;
+            string licence = e.Adapter is { } ad2 ? ad2.License : e.License;
+            table.AddRow(e.Base.EscapeMarkup(), e.Quant.EscapeMarkup(), $"[bold]{e.Spec.EscapeMarkup()}[/]", source.EscapeMarkup(),
+                licence.EscapeMarkup(), local, string.Join(", ", e.Flags).EscapeMarkup());
         }
         AnsiConsole.Write(table);
         foreach (var e in entries.Where(e => e.Notes is not null))
-            AnsiConsole.MarkupLine($"[grey]{e.Spec.EscapeMarkup()} ({e.Repo.EscapeMarkup()}):[/] {e.Notes!.EscapeMarkup()}");
+            AnsiConsole.MarkupLine($"[grey]{e.Spec.EscapeMarkup()} ({(e.Adapter?.Repo ?? e.Repo).EscapeMarkup()}):[/] {e.Notes!.EscapeMarkup()}");
         AnsiConsole.MarkupLine($"[grey]Override or extend the index with {ModelVariantIndex.OverridePath.EscapeMarkup()}. Stock is always the default; a variant is used only when you ask for it.[/]");
         return 0;
     }

@@ -108,6 +108,7 @@ public sealed partial class TextGenerator
     private long _legacyPrefixProtected;      // single-slot requests that ran cold to protect an unexpired conversation
     private IReadOnlyList<DotLLM.Core.Vision.ImageSpan>? _requestImages;   // image spans of the running request (#2035); null when it has none. Such a request reuses and stores no prefix
     private int _requestSavePoint = -1;       // the running request's save point (start of its last user message), or -1
+    private bool _requestHadAdapter;          // the running request carries a LoRA adapter: it may not leave a recurrent checkpoint a base-model request could restore
     private bool _lastLookupProtected;        // the most recent request was a protected miss (telemetry)
 
     /// <summary>A recurrent-state checkpoint at <paramref name="Position"/> tokens of its entry's history.</summary>
@@ -411,6 +412,7 @@ public sealed partial class TextGenerator
         CancellationToken cancellationToken = default)
     {
         options ??= new InferenceOptions();
+        adapter ??= DefaultAdapter;   // a model served as "base + adapter" (#2111) applies it on EVERY path through this generator
 
         int[] promptIds = _tokenizer.Encode(prompt);
         promptIds = ExpandImagePlaceholders(promptIds, options, adapter);
@@ -1056,6 +1058,7 @@ public sealed partial class TextGenerator
         ILoraAdapter? adapter = null)
     {
         options ??= new InferenceOptions();
+        adapter ??= DefaultAdapter;   // see GenerateCore
 
         int[] promptIds = _tokenizer.Encode(prompt);
         promptIds = ExpandImagePlaceholders(promptIds, options, adapter);
@@ -1646,6 +1649,7 @@ public sealed partial class TextGenerator
         _lastLookupProtected = false;
         LastPrefixCacheTier = null; LastPrefixRestoreMilliseconds = 0;
         if (adapter is not null) ClearRecurrentPrefixCacheCore();
+        _requestHadAdapter = adapter is not null;
         // A request carrying images (#2035) reuses no prefix: the cached tokens' ids are identical for different images (same placeholder), so a
         // token-keyed hit would serve another image's KV. It starts from fresh state and stores nothing (StoreInPrefixCache).
         if (_requestImages is not null)
@@ -1657,6 +1661,9 @@ public sealed partial class TextGenerator
         // and a stored entry remembers it as the line below which a later request still belongs to the same conversation.
         if (_recurrentPolicy == PrefixCachePolicy.Agent || _prefixCache?.Policy == PrefixCachePolicy.Agent)
             _requestSavePoint = RecurrentSnapshotBoundary.FromSavePointPrefix(promptIds, _tokenizer, savePointPrefix, RecurrentPrefixMinTokens);
+        // An adapter request restores no recurrent prefix (see below), so it must not LEAVE one either: its save-point and end-of-reply checkpoints
+        // would be adapter-conditioned state filed under the base model's tokens, and a later request without the adapter would restore it.
+        if (adapter is not null) _requestSavePoint = -1;
         // A recurrent (Gated DeltaNet / SSM) model carries per-sequence state that has no position
         // addressing: reusing only the KV half of a cached prefix would leave that state at the END of
         // the previous request. So recurrent models never take a KV-only prefix hit, and every
@@ -1829,7 +1836,7 @@ public sealed partial class TextGenerator
         // checkpoint the state at the end of the reply, so the next turn skips the reply too (issue #1654).
         if (_model.RequiresPerSequenceState)
         {
-            if (_extraCheckpoints) TakeEndOfReplyCheckpoint(kvCache, promptIds, generatedIds);
+            if (_extraCheckpoints && !_requestHadAdapter) TakeEndOfReplyCheckpoint(kvCache, promptIds, generatedIds);
             return;
         }
 

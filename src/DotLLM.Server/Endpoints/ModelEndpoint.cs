@@ -40,6 +40,7 @@ public static class ModelEndpoint
         {
             Id = m.Key,
             Variant = ModelVariantStore.VariantOfModelId(m.Key),
+            VariantAdapter = ModelVariantStore.AdapterOfModelId(m.Key),
             Created = now.ToUnixTimeSeconds(),
             IsActive = m.IsActive,
             IdleSeconds = Math.Max(0, (now - m.LastUsedUtc).TotalSeconds),
