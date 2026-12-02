@@ -115,7 +115,7 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | Architecture(s) | CPU | CUDA | Vulkan |
 |---|---|---|---|
 | Plain-GQA dense-host architectures (Llama, Mistral, Phi, Qwen, Granite with foldable scalars, BitNet, ...) | applies | applies | applies |
-| MLA (`DeepSeekV2`, `DeepSeekV3`) | applies | dense-FFN sites only; MLA attention entries refused | applies |
+| MLA (`DeepSeekV2`, `DeepSeekV3`) | applies | dense-FFN sites only; MLA attention entries refused | applies (`kv_a_proj_with_mqa` and, on the absorbed path, `kv_b_proj` entries refused) |
 | MoE on the dense host (`Mixtral`, `QwenMoe`, `GraniteMoe`, `GptOss`, `Glm4Moe`, `MiMoV2`, `Flint`) | applies | attention and dense-layer FFN only; routed-expert entries refused | applies |
 | `Gemma`, `Gemma2`, `Gemma3` | applies | refuses | applies |
 | `Gemma4`, `DiffusionGemma` | applies | refuses | refuses |
