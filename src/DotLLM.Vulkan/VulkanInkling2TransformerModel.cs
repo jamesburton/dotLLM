@@ -53,8 +53,18 @@ public enum Inkling2ActFormat
 /// Opt-in: a prefill chunk that carries image rows runs with F32 activation scratch (a second scratch set, allocated on the first such chunk) while text chunks and decode keep the base format.
 /// Nothing activation-typed is carried between chunks (the conv state is BF16 in every arm, the KV is F16), so the switch is per chunk.
 /// </param>
-public sealed record Inkling2VulkanOptions(bool ActivationF32 = false, Inkling2KvFormat Kv = Inkling2KvFormat.F16, int MaxChunk = 128, bool ActivationF16 = true, bool F32ImageChunks = false)
+/// <param name="ConvStateF16">
+/// Store the carried short-conv state (and the verify-row snapshots) as F16 instead of BF16 (#2084). <c>null</c> = the default for the activation format (<see cref="UsesF16ConvState"/>). One format per model: the state
+/// outlives every chunk, so it cannot follow the per-chunk activation switch of <paramref name="F32ImageChunks"/>. Bytes are unchanged (2 per value). With F16 activations the in-batch rounding becomes the identity.
+/// </param>
+public sealed record Inkling2VulkanOptions(bool ActivationF32 = false, Inkling2KvFormat Kv = Inkling2KvFormat.F16, int MaxChunk = 128, bool ActivationF16 = true, bool F32ImageChunks = false, bool? ConvStateF16 = null)
 {
+    /// <summary>True when the conv state is F16: the explicit <see cref="ConvStateF16"/>, else <see cref="DefaultConvStateF16WithF16Act"/>.</summary>
+    public bool UsesF16ConvState => ConvStateF16 ?? (BaseAct == Inkling2ActFormat.F16 && DefaultConvStateF16WithF16Act);
+
+    /// <summary>The default for F16 activations (#2084): see docs/INKLING2.md 16 for the measurement that sets it.</summary>
+    internal const bool DefaultConvStateF16WithF16Act = false;
+
     /// <summary>The base activation storage format of this configuration.</summary>
     public Inkling2ActFormat BaseAct => ActivationF32 ? Inkling2ActFormat.F32 : ActivationF16 ? Inkling2ActFormat.F16 : Inkling2ActFormat.Bf16;
 
@@ -84,6 +94,18 @@ public sealed record Inkling2VulkanOptions(bool ActivationF32 = false, Inkling2K
                 "bf16" => o with { ActivationF16 = false },
                 "f32" => o with { ActivationF32 = true },
                 _ => throw new ArgumentException($"DOTLLM_INKLING2_ACT='{act}': expected f16, bf16 or f32."),
+            };
+        // DOTLLM_INKLING2_CONV_STATE=f16|bf16: storage of the carried short-conv state (#2084). Unset = the default for the activation format. (The CPU reference also accepts f32; the Vulkan model has no F32 state.)
+        string? cs = Environment.GetEnvironmentVariable("DOTLLM_INKLING2_CONV_STATE");
+        if (!string.IsNullOrEmpty(cs))
+            o = o with
+            {
+                ConvStateF16 = cs.ToLowerInvariant() switch
+                {
+                    "f16" => true,
+                    "bf16" => false,
+                    _ => throw new ArgumentException($"DOTLLM_INKLING2_CONV_STATE='{cs}': expected f16 or bf16 for the Vulkan model."),
+                },
             };
         // DOTLLM_INKLING2_ACT_F32_IMAGE_CHUNKS=1: prefill chunks that carry image rows run on an F32 scratch set (+49.6 MB at chunk 128, allocated on the first such chunk); text chunks and decode keep the base format.
         if (Environment.GetEnvironmentVariable("DOTLLM_INKLING2_ACT_F32_IMAGE_CHUNKS") == "1") o = o with { F32ImageChunks = true };
@@ -628,7 +650,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     private void Conv(VulkanDevice.Buffer x, VulkanDevice.Buffer w, VulkanDevice.Buffer? dyn, VulkanDevice.Buffer state, VulkanDevice.Buffer? add, VulkanDevice.Buffer y, int channels, int T, long snapOff = -1)
     {
         bool snap = snapOff >= 0;
-        var k = Kernel($"conv|{(dyn is null ? 0 : 1)}|{(add is null ? 0 : 1)}|{(snap ? 1 : 0)}", "inkling2_conv", 7, 6, true, dyn is null ? 0u : 1u, add is null ? 0u : 1u, snap ? 1u : 0u);
+        var k = Kernel($"conv|{(dyn is null ? 0 : 1)}|{(add is null ? 0 : 1)}|{(snap ? 1 : 0)}|{(_opt.UsesF16ConvState ? 1 : 0)}", "inkling2_conv", 7, 6, true, dyn is null ? 0u : 1u, add is null ? 0u : 1u, snap ? 1u : 0u, _opt.UsesF16ConvState ? 1u : 0u);
         Run(k, (1u << 3) | (1u << 5), [(uint)channels, (uint)T, (uint)_nkv, 0u, 0u, snap ? (uint)snapOff : 0u], (uint)((channels + 63) / 64), 1, 1,
             x, w, dyn ?? _dummy, state, add ?? _dummy, y, snap ? _snapBuf! : _dummy);
     }

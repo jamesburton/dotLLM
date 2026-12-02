@@ -544,7 +544,7 @@ public unsafe class Inkling2VulkanDSparkKernelTests : IDisposable
     [InlineData(true)]
     public void Conv_WithoutInBatchRounding_Mutant_IsCaught(bool dyn)
     {
-        string? dir = CompileConvMutant("s2 = bf16ToF(fToBf16(x));", "s2 = x;");
+        string? dir = CompileConvMutant("s2 = stToF(fToSt(x));", "s2 = x;");
         Skip.If(dir is null, "glslc not on PATH");
         var (y8, y1, _, _) = ConvEightVsSingles(dir, dyn);
         int differ = 0;

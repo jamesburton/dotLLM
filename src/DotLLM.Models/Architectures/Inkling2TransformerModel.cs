@@ -27,7 +27,7 @@ public sealed record Inkling2Options(
     Inkling2ConvStateStorage ConvState = Inkling2ConvStateStorage.BF16)
 {
     /// <summary>
-    /// Options from <c>DOTLLM_INKLING2_LOOP_CONTROLLER</c> (<c>f32|q8_0|f16|bf16</c>) and <c>DOTLLM_INKLING2_CONV_STATE</c> (<c>f32|bf16</c>; F16 is ruled out);
+    /// Options from <c>DOTLLM_INKLING2_LOOP_CONTROLLER</c> (<c>f32|q8_0|f16|bf16</c>) and <c>DOTLLM_INKLING2_CONV_STATE</c> (<c>f32|bf16|f16</c>; F16 is the #2084 trial arm);
     /// unset variables keep the defaults. Used by the measurement harness; a bad value throws rather than silently running the default.
     /// </summary>
     public static Inkling2Options FromEnvironment()
@@ -54,7 +54,8 @@ public sealed record Inkling2Options(
                 {
                     "f32" => Inkling2ConvStateStorage.F32,
                     "bf16" => Inkling2ConvStateStorage.BF16,
-                    _ => throw new ArgumentException($"DOTLLM_INKLING2_CONV_STATE='{cs}': expected f32 or bf16."),
+                    "f16" => Inkling2ConvStateStorage.F16,
+                    _ => throw new ArgumentException($"DOTLLM_INKLING2_CONV_STATE='{cs}': expected f32, bf16 or f16."),
                 },
             };
         return o;
