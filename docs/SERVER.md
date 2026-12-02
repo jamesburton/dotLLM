@@ -580,9 +580,9 @@ are verified, and the adapter is applied at runtime by the model's own generator
 
 - **Identity.** The variant's model id is the stock base's id plus `+<tag>+<source>` (`.../Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf+abliterated+atomicchat-lora`).
   It resolves to the stock base file but is a different model: residency, the model catalog, `/v1/models` and request matching key by the id, so a
-  request for the plain base id is answered by the stock model and a request for the variant id by base + adapter, whichever is resident. The adapter
+  request for the plain base id is answered by the stock model and a request for the variant id by base + adapter (the server activates the one asked for; with the default single resident model that is a swap, with `--max-resident-models` > 1 the other is stashed with its adapter intact). The adapter
   belongs to the load: every activation recomputes it (the stock id after a variant inherits nothing), and a variant whose adapter is missing or fails
-  its sha256 fails the request with `variant_not_found` / `variant_checksum_mismatch` instead of loading without it.
+  its sha256 fails the request with `model_not_found` / `variant_checksum_mismatch` instead of loading without it. `POST /v1/models/load` with an explicit `path` for a variant id (or a variant profile) is 400 `variant_path_conflict`: the path names one file, and the id would otherwise register the stock file under the variant's id.
 - **Every path applies it.** The adapter is the *default adapter of that model's `TextGenerator`*, so chat, completions, the Anthropic Messages route,
   the Ollama routes and tool calling all run it with no per-endpoint wiring. The continuous-batch scheduler is not built for such a model (its batch
   forward carries no adapter), MTP and DFlash are off (their verify forwards would check against the base model), recurrent prefix checkpoints taken
@@ -594,7 +594,7 @@ are verified, and the adapter is applied at runtime by the model's own generator
 - **Listings.** `GET /v1/models` adds `variant_adapter` (`repo/file` of the adapter) beside `variant`; `GET /v1/models/available` lists the pair as one row
   (`variant_adapter` set, `full_path` = the stock base, load it by `model_id`, never by path) and hides the adapter GGUF itself; `/api/tags` lists it under
   its own id. The sidecar sits on the **adapter** (`kind: "adapter"`, `scale`, `applies_to`); the stock base never gets one, so it keeps listing as stock.
-  The stock base's verification is cached beside it as `<file>.dotllm-verified.json` (sha256 + length + write time; a changed file is hashed again).
+  The stock base's verification is cached beside it as `<file>.dotllm-verified.json` (sha256 + length + write time; the file is hashed again when its length or write time changed). The adapter itself is small and is hashed on every resolve.
 
 ## Custom models: `model add`, profiles (Modelfile equivalent), `ps` / `stop` (#716)
 

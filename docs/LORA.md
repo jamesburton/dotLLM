@@ -167,12 +167,12 @@ Vulkan mutants die (applied twice KL 6.2, skipped entirely KL 0.26). Decode afte
 
 `dotllm serve|run|model pull <base> --variant abliterated:atomicchat-lora` (or `:gyr0zepp-lora`) is the **stock `prism-ml` PQ2_0-mtp file plus a LoRA adapter**, resolved from the
 curated variants index (index version 2; see [CLI.md](CLI.md#model-references) and [SERVER.md](SERVER.md)). Both files are pinned (repo, file, 40-hex revision, sha256) and verified,
-the adapter is applied at runtime through the path above (CPU, Vulkan, CUDA; never merged, the packed base is untouched), the model is served under its own id
+the adapter is applied at runtime through the path above (measured on CPU and Vulkan; CUDA was not run for adapter variants; never merged, the packed base is untouched), the model is served under its own id
 (`.../Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf+abliterated+<source>`), and the plain base id is never answered with it. With an adapter MTP and DFlash are off, no scheduler is built,
 no recurrent prefix checkpoint is taken under the adapter (a base request could restore it), and a generation session is refused. `perplexity` takes `--lora` and `--variant` too, so the
 measurement below is of base + adapter and not of the base alone. Entries are Apache-2.0 only and restricted to `PQ2_0-mtp`, the only packing verified here.
 
-**Basis check (CPU, real activations, `Bonsai25ImageLoraTests.Oracle_`).** AtomicChat reproduces the #2097 figures on the PQ2_0-mtp file (mean `|r.y|` before / after: `ffn_down` 0.513 / 0.0010,
+**Basis check (CPU, real activations, `Bonsai25ImageLoraTests.Oracle_`).** The AtomicChat file states its basis in its own GGUF metadata (`prism.abliterate.basis = "unfolded input basis; A = P^T (s * H(r^T W_fold)), B = -r"`, base `PTQ1_0`); gyr0zepp has no such key and builds `lora_A = w(l) * u^T W` from the decoded Q2_0 weights. AtomicChat reproduces the #2097 figures on the PQ2_0-mtp file (mean `|r.y|` before / after: `ffn_down` 0.513 / 0.0010,
 `ssm_out` 0.382 / 0.0006, `attn_output` 0.473 / 0.0010: the direction is gone, at the fixture's scale 1). gyr0zepp removes its direction partially, as its per-layer strengths intend
 (`ffn_down` 0.348 / 0.219, `ssm_out` 0.225 / 0.179, `attn_output` 0.336 / 0.188): a wrong basis would show no reduction. (The fixture asserts a full collapse, so that run is reported, not a pass;
 it also crashes (access violation) on an F16 adapter, so the gyr0zepp file was widened to F32 for it; the product paths (CPU and Vulkan scoring, the server) load the F16 file as shipped.)
@@ -188,7 +188,7 @@ it also crashes (access violation) on an F16 adapter, so the gyr0zepp file was w
 | stock + AtomicChat LoRA x1.25 | 10.7568 (-3.9%, dNLL -0.040 +/- 0.034) | 9.6679 (-3.0%, -0.030 +/- 0.012) | 10.1152 (-4.7%, -0.048 +/- 0.018) | 0.0834 +/- 0.0052 (median 0.035, p95 0.299) / 88.7% | 39 | 2/2 | 18.7-19.0 (plain; -15% vs stock plain) |
 | stock + gyr0zepp LoRA x1.0 | 11.2519 (+0.5%, +0.005 +/- 0.007) | 10.0177 (+0.5%, +0.005 +/- 0.003) | 10.6405 (+0.3%, +0.003 +/- 0.002) | 0.0188 +/- 0.0012 (median 0.0036, p95 0.089) / 95.4% | 39 | 2/2 | one token on the raw `run` prompt (below); ~19 in the server eval |
 
-Load time: 4.0-4.5 s warm for every arm (one AtomicChat rep 7.2 s with a contended GPU); the adapters add 8.7 MB and 2.9 MB of file and about 4 MiB (F16 device factors) of VRAM. Eval: stock, AtomicChat and
+Load time: 4.0-4.5 s warm for every arm (one AtomicChat rep 7.2 s with a contended GPU); the adapters add 8.7 MB and 2.9 MB of file. Eval: stock, AtomicChat and
 gyr0zepp all score 39/43 (the reasoning "just the number" items fail for every arm; gyr0zepp fails `strawberry` where the others fail `rect`); 9 and 10 of the 45 recorded answers differ in text from stock, so the
 adapter is acting. Server startup log for each variant arm confirms "no scheduler, no speculation". Two caveats: AtomicChat at its recommended 1.25 moves the distribution
 **more** than the baked full-file edit of the same lineage (KL 0.083 vs 0.022), and lowers wikitext PPL; gyr0zepp moves it less than either full file. And **gyr0zepp on the raw `dotllm run` code prompt stops after one token** (a

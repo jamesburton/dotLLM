@@ -1,6 +1,6 @@
 """KL and top-1 agreement between two dotLLM full-vocabulary logit dumps (DOTLLM_PPL_LOGITS_DUMP) of the SAME corpus windows.
 
-usage: ppl-logits-kl.py reference.bin arm.bin <context> <vocab> [--json out.json]
+usage: ppl-logits-kl.py reference.bin arm.bin <context> <vocab> [--json out.json] [--self]
 
 `dotllm perplexity` writes, per window, the raw float32 logits of every row ([context][vocab], row i predicts token i+1) when
 DOTLLM_PPL_LOGITS_DUMP=<path> is set. Run it once for the stock model (the reference) and once per arm (a variant, or stock + a LoRA
@@ -12,8 +12,8 @@ adapter via `perplexity --lora`/`--variant`) on the same corpus, context and str
 
 Scored rows follow llama.cpp's convention (and scripts/kld_compare.py): rows [context/2, context-2] of each window, i.e.
 context - 1 - context/2 rows (255 for context 512), the same 1,530 positions over six windows that the #2102 figures used.
-A control is built in: with --self the reference is compared with itself and the script asserts KL == 0 and top-1 == 1, so a
-mis-sized dump or a wrong shape cannot pass as "no difference".
+A control is built in: with --self the reference is compared with itself (arm.bin is ignored) and the script exits non-zero unless KL == 0 and
+top-1 == 1, so a mis-sized dump or a wrong shape cannot pass as "no difference". Dumps with different window counts are an error.
 """
 import json
 import sys
@@ -22,6 +22,8 @@ import numpy as np
 
 
 def main(argv):
+    self_check = "--self" in argv
+    argv = [a for a in argv if a != "--self"]
     args = [a for a in argv if not a.startswith("--")]
     out = None
     if "--json" in argv:
@@ -33,11 +35,13 @@ def main(argv):
     ref = np.memmap(ref_path, dtype=np.float32, mode="r")
     arm = np.memmap(arm_path, dtype=np.float32, mode="r")
     per = ctx * vocab
+    if self_check:
+        arm = ref
     if ref.size % per or arm.size % per:
         sys.exit(f"dump sizes {ref.size}/{arm.size} are not a whole number of [{ctx}][{vocab}] windows")
     nwin = min(ref.size, arm.size) // per
     if ref.size != arm.size:
-        print(f"note: dumps hold {ref.size // per} and {arm.size // per} windows; comparing the first {nwin}", file=sys.stderr)
+        sys.exit(f"dumps hold {ref.size // per} and {arm.size // per} windows: not the same corpus run; refusing to compare a prefix")
     ref = ref.reshape(-1, ctx, vocab)
     arm = arm.reshape(-1, ctx, vocab)
     first = ctx // 2
@@ -67,6 +71,8 @@ def main(argv):
         "top1_agreement": float(t1.mean()), "mean_abs_dlogprob_of_ref_top": float(dn.mean()),
     }
     print(json.dumps(res, indent=2))
+    if self_check and (res["kl_mean"] != 0.0 or res["top1_agreement"] != 1.0):
+        sys.exit("self-check FAILED: a dump compared with itself must give KL 0 and top-1 1")
     if out:
         with open(out, "w", encoding="utf-8") as f:
             json.dump(res, f, indent=2)
