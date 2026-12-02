@@ -58,6 +58,9 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
     private nint _tiledPool;
     private DescriptorSetCache? _tiledCache;
     private bool _tiledTried;
+
+    /// <summary>Test hook: replaces the tiled module load, so a test can make pipeline creation fail (throw <see cref="InvalidOperationException"/>).</summary>
+    internal static Func<VulkanDevice, string, VulkanModule>? TiledModuleLoaderForTest { get; set; }
     private bool _disposed;
     private static int s_tiledFallbackLogged;
 
@@ -68,7 +71,7 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
     /// </summary>
     public bool HasTiledPipeline => _tiledSupported;
 
-    private readonly bool _tiledSupported;
+    private bool _tiledSupported;
 
     /// <summary>Test hook: true when the last <see cref="Record"/> dispatched the tiled kernel.</summary>
     internal bool LastRecordWasTiled { get; private set; }
@@ -142,7 +145,9 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
         VulkanModule? module = null;
         try
         {
-            module = VulkanModule.LoadFromFile(_device, Path.Combine(_spvDir, "matmul_ptq1_0_f32_gemm_coopmat128.spv"));
+            module = TiledModuleLoaderForTest is { } loader
+                ? loader(_device, _spvDir)
+                : VulkanModule.LoadFromFile(_device, Path.Combine(_spvDir, "matmul_ptq1_0_f32_gemm_coopmat128.spv"));
             Span<VkDescriptorBinding> tb = stackalloc VkDescriptorBinding[3];
             tb[0] = new VkDescriptorBinding(0);
             tb[1] = new VkDescriptorBinding(1);
@@ -157,6 +162,9 @@ public sealed class MatMulPTQ1_0GemmF32Kernel : IDisposable
         catch (Exception ex) when (ex is VulkanException or IOException or InvalidOperationException)
         {
             module?.Dispose();
+            // #2109: the tiled arm is gone for good, so HasTiledPipeline must say so: slicing, layer-per-submission, the head-row cap and the submit
+            // budget all key on it, and a true value here left an untiled run on the tiled arm's (unsliced, 20x-too-long) schedule.
+            _tiledSupported = false;
             if (Interlocked.Exchange(ref s_tiledFallbackLogged, 1) == 0)
                 Console.Error.WriteLine($"[ptq1] tiled PTQ1_0 GEMM pipeline creation failed ({ex.GetType().Name}: {ex.Message}); using the untiled kernel.");
             return false;

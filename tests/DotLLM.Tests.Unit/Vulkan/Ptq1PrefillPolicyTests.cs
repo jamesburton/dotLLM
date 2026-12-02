@@ -132,7 +132,7 @@ public class Ptq1PrefillPolicyTests
     public void GemmSliceCount_IsCeilingDivision(int rows, int per, int expected)
         => Assert.Equal(expected, Ptq1PrefillPolicy.GemmSliceCount(rows, per));
 
-    /// <summary>The slices tile [0, rows) exactly: no gap, no overlap, none above the cap (the arithmetic RecordFfnMatmul loops over).</summary>
+    /// <summary>The slices tile [0, rows) exactly once, in order, none above the cap. Iterates <see cref="Ptq1PrefillPolicy.GemmSlices"/>, the loop RecordFfnMatmul runs.</summary>
     [Theory]
     [InlineData(1024, 256)]
     [InlineData(1025, 256)]
@@ -142,10 +142,10 @@ public class Ptq1PrefillPolicyTests
     public void Slices_CoverTheRowsExactlyOnce_AndNeverExceedTheCap(int rows, int per)
     {
         int covered = 0, count = 0, longest = 0;
-        for (int r0 = 0; r0 < rows; r0 += per)
+        foreach ((int start, int len) in Ptq1PrefillPolicy.GemmSlices(rows, per))
         {
-            int len = Math.Min(per, rows - r0);
-            Assert.Equal(covered, r0);
+            Assert.Equal(covered, start);
+            Assert.True(len > 0);
             covered += len;
             count++;
             longest = Math.Max(longest, len);
@@ -155,14 +155,26 @@ public class Ptq1PrefillPolicyTests
         Assert.True(longest <= per);
     }
 
+    [Fact]
+    public void Slices_WithNoCap_AreOneSliceOfEverything()
+        => Assert.Equal([(0, 700)], Ptq1PrefillPolicy.GemmSlices(700, 0));
+
+    [Theory]
+    [InlineData(1024, false)]
+    [InlineData(1536, false)]
+    [InlineData(1537, true)]
+    [InlineData(4096, true)]
+    public void WarnsUnslicedMixer_AboveTheMixerThreshold(int rows, bool expected)
+        => Assert.Equal(expected, Ptq1PrefillPolicy.WarnsUnslicedMixer(rows));
+
     [Theory]
     [InlineData(true, 256, false, 1024, true)]    // untiled PTQ1_0 over the cap: every layer submits alone
     [InlineData(true, 256, false, 128, false)]    // engine chunk: the budget's packing is unchanged
     [InlineData(true, 256, true, 1024, false)]    // tiled
-    [InlineData(false, 256, false, 1024, false)]  // not a PTQ1_0 model
+    [InlineData(false, 256, false, 1024, false)]  // FFN not PTQ1_0 (a PTQ1_0 LM head alone does not slice layers)
     [InlineData(true, 0, false, 1024, false)]     // splitting off
-    public void LayerPerSubmission_OnlyWhenTheFfnGemmsSplit(bool hasPtq1, int configured, bool tiled, int rows, bool expected)
-        => Assert.Equal(expected, Ptq1PrefillPolicy.LayerPerSubmission(hasPtq1, configured, tiled, rows, 9));
+    public void LayerPerSubmission_OnlyWhenTheFfnGemmsSplit(bool hasPtq1Ffn, int configured, bool tiled, int rows, bool expected)
+        => Assert.Equal(expected, Ptq1PrefillPolicy.LayerPerSubmission(hasPtq1Ffn, configured, tiled, rows, 9));
 
     /// <summary>
     /// The default cap keeps one slice under the ~0.8 s target on the measured untiled rate (1.5 s for three GEMMs over 1024 rows is ~0.5 ms per row per GEMM),

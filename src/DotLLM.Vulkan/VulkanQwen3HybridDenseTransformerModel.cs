@@ -3124,9 +3124,9 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             return;
         }
 
-        for (int r0 = 0; r0 < seqLen; r0 += per)
+        if (Ptq1PrefillPolicy.WarnsUnslicedMixer(seqLen)) WarnUnslicedMixer(seqLen);
+        foreach ((int r0, int len) in Ptq1PrefillPolicy.GemmSlices(seqLen, per))
         {
-            int len = Math.Min(per, seqLen - r0);
             // Submit what is already recorded before the first slice too (the layer's token mixer, or the previous projection's last slice): measured at
             // 1024 rows the mixer alone is ~0.6 s, so a slice riding in its submission pushed it toward the limit.
             if (r0 == 0) SubmitAndReopen(ref cmdBuf);

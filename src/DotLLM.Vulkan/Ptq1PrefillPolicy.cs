@@ -113,12 +113,33 @@ internal static class Ptq1PrefillPolicy
     /// Whether every layer of a forward over <paramref name="rows"/> rows must be its own submission because its FFN GEMMs are sliced across submissions:
     /// the budget's layer packing and its rate fit assume a layer is one submission, which a mid-layer submit breaks.
     /// </summary>
-    /// <param name="hasPtq1">The model keeps PTQ1_0 projections packed on the device.</param>
+    /// <param name="hasPtq1Ffn">The model keeps its FFN projections (the only sliced GEMMs) packed as PTQ1_0; a PTQ1_0 LM head alone does not slice layers.</param>
     /// <param name="configured">Rows per submission wanted (0 = never split).</param>
     /// <param name="tiledAvailable">The tiled pipeline can run on this device.</param>
     /// <param name="rows">Rows in the forward.</param>
     /// <param name="tiledMinTokens">Smallest problem sent to the tiled arm.</param>
     /// <returns>True when each layer submits alone.</returns>
-    internal static bool LayerPerSubmission(bool hasPtq1, int configured, bool tiledAvailable, int rows, int tiledMinTokens)
-        => hasPtq1 && GemmSliceRows(configured, tiledAvailable, rows, tiledMinTokens) > 0;
+    internal static bool LayerPerSubmission(bool hasPtq1Ffn, int configured, bool tiledAvailable, int rows, int tiledMinTokens)
+        => hasPtq1Ffn && GemmSliceRows(configured, tiledAvailable, rows, tiledMinTokens) > 0;
+
+    /// <summary>
+    /// Forward rows above which the unsliced token mixer (GDN / attention, ~0.6 ms per row on Bonsai 2.5 27B, Strix) alone approaches the ~1 s device-loss
+    /// threshold: ~0.6 s at 1024 rows, past 1 s around 2048. The sliced FFN GEMMs no longer dominate there, so #2109's slicing does not make such a forward safe.
+    /// </summary>
+    internal const int MixerWarnRows = 1536;
+
+    /// <summary>Whether a sliced forward of <paramref name="rows"/> rows should warn that its token mixer is not sliced.</summary>
+    /// <param name="rows">Rows in the forward.</param>
+    /// <returns>True above <see cref="MixerWarnRows"/>.</returns>
+    internal static bool WarnsUnslicedMixer(int rows) => rows > MixerWarnRows;
+
+    /// <summary>The token slices of a problem of <paramref name="rows"/> rows at <paramref name="per"/> rows each (one slice when <paramref name="per"/> is 0). The production loop iterates this.</summary>
+    /// <param name="rows">Rows in the whole problem.</param>
+    /// <param name="per">Rows per slice from <see cref="GemmSliceRows"/>.</param>
+    /// <returns>(start, length) pairs that tile [0, rows) in order.</returns>
+    internal static IEnumerable<(int Start, int Length)> GemmSlices(int rows, int per)
+    {
+        if (per <= 0) { yield return (0, rows); yield break; }
+        for (int r0 = 0; r0 < rows; r0 += per) yield return (r0, Math.Min(per, rows - r0));
+    }
 }
