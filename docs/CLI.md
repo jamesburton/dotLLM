@@ -903,7 +903,7 @@ Registered only in Debug builds of the CLI (they are absent from release package
   `ps.json`, `error.json`); `CliJsonTests` validates real command output against them.
 
 `list --json` / `model list --json` (`model-list.json`): `version`; `models`: array of `repo`, `filename`, `quant` (parsed from the file name, `-` when none),
-`size_bytes`, `path`, `downloaded_at` (ISO 8601 last-write time); `profiles`: array of `name`, optional `from`, optional `device`.
+`size_bytes`, `path`, `downloaded_at` (ISO 8601 last-write time), optional `variant` (the variants-index spec recorded at pull time; `<spec> (adapter)` for the LoRA adapter file of a base + adapter variant); `profiles`: array of `name`, optional `from`, optional `device`; optional `adapter_variants` (only when a base + LoRA adapter variant is fully downloaded and verified, #2111): array of `id` (the model id to serve), `variant`, `base`, `quant`, `base_path`, `adapter_path`, `scale`.
 
 `model info --json` (`model-info.json`): `version`, `repo`, optional `author`, `downloads`, `likes`, optional `pipeline`, `tags` (array of strings), optional `local_path`
 (directory of the already-downloaded files of that repo), `gguf_files`: array of `filename`, `size_bytes`, `quant`, `local` (boolean), sorted by file name.

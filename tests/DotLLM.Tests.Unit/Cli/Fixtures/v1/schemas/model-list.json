@@ -11,10 +11,16 @@
       "required": ["repo", "filename", "quant", "size_bytes", "path", "downloaded_at"],
       "properties": {
         "repo": {"type": "string"}, "filename": {"type": "string"}, "quant": {"type": "string"},
-        "size_bytes": {"type": "integer"}, "path": {"type": "string"}, "downloaded_at": {"type": "string"}}}},
+        "size_bytes": {"type": "integer"}, "path": {"type": "string"}, "downloaded_at": {"type": "string"},
+        "variant": {"type": "string"}}}},
     "profiles": {"type": "array", "items": {
       "type": "object", "additionalProperties": false,
       "required": ["name"],
-      "properties": {"name": {"type": "string"}, "from": {"type": "string"}, "device": {"type": "string"}}}}
+      "properties": {"name": {"type": "string"}, "from": {"type": "string"}, "device": {"type": "string"}}}},
+    "adapter_variants": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "variant", "base", "quant", "base_path", "adapter_path", "scale"],
+      "properties": {"id": {"type": "string"}, "variant": {"type": "string"}, "base": {"type": "string"}, "quant": {"type": "string"},
+        "base_path": {"type": "string"}, "adapter_path": {"type": "string"}, "scale": {"type": "number"}}}}
   }
 }

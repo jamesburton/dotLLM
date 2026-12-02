@@ -76,7 +76,7 @@ internal sealed partial class ModelListCommand : Command<ModelListCommand.Settin
                 {
                     Name = p.Item1, From = p.Item2.From, Device = p.Item2.Device,
                 }).ToArray(),
-                AdapterVariants = adapterVariants.Select(r => new ModelListJsonAdapterVariant
+                AdapterVariants = adapterVariants.Count == 0 ? null : adapterVariants.Select(r => new ModelListJsonAdapterVariant
                 {
                     Id = r.ModelId, Variant = r.Entry.Spec, Base = r.Entry.Base, Quant = r.Entry.Quant,
                     BasePath = r.ModelPath, AdapterPath = r.AdapterPath!, Scale = r.AdapterScale,
