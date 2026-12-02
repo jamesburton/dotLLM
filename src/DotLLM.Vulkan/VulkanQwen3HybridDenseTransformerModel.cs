@@ -756,7 +756,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
             ProfMark(cmdBuf, VulkanOpProfiler.Cat.Norm);
 
-            RecordDenseFfn(cmdBuf, layer, layerBuf.Ffn, seqLen, intermediateSize);
+            RecordDenseFfn(ref cmdBuf, layer, layerBuf.Ffn, seqLen, intermediateSize);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
 
             _kernels.Add.Record(cmdBuf, _state.Residual, _state.NormOutput, _state.AddScratch,
@@ -1713,7 +1713,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             _kernels.RmsNorm.Record(cmdBuf, _state.HiddenState, layerBuf.PostAttnNormWeight, batchNorm,
                 rowCount: sumN, n: hiddenSize, eps: eps);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
-            RecordDenseFfn(cmdBuf, layer, layerBuf.Ffn, sumN, intermediateSize, batchNorm);
+            RecordDenseFfn(ref cmdBuf, layer, layerBuf.Ffn, sumN, intermediateSize, batchNorm);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
             _kernels.Add.Record(cmdBuf, _state.Residual, batchNorm, _state.AddScratch, sumN * hiddenSize);
             KernelSupport.ComputeToTransferBarrier(cmdBuf);
@@ -1824,7 +1824,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     /// device mirror of <c>Qwen3HybridDenseTransformerModel.ForwardDenseFfnBody</c>.
     /// </summary>
     private void RecordDenseFfn(
-        nint cmdBuf, int layer, in VulkanQwen3HybridDenseWeights.DenseFfnLayerBuffers ffn,
+        ref nint cmdBuf, int layer, in VulkanQwen3HybridDenseWeights.DenseFfnLayerBuffers ffn,
         int seqLen, int intermediateSize, VulkanDevice.Buffer? normIo = null)
     {
         // normIo: the stacked activation buffer of a fused batch forward (#687); null = the model's NormOutput.
@@ -1839,10 +1839,10 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             ProfMark(cmdBuf, VulkanOpProfiler.Cat.Hadamard);
         }
 
-        RecordMatmul(cmdBuf, ffn.GateWeight, ffn.GateDeviceQuantType,
+        RecordFfnMatmul(ref cmdBuf, ffn.GateWeight, ffn.GateDeviceQuantType,
             ffnIn, _state.FfnGate,
             outputDim: ffn.GateOutputDim, inputDim: ffn.GateInputDim, seqLen: seqLen);
-        RecordMatmul(cmdBuf, ffn.UpWeight, ffn.UpDeviceQuantType,
+        RecordFfnMatmul(ref cmdBuf, ffn.UpWeight, ffn.UpDeviceQuantType,
             ffnIn, _state.FfnUp,
             outputDim: ffn.UpOutputDim, inputDim: ffn.UpInputDim, seqLen: seqLen);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
@@ -1885,7 +1885,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             ProfMark(cmdBuf, VulkanOpProfiler.Cat.Hadamard);
         }
 
-        RecordMatmul(cmdBuf, ffn.DownWeight, ffn.DownDeviceQuantType,
+        RecordFfnMatmul(ref cmdBuf, ffn.DownWeight, ffn.DownDeviceQuantType,
             downIn, nio,
             outputDim: ffn.DownOutputDim, inputDim: ffn.DownInputDim, seqLen: seqLen);
         if (_currentLora is not null) ApplyLoraVk(cmdBuf, layer, "down_proj", _state.FfnSilu, nio, seqLen, ffn.DownInputDim, ffn.DownOutputDim);
@@ -3083,12 +3083,69 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
                 m: _weights.OutputOutputDim, k: _weights.OutputInputDim, n: headRows, tokenBase: r0, tokenCount: len);
             if (r0 + len >= headRows) break;
             KernelSupport.ComputeToHostBarrier(cmdBuf);
+            long headSubmitStart = Stopwatch.GetTimestamp();
             _submit.SubmitAndWait();
+            NoteSubmissionSeconds(Stopwatch.GetElapsedTime(headSubmitStart).TotalSeconds);
             _submit.Begin();
             cmdBuf = _submit.CommandBuffer;
             KernelSupport.HostToComputeBarrier(cmdBuf);
             LastHeadSubmissionsForTest++;
         }
+    }
+
+    /// <summary>
+    /// Rows per submission of the untiled PTQ1_0 FFN GEMMs (#2109; <c>DOTLLM_VK_PTQ1_GEMM_ROWS</c>, 0 = never split). Floor 16 so a slice is always on the GEMM route
+    /// (the multi-column GEMV takes 2..8 rows). A direct all-row forward (perplexity) bypasses the engine's 128-row prefill chunking, and a layer's three untiled
+    /// FFN GEMMs over 1024 rows were one 1.5 s submission, at the device-loss threshold.
+    /// </summary>
+    internal static int Ptq1GemmRowsPerSubmit { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_PTQ1_GEMM_ROWS"), out int ptq1GemmRows) && ptq1GemmRows >= 0
+            ? (ptq1GemmRows == 0 ? 0 : Math.Max(16, ptq1GemmRows)) : Ptq1PrefillPolicy.UntiledGemmSliceRows;
+
+    /// <summary>Test / proof hook: mid-GEMM submissions made so far by <see cref="RecordFfnMatmul"/> (0 = every GEMM stayed one dispatch).</summary>
+    internal long Ptq1GemmSliceSubmissions { get; private set; }
+
+    /// <summary>
+    /// Records one FFN projection. An untiled PTQ1_0 GEMM over more than <see cref="Ptq1GemmRowsPerSubmit"/> rows is split into token slices, one submission each
+    /// (submitted, waited on and re-opened between slices; <paramref name="cmdBuf"/> is updated), exactly like the split LM head. Tokens are independent and every
+    /// slice runs the arm the WHOLE problem selects, so the result is bit-identical to the unsplit GEMM. Everything else is <see cref="RecordMatmul"/>.
+    /// </summary>
+    private void RecordFfnMatmul(ref nint cmdBuf, VulkanDevice.Buffer weights, QuantizationType weightQt,
+        VulkanDevice.Buffer input, VulkanDevice.Buffer output, int outputDim, int inputDim, int seqLen)
+    {
+        int per = weightQt == QuantizationType.PTQ1_0 && _prof is null
+            && MatMulPTQ1_0GemvMultiF32Kernel.Select(seqLen, inputDim, SmallRowGemvEnabled) == MatMulPTQ1_0GemvMultiF32Kernel.Route.Gemm
+            ? Ptq1PrefillPolicy.GemmSliceRows(Ptq1GemmRowsPerSubmit, _kernels.MatMulPTQ1_0Gemm.HasTiledPipeline, seqLen,
+                DotLLM.Vulkan.Kernels.MatMulPTQ1_0GemmF32Kernel.TiledMinTokens)
+            : 0;
+        if (per == 0)
+        {
+            RecordMatmul(cmdBuf, weights, weightQt, input, output, outputDim, inputDim, seqLen);
+            return;
+        }
+
+        if (Ptq1PrefillPolicy.WarnsUnslicedMixer(seqLen)) WarnUnslicedMixer(seqLen);
+        foreach ((int r0, int len) in Ptq1PrefillPolicy.GemmSlices(seqLen, per))
+        {
+            // Submit what is already recorded before the first slice too (the layer's token mixer, or the previous projection's last slice): measured at
+            // 1024 rows the mixer alone is ~0.6 s, so a slice riding in its submission pushed it toward the limit.
+            if (r0 == 0) SubmitAndReopen(ref cmdBuf);
+            _kernels.MatMulPTQ1_0Gemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen, tokenBase: r0, tokenCount: len);
+            if (r0 + len >= seqLen) break;
+            SubmitAndReopen(ref cmdBuf);
+        }
+    }
+
+    private void SubmitAndReopen(ref nint cmdBuf)
+    {
+        KernelSupport.ComputeToHostBarrier(cmdBuf);
+        long submitStart = Stopwatch.GetTimestamp();
+        _submit.SubmitAndWait();
+        NoteSubmissionSeconds(Stopwatch.GetElapsedTime(submitStart).TotalSeconds);
+        _submit.Begin();
+        cmdBuf = _submit.CommandBuffer;
+        KernelSupport.HostToComputeBarrier(cmdBuf);
+        Ptq1GemmSliceSubmissions++;
     }
 
     /// <summary>
