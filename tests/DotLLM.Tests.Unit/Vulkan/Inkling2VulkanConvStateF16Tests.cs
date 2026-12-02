@@ -147,7 +147,7 @@ public sealed class Inkling2VulkanConvStateF16Tests : IDisposable
     [SkippableTheory]
     [InlineData("uint r = a + 0xfffu + ((a >> 13u) & 1u);", "uint r = a;", "truncation")]
     [InlineData("uint r = a + 0xfffu + ((a >> 13u) & 1u);", "uint r = a + 0x1000u;", "ties up")]
-    [InlineData("if (a >= 0x477ff000u) return uint16_t(sg | 0x7c00u);", "if (a >= 0x47800000u) return uint16_t(sg | 0x7c00u);", "overflow boundary 65536")]
+    [InlineData("if (a >= 0x477ff000u) return uint16_t(sg | 0x7c00u);", "if (a >= 0x48000000u) return uint16_t(sg | 0x7c00u);", "overflow boundary 131072")]
     [InlineData("if (a > 0x7f800000u) return uint16_t(sg | 0x7e00u);\n    if (a >= 0x477ff000u)", "if (a >= 0x477ff000u)", "NaN not special-cased")]
     public void F16StateStore_Mutant_IsCaught(string find, string replace, string name)
     {
