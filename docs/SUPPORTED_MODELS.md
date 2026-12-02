@@ -106,6 +106,22 @@ reproduced**; 3 is guarded but not reproduced:
    refused there, with a message (#2030 review). This was found by code reading and is tested with a stand-in model, not
    reproduced on these models (#2032). MTP speculation is not covered by this check.
 
+### LoRA runtime adapters (#2108)
+
+No model silently ignores a LoRA adapter: one that cannot apply it refuses (engine exception, server HTTP 400 `lora_not_supported`, CLI one-line error).
+Per model class and backend the answer is **applies** or **refuses**. The full table, the admission rule and the known gaps are in
+[LORA.md](LORA.md#lora-support-matrix-and-the-no-silent-drop-rule-2108); the architecture summary is:
+
+| Architecture(s) | CPU | CUDA | Vulkan |
+|---|---|---|---|
+| Dense-host architectures (Llama, Mistral, Phi, Qwen, Mixtral, QwenMoe, GraniteMoe, Granite, DeepSeek-V2/V3, Gemma family, SmolLM3, OLMo 2, gpt-oss, BitNet, MiMo, GLM-4.5 MoE, Flint, ...) | applies | applies | applies |
+| `Qwen3HybridDense` (Bonsai 2 / 2.5) | applies | applies (refuses on a `--gpu-layers N` split) | applies |
+| `Qwen3MoeHybrid` | applies (routed experts only) | refuses | refuses |
+| `Qwen4Exp` | applies | None | refuses |
+| `Lfm2Moe` | applies | refuses | refuses |
+| `Lfm3`, `NemotronH`, `NemotronHMoe`, `Mamba3`, `Olala`, `Inkling2` | refuses | refuses (Mamba-3, Nemotron-H; others have no CUDA model) | refuses |
+| Encoders (`Bert`, `NomicBert`, `NomicBertMoe`, `GemmaEmbedding`) | refuses | None | refuses |
+
 ## Matrix
 
 | Architecture | Enum | Tokenizer | RoPE | KV-cache | MoE | Required config fields | Verified on | Notes |

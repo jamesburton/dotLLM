@@ -98,7 +98,9 @@ processors these fields drive. `POST /v1/completions` accepts the same sampling 
 > **Adapter selection**: `lora_adapter` (a dotLLM extension, not part of the OpenAI surface)
 > selects a registered LoRA adapter for this request on `/v1/chat/completions` and
 > `/v1/completions`. Omit it, or send null, to run the base model. An unknown name is a `400`
-> (`param: "lora_adapter"`) that lists the loaded adapters. `GET /v1/lora` lists the registered
+> (`param: "lora_adapter"`) that lists the loaded adapters. A model that cannot apply adapters (see the
+> [support matrix](LORA.md#lora-support-matrix-and-the-no-silent-drop-rule-2108)) answers `400` with
+> `code: "lora_not_supported"` rather than running the base model. `GET /v1/lora` lists the registered
 > names. Adapters are registered at run time with `POST /v1/lora/load` (`{"name", "path"}`, a
 > HuggingFace PEFT directory with `adapter_config.json` + `adapter_model.safetensors`) and removed
 > with `DELETE /v1/lora/{name}`. Both admin routes need `--allow-lora-admin` (otherwise `403`). A

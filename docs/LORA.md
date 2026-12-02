@@ -94,6 +94,58 @@ Because the delta is linear, `LoraComposer.Compose` realises this by **rank-conc
 
 Constraints (current): stacked adapters must have **uniform site coverage** (every `(layer, projection)` targeted by one is targeted by all) and **F32 weights**. A single `--lora` bypasses composition entirely (so non-F32 single adapters are unaffected). GPU stacked-parity is validated by a separate env-gated test.
 
+## LoRA support matrix and the no-silent-drop rule (#2108)
+
+**Rule.** No model silently ignores an adapter. The adapter-aware `IModel.Forward` default (the 5-argument overload, which the 6- and 7-argument
+overloads, the mask overload and the default `ForwardBatch` all route through) used to forward to the adapter-less overload, so a model that
+overrode nothing ran the BASE model and returned plausible text from the wrong weights. It now throws `LoraNotSupportedException` (a
+`NotSupportedException`) on a non-null adapter. A model that applies adapters overrides the adapter-aware `Forward` and declares
+`IModel.SupportsRuntimeLora => true`; every other model refuses. `LoraAdmission.EnsureSupported` uses that flag to refuse **before any prefill**:
+
+| Surface | Behaviour on a model that cannot apply the adapter |
+|---|---|
+| Engine (`TextGenerator`) | throws `LoraNotSupportedException` before the prefill (no half-advanced KV cache). |
+| Server (`/v1/chat/completions`, `/v1/completions`, chunk-cache routes) | HTTP **400**, `error.type = invalid_request_error`, `error.code = lora_not_supported`, `error.param = lora_adapter`. No stack trace. |
+| CLI (`run --lora`) | one-line error on stderr, exit code 1, before any adapter file is read. This includes `--gpu-layers N --lora` on the Qwen3.5 hybrid, which used to surface an unhandled exception with a stack trace. |
+
+`LoraNeverSilentlyDroppedTests` enumerates every concrete `IModel` in the shipped assemblies by reflection, so a model added later is covered with no
+edit. Each model must either claim `SupportsRuntimeLora` AND override the adapter-aware `Forward`, or refuse a non-null adapter on every overload
+(5/6/7-argument, mask, `ForwardBatch`). The set of appliers is pinned: declaring support on a new model is a conscious change that must also update this table.
+
+**What applies, by model class and backend** (`applies` = adapter factors added after the base GEMM, never merged; `refuses` = `NotSupportedException`
+naming the model; `-` = the model has no implementation on that backend):
+
+| Model class (architectures) | CPU | CUDA | Vulkan |
+|---|---|---|---|
+| Dense host (`TransformerModel`, `CudaTransformerModel`, `VulkanTransformerModel`): Llama, Mistral, Phi, Qwen, Mixtral, QwenMoe, GraniteMoe, Granite, DeepSeek-V2/V3, Gemma family, SmolLM3, OLMo 2, gpt-oss, BitNet, MiMo, GLM-4.5 MoE, Flint, etc. | applies | applies | applies |
+| CUDA/CPU partial-offload split of the dense host (`HybridTransformerModel`, `--gpu-layers N`) | - | applies | - |
+| Qwen3.5+ dense hybrid (Bonsai 2 / 2.5) | applies | applies | applies |
+| Qwen3.5 / 3.6 MoE hybrid (`Qwen3MoeHybrid`) | applies, routed-expert projections only (see gap 1) | **refuses** (gap 2) | **refuses** |
+| Qwen 4 experimental (`Qwen4Exp`) | applies | - | **refuses** (CPU only, #845) |
+| Liquid LFM2-MoE (`Lfm2Moe`) | applies | **refuses** | **refuses** |
+| Liquid LFM3 | **refuses** | - | **refuses** |
+| Nemotron-H and Nemotron-H MoE | **refuses** | **refuses** | **refuses** |
+| Mamba-3 | **refuses** | **refuses** | **refuses** |
+| OVHcloud Olala | **refuses** | - | **refuses** |
+| Inkling 2 | **refuses** | - | **refuses** |
+| Qwen3.5 dense hybrid on a `--gpu-layers N` CUDA/CPU split (`HybridQwen3HybridDenseTransformerModel`) | - | **refuses** (run the model on one device) | - |
+| Multi-device pipeline (`CudaPipelineTransformerModel`, `VulkanPipelineTransformerModel`), `HybridVulkanCudaTransformerModel` | - | **refuses** | **refuses** |
+| Encoders (BERT / nomic-bert / EmbeddingGemma) | **refuses** | - | **refuses** |
+
+Which adapter *sites* a class applies (for example attention q/k/v/o and the dense FFN on the dense host; routed experts on MoE hosts; the Gated DeltaNet
+projections on the Qwen3.5 hybrid) is described per model in the sections above. A site an applying class does not implement is rejected where that class
+validates the adapter, except the documented gap below. The per-architecture site coverage of the dense GPU hosts for MLA and MoE layers was not
+re-audited in #2108.
+
+**Known gaps (recorded, not hidden).**
+
+1. `Qwen3MoeHybridTransformerModel` (CPU) applies only `mlp.experts.{j}.{gate,up,down}_proj`. An adapter entry for any other projection (GDN, full attention,
+   shared expert) is skipped without error, and `Qwen3MoeHybridLoraTests` asserts that. That is a partial application, not a refusal; it predates #2108 and
+   is the one place an adapter can still be partly ignored. Making it throw on unsupported sites is a behaviour change left for a decision.
+2. `CudaQwen3MoeHybridTransformerModel` **refuses** adapters. Its CPU sibling applies routed-expert LoRA, so under the cross-backend rule this is a parity gap:
+   CUDA routed-expert LoRA needs the per-expert delta kernels added to the grouped MoE path. The #2108 change turned a silent drop (its 7-argument `Forward`
+   discarded the adapter) into a loud refusal; implementing it is tracked separately.
+
 ## Qwen4-Exp CPU path (#845)
 
 `Qwen4ExpTransformerModel` applies a runtime adapter (never merged) after the base GEMM of: QSA `q_proj` (the FUSED `[q | gate]` projection, `2*heads*headDim` wide), `k_proj`, `v_proj`, `o_proj`; Gated-DeltaNet `in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`, `out_proj`; and routed-expert `mlp.experts.{j}.{gate,up,down}_proj` (through the shared MoE kernel). The GDN factors must be expressed in the GGUF layout the model consumes (value heads tiled, like the converted base weights); the PEFT loader still only maps `self_attn`/`mlp` names, so GDN adapters are built programmatically until a converter exists. The shared expert, router, hyper-connection mixers, QSA indexer, n-gram (PLE) branch, embeddings and LM head are not adaptable: an adapter entry for any of them, for a name on the wrong layer kind, or with a wrong shape is rejected before any compute (`NotSupportedException` / `ArgumentException` naming the site). `ForwardBatch` honours each request's own adapter (requests run sequentially). Verified by comparing against the same checkpoint with the adapter merged into the weights (`Qwen4ExpLoraTests`).
