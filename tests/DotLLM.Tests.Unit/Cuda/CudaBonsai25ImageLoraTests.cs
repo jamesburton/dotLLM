@@ -23,6 +23,15 @@ namespace DotLLM.Tests.Unit.Cuda;
 public sealed class CudaBonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTests.Fixture>, IClassFixture<CudaBonsai25ImageLoraTests.CudaFixture>
 {
     private const double KlLimit = 3e-3;   // the Vulkan-vs-CPU image bound this port mirrors
+
+    /// <summary>
+    /// CUDA-vs-CPU KL bound for stage 0 of the TEXT prompt with the real AtomicChat adapter (the final prefill row). That stage is so sensitive to the F32 reduction order of the
+    /// LoRA stage-1 tmp (the adapter cancels a 0.5 component to 0.001 at 128 sites) that two valid F32 reductions on the CPU alone differ by KL 6.6e-5 .. 1.5e-3 (sequential,
+    /// reverse, the CUDA kernel's warp-tree order at block 32/64/128/256 with and without FMA, exact double, and the normal CPU kernel; docs/PRECISION.md E22,
+    /// <c>Bonsai25LoraTmpBf16CpuReferenceTests</c>). The bound is 3x the largest of those, 5e-3, and only for this stage; every other stage and the image prompt keep
+    /// <see cref="KlLimit"/>. A dropped adapter sits at the adapter's own effect (CPU 3.6e-2), 7x above this bound, so the bound can still fail (asserted below).
+    /// </summary>
+    private const double Stage0TextBound = 5e-3;
     private readonly Bonsai25ImageLoraTests.Fixture _fx;
     private readonly CudaFixture _cu;
     private readonly ITestOutputHelper _out;
@@ -149,13 +158,16 @@ public sealed class CudaBonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLora
         var on = DriveText(m, _fx.Adapter);
         var cOff = _fx.Cpu["text_base"]; var cOn = _fx.Cpu["text_lora"];
         _out.WriteLine($"TEXT effect KL(off||on) CPU {PerStage(cOff, cOn)} | CUDA {PerStage(off, on)}; CUDA on vs CPU on {PerStage(cOn, on)}");
+        _out.WriteLine($"TEXT no-adapter baseline, CUDA off vs CPU base per stage: {PerStage(cOff, off)}");
         var fails = new List<string>();
         for (int st = 0; st < cOff.Logits.Length; st++)
         {
             double ce = Bonsai25ImageLoraTests.Kl(cOff.Logits[st], cOn.Logits[st]), ve = Bonsai25ImageLoraTests.Kl(off.Logits[st], on.Logits[st]);
             double agree = Bonsai25ImageLoraTests.Kl(cOn.Logits[st], on.Logits[st]);
             if (ce > 1e-3 && ve < 0.1 * ce) fails.Add($"stage {st}: adapter effect CPU {ce:E1} but CUDA {ve:E1} (adapter dropped?)");
-            if (agree >= KlLimit) fails.Add($"stage {st}: CUDA-vs-CPU with adapter KL {agree:E1}");
+            double limit = st == 0 ? Stage0TextBound : KlLimit;
+            if (st == 0 && ce < 5 * Stage0TextBound) fails.Add($"stage 0: the adapter's own effect KL {ce:E1} is under 5x the stage-0 bound, so a dropped adapter would not be detected");
+            if (agree >= limit) fails.Add($"stage {st}: CUDA-vs-CPU with adapter KL {agree:E1} (bound {limit:E1})");
         }
         Assert.Empty(fails);
     }

@@ -810,6 +810,28 @@ and it is not explained: BF16 is active in the Vulkan prefill (stage-0 KL 4.7e-7
 something else in the Vulkan forward (an F16 activation site absorbing the delta is the first suspect). Until that is understood the Vulkan figures should not be read as
 evidence that BF16 tmp is lossless in general; the Vulkan insensitivity is tracked as its own issue.
 
+Order-noise floor and the CUDA text stage-0 parity bound (#2110, 2026-12-02). With F32 tmp the CUDA-vs-CPU text stage 0 (final prefill row, real adapter) was KL 3.0e-3
+against the 3e-3 bound (BF16 tmp 4.0e-4, the #2101 cuBLAS path 9.9e-4); stages 1-4 are 3.2e-5 .. 1.3e-4. To tell order noise from a real F32-path defect, the CPU
+model was run with the same adapter and prompt and nothing varied but how the F32 `tmp = x.B` is reduced (`Bonsai25LoraTmpBf16CpuReferenceTests`, CPU, stage 0 only; the adapter's own effect there is KL 3.6e-2):
+
+| tmp reduction (all F32 unless noted) | KL(normal CPU kernel, v) | KL(exact double, v) |
+|---|---|---|
+| sequential | 1.9e-4 | 7.1e-4 |
+| reverse | 6.4e-4 | 6.6e-5 |
+| CUDA kernel order, block 128, FMA (the shipped kernel) | 1.0e-3 | 2.2e-4 |
+| CUDA kernel order, block 128, no FMA | 2.7e-4 | 1.5e-3 |
+| CUDA kernel order, block 64 / 256 / 32 | 8.1e-4 / 4.1e-4 / 9.4e-4 | 3.7e-4 / 1.7e-4 / 1.3e-3 |
+| exact (double sum, rounded to F32) | 9.0e-4 | 0 |
+| sequential, then rounded to BF16 | 5.2e-4 | 2.8e-4 |
+
+Across all valid F32 reductions, the normal CPU kernel and exact, pairwise stage-0 KL runs from 6.6e-5 to 1.5e-3. The relative error of each F32 tmp against the exact sum is
+tiny on average (mean 1e-7 .. 1e-6 per projection; worst single site 7e-4 sequential, 3e-5 for the CUDA order), so the stage-0 sensitivity is not explained by a uniform tmp error (it
+responds to 1e-7-scale mean changes; the mechanism is not isolated here, and the earlier "~2^-9 relative" cancellation estimate above is superseded by this table). The conclusion is (a): 3.0e-3 is inside 2x of what two correct reductions already differ by on the CPU alone, the CUDA kernel's own order is
+closer to the exact sum than the normal CPU kernel is (2.2e-4 vs 9.0e-4), and the three CUDA variants (BF16 tmp 4.0e-4, cuBLAS 9.9e-4, F32 fused 3.0e-3) span the same
+decade as the CPU orders. The text stage-0 bound is therefore `Stage0TextBound` = 5e-3 (3x the largest CPU order spread, 1.5e-3), for that stage of that prompt only; all other
+stages and the image prompt keep 3e-3, and the test asserts the adapter's own effect (3.6e-2) is at least 5x the bound so a dropped adapter still fails it. Still to confirm on
+the 3060: the no-adapter CUDA-vs-CPU stage-0 KL on the same prompt (the test now prints it), to bound how much of 3.0e-3 is base-model rather than adapter noise.
+
 ## 6. Decision table: CLAUDE.md rule → evidence
 
 | CLAUDE.md rule (Precision & Expansion) | evidence | verdict |

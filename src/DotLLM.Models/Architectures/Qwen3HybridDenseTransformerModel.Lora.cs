@@ -26,8 +26,20 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
 
     internal LoraMutant LoraMut { get; set; }
 
-    /// <summary>Measurement seam (#2110): 0 = the normal CPU delta, 1 = scalar delta with F32 tmp (control), 2 = scalar delta with the stage-1 tmp rounded to BF16 (RNE) like the GPU kernels.</summary>
+    /// <summary>
+    /// Measurement seam (#2110): 0 = the normal CPU delta; otherwise a scalar delta whose stage-1 <c>tmp</c> is reduced in a chosen order:
+    /// 1 sequential F32, 2 sequential F32 then rounded to BF16 (RNE), 3 the CUDA fused kernel's order (<see cref="LoraTmpEmuBlock"/> strided FMA partials, warp shuffle tree,
+    /// warp sums added in order), 4 exact (double accumulation, rounded to F32), 5 reverse sequential F32, 6 like 3 without FMA.
+    /// </summary>
     internal int LoraTmpEmulation { get; set; }
+
+    /// <summary>Block size of the emulated CUDA reduction (mode 3 / 6): 32, 64, 128 (the kernel's) or 256.</summary>
+    internal int LoraTmpEmuBlock { get; set; } = 128;
+
+    /// <summary>Per projection: max and mean relative error of the emulated F32 tmp against the exact double sum, and the mean |sum|/sum|terms| (cancellation).</summary>
+    internal Dictionary<string, (double MaxRel, double SumRel, double SumCancel, long N)> LoraTmpEmuStats { get; } = new();
+
+    private readonly Dictionary<(nint, nint), (float[] B, float[] A)> _loraEmuCache = new();
 
     private static float Bf16Rne(float v)
     {
@@ -45,23 +57,71 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
         _ => ((float*)h)[i],
     };
 
-    private void ApplyLoraTmpEmulated(float* x, LoraLayerWeights w, float* y, int seqLen, int inDim, int outDim, int rank, float scale)
+    private float EmuReduce(float* x, float[] b, long bOff, int n, int mode, out double exact, out double absSum)
     {
-        bool round = LoraTmpEmulation == 2;
+        double d = 0, ad = 0;
+        for (int i = 0; i < n; i++) { double pr = (double)b[bOff + i] * x[i]; d += pr; ad += Math.Abs(pr); }
+        exact = d; absSum = ad;
+        switch (mode)
+        {
+            case 4: return (float)d;
+            case 5: { float a = 0; for (int i = n - 1; i >= 0; i--) a += x[i] * b[bOff + i]; return a; }
+            case 3:
+            case 6:
+            {
+                int B = LoraTmpEmuBlock;
+                bool fma = mode == 3;
+                var part = new float[B];
+                for (int tid = 0; tid < B; tid++)
+                {
+                    float a = 0;
+                    for (int k = tid; k < n; k += B) a = fma ? MathF.FusedMultiplyAdd(b[bOff + k], x[k], a) : a + b[bOff + k] * x[k];
+                    part[tid] = a;
+                }
+                float sum = 0;
+                var v = new float[32];
+                var nv = new float[32];
+                for (int w = 0; w < B / 32; w++)
+                {
+                    for (int l = 0; l < 32; l++) v[l] = part[w * 32 + l];
+                    for (int o = 16; o > 0; o >>= 1)
+                    {
+                        for (int l = 0; l < 32; l++) nv[l] = v[l] + (l + o < 32 ? v[l + o] : v[l]);
+                        (v, nv) = (nv, v);
+                    }
+                    sum += v[0];
+                }
+                return sum;
+            }
+            default: { float a = 0; for (int i = 0; i < n; i++) a += x[i] * b[bOff + i]; return mode == 2 ? Bf16Rne(a) : a; }
+        }
+    }
+
+    private void ApplyLoraTmpEmulated(float* x, LoraLayerWeights w, float* y, int seqLen, int inDim, int outDim, int rank, float scale, string proj)
+    {
+        int mode = LoraTmpEmulation;
+        if (!_loraEmuCache.TryGetValue((w.BHandle, w.AHandle), out var wf))
+        {
+            var bf = new float[(long)rank * inDim]; for (long i = 0; i < bf.Length; i++) bf[i] = LoraW(w.BHandle, w.WeightDType, i);
+            var af = new float[(long)outDim * rank]; for (long i = 0; i < af.Length; i++) af[i] = LoraW(w.AHandle, w.ResolvedAWeightDType, i);
+            _loraEmuCache[(w.BHandle, w.AHandle)] = wf = (bf, af);
+        }
         var tmp = new float[rank];
+        bool fmaA = mode is 3;
         for (int t = 0; t < seqLen; t++)
         {
             for (int r = 0; r < rank; r++)
             {
-                float acc = 0;
-                for (int i = 0; i < inDim; i++) acc += x[(long)t * inDim + i] * LoraW(w.BHandle, w.WeightDType, (long)r * inDim + i);
-                tmp[r] = round ? Bf16Rne(acc) : acc;
+                tmp[r] = EmuReduce(x + (long)t * inDim, wf.B, (long)r * inDim, inDim, mode, out double exact, out double absSum);
+                double rel = exact == 0 ? 0 : Math.Abs(tmp[r] - exact) / Math.Abs(exact);
+                LoraTmpEmuStats.TryGetValue(proj, out var st);
+                LoraTmpEmuStats[proj] = (Math.Max(st.MaxRel, rel), st.SumRel + rel, st.SumCancel + (absSum == 0 ? 1 : Math.Abs(exact) / absSum), st.N + 1);
             }
             for (int o = 0; o < outDim; o++)
             {
                 float d = 0;
-                for (int r = 0; r < rank; r++) d += LoraW(w.AHandle, w.ResolvedAWeightDType, (long)o * rank + r) * tmp[r];
-                y[(long)t * outDim + o] += scale * d;
+                for (int r = 0; r < rank; r++) d = fmaA ? MathF.FusedMultiplyAdd(wf.A[(long)o * rank + r], tmp[r], d) : d + wf.A[(long)o * rank + r] * tmp[r];
+                y[(long)t * outDim + o] = fmaA ? MathF.FusedMultiplyAdd(scale, d, y[(long)t * outDim + o]) : y[(long)t * outDim + o] + scale * d;
             }
         }
     }
@@ -130,7 +190,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
         if (a.GetLayerWeights(layer, proj) is not { } w) return;
         float scale = a.Alpha / a.Rank;
         LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, false);
-        if (LoraTmpEmulation != 0) { ApplyLoraTmpEmulated(x, w, y, seqLen, inDim, outDim, a.Rank, scale); LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, true); return; }
+        if (LoraTmpEmulation != 0) { ApplyLoraTmpEmulated(x, w, y, seqLen, inDim, outDim, a.Rank, scale, proj); LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, true); return; }
         int passes = LoraMut == LoraMutant.ApplyTwice ? 2 : 1;
         for (int p = 0; p < passes; p++)
         {
