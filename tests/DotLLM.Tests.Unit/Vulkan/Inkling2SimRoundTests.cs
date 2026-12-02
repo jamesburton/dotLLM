@@ -18,7 +18,7 @@ public sealed class Inkling2SimRoundTests : IDisposable
     private float[] Round(uint fmt, float[] x)
     {
         var dev = _dev!;
-        using var k = new OlalaKernel(dev, Inkling2VulkanTests.SpvDir(), "inkling2_simround", 1, 4, fmt);
+        using var k = new OlalaKernel(dev, Inkling2VulkanTests.SpvDir(), "inkling2_simround", 1, 4, [fmt]);
         var b = dev.AllocateDeviceLocal(x.Length * 4L); dev.Upload(x, b);
         using (var sub = dev.CreateSubmitContext())
         {
