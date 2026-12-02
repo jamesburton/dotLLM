@@ -44,8 +44,8 @@
       "sha256": "ededc9fc0a8a6a8dd30914d107b2d2ce7674d789f1d05a1a481f240609aa6c23",
       "size_bytes": 7492338944,
       "license": "Apache-2.0",
-      "method": "Stock Prism PQ2_0-mtp base plus AtomicChat's rank-1 residual-projection LoRA (128 sites on ffn_down / ssm_out / attn_output, F32) applied at runtime, never merged. Authored for the unfolded input basis (GGUF metadata `prism.abliterate.basis`), which is the pre-rotation basis dotLLM applies adapters in; recommended scale 1.25 (the card). Verified on PQ2_0-mtp only (its card names the PTQ1_0 pack). The base MTP head is not used while the adapter is applied.",
-      "notes": "Measured in #2111 on PQ2_0-mtp: wikitext PPL -3.0% to -4.7% vs stock (paired t about -2.6 on Vulkan; CPU 6 windows t -1.2), KL(stock || variant) 0.083 and top-1 agreement 88.7% at ctx 512, 39/43 task eval (equal to stock), vision intact. The adapter removes its direction from the residual writers (mean |r.y| 0.51 -> 0.001). No MTP, so decode is plain: 18.7-19.0 tok/s vs 22.1-22.3 for stock with --no-mtp (-15%) and 37.9-38.2 for stock with MTP (Vulkan gfx1151, 128 greedy tokens). The base file is the stock one and no copy is made.",
+      "method": "Stock Prism PQ2_0-mtp base plus AtomicChat's rank-1 residual-projection LoRA (128 sites on ffn_down / ssm_out / attn_output, F32) applied at runtime, never merged. Authored for the unfolded input basis (GGUF metadata `prism.abliterate.basis`), which is the pre-rotation basis dotLLM applies adapters in; default scale 1.0, which removes the refusal direction exactly (mean |r.y| 0.513 -> 0.001); the card recommends 1.25, which over-ablates (pass `--lora <file>=1.25` to use it). Verified on PQ2_0-mtp only (its card names the PTQ1_0 pack). The base MTP head is not used while the adapter is applied.",
+      "notes": "Measured in #2111 on PQ2_0-mtp: wikitext PPL -3.7% to -4.7% vs stock (paired t -4.5 and -3.2 on Vulkan ctx 512 / 1024; CPU 6 windows -1.8), KL(stock || variant) 0.037 and top-1 agreement 92.8% at ctx 512, 39/43 task eval (equal to stock), vision intact. The card's 1.25 was also measured (KL 0.083, top-1 88.7%): it over-ablates. The adapter removes its direction from the residual writers (mean |r.y| 0.51 -> 0.001). No MTP, so decode is plain: 18.55-18.66 tok/s vs 21.6-22.3 for stock with --no-mtp (-16%) and 37.9-38.2 for stock with MTP (Vulkan gfx1151, 128 greedy tokens). The base file is the stock one and no copy is made.",
       "flags": [],
       "adapter": {
         "repo": "AtomicChat/Ternary-Bonsai-2.5-27B-Uncensored-LoRA-GGUF",
@@ -54,7 +54,7 @@
         "sha256": "0573a04fa75ffbf72282e5cff13ae95b05fe6598b653d296c6007cffdb82430d",
         "size_bytes": 8669280,
         "license": "Apache-2.0",
-        "scale": 1.25
+        "scale": 1.0
       }
     },
     {

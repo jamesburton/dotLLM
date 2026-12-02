@@ -123,7 +123,7 @@ public sealed class ModelAdapterVariantsTests : IDisposable
         Assert.Equal("ededc9fc0a8a6a8dd30914d107b2d2ce7674d789f1d05a1a481f240609aa6c23", atomic.Sha256);
         Assert.Equal("AtomicChat/Ternary-Bonsai-2.5-27B-Uncensored-LoRA-GGUF", atomic.Adapter!.Repo);
         Assert.Equal("0573a04fa75ffbf72282e5cff13ae95b05fe6598b653d296c6007cffdb82430d", atomic.Adapter.Sha256);
-        Assert.Equal(1.25f, atomic.Adapter.Scale);                                  // the card's recommended strength
+        Assert.Equal(1.0f, atomic.Adapter.Scale);                                   // 1.0 removes the direction exactly; the card's 1.25 over-ablates (James, 2026-12-02)
 
         var gyr = all[3];
         Assert.Equal("gyr0zepp/Ternary-Bonsai-2.5-27B-Ablation-LoRA-GGUF", gyr.Adapter!.Repo);

@@ -32,6 +32,8 @@ def main(argv):
     if len(args) != 4:
         sys.exit(__doc__)
     ref_path, arm_path, ctx, vocab = args[0], args[1], int(args[2]), int(args[3])
+    if self_check:
+        arm_path = ref_path
     ref = np.memmap(ref_path, dtype=np.float32, mode="r")
     arm = np.memmap(arm_path, dtype=np.float32, mode="r")
     per = ctx * vocab

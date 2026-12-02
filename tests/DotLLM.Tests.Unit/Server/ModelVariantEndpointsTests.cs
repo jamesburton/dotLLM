@@ -93,7 +93,7 @@ public sealed class ModelVariantEndpointsTests : IAsyncLifetime
         var entries = all.GetProperty("variants").EnumerateArray().ToArray();
         Assert.False(entries[0].TryGetProperty("adapter", out _));
         Assert.Equal("AtomicChat/Ternary-Bonsai-2.5-27B-Uncensored-LoRA-GGUF", entries[2].GetProperty("adapter").GetProperty("repo").GetString());
-        Assert.Equal(1.25, entries[2].GetProperty("adapter").GetProperty("scale").GetDouble());
+        Assert.Equal(1.0, entries[2].GetProperty("adapter").GetProperty("scale").GetDouble());
         Assert.EndsWith("+abliterated+atomicchat-lora", entries[2].GetProperty("adapter").GetProperty("model_id").GetString());
 
         var one = await Json(await _http.GetAsync($"/v1/models/variants?base={Uri.EscapeDataString(Base + ":PQ2_0-mtp")}"));
