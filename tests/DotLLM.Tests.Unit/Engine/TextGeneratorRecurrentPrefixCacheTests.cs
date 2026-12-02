@@ -886,6 +886,85 @@ public sealed class TextGeneratorRecurrentPrefixCacheTests
         public void Dispose() => inner.Dispose();
     }
 
+    // ── adapter variants (#2111): a model served as "base + adapter" applies its adapter on every path, and leaves nothing a base request could reuse ──
+
+    private sealed class StubAdapter : ILoraAdapter
+    {
+        public string Name => "stub";
+        public int Rank => 1;
+        public float Alpha => 1f;
+        public IReadOnlyList<string> TargetModules => ["down_proj"];
+        public LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, LoraRegion region = LoraRegion.Any) => null;
+        public bool IsCompatible(ModelConfig baseConfig) => true;
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public void DefaultAdapter_IsAppliedToEveryForward_OfBothGenerationPaths_AndNeverWithoutOne()
+    {
+        var (cached, plain, model) = Build();
+        var adapter = new StubAdapter();
+        cached.DefaultAdapter = adapter;
+
+        cached.Generate(Prompt(30), Opts);
+        Assert.NotEmpty(model.Adapters);
+        Assert.All(model.Adapters, a => Assert.Same(adapter, a));
+
+        model.Adapters.Clear();
+        var streamed = cached.GenerateStreamingTokensAsync(Prompt(31), Opts).ToBlockingEnumerable().ToList();
+        Assert.NotEmpty(streamed);
+        Assert.NotEmpty(model.Adapters);
+        Assert.All(model.Adapters, a => Assert.Same(adapter, a));
+
+        // The control: the same model through a generator that was NOT given a default adapter carries none (so the assertions above can fail).
+        model.Adapters.Clear();
+        plain.Generate(Prompt(32), Opts);
+        Assert.NotEmpty(model.Adapters);
+        Assert.All(model.Adapters, Assert.Null);
+    }
+
+    [Fact]
+    public void DefaultAdapter_RefusesAGenerationSession_RatherThanAnswerFromTheBaseModel()
+    {
+        var (cached, _, _) = Build();
+        cached.DefaultAdapter = new StubAdapter();
+        Assert.Throws<NotSupportedException>(() => cached.CreateSession(Opts, new DotLLM.Engine.CacheProvenanceTag("m", "t", "p", "a", "k")));
+    }
+
+    [Fact]
+    public void AnAdapterRequest_LeavesNoRecurrentCheckpoint_ThatALaterBaseRequestCouldRestore()
+    {
+        // The agent policy checkpoints at the conversation's save point and at the end of its reply. State computed WITH an adapter is not the
+        // base model's state for the same tokens, so an adapter request must leave nothing behind: a later request without the adapter would
+        // restore adapter-conditioned state and skip prefill it must run (the cache is keyed by tokens, not by adapter).
+        var (cached, _, model) = Build(snapshots: WithPolicy(DotLLM.Engine.PromptCache.PrefixCachePolicy.Agent));
+        int[] h = Run(1000, 150);
+        var opts = HintedOpts with { SavePointPrefix = string.Join(",", h) };
+        string text = string.Join(",", [.. h, .. Run(2000, 40), .. G]);
+
+        cached.Generate(text, opts, adapter: new StubAdapter());
+        Assert.Equal(0, cached.RecurrentPrefixStatistics.Entries);                       // the adapter request left no entry at all
+        model.Calls.Clear();
+        var baseRequest = cached.Generate(string.Join(",", [.. h, .. Run(3000, 40), .. G]), opts);
+
+        Assert.Equal(0, baseRequest.Timings.CachedTokenCount);
+    }
+
+    [Fact]
+    public void WithoutAnAdapter_TheSameSavePointRequest_DoesLeaveACheckpoint_SoTheAdapterTestAboveCanFail()
+    {
+        // The control for the test above: the identical scenario with no adapter DOES reuse the save point (150 tokens), so "0 cached" there
+        // is the adapter guard at work and not an artefact of the fixture.
+        var (cached, _, model) = Build(snapshots: WithPolicy(DotLLM.Engine.PromptCache.PrefixCachePolicy.Agent));
+        int[] h = Run(1000, 150);
+        var opts = HintedOpts with { SavePointPrefix = string.Join(",", h) };
+
+        cached.Generate(string.Join(",", [.. h, .. Run(2000, 40), .. G]), opts);
+        var branch = cached.Generate(string.Join(",", [.. h, .. Run(3000, 40), .. G]), opts);
+
+        Assert.True(branch.Timings.CachedTokenCount > 0);
+    }
+
     private sealed class CsvTokenizer : ITokenizer
     {
         public int VocabSize => Vocab;
@@ -942,9 +1021,12 @@ public sealed class TextGeneratorRecurrentPrefixCacheTests
         public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d) => Core(t, p, d, null);
         public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, IKvCache? kv) => Core(t, p, d, kv);
         public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, IKvCache? kv, bool last) => Core(t, p, d, kv);
-        public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, IKvCache? kv, ILoraAdapter? a) => Core(t, p, d, kv);
-        public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, IKvCache? kv, ILoraAdapter? a, IMtpState? m) => Core(t, p, d, kv);
-        public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, IKvCache? kv, ILoraAdapter? a, IMtpState? m, bool last) => Core(t, p, d, kv);
+        public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, IKvCache? kv, ILoraAdapter? a) { Adapters.Add(a); return Core(t, p, d, kv); }
+        public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, IKvCache? kv, ILoraAdapter? a, IMtpState? m) { Adapters.Add(a); return Core(t, p, d, kv); }
+        public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, IKvCache? kv, ILoraAdapter? a, IMtpState? m, bool last) { Adapters.Add(a); return Core(t, p, d, kv); }
+
+        /// <summary>The adapter each adapter-carrying Forward received (null = none), in order.</summary>
+        public List<ILoraAdapter?> Adapters { get; } = [];
 
         public string PrefixSnapshotIdentity => "history-model-fixed-config";
         public bool SupportsPrefixSnapshotStorage(RecurrentPrefixSnapshotStorage storage) => storage == RecurrentPrefixSnapshotStorage.Host;

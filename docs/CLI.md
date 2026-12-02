@@ -280,7 +280,7 @@ Also available as the top-level [`dotllm list`](#dotllm-list).
 <!-- BEGIN options:model list -->
 | Option | Default | Env | Description |
 |---|---|---|---|
-| `--json` | off |  | Print one JSON object {"version": 1, "models": array, "profiles": array} instead of tables (model: repo, filename, quant, size_bytes, path, downloaded_at, variant: the variants-index tag recorded at pull time, null for stock). Nothing else is written to stdout. |
+| `--json` | off |  | Print one JSON object {"version": 1, "models": array, "profiles": array} instead of tables (model: repo, filename, quant, size_bytes, path, downloaded_at, variant: the variants-index tag recorded at pull time, null for stock, or '<tag> (adapter)' for the LoRA adapter file of a base + adapter variant; adapter_variants: id, variant, base, quant, base_path, adapter_path and scale of each downloaded base + LoRA adapter variant). Nothing else is written to stdout. |
 | `--paths` | off |  | Add a Path column (full file path) to the model table. Always present in --json output. |
 <!-- END options:model list -->
 
@@ -404,7 +404,7 @@ dotllm list --json           # {"version":1,"models":[{repo,filename,quant,size_
 <!-- BEGIN options:list -->
 | Option | Default | Env | Description |
 |---|---|---|---|
-| `--json` | off |  | Print one JSON object {"version": 1, "models": array, "profiles": array} instead of tables (model: repo, filename, quant, size_bytes, path, downloaded_at, variant: the variants-index tag recorded at pull time, null for stock). Nothing else is written to stdout. |
+| `--json` | off |  | Print one JSON object {"version": 1, "models": array, "profiles": array} instead of tables (model: repo, filename, quant, size_bytes, path, downloaded_at, variant: the variants-index tag recorded at pull time, null for stock, or '<tag> (adapter)' for the LoRA adapter file of a base + adapter variant; adapter_variants: id, variant, base, quant, base_path, adapter_path and scale of each downloaded base + LoRA adapter variant). Nothing else is written to stdout. |
 | `--paths` | off |  | Add a Path column (full file path) to the model table. Always present in --json output. |
 <!-- END options:list -->
 
