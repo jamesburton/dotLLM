@@ -51,7 +51,7 @@ public enum Inkling2ActFormat
 /// <param name="ActivationF16">Store activations as F16 (the <c>_f16act</c> shaders; the default since #2075, <c>false</c> = BF16). Ignored when <paramref name="ActivationF32"/> is set.</param>
 /// <param name="F32ImageChunks">
 /// Opt-in: a prefill chunk that carries image rows runs with F32 activation scratch (a second scratch set, allocated on the first such chunk) while text chunks and decode keep the base format.
-/// Nothing activation-typed is carried between chunks (the conv state is BF16 in every arm, the KV is F16), so the switch is per chunk.
+/// Nothing activation-typed is carried between chunks (the conv state has one format per model, BF16 by default or F16 with <paramref name="ConvStateF16"/>, and the KV is F16), so the switch is per chunk.
 /// </param>
 /// <param name="ConvStateF16">
 /// Store the carried short-conv state (and the verify-row snapshots) as F16 instead of BF16 (#2084). <c>null</c> = the default for the activation format (<see cref="UsesF16ConvState"/>). One format per model: the state
@@ -95,9 +95,11 @@ public sealed record Inkling2VulkanOptions(bool ActivationF32 = false, Inkling2K
                 "f32" => o with { ActivationF32 = true },
                 _ => throw new ArgumentException($"DOTLLM_INKLING2_ACT='{act}': expected f16, bf16 or f32."),
             };
-        // DOTLLM_INKLING2_CONV_STATE=f16|bf16: storage of the carried short-conv state (#2084). Unset = the default for the activation format. (The CPU reference also accepts f32; the Vulkan model has no F32 state.)
+        // DOTLLM_INKLING2_CONV_STATE=f16|bf16: storage of the carried short-conv state (#2084). Unset = the default for the activation format. (The CPU reference also accepts f32; on Vulkan f32 is ignored with a warning, the model has no F32 state.)
         string? cs = Environment.GetEnvironmentVariable("DOTLLM_INKLING2_CONV_STATE");
-        if (!string.IsNullOrEmpty(cs))
+        if (cs is not null && cs.Equals("f32", StringComparison.OrdinalIgnoreCase))
+            Console.Error.WriteLine("[dotLLM.Vulkan] DOTLLM_INKLING2_CONV_STATE=f32 is a CPU A/B setting; the Vulkan Inkling 2 model has no F32 conv state, keeping the default (issue #2084).");
+        else if (!string.IsNullOrEmpty(cs))
             o = o with
             {
                 ConvStateF16 = cs.ToLowerInvariant() switch
@@ -120,7 +122,7 @@ public sealed record Inkling2VulkanOptions(bool ActivationF32 = false, Inkling2K
 /// <remarks>
 /// <para><b>Precision (user rulings 2026-11-26 and 2026-11-28).</b> Stored activations are F16 since #2075 (BF16 was the first ruling; <c>DOTLLM_INKLING2_ACT=bf16</c> restores it; the largest activation measured
 /// is 453 against F16's 65,504, docs/INKLING2.md 12c, and a non-finite logit throws, see <see cref="Inkling2ActFormat"/>) and every kernel accumulates and reduces in F32 registers / shared memory,
-/// rounding once on store. KV is F16 (q8_0 evaluated, <see cref="Inkling2KvFormat"/>); the short-conv state is BF16; the loop-controller matrices are BF16
+/// rounding once on store. KV is F16 (q8_0 evaluated, <see cref="Inkling2KvFormat"/>); the short-conv state is BF16 (F16 opt-in, <see cref="Inkling2VulkanOptions.ConvStateF16"/>); the loop-controller matrices are BF16
 /// (converted once at load from the GGUF's F32: 57 MB). Quantized weights run quantized: NVFP4 expert banks (with their per-expert F32 scale) and Q8_0 matrices
 /// are read in place by the kernels (decoded in registers); the router, norm gains, queries, clips and conv taps are the GGUF's own F32 vectors, uploaded
 /// verbatim. Nothing is widened. The only F32 stored on the device are those weight vectors and the logits.</para>
@@ -230,7 +232,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     /// <summary>Bytes of the loop-controller matrices as stored on the device (BF16; the GGUF's F32 original is 113.7 MB).</summary>
     public long LoopControllerBytes => _controllerBytes;
 
-    /// <summary>Bytes of the four short-conv states of all slots (BF16; constant in the sequence length).</summary>
+    /// <summary>Bytes of the four short-conv states of all slots (BF16, or F16 with the opt-in; constant in the sequence length).</summary>
     public long ConvStateBytes => _convBytes;
 
     /// <summary>Allocated K/V bytes right now (local slots: the flat ring; global slots: the current capacity).</summary>
@@ -645,7 +647,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         Run(kout, 1u << 5, [(uint)_H, (uint)curOff, (uint)msgOff, F(_eps)], (uint)T, 1, 1, cur, _msg, _gainPre, _forgetPre, gamma, dst);
     }
 
-    // snapOff >= 0: also record the verify window (old state + the T inputs, BF16) at that element offset of the snapshot buffer (row snapshots, #2046). The snapshot
+    // snapOff >= 0: also record the verify window (old state + the T inputs, in the conv-state format) at that element offset of the snapshot buffer (row snapshots, #2046). The snapshot
     // buffer is bound as a read (not tracked as a write): every conv writes its own disjoint region and nothing reads it inside the forward.
     private void Conv(VulkanDevice.Buffer x, VulkanDevice.Buffer w, VulkanDevice.Buffer? dyn, VulkanDevice.Buffer state, VulkanDevice.Buffer? add, VulkanDevice.Buffer y, int channels, int T, long snapOff = -1)
     {

@@ -481,7 +481,7 @@ public unsafe class Inkling2VulkanDSparkKernelTests : IDisposable
     /// <summary>Compiles the F32-activation conv shader with its source text edited (a mutant), into a fresh directory; null when glslc is unavailable.</summary>
     private static string? CompileConvMutant(string find, string replace)
     {
-        string src = File.ReadAllText(Path.Combine(ShadersDir(), "inkling2_conv.glsl"));
+        string src = File.ReadAllText(Path.Combine(ShadersDir(), "inkling2_conv.glsl")).ReplaceLineEndings("\n");
         Assert.Contains(find, src);
         string dir = Path.Combine(Path.GetTempPath(), "conv-mutant-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);

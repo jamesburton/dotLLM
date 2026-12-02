@@ -62,7 +62,7 @@ public sealed class Inkling2VulkanConvStateF16Tests : IDisposable
     /// <summary>Compiles the conv shader (arm: <c>f32act</c> or <c>f16act</c>) with its source edited (a mutant) into a fresh directory; null when glslc is unavailable.</summary>
     private static string? CompileMutant(string arm, string find, string replace)
     {
-        string src = File.ReadAllText(Path.Combine(ShadersDir(), "inkling2_conv.glsl"));
+        string src = File.ReadAllText(Path.Combine(ShadersDir(), "inkling2_conv.glsl")).ReplaceLineEndings("\n");
         Assert.Contains(find, src);
         string dir = Path.Combine(Path.GetTempPath(), "conv16-mutant-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
