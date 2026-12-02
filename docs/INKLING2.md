@@ -108,7 +108,7 @@ input-dependent taps `sum_lag x[t-lag] * d[head][lag]` (`d` = `*_conv_proj . inp
 | norms, `*_res_query`, `*_conv`, `*_clip`, `attn_rel_bias`, `exp_probs_b` | F32 (~5 MB total) | in place; the converter forces these F32 (`tensor_force_quant`) |
 | loop controllers (`loop_msg_query`, `ctrl_down/gain/forget`) | **F32, 113.7 MB** | **BF16 by default** (user ruling 2026-11-26): converted once at load (56.8 MB). `Inkling2Options.LoopController` / `DOTLLM_INKLING2_LOOP_CONTROLLER` keep F32 (in place), Q8_0 and F16 as A/B overrides. `loop_msg_query` is widened to F32 per visit into native scratch (4 x 2304 floats) |
 | KV history | — | F16 (llama.cpp default KV type); K is L2-clipped to 22.6 and V RMS-normed, so the range is safe |
-| conv state | — | **BF16 by default** (user ruling 2026-11-26; F16 is ruled out and removed). F32 stays as an A/B override (`DOTLLM_INKLING2_CONV_STATE`); 3.8 MB at F32 for all 48 slots |
+| conv state | — | **BF16 by default** (user ruling 2026-11-26). F32 stays as a CPU A/B override and F16 is an opt-in measurement switch on both backends (`DOTLLM_INKLING2_CONV_STATE=f32|bf16|f16`; Vulkan: `f16|bf16`, `f32` ignored with a warning; #2084, section 16a, not the default); 3.8 MB at F32 for all 48 slots |
 | activations | — | F32 transient scratch inside a forward call (the CPU kernels take F32 activations), held in **native** 64-byte-aligned arenas (`Inkling2Scratch`; bump allocation, rewound per layer visit, pooled per model, freed on `Dispose`); nothing wider than the GGUF tensors is stored |
 
 **Known bounded expansion.** `loop_msg_query` is stored BF16 but widened to F32 per core visit (pass > 0) into native scratch for the depth-mix dot: 4 x 2304 x 4 B = 36,864 B transient per visit, 24 visits per call, never resident. Reading the BF16 rows directly in the dot is a follow-up.
@@ -927,3 +927,23 @@ The 8K pair drifted between its forward and reverse halves (every reverse number
 | op level, `MarkovHead_F16Logits_MatchesReferenceWalk` (n = 3, 7) | | worst normalised error 8.6e-4 (F16 storage), chain equals the double reference |
 
 The Markov head updates the logits in place, but each row is read once (the walk depends on the argmax chain only, never on a stored column), so the F16 rounding of the base logit can only change a token through a near-tie; there were none in 594 + 177 rows. F16 is therefore the default. **Can the parity test fail?** Two coarser stores were substituted into the base-logit read of `inkling2_dspark_markov_logits_f16` (shader copies loaded through `DOTLLM_INKLING2_SPV_OVERRIDE`, tracked `.spv` untouched): (a) a 4-bit mantissa: oracle drafts 568/594 equal to F32 (92.6% vs llama.cpp), probes 172/177, max column error 10.9: both tests fail, also with the original thresholds; (b) a BF16 truncation (7-bit mantissa, steps of 0.06 at |x| 16-32): oracle drafts 589/594 equal, probes 176/177, max column error 7.2, mean 2.4e-2, greedy identity still 8/8. **The first version of the tests passed (b)** (bounds of 'agreement > 0.99'), which is a finding: argmax agreement on 594 + 177 rows is too coarse to tell F16 from BF16-truncated. The tests now require 594/594 equal draft tokens and a column error bound (max < 0.05, mean < 0.01; F16 measures 2.6e-2 and 6.1e-3), and both fail (b). Not evaluated as arms of their own: BF16 logits and 8-bit logits.
+
+## 16a. F16 conv state under F16 activations: trial, NOT adopted (issue #2084)
+
+Question: with F16 activations (#2075) the BF16 conv state costs a real F16 -> BF16 rounding of the carried history (#2065), which the 12c same-head A/B blamed for the 254-row passage regression (F16 4.59e-3 vs-F32 against BF16 2.26e-3).
+Trial: `DOTLLM_INKLING2_CONV_STATE=f16` (Vulkan, `Inkling2VulkanOptions.ConvStateF16`; `ST_F16` spec constant of `inkling2_conv`, state and verify-row snapshots as IEEE half, same 2 bytes per value; CPU reference: `Inkling2ConvStateStorage.F16`, the same env var, `f16`).
+With F16 activations the state format equals the activation format, so the in-batch rounding is the identity and the state is lossless. Default unchanged (`DefaultConvStateF16WithF16Act = false`).
+
+Same instrument as 12c (`Llm_Arms_Kl`, Strix, NVFP4, F16 KV, 32-token calls, one run per arm, 2026-12-02; arms `f16` = F16 acts + BF16 state = the shipped default, `f16c16` = F16 acts + F16 state). KL x1e-3:
+
+| arm | image NF13 mean 80 / 190x110 / 640 (mean) | image oracle 80 / 190x110 / 640 | passage 254 rows: oracle, vs-F32 | wikitext c1280 639 rows: oracle, vs-F32 |
+|---|---|---|---|---|
+| F32 | 0 | 2.01 / 4.89 / 3.46 | 3.39, 0 | 1.71, 0 |
+| BF16 | 2.09 / 7.73 / 4.87 (4.90) | 4.85 / 6.62 / 5.35 | 4.12, 2.11 | 1.80, 1.31 |
+| F16, BF16 state (default) | 0.13 / 1.23 / 1.16 (0.84) | 2.17 / 4.30 / 4.52 | 5.00, 4.78 | 1.97, 0.79 |
+| F16, F16 state | 0.77 / 0.80 / 1.64 (1.07) | 2.81 / 4.36 / 5.31 | 4.46, 4.40 | 1.60, 0.80 |
+
+Reading: the F16 state does NOT close the passage gap (4.78 -> 4.40 against BF16's 2.11; greedy mismatches 8/384 either way, 0 confident), leaves wikitext unchanged (0.79 / 0.80) and is not better on images (NF13 0.84 -> 1.07, within the run-to-run swing of a few 1e-4 to 1e-3 that 12a documents). Since the F16-state arm carries no conv rounding at all, the passage regression is therefore NOT (only) the BF16 conv-history rounding that 12c isolated; the remaining gap against BF16 on those tail rows is F16 activation storage itself. Decision: no default change; the switch stays for measurement.
+(The image "all-prompt-rows" columns in the raw log are dominated by a few non-comparable rows and were not used.)
+
+Gates: op level (`Inkling2VulkanConvStateF16Tests`, 16 cases, all pass): F16-state conv equals the CPU reference with F16 storage over two chained calls (|x| up to 300, dyn / residual); the state store equals .NET `Half` over the 2.75 M-input #2075 fixture; 8 rows equal 8 single rows bit for bit in both state formats; with F16 acts over the F16 state the in-batch rounding is the identity (removing it changes nothing), over the BF16 state it is required (removing it changes outputs). Mutants, all killed: truncation, ties-up, overflow boundary, NaN not special-cased, history unrounded (F32 arm, F16 acts + BF16 state), store ignoring the state format. Overflow margin: conv inputs are the activations (max 269, 243x), identical to the activation margin. Not run on the real model: chunk/row-invariance KL 0 and DSpark drafter parity with `f16c16` (moot while it is not the default).

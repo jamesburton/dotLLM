@@ -68,7 +68,7 @@ public sealed class Inkling2VulkanTests
         int[] pos = Enumerable.Range(0, ids.Length).ToArray();
         var cpuTrace = new Dictionary<string, float[]>();
         float[] cpuLogits;
-        using (var cpu = Inkling2TransformerModel.LoadFromGguf(file, cfg, ThreadingConfig.Auto))
+        using (var cpu = Inkling2TransformerModel.LoadFromGguf(file, cfg, ThreadingConfig.Auto, new Inkling2Options()))   // explicit defaults: the env var DOTLLM_INKLING2_CONV_STATE must not move one side only (#2084)
         {
             cpu.Trace = (name, data, r, c) => { if (name == "embed" || name == "result_norm" || name.StartsWith("pass")) cpuTrace[name] = data.ToArray(); };
             using var t = cpu.Forward(ids, pos, -1);

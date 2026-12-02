@@ -11,8 +11,14 @@ public enum Inkling2ConvStateStorage
     /// <summary>IEEE single precision (llama.cpp's recurrent-state type; the A/B reference arm only).</summary>
     F32,
 
-    /// <summary>bfloat16 (the default; user ruling 2026-11-26: F16 is ruled out, its 5-bit exponent cannot hold the range, KL 5.65e-3 vs 3.91e-3).</summary>
+    /// <summary>bfloat16 (the default; user ruling 2026-11-26: F16 was ruled out for F32 activations, KL 5.65e-3 vs 3.91e-3).</summary>
     BF16,
+
+    /// <summary>
+    /// IEEE half (#2084): the trial for the Vulkan F16-activation path, where the BF16 state costs a real F16 -> BF16 rounding step. Revises the 2026-11-26 ruling for that case only; measured max conv
+    /// value 269 against 65,504. On the CPU reference (F32 activations) it is an opt-in arm, round to nearest even, overflow to infinity.
+    /// </summary>
+    F16,
 }
 
 /// <summary>
@@ -43,6 +49,7 @@ internal sealed class Inkling2ConvState : IDisposable
     private float Load(int i) => _storage switch
     {
         Inkling2ConvStateStorage.F32 => _f32!.Span[i],
+        Inkling2ConvStateStorage.F16 => (float)BitConverter.UInt16BitsToHalf(_u16!.Span[i]),
         _ => BitConverter.Int32BitsToSingle(_u16!.Span[i] << 16),
     };
 
@@ -51,9 +58,20 @@ internal sealed class Inkling2ConvState : IDisposable
         switch (_storage)
         {
             case Inkling2ConvStateStorage.F32: _f32!.Span[i] = v; break;
-            default: _u16!.Span[i] = ToBf16(v); break;
+            default: _u16!.Span[i] = ToStateBits(v); break;
         }
     }
+
+    /// <summary>The 16-bit word of <paramref name="v"/> in this state's format (BF16 or F16, both round to nearest even).</summary>
+    private ushort ToStateBits(float v) => _storage == Inkling2ConvStateStorage.F16 ? BitConverter.HalfToUInt16Bits((Half)v) : ToBf16(v);
+
+    /// <summary><paramref name="v"/> rounded through this state's format (identity for F32).</summary>
+    private float RoundThroughState(float v) => _storage switch
+    {
+        Inkling2ConvStateStorage.F32 => v,
+        Inkling2ConvStateStorage.F16 => (float)(Half)v,
+        _ => BitConverter.Int32BitsToSingle(ToBf16(v) << 16),
+    };
 
     /// <summary>Round-to-nearest-even float to bfloat16 bits (NaN stays NaN).</summary>
     internal static ushort ToBf16(float v)
@@ -90,8 +108,8 @@ internal sealed class Inkling2ConvState : IDisposable
             input.Slice(0, tokens * C).CopyTo(win.Slice(K1 * C, tokens * C));
             // Sequential decode reads every EARLIER input back out of the (BF16-rounded) state; only the current input is exact. Round the in-batch
             // history the same way so an N-row forward equals N single-row forwards bit for bit (speculative verify, #2039).
-            if (_storage == Inkling2ConvStateStorage.BF16 && RoundInBatchHistory)
-                for (int i = K1 * C; i < win.Length; i++) win[i] = BitConverter.Int32BitsToSingle(ToBf16(win[i]) << 16);
+            if (_storage != Inkling2ConvStateStorage.F32 && RoundInBatchHistory)
+                for (int i = K1 * C; i < win.Length; i++) win[i] = RoundThroughState(win[i]);
 
             if (RecordRows) RecordWindow(win, rows);
 
@@ -141,7 +159,7 @@ internal sealed class Inkling2ConvState : IDisposable
         {
             _snapU ??= new NativeBuffer<ushort>(n); _snapU.Grow(n);
             var d = _snapU.Span;
-            for (int i = 0; i < n; i++) d[i] = ToBf16(win[i]);   // window values are already BF16-exact: this is lossless
+            for (int i = 0; i < n; i++) d[i] = ToStateBits(win[i]);   // window values are already exact in the state format: this is lossless
         }
         _snapRows = rows;
     }
