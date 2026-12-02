@@ -761,14 +761,18 @@ Residual F32 cost (inventory V5): the partial scratch is still **allocated** at 
 passes, `numHeads x 256 x 256 x 4 B` = 8.4 MB at 32 query heads, one buffer for all layers; the v2 F16 pass uses about 0.66 MB of
 it. A separately sized F16 buffer when v2 is the only consumer is the follow-up.
 
-### E22 - LoRA stage-1 `tmp[rows, rank]`, F32 vs BF16 (#2110; James 2026-12-02: BF16 default, `DOTLLM_LORA_TMP=f32` opts out)
+### E22 - LoRA stage-1 `tmp[rows, rank]`, F32 vs BF16 (#2110; James 2026-12-02: F32 default as a measured rule-1 exception, `DOTLLM_LORA_TMP=bf16` opts in)
+
+**Decision (James, 2026-12-02): F32 `tmp` is the default on CUDA and Vulkan; this is a measured precision-rule-1 exception.** It is bounded at `rows * rank * 4` bytes
+(at most 512 KB: 4 B at decode with rank 1, 128 B at rank 32, 512 KB for a 4096-row prefill at rank 32), it costs no speed to keep (CUDA decode with an adapter 33.7 tok/s
+F32 vs 33.6 BF16), and BF16 is measurably lossy for cancelling adapters (CUDA KL 1.1e-3 image / 2.1e-3 text, CPU reference 3.4e-4). BF16 stays as the opt-in
+`DOTLLM_LORA_TMP=bf16`.
 
 The fused low-rank LoRA delta is two launches, `tmp[t, r] = sum_k B[r, k] x[t, k]` (K = in, 5,120 .. 17,408) then
 `y[t, m] += scale * sum_r A[m, r] tmp[t, r]`. The factors are F16 (read directly, widened in registers) and every sum accumulates in
-F32; the only stored partial is `tmp`. It is stored as **BF16** (round to nearest even, widened on read), `rows * rank * 2` bytes: 2 B at
-decode with rank 1, 64 B at rank 32, 256 KB for a 4096-row prefill at rank 32. BF16 rather than F16 because the 17k-term `x.B` sums can
-leave the F16 range; BF16 keeps the F32 exponent. F32 `tmp` is the control (`DOTLLM_LORA_TMP=f32`). F32-factor adapters (a measurement
-control on Vulkan) keep F32 `tmp`.
+F32; the only stored partial is `tmp`. It is stored as **F32** by default. The evaluated alternative, BF16 (round to nearest even, widened on read, opt-in
+`DOTLLM_LORA_TMP=bf16`), is `rows * rank * 2` bytes: 2 B at decode with rank 1, 64 B at rank 32, 256 KB for a 4096-row prefill at rank 32. BF16 rather than F16 because
+the 17k-term `x.B` sums can leave the F16 range; BF16 keeps the F32 exponent. F32-factor adapters (a measurement control on Vulkan) always keep F32 `tmp`.
 
 Vulkan arm (Strix 8060S, Bonsai 2.5 27B PQ2_0-mtp, same kernels except the `tmp` storage, teacher-forced over the F32 run's greedy tokens, 5 stages per
 cell; `Bonsai25LoraTmpPrecisionTests`). The real AtomicChat adapter is rank 1; the synthetic adapters are all-site, rank 16 / 32, so the `x.B` sums are
@@ -786,13 +790,13 @@ long and O(1):
 Reading: the worst cell is KL 2.8e-6 and |dlogit| 0.021; the loss is about 1e-5 of the adapter's own effect and three orders under the 3e-3
 Vulkan/CPU parity bound. The F32 rerun is bit-identical (noise floor 0), so every difference above is the BF16 rounding. Time: decode ms/token
 (medians of 4 alternated reps, one process) 58.7 F32 vs 59.0 BF16 at rank 1 and 74.8 vs 75.2 at rank 32 - no measurable change, the saving is
-bytes only (and the 2.5 KB .. 512 KB scratch). The Vulkan scratch is now allocated at the BF16 size, half the F32 bytes. 8-bit `tmp` (E4M3 or int8 with a
+bytes only (and the 2.5 KB .. 512 KB scratch). With BF16 opted in, the Vulkan and CUDA scratch is allocated at the BF16 size, half the F32 bytes. 8-bit `tmp` (E4M3 or int8 with a
 per-row scale) was not tried: at decode the whole scratch is 1-64 B (rank 1-32), so there is no byte to save, and an 8-bit store would add a scale pass
 and a 2^-4-class rounding to every site for no measurable gain.
 
 CUDA arm (RTX 3060, framework, head 6e5bf673; real checkpoint, AtomicChat rank-1 adapter, teacher-forced, BF16 tmp vs F32 tmp): image max KL **1.08e-3**, max |dlogit| 0.47;
 text max KL **2.13e-3**, max |dlogit| 0.39 (text per stage 2.1e-3 1.1e-4 2.0e-6 2.3e-7 1.2e-4); F32 rerun KL 0. That is about 1000x the Vulkan figures and near the 3e-3 parity
-bound. Decode time is the same (28.8 ms/token both), so on CUDA BF16 buys only bytes. **The default is under review.**
+bound. Decode time is the same (28.8 ms/token both), so on CUDA BF16 buys only bytes. **Resolved: F32 is the default (decision above).**
 
 Why CUDA and Vulkan differ (investigation, 2026-12-02). The CUDA kernel arithmetic is correct: the exact-RNE test, the one-hot packing test and the random-data
 bound test pass on the 3060, and `FusedKernel_Bf16Tmp_MatchesHostBf16Emulation_Elementwise` checks the output element by element against a host emulation on Bonsai
@@ -804,7 +808,7 @@ sits at 2.6e-4 .. 3.3e-4: the first stage is sensitive to relative errors of abo
 outlier channels carry cancellation), which is the size of one BF16 rounding (2^-9). Vulkan's 4.7e-7 at the same stage is therefore the outlier, not CUDA's figure,
 and it is not explained: BF16 is active in the Vulkan prefill (stage-0 KL 4.7e-7, not 0), the tmp rounding is the same RNE, so the low sensitivity must come from
 something else in the Vulkan forward (an F16 activation site absorbing the delta is the first suspect). Until that is understood the Vulkan figures should not be read as
-evidence that BF16 tmp is lossless in general.
+evidence that BF16 tmp is lossless in general; the Vulkan insensitivity is tracked as its own issue.
 
 ## 6. Decision table: CLAUDE.md rule → evidence
 
