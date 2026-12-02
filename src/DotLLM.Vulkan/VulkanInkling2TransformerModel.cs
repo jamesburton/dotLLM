@@ -51,15 +51,25 @@ public enum Inkling2ActFormat
 /// <param name="ActivationF16">Store activations as F16 (the <c>_f16act</c> shaders; the default since #2075, <c>false</c> = BF16). Ignored when <paramref name="ActivationF32"/> is set.</param>
 /// <param name="F32ImageChunks">
 /// Opt-in: a prefill chunk that carries image rows runs with F32 activation scratch (a second scratch set, allocated on the first such chunk) while text chunks and decode keep the base format.
-/// Nothing activation-typed is carried between chunks (the conv state is BF16 in every arm, the KV is F16), so the switch is per chunk.
+/// Nothing activation-typed is carried between chunks (the conv state has one format per model, BF16 by default or F16 with <paramref name="ConvStateF16"/>, and the KV is F16), so the switch is per chunk.
+/// </param>
+/// <param name="ConvStateF16">
+/// Store the carried short-conv state (and the verify-row snapshots) as F16 instead of BF16 (#2084). <c>null</c> = the default for the activation format (<see cref="UsesF16ConvState"/>). One format per model: the state
+/// outlives every chunk, so it cannot follow the per-chunk activation switch of <paramref name="F32ImageChunks"/>. Bytes are unchanged (2 per value). With F16 activations the in-batch rounding becomes the identity.
 /// </param>
 /// <param name="SimRound">
 /// STUDY ONLY (#2122): <c>class+class:f16|bf16</c>. Requires the F32 activation arm; after each store of the named classes an in-place kernel rounds the F32 buffer to that format, so exactly those stores behave as F16 / BF16
 /// storage while every other store stays F32. Classes: embed, resid (layer outputs and the post-attention residual), blk (block copies), mix, norm (attention-input and output norms), moein (MoE input norm + SITU hidden),
 /// moeout, qrg (q, relative, sink, gate), convin (K/V conv inputs and dyn taps), kvc (K/V conv outputs), attn (attention output), attnout (Wo output), ctrl (loop controller), all. Not for shipping.
 /// </param>
-public sealed record Inkling2VulkanOptions(bool ActivationF32 = false, Inkling2KvFormat Kv = Inkling2KvFormat.F16, int MaxChunk = 128, bool ActivationF16 = true, bool F32ImageChunks = false, string? SimRound = null)
+public sealed record Inkling2VulkanOptions(bool ActivationF32 = false, Inkling2KvFormat Kv = Inkling2KvFormat.F16, int MaxChunk = 128, bool ActivationF16 = true, bool F32ImageChunks = false, bool? ConvStateF16 = null, string? SimRound = null)
 {
+    /// <summary>True when the conv state is F16: the explicit <see cref="ConvStateF16"/>, else <see cref="DefaultConvStateF16WithF16Act"/>.</summary>
+    public bool UsesF16ConvState => ConvStateF16 ?? (BaseAct == Inkling2ActFormat.F16 && DefaultConvStateF16WithF16Act);
+
+    /// <summary>The default for F16 activations (#2084): see docs/INKLING2.md 16 for the measurement that sets it.</summary>
+    internal const bool DefaultConvStateF16WithF16Act = false;
+
     /// <summary>The base activation storage format of this configuration.</summary>
     public Inkling2ActFormat BaseAct => ActivationF32 ? Inkling2ActFormat.F32 : ActivationF16 ? Inkling2ActFormat.F16 : Inkling2ActFormat.Bf16;
 
@@ -90,6 +100,20 @@ public sealed record Inkling2VulkanOptions(bool ActivationF32 = false, Inkling2K
                 "f32" => o with { ActivationF32 = true },
                 _ => throw new ArgumentException($"DOTLLM_INKLING2_ACT='{act}': expected f16, bf16 or f32."),
             };
+        // DOTLLM_INKLING2_CONV_STATE=f16|bf16: storage of the carried short-conv state (#2084). Unset = the default for the activation format. (The CPU reference also accepts f32; on Vulkan f32 is ignored with a warning, the model has no F32 state.)
+        string? cs = Environment.GetEnvironmentVariable("DOTLLM_INKLING2_CONV_STATE");
+        if (cs is not null && cs.Equals("f32", StringComparison.OrdinalIgnoreCase))
+            Console.Error.WriteLine("[dotLLM.Vulkan] DOTLLM_INKLING2_CONV_STATE=f32 is a CPU A/B setting; the Vulkan Inkling 2 model has no F32 conv state, keeping the default (issue #2084).");
+        else if (!string.IsNullOrEmpty(cs))
+            o = o with
+            {
+                ConvStateF16 = cs.ToLowerInvariant() switch
+                {
+                    "f16" => true,
+                    "bf16" => false,
+                    _ => throw new ArgumentException($"DOTLLM_INKLING2_CONV_STATE='{cs}': expected f16 or bf16 for the Vulkan model."),
+                },
+            };
         // DOTLLM_INKLING2_ACT_F32_IMAGE_CHUNKS=1: prefill chunks that carry image rows run on an F32 scratch set (+49.6 MB at chunk 128, allocated on the first such chunk); text chunks and decode keep the base format.
         if (Environment.GetEnvironmentVariable("DOTLLM_INKLING2_ACT_F32_IMAGE_CHUNKS") == "1") o = o with { F32ImageChunks = true };
         return o;
@@ -103,7 +127,7 @@ public sealed record Inkling2VulkanOptions(bool ActivationF32 = false, Inkling2K
 /// <remarks>
 /// <para><b>Precision (user rulings 2026-11-26 and 2026-11-28).</b> Stored activations are F16 since #2075 (BF16 was the first ruling; <c>DOTLLM_INKLING2_ACT=bf16</c> restores it; the largest activation measured
 /// is 453 against F16's 65,504, docs/INKLING2.md 12c, and a non-finite logit throws, see <see cref="Inkling2ActFormat"/>) and every kernel accumulates and reduces in F32 registers / shared memory,
-/// rounding once on store. KV is F16 (q8_0 evaluated, <see cref="Inkling2KvFormat"/>); the short-conv state is BF16; the loop-controller matrices are BF16
+/// rounding once on store. KV is F16 (q8_0 evaluated, <see cref="Inkling2KvFormat"/>); the short-conv state is BF16 (F16 opt-in, <see cref="Inkling2VulkanOptions.ConvStateF16"/>); the loop-controller matrices are BF16
 /// (converted once at load from the GGUF's F32: 57 MB). Quantized weights run quantized: NVFP4 expert banks (with their per-expert F32 scale) and Q8_0 matrices
 /// are read in place by the kernels (decoded in registers); the router, norm gains, queries, clips and conv taps are the GGUF's own F32 vectors, uploaded
 /// verbatim. Nothing is widened. The only F32 stored on the device are those weight vectors and the logits.</para>
@@ -213,7 +237,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     /// <summary>Bytes of the loop-controller matrices as stored on the device (BF16; the GGUF's F32 original is 113.7 MB).</summary>
     public long LoopControllerBytes => _controllerBytes;
 
-    /// <summary>Bytes of the four short-conv states of all slots (BF16; constant in the sequence length).</summary>
+    /// <summary>Bytes of the four short-conv states of all slots (BF16, or F16 with the opt-in; constant in the sequence length).</summary>
     public long ConvStateBytes => _convBytes;
 
     /// <summary>Allocated K/V bytes right now (local slots: the flat ring; global slots: the current capacity).</summary>
@@ -381,6 +405,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     /// <inheritdoc/>
     public void ResetSequenceState()
     {
+        _simCall = 0;   // the study noise stream restarts with every sequence (#2122)
         foreach (var s in _slots)
         {
             _device.FillBufferSynchronous(s.KConv, 0); _device.FillBufferSynchronous(s.VConv, 0);
@@ -569,6 +594,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
 
     private static uint F(float f) => BitConverter.SingleToUInt32Bits(f);
 
+    private static readonly string[] SimClasses = ["embed", "resid", "blk", "mix", "norm", "moein", "moeout", "qrg", "convin", "kvc", "attn", "attnout", "ctrl"];
     private Dictionary<string, uint>? _sim;
     private float _simEps; private uint _simSeed; private int _simCall;
     private void InitSim()
@@ -576,19 +602,37 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         string? spec = _opt.SimRound;
         if (string.IsNullOrEmpty(spec)) return;
         if (_opt.BaseAct != Inkling2ActFormat.F32) throw new InvalidOperationException("SimRound needs the F32 activation arm.");
-        var parts = spec.Split(':');
-        string f = parts[1].ToLowerInvariant();
-        uint fmt = f switch { "f16" => 1u, "bf16" => 2u, "m10" => 3u, _ when f.StartsWith('n') => 4u, _ => throw new ArgumentException($"SimRound format '{parts[1]}'") };
-        if (fmt == 4u) { var ns = f[1..].Split('s'); _simEps = MathF.Pow(2f, -int.Parse(ns[0])); _simSeed = uint.Parse(ns[1]); }   // n<k>s<seed>: relative noise of +-2^-k
-        _sim = new Dictionary<string, uint>();
-        foreach (string c in parts[0].Split('+')) _sim[c.ToLowerInvariant()] = fmt;
+        _sim = ParseSimSpec(spec, out _simEps, out _simSeed);
     }
 
-    /// <summary>STUDY (#2122): rounds the whole F32 buffer <paramref name="buf"/> in place (idempotent over stale data) when class <paramref name="cls"/> is simulated.</summary>
-    private void Sim(string cls, VulkanDevice.Buffer buf)
+    /// <summary>Parses <c>class+class:format</c> (formats f16, bf16, m10, n&lt;k&gt;s&lt;seed&gt; = relative noise of +-2^-k) into class -> format code (1 f16, 2 bf16, 3 m10, 4 noise); throws on a missing ':' or an unknown class / format.</summary>
+    internal static Dictionary<string, uint> ParseSimSpec(string spec, out float eps, out uint seed)
+    {
+        eps = 0f; seed = 0;
+        var parts = spec.Split(':');
+        if (parts.Length != 2) throw new ArgumentException($"SimRound '{spec}': expected class+class:format (for example resid+norm:f16).");
+        string f = parts[1].ToLowerInvariant();
+        uint fmt = f switch { "f16" => 1u, "bf16" => 2u, "m10" => 3u, _ when f.StartsWith('n') => 4u, _ => throw new ArgumentException($"SimRound format '{parts[1]}': expected f16, bf16, m10 or n<k>s<seed>.") };
+        if (fmt == 4u)
+        {
+            var ns = f[1..].Split('s');
+            if (ns.Length != 2 || !int.TryParse(ns[0], out int k) || !uint.TryParse(ns[1], out seed)) throw new ArgumentException($"SimRound format '{parts[1]}': expected n<k>s<seed>.");
+            eps = MathF.Pow(2f, -k);
+        }
+        var map = new Dictionary<string, uint>();
+        foreach (string c in parts[0].Split('+'))
+        {
+            string cl = c.ToLowerInvariant();
+            if (cl != "all" && Array.IndexOf(SimClasses, cl) < 0) throw new ArgumentException($"SimRound class '{c}': expected one of all, {string.Join(", ", SimClasses)}.");
+            map[cl] = fmt;
+        }
+        return map;
+    }
+
+    /// <summary>STUDY (#2122): rounds exactly the <paramref name="count"/> F32 elements just written (from <paramref name="off"/>) in place, so no element is processed twice (noise would compound) when class <paramref name="cls"/> is simulated.</summary>
+    private void Sim(string cls, VulkanDevice.Buffer buf, long count, long off = 0)
     {
         if (_sim is null) return;
-        long off = 0, count = buf.Size / 4;
         if (!_sim.TryGetValue(cls, out uint fmt) && !_sim.TryGetValue("all", out fmt)) return;
         var k = Kernel("simround|" + fmt, "inkling2_simround", 1, 4, false, fmt);
         Run(k, 1u << 0, [(uint)count, (uint)off, _simSeed + (uint)(_simCall++ * 7919), F(_simEps)], (uint)((count + 255) / 256), 1, 1, buf);
@@ -638,7 +682,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         pc[0] = (uint)_H; pc[1] = (uint)T; pc[2] = (uint)nq; pc[3] = (uint)stack.Count; pc[4] = (uint)((long)_chunk * _H); pc[5] = (uint)curOff; pc[6] = F(1e-6f);
         for (int i = 0; i < stack.Count; i++) pc[7 + i] = (uint)stack[i];
         Run(k, 1u << 3, pc, (uint)T, 1, 1, _blk, cur, query, dst);
-        Sim(ReferenceEquals(dst, _msg) ? "ctrl" : "mix", dst);
+        Sim(ReferenceEquals(dst, _msg) ? "ctrl" : "mix", dst, (long)(ReferenceEquals(dst, _msg) ? 4 : nq) * T * _H);
     }
 
     /// <summary>The loop controller <paramref name="ctrl"/> on <paramref name="cur"/>, followed by the gain-ed RMS norm: <paramref name="dst"/> = norm((cur - tanh(forget) cur) + tanh(gain) msg).</summary>
@@ -650,17 +694,17 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         Gemv(loop.Down[ctrl], _gateIn, _g64, T);
         Gemv(loop.Gain[ctrl], _g64, _gainPre, T);
         Gemv(loop.Forget[ctrl], _g64, _forgetPre, T);
-        Sim("ctrl", _gateIn); Sim("ctrl", _g64); Sim("ctrl", _gainPre); Sim("ctrl", _forgetPre);
+        Sim("ctrl", _gateIn, (long)T * 2 * _H); Sim("ctrl", _g64, (long)T * loop.Down[ctrl].Out); Sim("ctrl", _gainPre, (long)T * loop.Gain[ctrl].Out); Sim("ctrl", _forgetPre, (long)T * loop.Forget[ctrl].Out);
         var kout = Kernel("ctrlout", "inkling2_ctrl_out", 6, 4);
         Run(kout, 1u << 5, [(uint)_H, (uint)curOff, (uint)msgOff, F(_eps)], (uint)T, 1, 1, cur, _msg, _gainPre, _forgetPre, gamma, dst);
     }
 
-    // snapOff >= 0: also record the verify window (old state + the T inputs, BF16) at that element offset of the snapshot buffer (row snapshots, #2046). The snapshot
+    // snapOff >= 0: also record the verify window (old state + the T inputs, in the conv-state format) at that element offset of the snapshot buffer (row snapshots, #2046). The snapshot
     // buffer is bound as a read (not tracked as a write): every conv writes its own disjoint region and nothing reads it inside the forward.
     private void Conv(VulkanDevice.Buffer x, VulkanDevice.Buffer w, VulkanDevice.Buffer? dyn, VulkanDevice.Buffer state, VulkanDevice.Buffer? add, VulkanDevice.Buffer y, int channels, int T, long snapOff = -1)
     {
         bool snap = snapOff >= 0;
-        var k = Kernel($"conv|{(dyn is null ? 0 : 1)}|{(add is null ? 0 : 1)}|{(snap ? 1 : 0)}", "inkling2_conv", 7, 6, true, dyn is null ? 0u : 1u, add is null ? 0u : 1u, snap ? 1u : 0u);
+        var k = Kernel($"conv|{(dyn is null ? 0 : 1)}|{(add is null ? 0 : 1)}|{(snap ? 1 : 0)}|{(_opt.UsesF16ConvState ? 1 : 0)}", "inkling2_conv", 7, 6, true, dyn is null ? 0u : 1u, add is null ? 0u : 1u, snap ? 1u : 0u, _opt.UsesF16ConvState ? 1u : 0u);
         Run(k, (1u << 3) | (1u << 5), [(uint)channels, (uint)T, (uint)_nkv, 0u, 0u, snap ? (uint)snapOff : 0u], (uint)((channels + 63) / 64), 1, 1,
             x, w, dyn ?? _dummy, state, add ?? _dummy, y, snap ? _snapBuf! : _dummy);
     }
@@ -876,7 +920,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             var rowsK = Kernel("embrows", "inkling2_embed_rows", 3, 1);
             Run(rowsK, 1u << 2, [(uint)H], (uint)Tc, 1, 1, _imgRows!, _imgSel!, _x0);
         }
-        Sim("embed", _x0);
+        Sim("embed", _x0, (long)Tc * H);
         TraceBuf("embed", _x0, Tc, H);
 
         var stack = new List<int>();
@@ -945,7 +989,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         // Output: depth mix with output_res_query, gain-ed RMS norm, LM head (unpadded rows only), final logit softcap.
         Mix(stack, cur, 0, _outputResQuery, queryBf16: false, 1, Tc, _mixed2);
         Rms(_mixed2, 0, _outputNorm, _n0, 0, Tc, _eps);
-        Sim("norm", _n0);
+        Sim("norm", _n0, (long)Tc * H);
         TraceBuf("result_norm", _n0, Tc, H);
         if (_tapState is { } tapSt)
         {
@@ -1022,16 +1066,17 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             n0 = _n0; n1 = _n1; n2 = _n2;
         }
 
-        Sim("norm", _n0); Sim("norm", _n1); Sim("norm", _n2);
+        Sim("norm", _n0, plane); Sim("norm", _n1, plane); Sim("norm", _n2, plane);
         // ── self-attention ──
         Gemv(lw.Wq, n0, _q, T); Gemv(lw.Wk, n1, _kRaw, T); Gemv(lw.Wv, n2, _vRaw, T);
         Gemv(lw.Rel, n0, _rel, T); Gemv(lw.Sink, n0, _sink, T); Gemv(lw.Gate, n0, _gateB, T);
         if (!lw.Local) { Gemv(lw.KConvProj!, n1, _kDyn, T); Gemv(lw.VConvProj!, n2, _vDyn, T); }
-        Sim("qrg", _q); Sim("qrg", _rel); Sim("qrg", _sink); Sim("qrg", _gateB); Sim("convin", _kRaw); Sim("convin", _vRaw); Sim("convin", _kDyn); Sim("convin", _vDyn);
+        Sim("qrg", _q, (long)T * _qW); Sim("qrg", _rel, (long)T * _nh * _relLen); Sim("qrg", _sink, (long)T * _nh); Sim("qrg", _gateB, (long)T * _qW); Sim("convin", _kRaw, (long)T * _kvW); Sim("convin", _vRaw, (long)T * _kvW);
+        if (!lw.Local) { Sim("convin", _kDyn, (long)T * _c.ConvKernel * _nkv); Sim("convin", _vDyn, (long)T * _c.ConvKernel * _nkv); }
         Conv(_kRaw, lw.KConv, lw.Local ? null : _kDyn, ss.KConv, null, _kc, _kvW, T, SnapOffset(slotIx, 0));
         Conv(_vRaw, lw.VConv, lw.Local ? null : _vDyn, ss.VConv, null, _vc, _kvW, T, SnapOffset(slotIx, 1));
 
-        Sim("kvc", _kc); Sim("kvc", _vc);
+        Sim("kvc", _kc, (long)T * _kvW); Sim("kvc", _vc, (long)T * _kvW);
         bool kvq8 = _opt.Kv == Inkling2KvFormat.Q8_0;
         uint ringCap = lw.Local ? (uint)_ringCap : 0u;
         var prep = Kernel($"qkprep|{(kvq8 ? 1 : 0)}", "inkling2_qkprep", 8, 12, true, kvq8 ? 1u : 0u);
@@ -1039,13 +1084,13 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             [(uint)T, (uint)pos0, ringCap, lw.Local ? 0u : 1u, F(_c.QkClip), F(_c.RelativeClip), F(_eps), F(_c.LogScaleFloor), F(_c.LogScaleAlpha), (uint)_nh, (uint)_nkv, (uint)_relLen],
             (uint)(_nh + 2 * _nkv + _nh), (uint)T, 1, _q, _rel, _kc, _vc, lw.QClip, lw.RelClip, ss.K!, ss.V!);
 
-        Sim("qrg", _q); Sim("qrg", _rel);
+        Sim("qrg", _q, (long)T * _qW); Sim("qrg", _rel, (long)T * _nh * _relLen);
         var attn = Kernel($"attn|{(kvq8 ? 1 : 0)}", "inkling2_attn", 8, 8, true, kvq8 ? 1u : 0u);
         Run(attn, 1u << 7, [(uint)T, (uint)pos0, (uint)_nh, (uint)_nkv, lw.Local ? 1u : 0u, (uint)_c.SlidingWindow, ringCap, (uint)lw.Extent],
             (uint)_nkv, (uint)T, 1, _q, _rel, _sink, _gateB, ss.K!, ss.V!, lw.RelBias, _attn);
-        Sim("attn", _attn);
+        Sim("attn", _attn, (long)T * _qW);
         Gemv(lw.Wo, _attn, _attnOut, T);
-        Sim("attnout", _attnOut);
+        Sim("attnout", _attnOut, plane);
 
         // The first layer of each block starts a new residual stream (its input joins the mixed blocks); the others add the residual (fused into the conv).
         if (ip % _c.AttnResBlockSize == 0)
@@ -1053,7 +1098,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             Conv(_attnOut, lw.PostConv, null, ss.AttnConv, null, _ffnInp, H, T, SnapOffset(slotIx, 2));
             int slotId = nextSlot++;
             Rms(cur, 0, null, _blk, (long)slotId * _chunk * H, T, 1e-6f);
-            Sim("blk", _blk);
+            Sim("blk", _blk, plane, (long)slotId * _chunk * H);
             stack.Add(slotId);
         }
         else
@@ -1061,26 +1106,26 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             Conv(_attnOut, lw.PostConv, null, ss.AttnConv, cur, _ffnInp, H, T, SnapOffset(slotIx, 2));
         }
 
-        Sim("resid", _ffnInp);
+        Sim("resid", _ffnInp, plane);
         // ── MoE ──
         Mix(stack, _ffnInp, 0, lw.FfnResQuery, queryBf16: false, 1, T, _mixed2);
         if (hasMsg) Control(_mixed2, 0, loop!, 3, lw.FfnNorm, _mn, T);
         else Rms(_mixed2, 0, lw.FfnNorm, _mn, 0, T, _eps);
 
-        Sim("moein", _mn);
+        Sim("moein", _mn, plane);
         var route = Kernel("route", "olala_moe_route", 5, 4);
         Run(route, (1u << 3) | (1u << 4), [(uint)H, (uint)_experts, (uint)_topk, F(_c.ExpertWeightsScale)], (uint)T, 1, 1, lw.Router, _mn, lw.ExpBias, _sel, _selW);
 
         string gt = lw.GateUpQt == QuantizationType.NVFP4 ? "nvfp4" : "q8_0", dt = lw.DownQt == QuantizationType.NVFP4 ? "nvfp4" : "q8_0";
         var up = Kernel($"moeup|{gt}|{(lw.GateUpScale is null ? 0 : 1)}", "inkling2_moe_gate_up_" + gt, 5, 5, true, lw.GateUpScale is null ? 0u : 1u);
         Run(up, 1u << 2, [(uint)_ff, (uint)H, (uint)_topk, F(_c.SituBeta), F(_c.SituLinearBeta)], (uint)_ff, (uint)(T * _topk), 1, lw.GateUp, _mn, _h, _sel, lw.GateUpScale ?? _dummy);
-        Sim("moein", _h);
+        Sim("moein", _h, (long)T * _topk * _ff);
         var down = Kernel($"moedown|{dt}|{(lw.DownScale is null ? 0 : 1)}", "inkling2_moe_down_" + dt, 6, 3, true, lw.DownScale is null ? 0u : 1u);
         Run(down, 1u << 2, [(uint)H, (uint)_ff, (uint)_topk], (uint)H, (uint)T, 1, lw.Down, _h, _moe, _sel, _selW, lw.DownScale ?? _dummy);
 
-        Sim("moeout", _moe);
+        Sim("moeout", _moe, plane);
         Conv(_moe, lw.FfnPostConv, null, ss.FfnConv, _ffnInp, outBuf, H, T, SnapOffset(slotIx, 3));
-        Sim("resid", outBuf);
+        Sim("resid", outBuf, plane);
     }
 
     // ───────────────────────────── lifetime ─────────────────────────────

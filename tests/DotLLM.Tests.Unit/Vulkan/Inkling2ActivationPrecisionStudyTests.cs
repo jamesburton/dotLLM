@@ -141,7 +141,8 @@ public sealed class Inkling2ActivationPrecisionStudyTests : IDisposable
     private static Inkling2VulkanOptions Arm(string arm) => arm switch
     {
         "bf16" => new Inkling2VulkanOptions(ActivationF16: false),   // BF16 is no longer the default (#2075)
-        "f16" => new Inkling2VulkanOptions(ActivationF16: true),
+        "f16" => new Inkling2VulkanOptions(ActivationF16: true, ConvStateF16: false),         // F16 activations over the BF16 conv state (the #2075 default)
+        "f16c16" => new Inkling2VulkanOptions(ActivationF16: true, ConvStateF16: true),       // F16 activations over the F16 conv state (#2084 trial)
         "f32" => new Inkling2VulkanOptions(ActivationF32: true),
         "bf16+f32img" => new Inkling2VulkanOptions(ActivationF16: false, F32ImageChunks: true),
         "f16+f32img" => new Inkling2VulkanOptions(ActivationF16: true, F32ImageChunks: true),
