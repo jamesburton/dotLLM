@@ -121,6 +121,37 @@ public static class PQ2_0SmallNDispatch
            ? Math.Min(v, max)
            : fallback;
 
+    /// <summary>Which kernel family <see cref="Select"/> picks.</summary>
+    public enum Route
+    {
+        /// <summary>Single-column decode GEMV (n = 1).</summary>
+        Gemv,
+        /// <summary>Multi-column GEMV (2..cap rows, weights read once).</summary>
+        MultiColumn,
+        /// <summary>One single-column GEMV per token (#446).</summary>
+        GemvLoop,
+        /// <summary>The 128x128 coopmat / scalar GEMM.</summary>
+        Gemm,
+    }
+
+    /// <summary>
+    /// The pure routing decision behind <see cref="Record"/>, kept free of device state so it can be unit-tested.
+    /// </summary>
+    /// <param name="n">Token count.</param>
+    /// <param name="multiColumnMaxN">Effective multi-column cap (<see cref="MultiColumnMaxN"/>).</param>
+    /// <param name="hostMaxColumns">The calling host's cap on top of that.</param>
+    /// <param name="columnsAvailable">Columns the loaded GEMV kernels support.</param>
+    /// <param name="loopMaxN">The GEMV-loop threshold (<see cref="GemvLoopMaxN"/>).</param>
+    /// <param name="smallRowGemv">False forces the GEMM for every n &gt; 1 (#2090).</param>
+    /// <returns>The route.</returns>
+    public static Route Select(int n, int multiColumnMaxN, int hostMaxColumns, int columnsAvailable, int loopMaxN, bool smallRowGemv)
+    {
+        if (n == 1) return Route.Gemv;
+        if (!smallRowGemv) return Route.Gemm;
+        if (n <= Math.Min(multiColumnMaxN, hostMaxColumns) && n <= columnsAvailable) return Route.MultiColumn;
+        return n <= loopMaxN ? Route.GemvLoop : Route.Gemm;
+    }
+
     /// <summary>
     /// Records <c>C[n, m] = B[n, k] @ W_pq2_0[m, k]^T</c> through whichever kernel is fastest at
     /// this <paramref name="n"/>.
@@ -139,34 +170,33 @@ public static class PQ2_0SmallNDispatch
     /// the MoE host and <c>VulkanTransformerModel</c> pass <see cref="UnvalidatedHostMaxColumns"/> (8) because no PQ2_0 model runs on them
     /// to measure 9..16 rows (#1374).
     /// </param>
+    /// <param name="smallRowGemv">
+    /// False restores the single GEMM route for every <c>n &gt; 1</c> (the host's <c>SmallRowGemvEnabled</c> switch, #2090): neither the multi-column GEMV nor the
+    /// per-token loop is taken, so a short prefill and a stacked one run the same kernel.
+    /// </param>
     public static void Record(
         nint cmdBuf,
         MatMulPQ2_0GemvF32Kernel gemv, MatMulPQ2_0GemmF32Kernel gemm,
         VulkanDevice.Buffer weights, VulkanDevice.Buffer input, VulkanDevice.Buffer output,
-        int m, int k, int n, int hostMaxColumns = int.MaxValue)
+        int m, int k, int n, int hostMaxColumns = int.MaxValue, bool smallRowGemv = true)
     {
         ArgumentNullException.ThrowIfNull(gemv);
         ArgumentNullException.ThrowIfNull(gemm);
         if (n <= 0) throw new ArgumentOutOfRangeException(nameof(n));
 
-        if (n == 1)
+        switch (Select(n, MultiColumnMaxN, hostMaxColumns, gemv.MaxColumnsAvailable, Threshold, smallRowGemv))
         {
-            gemv.Record(cmdBuf, weights, input, output, m, k);
-            return;
-        }
-
-        if (n <= Math.Min(MultiColumnMaxN, hostMaxColumns) && n <= gemv.MaxColumnsAvailable)
-        {
-            gemv.RecordColumns(cmdBuf, weights, input, output, m, k, n);
-            return;
-        }
-
-        if (n <= Threshold)
-        {
-            for (int t = 0; t < n; t++)
-                gemv.Record(cmdBuf, weights, input, output, m, k,
-                    xOffsetElements: t * k, yOffsetElements: t * m);
-            return;
+            case Route.Gemv:
+                gemv.Record(cmdBuf, weights, input, output, m, k);
+                return;
+            case Route.MultiColumn:
+                gemv.RecordColumns(cmdBuf, weights, input, output, m, k, n);
+                return;
+            case Route.GemvLoop:
+                for (int t = 0; t < n; t++)
+                    gemv.Record(cmdBuf, weights, input, output, m, k,
+                        xOffsetElements: t * k, yOffsetElements: t * m);
+                return;
         }
 
         gemm.Record(cmdBuf, weights, input, output, m, k, n);
