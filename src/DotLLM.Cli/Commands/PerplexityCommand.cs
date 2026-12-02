@@ -131,6 +131,14 @@ internal sealed class PerplexityCommand : AsyncCommand<PerplexityCommand.Setting
         [Description("Quantization to select when resolving a HuggingFace repo ID.")]
         public string? Quant { get; set; }
 
+        [CommandOption("--variant")]
+        [Description("Score a variant of the base model from the variants index (e.g. 'abliterated:atomicchat-lora'); <model> is then the BASE. A base + LoRA adapter variant is scored as stock base plus the adapter applied at runtime (never merged).")]
+        public string? Variant { get; set; }
+
+        [CommandOption("--lora")]
+        [Description("A GGUF or PEFT LoRA adapter applied to every scored forward, 'path' or 'path=weight'; repeatable (stacked). Needs a model that applies runtime adapters (Qwen3.5+ hybrid on cpu or vulkan); the adapter is never silently ignored.")]
+        public string[] LoraPaths { get; set; } = Array.Empty<string>();
+
         [CommandOption("--device|-d")]
         [Description("Compute device: 'cpu' (default here, so perplexity numbers stay comparable across machines), 'auto', 'vulkan', 'vulkan:N', 'gpu'/'cuda', 'gpu:N'/'cuda:N'. An explicit GPU that cannot be honoured is an error, never a silent CPU run.")]
         [DefaultValue("cpu")]
@@ -278,7 +286,19 @@ internal sealed class PerplexityCommand : AsyncCommand<PerplexityCommand.Setting
             }
         }
 
-        string? resolvedPath = hfDir ?? GgufFileResolver.Resolve(settings.Model, settings.Quant);
+        string[] loraSpecs = settings.LoraPaths;
+        string? resolvedPath;
+        if (hfDir is null && !string.IsNullOrWhiteSpace(settings.Variant))
+        {
+            var variantFiles = GgufFileResolver.ResolveVariantFull(settings.Model, settings.Quant, settings.Variant, allowPull: false);
+            if (variantFiles is null)
+                return 1;
+            resolvedPath = variantFiles.ModelPath;
+            if (variantFiles.AdapterPath is not null)
+                loraSpecs = [variantFiles.AdapterPath + "=" + variantFiles.AdapterScale.ToString("R", System.Globalization.CultureInfo.InvariantCulture), .. loraSpecs];
+        }
+        else
+            resolvedPath = hfDir ?? GgufFileResolver.Resolve(settings.Model, settings.Quant);
         if (resolvedPath is null)
             return 1;
 
@@ -529,7 +549,36 @@ internal sealed class PerplexityCommand : AsyncCommand<PerplexityCommand.Setting
             }
         }
 
-        var perplexityModel = new BackendPerplexityModel(model, forwardDeviceId, returnsAllRows, kvCache);
+        DotLLM.Core.Lora.ILoraAdapter? scoreAdapter = null;
+        var adapterOwners = new List<DotLLM.Core.Lora.ILoraAdapter>();
+        try
+        {
+            if (loraSpecs.Length > 0)
+            {
+                var stack = new List<(DotLLM.Core.Lora.ILoraAdapter adapter, float weight)>();
+                for (int li = 0; li < loraSpecs.Length; li++)
+                {
+                    var (lpath, lweight) = LoraSpec.Parse(loraSpecs[li]);
+                    var inner = DotLLM.Models.Architectures.GgufLoraAdapterLoader.LoadAny($"ppl[{li}]", lpath, config);
+                    adapterOwners.Add(inner);
+                    if (!inner.IsCompatible(config))
+                        throw new InvalidOperationException($"LoRA adapter '{lpath}' is incompatible with this base model.");
+                    stack.Add((inner, lweight));
+                }
+                scoreAdapter = stack.Count == 1
+                    ? (stack[0].weight == 1f ? stack[0].adapter : new DotLLM.Core.Lora.ScaledLoraAdapter(stack[0].adapter, stack[0].weight))
+                    : DotLLM.Core.Lora.LoraComposer.Compose(stack, config);
+                if (scoreAdapter is not null && stack.Count > 1) adapterOwners.Add(scoreAdapter);
+                AnsiConsole.MarkupLine($"[yellow]Scoring with LoRA adapter(s): {string.Join(", ", loraSpecs.Select(x => Markup.Escape(x)))} (runtime delta, not merged)[/]");
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or ArgumentException or InvalidDataException or IOException)
+        {
+            AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]");
+            foreach (var o in adapterOwners) o.Dispose();
+            return 1;
+        }
+        var perplexityModel = new BackendPerplexityModel(model, forwardDeviceId, returnsAllRows, kvCache, scoreAdapter);
         AnsiConsole.MarkupLine(
             $"[grey]device: {Markup.Escape(deviceLabel)}  all-rows logits: {returnsAllRows} "
             + $"({(returnsAllRows ? "single-pass O(n)" : "growing-prefix O(n^2)")})  kv-cache: {kvCacheLabel}[/]");

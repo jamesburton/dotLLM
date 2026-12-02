@@ -574,6 +574,28 @@ variant, sha256 and size it was verified against; never written into the Hugging
 A copy fetched by other tools (`hf download`) is hashed once on first use, hardlinked (never copied) into the model store and recorded, so it is listed as downloaded and not hashed again; where no hardlink is possible (another volume) it is used in place and hashed on each resolution. The pinned revision's snapshot is tried first, so a newer snapshot of another revision cannot hide it. After a download the blob is hashed and so is any store entry that already existed (an older same-size stock pull is moved aside as `*.stale-<time>` and replaced by a link to the verified blob). A cached blob that does not match its own content-hash name is removed with its links so a retry downloads again; if the Hub serves other bytes than the index pins, the error names the snapshot and blob to remove. Index validation: `revision` must be a 40-character hex commit, `repo`/`base` an `owner/name` id, `file` plain `/`-separated names (no `..`, drive, `:stream`), and entries that share a base, quant and tag must each have a `source`. Error codes (`variant_not_found`, `variant_checksum_mismatch`, `variant_index_invalid`) are reported by `POST /v1/models/pull`, `POST /v1/models/load` and by chat/completion/embedding requests that trigger a load. The tray's pull dialog reads `/v1/models/variants`.
 Only Apache-2.0 entries are listed for now; there is no licence-acceptance flow.
 
+**Adapter variants (#2111): a variant that is the stock base plus a LoRA adapter.** An index entry with an `adapter` block (index version 2) pins the
+stock base file in its own `repo`/`file`/`revision`/`sha256` and the adapter (repo, file, revision, sha256, licence, default `scale`) in the block; both
+are verified, and the adapter is applied at runtime by the model's own generator (never merged). What the server guarantees:
+
+- **Identity.** The variant's model id is the stock base's id plus `+<tag>+<source>` (`.../Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf+abliterated+atomicchat-lora`).
+  It resolves to the stock base file but is a different model: residency, the model catalog, `/v1/models` and request matching key by the id, so a
+  request for the plain base id is answered by the stock model and a request for the variant id by base + adapter, whichever is resident. The adapter
+  belongs to the load: every activation recomputes it (the stock id after a variant inherits nothing), and a variant whose adapter is missing or fails
+  its sha256 fails the request with `variant_not_found` / `variant_checksum_mismatch` instead of loading without it.
+- **Every path applies it.** The adapter is the *default adapter of that model's `TextGenerator`*, so chat, completions, the Anthropic Messages route,
+  the Ollama routes and tool calling all run it with no per-endpoint wiring. The continuous-batch scheduler is not built for such a model (its batch
+  forward carries no adapter), MTP and DFlash are off (their verify forwards would check against the base model), recurrent prefix checkpoints taken
+  under an adapter are never left for a base request to restore, `/v1/chunk-cache` annotations are ignored, and a generation session is refused.
+  A request-level `lora_adapter` on a variant model is a 400 (it would stack on, or be ignored by, the variant's own adapter).
+- **Where it is chosen.** `dotllm serve <base> --variant abliterated:atomicchat-lora`, a request/`/v1/models/load` naming the variant id, or a model
+  profile whose `variant` is the entry. `POST /v1/models/pull` with such a variant downloads the adapter, then the stock base, and completes when both
+  match their pins; the job reports `adapter_path` and `adapter_sha256`. `GET /v1/models/variants` shows an `adapter` object (pin, scale, `model_id`).
+- **Listings.** `GET /v1/models` adds `variant_adapter` (`repo/file` of the adapter) beside `variant`; `GET /v1/models/available` lists the pair as one row
+  (`variant_adapter` set, `full_path` = the stock base, load it by `model_id`, never by path) and hides the adapter GGUF itself; `/api/tags` lists it under
+  its own id. The sidecar sits on the **adapter** (`kind: "adapter"`, `scale`, `applies_to`); the stock base never gets one, so it keeps listing as stock.
+  The stock base's verification is cached beside it as `<file>.dotllm-verified.json` (sha256 + length + write time; a changed file is hashed again).
+
 ## Custom models: `model add`, profiles (Modelfile equivalent), `ps` / `stop` (#716)
 
 **Add your own GGUF.** `dotllm model add C:\models\my-finetune.gguf [--name my-finetune]` links the file (hard link, no extra disk) into the model store as

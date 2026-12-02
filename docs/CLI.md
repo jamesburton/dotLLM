@@ -64,6 +64,18 @@ the variants that do exist; it never falls back to stock. When several entries s
 picks one by producer. The download sidecar `<mirror file>.dotllm.json` records which variant a file is, and `dotllm list` (a `Variant` column and
 `variant` in `--json`), `GET /v1/models/available`, `/v1/models` and `/api/tags` show it. List the index with `dotllm model variants`.
 
+**Adapter variants (#2111).** An index entry can also be *the stock base file plus a LoRA adapter* (the `AtomicChat` and `gyr0zepp` abliteration
+adapters for Bonsai 2.5, `--variant abliterated:atomicchat-lora` / `abliterated:gyr0zepp-lora`). Such an entry pins the **stock base** (repo, file,
+revision, sha256: the same `prism-ml` PQ2_0-mtp file as stock) and, in an `adapter` block, the adapter repo, file, revision, sha256, licence and a
+default scale; the index file is version 2 (a version-1 file with an `adapter` block is refused, so an older build can never read the entry and serve
+stock under the variant's name). `run`, `serve` and `model pull` resolve both files, verify both against their pins, and apply the adapter at
+runtime (the `--lora` machinery: a delta after the base GEMM, never merged; the base stays packed). With an adapter MTP and DFlash are off and the
+continuous-batch scheduler is not used (their forwards carry no adapter); combining `--variant` with `--lora` stacks the two adapters. Only
+base files an adapter is verified on are listed (today `PQ2_0-mtp`). `serve` registers the model under its **own id**, the stock base's id plus
+`+<tag>+<source>`, e.g. `prism-ml/Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf+abliterated+atomicchat-lora`: a request for the plain
+base id is never answered with the adapter. `dotllm list` marks the adapter file `<spec> (adapter)` and lists each downloaded pair under *Variants =
+stock base + LoRA adapter* (`adapter_variants` in `--json`); the stock base file is never marked as a variant.
+
 `run`, `chat` and `bench` download missing Hugging Face models (resumable, with progress). The server only does so with `--auto-pull`.
 Where models live: the dotLLM store `~/.dotllm/models/` (`DOTLLM_MODELS_DIR` relocates it), the Hugging Face hub cache
 (`HF_HUB_CACHE`, `HF_HOME`, else `~/.cache/huggingface/hub`; read in place, never re-downloaded) and the ollama store.
@@ -817,6 +829,7 @@ dotllm perplexity QuantFactory/SmolLM-135M-GGUF --docs-file docs.jsonl --docs-ou
 | `--gpu-layers` `<int>` | unset |  | Number of transformer layers to offload to GPU. 0 = CPU only. Omit for default (0 with --device cpu, all with a GPU device). |
 | `--kv-cache` `<text>` | `none` |  | KV-cache storage used while scoring: 'none' (default: cacheless forward pass, exact K/V baseline), 'f32' (FP32 cache), 'q8_0' or 'q4_0' (quantized cache; bytes/element 1.0625 / 0.5625). With a cache the forward pass reads K/V back from it, so perplexity measures the quality cost of that KV storage. Compare against the 'none' run on the same corpus. |
 | `--kv-window` `<int>` | 0 |  | Full-precision window for a quantized --kv-cache: the most recent N tokens stay in FP32 and older ones are quantized on eviction. 0 (default) = quantize every token immediately. Only applies when --kv-cache is q8_0 or q4_0. |
+| `--lora` `<text>` | unset |  | A GGUF or PEFT LoRA adapter applied to every scored forward, 'path' or 'path=weight'; repeatable (stacked). Needs a model that applies runtime adapters (Qwen3.5+ hybrid on cpu or vulkan); the adapter is never silently ignored. |
 | `--max-doc-tokens` `<int>` | 0 |  | --docs-file only: truncate every document's sequence (BOS included) to this many tokens. 0 = never truncate; a document longer than the context limit is then an error. |
 | `--max-tokens`, `-n` `<int>` | 0 |  | Cap on corpus tokens consumed. 0 = unbounded. |
 | `--mode` `<text>` | `sliding-window` |  | Scoring mode: sliding-window (default, llama.cpp-comparable) or teacher-forced. |
@@ -832,6 +845,7 @@ dotllm perplexity QuantFactory/SmolLM-135M-GGUF --docs-file docs.jsonl --docs-ou
 | `--threads` `<int>` | 0 |  | Compute threads. 0 = auto. |
 | `--tokens-file` `<text>` | unset |  | Read pre-tokenized whitespace-separated ids instead of tokenizing --corpus. Isolates scoring from tokenization when comparing against another implementation. |
 | `--unscored-prefix` `<int>` | -1 |  | Leading tokens of each window used as context only. -1 selects context/2 (llama.cpp's default). |
+| `--variant` `<text>` | unset |  | Score a variant of the base model from the variants index (e.g. 'abliterated:atomicchat-lora'); <model> is then the BASE. A base + LoRA adapter variant is scored as stock base plus the adapter applied at runtime (never merged). |
 | `--yarn-attn-factor` `<number>` | unset |  | YaRN attention factor override. |
 | `--yarn-orig-ctx` `<int>` | unset |  | YaRN original context length override. |
 <!-- END options:perplexity -->

@@ -657,7 +657,9 @@ public static class ModelVariantStore
             string actual = Sha256Hex(c, ct);
             if (actual.Equals(v.Sha256, StringComparison.OrdinalIgnoreCase))
             {
-                string adopted = Adopt(v, c, mirror, modelsDir, ct);
+                // The stock base of an adapter variant is used where it was verified (typically the hub-cache snapshot, which keeps the sibling
+                // mmproj a vision request needs); it is not adopted into the model store, so no new entry appears for a stock file.
+                string adopted = v.IsBaseOfAdapter ? c : Adopt(v, c, mirror, modelsDir, ct);
                 if (v.IsBaseOfAdapter) RecordBaseVerified(v, adopted, modelsDir);
                 return adopted;
             }
@@ -769,6 +771,7 @@ public static class ModelVariantStore
         // The file a pull job downloads for an adapter entry is its stock BASE (the adapter is fetched separately, see EnsureAdapterAsync).
         if (v.IsAdapter) v = v.BaseFile;
         string path = VerifyDownloadedCore(v, r, modelsDir, ct, mirrorPreExisted, warn);
+        if (v.IsBaseOfAdapter && File.Exists(r.SnapshotPath)) path = r.SnapshotPath;   // see FindVerifiedLocalCore: the snapshot dir keeps the sibling mmproj
         if (v.IsBaseOfAdapter) RecordBaseVerified(v, path, modelsDir);
         return path;
     }
