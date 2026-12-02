@@ -23,8 +23,25 @@ namespace DotLLM.Cuda;
 /// </summary>
 public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimitable, DotLLM.Core.Diagnostics.IHiddenStateTapHost, ICudaResidualModifierHost
 {
-    /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
-    public bool SupportsRuntimeLora => true;
+    /// <summary>
+    /// True for the dense GQA forward, which applies the adapter after q/k/v/o and the dense gate/up/down GEMMs. False (an adapter is REFUSED, never
+    /// silently dropped, #2108) for the forwards that have no LoRA hook: MLA attention, routed-expert MoE FFN, the Gemma / Gemma 4 F32 forwards and the
+    /// high-precision (IQ-quant) forward. A model that is not yet constructed (reflection) reports the class-level capability.
+    /// </summary>
+    public bool SupportsRuntimeLora => LoraRefusalReason is null;
+
+    private string? LoraRefusalReason =>
+        _weights is null ? null
+        : _weights.MlaLayers is not null ? "The CUDA MLA attention forward has no LoRA hook (DeepSeek-V2/V3, GLM-4.7-Flash); Vulkan applies MLA adapters."
+        : _weights.MoeLayers is not null ? "The CUDA routed-expert MoE FFN has no LoRA hook, so expert adapter entries would be dropped; CPU and Vulkan apply them."
+        : _isGemma4 || _isGemmaFamily ? "The CUDA Gemma forwards have no LoRA hook."
+        : _useHighPrecisionForward ? "This model runs the CUDA high-precision (IQ-quant) forward, which has no LoRA hook."
+        : null;
+
+    private void RequireLoraSupported()
+    {
+        if (LoraRefusalReason is { } why) throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(), why);
+    }
 
     /// <summary>Optional PostLayer residual modifier (#1919): called after every layer of the eager forward; a set modifier bypasses the decode graphs. Null costs one branch per layer.</summary>
     public ICudaResidualModifier? ResidualModifier { get; set; }
@@ -2404,6 +2421,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         if (_tapState?.Registry.Current is not null)
             return ForwardBatchTapped(requests, deviceId);
 
+        for (int i = 0; i < requests.Count; i++)
+            if (requests[i].Adapter is not null) RequireLoraSupported();   // #2108
         int vocabSize = Config.VocabSize;
         EnsureBatchPinnedHostBuffers(requests.Count, vocabSize);
         nint[] pinned = _batchPinnedHostBuffers!;
@@ -2458,6 +2477,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         if (adapter is null)
             return Forward(tokenIds, positions, deviceId, kvCache);
 
+        RequireLoraSupported();   // #2108: before any device work
         _context.MakeCurrent();
         if (!ReferenceEquals(_cudaLora?.Source, adapter))
         {

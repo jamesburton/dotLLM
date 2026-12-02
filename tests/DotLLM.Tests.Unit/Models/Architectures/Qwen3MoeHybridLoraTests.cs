@@ -83,52 +83,52 @@ public sealed unsafe class Qwen3MoeHybridLoraTests
     }
 
     [Fact]
-    public void Forward_WithAdapterTargetingUnsupportedProjection_IsSafeNoOp()
+    public void Forward_WithAdapterTargetingUnsupportedProjection_IsRefusedBeforeAnyCompute()
     {
+        // #2108: this used to be asserted as a SILENT NO-OP (byte-identical to the base model), which is a partly ignored adapter.
+        // An adapter that targets GDN / full-attention projections, which this class has no hook for, is now refused up front
+        // with the site named, and the refusal leaves the model untouched (the next adapter-less forward equals a fresh baseline).
         int[] tokenIds = [0, 1, 2, 3];
         int[] positions = [0, 1, 2, 3];
 
-        // Two FRESH same-seed model instances — NOT one model reused across two Forward
-        // calls. Reusing one instance would advance its internally-owned GDN recurrent
-        // state (_gdnCache) on the first call, so the second call's output would differ
-        // for a state reason unrelated to LoRA, defeating the "byte-identical" comparison.
-        float[] withoutAdapter;
+        float[] baseline;
         using (var fixture = Fixture.Build(seed: 5))
         using (var model = Qwen3MoeHybridTransformerModel.BuildFromPrebuiltWeights(
             fixture.Config, fixture.Layers, fixture.OutputNormWeight,
             fixture.TokenEmbedPtr, QuantizationType.F32,
             fixture.OutputWeightPtr, QuantizationType.F32, VocabSize, HiddenSize))
-        using (ITensor baseline = model.Forward(tokenIds, positions, deviceId: -1, kvCache: null))
-        {
-            withoutAdapter = CopyLogits(baseline);
-        }
+        using (ITensor t = model.Forward(tokenIds, positions, deviceId: -1, kvCache: null))
+            baseline = CopyLogits(t);
 
-        // An adapter that targets GDN-recurrent-mixing and full-attention projection names —
-        // neither of which this class has a LoRA hook for. GetLayerWeights(layer, proj) never
-        // matches "mlp.experts.{j}.{proj}", so this must be a silent no-op: no throw, and
-        // byte-identical output to the no-adapter baseline.
-        float[] withAdapter;
-        using (var adapter = new LoraAdapter(
-            "unsupported-proj-probe", rank: 4, alpha: 8f,
-            targetModules: ["q_proj", "k_proj", "v_proj", "o_proj", "ssm_alpha_proj"]))
+        foreach (string proj in new[] { "q_proj", "ssm_alpha_proj" })
         {
-            AddDenseEntry(adapter, layer: 0, proj: "q_proj",
-                inputDim: HiddenSize, outputDim: NumAttentionHeads * HeadDim, rank: 4);
-            AddDenseEntry(adapter, layer: 0, proj: "ssm_alpha_proj",
-                inputDim: HiddenSize, outputDim: NVHead, rank: 4);
+            using var adapter = new LoraAdapter("unsupported-proj-probe", rank: 4, alpha: 8f, targetModules: [proj]);
+            AddDenseEntry(adapter, layer: 0, proj: proj, inputDim: HiddenSize, outputDim: proj == "q_proj" ? NumAttentionHeads * HeadDim : NVHead, rank: 4);
 
             using var fixture = Fixture.Build(seed: 5);
             using var model = Qwen3MoeHybridTransformerModel.BuildFromPrebuiltWeights(
                 fixture.Config, fixture.Layers, fixture.OutputNormWeight,
                 fixture.TokenEmbedPtr, QuantizationType.F32,
                 fixture.OutputWeightPtr, QuantizationType.F32, VocabSize, HiddenSize);
-            using ITensor adapted = model.Forward(tokenIds, positions, deviceId: -1, kvCache: null, adapter);
-            withAdapter = CopyLogits(adapted);
+            var ex = Assert.Throws<NotSupportedException>(() => model.Forward(tokenIds, positions, deviceId: -1, kvCache: null, adapter));
+            Assert.Contains(proj, ex.Message, StringComparison.Ordinal);
+            // The 7-argument overload (what a prefill reaches) refuses the same way.
+            Assert.Throws<NotSupportedException>(() => model.Forward(tokenIds, positions, -1, null, adapter, null, false));
+            using ITensor after = model.Forward(tokenIds, positions, deviceId: -1, kvCache: null);
+            Assert.Equal(baseline, CopyLogits(after));   // the refusal ran no compute: GDN state is still pristine
         }
 
-        Assert.Equal(withoutAdapter.Length, withAdapter.Length);
-        for (int i = 0; i < withoutAdapter.Length; i++)
-            Assert.Equal(withoutAdapter[i], withAdapter[i]);
+        // A mixed adapter (valid expert entries plus one unsupported entry) is refused as a whole, not applied in part.
+        using (var mixed = BuildPerExpertMoeAdapter(layer: 0, rank: 4, alpha: 8f))
+        {
+            AddDenseEntry(mixed, layer: 0, proj: "q_proj", inputDim: HiddenSize, outputDim: NumAttentionHeads * HeadDim, rank: 4);
+            using var fixture = Fixture.Build(seed: 5);
+            using var model = Qwen3MoeHybridTransformerModel.BuildFromPrebuiltWeights(
+                fixture.Config, fixture.Layers, fixture.OutputNormWeight,
+                fixture.TokenEmbedPtr, QuantizationType.F32,
+                fixture.OutputWeightPtr, QuantizationType.F32, VocabSize, HiddenSize);
+            Assert.Throws<NotSupportedException>(() => model.Forward(tokenIds, positions, deviceId: -1, kvCache: null, mixed));
+        }
     }
 
     private static LoraAdapter BuildPerExpertMoeAdapter(int layer, int rank, float alpha)

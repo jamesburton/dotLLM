@@ -114,9 +114,12 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 
 | Architecture(s) | CPU | CUDA | Vulkan |
 |---|---|---|---|
-| Dense-host architectures (Llama, Mistral, Phi, Qwen, Mixtral, QwenMoe, GraniteMoe, Granite, DeepSeek-V2/V3, Gemma family, SmolLM3, OLMo 2, gpt-oss, BitNet, MiMo, GLM-4.5 MoE, Flint, ...) | applies | applies | applies |
+| Plain-GQA dense-host architectures (Llama, Mistral, Phi, Qwen, Granite, SmolLM3, OLMo 2, BitNet, ...) | applies | applies | applies |
+| MLA (`DeepSeekV2`, `DeepSeekV3`) | applies | refuses | applies |
+| MoE on the dense host (`Mixtral`, `QwenMoe`, `GraniteMoe`, `GptOss`, `Glm4Moe`, `MiMoV2`, `Flint`) | applies | refuses | applies |
+| Gemma family (`Gemma`..`Gemma4`) | `?` | refuses | `?` (`DiffusionGemma` refuses) |
 | `Qwen3HybridDense` (Bonsai 2 / 2.5) | applies | applies (refuses on a `--gpu-layers N` split) | applies |
-| `Qwen3MoeHybrid` | applies (routed experts only) | refuses | refuses |
+| `Qwen3MoeHybrid` | applies (routed experts; other targets refused) | refuses | refuses |
 | `Qwen4Exp` | applies | None | refuses |
 | `Lfm2Moe` | applies | refuses | refuses |
 | `Lfm3`, `NemotronH`, `NemotronHMoe`, `Mamba3`, `Olala`, `Inkling2` | refuses | refuses (Mamba-3, Nemotron-H; others have no CUDA model) | refuses |

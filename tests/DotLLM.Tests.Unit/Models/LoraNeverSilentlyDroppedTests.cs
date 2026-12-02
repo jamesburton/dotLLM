@@ -48,19 +48,30 @@ public sealed class LoraNeverSilentlyDroppedTests
         "VulkanTransformerModel",
     ];
 
+    /// <summary>Every shipped <c>DotLLM.*</c> assembly in the test output directory, not a hand-kept list: a model in a future assembly cannot be skipped.</summary>
+    private static IEnumerable<Assembly> ShippedAssemblies()
+    {
+        foreach (string path in Directory.EnumerateFiles(AppContext.BaseDirectory, "DotLLM.*.dll").OrderBy(p => p, StringComparer.Ordinal))
+        {
+            string name = Path.GetFileNameWithoutExtension(path);
+            if (name.StartsWith("DotLLM.Tests", StringComparison.Ordinal)) continue;
+            Assembly? asm = null;
+            try { asm = Assembly.LoadFrom(path); } catch (BadImageFormatException) { /* a native or non-managed DotLLM.*.dll */ }
+            if (asm is not null) yield return asm;
+        }
+    }
+
     private static IEnumerable<Type> ConcreteModels()
     {
-        Assembly[] assemblies =
-        [
-            typeof(TransformerModel).Assembly,            // DotLLM.Models (CPU models)
-            typeof(CudaTransformerModel).Assembly,        // DotLLM.Cuda
-            typeof(VulkanTransformerModel).Assembly,      // DotLLM.Vulkan
-            typeof(TextGenerator).Assembly,               // DotLLM.Engine
-            typeof(ServerState).Assembly,                 // DotLLM.Server
-        ];
-        return assemblies.SelectMany(a => a.GetTypes())
-            .Where(t => t is { IsClass: true, IsAbstract: false } && typeof(IModel).IsAssignableFrom(t))
-            .OrderBy(t => t.FullName, StringComparer.Ordinal);
+        var types = new List<Type>();
+        foreach (var asm in ShippedAssemblies())
+        {
+            Type[] all;
+            try { all = asm.GetTypes(); }
+            catch (ReflectionTypeLoadException ex) { all = ex.Types.Where(t => t is not null).ToArray()!; }
+            types.AddRange(all.Where(t => t is { IsClass: true, IsAbstract: false } && typeof(IModel).IsAssignableFrom(t)));
+        }
+        return types.Distinct().OrderBy(t => t.FullName, StringComparer.Ordinal);
     }
 
     public static IEnumerable<object[]> AllModels() => ConcreteModels().Select(t => new object[] { t });
@@ -112,7 +123,8 @@ public sealed class LoraNeverSilentlyDroppedTests
                      "CudaPipelineTransformerModel", "VulkanPipelineTransformerModel", "HybridVulkanCudaTransformerModel",
                      "VulkanQwen3MoeHybridTransformerModel", "CudaQwen3MoeHybridTransformerModel", "Inkling2TransformerModel", "BertEncoderModel"]))
             Assert.Contains(expected, names);
-        Assert.True(names.Count >= 30, $"only {names.Count} models enumerated");
+        Assert.True(names.Count >= 30, $"only {names.Count} models enumerated from {string.Join(", ", ShippedAssemblies().Select(a => a.GetName().Name))}");
+        _output.WriteLine($"{names.Count} concrete IModel types in {string.Join(", ", ShippedAssemblies().Select(a => a.GetName().Name))}");
     }
 
     [Fact]

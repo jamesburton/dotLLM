@@ -998,6 +998,27 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
         => Forward(tokenIds, positions, deviceId, kvCache, gdnState: null);
 
     /// <summary>
+    /// Refuses, before any compute or state change, an adapter that targets a projection this class does not apply (#2108). Only the routed-expert
+    /// <c>mlp.experts.{j}.{gate,up,down}_proj</c> sites have a hook here; an entry for GDN, full-attention or shared-expert projections used to be skipped
+    /// silently, which is a partly ignored adapter.
+    /// </summary>
+    private static void ValidateAdapterSites(ILoraAdapter adapter)
+    {
+        var entries = adapter.EnumerateWeights()
+            ?? throw new NotSupportedException($"{nameof(Qwen3MoeHybridTransformerModel)} needs an enumerable LoRA adapter so every target can be validated before compute.");
+        foreach (var (layer, proj, _, _) in entries)
+        {
+            bool expert = proj.StartsWith("mlp.experts.", StringComparison.Ordinal)
+                && proj.EndsWith("_proj", StringComparison.Ordinal)
+                && proj.Split('.') is ["mlp", "experts", _, "gate_proj" or "up_proj" or "down_proj"];
+            if (!expert)
+                throw new NotSupportedException(
+                    $"LoRA '{adapter.Name}' layer {layer} projection '{proj}': {nameof(Qwen3MoeHybridTransformerModel)} applies only routed-expert "
+                    + "projections (mlp.experts.{j}.{gate,up,down}_proj); a GDN, attention or shared-expert target would be silently ignored, so the adapter is refused.");
+        }
+    }
+
+    /// <summary>
     /// LoRA-aware forward. When <paramref name="adapter"/> is non-null, the routed MoE
     /// FFN sub-layer (present on every layer of this architecture) adds the per-expert
     /// LoRA delta for any <c>mlp.experts.{j}.{gate,up,down}_proj</c> entry the adapter
@@ -1012,15 +1033,11 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
     /// <see cref="ForwardGdnBody"/>) and the full-attention q/k/v/o projections (see
     /// <see cref="ForwardFullAttnBody"/>) have no LoRA hook on this class — wiring
     /// those is separate, out-of-scope future work. An adapter entry that targets one
-    /// of those projection names is simply never looked up by this class, so it is a
-    /// silent no-op — same contract as <see cref="LoraAdapter.GetLayerWeights"/>
-    /// returning <see langword="null"/> for any <c>(layer, proj)</c> key nobody
-    /// queries. This class deliberately does NOT call <c>adapter.IsCompatible(Config)</c>
-    /// (unlike <c>TransformerModel.ValidateAdapterForModel</c>): a whole-adapter
-    /// compatibility gate would reject an otherwise-useful adapter that ALSO carries
-    /// entries for GDN/full-attention projections outside this class's generic
-    /// q/k/v/o-or-gate/up/down shape switch, even though those entries are harmless
-    /// here. Per-expert MoE shape mismatches are still caught — and throw — inside
+    /// of those projection names is REFUSED up front (<c>ValidateAdapterSites</c>, #2108)
+    /// with the site named: it used to be skipped silently, which is a partly ignored
+    /// adapter. This class deliberately does NOT call <c>adapter.IsCompatible(Config)</c>
+    /// (unlike <c>TransformerModel.ValidateAdapterForModel</c>).
+    /// Per-expert MoE shape mismatches are still caught — and throw — inside
     /// <c>MoeSwiGluMlp</c>'s own <c>ApplyLoraDelta</c> at the point an entry actually
     /// matches and is about to be applied.
     /// </para>
@@ -1036,6 +1053,7 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
         if (adapter is null)
             return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null);
 
+        ValidateAdapterSites(adapter);
         _currentAdapter = adapter;
         try
         {
@@ -1090,6 +1108,7 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
         if (adapter is null)
             return ForwardCore(tokenIds, ReadOnlySpan<float>.Empty, positions, deviceId, kvCache, null,
                                firstLayer: 0, layerCount: _layers.Length, hiddenOut: Span<float>.Empty, mtpState, lastTokenLogitsOnly)!;
+        ValidateAdapterSites(adapter);
         _currentAdapter = adapter;
         try
         {
