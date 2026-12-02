@@ -11,17 +11,18 @@
 // (CUDA `long` is 32-bit on Windows). Each block serves ROWS token rows so a factor element is loaded once per ROWS rows.
 
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <stddef.h>
 
 #define ROWS 4
 #define BLOCK 128
 
-// Optional BF16 storage of the tmp intermediate (issue #2110 evaluation): round-to-nearest-even of the F32 sum, 2 bytes, widened on read.
-__device__ __forceinline__ unsigned short f32_to_bf16_bits(float v)
+// BF16 storage of the tmp intermediate (issue #2110, the default): round-to-nearest-even of the F32 sum (NaN stays NaN), 2 bytes, widened on read.
+// tmpBf16 == 2 is a test mutant: truncation instead of rounding.
+__device__ __forceinline__ unsigned short f32_to_bf16_bits(float v, int mode)
 {
-    unsigned int b = __float_as_uint(v);
-    b += 0x7FFFu + ((b >> 16) & 1u);
-    return (unsigned short)(b >> 16);
+    if (mode == 2) return (unsigned short)(__float_as_uint(v) >> 16);
+    return __bfloat16_as_ushort(__float2bfloat16_rn(v));
 }
 __device__ __forceinline__ float bf16_bits_to_f32(unsigned short h) { return __uint_as_float(((unsigned int)h) << 16); }
 
@@ -68,7 +69,7 @@ extern "C" __global__ void __launch_bounds__(BLOCK) lora_delta_b_reduce_f16(
 #pragma unroll
         for (int w = 0; w < BLOCK / 32; w++) s += part[w][tid];
         const size_t ti = (size_t)(t0 + tid) * (size_t)rank + (size_t)r;
-        if (tmpBf16) ((unsigned short*)tmp)[ti] = f32_to_bf16_bits(s);
+        if (tmpBf16) ((unsigned short*)tmp)[ti] = f32_to_bf16_bits(s, tmpBf16);
         else ((float*)tmp)[ti] = s;
     }
 }

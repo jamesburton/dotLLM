@@ -66,7 +66,8 @@ void main() {
 
     if (tid == 0u) {
         uint bits = floatBitsToUint(partials[0]);
-        bits += 0x7FFFu + ((bits >> 16) & 1u);   // RNE to BF16
-        tmp16[t * pc.rank + r] = uint16_t(bits >> 16);
+        // RNE to BF16; NaN is mapped to a quiet NaN (the +0x7FFF carry would otherwise turn 0x7FFFFFFF into -0).
+        uint h = isnan(partials[0]) ? 0x7FC0u : ((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+        tmp16[t * pc.rank + r] = uint16_t(h);
     }
 }

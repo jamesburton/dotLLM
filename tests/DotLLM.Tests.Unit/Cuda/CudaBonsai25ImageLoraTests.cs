@@ -199,12 +199,13 @@ public sealed class CudaBonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLora
         try
         {
             const int steps = 14;
-            // Adapter per decode step: A x4, none x3, 2A x4, A x3. Every switch is a place where a stale ahead-capture could replay.
+            // Adapter per decode step: A x3, none x3, A x2, 2A x3, A x3. Every switch is a place where a stale ahead-capture could replay; none -> A (step 6) re-uses the
+            // staged adapter with no re-staging and no epoch bump, so only the adapter-identity key stops a graph captured under none from replaying there.
             ILoraAdapter?[] plan = new ILoraAdapter?[steps];
-            for (int i = 0; i < steps; i++) plan[i] = i < 4 ? _fx.Adapter : i < 7 ? null : i < 11 ? twice : _fx.Adapter;
+            for (int i = 0; i < steps; i++) plan[i] = i < 3 ? _fx.Adapter : i < 6 ? null : i < 8 ? _fx.Adapter : i < 11 ? twice : _fx.Adapter;
             int[] toks = Enumerable.Range(0, steps).Select(i => i < _fx.Cpu["text_base"].Greedy.Length ? _fx.Cpu["text_base"].Greedy[i] : 1000 + i).ToArray();
 
-            (List<float[]> Logits, (int Launches, int AheadHits, int Instantiations, int EagerFallbacks) Counts) Run(bool graph, ILoraAdapter?[] adapters)
+            (List<float[]> Logits, (int Launches, int AheadHits, int Instantiations, int EagerFallbacks) Counts) Run(bool graph, ILoraAdapter?[] adapters, bool[]? tmpBf16 = null)
             {
                 CudaQwen3HybridDenseTransformerModel.DecodeGraphOverride = graph;
                 var prompt = _fx.Text;
@@ -216,9 +217,11 @@ public sealed class CudaBonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLora
                 using (var t = m.Forward(prompt, pos, -1, kv, _fx.Adapter, (IMtpState?)null, true)) rows.Add(Row(t));
                 for (int s = 0; s < steps; s++)
                 {
+                    if (tmpBf16 is not null) m.LoraTmpBf16Override = tmpBf16[s];
                     using var step = m.Forward([toks[s]], [prompt.Length + s], -1, kv, adapters[s], (IMtpState?)null, true);
                     rows.Add(Row(step));
                 }
+                m.LoraTmpBf16Override = null;
                 var after = m.DecodeGraphCounts;
                 return (rows, (after.Launches - before.Launches, after.AheadHits - before.AheadHits, after.Instantiations - before.Instantiations, after.EagerFallbacks - before.EagerFallbacks));
             }
@@ -229,12 +232,12 @@ public sealed class CudaBonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLora
             Assert.Equal(0, eager.Counts.Launches);
             Assert.True(graphed.Counts.Launches >= steps - 2, "the decode graph must engage under an adapter (launches " + graphed.Counts.Launches + ")");
             for (int s = 0; s < eager.Logits.Count; s++)
-                Assert.True(eager.Logits[s].AsSpan().SequenceEqual(graphed.Logits[s]), $"graph decode differs from eager at step {s} (adapter switches at 4, 7, 11)");
+                Assert.True(eager.Logits[s].AsSpan().SequenceEqual(graphed.Logits[s]), $"graph decode differs from eager at step {s} (adapter switches at 3, 6, 8, 11)");
 
             // Controls: switching adapters really changes the decode logits, so a stale replay would be visible.
             var allA = new ILoraAdapter?[steps]; Array.Fill(allA, _fx.Adapter);
             var eagerAllA = Run(graph: false, allA);
-            Assert.False(eager.Logits[1 + 5].AsSpan().SequenceEqual(eagerAllA.Logits[1 + 5]), "control: switching to no adapter must change the step-5 logits");
+            Assert.False(eager.Logits[1 + 4].AsSpan().SequenceEqual(eagerAllA.Logits[1 + 4]), "control: switching to no adapter must change the step-4 logits");
             Assert.False(eager.Logits[1 + 8].AsSpan().SequenceEqual(eagerAllA.Logits[1 + 8]), "control: switching to a 2x adapter must change the step-8 logits");
 
             // Mutant: drop the adapter identity from the capture-ahead key. The step after each switch then replays the previous adapter's graph.
@@ -245,6 +248,20 @@ public sealed class CudaBonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLora
             int differing = Enumerable.Range(0, stale.Count).Count(s => !eager.Logits[s].AsSpan().SequenceEqual(stale[s]));
             _out.WriteLine($"StaleGraphKey mutant: {differing} of {stale.Count} steps differ from eager");
             Assert.True(differing > 0, "the stale-graph mutant was not detected: the test cannot see a graph replayed under the wrong adapter");
+
+            // Same adapter throughout, the tmp storage flips F32 -> BF16 -> F32 (steps 0-3, 4-7, 8-): the graph captured ahead under the other mode must not replay.
+            bool[] modes = Enumerable.Range(0, steps).Select(i => i is >= 4 and < 8).ToArray();
+            var eagerFlip = Run(graph: false, allA, modes);
+            var graphFlip = Run(graph: true, allA, modes);
+            Assert.True(graphFlip.Counts.Launches >= steps - 2, "the graph must engage across tmp-mode flips");
+            for (int s = 0; s < eagerFlip.Logits.Count; s++)
+                Assert.True(eagerFlip.Logits[s].AsSpan().SequenceEqual(graphFlip.Logits[s]), $"tmp-mode flip: graph decode differs from eager at step {s}");
+            Assert.False(Enumerable.Range(1, steps).All(s => eagerFlip.Logits[s].AsSpan().SequenceEqual(eagerAllA.Logits[s])), "control: F32 vs BF16 tmp must differ somewhere, or the flip test cannot see a stale mode");
+            m.LoraMutCuda = CudaQwen3HybridDenseTransformerModel.LoraMutantCuda.StaleGraphKey;
+            List<float[]> staleFlip;
+            try { staleFlip = Run(graph: true, allA, modes).Logits; }
+            finally { m.LoraMutCuda = CudaQwen3HybridDenseTransformerModel.LoraMutantCuda.None; }
+            Assert.True(Enumerable.Range(0, staleFlip.Count).Any(s => !eagerFlip.Logits[s].AsSpan().SequenceEqual(staleFlip[s])), "the tmp-mode stale-graph mutant was not detected");
 
             // No adapter -> graph still engages and still equals eager (the plain path is untouched).
             var none = new ILoraAdapter?[steps];
@@ -301,6 +318,30 @@ public sealed class CudaBonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLora
             _out.WriteLine($"CUDA decode ms/token with adapter: F32-tmp {string.Join(" ", f.Select(x => x.ToString("F1")))}; BF16-tmp {string.Join(" ", b.Select(x => x.ToString("F1")))}");
         }
         finally { m.LoraTmpBf16Override = null; }
+    }
+
+    /// <summary>
+    /// A re-staging that fails (here an F32 factor outside the F16 range) must leave the previously staged adapter live and unchanged: the old factors are freed only
+    /// after the new ones are staged. Dispose-first would leave <c>_loraWeights</c> pointing at freed memory with the old <c>Source</c> still set.
+    /// </summary>
+    [SkippableFact]
+    public unsafe void Cuda_FailedRestaging_LeavesThePreviousAdapterLiveAndCorrect()
+    {
+        var m = Model();
+        var good = _fx.Adapter!;
+        var before = DriveText(m, good);
+        var site = good.EnumerateWeights()!.First();
+        var bad = new LoraAdapter("out-of-f16-range", 1, 1f, good.TargetModules);
+        nint b = LoraAdapter.AllocAligned((long)site.Weights.InputDim), a = LoraAdapter.AllocAligned((long)site.Weights.OutputDim);
+        for (int i = 0; i < site.Weights.InputDim; i++) ((float*)b)[i] = 1e6f;
+        for (int i = 0; i < site.Weights.OutputDim; i++) ((float*)a)[i] = 1e-3f;
+        bad.AddLayerWeights(site.Layer, site.Proj, new LoraLayerWeights(a, b, site.Weights.InputDim, site.Weights.OutputDim));
+        Assert.Throws<ArgumentException>(() => DriveText(m, bad));
+        var state = m.LoraWeightsStateForTest;
+        Assert.Same(good, state.Source);
+        Assert.True(state.Live, "the previous adapter's factors were freed by the failed re-staging");
+        var after = DriveText(m, good);
+        Assert.True(BitIdentical(before, after), "decode with the previous adapter changed after a failed re-staging");
     }
 
     [SkippableFact]

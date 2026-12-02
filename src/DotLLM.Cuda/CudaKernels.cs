@@ -2294,12 +2294,12 @@ public sealed unsafe partial class CudaKernels : IDisposable
     /// defaults to the rank (it differs only in a test mutant).
     /// </summary>
     public void LaunchLoraDeltaF16(nint x, nint bF16, nint aF16, nint tmpF32, nint y, int rows, int inDim, int outDim, int rank, float scale, nint stream,
-        int rankA = -1, bool tmpBf16 = false)
+        int rankA = -1, bool tmpBf16 = false, bool truncateTmpMutant = false)
     {
         if (rankA < 0) rankA = rank;
         uint rowTiles = (uint)((rows + LoraRowsPerBlock - 1) / LoraRowsPerBlock);
         nint xArg = x, bArg = bF16, tmpArg = tmpF32;
-        int inArg = inDim, rankArg = rank, rowsArg = rows, bf = tmpBf16 ? 1 : 0;
+        int inArg = inDim, rankArg = rank, rowsArg = rows, bf = tmpBf16 ? (truncateTmpMutant ? 2 : 1) : 0;
         void** a1 = stackalloc void*[] { &xArg, &bArg, &tmpArg, &inArg, &rankArg, &rowsArg, &bf };
         CudaDriverApi.cuLaunchKernel(_loraBReduceF16Func, (uint)rank, rowTiles, 1, 128, 1, 1, 0, stream, (nint)a1, 0).ThrowOnError();
 

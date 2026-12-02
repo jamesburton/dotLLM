@@ -786,7 +786,9 @@ long and O(1):
 Reading: the worst cell is KL 2.8e-6 and |dlogit| 0.021; the loss is about 1e-5 of the adapter's own effect and three orders under the 3e-3
 Vulkan/CPU parity bound. The F32 rerun is bit-identical (noise floor 0), so every difference above is the BF16 rounding. Time: decode ms/token
 (medians of 4 alternated reps, one process) 58.7 F32 vs 59.0 BF16 at rank 1 and 74.8 vs 75.2 at rank 32 - no measurable change, the saving is
-bytes only (and the 2.5 KB .. 512 KB scratch). The Vulkan scratch is now allocated at the BF16 size.
+bytes only (and the 2.5 KB .. 512 KB scratch). The Vulkan scratch is now allocated at the BF16 size, half the F32 bytes. 8-bit `tmp` (E4M3 or int8 with a
+per-row scale) was not tried: at decode the whole scratch is 1-64 B (rank 1-32), so there is no byte to save, and an 8-bit store would add a scale pass
+and a 2^-4-class rounding to every site for no measurable gain.
 
 CUDA arm: the same option is in the CUDA kernels (`tmpBf16`); `CudaLoraDeltaF16KernelTests.FusedKernel_Bf16Tmp_*` bounds the kernel error by one BF16
 rounding per `tmp` element (2^-8 relative, `sum_r |A||tmp|`) and `Cuda_Bf16Tmp_VsF32Tmp_KlLogitDeltaAndDecodeTime` reports the model-level KL /

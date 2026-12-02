@@ -36,18 +36,22 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         ValidateLoraAdapter(adapter);
         if (!ReferenceEquals(_loraWeights?.Source, adapter))
         {
-            _loraWeights?.Dispose();
-            _loraWeights = CudaLoraWeightsF16.Stage(adapter);
+            // Stage first: if it throws (F16 range, dtype, OOM) the previous adapter's factors are still live and still the active ones.
+            var staged = CudaLoraWeightsF16.Stage(adapter);
+            var old = _loraWeights;
+            _loraWeights = staged;
             DeviceAllocEpoch++;   // a graph captured ahead baked the old factor pointers
+            old?.Dispose();
         }
         long need = (long)tokenIds.Length * adapter.Rank;
         long needBytes = need * (LoraTmpBf16 ? sizeof(ushort) : sizeof(float));
         if (_loraTmp == 0 || _loraTmpBytes < needBytes)
         {
             if (_loraTmp != 0) CudaDriverApi.cuMemFree_v2(_loraTmp);
+            _loraTmp = 0; _loraTmpBytes = 0;   // freed: nothing may use the old pointer even if the allocation below fails
+            DeviceAllocEpoch++;                // a graph captured ahead baked the old tmp pointer
             CudaDriverApi.cuMemAlloc_v2(out _loraTmp, (nuint)needBytes).ThrowOnError();
             _loraTmpBytes = needBytes;
-            DeviceAllocEpoch++;
         }
         _lora = adapter;
         try { return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState: null); }
@@ -110,7 +114,17 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
 
     // LoRA stage-1 tmp[rows, rank] storage (#2110): BF16 by default (2 bytes, widened on read, F32 accumulate; Vulkan max KL 2.8e-6 vs F32 tmp, docs/PRECISION.md).
     // DOTLLM_LORA_TMP=f32 opts out to F32 tmp (the measurement control).
-    private static readonly bool s_loraTmpBf16Env = !string.Equals(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"), "f32", StringComparison.OrdinalIgnoreCase);
+    private static bool? s_loraTmpBf16Env;
+
+    /// <summary>Test hook: the staged adapter and whether its device factors are still live (a failed re-staging must leave the previous adapter intact).</summary>
+    internal (ILoraAdapter? Source, bool Live) LoraWeightsStateForTest => (_loraWeights?.Source, _loraWeights is { IsDisposed: false });
+
+    private static bool LoraTmpBf16FromEnv() => s_loraTmpBf16Env ??= ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
+
+    /// <summary>Unset or <c>bf16</c> means BF16, <c>f32</c> means F32; any other value (for example <c>fp32</c>) is an error rather than a silent BF16.</summary>
+    internal static bool ParseLoraTmpEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
+        : v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? false
+        : throw new ArgumentException($"DOTLLM_LORA_TMP='{v}' is not one of bf16, f32.");
 
     /// <summary>
     /// Store the stage-1 <c>tmp[rows, rank]</c> as BF16 (2 bytes, widened on read, F32 accumulate) instead of F32 (#2110 evaluation). Default on (BF16);
@@ -119,7 +133,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     /// </summary>
     internal bool? LoraTmpBf16Override { get; set; }
 
-    private bool LoraTmpBf16 => LoraTmpBf16Override ?? s_loraTmpBf16Env;
+    private bool LoraTmpBf16 => LoraTmpBf16Override ?? LoraTmpBf16FromEnv();
 
     /// <summary>Test seam (mutants), default none.</summary>
     internal enum LoraMutantCuda { None, ApplyTwice, SkipAll, DropScale, RankOffByOne, StaleGraphKey }

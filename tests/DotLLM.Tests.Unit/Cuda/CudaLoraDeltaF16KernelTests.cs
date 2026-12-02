@@ -107,7 +107,7 @@ public sealed unsafe class CudaLoraDeltaF16KernelTests
     }
 
     /// <summary>Runs the kernel on a fresh copy of y0; <paramref name="viaGraph"/> captures the two launches into a graph and replays it.</summary>
-    private static float[] Run(CudaKernels k, CudaStream stream, Case c, float scale, int rankA = -1, bool viaGraph = false, bool tmpBf16 = false)
+    private static float[] Run(CudaKernels k, CudaStream stream, Case c, float scale, int rankA = -1, bool viaGraph = false, bool tmpBf16 = false, bool truncate = false)
     {
         nint dx = Upload(c.X), dy = Upload(c.Y0), da = Upload(c.A), db = Upload(c.B);
         CudaDriverApi.cuMemAlloc_v2(out nint dtmp, (nuint)Math.Max(4L, (long)c.Rows * c.Rank * sizeof(float))).ThrowOnError();
@@ -116,7 +116,7 @@ public sealed unsafe class CudaLoraDeltaF16KernelTests
         {
             nint s = stream.Handle;
             if (!viaGraph)
-                k.LaunchLoraDeltaF16(dx, db, da, dtmp, dy, c.Rows, c.In, c.Out, c.Rank, scale, s, rankA, tmpBf16);
+                k.LaunchLoraDeltaF16(dx, db, da, dtmp, dy, c.Rows, c.In, c.Out, c.Rank, scale, s, rankA, tmpBf16, truncate);
             else
             {
                 CudaDriverApi.cuStreamBeginCapture_v2(s, CudaDriverApi.CU_STREAM_CAPTURE_MODE_RELAXED).ThrowOnError();
@@ -232,6 +232,53 @@ public sealed unsafe class CudaLoraDeltaF16KernelTests
         Assert.True(maxAbsDelta > 0, "BF16 tmp produced output identical to F32 tmp: the option is inert");
         Assert.True(bf.AsSpan().SequenceEqual(Run(k, stream, c, c.Scale, tmpBf16: true)), "BF16-tmp launches are not deterministic");
         Assert.True(bf.AsSpan().SequenceEqual(Run(k, stream, c, c.Scale, viaGraph: true, tmpBf16: true)), "BF16-tmp graph replay differs from eager");
+    }
+
+    private static float Bf16Rne(float v)
+    {
+        if (float.IsNaN(v)) return v;
+        uint u = BitConverter.SingleToUInt32Bits(v);
+        if ((u & 0x7F800000u) == 0x7F800000u) return v;   // +-inf
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return BitConverter.UInt32BitsToSingle(u & 0xFFFF0000u);
+    }
+
+    private static float Bf16Trunc(float v) => float.IsNaN(v) ? v : BitConverter.UInt32BitsToSingle(BitConverter.SingleToUInt32Bits(v) & 0xFFFF0000u);
+
+    /// <summary>
+    /// The BF16 store must be round-to-nearest-even, exactly. With B = [1, 0] and A = [1] the delta is bf16(x0), so y equals the host RNE of x0 bit for bit
+    /// (ties, carries into the exponent, negatives, large values, NaN). The truncation mutant must visibly differ, so the data can tell the two apart.
+    /// </summary>
+    [SkippableFact]
+    public void FusedKernel_Bf16Tmp_RoundsToNearestEven_Exactly_AndTruncationIsDetected()
+    {
+        Skip.IfNot(IsCudaDriverPresent(), "No CUDA GPU available");
+        string? ptx = FindPtxDir();
+        Skip.If(ptx is null, "lora_delta_f16.ptx not found");
+        using var ctx = CudaContext.Create(0);
+        using var stream = CudaStream.Create();
+        using var k = new CudaKernels(ptx!);
+        Skip.IfNot(k.HasLoraDeltaF16, "lora_delta_f16 not loaded");
+        float[] v =
+        [
+            1f + 0.75f / 128f, 1f + 1f / 256f, 1f + 3f / 256f, 3.14159274f, -2.71828175f, 1e-3f, 12345.678f, 0.99999994f, -0.99999994f, 65504f * 3f,
+            BitConverter.UInt32BitsToSingle(0x7F7FFFFFu), float.NaN, BitConverter.UInt32BitsToSingle(0x7FFFFFFFu),
+        ];
+        var c = new Case { Rows = v.Length, In = 2, Out = 1, Rank = 1, Scale = 1f, Y0 = new float[v.Length], X = new float[v.Length * 2],
+                           B = [(Half)1f, (Half)0f], A = [(Half)1f] };
+        for (int t = 0; t < v.Length; t++) c.X[t * 2] = v[t];
+        var got = Run(k, stream, c, 1f, tmpBf16: true);
+        var trunc = Run(k, stream, c, 1f, tmpBf16: true, truncate: true);
+        int truncDiffers = 0;
+        for (int t = 0; t < v.Length; t++)
+        {
+            float want = Bf16Rne(v[t]);
+            if (float.IsNaN(want)) { Assert.True(float.IsNaN(got[t]), $"x={v[t]}: NaN must stay NaN, got {got[t]}"); continue; }
+            Assert.Equal(BitConverter.SingleToUInt32Bits(want), BitConverter.SingleToUInt32Bits(got[t]));
+            if (BitConverter.SingleToUInt32Bits(trunc[t]) != BitConverter.SingleToUInt32Bits(want)) truncDiffers++;
+            Assert.Equal(BitConverter.SingleToUInt32Bits(Bf16Trunc(v[t])), BitConverter.SingleToUInt32Bits(trunc[t]));
+        }
+        Assert.True(truncDiffers >= 3, $"the data must distinguish truncation from RNE (only {truncDiffers} values differ)");
     }
 
     [SkippableFact]
