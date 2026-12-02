@@ -364,6 +364,43 @@ public sealed class ModelAdapterVariantsTests : IDisposable
         Assert.Contains(BaseFile, ex.Message);
     }
 
+    [Fact]
+    public async Task PullJob_ForAnAdapterVariant_FetchesTheAdapterThenTheBase_AndCompletesOnlyWhenBothMatchTheirPins()
+    {
+        var v = Entry();
+        using var hub = new MultiHub(new() { [$"/{AdapterRepo}/resolve/{AdapterCommit}/{AdapterFile}"] = AdapterBytes, [$"/{BaseRepo}/resolve/{BaseCommit}/{BaseFile}"] = BaseBytes });
+        using var manager = new ModelPullManager(() => new HuggingFaceDownloader(cdnBase: hub.BaseUrl), CacheRoot, ModelsDir);
+
+        var job = manager.StartVariant(v);
+        await job.WaitAsync();
+        var dto = job.ToDto();
+
+        Assert.Equal("completed", dto.Status);
+        Assert.Equal("abliterated:lora", dto.Variant);
+        Assert.Equal(BaseFile, dto.Filename);                                   // the job's own file is the stock base ...
+        Assert.Equal(Sha(BaseBytes), dto.VerifiedSha256);
+        Assert.NotNull(dto.AdapterPath);                                         // ... and the adapter rode along, verified
+        Assert.Equal(Sha(AdapterBytes), dto.AdapterSha256);
+        Assert.Equal(AdapterBytes, await File.ReadAllBytesAsync(dto.AdapterPath!));
+        Assert.Null(ModelVariantStore.ReadRecord(BaseRepo, BaseFile, ModelsDir));   // still no variant sidecar on the base
+        Assert.NotNull(ModelVariantStore.TryFindRecordedResolved(v, ModelsDir));
+    }
+
+    [Fact]
+    public async Task PullJob_ForAnAdapterVariant_FailsWhenTheAdapterIsNotThePinnedFile()
+    {
+        var v = Entry();
+        using var hub = new MultiHub(new() { [$"/{AdapterRepo}/resolve/{AdapterCommit}/{AdapterFile}"] = Payload(55, 2048), [$"/{BaseRepo}/resolve/{BaseCommit}/{BaseFile}"] = BaseBytes });
+        using var manager = new ModelPullManager(() => new HuggingFaceDownloader(cdnBase: hub.BaseUrl), CacheRoot, ModelsDir);
+
+        var job = manager.StartVariant(v);
+        await job.WaitAsync();
+
+        Assert.Equal("failed", job.ToDto().Status);
+        Assert.Contains("sha256 mismatch", job.ToDto().Error);
+        Assert.Null(job.ToDto().AdapterPath);
+    }
+
     // ───────────────────────────── ids ─────────────────────────────
 
     [Fact]
