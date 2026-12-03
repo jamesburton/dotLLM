@@ -158,7 +158,8 @@ public static unsafe class GgufLoraAdapterLoader
                 int inDim = aDesc.Shape[0], outDim = bDesc.Shape[1];
                 bool stacked = key.Proj.StartsWith(StackedExperts, StringComparison.Ordinal);
                 int count = stacked ? aDesc.Shape[2] : 1;
-                long aElemsOne = (long)inDim * rank, bElemsOne = (long)outDim * rank;
+                int siteRank = aDesc.Shape[1];   // the tensor's own rank (one rank per adapter today; sized per site so a per-site rank needs no change here)
+                long aElemsOne = (long)inDim * siteRank, bElemsOne = (long)outDim * siteRank;
                 for (int e = 0; e < count; e++)
                 {
                     string proj = stacked ? $"mlp.experts.{e}.{key.Proj[StackedExperts.Length..]}" : key.Proj;

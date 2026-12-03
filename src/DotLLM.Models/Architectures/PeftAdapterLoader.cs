@@ -478,7 +478,7 @@ public static unsafe class PeftAdapterLoader
             {
                 try
                 {
-                    GdnValueHeadLayout.ToGgufLayout(proj, layer, baseConfig, aHandle, bHandle, inputDim, outputDim, rank, storeDType == LoraWeightDType.F32 ? 4 : 2);
+                    GdnValueHeadLayout.ToGgufLayout(proj, layer, baseConfig, aHandle, bHandle, inputDim, outputDim, rA, storeDType == LoraWeightDType.F32 ? 4 : 2);
                 }
                 catch
                 {
@@ -601,10 +601,11 @@ public static unsafe class PeftAdapterLoader
         //   2. else adapter_config.json target_parameters, when this layer's module declares exactly one of the two parameters;
         //   3. else the shape heuristic in > out => gate_up_proj, which is WRONG whenever hidden < 2 * intermediate (gate_up then has out > in and reads as down_proj) - last resort, only for a
         //      pair that declares both parameters and comes with no config.
+        string modulePath = ModulePathOf(pair.ATensor.Name);
         bool isGateUp;
         if (baseConfig?.Moe is { } moeCfg)
         {
-            int h = baseConfig.HiddenSize, mi = moeCfg.MoeIntermediateSize;
+            int h = baseConfig.HiddenSize, mi = moeCfg.IntermediateSizeForLayer(layer);
             bool guShape = inDim == h && outDim == 2 * mi, dnShape = inDim == mi && outDim == h;
             if (guShape == dnShape)
                 throw new InvalidDataException(
@@ -615,7 +616,7 @@ public static unsafe class PeftAdapterLoader
         }
         else
         {
-            bool declaresGateUp = DeclaresFused(targetParameters, layer, "gate_up_proj"), declaresDown = DeclaresFused(targetParameters, layer, "down_proj");
+            bool declaresGateUp = DeclaresFused(targetParameters, modulePath, "gate_up_proj"), declaresDown = DeclaresFused(targetParameters, modulePath, "down_proj");
             if (declaresGateUp != declaresDown) isGateUp = declaresGateUp;
             else if (inDim > outDim) isGateUp = true;
             else if (inDim < outDim) isGateUp = false;
@@ -626,11 +627,11 @@ public static unsafe class PeftAdapterLoader
         }
 
         string paramName = isGateUp ? "gate_up_proj" : "down_proj";
-        if (targetParameters.Count > 0 && !DeclaresFused(targetParameters, layer, paramName))
+        if (targetParameters.Count > 0 && !DeclaresFused(targetParameters, modulePath, paramName))
             throw new InvalidDataException(
                 $"PEFT ParamWrapper pair at layer={layer} region={region} was inferred as "
                 + $"'{paramName}' (in={inDim}, out={outDim}) but adapter_config.json target_parameters "
-                + $"declares no '...layers.{layer}.[mlp.]experts.{paramName}' entry.");
+                + $"selects no '{modulePath}.{paramName}' (peft matches an entry equal to the parameter path or a dotted suffix of it).");
 
         int inter = outDim;
         if (isGateUp)
@@ -682,12 +683,30 @@ public static unsafe class PeftAdapterLoader
         }
     }
 
-    /// <summary>True when <paramref name="targetParameters"/> names <c>layers.{layer}.[mlp.]experts.{param}</c> (DiffusionGemma <c>layers.N.experts.*</c> or Qwen3.5 <c>layers.N.mlp.experts.*</c>).</summary>
-    private static bool DeclaresFused(IReadOnlyList<string> targetParameters, int layer, string param)
+    /// <summary>
+    /// The module path peft serialised a ParamWrapper pair under: the tensor name without the <c>base_model.model.</c> wrapper prefix, the <c>.lora_{A,B}[.default].weight</c> suffix and the
+    /// <c>.base_layer</c> of the inner wrapper, e.g. <c>model.language_model.layers.0.mlp.experts</c>.
+    /// </summary>
+    private static string ModulePathOf(string tensorName)
     {
+        string n = tensorName;
+        int i = n.LastIndexOf(".lora_", StringComparison.Ordinal);
+        if (i >= 0) n = n[..i];
+        if (n.EndsWith(".base_layer", StringComparison.Ordinal)) n = n[..^".base_layer".Length];
+        if (n.StartsWith("base_model.model.", StringComparison.Ordinal)) n = n["base_model.model.".Length..];
+        else if (n.StartsWith("base_model.", StringComparison.Ordinal)) n = n["base_model.".Length..];
+        return n;
+    }
+
+    /// <summary>
+    /// True when <paramref name="targetParameters"/> selects <c>{modulePath}.{param}</c> by peft's own rule (<c>tuners_utils.py</c>): the entry equals the full parameter path or the path ends with
+    /// <c>"." + entry</c>, so the short forms peft documents (<c>mlp.experts.gate_up_proj</c>) and the DiffusionGemma <c>decoder.layers.0.experts.gate_up_proj</c> both match.
+    /// </summary>
+    private static bool DeclaresFused(IReadOnlyList<string> targetParameters, string modulePath, string param)
+    {
+        string full = modulePath + "." + param;
         foreach (var tp in targetParameters)
-            if (tp.EndsWith($"layers.{layer}.experts.{param}", StringComparison.Ordinal)
-                || tp.EndsWith($"layers.{layer}.mlp.experts.{param}", StringComparison.Ordinal))
+            if (string.Equals(tp, full, StringComparison.Ordinal) || full.EndsWith("." + tp, StringComparison.Ordinal))
                 return true;
         return false;
     }

@@ -19,11 +19,12 @@ namespace DotLLM.Tests.Unit.Models.Lora;
 /// </summary>
 public sealed unsafe class PeftGdnRealOracleTests
 {
-    private static string? Dir()
+    private static string? Dir(string kind)
     {
         string? v = Environment.GetEnvironmentVariable("DOTLLM_PEFT_GDN_ORACLE");
         if (string.IsNullOrEmpty(v)) return null;
         string dir = v == "1" ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache", "peft-gdn-oracle") : v;
+        dir = Path.Combine(dir, kind);
         return File.Exists(Path.Combine(dir, "model-f32.gguf")) ? dir : null;
     }
 
@@ -57,10 +58,12 @@ public sealed unsafe class PeftGdnRealOracleTests
         return m;
     }
 
-    [SkippableFact]
-    public void PeftAdapterOnTinyQwen35Moe_MatchesTransformersPeftLogits()
+    [SkippableTheory]
+    [InlineData("moe")]
+    [InlineData("dense")]
+    public void PeftAdapterOnTinyQwen35_MatchesTransformersPeftLogits(string kind)
     {
-        string? dir = Dir();
+        string? dir = Dir(kind);
         Skip.If(dir is null, "DOTLLM_PEFT_GDN_ORACLE is not set (or the fixture directory has no model-f32.gguf).");
         var (baseRef, bShape) = ReadNpy(Path.Combine(dir!, "base_logits.npy"));
         var (adaptedRef, aShape) = ReadNpy(Path.Combine(dir!, "adapted_logits.npy"));
@@ -72,6 +75,15 @@ public sealed unsafe class PeftGdnRealOracleTests
         using var _m = model; using var _g = gguf;
         using var adapter = PeftAdapterLoader.LoadFromDirectory("real", Path.Combine(dir!, "adapter"), config);
         Assert.Equal(3, adapter.Rank);
+        var loadedSites = adapter.EnumerateWeights()!.Select(e => e.Proj).ToHashSet(StringComparer.Ordinal);
+        foreach (string site in new[] { "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj", "q_proj", "o_proj" })
+            Assert.Contains(site, loadedSites);
+        if (kind == "moe")
+            foreach (string site in new[] { "mlp.gate", "mlp.shared_expert_gate", "mlp.shared_expert.up_proj", "mlp.experts.0.gate_proj", "mlp.experts.3.up_proj", "mlp.experts.2.down_proj" })
+                Assert.Contains(site, loadedSites);
+        else
+            foreach (string site in new[] { "gate_proj", "up_proj", "down_proj" })
+                Assert.Contains(site, loadedSites);
 
         float refEffect = 0;
         for (int i = 0; i < baseRef.Length; i++) refEffect = MathF.Max(refEffect, MathF.Abs(adaptedRef[i] - baseRef[i]));
@@ -91,8 +103,8 @@ public sealed unsafe class PeftGdnRealOracleTests
             var refBase = baseRef.AsSpan(t * vocab, vocab);
             var refAdapted = adaptedRef.AsSpan(t * vocab, vocab);
             float baseErr = MaxDiff(baseOurs, refBase), adaptedErr = MaxDiff(adaptedOurs, refAdapted);
-            Assert.True(baseErr < 5e-3f * scale, $"position {t}: base GGUF vs transformers differ by {baseErr:E2} (scale {scale:E2}): the fixture itself is off");
-            Assert.True(adaptedErr < 5e-3f * scale, $"position {t}: adapted dotLLM vs transformers + peft differ by {adaptedErr:E2} (scale {scale:E2}, adapter effect {refEffect:E2})");
+            Assert.True(baseErr < 1e-3f * scale, $"position {t}: base GGUF vs transformers differ by {baseErr:E2} (scale {scale:E2}): the fixture itself is off");
+            Assert.True(adaptedErr < 1e-3f * scale, $"position {t}: adapted dotLLM vs transformers + peft differ by {adaptedErr:E2} (scale {scale:E2}, adapter effect {refEffect:E2})");
             Assert.True(adaptedErr * 20 < refEffect, "the adapted run must be far closer to the reference than the un-adapted run is");
         }
     }
