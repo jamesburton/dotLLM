@@ -6,6 +6,7 @@ using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using System.Collections.Concurrent;
 using DotLLM.Core.Models;
+using DotLLM.HuggingFace;
 using DotLLM.Core.Tensors;
 using DotLLM.Engine;
 using DotLLM.Engine.KvCache;
@@ -57,7 +58,11 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         _state = ServerStartup.CreateBareState(new ServerOptions { Model = "none", MaxResidentModels = 4 });
         builder.Services.AddSingleton(_state);
         _app = builder.Build();
+        _app.UseRequestLifecycleLog();   // request scopes, so the #1023 activation grants actually exist (#2116 review)
         _app.MapDotLLMEndpoints(serveUi: false);
+        // Per-model profiles: each model's own system prompt must be the one its prompt is rendered with.
+        ModelProfileStore.Save("model-x", new ModelProfile { From = "acme/base-GGUF/base.gguf", System = "SYS-model-x" });
+        ModelProfileStore.Save("model-y", new ModelProfile { From = "acme/base-GGUF/base.gguf", System = "SYS-model-y" });
         await _app.StartAsync();
         _http = new HttpClient { BaseAddress = new Uri(_app.Urls.First()), Timeout = TimeSpan.FromSeconds(60) };
     }
@@ -90,6 +95,11 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         private int _hiddenForwards;
 
         public int Forwards => Volatile.Read(ref _forwards);
+
+        /// <summary>When set, every forward pass waits on it (after signalling <see cref="ForwardEntered"/>).</summary>
+        public ManualResetEventSlim? ForwardGate { get; set; }
+        public bool NeverEos { get; set; }
+        public ManualResetEventSlim ForwardEntered { get; } = new(false);
         public int HiddenForwards => Volatile.Read(ref _hiddenForwards);
 
         public unsafe ITensor ForwardHidden(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
@@ -109,6 +119,8 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         public unsafe ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
         {
             Interlocked.Increment(ref _forwards);
+            ForwardEntered.Set();
+            ForwardGate?.Wait(TimeSpan.FromSeconds(30));
             int batch = tokenIds.Length;
             int step;
             lock (_lock)
@@ -120,7 +132,7 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
                     _steps[kvCache] = step + 1;
                 }
             }
-            int emit = step < 1 ? 9 : 0;   // one token, then EOS (id 0)
+            int emit = step < 1 || NeverEos ? 9 : 0;   // one token, then EOS (id 0), unless it is to run until cancelled
 
             nint logits = (nint)NativeMemory.AlignedAlloc((nuint)((long)batch * Vocab * sizeof(float)), 64);
             float* dst = (float*)logits;
@@ -173,20 +185,26 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         public int CountTokens(string text) { hook.Fire(); Seen.Enqueue(text); return 3; }
     }
 
+    private sealed class StubParser : IToolCallParser
+    {
+        public ToolCall[]? TryParse(string generatedText) => null;
+        public bool IsToolCallStart(string text) => false;
+    }
+
     private sealed class FakeTemplate(OneShot hook, string id) : IChatTemplate
     {
         public string Apply(IReadOnlyList<ChatMessage> messages, ChatTemplateOptions options)
         {
             hook.Fire();
             // Each model's template is visibly different: a prompt rendered by another model's template carries the wrong marker.
-            return $"[fmt-{id}]\n" + string.Concat(messages.Select(m => m.Role + ": " + m.Content + "\n")) + "assistant:\n";
+            return $"[fmt-{id}][think={options.EnableThinking}]\n" + string.Concat(messages.Select(m => m.Role + ": " + m.Content + "\n")) + "assistant:\n";
         }
     }
 
     private sealed record Fixture(string Id, CountingModel Model, FakeTokenizer Tokenizer, ResidentModelSnapshot Snapshot, OneShot Hook);
 
     /// <summary>A stashed model with a real scheduler behind it, or (with an adapter path) a "base + adapter" variant that has none.</summary>
-    private Fixture Stash(string id, bool adapterVariant = false)
+    private Fixture Stash(string id, bool adapterVariant = false, IToolCallParser? parser = null)
     {
         var hook = new OneShot();
         var model = new CountingModel();
@@ -202,6 +220,7 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
                 VariantAdapterPath = adapterVariant ? "adapter.gguf" : null,
             },
             Config = Config,
+            ToolCallParser = parser,
             KvCacheFactory = kv,
             PagedFactory = paged,
             Model = model,
@@ -300,6 +319,8 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         Assert.NotEmpty(x.Tokenizer.Seen);
         if (surface is "chat" or "messages")
             Assert.All(x.Tokenizer.Seen, t => Assert.StartsWith("[fmt-model-x]", t, StringComparison.Ordinal));
+        if (surface is "chat" or "messages" or "ollama")   // the profile's system prompt is the admitted model's, not the swapped-in one's
+            Assert.All(x.Tokenizer.Seen, t => { Assert.Contains("SYS-model-x", t, StringComparison.Ordinal); Assert.DoesNotContain("SYS-model-y", t, StringComparison.Ordinal); });
         Assert.Equal(0, y.Model.Forwards);
         Assert.True(x.Model.Forwards > 0);
     }
@@ -308,20 +329,26 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
     [InlineData("completions", false)]
     [InlineData("completions", true)]
     [InlineData("chat", false)]
+    [InlineData("chat", true)]
     [InlineData("messages", false)]
+    [InlineData("messages", true)]
     [InlineData("ollama", false)]
+    [InlineData("ollama", true)]
     public async Task AdapterVariantRequest_NeverRunsOnTheSchedulerOfTheBaseModelSwappedInBeforeEnqueue(string surface, bool stream)
     {
         // #2112/#2111: a "base + adapter" variant has no scheduler. A request admitted for it that finds the (scheduler-bearing) base live
-        // after a swap must not be enqueued there: that would answer from the stock model without the adapter.
+        // after a swap must not be enqueued there: that would answer from the stock model without the adapter. It runs on the variant's
+        // own generator, and succeeds.
         var variant = Stash("model-v", adapterVariant: true);
         var baseModel = Stash("model-b");
         await Activate("model-v");
         Assert.Null(_state!.Scheduler);
         SwapAwayOnFirstTouch(variant, baseModel);
 
-        await Post(surface, stream, "model-v");
+        var (status, body) = await Post(surface, stream, "model-v");
 
+        Assert.True(status == 200, $"status {status}: {body}");
+        Assert.True(variant.Model.Forwards > 0, "the variant's own model must have run the request");
         Assert.Equal(0, baseModel.Model.Forwards);
         Assert.Empty(baseModel.Tokenizer.Seen);
         Assert.Equal("model-v", _state.Options.ModelId);
@@ -480,5 +507,91 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         Assert.Equal(0, y.Model.HiddenForwards);
         Assert.True(x.Model.HiddenForwards > 0);
         Assert.Equal("model-x", _state!.Options.ModelId);
+    }
+
+    // ── #2116 review: the activation grant survives binding ──
+
+    [Fact]
+    public async Task ARequestForAnotherModel_WaitsForTheGrantOfASchedulerRequestThatJustActivated_AndDoesNotCancelItMidGeneration()
+    {
+        // Y is active; a request for X swaps Y -> X (it now holds the #1023 activation grant) and starts generating on X's scheduler, which
+        // is blocked inside its first forward pass. A request for Y arrives meanwhile. The grant must hold it back: swapping now would
+        // dispose X's scheduler under the running generation (a 500 with an empty body, or a truncated stream).
+        var x = Stash("model-x");
+        Stash("model-y");
+        await Activate("model-y");
+        x.Model.ForwardGate = new ManualResetEventSlim(false);
+
+        var post = Post("completions", false, "model-x");
+        for (int i = 0; i < 3000 && !x.Model.ForwardEntered.IsSet; i++) await Task.Delay(10);
+        Assert.True(x.Model.ForwardEntered.IsSet, "X's request never reached its scheduler");
+
+        var yActivation = _state!.EnsureActiveAsync("model-y", null, CancellationToken.None);
+        await Task.Delay(500);
+        Assert.False(yActivation.IsCompleted, "the swap to Y must wait for X's activation grant, not run under X's generation");
+        Assert.Equal("model-x", _state.Options.ModelId);
+
+        x.Model.ForwardGate.Set();
+        var (status, body) = await post;
+        Assert.True(status == 200, $"status {status}: {body}");
+        Assert.Null(await yActivation.WaitAsync(TimeSpan.FromSeconds(30)));   // and Y gets its turn once X's request has ended
+        Assert.Equal("model-y", _state.Options.ModelId);
+    }
+
+    [Fact]
+    public async Task ASwapDuringGeneration_SurfacesAsModelUnavailable_NotACancellationOrA500()
+    {
+        // The grant is a courtesy with a time limit; a swap that does land mid-generation (idle sweep, explicit load) disposes the
+        // scheduler and cancels its sequences while the request's own token is untouched: that is a 503, not an OperationCanceledException.
+        var x = Stash("model-x");
+        Stash("model-y");
+        await Activate("model-x");
+        var binding = await _state!.BindSchedulerAsync("model-x", CancellationToken.None);
+        x.Model.ForwardGate = new ManualResetEventSlim(false);
+        x.Model.NeverEos = true;   // keeps generating until the swap cancels it
+        var request = new InferenceRequest { TokenIds = [3, 4, 5], Options = new InferenceOptions { MaxTokens = 50 } };
+        var pending = _state.EnqueueTrackedAsync(binding!.Scheduler, request, CancellationToken.None, binding.ModelId);
+        for (int i = 0; i < 3000 && !x.Model.ForwardEntered.IsSet; i++) await Task.Delay(10);
+
+        var swap = Activate("model-y");     // waits for the blocked step, then disposes X's scheduler
+        await Task.Delay(100);
+        x.Model.ForwardGate.Set();
+
+        await Assert.ThrowsAsync<ModelUnavailableException>(() => pending);
+        await swap;
+    }
+
+    // ── #2116 review: the tool-call parser is the admitted model's ──
+
+    [Theory]
+    [InlineData("chat")]
+    [InlineData("messages")]
+    public async Task ToolChoiceConstraint_UsesTheAdmittedModelsToolCallParser_WhenTheSwapLandsRightAfterAdmission(string surface)
+    {
+        // X has a tool-call parser, Y has none. tool_choice "required" constrains decoding only with a parser, and a constrained request
+        // renders with thinking off: the prompt X sees must carry think=False. Reading Y's (absent) parser renders it with no constraint.
+        var x = Stash("model-x", parser: new StubParser());
+        var y = Stash("model-y");
+        await Activate("model-x");
+        SwapAwayRightAfterAdmission(y);
+
+        string path, body;
+        if (surface == "chat")
+        {
+            path = "/v1/chat/completions";
+            body = """{"model":"model-x","max_tokens":4,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],"tool_choice":"required"}""";
+        }
+        else
+        {
+            path = "/v1/messages";
+            body = """{"model":"model-x","max_tokens":4,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"f","description":"d","input_schema":{"type":"object"}}],"tool_choice":{"type":"any"}}""";
+        }
+        using var req = new HttpRequestMessage(HttpMethod.Post, path) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        req.Headers.Add("anthropic-version", "2023-06-01");
+        using var resp = await _http.SendAsync(req);   // the status is not the point: constrained decoding on a stub vocabulary may refuse
+
+        Assert.NotEmpty(x.Tokenizer.Seen);
+        Assert.All(x.Tokenizer.Seen, t => Assert.Contains("[think=False]", t, StringComparison.Ordinal));
+        Assert.Empty(y.Tokenizer.Seen);
     }
 }

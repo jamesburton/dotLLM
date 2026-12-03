@@ -49,7 +49,7 @@ public static class ChatCompletionEndpoint
         }
 
         // Validate request structure
-        var validationError = RequestValidator.ValidateChatRequest(request, state.Options.EffectiveMaxMessages);
+        var validationError = RequestValidator.ValidateChatRequest(request, view.Options.EffectiveMaxMessages);
         if (validationError is not null)
         {
             await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(validationError), keepAlive);
@@ -59,7 +59,7 @@ public static class ChatCompletionEndpoint
         // chunk_cache (docs/CHUNK_CACHE.md): with --chunk-cache on and an annotated body only; otherwise null and nothing
         // below changes. The namespace is server-assigned (ChunkCacheAuth: the caller's API key's namespace, or the default for
         // a local caller); an unauthenticated caller is served normally but its chunks are never looked up.
-        var chunkCache = state.Options.ChunkCache.Enabled
+        var chunkCache = view.Options.ChunkCache.Enabled
             ? BeginChunkCache(request, state, httpContext)
             : null;
         if (chunkCache?.Parsed.Error is { } chunkParseError)
@@ -82,7 +82,7 @@ public static class ChatCompletionEndpoint
 
         var ct = httpContext.RequestAborted;
         var requestId = RequestConverter.GenerateRequestId();
-        // (#2116) The id the activation returned (read under the gate), not state.Options.ModelId: a swap between the two would name another model.
+        // (#2116) The id the activation returned (read under the gate), not view.Options.ModelId: a swap between the two would name another model.
         var modelId = activatedModelId;
 
         // Validate prefix_id reference (Step 37): must be registered if supplied.
@@ -108,13 +108,13 @@ public static class ChatCompletionEndpoint
             return;
         }
 
-        if (!TryRender(request, state, out var rendered, out string? templateError, out string? templateParam, view.ChatTemplate))
+        if (!TryRender(request, state, out var rendered, out string? templateError, out string? templateParam, view))
         {
             await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(templateError!, param: templateParam), keepAlive);
             return;
         }
         var (engineMessages, messages, tools, toolChoice, constrained, templateOptions, prompt) = rendered;
-        var plan = ReasoningSupport.Plan(state.Options.ReasoningFormat, request.ReasoningFormat, constrained, prompt, out string? planError, view.ChatTemplate);
+        var plan = ReasoningSupport.Plan(view.Options.ReasoningFormat, request.ReasoningFormat, constrained, prompt, out string? planError, view.ChatTemplate);
         if (planError is not null)
         {
             await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(planError, param: "reasoning_format"), keepAlive);
@@ -123,9 +123,9 @@ public static class ChatCompletionEndpoint
 
         // Validate prompt length against model context. A thinking budget raises max_tokens to leave room for the
         // answer (#1292); the context window still caps it below.
-        int? thinkingBudget = plan.ThinkingBudget(request.ThinkingBudgetTokens ?? request.ReasoningBudgetTokens, state.Options.ReasoningBudget);
+        int? thinkingBudget = plan.ThinkingBudget(request.ThinkingBudgetTokens ?? request.ReasoningBudgetTokens, view.Options.ReasoningBudget);
         int maxTokens = ReasoningSupport.WithAnswerReserve(
-            request.MaxTokens ?? state.EffectiveSamplingDefaults.MaxTokens, thinkingBudget, state.Options.ReasoningAnswerReserve);
+            request.MaxTokens ?? state.EffectiveSamplingDefaultsFor(view).MaxTokens, thinkingBudget, view.Options.ReasoningAnswerReserve);
         var promptError = RequestValidator.ValidatePromptLength(
             prompt, view.Tokenizer!, view.Config!.MaxSequenceLength,
             maxTokens, out int effectiveMaxTokens, out int promptTokenCount);
@@ -138,18 +138,18 @@ public static class ChatCompletionEndpoint
         // Build inference options with clamped max_tokens
         var stopSequences = plan.FilterStops(CommonStopSequences);
         var options = RequestConverter.ToInferenceOptions(request, stopSequences,
-            state.EffectiveSamplingDefaults,
+            state.EffectiveSamplingDefaultsFor(view),
             new DotLLM.Core.Configuration.ThreadingConfig(
-                state.Options.Threads, state.Options.DecodeThreads));
+                view.Options.Threads, view.Options.DecodeThreads));
         options = plan.Gate(options with { MaxTokens = effectiveMaxTokens }, ReasoningSupport.UngatedStops);
-        options = plan.WithThinkingBudget(options, thinkingBudget, request.ReasoningBudgetMessage ?? state.Options.ReasoningBudgetMessage);
+        options = plan.WithThinkingBudget(options, thinkingBudget, request.ReasoningBudgetMessage ?? view.Options.ReasoningBudgetMessage);
         // (#1093) Tell the engine where the generation prompt starts so the recurrent-prefix snapshot lands before it.
         // Set once here: every dispatch below (scheduler, Generate, streaming) carries these options.
         options = options with
         {
             GenerationPromptSuffix = ReasoningSupport.GenerationPromptSuffix(view.ChatTemplate, messages, templateOptions, prompt),
             // (#1654) And where its last user message starts: the conversation's save point for the agent-aware prefix policy.
-            SavePointPrefix = state.Options.PromptCachePolicy == PrefixCachePolicy.Agent
+            SavePointPrefix = view.Options.PromptCachePolicy == PrefixCachePolicy.Agent
                 ? ReasoningSupport.SavePointPrefix(view.ChatTemplate, messages, templateOptions, prompt) : null,
         };
 
@@ -158,7 +158,7 @@ public static class ChatCompletionEndpoint
         // effect on generation. The Anthropic surface has honoured it since #449; this shares
         // that implementation rather than forking a second one.
         var effectiveToolParser = ToolChoiceBinder.Apply(
-            toolChoice, tools, state.ToolCallParser, ref options, out bool forcedToolCall);
+            toolChoice, tools, view.ToolCallParser, ref options, out bool forcedToolCall);
 
         // chunk_cache: locate, verify and look up the annotated spans in the prompt exactly as rendered. Read-only: the
         // prompt, the options and the dispatch below are those of the unannotated request. A per-request adapter changes the
@@ -270,11 +270,12 @@ public static class ChatCompletionEndpoint
     /// </summary>
     /// <returns>False with the template error (400) when the template refuses the request.</returns>
     internal static bool TryRender(ChatCompletionRequest request, ServerState state, out RenderedChat rendered,
-        out string? templateError, out string? templateParam, DotLLM.Tokenizers.IChatTemplate? template = null)
+        out string? templateError, out string? templateParam, ServerState.ModelView? view = null)
     {
         // Convert DTOs to engine types
         var engineMessages = RequestConverter.ToMessages(request.Messages);
-        var messages = ProfileSystemPrompt.Apply(state.ActiveProfile?.System, engineMessages.ToArray());
+        var profile = view is null ? state.ActiveProfile : view.Profile;
+        var messages = ProfileSystemPrompt.Apply(profile?.System, engineMessages.ToArray());
         var tools = RequestConverter.ToTools(request.Tools);
         var toolChoice = RequestConverter.ParseToolChoice(request.ToolChoice);
 
@@ -283,10 +284,10 @@ public static class ChatCompletionEndpoint
         // coexist with an open <think> block, so such requests default thinking off.
         var parsedResponseFormat = RequestConverter.ParseResponseFormat(request.ResponseFormat);
         bool constrained = parsedResponseFormat is not (null or DotLLM.Core.Configuration.ResponseFormat.Text)
-            || ReasoningSupport.ToolChoiceConstrains(toolChoice, tools, state.ToolCallParser);
+            || ReasoningSupport.ToolChoiceConstrains(toolChoice, tools, view is null ? state.ToolCallParser : view.ToolCallParser);
         var templateOptions = ReasoningSupport.BuildTemplateOptions(
             tools, request.EnableThinking, request.ReasoningEffort, request.ChatTemplateKwargs, constrained);
-        bool ok = ReasoningSupport.TryApply(template ?? state.ChatTemplate!, messages, templateOptions,
+        bool ok = ReasoningSupport.TryApply(view?.ChatTemplate ?? state.ChatTemplate!, messages, templateOptions,
             out string prompt, out templateError, out templateParam);
         rendered = new RenderedChat(engineMessages, messages, tools, toolChoice, constrained, templateOptions, prompt);
         return ok;

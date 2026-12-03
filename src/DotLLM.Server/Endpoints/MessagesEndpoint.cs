@@ -102,7 +102,7 @@ public static class MessagesEndpoint
             return;
         }
 
-        var validationError = ValidateRequest(request, maxMessages: state.Options.EffectiveMaxMessages);
+        var validationError = ValidateRequest(request, maxMessages: view.Options.EffectiveMaxMessages);
         if (validationError is not null)
         {
             await WriteErrorAsync(httpContext, 400, "invalid_request_error", validationError);
@@ -115,7 +115,7 @@ public static class MessagesEndpoint
         ChunkCacheExchange? chunkCache;
         try
         {
-            chunkCache = state.Options.ChunkCache.Enabled
+            chunkCache = view.Options.ChunkCache.Enabled
                 ? BeginChunkCache(request, state, httpContext)
                 : null;
         }
@@ -135,10 +135,10 @@ public static class MessagesEndpoint
         var messageId = AnthropicConverter.GenerateMessageId();
         // Echo the model that actually served the request, not the requested alias — after
         // EnsureActiveAsync, Options.ModelId is the active model's key.
-        // (#2116) The id the activation returned under the gate: state.Options.ModelId may already name another model.
+        // (#2116) The id the activation returned under the gate: view.Options.ModelId may already name another model.
         var modelId = activatedModelId;
 
-        string? prompt = BuildPrompt(request, state, view.ChatTemplate!, out var tools, out bool constrained, out string? templateError, out string? generationPromptSuffix,
+        string? prompt = BuildPrompt(request, view, out var tools, out bool constrained, out string? templateError, out string? generationPromptSuffix,
             out var rendered);
         if (prompt is null)
         {
@@ -146,7 +146,7 @@ public static class MessagesEndpoint
             return;
         }
 
-        var plan = ReasoningSupport.Plan(state.Options.ReasoningFormat, request.ReasoningFormat, constrained, prompt, out string? planError, view.ChatTemplate);
+        var plan = ReasoningSupport.Plan(view.Options.ReasoningFormat, request.ReasoningFormat, constrained, prompt, out string? planError, view.ChatTemplate);
         if (planError is not null)
         {
             await WriteErrorAsync(httpContext, 400, "invalid_request_error", planError);
@@ -154,9 +154,9 @@ public static class MessagesEndpoint
         }
 
         // thinking.budget_tokens is enforced as the thinking budget, with room kept for the answer (#1292).
-        int? thinkingBudget = plan.ThinkingBudget(request.ThinkingBudgetTokens, state.Options.ReasoningBudget);
+        int? thinkingBudget = plan.ThinkingBudget(request.ThinkingBudgetTokens, view.Options.ReasoningBudget);
         int maxTokens = ReasoningSupport.WithAnswerReserve(
-            request.MaxTokens ?? state.EffectiveSamplingDefaults.MaxTokens, thinkingBudget, state.Options.ReasoningAnswerReserve);
+            request.MaxTokens ?? state.EffectiveSamplingDefaultsFor(view).MaxTokens, thinkingBudget, view.Options.ReasoningAnswerReserve);
         var promptError = RequestValidator.ValidatePromptLength(
             prompt, view.Tokenizer!, view.Config!.MaxSequenceLength,
             maxTokens, out int effectiveMaxTokens, out int promptTokenCount);
@@ -167,14 +167,14 @@ public static class MessagesEndpoint
         }
 
         var options = AnthropicConverter.ToInferenceOptions(request, plan.FilterStops(CommonStopSequences),
-            state.EffectiveSamplingDefaults,
-            new DotLLM.Core.Configuration.ThreadingConfig(state.Options.Threads, state.Options.DecodeThreads));
+            state.EffectiveSamplingDefaultsFor(view),
+            new DotLLM.Core.Configuration.ThreadingConfig(view.Options.Threads, view.Options.DecodeThreads));
         options = plan.Gate(options with { MaxTokens = effectiveMaxTokens }, ReasoningSupport.UngatedStops);
-        options = plan.WithThinkingBudget(options, thinkingBudget, state.Options.ReasoningBudgetMessage);
+        options = plan.WithThinkingBudget(options, thinkingBudget, view.Options.ReasoningBudgetMessage);
         // (#1093) Same hint as the OpenAI surface; every dispatch below carries these options.
         options = options with { GenerationPromptSuffix = generationPromptSuffix };
         // (#1654) The conversation's save point (start of the last user message), for the agent-aware prefix policy.
-        if (state.Options.PromptCachePolicy == DotLLM.Engine.PromptCache.PrefixCachePolicy.Agent)
+        if (view.Options.PromptCachePolicy == DotLLM.Engine.PromptCache.PrefixCachePolicy.Agent)
             options = options with { SavePointPrefix = ReasoningSupport.SavePointPrefix(view.ChatTemplate!, rendered.Messages, rendered.Options, prompt) };
 
         // tool_choice was parsed and then dropped on the floor (#449): the prompt was built with
@@ -182,7 +182,7 @@ public static class MessagesEndpoint
         // indistinguishable from `auto` and `none` still let a tool call through.
         var toolChoice = AnthropicConverter.ParseToolChoice(request.ToolChoice);
         var effectiveParser = ApplyToolChoice(
-            toolChoice, tools, state.ToolCallParser, ref options, out bool forcedToolCall);
+            toolChoice, tools, view.ToolCallParser, ref options, out bool forcedToolCall);
 
         // chunk_cache: locate, verify and look up the annotated spans in the prompt exactly as rendered (read-only).
         if (chunkCache?.Prepare(state, rendered.Messages, rendered.EngineMessageOffset, rendered.Options, prompt, admit: true) is { } chunkPlanError)
@@ -769,7 +769,7 @@ public static class MessagesEndpoint
     /// count the latter reports cannot drift from the prompt the former actually runs.
     /// </summary>
     private static string? BuildPrompt(
-        AnthropicMessagesRequest request, ServerState state, DotLLM.Tokenizers.IChatTemplate template, out ToolDefinition[]? tools,
+        AnthropicMessagesRequest request, ServerState.ModelView view, out ToolDefinition[]? tools,
         out bool constrained, out string? error, out string? generationPromptSuffix,
         out (ChatMessage[] Messages, int EngineMessageOffset, ChatTemplateOptions Options) rendered, bool wantSuffix = true)
     {
@@ -790,24 +790,24 @@ public static class MessagesEndpoint
             rendered = default;
             return null;
         }
-        var messages = ProfileSystemPrompt.Apply(state.ActiveProfile?.System, engineMessages);
+        var messages = ProfileSystemPrompt.Apply(view.Profile?.System, engineMessages);
 
         // A forced tool_choice constrains decoding from the first token, which cannot coexist with an
         // open reasoning block: such requests default thinking off unless the client enabled it (#767).
         constrained = ReasoningSupport.ToolChoiceConstrains(
-            AnthropicConverter.ParseToolChoice(request.ToolChoice), tools, state.ToolCallParser);
+            AnthropicConverter.ParseToolChoice(request.ToolChoice), tools, view.ToolCallParser);
 
         var options = ReasoningSupport.BuildTemplateOptions(
             tools, request.ThinkingEnabled, reasoningEffort: null, request.ChatTemplateKwargs, constrained);
         generationPromptSuffix = null;
         // What was rendered, for the chunk_cache locator (Task 11): the messages, the profile offset (ruling 31), the options.
         rendered = (messages, messages.Length - engineMessages.Length, options);
-        if (!ReasoningSupport.TryApply(template, messages, options, out string prompt, out error, out _))
+        if (!ReasoningSupport.TryApply(view.ChatTemplate!, messages, options, out string prompt, out error, out _))
             return null;
 
         // (#1093) count_tokens has no use for the suffix, so it skips the extra render.
         if (wantSuffix)
-            generationPromptSuffix = ReasoningSupport.GenerationPromptSuffix(template, messages, options, prompt);
+            generationPromptSuffix = ReasoningSupport.GenerationPromptSuffix(view.ChatTemplate!, messages, options, prompt);
         return prompt;
     }
 
@@ -848,14 +848,14 @@ public static class MessagesEndpoint
             return;
         }
 
-        var validationError = ValidateRequest(request, requireMaxTokens: false, maxMessages: state.Options.EffectiveMaxMessages);
+        var validationError = ValidateRequest(request, requireMaxTokens: false, maxMessages: view.Options.EffectiveMaxMessages);
         if (validationError is not null)
         {
             await WriteErrorAsync(httpContext, 400, "invalid_request_error", validationError);
             return;
         }
 
-        string? prompt = BuildPrompt(request, state, view.ChatTemplate, out _, out _, out string? templateError, out _, out _, wantSuffix: false);
+        string? prompt = BuildPrompt(request, view, out _, out _, out string? templateError, out _, out _, wantSuffix: false);
         if (prompt is null)
         {
             await WriteErrorAsync(httpContext, 400, "invalid_request_error", templateError!);

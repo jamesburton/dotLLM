@@ -72,7 +72,7 @@ public static class CompletionEndpoint
         }
 
         // Validate prompt length against model context
-        int maxTokens = request.MaxTokens ?? state.EffectiveSamplingDefaults.MaxTokens;
+        int maxTokens = request.MaxTokens ?? state.EffectiveSamplingDefaultsFor(view).MaxTokens;
         var promptError = RequestValidator.ValidatePromptLength(
             request.Prompt, view.Tokenizer!, view.Config!.MaxSequenceLength,
             maxTokens, out int effectiveMaxTokens, out _);
@@ -83,9 +83,9 @@ public static class CompletionEndpoint
         }
 
         var options = RequestConverter.ToInferenceOptions(request,
-            state.EffectiveSamplingDefaults,
+            state.EffectiveSamplingDefaultsFor(view),
             new DotLLM.Core.Configuration.ThreadingConfig(
-                state.Options.Threads, state.Options.DecodeThreads));
+                view.Options.Threads, view.Options.DecodeThreads));
         options = options with { MaxTokens = effectiveMaxTokens };
 
         // (#2116) The admitted model's scheduler + tokenizer, captured together under the gate (re-activating the model if a swap replaced it).

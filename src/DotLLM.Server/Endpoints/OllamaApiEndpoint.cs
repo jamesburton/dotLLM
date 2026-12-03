@@ -418,7 +418,7 @@ public static class OllamaApiEndpoint
         // (#767) `think` -> the template's enable_thinking (and a level string -> reasoning_effort). A `format`
         // (JSON / schema) constrains decoding from the first token and cannot coexist with an open think block,
         // so it defaults thinking off unless `think: true` was asked for.
-        var options = BuildOptions(root, state.EffectiveSamplingDefaults, new ThreadingConfig(state.Options.Threads, state.Options.DecodeThreads));
+        var options = BuildOptions(root, state.EffectiveSamplingDefaultsFor(view), new ThreadingConfig(view.Options.Threads, view.Options.DecodeThreads));
         bool constrained = options.ResponseFormat is not (null or ResponseFormat.Text);
         ParseThink(root, out bool? think, out string? thinkLevel);
         var templateOptions = ReasoningSupport.BuildTemplateOptions(null, think, thinkLevel, null, constrained);
@@ -437,7 +437,7 @@ public static class OllamaApiEndpoint
                     ReasoningContent = Str(m, "thinking"),
                 });
             if (messages.Count == 0) { await Error(c, 400, "messages must not be empty"); return; }
-            if (!ReasoningSupport.TryApply(view.ChatTemplate, ProfileSystemPrompt.Apply(state.ActiveProfile?.System, messages.ToArray()),
+            if (!ReasoningSupport.TryApply(view.ChatTemplate, ProfileSystemPrompt.Apply(view.Profile?.System, messages.ToArray()),
                     templateOptions, out finalPrompt, out string? chatErr, out _))
             { await Error(c, 400, chatErr!); return; }
         }
@@ -448,12 +448,12 @@ public static class OllamaApiEndpoint
             var messages = new List<ChatMessage>();
             if (Str(root, "system") is { Length: > 0 } sys) messages.Add(new ChatMessage { Role = "system", Content = sys });
             messages.Add(new ChatMessage { Role = "user", Content = prompt! });
-            if (!ReasoningSupport.TryApply(view.ChatTemplate, ProfileSystemPrompt.Apply(state.ActiveProfile?.System, messages.ToArray()),
+            if (!ReasoningSupport.TryApply(view.ChatTemplate, ProfileSystemPrompt.Apply(view.Profile?.System, messages.ToArray()),
                     templateOptions, out finalPrompt, out string? genErr, out _))
             { await Error(c, 400, genErr!); return; }
         }
 
-        var plan = ReasoningSupport.Plan(state.Options.ReasoningFormat, null, constrained, finalPrompt, out _, view.ChatTemplate);
+        var plan = ReasoningSupport.Plan(view.Options.ReasoningFormat, null, constrained, finalPrompt, out _, view.ChatTemplate);
         options = plan.Gate(options, ReasoningSupport.UngatedStops);
         bool stream = !(root.TryGetProperty("stream", out var sv) && sv.ValueKind == JsonValueKind.False);
         string modelId = activatedModelId;   // (#2116) the id the activation returned under the gate, not whatever is active by now

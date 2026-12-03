@@ -82,10 +82,12 @@ public sealed class ServerState : IDisposable
         // (#2116) A swap disposed the bound scheduler between BindSchedulerAsync and here: the model is gone, the request is not
         // moved to another one. A 503 the client can retry, not a 500.
         catch (ObjectDisposedException) { throw SwappedOut(modelId); }
+        // A swap disposing the scheduler cancels its in-flight sequences while the request's own token is untouched.
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw SwappedOut(modelId); }
     }
 
     private static ModelUnavailableException SwappedOut(string? modelId) =>
-        new(modelId ?? "(unknown)", "the model was swapped out before the request was scheduled");
+        new(modelId ?? "(unknown)", "the model was swapped out while the request was scheduled");
 
     /// <summary>Handle returned by <see cref="BeginRequest"/>.</summary>
     internal sealed class InFlightScope(ServerState owner, RequestProgress progress, RequestProgress? previous) : IDisposable
@@ -333,6 +335,7 @@ public sealed class ServerState : IDisposable
             bool more;
             try { more = await e.MoveNextAsync().ConfigureAwait(false); }
             catch (ObjectDisposedException) { throw SwappedOut(modelId); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw SwappedOut(modelId); }
             if (!more) yield break;
             yield return e.Current;
         }
@@ -354,14 +357,20 @@ public sealed class ServerState : IDisposable
     public SamplingDefaults SamplingDefaults { get; set; } = new();
 
     /// <summary>The active model's profile (#716), looked up by its model id, or null when it was not loaded through a profile name.</summary>
-    public ModelProfile? ActiveProfile =>
-        ModelProfileStore.Resolve(Options.ModelId) is { } r ? ModelProfileStore.Merge(r.Chain) : null;
+    public ModelProfile? ActiveProfile => ProfileFor(Options.ModelId);
+
+    /// <summary>The profile of model <paramref name="modelId"/> (#2116: a request resolves its own admitted model's, not the live one's).</summary>
+    internal static ModelProfile? ProfileFor(string modelId) =>
+        ModelProfileStore.Resolve(modelId) is { } r ? ModelProfileStore.Merge(r.Chain) : null;
 
     /// <summary>
     /// <see cref="SamplingDefaults"/> overlaid with the active profile's values: what a request that omits a parameter gets. The global defaults
     /// (<c>/v1/config</c>) are never modified by a profile.
     /// </summary>
     public SamplingDefaults EffectiveSamplingDefaults => ActiveProfile is { } p ? SamplingDefaults.OverlayProfile(p) : SamplingDefaults;
+
+    /// <summary><see cref="EffectiveSamplingDefaults"/> for an admitted model's captured profile (#2116).</summary>
+    internal SamplingDefaults EffectiveSamplingDefaultsFor(ModelView view) => view.Profile is { } p ? SamplingDefaults.OverlayProfile(p) : SamplingDefaults;
 
     /// <summary>Path of the currently loaded GGUF file.</summary>
     public string LoadedModelPath { get; set; } = "";
@@ -1017,7 +1026,11 @@ public sealed class ServerState : IDisposable
     /// <param name="ChatTemplate">Its chat template.</param>
     /// <param name="Config">Its configuration (context length, hidden size).</param>
     /// <param name="Model">The model itself (for capability checks; never run from here).</param>
-    public sealed record ModelView(string ModelId, ITokenizer? Tokenizer, IChatTemplate? ChatTemplate, ModelConfig? Config, IModel? Model);
+    /// <param name="ToolCallParser">Its tool-call parser.</param>
+    /// <param name="Options">The options it was loaded with (reasoning format, thread counts, prompt-cache policy, ...).</param>
+    /// <param name="Profile">Its profile (system prompt, sampling overlay), resolved from <paramref name="ModelId"/>.</param>
+    public sealed record ModelView(string ModelId, ITokenizer? Tokenizer, IChatTemplate? ChatTemplate, ModelConfig? Config, IModel? Model,
+        IToolCallParser? ToolCallParser, ServerOptions Options, ModelProfile? Profile);
 
     /// <summary>Outcome of <see cref="ActivateForRequestAsync"/>.</summary>
     /// <param name="Error">Null on success.</param>
@@ -1025,7 +1038,11 @@ public sealed class ServerState : IDisposable
     /// <param name="View">The activated model's tokenizer, template and config, captured with the id.</param>
     public sealed record ActivationResult(string? Error, string ModelId, ModelView View);
 
-    private ModelView CaptureView() => new(Options.ModelId, Tokenizer, ChatTemplate, Config, Model);
+    private ModelView CaptureView()
+    {
+        var options = Options;
+        return new(options.ModelId, Tokenizer, ChatTemplate, Config, Model, ToolCallParser, options, ProfileFor(options.ModelId));
+    }
 
     /// <summary>
     /// A scheduler together with the tokenizer of the model it belongs to, captured under the gate (#2116).
@@ -1066,12 +1083,9 @@ public sealed class ServerState : IDisposable
             if (Scheduler is not { } scheduler || Tokenizer is not { } tokenizer)
                 return null;
 
-            // The scheduling request is about to use the model: its activation claim (#1023) is used up, as on the generator path.
-            if (_activationGrant is { } grant && ReferenceEquals(grant.Request, ServerLog.CurrentRequest))
-            {
-                _activationGrant = null;
-                grant.Release();
-            }
+            // The activation grant (#1023) is deliberately NOT released here: the scheduler path generates after the gate is dropped, so
+            // the grant must keep a request for another model from swapping this one away (StopSchedulerAsync would cancel it
+            // mid-generation) until this request ends or the grant window passes.
             return new SchedulerBinding(scheduler, tokenizer, Options.ModelId);
         }
         finally { ReleaseGate(); }
