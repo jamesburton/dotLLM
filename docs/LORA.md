@@ -29,6 +29,44 @@ The LoRA delta `α(xB)A` adds <5% compute overhead for typical ranks.
 - **SafeTensors**: Primary format. Adapter weights as `{layer_name}.lora_A.weight` and `{layer_name}.lora_B.weight`.
 - **GGUF**: Possible future support for quantized adapters.
 
+### PEFT adapters on llama.cpp GGUF bases: q/k row order (#2200)
+
+llama.cpp's `convert_hf_to_gguf.py` permutes the rows of `q_proj` / `k_proj` for the Llama family (`LlamaModel.undo_permute = True`: HF's `rotate_half` pairing becomes the
+interleaved pairing of NORM RoPE): GGUF row `h*hd + 2i + c` holds HF row `h*hd + c*hd/2 + i`, with `n_head` heads for q and `n_head_kv` for k (`LlamaModel.permute`).
+`convert_lora_to_gguf.py` sends adapter tensors through the same `modify_tensors`, so an adapter GGUF's `lora_b` is already permuted. A Hugging Face PEFT directory is in HF
+order, so `PeftAdapterLoader` applies the same row permutation to the q/k up-projection (`lora_B`, dotLLM's `A`) when the base config says the base is such a GGUF
+(`LlamaCppQkRowPermutation`; the factors stay unmerged, the permutation is a one-time load step, and every backend gets it because the loader is shared). Before #2200 it did
+not, and a PEFT adapter with q/k sites on these bases was applied to the wrong rows **silently** (no error, plausible but wrong output).
+
+| Base | GGUF q/k rows vs HF | PEFT q/k rows permuted at load |
+|---|---|---|
+| `llama` GGUF (HF Llama 1/2/3, Mistral, Mixtral, TinyLlama, Falcon3/Falcon-E, Mistral consolidated format, which is stored interleaved already), `llada`, `mistral3`, `granite`, `granitemoe`, `smollm3` | permuted | yes |
+| the same architectures loaded from safetensors (HF order, NeoX RoPE) | HF order | no |
+| `deepseek2` / `deepseek3` (NORM, but HF stores the rope dims interleaved and the converter does not permute) | HF order | no |
+| NEOX architectures (Qwen 2/3/3.5, Phi, Gemma, OLMo 2, LFM2, gpt-oss, BitNet, ...) | HF order | no |
+
+The key is `config.Architecture` in {Llama, Mistral, Mixtral, Granite, GraniteMoe, SmolLM3} with an effective NORM RoPE and no MLA, so a config is required: pass the
+base `ModelConfig` to `PeftAdapterLoader.LoadFromDirectory` / `GgufLoraAdapterLoader.LoadAny` (the CLI and the server's `POST /v1/lora/load` registry do). Without a config the
+factors stay in HF order. DoRA (#2194, not on dev yet) must permute its magnitude vector and pair the per-row norm with the same permutation.
+
+**Evidence (`PeftRopePermuteRealOracleTests`, env-gated `DOTLLM_PEFT_ROPE_PERMUTE_ORACLE`, fixtures from `Reference/gen_peft_rope_permute_oracle.py`).** Tiny random HF models
+(hidden 64, 2 layers, 4 heads, 2 KV heads, head_dim 16), a real peft LoRA (rank 4) on q/k/v/o, GGUF and adapter GGUF made by llama.cpp's own converters; max |logit
+difference| over the last 4 of 16 positions against transformers + peft (adapter effect 4.15 on llama, 4.65 on qwen3):
+
+| case | before #2200 | after |
+|---|---|---|
+| llama GGUF + PEFT dir | **1.70** | 4.7e-6 |
+| llama GGUF + adapter GGUF | 4.7e-6 | 4.7e-6 (not permuted twice) |
+| qwen3 GGUF (control) + PEFT dir / adapter GGUF | 1.6e-6 | 1.6e-6 |
+
+Mutants, each failing the oracle: no permutation (1.70), the inverse permutation (3.13), k only (4.49), k with the query head count (4.67), permuting every base (qwen3 control
+4.86), permuting the adapter GGUF too (2.56). `PeftQkRowPermutationTests` (always on, no fixtures) also fails on the first five and on a server registry that drops the
+config; only the oracle covers the adapter-GGUF arm.
+
+Earlier validations: the Zorbland check (Qwen3-4B, NEOX) and the Bonsai 2 / 2.5 adapters (`qwen35`, adapter GGUFs) used unaffected bases. The Phase 4d macro-benches on
+`Llama-3.2-1B-Instruct.Q8_0.gguf` used an affected base with a synthetic adapter, but measure speed only (row order does not change cost). The TinyLlama PEFT integration tests
+load the base from safetensors (HF order).
+
 ### Adapter Metadata
 ```
 LoraAdapter:

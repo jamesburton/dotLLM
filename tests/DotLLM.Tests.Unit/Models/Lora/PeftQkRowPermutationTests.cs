@@ -142,6 +142,17 @@ public sealed unsafe class PeftQkRowPermutationTests : IDisposable
         Assert.Equal(Tagged(KvHeads * HeadDim), Up(adapter, "k_proj"));
     }
 
+    /// <summary>The server's <c>POST /v1/lora/load</c> registry hands the loaded model's config to the loader, so the server path permutes too.</summary>
+    [Fact]
+    public void ServerLoraRegistry_PassesTheModelConfig()
+    {
+        using var registry = DotLLM.Server.ServerStartup.CreateLoraRegistry(Config(Architecture.Llama, RoPEType.Norm));
+        registry.Load("t", WriteAdapter(f16: false));
+        var adapter = LoraAdapter.AsConcrete(registry.Get("t"))!;
+        Assert.Equal(LlamaCppPermute(Tagged(Heads * HeadDim), Heads), Up(adapter, "q_proj"));
+        Assert.Equal(LlamaCppPermute(Tagged(KvHeads * HeadDim), KvHeads), Up(adapter, "k_proj"));
+    }
+
     [Fact]
     public void NoBaseConfig_KeepsHfRowOrder()
     {
