@@ -26,6 +26,9 @@ namespace DotLLM.Models.Architectures;
 /// </remarks>
 public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
 {
+    /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
+    public bool SupportsRuntimeLora => true;
+
     private readonly GgufFile? _gguf;
     private readonly Lfm2Layer[] _layers;
     private readonly float[] _outputNormWeight;

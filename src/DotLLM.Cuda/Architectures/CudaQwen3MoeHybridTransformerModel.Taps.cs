@@ -88,7 +88,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             {
                 var r = requests[i];
                 if (ts is not null) ts.SeqId = i;
-                results[i] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.LastTokenLogitsOnly);
+                results[i] = ForwardWithAdapter(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter, r.LastTokenLogitsOnly);   // each request carries its own adapter (#2108)
                 done++;
             }
         }

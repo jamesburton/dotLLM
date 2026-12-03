@@ -710,6 +710,15 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         ILoraAdapter? compositeAdapter = null;
         ILoraAdapter? loraAdapter = null;
 
+        // #2108: a model that does not apply adapters (e.g. a hybrid --gpu-layers N split, Mamba/NemotronH, the pipeline models) is refused
+        // up front with a one-line error, before any adapter file is read. It used to fail inside the first forward with a stack trace.
+        if (settings.LoraPaths.Length > 0 && !model.SupportsRuntimeLora)
+        {
+            Console.Error.WriteLine($"--lora: {new LoraNotSupportedException(model.GetType()).Message}");
+            model.Dispose(); gguf?.Dispose(); safetensorsSource?.Dispose();
+            return 1;
+        }
+
         if (settings.LoraPaths.Length > 0)
         {
             var stack = new List<(ILoraAdapter adapter, float weight)>(settings.LoraPaths.Length);
@@ -736,6 +745,16 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 compositeAdapter = LoraComposer.Compose(stack, config);
                 loraAdapter = compositeAdapter;
             }
+        }
+        // #2108: adapter-level admission (sites / shapes the model cannot apply whole): one line before any prefill, no stack trace.
+        try { LoraAdmission.EnsureSupported(model, loraAdapter); }
+        catch (LoraNotSupportedException ex)
+        {
+            Console.Error.WriteLine($"--lora: {ex.Message}");
+            foreach (var inner in innerAdapters) inner.Dispose();
+            compositeAdapter?.Dispose();
+            model.Dispose(); gguf?.Dispose(); safetensorsSource?.Dispose();
+            return 1;
         }
 
         // Ternary residual adapter(s) (#1616, #1711): attached through the shared TernaryAdapterAttach (CPU hook or Vulkan device modifier);
@@ -1137,6 +1156,18 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                         timings = token.Timings ?? default;
                     }
                 }
+            }
+            catch (LoraNotSupportedException ex)
+            {
+                // #2108: the generator refused an adapter the model cannot apply; a one-line error, not a stack trace.
+                if (settings.Json)
+                    Console.Error.WriteLine($"Error: {ex.Message}");
+                else
+                {
+                    Console.WriteLine();
+                    AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]");
+                }
+                return 1;
             }
             catch (DotLLM.Core.Configuration.DeviceMemoryAdmissionException ex)
             {

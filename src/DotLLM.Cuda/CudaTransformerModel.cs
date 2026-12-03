@@ -23,6 +23,59 @@ namespace DotLLM.Cuda;
 /// </summary>
 public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimitable, DotLLM.Core.Diagnostics.IHiddenStateTapHost, ICudaResidualModifierHost
 {
+    /// <summary>
+    /// False (an adapter is REFUSED, never silently dropped, #2108) only for the dedicated F32 dense forward that has no LoRA hook at all: the Gemma family and
+    /// the other models <see cref="UsesF32DenseForward"/> routes there (Granite with non-foldable scalars, OLMo 2, SmolLM3). Everything else applies the adapter after
+    /// q/k/v/o and the dense gate/up/down GEMMs, and <see cref="RequireAdapterAcceptable"/> refuses, per site, the entries that have no hook (MLA attention, routed-expert
+    /// MoE FFN, any other projection name); an attention-only adapter on a MoE model is applied. A model that is not yet constructed (reflection) reports the class-level capability.
+    /// </summary>
+    public bool SupportsRuntimeLora => _weights is null || !(_isGemma4 || _isGemmaFamily);
+
+    private ILoraAdapter? _loraValidated;   // last adapter that passed RequireAdapterAcceptable: the per-forward check is one reference compare
+
+    /// <inheritdoc/>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _loraValidated)) return;
+        if (_isGemma4 || _isGemmaFamily)
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(),
+                "The CUDA F32 dense forward (Gemma family, Granite with non-foldable scalars, OLMo 2, SmolLM3) has no LoRA hook.");
+        var entries = adapter.EnumerateWeights();
+        if (entries is null && (_weights.MlaLayers is not null || _weights.MoeLayers is not null))
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(
+                $"LoRA adapter '{adapter.Name}' cannot enumerate its sites, so it cannot be checked against this model's MLA / MoE layers; refusing it rather than risk dropping entries.");
+        if (entries is not null)
+        {
+            bool mla = _weights.MlaLayers is not null;
+            var moe = _weights.MoeLayers;
+            List<string>? bad = null;
+            foreach (var (layer, proj, _, _) in entries)
+            {
+                string? why = proj switch
+                {
+                    "q_proj" or "k_proj" or "v_proj" or "o_proj" => mla ? "MLA attention has no LoRA hook on CUDA" : null,
+                    "gate_proj" or "up_proj" or "down_proj" => moe is not null && (uint)layer < (uint)moe.Length && moe[layer] is not null
+                        ? "the routed-expert MoE FFN has no LoRA hook on CUDA" : null,
+                    _ => "not an adaptable projection on CUDA (q/k/v/o and dense gate/up/down only)",
+                };
+                if (why is not null) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");
+            }
+            if (bad is not null)
+                throw new DotLLM.Core.Lora.LoraNotSupportedException(
+                    $"LoRA '{adapter.Name}': {nameof(CudaTransformerModel)} cannot apply these adapter sites: {string.Join("; ", bad.Take(8))}{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. "
+                    + "The adapter is refused rather than partly applied (the CPU model applies MLA attention and routed-expert adapters; Vulkan applies MLA q / o / kv_b and routed experts).");
+        }
+        _loraValidated = adapter;
+    }
+
+    /// <summary>The route check an adapter forward needs on top of <see cref="RequireAdapterAcceptable"/>: the uncached high-precision (IQ-quant) forward has no LoRA hook, the cached one does.</summary>
+    private void RequireLoraRoute(IKvCache? kvCache)
+    {
+        if (_useHighPrecisionForward && kvCache is null && _weights.MlaLayers is null && _weights.MoeLayers is null)
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(),
+                "This call runs the uncached high-precision (IQ-quant) forward, which has no LoRA hook; pass a KV cache.");
+    }
+
     /// <summary>Optional PostLayer residual modifier (#1919): called after every layer of the eager forward; a set modifier bypasses the decode graphs. Null costs one branch per layer.</summary>
     public ICudaResidualModifier? ResidualModifier { get; set; }
 
@@ -2401,6 +2454,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         if (_tapState?.Registry.Current is not null)
             return ForwardBatchTapped(requests, deviceId);
 
+        for (int i = 0; i < requests.Count; i++)
+            if (requests[i].Adapter is { } ra) { RequireAdapterAcceptable(ra); RequireLoraRoute(requests[i].KvCache); }   // #2108
         int vocabSize = Config.VocabSize;
         EnsureBatchPinnedHostBuffers(requests.Count, vocabSize);
         nint[] pinned = _batchPinnedHostBuffers!;
@@ -2455,6 +2510,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         if (adapter is null)
             return Forward(tokenIds, positions, deviceId, kvCache);
 
+        RequireAdapterAcceptable(adapter);   // #2108: before any device work
+        RequireLoraRoute(kvCache);
         _context.MakeCurrent();
         if (!ReferenceEquals(_cudaLora?.Source, adapter))
         {

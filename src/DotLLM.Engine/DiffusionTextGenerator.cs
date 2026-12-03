@@ -255,7 +255,8 @@ public sealed class DiffusionTextGenerator
         // canvas-only decode over the cached prompt K/V. Produces canvas logits identical to
         // the unified path — a pure throughput optimisation. usePkv is gated on the model
         // supporting it AND a non-empty prefix (nothing to cache for an empty prompt).
-        bool usePkv = _enablePromptKv && prefixLen > 0;
+        // The PKV canvas-only decode does not carry an adapter (#2108): an adapter request takes the unified forward, which applies it.
+        bool usePkv = _enablePromptKv && prefixLen > 0 && adapter is null;
         DiffusionPromptKvStore? pkvStore = null;
         // The forward's logit tensor has its canvas rows starting at `logitsRowOffset`: the
         // unified [prompt|canvas] forward puts them at `prefixLen`; the PKV canvas-only decode
