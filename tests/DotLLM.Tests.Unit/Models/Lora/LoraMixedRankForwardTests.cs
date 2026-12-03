@@ -151,6 +151,24 @@ public sealed class LoraMixedRankForwardTests : IDisposable
     }
 
     [Fact]
+    public void Stage2Prewarm_BuildsTheTransposedACacheOnlyForRank16Sites()
+    {
+        // The AVX-512 stage-2 fast path is rank 16 only (#2172: gated per site, not on the adapter's maximum rank). Prewarm must build the F32 transposed-A for exactly the rank-16
+        // sites: building it for a rank-3 site would read outputDim*16 floats from a buffer of outputDim*3 (an out-of-bounds read) and allocate FP32 storage that is never used.
+        var (adapter, _) = BuildAdapter();
+        using var _a = adapter;
+        int rank16Sites = 0;
+        foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
+            if (((ILoraAdapter)adapter).RankFor(in w) == 16) rank16Sites++;
+        Assert.True(rank16Sites >= 2);
+        int built = DotLLM.Cpu.Kernels.LoraStage2.PrewarmAdapter(adapter);
+        Assert.Equal(DotLLM.Cpu.Kernels.LoraStage2.IsAvx512FastPathSupported ? rank16Sites : 0, built);
+        foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
+            if (((ILoraAdapter)adapter).RankFor(in w) != 16)
+                Assert.Equal(0, adapter.GetLayerWeights(layer, proj)!.Value.ATransposedHandle);
+    }
+
+    [Fact]
     public void BlendWeightedMixedRankAdapter_MatchesMergedWeightsAtThatWeight()
     {
         var (adapter, delta) = BuildAdapter();
