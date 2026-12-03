@@ -72,7 +72,21 @@ public sealed class VulkanPtq1GemmSliceTests(ITestOutputHelper output)
                              $"longest submission: unsliced {wholeLongest * 1000:F0} ms, sliced {slicedLongest * 1000:F0} ms");
 
             Assert.Equal(0, wholeSubs);
-            Assert.Equal(layers * 3L * 5, slicedSubs);        // gate, up, down; 5 slices = one submission before the first slice + 4 between. A mutant that never slices is 0.
+            // Every PTQ1_0 projection (FFN gate/up/down AND the token mixer's: GDN qkv/gate/out, attention q/k/v/o, #2123) is 5 submissions at 48 rows over 200:
+            // one before the first slice + 4 between. A mutant that never slices is 0; one that slices only the FFN falls short by the mixer's share.
+            long ptq1Gdn = 0, ptq1Attn = 0, ptq1Ffn = 0;
+            var pt = DotLLM.Core.Configuration.QuantizationType.PTQ1_0;
+            static int N(DotLLM.Core.Configuration.QuantizationType q, DotLLM.Core.Configuration.QuantizationType pt) => q == pt ? 1 : 0;
+            foreach (var l in model.Weights.Layers)
+            {
+                ptq1Ffn += N(l.Ffn.GateDeviceQuantType, pt) + N(l.Ffn.UpDeviceQuantType, pt) + N(l.Ffn.DownDeviceQuantType, pt);
+                if (l.Gdn is { } g) ptq1Gdn += N(g.QkvDeviceQuantType, pt) + N(g.GateDeviceQuantType, pt) + N(g.AlphaDeviceQuantType, pt) + N(g.BetaDeviceQuantType, pt) + N(g.OutDeviceQuantType, pt);
+                if (l.Attention is { } a) ptq1Attn += N(a.QDeviceQuantType, pt) + N(a.KDeviceQuantType, pt) + N(a.VDeviceQuantType, pt) + N(a.ODeviceQuantType, pt);
+            }
+            output.WriteLine($"PTQ1_0 projections per forward: FFN {ptq1Ffn}, GDN {ptq1Gdn}, attention {ptq1Attn}");
+            Assert.True(ptq1Gdn > 0, "no PTQ1_0 GDN projections: this test would not cover the GDN mixer");
+            Assert.True(ptq1Attn > 0, "no PTQ1_0 attention projections: this test would not cover the attention mixer");
+            Assert.Equal((ptq1Ffn + ptq1Gdn + ptq1Attn) * 5, slicedSubs);
             Assert.Equal(layers, slicedLayerSubs);            // sliced forwards run one layer per submission
             Assert.True(slicedLongest < 1.0, $"a sliced submission took {slicedLongest:F2} s");
             Assert.Equal(whole.Length, sliced.Length);
