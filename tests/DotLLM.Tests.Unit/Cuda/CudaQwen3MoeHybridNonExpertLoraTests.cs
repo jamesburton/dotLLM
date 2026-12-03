@@ -24,12 +24,12 @@ namespace DotLLM.Tests.Unit.Cuda;
 [Collection(CudaCollection.Name)]
 public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
 {
-    // The CUDA factors are narrowed to F16 (the #2101 staging) while the CPU's are F32. That narrowing moves the logits in proportion to the adapter's effect (these adapters shift logits by
-    // ~2), not by a fixed amount, so the bound scales with the effect: a fixed absolute bound tuned to one draw fails on the next (the 5.6e-3 vs 4.9e-3 near-misses). Calibrated CPU-side in
-    // Qwen3MoeHybridNonExpertLoraTests.F16FactorNarrowing_ErrorIsSmallAgainstTheEffect_OverManySeeds: median error 0.1-0.3% of the effect over 36 draws, the draws these tests use (fixture
-    // seed 5, adapter seed 11) at 0.16-0.30%, a heavy tail to 4% from top-k routing flips on other draws. The bound is 1% of the effect (F32 tmp) / 3% (opt-in BF16 tmp, which also rounds
-    // the stage-1 sum to 2^-9), plus the fixed floor below. A mutant must clear 10% of the effect, ten times the bound, so a near-bound control cannot hide one.
-    private const float AbsTol = 2e-3f, RelTol = 5e-3f, EffectFrac = 0.01f, BfEffectFrac = 0.03f, MutantFrac = 0.10f, EffectMin = 2e-3f;
+    // These tests measure the IMPLEMENTATION, not the storage format: every adapter is built with factors already rounded to F16 (narrowToF16), which is exactly what the device holds, so the
+    // F32 CPU oracle and the F16-staged CUDA model run the SAME values and differ only by accumulation order (CUDA itself is deterministic: the same adapter in a fresh model differs by 0).
+    // The F16-vs-F32 factor storage effect is reported separately, CPU-side, in Qwen3MoeHybridNonExpertLoraTests.F16FactorNarrowing_ErrorIsSmallAgainstTheEffect_OverManySeeds (median
+    // 0.16% of the effect, a tail to 4% from top-k routing flips). Remaining bound: a fixed floor plus a small fraction of the effect for order of summation (and for the opt-in BF16 tmp, which
+    // rounds the stage-1 sum to 2^-9, a larger fraction). A mutant must clear 10% of the effect, so a near-bound control cannot hide one.
+    private const float AbsTol = 2e-3f, RelTol = 5e-3f, EffectFrac = 0.003f, BfEffectFrac = 0.02f, MutantFrac = 0.10f, EffectMin = 2e-3f;
     private static readonly int[] Tok = [3, 1, 4, 2, 6], Pos = [0, 1, 2, 3, 4];
     private readonly ITestOutputHelper _out;
     public CudaQwen3MoeHybridNonExpertLoraTests(ITestOutputHelper output) => _out = output;
@@ -120,7 +120,7 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter($"one-{layer}-{site}", Group(layer, site), rank: 3, alpha: 6f);
+        using var adapter = Fx.BuildAdapter($"one-{layer}-{site}", Group(layer, site), rank: 3, alpha: 6f, narrowToF16: true);
         float[] cpuBase = Cpu(fx, null, false), cpu = Cpu(fx, adapter, false);
         long applied = 0;
         float[] gpu = Gpu(fx, ptx!, adapter, false, inspect: m => applied = m.StagedLoraHook!.AppliedSites);
@@ -140,7 +140,7 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.3f);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.3f, narrowToF16: true);
         float[] cpu = Cpu(fx, adapter, decode);
         float[] gpu = Gpu(fx, ptx!, adapter, decode, tmpBf16: tmpBf16);
         float effect = MaxDiff(Cpu(fx, null, decode), cpu);
@@ -159,7 +159,7 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
             CudaQwen3MoeHybridTransformerModel.GdnGateBf16NarrowEnabled = true;
             using var fx = Fx.Build(5);
             fx.MaskGatesToExactBf16();
-            using var adapter = Fx.BuildAdapter("gates", [(0, "in_proj_a"), (0, "in_proj_b"), (1, "in_proj_a"), (1, "in_proj_b")], rank: 3, alpha: 6f);
+            using var adapter = Fx.BuildAdapter("gates", [(0, "in_proj_a"), (0, "in_proj_b"), (1, "in_proj_a"), (1, "in_proj_b")], rank: 3, alpha: 6f, narrowToF16: true);
             float[] cpuBase = Cpu(fx, null, false), cpu = Cpu(fx, adapter, false);
             float effect = MaxDiff(cpuBase, cpu);
             Assert.True(effect > EffectMin);
@@ -174,8 +174,8 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         using var fx = Fx.Build(5);
-        using var zero = Fx.BuildAdapter("zero", Fx.AllSites(true), rank: 2, alpha: 0f);
-        using var live = Fx.BuildAdapter("live", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.3f);
+        using var zero = Fx.BuildAdapter("zero", Fx.AllSites(true), rank: 2, alpha: 0f, narrowToF16: true);
+        using var live = Fx.BuildAdapter("live", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.3f, narrowToF16: true);
         float[] b = Gpu(fx, ptx!, null, true);
         Assert.Equal(b, Gpu(fx, ptx!, zero, true));
         Assert.True(MaxDiff(b, Gpu(fx, ptx!, live, true)) > EffectMin);
@@ -191,7 +191,7 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter("nonexpert", Fx.AllSites(withExperts: false), rank: 3, alpha: 6f);
+        using var adapter = Fx.BuildAdapter("nonexpert", Fx.AllSites(withExperts: false), rank: 3, alpha: 6f, narrowToF16: true);
         float[] cpu = Cpu(fx, adapter, false);
         float effect = MaxDiff(Cpu(fx, null, false), cpu);
         AssertClose(cpu, Gpu(fx, ptx!, adapter, false), "control (real implementation)", effect);
@@ -205,7 +205,7 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.3f);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.3f, narrowToF16: true);
         float[] cpu = Cpu(fx, adapter, false);
         float effect = MaxDiff(Cpu(fx, null, false), cpu);
         AssertClose(cpu, Gpu(fx, ptx!, adapter, false), "control", effect);
