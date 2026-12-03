@@ -118,7 +118,7 @@ naming the model; **None** = the model has no implementation on that backend):
 | Model class (architectures) | CPU | CUDA | Vulkan |
 |---|---|---|---|
 | Dense host, plain GQA architectures (Llama, Mistral, Phi, Qwen, Granite with foldable scalars, BitNet, ...) on `TransformerModel`, `CudaTransformerModel`, `VulkanTransformerModel` | applies | applies | applies |
-| Dense host, MLA (DeepSeek-V2/V3, GLM-4.7-Flash) | applies q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o | applies the dense-FFN sites; any MLA attention entry is **refused** (no CUDA MLA hook) | applies q_a / q_b / q / kv_b / o; `kv_a_proj_with_mqa` is **refused** (no hook, the CPU applies it) and so is `kv_b_proj` on the absorbed path (kv_b is never materialised) |
+| Dense host, MLA (DeepSeek-V2/V3, GLM-4.7-Flash) | applies q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o | applies q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o (#2143, `CudaMlaLoraHook`: F16 activations staged to F32, fused F16-factor delta, any rank; kv_b is always expanded on CUDA so no absorbed-path expansion) and the dense-FFN sites; `k_proj` / `v_proj` (MLA has none) and a Q form the layer lacks are **refused by name** | applies q_a / q_b / q / kv_b / o; `kv_a_proj_with_mqa` is **refused** (no hook, the CPU applies it) and so is `kv_b_proj` on the absorbed path (kv_b is never materialised) |
 | Dense host, MoE FFN (Mixtral, QwenMoe, GraniteMoe, gpt-oss, GLM-4.5 MoE, MiMo, Flint, ...) | applies routed experts (a shared-expert target is **refused**) | applies q/k/v/o and the dense layers' gate/up/down; any routed-expert entry is **refused** (no CUDA expert hook) | applies routed experts (a shared-expert target or a dense gate/up/down on a MoE layer is **refused**); the grouped-MoE fast paths are bypassed while an adapter is active |
 | Dense host, Gemma / Gemma 2 / 3 | applies | **refuses** | applies |
 | Dense host, Gemma 4 and DiffusionGemma | applies | **refuses** | **refuses** (`RecordGemma4Attention` / `RecordGemma4Ffn` have no hook) |
@@ -138,12 +138,12 @@ naming the model; **None** = the model has no implementation on that backend):
 | Encoders (BERT / nomic-bert / EmbeddingGemma) | **refuses** | None | **refuses** |
 
 The dense GPU hosts decide **per site**, not per model. `CudaTransformerModel` applies q/k/v/o and dense gate/up/down; `RequireAdapterAcceptable` refuses, naming them, only the
-entries that have no hook (an MLA attention entry, a routed-expert or MoE-layer FFN entry, any other projection name), so an attention-only adapter still works on a Mixtral,
+entries that have no hook (an MLA attention entry the layer lacks or whose shape misfits, a routed-expert or MoE-layer FFN entry, any other projection name), so an attention-only adapter still works on a Mixtral,
 QwenMoe, OLMoE or gpt-oss GGUF. Only the F32 dense forward (the Gemma family, OLMo 2, SmolLM3 and Granite with non-foldable scalars) has no hook at all, so it reports
 `SupportsRuntimeLora = false`; the uncached high-precision (IQ-quant) forward, which takes no KV cache, is refused per call (pass a cache). `VulkanTransformerModel` applies every
 layout except the Gemma 4 backbone (Gemma 4, DiffusionGemma). The server's diffusion route answers 400 `lora_not_supported` for an adapter, and the diffusion generator does not take
 the prompt-KV fast path while one is active. Which adapter *sites* a class applies is described per model in the sections above; the per-model (not per-site) gap is the set of
-sites a dense host has no hook for, listed here: CUDA MLA attention and CUDA routed experts and Vulkan Gemma 4 attention and FFN.
+sites a dense host has no hook for, listed here: CUDA routed experts and Vulkan Gemma 4 attention and FFN.
 
 **Qwen3.5 / 3.6 MoE hybrid (CPU, CUDA and Vulkan).** All three apply the same contract (`Qwen3MoeHybridLora`), scale `alpha / rank`, delta added after the base projection (and after its output scale, so an NVFP4 per-expert scale never multiplies the delta, #2124):
 

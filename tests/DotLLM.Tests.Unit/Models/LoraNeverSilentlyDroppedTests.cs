@@ -256,8 +256,8 @@ public sealed class LoraNeverSilentlyDroppedTests
 
         var mla = UninitCuda(mla: true);
         mla.RequireAdapterAcceptable(SiteAdapter((0, "gate_proj")));   // MLA models' dense FFN is adapted
-        var mlaEx = Assert.Throws<LoraNotSupportedException>(() => mla.RequireAdapterAcceptable(SiteAdapter((0, "q_proj"), (0, "gate_proj"))));
-        Assert.Contains("layer 0 'q_proj'", mlaEx.Message);
+        var mlaEx = Assert.Throws<LoraNotSupportedException>(() => mla.RequireAdapterAcceptable(SiteAdapter((0, "k_proj"), (0, "gate_proj"))));   // MLA has no separate k / v projection (#2143: q / o / kv_a / kv_b are applied, per-site shape-checked in CudaTransformerMlaLoraTests)
+        Assert.Contains("layer 0 'k_proj'", mlaEx.Message);
         Assert.DoesNotContain("layer 0 'gate_proj'", mlaEx.Message);
     }
 
@@ -350,7 +350,7 @@ public sealed class LoraNeverSilentlyDroppedTests
     public void VulkanDenseHost_MoeLayer_AcceptsExpertsOnly_AndRefusesSharedExpertAndDenseFfnNames()
     {
         var m = VulkanWithLayers(absorbed: false, ("dense", 0), ("moe", 2));
-        m.RequireAdapterAcceptable(VkAdapter((0, "q_proj", VkH, VkH), (0, "gate_proj", VkH, VkH), (1, "o_proj", VkH, VkH),
+        m.RequireAdapterAcceptable(VkAdapter((0, "q_proj", VkH, VkH), (0, "gate_proj", VkH, VkH), (1, "o_proj", 4, VkH),
             (1, "mlp.experts.1.gate_proj", VkH, VkI), (1, "mlp.experts.0.down_proj", VkI, VkH)));
         var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(VkAdapter(
             (0, "q_proj", VkH, VkH),
@@ -375,7 +375,7 @@ public sealed class LoraNeverSilentlyDroppedTests
     public void VulkanDenseHost_MlaLayer_RefusesKvAProjAndAbsorbedKvB_AtAdmission(bool absorbed)
     {
         var m = VulkanWithLayers(absorbed, ("mla", 4));
-        m.RequireAdapterAcceptable(VkAdapter((0, "q_a_proj", VkH, 4), (0, "q_b_proj", 4, VkH), (0, "o_proj", VkH, VkH)));
+        m.RequireAdapterAcceptable(VkAdapter((0, "q_a_proj", VkH, 4), (0, "q_b_proj", 4, VkH), (0, "o_proj", 4, VkH)));
         if (!absorbed) m.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH)));
         var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(VkAdapter(
             (0, "kv_a_proj_with_mqa", VkH, 10), (0, "q_proj", VkH, VkH), (0, "k_proj", VkH, VkH), (0, "kv_b_proj", 6, VkH))));

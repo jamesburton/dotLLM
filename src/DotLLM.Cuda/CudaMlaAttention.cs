@@ -764,6 +764,7 @@ public static unsafe partial class CudaMlaAttention
     /// <param name="cublasHandle">cuBLAS handle for FP16 HGEMM.</param>
     /// <param name="kernels">Loaded PTX kernel module.</param>
     /// <param name="stream">CUDA stream.</param>
+    /// <param name="lora">Optional runtime LoRA hook (#2143), already addressed to this layer (<see cref="CudaMlaLoraHook.Layer"/>): adds the adapter's q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o deltas after each base projection. Null = no adapter (bit-identical to the pre-LoRA path).</param>
     public static void ForwardF16(
         nint hiddenF16, nint outputF16,
         int seqLen, int positionOffset,
@@ -771,7 +772,8 @@ public static unsafe partial class CudaMlaAttention
         CudaMlaKvCache kvCache, int layerIndex,
         nint ropeCosF32, nint ropeSinF32,
         float rmsNormEps, float softmaxScale,
-        CudaMlaScratchF16 scratch, nint cublasHandle, CudaKernels kernels, nint stream)
+        CudaMlaScratchF16 scratch, nint cublasHandle, CudaKernels kernels, nint stream,
+        CudaMlaLoraHook? lora = null)
     {
         if (layer.Precision != MlaPrecision.F16 && layer.Precision != MlaPrecision.Quantized)
             throw new InvalidOperationException(
@@ -815,6 +817,7 @@ public static unsafe partial class CudaMlaAttention
                 weightQuant: layer.QAProjQuant, weightQt: layer.QAProjQuantType,
                 dequantScratch: scratch.DequantScratch,
                 outputF16: scratch.QLatent);
+            lora?.Apply(kernels, stream, "q_a_proj", scratch.NormHidden, scratch.QLatent, seqLen, hiddenSize, qLora);
             kernels.LaunchMlaRmsNormF16(
                 scratch.QLatent, layer.QALayernormWeight, scratch.QLatentNorm,
                 seqLen, qLora, rmsNormEps, stream);
@@ -825,6 +828,7 @@ public static unsafe partial class CudaMlaAttention
                 weightQuant: layer.QBProjQuant, weightQt: layer.QBProjQuantType,
                 dequantScratch: scratch.DequantScratch,
                 outputF16: scratch.Q);
+            lora?.Apply(kernels, stream, "q_b_proj", scratch.QLatentNorm, scratch.Q, seqLen, qLora, qTotal);
         }
         else
         {
@@ -835,6 +839,7 @@ public static unsafe partial class CudaMlaAttention
                 weightQuant: layer.QProjQuant, weightQt: layer.QProjQuantType,
                 dequantScratch: scratch.DequantScratch,
                 outputF16: scratch.Q);
+            lora?.Apply(kernels, stream, "q_proj", scratch.NormHidden, scratch.Q, seqLen, hiddenSize, qTotal);
         }
 
         // ── KV down-projection + split (FP16) ──
@@ -845,6 +850,7 @@ public static unsafe partial class CudaMlaAttention
             weightQuant: layer.KvAProjWithMqaQuant, weightQt: layer.KvAProjWithMqaQuantType,
             dequantScratch: scratch.DequantScratch,
             outputF16: scratch.CompressedKv);
+        lora?.Apply(kernels, stream, "kv_a_proj_with_mqa", scratch.NormHidden, scratch.CompressedKv, seqLen, hiddenSize, kvAOut);
 
         // Extract latent half (first kvLora F16s of each row), RMSNorm.
         ExtractLatentSliceF16(
@@ -861,6 +867,7 @@ public static unsafe partial class CudaMlaAttention
             weightQuant: layer.KvBProjQuant, weightQt: layer.KvBProjQuantType,
             dequantScratch: scratch.DequantScratch,
             outputF16: scratch.KvBExpanded);
+        lora?.Apply(kernels, stream, "kv_b_proj", scratch.KvLatentNormOut, scratch.KvBExpanded, seqLen, kvLora, kvBOut);
 
         // Per-head split into K_nope and V scratch buffers (F16 in / F16 out).
         kernels.LaunchMlaSplitKvBF16(
@@ -912,6 +919,7 @@ public static unsafe partial class CudaMlaAttention
             weightQuant: layer.OProjQuant, weightQt: layer.OProjQuantType,
             dequantScratch: scratch.DequantScratch,
             outputF16: outputF16);
+        lora?.Apply(kernels, stream, "o_proj", scratch.AttnOut, outputF16, seqLen, oInput, hiddenSize);
     }
 
     /// <summary>

@@ -4258,6 +4258,7 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
                              || Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _);
                 if (!known) { (bad ??= []).Add($"layer {layer} '{proj}'"); continue; }
                 if (MoeSiteRefusal(layer, proj) is { } why) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");
+                else if (MlaAttentionSiteRefusal(proj) is { } mlaWhy) (bad ??= []).Add($"layer {layer} '{proj}' ({mlaWhy})");
             }
             if (bad is not null)
                 throw new LoraNotSupportedException(
@@ -4265,6 +4266,18 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
                     + "(other targets are not adapted). The adapter is refused rather than partly applied.");
         }
         _sitesValidated = adapter;
+    }
+
+    /// <summary>Why a standard attention name has no apply site on an MLA model (or null): MLA attention has no separate k / v projection, and only the Q form the model has (monolithic <c>q_proj</c>, or <c>q_a_proj</c> / <c>q_b_proj</c>) is applied (#2143; the CPU used to drop these silently).</summary>
+    private string? MlaAttentionSiteRefusal(string proj)
+    {
+        if (Config.MlaConfig is not { } mla) return null;
+        return proj switch
+        {
+            "k_proj" or "v_proj" => "MLA attention has no separate k / v projection: adapt kv_a_proj_with_mqa / kv_b_proj",
+            "q_proj" when mla.QLoraRank > 0 => "this model has a factorised Q (q_a_proj / q_b_proj), not a monolithic one",
+            _ => null,
+        };
     }
 
     /// <summary>Why a MoE site (router, shared expert, shared gate vector, routed expert) has no apply site on <paramref name="layer"/> of THIS model (or null when it has one).</summary>
