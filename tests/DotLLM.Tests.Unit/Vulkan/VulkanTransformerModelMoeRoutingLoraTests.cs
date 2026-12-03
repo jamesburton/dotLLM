@@ -289,11 +289,14 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
     [InlineData("SkipShared", "mlp.shared_expert.gate_proj")]
     [InlineData("SharedDownAfterGate", "mlp.shared_expert.down_proj")]
     [InlineData("SwapSharedGateUp", "mlp.shared_expert.gate_proj")]
+    [InlineData("SkipExperts", "mlp.experts.")]
+    [InlineData("WrongExpert", "mlp.experts.")]
+    [InlineData("WrongLayer", "mlp.experts.")]
     public void Mutants_AreCaughtByTheMergedOracle(string mutantName, string site)
     {
         var mutant = Enum.Parse<VulkanTransformerModel.LoraMutantVk>(mutantName);
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
-        using var adapter = Fx.BuildAdapter("mut", Fx.AllSites(filter: p => p == site), rank: 3, alpha: 6f, amplitude: AmpOf(site));
+        using var adapter = Fx.BuildAdapter("mut", Fx.AllSites(filter: p => p == site || (site.EndsWith('.') && p.StartsWith(site, StringComparison.Ordinal))), rank: 3, alpha: 6f, amplitude: site.EndsWith('.') ? 0.4f : AmpOf(site));
         var b = Base(spv);
         var merged = Merged(adapter, spv);
         float effect = MaxDiff(b.Logits, merged.Logits);
@@ -302,6 +305,65 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
         Assert.True(MaxDiff(merged.Logits, good.Logits) < MergeTol + EffectFrac * effect, "the unmutated hook must pass first");
         var bad = Adapted(adapter, spv, configure: m => m.LoraMut = mutant);
         Assert.True(MaxDiff(merged.Logits, bad.Logits) > MutantFrac * effect, $"mutant {mutant} on '{site}' survived the merged-weights oracle (diff {MaxDiff(merged.Logits, bad.Logits):E2}, effect {effect:E2})");
+    }
+
+    /// <summary>
+    /// DeepSeek's plural names (#2143). FusedPlural: a shipped checkpoint, ONE fused MLP (<c>mlp.shared_experts.*</c>, NumSharedExperts = 1, no gate vector): the plural site is as wide as that one expert.
+    /// IndexedPlural: two shared experts (<c>mlp.shared_experts.{k}.*</c>): the site is the two concatenated (2 * width), expert k owning slice k; the factors are split per expert at upload.
+    /// Merged oracle with the same selections; every projection alone on one layer, then all three on all layers.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false, "mlp.shared_experts.gate_proj")]
+    [InlineData(false, "mlp.shared_experts.up_proj")]
+    [InlineData(false, "mlp.shared_experts.down_proj")]
+    [InlineData(true, "mlp.shared_experts.gate_proj")]
+    [InlineData(true, "mlp.shared_experts.up_proj")]
+    [InlineData(true, "mlp.shared_experts.down_proj")]
+    [InlineData(true, "all")]
+    public void PluralSharedExperts_MatchMergedWeights(bool indexed, string site)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var naming = indexed ? Fx.SharedNaming.IndexedPlural : Fx.SharedNaming.FusedPlural;
+        int n = indexed ? Fx.IndexedSharedCount : 1;
+        var sites = (site == "all" ? Fx.PluralSharedSites(n).Select(x => x.Proj) : [site]).SelectMany(p => Enumerable.Range(0, Fx.NumLayers).Where(l => site == "all" || l == 1).Select(l => (l, p))).ToList();
+        using var adapter = Fx.BuildAdapter("plural", sites, rank: 3, alpha: 6f, amplitude: 0.3f, sharedCount: n);
+        var b = Gpu(Fx.Build(5, naming: naming), spv, null);
+        var fxm = Fx.Build(5, naming: naming);
+        fxm.Merge(adapter);
+        var merged = Gpu(fxm, spv, null);
+        float effect = MaxDiff(b.Logits, merged.Logits);
+        Assert.True(effect > EffectMin, $"{naming} '{site}': the adapter barely moves the merged logits ({effect:E2})");
+        var hooked = Gpu(Fx.Build(5, naming: naming), spv, adapter);
+        Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
+        Assert.True(hooked.Hits.Keys.Any(k => k.StartsWith("mlp.shared_experts.", StringComparison.Ordinal)), "the plural hook never reached its site");
+        float diff = MaxDiff(merged.Logits, hooked.Logits);
+        Assert.True(diff < MergeTol + EffectFrac * effect, $"{naming} '{site}': hook differs from merged weights by {diff:E2} (effect {effect:E2})");
+    }
+
+    /// <summary>Plural sites are accepted at the fused width and refused at a wrong width or on a layer without shared experts.</summary>
+    [SkippableFact]
+    public void PluralAdmission_AcceptsTheFusedSites_AndRefusesWrongWidthOrNoSharedExpert()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var fx = Fx.Build(5, naming: Fx.SharedNaming.IndexedPlural);
+        string path = Path.Combine(_scratch, "pl.safetensors");
+        fx.WriteTo(path);
+        using var sf = SafetensorsFile.Open(path);
+        using var model = VulkanTransformerModel.LoadFromSafetensors(sf, fx.Config, spv);
+        using var ok = Fx.BuildAdapter("ok", Fx.PluralSharedSites(Fx.IndexedSharedCount).Select(x => (1, x.Proj)), 2, 4f, sharedCount: Fx.IndexedSharedCount);
+        LoraAdmission.EnsureSupported(model, ok);
+        model.RequireAdapterAcceptable(ok);
+        using var narrow = Fx.BuildAdapter("narrow", [(1, "mlp.shared_experts.gate_proj")], 2, 4f, sharedCount: 1);   // one expert wide on a two-expert layer
+        var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(narrow));
+        Assert.Contains("mlp.shared_experts.gate_proj", ex.Message, StringComparison.Ordinal);
+
+        var noShared = Fx.Build(5, shared: false);
+        string path2 = Path.Combine(_scratch, "pl2.safetensors");
+        noShared.WriteTo(path2);
+        using var sf2 = SafetensorsFile.Open(path2);
+        using var model2 = VulkanTransformerModel.LoadFromSafetensors(sf2, noShared.Config, spv);
+        using var none = Fx.BuildAdapter("none", [(1, "mlp.shared_experts.up_proj")], 2, 4f);
+        Assert.Throws<LoraNotSupportedException>(() => model2.RequireAdapterAcceptable(none));
     }
 
     /// <summary>Admission: every site is accepted on a model that has it; a shared site on a model without a shared expert is refused BY NAME; a wrong width is refused whole before any compute.</summary>

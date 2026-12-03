@@ -194,6 +194,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         SharedDownAfterGate,
         /// <summary>Swaps the shared gate and up deltas (the factors of gate_proj land on up and vice versa).</summary>
         SwapSharedGateUp,
+        /// <summary>Applies the routed-expert sites nowhere.</summary>
+        SkipExperts,
+        /// <summary>Applies expert e's factors to expert (e + 1) mod n's rows.</summary>
+        WrongExpert,
     }
 
     internal LoraMutantVk LoraMut { get; set; }
@@ -9177,13 +9181,15 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         int numExperts)
     {
         var lora = _currentLora;
-        if (lora is null || _moeIndexedLoraDelta is null) return;
+        if (lora is null || _moeIndexedLoraDelta is null || LoraMut == LoraMutantVk.SkipExperts) return;
+        if (LoraMut == LoraMutantVk.WrongLayer) layer ^= 1;
 
         for (int expert = 0; expert < numExperts; expert++)
         {
             string projName = $"mlp.experts.{expert}.{projection}";
             var lb = lora.Get(layer, projName);
             if (lb is not { } w) continue;
+            int target = LoraMut == LoraMutantVk.WrongExpert ? (expert + 1) % numExperts : expert;   // mutant: this expert's factors land on the next expert's rows
 
             if (w.InputDim != inputDim || w.OutputDim != outputDim)
                 throw new InvalidOperationException(
@@ -9193,7 +9199,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             _moeIndexedLoraDelta.Record(cmdBuf,
                 x, indices, w.B, w.A, y,
                 rows: rows, inputDim: inputDim, outputDim: outputDim,
-                rank: w.Rank, expert: expert);
+                rank: w.Rank, expert: target);
         }
     }
 

@@ -29,6 +29,23 @@ internal sealed unsafe class DenseMoeLoraFixture
     /// <summary>Model config matching the tensors.</summary>
     public ModelConfig Config { get; private set; } = null!;
 
+    /// <summary>How the shared expert(s) are named in the safetensors file (Qwen1.5-MoE singular, DeepSeek's one fused plural MLP, or indexed plural experts).</summary>
+    public enum SharedNaming
+    {
+        /// <summary><c>mlp.shared_expert.*</c> + the sigmoid gate vector (Qwen1.5-MoE).</summary>
+        Singular,
+        /// <summary><c>mlp.shared_experts.{gate,up,down}_proj</c>: ONE fused MLP, no gate (shipped DeepSeek-V2/V3 checkpoints).</summary>
+        FusedPlural,
+        /// <summary><c>mlp.shared_experts.{k}.*</c>: <see cref="IndexedSharedCount"/> experts, no gate (forward-compat layout).</summary>
+        IndexedPlural,
+    }
+
+    /// <summary>Shared experts of the <see cref="SharedNaming.IndexedPlural"/> layout.</summary>
+    public const int IndexedSharedCount = 2;
+
+    /// <summary>The shared-expert tensor naming of this fixture.</summary>
+    public SharedNaming Naming { get; private set; }
+
     /// <summary>True when the model has the single sigmoid-gated shared expert.</summary>
     public bool Shared { get; private set; }
 
@@ -36,9 +53,9 @@ internal sealed unsafe class DenseMoeLoraFixture
     public bool NormTopK { get; private set; }
 
     /// <summary>Builds the fixture. <paramref name="shared"/> adds the shared expert and its gate vector; <paramref name="normTopK"/> picks the top-k renormalisation.</summary>
-    public static DenseMoeLoraFixture Build(int seed, bool shared = true, bool normTopK = true)
+    public static DenseMoeLoraFixture Build(int seed, bool shared = true, bool normTopK = true, SharedNaming naming = SharedNaming.Singular)
     {
-        var f = new DenseMoeLoraFixture { Shared = shared, NormTopK = normTopK };
+        var f = new DenseMoeLoraFixture { Shared = shared, NormTopK = normTopK, Naming = naming };
         f.BuildInternal(seed);
         return f;
     }
@@ -67,7 +84,8 @@ internal sealed unsafe class DenseMoeLoraFixture
             Moe = new MoeConfig
             {
                 NumExperts = NumExperts, NumExpertsPerTok = TopK, MoeIntermediateSize = MoeInter, NormTopKProb = NormTopK, DecoderSparseStep = 1,
-                SharedExpertIntermediateSize = Shared ? SharedInter : null, NumSharedExperts = Shared ? 1 : 0, HasSharedExpertGate = Shared,
+                SharedExpertIntermediateSize = Shared ? SharedInter : null, NumSharedExperts = !Shared ? 0 : Naming == SharedNaming.IndexedPlural ? IndexedSharedCount : 1,
+                HasSharedExpertGate = Shared && Naming == SharedNaming.Singular,
             },
             ChatTemplate = null,
         };
@@ -90,7 +108,22 @@ internal sealed unsafe class DenseMoeLoraFixture
                 Add($"{p}.mlp.experts.{e}.up_proj.weight", [MoeInter, Hidden], rng, 0.2f);
                 Add($"{p}.mlp.experts.{e}.down_proj.weight", [Hidden, MoeInter], rng, 0.2f);
             }
-            if (Shared)
+            if (Shared && Naming == SharedNaming.FusedPlural)
+            {
+                Add($"{p}.mlp.shared_experts.gate_proj.weight", [SharedInter, Hidden], rng, 0.2f);
+                Add($"{p}.mlp.shared_experts.up_proj.weight", [SharedInter, Hidden], rng, 0.2f);
+                Add($"{p}.mlp.shared_experts.down_proj.weight", [Hidden, SharedInter], rng, 0.2f);
+            }
+            else if (Shared && Naming == SharedNaming.IndexedPlural)
+            {
+                for (int k = 0; k < IndexedSharedCount; k++)
+                {
+                    Add($"{p}.mlp.shared_experts.{k}.gate_proj.weight", [SharedInter, Hidden], rng, 0.2f);
+                    Add($"{p}.mlp.shared_experts.{k}.up_proj.weight", [SharedInter, Hidden], rng, 0.2f);
+                    Add($"{p}.mlp.shared_experts.{k}.down_proj.weight", [Hidden, SharedInter], rng, 0.2f);
+                }
+            }
+            else if (Shared)
             {
                 Add($"{p}.mlp.shared_expert.gate_proj.weight", [SharedInter, Hidden], rng, 0.2f);
                 Add($"{p}.mlp.shared_expert.up_proj.weight", [SharedInter, Hidden], rng, 0.2f);
@@ -160,9 +193,18 @@ internal sealed unsafe class DenseMoeLoraFixture
         }
     }
 
-    /// <summary>The (input, output) dims of one site.</summary>
-    public static (int In, int Out) DimsOf(string proj)
+    /// <summary>The plural shared-expert sites (DeepSeek's <c>mlp.shared_experts.*</c>): the fused MLP is <paramref name="sharedCount"/> experts wide.</summary>
+    public static IEnumerable<(string Proj, int In, int Out)> PluralSharedSites(int sharedCount)
     {
+        yield return ("mlp.shared_experts.gate_proj", Hidden, sharedCount * SharedInter);
+        yield return ("mlp.shared_experts.up_proj", Hidden, sharedCount * SharedInter);
+        yield return ("mlp.shared_experts.down_proj", sharedCount * SharedInter, Hidden);
+    }
+
+    /// <summary>The (input, output) dims of one site.</summary>
+    public static (int In, int Out) DimsOf(string proj, int sharedCount = 1)
+    {
+        foreach (var s in PluralSharedSites(sharedCount)) if (s.Proj == proj) return (s.In, s.Out);
         foreach (var s in SitesOf()) if (s.Proj == proj) return (s.In, s.Out);
         throw new ArgumentException($"unknown site '{proj}'");
     }
@@ -171,12 +213,12 @@ internal sealed unsafe class DenseMoeLoraFixture
     /// An adapter over <paramref name="sites"/> with distinct random factors per (layer, site) (B = [rank, in], A = [out, rank]); the seed mixes the layer and name (stable FNV-1a) so the same
     /// site on two layers gets different factors. <paramref name="narrowToF16"/> rounds every factor through F16 so a GPU suite that stores F16 factors compares against the same numbers.
     /// </summary>
-    public static LoraAdapter BuildAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, float alpha, int seed = 11, float amplitude = 0.15f, bool narrowToF16 = false)
+    public static LoraAdapter BuildAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, float alpha, int seed = 11, float amplitude = 0.15f, bool narrowToF16 = false, int sharedCount = 1)
     {
         var adapter = new LoraAdapter(name, rank, alpha, ["fixture"]);
         foreach (var (layer, proj) in sites)
         {
-            var (inDim, outDim) = DimsOf(proj);
+            var (inDim, outDim) = DimsOf(proj, sharedCount);
             var rng = new Random(StableSeed(seed, layer, proj));
             nint b = LoraAdapter.AllocAligned((long)rank * inDim), a = LoraAdapter.AllocAligned((long)outDim * rank);
             for (long i = 0; i < (long)rank * inDim; i++) ((float*)b)[i] = Narrow(((float)rng.NextDouble() * 2f - 1f) * amplitude, narrowToF16);
@@ -217,6 +259,22 @@ internal sealed unsafe class DenseMoeLoraFixture
         foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
         {
             float* A = (float*)w.AHandle, B = (float*)w.BHandle;
+            if (Naming == SharedNaming.IndexedPlural && proj.StartsWith("mlp.shared_experts.", StringComparison.Ordinal))
+            {
+                // The fused site is the IndexedSharedCount experts concatenated: expert k owns output rows (gate / up) or input columns (down) [k*SharedInter, (k+1)*SharedInter).
+                string kind = proj["mlp.shared_experts.".Length..];
+                for (int o = 0; o < w.OutputDim; o++)
+                    for (int i = 0; i < w.InputDim; i++)
+                    {
+                        double d = 0;
+                        for (int r = 0; r < rank; r++) d += (double)A[o * rank + r] * B[r * w.InputDim + i];
+                        bool down = kind == "down_proj";
+                        int k = (down ? i : o) / SharedInter, lo = down ? o : o % SharedInter, li = down ? i % SharedInter : i;
+                        int cols = down ? SharedInter : Hidden;
+                        _tensors[$"model.layers.{layer}.mlp.shared_experts.{k}.{kind}.weight"].Data[(long)lo * cols + li] += (float)(scale * d);
+                    }
+                continue;
+            }
             float[] dst = TensorOf(layer, proj);
             for (int o = 0; o < w.OutputDim; o++)
                 for (int i = 0; i < w.InputDim; i++)
