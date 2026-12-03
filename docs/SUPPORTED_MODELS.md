@@ -116,7 +116,7 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 |---|---|---|---|
 | Plain-GQA dense-host architectures (Llama, Mistral, Phi, Qwen, Granite with foldable scalars, BitNet, ...) | applies | applies | applies |
 | MLA (`DeepSeekV2`, `DeepSeekV3`) | applies | dense-FFN sites only; MLA attention entries refused | applies (`kv_a_proj_with_mqa` and, on the absorbed path, `kv_b_proj` entries refused) |
-| MoE on the dense host (`Mixtral`, `QwenMoe`, `GraniteMoe`, `GptOss`, `Glm4Moe`, `MiMoV2`, `Flint`) | applies | attention and dense-layer FFN only; routed-expert entries refused | applies |
+| MoE on the dense host (`Mixtral`, `QwenMoe`, `GraniteMoe`, `GptOss`, `Glm4Moe`, `MiMoV2`, `Flint`) | applies (experts, router `mlp.gate`, single shared expert and its gate vector; #2143) | attention and dense-layer FFN only; routed-expert entries refused | applies (experts, router `mlp.gate`, single shared expert and its gate vector; #2143) |
 | `Gemma`, `Gemma2`, `Gemma3` | applies | refuses | applies |
 | `Gemma4`, `DiffusionGemma` | applies | refuses | refuses |
 | `Olmo2`, `SmolLM3`, Granite with non-foldable scalars | applies | refuses | applies |

@@ -1,0 +1,345 @@
+using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Models.Architectures;
+using DotLLM.Models.SafeTensors;
+using DotLLM.Vulkan;
+using Xunit;
+using Fx = DotLLM.Tests.Unit.Models.Architectures.DenseMoeLoraFixture;
+
+namespace DotLLM.Tests.Unit.Vulkan;
+
+/// <summary>
+/// Router (<c>mlp.gate</c>), shared-expert gate vector (<c>mlp.shared_expert_gate</c>), single shared expert and routed-expert LoRA on the dense Vulkan MoE host
+/// (<see cref="VulkanTransformerModel"/>: Mixtral / Qwen-MoE / OLMoE / gpt-oss, <c>RecordMoeLayer</c>, #2143): the Vulkan mirror of <c>TransformerModelMoeRoutingLoraTests</c>.
+/// The router delta joins the raw logits before the router bias / softmax / top-k (it can change the selected experts), the gate-vector delta joins the gate logit before the sigmoid,
+/// the shared projection deltas join their projections (down before the sigmoid gate scales it).
+/// <para>
+/// Oracle: the adapter MERGED into the F32 tensors of an identical model (a second safetensors file). A router adapter can move the routing, so every comparison first asserts the hook model
+/// and the merged model selected the SAME experts at every (MoE layer, call) through <see cref="VulkanTransformerModel.RoutingTap"/>, and a separate test asserts the router adapter really
+/// flips selections against the base. The dense host uploads F32 factors, so no F16 narrowing is needed. Second oracle: the CPU hook on the same adapter.
+/// </para>
+/// </summary>
+[Trait("Category", "GPU")]
+[Collection("VulkanKernels")]
+public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposable
+{
+    private const float MergeTol = 1e-3f, EffectFrac = 0.01f, MutantFrac = 0.05f, EffectMin = 2e-3f, CpuAbs = 5e-3f, CpuRel = 1e-3f;
+    private const float RouterAmp = 0.6f, GateAmp = 0.6f;
+    private static readonly int[] Tok = [3, 1, 4, 2, 6, 9], Pos = [0, 1, 2, 3, 4, 5];
+
+    private readonly string _scratch = Path.Combine(Path.GetTempPath(), $"dotllm-vkdensemoe-lora-{Guid.NewGuid():N}");
+
+    public VulkanTransformerModelMoeRoutingLoraTests() => Directory.CreateDirectory(_scratch);
+
+    public void Dispose() { try { Directory.Delete(_scratch, recursive: true); } catch { /* best-effort */ } }
+
+    private sealed record Run(float[] Logits, List<int[]> Sel, Dictionary<string, int> Hits);
+
+    private static float[] Copy(ITensor t)
+    {
+        int n = checked(t.Shape[0] * t.Shape[1]);
+        var a = new float[n];
+        new ReadOnlySpan<float>((void*)t.DataPointer, n).CopyTo(a);
+        return a;
+    }
+
+    private static float MaxDiff(float[] a, float[] b)
+    {
+        Assert.Equal(a.Length, b.Length);
+        float m = 0;
+        for (int i = 0; i < a.Length; i++) { float d = MathF.Abs(a[i] - b[i]); if (!float.IsFinite(d)) return float.PositiveInfinity; m = MathF.Max(m, d); }
+        return m;
+    }
+
+    private static int SelectionDiffs(List<int[]> a, List<int[]> b)
+    {
+        Assert.Equal(a.Count, b.Count);
+        int diffs = 0;
+        for (int c = 0; c < a.Count; c++)
+        {
+            Assert.Equal(a[c].Length, b[c].Length);
+            for (int t = 0; t < a[c].Length; t += Fx.TopK)
+                if (!a[c].AsSpan(t, Fx.TopK).ToArray().Order().SequenceEqual(b[c].AsSpan(t, Fx.TopK).ToArray().Order())) diffs++;
+        }
+        return diffs;
+    }
+
+    private Run Gpu(Fx fx, string spv, ILoraAdapter? adapter, bool withKv = false, bool decode = false, Action<VulkanTransformerModel>? configure = null)
+    {
+        string path = Path.Combine(_scratch, $"m-{Guid.NewGuid():N}.safetensors");
+        fx.WriteTo(path);
+        using var sf = SafetensorsFile.Open(path);
+        using var m = VulkanTransformerModel.LoadFromSafetensors(sf, fx.Config, spv);
+        configure?.Invoke(m);
+        var sel = new List<int[]>();
+        var hits = new Dictionary<string, int>();
+        m.RoutingTap = (layer, picked) => sel.Add(picked);
+        m.LoraSiteHits = hits;
+        using var kv = withKv ? m.CreateKvCache(Fx.MaxSeqLen) : null;
+        using ITensor p = m.Forward(Tok, Pos, -1, kv, adapter);
+        float[] r = Copy(p);
+        if (decode)
+        {
+            using ITensor d = m.Forward([5], [Tok.Length], -1, kv, adapter);   // the single-token routes of every MoE layer
+            r = r.Concat(Copy(d)).ToArray();
+        }
+        return new Run(r, sel, hits);
+    }
+
+    private float[] Cpu(Fx fx, ILoraAdapter? adapter)
+    {
+        string path = Path.Combine(_scratch, $"c-{Guid.NewGuid():N}.safetensors");
+        fx.WriteTo(path);
+        using var sf = SafetensorsFile.Open(path);
+        using var m = TransformerModel.LoadFromSafetensors(sf, fx.Config);
+        using ITensor p = m.Forward(Tok, Pos, -1, null, adapter);
+        var all = Copy(p);
+        return all[^Fx.Vocab..];
+    }
+
+    private Run Base(string spv, bool shared = true, bool norm = true, bool withKv = false, bool decode = false) => Gpu(Fx.Build(5, shared, norm), spv, null, withKv, decode);
+    private Run Merged(ILoraAdapter ad, string spv, bool shared = true, bool norm = true, bool withKv = false, bool decode = false) { var fx = Fx.Build(5, shared, norm); fx.Merge(ad); return Gpu(fx, spv, null, withKv, decode); }
+    private Run Adapted(ILoraAdapter ad, string spv, bool shared = true, bool norm = true, bool withKv = false, bool decode = false, Action<VulkanTransformerModel>? configure = null)
+        => Gpu(Fx.Build(5, shared, norm), spv, ad, withKv, decode, configure);
+
+    private static float AmpOf(string site) => site == Fx.RouterSite ? RouterAmp : site == Fx.SharedGateVectorSite ? GateAmp : 0.3f;
+
+    public static IEnumerable<object[]> RoutingCases()
+    {
+        for (int l = 0; l < Fx.NumLayers; l++)
+        {
+            yield return [l, Fx.RouterSite];
+            yield return [l, Fx.SharedGateVectorSite];
+            yield return [l, "mlp.shared_expert.gate_proj"];
+            yield return [l, "mlp.shared_expert.up_proj"];
+            yield return [l, "mlp.shared_expert.down_proj"];
+        }
+    }
+
+    /// <summary>One routing / shared site on one layer, alone: hook == merged weights with IDENTICAL selections, the hook reached the site, and the adapter visibly moves the logits.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(RoutingCases))]
+    public void SingleSite_MatchesMergedWeights_WithTheSameRouting(int layer, string site)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var b = Base(spv);
+        using var adapter = Fx.BuildAdapter($"r-{layer}-{site}", [(layer, site)], rank: 3, alpha: 6f, amplitude: AmpOf(site));
+        var merged = Merged(adapter, spv);
+        float effect = MaxDiff(b.Logits, merged.Logits);
+        Assert.True(effect > EffectMin, $"layer {layer} '{site}': the adapter barely moves the merged logits ({effect:E2}); parity would be vacuous.");
+        var hooked = Adapted(adapter, spv);
+        Assert.True(hooked.Hits.GetValueOrDefault(site) >= 1, $"the Vulkan hook never reached '{site}'");
+        Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
+        float diff = MaxDiff(merged.Logits, hooked.Logits);
+        Assert.True(diff < MergeTol + EffectFrac * effect, $"layer {layer} '{site}': hook differs from merged weights by {diff:E2} (effect {effect:E2}).");
+    }
+
+    /// <summary>The router also works with the raw-softmax gating (no top-k renormalisation) and with no shared expert at all (Mixtral / OLMoE shape).</summary>
+    [SkippableTheory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void Router_MatchesMergedWeights_AcrossGatingVariants(bool shared, bool norm)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var b = Base(spv, shared, norm);
+        using var adapter = Fx.BuildAdapter("router", Fx.RouterSites(), rank: 2, alpha: 4f, amplitude: RouterAmp);
+        var merged = Merged(adapter, spv, shared, norm);
+        float effect = MaxDiff(b.Logits, merged.Logits);
+        Assert.True(effect > EffectMin);
+        var hooked = Adapted(adapter, spv, shared, norm);
+        Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
+        Assert.True(MaxDiff(merged.Logits, hooked.Logits) < MergeTol + EffectFrac * effect, $"shared={shared} norm={norm}: {MaxDiff(merged.Logits, hooked.Logits):E2}");
+    }
+
+    /// <summary>Sparse, out-of-order routed-expert subsets (slot != index) on several layers: only the targeted experts change, each by ITS OWN factors.</summary>
+    [SkippableFact]
+    public void SparseOutOfOrderExpertSubsets_MatchMergedWeights()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var sites = new List<(int, string)>
+        {
+            (2, "mlp.experts.4.gate_proj"), (2, "mlp.experts.1.up_proj"), (2, "mlp.experts.5.down_proj"),
+            (0, "mlp.experts.3.down_proj"), (0, "mlp.experts.0.gate_proj"),
+            (3, "mlp.experts.2.up_proj"), (3, "mlp.experts.4.up_proj"), (3, "mlp.experts.1.down_proj"),
+        };
+        using var adapter = Fx.BuildAdapter("experts", sites, rank: 3, alpha: 6f, amplitude: 0.4f);
+        var b = Base(spv); var merged = Merged(adapter, spv); var hooked = Adapted(adapter, spv);
+        float effect = MaxDiff(b.Logits, merged.Logits);
+        Assert.True(effect > EffectMin, "expert adapter barely visible");
+        Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
+        Assert.True(MaxDiff(merged.Logits, hooked.Logits) < MergeTol + EffectFrac * effect, $"sparse expert subset: {MaxDiff(merged.Logits, hooked.Logits):E2}");
+    }
+
+    /// <summary>Precondition that makes the router tests discriminating: the router adapter really changes which experts are selected (an application after top-k would not).</summary>
+    [SkippableFact]
+    public void RouterAdapter_ChangesTheSelectedExperts()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var adapter = Fx.BuildAdapter("routers", Fx.RouterSites(), rank: 3, alpha: 6f, amplitude: RouterAmp);
+        int flips = SelectionDiffs(Base(spv).Sel, Adapted(adapter, spv).Sel);
+        Assert.True(flips >= 3, $"only {flips} selections flipped: the router tests could not tell 'applied before top-k' from 'applied after'");
+    }
+
+    /// <summary>The shared gate vector does not touch ITS layer's routing: on the last layer nothing downstream consumes it, so every selection is unchanged.</summary>
+    [SkippableFact]
+    public void SharedGateAdapter_OnTheLastLayer_DoesNotChangeAnySelection()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var adapter = Fx.BuildAdapter("gate", [(Fx.NumLayers - 1, Fx.SharedGateVectorSite)], rank: 3, alpha: 6f, amplitude: GateAmp);
+        var hooked = Adapted(adapter, spv);
+        Assert.Equal(0, SelectionDiffs(Base(spv).Sel, hooked.Sel));
+        Assert.True(hooked.Hits.GetValueOrDefault(Fx.SharedGateVectorSite) >= 1);
+    }
+
+    /// <summary>Every site of every kind in one adapter: prefill, and prefill + a KV decode step (the single-token route of every MoE layer).</summary>
+    [SkippableTheory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void AllSites_MatchMergedWeights(bool withKv, bool decode)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(), rank: 2, alpha: 4f, amplitude: 0.12f);
+        var b = Base(spv, withKv: withKv, decode: decode); var merged = Merged(adapter, spv, withKv: withKv, decode: decode); var hooked = Adapted(adapter, spv, withKv: withKv, decode: decode);
+        float effect = MaxDiff(b.Logits, merged.Logits);
+        Assert.True(effect > EffectMin);
+        Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
+        Assert.True(MaxDiff(merged.Logits, hooked.Logits) < 3 * MergeTol + EffectFrac * effect, $"all-sites parity {MaxDiff(merged.Logits, hooked.Logits):E2} (effect {effect:E2})");
+        foreach (string s in new[] { Fx.RouterSite, Fx.SharedGateVectorSite, "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj" })
+            Assert.True(hooked.Hits.GetValueOrDefault(s) >= Fx.NumLayers * (decode ? 2 : 1), $"site '{s}' reached {hooked.Hits.GetValueOrDefault(s)} times");
+    }
+
+    /// <summary>CPU-reference parity: the Vulkan hook against the CPU hook on the same adapter (last-token logits).</summary>
+    [SkippableFact]
+    public void AllSites_MatchTheCpuHook()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(), rank: 2, alpha: 4f, amplitude: 0.12f);
+        float[] cpu = Cpu(Fx.Build(5), adapter);
+        float[] cpuBase = Cpu(Fx.Build(5), null);
+        Assert.True(MaxDiff(cpu, cpuBase) > EffectMin, "the adapter must visibly move the CPU result");
+        float[] vk = Adapted(adapter, spv).Logits;
+        for (int c = 0; c < vk.Length; c++)
+            Assert.True(MathF.Abs(cpu[c] - vk[c]) <= CpuAbs + CpuRel * MathF.Abs(cpu[c]), $"col {c}: cpu {cpu[c]:F6} vs vulkan {vk[c]:F6}");
+    }
+
+    /// <summary>The same site on two layers gives different answers: a wrong-layer hook cannot hide as 'skip'.</summary>
+    [SkippableTheory]
+    [InlineData("mlp.gate")]
+    [InlineData("mlp.shared_expert_gate")]
+    [InlineData("mlp.shared_expert.down_proj")]
+    public void TheSameSiteOnTwoLayers_IsNotInterchangeable(string site)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var a = Fx.BuildAdapter("a", [(0, site)], 3, 6f, amplitude: 0.5f);
+        using var b = Fx.BuildAdapter("b", [(1, site)], 3, 6f, amplitude: 0.5f);
+        var ma = Merged(a, spv); var mb = Merged(b, spv);
+        float apart = MaxDiff(ma.Logits, mb.Logits);
+        Assert.True(apart > EffectMin);
+        var hooked = Adapted(a, spv);
+        Assert.True(MaxDiff(hooked.Logits, ma.Logits) < MergeTol + EffectFrac * apart);
+        Assert.True(MaxDiff(hooked.Logits, mb.Logits) > EffectMin);
+    }
+
+    /// <summary>Zero scale is bit-identical to the base on every MoE site too (nothing added, not even a -0).</summary>
+    [SkippableFact]
+    public void ZeroScaleAdapter_IsBitIdenticalToTheBase()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var zero = Fx.BuildAdapter("zero", Fx.AllSites(), rank: 2, alpha: 0f);
+        Assert.Equal(Base(spv).Logits.Select(BitConverter.SingleToInt32Bits), Adapted(zero, spv).Logits.Select(BitConverter.SingleToInt32Bits));
+    }
+
+    /// <summary>A router adapter works through the batched entry point too (a request with an adapter takes the per-sequence route, never the fused batch).</summary>
+    [SkippableFact]
+    public void ForwardBatch_CarriesTheRouterAdapter()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var adapter = Fx.BuildAdapter("router", Fx.RouterSites(), rank: 3, alpha: 6f, amplitude: RouterAmp);
+        var merged = Merged(adapter, spv);
+        float effect = MaxDiff(merged.Logits, Base(spv).Logits);
+        Assert.True(effect > EffectMin);
+        var fx = Fx.Build(5);
+        string path = Path.Combine(_scratch, "batch.safetensors");
+        fx.WriteTo(path);
+        using var sf = SafetensorsFile.Open(path);
+        using var m = VulkanTransformerModel.LoadFromSafetensors(sf, fx.Config, spv);
+        using var kv1 = m.CreateKvCache(Fx.MaxSeqLen);
+        using var kv2 = m.CreateKvCache(Fx.MaxSeqLen);
+        var res = m.ForwardBatch(
+        [
+            new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv1, Adapter = adapter },
+            new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv2, Adapter = adapter },
+        ], -1);
+        Assert.Equal(0, m.ForwardBatchFusedCount);
+        foreach (var r in res)
+            using (r) Assert.True(MaxDiff(Copy(r), merged.Logits) < MergeTol + EffectFrac * effect);
+    }
+
+    /// <summary>Each mutant must fail the merged oracle (so the tests above can fail), and the unmutated hook passes it first.</summary>
+    [SkippableTheory]
+    [InlineData("SkipRouting", "mlp.gate")]
+    [InlineData("SkipRouting", "mlp.shared_expert_gate")]
+    [InlineData("RouterAfterTopk", "mlp.gate")]
+    [InlineData("SharedGateAfterSigmoid", "mlp.shared_expert_gate")]
+    [InlineData("WrongLayer", "mlp.gate")]
+    [InlineData("WrongLayer", "mlp.shared_expert_gate")]
+    [InlineData("WrongLayer", "mlp.shared_expert.up_proj")]
+    [InlineData("SkipShared", "mlp.shared_expert.gate_proj")]
+    [InlineData("SharedDownAfterGate", "mlp.shared_expert.down_proj")]
+    [InlineData("SwapSharedGateUp", "mlp.shared_expert.gate_proj")]
+    public void Mutants_AreCaughtByTheMergedOracle(string mutantName, string site)
+    {
+        var mutant = Enum.Parse<VulkanTransformerModel.LoraMutantVk>(mutantName);
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var adapter = Fx.BuildAdapter("mut", Fx.AllSites(filter: p => p == site), rank: 3, alpha: 6f, amplitude: AmpOf(site));
+        var b = Base(spv);
+        var merged = Merged(adapter, spv);
+        float effect = MaxDiff(b.Logits, merged.Logits);
+        Assert.True(effect > EffectMin);
+        var good = Adapted(adapter, spv);
+        Assert.True(MaxDiff(merged.Logits, good.Logits) < MergeTol + EffectFrac * effect, "the unmutated hook must pass first");
+        var bad = Adapted(adapter, spv, configure: m => m.LoraMut = mutant);
+        Assert.True(MaxDiff(merged.Logits, bad.Logits) > MutantFrac * effect, $"mutant {mutant} on '{site}' survived the merged-weights oracle (diff {MaxDiff(merged.Logits, bad.Logits):E2}, effect {effect:E2})");
+    }
+
+    /// <summary>Admission: every site is accepted on a model that has it; a shared site on a model without a shared expert is refused BY NAME; a wrong width is refused whole before any compute.</summary>
+    [SkippableFact]
+    public void Admission_AcceptsTheSites_AndRefusesSitesTheModelDoesNotHave()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var fx = Fx.Build(5);
+        string path = Path.Combine(_scratch, "adm.safetensors");
+        fx.WriteTo(path);
+        using var sf = SafetensorsFile.Open(path);
+        using var model = VulkanTransformerModel.LoadFromSafetensors(sf, fx.Config, spv);
+        using var ok = Fx.BuildAdapter("ok", Fx.AllSites(), 2, 4f);
+        LoraAdmission.EnsureSupported(model, ok);
+        model.RequireAdapterAcceptable(ok);
+
+        var noShared = Fx.Build(5, shared: false);
+        string path2 = Path.Combine(_scratch, "adm2.safetensors");
+        noShared.WriteTo(path2);
+        using var sf2 = SafetensorsFile.Open(path2);
+        using var model2 = VulkanTransformerModel.LoadFromSafetensors(sf2, noShared.Config, spv);
+        foreach (string site in new[] { Fx.SharedGateVectorSite, "mlp.shared_expert.up_proj" })
+        {
+            using var bad = Fx.BuildAdapter("bad", [(1, site)], 2, 4f);
+            var ex = Assert.Throws<LoraNotSupportedException>(() => model2.RequireAdapterAcceptable(bad));
+            Assert.Contains(site, ex.Message, StringComparison.Ordinal);
+        }
+        using var routerOnly = Fx.BuildAdapter("router", Fx.RouterSites(), 2, 4f);
+        model2.RequireAdapterAcceptable(routerOnly);   // the router exists without a shared expert
+
+        foreach (string site in new[] { Fx.RouterSite, Fx.SharedGateVectorSite, "mlp.shared_expert.gate_proj", "mlp.shared_expert.down_proj" })
+        {
+            using var wrong = new LoraAdapter("wrong", 2, 4f, ["fixture"]);
+            var (inDim, outDim) = Fx.DimsOf(site);
+            wrong.AddLayerWeights(1, site, new LoraLayerWeights(LoraAdapter.AllocAligned(2L * outDim), LoraAdapter.AllocAligned(2L * (inDim + 1)), inDim + 1, outDim));
+            var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(wrong));
+            Assert.Contains(site, ex.Message, StringComparison.Ordinal);
+            Assert.Throws<LoraNotSupportedException>(() => model.Forward(Tok, Pos, -1, null, wrong));
+        }
+    }
+}

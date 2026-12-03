@@ -95,8 +95,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             return;
         }
         List<string>? bad = null;
+        int tokenSites = 0;
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (!proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) tokenSites++;
             string? why = region != LoraRegion.Any ? "region-scoped entries are not supported"
                 : (uint)layer >= (uint)layers.Length ? $"the model has {layers.Length} layers"
                 : LoraSiteRefusal(in layers[layer], proj, w);
@@ -106,6 +108,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             throw new LoraNotSupportedException(
                 $"LoRA adapter '{adapter.Name}': {nameof(VulkanTransformerModel)} cannot apply these adapter sites: {string.Join("; ", bad.Take(8))}{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. "
                 + "The adapter is refused rather than partly applied.");
+        // Descriptor-set budget: every token-level site takes one set in each of the two fused delta stages' caches, and each cache holds DescriptorSetCache.Capacity sets;
+        // refuse here what could not fit instead of throwing mid-forward (#2143, the qwen35moe host's twin).
+        if (tokenSites > DescriptorSetCache.Capacity)
+            throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': {tokenSites} token-level sites exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; the adapter is refused rather than failing mid-forward.");
         // After the per-site check, so an unsupported site is named precisely instead of failing as a generic mismatch; this covers the dense shapes.
         if (!adapter.IsCompatible(Config)) throw NotCompatible(adapter);
         _loraValidated = adapter;
@@ -134,6 +140,18 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 return null;
             case "gate_proj" or "up_proj" or "down_proj":
                 return lw.Moe is not null ? "MoE layer: the dense FFN has no site, routed experts are adapted as mlp.experts.{j}.*" : null;
+            case "mlp.gate":   // #2143: the router; the delta joins the raw logits before the router bias, softmax / sigmoid and top-k
+                return lw.Moe is not { } router ? "not a MoE layer (no router)" : LoraShapeRefusal(w, router.HiddenSize, router.NumExperts, "router");
+            case "mlp.shared_expert_gate":   // #2143: the shared-expert gate vector; the delta joins the gate logit before the sigmoid
+                if (lw.Moe is not { } gate) return "not a MoE layer (no shared expert)";
+                if (gate.SharedExpertGate is null) return "this layer has no shared-expert gate vector";
+                return gate.NumSharedExperts != 1 ? "the layer does not have exactly one shared expert" : LoraShapeRefusal(w, gate.HiddenSize, 1, "shared-expert gate vector");
+            case "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj" or "mlp.shared_expert.down_proj":   // #2143
+                if (lw.Moe is not { } shared) return "not a MoE layer (no shared expert)";
+                if (shared.NumSharedExperts != 1) return shared.NumSharedExperts == 0 ? "this layer has no shared expert" : "the layer has more than one shared expert (the site names a single one)";
+                return proj.EndsWith("down_proj", StringComparison.Ordinal)
+                    ? LoraShapeRefusal(w, shared.SharedIntermediateSize, shared.HiddenSize, "shared expert down projection")
+                    : LoraShapeRefusal(w, shared.HiddenSize, shared.SharedIntermediateSize, "shared expert projection");
         }
         if (!Qwen3MoeHybridLora.TryParseExpertSite(proj, out int expert, out string kind))
             return "no apply site for this projection on Vulkan (shared-expert and other targets are not adapted)";
@@ -144,6 +162,73 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         return w.InputDim != inDim || w.OutputDim != outDim
             ? $"factor shape {w.InputDim}x{w.OutputDim} differs from the expert projection {inDim}x{outDim} (input x output)"
             : null;
+    }
+
+    private static string? LoraShapeRefusal(LoraLayerWeights w, int inDim, int outDim, string what)
+        => w.InputDim != inDim || w.OutputDim != outDim
+            ? $"factor shape {w.InputDim}x{w.OutputDim} differs from the {what} {inDim}x{outDim} (input x output)"
+            : null;
+
+    /// <summary>Test-only mutants (#2143) of the router / shared-expert LoRA sites on this host, so a test can show it fails against a wrong implementation.</summary>
+    internal enum LoraMutantVk
+    {
+        /// <summary>No mutation.</summary>
+        None,
+        /// <summary>Applies the router and shared-gate-vector sites nowhere.</summary>
+        SkipRouting,
+        /// <summary>Applies the router delta to the logits AFTER the top-k kernel consumed them (selection and weights ignore it).</summary>
+        RouterAfterTopk,
+        /// <summary>Applies the shared-gate-vector delta to the gate value AFTER the sigmoid-gated add (the logit the sigmoid reads is unadapted).</summary>
+        SharedGateAfterSigmoid,
+        /// <summary>Applies the router / shared sites of layer <c>l</c> with the factors of layer <c>l ^ 1</c>.</summary>
+        WrongLayer,
+        /// <summary>Applies the shared-expert gate / up / down projection sites nowhere.</summary>
+        SkipShared,
+        /// <summary>Applies the shared down delta AFTER the sigmoid gate scaled the shared output (an unscaled delta).</summary>
+        SharedDownAfterGate,
+        /// <summary>Swaps the shared gate and up deltas (the factors of gate_proj land on up and vice versa).</summary>
+        SwapSharedGateUp,
+    }
+
+    internal LoraMutantVk LoraMut { get; set; }
+
+    /// <summary>Test seam (#2143): called once per forward per MoE layer with the layer and the selected expert ids <c>[seqLen * topK]</c> (read back after the submission); null (default) = off, one null check per MoE layer.</summary>
+    internal Action<int, int[]>? RoutingTap { get; set; }
+
+    /// <summary>Test seam (#2143): when set, counts the token-level LoRA delta dispatches recorded per adapter site name (the hook reached the site); null (default) = off.</summary>
+    internal Dictionary<string, int>? LoraSiteHits { get; set; }
+
+    private VulkanDevice.Buffer? _routingTapBuf;
+    private int _routingTapRows;
+
+    private void EnsureRoutingTapBuffer(int seqLen)
+    {
+        int topK = Config.Moe?.NumExpertsPerTok ?? 0;
+        if (topK <= 0) return;
+        int rows = Config.NumLayers * seqLen * topK;
+        if (_routingTapBuf is not null && _routingTapRows >= rows) return;
+        _routingTapBuf?.Dispose();
+        _routingTapBuf = _device.AllocateDeviceLocal((long)rows * sizeof(int));
+        _routingTapRows = rows;
+    }
+
+    private void RecordRoutingTapCopy(nint cmdBuf, int layer, int seqLen, int topK)
+    {
+        if (_routingTapBuf is null) return;
+        long bytes = (long)seqLen * topK * sizeof(int);
+        BarrierComputeToTransfer(cmdBuf);
+        RecordCopyBufferRange(cmdBuf, _state.MoeTopkIndices!, _routingTapBuf, srcOffset: 0, dstOffset: (ulong)((long)layer * seqLen * topK * sizeof(int)), size: (ulong)bytes);
+        BarrierTransferToCompute(cmdBuf);
+    }
+
+    private void FlushRoutingTap(int seqLen)
+    {
+        if (RoutingTap is not { } tap || _routingTapBuf is null) return;
+        int topK = Config.Moe!.NumExpertsPerTok, per = seqLen * topK;
+        var all = new int[_routingTapRows];
+        _device.Download(_routingTapBuf, System.Runtime.InteropServices.MemoryMarshal.Cast<int, float>(all.AsSpan()));
+        for (int l = 0; l < Config.NumLayers; l++)
+            if (_weights.Layers[l].Moe is not null) tap(l, all.AsSpan(l * per, per).ToArray());
     }
 
     private readonly VulkanDevice _device;
@@ -5204,6 +5289,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             return FinishTapAbort(tapState!, tapAbortAt, kvCache, tapKvEntry, seqLen);
 
         var residualModifier = ResidualModifier;
+        if (RoutingTap is not null) EnsureRoutingTapBuffer(seqLen);   // test seam (#2143)
         for (int layer = 0; layer < Config.NumLayers; layer++)
         {
             // Decode record/execute overlap (issue #143): after the first few
@@ -5941,6 +6027,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         DpPreSubmit();
         _submit.SubmitAndWait();
         DpPostSubmit();
+        if (RoutingTap is not null) FlushRoutingTap(seqLen);   // test seam (#2143): the per-layer selections, after the fence
         if (_profActive)
         {
             _profMs!.TryGetValue("lm_head", out double lmAcc);
@@ -7979,6 +8066,11 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             _state.NormOutput, _state.MoeRouterLogits!,
             outputDim: numE, inputDim: hidden, seqLen: seqLen);
         BarrierComputeToCompute(cmdBuf);
+        // #2143 router LoRA, llama.cpp placement: the delta joins the raw logits BEFORE the router bias, softmax / sigmoid and top-k, so an adapter can change the selected experts
+        // (the delta kernel leaves a compute barrier behind).
+        if (_currentLora is not null && LoraMut != LoraMutantVk.RouterAfterTopk && LoraMut != LoraMutantVk.SkipRouting)
+            MaybeApplyLoraDelta(cmdBuf, LoraMut == LoraMutantVk.WrongLayer ? layer ^ 1 : layer, "mlp.gate", _state.NormOutput, _state.MoeRouterLogits!,
+                seqLen, hidden, numE);
 
         var gptOssMoe = moeW.GptOss;
         // gpt-oss router bias (ffn_gate_inp.bias) joins the logits BEFORE top-k.
@@ -8014,6 +8106,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // RMSNorm-output → broadcast-read on NormOutput and topk-write →
         // matmul-read on the indices/weights.
         BarrierComputeToCompute(cmdBuf);
+        if (_currentLora is not null && LoraMut == LoraMutantVk.RouterAfterTopk)   // mutant: the delta lands after the selection was made
+            MaybeApplyLoraDelta(cmdBuf, layer, "mlp.gate", _state.NormOutput, _state.MoeRouterLogits!, seqLen, hidden, numE);
+        if (RoutingTap is not null) RecordRoutingTapCopy(cmdBuf, layer, seqLen, topK);   // test seam: this layer's selection, copied out before the next layer overwrites it
         ProfSample("moe_router_topk");
         DpStamp(cmdBuf, DpCatMoeRoute);
 
@@ -8136,7 +8231,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         //    layer has no shared experts (Mixtral / Qwen3-MoE without shared).
         if (moeW.NumSharedExperts > 0)
         {
-            RecordMoeSharedExperts(cmdBuf, moeW, lw.FfnNormWeight, seqLen, hidden, eps);
+            RecordMoeSharedExperts(cmdBuf, layer, moeW, lw.FfnNormWeight, seqLen, hidden, eps);
         }
     }
 
@@ -8752,10 +8847,13 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// </para>
     /// </remarks>
     private unsafe void RecordMoeSharedExperts(
-        nint cmdBuf, VulkanWeights.MoeLayerBuffers moeW,
+        nint cmdBuf, int layer, VulkanWeights.MoeLayerBuffers moeW,
         VulkanDevice.Buffer ffnNormWeight, int seqLen, int hidden, float eps)
     {
         int numShared = moeW.NumSharedExperts;
+        // #2143: the single shared expert's projection sites (admission accepts them only for exactly one shared expert, so a multi-shared layer never has an entry to apply).
+        bool loraShared = _currentLora is not null && numShared == 1 && LoraMut != LoraMutantVk.SkipShared;
+        int loraLayer = LoraMut == LoraMutantVk.WrongLayer ? layer ^ 1 : layer;
         int sharedI = moeW.SharedIntermediateSize;
         int hiddenElems = seqLen * hidden;
         int sharedInterElems = seqLen * sharedI;
@@ -8789,6 +8887,13 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 sharedInput, _state.MoeSharedUp!,
                 outputDim: sharedI, inputDim: hidden, seqLen: seqLen);
             BarrierComputeToCompute(cmdBuf);
+            if (loraShared)   // #2143: the shared gate / up deltas join their projections before the SwiGLU (each delta leaves a barrier behind)
+            {
+                string gateSite = LoraMut == LoraMutantVk.SwapSharedGateUp ? "mlp.shared_expert.up_proj" : "mlp.shared_expert.gate_proj";
+                string upSite = LoraMut == LoraMutantVk.SwapSharedGateUp ? "mlp.shared_expert.gate_proj" : "mlp.shared_expert.up_proj";
+                MaybeApplyLoraDelta(cmdBuf, loraLayer, gateSite, sharedInput, _state.MoeSharedGate!, seqLen, hidden, sharedI);
+                MaybeApplyLoraDelta(cmdBuf, loraLayer, upSite, sharedInput, _state.MoeSharedUp!, seqLen, hidden, sharedI);
+            }
 
             _swiglu.Record(cmdBuf, _state.MoeSharedGate!, _state.MoeSharedUp!, _state.MoeSharedSilu!,
                 n: sharedInterElems);
@@ -8801,6 +8906,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     _state.MoeSharedSilu!, _state.MoeSharedSumA!,
                     outputDim: hidden, inputDim: sharedI, seqLen: seqLen);
                 BarrierComputeToCompute(cmdBuf);
+                if (loraShared && LoraMut != LoraMutantVk.SharedDownAfterGate)   // #2143: before the sigmoid gate scales the shared output
+                    MaybeApplyLoraDelta(cmdBuf, loraLayer, "mlp.shared_expert.down_proj", _state.MoeSharedSilu!, _state.MoeSharedSumA!, seqLen, sharedI, hidden);
                 activeSum = _state.MoeSharedSumA!;
             }
             else
@@ -8842,11 +8949,18 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 sharedInput, _state.MoeSharedGateLogits!,
                 outputDim: 1, inputDim: hidden, seqLen: seqLen);
             BarrierComputeToCompute(cmdBuf);
+            bool gateLora = _currentLora is not null && LoraMut != LoraMutantVk.SkipRouting;
+            if (gateLora && LoraMut != LoraMutantVk.SharedGateAfterSigmoid)   // #2143: the delta joins the gate LOGIT, before the sigmoid
+                MaybeApplyLoraDelta(cmdBuf, loraLayer, "mlp.shared_expert_gate", sharedInput, _state.MoeSharedGateLogits!, seqLen, hidden, 1);
 
             _moeSigmoidGatedAdd!.Record(cmdBuf,
                 output: _state.NormOutput, b: activeSum, gateLogits: _state.MoeSharedGateLogits!,
                 seqLen: seqLen, hiddenSize: hidden);
             BarrierComputeToCompute(cmdBuf);
+            if (gateLora && LoraMut == LoraMutantVk.SharedGateAfterSigmoid)   // mutant: the logit buffer is adapted after the gated add consumed it
+                MaybeApplyLoraDelta(cmdBuf, loraLayer, "mlp.shared_expert_gate", sharedInput, _state.MoeSharedGateLogits!, seqLen, hidden, 1);
+            if (loraShared && LoraMut == LoraMutantVk.SharedDownAfterGate)   // mutant: the shared down delta lands on the combined output, unscaled by the sigmoid gate
+                MaybeApplyLoraDelta(cmdBuf, loraLayer, "mlp.shared_expert.down_proj", _state.MoeSharedSilu!, _state.NormOutput, seqLen, sharedI, hidden);
         }
         else
         {
@@ -9063,6 +9177,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             throw new InvalidOperationException(
                 $"LoRA adapter '{lora.Source.Name}' layer={layer} proj='{projName}' shape "
                 + $"({w.InputDim}x{w.OutputDim}) does not match base projection ({inputDim}x{outputDim}).");
+
+        if (LoraSiteHits is { } hits) hits[projName] = hits.GetValueOrDefault(projName) + 1;   // test seam (#2143): proves the hook reached the site
 
         var tmp = _state.LoraTmp ?? throw new InvalidOperationException(
             "LoraTmp scratch is null — EnsureLoraScratch was not called before a LoRA-active Forward.");
@@ -10826,6 +10942,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // each VulkanLoraAdapter owns VkBuffers that must be freed before
         // the device is disposed.
         _loraCache.Dispose();
+        _routingTapBuf?.Dispose();
 
         // ForwardBatch scratch — null when batched path was never invoked.
         _batchScratch?.Dispose();
