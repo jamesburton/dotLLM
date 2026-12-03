@@ -3098,7 +3098,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     }
 
     /// <summary>
-    /// Rows per submission of the untiled PTQ1_0 FFN GEMMs (#2109; <c>DOTLLM_VK_PTQ1_GEMM_ROWS</c>, 0 = never split). Floor 16 so a slice is always on the GEMM route
+    /// Rows per submission of the untiled PTQ1_0 FFN and token-mixer projection GEMMs (#2109, #2123; <c>DOTLLM_VK_PTQ1_GEMM_ROWS</c>, 0 = never split). Floor 16 so a slice is always on the GEMM route
     /// (the multi-column GEMV takes 2..8 rows). A direct all-row forward (perplexity) bypasses the engine's 128-row prefill chunking, and a layer's three untiled
     /// FFN GEMMs over 1024 rows were one 1.5 s submission, at the device-loss threshold.
     /// </summary>
