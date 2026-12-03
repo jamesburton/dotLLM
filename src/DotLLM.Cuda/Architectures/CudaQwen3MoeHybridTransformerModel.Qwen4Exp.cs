@@ -18,9 +18,13 @@ namespace DotLLM.Cuda.Architectures;
 /// loop. Runtime LoRA, recurrent checkpointing, KV bookkeeping and the MoE expert LoRA hooks are this class's own.
 /// <b>Build-verified only on the dev host (no NVIDIA GPU).</b>
 /// </summary>
-public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
+public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHeadUnavailable
 {
     private Qwen4ExpDevice? _q4;
+
+    /// <inheritdoc/>
+    public string? MtpHeadUnavailableReason => _q4 is null ? null
+        : "the CUDA Qwen4Exp host has no MTP head yet (#2185); run on the CPU or Vulkan backend for MTP speculation";
 
     /// <summary>Rows per internal chunk of a forward (bounds the 4-stream scratch: 2 x rows x streams x hidden x 4 B). <c>DOTLLM_Q4E_CUDA_CHUNK</c> overrides.</summary>
     private static readonly int s_q4ChunkRows = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_Q4E_CUDA_CHUNK"), out int c) && c > 0 ? c : 512;

@@ -1,5 +1,8 @@
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using DotLLM.Cuda.Architectures;
 using DotLLM.Models.Architectures;
 using DotLLM.Models.Gguf;
 using Xunit;
@@ -57,5 +60,32 @@ public sealed class Qwen4ExpCudaLoaderContractTests : IDisposable
             Assert.Equal(config.HiddenSize, layer.SharedExpertGate!.Length);
             Assert.Equal(moe.NumExperts * config.HiddenSize, layer.Gate.Length);
         }
+    }
+
+    /// <summary>
+    /// The CUDA Qwen4Exp host has no MTP head (#2185): an explicit <c>--mtp-head</c>, or an <c>mtp-*.gguf</c> sibling the CLI would auto-attach, is refused by name
+    /// (<see cref="NotSupportedException"/> that cites the issue) instead of being silently ignored; a directory without a head stays quiet. Needs no GPU: the host is
+    /// built uninitialized and only its Qwen4Exp marker is set.
+    /// </summary>
+    [Fact]
+    public void CudaQwen4ExpHost_RefusesAnMtpHeadByName_ButOnlyWhenOneWasGiven()
+    {
+        var host = (CudaQwen3MoeHybridTransformerModel)RuntimeHelpers.GetUninitializedObject(typeof(CudaQwen3MoeHybridTransformerModel));
+        // Qwen3.5 mode (no _q4): the question does not arise, behaviour unchanged.
+        Assert.Null(host.MtpHeadUnavailableReason);
+        typeof(CudaQwen3MoeHybridTransformerModel).GetField("_q4", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(host, RuntimeHelpers.GetUninitializedObject(typeof(CudaQwen3MoeHybridTransformerModel).Assembly.GetType("DotLLM.Cuda.Architectures.Qwen4ExpDevice")!));
+        Assert.Contains("#2185", host.MtpHeadUnavailableReason!);
+
+        string model = Path.Combine(_dir, "model.gguf");
+        File.WriteAllBytes(model, [0]);
+        // no head anywhere: nothing to refuse, plain decode
+        Assert.Null(Qwen4ExpMtpHeadResolver.TryAttach(host, model, explicitPath: null));
+        // an explicit path is refused by name
+        var ex = Assert.Throws<NotSupportedException>(() => Qwen4ExpMtpHeadResolver.TryAttach(host, model, explicitPath: Path.Combine(_dir, "mtp-x.gguf")));
+        Assert.Contains("#2185", ex.Message);
+        // a sibling that would have been auto-attached is refused too
+        File.WriteAllBytes(Path.Combine(_dir, "mtp-q8.gguf"), [0]);
+        Assert.Throws<NotSupportedException>(() => Qwen4ExpMtpHeadResolver.TryAttach(host, model, explicitPath: null));
     }
 }
