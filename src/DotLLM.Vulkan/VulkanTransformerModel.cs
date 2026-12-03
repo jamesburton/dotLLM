@@ -114,8 +114,6 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             if (Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out string expertKind)) expertGroups.Add((layer, expertKind)); else tokenSites++;
         if (tokenSites > DescriptorSetCache.Capacity || expertGroups.Count > DescriptorSetCache.Capacity)
             throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': {tokenSites} token-level sites and {expertGroups.Count} expert groups exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; the adapter is refused rather than failing mid-forward.");
-        if (expertGroups.Count > 0 && adapter.Rank > MoeIndexedLoraDeltaW16Kernel.MaxRank)
-            throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': rank {adapter.Rank} on routed-expert sites exceeds the packed expert kernel's limit of {MoeIndexedLoraDeltaW16Kernel.MaxRank}; re-export with a lower rank or run it on CPU / CUDA.");
         // After the per-site check, so an unsupported site is named precisely instead of failing as a generic mismatch; this covers the dense shapes.
         if (!adapter.IsCompatible(Config)) throw NotCompatible(adapter);
         _loraValidated = adapter;
@@ -2006,7 +2004,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     // Fused LoRA delta-GEMV (single dispatch in place of the four-step
     // matmul(B) → matmul(A) → add → vkCmdCopyBuffer chain). Null when the
     // .spv is missing (older builds); router falls back to the un-fused
-    // path. Used only when the adapter's rank ≤ LoraDeltaGemvFusedF32Kernel.MaxRank.
+    // path. Any rank.
     private readonly LoraDeltaGemvFusedF32Kernel? _loraDeltaGemvFused;
 
     // Phase 5f — ForwardBatch intra-block matmul fusion scratch. Lazy-allocated
@@ -9063,7 +9061,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Fast path (rank ≤ <see cref="LoraDeltaGemvFusedF32Kernel.MaxRank"/>
+    /// Fast path (any rank
     /// and the fused .spv blob is present): a single dispatch of
     /// <see cref="LoraDeltaGemvFusedF32Kernel"/> performs
     /// <c>y[t, m] += sum_r A[m, r] · dot(B[r, :], x[t, :])</c> in place.
@@ -9106,7 +9104,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
 
         // Fused fast path: two dispatches (B-reduce + A-accumulate-in-place)
         // in place of the original four. Gated by SPV availability + rank cap.
-        if (_loraDeltaGemvFused is not null && w.Rank <= LoraDeltaGemvFusedF32Kernel.MaxRank
+        if (_loraDeltaGemvFused is not null
             && Environment.GetEnvironmentVariable("DOTLLM_VULKAN_DISABLE_FUSED_LORA_DELTA") != "1")
         {
             _loraDeltaGemvFused.Record(cmdBuf, x, w.B, w.A, y, tmp,

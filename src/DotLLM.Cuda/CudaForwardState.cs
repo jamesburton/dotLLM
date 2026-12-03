@@ -106,7 +106,7 @@ internal sealed class CudaForwardState : IDisposable
             long q = (long)_numHeads * _headDim, kv = (long)_numKvHeads * _headDim;
             long fp16 = 3L * _hiddenSize + 2 * q + 2 * kv + 3L * _intermediateSize
                         + Math.Max(Math.Max(q, _intermediateSize), _hiddenSize)   // GemmOutputF16
-                        + MaxLoraRank;
+                        + LoraRankCapacity;
             long bytes = fp16 * sizeof(ushort) + 2 * sizeof(int);               // + token ids / positions
             if (_f32Activations || _useFp32Residual) bytes += (long)_hiddenSize * sizeof(float);
             if (_f32Activations) bytes += (2L * _hiddenSize + 2 * q + 2 * kv + 3L * _intermediateSize) * sizeof(float);
@@ -155,9 +155,25 @@ internal sealed class CudaForwardState : IDisposable
     public nint PositionsDevice;// [maxSeqLen] int32
 
     // LoRA intermediate scratch: tmp[seqLen, rank] for the two-GEMV delta path.
-    // Sized at maxCapacity × MaxLoraRank (rank cap) in FP16.
-    internal const int MaxLoraRank = 256;
-    public nint LoraTmp;        // [seqLen, MaxLoraRank] FP16
+    // Sized at capacity × LoraRankCapacity in FP16. LoraRankCapacity starts at DefaultLoraRank and GROWS with the adapter that is staged (EnsureLoraRank): there is no rank cap (#2143).
+    internal const int DefaultLoraRank = 256;
+    public nint LoraTmp;        // [seqLen, LoraRankCapacity] FP16
+
+    /// <summary>Rank columns of <see cref="LoraTmp"/> (its row stride is the adapter's rank, so the buffer must hold capacity x rank halves).</summary>
+    internal int LoraRankCapacity { get; private set; } = DefaultLoraRank;
+
+    /// <summary>
+    /// Grows <see cref="LoraTmp"/> so an adapter of <paramref name="rank"/> fits (no-op when it already does). Called when an adapter is staged, never inside a forward or a graph capture
+    /// (no graph is captured while an adapter is active); bumps <see cref="Generation"/> so nothing keeps the old pointer.
+    /// </summary>
+    internal void EnsureLoraRank(int rank)
+    {
+        if (rank <= LoraRankCapacity) return;
+        FreeIfNonZero(ref LoraTmp);
+        LoraRankCapacity = rank;
+        LoraTmp = AllocDevice((long)_currentSeqLen * rank * sizeof(ushort));
+        Generation++;
+    }
 
     private readonly bool _useFp32Residual;
     private readonly bool _f32Activations;
@@ -339,7 +355,7 @@ internal sealed class CudaForwardState : IDisposable
         nint gemmOutputF16 = A(Math.Max(maxPerLayer, maxLmHead) * half);
         nint tokenIds = A((long)newCapacity * sizeof(int));
         nint positions = A((long)newCapacity * sizeof(int));
-        nint loraTmp = A((long)newCapacity * MaxLoraRank * half);
+        nint loraTmp = A((long)newCapacity * LoraRankCapacity * half);
         // Only allocate the batched-MMQ prefill scratch when the dispatcher gate can actually
         // fire (issue #349/#367): at the shipped default (MmqBatchedMinSeqLen=int.MaxValue) the
         // buffer would otherwise sit allocated-but-unreadable for every model, CPU or GPU-bound,

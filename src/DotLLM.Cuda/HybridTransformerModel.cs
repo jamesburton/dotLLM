@@ -535,6 +535,7 @@ public sealed unsafe class HybridTransformerModel : IModel
             _cudaLora?.Dispose();
             _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle);
         }
+        _gpuState.EnsureLoraRank(_cudaLora!.Rank);
 
         _currentAdapter = adapter;
         try
@@ -1280,13 +1281,10 @@ public sealed unsafe class HybridTransformerModel : IModel
             return;
 
         int rank = _cudaLora.Rank;
-        if (rank > CudaForwardState.MaxLoraRank)
-            throw new InvalidOperationException(
-                $"LoRA rank {rank} exceeds the device delta rank cap ({CudaForwardState.MaxLoraRank}). " +
-                $"Reduce adapter rank or rebuild with a higher MaxLoraRank.");
+        // No rank cap (#2143): LoraTmp was grown to this adapter's rank when it was staged (EnsureLoraRank).
 
         float scale = _cudaLora.Scale;
-        nint tmp = _gpuState.LoraTmp;  // [seqLen, MaxLoraRank] FP16
+        nint tmp = _gpuState.LoraTmp;  // [seqLen, LoraRankCapacity >= rank] FP16
         nint s = _stream.Handle;
         nint cublasH = _cublas.Handle;
 

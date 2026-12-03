@@ -271,18 +271,6 @@ public sealed class VulkanTransformerModelMoeManyExpertLoraTests : IDisposable
         Assert.True(MaxDiff(a1, b1) > 10 * MergeTol);
     }
 
-    /// <summary>The packed expert kernel keeps its rank-sized reduction in shared memory (32 max): a larger rank on expert sites is refused whole, before any compute.</summary>
-    [SkippableFact]
-    public void ExpertAdapterAboveRank32_IsRefusedAtAdmission()
-    {
-        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
-        string path = WriteFixture("rank.safetensors");
-        using var m = Load(path, spv);
-        using var adapter = ToAdapter("r33", BuildSites([0], _ => [3], seed: 5, rank: 33), rank: 33, alpha: 33f);
-        var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(adapter));
-        Assert.Contains("rank 33", ex.Message, StringComparison.Ordinal);
-    }
-
     /// <summary>Mutant: the host drops every expert delta; the adapter is then silently the base model and the oracle comparison must fail (so the oracle tests can fail).</summary>
     [SkippableFact]
     public void Mutant_SkipExperts_FailsTheMergedOracle()

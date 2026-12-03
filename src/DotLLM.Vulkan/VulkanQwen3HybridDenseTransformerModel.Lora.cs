@@ -78,8 +78,6 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()));
         LoraKernel(vk.Format);
         LastLoraDeviceBytes = vk.DeviceBytes;
-        if (vk.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
-            throw new NotSupportedException($"Vulkan Qwen3.5 hybrid LoRA supports rank <= {LoraDeltaGemvFusedF32Kernel.MaxRank}; adapter '{adapter.Name}' has rank {vk.Rank}.");
         long needed = (long)tokenIds.Length * vk.Rank;
         bool changed = _loraCache.Count != before;
         long neededBytes = needed * LoraTmpElemBytes(vk.Format);

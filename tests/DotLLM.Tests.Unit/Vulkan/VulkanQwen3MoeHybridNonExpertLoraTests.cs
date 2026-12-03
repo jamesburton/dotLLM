@@ -456,7 +456,6 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
     [InlineData("q_proj", 2, 96, 32, 2)]
     [InlineData("mlp.shared_expert.down_proj", 0, 40, 33, 2)]
     [InlineData("mlp.experts.9.gate_proj", 0, 32, 48, 2)]
-    [InlineData("o_proj", 2, 48, 32, 33)]   // rank above the Vulkan limit of 32
     public void AnUnhookedMisfitOrOverRankSite_IsRefusedBeforeAnyDeviceWork(string proj, int layer, int inDim, int outDim, int rank)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);

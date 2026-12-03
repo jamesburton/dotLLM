@@ -2470,6 +2470,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 {
                     _cudaLora?.Dispose();
                     _cudaLora = CudaLoraWeights.Stage(r.Adapter!, Config, _kernels, _stream.Handle);
+                    _state.EnsureLoraRank(_cudaLora.Rank);
                 }
                 _currentAdapter = r.Adapter;
             }
@@ -2518,6 +2519,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             _cudaLora?.Dispose();
             _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle);
         }
+        _state.EnsureLoraRank(_cudaLora!.Rank);   // the same adapter object can be re-staged by a rank-growing sibling model: idempotent
 
         _currentAdapter = adapter;
         try
@@ -4857,13 +4859,10 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             return;
 
         int rank = _cudaLora.Rank;
-        if (rank > CudaForwardState.MaxLoraRank)
-            throw new InvalidOperationException(
-                $"LoRA rank {rank} exceeds the device delta rank cap ({CudaForwardState.MaxLoraRank}). " +
-                $"Reduce adapter rank or rebuild with a higher MaxLoraRank.");
+        // No rank cap (#2143): LoraTmp was grown to this adapter's rank when it was staged (EnsureLoraRank).
 
         float scale = _cudaLora.Scale;
-        nint tmp = _state.LoraTmp;  // [seqLen, MaxLoraRank] FP16
+        nint tmp = _state.LoraTmp;  // [seqLen, LoraRankCapacity >= rank] FP16
         nint s = _stream.Handle;
         nint cublasH = _cublas.Handle;
 

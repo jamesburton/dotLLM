@@ -150,16 +150,13 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <inheritdoc/>
     /// <remarks>
     /// Whole-adapter admission before any device work: every entry must be a site this model applies (<see cref="Qwen3MoeHybridLora.RequireKnownSites"/>, stateless), on a layer of the
-    /// right kind, with the base projection's shape, rank at most <see cref="LoraDeltaGemvFusedF32Kernel.MaxRank"/>, and no tiered / Edge0 expert layer in the model.
+    /// right kind, with the base projection's shape, any rank, and no tiered / Edge0 expert layer in the model.
     /// Cached per adapter instance.
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(VulkanQwen3MoeHybridTransformerModel));
-        if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
-            throw new LoraNotSupportedException(
-                $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan Qwen3.5 MoE hybrid limit of {LoraDeltaGemvFusedF32Kernel.MaxRank}. Re-export the adapter with a lower rank or run it on CPU / CUDA.");
         // Descriptor-set budget: every token-level site takes one set in each of the two delta stages' caches, every (layer, projection) expert group one in the packed kernel's; each cache holds
         // DescriptorSetCache.Capacity sets. Refuse here what could not fit, instead of throwing mid-forward after the recurrent state advanced.
         int tokenSites = 0;
