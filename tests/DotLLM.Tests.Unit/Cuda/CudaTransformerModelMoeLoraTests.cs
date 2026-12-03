@@ -24,7 +24,13 @@ namespace DotLLM.Tests.Unit.Cuda;
 public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
 {
     private const float AbsTol = 3e-3f, RelTol = 5e-3f, EffectFrac = 0.004f, MutantFrac = 0.05f, EffectMin = 2e-3f;
-    private const float RouterAmp = 0.5f, GateAmp = 0.5f;
+    /// <summary>Fixture seed and router scale chosen (by a CPU scan of seeds 1-200 x router scales 2/3/4/6 over every scenario, base / adapter / merged; seed 35 at scale 4 has a smallest gap of 0.138, 2.8x the margin and >100x the drift; <c>DenseMoeCudaFixtureMarginTests</c> re-asserts it) so that in EVERY scenario below, with and without the adapter, the gap between the last selected and the first unselected router logit is at least <see cref="MinRouterGap"/>, well above the CPU-vs-CUDA base drift (9e-4 to 1.3e-3 measured on the RTX 3060): a top-k near-tie can then not be resolved differently by the two hosts.</summary>
+    internal const int CudaSeed = 35;
+    internal const float RouterScale = 4f;
+    internal const float MinRouterGap = 0.05f;
+    internal static Fx Mk(bool shared = true) => Fx.Build(CudaSeed, shared, true, RouterScale);
+
+    private const float RouterAmp = 0.5f * RouterScale, GateAmp = 0.5f;
     private static readonly int[] Tok = [3, 1, 4, 2, 6, 9], Pos = [0, 1, 2, 3, 4, 5];
     private readonly ITestOutputHelper _out;
     private readonly string _scratch = Path.Combine(Path.GetTempPath(), $"dotllm-cuda-densemoe-lora-{Guid.NewGuid():N}");
@@ -72,7 +78,9 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
         string path = Path.Combine(_scratch, $"cpu-{Guid.NewGuid():N}.safetensors");
         fx.WriteTo(path);
         var tap = new CpuTap();
+        var gap = new DenseMoeMargin.GapSink();
         DotLLM.Cpu.MoeRoutingProbe.Sink = tap;
+        DotLLM.Cpu.MoeRoutingProbe.LogitsSink = gap;
         try
         {
             using var sf = SafetensorsFile.Open(path);
@@ -81,9 +89,10 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
             using ITensor p = m.Forward(Tok, Pos, -1, kv, adapter);
             float[] r = LastRow(p, Tok.Length);   // the CPU host returns every prompt row
             if (decode) { using ITensor d = m.Forward([5], [Tok.Length], -1, kv, adapter); r = r.Concat(LastRow(d, 1)).ToArray(); }
+            Assert.True(gap.MinGap >= MinRouterGap, $"fixture near-tie: the smallest router top-k gap on the CPU run is {gap.MinGap:E2} < {MinRouterGap}; the CPU-vs-CUDA selection comparison would be at the mercy of the base drift. Choose another CudaSeed / RouterScale (DenseMoeCudaFixtureMarginTests scans them).");
             return (r, tap.Calls);
         }
-        finally { DotLLM.Cpu.MoeRoutingProbe.Sink = null; }
+        finally { DotLLM.Cpu.MoeRoutingProbe.Sink = null; DotLLM.Cpu.MoeRoutingProbe.LogitsSink = null; }
     }
 
     private (float[] Logits, List<int[]> Sel) Gpu(Fx fx, string ptx, ILoraAdapter? adapter, bool decode, CudaMoeLoraHook.Mutant mutant = CudaMoeLoraHook.Mutant.None, Action<CudaTransformerModel>? inspect = null)
@@ -160,6 +169,30 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
 
     private static Fx Merged(Fx fx, ILoraAdapter ad) { fx.Merge(ad); return fx; }
 
+    // The adapters of the CPU-comparing / merged-oracle scenarios, built in ONE place so DenseMoeCudaFixtureMarginTests (CPU only) checks the very adapters these tests run.
+    internal static LoraAdapter SingleAdapter(int layer, string site)
+        => Fx.BuildAdapter($"r-{layer}-{site}", [(layer, site)], rank: 3, alpha: 6f, amplitude: AmpOf(site), narrowToF16: true);
+
+    internal static LoraAdapter SparseAdapter() => Fx.BuildAdapter("experts",
+        [(2, "mlp.experts.4.gate_proj"), (2, "mlp.experts.1.up_proj"), (2, "mlp.experts.5.down_proj"),
+         (0, "mlp.experts.3.down_proj"), (0, "mlp.experts.0.gate_proj"),
+         (3, "mlp.experts.2.up_proj"), (3, "mlp.experts.4.up_proj"), (3, "mlp.experts.1.down_proj")],
+        rank: 3, alpha: 6f, amplitude: 0.4f, narrowToF16: true);
+
+    internal static LoraAdapter MoeOnlyAdapter() => Fx.BuildAdapter("all", Fx.AllSites(filter: p => p is not ("q_proj" or "k_proj" or "v_proj" or "o_proj")), rank: 2, alpha: 4f, amplitude: 0.12f, narrowToF16: true);
+
+    internal static LoraAdapter BothAdapter() => Fx.BuildAdapter("both", Fx.AllSites(), rank: 2, alpha: 4f, amplitude: 0.1f, narrowToF16: true);
+
+    /// <summary>Every (adapter, decode) scenario whose selections are compared across hosts or against a merged model.</summary>
+    internal static IEnumerable<(string Name, Func<LoraAdapter> Make, bool Decode)> Scenarios()
+    {
+        foreach (var c in Cases()) { int l = (int)c[0]; string s = (string)c[1]; yield return ($"single l{l} {s}", () => SingleAdapter(l, s), false); }
+        yield return ("sparse", SparseAdapter, false);
+        yield return ("all prefill", MoeOnlyAdapter, false);
+        yield return ("all decode", MoeOnlyAdapter, true);
+        yield return ("both decode", BothAdapter, true);
+    }
+
     public static IEnumerable<object[]> Cases()
     {
         for (int l = 0; l < Fx.NumLayers; l++)
@@ -172,7 +205,7 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
         }
     }
 
-    private static float AmpOf(string site) => site == Fx.RouterSite ? RouterAmp : site == Fx.SharedGateVectorSite ? GateAmp : 0.3f;
+    internal static float AmpOf(string site) => site == Fx.RouterSite ? RouterAmp : site == Fx.SharedGateVectorSite ? GateAmp : 0.3f;
 
     /// <summary>One routing / shared site on one layer, alone: the hook matches the merged-weights CUDA model with identical selections AND the CPU oracle; the hook ran at the site.</summary>
     [SkippableTheory]
@@ -180,18 +213,18 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
     public void SingleSite_MatchesMergedWeightsAndCpu(int layer, string site)
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
-        using var adapter = Fx.BuildAdapter($"r-{layer}-{site}", [(layer, site)], rank: 3, alpha: 6f, amplitude: AmpOf(site), narrowToF16: true);
-        var baseRun = Gpu(Fx.Build(5), ptx!, null, false);
-        var merged = Gpu(Merged(Fx.Build(5), adapter), ptx!, null, false);
+        using var adapter = SingleAdapter(layer, site);
+        var baseRun = Gpu(Mk(), ptx!, null, false);
+        var merged = Gpu(Merged(Mk(), adapter), ptx!, null, false);
         long applied = 0;
-        var hooked = Gpu(Fx.Build(5), ptx!, adapter, false, inspect: m => applied = m.StagedMoeLoraHook!.AppliedSites);
+        var hooked = Gpu(Mk(), ptx!, adapter, false, inspect: m => applied = m.StagedMoeLoraHook!.AppliedSites);
         float effect = MaxDiff(baseRun.Logits, merged.Logits);
         _out.WriteLine($"layer {layer} '{site}': effect {effect:E3}, applied {applied}");
         Assert.True(effect > EffectMin, $"the adapter barely moves the merged logits ({effect:E3}); parity would be vacuous");
         Assert.True(applied >= 1, "the CUDA hook never reached the site");
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
         AssertClose(merged.Logits, hooked.Logits, $"layer {layer} '{site}' vs merged", effect);
-        var cpuB = Cpu(Fx.Build(5), null, false); var cpuH = Cpu(Fx.Build(5), adapter, false);
+        var cpuB = Cpu(Mk(), null, false); var cpuH = Cpu(Mk(), adapter, false);
         AssertEffectClose(cpuB.Logits, cpuH.Logits, baseRun.Logits, hooked.Logits, $"layer {layer} '{site}' vs CPU", effect, cpuH.Sel, hooked.Sel);
     }
 
@@ -200,19 +233,13 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
     public void SparseOutOfOrderExpertSubsets_MatchMergedWeightsAndCpu()
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
-        var sites = new List<(int, string)>
-        {
-            (2, "mlp.experts.4.gate_proj"), (2, "mlp.experts.1.up_proj"), (2, "mlp.experts.5.down_proj"),
-            (0, "mlp.experts.3.down_proj"), (0, "mlp.experts.0.gate_proj"),
-            (3, "mlp.experts.2.up_proj"), (3, "mlp.experts.4.up_proj"), (3, "mlp.experts.1.down_proj"),
-        };
-        using var adapter = Fx.BuildAdapter("experts", sites, rank: 3, alpha: 6f, amplitude: 0.4f, narrowToF16: true);
-        var b = Gpu(Fx.Build(5), ptx!, null, false); var merged = Gpu(Merged(Fx.Build(5), adapter), ptx!, null, false); var hooked = Gpu(Fx.Build(5), ptx!, adapter, false);
+        using var adapter = SparseAdapter();
+        var b = Gpu(Mk(), ptx!, null, false); var merged = Gpu(Merged(Mk(), adapter), ptx!, null, false); var hooked = Gpu(Mk(), ptx!, adapter, false);
         float effect = MaxDiff(b.Logits, merged.Logits);
         Assert.True(effect > EffectMin, "expert adapter barely visible");
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
         AssertClose(merged.Logits, hooked.Logits, "sparse experts vs merged", effect);
-        var cpuB = Cpu(Fx.Build(5), null, false); var cpuH = Cpu(Fx.Build(5), adapter, false);
+        var cpuB = Cpu(Mk(), null, false); var cpuH = Cpu(Mk(), adapter, false);
         AssertEffectClose(cpuB.Logits, cpuH.Logits, b.Logits, hooked.Logits, "sparse experts vs CPU", effect, cpuH.Sel, hooked.Sel);
     }
 
@@ -222,7 +249,7 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         using var adapter = Fx.BuildAdapter("routers", Fx.RouterSites(), rank: 3, alpha: 6f, amplitude: RouterAmp, narrowToF16: true);
-        int flips = SelectionDiffs(Gpu(Fx.Build(5), ptx!, null, false).Sel, Gpu(Fx.Build(5), ptx!, adapter, false).Sel);
+        int flips = SelectionDiffs(Gpu(Mk(), ptx!, null, false).Sel, Gpu(Mk(), ptx!, adapter, false).Sel);
         Assert.True(flips >= 3, $"only {flips} selections flipped: the router tests could not tell 'applied before top-k' from 'applied after'");
     }
 
@@ -233,13 +260,13 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
     public void AllSites_MatchMergedWeightsAndCpu(bool decode)
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(filter: p => p is not ("q_proj" or "k_proj" or "v_proj" or "o_proj")), rank: 2, alpha: 4f, amplitude: 0.12f, narrowToF16: true);
-        var b = Gpu(Fx.Build(5), ptx!, null, decode); var merged = Gpu(Merged(Fx.Build(5), adapter), ptx!, null, decode); var hooked = Gpu(Fx.Build(5), ptx!, adapter, decode);
+        using var adapter = MoeOnlyAdapter();
+        var b = Gpu(Mk(), ptx!, null, decode); var merged = Gpu(Merged(Mk(), adapter), ptx!, null, decode); var hooked = Gpu(Mk(), ptx!, adapter, decode);
         float effect = MaxDiff(b.Logits, merged.Logits);
         Assert.True(effect > EffectMin);
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
         AssertClose(merged.Logits, hooked.Logits, "all sites vs merged", effect);
-        var cpuB = Cpu(Fx.Build(5), null, decode); var cpuH = Cpu(Fx.Build(5), adapter, decode);
+        var cpuB = Cpu(Mk(), null, decode); var cpuH = Cpu(Mk(), adapter, decode);
         AssertEffectClose(cpuB.Logits, cpuH.Logits, b.Logits, hooked.Logits, "all sites vs CPU", effect, cpuH.Sel, hooked.Sel);
     }
 
@@ -248,8 +275,8 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
     public void AttentionAndMoeSitesTogether_MatchMergedWeights()
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
-        using var adapter = Fx.BuildAdapter("both", Fx.AllSites(), rank: 2, alpha: 4f, amplitude: 0.1f, narrowToF16: true);
-        var b = Gpu(Fx.Build(5), ptx!, null, true); var merged = Gpu(Merged(Fx.Build(5), adapter), ptx!, null, true); var hooked = Gpu(Fx.Build(5), ptx!, adapter, true);
+        using var adapter = BothAdapter();
+        var b = Gpu(Mk(), ptx!, null, true); var merged = Gpu(Merged(Mk(), adapter), ptx!, null, true); var hooked = Gpu(Mk(), ptx!, adapter, true);
         float effect = MaxDiff(b.Logits, merged.Logits);
         Assert.True(effect > EffectMin);
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
@@ -262,7 +289,7 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         using var zero = Fx.BuildAdapter("zero", Fx.AllSites(filter: p => p is not ("q_proj" or "k_proj" or "v_proj" or "o_proj")), rank: 2, alpha: 0f);
-        Assert.Equal(Gpu(Fx.Build(5), ptx!, null, false).Logits.Select(BitConverter.SingleToInt32Bits), Gpu(Fx.Build(5), ptx!, zero, false).Logits.Select(BitConverter.SingleToInt32Bits));
+        Assert.Equal(Gpu(Mk(), ptx!, null, false).Logits.Select(BitConverter.SingleToInt32Bits), Gpu(Mk(), ptx!, zero, false).Logits.Select(BitConverter.SingleToInt32Bits));
     }
 
     public static IEnumerable<object[]> Mutants()
@@ -288,9 +315,9 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         const int layer = 1;
         using var adapter = Fx.BuildAdapter($"m-{site}", [(layer, site)], rank: 3, alpha: 6f, amplitude: AmpOf(site) < 0.4f ? 0.4f : AmpOf(site), narrowToF16: true);
-        var baseRun = Gpu(Fx.Build(5), ptx!, null, false);
-        var merged = Gpu(Merged(Fx.Build(5), adapter), ptx!, null, false);
-        var mutated = Gpu(Fx.Build(5), ptx!, adapter, false, mutant);
+        var baseRun = Gpu(Mk(), ptx!, null, false);
+        var merged = Gpu(Merged(Mk(), adapter), ptx!, null, false);
+        var mutated = Gpu(Mk(), ptx!, adapter, false, mutant);
         float effect = MaxDiff(baseRun.Logits, merged.Logits);
         Assert.True(effect > EffectMin);
         float dev = MaxDiff(merged.Logits, mutated.Logits);
@@ -304,7 +331,7 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         string path = Path.Combine(_scratch, "adm.safetensors");
-        var fx = Fx.Build(5, shared: false);
+        var fx = Mk(shared: false);
         fx.WriteTo(path);
         using var sf = SafetensorsFile.Open(path);
         using var m = CudaTransformerModel.LoadFromSafetensors(sf, fx.Config, deviceId: 0, ptxDir: ptx);
