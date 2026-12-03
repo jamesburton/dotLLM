@@ -59,6 +59,15 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     }
 
     /// <summary>Every adapted site must exist on that layer kind with the base projection's shape (checked before anything is enqueued).</summary>
+    /// <inheritdoc/>
+    /// <remarks>Admission surface: the forward's own site / shape validation, reported as a refusal before any request runs (#2143). Device staging (F16 range, VRAM) is checked when the factors are staged.</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        try { ValidateLoraAdapter(adapter); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException and not LoraNotSupportedException)
+        { throw new LoraNotSupportedException(ex.Message); }
+    }
+
     private void ValidateLoraAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
