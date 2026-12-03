@@ -366,13 +366,32 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         finally { foreach (var r in results) r.Dispose(); }
     }
 
+    /// <summary>
+    /// The shared-expert gate vector alone on CPU-placed MoE layers, with an amplitude that gives the dropped-delta mutant a comfortable margin (the combined test above clears its
+    /// mutant bound by only ~2x for this site): the delta must reach the CPU kernel's gate logit before the sigmoid.
+    /// </summary>
+    [SkippableFact]
+    public void CpuPlacedMoeLayers_ApplyTheSharedGateVectorAdapter_WithMargin()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var fx = Fx.Build(5);
+        using var adapter = Fx.BuildAdapter("gates", Fx.RoutingSites().Where(s => s.Proj == Qwen3MoeHybridLora.SharedGateVectorSite), rank: 3, alpha: 6f, amplitude: 0.6f);
+        float[] baseLogits = Gpu(fx, spv, null, false, nCpuMoe: Fx.NumLayers);
+        float[] merged = GpuMerged(adapter, spv, false, nCpuMoe: Fx.NumLayers);
+        float[] adapted = Gpu(fx, spv, adapter, false, nCpuMoe: Fx.NumLayers);
+        float effect = MaxDiff(baseLogits, merged);
+        Assert.True(effect > 10 * (MergeTol + EffectFrac * effect) || effect > 0.1f, $"effect {effect:E2} leaves the dropped-delta mutant too little margin");
+        Assert.True(MaxDiff(merged, adapted) < MergeTol + EffectFrac * effect, $"cpu-placed gate vector vs merged {MaxDiff(merged, adapted):E2} (effect {effect:E2})");
+        Assert.True(MaxDiff(baseLogits, adapted) > 10 * (MergeTol + EffectFrac * effect) || MaxDiff(baseLogits, adapted) > 0.1f, "the adapted run is too close to the base (the delta was dropped)");
+    }
+
     /// <summary>With every MoE layer CPU-placed the routed experts and the shared expert run through the CPU kernel, which now applies the adapter (it used to drop it silently).</summary>
     [SkippableFact]
     public void CpuPlacedMoeLayers_ApplyTheAdapter()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true).Concat(Fx.RoutingSites()), rank: 2, alpha: 4f, amplitude: 0.1f);   // routing sites (#2131) reach CPU-placed layers through MoeSwiGluMlp.Route / Execute
         float[] baseLogits = Gpu(fx, spv, null, false, nCpuMoe: Fx.NumLayers);
         float[] merged = GpuMerged(adapter, spv, false, nCpuMoe: Fx.NumLayers);
         float[] adapted = Gpu(fx, spv, adapter, false, nCpuMoe: Fx.NumLayers);
@@ -387,7 +406,7 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var fx = Fx.Build(5);
-        using var zero = Fx.BuildAdapter("zero", Fx.AllSites(true), rank: 2, alpha: 0f);
+        using var zero = Fx.BuildAdapter("zero", Fx.AllSites(true).Concat(Fx.RoutingSites()), rank: 2, alpha: 0f);   // routing sites included (#2131): a zero-scale gate-vector adapter must keep the fused gate path
         using var live = Fx.BuildAdapter("live", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.1f);
         float[] b = Gpu(fx, spv, null, true);
         Assert.Equal(b.Select(BitConverter.SingleToInt32Bits), Gpu(fx, spv, zero, true).Select(BitConverter.SingleToInt32Bits));
@@ -448,8 +467,8 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
     }
 
     [SkippableTheory]
-    [InlineData("mlp.gate", 0, 32, 4, 2)]
-    [InlineData("mlp.shared_expert_gate", 0, 32, 1, 2)]
+    [InlineData("mlp.gate", 0, 32, 5, 2)]   // wrong width (#2131: the router is hooked, shape-checked)
+    [InlineData("mlp.shared_expert_gate", 0, 32, 2, 2)]   // wrong width (#2131)
     [InlineData("gate_proj", 0, 32, 48, 2)]
     [InlineData("q_proj", 0, 32, 96, 2)]
     [InlineData("in_proj_qkv", 2, 32, 40, 2)]
