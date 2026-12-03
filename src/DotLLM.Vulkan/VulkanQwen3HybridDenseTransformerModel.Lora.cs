@@ -61,9 +61,9 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     private ILoraAdapter? _loraValidated;
     private ILoraAdapter? _loraCachesFor;   // the adapter whose descriptor sets the delta kernels' caches hold
 
-    private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
+    private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState, IGdnState? gdnState = null)
     {
-        if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState: mtpState);
+        if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: mtpState);
         if (mtpState is not null)
             throw new NotSupportedException("Vulkan Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         ValidateLoraAdapter(adapter);
@@ -88,12 +88,12 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         // The delta kernels' caches hold 1024 sets and never evict: a different adapter's sites are dead weight, so a switch starts them empty (about 3-4 cached adapters used to overflow them, #2121 review).
         if (!ReferenceEquals(_loraCachesFor, adapter)) { foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = adapter; }
         _currentLora = vk;
-        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState: null); }
+        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: null); }
         finally { _currentLora = null; }
     }
 
     /// <summary>Every adapted site must be one the model has on that layer kind, with the base projection's shape (checked before any command buffer opens).</summary>
-    private void ValidateLoraAdapter(ILoraAdapter adapter)
+    internal void ValidateLoraAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
         var entries = adapter.EnumerateWeights()

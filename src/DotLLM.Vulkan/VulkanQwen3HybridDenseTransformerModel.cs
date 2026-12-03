@@ -1338,15 +1338,16 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             _rowSnapshotValidRows = _pendingCommitRows = 0;   // #1194: a pending verify commit belongs to the overwritten state
     }
 
-    /// <summary>Rejects LoRA adapters on the stacked batch forward (adapter requests go through the per-sequence <c>Forward</c>), and multi-sequence batches whose requests do not each carry their own GDN state.</summary>
+    /// <summary>
+    /// Admits every request's adapter before anything runs (#2143: each request is served with its own adapter, so a refusal never leaves earlier requests' recurrent state advanced),
+    /// and rejects multi-sequence batches whose requests do not each carry their own GDN state.
+    /// </summary>
     private void ValidateBatchRequests(IReadOnlyList<SequenceForwardRequest> requests)
     {
         for (int i = 0; i < requests.Count; i++)
         {
-            if (requests[i].Adapter is not null)
-                throw new NotSupportedException(
-                    "VulkanQwen3HybridDenseTransformerModel.ForwardBatch (the stacked batch forward) does not apply LoRA " +
-                    "adapters; run an adapter request through the per-sequence Forward.");
+            if (requests[i].Adapter is { } requestAdapter)
+                ValidateLoraAdapter(requestAdapter);
         }
 
         // Multi-seq dispatch without per-seq GDN state would silently corrupt the
@@ -1388,7 +1389,11 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         var batchTaps = _tapState?.Registry.Current;
         AbortableTapKvGuard.RefuseAbortableBatch(batchTaps);   // abort of request i would leave 0..i-1 committed (#1920 I-6)
         bool tapped = batchTaps is not null;
-        if (requests.Count >= 2 && BatchFuseEnabled && _prof is null && TotalRows(requests) >= BatchFuseMinRows)
+        // The stacked batch forward has no adapter hook (the delta needs each row's own factors): a batch with any adapter-bearing request runs the serial per-sequence loop below,
+        // whose Forward applies that request's adapter. Adapter-free batches keep the stacked path.
+        bool anyAdapter = false;
+        for (int i = 0; i < requests.Count; i++) anyAdapter |= requests[i].Adapter is not null;
+        if (!anyAdapter && requests.Count >= 2 && BatchFuseEnabled && _prof is null && TotalRows(requests) >= BatchFuseMinRows)
         {
             // A hidden-state tap needs each sequence's own rows: the fused batched loop has no tap sites (#1920).
             if (!tapped) return ForwardBatchFused(requests);
@@ -1406,7 +1411,9 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
                 if (tapped) _tapState!.SeqId = i;
                 try
                 {
-                    results[i] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.GdnState);
+                    results[i] = r.Adapter is null
+                        ? Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.GdnState)
+                        : ForwardWithAdapter(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter, mtpState: null, gdnState: r.GdnState);
                     done++;
                 }
                 finally
