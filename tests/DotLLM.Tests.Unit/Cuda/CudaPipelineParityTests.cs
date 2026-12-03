@@ -181,6 +181,80 @@ public sealed unsafe class CudaPipelineParityTests
             () => stage.EnqueueFromEmbedding([3, 1], [0, 1], seqLen: 2, kvCache: null));
     }
 
+    // ── LoRA across the pipeline (#2143): each stage applies its window of the adapter on its own device ──
+
+    private static DotLLM.Core.Lora.LoraAdapter PipelineAdapter(string name, int seed)
+        => DenseSyntheticLoraAdapter.Build(name, seed, NumLayers, HiddenSize, NumAttentionHeads * HeadDim, NumKvHeads * HeadDim, IntermediateSize);
+
+    /// <summary>
+    /// The CUDA pipeline applies the adapter on both stages: prefill and decode (KV across both stages) under an adapter equal the single-device CUDA model under the
+    /// same adapter (same F16 factors, same kernels: tight tolerance); the adapter measurably acts; a base request afterwards equals base; a mixed A / base sequence of
+    /// requests on one model never carries an adapter into the next request.
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(SplitPoints))]
+    public void PipelineModel_UnderAnAdapter_MatchesTheSingleDeviceModelUnderTheSameAdapter(int splitAt)
+    {
+        Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available.");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir is null, "PTX kernel files not found; build the CUDA native kernels.");
+        int[] preIds = [3, 1, 4, 2]; int[] prePos = [0, 1, 2, 3];
+        int[] decIds = [5]; int[] decPos = [4];
+        using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
+        using var adapter = PipelineAdapter("a", 7);
+        using var other = PipelineAdapter("b", 19);
+
+        float[] fullBase, fullA, fullB, fullDecA;
+        using (var full = CudaTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, 0, ptxDir!))
+        {
+            using (ITensor t = full.Forward(preIds, prePos, 0, null)) fullBase = LastTokenLogits(t);
+            using (ITensor t = full.Forward(preIds, prePos, 0, null, adapter)) fullA = LastTokenLogits(t);
+            using (ITensor t = full.Forward(preIds, prePos, 0, null, other)) fullB = LastTokenLogits(t);
+            using var kv = full.CreateKvCache(MaxSeqLen);
+            using (var _ = full.Forward(preIds, prePos, 0, kv, adapter)) { }
+            using (ITensor t = full.Forward(decIds, decPos, 0, kv, adapter)) fullDecA = LastTokenLogits(t);
+        }
+        Assert.True(DenseSyntheticLoraAdapter.MaxAbsDiff(fullBase, fullA) > 1e-2f, "adapter A must visibly act");
+        Assert.True(DenseSyntheticLoraAdapter.MaxAbsDiff(fullA, fullB) > 1e-2f, "A and B must be distinguishable");
+
+        using var pipe = CudaPipelineTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, splitAt, 0, 0, ptxDir!);
+        Assert.True(((IModel)pipe).SupportsRuntimeLora);
+        float[] pA, pBase, pB, pBase2, pDecA;
+        using (ITensor t = pipe.Forward(preIds, prePos, 0, null, adapter)) pA = LastTokenLogits(t);
+        using (ITensor t = pipe.Forward(preIds, prePos, 0, null)) pBase = LastTokenLogits(t);
+        using (ITensor t = pipe.Forward(preIds, prePos, 0, null, other)) pB = LastTokenLogits(t);   // a second adapter restages on each device
+        using (ITensor t = pipe.Forward(preIds, prePos, 0, null)) pBase2 = LastTokenLogits(t);
+        using var pkv = pipe.CreateKvCache(MaxSeqLen);
+        using (var _ = pipe.Forward(preIds, prePos, 0, pkv, adapter)) { }
+        using (ITensor t = pipe.Forward(decIds, decPos, 0, pkv, adapter)) pDecA = LastTokenLogits(t);
+
+        AssertLogitsMatch(fullA, pA, $"lora-A-prefill/split={splitAt}");
+        AssertLogitsMatch(fullBase, pBase, $"lora-base-after-A/split={splitAt}");
+        AssertLogitsMatch(fullB, pB, $"lora-B-prefill/split={splitAt}");
+        AssertLogitsMatch(fullBase, pBase2, $"lora-base-after-B/split={splitAt}");
+        AssertLogitsMatch(fullDecA, pDecA, $"lora-A-decode/split={splitAt}");
+    }
+
+    /// <summary>The CUDA pipeline refuses, before stage 0 runs, an adapter entry its stages cannot apply (a projection with no hook, a wrong shape, a layer it does not have).</summary>
+    [SkippableFact]
+    public void PipelineModel_RefusesAnUnappliableAdapter_BeforeAnyStageRuns()
+    {
+        Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available.");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir is null, "PTX kernel files not found; build the CUDA native kernels.");
+        using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
+        using var pipe = CudaPipelineTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, 2, 0, 0, ptxDir!);
+        using var kv = pipe.CreateKvCache(MaxSeqLen);
+        foreach (var (layer, proj, i, o) in new[] { (3, "mlp.experts.0.gate_proj", HiddenSize, IntermediateSize), (1, "q_proj", HiddenSize + 1, 32), (NumLayers + 2, "q_proj", HiddenSize, 32) })
+        {
+            using var bad = new DotLLM.Core.Lora.LoraAdapter("bad", 2, 1f, ["q_proj"]);
+            bad.AddLayerWeights(layer, proj, new DotLLM.Core.Lora.LoraLayerWeights(
+                DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)2 * o), DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)2 * i), i, o));
+            Assert.Throws<DotLLM.Core.Lora.LoraNotSupportedException>(() => pipe.Forward([3, 1], [0, 1], 0, kv, bad));
+            Assert.Equal(0, kv.CurrentLength);   // stage 0 never ran
+        }
+    }
+
     // ── Runners ──────────────────────────────────────────────────────────────
 
     private static float[] RunFull(DenseFixture fx, int[] ids, int[] pos, int deviceId, string ptxDir)
