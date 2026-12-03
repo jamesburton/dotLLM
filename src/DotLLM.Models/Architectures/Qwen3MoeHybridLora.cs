@@ -10,9 +10,12 @@ namespace DotLLM.Models.Architectures;
 /// <item>routed experts <c>mlp.experts.{j}.{gate,up,down}_proj</c> (gate / up before SwiGLU, down before the router weight);</item>
 /// <item>Gated-DeltaNet layers <c>in_proj_qkv</c>, <c>in_proj_z</c>, <c>in_proj_a</c>, <c>in_proj_b</c>, <c>out_proj</c> (HF names; the factors are in the GGUF layout the model consumes, like the dense hybrid and qwen4exp);</item>
 /// <item>full-attention layers <c>q_proj</c> (the FUSED <c>[q | gate]</c> projection, <c>2 * heads * headDim</c> wide), <c>k_proj</c>, <c>v_proj</c>, <c>o_proj</c>;</item>
-/// <item>the single shared expert <c>mlp.shared_expert.{gate,up,down}_proj</c> (the delta joins the shared down output before the sigmoid shared-expert gate scales it).</item>
+/// <item>the single shared expert <c>mlp.shared_expert.{gate,up,down}_proj</c> (the delta joins the shared down output before the sigmoid shared-expert gate scales it);</item>
+/// <item>the router <c>mlp.gate</c> (<c>hidden -> numExperts</c>; llama.cpp <c>build_moe_ffn</c> adapts <c>gate_inp</c> with <c>build_lora_mm</c>): the delta joins the router logits BEFORE the router bias, softmax and
+/// top-k, so an adapter can change which experts are selected (#2131);</item>
+/// <item>the shared-expert gate vector <c>mlp.shared_expert_gate</c> (<c>hidden -> 1</c>, only where the model has the vector): the delta joins the gate LOGIT before the sigmoid (#2131).</item>
 /// </list>
-/// Anything else has no hook (the router <c>mlp.gate</c>, the shared-expert gate vector <c>mlp.shared_expert_gate</c>, a bare dense <c>gate_proj</c> / <c>up_proj</c> / <c>down_proj</c>
+/// Anything else has no hook (a bare dense <c>gate_proj</c> / <c>up_proj</c> / <c>down_proj</c>
 /// this architecture does not have, the embeddings and LM head) and the adapter is refused whole, naming those sites.
 /// </summary>
 public static class Qwen3MoeHybridLora
@@ -25,6 +28,12 @@ public static class Qwen3MoeHybridLora
 
     /// <summary>Adapter site name of the shared expert down projection.</summary>
     public const string SharedDownProj = "mlp.shared_expert.down_proj";
+
+    /// <summary>Adapter site name of the router (<c>hidden -> numExperts</c>).</summary>
+    public const string RouterSite = "mlp.gate";
+
+    /// <summary>Adapter site name of the shared-expert gate vector (<c>hidden -> 1</c>).</summary>
+    public const string SharedGateVectorSite = "mlp.shared_expert_gate";
 
     /// <summary>Which part of a layer a site belongs to.</summary>
     public enum SiteKind
@@ -39,6 +48,10 @@ public static class Qwen3MoeHybridLora
         Attention,
         /// <summary>A shared-expert projection.</summary>
         Shared,
+        /// <summary>The router <c>mlp.gate</c> (delta joins the logits before softmax / top-k).</summary>
+        Router,
+        /// <summary>The shared-expert gate vector <c>mlp.shared_expert_gate</c> (delta joins the logit before the sigmoid).</summary>
+        SharedGateVector,
     }
 
     /// <summary>Classifies an adapter projection name (stateless: no model needed).</summary>
@@ -51,6 +64,8 @@ public static class Qwen3MoeHybridLora
             "in_proj_qkv" or "in_proj_z" or "in_proj_a" or "in_proj_b" or "out_proj" => SiteKind.Gdn,
             "q_proj" or "k_proj" or "v_proj" or "o_proj" => SiteKind.Attention,
             SharedGateProj or SharedUpProj or SharedDownProj => SiteKind.Shared,
+            RouterSite => SiteKind.Router,
+            SharedGateVectorSite => SiteKind.SharedGateVector,
             _ => SiteKind.None,
         };
     }
@@ -103,7 +118,7 @@ public static class Qwen3MoeHybridLora
             throw new LoraNotSupportedException(
                 $"LoRA '{adapter.Name}': {modelName} has no apply site for these adapter targets: {sites}. Adaptable: routed experts (mlp.experts.{{j}}.{{gate,up,down}}_proj), "
                 + "Gated-DeltaNet in_proj_qkv / in_proj_z / in_proj_a / in_proj_b / out_proj, attention q_proj / k_proj / v_proj / o_proj, and the shared expert "
-                + "(mlp.shared_expert.{gate,up,down}_proj). The router, the shared-expert gate vector, the embeddings and the LM head cannot be adapted. "
+                + "(mlp.shared_expert.{gate,up,down}_proj), the router (mlp.gate) and the shared-expert gate vector (mlp.shared_expert_gate). The embeddings and the LM head cannot be adapted. "
                 + "The adapter is refused rather than half applied.");
         }
     }
@@ -142,6 +157,8 @@ public static class Qwen3MoeHybridLora
                     {
                         SiteKind.Gdn => "it is not a Gated-DeltaNet layer",
                         SiteKind.Attention => "it is not a full-attention layer",
+                        SiteKind.Router => "it has no routed experts",
+                        SiteKind.SharedGateVector => "it has no shared-expert gate vector",
                         _ => "it has no (single) shared expert",
                     };
                     throw new LoraNotSupportedException($"{site}: layer {layer} has no '{proj}' projection ({why}).");

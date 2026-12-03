@@ -17,6 +17,7 @@ public sealed class CudaBackend : IBackend
     /// <summary>Creates a CUDA backend, initializing the driver and enumerating devices.</summary>
     public CudaBackend()
     {
+        CudaTestGate.Check(); // #2190
         CudaLibraryResolver.Register();
         CudaDriverApi.cuInit(0).ThrowOnError();
         CudaDriverApi.cuDeviceGetCount(out int count).ThrowOnError();
