@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "variants": [
     {
       "base": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
@@ -29,7 +29,57 @@
       "license": "Apache-2.0",
       "method": "Repack of AtomicChat's residual-projection edit (36 tensors, layers 27-44) into PQ2_0; MTP head unchanged",
       "notes": "Measured in #2102: wikitext PPL -1.5% vs stock, KL 0.022, 40/43 task eval. Known issue: greedy decoding returned an empty reply (end-of-turn as the first token) on some prompts, e.g. a raw 'run' code prompt; frequency not yet measured.",
-      "flags": ["empty-greedy-replies"]
+      "flags": [
+        "empty-greedy-replies"
+      ]
+    },
+    {
+      "base": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+      "quant": "PQ2_0-mtp",
+      "variant": "abliterated",
+      "source": "atomicchat-lora",
+      "repo": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+      "file": "Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
+      "revision": "28a7093cc25bc151cc2b284c5570f12ce343fdcf",
+      "sha256": "ededc9fc0a8a6a8dd30914d107b2d2ce7674d789f1d05a1a481f240609aa6c23",
+      "size_bytes": 7492338944,
+      "license": "Apache-2.0",
+      "method": "Stock Prism PQ2_0-mtp base plus AtomicChat's rank-1 residual-projection LoRA (128 sites on ffn_down / ssm_out / attn_output, F32) applied at runtime, never merged. Authored for the unfolded input basis (GGUF metadata `prism.abliterate.basis`), which is the pre-rotation basis dotLLM applies adapters in; default scale 1.0, which removes the refusal direction exactly (mean |r.y| 0.513 -> 0.001); the card recommends 1.25, which over-ablates (pass `--lora <file>=1.25` to use it). Verified on PQ2_0-mtp only (its card names the PTQ1_0 pack). The base MTP head is not used while the adapter is applied.",
+      "notes": "Measured in #2111 on PQ2_0-mtp: wikitext PPL -3.7% to -4.7% vs stock (paired t -4.5 and -3.2 on Vulkan ctx 512 / 1024; CPU 6 windows -1.8), KL(stock || variant) 0.037 and top-1 agreement 92.8% at ctx 512, 39/43 task eval (equal to stock), vision intact. The card's 1.25 was also measured (KL 0.083, top-1 88.7%): it over-ablates. The adapter removes its direction from the residual writers (mean |r.y| 0.51 -> 0.001). No MTP, so decode is plain: 18.55-18.66 tok/s vs 21.6-22.3 for stock with --no-mtp (-16%) and 37.9-38.2 for stock with MTP (Vulkan gfx1151, 128 greedy tokens). The base file is the stock one and no copy is made.",
+      "flags": [],
+      "adapter": {
+        "repo": "AtomicChat/Ternary-Bonsai-2.5-27B-Uncensored-LoRA-GGUF",
+        "file": "Ternary-Bonsai-2.5-27B-Uncensored-LoRA.gguf",
+        "revision": "26f8baddc1862c7387abb63ac9db33afecc273a4",
+        "sha256": "0573a04fa75ffbf72282e5cff13ae95b05fe6598b653d296c6007cffdb82430d",
+        "size_bytes": 8669280,
+        "license": "Apache-2.0",
+        "scale": 1.0
+      }
+    },
+    {
+      "base": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+      "quant": "PQ2_0-mtp",
+      "variant": "abliterated",
+      "source": "gyr0zepp-lora",
+      "repo": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+      "file": "Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
+      "revision": "28a7093cc25bc151cc2b284c5570f12ce343fdcf",
+      "sha256": "ededc9fc0a8a6a8dd30914d107b2d2ce7674d789f1d05a1a481f240609aa6c23",
+      "size_bytes": 7492338944,
+      "license": "Apache-2.0",
+      "method": "Stock Prism PQ2_0-mtp base plus gyr0zepp's rank-1 directional-ablation LoRA (86 sites on ffn_down / ssm_out / attn_output, F16, per-layer strengths, alpha 1.0) applied at runtime, never merged. Its card tests Q2_0 and PTQ1_0-mtp; verified here on PQ2_0-mtp only. The base MTP head is not used while the adapter is applied.",
+      "notes": "Measured in #2111 on PQ2_0-mtp: wikitext PPL +0.3% to +0.5% vs stock (not significant), KL 0.019 and top-1 agreement 95.4% at ctx 512, 39/43 task eval (equal to stock, one different item), vision intact. Known issue: on the raw `dotllm run` code prompt (no server chat template) greedy decoding stopped after one token (a lone newline pair) in 3 of 3 fresh Vulkan processes and on CPU, and sampling gave off-format text; the stock and AtomicChat arms answer the same prompt, and this arm answers every prompt of the 43-prompt server eval (template applied); the frequency is not measured. Its card also reports BFCL irrelevance (declining when no tool fits) 84.2% -> 74.2%, not measured here. No MTP, so decode is plain.",
+      "flags": ["empty-greedy-replies"],
+      "adapter": {
+        "repo": "gyr0zepp/Ternary-Bonsai-2.5-27B-Ablation-LoRA-GGUF",
+        "file": "Ternary-Bonsai-2.5-27B-ablation-lora.gguf",
+        "revision": "223a528a2f40f875f9d400428d1c06775916bc23",
+        "sha256": "3d51c4c275a27226d46354a37dd49f29226d4dc5295a6bb8f05be5593dd5c81d",
+        "size_bytes": 2873216,
+        "license": "Apache-2.0",
+        "scale": 1.0
+      }
     }
   ]
 }

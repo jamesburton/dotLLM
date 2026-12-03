@@ -32,7 +32,10 @@ public static class PullVariantViewModel
         foreach (var v in variants ?? [])
         {
             if (string.IsNullOrWhiteSpace(v.Variant)) continue;
-            string label = $"{v.Variant} - {v.Quant}, {v.License}" + (v.Downloaded == true ? " (downloaded)" : "")
+            // A base + LoRA adapter variant (#2111) is the stock base plus a small adapter applied at runtime: the label says so and the adapter's licence is the one shown.
+            string label = (v.Adapter is { } ad ? $"{v.Variant} - {v.Quant}, base + LoRA {ad.Repo} x{ad.Scale?.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)}, {ad.License}"
+                    : $"{v.Variant} - {v.Quant}, {v.License}")
+                + (v.Downloaded == true ? " (downloaded)" : "")
                 + (v.Flags is { Length: > 0 } ? " [!]" : "");
             string? warning = v.Flags is { Length: > 0 }
                 ? "Flags: " + string.Join(", ", v.Flags) + (string.IsNullOrWhiteSpace(v.Notes) ? "" : ". " + v.Notes)

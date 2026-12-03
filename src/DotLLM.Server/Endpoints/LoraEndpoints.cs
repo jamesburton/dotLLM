@@ -104,6 +104,18 @@ public static class LoraEndpoints
     /// </summary>
     public static ILoraAdapter? Resolve(string? loraAdapterName, ServerState state)
     {
+        // A model served as "base + adapter" (#2111) applies its adapter to every request, and takes no other: stacking a request adapter on top
+        // would be an undefined combination, and ignoring it would silently answer with something else than was asked for.
+        if (state.Generator?.DefaultAdapter is not null)
+        {
+            // Null: the adapter is NOT passed per request. The generator of this model applies its own DefaultAdapter on every path (chat, completions,
+            // Messages, Ollama, ...), so a request that raced a model swap can never carry this model's adapter object onto another model.
+            if (string.IsNullOrWhiteSpace(loraAdapterName)) return null;
+            throw new LoraAdapterNotFoundException(
+                $"Model '{state.Options.ModelId}' is a LoRA adapter variant ('{state.Options.VariantSpec}'): it already applies its adapter to every request " +
+                "and takes no per-request lora_adapter. Remove the field, or request the stock model for another adapter.");
+        }
+
         if (string.IsNullOrWhiteSpace(loraAdapterName))
             return null;
 

@@ -86,7 +86,15 @@ public sealed class ModelVariantEndpointsTests : IAsyncLifetime
     public async Task Variants_ListsTheIndexForABase_AndOnlyThatBase()
     {
         var all = await Json(await _http.GetAsync("/v1/models/variants"));
-        Assert.Equal(["abliterated:heretic", "abliterated:kelsey"], all.GetProperty("variants").EnumerateArray().Select(x => x.GetProperty("variant").GetString()));   // override replaced heretic in place; embedded kelsey remains
+        Assert.Equal(["abliterated:heretic", "abliterated:kelsey", "abliterated:atomicchat-lora", "abliterated:gyr0zepp-lora"],
+            all.GetProperty("variants").EnumerateArray().Select(x => x.GetProperty("variant").GetString()));   // override replaced heretic in place; embedded kelsey and the two LoRA variants remain
+
+        // A base + LoRA adapter entry (#2111) says so: its own adapter pin and the model id it is served as; a whole-file entry has no adapter block.
+        var entries = all.GetProperty("variants").EnumerateArray().ToArray();
+        Assert.False(entries[0].TryGetProperty("adapter", out _));
+        Assert.Equal("AtomicChat/Ternary-Bonsai-2.5-27B-Uncensored-LoRA-GGUF", entries[2].GetProperty("adapter").GetProperty("repo").GetString());
+        Assert.Equal(1.0, entries[2].GetProperty("adapter").GetProperty("scale").GetDouble());
+        Assert.EndsWith("+abliterated+atomicchat-lora", entries[2].GetProperty("adapter").GetProperty("model_id").GetString());
 
         var one = await Json(await _http.GetAsync($"/v1/models/variants?base={Uri.EscapeDataString(Base + ":PQ2_0-mtp")}"));
         var e = one.GetProperty("variants")[0];

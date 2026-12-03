@@ -1052,11 +1052,19 @@ public sealed class ServerState : IDisposable
 
                 reloadPath = resolvedPath;
                 var profile = ModelProfileStore.Resolve(targetKey) is { } rp ? ModelProfileStore.Merge(rp.Chain) : null;
+                // (#2111) The adapter of a "base + adapter" variant is a property of the model being loaded, decided afresh for EVERY load: a request for
+                // the stock id after a variant must not inherit the previous model's adapter from `Options`, so all three fields are always reset.
+                // A variant whose adapter is missing or fails its pin fails the activation; it is never loaded without the adapter.
+                var variantAdapter = ServerStartup.ResolveVariantAdapter(targetKey);
                 loadOptions = Options with
                 {
+                    VariantAdapterPath = variantAdapter?.AdapterPath,
+                    VariantAdapterScale = variantAdapter?.Scale,
+                    VariantSpec = variantAdapter?.Spec,
                     Model = targetKey,
                     Quant = null,
-                    ModelId = issued is not null ? targetKey : ServerStartup.ModelIdFor(targetKey, resolvedPath),
+                    ModelId = AdapterVariantId.TryParse(targetKey) is { } adapterEntry ? AdapterVariantId.Of(adapterEntry)
+                        : issued is not null ? targetKey : ServerStartup.ModelIdFor(targetKey, resolvedPath),
                     Device = profile?.Device ?? Options.Device,
                     GpuLayers = profile?.GpuLayers ?? Options.GpuLayers,
                     // (#1416) A chat-triggered load must not inherit the previous model's per-load KV choice (e.g. a Q8 the new model rejects).
@@ -1465,6 +1473,9 @@ public sealed class ServerState : IDisposable
 
         if (PagedFactory is null || KvCacheFactory is null || DraftModel is not null || Options.PromptLookup is not null || Model is null || Tokenizer is null)
             return;
+        // A model served as "base + adapter" (#2111) never gets a scheduler: the batch forward carries no adapter (see ServerStartup.LoadModelCore).
+        if (!ServerStartup.SchedulerAllowed(Options, Generator))
+            return;
 
         var schedulerOptions = ServerStartup.ResolveSchedulerOptions(Options);
         Scheduler = new ContinuousBatchSchedulerService(
@@ -1503,6 +1514,7 @@ public sealed class ServerState : IDisposable
     private void DisposeActiveLiveFieldsKeepPathAndOptions()
     {
         Generator?.ClearRecurrentPrefixCache();   // releases the snapshot's KV cache + state checkpoint
+        Generator?.ReleaseDefaultAdapter();
         PrefixCache?.Dispose();
         PrefixTrieManager?.Dispose();
         PagedFactory?.Dispose();
@@ -1551,6 +1563,7 @@ public sealed class ServerState : IDisposable
         RateLimitManager?.Dispose();
         PullManager.Dispose();
         Generator?.ClearRecurrentPrefixCache();
+        Generator?.ReleaseDefaultAdapter();
         PrefixCache?.Dispose();
         PrefixTrieManager?.Dispose();
         PagedFactory?.Dispose();

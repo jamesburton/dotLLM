@@ -6,6 +6,27 @@ internal sealed record ModelListJsonResult
     public required int Version { get; init; }
     public required ModelListJsonModel[] Models { get; init; }
     public required ModelListJsonProfile[] Profiles { get; init; }
+    /// <summary>"Base + LoRA adapter" variants (#2111) whose base file and adapter are both on disk and verified; each is a servable model id that exists as no single file.</summary>
+    public ModelListJsonAdapterVariant[]? AdapterVariants { get; init; }
+}
+
+/// <summary>A downloaded "base + LoRA adapter" variant: the stock base file plus an adapter GGUF applied at runtime.</summary>
+internal sealed record ModelListJsonAdapterVariant
+{
+    /// <summary>The model id to serve/request (the stock base's id plus the variant suffix; never the stock id).</summary>
+    public required string Id { get; init; }
+    /// <summary>Variant tag, <c>tag</c> or <c>tag:source</c>.</summary>
+    public required string Variant { get; init; }
+    /// <summary>Base model repo the adapter applies to.</summary>
+    public required string Base { get; init; }
+    /// <summary>Quant of the base file.</summary>
+    public required string Quant { get; init; }
+    /// <summary>Path of the stock base file.</summary>
+    public required string BasePath { get; init; }
+    /// <summary>Path of the adapter GGUF.</summary>
+    public required string AdapterPath { get; init; }
+    /// <summary>Default adapter scale.</summary>
+    public required double Scale { get; init; }
 }
 
 /// <summary>One locally available GGUF file.</summary>

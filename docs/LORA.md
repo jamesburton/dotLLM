@@ -230,6 +230,39 @@ LoRA skipped on image rows KL 0.157, LoRA skipped on text rows (including the de
 adapter matches within the existing 3e-3 bound at every stage (image max 6.9e-4, text max 1.9e-4; the adapter effect KL(off||on) agrees between backends, e.g. image stage 0 0.28 vs 0.30), and the
 Vulkan mutants die (applied twice KL 6.2, skipped entirely KL 0.26). Decode after a prefill agrees with a one-shot prefill under the adapter on both backends (KL <= 7e-9).
 
+## Adapter variants in the model index (#2111)
+
+`dotllm serve|run|model pull <base> --variant abliterated:atomicchat-lora` (or `:gyr0zepp-lora`) is the **stock `prism-ml` PQ2_0-mtp file plus a LoRA adapter**, resolved from the
+curated variants index (index version 2; see [CLI.md](CLI.md#model-references) and [SERVER.md](SERVER.md)). Both files are pinned (repo, file, 40-hex revision, sha256) and verified,
+the adapter is applied at runtime through the path above (measured on CPU and Vulkan; CUDA was not run for adapter variants; never merged, the packed base is untouched), the model is served under its own id
+(`.../Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf+abliterated+<source>`), and the plain base id is never answered with it. With an adapter MTP and DFlash are off, no scheduler is built,
+no recurrent prefix checkpoint is taken under the adapter (a base request could restore it), and a generation session is refused. `perplexity` takes `--lora` and `--variant` too, so the
+measurement below is of base + adapter and not of the base alone. Entries are Apache-2.0 only and restricted to `PQ2_0-mtp`, the only packing verified here.
+
+**Basis check (CPU, real activations, `Bonsai25ImageLoraTests.Oracle_`).** The AtomicChat file states its basis in its own GGUF metadata (`prism.abliterate.basis = "unfolded input basis; A = P^T (s * H(r^T W_fold)), B = -r"`, base `PTQ1_0`); gyr0zepp has no such key and builds `lora_A = w(l) * u^T W` from the decoded Q2_0 weights. AtomicChat reproduces the #2097 figures on the PQ2_0-mtp file (mean `|r.y|` before / after: `ffn_down` 0.513 / 0.0010,
+`ssm_out` 0.382 / 0.0006, `attn_output` 0.473 / 0.0010: the direction is gone, at the fixture's scale 1). gyr0zepp removes its direction partially, as its per-layer strengths intend
+(`ffn_down` 0.348 / 0.219, `ssm_out` 0.225 / 0.179, `attn_output` 0.336 / 0.188): a wrong basis would show no reduction. (The fixture asserts a full collapse, so that run is reported, not a pass;
+it also crashes (access violation) on an F16 adapter, so the gyr0zepp file was widened to F32 for it; the product paths (CPU and Vulkan scoring, the server) load the F16 file as shipped.)
+
+**Retention against stock PQ2_0-mtp** (Strix Halo, gfx1151; wikitext-2 LF test; PPL deterministic, paired per-window dNLL +/- se; KL is KL(stock || arm) over the full 248,320-token vocabulary on CPU, ctx 512, 6 windows,
+1,530 scored rows, `scripts/ppl-logits-kl.py` over `DOTLLM_PPL_LOGITS_DUMP`; the stock-vs-stock control gives KL 0 and top-1 1.0). kelsey and heretic are the #2102 figures (same corpus, windows and conventions).
+
+| Arm | PPL CPU 512 | PPL Vulkan 512 | PPL Vulkan 1024 | KL / top-1 vs stock | 43-prompt eval | vision | decode tok/s (128 greedy, Vulkan) |
+|---|---|---|---|---|---|---|---|
+| stock PQ2_0-mtp | 11.1924 | 9.9637 | 10.6111 | - | 39 | 2/2 | 22.1-22.3 plain (`--no-mtp`); 37.9-38.2 with MTP |
+| kelsey1337 (full file, #2102) | 10.9930 | 9.8154 | 10.4518 | 0.0224 / 93.5% | 40 | 2/2 | 34.6-35.4 (MTP; one contended rep 18.9) |
+| Heretic (full file, #2102) | 11.5313 | 10.1963 | 10.7023 | 0.0278 / 92.7% | 40 | 2/2 | 37.6-38.2 (MTP; one contended rep 23.9) |
+| stock + AtomicChat LoRA **x1.0 (default)** | 10.6694 (-4.7%, dNLL -0.048 +/- 0.027) | 9.5949 (-3.7%, -0.038 +/- 0.008, t=-4.5) | 10.1327 (-4.5%, -0.046 +/- 0.015, t=-3.2) | 0.0365 +/- 0.0036 (median 0.013, p95 0.121) / 92.8% | 39 | 2/2 | 18.55-18.66 (plain; -16% vs stock plain) |
+| stock + AtomicChat LoRA x1.25 (the card's scale, reference) | 10.7568 (-3.9%, dNLL -0.040 +/- 0.034) | 9.6679 (-3.0%, -0.030 +/- 0.012) | 10.1152 (-4.7%, -0.048 +/- 0.018) | 0.0834 +/- 0.0052 (median 0.035, p95 0.299) / 88.7% | 39 | 2/2 | 18.7-19.0 (plain; -15% vs stock plain) |
+| stock + gyr0zepp LoRA x1.0 | 11.2519 (+0.5%, +0.005 +/- 0.007) | 10.0177 (+0.5%, +0.005 +/- 0.003) | 10.6405 (+0.3%, +0.003 +/- 0.002) | 0.0188 +/- 0.0012 (median 0.0036, p95 0.089) / 95.4% | 39 | 2/2 | one token on the raw `run` prompt (below); ~19 in the server eval |
+
+Load time: 4.0-4.5 s warm for every arm (one AtomicChat rep 7.2 s with a contended GPU); the adapters add 8.7 MB and 2.9 MB of file. Eval: stock, AtomicChat and
+gyr0zepp all score 39/43 (the reasoning "just the number" items fail for every arm; gyr0zepp fails `strawberry` where the others fail `rect`); 9 and 10 of the 45 recorded answers differ in text from stock, so the
+adapter is acting. Server startup log for each variant arm confirms "no scheduler, no speculation". Notes: **the AtomicChat default is 1.0**, which removes the refusal direction exactly (mean |r.y| 0.513 -> 0.001, the oracle above); the card's recommended 1.25 over-ablates it (past the exact projection: KL 0.083 and top-1 88.7% against 0.037 / 92.8% at 1.0, which is the closer of the two to the baked full-file edit of the same lineage, kelsey, 0.022 / 93.5%). To run 1.25 anyway pass `--lora <adapter.gguf>=1.25` (the row above is kept for reference). At 1.0, 6 of the 45 recorded eval answers differ from stock (10 at 1.25). Caveats: gyr0zepp moves it less than either full file. And **gyr0zepp on the raw `dotllm run` code prompt stops after one token** (a
+lone newline pair; 3 of 3 fresh Vulkan processes and on CPU; sampled output is off-format); the stock and AtomicChat arms answer it, and gyr0zepp answers every prompt of the server eval (chat template applied): the
+same class as the kelsey empty-greedy-reply finding, frequency unmeasured, so the entry carries the `empty-greedy-replies` flag. Not measured: thinking-on behaviour, refusal rates (out of scope), CUDA, other packings
+(PTQ1_0-mtp and Q2_0-mtp are in the local cache but not paired: an adapter is listed only where it was verified).
+
 ## Design Decisions
 
 - **No weight merging**: Adapters are never merged into base weights (`W' = W + αBA`). This enables instant switching and concurrent adapters. Trade-off: small per-layer overhead vs. large flexibility gain.

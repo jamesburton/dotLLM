@@ -168,7 +168,8 @@ internal sealed class ModelsForm : Form
             SetStatus($"Loading {model.ModelId}…");
             await _api.LoadModelAsync(new TrayLoadRequest
             {
-                Model = model.FullPath,
+                // A base + LoRA adapter variant (#2111) is loaded by its model id: its path is the stock base, which would load without the adapter.
+                Model = model.LoadReference,
                 Device = _loadDevice.SelectedIndex > 0 ? (string)_loadDevice.SelectedItem! : null,
                 KeepAlive = keepAlive,
             }).ConfigureAwait(true);
@@ -331,7 +332,7 @@ internal sealed class ModelsForm : Form
             Fill(_resident, resident.Data ?? [], model =>
             [
                 model.Id ?? "",
-                model.Variant ?? "",
+                model.VariantLabel,
                 model.IsActive ? "yes" : "",
                 FormatBytes(model.SizeBytes),
                 FormatSeconds(model.IdleSeconds),
@@ -343,7 +344,7 @@ internal sealed class ModelsForm : Form
             Fill(_available, available.Models ?? [], model =>
             [
                 model.ModelId ?? "",
-                model.Variant ?? "",
+                model.VariantLabel,
                 model.RepoId ?? "",
                 FormatBytes(model.SizeBytes),
                 // IsEnabled, not Enabled: an absent `enabled` means enabled. Reading the raw

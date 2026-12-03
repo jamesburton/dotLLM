@@ -187,7 +187,7 @@ public static class OllamaApiEndpoint
             {
                 // A variant profile lists its pinned variant file (sidecar-verified, never hashed here), not the stock one (#2105).
                 path = profileVariant is not null
-                    ? ModelVariantStore.TryFindRecorded(ModelVariantIndex.SelectFor(ModelProfileStore.Resolve(name)?.BaseReference ?? profile.From ?? "", null, profileVariant))
+                    ? ModelVariantStore.TryFindRecordedResolved(ModelVariantIndex.SelectFor(ModelProfileStore.Resolve(name)?.BaseReference ?? profile.From ?? "", null, profileVariant))?.ModelPath
                     : ModelResolver.ResolveLocal(profile.From ?? "", null, includeOllama: true);
             }
             catch (AmbiguousModelReferenceException) { path = null; }   // listed unresolved; a request naming it gets the candidate list (#1021)
@@ -197,6 +197,7 @@ public static class OllamaApiEndpoint
         }
         foreach (var m in ModelResolver.EnumerateLocal(includeOllama: true))
         {
+            if (ModelVariantStore.ReadRecord(m) is { IsAdapter: true }) continue;   // the LoRA adapter file of a base + adapter variant (#2111) is no model; its variant is listed below
             string stem = System.IO.Path.GetFileNameWithoutExtension(m.Filename);
             string name = ModelResolver.IdFor(m);   // repo-qualified: a bare stem collides across repos (two "q4_k_m"s listed as one)
             if (m.RepoId.StartsWith("ollama/", StringComparison.Ordinal))
@@ -207,6 +208,19 @@ public static class OllamaApiEndpoint
             if (result.Any(r => r.Item1.Equals(name, StringComparison.OrdinalIgnoreCase))) continue;   // a profile of that name shadows it
             result.Add((name, m.FullPath, m.SizeBytes, m.DownloadedAt, QuantOf(m.Filename), ModelVariantStore.ReadRecord(m)?.Spec));
         }
+        // Base + LoRA adapter variants (#2111): listed under their own id, never as the stock base.
+        try
+        {
+            foreach (var e in ModelVariantIndex.Load().Entries.Where(e => e.IsAdapter))
+            {
+                if (ModelVariantStore.TryFindRecordedResolved(e) is not { } r) continue;
+                string vid = AdapterVariantId.Of(e);
+                if (result.Any(x => x.Item1.Equals(vid, StringComparison.OrdinalIgnoreCase))) continue;
+                result.Add((vid, r.ModelPath, ModelResolver.FileLength(r.ModelPath) + ModelResolver.FileLength(r.AdapterPath!),
+                    File.GetLastWriteTimeUtc(r.AdapterPath!), QuantOf(e.File), e.Spec));
+            }
+        }
+        catch (ModelVariantException) { /* a broken index is reported by /v1/models/variants */ }
         return result;
     }
 

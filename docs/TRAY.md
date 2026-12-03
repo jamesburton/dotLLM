@@ -210,6 +210,12 @@ flags (for example kelsey's `empty-greedy-replies`) shows its warning under the 
 resident, available and download lists gain a **Variant** column. The logic (choices, request building) lives in `PullVariantViewModel` in
 `DotLLM.Tray.Core`, covered by `PullVariantViewModelTests`; the WinForms wiring on top of it is manual-only like the rest of the UI.
 
+**Adapter variants (#2111).** An entry that is the stock base plus a LoRA adapter is labelled `<spec> - <quant>, base + LoRA <adapter repo> x<scale>, <adapter licence>`
+in the dropdown; pulling it downloads the adapter and the stock base (the job completes when both match their pins). In the Models lists the Variant
+column reads `abliterated:atomicchat-lora (+ LoRA)` for such a model, and its row in *Available locally* is not a file: **Load** sends the model id
+(`TrayAvailableModel.LoadReference`), never the base file's path, because the path would load the stock model without the adapter. The adapter GGUF
+itself is not listed.
+
 ### Automated (105 tests, `dotnet test tests/DotLLM.Tray.Tests`)
 
 | Suite | Covers |

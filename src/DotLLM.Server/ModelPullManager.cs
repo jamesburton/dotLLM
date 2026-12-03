@@ -133,6 +133,7 @@ public sealed class PullJob
     private string? _verifiedSha256;
     private string? _usedPath;
     private string? _warning;
+    private string? _adapterPath;
 
     internal PullJob(string id, string repoId, string filename, string revision, ModelVariant? variant = null)
     {
@@ -228,6 +229,12 @@ public sealed class PullJob
                 var progress = new Progress<(long bytesDownloaded, long? totalBytes)>(
                     p => ApplyProgress(p.bytesDownloaded, p.totalBytes));
 
+                // A "base + LoRA adapter" variant (#2111) is two pinned files: the small adapter first (verified against its own sha256), then
+                // the stock base, which is what this job reports as its file. The job completes only when both match their pins.
+                if (_variant is { IsAdapter: true })
+                    _adapterPath = await ModelVariantStore.EnsureAdapterAsync(_variant, downloader, progress, _cts.Token, cacheRoot, modelsDir,
+                        w => { _warning = w; ServerLog.Info("WARNING: " + w); }).ConfigureAwait(false);
+
                 var result = await downloader.DownloadModelToHubCacheAsync(
                     RepoId, Filename, Revision, cacheRoot, modelsDir, progress, _cts.Token)
                     .ConfigureAwait(false);
@@ -283,6 +290,8 @@ public sealed class PullJob
                 TotalBytes = TotalBytes,
                 Variant = _variant?.Spec,
                 VerifiedSha256 = Status == "completed" ? _verifiedSha256 : null,
+                AdapterPath = Status == "completed" ? _adapterPath : null,
+                AdapterSha256 = Status == "completed" && _adapterPath is not null ? _variant?.Adapter?.Sha256 : null,
                 Warning = _warning,
                 Percent = TotalBytes is > 0 ? Math.Round(100.0 * BytesDownloaded / TotalBytes.Value, 2) : null,
                 Error = _error,

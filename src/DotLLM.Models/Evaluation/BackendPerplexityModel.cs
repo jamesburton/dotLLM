@@ -25,6 +25,7 @@ public sealed class BackendPerplexityModel : IPerplexityModel
     private readonly IModel _model;
     private readonly int _deviceId;
     private readonly IKvCache? _kvCache;
+    private readonly DotLLM.Core.Lora.ILoraAdapter? _adapter;
 
     /// <param name="model">An already-loaded model. Not owned; not disposed by this adapter.</param>
     /// <param name="deviceId">Device for the forward pass; <c>-1</c> is CPU.</param>
@@ -37,8 +38,13 @@ public sealed class BackendPerplexityModel : IPerplexityModel
     /// measures the cache's storage format (F16/Q8_0/Q4_0). Rolled back on every
     /// <see cref="ResetState"/> call. Not owned; the caller is responsible for disposal.
     /// </param>
-    public BackendPerplexityModel(IModel model, int deviceId, bool returnsAllRows, IKvCache? kvCache = null)
+    /// <param name="adapter">
+    /// Optional runtime LoRA adapter applied to every forward (null = the base model). A measurement of "base + adapter" must go through this: a run that
+    /// merely named the adapter and scored the base would report perfect retention.
+    /// </param>
+    public BackendPerplexityModel(IModel model, int deviceId, bool returnsAllRows, IKvCache? kvCache = null, DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
+        _adapter = adapter;
         _model = model ?? throw new ArgumentNullException(nameof(model));
         _deviceId = deviceId;
         ReturnsAllRows = returnsAllRows;
@@ -59,7 +65,9 @@ public sealed class BackendPerplexityModel : IPerplexityModel
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokens, ReadOnlySpan<int> positions)
-        => _kvCache is not null
+        => _adapter is not null
+            ? _model.Forward(tokens, positions, _deviceId, _kvCache, _adapter)
+            : _kvCache is not null
             ? _model.Forward(tokens, positions, _deviceId, _kvCache)
             : _model.Forward(tokens, positions, _deviceId);
 

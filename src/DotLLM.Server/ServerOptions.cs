@@ -358,6 +358,20 @@ public sealed record ServerOptions
     public string ModelId { get; init; } = "default";
 
     /// <summary>
+    /// The LoRA adapter GGUF of a "base + adapter" model variant (#2111), or null for every other model. It is a property of the LOADED MODEL:
+    /// <see cref="ServerStartup.LoadModel"/> loads it, binds it to that model's generator as the default adapter, and builds no scheduler (the
+    /// continuous-batch path carries no adapter). Activating any other model id resets it to null (<see cref="ServerState"/>), so the adapter
+    /// can never leak onto the plain base id.
+    /// </summary>
+    public string? VariantAdapterPath { get; init; }
+
+    /// <summary>Weight applied to <see cref="VariantAdapterPath"/> on top of its own alpha/rank scale (the index entry's default scale); null = 1.</summary>
+    public float? VariantAdapterScale { get; init; }
+
+    /// <summary>The variant spec (<c>tag[:source]</c>) the loaded model is, for listings; null for a stock model.</summary>
+    public string? VariantSpec { get; init; }
+
+    /// <summary>
     /// RoPE scaling overrides applied on top of the GGUF-derived config at load time
     /// (llama.cpp <c>--rope-scaling</c>/<c>--rope-freq-base</c>/<c>--yarn-*</c> flag family).
     /// Null = use the GGUF-derived <see cref="Core.Models.ModelConfig.RoPEConfig"/> unchanged.
