@@ -46,6 +46,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         "Qwen4ExpTransformerModel",
         "TransformerModel",
         "VulkanQwen3HybridDenseTransformerModel",
+        "VulkanQwen3MoeHybridTransformerModel",
         "VulkanTransformerModel",
     ];
 
@@ -168,6 +169,7 @@ public sealed class LoraNeverSilentlyDroppedTests
     [Theory]
     [InlineData(typeof(Qwen3MoeHybridTransformerModel))]
     [InlineData(typeof(DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel))]
+    [InlineData(typeof(DotLLM.Vulkan.VulkanQwen3MoeHybridTransformerModel))]
     public void Qwen35Moe_RefusesAnAdapterWithUnhookedSites_NamingThem(Type modelType)
     {
         var model = Uninitialized(modelType);

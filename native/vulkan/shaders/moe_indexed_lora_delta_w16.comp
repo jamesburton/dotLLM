@@ -1,0 +1,75 @@
+#version 450
+// Indexed per-expert LoRA delta for routed MoE rows, 16-bit factor storage (#2121).
+//
+// For each expanded MoE row n whose indices[n] == pc.expert:
+//   y[n,m] += sum_r A[m,r] * tmp[r],   tmp[r] = sum_k B[r,k] * x[n,k]      (F32 accumulate)
+//
+// B is pre-scaled by alpha/rank at upload (VulkanLoraAdapter). A and B are F16 or BF16, two elements per uint,
+// widened in registers (fmt: 0 = IEEE half, 1 = bfloat16). tmp stays in shared memory (never stored: precision rule 1).
+// Dispatch: workgroup (64,1,1), groupCount (ceil(outputDim / 64), rows, 1); rank <= 32.
+
+#define WG 64
+#define MAX_RANK 32
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufX       { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufIndices { int indices[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufB       { uint bWeight[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufA       { uint aWeight[]; };
+layout(set = 0, binding = 4, std430)          buffer BufY       { float y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint outputDim;
+    uint inputDim;
+    uint rank;
+    uint rows;
+    uint expert;
+    uint fmt;
+} pc;
+
+shared float red[WG];
+shared float tmpS[MAX_RANK];
+
+float widen(uint word, uint e) {
+    if (pc.fmt == 0u) {
+        vec2 h = unpackHalf2x16(word);
+        return (e & 1u) == 0u ? h.x : h.y;
+    }
+    uint bits = ((e & 1u) == 0u ? word : (word >> 16)) & 0xFFFFu;
+    return uintBitsToFloat(bits << 16);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+    if (row >= pc.rows) return;                       // workgroup-uniform
+    if (indices[row] != int(pc.expert)) return;       // workgroup-uniform
+
+    uint lid = gl_LocalInvocationID.x;
+    uint xBase = row * pc.inputDim;
+    for (uint r = 0u; r < pc.rank; r++) {
+        uint bBase = r * pc.inputDim;
+        float part = 0.0;
+        for (uint k = lid; k < pc.inputDim; k += WG) {
+            uint e = bBase + k;
+            part += widen(bWeight[e >> 1], e) * x[xBase + k];
+        }
+        red[lid] = part;
+        barrier();
+        for (uint s = WG / 2u; s > 0u; s >>= 1) {
+            if (lid < s) red[lid] += red[lid + s];
+            barrier();
+        }
+        if (lid == 0u) tmpS[r] = red[0];
+        barrier();
+    }
+
+    uint m = gl_WorkGroupID.x * WG + lid;
+    if (m >= pc.outputDim) return;
+    float acc = 0.0;
+    for (uint r = 0u; r < pc.rank; r++) {
+        uint e = m * pc.rank + r;
+        acc += widen(aWeight[e >> 1], e) * tmpS[r];
+    }
+    y[row * pc.outputDim + m] += acc;
+}
