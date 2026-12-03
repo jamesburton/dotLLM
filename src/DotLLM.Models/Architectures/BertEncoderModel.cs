@@ -322,10 +322,39 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
 
     private static void Prewarm(ILoraAdapter adapter) => LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(adapter));
 
+    /// <summary>Test seam (#2163): a deliberate defect applied to the adapter hooks; every one must make the adapter tests fail.</summary>
+    internal enum LoraMutant
+    {
+        /// <summary>The real behaviour.</summary>
+        None,
+        /// <summary>Drops the q / k / v deltas.</summary>
+        SkipQkv,
+        /// <summary>Drops the attention output projection delta.</summary>
+        SkipOutProj,
+        /// <summary>Drops every FFN delta.</summary>
+        SkipFfn,
+        /// <summary>Applies the neighbouring layer's delta (<c>layer ^ 1</c>).</summary>
+        WrongLayer,
+        /// <summary>Applies the k factors where q is called for (and vice versa).</summary>
+        SwapQk,
+    }
+
+    /// <summary>Test seam: the active mutant (default none). Per instance, so parallel tests do not collide.</summary>
+    internal LoraMutant Mut { get; set; }
+
     /// <summary><c>y += (alpha / rank) (x B) A</c> when <paramref name="adapter"/> targets (<paramref name="layer"/>, <paramref name="proj"/>).</summary>
     private void Delta(ILoraAdapter? adapter, int layer, string proj, float* x, float* y, int n, int inDim, int outDim)
     {
         if (adapter is null) return;
+        switch (Mut)
+        {
+            case LoraMutant.SkipQkv when proj is "q_proj" or "k_proj" or "v_proj": return;
+            case LoraMutant.SkipOutProj when proj == "o_proj": return;
+            case LoraMutant.SkipFfn when proj is "gate_proj" or "up_proj" or "down_proj": return;
+            case LoraMutant.WrongLayer: layer ^= 1; break;
+            case LoraMutant.SwapQk when proj == "q_proj": proj = "k_proj"; break;
+            case LoraMutant.SwapQk when proj == "k_proj": proj = "q_proj"; break;
+        }
         LoraProjection.Apply(adapter, layer, proj, x, y, n, inDim, outDim, ActivePool);
     }
 

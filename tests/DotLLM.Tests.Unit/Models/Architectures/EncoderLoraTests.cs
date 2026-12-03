@@ -106,6 +106,34 @@ public sealed class EncoderLoraTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Every hook class has a mutant (a deliberately wrong hook) that the merged-weights comparison must detect: the same assertion that passes on the real hooks has to FAIL on each defect.
+    /// </summary>
+    [Theory]
+    [InlineData(nameof(SyntheticEncoderGguf.Bert))]
+    [InlineData(nameof(SyntheticEncoderGguf.NomicBert))]
+    public void EachHookClass_HasAMutantTheMergedWeightsComparisonDetects(string flavour)
+    {
+        var d = DimsOf(flavour);
+        using var adapter = SyntheticEncoderGguf.BuildAdapter(d, 5, 9f, seed: 21);
+        var merged = (IEmbeddingModel)Load(d, SyntheticEncoderGguf.MergeTransform(adapter, d));
+        var model = (BertEncoderModel)Load(d);
+        double Worst() => Docs.Max(doc => RelL2(Hidden(model, doc, adapter), Hidden(merged, doc, null)));
+        double good = Worst();
+        Assert.True(good < 5e-6, $"unmutated relL2 {good:E2}");
+        foreach (var mut in Enum.GetValues<BertEncoderModel.LoraMutant>().Where(m => m != BertEncoderModel.LoraMutant.None))
+        {
+            model.Mut = mut;
+            try
+            {
+                double bad = Worst();
+                _out.WriteLine($"{flavour} mutant {mut}: relL2 {bad:E2} (unmutated {good:E2})");
+                Assert.True(bad > 1e-3, $"mutant {mut} was NOT detected: relL2 {bad:E2}");
+            }
+            finally { model.Mut = BertEncoderModel.LoraMutant.None; }
+        }
+    }
+
     [Theory]
     [MemberData(nameof(Flavours))]
     public void NullAndZeroScaleAdapters_AreBitIdenticalToTheBase(string flavour)
