@@ -221,8 +221,10 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
     {
         int cap = _model.MaxPrefillForwardTokens;
         if (cap <= 0 || len <= cap)
-            return _model.Forward(seq.PromptTokenIds.AsSpan(start, len), _prefillPositions.AsSpan(posOff, len),
-                deviceId: -1, seq.KvCache, lastTokenLogitsOnly: true);
+            return seq.Request.Adapter is { } a0
+                ? _model.Forward(seq.PromptTokenIds.AsSpan(start, len), _prefillPositions.AsSpan(posOff, len), deviceId: -1, seq.KvCache, a0, null, true)
+                : _model.Forward(seq.PromptTokenIds.AsSpan(start, len), _prefillPositions.AsSpan(posOff, len),
+                    deviceId: -1, seq.KvCache, lastTokenLogitsOnly: true);
         if (!_loggedPrefillBound)
         {
             _loggedPrefillBound = true;
@@ -238,8 +240,10 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 int n = Math.Min(cap, len - o);
                 logits?.Dispose();
                 logits = null;
-                logits = _model.Forward(seq.PromptTokenIds.AsSpan(start + o, n), _prefillPositions.AsSpan(posOff + o, n),
-                    deviceId: -1, seq.KvCache, lastTokenLogitsOnly: true);
+                logits = seq.Request.Adapter is { } a1
+                    ? _model.Forward(seq.PromptTokenIds.AsSpan(start + o, n), _prefillPositions.AsSpan(posOff + o, n), deviceId: -1, seq.KvCache, a1, null, true)
+                    : _model.Forward(seq.PromptTokenIds.AsSpan(start + o, n), _prefillPositions.AsSpan(posOff + o, n),
+                        deviceId: -1, seq.KvCache, lastTokenLogitsOnly: true);
             }
             return logits!;
         }
@@ -297,6 +301,9 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         var promptIds = request.TokenIds;
         if (promptIds is null || promptIds.Length == 0)
             throw new ArgumentException("Request prompt must contain at least one token.", nameof(request));
+
+        // #2143: an adapter this model cannot apply WHOLE is refused here, before the request is queued (never run as the base model).
+        DotLLM.Core.Lora.LoraAdmission.EnsureSupported(_model, request.Adapter);
 
         var options = request.Options;
         int maxTokens = Math.Max(1, options.MaxTokens);
@@ -716,6 +723,41 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         _active.Add(seq);
     }
 
+    /// <summary>
+    /// <see cref="IModel.ForwardBatch"/> over a batch whose requests may carry different adapters (#2143). A batch with one adapter (or none) goes through unchanged;
+    /// a mixed batch is partitioned by adapter with <see cref="MultiAdapterBatcher"/> (the base group first), each group runs as its own homogeneous batch, and the
+    /// results come back in the caller's order. A host whose fused batch cannot stack different adapters thus still fuses every group.
+    /// </summary>
+    internal IReadOnlyList<ITensor> ForwardBatchByAdapter(List<SequenceForwardRequest> batch)
+    {
+        var first = batch[0].Adapter;
+        bool mixed = false;
+        for (int i = 1; i < batch.Count && !mixed; i++)
+            mixed = !ReferenceEquals(batch[i].Adapter, first);
+        if (!mixed) return _model.ForwardBatch(batch, deviceId: -1);
+
+        var indexed = new (int Index, SequenceForwardRequest Req)[batch.Count];
+        for (int i = 0; i < batch.Count; i++) indexed[i] = (i, batch[i]);
+        var groups = MultiAdapterBatcher.Group(indexed, x => x.Req.Adapter);
+        var results = new ITensor?[batch.Count];
+        try
+        {
+            foreach (var g in groups)
+            {
+                var sub = new List<SequenceForwardRequest>(g.Requests.Count);
+                foreach (var x in g.Requests) sub.Add(x.Req);
+                var res = _model.ForwardBatch(sub, deviceId: -1);
+                for (int j = 0; j < g.Requests.Count; j++) results[g.Requests[j].Index] = res[j];
+            }
+        }
+        catch
+        {
+            foreach (var r in results) r?.Dispose();   // do not leak the groups that completed
+            throw;
+        }
+        return results!;
+    }
+
     /// <summary>Fuses the <paramref name="readyCount"/> ready decoders in <see cref="_decodeReady"/>
     /// into one <see cref="IModel.ForwardBatch"/> call, then samples / stops each independently.</summary>
     private void DecodeBatched(int readyCount)
@@ -736,6 +778,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 TokenIds = _decodeTokens.AsMemory(j, 1),
                 Positions = _decodePositions.AsMemory(j, 1),
                 KvCache = seq.KvCache!,
+                Adapter = seq.Request.Adapter,
                 MambaState = seq.RecurrentState as IMambaState,
                 GdnState = seq.RecurrentState as IGdnState,
                 SsmState = seq.RecurrentState as ISsmState,
@@ -753,7 +796,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         long fwdStart = Stopwatch.GetTimestamp();
         try
         {
-            results = _model.ForwardBatch(_decodeBatch, deviceId: -1);
+            results = ForwardBatchByAdapter(_decodeBatch);
         }
         catch (OperationCanceledException)
         {
@@ -824,6 +867,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         for (int j = 0; j < readyCount; j++)
         {
             var seq = _decodeReady[j];
+            if (seq.Request.Adapter is not null) return false;   // the device-sampled batch forward carries no adapter (#2143)
             if (seq.Constraint is not null || seq.SamplerPipeline.DeviceGumbelSpec is not { } spec) return false;
             if (!spec.Filter.IsNone && !_model.SupportsDeviceGumbelFilter) return false;
         }
@@ -980,7 +1024,9 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         // suffix is run through the model. Falls back to the configured factory when
         // the cache is disabled, missed, or no manager is wired.
         int cachedTokens = 0;
-        if (_prefixCache is not null)
+        // An adapter sequence never reads or writes the prefix cache: it is keyed by tokens only, so adapter-conditioned KV would be served to a
+        // request without the adapter (and base KV to one with it). It gets a plain, uncached KV-cache and is never marked IsPrefixCached (#2143).
+        if (_prefixCache is not null && seq.Request.Adapter is null)
         {
             var admission = _prefixCache.Admit(promptIds, cacheSize);
             seq.KvCache = admission.Cache;
@@ -1021,7 +1067,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
 
         int prefillStart = cachedTokens;
         if (_prefixCache is null && seq.RecurrentState is not null && _options.RecurrentPrefixCacheEntries > 0
-            && _model.SupportsSequencePrefixSnapshot)
+            && _model.SupportsSequencePrefixSnapshot && seq.Request.Adapter is null)   // recurrent snapshots are adapter-conditioned state filed under token keys: never taken or restored under an adapter
         {
             int restored = ResolveRecurrentPrefix(seq, promptIds);
             if (restored > 0)
@@ -1156,6 +1202,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             TokenIds = promptIds.AsMemory(start, boundary - start),
             Positions = Enumerable.Range(start, boundary - start).ToArray().AsMemory(),
             KvCache = seq.KvCache!,
+            Adapter = seq.Request.Adapter,
             MambaState = seq.RecurrentState as IMambaState,
             GdnState = seq.RecurrentState as IGdnState,
             SsmState = seq.RecurrentState as ISsmState,
@@ -1226,6 +1273,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 TokenIds = p.Seq.PromptTokenIds.AsMemory(p.ForwardStart, p.ForwardLen),
                 Positions = _prefillPositions.AsMemory(off, p.ForwardLen),
                 KvCache = p.Seq.KvCache!,
+                Adapter = p.Seq.Request.Adapter,
                 MambaState = p.Seq.RecurrentState as IMambaState,
                 GdnState = p.Seq.RecurrentState as IGdnState,
                 SsmState = p.Seq.RecurrentState as ISsmState,
@@ -1243,7 +1291,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             long fwdStart = Stopwatch.GetTimestamp();
             try
             {
-                results = _model.ForwardBatch(_prefillBatch, deviceId: -1);
+                results = ForwardBatchByAdapter(_prefillBatch);
             }
             catch (OperationCanceledException)
             {
@@ -1487,6 +1535,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                     TokenIds = ctx.AsMemory(0, rebuildLen),
                     Positions = positionsArray.AsMemory(0, rebuildLen),
                     KvCache = seq.KvCache!,
+                    Adapter = seq.Request.Adapter,
                     MambaState = seq.RecurrentState as IMambaState,
                     GdnState = seq.RecurrentState as IGdnState,
                     SsmState = seq.RecurrentState as ISsmState,
@@ -1498,8 +1547,10 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             else
             {
                 // Logits discarded — this forward only rebuilds the recurrent/KV state (issue #493).
-                using ITensor _ = _model.Forward(ctx.AsSpan(0, rebuildLen), positions, deviceId: -1,
-                    seq.KvCache, lastTokenLogitsOnly: true);
+                using ITensor _ = seq.Request.Adapter is { } ra
+                    ? _model.Forward(ctx.AsSpan(0, rebuildLen), positions, -1, seq.KvCache, ra, null, true)
+                    : _model.Forward(ctx.AsSpan(0, rebuildLen), positions, deviceId: -1,
+                        seq.KvCache, lastTokenLogitsOnly: true);
             }
             seq.PrefillTicks += Stopwatch.GetTimestamp() - ts0;
         }
@@ -1669,7 +1720,9 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         Span<int> posSpan = stackalloc int[1] { nextPos };
 
         long fwdStart = Stopwatch.GetTimestamp();
-        using ITensor logits = _model.Forward(tokenSpan, posSpan, deviceId: -1, seq.KvCache);
+        using ITensor logits = seq.Request.Adapter is { } da
+            ? _model.Forward(tokenSpan, posSpan, -1, seq.KvCache, da)
+            : _model.Forward(tokenSpan, posSpan, deviceId: -1, seq.KvCache);
         seq.DecodeTicks += Stopwatch.GetTimestamp() - fwdStart;
         return ProcessDecodeLogits(seq, logits);
     }

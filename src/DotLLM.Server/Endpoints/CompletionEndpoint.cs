@@ -89,14 +89,14 @@ public static class CompletionEndpoint
         options = options with { MaxTokens = effectiveMaxTokens };
 
         // (#2116) The admitted model's scheduler + tokenizer, captured together under the gate (re-activating the model if a swap replaced it).
-        var streamBinding = request.Stream && adapter is null && !options.Logprobs
+        var streamBinding = request.Stream && !options.Logprobs
             ? await state.BindSchedulerAsync(modelId, ct)
             : null;
         if (streamBinding is not null)
         {
             // (#1266) Same routing as the non-streaming path: on the scheduler, with no gate or model lease.
             await WriteCompletionStreamAsync(httpContext,
-                ServerState.SchedulerStream(state, streamBinding.Scheduler, httpContext, streamBinding.Tokenizer.Encode(request.Prompt), options, modelId),
+                ServerState.SchedulerStream(state, streamBinding.Scheduler, httpContext, streamBinding.Tokenizer.Encode(request.Prompt), options, modelId, adapter),
                 ServerState.WithoutGate,
                 requestId, modelId, request.WantsUsageChunk, ct, state.KeepAliveInterval);
         }
@@ -126,11 +126,11 @@ public static class CompletionEndpoint
     {
         InferenceResponse? result = null;
 
-        // Route through the continuous-batch scheduler when it's the right shape for it: no LoRA
-        // adapter, no logprobs capture (scheduler doesn't surface per-token logprobs yet). Multiple
+        // Route through the continuous-batch scheduler when it's the right shape for it: no logprobs capture (scheduler doesn't surface per-token logprobs yet);
+        // a LoRA adapter rides along (#2143). Multiple
         // concurrent requests pipeline through one model dispatch per scheduler iteration.
         // (#2116) Bound to the admitted model's scheduler under the gate, not whatever scheduler is live now.
-        var binding = adapter is null && !options.Logprobs ? await state.BindSchedulerAsync(modelId, ct) : null;
+        var binding = !options.Logprobs ? await state.BindSchedulerAsync(modelId, ct) : null;
         if (binding is not null)
         {
             var scheduler = binding.Scheduler;
@@ -139,6 +139,7 @@ public static class CompletionEndpoint
             {
                 TokenIds = promptIds,
                 Options = options,
+                Adapter = adapter,   // #2143
                 // Carry the resolved API key (stashed by RateLimitMiddleware) for the scheduler's
                 // per-key admission fairness; null when rate limiting / key resolution is off.
                 ApiKey = httpContext.Items.TryGetValue(RateLimitMiddleware.ApiKeyItemKey, out var k)

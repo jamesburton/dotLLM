@@ -144,6 +144,44 @@ public sealed class PrefixCachedSchedulerTests
 
     // ── Helpers ──
 
+    /// <summary>
+    /// Prefix-trie isolation under an adapter (#2143): the trie is keyed by tokens only, so adapter-conditioned KV must never be served to a request without the adapter
+    /// (or the reverse). A base request files its prompt; an adapter request over the SAME prompt neither hits it (no cached tokens, it prefills in full) nor files its own
+    /// KV (a following base request still sees exactly the base entry); the adapter rides every forward of its sequence and no forward of the base one.
+    /// </summary>
+    [Fact]
+    public async Task AdapterRequests_NeverReadOrFeedThePrefixTrie_AndTheBaseEntryIsUntouched()
+    {
+        using var fix = new Fixture(totalBlocks: 256);
+        var prompt = MakePrompt(seed: 7, count: 64);
+        using var adapter = new DotLLM.Core.Lora.LoraAdapter("style", 1, 1f, ["q_proj"]);
+
+        async Task Run(DotLLM.Core.Lora.ILoraAdapter? ad)
+        {
+            var h = fix.Scheduler.Submit(new InferenceRequest { TokenIds = prompt, Options = new InferenceOptions { Temperature = 0f, MaxTokens = 2 }, Adapter = ad });
+            DriveUntilIdle(fix.Scheduler);
+            await h.Completion;
+        }
+
+        await Run(null);                                                   // files the 64-token prompt
+        long prefilled0 = fix.Scheduler.PrefilledPromptTokens, cached0 = fix.Scheduler.CachedPromptTokens;
+        Assert.Equal(64, prefilled0);
+
+        fix.Model.AdaptersSeen.Clear();
+        await Run(adapter);
+        Assert.Equal(prefilled0 + 64, fix.Scheduler.PrefilledPromptTokens);   // the adapter request prefilled all 64 tokens itself
+        Assert.Equal(cached0, fix.Scheduler.CachedPromptTokens);              // and was served nothing from the trie
+        Assert.NotEmpty(fix.Model.AdaptersSeen);
+        Assert.All(fix.Model.AdaptersSeen, a => Assert.Same(adapter, a));     // every forward of the adapter sequence carried it
+
+        long prefilled1 = fix.Scheduler.PrefilledPromptTokens;
+        fix.Model.AdaptersSeen.Clear();
+        await Run(null);                                                   // the base entry is intact: a base request hits it in full
+        Assert.Equal(prefilled1, fix.Scheduler.PrefilledPromptTokens);
+        Assert.Equal(cached0 + 64, fix.Scheduler.CachedPromptTokens);
+        Assert.All(fix.Model.AdaptersSeen, a => Assert.Null(a));              // and carried no adapter
+    }
+
     private static void DriveUntilIdle(IBatchScheduler scheduler, int maxIterations = 2000)
     {
         for (int i = 0; i < maxIterations; i++)
@@ -218,6 +256,15 @@ public sealed class PrefixCachedSchedulerTests
         };
 
         public long ComputeMemoryBytes => 0;
+
+        public bool SupportsRuntimeLora => true;
+        public List<DotLLM.Core.Lora.ILoraAdapter?> AdaptersSeen { get; } = [];
+
+        public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
+        {
+            AdaptersSeen.Add(adapter);
+            return Forward(tokenIds, positions, deviceId, kvCache);
+        }
 
         public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
             => Forward(tokenIds, positions, deviceId, null);
