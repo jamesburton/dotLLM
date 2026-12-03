@@ -89,6 +89,15 @@
     <None Include="ChunkReuse\Fixtures\MiniSolution\**\*" Exclude="ChunkReuse\Fixtures\MiniSolution\**\bin\**;ChunkReuse\Fixtures\MiniSolution\**\obj\**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <!-- #2190: GPU-lock guard (skips every GPU test unless DOTLLM_GPU_TESTS=1); one source, linked into both assemblies. -->
+  <ItemGroup>
+    <Compile Include="..\Shared\GpuLockGuard.cs" Link="Shared\GpuLockGuard.cs" />
+    <AssemblyAttribute Include="Xunit.TestFrameworkAttribute">
+      <_Parameter1>DotLLM.Tests.GpuGuard.GpuLockGuardTestFramework</_Parameter1>
+      <_Parameter2>$(AssemblyName)</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio" />
