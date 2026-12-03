@@ -2682,8 +2682,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         MoeStage("gate_up");
         if (lora)   // #2121: per-expert deltas on the gate / up rows, before SwiGLU (the F32 broadcast activation is the input on every route above)
         {
-            ApplyExpertLoraVk(cmdBuf, _loraLayer, "gate_proj", _state.MoeExpandedInput, _state.MoeGateInter, expandedRows, hidden, interm, numE);
-            ApplyExpertLoraVk(cmdBuf, _loraLayer, "up_proj", _state.MoeExpandedInput, _state.MoeUpInter, expandedRows, hidden, interm, numE);
+            ApplyExpertLoraVk(cmdBuf, _loraLayer, "gate_proj", _state.MoeExpandedInput, _state.MoeGateInter, expandedRows, hidden, interm);
+            ApplyExpertLoraVk(cmdBuf, _loraLayer, "up_proj", _state.MoeExpandedInput, _state.MoeUpInter, expandedRows, hidden, interm);
         }
 
         // 5. SwiGLU: silu(gate) * up
@@ -2732,7 +2732,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         OvPoint(cmdBuf);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         MoeStage("down");
-        if (lora) ApplyExpertLoraVk(cmdBuf, _loraLayer, "down_proj", _state.MoeSiluInter, _state.MoeDownRows, expandedRows, interm, hidden, numE);   // #2121: before the router weight scales the rows
+        if (lora) ApplyExpertLoraVk(cmdBuf, _loraLayer, "down_proj", _state.MoeSiluInter, _state.MoeDownRows, expandedRows, interm, hidden);   // #2121: before the router weight scales the rows
 
         }
 

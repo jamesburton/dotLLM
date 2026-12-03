@@ -236,9 +236,11 @@ internal sealed class VulkanLoraAdapter : IDisposable
         {
             if (region != LoraRegion.Any || !proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) continue;
             var parts = proj.Split('.');   // mlp.experts.{e}.{kind}
-            if (parts.Length != 4 || !int.TryParse(parts[2], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int expert))
-                throw new ArgumentException($"LoRA expert site '{proj}' is not mlp.experts.{{j}}.{{gate,up,down}}_proj.");
+            if (parts.Length != 4 || !int.TryParse(parts[2], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int expert)
+                || expert.ToString(System.Globalization.CultureInfo.InvariantCulture) != parts[2])
+                throw new ArgumentException($"LoRA expert site '{proj}' is not mlp.experts.{{j}}.{{gate,up,down}}_proj (canonical decimal index).");
             if (!groups.TryGetValue((layer, parts[3]), out var list)) groups[(layer, parts[3])] = list = new();
+            if (list.Any(e => e.Expert == expert)) throw new ArgumentException($"LoRA layer {layer}: duplicate expert {expert} for '{parts[3]}'.");   // a duplicate would silently overwrite its slot
             list.Add((expert, w));
         }
         foreach (var ((layer, kind), list) in groups)
@@ -247,8 +249,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
             if (list.Any(e => e.W.InputDim != inDim || e.W.OutputDim != outDim))
                 throw new ArgumentException($"LoRA layer {layer} '{kind}' experts do not share one shape.");
             long bPer = (long)rank * inDim, aPer = (long)outDim * rank;
-            var bAll = new float[bPer * list.Count];
-            var aAll = new float[aPer * list.Count];
+            var pool = ArrayPool<float>.Shared;
+            float[] bAll = pool.Rent(checked((int)(bPer * list.Count)));
+            float[] aAll = pool.Rent(checked((int)(aPer * list.Count)));
             var slotOf = new int[numExperts];
             Array.Fill(slotOf, -1);
             for (int slot = 0; slot < list.Count; slot++)
@@ -261,23 +264,25 @@ internal sealed class VulkanLoraAdapter : IDisposable
                 else DequantAndScale((void*)w.AHandle, w.ResolvedAWeightDType, rank, outDim, 1.0f, aSpan);
             }
             VulkanDevice.Buffer? b = null, a = null, s = null;
+            int bLen = (int)(bPer * list.Count), aLen = (int)(aPer * list.Count);
             try
             {
                 if (format == FactorFormat.F32)
                 {
-                    b = device.AllocateDeviceLocal(bAll.Length * (long)sizeof(float)); UploadF32ToDeviceLocal(device, bAll, b);
-                    a = device.AllocateDeviceLocal(aAll.Length * (long)sizeof(float)); UploadF32ToDeviceLocal(device, aAll, a);
+                    b = device.AllocateDeviceLocal(bLen * (long)sizeof(float)); UploadF32ToDeviceLocal(device, bAll.AsSpan(0, bLen), b);
+                    a = device.AllocateDeviceLocal(aLen * (long)sizeof(float)); UploadF32ToDeviceLocal(device, aAll.AsSpan(0, aLen), a);
                 }
                 else
                 {
-                    var bBytes = Narrow(bAll, format); b = device.AllocateDeviceLocal(bBytes.Length); UploadBytes(device, bBytes, b);
-                    var aBytes = Narrow(aAll, format); a = device.AllocateDeviceLocal(aBytes.Length); UploadBytes(device, aBytes, a);
+                    var bBytes = Narrow(bAll.AsSpan(0, bLen), format); b = device.AllocateDeviceLocal(bBytes.Length); UploadBytes(device, bBytes, b);
+                    var aBytes = Narrow(aAll.AsSpan(0, aLen), format); a = device.AllocateDeviceLocal(aBytes.Length); UploadBytes(device, aBytes, a);
                 }
                 s = device.AllocateDeviceLocal(slotOf.Length * (long)sizeof(int));
                 using (var staging = device.Allocate(slotOf.Length * (long)sizeof(int)))
                     device.UploadToDeviceLocal(System.Runtime.InteropServices.MemoryMarshal.AsBytes(slotOf.AsSpan()), staging, s);
             }
             catch { b?.Dispose(); a?.Dispose(); s?.Dispose(); throw; }
+            finally { pool.Return(bAll); pool.Return(aAll); }
             packed[(layer, kind)] = new PackedExperts(b, a, s, inDim, outDim, rank, numExperts, list.Count);
         }
     }

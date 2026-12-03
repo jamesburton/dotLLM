@@ -13,7 +13,7 @@ namespace DotLLM.Vulkan;
 /// the shared-expert gate vector and anything else is refused whole before any device work. Factors are resident as F16 (BF16 / F32 by <c>DOTLLM_VK_LORA_FACTORS</c>) with
 /// <c>alpha / rank</c> folded into <c>B</c>, widened in registers, F32 accumulate; the delta of a token-level site is the two-dispatch fused kernel of the dense hybrid
 /// (<see cref="LoraDeltaGemvFusedF32Kernel"/>, F32 stage-1 tmp by default, BF16 opt-in behind <c>storageBuffer16BitAccess</c>) and the delta of an expert site is the indexed
-/// kernel (<see cref="MoeIndexedLoraDeltaW16Kernel"/>; the F32-factor control uses <see cref="MoeIndexedLoraDeltaF32Kernel"/>), both recorded in the same command buffer right after
+/// kernel (<see cref="MoeIndexedLoraDeltaW16Kernel"/>: one packed factor buffer and one dispatch per (layer, projection); F16, BF16 or the F32-factor control), both recorded in the same command buffer right after
 /// the base projection. The packed expert and projection weights are never merged or expanded.
 /// <para>
 /// While an adapter is active, every route that has no delta hook is bypassed to one that has, never silently skipped: the single-token fused decode command buffer
@@ -91,11 +91,16 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
             ?? throw new NotSupportedException($"Vulkan LoRA ({f} factors) needs the lora_delta_* shaders, which are missing from this build.");
     }
 
+    /// <summary>Descriptor sets cached by the LoRA delta kernels (test seam: an adapter switch must leave only the new adapter's).</summary>
+    internal int LoraCachedSets => _loraKernels.Sum(k => k?.CachedSets ?? 0) + (_moeLoraPacked?.CachedSets ?? 0);
+
+    /// <summary>Times the delta kernels' caches were reset because a different adapter became active (test seam).</summary>
+    internal int LoraCacheSwitchResets { get; private set; }
+
     private void InvalidateLoraCaches()
     {
         foreach (var k in _loraKernels) k?.InvalidateDescriptorCache();
         _moeLoraPacked?.InvalidateDescriptorCache();
-        _loraCachesFor = null;
     }
 
     /// <inheritdoc/>
@@ -130,10 +135,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
             _loraTmpBytes = neededBytes;
             changed = true;
         }
+        bool switched = _loraCachesFor is not null && !ReferenceEquals(_loraCachesFor, adapter);
         if (changed) { _kernels.InvalidateAll(); _iqF16Prefill?.InvalidateDescriptorCache(); InvalidateLoraCaches(); }   // a recycled buffer handle must not bind a stale set
         // The delta kernels' descriptor-set caches hold 1024 sets each and never evict (an overflow throws MID-forward, after the recurrent state advanced). One adapter's sites fit (admission
         // checks it); the sets of a previous adapter are dead weight, so switching adapters starts from empty caches (~4 cached adapters used to overflow them).
         if (!ReferenceEquals(_loraCachesFor, adapter)) { InvalidateLoraCaches(); _loraCachesFor = adapter; }
+        if (switched) LoraCacheSwitchResets++;
         _currentLora = vk;
         _currentLoraSource = adapter;
         try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState: null); }
@@ -230,11 +237,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     }
 
     /// <summary>
-    /// Records the delta of every routed expert <c>mlp.experts.{e}.{kind}</c> the adapter targets at <paramref name="layer"/> into the expanded rows <paramref name="y"/> (one
-    /// indexed dispatch per targeted expert; rows routed to other experts are untouched). <paramref name="x"/> is the F32 input of those rows (the broadcast activation for gate / up,
+    /// Records the delta of every routed expert <c>mlp.experts.{e}.{kind}</c> the adapter targets at <paramref name="layer"/> into the expanded rows <paramref name="y"/> (ONE
+    /// packed dispatch for all of them: the shader picks each row's expert; rows routed to other experts are untouched). <paramref name="x"/> is the F32 input of those rows (the broadcast activation for gate / up,
     /// the SwiGLU output for down).
     /// </summary>
-    private void ApplyExpertLoraVk(nint cmdBuf, int layer, string kind, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int rows, int inputDim, int outputDim, int numExperts)
+    private void ApplyExpertLoraVk(nint cmdBuf, int layer, string kind, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int rows, int inputDim, int outputDim)
     {
         if (_currentLora is not { } lora || LoraMut == LoraMutantVk.SkipExperts) return;
         if (lora.GetExperts(layer, kind) is not { } pe) return;

@@ -247,6 +247,57 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         Assert.Equal(2 * Fx.NumLayers * 3, dispatches);
     }
 
+    /// <summary>
+    /// A sparse adapted-expert subset in a non-index order through the whole model (slot != expert, unadapted experts between the adapted ones, numExperts below the model's expert count):
+    /// experts {3, 0} of the 4-expert fixture on layers 0 and 2, against the merged oracle. The kernel-level twin (<c>VulkanMoeIndexedLoraDeltaPackedKernelTests</c>) pins the slot table with
+    /// shader mutants; the all-experts model tests cannot see it (their slot table is the identity).
+    /// </summary>
+    [SkippableFact]
+    public void SparseExpertSubset_NonIndexOrder_MatchesTheMergedOracle()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var fx = Fx.Build(5);
+        var sites = new List<(int, string)>();
+        foreach (int layer in new[] { 0, 2 })
+            foreach (int e in new[] { 3, 0 })   // 3 first
+                foreach (string k in new[] { "gate_proj", "up_proj", "down_proj" }) sites.Add((layer, $"mlp.experts.{e}.{k}"));
+        using var adapter = Fx.BuildAdapter("sparse", sites, rank: 2, alpha: 4f, amplitude: 0.15f, narrowToF16: true);
+        float[] baseLogits = Gpu(fx, spv, null, true);
+        float[] merged = GpuMerged(adapter, spv, true);
+        float effect = MaxDiff(baseLogits, merged);
+        Assert.True(effect > EffectMin, $"effect {effect:E2}");
+        Assert.True(MaxDiff(merged, Gpu(fx, spv, adapter, true)) < MergeTol + EffectFrac * effect);
+    }
+
+    /// <summary>
+    /// A, then B, then A again on ONE model: each result equals a fresh-model run of that adapter, and the delta kernels' descriptor caches are reset by each switch (after B they hold only B's
+    /// sets, never A's plus B's: the caches never evict, so ~4 cached adapters used to overflow them).
+    /// </summary>
+    [SkippableFact]
+    public void AdapterSwitch_ResetsTheDeltaKernelCaches_AndEachAdapterMatchesAFreshModel()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var fx = Fx.Build(5);
+        using var a = Fx.BuildAdapter("A", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.1f, narrowToF16: true);
+        using var b = Fx.BuildAdapter("B", Fx.AllSites(false).Where(x => x.Layer < 2), rank: 3, alpha: 6f, seed: 31, amplitude: 0.15f, narrowToF16: true);
+        int freshB = 0, freshA = 0;
+        float[] fa = Gpu(fx, spv, a, false, inspect: m => freshA = m.LoraCachedSets);
+        float[] fb = Gpu(fx, spv, b, false, inspect: m => freshB = m.LoraCachedSets);
+        Assert.NotEqual(freshA, freshB);   // the two adapters need different numbers of sets, so "only B's" is observable
+        using var device = VulkanDevice.Create();
+        using var model = Build(fx, device, spv);
+        float[] Run(ILoraAdapter ad) { using ITensor t = model.Forward(Tok, Pos, -1, null, ad); return CopyAll(t); }
+        float[] a1 = Run(a);
+        Assert.Equal(freshA, model.LoraCachedSets);
+        float[] b1 = Run(b);
+        Assert.Equal(freshB, model.LoraCachedSets);   // A's sets were dropped by the switch, not kept next to B's
+        float[] a2 = Run(a);
+        Assert.Equal(freshA, model.LoraCachedSets);
+        Assert.Equal(2, model.LoraCacheSwitchResets);
+        Assert.True(MaxDiff(a1, fa) < 1e-4f && MaxDiff(b1, fb) < 1e-4f && MaxDiff(a2, fa) < 1e-4f, "an adapter's output after a switch differs from a fresh model's");
+        Assert.True(MaxDiff(a1, b1) > EffectMin);
+    }
+
     /// <summary>An adapter with more sites than one delta kernel's descriptor cache holds is refused at admission (nothing run), never failed mid-forward.</summary>
     [SkippableFact]
     public void AnAdapterBeyondTheDescriptorBudget_IsRefusedAtAdmission()

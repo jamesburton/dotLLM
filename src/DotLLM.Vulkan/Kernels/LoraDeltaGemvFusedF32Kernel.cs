@@ -157,6 +157,9 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
         return Create(device, spvDir, fmt, tmpBf16);
     }
 
+    /// <summary>Descriptor sets currently cached across both stages (test / admission seam).</summary>
+    internal int CachedSets => _descriptorCacheB.Count + _descriptorCacheA.Count;
+
     /// <summary>Drops every cached descriptor set; call when scratch buffers have been re-allocated.</summary>
     internal void InvalidateDescriptorCache()
     {
