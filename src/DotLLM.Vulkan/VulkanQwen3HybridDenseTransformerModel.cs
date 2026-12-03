@@ -653,7 +653,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         // Longer prefills pack layers into submissions up to a GPU-time budget (issue #1100; see SubmitSchedule).
         int kvEnd = kvCache is VulkanNemotronHKvCache ? VulkanNemotronHKvCache.PositionsEnd(positions) : seqLen;
         var schedule = BeginSubmitSchedule(seqLen,
-            VulkanPrefillSubmitBudget.AttentionGflops(VulkanPrefillSubmitBudget.EffectiveRows(seqLen), kvEnd, numHeads, headDim));
+            VulkanPrefillSubmitBudget.AttentionGflops(VulkanPrefillSubmitBudget.EffectiveRows(seqLen), kvEnd, numHeads, headDim), slicesMixer: true);
         bool fuse = schedule.Fuse;
         bool open = false;   // a command buffer is currently being recorded (not yet submitted)
         VulkanMtpState? mtpCapture = _mtpHead is not null ? mtpState as VulkanMtpState : null;
@@ -1676,13 +1676,15 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
                 }
                 KernelSupport.TransferToComputeBarrier(cmdBuf);
 
-                nint batchCmd = cmdBuf;   // the fused batch forward never slices (its GEMMs run over the stacked rows)
+                // The fused batch never slices its mixer (sliceProj stays false, so nothing submits mid-layer there and batchCmd cannot change); its FFN does slice.
+                nint batchCmd = cmdBuf;
                 if (kinds[layer] == HybridLayerKind.GatedDeltaNet)
                     RecordGdnLayer(ref batchCmd, layer, layerBuf.Gdn!.Value, len, eps, gdnCaches[i],
                         projectionsDone: gdnStacked, skipOutProj: gdnStacked);
                 else
                     RecordFullAttnLayer(ref batchCmd, layer, layerBuf.Attention!.Value, len, r.Positions.Span,
                         numHeads, numKvHeads, headDim, r.KvCache);
+                System.Diagnostics.Debug.Assert(batchCmd == cmdBuf, "the fused batch mixer must not submit mid-layer");
 
                 KernelSupport.ComputeToTransferBarrier(cmdBuf);
                 if (gdnStacked)
@@ -3110,7 +3112,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     internal long Ptq1GemmSliceSubmissions { get; private set; }
 
     /// <summary>
-    /// Records one FFN projection. An untiled PTQ1_0 GEMM over more than <see cref="Ptq1GemmRowsPerSubmit"/> rows is split into token slices, one submission each
+    /// Records one FFN or token-mixer projection. An untiled PTQ1_0 GEMM over more than <see cref="Ptq1GemmRowsPerSubmit"/> rows is split into token slices, one submission each
     /// (submitted, waited on and re-opened between slices; <paramref name="cmdBuf"/> is updated), exactly like the split LM head. Tokens are independent and every
     /// slice runs the arm the WHOLE problem selects, so the result is bit-identical to the unsplit GEMM. Everything else is <see cref="RecordMatmul"/>.
     /// </summary>
@@ -3131,8 +3133,8 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         if (Ptq1PrefillPolicy.WarnsUnslicedMixer(seqLen)) WarnUnslicedMixer(seqLen);
         foreach ((int r0, int len) in Ptq1PrefillPolicy.GemmSlices(seqLen, per))
         {
-            // Submit what is already recorded before the first slice too (the layer's token mixer, or the previous projection's last slice): measured at
-            // 1024 rows the mixer alone is ~0.6 s, so a slice riding in its submission pushed it toward the limit.
+            // Submit what is already recorded before the first slice too (the norm / scan / attention before this projection, or the previous projection's last
+            // slice), so a slice never rides in a submission that already holds other work.
             if (r0 == 0) SubmitAndReopen(ref cmdBuf);
             _kernels.MatMulPTQ1_0Gemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen, tokenBase: r0, tokenCount: len);
             if (r0 + len >= seqLen) break;

@@ -110,10 +110,10 @@ internal static class Ptq1PrefillPolicy
     internal static int GemmSliceCount(int rows, int sliceRows) => sliceRows <= 0 ? 1 : (rows + sliceRows - 1) / sliceRows;
 
     /// <summary>
-    /// Whether every layer of a forward over <paramref name="rows"/> rows must be its own submission because its FFN GEMMs are sliced across submissions:
+    /// Whether every layer of a forward over <paramref name="rows"/> rows must be its own submission because its FFN (every forward) or token-mixer (main forward) projections are sliced across submissions:
     /// the budget's layer packing and its rate fit assume a layer is one submission, which a mid-layer submit breaks.
     /// </summary>
-    /// <param name="hasPtq1Ffn">The model keeps its FFN projections (the only sliced GEMMs) packed as PTQ1_0; a PTQ1_0 LM head alone does not slice layers.</param>
+    /// <param name="hasPtq1Ffn">This forward slices at least one packed PTQ1_0 FFN or mixer projection; a PTQ1_0 LM head alone does not slice layers.</param>
     /// <param name="configured">Rows per submission wanted (0 = never split).</param>
     /// <param name="tiledAvailable">The tiled pipeline can run on this device.</param>
     /// <param name="rows">Rows in the forward.</param>

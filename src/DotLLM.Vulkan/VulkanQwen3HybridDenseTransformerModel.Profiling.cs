@@ -76,26 +76,42 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
 
     private bool? _hasPtq1;
 
-    /// <summary>True when any layer's FFN or token-mixer projection is kept packed as PTQ1_0 (the GEMMs <see cref="RecordSlicedMatmul"/> slices).</summary>
-    private bool HasPtq1Sliced
+    /// <summary>True when any layer's FFN gate, up or down projection is kept packed as PTQ1_0 (the GEMMs <see cref="RecordSlicedMatmul"/> slices in every forward, fused batch included).</summary>
+    private bool HasPtq1Ffn
     {
         get
         {
-            if (_hasPtq1Sliced is { } known) return known;
+            if (_hasPtq1Ffn is { } known) return known;
             bool has = false;
             foreach (var l in _weights.Layers)
-            {
-                if (l.Ffn.GateDeviceQuantType == QuantizationType.PTQ1_0 || l.Ffn.DownDeviceQuantType == QuantizationType.PTQ1_0 || l.Ffn.UpDeviceQuantType == QuantizationType.PTQ1_0
-                    || (l.Gdn is { } g && (g.QkvDeviceQuantType == QuantizationType.PTQ1_0 || g.GateDeviceQuantType == QuantizationType.PTQ1_0 || g.OutDeviceQuantType == QuantizationType.PTQ1_0))
-                    || (l.Attention is { } a && (a.QDeviceQuantType == QuantizationType.PTQ1_0 || a.KDeviceQuantType == QuantizationType.PTQ1_0 || a.VDeviceQuantType == QuantizationType.PTQ1_0 || a.ODeviceQuantType == QuantizationType.PTQ1_0)))
-                { has = true; break; }
-            }
-            _hasPtq1Sliced = has;
+                if (l.Ffn.GateDeviceQuantType == QuantizationType.PTQ1_0 || l.Ffn.DownDeviceQuantType == QuantizationType.PTQ1_0 || l.Ffn.UpDeviceQuantType == QuantizationType.PTQ1_0) { has = true; break; }
+            _hasPtq1Ffn = has;
             return has;
         }
     }
 
-    private bool? _hasPtq1Sliced;
+    private bool? _hasPtq1Ffn;
+
+    /// <summary>True when any layer's token-mixer projection (GDN qkv/gate/alpha/beta/out, attention q/k/v/o) is kept packed as PTQ1_0 (sliced by the main forward only, #2123).</summary>
+    private bool HasPtq1Mixer
+    {
+        get
+        {
+            if (_hasPtq1Mixer is { } known) return known;
+            bool has = false;
+            foreach (var l in _weights.Layers)
+            {
+                if ((l.Gdn is { } g && (g.QkvDeviceQuantType == QuantizationType.PTQ1_0 || g.GateDeviceQuantType == QuantizationType.PTQ1_0 || g.AlphaDeviceQuantType == QuantizationType.PTQ1_0
+                        || g.BetaDeviceQuantType == QuantizationType.PTQ1_0 || g.OutDeviceQuantType == QuantizationType.PTQ1_0))
+                    || (l.Attention is { } a && (a.QDeviceQuantType == QuantizationType.PTQ1_0 || a.KDeviceQuantType == QuantizationType.PTQ1_0 || a.VDeviceQuantType == QuantizationType.PTQ1_0 || a.ODeviceQuantType == QuantizationType.PTQ1_0)))
+                { has = true; break; }
+            }
+            _hasPtq1Mixer = has;
+            return has;
+        }
+    }
+
+    private bool? _hasPtq1Mixer;
 
     private static int s_mixerWarned;
 
@@ -191,11 +207,12 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     /// </summary>
     /// <param name="rows">Rows in the forward.</param>
     /// <param name="attentionGflopsPerLayer">Attention work of one attention layer.</param>
+    /// <param name="slicesMixer">The forward slices its token-mixer projections too (the main forward; the fused batch does not).</param>
     /// <returns>The schedule.</returns>
-    private SubmitSchedule BeginSubmitSchedule(int rows, double attentionGflopsPerLayer)
+    private SubmitSchedule BeginSubmitSchedule(int rows, double attentionGflopsPerLayer, bool slicesMixer = false)
     {
         // #2109: sliced FFN GEMMs submit mid-layer, which the budget's layer packing and rate fit cannot model: one layer per submission.
-        int fixedLayers = !FuseForwardEnabled || _prof is not null || Ptq1PrefillPolicy.LayerPerSubmission(HasPtq1Sliced,
+        int fixedLayers = !FuseForwardEnabled || _prof is not null || Ptq1PrefillPolicy.LayerPerSubmission(HasPtq1Ffn || (slicesMixer && HasPtq1Mixer),
                 VulkanQwen3HybridDenseTransformerModel.Ptq1GemmRowsPerSubmit, Ptq1TiledGemm, rows,
                 DotLLM.Vulkan.Kernels.MatMulPTQ1_0GemmF32Kernel.TiledMinTokens) ? 1
             : Ptq1PrefillPolicy.FuseAllLayers(rows, FuseMaxSeqLen, HasPtq1Projections, Ptq1TiledGemm) ? int.MaxValue
