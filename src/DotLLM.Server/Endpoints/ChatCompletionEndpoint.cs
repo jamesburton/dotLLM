@@ -209,14 +209,8 @@ public static class ChatCompletionEndpoint
         if (state.DiffusionGenerator is { } diffusionGenerator)
         {
             if (keepAlive is not null) await keepAlive.StopAsync();
-            // #2108: the diffusion route never hands the adapter to the generator, so admitting it would answer from the base model.
-            if (adapter is not null)
-            {
-                await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(
-                    "Diffusion models do not apply LoRA adapters; remove lora_adapter (the request would otherwise silently run the base model).",
-                    param: "lora_adapter", code: DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode), keepAlive);
-                return;
-            }
+            // #2143: the adapter rides every denoise forward (and the prompt-KV prefill / decode when enabled). A model that cannot
+            // apply it was already refused at admission above (LoraEndpoints.Resolve: 400 lora_not_supported), never run as the base model.
             // Per-request diffusion overrides (canvas length / steps / temperature schedule) build a
             // fresh generator over the same model with a tweaked DiffusionConfig; absent overrides reuse
             // the load-time generator (verified DiffusionConfig defaults). max_tokens → target length.
@@ -231,10 +225,10 @@ public static class ChatCompletionEndpoint
 
             if (request.Stream)
                 await HandleDiffusionStreamingAsync(request, effective, state, httpContext,
-                    prompt, effectiveMaxTokens, requestId, modelId, ct);
+                    prompt, effectiveMaxTokens, requestId, modelId, ct, adapter);
             else
                 await HandleDiffusionNonStreamingAsync(request, effective, state, httpContext,
-                    prompt, effectiveMaxTokens, requestId, modelId, ct);
+                    prompt, effectiveMaxTokens, requestId, modelId, ct, adapter);
             return;
         }
 
@@ -917,12 +911,13 @@ public static class ChatCompletionEndpoint
     /// </summary>
     /// <returns>The completed diffusion result.</returns>
     internal static DiffusionResult RunDiffusionStreaming(
-        DiffusionTextGenerator generator, string prompt, int targetLength, List<string> deltas)
+        DiffusionTextGenerator generator, string prompt, int targetLength, List<string> deltas,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         string emittedForCanvas = string.Empty;
         int lastCanvasIndex = -1;
 
-        return generator.Generate(prompt, targetLength: targetLength, onCanvasStep: snapshot =>
+        return generator.Generate(prompt, targetLength: targetLength, adapter: adapter, onCanvasStep: snapshot =>
         {
             if (snapshot.CanvasIndex != lastCanvasIndex)
             {
@@ -955,12 +950,13 @@ public static class ChatCompletionEndpoint
         string prompt,
         int targetLength,
         string requestId, string modelId,
-        CancellationToken ct)
+        CancellationToken ct,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         DiffusionResult? result = null;
         await state.ExecuteAsync(() =>
         {
-            result = generator.Generate(prompt, targetLength: targetLength);
+            result = generator.Generate(prompt, targetLength: targetLength, adapter: adapter);
             return Task.CompletedTask;
         }, ct);
 
@@ -1006,7 +1002,8 @@ public static class ChatCompletionEndpoint
         string prompt,
         int targetLength,
         string requestId, string modelId,
-        CancellationToken ct)
+        CancellationToken ct,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         httpContext.Response.ContentType = "text/event-stream";
         httpContext.Response.Headers.CacheControl = "no-cache";
@@ -1028,7 +1025,7 @@ public static class ChatCompletionEndpoint
         DiffusionResult? result = null;
         await state.ExecuteAsync(() =>
         {
-            result = RunDiffusionStreaming(generator, prompt, targetLength, deltas);
+            result = RunDiffusionStreaming(generator, prompt, targetLength, deltas, adapter);
             return Task.CompletedTask;
         }, ct);
 
