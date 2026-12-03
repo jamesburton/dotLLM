@@ -560,9 +560,9 @@ internal sealed class PerplexityCommand : AsyncCommand<PerplexityCommand.Setting
         {
             if (loraSpecs.Length > 0)
             {
-                // A model that does not apply runtime adapters would silently score the BASE (or throw): refuse it by the same capability the server uses.
-                if (!DotLLM.Server.ServerStartup.ModelAppliesRuntimeAdapters(model))
-                    throw new NotSupportedException($"The {model.GetType().Name} ({config.Architecture}) does not apply runtime LoRA adapters on this device; --lora / an adapter --variant would score the base model.");
+                // A model that does not apply runtime adapters would silently score the BASE: refuse it by the model's own capability (#2108), one line, before any adapter file is read.
+                if (!model.SupportsRuntimeLora)
+                    throw new DotLLM.Core.Lora.LoraNotSupportedException(model.GetType());
                 var stack = new List<(DotLLM.Core.Lora.ILoraAdapter adapter, float weight)>();
                 for (int li = 0; li < loraSpecs.Length; li++)
                 {
@@ -577,6 +577,7 @@ internal sealed class PerplexityCommand : AsyncCommand<PerplexityCommand.Setting
                     ? (stack[0].weight == 1f ? stack[0].adapter : new DotLLM.Core.Lora.ScaledLoraAdapter(stack[0].adapter, stack[0].weight))
                     : DotLLM.Core.Lora.LoraComposer.Compose(stack, config);
                 if (scoreAdapter is not null && stack.Count > 1) adapterOwners.Add(scoreAdapter);
+                DotLLM.Core.Lora.LoraAdmission.EnsureSupported(model, scoreAdapter);   // per-adapter sites / shapes (#2108): the adapter must apply WHOLE
                 AnsiConsole.MarkupLine($"[yellow]Scoring with LoRA adapter(s): {string.Join(", ", loraSpecs.Select(x => Markup.Escape(x)))} (runtime delta, not merged)[/]");
             }
         }

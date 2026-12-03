@@ -1307,6 +1307,13 @@ public static class ServerStartup
             adapter.Dispose();
             throw new InvalidServerOptionException($"The LoRA adapter '{Path.GetFileName(path)}' of variant '{spec}' is incompatible with this base model.");
         }
+        // The narrow type list above is the set an adapter VARIANT is verified on (the recurrent Qwen3.5 hybrid); the general admission (#2108) must hold as well.
+        try { LoraAdmission.EnsureSupported(model, adapter); }
+        catch (Exception ex) when (ex is LoraNotSupportedException or NotSupportedException or ArgumentException)
+        {
+            adapter.Dispose();
+            throw new InvalidServerOptionException($"The LoRA adapter '{Path.GetFileName(path)}' of variant '{spec}' cannot be applied by this model: {ex.Message}");
+        }
         return scale == 1f ? adapter : new ScaledLoraAdapter(adapter, scale);
     }
 

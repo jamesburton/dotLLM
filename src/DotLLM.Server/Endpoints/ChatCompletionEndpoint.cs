@@ -100,9 +100,9 @@ public static class ChatCompletionEndpoint
         {
             adapter = LoraEndpoints.Resolve(request.LoraAdapter, state);
         }
-        catch (LoraAdapterNotFoundException ex)
+        catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException)
         {
-            await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter"), keepAlive);
+            await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter", code: ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : null), keepAlive);
             return;
         }
 
@@ -207,6 +207,14 @@ public static class ChatCompletionEndpoint
         if (state.DiffusionGenerator is { } diffusionGenerator)
         {
             if (keepAlive is not null) await keepAlive.StopAsync();
+            // #2108: the diffusion route never hands the adapter to the generator, so admitting it would answer from the base model.
+            if (adapter is not null)
+            {
+                await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(
+                    "Diffusion models do not apply LoRA adapters; remove lora_adapter (the request would otherwise silently run the base model).",
+                    param: "lora_adapter", code: DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode), keepAlive);
+                return;
+            }
             // Per-request diffusion overrides (canvas length / steps / temperature schedule) build a
             // fresh generator over the same model with a tweaked DiffusionConfig; absent overrides reuse
             // the load-time generator (verified DiffusionConfig defaults). max_tokens → target length.

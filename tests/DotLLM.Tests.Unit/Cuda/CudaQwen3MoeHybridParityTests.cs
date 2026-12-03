@@ -289,6 +289,53 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
         AssertLogitsMatch(cpuDecode, cudaDecode);
     }
 
+    // ─── #2089: GDN gate BF16 narrowing ─────────────────────────────────────────
+
+    /// <summary>
+    /// <c>DOTLLM_CUDA_GDN_GATE_BF16_NARROW=1</c> stores exactly-BF16 F32 gates as BF16 and widens them back per call, so the logits must be bit-identical
+    /// to the F32 route. Also pins that the narrowing really engaged (a stderr line is logged from the widening scratch) and that a gate that is NOT
+    /// exactly BF16 stays F32 (logits unchanged and no widening log).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CudaForward_GdnGateBf16Narrowing_IsBitIdenticalToF32Route(bool exactBf16Gates)
+    {
+        Skip.IfNot(IsCudaDriverPresent(), "No CUDA GPU available");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir == null, "PTX files not found");
+
+        int[] tokenIds = [5, 0, 3, 7];
+        int[] positions = [0, 1, 2, 3];
+        using var fixture = CudaQwen3MoeHybridFixture.Build(seed: 23);
+        if (exactBf16Gates) fixture.MaskGatesToExactBf16();
+
+        bool saved = CudaQwen3MoeHybridTransformerModel.GdnGateBf16NarrowEnabled;
+        var savedErr = Console.Error;
+        float[] f32Route, narrowed;
+        string log;
+        try
+        {
+            CudaQwen3MoeHybridTransformerModel.GdnGateBf16NarrowEnabled = false;
+            f32Route = RunCudaPrefillLastRow(fixture, tokenIds, positions, ptxDir!, useKvCache: true);
+
+            CudaQwen3MoeHybridTransformerModel.GdnGateBf16NarrowEnabled = true;
+            var sw = new StringWriter();
+            Console.SetError(sw);
+            narrowed = RunCudaPrefillLastRow(fixture, tokenIds, positions, ptxDir!, useKvCache: true);
+            log = sw.ToString();
+        }
+        finally
+        {
+            Console.SetError(savedErr);
+            CudaQwen3MoeHybridTransformerModel.GdnGateBf16NarrowEnabled = saved;
+        }
+
+        Assert.Equal(exactBf16Gates, log.Contains("GDN gates are stored BF16", StringComparison.Ordinal));
+        for (int c = 0; c < f32Route.Length; c++)
+            Assert.Equal(BitConverter.SingleToUInt32Bits(f32Route[c]), BitConverter.SingleToUInt32Bits(narrowed[c]));
+    }
+
     // ─── Shared helpers ─────────────────────────────────────────────────────────
 
     private static float[] RunCpuPrefillLastRow(
@@ -382,7 +429,7 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
     /// state the caller retains ownership of the input pointers, so both models can be
     /// constructed and disposed inside this fixture's lifetime.
     /// </remarks>
-    private sealed unsafe class CudaQwen3MoeHybridFixture : IDisposable
+    internal sealed unsafe class CudaQwen3MoeHybridFixture : IDisposable
     {
         private readonly List<nint> _allocs = new();
         public ModelConfig Config = null!;
@@ -391,10 +438,13 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
         public nint TokenEmbedPtr;
         public nint OutputWeightPtr;
 
+        /// <summary>The routed-expert intermediate width of this fixture (default 32 = hidden; the LoRA tests also build 48 so in/out dims differ, #2108).</summary>
+        private int _moeI = MoeIntermediate;
+
         public static CudaQwen3MoeHybridFixture Build(
-            int seed, float sharedGateAmplitude = 0.05f, bool gdnOnly = false)
+            int seed, float sharedGateAmplitude = 0.05f, bool gdnOnly = false, int moeIntermediate = MoeIntermediate)
         {
-            var b = new CudaQwen3MoeHybridFixture();
+            var b = new CudaQwen3MoeHybridFixture { _moeI = moeIntermediate };
             b.BuildInternal(seed, sharedGateAmplitude, gdnOnly);
             return b;
         }
@@ -428,7 +478,7 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
             {
                 NumExperts = NumExperts,
                 NumExpertsPerTok = NumExpertsPerTok,
-                MoeIntermediateSize = MoeIntermediate,
+                MoeIntermediateSize = _moeI,
                 NormTopKProb = true,
                 SharedExpertIntermediateSize = SharedIntermediate,
                 NumSharedExperts = 1,
@@ -492,6 +542,23 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
                     FullAttn = BuildFullAttn(rng),
                     Moe = BuildMoe(rng, sharedGateAmplitude),
                 };
+        }
+
+        /// <summary>#2089: clears the low 16 bits of every GDN alpha/beta gate so each value is exactly a BF16 widened by a shift (what Bonsai 2.5 ships as F32).</summary>
+        public void MaskGatesToExactBf16()
+        {
+            foreach (var layer in Layers)
+            {
+                if (layer.Gdn is not { } g) continue;
+                MaskLow16(g.AlphaWeight, g.AlphaInputDim * g.AlphaOutputDim);
+                MaskLow16(g.BetaWeight, g.BetaInputDim * g.BetaOutputDim);
+            }
+        }
+
+        private static void MaskLow16(nint p, int count)
+        {
+            uint* w = (uint*)p;
+            for (int i = 0; i < count; i++) w[i] &= 0xFFFF0000u;
         }
 
         private GdnTokenMixingWeights BuildGdn(Random rng)
@@ -568,9 +635,9 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
             var w3 = new nint[NumExperts];
             for (int e = 0; e < NumExperts; e++)
             {
-                w1[e] = AllocFloatsUniform(MoeIntermediate * HiddenSize, rng, 0.05f);
-                w2[e] = AllocFloatsUniform(HiddenSize * MoeIntermediate, rng, 0.05f);
-                w3[e] = AllocFloatsUniform(MoeIntermediate * HiddenSize, rng, 0.05f);
+                w1[e] = AllocFloatsUniform(_moeI * HiddenSize, rng, 0.05f);
+                w2[e] = AllocFloatsUniform(HiddenSize * _moeI, rng, 0.05f);
+                w3[e] = AllocFloatsUniform(_moeI * HiddenSize, rng, 0.05f);
             }
             nint[] sharedGate = [AllocFloatsUniform(SharedIntermediate * HiddenSize, rng, 0.05f)];
             nint[] sharedUp = [AllocFloatsUniform(SharedIntermediate * HiddenSize, rng, 0.05f)];
@@ -583,7 +650,7 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
                 numExperts: NumExperts,
                 numExpertsPerTok: NumExpertsPerTok,
                 hiddenSize: HiddenSize,
-                intermediateSize: MoeIntermediate,
+                intermediateSize: _moeI,
                 normTopKProb: true,
                 sharedGateProj: sharedGate,
                 sharedUpProj: sharedUp,

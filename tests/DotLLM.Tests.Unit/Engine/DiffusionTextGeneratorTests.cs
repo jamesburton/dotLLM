@@ -120,6 +120,29 @@ public sealed class DiffusionTextGeneratorTests : IDisposable
         Assert.Same(adapter, model.LastAdapter);
     }
 
+    /// <summary>
+    /// #2108 review B3: the prompt-KV fast path (<c>DiffusionPrefillPromptKv</c> / <c>DiffusionDecodeWithPromptKv</c>) never carries an adapter, so an adapter request must
+    /// take the unified forward, which does. The control run proves the stub model IS eligible for PKV (so a refusal-by-ineligibility cannot pass this test).
+    /// </summary>
+    [Fact]
+    public void Generate_WithAdapter_NeverTakesThePromptKvPath()
+    {
+        using var model = new ScriptedModel(VocabSize, ConfidentLogitsFor(7)) { PkvSupported = true };
+        var diffusion = new DiffusionConfig { CanvasLength = 4, MaxDenoisingSteps = 4, MaskTokenId = MaskTokenId };
+        var gen = new DiffusionTextGenerator(model, new StubTokenizer(), new EntropyBoundSampler(), diffusion, enablePromptKv: true);
+
+        gen.Generate([5, 5]);
+        Assert.True(model.PkvDecodeCalls > 0, "control: without an adapter this model must take the prompt-KV path");
+
+        int pkvBefore = model.PkvPrefillCalls + model.PkvDecodeCalls;
+        model.ForwardCountReset();
+        using var adapter = new FakeLoraAdapter();
+        gen.Generate([5, 5], adapter: adapter);
+        Assert.Equal(pkvBefore, model.PkvPrefillCalls + model.PkvDecodeCalls);   // not one more PKV call
+        Assert.True(model.ForwardCount > 0);
+        Assert.True(model.AllForwardsSawAdapter);                                  // every denoise step ran the unified forward WITH the adapter
+    }
+
     // ───────────────────────── Confidence early stop ─────────────────────────
 
     [Fact]
@@ -379,6 +402,21 @@ public sealed class DiffusionTextGeneratorTests : IDisposable
         public int FirstSeqLen { get; private set; } = -1;
         public ILoraAdapter? LastAdapter { get; private set; }
         public bool AllForwardsSawAdapter { get; private set; } = true;
+        public bool PkvSupported { get; init; }
+        public int PkvPrefillCalls { get; private set; }
+        public int PkvDecodeCalls { get; private set; }
+        public void ForwardCountReset() { ForwardCount = 0; AllForwardsSawAdapter = true; }
+
+        public bool SupportsDiffusionPromptKv => PkvSupported;
+
+        public void DiffusionPrefillPromptKv(ReadOnlySpan<int> promptTokens, ReadOnlySpan<int> positions, DiffusionPromptKvStore store)
+            => PkvPrefillCalls++;
+
+        public ITensor DiffusionDecodeWithPromptKv(ReadOnlySpan<int> canvasTokens, ReadOnlySpan<int> positions, int deviceId, DiffusionPromptKvStore store)
+        {
+            PkvDecodeCalls++;
+            return Build(canvasTokens.Length);
+        }
 
         public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
             => Build(tokenIds.Length);

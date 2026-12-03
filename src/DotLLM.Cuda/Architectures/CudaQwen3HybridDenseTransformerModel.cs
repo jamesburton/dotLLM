@@ -42,6 +42,9 @@ namespace DotLLM.Cuda.Architectures;
 /// </remarks>
 public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel, IContextLimitable, IRecurrentPrefixSnapshotProvider, DotLLM.Core.Diagnostics.IHiddenStateTapHost, ICudaResidualModifierHost
 {
+    /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
+    public bool SupportsRuntimeLora => true;
+
     /// <summary>Optional PostLayer residual modifier (#1919): called on the F32 HiddenState after every layer's closing add; a set modifier bypasses the decode graph. Null costs one branch per layer.</summary>
     public ICudaResidualModifier? ResidualModifier { get; set; }
 
@@ -5696,12 +5699,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// <summary>True when narrowing is enabled and BOTH gates are F32 tensors whose every value is exactly BF16 (and whose row length is even).</summary>
     private static bool CanNarrowGatePair(GgufDataBase dataBase, GgufTensorDescriptor alpha, GgufTensorDescriptor beta)
     {
+        static GdnGateNarrowing.GateTensor Of(GgufDataBase db, GgufTensorDescriptor d)
+            => GdnGateNarrowing.GateOf(d, GdnGateBf16NarrowEnabled ? db.Of(d) : 0);
         if (!GdnGateBf16NarrowEnabled) return false;
-        foreach (var d in new[] { alpha, beta })
-            if (d.QuantizationType != QuantizationType.F32 || (d.Shape[0] & 1) != 0
-                || !GdnGateNarrowing.IsExactlyBf16(dataBase.Of(d), d.Shape.ElementCount))
-                return false;
-        return true;
+        return GdnGateNarrowing.CanNarrowPair(true, Of(dataBase, alpha), Of(dataBase, beta));
     }
 
     /// <summary>Uploads an alpha/beta gate tensor; with <paramref name="narrow"/> (a checked, exactly-BF16 F32 tensor) the device copy is BF16.</summary>

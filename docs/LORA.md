@@ -94,6 +94,75 @@ Because the delta is linear, `LoraComposer.Compose` realises this by **rank-conc
 
 Constraints (current): stacked adapters must have **uniform site coverage** (every `(layer, projection)` targeted by one is targeted by all) and **F32 weights**. A single `--lora` bypasses composition entirely (so non-F32 single adapters are unaffected). GPU stacked-parity is validated by a separate env-gated test.
 
+## LoRA support matrix and the no-silent-drop rule (#2108)
+
+**Rule.** No model silently ignores an adapter. The adapter-aware `IModel.Forward` default (the 5-argument overload, which the 6- and 7-argument
+overloads, the mask overload and the default `ForwardBatch` all route through) used to forward to the adapter-less overload, so a model that
+overrode nothing ran the BASE model and returned plausible text from the wrong weights. It now throws `LoraNotSupportedException` (a
+`NotSupportedException`) on a non-null adapter. A model that applies adapters overrides the adapter-aware `Forward` and declares
+`IModel.SupportsRuntimeLora => true`; every other model refuses. `LoraAdmission.EnsureSupported` uses that flag to refuse **before any prefill**:
+
+| Surface | Behaviour on a model that cannot apply the adapter |
+|---|---|
+| Engine (`TextGenerator`) | throws `LoraNotSupportedException` before the prefill (no half-advanced KV cache). |
+| Server (`/v1/chat/completions`, `/v1/completions`, chunk-cache routes) | HTTP **400**, `error.type = invalid_request_error`, `error.code = lora_not_supported`, `error.param = lora_adapter`. No stack trace. |
+| CLI (`run --lora`) | one-line error on stderr, exit code 1, before any adapter file is read. This includes `--gpu-layers N --lora` on the Qwen3.5 hybrid, which used to surface an unhandled exception with a stack trace. |
+
+`LoraNeverSilentlyDroppedTests` enumerates every concrete `IModel` in the shipped assemblies by reflection, so a model added later is covered with no
+edit. Each model must either claim `SupportsRuntimeLora` AND override the adapter-aware `Forward`, or refuse a non-null adapter on every overload
+(5/6/7-argument, mask, `ForwardBatch`). The set of appliers is pinned: declaring support on a new model is a conscious change that must also update this table.
+
+**What applies, by model class and backend** (`applies` = adapter factors added after the base GEMM, never merged; `refuses` = `NotSupportedException`
+naming the model; **None** = the model has no implementation on that backend):
+
+| Model class (architectures) | CPU | CUDA | Vulkan |
+|---|---|---|---|
+| Dense host, plain GQA architectures (Llama, Mistral, Phi, Qwen, Granite with foldable scalars, BitNet, ...) on `TransformerModel`, `CudaTransformerModel`, `VulkanTransformerModel` | applies | applies | applies |
+| Dense host, MLA (DeepSeek-V2/V3, GLM-4.7-Flash) | applies q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o | applies the dense-FFN sites; any MLA attention entry is **refused** (no CUDA MLA hook) | applies q_a / q_b / q / kv_b / o; `kv_a_proj_with_mqa` is **refused** (no hook, the CPU applies it) and so is `kv_b_proj` on the absorbed path (kv_b is never materialised) |
+| Dense host, MoE FFN (Mixtral, QwenMoe, GraniteMoe, gpt-oss, GLM-4.5 MoE, MiMo, Flint, ...) | applies routed experts (a shared-expert target is **refused**) | applies q/k/v/o and the dense layers' gate/up/down; any routed-expert entry is **refused** (no CUDA expert hook) | applies routed experts (a shared-expert target or a dense gate/up/down on a MoE layer is **refused**); the grouped-MoE fast paths are bypassed while an adapter is active |
+| Dense host, Gemma / Gemma 2 / 3 | applies | **refuses** | applies |
+| Dense host, Gemma 4 and DiffusionGemma | applies | **refuses** | **refuses** (`RecordGemma4Attention` / `RecordGemma4Ffn` have no hook) |
+| Dense host, OLMo 2, SmolLM3, Granite with non-foldable scalars | applies | **refuses** (they run the F32 dense forward, which has no hook) | applies |
+| CUDA/CPU partial-offload split of the dense host (`HybridTransformerModel`, `--gpu-layers N`) | None | applies | None |
+| Qwen3.5+ dense hybrid (Bonsai 2 / 2.5) | applies | applies | applies |
+| Qwen3.5 / 3.6 MoE hybrid (`Qwen3MoeHybrid`) | applies routed-expert projections; any other target is refused whole (#2121) | applies routed-expert projections (same contract; build-verified, RTX 3060 run pending) | **refuses** |
+| Qwen 4 experimental (`Qwen4Exp`) | applies | None | **refuses** (CPU only, #845) |
+| Liquid LFM2-MoE (`Lfm2Moe`) | applies | **refuses** | **refuses** |
+| Liquid LFM3 | **refuses** | None | **refuses** |
+| Nemotron-H and Nemotron-H MoE | **refuses** | **refuses** | **refuses** |
+| Mamba-3 | **refuses** | **refuses** | **refuses** |
+| OVHcloud Olala | **refuses** | None | **refuses** |
+| Inkling 2 | **refuses** | None | **refuses** |
+| Qwen3.5 dense hybrid on a `--gpu-layers N` CUDA/CPU split (`HybridQwen3HybridDenseTransformerModel`) | None | **refuses** (run the model on one device) | None |
+| Multi-device pipeline (`CudaPipelineTransformerModel`, `VulkanPipelineTransformerModel`), `HybridVulkanCudaTransformerModel` | None | **refuses** | **refuses** |
+| Encoders (BERT / nomic-bert / EmbeddingGemma) | **refuses** | None | **refuses** |
+
+The dense GPU hosts decide **per site**, not per model. `CudaTransformerModel` applies q/k/v/o and dense gate/up/down; `RequireAdapterAcceptable` refuses, naming them, only the
+entries that have no hook (an MLA attention entry, a routed-expert or MoE-layer FFN entry, any other projection name), so an attention-only adapter still works on a Mixtral,
+QwenMoe, OLMoE or gpt-oss GGUF. Only the F32 dense forward (the Gemma family, OLMo 2, SmolLM3 and Granite with non-foldable scalars) has no hook at all, so it reports
+`SupportsRuntimeLora = false`; the uncached high-precision (IQ-quant) forward, which takes no KV cache, is refused per call (pass a cache). `VulkanTransformerModel` applies every
+layout except the Gemma 4 backbone (Gemma 4, DiffusionGemma). The server's diffusion route answers 400 `lora_not_supported` for an adapter, and the diffusion generator does not take
+the prompt-KV fast path while one is active. Which adapter *sites* a class applies is described per model in the sections above; the per-model (not per-site) gap is the set of
+sites a dense host has no hook for, listed here: CUDA MLA attention and CUDA routed experts, Vulkan Gemma 4 attention and FFN, and the Qwen3.5 MoE hybrid's non-expert targets (#2121).
+
+**Qwen3.5 / 3.6 MoE hybrid (CPU and CUDA).** Both apply the same contract (`Qwen3MoeHybridLora`): only the routed-expert projections
+`mlp.experts.{j}.{gate,up,down}_proj` carry an adapter, scale `alpha / rank`, the delta is added to each expert's gate and up GEMM output before SwiGLU and to its
+down GEMM output; the shared expert, router, GDN and attention are not adaptable. An adapter with ANY other entry is refused whole, before any compute, with a message
+naming every unsupported site and pointing at #2121 (LoRA on the non-expert targets). The CUDA model (`CudaMoeLoraHook`, `CudaQwen3MoeHybridTransformerModel.Lora.cs`)
+stages the factors as F16 and runs the fused low-rank kernel (`LaunchLoraDeltaF16`, #2110: widened in registers, F32 accumulate, **F32** stage-1 tmp by default, `DOTLLM_LORA_TMP=bf16`
+opts in, any other value is an error, same parser as the Qwen3.5 hybrid) per expert site after the base projection, so there is no F32 widen scratch (the #2097 interim sign-off does not apply here); the MoE layer takes the per-expert loop while
+an adapter is active (no device-routed decode, no bucketed prefill, no grouped GEMV; the packed expert weights are never expanded). This model has no decode CUDA graph, so there is no capture to key on
+the adapter. Verified by CUDA-vs-CPU parity, identity and mutants in `CudaQwen3MoeHybridLoraTests` on a square (hidden = MoE intermediate = 32) and a
+non-square (32 / 48) synthetic fixture, so a swapped in/out dim is detectable (the `SwapDims` mutant is equivalent on the square one); RTX 3060 run pending, not run on the dev host.
+
+**Known gaps.**
+
+1. LoRA on the GDN, attention and shared-expert targets of the qwen35moe models is not implemented on any backend (#2121); such an adapter is refused, not half applied.
+2. Vulkan qwen35moe refuses adapters (no Vulkan MoE LoRA path); Vulkan Gemma 4 refuses (no hook in its recorders).
+3. Known pre-existing bug, not changed here (#2124): the CPU `MoeSwiGluMlp` adds the per-expert down delta before the NVFP4 per-expert output scale, so the delta is scaled too (Vulkan is correct).
+4. Admission is per site on all three dense hosts: the CPU model refuses any projection name without an apply site (a shared-expert target, for one, which `MoeSwiGluMlp` used to skip silently),
+   the Vulkan model also checks layer layout, expert index and expert shape, and the absorbed-MLA `kv_b_proj` refusal at admission, so a server request gets 400 and the CLI one line instead of a mid-forward failure.
+
 ## Qwen4-Exp CPU path (#845)
 
 `Qwen4ExpTransformerModel` applies a runtime adapter (never merged) after the base GEMM of: QSA `q_proj` (the FUSED `[q | gate]` projection, `2*heads*headDim` wide), `k_proj`, `v_proj`, `o_proj`; Gated-DeltaNet `in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`, `out_proj`; and routed-expert `mlp.experts.{j}.{gate,up,down}_proj` (through the shared MoE kernel). The GDN factors must be expressed in the GGUF layout the model consumes (value heads tiled, like the converted base weights); the PEFT loader still only maps `self_attn`/`mlp` names, so GDN adapters are built programmatically until a converter exists. The shared expert, router, hyper-connection mixers, QSA indexer, n-gram (PLE) branch, embeddings and LM head are not adaptable: an adapter entry for any of them, for a name on the wrong layer kind, or with a wrong shape is rejected before any compute (`NotSupportedException` / `ArgumentException` naming the site). `ForwardBatch` honours each request's own adapter (requests run sequentially). Verified by comparing against the same checkpoint with the adapter merged into the weights (`Qwen4ExpLoraTests`).
@@ -132,18 +201,16 @@ message naming it: the image encoder never carries an adapter.
 rows run through the same adapted layers as text rows, so they get the delta (llama.cpp applies a context adapter to every row of the text graph; the mmproj encoder is a separate
 graph). A model that does not wire it (Inkling 2, which has no runtime LoRA at all, so its plain `Forward(adapter)` now throws too) refuses with a clear message instead of ignoring.
 MTP/DFlash are disabled while an adapter is active (their verify forwards carry none). Vulkan: rank <= 32 (fused delta kernel), factors stored **F16** on the device (`DOTLLM_VK_LORA_FACTORS=f32|f16|bf16`, default f16, anything else is an error; every other Vulkan model keeps F32 factors and the F32 kernels; the `lora_delta_*_w16` shaders widen in registers and
-accumulate in F32); the stacked batch forward refuses adapters; the F16-activation down-projection fast path is skipped. CUDA: factors resident as F16, widened per site into a small F32
-scratch for two F32 cuBLAS GEMMs (`CudaLoraWeightsF16`), the decode CUDA graph is off while an adapter is active. **CUDA status (RTX 3060, head 773fd90d):** image and text parity against CPU, null / zero-scale identity and the mutants pass; decode-graph bypass,
+accumulate in F32); the stacked batch forward refuses adapters; the F16-activation down-projection fast path is skipped. CUDA: factors resident as F16 (`CudaLoraWeightsF16`), applied by the fused kernel described below (#2110), the decode CUDA graph stays engaged. **CUDA status at the #2101 head 773fd90d (before #2110):** image and text parity against CPU, null / zero-scale identity and the mutants pass; decode-graph bypass,
 VRAM budget, the `CudaQwen3HybridDense*` regression suites and the CLI path are still pending. Both Vulkan `Forward(adapter)` and the
 `(adapter, mtp)` overloads apply the adapter (the plain overload once fell through to the `IModel` default, which drops it; found by the text-only Vulkan run).
 
 **Factor precision (precision rule 1; real adapter, image and text prompts, 5 stages each).** Device bytes for this adapter (128 sites, rank 1): F32 8,650,752 (8.25 MiB), F16 or BF16 4,325,376
-(4.12 MiB) on Vulkan; CUDA F16 4,325,376 plus a 139 KB widen scratch. Vulkan F16 vs Vulkan F32 factors: image max KL 7.8e-7 / max |dlogit| 1.4e-2, text 8.3e-8 / 2.8e-3; BF16: image 1.3e-6 / 1.3e-2,
-text 8.9e-7 / 5.4e-3 (F16 is the more accurate 16-bit format here; CUDA has only an F16 widen kernel). Against the CPU F32-factor reference the F16 run sits at the same distance as the F32 run
+(4.12 MiB) on Vulkan; CUDA F16 4,325,376 (at the #2101 head, plus a 139 KB widen scratch that #2110 removed). Vulkan F16 vs Vulkan F32 factors: image max KL 7.8e-7 / max |dlogit| 1.4e-2, text 8.3e-8 / 2.8e-3; BF16: image 1.3e-6 / 1.3e-2,
+text 8.9e-7 / 5.4e-3 (F16 is the more accurate 16-bit format here; CUDA stages F16 only). Against the CPU F32-factor reference the F16 run sits at the same distance as the F32 run
 (image 6.9e-4 vs 6.7e-4, text 2.0e-4 vs 1.9e-4; the no-adapter Vulkan-vs-CPU baseline is 6.6e-4). The CPU path now also stores F16 factors (widened per call into a transient per-site buffer, F32 accumulate). Its measured cost against the CPU F32-factor control: F16 image KL 8.3e-4 /
 max |dlogit| 0.31, BF16 1.2e-3 / 0.36, text F16 8.0e-4 / 0.29, BF16 2.9e-4 / 0.15 (larger than the Vulkan figures for the same narrowing and not explained; both stay well under the 3e-3 vision bound).
-**CUDA** cannot use `cublasGemmEx` with F16 A/B against the F32 activations (mixed A/B types are not supported), so each adapted site widens its two F16 factors into an F32 scratch before the F32 GEMMs:
-the scratch is `2 * rank * max(in, out) * 4` bytes (139 KB for this rank-1 adapter, 2.2 MB at rank 16), reallocated only on growth, and re-widened each forward; flagged for sign-off.
+**CUDA** (#2110): the F32-activation hybrid reads the F16 factors directly in a fused low-rank kernel (`native/kernels/lora_delta_f16.cu`: `lora_delta_b_reduce_f16` then `lora_delta_a_apply_f16`), widening in registers with F32 accumulation, any rank, 4 token rows per block. There is no per-site F32 widen scratch (the #2097 interim sign-off is retired); the only scratch is `tmp[rows, rank]`, the stage-1 partial between the two launches (F32 would be `rows * rank * 4` bytes: 4 B at decode with rank 1, 128 B at rank 32, 512 KB for a 4096-row prefill at rank 32). `tmp` is stored as **F32** by default (decided 2026-12-02, a measured precision-rule-1 exception, [PRECISION.md E22](PRECISION.md)): `rows * rank * 4` bytes, at most 512 KB, no speed cost (CUDA decode with an adapter 33.7 vs 33.6 tok/s F32 vs BF16). BF16 `tmp` is an opt-in (`DOTLLM_LORA_TMP=bf16`; round to nearest even, widened on read, F32 accumulate; the Vulkan `_w16t` shaders also need `storageBuffer16BitAccess`) because it is measurably lossy for cancelling adapters like this one: CUDA BF16 vs F32 tmp max KL 1.1e-3 (image) / 2.1e-3 (text), max |dlogit| 0.47 / 0.39; the CPU reference with the same rounding gives 3.4e-4 / 0.30; Vulkan measured 1.1e-7 .. 2.8e-6 on the same adapter, an unexplained outlier (tracked in a separate issue). The launches are stream-ordered with no allocation or sync, so the decode CUDA graph stays engaged under an adapter: the trunk is captured per step with the adapter's factor pointers baked in, and the step captured ahead is keyed on the adapter identity and `DeviceAllocEpoch` (bumped on re-staging or scratch growth), so a graph never replays under another adapter or none.
 
 **Stacking and weights.** `--lora a.gguf --lora b.gguf` composes by rank concatenation; the composer widens F16 / BF16 factors (the GGUF loader narrows F32 to F16) into its F32 composite. A single `--lora path=weight` wraps the adapter in
 `ScaledLoraAdapter` (alpha x weight, factors and the CPU stage-2 cache shared); every uploader and validator walks `EnumerateWeights()`, never a name list, so a wrapped adapter loses no site (a name scan once dropped

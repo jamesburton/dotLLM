@@ -35,6 +35,7 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
         public long ComputeMemoryBytes => 0;
         public bool RequiresPerSequenceState => recurrent;
         public bool SupportsRecurrentStateCheckpoint => checkpoint;
+        public bool SupportsRuntimeLora => true;   // it forwards to the real model, which applies adapters
         public void ResetSequenceState() { }
         public object CheckpointRecurrentState() => new();
         public void RestoreRecurrentState(object? checkpoint) { }

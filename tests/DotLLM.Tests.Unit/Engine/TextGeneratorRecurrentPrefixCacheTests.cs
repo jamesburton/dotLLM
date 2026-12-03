@@ -1069,6 +1069,7 @@ public sealed class TextGeneratorRecurrentPrefixCacheTests
         /// <summary>False makes the fake a dense (KV-only) model, for the dense prefix-cache tests.</summary>
         public bool Recurrent { get; set; } = true;
         public bool RequiresPerSequenceState => Recurrent;
+        public bool SupportsRuntimeLora => true;   // #2108: the fake applies (records) adapters
         public void ResetSequenceState() => _state = 0;
         public bool SupportsRecurrentStateCheckpoint => true;
         public object? CheckpointRecurrentState() => _state;
