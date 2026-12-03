@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using NativeMemory = System.Runtime.InteropServices.NativeMemory;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Cpu.Kernels;
@@ -288,6 +289,46 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
         => throw NoLmHead();
 
+    /// <inheritdoc/>
+    /// <remarks>An encoder has no LM head: the adapter-aware logits forward throws like every other overload. The adapter is applied by the embedding forwards (<see cref="ForwardHidden(ReadOnlySpan{int}, ReadOnlySpan{int}, int, ILoraAdapter?)"/>).</remarks>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
+        => throw NoLmHead();
+
+    /// <inheritdoc/>
+    /// <remarks>Applies a runtime adapter (never merged) at the attention q/k/v/o linears and the dense FFN up/down (and gate) linears (#2163).</remarks>
+    public bool SupportsRuntimeLora => true;
+
+    private ILoraAdapter? _sitesValidated;
+
+    /// <inheritdoc/>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _sitesValidated)) return;
+        int h = Config.HiddenSize, ff = Config.IntermediateSize;
+        EncoderLoraAdmission.RequireAcceptable(adapter, nameof(BertEncoderModel), _layers.Length, (layer, proj) =>
+        {
+            var l = _layers[layer];
+            return proj switch
+            {
+                "q_proj" or "k_proj" or "v_proj" or "o_proj" => (h, h),
+                "up_proj" when l.Moe is null => (h, ff),
+                "down_proj" when l.Moe is null => (ff, h),
+                "gate_proj" when l.Moe is null && _swiglu => (h, ff),
+                _ => null,
+            };
+        });
+        _sitesValidated = adapter;
+    }
+
+    private static void Prewarm(ILoraAdapter adapter) => LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(adapter));
+
+    /// <summary><c>y += (alpha / rank) (x B) A</c> when <paramref name="adapter"/> targets (<paramref name="layer"/>, <paramref name="proj"/>).</summary>
+    private void Delta(ILoraAdapter? adapter, int layer, string proj, float* x, float* y, int n, int inDim, int outDim)
+    {
+        if (adapter is null) return;
+        LoraProjection.Apply(adapter, layer, proj, x, y, n, inDim, outDim, ActivePool);
+    }
+
     private NotSupportedException NoLmHead() => new(
         $"{Config.Architecture} is an embedding-only encoder: it has no LM head, KV cache or sampler. "
         + "Use POST /v1/embeddings or `dotllm embed`.");
@@ -296,6 +337,16 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
 
     /// <inheritdoc/>
     public ITensor ForwardHidden(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
+        => ForwardHiddenCore(tokenIds, positions, deviceId, null);
+
+    /// <inheritdoc/>
+    public ITensor ForwardHidden(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, ILoraAdapter? adapter)
+    {
+        if (adapter is not null) { RequireAdapterAcceptable(adapter); Prewarm(adapter); }
+        return ForwardHiddenCore(tokenIds, positions, deviceId, adapter);
+    }
+
+    private ITensor ForwardHiddenCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, ILoraAdapter? adapter)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         int n = tokenIds.Length;
@@ -340,12 +391,16 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
                         new ReadOnlySpan<float>(row + h, h).CopyTo(new Span<float>(k + (long)t * h, h));
                         new ReadOnlySpan<float>(row + 2 * h, h).CopyTo(new Span<float>(v + (long)t * h, h));
                     }
+                    // The adapter is stored per q / k / v (a fused Wqkv adapter is split at load), added to the split buffers.
+                    Delta(adapter, li, "q_proj", x, q, n, h, h);
+                    Delta(adapter, li, "k_proj", x, k, n, h, h);
+                    Delta(adapter, li, "v_proj", x, v, n, h, h);
                 }
                 else
                 {
-                    Gemm(l.Q!, x, q, n); AddBias(l.Q!.Bias, q, n, h);
-                    Gemm(l.K!, x, k, n); AddBias(l.K!.Bias, k, n, h);
-                    Gemm(l.V!, x, v, n); AddBias(l.V!.Bias, v, n, h);
+                    Gemm(l.Q!, x, q, n); AddBias(l.Q!.Bias, q, n, h); Delta(adapter, li, "q_proj", x, q, n, h, h);
+                    Gemm(l.K!, x, k, n); AddBias(l.K!.Bias, k, n, h); Delta(adapter, li, "k_proj", x, k, n, h, h);
+                    Gemm(l.V!, x, v, n); AddBias(l.V!.Bias, v, n, h); Delta(adapter, li, "v_proj", x, v, n, h, h);
                 }
 
                 prof?.Mark(EncoderStage.QkvProj);
@@ -371,6 +426,7 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
                 prof?.Mark(EncoderStage.Attention);
                 Gemm(l.O!, attn, tmp, n);
                 AddBias(l.O!.Bias, tmp, n, h);
+                Delta(adapter, li, "o_proj", attn, tmp, n, h, h);
                 // residual + post-attention LayerNorm
                 TensorPrimitives.Add(new ReadOnlySpan<float>(tmp, n * h), new ReadOnlySpan<float>(x, n * h), new Span<float>(tmp, n * h));
                 prof?.Mark(EncoderStage.OutProj);
@@ -393,7 +449,9 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
                 if (_swiglu)
                 {
                     Gemm(l.Gate!, x, gate, n);
+                    Delta(adapter, li, "gate_proj", x, gate, n, h, ff);
                     Gemm(l.Up!, x, up, n);
+                    Delta(adapter, li, "up_proj", x, up, n, h, ff);
                     prof?.Mark(EncoderStage.FfnUp);
                     SiLu.Execute(new ReadOnlySpan<float>(gate, n * ff), new Span<float>(gate, n * ff));
                     TensorPrimitives.Multiply(new ReadOnlySpan<float>(gate, n * ff), new ReadOnlySpan<float>(up, n * ff), new Span<float>(up, n * ff));
@@ -402,6 +460,7 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
                 {
                     Gemm(l.Up!, x, up, n);
                     AddBias(l.Up!.Bias, up, n, ff);
+                    Delta(adapter, li, "up_proj", x, up, n, h, ff);
                     prof?.Mark(EncoderStage.FfnUp);
                     Gelu(up, n * ff);
                 }
@@ -409,6 +468,7 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
 
                 Gemm(l.Down!, up, attn, n);          // reuse attn as the FFN output buffer
                 AddBias(l.Down!.Bias, attn, n, h);
+                Delta(adapter, li, "down_proj", up, attn, n, ff, h);
                 TensorPrimitives.Add(new ReadOnlySpan<float>(attn, n * h), new ReadOnlySpan<float>(tmp, n * h), new Span<float>(attn, n * h));
                 prof?.Mark(EncoderStage.FfnDown);
                 LayerNorm(attn, l.OutNormW, l.OutNormB, x, n, h);
@@ -427,8 +487,13 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
 
     /// <inheritdoc/>
     public void ForwardHiddenBatch(IReadOnlyList<int[]> sequences, IEmbeddingModel.HiddenStateConsumer consume, int deviceId)
+        => ForwardHiddenBatch(sequences, consume, deviceId, null);
+
+    /// <inheritdoc/>
+    public void ForwardHiddenBatch(IReadOnlyList<int[]> sequences, IEmbeddingModel.HiddenStateConsumer consume, int deviceId, ILoraAdapter? adapter)
     {
         ArgumentNullException.ThrowIfNull(sequences);
+        if (adapter is not null) { RequireAdapterAcceptable(adapter); Prewarm(adapter); }   // the lazy transposed-A cache is built once here, not raced by the batch workers
         ArgumentNullException.ThrowIfNull(consume);
         ObjectDisposedException.ThrowIf(_disposed, this);
         int count = sequences.Count;
@@ -440,7 +505,7 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
                 int[] tokens = sequences[i];
                 var positions = new int[tokens.Length];
                 for (int p = 0; p < positions.Length; p++) positions[p] = p;
-                using var hidden = ForwardHidden(tokens, positions, deviceId);
+                using var hidden = ForwardHiddenCore(tokens, positions, deviceId, adapter);
                 consume(i, new ReadOnlySpan<float>((void*)hidden.DataPointer, tokens.Length * Config.HiddenSize));
             }
             return;
@@ -457,7 +522,7 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
         int groups = Math.Min(count, total / perSeq);
         var subPools = perSeq > 1 ? GetSubPools(perSeq, groups) : null;
 
-        var state = new BatchState(this, sequences, consume, order, deviceId) { SubPools = subPools, Groups = groups };
+        var state = new BatchState(this, sequences, consume, order, deviceId) { Adapter = adapter, SubPools = subPools, Groups = groups };
         var handle = System.Runtime.InteropServices.GCHandle.Alloc(state);
         try
         {
@@ -477,6 +542,7 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
         public readonly int DeviceId = deviceId;
         public ComputeThreadPool[]? SubPools;
         public int Groups;
+        public ILoraAdapter? Adapter;
         public int Next = -1;
         public System.Runtime.ExceptionServices.ExceptionDispatchInfo? Error;
     }
@@ -501,7 +567,7 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
                 {
                     var positions = new int[tokens.Length];
                     for (int p = 0; p < positions.Length; p++) positions[p] = p;
-                    using var hidden = st.Model.ForwardHidden(tokens, positions, st.DeviceId);
+                    using var hidden = st.Model.ForwardHiddenCore(tokens, positions, st.DeviceId, st.Adapter);
                     st.Consume(idx, new ReadOnlySpan<float>((void*)hidden.DataPointer, tokens.Length * st.Model.Config.HiddenSize));
                 }
                 catch (Exception ex)

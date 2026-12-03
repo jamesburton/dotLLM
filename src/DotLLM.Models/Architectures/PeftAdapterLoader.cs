@@ -93,6 +93,32 @@ public static unsafe class PeftAdapterLoader
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <summary>
+    /// Encoder (BERT-class) PEFT tensor paths (#2163). HF <c>BertModel</c> / sentence-transformers names
+    /// (<c>encoder.layer.{i}.attention.self.{query|key|value}</c>, <c>attention.output.dense</c>, <c>intermediate.dense</c>, <c>output.dense</c>) and the nomic-bert remote-code names
+    /// (<c>encoder.layers.{i}.attn.Wqkv</c> (fused q|k|v), <c>attn.out_proj</c>, <c>mlp.fc11</c> (up), <c>mlp.fc12</c> (gate), <c>mlp.fc2</c> (down)), mapped onto the canonical
+    /// <c>q_proj</c> / <c>k_proj</c> / <c>v_proj</c> / <c>o_proj</c> / <c>up_proj</c> / <c>gate_proj</c> / <c>down_proj</c> sites. EmbeddingGemma (a Gemma 3 tower) uses the decoder names and needs no mapping.
+    /// </summary>
+    private static readonly Regex EncoderPathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?(?:model\.)?(?:bert\.|roberta\.|xlm_roberta\.|0\.auto_model\.|auto_model\.)?encoder\.layers?\.(?<layer>\d+)\.(?<site>attention\.self\.query|attention\.self\.key|attention\.self\.value|attention\.output\.dense|intermediate\.dense|output\.dense|attn\.Wqkv|attn\.out_proj|mlp\.fc11|mlp\.fc12|mlp\.fc2)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>The fused nomic-bert <c>attn.Wqkv</c> pending key; split into q / k / v when the pair is stored.</summary>
+    private const string FusedQkvKey = "Wqkv";
+
+    private static string MapEncoderSite(string site) => site switch
+    {
+        "attention.self.query" => "q_proj",
+        "attention.self.key" => "k_proj",
+        "attention.self.value" => "v_proj",
+        "attention.output.dense" or "attn.out_proj" => "o_proj",
+        "intermediate.dense" or "mlp.fc11" => "up_proj",
+        "mlp.fc12" => "gate_proj",
+        "output.dense" or "mlp.fc2" => "down_proj",
+        "attn.Wqkv" => FusedQkvKey,
+        _ => throw new InvalidOperationException(site),
+    };
+
+    /// <summary>
     /// Loads a PEFT LoRA adapter from the directory at <paramref name="path"/>.
     /// </summary>
     /// <param name="name">Logical name to register under.</param>
@@ -138,11 +164,12 @@ public static unsafe class PeftAdapterLoader
                 $"PEFT adapter '{name}' has use_dora=true. DoRA scaling is a follow-up; "
                 + "Phase 4a covers plain LoRA only.");
         if (!string.IsNullOrEmpty(meta.TaskType)
-            && !StringComparer.OrdinalIgnoreCase.Equals(meta.TaskType, "CAUSAL_LM"))
+            && !StringComparer.OrdinalIgnoreCase.Equals(meta.TaskType, "CAUSAL_LM")
+            && !StringComparer.OrdinalIgnoreCase.Equals(meta.TaskType, "FEATURE_EXTRACTION"))   // FEATURE_EXTRACTION: an embedding-encoder adapter (#2163)
         {
             throw new NotSupportedException(
-                $"PEFT adapter '{name}' declares task_type='{meta.TaskType}'. Only CAUSAL_LM "
-                + "adapters are in scope for Phase 4a.");
+                $"PEFT adapter '{name}' declares task_type='{meta.TaskType}'. Only CAUSAL_LM and "
+                + "FEATURE_EXTRACTION adapters are supported.");
         }
 
         var adapter = new LoraAdapter(name, meta.Rank, meta.Alpha, meta.TargetModules);
@@ -253,6 +280,13 @@ public static unsafe class PeftAdapterLoader
                     wPair.BTensor = tensor;
                 }
                 continue;
+            }
+            else if (EncoderPathRegex.Match(tensor.Name) is { Success: true } encMatch)
+            {
+                layer = int.Parse(encMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                proj = MapEncoderSite(encMatch.Groups["site"].Value);
+                which = encMatch.Groups["which"].Value;
+                region = LoraRegion.Any;
             }
             else
             {
@@ -444,12 +478,46 @@ public static unsafe class PeftAdapterLoader
                 }
             }
 
+            if (proj == FusedQkvKey)
+            {
+                try { AddFusedQkv(adapter, layer, aHandle, bHandle, rank, inputDim, outputDim, storeDType); }
+                finally
+                {
+                    System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)aHandle);
+                    System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)bHandle);
+                }
+                continue;
+            }
             adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(
                 AHandle: aHandle,
                 BHandle: bHandle,
                 InputDim: inputDim,
                 OutputDim: outputDim,
                 WeightDType: storeDType), region);
+        }
+    }
+
+    /// <summary>
+    /// Splits a fused <c>Wqkv</c> factor pair (A <c>[3h, rank]</c>, B <c>[rank, in]</c>) into the per-projection <c>q_proj</c> / <c>k_proj</c> / <c>v_proj</c> entries the encoders apply:
+    /// each gets its own copy of B (the adapter owns and frees every handle) and its third of A's rows (contiguous, row-major). Does NOT take ownership of the source handles: the caller frees them.
+    /// </summary>
+    internal static void AddFusedQkv(LoraAdapter adapter, int layer, nint aHandle, nint bHandle, int rank, int inputDim, int outputDim, LoraWeightDType dtype)
+    {
+        {
+            if (outputDim % 3 != 0)
+                throw new InvalidDataException($"Fused Wqkv adapter at layer {layer} has output width {outputDim}, which is not 3 x the hidden size.");
+            int third = outputDim / 3;
+            int esz = dtype == LoraWeightDType.F32 ? 4 : 2;
+            long bBytes = (long)rank * inputDim * esz, aThirdBytes = (long)third * rank * esz;
+            string[] names = ["q_proj", "k_proj", "v_proj"];
+            for (int i = 0; i < 3; i++)
+            {
+                nint b = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)bBytes, 64);
+                nint a = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)aThirdBytes, 64);
+                Buffer.MemoryCopy((void*)bHandle, (void*)b, bBytes, bBytes);
+                Buffer.MemoryCopy((byte*)aHandle + i * aThirdBytes, (void*)a, aThirdBytes, aThirdBytes);
+                adapter.AddLayerWeights(layer, names[i], new LoraLayerWeights(AHandle: a, BHandle: b, InputDim: inputDim, OutputDim: third, WeightDType: dtype));
+            }
         }
     }
 

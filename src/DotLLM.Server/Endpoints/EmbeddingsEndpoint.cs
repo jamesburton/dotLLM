@@ -11,7 +11,7 @@ namespace DotLLM.Server.Endpoints;
 /// </summary>
 /// <remarks>
 /// <para><b>Backend coverage: CPU only.</b> The pooled hidden state comes from
-/// <see cref="IEmbeddingModel.ForwardHidden"/>, which only the CPU <c>TransformerModel</c>
+/// <see cref="IEmbeddingModel.ForwardHidden(ReadOnlySpan{int}, ReadOnlySpan{int}, int)"/>, which only the CPU <c>TransformerModel</c>
 /// implements. When a Vulkan or CUDA model is loaded this endpoint returns <c>501 Not
 /// Implemented</c> rather than silently producing an unvalidated vector. A GPU path is a
 /// follow-on.</para>
@@ -37,7 +37,7 @@ public static class EmbeddingsEndpoint
         var result = await ComputeAsync(state, request, ct);
         if (result.Error is not null)
         {
-            await WriteErrorAsync(httpContext, result.Status, result.Error);
+            await WriteErrorAsync(httpContext, result.Status, result.Error, result.Param, result.Code);
             return;
         }
 
@@ -63,9 +63,9 @@ public static class EmbeddingsEndpoint
 
 
     /// <summary>Outcome of <see cref="ComputeAsync"/>: either an HTTP error or the embedding vectors.</summary>
-    internal sealed record EmbedResult(int Status, string? Error, float[][]? Vectors, int PromptTokens, bool Base64)
+    internal sealed record EmbedResult(int Status, string? Error, float[][]? Vectors, int PromptTokens, bool Base64, string? Param = null, string? Code = null)
     {
-        public static EmbedResult Fail(int status, string message) => new(status, message, null, 0, false);
+        public static EmbedResult Fail(int status, string message, string? param = null, string? code = null) => new(status, message, null, 0, false, param, code);
     }
 
     /// <summary>
@@ -91,6 +91,17 @@ public static class EmbeddingsEndpoint
             return EmbedResult.Fail(501, $"The loaded model ({view.Model.GetType().Name}) does not support embedding extraction. "
                 + "POST /v1/embeddings is implemented for the CPU backend and, for decoder embedders (Qwen3-Embedding), Vulkan (#1406); "
                 + "run the server with --device cpu or --device vulkan to use it.");
+        }
+
+        // (#2163) Resolve the request's LoRA adapter exactly as chat does: unknown name or a model that cannot apply adapters -> 400 (lora_not_supported), never the base model's vector.
+        DotLLM.Core.Lora.ILoraAdapter? adapter;
+        try
+        {
+            adapter = LoraEndpoints.Resolve(request.LoraAdapter, state);   // includes LoraAdmission.EnsureSupported: SupportsRuntimeLora + the model's per-site RequireAdapterAcceptable, before any compute
+        }
+        catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException)
+        {
+            return EmbedResult.Fail(400, ex.Message, "lora_adapter", ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : null);
         }
 
         // (#2116) admittedModelId and the model/config/tokenizer below are the activated model's, captured together under the gate.
@@ -175,13 +186,15 @@ public static class EmbeddingsEndpoint
             // (#1405) Requests are coalesced by the batcher: one gate acquisition per batch, sequences run in parallel
             // across cores where the backend supports it. The gate/scheduler-lease/model re-validation rules from
             // ExecuteOnModelAsync (#1023, #461) are unchanged; they are taken once per batch inside the batcher.
-            var job = new EmbeddingBatcher.Job(admittedModelId, sequences, pooling, hiddenSize, outDims, normalize, ct);
+            var job = new EmbeddingBatcher.Job(admittedModelId, sequences, pooling, hiddenSize, outDims, normalize, ct, adapter);
             await state.Embeddings.RunAsync(job);
             vectors = job.Vectors;
         }
         catch (NotSupportedException ex)
         {
-            return EmbedResult.Fail(400, ex.Message);
+            return ex is DotLLM.Core.Lora.LoraNotSupportedException
+                ? EmbedResult.Fail(400, ex.Message, "lora_adapter", DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode)
+                : EmbedResult.Fail(400, ex.Message);
         }
         catch (ModelUnavailableException ex)
         {
@@ -224,11 +237,13 @@ public static class EmbeddingsEndpoint
         _ => ErrorResponse.InvalidRequest(message),
     };
 
-    private static Task WriteErrorAsync(HttpContext httpContext, int statusCode, string message)
+    private static Task WriteErrorAsync(HttpContext httpContext, int statusCode, string message, string? param = null, string? code = null)
     {
         httpContext.Response.StatusCode = statusCode;
         return httpContext.Response.WriteAsJsonAsync(
-            DotLLM.HuggingFace.AmbiguousModelReferenceException.IsMessage(message)
+            param is not null
+                ? ErrorResponse.InvalidRequest(message, param: param, code: code)
+                : DotLLM.HuggingFace.AmbiguousModelReferenceException.IsMessage(message)
                 ? ErrorResponse.InvalidRequest(message, param: "model", code: DotLLM.HuggingFace.AmbiguousModelReferenceException.ErrorCode)
                 : DotLLM.HuggingFace.ModelVariantException.CodeForMessage(message) is { } variantCode
                     ? ErrorResponse.InvalidRequest(message, param: "model", code: variantCode)

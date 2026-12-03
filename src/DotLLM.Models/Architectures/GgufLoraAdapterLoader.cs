@@ -49,6 +49,8 @@ public static unsafe class GgufLoraAdapterLoader
         _ => null,
     };
 
+    private const string FusedQkvKey = "Wqkv";
+
     /// <summary>Loads the adapter GGUF at <paramref name="path"/>.</summary>
     /// <exception cref="NotSupportedException">The file is not a LoRA adapter, targets the vision tower or an unsupported tensor, or mixes ranks.</exception>
     /// <param name="name">Adapter name.</param>
@@ -90,7 +92,9 @@ public static unsafe class GgufLoraAdapterLoader
             if (!stem.StartsWith("blk.", StringComparison.Ordinal)) { unsupported.Add(n); continue; }
             int dot = stem.IndexOf('.', 4);
             if (dot < 0 || !int.TryParse(stem.AsSpan(4, dot - 4), out int layer)) { unsupported.Add(n); continue; }
-            string? proj = MapSite(stem[(dot + 1)..]);
+            string site = stem[(dot + 1)..];
+            // nomic-bert's fused attn_qkv adapter is the encoder's q|k|v (not a Gated-DeltaNet in_proj_qkv): split into the three per-projection entries (#2163).
+            string? proj = site == "attn_qkv" && baseConfig is { Architecture: DotLLM.Core.Configuration.Architecture.NomicBert or DotLLM.Core.Configuration.Architecture.NomicBertMoe } ? FusedQkvKey : MapSite(site);
             if (proj is null) { unsupported.Add(n); continue; }
             var key = (layer, proj);
             pairs.TryGetValue(key, out var cur);
@@ -118,7 +122,7 @@ public static unsafe class GgufLoraAdapterLoader
         }
         if (!hasAlpha || alpha == 0f) alpha = rank;   // no alpha key, or alpha 0 -> scale 1 (as llama.cpp)
 
-        var targets = pairs.Keys.Select(k => k.Proj).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
+        var targets = pairs.Keys.SelectMany(k => k.Proj == FusedQkvKey ? new[] { "q_proj", "k_proj", "v_proj" } : new[] { k.Proj }).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
         var adapter = new LoraAdapter(name, rank, alpha, targets);
         try
         {
@@ -154,7 +158,14 @@ public static unsafe class GgufLoraAdapterLoader
                         Buffer.MemoryCopy((void*)file.TensorDataPointer(aDesc), (void*)bH, aBytes, aBytes);
                         Buffer.MemoryCopy((void*)file.TensorDataPointer(bDesc), (void*)aH, bBytes, bBytes);
                     }
-                    adapter.AddLayerWeights(key.Layer, key.Proj, new LoraLayerWeights(aH, bH, inDim, outDim, dt));
+                    if (key.Proj == FusedQkvKey)
+                    {
+                        PeftAdapterLoader.AddFusedQkv(adapter, key.Layer, aH, bH, rank, inDim, outDim, dt);
+                        NativeMemory.AlignedFree((void*)aH);
+                        NativeMemory.AlignedFree((void*)bH);
+                    }
+                    else
+                        adapter.AddLayerWeights(key.Layer, key.Proj, new LoraLayerWeights(aH, bH, inDim, outDim, dt));
                 }
                 catch
                 {

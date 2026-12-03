@@ -2,10 +2,12 @@ using System.ComponentModel;
 using System.Globalization;
 using System.Text;
 using DotLLM.Cli.Helpers;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Server;
 using DotLLM.Engine.Embeddings;
 using DotLLM.Models;
+using DotLLM.Models.Architectures;
 using DotLLM.Models.Gguf;
 using Spectre.Console.Cli;
 
@@ -53,6 +55,10 @@ internal sealed class EmbedCommand : Command<EmbedCommand.Settings>
         [Description("Compute device: 'cpu' (default, so vectors are comparable across machines) or 'vulkan' / 'vulkan:N' (decoder embedders such as Qwen3-Embedding and BERT encoders with F16 weights, #741; nomic-bert, nomic-bert-moe and gemma-embedding run on vulkan too). An explicit GPU that cannot be honoured is an error, never a silent CPU run.")]
         [DefaultValue("cpu")]
         public string Device { get; set; } = "cpu";
+
+        [CommandOption("--lora")]
+        [Description("Path to a LoRA adapter (PEFT directory or llama.cpp adapter GGUF); repeatable to stack adapters, optional weight 'path=0.7'. Applied to the embedding forward of encoders (BERT, nomic-bert, EmbeddingGemma) and decoder embedders; omit for the base model (#2163).")]
+        public string[] LoraPaths { get; set; } = [];
 
         [CommandOption("--threads")]
         [Description("CPU threads (0 = auto).")]
@@ -146,6 +152,48 @@ internal sealed class EmbedCommand : Command<EmbedCommand.Settings>
             int outDims = s.Dimensions ?? hidden;
             if (outDims < 1 || outDims > hidden) { Console.Error.WriteLine($"--dimensions must be 1..{hidden}."); return 1; }
 
+            // #2163: adapter(s) for the embedding forward, loaded and admitted exactly as `run --lora`: a model that cannot apply them is refused with one line, before any text is embedded.
+            var innerAdapters = new List<ILoraAdapter>();
+            ILoraAdapter? composite = null, adapter = null;
+            try
+            {
+                if (s.LoraPaths.Length > 0)
+                {
+                    if (!model.SupportsRuntimeLora)
+                    {
+                        Console.Error.WriteLine($"--lora: {new LoraNotSupportedException(model.GetType()).Message}");
+                        return 1;
+                    }
+                    var stack = new List<(ILoraAdapter adapter, float weight)>(s.LoraPaths.Length);
+                    for (int i = 0; i < s.LoraPaths.Length; i++)
+                    {
+                        var (lp, weight) = LoraSpec.Parse(s.LoraPaths[i]);
+                        var inner = GgufLoraAdapterLoader.LoadAny($"cli[{i}]", lp, config);
+                        innerAdapters.Add(inner);
+                        if (!inner.IsCompatible(config))
+                        {
+                            Console.Error.WriteLine($"--lora: LoRA adapter at '{lp}' is incompatible with this base model.");
+                            return 1;
+                        }
+                        stack.Add((inner, weight));
+                    }
+                    if (stack.Count == 1)
+                        adapter = stack[0].weight == 1f ? stack[0].adapter : new ScaledLoraAdapter(stack[0].adapter, stack[0].weight);
+                    else
+                        adapter = composite = LoraComposer.Compose(stack, config);
+                    LoraAdmission.EnsureSupported(model, adapter);
+                }
+            }
+            catch (Exception ex) when (ex is LoraNotSupportedException or InvalidDataException or NotSupportedException or FileNotFoundException or DirectoryNotFoundException or ArgumentException)
+            {
+                Console.Error.WriteLine($"--lora: {ex.Message}");
+                foreach (var a in innerAdapters) a.Dispose();
+                composite?.Dispose();
+                return 1;
+            }
+
+            try
+            {
             foreach (string text in inputs)
             {
                 int[] tokens = EmbeddingPooler.AppendEos(tokenizer.Encode(text).ToArray(), emb.DeclaredPoolingType, emb.AppendsEosForLastPooling, tokenizer.EosTokenId, s.AddEos);
@@ -157,7 +205,7 @@ internal sealed class EmbedCommand : Command<EmbedCommand.Settings>
                 var vec = new float[hidden];
                 // Only the rows pooling reads come back (one row for last/cls on a GPU), #1406.
                 emb.ForwardHiddenForPooling([tokens], pooling,
-                    (_, rows) => EmbeddingPooler.Pool(rows, rows.Length / hidden, hidden, pooling, vec), deviceId: 0);
+                    (_, rows) => EmbeddingPooler.Pool(rows, rows.Length / hidden, hidden, pooling, vec), deviceId: 0, adapter);
                 var outv = outDims < hidden ? vec.AsSpan(0, outDims).ToArray() : vec;
                 if (!s.NoNormalize) EmbeddingPooler.L2Normalize(outv);
 
@@ -168,6 +216,12 @@ internal sealed class EmbedCommand : Command<EmbedCommand.Settings>
                     sb.Append(outv[i].ToString("R", CultureInfo.InvariantCulture));
                 }
                 Console.Out.WriteLine(sb.Append(']'));
+            }
+            }
+            finally
+            {
+                foreach (var a in innerAdapters) a.Dispose();
+                composite?.Dispose();
             }
         }
         return 0;

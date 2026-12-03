@@ -2,9 +2,11 @@ using System.Numerics.Tensors;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Cpu.Kernels;
+using DotLLM.Models.Architectures;
 using DotLLM.Models.Gguf;
 using DotLLM.Vulkan.Kernels;
 
@@ -113,6 +115,7 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
     private readonly VulkanDevice.Buffer _hid, _hid2, _q, _k, _v, _attn, _tmp, _up, _seg, _poolOut;
     private readonly Half* _hostEmb;   // [_cap, hidden] host staging of the (F16-rounded) embedding sum
     private readonly VulkanDevice.SubmitContext _submit;
+    private readonly EncoderLoraVk _lora;
     private bool _disposed;
 
     /// <inheritdoc/>
@@ -344,6 +347,7 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
             }
             _hostEmb = (Half*)NativeMemory.AlignedAlloc((nuint)(rowsH * sizeof(ushort)), 64);
             _submit = device.CreateSubmitContext();
+            _lora = new EncoderLoraVk(device, spvDir, config.NumLayers);
             ComputeMemoryBytes = (7 * rowsH + (_swiglu ? 2L : 1L) * _cap * ff + rowsH) * sizeof(ushort) + (_nomic ? (long)_cap * sizeof(int) : 0)
                 + (_moeE == 0 ? 0 : (long)_moeTopK * _cap * (2L * h + _moeFf) * sizeof(ushort) + (long)_moeTopK * _cap * 3 * sizeof(uint));   // F16 scratch: 7 [cap,h] + the FFN [cap,ff], plus the host staging
         }
@@ -357,6 +361,9 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
     }
 
     private readonly List<IDisposable> _owned;
+
+    /// <summary>Test seam (#2163): the encoder's LoRA state (mutants, factor / tmp format overrides, dispatch counters).</summary>
+    internal EncoderLoraVk Lora => _lora;
 
     /// <summary>Loads a <c>bert</c> GGUF onto a new Vulkan device (owned by the model).</summary>
     public static VulkanBertEncoderModel LoadFromGguf(GgufFile gguf, ModelConfig config, string? spvDir = null)
@@ -385,6 +392,36 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache) => throw NoLmHead();
 
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter) => throw NoLmHead();
+
+    /// <inheritdoc/>
+    /// <remarks>Applies a runtime adapter (never merged, base weights never expanded) at the attention q/k/v/o linears and the dense FFN linears (#2163), F16 factors, fused F16-activation delta kernels.</remarks>
+    public bool SupportsRuntimeLora => true;
+
+    private ILoraAdapter? _sitesValidated;
+
+    /// <inheritdoc/>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _sitesValidated)) return;
+        int h = Config.HiddenSize, ff = Config.IntermediateSize;
+        EncoderLoraAdmission.RequireAcceptable(adapter, nameof(VulkanBertEncoderModel), _layers.Length, (layer, proj) =>
+        {
+            var l = _layers[layer];
+            return proj switch
+            {
+                "q_proj" or "k_proj" or "v_proj" or "o_proj" => (h, h),
+                "up_proj" when l.Moe is null => (h, ff),
+                "down_proj" when l.Moe is null => (ff, h),
+                "gate_proj" when l.Moe is null && _swiglu => (h, ff),
+                _ => null,
+            };
+        });
+        EncoderLoraVk.RequireBudget(adapter, nameof(VulkanBertEncoderModel));
+        _sitesValidated = adapter;
+    }
+
     private NotSupportedException NoLmHead() => new(
         $"{Config.Architecture} is an embedding-only encoder: it has no LM head, KV cache or sampler. Use POST /v1/embeddings or `dotllm embed`.");
 
@@ -392,42 +429,56 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
 
     /// <inheritdoc/>
     public ITensor ForwardHidden(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
+        => ForwardHidden(tokenIds, positions, deviceId, null);
+
+    /// <inheritdoc/>
+    public ITensor ForwardHidden(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, ILoraAdapter? adapter)
     {
+        if (adapter is not null) RequireAdapterAcceptable(adapter);
         for (int i = 0; i < positions.Length; i++)
             if (positions[i] != i)
                 throw new NotSupportedException("Vulkan ForwardHidden supports only positions 0..n-1 (cacheless embedding forward).");
         if (tokenIds.Length == 0) throw new ArgumentException("Empty token sequence.", nameof(tokenIds));
         int h = Config.HiddenSize;
         var result = UnmanagedTensor.Allocate(new TensorShape(tokenIds.Length, h), DType.Float32, -1);
-        RunPack([tokenIds.ToArray()], 0, 1, PoolMode.All, new Span<float>((void*)result.DataPointer, tokenIds.Length * h));
+        RunPack([tokenIds.ToArray()], 0, 1, PoolMode.All, new Span<float>((void*)result.DataPointer, tokenIds.Length * h), adapter);
         return result;
     }
 
     /// <inheritdoc/>
     public void ForwardHiddenBatch(IReadOnlyList<int[]> sequences, IEmbeddingModel.HiddenStateConsumer consume, int deviceId)
-        => RunAll(sequences, PoolMode.All, consume);
+        => RunAll(sequences, PoolMode.All, consume, null);
+
+    /// <inheritdoc/>
+    public void ForwardHiddenBatch(IReadOnlyList<int[]> sequences, IEmbeddingModel.HiddenStateConsumer consume, int deviceId, ILoraAdapter? adapter)
+        => RunAll(sequences, PoolMode.All, consume, adapter);
 
     /// <inheritdoc/>
     public void ForwardHiddenForPooling(IReadOnlyList<int[]> sequences, PoolingType pooling, IEmbeddingModel.HiddenStateConsumer consume, int deviceId)
+        => ForwardHiddenForPooling(sequences, pooling, consume, deviceId, null);
+
+    /// <inheritdoc/>
+    public void ForwardHiddenForPooling(IReadOnlyList<int[]> sequences, PoolingType pooling, IEmbeddingModel.HiddenStateConsumer consume, int deviceId, ILoraAdapter? adapter)
     {
         switch (pooling)
         {
-            case PoolingType.Cls: RunAll(sequences, PoolMode.Cls, consume); break;
-            case PoolingType.Mean: RunAll(sequences, PoolMode.Mean, consume); break;   // one pre-averaged row per document: Pool(1 row) is the identity
+            case PoolingType.Cls: RunAll(sequences, PoolMode.Cls, consume, adapter); break;
+            case PoolingType.Mean: RunAll(sequences, PoolMode.Mean, consume, adapter); break;   // one pre-averaged row per document: Pool(1 row) is the identity
             default:
                 RunAll(sequences, PoolMode.All, (idx, hidden) =>
                 {
                     int n = sequences[idx].Length, h = hidden.Length / n;
                     consume(idx, pooling == PoolingType.Last ? hidden.Slice((n - 1) * h, h) : hidden);
-                });
+                }, adapter);
                 break;
         }
     }
 
-    private void RunAll(IReadOnlyList<int[]> sequences, PoolMode mode, IEmbeddingModel.HiddenStateConsumer consume)
+    private void RunAll(IReadOnlyList<int[]> sequences, PoolMode mode, IEmbeddingModel.HiddenStateConsumer consume, ILoraAdapter? adapter)
     {
         ArgumentNullException.ThrowIfNull(sequences);
         ArgumentNullException.ThrowIfNull(consume);
+        if (adapter is not null) RequireAdapterAcceptable(adapter);
         ObjectDisposedException.ThrowIf(_disposed, this);
         int h = Config.HiddenSize;
         int i = 0;
@@ -445,7 +496,7 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
             var buf = System.Buffers.ArrayPool<float>.Shared.Rent(rows * h);
             try
             {
-                RunPack(sequences, i, n, mode, buf.AsSpan(0, rows * h));
+                RunPack(sequences, i, n, mode, buf.AsSpan(0, rows * h), adapter);
                 if (mode == PoolMode.All)
                 {
                     int start = 0;
@@ -520,7 +571,7 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
         _moeCombine!.Record(cmd, [outB.Handle, inv.Handle, wts.Handle, _tmp.Handle], [(uint)(total * h), (uint)h, (uint)k], (uint)(((long)total * h + 255) / 256));
     }
 
-    private void RunPack(IReadOnlyList<int[]> docs, int from, int count, PoolMode mode, Span<float> output)
+    private void RunPack(IReadOnlyList<int[]> docs, int from, int count, PoolMode mode, Span<float> output, ILoraAdapter? adapter = null)
     {
         int h = Config.HiddenSize, ff = Config.IntermediateSize, nh = Config.NumAttentionHeads, hd = Config.HeadDim;
         int total = 0;
@@ -560,6 +611,9 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
         _flash.InvalidateDescriptorCache();
 
         var ctx = _submit;
+        _lora.Begin(adapter, total);   // uploads / selects the adapter's device factors (cached per adapter); null clears it
+        try
+        {
         ctx.Begin();
         nint cmd = ctx.CommandBuffer;
         _layerNorm.Record(cmd, [_tmp.Handle, _zeros.Handle, _tmp.Handle, _embNormW.Handle, _embNormB.Handle, _hid.Handle],
@@ -568,12 +622,16 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
 
         long rowBytes = (long)h * sizeof(ushort);   // F16 rows
         var maskMode = CausalMutant ? AttentionMaskMode.Causal : AttentionMaskMode.Bidirectional;
-        foreach (var l in _layers)
+        for (int li = 0; li < _layers.Length; li++)
         {
+            var l = _layers[li];
             Gemm(cmd, l.Wq, _hid, _q, h, h, total);
             Gemm(cmd, l.Wk, _hid, _k, h, h, total);
             Gemm(cmd, l.Wv, _hid, _v, h, h, total);
             Barrier(cmd);
+            _lora.Apply(cmd, li, "q_proj", _hid, _q, total, h, h);
+            _lora.Apply(cmd, li, "k_proj", _hid, _k, total, h, h);
+            _lora.Apply(cmd, li, "v_proj", _hid, _v, total, h, h);
             _biasAdd.Record(cmd, [_q.Handle, l.Bq.Handle], [(uint)(total * h), (uint)h], (uint)(((long)total * h + 255) / 256));
             _biasAdd.Record(cmd, [_k.Handle, l.Bk.Handle], [(uint)(total * h), (uint)h], (uint)(((long)total * h + 255) / 256));
             _biasAdd.Record(cmd, [_v.Handle, l.Bv.Handle], [(uint)(total * h), (uint)h], (uint)(((long)total * h + 255) / 256));
@@ -601,6 +659,7 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
             Barrier(cmd);
             Gemm(cmd, l.Wo, _attn, _tmp, h, h, total);
             Barrier(cmd);
+            _lora.Apply(cmd, li, "o_proj", _attn, _tmp, total, h, h);
             _layerNorm.Record(cmd, [_tmp.Handle, l.Bo.Handle, _hid.Handle, l.Ln1W.Handle, l.Ln1B.Handle, _hid2.Handle],
                 [(uint)h, 3u, BitConverter.SingleToUInt32Bits(_eps)], (uint)total);
             Barrier(cmd);
@@ -615,16 +674,21 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
                     Gemm(cmd, l.Wgate, _hid2, _gate!, ff, h, total);
                     Gemm(cmd, l.Wup, _hid2, _up, ff, h, total);
                     Barrier(cmd);
+                    _lora.Apply(cmd, li, "gate_proj", _hid2, _gate!, total, h, ff);
+                    _lora.Apply(cmd, li, "up_proj", _hid2, _up, total, h, ff);
                     _swigluK!.Record(cmd, [_gate!.Handle, _up.Handle], [(uint)(total * ff)], (uint)(((long)total * ff + 255) / 256));
                 }
                 else
                 {
                     Gemm(cmd, l.Wup, _hid2, _up, ff, h, total);
                     Barrier(cmd);
+                    _lora.Apply(cmd, li, "up_proj", _hid2, _up, total, h, ff);
                     _biasGelu.Record(cmd, [_up.Handle, l.Bup.Handle], [(uint)(total * ff), (uint)ff], (uint)(((long)total * ff + 255) / 256));
                 }
                 Barrier(cmd);
                 Gemm(cmd, l.Wdown, _up, _tmp, h, ff, total);
+                Barrier(cmd);
+                _lora.Apply(cmd, li, "down_proj", _up, _tmp, total, ff, h);
             }
             Barrier(cmd);
             _layerNorm.Record(cmd, [_tmp.Handle, l.Bdown.Handle, _hid2.Handle, l.Ln2W.Handle, l.Ln2B.Handle, _hid.Handle],
@@ -639,6 +703,8 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
         }
         KernelSupport.ComputeToHostBarrier(cmd);
         ctx.SubmitAndWait();
+        }
+        finally { _lora.End(); }
 
         if (mode == PoolMode.All)
         {
@@ -660,6 +726,7 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
         if (_disposed) return;
         _disposed = true;
         _submit.Dispose();
+        _lora.Dispose();
         _rope?.Dispose(); _swigluK?.Dispose(); _moeRouter?.Dispose(); _moeGroup?.Dispose(); _moeCombine?.Dispose(); _moeOffsets?.Dispose(); _moeTiles?.Dispose(); _moeGemm?.Dispose(); _gemm.Dispose(); foreach (var g in _encGemm.Values) g.Dispose(); _flash.Dispose(); _biasAdd.Dispose(); _layerNorm.Dispose(); _biasGelu.Dispose(); _pool.Dispose();
         foreach (var d in _owned) d.Dispose();
         NativeMemory.AlignedFree(_hostEmb);

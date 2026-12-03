@@ -292,7 +292,7 @@ public record ModelConfig
     /// <summary>
     /// True for an embedding-only tower whose attention is bidirectional with symmetric sliding windows
     /// (EmbeddingGemma, GGUF arch <c>gemma-embedding</c>, llama.cpp <c>causal_attn = false</c>). Such a model only
-    /// supports the cacheless <see cref="IEmbeddingModel.ForwardHidden"/> path; a causal <c>Forward</c> would silently
+    /// supports the cacheless <see cref="IEmbeddingModel.ForwardHidden(ReadOnlySpan{int}, ReadOnlySpan{int}, int)"/> path; a causal <c>Forward</c> would silently
     /// produce wrong hidden states, so it is refused.
     /// </summary>
     public bool BidirectionalAttention { get; init; }
