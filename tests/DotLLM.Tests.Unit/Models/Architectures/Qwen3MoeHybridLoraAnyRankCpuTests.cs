@@ -9,14 +9,14 @@ using Fx = DotLLM.Tests.Unit.Models.Architectures.Qwen3MoeHybridLoraFixture;
 namespace DotLLM.Tests.Unit.Models.Architectures;
 
 /// <summary>
-/// The CPU reference has no LoRA rank cap either (#2143): every qwen35moe site (experts, GDN, attention, shared expert) at ranks 1, 32, 33, 64, 97 and 128 equals the adapter merged into the F32 weights
+/// The CPU reference has no LoRA rank cap either (#2143): every qwen35moe site (experts, GDN, attention, shared expert) at ranks 1, 32, 33, 64, 97, 128 and 300 equals the adapter merged into the F32 weights
 /// (the independent oracle of <c>Qwen3MoeHybridNonExpertLoraTests</c>), prefill and decode. Above rank 32 the rank-32 truncation of the same adapter must be clearly different, so the test could fail on a
 /// cap or a tile bug.
 /// </summary>
 public sealed unsafe class Qwen3MoeHybridLoraAnyRankCpuTests
 {
     private static readonly int[] Tok = [3, 1, 4, 2, 6], Pos = [0, 1, 2, 3, 4];
-    public static IEnumerable<object[]> Ranks() => new[] { 1, 32, 33, 64, 97, 128 }.Select(r => new object[] { r });
+    public static IEnumerable<object[]> Ranks() => new[] { 1, 32, 33, 64, 97, 128, 300 }.Select(r => new object[] { r });   // 300: above the old CUDA 256 cap
 
     private static float[] Run(Fx fx, ILoraAdapter? adapter)
     {
