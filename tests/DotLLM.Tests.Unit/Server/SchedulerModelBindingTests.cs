@@ -76,7 +76,7 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
     private static readonly ModelConfig Config = new()
     {
         VocabSize = Vocab, NumLayers = Layers, NumAttentionHeads = KvHeads, NumKvHeads = KvHeads, HiddenSize = Head * KvHeads,
-        IntermediateSize = Head * 4, HeadDim = Head, MaxSequenceLength = 64, Architecture = Architecture.Llama,
+        IntermediateSize = Head * 4, HeadDim = Head, MaxSequenceLength = 64, Architecture = DotLLM.Core.Configuration.Architecture.Llama,
     };
 
     /// <summary>Emits one token then EOS, and counts the forward passes it was given.</summary>
