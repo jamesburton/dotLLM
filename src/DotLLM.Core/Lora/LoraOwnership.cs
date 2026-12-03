@@ -14,7 +14,7 @@ public static class LoraOwnership
 
     /// <summary>
     /// Binds <paramref name="holder"/> to <paramref name="adapter"/> (null = base). When it is already bound to a different owner: continuing it
-    /// (<paramref name="continuing"/> and <paramref name="hasHistory"/>) throws <see cref="InvalidOperationException"/>; otherwise the old history is stale and the call returns true
+    /// (<paramref name="continuing"/> and <paramref name="hasHistory"/>) throws <see cref="LoraStateConflictException"/>; otherwise the old history is stale and the call returns true
     /// (a recurrent state must be reset by the caller; a KV cache is simply overwritten from position 0).
     /// </summary>
     /// <param name="holder">The state or cache.</param>
@@ -30,7 +30,7 @@ public static class LoraOwnership
         object? owner = box.Owner;
         bool stale = !ReferenceEquals(owner, Unbound) && !ReferenceEquals(owner, adapter);
         if (stale && continuing && hasHistory)
-            throw new InvalidOperationException(
+            throw new LoraStateConflictException(
                 $"The {what} belongs to {(owner is null ? "the base model" : "another LoRA adapter")} and cannot be continued under {(adapter is null ? "the base model" : "this LoRA adapter")}: "
                 + "sequence state is never shared across adapters. Start a new sequence (position 0) or use a fresh state.");
         box.Owner = adapter;

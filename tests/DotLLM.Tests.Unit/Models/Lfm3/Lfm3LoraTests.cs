@@ -265,7 +265,7 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
         using (var kv = new SimpleKvCache(model.AttentionLayerCount, KvHeads, HeadDim, 32))
         {
             Rows(((IModel)model).Forward(Prompt, PromptPos, -1, kv, null));
-            Assert.Throws<InvalidOperationException>(() => ((IModel)model).Forward([3], [5], -1, kv, a));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [5], -1, kv, a));
             Rows(((IModel)model).Forward([3], [5], -1, kv, null));
         }
         // adapter prefill, then base / another adapter: refused; the same adapter continues bit-identically to the one-shot run.
@@ -273,8 +273,8 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
         using (var kv = new SimpleKvCache(model.AttentionLayerCount, KvHeads, HeadDim, 32))
         {
             Rows(((IModel)model).Forward(Prompt, PromptPos, -1, kv, a));
-            Assert.Throws<InvalidOperationException>(() => ((IModel)model).Forward([3], [5], -1, kv, null));
-            Assert.Throws<InvalidOperationException>(() => ((IModel)model).Forward([3], [5], -1, kv, b));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [5], -1, kv, null));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [5], -1, kv, b));
             Assert.Equal(oneShot.Skip(5 * V).ToArray(), Rows(((IModel)model).Forward([3], [5], -1, kv, a)));
         }
         // Caller-threaded state: guarded independently of the KV cache; a restart at position 0 drops the stale history.
@@ -283,7 +283,7 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
         using (var kv = new SimpleKvCache(model.AttentionLayerCount, KvHeads, HeadDim, 32))
             Rows(model.ForwardBatch([new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv, SsmState = ss, Adapter = a }], -1)[0]);
         using (var freshKv = new SimpleKvCache(model.AttentionLayerCount, KvHeads, HeadDim, 32))
-            Assert.Throws<InvalidOperationException>(() => model.ForwardBatch([new() { TokenIds = new[] { 3 }, Positions = new[] { 5 }, KvCache = freshKv, SsmState = ss, Adapter = b }], -1));
+            Assert.Throws<LoraStateConflictException>(() => model.ForwardBatch([new() { TokenIds = new[] { 3 }, Positions = new[] { 5 }, KvCache = freshKv, SsmState = ss, Adapter = b }], -1));
         using var kv2 = new SimpleKvCache(model.AttentionLayerCount, KvHeads, HeadDim, 32);
         float[] restarted = Rows(model.ForwardBatch([new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv2, SsmState = ss, Adapter = b }], -1)[0]);
         using var s3 = model.CreateSequenceState()!; using var kv3 = new SimpleKvCache(model.AttentionLayerCount, KvHeads, HeadDim, 32);
@@ -295,7 +295,7 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
             Rows(model.ForwardBatch([new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv4, SsmState = (ISsmState)baseState }], -1)[0]);
         using var clone = ((Lfm2ConvStateCache)baseState).Clone();
         using var kv5 = new SimpleKvCache(model.AttentionLayerCount, KvHeads, HeadDim, 32);
-        Assert.Throws<InvalidOperationException>(() => model.ForwardBatch([new() { TokenIds = new[] { 3 }, Positions = new[] { 5 }, KvCache = kv5, SsmState = clone, Adapter = a }], -1));
+        Assert.Throws<LoraStateConflictException>(() => model.ForwardBatch([new() { TokenIds = new[] { 3 }, Positions = new[] { 5 }, KvCache = kv5, SsmState = clone, Adapter = a }], -1));
     }
 
     [Fact]
@@ -369,7 +369,7 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
         // The CPU LFM2 model had no guard either: a conv state written under one adapter must not continue under base.
         var (state, a) = (new Lfm2ConvStateCache(2, 2, 8), new object());
         Assert.False(LoraOwnership.Bind(state, a, continuing: false, hasHistory: true, "state"));
-        Assert.Throws<InvalidOperationException>(() => LoraOwnership.Bind(state, null, continuing: true, hasHistory: true, "state"));
+        Assert.Throws<LoraStateConflictException>(() => LoraOwnership.Bind(state, null, continuing: true, hasHistory: true, "state"));
         Assert.True(LoraOwnership.Bind(state, null, continuing: false, hasHistory: true, "state"));   // restart: stale, caller resets
         using var copy = state.Clone();
         Assert.Equal(LoraOwnership.Get(state), LoraOwnership.Get(copy));
