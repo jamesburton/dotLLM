@@ -2521,7 +2521,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // everything else stages a copy for the serial shared expert (the routed scatter overwrites NormOutput).
         if (postAttnNormWeight is null)
         {
-            if (CanRecordMoeDecodeQ4E(moeW, seqLen, hidden)) { RecordMoeDecodeQ4E(cmdBuf, moeW, hidden); return; }
+            if (CanRecordMoeDecodeQ4E(moeW, seqLen, hidden))
+            {
+                if (LoraRoutes.FusedSingleToken(loraRoutes)) { RecordMoeDecodeQ4E(cmdBuf, moeW, hidden); return; }
+                LoraSingleTokenMoeBypasses++;   // #2161: the fused decode chain has no delta hooks; the indexed chain below applies them
+            }
             RecordCopyBufferRange(cmdBuf, _state.NormOutput, _state.MoeSharedInput, 0, 0, (ulong)((long)seqLen * hidden * sizeof(float)));
             KernelSupport.ComputeTransferFullBarrier(cmdBuf);
         }

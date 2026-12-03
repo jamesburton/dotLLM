@@ -76,6 +76,17 @@ internal sealed unsafe class Qwen4ExpLoraContext(ComputeThreadPool? pool)
         }
     }
 
+    /// <summary>
+    /// <see cref="Validate"/> for admission (<see cref="IModel.RequireAdapterAcceptable"/>, #2161): the same checks, but every refusal is a
+    /// <see cref="LoraNotSupportedException"/> naming the site, so the server answers 400 <c>lora_not_supported</c> and the CLI prints one line before any prefill.
+    /// </summary>
+    public static void RequireAcceptable(ILoraAdapter adapter, ModelConfig config)
+    {
+        try { Validate(adapter, config); }
+        catch (LoraNotSupportedException) { throw; }
+        catch (Exception e) when (e is NotSupportedException or ArgumentException) { throw new LoraNotSupportedException(e.Message); }
+    }
+
     private static bool TryExpert(string proj, MoeConfig moe, int hidden, out (int In, int Out) shape)
     {
         shape = default;

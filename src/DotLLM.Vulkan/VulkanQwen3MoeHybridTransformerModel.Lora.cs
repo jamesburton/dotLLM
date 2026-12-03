@@ -55,6 +55,10 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         FusedPathDrop,
         /// <summary>Applies the shared expert's delta nowhere (the shared hooks are dropped).</summary>
         SkipShared,
+        /// <summary>qwen4exp (#2161): every site (token-level and expert) takes the factors of the layer four later (modulo the layer count): the same layer KIND on a model whose kinds repeat every four layers.</summary>
+        WrongLayerStride4,
+        /// <summary>The expert hooks swap the gate and up factors (a wrong projection / slot table).</summary>
+        SwapGateUp,
         /// <summary>Drops the router and shared-gate-vector sites only (the pre-#2131 behaviour for them).</summary>
         SkipRouting,
         /// <summary>Applies the router delta to the logits AFTER the top-k kernel consumed them (selection and weights ignore it).</summary>
@@ -86,6 +90,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>Delta dispatches recorded, token-level sites and expert sites (proof hooks: the hooks ran).</summary>
     internal long LoraSiteDispatches { get; private set; }
     internal long LoraExpertDispatches { get; private set; }
+
+    /// <summary>qwen4exp single-token MoE layers that would have taken the fused decode chain but took the adapter-aware indexed chain (proof hook, #2161).</summary>
+    internal long LoraSingleTokenMoeBypasses { get; private set; }
 
     private LoraDeltaGemvFusedF32Kernel LoraKernel(VulkanLoraAdapter.FactorFormat f)
     {
@@ -125,13 +132,25 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
             throw new LoraNotSupportedException("VulkanQwen3MoeHybridTransformerModel: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         if (tokenIds.Length == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
 
+        LoraBegin(adapter, tokenIds.Length);
+        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState: null); }
+        finally { LoraEnd(); }
+    }
+
+    /// <summary>
+    /// Stages <paramref name="adapter"/> on the device (cached per adapter), sizes the stage-1 scratch for <paramref name="rows"/> rows and makes it the adapter every delta hook of the
+    /// next recordings applies, until <see cref="LoraEnd"/>. The caller has admitted the adapter whole (<see cref="RequireAdapterAcceptable"/> or <see cref="Q4RequireLoraDeviceFit"/>). Shared by
+    /// <see cref="ForwardAdapter"/> and the qwen4exp host (#2161), which drives this model's layer recorders from its own forward.
+    /// </summary>
+    internal void LoraBegin(ILoraAdapter adapter, int rows)
+    {
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), packExperts: true);
         LoraKernel(vk.Format);
         if (vk.PackedGroupCount > 0) _moeLoraPacked ??= MoeIndexedLoraDeltaW16Kernel.Create(_device, _kernels.SpvDir);
         LastLoraDeviceBytes = vk.DeviceBytes;
-        long neededBytes = (long)tokenIds.Length * vk.Rank * LoraTmpElemBytes(vk.Format);
+        long neededBytes = (long)rows * vk.Rank * LoraTmpElemBytes(vk.Format);
         bool changed = _loraCache.Count != before;
         if (_loraTmp is null || _loraTmpBytes < neededBytes)
         {
@@ -148,9 +167,10 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         if (switched) LoraCacheSwitchResets++;
         _currentLora = vk;
         _currentLoraSource = adapter;
-        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState: null); }
-        finally { _currentLora = null; _currentLoraSource = null; }
     }
+
+    /// <summary>Ends the adapter scope opened by <see cref="LoraBegin"/>: the following recordings are the base model's.</summary>
+    internal void LoraEnd() { _currentLora = null; _currentLoraSource = null; }
 
     /// <inheritdoc/>
     /// <remarks>
@@ -162,9 +182,26 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(VulkanQwen3MoeHybridTransformerModel));
+        RequireDeviceFit(adapter, "Qwen3.5 MoE hybrid", _residentMoeBundles);
+        var moe = Config.Moe!;
+        Qwen3MoeHybridLora.RequireFit(adapter, nameof(VulkanQwen3MoeHybridTransformerModel), Config.NumLayers, Config.HiddenSize,
+            layer => moe.IsMoeLayer(layer) ? (moe.NumExperts, moe.MoeIntermediateSize) : (0, 0),
+            NonExpertSiteShape);
+        _loraValidated = adapter;
+    }
+
+    /// <summary>
+    /// The device half of admission (rank, descriptor-set budget, expert layout), shared with the qwen4exp host (#2161), whose site names and shapes its own
+    /// <c>Qwen4ExpLoraContext.RequireAcceptable</c> has already checked: <paramref name="bundles"/> are that host's routed-expert layers.
+    /// </summary>
+    internal static void Q4RequireLoraDeviceFit(ILoraAdapter adapter, string host, IReadOnlyList<VulkanQwen3MoeMoeUpload.LayerBundle?> bundles)
+        => RequireDeviceFit(adapter, host, bundles);
+
+    private static void RequireDeviceFit(ILoraAdapter adapter, string host, IReadOnlyList<VulkanQwen3MoeMoeUpload.LayerBundle?> bundles)
+    {
         if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
             throw new LoraNotSupportedException(
-                $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan Qwen3.5 MoE hybrid limit of {LoraDeltaGemvFusedF32Kernel.MaxRank}. Re-export the adapter with a lower rank or run it on CPU / CUDA.");
+                $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan {host} limit of {LoraDeltaGemvFusedF32Kernel.MaxRank}. Re-export the adapter with a lower rank or run it on CPU / CUDA.");
         // Descriptor-set budget: every token-level site takes one set in each of the two delta stages' caches, every (layer, projection) expert group one in the packed kernel's; each cache holds
         // DescriptorSetCache.Capacity sets. Refuse here what could not fit, instead of throwing mid-forward after the recurrent state advanced.
         int tokenSites = 0;
@@ -173,18 +210,13 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
             if (Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out string expertKind)) expertGroups.Add((layer, expertKind)); else tokenSites++;
         if (tokenSites > DescriptorSetCache.Capacity || expertGroups.Count > DescriptorSetCache.Capacity)
             throw new LoraNotSupportedException($"LoRA '{adapter.Name}': {tokenSites} token-level sites and {expertGroups.Count} expert groups exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; the adapter is refused rather than failing mid-forward.");
-        var moe = Config.Moe!;
-        Qwen3MoeHybridLora.RequireFit(adapter, nameof(VulkanQwen3MoeHybridTransformerModel), Config.NumLayers, Config.HiddenSize,
-            layer => moe.IsMoeLayer(layer) ? (moe.NumExperts, moe.MoeIntermediateSize) : (0, 0),
-            NonExpertSiteShape);
-        for (int l = 0; l < _residentMoeBundles.Length; l++)
+        for (int l = 0; l < bundles.Count; l++)
         {
-            var b = _residentMoeBundles[l];
+            var b = bundles[l];
             if (b is not null && (b.Tier is not null || b.Edge0 is not null || b.Edge0Mtp is not null))
                 throw new LoraNotSupportedException(
-                    $"LoRA '{adapter.Name}': layer {l} uses tiered or Edge0 latent experts, which have no LoRA hook on the Vulkan Qwen3.5 MoE hybrid; the adapter is refused rather than half applied.");
+                    $"LoRA '{adapter.Name}': layer {l} uses tiered or Edge0 latent experts, which have no LoRA hook on the Vulkan {host}; the adapter is refused rather than half applied.");
         }
-        _loraValidated = adapter;
     }
 
     /// <summary>Base-projection (input, output) dims of a non-expert LoRA site, or null when the layer has no such projection (the CPU / CUDA models' twin).</summary>
@@ -236,6 +268,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         if (LoraMut == LoraMutantVk.SkipNonExpert || (LoraMut == LoraMutantVk.SkipShared && kind == Qwen3MoeHybridLora.SiteKind.Shared)) return;
         if (LoraMut == LoraMutantVk.SkipRouting && kind is Qwen3MoeHybridLora.SiteKind.Router or Qwen3MoeHybridLora.SiteKind.SharedGateVector) return;
         if (LoraMut == LoraMutantVk.WrongLayer) layer ^= 1;
+        if (LoraMut == LoraMutantVk.WrongLayerStride4) layer = (layer + 4) % Config.NumLayers;
         if (lora.Get(layer, proj) is not { } w) return;
         if (w.InputDim != inputDim || w.OutputDim != outputDim)
             throw new InvalidOperationException($"LoRA layer {layer} '{proj}' is {w.InputDim}x{w.OutputDim}; the base projection is {inputDim}x{outputDim}.");
@@ -254,6 +287,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     private void ApplyExpertLoraVk(nint cmdBuf, int layer, string kind, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int rows, int inputDim, int outputDim)
     {
         if (_currentLora is not { } lora || LoraMut == LoraMutantVk.SkipExperts) return;
+        if (LoraMut == LoraMutantVk.WrongLayerStride4) layer = (layer + 4) % Config.NumLayers;
+        if (LoraMut == LoraMutantVk.SwapGateUp) kind = kind switch { "gate_proj" => "up_proj", "up_proj" => "gate_proj", _ => kind };
         if (lora.GetExperts(layer, kind) is not { } pe) return;
         if (pe.InputDim != inputDim || pe.OutputDim != outputDim)
             throw new InvalidOperationException($"LoRA layer {layer} expert '{kind}' is {pe.InputDim}x{pe.OutputDim}; the expert projection is {inputDim}x{outputDim}.");
