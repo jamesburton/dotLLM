@@ -146,6 +146,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 if (lw.Moe is not { } gate) return "not a MoE layer (no shared expert)";
                 if (gate.SharedExpertGate is null) return "this layer has no shared-expert gate vector";
                 return gate.NumSharedExperts != 1 ? "the layer does not have exactly one shared expert" : LoraShapeRefusal(w, gate.HiddenSize, 1, "shared-expert gate vector");
+            case "mlp.shared_experts.gate_proj" or "mlp.shared_experts.up_proj" or "mlp.shared_experts.down_proj":   // #2143: DeepSeek-style several shared experts as ONE fused site (n * sharedIntermediate wide)
+                if (lw.Moe is not { } many) return "not a MoE layer (no shared experts)";
+                if (many.NumSharedExperts < 1) return "this layer has no shared expert";
+                return proj.EndsWith("down_proj", StringComparison.Ordinal)
+                    ? LoraShapeRefusal(w, many.NumSharedExperts * many.SharedIntermediateSize, many.HiddenSize, "fused shared experts down projection")
+                    : LoraShapeRefusal(w, many.HiddenSize, many.NumSharedExperts * many.SharedIntermediateSize, "fused shared experts projection");
             case "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj" or "mlp.shared_expert.down_proj":   // #2143
                 if (lw.Moe is not { } shared) return "not a MoE layer (no shared expert)";
                 if (shared.NumSharedExperts != 1) return shared.NumSharedExperts == 0 ? "this layer has no shared expert" : "the layer has more than one shared expert (the site names a single one)";
@@ -2428,7 +2434,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _mlaVHeadDim = mlaVHeadDim;
         _mlaScale = mlaScale;
         _mlaRopeTheta = mlaRopeTheta;
-        _loraCache = new VulkanLoraAdapterCache(device);
+        _loraCache = new VulkanLoraAdapterCache(device) { SharedExpertSplit = Math.Max(0, config.Moe?.NumSharedExperts ?? 0) };
     }
 
     /// <summary>
@@ -5727,10 +5733,18 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     // top-k expert dispatch. Writes the post-MoE result into
                     // _state.NormOutput so the shared residual-add below
                     // works unchanged.
-                    if (TryRecordMoeLayerDecodeFused(cmdBuf, moeW, lw, seqLen, eps))
-                        downProjFused = true;   // the combine kernel wrote Residual + MoE output into AddScratch
-                    else
-                        RecordMoeLayer(cmdBuf, layer, moeW, lw, seqLen, eps);
+                    // #2143: per-layer LoRA flags the expert-arm predicates read; reset right after so no other caller sees a stale layer.
+                    _loraExpertsHere = _currentLora?.HasExpertSites(layer) == true;
+                    _loraMoeHere = _currentLora?.HasMoeSites(layer) == true;
+                    _loraMoeLayer = layer;
+                    try
+                    {
+                        if (TryRecordMoeLayerDecodeFused(cmdBuf, moeW, lw, seqLen, eps))
+                            downProjFused = true;   // the combine kernel wrote Residual + MoE output into AddScratch
+                        else
+                            RecordMoeLayer(cmdBuf, layer, moeW, lw, seqLen, eps);
+                    }
+                    finally { _loraExpertsHere = false; _loraMoeHere = false; }
                 }
                 ProfSample("ffn_moe");
             }
@@ -8120,7 +8134,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         //    same math, no transfer↔compute stage transition, dispatch
         //    count drops from O(seqLen·topK) to 1 per MoE layer.
         bool q41v2 = !ternLayer && !mmvqArm && CanUseGroupedQ4_1V2(moeW, seqLen, hidden, interm);
-        if (!(mmvqArm && mmvqXDiv) && !q41v2)
+        if (!(mmvqArm && mmvqXDiv && !_loraExpertsHere) && !q41v2)   // the indexed LoRA deltas read the F32 expanded input
         {
             _moeBroadcast!.Record(cmdBuf,
                 _state.NormOutput, _state.MoeExpandedInput!,
@@ -8136,7 +8150,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         else if (mmvqArm)
         {
             GenericMoeMmvqLayerCount++;
-            RecordGenericMoeMmvqExperts(cmdBuf, moeW, hidden, interm, numE, topK, expandedRows, mmvqXDiv);
+            RecordGenericMoeMmvqExperts(cmdBuf, layer, moeW, hidden, interm, numE, topK, expandedRows, mmvqXDiv);
         }
         else if (q41v2)
         {
@@ -8287,7 +8301,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // GLM-4.7-Flash meet the same shape; add them here once one passes (`Glm4MoeVulkanParityTests.DecodeFused_*` is the template).
         if (Config.Architecture is not (DotLLM.Core.Configuration.Architecture.Flint or DotLLM.Core.Configuration.Architecture.Glm4Moe)) return false;
         if (!MoeDecodeFusedEnabled || seqLen != 1 || moeW.GptOss is not null || moeW.NumSharedExperts != 1 || moeW.SharedExpertGate is not null
-            || _currentLora is not null || _residualScale != 1.0f || lw.PostFfnNormWeight is not null || lw.Gemma4 is not null
+            || _loraMoeHere || _residualScale != 1.0f || lw.PostFfnNormWeight is not null || lw.Gemma4 is not null
             || moeW.GateDeviceQuantType != QuantType.F32)
             return false;
         if (_moeScatterResidual is null || _rmsnormQuantQ8Fused is null || _swigluQuantQ8Fused is null || _quantizeQ8_1 is null
@@ -8332,6 +8346,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (!xDiv)
             _moeBroadcast!.Record(cmdBuf, _state.NormOutput, _state.MoeExpandedInput!, seqLen: 1, topK: topK, hidden: hidden);
         BarrierComputeToCompute(cmdBuf);
+        // #2143: the router delta joins the raw logits before the top-k (the only MoE LoRA site this fused layer carries; the delta leaves a barrier behind).
+        if (_currentLora is not null && LoraMut != LoraMutantVk.RouterAfterTopk && LoraMut != LoraMutantVk.SkipRouting)
+            MaybeApplyLoraDelta(cmdBuf, LoraMut == LoraMutantVk.WrongLayer ? _loraMoeLayer ^ 1 : _loraMoeLayer, "mlp.gate", _state.NormOutput, _state.MoeRouterLogits!, 1, hidden, numE);
 
         // 3. Top-k; (arm a) quantise the broadcast rows into the routed scratch.
         if (moeW.SigmoidGating)
@@ -8343,6 +8360,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (!xDiv)
             _quantizeQ8_1Rows!.Record(cmdBuf, _state.MoeExpandedInput!, _state.MoeQ8_1Xq!, _state.MoeQ8_1Xds!, n: topK, k: hidden);
         BarrierComputeToCompute(cmdBuf);
+        if (_currentLora is not null && LoraMut == LoraMutantVk.RouterAfterTopk)   // mutant: the delta lands after the selection was made
+            MaybeApplyLoraDelta(cmdBuf, _loraMoeLayer, "mlp.gate", _state.NormOutput, _state.MoeRouterLogits!, 1, hidden, numE);
+        if (RoutingTap is not null) RecordRoutingTapCopy(cmdBuf, _loraMoeLayer, 1, topK);
         ProfSample("moe_router_topk");
         DpStamp(cmdBuf, DpCatMoeRoute);
 
@@ -8418,7 +8438,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// </summary>
     private bool CanUseGroupedQuantMoe(in VulkanWeights.MoeLayerBuffers moeW, int seqLen, int hidden, int interm)
     {
-        if (!GroupedMoeEnabled || seqLen < EffGroupedMoeMinTokens || _currentLora is not null) return false;
+        if (!GroupedMoeEnabled || seqLen < EffGroupedMoeMinTokens || _loraExpertsHere) return false;
         if (_grpTileList is null || _moeExpertOffsets is null || _moeExpandGroupByExpert is null || _moeUngroupScatter is null) return false;
         if (_state.MoeGroupDispatchArgs is null || _state.MoeGroupedHidden is null || _state.MoePermutation is null
             || _state.MoeGroupedGateInter is null || _state.MoeGroupedUpInter is null) return false;
@@ -8458,11 +8478,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     private bool CanUseGenericMoeMmvq(in VulkanWeights.MoeLayerBuffers moeW, int seqLen, int hidden, int interm, out bool xDiv)
     {
         xDiv = false;
-        if (!GenericMoeMmvqEnabled || _currentLora is not null) return false;
+        if (!GenericMoeMmvqEnabled) return false;
         // Above 15 rows the grouped coopmat GEMM (or the scalar indexed kernel) is faster, but IQ-family / Q4_0 / Q4_1 banks have no scalar
         // indexed kernel: on a device without the grouped kernels (no wave64 coopmat, e.g. Arc) the MMVQ arm is their only path (#1171).
-        // The Q8_1 scratch is sized per forward for seqLen * topK rows, so any row count fits.
-        if (seqLen > 15 && !HasIqFormatBank(moeW)) return false;
+        // The same holds for a layer whose routed experts carry LoRA (#2143): the grouped arms are off for it, so a bank without a scalar kernel
+        // stays on this arm at any row count. The Q8_1 scratch is sized per forward for seqLen * topK rows, so any row count fits.
+        if (seqLen > 15 && !HasIqFormatBank(moeW) && !(_loraExpertsHere && LacksScalarIndexedKernel(moeW))) return false;
         if (_quantizeQ8_1Rows is null || _state.MoeQ8_1Xq is null || _state.MoeQ8_1Xds is null) return false;
         if (!GenericMoeMmvqBankSupported(moeW.W1DeviceQuantType, hidden, out bool d1)
             || !GenericMoeMmvqBankSupported(moeW.W3DeviceQuantType, hidden, out bool d3)
@@ -8470,6 +8491,21 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         xDiv = d1 && d3;
         return true;
     }
+
+    private static bool LacksScalarIndexedKernel(in VulkanWeights.MoeLayerBuffers moeW)
+        => !ScalarIndexedKernelExists(moeW.W1DeviceQuantType) || !ScalarIndexedKernelExists(moeW.W2DeviceQuantType) || !ScalarIndexedKernelExists(moeW.W3DeviceQuantType);
+
+    private static bool ScalarIndexedKernelExists(QuantType qt)
+        => qt is QuantType.F32 or QuantType.Q8_0 or QuantType.Q4_K or QuantType.Q5_K or QuantType.Q6_K or QuantType.MXFP4 or QuantType.NVFP4;
+
+    /// <summary>The MoE layer being recorded carries routed-expert LoRA sites (#2143): the expert arms that cannot take the indexed delta (grouped) are off for it. Set around the MoE FFN of each layer.</summary>
+    private bool _loraExpertsHere;
+
+    /// <summary>The MoE layer being recorded carries a shared-expert, gate-vector or routed-expert LoRA site: the fused single-token layer (which has only the router delta hook) is off for it.</summary>
+    private bool _loraMoeHere;
+
+    /// <summary>Layer index of the MoE layer being recorded (for the router delta inside the fused single-token layer).</summary>
+    private int _loraMoeLayer;
 
     private static bool HasIqFormatBank(in VulkanWeights.MoeLayerBuffers moeW)
         => MoeIqFormats.FromQuantizationType(moeW.W1DeviceQuantType) is not null
@@ -8514,7 +8550,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// <c>MoeExpandedInput</c>); on exit <c>MoeDownRows</c> holds the per-routed-row down outputs (gpt-oss down bias included), exactly as the
     /// scalar path leaves them. gpt-oss per-expert biases ride in the MXFP4 kernels' epilogue; other bank types add them with the separate dispatch.
     /// </summary>
-    private void RecordGenericMoeMmvqExperts(nint cmdBuf, in VulkanWeights.MoeLayerBuffers moeW, int hidden, int interm, int numE, int topK, int expandedRows, bool xDiv)
+    private void RecordGenericMoeMmvqExperts(nint cmdBuf, int layer, in VulkanWeights.MoeLayerBuffers moeW, int hidden, int interm, int numE, int topK, int expandedRows, bool xDiv)
     {
         var g = moeW.GptOss;
         bool bias = g is not null && !_gptOssDbg.NoExpertBias;
@@ -8542,10 +8578,19 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 BarrierComputeToCompute(cmdBuf);
         }
 
-        bool oai = g is { UseSwiGluOai: true } && !_gptOssDbg.PlainSwiGlu;
-        if (GenericMoeFuseEnabled && _gmSwiGluQuant is { } fused && (interm % 32) == 0)
+        bool lora = _loraExpertsHere;
+        if (lora)   // #2143: routed-expert LoRA deltas join the gate / up outputs (after the in-kernel bias, as on the scalar arm), reading the F32 expanded input
         {
-            // Down input = Q8_1(act(gate, up)) in one dispatch (the F32 activation is not needed: no LoRA on this arm). The gate/up reads of the
+            MaybeApplyMoeIndexedLoraDeltas(cmdBuf, layer, "gate_proj", _state.MoeExpandedInput!, _state.MoeTopkIndices!, _state.MoeGateInter!,
+                rows: expandedRows, inputDim: hidden, outputDim: interm, numExperts: numE);
+            MaybeApplyMoeIndexedLoraDeltas(cmdBuf, layer, "up_proj", _state.MoeExpandedInput!, _state.MoeTopkIndices!, _state.MoeUpInter!,
+                rows: expandedRows, inputDim: hidden, outputDim: interm, numExperts: numE);
+            BarrierComputeToCompute(cmdBuf);
+        }
+        bool oai = g is { UseSwiGluOai: true } && !_gptOssDbg.PlainSwiGlu;
+        if (GenericMoeFuseEnabled && _gmSwiGluQuant is { } fused && (interm % 32) == 0 && !lora)
+        {
+            // Down input = Q8_1(act(gate, up)) in one dispatch (the F32 activation is not needed: no LoRA on this arm; with LoRA the F32 activation feeds the down delta). The gate/up reads of the
             // scratch finished before the barrier above, so overwriting it is safe.
             fused.Record(cmdBuf, _state.MoeGateInter!, _state.MoeUpInter!, _state.MoeQ8_1Xq!, _state.MoeQ8_1Xds!, expandedRows * interm, oai);
             BarrierComputeToCompute(cmdBuf);
@@ -8570,6 +8615,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (bias && g!.DownBias is { } db && downBias is null)
         {
             _gptOss!.RecordExpertBiasAdd(cmdBuf, _state.MoeDownRows!, db, _state.MoeTopkIndices!, expandedRows, hidden, numE);
+            BarrierComputeToCompute(cmdBuf);
+        }
+        if (lora)
+        {
+            MaybeApplyMoeIndexedLoraDeltas(cmdBuf, layer, "down_proj", _state.MoeSiluInter!, _state.MoeTopkIndices!, _state.MoeDownRows!,
+                rows: expandedRows, inputDim: interm, outputDim: hidden, numExperts: numE);
             BarrierComputeToCompute(cmdBuf);
         }
     }
@@ -8747,7 +8798,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
 
     private bool CanUseGroupedF16Moe(
         in VulkanWeights.MoeLayerBuffers moeW, int hidden, int interm)
-        => _currentLora is null
+        => !_loraExpertsHere
         && _moeExpertOffsets is not null
         && _moeExpandGroupByExpert is not null
         && _moeGroupedMatmulF16Coopmat is not null
@@ -8851,9 +8902,21 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         VulkanDevice.Buffer ffnNormWeight, int seqLen, int hidden, float eps)
     {
         int numShared = moeW.NumSharedExperts;
-        // #2143: the single shared expert's projection sites (admission accepts them only for exactly one shared expert, so a multi-shared layer never has an entry to apply).
-        bool loraShared = _currentLora is not null && numShared == 1 && LoraMut != LoraMutantVk.SkipShared;
         int loraLayer = LoraMut == LoraMutantVk.WrongLayer ? layer ^ 1 : layer;
+        // #2143: shared-expert sites: one expert as mlp.shared_expert.* or the plural mlp.shared_experts.* (below); several as "#k" slices of the fused plural site (split at upload).
+        bool loraShared = _currentLora is not null && numShared >= 1 && LoraMut != LoraMutantVk.SkipShared;
+        // A single shared expert is adapted as mlp.shared_expert.*; several as per-expert slices ("#k") of the fused mlp.shared_experts.* sites (split at upload).
+        // One shared expert answers to the singular name AND to DeepSeek's plural one (HF builds one fused MLP: the loaders model a shipped checkpoint as NumSharedExperts = 1, width n * moe_intermediate).
+        void SharedDelta(string kind, int k, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int inDim, int outDim)
+        {
+            if (numShared == 1)
+            {
+                MaybeApplyLoraDelta(cmdBuf, loraLayer, $"mlp.shared_expert.{kind}", x, y, seqLen, inDim, outDim);
+                MaybeApplyLoraDelta(cmdBuf, loraLayer, $"mlp.shared_experts.{kind}", x, y, seqLen, inDim, outDim);
+            }
+            else
+                MaybeApplyLoraDelta(cmdBuf, loraLayer, $"mlp.shared_experts.{kind}#{k}", x, y, seqLen, inDim, outDim);
+        }
         int sharedI = moeW.SharedIntermediateSize;
         int hiddenElems = seqLen * hidden;
         int sharedInterElems = seqLen * sharedI;
@@ -8889,10 +8952,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             BarrierComputeToCompute(cmdBuf);
             if (loraShared)   // #2143: the shared gate / up deltas join their projections before the SwiGLU (each delta leaves a barrier behind)
             {
-                string gateSite = LoraMut == LoraMutantVk.SwapSharedGateUp ? "mlp.shared_expert.up_proj" : "mlp.shared_expert.gate_proj";
-                string upSite = LoraMut == LoraMutantVk.SwapSharedGateUp ? "mlp.shared_expert.gate_proj" : "mlp.shared_expert.up_proj";
-                MaybeApplyLoraDelta(cmdBuf, loraLayer, gateSite, sharedInput, _state.MoeSharedGate!, seqLen, hidden, sharedI);
-                MaybeApplyLoraDelta(cmdBuf, loraLayer, upSite, sharedInput, _state.MoeSharedUp!, seqLen, hidden, sharedI);
+                bool swap = LoraMut == LoraMutantVk.SwapSharedGateUp;
+                SharedDelta(swap ? "up_proj" : "gate_proj", s, sharedInput, _state.MoeSharedGate!, hidden, sharedI);
+                SharedDelta(swap ? "gate_proj" : "up_proj", s, sharedInput, _state.MoeSharedUp!, hidden, sharedI);
             }
 
             _swiglu.Record(cmdBuf, _state.MoeSharedGate!, _state.MoeSharedUp!, _state.MoeSharedSilu!,
@@ -8907,7 +8969,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     outputDim: hidden, inputDim: sharedI, seqLen: seqLen);
                 BarrierComputeToCompute(cmdBuf);
                 if (loraShared && LoraMut != LoraMutantVk.SharedDownAfterGate)   // #2143: before the sigmoid gate scales the shared output
-                    MaybeApplyLoraDelta(cmdBuf, loraLayer, "mlp.shared_expert.down_proj", _state.MoeSharedSilu!, _state.MoeSharedSumA!, seqLen, sharedI, hidden);
+                    SharedDelta("down_proj", s, _state.MoeSharedSilu!, _state.MoeSharedSumA!, sharedI, hidden);
                 activeSum = _state.MoeSharedSumA!;
             }
             else
@@ -8918,6 +8980,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     _state.MoeSharedSilu!, _state.MoeSharedDown!,
                     outputDim: hidden, inputDim: sharedI, seqLen: seqLen);
                 BarrierComputeToCompute(cmdBuf);
+                if (loraShared)   // #2143: expert s's down delta joins ITS output before it is summed
+                    SharedDelta("down_proj", s, _state.MoeSharedSilu!, _state.MoeSharedDown!, sharedI, hidden);
 
                 var sumDst = activeSum.Handle == _state.MoeSharedSumA!.Handle
                     ? _state.MoeSharedSumB!

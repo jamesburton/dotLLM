@@ -114,7 +114,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
     public static VulkanLoraAdapter Upload(VulkanDevice device, ILoraAdapter adapter) => UploadAs(device, adapter, FactorFormat.F32);
 
     /// <summary>Uploads with an explicit factor storage format.</summary>
-    public static unsafe VulkanLoraAdapter UploadAs(VulkanDevice device, ILoraAdapter adapter, FactorFormat format, bool packExperts = false)
+    public static unsafe VulkanLoraAdapter UploadAs(VulkanDevice device, ILoraAdapter adapter, FactorFormat format, bool packExperts = false, int sharedSplit = 0)
     {
         ArgumentNullException.ThrowIfNull(device);
         ArgumentNullException.ThrowIfNull(adapter);
@@ -150,6 +150,16 @@ internal sealed class VulkanLoraAdapter : IDisposable
                     if (region != LoraRegion.Any || !IsStandardTransformerProj(proj)) continue;
                     if (packExperts && proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) continue;   // packed below, one buffer pair per (layer, projection)
 
+                    if (sharedSplit > 1 && proj.StartsWith("mlp.shared_experts.", StringComparison.Ordinal))
+                    {
+                        // #2143: DeepSeek-style fused shared-expert site (n experts concatenated); one entry per expert, "<site>#k".
+                        foreach (var (name, part) in UploadSharedSplit(device, w, proj, rank, scale, format, sharedSplit))
+                        {
+                            layers[(layer, name)] = part;
+                            if (part.OutputDim > maxOutputDim) maxOutputDim = part.OutputDim;
+                        }
+                        continue;
+                    }
                     var lb = UploadOne(device, w, rank, scale, format);
                     layers[(layer, proj)] = lb;
                     if (lb.OutputDim > maxOutputDim) maxOutputDim = lb.OutputDim;
@@ -225,6 +235,29 @@ internal sealed class VulkanLoraAdapter : IDisposable
 
     /// <summary>Number of packed (layer, projection) expert groups (descriptor-set accounting, one per group).</summary>
     public int PackedGroupCount => _packed.Count;
+
+    private HashSet<int>? _expertLayers, _moeLayers;
+
+    private void BuildLayerSets()
+    {
+        var experts = new HashSet<int>();
+        var moe = new HashSet<int>();
+        foreach (var (layer, proj) in _layers.Keys)
+        {
+            bool e = proj.StartsWith("mlp.experts.", StringComparison.Ordinal);
+            if (e) experts.Add(layer);
+            if (e || proj is "mlp.shared_expert_gate" || proj.StartsWith("mlp.shared_expert", StringComparison.Ordinal)) moe.Add(layer);
+        }
+        foreach (var (layer, _) in _packed.Keys) { experts.Add(layer); moe.Add(layer); }
+        _moeLayers = moe;
+        _expertLayers = experts;
+    }
+
+    /// <summary>Whether the adapter targets routed experts of <paramref name="layer"/> (the grouped MoE arms, which cannot take the indexed delta, are bypassed for such a layer only).</summary>
+    public bool HasExpertSites(int layer) { if (_expertLayers is null) BuildLayerSets(); return _expertLayers!.Contains(layer); }
+
+    /// <summary>Whether the adapter targets a shared-expert, gate-vector or routed-expert site of <paramref name="layer"/> (NOT the router: its delta rides inside the fused single-token layer).</summary>
+    public bool HasMoeSites(int layer) { if (_moeLayers is null) BuildLayerSets(); return _moeLayers!.Contains(layer); }
 
     /// <summary>Number of per-site (non-packed) entries; each takes one descriptor set per delta stage.</summary>
     public int SiteCount => _layers.Count;
@@ -314,6 +347,66 @@ internal sealed class VulkanLoraAdapter : IDisposable
     {
         using var staging = device.Allocate(bytes.Length);
         device.UploadToDeviceLocal(bytes, staging, dst);
+    }
+
+    /// <summary>
+    /// Splits a fused shared-expert site (<c>mlp.shared_experts.{gate,up,down}_proj</c>, HF's one MLP of width n * sharedIntermediate) into <paramref name="n"/> per-expert entries named
+    /// <c>"{proj}#{k}"</c>: expert k owns output rows [k*sI, (k+1)*sI) of gate / up (A rows) and input columns [k*sI, (k+1)*sI) of down (B columns). <c>alpha / rank</c> is folded into B.
+    /// </summary>
+    private static unsafe List<(string Name, LayerBuffers Buffers)> UploadSharedSplit(VulkanDevice device, LoraLayerWeights w, string proj, int rank, float scale, FactorFormat format, int n)
+    {
+        bool down = proj.EndsWith("down_proj", StringComparison.Ordinal);
+        int fused = down ? w.InputDim : w.OutputDim;
+        if (fused % n != 0) throw new ArgumentException($"LoRA site '{proj}': fused width {fused} is not a multiple of the {n} shared experts.");
+        int sI = fused / n;
+        var b = new float[(long)rank * w.InputDim];
+        var a = new float[(long)w.OutputDim * rank];
+        DequantAndScale((void*)w.BHandle, w.WeightDType, w.InputDim, rank, scale, b);
+        DequantAndScale((void*)w.AHandle, w.ResolvedAWeightDType, rank, w.OutputDim, 1.0f, a);
+        var parts = new List<(string, LayerBuffers)>(n);
+        try
+        {
+            for (int k = 0; k < n; k++)
+            {
+                float[] bk, ak;
+                int inDim = down ? sI : w.InputDim, outDim = down ? w.OutputDim : sI;
+                if (down)
+                {
+                    bk = new float[(long)rank * sI];
+                    for (int r = 0; r < rank; r++) Array.Copy(b, (long)r * w.InputDim + (long)k * sI, bk, (long)r * sI, sI);
+                    ak = a;
+                }
+                else
+                {
+                    bk = b;
+                    ak = new float[(long)sI * rank];
+                    Array.Copy(a, (long)k * sI * rank, ak, 0, (long)sI * rank);
+                }
+                parts.Add(($"{proj}#{k}", UploadF32Pair(device, bk, ak, inDim, outDim, rank, format)));
+            }
+        }
+        catch { foreach (var (_, p) in parts) { p.B.Dispose(); p.A.Dispose(); } throw; }
+        return parts;
+    }
+
+    private static LayerBuffers UploadF32Pair(VulkanDevice device, float[] b, float[] a, int inDim, int outDim, int rank, FactorFormat format)
+    {
+        VulkanDevice.Buffer? bBuf = null, aBuf = null;
+        try
+        {
+            if (format == FactorFormat.F32)
+            {
+                bBuf = device.AllocateDeviceLocal(b.Length * (long)sizeof(float)); UploadF32ToDeviceLocal(device, b, bBuf);
+                aBuf = device.AllocateDeviceLocal(a.Length * (long)sizeof(float)); UploadF32ToDeviceLocal(device, a, aBuf);
+            }
+            else
+            {
+                var bb = Narrow(b, format); bBuf = device.AllocateDeviceLocal(bb.Length); UploadBytes(device, bb, bBuf);
+                var ab = Narrow(a, format); aBuf = device.AllocateDeviceLocal(ab.Length); UploadBytes(device, ab, aBuf);
+            }
+        }
+        catch { bBuf?.Dispose(); aBuf?.Dispose(); throw; }
+        return new LayerBuffers(bBuf, aBuf, inDim, outDim, rank);
     }
 
     private static unsafe LayerBuffers UploadOne(
@@ -519,6 +612,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
              or "in_proj_qkv" or "in_proj_z" or "in_proj_a" or "in_proj_b" or "out_proj"   // Qwen3.5 hybrid Gated DeltaNet sites (#2097)
              or "q_a_proj" or "q_b_proj" or "kv_a_proj_with_mqa" or "kv_b_proj"
              or "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj" or "mlp.shared_expert.down_proj"   // Qwen3.5 MoE hybrid shared expert (#2121); a model with no hook refuses them at admission
+             or "mlp.shared_experts.gate_proj" or "mlp.shared_experts.up_proj" or "mlp.shared_experts.down_proj"   // DeepSeek-style several shared experts, fused site (#2143)
              or "mlp.gate" or "mlp.shared_expert_gate"   // Qwen3.5 MoE hybrid router and shared-expert gate vector (#2131); a model with no hook refuses them at admission (an un-uploaded site would be silently dropped)
              || proj.StartsWith("mlp.experts.", StringComparison.Ordinal);
 
@@ -578,6 +672,9 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
     /// <summary>Resolves an upload for <paramref name="adapter"/>, uploading on first use.</summary>
     public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter) => GetOrAdd(adapter, VulkanLoraAdapter.FactorFormat.F32);
 
+    /// <summary>Number of shared experts of the owning model (DeepSeek-style fused <c>mlp.shared_experts.*</c> sites are split per expert at upload when above 1); set once by the model.</summary>
+    public int SharedExpertSplit { get; set; }
+
     /// <summary>Resolves an upload of <paramref name="adapter"/> in <paramref name="format"/>, uploading on first use.</summary>
     public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, bool packExperts = false)
     {
@@ -590,7 +687,7 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
         lock (_uploadLock)
         {
             if (_entries.TryGetValue(key, out existing)) return existing;
-            var fresh = VulkanLoraAdapter.UploadAs(_device, adapter, format, packExperts);
+            var fresh = VulkanLoraAdapter.UploadAs(_device, adapter, format, packExperts, SharedExpertSplit);
             if (!_entries.TryAdd(key, fresh))
             {
                 fresh.Dispose();

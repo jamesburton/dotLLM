@@ -303,6 +303,14 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
             case "mlp.shared_expert.down_proj":
                 ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: 1 } sd && w.InputDim == sd.SharedExpertIntermediateSize && w.OutputDim == cfg.HiddenSize;
                 return true;
+            // DeepSeek's PLURAL name (#2143): HF builds ONE fused MLP, and the loaders represent a shipped checkpoint as NumSharedExperts = 1 with SharedExpertIntermediateSize = n * moe_intermediate, so the
+            // site is as wide as that one expert. With NumSharedExperts > 1 (indexed-plural tensors) the site is the n experts concatenated (n * SharedExpertIntermediateSize); expert k owns slice k.
+            case "mlp.shared_experts.gate_proj" or "mlp.shared_experts.up_proj":
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0 } mg && w.InputDim == cfg.HiddenSize && w.OutputDim == mg.NumSharedExperts * mg.SharedExpertIntermediateSize;
+                return true;
+            case "mlp.shared_experts.down_proj":
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0 } md && w.InputDim == md.NumSharedExperts * md.SharedExpertIntermediateSize && w.OutputDim == cfg.HiddenSize;
+                return true;
             default:
                 return false;
         }
