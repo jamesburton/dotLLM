@@ -179,7 +179,7 @@ public static class ChatCompletionEndpoint
             try
             {
                 // A LoRA adapter rides the image prefill (#2097) on a model that applies it there; any other model would silently answer from the base model: refuse.
-                if (adapter is not null && state.Model is not DotLLM.Core.Vision.IImageInputModel { SupportsImageLora: true })
+                if (adapter is not null && !DotLLM.Core.Lora.VisionLoraSites.IsVisionOnly(adapter) && state.Model is not DotLLM.Core.Vision.IImageInputModel { SupportsImageLora: true })
                     throw new ImageInputException("Image input cannot be combined with a LoRA adapter on this model: its image prefill does not apply the adapter.");
                 var placeholder = view.Tokenizer!.Encode(DotLLM.Models.Vision.VisionSupport.ImagePlaceholderText(view.Config!.Architecture));
                 if (placeholder.Length != 1) throw new ImageInputException("The tokenizer does not define the image placeholder token.");
@@ -192,7 +192,7 @@ public static class ChatCompletionEndpoint
                 // The images widen the prompt (each placeholder becomes the image's token count): it must still fit the context with room for
                 // one generated token, checked before the encode (ImageInput), and max_tokens is clamped to what is left after the widening.
                 int ctx = view.Config!.MaxSequenceLength;
-                imageEmbeddings = await ImageInput.EncodeAsync(state, imageUrls, ctx - promptTokenCount - 1, ct);
+                imageEmbeddings = await ImageInput.EncodeAsync(state, imageUrls, ctx - promptTokenCount - 1, ct, adapter);
                 options = ImageInput.WithImages(options, imageEmbeddings, placeholder[0], ctx, promptTokenCount);
             }
             catch (ImageInputException ex)

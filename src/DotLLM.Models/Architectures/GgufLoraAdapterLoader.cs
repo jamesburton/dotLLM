@@ -49,8 +49,36 @@ public static unsafe class GgufLoraAdapterLoader
         _ => null,
     };
 
+    /// <summary>
+    /// Maps an mmproj tensor name (<c>v.blk.3.attn_qkv.weight</c>, <c>mm.0.weight</c>, <c>v.patch_embd.weight</c>, <c>v.patch_embd.weight.1</c>) to a vision LoRA
+    /// site (<see cref="VisionLoraSites"/>); false for any other tensor (position embeddings, norms, biases, CLS), which stays a named refusal.
+    /// </summary>
+    internal static bool TryMapVisionSite(string tensor, out int index, out string site)
+    {
+        index = 0; site = "";
+        if (tensor == "v.patch_embd.weight") { site = VisionLoraSites.PatchEmbd; return true; }
+        if (tensor == "v.patch_embd.weight.1") { site = VisionLoraSites.PatchEmbd1; return true; }
+        if (tensor.StartsWith("mm.", StringComparison.Ordinal) && tensor.EndsWith(".weight", StringComparison.Ordinal))
+        {
+            string s = tensor[..^7];
+            if (s is VisionLoraSites.Mm0 or VisionLoraSites.Mm1 or VisionLoraSites.Mm2) { site = s; return true; }
+            return false;
+        }
+        if (tensor.StartsWith("v.blk.", StringComparison.Ordinal) && tensor.EndsWith(".weight", StringComparison.Ordinal))
+        {
+            string rest = tensor[6..^7];
+            int dot = rest.IndexOf('.');
+            if (dot <= 0 || !int.TryParse(rest.AsSpan(0, dot), out index) || index < 0) return false;
+            string s = rest[(dot + 1)..];
+            if (!VisionLoraSites.IsBlockSite(s)) return false;
+            site = s;
+            return true;
+        }
+        return false;
+    }
+
     /// <summary>Loads the adapter GGUF at <paramref name="path"/>.</summary>
-    /// <exception cref="NotSupportedException">The file is not a LoRA adapter, targets the vision tower or an unsupported tensor, or mixes ranks.</exception>
+    /// <exception cref="NotSupportedException">The file is not a LoRA adapter, has a tensor that is not a text or vision-tower / projector linear site (position embeddings, norms, biases), or mixes ranks.</exception>
     /// <param name="name">Adapter name.</param>
     /// <param name="path">The adapter GGUF.</param>
     /// <param name="baseConfig">Unused (shape checks are the model's); kept for symmetry with the PEFT loader.</param>
@@ -70,7 +98,7 @@ public static unsafe class GgufLoraAdapterLoader
         float alpha = md.TryGetValue("adapter.lora.alpha", out _) ? md.GetFloat32("adapter.lora.alpha") : md.GetFloat32OrDefault("adapter.lora_alpha", 0f);
 
         var pairs = new Dictionary<(int Layer, string Proj), (GgufTensorDescriptor A, GgufTensorDescriptor? B)>();
-        var vision = new List<string>();
+        var visionPairs = new Dictionary<(int Index, string Site), (GgufTensorDescriptor A, GgufTensorDescriptor? B)>();
         var unsupported = new List<string>();
         foreach (var t in file.Tensors)
         {
@@ -81,7 +109,11 @@ public static unsafe class GgufLoraAdapterLoader
             if (n.StartsWith("v.", StringComparison.Ordinal) || n.StartsWith("mm.", StringComparison.Ordinal) || n.StartsWith("vision", StringComparison.Ordinal)
                 || n.StartsWith("clip.", StringComparison.Ordinal) || n.StartsWith("visual.", StringComparison.Ordinal))
             {
-                vision.Add(n);
+                // Vision-tower / projector factors (#2170): <mmproj tensor name>.lora_a / .lora_b, named by analogy with the mmproj tensors (llama.cpp has no vision LoRA).
+                if (!TryMapVisionSite(n[..^7], out int vIndex, out string vSite)) { unsupported.Add(n); continue; }
+                var vkey = (vIndex, vSite);
+                visionPairs.TryGetValue(vkey, out var vcur);
+                visionPairs[vkey] = isA ? (t, vcur.B) : (vcur.A, t);
                 continue;
             }
             string stem = n[..^7];   // drop ".lora_a" / ".lora_b"
@@ -96,23 +128,21 @@ public static unsafe class GgufLoraAdapterLoader
             pairs.TryGetValue(key, out var cur);
             pairs[key] = isA ? (t, cur.B) : (cur.A, t);
         }
-        if (vision.Count > 0)
-            throw new NotSupportedException(
-                $"LoRA adapter '{path}' targets the vision tower ({string.Join(", ", vision.Take(3))}{(vision.Count > 3 ? ", ..." : "")}): " +
-                "adapters on the ViT / multimodal projector are not supported (the image encoder runs the unadapted projector weights). Use a text-model-only adapter.");
         if (unsupported.Count > 0)
             throw new NotSupportedException(
                 $"LoRA adapter '{path}' has tensors the runtime cannot apply: {string.Join(", ", unsupported.Take(5))}{(unsupported.Count > 5 ? ", ..." : "")}.");
-        if (pairs.Count == 0) throw new NotSupportedException($"LoRA adapter '{path}' has no LoRA tensors.");
+        if (pairs.Count == 0 && visionPairs.Count == 0) throw new NotSupportedException($"LoRA adapter '{path}' has no LoRA tensors.");
 
         int rank = 0;
-        foreach (var (key, p) in pairs)
+        var allPairs = pairs.Select(kv => (Label: $"layer {kv.Key.Layer} '{kv.Key.Proj}'", kv.Value))
+            .Concat(visionPairs.Select(kv => (Label: $"vision {VisionLoraSites.TensorName(kv.Key.Index, kv.Key.Site)}", kv.Value))).ToArray();
+        foreach (var (label, p) in allPairs)
         {
             if (p.A.Name is null || p.B is null)
-                throw new InvalidDataException($"LoRA adapter '{path}': layer {key.Layer} '{key.Proj}' has only one of lora_a / lora_b.");
+                throw new InvalidDataException($"LoRA adapter '{path}': {label} has only one of lora_a / lora_b.");
             int r = p.A.Shape[1];
             if (p.B.Value.Shape[0] != r)
-                throw new InvalidDataException($"LoRA adapter '{path}': layer {key.Layer} '{key.Proj}' rank mismatch (lora_a {p.A.Shape}, lora_b {p.B.Value.Shape}).");
+                throw new InvalidDataException($"LoRA adapter '{path}': {label} rank mismatch (lora_a {p.A.Shape}, lora_b {p.B.Value.Shape}).");
             if (rank == 0) rank = r;
             else if (rank != r) throw new NotSupportedException($"LoRA adapter '{path}' mixes ranks ({rank} and {r}); one rank per adapter is supported.");
         }
@@ -122,11 +152,17 @@ public static unsafe class GgufLoraAdapterLoader
         var adapter = new LoraAdapter(name, rank, alpha, targets);
         try
         {
-            foreach (var (key, p) in pairs.OrderBy(k => k.Key.Layer).ThenBy(k => k.Key.Proj, StringComparer.Ordinal))
+            var work = pairs.OrderBy(k => k.Key.Layer).ThenBy(k => k.Key.Proj, StringComparer.Ordinal)
+                .Select(kv => (kv.Key.Layer, kv.Key.Proj, Vision: false, kv.Value))
+                .Concat(visionPairs.OrderBy(k => k.Key.Index).ThenBy(k => k.Key.Site, StringComparer.Ordinal)
+                    .Select(kv => (kv.Key.Index, kv.Key.Site, Vision: true, kv.Value)));
+            foreach (var (layerOrIndex, projOrSite, isVision, p) in work)
             {
+                var key = (Layer: layerOrIndex, Proj: projOrSite);
+                string label = isVision ? $"vision {VisionLoraSites.TensorName(layerOrIndex, projOrSite)}" : $"layer {key.Layer} '{key.Proj}'";
                 var (aDesc, bDesc) = (p.A, p.B!.Value);
                 if (aDesc.QuantizationType != bDesc.QuantizationType)
-                    throw new NotSupportedException($"LoRA adapter '{path}': layer {key.Layer} '{key.Proj}' mixes factor types {aDesc.QuantizationType}/{bDesc.QuantizationType}.");
+                    throw new NotSupportedException($"LoRA adapter '{path}': {label} mixes factor types {aDesc.QuantizationType}/{bDesc.QuantizationType}.");
                 LoraWeightDType dt = aDesc.QuantizationType switch
                 {
                     QuantizationType.F32 => LoraWeightDType.F32,
@@ -154,7 +190,9 @@ public static unsafe class GgufLoraAdapterLoader
                         Buffer.MemoryCopy((void*)file.TensorDataPointer(aDesc), (void*)bH, aBytes, aBytes);
                         Buffer.MemoryCopy((void*)file.TensorDataPointer(bDesc), (void*)aH, bBytes, bBytes);
                     }
-                    adapter.AddLayerWeights(key.Layer, key.Proj, new LoraLayerWeights(aH, bH, inDim, outDim, dt));
+                    var lw = new LoraLayerWeights(aH, bH, inDim, outDim, dt);
+                    if (isVision) adapter.AddVisionWeights(layerOrIndex, projOrSite, lw);
+                    else adapter.AddLayerWeights(key.Layer, key.Proj, lw);
                 }
                 catch
                 {

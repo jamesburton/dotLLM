@@ -43,7 +43,23 @@ public static class LoraAdmission
     public static void EnsureSupported(IModel? model, ILoraAdapter? adapter)
     {
         if (adapter is null || model is null) return;
+        if (VisionLoraSites.IsVisionOnly(adapter))
+        {
+            // Nothing for the text graph to apply (the engine runs it without the adapter): any image-input model serves it, applying text adapters or not.
+            if (model is DotLLM.Core.Vision.IImageInputModel) return;
+            var (vi, vs, _) = adapter.EnumerateVisionWeights()[0];
+            throw new LoraNotSupportedException(
+                $"LoRA adapter '{adapter.Name}' targets the vision tower / projector ({VisionLoraSites.TensorName(vi, vs)}, ...) but {model.GetType().Name} takes no image input.");
+        }
         if (!model.SupportsRuntimeLora) throw new LoraNotSupportedException(model.GetType());
+        // Vision-tower / projector factors (#2170) can only be applied by a model that takes images and applies adapters on the image path; any other model
+        // would answer from the base tower, so it is refused naming the first site.
+        if (VisionLoraSites.HasVision(adapter) && model is not DotLLM.Core.Vision.IImageInputModel { SupportsImageLora: true })
+        {
+            var (index, site, _) = adapter.EnumerateVisionWeights()[0];
+            throw new LoraNotSupportedException(
+                $"LoRA adapter '{adapter.Name}' targets the vision tower / projector ({VisionLoraSites.TensorName(index, site)}, ...) but {model.GetType().Name} has no image input that applies an adapter.");
+        }
         model.RequireAdapterAcceptable(adapter);   // per-adapter sites / shapes: an adapter the model cannot apply WHOLE is refused here, before prefill
     }
 }

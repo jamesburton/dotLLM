@@ -2,6 +2,7 @@ using System.Numerics.Tensors;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Vision;
 using DotLLM.Cpu.Kernels;
 using DotLLM.Cpu.Threading;
@@ -233,19 +234,72 @@ public sealed unsafe class QwenVlVisionEncoder : IImageEncoder
         }
     }
 
-    /// <summary>Encodes an already-normalised interleaved-RGB float image whose sides are multiples of 32 (test seam).</summary>
-    internal ImageEmbeddings EncodeNormalized(ReadOnlySpan<float> hwc, int width, int height, string contentHash = "")
+    /// <inheritdoc/>
+    public bool SupportsVisionLora => true;
+
+    private VisionLoraApplier? _lora;
+
+    /// <summary>Test seam: deliberately wrong vision-LoRA application.</summary>
+    internal VisionLoraMutant LoraMutant { get; set; }
+
+    /// <summary>Test seam: receives the tensor name of every site a vision delta was applied at.</summary>
+    internal Action<string>? LoraTap { get; set; }
+
+    /// <summary>Refuses, naming the site, any factor pair this tower has no matching linear for.</summary>
+    internal void ValidateAdapter(ILoraAdapter adapter)
+        => VisionLoraApplier.Validate(adapter, "Qwen3-VL (qwen3vl_merger)", _nLayer, (index, site) => site switch
+        {
+            VisionLoraSites.PatchEmbd or VisionLoraSites.PatchEmbd1 => (3 * P * P, _hidden),
+            VisionLoraSites.AttnQkv => (_hidden, 3 * _hidden),
+            VisionLoraSites.AttnOut => (_hidden, _hidden),
+            VisionLoraSites.FfnUp => (_hidden, _ff),
+            VisionLoraSites.FfnDown => (_ff, _hidden),
+            VisionLoraSites.Mm0 => (_mm0.In, _mm0.Out),
+            VisionLoraSites.Mm2 => (_mm1.In, _mm1.Out),
+            _ => null,
+        });
+
+    /// <inheritdoc/>
+    public ImageEmbeddings Encode(DecodedImage image, ILoraAdapter? adapter, CancellationToken cancellationToken = default)
     {
+        if (!VisionLoraSites.HasVision(adapter)) return Encode(image, cancellationToken);
+        ArgumentNullException.ThrowIfNull(image);
+        ValidateAdapter(adapter!);
         lock (_lock)
         {
+            _lora = new VisionLoraApplier(adapter!, _nLayer, LoraMutant) { Tap = LoraTap };
+            try
+            {
+                _arena.Reset();
+                var (w, h) = QwenVlImagePreprocessor.PlanSize(image.Width, image.Height, _overLimit);
+                var hwc = _arena.Alloc<float>(w * h * 3);
+                QwenVlImagePreprocessor.Normalize(image, hwc, SwapRgb, _overLimit);
+                var result = RunLocked(hwc, w, h, image.ContentHash, cancellationToken);
+                result.VisionAdapterIdentity = VisionLoraSites.IdentityOf(adapter);
+                return result;
+            }
+            finally { _lora = null; LastPeakScratchBytes = _arena.Capacity; _arena.Trim(ScratchKeepBytes); }
+        }
+    }
+
+    /// <summary>Encodes an already-normalised interleaved-RGB float image whose sides are multiples of 32 (test seam).</summary>
+    internal ImageEmbeddings EncodeNormalized(ReadOnlySpan<float> hwc, int width, int height, string contentHash = "", ILoraAdapter? adapter = null)
+    {
+        bool lora = VisionLoraSites.HasVision(adapter);
+        if (lora) ValidateAdapter(adapter!);
+        lock (_lock)
+        {
+            if (lora) _lora = new VisionLoraApplier(adapter!, _nLayer, LoraMutant) { Tap = LoraTap };
             try
             {
                 _arena.Reset();
                 var copy = _arena.Alloc<float>(hwc.Length);
                 hwc.CopyTo(copy);
-                return RunLocked(copy, width, height, contentHash, default);
+                var result = RunLocked(copy, width, height, contentHash, default);
+                if (lora) result.VisionAdapterIdentity = VisionLoraSites.IdentityOf(adapter);
+                return result;
             }
-            finally { LastPeakScratchBytes = _arena.Capacity; _arena.Trim(ScratchKeepBytes); }
+            finally { _lora = null; LastPeakScratchBytes = _arena.Capacity; _arena.Trim(ScratchKeepBytes); }
         }
     }
 
@@ -290,6 +344,13 @@ public sealed unsafe class QwenVlVisionEncoder : IImageEncoder
                 default: MatMul.GemmF32((float*)kernel, a, c, E, 3 * P * P, n, _pool); break;
             }
         }
+        if (_lora is { } pl)
+            fixed (float* a = patches) fixed (float* c = x)
+            {
+                // Both temporal kernels see the same frame of a still image, so each adapted kernel adds its delta over the same im2col rows.
+                pl.Apply(0, VisionLoraSites.PatchEmbd, a, c, n, 3 * P * P, E);
+                pl.Apply(0, VisionLoraSites.PatchEmbd1, a, c, n, 3 * P * P, E);
+            }
         AddBias(x, (float*)_patchBias, n, E);
         Trace?.Invoke("patch_embd", x, n, E);
 
@@ -322,7 +383,7 @@ public sealed unsafe class QwenVlVisionEncoder : IImageEncoder
             ct.ThrowIfCancellationRequested();
             var b = _blocks[il];
             LayerNorm(x, xn, (float*)b.Ln1W, (float*)b.Ln1B, n);
-            Linear(b.Qkv, (float*)b.QkvB, xn, qkv, n);
+            Linear(b.Qkv, (float*)b.QkvB, xn, qkv, n, il, VisionLoraSites.AttnQkv);
             for (int t = 0; t < n; t++)
             {
                 qkv.Slice(t * 3 * E, E).CopyTo(q.Slice(t * E, E));
@@ -332,12 +393,12 @@ public sealed unsafe class QwenVlVisionEncoder : IImageEncoder
             Rope(q, cosY, sinY, cosX, sinX, n);
             Rope(k, cosY, sinY, cosX, sinX, n);
             Attention(q, k, v, att, n);
-            Linear(b.O, (float*)b.OB, att, proj, n);
+            Linear(b.O, (float*)b.OB, att, proj, n, il, VisionLoraSites.AttnOut);
             TensorPrimitives.Add(proj.Slice(0, n * E), x.Slice(0, n * E), x.Slice(0, n * E));
             LayerNorm(x, xn, (float*)b.Ln2W, (float*)b.Ln2B, n);
-            Linear(b.Up, (float*)b.UpB, xn, hid, n);
+            Linear(b.Up, (float*)b.UpB, xn, hid, n, il, VisionLoraSites.FfnUp);
             Gelu(hid, n * _ff);
-            Linear(b.Down, (float*)b.DownB, hid, proj, n);
+            Linear(b.Down, (float*)b.DownB, hid, proj, n, il, VisionLoraSites.FfnDown);
             TensorPrimitives.Add(x.Slice(0, n * E), proj.Slice(0, n * E), x.Slice(0, n * E));
             Trace?.Invoke($"layer_out-{il}", x, n, E);
         }
@@ -352,10 +413,10 @@ public sealed unsafe class QwenVlVisionEncoder : IImageEncoder
         // x [n][E] is already [nm][4E] row-major: block t holds tokens 4t..4t+3 in (ky, kx) order.
         var merged = x.Slice(0, nm * 4 * E);
         var mid = _arena.Alloc<float>(nm * _mm0.Out);
-        Linear(_mm0, (float*)_mm0B, merged, mid, nm);
+        Linear(_mm0, (float*)_mm0B, merged, mid, nm, 0, VisionLoraSites.Mm0);
         Gelu(mid, nm * _mm0.Out);
         var outF = _arena.Alloc<float>(nm * _outDim);
-        Linear(_mm1, (float*)_mm1B, mid, outF, nm);
+        Linear(_mm1, (float*)_mm1B, mid, outF, nm, 0, VisionLoraSites.Mm2);
         Trace?.Invoke("projected", outF, nm, _outDim);
 
         var result = new ImageEmbeddings(mw, mh, _outDim, hash);
@@ -387,9 +448,13 @@ public sealed unsafe class QwenVlVisionEncoder : IImageEncoder
         }
     }
 
-    private void Linear(Mat w, float* bias, Span<float> input, Span<float> output, int n)
+    private void Linear(Mat w, float* bias, Span<float> input, Span<float> output, int n, int index, string site)
     {
         GemmMat(w, input, output, n);
+        // Vision LoRA (#2170): the delta joins the GEMM output before the bias and before the activation that follows (x is the activation the GEMM read).
+        if (_lora is { } l)
+            fixed (float* a = input) fixed (float* c = output)
+                l.Apply(index, site, a, c, n, w.In, w.Out);
         AddBias(output, bias, n, w.Out);
     }
 
