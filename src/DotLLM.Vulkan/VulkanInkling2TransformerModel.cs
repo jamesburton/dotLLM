@@ -231,6 +231,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     /// <summary>Test/diagnostic hook: receives named intermediates (null = off). Setting it splits the forward into several submissions.</summary>
     internal Inkling2VkTraceSink? Trace { get; set; }
 
+    /// <summary>Test/diagnostic hook (#2143): receives each MoE slot's expert selection <c>[T, top-k]</c> after the route kernel (null = off, zero cost; flushes when set).</summary>
+    internal Action<int, int[]>? RouteTrace { get; set; }
+
     /// <summary>How the weights reached the device (DirectStorage / zero-copy import / staged host bounce), for the PR's direct-transfer evidence.</summary>
     public string WeightLoadReport { get; private set; } = "";
 
@@ -1138,6 +1141,13 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         {
             var route = Kernel("route", "olala_moe_route", 5, 4);
             Run(route, (1u << 3) | (1u << 4), [(uint)H, (uint)_experts, (uint)_topk, F(_c.ExpertWeightsScale)], (uint)T, 1, 1, lw.Router, _mn, lw.ExpBias, _sel, _selW);
+        }
+        if (RouteTrace is { } routeTrace)
+        {
+            Flush();
+            var raw = new float[T * _topk];
+            _device.Download(_sel, raw);
+            routeTrace(slotIx, MemoryMarshal.Cast<float, int>(raw.AsSpan()).ToArray());
         }
 
         string gt = lw.GateUpQt == QuantizationType.NVFP4 ? "nvfp4" : "q8_0", dt = lw.DownQt == QuantizationType.NVFP4 ? "nvfp4" : "q8_0";

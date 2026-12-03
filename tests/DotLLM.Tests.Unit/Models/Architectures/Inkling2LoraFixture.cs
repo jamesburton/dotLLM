@@ -33,13 +33,151 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
     /// <summary>The per-expert scales of the two banks (the NVFP4 contract, here on F32 banks): index <c>[layer][expert]</c>; the oracle divides the merged delta by them.</summary>
     public readonly float[][] GateUpScale = new float[NumLayers][], DownScale = new float[NumLayers][];
 
-    public Inkling2LoraFixture(int seed = 7)
+    public Inkling2LoraFixture(int seed = 7, bool q8Exact = false, bool grid = false)
     {
         Seed = seed;
+        Q8Exact = q8Exact || grid;
+        Grid = grid;
         Build();
+        if (grid) SnapToGrid();
+        else if (q8Exact) RoundTripQ8();
     }
 
     public int Seed { get; }
+
+    // ───────────────────────────── grid mode: a merged-weights oracle that survives Q8_0 / BF16 storage ─────────────────────────────
+
+    /// <summary>
+    /// Grid mode (#2143, the Vulkan merged-weights oracle). The Vulkan model reads only Q8_0 / NVFP4 matrices and BF16 controllers, so merging an adapter into F32 weights and
+    /// re-quantizing would add a re-quantization error of the same order as the delta. In grid mode every Q8_0-destined tensor is <c>k * 2^-e</c> per 32-block with an anchor
+    /// <c>|k| = 127</c> at the block's first column and <c>|k| &lt;= 100</c> elsewhere, so the Q8_0 block scale is exactly <c>2^-e</c>; the controllers and the router are
+    /// <c>k * 2^-e</c> with <c>|k| &lt;= 200</c> (exact in BF16); the per-expert scales are 0.5 or 1. A <see cref="BuildGridAdapter"/> delta is an integer multiple of the same
+    /// step, at most 6 steps per element, and never touches an anchor column, so <c>W + delta</c> (divided by an expert scale) stays exactly representable: the merged model
+    /// stores the merged weights without rounding (<see cref="AssertMergedIsExact"/> proves it), and hook vs merged differ only in accumulation order and activation rounding.
+    /// </summary>
+    public bool Grid { get; }
+
+    /// <summary>Grid step exponent <c>e</c> (step <c>2^-e</c>) of each snapped tensor.</summary>
+    public readonly Dictionary<string, int> GridExp = new();
+
+    private static bool IsControllerOrRouter(string name) => name.Contains("_ctrl_", StringComparison.Ordinal) || name.EndsWith("ffn_gate_inp.weight", StringComparison.Ordinal);
+
+    private void SnapToGrid()
+    {
+        foreach (var name in Tensors.Keys.ToList())
+        {
+            bool q8 = QuantizesToQ8(name), bf = IsControllerOrRouter(name);
+            if (!q8 && !bf) continue;
+            var (dims, data) = Tensors[name];
+            float max = data.Max(MathF.Abs);
+            int kMax = q8 ? 100 : 200;
+            int e = (int)Math.Ceiling(-Math.Log2(max / kMax));   // step <= max / kMax: the snapped values use most of the range
+            GridExp[name] = e;
+            float step = MathF.ScaleB(1f, -e);
+            var rng = new Random((int)StableSeed(Seed, name, 99));
+            var snapped = new float[data.Length];
+            for (int j = 0; j < data.Length; j++)
+            {
+                if (q8 && j % 32 == 0) { snapped[j] = (rng.Next(2) == 0 ? -127 : 127) * step; continue; }
+                int k = Math.Clamp((int)MathF.Round(data[j] / step), -kMax, kMax);
+                snapped[j] = k * step;
+            }
+            Tensors[name] = (dims, snapped);
+        }
+        for (int il = 0; il < NumLayers; il++)
+            for (int e = 0; e < Experts; e++)
+            {
+                GateUpScale[il][e] = (StableSeed(Seed, $"gus{il}.{e}") & 1) == 0 ? 0.5f : 1f;   // in place: the .scale tensors share these arrays
+                DownScale[il][e] = (StableSeed(Seed, $"ds{il}.{e}") & 1) == 0 ? 0.5f : 1f;
+            }
+    }
+
+    /// <summary>The tensor (and its grid exponent) a site writes, the expert scale its merged delta is divided by, and whether its input dim has Q8_0 anchor columns.</summary>
+    private (string Tensor, int Exp, float Divisor, bool Q8) GridSite(int layer, string proj)
+    {
+        string tensor; float div = 1f;
+        if (Inkling2Lora.TryParseExpertSite(proj, out int e, out string kind))
+        {
+            tensor = kind == "down_proj" ? $"blk.{layer}.ffn_down_exps.weight" : $"blk.{layer}.ffn_gate_up_exps.weight";
+            div = kind == "down_proj" ? DownScale[layer][e] : GateUpScale[layer][e];
+        }
+        else tensor = TensorOf(layer, proj);
+        return (tensor, GridExp[tensor], div, QuantizesToQ8(tensor));
+    }
+
+    /// <summary>
+    /// A grid-mode adapter (<c>alpha == rank</c>, so the scale is 1): each row of A has <paramref name="nnzPerRow"/> entries of <c>+-2^-pa</c> on ranks drawn from
+    /// <c>[minRank, rank)</c>, B is <c>{-1, 0, 1} * 2^-pb</c> with zero anchor columns, and <c>pa + pb</c> is the target tensor's grid exponent. The factors are exact in F16 and
+    /// BF16 (so this adapter cannot see factor narrowing: the random-factor tests cover that).
+    /// </summary>
+    public LoraAdapter BuildGridAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, int seed = 13, int nnzPerRow = 6, int minRank = 0)
+    {
+        if (!Grid) throw new InvalidOperationException("grid adapters need a grid-mode fixture");
+        var adapter = new LoraAdapter(name, rank, rank, ["fixture-grid"]);
+        foreach (var (layer, proj) in sites)
+        {
+            var (inDim, outDim) = DimsOf(layer, proj);
+            var (_, exp, _, q8) = GridSite(layer, proj);
+            int pb = exp / 2, pa = exp - pb;
+            float av = MathF.ScaleB(1f, -pa), bv = MathF.ScaleB(1f, -pb);
+            var rng = new Random((int)StableSeed(seed, proj, layer));
+            nint b = LoraAdapter.AllocAligned((long)rank * inDim), a = LoraAdapter.AllocAligned((long)outDim * rank);
+            for (long i = 0; i < (long)rank * inDim; i++)
+                ((float*)b)[i] = q8 && (i % inDim) % 32 == 0 ? 0f : (rng.Next(3) - 1) * bv;
+            new Span<float>((void*)a, outDim * rank).Clear();
+            int span = rank - minRank, nnz = Math.Min(nnzPerRow, span);
+            for (int o = 0; o < outDim; o++)
+                foreach (int r in Enumerable.Range(minRank, span).OrderBy(_ => rng.Next()).Take(nnz))
+                    ((float*)a)[o * rank + r] = (rng.Next(2) == 0 ? -1 : 1) * av;
+            adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inDim, outDim));
+        }
+        return adapter;
+    }
+
+    /// <summary>
+    /// Grid mode: after <see cref="Merge"/>, every merged tensor must still be stored without rounding by the Vulkan loader: each Q8_0-destined tensor round-trips Q8_0 bit-exactly and
+    /// each controller round-trips BF16 bit-exactly. A merged block that outgrew its anchor (a changed block scale) would silently turn the oracle noisy: this throws instead.
+    /// </summary>
+    public void AssertMergedIsExact()
+    {
+        foreach (var (name, (_, data)) in Tensors)
+        {
+            if (QuantizesToQ8(name))
+            {
+                byte[] q = Quantize.FromFloat32(data, data.Length, QuantizationType.Q8_0);
+                var back = new float[data.Length];
+                fixed (byte* qp = q) Dequantize.ToFloat32((nint)qp, data.Length, QuantizationType.Q8_0, back);
+                for (int i = 0; i < data.Length; i++)
+                    if (back[i] != data[i]) throw new InvalidOperationException($"{name}[{i}] = {data[i]} does not round-trip Q8_0 ({back[i]}): the grid oracle would be noisy");
+            }
+            else if (name.Contains("_ctrl_", StringComparison.Ordinal))
+                for (int i = 0; i < data.Length; i++)
+                {
+                    float r = BitConverter.UInt32BitsToSingle(BitConverter.SingleToUInt32Bits(data[i]) & 0xFFFF0000u);
+                    if (r != data[i]) throw new InvalidOperationException($"{name}[{i}] = {data[i]} is not exact in BF16: the grid oracle would be noisy");
+                }
+        }
+    }
+
+    /// <summary>
+    /// Every Q8_0-destined tensor holds <c>deq(Q8_0(w))</c>, so the all-F32 GGUF and the Q8_0 GGUF carry bit-identical weights: the CPU model on the F32 GGUF then runs the
+    /// Vulkan model's exact weights through F32 GEMMs, without the Q8_0 GEMM's activation quantization (the CPU Q8_0 kernels quantize every input row to Q8_0; the Vulkan
+    /// kernels read the activations as stored).
+    /// </summary>
+    public bool Q8Exact { get; }
+
+    private void RoundTripQ8()
+    {
+        foreach (var name in Tensors.Keys.ToList())
+        {
+            if (!QuantizesToQ8(name)) continue;
+            var (dims, data) = Tensors[name];
+            byte[] q = Quantize.FromFloat32(data, data.Length, QuantizationType.Q8_0);
+            var back = new float[data.Length];
+            fixed (byte* qp = q) Dequantize.ToFloat32((nint)qp, data.Length, QuantizationType.Q8_0, back);
+            Tensors[name] = (dims, back);
+        }
+    }
 
     // ───────────────────────────── site table ─────────────────────────────
 
@@ -240,7 +378,7 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
     /// <summary>A deep copy (so an oracle can merge into its own weights).</summary>
     public Inkling2LoraFixture Clone()
     {
-        var c = new Inkling2LoraFixture(Seed);   // same seed: identical weights, no shared arrays
+        var c = new Inkling2LoraFixture(Seed, Q8Exact, Grid);   // same seed and options: identical weights, no shared arrays
         return c;
     }
 

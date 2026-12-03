@@ -102,6 +102,33 @@ public sealed class Inkling2LoraTests : IDisposable
         Assert.True(err < Tol, $"{group}: runtime LoRA differs from the merged-weights oracle by {err}");
     }
 
+    /// <summary>
+    /// The grid fixture behind the Vulkan merged oracle (#2143): the base and a merged all-sites rank-70 grid adapter both store exactly in Q8_0 / BF16, a block that outgrows its anchor
+    /// is caught by the self-check, and on the CPU the grid adapter's runtime delta equals its merge like any other adapter.
+    /// </summary>
+    [Fact]
+    public void GridFixture_MergeStaysExact_TheSelfCheckCanFail_AndTheCpuHookMatchesTheMerge()
+    {
+        using var probe = new Inkling2LoraFixture(grid: true);
+        probe.AssertMergedIsExact();   // the base itself
+        using var adapter = probe.BuildGridAdapter("grid", Inkling2LoraFixture.AllSites(), 70);
+        var mfx = new Inkling2LoraFixture(grid: true);
+        mfx.Merge(adapter);
+        mfx.AssertMergedIsExact();
+        // the self-check can fail: push one element past its block's anchor (the block scale changes, the block no longer round-trips)
+        using var bad = new Inkling2LoraFixture(grid: true);
+        bad.Tensors["blk.0.attn_q.weight"].Data[1] = MathF.ScaleB(200f, -bad.GridExp["blk.0.attn_q.weight"]);
+        Assert.Throws<InvalidOperationException>(bad.AssertMergedIsExact);
+
+        var (model, _) = Load(new Inkling2LoraFixture(grid: true));
+        var (merged, _) = Load(mfx);
+        float[] a = Run(model, Prompt, adapter), o = Run(merged, Prompt, null);
+        float effect = MaxDiff(a, Run(model, Prompt, null)), err = MaxDiff(a, o);
+        _output.WriteLine($"grid all sites rank 70: effect {effect:G4}, runtime-vs-merged {err:G3}");
+        Assert.True(effect > MinEffect);
+        Assert.True(err < Tol, $"grid adapter: runtime differs from the merge by {err}");
+    }
+
     [Fact]
     public void AllSites_ChunkedPrefillAndDecode_MatchTheMergedOracle()
     {

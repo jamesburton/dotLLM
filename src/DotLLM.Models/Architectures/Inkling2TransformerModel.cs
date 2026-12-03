@@ -178,6 +178,9 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     /// <summary>Test/diagnostic hook: receives named intermediates (null = off, zero cost).</summary>
     internal Inkling2TraceSink? Trace { get; set; }
 
+    /// <summary>Test/diagnostic hook (#2143): each MoE slot's expert selection <c>[T, top-k]</c> and selection scores <c>sigmoid(logit) + bias</c> <c>[T, E]</c> (null = off, zero cost).</summary>
+    internal Action<int, int[], float[]>? RouteTrace { get; set; }
+
     private Inkling2TransformerModel(ModelConfig config, GgufFile? gguf, Layer[] layers, nint tokenEmbed, MatRef output,
                                      F32Ref tokEmbNorm, F32Ref outputNorm, F32Ref outputResQuery, Inkling2Options options,
                                      ComputeThreadPool? pool, bool ownsPool, List<nint> owned, long narrowedBytes, long f32ControllerBytes)
@@ -566,7 +569,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         int start = _c.LoopStart, end = _c.LoopEnd;
         int coreStart = _c.LoopPasses > 1 ? start : _nPhys;
 
-        for (int il = 0; il < coreStart; il++) { tap?.Capture(Mutant == Inkling2Mutant.TapEarlyPrelude ? visit + 1 : Mutant == Inkling2Mutant.TapLate ? visit - 1 : visit, cur, T); visit++; cur = ForwardLayer(il, il, cur, sc, default, null, T, pos0, st); }
+        for (int il = 0; il < coreStart; il++) { tap?.Capture(Mutant == Inkling2Mutant.TapEarlyPrelude ? visit + 1 : Mutant == Inkling2Mutant.TapLate ? visit - 1 : visit, cur, T); visit++; cur = ForwardLayer(il, il, cur, sc, default, null, T, pos0, st); Trace?.Invoke($"pre.l{il}", cur, T, H); }
 
         if (_c.LoopPasses > 1)
         {
@@ -611,7 +614,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
                     Trace?.Invoke($"pass{pass}.l{ip}", cur, T, H);
                 }
             }
-            for (int il = end; il < _nPhys; il++) { tap?.Capture(Mutant == Inkling2Mutant.TapLate ? visit - 1 : visit, cur, T); visit++; cur = ForwardLayer(il, il, cur, sc, default, null, T, pos0, st); }
+            for (int il = end; il < _nPhys; il++) { tap?.Capture(Mutant == Inkling2Mutant.TapLate ? visit - 1 : visit, cur, T); visit++; cur = ForwardLayer(il, il, cur, sc, default, null, T, pos0, st); Trace?.Invoke($"post.l{il}", cur, T, H); }
         }
 
         // Output: depth mix with output_res_query, gain-ed RMS norm, LM head (unpadded rows only), final logit softcap.
@@ -955,6 +958,12 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             sum += 1e-20f;
             for (int i = 0; i < K; i++)
                 selWeight[t * K + i] = sig[selExpert[t * K + i]] / sum * _c.ExpertWeightsScale;
+        }
+        if (RouteTrace is { } routeTrace)
+        {
+            var scores = new float[T * E];
+            for (int i = 0; i < scores.Length; i++) scores[i] = Inkling2Ops.Sigmoid(logits[i]) + bias[i % E];
+            routeTrace(slot, selExpert.Slice(0, T * K).ToArray(), scores);
         }
         y.Slice(0, T * H).Clear();
         ExecuteExperts(lw, A, x, y, selExpert, selWeight, T, K, E, H, ff, sc, slot, ip);

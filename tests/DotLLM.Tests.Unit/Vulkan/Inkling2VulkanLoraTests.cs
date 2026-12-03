@@ -13,11 +13,15 @@ using Xunit.Abstractions;
 namespace DotLLM.Tests.Unit.Vulkan;
 
 /// <summary>
-/// Runtime LoRA on the Vulkan Inkling 2 model (#2143) against the CPU reference running the same adapter on the same Q8_0 synthetic GGUF (<see cref="Inkling2LoraFixture"/>, hidden 64, head 128 x 3:1,
-/// 16 relative lanes, 4 taps: the geometry the Vulkan kernels are written for). The comparison is of the adapter's EFFECT, <c>delta = adapted - base</c>, on each side: the quantized base weights and the
-/// activation rounding are common to both, so the delta isolates the LoRA path (every site, the indexed expert kernels, the router variant, the controllers, chunking). Arms: F32 activations (tight: only
-/// accumulation order differs), the default F16 activations and BF16 (looser: the stored activations round). Ranks 5, 40 and 70 prove there is no rank cap. Mutants (skipped site, wrong layer, first pass only,
-/// gate / up swap, image drop) must each move the output well past the parity bound.
+/// Runtime LoRA on the Vulkan Inkling 2 model (#2143). The oracle is the adapter MERGED into the weights of an otherwise identical model on the SAME backend (Vulkan hook vs Vulkan merged), on
+/// the grid fixture (<see cref="Inkling2LoraFixture.Grid"/>): base and merged weights are exactly representable in the Q8_0 / BF16 storage the Vulkan model reads (proved per run by
+/// <see cref="Inkling2LoraFixture.AssertMergedIsExact"/>), so hook and merged differ only in accumulation order and activation rounding. The expert selections of the two runs are asserted
+/// identical before any logit is compared. Covers each site on each layer alone, all sites at ranks 5 / 40 / 70 and on ranks &gt;= 32 only, the three activation arms, both stage-1 tmp modes
+/// (BF16 default, <c>DOTLLM_LORA_TMP=f32</c>), chunked prefill and image + LoRA, and the mutants (each must fail the bound by a wide margin).
+/// <para>
+/// The CPU is a cross-check only where it is meaningful: on the q8-exact fixture (the CPU reads the Vulkan model's exact weights as F32, so its Q8_0 GEMM does not quantize the activations,
+/// which is what separated the backends before: see <see cref="Base_MatchesTheCpu_OnTheQ8ExactFixture_WithIdenticalSelections"/>), with the selections of both backends asserted equal first.
+/// </para>
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection("VulkanKernels")]
@@ -39,161 +43,242 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan device available on this host.");
     }
 
-    private sealed record Rig(Inkling2TransformerModel Cpu, VulkanInkling2TransformerModel Vk);
+    // ───────────────────────────── tolerances (measured, see the PR body) ─────────────────────────────
 
-    private Rig Build(Inkling2VulkanOptions opt)
+    // hook vs merged, max |logit| difference <= Floor + Frac * effect: F32 activations differ only in accumulation order; F16 / BF16 activations round the stored site output once on both sides,
+    // but the hook rounds (base + delta) where the merged run rounds (merged matmul), and the BF16 stage-1 tmp rounds B x (8 mantissa bits).
+    private const float Floor = 2e-3f, F32Frac = 0.01f, F16Frac = 0.02f, Bf16Frac = 0.05f, MinEffect = 0.05f;
+
+    private static float FracOf(Inkling2ActFormat act) => act switch { Inkling2ActFormat.F32 => F32Frac, Inkling2ActFormat.F16 => F16Frac, _ => Bf16Frac };
+
+    private static Inkling2VulkanOptions Opt(Inkling2ActFormat act, int chunk = 128) => act switch
+    {
+        Inkling2ActFormat.F32 => new(ActivationF32: true, MaxChunk: chunk),
+        Inkling2ActFormat.F16 => new(MaxChunk: chunk),
+        _ => new(ActivationF16: false, MaxChunk: chunk),
+    };
+
+    // ───────────────────────────── rig ─────────────────────────────
+
+    private VulkanInkling2TransformerModel Vk(Inkling2LoraFixture fx, Inkling2VulkanOptions opt)
     {
         SkipUnlessGpu();
-        var fx = new Inkling2LoraFixture();
-        _owned.Add(fx);
         var file = GgufFile.Open(fx.WriteGguf(q8: true));
         _owned.Add(file);
-        var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
-        var cpu = Inkling2TransformerModel.LoadFromGguf(file, cfg, ThreadingConfig.SingleThreaded, new Inkling2Options(ConvState: Inkling2ConvStateStorage.BF16));
-        _owned.Add(cpu);
         _dev ??= VulkanDevice.Create();
-        var vk = VulkanInkling2TransformerModel.BuildFromGguf(_dev, file, cfg, Inkling2VulkanTests.SpvDir(), opt);
+        var vk = VulkanInkling2TransformerModel.BuildFromGguf(_dev, file, GgufModelConfigExtractor.Extract(file.Metadata), Inkling2VulkanTests.SpvDir(), opt);
         _owned.Add(vk);
-        return new Rig(cpu, vk);
+        return vk;
     }
 
-    private static Inkling2VulkanOptions F32Act(int chunk = 128) => new(ActivationF32: true, MaxChunk: chunk);
-    private static Inkling2VulkanOptions F16Act(int chunk = 128) => new(MaxChunk: chunk);
-    private static Inkling2VulkanOptions Bf16Act(int chunk = 128) => new(ActivationF16: false, MaxChunk: chunk);
-
-    private static float[] CpuRun(Inkling2TransformerModel m, ILoraAdapter? adapter, IReadOnlyList<ImageSpan>? images = null)
+    private Inkling2LoraFixture Fx(bool grid = true, bool q8Exact = false)
     {
-        using var st = m.CreateState();
-        int[] pos = Enumerable.Range(0, Prompt.Length).ToArray();
-        using var r = images is null ? m.ForwardWithState(Prompt, pos, -1, st, false, adapter) : m.ForwardWithImagesAndState(Prompt, pos, -1, st, images, false, adapter);
-        return new ReadOnlySpan<float>((void*)r.DataPointer, Prompt.Length * r.Shape[1]).ToArray();
+        var fx = new Inkling2LoraFixture(q8Exact: q8Exact, grid: grid);
+        _owned.Add(fx);
+        return fx;
     }
 
-    private static float[] VkRun(VulkanInkling2TransformerModel m, ILoraAdapter? adapter, IReadOnlyList<ImageSpan>? images = null)
+    private sealed record Out(float[] Logits, Dictionary<int, List<int>> Sel);
+
+    private static Out VkRun(VulkanInkling2TransformerModel m, ILoraAdapter? adapter, IReadOnlyList<ImageSpan>? images = null)
     {
-        m.ResetSequenceState();
-        int[] pos = Enumerable.Range(0, Prompt.Length).ToArray();
-        using var r = images is null ? ((IModel)m).Forward(Prompt, pos, -1, null, adapter) : m.ForwardWithImages(Prompt, pos, -1, images, null, false, adapter);
-        return new ReadOnlySpan<float>((void*)r.DataPointer, Prompt.Length * r.Shape[1]).ToArray();
+        var sel = new Dictionary<int, List<int>>();
+        m.RouteTrace = (slot, s) => { if (!sel.TryGetValue(slot, out var l)) sel[slot] = l = []; l.AddRange(s); };   // chunks append: one list per slot over the whole prompt
+        try
+        {
+            m.ResetSequenceState();
+            int[] pos = Enumerable.Range(0, Prompt.Length).ToArray();
+            using var r = images is null ? ((IModel)m).Forward(Prompt, pos, -1, null, adapter) : m.ForwardWithImages(Prompt, pos, -1, images, null, false, adapter);
+            return new Out(new ReadOnlySpan<float>((void*)r.DataPointer, Prompt.Length * r.Shape[1]).ToArray(), sel);
+        }
+        finally { m.RouteTrace = null; }
     }
 
-    private static float MaxAbs(float[] a) { float m = 0; foreach (float v in a) m = Math.Max(m, Math.Abs(v)); return m; }
+    private static Out CpuRun(Inkling2TransformerModel m, ILoraAdapter? adapter)
+    {
+        var sel = new Dictionary<int, List<int>>();
+        var scores = new Dictionary<int, float[]>();
+        m.RouteTrace = (slot, s, sc) => { sel[slot] = [.. s]; scores[slot] = sc; };
+        try
+        {
+            using var st = m.CreateState();
+            using var r = m.ForwardWithState(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, st, false, adapter);
+            var o = new Out(new ReadOnlySpan<float>((void*)r.DataPointer, Prompt.Length * r.Shape[1]).ToArray(), sel);
+            LastCpuScores = scores;
+            return o;
+        }
+        finally { m.RouteTrace = null; }
+    }
 
-    private static float[] Sub(float[] a, float[] b)
+    private static Dictionary<int, float[]> LastCpuScores = new();
+
+    private static float MaxAbs(float[] a, float[] b)
     {
         Assert.Equal(a.Length, b.Length);
-        var d = new float[a.Length];
-        for (int i = 0; i < d.Length; i++) { d[i] = a[i] - b[i]; Assert.True(float.IsFinite(d[i]), $"non-finite at {i}"); }
-        return d;
+        float m = 0;
+        for (int i = 0; i < a.Length; i++) { float d = Math.Abs(a[i] - b[i]); Assert.True(float.IsFinite(d), $"non-finite at {i}"); m = Math.Max(m, d); }
+        return m;
     }
 
-    // Bound on the difference of the two deltas as a fraction of the CPU delta's size: the F32-activation arm differs only in accumulation order, F16 / BF16 round every stored activation.
-    private const float TightFrac = 0.02f, F16Frac = 0.12f, Bf16Frac = 0.3f, MinEffect = 0.05f;
-
-    private static IEnumerable<(int, string)> SitesOfGroup(string g) => Inkling2LoraFixture.AllSites().Where(s =>
-        g.StartsWith("experts:", StringComparison.Ordinal) ? s.Proj.StartsWith("mlp.experts.", StringComparison.Ordinal) && s.Proj.EndsWith(g["experts:".Length..], StringComparison.Ordinal)
-        : g.StartsWith("controllers:", StringComparison.Ordinal) ? s.Proj.StartsWith("controllers." + g["controllers:".Length..] + ".", StringComparison.Ordinal)
-        : s.Proj == g);
-
-    public static IEnumerable<object[]> Groups() => new[] { "q_proj", "k_proj", "v_proj", "o_proj", "gate_attn", "attn_sink_proj", "rel_proj", "k_conv_proj", "v_conv_proj", "mlp.gate",
-        "experts:gate_proj", "experts:up_proj", "experts:down_proj", "controllers:attn", "controllers:k", "controllers:v", "controllers:mlp" }.Select(g => new object[] { g });
-
-    private float Compare(Rig rig, ILoraAdapter adapter, float frac, string what, IReadOnlyList<ImageSpan>? images = null)
+    /// <summary>Asserts every MoE slot routed every token to the same expert SET (order-free) in both runs: a flipped selection makes logit parity meaningless.</summary>
+    private static void AssertSameSelections(Out a, Out b, string what)
     {
-        float[] cb = CpuRun(rig.Cpu, null, images), ca = CpuRun(rig.Cpu, adapter, images);
-        float[] vb = VkRun(rig.Vk, null, images), va = VkRun(rig.Vk, adapter, images);
-        float[] dCpu = Sub(ca, cb), dVk = Sub(va, vb);
-        float effect = MaxAbs(dCpu), floor = MaxAbs(Sub(vb, cb)), err = MaxAbs(Sub(dVk, dCpu));
-        _output.WriteLine($"{what}: CPU delta {effect:G4}, Vulkan delta {MaxAbs(dVk):G4}, delta mismatch {err:G3} ({err / effect:P1}), base parity floor {floor:G3}");
-        Assert.True(effect > MinEffect, $"{what}: the adapter must move the CPU logits (effect {effect})");
-        Assert.True(MaxAbs(dVk) > 0.5f * effect, $"{what}: the Vulkan model barely applied the adapter (delta {MaxAbs(dVk)} vs CPU {effect})");
-        Assert.True(err <= frac * effect, $"{what}: the Vulkan adapter delta differs from the CPU delta by {err} ({err / effect:P1} of {effect}); bound {frac:P0}");
-        return effect;
+        Assert.Equal(a.Sel.Keys.OrderBy(k => k), b.Sel.Keys.OrderBy(k => k));
+        int K = Inkling2LoraFixture.TopK;
+        foreach (var (slot, la) in a.Sel)
+        {
+            var lb = b.Sel[slot];
+            Assert.Equal(la.Count, lb.Count);
+            for (int t = 0; t < la.Count / K; t++)
+                Assert.True(la.GetRange(t * K, K).Order().SequenceEqual(lb.GetRange(t * K, K).Order()),
+                    $"{what}: slot {slot} token {t} routes to [{string.Join(',', la.GetRange(t * K, K))}] vs [{string.Join(',', lb.GetRange(t * K, K))}]: parity cannot be judged");
+        }
     }
+
+    /// <summary>The merged-weights oracle: a fresh grid fixture with the adapter merged (proved exact in the Vulkan storage), run without an adapter.</summary>
+    private Out Merged(ILoraAdapter adapter, Inkling2VulkanOptions opt, IReadOnlyList<ImageSpan>? images = null)
+    {
+        var mfx = Fx();
+        mfx.Merge(adapter);
+        mfx.AssertMergedIsExact();
+        return VkRun(Vk(mfx, opt), null, images);
+    }
+
+    /// <summary>hook vs merged on the same backend; returns (effect, error, bound).</summary>
+    private (float Effect, float Err, float Bound) HookVsMerged(Inkling2LoraFixture fx, ILoraAdapter adapter, Inkling2ActFormat act, string what, int chunk = 128, bool? tmpBf16 = null,
+        IReadOnlyList<ImageSpan>? images = null, VulkanInkling2TransformerModel? model = null)
+    {
+        var opt = Opt(act, chunk);
+        var m = model ?? Vk(fx, opt);
+        m.LoraTmpBf16Override = tmpBf16;
+        Out b = VkRun(m, null, images), h = VkRun(m, adapter, images), o = Merged(adapter, opt, images);
+        AssertSameSelections(o, h, what);
+        float effect = MaxAbs(o.Logits, b.Logits), err = MaxAbs(o.Logits, h.Logits), bound = Floor + FracOf(act) * effect;
+        _output.WriteLine($"{what}: effect {effect:G4}, hook vs merged {err:G3} ({err / effect:P2} of the effect), bound {bound:G3}");
+        Assert.True(effect > MinEffect, $"{what}: the merged adapter barely moves the logits ({effect}); parity would be vacuous");
+        Assert.True(err <= bound, $"{what}: the Vulkan hook differs from the merged weights by {err} ({err / effect:P2} of {effect}); bound {bound}");
+        return (effect, err, bound);
+    }
+
+    // ───────────────────────────── per site, per layer ─────────────────────────────
+
+    private static readonly string[] DenseSites = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_attn", "attn_sink_proj", "rel_proj", "k_conv_proj", "v_conv_proj", "mlp.gate"];
+
+    public static IEnumerable<object[]> SiteLayerCases()
+    {
+        for (int l = 0; l < Inkling2LoraFixture.NumLayers; l++)
+        {
+            foreach (string s in DenseSites)
+                if (Inkling2LoraFixture.SitesOf(l).Any(x => x.Proj == s)) yield return [l, s];
+            foreach (string k in new[] { "experts:gate_proj", "experts:up_proj", "experts:down_proj" }) yield return [l, k];
+            if (l >= Inkling2LoraFixture.LoopStart && l < Inkling2LoraFixture.LoopEnd)
+                foreach (string c in Inkling2Lora.ControllerKinds) yield return [l, "controllers:" + c];
+        }
+    }
+
+    private static IEnumerable<(int, string)> SitesOf(int layer, string g) => Inkling2LoraFixture.SitesOf(layer).Select(s => s.Proj).Where(p =>
+        g.StartsWith("experts:", StringComparison.Ordinal) ? p.StartsWith("mlp.experts.", StringComparison.Ordinal) && p.EndsWith(g["experts:".Length..], StringComparison.Ordinal)
+        : g.StartsWith("controllers:", StringComparison.Ordinal) ? p.StartsWith("controllers." + g["controllers:".Length..] + ".", StringComparison.Ordinal)
+        : p == g).Select(p => (layer, p));
+
+    /// <summary>One site (an expert kind = every expert of the layer; a controller kind = its down / gain / forget) on one layer, alone, F32 activations: hook == merged.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(SiteLayerCases))]
+    public void SingleSite_OnOneLayer_MatchesTheMergedWeights(int layer, string site)
+    {
+        var fx = Fx();
+        using var adapter = fx.BuildGridAdapter($"{layer}-{site}", SitesOf(layer, site), 5);
+        HookVsMerged(fx, adapter, Inkling2ActFormat.F32, $"layer {layer} {site}");
+    }
+
+    // ───────────────────────────── all sites: ranks, activation arms, tmp modes ─────────────────────────────
 
     [SkippableTheory]
-    [MemberData(nameof(Groups))]
-    public void F32Activations_SiteGroup_MatchesTheCpuDelta(string group)
+    [InlineData(Inkling2ActFormat.F32, 5, 0)]
+    [InlineData(Inkling2ActFormat.F32, 40, 0)]   // above the 32-rank cap of the other Vulkan LoRA kernels
+    [InlineData(Inkling2ActFormat.F32, 70, 0)]
+    [InlineData(Inkling2ActFormat.F32, 70, 32)]  // every nonzero factor at rank >= 32: a rank cap at 32 drops the whole adapter
+    [InlineData(Inkling2ActFormat.F16, 5, 0)]
+    [InlineData(Inkling2ActFormat.F16, 70, 0)]
+    [InlineData(Inkling2ActFormat.Bf16, 5, 0)]
+    [InlineData(Inkling2ActFormat.Bf16, 70, 0)]
+    public void AllSites_AnyRank_EachActivationArm_MatchTheMergedWeights(Inkling2ActFormat act, int rank, int minRank)
     {
-        var rig = Build(F32Act());
-        using var adapter = Inkling2LoraFixture.BuildAdapter("g", SitesOfGroup(group), 5, Alpha);
-        Compare(rig, adapter, TightFrac, group);
+        var fx = Fx();
+        using var adapter = fx.BuildGridAdapter("all", Inkling2LoraFixture.AllSites(), rank, minRank: minRank);
+        var m = Vk(fx, Opt(act));
+        HookVsMerged(fx, adapter, act, $"{act} act, rank {rank}{(minRank > 0 ? $" (ranks >= {minRank} only)" : "")}", model: m);
+        Assert.True(m.LoraDenseDispatches > 0 && m.LoraExpertDispatches > 0, "the dense and the expert-indexed delta kernels must both have run");
     }
 
+    /// <summary>The stage-1 tmp: BF16 (the default) and the F32 opt-out (<c>DOTLLM_LORA_TMP=f32</c>), on each activation arm, rank 40.</summary>
     [SkippableTheory]
-    [InlineData(5)]
-    [InlineData(40)]   // above the 32-rank cap of the other Vulkan LoRA kernels
-    [InlineData(70)]
-    public void F16Activations_AllSites_AnyRank_MatchesTheCpuDelta(int rank)
+    [InlineData(Inkling2ActFormat.F32, true)]
+    [InlineData(Inkling2ActFormat.F32, false)]
+    [InlineData(Inkling2ActFormat.F16, true)]
+    [InlineData(Inkling2ActFormat.F16, false)]
+    [InlineData(Inkling2ActFormat.Bf16, true)]
+    [InlineData(Inkling2ActFormat.Bf16, false)]
+    public void Stage1Tmp_Bf16Default_AndF32OptOut_MatchTheMergedWeights(Inkling2ActFormat act, bool bf16)
     {
-        var rig = Build(F16Act());
-        using var adapter = Inkling2LoraFixture.BuildAdapter("all", Inkling2LoraFixture.AllSites(), rank, Alpha, amplitude: 0.1f);
-        Compare(rig, adapter, F16Frac, $"F16 act, rank {rank}");
-        Assert.True(rig.Vk.LoraDenseDispatches > 0 && rig.Vk.LoraExpertDispatches > 0, "the dense and the expert-indexed delta kernels must both have run");
+        var fx = Fx();
+        using var adapter = fx.BuildGridAdapter("all", Inkling2LoraFixture.AllSites(), 40);
+        HookVsMerged(fx, adapter, act, $"{act} act, {(bf16 ? "BF16" : "F32")} tmp", tmpBf16: bf16);
     }
 
     [SkippableFact]
-    public void Bf16Activations_AllSites_MatchesTheCpuDelta()
+    public void Chunked_Prefill_MatchesTheMergedWeights_AndTheSingleChunk()
     {
-        var rig = Build(Bf16Act());
-        using var adapter = Inkling2LoraFixture.BuildAdapter("all", Inkling2LoraFixture.AllSites(), 5, Alpha);
-        Compare(rig, adapter, Bf16Frac, "BF16 act");
-    }
-
-    [SkippableFact]
-    public void F32Factors_AreTheControl_AndMatchTheF16Factors()
-    {
-        var rig = Build(F32Act());
-        using var adapter = Inkling2LoraFixture.BuildAdapter("all", Inkling2LoraFixture.AllSites(), 5, Alpha);
-        rig.Vk.FactorFormatOverride = VulkanLoraAdapter.FactorFormat.F32;
-        float[] f32 = VkRun(rig.Vk, adapter);
-        rig.Vk.FactorFormatOverride = VulkanLoraAdapter.FactorFormat.BF16;
-        float[] bf = VkRun(rig.Vk, adapter);   // a new format needs a new upload: the adapter is the same instance, so force it by switching the cached adapter
-        float[] baseVk = VkRun(rig.Vk, null);
-        Assert.True(MaxAbs(Sub(f32, baseVk)) > MinEffect);
-        Assert.True(MaxAbs(Sub(f32, bf)) < 0.1f * MaxAbs(Sub(f32, baseVk)) + 1e-3f);
-    }
-
-    [SkippableTheory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void Stage1Tmp_Bf16Default_AndF32OptOut_BothMatchTheCpuDelta(bool bf16)
-    {
-        var rig = Build(F32Act());
-        rig.Vk.LoraTmpBf16Override = bf16;
-        using var adapter = Inkling2LoraFixture.BuildAdapter("all", Inkling2LoraFixture.AllSites(), 40, Alpha, amplitude: 0.1f);
-        // BF16 tmp rounds the rank-sized intermediate once (8 mantissa bits); F32 tmp is the control
-        Compare(rig, adapter, bf16 ? 0.05f : TightFrac, bf16 ? "BF16 tmp" : "F32 tmp");
-    }
-
-    [SkippableFact]
-    public void Chunked_Prefill_Matches_SingleChunk()
-    {
-        // MaxChunk 5 splits the 12-token prompt into chunks 5 + 5 + 2: a chunk-0-only bug, or a stale per-chunk delta buffer, shows against the single-chunk run.
-        var rig = Build(F32Act(chunk: 5));
-        var one = Build(F32Act(chunk: 128));
-        using var adapter = Inkling2LoraFixture.BuildAdapter("all", Inkling2LoraFixture.AllSites(), 5, Alpha);
-        float[] chunked = VkRun(rig.Vk, adapter), whole = VkRun(one.Vk, adapter);
-        float effect = MaxAbs(Sub(whole, VkRun(one.Vk, null)));
-        float err = MaxAbs(Sub(chunked, whole));
+        // MaxChunk 5 splits the 12-token prompt into 5 + 5 + 2: a chunk-0-only bug, or a stale per-chunk delta buffer, shows against the merged model and the single-chunk run.
+        var fx = Fx();
+        using var adapter = fx.BuildGridAdapter("all", Inkling2LoraFixture.AllSites(), 5);
+        var (effect, _, _) = HookVsMerged(fx, adapter, Inkling2ActFormat.F32, "chunked (5)", chunk: 5);
+        float[] chunked = VkRun(Vk(fx, Opt(Inkling2ActFormat.F32, 5)), adapter).Logits, whole = VkRun(Vk(fx, Opt(Inkling2ActFormat.F32)), adapter).Logits;
+        float err = MaxAbs(chunked, whole);
         _output.WriteLine($"chunked vs whole: err {err:G3}, effect {effect:G4}");
-        Assert.True(effect > MinEffect);
-        Assert.True(err < 0.02f * effect, $"chunked adapted prefill differs from the single-chunk one by {err}");
+        Assert.True(err < Floor + F32Frac * effect, $"chunked adapted prefill differs from the single-chunk one by {err}");
     }
+
+    // ───────────────────────────── identity, factor formats ─────────────────────────────
 
     [SkippableFact]
     public void NullAdapter_AndZeroScale_AreIdenticalToTheBase()
     {
-        var rig = Build(F16Act());
-        float[] b = VkRun(rig.Vk, null);
+        var m = Vk(Fx(grid: false), Opt(Inkling2ActFormat.F16));
+        float[] b = VkRun(m, null).Logits;
         using var zero = Inkling2LoraFixture.BuildAdapter("zero", Inkling2LoraFixture.AllSites(), 5, alpha: 0f);
-        float[] z = VkRun(rig.Vk, zero);
+        float[] z = VkRun(m, zero).Logits;
         for (int i = 0; i < b.Length; i++) Assert.Equal(b[i], z[i]);
         using var live = Inkling2LoraFixture.BuildAdapter("live", Inkling2LoraFixture.AllSites(), 5, Alpha);
-        Assert.True(MaxAbs(Sub(VkRun(rig.Vk, live), b)) > MinEffect);
-        float[] again = VkRun(rig.Vk, null);   // after an adapted forward the base is untouched
+        Assert.True(MaxAbs(VkRun(m, live).Logits, b) > MinEffect);
+        float[] again = VkRun(m, null).Logits;   // after an adapted forward the base is untouched
         for (int i = 0; i < b.Length; i++) Assert.Equal(b[i], again[i]);
     }
+
+    /// <summary>
+    /// Factor narrowing (invisible to the grid adapter, whose factors are powers of two): random factors through F32 (the control) and BF16 / F16 storage, same model, same routing.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(1, 0.05f)]   // BF16
+    [InlineData(0, 0.01f)]   // F16
+    public void NarrowFactors_StayAFractionOfTheEffect_AgainstF32Factors(int formatId, float frac)
+    {
+        var format = (VulkanLoraAdapter.FactorFormat)formatId;
+        var m = Vk(Fx(grid: false), Opt(Inkling2ActFormat.F32));
+        using var adapter = Inkling2LoraFixture.BuildAdapter("all", Inkling2LoraFixture.AllSites(), 5, Alpha);
+        m.FactorFormatOverride = VulkanLoraAdapter.FactorFormat.F32;
+        Out f32 = VkRun(m, adapter);
+        m.FactorFormatOverride = format;
+        Out narrow = VkRun(m, adapter);
+        Out b = VkRun(m, null);
+        AssertSameSelections(f32, narrow, $"{format} factors");
+        float effect = MaxAbs(f32.Logits, b.Logits), err = MaxAbs(f32.Logits, narrow.Logits);
+        _output.WriteLine($"{format} factors vs F32 factors: {err:G3} ({err / effect:P2} of {effect:G4})");
+        Assert.True(effect > MinEffect);
+        Assert.True(err < Floor + frac * effect, $"{format} factors differ from F32 factors by {err} (effect {effect})");
+    }
+
+    // ───────────────────────────── mutants ─────────────────────────────
 
     public static IEnumerable<object[]> Mutants() =>
     [
@@ -203,24 +288,27 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         ["WrongLayer", null!], ["Pass0Only", null!], ["SwapGateUp", null!],
     ];
 
+    /// <summary>Each mutant against the merged-weights oracle: it must miss the parity bound by at least 4x (so the parity tests above can fail).</summary>
     [SkippableTheory]
     [MemberData(nameof(Mutants))]
-    public void Mutant_MovesTheOutput_SoTheParityTestsCanFail(string mutantName, string? site)
+    public void Mutant_FailsTheMergedOracle(string mutantName, string? site)
     {
-        var rig = Build(F32Act());
-        using var adapter = Inkling2LoraFixture.BuildAdapter("m", Inkling2LoraFixture.AllSites(), 5, Alpha);
-        float[] good = VkRun(rig.Vk, adapter);
-        float effect = MaxAbs(Sub(good, VkRun(rig.Vk, null)));
-        rig.Vk.LoraMut = Enum.Parse<VulkanInkling2TransformerModel.LoraMutantVk>(mutantName);
-        rig.Vk.LoraMutSite = site;
-        float[] bad = VkRun(rig.Vk, adapter);
-        rig.Vk.LoraMut = VulkanInkling2TransformerModel.LoraMutantVk.None;
-        float moved = MaxAbs(Sub(bad, good));
-        _output.WriteLine($"{mutantName} {site}: moves the logits by {moved:G4} (effect {effect:G4}, bound {TightFrac * effect:G3})");
-        Assert.True(moved > 4 * TightFrac * effect, $"{mutantName} {site} survived: it moved the output by {moved}, below 4x the parity bound {TightFrac * effect}");
+        var fx = Fx();
+        var opt = Opt(Inkling2ActFormat.F32);
+        var m = Vk(fx, opt);
+        using var adapter = fx.BuildGridAdapter("m", Inkling2LoraFixture.AllSites(), 5);
+        Out o = Merged(adapter, opt), b = VkRun(m, null);
+        float effect = MaxAbs(o.Logits, b.Logits), bound = Floor + F32Frac * effect;
+        m.LoraMut = Enum.Parse<VulkanInkling2TransformerModel.LoraMutantVk>(mutantName);
+        m.LoraMutSite = site;
+        Out bad = VkRun(m, adapter);
+        m.LoraMut = VulkanInkling2TransformerModel.LoraMutantVk.None;
+        float err = MaxAbs(bad.Logits, o.Logits);
+        _output.WriteLine($"{mutantName} {site}: misses the merged oracle by {err:G4} ({err / bound:F1}x the bound {bound:G3}; effect {effect:G4})");
+        Assert.True(err > 4 * bound, $"{mutantName} {site} survived: {err} vs the merged oracle, under 4x the bound {bound}");
     }
 
-    // ───────────────────────────── images, interface, admission ─────────────────────────────
+    // ───────────────────────────── images ─────────────────────────────
 
     private ImageEmbeddings MakeImage(int tokens)
     {
@@ -232,50 +320,115 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         return emb;
     }
 
-    [SkippableFact]
-    public void ImagePlusLora_AppliesToImageRows_MatchesTheCpuDelta_AndTheDropMutantDies()
+    [SkippableTheory]
+    [InlineData(Inkling2ActFormat.F32)]
+    [InlineData(Inkling2ActFormat.F16)]
+    public void ImagePlusLora_MatchesTheMergedWeights_AndTheDropMutantDies(Inkling2ActFormat act)
     {
-        var rig = Build(F32Act(chunk: 5));   // the image (positions 3..6) straddles the chunk boundary
-        var emb = MakeImage(4);
-        var spans = new[] { new ImageSpan(3, emb) };
-        using var adapter = Inkling2LoraFixture.BuildAdapter("img", Inkling2LoraFixture.AllSites(), 5, Alpha);
-        float effect = Compare(rig, adapter, TightFrac, "image + LoRA", spans);
-        float[] good = VkRun(rig.Vk, adapter, spans);
-        rig.Vk.LoraMut = VulkanInkling2TransformerModel.LoraMutantVk.DropOnImages;
-        float[] dropped = VkRun(rig.Vk, adapter, spans);
-        rig.Vk.LoraMut = VulkanInkling2TransformerModel.LoraMutantVk.None;
-        Assert.True(MaxAbs(Sub(dropped, good)) > 4 * TightFrac * effect, "the image-path-drops-the-adapter mutant must change the output");
+        var fx = Fx();
+        var spans = new[] { new ImageSpan(3, MakeImage(4)) };   // positions 3..6 straddle the chunk-5 boundary
+        using var adapter = fx.BuildGridAdapter("img", Inkling2LoraFixture.AllSites(), 5);
+        var m = Vk(fx, Opt(act, 5));
+        var (effect, _, bound) = HookVsMerged(fx, adapter, act, $"{act} act, image + LoRA", chunk: 5, images: spans, model: m);
+        Out o = Merged(adapter, Opt(act, 5), spans);
+        m.LoraMut = VulkanInkling2TransformerModel.LoraMutantVk.DropOnImages;
+        Out dropped = VkRun(m, adapter, spans);
+        m.LoraMut = VulkanInkling2TransformerModel.LoraMutantVk.None;
+        float err = MaxAbs(dropped.Logits, o.Logits);
+        _output.WriteLine($"DropOnImages: misses the merged oracle by {err:G4} ({err / bound:F1}x the bound; effect {effect:G4})");
+        Assert.True(err > 4 * bound, "the image-path-drops-the-adapter mutant must fail the merged oracle");
     }
+
+    // ───────────────────────────── CPU cross-check ─────────────────────────────
+
+    // CPU vs Vulkan on the q8-exact fixture, F32 activations, identical selections: only accumulation order (and the F16 KV both store) separates them. Measured, see the PR body.
+    private const float CpuTol = 2e-3f, CpuFrac = 0.01f;
+
+    private Inkling2TransformerModel Cpu(Inkling2LoraFixture fx)
+    {
+        var file = GgufFile.Open(fx.WriteGguf(q8: false));   // q8-exact: the Vulkan model's exact weights as F32, no activation quantization in the CPU GEMM
+        _owned.Add(file);
+        var cpu = Inkling2TransformerModel.LoadFromGguf(file, GgufModelConfigExtractor.Extract(file.Metadata), ThreadingConfig.SingleThreaded, new Inkling2Options(ConvState: Inkling2ConvStateStorage.BF16));
+        _owned.Add(cpu);
+        return cpu;
+    }
+
+    /// <summary>
+    /// The base Vulkan model matches the CPU reference on the q8-exact fixture with identical expert selections. (On the Q8_0 GGUF the CPU Q8_0 GEMM quantizes its input activations to Q8_0
+    /// and the Vulkan GEMV does not: that, plus top-k flips it triggers, is the 0.38 base gap the first version of this suite measured. It is a property of the CPU kernel, not a Vulkan bug.)
+    /// </summary>
+    [SkippableFact]
+    public void Base_MatchesTheCpu_OnTheQ8ExactFixture_WithIdenticalSelections()
+    {
+        var fx = Fx(grid: false, q8Exact: true);
+        Out c = CpuRun(Cpu(fx), null), v = VkRun(Vk(fx, Opt(Inkling2ActFormat.F32)), null);
+        AssertSameSelections(c, v, "base CPU vs Vulkan");
+        float err = MaxAbs(c.Logits, v.Logits);
+        _output.WriteLine($"base CPU vs Vulkan (q8-exact, F32 act): {err:G3}, min top-k margin {MinMargin(LastCpuScores):E2}");
+        Assert.True(err < CpuTol, $"base Vulkan differs from the CPU by {err} on the q8-exact fixture");
+    }
+
+    private static float MinMargin(Dictionary<int, float[]> scores)
+    {
+        float min = float.MaxValue;
+        int E = Inkling2LoraFixture.Experts, K = Inkling2LoraFixture.TopK;
+        foreach (var s in scores.Values)
+            for (int t = 0; t < s.Length / E; t++)
+            {
+                var row = s.AsSpan(t * E, E).ToArray().OrderDescending().ToArray();
+                min = Math.Min(min, row[K - 1] - row[K]);
+            }
+        return min;
+    }
+
+    /// <summary>The same random-factor adapter on the CPU and on Vulkan (q8-exact fixture, F32 activations, F32 factors): identical selections, then the adapted logits agree.</summary>
+    [SkippableFact]
+    public void AllSites_RandomFactors_MatchTheCpu_OnTheQ8ExactFixture()
+    {
+        var fx = Fx(grid: false, q8Exact: true);
+        var vk = Vk(fx, Opt(Inkling2ActFormat.F32));
+        vk.FactorFormatOverride = VulkanLoraAdapter.FactorFormat.F32;
+        using var adapter = Inkling2LoraFixture.BuildAdapter("all", Inkling2LoraFixture.AllSites(), 40, Alpha, amplitude: 0.1f);
+        var cpu = Cpu(fx);
+        Out cb = CpuRun(cpu, null), ca = CpuRun(cpu, adapter), va = VkRun(vk, adapter);
+        AssertSameSelections(ca, va, "adapted CPU vs Vulkan");
+        float effect = MaxAbs(ca.Logits, cb.Logits), err = MaxAbs(ca.Logits, va.Logits);
+        _output.WriteLine($"adapted CPU vs Vulkan (q8-exact, F32 act, F32 factors): {err:G3} ({err / effect:P2} of {effect:G4}), min top-k margin {MinMargin(LastCpuScores):E2}");
+        Assert.True(effect > MinEffect);
+        Assert.True(err < CpuTol + CpuFrac * effect, $"adapted Vulkan differs from the CPU by {err} (effect {effect})");
+    }
+
+    // ───────────────────────────── interface, admission ─────────────────────────────
 
     [SkippableFact]
     public void InterfaceSurface_CarriesTheAdapter_ForwardBatchAndMtpOverloads()
     {
-        var rig = Build(F32Act());
+        var m = Vk(Fx(grid: false), Opt(Inkling2ActFormat.F32));
         using var adapter = Inkling2LoraFixture.BuildAdapter("i", Inkling2LoraFixture.AllSites(), 5, Alpha);
-        Assert.True(((IModel)rig.Vk).SupportsRuntimeLora);
-        Assert.True(((IImageInputModel)rig.Vk).SupportsImageLora);
+        Assert.True(((IModel)m).SupportsRuntimeLora);
+        Assert.True(((IImageInputModel)m).SupportsImageLora);
         int[] pos = Enumerable.Range(0, Prompt.Length).ToArray();
-        float[] viaForward = VkRun(rig.Vk, adapter);
-        float[] baseline = VkRun(rig.Vk, null);
+        float[] viaForward = VkRun(m, adapter).Logits;
+        float[] baseline = VkRun(m, null).Logits;
         int vocab = viaForward.Length / Prompt.Length;
 
-        rig.Vk.ResetSequenceState();
-        using (var r = ((IModel)rig.Vk).Forward(Prompt, pos, -1, null, adapter, (IMtpState?)null))
-            Assert.True(MaxAbs(Sub(new ReadOnlySpan<float>((void*)r.DataPointer, viaForward.Length).ToArray(), viaForward)) < 1e-6f);
-        rig.Vk.ResetSequenceState();
-        using (var r = ((IModel)rig.Vk).Forward(Prompt, pos, -1, null, adapter, (IMtpState?)null, true))
+        m.ResetSequenceState();
+        using (var r = ((IModel)m).Forward(Prompt, pos, -1, null, adapter, (IMtpState?)null))
+            Assert.True(MaxAbs(new ReadOnlySpan<float>((void*)r.DataPointer, viaForward.Length).ToArray(), viaForward) < 1e-6f);
+        m.ResetSequenceState();
+        using (var r = ((IModel)m).Forward(Prompt, pos, -1, null, adapter, (IMtpState?)null, true))
         {
             float[] last = new ReadOnlySpan<float>((void*)r.DataPointer, vocab).ToArray();
-            Assert.True(MaxAbs(Sub(last, viaForward[^vocab..])) < 1e-6f);
+            Assert.True(MaxAbs(last, viaForward[^vocab..]) < 1e-6f);
         }
-        rig.Vk.ResetSequenceState();
+        m.ResetSequenceState();
         var req = new SequenceForwardRequest { TokenIds = Prompt, Positions = pos, KvCache = null!, Adapter = adapter, LastTokenLogitsOnly = true };
-        var outs = ((IModel)rig.Vk).ForwardBatch([req], -1);
+        var outs = ((IModel)m).ForwardBatch([req], -1);
         try
         {
             float[] last = new ReadOnlySpan<float>((void*)outs[0].DataPointer, vocab).ToArray();
-            Assert.True(MaxAbs(Sub(last, baseline[^vocab..])) > MinEffect, "ForwardBatch silently dropped the adapter");
-            Assert.True(MaxAbs(Sub(last, viaForward[^vocab..])) < 1e-6f);
+            Assert.True(MaxAbs(last, baseline[^vocab..]) > MinEffect, "ForwardBatch silently dropped the adapter");
+            Assert.True(MaxAbs(last, viaForward[^vocab..]) < 1e-6f);
         }
         finally { foreach (var t in outs) t.Dispose(); }
     }
@@ -283,8 +436,7 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     [SkippableFact]
     public void Admission_RefusesWhatCannotBeAppliedWhole_BeforeAnyState()
     {
-        var rig = Build(F16Act());
-        var m = rig.Vk;
+        var m = Vk(Fx(grid: false), Opt(Inkling2ActFormat.F16));
         using var ok = Inkling2LoraFixture.BuildAdapter("ok", Inkling2LoraFixture.AllSites(), 5, Alpha);
         m.RequireAdapterAcceptable(ok);
         var bad = new LoraAdapter("bad", 5, Alpha, ["x"]);
