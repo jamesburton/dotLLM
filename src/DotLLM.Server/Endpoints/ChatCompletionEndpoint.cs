@@ -244,7 +244,7 @@ public static class ChatCompletionEndpoint
                 await HandleStreamingAsync(request, state, httpContext, prompt, options,
                     requestId, modelId, tools, effectiveToolParser, adapter, plan, ct, forcedToolCall, keepAlive, chunkCache);
             else
-                await HandleNonStreamingAsync(request, state, httpContext, prompt, options,
+                await HandleNonStreamingAsync(request, state, view.Tokenizer!, httpContext, prompt, options,
                     requestId, modelId, tools, effectiveToolParser, adapter, plan, ct, chunkCache);
         }
         finally
@@ -314,6 +314,7 @@ public static class ChatCompletionEndpoint
     private static async Task HandleNonStreamingAsync(
         ChatCompletionRequest request,
         ServerState state,
+        DotLLM.Tokenizers.ITokenizer admittedTokenizer,   // (#2116) the admitted model's, for reasoning-token counting
         HttpContext httpContext,
         string prompt,
         DotLLM.Core.Configuration.InferenceOptions options,
@@ -373,7 +374,7 @@ public static class ChatCompletionEndpoint
         int reasoningTokens = 0;
         for (int i = 0; i < choiceCount; i++)
         {
-            choices[i] = BuildChoice(request, options, tools, toolParser, plan, state.Tokenizer, results[i], i, out int rt);
+            choices[i] = BuildChoice(request, options, tools, toolParser, plan, admittedTokenizer, results[i], i, out int rt);
             reasoningTokens += rt;
         }
 

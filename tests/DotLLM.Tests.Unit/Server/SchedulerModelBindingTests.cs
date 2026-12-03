@@ -526,9 +526,13 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         for (int i = 0; i < 3000 && !x.Model.ForwardEntered.IsSet; i++) await Task.Delay(10);
         Assert.True(x.Model.ForwardEntered.IsSet, "X's request never reached its scheduler");
 
+        // The grant exists (the request scope is real) and is still held while the request generates on the scheduler.
+        Assert.Contains("activated model-x", _state!.GetStatus().BusyWith, StringComparison.Ordinal);
+
         var yActivation = _state!.EnsureActiveAsync("model-y", null, CancellationToken.None);
         await Task.Delay(500);
         Assert.False(yActivation.IsCompleted, "the swap to Y must wait for X's activation grant, not run under X's generation");
+        Assert.Contains("activated model-x", _state.GetStatus().BusyWith, StringComparison.Ordinal);   // still held: the swap did not start
         Assert.Equal("model-x", _state.Options.ModelId);
 
         x.Model.ForwardGate.Set();

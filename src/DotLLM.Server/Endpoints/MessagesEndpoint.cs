@@ -195,7 +195,7 @@ public static class MessagesEndpoint
             await HandleStreamingAsync(request, state, httpContext, prompt, options,
                 messageId, modelId, effectiveParser, forcedToolCall, promptTokenCount, plan, ct, tools, chunkCache);
         else
-            await HandleNonStreamingAsync(request, state, httpContext, prompt, options,
+            await HandleNonStreamingAsync(request, state, view.Tokenizer!, httpContext, prompt, options,
                 messageId, modelId, effectiveParser, plan, ct, tools, chunkCache);
     }
 
@@ -214,6 +214,7 @@ public static class MessagesEndpoint
     private static async Task HandleNonStreamingAsync(
         AnthropicMessagesRequest request,
         ServerState state,
+        DotLLM.Tokenizers.ITokenizer admittedTokenizer,   // (#2116) the admitted model's, for reasoning splitting
         HttpContext httpContext,
         string prompt,
         DotLLM.Core.Configuration.InferenceOptions options,
@@ -250,7 +251,7 @@ public static class MessagesEndpoint
 
         // (#767) Split reasoning from the answer first: tool-call detection, stop-sequence handling and the
         // text block all work on the answer only.
-        var (reasoning, answer, _) = plan.SplitComplete(result!.Text, state.Tokenizer);
+        var (reasoning, answer, _) = plan.SplitComplete(result!.Text, admittedTokenizer);
         result = result with { Text = answer };
 
         string text = result.Text;

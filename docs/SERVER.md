@@ -477,10 +477,24 @@ and yielding requests count in `waiting_requests`.
 through the continuous-batch scheduler (streaming or not) do not hold the lock while generating, but they are bound to their model
 the same way (#2116): each takes the lock briefly, re-activates the model it was admitted for if a swap replaced it, and captures that model's
 scheduler and tokenizer as a pair, so a request is never enqueued on another model's scheduler. A model with no scheduler (a "base + adapter"
-variant) takes the generator path. A swap that disposes the scheduler after it was captured fails the request with a 503 (`model_not_loaded`
-class `ModelUnavailable`); it does not move it. The prompt is rendered, and the context length checked, with the tokenizer, chat template and
-config captured together with the activated model's id (`ServerState.ActivateForRequestAsync`), so a swap between activation and rendering
-cannot give the request another model's template format. `/v1/messages/count_tokens` and `/v1/embeddings` use the same captured view.
+variant) takes the generator path. Binding does not release the #1023 activation grant: a request for another model still waits for the
+requester that just activated its model until that request ends (or the grant window passes), so it cannot dispose the scheduler under the
+generation.
+
+The prompt is rendered, and the context length checked, from a view captured together with the activated model's id
+(`ServerState.ActivateForRequestAsync`): its tokenizer, chat template, config, tool-call parser, options and profile (system prompt,
+sampling overlay). A swap between activation and rendering cannot give a request another model's template format, system prompt or
+tool-call parser. `/v1/messages/count_tokens` and `/v1/embeddings` use the same view. Not yet covered: the image-input path, the diffusion
+route and chunk-cache lookup still read live state (#2136, #2137, #2138).
+
+**503 when the admitted model is gone.** Two cases end in `ModelUnavailable`: the admitted model could not be re-activated when the request
+bound to its scheduler (or ran on the generator path), and a swap disposed the scheduler, or cancelled its in-flight sequences while the
+request's own token was untouched. The wire shape depends on the API: `/v1/chat/completions`, `/v1/completions`, `/api/generate`,
+`/api/chat` and the other OpenAI-shaped routes answer `503` with `{"error": {"type": "api_error", "code": "model_not_loaded", ...}}`;
+`/v1/messages` answers `503` with the Anthropic envelope `{"type": "error", "error": {"type": "api_error", ...}}`. `/v1/embeddings` reports
+it through its own error envelope with status 503. Once an SSE stream has started the same error is sent in-stream (`data: {"error": ...}`
+then `data: [DONE]` on the OpenAI shape; `event: error` on Anthropic's). A swap that lands mid-generation therefore ends the request with
+this error, never a bare 500 or a silently truncated stream. Tracked: nothing drains in-flight scheduler work before a swap (#2135).
 
 **SSE keep-alive.** A streaming request (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`) that waits - for a load or for the lock,
 in the model-activation phase as well as the generation phase - receives an SSE comment every 10 s:
