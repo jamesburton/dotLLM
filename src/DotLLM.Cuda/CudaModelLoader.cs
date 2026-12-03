@@ -133,7 +133,7 @@ public static class CudaModelLoader
                 if (DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf))
                     throw new NotSupportedException(
                         "Qwen4Exp CUDA: this GGUF is an Edge0 skeleton (routed experts live in a strata pack beside it). CUDA does not read strata packs yet - the 145B latent-MoE " +
-                        "needs per-expert streaming from the pack, which does not fit the resident-bank design of this host. Tracked in the Edge0 epic #1966 (CUDA follow-up of #2168); " +
+                        "needs per-expert streaming from the pack, which does not fit the resident-bank design of this host. Tracked in #2183 (Edge0 epic #1966); " +
                         "use the Vulkan or CPU backend.");
                 var q4e = Architectures.CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(
                     gguf, config, Architectures.CudaQwen4ExpPrecisionSetting.FromEnvironment(), deviceId, ptxDir);
