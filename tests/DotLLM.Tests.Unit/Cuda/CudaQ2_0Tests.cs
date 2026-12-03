@@ -10,7 +10,7 @@ namespace DotLLM.Tests.Unit.Cuda;
 /// <summary>
 /// Upstream ggml Q2_0 on CUDA (#2074): the F16 dequant (<c>dequant_q2_0_f16</c>) and the packed 1..8-column GEMV (<c>q2_0_gemv_f32io</c>)
 /// against the CPU dequantiser over RANDOM blocks (all four codes - real Bonsai 2.5 tensors never carry code 3). Skipped without a CUDA GPU;
-/// as of this PR neither box with an NVIDIA GPU (framework's eGPU is absent, T5500 is offline) could run it, so the kernels are build-verified only.
+/// first run on framework's RTX 3060 in #2079, together with the in-place prefill GEMM tests (<c>Mmq_*</c>).
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection(CudaCollection.Name)]

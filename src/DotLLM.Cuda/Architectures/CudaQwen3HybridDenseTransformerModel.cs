@@ -5021,11 +5021,11 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         EnsureActivF16OutScratch(activOutElems);
         if (qt == QuantizationType.Q2_0 && !_warnedQ2_0DequantFallback)
         {
-            // #2074 / CLAUDE.md rule 2: no in-place Q2_0 prefill GEMM on CUDA yet, so this projection is widened to F16 scratch
+            // #2074 / CLAUDE.md rule 2: the in-place Q2_0 prefill GEMM is off (DOTLLM_CUDA_Q2_0_MMQ=0) or its PTX is missing, so this projection is widened to F16 scratch
             // (admitted against free VRAM by EnsureDequantScratchF16Weight). Logged once per model.
             _warnedQ2_0DequantFallback = true;
             Console.Error.WriteLine(
-                $"[dotLLM.Cuda] Q2_0 has no packed CUDA kernel above {CudaKernels.Q2_0GemvMaxCols} rows: {seqLen}-row projections dequantize " +
+                $"[dotLLM.Cuda] Q2_0 prefill GEMM not in use above {CudaKernels.Q2_0GemvMaxCols} rows (DOTLLM_CUDA_Q2_0_MMQ=0 or PTX missing): {seqLen}-row projections dequantize " +
                 $"the weight to F16 scratch for cuBLAS (this one {totalElems * sizeof(ushort) >> 20} MiB; grow-only, admitted against free VRAM) (issue #2074).");
         }
         EnsureDequantScratchF16Weight(totalElems);   // #495: demand-sized, grow-only
