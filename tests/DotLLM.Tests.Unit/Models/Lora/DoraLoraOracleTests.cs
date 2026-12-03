@@ -29,6 +29,19 @@ public sealed class DoraLoraOracleTests
     private readonly ITestOutputHelper _output;
     public DoraLoraOracleTests(ITestOutputHelper output) => _output = output;
 
+    // *.safetensors is git-ignored (model weights never get committed), so the tiny generated fixture is committed as *.st.bin (same bytes)
+    // and the adapter directory PEFT-style (adapter_model.safetensors) is materialised in a temp dir on first use.
+    private static readonly Lazy<string> AdapterTemp = new(() =>
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "dotllm-dora-adapter-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        File.Copy(Path.Combine(Data, "adapter", "adapter_config.json"), Path.Combine(dir, "adapter_config.json"));
+        File.Copy(Path.Combine(Data, "adapter", "adapter_model.st.bin"), Path.Combine(dir, "adapter_model.safetensors"));
+        return dir;
+    });
+
+    private static string AdapterDir() => AdapterTemp.Value;
+
     private static string Data => Path.Combine(AppContext.BaseDirectory, "Models", "Lora", "DoraData");
 
     private static ModelConfig Config() => new()
@@ -84,14 +97,14 @@ public sealed class DoraLoraOracleTests
 
     private static TransformerModel LoadModel(out SafetensorsFile file)
     {
-        file = SafetensorsFile.Open(Path.Combine(Data, "model.safetensors"));
+        file = SafetensorsFile.Open(Path.Combine(Data, "model.st.bin"));
         return TransformerModel.LoadFromSafetensors(file, Config());
     }
 
     [Fact]
     public void Loader_ParsesPeftDoraAdapter_WithMagnitudeVectorsAtEverySite()
     {
-        using var adapter = PeftAdapterLoader.LoadFromDirectory("dora", Path.Combine(Data, "adapter"), Config());
+        using var adapter = PeftAdapterLoader.LoadFromDirectory("dora", AdapterDir(), Config());
         Assert.True(adapter.HasDora);
         Assert.Equal(4, adapter.Rank);
         Assert.Equal(8f, adapter.Alpha);
@@ -105,7 +118,7 @@ public sealed class DoraLoraOracleTests
             }
 
         // The magnitude is the file's own tensor, verbatim (spot-check one site against the safetensors bytes).
-        using var st = SafetensorsFile.Open(Path.Combine(Data, "adapter", "adapter_model.safetensors"));
+        using var st = SafetensorsFile.Open(Path.Combine(Data, "adapter", "adapter_model.st.bin"));
         var d = st.Tensors.Single(t => t.Name.EndsWith("layers.1.self_attn.k_proj.lora_magnitude_vector", StringComparison.Ordinal));
         var k = adapter.GetLayerWeights(1, "k_proj")!.Value;
         unsafe
@@ -143,7 +156,7 @@ public sealed class DoraLoraOracleTests
             .Replace("\"use_dora\": true", useDora ? "\"use_dora\": true" : "\"use_dora\": false")
             .Replace("\"fan_in_fan_out\": false", fanInFanOut ? "\"fan_in_fan_out\": true" : "\"fan_in_fan_out\": false");
         File.WriteAllText(Path.Combine(dir, "adapter_config.json"), cfg);
-        string src = Path.Combine(Data, "adapter", "adapter_model.safetensors");
+        string src = Path.Combine(Data, "adapter", "adapter_model.st.bin");
         if (!dropMagnitudes) { File.Copy(src, Path.Combine(dir, "adapter_model.safetensors")); return dir; }
 
         // Rebuild the safetensors without the magnitude tensors.
@@ -177,7 +190,7 @@ public sealed class DoraLoraOracleTests
         var o = LoadOracle();
         using var model = LoadModel(out var file);
         using var _ = file;
-        using var adapter = PeftAdapterLoader.LoadFromDirectory("dora", Path.Combine(Data, "adapter"), Config());
+        using var adapter = PeftAdapterLoader.LoadFromDirectory("dora", AdapterDir(), Config());
 
         float[] ours = Run(model, adapter, o.Tokens);
         float vsF16 = MaxAbs(ours, o.DoraF16), vsDora = MaxAbs(ours, o.Dora), vsPlain = MaxAbs(ours, o.Plain), vsBase = MaxAbs(ours, o.Base);
@@ -200,7 +213,7 @@ public sealed class DoraLoraOracleTests
         var o = LoadOracle();
         using var model = LoadModel(out var file);
         using var _ = file;
-        using var adapter = PeftAdapterLoader.LoadFromDirectory("dora", Path.Combine(Data, "adapter"), Config());
+        using var adapter = PeftAdapterLoader.LoadFromDirectory("dora", AdapterDir(), Config());
 
         using var cache = new SimpleKvCache(Layers, KvHeads, HeadDim, 64);
         int[] tok = o.Tokens;
@@ -236,7 +249,7 @@ public sealed class DoraLoraOracleTests
         var o = LoadOracle();
         using var model = LoadModel(out var file);
         using var _ = file;
-        using var adapter = PeftAdapterLoader.LoadFromDirectory("dora", Path.Combine(Data, "adapter"), Config());
+        using var adapter = PeftAdapterLoader.LoadFromDirectory("dora", AdapterDir(), Config());
         Run(model, adapter, o.Tokens);
         var first = model.LastDoraNormPass;
         float err = MaxAbs(Run(model, new ScaledLoraAdapter(adapter, 1.0f), o.Tokens), o.DoraF16);

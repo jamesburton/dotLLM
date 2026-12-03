@@ -94,3 +94,6 @@ json.dump({"tokens": ids[0].tolist(), "base_logits": base_logits.ravel().tolist(
            "vocab": 40, "torch": torch.__version__, "peft": __import__("peft").__version__,
            "max_abs_dora_vs_base": float(np.abs(dora_logits - base_logits).max())}, open(os.path.join(out, "oracle.json"), "w"))
 print("max |dora - base| =", np.abs(dora_logits - base_logits).max())
+# *.safetensors is git-ignored in this repo: the committed copies are the same bytes named *.st.bin (the tests materialise adapter_model.safetensors in a temp dir).
+os.replace(os.path.join(out, "model.safetensors"), os.path.join(out, "model.st.bin"))
+os.replace(os.path.join(out, "adapter", "adapter_model.safetensors"), os.path.join(out, "adapter", "adapter_model.st.bin"))
