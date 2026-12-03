@@ -133,15 +133,19 @@ internal sealed class PeftSiteRules
     /// </summary>
     public (int Rank, float Alpha) AdapterDefaults(IEnumerable<string> tensorNames)
     {
-        int rank = 0;
-        double scale = 0;
+        var sites = new List<(int Rank, double Scale)>();
         foreach (string name in tensorNames)
         {
             if (!IsLinearLoraA(name)) continue;
             var site = Resolve(ModuleKey(name));
-            if (site.Rank > rank) { rank = site.Rank; scale = site.Scale; }
+            sites.Add((site.Rank, site.Scale));
         }
-        if (rank == 0) { var g = Resolve(""); rank = g.Rank; scale = g.Scale; }
+        if (sites.Count == 0) { var g = Resolve(""); return (g.Rank, (float)(g.Scale * g.Rank)); }
+        int rank = sites.Max(x => x.Rank);
+        // The scale of the first largest-rank site, so those sites carry no per-site override; but never 0 while any site has a non-zero scale (a host treats Alpha == 0 as "this adapter
+        // does nothing"), so a zero-scale first site falls through to the first non-zero one (its sites, and every other differing site, then carry their own scale).
+        double scale = sites.Where(x => x.Rank == rank).Select(x => x.Scale).FirstOrDefault(x => x != 0);
+        if (scale == 0) scale = sites.Select(x => x.Scale).FirstOrDefault(x => x != 0);
         return (rank, (float)(scale * rank));
     }
 

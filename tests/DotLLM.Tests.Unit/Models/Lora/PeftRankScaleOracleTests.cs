@@ -131,6 +131,27 @@ public sealed class PeftRankScaleOracleTests : IDisposable
     }
 
     [Fact]
+    public void AdapterDefaults_AreTheMaxRank_AndNeverAZeroAlphaWhileASiteHasAScale()
+    {
+        // lora_alpha 0 with an alpha_pattern that revives only v_proj: hosts read Alpha == 0 as "this adapter does nothing", so the adapter-level alpha must not be taken from a zero-scale site.
+        var rules = new PeftSiteRules(2, 0, false);
+        rules.AddAlphaPattern("v_proj", 6);
+        rules.AddRankPattern("q_proj", 4);
+        string[] names =
+        [
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight",   // rank 4, alpha 0 -> scale 0
+            "base_model.model.model.layers.0.self_attn.v_proj.lora_A.weight",   // rank 2, alpha 6 -> scale 3
+        ];
+        var (rank, alpha) = rules.AdapterDefaults(names);
+        Assert.Equal(4, rank);
+        Assert.NotEqual(0f, alpha);
+        // Uniform adapters get r and lora_alpha back exactly (and lora_alpha * sqrt(r) under rsLoRA).
+        Assert.Equal((8, 16f), new PeftSiteRules(8, 16, false).AdapterDefaults(["x.q_proj.lora_A.weight"]));
+        var (_, rsAlpha) = new PeftSiteRules(4, 16, true).AdapterDefaults(["x.q_proj.lora_A.weight"]);
+        Assert.Equal(32f, rsAlpha, 4);
+    }
+
+    [Fact]
     public void BlendWeight_MultipliesTheSiteScale_NotTheAdapterScale()
     {
         // A weighted view must scale a per-site (patterned) scale too: ScaleFor goes through the view, never straight off the weights.
