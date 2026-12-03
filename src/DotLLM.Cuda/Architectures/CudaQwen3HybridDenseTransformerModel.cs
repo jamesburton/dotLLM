@@ -125,6 +125,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     private bool _warnedNoPQ2_0Mmq;     // #490
     // #2074: set once the Q2_0 dequant + cuBLAS fallback (> Q2_0GemvMaxCols rows) has been logged (rule 2: an expansion fallback is logged).
     private bool _warnedQ2_0DequantFallback;
+    private bool _warnedNoQ2_0Mmq;          // #2079
+    private int _q2_0MmqLaunches;           // #2079 (Q2_0MmqLaunchCount)
     private int _dp4aGemvLaunches;      // test-visible launch counters (Dp4aLaunchCounts)
     private int _dp4aQuantizeLaunches;
     private int _pq2_0MmqLaunches;      // #490 (Pq2_0MmqLaunchCount)
@@ -4933,6 +4935,17 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             return;
         }
 
+        // #2079: wider Q2_0 batches (prefill, perplexity) read the raw blocks in place through the dp4a / int8-mma MMQ on Q8-style
+        // activations (the PQ2_0 quantizer), instead of widening the matrix to F16 scratch for cuBLAS below.
+        if (Q2_0MmqActive(qt, k, seqLen))
+        {
+            QuantizeDp4aInput(x, k, seqLen);
+            _kernels.LaunchQ2_0Mmq(weight, _activQ8InScratch, _activQ8MetaScratch, y, m, k, seqLen,
+                CudaSmallSGemvDispatch.MmqTileColumns(seqLen, _kernels.HasQ2_0MmqMma), streamH);
+            _q2_0MmqLaunches++;
+            return;
+        }
+
         // #482: 2..8 token rows (an MTP / speculative verify, a short prefill) read the packed PQ2_0
         // weights once for all rows instead of dequantizing the whole matrix to F16 for cuBLAS below.
         if (qt == QuantizationType.PQ2_0 && CudaSmallSGemvDispatch.Covers(seqLen)
@@ -5047,7 +5060,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     private void GemmLmHead(nint weight, QuantizationType qt, nint x, nint y, int m, int k, int seqLen)
     {
         if (seqLen == 1 || qt == QuantizationType.F32 || CudaWideProjection.BoundedLmHeadOverride == false
-            || (qt == QuantizationType.Q2_0 && seqLen <= CudaKernels.Q2_0GemvMaxCols))   // #2074: packed GEMV, no head expansion
+            || (qt == QuantizationType.Q2_0 && seqLen <= CudaKernels.Q2_0GemvMaxCols)    // #2074: packed GEMV, no head expansion
+            || Q2_0MmqActive(qt, k, seqLen))                                              // #2079: in-place MMQ, no head expansion
         {
             Gemm(weight, qt, x, y, m, k, seqLen);
             return;
@@ -5198,6 +5212,26 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     }
 
     /// <summary>
+    /// Whether a <paramref name="qt"/> projection over <paramref name="seqLen"/> rows takes the in-place Q2_0 prefill GEMM
+    /// (issue #2079): upstream-ggml Q2_0, wider than the 8-column GEMV, <c>k % 64 == 0</c>, not opted out
+    /// (<see cref="CudaSmallSGemvDispatch.Q2_0MmqEnvVar"/>=0), and the Q2_0 MMQ plus the dp4a quantizer PTX loaded. When the PTX is
+    /// missing or stale it warns once and returns <see langword="false"/>, so the #2074 dequant + cuBLAS expansion keeps running
+    /// (and logs that it is doing so).
+    /// </summary>
+    private bool Q2_0MmqActive(QuantizationType qt, int k, int seqLen)
+    {
+        if (qt != QuantizationType.Q2_0 || (k % 64) != 0 || !CudaSmallSGemvDispatch.CoversQ2_0Mmq(seqLen)) return false;
+        if (_kernels.HasQ2_0Mmq) return true;
+        if (!_warnedNoQ2_0Mmq)
+        {
+            _warnedNoQ2_0Mmq = true;
+            Console.Error.WriteLine("[dotLLM.Cuda] the in-place Q2_0 prefill GEMM is unavailable (" + _kernels.Q2_0MmqUnavailableReason +
+                ") - keeping dequant-to-F16 + cuBLAS for wide Q2_0 projections (issue #2079).");
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Runs the PQ2_0 projection that matches <paramref name="seqLen"/> over the already-quantized
     /// activation scratch: #485's exact-width GEMV at 1..8 rows, #490's tiled GEMM above.
     /// </summary>
@@ -5245,9 +5279,12 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// </summary>
     internal int Pq2_0MmqLaunchCount => _pq2_0MmqLaunches;
 
+    /// <summary>Test hook (issue #2079): in-place Q2_0 prefill GEMM launches - the control proving a wide forward took the new kernel, not dequant + cuBLAS.</summary>
+    internal int Q2_0MmqLaunchCount => _q2_0MmqLaunches;
+
     /// <summary>Resets <see cref="Dp4aLaunchCounts"/> and <see cref="Pq2_0MmqLaunchCount"/>.</summary>
     internal void ResetDp4aLaunchCounts()
-        => (_dp4aGemvLaunches, _dp4aQuantizeLaunches, _pq2_0MmqLaunches) = (0, 0, 0);
+        => (_dp4aGemvLaunches, _dp4aQuantizeLaunches, _pq2_0MmqLaunches, _q2_0MmqLaunches) = (0, 0, 0, 0);
 
     /// <summary>
     /// Quantizes <paramref name="x"/> (<c>[seqLen, k]</c> F32) into the dp4a int8 scratch (issue #485).

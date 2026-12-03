@@ -165,6 +165,28 @@ public static class CudaSmallSGemvDispatch
         => UseMmqWith(mmaAvailable) && seqLen > Math.Max(1, MaxColumns);
 
     /// <summary>
+    /// Environment variable for the in-place upstream-ggml Q2_0 prefill GEMM (issue #2079). On by default (rule 2: the
+    /// alternative widens every wide Q2_0 projection to an F16 scratch copy for cuBLAS); <c>0</c> restores that #2074
+    /// dequant + cuBLAS fallback, for A/B only.
+    /// </summary>
+    public const string Q2_0MmqEnvVar = "DOTLLM_CUDA_Q2_0_MMQ";
+
+    private static readonly bool Q2_0MmqFromEnv = Environment.GetEnvironmentVariable(Q2_0MmqEnvVar) != "0";
+
+    /// <summary>In-process override of <see cref="UseQ2_0Mmq"/> (tests/benches only; read per projection).</summary>
+    internal static bool? Q2_0MmqOverride { get; set; }
+
+    /// <summary>Whether wide Q2_0 projections take the in-place prefill GEMM (default on; <see cref="Q2_0MmqEnvVar"/>=0 off).</summary>
+    public static bool UseQ2_0Mmq => Q2_0MmqOverride ?? Q2_0MmqFromEnv;
+
+    /// <summary>
+    /// Whether a Q2_0 projection over <paramref name="seqLen"/> token rows takes the in-place prefill GEMM: every width above
+    /// the 8-column packed GEMV (<see cref="CudaKernels.Q2_0GemvMaxCols"/>), when enabled.
+    /// </summary>
+    /// <param name="seqLen">Token rows in the projection.</param>
+    public static bool CoversQ2_0Mmq(int seqLen) => UseQ2_0Mmq && seqLen > CudaKernels.Q2_0GemvMaxCols;
+
+    /// <summary>
     /// Environment variable forcing the PQ2_0 MMQ column tile (<c>16</c>, <c>32</c>, or <c>64</c> for the
     /// int8 tensor-core tile); unset picks
     /// <see cref="MmqTileColumns(int, bool)"/>'s width for the token count.
