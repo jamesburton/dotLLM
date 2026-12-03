@@ -16,6 +16,9 @@ namespace DotLLM.Tests.Unit.Models.Architectures;
 /// </summary>
 public sealed unsafe class Qwen3MoeHybridNonExpertLoraTests
 {
+    private readonly Xunit.Abstractions.ITestOutputHelper _out;
+    public Qwen3MoeHybridNonExpertLoraTests(Xunit.Abstractions.ITestOutputHelper output) => _out = output;
+
     // Merge and hook compute the same value in a different order (F32 vs double accumulate): ~1e-6 on O(0.1) logits.
     private const float ParityTol = 1e-4f;
     private const float EffectMin = 2e-3f;
@@ -168,6 +171,41 @@ public sealed unsafe class Qwen3MoeHybridNonExpertLoraTests
         m.ResetSequenceState();
         using ITensor after = m.Forward(Tok, Pos, -1, null);
         Assert.Equal(baseLogits.Select(BitConverter.SingleToInt32Bits), Copy(after).Select(BitConverter.SingleToInt32Bits));
+    }
+
+    /// <summary>
+    /// Calibration of the CUDA-vs-CPU bounds, CPU side only: the CUDA model differs from the CPU one by narrowing the adapter factors to F16 (the staging) and by the order of an F32
+    /// accumulation. This measures the first part offline: the same adapter with its factors rounded to F16 (what the device holds) against the F32 one, for several fixture seeds and adapter
+    /// seeds, in both configurations the CUDA suite uses, prefill and decode. The worst case over all draws must stay a small fraction of the adapter's effect; the CUDA suite scales its
+    /// bound with the effect (and with the tmp mode) rather than using a fixed number tuned to one draw.
+    /// </summary>
+    [Fact]
+    public void F16FactorNarrowing_ErrorIsSmallAgainstTheEffect_OverManySeeds()
+    {
+        double worstRatio = 0, worstAbs = 0;
+        var ratios = new List<double>();
+        var used = new List<double>();   // the draws the CUDA / Vulkan suites use (fixture seed 5, adapter seed 11)
+        foreach (var (name, rank, alpha, amp, withExperts) in new[] { ("nonexpert", 3, 6f, 0.5f, false), ("all", 2, 4f, 0.3f, true) })
+            for (int fxSeed = 1; fxSeed <= 6; fxSeed++)
+                for (int adSeed = 11; adSeed < 14; adSeed++)
+                {
+                    using var fx = Fx.Build(fxSeed);
+                    using var full = Fx.BuildAdapter(name, Fx.AllSites(withExperts), rank, alpha, adSeed, amp);
+                    using var half = Fx.BuildAdapter(name, Fx.AllSites(withExperts), rank, alpha, adSeed, amp, narrowToF16: true);
+                    float[] baseL = Run(fx, null, true, true), f32 = Run(fx, full, true, true), f16 = Run(fx, half, true, true);
+                    float effect = MaxDiff(baseL, f32), err = MaxDiff(f32, f16);
+                    worstRatio = Math.Max(worstRatio, err / effect); worstAbs = Math.Max(worstAbs, err);
+                    ratios.Add(err / effect);
+                    if (fxSeed == 5 && adSeed == 11) used.Add(err / effect);
+                    _out.WriteLine($"{name} fx={fxSeed} ad={adSeed}: effect {effect:E2}, F16-narrowing error {err:E2} ({err / effect:P2} of the effect)");
+                }
+        _out.WriteLine($"worst: {worstAbs:E2} absolute, {worstRatio:P2} of the effect");
+        ratios.Sort();
+        _out.WriteLine($"median {ratios[ratios.Count / 2]:P2}, 90th percentile {ratios[(int)(ratios.Count * 0.9)]:P2}");
+        // The tail is top-k routing flips (a perturbation that crosses a near tie), not the narrowing itself: the bound the GPU suites use is 1% of the effect, so they need draws that are not in
+        // the tail. The median and the actual draws must sit well inside it.
+        Assert.True(ratios[ratios.Count / 2] < 0.005, $"median F16 narrowing error is {ratios[ratios.Count / 2]:P2} of the effect");
+        Assert.All(used, r => Assert.True(r < 0.005, $"the draw the GPU suites use is at {r:P2} of the effect, too close to their 1% bound"));
     }
 
     // ─────────── admission: only sites with no hook, or that do not fit, are refused ───────────

@@ -24,8 +24,12 @@ namespace DotLLM.Tests.Unit.Cuda;
 [Collection(CudaCollection.Name)]
 public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
 {
-    // The CUDA factors are narrowed to F16 (the #2101 staging) while the CPU's are F32; the default tmp is F32 (#2110): the same bounds as the expert suite.
-    private const float AbsTol = 2e-3f, RelTol = 5e-3f, BfAbsTol = 5e-3f, BfRelTol = 1e-2f, EffectMin = 2e-3f;
+    // The CUDA factors are narrowed to F16 (the #2101 staging) while the CPU's are F32. That narrowing moves the logits in proportion to the adapter's effect (these adapters shift logits by
+    // ~2), not by a fixed amount, so the bound scales with the effect: a fixed absolute bound tuned to one draw fails on the next (the 5.6e-3 vs 4.9e-3 near-misses). Calibrated CPU-side in
+    // Qwen3MoeHybridNonExpertLoraTests.F16FactorNarrowing_ErrorIsSmallAgainstTheEffect_OverManySeeds: median error 0.1-0.3% of the effect over 36 draws, the draws these tests use (fixture
+    // seed 5, adapter seed 11) at 0.16-0.30%, a heavy tail to 4% from top-k routing flips on other draws. The bound is 1% of the effect (F32 tmp) / 3% (opt-in BF16 tmp, which also rounds
+    // the stage-1 sum to 2^-9), plus the fixed floor below. A mutant must clear 10% of the effect, ten times the bound, so a near-bound control cannot hide one.
+    private const float AbsTol = 2e-3f, RelTol = 5e-3f, EffectFrac = 0.01f, BfEffectFrac = 0.03f, MutantFrac = 0.10f, EffectMin = 2e-3f;
     private static readonly int[] Tok = [3, 1, 4, 2, 6], Pos = [0, 1, 2, 3, 4];
     private readonly ITestOutputHelper _out;
     public CudaQwen3MoeHybridNonExpertLoraTests(ITestOutputHelper output) => _out = output;
@@ -82,13 +86,13 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
         return r;
     }
 
-    private void AssertClose(float[] cpu, float[] gpu, string what, float absTol = AbsTol, float relTol = RelTol)
+    private void AssertClose(float[] cpu, float[] gpu, string what, float effect, float effectFrac = EffectFrac)
     {
         Assert.Equal(cpu.Length, gpu.Length);
         for (int i = 0; i < cpu.Length; i++)
         {
             Assert.True(float.IsFinite(gpu[i]), $"{what}: non-finite CUDA logit at {i}");
-            float bar = absTol + relTol * MathF.Abs(cpu[i]);
+            float bar = AbsTol + RelTol * MathF.Abs(cpu[i]) + effectFrac * effect;
             Assert.True(MathF.Abs(cpu[i] - gpu[i]) <= bar, $"{what}: col {i} cpu={cpu[i]:F6} cuda={gpu[i]:F6} |diff|={MathF.Abs(cpu[i] - gpu[i]):E3} > {bar:E3}");
         }
     }
@@ -124,7 +128,7 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
         _out.WriteLine($"layer {layer} '{site}': CPU effect {effect:E3}, applied {applied}");
         Assert.True(effect > EffectMin, $"the adapter barely moves the CPU logits ({effect:E3}); parity would be vacuous");
         Assert.True(applied >= 1, "the CUDA hook never reached the site");
-        AssertClose(cpu, gpu, $"layer {layer} '{site}'");
+        AssertClose(cpu, gpu, $"layer {layer} '{site}'", effect);
     }
 
     /// <summary>Every site (experts included) in one adapter: prefill, and prefill + a decode step through the KV cache, in both stage-1 tmp modes (BF16 against its looser bound).</summary>
@@ -139,8 +143,9 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
         using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.3f);
         float[] cpu = Cpu(fx, adapter, decode);
         float[] gpu = Gpu(fx, ptx!, adapter, decode, tmpBf16: tmpBf16);
-        Assert.True(MaxDiff(Cpu(fx, null, decode), cpu) > EffectMin);
-        if (tmpBf16 == true) AssertClose(cpu, gpu, "BF16 tmp", BfAbsTol, BfRelTol); else AssertClose(cpu, gpu, "F32 tmp");
+        float effect = MaxDiff(Cpu(fx, null, decode), cpu);
+        Assert.True(effect > EffectMin);
+        if (tmpBf16 == true) AssertClose(cpu, gpu, "BF16 tmp", effect, BfEffectFrac); else AssertClose(cpu, gpu, "F32 tmp", effect);
     }
 
     /// <summary>The BF16-narrowed GDN gate route (#2089; alpha/beta run through a different GEMM) carries the in_proj_a / in_proj_b delta too.</summary>
@@ -156,8 +161,9 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
             fx.MaskGatesToExactBf16();
             using var adapter = Fx.BuildAdapter("gates", [(0, "in_proj_a"), (0, "in_proj_b"), (1, "in_proj_a"), (1, "in_proj_b")], rank: 3, alpha: 6f);
             float[] cpuBase = Cpu(fx, null, false), cpu = Cpu(fx, adapter, false);
-            Assert.True(MaxDiff(cpuBase, cpu) > EffectMin);
-            AssertClose(cpu, Gpu(fx, ptx!, adapter, false), "BF16-narrowed gates + LoRA");
+            float effect = MaxDiff(cpuBase, cpu);
+            Assert.True(effect > EffectMin);
+            AssertClose(cpu, Gpu(fx, ptx!, adapter, false), "BF16-narrowed gates + LoRA", effect);
         }
         finally { CudaQwen3MoeHybridTransformerModel.GdnGateBf16NarrowEnabled = saved; }
     }
@@ -187,9 +193,10 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
         using var fx = Fx.Build(5);
         using var adapter = Fx.BuildAdapter("nonexpert", Fx.AllSites(withExperts: false), rank: 3, alpha: 6f);
         float[] cpu = Cpu(fx, adapter, false);
-        AssertClose(cpu, Gpu(fx, ptx!, adapter, false), "control (real implementation)");
+        float effect = MaxDiff(Cpu(fx, null, false), cpu);
+        AssertClose(cpu, Gpu(fx, ptx!, adapter, false), "control (real implementation)", effect);
         float[] bad = Gpu(fx, ptx!, adapter, false, mutant);
-        Assert.True(MaxDiff(cpu, bad) > AbsTol + RelTol * 5, $"{mutant} survived: it stays within {MaxDiff(cpu, bad):E3} of the CPU oracle");
+        Assert.True(MaxDiff(cpu, bad) > MutantFrac * effect, $"{mutant} survived: it stays within {MaxDiff(cpu, bad):E3} of the CPU oracle (effect {effect:E3}, needs > {MutantFrac * effect:E3})");
     }
 
     /// <summary>The non-expert sites are applied on top of the expert sites: dropping them (the pre-#2121 behaviour) is visible against an adapter that also targets them.</summary>
@@ -200,8 +207,9 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
         using var fx = Fx.Build(5);
         using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.3f);
         float[] cpu = Cpu(fx, adapter, false);
-        AssertClose(cpu, Gpu(fx, ptx!, adapter, false), "control");
-        Assert.True(MaxDiff(cpu, Gpu(fx, ptx!, adapter, false, CudaMoeLoraHook.Mutant.SkipNonExpert)) > AbsTol + RelTol * 5);
+        float effect = MaxDiff(Cpu(fx, null, false), cpu);
+        AssertClose(cpu, Gpu(fx, ptx!, adapter, false), "control", effect);
+        Assert.True(MaxDiff(cpu, Gpu(fx, ptx!, adapter, false, CudaMoeLoraHook.Mutant.SkipNonExpert)) > MutantFrac * effect);
     }
 
     /// <summary>Hooks without a site, a site on the wrong layer kind and a misfit shape are refused before any device work, as on the CPU.</summary>

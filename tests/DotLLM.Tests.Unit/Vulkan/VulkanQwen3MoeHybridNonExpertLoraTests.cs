@@ -22,10 +22,21 @@ namespace DotLLM.Tests.Unit.Vulkan;
 [Collection("VulkanKernels")]
 public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
 {
-    private const float MergeTol = 2e-3f;   // F16 factors: the merged F32 oracle differs by the factor narrowing (~1e-3 relative on a delta)
+    // F16 factor narrowing moves the logits in proportion to the adapter's effect (calibrated CPU-side over 36 draws: median 0.1-0.3% of the effect, the draws used here at 0.16-0.30%), so the
+    // merged-oracle bound is a fixed floor plus 1% of the effect, and a mutant must clear 10% of it.
+    private const float MergeTol = 2e-3f, EffectFrac = 0.01f, MutantFrac = 0.10f;
     private const float CpuTol = 8e-3f;
     private const float EffectMin = 4e-3f;
     private static readonly int[] Tok = [3, 1, 4, 2, 6], Pos = [0, 1, 2, 3, 4];
+
+    /// <summary>Runs <paramref name="body"/> with <c>DOTLLM_VK_MOE_RESIDENT=1</c> so the synthetic fixture keeps resident expert banks and takes the single-command-buffer fused decode (the collection runs serially).</summary>
+    private static T WithResidentMoe<T>(Func<T> body)
+    {
+        string? old = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_RESIDENT");
+        Environment.SetEnvironmentVariable("DOTLLM_VK_MOE_RESIDENT", "1");
+        try { return body(); }
+        finally { Environment.SetEnvironmentVariable("DOTLLM_VK_MOE_RESIDENT", old); }
+    }
 
     private static float[] CopyAll(ITensor t)
     {
@@ -133,9 +144,9 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         float[] adapted = Gpu(fx, spv, adapter, false, inspect: m => dispatches = m.LoraSiteDispatches + m.LoraExpertDispatches);
         Assert.True(dispatches >= 1, "the Vulkan hook never reached the site");
         float diff = MaxDiff(merged, adapted);
-        Assert.True(diff < MergeTol, $"layer {layer} '{site}': runtime delta differs from the merged weights by {diff:E2} (effect {effect:E2})");
+        Assert.True(diff < MergeTol + EffectFrac * effect, $"layer {layer} '{site}': runtime delta differs from the merged weights by {diff:E2} (effect {effect:E2})");
         float cpuDiff = MaxDiff(Cpu(fx, adapter, false), adapted);
-        Assert.True(cpuDiff < CpuTol, $"layer {layer} '{site}': Vulkan vs CPU adapter {cpuDiff:E2}");
+        Assert.True(cpuDiff < CpuTol + EffectFrac * effect, $"layer {layer} '{site}': Vulkan vs CPU adapter {cpuDiff:E2}");
     }
 
     /// <summary>Every site on every layer, experts included: prefill, and prefill + a decode step through the KV cache (the decode step is the single-token fused-route bypass).</summary>
@@ -150,9 +161,10 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         float[] baseLogits = Gpu(fx, spv, null, decode);
         float[] merged = GpuMerged(adapter, spv, decode);
         float[] adapted = Gpu(fx, spv, adapter, decode);
-        Assert.True(MaxDiff(baseLogits, merged) > EffectMin);
-        Assert.True(MaxDiff(merged, adapted) < MergeTol * 2, $"all-sites vs merged {MaxDiff(merged, adapted):E2}");
-        Assert.True(MaxDiff(Cpu(fx, adapter, decode), adapted) < CpuTol * 2, $"all-sites vs CPU {MaxDiff(Cpu(fx, adapter, decode), adapted):E2}");
+        float effect = MaxDiff(baseLogits, merged);
+        Assert.True(effect > EffectMin);
+        Assert.True(MaxDiff(merged, adapted) < MergeTol + EffectFrac * effect, $"all-sites vs merged {MaxDiff(merged, adapted):E2} (effect {effect:E2})");
+        Assert.True(MaxDiff(Cpu(fx, adapter, decode), adapted) < CpuTol + EffectFrac * effect, $"all-sites vs CPU {MaxDiff(Cpu(fx, adapter, decode), adapted):E2}");
     }
 
     /// <summary>The same adapter through every factor / tmp control: F32 factors, BF16 factors, BF16 tmp (when the device has storageBuffer16BitAccess), all within the merged band.</summary>
@@ -168,8 +180,11 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.3f);
         float[] merged = GpuMerged(adapter, spv, false);
         float[] adapted = Gpu(fx, spv, adapter, false, configure: m => { m.FactorFormatOverride = format; m.LoraTmpBf16Override = bf16Tmp; });
-        float tol = bf16Tmp || format == VulkanLoraAdapter.FactorFormat.BF16 ? MergeTol * 6 : MergeTol * 2;
-        Assert.True(MaxDiff(merged, adapted) < tol, $"{format} bf16tmp={bf16Tmp}: {MaxDiff(merged, adapted):E2}");
+        // BF16 keeps 8 mantissa bits (and the BF16 tmp rounds the stage-1 sum): bound the error against the size of the effect, not a fixed number.
+        float effect = MaxDiff(Gpu(fx, spv, null, false), merged);
+        float tol = bf16Tmp || format == VulkanLoraAdapter.FactorFormat.BF16 ? 0.1f * effect : MergeTol + EffectFrac * effect;
+        Assert.True(effect > EffectMin);
+        Assert.True(MaxDiff(merged, adapted) < tol, $"{format} bf16tmp={bf16Tmp}: {MaxDiff(merged, adapted):E2} (effect {effect:E2})");
     }
 
     /// <summary>With every MoE layer CPU-placed the routed experts and the shared expert run through the CPU kernel, which now applies the adapter (it used to drop it silently).</summary>
@@ -182,8 +197,9 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         float[] baseLogits = Gpu(fx, spv, null, false, nCpuMoe: Fx.NumLayers);
         float[] merged = GpuMerged(adapter, spv, false, nCpuMoe: Fx.NumLayers);
         float[] adapted = Gpu(fx, spv, adapter, false, nCpuMoe: Fx.NumLayers);
-        Assert.True(MaxDiff(baseLogits, merged) > EffectMin);
-        Assert.True(MaxDiff(merged, adapted) < MergeTol * 2, $"cpu-placed MoE vs merged {MaxDiff(merged, adapted):E2}");
+        float effect = MaxDiff(baseLogits, merged);
+        Assert.True(effect > EffectMin);
+        Assert.True(MaxDiff(merged, adapted) < MergeTol + EffectFrac * effect, $"cpu-placed MoE vs merged {MaxDiff(merged, adapted):E2} (effect {effect:E2})");
     }
 
     /// <summary>A zero-scale adapter leaves every logit bit-identical to the base run; a live one does not.</summary>
@@ -210,13 +226,14 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         using var fx = Fx.Build(5);
         using var adapter = Fx.BuildAdapter("all", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.3f);
         long fusedBase = 0;
-        Gpu(fx, spv, null, true, inspect: m => fusedBase = m.FusedDecodeForwards);
+        WithResidentMoe(() => Gpu(fx, spv, null, true, inspect: m => fusedBase = m.FusedDecodeForwards));
         Skip.If(fusedBase == 0, "the synthetic MoE fixture does not take the fused decode path on this device");
         long fusedLora = -1, bypass = 0;
-        float[] adapted = Gpu(fx, spv, adapter, true, inspect: m => { fusedLora = m.FusedDecodeForwards; bypass = m.LoraFusedDecodeBypasses; });
+        float[] adapted = WithResidentMoe(() => Gpu(fx, spv, adapter, true, inspect: m => { fusedLora = m.FusedDecodeForwards; bypass = m.LoraFusedDecodeBypasses; }));
         Assert.Equal(0, fusedLora);
         Assert.True(bypass >= 1, "the adapter forward never reached the bypass");
-        Assert.True(MaxDiff(GpuMerged(adapter, spv, true), adapted) < MergeTol * 2);
+        float[] merged = WithResidentMoe(() => GpuMerged(adapter, spv, true));
+        Assert.True(MaxDiff(merged, adapted) < MergeTol + EffectFrac * MaxDiff(WithResidentMoe(() => Gpu(fx, spv, null, true)), merged), $"fused-route adapter vs merged {MaxDiff(merged, adapted):E2}");
     }
 
     /// <summary>Each deliberate mistake must fail the merged-oracle parity the real implementation passes, and must change the output so it cannot pass by being inert.</summary>
@@ -232,17 +249,14 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var fx = Fx.Build(5);
         using var adapter = Fx.BuildAdapter("all", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.3f);
-        float[] merged = GpuMerged(adapter, spv, decode);
-        Assert.True(MaxDiff(merged, Gpu(fx, spv, adapter, decode)) < MergeTol * 2, "control (real implementation)");
-        float[] bad = Gpu(fx, spv, adapter, decode, configure: m => m.LoraMut = mutant);
-        if (mutant == VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.FusedPathDrop)
-        {
-            // The fused path is only taken when the fixture can take it; if it cannot, the mutant is equivalent here (reported by the bypass test's skip).
-            long fused = 0;
-            Gpu(fx, spv, null, true, inspect: m => fused = m.FusedDecodeForwards);
-            Skip.If(fused == 0, "the fused decode path is not taken on this fixture/device, so a fused-path drop is not observable here");
-        }
-        Assert.True(MaxDiff(merged, bad) > MergeTol * 2 + 1e-3f, $"{mutant} survived: it stays within {MaxDiff(merged, bad):E3} of the merged oracle");
+        // The fused-path mutant runs with resident banks (the only configuration that takes the single-command-buffer decode); every other mutant runs the default.
+        bool resident = mutant == VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.FusedPathDrop;
+        T Run<T>(Func<T> f) => resident ? WithResidentMoe(f) : f();
+        float[] merged = Run(() => GpuMerged(adapter, spv, decode));
+        float effect = MaxDiff(Run(() => Gpu(fx, spv, null, decode)), merged);
+        Assert.True(MaxDiff(merged, Run(() => Gpu(fx, spv, adapter, decode))) < MergeTol + EffectFrac * effect, "control (real implementation)");
+        float[] bad = Run(() => Gpu(fx, spv, adapter, decode, configure: m => m.LoraMut = mutant));
+        Assert.True(MaxDiff(merged, bad) > MutantFrac * effect, $"{mutant} survived: it stays within {MaxDiff(merged, bad):E3} of the merged oracle (effect {effect:E3}, needs > {MutantFrac * effect:E3})");
     }
 
     // ─────────── admission ───────────

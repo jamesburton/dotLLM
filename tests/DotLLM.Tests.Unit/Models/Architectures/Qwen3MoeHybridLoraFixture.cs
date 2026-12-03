@@ -71,19 +71,34 @@ internal sealed unsafe class Qwen3MoeHybridLoraFixture : IDisposable
     /// An adapter over <paramref name="sites"/> with distinct random factors per (layer, site) (B = [rank, in], A = [out, rank]); the seed mixes the layer and name so that the same
     /// site on two layers gets different factors.
     /// </summary>
-    public static LoraAdapter BuildAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, float alpha, int seed = 11, float amplitude = 0.5f)
+    public static LoraAdapter BuildAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, float alpha, int seed = 11, float amplitude = 0.5f, bool narrowToF16 = false)
     {
         var adapter = new LoraAdapter(name, rank, alpha, ["fixture"]);
         foreach (var (layer, proj) in sites)
         {
             var (inDim, outDim) = DimsOf(layer, proj);
-            var rng = new Random(HashCode.Combine(seed, layer, proj));
+            var rng = new Random(StableSeed(seed, layer, proj));
             nint b = LoraAdapter.AllocAligned((long)rank * inDim), a = LoraAdapter.AllocAligned((long)outDim * rank);
-            for (long i = 0; i < (long)rank * inDim; i++) ((float*)b)[i] = ((float)rng.NextDouble() * 2f - 1f) * amplitude;
-            for (long i = 0; i < (long)outDim * rank; i++) ((float*)a)[i] = ((float)rng.NextDouble() * 2f - 1f) * amplitude;
+            for (long i = 0; i < (long)rank * inDim; i++) ((float*)b)[i] = Narrow(((float)rng.NextDouble() * 2f - 1f) * amplitude, narrowToF16);
+            for (long i = 0; i < (long)outDim * rank; i++) ((float*)a)[i] = Narrow(((float)rng.NextDouble() * 2f - 1f) * amplitude, narrowToF16);
             adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inDim, outDim));
         }
         return adapter;
+    }
+
+    private static float Narrow(float v, bool f16) => f16 ? (float)(Half)v : v;
+
+    /// <summary>
+    /// A seed that is the same in every process: FNV-1a over the site name mixed with the seed and layer. <c>string.GetHashCode</c> (and so <c>HashCode.Combine</c> over a string) is
+    /// randomised per process in .NET, which made the adapter, and so every parity margin measured against it, differ from run to run.
+    /// </summary>
+    public static int StableSeed(int seed, int layer, string proj)
+    {
+        uint h = 2166136261u;
+        foreach (char c in proj) h = (h ^ c) * 16777619u;
+        h = (h ^ (uint)seed) * 16777619u;
+        h = (h ^ (uint)layer) * 16777619u;
+        return (int)(h & 0x7FFFFFFF);
     }
 
     /// <summary>Every site on every layer, except the routed experts (which the existing expert suites cover) when <paramref name="withExperts"/> is false.</summary>
