@@ -372,7 +372,7 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true).Concat(Fx.RoutingSites()), rank: 2, alpha: 4f, amplitude: 0.1f);   // routing sites (#2131) reach CPU-placed layers through MoeSwiGluMlp.Route / Execute
         float[] baseLogits = Gpu(fx, spv, null, false, nCpuMoe: Fx.NumLayers);
         float[] merged = GpuMerged(adapter, spv, false, nCpuMoe: Fx.NumLayers);
         float[] adapted = Gpu(fx, spv, adapter, false, nCpuMoe: Fx.NumLayers);
