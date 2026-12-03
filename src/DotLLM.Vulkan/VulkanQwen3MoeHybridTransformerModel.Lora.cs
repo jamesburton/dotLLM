@@ -18,8 +18,8 @@ namespace DotLLM.Vulkan;
 /// <para>
 /// While an adapter is active, every route that has no delta hook is bypassed to one that has, never silently skipped: the single-token fused decode command buffer
 /// (<c>ForwardDecodeFused</c>), the fused single-token MoE decode (<c>RecordMoeDecodeFast</c>), the grouped coopmat prefill experts and the overlapped shared-expert chain all fall back to the
-/// per-layer submission with the indexed expert kernels and the serial shared expert; the CPU-placed MoE layers run the adapter through <c>MoeSwiGluMlp</c>. Tiered experts, Edge0 latent
-/// experts and the MTP/DFlash verify forwards have no hook and refuse an adapter.
+/// per-layer submission with the indexed expert kernels and the serial shared expert; the CPU-placed MoE layers run the adapter through <c>MoeSwiGluMlp</c>. Tiered experts (slot-rewritten ids: the delta reads a copy of the expert ids taken before the rewrite) and Edge0 latent
+/// experts (gate / up read the gathered latent row, down writes the latent row; #2162) apply the packed expert delta; the MTP/DFlash verify forwards have no hook and refuse an adapter.
 /// </para>
 /// </summary>
 public sealed partial class VulkanQwen3MoeHybridTransformerModel
@@ -54,6 +54,14 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         FusedPathDrop,
         /// <summary>Applies the shared expert's delta nowhere (the shared hooks are dropped).</summary>
         SkipShared,
+        /// <summary>A tiered layer's packed delta reads the slot-rewritten ids as if they were expert ids (#2162: the pre-rewrite copy is ignored).</summary>
+        TierSlotIds,
+        /// <summary>An Edge0 layer applies the other layer of the pair's expert factors (<c>layer ^ 1</c>, #2162).</summary>
+        Edge0WrongLayer,
+        /// <summary>An Edge0 layer applies the gate factors to up and the up factors to gate (#2162).</summary>
+        Edge0SwapGateUp,
+        /// <summary>An Edge0 layer applies no expert delta at all (#2162).</summary>
+        Edge0Skip,
     }
 
     internal LoraMutantVk LoraMut { get; set; }
@@ -120,13 +128,24 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
             throw new LoraNotSupportedException("VulkanQwen3MoeHybridTransformerModel: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         if (tokenIds.Length == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
 
+        Q4BeginLora(adapter, tokenIds.Length);
+        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState: null); }
+        finally { Q4EndLora(); }
+    }
+
+    /// <summary>
+    /// Uploads (cached per adapter) and activates <paramref name="adapter"/> for the delta hooks of the layers recorded until <see cref="Q4EndLora"/>: the shared half of
+    /// <see cref="ForwardAdapter"/>, also the entry the qwen4exp composition drives (#2162). The caller has admitted the adapter; <paramref name="rows"/> sizes the stage-1 tmp.
+    /// </summary>
+    internal void Q4BeginLora(ILoraAdapter adapter, int rows)
+    {
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), packExperts: true);
         LoraKernel(vk.Format);
         if (vk.PackedGroupCount > 0) _moeLoraPacked ??= MoeIndexedLoraDeltaW16Kernel.Create(_device, _kernels.SpvDir);
         LastLoraDeviceBytes = vk.DeviceBytes;
-        long neededBytes = (long)tokenIds.Length * vk.Rank * LoraTmpElemBytes(vk.Format);
+        long neededBytes = (long)rows * vk.Rank * LoraTmpElemBytes(vk.Format);
         bool changed = _loraCache.Count != before;
         if (_loraTmp is null || _loraTmpBytes < neededBytes)
         {
@@ -143,9 +162,10 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         if (switched) LoraCacheSwitchResets++;
         _currentLora = vk;
         _currentLoraSource = adapter;
-        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState: null); }
-        finally { _currentLora = null; _currentLoraSource = null; }
     }
+
+    /// <summary>Ends the activation begun by <see cref="Q4BeginLora"/>.</summary>
+    internal void Q4EndLora() { _currentLora = null; _currentLoraSource = null; }
 
     /// <inheritdoc/>
     /// <remarks>
@@ -171,14 +191,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         var moe = Config.Moe!;
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(VulkanQwen3MoeHybridTransformerModel), Config.NumLayers, Config.HiddenSize,
             layer => moe.IsMoeLayer(layer) ? (moe.NumExperts, moe.MoeIntermediateSize) : (0, 0),
-            NonExpertSiteShape);
+            NonExpertSiteShape,
+            expertWidth: layer => (uint)layer < (uint)_residentMoeBundles.Length && _residentMoeBundles[layer]?.Edge0 is { } e0 ? e0.Latent : Config.HiddenSize);   // Edge0 experts run at the latent width (#2162)
         for (int l = 0; l < _residentMoeBundles.Length; l++)
-        {
-            var b = _residentMoeBundles[l];
-            if (b is not null && (b.Tier is not null || b.Edge0 is not null || b.Edge0Mtp is not null))
+            if (_residentMoeBundles[l] is { Edge0Mtp: not null })
                 throw new LoraNotSupportedException(
-                    $"LoRA '{adapter.Name}': layer {l} uses tiered or Edge0 latent experts, which have no LoRA hook on the Vulkan Qwen3.5 MoE hybrid; the adapter is refused rather than half applied.");
-        }
+                    $"LoRA '{adapter.Name}': layer {l} is an Edge0 MTP head layer; the MTP block takes no adapter (the main model's layers do).");
         _loraValidated = adapter;
     }
 
@@ -249,7 +267,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
             throw new InvalidOperationException($"LoRA layer {layer} expert '{kind}' is {pe.InputDim}x{pe.OutputDim}; the expert projection is {inputDim}x{outputDim}.");
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         // ONE dispatch for every adapted expert of this (layer, projection): the shader picks the expert per row from the routing indices.
-        _moeLoraPacked!.Record(cmdBuf, x, _state.MoeTopkIndices, pe.SlotOf, pe.B, pe.A, y, rows: rows, inputDim: inputDim, outputDim: outputDim, rank: pe.Rank, numExperts: pe.NumExperts,
+        _moeLoraPacked!.Record(cmdBuf, x, LoraIdsOverride ?? _state.MoeTopkIndices, pe.SlotOf, pe.B, pe.A, y, rows: rows, inputDim: inputDim, outputDim: outputDim, rank: pe.Rank, numExperts: pe.NumExperts,
             fmt: lora.Format == VulkanLoraAdapter.FactorFormat.F32 ? 2 : (int)lora.Format);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         LoraExpertDispatches++;
@@ -274,8 +292,28 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>True while an adapter is active and this route must take the adapter-aware path (false under the <see cref="LoraMutantVk.FusedPathDrop"/> mutant, which models a fused path that forgets it).</summary>
     private bool LoraBypassesFusedRoutes => _currentLora is not null && LoraMut != LoraMutantVk.FusedPathDrop;
 
+    // #2162: tiered layers rewrite MoeTopkIndices with slot numbers after the top-k; the adapter's expert-to-slot table is keyed by EXPERT id, so a tiered layer copies the ids into
+    // this (topK-int) buffer first and the packed delta reads it. Null outside a tiered layer.
+    private VulkanDevice.Buffer? _loraExpertIds;
+    private int _loraExpertIdsCount;
+    private VulkanDevice.Buffer? _loraIdsOverride;
+    private VulkanDevice.Buffer? LoraIdsOverride => LoraMut == LoraMutantVk.TierSlotIds ? null : _loraIdsOverride;
+
+    private VulkanDevice.Buffer LoraExpertIds(int count)
+    {
+        if (_loraExpertIds is null || _loraExpertIdsCount < count)
+        {
+            _loraExpertIds?.Dispose();
+            _loraExpertIds = _device.AllocateDeviceLocal((long)count * sizeof(int));
+            _loraExpertIdsCount = count;
+            _moeLoraPacked?.InvalidateDescriptorCache();   // a recycled handle must not bind a stale set
+        }
+        return _loraExpertIds;
+    }
+
     private void DisposeLora()
     {
+        _loraExpertIds?.Dispose();
         foreach (var k in _loraKernels) k?.Dispose();
         _moeLoraPacked?.Dispose();
         _loraTmp?.Dispose();

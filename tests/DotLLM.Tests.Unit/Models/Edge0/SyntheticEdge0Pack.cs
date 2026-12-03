@@ -14,16 +14,25 @@ internal sealed class SyntheticEdge0Pack : IDisposable
 {
     public const int Layers = 2, Experts = 16, Hidden = 64, Latent = 256, Ff = 64, Groups = 3, TopK = 4;
 
+    private readonly bool _ownsDir;
+
     public string Dir { get; }
     public int[] Labels { get; }
     public float[][] Scales { get; }
     public bool Q4Latent { get; }
 
     /// <param name="colscaleHeader">Whether the manifest header names the column scale; defaults to <paramref name="withScales"/> (a real pack names it exactly when it ships scales/).</param>
-    public SyntheticEdge0Pack(int seed = 7, bool withScales = true, bool q4Latent = false, bool skewedLabels = true, bool? colscaleHeader = null)
+    /// <param name="layers">Layers of the pack (default <see cref="Layers"/>; a whole synthetic model needs one per block).</param>
+    /// <param name="groups">D/U groups (default <see cref="Groups"/>; the Vulkan path is written for 8).</param>
+    /// <param name="experts">Routed experts per layer (default <see cref="Experts"/>).</param>
+    /// <param name="dir">Directory to write into (default: a fresh temp directory); then <see cref="Dispose"/> does not delete it.</param>
+    public SyntheticEdge0Pack(int seed = 7, bool withScales = true, bool q4Latent = false, bool skewedLabels = true, bool? colscaleHeader = null,
+        int layers = Layers, int groups = Groups, int experts = Experts, string? dir = null)
     {
         Q4Latent = q4Latent;
-        Dir = Path.Combine(Path.GetTempPath(), "dotllm-edge0-" + Guid.NewGuid().ToString("N"));
+        int nLayers = layers, nGroups = groups, nExperts = experts;
+        _ownsDir = dir is null;
+        Dir = dir ?? Path.Combine(Path.GetTempPath(), "dotllm-edge0-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Dir);
         var rng = new Random(seed);
 
@@ -37,15 +46,15 @@ internal sealed class SyntheticEdge0Pack : IDisposable
                 ? "# strata native experts v6: latent A-only, Q3_K gu + shared colscale (synthetic)"
                 : "# strata native experts v6: latent A-only, Q3_K gu (synthetic, unscaled)",
         };
-        for (int l = 0; l < Layers; l++)
-            manifest.Add(string.Create(CultureInfo.InvariantCulture, $"{l} 11 20 {(long)l * Experts * record} {record}"));
+        for (int l = 0; l < nLayers; l++)
+            manifest.Add(string.Create(CultureInfo.InvariantCulture, $"{l} 11 20 {(long)l * nExperts * record} {record}"));
         File.WriteAllLines(Path.Combine(Dir, "native_experts.txt"), manifest);
 
         // experts.bin: gate | up | down per record, valid fp16 scales, random payload
         using (var f = File.Create(Path.Combine(Dir, "experts.bin")))
         {
-            for (int l = 0; l < Layers; l++)
-                for (int e = 0; e < Experts; e++)
+            for (int l = 0; l < nLayers; l++)
+                for (int e = 0; e < nExperts; e++)
                 {
                     var rec = new byte[record];
                     long o = 0;
@@ -57,19 +66,19 @@ internal sealed class SyntheticEdge0Pack : IDisposable
         }
 
         // labels.bin: int32 [layers][experts]; skewed so one group is empty-ish and the groups are uneven
-        Labels = new int[Layers * Experts];
+        Labels = new int[nLayers * nExperts];
         for (int i = 0; i < Labels.Length; i++)
-            Labels[i] = skewedLabels ? (rng.Next(10) < 6 ? 0 : 1 + rng.Next(Groups - 1)) : i % Groups;
+            Labels[i] = skewedLabels ? (rng.Next(10) < 6 ? 0 : 1 + rng.Next(nGroups - 1)) : i % nGroups;
         var lb = new byte[Labels.Length * 4];
         for (int i = 0; i < Labels.Length; i++) BinaryPrimitives.WriteInt32LittleEndian(lb.AsSpan(i * 4), Labels[i]);
         File.WriteAllBytes(Path.Combine(Dir, "labels.bin"), lb);
 
         // scales/lN.f32: s in [0.4, 2.5] (inverse differs materially from s and from 1)
-        Scales = new float[Layers][];
+        Scales = new float[nLayers][];
         if (withScales)
         {
             Directory.CreateDirectory(Path.Combine(Dir, "scales"));
-            for (int l = 0; l < Layers; l++)
+            for (int l = 0; l < nLayers; l++)
             {
                 Scales[l] = new float[Latent];
                 for (int i = 0; i < Latent; i++) Scales[l][i] = 0.4f + 2.1f * (float)rng.NextDouble();
@@ -79,18 +88,18 @@ internal sealed class SyntheticEdge0Pack : IDisposable
             }
         }
 
-        // latent_dense_q8.bin / q4.bin: per layer, D = Groups*Latent rows of Hidden, then U = Groups*Hidden rows of Latent
+        // latent_dense_q8.bin / q4.bin: per layer, D = nGroups*Latent rows of Hidden, then U = nGroups*Hidden rows of Latent
         var lt = q4Latent ? QuantizationType.Q4_0 : QuantizationType.Q8_0;
         long dRow = Dequantize.RowByteSize(Hidden, lt), uRow = Dequantize.RowByteSize(Latent, lt);
         using (var f = File.Create(Path.Combine(Dir, q4Latent ? "latent_dense_q4.bin" : "latent_dense_q8.bin")))
         {
-            for (int l = 0; l < Layers; l++)
+            for (int l = 0; l < nLayers; l++)
             {
-                var d = new byte[Groups * Latent * dRow];
-                for (long r = 0; r < (long)Groups * Latent; r++) FillLegacy(d, r * dRow, Hidden / 32, q4Latent, rng);
+                var d = new byte[nGroups * Latent * dRow];
+                for (long r = 0; r < (long)nGroups * Latent; r++) FillLegacy(d, r * dRow, Hidden / 32, q4Latent, rng);
                 f.Write(d);
-                var u = new byte[Groups * Hidden * uRow];
-                for (long r = 0; r < (long)Groups * Hidden; r++) FillLegacy(u, r * uRow, Latent / 32, q4Latent, rng);
+                var u = new byte[nGroups * Hidden * uRow];
+                for (long r = 0; r < (long)nGroups * Hidden; r++) FillLegacy(u, r * uRow, Latent / 32, q4Latent, rng);
                 f.Write(u);
             }
         }
@@ -134,6 +143,7 @@ internal sealed class SyntheticEdge0Pack : IDisposable
 
     public void Dispose()
     {
+        if (!_ownsDir) return;
         try { Directory.Delete(Dir, recursive: true); } catch (IOException) { /* a still-mapped file on Windows; temp dir, best effort */ }
     }
 }

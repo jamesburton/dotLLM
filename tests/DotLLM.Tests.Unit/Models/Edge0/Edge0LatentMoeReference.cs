@@ -11,6 +11,22 @@ namespace DotLLM.Tests.Unit.Models.Edge0;
 /// </summary>
 internal static unsafe class Edge0LatentMoeReference
 {
+    /// <summary>Adds an adapter's <c>scale * A B</c> to a dequantized expert matrix (<c>W[out, in]</c>), or nothing when the adapter has no such site.</summary>
+    internal sealed class ExpertDelta(Func<int, string, (float[] A, float[] B, int Rank)?> site, float scale)
+    {
+        public void Merge(int layer, int expert, string kind, float[] w, int outDim, int inDim)
+        {
+            if (site(layer, $"mlp.experts.{expert}.{kind}") is not { } s) return;
+            for (int r = 0; r < outDim; r++)
+                for (int i = 0; i < inDim; i++)
+                {
+                    double acc = 0;
+                    for (int k = 0; k < s.Rank; k++) acc += (double)s.A[r * s.Rank + k] * s.B[k * inDim + i];
+                    w[r * inDim + i] += (float)(scale * acc);
+                }
+        }
+    }
+
     public static float[] Dequant(nint p, long count, QuantizationType qt)
     {
         var r = new float[count];
@@ -21,7 +37,7 @@ internal static unsafe class Edge0LatentMoeReference
     /// <summary>Routed part only (no shared expert), one token. <paramref name="x"/> is <c>[hidden]</c>; <paramref name="labels"/> and
     /// <paramref name="colScale"/> (<c>s</c>, null = none) are the caller's ground truth, not read back from the pack reader.</summary>
     public static float[] Routed(Edge0Pack pack, int layer, float[] router, int topK, float[] x, int[] labels, float[]? colScale,
-        out int[] ids, out double[] weights)
+        out int[] ids, out double[] weights, ExpertDelta? delta = null)
     {
         int H = pack.Hidden, L = pack.Latent, F = pack.ExpertFf, E = pack.Experts;
         // router: softmax over all experts, stable descending sort, top-k, renormalise
@@ -58,6 +74,13 @@ internal static unsafe class Edge0LatentMoeReference
             var gate = Dequant(pack.GateBank(layer) + (nint)(e * pack.ExpertRecordBytes), (long)F * L, pack.GateUpType);
             var up = Dequant(pack.UpBank(layer) + (nint)(e * pack.ExpertRecordBytes), (long)F * L, pack.GateUpType);
             var down = Dequant(pack.DownBank(layer) + (nint)(e * pack.ExpertRecordBytes), (long)L * F, pack.DownType);
+            if (delta is not null)
+            {
+                // merged-weights oracle (#2162): W' = W + scale * A B on the dequantized expert matrices, so the adapted layer is the plain layer of different weights
+                delta.Merge(layer, e, "gate_proj", gate, F, L);
+                delta.Merge(layer, e, "up_proj", up, F, L);
+                delta.Merge(layer, e, "down_proj", down, L, F);
+            }
             var h = new double[F];
             for (int r = 0; r < F; r++)
             {

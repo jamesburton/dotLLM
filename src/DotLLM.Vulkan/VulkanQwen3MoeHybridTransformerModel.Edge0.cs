@@ -116,6 +116,14 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         if (moeW.HasSharedExpert) RecordSharedExpert(cmd, moeW, postAttnNormWeight: null, T, H, Config.NormEpsilon);
     }
 
+    /// <summary>Packed expert delta of one Edge0 projection (#2162), with the host-level mutants: the wrong layer's factors, gate and up factors swapped.</summary>
+    private void ApplyEdge0ExpertLora(string kind, nint cmd, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int rows, int inDim, int outDim)
+    {
+        int layer = LoraMut == LoraMutantVk.Edge0WrongLayer ? _loraLayer ^ 1 : _loraLayer;
+        if (LoraMut == LoraMutantVk.Edge0SwapGateUp) kind = kind switch { "gate_proj" => "up_proj", "up_proj" => "gate_proj", _ => kind };
+        ApplyExpertLoraVk(cmd, layer, kind, x, y, rows, inDim, outDim);
+    }
+
     private void FreeEdge0Scratch()
     {
         _edge0Xl?.Dispose(); _edge0Xl = null;
@@ -136,6 +144,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         if (T > _edge0Rows) throw new InvalidOperationException($"Edge0 scratch holds {_edge0Rows} rows, the forward has {T}.");
         int H = e0.Hidden, L = e0.Latent, G = e0.Groups, topK = moeW.NumExpertsPerTok, E = moeW.NumExperts, interm = moeW.IntermediateSize;
         int rows = T * topK;
+        bool lora = _currentLora is not null;   // #2162: expert deltas at the latent width
+        _loraIdsOverride = null;                // Edge0 ids are expert ids (no tier)
         MoeStageBegin();
 
         // The routed result overwrites NormOutput; the shared expert reads the untouched block input from MoeSharedInput.
@@ -183,7 +193,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         // 3. experts at width L (gate/up K = L, down M = L); the result rows land in MoeDownRows [rows, L]
         long stride = e0.RecordBytes, upOff = e0.GateUpBytes, downOff = 2 * e0.GateUpBytes;
         var bank = e0.Records;
-        bool grouped = T >= GroupedMinTokens && k.GroupedQ3K is not null && k.GroupedIq4Nl is not null && _kernels.MoeBuildTileList is not null
+        bool grouped = LoraRoutes.GroupedExperts(T, GroupedMinTokens, LoraBypassesFusedRoutes) && k.GroupedQ3K is not null && k.GroupedIq4Nl is not null && _kernels.MoeBuildTileList is not null
             && _kernels.MoeExpertOffsets is not null && _kernels.MoeExpandGroupByExpert is not null && _kernels.MoeUngroupScatter is not null && (L % 256) == 0;
         if (grouped)
         {
@@ -213,12 +223,20 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
             k.IndexedQ3K!.Record(cmd, bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeTopkIndices, _state.MoeGateInter, interm, L, rows, E, stride, 0);
             k.IndexedQ3K.Record(cmd, bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeTopkIndices, _state.MoeUpInter, interm, L, rows, E, stride, upOff);
             KernelSupport.ComputeToComputeBarrier(cmd);
+            if (lora && LoraMut != LoraMutantVk.Edge0Skip)
+            {
+                // the gate / up input is the gathered, 1/s-scaled latent row the expert kernels consume (MoeExpandedInput, F32, [rows, L])
+                ApplyEdge0ExpertLora("gate_proj", cmd, _state.MoeExpandedInput, _state.MoeGateInter, rows, L, interm);
+                ApplyEdge0ExpertLora("up_proj", cmd, _state.MoeExpandedInput, _state.MoeUpInter, rows, L, interm);
+            }
             _kernels.SwiGlu.Record(cmd, _state.MoeGateInter, _state.MoeUpInter, _state.MoeSiluInter, n: rows * interm);
             KernelSupport.ComputeToComputeBarrier(cmd);
             _kernels.QuantizeQ8_1RowsActivations.Record(cmd, _state.MoeSiluInter, _state.MoeSiluInterXq, _state.MoeSiluInterXds, n: rows, k: interm);
             KernelSupport.ComputeToComputeBarrier(cmd);
             k.IndexedIq4Nl!.Record(cmd, bank, _state.MoeSiluInterXq, _state.MoeSiluInterXds, _state.MoeTopkIndices, _state.MoeDownRows, L, interm, rows, E, stride, downOff);
             KernelSupport.ComputeToComputeBarrier(cmd);
+            if (lora && LoraMut != LoraMutantVk.Edge0Skip)   // before the group combine applies the routing weight, like every other expert down delta
+                ApplyEdge0ExpertLora("down_proj", cmd, _state.MoeSiluInter, _state.MoeDownRows, rows, interm, L);
         }
         MoeStage("edge0_experts");
 

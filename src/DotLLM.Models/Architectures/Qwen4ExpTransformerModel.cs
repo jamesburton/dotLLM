@@ -583,7 +583,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
     private void ValidateAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _validatedAdapter)) return;
-        Qwen4ExpLoraContext.Validate(adapter, Config);
+        Qwen4ExpLoraContext.Validate(adapter, Config, _edge0Pack?.Latent ?? 0);
         _validatedAdapter = adapter;
     }
 
@@ -751,7 +751,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
                 GrRead(blk.FfnGr, res, xn, low, mix, h, gains, T, wantInject: true);
                 if (blk.Edge0 is { } e0)
                     Edge0LatentMoe.ForwardBf16Router(_edge0Pack!, il, e0.RouterBf16, Config.Moe!.NumExpertsPerTok, Config.Moe.NormTopKProb, e0.Shared,
-                        h.AsSpan(0, T * H), y.AsSpan(0, T * H), T, _threadPool);
+                        h.AsSpan(0, T * H), y.AsSpan(0, T * H), T, _threadPool, _lora.Adapter);   // #2162: the expert sites of an Edge0 layer are latent-width
                 else
                     ForwardMoe(blk.Moe!, il, h, y, T);
                 Qwen4ExpGatedResidual.Write(res.AsSpan(0, T * row), y, gains, S, H, T);

@@ -154,7 +154,8 @@ internal static class Qwen4ExpRandomGguf
     /// </summary>
     public static byte[] BuildMtpOnly(Q4eGeometry g, Q4eQuant q, uint seed = 0xBEEF01u) => Build(g, q, seed, mtpHeadOnly: true);
 
-    public static byte[] Build(Q4eGeometry g, Q4eQuant q, uint seed = 0xA11CEu, bool mtpHeadOnly = false)
+    /// <param name="skeleton">An Edge0 skeleton (#2162): no routed-expert banks and no n-gram table (they live in the pack / ple-fp8.gguf), a BF16 router and the shared-expert gate as [embd, 1].</param>
+    public static byte[] Build(Q4eGeometry g, Q4eQuant q, uint seed = 0xA11CEu, bool mtpHeadOnly = false, bool skeleton = false)
     {
         const string arch = "qwen4exp";
         var rng = new Random(unchecked((int)seed));
@@ -270,7 +271,7 @@ internal static class Qwen4ExpRandomGguf
             Norm("output_hc_norm.weight", hcDim);
             Mat("output_hc_down.weight", hcDim, g.HcLowRank, q.HcDown);
             Mat("output_hc_up.weight", g.HcLowRank, hcDim, q.HcUp, gain: 2f);
-            Add("per_layer_token_embd.weight", [g.PleRowDim, g.TableRows], Randn((long)g.PleRowDim * g.TableRows, 0.5f), q.Table);
+            if (!skeleton) Add("per_layer_token_embd.weight", [g.PleRowDim, g.TableRows], Randn((long)g.PleRowDim * g.TableRows, 0.5f), q.Table);
         }
 
         if (mtpHeadOnly)
@@ -331,11 +332,14 @@ internal static class Qwen4ExpRandomGguf
             }
 
             // Router weights scaled up so the top-k boundary has margin (discrete routing flips are the usual parity-noise source).
-            Mat(b + "ffn_gate_inp.weight", H, g.Experts, QuantizationType.F32, gain: 4f);
-            Add(b + "ffn_down_exps.weight", [g.MoeInter, H, g.Experts], Randn((long)g.MoeInter * H * g.Experts, 1f / MathF.Sqrt(g.MoeInter)), q.ExpertDown);
-            Add(b + "ffn_gate_exps.weight", [H, g.MoeInter, g.Experts], Randn((long)H * g.MoeInter * g.Experts, 1f / MathF.Sqrt(H)), q.ExpertGateUp);
-            Add(b + "ffn_up_exps.weight", [H, g.MoeInter, g.Experts], Randn((long)H * g.MoeInter * g.Experts, 1f / MathF.Sqrt(H)), q.ExpertGateUp);
-            Add(b + "ffn_gate_inp_shexp.weight", [H], Randn(H, 1f / MathF.Sqrt(H)), QuantizationType.F32);
+            Mat(b + "ffn_gate_inp.weight", H, g.Experts, skeleton ? QuantizationType.BF16 : QuantizationType.F32, gain: 4f);
+            if (!skeleton)
+            {
+                Add(b + "ffn_down_exps.weight", [g.MoeInter, H, g.Experts], Randn((long)g.MoeInter * H * g.Experts, 1f / MathF.Sqrt(g.MoeInter)), q.ExpertDown);
+                Add(b + "ffn_gate_exps.weight", [H, g.MoeInter, g.Experts], Randn((long)H * g.MoeInter * g.Experts, 1f / MathF.Sqrt(H)), q.ExpertGateUp);
+                Add(b + "ffn_up_exps.weight", [H, g.MoeInter, g.Experts], Randn((long)H * g.MoeInter * g.Experts, 1f / MathF.Sqrt(H)), q.ExpertGateUp);
+            }
+            Add(b + "ffn_gate_inp_shexp.weight", skeleton ? [H, 1] : [H], Randn(H, 1f / MathF.Sqrt(H)), QuantizationType.F32);
             Mat(b + "ffn_gate_shexp.weight", H, g.SharedInter, q.Proj);
             Mat(b + "ffn_up_shexp.weight", H, g.SharedInter, q.Proj);
             Mat(b + "ffn_down_shexp.weight", g.SharedInter, H, q.Proj);

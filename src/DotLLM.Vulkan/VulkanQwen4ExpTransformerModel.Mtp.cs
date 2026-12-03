@@ -920,7 +920,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
             RecordGrRead(cmd, _ffnGr[fq], _headRes, st.NormOutput, 1, inject: true);
             VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, st.NormOutput, st.MoeSharedInput, 0, 0, (ulong)H * 4);
             Barrier();
-            _core.Q4RecordMoe(cmd, _moe[fq], 1);
+            _core.Q4RecordMoe(cmd, _moe[fq], 1, fq);
             Barrier();
             _gr.RecordWrite(cmd, _headRes, st.NormOutput, _gains, 1, S, H);
             Barrier();

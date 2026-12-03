@@ -29,9 +29,10 @@ internal sealed unsafe class Qwen4ExpLoraContext(ComputeThreadPool? pool)
     /// Gated-DeltaNet layers <c>in_proj_qkv</c>, <c>in_proj_z</c>, <c>in_proj_a</c>, <c>in_proj_b</c>, <c>out_proj</c> (HF names; the factors must be
     /// expressed in the GGUF layout the model consumes - value heads TILED - exactly like the base weights); and the routed experts
     /// <c>mlp.experts.{j}.{gate,up,down}_proj</c> on every layer. Anything else is rejected with <see cref="NotSupportedException"/> (unsupported
-    /// target) or <see cref="ArgumentException"/> (a supported name at the wrong layer or with the wrong shape).
+    /// target) or <see cref="ArgumentException"/> (a supported name at the wrong layer or with the wrong shape). On an Edge0 latent-MoE model
+    /// (<paramref name="edge0Latent"/> &gt; 0) the routed experts run at the latent width: gate / up are <c>latent -&gt; ff</c>, down is <c>ff -&gt; latent</c> (#2162).
     /// </summary>
-    public static void Validate(ILoraAdapter adapter, ModelConfig config)
+    public static void Validate(ILoraAdapter adapter, ModelConfig config, int edge0Latent = 0)
     {
         if (adapter is not LoraAdapter concrete) return;   // an adapter type that cannot be enumerated is checked site by site at apply time
         var layout = config.HybridLayout!;
@@ -61,7 +62,7 @@ internal sealed unsafe class Qwen4ExpLoraContext(ComputeThreadPool? pool)
                 case "in_proj_b": family = "gdn"; expected = (hidden, gdn.NVHead); break;
                 case "out_proj": family = "gdn"; expected = (vDim, hidden); break;
                 default:
-                    if (TryExpert(proj, moe, hidden, out var ex)) { expected = ex; break; }
+                    if (TryExpert(proj, moe, edge0Latent > 0 ? edge0Latent : hidden, out var ex)) { expected = ex; break; }
                     throw new NotSupportedException(
                         $"{site} is not supported on qwen4exp. Supported targets: QSA q_proj/k_proj/v_proj/o_proj, Gated-DeltaNet in_proj_qkv/in_proj_z/" +
                         "in_proj_a/in_proj_b/out_proj, and routed-expert mlp.experts.{j}.{gate|up|down}_proj. The shared expert, the expert router, the " +
