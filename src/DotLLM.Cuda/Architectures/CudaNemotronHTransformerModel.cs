@@ -325,6 +325,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
         FreeIfNonZero(ref _nvfp4XQ8Scratch);
         FreeIfNonZero(ref _nvfp4XMetaScratch);
         DisposeMoe();
+        DisposeNemLora();
 
         for (int i = 0; i < _layers.Length; i++)
             FreeLayer(_layers[i]);
@@ -963,6 +964,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
 
         // 1. ssm_in GEMM: NormOutput[seqLen, hiddenSize] -> Zxbcdt[seqLen, inProjDim].
         Gemm(ssmW.InWeight, ssmW.InQt, _state.NormOutput, _state.Zxbcdt, inProjDim, hiddenSize, seqLen, ssmW.InScale);
+        ApplyNemLora("in_proj", _state.NormOutput, _state.Zxbcdt, seqLen);   // after the per-tensor scale (#2143)
 
         // 2. ConvInput = concat(conv_state, xBC rows sliced out of Zxbcdt).
         long convDimBytes = (long)convDim * sizeof(float);
@@ -1042,6 +1044,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
 
         // 12. ssm_out projection into NormOutput.
         Gemm(ssmW.OutWeight, ssmW.OutQt, _state.SsmY, _state.NormOutput, hiddenSize, dInner, seqLen, ssmW.OutScale);
+        ApplyNemLora("out_proj", _state.SsmY, _state.NormOutput, seqLen);
     }
 
     /// <summary>
@@ -1062,6 +1065,9 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
         Gemm(attn.QWeight, attn.QQt, _state.NormOutput, _state.QScratch, attn.QOutputDim, attn.QInputDim, seqLen);
         Gemm(attn.KWeight, attn.KQt, _state.NormOutput, _state.KScratch, attn.KOutputDim, attn.KInputDim, seqLen);
         Gemm(attn.VWeight, attn.VQt, _state.NormOutput, _state.VScratch, attn.VOutputDim, attn.VInputDim, seqLen);
+        ApplyNemLora("q_proj", _state.NormOutput, _state.QScratch, seqLen);
+        ApplyNemLora("k_proj", _state.NormOutput, _state.KScratch, seqLen);
+        ApplyNemLora("v_proj", _state.NormOutput, _state.VScratch, seqLen);
 
         // NO position encoding here (issue #372): llama.cpp's nemotron-h.cpp and HF's
         // NemotronHAttention rotate nothing — position information comes entirely
@@ -1097,6 +1103,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
         }
 
         Gemm(attn.OWeight, attn.OQt, _state.AttnOutput, _state.NormOutput, attn.OOutputDim, attn.OInputDim, seqLen);
+        ApplyNemLora("o_proj", _state.AttnOutput, _state.NormOutput, seqLen);
     }
 
     /// <summary>Squared-ReLU FFN sub-layer forward (no gate) — up -> relu² -> down, reads/writes
@@ -1107,8 +1114,10 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
         nint streamH = _stream.Handle;
 
         Gemm(ffn.UpWeight, ffn.UpQt, _state.NormOutput, _state.FfnIntermediate, ffn.UpOutputDim, ffn.UpInputDim, seqLen);
+        ApplyNemLora("up_proj", _state.NormOutput, _state.FfnIntermediate, seqLen);
         _kernels.LaunchReluSquaredInplaceF32(_state.FfnIntermediate, seqLen * intermediateSize, streamH);
         Gemm(ffn.DownWeight, ffn.DownQt, _state.FfnIntermediate, _state.NormOutput, ffn.DownOutputDim, ffn.DownInputDim, seqLen);
+        ApplyNemLora("down_proj", _state.FfnIntermediate, _state.NormOutput, seqLen);
     }
 
     /// <summary>Uploads the current call's host position span to <c>_state.PositionsDevice</c>
@@ -1183,6 +1192,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
         for (int layer = 0; layer < _layers.Length; layer++)
         {
             var lw = _layers[layer];
+            if (_nemLora is { } nemHook) nemHook.Layer = layer;
 
             // Save residual snapshot, then pre-sublayer RMSNorm into NormOutput — shared by all
             // three sub-layer kinds.
@@ -1313,7 +1323,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
     /// per-sequence <see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, ISsmState?)"/>
     /// call (no cross-sequence fusion). For 2+ requests every entry must supply a per-seq
     /// <c>SsmState</c> (a null would silently share the model-owned default and corrupt
-    /// concurrent decode). LoRA adapters are not supported. Mirrors
+    /// concurrent decode). A request's LoRA adapter is applied (#2143). Mirrors
     /// <c>NemotronHTransformerModel.ForwardBatch</c> exactly.
     /// </summary>
     public IReadOnlyList<ITensor> ForwardBatch(IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
@@ -1321,12 +1331,9 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
 
-        // Refuse an adapter BEFORE touching the CUDA context (#2108): a refusal does no device work.
+        // Admit every request's adapter BEFORE touching the CUDA context (#2108): a refusal does no device work.
         for (int i = 0; i < requests.Count; i++)
-        {
-            if (requests[i].Adapter is not null)
-                throw new DotLLM.Core.Lora.LoraNotSupportedException(typeof(CudaNemotronHTransformerModel));
-        }
+            if (requests[i].Adapter is { } ra) RequireAdapterAcceptable(ra);
 
         _context.MakeCurrent();
 
@@ -1346,7 +1353,13 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
         for (int i = 0; i < requests.Count; i++)
         {
             var r = requests[i];
-            results[i] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.SsmState);
+            if (r.Adapter is { } ra)
+            {
+                var prevLora = BeginNemLora(ra);
+                try { results[i] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.SsmState); }
+                finally { _nemLora = prevLora; }
+            }
+            else results[i] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.SsmState);
         }
         return results;
     }

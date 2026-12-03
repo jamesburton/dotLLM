@@ -538,8 +538,12 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         bool coldLeg = moe.Offloaded && _moeColdScratch && _offload!.MayUseCpu(moe.LayerIndex);
         nint expertIn = moe.LatentSize > 0 ? _moeXLatent : h;
         Gemm(moe.GateInp, moe.GateInpQt, h, _moeRouterLogits, nExpert, hiddenSize, n);
+        ApplyNemLora(NemotronHLora.Router, h, _moeRouterLogits, n);   // the delta joins the logits BEFORE they go to the host for routing (#2143)
         if (coldLeg && moe.LatentSize > 0)
+        {
             Gemm(moe.LatentDown, moe.LatentDownQt, h, _moeXLatent, moe.LatentSize, hiddenSize, n);
+            ApplyNemLora(NemotronHLora.LatentDown, h, _moeXLatent, n);
+        }
         CudaDriverApi.cuMemcpyDtoHAsync_v2(_moePinned, _moeRouterLogits,
             (nuint)((long)n * nExpert * sizeof(float)), streamH).ThrowOnError();
         if (coldLeg)
@@ -549,10 +553,15 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
 
         // 3. Work the GPU runs while the host waits: latent_down(h) and the shared expert (up -> relu^2 -> down).
         if (moe.LatentSize > 0 && !coldLeg)
+        {
             Gemm(moe.LatentDown, moe.LatentDownQt, h, _moeXLatent, moe.LatentSize, hiddenSize, n);
+            ApplyNemLora(NemotronHLora.LatentDown, h, _moeXLatent, n);
+        }
         Gemm(moe.UpShexp, moe.UpShexpQt, h, _moeShMid, moe.SharedIntermediateSize, hiddenSize, n);
+        ApplyNemLora(NemotronHLora.SharedUp, h, _moeShMid, n);
         _kernels.LaunchReluSquaredInplaceF32(_moeShMid, n * moe.SharedIntermediateSize, streamH);
         Gemm(moe.DownShexp, moe.DownShexpQt, _moeShMid, _moeShOut, hiddenSize, moe.SharedIntermediateSize, n);
+        ApplyNemLora(NemotronHLora.SharedDown, _moeShMid, _moeShOut, n);
 
         // 4-5. Route on the host (the CPU model's RouteToken) and send the CSR schedule. Offloaded (#1070): the router
         // event also means every earlier expert kernel has finished, so the copy-wait timings so far can be read.
@@ -567,7 +576,12 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         // Offloaded: the same launches over group subsets, each after the copy of its experts (see RunOffloadedExperts); the
         // groups planned for the CPU (#1071) run on the host workers meanwhile and their rows are gathered into slot order.
         nint slotOut = _moeSlotOut;
-        if (moe.Offloaded)
+        if (NemLoraTargetsExperts(moe))
+        {
+            // The adapter targets a routed expert of this layer: the host runs the experts with the deltas (see CudaNemotronHTransformerModel.Lora.cs); admission refused offloaded layers.
+            slotOut = RunLoraHostExperts(moe, sched, n, expertIn, expertDim, streamH);
+        }
+        else if (moe.Offloaded)
         {
             RunOffloadedExperts(moe, sched, expertIn, expertDim, streamH);
             if (_offload!.CpuGroups > 0)
@@ -583,6 +597,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         {
             _kernels.LaunchMoeWeightedSlotSumF32(slotOut, weights, _moeAcc, n, topK, expertDim, streamH);
             Gemm(moe.LatentUp, moe.LatentUpQt, _moeAcc, h, hiddenSize, moe.LatentSize, n);
+            ApplyNemLora(NemotronHLora.LatentUp, _moeAcc, h, n);
         }
         else
         {
