@@ -305,9 +305,10 @@ public sealed unsafe class BitNetMoeLoraTests : IDisposable
     internal const int MVocab = 32, MHidden = 128, MInter = 256, MHeads = 4, MKv = 2, MHeadDim = 32, MExperts = 3, MTopK = 1;
     internal static readonly int[] Tok = [0, 1, 2, 3, 4, 5], Pos = [0, 1, 2, 3, 4, 5];
 
-    internal static string BuildModelFile(string dir, Func<float[], float[]>? routerTransform)
+    /// <summary>Writes the BitNet MoE model file. <paramref name="seed"/> and <paramref name="routerScale"/> (router amplitude multiplier) default to the original fixture; the CUDA suite picks them by a CPU scan so no top-k near-tie exists.</summary>
+    internal static string BuildModelFile(string dir, Func<float[], float[]>? routerTransform, int seed = 99, float routerScale = 1f)
     {
-        var rng = new Random(99);
+        var rng = new Random(seed);
         var b = new SafetensorsFixtureBuilder();
         b.AddFloat32("model.embed_tokens.weight", [MVocab, MHidden], Vec(rng, MVocab * MHidden, 0.3f));
         b.AddFloat32("model.norm.weight", [MHidden], Ones(MHidden));
@@ -325,7 +326,7 @@ public sealed unsafe class BitNetMoeLoraTests : IDisposable
             b.AddFloat32($"{p}.self_attn.attn_sub_norm.weight", [MHidden], Ones(MHidden));
             if (i == 1)
             {
-                float[] gate = Vec(rng, MExperts * MHidden, 0.3f);
+                float[] gate = Vec(rng, MExperts * MHidden, 0.3f * routerScale);
                 b.AddFloat32($"{p}.mlp.gate.weight", [MExperts, MHidden], routerTransform is null ? gate : routerTransform(gate));
                 b.AddFloat32($"{p}.mlp.gate.bias", [MExperts], Vec(rng, MExperts, 0.1f));
                 for (int e = 0; e < MExperts; e++)

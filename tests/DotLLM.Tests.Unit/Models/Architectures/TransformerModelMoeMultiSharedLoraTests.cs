@@ -71,9 +71,9 @@ public sealed unsafe class TransformerModelMoeMultiSharedLoraTests : IDisposable
 
     private static float MaxDiff(float[] a, float[] b) => TransformerModelMoeRoutingLoraTests.MaxDiff(a, b);
 
-    private (float[] Logits, List<int[]> Sel) Base(int n = NShared, bool decode = false) => Run(Fx.Build(5, true, true, n), null, decode);
-    private (float[] Logits, List<int[]> Sel) Merged(ILoraAdapter ad, int n = NShared, bool decode = false) { var fx = Fx.Build(5, true, true, n); fx.Merge(ad); return Run(fx, null, decode); }
-    private (float[] Logits, List<int[]> Sel) Adapted(ILoraAdapter ad, int n = NShared, bool decode = false) => Run(Fx.Build(5, true, true, n), ad, decode);
+    private (float[] Logits, List<int[]> Sel) Base(int n = NShared, bool decode = false) => Run(Fx.Build(5, true, true, sharedExperts: n), null, decode);
+    private (float[] Logits, List<int[]> Sel) Merged(ILoraAdapter ad, int n = NShared, bool decode = false) { var fx = Fx.Build(5, true, true, sharedExperts: n); fx.Merge(ad); return Run(fx, null, decode); }
+    private (float[] Logits, List<int[]> Sel) Adapted(ILoraAdapter ad, int n = NShared, bool decode = false) => Run(Fx.Build(5, true, true, sharedExperts: n), ad, decode);
 
     private static LoraAdapter Adapter(string name, IEnumerable<(int Layer, string Proj)> sites, int n = NShared, float amp = 0.3f, int rank = 3, float alpha = 6f)
         => Fx.BuildAdapter(name, sites, rank, alpha, amplitude: amp, sharedExperts: n);
@@ -222,7 +222,7 @@ public sealed unsafe class TransformerModelMoeMultiSharedLoraTests : IDisposable
     [Fact]
     public void Admission_AcceptsFusedSites_AndRefusesSingularNamesAndWrongWidths()
     {
-        var fx = Fx.Build(5, true, true, NShared);
+        var fx = Fx.Build(5, true, true, sharedExperts: NShared);
         string path = Path.Combine(_scratch, "adm.safetensors");
         fx.WriteTo(path);
         using var sf = SafetensorsFile.Open(path);
@@ -262,7 +262,7 @@ public sealed unsafe class TransformerModelMoeMultiSharedLoraTests : IDisposable
     [Fact]
     public void ShapeCheck_AcceptsTheFusedTotalWidthConvention()
     {
-        var cfg = Fx.Build(5, true, true, 1).Config;
+        var cfg = Fx.Build(5, true, true, sharedExperts: 1).Config;
         cfg = cfg with { Moe = cfg.Moe! with { NumSharedExperts = 2, SharedExpertIntermediateSize = 2 * Fx.SharedInter } };   // 2 shared experts fused on disk: total width 40
         using var fusedTotal = Fx.BuildAdapter("total", [(1, Fx.FusedGate), (1, Fx.FusedUp), (1, Fx.FusedDown)], 2, 4f, sharedExperts: 2);
         Assert.True(fusedTotal.IsCompatible(cfg));

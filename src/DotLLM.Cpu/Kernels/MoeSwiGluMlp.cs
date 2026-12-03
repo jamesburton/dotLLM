@@ -356,6 +356,8 @@ public static unsafe partial class MoeSwiGluMlp
                         logitsSpan[e] += gateBias[e];
                 }
 
+                MoeRoutingProbe.LogitsSink?.Record(MoeRoutingProbe.Layer, t, numExpertsPerTok, logitsSpan);   // test tap: the logits the selection is made on
+
                 if (sigmoidGating)
                 {
                     // DeepSeek-V3 / GLM-4.7-Flash routing (llama.cpp build_moe_ffn, SIGMOID):
