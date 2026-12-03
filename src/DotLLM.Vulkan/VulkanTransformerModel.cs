@@ -4228,8 +4228,15 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// <inheritdoc/>
     public void DiffusionPrefillPromptKv(
         ReadOnlySpan<int> promptTokens, ReadOnlySpan<int> positions, DiffusionPromptKvStore store)
+        => DiffusionPrefillPromptKv(promptTokens, positions, store, adapter: null);
+
+    /// <inheritdoc/>
+    /// <remarks>The adapter (#2159) is applied to the prompt rows, so the captured K/V are the adapter-applied ones the unified forward computes; the store must be decoded with the same adapter.</remarks>
+    public void DiffusionPrefillPromptKv(
+        ReadOnlySpan<int> promptTokens, ReadOnlySpan<int> positions, DiffusionPromptKvStore store, ILoraAdapter? adapter)
     {
         ArgumentNullException.ThrowIfNull(store);
+        if (adapter is not null) RequireAdapterAcceptable(adapter);
         if (!SupportsDiffusionPromptKv)
             throw new NotSupportedException("DiffusionPrefillPromptKv requires a DiffusionGemma (gemma4) model.");
         if (promptTokens.Length == 0)
@@ -4259,7 +4266,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         try
         {
             // Run the layer stack only — the prefill needs the captured K/V, not the LM head.
-            Forward(promptTokens, positions, deviceId: -1, kvCache: null);
+            if (adapter is null) Forward(promptTokens, positions, deviceId: -1, kvCache: null);
+            else Forward(promptTokens, positions, deviceId: -1, kvCache: null, adapter);
         }
         finally
         {
@@ -4273,8 +4281,15 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     public ITensor DiffusionDecodeWithPromptKv(
         ReadOnlySpan<int> canvasTokens, ReadOnlySpan<int> positions, int deviceId,
         DiffusionPromptKvStore store)
+        => DiffusionDecodeWithPromptKv(canvasTokens, positions, deviceId, store, adapter: null);
+
+    /// <inheritdoc/>
+    public ITensor DiffusionDecodeWithPromptKv(
+        ReadOnlySpan<int> canvasTokens, ReadOnlySpan<int> positions, int deviceId,
+        DiffusionPromptKvStore store, ILoraAdapter? adapter)
     {
         ArgumentNullException.ThrowIfNull(store);
+        if (adapter is not null) RequireAdapterAcceptable(adapter);
         if (!SupportsDiffusionPromptKv)
             throw new NotSupportedException("DiffusionDecodeWithPromptKv requires a DiffusionGemma (gemma4) model.");
         if (_pkvStore is null || _pkvStore.PromptLen <= 0)
@@ -4302,7 +4317,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _diffusionPrefixLen = 0;
         try
         {
-            return Forward(canvasTokens, positions, deviceId, kvCache: null);
+            return adapter is null ? Forward(canvasTokens, positions, deviceId, kvCache: null)
+                                   : Forward(canvasTokens, positions, deviceId, kvCache: null, adapter);
         }
         finally
         {

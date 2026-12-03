@@ -274,6 +274,46 @@ public sealed class VulkanGemma4LoraTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// The diffusion prompt-KV seam under an adapter: prefill captures the adapter-applied prompt K/V and the canvas-only decode equals the canvas rows of the unified adapter forward; a decode
+    /// that drops the adapter (prefill with, decode without) differs.
+    /// </summary>
+    [SkippableFact]
+    public void DiffusionGemma_PromptKv_UnderAnAdapter_MatchesTheUnifiedForward()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var cfg = Kit.MoeCfg;
+        string path = Write(Build(cfg, true));
+        using var adapter = Kit.BuildAdapter("vk-dg-pkv", cfg, new Kit.Spec());
+        const int P = 5;
+        Vk(path, spv, m =>
+        {
+            int vocab = m.Config.VocabSize, c = Tok.Length - P;
+            m.SetDiffusionSelfCond(ReadOnlySpan<float>.Empty, 0, scUse: 0f);
+            float[] unified;
+            using (ITensor t = m.Forward(Tok, Pos, -1, null, adapter, AttentionMaskSpec.Hybrid(P))) unified = Kit.Flat(t)[(P * vocab)..];
+            float[] baseUnified;
+            using (ITensor t = m.Forward(Tok, Pos, -1, null, null, AttentionMaskSpec.Hybrid(P))) baseUnified = Kit.Flat(t)[(P * vocab)..];
+            float effect = Kit.MaxDiff(unified, baseUnified);
+
+            var store = new DiffusionPromptKvStore(m.Config.NumLayers);
+            m.DiffusionPrefillPromptKv(Tok.AsSpan(0, P), Pos.AsSpan(0, P), store, adapter);
+            float[] pkv;
+            using (ITensor t = m.DiffusionDecodeWithPromptKv(Tok.AsSpan(P), Pos.AsSpan(P), -1, store, adapter)) pkv = Kit.Flat(t);
+            float d = Kit.MaxDiff(pkv, unified);
+            _out.WriteLine($"PKV under an adapter: effect={effect:E3} pkv-vs-unified={d:E3}");
+            Assert.True(effect > EffectMin);
+            Assert.Equal(unified.Length, pkv.Length);
+            Assert.True(d <= MergeFloor + 0.02f * effect, $"PKV adapter decode differs from the unified adapter forward by {d:E3}");
+
+            // Substitution: decode WITHOUT the adapter over the adapter-prefilled store must differ.
+            float[] dropped;
+            using (ITensor t = m.DiffusionDecodeWithPromptKv(Tok.AsSpan(P), Pos.AsSpan(P), -1, store, null)) dropped = Kit.Flat(t);
+            Assert.True(Kit.MaxDiff(dropped, unified) > MutantFrac * effect, "dropping the adapter on the canvas decode was not detected");
+            return 0;
+        });
+    }
+
     // ─────────────────────────────────── KV-cache decode ───────────────────────────────────
 
     /// <summary>The adapter on the cached path: prefill then single-token decode equals the cacheless adapter forward (the GEMV / decode route applies the same sites).</summary>

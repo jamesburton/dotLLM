@@ -144,7 +144,7 @@ QwenMoe, OLMoE or gpt-oss GGUF. Only the F32 dense forward (the Gemma family, OL
 layout (the Gemma 4 backbone included since #2159). The server's diffusion route (chat completions, streaming and not) applies the request's adapter on every denoise forward (#2143: it answered 400 `lora_not_supported` under #2108 because it
 dropped the adapter), and the diffusion generator keeps the prompt-KV fast path under an adapter: `IModel.DiffusionPrefillPromptKv` / `DiffusionDecodeWithPromptKv` take the adapter (the
 default interface implementation refuses a non-null one), the prompt K/V are captured WITH the adapter, and the store is per canvas block of one generation, so adapter K/V is never seen by a
-base request or another adapter. A diffusion model whose backend cannot apply the adapter is refused at admission, before any forward (the Vulkan PKV adapter overloads are not implemented yet and refuse through the default interface implementation; the unified forward applies the adapter).
+base request or another adapter. A diffusion model whose backend cannot apply the adapter is refused at admission, before any forward (Vulkan applies the adapter on the prompt-KV prefill and every canvas-only decode as well as on the unified forward, #2159).
 Verified by `DiffusionGemmaPromptKvLoraTests` (PKV vs adapter-applied unified logits <= 1e-4, PKV on == off ids, base/A/B interleaving isolation, prefill-dropped and decode-dropped substitutions) and `DiffusionChatCompletionTests`. Which adapter *sites* a class applies is described per model in the sections above; the per-model (not per-site) gap is the set of
 sites a dense host has no hook for, listed here: CUDA MLA attention and CUDA routed experts, and the Gemma 4 routed experts on CUDA and Vulkan (#2159).
 
