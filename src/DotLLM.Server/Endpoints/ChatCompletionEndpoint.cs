@@ -100,7 +100,7 @@ public static class ChatCompletionEndpoint
         DotLLM.Core.Lora.ILoraAdapter? adapter;
         try
         {
-            adapter = LoraEndpoints.Resolve(request.LoraAdapter, state);
+            adapter = LoraEndpoints.Resolve(request.LoraAdapter, state, view);
         }
         catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException)
         {

@@ -4279,6 +4279,11 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
                     $"LoRA adapter '{adapter.Name}': {nameof(TransformerModel)} has no apply site for these adapter sites: {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")} "
                     + "(shared-expert and other targets are not adapted). The adapter is refused rather than partly applied.");
         }
+        // Shapes too: the server resolves the adapter before it binds the model, so a model swap in between can hand this model an adapter that was validated for another
+        // one. The scheduler admits at Submit through this hook, so such an adapter is refused there, not inside a batch it would fail together with its co-batched requests (#2135).
+        if (!adapter.IsCompatible(Config))
+            throw new LoraNotSupportedException(
+                $"LoRA adapter '{adapter.Name}' does not fit this model (layer count, hidden size or per-projection dimensions differ): it was loaded for another model.");
         _sitesValidated = adapter;
     }
 

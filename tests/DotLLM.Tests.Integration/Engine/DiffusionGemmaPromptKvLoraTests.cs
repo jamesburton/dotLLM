@@ -263,6 +263,23 @@ public sealed class DiffusionGemmaPromptKvLoraTests
         Assert.Equal(before, after);
     }
 
+    /// <summary>
+    /// Admission checks shapes, not only site names (#2135 / #2143): the scheduler admits an adapter through this hook, and the server resolves the adapter before it binds the
+    /// model, so after a swap an adapter validated for ANOTHER model can arrive. It must be refused at admission (a refusal), not fail inside a batch with its co-batched requests.
+    /// </summary>
+    [Fact]
+    public void RequireAdapterAcceptable_RefusesAnAdapterBuiltForAnotherModel_AndAcceptsOneOfThisModel()
+    {
+        using var f = Fixture.Load();
+        using var mine = BuildAdapter("mine", 11);
+        f.Model.RequireAdapterAcceptable(mine);   // same dims as the loaded model: accepted
+        using var other = new LoraAdapter("other-model", 2, 1f, ["q_proj"]);
+        other.AddLayerWeights(0, "q_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(2L * 7), LoraAdapter.AllocAligned(2L * (Cfg.HiddenSize + 3)), Cfg.HiddenSize + 3, 7));
+        Assert.False(other.IsCompatible(f.Config));
+        Assert.Throws<LoraNotSupportedException>(() => f.Model.RequireAdapterAcceptable(other));
+        Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(f.Model, other));
+    }
+
     private static int[] Generate(Fixture f, ILoraAdapter? adapter, bool pkv, int canvas = 8, int steps = 6, int? target = null, int[]? prompt = null)
     {
         var diff = f.Config.DiffusionConfig! with { CanvasLength = canvas, MaxDenoisingSteps = steps, TemperatureMax = 0f, TemperatureMin = 0f };

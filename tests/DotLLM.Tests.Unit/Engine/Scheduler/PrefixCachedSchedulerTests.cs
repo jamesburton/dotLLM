@@ -182,6 +182,43 @@ public sealed class PrefixCachedSchedulerTests
         Assert.All(fix.Model.AdaptersSeen, a => Assert.Null(a));              // and carried no adapter
     }
 
+    /// <summary>
+    /// The other orderings of the same isolation (#2143): the adapter request goes FIRST (so a trie that FILES adapter KV is caught, which the base-first test cannot see), then a
+    /// base request over the same prompt must prefill in full and be served nothing; a second adapter over the same prompt likewise reads neither the first adapter's entries nor
+    /// any other; and only the base request's own entry is ever hit afterwards. Two adapters sharing a prefix never share cache entries.
+    /// </summary>
+    [Fact]
+    public async Task AdapterFirst_BaseAndASecondAdapterOverTheSamePrompt_NeverHitAnAdapterEntry()
+    {
+        using var fix = new Fixture(totalBlocks: 256);
+        var prompt = MakePrompt(seed: 9, count: 64);
+        using var a = new DotLLM.Core.Lora.LoraAdapter("A", 1, 1f, ["q_proj"]);
+        using var b = new DotLLM.Core.Lora.LoraAdapter("B", 1, 1f, ["q_proj"]);
+
+        async Task Run(DotLLM.Core.Lora.ILoraAdapter? ad)
+        {
+            var h = fix.Scheduler.Submit(new InferenceRequest { TokenIds = prompt, Options = new InferenceOptions { Temperature = 0f, MaxTokens = 2 }, Adapter = ad });
+            DriveUntilIdle(fix.Scheduler);
+            await h.Completion;
+        }
+
+        await Run(a);                                                   // adapter A first: must file nothing
+        Assert.Equal(64, fix.Scheduler.PrefilledPromptTokens);
+        await Run(a);                                                   // and a second A request over the same prompt is not served from a trie either
+        Assert.Equal(128, fix.Scheduler.PrefilledPromptTokens);
+        await Run(b);                                                   // adapter B over the same prefix: no entries of A
+        Assert.Equal(192, fix.Scheduler.PrefilledPromptTokens);
+        await Run(null);                                                // base: nothing of A or B in the trie, a full prefill
+        Assert.Equal(256, fix.Scheduler.PrefilledPromptTokens);
+        Assert.Equal(0, fix.Scheduler.CachedPromptTokens);
+        await Run(null);                                                // only now the base entry exists, and only base reads it
+        Assert.Equal(256, fix.Scheduler.PrefilledPromptTokens);
+        Assert.Equal(64, fix.Scheduler.CachedPromptTokens);
+        await Run(b);                                                   // and an adapter still reads nothing from it
+        Assert.Equal(320, fix.Scheduler.PrefilledPromptTokens);
+        Assert.Equal(64, fix.Scheduler.CachedPromptTokens);
+    }
+
     private static void DriveUntilIdle(IBatchScheduler scheduler, int maxIterations = 2000)
     {
         for (int i = 0; i < maxIterations; i++)
