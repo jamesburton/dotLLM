@@ -4273,8 +4273,13 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
     private string? MoeSiteRefusal(int layer, string proj)
     {
         bool expert = Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _);
-        if (!expert && !proj.StartsWith("mlp.", StringComparison.Ordinal)) return null;
         if ((uint)layer >= (uint)_weights.Layers.Length) return null;   // IsCompatible reports the layer range
+        // A dense FFN name on a MoE layer has no apply site (the MoE branch replaces the dense FFN; HF / llama.cpp name the experts mlp.experts.{j}.* and the shared expert
+        // mlp.shared_expert.*, never a bare gate_proj / up_proj / down_proj): it used to pass and be silently dropped. Gemma 4's MoE layers keep their own dense MLP (it is adapted).
+        if (proj is "gate_proj" or "up_proj" or "down_proj")
+            return _weights.Layers[layer].Moe is not null && _weights.Layers[layer].Gemma4 is null
+                ? "this is a MoE layer: its dense FFN has no site, the routed experts are adapted as mlp.experts.{j}.*" : null;
+        if (!expert && !proj.StartsWith("mlp.", StringComparison.Ordinal)) return null;
         var moe = _weights.Layers[layer].Moe;
         if (moe is null) return "not a MoE layer";
         if (proj == "mlp.shared_expert_gate")
