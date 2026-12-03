@@ -320,8 +320,9 @@ public sealed unsafe class Qwen3MoeHybridNonExpertLoraTests
         using var fx = Fx.Build(5);
         using var model = NewModel(fx);
         using var bad = Fx.BuildAdapter("bad", [(0, "in_proj_qkv")], 2, 4f);
+        // Refused by construction, not merely unimplemented today: q_proj is an attention-layer site and layer 0 is a Gated DeltaNet layer.
         var (i, o) = (Fx.Hidden, 4);
-        bad.AddLayerWeights(1, "mlp.gate", new LoraLayerWeights(LoraAdapter.AllocAligned(o * 2L), LoraAdapter.AllocAligned(2L * i), i, o));
+        bad.AddLayerWeights(0, "q_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(o * 2L), LoraAdapter.AllocAligned(2L * i), i, o));
         using var kv0 = new SimpleKvCache(model.AttentionLayerCount, Fx.NumKvHeads, Fx.HeadDim, Fx.MaxSeqLen);
         using var kv1 = new SimpleKvCache(model.AttentionLayerCount, Fx.NumKvHeads, Fx.HeadDim, Fx.MaxSeqLen);
         var reqs = new[]
