@@ -110,10 +110,10 @@ internal static class Ptq1PrefillPolicy
     internal static int GemmSliceCount(int rows, int sliceRows) => sliceRows <= 0 ? 1 : (rows + sliceRows - 1) / sliceRows;
 
     /// <summary>
-    /// Whether every layer of a forward over <paramref name="rows"/> rows must be its own submission because its FFN GEMMs are sliced across submissions:
+    /// Whether every layer of a forward over <paramref name="rows"/> rows must be its own submission because its FFN (every forward) or token-mixer (main forward) projections are sliced across submissions:
     /// the budget's layer packing and its rate fit assume a layer is one submission, which a mid-layer submit breaks.
     /// </summary>
-    /// <param name="hasPtq1Ffn">The model keeps its FFN projections (the only sliced GEMMs) packed as PTQ1_0; a PTQ1_0 LM head alone does not slice layers.</param>
+    /// <param name="hasPtq1Ffn">This forward slices at least one packed PTQ1_0 FFN or mixer projection; a PTQ1_0 LM head alone does not slice layers.</param>
     /// <param name="configured">Rows per submission wanted (0 = never split).</param>
     /// <param name="tiledAvailable">The tiled pipeline can run on this device.</param>
     /// <param name="rows">Rows in the forward.</param>
@@ -123,12 +123,15 @@ internal static class Ptq1PrefillPolicy
         => hasPtq1Ffn && GemmSliceRows(configured, tiledAvailable, rows, tiledMinTokens) > 0;
 
     /// <summary>
-    /// Forward rows above which the unsliced token mixer (GDN / attention, ~0.6 ms per row on Bonsai 2.5 27B, Strix) alone approaches the ~1 s device-loss
-    /// threshold: ~0.6 s at 1024 rows, past 1 s around 2048. The sliced FFN GEMMs no longer dominate there, so #2109's slicing does not make such a forward safe.
+    /// Forward rows above which the still-unsliced GDN scan and attention warn (#2123). The mixer projections are sliced like the FFN GEMMs; the scan and
+    /// attention are not (the kernels take whole buffers, no row offset). Each was timed in its own submission on Strix, Bonsai 2.5 27B untiled (a layer
+    /// submission's max is set by the 256-row GEMM slices, so it bounds nothing): the scan is 3 / 4 / 7 ms mean at 1024 / 2048 / 3072 rows (linear), attention
+    /// 5 / 15 / 37 ms mean, 47 ms max at 3072 (about n^2.2). Extrapolated attention is ~0.17 s at 6144 rows and reaches the 0.6 s budget near 11000, so 6144 keeps
+    /// a 3x margin; the fit past 3072 rows is not measured. The LM head slices (64 rows each, #2081) are the longer submission: 0.38 / 0.40 / 0.47 s at those rows.
     /// </summary>
-    internal const int MixerWarnRows = 1536;
+    internal const int MixerWarnRows = 6144;
 
-    /// <summary>Whether a sliced forward of <paramref name="rows"/> rows should warn that its token mixer is not sliced.</summary>
+    /// <summary>Whether a sliced forward of <paramref name="rows"/> rows should warn that its scan and attention are not sliced.</summary>
     /// <param name="rows">Rows in the forward.</param>
     /// <returns>True above <see cref="MixerWarnRows"/>.</returns>
     internal static bool WarnsUnslicedMixer(int rows) => rows > MixerWarnRows;
