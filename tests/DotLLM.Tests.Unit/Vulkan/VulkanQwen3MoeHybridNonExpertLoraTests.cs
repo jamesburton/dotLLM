@@ -448,8 +448,8 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
     }
 
     [SkippableTheory]
-    [InlineData("mlp.gate", 0, 32, 4, 2)]
-    [InlineData("mlp.shared_expert_gate", 0, 32, 1, 2)]
+    [InlineData("mlp.gate", 0, 32, 5, 2)]   // wrong width (#2131: the router is hooked, shape-checked)
+    [InlineData("mlp.shared_expert_gate", 0, 32, 2, 2)]   // wrong width (#2131)
     [InlineData("gate_proj", 0, 32, 48, 2)]
     [InlineData("q_proj", 0, 32, 96, 2)]
     [InlineData("in_proj_qkv", 2, 32, 40, 2)]

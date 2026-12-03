@@ -153,6 +153,9 @@ public static unsafe class CudaMoeFfn
                 cublasHandle, hiddenF32, weights.Router, scratch.Logits,
                 seqLen, hidden, E, stream);
 
+            // ── Step 2a: router LoRA (#2131): llama.cpp adapts gate_inp, so the delta joins the raw logits BEFORE the router bias, softmax and top-k ──
+            lora?.ApplySite(kernels, stream, "mlp.gate", hiddenF32, scratch.Logits, seqLen);
+
             // ── Step 2b: additive router bias (gpt-oss, issue #348) ──
             // MUST run before softmax/top-k — same ordering as ForwardBitNetI2S's identity-MoTE
             // router bias (bias shifts both the top-k argmax AND the softmax probabilities).

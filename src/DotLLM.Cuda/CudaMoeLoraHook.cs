@@ -31,6 +31,8 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         SwapDims,
         /// <summary>Skips every non-expert site (GDN, attention, shared expert) and applies the routed experts only: the pre-#2121 behaviour (#2121).</summary>
         SkipNonExpert,
+        /// <summary>Drops the router and shared-gate-vector sites only (the pre-#2131 behaviour for them).</summary>
+        SkipRouting,
         /// <summary>Applies a non-expert site's delta of the OTHER layer of the pair (<c>layer ^ 1</c>; test fixtures pair 0/1 and 2/3, so the kind matches) (#2121).</summary>
         WrongLayer,
     }
@@ -137,6 +139,7 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     public void ApplySite(CudaKernels kernels, nint stream, string proj, nint x, nint y, int rows)
     {
         if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || rows <= 0) return;
+        if (Mutation == Mutant.SkipRouting && proj is "mlp.gate" or "mlp.shared_expert_gate") return;
         int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
         if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
         float scale = _weights.Scale;
@@ -147,6 +150,14 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         EnsureTmp((long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
         kernels.LaunchLoraDeltaF16(x, b, a, _tmp, y, rows, inDim, outDim, rank, scale, stream, rank, bf16);   // y += scale * A (B x), F32 accumulate
         AppliedSites++;
+    }
+
+    /// <summary>True when the adapter targets <paramref name="proj"/> of <see cref="Layer"/> with a non-zero scale (so <see cref="ApplySite"/> would change <c>y</c>): a host that must restructure its compute for the delta (the shared-expert gate logit) asks first and keeps its fused path otherwise.</summary>
+    public bool Targets(string proj)
+    {
+        if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || (Mutation == Mutant.SkipRouting && proj is "mlp.gate" or "mlp.shared_expert_gate")) return false;
+        int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
+        return _weights.Scale != 0f && _weights.TryGet(layer, proj, out _, out _, out _, out _);
     }
 
     private void EnsureTmp(long bytes)
