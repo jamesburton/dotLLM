@@ -367,6 +367,17 @@ for the acceptance probe.
 
 See [docs/KV_CACHE.md § Advanced Prompt Caching](KV_CACHE.md#advanced-prompt-caching--prefix-sharing-step-37)
 for the data structure and refcount-lifecycle details.
+## Adapter requests on the scheduler (#2143)
+
+A request may carry `InferenceRequest.Adapter` (the resolved `lora_adapter`). Until #2143 such requests bypassed the scheduler because its batch forward carried no adapter.
+
+- **Admission.** `Submit` runs `LoraAdmission.EnsureSupported(model, adapter)`: a model that cannot apply the adapter whole refuses before the request is queued (the server answers 400 `lora_not_supported`), never runs it as the base model.
+- **Every forward carries it.** Fused prefill and decode `SequenceForwardRequest`s, the per-sequence prefill/decode forwards and the preemption recompute all pass `seq.Request.Adapter`.
+- **Grouping.** A batch whose requests have one adapter (or none) goes to `IModel.ForwardBatch` unchanged. A mixed batch is partitioned with `MultiAdapterBatcher` (base group first), each homogeneous group runs as its own `ForwardBatch`, and results are scattered back in submission order, so a host whose fused batch cannot stack adapters still fuses every group.
+- **Device-sampled decode** (`ForwardBatchGumbelSampled`, no adapter parameter) is off while any ready sequence carries an adapter.
+- **Prefix-cache isolation.** The KV prefix trie and the recurrent prefix snapshots are keyed by tokens only. An adapter sequence never reads or writes either: it gets a plain uncached KV-cache (never `IsPrefixCached`), restores no snapshot and files none, so adapter-conditioned KV/state can never be served to a request without the adapter, to another adapter, and base entries are never overwritten. (A per-adapter cache key would let adapter requests share a prefix among themselves; not done.)
+- A model served as "base + adapter" (#2111) still builds no scheduler.
+
 ## Prefix-cache hook (`ISchedulerPrefixCache`)
 
 `ContinuousBatchScheduler` takes an optional `ISchedulerPrefixCache?` parameter, consulted on admission. The interface is intentionally minimal — a single `TryGetReusableBlocks(promptTokens, out reusedBlocks, out reusedTokenCount)` call — so step 37's prefix-cache trie can plug in without an API change. The scheduler:
