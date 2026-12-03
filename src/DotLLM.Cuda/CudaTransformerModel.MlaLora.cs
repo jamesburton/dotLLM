@@ -33,7 +33,12 @@ public sealed unsafe partial class CudaTransformerModel
         {
             _mlaLoraCache.Add(new CudaMlaLoraHook(adapter));
             MlaLoraStagings++;
-            if (_mlaLoraCache.Count > MlaLoraCacheSize) { _mlaLoraCache[0].Dispose(); _mlaLoraCache.RemoveAt(0); }
+            if (_mlaLoraCache.Count > MlaLoraCacheSize)
+            {
+                _stream.Synchronize();   // a batch defers its sync: queued launches of an earlier request may still read the evicted hook's factors and tmp
+                _mlaLoraCache[0].Dispose();
+                _mlaLoraCache.RemoveAt(0);
+            }
         }
         else if (at != _mlaLoraCache.Count - 1)
         {
