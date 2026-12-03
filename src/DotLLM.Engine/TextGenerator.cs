@@ -54,6 +54,72 @@ public sealed partial class TextGenerator
     private int[]? _recurrentPrefixLastPrompt;
     private int? _recurrentPrefixLastSuffixBoundary;   // _recurrentPrefixLastPrompt's generation-prompt boundary (issue #1093)
 
+    // Recurrent prefix partitions keyed on adapter identity (#2143). The five fields above (single slot, last prompt, boundary, clock) and _tieredSnapshots belong to the ACTIVE
+    // partition: the base model's, or that of the one adapter (by reference) the last adapter request ran with. A request selects its partition before it resolves its
+    // prefix, so a base request can never restore adapter-conditioned state and an adapter request never restores base state or another adapter's; the base entries
+    // survive adapter requests (they used to be cleared). At most one adapter partition is kept besides the base one (memory is bounded at 2x); a request under a
+    // different adapter drops it and starts empty.
+    private sealed class RecurrentPartition
+    {
+        public RecurrentPrefixSnapshotCache? Tiered;
+        public RecurrentPrefixEntry? Entry;
+        public int[]? LastPrompt;
+        public int? LastSuffixBoundary;
+        public long TokenClock;
+
+        public void Dispose()
+        {
+            Tiered?.Clear();
+            Tiered?.Dispose();
+            Entry?.Dispose();
+            Tiered = null; Entry = null; LastPrompt = null; LastSuffixBoundary = null;
+        }
+    }
+
+    private Func<RecurrentPrefixSnapshotCache>? _tieredFactory;
+    private ILoraAdapter? _activePartitionAdapter;       // null: the base partition is active
+    private ILoraAdapter? _parkedPartitionAdapter;       // the parked partition's adapter (null when the parked one is the base partition)
+    private RecurrentPartition? _parked;                 // the inactive partition, if any
+
+    private RecurrentPartition CaptureActivePartition()
+        => new() { Tiered = _tieredSnapshots, Entry = _recurrentPrefix, LastPrompt = _recurrentPrefixLastPrompt, LastSuffixBoundary = _recurrentPrefixLastSuffixBoundary, TokenClock = _recurrentTokenClock };
+
+    private void LoadActivePartition(RecurrentPartition p)
+    {
+        _tieredSnapshots = p.Tiered; _recurrentPrefix = p.Entry; _recurrentPrefixLastPrompt = p.LastPrompt;
+        _recurrentPrefixLastSuffixBoundary = p.LastSuffixBoundary; _recurrentTokenClock = p.TokenClock;
+    }
+
+    /// <summary>Makes the partition of <paramref name="adapter"/> (null = base) the active one. Called under the generation gate, before the request resolves its prefix.</summary>
+    private void SelectRecurrentPartition(ILoraAdapter? adapter)
+    {
+        if (!_recurrentPrefixEnabled || ReferenceEquals(adapter, _activePartitionAdapter)) return;
+        var previous = CaptureActivePartition();
+        var previousAdapter = _activePartitionAdapter;
+        RecurrentPartition next;
+        if (_parked is not null && ReferenceEquals(_parkedPartitionAdapter, adapter))
+        {
+            next = _parked;                       // swap with the parked partition
+            _parked = previous; _parkedPartitionAdapter = previousAdapter;
+        }
+        else
+        {
+            // The parked partition is a different adapter's (or none): it is dropped. The base partition is never dropped: park it when it is the one being left.
+            if (previousAdapter is null)
+            {
+                _parked?.Dispose();
+                _parked = previous; _parkedPartitionAdapter = null;
+            }
+            else
+            {
+                previous.Dispose();               // leaving an adapter partition for a new adapter: the base one stays parked
+            }
+            next = new RecurrentPartition { Tiered = _tieredFactory?.Invoke() };
+        }
+        LoadActivePartition(next);
+        _activePartitionAdapter = adapter;
+    }
+
     // True from ResolveKvCache until the request reaches a normal end (StoreInPrefixCache). Still set in the request's finally
     // means it failed or was abandoned, so the snapshot is dropped (PR #1026 re-review).
     private bool _recurrentPrefixRequestPending;
@@ -319,7 +385,10 @@ public sealed partial class TextGenerator
         ArgumentOutOfRangeException.ThrowIfLessThan(snapshots.MaxEntries, 1);
         ArgumentOutOfRangeException.ThrowIfNegative(snapshots.HostBudgetBytes);
         if (_recurrentPrefixEnabled && model is IRecurrentPrefixSnapshotProvider provider && (snapshots.MaxEntries > 1 || snapshots.HostBudgetBytes > 0 || snapshots.DiskBudgetBytes > 0))
+        {
             _tieredSnapshots = new RecurrentPrefixSnapshotCache(provider, snapshots);
+            _tieredFactory = () => new RecurrentPrefixSnapshotCache(provider, snapshots);
+        }
         ArgumentOutOfRangeException.ThrowIfNegative(snapshots.StepTokens);
         ArgumentOutOfRangeException.ThrowIfLessThan(snapshots.MaxStepCheckpoints, 1);
         ArgumentOutOfRangeException.ThrowIfNegative(snapshots.StepBudgetBytes);
@@ -1662,7 +1731,7 @@ public sealed partial class TextGenerator
         _requestSavePoint = -1;
         _lastLookupProtected = false;
         LastPrefixCacheTier = null; LastPrefixRestoreMilliseconds = 0;
-        if (adapter is not null) ClearRecurrentPrefixCacheCore();
+        SelectRecurrentPartition(adapter);   // recurrent prefix state is keyed on adapter identity (#2143)
         _requestHadAdapter = adapter is not null;
         // A request carrying images (#2035) reuses no prefix: the cached tokens' ids are identical for different images (same placeholder), so a
         // token-keyed hit would serve another image's KV. It starts from fresh state and stores nothing (StoreInPrefixCache).
@@ -1675,9 +1744,7 @@ public sealed partial class TextGenerator
         // and a stored entry remembers it as the line below which a later request still belongs to the same conversation.
         if (_recurrentPolicy == PrefixCachePolicy.Agent || _prefixCache?.Policy == PrefixCachePolicy.Agent)
             _requestSavePoint = RecurrentSnapshotBoundary.FromSavePointPrefix(promptIds, _tokenizer, savePointPrefix, RecurrentPrefixMinTokens);
-        // An adapter request restores no recurrent prefix (see below), so it must not LEAVE one either: its save-point and end-of-reply checkpoints
-        // would be adapter-conditioned state filed under the base model's tokens, and a later request without the adapter would restore it.
-        if (adapter is not null) _requestSavePoint = -1;
+        // Under an adapter the save-point and end-of-reply checkpoints go to that adapter's own partition (SelectRecurrentPartition), never to the base one.
         // A recurrent (Gated DeltaNet / SSM) model carries per-sequence state that has no position
         // addressing: reusing only the KV half of a cached prefix would leave that state at the END of
         // the previous request. So recurrent models never take a KV-only prefix hit, and every
@@ -1687,9 +1754,9 @@ public sealed partial class TextGenerator
         bool recurrent = _model.RequiresPerSequenceState;
         if (recurrent)
         {
-            if (_recurrentPrefixEnabled && adapter is null && _tieredSnapshots is not null)
+            if (_recurrentPrefixEnabled && _tieredSnapshots is not null)
                 return ResolveTieredRecurrentPrefix(promptIds, promptLen, maxTokens, generationPromptSuffix, out snapshotAt);
-            if (_recurrentPrefixEnabled && adapter is null)
+            if (_recurrentPrefixEnabled)
                 return ResolveRecurrentPrefix(promptIds, promptLen, maxTokens, generationPromptSuffix, out snapshotAt);
             _model.ResetSequenceState();
         }
@@ -1847,15 +1914,15 @@ public sealed partial class TextGenerator
         // Every normal end of a request passes through here (before its terminal token is yielded): the request succeeded.
         _recurrentPrefixRequestPending = false;
         if (_requestImages is not null) return;   // image requests are never retained (see ResolveKvCache)
-        if (_requestHadAdapter) return;           // adapter-conditioned KV / state is never filed under the base model's tokens (see ResolveKvCache)
 
         // Recurrent models never reuse a KV-only prefix (see ResolveKvCache): nothing to store. The agent-aware single slot does
-        // checkpoint the state at the end of the reply, so the next turn skips the reply too (issue #1654).
+        // checkpoint the state at the end of the reply, so the next turn skips the reply too (issue #1654); under an adapter that is the adapter's own partition.
         if (_model.RequiresPerSequenceState)
         {
-            if (_extraCheckpoints && !_requestHadAdapter) TakeEndOfReplyCheckpoint(kvCache, promptIds, generatedIds);
+            if (_extraCheckpoints) TakeEndOfReplyCheckpoint(kvCache, promptIds, generatedIds);
             return;
         }
+        if (_requestHadAdapter) return;           // the dense prefix caches are keyed by tokens only: adapter-conditioned KV is never filed in them (see ResolveKvCache)
 
         // Cross-request trie (Step 37): record completion so freshly-computed
         // blocks become available to future sequences, then let Dispose run.
@@ -2459,6 +2526,9 @@ public sealed partial class TextGenerator
 
     private void ClearRecurrentPrefixCacheCore()
     {
+        _parked?.Dispose();
+        _parked = null;
+        _parkedPartitionAdapter = null;
         _tieredSnapshots?.Clear();
         var entry = _recurrentPrefix;
         _recurrentPrefix = null;

@@ -36,14 +36,16 @@ public sealed partial class TextGenerator
     /// A recurrent (GDN) model keeps its state in the model instance, so only one session may be live per such model and
     /// <c>Generate*</c> on this generator throws while it is open. Dispose the session to release the KV-cache and detach.
     /// </remarks>
+    /// <param name="adapter">Optional runtime LoRA adapter every forward of the session applies (#2143), admitted against the model before anything is allocated. A model served as
+    /// "base + adapter" (#2111) applies its own adapter to a session that names none. The adapter is fixed for the session's lifetime.</param>
     public GenerationSession CreateSession(InferenceOptions options, CacheProvenanceTag provenanceTag,
-        Func<CacheProvenanceTag>? currentProvenance = null, int maxContextTokens = 0, long checkpointBudgetBytes = 0)
+        Func<CacheProvenanceTag>? currentProvenance = null, int maxContextTokens = 0, long checkpointBudgetBytes = 0,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(provenanceTag);
-        // A session's forwards carry no adapter: on a model served as "base + adapter" (#2111) it would silently answer from the BASE model.
-        if (DefaultAdapter is not null)
-            throw new NotSupportedException("A generation session cannot be opened on a model served with a LoRA adapter variant: the session's forwards do not apply the adapter.");
+        adapter = EffectiveAdapter(adapter);   // a "base + adapter" variant (#2111) applies its adapter to its sessions too
+        DotLLM.Core.Lora.LoraAdmission.EnsureSupported(_model, adapter);   // refuse before any state is allocated, never run the base model and drop the adapter
         ArgumentOutOfRangeException.ThrowIfNegative(maxContextTokens);
         ArgumentOutOfRangeException.ThrowIfNegative(checkpointBudgetBytes);
         int modelMax = _model.Config.MaxSequenceLength;
@@ -55,7 +57,7 @@ public sealed partial class TextGenerator
             throw new InvalidOperationException("A Generate call is running on this generator; open the session when it has finished.");
         try
         {
-            return CreateSessionLocked(options, provenanceTag, currentProvenance, maxContextTokens, modelMax, checkpointBudgetBytes);
+            return CreateSessionLocked(options, provenanceTag, currentProvenance, maxContextTokens, modelMax, checkpointBudgetBytes, adapter);
         }
         finally { _generationGate.Release(); }
     }
@@ -82,7 +84,7 @@ public sealed partial class TextGenerator
     }
 
     private GenerationSession CreateSessionLocked(InferenceOptions options, CacheProvenanceTag provenanceTag,
-        Func<CacheProvenanceTag>? currentProvenance, int maxContextTokens, int modelMax, long checkpointBudgetBytes)
+        Func<CacheProvenanceTag>? currentProvenance, int maxContextTokens, int modelMax, long checkpointBudgetBytes, DotLLM.Core.Lora.ILoraAdapter? adapter)
     {
         bool recurrent = _model.RequiresPerSequenceState;
         if (recurrent && !s_recurrentOwners.TryAdd(_model, this))
@@ -98,7 +100,7 @@ public sealed partial class TextGenerator
             if (recurrent) _model.ResetSequenceState();   // a previous request left model-owned state behind
             IDecodingConstraint? initial = CreateResponseConstraint(options.ResponseFormat);
             return new GenerationSession(this, options, provenanceTag, currentProvenance, kv, ceiling,
-                checkpointBudgetBytes > 0 ? checkpointBudgetBytes : GenerationSession.DefaultCheckpointBudgetBytes, initial);
+                checkpointBudgetBytes > 0 ? checkpointBudgetBytes : GenerationSession.DefaultCheckpointBudgetBytes, initial, adapter);
         }
         catch
         {
@@ -111,10 +113,10 @@ public sealed partial class TextGenerator
     internal IModel SessionModel => _model;
     internal ITokenizer SessionTokenizer => _tokenizer;
 
-    internal ITensor SessionForwardPrefill(int[] tokens, int start, int length, IKvCache kv, CancellationToken cancellationToken)
+    internal ITensor SessionForwardPrefill(int[] tokens, int start, int length, IKvCache kv, CancellationToken cancellationToken, DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         _requestImages = null;   // sessions carry no images (#2035)
-        return ForwardPrefill(tokens, start, length, kv, adapter: null, cancellationToken: cancellationToken);
+        return ForwardPrefill(tokens, start, length, kv, adapter: adapter, cancellationToken: cancellationToken);
     }
 
     internal void ReleaseSession()

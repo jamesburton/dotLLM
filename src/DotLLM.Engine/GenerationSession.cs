@@ -84,6 +84,13 @@ public sealed class GenerationSession : IAsyncDisposable
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
+    // The LoRA adapter every forward of this session runs with (#2143), fixed for its lifetime: the session's KV and recurrent checkpoints are conditioned on it, so it can
+    // neither change nor be dropped part-way (the session has its own caches; it never shares a prefix cache with a request).
+    private readonly DotLLM.Core.Lora.ILoraAdapter? _adapter;
+
+    /// <summary>The adapter this session's forwards apply, or null for the base model.</summary>
+    public DotLLM.Core.Lora.ILoraAdapter? Adapter => _adapter;
+
     private sealed class Boundary(int position, object? checkpoint, float[] logits) : IDisposable
     {
         public int Position { get; } = position;
@@ -93,8 +100,10 @@ public sealed class GenerationSession : IAsyncDisposable
     }
 
     internal GenerationSession(TextGenerator owner, InferenceOptions options, CacheProvenanceTag tag,
-        Func<CacheProvenanceTag>? currentProvenance, IKvCache kv, int maxContext, long checkpointBudgetBytes, IDecodingConstraint? initialConstraint = null)
+        Func<CacheProvenanceTag>? currentProvenance, IKvCache kv, int maxContext, long checkpointBudgetBytes, IDecodingConstraint? initialConstraint = null,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
+        _adapter = adapter;
         _constraint = initialConstraint;
         _attachPos = 0;
         _maxContext = Math.Max(maxContext, kv.MaxLength);
@@ -221,7 +230,7 @@ public sealed class GenerationSession : IAsyncDisposable
             Array.Clear(_runAt, start + 1, tokens.Length);   // externally supplied tokens are not sampled: they end a run
             try
             {
-                using ITensor logits = _owner.SessionForwardPrefill(_history, start, tokens.Length, _kv, ct);
+                using ITensor logits = _owner.SessionForwardPrefill(_history, start, tokens.Length, _kv, ct, _adapter);
                 StoreLogits(logits, start + tokens.Length);
             }
             catch (Exception ex)
@@ -470,7 +479,7 @@ public sealed class GenerationSession : IAsyncDisposable
             _posBuf[0] = last;
             try
             {
-                using ITensor logits = _model.Forward(_tokBuf, _posBuf, deviceId: -1, _kv, adapter: null, mtpState: null, lastTokenLogitsOnly: true);
+                using ITensor logits = _model.Forward(_tokBuf, _posBuf, deviceId: -1, _kv, adapter: _adapter, mtpState: null, lastTokenLogitsOnly: true);
                 StoreLogits(logits, tokenPosition);
             }
             catch (Exception ex) when (ex is IForwardStateRestored)
@@ -530,7 +539,7 @@ public sealed class GenerationSession : IAsyncDisposable
         _posBuf[0] = pos;
         try
         {
-            using ITensor logits = _model.Forward(_tokBuf, _posBuf, deviceId: -1, _kv, adapter: null, mtpState: null, lastTokenLogitsOnly: true);
+            using ITensor logits = _model.Forward(_tokBuf, _posBuf, deviceId: -1, _kv, adapter: _adapter, mtpState: null, lastTokenLogitsOnly: true);
             StoreLogits(logits, pos + 1);
         }
         catch (Exception ex) when (ex is IForwardStateRestored)

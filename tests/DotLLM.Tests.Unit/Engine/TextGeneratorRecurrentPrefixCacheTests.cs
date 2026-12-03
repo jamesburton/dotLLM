@@ -924,30 +924,64 @@ public sealed class TextGeneratorRecurrentPrefixCacheTests
     }
 
     [Fact]
-    public void DefaultAdapter_RefusesAGenerationSession_RatherThanAnswerFromTheBaseModel()
+    public async Task DefaultAdapter_IsAppliedToEveryForward_OfAGenerationSession()
     {
-        var (cached, _, _) = Build();
-        cached.DefaultAdapter = new StubAdapter();
-        Assert.Throws<NotSupportedException>(() => cached.CreateSession(Opts, new DotLLM.Engine.CacheProvenanceTag("m", "t", "p", "a", "k")));
+        // #2143: a session no longer refuses an adapter; every forward it makes (the prefill, then each decode step) carries it, and the model served with a default
+        // adapter applies it to its sessions too, so a session can never answer from the base model.
+        var (cached, plain, model) = Build();
+        var adapter = new StubAdapter();
+        cached.DefaultAdapter = adapter;
+        var tag = new DotLLM.Engine.CacheProvenanceTag("m", "t", "p", "a", "k");
+
+        await using (var session = cached.CreateSession(Opts, tag))
+        {
+            Assert.Same(adapter, session.Adapter);
+            await session.PrefillAsync(Run(5, 12));
+            await session.GenerateUntilBoundaryAsync(new DotLLM.Engine.Samplers.StopConditions.MaxTokensStopCondition(3));
+        }
+        Assert.NotEmpty(model.Adapters);
+        Assert.All(model.Adapters, a => Assert.Same(adapter, a));
+
+        // An explicit session adapter on a generator with no default; the control session on the plain generator carries none.
+        model.Adapters.Clear();
+        await using (var session = plain.CreateSession(Opts, tag, adapter: adapter))
+        {
+            await session.PrefillAsync(Run(5, 12));
+            await session.GenerateUntilBoundaryAsync(new DotLLM.Engine.Samplers.StopConditions.MaxTokensStopCondition(3));
+        }
+        Assert.NotEmpty(model.Adapters);
+        Assert.All(model.Adapters, a => Assert.Same(adapter, a));
+        model.Adapters.Clear();
+        await using (var session = plain.CreateSession(Opts, tag))
+        {
+            await session.PrefillAsync(Run(5, 12));
+            await session.GenerateUntilBoundaryAsync(new DotLLM.Engine.Samplers.StopConditions.MaxTokensStopCondition(3));
+        }
+        Assert.All(model.Adapters, Assert.Null);
     }
 
     [Fact]
-    public void AnAdapterRequest_LeavesNoRecurrentCheckpoint_ThatALaterBaseRequestCouldRestore()
+    public void AnAdapterRequest_FilesItsCheckpointsUnderItsOwnAdapter_SoABaseRequestNeverRestoresThem_AndTheBaseEntriesSurvive()
     {
-        // The agent policy checkpoints at the conversation's save point and at the end of its reply. State computed WITH an adapter is not the
-        // base model's state for the same tokens, so an adapter request must leave nothing behind: a later request without the adapter would
-        // restore adapter-conditioned state and skip prefill it must run (the cache is keyed by tokens, not by adapter).
+        // #2143: the recurrent prefix cache is keyed on adapter identity. State computed WITH an adapter is not the base model's state for the same tokens, so it lives
+        // in the adapter's own partition: a base request never restores it, another adapter never restores it, the same adapter does, and the adapter request
+        // does not evict the base entry (it used to clear it).
         var (cached, _, model) = Build(snapshots: WithPolicy(DotLLM.Engine.PromptCache.PrefixCachePolicy.Agent));
         int[] h = Run(1000, 150);
         var opts = HintedOpts with { SavePointPrefix = string.Join(",", h) };
-        string text = string.Join(",", [.. h, .. Run(2000, 40), .. G]);
+        string Text(int from) => string.Join(",", [.. h, .. Run(from, 40), .. G]);
+        var a = new StubAdapter();
+        var b = new StubAdapter();
 
-        cached.Generate(text, opts, adapter: new StubAdapter());
-        Assert.Equal(0, cached.RecurrentPrefixStatistics.Entries);                       // the adapter request left no entry at all
-        model.Calls.Clear();
-        var baseRequest = cached.Generate(string.Join(",", [.. h, .. Run(3000, 40), .. G]), opts);
+        cached.Generate(Text(2000), opts);                                                           // base files the 150-token save point
+        Assert.True(cached.Generate(Text(3000), opts).Timings.CachedTokenCount > 0);                // control: base reuses it
 
-        Assert.Equal(0, baseRequest.Timings.CachedTokenCount);
+        Assert.Equal(0, cached.Generate(Text(4000), opts, adapter: a).Timings.CachedTokenCount);    // an adapter request does not restore base state ...
+        Assert.True(cached.Generate(Text(5000), opts, adapter: a).Timings.CachedTokenCount > 0);    // ... but reuses what the SAME adapter filed
+        Assert.Equal(0, cached.Generate(Text(6000), opts, adapter: b).Timings.CachedTokenCount);    // another adapter does not restore a's state
+
+        Assert.True(cached.Generate(Text(7000), opts).Timings.CachedTokenCount > 0);                // the base entry survived both adapters
+        Assert.Equal(0, cached.Generate(Text(8000), opts, adapter: a).Timings.CachedTokenCount);    // and a's partition was dropped when b took the adapter slot
     }
 
     [Fact]
