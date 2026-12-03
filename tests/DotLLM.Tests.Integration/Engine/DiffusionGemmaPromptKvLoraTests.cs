@@ -164,6 +164,105 @@ public sealed class DiffusionGemmaPromptKvLoraTests
         Assert.True(d2 > 1e-3f, "dropping the adapter on the PKV decode must be detected.");
     }
 
+    /// <summary>A deterministic adapter over the dense (shared-expert-width) gate/up/down and/or EVERY routed expert's gate/up/down of every layer (#2143). No attention sites.</summary>
+    private static unsafe LoraAdapter BuildFfnAdapter(string name, uint seed, bool dense, bool experts, int rank = 4, float alpha = 16f, float amp = 0.25f)
+    {
+        var rng = new Random((int)seed);
+        var adapter = new LoraAdapter(name, rank, alpha, ["gate_proj", "up_proj", "down_proj"]);
+        void Add(int layer, string proj, int inDim, int outDim)
+        {
+            nint b = LoraAdapter.AllocAligned((long)inDim * rank);
+            nint a = LoraAdapter.AllocAligned((long)rank * outDim);
+            var bs = new Span<float>((void*)b, inDim * rank);
+            var asp = new Span<float>((void*)a, rank * outDim);
+            for (int i = 0; i < bs.Length; i++) bs[i] = (float)((rng.NextDouble() * 2 - 1) * amp);
+            for (int i = 0; i < asp.Length; i++) asp[i] = (float)((rng.NextDouble() * 2 - 1) * amp);
+            adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inDim, outDim));
+        }
+        for (int layer = 0; layer < Cfg.BlockCount; layer++)
+        {
+            if (dense)
+            {
+                Add(layer, "gate_proj", Cfg.HiddenSize, Cfg.DenseFeedForward);
+                Add(layer, "up_proj", Cfg.HiddenSize, Cfg.DenseFeedForward);
+                Add(layer, "down_proj", Cfg.DenseFeedForward, Cfg.HiddenSize);
+            }
+            if (experts)
+                for (int e = 0; e < Cfg.ExpertCount; e++)
+                {
+                    Add(layer, $"mlp.experts.{e}.gate_proj", Cfg.HiddenSize, Cfg.ExpertFeedForward);
+                    Add(layer, $"mlp.experts.{e}.up_proj", Cfg.HiddenSize, Cfg.ExpertFeedForward);
+                    Add(layer, $"mlp.experts.{e}.down_proj", Cfg.ExpertFeedForward, Cfg.HiddenSize);
+                }
+        }
+        return adapter;
+    }
+
+    /// <summary>
+    /// The FFN sites ride the PKV pair too (the attention-only adapters above leave them untested): the dense gate/up/down and the per-expert gate/up/down each reproduce the
+    /// adapter-applied unified forward through prefill + decode, measurably act, and dropping the adapter on either half is detected (prompt K/V of later layers and the
+    /// canvas rows both depend on the FFN output).
+    /// </summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void PkvUnderFfnAdapter_MatchesUnifiedAdapterForward_AndEachHalfIsLoadBearing(bool dense, bool experts)
+    {
+        using var f = Fixture.Load();
+        using var adapter = BuildFfnAdapter("ffn", 23, dense, experts);
+        Assert.True(f.Config.Moe is { NumExperts: > 1 }, "fixture must have routed experts for the expert case to be meaningful.");
+
+        var (unified, pkv) = OneStep(f.Model, f.Config, adapter, adapter, adapter);
+        var (baseUnified, _) = OneStep(f.Model, f.Config, null, null, null);
+        float match = MaxDelta(unified, pkv), acts = MaxDelta(unified, baseUnified);
+        _out.WriteLine($"[pkv+ffn-lora dense={dense} experts={experts}] match maxDelta={match:E3}  acts maxDelta={acts:E3}");
+        Assert.True(acts > 1e-3f, $"the FFN adapter must visibly move the logits (maxDelta={acts:E3}); otherwise the match proves nothing.");
+        Assert.True(match <= 1e-4f, $"PKV under an FFN adapter must match the adapter-applied unified forward (maxDelta={match:E3}).");
+
+        var (_, prefillDropped) = OneStep(f.Model, f.Config, adapter, null, adapter);
+        var (_, decodeDropped) = OneStep(f.Model, f.Config, adapter, adapter, null);
+        float d1 = MaxDelta(unified, prefillDropped), d2 = MaxDelta(unified, decodeDropped);
+        _out.WriteLine($"[pkv+ffn-lora dense={dense} experts={experts}] mutants: prefill-dropped={d1:E3}  decode-dropped={d2:E3}");
+        Assert.True(d1 > 1e-4f, "dropping the FFN adapter on the PKV prefill must be detected.");
+        Assert.True(d2 > 1e-3f, "dropping the FFN adapter on the PKV decode must be detected.");
+    }
+
+    /// <summary>A refused adapter fails BEFORE the store is touched: a previously captured prompt K/V survives (same length, same buffers, same decode logits), even when the refused call carries a longer prompt that would have regrown and freed the buffers.</summary>
+    [Fact]
+    public unsafe void Prefill_WithARefusedAdapter_LeavesThePreviousStoreUntouched()
+    {
+        using var f = Fixture.Load();
+        using var store = new DiffusionPromptKvStore(f.Config.NumLayers);
+        int maskId = f.Config.DiffusionConfig!.MaskTokenId, vocab = f.Config.VocabSize, p = Prompt.Length;
+        int[] promptPos = Enumerable.Range(0, p).ToArray();
+        int[] canvasTok = Enumerable.Repeat(maskId, C).ToArray(), canvasPos = Enumerable.Range(p, C).ToArray();
+        f.Model.SetDiffusionSelfCond(ReadOnlySpan<float>.Empty, 0, scUse: 0f);
+        f.Model.DiffusionPrefillPromptKv(Prompt, promptPos, store, null);
+        float[] before;
+        using (ITensor t = f.Model.DiffusionDecodeWithPromptKv(canvasTok, canvasPos, -1, store, null)) before = Copy(t, 0, C, vocab);
+        nint k0 = (nint)store.Keys(0), v0 = (nint)store.Values(0);
+        float key0 = store.Keys(0)[0];
+
+        // Refused by construction: a projection name no apply site exists for, and a wrong shape on a real site.
+        using var unknownSite = new LoraAdapter("bad-site", 2, 1f, ["q_proj"]);
+        unknownSite.AddLayerWeights(0, "bogus_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(2L * Cfg.HiddenSize), LoraAdapter.AllocAligned(2L * Cfg.HiddenSize), Cfg.HiddenSize, Cfg.HiddenSize));
+        using var wrongShape = new LoraAdapter("bad-shape", 2, 1f, ["q_proj"]);
+        wrongShape.AddLayerWeights(0, "q_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(2L * 7), LoraAdapter.AllocAligned(2L * Cfg.HiddenSize), Cfg.HiddenSize + 3, 7));
+        int[] longer = Enumerable.Repeat(5, p + 9).ToArray(), longerPos = Enumerable.Range(0, p + 9).ToArray();
+        foreach (var bad in new LoraAdapter[] { unknownSite, wrongShape })
+        {
+            Assert.ThrowsAny<Exception>(() => f.Model.DiffusionPrefillPromptKv(longer, longerPos, store, bad));
+            Assert.Equal(p, store.PromptLen);
+            Assert.Equal(k0, (nint)store.Keys(0));
+            Assert.Equal(v0, (nint)store.Values(0));
+            Assert.Equal(key0, store.Keys(0)[0]);
+        }
+        float[] after;
+        using (ITensor t = f.Model.DiffusionDecodeWithPromptKv(canvasTok, canvasPos, -1, store, null)) after = Copy(t, 0, C, vocab);
+        Assert.Equal(before, after);
+    }
+
     private static int[] Generate(Fixture f, ILoraAdapter? adapter, bool pkv, int canvas = 8, int steps = 6, int? target = null, int[]? prompt = null)
     {
         var diff = f.Config.DiffusionConfig! with { CanvasLength = canvas, MaxDenoisingSteps = steps, TemperatureMax = 0f, TemperatureMin = 0f };

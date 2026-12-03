@@ -732,6 +732,14 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
         if (promptTokens.Length != positions.Length)
             throw new ArgumentException("promptTokens and positions length mismatch.", nameof(positions));
 
+        // Validate the adapter BEFORE touching the store: a refused adapter must leave the store exactly as it was
+        // (BeginPrefill resets it, so validating after would wipe a previously valid prompt KV on a refusal).
+        if (adapter is not null)
+        {
+            ValidateAdapterForModel(adapter);
+            LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(adapter));
+        }
+
         int p = promptTokens.Length;
         int numLayers = Config.NumLayers;
         // Per-layer KV block width (nKvHead*headDim) — differs for sliding vs global layers.
@@ -744,11 +752,6 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
         // causal prefix, so the region-embed and region scalar deltas are inert exactly as the
         // unified path's prompt rows). RunGemma4Layer captures K/V per layer while _pkvPhase is
         // Prefill. No SC on the prompt (the generator clears SC before prefill). No KV-cache.
-        if (adapter is not null)
-        {
-            ValidateAdapterForModel(adapter);
-            LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(adapter));
-        }
         _pkvStore = store;
         _pkvPromptLen = p;
         _pkvPhase = DiffusionKvPhase.Prefill;
