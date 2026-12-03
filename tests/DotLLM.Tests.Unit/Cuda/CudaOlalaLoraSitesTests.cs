@@ -137,6 +137,20 @@ public sealed unsafe class CudaOlalaLoraSitesTests
         Assert.True(a.IsCompatible(dense));
     }
 
+    [Theory]
+    [InlineData("ssm_in", "ssm_in")]
+    [InlineData("attn_q", "attn_q")]
+    [InlineData("attn_gate", "attn_gate")]
+    [InlineData("attn_output", "attn_output")]
+    [InlineData("ffn_gate_inp", "ffn_gate_inp")]
+    [InlineData("ffn_up_shexp", "ffn_up_shexp")]
+    [InlineData("ffn_up_exps", null)]            // the fused expert tensor has no per-expert spelling
+    [InlineData("ffn_up_exps.3", null)]
+    [InlineData("ssm_alpha", null)]              // a Qwen3.5 GDN name, not an Olala site
+    [InlineData("attn_k", null)]
+    public void GgufAdapterSiteMapping_IsTheIdentityForDenseSites(string site, string? expected)
+        => Assert.Equal(expected, DotLLM.Models.Architectures.GgufLoraAdapterLoader.MapSiteOlala(site));
+
     [Fact]
     public void LoraTmp_DefaultsToBf16_AndRejectsUnknownValues()
     {

@@ -323,7 +323,7 @@ F32 control arm (gates KL < 1e-11, |dlogit| < 1e-5): the first five mutants run 
 ## 10. Runtime LoRA on CUDA (issue #1984, epic #2143) — implemented, unverified on hardware
 
 `CudaOlalaTransformerModel` (partial, `CudaOlalaTransformerModel.Lora.cs`) applies a runtime adapter at **every linear site**; the contract is `DotLLM.Core.Lora.OlalaLoraSites`
-(names = the GGUF tensor names without `blk.N.` / `.weight`, so a GGUF adapter maps by identity). `SupportsRuntimeLora` is true; `RequireAdapterAcceptable` refuses an adapter WHOLE (a non-linear target such as
+(names = the GGUF tensor names without `blk.N.` / `.weight`; `GgufLoraAdapterLoader.MapSiteOlala` maps a GGUF adapter by identity for every dense site, the per-expert `ffn_{up,down}_exps.{j}` sites have no GGUF-adapter spelling). `SupportsRuntimeLora` is true; `RequireAdapterAcceptable` refuses an adapter WHOLE (a non-linear target such as
 `ssm_mimo_x`, a V-only site on an M layer, an expert index >= 256, a region entry, a wrong factor shape), naming up to eight sites, before any compute. `LoraAdapter.IsCompatible` has an Olala branch (shapes per layer kind).
 **Dependency:** the CPU and Vulkan Olala LoRA (the site contract in a Models-side class, the PEFT to GGUF mapping including the row permutation of `ssm_in` between the HF layout and the per-head interleave) is another agent's work and
 was not open when this landed; if it defines a different class or site names, `OlalaLoraSites` is the thing to reconcile (one file, constants + shapes + `Validate`).
@@ -352,6 +352,12 @@ tables per adapted layer, 256 x 8 B each (295 KB for all 36 layers); `tmp` 3 KB 
 **State.** The model owns one sequence state: one adapter (or none) must serve a whole sequence (prefill and decode); the recurrent state and K/V history computed under one adapter are not valid under another, and a call at position 0 restarts them.
 There is no `ForwardBatch` on this model (single owned sequence), so the "batch" of the tests is a multi-token prefill chunk (chunk sizes 1 / 3 / default are bit-identical under an adapter).
 
-**Tests (RTX 3060 runner, none run here).** `CudaOlalaLoraTests` (GPU, needs `$DOTLLM_OLALA_ORACLE_DIR/tiny.gguf`, default `~/.dotllm/test-cache/olala-oracle`): the oracle is the CPU Olala forward on a merged-weights copy
+**Tests (RTX 3060 runner, none run here).** `CudaOlalaLoraTests` (GPU; fixture `SyntheticOlalaGguf`, generated in memory, no files needed; the opt-in real-model test reads `DOTLLM_OLALA_Q8_GGUF` or the HF cache): the oracle is the CPU Olala forward on a merged-weights copy
 (`W + (alpha/rank) A B` in F32, `OlalaLoraTestSupport.WriteMerged`), so it needs no CPU LoRA path. Arms: the F32-activation control with an F32 tmp (KL < 1e-9, |dlogit| < 1e-4; sees every site) and the shipped BF16 arm (KL < 2e-4); all tolerances are
 **provisional** until measured. No-GPU guards: `CudaOlalaLoraSitesTests` (site table vs the 7A1B tensor shapes, admission, `IsCompatible`, the PTX entry points and the `olala_route` parameter count).
+
+**Mutants.** Host-side seams (`CudaOlalaLoraMutant`: adapter ignored, applied twice, scale dropped, rank off by one, a site skipped, wrong layer, shared-up delta after the ReLU^2) run inside `CudaOlalaLoraTests.Mutant_IsDetectedByTheControlArmGate`.
+Kernel-level mutants (`scripts/olala-lora-mutants.ps1`, 12 edits of `olala.cu`, rebuilt as `olala_f32act.ptx` only, each with the test that must fail: router delta dropped / after the sigmoid / wrong A stride, routed up without ReLU^2 or ReLU^2
+only for adapted experts, routed down unweighted or reading the wrong hidden row, dense apply always ReLU^2 / scale dropped / wrong row stride, `olala_moe_up` ignoring `epi`, BF16 tmp rounding replaced by truncation) need the GPU run; `-GenerateOnly`
+proves every patch applies and compiles (done on the dev host: 12 of 12). `OlalaLoraMergedOracleCpuTests` (CPU only) proves the instrument: the alpha-0 merge is bit-identical to the base forward, the merged tensors equal `W + scale A B` (expert slice only),
+the factors are F16-exact, and every one of the 19 site groups moves the CPU logits (weakest: `attn_shift_k`, KL 3e-6).

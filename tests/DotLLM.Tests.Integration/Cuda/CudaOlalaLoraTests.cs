@@ -11,8 +11,8 @@ using Xunit.Abstractions;
 namespace DotLLM.Tests.Integration.Cuda;
 
 /// <summary>
-/// Runtime LoRA on the CUDA Olala forward (#1984, epic #2143): every linear site of <see cref="OlalaLoraSites"/> on the tiny HF-oracle model
-/// (<c>$DOTLLM_OLALA_ORACLE_DIR/tiny.gguf</c>, default <c>~/.dotllm/test-cache/olala-oracle</c>; generate with <c>scripts/olala-oracle/olala_oracle.py tiny</c>).
+/// Runtime LoRA on the CUDA Olala forward (#1984, epic #2143): every linear site of <see cref="OlalaLoraSites"/> on a tiny random Olala model built in memory
+/// (<see cref="SyntheticOlalaGguf"/>: no Python, no HF checkpoint, written once per process under the temp directory; same dims as the HF-oracle tiny model).
 /// <para>The oracle is the merged-weights CPU forward: the same synthetic adapter is folded into an F32 copy of the GGUF (<c>W + (alpha / rank) A B</c>,
 /// <see cref="OlalaLoraTestSupport.WriteMerged"/>) and run on the CPU Olala model, so the CPU needs no LoRA path of its own for this suite. Two arms: the F32-activation CONTROL
 /// arm with an F32 stage-1 tmp (float-level agreement, the arm that sees every site and every mutant) and the shipped BF16 arm with the default BF16 tmp.</para>
@@ -36,17 +36,14 @@ public sealed class CudaOlalaLoraTests
 
     private static (GgufFile File, ModelConfig Config) OpenTiny()
     {
-        var f = GgufFile.Open(OlalaOracleData.TinyGguf()!);
+        var f = GgufFile.Open(OlalaLoraTestSupport.SyntheticPath());
         return (f, GgufModelConfigExtractor.Extract(f.Metadata));
     }
 
-    private static void RequireTiny(out OlalaOracleData.Case c)
+    private static void RequireTiny(out TinyCase c)
     {
         Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available.");
-        Skip.If(OlalaOracleData.TinyGguf() is null, "tiny Olala oracle not generated (scripts/olala-oracle/olala_oracle.py tiny)");
-        var loaded = OlalaOracleData.Load("tiny");
-        Skip.If(loaded is null, "oracle case tiny missing");
-        c = loaded!;
+        c = TinyCase.Instance;
     }
 
     private static CudaOlalaTransformerModel LoadBf16(GgufFile f, ModelConfig c)
@@ -88,7 +85,7 @@ public sealed class CudaOlalaLoraTests
         return all.ToArray();
     }
 
-    private static int[] Decode(OlalaOracleData.Case c, int n) => c.GreedyIds.Take(Math.Min(n, c.GreedyIds.Length)).ToArray();
+    private static int[] Decode(TinyCase c, int n) => c.GreedyIds.Take(Math.Min(n, c.GreedyIds.Length)).ToArray();
 
     private (double Kl, double Abs) Compare(string label, float[] reference, float[] test, int rows, int vocab)
     {
@@ -105,7 +102,7 @@ public sealed class CudaOlalaLoraTests
         RequireTiny(out var c);
         var (f, cfg) = OpenTiny();
         using var _ = f;
-        using var ad = OlalaLoraTestSupport.Build(cfg, rank: 8, alpha: 16, seed: 11);
+        using var ad = OlalaLoraTestSupport.Build(cfg, rank: 8, alpha: 16, seed: 11, mag: 0.12f);
         using var ctl = CudaOlalaTransformerModel.LoadF32ActivationControl(f, cfg);
         ctl.LoraTmpModeOverride = 0;   // F32 stage-1 tmp: the float-level arm
         int[] dec = Decode(c, 6);
@@ -126,7 +123,7 @@ public sealed class CudaOlalaLoraTests
         RequireTiny(out var c);
         var (f, cfg) = OpenTiny();
         using var _ = f;
-        using var ad = OlalaLoraTestSupport.Build(cfg, rank: 8, alpha: 16, seed: 12);
+        using var ad = OlalaLoraTestSupport.Build(cfg, rank: 8, alpha: 16, seed: 12, mag: 0.12f);
         using var cuda = LoadBf16(f, cfg);
         int[] dec = Decode(c, 6);
         float[] want = CpuMerged(f, cfg, ad, c.Ids, dec, c.Vocab);
@@ -230,7 +227,12 @@ public sealed class CudaOlalaLoraTests
         using var zero = OlalaLoraTestSupport.Build(cfg, rank: 8, alpha: 0f, seed: 51);
         using var cuda = LoadBf16(f, cfg);
         int[] dec = Decode(c, 4);
-        float[] baseRows = CudaWith(cuda, null, c.Ids, dec, c.Vocab);
+        // the baseline is the plain adapter-less overloads, NOT the adapter overload with null (that would compare a path with itself)
+        var plain = new List<float>();
+        using (var t = cuda.Forward(c.Ids, Enumerable.Range(0, c.L).ToArray(), -1)) plain.AddRange(OlalaOracleData.Rows(t, c.L, c.Vocab));
+        for (int j = 0; j < dec.Length; j++)
+            using (var t = cuda.Forward([dec[j]], [c.L + j], -1, null, true)) plain.AddRange(OlalaOracleData.Rows(t, 1, c.Vocab));
+        float[] baseRows = plain.ToArray();
         float[] viaNull = CudaWith(cuda, (ILoraAdapter?)null, c.Ids, dec, c.Vocab);
         float[] viaZero = CudaWith(cuda, zero, c.Ids, dec, c.Vocab);
         Assert.True(OlalaLoraTestSupport.BitIdentical(baseRows, viaNull), "a null adapter must not change a single bit");
@@ -335,7 +337,7 @@ public sealed class CudaOlalaLoraTests
         RequireTiny(out var c);
         var (f, cfg) = OpenTiny();
         using var _ = f;
-        using var ad = OlalaLoraTestSupport.Build(cfg, rank: 8, alpha: 16, seed: 81);
+        using var ad = OlalaLoraTestSupport.Build(cfg, rank: 8, alpha: 16, seed: 81, mag: 0.12f);
         using var ctl = CudaOlalaTransformerModel.LoadF32ActivationControl(f, cfg);
         ctl.LoraTmpModeOverride = 0;
         ctl.LoraMutant = mutant; ctl.LoraMutantSite = site;
@@ -364,7 +366,7 @@ public sealed class CudaOlalaLoraTests
         var (klTrunc, abTrunc) = Compare("BF16 truncating tmp (mutant)", want, CudaWith(ctl, ad, c.Ids, dec, c.Vocab), rows, c.Vocab);
         Assert.True(klTrunc > ControlKlGate || abTrunc > ControlAbsGate, "the truncating tmp mutant must break the float-level gate");
         Assert.True(klRne < Bf16KlGate, $"BF16 RNE tmp KL {klRne:E3}");
-        Assert.True(klRne <= klTrunc, $"RNE tmp ({klRne:E2}) should not be worse than truncation ({klTrunc:E2})");
+        Assert.True(klRne < klTrunc, $"RNE tmp ({klRne:E2}) must be strictly better than truncation ({klTrunc:E2}); equal means the rounding mode is not being applied");
     }
 
     // ───────────────────────────── real model smoke (opt-in: needs the 7 GB GGUF) ─────────────────────────────
@@ -392,5 +394,15 @@ public sealed class CudaOlalaLoraTests
         _out.WriteLine($"adapter resident {cuda.LoraDeviceBytes / (1 << 20)} MiB; weights {cuda.DeviceWeightBytes / (1 << 20)} MiB; state {cuda.RecurrentStateBytes / (1 << 20)} MiB; adapter prefill {ids.Length} tok in {sw.ElapsedMilliseconds} ms");
         Assert.False(OlalaLoraTestSupport.BitIdentical(baseRows, adRows));
         Assert.All(adRows, v => Assert.True(float.IsFinite(v)));
+    }
+
+    /// <summary>The fixed prompt and teacher-forced continuation used on the synthetic model (<see cref="SyntheticOlalaGguf"/>).</summary>
+    private sealed class TinyCase
+    {
+        public static readonly TinyCase Instance = new();
+        public int[] Ids { get; } = [5, 17, 3, 42, 8, 71, 20, 9, 33, 64, 12, 50];
+        public int[] GreedyIds { get; } = [7, 31, 4, 88, 15, 60, 23, 11];
+        public int Vocab => SyntheticOlalaGguf.Vocab;
+        public int L => Ids.Length;
     }
 }

@@ -51,9 +51,25 @@ internal static unsafe class OlalaLoraTestSupport
         return adapter;
     }
 
+    // F16-exact values: the CUDA path narrows the factors to F16 at staging, and the merged-weights oracle folds the very same numbers, so both sides see identical factors.
     private static void Fill(float* p, long n, Random rng, float mag)
     {
-        for (long i = 0; i < n; i++) p[i] = (float)((rng.NextDouble() * 2 - 1) * mag);
+        for (long i = 0; i < n; i++) p[i] = (float)(Half)(float)((rng.NextDouble() * 2 - 1) * mag);
+    }
+
+    private static readonly object SyntheticLock = new();
+    private static string? s_synthetic;
+
+    /// <summary>The synthetic tiny Olala GGUF (<see cref="SyntheticOlalaGguf"/>), written once per process under the temp directory.</summary>
+    public static string SyntheticPath()
+    {
+        lock (SyntheticLock)
+        {
+            if (s_synthetic is not null && File.Exists(s_synthetic)) return s_synthetic;
+            string path = Path.Combine(Path.GetTempPath(), $"olala-synthetic-{Environment.ProcessId}-{Guid.NewGuid():N}.gguf");
+            File.WriteAllBytes(path, SyntheticOlalaGguf.Build());
+            return s_synthetic = path;
+        }
     }
 
     /// <summary>Only the named site (every layer that has it; all experts for an expert prefix pattern ending in <c>*</c>).</summary>
@@ -110,8 +126,8 @@ internal static unsafe class OlalaLoraTestSupport
             for (int i = 0; i < dims.Length; i++) dims[i] = (int)d.Shape[i];
             if (merged.TryGetValue(d.Name, out var data))
             {
-                var bytes = new byte[data.Length * sizeof(float)];
-                Buffer.BlockCopy(data, 0, bytes, 0, bytes.Length);
+                var bytes = new byte[Pad32(data.Length * sizeof(float))];
+                Buffer.BlockCopy(data, 0, bytes, 0, data.Length * sizeof(float));
                 gw.AddTensor(d.Name, dims, (uint)QuantizationType.F32, bytes);
             }
             else
@@ -119,7 +135,7 @@ internal static unsafe class OlalaLoraTestSupport
                 long rows = 1;
                 for (int i = 1; i < d.Shape.Rank; i++) rows *= d.Shape[i];
                 long n = Dequantize.RowByteSize(d.Shape[0], d.QuantizationType) * rows;
-                var bytes = new byte[n];
+                var bytes = new byte[Pad32(n)];   // 32-byte aligned tensor data, as llama.cpp writes it (GgufWriter does not pad per tensor)
                 System.Runtime.InteropServices.Marshal.Copy(src.TensorDataPointer(d), bytes, 0, (int)n);
                 gw.AddTensor(d.Name, dims, (uint)(int)d.QuantizationType, bytes);
             }
@@ -128,6 +144,8 @@ internal static unsafe class OlalaLoraTestSupport
         File.WriteAllBytes(path, gw.Build());
         return path;
     }
+
+    private static long Pad32(long n) => (n + 31) / 32 * 32;
 
     private static void CopyMeta(GgufWriter w, string key, GgufMetadataValue v)
     {

@@ -960,3 +960,5 @@ New issues filed by this study: #1134–#1146 (inventory), #1148–#1151 (Vulkan
 | Disk ↔ device transfer paths (rule 3) | outside this study | — |
 
 **Sign-off 2026-11-25 (James, #1984, CUDA Olala):** the MoE router's per-token routing weights (top-6 renormalised sigmoid scores, 6 x F32 = 24 B per token) are stored as F32 between the fused router kernel and the expert-down kernel. Near-tied experts (margins ~1e-5) must not see BF16 rounding. Scope: that one buffer on CUDA Olala; all other inter-kernel activations stay BF16.
+
+**CUDA Olala LoRA (#1984, no new sign-off needed):** the delta kernels read and write the stored BF16 activation in place (no F32 widening, no new F32 storage); the router delta joins the F32 logit inside the fused router kernel (the only extra input is `tmp[tokens, rank]`); the stage-1 `tmp` is BF16 by default (`DOTLLM_LORA_TMP=f32` opts into F32); F16 factors are read in registers with F32 accumulation. The routing weights remain the only F32 inter-kernel activation. See `docs/OLALA.md` section 10.

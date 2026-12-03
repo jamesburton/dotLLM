@@ -5,7 +5,8 @@ namespace DotLLM.Core.Lora;
 
 /// <summary>
 /// The runtime-LoRA site contract of OVHcloud Olala (#1984, epic #2143). Every linear projection of the architecture is a site, named after its GGUF tensor
-/// (the <c>blk.N.</c> prefix and the <c>.weight</c> suffix removed), so the GGUF adapter mapping is the identity. The delta <c>y += (alpha / rank) (x B) A</c> joins the
+/// (the <c>blk.N.</c> prefix and the <c>.weight</c> suffix removed), so the GGUF adapter mapping (<c>GgufLoraAdapterLoader.MapSiteOlala</c>) is the identity for every dense site; the routed experts are per-expert
+/// sites with no GGUF-adapter spelling (the GGUF tensor is the fused 3-D <c>ffn_up_exps</c>) and arrive through PEFT or in-memory adapters. The delta <c>y += (alpha / rank) (x B) A</c> joins the
 /// projection's output after the base GEMV and before whatever consumes it (for the sites that feed a non-linearity, before it):
 /// <list type="bullet">
 /// <item>M layers (Mamba-3 MIMO): <c>ssm_in</c> (the per-head interleaved <c>[z, x, dt, A, trap]</c> projection, output rows in the GGUF order), <c>ssm_in_dyn</c> (<c>B</c>, <c>C</c>, angles), <c>attn_output</c>;</item>

@@ -513,7 +513,7 @@ public sealed unsafe partial class CudaOlalaTransformerModel : IModel
         nint routed = Scratch("routed", c * (long)H * act), sh = Scratch("shared_h", c * (long)sff * act);
 
         // router: the delta joins the F32 logit inside the fused kernel (before the sigmoid, the selection bias and the top-k)
-        if (TryLoraSite(layer, OlalaLoraSites.Router, out nint ra, out nint rb))
+        if (TryLoraSite(layer, OlalaLoraSites.Router, H, E, out nint ra, out nint rb))
         {
             int rank = _loraWeights!.Rank, mode = LoraTmpMode;
             nint tmp = LoraTmpBuffer(c);
@@ -555,7 +555,7 @@ public sealed unsafe partial class CudaOlalaTransformerModel : IModel
             _k.Gemv(m.SharedUp.Kind, m.SharedUp.Ptr, m.SharedUp.In, m.SharedUp.Out, x, sh, c, false, 1, 0, s);
             LoraDelta(layer, OlalaLoraSites.SharedUp, m.SharedUp.In, m.SharedUp.Out, x, sh, c);
         }
-        else if (TryLoraSite(layer, OlalaLoraSites.SharedUp, out _, out _))
+        else if (TryLoraSite(layer, OlalaLoraSites.SharedUp, m.SharedUp.In, m.SharedUp.Out, out _, out _))
         {
             _k.Gemv(m.SharedUp.Kind, m.SharedUp.Ptr, m.SharedUp.In, m.SharedUp.Out, x, sh, c, false, 0, 0, s);
             LoraDelta(layer, OlalaLoraSites.SharedUp, m.SharedUp.In, m.SharedUp.Out, x, sh, c, relu2: true);

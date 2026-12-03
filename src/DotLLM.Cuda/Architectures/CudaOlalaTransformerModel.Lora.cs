@@ -210,12 +210,15 @@ public sealed unsafe partial class CudaOlalaTransformerModel
         => pattern is not null && (pattern.EndsWith('*') ? site.StartsWith(pattern.AsSpan(0, pattern.Length - 1), StringComparison.Ordinal) : site == pattern);
 
     /// <summary>The device factors of (<paramref name="layer"/>, <paramref name="site"/>) when the active adapter targets it with a non-zero scale.</summary>
-    private bool TryLoraSite(int layer, string site, out nint a, out nint b)
+    private bool TryLoraSite(int layer, string site, int inDim, int outDim, out nint a, out nint b)
     {
         a = b = 0;
         if (!LoraActive || LoraScale == 0f) return false;   // scale 0: every launch is skipped, the logits stay bit-identical
         if (LoraMutant == CudaOlalaLoraMutant.SkipSite && SiteMatches(site, LoraMutantSite)) return false;
-        return _loraWeights!.TryGet(LoraLayerKey(layer), site, out a, out b, out _, out _);
+        if (!_loraWeights!.TryGet(LoraLayerKey(layer), site, out a, out b, out int wIn, out int wOut)) return false;
+        // The WrongLayer mutant may point at a layer whose site has other dimensions (attn_output differs between M and V layers): skip it rather than read past the factor buffers.
+        if (wIn != inDim || wOut != outDim) { a = b = 0; return false; }
+        return true;
     }
 
     private nint LoraTmpBuffer(long rows)
@@ -228,7 +231,7 @@ public sealed unsafe partial class CudaOlalaTransformerModel
     /// <summary><c>y = epi(y + scale (x B^T) A^T)</c> when the active adapter targets (layer, site); false when it does not (the caller then keeps the fused base epilogue).</summary>
     private bool LoraDelta(int layer, string site, int inDim, int outDim, nint x, nint y, int rows, bool relu2 = false)
     {
-        if (!TryLoraSite(layer, site, out nint a, out nint b)) return false;
+        if (!TryLoraSite(layer, site, inDim, outDim, out nint a, out nint b)) return false;
         int rank = _loraWeights!.Rank, mode = LoraTmpMode;
         nint tmp = LoraTmpBuffer(rows);
         int passes = LoraMutant == CudaOlalaLoraMutant.ApplyTwice ? 2 : 1;
