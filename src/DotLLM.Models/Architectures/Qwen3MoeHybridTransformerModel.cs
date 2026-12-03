@@ -1011,6 +1011,7 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _validatedAdapter)) return;
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(Qwen3MoeHybridTransformerModel));   // #2171
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(Qwen3MoeHybridTransformerModel));
         var moe = Config.Moe!;
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(Qwen3MoeHybridTransformerModel), Config.NumLayers, Config.HiddenSize,

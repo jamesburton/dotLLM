@@ -41,11 +41,19 @@ public static unsafe class LoraProjection
                              ComputeThreadPool? threadPool,
                              byte* preQuantX = null,
                              QuantizationType preQuantXType = QuantizationType.F32,
-                             LoraRegion region = LoraRegion.Any)
+                             LoraRegion region = LoraRegion.Any,
+                             bool allowDora = false)
     {
         if (adapter is null) return;
         var lora = adapter.GetLayerWeights(layer, projName, region);
         if (lora is not { } w) return;
+
+        // DoRA (#2171) is not additive: only a caller that applies the per-output scale g afterwards (TransformerModel.ApplyDoraScale) passes
+        // allowDora. Any other caller (e.g. the CPU layers of the CUDA partial-offload host) would run the adapter as plain LoRA: refuse.
+        if (w.HasMagnitude && !allowDora)
+            throw new LoraNotSupportedException(
+                $"LoRA adapter '{adapter.Name}' layer={layer} proj='{projName}' carries a DoRA magnitude vector and this host does not apply DoRA; "
+                + "it would silently run as plain LoRA.");
 
         // Defensive shape check — IsCompatible already validated dims, but
         // we re-check at the call site so a bug in dim plumbing surfaces

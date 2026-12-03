@@ -68,6 +68,8 @@
     <None Include="ChunkReuse\Fixtures\MiniSolution\**\*" Exclude="ChunkReuse\Fixtures\MiniSolution\**\bin\**;ChunkReuse\Fixtures\MiniSolution\**\obj\**" CopyToOutputDirectory="PreserveNewest" />
     <!-- #815: header-only dump (metadata + tensor tables) of the real Qwen3.8-Flash-Next GGUFs; the contract test reads it at runtime. -->
     <None Include="Models\Gguf\TestData\**\*" CopyToOutputDirectory="PreserveNewest" />
+    <!-- #2171: DoRA oracle fixture (tiny HF Llama + real PEFT use_dora adapter + PEFT reference logits; gen_dora_oracle.py regenerates it). -->
+    <None Include="Models\Lora\DoraData\**\*" CopyToOutputDirectory="PreserveNewest" />
     <!-- #832: LittleBit spike fixture (generated offline from the paper equations). -->
     <None Include="Cpu\Kernels\LittleBitData\littlebit_fixture.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Cpu\Kernels\LittleBitData\littlebit_real_fixture.json" CopyToOutputDirectory="PreserveNewest" />
