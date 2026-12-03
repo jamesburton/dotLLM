@@ -52,7 +52,10 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     private int LoraTmpElemBytes(VulkanLoraAdapter.FactorFormat f) => Bf16TmpUsable(f) ? sizeof(ushort) : sizeof(float);
 
     /// <summary>BF16 tmp needs 16-bit factors (the _w16t shaders) and the device's <c>storageBuffer16BitAccess</c> (the shaders use a <c>uint16_t</c> SSBO); otherwise F32 tmp with the _w16 shaders.</summary>
-    private bool Bf16TmpUsable(VulkanLoraAdapter.FactorFormat f) => LoraTmpBf16 && f != VulkanLoraAdapter.FactorFormat.F32 && _device.NumericFeatures.StorageBuffer16BitAccess;
+    private bool Bf16TmpUsable(VulkanLoraAdapter.FactorFormat f) => LoraTmpBf16 && f != VulkanLoraAdapter.FactorFormat.F32 && (Storage16BitOverride ?? _device.NumericFeatures.StorageBuffer16BitAccess);
+
+    /// <summary>Test seam: simulates a device with (true) or without (false) <c>storageBuffer16BitAccess</c>; null reads the device.</summary>
+    internal bool? Storage16BitOverride { get; set; }
 
     /// <summary>Device bytes of the factors of the adapter last used (test / reporting seam).</summary>
     internal long LastLoraDeviceBytes { get; private set; }

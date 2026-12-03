@@ -93,7 +93,7 @@ public sealed class Bonsai25LoraSensitivityTraceTests
         {
             float[][] Go(float mul)
             {
-                vk.ResetSequenceState();
+                vk.LoraTmpBf16Override = false; vk.ResetSequenceState();   // F32 tmp: the eta = 1e-3 perturbation is below half a BF16 step of a rank-1 tmp (the product default is BF16)
                 using var kv = vk.CreateKvCache(256);
                 var a = new SiteFilterAdapter(adapter, Keep, mul);
                 return RunPrefix(vk, (t, p) => { try { using var r = vk.Forward(t, p, -1, kv, a); } catch (ForwardAbortedException) { } return true; }, Stop, text);

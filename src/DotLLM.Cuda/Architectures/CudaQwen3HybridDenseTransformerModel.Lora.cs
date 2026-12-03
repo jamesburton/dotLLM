@@ -119,6 +119,9 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     /// <summary>Test hook: the staged adapter and whether its device factors are still live (a failed re-staging must leave the previous adapter intact).</summary>
     internal (ILoraAdapter? Source, bool Live) LoraWeightsStateForTest => (_loraWeights?.Source, _loraWeights is { IsDisposed: false });
 
+    /// <summary>Parses <c>DOTLLM_LORA_TMP</c> once (throws an <see cref="ArgumentException"/> naming the bad value); called at model load so a typo never surfaces mid-decode.</summary>
+    internal static void ValidateLoraTmpEnv() => _ = LoraTmpBf16FromEnv();
+
     private static bool LoraTmpBf16FromEnv() => s_loraTmpBf16Env ??= ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
 
     /// <summary>Unset or <c>bf16</c> means BF16 (the default since 2026-12-03, docs/PRECISION.md E22), <c>f32</c> means F32 (the opt-out); any other value (for example <c>fp32</c>) is an error rather than a silent default.</summary>
@@ -134,6 +137,9 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     internal bool? LoraTmpBf16Override { get; set; }
 
     private bool LoraTmpBf16 => LoraTmpBf16Override ?? LoraTmpBf16FromEnv();
+
+    /// <summary>The tmp mode as part of the decode-graph key: irrelevant (false) when no adapter is active, so a plain decode never reads the env.</summary>
+    private bool GraphTmpBf16 => _lora is not null && LoraTmpBf16;
 
     /// <summary>Test seam (mutants), default none.</summary>
     internal enum LoraMutantCuda { None, ApplyTwice, SkipAll, DropScale, RankOffByOne, StaleGraphKey }
