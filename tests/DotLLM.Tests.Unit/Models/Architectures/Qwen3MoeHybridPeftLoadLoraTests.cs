@@ -20,7 +20,7 @@ public sealed unsafe class Qwen3MoeHybridPeftLoadLoraTests
 {
     private static readonly int[] Tok = [3, 1, 4, 2, 6], Pos = [0, 1, 2, 3, 4];
 
-    private static string HfName(int layer, string proj) => proj switch
+    internal static string HfName(int layer, string proj) => proj switch
     {
         "in_proj_qkv" or "in_proj_z" or "in_proj_a" or "in_proj_b" or "out_proj" => $"linear_attn.{proj}",
         "q_proj" or "k_proj" or "v_proj" or "o_proj" => $"self_attn.{proj}",
@@ -46,7 +46,7 @@ public sealed unsafe class Qwen3MoeHybridPeftLoadLoraTests
         return m;
     }
 
-    private static string WritePeft(string dir, LoraAdapter source)
+    internal static string WritePeft(string dir, LoraAdapter source)
     {
         Directory.CreateDirectory(dir);
         File.WriteAllText(Path.Combine(dir, "adapter_config.json"),
