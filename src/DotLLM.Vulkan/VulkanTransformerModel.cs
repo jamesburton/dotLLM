@@ -4384,6 +4384,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // Resolve / lazy-upload device-side LoRA buffers. Subsequent forwards
         // with the same adapter hit the cache and pay zero upload cost.
         var vkLora = _loraCache.GetOrAdd(adapter, ChooseLoraFactorFormat(adapter));   // F32 factors on every layout but the Gemma 4 backbone (16-bit there, #2159)
+        LastLoraFormat = vkLora.Format;
+        LastLoraDeviceBytes = vkLora.DeviceBytes;
         if (!ReferenceEquals(_loraW16CachesFor, adapter)) { InvalidateLoraW16Caches(); _loraW16CachesFor = adapter; }   // the delta kernels' descriptor caches never evict: an adapter switch starts them empty
 
         // Size LoRA scratch for this adapter's largest output dim. seqLen is

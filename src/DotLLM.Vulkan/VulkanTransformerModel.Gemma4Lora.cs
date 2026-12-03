@@ -17,6 +17,12 @@ public sealed partial class VulkanTransformerModel
     private readonly bool[] _loraW16Tried = new bool[4];
     private ILoraAdapter? _loraW16CachesFor;
 
+    /// <summary>Factor format and device bytes of the adapter the last adapter-carrying forward used (test / reporting seam).</summary>
+    internal VulkanLoraAdapter.FactorFormat? LastLoraFormat { get; private set; }
+
+    /// <summary>Resident device bytes of the factors of the adapter last used.</summary>
+    internal long LastLoraDeviceBytes { get; private set; }
+
     /// <summary>Test seam: the factor format the next Gemma 4 adapter upload uses (null = <c>DOTLLM_VK_LORA_FACTORS</c>).</summary>
     internal VulkanLoraAdapter.FactorFormat? LoraFactorFormatOverride { get; set; }
 
