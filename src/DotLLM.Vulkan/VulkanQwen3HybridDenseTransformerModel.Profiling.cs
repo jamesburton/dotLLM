@@ -76,30 +76,35 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
 
     private bool? _hasPtq1;
 
-    /// <summary>True when any layer's FFN gate, up or down projection is kept packed as PTQ1_0 (the GEMMs <see cref="RecordFfnMatmul"/> slices).</summary>
-    private bool HasPtq1Ffn
+    /// <summary>True when any layer's FFN or token-mixer projection is kept packed as PTQ1_0 (the GEMMs <see cref="RecordSlicedMatmul"/> slices).</summary>
+    private bool HasPtq1Sliced
     {
         get
         {
-            if (_hasPtq1Ffn is { } known) return known;
+            if (_hasPtq1Sliced is { } known) return known;
             bool has = false;
             foreach (var l in _weights.Layers)
-                if (l.Ffn.GateDeviceQuantType == QuantizationType.PTQ1_0 || l.Ffn.DownDeviceQuantType == QuantizationType.PTQ1_0 || l.Ffn.UpDeviceQuantType == QuantizationType.PTQ1_0) { has = true; break; }
-            _hasPtq1Ffn = has;
+            {
+                if (l.Ffn.GateDeviceQuantType == QuantizationType.PTQ1_0 || l.Ffn.DownDeviceQuantType == QuantizationType.PTQ1_0 || l.Ffn.UpDeviceQuantType == QuantizationType.PTQ1_0
+                    || (l.Gdn is { } g && (g.QkvDeviceQuantType == QuantizationType.PTQ1_0 || g.GateDeviceQuantType == QuantizationType.PTQ1_0 || g.OutDeviceQuantType == QuantizationType.PTQ1_0))
+                    || (l.Attention is { } a && (a.QDeviceQuantType == QuantizationType.PTQ1_0 || a.KDeviceQuantType == QuantizationType.PTQ1_0 || a.VDeviceQuantType == QuantizationType.PTQ1_0 || a.ODeviceQuantType == QuantizationType.PTQ1_0)))
+                { has = true; break; }
+            }
+            _hasPtq1Sliced = has;
             return has;
         }
     }
 
-    private bool? _hasPtq1Ffn;
+    private bool? _hasPtq1Sliced;
 
     private static int s_mixerWarned;
 
-    /// <summary>One-time warning (#2109): the FFN GEMMs of this forward are sliced across submissions, the token mixer is not.</summary>
+    /// <summary>One-time warning (#2109): the FFN and mixer projections of this forward are sliced across submissions, the GDN scan and attention are not.</summary>
     private static void WarnUnslicedMixer(int rows)
     {
         if (Interlocked.Exchange(ref s_mixerWarned, 1) == 0)
-            Console.Error.WriteLine($"[ptq1] untiled PTQ1_0 forward over {rows} rows: the FFN GEMMs are split across submissions but the token mixer is not " +
-                                    "(~0.6 s at 1024 rows, past 1 s near 2048): a submission can reach the device-loss threshold. Use a smaller context or a device with cooperative matrix and wave64.");
+            Console.Error.WriteLine($"[ptq1] untiled PTQ1_0 forward over {rows} rows: the FFN and mixer projections are split across submissions but the GDN scan and attention are not " +
+                                    "(measured <= 0.23 s per layer submission up to 3072 rows; unmeasured beyond): a submission can reach the device-loss threshold. Use a smaller context or a device with cooperative matrix and wave64.");
     }
 
     private static int s_untiledWarned;
@@ -190,7 +195,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     private SubmitSchedule BeginSubmitSchedule(int rows, double attentionGflopsPerLayer)
     {
         // #2109: sliced FFN GEMMs submit mid-layer, which the budget's layer packing and rate fit cannot model: one layer per submission.
-        int fixedLayers = !FuseForwardEnabled || _prof is not null || Ptq1PrefillPolicy.LayerPerSubmission(HasPtq1Ffn,
+        int fixedLayers = !FuseForwardEnabled || _prof is not null || Ptq1PrefillPolicy.LayerPerSubmission(HasPtq1Sliced,
                 VulkanQwen3HybridDenseTransformerModel.Ptq1GemmRowsPerSubmit, Ptq1TiledGemm, rows,
                 DotLLM.Vulkan.Kernels.MatMulPTQ1_0GemmF32Kernel.TiledMinTokens) ? 1
             : Ptq1PrefillPolicy.FuseAllLayers(rows, FuseMaxSeqLen, HasPtq1Projections, Ptq1TiledGemm) ? int.MaxValue

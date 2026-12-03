@@ -123,12 +123,14 @@ internal static class Ptq1PrefillPolicy
         => hasPtq1Ffn && GemmSliceRows(configured, tiledAvailable, rows, tiledMinTokens) > 0;
 
     /// <summary>
-    /// Forward rows above which the unsliced token mixer (GDN / attention, ~0.6 ms per row on Bonsai 2.5 27B, Strix) alone approaches the ~1 s device-loss
-    /// threshold: ~0.6 s at 1024 rows, past 1 s around 2048. The sliced FFN GEMMs no longer dominate there, so #2109's slicing does not make such a forward safe.
+    /// Forward rows above which the still-unsliced GDN scan and attention warn (#2123). The mixer projections are sliced like the FFN GEMMs; the scan and
+    /// attention are not (the kernels take whole buffers, no row offset). Measured on Strix, Bonsai 2.5 27B untiled: the longest layer submission, scan and
+    /// attention included, is 0.23 s at 3072 rows (about 0.15-0.23 s from 512 rows up, set by the 256-row GEMM slices). The threshold is 2x the measured range;
+    /// above it the scan (linear) and attention (quadratic) are extrapolated, not measured.
     /// </summary>
-    internal const int MixerWarnRows = 1536;
+    internal const int MixerWarnRows = 6144;
 
-    /// <summary>Whether a sliced forward of <paramref name="rows"/> rows should warn that its token mixer is not sliced.</summary>
+    /// <summary>Whether a sliced forward of <paramref name="rows"/> rows should warn that its scan and attention are not sliced.</summary>
     /// <param name="rows">Rows in the forward.</param>
     /// <returns>True above <see cref="MixerWarnRows"/>.</returns>
     internal static bool WarnsUnslicedMixer(int rows) => rows > MixerWarnRows;

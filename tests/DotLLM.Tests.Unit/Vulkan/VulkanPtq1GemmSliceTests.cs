@@ -72,7 +72,19 @@ public sealed class VulkanPtq1GemmSliceTests(ITestOutputHelper output)
                              $"longest submission: unsliced {wholeLongest * 1000:F0} ms, sliced {slicedLongest * 1000:F0} ms");
 
             Assert.Equal(0, wholeSubs);
-            Assert.Equal(layers * 3L * 5, slicedSubs);        // gate, up, down; 5 slices = one submission before the first slice + 4 between. A mutant that never slices is 0.
+            // Every PTQ1_0 projection (FFN gate/up/down AND the token mixer's: GDN qkv/gate/out, attention q/k/v/o, #2123) is 5 submissions at 48 rows over 200:
+            // one before the first slice + 4 between. A mutant that never slices is 0; one that slices only the FFN falls short by the mixer's share.
+            long ptq1Projections = 0, ptq1Ffn = 0;
+            foreach (var l in model.Weights.Layers)
+            {
+                var pt = DotLLM.Core.Configuration.QuantizationType.PTQ1_0;
+                ptq1Ffn += (l.Ffn.GateDeviceQuantType == pt ? 1 : 0) + (l.Ffn.UpDeviceQuantType == pt ? 1 : 0) + (l.Ffn.DownDeviceQuantType == pt ? 1 : 0);
+                if (l.Gdn is { } g) ptq1Projections += (g.QkvDeviceQuantType == pt ? 1 : 0) + (g.GateDeviceQuantType == pt ? 1 : 0) + (g.OutDeviceQuantType == pt ? 1 : 0);
+                if (l.Attention is { } a) ptq1Projections += (a.QDeviceQuantType == pt ? 1 : 0) + (a.KDeviceQuantType == pt ? 1 : 0) + (a.VDeviceQuantType == pt ? 1 : 0) + (a.ODeviceQuantType == pt ? 1 : 0);
+            }
+            output.WriteLine($"PTQ1_0 projections per forward: FFN {ptq1Ffn}, mixer {ptq1Projections}");
+            Assert.True(ptq1Projections > 0, "the model has no PTQ1_0 mixer projections: this test would not cover the mixer");
+            Assert.Equal((ptq1Ffn + ptq1Projections) * 5, slicedSubs);
             Assert.Equal(layers, slicedLayerSubs);            // sliced forwards run one layer per submission
             Assert.True(slicedLongest < 1.0, $"a sliced submission took {slicedLongest:F2} s");
             Assert.Equal(whole.Length, sliced.Length);
