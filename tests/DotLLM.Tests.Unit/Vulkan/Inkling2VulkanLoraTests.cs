@@ -154,6 +154,18 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         Assert.True(MaxAbs(Sub(f32, bf)) < 0.1f * MaxAbs(Sub(f32, baseVk)) + 1e-3f);
     }
 
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Stage1Tmp_Bf16Default_AndF32OptOut_BothMatchTheCpuDelta(bool bf16)
+    {
+        var rig = Build(F32Act());
+        rig.Vk.LoraTmpBf16Override = bf16;
+        using var adapter = Inkling2LoraFixture.BuildAdapter("all", Inkling2LoraFixture.AllSites(), 40, Alpha, amplitude: 0.1f);
+        // BF16 tmp rounds the rank-sized intermediate once (8 mantissa bits); F32 tmp is the control
+        Compare(rig, adapter, bf16 ? 0.05f : TightFrac, bf16 ? "BF16 tmp" : "F32 tmp");
+    }
+
     [SkippableFact]
     public void Chunked_Prefill_Matches_SingleChunk()
     {

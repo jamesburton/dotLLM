@@ -9,7 +9,13 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef TMP_BF16
+layout(set = 0, binding = 0, std430) readonly  buffer BufTmp   { uint16_t tmp[]; };
+#define TMPLD(i) bf16ToF(tmp[i])
+#else
 layout(set = 0, binding = 0, std430) readonly  buffer BufTmp   { float tmp[]; };
+#define TMPLD(i) tmp[i]
+#endif
 layout(set = 0, binding = 1, std430) readonly  buffer BufSel   { uint sel[]; };
 layout(set = 0, binding = 2, std430) readonly  buffer BufTab   { int tab[]; };
 layout(set = 0, binding = 3, std430) readonly  buffer BufUnits { uint units[]; };
@@ -50,7 +56,7 @@ void main() {
     uint aBase = units[2u * uint(u) + 1u] + m * pc.rank;
     uint tBase = row * pc.rank;
     float acc = 0.0;
-    for (uint r = 0u; r < pc.rank; ++r) acc = fma(loadA(aBase + r), tmp[tBase + r], acc);
+    for (uint r = 0u; r < pc.rank; ++r) acc = fma(loadA(aBase + r), TMPLD(tBase + r), acc);
     if (pc.mode == 0u) acc += actToF(y[at]);
     y[at] = fToAct(acc);
 }

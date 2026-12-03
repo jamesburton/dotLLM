@@ -52,6 +52,23 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     }
 
     internal LoraMutantVk LoraMut { get; set; }
+
+    /// <summary>
+    /// Stage-1 <c>tmp[rows, rank]</c> storage: BF16 by default (2 bytes, F32 accumulate, one rounding on store; precision rule 1, #2142), F32 with <c>DOTLLM_LORA_TMP=f32</c> or this override (tests),
+    /// and always F32 with F32 factors (the measurement control). Any other env value is an error. Needs the 16-bit storage the Inkling 2 activation arms already require.
+    /// </summary>
+    internal bool? LoraTmpBf16Override { get; set; }
+
+    private static bool? s_tmpBf16Env;
+    private bool Tmp16 => (_loraCached?.Format ?? VulkanLoraAdapter.FactorFormat.F16) != VulkanLoraAdapter.FactorFormat.F32
+                          && (LoraTmpBf16Override ?? (s_tmpBf16Env ??= ParseTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"))));
+    private string TmpName => Tmp16 ? "_t16" : "";
+    private string TmpKey => Tmp16 ? "|t16" : "";
+    private long TmpElemBytes => Tmp16 ? sizeof(ushort) : sizeof(float);
+
+    private static bool ParseTmpEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
+        : v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? false
+        : throw new ArgumentException($"DOTLLM_LORA_TMP='{v}' is not one of f32, bf16.");
     internal string? LoraMutSite { get; set; }
 
     /// <summary>Test seam: the factor storage format of the next adapter upload (null = <c>DOTLLM_VK_LORA_FACTORS</c>, F16 by default).</summary>
@@ -113,11 +130,11 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         }
         var vk = _loraCached!;
         long rows = (long)_chunk * Math.Max(1, _topk);
-        long need = rows * vk.Rank;
+        long need = rows * vk.Rank * TmpElemBytes;   // bytes: the element size follows the tmp mode
         if (_loraTmp is null || _loraTmpElems < need)
         {
             _loraTmp?.Dispose();
-            _loraTmp = _device.AllocateDeviceLocal(Math.Max(16, need * sizeof(float)));
+            _loraTmp = _device.AllocateDeviceLocal(Math.Max(16, need));
             _loraTmpElems = need;
             foreach (var k in _kernels.Values)
                 if (k.Name.StartsWith("inkling2_lora_", StringComparison.Ordinal)) k.InvalidateDescriptorCache();
@@ -180,9 +197,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     {
         if (!LoraDenseSite(slotIx, ip, site, out var slab, out int unit)) return;
         var vk = _lora!;
-        var kb = Kernel("lorab", "inkling2_lora_b", 6, 8);
+        var kb = Kernel("lorab" + TmpKey, "inkling2_lora_b" + TmpName, 6, 8);
         Run(kb, 1u << 5, [(uint)inDim, (uint)vk.Rank, (uint)rows, vk.FormatCode, 0u, (uint)unit, 0u, 1u], (uint)vk.Rank, (uint)rows, 1, x, _dummy, _dummy, slab.Units, slab.B, _loraTmp!);
-        var ka = Kernel("loraa", "inkling2_lora_a", 6, 9);
+        var ka = Kernel("loraa" + TmpKey, "inkling2_lora_a" + TmpName, 6, 9);
         Run(ka, 1u << 5, [(uint)outDim, (uint)vk.Rank, (uint)rows, vk.FormatCode, mode, (uint)unit, 0u, (uint)outDim, 0u], (uint)((outDim + 63) / 64), (uint)rows, 1, _loraTmp!, _dummy, _dummy, slab.Units, slab.A, y);
         LoraDenseDispatches += 2;
     }
@@ -194,13 +211,13 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     private void LoraExpert(VulkanInkling2LoraAdapter.LayerSlab? slab, int tabOff, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int rows, int inDim, int outDim, int xDiv, int yStride, int yOff)
     {
         var vk = _lora!;
-        var ka = Kernel("loraa", "inkling2_lora_a", 6, 9);
+        var ka = Kernel("loraa" + TmpKey, "inkling2_lora_a" + TmpName, 6, 9);
         if (slab is null)
         {
             Run(ka, 1u << 5, [(uint)outDim, (uint)vk.Rank, (uint)rows, vk.FormatCode, 3u, 0u, 0u, (uint)yStride, (uint)yOff], (uint)((outDim + 63) / 64), (uint)rows, 1, _loraTmp!, _dummy, _dummy, _dummy, _dummy, y);
             return;
         }
-        var kb = Kernel("lorab", "inkling2_lora_b", 6, 8);
+        var kb = Kernel("lorab" + TmpKey, "inkling2_lora_b" + TmpName, 6, 8);
         Run(kb, 1u << 5, [(uint)inDim, (uint)vk.Rank, (uint)rows, vk.FormatCode, 1u, 0u, (uint)tabOff, (uint)xDiv], (uint)vk.Rank, (uint)rows, 1, x, _sel, slab.Tab, slab.Units, slab.B, _loraTmp!);
         Run(ka, 1u << 5, [(uint)outDim, (uint)vk.Rank, (uint)rows, vk.FormatCode, 2u, 0u, (uint)tabOff, (uint)yStride, (uint)yOff], (uint)((outDim + 63) / 64), (uint)rows, 1, _loraTmp!, _sel, slab.Tab, slab.Units, slab.A, y);
         LoraExpertDispatches += 2;

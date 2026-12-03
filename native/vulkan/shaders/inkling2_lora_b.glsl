@@ -15,7 +15,13 @@ layout(set = 0, binding = 1, std430) readonly  buffer BufSel   { uint sel[]; };
 layout(set = 0, binding = 2, std430) readonly  buffer BufTab   { int tab[]; };
 layout(set = 0, binding = 3, std430) readonly  buffer BufUnits { uint units[]; };
 layout(set = 0, binding = 4, std430) readonly  buffer BufB     { uint bw[]; };
+#ifdef TMP_BF16
+layout(set = 0, binding = 5, std430) writeonly buffer BufTmp   { uint16_t tmp[]; };   // BF16 stage-1 intermediate (F32 accumulate, one rounding on store)
+#define TMPST(v) fToBf16(v)
+#else
 layout(set = 0, binding = 5, std430) writeonly buffer BufTmp   { float tmp[]; };
+#define TMPST(v) (v)
+#endif
 
 layout(push_constant) uniform PushConstants {
     uint inDim;
@@ -46,7 +52,7 @@ void main() {
     int u = int(pc.unit);
     if (pc.mode == 1u) u = tab[pc.tabOff + sel[row]];
     if (u < 0) {
-        if (lane == 0u) tmp[row * pc.rank + r] = 0.0;
+        if (lane == 0u) tmp[row * pc.rank + r] = TMPST(0.0);
         return;
     }
     uint bBase = units[2u * uint(u)] + r * pc.inDim;
@@ -54,5 +60,5 @@ void main() {
     float acc = 0.0;
     for (uint k = lane; k < pc.inDim; k += 64u) acc = fma(loadB(bBase + k), actToF(x[xBase + k]), acc);
     float total = wgSum(acc);
-    if (lane == 0u) tmp[row * pc.rank + r] = total;
+    if (lane == 0u) tmp[row * pc.rank + r] = TMPST(total);
 }
