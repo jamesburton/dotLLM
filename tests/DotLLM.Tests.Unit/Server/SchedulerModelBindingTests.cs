@@ -219,6 +219,17 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
     private void SwapAwayOnFirstTouch(Fixture admitted, Fixture other) =>
         admitted.Hook.Arm(() => Assert.Null(_state!.EnsureActiveAsync(other.Id, null, CancellationToken.None).GetAwaiter().GetResult()));
 
+    /// <summary>The swap lands right after admission, before the request renders its prompt or reads anything else of the model.</summary>
+    private void SwapAwayRightAfterAdmission(Fixture other)
+    {
+        int fired = 0;
+        _state!.AfterAdmission = _ =>
+        {
+            if (Interlocked.Exchange(ref fired, 1) == 0)
+                Assert.Null(_state.EnsureActiveAsync(other.Id, null, CancellationToken.None).GetAwaiter().GetResult());
+        };
+    }
+
     // ── the race, per surface ──
 
     public static TheoryData<string, bool> Surfaces() => new()
@@ -269,6 +280,28 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         Assert.Empty(y.Tokenizer.Seen);
         if (surface is "chat" or "messages")
             Assert.All(x.Tokenizer.Seen, t => Assert.StartsWith("[fmt-model-x]", t, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [MemberData(nameof(Surfaces))]
+    public async Task PromptIsRenderedAndMeasuredWithTheAdmittedModel_WhenTheSwapLandsRightAfterAdmission(string surface, bool stream)
+    {
+        // #2116 gap 1: the swap lands before the handler reads the template or the tokenizer. Reading them live would render X's request
+        // with Y's template (a "[fmt-model-y]" prompt) and measure it with Y's tokenizer, and hand that to X.
+        var x = Stash("model-x");
+        var y = Stash("model-y");
+        await Activate("model-x");
+        SwapAwayRightAfterAdmission(y);
+
+        var (status, body) = await Post(surface, stream, "model-x");
+
+        Assert.True(status == 200, $"status {status}: {body}");
+        Assert.Empty(y.Tokenizer.Seen);
+        Assert.NotEmpty(x.Tokenizer.Seen);
+        if (surface is "chat" or "messages")
+            Assert.All(x.Tokenizer.Seen, t => Assert.StartsWith("[fmt-model-x]", t, StringComparison.Ordinal));
+        Assert.Equal(0, y.Model.Forwards);
+        Assert.True(x.Model.Forwards > 0);
     }
 
     [Theory]
@@ -415,7 +448,7 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         var x = Stash("model-x");
         var y = Stash("model-y");
         await Activate("model-x");
-        SwapAwayOnFirstTouch(x, y);
+        SwapAwayRightAfterAdmission(y);
 
         using var req = new HttpRequestMessage(HttpMethod.Post, "/v1/messages/count_tokens")
         {
@@ -436,7 +469,7 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         var x = Stash("model-x");
         var y = Stash("model-y");
         await Activate("model-x");
-        SwapAwayOnFirstTouch(x, y);
+        SwapAwayRightAfterAdmission(y);
 
         using var resp = await _http.PostAsync("/v1/embeddings",
             new StringContent("""{"model":"model-x","input":"hello","pooling":"last"}""", Encoding.UTF8, "application/json"));

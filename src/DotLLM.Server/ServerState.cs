@@ -969,6 +969,16 @@ public sealed class ServerState : IDisposable
     /// <returns>The activation error (null on success) and, on success, the activated model's id.</returns>
     public async Task<ActivationResult> ActivateForRequestAsync(string? requestedModel, double? keepAliveOverride, CancellationToken ct)
     {
+        var result = await ActivateForRequestCoreAsync(requestedModel, keepAliveOverride, ct).ConfigureAwait(false);
+        if (result.Error is null) AfterAdmission?.Invoke(result.ModelId);
+        return result;
+    }
+
+    /// <summary>Test seam (#2116): runs on the request thread right after a successful activation, outside the gate, i.e. in the window where a concurrent swap can land.</summary>
+    internal Action<string>? AfterAdmission { get; set; }
+
+    private async Task<ActivationResult> ActivateForRequestCoreAsync(string? requestedModel, double? keepAliveOverride, CancellationToken ct)
+    {
         if (ServerLog.RequestTag is not null)
             ServerLog.Info($"model={(string.IsNullOrWhiteSpace(requestedModel) ? "(active)" : requestedModel)}");
 
