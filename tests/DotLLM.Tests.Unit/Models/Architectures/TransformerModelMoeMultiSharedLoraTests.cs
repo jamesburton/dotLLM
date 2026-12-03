@@ -254,4 +254,19 @@ public sealed unsafe class TransformerModelMoeMultiSharedLoraTests : IDisposable
         var ex2 = Assert.Throws<LoraNotSupportedException>(() => model2.RequireAdapterAcceptable(noSh));
         Assert.Contains(Fx.FusedUp, ex2.Message);
     }
+
+    /// <summary>
+    /// HF / GGUF DeepSeek configs carry the fused TOTAL width as <c>SharedExpertIntermediateSize</c> (the loader makes ONE fused shared expert) with n &gt; 1: a fused site of that total width,
+    /// and the single-expert names of the same width, pass the shape check (the loaded layer then decides which name it serves); a width matching neither convention does not.
+    /// </summary>
+    [Fact]
+    public void ShapeCheck_AcceptsTheFusedTotalWidthConvention()
+    {
+        var cfg = Fx.Build(5, true, true, 1).Config;
+        cfg = cfg with { Moe = cfg.Moe! with { NumSharedExperts = 2, SharedExpertIntermediateSize = 2 * Fx.SharedInter } };   // 2 shared experts fused on disk: total width 40
+        using var fusedTotal = Fx.BuildAdapter("total", [(1, Fx.FusedGate), (1, Fx.FusedUp), (1, Fx.FusedDown)], 2, 4f, sharedExperts: 2);
+        Assert.True(fusedTotal.IsCompatible(cfg));
+        using var wrong = Fx.BuildAdapter("wrong", [(1, Fx.FusedGate)], 2, 4f, sharedExperts: 3);
+        Assert.False(wrong.IsCompatible(cfg));
+    }
 }
