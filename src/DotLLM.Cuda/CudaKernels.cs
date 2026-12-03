@@ -157,7 +157,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
     // int8 tensor-core tile of the same GEMM (pq2_0_mmq_mma.ptx, issue #1222): compute_86 PTX, so it
     // only loads on sm_80+; absent, the 64-column tile falls back to the dp4a 32-column one.
     private readonly CudaModule? _pq2_0MmqMmaModule;
-    // Packed upstream-ggml Q2_0 PREFILL GEMM (issue #2079): q2_0_mmq_dp4a.ptx (two dp4a tiles) and q2_0_mmq_mma.ptx (sm_80+
+    // Packed upstream-ggml Q2_0 PREFILL GEMM (issue #2079): q2_0_mmq_dp4a.ptx (two dp4a tiles) and q2_0_mmq_mma.ptx (sm_86+, compute_86 PTX
     // int8 tensor-core tile). Both optional and read the raw 18-byte GGUF blocks in place; they consume the PQ2_0 dp4a quantizer's
     // activation scratch, so HasPQ2_0GemvDp4a must hold too. All zero when absent/stale/unJITable: Q2_0 prefill then keeps the
     // #2074 dequant-to-F16 + cuBLAS expansion fallback.
@@ -1082,10 +1082,13 @@ public sealed unsafe partial class CudaKernels : IDisposable
             {
                 _q2_0MmqMmaModule = CudaModule.LoadFromFile(q2_0MmqMmaPath);
                 _q2_0MmqMmaFunc = _q2_0MmqMmaModule.TryGetFunction("q2_0_mmq_mma_f32y");
+                if (_q2_0MmqMmaFunc == 0)
+                    Console.Error.WriteLine("[dotLLM.Cuda] q2_0_mmq_mma.ptx is stale (missing q2_0_mmq_mma_f32y) - Q2_0 prefill uses the dp4a MMQ tiles (issue #2079).");
             }
-            catch (CudaException)
+            catch (CudaException ex)
             {
-                _q2_0MmqMmaFunc = 0;   // pre-Ampere device: the compute_86 PTX does not JIT
+                _q2_0MmqMmaFunc = 0;   // pre-sm_86 device: the compute_86 PTX does not JIT
+                Console.Error.WriteLine($"[dotLLM.Cuda] q2_0_mmq_mma.ptx did not load (needs sm_86+: {ex.Message}) - Q2_0 prefill uses the dp4a MMQ tiles (issue #2079).");
             }
         }
 
@@ -7643,7 +7646,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
     /// <summary>Output rows per tile of the Q2_0 int8 tensor-core MMQ.</summary>
     public const int Q2_0MmqTileRowsMma = 128;
 
-    /// <summary>Whether the Q2_0 int8 tensor-core prefill GEMM (<c>q2_0_mmq_mma.ptx</c>, sm_80+) loaded.</summary>
+    /// <summary>Whether the Q2_0 int8 tensor-core prefill GEMM (<c>q2_0_mmq_mma.ptx</c>, sm_86+ / compute_86 PTX) loaded.</summary>
     public bool HasQ2_0MmqMma => _q2_0MmqMmaFunc != 0;
 
     /// <summary>

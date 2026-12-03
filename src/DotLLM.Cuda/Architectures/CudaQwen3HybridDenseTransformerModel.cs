@@ -2989,6 +2989,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// reuses), so a test that switches the path on can prove it is not measuring the fallback.
     /// </summary>
     internal bool PQ2_0MmqAvailable => _kernels.HasPQ2_0MmqDp4a && _kernels.HasPQ2_0GemvDp4a;
+    internal bool Q2_0MmqAvailable => _kernels.HasQ2_0Mmq;   // #2079
 
     /// <inheritdoc/>
     public ITensor ForwardMtp(IMtpState state, int tokenId, int position)
@@ -5021,7 +5022,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         EnsureActivF16OutScratch(activOutElems);
         if (qt == QuantizationType.Q2_0 && !_warnedQ2_0DequantFallback)
         {
-            // #2074 / CLAUDE.md rule 2: the in-place Q2_0 prefill GEMM is off (DOTLLM_CUDA_Q2_0_MMQ=0) or its PTX is missing, so this projection is widened to F16 scratch
+            // #2074 / CLAUDE.md rule 2: the in-place Q2_0 prefill GEMM is off (DOTLLM_CUDA_Q2_0_MMQ=0) or its PTX / the dp4a quantizer PTX is missing or stale, so this projection is widened to F16 scratch
             // (admitted against free VRAM by EnsureDequantScratchF16Weight). Logged once per model.
             _warnedQ2_0DequantFallback = true;
             Console.Error.WriteLine(
@@ -5213,14 +5214,15 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
 
     /// <summary>
     /// Whether a <paramref name="qt"/> projection over <paramref name="seqLen"/> rows takes the in-place Q2_0 prefill GEMM
-    /// (issue #2079): upstream-ggml Q2_0, wider than the 8-column GEMV, <c>k % 64 == 0</c>, not opted out
+    /// (issue #2079): upstream-ggml Q2_0, wider than the 8-column GEMV, not opted out
     /// (<see cref="CudaSmallSGemvDispatch.Q2_0MmqEnvVar"/>=0), and the Q2_0 MMQ plus the dp4a quantizer PTX loaded. When the PTX is
     /// missing or stale it warns once and returns <see langword="false"/>, so the #2074 dequant + cuBLAS expansion keeps running
     /// (and logs that it is doing so).
     /// </summary>
     private bool Q2_0MmqActive(QuantizationType qt, int k, int seqLen)
     {
-        if (qt != QuantizationType.Q2_0 || (k % 64) != 0 || !CudaSmallSGemvDispatch.CoversQ2_0Mmq(seqLen)) return false;
+        if (qt != QuantizationType.Q2_0 || !CudaSmallSGemvDispatch.CoversQ2_0Mmq(seqLen)) return false;
+        System.Diagnostics.Debug.Assert(k % 64 == 0, "a Q2_0 row is whole 64-element blocks, so k is always a multiple of 64");
         if (_kernels.HasQ2_0Mmq) return true;
         if (!_warnedNoQ2_0Mmq)
         {

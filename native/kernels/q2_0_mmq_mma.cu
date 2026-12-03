@@ -11,7 +11,7 @@
 // Shared layouts (conflict-free fragment reads):
 //   wsm [BM][4] u32 : row r's 4 code words (stride 4: 8 gids -> banks 4*gid..+1, distinct; tig lanes broadcast)
 //   xsm [BN][20] u32: column c's 16 permuted words at c*20 (stride 20: gid*20+tig is a bank permutation)
-// Contract: k % 64 == 0. mma.sync .s8 needs sm_80+: built at compute_80 (ARCH_86 list), host-gated on load.
+// Contract: k % 64 == 0. mma.sync .s8 needs sm_86+ here: the PTX is built at compute_86 (ARCH_86 list) and host-gated on the module loading.
 
 #include <cuda_fp16.h>
 #include <stdint.h>

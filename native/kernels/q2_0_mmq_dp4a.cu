@@ -38,7 +38,7 @@
 __device__ __forceinline__ float q2m_i2f(int v)
 {
 #if Q2M_MAGIC_I2F
-    return __int_as_float(0x4B400000 + v) - 12582912.0f;   // exact for |v| < 2^22 (block dots <= 16256)
+    return __int_as_float(0x4B400000 + v) - 12582912.0f;   // exact for |v| < 2^22 (block dots <= 8128 = 32 * 2 * 127)
 #else
     return __int2float_rn(v);
 #endif

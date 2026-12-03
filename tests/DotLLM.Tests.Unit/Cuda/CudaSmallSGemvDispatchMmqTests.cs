@@ -21,6 +21,7 @@ public sealed class CudaSmallSGemvDispatchMmqTests : IDisposable
         CudaSmallSGemvDispatch.MmqOverride = null;
         CudaSmallSGemvDispatch.MmqTileOverride = null;
         CudaSmallSGemvDispatch.MaxColumnsOverride = null;
+        CudaSmallSGemvDispatch.Q2_0MmqOverride = null;
     }
 
     [Fact]
@@ -74,5 +75,37 @@ public sealed class CudaSmallSGemvDispatchMmqTests : IDisposable
         Assert.Equal(CudaKernels.Pq2_0MmqTileColumnsWide, CudaSmallSGemvDispatch.MmqTileColumns(9));
         CudaSmallSGemvDispatch.MmqTileOverride = CudaKernels.Pq2_0MmqTileColumnsNarrow;
         Assert.Equal(CudaKernels.Pq2_0MmqTileColumnsNarrow, CudaSmallSGemvDispatch.MmqTileColumns(512));
+    }
+
+    // ───────────── upstream-ggml Q2_0 in-place prefill GEMM (#2079): default ON, DOTLLM_CUDA_Q2_0_MMQ=0 off ─────────────
+
+    /// <summary>With no override the policy is the env default: ON unless <c>DOTLLM_CUDA_Q2_0_MMQ=0</c> (the opposite default of the PQ2_0 MMQ).</summary>
+    [Fact]
+    public void Q2_0Mmq_IsOnByDefault_UnlessTheEnvVarSaysZero()
+    {
+        CudaSmallSGemvDispatch.Q2_0MmqOverride = null;
+        bool envOff = Environment.GetEnvironmentVariable(CudaSmallSGemvDispatch.Q2_0MmqEnvVar) == "0";
+        Assert.Equal(!envOff, CudaSmallSGemvDispatch.UseQ2_0Mmq);
+        Assert.Equal(!envOff, CudaSmallSGemvDispatch.CoversQ2_0Mmq(512));
+    }
+
+    [Fact]
+    public void Q2_0Mmq_OptOutTurnsEveryWidthOff()
+    {
+        CudaSmallSGemvDispatch.Q2_0MmqOverride = false;
+        foreach (int s in new[] { 1, 8, 9, 512, 4096 })
+            Assert.False(CudaSmallSGemvDispatch.CoversQ2_0Mmq(s), $"seqLen {s} must stay on the dequant + cuBLAS arm with the opt-out");
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(8, false)]   // the 8-column packed GEMV's range (CudaKernels.Q2_0GemvMaxCols)
+    [InlineData(9, true)]
+    [InlineData(512, true)]
+    public void Q2_0Mmq_StartsWhereTheGemvStops(int seqLen, bool expected)
+    {
+        CudaSmallSGemvDispatch.Q2_0MmqOverride = true;
+        Assert.Equal(expected, CudaSmallSGemvDispatch.CoversQ2_0Mmq(seqLen));
+        Assert.Equal(8, CudaKernels.Q2_0GemvMaxCols);
     }
 }
