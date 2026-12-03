@@ -147,6 +147,41 @@ public sealed class ContinuousBatchSchedulerLoraTests : IDisposable
         Assert.Single(stub.Batches);
     }
 
+    /// <summary>Grouping is by adapter INSTANCE, not name: two distinct adapters that share a name (a reload, a second registry) are different weights and must never share a forward batch.</summary>
+    [Fact]
+    public unsafe void MixedBatch_TwoDistinctAdaptersWithTheSameName_AreNeverFusedIntoOneGroup()
+    {
+        var a1 = Adapter(1, "in_proj");
+        var a2 = Adapter(2, "in_proj");
+        Assert.NotSame(a1, a2);
+        var named = new NamedAdapter("same", a1);
+        var named2 = new NamedAdapter("same", a2);
+        Assert.Equal(named.Name, named2.Name);
+        var stub = new BatchStub();
+        using var scheduler = new ContinuousBatchScheduler(stub, new CsvTokenizer(), Kvf, new ContinuousBatchSchedulerOptions());
+        ILoraAdapter?[] order = [named, named2, named, named2];
+        var batch = order.Select((ad, i) => new SequenceForwardRequest { TokenIds = new[] { i }, Positions = new[] { 0 }, KvCache = null!, Adapter = ad }).ToList();
+
+        var results = scheduler.ForwardBatchByAdapter(batch);
+
+        Assert.Equal(2, stub.Batches.Count);
+        Assert.All(stub.Batches, g => Assert.Single(g.Select(r => r.Adapter).Distinct(ReferenceEqualityComparer.Instance)));
+        for (int i = 0; i < order.Length; i++) Assert.Equal((float)i, ((float*)results[i].DataPointer)[0]);
+        foreach (var r in results) r.Dispose();
+    }
+
+    /// <summary>A view of another adapter under a chosen name (the registry hands out one instance per name, so a test has to build the collision itself).</summary>
+    private sealed class NamedAdapter(string name, ILoraAdapter inner) : ILoraAdapter
+    {
+        public string Name => name;
+        public int Rank => inner.Rank;
+        public float Alpha => inner.Alpha;
+        public IReadOnlyList<string> TargetModules => inner.TargetModules;
+        public bool IsCompatible(ModelConfig baseConfig) => inner.IsCompatible(baseConfig);
+        public LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, LoraRegion region = LoraRegion.Any) => inner.GetLayerWeights(layerIndex, projName, region);
+        public void Dispose() { }
+    }
+
     /// <summary>A model that records each ForwardBatch call and returns request <c>i</c>'s first token id as its (1 x 1) logits.</summary>
     private sealed unsafe class BatchStub : IModel
     {
