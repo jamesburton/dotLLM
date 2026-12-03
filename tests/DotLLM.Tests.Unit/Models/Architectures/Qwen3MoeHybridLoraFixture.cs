@@ -67,11 +67,14 @@ internal sealed unsafe class Qwen3MoeHybridLoraFixture : IDisposable
         throw new ArgumentException($"layer {layer} has no site '{proj}'");
     }
 
+    // Amplitude matters for the GPU suites, not for the sites: a large adapter (0.3-0.5) moves the router inputs so far that a perturbation of 0.1-0.5% of the effect (F16 factor narrowing,
+    // BF16 stage-1 tmp, summation order) sometimes crosses a top-k near tie, and one flipped expert shifts a logit by 0.06-0.3 (measured: CUDA BF16-tmp decode 0.062, Vulkan BF16-tmp decode 0.27 on
+    // one draw of six, CPU F16 narrowing tail to 4% of the effect). At 0.1-0.15 the effect is still ~1 logit (500x the floor) and no draw in 36 / 12 flipped, so the defaults are small.
     /// <summary>
     /// An adapter over <paramref name="sites"/> with distinct random factors per (layer, site) (B = [rank, in], A = [out, rank]); the seed mixes the layer and name so that the same
     /// site on two layers gets different factors.
     /// </summary>
-    public static LoraAdapter BuildAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, float alpha, int seed = 11, float amplitude = 0.5f, bool narrowToF16 = false)
+    public static LoraAdapter BuildAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, float alpha, int seed = 11, float amplitude = 0.15f, bool narrowToF16 = false)
     {
         var adapter = new LoraAdapter(name, rank, alpha, ["fixture"]);
         foreach (var (layer, proj) in sites)

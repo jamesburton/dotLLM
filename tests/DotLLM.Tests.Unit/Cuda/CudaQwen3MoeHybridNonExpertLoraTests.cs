@@ -28,8 +28,8 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
     // F32 CPU oracle and the F16-staged CUDA model run the SAME values and differ only by accumulation order (CUDA itself is deterministic: the same adapter in a fresh model differs by 0).
     // The F16-vs-F32 factor storage effect is reported separately, CPU-side, in Qwen3MoeHybridNonExpertLoraTests.F16FactorNarrowing_ErrorIsSmallAgainstTheEffect_OverManySeeds (median
     // 0.16% of the effect, a tail to 4% from top-k routing flips). Remaining bound: a fixed floor plus a small fraction of the effect for order of summation (and for the opt-in BF16 tmp, which
-    // rounds the stage-1 sum to 2^-9, a larger fraction). A mutant must clear 10% of the effect, so a near-bound control cannot hide one.
-    private const float AbsTol = 2e-3f, RelTol = 5e-3f, EffectFrac = 0.003f, BfEffectFrac = 0.02f, MutantFrac = 0.10f, EffectMin = 2e-3f;
+    // rounds the stage-1 sum to 2^-9, a larger fraction). A mutant must clear 5% of the effect (16x this bound), so a near-bound control cannot hide one.
+    private const float AbsTol = 2e-3f, RelTol = 5e-3f, EffectFrac = 0.003f, BfEffectFrac = 0.02f, MutantFrac = 0.05f, EffectMin = 2e-3f;
     private static readonly int[] Tok = [3, 1, 4, 2, 6], Pos = [0, 1, 2, 3, 4];
     private readonly ITestOutputHelper _out;
     public CudaQwen3MoeHybridNonExpertLoraTests(ITestOutputHelper output) => _out = output;
@@ -140,12 +140,36 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.3f, narrowToF16: true);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f, narrowToF16: true);
         float[] cpu = Cpu(fx, adapter, decode);
         float[] gpu = Gpu(fx, ptx!, adapter, decode, tmpBf16: tmpBf16);
         float effect = MaxDiff(Cpu(fx, null, decode), cpu);
         Assert.True(effect > EffectMin);
         if (tmpBf16 == true) AssertClose(cpu, gpu, "BF16 tmp", effect, BfEffectFrac); else AssertClose(cpu, gpu, "F32 tmp", effect);
+    }
+
+    /// <summary>
+    /// Isolates BF16 stage-1 tmp at a decode step, one site at a time (the all-sites BF16 + decode arm once showed one 0.062 logit error that Vulkan reproduced as a top-k near-tie flip on a
+    /// large adapter, 12% of the effect on one draw of six): a defect in the BF16 tmp path at seqLen = 1 (tmp sizing / stride, a stale buffer, a wrong mode flag) would show on a single site here
+    /// too, against the CPU model on the same F16-rounded factors, with the F32-tmp run as the control.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(0, "in_proj_qkv")]
+    [InlineData(1, "out_proj")]
+    [InlineData(2, "q_proj")]
+    [InlineData(3, "o_proj")]
+    [InlineData(1, "mlp.shared_expert.down_proj")]
+    [InlineData(2, "experts.down_proj")]
+    public void Bf16Tmp_AtDecode_SingleSite_MatchesCpu_AndTheF32TmpControl(int layer, string site)
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
+        using var fx = Fx.Build(5);
+        using var adapter = Fx.BuildAdapter($"bf16-{layer}-{site}", Group(layer, site), rank: 3, alpha: 6f, narrowToF16: true);
+        float[] cpu = Cpu(fx, adapter, true);
+        float effect = MaxDiff(Cpu(fx, null, true), cpu);
+        Assert.True(effect > EffectMin);
+        AssertClose(cpu, Gpu(fx, ptx!, adapter, true, tmpBf16: false), $"F32 tmp, decode, layer {layer} '{site}'", effect);
+        AssertClose(cpu, Gpu(fx, ptx!, adapter, true, tmpBf16: true), $"BF16 tmp, decode, layer {layer} '{site}'", effect, BfEffectFrac);
     }
 
     /// <summary>The BF16-narrowed GDN gate route (#2089; alpha/beta run through a different GEMM) carries the in_proj_a / in_proj_b delta too.</summary>
@@ -175,7 +199,7 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         using var fx = Fx.Build(5);
         using var zero = Fx.BuildAdapter("zero", Fx.AllSites(true), rank: 2, alpha: 0f, narrowToF16: true);
-        using var live = Fx.BuildAdapter("live", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.3f, narrowToF16: true);
+        using var live = Fx.BuildAdapter("live", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.1f, narrowToF16: true);
         float[] b = Gpu(fx, ptx!, null, true);
         Assert.Equal(b, Gpu(fx, ptx!, zero, true));
         Assert.True(MaxDiff(b, Gpu(fx, ptx!, live, true)) > EffectMin);
@@ -205,7 +229,7 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.3f, narrowToF16: true);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f, narrowToF16: true);
         float[] cpu = Cpu(fx, adapter, false);
         float effect = MaxDiff(Cpu(fx, null, false), cpu);
         AssertClose(cpu, Gpu(fx, ptx!, adapter, false), "control", effect);

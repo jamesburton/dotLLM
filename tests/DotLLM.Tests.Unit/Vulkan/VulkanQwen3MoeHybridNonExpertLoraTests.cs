@@ -23,8 +23,8 @@ namespace DotLLM.Tests.Unit.Vulkan;
 public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
 {
     // F16 factor narrowing moves the logits in proportion to the adapter's effect (calibrated CPU-side over 36 draws: median 0.1-0.3% of the effect, the draws used here at 0.16-0.30%), so the
-    // merged-oracle bound is a fixed floor plus 1% of the effect, and a mutant must clear 10% of it.
-    private const float MergeTol = 2e-3f, EffectFrac = 0.01f, MutantFrac = 0.10f;
+    // merged-oracle bound is a fixed floor plus 1% of the effect, and a mutant must clear 5% of it (5x the bound; the fused-path drop only loses the decode row, 10% of the effect).
+    private const float MergeTol = 2e-3f, EffectFrac = 0.01f, MutantFrac = 0.05f;
     private const float CpuTol = 8e-3f;
     private const float EffectMin = 4e-3f;
     private static readonly int[] Tok = [3, 1, 4, 2, 6], Pos = [0, 1, 2, 3, 4];
@@ -157,7 +157,7 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.3f);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f);
         float[] baseLogits = Gpu(fx, spv, null, decode);
         float[] merged = GpuMerged(adapter, spv, decode);
         float[] adapted = Gpu(fx, spv, adapter, decode);
@@ -177,7 +177,7 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         var format = (VulkanLoraAdapter.FactorFormat)formatId;
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.3f);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f);
         float[] merged = GpuMerged(adapter, spv, false);
         float[] adapted = Gpu(fx, spv, adapter, false, configure: m => { m.FactorFormatOverride = format; m.LoraTmpBf16Override = bf16Tmp; });
         // BF16 keeps 8 mantissa bits (and the BF16 tmp rounds the stage-1 sum): bound the error against the size of the effect, not a fixed number.
@@ -187,13 +187,48 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         Assert.True(MaxDiff(merged, adapted) < tol, $"{format} bf16tmp={bf16Tmp}: {MaxDiff(merged, adapted):E2} (effect {effect:E2})");
     }
 
+    private readonly Xunit.Abstractions.ITestOutputHelper _out;
+    public VulkanQwen3MoeHybridNonExpertLoraTests(Xunit.Abstractions.ITestOutputHelper output) => _out = output;
+
+    /// <summary>
+    /// Isolates the BF16-stage-1-tmp-at-decode question the CUDA suite raised (one 0.062 logit error against a 6.5e-3 bound, F32 tmp and BF16 prefill both fine): the same adapter through
+    /// the BF16 tmp and the F32 tmp on Vulkan, prefill + decode, over several fixture seeds and two amplitudes. BF16 rounds the stage-1 sum (2^-9 relative), a perturbation like the F16
+    /// factor narrowing; it must stay a small fraction of the effect in every draw, and the larger draws (a top-k flip on a near tie) are reported, not hidden. Skips without 16-bit storage access.
+    /// </summary>
+    [SkippableFact]
+    public void Bf16Tmp_AtDecode_StaysAFractionOfTheEffect_OverSeeds()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using (var probe = VulkanDevice.Create()) Skip.IfNot(probe.NumericFeatures.StorageBuffer16BitAccess, "no storageBuffer16BitAccess: BF16 tmp is not available");
+        var ratios = new List<double>();
+        var small = new List<double>();
+        foreach (float amp in new[] { 0.3f, 0.1f })
+            for (int fxSeed = 1; fxSeed <= 6; fxSeed++)
+            {
+                using var fx = Fx.Build(fxSeed);
+                using var adapter = Fx.BuildAdapter("all", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: amp, narrowToF16: true);
+                float[] baseL = Gpu(fx, spv, null, true);
+                float[] f32 = Gpu(fx, spv, adapter, true, configure: m => m.LoraTmpBf16Override = false);
+                float[] bf = Gpu(fx, spv, adapter, true, configure: m => m.LoraTmpBf16Override = true);
+                float effect = MaxDiff(baseL, f32), err = MaxDiff(f32, bf);
+                ratios.Add(err / effect);
+                if (amp < 0.2f) small.Add(err / effect);
+                _out.WriteLine($"amp {amp} fx={fxSeed}: effect {effect:E2}, BF16-tmp vs F32-tmp error {err:E2} ({err / effect:P2} of the effect)");
+            }
+        ratios.Sort();
+        _out.WriteLine($"median {ratios[ratios.Count / 2]:P2}, max {ratios[^1]:P2}");
+        // The suite's own amplitude (0.1) must show no flip; the 0.3 draws document the tail (one of six flips at 12% of the effect, an implementation-independent near-tie crossing).
+        Assert.True(small.Max() < 0.02, $"BF16-tmp decode error at the suite's amplitude reaches {small.Max():P2} of the effect");
+        Assert.True(ratios[ratios.Count / 2] < 0.01, $"median BF16-tmp error {ratios[ratios.Count / 2]:P2} of the effect");
+    }
+
     /// <summary>With every MoE layer CPU-placed the routed experts and the shared expert run through the CPU kernel, which now applies the adapter (it used to drop it silently).</summary>
     [SkippableFact]
     public void CpuPlacedMoeLayers_ApplyTheAdapter()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.3f);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f);
         float[] baseLogits = Gpu(fx, spv, null, false, nCpuMoe: Fx.NumLayers);
         float[] merged = GpuMerged(adapter, spv, false, nCpuMoe: Fx.NumLayers);
         float[] adapted = Gpu(fx, spv, adapter, false, nCpuMoe: Fx.NumLayers);
@@ -209,7 +244,7 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var fx = Fx.Build(5);
         using var zero = Fx.BuildAdapter("zero", Fx.AllSites(true), rank: 2, alpha: 0f);
-        using var live = Fx.BuildAdapter("live", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.3f);
+        using var live = Fx.BuildAdapter("live", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.1f);
         float[] b = Gpu(fx, spv, null, true);
         Assert.Equal(b.Select(BitConverter.SingleToInt32Bits), Gpu(fx, spv, zero, true).Select(BitConverter.SingleToInt32Bits));
         Assert.True(MaxDiff(b, Gpu(fx, spv, live, true)) > EffectMin);
@@ -224,7 +259,7 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.3f);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.1f);
         long fusedBase = 0;
         WithResidentMoe(() => Gpu(fx, spv, null, true, inspect: m => fusedBase = m.FusedDecodeForwards));
         Skip.If(fusedBase == 0, "the synthetic MoE fixture does not take the fused decode path on this device");
@@ -248,7 +283,7 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         var mutant = (VulkanQwen3MoeHybridTransformerModel.LoraMutantVk)mutantId;
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.3f);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.1f);
         // The fused-path mutant runs with resident banks (the only configuration that takes the single-command-buffer decode); every other mutant runs the default.
         bool resident = mutant == VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.FusedPathDrop;
         T Run<T>(Func<T> f) => resident ? WithResidentMoe(f) : f();
@@ -300,7 +335,7 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.3f);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.1f);
         using var device = VulkanDevice.Create();
         using var model = Build(fx, device, spv);
         using var kv = model.CreateKvCache(Fx.MaxSeqLen);

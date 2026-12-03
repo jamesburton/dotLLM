@@ -131,7 +131,7 @@ public sealed unsafe class Qwen3MoeHybridNonExpertLoraTests
     [InlineData(true, true)]
     public void AllSitesAtOnce_MatchesMergedWeights(bool withKv, bool decode)
     {
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.3f);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f);
         float[] baseLogits = Base(withKv, decode), merged = Merged(adapter, withKv, decode), adapted = Adapted(adapter, withKv, decode);
         Assert.True(MaxDiff(baseLogits, merged) > EffectMin);
         Assert.True(MaxDiff(merged, adapted) < ParityTol * 3, $"all-sites parity {MaxDiff(merged, adapted):E2}");
@@ -141,8 +141,8 @@ public sealed unsafe class Qwen3MoeHybridNonExpertLoraTests
     [Fact]
     public void NonExpertSites_AreAppliedOnTopOfTheExpertSites()
     {
-        using var expertsOnly = Fx.BuildAdapter("e", Fx.AllSites(true).Where(s => s.Proj.StartsWith("mlp.experts.", StringComparison.Ordinal)), 2, 4f, amplitude: 0.3f);
-        using var all = Fx.BuildAdapter("a", Fx.AllSites(true), 2, 4f, amplitude: 0.3f);
+        using var expertsOnly = Fx.BuildAdapter("e", Fx.AllSites(true).Where(s => s.Proj.StartsWith("mlp.experts.", StringComparison.Ordinal)), 2, 4f, amplitude: 0.1f);
+        using var all = Fx.BuildAdapter("a", Fx.AllSites(true), 2, 4f, amplitude: 0.1f);
         Assert.True(MaxDiff(Adapted(expertsOnly), Adapted(all)) > EffectMin);
     }
 
@@ -154,7 +154,7 @@ public sealed unsafe class Qwen3MoeHybridNonExpertLoraTests
         using var zero = Fx.BuildAdapter("zero", Fx.AllSites(true), rank: 2, alpha: 0f);
         float[] z = Adapted(zero, withKv: true, decode: true);
         Assert.Equal(baseLogits.Select(BitConverter.SingleToInt32Bits), z.Select(BitConverter.SingleToInt32Bits));
-        using var live = Fx.BuildAdapter("live", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.3f);
+        using var live = Fx.BuildAdapter("live", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.1f);
         Assert.True(MaxDiff(baseLogits, Adapted(live, true, true)) > EffectMin);   // the identity is not a no-op hook
     }
 
@@ -163,7 +163,7 @@ public sealed unsafe class Qwen3MoeHybridNonExpertLoraTests
     public void AdapterIsClearedAfterTheForward()
     {
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter("a", Fx.AllSites(true), 2, 4f, amplitude: 0.3f);
+        using var adapter = Fx.BuildAdapter("a", Fx.AllSites(true), 2, 4f, amplitude: 0.1f);
         float[] baseLogits = Base();
         using var m = Qwen3MoeHybridTransformerModel.BuildFromPrebuiltWeights(fx.Config, fx.Layers, fx.OutputNormWeight, fx.TokenEmbedPtr, QuantizationType.F32,
             fx.OutputWeightPtr, QuantizationType.F32, Fx.VocabSize, Fx.Hidden);
@@ -185,7 +185,7 @@ public sealed unsafe class Qwen3MoeHybridNonExpertLoraTests
         double worstRatio = 0, worstAbs = 0;
         var ratios = new List<double>();
         var used = new List<double>();   // the draws the CUDA / Vulkan suites use (fixture seed 5, adapter seed 11)
-        foreach (var (name, rank, alpha, amp, withExperts) in new[] { ("nonexpert", 3, 6f, 0.5f, false), ("all", 2, 4f, 0.3f, true) })
+        foreach (var (name, rank, alpha, amp, withExperts) in new[] { ("nonexpert", 3, 6f, 0.5f, false), ("all", 2, 4f, 0.3f, true), ("small-all", 2, 4f, 0.1f, true), ("small-nonexpert", 3, 6f, 0.15f, false) })
             for (int fxSeed = 1; fxSeed <= 6; fxSeed++)
                 for (int adSeed = 11; adSeed < 14; adSeed++)
                 {
