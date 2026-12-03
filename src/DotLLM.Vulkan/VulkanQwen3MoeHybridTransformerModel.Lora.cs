@@ -62,8 +62,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     internal VulkanLoraAdapter.FactorFormat? FactorFormatOverride { get; set; }
 
     /// <summary>
-    /// Store the LoRA stage-1 <c>tmp[rows, rank]</c> as BF16 (2 bytes) instead of F32 (#2110). Default off (F32); needs 16-bit factors and the device's <c>storageBuffer16BitAccess</c>
-    /// (checked here: without it the F32 tmp is used). <c>DOTLLM_LORA_TMP=bf16</c> or this override turns it on; any other env value is an error.
+    /// Store the LoRA stage-1 <c>tmp[rows, rank]</c> as BF16 (2 bytes) instead of F32 (#2110). Default on (BF16, 2026-12-03); needs 16-bit factors and the device's <c>storageBuffer16BitAccess</c>
+    /// (checked here: without it the F32 tmp is used). <c>DOTLLM_LORA_TMP=f32</c> or this override turns it off; any other env value is an error.
     /// </summary>
     internal bool? LoraTmpBf16Override { get; set; }
 

@@ -112,8 +112,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
             _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmp, y, seqLen, inDim, outDim, rank, scale, _stream.Handle, rankA, LoraTmpBf16);
     }
 
-    // LoRA stage-1 tmp[rows, rank] storage (#2110): F32 by default (a measured precision-rule-1 exception, docs/PRECISION.md E22: BF16 tmp is measurably lossy for
-    // cancelling adapters, CUDA KL 1.1e-3 / 2.1e-3). DOTLLM_LORA_TMP=bf16 opts in to BF16 tmp (2 bytes, widened on read, F32 accumulate); f32 is also accepted.
+    // LoRA stage-1 tmp[rows, rank] storage (#2110): BF16 by default since 2026-12-03 (docs/PRECISION.md E22: the F32 exception was withdrawn; the CUDA KL 1e-3 that motivated it is the W2A8 int8-activation noise floor,
+    // not the rounding's cost). DOTLLM_LORA_TMP=f32 opts out to F32 tmp (4 bytes); bf16 is also accepted (2 bytes, widened on read, F32 accumulate).
     private static bool? s_loraTmpBf16Env;
 
     /// <summary>Test hook: the staged adapter and whether its device factors are still live (a failed re-staging must leave the previous adapter intact).</summary>
@@ -121,14 +121,14 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
 
     private static bool LoraTmpBf16FromEnv() => s_loraTmpBf16Env ??= ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
 
-    /// <summary>Unset or <c>f32</c> means F32 (the default), <c>bf16</c> means BF16; any other value (for example <c>fp32</c>) is an error rather than a silent default.</summary>
-    internal static bool ParseLoraTmpEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? false
-        : v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
+    /// <summary>Unset or <c>bf16</c> means BF16 (the default since 2026-12-03, docs/PRECISION.md E22), <c>f32</c> means F32 (the opt-out); any other value (for example <c>fp32</c>) is an error rather than a silent default.</summary>
+    internal static bool ParseLoraTmpEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
+        : v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? false
         : throw new ArgumentException($"DOTLLM_LORA_TMP='{v}' is not one of f32, bf16.");
 
     /// <summary>
-    /// Store the stage-1 <c>tmp[rows, rank]</c> as BF16 (2 bytes, widened on read, F32 accumulate) instead of F32 (#2110). Default off (F32);
-    /// <c>DOTLLM_LORA_TMP=bf16</c> or this override (tests) turns it on. Part of the captured graph body, so a change takes effect on the next capture
+    /// Store the stage-1 <c>tmp[rows, rank]</c> as BF16 (2 bytes, widened on read, F32 accumulate) instead of F32 (#2110). Default on (BF16);
+    /// <c>DOTLLM_LORA_TMP=f32</c> or this override (tests) turns it off. Part of the captured graph body, so a change takes effect on the next capture
     /// (the ahead capture is invalidated when it flips).
     /// </summary>
     internal bool? LoraTmpBf16Override { get; set; }

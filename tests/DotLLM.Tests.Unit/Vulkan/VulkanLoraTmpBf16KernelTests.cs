@@ -7,8 +7,8 @@ namespace DotLLM.Tests.Unit.Vulkan;
 
 /// <summary>
 /// #2126 step 1: prove the Vulkan LoRA kernels really store the stage-1 <c>tmp</c> as BF16 (round to nearest even) when asked, rather than inferring it from a small KL. The fixture picks
-/// <c>tmp</c> values whose low 16 float bits are in (0.55, 0.9) of a BF16 step, so round-to-nearest-even and truncation (and F32) give three different deltas, and the assertion can fail
-/// for an F32 tmp, a truncating shader, or a missing round.
+/// <c>tmp</c> values whose low 16 float bits are in (0.55, 0.9) of a BF16 step, so round-to-nearest, truncation and F32 give three different deltas, and the assertion can fail
+/// for an F32 tmp, a truncating shader, or a missing round. The fixture avoids exact ties, so it proves "rounds to nearest", not the tie-to-even rule (the shader implements it; a tie case would be needed to pin it).
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection("VulkanKernels")]
@@ -23,7 +23,7 @@ public sealed class VulkanLoraTmpBf16KernelTests
     private static float Bf16Trunc(float v) => BitConverter.UInt32BitsToSingle(BitConverter.SingleToUInt32Bits(v) & 0xFFFF0000u);
 
     [SkippableFact]
-    public void Bf16Tmp_IsRoundedToNearestEven_F32Tmp_IsNot()
+    public void Bf16Tmp_IsRoundedToNearest_F32Tmp_IsNot()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         const int seqLen = 3, inputDim = 5120, outputDim = 130, rank = 1;
