@@ -20,6 +20,10 @@ layout(set = 0, binding = 2, std430) writeonly buffer BufY     { ACT_T yout[]; }
 layout(set = 0, binding = 3, std430) readonly  buffer BufSel   { uint sel[]; };
 layout(set = 0, binding = 4, std430) readonly  buffer BufSelW  { ACT_T selw[]; };
 layout(set = 0, binding = 5, std430) readonly  buffer BufScale { float escale[]; };
+#ifdef LORA_DELTA
+// Runtime LoRA (#2143): the per-(token, slot) down deltas [T * topk, N], computed by inkling2_lora_{b,a} from the routed expert's adapter factors.
+layout(set = 0, binding = 6, std430) readonly  buffer BufLoraDelta { ACT_T ldelta[]; };
+#endif
 
 layout(push_constant) uniform PushConstants {
     uint N;       // output rows per expert (hidden)
@@ -62,6 +66,9 @@ void main() {
         reduceAcc(lane);
         float d = gTot[0];   // lane 0 only (gTot is zero elsewhere)
         if (HASSCALE == 1u) d *= escale[e];
+#ifdef LORA_DELTA
+        d += actToF(ldelta[p * pc.N + m]);   // after the per-expert scale, before the routing weight
+#endif
         total = fma(actToF(selw[p]), d, total);
     }
     if (lane == 0u) yout[t * pc.N + m] = fToAct(total);

@@ -99,8 +99,8 @@ internal static class Inkling2Tensors
                 if (tensors.ContainsKey(s))
                 {
                     ExpectF32(s, E);
-                    // The per-expert scale multiplies the matmul output whatever the bank type (the CPU applies it generically); the GPU loaders reject non-NVFP4 banks themselves.
-                    if (tensors.TryGetValue(w, out wd) && wd.QuantizationType is QuantizationType.NVFP4 or QuantizationType.F32) consumedScales.Add(s);
+                    // The per-expert scale multiplies the matmul output whatever the bank type (the CPU applies it generically, and so do the Vulkan kernels, whose HASSCALE specialization is independent of the weight type).
+                    if (tensors.TryGetValue(w, out wd) && wd.QuantizationType is QuantizationType.NVFP4 or QuantizationType.Q8_0 or QuantizationType.F32) consumedScales.Add(s);
                     else problems.Add($"{s}: a per-expert scale next to a {wd.QuantizationType} bank is not implemented");
                 }
             }
