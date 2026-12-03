@@ -535,23 +535,16 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
                            IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
     {
-        RejectAdapter(adapter);
         return ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, mtp: RequireMtpState(mtpState),
-                           allRows: tokenIds.Length <= VulkanQwen4ExpMtpState.CaptureRows);
+                           allRows: tokenIds.Length <= VulkanQwen4ExpMtpState.CaptureRows, adapter: adapter);
     }
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
                            IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
     {
-        RejectAdapter(adapter);
         return ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly, mtp: RequireMtpState(mtpState),
-                           allRows: !lastTokenLogitsOnly && tokenIds.Length <= VulkanQwen4ExpMtpState.CaptureRows);
-    }
-
-    private static void RejectAdapter(ILoraAdapter? adapter)
-    {
-        if (adapter is not null) throw new NotSupportedException("LoRA adapters are not supported by the Vulkan qwen4exp model (CPU only, #845).");
+                           allRows: !lastTokenLogitsOnly && tokenIds.Length <= VulkanQwen4ExpMtpState.CaptureRows, adapter: adapter);
     }
 
     // ───────────────────────────── recurrent row snapshots ─────────────────────────────

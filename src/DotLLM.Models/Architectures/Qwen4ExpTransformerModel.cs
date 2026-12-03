@@ -577,6 +577,9 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
                            Qwen4ExpSequenceState state, IKvCache? kvCache, bool lastTokenLogitsOnly, ILoraAdapter? adapter)
         => ForwardCore(tokenIds, positions, deviceId, state, kvCache, lastTokenLogitsOnly, snapRows: 0, adapter: adapter);
 
+    /// <inheritdoc/>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter) => Qwen4ExpLoraContext.RequireAcceptable(adapter, Config);
+
     private ILoraAdapter? _validatedAdapter;
     private readonly Qwen4ExpLoraContext _lora;
 
