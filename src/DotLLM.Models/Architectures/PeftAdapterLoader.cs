@@ -36,7 +36,11 @@ public static unsafe class PeftAdapterLoader
     /// <summary>
     /// Nemotron-H / Nemotron-H MoE (<c>nvidia/NVIDIA-Nemotron-*</c>, #2143) LoRA tensors: modules live under <c>backbone.layers.N.mixer</c> (verified against the Nemotron-3-Nano index: <c>mixer.experts.{j}.up_proj</c>,
     /// <c>mixer.gate</c>); the Mamba2 / attention / dense FFN projections keep their names, the router <c>gate</c> is the site <c>mlp.gate</c>, <c>shared_experts.*</c> the shared expert and
-    /// <c>fc1_latent_proj</c> / <c>fc2_latent_proj</c> the LatentMoE down / up projections.
+    /// <c>fc1_latent_proj</c> / <c>fc2_latent_proj</c> the LatentMoE down / up projections. Every name was verified against the HF modeling code (<c>modeling_nemotron_h.py</c> of
+    /// <c>nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB</c>: <c>NemotronHMoE.{experts, gate, shared_experts, fc1_latent_proj, fc2_latent_proj}</c>). The router <c>gate</c> is a
+    /// <c>NemotronHTopkRouter</c> holding a raw <c>[experts, hidden]</c> parameter, not an <c>nn.Linear</c>: PEFT adapts it through <c>target_parameters</c>
+    /// (<c>backbone.layers.N.mixer.gate.weight</c>), and for a 2-D parameter a ParamWrapper's factors are the ordinary <c>lora_A [r, hidden]</c> / <c>lora_B [experts, r]</c> pair under
+    /// <c>mixer.gate.lora_{A,B}.weight</c>, so the same path matches (covered by a test whose adapter_config lists the parameter).
     /// </summary>
     private static readonly Regex NemotronHPathRegex = new(
         @"^(?:base_model\.(?:model\.)?)?(?:model\.)?backbone\.layers\.(?<layer>\d+)\.mixer\.(?<mod>in_proj|out_proj|q_proj|k_proj|v_proj|o_proj|up_proj|down_proj|gate|experts\.\d+\.(?:up|down)_proj|shared_experts\.(?:up|down)_proj|fc1_latent_proj|fc2_latent_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",

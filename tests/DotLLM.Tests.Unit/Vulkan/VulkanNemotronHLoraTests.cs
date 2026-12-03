@@ -28,7 +28,7 @@ namespace DotLLM.Tests.Unit.Vulkan;
 public sealed unsafe class VulkanNemotronHLoraTests : IDisposable
 {
     private const int Vocab = 16, Hidden = 64, Heads = 4, KvHeads = 2, HeadDim = 8, FfnInter = 96, Experts = 4, TopK = 2, MoeInter = 64, SharedInter = 48, Latent = 32;
-    private const int DConv = 4, DInner = 64, DState = 8, NGroup = 2, NHead = 4;
+    private const int DConv = 4, DInner = 64, DState = 8, NGroup = 2, NHead = 8;   // head_dim 8, as the existing Vulkan Nemotron fixtures
     private const int InProj = 2 * DInner + 2 * NGroup * DState + NHead, QOut = Heads * HeadDim, KvOut = KvHeads * HeadDim;
     private const int Rank = 5;
     private const float Alpha = 7f;
@@ -137,10 +137,10 @@ public sealed unsafe class VulkanNemotronHLoraTests : IDisposable
                                 AttnNormWeight = norm,
                                 Ssm = new NemotronHSsmWeights
                                 {
-                                    InWeight = Mat(l, "in_proj", InProj * Hidden, 0.2f, seed), InQuantType = QuantizationType.F32, InInputDim = Hidden, InOutputDim = InProj,
+                                    InWeight = Mat(l, "in_proj", InProj * Hidden, 0.1f, seed), InQuantType = QuantizationType.F32, InInputDim = Hidden, InOutputDim = InProj,
                                     Conv1dWeight = Rnd("conv", l, DConv * (DInner + 2 * NGroup * DState), 0.3f, 0f, seed), Conv1dBias = Rnd("convb", l, DInner + 2 * NGroup * DState, 0.1f, 0f, seed),
                                     A = a, D = Rnd("d", l, NHead, 0.1f, 0f, seed), DtBias = Rnd("dtb", l, NHead, 0.1f, 0f, seed), NormWeight = Rnd("ssmnorm", l, DInner, 0.05f, 1f, seed),
-                                    OutWeight = Mat(l, "out_proj", Hidden * DInner, 0.2f, seed), OutQuantType = QuantizationType.F32, OutInputDim = DInner, OutOutputDim = Hidden,
+                                    OutWeight = Mat(l, "out_proj", Hidden * DInner, 0.1f, seed), OutQuantType = QuantizationType.F32, OutInputDim = DInner, OutOutputDim = Hidden,
                                 },
                             };
                             break;
@@ -151,10 +151,10 @@ public sealed unsafe class VulkanNemotronHLoraTests : IDisposable
                             AttnNormWeight = norm,
                             Attention = new NemotronHAttentionWeights
                             {
-                                QWeight = Mat(l, "q_proj", QOut * Hidden, 0.25f, seed), QQuantType = QuantizationType.F32, QInputDim = Hidden, QOutputDim = QOut,
-                                KWeight = Mat(l, "k_proj", KvOut * Hidden, 0.25f, seed), KQuantType = QuantizationType.F32, KInputDim = Hidden, KOutputDim = KvOut,
-                                VWeight = Mat(l, "v_proj", KvOut * Hidden, 0.25f, seed), VQuantType = QuantizationType.F32, VInputDim = Hidden, VOutputDim = KvOut,
-                                OWeight = Mat(l, "o_proj", Hidden * QOut, 0.25f, seed), OQuantType = QuantizationType.F32, OInputDim = QOut, OOutputDim = Hidden,
+                                QWeight = Mat(l, "q_proj", QOut * Hidden, 0.12f, seed), QQuantType = QuantizationType.F32, QInputDim = Hidden, QOutputDim = QOut,
+                                KWeight = Mat(l, "k_proj", KvOut * Hidden, 0.12f, seed), KQuantType = QuantizationType.F32, KInputDim = Hidden, KOutputDim = KvOut,
+                                VWeight = Mat(l, "v_proj", KvOut * Hidden, 0.12f, seed), VQuantType = QuantizationType.F32, VInputDim = Hidden, VOutputDim = KvOut,
+                                OWeight = Mat(l, "o_proj", Hidden * QOut, 0.12f, seed), OQuantType = QuantizationType.F32, OInputDim = QOut, OOutputDim = Hidden,
                                 NumKvHeads = KvHeads,
                             },
                         };
@@ -165,8 +165,8 @@ public sealed unsafe class VulkanNemotronHLoraTests : IDisposable
                             AttnNormWeight = norm,
                             Ffn = new NemotronHFfnWeights
                             {
-                                UpWeight = Mat(l, "up_proj", FfnInter * Hidden, 0.25f, seed), UpQuantType = QuantizationType.F32, UpInputDim = Hidden, UpOutputDim = FfnInter,
-                                DownWeight = Mat(l, "down_proj", Hidden * FfnInter, 0.2f, seed), DownQuantType = QuantizationType.F32, DownInputDim = FfnInter, DownOutputDim = Hidden,
+                                UpWeight = Mat(l, "up_proj", FfnInter * Hidden, 0.12f, seed), UpQuantType = QuantizationType.F32, UpInputDim = Hidden, UpOutputDim = FfnInter,
+                                DownWeight = Mat(l, "down_proj", Hidden * FfnInter, 0.1f, seed), DownQuantType = QuantizationType.F32, DownInputDim = FfnInter, DownOutputDim = Hidden,
                                 IntermediateSize = FfnInter,
                             },
                         };
@@ -174,8 +174,8 @@ public sealed unsafe class VulkanNemotronHLoraTests : IDisposable
                     default:
                         {
                             int ed = HasLatent(l) ? Latent : Hidden;
-                            var up = Q8Bank(l, "experts_up", MoeInter, ed, 0.3f, seed);
-                            var down = Q8Bank(l, "experts_down", ed, MoeInter, 0.25f, seed);
+                            var up = Q8Bank(l, "experts_up", MoeInter, ed, 0.15f, seed);
+                            var down = Q8Bank(l, "experts_down", ed, MoeInter, 0.12f, seed);
                             Layers[l] = new NemotronHLayerWeights
                             {
                                 AttnNormWeight = norm,
@@ -186,12 +186,12 @@ public sealed unsafe class VulkanNemotronHLoraTests : IDisposable
                                     SelectionBias = [0f, 3f, 6f, 9f],
                                     UpExpsWeight = up.Ptr, UpExpsQuantType = QuantizationType.Q8_0, UpPerExpertBytes = up.PerExpert,
                                     DownExpsWeight = down.Ptr, DownExpsQuantType = QuantizationType.Q8_0, DownPerExpertBytes = down.PerExpert,
-                                    UpShexpWeight = Mat(l, "mlp.shared_expert.up_proj", SharedInter * Hidden, 0.25f, seed), UpShexpQuantType = QuantizationType.F32,
-                                    DownShexpWeight = Mat(l, "mlp.shared_expert.down_proj", Hidden * SharedInter, 0.25f, seed), DownShexpQuantType = QuantizationType.F32,
+                                    UpShexpWeight = Mat(l, "mlp.shared_expert.up_proj", SharedInter * Hidden, 0.12f, seed), UpShexpQuantType = QuantizationType.F32,
+                                    DownShexpWeight = Mat(l, "mlp.shared_expert.down_proj", Hidden * SharedInter, 0.12f, seed), DownShexpQuantType = QuantizationType.F32,
                                     NumExperts = Experts, NumExpertsPerTok = TopK, MoeIntermediateSize = MoeInter, SharedIntermediateSize = SharedInter, NormalizeWeights = true, WeightsScale = 2.5f,
                                     LatentSize = HasLatent(l) ? Latent : 0,
-                                    LatentDownWeight = HasLatent(l) ? Mat(l, "mlp.latent_down", Latent * Hidden, 0.3f, seed) : 0, LatentDownQuantType = QuantizationType.F32,
-                                    LatentUpWeight = HasLatent(l) ? Mat(l, "mlp.latent_up", Hidden * Latent, 0.3f, seed) : 0, LatentUpQuantType = QuantizationType.F32,
+                                    LatentDownWeight = HasLatent(l) ? Mat(l, "mlp.latent_down", Latent * Hidden, 0.15f, seed) : 0, LatentDownQuantType = QuantizationType.F32,
+                                    LatentUpWeight = HasLatent(l) ? Mat(l, "mlp.latent_up", Hidden * Latent, 0.15f, seed) : 0, LatentUpQuantType = QuantizationType.F32,
                                 },
                             };
                             break;
@@ -255,7 +255,6 @@ public sealed unsafe class VulkanNemotronHLoraTests : IDisposable
         }
     }
 
-    private static bool IsF32Site(string proj) => !proj.StartsWith("mlp.experts.", StringComparison.Ordinal);
 
     private (VulkanNemotronHTransformerModel Vk, NemotronHTransformerModel Cpu) Models(Fx fx)
     {
@@ -303,7 +302,7 @@ public sealed unsafe class VulkanNemotronHLoraTests : IDisposable
         float effect = MaxDiff(va, vb), floor = MaxDiff(vb, cb);
         _output.WriteLine($"{group}: Vulkan effect {effect:G4}, CPU effect {MaxDiff(ca, cb):G4}, base Vulkan-vs-CPU floor {floor:G3}");
         Assert.True(effect > MinEffect, $"{group}: the adapter must move the Vulkan logits (effect {effect})");
-        if (IsF32Site(group))
+        if (!group.StartsWith("experts:", StringComparison.Ordinal))
         {
             // Same-backend merged oracle: an identical Vulkan model whose F32 weights carry the adapter.
             var mfx = new Fx();

@@ -434,7 +434,7 @@ public sealed unsafe class NemotronHLoraTests : IDisposable
         ];
         string dir = TempPath("");
         Directory.CreateDirectory(dir);
-        File.WriteAllText(Path.Combine(dir, "adapter_config.json"), $"{{\"r\":{Rank},\"lora_alpha\":{Rank + 2},\"peft_type\":\"LORA\",\"target_modules\":[\"x\"]}}");
+        File.WriteAllText(Path.Combine(dir, "adapter_config.json"), $"{{\"r\":{Rank},\"lora_alpha\":{Rank + 2},\"peft_type\":\"LORA\",\"target_modules\":[\"x\"],\"target_parameters\":[\"backbone.layers.3.mixer.gate.weight\"]}}");   // the router is a raw parameter (NemotronHTopkRouter), adapted through peft target_parameters
         var header = new Dictionary<string, object>();
         var blobs = new List<byte[]>();
         long at = 0;
