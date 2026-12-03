@@ -132,6 +132,11 @@ public sealed class VulkanTransformerModelMoeKQuantRoutedForwardTests : IDisposa
     [InlineData(QuantizationType.Q5_K, 8)]
     [InlineData(QuantizationType.Q6_K, 101)]
     [InlineData(QuantizationType.Q6_K, 102)]
+    // #427: the legacy / microscaling bank types that used to fall to the (null-source) F32 fallback.
+    // Each must resolve to ITSELF (asserted below) and match the CPU quant-expert reference.
+    [InlineData(QuantizationType.Q4_0, 11)]
+    [InlineData(QuantizationType.Q4_1, 12)]
+    [InlineData(QuantizationType.MXFP4, 13)]
     public void Forward_RoutedKQuant_MatchesCpuReference(QuantizationType routedQuantType, int seed)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
@@ -618,6 +623,9 @@ public sealed class VulkanTransformerModelMoeKQuantRoutedForwardTests : IDisposa
             QuantizationType.Q4_K => (k / Q4KFixture.Q4KGroupSize) * Q4KFixture.Q4KBlockBytes,
             QuantizationType.Q5_K => (k / Q5KFixture.Q5KGroupSize) * Q5KFixture.Q5KBlockBytes,
             QuantizationType.Q6_K => (k / Q6KFixture.Q6KGroupSize) * Q6KFixture.Q6KBlockBytes,
+            QuantizationType.Q4_0 => (k / 32) * 18,
+            QuantizationType.Q4_1 => (k / 32) * 20,
+            QuantizationType.MXFP4 => (k / 32) * 17,
             _ => throw new NotSupportedException($"Unsupported routed quant type for this fixture: {qt}"),
         };
         var all = new byte[(long)numExperts * m * rowBytes];
@@ -626,6 +634,8 @@ public sealed class VulkanTransformerModelMoeKQuantRoutedForwardTests : IDisposa
             float[] f32 = Q4KFixture.RandomFloats(rng, m * k, range: 0.1f);
             byte[] q = qt switch
             {
+                QuantizationType.Q4_0 or QuantizationType.Q4_1 or QuantizationType.MXFP4
+                    => RandomLegacyBlocks(qt, m * (k / 32), rng),
                 QuantizationType.Q4_K => Q4KFixture.QuantizeRows(f32, m, k),
                 QuantizationType.Q5_K => Q5KFixture.QuantizeRows(f32, m, k),
                 QuantizationType.Q6_K => Q6KFixture.QuantizeRows(f32, m, k),
@@ -634,6 +644,39 @@ public sealed class VulkanTransformerModelMoeKQuantRoutedForwardTests : IDisposa
             Buffer.BlockCopy(q, 0, all, e * m * rowBytes, q.Length);
         }
         b.AddTensor(name, [k, m, numExperts], (uint)qt, all);
+    }
+
+    /// <summary>
+    /// Random but well-scaled blocks for the 32-element formats (Q4_0 / Q4_1 / MXFP4). CPU and Vulkan read the
+    /// same bytes, so parity does not need a real quantizer — only magnitudes (~0.1) that keep a chained forward finite.
+    /// </summary>
+    private static byte[] RandomLegacyBlocks(QuantizationType qt, int blocks, Random rng)
+    {
+        int bb = qt switch { QuantizationType.Q4_0 => 18, QuantizationType.Q4_1 => 20, _ => 17 };
+        var o = new byte[blocks * bb];
+        for (int i = 0; i < blocks; i++)
+        {
+            int p = i * bb;
+            int qs;
+            if (qt == QuantizationType.Q4_0)
+            {
+                BitConverter.TryWriteBytes(o.AsSpan(p, 2), (Half)(0.01f + 0.01f * (float)rng.NextDouble()));
+                qs = p + 2;
+            }
+            else if (qt == QuantizationType.Q4_1)
+            {
+                BitConverter.TryWriteBytes(o.AsSpan(p, 2), (Half)(0.01f + 0.01f * (float)rng.NextDouble()));
+                BitConverter.TryWriteBytes(o.AsSpan(p + 2, 2), (Half)(-0.08f * (float)rng.NextDouble()));
+                qs = p + 4;
+            }
+            else
+            {
+                o[p] = 121; // E8M0: 2^(121-127) = 1/64; FP4 max 6 -> ~0.094
+                qs = p + 1;
+            }
+            rng.NextBytes(o.AsSpan(qs, 16));
+        }
+        return o;
     }
 
     private static void AddF32Tensor(GgufTestData b, string name, int[] shape, Random rng,
