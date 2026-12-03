@@ -88,6 +88,29 @@ public static unsafe class PeftAdapterLoader
     /// all apply-side code are unchanged. See <c>FactorizeParamWrapperPair</c> for the
     /// stacked layout semantics (A expert-major, B expert-minor, fused gate‖up split).
     /// </summary>
+    /// <summary>
+    /// OVHcloud Olala LoRA tensors (#2166), used only when the base config is Olala: <c>model.layers.N.mixer.{in_proj,in_proj_dyn,c_q,W_A_k,W_A_v,W_B_k,W_B_v,shift_proj_k,shift_proj_v,lambda_proj}</c>,
+    /// the block-level <c>mixer_proj</c> and <c>gate_proj</c>, and <c>mlp.{moe_gate,down_proj,up_proj,shared_experts.fc_1,shared_experts.fc_2}</c>, mapped to the GGUF-named sites of <see cref="OlalaLoraSites"/>.
+    /// No row permutation is needed for <c>in_proj</c>: the HF module views its output as <c>[heads, 2*headdim+3]</c> (<c>modeling_olala.py</c>, <c>OlalaMamba3Mimo.forward</c>: <c>per_head = zxdtAtrap.view(..., nheads, 2*headdim+3)</c>),
+    /// the very per-head interleave the GGUF stores (the converter applies no reorder), so the factors are used as they are. The routed experts are two fused 3-D parameters (<c>mlp.experts.experts</c> /
+    /// <c>output_experts</c>) that module-targeted PEFT cannot name: they are not mapped (the loader reports them as unrecognised) and expert adapters are built programmatically.
+    /// </summary>
+    private static readonly Regex OlalaPathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?model\.layers\.(?<layer>\d+)\.(?<mod>mixer\.(?:in_proj|in_proj_dyn|c_q|W_A_k|W_A_v|W_B_k|W_B_v|shift_proj_k|shift_proj_v|lambda_proj)|mixer_proj|gate_proj|mlp\.(?:moe_gate|down_proj|up_proj|shared_experts\.fc_1|shared_experts\.fc_2))\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>The runtime site name of an Olala PEFT module (the <c>mod</c> group of <see cref="OlalaPathRegex"/>).</summary>
+    internal static string OlalaSiteName(string mod) => mod switch
+    {
+        "mixer.in_proj" => OlalaLoraSites.SsmIn, "mixer.in_proj_dyn" => OlalaLoraSites.SsmInDyn, "mixer_proj" => OlalaLoraSites.AttnOutput,
+        "mixer.c_q" => OlalaLoraSites.AttnQ, "mixer.W_A_k" => OlalaLoraSites.AttnWaK, "mixer.W_A_v" => OlalaLoraSites.AttnWaV,
+        "mixer.W_B_k" => OlalaLoraSites.AttnWbK, "mixer.W_B_v" => OlalaLoraSites.AttnWbV,
+        "mixer.shift_proj_k" => OlalaLoraSites.AttnShiftK, "mixer.shift_proj_v" => OlalaLoraSites.AttnShiftV, "mixer.lambda_proj" => OlalaLoraSites.AttnLambda, "gate_proj" => OlalaLoraSites.AttnGate,
+        "mlp.moe_gate" => OlalaLoraSites.Router, "mlp.down_proj" => OlalaLoraSites.LatentDown, "mlp.up_proj" => OlalaLoraSites.LatentUp,
+        "mlp.shared_experts.fc_1" => OlalaLoraSites.SharedUp, "mlp.shared_experts.fc_2" => OlalaLoraSites.SharedDown,
+        _ => throw new ArgumentException($"Not an Olala module: {mod}", nameof(mod)),
+    };
+
     private static readonly Regex ParamWrapperExpertPathRegex = new(
         @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.)?layers\.(?<layer>\d+)\.experts(?<inner>\.base_layer)?\.lora_(?<which>A|B)(?:\.default)?\.weight$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -150,7 +173,7 @@ public static unsafe class PeftAdapterLoader
         try
         {
             using var safetensors = SafetensorsFile.Open(safetensorsPath);
-            LoadTensors(safetensors, adapter, meta.Rank, meta.TargetParameters, preserveSourceDType);
+            LoadTensors(safetensors, adapter, meta.Rank, meta.TargetParameters, preserveSourceDType, olala: baseConfig?.Architecture == DotLLM.Core.Configuration.Architecture.Olala);
 
             if (baseConfig is not null && !adapter.IsCompatible(baseConfig))
             {
@@ -172,7 +195,7 @@ public static unsafe class PeftAdapterLoader
     }
 
     private static void LoadTensors(SafetensorsFile file, LoraAdapter adapter, int rank,
-                                    IReadOnlyList<string> targetParameters, bool preserveSourceDType = false)
+                                    IReadOnlyList<string> targetParameters, bool preserveSourceDType = false, bool olala = false)
     {
         // Group tensors by (layer, proj, region) so we can validate that A and B
         // arrive in matched pairs. Per PEFT convention the writer typically
@@ -203,8 +226,17 @@ public static unsafe class PeftAdapterLoader
             string which; // "A" or "B"
             LoraRegion region;
 
-            var match = ProjectionPathRegex.Match(tensor.Name);
-            if (match.Success)
+            var olalaMatch = olala ? OlalaPathRegex.Match(tensor.Name) : System.Text.RegularExpressions.Match.Empty;
+            var match = olalaMatch.Success ? System.Text.RegularExpressions.Match.Empty : ProjectionPathRegex.Match(tensor.Name);
+            if (olalaMatch.Success)
+            {
+                // OVHcloud Olala (#2166): HF module names of OlalaForCausalLM (verified against the OVHaiLLM/Olala-v1.0-mini-7A1B safetensors header); checked first because mlp.up_proj / mlp.down_proj are the LATENT projections here.
+                layer = int.Parse(olalaMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                proj = OlalaSiteName(olalaMatch.Groups["mod"].Value);
+                which = olalaMatch.Groups["which"].Value;
+                region = LoraRegion.Any;
+            }
+            else if (match.Success)
             {
                 layer = int.Parse(match.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
                 proj = match.Groups["proj"].Value;

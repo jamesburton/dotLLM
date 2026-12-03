@@ -49,6 +49,13 @@ public static unsafe class GgufLoraAdapterLoader
         _ => null,
     };
 
+    /// <summary>
+    /// Olala (#1984, <see cref="OlalaLoraSites"/>): the runtime site names ARE the GGUF tensor names (<c>ssm_in</c>, <c>attn_q</c>, <c>ffn_gate_inp</c>, ...), so the mapping is the identity for every dense site.
+    /// A routed-expert adapter has no GGUF spelling here (the experts are a fused 3-D tensor, <c>ffn_up_exps</c>, and the runtime sites are per expert, <c>ffn_up_exps.{j}</c>): the fused tensor is reported as unsupported.
+    /// </summary>
+    internal static string? MapSiteOlala(string site)
+        => site.IndexOf('.', StringComparison.Ordinal) < 0 && OlalaLoraSites.Classify(site) != OlalaLoraSites.SiteKind.None ? site : null;
+
     /// <summary>Loads the adapter GGUF at <paramref name="path"/>.</summary>
     /// <exception cref="NotSupportedException">The file is not a LoRA adapter, targets the vision tower or an unsupported tensor, or mixes ranks.</exception>
     /// <param name="name">Adapter name.</param>
@@ -90,7 +97,7 @@ public static unsafe class GgufLoraAdapterLoader
             if (!stem.StartsWith("blk.", StringComparison.Ordinal)) { unsupported.Add(n); continue; }
             int dot = stem.IndexOf('.', 4);
             if (dot < 0 || !int.TryParse(stem.AsSpan(4, dot - 4), out int layer)) { unsupported.Add(n); continue; }
-            string? proj = MapSite(stem[(dot + 1)..]);
+            string? proj = baseConfig?.Olala is not null ? MapSiteOlala(stem[(dot + 1)..]) : MapSite(stem[(dot + 1)..]);
             if (proj is null) { unsupported.Add(n); continue; }
             var key = (layer, proj);
             pairs.TryGetValue(key, out var cur);
