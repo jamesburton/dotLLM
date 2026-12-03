@@ -105,7 +105,7 @@ public static unsafe class PeftAdapterLoader
     /// stacked layout semantics (A expert-major, B expert-minor, fused gate‖up split).
     /// </summary>
     private static readonly Regex ParamWrapperExpertPathRegex = new(
-        @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.|language_model\.)?layers\.(?<layer>\d+)\.experts(?<inner>\.base_layer)?\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.|language_model\.)?layers\.(?<layer>\d+)\.(?:mlp\.)?experts(?<inner>\.base_layer)?\.lora_(?<which>A|B)(?:\.default)?\.weight$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <summary>
@@ -369,7 +369,7 @@ public static unsafe class PeftAdapterLoader
                     $"PEFT adapter is missing ParamWrapper lora_B for layer={wLayer} region={wRegion} "
                     + $"inner={innerWrapper} (only lora_A was found).");
 
-            FactorizeParamWrapperPair(file, adapter, rank, targetParameters, wLayer, wRegion, wPair);
+            FactorizeParamWrapperPair(file, adapter, rank, targetParameters, wLayer, wRegion, wPair, baseConfig);
         }
 
         foreach (var ((layer, proj, region), pair) in pending)
@@ -575,7 +575,7 @@ public static unsafe class PeftAdapterLoader
     /// </remarks>
     private static void FactorizeParamWrapperPair(SafetensorsFile file, LoraAdapter adapter, int rank,
                                                   IReadOnlyList<string> targetParameters,
-                                                  int layer, LoraRegion region, PendingPair pair)
+                                                  int layer, LoraRegion region, PendingPair pair, ModelConfig? baseConfig = null)
     {
         if (pair.ATensor.Shape.Length != 2 || pair.BTensor.Shape.Length != 2)
             throw new InvalidDataException(
@@ -595,33 +595,42 @@ public static unsafe class PeftAdapterLoader
                 + $"is not a multiple of adapter_config.r={rank}.");
         int numExperts = rTimesE / rank;
 
-        // Shape-based parameter disambiguation (the key carries no parameter
-        // name). gate_up_proj: in=hidden > out=2*inter. down_proj: in=inter <
-        // out=hidden. Equal dims cannot be told apart — reject explicitly
-        // rather than guessing.
+        // Which fused parameter this pair is (the serialized key carries no parameter name; #2143):
+        //   1. the base config, when given, is authoritative: gate_up_proj is [hidden -> 2*moeIntermediate], down_proj is [moeIntermediate -> hidden]
+        //      (exact, so it is right whatever hidden / intermediate ratio the model has);
+        //   2. else adapter_config.json target_parameters, when this layer's module declares exactly one of the two parameters;
+        //   3. else the shape heuristic in > out => gate_up_proj, which is WRONG whenever hidden < 2 * intermediate (gate_up then has out > in and reads as down_proj) - last resort, only for a
+        //      pair that declares both parameters and comes with no config.
         bool isGateUp;
-        if (inDim > outDim) isGateUp = true;
-        else if (inDim < outDim) isGateUp = false;
+        if (baseConfig?.Moe is { } moeCfg)
+        {
+            int h = baseConfig.HiddenSize, mi = moeCfg.MoeIntermediateSize;
+            bool guShape = inDim == h && outDim == 2 * mi, dnShape = inDim == mi && outDim == h;
+            if (guShape == dnShape)
+                throw new InvalidDataException(
+                    $"PEFT ParamWrapper pair at layer={layer} region={region} (in={inDim}, out={outDim}) matches "
+                    + (guShape ? "both" : "neither")
+                    + $" of gate_up_proj ({h} -> {2 * mi}) and down_proj ({mi} -> {h}) of the base model.");
+            isGateUp = guShape;
+        }
         else
-            throw new NotSupportedException(
-                $"PEFT ParamWrapper pair at layer={layer} region={region} has in_features == out_features "
-                + $"({inDim}); the fused parameter cannot be inferred from shapes.");
+        {
+            bool declaresGateUp = DeclaresFused(targetParameters, layer, "gate_up_proj"), declaresDown = DeclaresFused(targetParameters, layer, "down_proj");
+            if (declaresGateUp != declaresDown) isGateUp = declaresGateUp;
+            else if (inDim > outDim) isGateUp = true;
+            else if (inDim < outDim) isGateUp = false;
+            else
+                throw new NotSupportedException(
+                    $"PEFT ParamWrapper pair at layer={layer} region={region} has in_features == out_features "
+                    + $"({inDim}); the fused parameter cannot be inferred from shapes.");
+        }
 
         string paramName = isGateUp ? "gate_up_proj" : "down_proj";
-        if (targetParameters.Count > 0)
-        {
-            string expectedSuffix = $"layers.{layer}.experts.{paramName}";
-            bool declared = false;
-            foreach (var tp in targetParameters)
-            {
-                if (tp.EndsWith(expectedSuffix, StringComparison.Ordinal)) { declared = true; break; }
-            }
-            if (!declared)
-                throw new InvalidDataException(
-                    $"PEFT ParamWrapper pair at layer={layer} region={region} was shape-inferred as "
-                    + $"'{paramName}' (in={inDim}, out={outDim}) but adapter_config.json target_parameters "
-                    + $"declares no '...{expectedSuffix}' entry.");
-        }
+        if (targetParameters.Count > 0 && !DeclaresFused(targetParameters, layer, paramName))
+            throw new InvalidDataException(
+                $"PEFT ParamWrapper pair at layer={layer} region={region} was inferred as "
+                + $"'{paramName}' (in={inDim}, out={outDim}) but adapter_config.json target_parameters "
+                + $"declares no '...layers.{layer}.[mlp.]experts.{paramName}' entry.");
 
         int inter = outDim;
         if (isGateUp)
@@ -671,6 +680,16 @@ public static unsafe class PeftAdapterLoader
             if (bStack is not null) System.Runtime.InteropServices.NativeMemory.AlignedFree(bStack);
             System.Runtime.InteropServices.NativeMemory.AlignedFree(aStack);
         }
+    }
+
+    /// <summary>True when <paramref name="targetParameters"/> names <c>layers.{layer}.[mlp.]experts.{param}</c> (DiffusionGemma <c>layers.N.experts.*</c> or Qwen3.5 <c>layers.N.mlp.experts.*</c>).</summary>
+    private static bool DeclaresFused(IReadOnlyList<string> targetParameters, int layer, string param)
+    {
+        foreach (var tp in targetParameters)
+            if (tp.EndsWith($"layers.{layer}.experts.{param}", StringComparison.Ordinal)
+                || tp.EndsWith($"layers.{layer}.mlp.experts.{param}", StringComparison.Ordinal))
+                return true;
+        return false;
     }
 
     /// <summary>
