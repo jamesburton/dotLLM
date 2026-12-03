@@ -374,6 +374,31 @@ public sealed class VulkanQwen4ExpLoraTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Decode throughput with and without an adapter on the synthetic Q4_K 256-wide checkpoint (the fused single-token MoE chain is bypassed while an adapter is active, so this is the
+    /// cost of that bypass plus the delta dispatches). Reports only: a synthetic 8-layer model is launch-bound, so the ratio is an upper bound on the relative cost, not a model figure.
+    /// </summary>
+    [SkippableFact]
+    public void DecodeThroughput_WithAndWithoutAnAdapter_IsReported()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var kit = Kit();
+        using var rig = Rig(spvDir, geo: Qwen4ExpRandomGguf.KQuant256 with { Layers = 8 }, quant: Q4eQuant.KQuant);
+        var ad = kit.Adapter("bench", Q4eLoraKit.Sites(rig.Config, seed: 51, ExpertLayers));
+        var ids = Ids(16, rig.Config.VocabSize);
+        double Run(ILoraAdapter? a, int steps)
+        {
+            Vk(rig, ids, 0, a);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < steps; i++) Vk(rig, [12 + i % 50], ids.Length + i, a);
+            return steps / sw.Elapsed.TotalSeconds;
+        }
+        Run(null, 8); Run(ad, 8);   // warm both routes
+        double b1 = Run(null, 64), a1 = Run(ad, 64), b2 = Run(null, 64), a2 = Run(ad, 64);
+        _out.WriteLine($"decode tok/s base {b1:F1} / {b2:F1}, adapter {a1:F1} / {a2:F1} (ratio {(a1 + a2) / (b1 + b2):F2})");
+        Assert.True(a1 > 0 && a2 > 0);
+    }
+
     // ─────────────────────────────── mutants ───────────────────────────────
 
     public static IEnumerable<object[]> Mutants() =>
@@ -499,7 +524,9 @@ public sealed class VulkanQwen4ExpLoraTests : IDisposable
             var plain = Vk(rig, ids, 0, null);
             using var st = rig.Vk.CreateMtpState()!;
             var withMtp = LastRow(rig.Vk.Forward(ids, Pos(T), -1, (IKvCache?)null, ad, st));
-            Assert.Equal(noMtp, withMtp);          // the 6-argument overload applies the adapter (it used to refuse) and the head absorb does not change the logits
+            float mtpGap = RelL2(noMtp, withMtp);   // the 6-argument overload applies the adapter (it used to refuse); the head absorb leaves the logits within ULP-level noise
+            _out.WriteLine($"logits with vs without the MTP absorb under the adapter: {mtpGap:E3}");
+            Assert.True(mtpGap < 1e-5f, $"MTP absorb moved the adapter logits by {mtpGap:E3}");
             Assert.NotEqual(plain, withMtp);
 
             // the draft head is the base model's on both backends: same draft logits after the same adapter-applied trunk
