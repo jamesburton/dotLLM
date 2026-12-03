@@ -522,6 +522,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
              or "in_proj_qkv" or "in_proj_z" or "in_proj_a" or "in_proj_b" or "out_proj"   // Qwen3.5 hybrid Gated DeltaNet sites (#2097)
              or "q_a_proj" or "q_b_proj" or "kv_a_proj_with_mqa" or "kv_b_proj"
              or "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj" or "mlp.shared_expert.down_proj"   // Qwen3.5 MoE hybrid shared expert (#2121); a model with no hook refuses them at admission
+             or "mlp.gate" or "mlp.shared_expert_gate"   // Qwen3.5 MoE hybrid router and shared-expert gate vector (#2131); a model with no hook refuses them at admission (an un-uploaded site would be silently dropped)
              || proj.StartsWith("mlp.experts.", StringComparison.Ordinal);
 
     /// <summary>
