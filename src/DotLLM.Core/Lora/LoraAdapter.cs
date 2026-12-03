@@ -230,6 +230,15 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
             if (hybrid && !gdnLayer && proj == "q_proj")
                 return w.InputDim == baseConfig.HiddenSize && w.OutputDim == 2 * qOut;
 
+            // Mamba-3 (#2164): the only adaptable projections are the per-layer in_proj (hidden -> fused d_in_proj) and out_proj (d_inner -> hidden).
+            if (baseConfig.Mamba3Config is { } m3)
+                return proj switch
+                {
+                    "in_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == m3.InputProjectionDim,
+                    "out_proj" => w.InputDim == m3.DInner && w.OutputDim == baseConfig.HiddenSize,
+                    _ => false,
+                };
+
             // Validate the projection's input/output dimensions match the
             // base model's per-projection shape.
             switch (proj)

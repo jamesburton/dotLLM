@@ -130,7 +130,7 @@ naming the model; **None** = the model has no implementation on that backend):
 | Liquid LFM2-MoE (`Lfm2Moe`) | applies | **refuses** | **refuses** |
 | Liquid LFM3 | **refuses** | None | **refuses** |
 | Nemotron-H and Nemotron-H MoE | **refuses** | **refuses** | **refuses** |
-| Mamba-3 | **refuses** | **refuses** | **refuses** |
+| Mamba-3 (`Mamba3TransformerModel`, `CudaMamba3TransformerModel`, `VulkanMamba3TransformerModel`, `Mamba3Lora`, #2164) | applies `in_proj` and `out_proj` of every layer (SISO and MIMO, `ForwardBatch`) | applies the same sites (F16 factors, fused delta kernel; build-verified, RTX 3060 run pending) | applies the same sites (rank <= 32) |
 | OVHcloud Olala | **refuses** | None | **refuses** |
 | Inkling 2 | **refuses** | None | **refuses** |
 | Qwen3.5 dense hybrid on a `--gpu-layers N` CUDA/CPU split (`HybridQwen3HybridDenseTransformerModel`) | None | **refuses** (run the model on one device) | None |
@@ -171,6 +171,23 @@ the adapter. Verified on the CPU by merging the adapter into the F32 weights of 
 2. Vulkan Gemma 4 refuses (no hook in its recorders).
 3. Admission is per site on all three dense hosts: the CPU model refuses any projection name without an apply site (a shared-expert target, for one, which `MoeSwiGluMlp` used to skip silently),
    the Vulkan model also checks layer layout, expert index and expert shape, and the absorbed-MLA `kv_b_proj` refusal at admission, so a server request gets 400 and the CLI one line instead of a mid-forward failure.
+
+## Mamba-3 (CPU, CUDA and Vulkan; #2164)
+
+The site contract is `Mamba3Lora`: the two linear maps of every layer, scale `alpha / rank`, delta added after the base GEMM (this architecture has no per-tensor output scale).
+
+| Target | Adapter site name | Where the delta joins |
+|---|---|---|
+| fused input projection (z, x, B, C, dt, lambda, theta; SISO and MIMO alike) | `in_proj` (`d_model -> d_in_proj`) | the GEMM output, before the split, the dt softplus, the B / C norms, data-dependent RoPE, the trapezoid gates and the scan |
+| output projection | `out_proj` (`d_inner -> d_model`) | the block output; its input is the scan output after the D skip and the z gate |
+
+Anything else (norms, B / C norm and bias, D, dt_bias, the MIMO per-rank weights, the embeddings, the LM head), a wrong layer index, a region-scoped entry and a factor shape that differs from the base projection are refused whole before any compute (`LoraNotSupportedException`, naming every site). PEFT names were verified against the safetensors header of `ib-ssm/mamba3-370M-10BT` (`backbone.layers.N.mixer.in_proj.weight` `[4480, 1024]`, `out_proj.weight` `[1024, 2048]`; no other linear tensor in a layer), so the loader maps `backbone.layers.N.mixer.{in_proj,out_proj}.lora_{A,B}.weight`. There is no Mamba-3 GGUF convention on any backend, so a GGUF adapter has no site names to map and the loader rejects it (`NotSupportedException`).
+
+**Recurrent state is bound to the adapter that advanced it** (`RecurrentAdapterBinding`, on `Mamba3State`, `CudaMamba3StateCache`, `VulkanMamba3State`): a state advanced under one adapter, or under the base model, refuses to be continued under any other (`InvalidOperationException`, before any compute, state untouched) until it is reset. Identity is the concrete adapter instance plus its effective alpha, so a per-request `ScaledLoraAdapter` re-wrap at the same weight is the same identity. The CPU and CUDA models own no state (a forward without a state container uses a fresh ephemeral one); the Vulkan model-owned state is bound too, and a position-0 uncached forward starts a new sequence as before. The engine additionally files and restores no recurrent prefix checkpoint for an adapter request (`TextGenerator`), and a generation session refuses a model served with an adapter variant.
+
+**CUDA** (`CudaMamba3TransformerModel.Lora.cs`) stages F16 factors (`CudaLoraWeightsF16`) and runs the fused low-rank kernel (`LaunchLoraDeltaF16`, F32 stage-1 tmp by default, `DOTLLM_LORA_TMP=bf16` opts in) through the shared `CudaMoeLoraHook.ApplySite`, after the F32 `in_proj` GEMM (before the host split / scan) and the `out_proj` GEMM. **Vulkan** (`VulkanMamba3TransformerModel.Lora.cs`) uses the dense hybrid's machinery: F16 factors by default (`DOTLLM_VK_LORA_FACTORS`), `alpha / rank` folded into `B`, the fused two-dispatch delta kernel recorded right after the `in_proj` / `out_proj` matmul in the same command buffer (so a quantised in_proj / out_proj overlay stays packed), F32 tmp by default; rank above 32 is refused at admission (the fused shader's limit).
+
+Verified on the CPU by merging the adapter into the F32 in_proj / out_proj weights of an identical model (`Mamba3LoraTests`: each site group and all sites on both layers, SISO and MIMO, prefill and prefill + decode over a persistent state, null / zero-scale bit identity, state binding, `ForwardBatch`, refusals, PEFT mapping, mutants skip-in / skip-out / wrong-layer / unscaled that must each fail); Vulkan against the merged Vulkan model and the CPU model (`VulkanMamba3LoraTests`); CUDA against the CPU model (`CudaMamba3LoraTests`, run on the RTX 3060).
 
 ## Qwen4-Exp CPU path (#845)
 

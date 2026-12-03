@@ -1,0 +1,197 @@
+using System.Runtime.InteropServices;
+using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Cuda;
+using DotLLM.Cuda.Architectures;
+using DotLLM.Models.Architectures;
+using DotLLM.Models.SafeTensors;
+using DotLLM.Tests.Unit.Models.Architectures;
+using Xunit;
+using Xunit.Abstractions;
+using F = DotLLM.Tests.Unit.Models.Architectures.Mamba3LoraFixture;
+
+namespace DotLLM.Tests.Unit.Cuda;
+
+/// <summary>
+/// Runtime LoRA on the CUDA Mamba-3 host (#2164): the CUDA mirror of <c>Mamba3LoraTests</c>, on the same two-layer SISO and MIMO fixtures (<see cref="Mamba3LoraFixture"/>). The CPU model (itself checked against
+/// merged weights by that suite) is the oracle; every adapter is built with F16-narrowed factors, exactly what the device holds, so the two run the SAME values and differ only by accumulation order.
+/// Covers each site group, all sites, both stage-1 tmp modes, zero-scale identity, the hook mutants (skip all, skip non-expert, wrong layer, dropped scale) which must each fail parity, admission,
+/// <c>ForwardBatch</c> and the state-to-adapter binding. The CUDA model returns the last token's logits only.
+/// <b>Not run on the dev host (no NVIDIA GPU): the RTX 3060 run is the evidence.</b>
+/// </summary>
+[Trait("Category", "GPU")]
+[Collection(CudaCollection.Name)]
+public sealed unsafe class CudaMamba3LoraTests : IDisposable
+{
+    private const float AbsTol = 2e-3f, EffectFrac = 0.003f, BfEffectFrac = 0.02f, MutantFrac = 0.05f, EffectMin = 1e-3f;
+    private readonly ITestOutputHelper _out;
+    private readonly List<string> _files = [];
+    public CudaMamba3LoraTests(ITestOutputHelper output) => _out = output;
+    public void Dispose() { foreach (string f in _files) try { File.Delete(f); } catch (IOException) { } }
+
+    public static IEnumerable<object[]> Shapes() => [[false], [true]];
+
+    private static bool Cuda() => OperatingSystem.IsWindows()
+        ? NativeLibrary.TryLoad("nvcuda.dll", out nint h) && Free(h) && DeviceOk()
+        : NativeLibrary.TryLoad("libcuda.so.1", out nint h2) && Free(h2) && DeviceOk();
+    private static bool Free(nint h) { NativeLibrary.Free(h); return true; }
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static bool DeviceOk() => CudaDevice.IsAvailable();
+
+    private static string? Ptx()
+    {
+        foreach (var d in new[] { Path.Combine(AppContext.BaseDirectory, "ptx"), Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "native", "ptx") })
+        {
+            string full = Path.GetFullPath(d);
+            if (Directory.Exists(full) && Directory.GetFiles(full, "*.ptx").Length > 0) return full;
+        }
+        return null;
+    }
+
+    private string Fixture(F.Shape s)
+    {
+        string p = Path.Combine(Path.GetTempPath(), $"dotllm-cudam3lora-{Environment.ProcessId}-{Guid.NewGuid():N}.safetensors");
+        _files.Add(p);
+        F.WriteFixture(s, p);
+        return p;
+    }
+
+    private static float MaxDiff(float[] a, float[] b) { Assert.Equal(a.Length, b.Length); float m = 0; for (int i = 0; i < a.Length; i++) m = MathF.Max(m, MathF.Abs(a[i] - b[i])); return m; }
+    private static float[] Copy(ITensor t) => new ReadOnlySpan<float>((void*)t.DataPointer, (int)(t.Shape[0] * t.Shape[1])).ToArray();
+    private static int[] Pos => Enumerable.Range(0, F.Prompt.Length).ToArray();
+
+    private static float[] Cpu(F.Shape s, string path, ILoraAdapter? adapter)
+    {
+        using var sf = SafetensorsFile.Open(path);
+        using var m = Mamba3TransformerModel.FromLoadedWeights(F.Config(s), F.LoadWeights(s, sf), sf);
+        using ITensor r = ((IModel)m).Forward(F.Prompt, Pos, -1, null, adapter);
+        return Copy(r)[^F.Vocab..];
+    }
+
+    private static CudaMamba3TransformerModel Build(F.Shape s, string path, out SafetensorsFile sf)
+    {
+        sf = SafetensorsFile.Open(path);
+        return CudaMamba3TransformerModel.LoadFromSafetensors(sf, F.Config(s), 0, Ptx());
+    }
+
+    private static IEnumerable<(int, string)> Sites(string group) => F.AllSites().Where(x => group == "*" || x.Item2 == group);
+
+    /// <summary>Runs the prompt on a fresh CUDA model; <paramref name="configure"/> runs first (mutants, tmp mode), <paramref name="inspect"/> after (applied-site counts).</summary>
+    private static float[] Gpu(F.Shape s, string path, ILoraAdapter? adapter, Action<CudaMamba3TransformerModel>? configure = null, Action<CudaMamba3TransformerModel>? inspect = null)
+    {
+        using var model = Build(s, path, out var sf);
+        using (sf)
+        {
+            configure?.Invoke(model);
+            using ITensor r = ((IModel)model).Forward(F.Prompt, Pos, -1, null, adapter);
+            var o = Copy(r);
+            inspect?.Invoke(model);
+            return o;
+        }
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(Shapes))]
+    public void EverySiteGroup_MatchesTheCpuModel_AndMovesTheLogits(bool mimo)
+    {
+        Skip.IfNot(Cuda() && Ptx() is not null, "no CUDA device / PTX");
+        var s = F.S(mimo); string path = Fixture(s);
+        float[] baseLogits = Gpu(s, path, null);
+        foreach (string g in new[] { "in_proj", "out_proj", "*" })
+        {
+            using var ad = F.Adapter(s, g, Sites(g), narrowToF16: true);
+            float[] a = Gpu(s, path, ad, inspect: m => Assert.Equal((long)Sites(g).Count(), m.StagedLoraHook!.AppliedSites));
+            float[] c = Cpu(s, path, ad);
+            float effect = MaxDiff(a, baseLogits), err = MaxDiff(a, c);
+            _out.WriteLine($"mimo={mimo} {g}: effect {effect:G4}, CUDA-vs-CPU {err:G3}");
+            Assert.True(effect > EffectMin, $"{g}: the adapter must move the logits (effect {effect})");
+            Assert.True(err < AbsTol + EffectFrac * effect, $"{g}: CUDA runtime LoRA differs from the CPU model by {err}");
+        }
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(Shapes))]
+    public void Bf16Tmp_StaysWithinItsBound(bool mimo)
+    {
+        Skip.IfNot(Cuda() && Ptx() is not null, "no CUDA device / PTX");
+        var s = F.S(mimo); string path = Fixture(s);
+        float[] baseLogits = Gpu(s, path, null);
+        using var ad = F.Adapter(s, "bf", F.AllSites(), narrowToF16: true);
+        float[] a = Gpu(s, path, ad, configure: m => m.LoraTmpBf16Override = true);
+        float effect = MaxDiff(Cpu(s, path, ad), baseLogits), err = MaxDiff(a, Cpu(s, path, ad));
+        _out.WriteLine($"mimo={mimo} BF16 tmp: effect {effect:G4}, CUDA-vs-CPU {err:G3}");
+        Assert.True(err < AbsTol + BfEffectFrac * effect);
+    }
+
+    public static IEnumerable<object[]> Mutants() =>
+        new[] { false, true }.SelectMany(m => new[] { CudaMoeLoraHook.Mutant.SkipAll, CudaMoeLoraHook.Mutant.SkipNonExpert, CudaMoeLoraHook.Mutant.WrongLayer, CudaMoeLoraHook.Mutant.DropScale }
+            .Select(x => new object[] { m, x.ToString() }));
+
+    [SkippableTheory]
+    [MemberData(nameof(Mutants))]
+    public void Mutant_FailsTheCpuParity(bool mimo, string mutant)
+    {
+        Skip.IfNot(Cuda() && Ptx() is not null, "no CUDA device / PTX");
+        var s = F.S(mimo); string path = Fixture(s);
+        using var ad = F.Adapter(s, "m", F.AllSites(), narrowToF16: true);
+        float[] baseLogits = Gpu(s, path, null), cpu = Cpu(s, path, ad);
+        float effect = MaxDiff(cpu, baseLogits);
+        float[] bad = Gpu(s, path, ad, configure: m => m.LoraMutation = Enum.Parse<CudaMoeLoraHook.Mutant>(mutant));
+        float err = MaxDiff(bad, cpu);
+        _out.WriteLine($"mimo={mimo} {mutant}: effect {effect:G4}, mutant error {err:G3} (bound {AbsTol + EffectFrac * effect:G3}, mutant must exceed {MutantFrac * effect:G3})");
+        Assert.True(err > AbsTol + EffectFrac * effect && err > MutantFrac * effect, $"{mutant} survived");
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(Shapes))]
+    public void ZeroScale_IsBitIdentical_AndAdmissionRefusesWhatCannotBeApplied(bool mimo)
+    {
+        Skip.IfNot(Cuda() && Ptx() is not null, "no CUDA device / PTX");
+        var s = F.S(mimo); string path = Fixture(s);
+        float[] b = Gpu(s, path, null);
+        using var zero = F.Adapter(s, "z", F.AllSites(), alpha: 0f, narrowToF16: true);
+        float[] z = Gpu(s, path, zero);
+        for (int i = 0; i < b.Length; i++) Assert.True(b[i] == z[i], $"zero-scale adapter changed logit {i}");
+        using var model = Build(s, path, out var sf);
+        using (sf)
+        {
+            var bad = new LoraAdapter("bad", F.Rank, F.Alpha, ["x"]);
+            bad.AddLayerWeights(0, "o_proj", new LoraLayerWeights(LoraAdapter.AllocAligned((long)s.Hidden * F.Rank), LoraAdapter.AllocAligned((long)F.Rank * s.Hidden), s.Hidden, s.Hidden));
+            using (bad) Assert.Contains("o_proj", Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(bad)).Message);
+            Assert.True(((IModel)model).SupportsRuntimeLora);
+        }
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(Shapes))]
+    public void ForwardBatch_AppliesEachRequestsAdapter_AndTheStateIsBoundToIt(bool mimo)
+    {
+        Skip.IfNot(Cuda() && Ptx() is not null, "no CUDA device / PTX");
+        var s = F.S(mimo); string path = Fixture(s);
+        using var ad = F.Adapter(s, "fb", F.AllSites(), narrowToF16: true);
+        using var other = F.Adapter(s, "other", F.AllSites(), seed: 99, narrowToF16: true);
+        float[] cpuAd = Cpu(s, path, ad), cpuBase = Cpu(s, path, null);
+        using var model = Build(s, path, out var sf);
+        using (sf)
+        {
+            var cfg = F.Config(s);
+            using var s1 = new CudaMamba3StateCache(cfg.Mamba3Config!, F.Layers);
+            using var s2 = new CudaMamba3StateCache(cfg.Mamba3Config!, F.Layers);
+            var outs = ((IModel)model).ForwardBatch(
+            [
+                new SequenceForwardRequest { TokenIds = F.Prompt, Positions = Pos, KvCache = null!, Adapter = ad, MambaState = s1 },
+                new SequenceForwardRequest { TokenIds = F.Prompt, Positions = Pos, KvCache = null!, Adapter = null, MambaState = s2 },
+            ], -1);
+            try
+            {
+                Assert.True(MaxDiff(Copy(outs[0]), cpuAd) < AbsTol + EffectFrac * MaxDiff(cpuAd, cpuBase), "ForwardBatch dropped or mis-applied request 0's adapter");
+                Assert.True(MaxDiff(Copy(outs[1]), cpuBase) < AbsTol, "ForwardBatch leaked request 0's adapter into request 1");
+            }
+            finally { foreach (var t in outs) t.Dispose(); }
+            Assert.Throws<InvalidOperationException>(() => model.ForwardWithAdapter([1], [F.Prompt.Length], -1, s1, null));
+            Assert.Throws<InvalidOperationException>(() => model.ForwardWithAdapter([1], [F.Prompt.Length], -1, s1, other));
+            Assert.Throws<InvalidOperationException>(() => model.ForwardWithAdapter([1], [F.Prompt.Length], -1, s2, ad));
+        }
+    }
+}

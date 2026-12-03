@@ -55,7 +55,7 @@ namespace DotLLM.Cuda.Architectures;
 /// <c>docs/ROADMAP.md</c> step 60f).
 /// </para>
 /// </remarks>
-public sealed unsafe class CudaMamba3TransformerModel : IModel
+public sealed unsafe partial class CudaMamba3TransformerModel : IModel
 {
     // #1848 / #1834: WDDM sysmem-fallback detector for this CUDA host. Created with the model object (baseline: this process's shared usage then,
     // so later growth past dedicated VRAM warns); polls in the background, never on the inference thread. No-op off Windows.
@@ -466,6 +466,7 @@ public sealed unsafe class CudaMamba3TransformerModel : IModel
                 $"CudaMamba3StateCache v_state layout mismatch: state has {state.VStateElementsPerLayer} "
                 + $"elements/layer, model expects {expectedV}.", nameof(state));
         _context.MakeCurrent();
+        state.AdapterBinding.Bind(_lora?.Source, nameof(CudaMamba3StateCache));   // a state advanced under one adapter (or the base model) is never continued by another (#2143)
         return ForwardCore(tokenIds, positions, deviceId, state, runChunkBoundary: true);
     }
 
@@ -481,13 +482,6 @@ public sealed unsafe class CudaMamba3TransformerModel : IModel
     {
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
-
-        // Refuse an adapter BEFORE touching the CUDA context (#2108): a refusal does no device work.
-        for (int i = 0; i < requests.Count; i++)
-        {
-            if (requests[i].Adapter is not null)
-                throw new DotLLM.Core.Lora.LoraNotSupportedException(typeof(CudaMamba3TransformerModel), "(no Mamba-3 LoRA path today, matching the CPU host).");
-        }
 
         _context.MakeCurrent();
 
@@ -507,7 +501,15 @@ public sealed unsafe class CudaMamba3TransformerModel : IModel
         for (int i = 0; i < requests.Count; i++)
         {
             var r = requests[i];
-            if (r.MambaState is null)
+            if (r.Adapter is not null)
+            {
+                if (r.MambaState is not null and not CudaMamba3StateCache)
+                    throw new ArgumentException(
+                        $"CudaMamba3TransformerModel requires a CudaMamba3StateCache; got {r.MambaState.GetType().Name}.",
+                        nameof(requests));
+                results[i] = ForwardWithAdapter(r.TokenIds.Span, r.Positions.Span, deviceId, r.MambaState as CudaMamba3StateCache, r.Adapter);
+            }
+            else if (r.MambaState is null)
             {
                 results[i] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache);
             }
@@ -681,6 +683,7 @@ public sealed unsafe class CudaMamba3TransformerModel : IModel
 
                 // in_proj GEMM (device): proj[seqLen, dInProj] = normOut[seqLen, hidden] @ inProj[dInProj, hidden]^T.
                 CudaGemm.LinearF32(_cublas.Handle, _normOut, lw.InProj, _projDevice, seqLen, hiddenSize, dInProj, s);
+                ApplyLoraSite(layer, "in_proj", _normOut, _projDevice, seqLen);   // runtime LoRA (#2164): after the base GEMM, before the host split / scan
                 _stream.Synchronize();
 
                 // 3-6.5. Host prep + data-RoPE + chunk-boundary correction + SSD scan +
@@ -789,6 +792,7 @@ public sealed unsafe class CudaMamba3TransformerModel : IModel
 
                 // 7. out_proj GEMM (device): blockOut[seqLen, hidden] = yScan[seqLen, dInner] @ outProj[hidden, dInner]^T.
                 CudaGemm.LinearF32(_cublas.Handle, _yScanDevice, lw.OutProj, _blockOut, seqLen, dInner, hiddenSize, s);
+                ApplyLoraSite(layer, "out_proj", _yScanDevice, _blockOut, seqLen);
 
                 // Residual add (device): hidden = residual + blockOut.
                 _kernels.LaunchAddF32(_residual, _blockOut, _hidden, seqLen * hiddenSize, s);
@@ -1129,6 +1133,7 @@ public sealed unsafe class CudaMamba3TransformerModel : IModel
         if (_disposed) return;
         _disposed = true;
         _context.MakeCurrent();
+        DisposeLora();
 
         foreach (var l in _layers)
         {

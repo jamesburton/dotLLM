@@ -1,0 +1,141 @@
+using DotLLM.Core.Attention;
+using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Models.Architectures;
+using DotLLM.Vulkan.Kernels;
+
+namespace DotLLM.Vulkan;
+
+/// <summary>
+/// Runtime LoRA for the Vulkan Mamba-3 host (#2164, epic #2143), matching the CPU <see cref="Mamba3TransformerModel"/> (site contract <see cref="Mamba3Lora"/>): the delta
+/// <c>y += (x B) A</c> (scale <c>alpha / rank</c> pre-folded into <c>B</c> at upload) runs as the fused two-dispatch LoRA-delta kernel in the same command buffer right after
+/// the <c>in_proj</c> matmul (before the host split / scan) and right after the <c>out_proj</c> matmul. The base in_proj / out_proj stay packed in whatever format they are
+/// resident in (no merge, no expansion). F16 factors by default (<c>DOTLLM_VK_LORA_FACTORS</c>), F32 stage-1 tmp by default (<c>DOTLLM_LORA_TMP=bf16</c> opts in); rank is
+/// limited to <see cref="LoraDeltaGemvFusedF32Kernel.MaxRank"/> by the fused shader and refused above it at admission, never half applied. A scale of 0 uploads <c>B = 0</c>.
+/// <para>
+/// <b>Recurrent state.</b> A state advanced under an adapter is conditioned on it. Every <see cref="VulkanMamba3State"/> (the model-owned one included) is bound to the adapter, or the base
+/// model, that first advanced it (<see cref="RecurrentAdapterBinding"/>); a forward that would continue it under a different adapter (or none) is refused until the state is reset
+/// (<see cref="ResetSequenceState"/>, or a position-0 uncached forward). The engine also files no recurrent prefix checkpoint for an adapter request.
+/// </para>
+/// </summary>
+public sealed partial class VulkanMamba3TransformerModel
+{
+    private string? _spvDir;
+    private VulkanLoraAdapter.FactorFormat? _loraDefaultFormat;
+    private VulkanLoraAdapterCache? _loraCache;
+    private VulkanLoraAdapter? _currentLora;
+    private ILoraAdapter? _activeAdapter;            // the adapter of the forward in flight (bound to the recurrent state that it advances)
+    private readonly LoraDeltaGemvFusedF32Kernel?[] _loraKernels = new LoraDeltaGemvFusedF32Kernel?[6];
+    private VulkanDevice.Buffer? _loraTmp;
+    private long _loraTmpBytes;
+    private ILoraAdapter? _loraValidated;
+    private ILoraAdapter? _loraCachesFor;
+    private static bool? s_loraTmpBf16Env;
+
+    /// <summary>Test seam (mutants): the deliberate defect to apply (default none).</summary>
+    internal enum LoraMutantVk { None, SkipIn, SkipOut, WrongLayer, ApplyTwice }
+
+    internal LoraMutantVk LoraMut { get; set; }
+
+    /// <summary>Test seam: the factor storage format for the next adapter upload (null = <c>DOTLLM_VK_LORA_FACTORS</c>, F16 by default).</summary>
+    internal VulkanLoraAdapter.FactorFormat? FactorFormatOverride { get; set; }
+
+    /// <summary>Test seam: store the stage-1 tmp as BF16 (true) or F32 (false); null follows <c>DOTLLM_LORA_TMP</c>.</summary>
+    internal bool? LoraTmpBf16Override { get; set; }
+
+    /// <summary>Device bytes of the factors of the adapter last used (test / reporting seam).</summary>
+    internal long LastLoraDeviceBytes { get; private set; }
+
+    /// <inheritdoc/>
+    public bool SupportsRuntimeLora => true;
+
+    private bool LoraTmpBf16 => LoraTmpBf16Override ?? (s_loraTmpBf16Env ??= VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")));
+
+    private bool Bf16TmpUsable(VulkanLoraAdapter.FactorFormat f) => LoraTmpBf16 && f != VulkanLoraAdapter.FactorFormat.F32 && _device.NumericFeatures.StorageBuffer16BitAccess;
+
+    private LoraDeltaGemvFusedF32Kernel LoraKernel(VulkanLoraAdapter.FactorFormat f)
+    {
+        int i = f == VulkanLoraAdapter.FactorFormat.F32 ? 0 : (int)f + 1;
+        bool tmp16 = Bf16TmpUsable(f);
+        if (tmp16) i += 3;
+        return _loraKernels[i] ??= LoraDeltaGemvFusedF32Kernel.TryCreate(_device, _spvDir ?? throw new InvalidOperationException("Vulkan Mamba-3 was built without a SPIR-V directory."), (int)f, tmp16)
+            ?? throw new NotSupportedException($"Vulkan LoRA ({f} factors) needs the lora_delta_* shaders, which are missing from this build.");
+    }
+
+    /// <inheritdoc/>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _loraValidated)) return;
+        Mamba3Lora.Validate(adapter, nameof(VulkanMamba3TransformerModel), Config.NumLayers, proj =>
+        {
+            ref readonly var lw = ref _weights.Layers[0];
+            return proj == "in_proj" ? (lw.InProjInputDim, lw.InProjOutputDim) : (lw.OutProjInputDim, lw.OutProjOutputDim);
+        });
+        if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
+            throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan fused LoRA-delta kernel's limit of {LoraDeltaGemvFusedF32Kernel.MaxRank}; run this adapter on the CPU or CUDA host.");
+        _loraValidated = adapter;
+    }
+
+    /// <summary>LoRA-aware forward on the model-owned recurrent state (#2164).</summary>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
+        => ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, mambaState: null, adapter);
+
+    /// <summary>Forward over an optional caller-owned recurrent state with an optional adapter, admitted whole before any state is touched.</summary>
+    public ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, IMambaState? mambaState, ILoraAdapter? adapter)
+    {
+        if (adapter is null)
+        {
+            _activeAdapter = null;
+            return Forward(tokenIds, positions, deviceId, kvCache, mambaState);
+        }
+        RequireAdapterAcceptable(adapter);
+        _loraCache ??= new VulkanLoraAdapterCache(_device);
+        int before = _loraCache.Count;
+        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()));
+        LoraKernel(vk.Format);
+        LastLoraDeviceBytes = vk.DeviceBytes;
+        bool changed = _loraCache.Count != before;
+        long neededBytes = (long)tokenIds.Length * vk.Rank * (Bf16TmpUsable(vk.Format) ? sizeof(ushort) : sizeof(float));
+        if (_loraTmp is null || _loraTmpBytes < neededBytes)
+        {
+            _loraTmp?.Dispose();
+            _loraTmp = _device.AllocateDeviceLocal(neededBytes);
+            _loraTmpBytes = neededBytes;
+            changed = true;
+        }
+        if (changed) { InvalidateKernelCaches(); foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = null; }   // a recycled buffer handle must not bind a stale set
+        if (!ReferenceEquals(_loraCachesFor, adapter)) { foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = adapter; }
+        _currentLora = vk;
+        _activeAdapter = adapter;
+        try { return Forward(tokenIds, positions, deviceId, kvCache, mambaState); }
+        finally { _currentLora = null; _activeAdapter = null; }
+    }
+
+    /// <summary>Records the delta of <paramref name="proj"/> at <paramref name="layer"/> into <paramref name="y"/> (the base projection output) when the active adapter targets it.</summary>
+    private void ApplyLoraVk(nint cmdBuf, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int seqLen, int inputDim, int outputDim)
+    {
+        if (_currentLora is null) return;
+        if (LoraMut == LoraMutantVk.SkipIn && proj == "in_proj") return;
+        if (LoraMut == LoraMutantVk.SkipOut && proj == "out_proj") return;
+        int key = LoraMut == LoraMutantVk.WrongLayer ? (layer + 1) % Config.NumLayers : layer;
+        if (_currentLora.Get(key, proj) is not { } w) return;
+        if (w.InputDim != inputDim || w.OutputDim != outputDim)
+            throw new InvalidOperationException($"LoRA layer {key} '{proj}' is {w.InputDim}x{w.OutputDim}; the base projection is {inputDim}x{outputDim}.");
+        var kernel = LoraKernel(_currentLora.Format);
+        int passes = LoraMut == LoraMutantVk.ApplyTwice ? 2 : 1;
+        for (int p = 0; p < passes; p++)
+        {
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            kernel.Record(cmdBuf, x, w.B, w.A, y, _loraTmp!, seqLen: seqLen, inputDim: inputDim, outputDim: outputDim, rank: w.Rank);
+        }
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+    }
+
+    private void DisposeLora()
+    {
+        foreach (var k in _loraKernels) k?.Dispose();
+        _loraTmp?.Dispose();
+        _loraCache?.Dispose();
+    }
+}

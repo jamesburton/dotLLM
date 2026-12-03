@@ -45,6 +45,9 @@ public sealed unsafe class CudaMamba3StateCache : IMambaState
 
     private bool _disposed;
 
+    /// <summary>Pins this state to the LoRA adapter (or base model) that advanced it; a different adapter cannot continue it (#2143).</summary>
+    public DotLLM.Core.Lora.RecurrentAdapterBinding AdapterBinding { get; } = new();
+
     /// <inheritdoc/>
     public int NumLayers => _numLayers;
 
@@ -191,6 +194,7 @@ public sealed unsafe class CudaMamba3StateCache : IMambaState
     /// <inheritdoc/>
     public void Reset()
     {
+        AdapterBinding.Reset();
         ThrowIfDisposed();
         if (_numLayers == 0) return;
         long ssmBytes = (long)_numLayers * _ssmStateElementsPerLayer * sizeof(float);
