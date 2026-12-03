@@ -40,6 +40,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         "CudaQwen3MoeHybridTransformerModel",
         "CudaTransformerModel",
         "HybridTransformerModel",
+        "Inkling2TransformerModel",
         "Lfm2MoeTransformerModel",
         "Qwen3HybridDenseTransformerModel",
         "Qwen3MoeHybridTransformerModel",
