@@ -97,10 +97,10 @@ public sealed unsafe class BitNetMoeLoraTests : IDisposable
     }
 
     private static sbyte[] Tern(Random rng, int n) { var v = new sbyte[n]; for (int i = 0; i < n; i++) v[i] = (sbyte)(rng.Next(3) - 1); return v; }
-    private static float[] Vec(Random rng, int n, float s) { var v = new float[n]; for (int i = 0; i < n; i++) v[i] = (float)((rng.NextDouble() * 2 - 1) * s); return v; }
+    internal static float[] Vec(Random rng, int n, float s) { var v = new float[n]; for (int i = 0; i < n; i++) v[i] = (float)((rng.NextDouble() * 2 - 1) * s); return v; }
 
     /// <summary>An adapter over (layer, site, in, out) with seeded random factors (stable FNV seed per layer/site, never string.GetHashCode).</summary>
-    private static LoraAdapter MakeAdapter(string name, IEnumerable<(int Layer, string Site, int In, int Out)> sites, float amp, float alpha = Alpha, float routerAmp = 0.9f)
+    internal static LoraAdapter MakeAdapter(string name, IEnumerable<(int Layer, string Site, int In, int Out)> sites, float amp, float alpha = Alpha, float routerAmp = 0.9f, bool narrowToF16 = false)
     {
         var ad = new LoraAdapter(name, Rank, alpha, ["fixture"]);
         foreach (var (layer, site, inDim, outDim) in sites)
@@ -111,12 +111,14 @@ public sealed unsafe class BitNetMoeLoraTests : IDisposable
             var rng = new Random((int)(h & 0x7FFFFFFF));
             float siteAmp = site == "mlp.gate" ? routerAmp : amp;
             nint b = LoraAdapter.AllocAligned((long)Rank * inDim), a = LoraAdapter.AllocAligned((long)outDim * Rank);
-            for (long i = 0; i < (long)Rank * inDim; i++) ((float*)b)[i] = ((float)rng.NextDouble() * 2f - 1f) * siteAmp;
-            for (long i = 0; i < (long)outDim * Rank; i++) ((float*)a)[i] = ((float)rng.NextDouble() * 2f - 1f) * siteAmp;
+            for (long i = 0; i < (long)Rank * inDim; i++) ((float*)b)[i] = Narrow(((float)rng.NextDouble() * 2f - 1f) * siteAmp, narrowToF16);
+            for (long i = 0; i < (long)outDim * Rank; i++) ((float*)a)[i] = Narrow(((float)rng.NextDouble() * 2f - 1f) * siteAmp, narrowToF16);
             ad.AddLayerWeights(layer, site, new LoraLayerWeights(a, b, inDim, outDim));
         }
         return ad;
     }
+
+    private static float Narrow(float v, bool f16) => f16 ? (float)(Half)v : v;
 
     /// <summary>Sparse, out-of-order routed-expert sites (slot != index; experts 1 and 3 carry gate/up/down on different projections) plus the router.</summary>
     private static List<(int, string, int, int)> Sites(int layer, bool router = true, bool experts = true)
@@ -300,10 +302,10 @@ public sealed unsafe class BitNetMoeLoraTests : IDisposable
     }
 
     // ─────────────────────────── model level: BitNet MoE TransformerModel ───────────────────────────
-    private const int MVocab = 32, MHidden = 128, MInter = 256, MHeads = 4, MKv = 2, MHeadDim = 32, MExperts = 3, MTopK = 1;
-    private static readonly int[] Tok = [0, 1, 2, 3, 4, 5], Pos = [0, 1, 2, 3, 4, 5];
+    internal const int MVocab = 32, MHidden = 128, MInter = 256, MHeads = 4, MKv = 2, MHeadDim = 32, MExperts = 3, MTopK = 1;
+    internal static readonly int[] Tok = [0, 1, 2, 3, 4, 5], Pos = [0, 1, 2, 3, 4, 5];
 
-    private string BuildModelFile(Func<float[], float[]>? routerTransform)
+    internal static string BuildModelFile(string dir, Func<float[], float[]>? routerTransform)
     {
         var rng = new Random(99);
         var b = new SafetensorsFixtureBuilder();
@@ -342,14 +344,14 @@ public sealed unsafe class BitNetMoeLoraTests : IDisposable
                 b.AddFloat32($"{p}.mlp.ffn_sub_norm.weight", [MInter], Ones(MInter));
             }
         }
-        string path = Path.Combine(_scratch, $"bn-{Guid.NewGuid():N}.safetensors");
+        string path = Path.Combine(dir, $"bn-{Guid.NewGuid():N}.safetensors");
         b.WriteTo(path);
         return path;
     }
 
-    private static float[] Ones(int n) { var v = new float[n]; Array.Fill(v, 1f); return v; }
+    internal static float[] Ones(int n) { var v = new float[n]; Array.Fill(v, 1f); return v; }
 
-    private static ModelConfig ModelConfig() => new()
+    internal static ModelConfig ModelConfig() => new()
     {
         Architecture = Architecture.BitNet, ActivationFunction = ActivationFunction.ReluSquared,
         VocabSize = MVocab, HiddenSize = MHidden, IntermediateSize = MInter, NumLayers = 2, NumAttentionHeads = MHeads, NumKvHeads = MKv, HeadDim = MHeadDim,
@@ -374,7 +376,7 @@ public sealed unsafe class BitNetMoeLoraTests : IDisposable
         finally { MoeRoutingProbe.Sink = null; }
     }
 
-    private static IEnumerable<(int, string, int, int)> ModelSites(bool router, bool experts)
+    internal static IEnumerable<(int, string, int, int)> ModelSites(bool router, bool experts)
     {
         if (router) yield return (1, "mlp.gate", MHidden, MExperts);
         if (experts)
@@ -391,9 +393,9 @@ public sealed unsafe class BitNetMoeLoraTests : IDisposable
     [Fact]
     public void Model_RouterAdapter_MatchesMergedRouter_WithTheSameSelections()
     {
-        string basePath = BuildModelFile(null);
+        string basePath = BuildModelFile(_scratch, null);
         using var ad = MakeAdapter("router", ModelSites(true, false), amp: 0.9f);
-        string mergedPath = BuildModelFile(gate => MergedRouter(gate, ad, 1));   // the same file with the layer-1 router merged with the adapter
+        string mergedPath = BuildModelFile(_scratch, gate => MergedRouter(gate, ad, 1));   // the same file with the layer-1 router merged with the adapter
         var b = RunModel(basePath, null);
         var merged = RunModel(mergedPath, null);
         var hooked = RunModel(basePath, ad);
@@ -410,7 +412,7 @@ public sealed unsafe class BitNetMoeLoraTests : IDisposable
     [Fact]
     public void Model_ExpertAdapter_IsApplied_AndZeroScaleIsBitIdentical()
     {
-        string path = BuildModelFile(null);
+        string path = BuildModelFile(_scratch, null);
         var b = RunModel(path, null);
         using var ad = MakeAdapter("experts", ModelSites(false, true), amp: 0.5f);
         var hooked = RunModel(path, ad);
