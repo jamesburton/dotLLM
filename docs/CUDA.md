@@ -773,6 +773,13 @@ All kernels compiled to PTX, loaded via `cuModuleLoadData`, launched via `cuLaun
 | Embedding (F16) | `embedding.cu` | `embedding_lookup_f16` | 256 | seqLen | None |
 | Embedding (Q8_0) | `embedding.cu` | `embedding_lookup_q8_0` | 256 | seqLen | None |
 
+**LoRA delta (#2110, F32-activation hybrid; F16 factors read directly, F32 accumulate, F32 `tmp` by default, BF16 opt-in via `DOTLLM_LORA_TMP=bf16`):**
+
+| Kernel | File | Function Name | Block Size | Grid Size | Shared Mem |
+|---|---|---|---|---|---|
+| LoRA B-reduce `tmp = x.B^T` | `lora_delta_f16.cu` | `lora_delta_b_reduce_f16` | 128 | rank × ceil(rows/4) | 4 warps × 4 rows of partials |
+| LoRA A-apply `y += scale * tmp.A^T` | `lora_delta_f16.cu` | `lora_delta_a_apply_f16` | 128 | ceil(out/128) × ceil(rows/4) | None |
+
 **Dequantization (quantized weights → FP16 scratch):**
 
 | Kernel | File | Function Name |

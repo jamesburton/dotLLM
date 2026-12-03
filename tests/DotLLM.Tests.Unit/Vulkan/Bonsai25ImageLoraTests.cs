@@ -31,6 +31,7 @@ namespace DotLLM.Tests.Unit.Vulkan;
 public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTests.Fixture>
 {
     private const int GridW = 6, GridH = 4, DecodeSteps = 4;
+    internal const int DecodeStepsPublic = DecodeSteps;
     private const double VisionKlLimit = 3e-3;   // the existing Vulkan-vs-CPU image bound (VulkanQwen3HybridDenseImageTests)
     private readonly Fixture _fx;
     private readonly ITestOutputHelper _out;
@@ -60,6 +61,7 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
         public int[] Prompt = [];
         public int[] Text = [];                    // the same prompt without the image rows
         public LoraAdapter? AdapterF32, AdapterBf16;   // measurement controls: the factors kept F32 / narrowed to BF16 (the shipping Adapter holds F16, precision rule 1)
+        public LoraAdapter? Synth16, Synth32;           // #2110 tmp-precision study: all-site synthetic adapters of rank 16 / 32 (long x.B sums)
         public LoraAdapter? Synth, SynthInput;          // synthetic adapters: all 12 site kinds, and the input-side sites only (q/k/v, in_proj_*, gate/up)
         public ModelConfig? Config;
         public IDictionary<string, (double Pre, double Post, long N)> Oracle { get; } = new Dictionary<string, (double Pre, double Post, long N)>();
@@ -165,6 +167,33 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
             }
         }
 
+        /// <summary>The Vulkan model, prompts, image and adapters only (no CPU reference runs): for the #2110 tmp-precision study, which compares Vulkan with Vulkan.</summary>
+        public void EnsureVulkanOnly(ITestOutputHelper log)
+        {
+            if (Vk is not null) return;
+            Skip.If(Path is null, "Bonsai 2.5 checkpoint not found.");
+            Skip.If(AdapterPath is null, "Bonsai 2.5 LoRA adapter not found.");
+            VulkanMatMulF32KernelTests.SkipIfUnavailable(out SpvDir);
+            _gguf = GgufFile.Open(Path!);
+            var config = GgufModelConfigExtractor.Extract(_gguf.Metadata);
+            Vocab = config.VocabSize;
+            var tok = GgufBpeTokenizerFactory.Load(_gguf.Metadata);
+            int[] pre = tok.Encode("<|im_start|>user\n<|vision_start|>");
+            int[] pad = tok.Encode("<|image_pad|>");
+            int[] post = tok.Encode("<|vision_end|>Describe.<|im_end|>\n<|im_start|>assistant\n");
+            (Prompt, int[] starts) = ImagePlaceholders.Expand(pre.Concat(pad).Concat(post).ToArray(), pad[0], [GridW * GridH]);
+            ImageStart = starts[0];
+            Text = pre.Concat(post).ToArray();
+            Image = MakeImage();
+            Adapter = GgufLoraAdapterLoader.Load("bonsai25-uncensored", AdapterPath!, config);
+            Synth16 = BuildSynthetic(config, inputOnly: false, aStd: 0.02, rank: 16);
+            Synth32 = BuildSynthetic(config, inputOnly: false, aStd: 0.02, rank: 32);
+            Config = config;
+            _device = VulkanDevice.Create();
+            Vk = VulkanQwen3HybridDenseTransformerModel.BuildFromGguf(_device, _gguf, config, SpvDir);
+            log.WriteLine($"vulkan-only fixture ready: prompt {Prompt.Length} tokens, text {Text.Length}");
+        }
+
         private unsafe void CollectOracle(Qwen3HybridDenseTransformerModel cpu, IKvCache kv)
         {
             var any = Adapter!.EnumerateWeights()!.First(e => e.Proj == "ffn_down" || e.Proj == "down_proj");
@@ -193,13 +222,13 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
             finally { cpu.LoraSiteTap = null; }
         }
 
-        private static unsafe LoraAdapter BuildSynthetic(ModelConfig c, bool inputOnly, double aStd)
+        internal static unsafe LoraAdapter BuildSynthetic(ModelConfig c, bool inputOnly, double aStd, int rank = 2)
         {
             var g = c.GdnConfig!.Value;
             var kinds = c.HybridLayout!.LayerKind;
             int H = c.HiddenSize, qOut = c.NumAttentionHeads * c.HeadDim, kvOut = c.NumKvHeads * c.HeadDim, inter = c.IntermediateSize, vDim = g.NVHead * g.DState;
-            const int Rank = 2;
-            var syn = new LoraAdapter(inputOnly ? "synthetic-input-sites" : "synthetic-all-sites", Rank, Rank, ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj", "gate_proj", "up_proj", "down_proj"]);
+            int Rank = rank;
+            var syn = new LoraAdapter(inputOnly ? "synthetic-input-sites" : rank == 2 ? "synthetic-all-sites" : $"synthetic-all-sites-r{rank}", Rank, Rank, ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj", "gate_proj", "up_proj", "down_proj"]);
             var rng = new Random(2097);
             double Gauss() { double u1 = 1.0 - rng.NextDouble(), u2 = rng.NextDouble(); return Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2 * Math.PI * u2); }
             void Add(int layer, string proj, int inDim, int outDim)
@@ -348,6 +377,8 @@ public sealed class Bonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLoraTest
             Synth?.Dispose();
             SynthInput?.Dispose();
             AdapterBf16?.Dispose();
+            Synth16?.Dispose();
+            Synth32?.Dispose();
         }
     }
 

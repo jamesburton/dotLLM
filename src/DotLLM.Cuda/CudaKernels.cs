@@ -74,6 +74,8 @@ public sealed unsafe partial class CudaKernels : IDisposable
     private readonly CudaModule _perHeadRmsNormF32Module;
     private readonly CudaModule _rmsnormF32Module;
     private readonly CudaModule? _copyRmsNormF32Module;
+    private readonly CudaModule? _loraDeltaF16Module;
+    private readonly nint _loraBReduceF16Func, _loraAApplyF16Func;
     private readonly CudaModule _quantizedGemvF32InModule;
     private readonly CudaModule? _quantizedGemvMmqModule;
     private readonly nint _quantizedGemvQ2_KMmqFunc;
@@ -796,6 +798,14 @@ public sealed unsafe partial class CudaKernels : IDisposable
         {
             _copyRmsNormF32Module = CudaModule.LoadFromFile(copyRmsNormF32Path);
             _copyRmsNormF32Func = _copyRmsNormF32Module.TryGetFunction("copy_rmsnorm_f32");
+        }
+        // Optional (#2110): fused low-rank LoRA delta over F16 factors; HasLoraDeltaF16 is false on a stale PTX directory.
+        string loraDeltaPath = Path.Combine(ptxDir, "lora_delta_f16.ptx");
+        if (File.Exists(loraDeltaPath))
+        {
+            _loraDeltaF16Module = CudaModule.LoadFromFile(loraDeltaPath);
+            _loraBReduceF16Func = _loraDeltaF16Module.TryGetFunction("lora_delta_b_reduce_f16");
+            _loraAApplyF16Func = _loraDeltaF16Module.TryGetFunction("lora_delta_a_apply_f16");
         }
         _quantizedGemvF32InModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "quantized_gemv_f32in.ptx"));
         _i2sGemvModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "i2_s_gemv.ptx"));
@@ -2269,6 +2279,34 @@ public sealed unsafe partial class CudaKernels : IDisposable
         CudaDriverApi.cuLaunchKernel(_copyRmsNormF32Func,
                 (uint)rows, 1, 1, BlockSize, 1, 1,
                 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>True when the fused F16-factor LoRA delta kernels (<see cref="LaunchLoraDeltaF16"/>) are loaded.</summary>
+    public bool HasLoraDeltaF16 => _loraBReduceF16Func != 0 && _loraAApplyF16Func != 0;
+
+    /// <summary>Token rows served by one block of the LoRA delta kernels (must match <c>ROWS</c> in lora_delta_f16.cu).</summary>
+    private const int LoraRowsPerBlock = 4;
+
+    /// <summary>
+    /// Fused low-rank LoRA delta (#2110): <c>y[t,:] += scale * A (B x[t,:])</c> with F16 factors <paramref name="bF16"/> <c>[rank, inDim]</c> and
+    /// <paramref name="aF16"/> <c>[outDim, rank]</c> widened in registers, F32 accumulation, F32 <paramref name="x"/>/<paramref name="y"/>. Two stream-ordered
+    /// launches through <paramref name="tmpF32"/> <c>[rows, rank]</c> (F32, or BF16 when <paramref name="tmpBf16"/>); no allocation, no host sync (graph-capturable). Any rank. <paramref name="rankA"/> is
+    /// defaults to the rank (it differs only in a test mutant).
+    /// </summary>
+    public void LaunchLoraDeltaF16(nint x, nint bF16, nint aF16, nint tmpF32, nint y, int rows, int inDim, int outDim, int rank, float scale, nint stream,
+        int rankA = -1, bool tmpBf16 = false, bool truncateTmpMutant = false)
+    {
+        if (rankA < 0) rankA = rank;
+        uint rowTiles = (uint)((rows + LoraRowsPerBlock - 1) / LoraRowsPerBlock);
+        nint xArg = x, bArg = bF16, tmpArg = tmpF32;
+        int inArg = inDim, rankArg = rank, rowsArg = rows, bf = tmpBf16 ? (truncateTmpMutant ? 2 : 1) : 0;
+        void** a1 = stackalloc void*[] { &xArg, &bArg, &tmpArg, &inArg, &rankArg, &rowsArg, &bf };
+        CudaDriverApi.cuLaunchKernel(_loraBReduceF16Func, (uint)rank, rowTiles, 1, 128, 1, 1, 0, stream, (nint)a1, 0).ThrowOnError();
+
+        nint t2 = tmpF32, aArg = aF16, yArg = y;
+        int outArg = outDim, rankArgA = rankA; float scaleArg = scale;
+        void** a2 = stackalloc void*[] { &t2, &aArg, &yArg, &outArg, &rankArgA, &rowsArg, &scaleArg, &bf };
+        CudaDriverApi.cuLaunchKernel(_loraAApplyF16Func, (uint)((outDim + 127) / 128), rowTiles, 1, 128, 1, 1, 0, stream, (nint)a2, 0).ThrowOnError();
     }
 
     /// <summary>Quantized GEMV with FP32 input: y_f32[n] = W_q8_0[n,k] @ x_f32[k].</summary>
@@ -9039,6 +9077,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
         _perHeadRmsNormF32Module.Dispose();
         _rmsnormF32Module.Dispose();
         _copyRmsNormF32Module?.Dispose();
+        _loraDeltaF16Module?.Dispose();
         _quantizedGemvF32InModule.Dispose();
         _quantizedGemvMmqModule?.Dispose();
         _i2sGemvModule.Dispose();
