@@ -21,8 +21,8 @@ namespace DotLLM.Models.Architectures;
 /// the loader normalises both forms.
 /// </para>
 /// <para>
-/// Only plain LoRA is supported in Phase 4a. <c>use_rslora</c> and
-/// <c>use_dora</c> are rejected with a clear <see cref="NotSupportedException"/>;
+/// Plain LoRA and rsLoRA are supported, with PEFT's per-module <c>rank_pattern</c> / <c>alpha_pattern</c> (#2172, see <see cref="PeftSiteRules"/>); <c>use_dora</c>
+/// is rejected with a clear <see cref="NotSupportedException"/>;
 /// quantised adapter weights (F16 / BF16 / Q8_0) are decoded to F32 during
 /// load (only F32, F16, BF16 implemented this commit — anything else throws).
 /// </para>
@@ -129,10 +129,6 @@ public static unsafe class PeftAdapterLoader
 
         // ── adapter_config.json ─────────────────────────────────────
         var meta = ParseAdapterConfig(configPath);
-        if (meta.UseRsLora)
-            throw new NotSupportedException(
-                $"PEFT adapter '{name}' has use_rslora=true. rsLoRA scaling is a follow-up; "
-                + "Phase 4a covers plain LoRA only.");
         if (meta.UseDora)
             throw new NotSupportedException(
                 $"PEFT adapter '{name}' has use_dora=true. DoRA scaling is a follow-up; "
@@ -145,12 +141,18 @@ public static unsafe class PeftAdapterLoader
                 + "adapters are in scope for Phase 4a.");
         }
 
-        var adapter = new LoraAdapter(name, meta.Rank, meta.Alpha, meta.TargetModules);
+        // Per-module rank and scale (#2172): use_rslora, rank_pattern, alpha_pattern, resolved the way peft does (see PeftSiteRules). The adapter-level rank is the maximum site rank.
+        var rules = PeftSiteRules.Parse(configPath, meta.Rank, meta.UseRsLora);
+        int adapterRank; float adapterAlpha;
+        using (var scan = SafetensorsFile.Open(safetensorsPath))
+            (adapterRank, adapterAlpha) = rules.AdapterDefaults(scan.Tensors.Select(t => t.Name));
+
+        var adapter = new LoraAdapter(name, adapterRank, adapterAlpha, meta.TargetModules);
         bool transferred = false;
         try
         {
             using var safetensors = SafetensorsFile.Open(safetensorsPath);
-            LoadTensors(safetensors, adapter, meta.Rank, meta.TargetParameters, preserveSourceDType);
+            LoadTensors(safetensors, adapter, adapterRank, meta.TargetParameters, preserveSourceDType, rules);
 
             if (baseConfig is not null && !adapter.IsCompatible(baseConfig))
             {
@@ -171,8 +173,8 @@ public static unsafe class PeftAdapterLoader
         }
     }
 
-    private static void LoadTensors(SafetensorsFile file, LoraAdapter adapter, int rank,
-                                    IReadOnlyList<string> targetParameters, bool preserveSourceDType = false)
+    private static void LoadTensors(SafetensorsFile file, LoraAdapter adapter, int adapterRank,
+                                    IReadOnlyList<string> targetParameters, bool preserveSourceDType, PeftSiteRules rules)
     {
         // Group tensors by (layer, proj, region) so we can validate that A and B
         // arrive in matched pairs. Per PEFT convention the writer typically
@@ -339,7 +341,17 @@ public static unsafe class PeftAdapterLoader
                     $"PEFT adapter is missing ParamWrapper lora_B for layer={wLayer} region={wRegion} "
                     + $"inner={innerWrapper} (only lora_A was found).");
 
-            FactorizeParamWrapperPair(file, adapter, rank, targetParameters, wLayer, wRegion, wPair);
+            // The fused-expert stack takes the adapter-level rank and scale (#2172): a rank_pattern / alpha_pattern entry that gives the experts a different rank or scale than the
+            // adapter's largest-rank site is not representable in the per-expert entries this path produces, so it is refused by name instead of applied with the wrong scale.
+            {
+                string wKey = PeftSiteRules.ModuleKey(wPair.ATensor.Name).Replace(".base_layer", "", StringComparison.Ordinal);
+                var wSite = rules.Resolve(wKey);
+                if (wSite.Rank != adapterRank || (float)wSite.Scale != adapter.Alpha / adapter.Rank)
+                    throw new NotSupportedException(
+                        $"PEFT adapter: the fused-expert (target_parameters) module '{wKey}' resolves to rank {wSite.Rank}, scale {PeftSiteRules.Fmt(wSite.Scale)} through rank_pattern / alpha_pattern / use_rslora, "
+                        + $"but the adapter's other sites resolve to rank {adapterRank}, scale {PeftSiteRules.Fmt(adapter.Alpha / adapter.Rank)}. Fused-expert adapters take one rank and scale for the whole adapter.");
+            }
+            FactorizeParamWrapperPair(file, adapter, adapterRank, targetParameters, wLayer, wRegion, wPair);
         }
 
         foreach (var ((layer, proj, region), pair) in pending)
@@ -371,10 +383,15 @@ public static unsafe class PeftAdapterLoader
             int bOut = pair.BTensor.Shape[0]; // PEFT B: rows = out_features
             int rB = pair.BTensor.Shape[1];   // PEFT B: cols = r
 
+            // This site's own rank and scale (#2172): peft resolves them per module from r / lora_alpha, rank_pattern, alpha_pattern and use_rslora; the tensors must agree.
+            var site = rules.Resolve(PeftSiteRules.ModuleKey(pair.ATensor.Name));
+            int rank = site.Rank;
             if (rA != rank || rB != rank)
                 throw new InvalidDataException(
                     $"PEFT adapter rank mismatch at layer={layer} proj='{proj}' region={region}: "
-                    + $"adapter_config.r={rank}, lora_A rank dim={rA}, lora_B rank dim={rB}.");
+                    + $"adapter_config resolves this module to r={rank} (r={rules.R}, rank_pattern), lora_A rank dim={rA}, lora_B rank dim={rB}.");
+            float siteScale = (float)site.Scale;
+            bool uniformSite = rank == adapterRank && siteScale == adapter.Alpha / adapter.Rank;
 
             // dotLLM expects:
             //   B (down): [inputDim, rank]   row-major  — i.e. "[r, in]" in PEFT terms,
@@ -449,7 +466,9 @@ public static unsafe class PeftAdapterLoader
                 BHandle: bHandle,
                 InputDim: inputDim,
                 OutputDim: outputDim,
-                WeightDType: storeDType), region);
+                WeightDType: storeDType,
+                SiteRank: uniformSite ? 0 : rank,
+                SiteScale: uniformSite ? float.NaN : siteScale), region);
         }
     }
 

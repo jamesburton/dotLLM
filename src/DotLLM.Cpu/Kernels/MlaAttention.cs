@@ -456,17 +456,18 @@ public static class MlaAttention
                 + $"({w.InputDim}x{w.OutputDim}) does not match MLA projection "
                 + $"({inputDim}x{outputDim}).");
 
-        float scale = adapter.Alpha / adapter.Rank;
+        float scale = adapter.ScaleFor(in w);
+        int rank = adapter.RankFor(in w);   // this site's own rank (#2172)
         // Phase 4d.6 — opt into the outer-product stage-2 fast path when
         // available (rank=16 + AVX-512). EnsureATransposedF32 is idempotent
         // and cheap on the cached path.
         nint aTransposedHandle = LoraStage2.EnsureATransposedF32(
-            LoraAdapter.AsConcrete(adapter), layer, projection, in w, adapter.Rank);
+            LoraAdapter.AsConcrete(adapter), layer, projection, in w, rank);
         fixed (float* x = input)
         fixed (float* y = output)
         {
             LoraDelta.Apply(x, (void*)w.BHandle, (void*)w.AHandle, y,
-                seqLen, inputDim, outputDim, adapter.Rank, scale,
+                seqLen, inputDim, outputDim, rank, scale,
                 w.WeightDType, w.WeightDType, aTransposedHandle);
         }
     }

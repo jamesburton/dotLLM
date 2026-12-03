@@ -94,6 +94,33 @@ Because the delta is linear, `LoraComposer.Compose` realises this by **rank-conc
 
 Constraints (current): stacked adapters must have **uniform site coverage** (every `(layer, projection)` targeted by one is targeted by all) and **F32 weights**. A single `--lora` bypasses composition entirely (so non-F32 single adapters are unaffected). GPU stacked-parity is validated by a separate env-gated test.
 
+## Per-site rank and scale: rsLoRA, `rank_pattern`, `alpha_pattern` (#2172)
+
+An adapter no longer has one rank and one scale. `LoraLayerWeights` carries an optional **`SiteRank`** and **`SiteScale`** (0 / NaN = "the adapter's"), `ILoraAdapter.Rank` is the
+**maximum** site rank (PEFT does the same, `model.py:524`, so any scratch sized from it fits every site), and every consumer asks the adapter view, never the weights:
+`ILoraAdapter.RankFor(in w)` and `ILoraAdapter.ScaleFor(in w)` (a `--lora x=0.5` blend weight multiplies inside `ScaleFor`, so a patterned adapter keeps its weight). Factors are stored at
+their own rank, **not padded** to the largest: the CPU `LoraProjection`, `MlaAttention`, `MoeSwiGluMlp`, the Qwen3.5 hybrid, the stage-2 rank-16 fast path (gated per site), the CUDA stagers
+(`CudaLoraWeights`, `CudaLoraWeightsF16`: per-site rank and scale out of `TryGet`) and every CUDA launch, the Vulkan uploader (`VulkanLoraAdapter`: the scale is folded into `B` per site; packed
+expert banks pad a slot of lower rank with zeros inside that private device layout only), `LoraComposer` (the composite rank at a site is the sum of the stacked sites' ranks) and the
+content digest (`ModifierSetDigest`, hashed only when a site carries an override, so a uniform adapter's digest is unchanged) all read the site's own values.
+
+**PEFT** (`PeftSiteRules`, peft 0.18.1): `use_rslora` gives `scale = lora_alpha / sqrt(r)` (`tuners/lora/layer.py:200-203`, Embedding `913-916`), else `lora_alpha / r`, with the **resolved**
+per-module `r` and `lora_alpha`. `rank_pattern` / `alpha_pattern` are resolved per module exactly as `tuners/lora/model.py:187-190` + `utils/other.py:1410-1418` do: each key is a regex tried as
+`^(.*\.)?(key)$` against the module name (the tensor name without `base_model.model.` and without `.lora_{A,B}[.default].weight`), keys are tried **in the config file's order** and the first match
+wins (peft writes `sort_keys=True`, so a peft-saved file is alphabetical; a hand-written file keeps its order), no match falls back to the global `r` / `lora_alpha`, and `proj` does **not**
+match `q_proj`. The loader checks the tensors against the resolved rank and refuses a mismatch by name. A fused-expert (`target_parameters`) adapter takes one rank and scale for the whole adapter: a
+pattern that gives the experts a different rank or scale than the largest-rank site is refused by name (the per-expert entries that path produces carry no per-site override).
+
+**GGUF** (`GgufLoraAdapterLoader`): llama.cpp's `convert_lora_to_gguf.py` writes only `lora_alpha` (`adapter.lora.alpha`) and ignores `use_rslora`, `rank_pattern` and `alpha_pattern`, and
+`llama-adapter.h` `get_scale` reads the rank **per tensor** (`b->ne[0]`), so a rank-r tensor scales `alpha / r`. We match that: mixed-rank GGUF adapters load (they used to be refused), each site at
+`alpha / its own rank` (scale 1 when the key is absent or 0). A converted rsLoRA or `alpha_pattern` adapter therefore has the **wrong** scale in llama.cpp as well as here (the information is not in the
+file); convert it with the scale baked in, or load the PEFT directory.
+
+Verification: `PeftRankScaleOracleTests` compares every site's `ScaleFor * A_up * B_down` with `get_delta_weight("default")` of the real `peft` (`scripts/lora/peft_rank_scale_oracle.py`, which writes
+`scripts/lora/fixtures/peft_rank_scale_oracle.json`); `LoraMixedRankForwardTests` (CPU dense host, ranks 1-16, per-site scales, a blend weight, a stack) against an independent merged-weights model;
+`GgufLoraAdapterLoaderTests` for the llama.cpp rule; the qwen35moe hybrid on CPU (`Qwen3MoeHybridMixedRankLoraTests`), CUDA (`CudaQwen3MoeHybridMixedRankLoraTests`) and Vulkan
+(`VulkanQwen3MoeHybridMixedRankLoraTests`).
+
 ## LoRA support matrix and the no-silent-drop rule (#2108)
 
 **Rule.** No model silently ignores an adapter. The adapter-aware `IModel.Forward` default (the 5-argument overload, which the 6- and 7-argument

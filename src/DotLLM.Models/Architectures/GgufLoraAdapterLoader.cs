@@ -10,7 +10,8 @@ namespace DotLLM.Models.Architectures;
 /// Loads a llama.cpp-format LoRA adapter GGUF (<c>general.type = adapter</c>, <c>adapter.type = lora</c>, <c>adapter.lora.alpha</c> (the underscore spelling is a fallback),
 /// tensors <c>blk.N.&lt;site&gt;.weight.lora_a</c> / <c>.lora_b</c>) into a runtime <see cref="LoraAdapter"/> (issue #2097). The factors are copied
 /// verbatim (no merge into the base weights, no widening): GGUF <c>lora_a</c> is <c>[in, rank]</c> = dotLLM's <c>B</c> (<c>[rank, in]</c> row-major) and
-/// <c>lora_b</c> is <c>[rank, out]</c> = dotLLM's <c>A</c> (<c>[out, rank]</c> row-major). The scale is <c>alpha / rank</c> like llama.cpp.
+/// <c>lora_b</c> is <c>[rank, out]</c> = dotLLM's <c>A</c> (<c>[out, rank]</c> row-major). The scale is <c>alpha / rank</c> like llama.cpp, with the rank of each tensor
+/// (tensors may differ in rank, #2172: llama.cpp reads it from each <c>lora_b</c>; the converter ignores rsLoRA and the PEFT patterns, so nothing of them is in the file).
 /// </summary>
 public static unsafe class GgufLoraAdapterLoader
 {
@@ -50,7 +51,7 @@ public static unsafe class GgufLoraAdapterLoader
     };
 
     /// <summary>Loads the adapter GGUF at <paramref name="path"/>.</summary>
-    /// <exception cref="NotSupportedException">The file is not a LoRA adapter, targets the vision tower or an unsupported tensor, or mixes ranks.</exception>
+    /// <exception cref="NotSupportedException">The file is not a LoRA adapter, or targets the vision tower or an unsupported tensor.</exception>
     /// <param name="name">Adapter name.</param>
     /// <param name="path">The adapter GGUF.</param>
     /// <param name="baseConfig">Unused (shape checks are the model's); kept for symmetry with the PEFT loader.</param>
@@ -113,10 +114,15 @@ public static unsafe class GgufLoraAdapterLoader
             int r = p.A.Shape[1];
             if (p.B.Value.Shape[0] != r)
                 throw new InvalidDataException($"LoRA adapter '{path}': layer {key.Layer} '{key.Proj}' rank mismatch (lora_a {p.A.Shape}, lora_b {p.B.Value.Shape}).");
-            if (rank == 0) rank = r;
-            else if (rank != r) throw new NotSupportedException($"LoRA adapter '{path}' mixes ranks ({rank} and {r}); one rank per adapter is supported.");
+            // Ranks may differ per tensor (#2172): llama.cpp reads the rank from each lora_b (llama-adapter.h get_scale: `rank = b->ne[0]`), so the scale is alpha / THIS tensor's rank.
+            // The adapter-level rank is the maximum; a site of another rank carries its own rank and scale.
+            if (r > rank) rank = r;
         }
-        if (!hasAlpha || alpha == 0f) alpha = rank;   // no alpha key, or alpha 0 -> scale 1 (as llama.cpp)
+        // No alpha key, or alpha 0 -> scale 1 at every site (llama.cpp: `alpha ? scale * alpha / rank : scale`).
+        bool unitScale = !hasAlpha || alpha == 0f;
+        float alpha0 = alpha;
+        float adapterAlpha = unitScale ? rank : alpha;   // adapter-level Alpha / Rank: the scale of the largest-rank sites
+        alpha = adapterAlpha;
 
         var targets = pairs.Keys.Select(k => k.Proj).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
         var adapter = new LoraAdapter(name, rank, alpha, targets);
@@ -138,23 +144,27 @@ public static unsafe class GgufLoraAdapterLoader
                 if (narrow) dt = LoraWeightDType.F16;
                 int esz = dt == LoraWeightDType.F32 ? 4 : 2;
                 int inDim = aDesc.Shape[0], outDim = bDesc.Shape[1];
-                long aBytes = (long)inDim * rank * esz;      // dotLLM B [rank, in]
-                long bBytes = (long)outDim * rank * esz;     // dotLLM A [out, rank]
+                int siteRank = aDesc.Shape[1];               // this tensor's own rank (#2172)
+                long aBytes = (long)inDim * siteRank * esz;  // dotLLM B [rank, in]
+                long bBytes = (long)outDim * siteRank * esz; // dotLLM A [out, rank]
                 nint bH = (nint)NativeMemory.AlignedAlloc((nuint)aBytes, 64);
                 nint aH = (nint)NativeMemory.AlignedAlloc((nuint)bBytes, 64);
                 try
                 {
                     if (narrow)
                     {
-                        NarrowToF16((float*)file.TensorDataPointer(aDesc), (Half*)bH, (long)inDim * rank, path, key);
-                        NarrowToF16((float*)file.TensorDataPointer(bDesc), (Half*)aH, (long)outDim * rank, path, key);
+                        NarrowToF16((float*)file.TensorDataPointer(aDesc), (Half*)bH, (long)inDim * siteRank, path, key);
+                        NarrowToF16((float*)file.TensorDataPointer(bDesc), (Half*)aH, (long)outDim * siteRank, path, key);
                     }
                     else
                     {
                         Buffer.MemoryCopy((void*)file.TensorDataPointer(aDesc), (void*)bH, aBytes, aBytes);
                         Buffer.MemoryCopy((void*)file.TensorDataPointer(bDesc), (void*)aH, bBytes, bBytes);
                     }
-                    adapter.AddLayerWeights(key.Layer, key.Proj, new LoraLayerWeights(aH, bH, inDim, outDim, dt));
+                    // A site whose rank is not the adapter's (the maximum) carries its own rank and llama.cpp's per-tensor scale.
+                    adapter.AddLayerWeights(key.Layer, key.Proj, new LoraLayerWeights(aH, bH, inDim, outDim, dt,
+                        SiteRank: siteRank == rank ? 0 : siteRank,
+                        SiteScale: siteRank == rank ? float.NaN : (unitScale ? 1f : alpha0 / siteRank)));
                 }
                 catch
                 {

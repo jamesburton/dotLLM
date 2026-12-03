@@ -1559,16 +1559,17 @@ public static unsafe partial class MoeSwiGluMlp
                 + $"({w.InputDim}x{w.OutputDim}) does not match MoE projection "
                 + $"({inputDim}x{outputDim}).");
 
-        float scale = adapter.Alpha / adapter.Rank;
+        float scale = adapter.ScaleFor(in w);
+        int rank = adapter.RankFor(in w);   // this site's own rank (#2172)
         // Phase 4d.6 — opt into the outer-product stage-2 fast path when
         // available (rank=16 + AVX-512). EnsureATransposedF32 caches the
         // transposed-A on the adapter so subsequent calls hit the fast path
         // with no extra work; per-expert MoE projections each get their own
         // cached buffer, indexed by the synthetic projection name.
         nint aTransposedHandle = LoraStage2.EnsureATransposedF32(
-            LoraAdapter.AsConcrete(adapter), layer, projection, in w, adapter.Rank);
+            LoraAdapter.AsConcrete(adapter), layer, projection, in w, rank);
         LoraDelta.Apply(input, (void*)w.BHandle, (void*)w.AHandle, output,
-            seqLen, inputDim, outputDim, adapter.Rank, scale,
+            seqLen, inputDim, outputDim, rank, scale,
             w.WeightDType, w.WeightDType, aTransposedHandle);
     }
 

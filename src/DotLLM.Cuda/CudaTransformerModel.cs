@@ -4853,16 +4853,14 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     {
         if (_cudaLora is null)
             return;
-        if (!_cudaLora.TryGet(layer, proj, out nint aF16, out nint bF16, out int inputDim, out int outputDim))
+        if (!_cudaLora.TryGet(layer, proj, out nint aF16, out nint bF16, out int inputDim, out int outputDim, out int rank, out float scale))
             return;
 
-        int rank = _cudaLora.Rank;
         if (rank > CudaForwardState.MaxLoraRank)
             throw new InvalidOperationException(
                 $"LoRA rank {rank} exceeds the device delta rank cap ({CudaForwardState.MaxLoraRank}). " +
                 $"Reduce adapter rank or rebuild with a higher MaxLoraRank.");
 
-        float scale = _cudaLora.Scale;
         nint tmp = _state.LoraTmp;  // [seqLen, MaxLoraRank] FP16
         nint s = _stream.Handle;
         nint cublasH = _cublas.Handle;

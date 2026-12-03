@@ -150,7 +150,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
                     if (region != LoraRegion.Any || !IsStandardTransformerProj(proj)) continue;
                     if (packExperts && proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) continue;   // packed below, one buffer pair per (layer, projection)
 
-                    var lb = UploadOne(device, w, rank, scale, format);
+                    var lb = UploadOne(device, w, adapter.RankFor(in w), adapter.ScaleFor(in w), format);   // this site's own rank and scale (#2172)
                     layers[(layer, proj)] = lb;
                     if (lb.OutputDim > maxOutputDim) maxOutputDim = lb.OutputDim;
                 }
@@ -167,7 +167,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
                         var w = adapter.GetLayerWeights(layer, name);
                         if (w is null) continue;
 
-                        var lb = UploadOne(device, w.Value, rank, scale, format);
+                        var lb = UploadOne(device, w.Value, adapter.RankFor(w.Value), adapter.ScaleFor(w.Value), format);
                         layers[(layer, name)] = lb;
                         if (lb.OutputDim > maxOutputDim) maxOutputDim = lb.OutputDim;
                         any = true;
@@ -193,7 +193,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
 
         if (packExperts)
         {
-            try { PackExperts(device, adapter, rank, scale, format, packed); }
+            try { PackExperts(device, adapter, format, packed); }
             catch
             {
                 foreach (var lb in layers.Values) { lb.B.Dispose(); lb.A.Dispose(); }
@@ -229,7 +229,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// <summary>Number of per-site (non-packed) entries; each takes one descriptor set per delta stage.</summary>
     public int SiteCount => _layers.Count;
 
-    private static unsafe void PackExperts(VulkanDevice device, ILoraAdapter adapter, int rank, float scale, FactorFormat format, Dictionary<(int, string), PackedExperts> packed)
+    private static unsafe void PackExperts(VulkanDevice device, ILoraAdapter adapter, FactorFormat format, Dictionary<(int, string), PackedExperts> packed)
     {
         var groups = new Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>>();
         foreach (var (layer, proj, region, w) in adapter.EnumerateWeights() ?? [])
@@ -248,6 +248,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
             int inDim = list[0].W.InputDim, outDim = list[0].W.OutputDim, numExperts = list.Max(e => e.Expert) + 1;
             if (list.Any(e => e.W.InputDim != inDim || e.W.OutputDim != outDim))
                 throw new ArgumentException($"LoRA layer {layer} '{kind}' experts do not share one shape.");
+            // One packed [slot, rank, in] / [slot, out, rank] layout needs one rank per group: the group's maximum site rank (#2172). A slot whose own rank is smaller is
+            // zero-padded INSIDE this private device layout (extra B rows and A columns of zero add exactly nothing), so experts of different ranks still pack.
+            int rank = list.Max(e => adapter.RankFor(in e.W));
             long bPer = (long)rank * inDim, aPer = (long)outDim * rank;
             var pool = ArrayPool<float>.Shared;
             float[] bAll = pool.Rent(checked((int)(bPer * list.Count)));
@@ -258,10 +261,25 @@ internal sealed class VulkanLoraAdapter : IDisposable
             {
                 var (expert, w) = list[slot];
                 slotOf[expert] = slot;
-                DequantAndScale((void*)w.BHandle, w.WeightDType, inDim, rank, scale, bAll.AsSpan((int)(slot * bPer), (int)bPer));
+                int siteRank = adapter.RankFor(in w);
+                float siteScale = adapter.ScaleFor(in w);
+                var bSpan = bAll.AsSpan((int)(slot * bPer), (int)bPer);
                 var aSpan = aAll.AsSpan((int)(slot * aPer), (int)aPer);
-                if (w.ResolvedAWeightDType == LoraWeightDType.F32) new ReadOnlySpan<float>((void*)w.AHandle, (int)aPer).CopyTo(aSpan);
-                else DequantAndScale((void*)w.AHandle, w.ResolvedAWeightDType, rank, outDim, 1.0f, aSpan);
+                bSpan.Clear();
+                aSpan.Clear();
+                DequantAndScale((void*)w.BHandle, w.WeightDType, inDim, siteRank, siteScale, bSpan[..(int)((long)siteRank * inDim)]);   // rows beyond siteRank stay zero
+                if (siteRank == rank)
+                {
+                    if (w.ResolvedAWeightDType == LoraWeightDType.F32) new ReadOnlySpan<float>((void*)w.AHandle, (int)aPer).CopyTo(aSpan);
+                    else DequantAndScale((void*)w.AHandle, w.ResolvedAWeightDType, rank, outDim, 1.0f, aSpan);
+                }
+                else
+                {
+                    var aSite = new float[(long)outDim * siteRank];
+                    if (w.ResolvedAWeightDType == LoraWeightDType.F32) new ReadOnlySpan<float>((void*)w.AHandle, aSite.Length).CopyTo(aSite);
+                    else DequantAndScale((void*)w.AHandle, w.ResolvedAWeightDType, siteRank, outDim, 1.0f, aSite);
+                    for (int o = 0; o < outDim; o++) aSite.AsSpan(o * siteRank, siteRank).CopyTo(aSpan.Slice(o * rank, siteRank));
+                }
             }
             VulkanDevice.Buffer? b = null, a = null, s = null;
             int bLen = (int)(bPer * list.Count), aLen = (int)(aPer * list.Count);

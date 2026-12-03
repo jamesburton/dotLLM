@@ -148,9 +148,51 @@ public sealed class GgufLoraAdapterLoaderTests : IDisposable
 
         string emb = Write(w => Site(w, "token_embd.weight", 4, 1, 3, 1f));
         Assert.Contains("token_embd", Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("t", emb)).Message, StringComparison.Ordinal);
+    }
 
-        string mixed = Write(w => { Site(w, "blk.0.attn_output.weight", 4, 1, 3, 1f); Site(w, "blk.0.ffn_down.weight", 4, 2, 3, 1f); });
-        Assert.Contains("mixes ranks", Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("t", mixed)).Message, StringComparison.Ordinal);
+    [Fact]
+    public unsafe void Load_MixedRanks_UseLlamaCppPerTensorScale_AlphaOverTheTensorsOwnRank()
+    {
+        // llama.cpp reads the rank from each lora_b (llama-adapter.h get_scale: rank = b->ne[0]) and scales alpha / THAT rank (#2172): rank 1 -> 4, rank 4 -> 1 at alpha 4.
+        string mixed = Write(w => { Site(w, "blk.0.attn_output.weight", 5, 1, 3, 1f); Site(w, "blk.0.ffn_down.weight", 5, 4, 3, 10f); }, alpha: 4f);
+        using var a = GgufLoraAdapterLoader.Load("t", mixed, narrowF32ToF16: false);
+        Assert.Equal(4, a.Rank);   // the maximum site rank
+        ILoraAdapter view = a;
+        var big = a.GetLayerWeights(0, "down_proj")!.Value;
+        var small = a.GetLayerWeights(0, "o_proj")!.Value;
+        Assert.Equal(4, view.RankFor(in big));
+        Assert.Equal(1f, view.ScaleFor(in big));    // alpha / 4
+        Assert.Equal(1, view.RankFor(in small));
+        Assert.Equal(4f, view.ScaleFor(in small));  // alpha / 1
+        // The small site's buffers are exactly [1, 5] and [3, 1], not padded to rank 4.
+        Assert.Equal(Enumerable.Range(0, 5).Select(i => 1f + i), new ReadOnlySpan<float>((void*)small.BHandle, 5).ToArray());
+        Assert.Equal(Enumerable.Range(0, 3).Select(i => -1f - i), new ReadOnlySpan<float>((void*)small.AHandle, 3).ToArray());
+        // A blend weight multiplies the per-site scale.
+        var half = new ScaledLoraAdapter(a, 0.5f);
+        Assert.Equal(2f, half.ScaleFor(in small));
+        // No alpha key: scale 1 at every site, whatever its rank (llama.cpp: `alpha ? ... : scale`).
+        string unit = Write(w => { Site(w, "blk.0.attn_output.weight", 5, 1, 3, 1f); Site(w, "blk.0.ffn_down.weight", 5, 4, 3, 10f); }, withAlpha: false);
+        using var u = GgufLoraAdapterLoader.Load("t", unit, narrowF32ToF16: false);
+        ILoraAdapter uv = u;
+        var us = u.GetLayerWeights(0, "o_proj")!.Value; var ub = u.GetLayerWeights(0, "down_proj")!.Value;
+        Assert.Equal(1f, uv.ScaleFor(in us)); Assert.Equal(1f, uv.ScaleFor(in ub));
+    }
+
+    [Fact]
+    public void Compose_MixedRankSites_SumsRanksPerSite_AndKeepsTheirOwnScales()
+    {
+        string mixed = Write(w => { Site(w, "blk.0.attn_output.weight", 5, 1, 3, 1f); Site(w, "blk.0.ffn_down.weight", 5, 4, 3, 10f); }, alpha: 4f);
+        using var a = GgufLoraAdapterLoader.Load("t", mixed, narrowF32ToF16: false);
+        var cfg = new DotLLM.Core.Models.ModelConfig
+        {
+            Architecture = DotLLM.Core.Configuration.Architecture.Llama, VocabSize = 2, HiddenSize = 3, IntermediateSize = 5, NumLayers = 1, NumAttentionHeads = 1, NumKvHeads = 1, HeadDim = 3, MaxSequenceLength = 8,
+        };
+        using var c = LoraComposer.Compose([(a, 1f), (a, 1f)], cfg);
+        ILoraAdapter cv = c;
+        var small = c.GetLayerWeights(0, "o_proj")!.Value; var big = c.GetLayerWeights(0, "down_proj")!.Value;
+        Assert.Equal(2, cv.RankFor(in small));   // 1 + 1
+        Assert.Equal(8, cv.RankFor(in big));     // 4 + 4
+        Assert.Equal(8, c.Rank);
     }
 
     [Fact]
