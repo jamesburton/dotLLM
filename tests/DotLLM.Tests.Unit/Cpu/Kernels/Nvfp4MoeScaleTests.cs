@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Tensors;
 using DotLLM.Cpu.Kernels;
 using DotLLM.Cpu.Threading;
@@ -62,6 +63,74 @@ public sealed unsafe class Nvfp4MoeScaleTests
                 Assert.True(RelErr(actual, wrong) > 0.08);
         }
         finally { f.Dispose(); }
+    }
+
+    /// <summary>
+    /// #2124: the per-expert down LoRA delta must be added AFTER the NVFP4 output scale (llama.cpp <c>build_lora_mm_id</c> scales the base matmul only;
+    /// Vulkan applies the scale inside the GEMM before the delta; CPU gate/up already did). Independent oracle: delta_e is measured by running with an
+    /// adapter on expert e alone and NO down scale (where the old and new orders agree), then
+    /// right = base(scaled) + sum_e delta_e and the old-order result = base(scaled) + sum_e DownScale[e] * delta_e. The fixture is shown to tell the two apart.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(5)]
+    public void DownLora_IsAddedAfterDownScale(int seqLen)
+    {
+        var f = new Fixture(seqLen, 2124 + seqLen);
+        try
+        {
+            float[] baseScaled = f.Run(null, GateScale, UpScale, DownScale, 1f, 1f, 1f);
+            float[] baseUnscaled = f.Run(null, GateScale, UpScale, null, 1f, 1f, 1f);
+            float[] right = (float[])baseScaled.Clone();
+            float[] oldOrder = (float[])baseScaled.Clone();
+            for (int e = 0; e < NumExperts; e++)
+            {
+                using var one = BuildDownAdapter([e], 100 + e);
+                float[] withOne = f.Run(null, GateScale, UpScale, null, 1f, 1f, 1f, one);
+                for (int i = 0; i < right.Length; i++)
+                {
+                    float delta = withOne[i] - baseUnscaled[i];
+                    right[i] += delta;
+                    oldOrder[i] += delta * DownScale[e];
+                }
+            }
+
+            // Same per-expert factors (seed 100+e) as the single-expert runs above, all experts at once.
+            using var allSeeded = BuildDownAdapterPerExpertSeeds(NumExperts);
+            float[] actual = f.Run(null, GateScale, UpScale, DownScale, 1f, 1f, 1f, allSeeded);
+
+            Assert.True(RelErr(oldOrder, right) > 0.05, $"fixture cannot tell the old (scaled-delta) order from the right one: {RelErr(oldOrder, right)}");
+            Assert.True(RelErr(actual, right) < 1e-4, $"delta not added after DownScale: rel err vs right {RelErr(actual, right)}, vs old order {RelErr(actual, oldOrder)}");
+        }
+        finally { f.Dispose(); }
+    }
+
+    private static LoraAdapter BuildDownAdapterPerExpertSeeds(int experts)
+    {
+        var names = Enumerable.Range(0, experts).Select(e => $"mlp.experts.{e}.down_proj").ToArray();
+        var adapter = new LoraAdapter("nvfp4-down", rank: 1, alpha: 1f, targetModules: names);
+        for (int e = 0; e < experts; e++) AddDownFactors(adapter, e, 100 + e);
+        return adapter;
+    }
+
+    private static LoraAdapter BuildDownAdapter(int[] experts, int seed)
+    {
+        var adapter = new LoraAdapter("nvfp4-down", rank: 1, alpha: 1f, targetModules: experts.Select(e => $"mlp.experts.{e}.down_proj").ToArray());
+        foreach (int e in experts) AddDownFactors(adapter, e, seed);
+        return adapter;
+    }
+
+    /// <summary>Rank-1 factors for <c>down_proj</c> (input = Inter, output = Hidden), deterministic in <paramref name="seed"/>; delta ~ comparable to the base.</summary>
+    private static void AddDownFactors(LoraAdapter adapter, int expert, int seed)
+    {
+        var rng = new Random(seed);
+        nint bHandle = LoraAdapter.AllocAligned(Inter);
+        nint aHandle = LoraAdapter.AllocAligned(Hidden);
+        var b = new Span<float>((void*)bHandle, Inter);
+        var a = new Span<float>((void*)aHandle, Hidden);
+        for (int i = 0; i < Inter; i++) b[i] = (rng.NextSingle() * 2f - 1f) * 0.5f;
+        for (int i = 0; i < Hidden; i++) a[i] = (rng.NextSingle() * 2f - 1f) * 20f;
+        adapter.AddLayerWeights(0, $"mlp.experts.{expert}.down_proj", new LoraLayerWeights(AHandle: aHandle, BHandle: bHandle, InputDim: Inter, OutputDim: Hidden));
     }
 
     [Fact]
@@ -221,7 +290,7 @@ public sealed unsafe class Nvfp4MoeScaleTests
             return p;
         }
 
-        public float[] Run(ComputeThreadPool? pool, float[]? g, float[]? u, float[]? d, float sg, float su, float sd)
+        public float[] Run(ComputeThreadPool? pool, float[]? g, float[]? u, float[]? d, float sg, float su, float sd, ILoraAdapter? lora = null)
         {
             int[] assignExpert = new int[TopK * _seqLen];
             float[] assignWeight = new float[TopK * _seqLen];
@@ -243,7 +312,7 @@ public sealed unsafe class Nvfp4MoeScaleTests
                 NumExperts, TopK, Hidden, Inter, _seqLen,
                 sharedGateProj: _withShared ? [0] : [], sharedUpProj: _withShared ? [0] : [], sharedDownProj: _withShared ? [0] : [],
                 sharedIntermediateSize: _withShared ? Inter : 0, sharedExpertGate: ReadOnlySpan<float>.Empty,
-                loraAdapter: null, loraLayer: 0, threadPool: pool,
+                loraAdapter: lora, loraLayer: 0, threadPool: pool,
                 sharedGateRaw: sgp, sharedGateRawQt: QuantizationType.NVFP4,
                 sharedUpRaw: sup, sharedUpRawQt: QuantizationType.NVFP4,
                 sharedDownRaw: sdp, sharedDownRawQt: QuantizationType.NVFP4,

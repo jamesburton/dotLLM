@@ -1064,6 +1064,12 @@ public static unsafe partial class MoeSwiGluMlp
                     hiddenSize, intermediateSize, batch,
                     preQuantizedInput: null, threadPool, ctx.PackedLegacy);
 
+                // Per-expert NVFP4 output scale belongs to the base GEMM only (#2124): apply it BEFORE the LoRA delta, as gate/up do
+                // (and Vulkan), so the delta is not scaled by it. The F16-range rescale below stays in the scatter: it multiplies
+                // base and delta alike because the delta is computed from the same rescaled input.
+                if (ctx.DownScale is not null)
+                    ScaleInPlace(downBatchPtr, (long)batch * hiddenSize, ctx.DownScale[e]);
+
                 if (loraAdapter is not null)
                     ApplyLoraDelta(loraAdapter, loraLayer, ExpertProjectionName(e, "down_proj"),
                         siluBatchPtr, downBatchPtr, batch, intermediateSize, hiddenSize);
@@ -1076,8 +1082,8 @@ public static unsafe partial class MoeSwiGluMlp
                     int slot = bucketSlots[start + b];
                     var src = new ReadOnlySpan<float>(downBatchPtr + (long)b * hiddenSize, hiddenSize);
                     var dst = new Span<float>(scatterDownPtr + (long)(t * numExpertsPerTok + slot) * hiddenSize, hiddenSize);
-                    // F16-range rescale (a power of two, exact) times the down bank's per-expert NVFP4 scale.
-                    float rowScale = ctx.DownScale is null ? downScaleBuf[b] : downScaleBuf[b] * ctx.DownScale[e];
+                    // F16-range rescale (a power of two, exact); the per-expert NVFP4 scale was applied above, before the LoRA delta.
+                    float rowScale = downScaleBuf[b];
                     if (rowScale != 1f)
                         TensorPrimitives.Multiply(src, rowScale, dst);
                     else
