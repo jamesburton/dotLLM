@@ -210,15 +210,15 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
         using (var kv = model.CreateKvCache(16))
         {
             Rows(((IModel)model).Forward(Prompt, PromptPos, -1, kv, null));
-            Assert.Throws<InvalidOperationException>(() => ((IModel)model).Forward([3], [5], -1, kv, a));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [5], -1, kv, a));
             Rows(((IModel)model).Forward([3], [5], -1, kv, null));
         }
         model.ResetSequenceState();
         using (var kv = model.CreateKvCache(16))
         {
             Rows(((IModel)model).Forward(Prompt, PromptPos, -1, kv, a));
-            Assert.Throws<InvalidOperationException>(() => ((IModel)model).Forward([3], [5], -1, kv, null));
-            Assert.Throws<InvalidOperationException>(() => ((IModel)model).Forward([3], [5], -1, kv, b));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [5], -1, kv, null));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [5], -1, kv, b));
             Assert.Equal(oneShot.Skip(5 * V).ToArray(), Rows(((IModel)model).Forward([3], [5], -1, kv, a)));
         }
         using var s = model.CreateSequenceState()!;
@@ -226,7 +226,7 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
         using (var kv = model.CreateKvCache(16))
             Rows(model.ForwardBatch([new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv, SsmState = ss, Adapter = a }], -1)[0]);
         using (var freshKv = model.CreateKvCache(16))
-            Assert.Throws<InvalidOperationException>(() => model.ForwardBatch([new() { TokenIds = new[] { 3 }, Positions = new[] { 5 }, KvCache = freshKv, SsmState = ss, Adapter = b }], -1));
+            Assert.Throws<LoraStateConflictException>(() => model.ForwardBatch([new() { TokenIds = new[] { 3 }, Positions = new[] { 5 }, KvCache = freshKv, SsmState = ss, Adapter = b }], -1));
         using var kv2 = model.CreateKvCache(16);
         float[] restarted = Rows(model.ForwardBatch([new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv2, SsmState = ss, Adapter = b }], -1)[0]);
         using var s3 = model.CreateSequenceState()!; using var kv3 = model.CreateKvCache(16);
