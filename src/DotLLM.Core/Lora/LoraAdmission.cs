@@ -47,3 +47,19 @@ public static class LoraAdmission
         model.RequireAdapterAcceptable(adapter);   // per-adapter sites / shapes: an adapter the model cannot apply WHOLE is refused here, before prefill
     }
 }
+
+/// <summary>
+/// Thrown when a recurrent state or KV cache that holds one adapter's (or the base model's) history is continued under another (#2167, #2199). Sequence state is never shared across adapters;
+/// the server maps this to a client error (HTTP 400, code <see cref="ErrorCode"/>), not a 500.
+/// </summary>
+public sealed class LoraStateConflictException : InvalidOperationException
+{
+    /// <summary>Stable machine-readable error code surfaced on the wire (<c>error.code</c>).</summary>
+    public const string ErrorCode = "lora_state_conflict";
+
+    /// <summary>Creates the conflict with a complete message.</summary>
+    /// <param name="message">What owns the state and what tried to continue it.</param>
+    public LoraStateConflictException(string message) : base(message)
+    {
+    }
+}

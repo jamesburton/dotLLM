@@ -11,14 +11,14 @@ internal static class Lfm2Lora
     /// <param name="allowRoutedExperts">False on a backend with no routed-expert hook: such an entry is refused whole, naming it (a <see cref="LoraNotSupportedException"/>), never skipped.</param>
     public static void Validate(ILoraAdapter adapter, ModelConfig config, bool allowRoutedExperts = true)
     {
-        if (adapter.Rank <= 0) throw new ArgumentException("LoRA rank must be positive.", nameof(adapter));
+        if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
         var entries = adapter.EnumerateWeights()
-            ?? throw new NotSupportedException("LFM2 LoRA requires an enumerable adapter so every target can be validated before state changes.");
+            ?? throw new LoraNotSupportedException("LFM2 LoRA requires an enumerable adapter so every target can be validated before state changes.");
         foreach (var (layer, proj, region, w) in entries)
         {
             string site = $"LoRA '{adapter.Name}' layer {layer} projection '{proj}'";
             if (region != LoraRegion.Any) throw new LoraNotSupportedException($"{site}: region-scoped entries are not supported by LFM2 (a text-only model: the region would be silently dropped).");
-            if ((uint)layer >= (uint)config.NumLayers) throw new ArgumentException($"{site}: layer is outside the model.");
+            if ((uint)layer >= (uint)config.NumLayers) throw new LoraNotSupportedException($"{site}: layer is outside the model.");
             int h = config.HiddenSize, q = config.NumAttentionHeads * config.HeadDim;
             int kv = config.HybridLayout!.HeadCountKv[layer] * config.HeadDim;
             bool conv = config.HybridLayout.LayerKind[layer] == HybridLayerKind.ShortConv;
@@ -43,11 +43,11 @@ internal static class Lfm2Lora
                         { expected = parts[3] == "down_proj" ? (config.Moe.MoeIntermediateSize, h) : (h, config.Moe.MoeIntermediateSize); break; }
                     }
                     if (proj is "in_proj" or "out_proj" or "q_proj" or "k_proj" or "v_proj" or "o_proj" or "gate_proj" or "up_proj" or "down_proj")
-                        throw new ArgumentException($"{site}: projection does not exist on this layer kind.");
-                    throw new NotSupportedException($"{site}: unsupported LFM2 LoRA target. Norms, convolution kernels, routers, embeddings and LM head cannot be adapted.");
+                        throw new LoraNotSupportedException($"{site}: projection does not exist on this layer kind.");
+                    throw new LoraNotSupportedException($"{site}: unsupported LFM2 LoRA target. Norms, convolution kernels, routers, embeddings and LM head cannot be adapted.");
             }
             if (w.InputDim != expected.In || w.OutputDim != expected.Out)
-                throw new ArgumentException($"{site}: factor shape {w.InputDim}x{w.OutputDim} differs from projection {expected.In}x{expected.Out}.");
+                throw new LoraNotSupportedException($"{site}: factor shape {w.InputDim}x{w.OutputDim} differs from projection {expected.In}x{expected.Out}.");
         }
     }
 }
