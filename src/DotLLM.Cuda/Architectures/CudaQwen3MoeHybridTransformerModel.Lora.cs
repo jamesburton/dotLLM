@@ -44,6 +44,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);
         ObjectDisposedException.ThrowIf(_disposed, this);
         RequireAdapterAcceptable(adapter);   // before any device work or state change (cached per adapter)
+        // qwen4exp (#2168): a scale-0 adapter adds exactly nothing, so it takes the un-adapted path (the MoE grouped / bucketed kernels, whose summation order differs from the
+        // per-expert loop an active adapter forces): logits are bit-identical to no adapter. It is still validated above, so a bad zero-scale adapter is refused.
+        if (_q4 is not null && adapter.Alpha == 0f) return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);
         _context.MakeCurrent();
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA Qwen3.5 MoE hybrid: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");

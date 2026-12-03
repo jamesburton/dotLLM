@@ -25,6 +25,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>Rows per internal chunk of a forward (bounds the 4-stream scratch: 2 x rows x streams x hidden x 4 B). <c>DOTLLM_Q4E_CUDA_CHUNK</c> overrides.</summary>
     private static readonly int s_q4ChunkRows = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_Q4E_CUDA_CHUNK"), out int c) && c > 0 ? c : 512;
 
+    /// <summary>Rows per internal chunk of a forward; defaults to <c>DOTLLM_Q4E_CUDA_CHUNK</c> / 512 (test seam: chunked vs unchunked parity).</summary>
+    internal int Q4ChunkRows { get; set; } = s_q4ChunkRows;
+
+    /// <summary>Rows (positions) each QSA layer's uncached-window K/V scratch holds in the forward in progress.</summary>
+    private int _q4UncachedRows;
+
     /// <summary>Device byte budget of the transient indexer score matrix (<c>rows x visible blocks</c>) per sparse-attention step.</summary>
     private const long Q4ScoreBudgetBytes = 64L << 20;
 
@@ -289,13 +295,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         }
         else
         {
-            // Uncached window: this call's K/V for every QSA layer live in per-call F16 scratch (one layer at a time), indexed by absolute position.
+            // Uncached window: this call's K/V for EVERY QSA layer live in per-call F16 scratch, one [T, kvElems] slab per attention layer (a later chunk reads
+            // its own layer's earlier rows, so the layers cannot share a slab), indexed by absolute position.
             int kvElems = Config.NumKvHeads * Config.HeadDim;
-            Q4Ensure(ref q4.UncachedK, ref q4.UncachedKBytes, (long)T * kvElems * sizeof(ushort), "Qwen4Exp uncached K scratch");
-            Q4Ensure(ref q4.UncachedV, ref q4.UncachedVBytes, (long)T * kvElems * sizeof(ushort), "Qwen4Exp uncached V scratch");
+            long slabBytes = (long)T * kvElems * sizeof(ushort) * _attentionLayerCount;
+            Q4Ensure(ref q4.UncachedK, ref q4.UncachedKBytes, slabBytes, "Qwen4Exp uncached K scratch (per attention layer)");
+            Q4Ensure(ref q4.UncachedV, ref q4.UncachedVBytes, slabBytes, "Qwen4Exp uncached V scratch (per attention layer)");
+            _q4UncachedRows = T;
         }
 
-        int chunk = Math.Min(T, Math.Max(1, s_q4ChunkRows));
+        int chunk = Math.Min(T, Math.Max(1, Q4ChunkRows));
         Q4EnsureChunkScratch(chunk);
         _state.EnsureCapacity(chunk);
         int vocab = Config.VocabSize;
@@ -474,9 +483,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         }
         else
         {
-            _kernels.LaunchConvertF32ToF16(k, q4.UncachedK + (nint)((long)positions[0] * kvElems * sizeof(ushort)), tc * kvElems, streamH);
-            _kernels.LaunchConvertF32ToF16(v, q4.UncachedV + (nint)((long)positions[0] * kvElems * sizeof(ushort)), tc * kvElems, streamH);
-            kc = q4.UncachedK; vc = q4.UncachedV;
+            long slab = (long)_kvSlotForLayer[layer] * _q4UncachedRows * kvElems * sizeof(ushort);
+            _kernels.LaunchConvertF32ToF16(k, q4.UncachedK + (nint)(slab + (long)positions[0] * kvElems * sizeof(ushort)), tc * kvElems, streamH);
+            _kernels.LaunchConvertF32ToF16(v, q4.UncachedV + (nint)(slab + (long)positions[0] * kvElems * sizeof(ushort)), tc * kvElems, streamH);
+            kc = q4.UncachedK + (nint)slab; vc = q4.UncachedV + (nint)slab;
         }
 
         // ── indexer append: pool the blocks this chunk completes, then rewrite the partial tail ──

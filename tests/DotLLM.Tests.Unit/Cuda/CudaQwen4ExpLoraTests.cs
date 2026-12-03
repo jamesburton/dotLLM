@@ -274,7 +274,10 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         Assert.True(diff < 0.02f * effect + 1e-3f, $"runtime vs merged: {diff:E3} (effect {effect:E3})");
     }
 
-    /// <summary>No adapter, a zero-scale adapter (alpha 0) and an adapter with all-zero factors give identical logits (the hook leaves y untouched, it does not add -0 + 0).</summary>
+    /// <summary>
+    /// A zero-scale adapter (alpha 0) takes the un-adapted path, so its logits are bit-identical to no adapter (it is still validated). An adapter with all-zero factors but a live scale
+    /// runs the per-expert MoE loop an active adapter forces, whose summation order differs from the grouped path: it is held to a bound, not to bit identity.
+    /// </summary>
     [SkippableFact]
     public void NullZeroScaleAndZeroFactorAdapters_AreIdenticalToNoAdapter()
     {
@@ -284,9 +287,14 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         int T = 24; int[] ids = Ids.AsSpan(0, T).ToArray();
         float[] none = GpuRun(gpu, ids, null);
         var zeroScale = Adapter("zero-scale", sites, alpha: 0f);
+        // A bad zero-scale adapter is still refused: validation runs before the short-circuit.
+        var badZero = Adapter("bad-zero", [new Site(0, "shared_expert.gate_proj", gpu.Config.HiddenSize, 8, new float[8 * Rank], new float[Rank * gpu.Config.HiddenSize])], alpha: 0f);
+        Assert.Throws<NotSupportedException>(() => gpu.Forward(ids, Pos(ids.Length), -1, null, badZero));
         var zeroFactors = Adapter("zero-factors", sites.Select(s => s with { A = new float[s.A.Length], B = new float[s.B.Length] }));
         Assert.Equal(none, GpuRun(gpu, ids, zeroScale));
-        Assert.Equal(none, GpuRun(gpu, ids, zeroFactors));
+        float[] zf = GpuRun(gpu, ids, zeroFactors);
+        float scale = 1e-12f; foreach (float v in none) scale = MathF.Max(scale, MathF.Abs(v));
+        Assert.True(MaxDiff(none, zf) <= 1e-5f * scale, $"zero-factor adapter moves the logits by {MaxDiff(none, zf):E3} (scale {scale:E3})");
         Assert.Equal(none, GpuRun(gpu, ids, null));     // no trace of the adapters left on the model
     }
 

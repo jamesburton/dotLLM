@@ -163,7 +163,9 @@ public sealed class CudaQwen4ExpParityTests
         }
     }
 
-    private static Q4eGeometry SparseGeometry => Qwen4ExpRandomGguf.Tiny with { Budget = 16, Context = 256 };   // 4 blocks of 4 tokens: sparse beyond 20 tokens
+    // 4 blocks of 4 tokens: sparse beyond 20 tokens. 8 layers = TWO QSA layers (3 and 7) and six GDN layers, so a KV-slot, indexer-state or per-layer scratch mix-up between
+    // attention layers is observable (one QSA layer, the default 4-layer fixture, hides all of them).
+    private static Q4eGeometry SparseGeometry => Qwen4ExpRandomGguf.Tiny with { Budget = 16, Context = 256, Layers = 8 };
 
     /// <summary>Beyond the budget the indexer selects blocks: CUDA follows the CPU's SPARSE forward, which differs from the dense forward (the control that proves selection is active).</summary>
     [SkippableFact]
@@ -246,6 +248,44 @@ public sealed class CudaQwen4ExpParityTests
             var (rel, kl, _) = VulkanQwen4ExpParityTests.Compare(Q4eCudaRig.Row(whole, 0), Q4eCudaRig.Row(tail, 0));
             _out.WriteLine($"split at {firstChunk}: relL2 {rel:E3}, KL {kl:E3}");
             Assert.True(rel < 1e-4, $"split prefill diverges from single-shot: relL2 {rel:E3}");
+        }
+        finally { try { File.Delete(path); } catch (IOException) { } }
+    }
+
+    /// <summary>
+    /// The internal chunk loop is exact: a forward split into chunks of 5 / 7 / 13 rows (split points inside indexer blocks and across the sparse threshold) equals the single-chunk forward,
+    /// cached and uncached. The uncached case also guards the per-attention-layer K/V scratch (a later chunk reads its own layer's earlier rows).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(5, true)]
+    [InlineData(7, true)]
+    [InlineData(13, true)]
+    [InlineData(5, false)]
+    [InlineData(13, false)]
+    public void ChunkedForward_EqualsSingleChunk(int chunkRows, bool cached)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        string path = Path.Combine(Path.GetTempPath(), "dotllm-q4e-chunk-" + Guid.NewGuid().ToString("N") + ".gguf");
+        File.WriteAllBytes(path, Qwen4ExpRandomGguf.Build(SparseGeometry, Q4eQuant.F32));
+        try
+        {
+            using var m = Q4eCudaRig.LoadCuda(path, ptx, CudaQwen4ExpPrecision.Reference, out var g);
+            using var _ = g;
+            int T = 90;
+            var ids = VulkanQwen4ExpParityTests.Ids(T, m.Config.VocabSize, seed: 41);
+            var pos = Enumerable.Range(0, T).ToArray();
+            float[][] Run(int rows)
+            {
+                m.Q4ChunkRows = rows;
+                using var t = cached ? m.Forward(ids, pos, -1, m.CreateKvCache(128)) : m.Forward(ids, pos, -1);
+                return Enumerable.Range(0, T).Select(r => Q4eCudaRig.Row(t, r)).ToArray();
+            }
+            var whole = Run(512);
+            var split = Run(chunkRows);
+            double worst = 0;
+            for (int r = 0; r < T; r++) worst = Math.Max(worst, VulkanQwen4ExpParityTests.Compare(whole[r], split[r]).RelL2);
+            _out.WriteLine($"chunk {chunkRows} cached={cached}: worst relL2 vs single chunk {worst:E3}");
+            Assert.True(worst < 1e-4, $"chunk {chunkRows} (cached {cached}) diverges from the single-chunk forward: {worst:E3}");
         }
         finally { try { File.Delete(path); } catch (IOException) { } }
     }
