@@ -66,4 +66,23 @@ public static class VisionLoraSites
         return DotLLM.Core.Identity.ModifierSetDigest.OfLora(adapter!) + "@"
             + (adapter!.Alpha / adapter.Rank).ToString("R", System.Globalization.CultureInfo.InvariantCulture);
     }
+
+    /// <summary>
+    /// Refuses, naming the site, every factor pair the tower has no linear for (wrong site name for this projector type, block index out of range) or whose
+    /// shape differs from the base linear. <paramref name="dims"/> returns (in, out) of a site, or null when the tower has no such linear.
+    /// </summary>
+    public static void Validate(ILoraAdapter adapter, string tower, int blocks, Func<int, string, (int In, int Out)?> dims)
+    {
+        foreach (var (index, site, w) in adapter.EnumerateVisionWeights())
+        {
+            string name = VisionLoraSites.TensorName(index, site);
+            if (VisionLoraSites.IsBlockSite(site) && index >= blocks)
+                throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' targets {name}; the {tower} vision tower has {blocks} blocks.");
+            var d = dims(index, site)
+                ?? throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' targets {name}, which is not a linear of the {tower} vision tower / projector.");
+            if (w.InputDim != d.In || w.OutputDim != d.Out)
+                throw new ArgumentException($"LoRA adapter '{adapter.Name}' {name} is {w.InputDim}x{w.OutputDim}; the base linear is {d.In}x{d.Out}.");
+        }
+    }
+
 }

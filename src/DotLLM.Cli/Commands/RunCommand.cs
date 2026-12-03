@@ -843,6 +843,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 // Vision-tower / projector LoRA (#2170): a device encoder without adapter hooks hands the encode to the CPU tower (host F16 embeddings either way).
                 if (DotLLM.Core.Lora.VisionLoraSites.HasVision(loraAdapter) && !towerEncoder.SupportsVisionLora)
                 {
+                    DotLLM.Models.Vision.VisionLoraFallback.Warn(towerEncoder.GetType().Name, loraAdapter!.Name);
                     towerEncoder.Dispose();
                     towerEncoder = DotLLM.Models.Vision.VisionSupport.LoadEncoder(mmproj, threadingInfo, imageLimits.OverLimit);
                 }

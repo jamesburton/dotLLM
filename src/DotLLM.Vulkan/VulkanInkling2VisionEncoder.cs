@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Vision;
 using DotLLM.Cpu.Kernels;
 using DotLLM.Models.Gguf;
@@ -57,6 +58,23 @@ public sealed unsafe class VulkanInkling2VisionEncoder : IImageEncoder
     private readonly List<VulkanDevice.Buffer> _scratch = new();
     private VulkanDevice.Buffer _pix = null!, _rope = null!, _x = null!, _xn = null!, _q = null!, _k = null!, _v = null!, _att = null!, _hid = null!, _out = null!;
     private long _pixCap, _npos, _outCap;
+
+    // Vision-tower / projector LoRA (#2170): factors and kernels live in _lora; _adapter is set for the duration of one adapted Encode.
+    private VulkanVisionLora? _lora;
+    private ILoraAdapter? _adapter;
+    private bool _loraOn;
+
+    /// <summary>Test seam: deliberately wrong vision-LoRA application (the CPU encoders' <see cref="VisionLoraMutant"/>).</summary>
+    internal VisionLoraMutant LoraMutant { get; set; }
+
+    /// <summary>Test seam: receives the tensor name of every site a delta was recorded for.</summary>
+    internal Action<string>? LoraTap { get; set; }
+
+    /// <summary>Device bytes held by the resident adapter's factors and scratch (0 without one).</summary>
+    public long LoraDeviceBytes => _lora?.DeviceBytes ?? 0;
+
+    /// <inheritdoc/>
+    public bool SupportsVisionLora => true;
 
     /// <summary>
     /// Storage format of the tower's activations (the residual stream, norm outputs, Q/K/V, attention output, the up-projection). Default <see cref="Inkling2ActFormat.F16"/> since #2075 (user ruling
@@ -363,6 +381,55 @@ public sealed unsafe class VulkanInkling2VisionEncoder : IImageEncoder
             w.Buf, x, epi == 5 ? _dummy : y, bias ?? _dummy, ls ?? _dummy, epi == 3 ? _rope : _dummy, epi == 5 ? y : _dummy);
     }
 
+    private OlalaKernel RawKernel(string name, int buffers, int pushWords, params uint[] spec)
+    {
+        string key = name + "|" + string.Join(",", spec);
+        if (!_kernels.TryGetValue(key, out var k)) _kernels[key] = k = new OlalaKernel(_device, _spvDir, name, buffers, pushWords, spec);
+        return k;
+    }
+
+    /// <summary>
+    /// <see cref="Gemm"/> for a site that may carry vision LoRA (#2170). An adapted site is split: the GEMM runs with the bias-only epilogue (or the residual add), then the delta joins and the
+    /// epilogue the fused kernel would have run (GELU, RoPE of q / k, layer-scale residual, the F16 store) is finished by <c>vit_lora_apply</c>; an unadapted site keeps the fused kernel.
+    /// <paramref name="tempAct"/> holds the pre-store rows of the F16-output GEMM (epilogue 5).
+    /// </summary>
+    private void GemmA(int index, string site, Mat w, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int T, uint epi, VulkanDevice.Buffer? bias = null, VulkanDevice.Buffer? ls = null,
+        bool merge = false, int mw = 0, int gw = 0, int posOff = 0, VulkanDevice.Buffer? tempAct = null)
+    {
+        if (!_loraOn || !_lora!.Has(index, site)) { Gemm(w, x, y, T, epi, bias, ls, merge, mw, gw, posOff); return; }
+        if (_ropeF32 && epi == 3)
+            throw new LoraNotSupportedException("vision LoRA on the Inkling 2 Vulkan ViT does not run in the F32 RoPE-table measurement arm (DOTLLM_VISION_ROPE_F32); unset it.");
+        int xk = merge ? 2 : 0;
+        var zero = bias ?? _lora.ZeroBias(w.Out);
+        switch (epi)
+        {
+            case 0:
+                Gemm(w, x, y, T, 0, bias);
+                _lora.Apply(index, site, xk, x, null, w.In, T, w.In, mw, gw, posOff, y, w.Out, 0);
+                break;
+            case 1:
+                Gemm(w, x, y, T, 0, bias);
+                _lora.Apply(index, site, xk, x, null, w.In, T, w.In, mw, gw, posOff, y, w.Out, 5);
+                break;
+            case 2:
+                Gemm(w, x, y, T, 2, bias, ls);
+                _lora.Apply(index, site, xk, x, null, w.In, T, w.In, mw, gw, posOff, y, w.Out, 2, ls: ls);
+                break;
+            case 3:
+                Gemm(w, x, y, T, 0, bias);
+                _lora.Apply(index, site, xk, x, null, w.In, T, w.In, mw, gw, posOff, y, w.Out, 3, rope: _rope);
+                break;
+            case 4:
+                Gemm(w, x, y, T, 0, zero, null, merge, mw, gw, posOff);
+                _lora.Apply(index, site, xk, x, null, w.In, T, w.In, mw, gw, posOff, y, w.Out, 5);
+                break;
+            default:   // 5: the F16 embeddings
+                Gemm(w, x, tempAct!, T, 0, zero);
+                _lora.Apply(index, site, xk, x, null, w.In, T, w.In, mw, gw, posOff, tempAct!, w.Out, 4, yh: y);
+                break;
+        }
+    }
+
     private void LayerNorm(VulkanDevice.Buffer x, VulkanDevice.Buffer gamma, VulkanDevice.Buffer beta, VulkanDevice.Buffer y, int rows)
         => Run(Kernel("vit_layernorm", 4, 2), [(uint)rows, F(_eps)], (uint)rows, 1, 1, x, gamma, beta, y);
 
@@ -408,6 +475,38 @@ public sealed unsafe class VulkanInkling2VisionEncoder : IImageEncoder
                 return EncodeHalfPixels(new ReadOnlySpan<byte>((void*)f16, checked((int)(px * 2))), w, h, image.ContentHash, cancellationToken);
             }
             finally { NativeMemory.AlignedFree((void*)f32); NativeMemory.AlignedFree((void*)f16); }
+        }
+    }
+
+    /// <summary>Refuses, naming the site, any factor pair this tower has no matching linear for (same table as the CPU encoder).</summary>
+    internal void ValidateAdapter(ILoraAdapter adapter)
+        => VulkanVisionLora.Validate(adapter, "Inkling 2 (inkling2v)", _nLayer, (index, site) => site switch
+        {
+            VisionLoraSites.PatchEmbd => (3 * P * P, E),
+            VisionLoraSites.AttnQ or VisionLoraSites.AttnK or VisionLoraSites.AttnV or VisionLoraSites.AttnOut => (E, E),
+            VisionLoraSites.FfnUp => (E, Ff),
+            VisionLoraSites.FfnDown => (Ff, E),
+            VisionLoraSites.Mm1 => (_mm1.In, _mm1.Out),
+            VisionLoraSites.Mm2 => (_mm2.In, _mm2.Out),
+            _ => null,
+        });
+
+    /// <inheritdoc/>
+    public ImageEmbeddings Encode(DecodedImage image, ILoraAdapter? adapter, CancellationToken cancellationToken = default)
+    {
+        if (!VisionLoraSites.HasVision(adapter)) return Encode(image, cancellationToken);
+        ArgumentNullException.ThrowIfNull(image);
+        ValidateAdapter(adapter!);
+        lock (_lock)
+        {
+            _adapter = adapter;
+            try
+            {
+                var result = Encode(image, cancellationToken);
+                result.VisionAdapterIdentity = VisionLoraSites.IdentityOf(adapter);
+                return result;
+            }
+            finally { _adapter = null; _loraOn = false; _lora?.End(); }
         }
     }
 
@@ -473,10 +572,25 @@ public sealed unsafe class VulkanInkling2VisionEncoder : IImageEncoder
 
     private void RecordTower(int W, int gw, int gh, int n, int npos, int nm, int mw, CancellationToken ct)
     {
+        _loraOn = _adapter is not null;
+        if (_loraOn)
+        {
+            _lora ??= new VulkanVisionLora(_device, _nLayer, _dummy, (name, b, pw, spec) => Kernel(name, b, pw, spec),
+                (k, push, gx, gy, gz, bufs) => Run(k, push, gx, gy, gz, bufs), () => { foreach (var kk in _kernels.Values) kk.InvalidateDescriptorCache(); });
+            _lora.Tap = LoraTap;
+            _lora.Begin(_adapter!, npos, LoraMutant);
+        }
         // 1. CLS row + patch embedding + position embedding -> x
         Run(Kernel("vit_cls", 3, 0), [], (uint)((E + 255) / 256), 1, 1, _cls, _clsPos, _x);
         uint wt = _embedPrecision switch { VisionEmbedPrecision.F32 => 0u, VisionEmbedPrecision.F16 => 1u, _ => 2u };
         Run(Kernel("vit_patch_embd", 4, 6, wt), [(uint)gw, (uint)gh, (uint)W, 1u, (uint)_ns, (uint)n], (uint)(E / 64), (uint)((n + 63) / 64), 1, _pix, _patchW, _posW, _x);
+        if (_loraOn && _lora!.Has(0, VisionLoraSites.PatchEmbd))
+        {
+            // The delta is a linear over the im2col rows (CLS row first in x, hence yOff = E).
+            var rows = _lora.Rows((long)n * 1200 * 2);
+            Run(RawKernel("vit_im2col", 2, 3, 20u, 1u), [(uint)gw, (uint)W, (uint)n], (uint)(((long)n * 1200 + 255) / 256), 1, 1, _pix, rows);
+            _lora.Apply(0, VisionLoraSites.PatchEmbd, 1, _dummy, rows, 1200, n, 1200, 0, 0, 0, _x, E, 0, yOff: E);
+        }
         TraceBuf("embeddings", _x, npos, E);
 
         // 2. pre-LN (the result is the residual stream: ping-pong the two row buffers)
@@ -491,9 +605,9 @@ public sealed unsafe class VulkanInkling2VisionEncoder : IImageEncoder
             ct.ThrowIfCancellationRequested();
             var b = _blocks[il];
             LayerNorm(x, b.Ln1W, b.Ln1B, xn, npos);
-            Gemm(b.Q, xn, _q, npos, 3, b.QB);
-            Gemm(b.K, xn, _k, npos, 3, b.KB);
-            Gemm(b.V, xn, _v, npos, 0, b.VB);
+            GemmA(il, VisionLoraSites.AttnQ, b.Q, xn, _q, npos, 3, b.QB);
+            GemmA(il, VisionLoraSites.AttnK, b.K, xn, _k, npos, 3, b.KB);
+            GemmA(il, VisionLoraSites.AttnV, b.V, xn, _v, npos, 0, b.VB);
             if (Trace is not null) { TraceBuf($"q-{il}", _q, npos, E); TraceBuf($"k-{il}", _k, npos, E); TraceBuf($"v-{il}", _v, npos, E); }
             // attention in query chunks so a long sequence is several short submits (GPU watchdog)
             int qChunk = bigSeq ? 2048 : ((npos + 15) / 16) * 16;
@@ -505,19 +619,19 @@ public sealed unsafe class VulkanInkling2VisionEncoder : IImageEncoder
                 if (bigSeq) Flush();
             }
             if (Trace is not null) TraceBuf($"att-{il}", _att, npos, E);
-            Gemm(b.O, _att, x, npos, 2, b.OB, b.Ls1);
+            GemmA(il, VisionLoraSites.AttnOut, b.O, _att, x, npos, 2, b.OB, b.Ls1);
             LayerNorm(x, b.Ln2W, b.Ln2B, xn, npos);
-            Gemm(b.Up, xn, _hid, npos, 1, b.UpB);
+            GemmA(il, VisionLoraSites.FfnUp, b.Up, xn, _hid, npos, 1, b.UpB);
             if (Trace is not null) TraceBuf($"hid-{il}", _hid, npos, Ff);
-            Gemm(b.Down, _hid, x, npos, 2, b.DownB, b.Ls2);
+            GemmA(il, VisionLoraSites.FfnDown, b.Down, _hid, x, npos, 2, b.DownB, b.Ls2);
             if (Trace is not null) TraceBuf($"layer_out-{il}", x, npos, E);
             else if (bigSeq) Flush();
         }
         TraceBuf("encoder_out", x, npos, E);
 
         // 3. 2x2 merge (the mm.1 activation addressing), mm.1 + erf GELU, mm.2 -> F16 output. The CLS row is the first row of x (posOff 1).
-        Gemm(_mm1, x, _hid, nm, 4, merge: true, mw: mw, gw: gw, posOff: 1);
-        Gemm(_mm2, _hid, _out, nm, 5);
+        GemmA(0, VisionLoraSites.Mm1, _mm1, x, _hid, nm, 4, merge: true, mw: mw, gw: gw, posOff: 1);
+        GemmA(0, VisionLoraSites.Mm2, _mm2, _hid, _out, nm, 5, tempAct: _q);
     }
 
     /// <summary>Rope table (F16 <c>npos x 64</c>): per token cos_w[16] sin_w[16] cos_h[16] sin_h[16]; the CPU's float angles (repeated multiplication as <c>ggml_rope_cache_init</c>), rounded to F16.</summary>
@@ -561,6 +675,7 @@ public sealed unsafe class VulkanInkling2VisionEncoder : IImageEncoder
         foreach (var k in _kernels.Values) k.Dispose();
         _kernels.Clear();
         _submit.Dispose();
+        _lora?.Dispose();
         ReleaseScratch();
         foreach (var t in _ropeTables.Values) NativeMemory.AlignedFree((void*)t);
         _ropeTables.Clear(); _ropeOrder.Clear();

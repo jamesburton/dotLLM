@@ -16,6 +16,7 @@ public sealed class SyntheticVisionTower
     internal readonly Kind Tower;
     internal readonly int Blocks, Hidden, Ff, Mid, ProjDim, Heads, PatchLen;
     private readonly List<(string Name, int[] Dims, float[] Data)> _tensors = [];
+    private readonly HashSet<string> _mats = [];   // the linear weights (blocks, projector): the tensors a quantized file stores as Q8_0 / F16
 
     internal static SyntheticVisionTower Qwen(int seed, int blocks = 2, int ff = 64, int mid = 96, int projDim = 256) => new(Kind.Qwen, seed, blocks, ff, mid, projDim);
     internal static SyntheticVisionTower Inkling(int seed, int blocks = 2, int ff = 64, int mid = 96, int projDim = 256) => new(Kind.Inkling, seed, blocks, ff, mid, projDim);
@@ -31,7 +32,7 @@ public sealed class SyntheticVisionTower
         float[] Rand(long n, float std) { var v = new float[n]; for (long i = 0; i < n; i++) v[i] = (float)(Gauss(rng) * std); return v; }
         float[] Gamma(int n) { var v = new float[n]; for (int i = 0; i < n; i++) v[i] = 1f + (float)(Gauss(rng) * 0.05); return v; }
         void Add(string n, int[] dims, float[] d) => _tensors.Add((n, dims, d));
-        void Mat(string n, int inDim, int outDim, float std) => Add(n, [inDim, outDim], Rand((long)inDim * outDim, std));
+        void Mat(string n, int inDim, int outDim, float std) { Add(n, [inDim, outDim], Rand((long)inDim * outDim, std)); _mats.Add(n); }
         void Vec(string n, int len, float std = 0.02f) => Add(n, [len], Rand(len, std));
 
         int E = Hidden;
@@ -88,6 +89,7 @@ public sealed class SyntheticVisionTower
     {
         Tower = o.Tower; Blocks = o.Blocks; Hidden = o.Hidden; Ff = o.Ff; Mid = o.Mid; ProjDim = o.ProjDim; Heads = o.Heads; PatchLen = o.PatchLen;
         foreach (var (n, d, a) in o._tensors) _tensors.Add((n, d, (float[])a.Clone()));
+        foreach (var m in o._mats) _mats.Add(m);
     }
 
     /// <summary>The GGUF tensor name a vision LoRA site adapts.</summary>
@@ -144,8 +146,11 @@ public sealed class SyntheticVisionTower
         _ => ((float*)p)[i],
     };
 
+    /// <summary>Storage of the linear weights in the written file (everything else stays F32): the Vulkan towers read Q8_0 / F16 matrices in place (Inkling 2: Q8_0 only).</summary>
+    public enum MatFormat { F32, F16, Q8_0 }
+
     /// <summary>Writes the mmproj GGUF to a unique temp file and returns its path (the caller deletes it).</summary>
-    internal string Write()
+    internal unsafe string Write(MatFormat fmt = MatFormat.F32)
     {
         var w = new GgufWriter();
         w.AddString("general.architecture", "clip");
@@ -169,6 +174,24 @@ public sealed class SyntheticVisionTower
         w.AddFloat32("clip.vision.attention.layer_norm_epsilon", 1e-6f);
         foreach (var (name, dims, data) in _tensors)
         {
+            if (fmt != MatFormat.F32 && _mats.Contains(name))
+            {
+                int inDim = dims[0], outDim = dims[1];
+                byte[] q;
+                if (fmt == MatFormat.F16)
+                {
+                    q = new byte[data.Length * 2];
+                    for (long i = 0; i < data.Length; i++) BitConverter.TryWriteBytes(q.AsSpan((int)(i * 2), 2), (Half)data[i]);
+                    w.AddTensor(name, dims, 1, q);
+                }
+                else
+                {
+                    q = new byte[(long)outDim * (inDim / 32) * 34];
+                    fixed (float* src = data) fixed (byte* dst = q) DotLLM.Cpu.Kernels.LoraDelta.Quantize_F32_To_Q8_0(src, dst, outDim, inDim);
+                    w.AddTensor(name, dims, 8, q);
+                }
+                continue;
+            }
             var bytes = new byte[data.Length * 4];
             Buffer.BlockCopy(data, 0, bytes, 0, bytes.Length);
             w.AddTensor(name, dims, 0, bytes);

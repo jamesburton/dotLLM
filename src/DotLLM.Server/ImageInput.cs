@@ -164,6 +164,7 @@ public static class ImageInput
                     holder.CpuEncoder ??= VisionSupport.LoadEncoder(holder.EncoderMmproj!, new ThreadingConfig(state.Options.Threads, state.Options.DecodeThreads), limits.OverLimit);
                 }
                 catch (NotSupportedException ex) { throw new ImageInputException(ex.Message); }
+                VisionLoraFallback.Warn(holder.Encoder.GetType().Name, adapter!.Name);
                 encoder = holder.CpuEncoder;
                 if (!encoder.SupportsVisionLora) throw new ImageInputException($"The {encoder.GetType().Name} vision tower does not apply LoRA adapters.");
             }

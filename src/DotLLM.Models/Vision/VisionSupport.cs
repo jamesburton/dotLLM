@@ -126,3 +126,28 @@ public static class VisionSupport
         }
     }
 }
+
+/// <summary>
+/// The loud side of the vision-LoRA CPU substitution (#2170): when an adapter has vision-tower / projector sites and the model's own (device) encoder cannot apply them,
+/// the encode runs on the CPU tower. That is a different device than the text model's, so it is never silent: one warning per request naming the encoders and the cost,
+/// and a process-wide counter the load summary and tests read.
+/// </summary>
+public static class VisionLoraFallback
+{
+    private static long s_count;
+
+    /// <summary>Number of requests that were encoded by the CPU tower because the device encoder had no adapter hooks.</summary>
+    public static long Count => Interlocked.Read(ref s_count);
+
+    /// <summary>One-line description of the fallback and its cost (also the text of the warning).</summary>
+    public static string Describe(string deviceEncoder, string? adapterName)
+        => $"[vision] LoRA adapter '{adapterName}' has vision-tower / projector sites and {deviceEncoder} cannot apply them: this request's images are encoded by the CPU vision tower " +
+           "(host F32 activations, several times slower than the device ViT and it competes with the CPU for threads); the text model still runs on its device.";
+
+    /// <summary>Warns once for a request (stderr) and counts it.</summary>
+    public static void Warn(string deviceEncoder, string? adapterName, TextWriter? sink = null)
+    {
+        Interlocked.Increment(ref s_count);
+        (sink ?? Console.Error).WriteLine("warning: " + Describe(deviceEncoder, adapterName));
+    }
+}
