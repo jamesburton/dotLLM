@@ -1063,14 +1063,10 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Scope: ONLY the routed-expert MoE projections are LoRA-adapted here. The GDN
-    /// (Gated DeltaNet) recurrent-mixing projections (qkv/gate/alpha/beta/out — see
-    /// <see cref="ForwardGdnBody"/>) and the full-attention q/k/v/o projections (see
-    /// <see cref="ForwardFullAttnBody"/>) have no LoRA hook on this class — wiring
-    /// those is separate, out-of-scope future work. An adapter entry that targets one
-    /// of those projection names is REFUSED up front (<c>ValidateAdapterSites</c>, #2108)
-    /// with the site named: it used to be skipped silently, which is a partly ignored
-    /// adapter. This class deliberately does NOT call <c>adapter.IsCompatible(Config)</c>
+    /// Scope (#2121, <see cref="Qwen3MoeHybridLora"/>): the routed experts, the GDN recurrent-mixing projections (qkv/z/a/b/out — see
+    /// <see cref="ForwardGdnBody"/>), the full-attention q/k/v/o projections (see <see cref="ForwardFullAttnBody"/>) and the shared expert are
+    /// LoRA-adapted. An adapter entry with no hook (the router, the shared-expert gate vector, a bare dense FFN name) or that does not fit the model is REFUSED
+    /// up front (<c>ValidateAdapterSites</c>) with the site named: such entries used to be skipped silently, which is a partly ignored adapter. This class deliberately does NOT call <c>adapter.IsCompatible(Config)</c>
     /// (unlike <c>TransformerModel.ValidateAdapterForModel</c>).
     /// Per-expert MoE shape mismatches are still caught — and throw — inside
     /// <c>MoeSwiGluMlp</c>'s own <c>ApplyLoraDelta</c> at the point an entry actually
