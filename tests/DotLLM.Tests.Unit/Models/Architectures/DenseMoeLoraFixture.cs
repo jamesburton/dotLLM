@@ -260,7 +260,9 @@ internal sealed unsafe class DenseMoeLoraFixture
     }
 
     /// <summary>Merges <paramref name="adapter"/> into the F32 tensors in place: <c>W[o, i] += (alpha / rank) sum_r A[o, r] B[r, i]</c>. The independent oracle: no hook code involved.</summary>
-    public void Merge(ILoraAdapter adapter)
+    /// <param name="adapter">The adapter.</param>
+    /// <param name="renameSite">Optional: merge each entry into the tensor of the site <c>renameSite(proj)</c> instead (builds the "adapter applied to the wrong expert" model a mutant test must differ from).</param>
+    public void Merge(ILoraAdapter adapter, Func<string, string>? renameSite = null)
     {
         float scale = adapter.Alpha / adapter.Rank;
         int rank = adapter.Rank;
@@ -272,7 +274,7 @@ internal sealed unsafe class DenseMoeLoraFixture
                 MergeFused(layer, proj, A, B, w, rank, scale);
                 continue;
             }
-            float[] dst = TensorOf(layer, proj);
+            float[] dst = TensorOf(layer, renameSite is null ? proj : renameSite(proj));
             for (int o = 0; o < w.OutputDim; o++)
                 for (int i = 0; i < w.InputDim; i++)
                 {

@@ -46,6 +46,27 @@ internal static class DenseMoeMargin
         public void Record(int layer, int seqLen, int topK, ReadOnlySpan<int> experts, ReadOnlySpan<float> weights) => Calls.Add(experts.ToArray());
     }
 
+    /// <summary>The last row of the prefill logits and the selected experts per MoE layer call (token-major; call i of the prefill is layer i), on the CPU host.</summary>
+    public static (float[] Logits, List<int[]> Selections) RunPrefill(Fx fx, ILoraAdapter? adapter, string scratch)
+    {
+        string path = Path.Combine(scratch, $"live-{Guid.NewGuid():N}.safetensors");
+        fx.WriteTo(path);
+        var sel = new Sel();
+        MoeRoutingProbe.Sink = sel;
+        try
+        {
+            using var sf = SafetensorsFile.Open(path);
+            using var m = TransformerModel.LoadFromSafetensors(sf, fx.Config);
+            using var kv = new SimpleKvCache(Fx.NumLayers, Fx.NumKvHeads, Fx.HeadDim, Fx.MaxSeqLen);
+            using ITensor p = m.Forward(Tok, Pos, -1, kv, adapter);
+            int v = p.Shape[1];
+            float[] last;
+            unsafe { last = new ReadOnlySpan<float>((float*)p.DataPointer + (long)(p.Shape[0] - 1) * v, v).ToArray(); }
+            return (last, sel.Calls);
+        }
+        finally { MoeRoutingProbe.Sink = null; }
+    }
+
     /// <summary>As <see cref="Measure"/>, also returning the selected experts per MoE layer call (token-major).</summary>
     public static (float MinGap, int Count) MeasureWithSelections(Fx fx, ILoraAdapter? adapter, bool decode, string scratch, out List<int[]> selections)
     {
