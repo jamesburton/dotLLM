@@ -95,6 +95,7 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
         using var m = TransformerModel.LoadFromSafetensors(sf, fx.Config);
         using ITensor p = m.Forward(Tok, Pos, -1, null, adapter);
         var all = Copy(p);
+        Assert.Equal(Tok.Length * Fx.Vocab, all.Length);   // CPU hosts return ALL prompt rows ([tokens, vocab]); GPU hosts the last row only
         return all[^Fx.Vocab..];
     }
 
@@ -220,8 +221,16 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
         float[] cpuBase = Cpu(Fx.Build(5), null);
         Assert.True(MaxDiff(cpu, cpuBase) > EffectMin, "the adapter must visibly move the CPU result");
         float[] vk = Adapted(adapter, spv).Logits;
+        float[] vkBase = Base(spv).Logits;
+        Assert.Equal(Fx.Vocab, vk.Length);   // GPU hosts return the LAST row ([1, vocab])
+        Assert.Equal(cpu.Length, vk.Length);
+        // Compare the adapter's EFFECT (hook minus base, per backend): the backends' own F32 noise cancels.
+        float effect = MaxDiff(cpu, cpuBase);
         for (int c = 0; c < vk.Length; c++)
-            Assert.True(MathF.Abs(cpu[c] - vk[c]) <= CpuAbs + CpuRel * MathF.Abs(cpu[c]), $"col {c}: cpu {cpu[c]:F6} vs vulkan {vk[c]:F6}");
+        {
+            float cpuDelta = cpu[c] - cpuBase[c], vkDelta = vk[c] - vkBase[c];
+            Assert.True(MathF.Abs(cpuDelta - vkDelta) <= CpuAbs + CpuRel * effect, $"col {c}: cpu effect {cpuDelta:F6} vs vulkan effect {vkDelta:F6}");
+        }
     }
 
     /// <summary>The same site on two layers gives different answers: a wrong-layer hook cannot hide as 'skip'.</summary>

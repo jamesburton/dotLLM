@@ -1,0 +1,45 @@
+#version 450
+// MoE indexed expert matmul over an F16 expert bank (#2143: the LoRA-active arm for F16 routed banks, whose grouped coopmat arm cannot take the
+// indexed LoRA delta and which have no other indexed kernel). Same contract as moe_indexed_matmul_f32.comp, but the bank is read IN PLACE as raw
+// half-precision words (two halves per u32; no widened copy), and accumulated in F32.
+//
+//   y[n, m] = sum_k bank[indices[n], m, k] * x[n, k]
+//
+// Dispatch: 2D grid, one thread per output cell (n, m). Workgroup (16, 16). groupCount = (ceil(M/16), ceil(N/16)).
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufBank { uint bank[]; };    // [numExperts * M * K] halves, packed two per word
+layout(set = 0, binding = 1, std430) readonly  buffer BufX    { float x[]; };     // [N * K]
+layout(set = 0, binding = 2, std430) readonly  buffer BufIdx  { int indices[]; }; // [N]
+layout(set = 0, binding = 3, std430) writeonly buffer BufY    { float y[]; };     // [N * M]
+
+layout(push_constant) uniform PushConstants {
+    uint M;          // output dim   (per-expert weight row count)
+    uint K;          // input  dim   (per-expert weight col count, contraction)
+    uint N;          // total rows   (seqLen * topK)
+    uint numExperts; // bank's first axis size — bounds-check only
+} pc;
+
+void main() {
+    uint m = gl_GlobalInvocationID.x;
+    uint n = gl_GlobalInvocationID.y;
+    if (m >= pc.M || n >= pc.N) return;
+
+    int rawIdx = indices[n];
+    uint expertIdx = uint(clamp(rawIdx, 0, int(pc.numExperts) - 1));
+
+    // Element offsets are u32 like the F32 kernel's (a bank of 2^32 or more halves is out of this fallback's range).
+    uint base = expertIdx * pc.M * pc.K + m * pc.K;
+    uint xRowBase = n * pc.K;
+
+    float acc = 0.0;
+    for (uint k = 0u; k < pc.K; k++) {
+        uint e = base + k;
+        vec2 h = unpackHalf2x16(bank[e >> 1]);
+        float w = ((e & 1u) == 0u) ? h.x : h.y;
+        acc += w * x[xRowBase + k];
+    }
+
+    y[n * pc.M + m] = acc;
+}

@@ -28,7 +28,7 @@ internal static class SyntheticFlintGguf
         /// <summary>When false every sink is -30 (no effect), to prove the sinks are read.</summary>
         public bool Sinks { get; init; } = true;
 
-        /// <summary>Routed gate/up/down bank type (F32 or Q4_1).</summary>
+        /// <summary>Routed gate/up/down bank type (F32, F16, Q8_0 or Q4_1).</summary>
         public QuantizationType RoutedQuant { get; init; } = QuantizationType.F32;
 
         /// <summary>Shared-expert projection type (F32, Q8_0 or Q4_1).</summary>
@@ -202,6 +202,12 @@ internal static class SyntheticFlintGguf
                 return Bytes(data);
             case QuantizationType.Q4_1:
                 return EncodeQ4_1(data);
+            case QuantizationType.F16:
+            {
+                var half = new Half[data.Length];
+                for (int i = 0; i < data.Length; i++) half[i] = (Half)data[i];
+                return MemoryMarshal.AsBytes(half.AsSpan()).ToArray();
+            }
             case QuantizationType.Q8_0:
             {
                 long rows = data.Length / rowElems;

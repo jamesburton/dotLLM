@@ -52,9 +52,17 @@ public sealed class MoeIndexedMatmulF32Kernel : IDisposable
     }
 
     /// <summary>Loads <c>moe_indexed_matmul_f32.spv</c> from <paramref name="spvDir"/>.</summary>
-    public static MoeIndexedMatmulF32Kernel Create(VulkanDevice device, string spvDir)
+    public static MoeIndexedMatmulF32Kernel Create(VulkanDevice device, string spvDir) => Create(device, spvDir, "moe_indexed_matmul_f32.spv");
+
+    /// <summary>
+    /// The F16-bank twin (<c>moe_indexed_matmul_f16.spv</c>, #2143): same bindings and push constants, the bank is read in place as packed half words. Null when the blob is absent.
+    /// </summary>
+    internal static MoeIndexedMatmulF32Kernel? TryCreateF16(VulkanDevice device, string spvDir)
+        => File.Exists(Path.Combine(spvDir, "moe_indexed_matmul_f16.spv")) ? Create(device, spvDir, "moe_indexed_matmul_f16.spv") : null;
+
+    private static MoeIndexedMatmulF32Kernel Create(VulkanDevice device, string spvDir, string spvName)
     {
-        string path = Path.Combine(spvDir, "moe_indexed_matmul_f32.spv");
+        string path = Path.Combine(spvDir, spvName);
         if (!File.Exists(path))
             throw new FileNotFoundException(
                 $"Vulkan SPIR-V not found: {path}. Run native/vulkan/build.sh (or build.ps1) after installing the Vulkan SDK.");

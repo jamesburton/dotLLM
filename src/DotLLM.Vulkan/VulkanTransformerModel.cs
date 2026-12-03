@@ -1207,6 +1207,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     // DeepSeek-V3 / GLM-4.7-Flash sigmoid + selection-bias router (#742). Null unless config.Moe.SigmoidGating.
     private MoeTopKSigmoidBiasF32Kernel? _moeTopkSigmoid;
     private readonly MoeIndexedMatmulF32Kernel? _moeIndexedMatmul;
+    /// <summary>F16-bank indexed matmul (#2143): the arm F16 routed banks take while their experts carry LoRA (the grouped coopmat arm cannot take the indexed delta). Null when the SPIR-V is absent.</summary>
+    private MoeIndexedMatmulF32Kernel? _moeIndexedMatmulF16;
     private readonly MoeIndexedMatmulQ8_0F32Kernel? _moeIndexedMatmulQ8;
     // Gemma-4 quantized experts: Q4_K (fused gate_up → split W1/W3) and Q5_1
     // (down, with the per-expert ffn_down_exps.scale folded in-shader). Keep the
@@ -3235,6 +3237,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             ropeTheta, ropeDim, ropeVariant, slidingWindow,
             mlaNumHeads, mlaQkNope, mlaQkRope, mlaVHead,
             mlaScale, mlaRopeTheta);
+        if (hasMoe)
+            model._moeIndexedMatmulF16 = MoeIndexedMatmulF32Kernel.TryCreateF16(device, spvDir);
         if (hasMoe && config.Moe is { SigmoidGating: true })
             model._moeTopkSigmoid = MoeTopKSigmoidBiasF32Kernel.Create(device, spvDir);
         if (mlaAbsorbed)
@@ -6641,6 +6645,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _moeTopkSoftmax?.InvalidateDescriptorCache();
         _moeTopkSigmoid?.InvalidateDescriptorCache();
         _moeIndexedMatmul?.InvalidateDescriptorCache();
+        _moeIndexedMatmulF16?.InvalidateDescriptorCache();
         _moeIndexedMatmulQ8?.InvalidateDescriptorCache();
         _moeIndexedMatmulQ4K?.InvalidateDescriptorCache();
         _moeIndexedMatmulQ5K?.InvalidateDescriptorCache();
@@ -8482,7 +8487,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     private bool CanUseGenericMoeMmvq(in VulkanWeights.MoeLayerBuffers moeW, int seqLen, int hidden, int interm, out bool xDiv)
     {
         xDiv = false;
-        if (!GenericMoeMmvqEnabled) return false;
+        // The enable switch is a perf A/B knob: LoRA correctness must not depend on it, so a layer whose experts carry LoRA and whose banks have no scalar kernel keeps this arm (#2143).
+        if (!GenericMoeMmvqEnabled && !(_loraExpertsHere && LacksScalarIndexedKernel(moeW))) return false;
         // Above 15 rows the grouped coopmat GEMM (or the scalar indexed kernel) is faster, but IQ-family / Q4_0 / Q4_1 banks have no scalar
         // indexed kernel: on a device without the grouped kernels (no wave64 coopmat, e.g. Arc) the MMVQ arm is their only path (#1171).
         // The same holds for a layer whose routed experts carry LoRA (#2143): the grouped arms are off for it, so a bank without a scalar kernel
@@ -9080,6 +9086,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// <summary>NVFP4 routed-bank indexed matmuls dispatched (test hook, #1579).</summary>
     internal long Nvfp4MoeIndexedCount { get; private set; }
 
+    /// <summary>F16 routed-bank indexed matmuls dispatched (test hook, #2143).</summary>
+    internal long MoeIndexedF16DispatchCount { get; private set; }
+
     private void RecordMoeIndexedMatmul(
         nint cmdBuf,
         VulkanDevice.Buffer bank, VulkanDevice.Buffer x,
@@ -9142,6 +9151,16 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 throw new InvalidOperationException("MXFP4 MoE indexed matmul kernel was not created (non-gpt-oss model).");
             _gptOss.RecordIndexedMxfp4(cmdBuf, bank, x, indices, y,
                 m: m, k: k, n: n, numExperts: numExperts);
+            return;
+        }
+
+        if (weightQt == QuantizationType.F16)
+        {
+            // #2143: an F16 routed bank read in place (no widening) by the scalar indexed kernel; reached while the layer's experts carry LoRA (the grouped coopmat arm is bypassed for it).
+            if (_moeIndexedMatmulF16 is null)
+                throw new InvalidOperationException("F16 MoE indexed matmul kernel (moe_indexed_matmul_f16.spv) was not created.");
+            MoeIndexedF16DispatchCount++;
+            _moeIndexedMatmulF16.Record(cmdBuf, bank, x, indices, y, m: m, k: k, n: n, numExperts: numExperts);
             return;
         }
 
@@ -11071,6 +11090,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _moeIndexedMatmulQ4K?.Dispose();
         _moeIndexedMatmulQ8?.Dispose();
         _moeIndexedMatmul?.Dispose();
+        _moeIndexedMatmulF16?.Dispose();
         _moeTopkSoftmax?.Dispose();
         _moeTopkSigmoid?.Dispose();
         _mlaKvSplit?.Dispose();
