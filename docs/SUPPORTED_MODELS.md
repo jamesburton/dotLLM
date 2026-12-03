@@ -87,10 +87,10 @@ and dense CUDA; a dense-host draft model runs on the target's device (#2064). HI
 | Thinking Machines Inkling 2 (Inkling-2-Mini) | `Inkling2` | Partially-Optimised | None | Highly-Optimised | Looped MoE (3 passes over layers 6-17) with depth mixing, relative-position attention with sinks, short convs. NVFP4 / Q8_0 read in place on both. CPU is a reference forward (scalar attention / mix / convs; `loop_msg_query` widened per visit; 22.8 / 9.8 tok/s prefill / decode). Vulkan (#2034): ring KV on local layers, F16 or q8_0 KV; 81-95 / 26.5-28.8 tok/s (llama.cpp comparison: INKLING2.md section 11). CUDA refuses. No vision tower, DSpark drafter, prefix snapshots or rollback. See [INKLING2.md](INKLING2.md). |
 | Z.ai GLM-5.3-Flash (`glm5next`) | (none yet) | None | None | None | Planned. KDA linear attention + DSA sparse MLA. |
 | Gemma 4 MTP drafter | `Gemma4Assistant` | N/A | N/A | N/A (drafter) | Not a standalone model. Attaches to a Gemma 4 trunk on Vulkan only (limited validation); CPU and CUDA have no drafter support. Standalone CPU load is `?`. |
-| BERT-class encoder | `Bert` | Highly-Optimised | None | Highly-Optimised | Embedding only (tiers rate the encoder forward). See [EMBEDDINGS.md](EMBEDDINGS.md). |
-| nomic-bert encoder | `NomicBert` | Highly-Optimised | None | Highly-Optimised | Embedding only. `serve` needs an explicit `--device vulkan`. |
-| nomic-bert-moe encoder | `NomicBertMoe` | Partially-Optimised† | None | Highly-Optimised | Embedding only, MoE. Needs an explicit `--device vulkan`. |
-| EmbeddingGemma encoder | `GemmaEmbedding` | Highly-Optimised | None | Highly-Optimised | Embedding only, bidirectional sliding window. Vulkan `serve` path is `?`. |
+| BERT-class encoder | `Bert` | Highly-Optimised | None | Highly-Optimised | Embedding only (tiers rate the encoder forward). See [EMBEDDINGS.md](EMBEDDINGS.md). Runtime LoRA on q/k/v/o and FFN up/down on CPU and Vulkan (#2163, [LORA.md](LORA.md#embedding-encoders-bert-nomic-bert-embeddinggemma-2163)); `dotllm embed --lora`, `/v1/embeddings` `lora_adapter`. |
+| nomic-bert encoder | `NomicBert` | Highly-Optimised | None | Highly-Optimised | Embedding only. `serve` needs an explicit `--device vulkan`. Runtime LoRA on CPU and Vulkan (fused `Wqkv` adapters split into q/k/v, #2163). |
+| nomic-bert-moe encoder | `NomicBertMoe` | Partially-Optimised† | None | Highly-Optimised | Embedding only, MoE. Needs an explicit `--device vulkan`. Runtime LoRA on the attention linears only (an FFN / expert entry is refused by name, #2163). |
+| EmbeddingGemma encoder | `GemmaEmbedding` | Highly-Optimised | None | Highly-Optimised | Embedding only, bidirectional sliding window. Vulkan `serve` path is `?`. Runtime LoRA on q/k/v/o and FFN gate/up/down on CPU and Vulkan (#2163; the post-pooling dense heads are not adapted). |
 
 Notes on issues found by code reading. Only note 1 has been reproduced (and is fixed); 2 is suspected and **not
 reproduced**; 3 is guarded but not reproduced:
@@ -125,7 +125,7 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | `Qwen4Exp` | applies | None | refuses |
 | `Lfm2Moe` | applies | refuses | refuses |
 | `Lfm3`, `NemotronH`, `NemotronHMoe`, `Mamba3`, `Olala`, `Inkling2` | refuses | refuses (Mamba-3, Nemotron-H; others have no CUDA model) | refuses |
-| Encoders (`Bert`, `NomicBert`, `NomicBertMoe`, `GemmaEmbedding`) | refuses | None | refuses |
+| Encoders (`Bert`, `NomicBert`, `NomicBertMoe` (attention sites only), `GemmaEmbedding`) | applies (#2163) | None | applies (#2163; any rank) |
 
 ## Matrix
 

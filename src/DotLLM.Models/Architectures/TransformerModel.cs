@@ -993,6 +993,36 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
         return result;
     }
 
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Runtime LoRA on the embedding forward (#2163): the same per-site hooks the logits forward applies (attention q/k/v/o, dense FFN gate/up/down), so a decoder
+    /// embedder (Qwen3-Embedding) and EmbeddingGemma take an adapter exactly as chat does. The EmbeddingGemma post-pooling dense heads and the embeddings are not adapted.
+    /// </remarks>
+    public ITensor ForwardHidden(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, ILoraAdapter? adapter)
+    {
+        if (adapter is null) return ForwardHidden(tokenIds, positions, deviceId);
+        ValidateAdapterForModel(adapter);
+        LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(adapter));
+        _currentAdapter = adapter;
+        try { return ForwardHidden(tokenIds, positions, deviceId); }
+        finally { _currentAdapter = null; }
+    }
+
+    /// <inheritdoc/>
+    public void ForwardHiddenBatch(IReadOnlyList<int[]> sequences, IEmbeddingModel.HiddenStateConsumer consume, int deviceId, ILoraAdapter? adapter)
+    {
+        ArgumentNullException.ThrowIfNull(sequences);
+        ArgumentNullException.ThrowIfNull(consume);
+        for (int i = 0; i < sequences.Count; i++)
+        {
+            int[] tokens = sequences[i];
+            var positions = new int[tokens.Length];
+            for (int p = 0; p < positions.Length; p++) positions[p] = p;
+            using var hidden = ForwardHidden(tokens, positions, deviceId, adapter);
+            consume(i, new ReadOnlySpan<float>((void*)hidden.DataPointer, tokens.Length * Config.HiddenSize));
+        }
+    }
+
     /// <summary>
     /// EmbeddingGemma post-pooling heads <c>dense_3(dense_2(pooled))</c> (bias-free, identity activation; llama.cpp
     /// <c>build_dense_out</c>). Both heads are linear and every supported pooling (mean, CLS, last) is a fixed linear

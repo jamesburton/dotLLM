@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Engine.Embeddings;
 
@@ -11,7 +12,7 @@ namespace DotLLM.Server;
 /// <para>Concurrent requests used to queue on the request gate and run one sequence at a time. Here each request
 /// enqueues a <see cref="Job"/>; one drain loop collects every queued job (after an optional short wait window when the
 /// batch is small), takes the gate <b>once</b>, and hands all sequences to
-/// <see cref="IEmbeddingModel.ForwardHiddenBatch"/> so a backend with inter-sequence parallelism fills every core.
+/// <see cref="IEmbeddingModel.ForwardHiddenBatch(IReadOnlyList{int[]}, IEmbeddingModel.HiddenStateConsumer, int)"/> so a backend with inter-sequence parallelism fills every core.
 /// With nothing queued behind it a lone request runs after at most the window.</para>
 /// <para>Results land in per-job arrays by sequence index, so output order is the request's input order regardless of
 /// execution order. Pooling / normalisation / truncation are per job.</para>
@@ -19,9 +20,12 @@ namespace DotLLM.Server;
 internal sealed class EmbeddingBatcher(ServerState state)
 {
     /// <summary>One request's worth of sequences plus how to post-process them.</summary>
-    internal sealed class Job(string modelId, IReadOnlyList<int[]> sequences, PoolingType pooling, int hiddenSize, int outDims, bool normalize, CancellationToken ct)
+    internal sealed class Job(string modelId, IReadOnlyList<int[]> sequences, PoolingType pooling, int hiddenSize, int outDims, bool normalize, CancellationToken ct,
+        ILoraAdapter? adapter = null)
     {
         public readonly string ModelId = modelId;
+        /// <summary>The request's LoRA adapter (#2163), or null for the base model / the model variant's own adapter. Jobs are batched only with jobs of the SAME adapter instance, so one adapter's vectors can never be produced under another's weights.</summary>
+        public readonly ILoraAdapter? Adapter = adapter;
         public readonly IReadOnlyList<int[]> Sequences = sequences;
         public readonly PoolingType Pooling = pooling;
         public readonly int HiddenSize = hiddenSize;
@@ -96,18 +100,21 @@ internal sealed class EmbeddingBatcher(ServerState state)
         return n;
     }
 
-    /// <summary>Dequeues jobs for the head job's model up to <see cref="MaxSequences"/>; other models' jobs wait for the next round.</summary>
+    /// <summary>Dequeues jobs for the head job's model AND adapter up to <see cref="MaxSequences"/>; other models' or adapters' jobs wait for the next round (#2163).</summary>
     private List<Job> TakeBatch()
     {
         var taken = new List<Job>();
         var deferred = new List<Job>();
         string? model = null;
+        ILoraAdapter? adapter = null;
+        bool first = true;
         int seqs = 0;
         while (_queue.TryDequeue(out var j))
         {
             if (j.Ct.IsCancellationRequested) { j.Done.TrySetCanceled(j.Ct); continue; }
-            model ??= j.ModelId;
-            if (!string.Equals(model, j.ModelId, StringComparison.OrdinalIgnoreCase) || (taken.Count > 0 && seqs + j.Sequences.Count > MaxSequences))
+            if (first) { model = j.ModelId; adapter = j.Adapter; first = false; }
+            if (!string.Equals(model, j.ModelId, StringComparison.OrdinalIgnoreCase) || !ReferenceEquals(adapter, j.Adapter)
+                || (taken.Count > 0 && seqs + j.Sequences.Count > MaxSequences))
             {
                 deferred.Add(j);
                 continue;
@@ -130,7 +137,8 @@ internal sealed class EmbeddingBatcher(ServerState state)
                 var live = jobs.Where(j => !j.Ct.IsCancellationRequested).ToList();
                 foreach (var j in jobs) if (j.Ct.IsCancellationRequested) j.Done.TrySetCanceled(j.Ct);
                 if (live.Count == 0) return Task.CompletedTask;
-                RunBatch(model, live);
+                // A "base + adapter" model variant applies its own adapter to every request, so the embedding forward uses it too (read under the gate, with the model it belongs to).
+                RunBatch(model, live, live[0].Adapter ?? state.Generator?.DefaultAdapter);
                 return Task.CompletedTask;
             }, CancellationToken.None).ConfigureAwait(false);
         }
@@ -140,7 +148,7 @@ internal sealed class EmbeddingBatcher(ServerState state)
         }
     }
 
-    private void RunBatch(IEmbeddingModel model, List<Job> live)
+    private void RunBatch(IEmbeddingModel model, List<Job> live, ILoraAdapter? adapter)
     {
         var all = new List<int[]>();
         var owner = new List<(Job Job, int Index)>();
@@ -163,7 +171,7 @@ internal sealed class EmbeddingBatcher(ServerState state)
                 {
                     var (job, local) = owner[idx];
                     job.Vectors[local] = Finish(job, hidden, hidden.Length / job.HiddenSize);
-                }, deviceId: 0);
+                }, deviceId: 0, adapter);
             }
             else
             {
@@ -171,7 +179,7 @@ internal sealed class EmbeddingBatcher(ServerState state)
                 {
                     var (job, local) = owner[idx];
                     job.Vectors[local] = Finish(job, hidden, all[idx].Length);
-                }, deviceId: 0);
+                }, deviceId: 0, adapter);
             }
             foreach (var j in live) j.Done.TrySetResult();
         }
@@ -183,7 +191,7 @@ internal sealed class EmbeddingBatcher(ServerState state)
                 try
                 {
                     var seqs = j.Sequences;
-                    model.ForwardHiddenForPooling(seqs, j.Pooling, (idx, hidden) => j.Vectors[idx] = Finish(j, hidden, hidden.Length / j.HiddenSize), deviceId: 0);
+                    model.ForwardHiddenForPooling(seqs, j.Pooling, (idx, hidden) => j.Vectors[idx] = Finish(j, hidden, hidden.Length / j.HiddenSize), deviceId: 0, adapter);
                     j.Done.TrySetResult();
                 }
                 catch (Exception ex) { j.Done.TrySetException(ex); }

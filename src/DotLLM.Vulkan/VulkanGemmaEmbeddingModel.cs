@@ -2,10 +2,12 @@ using System.Numerics.Tensors;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.PositionEncoding;
 using DotLLM.Core.Tensors;
 using DotLLM.Cpu.Kernels;
+using DotLLM.Models.Architectures;
 using DotLLM.Models.Gguf;
 using DotLLM.Vulkan.Kernels;
 
@@ -60,7 +62,7 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
     /// <summary>Test seam: skip the QK-norm.</summary>
     internal bool NoQkNormMutant { get; set; }
 
-    /// <summary>Test seam: return the final-norm hidden state of every token (pre dense heads) from <see cref="ForwardHidden"/>.</summary>
+    /// <summary>Test seam: return the final-norm hidden state of every token (pre dense heads) from <see cref="ForwardHidden(ReadOnlySpan{int}, ReadOnlySpan{int}, int)"/>.</summary>
     internal bool RawHiddenForTests { get; set; }
 
     private readonly VulkanDevice _device;
@@ -88,6 +90,7 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
     private readonly ushort* _hostEmb;   // [_cap, h] BF16 words
     private readonly VulkanDevice.SubmitContext _submit;
     private readonly List<IDisposable> _owned;
+    private readonly EncoderLoraVk _lora;
     private bool _disposed;
 
     /// <inheritdoc/>
@@ -247,6 +250,7 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
             _outBuf = device.AllocateHostReadback((long)Math.Max(MaxDocsPerPack, 1) * _h * sizeof(ushort)); toDispose.Add(_outBuf);
             _hostEmb = (ushort*)NativeMemory.AlignedAlloc((nuint)(rowsH * sizeof(ushort)), 64);
             _submit = device.CreateSubmitContext();
+            _lora = new EncoderLoraVk(device, spvDir, config.NumLayers);
             ComputeMemoryBytes = (3 * rowsH + 2L * _cap * _qDim + 2L * _cap * _kvDim + 2L * _cap * _ff + rowsH) * sizeof(ushort) + (long)_cap * sizeof(int);
         }
         catch
@@ -285,6 +289,35 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache) => throw NoLmHead();
 
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter) => throw NoLmHead();
+
+    /// <inheritdoc/>
+    /// <remarks>Applies a runtime adapter (never merged, base weights never expanded) at the attention q/k/v/o and the FFN gate/up/down linears (#2163). The post-pooling dense heads are not adapted.</remarks>
+    public bool SupportsRuntimeLora => true;
+
+    /// <summary>Test seam (#2163): the encoder's LoRA state (mutants, factor / tmp format overrides, dispatch counters).</summary>
+    internal EncoderLoraVk Lora => _lora;
+
+    private ILoraAdapter? _sitesValidated;
+
+    /// <inheritdoc/>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _sitesValidated)) return;
+        EncoderLoraAdmission.RequireAcceptable(adapter, nameof(VulkanGemmaEmbeddingModel), _layers.Length, (_, proj) => proj switch
+        {
+            "q_proj" => (_h, _qDim),
+            "k_proj" or "v_proj" => (_h, _kvDim),
+            "o_proj" => (_qDim, _h),
+            "gate_proj" or "up_proj" => (_h, _ff),
+            "down_proj" => (_ff, _h),
+            _ => null,
+        });
+        EncoderLoraVk.RequireBudget(adapter, nameof(VulkanGemmaEmbeddingModel));
+        _sitesValidated = adapter;
+    }
+
     private NotSupportedException NoLmHead() => new(
         $"{Config.Architecture} is an embedding-only encoder: it has no LM head, KV cache or sampler. Use POST /v1/embeddings or `dotllm embed`.");
 
@@ -295,13 +328,18 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
 
     /// <inheritdoc/>
     public ITensor ForwardHidden(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
+        => ForwardHidden(tokenIds, positions, deviceId, null);
+
+    /// <inheritdoc/>
+    public ITensor ForwardHidden(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, ILoraAdapter? adapter)
     {
         if (!RawHiddenForTests) throw MeanOnly();
+        if (adapter is not null) RequireAdapterAcceptable(adapter);
         for (int i = 0; i < positions.Length; i++)
             if (positions[i] != i) throw new NotSupportedException("Vulkan ForwardHidden supports only positions 0..n-1 (cacheless embedding forward).");
         if (tokenIds.Length == 0) throw new ArgumentException("Empty token sequence.", nameof(tokenIds));
         var result = UnmanagedTensor.Allocate(new TensorShape(tokenIds.Length, _h), DType.Float32, -1);
-        RunPack([tokenIds.ToArray()], 0, 1, new Span<float>((void*)result.DataPointer, tokenIds.Length * _h), raw: true);
+        RunPack([tokenIds.ToArray()], 0, 1, new Span<float>((void*)result.DataPointer, tokenIds.Length * _h), raw: true, adapter);
         return result;
     }
 
@@ -311,8 +349,13 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
 
     /// <inheritdoc/>
     public void ForwardHiddenForPooling(IReadOnlyList<int[]> sequences, PoolingType pooling, IEmbeddingModel.HiddenStateConsumer consume, int deviceId)
+        => ForwardHiddenForPooling(sequences, pooling, consume, deviceId, null);
+
+    /// <inheritdoc/>
+    public void ForwardHiddenForPooling(IReadOnlyList<int[]> sequences, PoolingType pooling, IEmbeddingModel.HiddenStateConsumer consume, int deviceId, ILoraAdapter? adapter)
     {
         if (pooling != PoolingType.Mean) throw MeanOnly();
+        if (adapter is not null) RequireAdapterAcceptable(adapter);
         ArgumentNullException.ThrowIfNull(sequences);
         ArgumentNullException.ThrowIfNull(consume);
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -330,7 +373,7 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
             var buf = System.Buffers.ArrayPool<float>.Shared.Rent(n * _h);
             try
             {
-                RunPack(sequences, i, n, buf.AsSpan(0, n * _h), raw: false);
+                RunPack(sequences, i, n, buf.AsSpan(0, n * _h), raw: false, adapter);
                 for (int s = 0; s < n; s++) consume(i + s, buf.AsSpan(s * _h, _h));   // one pooled (+ projected) row per document: Pool(1 row) is the identity
             }
             finally { System.Buffers.ArrayPool<float>.Shared.Return(buf); }
@@ -370,7 +413,7 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
 
     private static void Barrier(nint cmd) => KernelSupport.ComputeToComputeBarrier(cmd);
 
-    private void RunPack(IReadOnlyList<int[]> docs, int from, int count, Span<float> output, bool raw)
+    private void RunPack(IReadOnlyList<int[]> docs, int from, int count, Span<float> output, bool raw, ILoraAdapter? adapter = null)
     {
         int h = _h, nh = _nh, nkv = _nkv, hd = _hd;
         int total = 0;
@@ -405,17 +448,26 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
         uint epsBits = BitConverter.SingleToUInt32Bits(_eps);
         long qRowBytes = (long)_qDim * sizeof(ushort), kvRowBytes = (long)_kvDim * sizeof(ushort);
         var ctx = _submit;
+        VulkanDevice.Buffer result = _hid2;
+        int resultRows = 0;
+        _lora.Begin(adapter, total);   // uploads / selects the adapter's device factors (cached per adapter); null clears it
+        try
+        {
         ctx.Begin();
         nint cmd = ctx.CommandBuffer;
         int halfRope = _ropeDim / 2;
-        foreach (var l in _layers)
+        for (int li = 0; li < _layers.Length; li++)
         {
+            var l = _layers[li];
             _preNorm.Record(cmd, [_res.Handle, l.AttnNorm.Handle, _hid2.Handle], [(uint)h, epsBits], (uint)total);
             Barrier(cmd);
             Gemm(cmd, l.Wq, _hid2, _q, _qDim, h, total);
             Gemm(cmd, l.Wk, _hid2, _k, _kvDim, h, total);
             Gemm(cmd, l.Wv, _hid2, _v, _kvDim, h, total);
             Barrier(cmd);
+            _lora.Apply(cmd, li, "q_proj", _hid2, _q, total, h, _qDim);   // before QK-norm and RoPE, as the base projection
+            _lora.Apply(cmd, li, "k_proj", _hid2, _k, total, h, _kvDim);
+            _lora.Apply(cmd, li, "v_proj", _hid2, _v, total, h, _kvDim);
             if (!NoQkNormMutant)
             {
                 _qkNorm.Record(cmd, [_q.Handle, l.QNorm.Handle], [(uint)hd, epsBits], (uint)(total * nh));
@@ -444,6 +496,7 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
             Barrier(cmd);
             Gemm(cmd, l.Wo, _attn, _tmp, h, _qDim, total);
             Barrier(cmd);
+            _lora.Apply(cmd, li, "o_proj", _attn, _tmp, total, _qDim, h);
             _postNorm.Record(cmd, [_tmp.Handle, l.PostAttnNorm.Handle, _res.Handle, _flag.Handle], [(uint)h, epsBits], (uint)total);
             Barrier(cmd);
             _preNorm.Record(cmd, [_res.Handle, l.FfnNorm.Handle, _hid2.Handle], [(uint)h, epsBits], (uint)total);
@@ -451,18 +504,19 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
             Gemm(cmd, l.Wgate, _hid2, _gate, _ff, h, total);
             Gemm(cmd, l.Wup, _hid2, _up, _ff, h, total);
             Barrier(cmd);
+            _lora.Apply(cmd, li, "gate_proj", _hid2, _gate, total, h, _ff);   // before the GeGLU, as the base projections
+            _lora.Apply(cmd, li, "up_proj", _hid2, _up, total, h, _ff);
             _geglu.Record(cmd, [_gate.Handle, _up.Handle], [(uint)(total * _ff)], (uint)(((long)total * _ff + 255) / 256));
             Barrier(cmd);
             Gemm(cmd, l.Wdown, _up, _tmp, h, _ff, total);
             Barrier(cmd);
+            _lora.Apply(cmd, li, "down_proj", _up, _tmp, total, _ff, h);
             _postNorm.Record(cmd, [_tmp.Handle, l.PostFfnNorm.Handle, _res.Handle, _flag.Handle], [(uint)h, epsBits], (uint)total);
             Barrier(cmd);
         }
 
         _preNorm.Record(cmd, [_res.Handle, _outNorm.Handle, _hid2.Handle], [(uint)h, epsBits], (uint)total);
         Barrier(cmd);
-        VulkanDevice.Buffer result;
-        int resultRows;
         if (raw)
         {
             result = _hid2; resultRows = total;
@@ -483,6 +537,8 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
         }
         KernelSupport.ComputeToHostBarrier(cmd);
         ctx.SubmitAndWait();
+        }
+        finally { _lora.End(); }
 
         var flag = new float[1];
         _device.Download(_flag, flag);
@@ -506,6 +562,7 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
         if (_disposed) return;
         _disposed = true;
         _submit.Dispose();
+        _lora.Dispose();
         _gemm.Dispose(); foreach (var g in _encGemm.Values) g.Dispose(); _flash.Dispose();
         _preNorm.Dispose(); _postNorm.Dispose(); _qkNorm.Dispose(); _rope.Dispose(); _geglu.Dispose(); _poolMean.Dispose();
         foreach (var d in _owned) d.Dispose();

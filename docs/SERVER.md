@@ -207,6 +207,7 @@ Extract embedding vectors from text (#451).
 | `encoding_format` | `"float"` (default) \| `"base64"` | `base64` is the raw little-endian float32 payload, base64-encoded — what the OpenAI SDK's numpy path decodes. |
 | `pooling` | `"last"` \| `"mean"` \| `"cls"` | dotLLM extension, mirrors llama.cpp's `--pooling`. Omit to use the model default. |
 | `normalize` | bool, default `true` | dotLLM extension. `true` is L2 / Euclidean, matching llama.cpp's `--embd-normalize 2` default and OpenAI's unit-norm vectors. |
+| `lora_adapter` | string | dotLLM extension (#2163). Name of a loaded LoRA adapter (`POST /v1/lora/load`) applied to the embedding forward of an encoder (BERT, nomic-bert, EmbeddingGemma) or CPU decoder embedder, as on chat. Unknown name or a model that cannot apply it: 400 (`error.code = lora_not_supported`, `error.param = lora_adapter`); the vector is never the base model's. Concurrent requests are batched only with the same adapter. |
 | `dimensions` | — | **Rejected with 400.** dotLLM returns the model's full hidden size; there is no Matryoshka truncation. |
 
 **Response**

@@ -868,6 +868,7 @@ printf 'one\ntwo\n' | dotllm embed Qwen/Qwen3-Embedding-0.6B-GGUF --device vulka
 | `--add-eos` | off |  | Force (true) or suppress (false) appending the EOS token. Default: appended for last-token pooling on decoder embedders (Qwen3-Embedding). |
 | `--device`, `-d` `<text>` | `cpu` |  | Compute device: 'cpu' (default, so vectors are comparable across machines) or 'vulkan' / 'vulkan:N' (decoder embedders such as Qwen3-Embedding and BERT encoders with F16 weights, #741; nomic-bert, nomic-bert-moe and gemma-embedding run on vulkan too). An explicit GPU that cannot be honoured is an error, never a silent CPU run. |
 | `--dimensions` `<int>` | unset |  | Truncate to the leading N components (Matryoshka), then renormalise. |
+| `--lora` `<text>` | unset |  | Path to a LoRA adapter (PEFT directory or llama.cpp adapter GGUF); repeatable to stack adapters, optional weight 'path=0.7'. Applied to the embedding forward of encoders (BERT, nomic-bert, EmbeddingGemma) and decoder embedders; omit for the base model (#2163). |
 | `--no-normalize` | off |  | Return un-normalised vectors. |
 | `--pooling` `<text>` | unset |  | Pooling override: last, mean or cls. Default: the model's declared pooling. |
 | `--quant`, `-q` `<text>` | unset |  | Quantization to select when <model> is a HuggingFace repo. |
