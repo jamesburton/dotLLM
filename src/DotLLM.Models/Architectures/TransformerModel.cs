@@ -1134,7 +1134,8 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
                 sigmoidGating: moe.SigmoidGating,
                 selectionBias: moe.SelectionBias is null ? default : moe.SelectionBias.AsSpan(),
                 weightsScale: moe.WeightsScale,
-                pool: _threadPool);
+                pool: _threadPool,
+                loraAdapter: _currentAdapter, loraLayer: layer, routerLora: true);
             DotLLM.Cpu.CpuStageProf.E(4, _tr);
 
             bool raw = moe.HasRawQuantView;
@@ -1172,7 +1173,8 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
                 sharedUpRaw: moe.SharedUpRaw, sharedUpRawQt: moe.SharedUpRawQt,
                 sharedDownRaw: moe.SharedDownRaw, sharedDownRawQt: moe.SharedDownRawQt,
                 gateExpsScale: moe.GateExpsScale, upExpsScale: moe.UpExpsScale, downExpsScale: moe.DownExpsScale,
-                sharedGateScale: moe.SharedGateScale, sharedUpScale: moe.SharedUpScale, sharedDownScale: moe.SharedDownScale);
+                sharedGateScale: moe.SharedGateScale, sharedUpScale: moe.SharedUpScale, sharedDownScale: moe.SharedDownScale,
+                sharedLora: moe.SharedGateProj.Length == 1);
         }
         finally
         {
@@ -2137,7 +2139,8 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
                         useSwiGluOai: moe.UseSwiGluOai,
                         pool: _threadPool,
                         normTopKProb: moe.NormTopKProb,
-                        overlay: moe.ExpertOverlay);
+                        overlay: moe.ExpertOverlay,
+                        loraAdapter: _currentAdapter, loraLayer: layer);
                 }
                 // DeepSeek-V3 / GLM-4.7-Flash routing (sigmoid + selection bias + scale, #742) and
                 // any MoE layer whose routed experts were left in the raw GGUF quant view (the F32
@@ -2177,7 +2180,9 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
                         sharedExpertGate: sharedGateSpan,
                         loraAdapter: _currentAdapter,
                         loraLayer: layer,
-                        useGeGLU: _useGeGLU);
+                        useGeGLU: _useGeGLU,
+                        routerLora: true,
+                        sharedLora: moe.SharedGateProj.Length == 1);
                 }
                 else
                 {
@@ -2195,7 +2200,8 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
                         seqLen: seqLen,
                         loraAdapter: _currentAdapter,
                         loraLayer: layer,
-                        useGeGLU: _useGeGLU);
+                        useGeGLU: _useGeGLU,
+                        routerLora: true);
                 }
 
                 DotLLM.Cpu.CpuStageProf.E(5, _pt); _pt = DotLLM.Cpu.CpuStageProf.T();
@@ -3456,6 +3462,9 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
                 for (int t = 0; t < seqLen; t++)
                 {
                     MatMul.GemvF32(gatePtr, routerInP + (long)t * hiddenSize, logitsP, numExperts, hiddenSize);
+                    // #2143: llama.cpp computes gate_inp with build_lora_mm on the router input, so the delta joins the raw logits BEFORE softmax / top-k.
+                    if (_currentAdapter is not null)
+                        LoraProjection.Apply(_currentAdapter, layer, "mlp.gate", routerInP + (long)t * hiddenSize, logitsP, 1, hiddenSize, numExperts, _threadPool);
 
                     Softmax.Execute(logitsBuf.AsSpan(0, numExperts), probsBuf.AsSpan(0, numExperts));
                     MoeSwiGluMlp.SelectTopK(probsBuf.AsSpan(0, numExperts), topkIdx, topkProb);
@@ -4229,9 +4238,10 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
 
     /// <inheritdoc/>
     /// <remarks>
-    /// Accepts only the projection names this model has an apply site for: q/k/v/o and gate/up/down, the MLA projections (q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o) and
-    /// the per-expert <c>mlp.experts.{j}.{gate,up,down}_proj</c>. Anything else (a shared-expert target, for one: <c>MoeSwiGluMlp</c> skips them) is refused by name rather
-    /// than dropped (#2108).
+    /// Accepts only the projection names this model has an apply site for: q/k/v/o and gate/up/down, the MLA projections (q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o), the
+    /// per-expert <c>mlp.experts.{j}.{gate,up,down}_proj</c>, the router <c>mlp.gate</c> (its delta joins the raw logits before the bias, softmax and top-k, so it can change the
+    /// selected experts, #2143) and, on a layer with exactly one shared expert, <c>mlp.shared_expert.{gate,up,down}_proj</c> and <c>mlp.shared_expert_gate</c> (before the sigmoid).
+    /// Anything else is refused by name rather than dropped (#2108), and so is a MoE site on a layer that has no such MoE part (a dense layer, a BitNet I2_S MoE layer).
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
@@ -4243,15 +4253,35 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
             {
                 bool known = proj is "q_proj" or "k_proj" or "v_proj" or "o_proj" or "gate_proj" or "up_proj" or "down_proj"
                                  or "q_a_proj" or "q_b_proj" or "kv_a_proj_with_mqa" or "kv_b_proj"
+                                 or "mlp.gate" or "mlp.shared_expert_gate"
+                                 or "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj" or "mlp.shared_expert.down_proj"
                              || Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _);
-                if (!known) (bad ??= []).Add($"layer {layer} '{proj}'");
+                if (!known) { (bad ??= []).Add($"layer {layer} '{proj}'"); continue; }
+                if (MoeSiteRefusal(layer, proj) is { } why) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");
             }
             if (bad is not null)
                 throw new LoraNotSupportedException(
                     $"LoRA adapter '{adapter.Name}': {nameof(TransformerModel)} has no apply site for these adapter sites: {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")} "
-                    + "(shared-expert and other targets are not adapted). The adapter is refused rather than partly applied.");
+                    + "(other targets are not adapted). The adapter is refused rather than partly applied.");
         }
         _sitesValidated = adapter;
+    }
+
+    /// <summary>Why a MoE site (router, shared expert, shared gate vector, routed expert) has no apply site on <paramref name="layer"/> of THIS model (or null when it has one).</summary>
+    private string? MoeSiteRefusal(int layer, string proj)
+    {
+        bool expert = Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _);
+        if (!expert && !proj.StartsWith("mlp.", StringComparison.Ordinal)) return null;
+        if ((uint)layer >= (uint)_weights.Layers.Length) return null;   // IsCompatible reports the layer range
+        var moe = _weights.Layers[layer].Moe;
+        if (moe is null) return "not a MoE layer";
+        if (moe.IsBitNetI2S) return "BitNet I2_S MoE layers have no LoRA hook";
+        if (proj == "mlp.shared_expert_gate")
+            return moe.SharedExpertGate is null ? "this layer has no shared-expert gate vector"
+                : moe.SharedGateProj.Length != 1 ? "the shared-expert gate vector addresses exactly one shared expert" : null;
+        if (proj.StartsWith("mlp.shared_expert.", StringComparison.Ordinal))
+            return moe.SharedGateProj.Length != 1 ? "adapter shared-expert sites address exactly one shared expert; this layer has " + moe.SharedGateProj.Length : null;
+        return null;
     }
 
     /// <summary>
