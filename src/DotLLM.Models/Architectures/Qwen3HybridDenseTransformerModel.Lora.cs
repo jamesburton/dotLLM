@@ -136,8 +136,6 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
                                 ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly, IGdnState? gdnState = null)
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState, lastTokenLogitsOnly);
-        if (mtpState is not null)
-            throw new NotSupportedException("Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         ValidateLoraAdapter(adapter);
         _lora = adapter;   // consulted by the projections for the duration of this call only (not reentrant, like every forward state here)
         try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState, lastTokenLogitsOnly); }

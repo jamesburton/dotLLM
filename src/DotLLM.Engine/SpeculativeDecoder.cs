@@ -77,6 +77,42 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
         int draftVocabSize,
         int numCandidates,
         Span<int> outputBuffer)
+        => DraftAndVerify(targetModel, draftModel, kvCacheTarget, kvCacheDraft, pipeline, generatedIds, constraint, position,
+            targetVocabSize, draftVocabSize, numCandidates, outputBuffer, adapter: null);
+
+    /// <summary>
+    /// <see cref="DraftAndVerify(IModel, IModel, IKvCache, IKvCache, SamplerPipeline, List{int}, IDecodingConstraint?, int, int, int, int, Span{int})"/>
+    /// with a LoRA adapter on the TARGET (#2143): the verify forward and the recurrent replay run the adapter-applied target, so accepted tokens are
+    /// exactly what plain decode of that target would produce. The draft model stays the base model; a worse draft costs acceptance, never correctness.
+    /// </summary>
+    /// <param name="targetModel">The model that verifies the drafts.</param>
+    /// <param name="draftModel">The model that proposes the drafts.</param>
+    /// <param name="kvCacheTarget">KV-cache for the target.</param>
+    /// <param name="kvCacheDraft">KV-cache for the draft model.</param>
+    /// <param name="pipeline">Sampling pipeline.</param>
+    /// <param name="generatedIds">Previously generated tokens.</param>
+    /// <param name="constraint">Optional decoding constraint.</param>
+    /// <param name="position">Current sequence position.</param>
+    /// <param name="targetVocabSize">Target vocabulary size.</param>
+    /// <param name="draftVocabSize">Draft vocabulary size.</param>
+    /// <param name="numCandidates">Number of drafts (K).</param>
+    /// <param name="outputBuffer">Caller-owned buffer for the accepted tokens.</param>
+    /// <param name="adapter">The request's LoRA adapter for the target, or null.</param>
+    /// <returns>The round's result.</returns>
+    public SpeculativeResult DraftAndVerify(
+        IModel targetModel,
+        IModel draftModel,
+        IKvCache kvCacheTarget,
+        IKvCache kvCacheDraft,
+        SamplerPipeline pipeline,
+        List<int> generatedIds,
+        IDecodingConstraint? constraint,
+        int position,
+        int targetVocabSize,
+        int draftVocabSize,
+        int numCandidates,
+        Span<int> outputBuffer,
+        DotLLM.Core.Lora.ILoraAdapter? adapter)
     {
         // Clamp K to remaining cache capacity
         int maxPos = Math.Min(kvCacheTarget.MaxLength, kvCacheDraft.MaxLength);
@@ -143,7 +179,7 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
             }
 
             SpeculativeResult result = Verify(targetModel, kvCacheTarget, kvCacheDraft, constraint, lastToken, position,
-                maxPos, targetVocabSize, sharedVocab, draftTokens.AsSpan(0, k), draftProbsFlat, draftTicks, outputBuffer);
+                maxPos, targetVocabSize, sharedVocab, draftTokens.AsSpan(0, k), draftProbsFlat, draftTicks, outputBuffer, adapter);
 
             // The draft phase forwards each token to predict the next one, so the last draft is never forwarded. When all K
             // are accepted and a bonus token follows, that draft is part of the history: forward it now, or the next round
@@ -167,7 +203,7 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
     /// <summary>
     /// Prompt-lookup speculation (issue #1293): drafts up to <paramref name="numCandidates"/> tokens with
     /// <paramref name="drafter"/> (no draft model) and verifies them with the target exactly as
-    /// <see cref="DraftAndVerify"/> does. A lookup miss drafts nothing and degenerates to one plain decode step.
+    /// the draft-model round does. A lookup miss drafts nothing and degenerates to one plain decode step.
     /// </summary>
     /// <param name="targetModel">The model that verifies the drafts.</param>
     /// <param name="kvCacheTarget">KV-cache for the target model.</param>
@@ -178,6 +214,7 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
     /// <param name="targetVocabSize">Vocabulary size of the target model.</param>
     /// <param name="numCandidates">Maximum drafts (K).</param>
     /// <param name="outputBuffer">Caller-owned buffer for the accepted tokens (at least K+1 elements).</param>
+    /// <param name="adapter">The request's LoRA adapter for the target (#2143), or null.</param>
     /// <returns>Accepted count and timings; accepted tokens are in <paramref name="outputBuffer"/>.</returns>
     public SpeculativeResult LookupAndVerify(
         IModel targetModel,
@@ -188,7 +225,8 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
         int position,
         int targetVocabSize,
         int numCandidates,
-        Span<int> outputBuffer)
+        Span<int> outputBuffer,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         int maxPos = kvCacheTarget.MaxLength;
         if (maxPos - position < 1)
@@ -202,7 +240,7 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
 
         // No draft model: drafts carry no probabilities, which only greedy acceptance (the only mode) needs anyway.
         return Verify(targetModel, kvCacheTarget, kvCacheDraft: null, constraint, lastToken, position, maxPos,
-            targetVocabSize, targetVocabSize, drafts.Slice(0, k), draftProbs: default, draftTicks, outputBuffer);
+            targetVocabSize, targetVocabSize, drafts.Slice(0, k), draftProbs: default, draftTicks, outputBuffer, adapter);
     }
 
     /// <summary>
@@ -222,6 +260,7 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
     /// <param name="draftProbs">Draft probabilities (rows of <paramref name="sharedVocab"/>); read only by non-greedy acceptance.</param>
     /// <param name="draftTicks">Ticks spent drafting, reported in the result.</param>
     /// <param name="outputBuffer">Caller-owned buffer for the accepted tokens.</param>
+    /// <param name="adapter">The request's LoRA adapter for the target (#2143), or null.</param>
     /// <returns>The round's result.</returns>
     private SpeculativeResult Verify(
         IModel targetModel,
@@ -236,7 +275,8 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
         ReadOnlySpan<int> drafts,
         ReadOnlySpan<float> draftProbs,
         long draftTicks,
-        Span<int> outputBuffer)
+        Span<int> outputBuffer,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         int k = drafts.Length;
         long verifyTicks;
@@ -280,7 +320,7 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
         using ITensor targetLogits = targetModel.Forward(
             verifyTokens.Slice(0, actualVerifyLen),
             verifyPositions.Slice(0, actualVerifyLen),
-            deviceId: -1, kvCacheTarget);
+            deviceId: -1, kvCacheTarget, adapter);
         verifyTicks = Stopwatch.GetTimestamp() - verifyStart;
 
         // A target can return fewer rows than it declares; reading them anyway runs past the tensor (#2030).
@@ -312,7 +352,7 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
                     outputBuffer[acceptedCount++] = corrected;
                     constraint?.Advance(corrected);
                     RollbackCaches(targetModel, kvCacheTarget, kvCacheDraft, lastToken, position, acceptedCount, k,
-                        outputBuffer, gdnCheckpoint, rejected: true);
+                        outputBuffer, gdnCheckpoint, rejected: true, adapter);
                     return new SpeculativeResult(acceptedCount, draftTicks, verifyTicks, k);
                 }
 
@@ -329,7 +369,7 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
                         outputBuffer[acceptedCount++] = targetArgmax;
                         constraint?.Advance(targetArgmax);
                         RollbackCaches(targetModel, kvCacheTarget, kvCacheDraft, lastToken, position, acceptedCount, k,
-                            outputBuffer, gdnCheckpoint, rejected: true);
+                            outputBuffer, gdnCheckpoint, rejected: true, adapter);
                         return new SpeculativeResult(acceptedCount, draftTicks, verifyTicks, k);
                     }
                 }
@@ -359,7 +399,7 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
                             outputBuffer[acceptedCount++] = corrected;
                             constraint?.Advance(corrected);
                             RollbackCaches(targetModel, kvCacheTarget, kvCacheDraft, lastToken, position, acceptedCount, k,
-                                outputBuffer, gdnCheckpoint, rejected: true);
+                                outputBuffer, gdnCheckpoint, rejected: true, adapter);
                             return new SpeculativeResult(acceptedCount, draftTicks, verifyTicks, k);
                         }
                     }
@@ -391,7 +431,7 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
         // was never forwarded through the trunk) — the target's recurrent state already
         // reflects exactly the accepted history, so no GDN restore is needed here.
         RollbackCaches(targetModel, kvCacheTarget, kvCacheDraft, lastToken, position, acceptedCount, k,
-            outputBuffer, gdnCheckpoint, rejected: false);
+            outputBuffer, gdnCheckpoint, rejected: false, adapter);
         return new SpeculativeResult(acceptedCount, draftTicks, verifyTicks, k);
     }
 
@@ -533,9 +573,10 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
     /// doesn't support checkpointing.
     /// </param>
     /// <param name="rejected">True when this round ended in a rejection (vs. all K accepted).</param>
+    /// <param name="adapter">The request's LoRA adapter for the target (#2143); the recurrent replay runs it.</param>
     private static void RollbackCaches(
         IModel targetModel, IKvCache target, IKvCache? draft, int lastToken, int position, int acceptedCount, int k,
-        ReadOnlySpan<int> outputBuffer, object? gdnCheckpoint, bool rejected)
+        ReadOnlySpan<int> outputBuffer, object? gdnCheckpoint, bool rejected, DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         int acceptedEnd = position + acceptedCount;
         if (acceptedEnd <= target.CurrentLength)
@@ -568,6 +609,6 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
             replayPositions[i + 1] = position + i + 1;
         }
 
-        using ITensor _ = targetModel.Forward(replayTokens, replayPositions, deviceId: -1, target);
+        using ITensor _ = targetModel.Forward(replayTokens, replayPositions, deviceId: -1, target, adapter);
     }
 }

@@ -35,6 +35,9 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
     /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    public bool SupportsMtpWithAdapter => true;
+
     private readonly GgufFile? _gguf; // kept alive; null when built from prebuilt weights
     private readonly Qwen3HybridDenseLayerWeights[] _layers;
     private readonly float[] _outputNormWeight;

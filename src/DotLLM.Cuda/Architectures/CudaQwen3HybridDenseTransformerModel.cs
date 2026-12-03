@@ -45,6 +45,9 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    public bool SupportsMtpWithAdapter => true;
+
     /// <summary>Optional PostLayer residual modifier (#1919): called on the F32 HiddenState after every layer's closing add; a set modifier bypasses the decode graph. Null costs one branch per layer.</summary>
     public ICudaResidualModifier? ResidualModifier { get; set; }
 

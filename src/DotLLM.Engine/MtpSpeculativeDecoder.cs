@@ -166,7 +166,8 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
         int vocabSize,
         int numCandidates,
         Span<int> outputBuffer,
-        bool allowZeroDraft)
+        bool allowZeroDraft,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         if (!targetModel.SupportsMtp)
             throw new ArgumentException(
@@ -246,7 +247,9 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
             // accept/reject is known, and a sequential recurrence has no positions to roll back.
             // Either record the state after every row (#473) or checkpoint first so a partial
             // rejection can restore and replay the accepted prefix.
-            bool rowSnapshots = UseRecurrentRowSnapshots && targetModel.SupportsRecurrentRowSnapshots;
+            // Under an adapter the verify runs the adapter-aware forward; the row-snapshot and device-Gumbel variants have no adapter parameter, so they are skipped
+            // (the checkpoint / replay rollback below is the correct, adapter-carrying path).
+            bool rowSnapshots = adapter is null && UseRecurrentRowSnapshots && targetModel.SupportsRecurrentRowSnapshots;
             gdnCheckpoint = !rowSnapshots && targetModel.SupportsRecurrentStateCheckpoint
                 ? targetModel.CheckpointRecurrentState()
                 : null;
@@ -274,7 +277,7 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
             // from the LM-head logits in place; only the ids come back. Row r's token index is generatedIds.Count + r (each emitted token joins
             // the history before the next row, and a row is only reached when the drafts before it held).
             Span<int> deviceSamples = stackalloc int[verifyLen <= 32 ? verifyLen : 0];
-            bool deviceGumbel = UseDeviceGumbel && constraint is null && verifyLen <= 32
+            bool deviceGumbel = adapter is null && UseDeviceGumbel && constraint is null && verifyLen <= 32
                 && pipeline.DeviceGumbelSpec is { } gumbelSpec
                 && (gumbelSpec.Filter.IsNone || targetModel.SupportsDeviceGumbelFilter)
                 && targetModel.SupportsDeviceGumbelSampling && verifyLen <= targetModel.DeviceGumbelMaxRows;
@@ -286,7 +289,7 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
                     ? targetModel.ForwardWithRecurrentSnapshots(
                         verifyTokens, verifyPositions, deviceId: -1, kvCacheTarget, mtpState)
                     : targetModel.Forward(
-                        verifyTokens, verifyPositions, deviceId: -1, kvCacheTarget, adapter: null, mtpState);
+                        verifyTokens, verifyPositions, deviceId: -1, kvCacheTarget, adapter, mtpState);
             if (deviceGumbel)
             {
                 targetModel.ForwardGumbelSampled(verifyTokens, verifyPositions, deviceId: -1, kvCacheTarget, mtpState, rowSnapshots,
@@ -388,7 +391,7 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
                 kvCacheTarget.Rollback(position);
                 using ITensor _ = targetModel.Forward(
                     verifyTokens.Slice(0, accepted + 1), verifyPositions.Slice(0, accepted + 1),
-                    deviceId: -1, kvCacheTarget, adapter: null, mtpState: null);
+                    deviceId: -1, kvCacheTarget, adapter, mtpState: null);
             }
 
             long roundTicks = EngineClock.GetTimestamp() - roundStart;

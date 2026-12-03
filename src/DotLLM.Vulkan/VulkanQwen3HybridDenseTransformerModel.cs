@@ -53,6 +53,9 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    public bool SupportsMtpWithAdapter => true;
+
     private readonly VulkanDevice _device;
     internal VulkanDevice Device => _device;
     private readonly bool _ownsDevice;

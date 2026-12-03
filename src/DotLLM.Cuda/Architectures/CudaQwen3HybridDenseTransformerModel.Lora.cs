@@ -28,8 +28,6 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
     {
         if (adapter is null) return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState);
-        if (mtpState is not null)
-            throw new NotSupportedException("CUDA Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         _context.MakeCurrent();
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA Qwen3.5 hybrid: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
@@ -54,7 +52,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
             _loraTmpBytes = needBytes;
         }
         _lora = adapter;
-        try { return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState: null); }
+        try { return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState); }
         finally { _lora = null; }
     }
 

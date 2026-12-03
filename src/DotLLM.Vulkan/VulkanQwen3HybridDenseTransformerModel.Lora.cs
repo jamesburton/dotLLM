@@ -76,8 +76,6 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState, IGdnState? gdnState = null)
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: mtpState);
-        if (mtpState is not null)
-            throw new NotSupportedException("Vulkan Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         ValidateLoraAdapter(adapter);
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
@@ -100,7 +98,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         // The delta kernels' caches hold 1024 sets and never evict: a different adapter's sites are dead weight, so a switch starts them empty (about 3-4 cached adapters used to overflow them, #2121 review).
         if (!ReferenceEquals(_loraCachesFor, adapter)) { foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = adapter; }
         _currentLora = vk;
-        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: null); }
+        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: mtpState); }
         finally { _currentLora = null; }
     }
 

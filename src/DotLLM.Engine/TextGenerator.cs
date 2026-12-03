@@ -795,11 +795,11 @@ public sealed partial class TextGenerator
                         int k = Math.Min(specK, remaining);
 
                         var result = lookup is not null
-                            ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, k, specBuffer)
+                            ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, k, specBuffer, adapter)
                             : specDecoder.DraftAndVerify(
                                 _model, _draftModel!, kvCache, draftKvCache!,
                                 pipeline, generatedIds, constraint,
-                                pos, vocabSize, _draftModel!.Config.VocabSize, k, specBuffer);
+                                pos, vocabSize, _draftModel!.Config.VocabSize, k, specBuffer, adapter);
 
                         if (result.AcceptedCount == 0) break;
 
@@ -884,7 +884,7 @@ public sealed partial class TextGenerator
                         var result = mtpDecoder.DraftAndVerify(
                             _model, kvCache, mtpState!,
                             pipeline, generatedIds, constraint,
-                            pos, vocabSize, k, specBuffer, allowZeroDraft: true);
+                            pos, vocabSize, k, specBuffer, allowZeroDraft: true, adapter: adapter);
 
                         if (result.AcceptedCount == 0) break;
 
@@ -1352,11 +1352,11 @@ public sealed partial class TextGenerator
                         int kk = Math.Min(specK, remaining);
 
                         var result = lookup is not null
-                            ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, kk, specBuffer)
+                            ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, kk, specBuffer, adapter)
                             : specDecoder.DraftAndVerify(
                                 _model, _draftModel!, kvCache, draftKvCache!,
                                 pipeline, generatedIds, constraint,
-                                pos, vocabSize, _draftModel!.Config.VocabSize, kk, specBuffer);
+                                pos, vocabSize, _draftModel!.Config.VocabSize, kk, specBuffer, adapter);
 
                         if (result.AcceptedCount == 0) break;
 
@@ -1453,7 +1453,7 @@ public sealed partial class TextGenerator
                         var result = mtpDecoder.DraftAndVerify(
                             _model, kvCache, mtpState!,
                             pipeline, generatedIds, constraint,
-                            pos, vocabSize, kk, specBuffer, allowZeroDraft: true);
+                            pos, vocabSize, kk, specBuffer, allowZeroDraft: true, adapter: adapter);
 
                         if (result.AcceptedCount == 0) break;
 
@@ -2548,7 +2548,7 @@ public sealed partial class TextGenerator
     // opts out (no per-position logits to read back).
     private bool ShouldUseMtp(bool captureLogprobs, int contextTokens, ILoraAdapter? adapter = null)
         => _mtpEnabled && _draftModel is null && !captureLogprobs
-           && adapter is null   // the MTP/DFlash verify forwards carry no adapter (#2097): a speculated step would verify against the BASE model
+           && (adapter is null || _model.SupportsMtpWithAdapter)   // under an adapter the verify forwards must carry it (#2143), else a speculated step verifies against the BASE model
            && _requestImages is null   // the image prefill carries no MTP state (IImageInputModel.ForwardWithImages), so MTP would draft from a stale head
            && (_model is IContextGatedMtp gated ? gated.PrepareMtpFor(contextTokens) : _model.SupportsMtp);   // last: a context-gated drafter (Vulkan DSpark) attaches here, above its threshold only
 
