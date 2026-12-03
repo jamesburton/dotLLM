@@ -19,9 +19,9 @@ namespace DotLLM.Tests.Unit.Vulkan;
 [Collection("VulkanKernels")]
 public sealed class VulkanMlaKvLoraTests(ITestOutputHelper output)
 {
-    // Bound from the measured Vulkan-vs-CPU error (see the PR body); the control delta of the adapter is orders of magnitude larger.
-    private const float AbsTol = 5e-3f;
-    private const float RelTol = 1e-3f;
+    // Bound from the measured Vulkan-vs-CPU error: worst 7.1e-5 over every case (rank 40 absorbed); the weakest mutants (doubled kv_a delta, wrong-layer kv_a) miss by 6.9e-4 / 1.8e-3.
+    private const float AbsTol = 3e-4f;
+    private const float RelTol = 1e-4f;
 
     public static IEnumerable<object[]> Cases()
     {
