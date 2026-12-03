@@ -142,13 +142,25 @@ public sealed unsafe class PeftQkRowPermutationTests : IDisposable
         Assert.Equal(Tagged(KvHeads * HeadDim), Up(adapter, "k_proj"));
     }
 
-    /// <summary>The server's <c>POST /v1/lora/load</c> registry hands the loaded model's config to the loader, so the server path permutes too.</summary>
+    /// <summary>
+    /// The server's <c>POST /v1/lora/load</c> registry reads the state's CURRENT config at each load. The registry outlives model swaps (the swap copies
+    /// <c>Config</c> into the long-lived state and disposes the new state's registry), so a server started bare, or swapped from a Qwen to a Llama GGUF,
+    /// must still permute: a config captured when the registry was built would be null or stale.
+    /// </summary>
     [Fact]
-    public void ServerLoraRegistry_PassesTheModelConfig()
+    public void ServerLoraRegistry_UsesTheCurrentModelConfig_AcrossSwaps()
     {
-        using var registry = DotLLM.Server.ServerStartup.CreateLoraRegistry(Config(Architecture.Llama, RoPEType.Norm));
-        registry.Load("t", WriteAdapter(f16: false));
-        var adapter = LoraAdapter.AsConcrete(registry.Get("t"))!;
+        using var state = DotLLM.Server.ServerStartup.CreateBareState(new DotLLM.Server.ServerOptions { Model = "none" });
+        var registry = state.LoraRegistry!;
+
+        state.Config = Config(Architecture.Qwen, RoPEType.NeoX);   // a Qwen GGUF is loaded
+        registry.Load("qwen", WriteAdapter(f16: false));
+        Assert.Equal(Tagged(Heads * HeadDim), Up(LoraAdapter.AsConcrete(registry.Get("qwen"))!, "q_proj"));
+
+        state.Config = Config(Architecture.Llama, RoPEType.Norm);   // swapped to a Llama GGUF (ModelManagementEndpoint and ServerState.InstallLoadedModelLocked set Config)
+        Assert.Same(registry, state.LoraRegistry);
+        registry.Load("llama", WriteAdapter(f16: false));
+        var adapter = LoraAdapter.AsConcrete(registry.Get("llama"))!;
         Assert.Equal(LlamaCppPermute(Tagged(Heads * HeadDim), Heads), Up(adapter, "q_proj"));
         Assert.Equal(LlamaCppPermute(Tagged(KvHeads * HeadDim), KvHeads), Up(adapter, "k_proj"));
     }
