@@ -117,9 +117,9 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | Plain-GQA dense-host architectures (Llama, Mistral, Phi, Qwen, Granite with foldable scalars, BitNet, ...) | applies | applies | applies |
 | MLA (`DeepSeekV2`, `DeepSeekV3`) | applies | dense-FFN sites only; MLA attention entries refused | applies (`kv_a_proj_with_mqa` and, on the absorbed path, `kv_b_proj` entries refused) |
 | MoE on the dense host (`Mixtral`, `QwenMoe`, `GraniteMoe`, `GptOss`, `Glm4Moe`, `MiMoV2`, `Flint`) | applies | attention and dense-layer FFN only; routed-expert entries refused | applies |
-| `Gemma`, `Gemma2`, `Gemma3` | applies | refuses | applies |
+| `Gemma`, `Gemma2`, `Gemma3` | applies | applies (#2160) | applies |
 | `Gemma4`, `DiffusionGemma` | applies | refuses | refuses |
-| `Olmo2`, `SmolLM3`, Granite with non-foldable scalars | applies | refuses | applies |
+| `Olmo2`, `SmolLM3`, Granite with non-foldable scalars | applies | applies (#2160) | applies |
 | `Qwen3HybridDense` (Bonsai 2 / 2.5) | applies | applies (refuses on a `--gpu-layers N` split) | applies |
 | `Qwen3MoeHybrid` | applies (experts, GDN, attention, shared expert; router / shared-expert gate refused, #2121) | applies (same sites; RTX 3060 run pending) | applies (same sites; rank <= 32; #2121) |
 | `Qwen4Exp` | applies | None | refuses |
