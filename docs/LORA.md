@@ -141,9 +141,12 @@ The dense GPU hosts decide **per site**, not per model. `CudaTransformerModel` a
 entries that have no hook (an MLA attention entry the layer lacks or whose shape misfits, a dense FFN entry on a MoE layer, a MoE site the layer does not have or with a wrong shape, any other projection name; routed experts, router and shared sites apply since #2143), so an attention-only adapter still works on a Mixtral,
 QwenMoe, OLMoE or gpt-oss GGUF. Only the F32 dense forward (the Gemma family, OLMo 2, SmolLM3 and Granite with non-foldable scalars) has no hook at all, so it reports
 `SupportsRuntimeLora = false`; the uncached high-precision (IQ-quant) forward, which takes no KV cache, is refused per call (pass a cache). `VulkanTransformerModel` applies every
-layout except the Gemma 4 backbone (Gemma 4, DiffusionGemma). The server's diffusion route answers 400 `lora_not_supported` for an adapter, and the diffusion generator does not take
-the prompt-KV fast path while one is active. Which adapter *sites* a class applies is described per model in the sections above; the per-model (not per-site) gap is the set of
-sites a dense host has no hook for, listed here: CUDA routed experts and Vulkan Gemma 4 attention and FFN.
+layout except the Gemma 4 backbone (Gemma 4, DiffusionGemma). The server's diffusion route (chat completions, streaming and not) applies the request's adapter on every denoise forward (#2143: it answered 400 `lora_not_supported` under #2108 because it
+dropped the adapter), and the diffusion generator keeps the prompt-KV fast path under an adapter: `IModel.DiffusionPrefillPromptKv` / `DiffusionDecodeWithPromptKv` take the adapter (the
+default interface implementation refuses a non-null one), the prompt K/V are captured WITH the adapter, and the store is per canvas block of one generation, so adapter K/V is never seen by a
+base request or another adapter. A diffusion model whose backend cannot apply the adapter (CUDA and Vulkan Gemma 4 today) is still refused at admission, before any forward.
+Verified by `DiffusionGemmaPromptKvLoraTests` (PKV vs adapter-applied unified logits <= 1e-4, PKV on == off ids, base/A/B interleaving isolation, prefill-dropped and decode-dropped substitutions) and `DiffusionChatCompletionTests`. Which adapter *sites* a class applies is described per model in the sections above; the per-model (not per-site) gap is the set of
+sites a dense host has no hook for, listed here: Vulkan Gemma 4 attention and FFN (CUDA MLA attention and CUDA routed experts apply since #2143, on the checkpoints the CUDA loader accepts).
 
 **Qwen3.5 / 3.6 MoE hybrid (CPU, CUDA and Vulkan).** All three apply the same contract (`Qwen3MoeHybridLora`), scale `alpha / rank`, delta added after the base projection (and after its output scale, so an NVFP4 per-expert scale never multiplies the delta, #2124):
 
