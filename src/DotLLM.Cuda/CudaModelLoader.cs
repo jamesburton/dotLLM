@@ -75,7 +75,8 @@ public static class CudaModelLoader
 
         // #1038: CUDA NVFP4 runs on the Nemotron-H path only (dequant/GEMV kernels + X.scale). Every
         // other architecture would widen it and drop the scale, so refuse before any upload.
-        if (config.Architecture is not (Architecture.NemotronH or Architecture.NemotronHMoe))
+        // Inkling 2 (#2165) is the other NVFP4 host: its expert banks are read in place by the Inkling 2 kernels, with the per-expert X.scale applied.
+        if (config.Architecture is not (Architecture.NemotronH or Architecture.NemotronHMoe or Architecture.Inkling2))
             Nvfp4Support.RejectAny(gguf.TensorsByName, "CUDA");
             QuantSupport.RejectAny(gguf.TensorsByName, QuantizationType.PTQ1_0, "CUDA", 1280); // no CUDA PTQ1_0 kernels yet
 
@@ -138,8 +139,12 @@ public static class CudaModelLoader
             case Architecture.Olala:
                 throw new NotSupportedException(OlalaConfig.UnsupportedMessage("CUDA"));
 
+            // Thinking Machines Inkling 2 (#2165): text prefill + decode with runtime LoRA. Image input and the DSpark drafter are refused by name (#2176, #2177).
             case Architecture.Inkling2:
-                throw new NotSupportedException(Inkling2Config.UnsupportedMessage("CUDA"));
+            {
+                var inkling2 = Architectures.CudaInkling2TransformerModel.LoadFromGguf(gguf, config, deviceId, ptxDir);
+                return (inkling2, size => inkling2.CreateKvCacheHandle(size));
+            }
 
             case Architecture.MiMoV2:
                 throw new NotSupportedException(ModelConfig.MiMoV2UnsupportedMessage("CUDA"));

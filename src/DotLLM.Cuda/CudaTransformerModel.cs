@@ -4272,7 +4272,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         if (config.Architecture == Architecture.Olala)
             throw new NotSupportedException(OlalaConfig.UnsupportedMessage("CUDA"));
         if (config.Architecture == Architecture.Inkling2)
-            throw new NotSupportedException(Inkling2Config.UnsupportedMessage("CUDA"));
+            throw new NotSupportedException("The inkling2 architecture is not run by the generic CUDA transformer: load it through CudaModelLoader.CreateFromGguf, which routes it to CudaInkling2TransformerModel "
+                                            + "(text prefill + decode with runtime LoRA, issue #2165). Loading it through the generic path would silently run a different model.");
         if (config.Architecture == Architecture.GraniteMoe)
             throw new NotSupportedException(
                 "Architecture GraniteMoe (Granite-3.x MoE, GGUF granitemoe) is not supported on the CUDA backend: the "
