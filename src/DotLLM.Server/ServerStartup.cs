@@ -930,6 +930,13 @@ public static class ServerStartup
                 Console.WriteLine("[dotllm] Paged KV-cache not supported for CUDA LFM2; using the model's own sparse cache.");
             kvFactory = (cfg, size) => lfmModel.CreateKvCache(size);
         }
+        else if (model is DotLLM.Cuda.Architectures.CudaLfm3TransformerModel lfm3Model)
+        {
+            DotLLM.Cuda.Architectures.CudaLfm3TransformerModel.ValidateKvStorage(kvConfig.KeyDType, kvConfig.ValueDType);
+            if (options.UsePaged)
+                Console.WriteLine("[dotllm] Paged KV-cache not supported for CUDA LFM3; using the model's own F16 cache.");
+            kvFactory = (cfg, size) => lfm3Model.CreateKvCache(size);
+        }
         else if (model is DotLLM.Cuda.Architectures.CudaNemotronHTransformerModel nemotronHModel)
         {
             // #729: the all-GPU fallback for a partial request on Nemotron-H; sparse attention-only KV.

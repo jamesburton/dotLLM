@@ -1043,6 +1043,13 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     Console.Error.WriteLine("WARNING: Paged KV-cache not supported for CUDA LFM2; using the model's own sparse cache.");
                 kvFactory = (cfg, size) => lfmGpu.CreateKvCache(size);
             }
+            else if (model is DotLLM.Cuda.Architectures.CudaLfm3TransformerModel lfm3Gpu)
+            {
+                DotLLM.Cuda.Architectures.CudaLfm3TransformerModel.ValidateKvStorage(kvConfig.KeyDType, kvConfig.ValueDType, settings.CacheWindow);
+                if (settings.Paged)
+                    Console.Error.WriteLine("WARNING: Paged KV-cache not supported for CUDA LFM3; using the model's own F16 cache.");
+                kvFactory = (cfg, size) => lfm3Gpu.CreateKvCache(size);
+            }
             else if (model is DotLLM.Cuda.Architectures.CudaNemotronHTransformerModel nemotronHGpu)
             {
                 // #729: all-GPU fallback for a partial request on Nemotron-H (sparse attention-only KV).

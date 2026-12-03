@@ -62,6 +62,7 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
     private int _kvCapacity;
     private IKvCache? _cacheOwner;
     private int _kvLength;
+    private long _weightTileBytes;      // largest F16 weight tile the dequant fallback has needed (for the one-time log)
 
     // Rows per internal chunk (bounds the F32 activation scratch); test seam, DOTLLM_LFM3_CUDA_CHUNK overrides the default.
     private static readonly int s_chunkRows = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_LFM3_CUDA_CHUNK"), out int c) && c > 0 ? c : 512;
@@ -129,6 +130,16 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
 
     /// <summary>Creates a length-only handle for this model's private F16 K/V buffers.</summary>
     public CudaHybridKvCacheHandle CreateKvCache(int maxSeqLen) => new(maxSeqLen);
+
+    /// <summary>
+    /// Rejects KV storage settings the model-owned F16 cache cannot honour. F32 is the "not given" default of the CLI / server options, so it is accepted (the host stores F16, which
+    /// is narrower); an explicit quantized type, another float type or a cache window is refused by name rather than silently ignored.
+    /// </summary>
+    public static void ValidateKvStorage(KvCacheDType key, KvCacheDType value, int cacheWindow = 0)
+    {
+        if (key != KvCacheDType.F32 || value != KvCacheDType.F32 || cacheWindow != 0)
+            throw new NotSupportedException("CUDA LFM3 owns an F16 K/V cache; quantized or other KV storage types (--cache-type-k/-v, --kv-quant) and mixed-precision cache windows are not supported (q8_0 K/V evaluation: #2189).");
+    }
 
     /// <summary>Bytes of one conv-state checkpoint (<see cref="CheckpointRecurrentState"/>).</summary>
     public long RecurrentStateCheckpointBytes => (long)_cpu.ConvLayerCount * (_lCache - 1) * Config.HiddenSize * sizeof(float);
@@ -332,7 +343,15 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
                 return;
             }
         }
-        nint weight16 = Scratch("weight16", (long)w.In * w.Out * 2);
+        long tileBytes = (long)w.In * w.Out * 2;
+        if (tileBytes > _weightTileBytes)
+        {
+            // CLAUDE.md rule 2: a bounded expansion fallback is logged with its byte cost (once per growth). BF16 has no packed GEMV on CUDA, so a BF16 model takes this path for every
+            // projection including the tied head, at decode too.
+            _weightTileBytes = tileBytes;
+            Console.Error.WriteLine($"[dotllm] CUDA LFM3: {w.Qt} projection {w.Out} x {w.In} has no packed kernel for {rows} row(s): dequantizing it to an F16 scratch tile of {tileBytes / (1024.0 * 1024.0):F1} MiB per call (bounded; grown only; admitted against free VRAM).");
+        }
+        nint weight16 = Scratch("weight16", tileBytes);
         nint input16 = Scratch("input16", (long)rows * w.In * 2), output16 = Scratch("output16", (long)rows * w.Out * 2);
         _kernels.LaunchDequantToF16(w.Ptr, w.Qt, weight16, checked(w.In * w.Out), streamH);
         _kernels.LaunchConvertF32ToF16(input, input16, checked(rows * w.In), streamH);
