@@ -42,13 +42,17 @@ internal sealed unsafe class DenseMoeLoraFixture
     public bool NormTopK { get; private set; }
 
     /// <summary>Builds the fixture. <paramref name="shared"/> adds the shared expert and its gate vector; <paramref name="normTopK"/> picks the top-k renormalisation.</summary>
-    public static DenseMoeLoraFixture Build(int seed, bool shared = true, bool normTopK = true, int sharedExperts = 1)
+    /// <param name="routerScale">Multiplies the router weights' amplitude: larger logits spread the experts' router scores apart so top-k near-ties (which two hosts with a base drift of ~1e-3 resolve differently) become rare. Default 1.</param>
+    /// <param name="sharedExperts">Number of shared experts (#2143): 1 = the gated Qwen1.5 style expert, more = DeepSeek-style indexed shared experts (ungated, fused adapter sites).</param>
+    public static DenseMoeLoraFixture Build(int seed, bool shared = true, bool normTopK = true, float routerScale = 1f, int sharedExperts = 1)
     {
         if (sharedExperts < 1) throw new ArgumentOutOfRangeException(nameof(sharedExperts));
-        var f = new DenseMoeLoraFixture { Shared = shared, NormTopK = normTopK, SharedExperts = shared ? sharedExperts : 0 };
+        var f = new DenseMoeLoraFixture { Shared = shared, NormTopK = normTopK, _routerScale = routerScale, SharedExperts = shared ? sharedExperts : 0 };
         f.BuildInternal(seed);
         return f;
     }
+
+    private float _routerScale = 1f;
 
     private void BuildInternal(int seed)
     {
@@ -90,7 +94,7 @@ internal sealed unsafe class DenseMoeLoraFixture
             Add($"{p}.self_attn.k_proj.weight", [NumKvHeads * HeadDim, Hidden], rng, 0.2f);
             Add($"{p}.self_attn.v_proj.weight", [NumKvHeads * HeadDim, Hidden], rng, 0.2f);
             Add($"{p}.self_attn.o_proj.weight", [Hidden, NumHeads * HeadDim], rng, 0.2f);
-            Add($"{p}.mlp.gate.weight", [NumExperts, Hidden], rng, 0.4f);
+            Add($"{p}.mlp.gate.weight", [NumExperts, Hidden], rng, 0.4f * _routerScale);
             for (int e = 0; e < NumExperts; e++)
             {
                 Add($"{p}.mlp.experts.{e}.gate_proj.weight", [MoeInter, Hidden], rng, 0.2f);
@@ -256,7 +260,9 @@ internal sealed unsafe class DenseMoeLoraFixture
     }
 
     /// <summary>Merges <paramref name="adapter"/> into the F32 tensors in place: <c>W[o, i] += (alpha / rank) sum_r A[o, r] B[r, i]</c>. The independent oracle: no hook code involved.</summary>
-    public void Merge(ILoraAdapter adapter)
+    /// <param name="adapter">The adapter.</param>
+    /// <param name="renameSite">Optional: merge each entry into the tensor of the site <c>renameSite(proj)</c> instead (builds the "adapter applied to the wrong expert" model a mutant test must differ from).</param>
+    public void Merge(ILoraAdapter adapter, Func<string, string>? renameSite = null)
     {
         float scale = adapter.Alpha / adapter.Rank;
         int rank = adapter.Rank;
@@ -268,7 +274,7 @@ internal sealed unsafe class DenseMoeLoraFixture
                 MergeFused(layer, proj, A, B, w, rank, scale);
                 continue;
             }
-            float[] dst = TensorOf(layer, proj);
+            float[] dst = TensorOf(layer, renameSite is null ? proj : renameSite(proj));
             for (int o = 0; o < w.OutputDim; o++)
                 for (int i = 0; i < w.InputDim; i++)
                 {

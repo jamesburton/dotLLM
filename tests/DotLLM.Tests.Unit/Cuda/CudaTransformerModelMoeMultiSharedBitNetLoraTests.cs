@@ -107,14 +107,22 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
     {
         string path = Path.Combine(_scratch, $"cpu-{Guid.NewGuid():N}.safetensors");
         fx.WriteTo(path);
-        using var sf = SafetensorsFile.Open(path);
-        using var m = TransformerModel.LoadFromSafetensors(sf, fx.Config);
-        using var kv = new SimpleKvCache(Fx.NumLayers, Fx.NumKvHeads, Fx.HeadDim, Fx.MaxSeqLen);
-        using ITensor p = m.Forward(Tok, Pos, -1, kv, adapter);
-        float[] r = LastRow(p, Tok.Length, Fx.Vocab);   // CPU: every prompt row
-        if (!decode) return (r, []);
-        using ITensor d = m.Forward([5], [Tok.Length], -1, kv, adapter);
-        return (r.Concat(LastRow(d, 1, Fx.Vocab)).ToArray(), []);
+        var tap = new CpuTap();
+        var gap = new DenseMoeMargin.GapSink();
+        DotLLM.Cpu.MoeRoutingProbe.Sink = tap;
+        DotLLM.Cpu.MoeRoutingProbe.LogitsSink = gap;
+        try
+        {
+            using var sf = SafetensorsFile.Open(path);
+            using var m = TransformerModel.LoadFromSafetensors(sf, fx.Config);
+            using var kv = new SimpleKvCache(Fx.NumLayers, Fx.NumKvHeads, Fx.HeadDim, Fx.MaxSeqLen);
+            using ITensor p = m.Forward(Tok, Pos, -1, kv, adapter);
+            float[] r = LastRow(p, Tok.Length, Fx.Vocab);   // CPU: every prompt row
+            if (decode) { using ITensor d = m.Forward([5], [Tok.Length], -1, kv, adapter); r = r.Concat(LastRow(d, 1, Fx.Vocab)).ToArray(); }
+            AssertGap(gap);
+            return (r, tap.Calls);
+        }
+        finally { DotLLM.Cpu.MoeRoutingProbe.Sink = null; DotLLM.Cpu.MoeRoutingProbe.LogitsSink = null; }
     }
 
     private (float[] Logits, List<int[]> Sel) GpuDense(Fx fx, string ptx, ILoraAdapter? adapter, bool decode, CudaMoeLoraHook.Mutant mutant = CudaMoeLoraHook.Mutant.None, Action<CudaTransformerModel>? inspect = null)
@@ -142,7 +150,19 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
     private static LoraAdapter Fused(string name, IEnumerable<(int Layer, string Proj)> sites, float amp = 0.3f, int rank = 3, float alpha = 6f)
         => Fx.BuildAdapter(name, sites, rank, alpha, amplitude: amp, narrowToF16: true, sharedExperts: NShared);
 
-    private static Fx Build() => Fx.Build(5, true, true, NShared);
+    private static Fx Build() => Fx.Build(MultiSharedBitNetFixtureMarginTests.DenseSeed, true, true, MultiSharedBitNetFixtureMarginTests.DenseScale, NShared);
+    private static Fx BuildOne() => Fx.Build(MultiSharedBitNetFixtureMarginTests.DenseSeed, true, true, MultiSharedBitNetFixtureMarginTests.DenseScale, 1);
+    private static string BnPath(string dir, Func<float[], float[]>? t = null) => BN.BuildModelFile(dir, t, MultiSharedBitNetFixtureMarginTests.BitNetSeed, MultiSharedBitNetFixtureMarginTests.BitNetScale);
+
+    private const float MinRouterGap = MultiSharedBitNetFixtureMarginTests.MinGap;
+
+    private sealed class CpuTap : DotLLM.Cpu.MoeRoutingProbe.ISink
+    {
+        public readonly List<int[]> Calls = [];
+        public void Record(int layer, int seqLen, int topK, ReadOnlySpan<int> experts, ReadOnlySpan<float> weights) => Calls.Add(experts.ToArray());
+    }
+
+    private static void AssertGap(DenseMoeMargin.GapSink gap) => Assert.True(gap.MinGap >= MinRouterGap, $"fixture near-tie: the smallest router top-k gap on the CPU run is {gap.MinGap:E2} < {MinRouterGap}; the CPU-vs-CUDA selection comparison would be at the mercy of the base drift. Re-scan with MultiSharedBitNetFixtureMarginTests.Scan and update its seeds / scales.");
 
     public static IEnumerable<object[]> FusedCases()
     {
@@ -177,7 +197,9 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         Assert.True(applied >= 1, "the CUDA hook never reached the site");
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel, Fx.TopK));
         AssertClose(merged.Logits, hooked.Logits, $"layer {layer} '{site}' vs merged", effect);
-        AssertEffectClose(CpuDense(Build(), null, false).Logits, CpuDense(Build(), adapter, false).Logits, baseRun.Logits, hooked.Logits, $"layer {layer} '{site}' vs CPU", effect);
+        var cpuBase = CpuDense(Build(), null, false); var cpuHook = CpuDense(Build(), adapter, false);
+        Assert.Equal(0, SelectionDiffs(cpuHook.Sel, hooked.Sel, Fx.TopK));
+        AssertEffectClose(cpuBase.Logits, cpuHook.Logits, baseRun.Logits, hooked.Logits, $"layer {layer} '{site}' vs CPU", effect);
     }
 
     /// <summary>All fused sites + router + sparse out-of-order experts in one adapter, prefill and prefill + KV decode.</summary>
@@ -197,10 +219,12 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         var mergedFx = Build(); mergedFx.Merge(adapter);
         var merged = GpuDense(mergedFx, ptx!, null, decode); var hooked = GpuDense(Build(), ptx!, adapter, decode);
         float effect = MaxDiff(b.Logits, merged.Logits);
-        Assert.True(effect > EffectMin);
+        Assert.True(effect > EffectMin, $"fused mix (decode={decode}): effect {effect:E3} <= {EffectMin:E1}; the adapter does not move the merged logits");
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel, Fx.TopK));
         AssertClose(merged.Logits, hooked.Logits, "fused mix vs merged", effect);
-        AssertEffectClose(CpuDense(Build(), null, decode).Logits, CpuDense(Build(), adapter, decode).Logits, b.Logits, hooked.Logits, "fused mix vs CPU", effect);
+        var cpuBase = CpuDense(Build(), null, decode); var cpuHook = CpuDense(Build(), adapter, decode);
+        Assert.Equal(0, SelectionDiffs(cpuHook.Sel, hooked.Sel, Fx.TopK));
+        AssertEffectClose(cpuBase.Logits, cpuHook.Logits, b.Logits, hooked.Logits, "fused mix vs CPU", effect);
     }
 
     /// <summary>The HF DeepSeek spelling on a layer the loader already fused into ONE shared expert (n = 1): the plural site is that expert's own projection.</summary>
@@ -209,11 +233,11 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         using var adapter = Fx.BuildAdapter("plural-on-one", AllFused(), 3, 6f, amplitude: 0.2f, narrowToF16: true, sharedExperts: 1);
-        var b = GpuDense(Fx.Build(5), ptx!, null, false);
-        var mergedFx = Fx.Build(5); mergedFx.Merge(adapter);
-        var merged = GpuDense(mergedFx, ptx!, null, false); var hooked = GpuDense(Fx.Build(5), ptx!, adapter, false);
+        var b = GpuDense(BuildOne(), ptx!, null, false);
+        var mergedFx = BuildOne(); mergedFx.Merge(adapter);
+        var merged = GpuDense(mergedFx, ptx!, null, false); var hooked = GpuDense(BuildOne(), ptx!, adapter, false);
         float effect = MaxDiff(b.Logits, merged.Logits);
-        Assert.True(effect > EffectMin);
+        Assert.True(effect > EffectMin, $"plural-on-one: effect {effect:E3} <= {EffectMin:E1}");
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel, Fx.TopK));
         AssertClose(merged.Logits, hooked.Logits, "plural-on-one vs merged", effect);
     }
@@ -242,7 +266,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         var merged = GpuDense(mergedFx, ptx!, null, false);
         var mutated = GpuDense(Build(), ptx!, adapter, false, mutant);
         float effect = MaxDiff(baseRun.Logits, merged.Logits);
-        Assert.True(effect > EffectMin);
+        Assert.True(effect > EffectMin, $"mutant {mutant} on {site}: effect {effect:E3} <= {EffectMin:E1}; the precondition (a live site) failed");
         float dev = MaxDiff(merged.Logits, mutated.Logits);
         _out.WriteLine($"{mutant} on '{site}': effect {effect:E3}, deviation from the merged oracle {dev:E3}");
         Assert.True(dev > MutantFrac * effect, $"mutant {mutant} on '{site}' survived: deviation {dev:E3} vs effect {effect:E3}");
@@ -270,10 +294,19 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
 
     private (float[] Logits, List<int[]> Sel) CpuBitNet(string path, ILoraAdapter? adapter)
     {
-        using var sf = SafetensorsFile.Open(path);
-        using var m = TransformerModel.LoadFromSafetensors(sf, BN.ModelConfig());
-        using ITensor p = m.Forward(BN.Tok, BN.Pos, -1, null, adapter);
-        return (LastRow(p, BN.Tok.Length, BN.MVocab), []);   // CPU: every prompt row
+        var tap = new CpuTap();
+        var gap = new DenseMoeMargin.GapSink();
+        DotLLM.Cpu.MoeRoutingProbe.Sink = tap;
+        DotLLM.Cpu.MoeRoutingProbe.LogitsSink = gap;
+        try
+        {
+            using var sf = SafetensorsFile.Open(path);
+            using var m = TransformerModel.LoadFromSafetensors(sf, BN.ModelConfig());
+            using ITensor p = m.Forward(BN.Tok, BN.Pos, -1, null, adapter);
+            AssertGap(gap);
+            return (LastRow(p, BN.Tok.Length, BN.MVocab), tap.Calls);   // CPU: every prompt row
+        }
+        finally { DotLLM.Cpu.MoeRoutingProbe.Sink = null; DotLLM.Cpu.MoeRoutingProbe.LogitsSink = null; }
     }
 
     private (float[] Logits, List<int[]> Sel) GpuBitNet(string path, string ptx, ILoraAdapter? adapter, CudaMoeLoraHook.Mutant mutant = CudaMoeLoraHook.Mutant.None, Action<CudaTransformerModel>? inspect = null)
@@ -304,16 +337,17 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
     public void BitNet_Hook_MatchesTheCpuHook_WithTheSameSelections(bool router, bool experts)
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
-        string path = BN.BuildModelFile(_scratch, null);
-        using var adapter = BN.MakeAdapter("bn", BN.ModelSites(router, experts), amp: 0.4f, narrowToF16: true);
+        string path = BnPath(_scratch);
+        using var adapter = BN.MakeAdapter("bn", MultiSharedBitNetFixtureMarginTests.BitNetSites(router, experts), amp: 0.4f, routerAmp: MultiSharedBitNetFixtureMarginTests.BitNetRouterAmp, narrowToF16: true);
         var baseCpu = CpuBitNet(path, null);
         var cpu = CpuBitNet(path, adapter);
         long applied = 0;
         var gpu = GpuBitNet(path, ptx!, adapter, inspect: m => applied = m.StagedMoeLoraHook!.AppliedSites);
         float effect = MaxDiff(baseCpu.Logits, cpu.Logits);
         _out.WriteLine($"router={router} experts={experts}: CPU effect {effect:E3}, applied {applied}");
-        Assert.True(effect > 1e-3f, "the adapter barely moves the CPU logits; parity would be vacuous");
+        Assert.True(effect > 1e-3f, $"BitNet hook router={router} experts={experts}: CPU effect {effect:E3} <= 1e-3; parity would be vacuous");
         Assert.True(applied >= 1, "the CUDA hook never reached the BitNet MoE layer");
+        Assert.Equal(0, SelectionDiffs(cpu.Sel, gpu.Sel, BN.MTopK));   // identical selections, asserted before the logits
         var gpuBase = GpuBitNet(path, ptx!, null);
         AssertEffectClose(baseCpu.Logits, cpu.Logits, gpuBase.Logits, gpu.Logits, $"BitNet router={router} experts={experts}", effect);
         Assert.True(MaxDiff(gpuBase.Logits, gpu.Logits) > 0.25f * effect, "the CUDA adapter forward barely differs from the CUDA base forward");
@@ -324,16 +358,16 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
     public void BitNet_RouterAdapter_MatchesMergedRouter_AndFlipsSelections()
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
-        string basePath = BN.BuildModelFile(_scratch, null);
-        using var adapter = BN.MakeAdapter("router", BN.ModelSites(true, false), amp: 0.4f, routerAmp: 0.9f, narrowToF16: true);
-        string mergedPath = BN.BuildModelFile(_scratch, gate => MergeRouter(gate, adapter));
+        string basePath = BnPath(_scratch);
+        using var adapter = BN.MakeAdapter("router", MultiSharedBitNetFixtureMarginTests.BitNetSites(true, false), amp: 0.4f, routerAmp: MultiSharedBitNetFixtureMarginTests.BitNetRouterAmp, narrowToF16: true);
+        string mergedPath = BnPath(_scratch, gate => MergeRouter(gate, adapter));
         var b = GpuBitNet(basePath, ptx!, null);
         var merged = GpuBitNet(mergedPath, ptx!, null);
         var hooked = GpuBitNet(basePath, ptx!, adapter);
         Assert.True(SelectionDiffs(b.Sel, hooked.Sel, BN.MTopK) >= 1, "the router adapter flips no selection: the placement is untested");
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel, BN.MTopK));
         float effect = MaxDiff(b.Logits, merged.Logits);
-        Assert.True(effect > 1e-3f);
+        Assert.True(effect > 1e-3f, $"BitNet router vs merged: effect {effect:E3} <= 1e-3");
         AssertClose(merged.Logits, hooked.Logits, "BitNet router vs merged", effect);
     }
 
@@ -368,13 +402,13 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
     public void BitNetMutants_AreCaughtByTheCpuOracle(CudaMoeLoraHook.Mutant mutant, string what)
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
-        string path = BN.BuildModelFile(_scratch, null);
-        using var adapter = BN.MakeAdapter("bn-mut", BN.ModelSites(what == "router", what == "experts"), amp: 0.5f, routerAmp: 0.9f, narrowToF16: true);
+        string path = BnPath(_scratch);
+        using var adapter = BN.MakeAdapter("bn-mut", MultiSharedBitNetFixtureMarginTests.BitNetSites(what == "router", what == "experts"), amp: 0.5f, routerAmp: MultiSharedBitNetFixtureMarginTests.BitNetRouterAmp, narrowToF16: true);
         var baseCpu = CpuBitNet(path, null);
         var cpu = CpuBitNet(path, adapter);
         var mutated = GpuBitNet(path, ptx!, adapter, mutant);
         float effect = MaxDiff(baseCpu.Logits, cpu.Logits);
-        Assert.True(effect > 1e-3f);
+        Assert.True(effect > 1e-3f, $"BitNet mutant {mutant} on {what}: CPU effect {effect:E3} <= 1e-3; the precondition (a live site) failed");
         var gpuBase = GpuBitNet(path, ptx!, null);
         float dev = 0; for (int i = 0; i < cpu.Logits.Length; i++) dev = MathF.Max(dev, MathF.Abs((cpu.Logits[i] - baseCpu.Logits[i]) - (mutated.Logits[i] - gpuBase.Logits[i])));   // effect mismatch: base CPU-vs-CUDA drift cancels
         _out.WriteLine($"{mutant} on {what}: CPU effect {effect:E3}, deviation from the CPU hook {dev:E3}");
@@ -386,7 +420,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
     public void BitNet_Admission_AcceptsRouterAndExperts_RefusesSharedSites()
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
-        string path = BN.BuildModelFile(_scratch, null);
+        string path = BnPath(_scratch);
         using var sf = SafetensorsFile.Open(path);
         using var m = CudaTransformerModel.LoadFromSafetensors(sf, BN.ModelConfig(), deviceId: 0, ptxDir: ptx);
         using var ok = BN.MakeAdapter("ok", BN.ModelSites(true, true), amp: 0.3f, narrowToF16: true);
