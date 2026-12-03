@@ -77,7 +77,7 @@ public static class MessagesEndpoint
         // Anthropic has no `keep_alive` request field, so the per-model override is left alone.
         // (#1023 review) Keep-alive comments while a streaming request waits here for a load or the lock, as on chat.
         await using var keepAlive = request.Stream ? SseKeepAlive.Start(httpContext, state.DescribeWait, state.KeepAliveInterval) : null;
-        var activationError = await state.EnsureActiveAsync(
+        var (activationError, activatedModelId, view) = await state.ActivateForRequestAsync(
             request.Model, keepAliveOverride: null, httpContext.RequestAborted);
         if (activationError is not null)
         {
@@ -85,7 +85,7 @@ public static class MessagesEndpoint
             return;
         }
 
-        if (!state.IsReady || state.Generator is null || state.ChatTemplate is null)
+        if (!state.IsReady || state.Generator is null || view.ChatTemplate is null)
         {
             await WriteErrorAsync(httpContext, 503, "api_error", "No model loaded");
             return;
@@ -102,7 +102,7 @@ public static class MessagesEndpoint
             return;
         }
 
-        var validationError = ValidateRequest(request, maxMessages: state.Options.EffectiveMaxMessages);
+        var validationError = ValidateRequest(request, maxMessages: view.Options.EffectiveMaxMessages);
         if (validationError is not null)
         {
             await WriteErrorAsync(httpContext, 400, "invalid_request_error", validationError);
@@ -115,7 +115,7 @@ public static class MessagesEndpoint
         ChunkCacheExchange? chunkCache;
         try
         {
-            chunkCache = state.Options.ChunkCache.Enabled
+            chunkCache = view.Options.ChunkCache.Enabled
                 ? BeginChunkCache(request, state, httpContext)
                 : null;
         }
@@ -135,9 +135,10 @@ public static class MessagesEndpoint
         var messageId = AnthropicConverter.GenerateMessageId();
         // Echo the model that actually served the request, not the requested alias — after
         // EnsureActiveAsync, Options.ModelId is the active model's key.
-        var modelId = state.Options.ModelId;
+        // (#2116) The id the activation returned under the gate: view.Options.ModelId may already name another model.
+        var modelId = activatedModelId;
 
-        string? prompt = BuildPrompt(request, state, out var tools, out bool constrained, out string? templateError, out string? generationPromptSuffix,
+        string? prompt = BuildPrompt(request, view, out var tools, out bool constrained, out string? templateError, out string? generationPromptSuffix,
             out var rendered);
         if (prompt is null)
         {
@@ -145,7 +146,7 @@ public static class MessagesEndpoint
             return;
         }
 
-        var plan = ReasoningSupport.Plan(state.Options.ReasoningFormat, request.ReasoningFormat, constrained, prompt, out string? planError, state.ChatTemplate);
+        var plan = ReasoningSupport.Plan(view.Options.ReasoningFormat, request.ReasoningFormat, constrained, prompt, out string? planError, view.ChatTemplate);
         if (planError is not null)
         {
             await WriteErrorAsync(httpContext, 400, "invalid_request_error", planError);
@@ -153,11 +154,11 @@ public static class MessagesEndpoint
         }
 
         // thinking.budget_tokens is enforced as the thinking budget, with room kept for the answer (#1292).
-        int? thinkingBudget = plan.ThinkingBudget(request.ThinkingBudgetTokens, state.Options.ReasoningBudget);
+        int? thinkingBudget = plan.ThinkingBudget(request.ThinkingBudgetTokens, view.Options.ReasoningBudget);
         int maxTokens = ReasoningSupport.WithAnswerReserve(
-            request.MaxTokens ?? state.EffectiveSamplingDefaults.MaxTokens, thinkingBudget, state.Options.ReasoningAnswerReserve);
+            request.MaxTokens ?? state.EffectiveSamplingDefaultsFor(view).MaxTokens, thinkingBudget, view.Options.ReasoningAnswerReserve);
         var promptError = RequestValidator.ValidatePromptLength(
-            prompt, state.Tokenizer!, state.Config!.MaxSequenceLength,
+            prompt, view.Tokenizer!, view.Config!.MaxSequenceLength,
             maxTokens, out int effectiveMaxTokens, out int promptTokenCount);
         if (promptError is not null)
         {
@@ -166,22 +167,22 @@ public static class MessagesEndpoint
         }
 
         var options = AnthropicConverter.ToInferenceOptions(request, plan.FilterStops(CommonStopSequences),
-            state.EffectiveSamplingDefaults,
-            new DotLLM.Core.Configuration.ThreadingConfig(state.Options.Threads, state.Options.DecodeThreads));
+            state.EffectiveSamplingDefaultsFor(view),
+            new DotLLM.Core.Configuration.ThreadingConfig(view.Options.Threads, view.Options.DecodeThreads));
         options = plan.Gate(options with { MaxTokens = effectiveMaxTokens }, ReasoningSupport.UngatedStops);
-        options = plan.WithThinkingBudget(options, thinkingBudget, state.Options.ReasoningBudgetMessage);
+        options = plan.WithThinkingBudget(options, thinkingBudget, view.Options.ReasoningBudgetMessage);
         // (#1093) Same hint as the OpenAI surface; every dispatch below carries these options.
         options = options with { GenerationPromptSuffix = generationPromptSuffix };
         // (#1654) The conversation's save point (start of the last user message), for the agent-aware prefix policy.
-        if (state.Options.PromptCachePolicy == DotLLM.Engine.PromptCache.PrefixCachePolicy.Agent)
-            options = options with { SavePointPrefix = ReasoningSupport.SavePointPrefix(state.ChatTemplate!, rendered.Messages, rendered.Options, prompt) };
+        if (view.Options.PromptCachePolicy == DotLLM.Engine.PromptCache.PrefixCachePolicy.Agent)
+            options = options with { SavePointPrefix = ReasoningSupport.SavePointPrefix(view.ChatTemplate!, rendered.Messages, rendered.Options, prompt) };
 
         // tool_choice was parsed and then dropped on the floor (#449): the prompt was built with
         // the tools but nothing constrained or suppressed the model, so `{"type":"tool"}` was
         // indistinguishable from `auto` and `none` still let a tool call through.
         var toolChoice = AnthropicConverter.ParseToolChoice(request.ToolChoice);
         var effectiveParser = ApplyToolChoice(
-            toolChoice, tools, state.ToolCallParser, ref options, out bool forcedToolCall);
+            toolChoice, tools, view.ToolCallParser, ref options, out bool forcedToolCall);
 
         // chunk_cache: locate, verify and look up the annotated spans in the prompt exactly as rendered (read-only).
         if (chunkCache?.Prepare(state, rendered.Messages, rendered.EngineMessageOffset, rendered.Options, prompt, admit: true) is { } chunkPlanError)
@@ -194,7 +195,7 @@ public static class MessagesEndpoint
             await HandleStreamingAsync(request, state, httpContext, prompt, options,
                 messageId, modelId, effectiveParser, forcedToolCall, promptTokenCount, plan, ct, tools, chunkCache);
         else
-            await HandleNonStreamingAsync(request, state, httpContext, prompt, options,
+            await HandleNonStreamingAsync(request, state, view.Tokenizer!, httpContext, prompt, options,
                 messageId, modelId, effectiveParser, plan, ct, tools, chunkCache);
     }
 
@@ -213,6 +214,7 @@ public static class MessagesEndpoint
     private static async Task HandleNonStreamingAsync(
         AnthropicMessagesRequest request,
         ServerState state,
+        DotLLM.Tokenizers.ITokenizer admittedTokenizer,   // (#2116) the admitted model's, for reasoning splitting
         HttpContext httpContext,
         string prompt,
         DotLLM.Core.Configuration.InferenceOptions options,
@@ -228,11 +230,14 @@ public static class MessagesEndpoint
         // Route through the continuous-batch scheduler when one is running, same as the OpenAI
         // surface. This surface exposes neither LoRA adapters nor logprobs, so the extra guards
         // ChatCompletionEndpoint needs (adapter is null && !options.Logprobs) are unconditional here.
-        if (state.Scheduler is { } scheduler)
+        // (#2116) Bound to the admitted model's scheduler under the gate, not whatever scheduler is live now.
+        var binding = await state.BindSchedulerAsync(modelId, ct);
+        if (binding is not null)
         {
-            int[] promptIds = state.Tokenizer!.Encode(prompt);
+            var scheduler = binding.Scheduler;
+            int[] promptIds = binding.Tokenizer.Encode(prompt);
             result = await state.EnqueueTrackedAsync(scheduler,
-                new InferenceRequest { TokenIds = promptIds, Options = options }, ct);
+                new InferenceRequest { TokenIds = promptIds, Options = options }, ct, modelId);
         }
         else
         {
@@ -246,7 +251,7 @@ public static class MessagesEndpoint
 
         // (#767) Split reasoning from the answer first: tool-call detection, stop-sequence handling and the
         // text block all work on the answer only.
-        var (reasoning, answer, _) = plan.SplitComplete(result!.Text, state.Tokenizer);
+        var (reasoning, answer, _) = plan.SplitComplete(result!.Text, admittedTokenizer);
         result = result with { Text = answer };
 
         string text = result.Text;
@@ -338,11 +343,13 @@ public static class MessagesEndpoint
         ChunkCacheExchange? chunkCache = null)
     {
         // (#1266) Same routing as the non-streaming path: on the scheduler, with no gate or model lease.
-        if (state.Scheduler is { } scheduler)
+        // (#2116) Bound to the admitted model's scheduler under the gate (re-activating it if a swap replaced it).
+        var binding = await state.BindSchedulerAsync(modelId, ct);
+        if (binding is not null)
         {
             await WriteMessageStreamAsync(
                 httpContext,
-                ServerState.SchedulerStream(state, scheduler, httpContext, state.Tokenizer!.Encode(prompt), options),
+                ServerState.SchedulerStream(state, binding.Scheduler, httpContext, binding.Tokenizer.Encode(prompt), options, modelId),
                 ServerState.WithoutGate,
                 toolCallParser,
                 request.StopSequences,
@@ -763,7 +770,7 @@ public static class MessagesEndpoint
     /// count the latter reports cannot drift from the prompt the former actually runs.
     /// </summary>
     private static string? BuildPrompt(
-        AnthropicMessagesRequest request, ServerState state, out ToolDefinition[]? tools,
+        AnthropicMessagesRequest request, ServerState.ModelView view, out ToolDefinition[]? tools,
         out bool constrained, out string? error, out string? generationPromptSuffix,
         out (ChatMessage[] Messages, int EngineMessageOffset, ChatTemplateOptions Options) rendered, bool wantSuffix = true)
     {
@@ -784,24 +791,24 @@ public static class MessagesEndpoint
             rendered = default;
             return null;
         }
-        var messages = ProfileSystemPrompt.Apply(state.ActiveProfile?.System, engineMessages);
+        var messages = ProfileSystemPrompt.Apply(view.Profile?.System, engineMessages);
 
         // A forced tool_choice constrains decoding from the first token, which cannot coexist with an
         // open reasoning block: such requests default thinking off unless the client enabled it (#767).
         constrained = ReasoningSupport.ToolChoiceConstrains(
-            AnthropicConverter.ParseToolChoice(request.ToolChoice), tools, state.ToolCallParser);
+            AnthropicConverter.ParseToolChoice(request.ToolChoice), tools, view.ToolCallParser);
 
         var options = ReasoningSupport.BuildTemplateOptions(
             tools, request.ThinkingEnabled, reasoningEffort: null, request.ChatTemplateKwargs, constrained);
         generationPromptSuffix = null;
         // What was rendered, for the chunk_cache locator (Task 11): the messages, the profile offset (ruling 31), the options.
         rendered = (messages, messages.Length - engineMessages.Length, options);
-        if (!ReasoningSupport.TryApply(state.ChatTemplate!, messages, options, out string prompt, out error, out _))
+        if (!ReasoningSupport.TryApply(view.ChatTemplate!, messages, options, out string prompt, out error, out _))
             return null;
 
         // (#1093) count_tokens has no use for the suffix, so it skips the extra render.
         if (wantSuffix)
-            generationPromptSuffix = ReasoningSupport.GenerationPromptSuffix(state.ChatTemplate!, messages, options, prompt);
+            generationPromptSuffix = ReasoningSupport.GenerationPromptSuffix(view.ChatTemplate!, messages, options, prompt);
         return prompt;
     }
 
@@ -828,7 +835,7 @@ public static class MessagesEndpoint
             return;
         }
 
-        var activationError = await state.EnsureActiveAsync(
+        var (activationError, _, view) = await state.ActivateForRequestAsync(
             request.Model, keepAliveOverride: null, httpContext.RequestAborted);
         if (activationError is not null)
         {
@@ -836,26 +843,26 @@ public static class MessagesEndpoint
             return;
         }
 
-        if (!state.IsReady || state.ChatTemplate is null || state.Tokenizer is null)
+        if (!state.IsReady || view.ChatTemplate is null || view.Tokenizer is null)
         {
             await WriteErrorAsync(httpContext, 503, "api_error", "No model loaded");
             return;
         }
 
-        var validationError = ValidateRequest(request, requireMaxTokens: false, maxMessages: state.Options.EffectiveMaxMessages);
+        var validationError = ValidateRequest(request, requireMaxTokens: false, maxMessages: view.Options.EffectiveMaxMessages);
         if (validationError is not null)
         {
             await WriteErrorAsync(httpContext, 400, "invalid_request_error", validationError);
             return;
         }
 
-        string? prompt = BuildPrompt(request, state, out _, out _, out string? templateError, out _, out _, wantSuffix: false);
+        string? prompt = BuildPrompt(request, view, out _, out _, out string? templateError, out _, out _, wantSuffix: false);
         if (prompt is null)
         {
             await WriteErrorAsync(httpContext, 400, "invalid_request_error", templateError!);
             return;
         }
-        var response = new AnthropicCountTokensResponse { InputTokens = state.Tokenizer.CountTokens(prompt) };
+        var response = new AnthropicCountTokensResponse { InputTokens = view.Tokenizer.CountTokens(prompt) };
 
         httpContext.Response.ContentType = "application/json";
         await JsonSerializer.SerializeAsync(httpContext.Response.Body, response,

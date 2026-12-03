@@ -32,6 +32,8 @@ public static class SyntheticQwen35HybridDenseMtpGguf
     // Compact but architecturally valid shapes. Internal (not private) so tests can reference
     // the exact dims when constructing KV-caches / asserting shapes against the fixture.
     internal const int VocabSize = 12;
+    /// <summary>Vocabulary of the <c>q2_0Projections</c> fixture: 32 rows x hidden 128 = 4096 elements, the smallest head whose Q2_0 extent is unambiguous against PQ2_0 (alignment 32).</summary>
+    internal const int Q2_0VocabSize = 32;
     internal const int HiddenSize = 32;
     internal const int NumAttentionHeads = 2;
     internal const int NumKvHeads = 1;          // GQA repeat factor = 2
@@ -123,6 +125,11 @@ public static class SyntheticQwen35HybridDenseMtpGguf
     /// the same order as the embedded fixture, so this file plus the <c>withMtp: false</c> trunk (same seed) split the embedded fixture exactly.
     /// Requires <paramref name="withMtp"/>.
     /// </param>
+    /// <param name="q2_0Projections">
+    /// Issue #2079: like <paramref name="pq2_0Projections"/> but the trunk projections, <c>token_embd</c> and <c>output</c> are upstream-ggml
+    /// <c>Q2_0</c> (type id 42 with the 18 B / 64 layout, relabelled by the reader's extent check; random codes 0..3, so +2 occurs). Tensors
+    /// under 4096 elements (extent ambiguous with PQ2_0) fall back to F32. Implies the widened <see cref="Dims.Pq2_0"/> dims.
+    /// </param>
     /// <param name="tiedOutput">
     /// Issue #1276: omit <c>output.weight</c> so the lm_head is tied to <c>token_embd</c> (the
     /// Bonsai 2 small-model / <c>prism.hadamard</c> v2 layout).
@@ -133,7 +140,7 @@ public static class SyntheticQwen35HybridDenseMtpGguf
         bool pq2_0Projections = false, bool q8_0MtpHead = false,
         int? headDim = null, int? ropeDim = null, float? ropeFreqBase = null,
         int attentionHeads = NumAttentionHeads, int kvHeads = NumKvHeads, bool headOnly = false,
-        bool tiedOutput = false)
+        bool tiedOutput = false, bool q2_0Projections = false)
     {
         if (headOnly && !withMtp)
             throw new ArgumentException("A head-only fixture needs withMtp.", nameof(headOnly));
@@ -147,7 +154,7 @@ public static class SyntheticQwen35HybridDenseMtpGguf
         var w = new GgufWriter();
         var rng = new SyntheticGemma4Gguf.Xorshift(seed);
         const string arch = "qwen35";
-        Dims d = (pq2_0Projections || q8_0MtpHead ? Dims.Pq2_0 : Dims.Default) with { Heads = attentionHeads, KvHeads = kvHeads };
+        Dims d = (pq2_0Projections || q2_0Projections || q8_0MtpHead ? Dims.Pq2_0 : Dims.Default) with { Heads = attentionHeads, KvHeads = kvHeads };
         if (headDim is int hd)
             d = d with { HeadDim = hd };
         int rotary = ropeDim ?? RopeDim;
@@ -168,7 +175,8 @@ public static class SyntheticQwen35HybridDenseMtpGguf
         w.AddUInt32($"{arch}.attention.key_length", (uint)d.HeadDim);
         w.AddUInt32($"{arch}.feed_forward_length", (uint)d.Ffn);
         w.AddFloat32($"{arch}.attention.layer_norm_rms_epsilon", 1e-5f);
-        w.AddUInt32($"{arch}.vocab_size", VocabSize);
+        int vocabSize = q2_0Projections ? Q2_0VocabSize : VocabSize;
+        w.AddUInt32($"{arch}.vocab_size", (uint)vocabSize);
         w.AddFloat32($"{arch}.rope.freq_base", ropeFreqBase ?? 10000.0f);
         w.AddUInt32($"{arch}.rope.dimension_count", (uint)rotary);
 
@@ -189,17 +197,18 @@ public static class SyntheticQwen35HybridDenseMtpGguf
         w.AddUInt32($"{arch}.ssm.group_count", (uint)gdnKeyHeads);
         w.AddUInt32($"{arch}.ssm.conv_kernel", DConv);
 
-        AddTokenizer(w);
+        AddTokenizer(w, vocabSize);
 
         // ── Tensors ───────────────────────────────────────────────────────
         // token_embd [ne0=hidden, ne1=vocab]; separate output.weight (untied, exercises the
         // trunk-fallback path distinctly from the tied-embedding case the MoE fixture covers).
         // With pq2_0Projections the trunk's projections, token_embd and output are PQ2_0 (as in
         // Bonsai 2); ssm_alpha/ssm_beta and the MTP block stay F32 (BF16 / Q8_0 in Bonsai 2).
-        bool pq2 = pq2_0Projections;
-        AddProjection(w, rng, "token_embd.weight", inK: d.Hidden, outM: VocabSize, 0.05f, pq2);
+        bool pq2 = pq2_0Projections || q2_0Projections;
+        s_q2_0 = q2_0Projections;
+        AddProjection(w, rng, "token_embd.weight", inK: d.Hidden, outM: vocabSize, 0.05f, pq2);
         if (!tiedOutput)
-            AddProjection(w, rng, "output.weight", inK: d.Hidden, outM: VocabSize, 0.05f, pq2);
+            AddProjection(w, rng, "output.weight", inK: d.Hidden, outM: vocabSize, 0.05f, pq2);
         AddNorm(w, rng, "output_norm.weight", d.Hidden);
 
         // Head-only: the trunk layers are still drawn (so the head's weights match the embedded fixture) but written nowhere.
@@ -235,8 +244,8 @@ public static class SyntheticQwen35HybridDenseMtpGguf
 
             if (mtpHasOwnHeadTensors)
             {
-                AddMatrixF32(w, rng, $"{mp}.nextn.embed_tokens.weight", inK: d.Hidden, outM: VocabSize, 0.05f);
-                AddMatrixF32(w, rng, $"{mp}.nextn.shared_head_head.weight", inK: d.Hidden, outM: VocabSize, 0.05f);
+                AddMatrixF32(w, rng, $"{mp}.nextn.embed_tokens.weight", inK: d.Hidden, outM: vocabSize, 0.05f);
+                AddMatrixF32(w, rng, $"{mp}.nextn.shared_head_head.weight", inK: d.Hidden, outM: vocabSize, 0.05f);
                 AddNorm(w, rng, $"{mp}.nextn.shared_head_norm.weight", d.Hidden);
             }
         }
@@ -251,11 +260,11 @@ public static class SyntheticQwen35HybridDenseMtpGguf
         bool pq2_0Projections = false, bool q8_0MtpHead = false,
         int? headDim = null, int? ropeDim = null, float? ropeFreqBase = null,
         int attentionHeads = NumAttentionHeads, int kvHeads = NumKvHeads, bool headOnly = false,
-        bool tiedOutput = false)
+        bool tiedOutput = false, bool q2_0Projections = false)
     {
         File.WriteAllBytes(path, Build(seed, withMtp, mtpHasOwnHeadTensors, fullAttnInterval, blockCount, contextLength,
             gdnKeyHeads, gdnValueHeads, pq2_0Projections, q8_0MtpHead, headDim, ropeDim, ropeFreqBase, attentionHeads, kvHeads, headOnly,
-            tiedOutput));
+            tiedOutput, q2_0Projections));
         return path;
     }
 
@@ -290,6 +299,11 @@ public static class SyntheticQwen35HybridDenseMtpGguf
             AddMatrixF32(w, rng, name, inK, outM, scale);
             return;
         }
+        if (s_q2_0)
+        {
+            AddMatrixQ2_0(w, rng, name, inK, outM, scale);
+            return;
+        }
         if (inK % 128 != 0)
             throw new ArgumentException($"PQ2_0 tensor {name} needs an input width that is a multiple of 128, got {inK}.");
 
@@ -315,6 +329,34 @@ public static class SyntheticQwen35HybridDenseMtpGguf
             }
         }
         w.AddTensor(name, [inK, outM], (uint)QuantizationType.PQ2_0, buf);
+    }
+
+    [ThreadStatic] private static bool s_q2_0;   // set by Build for the duration of one fixture (issue #2079)
+
+    /// <summary>Upstream-ggml Q2_0 matrix (18 B per 64: fp16 d + 16 code bytes; random codes incl. 3). Under 4096 elements stays F32 (type-42 extent ambiguity).</summary>
+    private static void AddMatrixQ2_0(GgufWriter w, SyntheticGemma4Gguf.Xorshift rng, string name, int inK, int outM, float scale)
+    {
+        if ((long)inK * outM < 4096 || inK % 64 != 0)
+        {
+            AddMatrixF32(w, rng, name, inK, outM, scale);
+            return;
+        }
+        int blocks = inK / 64;
+        byte[] buf = new byte[(long)outM * blocks * 18];
+        for (long b = 0; b < (long)outM * blocks; b++)
+        {
+            long o = b * 18;
+            float sc = scale * (0.5f + (rng.NextUInt() & 0xFFFF) / 65536f);
+            ushort bits = BitConverter.HalfToUInt16Bits((Half)sc);
+            buf[o] = (byte)bits;
+            buf[o + 1] = (byte)(bits >> 8);
+            for (int i = 0; i < 16; i += 4)
+            {
+                uint r = rng.NextUInt();
+                buf[o + 2 + i] = (byte)r; buf[o + 3 + i] = (byte)(r >> 8); buf[o + 4 + i] = (byte)(r >> 16); buf[o + 5 + i] = (byte)(r >> 24);
+            }
+        }
+        w.AddTensor(name, [inK, outM], (uint)QuantizationType.PQ2_0, buf);   // GGUF type 42; the reader relabels by extent
     }
 
     /// <summary>
@@ -429,13 +471,13 @@ public static class SyntheticQwen35HybridDenseMtpGguf
         => w.AddTensor(name, dims, (uint)QuantizationType.F32,
             MemoryMarshal.AsBytes(values.AsSpan()).ToArray());
 
-    private static void AddTokenizer(GgufWriter w)
+    private static void AddTokenizer(GgufWriter w, int vocabSize)
     {
         w.AddString("tokenizer.ggml.model", "llama");
-        var tokens = new string[VocabSize];
-        var scores = new float[VocabSize];
-        var types = new int[VocabSize];
-        for (int i = 0; i < VocabSize; i++)
+        var tokens = new string[vocabSize];
+        var scores = new float[vocabSize];
+        var types = new int[vocabSize];
+        for (int i = 0; i < vocabSize; i++)
         {
             tokens[i] = i switch { 0 => "<unk>", 1 => "<bos>", 2 => "<eos>", _ => $"tok{i}" };
             scores[i] = 0f;
