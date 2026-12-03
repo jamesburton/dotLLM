@@ -81,7 +81,7 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
     }
 
     [Fact]
-    public async Task Streaming_RefusesTheSameWay()
+    public async Task Streaming_RefusesTheSameWay_ExceptForAnAdapter()
     {
         async Task<int> Streamed(IModel target, ILoraAdapter? adapter = null)
         {
@@ -95,7 +95,7 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
         using var emptyAdapter = new EmptyAdapter();
         Assert.True(await Streamed(new Wrapped(_tiny.Model)) > 0, "control arm drafted nothing");
         Assert.Equal(0, await Streamed(new Wrapped(_tiny.Model, recurrent: true)));
-        Assert.Equal(0, await Streamed(new Wrapped(_tiny.Model), emptyAdapter));
+        Assert.True(await Streamed(new Wrapped(_tiny.Model), emptyAdapter) > 0, "an adapter no longer blocks speculation (#2143): the verify forwards carry it");
     }
 
     [Theory]
@@ -114,12 +114,12 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void LoraRequest_DoesNotSpeculate(bool lookup)
+    public void LoraRequest_StillSpeculates_BecauseTheVerifyForwardsCarryTheAdapter(bool lookup)
     {
         var target = new Wrapped(_tiny.Model);
         Assert.True(Drafted(target, _tiny.Model, lookup) > 0, "control arm drafted nothing");
         using var adapter = new EmptyAdapter();
-        Assert.Equal(0, Drafted(target, _tiny.Model, lookup, adapter: adapter));
+        Assert.True(Drafted(target, _tiny.Model, lookup, adapter: adapter) > 0, "an adapter no longer blocks speculation (#2143)");
     }
 
     [Fact]
