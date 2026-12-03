@@ -14,6 +14,7 @@ namespace DotLLM.Tests.Integration.Cuda;
 /// CPU-only checks of the instrument the CUDA Olala LoRA suite (<see cref="CudaOlalaLoraTests"/>) measures against, so a GPU run cannot fail (or pass) because the oracle is wrong (#1984): the synthetic model
 /// runs on the CPU, the merged-weights GGUF carries exactly <c>W + (alpha / rank) A B</c>, an alpha-0 merge reproduces the base forward, and every adapter site is observable (moves the CPU logits). No GPU.
 /// </summary>
+[Collection(GpuCollection.Name)]   // CPU-only, but it lives in the Cuda namespace: GpuCollectionGuardTests wants every class there serialized
 public sealed unsafe class OlalaLoraMergedOracleCpuTests
 {
     private readonly ITestOutputHelper _out;
