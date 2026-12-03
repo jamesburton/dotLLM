@@ -34,7 +34,7 @@ public static class ChatCompletionEndpoint
         // (#1023) A streaming request may wait minutes here (a load in progress, or the lock). Keep-alive comments every ~10 s
         // tell the client it is queued, not dead; nothing is written when the wait is shorter, so the fast path is unchanged.
         await using var keepAlive = request.Stream ? SseKeepAlive.Start(httpContext, state.DescribeWait, state.KeepAliveInterval) : null;
-        var activationError = await state.EnsureActiveAsync(request.Model, request.KeepAlive, httpContext.RequestAborted);
+        var (activationError, activatedModelId) = await state.ActivateForRequestAsync(request.Model, request.KeepAlive, httpContext.RequestAborted);
         if (activationError is not null)
         {
             await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(activationError, param: "model", code: DotLLM.HuggingFace.AmbiguousModelReferenceException.CodeFor(activationError)), keepAlive);
@@ -81,7 +81,8 @@ public static class ChatCompletionEndpoint
 
         var ct = httpContext.RequestAborted;
         var requestId = RequestConverter.GenerateRequestId();
-        var modelId = state.Options.ModelId;
+        // (#2116) The id the activation returned (read under the gate), not state.Options.ModelId: a swap between the two would name another model.
+        var modelId = activatedModelId;
 
         // Validate prefix_id reference (Step 37): must be registered if supplied.
         if (!string.IsNullOrWhiteSpace(request.PrefixId))
@@ -328,9 +329,14 @@ public static class ChatCompletionEndpoint
         // Route through the continuous-batch scheduler when it's the right shape for it: no LoRA
         // adapter, no logprobs capture. Multiple concurrent requests pipeline through one model
         // dispatch per scheduler iteration.
-        if (state.Scheduler is { } scheduler && adapter is null && !options.Logprobs && options.Images is null)
+        // (#2116) The scheduler (and tokenizer) of the model this request was admitted for, captured together under the gate.
+        var binding = adapter is null && !options.Logprobs && options.Images is null
+            ? await state.BindSchedulerAsync(modelId, ct)
+            : null;
+        if (binding is not null)
         {
-            int[] promptIds = state.Tokenizer!.Encode(prompt);
+            var scheduler = binding.Scheduler;
+            int[] promptIds = binding.Tokenizer.Encode(prompt);
             var inFlight = new Task<InferenceResponse>[choiceCount];
             for (int i = 0; i < choiceCount; i++)
             {
@@ -509,7 +515,7 @@ public static class ChatCompletionEndpoint
             ? options
             : options with { Seed = unchecked(options.Seed.Value + index) };
 
-    private static Task HandleStreamingAsync(
+    private static async Task HandleStreamingAsync(
         ChatCompletionRequest request,
         ServerState state,
         HttpContext httpContext,
@@ -526,20 +532,25 @@ public static class ChatCompletionEndpoint
         ChunkCacheExchange? chunkCache = null)
     {
         // (#1266) Same routing as the non-streaming path: on the scheduler, with no gate or model lease.
-        if (state.Scheduler is { } scheduler && adapter is null && !options.Logprobs && options.Images is null)
+        // (#2116) Bound to the admitted model's scheduler under the gate (re-activating it if a swap replaced it).
+        var binding = adapter is null && !options.Logprobs && options.Images is null
+            ? await state.BindSchedulerAsync(modelId, ct)
+            : null;
+        if (binding is not null)
         {
-            return WriteChatStreamAsync(
+            await WriteChatStreamAsync(
                 request, httpContext,
-                ServerState.SchedulerStream(state, scheduler, httpContext, state.Tokenizer!.Encode(prompt), options),
+                ServerState.SchedulerStream(state, binding.Scheduler, httpContext, binding.Tokenizer.Encode(prompt), options),
                 ServerState.WithoutGate,
                 requestId, modelId, tools, toolParser, plan, ct, forcedToolCall,
                 keepAlive, state.DescribeWait, state.KeepAliveInterval, chunkCache);
+            return;
         }
 
         // (#1023) The generator is resolved under the gate (re-activating the admitted model if a queued swap replaced it), so the
         // token source reads it only once the gate is held.
         TextGenerator? current = null;
-        return WriteChatStreamAsync(
+        await WriteChatStreamAsync(
             request, httpContext,
             innerCt => current!.GenerateStreamingTokensAsync(prompt, options, innerCt, adapter),
             (work, gateCt) => state.ExecuteAsync(modelId, generator => { current = generator; return work(); }, gateCt),

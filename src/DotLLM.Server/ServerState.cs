@@ -940,15 +940,31 @@ public sealed class ServerState : IDisposable
     /// after each use, negative = never).
     /// </param>
     /// <param name="ct">Cancellation token for the load/reload, if one is needed.</param>
-    public async Task<string?> EnsureActiveAsync(string? requestedModel, double? keepAliveOverride, CancellationToken ct)
+    public async Task<string?> EnsureActiveAsync(string? requestedModel, double? keepAliveOverride, CancellationToken ct) =>
+        (await ActivateForRequestAsync(requestedModel, keepAliveOverride, ct).ConfigureAwait(false)).Error;
+
+    /// <summary>
+    /// <see cref="EnsureActiveAsync"/>, also returning the id of the model it activated (#2116). That id is read under the gate that did
+    /// the activation (or, on the already-active fast path, confirmed twice around the read), so it names the model the request was
+    /// admitted for. Reading <c>state.Options.ModelId</c> after the call instead names whatever a concurrent swap has made active by then.
+    /// </summary>
+    /// <param name="requestedModel">The request's <c>model</c> field; null or empty keeps the active model.</param>
+    /// <param name="keepAliveOverride">Per-request keep-alive override.</param>
+    /// <param name="ct">Cancels the gate wait and any load.</param>
+    /// <returns>The activation error (null on success) and, on success, the activated model's id.</returns>
+    public async Task<(string? Error, string ModelId)> ActivateForRequestAsync(string? requestedModel, double? keepAliveOverride, CancellationToken ct)
     {
         if (ServerLog.RequestTag is not null)
             ServerLog.Info($"model={(string.IsNullOrWhiteSpace(requestedModel) ? "(active)" : requestedModel)}");
 
         if (MatchesActiveAndReady(requestedModel))
         {
-            Touch(keepAliveOverride);
-            return null;
+            string id = Options.ModelId;
+            if (MatchesActiveAndReady(requestedModel) && string.Equals(Options.ModelId, id, StringComparison.Ordinal))
+            {
+                Touch(keepAliveOverride);
+                return (null, id);
+            }
         }
 
         await AcquireGateHonouringGrantAsync("model activation", () => !MatchesActiveAndReady(requestedModel), ct).ConfigureAwait(false);
@@ -964,7 +980,57 @@ public sealed class ServerState : IDisposable
                 _activationGrant?.Release();
                 _activationGrant = new ActivationGrant(me, Options.ModelId, DateTimeOffset.UtcNow + ActivationGrantWindow);
             }
-            return error;
+            return (error, error is null ? Options.ModelId : "");
+        }
+        finally { ReleaseGate(); }
+    }
+
+    /// <summary>
+    /// A scheduler together with the tokenizer of the model it belongs to, captured under the gate (#2116).
+    /// </summary>
+    /// <param name="Scheduler">The continuous-batch scheduler of <paramref name="ModelId"/>.</param>
+    /// <param name="Tokenizer">The tokenizer of the same model.</param>
+    /// <param name="ModelId">The model both belong to.</param>
+    internal sealed record SchedulerBinding(ContinuousBatchSchedulerService Scheduler, ITokenizer Tokenizer, string ModelId);
+
+    /// <summary>
+    /// Binds a request admitted against <paramref name="admittedModelId"/> to that model's scheduler (#2116), the scheduler-path
+    /// counterpart of <see cref="ExecuteAsync(string, Func{TextGenerator, Task}, CancellationToken)"/>.
+    /// </summary>
+    /// <remarks>
+    /// The scheduler paths take no gate while generating, so reading <see cref="Scheduler"/> after <see cref="EnsureActiveAsync"/> raced
+    /// any swap in between: the request was handed to whatever model's scheduler was live. Here, under the gate, the admitted model is
+    /// re-checked (and re-activated if a swap replaced it) and its scheduler and tokenizer are captured as a pair. A model that has no
+    /// scheduler (a "base + adapter" variant, a draft/prompt-lookup model, a diffusion model) yields <see langword="null"/>: the caller
+    /// takes the generator path, which re-validates the same way. A scheduler disposed by a swap AFTER this returns fails the enqueue; it
+    /// never runs the request on another model.
+    /// </remarks>
+    /// <param name="admittedModelId">The model the request was admitted (and its prompt rendered) for, from <see cref="ActivateForRequestAsync"/>.</param>
+    /// <param name="ct">Cancels the gate wait and any re-activation.</param>
+    /// <returns>The binding, or null when the admitted model runs without a scheduler.</returns>
+    /// <exception cref="ModelUnavailableException">The admitted model is no longer active and could not be re-activated.</exception>
+    internal async Task<SchedulerBinding?> BindSchedulerAsync(string admittedModelId, CancellationToken ct)
+    {
+        await AcquireGateHonouringGrantAsync("schedule", () => !ModelIsActive(admittedModelId), ct).ConfigureAwait(false);
+        try
+        {
+            if (!ModelIsActive(admittedModelId))
+            {
+                ServerLog.Info($"model changed before scheduling (active: {(IsReady ? Options.ModelId : "none")}); re-activating {admittedModelId}");
+                string? error = await ActivateLockedAsync(admittedModelId, keepAliveOverride: null, ct).ConfigureAwait(false);
+                if (error is not null || Model is null || !ModelIsActive(admittedModelId))
+                    throw new ModelUnavailableException(admittedModelId, error ?? "no model is loaded");
+            }
+            if (Scheduler is not { } scheduler || Tokenizer is not { } tokenizer)
+                return null;
+
+            // The scheduling request is about to use the model: its activation claim (#1023) is used up, as on the generator path.
+            if (_activationGrant is { } grant && ReferenceEquals(grant.Request, ServerLog.CurrentRequest))
+            {
+                _activationGrant = null;
+                grant.Release();
+            }
+            return new SchedulerBinding(scheduler, tokenizer, Options.ModelId);
         }
         finally { ReleaseGate(); }
     }

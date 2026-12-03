@@ -77,7 +77,7 @@ public static class MessagesEndpoint
         // Anthropic has no `keep_alive` request field, so the per-model override is left alone.
         // (#1023 review) Keep-alive comments while a streaming request waits here for a load or the lock, as on chat.
         await using var keepAlive = request.Stream ? SseKeepAlive.Start(httpContext, state.DescribeWait, state.KeepAliveInterval) : null;
-        var activationError = await state.EnsureActiveAsync(
+        var (activationError, activatedModelId) = await state.ActivateForRequestAsync(
             request.Model, keepAliveOverride: null, httpContext.RequestAborted);
         if (activationError is not null)
         {
@@ -135,7 +135,8 @@ public static class MessagesEndpoint
         var messageId = AnthropicConverter.GenerateMessageId();
         // Echo the model that actually served the request, not the requested alias — after
         // EnsureActiveAsync, Options.ModelId is the active model's key.
-        var modelId = state.Options.ModelId;
+        // (#2116) The id the activation returned under the gate: state.Options.ModelId may already name another model.
+        var modelId = activatedModelId;
 
         string? prompt = BuildPrompt(request, state, out var tools, out bool constrained, out string? templateError, out string? generationPromptSuffix,
             out var rendered);
@@ -228,9 +229,12 @@ public static class MessagesEndpoint
         // Route through the continuous-batch scheduler when one is running, same as the OpenAI
         // surface. This surface exposes neither LoRA adapters nor logprobs, so the extra guards
         // ChatCompletionEndpoint needs (adapter is null && !options.Logprobs) are unconditional here.
-        if (state.Scheduler is { } scheduler)
+        // (#2116) Bound to the admitted model's scheduler under the gate, not whatever scheduler is live now.
+        var binding = await state.BindSchedulerAsync(modelId, ct);
+        if (binding is not null)
         {
-            int[] promptIds = state.Tokenizer!.Encode(prompt);
+            var scheduler = binding.Scheduler;
+            int[] promptIds = binding.Tokenizer.Encode(prompt);
             result = await state.EnqueueTrackedAsync(scheduler,
                 new InferenceRequest { TokenIds = promptIds, Options = options }, ct);
         }
@@ -338,11 +342,13 @@ public static class MessagesEndpoint
         ChunkCacheExchange? chunkCache = null)
     {
         // (#1266) Same routing as the non-streaming path: on the scheduler, with no gate or model lease.
-        if (state.Scheduler is { } scheduler)
+        // (#2116) Bound to the admitted model's scheduler under the gate (re-activating it if a swap replaced it).
+        var binding = await state.BindSchedulerAsync(modelId, ct);
+        if (binding is not null)
         {
             await WriteMessageStreamAsync(
                 httpContext,
-                ServerState.SchedulerStream(state, scheduler, httpContext, state.Tokenizer!.Encode(prompt), options),
+                ServerState.SchedulerStream(state, binding.Scheduler, httpContext, binding.Tokenizer.Encode(prompt), options),
                 ServerState.WithoutGate,
                 toolCallParser,
                 request.StopSequences,

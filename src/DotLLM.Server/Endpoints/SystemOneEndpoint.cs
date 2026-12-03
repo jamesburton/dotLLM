@@ -42,7 +42,7 @@ public static class SystemOneEndpoint
     {
         var ct = httpContext.RequestAborted;
 
-        var activationError = await state.EnsureActiveAsync(requestedModel: null, keepAliveOverride: null, ct);
+        var (activationError, activatedModelId) = await state.ActivateForRequestAsync(requestedModel: null, keepAliveOverride: null, ct);
         if (activationError is not null)
         {
             await WriteErrorAsync(httpContext, 400, activationError);
@@ -58,7 +58,7 @@ public static class SystemOneEndpoint
         DecisionEvaluator evaluator;
         try
         {
-            evaluator = new DecisionEvaluator(state.Tokenizer, state.ChatTemplate, (prompt, options, token) => RunAsync(state, httpContext, prompt, options, token))
+            evaluator = new DecisionEvaluator(state.Tokenizer, state.ChatTemplate, (prompt, options, token) => RunAsync(state, activatedModelId, httpContext, prompt, options, token))
             {
                 Temperature = state.Options.DecisionTemperature > 0 ? state.Options.DecisionTemperature : 1.0,
                 Orderings = state.Options.DecisionOrderings,
@@ -72,7 +72,7 @@ public static class SystemOneEndpoint
 
         try
         {
-            var response = await AnswerAsync(request, evaluator, state.Options.ModelId, state.Config.MaxSequenceLength, ct);
+            var response = await AnswerAsync(request, evaluator, activatedModelId, state.Config.MaxSequenceLength, ct);
             RateLimitMiddleware.GetLease(httpContext)?.ReportActualTokens((int)response.Usage!.InputTokens);
             await httpContext.Response.WriteAsJsonAsync(response, ServerJsonContext.Default.SystemOneResponse, contentType: null, ct);
         }
@@ -211,13 +211,16 @@ public static class SystemOneEndpoint
 
     /// <summary>Runs one prompt through the continuous-batch scheduler when active, otherwise the direct generator.</summary>
     private static async Task<InferenceResponse> RunAsync(
-        ServerState state, HttpContext httpContext, string prompt, DotLLM.Core.Configuration.InferenceOptions options, CancellationToken ct)
+        ServerState state, string modelId, HttpContext httpContext, string prompt, DotLLM.Core.Configuration.InferenceOptions options, CancellationToken ct)
     {
-        if (state.Scheduler is { } scheduler)
+        // (#2116) Bound to the admitted model's scheduler under the gate, not whatever scheduler is live now.
+        var binding = await state.BindSchedulerAsync(modelId, ct);
+        if (binding is not null)
         {
+            var scheduler = binding.Scheduler;
             var inferenceRequest = new InferenceRequest
             {
-                TokenIds = state.Tokenizer!.Encode(prompt),
+                TokenIds = binding.Tokenizer.Encode(prompt),
                 Options = options,
                 ApiKey = httpContext.Items.TryGetValue(RateLimitMiddleware.ApiKeyItemKey, out var k) ? k as string : null,
             };
@@ -225,9 +228,9 @@ public static class SystemOneEndpoint
         }
 
         InferenceResponse? result = null;
-        await state.ExecuteAsync(() =>
+        await state.ExecuteAsync(modelId, generator =>
         {
-            result = state.Generator!.Generate(prompt, options, cancellationToken: ct);
+            result = generator.Generate(prompt, options, cancellationToken: ct);
             return Task.CompletedTask;
         }, ct);
         return result!;

@@ -389,7 +389,7 @@ public static class OllamaApiEndpoint
 
         double? keepAlive = ParseKeepAlive(root);
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        var activationError = await state.EnsureActiveAsync(name, keepAlive, ct);
+        var (activationError, activatedModelId) = await state.ActivateForRequestAsync(name, keepAlive, ct);
         if (activationError is not null)
         {
             await Error(c, activationError.Contains("not found", StringComparison.OrdinalIgnoreCase) ? 404 : 400,
@@ -456,7 +456,7 @@ public static class OllamaApiEndpoint
         var plan = ReasoningSupport.Plan(state.Options.ReasoningFormat, null, constrained, finalPrompt, out _, state.ChatTemplate);
         options = plan.Gate(options, ReasoningSupport.UngatedStops);
         bool stream = !(root.TryGetProperty("stream", out var sv) && sv.ValueKind == JsonValueKind.False);
-        string modelId = state.Options.ModelId;
+        string modelId = activatedModelId;   // (#2116) the id the activation returned under the gate, not whatever is active by now
         string created() => DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
 
         void Chunk(Utf8JsonWriter w, string text, bool done, string? doneReason, InferenceTimings? t, int evalCount, double totalMs, string? thinking = null)
@@ -488,11 +488,13 @@ public static class OllamaApiEndpoint
         if (!stream)
         {
             InferenceResponse? result = null;
-            if (state.Scheduler is { } scheduler)
+            // (#2116) Bound to the admitted model's scheduler under the gate, not whatever scheduler is live now.
+            var binding = await state.BindSchedulerAsync(modelId, ct);
+            if (binding is not null)
             {
-                result = await state.EnqueueTrackedAsync(scheduler, new InferenceRequest
+                result = await state.EnqueueTrackedAsync(binding.Scheduler, new InferenceRequest
                 {
-                    TokenIds = state.Tokenizer.Encode(finalPrompt),
+                    TokenIds = binding.Tokenizer.Encode(finalPrompt),
                     Options = options,
                     ApiKey = c.Items.TryGetValue(RateLimitMiddleware.ApiKeyItemKey, out var k) ? k as string : null,
                 }, ct);
@@ -548,8 +550,9 @@ public static class OllamaApiEndpoint
         }
 
         // (#1266) Same routing as the non-streaming path: on the scheduler, with no gate or model lease.
-        if (state.Scheduler is { } streamScheduler)
-            await StreamAsync(ServerState.SchedulerStream(state, streamScheduler, c, state.Tokenizer.Encode(finalPrompt), options)(ct));
+        var streamBinding = await state.BindSchedulerAsync(modelId, ct);   // (#2116)
+        if (streamBinding is not null)
+            await StreamAsync(ServerState.SchedulerStream(state, streamBinding.Scheduler, c, streamBinding.Tokenizer.Encode(finalPrompt), options)(ct));
         else
             await state.ExecuteAsync(modelId, g => StreamAsync(g.GenerateStreamingTokensAsync(finalPrompt, options, ct)), ct);
 
