@@ -517,6 +517,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
         proj is "q_proj" or "k_proj" or "v_proj" or "o_proj"
              or "gate_proj" or "up_proj" or "down_proj"
              or "in_proj_qkv" or "in_proj_z" or "in_proj_a" or "in_proj_b" or "out_proj"   // Qwen3.5 hybrid Gated DeltaNet sites (#2097)
+             or "in_proj" or "mlp.gate" or "mlp.latent_down" or "mlp.latent_up"             // Nemotron-H Mamba2 in_proj, router and LatentMoE projections (#2143); a model with no hook refuses them at admission
              or "q_a_proj" or "q_b_proj" or "kv_a_proj_with_mqa" or "kv_b_proj"
              or "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj" or "mlp.shared_expert.down_proj"   // Qwen3.5 MoE hybrid shared expert (#2121); a model with no hook refuses them at admission
              || proj.StartsWith("mlp.experts.", StringComparison.Ordinal);

@@ -1,0 +1,200 @@
+using DotLLM.Core.Attention;
+using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Models.Architectures;
+using DotLLM.Vulkan.Kernels;
+
+namespace DotLLM.Vulkan;
+
+/// <summary>
+/// Runtime LoRA on the Vulkan Nemotron-H / Nemotron-H MoE model (#2143), the mirror of the CPU <see cref="NemotronHTransformerModel"/> with the same site contract (<see cref="NemotronHLora"/>):
+/// Mamba2 in / out, attention q / k / v / o, dense FFN up / down, the router, routed experts, the shared expert and the LatentMoE projections. Activations are F32 on this model, so the delta kernels
+/// are the ones of the other Vulkan LoRA hosts: <see cref="LoraDeltaGemvFusedF32Kernel"/> (two dispatches, <c>y += (alpha / rank) A (B x)</c>) for the token-level sites and the packed indexed
+/// <see cref="MoeIndexedLoraDeltaW16Kernel"/> (one dispatch per (layer, projection), the shader picks each expanded row's expert) for the routed experts, recorded right after the base projection;
+/// factors are resident F16 (BF16 / F32 by <c>DOTLLM_VK_LORA_FACTORS</c>) with <c>alpha / rank</c> folded into <c>B</c>. While an adapter is active the MoE layer takes the indexed (non-grouped,
+/// no xDiv) expert path, whose expanded rows the delta hooks into; the grouped coopmat / MMQ prefill has no delta hook and is bypassed, never silently skipped.
+/// The rank limit is the shared delta kernels' (<see cref="LoraDeltaGemvFusedF32Kernel.MaxRank"/>); it is lifted for every host at once by the tiled-rank work of the epic.
+/// </summary>
+public sealed partial class VulkanNemotronHTransformerModel
+{
+    /// <inheritdoc/>
+    public bool SupportsRuntimeLora => true;
+
+    private VulkanLoraAdapter.FactorFormat? _loraDefaultFormat;
+    private VulkanLoraAdapterCache? _loraCache;
+    private VulkanLoraAdapter? _currentLora;
+    private ILoraAdapter? _loraCachesFor;
+    private ILoraAdapter? _loraValidated;
+    private readonly LoraDeltaGemvFusedF32Kernel?[] _loraKernels = new LoraDeltaGemvFusedF32Kernel?[6];
+    private MoeIndexedLoraDeltaW16Kernel? _moeLoraPacked;
+    private VulkanDevice.Buffer? _loraTmp;
+    private long _loraTmpBytes;
+
+    /// <summary>Test seam (mutants).</summary>
+    internal enum LoraMutantVk
+    {
+        /// <summary>The real behaviour.</summary>
+        None,
+        /// <summary>Skips the site(s) named by <see cref="LoraMutSite"/> (a trailing <c>*</c> matches a prefix).</summary>
+        SkipSite,
+        /// <summary>Consults the adapter of the next layer (<c>(layer + 1) % layers</c>).</summary>
+        WrongLayer,
+    }
+
+    internal LoraMutantVk LoraMut { get; set; }
+    internal string? LoraMutSite { get; set; }
+    internal VulkanLoraAdapter.FactorFormat? FactorFormatOverride { get; set; }
+    internal bool? LoraTmpBf16Override { get; set; }
+    internal long LoraSiteDispatches { get; private set; }
+    internal long LoraExpertDispatches { get; private set; }
+
+    private static bool? s_loraTmpBf16Env;
+    private bool LoraTmpBf16 => LoraTmpBf16Override ?? (s_loraTmpBf16Env ??= VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")));
+    private bool Bf16TmpUsable(VulkanLoraAdapter.FactorFormat f) => LoraTmpBf16 && f != VulkanLoraAdapter.FactorFormat.F32 && _device.NumericFeatures.StorageBuffer16BitAccess;
+    private int LoraTmpElemBytes(VulkanLoraAdapter.FactorFormat f) => Bf16TmpUsable(f) ? sizeof(ushort) : sizeof(float);
+
+    private LoraDeltaGemvFusedF32Kernel LoraKernel(VulkanLoraAdapter.FactorFormat f)
+    {
+        int i = f == VulkanLoraAdapter.FactorFormat.F32 ? 0 : (int)f + 1;
+        bool tmp16 = Bf16TmpUsable(f);
+        if (tmp16) i += 3;
+        return _loraKernels[i] ??= LoraDeltaGemvFusedF32Kernel.TryCreate(_device, _spvDir, (int)f, tmp16)
+            ?? throw new NotSupportedException($"Vulkan LoRA ({f} factors) needs the lora_delta_* shaders, which are missing from this build.");
+    }
+
+    private void InvalidateLoraCaches()
+    {
+        foreach (var k in _loraKernels) k?.InvalidateDescriptorCache();
+        _moeLoraPacked?.InvalidateDescriptorCache();
+    }
+
+    /// <inheritdoc/>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _loraValidated)) return;
+        NemotronHLora.Validate(adapter, nameof(VulkanNemotronHTransformerModel), Config.NumLayers, LoraSiteShape);
+        if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
+            throw new LoraNotSupportedException(
+                $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the shared Vulkan delta kernels' limit of {LoraDeltaGemvFusedF32Kernel.MaxRank} (lifted for all hosts by the epic's tiled-rank work).");
+        if (adapter.EnumerateWeights()!.Count(e => !NemotronHLora.TryParseExpertSite(e.Proj, out _, out _)) > DescriptorSetCache.Capacity)
+            throw new LoraNotSupportedException($"LoRA '{adapter.Name}': more token-level sites than the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel holds.");
+        _loraValidated = adapter;
+    }
+
+    private (int In, int Out)? LoraSiteShape(int layer, string proj)
+    {
+        ref readonly var lw = ref _weights.Layers[layer];
+        int h = Config.HiddenSize;
+        if (NemotronHLora.TryParseExpertSite(proj, out int e, out string kind))
+        {
+            if (lw.Moe is not { } m || e >= m.NumExperts) return null;
+            int ed = m.HasLatent ? m.LatentSize : h;
+            return kind == "up_proj" ? (ed, m.MoeIntermediateSize) : (m.MoeIntermediateSize, ed);
+        }
+        switch (proj)
+        {
+            case "in_proj": return lw.Ssm is { } s ? (s.InInputDim, s.InOutputDim) : null;
+            case "out_proj": return lw.Ssm is { } s2 ? (s2.OutInputDim, s2.OutOutputDim) : null;
+            case "q_proj": return lw.Attention is { } a ? (a.QInputDim, a.QOutputDim) : null;
+            case "k_proj": return lw.Attention is { } a2 ? (a2.KInputDim, a2.KOutputDim) : null;
+            case "v_proj": return lw.Attention is { } a3 ? (a3.VInputDim, a3.VOutputDim) : null;
+            case "o_proj": return lw.Attention is { } a4 ? (a4.OInputDim, a4.OOutputDim) : null;
+            case "up_proj": return lw.Ffn is { } f ? (f.UpInputDim, f.UpOutputDim) : null;
+            case "down_proj": return lw.Ffn is { } f2 ? (f2.DownInputDim, f2.DownOutputDim) : null;
+            case NemotronHLora.Router: return lw.Moe is { } m1 ? (h, m1.NumExperts) : null;
+            case NemotronHLora.LatentDown: return lw.Moe is { HasLatent: true } m2 ? (h, m2.LatentSize) : null;
+            case NemotronHLora.LatentUp: return lw.Moe is { HasLatent: true } m3 ? (m3.LatentSize, h) : null;
+            case NemotronHLora.SharedUp: return lw.Moe is { } m4 ? (h, m4.SharedIntermediateSize) : null;
+            case NemotronHLora.SharedDown: return lw.Moe is { } m5 ? (m5.SharedIntermediateSize, h) : null;
+            default: return null;
+        }
+    }
+
+    /// <summary>Uploads / selects <paramref name="adapter"/>, sizes the tmp scratch and returns the previous active adapter for the caller to restore.</summary>
+    private VulkanLoraAdapter? BeginLora(ILoraAdapter adapter, int maxRows)
+    {
+        RequireAdapterAcceptable(adapter);
+        _loraCache ??= new VulkanLoraAdapterCache(_device);
+        int before = _loraCache.Count;
+        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), packExperts: true);
+        LoraKernel(vk.Format);
+        if (vk.PackedGroupCount > 0) _moeLoraPacked ??= MoeIndexedLoraDeltaW16Kernel.Create(_device, _spvDir);
+        long needed = (long)maxRows * vk.Rank * LoraTmpElemBytes(vk.Format);
+        bool changed = _loraCache.Count != before;
+        if (_loraTmp is null || _loraTmpBytes < needed)
+        {
+            _loraTmp?.Dispose();
+            _loraTmp = _device.AllocateDeviceLocal(Math.Max(16, needed));
+            _loraTmpBytes = needed;
+            changed = true;
+        }
+        if (changed || !ReferenceEquals(_loraCachesFor, adapter)) { InvalidateKernelCaches(); InvalidateLoraCaches(); _loraCachesFor = adapter; }
+        var prev = _currentLora;
+        _currentLora = vk;
+        return prev;
+    }
+
+    /// <summary>Layer key consulted for <paramref name="layer"/> (mutants), or -1 to skip the site.</summary>
+    private int LoraLayerKey(int layer, string proj)
+    {
+        switch (LoraMut)
+        {
+            case LoraMutantVk.SkipSite when LoraSiteMatches(proj, LoraMutSite): return -1;
+            case LoraMutantVk.WrongLayer: return (layer + 1) % Config.NumLayers;
+            default: return layer;
+        }
+    }
+
+    private static bool LoraSiteMatches(string proj, string? pattern)
+        => pattern is not null && (pattern.EndsWith('*') ? proj.StartsWith(pattern.AsSpan(0, pattern.Length - 1), StringComparison.Ordinal) : proj == pattern);
+
+    /// <summary>Records the delta of a token-level site into <paramref name="y"/> (the base projection's output), after it; no-op without an adapter or without that site.</summary>
+    private void ApplyLoraVk(nint cmdBuf, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int seqLen, int inputDim, int outputDim)
+    {
+        if (_currentLora is not { } lora) return;
+        int key = LoraLayerKey(layer, proj);
+        if (key < 0 || lora.Get(key, proj) is not { } w) return;
+        if (w.InputDim != inputDim || w.OutputDim != outputDim)
+            throw new InvalidOperationException($"LoRA layer {key} '{proj}' is {w.InputDim}x{w.OutputDim}; the base projection is {inputDim}x{outputDim}.");
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        LoraKernel(lora.Format).Record(cmdBuf, x, w.B, w.A, y, _loraTmp!, seqLen: seqLen, inputDim: inputDim, outputDim: outputDim, rank: w.Rank);
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        LoraSiteDispatches++;
+    }
+
+    /// <summary>Records the delta of every adapted routed expert of (<paramref name="layer"/>, <paramref name="kind"/>) into the expanded rows <paramref name="y"/>: one packed dispatch, the shader picks each row's expert.</summary>
+    private void ApplyExpertLoraVk(nint cmdBuf, int layer, string kind, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int rows, int inputDim, int outputDim)
+    {
+        if (_currentLora is not { } lora) return;
+        int key = LoraLayerKey(layer, "mlp.experts.*." + kind);
+        if (key < 0 || lora.GetExperts(key, kind) is not { } pe) return;
+        if (pe.InputDim != inputDim || pe.OutputDim != outputDim)
+            throw new InvalidOperationException($"LoRA layer {key} expert '{kind}' is {pe.InputDim}x{pe.OutputDim}; the expert projection is {inputDim}x{outputDim}.");
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        _moeLoraPacked!.Record(cmdBuf, x, _state.MoeTopkIndices!, pe.SlotOf, pe.B, pe.A, y, rows: rows, inputDim: inputDim, outputDim: outputDim, rank: pe.Rank, numExperts: pe.NumExperts,
+            fmt: lora.Format == VulkanLoraAdapter.FactorFormat.F32 ? 2 : (int)lora.Format);
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        LoraExpertDispatches++;
+    }
+
+    /// <summary>LoRA-aware forward (#2143): the adapter is admitted whole before any device work.</summary>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
+        => ForwardAdapted(tokenIds, positions, deviceId, kvCache, ssmState: null, adapter);
+
+    internal ITensor ForwardAdapted(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ISsmState? ssmState, ILoraAdapter? adapter)
+    {
+        if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, ssmState);
+        if (tokenIds.Length == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
+        var prev = BeginLora(adapter, Math.Max(tokenIds.Length, 1) * Math.Max(1, MaxTopK()));
+        try { return Forward(tokenIds, positions, deviceId, kvCache, ssmState); }
+        finally { _currentLora = prev; }
+    }
+
+    private int MaxTopK()
+    {
+        int k = 1;
+        foreach (var l in _weights.Layers) if (l.Moe is { } m) k = Math.Max(k, m.NumExpertsPerTok);
+        return k;
+    }
+}
