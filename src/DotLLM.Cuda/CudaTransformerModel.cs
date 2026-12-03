@@ -112,7 +112,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     }
 
     private CudaMoeLoraHook? _moeLora;          // the active adapter's MoE hook while a forward runs (null otherwise)
-    private CudaMoeLoraHook? _moeLoraStaged;    // cached staging of the last adapter (re-used while the same adapter object is passed)
+    private CudaMoeLoraHook? _moeLoraStaged;    // the last adapter's hook (test seam view of the cache below)
+    private const int MoeLoraCacheSize = 4;     // staged adapters kept: two adapters alternating (ForwardBatch) no longer re-stage on every switch
+    private readonly List<(ILoraAdapter Adapter, CudaMoeLoraHook? Hook)> _moeLoraCache = [];   // most recent last; Hook null = the adapter has no MoE sites (nothing staged)
 
     /// <summary>Test seam: a deliberately wrong MoE delta (mutants); <see cref="CudaMoeLoraHook.Mutant.None"/> in production.</summary>
     internal CudaMoeLoraHook.Mutant LoraMutation { get; set; }
@@ -133,17 +135,28 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         if (layers is null) return null;
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA dense host MoE LoRA: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
-        if (!ReferenceEquals(_moeLoraStaged?.Source, adapter))
+        int at = _moeLoraCache.FindIndex(e => ReferenceEquals(e.Adapter, adapter));
+        if (at < 0)
         {
-            _moeLoraStaged?.Dispose();
-            _moeLoraStaged = null;
-            int numExperts = 0;
-            foreach (var m in layers) if (m is not null) { numExperts = m.NumExperts; break; }
-            _moeLoraStaged = new CudaMoeLoraHook(adapter, Math.Max(numExperts, 1));
+            // Stage only the MoE sites (attention / dense FFN go through _cudaLora), and nothing at all for an adapter without any (an attention-only adapter on a MoE model).
+            bool anyMoe = false;
+            foreach (var (_, proj, _, _) in adapter.EnumerateWeights() ?? [])
+                if (proj.StartsWith("mlp.", StringComparison.Ordinal)) { anyMoe = true; break; }
+            int numExperts = 1;
+            foreach (var m in layers) if (m is not null) { numExperts = Math.Max(numExperts, m.NumExperts); }
+            _moeLoraCache.Add((adapter, anyMoe ? new CudaMoeLoraHook(adapter, numExperts, p => p.StartsWith("mlp.", StringComparison.Ordinal)) : null));
+            if (_moeLoraCache.Count > MoeLoraCacheSize) { _moeLoraCache[0].Hook?.Dispose(); _moeLoraCache.RemoveAt(0); }
         }
-        _moeLoraStaged.TmpBf16Override = LoraTmpBf16Override;
-        _moeLoraStaged.Mutation = LoraMutation;
-        return _moeLoraStaged;
+        else if (at != _moeLoraCache.Count - 1)
+        {
+            var hit = _moeLoraCache[at]; _moeLoraCache.RemoveAt(at); _moeLoraCache.Add(hit);
+        }
+        var hook = _moeLoraCache[^1].Hook;
+        _moeLoraStaged = hook;
+        if (hook is null) return null;
+        hook.TmpBf16Override = LoraTmpBf16Override;
+        hook.Mutation = LoraMutation;
+        return hook;
     }
 
     /// <summary>The route check an adapter forward needs on top of <see cref="RequireAdapterAcceptable"/>: the uncached high-precision (IQ-quant) forward has no LoRA hook, the cached one does.</summary>
@@ -2095,7 +2108,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 _moeScratch.EnsureCapacity(seqLen, moeLayer);
                 int hiddenElems = seqLen * hiddenSize;
                 _kernels.LaunchConvertF16ToF32(_state.NormOutput, _moeStagingInF32, hiddenElems, s);
-                if (_moeLora is { } layerLora) { layerLora.Layer = layer; layerLora.Mutation = LoraMutation; }   // #2143: every adapted MoE site of this layer addresses it
+                if (_moeLora is { } layerLora) { layerLora.Layer = layer; layerLora.Mutation = LoraMutation; layerLora.NumExperts = moeLayer.NumExperts; }   // #2143: every adapted MoE site of this layer addresses it
                 CudaMoeFfn.ForwardWithHostExperts(
                     hiddenF32: _moeStagingInF32,
                     outputF32: _moeStagingOutF32,
@@ -5531,7 +5544,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         DisposeStepGraph();          // the exec first: it was captured against the scratch below
         _denseDecodeV2.Dispose();
         _cudaLora?.Dispose();
-        _moeLoraStaged?.Dispose();
+        foreach (var (_, h) in _moeLoraCache) h?.Dispose();
+        _moeLoraCache.Clear();
         _moeLoraStaged = null;
         _moeLora = null;
         DisposeDecodeGraph();

@@ -120,12 +120,8 @@ public static unsafe class CudaMoeFfn
         if (lora is not null && graphSafe)
             throw new DotLLM.Core.Lora.LoraNotSupportedException(typeof(CudaMoeFfn),
                 "MoE LoRA has no hook in a graph-captured decode.");
-        // CPU-resident experts (--cpu-moe, #1187) take the adapter through the CPU leg (#2143): the router / shared-expert deltas are applied here on the GPU, the routed-expert deltas by the CPU kernel.
-        if (hostExperts is not null)
-        {
-            hostExperts.LoraAdapter = lora?.Source;
-            hostExperts.LoraLayer = lora?.Layer ?? -1;
-        }
+        // CPU-resident experts (--cpu-moe, #1187) take the adapter through the CPU leg (#2143): the router / shared-expert deltas are applied here on the GPU, the routed-expert deltas by the CPU kernel
+        // (the adapter is passed to Run per call: nothing adapter-related is kept on the shared host-expert object, so a replayed decode graph can never pick up an earlier adapter's deltas).
         if (!kernels.HasMoeKernels)
             throw new InvalidOperationException(
                 "MoE kernels not available. Compile native/kernels/moe_ffn.cu to PTX.");
@@ -262,7 +258,7 @@ public static unsafe class CudaMoeFfn
                     kernels, stream, hostExperts, topkIdxHost, packedQ4Projection))   // the GPU/CPU split streams experts to the device: an adapter runs the whole layer on the CPU leg
                 return;
             RunSharedExperts(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, packedQ4Projection, lora);
-            hostExperts.Run(hostMoe, topkIdxHost, seqLen, scratch.DownBatch, stream);
+            hostExperts.Run(hostMoe, topkIdxHost, seqLen, scratch.DownBatch, stream, lora?.Source, lora?.Layer ?? -1);
             kernels.LaunchMoeAxpyUnweightedF32(outputF32, scratch.DownBatch, seqLen, hidden, stream);
             return;
         }

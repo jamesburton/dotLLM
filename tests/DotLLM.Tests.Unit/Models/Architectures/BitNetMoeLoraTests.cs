@@ -426,6 +426,9 @@ public sealed unsafe class BitNetMoeLoraTests : IDisposable
         var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(wrong));
         Assert.Contains("mlp.gate", ex.Message);
         m.RequireAdapterAcceptable(ad);   // admitted on the BitNet MoE layer
+        // a bare dense gate_proj on the BitNet MoE layer has no apply site: refused by name, not dropped
+        using var dense = MakeAdapter("dense", [(1, "gate_proj", MHidden, MInter)], amp: 0.5f);
+        Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(dense));
         // a BitNet layer has no shared expert: the shared sites are refused by name
         using var shared = MakeAdapter("shared", [(1, "mlp.shared_expert.up_proj", MHidden, 20)], amp: 0.5f);
         Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(shared));
