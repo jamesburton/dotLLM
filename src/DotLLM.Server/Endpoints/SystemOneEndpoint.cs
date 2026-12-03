@@ -42,14 +42,14 @@ public static class SystemOneEndpoint
     {
         var ct = httpContext.RequestAborted;
 
-        var (activationError, activatedModelId) = await state.ActivateForRequestAsync(requestedModel: null, keepAliveOverride: null, ct);
+        var (activationError, activatedModelId, view) = await state.ActivateForRequestAsync(requestedModel: null, keepAliveOverride: null, ct);
         if (activationError is not null)
         {
             await WriteErrorAsync(httpContext, 400, activationError);
             return;
         }
 
-        if (!state.IsReady || state.Generator is null || state.Tokenizer is null || state.ChatTemplate is null || state.Config is null)
+        if (!state.IsReady || state.Generator is null || view.Tokenizer is null || view.ChatTemplate is null || view.Config is null)
         {
             await WriteErrorAsync(httpContext, 503, "No model loaded");
             return;
@@ -58,7 +58,7 @@ public static class SystemOneEndpoint
         DecisionEvaluator evaluator;
         try
         {
-            evaluator = new DecisionEvaluator(state.Tokenizer, state.ChatTemplate, (prompt, options, token) => RunAsync(state, activatedModelId, httpContext, prompt, options, token))
+            evaluator = new DecisionEvaluator(view.Tokenizer, view.ChatTemplate, (prompt, options, token) => RunAsync(state, activatedModelId, httpContext, prompt, options, token))
             {
                 Temperature = state.Options.DecisionTemperature > 0 ? state.Options.DecisionTemperature : 1.0,
                 Orderings = state.Options.DecisionOrderings,
@@ -72,7 +72,7 @@ public static class SystemOneEndpoint
 
         try
         {
-            var response = await AnswerAsync(request, evaluator, activatedModelId, state.Config.MaxSequenceLength, ct);
+            var response = await AnswerAsync(request, evaluator, activatedModelId, view.Config.MaxSequenceLength, ct);
             RateLimitMiddleware.GetLease(httpContext)?.ReportActualTokens((int)response.Usage!.InputTokens);
             await httpContext.Response.WriteAsJsonAsync(response, ServerJsonContext.Default.SystemOneResponse, contentType: null, ct);
         }
@@ -224,7 +224,7 @@ public static class SystemOneEndpoint
                 Options = options,
                 ApiKey = httpContext.Items.TryGetValue(RateLimitMiddleware.ApiKeyItemKey, out var k) ? k as string : null,
             };
-            return await state.EnqueueTrackedAsync(scheduler, inferenceRequest, ct);
+            return await state.EnqueueTrackedAsync(scheduler, inferenceRequest, ct, modelId);
         }
 
         InferenceResponse? result = null;

@@ -23,7 +23,7 @@ public static class CompletionEndpoint
         // (#369) Activate the requested model — see ChatCompletionEndpoint for the same pattern.
         // (#1023 review) Keep-alive comments while a streaming request waits here for a load or the lock, as on chat.
         await using var keepAlive = request.Stream ? SseKeepAlive.Start(httpContext, state.DescribeWait, state.KeepAliveInterval) : null;
-        var (activationError, activatedModelId) = await state.ActivateForRequestAsync(request.Model, request.KeepAlive, httpContext.RequestAborted);
+        var (activationError, activatedModelId, view) = await state.ActivateForRequestAsync(request.Model, request.KeepAlive, httpContext.RequestAborted);
         if (activationError is not null)
         {
             await SseResponse.WriteOpenAiErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(activationError, param: "model", code: DotLLM.HuggingFace.AmbiguousModelReferenceException.CodeFor(activationError)));
@@ -74,7 +74,7 @@ public static class CompletionEndpoint
         // Validate prompt length against model context
         int maxTokens = request.MaxTokens ?? state.EffectiveSamplingDefaults.MaxTokens;
         var promptError = RequestValidator.ValidatePromptLength(
-            request.Prompt, state.Tokenizer!, state.Config!.MaxSequenceLength,
+            request.Prompt, view.Tokenizer!, view.Config!.MaxSequenceLength,
             maxTokens, out int effectiveMaxTokens, out _);
         if (promptError is not null)
         {
@@ -96,7 +96,7 @@ public static class CompletionEndpoint
         {
             // (#1266) Same routing as the non-streaming path: on the scheduler, with no gate or model lease.
             await WriteCompletionStreamAsync(httpContext,
-                ServerState.SchedulerStream(state, streamBinding.Scheduler, httpContext, streamBinding.Tokenizer.Encode(request.Prompt), options),
+                ServerState.SchedulerStream(state, streamBinding.Scheduler, httpContext, streamBinding.Tokenizer.Encode(request.Prompt), options, modelId),
                 ServerState.WithoutGate,
                 requestId, modelId, request.WantsUsageChunk, ct, state.KeepAliveInterval);
         }
@@ -145,7 +145,7 @@ public static class CompletionEndpoint
                     ? k as string
                     : null,
             };
-            result = await state.EnqueueTrackedAsync(scheduler, inferenceRequest, ct);
+            result = await state.EnqueueTrackedAsync(scheduler, inferenceRequest, ct, modelId);
         }
         else
         {

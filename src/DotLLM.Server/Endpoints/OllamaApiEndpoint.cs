@@ -389,7 +389,7 @@ public static class OllamaApiEndpoint
 
         double? keepAlive = ParseKeepAlive(root);
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        var (activationError, activatedModelId) = await state.ActivateForRequestAsync(name, keepAlive, ct);
+        var (activationError, activatedModelId, view) = await state.ActivateForRequestAsync(name, keepAlive, ct);
         if (activationError is not null)
         {
             await Error(c, activationError.Contains("not found", StringComparison.OrdinalIgnoreCase) ? 404 : 400,
@@ -397,7 +397,7 @@ public static class OllamaApiEndpoint
                     ? $"model '{name}' not found, try pulling it first" : activationError);
             return;
         }
-        if (!state.IsReady || state.Generator is null || state.ChatTemplate is null || state.Tokenizer is null)
+        if (!state.IsReady || state.Generator is null || view.ChatTemplate is null || view.Tokenizer is null)
         { await Error(c, 503, "no model loaded"); return; }
         double loadMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
 
@@ -437,7 +437,7 @@ public static class OllamaApiEndpoint
                     ReasoningContent = Str(m, "thinking"),
                 });
             if (messages.Count == 0) { await Error(c, 400, "messages must not be empty"); return; }
-            if (!ReasoningSupport.TryApply(state.ChatTemplate, ProfileSystemPrompt.Apply(state.ActiveProfile?.System, messages.ToArray()),
+            if (!ReasoningSupport.TryApply(view.ChatTemplate, ProfileSystemPrompt.Apply(state.ActiveProfile?.System, messages.ToArray()),
                     templateOptions, out finalPrompt, out string? chatErr, out _))
             { await Error(c, 400, chatErr!); return; }
         }
@@ -448,12 +448,12 @@ public static class OllamaApiEndpoint
             var messages = new List<ChatMessage>();
             if (Str(root, "system") is { Length: > 0 } sys) messages.Add(new ChatMessage { Role = "system", Content = sys });
             messages.Add(new ChatMessage { Role = "user", Content = prompt! });
-            if (!ReasoningSupport.TryApply(state.ChatTemplate, ProfileSystemPrompt.Apply(state.ActiveProfile?.System, messages.ToArray()),
+            if (!ReasoningSupport.TryApply(view.ChatTemplate, ProfileSystemPrompt.Apply(state.ActiveProfile?.System, messages.ToArray()),
                     templateOptions, out finalPrompt, out string? genErr, out _))
             { await Error(c, 400, genErr!); return; }
         }
 
-        var plan = ReasoningSupport.Plan(state.Options.ReasoningFormat, null, constrained, finalPrompt, out _, state.ChatTemplate);
+        var plan = ReasoningSupport.Plan(state.Options.ReasoningFormat, null, constrained, finalPrompt, out _, view.ChatTemplate);
         options = plan.Gate(options, ReasoningSupport.UngatedStops);
         bool stream = !(root.TryGetProperty("stream", out var sv) && sv.ValueKind == JsonValueKind.False);
         string modelId = activatedModelId;   // (#2116) the id the activation returned under the gate, not whatever is active by now
@@ -497,7 +497,7 @@ public static class OllamaApiEndpoint
                     TokenIds = binding.Tokenizer.Encode(finalPrompt),
                     Options = options,
                     ApiKey = c.Items.TryGetValue(RateLimitMiddleware.ApiKeyItemKey, out var k) ? k as string : null,
-                }, ct);
+                }, ct, modelId);
             }
             else
                 await state.ExecuteAsync(modelId, g => { result = g.Generate(finalPrompt, options, cancellationToken: ct); return Task.CompletedTask; }, ct);
@@ -505,7 +505,7 @@ public static class OllamaApiEndpoint
             RateLimitMiddleware.GetLease(c)?.ReportActualTokens(result!.PromptTokenCount + result.GeneratedTokenCount);
             c.Response.ContentType = "application/json; charset=utf-8";
             using var ms2 = new MemoryStream();
-            var (reasoning, answer, _) = plan.SplitComplete(result!.Text, state.Tokenizer);
+            var (reasoning, answer, _) = plan.SplitComplete(result!.Text, view.Tokenizer);
             using (var w = new Utf8JsonWriter(ms2))
                 Chunk(w, answer, true, result.FinishReason == FinishReason.Length ? "length" : "stop", result.Timings, result.GeneratedTokenCount,
                     System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds, reasoning);
@@ -552,7 +552,7 @@ public static class OllamaApiEndpoint
         // (#1266) Same routing as the non-streaming path: on the scheduler, with no gate or model lease.
         var streamBinding = await state.BindSchedulerAsync(modelId, ct);   // (#2116)
         if (streamBinding is not null)
-            await StreamAsync(ServerState.SchedulerStream(state, streamBinding.Scheduler, c, streamBinding.Tokenizer.Encode(finalPrompt), options)(ct));
+            await StreamAsync(ServerState.SchedulerStream(state, streamBinding.Scheduler, c, streamBinding.Tokenizer.Encode(finalPrompt), options, modelId)(ct));
         else
             await state.ExecuteAsync(modelId, g => StreamAsync(g.GenerateStreamingTokensAsync(finalPrompt, options, ct)), ct);
 

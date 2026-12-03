@@ -34,14 +34,15 @@ public static class ChatCompletionEndpoint
         // (#1023) A streaming request may wait minutes here (a load in progress, or the lock). Keep-alive comments every ~10 s
         // tell the client it is queued, not dead; nothing is written when the wait is shorter, so the fast path is unchanged.
         await using var keepAlive = request.Stream ? SseKeepAlive.Start(httpContext, state.DescribeWait, state.KeepAliveInterval) : null;
-        var (activationError, activatedModelId) = await state.ActivateForRequestAsync(request.Model, request.KeepAlive, httpContext.RequestAborted);
+        var activation = await state.ActivateForRequestAsync(request.Model, request.KeepAlive, httpContext.RequestAborted);
+        var (activationError, activatedModelId, view) = activation;
         if (activationError is not null)
         {
             await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(activationError, param: "model", code: DotLLM.HuggingFace.AmbiguousModelReferenceException.CodeFor(activationError)), keepAlive);
             return;
         }
 
-        if (!state.IsReady || state.Generator is null || state.ChatTemplate is null)
+        if (!state.IsReady || state.Generator is null || view.ChatTemplate is null)
         {
             await WriteErrorAsync(httpContext, 503, ErrorResponse.Internal("No model loaded", code: "model_not_loaded"), keepAlive);
             return;
@@ -107,13 +108,13 @@ public static class ChatCompletionEndpoint
             return;
         }
 
-        if (!TryRender(request, state, out var rendered, out string? templateError, out string? templateParam))
+        if (!TryRender(request, state, out var rendered, out string? templateError, out string? templateParam, view.ChatTemplate))
         {
             await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(templateError!, param: templateParam), keepAlive);
             return;
         }
         var (engineMessages, messages, tools, toolChoice, constrained, templateOptions, prompt) = rendered;
-        var plan = ReasoningSupport.Plan(state.Options.ReasoningFormat, request.ReasoningFormat, constrained, prompt, out string? planError, state.ChatTemplate);
+        var plan = ReasoningSupport.Plan(state.Options.ReasoningFormat, request.ReasoningFormat, constrained, prompt, out string? planError, view.ChatTemplate);
         if (planError is not null)
         {
             await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(planError, param: "reasoning_format"), keepAlive);
@@ -126,7 +127,7 @@ public static class ChatCompletionEndpoint
         int maxTokens = ReasoningSupport.WithAnswerReserve(
             request.MaxTokens ?? state.EffectiveSamplingDefaults.MaxTokens, thinkingBudget, state.Options.ReasoningAnswerReserve);
         var promptError = RequestValidator.ValidatePromptLength(
-            prompt, state.Tokenizer!, state.Config!.MaxSequenceLength,
+            prompt, view.Tokenizer!, view.Config!.MaxSequenceLength,
             maxTokens, out int effectiveMaxTokens, out int promptTokenCount);
         if (promptError is not null)
         {
@@ -146,10 +147,10 @@ public static class ChatCompletionEndpoint
         // Set once here: every dispatch below (scheduler, Generate, streaming) carries these options.
         options = options with
         {
-            GenerationPromptSuffix = ReasoningSupport.GenerationPromptSuffix(state.ChatTemplate, messages, templateOptions, prompt),
+            GenerationPromptSuffix = ReasoningSupport.GenerationPromptSuffix(view.ChatTemplate, messages, templateOptions, prompt),
             // (#1654) And where its last user message starts: the conversation's save point for the agent-aware prefix policy.
             SavePointPrefix = state.Options.PromptCachePolicy == PrefixCachePolicy.Agent
-                ? ReasoningSupport.SavePointPrefix(state.ChatTemplate, messages, templateOptions, prompt) : null,
+                ? ReasoningSupport.SavePointPrefix(view.ChatTemplate, messages, templateOptions, prompt) : null,
         };
 
         // #456: tool_choice was parsed at the top of this method and then DISCARDED — the local
@@ -180,17 +181,17 @@ public static class ChatCompletionEndpoint
                 // A LoRA adapter rides the image prefill (#2097) on a model that applies it there; any other model would silently answer from the base model: refuse.
                 if (adapter is not null && state.Model is not DotLLM.Core.Vision.IImageInputModel { SupportsImageLora: true })
                     throw new ImageInputException("Image input cannot be combined with a LoRA adapter on this model: its image prefill does not apply the adapter.");
-                var placeholder = state.Tokenizer!.Encode(DotLLM.Models.Vision.VisionSupport.ImagePlaceholderText(state.Config!.Architecture));
+                var placeholder = view.Tokenizer!.Encode(DotLLM.Models.Vision.VisionSupport.ImagePlaceholderText(view.Config!.Architecture));
                 if (placeholder.Length != 1) throw new ImageInputException("The tokenizer does not define the image placeholder token.");
                 // Every image needs exactly one rendered placeholder (an image in a turn the template does not render would otherwise fail
                 // in the engine after the encode): checked on the rendered prompt before anything is decoded or encoded.
                 int renderedPlaceholders = 0;
-                foreach (int id in state.Tokenizer.Encode(prompt)) if (id == placeholder[0]) renderedPlaceholders++;
+                foreach (int id in view.Tokenizer.Encode(prompt)) if (id == placeholder[0]) renderedPlaceholders++;
                 if (renderedPlaceholders != imageUrls.Count)
                     throw new ImageInputException($"The chat template rendered {renderedPlaceholders} image placeholder(s) for {imageUrls.Count} image(s); images are only supported where the template places them.");
                 // The images widen the prompt (each placeholder becomes the image's token count): it must still fit the context with room for
                 // one generated token, checked before the encode (ImageInput), and max_tokens is clamped to what is left after the widening.
-                int ctx = state.Config!.MaxSequenceLength;
+                int ctx = view.Config!.MaxSequenceLength;
                 imageEmbeddings = await ImageInput.EncodeAsync(state, imageUrls, ctx - promptTokenCount - 1, ct);
                 options = ImageInput.WithImages(options, imageEmbeddings, placeholder[0], ctx, promptTokenCount);
             }
@@ -269,7 +270,7 @@ public static class ChatCompletionEndpoint
     /// </summary>
     /// <returns>False with the template error (400) when the template refuses the request.</returns>
     internal static bool TryRender(ChatCompletionRequest request, ServerState state, out RenderedChat rendered,
-        out string? templateError, out string? templateParam)
+        out string? templateError, out string? templateParam, DotLLM.Tokenizers.IChatTemplate? template = null)
     {
         // Convert DTOs to engine types
         var engineMessages = RequestConverter.ToMessages(request.Messages);
@@ -285,7 +286,7 @@ public static class ChatCompletionEndpoint
             || ReasoningSupport.ToolChoiceConstrains(toolChoice, tools, state.ToolCallParser);
         var templateOptions = ReasoningSupport.BuildTemplateOptions(
             tools, request.EnableThinking, request.ReasoningEffort, request.ChatTemplateKwargs, constrained);
-        bool ok = ReasoningSupport.TryApply(state.ChatTemplate!, messages, templateOptions,
+        bool ok = ReasoningSupport.TryApply(template ?? state.ChatTemplate!, messages, templateOptions,
             out string prompt, out templateError, out templateParam);
         rendered = new RenderedChat(engineMessages, messages, tools, toolChoice, constrained, templateOptions, prompt);
         return ok;
@@ -344,7 +345,7 @@ public static class ChatCompletionEndpoint
                 {
                     TokenIds = promptIds,
                     Options = SeedForChoice(options, i),
-                }, ct);
+                }, ct, modelId);
             }
             // All n submitted before awaiting any: the scheduler batches concurrent sequences into
             // one model dispatch per iteration, so n choices cost far less than n sequential runs.
@@ -540,7 +541,7 @@ public static class ChatCompletionEndpoint
         {
             await WriteChatStreamAsync(
                 request, httpContext,
-                ServerState.SchedulerStream(state, binding.Scheduler, httpContext, binding.Tokenizer.Encode(prompt), options),
+                ServerState.SchedulerStream(state, binding.Scheduler, httpContext, binding.Tokenizer.Encode(prompt), options, modelId),
                 ServerState.WithoutGate,
                 requestId, modelId, tools, toolParser, plan, ct, forcedToolCall,
                 keepAlive, state.DescribeWait, state.KeepAliveInterval, chunkCache);

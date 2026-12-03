@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
+using System.Collections.Concurrent;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Engine;
@@ -80,13 +81,26 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
     };
 
     /// <summary>Emits one token then EOS, and counts the forward passes it was given.</summary>
-    private sealed class CountingModel : IModel
+    private sealed class CountingModel : IModel, IEmbeddingModel
     {
         private readonly Dictionary<IKvCache, int> _steps = new(ReferenceEqualityComparer.Instance);
         private readonly Lock _lock = new();
         private int _forwards;
 
+        private int _hiddenForwards;
+
         public int Forwards => Volatile.Read(ref _forwards);
+        public int HiddenForwards => Volatile.Read(ref _hiddenForwards);
+
+        public unsafe ITensor ForwardHidden(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
+        {
+            Interlocked.Increment(ref _hiddenForwards);
+            int h = Config.HiddenSize;
+            nint data = (nint)NativeMemory.AlignedAlloc((nuint)((long)tokenIds.Length * h * sizeof(float)), 64);
+            new Span<float>((void*)data, tokenIds.Length * h).Fill(0.5f);
+            return new UnmanagedTensor(new TensorShape(tokenIds.Length, h), DType.Float32, deviceId, data);
+        }
+
         public ModelConfig Config => SchedulerModelBindingTests.Config;
         public long ComputeMemoryBytes => 0;
 
@@ -150,19 +164,22 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         public int VocabSize => Vocab;
         public int BosTokenId => 1;
         public int EosTokenId => 0;
-        public int[] Encode(string text) { hook.Fire(); return [3, 4, 5]; }
+        /// <summary>Every text this model's tokenizer was asked to encode or count: what the model was handed.</summary>
+        public ConcurrentQueue<string> Seen { get; } = new();
+        public int[] Encode(string text) { hook.Fire(); Seen.Enqueue(text); return [3, 4, 5]; }
         public string Decode(ReadOnlySpan<int> tokenIds) => new('x', tokenIds.Length);
         public string Decode(ReadOnlySpan<int> tokenIds, bool stripBosSpace) => Decode(tokenIds);
         public string DecodeToken(int tokenId) => "x";
-        public int CountTokens(string text) { hook.Fire(); return 3; }
+        public int CountTokens(string text) { hook.Fire(); Seen.Enqueue(text); return 3; }
     }
 
-    private sealed class FakeTemplate(OneShot hook) : IChatTemplate
+    private sealed class FakeTemplate(OneShot hook, string id) : IChatTemplate
     {
         public string Apply(IReadOnlyList<ChatMessage> messages, ChatTemplateOptions options)
         {
             hook.Fire();
-            return string.Concat(messages.Select(m => m.Role + ": " + m.Content + "\n")) + "assistant:\n";
+            // Each model's template is visibly different: a prompt rendered by another model's template carries the wrong marker.
+            return $"[fmt-{id}]\n" + string.Concat(messages.Select(m => m.Role + ": " + m.Content + "\n")) + "assistant:\n";
         }
     }
 
@@ -189,7 +206,7 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
             PagedFactory = paged,
             Model = model,
             Tokenizer = tokenizer,
-            ChatTemplate = new FakeTemplate(hook),
+            ChatTemplate = new FakeTemplate(hook, id),
             Generator = new TextGenerator(model, tokenizer, kv),
         };
         _state!.Residency.Stash(snapshot);
@@ -247,6 +264,11 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         Assert.Equal(0, y.Model.Forwards);          // Y's scheduler never saw X's request
         Assert.True(x.Model.Forwards > 0, "X's request must have run on X's own model");
         Assert.Equal("model-x", _state!.Options.ModelId);   // and the request re-activated the model it was admitted for
+
+        // #2116 gap 1: the prompt was rendered and measured with X's template and tokenizer, never Y's, and Y's tokenizer saw nothing.
+        Assert.Empty(y.Tokenizer.Seen);
+        if (surface is "chat" or "messages")
+            Assert.All(x.Tokenizer.Seen, t => Assert.StartsWith("[fmt-model-x]", t, StringComparison.Ordinal));
     }
 
     [Theory]
@@ -268,6 +290,7 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         await Post(surface, stream, "model-v");
 
         Assert.Equal(0, baseModel.Model.Forwards);
+        Assert.Empty(baseModel.Tokenizer.Seen);
         Assert.Equal("model-v", _state.Options.ModelId);
     }
 
@@ -338,12 +361,91 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         Stash("model-x");
         Stash("model-y");
 
-        var (errorX, idX) = await _state!.ActivateForRequestAsync("model-x", null, CancellationToken.None);
-        var (errorY, idY) = await _state.ActivateForRequestAsync("model-y", null, CancellationToken.None);
-        var (errorKeep, idKeep) = await _state.ActivateForRequestAsync(null, null, CancellationToken.None);
+        var (errorX, idX, _) = await _state!.ActivateForRequestAsync("model-x", null, CancellationToken.None);
+        var (errorY, idY, viewY) = await _state.ActivateForRequestAsync("model-y", null, CancellationToken.None);
+        var (errorKeep, idKeep, _) = await _state.ActivateForRequestAsync(null, null, CancellationToken.None);
+        Assert.Same(_state.Tokenizer, viewY.Tokenizer);
 
         Assert.Null(errorX); Assert.Equal("model-x", idX);
         Assert.Null(errorY); Assert.Equal("model-y", idY);
         Assert.Null(errorKeep); Assert.Equal("model-y", idKeep);   // no model named: the active one
+    }
+
+    // ── gap 2: a scheduler disposed by a swap after it was bound ──
+
+    [Fact]
+    public async Task EnqueueOnASchedulerSwappedOutAfterBinding_IsModelUnavailable_NotAnObjectDisposedFailure()
+    {
+        Stash("model-x");
+        var y = Stash("model-y");
+        await Activate("model-x");
+        var binding = await _state!.BindSchedulerAsync("model-x", CancellationToken.None);
+        await Activate("model-y");    // disposes X's scheduler
+
+        var request = new InferenceRequest { TokenIds = [3, 4, 5], Options = new InferenceOptions { MaxTokens = 4 } };
+        var ex = await Assert.ThrowsAsync<ModelUnavailableException>(() =>
+            _state.EnqueueTrackedAsync(binding!.Scheduler, request, CancellationToken.None, binding.ModelId));
+        Assert.Contains("model-x", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(0, y.Model.Forwards);
+    }
+
+    [Fact]
+    public async Task StreamOnASchedulerSwappedOutAfterBinding_IsModelUnavailable()
+    {
+        Stash("model-x");
+        Stash("model-y");
+        await Activate("model-x");
+        var binding = await _state!.BindSchedulerAsync("model-x", CancellationToken.None);
+        await Activate("model-y");
+
+        var source = ServerState.SchedulerStream(_state, binding!.Scheduler, new Microsoft.AspNetCore.Http.DefaultHttpContext(),
+            [3, 4, 5], new InferenceOptions { MaxTokens = 4 }, binding.ModelId);
+
+        await Assert.ThrowsAsync<ModelUnavailableException>(async () =>
+        {
+            await foreach (var _ in source(CancellationToken.None)) { }
+        });
+    }
+
+    // ── gap 3: count_tokens and embeddings read the activated model's tokenizer/template/config as one view ──
+
+    [Fact]
+    public async Task CountTokens_UsesTheAdmittedModelsTemplateAndTokenizer_EvenIfASwapLandsMidRequest()
+    {
+        var x = Stash("model-x");
+        var y = Stash("model-y");
+        await Activate("model-x");
+        SwapAwayOnFirstTouch(x, y);
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, "/v1/messages/count_tokens")
+        {
+            Content = new StringContent("""{"model":"model-x","messages":[{"role":"user","content":"hi"}]}""", Encoding.UTF8, "application/json"),
+        };
+        req.Headers.Add("anthropic-version", "2023-06-01");
+        using var resp = await _http.SendAsync(req);
+
+        Assert.True(resp.IsSuccessStatusCode, await resp.Content.ReadAsStringAsync());
+        Assert.Empty(y.Tokenizer.Seen);
+        Assert.All(x.Tokenizer.Seen, t => Assert.StartsWith("[fmt-model-x]", t, StringComparison.Ordinal));
+        Assert.NotEmpty(x.Tokenizer.Seen);
+    }
+
+    [Fact]
+    public async Task Embeddings_TokenizeAndRunOnTheAdmittedModel_EvenIfASwapLandsMidRequest()
+    {
+        var x = Stash("model-x");
+        var y = Stash("model-y");
+        await Activate("model-x");
+        SwapAwayOnFirstTouch(x, y);
+
+        using var resp = await _http.PostAsync("/v1/embeddings",
+            new StringContent("""{"model":"model-x","input":"hello","pooling":"last"}""", Encoding.UTF8, "application/json"));
+
+        Assert.True(resp.IsSuccessStatusCode, await resp.Content.ReadAsStringAsync());
+        Assert.Empty(y.Tokenizer.Seen);
+        Assert.NotEmpty(x.Tokenizer.Seen);
+        Assert.Equal(0, y.Model.HiddenForwards);
+        Assert.True(x.Model.HiddenForwards > 0);
+        Assert.Equal("model-x", _state!.Options.ModelId);
     }
 }
