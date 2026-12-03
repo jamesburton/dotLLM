@@ -1344,8 +1344,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // or cuBLAS LinearF32 for the F32 fast path).
         nint qkvDevice = UploadProjectionPtr(gdn.QkvWeight, gdn.QkvOutputDim, gdn.QkvInputDim, gdn.QkvQuantType, allocs);
         nint gateDevice = UploadProjectionPtr(gdn.GateWeight, gdn.GateOutputDim, gdn.GateInputDim, gdn.GateQuantType, allocs);
-        nint alphaDevice = UploadProjectionPtr(gdn.AlphaWeight, gdn.AlphaOutputDim, gdn.AlphaInputDim, gdn.AlphaQuantType, allocs);
-        nint betaDevice = UploadProjectionPtr(gdn.BetaWeight, gdn.BetaOutputDim, gdn.BetaInputDim, gdn.BetaQuantType, allocs);
+        // #2089 (#2082): opt-in narrowing of exactly-BF16 F32 gates, both or neither (GemmGdnGateBf16 serves the pair).
+        bool gatesNarrowed = GdnGateNarrowing.CanNarrowPair(GdnGateBf16NarrowEnabled,
+            new(gdn.AlphaQuantType, gdn.AlphaInputDim, gdn.AlphaWeight, (long)gdn.AlphaInputDim * gdn.AlphaOutputDim),
+            new(gdn.BetaQuantType, gdn.BetaInputDim, gdn.BetaWeight, (long)gdn.BetaInputDim * gdn.BetaOutputDim));
+        nint alphaDevice = UploadGdnGate(gdn.AlphaWeight, gdn.AlphaOutputDim, gdn.AlphaInputDim, gdn.AlphaQuantType, gatesNarrowed, allocs, out var alphaQt);
+        nint betaDevice = UploadGdnGate(gdn.BetaWeight, gdn.BetaOutputDim, gdn.BetaInputDim, gdn.BetaQuantType, gatesNarrowed, allocs, out var betaQt);
         nint outDevice = UploadProjectionPtr(gdn.OutWeight, gdn.OutOutputDim, gdn.OutInputDim, gdn.OutQuantType, allocs);
 
         nint conv1dWeightDevice = UploadF32Array(gdn.Conv1dWeight, allocs);
@@ -1363,11 +1367,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             GateDevice = gateDevice, GateQt = gdn.GateQuantType,
             GateInputDim = gdn.GateInputDim, GateOutputDim = gdn.GateOutputDim,
 
-            AlphaDevice = alphaDevice, AlphaQt = gdn.AlphaQuantType,
+            AlphaDevice = alphaDevice, AlphaQt = alphaQt,
             AlphaInputDim = gdn.AlphaInputDim, AlphaOutputDim = gdn.AlphaOutputDim,
 
-            BetaDevice = betaDevice, BetaQt = gdn.BetaQuantType,
+            BetaDevice = betaDevice, BetaQt = betaQt,
             BetaInputDim = gdn.BetaInputDim, BetaOutputDim = gdn.BetaOutputDim,
+            GatesNarrowedToBf16 = gatesNarrowed,
 
             Conv1dWeightDevice = conv1dWeightDevice,
             Conv1dBiasDevice = conv1dBiasDevice,
@@ -1536,6 +1541,58 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         return device;
     }
 
+    /// <summary>#2089 (#2082): <c>DOTLLM_CUDA_GDN_GATE_BF16_NARROW=1</c> stores exactly-BF16 F32 GDN gates as BF16 on device. Opt-in until it has run on a CUDA GPU.</summary>
+    internal static bool GdnGateBf16NarrowEnabled { get; set; } = GdnGateNarrowing.EnvEnabled("DOTLLM_CUDA_GDN_GATE_BF16_NARROW", defaultOn: false);
+
+    /// <summary>Uploads an alpha/beta gate; with <paramref name="narrow"/> (a pair already checked by <see cref="GdnGateNarrowing.CanNarrowPair"/>) the device copy is BF16.</summary>
+    private static nint UploadGdnGate(nint hostPtr, int m, int k, QuantizationType declared, bool narrow, List<nint> allocs, out QuantizationType qt)
+    {
+        qt = declared;
+        if (!narrow)
+            return UploadProjectionPtr(hostPtr, m, k, declared, allocs);
+        long count = (long)m * k;
+        // Aligned native scratch, never a managed array (CLAUDE.md memory rules); freed as soon as the copy is on the device.
+        nint host = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)(count * sizeof(ushort)), 64);
+        try
+        {
+            GdnGateNarrowing.NarrowToBf16(hostPtr, (ushort*)host, count);
+            nint device = AllocDevice(count * sizeof(ushort), allocs);
+            CopyHtoD(device, host, count * sizeof(ushort));
+            qt = QuantizationType.BF16;
+            return device;
+        }
+        finally { System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)host); }
+    }
+
+    private nint _gateWidenScratch;
+    private long _gateWidenScratchElems;
+
+    /// <summary>
+    /// #2089 (#2082): runs a narrowed (BF16-on-device) GDN gate. The gate is tiny (NVHead x hidden), so it is widened into a bounded, admitted, grow-only
+    /// F32 scratch (BF16 to F32 is an exact shift) and run through the same cuBLAS LinearF32 as an F32-declared gate, so the result is bit-identical to
+    /// the F32 route (the F16 dequant route a BF16 tensor takes through <see cref="Gemm"/> would also round the activations to F16).
+    /// Build-verified only: no CUDA GPU was reachable when this was written.
+    /// </summary>
+    private void GemmGdnGateBf16(nint weightBf16, nint x, nint y, int m, int k, int seqLen)
+    {
+        long elems = (long)m * k;
+        if (elems > _gateWidenScratchElems)
+        {
+            FreeIfNonZero(ref _gateWidenScratch);
+            _gateWidenScratchElems = 0;
+            AdmitDeviceGrowth(elems * sizeof(float), $"GDN gate BF16->F32 scratch ({elems:N0} elements)");
+            _gateWidenScratch = AllocDevice(elems * sizeof(float));
+            _gateWidenScratchElems = elems;
+            // CLAUDE.md rule 2: a widened scratch is an expansion; log its byte cost (bounded, grow-only, one gate at a time).
+            Console.Error.WriteLine(
+                $"[dotLLM.Cuda] GDN gates are stored BF16 (DOTLLM_CUDA_GDN_GATE_BF16_NARROW=1) and widened per call into an F32 scratch: {elems * sizeof(float):N0} bytes " +
+                $"({elems:N0} elements, grow-only, one gate at a time) (issue #2089).");
+        }
+        nint streamH = _stream.Handle;
+        _kernels.LaunchDequantToF32(weightBf16, QuantizationType.BF16, _gateWidenScratch, checked((int)elems), streamH);
+        CudaGemm.LinearF32(_cublas.Handle, x, _gateWidenScratch, y, seqLen, k, m, streamH);
+    }
+
     /// <summary>Allocates a device F32 buffer and copies a managed <c>float[]</c> into it.</summary>
     private static nint UploadF32Array(ReadOnlySpan<float> hostArray, List<nint>? allocs = null)
     {
@@ -1623,8 +1680,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // Quantized projections — upload raw bytes.
         nint qkvDevice = UploadRawTensor(dataBase, qkvDesc, allocs);
         nint gateDevice = UploadRawTensor(dataBase, gateDesc, allocs);
-        nint alphaDevice = UploadRawTensor(dataBase, alphaDesc, allocs);
-        nint betaDevice = UploadRawTensor(dataBase, betaDesc, allocs);
+        // #2089 (#2082): opt-in narrowing of exactly-BF16 F32 gates, both or neither (GemmGdnGateBf16 serves the pair).
+        bool gatesNarrowed = GdnGateNarrowing.CanNarrowPair(GdnGateBf16NarrowEnabled,
+            GdnGateNarrowing.GateOf(alphaDesc, GdnGateBf16NarrowEnabled ? dataBase.Of(alphaDesc) : 0),
+            GdnGateNarrowing.GateOf(betaDesc, GdnGateBf16NarrowEnabled ? dataBase.Of(betaDesc) : 0));
+        var (alphaM, alphaK) = GdnGateNarrowing.UploadDims(alphaDesc);
+        var (betaM, betaK) = GdnGateNarrowing.UploadDims(betaDesc);
+        nint alphaDevice = UploadGdnGate(dataBase.Of(alphaDesc), alphaM, alphaK, alphaDesc.QuantizationType, gatesNarrowed, allocs, out var alphaQt);
+        nint betaDevice = UploadGdnGate(dataBase.Of(betaDesc), betaM, betaK, betaDesc.QuantizationType, gatesNarrowed, allocs, out var betaQt);
         nint outDevice = UploadRawTensor(dataBase, outDesc, allocs);
 
         // Conv1d weight — F32 [DConv, convDim]; CPU oracle host-dequants then we H2D.
@@ -1653,11 +1716,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             GateDevice = gateDevice, GateQt = gateDesc.QuantizationType,
             GateInputDim = gateDesc.Shape[0], GateOutputDim = gateDesc.Shape[1],
 
-            AlphaDevice = alphaDevice, AlphaQt = alphaDesc.QuantizationType,
+            AlphaDevice = alphaDevice, AlphaQt = alphaQt,
             AlphaInputDim = alphaDesc.Shape[0], AlphaOutputDim = alphaDesc.Shape[1],
 
-            BetaDevice = betaDevice, BetaQt = betaDesc.QuantizationType,
+            BetaDevice = betaDevice, BetaQt = betaQt,
             BetaInputDim = betaDesc.Shape[0], BetaOutputDim = betaDesc.Shape[1],
+            GatesNarrowedToBf16 = gatesNarrowed,
 
             Conv1dWeightDevice = conv1dWeightDevice,
             Conv1dBiasDevice = conv1dBiasDevice,
@@ -2120,10 +2184,18 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
              gdnW.QkvOutputDim, gdnW.QkvInputDim, seqLen);
         Gemm(gdnW.GateDevice, gdnW.GateQt, normOut, zBuf,
              gdnW.GateOutputDim, gdnW.GateInputDim, seqLen);
-        Gemm(gdnW.AlphaDevice, gdnW.AlphaQt, normOut, alphaBuf,
-             gdnW.AlphaOutputDim, gdnW.AlphaInputDim, seqLen);
-        Gemm(gdnW.BetaDevice, gdnW.BetaQt, normOut, betaBuf,
-             gdnW.BetaOutputDim, gdnW.BetaInputDim, seqLen);
+        if (gdnW.GatesNarrowedToBf16)
+        {
+            GemmGdnGateBf16(gdnW.AlphaDevice, normOut, alphaBuf, gdnW.AlphaOutputDim, gdnW.AlphaInputDim, seqLen);
+            GemmGdnGateBf16(gdnW.BetaDevice, normOut, betaBuf, gdnW.BetaOutputDim, gdnW.BetaInputDim, seqLen);
+        }
+        else
+        {
+            Gemm(gdnW.AlphaDevice, gdnW.AlphaQt, normOut, alphaBuf,
+                 gdnW.AlphaOutputDim, gdnW.AlphaInputDim, seqLen);
+            Gemm(gdnW.BetaDevice, gdnW.BetaQt, normOut, betaBuf,
+                 gdnW.BetaOutputDim, gdnW.BetaInputDim, seqLen);
+        }
 
         // ── 2. Decay g and write-gate beta ──
         // g[t, vh] = exp(softplus(alpha[t, vh] + dt_bias[vh]) * A[vh])
@@ -3257,6 +3329,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             FreeLayer(ref _layers[i]);
         }
 
+        FreeIfNonZero(ref _gateWidenScratch);
+        _gateWidenScratchElems = 0;
         FreeIfNonZero(ref _dequantScratchF16Weight);
         _dequantScratchElems = 0;
         FreeIfNonZero(ref _activF16InScratch);
@@ -3468,6 +3542,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         public QuantizationType BetaQt;
         public int BetaInputDim;
         public int BetaOutputDim;
+
+        /// <summary>#2089: alpha and beta were F32 in the file but exactly BF16, and are stored BF16 on device (<see cref="AlphaQt"/>/<see cref="BetaQt"/> read BF16); GemmGdnGateBf16 runs them.</summary>
+        public bool GatesNarrowedToBf16;
 
         public nint Conv1dWeightDevice;
         public nint Conv1dBiasDevice;

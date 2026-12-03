@@ -1,4 +1,5 @@
 using DotLLM.Core.Attention;
+using DotLLM.Core.Lora;
 using DotLLM.Cuda.Interop;
 
 namespace DotLLM.Cuda.Architectures;
@@ -25,7 +26,8 @@ namespace DotLLM.Cuda.Architectures;
 /// </para>
 /// <para>
 /// Nothing may allocate or free inside a capture. The known growable buffers are grown before it (state, KV); any
-/// other allocation trips <see cref="ThrowIfCapturing"/>, the capture is abandoned before anything ran, and the step
+/// other allocation trips <see cref="ThrowIfCapturing"/>, the capture is abandoned (nothing was enqueued, but the layers walked
+/// before the throw have bumped the host-side test launch counters, which <see cref="CaptureTrunkInto"/> rolls back, #2098), and the step
 /// runs eagerly (which performs the growth). <c>DOTLLM_CUDA_HYBRID_GRAPH=0</c> disables the path.
 /// </para>
 /// </remarks>
@@ -59,6 +61,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     private bool _aheadValid;
     private int _aheadPosition, _aheadLenBefore, _aheadLenAfter, _aheadEpoch;
     private IKvCache? _aheadKvCache;
+    private bool _aheadTmpBf16;
+    private ILoraAdapter? _aheadLora;   // the adapter (or null) the ahead capture baked in (#2110)
     private int[]? _aheadCounters;   // the test counters the ahead capture bumped, credited only if it is launched
 
     private int _decodeGraphLaunches, _decodeGraphAheadHits, _decodeGraphInstantiations, _decodeGraphFallbacks;
@@ -84,8 +88,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
 
     private bool DecodeGraphEligible =>
         (DecodeGraphOverride ?? s_decodeGraphEnabled) && !_decodeGraphBroken
-        && !ProfileTrace && !DebugTrace && !DotLLM.Models.Architectures.TensorDump.Enabled
-        && _lora is null;   // #2097: the captured body has no LoRA delta, so a replay with an adapter would silently run the base model
+        && !ProfileTrace && !DebugTrace && !DotLLM.Models.Architectures.TensorDump.Enabled;
+    // #2110: a LoRA adapter no longer bypasses the graph. Every step is captured fresh (the delta kernels, with this adapter's factor pointers and scale,
+    // are part of the captured body), and the one reuse across calls, the step captured ahead, is keyed on the adapter identity (_aheadLora) and on
+    // DeviceAllocEpoch (bumped when the factors are re-staged or the delta scratch grows), so it cannot replay under a different adapter or none.
 
     /// <summary>
     /// Runs the layer loop of a one-token forward as one graph launch. Returns <see langword="false"/> — with nothing
@@ -118,6 +124,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         }
         else if (_aheadValid && _aheadPosition == positions[0] && ReferenceEquals(_aheadKvCache, kvCache)
             && ReferenceEquals(_lastForwardKvCache, kvCache) && _aheadLenBefore == _f16CacheCurrentLength
+            && (LoraMutCuda == LoraMutantCuda.StaleGraphKey || (ReferenceEquals(_aheadLora, _lora) && _aheadTmpBf16 == LoraTmpBf16))
             && _aheadEpoch == DeviceAllocEpoch)
         {
             slot = 1 - _decodeGraphSlot;
@@ -173,6 +180,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         _aheadLenAfter = lenAfter;
         _aheadEpoch = epoch;
         _aheadKvCache = kvCache;
+        _aheadLora = _lora;
+        _aheadTmpBf16 = LoraTmpBf16;
         _aheadCounters = delta;
     }
 
@@ -204,6 +213,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         nint s = _stream.Handle;
         nint graph = 0;
         bool captured = false;
+        int[] countersBeforeCapture = ReadCounters();
         CudaDriverApi.cuStreamBeginCapture_v2(s, CudaDriverApi.CU_STREAM_CAPTURE_MODE_RELAXED).ThrowOnError();
         t_capturingDecode = true;
         try
@@ -225,6 +235,15 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         {
             t_capturingDecode = false;
             if (CudaDriverApi.cuStreamEndCapture(s, out graph) != 0) captured = false;
+            if (!captured)
+            {
+                // #2098: an abandoned capture (a scratch buffer needed to grow mid-layer) enqueued nothing, but the layers that
+                // ran before the throw already bumped the launch counters; the eager re-run then bumps them all again, so a
+                // test comparing launches per forward saw phantom extras on the first forward at a new width.
+                int[] now = ReadCounters();
+                for (int i = 0; i < now.Length; i++) now[i] -= countersBeforeCapture[i];
+                AddCounters(now, -1);
+            }
         }
 
         try

@@ -42,6 +42,9 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
 
     /// <summary>Factor storage: -1 = F32 (the original shaders), 0 = F16, 1 = BF16 (the <c>_w16</c> shaders, issue #2097; F32 accumulate either way).</summary>
     private readonly int _fmt;
+    /// <summary>The <c>tmp</c> intermediate is stored as BF16 (2 bytes, the <c>_w16t</c> shaders, #2110 evaluation) instead of F32.</summary>
+    private readonly bool _tmpBf16;
+    private int TmpBytes => _tmpBf16 ? sizeof(ushort) : sizeof(float);
     private int PcWords => _fmt < 0 ? 3 : 4;
     private int WeightBytes => _fmt < 0 ? sizeof(float) : sizeof(ushort);
 
@@ -57,12 +60,13 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
     private bool _disposed;
 
     private LoraDeltaGemvFusedF32Kernel(
-        int fmt,
+        int fmt, bool tmpBf16,
         VulkanDevice device,
         VulkanModule moduleB, ComputePipeline pipelineB, nint poolB,
         VulkanModule moduleA, ComputePipeline pipelineA, nint poolA)
     {
         _fmt = fmt;
+        _tmpBf16 = tmpBf16;
         _device = device;
         _moduleB = moduleB;
         _pipelineB = pipelineB;
@@ -81,9 +85,10 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
     public static LoraDeltaGemvFusedF32Kernel Create(VulkanDevice device, string spvDir) => Create(device, spvDir, fmt: -1);
 
     /// <summary>Creates the kernel for factor storage <paramref name="fmt"/> (-1 F32, 0 F16, 1 BF16).</summary>
-    internal static LoraDeltaGemvFusedF32Kernel Create(VulkanDevice device, string spvDir, int fmt)
+    internal static LoraDeltaGemvFusedF32Kernel Create(VulkanDevice device, string spvDir, int fmt, bool tmpBf16 = false)
     {
-        string sfx = fmt < 0 ? "f32" : "w16";
+        if (tmpBf16 && fmt < 0) throw new NotSupportedException("BF16 tmp storage needs 16-bit factors (the _w16t shaders).");
+        string sfx = fmt < 0 ? "f32" : tmpBf16 ? "w16t" : "w16";
         int pcBytes = (fmt < 0 ? 3 : 4) * sizeof(uint);
         string pathB = Path.Combine(spvDir, $"lora_delta_b_reduce_{sfx}.spv");
         string pathA = Path.Combine(spvDir, $"lora_delta_gemv_fused_{sfx}.spv");
@@ -132,7 +137,7 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
             throw;
         }
 
-        return new LoraDeltaGemvFusedF32Kernel(fmt, device, moduleB, pipelineB, poolB, moduleA, pipelineA, poolA);
+        return new LoraDeltaGemvFusedF32Kernel(fmt, tmpBf16, device, moduleB, pipelineB, poolB, moduleA, pipelineA, poolA);
     }
 
     /// <summary>
@@ -143,13 +148,13 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
     public static LoraDeltaGemvFusedF32Kernel? TryCreate(VulkanDevice device, string spvDir) => TryCreate(device, spvDir, fmt: -1);
 
     /// <summary>Like <see cref="TryCreate(VulkanDevice, string)"/> for factor storage <paramref name="fmt"/> (-1 F32, 0 F16, 1 BF16).</summary>
-    internal static LoraDeltaGemvFusedF32Kernel? TryCreate(VulkanDevice device, string spvDir, int fmt)
+    internal static LoraDeltaGemvFusedF32Kernel? TryCreate(VulkanDevice device, string spvDir, int fmt, bool tmpBf16 = false)
     {
-        string sfx = fmt < 0 ? "f32" : "w16";
+        string sfx = fmt < 0 ? "f32" : tmpBf16 ? "w16t" : "w16";
         string pathB = Path.Combine(spvDir, $"lora_delta_b_reduce_{sfx}.spv");
         string pathA = Path.Combine(spvDir, $"lora_delta_gemv_fused_{sfx}.spv");
         if (!File.Exists(pathB) || !File.Exists(pathA)) return null;
-        return Create(device, spvDir, fmt);
+        return Create(device, spvDir, fmt, tmpBf16);
     }
 
     /// <summary>Drops every cached descriptor set; call when scratch buffers have been re-allocated.</summary>
@@ -198,7 +203,7 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
         long bBytes = (long)rank * inputDim * WeightBytes;
         long aBytes = (long)outputDim * rank * WeightBytes;
         long yBytes = (long)seqLen * outputDim * sizeof(float);
-        long tmpBytes = (long)seqLen * rank * sizeof(float);
+        long tmpBytes = (long)seqLen * rank * TmpBytes;
         if (x.Size < xBytes) throw new ArgumentException("x buffer too small.", nameof(x));
         if (bWeight.Size < bBytes) throw new ArgumentException("bWeight buffer too small.", nameof(bWeight));
         if (aWeight.Size < aBytes) throw new ArgumentException("aWeight buffer too small.", nameof(aWeight));

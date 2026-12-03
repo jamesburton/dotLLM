@@ -124,7 +124,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
     /// <summary>Device bytes of the attached drafter: weights read in place are counted by their size, plus its scratch.</summary>
     public long DSparkBytes => _dsd?.Bytes ?? 0;
 
-    /// <summary>Bytes of the recorded conv-window snapshots (BF16), 0 until the first <see cref="ForwardWithRecurrentSnapshots"/>.</summary>
+    /// <summary>Bytes of the recorded conv-window snapshots (conv-state format: BF16, or F16 with the opt-in), 0 until the first <see cref="ForwardWithRecurrentSnapshots"/>.</summary>
     public long SnapshotBytes => _snapBuf?.Size ?? 0;
 
     internal VulkanDevice DeviceForTests => _device;
