@@ -477,7 +477,10 @@ and yielding requests count in `waiting_requests`.
 through the continuous-batch scheduler (streaming or not) do not hold the lock while generating, but they are bound to their model
 the same way (#2116): each takes the lock briefly, re-activates the model it was admitted for if a swap replaced it, and captures that model's
 scheduler and tokenizer as a pair, so a request is never enqueued on another model's scheduler. A model with no scheduler (a "base + adapter"
-variant) takes the generator path. A swap that disposes the scheduler after it was captured fails the request; it does not move it.
+variant) takes the generator path. A swap that disposes the scheduler after it was captured fails the request with a 503 (`model_not_loaded`
+class `ModelUnavailable`); it does not move it. The prompt is rendered, and the context length checked, with the tokenizer, chat template and
+config captured together with the activated model's id (`ServerState.ActivateForRequestAsync`), so a swap between activation and rendering
+cannot give the request another model's template format. `/v1/messages/count_tokens` and `/v1/embeddings` use the same captured view.
 
 **SSE keep-alive.** A streaming request (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`) that waits - for a load or for the lock,
 in the model-activation phase as well as the generation phase - receives an SSE comment every 10 s:
