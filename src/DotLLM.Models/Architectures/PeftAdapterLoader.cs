@@ -369,7 +369,16 @@ public static unsafe class PeftAdapterLoader
                     $"PEFT adapter is missing ParamWrapper lora_B for layer={wLayer} region={wRegion} "
                     + $"inner={innerWrapper} (only lora_A was found).");
 
-            FactorizeParamWrapperPair(file, adapter, rank, targetParameters, wLayer, wRegion, wPair, baseConfig);
+            // The two pairs of one module (gate_up_proj [hidden -> 2I] and down_proj [I -> hidden]) identify each other without a config: gate_up.in == down.out and gate_up.out == 2 * down.in.
+            bool? gateUpHint = null;
+            if (wrapperPending.TryGetValue((wLayer, wRegion, !innerWrapper), out var other) && other.AAssigned && other.BAssigned)
+            {
+                int inThis = wPair.ATensor.Shape[1], outThis = wPair.BTensor.Shape[0], inOther = other.ATensor.Shape[1], outOther = other.BTensor.Shape[0];
+                bool thisIsGateUp = inThis == outOther && outThis == 2 * inOther, otherIsGateUp = inOther == outThis && outOther == 2 * inThis;
+                if (thisIsGateUp != otherIsGateUp) gateUpHint = thisIsGateUp;
+            }
+
+            FactorizeParamWrapperPair(file, adapter, rank, targetParameters, wLayer, wRegion, wPair, baseConfig, gateUpHint);
         }
 
         foreach (var ((layer, proj, region), pair) in pending)
@@ -575,7 +584,7 @@ public static unsafe class PeftAdapterLoader
     /// </remarks>
     private static void FactorizeParamWrapperPair(SafetensorsFile file, LoraAdapter adapter, int rank,
                                                   IReadOnlyList<string> targetParameters,
-                                                  int layer, LoraRegion region, PendingPair pair, ModelConfig? baseConfig = null)
+                                                  int layer, LoraRegion region, PendingPair pair, ModelConfig? baseConfig = null, bool? gateUpHint = null)
     {
         if (pair.ATensor.Shape.Length != 2 || pair.BTensor.Shape.Length != 2)
             throw new InvalidDataException(
@@ -599,7 +608,7 @@ public static unsafe class PeftAdapterLoader
         //   1. the base config, when given, is authoritative: gate_up_proj is [hidden -> 2*moeIntermediate], down_proj is [moeIntermediate -> hidden]
         //      (exact, so it is right whatever hidden / intermediate ratio the model has);
         //   2. else adapter_config.json target_parameters, when this layer's module declares exactly one of the two parameters;
-        //   3. else the shape heuristic in > out => gate_up_proj, which is WRONG whenever hidden < 2 * intermediate (gate_up then has out > in and reads as down_proj) - last resort, only for a
+        //   3. else, for a module whose two pairs are both present, the pair whose in/out match the other pair's (gate_up.in == down.out, gate_up.out == 2 * down.in), else the shape heuristic in > out => gate_up_proj, which is WRONG whenever hidden < 2 * intermediate (gate_up then has out > in and reads as down_proj) - last resort, only for a
         //      pair that declares both parameters and comes with no config.
         string modulePath = ModulePathOf(pair.ATensor.Name);
         bool isGateUp;
@@ -618,6 +627,7 @@ public static unsafe class PeftAdapterLoader
         {
             bool declaresGateUp = DeclaresFused(targetParameters, modulePath, "gate_up_proj"), declaresDown = DeclaresFused(targetParameters, modulePath, "down_proj");
             if (declaresGateUp != declaresDown) isGateUp = declaresGateUp;
+            else if (gateUpHint is { } hint) isGateUp = hint;
             else if (inDim > outDim) isGateUp = true;
             else if (inDim < outDim) isGateUp = false;
             else
