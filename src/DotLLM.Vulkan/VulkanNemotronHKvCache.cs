@@ -678,7 +678,7 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
     internal void BindLoraOwner(object? adapter, bool continuing)
     {
         if (_loraOwnerSet && !ReferenceEquals(_loraOwner, adapter) && continuing && _currentLength > 0)
-            throw new InvalidOperationException(
+            throw new DotLLM.Core.Lora.LoraStateConflictException(
                 "The KV cache holds K/V written by " + (_loraOwner is null ? "the base model" : "another LoRA adapter") + " and cannot be continued under "
                 + (adapter is null ? "the base model" : "this LoRA adapter") + ": cached K/V are never shared across adapters. Start a new sequence (position 0) or use a fresh cache.");
         _loraOwner = adapter;

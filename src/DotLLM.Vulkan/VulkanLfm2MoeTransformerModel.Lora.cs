@@ -36,7 +36,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
         SkipAttention,
         /// <summary>The dense FFN sites (gate / up / down) are dropped.</summary>
         SkipDense,
-        /// <summary>Every site consults the adapter entry of layer <c>(layer + 2) % layers</c> (fixtures: conv layers 0 and 2 swap their factors; a site with no entry there is dropped).</summary>
+        /// <summary>Every site consults the adapter entry of the NEXT layer that has the same site (cyclic), so cross-layer factor mix-ups are applied, not dropped.</summary>
         WrongLayer,
         /// <summary>The adapter-ownership guard on conv state and KV is skipped (a state written under one adapter is continued under another).</summary>
         NoStateGuard,
@@ -76,9 +76,22 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
             case LoraMutantVk.SkipConv when proj is "in_proj" or "out_proj": return;
             case LoraMutantVk.SkipAttention when proj is "q_proj" or "k_proj" or "v_proj" or "o_proj": return;
             case LoraMutantVk.SkipDense when proj is "gate_proj" or "up_proj" or "down_proj": return;
-            case LoraMutantVk.WrongLayer: layer = (layer + 2) % Config.NumLayers; break;
+            case LoraMutantVk.WrongLayer: layer = NextLayerWithSite(layer, proj); break;
         }
         _host.LfmApplyLora(cmd, lora, layer, proj, x, y, seqLen, inputDim, outputDim);
+    }
+
+    /// <summary>Mutant helper: the next layer (cyclically) that has the same site, so a wrong-layer delta is APPLIED (swapped), not dropped.</summary>
+    private int NextLayerWithSite(int layer, string proj)
+    {
+        for (int d = 1; d < Config.NumLayers; d++)
+        {
+            int l = (layer + d) % Config.NumLayers;
+            bool conv = _layout.LayerKind[l] == HybridLayerKind.ShortConv;
+            bool has = proj is "in_proj" or "out_proj" ? conv : proj is "q_proj" or "k_proj" or "v_proj" or "o_proj" ? !conv : !Config.Moe!.IsMoeLayer(l);
+            if (has) return l;
+        }
+        return layer;
     }
 
     /// <summary>Binds the conv state and the KV cache to the adapter of the forward about to run (<see cref="VulkanLfm2ConvStateCache.BindLoraOwner"/>).</summary>

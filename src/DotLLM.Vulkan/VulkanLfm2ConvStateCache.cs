@@ -100,7 +100,7 @@ public sealed class VulkanLfm2ConvStateCache : ISsmState
         if (_loraOwnerSet && !ReferenceEquals(_loraOwner, adapter))
         {
             if (continuing)
-                throw new InvalidOperationException(
+                throw new DotLLM.Core.Lora.LoraStateConflictException(
                     "LFM2 conv state belongs to " + (_loraOwner is null ? "the base model" : "another LoRA adapter")
                     + " and cannot be continued under " + (adapter is null ? "the base model" : "this LoRA adapter")
                     + ": a recurrent state is never shared across adapters. Start a new sequence (position 0) or use a fresh state.");
