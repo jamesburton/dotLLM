@@ -125,7 +125,7 @@ naming the model; **None** = the model has no implementation on that backend):
 | Dense host, OLMo 2, SmolLM3, Granite with non-foldable scalars | applies | **refuses** (they run the F32 dense forward, which has no hook) | applies |
 | CUDA/CPU partial-offload split of the dense host (`HybridTransformerModel`, `--gpu-layers N`) | None | applies | None |
 | Qwen3.5+ dense hybrid (Bonsai 2 / 2.5) | applies | applies | applies |
-| Qwen3.5 / 3.6 MoE hybrid (`Qwen3MoeHybrid`) | applies routed-expert projections; any other target is refused whole (#2121) | applies routed-expert projections (same contract; build-verified, RTX 3060 run pending) | **refuses** |
+| Qwen3.5 / 3.6 MoE hybrid (`Qwen3MoeHybrid`) | applies routed experts, GDN, attention and the shared expert (#2121); a target with no hook (router, shared-expert gate vector) is refused whole | applies the same sites (same contract; build-verified, RTX 3060 run pending) | **refuses** (no Vulkan MoE-hybrid LoRA path; #2121 tracks it) |
 | Qwen 4 experimental (`Qwen4Exp`) | applies | None | **refuses** (CPU only, #845) |
 | Liquid LFM2-MoE (`Lfm2Moe`) | applies | **refuses** | **refuses** |
 | Liquid LFM3 | **refuses** | None | **refuses** |
@@ -143,22 +143,28 @@ QwenMoe, OLMoE or gpt-oss GGUF. Only the F32 dense forward (the Gemma family, OL
 `SupportsRuntimeLora = false`; the uncached high-precision (IQ-quant) forward, which takes no KV cache, is refused per call (pass a cache). `VulkanTransformerModel` applies every
 layout except the Gemma 4 backbone (Gemma 4, DiffusionGemma). The server's diffusion route answers 400 `lora_not_supported` for an adapter, and the diffusion generator does not take
 the prompt-KV fast path while one is active. Which adapter *sites* a class applies is described per model in the sections above; the per-model (not per-site) gap is the set of
-sites a dense host has no hook for, listed here: CUDA MLA attention and CUDA routed experts, Vulkan Gemma 4 attention and FFN, and the Qwen3.5 MoE hybrid's non-expert targets (#2121).
+sites a dense host has no hook for, listed here: CUDA MLA attention and CUDA routed experts, Vulkan Gemma 4 attention and FFN, and, on Vulkan only, the whole Qwen3.5 MoE hybrid (#2121).
 
-**Qwen3.5 / 3.6 MoE hybrid (CPU and CUDA).** Both apply the same contract (`Qwen3MoeHybridLora`): only the routed-expert projections
-`mlp.experts.{j}.{gate,up,down}_proj` carry an adapter, scale `alpha / rank`, the delta is added to each expert's gate and up GEMM output before SwiGLU and to its
-down GEMM output; the shared expert, router, GDN and attention are not adaptable. An adapter with ANY other entry is refused whole, before any compute, with a message
-naming every unsupported site and pointing at #2121 (LoRA on the non-expert targets). The CUDA model (`CudaMoeLoraHook`, `CudaQwen3MoeHybridTransformerModel.Lora.cs`)
+**Qwen3.5 / 3.6 MoE hybrid (CPU and CUDA).** Both apply the same contract (`Qwen3MoeHybridLora`), scale `alpha / rank`, delta added after the base projection (and after its output scale, so an NVFP4 per-expert scale never multiplies the delta, #2124):
+
+| Target | Adapter site name | Where the delta joins |
+|---|---|---|
+| routed experts | `mlp.experts.{j}.{gate,up,down}_proj` | gate / up GEMM output before SwiGLU; down GEMM output before the router weight |
+| Gated-DeltaNet layers (only) | `in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`, `out_proj` | each projection's output, before the conv / decay / sigmoid / scan; `out_proj` takes the gated scan output as input |
+| full-attention layers (only) | `q_proj` (the FUSED `[q | gate]`, `2 * heads * headDim` wide), `k_proj`, `v_proj`, `o_proj` | q / k / v before QK-norm and RoPE; `o_proj` takes the sigmoid-gated attention output |
+| shared expert | `mlp.shared_expert.{gate,up,down}_proj` | gate / up before SwiGLU; down before the sigmoid shared-expert gate scales the row |
+
+A target with no hook is refused whole, before any compute, naming every such site: the router `mlp.gate`, the shared-expert gate vector `mlp.shared_expert_gate`, a bare dense `gate_proj` / `up_proj` / `down_proj` (this architecture has no dense FFN), the embeddings and LM head. A site on the wrong layer kind (`q_proj` on a GDN layer, a GDN name on an attention layer), a layer or expert outside the model, and a factor shape that differs from the base projection are refused the same way (`LoraNotSupportedException`: server 400, CLI one line). The GDN factors must be expressed in the GGUF layout the model consumes (value heads tiled), like the base weights and like the dense hybrid and qwen4exp, and the PEFT loader maps no `linear_attn.*` / `mlp.shared_expert.*` tensor (it rejects them as unrecognised), so GDN and shared-expert adapters are built programmatically or from a converter that already permutes. `ForwardBatch` (the packed batch) still refuses an adapter-bearing request; run it through `Forward`.
+The CUDA model (`CudaMoeLoraHook`, `CudaQwen3MoeHybridTransformerModel.Lora.cs`)
 stages the factors as F16 and runs the fused low-rank kernel (`LaunchLoraDeltaF16`, #2110: widened in registers, F32 accumulate, **F32** stage-1 tmp by default, `DOTLLM_LORA_TMP=bf16`
-opts in, any other value is an error, same parser as the Qwen3.5 hybrid) per expert site after the base projection, so there is no F32 widen scratch (the #2097 interim sign-off does not apply here); the MoE layer takes the per-expert loop while
+opts in, any other value is an error, same parser as the Qwen3.5 hybrid) per site after the base projection (the BF16-narrowed GDN gate route included), so there is no F32 widen scratch (the #2097 interim sign-off does not apply here); the MoE layer takes the per-expert loop while
 an adapter is active (no device-routed decode, no bucketed prefill, no grouped GEMV; the packed expert weights are never expanded). This model has no decode CUDA graph, so there is no capture to key on
-the adapter. Verified by CUDA-vs-CPU parity, identity and mutants in `CudaQwen3MoeHybridLoraTests` on a square (hidden = MoE intermediate = 32) and a
-non-square (32 / 48) synthetic fixture, so a swapped in/out dim is detectable (the `SwapDims` mutant is equivalent on the square one); RTX 3060 run pending, not run on the dev host.
+the adapter. Verified on the CPU by merging the adapter into the F32 weights of an identical model (`Qwen3MoeHybridNonExpertLoraTests`: every site alone on each of the two layers of its kind, all sites together with and without a KV-cache decode step, zero-scale identity, refusals, non-square fixture, wrong-layer and skipped-site mutants), and on CUDA against the CPU model (`CudaQwen3MoeHybridNonExpertLoraTests`, `CudaQwen3MoeHybridLoraTests`; hook mutants skip-non-expert / wrong-layer / dropped scale / skip-all); RTX 3060 run pending, not run on the dev host.
 
 **Known gaps.**
 
-1. LoRA on the GDN, attention and shared-expert targets of the qwen35moe models is not implemented on any backend (#2121); such an adapter is refused, not half applied.
-2. Vulkan qwen35moe refuses adapters (no Vulkan MoE LoRA path); Vulkan Gemma 4 refuses (no hook in its recorders).
+1. The CPU and CUDA qwen35moe `ForwardBatch` (the packed batch) refuses an adapter-bearing request (it never drops one); run it through `Forward`. The GDN and shared-expert tensors of a Hugging Face PEFT adapter are not mapped by `PeftAdapterLoader` (rejected as unrecognised, because the GDN factors would need the GGUF value-head permutation), so such adapters are built programmatically today.
+2. Vulkan qwen35moe refuses adapters (no Vulkan MoE-hybrid LoRA path for any target, experts included; #2121 tracks the Vulkan half); Vulkan Gemma 4 refuses (no hook in its recorders).
 3. Known pre-existing bug, not changed here (#2124): the CPU `MoeSwiGluMlp` adds the per-expert down delta before the NVFP4 per-expert output scale, so the delta is scaled too (Vulkan is correct).
 4. Admission is per site on all three dense hosts: the CPU model refuses any projection name without an apply site (a shared-expert target, for one, which `MoeSwiGluMlp` used to skip silently),
    the Vulkan model also checks layer layout, expert index and expert shape, and the absorbed-MLA `kv_b_proj` refusal at admission, so a server request gets 400 and the CLI one line instead of a mid-forward failure.

@@ -113,6 +113,18 @@ internal sealed unsafe class Qwen3MoeHybridLoraFixture : IDisposable
         }
     }
 
+    /// <summary>Clears the low 16 bits of every GDN alpha/beta gate so each value is exactly a BF16 widened by a shift (the precondition of the CUDA BF16 gate narrowing, #2089).</summary>
+    public void MaskGatesToExactBf16()
+    {
+        foreach (var layer in Layers)
+        {
+            if (layer.Gdn is not { } g) continue;
+            uint* a = (uint*)g.AlphaWeight, b = (uint*)g.BetaWeight;
+            for (int i = 0; i < g.AlphaInputDim * g.AlphaOutputDim; i++) a[i] &= 0xFFFF0000u;
+            for (int i = 0; i < g.BetaInputDim * g.BetaOutputDim; i++) b[i] &= 0xFFFF0000u;
+        }
+    }
+
     public static Qwen3MoeHybridLoraFixture Build(int seed)
     {
         var f = new Qwen3MoeHybridLoraFixture();

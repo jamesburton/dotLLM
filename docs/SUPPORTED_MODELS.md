@@ -121,7 +121,7 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | `Gemma4`, `DiffusionGemma` | applies | refuses | refuses |
 | `Olmo2`, `SmolLM3`, Granite with non-foldable scalars | applies | refuses | applies |
 | `Qwen3HybridDense` (Bonsai 2 / 2.5) | applies | applies (refuses on a `--gpu-layers N` split) | applies |
-| `Qwen3MoeHybrid` | applies (routed experts; other targets refused, #2121) | applies (routed experts; RTX 3060 run pending) | refuses |
+| `Qwen3MoeHybrid` | applies (experts, GDN, attention, shared expert; router / shared-expert gate refused, #2121) | applies (same sites; RTX 3060 run pending) | refuses (#2121) |
 | `Qwen4Exp` | applies | None | refuses |
 | `Lfm2Moe` | applies | refuses | refuses |
 | `Lfm3`, `NemotronH`, `NemotronHMoe`, `Mamba3`, `Olala`, `Inkling2` | refuses | refuses (Mamba-3, Nemotron-H; others have no CUDA model) | refuses |

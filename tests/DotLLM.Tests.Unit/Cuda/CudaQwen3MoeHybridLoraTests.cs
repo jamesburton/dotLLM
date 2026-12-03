@@ -231,18 +231,17 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
         Assert.Contains("shape", ex.Message);
     }
 
-    /// <summary>An adapter with a non-expert target is refused whole, naming the site and #2121, before anything runs.</summary>
+    /// <summary>An adapter with a target that has no hook (the router) is refused whole, naming the site, before anything runs (#2121 hooked the other non-expert targets).</summary>
     [SkippableFact]
-    public void AdapterWithANonExpertTarget_IsRefusedWhole()
+    public void AdapterWithAnUnhookedTarget_IsRefusedWhole()
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         using var fx = Fixture.Build(seed: 11);
         using var adapter = ExpertAdapter(fx.Config, alpha: 8f);
         nint b = LoraAdapter.AllocAligned((long)Rank * HiddenSize), a = LoraAdapter.AllocAligned((long)HiddenSize * Rank);
         Fill((float*)b, Rank * HiddenSize, new Random(1), 0.1f); Fill((float*)a, HiddenSize * Rank, new Random(2), 0.1f);
-        adapter.AddLayerWeights(0, "o_proj", new LoraLayerWeights(a, b, HiddenSize, HiddenSize));
+        adapter.AddLayerWeights(0, "mlp.gate", new LoraLayerWeights(a, b, HiddenSize, HiddenSize));
         var ex = Assert.Throws<LoraNotSupportedException>(() => Gpu(fx, ptx!, Tok, Pos, adapter));
-        Assert.Contains("o_proj", ex.Message);
-        Assert.Contains("#2121", ex.Message);
+        Assert.Contains("mlp.gate", ex.Message);
     }
 }
