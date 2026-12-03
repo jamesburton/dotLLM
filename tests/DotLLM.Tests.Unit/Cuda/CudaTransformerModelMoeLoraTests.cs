@@ -50,10 +50,12 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
         return null;
     }
 
-    private static float[] Rows(ITensor t, int seq)
+    /// <summary>The LAST row of a logits tensor (the row the sampler reads). The CPU host returns one row per input token ([tokens, vocab]), the CUDA host returns only the last ([1, vocab]); the shape is asserted, not assumed.</summary>
+    private static float[] LastRow(ITensor t, int expectedRows)
     {
-        Assert.Equal(seq, t.Shape[0]);
-        return new ReadOnlySpan<float>((void*)t.DataPointer, seq * Fx.Vocab).ToArray();
+        Assert.Equal(Fx.Vocab, t.Shape[1]);
+        Assert.Equal(expectedRows, t.Shape[0]);
+        return new ReadOnlySpan<float>((float*)t.DataPointer + (long)(t.Shape[0] - 1) * Fx.Vocab, Fx.Vocab).ToArray();
     }
 
     private static float MaxDiff(float[] a, float[] b) { float m = 0; for (int i = 0; i < a.Length; i++) m = MathF.Max(m, MathF.Abs(a[i] - b[i])); return m; }
@@ -66,10 +68,10 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
         using var m = TransformerModel.LoadFromSafetensors(sf, fx.Config);
         using var kv = new SimpleKvCache(Fx.NumLayers, Fx.NumKvHeads, Fx.HeadDim, Fx.MaxSeqLen);
         using ITensor p = m.Forward(Tok, Pos, -1, kv, adapter);
-        float[] r = Rows(p, 1);   // the host returns the last row
+        float[] r = LastRow(p, Tok.Length);   // the CPU host returns every prompt row
         if (!decode) return (r, []);
         using ITensor d = m.Forward([5], [Tok.Length], -1, kv, adapter);
-        return (r.Concat(Rows(d, 1)).ToArray(), []);
+        return (r.Concat(LastRow(d, 1)).ToArray(), []);
     }
 
     private (float[] Logits, List<int[]> Sel) Gpu(Fx fx, string ptx, ILoraAdapter? adapter, bool decode, CudaMoeLoraHook.Mutant mutant = CudaMoeLoraHook.Mutant.None, Action<CudaTransformerModel>? inspect = null)
@@ -86,8 +88,8 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
             m.LoraMutation = mutant;
             using var kv = m.CreateKvCache(Fx.MaxSeqLen);
             using ITensor p = m.Forward(Tok, Pos, -1, kv, adapter);
-            float[] r = Rows(p, 1);
-            if (decode) { using ITensor d = m.Forward([5], [Tok.Length], -1, kv, adapter); r = r.Concat(Rows(d, 1)).ToArray(); }
+            float[] r = LastRow(p, 1);   // the CUDA host returns the last row only
+            if (decode) { using ITensor d = m.Forward([5], [Tok.Length], -1, kv, adapter); r = r.Concat(LastRow(d, 1)).ToArray(); }
             inspect?.Invoke(m);
             return (r, calls);
         }
@@ -116,6 +118,26 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
             float bar = AbsTol + RelTol * MathF.Abs(want[i]) + EffectFrac * effect;
             Assert.True(MathF.Abs(want[i] - got[i]) <= bar, $"{what}: col {i} want={want[i]:F6} cuda={got[i]:F6} |diff|={MathF.Abs(want[i] - got[i]):E3} > {bar:E3}");
         }
+    }
+
+    /// <summary>
+    /// CUDA-vs-CPU check of the ADAPTER's effect, not of the whole logit. The CUDA dense host runs F16 activations / attention and F32 MoE staging while the CPU host is F32, so even with no adapter the
+    /// two differ by a base drift that grows with the reduction length (the RTX 3060 run of the sparse-expert case missed the old CPU bound by 1.78e-2 at a logit of 2.0 while the same-backend merged comparison passed). The
+    /// adapter-attributable error is what this test is about, so the base drift is cancelled: compare <c>cuda(adapter) - cuda(base)</c> with <c>cpu(adapter) - cpu(base)</c>, bounded by a floor plus a fraction of the effect.
+    /// The same-backend comparison against the merged-weights CUDA model (tight bound, identical drift in both arms) is asserted separately and is the strict oracle: a slot / ordering error cannot hide there.
+    /// </summary>
+    private void AssertEffectClose(float[] cpuBase, float[] cpuHook, float[] cudaBase, float[] cudaHook, string what, float effect)
+    {
+        Assert.Equal(cpuBase.Length, cudaBase.Length);
+        float baseDrift = MaxDiff(cpuBase, cudaBase);
+        float worst = 0;
+        for (int i = 0; i < cpuBase.Length; i++)
+        {
+            float cpuEffect = cpuHook[i] - cpuBase[i], cudaEffect = cudaHook[i] - cudaBase[i];
+            worst = MathF.Max(worst, MathF.Abs(cpuEffect - cudaEffect));
+        }
+        _out.WriteLine($"{what}: base CPU-vs-CUDA drift {baseDrift:E3}, effect {effect:E3}, worst effect mismatch {worst:E3}");
+        Assert.True(worst <= AbsTol + 0.05f * effect, $"{what}: the adapter's effect differs between CPU and CUDA by {worst:E3} (floor {AbsTol:E3} + 5% of the effect {effect:E3}); base drift {baseDrift:E3}");
     }
 
     private static Fx Merged(Fx fx, ILoraAdapter ad) { fx.Merge(ad); return fx; }
@@ -151,7 +173,7 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
         Assert.True(applied >= 1, "the CUDA hook never reached the site");
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
         AssertClose(merged.Logits, hooked.Logits, $"layer {layer} '{site}' vs merged", effect);
-        AssertClose(Cpu(Fx.Build(5), adapter, false).Logits, hooked.Logits, $"layer {layer} '{site}' vs CPU", effect);
+        AssertEffectClose(Cpu(Fx.Build(5), null, false).Logits, Cpu(Fx.Build(5), adapter, false).Logits, baseRun.Logits, hooked.Logits, $"layer {layer} '{site}' vs CPU", effect);
     }
 
     /// <summary>Sparse, out-of-order routed-expert subsets (slot != index) on several layers.</summary>
@@ -171,7 +193,7 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
         Assert.True(effect > EffectMin, "expert adapter barely visible");
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
         AssertClose(merged.Logits, hooked.Logits, "sparse experts vs merged", effect);
-        AssertClose(Cpu(Fx.Build(5), adapter, false).Logits, hooked.Logits, "sparse experts vs CPU", effect);
+        AssertEffectClose(Cpu(Fx.Build(5), null, false).Logits, Cpu(Fx.Build(5), adapter, false).Logits, b.Logits, hooked.Logits, "sparse experts vs CPU", effect);
     }
 
     /// <summary>Precondition that makes the router tests discriminating: the router adapter really changes which experts are selected.</summary>
@@ -197,7 +219,7 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
         Assert.True(effect > EffectMin);
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
         AssertClose(merged.Logits, hooked.Logits, "all sites vs merged", effect);
-        AssertClose(Cpu(Fx.Build(5), adapter, decode).Logits, hooked.Logits, "all sites vs CPU", effect);
+        AssertEffectClose(Cpu(Fx.Build(5), null, decode).Logits, Cpu(Fx.Build(5), adapter, decode).Logits, b.Logits, hooked.Logits, "all sites vs CPU", effect);
     }
 
     /// <summary>Attention and MoE sites together (the F16 cuBLAS attention hook and the MoE hook in one forward).</summary>
