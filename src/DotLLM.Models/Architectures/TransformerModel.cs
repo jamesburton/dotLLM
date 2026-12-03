@@ -717,6 +717,11 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
     /// <inheritdoc/>
     public void DiffusionPrefillPromptKv(
         ReadOnlySpan<int> promptTokens, ReadOnlySpan<int> positions, DiffusionPromptKvStore store)
+        => DiffusionPrefillPromptKv(promptTokens, positions, store, adapter: null);
+
+    /// <inheritdoc/>
+    public void DiffusionPrefillPromptKv(
+        ReadOnlySpan<int> promptTokens, ReadOnlySpan<int> positions, DiffusionPromptKvStore store, ILoraAdapter? adapter)
     {
         ArgumentNullException.ThrowIfNull(store);
         if (!SupportsDiffusionPromptKv)
@@ -739,10 +744,16 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
         // causal prefix, so the region-embed and region scalar deltas are inert exactly as the
         // unified path's prompt rows). RunGemma4Layer captures K/V per layer while _pkvPhase is
         // Prefill. No SC on the prompt (the generator clears SC before prefill). No KV-cache.
+        if (adapter is not null)
+        {
+            ValidateAdapterForModel(adapter);
+            LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(adapter));
+        }
         _pkvStore = store;
         _pkvPromptLen = p;
         _pkvPhase = DiffusionKvPhase.Prefill;
         _currentMaskSpec = AttentionMaskSpec.Hybrid(p);
+        _currentAdapter = adapter;   // prompt K/V are captured WITH the adapter, exactly as the unified forward computes them (#2143)
         try
         {
             RunLayersAndFinalNormCore(promptTokens, positions, kvCache: null);
@@ -754,6 +765,7 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
             _pkvPhase = DiffusionKvPhase.None;
             _pkvStore = null;
             _pkvPromptLen = 0;
+            _currentAdapter = null;
             _currentMaskSpec = AttentionMaskSpec.Causal;
         }
     }
@@ -762,6 +774,12 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
     public ITensor DiffusionDecodeWithPromptKv(
         ReadOnlySpan<int> canvasTokens, ReadOnlySpan<int> positions, int deviceId,
         DiffusionPromptKvStore store)
+        => DiffusionDecodeWithPromptKv(canvasTokens, positions, deviceId, store, adapter: null);
+
+    /// <inheritdoc/>
+    public ITensor DiffusionDecodeWithPromptKv(
+        ReadOnlySpan<int> canvasTokens, ReadOnlySpan<int> positions, int deviceId,
+        DiffusionPromptKvStore store, ILoraAdapter? adapter)
     {
         ArgumentNullException.ThrowIfNull(store);
         if (!SupportsDiffusionPromptKv)
@@ -774,8 +792,14 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
         if (canvasTokens.Length != positions.Length)
             throw new ArgumentException("canvasTokens and positions length mismatch.", nameof(positions));
 
+        if (adapter is not null)
+        {
+            ValidateAdapterForModel(adapter);
+            LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(adapter));
+        }
         _pkvStore = store;
         _pkvPromptLen = store.PromptLen;
+        _currentAdapter = adapter;
         _pkvPhase = DiffusionKvPhase.Decode;
         // Bidirectional mask spec so the region-embed (p == 0 ⇒ all C rows are canvas) and the
         // region per-layer scalar (regionP == 0 ⇒ all C rows use layer_output_scale) treat every
@@ -793,6 +817,7 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
             _pkvPhase = DiffusionKvPhase.None;
             _pkvStore = null;
             _pkvPromptLen = 0;
+            _currentAdapter = null;
             _currentMaskSpec = AttentionMaskSpec.Causal;
         }
     }
