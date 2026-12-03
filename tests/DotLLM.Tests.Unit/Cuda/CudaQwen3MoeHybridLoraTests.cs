@@ -25,8 +25,9 @@ namespace DotLLM.Tests.Unit.Cuda;
 public sealed unsafe class CudaQwen3MoeHybridLoraTests
 {
     private const int VocabSize = 8, HiddenSize = 32, NumExperts = 4, Rank = 4;
-    // Looser than the F32-tmp bound: the default stage-1 tmp is BF16 (#2110) and the factors are narrowed to F16; the effect-size guard below is a fixed floor, not a multiple of the tolerance.
-    private const float AbsTol = 5e-3f, RelTol = 1e-2f, EffectMin = 0.14f;
+    // The default stage-1 tmp is F32 (#2110), so the factors' F16 narrowing is the only deviation from the F32-factor CPU oracle: the tight bound. The opt-in BF16 tmp rounds the stage-1
+    // result as well and gets its own, looser bound. The effect-size guard is a fixed floor, not a multiple of the tolerance.
+    private const float AbsTol = 2e-3f, RelTol = 5e-3f, BfAbsTol = 5e-3f, BfRelTol = 1e-2f, EffectMin = 0.14f;
     private readonly ITestOutputHelper _out;
     public CudaQwen3MoeHybridLoraTests(ITestOutputHelper output) => _out = output;
 
@@ -103,12 +104,12 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
         return result;
     }
 
-    private void AssertClose(float[] cpu, float[] gpu, string what)
+    private void AssertClose(float[] cpu, float[] gpu, string what, float absTol = AbsTol, float relTol = RelTol)
     {
         for (int i = 0; i < cpu.Length; i++)
         {
             Assert.True(float.IsFinite(gpu[i]), $"{what}: non-finite CUDA logit at {i}");
-            float bar = AbsTol + RelTol * MathF.Abs(cpu[i]);
+            float bar = absTol + relTol * MathF.Abs(cpu[i]);
             Assert.True(MathF.Abs(cpu[i] - gpu[i]) <= bar, $"{what}: col {i} cpu={cpu[i]:F6} cuda={gpu[i]:F6} |diff|={MathF.Abs(cpu[i] - gpu[i]):E3} > {bar:E3}");
         }
     }
@@ -137,7 +138,7 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
         AssertClose(cpuLora, gpuLora, "adapted prefill");
     }
 
-    /// <summary>The F32-tmp control (<c>DOTLLM_LORA_TMP=f32</c>) and the default BF16 tmp both match the CPU oracle, and the two differ from each other only by the tmp rounding.</summary>
+    /// <summary>The default F32 tmp matches the CPU oracle within the tight bound and the opt-in BF16 tmp (<c>DOTLLM_LORA_TMP=bf16</c>) within its own looser one; the two differ only by the tmp rounding.</summary>
     [SkippableTheory]
     [InlineData(32)]
     [InlineData(48)]
@@ -149,8 +150,8 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
         float[] cpu = Cpu(fx, Tok, Pos, adapter);
         float[] bf = Gpu(fx, ptx!, Tok, Pos, adapter, tmpBf16: true);
         float[] f32 = Gpu(fx, ptx!, Tok, Pos, adapter, tmpBf16: false);
-        AssertClose(cpu, bf, "BF16 tmp");
-        AssertClose(cpu, f32, "F32 tmp");
+        AssertClose(cpu, f32, "F32 tmp (the default)");
+        AssertClose(cpu, bf, "BF16 tmp (opt-in)", BfAbsTol, BfRelTol);
         _out.WriteLine($"BF16 vs F32 tmp max |dlogit| {MaxDiff(bf, f32):E3}");
     }
 

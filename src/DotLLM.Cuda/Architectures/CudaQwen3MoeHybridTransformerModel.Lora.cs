@@ -12,7 +12,7 @@ namespace DotLLM.Cuda.Architectures;
 /// projections <c>mlp.experts.{j}.{gate,up,down}_proj</c> carry an adapter, scale <c>alpha / rank</c>, delta added to each expert's gate / up GEMM output
 /// (before SwiGLU) and down GEMM output; the shared expert, router, GDN and attention are not adaptable and an adapter with any such entry is refused whole
 /// (<see cref="Qwen3MoeHybridLora.RequireExpertSitesOnly"/>, #2121). Factors are resident as F16 (<see cref="CudaLoraWeightsF16"/>, the #2101 approach) and the
-/// delta is the fused low-rank kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110) per expert site with a BF16 stage-1 tmp by default (<see cref="CudaMoeLoraHook"/>); no F32 widen scratch.
+/// delta is the fused low-rank kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110) per expert site with an F32 stage-1 tmp by default, BF16 opt-in (<see cref="CudaMoeLoraHook"/>); no F32 widen scratch.
 /// While an adapter is active the MoE layer takes the per-expert loop (no device-routed decode, no bucketed prefill, no grouped GEMV). There is no decode graph.
 /// <b>Build-verified only on the dev host (no NVIDIA GPU).</b>
 /// </summary>
@@ -27,7 +27,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>Test seam: a deliberately wrong delta (mutants); <see cref="CudaMoeLoraHook.Mutant.None"/> in production.</summary>
     internal CudaMoeLoraHook.Mutant LoraMutation { get; set; }
 
-    /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 by default, as the Qwen3.5 hybrid).</summary>
+    /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (F32 by default, <c>bf16</c> opts in; as the Qwen3.5 hybrid).</summary>
     internal bool? LoraTmpBf16Override { get; set; }
 
     /// <summary>The staged hook of the last adapter, for tests (mutants, applied-site counts); null before the first adapter forward.</summary>

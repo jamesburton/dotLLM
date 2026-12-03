@@ -8,7 +8,8 @@ namespace DotLLM.Cuda;
 /// delta <c>y += scale * A (B x)</c> (scale <c>alpha / rank</c>) is added to that expert's gate / up GEMM output before SwiGLU and to its down GEMM output (before the
 /// router weight scales the row). Factors are resident as F16 (<see cref="CudaLoraWeightsF16"/>) and read directly by the fused low-rank kernel
 /// (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110): widened in registers, F32 accumulate, two stream-ordered launches through a small stage-1 <c>tmp[rows, rank]</c>
-/// that is BF16 by default (<c>DOTLLM_LORA_TMP=f32</c> opts out), the same mode as the Qwen3.5 hybrid. No F32 widen scratch, no allocation after the tmp is sized, no host sync.
+/// that is F32 by default (a measured precision exception, docs/PRECISION.md E22; <c>DOTLLM_LORA_TMP=bf16</c> opts in, any other value is an error), the same mode and parser as the
+/// Qwen3.5 hybrid. No F32 widen scratch, no allocation after the tmp is sized, no host sync.
 /// The packed expert weights are never touched or expanded. This model has no decode CUDA graph, so there is no capture to key on the adapter; the tmp buffer is
 /// re-sized only on growth.
 /// <b>Build-verified only on the dev host (no NVIDIA GPU); the CUDA tests listed in the PR must run on the RTX 3060.</b>
@@ -30,12 +31,12 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         SwapDims,
     }
 
-    // Stage-1 tmp storage: BF16 by default (#2110, docs/PRECISION.md), DOTLLM_LORA_TMP=f32 is the measurement control.
-    private static readonly bool s_tmpBf16Env = !string.Equals(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"), "f32", StringComparison.OrdinalIgnoreCase);
+    // Stage-1 tmp storage (#2110): F32 by default, DOTLLM_LORA_TMP=bf16 opts in; parsed with the Qwen3.5 hybrid's strict parser (an unknown value throws instead of silently defaulting).
+    private static bool? s_tmpBf16Env;
 
     private readonly CudaLoraWeightsF16 _weights;
     private readonly int _numExperts;
-    private nint _tmp;                 // [rows, rank], BF16 (default) or F32
+    private nint _tmp;                 // [rows, rank], F32 (default) or BF16
     private long _tmpBytes;
     private bool _disposed;
 
@@ -48,10 +49,10 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     /// <summary>Mutation for the test suite; <see cref="Mutant.None"/> in production.</summary>
     public Mutant Mutation { get; set; }
 
-    /// <summary>Overrides the stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 unless it is <c>f32</c>).</summary>
+    /// <summary>Overrides the stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (F32 unless it is <c>bf16</c>).</summary>
     public bool? TmpBf16Override { get; set; }
 
-    private bool TmpBf16 => TmpBf16Override ?? s_tmpBf16Env;
+    private bool TmpBf16 => TmpBf16Override ?? (s_tmpBf16Env ??= Architectures.CudaQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")));
 
     /// <summary>Number of <see cref="Apply"/> calls that found a site and ran the delta (lets a test prove the hook was reached).</summary>
     public long AppliedSites { get; private set; }
