@@ -80,15 +80,22 @@ public sealed unsafe partial class Inkling2TransformerModel : IInkling2DSparkHos
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
-        => adapter is not null ? throw RefuseAdapter() : ForwardWithMtp(tokenIds, positions, deviceId, mtpState, lastTokenLogitsOnly: false, recordRows: false);
+        => ForwardWithMtpAdapter(tokenIds, positions, deviceId, mtpState, lastTokenLogitsOnly: false, recordRows: false, adapter);
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState,
                            bool lastTokenLogitsOnly)
-        => adapter is not null ? throw RefuseAdapter() : ForwardWithMtp(tokenIds, positions, deviceId, mtpState, lastTokenLogitsOnly, recordRows: false);
+        => ForwardWithMtpAdapter(tokenIds, positions, deviceId, mtpState, lastTokenLogitsOnly, recordRows: false, adapter);
 
-    private static NotSupportedException RefuseAdapter()
-        => new("Inkling 2 does not support LoRA adapters (no runtime LoRA path on this architecture); the request would silently run the base model.");
+    /// <summary>
+    /// The DSpark verify forward with a runtime LoRA adapter (#2143). Verification is a forward of the TARGET model, so the adapter applies to it (the accepted tokens are the adapted model's
+    /// greedy tokens, bit-identical to plain decoding); the drafter itself is the base model's, which only costs acceptance rate, never correctness.
+    /// </summary>
+    private ITensor ForwardWithMtpAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IMtpState? mtpState, bool lastTokenLogitsOnly, bool recordRows, ILoraAdapter? adapter)
+    {
+        if (adapter is not null) RequireAdapterAcceptable(adapter);
+        return ForwardWithMtp(tokenIds, positions, deviceId, mtpState, lastTokenLogitsOnly, recordRows, adapter);
+    }
 
     /// <inheritdoc/>
     public bool SupportsRecurrentRowSnapshots => true;
@@ -104,12 +111,12 @@ public sealed unsafe partial class Inkling2TransformerModel : IInkling2DSparkHos
         _defaultState.RestoreToRow(row, _recordedPos0);
     }
 
-    private ITensor ForwardWithMtp(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IMtpState? mtpState, bool lastTokenLogitsOnly, bool recordRows)
+    private ITensor ForwardWithMtp(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IMtpState? mtpState, bool lastTokenLogitsOnly, bool recordRows, ILoraAdapter? adapter = null)
     {
         if (mtpState is not Inkling2DSparkState s)
-            return ForwardCore(tokenIds, positions, deviceId, _defaultState, lastTokenLogitsOnly, images: null, tap: null, recordRows: recordRows);
+            return ForwardCore(tokenIds, positions, deviceId, _defaultState, lastTokenLogitsOnly, images: null, tap: null, recordRows: recordRows, adapter: adapter);
         s.EnsureTapRows(tokenIds.Length);
-        var logits = ForwardCore(tokenIds, positions, deviceId, _defaultState, lastTokenLogitsOnly, images: null, tap: s, recordRows: recordRows);
+        var logits = ForwardCore(tokenIds, positions, deviceId, _defaultState, lastTokenLogitsOnly, images: null, tap: s, recordRows: recordRows, adapter: adapter);
         s.InjectCaptured(positions);
         s.TrimTapRows();
         return logits;

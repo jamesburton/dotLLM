@@ -132,7 +132,7 @@ naming the model; **None** = the model has no implementation on that backend):
 | Nemotron-H and Nemotron-H MoE | **refuses** | **refuses** | **refuses** |
 | Mamba-3 | **refuses** | **refuses** | **refuses** |
 | OVHcloud Olala | **refuses** | None | **refuses** |
-| Inkling 2 | **refuses** | None | **refuses** |
+| Inkling 2 (`Inkling2TransformerModel`, `VulkanInkling2TransformerModel`; `Inkling2Lora`, #2143) | applies every linear site on every loop pass: q/k/v/o, gate_attn, attn_sink_proj, rel_proj, k/v conv projections (global layers), router, routed experts (gate/up/down), loop controllers; image+LoRA and DSpark verify carry the adapter | None (no CUDA Inkling 2 forward yet, epic #2025) | applies the same sites, any rank, F16/BF16/F32 activations; GPU parity suite `Inkling2VulkanLoraTests` |
 | Qwen3.5 dense hybrid on a `--gpu-layers N` CUDA/CPU split (`HybridQwen3HybridDenseTransformerModel`) | None | **refuses** (run the model on one device) | None |
 | Multi-device pipeline (`CudaPipelineTransformerModel`, `VulkanPipelineTransformerModel`), `HybridVulkanCudaTransformerModel` | None | **refuses** | **refuses** |
 | Encoders (BERT / nomic-bert / EmbeddingGemma) | **refuses** | None | **refuses** |

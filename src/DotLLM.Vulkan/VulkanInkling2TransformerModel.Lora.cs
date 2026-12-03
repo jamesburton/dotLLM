@@ -1,0 +1,225 @@
+using DotLLM.Core.Attention;
+using DotLLM.Core.Lora;
+using DotLLM.Core.Tensors;
+using DotLLM.Core.Vision;
+using DotLLM.Models.Architectures;
+
+namespace DotLLM.Vulkan;
+
+/// <summary>
+/// Runtime LoRA on the Vulkan Inkling 2 model (#2143): the mirror of the CPU reference and the same site contract (<see cref="Inkling2Lora"/>). Every projection is an adapter site: the dense
+/// projections, the router, the routed experts (gate / up / down) and the loop controllers. Factors are resident F16 (BF16 / F32 by <c>DOTLLM_VK_LORA_FACTORS</c>) with <c>alpha / rank</c> folded into
+/// <c>B</c>, packed per layer (<see cref="VulkanInkling2LoraAdapter"/>), widened in registers with F32 accumulate; <b>no rank cap and no site-count cap</b>. The delta of a site is two dispatches
+/// recorded in the chunk's command buffer right after the base projection (<c>inkling2_lora_b</c>: <c>tmp = B x</c>; <c>inkling2_lora_a</c>: <c>y += A tmp</c>, one rounding to the activation type),
+/// in the same activation format as the rest of the chunk (BF16 / F16 / F32 arms).
+/// <para>
+/// The fused MoE kernels cannot be post-added to (the router's logits, the gate / up SITU and the routing-weighted down sum are inside them), so while an adapter has the site the model runs their LoRA variants:
+/// <c>inkling2_route_lora</c> adds a router-logit delta before the sigmoid and top-k; <c>inkling2_moe_gate_up_lora_*</c> adds the per-(token, slot) gate / up delta after the per-expert scale and before SITU;
+/// <c>inkling2_moe_down_lora_*</c> adds the down delta after the scale and before the routing weight. The per-(token, slot) deltas come from the indexed form of the two delta kernels: the routed expert
+/// of every row picks its factors from the layer's expert-to-unit table, and an expert the adapter does not target contributes zero. Quantized weights are never widened or merged.
+/// </para>
+/// </summary>
+public sealed unsafe partial class VulkanInkling2TransformerModel
+{
+    /// <inheritdoc/>
+    public bool SupportsRuntimeLora => true;
+
+    /// <inheritdoc/>
+    public bool SupportsImageLora => true;
+
+    private ILoraAdapter? _loraValidated;
+    private VulkanInkling2LoraAdapter? _loraCached;
+    private VulkanInkling2LoraAdapter? _lora;   // the adapter of the forward in flight
+    private VulkanDevice.Buffer? _loraTmp;
+    private long _loraTmpElems;
+    private readonly Dictionary<Inkling2ActFormat, (VulkanDevice.Buffer Router, VulkanDevice.Buffer GateUp, VulkanDevice.Buffer Down)> _loraDeltas = new();
+
+    /// <summary>Test seam (mutants): the deliberate defect to apply (default none).</summary>
+    internal enum LoraMutantVk
+    {
+        /// <summary>The real behaviour.</summary>
+        None,
+        /// <summary>Skips the site named by <see cref="LoraMutSite"/> (a trailing <c>*</c> matches a prefix).</summary>
+        SkipSite,
+        /// <summary>Consults the adapter of another layer of the same kind (<c>(layer + 2) % layers</c>).</summary>
+        WrongLayer,
+        /// <summary>Applies on the first pass only.</summary>
+        Pass0Only,
+        /// <summary>The expert gate and up deltas swap halves.</summary>
+        SwapGateUp,
+        /// <summary>The image prefill runs the base model.</summary>
+        DropOnImages,
+    }
+
+    internal LoraMutantVk LoraMut { get; set; }
+
+    /// <summary>
+    /// Stage-1 <c>tmp[rows, rank]</c> storage: BF16 by default (2 bytes, F32 accumulate, one rounding on store; precision rule 1, #2142), F32 with <c>DOTLLM_LORA_TMP=f32</c> or this override (tests),
+    /// and always F32 with F32 factors (the measurement control). Any other env value is an error. Needs the 16-bit storage the Inkling 2 activation arms already require.
+    /// </summary>
+    internal bool? LoraTmpBf16Override { get; set; }
+
+    private static bool? s_tmpBf16Env;
+    private bool Tmp16 => (_loraCached?.Format ?? VulkanLoraAdapter.FactorFormat.F16) != VulkanLoraAdapter.FactorFormat.F32
+                          && (LoraTmpBf16Override ?? (s_tmpBf16Env ??= ParseTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"))));
+    private string TmpName => Tmp16 ? "_t16" : "";
+    private string TmpKey => Tmp16 ? "|t16" : "";
+    private long TmpElemBytes => Tmp16 ? sizeof(ushort) : sizeof(float);
+
+    private static bool ParseTmpEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
+        : v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? false
+        : throw new ArgumentException($"DOTLLM_LORA_TMP='{v}' is not one of f32, bf16.");
+    internal string? LoraMutSite { get; set; }
+
+    /// <summary>Test seam: the factor storage format of the next adapter upload (null = <c>DOTLLM_VK_LORA_FACTORS</c>, F16 by default).</summary>
+    internal VulkanLoraAdapter.FactorFormat? FactorFormatOverride { get; set; }
+
+    /// <summary>Delta stage dispatches recorded (proof hook: the hooks ran), dense and expert-indexed.</summary>
+    internal long LoraDenseDispatches { get; private set; }
+    internal long LoraExpertDispatches { get; private set; }
+
+    /// <summary>Device bytes of the factors of the adapter last used.</summary>
+    internal long LastLoraDeviceBytes => _loraCached?.DeviceBytes ?? 0;
+
+    /// <inheritdoc/>
+    /// <remarks>Whole-adapter admission before any device work (<see cref="Inkling2Lora.Validate"/>); there is no rank or site-count limit.</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _loraValidated)) return;
+        Inkling2Lora.Validate(adapter, Config, nameof(VulkanInkling2TransformerModel));
+        _loraValidated = adapter;
+    }
+
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
+    {
+        if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
+        return ForwardCore(tokenIds, positions, deviceId, lastOnly: false, adapter: adapter);
+    }
+
+    /// <summary>
+    /// <see cref="ForwardWithImages(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IReadOnlyList{ImageSpan}, IKvCache?, bool)"/> with a runtime LoRA adapter: the delta applies to every row of the text graph
+    /// (image-embedding rows included), never to the vision encoder.
+    /// </summary>
+    public ITensor ForwardWithImages(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IReadOnlyList<ImageSpan> images, IKvCache? kvCache, bool lastTokenLogitsOnly,
+                                     ILoraAdapter? adapter)
+    {
+        if (adapter is null) return ForwardWithImages(tokenIds, positions, deviceId, images, kvCache, lastTokenLogitsOnly);
+        ArgumentNullException.ThrowIfNull(images);
+        for (int i = 0; i < images.Count; i++)
+            if (images[i].Embeddings.Dimension != _H)
+                throw new ArgumentException($"image embeddings are {images[i].Embeddings.Dimension}-wide, the model hidden size is {_H}.", nameof(images));
+        return ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly, images, adapter: LoraMut == LoraMutantVk.DropOnImages ? null : adapter);
+    }
+
+    // ───────────────────────────── adapter lifetime ─────────────────────────────
+
+    /// <summary>Makes <paramref name="adapter"/> the active adapter of the next forward: admits it whole, uploads it (cached for the last adapter used) and sizes the delta scratch.</summary>
+    private void BeginLora(ILoraAdapter adapter)
+    {
+        RequireAdapterAcceptable(adapter);
+        var wanted = FactorFormatOverride ?? VulkanLoraAdapter.FormatFromEnvironment();
+        if (!ReferenceEquals(_loraCached?.Source, adapter) || _loraCached!.Format != wanted)
+        {
+            // A forward is synchronous (the submission is waited on before it returns), so nothing in flight still reads the previous adapter's buffers.
+            _loraCached?.Dispose();
+            _loraCached = null;
+            foreach (var k in _kernels.Values)
+                if (k.Name.StartsWith("inkling2_lora_", StringComparison.Ordinal)) k.InvalidateDescriptorCache();   // a recycled buffer handle must not bind a stale set
+            _loraCached = VulkanInkling2LoraAdapter.Upload(_device, adapter, wanted, _nPhys, _experts);
+        }
+        var vk = _loraCached!;
+        long rows = (long)_chunk * Math.Max(1, _topk);
+        long need = rows * vk.Rank * TmpElemBytes;   // bytes: the element size follows the tmp mode
+        if (_loraTmp is null || _loraTmpElems < need)
+        {
+            _loraTmp?.Dispose();
+            _loraTmp = _device.AllocateDeviceLocal(Math.Max(16, need));
+            _loraTmpElems = need;
+            foreach (var k in _kernels.Values)
+                if (k.Name.StartsWith("inkling2_lora_", StringComparison.Ordinal)) k.InvalidateDescriptorCache();
+        }
+        _lora = vk;
+    }
+
+    private (VulkanDevice.Buffer Router, VulkanDevice.Buffer GateUp, VulkanDevice.Buffer Down) LoraDeltaScratch()
+    {
+        if (_loraDeltas.TryGetValue(_act, out var s)) return s;
+        s = (Own(_device.AllocateDeviceLocal(Math.Max(16, (long)_chunk * _experts * ActBytes))),
+             Own(_device.AllocateDeviceLocal(Math.Max(16, (long)_chunk * _topk * 2 * _ff * ActBytes))),
+             Own(_device.AllocateDeviceLocal(Math.Max(16, (long)_chunk * _topk * _H * ActBytes))));
+        _deviceBytes += s.Router.Size + s.GateUp.Size + s.Down.Size;
+        _loraDeltas[_act] = s;
+        return s;
+    }
+
+    // ───────────────────────────── site lookup ─────────────────────────────
+
+    private static bool SiteMatches(string site, string? pattern)
+        => pattern is not null && (pattern.EndsWith('*') ? site.StartsWith(pattern.AsSpan(0, pattern.Length - 1), StringComparison.Ordinal) : site == pattern);
+
+    /// <summary>The layer slab consulted for this visit (null when the site is skipped by a mutant or the adapter has nothing on the layer).</summary>
+    private VulkanInkling2LoraAdapter.LayerSlab? LoraSlab(int slotIx, int ip, string site)
+    {
+        if (_lora is null) return null;
+        switch (LoraMut)
+        {
+            case LoraMutantVk.SkipSite when SiteMatches(site, LoraMutSite): return null;
+            case LoraMutantVk.WrongLayer: ip = (ip + 2) % _nPhys; break;
+            case LoraMutantVk.Pass0Only when slotIx >= _nPhys: return null;
+        }
+        return _lora.Layers[ip];
+    }
+
+    private bool LoraDenseSite(int slotIx, int ip, string site, out VulkanInkling2LoraAdapter.LayerSlab slab, out int unit)
+    {
+        unit = 0; slab = null!;
+        if (LoraSlab(slotIx, ip, site) is not { } s || !s.Dense.TryGetValue(site, out unit)) return false;
+        slab = s;
+        return true;
+    }
+
+    private bool LoraExpertGroup(int slotIx, int ip, string kind, out VulkanInkling2LoraAdapter.LayerSlab slab, out int tabOff)
+    {
+        tabOff = 0; slab = null!;
+        if (LoraSlab(slotIx, ip, "mlp.experts.*." + kind) is not { } s || !s.Groups.TryGetValue(kind, out tabOff)) return false;
+        slab = s;
+        return true;
+    }
+
+    // ───────────────────────────── delta dispatches ─────────────────────────────
+
+    /// <summary>
+    /// Dense site: <c>y[t, :] (+)= (alpha / rank) A (B x[t, :])</c> for the <paramref name="rows"/> rows of <paramref name="x"/> ([rows, inDim], activation type). <paramref name="mode"/> 0 accumulates into
+    /// <paramref name="y"/>, 1 overwrites it (the router delta buffer). No-op when the adapter has no entry for (<paramref name="ip"/>, <paramref name="site"/>).
+    /// </summary>
+    private void LoraDense(int slotIx, int ip, string site, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int rows, int inDim, int outDim, uint mode = 0)
+    {
+        if (!LoraDenseSite(slotIx, ip, site, out var slab, out int unit)) return;
+        var vk = _lora!;
+        var kb = Kernel("lorab" + TmpKey, "inkling2_lora_b" + TmpName, 6, 8);
+        Run(kb, 1u << 5, [(uint)inDim, (uint)vk.Rank, (uint)rows, vk.FormatCode, 0u, (uint)unit, 0u, 1u], (uint)vk.Rank, (uint)rows, 1, x, _dummy, _dummy, slab.Units, slab.B, _loraTmp!);
+        var ka = Kernel("loraa" + TmpKey, "inkling2_lora_a" + TmpName, 6, 9);
+        Run(ka, 1u << 5, [(uint)outDim, (uint)vk.Rank, (uint)rows, vk.FormatCode, mode, (uint)unit, 0u, (uint)outDim, 0u], (uint)((outDim + 63) / 64), (uint)rows, 1, _loraTmp!, _dummy, _dummy, slab.Units, slab.A, y);
+        LoraDenseDispatches += 2;
+    }
+
+    /// <summary>
+    /// Expert group: for each of the <paramref name="rows"/> (token, slot) rows the routed expert (<c>_sel</c>) picks its factors; <c>y[row, yOff + m] = (alpha / rank) A_e (B_e x[row / xDiv])</c>, zero for an expert
+    /// the adapter does not target. With <paramref name="slab"/> null the columns are zero-filled (the half of the fused row whose projection the adapter does not adapt).
+    /// </summary>
+    private void LoraExpert(VulkanInkling2LoraAdapter.LayerSlab? slab, int tabOff, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int rows, int inDim, int outDim, int xDiv, int yStride, int yOff)
+    {
+        var vk = _lora!;
+        var ka = Kernel("loraa" + TmpKey, "inkling2_lora_a" + TmpName, 6, 9);
+        if (slab is null)
+        {
+            Run(ka, 1u << 5, [(uint)outDim, (uint)vk.Rank, (uint)rows, vk.FormatCode, 3u, 0u, 0u, (uint)yStride, (uint)yOff], (uint)((outDim + 63) / 64), (uint)rows, 1, _loraTmp!, _dummy, _dummy, _dummy, _dummy, y);
+            return;
+        }
+        var kb = Kernel("lorab" + TmpKey, "inkling2_lora_b" + TmpName, 6, 8);
+        Run(kb, 1u << 5, [(uint)inDim, (uint)vk.Rank, (uint)rows, vk.FormatCode, 1u, 0u, (uint)tabOff, (uint)xDiv], (uint)vk.Rank, (uint)rows, 1, x, _sel, slab.Tab, slab.Units, slab.B, _loraTmp!);
+        Run(ka, 1u << 5, [(uint)outDim, (uint)vk.Rank, (uint)rows, vk.FormatCode, 2u, 0u, (uint)tabOff, (uint)yStride, (uint)yOff], (uint)((outDim + 63) / 64), (uint)rows, 1, _loraTmp!, _sel, slab.Tab, slab.Units, slab.A, y);
+        LoraExpertDispatches += 2;
+    }
+}
