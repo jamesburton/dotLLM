@@ -59,6 +59,48 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     }
 
     /// <summary>Every adapted site must exist on that layer kind with the base projection's shape (checked before anything is enqueued).</summary>
+    /// <summary>
+    /// <c>ForwardHead</c> with a LoRA adapter (a <see cref="LayerWindowLoraAdapter"/> over the head's layers, #2143): stages the factors on THIS device as F16 and runs
+    /// the head's layers with the adapter applied, like the whole-model forward.
+    /// </summary>
+    internal ITensor ForwardHead(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache, ILoraAdapter? adapter)
+    {
+        if (adapter is null) return ForwardHead(tokenIds, positions, kvCache);
+        StageLora(adapter, tokenIds.Length);
+        _lora = adapter;
+        try { return ForwardHead(tokenIds, positions, kvCache); }
+        finally { _lora = null; }
+    }
+
+    /// <summary>Validates the adapter against this model's layers (before any compute).</summary>
+    internal void ValidateHeadAdapter(ILoraAdapter adapter) => ValidateLoraAdapter(adapter);
+
+    private void StageLora(ILoraAdapter adapter, int rows)
+    {
+        _context.MakeCurrent();
+        if (!_kernels.HasLoraDeltaF16)
+            throw new NotSupportedException("CUDA Qwen3.5 hybrid: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
+        ValidateLoraAdapter(adapter);
+        if (!ReferenceEquals(_loraWeights?.Source, adapter))
+        {
+            // Stage first: if it throws the previous adapter's factors are still live.
+            var staged = CudaLoraWeightsF16.Stage(adapter);
+            var old = _loraWeights;
+            _loraWeights = staged;
+            DeviceAllocEpoch++;   // a graph captured ahead baked the old factor pointers
+            old?.Dispose();
+        }
+        long needBytes = (long)rows * adapter.Rank * (LoraTmpBf16 ? sizeof(ushort) : sizeof(float));
+        if (_loraTmp == 0 || _loraTmpBytes < needBytes)
+        {
+            if (_loraTmp != 0) CudaDriverApi.cuMemFree_v2(_loraTmp);
+            _loraTmp = 0; _loraTmpBytes = 0;
+            DeviceAllocEpoch++;
+            CudaDriverApi.cuMemAlloc_v2(out _loraTmp, (nuint)needBytes).ThrowOnError();
+            _loraTmpBytes = needBytes;
+        }
+    }
+
     private void ValidateLoraAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;

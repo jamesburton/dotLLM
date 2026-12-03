@@ -53,8 +53,9 @@ namespace DotLLM.Cuda.Architectures;
 /// device memory is touched.
 /// </para>
 /// <para>
-/// <b>Not yet supported through this split:</b> LoRA adapters and Multi-Token Prediction (MTP) —
-/// both out of scope for #291. A model with an MTP head loads fine (the tail simply never resolves
+/// <b>LoRA (#2143):</b> a runtime adapter is applied on both halves (GPU head: F16 factors staged on the device; CPU tail: host factors through a slice-local layer
+/// window). <b>Not yet supported through this split:</b> Multi-Token Prediction (MTP) —
+/// out of scope for #291. A model with an MTP head loads fine (the tail simply never resolves
 /// the trailing MTP block), but <see cref="IModel.SupportsMtp"/> reports <see langword="false"/>
 /// for the split composition regardless of the checkpoint.
 /// </para>
@@ -171,17 +172,43 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
         => Forward(tokenIds, positions, deviceId, kvCache: null);
 
     /// <inheritdoc/>
-    /// <remarks>The CPU tail of the partial-offload split has no LoRA path (its layer indices are slice-local): a non-null adapter is refused, never dropped (#2097).</remarks>
+    public bool SupportsRuntimeLora => true;
+
+    // The two halves see the adapter through layer windows: the GPU head owns global layers [0, N) (factors staged on the GPU as F16), the CPU tail owns [N, L)
+    // with SLICE-LOCAL indices (factors read from host memory). One adapter, applied on whichever device runs each layer, no copies (#2143).
+    private DotLLM.Core.Lora.ILoraAdapter? _windowsFor;
+    private DotLLM.Core.Lora.LayerWindowLoraAdapter? _headWindow, _tailWindow;
+
+    private (DotLLM.Core.Lora.ILoraAdapter Head, DotLLM.Core.Lora.ILoraAdapter Tail) Windows(DotLLM.Core.Lora.ILoraAdapter adapter)
+    {
+        if (!ReferenceEquals(_windowsFor, adapter))
+        {
+            _headWindow = new DotLLM.Core.Lora.LayerWindowLoraAdapter(adapter, 0, _numGpuLayers);
+            _tailWindow = new DotLLM.Core.Lora.LayerWindowLoraAdapter(adapter, _numGpuLayers, Config.NumLayers - _numGpuLayers);
+            _windowsFor = adapter;
+        }
+        return (_headWindow!, _tailWindow!);
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>Refuses an adapter site on either device that has no hook or a wrong shape, before any compute (neither half has run, so no state is half-advanced).</remarks>
+    public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
+    {
+        var (head, tail) = Windows(adapter);
+        _headModel.ValidateHeadAdapter(head);
+        _tailModel.ValidateTailAdapter(tail);
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>Applies the adapter on both halves (see <see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?)"/>): GPU head layers with F16 factors staged on the device, CPU tail layers with the host factors.</remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
-        => adapter is null
-            ? Forward(tokenIds, positions, deviceId, kvCache)
-            : throw new NotSupportedException("A LoRA adapter is not supported on a GPU/CPU partial-offload split of the Qwen3.5 hybrid; run the model entirely on one device.");
+        => ForwardSplit(tokenIds, positions, deviceId, kvCache, adapter);
 
     /// <inheritdoc/>
     /// <remarks>
-    /// Runs the GPU head (embedding + GPU-resident layers, <see cref="CudaQwen3HybridDenseTransformerModel.ForwardHead"/>),
+    /// Runs the GPU head (embedding + GPU-resident layers, <c>CudaQwen3HybridDenseTransformerModel.ForwardHead</c>),
     /// D2H-transfers the resulting <c>[seqLen, hiddenSize]</c> F32 boundary hidden state, then feeds
-    /// it into the CPU tail (<see cref="Qwen3HybridDenseTransformerModel.ForwardFromHiddenState"/>),
+    /// it into the CPU tail (<c>Qwen3HybridDenseTransformerModel.ForwardFromHiddenState</c>),
     /// which runs its own layers plus the final norm + lm_head. Both halves use their own
     /// model-owned default GDN state when <paramref name="kvCache"/> carries no explicit per-sequence
     /// GDN container — same single-sequence convention <see cref="Qwen3HybridDenseTransformerModel"/>'s
@@ -190,7 +217,17 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache)
+        => ForwardSplit(tokenIds, positions, deviceId, kvCache, adapter: null);
+
+    private ITensor ForwardSplit(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
+                           int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
     {
+        DotLLM.Core.Lora.ILoraAdapter? headAdapter = null, tailAdapter = null;
+        if (adapter is not null)
+        {
+            RequireAdapterAcceptable(adapter);   // both halves, before the head advances any state
+            (headAdapter, tailAdapter) = Windows(adapter);
+        }
         var split = kvCache as Qwen3HybridDenseSplitKvCache;
         if (kvCache is not null && split is null)
             throw new ArgumentException(
@@ -202,14 +239,14 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
         if (kvCache is null && positions.Length > 0 && positions[0] == 0)
             ResetSequenceState();
 
-        ITensor boundaryHidden = _headModel.ForwardHead(tokenIds, positions, split?.GpuHandle);
+        ITensor boundaryHidden = _headModel.ForwardHead(tokenIds, positions, split?.GpuHandle, headAdapter);
         try
         {
             unsafe
             {
                 var hiddenSpan = new ReadOnlySpan<float>((void*)boundaryHidden.DataPointer,
                     (int)boundaryHidden.ElementCount);
-                return _tailModel.ForwardFromHiddenState(hiddenSpan, positions, deviceId, split?.CpuCache, gdnState: null);
+                return _tailModel.ForwardFromHiddenState(hiddenSpan, positions, deviceId, split?.CpuCache, gdnState: null, tailAdapter);
             }
         }
         finally
