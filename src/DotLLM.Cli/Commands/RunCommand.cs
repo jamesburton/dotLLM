@@ -607,7 +607,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     throw new NotSupportedException($"--dflash: {model.GetType().Name} cannot drive a DFlash drafter (qwen35 targets on CPU, CUDA or Vulkan only for now).");
                 dflashTarget.AttachDFlashDrafter(settings.DFlash);
             }
-            else if (!settings.NoMtp && (settings.DSpark is not null || model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost))
+            else if (!settings.NoMtp && (settings.DSpark is not null || model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost or DotLLM.Models.Architectures.DSpark.IInkling2DrafterRefusal))
             {
                 // Inkling 2 DSpark drafter (#2039): explicit --dspark is fatal on failure, an auto-detected sibling is logged and ignored.
                 try

@@ -36,15 +36,18 @@ public sealed class LoraNeverSilentlyDroppedTests
     /// <summary>The audit result: every concrete model that APPLIES a runtime adapter. Everything else must refuse.</summary>
     private static readonly string[] Appliers =
     [
+        "CudaInkling2TransformerModel",
         "CudaQwen3HybridDenseTransformerModel",
         "CudaQwen3MoeHybridTransformerModel",
         "CudaTransformerModel",
         "HybridTransformerModel",
+        "Inkling2TransformerModel",
         "Lfm2MoeTransformerModel",
         "Qwen3HybridDenseTransformerModel",
         "Qwen3MoeHybridTransformerModel",
         "Qwen4ExpTransformerModel",
         "TransformerModel",
+        "VulkanInkling2TransformerModel",
         "VulkanQwen3HybridDenseTransformerModel",
         "VulkanQwen3MoeHybridTransformerModel",
         "VulkanTransformerModel",

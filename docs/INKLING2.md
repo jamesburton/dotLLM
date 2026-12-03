@@ -963,3 +963,52 @@ On the passage four classes (embed, norm, convin, kvc) each reproduce nearly the
 Noise control (the noise touches exactly the elements each store just wrote, one fresh draw per store per sequence; an earlier version re-noised stale rows and compounded, its numbers were discarded and the ensemble re-run): random relative perturbations of +-2^-11 (the F16 rounding size) on every store, 8 seeds on the passage: 0.85, 1.00, 1.03, 1.70, 4.18, 4.69, 4.94, 5.05 (mean 2.93); +-2^-8 (BF16 size): 3.08, 3.13, 3.39, 3.75, 4.11, 4.58, 4.72, 4.95 (mean 3.96). On wikitext: 2^-11 noise 0.89, 1.01, 1.03, 1.27 and 2^-8 noise 1.41, 1.49 (F16 0.79, BF16 1.31). The real F16 passage figure (4.78) sits inside the F16-size spread, and the BF16 figure (2.11) inside it too; BF16-size noise is on average WORSE than F16-size noise on both corpora, as expected from the format sizes, so the passage ordering F16 4.78 > BF16 2.11 is not a format effect. The loss concentrates in a few rows (row 44 alone has KL 120.6e-3, i.e. 0.95e-3 of the 4.78e-3 mean over 127 rows; the top five rows carry 34%).
 Conclusion: there is no single store to fix. The F16-vs-BF16 difference on the 127 scored passage rows is within the spread of arbitrary sub-1e-3 perturbations (the NVFP4 / Q8_0 digitisation of memory note "quantization digitizes ULP drift"); on the 639-row window and the images F16 is the better format. No narrower fix is proposed, F16 stays the default, no F32 storage is needed, and speed is unaffected (nothing shipped changed). A passage gate at this size cannot separate 16-bit formats; use the wikitext window and noise ensembles for such decisions. The #2084 F16 conv state (PR #2119) is merged as an opt-in measurement switch with the default unchanged; it buys nothing measurable (4.40 against 4.78 is inside the noise above).
 Control `ctrl` (loop controller) is the only class whose F16 storage is nearly free on both corpora (0.02 / 0.07), the one place a narrow switch would not matter either way.
+
+## 17. CUDA forward (issue #2165, epic #2025, LoRA epic #2143)
+
+`CudaInkling2TransformerModel` (+ `.Lora`) + `native/kernels/inkling2.cu` (+ the F16-activation entry points appended to `native/kernels/lora_delta_f16.cu`). The kernels are a close port of the Vulkan shaders (sections 11 and 12c); the host
+mirrors `VulkanInkling2TransformerModel.RecordLayer`. **Status: implemented, build-verified on the Strix dev box, unverified on hardware** (no NVIDIA GPU there): the RTX 3060 runner has not reported. Scope of this port: text prefill + decode with KV,
+`ForwardBatch` (one request), the loop weights, the NVFP4 / Q8_0 expert paths, runtime LoRA on every site (docs/LORA.md). Refused by name on CUDA, never run as something else: image input (#2176) and the MTP/DSpark drafter (#2177).
+
+**Precision (CLAUDE.md rules 1 and 2).** Activations are stored F16 and every kernel accumulates in F32 registers / shared memory, rounding once on store (the Vulkan default since #2075; the largest activation measured is 453 against F16's 65,504, and a
+non-finite logit row throws, as on Vulkan). KV is F16, the conv state BF16 (`DOTLLM_INKLING2_CONV_STATE=f16` is the #2084 arm), the loop controllers BF16 (converted once at load). NVFP4 / Q8_0 / BF16 weights are decoded in registers inside the dot
+products; nothing is expanded to a wider stored copy. F32 on the device is only the GGUF's own F32 weight vectors (norm gains, depth queries, clips, conv taps, router, expert scales: about 34 MB) and the returned logits. The arms that exist only on other
+backends are refused by name, not ignored (`DOTLLM_INKLING2_KV=q8_0`, `DOTLLM_INKLING2_ACT=bf16|f32`, `DOTLLM_INKLING2_CONV_STATE=f32`, `DOTLLM_INKLING2_LOOP_CONTROLLER` other than `bf16`).
+
+**The F32 loop-controller question (epic ruling 2026-11-26: "evaluate 8-bit and F16/BF16 first, bring the data back before keeping F32").** Settled on CPU and Vulkan, and CUDA follows the ruling: section 8 measured the 113.7 MB F32 controllers against Q8_0 (30.2 MB),
+F16 and BF16 (56.8 MB each) with the BF16 conv-state default, mean KL 3.91e-3 / 3.94e-3 / 4.21e-3 / 4.10e-3 and no confident greedy mismatch in any arm: indistinguishable; the user ruled BF16. CUDA stores BF16 (56.8 MB; the host-side narrowing goes through one
+transient native buffer per matrix, never more than one 4608x64 matrix, 0.6 MB). Q8_0 would save a further 26.6 MB and is not wired on CUDA (it would need a Q8_0 GEMV over a 64-row matrix, which the same kernel already is: a one-line follow-up if wanted).
+
+**Kernels** (`native/kernels/inkling2.cu`, PTX committed): `i2_embed`, `i2_rmsnorm`, `i2_gemm_{q8_0,bf16,nvfp4}_{n1,n8}` (a warp per weight row, 1 or 8 token columns, F16 or F32 output), `i2_mix` (depth mix, F32 or BF16 queries),
+`i2_ctrl_in` / `i2_ctrl_out`, `i2_conv` (4-tap short conv, carried BF16/F16 state, **in-batch history rounded through the state format** so an N-row forward equals N single-row forwards, #2039), `i2_qkprep` (clips, tau, K/V store), `i2_attn`
+(16 lanes per key, online softmax with the sink, relative bias, ring or linear KV, 3:1 GQA), `i2_route` (router + top-k on the device), `i2_moe_gate_up_{q8_0,nvfp4}` (scale, LoRA delta, SITU), `i2_moe_down_{q8_0,nvfp4}` (scale, LoRA delta, routing-weighted
+sum), `i2_softcap`, `i2_zero`. The LoRA entry points (`lora_delta_{b_reduce,a_apply}_f16_h`, `..._ix_h`) are in `lora_delta_f16.cu`; the two F32-activation kernels there are byte-identical in the regenerated PTX.
+
+**VRAM per component (RTX 3060, 12 GB).** From the tensor table of `Inkling-2-Mini-NVFP4.gguf` (the plan is `CudaInkling2TransformerModel.PlanComponents`, asserted by `CudaInkling2CpuTests`; chunk 128):
+
+| component | bytes (MiB) |
+|---|---|
+| embedding + LM head (Q8_0, padded vocabulary 201,024, both uploaded whole) | 939 |
+| attention / gate / sink / relative / conv projections (Q8_0) | 655 |
+| routed-expert banks (layers 0-19 NVFP4 about 11.5 GB, layers 20-23 Q8_0 about 4.3 GB) | 15,066 |
+| F32 weight vectors | 32 |
+| loop controllers (BF16) | 54 |
+| activation scratch (F16, chunk 128, incl. the routing ids) | about 25 |
+| local KV rings (40 slots x 1152 positions) | 180 |
+| global KV (8 slots x 1024 positions, grows by doubling; 32 KiB per token) | 32 |
+| short-conv state | 2 |
+| logits (one row, F32) | 0.8 |
+| **total** | **about 17,000** (17.8 GB) |
+
+**The full model does not fit a 12 GB card.** Without the routed experts the model is about 2.0 GB, so the experts are the whole problem. The load is admitted ONCE against free VRAM before the first upload (`CudaAdmission.EnsureFits`, minus the 256 MiB reserve) and
+refused by name with this table; it never spills (under WDDM an over-large `cuMemAlloc` is silently backed by shared system memory and every kernel then reads over PCIe). Expert offload / streaming for 12 GB cards is issue #2178; until then the full model needs a
+card with about 18 GB or the CPU / Vulkan backend. The synthetic fixtures of the CUDA tests are a few hundred KB and fit anything.
+
+**Weight load route.** mmap'd GGUF -> `cuMemcpyHtoD` per tensor (the existing CUDA loader route; `DOTLLM_CUDA_PINNED_UPLOAD=1` is the optional staged route). CLAUDE.md rule 3 (direct disk -> device) names DirectStorage-into-CUDA external memory for discrete
+GPUs on Windows; that route does not exist for CUDA in this tree, so this is a driver-staged host bounce of exactly the weight bytes (about 17.6 GB for the full file), a gap recorded here and not widened.
+
+**Not tuned.** Correctness first: expert kernels run one warp per (row, token-slot pair), so a prefill chunk re-reads an expert's weights once per routed pair (the same shape as Vulkan section 11); decode attention has `n_kv_heads` blocks per token (no split-KV);
+no CUDA graph (about 1,900 launches per decoded token); no dp4a / MMQ. All tracked in #2179. No performance number is claimed.
+
+**Tests** (RTX 3060 runner; build-verified here): `CudaInkling2KernelTests` (op level vs double references with negative controls), `CudaInkling2ModelTests` (end to end vs the CPU model on the synthetic fixture, per layer kind, Q8_0 and NVFP4 banks, prefill, chunked, decode through a
+wrapping ring, chunk and row invariance, `ForwardBatch`, refusals, admission, mutants), `CudaInkling2LoraTests` (every site, any rank, merged weights, BF16 / F32 tmp, identity, mutants), and the GPU-free `CudaInkling2CpuTests`.

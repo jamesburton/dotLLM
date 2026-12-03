@@ -34,6 +34,32 @@ public static unsafe class PeftAdapterLoader
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <summary>
+    /// Inkling 2 (<c>thinkingmachines/Inkling-2-Mini</c>) LoRA tensors (#2143): the text model lives under <c>model.llm</c> with its own module names. Dense modules map to the runtime site names of
+    /// <see cref="Inkling2Lora"/> (<c>wq_du</c> to <c>q_proj</c>, <c>wk_dv</c> to <c>k_proj</c>, <c>wv_dv</c> to <c>v_proj</c>, <c>wo_ud</c> to <c>o_proj</c>, <c>wr_du</c> to <c>rel_proj</c>,
+    /// <c>k_sconv.weight_proj</c> / <c>v_sconv.weight_proj</c> to <c>k_conv_proj</c> / <c>v_conv_proj</c>); <c>gate_attn</c>, <c>attn_sink_proj</c> and the router <c>mlp.gate</c> keep their names;
+    /// loop controllers keep <c>controllers.{attn,k,v,mlp}.{down,gain,forget}_weight</c>; per-expert modules are <c>mlp.experts.{j}.{gate,up,down}_proj</c>. The fused 3-D expert parameters
+    /// (<c>w13_weight</c> / <c>w2_weight</c>) are not a module and are refused by name (their stacked LoRA layout is not documented), never skipped.
+    /// </summary>
+    private static readonly Regex Inkling2PathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?model\.llm\.layers\.(?<layer>\d+)\.(?<mod>attn\.(?:wq_du|wk_dv|wv_dv|wo_ud|wr_du|gate_attn|attn_sink_proj|k_sconv\.weight_proj|v_sconv\.weight_proj)|mlp\.gate|controllers\.(?:attn|k|v|mlp)\.(?:down|gain|forget)_weight|mlp\.experts\.\d+\.(?:gate|up|down)_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>The runtime site name of an Inkling 2 PEFT module path (the <c>mod</c> group of <see cref="Inkling2PathRegex"/>).</summary>
+    internal static string Inkling2SiteName(string mod) => mod switch
+    {
+        "attn.wq_du" => "q_proj",
+        "attn.wk_dv" => "k_proj",
+        "attn.wv_dv" => "v_proj",
+        "attn.wo_ud" => "o_proj",
+        "attn.wr_du" => "rel_proj",
+        "attn.gate_attn" => "gate_attn",
+        "attn.attn_sink_proj" => "attn_sink_proj",
+        "attn.k_sconv.weight_proj" => "k_conv_proj",
+        "attn.v_sconv.weight_proj" => "v_conv_proj",
+        _ => mod,   // mlp.gate, controllers.*, mlp.experts.{j}.*
+    };
+
+    /// <summary>
     /// DiffusionGemma's <c>decoder.self_conditioning.{gate,up,down}_proj</c> LoRA tensors —
     /// the model-level self-conditioning module (runs once per forward, not inside the
     /// per-layer loop, so it has no real transformer layer index). Matched separately from
@@ -212,6 +238,19 @@ public static unsafe class PeftAdapterLoader
                 region = match.Groups["enc"].Success ? LoraRegion.Encoder
                     : match.Groups["dec"].Success ? LoraRegion.Decoder
                     : LoraRegion.Any;
+            }
+            else if (Inkling2PathRegex.Match(tensor.Name) is { Success: true } inkMatch)
+            {
+                layer = int.Parse(inkMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                proj = Inkling2SiteName(inkMatch.Groups["mod"].Value);
+                which = inkMatch.Groups["which"].Value;
+                region = LoraRegion.Any;
+            }
+            else if (tensor.Name.Contains(".mlp.experts.w13_weight", StringComparison.Ordinal) || tensor.Name.Contains(".mlp.experts.w2_weight", StringComparison.Ordinal))
+            {
+                throw new NotSupportedException(
+                    $"PEFT tensor '{tensor.Name}' adapts Inkling 2's fused 3-D expert parameter (w13_weight / w2_weight); its stacked LoRA layout is not documented, so the adapter is refused rather than half applied. "
+                    + "Train the experts as per-expert modules (mlp.experts.{j}.{gate,up,down}_proj).");
             }
             else if (ParamWrapperExpertPathRegex.Match(tensor.Name) is { Success: true } wrapperMatch)
             {

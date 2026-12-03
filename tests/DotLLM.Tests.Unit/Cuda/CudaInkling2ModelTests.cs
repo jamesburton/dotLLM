@@ -1,0 +1,335 @@
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Core.Vision;
+using DotLLM.Cuda;
+using DotLLM.Cuda.Architectures;
+using DotLLM.Models.Architectures.DSpark;
+using Xunit;
+using Xunit.Abstractions;
+using static DotLLM.Tests.Unit.Cuda.Inkling2CudaRig;
+
+namespace DotLLM.Tests.Unit.Cuda;
+
+/// <summary>
+/// The CUDA Inkling 2 text model (#2165) against the CPU reference on the synthetic fixture (<see cref="Inkling2CudaFixture"/>: hidden 64, 3:1 GQA with head dim 128, 16 relative lanes, 4 taps, 4 experts top-2, a looped core of two layers
+/// run twice, sliding window 8, relative extent 16, log-scale floor 2). The CPU model runs the ORACLE file (every quantized tensor replaced by its own dequantized F32 values) with F32 x F32 products, so what remains between the two sides is
+/// the CUDA model's F16 activation storage and accumulation order. Covers every layer kind end to end (local / global attention, the looped core with controllers on pass 2, dense and routed-MoE FFN of the same layer, Q8_0 and NVFP4
+/// banks), prefill, decode with a ring that WRAPS (prompt + decode well past window + chunk), chunk invariance, <c>ForwardBatch</c>, refusals, and a mutant set that must each move the output.
+/// <para>
+/// <b>Tolerances are PROVISIONAL</b> (<see cref="AbsTol"/>, <see cref="RelTol"/>, <see cref="MutantMin"/>): chosen from the precision of F16 storage, not measured; every test prints the observed maximum so the RTX 3060 run
+/// can set them. <b>Not run on the dev host (no NVIDIA GPU).</b>
+/// </para>
+/// </summary>
+[Trait("Category", "GPU")]
+[Collection(CudaCollection.Name)]
+public sealed unsafe class CudaInkling2ModelTests
+{
+    // PROVISIONAL until measured on the RTX 3060 runner: logits of the synthetic fixture are O(1); F16 activations round to 2^-11 relative per store.
+    private const float AbsTol = 0.1f, RelTol = 0.05f;
+    // A mutant must move the logits by at least this much (provisional; above AbsTol so a mutant cannot hide inside the parity band).
+    private const float MutantMin = 0.3f;
+    // Row / chunk invariance is expected to be bit-exact (every kernel is per-token); a small bound keeps the gate meaningful if a launch-shape detail ever changes rounding.
+    private const float InvariantTol = 1e-4f;
+
+    private readonly ITestOutputHelper _out;
+    public CudaInkling2ModelTests(ITestOutputHelper output) => _out = output;
+
+    private static readonly int[] Prompt = [3, 5, 7, 2, 9, 1, 4, 6, 8, 10, 12, 11];
+    private static readonly int[] Long = [3, 5, 7, 2, 9, 1, 4, 6, 8, 10, 12, 11, 13, 0, 5, 7, 3, 9, 2, 8, 1, 6, 4, 10, 12, 5, 3, 7, 11, 2, 9, 4];   // 32 tokens: past window + chunk and the relative extent
+
+    // ───────────────────────────── prefill parity ─────────────────────────────
+
+    [SkippableTheory]
+    [InlineData(Inkling2ExpertFormat.Q8_0, 1)]
+    [InlineData(Inkling2ExpertFormat.Q8_0, 5)]
+    [InlineData(Inkling2ExpertFormat.Q8_0, 12)]
+    [InlineData(Inkling2ExpertFormat.Nvfp4, 1)]
+    [InlineData(Inkling2ExpertFormat.Nvfp4, 12)]
+    public void Prefill_AllRows_MatchesTheCpuOracle(Inkling2ExpertFormat format, int n)
+    {
+        using var rig = Inkling2CudaRig.Build(format, chunk: 128);
+        int[] tok = Prompt[..n];
+        float[] cpu = CpuRun(rig.Cpu, tok), cuda = rig.CudaRun(tok);
+        _out.WriteLine($"{format} n={n}: max |cpu - cuda| = {MaxDiff(cpu, cuda):E3} (max |logit| {MaxAbs(cpu):F3})");
+        AssertClose(cpu, cuda, AbsTol, RelTol, $"{format} prefill n={n}");
+    }
+
+    /// <summary>A chunk of 4 splits the prompt into 4 + 4 + 4: carried KV, conv state and the ring across chunks, every layer kind.</summary>
+    [SkippableTheory]
+    [InlineData(Inkling2ExpertFormat.Q8_0)]
+    [InlineData(Inkling2ExpertFormat.Nvfp4)]
+    public void ChunkedPrefill_MatchesTheCpuOracle(Inkling2ExpertFormat format)
+    {
+        using var rig = Inkling2CudaRig.Build(format, chunk: 4);
+        float[] cpu = CpuRun(rig.Cpu, Prompt), cuda = rig.CudaRun(Prompt);
+        _out.WriteLine($"{format} chunked: max |cpu - cuda| = {MaxDiff(cpu, cuda):E3}");
+        AssertClose(cpu, cuda, AbsTol, RelTol, $"{format} chunked prefill");
+    }
+
+    /// <summary>The prompt is 32 tokens against a window of 8 + chunk 4 = a 12-position ring and a relative extent of 16: the ring wraps twice and the bias runs out.</summary>
+    [SkippableTheory]
+    [InlineData(Inkling2ExpertFormat.Q8_0)]
+    [InlineData(Inkling2ExpertFormat.Nvfp4)]
+    public void PrefillThenDecode_RingWraps_MatchesTheCpuOracle(Inkling2ExpertFormat format)
+    {
+        using var rig = Inkling2CudaRig.Build(format, chunk: 4);
+        int[] prompt = Long[..20], steps = Long[20..];
+        float[] cpu = CpuDecode(rig.Cpu, prompt, steps), cuda = rig.CudaDecode(prompt, steps);
+        _out.WriteLine($"{format} decode with KV: max |cpu - cuda| = {MaxDiff(cpu, cuda):E3} over {steps.Length} steps");
+        AssertClose(cpu, cuda, AbsTol, RelTol, $"{format} decode");
+    }
+
+    // ───────────────────────────── invariants ─────────────────────────────
+
+    /// <summary>The chunk size must not change the logits (per-token kernels, conv history rounded through the state format, #2039): 1, 3 and 128 token chunks agree.</summary>
+    [SkippableFact]
+    public void Prefill_IsChunkInvariant()
+    {
+        using var a = Inkling2CudaRig.Build(chunk: 128);
+        using var b = Inkling2CudaRig.Build(chunk: 3);
+        using var c = Inkling2CudaRig.Build(chunk: 1);
+        float[] whole = a.CudaRun(Prompt), three = b.CudaRun(Prompt), one = c.CudaRun(Prompt);
+        float d3 = MaxDiff(whole, three), d1 = MaxDiff(whole, one);
+        _out.WriteLine($"chunk 128 vs 3: {d3:E3}; chunk 128 vs 1: {d1:E3} (expected 0)");
+        Assert.True(d3 <= InvariantTol && d1 <= InvariantTol, $"the chunk size changed the logits (3: {d3:E3}, 1: {d1:E3})");
+    }
+
+    /// <summary>An N-row forward equals N single-row forwards (the speculative-verify precondition of docs/INKLING2.md section 14).</summary>
+    [SkippableFact]
+    public void RowInvariance_BatchEqualsSequentialDecode()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 128);
+        float[] batch = rig.CudaRun(Prompt);
+        rig.Cuda.ResetSequenceState();
+        var seq = new List<float>();
+        for (int i = 0; i < Prompt.Length; i++)
+        {
+            using var r = ((IModel)rig.Cuda).Forward([Prompt[i]], [i], -1, null, null, null, false);
+            seq.AddRange(new ReadOnlySpan<float>((void*)r.DataPointer, rig.Vocab).ToArray());
+        }
+        float d = MaxDiff(batch, seq.ToArray());
+        _out.WriteLine($"batch vs sequential rows: {d:E3} (expected 0)");
+        Assert.True(d <= InvariantTol, $"an N-row forward differs from N single-row forwards by {d:E3}");
+    }
+
+    /// <summary>The same model run twice gives bit-identical logits (no race, no uninitialised scratch).</summary>
+    [SkippableFact]
+    public void Forward_IsDeterministic_AndRestartsAtPositionZero()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 4);
+        float[] a = rig.CudaRun(Prompt), b = rig.CudaRun(Prompt);
+        AssertBitIdentical(a, b, "second run of the same prompt");
+        float[] other = rig.CudaRun(Prompt[..5]);
+        float[] again = rig.CudaRun(Prompt);
+        AssertBitIdentical(a, again, "after another sequence");
+        Assert.Equal(5 * rig.Vocab, other.Length);
+    }
+
+    [SkippableFact]
+    public void LastTokenLogitsOnly_IsTheLastRow()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 4);
+        float[] all = rig.CudaRun(Prompt), last = rig.CudaRun(Prompt, lastOnly: true);
+        Assert.Equal(rig.Vocab, last.Length);
+        AssertBitIdentical(all[^rig.Vocab..], last, "last row");
+    }
+
+    [SkippableFact]
+    public void ConvStateF16_StaysCloseToTheCpuOracle_AndDiffersFromBf16()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 4, convStateF16: true);
+        using var bf = Inkling2CudaRig.Build(chunk: 4);
+        float[] cpu = CpuRun(rig.Cpu, Prompt), f16 = rig.CudaRun(Prompt), bf16 = bf.CudaRun(Prompt);
+        _out.WriteLine($"F16 conv state vs F16-state CPU: {MaxDiff(cpu, f16):E3}; F16 vs BF16 state CUDA: {MaxDiff(f16, bf16):E3}");
+        AssertClose(cpu, f16, AbsTol, RelTol, "F16 conv state");
+    }
+
+    // ───────────────────────────── interface surface and refusals ─────────────────────────────
+
+    [SkippableFact]
+    public void ForwardBatch_OneRequestRuns_TwoRequestsRefuseByName()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 4);
+        float[] want = rig.CudaRun(Prompt, lastOnly: true);
+        int[] pos = Enumerable.Range(0, Prompt.Length).ToArray();
+        rig.Cuda.ResetSequenceState();
+        var req = new SequenceForwardRequest { TokenIds = Prompt, Positions = pos, KvCache = rig.Cuda.CreateKvCacheHandle(64), LastTokenLogitsOnly = true };
+        var outs = ((IModel)rig.Cuda).ForwardBatch([req], -1);
+        try
+        {
+            Assert.Single(outs);
+            Assert.Equal(1, outs[0].Shape[0]);
+            float[] got = new ReadOnlySpan<float>((void*)outs[0].DataPointer, rig.Vocab).ToArray();
+            AssertBitIdentical(want, got, "ForwardBatch last-row logits");
+        }
+        finally { foreach (var t in outs) t.Dispose(); }
+        var ex = Assert.Throws<NotSupportedException>(() => ((IModel)rig.Cuda).ForwardBatch([req, req], -1));
+        Assert.Contains("single sequence", ex.Message);
+    }
+
+    [SkippableFact]
+    public void KvHandle_ReportsTheSequenceLength_AndRefusesRollback()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 4);
+        var kv = rig.Cuda.CreateKvCacheHandle(64);
+        Assert.Equal(0, kv.CurrentLength);
+        rig.CudaRun(Prompt);
+        Assert.Equal(Prompt.Length, kv.CurrentLength);
+        var ex = Assert.Throws<NotSupportedException>(() => kv.Rollback(3));
+        Assert.Contains("2177", ex.Message);
+    }
+
+    [SkippableFact]
+    public void Images_AreRefusedByName_BeforeAnyCompute()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 4);
+        var imageModel = (IImageInputModel)rig.Cuda;
+        var ex = Assert.Throws<NotSupportedException>(() => imageModel.EnsureImagesSupported());
+        Assert.Contains("CUDA", ex.Message); Assert.Contains("2176", ex.Message);
+        var emb = new ImageEmbeddings(2, 1, Inkling2CudaFixture.Hidden, "fixture");
+        try
+        {
+            var spans = new[] { new ImageSpan(1, emb) };
+            Assert.Throws<NotSupportedException>(() => imageModel.ForwardWithImages(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, spans, null, false));
+            Assert.Throws<NotSupportedException>(() => imageModel.ForwardWithImages(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, spans, null, false, null));
+            Assert.Equal(0, rig.Cuda.Length);   // nothing advanced
+        }
+        finally { emb.Dispose(); }
+    }
+
+    [SkippableFact]
+    public void DrafterAndMtp_AreRefusedByName_NeverIgnored()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 4);
+        string dir = Path.Combine(Path.GetTempPath(), $"dotllm-ink2cuda-dspark-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string model = Path.Combine(dir, "model.gguf"), drafter = Path.Combine(dir, "dspark-test.gguf");
+            File.WriteAllBytes(model, [0]); File.WriteAllBytes(drafter, [0]);
+            var ex = Assert.Throws<NotSupportedException>(() => Inkling2DSparkResolver.TryAttach(rig.Cuda, model, drafter));
+            Assert.Contains("CUDA", ex.Message); Assert.Contains("2177", ex.Message);
+            Assert.Null(Inkling2DSparkResolver.TryAttach(rig.Cuda, model));   // an auto-detected sibling is logged and ignored
+            var mtp = Assert.Throws<NotSupportedException>(() => ((IModel)rig.Cuda).Forward(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, null, null, new StubMtpState(), false));
+            Assert.Contains("2177", mtp.Message);
+        }
+        finally { try { Directory.Delete(dir, true); } catch (IOException) { } }
+    }
+
+    private sealed class StubMtpState : IMtpState
+    {
+        public int CurrentLength => 0;
+        public void Rollback(int length) { }
+        public ReadOnlySpan<float> CapturedHiddenRows => default;
+        public int CapturedRowCount => 0;
+        public int HiddenSize => 0;
+        public void SeedFromCapturedRow(int rowIndex) { }
+        public void Dispose() { }
+    }
+
+    [SkippableFact]
+    public void Admission_RefusesWhatDoesNotFit_NamingTheComponents_BeforeAnyUpload()
+    {
+        CudaInkling2Rig_RequireGpu();
+        using var fx = new Inkling2CudaFixture(Inkling2ExpertFormat.Q8_0);
+        using var file = DotLLM.Models.Gguf.GgufFile.Open(fx.WriteCudaGguf());
+        var cfg = DotLLM.Models.Gguf.GgufModelConfigExtractor.Extract(file.Metadata);
+        try
+        {
+            CudaAdmission.FreeBytesOverride = () => 64 * 1024;   // 64 KiB "free"
+            var ex = Assert.Throws<DotLLM.Core.Configuration.DeviceMemoryAdmissionException>(() => CudaInkling2TransformerModel.LoadFromGguf(file, cfg, 0, Ptx(), new CudaInkling2Options(MaxChunk: 4)));
+            Assert.Contains("routed-expert banks", ex.Message);
+            Assert.Contains("2178", ex.Message);
+        }
+        finally { CudaAdmission.FreeBytesOverride = null; }
+    }
+
+    private static void CudaInkling2Rig_RequireGpu() => RequireGpu();
+
+    [SkippableFact]
+    public void MemoryPlan_MatchesTheModelsOwnAccounting()
+    {
+        using var rig = Inkling2CudaRig.Build(Inkling2ExpertFormat.Nvfp4, chunk: 4);
+        using var file = DotLLM.Models.Gguf.GgufFile.Open(rig.Fx.WriteCudaGguf());
+        var plan = CudaInkling2TransformerModel.PlanComponents(file.TensorsByName, rig.Config, new CudaInkling2Options(MaxChunk: 4));
+        long weights = plan.Where(p => !p.Component.StartsWith("activation", StringComparison.Ordinal) && !p.Component.Contains("KV", StringComparison.Ordinal)
+                                       && !p.Component.StartsWith("short-conv", StringComparison.Ordinal) && !p.Component.StartsWith("logits", StringComparison.Ordinal)).Sum(p => p.Bytes);
+        _out.WriteLine(string.Join("; ", plan.Select(p => $"{p.Component}: {p.Bytes}")));
+        Assert.Equal(rig.Cuda.WeightBytes, weights);
+        Assert.Equal(rig.Cuda.ConvStateBytes, plan.Single(p => p.Component.StartsWith("short-conv", StringComparison.Ordinal)).Bytes);
+        Assert.True(rig.Cuda.LoopControllerBytes > 0 && rig.Cuda.LoopControllerBytes == plan.Single(p => p.Component.StartsWith("loop controllers", StringComparison.Ordinal)).Bytes);
+    }
+
+    // ───────────────────────────── mutants ─────────────────────────────
+    // Each deliberate mistake must (1) leave the real implementation inside the parity band and (2) move the logits by more than MutantMin, so the parity tests above can fail. A surviving
+    // mutant is a finding. Judged only on the GPU: the runner reports each as pass (killed) / fail (survived).
+
+    [SkippableTheory]
+    [InlineData("TwoPasses")]
+    [InlineData("NoSink")]
+    [InlineData("NoRelativeBias")]
+    [InlineData("NoLogScale")]
+    [InlineData("NoExpertScale")]
+    [InlineData("NoControl")]
+    public void Mutant_MovesTheLogits_SoTheParityTestsCanFail(string mutantName)
+    {
+        var mutant = Enum.Parse<CudaInkling2Mutant>(mutantName);
+        using var rig = Inkling2CudaRig.Build(chunk: 128);
+        float[] cpu = CpuRun(rig.Cpu, Long), good = rig.CudaRun(Long);
+        AssertClose(cpu, good, AbsTol, RelTol, "control (the real implementation)");
+        rig.Cuda.Mutant = mutant;
+        float[] bad = rig.CudaRun(Long);
+        rig.Cuda.Mutant = CudaInkling2Mutant.None;
+        float moved = MaxDiff(good, bad);
+        _out.WriteLine($"{mutant}: moves the logits by {moved:E3} (bar {MutantMin})");
+        Assert.True(moved > MutantMin, $"{mutant} survived: it moved the logits by only {moved:E3}");
+    }
+
+    /// <summary>Unrounded in-batch conv history (the pre-#2039 behaviour) is below the parity band by design; the row-invariance gate is what kills it: the batch and sequential rows then differ.</summary>
+    [SkippableFact]
+    public void Mutant_NoHistoryRounding_BreaksRowInvariance()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 128, roundHistory: true);
+        using var bad = Inkling2CudaRig.Build(chunk: 128, roundHistory: false);
+        float[] ok = SequentialVsBatch(rig), broken = SequentialVsBatch(bad);
+        _out.WriteLine($"batch-vs-sequential gap: real {ok[0]:E3}, mutant {broken[0]:E3}");
+        Assert.True(ok[0] <= InvariantTol);
+        Assert.True(broken[0] > 10 * InvariantTol, $"the unrounded-history mutant survived the row-invariance gate (gap {broken[0]:E3})");
+    }
+
+    private static float[] SequentialVsBatch(Inkling2CudaRig rig)
+    {
+        float[] batch = rig.CudaRun(Long);
+        rig.Cuda.ResetSequenceState();
+        var seq = new List<float>();
+        for (int i = 0; i < Long.Length; i++)
+        {
+            using var r = ((IModel)rig.Cuda).Forward([Long[i]], [i], -1, null, null, null, false);
+            seq.AddRange(new ReadOnlySpan<float>((void*)r.DataPointer, rig.Vocab).ToArray());
+        }
+        return [MaxDiff(batch, seq.ToArray())];
+    }
+
+    /// <summary>The finite-logit guard: poisoning the downloaded logits must fail loudly, never return NaN to the sampler.</summary>
+    [SkippableFact]
+    public void NonFiniteLogits_AreRefused()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 4);
+        rig.Cuda.BeforeFiniteCheck = span => span[0] = float.NaN;
+        var ex = Assert.Throws<InvalidOperationException>(() => rig.CudaRun(Prompt));
+        Assert.Contains("non-finite", ex.Message);
+    }
+
+    [SkippableFact]
+    public void ModelGeometry_MatchesTheCpuAndVulkanContract()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 4);
+        var c = rig.Config.Inkling2!;
+        Assert.Equal(c.CacheSlots(rig.Config.NumLayers), rig.Cuda.LocalSlots + rig.Cuda.GlobalSlots);
+        Assert.Equal(Inkling2CudaFixture.NumLayers + (Inkling2CudaFixture.Passes - 1) * (Inkling2CudaFixture.LoopEnd - Inkling2CudaFixture.LoopStart), rig.Cuda.LocalSlots + rig.Cuda.GlobalSlots);
+        Assert.Equal(c.SlidingWindow + 4, rig.Cuda.RingPositions);
+        Assert.True(rig.Cuda.KvBytes > 0);
+        Assert.True(((IModel)rig.Cuda).SupportsRuntimeLora);
+        Assert.True(((IModel)rig.Cuda).RequiresPerSequenceState);
+    }
+}

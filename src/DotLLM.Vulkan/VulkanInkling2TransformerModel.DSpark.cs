@@ -227,11 +227,11 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
-        => adapter is not null ? throw new NotSupportedException("inkling2 on Vulkan has no LoRA support.") : ForwardCore(tokenIds, positions, deviceId, lastOnly: false, ds: AsState(mtpState));
+        => ForwardCore(tokenIds, positions, deviceId, lastOnly: false, ds: AsState(mtpState), adapter: adapter);
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
-        => adapter is not null ? throw new NotSupportedException("inkling2 on Vulkan has no LoRA support.") : ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly, ds: AsState(mtpState));
+        => ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly, ds: AsState(mtpState), adapter: adapter);
 
     /// <inheritdoc/>
     public int ForwardMtpArgMax(IMtpState state, int tokenId, int position)
