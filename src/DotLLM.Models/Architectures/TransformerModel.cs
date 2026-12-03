@@ -4252,6 +4252,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                     $"LoRA adapter '{adapter.Name}': {nameof(TransformerModel)} has no apply site for these adapter sites: {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")} "
                     + "(shared-expert and other targets are not adapted). The adapter is refused rather than partly applied.");
         }
+        EnsureDoraScales(adapter);   // #2171: the DoRA row-norm pass runs at ADMISSION (server startup, /v1/lora/load, CLI --lora), not in the first request
         _sitesValidated = adapter;
     }
 

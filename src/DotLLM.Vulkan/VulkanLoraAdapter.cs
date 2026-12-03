@@ -116,11 +116,11 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// <summary>Uploads with an explicit factor storage format.</summary>
     public static unsafe VulkanLoraAdapter UploadAs(VulkanDevice device, ILoraAdapter adapter, FactorFormat format, bool packExperts = false)
     {
-        ArgumentNullException.ThrowIfNull(device);
         ArgumentNullException.ThrowIfNull(adapter);
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanLoraAdapter));   // #2171: the lora_delta_*_w16 kernels have no per-output scale yet
+        ArgumentNullException.ThrowIfNull(device);
         if (adapter.Rank <= 0)
             throw new ArgumentException("LoRA adapter rank must be positive.", nameof(adapter));
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanLoraAdapter));   // #2171: the lora_delta_*_w16 kernels have no per-output scale yet
 
         int rank = adapter.Rank;
         float scale = adapter.Alpha / adapter.Rank;

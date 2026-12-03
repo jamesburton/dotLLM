@@ -93,10 +93,18 @@ public sealed unsafe partial class TransformerModel
             throw new LoraNotSupportedException(
                 $"LoRA adapter '{adapter.Name}' is a DoRA adapter and {nameof(TransformerModel)} cannot apply it at: {string.Join("; ", bad.Take(8))}"
                 + $"{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. DoRA runs on dense q/k/v/o and gate/up/down sites over row-decodable base weights "
-                + "(not I2_S / NVFP4, whose per-tensor scale is outside the row); the adapter is refused rather than partly applied.");
+                + "(F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q2_K..Q6_K/IQ4_NL/IQ4_XS; other types, e.g. I2_S / NVFP4 with a per-tensor scale outside the row, are refused); the adapter is refused rather than partly applied.");
     }
 
-    private static bool DoraRowDecodable(QuantizationType qt) => qt is not (QuantizationType.I2_S or QuantizationType.NVFP4);
+    /// <summary>
+    /// Allow-list of base types whose logical weight is exactly what <see cref="Dequantize.ToFloat32"/> decodes from a ROW pointer (verified by the norm-pass kernel
+    /// test). Anything else (I2_S / NVFP4 per-tensor scale outside the row, factorized / LittleBit / ternary-packed formats whose row stride is not defined) is refused at
+    /// admission rather than failing inside the first forward.
+    /// </summary>
+    private static bool DoraRowDecodable(QuantizationType qt) => qt is
+        QuantizationType.F32 or QuantizationType.F16 or QuantizationType.BF16 or QuantizationType.Q8_0 or QuantizationType.Q4_0 or QuantizationType.Q4_1
+        or QuantizationType.Q5_0 or QuantizationType.Q5_1 or QuantizationType.Q2_K or QuantizationType.Q3_K or QuantizationType.Q4_K or QuantizationType.Q5_K
+        or QuantizationType.Q6_K or QuantizationType.IQ4_NL or QuantizationType.IQ4_XS;
 
     /// <summary>Resolves the base weight of a dense site: pointer, storage type, [outputDim, inputDim] and bias (null when none).</summary>
     private bool TryGetDoraBaseSite(int layer, string proj, out nint weight, out QuantizationType qt, out int outputDim, out int inputDim, out float[]? bias)
@@ -123,13 +131,14 @@ public sealed unsafe partial class TransformerModel
         if (!adapter.HasDora) return;
         var concrete = LoraAdapter.AsConcrete(adapter)
             ?? throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' is a DoRA adapter of an unknown implementation ({adapter.GetType().Name}); only the loaded {nameof(LoraAdapter)} (optionally scaled) can be admitted.");
-        int scaleBits = BitConverter.SingleToInt32Bits(adapter.Alpha / adapter.Rank);
-        if (_doraScales.TryGetValue(concrete, out var hit) && hit.ByScaleBits.ContainsKey(scaleBits)) return;
-        lock (_doraLock)
+        int scaleBits = LoraAdapterMath.ScaleKey(adapter);
+        lock (_doraLock)   // every read of ByScaleBits is under the lock: admission can run on a server thread while another request forwards
         {
             var entry = _doraScales.GetOrCreateValue(concrete);
             if (entry.ByScaleBits.ContainsKey(scaleBits)) return;
-            entry.ByScaleBits[scaleBits] = BuildDoraScales(adapter);
+            var set = BuildDoraScales(adapter);
+            entry.ByScaleBits[scaleBits] = set;
+            Console.Error.WriteLine($"[dora] '{adapter.Name}': row-norm pass {set.BuildMilliseconds:F0} ms over {set.ElementsStreamed:N0} weight elements, {set.StoredBytes:N0} B of F16 g");
         }
     }
 
@@ -137,7 +146,6 @@ public sealed unsafe partial class TransformerModel
     {
         var set = new DoraScaleSet();
         long t0 = Stopwatch.GetTimestamp();
-        float scale = adapter.Alpha / adapter.Rank;
         float* norms = null;
         int normsCap = 0;
         try
@@ -157,7 +165,7 @@ public sealed unsafe partial class TransformerModel
                     normsCap = outDim;
                 }
                 DoraScale.ComputeRowNorms((byte*)wPtr, qt, outDim, inDim, (void*)w.AHandle, w.ResolvedAWeightDType, (void*)w.BHandle, w.WeightDType,
-                                          adapter.Rank, scale, norms, _threadPool);
+                                          LoraAdapterMath.SiteRank(adapter, in w), LoraAdapterMath.SiteScale(adapter, in w), norms, _threadPool);
 
                 var g = (Half*)NativeMemory.AlignedAlloc((nuint)(outDim * sizeof(ushort)), 64);
                 set.G[(layer, proj)] = (nint)g;     // owned by the set from here on (freed even if a row below throws)
@@ -199,10 +207,17 @@ public sealed unsafe partial class TransformerModel
         var adapter = _currentAdapter;
         if (adapter is null || !adapter.HasDora) return;
         var concrete = LoraAdapter.AsConcrete(adapter)!;
-        if (!_doraScales.TryGetValue(concrete, out var entry)
-            || !entry.ByScaleBits.TryGetValue(BitConverter.SingleToInt32Bits(adapter.Alpha / adapter.Rank), out var set)
-            || !set.G.TryGetValue((layer, projName), out nint gPtr))
-            return;   // this adapter has no DoRA entry at this site (a plain-LoRA site in a mixed adapter cannot exist: the loader requires all-or-none)
+        if (adapter.GetLayerWeights(layer, projName) is null) return;   // the adapter does not target this site: nothing to scale
+        DoraScaleSet? set = null;
+        nint gPtr = 0;
+        lock (_doraLock)
+        {
+            if (_doraScales.TryGetValue(concrete, out var entry) && entry.ByScaleBits.TryGetValue(LoraAdapterMath.ScaleKey(adapter), out set))
+                set.G.TryGetValue((layer, projName), out gPtr);
+        }
+        if (gPtr == 0)
+            throw new InvalidOperationException(
+                $"DoRA adapter '{adapter.Name}' targets layer {layer} '{projName}' but no g vector was built for it: the delta would run without its magnitude scale (admission skipped or the norm pass missed the site).");
 
         TryGetDoraBaseSite(layer, projName, out _, out _, out _, out _, out float[]? bias);
         float[] gBuf = ArrayPool<float>.Shared.Rent(outputDim);
@@ -228,6 +243,20 @@ public sealed unsafe partial class TransformerModel
         {
             ArrayPool<float>.Shared.Return(gBuf);
             if (cbBuf is not null) ArrayPool<float>.Shared.Return(cbBuf);
+        }
+    }
+
+    /// <summary>The stored F16 <c>g</c> of one site (built at admission), or null when none exists. Test/diagnostic seam (bit-exact comparison of two models).</summary>
+    internal Half[]? DoraScalesOf(ILoraAdapter adapter, int layer, string proj)
+    {
+        var concrete = LoraAdapter.AsConcrete(adapter);
+        if (concrete is null) return null;
+        lock (_doraLock)
+        {
+            if (!_doraScales.TryGetValue(concrete, out var entry) || !entry.ByScaleBits.TryGetValue(LoraAdapterMath.ScaleKey(adapter), out var set)
+                || !set.G.TryGetValue((layer, proj), out nint g)) return null;
+            if (!TryGetDoraBaseSite(layer, proj, out _, out _, out int outDim, out _, out _)) return null;
+            return new ReadOnlySpan<Half>((Half*)g, outDim).ToArray();
         }
     }
 

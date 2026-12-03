@@ -94,6 +94,22 @@ json.dump({"tokens": ids[0].tolist(), "base_logits": base_logits.ravel().tolist(
            "vocab": 40, "torch": torch.__version__, "peft": __import__("peft").__version__,
            "max_abs_dora_vs_base": float(np.abs(dora_logits - base_logits).max())}, open(os.path.join(out, "oracle.json"), "w"))
 print("max |dora - base| =", np.abs(dora_logits - base_logits).max())
-# *.safetensors is git-ignored in this repo: the committed copies are the same bytes named *.st.bin (the tests materialise adapter_model.safetensors in a temp dir).
-os.replace(os.path.join(out, "model.safetensors"), os.path.join(out, "model.st.bin"))
-os.replace(os.path.join(out, "adapter", "adapter_model.safetensors"), os.path.join(out, "adapter", "adapter_model.st.bin"))
+# Weights are never committed (not even renamed): the tiny tensors go into fixture.json (shortest-round-trip float32 text, like the LittleBit fixtures)
+# and the test rebuilds the safetensors files with SafetensorsFixtureBuilder at run time.
+from safetensors import safe_open
+
+
+def dump(path):
+    items = []
+    with safe_open(path, "pt") as f:
+        for k in sorted(f.keys()):
+            a = f.get_tensor(k).numpy().astype(np.float32)
+            assert a.dtype == np.float32
+            items.append({"name": k, "shape": list(a.shape), "data": [float(str(np.float32(x))) for x in a.ravel()]})
+    return items
+
+
+json.dump({"model": dump(os.path.join(out, "model.safetensors")),
+           "adapter": dump(os.path.join(out, "adapter", "adapter_model.safetensors")),
+           "adapter_config": json.load(open(os.path.join(out, "adapter", "adapter_config.json")))},
+          open(os.path.join(out, "fixture.json"), "w"), separators=(",", ":"))

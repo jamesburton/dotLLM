@@ -75,6 +75,21 @@ public sealed class DoraLoraMergedOracleTests : IDisposable
         public readonly Dictionary<string, float[]> Other = [];           // embeddings, norms, output
         public readonly Dictionary<(int, string), (float[] A, float[] B, float[] M)> Adapter = [];   // A [out*rank], B [rank*in], magnitude [out] (set later)
 
+        /// <summary>Same model, but every projection weight replaced by what the kernels decode from its <paramref name="qt"/> storage (an F32 copy of the quantized weights).</summary>
+        public Spec WithDecodedW0(QuantizationType qt)
+        {
+            var c = new Spec();
+            foreach (var (k, v) in Other) c.Other[k] = v;
+            foreach (var (k, v) in Bias) c.Bias[k] = v;
+            foreach (var (k, v) in Adapter) c.Adapter[k] = v;
+            foreach (var ((l, p), w) in W0)
+            {
+                var (o, i) = Dims(p);
+                c.W0[(l, p)] = qt == QuantizationType.F32 ? w : Decode(Quantized(w, o, i, qt), o, i, qt);
+            }
+            return c;
+        }
+
         public static Spec Create(int seed)
         {
             var rng = new Random(seed);
@@ -160,7 +175,7 @@ public sealed class DoraLoraMergedOracleTests : IDisposable
                 if (mergedOverride(l, p) is { } merged)
                     w.AddTensor(n + ".weight", [i, o], (uint)QuantizationType.F32, Bytes(merged));
                 else
-                    w.AddTensor(n + ".weight", [i, o], (uint)qt, qt == QuantizationType.F32 ? Bytes(s.W0[(l, p)]) : Quantized(s.W0[(l, p)], o, i, qt));
+                    w.AddTensor(n + ".weight", [i, o], (uint)qt, qt == QuantizationType.F32 ? Bytes(s.W0[(l, p)]) : qt == QuantizationType.Q2_0 ? new byte[Dequantize.RowByteSize(i, qt) * o] : Quantized(s.W0[(l, p)], o, i, qt));
                 w.AddTensor(n + ".bias", [o], (uint)QuantizationType.F32, Bytes(s.Bias[(l, p)]));
             }
         }
@@ -251,32 +266,45 @@ public sealed class DoraLoraMergedOracleTests : IDisposable
 
     [Theory]
     [MemberData(nameof(BaseTypes))]
-    public void Forward_OnAQuantizedBaseWithBiases_MatchesAnExplicitlyMergedF32Model(QuantizationType qt)
+    public void Forward_OnAQuantizedBase_HasTheSameGAsAnF32CopyOfItsDecodedWeights_AndMatchesTheMergedOracle(QuantizationType qt)
     {
         var s = Spec.Create(2171);
-
-        // DoRA arm.
         var mergedDora = Merge(s, qt, dora: true);   // also fills the magnitude vectors
+        using var dora = BuildAdapter(s, dora: true);
+
+        // The quantized model.
+        var (q, _) = Load(WriteGguf(s, qt, (_, _) => null, "dora-base-" + qt));
+        float[] quantLogits = Logits(q, dora);
+
+        // 1. g from the quantized weights == g from an F32 GGUF holding exactly the decoded weights, bit for bit (same decode, same arithmetic).
+        var d = s.WithDecodedW0(qt);
+        var (f32Copy, _) = Load(WriteGguf(d, QuantizationType.F32, (_, _) => null, "dora-f32copy-" + qt));
+        float[] f32Logits = Logits(f32Copy, dora);
+        int sitesCompared = 0;
+        foreach (var site in s.Adapter.Keys)
+        {
+            var gq = q.DoraScalesOf(dora, site.Item1, site.Item2);
+            var gf = f32Copy.DoraScalesOf(dora, site.Item1, site.Item2);
+            Assert.NotNull(gq);
+            Assert.True(gq!.AsSpan().SequenceEqual(gf), $"{qt}: g differs at layer {site.Item1} {site.Item2} between the quantized model and its F32 decoded copy");
+            sitesCompared++;
+        }
+        Assert.Equal(Layers * Sites.Length, sitesCompared);
+
+        // 2. DoRA on the F32 copy (no activation quantization) matches the explicit merged-weights oracle tightly.
         var (refModel, _) = Load(WriteGguf(s, qt, mergedDora, "dora-merged-" + qt));
         float[] refLogits = Logits(refModel, null);
-        var (model, _) = Load(WriteGguf(s, qt, (_, _) => null, "dora-base-" + qt));
-        using var dora = BuildAdapter(s, dora: true);
-        float[] ours = Logits(model, dora);
-        float[] baseLogits = Logits(model, null);
+        float err = MaxAbs(f32Logits, refLogits);
+        Assert.True(err < 1e-3f, $"{qt}: DoRA on the decoded F32 copy differs from the merged oracle by {err}");
 
-        // Plain-LoRA arm on the SAME base: the activation-quantization floor of "quantized runtime vs F32 merged".
-        var mergedPlain = Merge(s, qt, dora: false);
-        var (plainRef, _) = Load(WriteGguf(s, qt, mergedPlain, "plain-merged-" + qt));
+        // 3. Information only: the quantized runtime also quantizes ACTIVATIONS inside the base GEMM, so its logits sit a model-level floor away.
+        var (plainRef, _) = Load(WriteGguf(s, qt, Merge(s, qt, dora: false), "plain-merged-" + qt));
         using var plain = BuildAdapter(s, dora: false);
-        float floor = MaxAbs(Logits(model, plain), Logits(plainRef, null));
-        float err = MaxAbs(ours, refLogits);
-        float signal = MaxAbs(ours, baseLogits);
-        float vsPlain = MaxAbs(ours, Logits(model, plain));
-        _output.WriteLine($"{qt}: DoRA vs merged-F32 oracle max |dlogit| = {err:E3}; plain-LoRA floor on this base = {floor:E3}; DoRA effect vs base = {signal:F3}; DoRA vs plain LoRA = {vsPlain:F3}");
-
-        float tol = qt is QuantizationType.F32 or QuantizationType.F16 ? 2e-3f : MathF.Max(4 * floor, 2e-3f);
-        Assert.True(err <= tol, $"{qt}: DoRA differs from the merged oracle by {err} (floor {floor}, tol {tol})");
-        Assert.True(vsPlain > 5 * tol && signal > 5 * tol, $"{qt}: the fixture cannot tell DoRA from plain LoRA (vsPlain {vsPlain}, tol {tol})");
+        float floor = MaxAbs(Logits(q, plain), Logits(plainRef, null));
+        float quantErr = MaxAbs(quantLogits, refLogits);
+        float vsPlain = MaxAbs(f32Logits, Logits(f32Copy, plain));
+        _output.WriteLine($"{qt}: g identical on {sitesCompared} sites; DoRA(F32 copy) vs merged oracle {err:E2}; [info] quantized runtime vs merged {quantErr:E2} (plain-LoRA activation-quant floor {floor:E2}); DoRA vs plain LoRA {vsPlain:F2}");
+        Assert.True(vsPlain > 0.1f, $"{qt}: the fixture cannot tell DoRA from plain LoRA ({vsPlain})");
     }
 
     [Fact]
@@ -301,19 +329,6 @@ public sealed class DoraLoraMergedOracleTests : IDisposable
         Assert.True(new ScaledLoraAdapter(dora, 0.5f).HasDora);
         Assert.False(BuildPlainHasDora(s));
 
-        // Every shipped model but the dense CPU TransformerModel must refuse (never run it as plain LoRA).
-        int checkedModels = 0;
-        foreach (var t in ConcreteModels())
-        {
-            if (t == typeof(TransformerModel)) continue;
-            var m = (IModel)RuntimeHelpers.GetUninitializedObject(t);
-            GC.SuppressFinalize(m);
-            Assert.False(m.SupportsDoraLora, $"{t.Name} claims DoRA support");
-            Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(m, dora));
-            checkedModels++;
-        }
-        Assert.True(checkedModels > 10, $"only {checkedModels} model types enumerated");
-
         // The dense CPU model: refuses expert / MLA-named sites rather than dropping them.
         var (model, _) = Load(WriteGguf(s, QuantizationType.F32, (_, _) => null, "admission"));
         Assert.True(model.SupportsDoraLora);
@@ -326,6 +341,12 @@ public sealed class DoraLoraMergedOracleTests : IDisposable
         var ex = Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(model, expert));
         Assert.Contains("DoRA", ex.Message);
 
+        // A base type the norm pass cannot decode row-wise is refused AT ADMISSION (allow-list), not by an exception inside the first forward.
+        var (q20, _) = Load(WriteGguf(s, QuantizationType.Q2_0, (_, _) => null, "q2_0"));
+        var ex2 = Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(q20, dora));
+        Assert.Contains("DoRA", ex2.Message);
+        Assert.Contains("Q2_0", ex2.Message);
+
         // Composition cannot carry a magnitude.
         var cfg = GgufModelConfigExtractor.Extract(GgufFile.Open(WriteGguf(s, QuantizationType.F32, (_, _) => null, "cfg")).Metadata);
         Assert.Throws<LoraNotSupportedException>(() => LoraComposer.Compose([(dora, 1f)], cfg));
@@ -336,6 +357,76 @@ public sealed class DoraLoraMergedOracleTests : IDisposable
             float* x = stackalloc float[Hidden]; float* y = stackalloc float[Ff];
             Assert.Throws<LoraNotSupportedException>(() => LoraProjection.Apply(dora, 0, "gate_proj", x, y, 1, Hidden, Ff, null));
         }
+    }
+
+    private static readonly string[] ValidatorNames = ["RequireAdapterAcceptable", "ValidateLoraAdapter", "ValidateAdapter"];
+
+    private static void InvokeExpectingDoraRefusal(string what, MethodBase m, object? target, ILoraAdapter adapter)
+    {
+        var ps = m.GetParameters();
+        var args = new object?[ps.Length];
+        for (int i = 0; i < ps.Length; i++)
+            args[i] = typeof(ILoraAdapter).IsAssignableFrom(ps[i].ParameterType) ? adapter : ps[i].ParameterType.IsValueType ? Activator.CreateInstance(ps[i].ParameterType) : null;
+        var ex = Record.Exception(() => m.Invoke(target, args));
+        var inner = ex is TargetInvocationException t ? t.InnerException : ex;
+        Assert.True(inner is LoraNotSupportedException, $"{what}: expected LoraNotSupportedException for a DoRA adapter, got {(inner is null ? "no exception (DoRA would run as plain LoRA)" : inner.GetType().Name + ": " + inner.Message)}");
+        Assert.Contains("DoRA", inner!.Message);
+    }
+
+    /// <summary>
+    /// Each host's OWN validator / uploader (not <see cref="LoraAdmission"/>, whose default would mask a missing per-host check) refuses a DoRA adapter naming DoRA.
+    /// Hosts are enumerated: a model that claims <c>SupportsRuntimeLora</c>, has no recognised validator and is not mapped to the uploader that guards it FAILS here, so a
+    /// LoRA host added later without <c>LoraDora.RequireNone</c> cannot slip through.
+    /// </summary>
+    [Fact]
+    public void EveryLoraHost_RefusesDoraInItsOwnValidatorOrUploader_NamingDora()
+    {
+        var s = Spec.Create(2171);
+        Merge(s, QuantizationType.F32, dora: true);
+        using var dora = BuildAdapter(s, dora: true);
+        const BindingFlags All = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+
+        var assemblies = ConcreteModels().Select(t => t.Assembly).Distinct().ToList();
+        MethodInfo Static(string typeName, string method)
+        {
+            var t = assemblies.SelectMany(a => { try { return a.GetTypes(); } catch (ReflectionTypeLoadException e) { return e.Types.Where(x => x is not null)!; } }).FirstOrDefault(x => x!.Name == typeName);
+            Assert.True(t is not null, $"{typeName} not found");
+            return t!.GetMethods(All).First(m => m.Name == method && m.IsStatic && m.GetParameters().Any(p => typeof(ILoraAdapter).IsAssignableFrom(p.ParameterType)));
+        }
+
+        // Hosts without their own validator method are guarded by a shared validator / uploader named here.
+        var mapped = new Dictionary<string, MethodInfo>
+        {
+            ["HybridTransformerModel"] = Static("CudaLoraWeights", "Stage"),
+            ["Lfm2MoeTransformerModel"] = Static("Lfm2Lora", "Validate"),
+        };
+
+        // The uploaders themselves.
+        foreach (var (type, method) in new[] { ("CudaLoraWeights", "Stage"), ("CudaLoraWeightsF16", "Stage"), ("VulkanLoraAdapter", "UploadAs") })
+            InvokeExpectingDoraRefusal(type + "." + method, Static(type, method), null, dora);
+
+        int hosts = 0;
+        var unguarded = new List<string>();
+        foreach (var t in ConcreteModels())
+        {
+            if (t == typeof(TransformerModel)) continue;   // the one host that APPLIES DoRA (tested end to end)
+            var m = (IModel)RuntimeHelpers.GetUninitializedObject(t);
+            GC.SuppressFinalize(m);
+            bool claims;
+            try { claims = m.SupportsRuntimeLora; } catch (Exception) { claims = true; }   // an uninitialised host that cannot answer is treated as claiming
+            if (!claims) continue;
+            hosts++;
+            var own = t.GetMethods(All).Where(x => !x.IsStatic && ValidatorNames.Contains(x.Name)
+                && x.GetParameters() is [{ } p] && p.ParameterType == typeof(ILoraAdapter)).ToList();
+            if (own.Count > 0)
+                foreach (var v in own) InvokeExpectingDoraRefusal($"{t.Name}.{v.Name}", v, m, dora);
+            else if (mapped.TryGetValue(t.Name, out var guard))
+                InvokeExpectingDoraRefusal($"{t.Name} (via {guard.DeclaringType!.Name}.{guard.Name})", guard, null, dora);
+            else
+                unguarded.Add(t.Name);
+        }
+        Assert.True(hosts >= 11, $"only {hosts} LoRA hosts enumerated");
+        Assert.True(unguarded.Count == 0, "LoRA hosts with no DoRA refusal (add LoraDora.RequireNone to their validator): " + string.Join(", ", unguarded));
     }
 
     private static bool BuildPlainHasDora(Spec s) { using var p = BuildAdapter(s, dora: false); return p.HasDora; }

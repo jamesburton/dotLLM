@@ -64,7 +64,8 @@ public static unsafe class LoraProjection
                 + $"({w.InputDim}x{w.OutputDim}) does not match base projection "
                 + $"({inputDim}x{outputDim}).");
 
-        float scale = adapter.Alpha / adapter.Rank;
+        float scale = LoraAdapterMath.SiteScale(adapter, in w);
+        int rank = LoraAdapterMath.SiteRank(adapter, in w);
 
         // Phase 4d.6 — outer-product stage-2 fast path. At rank=16 with
         // AVX-512 present, the per-token GEMV-then-MultiplyAdd stage 2
@@ -85,7 +86,7 @@ public static unsafe class LoraProjection
         // slower per-token GEMV stage 2 instead — a documented perf-only gap, not a
         // correctness one.
         nint aTransposedHandle = region == LoraRegion.Any
-            ? LoraStage2.EnsureATransposedF32(LoraAdapter.AsConcrete(adapter), layer, projName, in w, adapter.Rank)
+            ? LoraStage2.EnsureATransposedF32(LoraAdapter.AsConcrete(adapter), layer, projName, in w, rank)
             : 0;
 
         // Phase 4d.5 / Gap 2 — fast-path plumbing: when both base and adapter
@@ -105,13 +106,13 @@ public static unsafe class LoraProjection
         {
             LoraDelta.ApplyQ8_0BWithPreQuantX(
                 preQuantX, (byte*)w.BHandle, (void*)w.AHandle, y,
-                seqLen, inputDim, outputDim, adapter.Rank, scale,
+                seqLen, inputDim, outputDim, rank, scale,
                 w.ResolvedAWeightDType, threadPool, aTransposedHandle);
             return;
         }
 
         LoraDelta.Apply((float*)x, (void*)w.BHandle, (void*)w.AHandle, (float*)y,
-                        seqLen, inputDim, outputDim, adapter.Rank, scale,
+                        seqLen, inputDim, outputDim, rank, scale,
                         w.WeightDType, w.ResolvedAWeightDType, aTransposedHandle);
     }
 }
