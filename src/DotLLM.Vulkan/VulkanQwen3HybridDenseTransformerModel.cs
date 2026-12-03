@@ -653,7 +653,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         // Longer prefills pack layers into submissions up to a GPU-time budget (issue #1100; see SubmitSchedule).
         int kvEnd = kvCache is VulkanNemotronHKvCache ? VulkanNemotronHKvCache.PositionsEnd(positions) : seqLen;
         var schedule = BeginSubmitSchedule(seqLen,
-            VulkanPrefillSubmitBudget.AttentionGflops(VulkanPrefillSubmitBudget.EffectiveRows(seqLen), kvEnd, numHeads, headDim));
+            VulkanPrefillSubmitBudget.AttentionGflops(VulkanPrefillSubmitBudget.EffectiveRows(seqLen), kvEnd, numHeads, headDim), slicesMixer: true);
         bool fuse = schedule.Fuse;
         bool open = false;   // a command buffer is currently being recorded (not yet submitted)
         VulkanMtpState? mtpCapture = _mtpHead is not null ? mtpState as VulkanMtpState : null;
@@ -719,12 +719,12 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
 
             if (kinds[layer] == HybridLayerKind.GatedDeltaNet)
             {
-                RecordGdnLayer(cmdBuf, layer, layerBuf.Gdn!.Value, seqLen, eps, gdnCache);
+                RecordGdnLayer(ref cmdBuf, layer, layerBuf.Gdn!.Value, seqLen, eps, gdnCache, sliceProj: true);
             }
             else
             {
-                RecordFullAttnLayer(cmdBuf, layer, layerBuf.Attention!.Value, seqLen, positions,
-                    numHeads, numKvHeads, headDim, kvCache);
+                RecordFullAttnLayer(ref cmdBuf, layer, layerBuf.Attention!.Value, seqLen, positions,
+                    numHeads, numKvHeads, headDim, kvCache, sliceProj: true);
             }
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
 
@@ -1676,12 +1676,15 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
                 }
                 KernelSupport.TransferToComputeBarrier(cmdBuf);
 
+                // The fused batch never slices its mixer (sliceProj stays false, so nothing submits mid-layer there and batchCmd cannot change); its FFN does slice.
+                nint batchCmd = cmdBuf;
                 if (kinds[layer] == HybridLayerKind.GatedDeltaNet)
-                    RecordGdnLayer(cmdBuf, layer, layerBuf.Gdn!.Value, len, eps, gdnCaches[i],
+                    RecordGdnLayer(ref batchCmd, layer, layerBuf.Gdn!.Value, len, eps, gdnCaches[i],
                         projectionsDone: gdnStacked, skipOutProj: gdnStacked);
                 else
-                    RecordFullAttnLayer(cmdBuf, layer, layerBuf.Attention!.Value, len, r.Positions.Span,
+                    RecordFullAttnLayer(ref batchCmd, layer, layerBuf.Attention!.Value, len, r.Positions.Span,
                         numHeads, numKvHeads, headDim, r.KvCache);
+                System.Diagnostics.Debug.Assert(batchCmd == cmdBuf, "the fused batch mixer must not submit mid-layer");
 
                 KernelSupport.ComputeToTransferBarrier(cmdBuf);
                 if (gdnStacked)
@@ -1842,10 +1845,10 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             ProfMark(cmdBuf, VulkanOpProfiler.Cat.Hadamard);
         }
 
-        RecordFfnMatmul(ref cmdBuf, ffn.GateWeight, ffn.GateDeviceQuantType,
+        RecordSlicedMatmul(ref cmdBuf, ffn.GateWeight, ffn.GateDeviceQuantType,
             ffnIn, _state.FfnGate,
             outputDim: ffn.GateOutputDim, inputDim: ffn.GateInputDim, seqLen: seqLen);
-        RecordFfnMatmul(ref cmdBuf, ffn.UpWeight, ffn.UpDeviceQuantType,
+        RecordSlicedMatmul(ref cmdBuf, ffn.UpWeight, ffn.UpDeviceQuantType,
             ffnIn, _state.FfnUp,
             outputDim: ffn.UpOutputDim, inputDim: ffn.UpInputDim, seqLen: seqLen);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
@@ -1888,7 +1891,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             ProfMark(cmdBuf, VulkanOpProfiler.Cat.Hadamard);
         }
 
-        RecordFfnMatmul(ref cmdBuf, ffn.DownWeight, ffn.DownDeviceQuantType,
+        RecordSlicedMatmul(ref cmdBuf, ffn.DownWeight, ffn.DownDeviceQuantType,
             downIn, nio,
             outputDim: ffn.DownOutputDim, inputDim: ffn.DownInputDim, seqLen: seqLen);
         if (_currentLora is not null) ApplyLoraVk(cmdBuf, layer, "down_proj", _state.FfnSilu, nio, seqLen, ffn.DownInputDim, ffn.DownOutputDim);
@@ -1904,8 +1907,8 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     /// <c>Qwen3HybridDenseTransformerModel.ForwardGdnBody</c>.
     /// </summary>
     private void RecordGdnLayer(
-        nint cmdBuf, int absoluteLayerIdx, VulkanQwen3MoeHybridWeights.GdnLayerBuffers gdnW,
-        int seqLen, float eps, VulkanGdnStateCache gdnCache, bool projectionsDone = false, bool skipOutProj = false)
+        ref nint cmdBuf, int absoluteLayerIdx, VulkanQwen3MoeHybridWeights.GdnLayerBuffers gdnW,
+        int seqLen, float eps, VulkanGdnStateCache gdnCache, bool projectionsDone = false, bool skipOutProj = false, bool sliceProj = false)
     {
         // projectionsDone / skipOutProj (#689): the fused batch forward runs the four input projections and the output projection ONCE over
         // the stacked rows of every sequence, and copies this sequence's slices into GdnQkvBuf / GdnZBuf / GdnAlphaBuf / GdnBetaBuf before
@@ -1941,16 +1944,16 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
                 ProfMark(cmdBuf, VulkanOpProfiler.Cat.Hadamard);
             }
 
-            RecordMatmul(cmdBuf, gdnW.QkvWeight, gdnW.QkvDeviceQuantType,
+            RecordMixerMatmul(ref cmdBuf, sliceProj, gdnW.QkvWeight, gdnW.QkvDeviceQuantType,
                 gdnProjIn, _state.GdnQkvBuf,
                 outputDim: gdnW.QkvOutputDim, inputDim: gdnW.QkvInputDim, seqLen: seqLen);
-            RecordMatmul(cmdBuf, gdnW.GateWeight, gdnW.GateDeviceQuantType,
+            RecordMixerMatmul(ref cmdBuf, sliceProj, gdnW.GateWeight, gdnW.GateDeviceQuantType,
                 gdnProjIn, _state.GdnZBuf,
                 outputDim: gdnW.GateOutputDim, inputDim: gdnW.GateInputDim, seqLen: seqLen);
-            RecordMatmul(cmdBuf, gdnW.AlphaWeight, gdnW.AlphaDeviceQuantType,
+            RecordMixerMatmul(ref cmdBuf, sliceProj, gdnW.AlphaWeight, gdnW.AlphaDeviceQuantType,
                 _state.NormOutput, _state.GdnAlphaBuf,
                 outputDim: gdnW.AlphaOutputDim, inputDim: gdnW.AlphaInputDim, seqLen: seqLen);
-            RecordMatmul(cmdBuf, gdnW.BetaWeight, gdnW.BetaDeviceQuantType,
+            RecordMixerMatmul(ref cmdBuf, sliceProj, gdnW.BetaWeight, gdnW.BetaDeviceQuantType,
                 _state.NormOutput, _state.GdnBetaBuf,
                 outputDim: gdnW.BetaOutputDim, inputDim: gdnW.BetaInputDim, seqLen: seqLen);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
@@ -2108,7 +2111,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             ProfMark(cmdBuf, VulkanOpProfiler.Cat.Hadamard);
         }
 
-        RecordMatmul(cmdBuf, gdnW.OutWeight, gdnW.OutDeviceQuantType,
+        RecordMixerMatmul(ref cmdBuf, sliceProj, gdnW.OutWeight, gdnW.OutDeviceQuantType,
             ssmOutIn, _state.NormOutput,
             outputDim: gdnW.OutOutputDim, inputDim: gdnW.OutInputDim, seqLen: seqLen);
         if (_currentLora is not null) ApplyLoraVk(cmdBuf, absoluteLayerIdx, "out_proj", _state.GdnOut, _state.NormOutput, seqLen, gdnW.OutInputDim, gdnW.OutOutputDim);
@@ -2123,9 +2126,9 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     /// head before QK-norm, RoPE and attention.
     /// </summary>
     private void RecordFullAttnLayer(
-        nint cmdBuf, int absoluteLayerIdx, VulkanQwen3MoeHybridWeights.FullAttnLayerBuffers attnW,
+        ref nint cmdBuf, int absoluteLayerIdx, VulkanQwen3MoeHybridWeights.FullAttnLayerBuffers attnW,
         int seqLen, ReadOnlySpan<int> positions,
-        int numHeads, int numKvHeads, int headDim, IKvCache? kvCache)
+        int numHeads, int numKvHeads, int headDim, IKvCache? kvCache, bool sliceProj = false)
     {
         int qElems = numHeads * headDim;
         int qgElems = 2 * qElems;
@@ -2142,7 +2145,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             ProfMark(cmdBuf, VulkanOpProfiler.Cat.Hadamard);
         }
 
-        RecordMatmul(cmdBuf, attnW.QWeight, attnW.QDeviceQuantType,
+        RecordMixerMatmul(ref cmdBuf, sliceProj, attnW.QWeight, attnW.QDeviceQuantType,
             attnProjIn, _state.QGateScratch,
             outputDim: attnW.QOutputDim, inputDim: attnW.QInputDim, seqLen: seqLen);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
@@ -2182,10 +2185,10 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         ProfNote("copy_qgate_deinterleave", m: numHeads, k: headDim, n: seqLen);
 
         // 3. K and V projections.
-        RecordMatmul(cmdBuf, attnW.KWeight, attnW.KDeviceQuantType,
+        RecordMixerMatmul(ref cmdBuf, sliceProj, attnW.KWeight, attnW.KDeviceQuantType,
             attnProjIn, _state.K,
             outputDim: attnW.KOutputDim, inputDim: attnW.KInputDim, seqLen: seqLen);
-        RecordMatmul(cmdBuf, attnW.VWeight, attnW.VDeviceQuantType,
+        RecordMixerMatmul(ref cmdBuf, sliceProj, attnW.VWeight, attnW.VDeviceQuantType,
             attnProjIn, _state.V,
             outputDim: attnW.VOutputDim, inputDim: attnW.VInputDim, seqLen: seqLen);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
@@ -2313,7 +2316,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             ProfMark(cmdBuf, VulkanOpProfiler.Cat.Hadamard);
         }
 
-        RecordMatmul(cmdBuf, attnW.OWeight, attnW.ODeviceQuantType,
+        RecordMixerMatmul(ref cmdBuf, sliceProj, attnW.OWeight, attnW.ODeviceQuantType,
             oProjIn, _state.NormOutput,
             outputDim: attnW.OOutputDim, inputDim: attnW.OInputDim, seqLen: seqLen);
         if (_currentLora is not null) ApplyLoraVk(cmdBuf, absoluteLayerIdx, "o_proj", _state.AttnOutput, _state.NormOutput, seqLen, attnW.OInputDim, attnW.OOutputDim);
@@ -3097,7 +3100,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     }
 
     /// <summary>
-    /// Rows per submission of the untiled PTQ1_0 FFN GEMMs (#2109; <c>DOTLLM_VK_PTQ1_GEMM_ROWS</c>, 0 = never split). Floor 16 so a slice is always on the GEMM route
+    /// Rows per submission of the untiled PTQ1_0 FFN and token-mixer projection GEMMs (#2109, #2123; <c>DOTLLM_VK_PTQ1_GEMM_ROWS</c>, 0 = never split). Floor 16 so a slice is always on the GEMM route
     /// (the multi-column GEMV takes 2..8 rows). A direct all-row forward (perplexity) bypasses the engine's 128-row prefill chunking, and a layer's three untiled
     /// FFN GEMMs over 1024 rows were one 1.5 s submission, at the device-loss threshold.
     /// </summary>
@@ -3105,15 +3108,15 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_PTQ1_GEMM_ROWS"), out int ptq1GemmRows) && ptq1GemmRows >= 0
             ? (ptq1GemmRows == 0 ? 0 : Math.Max(16, ptq1GemmRows)) : Ptq1PrefillPolicy.UntiledGemmSliceRows;
 
-    /// <summary>Test / proof hook: mid-GEMM submissions made so far by <see cref="RecordFfnMatmul"/> (0 = every GEMM stayed one dispatch).</summary>
+    /// <summary>Test / proof hook: mid-GEMM submissions made so far by <see cref="RecordSlicedMatmul"/> (0 = every GEMM stayed one dispatch).</summary>
     internal long Ptq1GemmSliceSubmissions { get; private set; }
 
     /// <summary>
-    /// Records one FFN projection. An untiled PTQ1_0 GEMM over more than <see cref="Ptq1GemmRowsPerSubmit"/> rows is split into token slices, one submission each
+    /// Records one FFN or token-mixer projection. An untiled PTQ1_0 GEMM over more than <see cref="Ptq1GemmRowsPerSubmit"/> rows is split into token slices, one submission each
     /// (submitted, waited on and re-opened between slices; <paramref name="cmdBuf"/> is updated), exactly like the split LM head. Tokens are independent and every
     /// slice runs the arm the WHOLE problem selects, so the result is bit-identical to the unsplit GEMM. Everything else is <see cref="RecordMatmul"/>.
     /// </summary>
-    private void RecordFfnMatmul(ref nint cmdBuf, VulkanDevice.Buffer weights, QuantizationType weightQt,
+    private void RecordSlicedMatmul(ref nint cmdBuf, VulkanDevice.Buffer weights, QuantizationType weightQt,
         VulkanDevice.Buffer input, VulkanDevice.Buffer output, int outputDim, int inputDim, int seqLen)
     {
         int per = weightQt == QuantizationType.PTQ1_0 && _prof is null
@@ -3130,13 +3133,21 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         if (Ptq1PrefillPolicy.WarnsUnslicedMixer(seqLen)) WarnUnslicedMixer(seqLen);
         foreach ((int r0, int len) in Ptq1PrefillPolicy.GemmSlices(seqLen, per))
         {
-            // Submit what is already recorded before the first slice too (the layer's token mixer, or the previous projection's last slice): measured at
-            // 1024 rows the mixer alone is ~0.6 s, so a slice riding in its submission pushed it toward the limit.
+            // Submit what is already recorded before the first slice too (the norm / scan / attention before this projection, or the previous projection's last
+            // slice), so a slice never rides in a submission that already holds other work.
             if (r0 == 0) SubmitAndReopen(ref cmdBuf);
             _kernels.MatMulPTQ1_0Gemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen, tokenBase: r0, tokenCount: len);
             if (r0 + len >= seqLen) break;
             SubmitAndReopen(ref cmdBuf);
         }
+    }
+
+    /// <summary>A token-mixer projection: sliced across submissions like an FFN GEMM when <paramref name="slice"/> (the main forward), else <see cref="RecordMatmul"/>.</summary>
+    private void RecordMixerMatmul(ref nint cmdBuf, bool slice, VulkanDevice.Buffer weights, QuantizationType weightQt,
+        VulkanDevice.Buffer input, VulkanDevice.Buffer output, int outputDim, int inputDim, int seqLen)
+    {
+        if (slice) RecordSlicedMatmul(ref cmdBuf, weights, weightQt, input, output, outputDim, inputDim, seqLen);
+        else RecordMatmul(cmdBuf, weights, weightQt, input, output, outputDim, inputDim, seqLen);
     }
 
     private void SubmitAndReopen(ref nint cmdBuf)

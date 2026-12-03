@@ -390,7 +390,10 @@ public sealed class CudaTransformerMlaLoraTests : IDisposable
         Assert.True(effect > 0.05f * scale, $"{what}: the adapter barely moves the CUDA logits ({effect:E3}); parity would be vacuous");
         Assert.True(applied >= minApplied, $"{what}: the CUDA MLA hook ran {applied} sites, expected at least {minApplied}");
         AssertNear(merged, gpu, MergedRel * scale + 0.01f * effect, $"{what} vs CUDA on merged weights");
-        AssertNear(cpu, gpu, drift * 1.5f + 0.005f * scale + CpuEffectFrac * effect, $"{what} vs CPU with the adapter");
+        // CPU hosts return every prompt row and CUDA the last: both helpers here already take the LAST row (Row(p, Tok.Length - 1) vs Row(p, 0)). Compare the adapter's EFFECT (with minus without), so the F16 drift of the
+        // base model cancels instead of widening the bound.
+        float[] cpuEffect = cpu.Zip(cpuBase, (x, y) => x - y).ToArray(), gpuEffect = gpu.Zip(gpuBase, (x, y) => x - y).ToArray();
+        AssertNear(cpuEffect, gpuEffect, 0.01f * scale + CpuEffectFrac * effect, $"{what} effect vs CPU effect");
         return effect;
     }
 

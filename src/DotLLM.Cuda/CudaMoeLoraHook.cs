@@ -33,6 +33,10 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         SkipNonExpert,
         /// <summary>Drops the router and shared-gate-vector sites only (the pre-#2131 behaviour for them).</summary>
         SkipRouting,
+        /// <summary>Applies the router delta AFTER the top-k selection (to the logits nothing reads any more), so the selection and the routing weights are the base model's (#2143).</summary>
+        RouterAfterTopk,
+        /// <summary>Applies the shared-expert gate delta AFTER the sigmoid (added to the scale instead of the logit) (#2143).</summary>
+        GateAfterSigmoid,
         /// <summary>Applies a non-expert site's delta of the OTHER layer of the pair (<c>layer ^ 1</c>; test fixtures pair 0/1 and 2/3, so the kind matches) (#2121).</summary>
         WrongLayer,
     }
