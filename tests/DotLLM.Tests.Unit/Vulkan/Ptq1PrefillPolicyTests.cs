@@ -132,7 +132,7 @@ public class Ptq1PrefillPolicyTests
     public void GemmSliceCount_IsCeilingDivision(int rows, int per, int expected)
         => Assert.Equal(expected, Ptq1PrefillPolicy.GemmSliceCount(rows, per));
 
-    /// <summary>The slices tile [0, rows) exactly once, in order, none above the cap. Iterates <see cref="Ptq1PrefillPolicy.GemmSlices"/>, the loop RecordFfnMatmul runs.</summary>
+    /// <summary>The slices tile [0, rows) exactly once, in order, none above the cap. Iterates <see cref="Ptq1PrefillPolicy.GemmSlices"/>, the loop RecordSlicedMatmul runs.</summary>
     [Theory]
     [InlineData(1024, 256)]
     [InlineData(1025, 256)]
@@ -161,9 +161,10 @@ public class Ptq1PrefillPolicyTests
 
     [Theory]
     [InlineData(1024, false)]
-    [InlineData(1536, false)]
-    [InlineData(1537, true)]
-    [InlineData(4096, true)]
+    [InlineData(3072, false)]
+    [InlineData(6144, false)]
+    [InlineData(6145, true)]
+    [InlineData(16384, true)]
     public void WarnsUnslicedMixer_AboveTheMixerThreshold(int rows, bool expected)
         => Assert.Equal(expected, Ptq1PrefillPolicy.WarnsUnslicedMixer(rows));
 
