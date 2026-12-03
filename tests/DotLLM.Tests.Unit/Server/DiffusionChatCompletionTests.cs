@@ -179,17 +179,45 @@ public sealed class DiffusionChatCompletionTests : IDisposable
         Assert.DoesNotContain(SynMaskToken, result.GeneratedTokenIds);
     }
 
-    // ───────────────────────── LoRA on the diffusion route (#2108) ─────────────────────────
+    // ───────────────────────── LoRA on the diffusion route (#2108, #2143) ─────────────────────────
+
+    /// <summary>A rank-2 adapter over q_proj / o_proj of every layer of the synthetic checkpoint, large enough to move the greedy canvas.</summary>
+    private static unsafe DotLLM.Core.Lora.LoraAdapter BuildAdapter(string name, int seed, float alpha)
+    {
+        const int rank = 2;
+        var rng = new Random(seed);
+        var adapter = new DotLLM.Core.Lora.LoraAdapter(name, rank, alpha, ["q_proj", "o_proj"]);
+        int qOut = SynHeads * SynHeadDim;
+        for (int layer = 0; layer < SynLayers; layer++)
+        {
+            foreach (var (proj, inDim, outDim) in new[] { ("q_proj", SynHidden, qOut), ("o_proj", qOut, SynHidden) })
+            {
+                nint bh = DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)inDim * rank);
+                nint ah = DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)rank * outDim);
+                var bs = new Span<float>((void*)bh, inDim * rank);
+                var asp = new Span<float>((void*)ah, rank * outDim);
+                for (int i = 0; i < bs.Length; i++) bs[i] = (float)((rng.NextDouble() * 2 - 1) * 0.5);
+                for (int i = 0; i < asp.Length; i++) asp[i] = (float)((rng.NextDouble() * 2 - 1) * 0.5);
+                adapter.AddLayerWeights(layer, proj, new DotLLM.Core.Lora.LoraLayerWeights(ah, bh, inDim, outDim));
+            }
+        }
+        return adapter;
+    }
 
     /// <summary>
-    /// The diffusion route never hands an adapter to the generator, so admitting one would answer from the base model. On the wire (chat completions, streaming and not) a
-    /// request naming a loaded adapter is a 400 with <c>code: lora_not_supported</c>, <c>param: lora_adapter</c>; the same request without one is served (control).
+    /// The diffusion route hands the request's adapter to the generator (#2143; it was a 400 <c>lora_not_supported</c> under #2108 because the
+    /// route dropped the adapter). On the wire (chat completions, streaming and not) a request naming a loaded adapter is served, its text
+    /// is the adapter-applied text (equal to calling the generator with the adapter directly, different from base), and a following plain
+    /// request is byte-identical to the base control (the adapter does not stick to the model).
     /// </summary>
     [Fact]
-    public async Task AdapterRequest_OnTheDiffusionRoute_Is400LoraNotSupported_AndAPlainRequestIsServed()
+    public async Task AdapterRequest_OnTheDiffusionRoute_IsServedWithTheAdapterApplied_AndABaseRequestAfterwardsIsUnchanged()
     {
         using var state = BuildDiffusionServerState(out _);
-        var registry = new DotLLM.Core.Lora.LoraAdapterRegistry((n, _) => new DotLLM.Core.Lora.LoraAdapter(n, rank: 4, alpha: 8f, targetModules: ["q_proj"]));
+        using var adapter = BuildAdapter("style", seed: 7, alpha: 64f);
+        #pragma warning disable IDISP011 // the registry hands back the test-owned adapter; it is disposed by this method
+        var registry = new DotLLM.Core.Lora.LoraAdapterRegistry((n, _) => adapter);
+#pragma warning restore IDISP011
         registry.Load("style", "synthetic");
         state.LoraRegistry = registry;
         state.ChatTemplate = new EchoChatTemplate();   // the chat route needs a template to render the prompt
@@ -209,19 +237,38 @@ public sealed class DiffusionChatCompletionTests : IDisposable
             return ((int)resp.StatusCode, await resp.Content.ReadAsStringAsync());
         }
 
+        static string Content(string body) => System.Text.Json.Nodes.JsonNode.Parse(body)!["choices"]![0]!["message"]!["content"]!.GetValue<string>();
+
         const string Msg = "\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":4";
         var (okStatus, okBody) = await Post("{" + Msg + "}");
         Assert.True(okStatus == 200, $"control: the diffusion route must serve a plain request, got {okStatus}: {okBody}");
+        string baseText = Content(okBody);
 
-        foreach (string extra in new[] { "\"lora_adapter\":\"style\"", "\"lora_adapter\":\"style\",\"stream\":true" })
+        var (aStatus, aBody) = await Post("{" + Msg + ",\"lora_adapter\":\"style\"}");
+        Assert.True(aStatus == 200, $"an adapter request must be served on the diffusion route, got {aStatus}: {aBody}");
+        string adaptedText = Content(aBody);
+
+        // The text equals the generator run directly with the adapter (the route applied it), and differs from base (it was not dropped).
+        var direct = state.DiffusionGenerator!.Generate("user: hello" + (char)10 + "assistant:" + (char)10, targetLength: 4, adapter: adapter);
+        Assert.Equal(direct.Text, adaptedText);
+        Assert.NotEqual(baseText, adaptedText);
+
+        // Streaming carries the adapter too: the concatenated deltas are the adapted text.
+        var (sStatus, sBody) = await Post("{" + Msg + ",\"lora_adapter\":\"style\",\"stream\":true}");
+        Assert.Equal(200, sStatus);
+        var streamed = new System.Text.StringBuilder();
+        foreach (string line in sBody.Split('\n'))
         {
-            var (status, body) = await Post("{" + Msg + "," + extra + "}");
-            Assert.Equal(400, status);
-            var err = System.Text.Json.Nodes.JsonNode.Parse(body)!["error"]!;
-            Assert.Equal("lora_not_supported", err["code"]!.GetValue<string>());
-            Assert.Equal("lora_adapter", err["param"]!.GetValue<string>());
-            Assert.DoesNotContain(" at DotLLM.", body);
+            if (!line.StartsWith("data: ", StringComparison.Ordinal) || line.Contains("[DONE]")) continue;
+            var node = System.Text.Json.Nodes.JsonNode.Parse(line[6..]);
+            streamed.Append(node?["choices"]?[0]?["delta"]?["content"]?.GetValue<string>());
         }
+        Assert.Equal(adaptedText, streamed.ToString());
+
+        // The adapter did not stick: a plain request afterwards is the base control again.
+        var (againStatus, againBody) = await Post("{" + Msg + "}");
+        Assert.Equal(200, againStatus);
+        Assert.Equal(baseText, Content(againBody));
     }
 
     private sealed class EchoChatTemplate : IChatTemplate
