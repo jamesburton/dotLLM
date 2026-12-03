@@ -209,8 +209,8 @@ missing text path, not an image-only omission).
 `adapter.lora.alpha` (llama.cpp's key; a present non-zero value is honoured as is, negative included; absent or 0 = scale 1, as llama.cpp computes `alpha ? scale * alpha / rank : scale`. Deliberate difference: llama.cpp ignores the underscore key
 `adapter.lora_alpha`, we accept it as a fallback, so a rank-r file that has only that key gets scale alpha/rank from us and 1 from llama.cpp), tensors `blk.N.<site>.weight.lora_a [in, rank]` / `.lora_b [rank, out]`, scale `alpha / rank`) verbatim as F16/BF16, and F32 factors are narrowed to F16 at load (precision rule 1; an out-of-range value is refused; `narrowF32ToF16: false` is a measurement control). Site names map `attn_q/k/v/output`,
 `attn_qkv`, `attn_gate` (z), `ssm_alpha/beta`, `ssm_out`, `ffn_gate/up/down`. A PEFT directory still loads through `PeftAdapterLoader`; `--lora` takes either. Every site and
-shape is validated before any compute. An adapter with `v.*` / `mm.*` (vision tower / projector) tensors, or any tensor that is not an adaptable text projection, is refused with a
-message naming it: the image encoder never carries an adapter.
+shape is validated before any compute. An adapter with a tensor that is neither an adaptable text projection nor a vision-tower / projector linear site (see "Vision-tower and projector LoRA" below, #2170) is refused with a
+message naming it; vision sites are applied by the image encoder, not by this text graph.
 
 **Images.** `IImageInputModel.ForwardWithImages(..., adapter)` (`SupportsImageLora`) carries the adapter through the whole image prefill and the decode after it. Image-embedding
 rows run through the same adapted layers as text rows, so they get the delta (llama.cpp applies a context adapter to every row of the text graph; the mmproj encoder is a separate
@@ -239,7 +239,7 @@ the fused gated `q_proj`, so `dotllm run --lora` accepts the real adapter on the
 **Evidence (CPU, Bonsai 2.5 27B PQ2_0-mtp, the real `Ternary-Bonsai-2.5-27B-Uncensored-LoRA` rank-1 adapter, 128 sites, synthetic 6x4 image, 36-token prompt + 4 decode steps,
 teacher-forced on the base run's tokens, `Bonsai25ImageLoraTests`).** A null adapter and a zero-scale adapter are bit-identical to no LoRA (max |dlogit| 0); the real adapter moves the
 distribution (max KL vs base 0.298, max |dlogit| 4.4) and scaling alpha by 2 moves it further (KL 6.5). Mutants, each compared with the correct adapter run: applied twice KL 6.24,
-LoRA skipped on image rows KL 0.157, LoRA skipped on text rows (including the decode after the image) KL 0.124: all detected. An adapter with a vision-tower tensor is refused
+LoRA skipped on image rows KL 0.157, LoRA skipped on text rows (including the decode after the image) KL 0.124: all detected. (Until #2170 an adapter with a vision-tower tensor was refused; it now loads, see below.) A vision-tower tensor that is not a linear site is still refused
 (`GgufLoraAdapterLoaderTests`; the mutant that removes the refusal fails two tests). The engine hand-off is covered by `Generator_PassesTheAdapterToTheImagePrefillAndTheDecodeAfterIt_WhenTheModelAppliesIt`
 (a mutant that drops the adapter on the image prefill fails it). **Vulkan** (same prompt, F16 factors): a null or zero-scale adapter is bit-identical to no LoRA (max |dlogit| 0), the real adapter changes the output (max |dlogit| 4.44), Vulkan-vs-CPU with the
 adapter matches within the existing 3e-3 bound at every stage (image max 6.9e-4, text max 1.9e-4; the adapter effect KL(off||on) agrees between backends, e.g. image stage 0 0.28 vs 0.30), and the
@@ -903,3 +903,42 @@ The `target_modules` list must match the projection names in the model you are
 fine-tuning. For Llama/Mistral/Qwen architectures the seven-projection list above
 covers the full set of learned linear layers; for models that use separate
 `qkv_proj` fused projections, adjust accordingly.
+
+## Vision-tower and projector LoRA (#2170, epic #2143)
+
+An adapter may carry factors for the vision encoder's linears. They are applied at runtime after each base GEMM (`y += (alpha / rank) (x B) A`, before the bias and before the
+activation that follows), never merged, at any rank, with the same F16-factor storage the loaders use for text sites. llama.cpp has no vision LoRA (`convert_lora_to_gguf.py` builds a
+text model arch and exits on any tensor that is not a lora_A/lora_B of that model; `llama-mtmd` runs the mmproj in its own graph with no adapter), so the GGUF names below are a dotLLM extension.
+
+**Sites** (`VisionLoraSites`; the key is `(block index, site)`, index 0 for the patch embedding and projector sites):
+
+| Tower (CPU encoder) | Sites | GGUF tensor (`<name>.lora_a` / `.lora_b`) | PEFT module (HF Qwen3-VL) |
+|---|---|---|---|
+| Qwen3-VL merger (Bonsai 2.5): `QwenVlVisionEncoder` | `patch_embd`, `patch_embd.1` | `v.patch_embd.weight`, `v.patch_embd.weight.1` | `visual.patch_embed.proj` (Conv3d, folded over time) |
+| | `attn_qkv` (fused), `attn_out`, `ffn_up`, `ffn_down` per block | `v.blk.N.attn_qkv.weight`, `.attn_out`, `.ffn_up`, `.ffn_down` | `visual.blocks.N.attn.qkv`, `.attn.proj`, `.mlp.linear_fc1`, `.mlp.linear_fc2` |
+| | `mm.0`, `mm.2` | `mm.0.weight`, `mm.2.weight` | `visual.merger.linear_fc1`, `.linear_fc2` |
+| Inkling 2 (`inkling2v`): `Inkling2VisionEncoder` | `patch_embd` | `v.patch_embd.weight` | none known (named refusal) |
+| | `attn_q`, `attn_k`, `attn_v`, `attn_out`, `ffn_up`, `ffn_down` per block | `v.blk.N.attn_q.weight`, ... | none known |
+| | `mm.1`, `mm.2` | `mm.1.weight`, `mm.2.weight` | none known |
+
+`lora_a` is `[in, rank]`, `lora_b` is `[rank, out]`, as for text. The patch embedding is a linear over the im2col row `[c][ky][kx]` (`in = 3 * P * P`, P 16 / 20). A still image feeds both Qwen3-VL temporal
+kernels the same frame, so `patch_embd` and `patch_embd.1` add their deltas over the same rows, and a PEFT Conv3d LoRA folds to one factor: `A_fold = sum over the temporal axis of lora_A`.
+Not adaptable, refused naming the tensor: position embeddings, CLS, norms, LayerScale, biases, the Qwen3-VL deepstack mergers, and a site the tower does not have (an Inkling 2 `attn_q` on the Qwen tower, a block index past the tower, a wrong shape).
+
+**Plumbing.** Vision factors live beside, never inside, a `LoraAdapter`'s text entries (`GetVisionWeights` / `EnumerateVisionWeights`, not part of `EnumerateWeights`), so no text model's per-site validation sees them. The content digest, `LoraComposer`
+(rank concatenation, same uniform-coverage rule as text) and `ScaledLoraAdapter` cover them. `IImageEncoder.Encode(image, adapter, ct)` applies them (`SupportsVisionLora`); the default refuses a vision adapter, so an encoder that did not wire them never answers
+from the base tower. A *vision-only* adapter (no text site) is accepted by any image-input model, applying text adapters or not, and the engine runs the text graph without it (`TextGenerator.TextGraphAdapter`); a mixed adapter needs the model's image LoRA as before.
+
+**Backends.** The CPU towers apply the delta natively. The Vulkan ViTs (`VulkanQwenVlVisionEncoder`, `VulkanInkling2VisionEncoder`) fuse bias / GELU / residual epilogues into their GEMMs and have no delta hook yet: a request whose adapter has vision sites is
+encoded by the CPU tower instead (server `ImageInput`, CLI `run --image`; the output is host F16 either way, so the Vulkan and CUDA text models serve it). CUDA has no vision encoder at all (its Qwen3.5 text model takes the CPU tower's embeddings).
+Device-native delta kernels in the ViTs are the remaining work (speed, not coverage); until then `DOTLLM_VISION_DEVICE` is irrelevant for such a request.
+
+**Cache identity.** An image request never reads or writes the prefix cache, and no image-embedding cache exists, so nothing is shared today. The guard a future cache needs is in place: `ImageEmbeddings.VisionAdapterIdentity` (the adapter content digest plus its
+`alpha / rank` scale; null for the base tower or a text-only adapter) is stamped by the encoder and `TextGenerator.ExpandImagePlaceholders` refuses rows whose identity differs from the request adapter's, in every direction (base rows under an adapter, adapter rows under base, adapter A rows under adapter B).
+
+**Evidence (CPU, `tests/DotLLM.Tests.Unit/Vision`).** Synthetic mmprojs with the real geometry constants (Qwen3-VL hidden 1152 / head 72, Inkling 2 hidden 1024 / head 64) and 2 blocks, all F32 so the oracle is exact: a copy of the tower with the adapter merged into the F32 weights
+(`W' = W + (alpha / rank) A B`) must give the same embeddings as the unmerged runtime path. Measured unmerged-vs-merged relRMS: Qwen3-VL 3e-5..1.2e-4 per site, 9.6e-5 all sites, 1.6e-4 at rank 300; Inkling 2 <= 3.2e-5 per site, 8.5e-6 all sites (bound 1e-3; adapter effect on the embeddings 0.4..5 relRMS,
+so the comparison can fail). Rank 1, 37, 300, F16 and F32 factors, blend weights and a composed 2-adapter stack all match; zero alpha and a text-only adapter are bit-identical to no adapter. Mutants that each fail the same comparison (relRMS vs merged, correct application 8e-5 / 3e-6):
+tower blocks skipped 0.84 / 0.80, projector skipped 0.89 / 0.86, patch embedding skipped 0.68 / 0.55, block `i` applying block `i + 1`'s factors 0.97 / 1.04 (Qwen3-VL / Inkling 2). End to end through `TextGenerator` on the CPU Qwen3.5 hybrid with a vision-only adapter: the greedy text differs
+(base `7 5 7 5 5 5`, adapted `2 5 1 0 1 0`) while a text-only request under the same adapter equals base.
+

@@ -2,6 +2,7 @@ using System.Numerics.Tensors;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Vision;
 using DotLLM.Cpu.Kernels;
 using DotLLM.Cpu.Threading;
@@ -258,19 +259,71 @@ public sealed unsafe class Inkling2VisionEncoder : IImageEncoder
     /// <summary>Test seam: BGR instead of RGB channel order (preprocessing mutant).</summary>
     internal bool SwapRgb { get; set; }
 
-    /// <summary>Encodes an already-normalised interleaved-RGB float image whose sides are multiples of 40 (what <c>llama-mtmd-debug -p encode</c> feeds).</summary>
-    internal ImageEmbeddings EncodeNormalized(ReadOnlySpan<float> hwc, int width, int height, string contentHash = "")
+    /// <inheritdoc/>
+    public bool SupportsVisionLora => true;
+
+    private VisionLoraApplier? _lora;
+
+    /// <summary>Test seam: deliberately wrong vision-LoRA application.</summary>
+    internal VisionLoraMutant LoraMutant { get; set; }
+
+    /// <summary>Test seam: receives the tensor name of every site a vision delta was applied at.</summary>
+    internal Action<string>? LoraTap { get; set; }
+
+    /// <summary>Refuses, naming the site, any factor pair this tower has no matching linear for.</summary>
+    internal void ValidateAdapter(ILoraAdapter adapter)
+        => VisionLoraApplier.Validate(adapter, "Inkling 2 (inkling2v)", _nLayer, (index, site) => site switch
+        {
+            VisionLoraSites.PatchEmbd => (3 * Inkling2ImagePreprocessor.PatchSize * Inkling2ImagePreprocessor.PatchSize, _hidden),
+            VisionLoraSites.AttnQ or VisionLoraSites.AttnK or VisionLoraSites.AttnV or VisionLoraSites.AttnOut => (_hidden, _hidden),
+            VisionLoraSites.FfnUp => (_hidden, _ff),
+            VisionLoraSites.FfnDown => (_ff, _hidden),
+            VisionLoraSites.Mm1 => (_mm1.In, _mm1.Out),
+            VisionLoraSites.Mm2 => (_mm2.In, _mm2.Out),
+            _ => null,
+        });
+
+    /// <inheritdoc/>
+    public ImageEmbeddings Encode(DecodedImage image, ILoraAdapter? adapter, CancellationToken cancellationToken = default)
     {
+        if (!VisionLoraSites.HasVision(adapter)) return Encode(image, cancellationToken);
+        ArgumentNullException.ThrowIfNull(image);
+        ValidateAdapter(adapter!);
         lock (_lock)
         {
+            _lora = new VisionLoraApplier(adapter!, _nLayer, LoraMutant) { Tap = LoraTap };
+            try
+            {
+                _arena.Reset();
+                var (w, h, _, _) = Inkling2ImagePreprocessor.PlanSize(image.Width, image.Height, _overLimit);
+                var hwc = _arena.Alloc<float>(w * h * 3);
+                Inkling2ImagePreprocessor.Normalize(image, hwc, swapRgb: SwapRgb, overLimit: _overLimit);
+                var result = RunLocked(hwc, w, h, image.ContentHash, cancellationToken);
+                result.VisionAdapterIdentity = VisionLoraSites.IdentityOf(adapter);
+                return result;
+            }
+            finally { _lora = null; LastPeakScratchBytes = _arena.Capacity; _arena.Trim(ScratchKeepBytes); }
+        }
+    }
+
+    /// <summary>Encodes an already-normalised interleaved-RGB float image whose sides are multiples of 40 (what <c>llama-mtmd-debug -p encode</c> feeds).</summary>
+    internal ImageEmbeddings EncodeNormalized(ReadOnlySpan<float> hwc, int width, int height, string contentHash = "", ILoraAdapter? adapter = null)
+    {
+        bool lora = VisionLoraSites.HasVision(adapter);
+        if (lora) ValidateAdapter(adapter!);
+        lock (_lock)
+        {
+            if (lora) _lora = new VisionLoraApplier(adapter!, _nLayer, LoraMutant) { Tap = LoraTap };
             try
             {
                 _arena.Reset();
                 var copy = _arena.Alloc<float>(hwc.Length);
                 hwc.CopyTo(copy);
-                return RunLocked(copy, width, height, contentHash, default);
+                var result = RunLocked(copy, width, height, contentHash, default);
+                if (lora) result.VisionAdapterIdentity = VisionLoraSites.IdentityOf(adapter);
+                return result;
             }
-            finally { LastPeakScratchBytes = _arena.Capacity; _arena.Trim(ScratchKeepBytes); }
+            finally { _lora = null; LastPeakScratchBytes = _arena.Capacity; _arena.Trim(ScratchKeepBytes); }
         }
     }
 
@@ -305,6 +358,7 @@ public sealed unsafe class Inkling2VisionEncoder : IImageEncoder
                 default: MatMul.GemmF32((float*)_patchW, a, c, E, 3 * P * P, n, _pool); break;
             }
         }
+        if (_lora is { } pl) fixed (float* a = patches) fixed (float* c = patchEmb) pl.Apply(0, VisionLoraSites.PatchEmbd, a, c, n, 3 * P * P, E);
         Trace?.Invoke("patch_embd", patchEmb, n, E);
 
         // 2. position embeddings (bilinear to the patch grid), CLS, add.
@@ -364,24 +418,24 @@ public sealed unsafe class Inkling2VisionEncoder : IImageEncoder
             var b = _blocks[il];
             LayerNorm(x, xn, (float*)b.Ln1W, (float*)b.Ln1B, npos);
             Trace?.Invoke($"layer_inp_normed-{il}", xn, npos, E);
-            Linear(b.Q, (float*)b.QB, xn, q, npos);
-            Linear(b.K, (float*)b.KB, xn, k, npos);
-            Linear(b.V, (float*)b.VB, xn, v, npos);
+            Linear(b.Q, (float*)b.QB, xn, q, npos, il, VisionLoraSites.AttnQ);
+            Linear(b.K, (float*)b.KB, xn, k, npos, il, VisionLoraSites.AttnK);
+            Linear(b.V, (float*)b.VB, xn, v, npos, il, VisionLoraSites.AttnV);
             Trace?.Invoke($"Vcur-{il}", v, npos, E);
             Rope(q, cosw, sinw, cosh, sinh, npos);
             Rope(k, cosw, sinw, cosh, sinh, npos);
             Trace?.Invoke($"Qcur_pos-{il}", q, npos, E);
             Trace?.Invoke($"Kcur_pos-{il}", k, npos, E);
             Attention(q, k, v, att, npos);
-            Linear(b.O, (float*)b.OB, att, proj, npos);
+            Linear(b.O, (float*)b.OB, att, proj, npos, il, VisionLoraSites.AttnOut);
             Trace?.Invoke($"attn_out-{il}", proj, npos, E);
             if (Mutant != Inkling2VisionMutant.NoLayerScale) ScaleRows(proj, (float*)b.Ls1, npos);
             TensorPrimitives.Add(proj.Slice(0, npos * E), x.Slice(0, npos * E), x.Slice(0, npos * E));   // x = attn + x
             Trace?.Invoke($"ffn_inp-{il}", x, npos, E);
             LayerNorm(x, xn, (float*)b.Ln2W, (float*)b.Ln2B, npos);
-            Linear(b.Up, (float*)b.UpB, xn, hid, npos);
+            Linear(b.Up, (float*)b.UpB, xn, hid, npos, il, VisionLoraSites.FfnUp);
             Gelu(hid, npos * _ff);
-            Linear(b.Down, (float*)b.DownB, hid, proj, npos);
+            Linear(b.Down, (float*)b.DownB, hid, proj, npos, il, VisionLoraSites.FfnDown);
             Trace?.Invoke($"ffn_out-{il}", proj, npos, E);
             if (Mutant != Inkling2VisionMutant.NoLayerScale) ScaleRows(proj, (float*)b.Ls2, npos);
             TensorPrimitives.Add(x.Slice(0, npos * E), proj.Slice(0, npos * E), x.Slice(0, npos * E));
@@ -412,11 +466,13 @@ public sealed unsafe class Inkling2VisionEncoder : IImageEncoder
         // 5. projector: mm.1 (no bias) -> erf GELU -> mm.2 (no bias).
         var mid = _arena.Alloc<float>(nm * _mm1.Out);
         GemmMat(_mm1, merged, mid, nm);
+        if (_lora is { } p1) fixed (float* a = merged) fixed (float* c = mid) p1.Apply(0, VisionLoraSites.Mm1, a, c, nm, _mm1.In, _mm1.Out);
         Trace?.Invoke("ffn_up", mid, nm, _mm1.Out);
         Gelu(mid, nm * _mm1.Out);
         Trace?.Invoke("ffn_gelu_erf", mid, nm, _mm1.Out);
         var outF = _arena.Alloc<float>(nm * _outDim);
         GemmMat(_mm2, mid, outF, nm);
+        if (_lora is { } p2) fixed (float* a = mid) fixed (float* c = outF) p2.Apply(0, VisionLoraSites.Mm2, a, c, nm, _mm2.In, _mm2.Out);
         Trace?.Invoke("projected", outF, nm, _outDim);
 
         var result = new ImageEmbeddings(mw, mh, _outDim, hash);
@@ -436,9 +492,10 @@ public sealed unsafe class Inkling2VisionEncoder : IImageEncoder
         }
     }
 
-    private void Linear(Mat w, float* bias, Span<float> input, Span<float> output, int n)
+    private void Linear(Mat w, float* bias, Span<float> input, Span<float> output, int n, int index, string site)
     {
         GemmMat(w, input, output, n);
+        if (_lora is { } l) fixed (float* a = input) fixed (float* c = output) l.Apply(index, site, a, c, n, w.In, w.Out);
         int m = w.Out;
         var job = new Job { A = bias, C = (float*)Unsafe.AsPointer(ref output[0]), I0 = m, I1 = n };
         Run(n, &BiasWorker, &job);

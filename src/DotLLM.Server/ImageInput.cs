@@ -28,7 +28,9 @@ public static class ImageInput
     {
         public readonly object Lock = new();
         public IImageEncoder? Encoder;
+        public IImageEncoder? CpuEncoder;   // vision-LoRA requests on a device whose own encoder has no adapter hooks (#2170)
         public string? EncoderFor;
+        public string? EncoderMmproj;
         public ImageOverLimit OverLimit;
     }
 
@@ -46,8 +48,10 @@ public static class ImageInput
     /// </param>
     /// <param name="ct">Cancellation.</param>
     /// <exception cref="ImageInputException">Image input is not available for this model, an image is unusable, or the images do not fit.</exception>
-    public static Task<List<ImageEmbeddings>> EncodeAsync(ServerState state, IReadOnlyList<string> urls, int extraTokenBudget, CancellationToken ct)
-        => Task.Run(() => Encode(state, urls, extraTokenBudget, ct), ct);
+    /// <param name="adapter">The request's LoRA adapter; one with vision-tower / projector sites is applied by the encode (#2170), the rows are stamped with its identity.</param>
+    public static Task<List<ImageEmbeddings>> EncodeAsync(ServerState state, IReadOnlyList<string> urls, int extraTokenBudget, CancellationToken ct,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
+        => Task.Run(() => Encode(state, urls, extraTokenBudget, ct, adapter), ct);
 
     /// <summary>Decodes the request's images under the per-request bounds (no model needed).</summary>
     /// <exception cref="ImageInputException">Too many images, too many pixels, or an image is not a usable <c>data:</c> URI.</exception>
@@ -117,7 +121,7 @@ public static class ImageInput
         return options with { Images = images, ImagePlaceholderTokenId = placeholderTokenId, MaxTokens = Math.Min(options.MaxTokens, remaining) };
     }
 
-    private static List<ImageEmbeddings> Encode(ServerState state, IReadOnlyList<string> urls, int extraTokenBudget, CancellationToken ct)
+    private static List<ImageEmbeddings> Encode(ServerState state, IReadOnlyList<string> urls, int extraTokenBudget, CancellationToken ct, DotLLM.Core.Lora.ILoraAdapter? adapter)
     {
         if (state.Model is not IImageInputModel imageModel)
             throw new ImageInputException($"The loaded model ({state.Config?.Architecture}) does not accept image input.");
@@ -133,6 +137,8 @@ public static class ImageInput
             {
                 holder.Encoder?.Dispose();
                 holder.Encoder = null;
+                holder.CpuEncoder?.Dispose();
+                holder.CpuEncoder = null;
                 // DOTLLM_MMPROJ: path of the vision projector GGUF for image input (default: the *mmproj*.gguf next to the model file, preferring one named after the model).
                 string? mmproj = Environment.GetEnvironmentVariable("DOTLLM_MMPROJ");
                 if (string.IsNullOrEmpty(mmproj)) mmproj = VisionSupport.FindMmproj(state.LoadedModelPath);
@@ -144,13 +150,27 @@ public static class ImageInput
                 try { holder.Encoder = VisionSupport.LoadEncoderForChecked(state.Model!, mmproj, new ThreadingConfig(state.Options.Threads, state.Options.DecodeThreads), limits.OverLimit); }
                 catch (NotSupportedException ex) { throw new ImageInputException(ex.Message); }
                 holder.EncoderFor = state.LoadedModelPath;
+                holder.EncoderMmproj = mmproj;
                 holder.OverLimit = limits.OverLimit;
             }
             CheckTokenBudget(holder.Encoder, decoded, extraTokenBudget);
+            // Vision-tower / projector LoRA (#2170): the encoder that carries the adapter is the model's own when it has adapter hooks, else the CPU tower
+            // (the embeddings are host F16 either way, so every text backend serves the request).
+            var encoder = holder.Encoder;
+            if (DotLLM.Core.Lora.VisionLoraSites.HasVision(adapter) && !encoder.SupportsVisionLora)
+            {
+                try
+                {
+                    holder.CpuEncoder ??= VisionSupport.LoadEncoder(holder.EncoderMmproj!, new ThreadingConfig(state.Options.Threads, state.Options.DecodeThreads), limits.OverLimit);
+                }
+                catch (NotSupportedException ex) { throw new ImageInputException(ex.Message); }
+                encoder = holder.CpuEncoder;
+                if (!encoder.SupportsVisionLora) throw new ImageInputException($"The {encoder.GetType().Name} vision tower does not apply LoRA adapters.");
+            }
             var result = new List<ImageEmbeddings>(decoded.Count);
             try
             {
-                foreach (var img in decoded) result.Add(holder.Encoder.Encode(img, ct));
+                foreach (var img in decoded) result.Add(encoder.Encode(img, adapter, ct));
                 return result;
             }
             catch

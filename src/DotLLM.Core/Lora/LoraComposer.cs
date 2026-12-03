@@ -141,6 +141,7 @@ public static unsafe class LoraComposer
                         new LoraLayerWeights(aConcat, bConcat, inputDim, outputDim));
                 }
             }
+            ComposeVision(stack, composite, totalRank);
         }
         catch
         {
@@ -148,6 +149,52 @@ public static unsafe class LoraComposer
             throw;
         }
         return composite;
+    }
+
+    /// <summary>Rank-concatenates the vision-tower / projector sites (#2170) under the same uniform-coverage rule as the text sites.</summary>
+    private static void ComposeVision(IReadOnlyList<(ILoraAdapter adapter, float weight)> stack, LoraAdapter composite, int rSum)
+    {
+        var keys = new SortedSet<(int Index, string Site)>(Comparer<(int Index, string Site)>.Create(
+            (x, y) => x.Index != y.Index ? x.Index.CompareTo(y.Index) : string.CompareOrdinal(x.Site, y.Site)));
+        foreach (var (a, _) in stack)
+            foreach (var (index, site, _) in a.EnumerateVisionWeights()) keys.Add((index, site));
+        foreach (var (index, site) in keys)
+        {
+            int covered = 0;
+            foreach (var (a, _) in stack) if (a.GetVisionWeights(index, site) is not null) covered++;
+            if (covered != stack.Count)
+                throw new InvalidOperationException(
+                    $"LoRA stack has non-uniform vision coverage at {VisionLoraSites.TensorName(index, site)}: {covered}/{stack.Count} adapters target it.");
+            int inputDim = -1, outputDim = -1;
+            foreach (var (a, _) in stack)
+            {
+                var w = a.GetVisionWeights(index, site)!.Value;
+                if (w.WeightDType == LoraWeightDType.Q8_0 || w.ResolvedAWeightDType == LoraWeightDType.Q8_0)
+                    throw new NotSupportedException($"LoRA stacking supports F32, F16 and BF16 factors; adapter '{a.Name}' {VisionLoraSites.TensorName(index, site)} is {w.WeightDType}.");
+                if (inputDim < 0) { inputDim = w.InputDim; outputDim = w.OutputDim; }
+                else if (w.InputDim != inputDim || w.OutputDim != outputDim)
+                    throw new InvalidOperationException($"Incompatible dims at {VisionLoraSites.TensorName(index, site)}: {w.InputDim}x{w.OutputDim} vs {inputDim}x{outputDim}.");
+            }
+            nint bConcat = LoraAdapter.AllocAligned((long)rSum * inputDim);
+            nint aConcat = LoraAdapter.AllocAligned((long)outputDim * rSum);
+            float* bDst = (float*)bConcat, aDst = (float*)aConcat;
+            int rowOffset = 0;
+            foreach (var (a, weight) in stack)
+            {
+                var w = a.GetVisionWeights(index, site)!.Value;
+                int rank = a.Rank;
+                float scale = weight * (a.Alpha / a.Rank);
+                float* bBlock = bDst + (long)rowOffset * inputDim;
+                for (long i = 0, n = (long)rank * inputDim; i < n; i++) bBlock[i] = ReadFactor(w.BHandle, w.WeightDType, i);
+                for (int o = 0; o < outputDim; o++)
+                {
+                    float* dst = aDst + (long)o * rSum + rowOffset;
+                    for (int r = 0; r < rank; r++) dst[r] = ReadFactor(w.AHandle, w.ResolvedAWeightDType, (long)o * rank + r) * scale;
+                }
+                rowOffset += rank;
+            }
+            composite.AddVisionWeights(index, site, new LoraLayerWeights(aConcat, bConcat, inputDim, outputDim));
+        }
     }
 
     private static unsafe float ReadFactor(nint basePtr, LoraWeightDType dtype, long index) => dtype switch

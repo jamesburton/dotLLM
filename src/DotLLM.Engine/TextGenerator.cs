@@ -429,6 +429,7 @@ public sealed partial class TextGenerator
 
         int[] promptIds = _tokenizer.Encode(prompt);
         promptIds = ExpandImagePlaceholders(promptIds, options, adapter);
+        adapter = TextGraphAdapter(adapter);   // a vision-only adapter (#2170) has nothing to apply to the text graph
         int promptLen = promptIds.Length;
         int maxTokens = options.MaxTokens;
         int vocabSize = _model.Config.VocabSize;
@@ -1076,6 +1077,7 @@ public sealed partial class TextGenerator
 
         int[] promptIds = _tokenizer.Encode(prompt);
         promptIds = ExpandImagePlaceholders(promptIds, options, adapter);
+        adapter = TextGraphAdapter(adapter);   // a vision-only adapter (#2170) has nothing to apply to the text graph
         int promptLen = promptIds.Length;
         int maxTokens = options.MaxTokens;
         int vocabSize = _model.Config.VocabSize;
@@ -2553,6 +2555,14 @@ public sealed partial class TextGenerator
            && (_model is IContextGatedMtp gated ? gated.PrepareMtpFor(contextTokens) : _model.SupportsMtp);   // last: a context-gated drafter (Vulkan DSpark) attaches here, above its threshold only
 
     /// <summary>
+    /// The adapter the TEXT graph runs with: null for a vision-only adapter (vision-tower / projector sites and no text site, #2170), which acts entirely through the
+    /// image embeddings its encode produced (checked in <see cref="ExpandImagePlaceholders"/>). Running the text model with it would only hand a model an adapter with
+    /// nothing to apply, and would needlessly keep prefix caches and speculation off.
+    /// </summary>
+    private static ILoraAdapter? TextGraphAdapter(ILoraAdapter? adapter)
+        => adapter is not null && adapter.EnumerateWeights() is { Count: 0 } && DotLLM.Core.Lora.VisionLoraSites.HasVision(adapter) ? null : adapter;
+
+    /// <summary>
     /// Expands the chat template's image placeholders (issue #2035): each of <see cref="InferenceOptions.Images"/> consumes one occurrence of
     /// <see cref="InferenceOptions.ImagePlaceholderTokenId"/> in the encoded prompt and widens it to the image's token count; the resulting
     /// <see cref="_requestImages"/> spans are what the prefill feeds to <see cref="DotLLM.Core.Vision.IImageInputModel"/>.
@@ -2564,9 +2574,19 @@ public sealed partial class TextGenerator
         if (_model is not DotLLM.Core.Vision.IImageInputModel imageInputModel)
             throw new NotSupportedException($"The loaded model ({_model.Config.Architecture}) does not accept image input.");
         // A model that does not apply the adapter on the image prefill would silently answer from the BASE model (user review of #2037): refuse up front (#2097).
-        if (adapter is not null && !imageInputModel.SupportsImageLora)
+        if (TextGraphAdapter(adapter) is not null && !imageInputModel.SupportsImageLora)
             throw new NotSupportedException($"Image input cannot be combined with a LoRA adapter on the {_model.Config.Architecture} model: its image prefill does not apply the adapter.");
         imageInputModel.EnsureImagesSupported();
+        // Vision-tower LoRA (#2170): image embeddings are a function of the adapter. Rows computed under another adapter (or the base tower) must never be
+        // prefilled for this request; this is the check a cache of embeddings relies on.
+        string? visionIdentity = DotLLM.Core.Lora.VisionLoraSites.IdentityOf(adapter);
+        foreach (var image in images)
+            if (!string.Equals(image.VisionAdapterIdentity, visionIdentity, StringComparison.Ordinal))
+                throw new InvalidOperationException(image.VisionAdapterIdentity is null
+                    ? "Image embeddings were encoded by the base vision tower but the request carries a LoRA adapter with vision-tower sites: re-encode under the adapter."
+                    : visionIdentity is null
+                        ? "Image embeddings were encoded under a vision-tower LoRA adapter but the request carries none (or a text-only one): re-encode."
+                        : "Image embeddings were encoded under a different vision-tower LoRA adapter than the request's: re-encode.");
         if (options.ImagePlaceholderTokenId is not { } placeholder)
             throw new ArgumentException("InferenceOptions.Images requires ImagePlaceholderTokenId.", nameof(options));
         var (expanded, starts) = DotLLM.Core.Vision.ImagePlaceholders.Expand(promptIds, placeholder, images.Select(i => i.Tokens).ToArray());

@@ -829,7 +829,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     throw new NotSupportedException($"--image: the {config.Architecture} model does not accept image input (supported: Inkling 2 and Bonsai 2.5 / Qwen3.5+ hybrid with a Qwen3-VL mmproj).");
                 if (gguf is null) throw new NotSupportedException("--image needs a GGUF model with an embedded chat template.");
                 // A LoRA adapter rides the image prefill (#2097) on a model that applies it there; any other model would silently run the base model: refuse, as the server does.
-                if (loraAdapter is not null && model is not DotLLM.Core.Vision.IImageInputModel { SupportsImageLora: true })
+                if (loraAdapter is not null && !DotLLM.Core.Lora.VisionLoraSites.IsVisionOnly(loraAdapter) && model is not DotLLM.Core.Vision.IImageInputModel { SupportsImageLora: true })
                     throw new NotSupportedException($"--image cannot be combined with --lora on the {config.Architecture} model: its image prefill does not apply the adapter.");
                 var imageLimits = DotLLM.Core.Vision.ImageLimits.Resolve(overLimit: settings.ImageOverLimit);
                 if (settings.Images.Length > imageLimits.MaxImagesPerRequest)
@@ -839,12 +839,19 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     throw new FileNotFoundException("--image: no vision projector found; pass --mmproj <mmproj-*.gguf> (or place it next to the model).");
                 var parts = new List<ChatContentPart>();
                 imageEmbeddings = new List<DotLLM.Core.Vision.ImageEmbeddings>();
-                using (var encoder = DotLLM.Models.Vision.VisionSupport.LoadEncoderForChecked(model, mmproj, threadingInfo, imageLimits.OverLimit))
+                var towerEncoder = DotLLM.Models.Vision.VisionSupport.LoadEncoderForChecked(model, mmproj, threadingInfo, imageLimits.OverLimit);
+                // Vision-tower / projector LoRA (#2170): a device encoder without adapter hooks hands the encode to the CPU tower (host F16 embeddings either way).
+                if (DotLLM.Core.Lora.VisionLoraSites.HasVision(loraAdapter) && !towerEncoder.SupportsVisionLora)
+                {
+                    towerEncoder.Dispose();
+                    towerEncoder = DotLLM.Models.Vision.VisionSupport.LoadEncoder(mmproj, threadingInfo, imageLimits.OverLimit);
+                }
+                using (var encoder = towerEncoder)
                 {
                     foreach (string path in settings.Images)
                     {
                         var img = DotLLM.Models.Vision.ImageDecoder.Load(path, imageLimits);
-                        imageEmbeddings.Add(encoder.Encode(img));
+                        imageEmbeddings.Add(encoder.Encode(img, loraAdapter));
                         parts.Add(new ChatContentPart { Type = "image_url", ImageUrl = "file:" + Path.GetFileName(path) });
                     }
                 }

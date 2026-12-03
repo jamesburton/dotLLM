@@ -20,6 +20,23 @@ public interface IImageEncoder : IDisposable
 
     /// <summary>Preprocesses and encodes <paramref name="image"/>. The result is owned by the caller.</summary>
     ImageEmbeddings Encode(DecodedImage image, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// True when <see cref="Encode(DecodedImage, DotLLM.Core.Lora.ILoraAdapter?, CancellationToken)"/> applies vision-tower / projector LoRA factors on this
+    /// encoder (issue #2170). Callers that hold an adapter with vision sites route the encode to an encoder that does (the CPU tower) instead of refusing.
+    /// </summary>
+    bool SupportsVisionLora => false;
+
+    /// <summary>
+    /// Encodes under a runtime LoRA adapter: the factors of <see cref="DotLLM.Core.Lora.ILoraAdapter.GetVisionWeights"/> are added after each adapted linear of
+    /// the tower and projector (never merged), and the result is stamped with <see cref="ImageEmbeddings.VisionAdapterIdentity"/>. An adapter without vision
+    /// sites is the base encode. The default refuses an adapter that has vision sites, so an encoder that did not wire them never answers from the base tower.
+    /// </summary>
+    ImageEmbeddings Encode(DecodedImage image, DotLLM.Core.Lora.ILoraAdapter? adapter, CancellationToken cancellationToken = default)
+    {
+        if (!DotLLM.Core.Lora.VisionLoraSites.HasVision(adapter)) return Encode(image, cancellationToken);
+        throw new DotLLM.Core.Lora.LoraNotSupportedException($"{GetType().Name} does not apply vision-tower / projector LoRA; encode with the CPU tower.");
+    }
 }
 
 /// <summary>An image occupying <see cref="Embeddings"/>.Tokens consecutive prompt positions starting at <see cref="Start"/>.</summary>
@@ -72,8 +89,8 @@ public interface IImageInputModel
 
     /// <summary>
     /// <see cref="ForwardWithImages(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IReadOnlyList{ImageSpan}, DotLLM.Core.Attention.IKvCache?, bool)"/> with a runtime LoRA
-    /// <paramref name="adapter"/> (issue #2097). The adapter applies to EVERY row of the text graph (image-embedding rows and text rows alike), never to the image
-    /// encoder. The default accepts only a null adapter and throws <see cref="NotSupportedException"/> otherwise, so a model that has not wired adapters refuses
+    /// <paramref name="adapter"/> (issue #2097). The adapter applies to EVERY row of the text graph (image-embedding rows and text rows alike); its vision-tower sites are
+    /// applied by the image encoder instead (<see cref="IImageEncoder.Encode(DecodedImage, DotLLM.Core.Lora.ILoraAdapter?, CancellationToken)"/>, #2170). The default accepts only a null adapter and throws <see cref="NotSupportedException"/> otherwise, so a model that has not wired adapters refuses
     /// instead of silently answering from the base model.
     /// </summary>
     ITensor ForwardWithImages(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IReadOnlyList<ImageSpan> images,

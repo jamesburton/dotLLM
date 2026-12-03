@@ -117,6 +117,23 @@ public static class ModifierSetDigest
             Bytes(lw.AHandle, ElementBytes(lw.ResolvedAWeightDType, (long)lw.OutputDim * r, lw.OutputDim, r));
             Bytes(lw.BHandle, ElementBytes(lw.WeightDType, r * lw.InputDim, r, lw.InputDim));
         }
+        // Vision-tower / projector factors (#2170): appended only when present, so the digest of a text-only adapter is unchanged.
+        var vision = adapter.EnumerateVisionWeights();
+        if (vision.Count > 0)
+        {
+            sha.AppendData("vision"u8);
+            Int(vision.Count);
+            foreach (var (index, site, lw) in vision.OrderBy(e => e.Site, StringComparer.Ordinal).ThenBy(e => e.Index))
+            {
+                byte[] name = Encoding.UTF8.GetBytes(site);
+                Int(index); Int(name.Length); sha.AppendData(name);
+                Int(lw.InputDim); Int(lw.OutputDim);
+                Int((int)lw.WeightDType); Int((int)lw.ResolvedAWeightDType);
+                long r = adapter.Rank;
+                Bytes(lw.AHandle, ElementBytes(lw.ResolvedAWeightDType, (long)lw.OutputDim * r, lw.OutputDim, r));
+                Bytes(lw.BHandle, ElementBytes(lw.WeightDType, r * lw.InputDim, r, lw.InputDim));
+            }
+        }
         string digest = Convert.ToHexStringLower(sha.GetHashAndReset());
         LoraDigests.TryAdd(adapter, digest);
         return digest;
