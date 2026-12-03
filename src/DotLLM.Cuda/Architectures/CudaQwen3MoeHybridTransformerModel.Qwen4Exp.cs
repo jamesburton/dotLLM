@@ -1,0 +1,583 @@
+using System.Buffers;
+using DotLLM.Core.Attention;
+using DotLLM.Core.Configuration;
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Cpu.Kernels;
+using DotLLM.Cuda.Interop;
+using DotLLM.Models.Architectures;
+using DotLLM.Models.Gguf;
+
+namespace DotLLM.Cuda.Architectures;
+
+/// <summary>
+/// Qwen4-Exp (Qwen3.8-Flash-Next, GGUF <c>qwen4exp</c>) on CUDA (issue #2168). Qwen4-Exp is a Qwen3.5-style Gated-DeltaNet / attention + MoE hybrid whose only
+/// structural differences are the 4-stream gated residual around every block (replacing the pre-norms and residual adds), the sigmoid GDN output gate, the QSA
+/// indexer (block-pooled sparse attention) and the n-gram (PLE) branch. It therefore composes this class (the way the Vulkan host does) instead of forking its
+/// ~1500 lines of GDN / MoE / quantized-GEMM machinery: <see cref="LoadQwen4ExpFromGguf"/> loads a trunk in "Q4 mode" and <see cref="ForwardQwen4Exp"/> is the layer
+/// loop. Runtime LoRA, recurrent checkpointing, KV bookkeeping and the MoE expert LoRA hooks are this class's own.
+/// <b>Build-verified only on the dev host (no NVIDIA GPU).</b>
+/// </summary>
+public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
+{
+    private Qwen4ExpDevice? _q4;
+
+    /// <summary>Rows per internal chunk of a forward (bounds the 4-stream scratch: 2 x rows x streams x hidden x 4 B). <c>DOTLLM_Q4E_CUDA_CHUNK</c> overrides.</summary>
+    private static readonly int s_q4ChunkRows = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_Q4E_CUDA_CHUNK"), out int c) && c > 0 ? c : 512;
+
+    /// <summary>Device byte budget of the transient indexer score matrix (<c>rows x visible blocks</c>) per sparse-attention step.</summary>
+    private const long Q4ScoreBudgetBytes = 64L << 20;
+
+    /// <summary>True when this instance is a <c>qwen4exp</c> trunk.</summary>
+    internal bool IsQwen4Exp => _q4 is not null;
+
+    /// <summary>The Qwen4-Exp device bundle (tests: scratch / state sizes), or null for a Qwen3.5 trunk.</summary>
+    internal Qwen4ExpDevice? Q4 => _q4;
+
+    /// <summary>Test seam: tokens absorbed by QSA layer <paramref name="layer"/>'s indexer.</summary>
+    internal int Q4IndexerTokenCount(int layer) => _q4!.Indexers[layer]?.TokenCount ?? -1;
+
+    // ───────────────────────────────── loading ─────────────────────────────────
+
+    /// <summary>
+    /// Loads a stock <c>qwen4exp</c> GGUF (every tensor in one or more shards) onto <paramref name="deviceId"/>. Quantized weights and routed-expert banks are uploaded
+    /// as raw blocks and read in place; the n-gram table never leaves the host. Edge0 (strata pack) and the MTP block are not loaded here (named refusals in
+    /// <see cref="CudaModelLoader"/>).
+    /// </summary>
+    internal static CudaQwen3MoeHybridTransformerModel LoadQwen4ExpFromGguf(
+        GgufFile gguf, ModelConfig config, CudaQwen4ExpPrecision precision, int deviceId = 0, string? ptxDir = null)
+    {
+        ArgumentNullException.ThrowIfNull(gguf);
+        ArgumentNullException.ThrowIfNull(config);
+        if (config.Architecture != Architecture.Qwen4Exp)
+            throw new ArgumentException($"Qwen4Exp CUDA loader requires Architecture.Qwen4Exp, got {config.Architecture}.", nameof(config));
+        var q4 = config.Qwen4Exp ?? throw new ArgumentException("Qwen4Exp config must carry Qwen4ExpConfig.", nameof(config));
+        var layout = config.HybridLayout ?? throw new ArgumentException("Qwen4Exp config must carry HybridLayout.", nameof(config));
+        if (q4.HyperConnectionCount <= 0 || q4.HyperConnectionLowRank <= 0)
+            throw new InvalidDataException("Qwen4Exp hyper-connection geometry is not set.");
+        for (int i = 0; i < config.NumLayers; i++)
+            if (layout.LayerKind[i] == HybridLayerKind.Attention && layout.HeadCountKv[i] != config.NumKvHeads)
+                throw new NotSupportedException(
+                    $"Qwen4Exp CUDA: attention layer {i} has {layout.HeadCountKv[i]} KV heads but the model config says {config.NumKvHeads}; the shared F16 KV storage needs a uniform count.");
+        if (q4.IndexerBlockSize <= 1 || q4.IndexerTopK % q4.IndexerBlockSize != 0)
+            throw new InvalidDataException($"Qwen4Exp indexer geometry is invalid (block {q4.IndexerBlockSize}, budget {q4.IndexerTopK}).");
+
+        var model = LoadFromGgufCore(gguf, config, deviceId, ptxDir, qwen4Exp: true);
+        try
+        {
+            if (!model._kernels.HasQwen4Exp)
+                throw new NotSupportedException("Qwen4Exp CUDA: qwen4exp.ptx is missing from the PTX directory (stale build); rebuild native/ptx with native/build.ps1.");
+            model._context.MakeCurrent();
+            model._q4 = BuildQwen4ExpDevice(gguf, config, q4, precision);
+            return model;
+        }
+        catch
+        {
+            model.Dispose();
+            throw;
+        }
+    }
+
+    private static Qwen4ExpDevice BuildQwen4ExpDevice(GgufFile gguf, ModelConfig config, Qwen4ExpConfig q4, CudaQwen4ExpPrecision precision)
+    {
+        var dataBase = new GgufDataBase(gguf);
+        var tensors = gguf.TensorsByName;
+        var allocs = new List<nint>();
+        int hidden = config.HiddenSize, streams = q4.HyperConnectionCount, lowRank = q4.HyperConnectionLowRank, hcDim = streams * hidden;
+        var layout = config.HybridLayout!;
+        var indexers = new Q4Indexer?[config.NumLayers];
+        var ple = new Qwen4ExpPleBranch?[config.NumLayers];
+        var pleState = new Qwen4ExpPleState?[config.NumLayers];
+        try
+        {
+            Q4GrWeights Gr(string prefix, string norm, string down, string up, string? inject)
+            {
+                var nd = tensors[prefix + norm];
+                var dd = tensors[prefix + down];
+                var ud = tensors[prefix + up];
+                var w = new Q4GrWeights
+                {
+                    Norm = UploadF32Tensor(dataBase, nd, hcDim, allocs),
+                    Down = UploadRawTensor(dataBase, dd, allocs), DownQt = dd.QuantizationType, DownIn = dd.Shape[0], DownOut = dd.Shape[1],
+                    Up = UploadRawTensor(dataBase, ud, allocs), UpQt = ud.QuantizationType, UpIn = ud.Shape[0], UpOut = ud.Shape[1],
+                };
+                if (w.DownIn != hcDim || w.DownOut != lowRank || w.UpIn != lowRank || w.UpOut != hcDim)
+                    throw new InvalidDataException($"{prefix}{down}/{up}: expected [{hcDim} -> {lowRank}] and [{lowRank} -> {hcDim}], got [{w.DownIn} -> {w.DownOut}] and [{w.UpIn} -> {w.UpOut}].");
+                if (inject is not null)
+                {
+                    var id = tensors[prefix + inject];
+                    w.Inject = UploadRawTensor(dataBase, id, allocs); w.InjectQt = id.QuantizationType; w.InjectIn = id.Shape[0]; w.InjectOut = id.Shape[1];
+                    if (w.InjectIn != hcDim || w.InjectOut != streams)
+                        throw new InvalidDataException($"{prefix}{inject}: expected [{hcDim} -> {streams}], got [{w.InjectIn} -> {w.InjectOut}].");
+                }
+                return w;
+            }
+
+            var attnGr = new Q4GrWeights[config.NumLayers];
+            var ffnGr = new Q4GrWeights[config.NumLayers];
+            float[] F32(string name, long count)
+            {
+                var d = tensors[name]; var r = new float[count];
+                Dequantize.ToFloat32(dataBase.Of(d), count, d.QuantizationType, r);
+                return r;
+            }
+
+            for (int il = 0; il < config.NumLayers; il++)
+            {
+                string b = $"blk.{il}.";
+                attnGr[il] = Gr(b, "hc_attn_norm.weight", "hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight");
+                ffnGr[il] = Gr(b, "hc_ffn_norm.weight", "hc_ffn_down.weight", "hc_ffn_up.weight", "hc_ffn_inject.weight");
+
+                if (layout.LayerKind[il] == HybridLayerKind.Attention)
+                {
+                    var qd = tensors[b + "indexer.q_proj.weight"]; var kd = tensors[b + "indexer.k_proj.weight"];
+                    var ix = new Q4Indexer
+                    {
+                        QProj = UploadRawTensor(dataBase, qd, allocs), QQt = qd.QuantizationType, QIn = qd.Shape[0], QOut = qd.Shape[1],
+                        KProj = UploadRawTensor(dataBase, kd, allocs), KQt = kd.QuantizationType, KIn = kd.Shape[0], KOut = kd.Shape[1],
+                        QNorm = UploadF32Tensor(dataBase, tensors[b + "indexer.q_norm.weight"], q4.IndexerKeyLength, allocs),
+                        KNorm = UploadF32Tensor(dataBase, tensors[b + "indexer.k_norm.weight"], q4.IndexerKeyLength, allocs),
+                    };
+                    if (ix.QOut != q4.IndexerHeadCount * q4.IndexerKeyLength || ix.KOut != q4.IndexerKeyLength || ix.QIn != hidden || ix.KIn != hidden)
+                        throw new InvalidDataException($"blk.{il}: indexer projections do not match heads {q4.IndexerHeadCount} x key length {q4.IndexerKeyLength}.");
+                    long tailBytes = (long)q4.IndexerBlockSize * q4.IndexerKeyLength * (precision == CudaQwen4ExpPrecision.Reference ? sizeof(float) : sizeof(ushort));
+                    ix.Tail = AllocDevice(tailBytes);
+                    CudaDriverApi.cuMemsetD8_v2(ix.Tail, 0, (nuint)tailBytes).ThrowOnError();
+                    indexers[il] = ix;
+                }
+
+                if (q4.Ple is { } pleCfg && pleCfg.Layers.Contains(il))
+                {
+                    int module = pleCfg.Layers.ToList().IndexOf(il);
+                    var tdesc = tensors[Qwen4ExpTensors.PerLayerTokenEmbd];
+                    nint tablePtr = dataBase.Of(tdesc);    // host mapping: the table never enters device memory
+                    var convRaw = F32(b + "ple_conv1d.weight", (long)pleCfg.ConvKernel * hcDim);
+                    var keyD = tensors[b + "ple_key.weight"]; var valD = tensors[b + "ple_value.weight"];
+                    ple[il] = new Qwen4ExpPleBranch(
+                        tablePtr, tdesc.QuantizationType, tdesc.Shape[1], pleCfg.RowDim,
+                        pleCfg.NgramSize, pleCfg.HeadsPerNgram, pleCfg.EosTokenId, pleCfg.ConvKernel,
+                        pleCfg.MultipliersOf(module).Select(v => unchecked((long)v)).ToArray(),
+                        pleCfg.HeadOffsetsOf(module).Select(v => checked((long)v)).ToArray(),
+                        pleCfg.HeadVocabSizesOf(module).Select(v => checked((long)v)).ToArray(),
+                        streams, hidden, config.NormEpsilon,
+                        F32(b + "ple_norm_key.weight", hcDim), F32(b + "ple_norm_query.weight", hcDim), F32(b + "ple_norm_conv.weight", hcDim),
+                        Qwen4ExpPle.TransposeConvWeight(convRaw, hcDim, pleCfg.ConvKernel),
+                        Qwen4ExpTransformerModel.HostProjection(dataBase.Of(keyD), keyD.QuantizationType, keyD.Shape[0], keyD.Shape[1]),
+                        Qwen4ExpTransformerModel.HostProjection(dataBase.Of(valD), valD.QuantizationType, valD.Shape[0], valD.Shape[1]),
+                        tableOptions: null, tableScale: 0f);
+                    pleState[il] = ple[il]!.CreateState();
+                }
+            }
+
+            var head = Gr("", "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", null);
+            return new Qwen4ExpDevice
+            {
+                Q4 = q4, Precision = precision, Streams = streams, LowRank = lowRank,
+                IndexerBlockSize = q4.IndexerBlockSize, BudgetBlocks = q4.IndexerTopK / q4.IndexerBlockSize,
+                AttnGr = attnGr, FfnGr = ffnGr, Head = head, Indexers = indexers, Ple = ple, PleState = pleState, Allocs = allocs,
+            };
+        }
+        catch
+        {
+            foreach (nint p in allocs) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
+            foreach (var ix in indexers) if (ix is not null && ix.Tail != 0) CudaDriverApi.cuMemFree_v2(ix.Tail);
+            foreach (var s in pleState) s?.Dispose();
+            throw;
+        }
+    }
+
+    // ───────────────────────────────── scratch ─────────────────────────────────
+
+    private void Q4Ensure(ref nint buf, ref long have, long need, string what)
+    {
+        if (need <= have) return;
+        if (buf != 0) { _stream.Synchronize(); CudaDriverApi.cuMemFree_v2(buf); buf = 0; have = 0; }
+        AdmitDeviceGrowth(need, what);
+        buf = AllocDevice(need);
+        have = need;
+    }
+
+    private void Q4EnsureChunkScratch(int rows)
+    {
+        var q4 = _q4!;
+        int S = q4.Streams, H = Config.HiddenSize;
+        Q4Ensure(ref q4.Residual, ref q4.ResidualBytes, (long)rows * S * H * q4.ResidualBytesPerElement, "Qwen4Exp residual streams");
+        Q4Ensure(ref q4.Xn, ref q4.XnBytes, (long)rows * S * H * sizeof(float), "Qwen4Exp group-norm scratch");
+        Q4Ensure(ref q4.Mix, ref q4.MixBytes, (long)rows * S * H * sizeof(float), "Qwen4Exp mix scratch");
+        Q4Ensure(ref q4.Low, ref q4.LowBytes, (long)rows * q4.LowRank * sizeof(float), "Qwen4Exp low-rank scratch");
+        Q4Ensure(ref q4.Gains, ref q4.GainsBytes, (long)rows * S * sizeof(float), "Qwen4Exp write-gain scratch");
+        var cfg = q4.Q4;
+        Q4Ensure(ref q4.Iq, ref q4.IqBytes, (long)rows * cfg.IndexerHeadCount * cfg.IndexerKeyLength * sizeof(float), "Qwen4Exp indexer query scratch");
+        Q4Ensure(ref q4.Ik, ref q4.IkBytes, (long)rows * cfg.IndexerKeyLength * sizeof(float), "Qwen4Exp indexer key scratch");
+    }
+
+    private void Q4EnsureIndexerCapacity(Q4Indexer ix, int blocks)
+    {
+        if (blocks <= ix.PooledCapacityBlocks && ix.Pooled != 0) return;
+        var q4 = _q4!;
+        int cap = Math.Max(1024, (blocks + 1023) / 1024 * 1024);
+        long bytes = (long)cap * q4.Q4.IndexerKeyLength * q4.IndexerBytesPerElement;
+        AdmitDeviceGrowth(bytes, $"Qwen4Exp indexer pooled keys ({cap} blocks)");
+        nint fresh = AllocDevice(bytes);
+        if (ix.Pooled != 0)
+        {
+            long keep = (long)(ix.TokenCount / q4.IndexerBlockSize) * q4.Q4.IndexerKeyLength * q4.IndexerBytesPerElement;
+            if (keep > 0) CudaDriverApi.cuMemcpyDtoDAsync_v2(fresh, ix.Pooled, (nuint)keep, _stream.Handle).ThrowOnError();
+            _stream.Synchronize();
+            CudaDriverApi.cuMemFree_v2(ix.Pooled);
+        }
+        ix.Pooled = fresh;
+        ix.PooledCapacityBlocks = cap;
+    }
+
+    // ───────────────────────────────── forward ─────────────────────────────────
+
+    private ITensor ForwardQwen4Exp(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly)
+    {
+        var q4 = _q4!;
+        int T = tokenIds.Length;
+        if (T == 0 || T != positions.Length) throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
+        for (int i = 0; i < T; i++)
+        {
+            if ((uint)tokenIds[i] >= (uint)Config.VocabSize)
+                throw new ArgumentOutOfRangeException(nameof(tokenIds), $"Token ID {tokenIds[i]} at index {i} is out of range [0, {Config.VocabSize}).");
+            if ((uint)positions[i] >= (uint)Config.MaxSequenceLength)
+                throw new ArgumentOutOfRangeException(nameof(positions), $"Position {positions[i]} at index {i} exceeds max sequence length {Config.MaxSequenceLength}.");
+            if (i > 0 && positions[i] != positions[i - 1] + 1)
+                throw new ArgumentException("Qwen4Exp CUDA forwards need consecutive positions (the QSA indexer pools whole blocks of consecutive tokens).", nameof(positions));
+        }
+        if (kvCache is not null && kvCache is not CudaHybridKvCacheHandle)
+            throw new ArgumentException($"Qwen4Exp CUDA needs the KV handle from CreateKvCache (got {kvCache.GetType().Name}).", nameof(kvCache));
+        if (kvCache is null && positions[0] != 0)
+            throw new NotSupportedException("Qwen4Exp CUDA: an uncached forward must start at position 0 (it is an independent window); pass the KV handle from CreateKvCache to continue a sequence.");
+
+        _context.MakeCurrent();
+        // A forward at position 0 starts a new sequence whether or not a KV handle is supplied (the CPU host resets with a cache too, #1789): drop the model-owned GDN + conv,
+        // indexer and n-gram state first (#1786).
+        if (positions[0] == 0) { ResetSequenceState(); }
+        else
+        {
+            foreach (var ix in q4.Indexers)
+                if (ix is not null && ix.TokenCount != positions[0])
+                    throw new InvalidOperationException(
+                        $"Qwen4Exp CUDA: the QSA indexer holds {ix.TokenCount} tokens but this forward starts at position {positions[0]}. After a KV rollback the recurrent state must be " +
+                        "restored from CheckpointRecurrentState (RestoreRecurrentState) so the indexer's partial block follows it.");
+        }
+
+        if (kvCache is CudaHybridKvCacheHandle handle)
+        {
+            _f16CacheCurrentLength = HybridKvLengthBookkeeping.SyncToCommitted(_f16CacheCurrentLength, Span<int>.Empty, handle.CurrentLength);
+            handle.Advance(positions[T - 1] + 1);
+            if (!ReferenceEquals(kvCache, _lastForwardKvCache)) { _lastForwardKvCache = kvCache; _f16CacheCurrentLength = 0; }
+            EnsureF16KvCache(kvCache.MaxLength, Config.NumKvHeads, Config.HeadDim);
+        }
+        else
+        {
+            // Uncached window: this call's K/V for every QSA layer live in per-call F16 scratch (one layer at a time), indexed by absolute position.
+            int kvElems = Config.NumKvHeads * Config.HeadDim;
+            Q4Ensure(ref q4.UncachedK, ref q4.UncachedKBytes, (long)T * kvElems * sizeof(ushort), "Qwen4Exp uncached K scratch");
+            Q4Ensure(ref q4.UncachedV, ref q4.UncachedVBytes, (long)T * kvElems * sizeof(ushort), "Qwen4Exp uncached V scratch");
+        }
+
+        int chunk = Math.Min(T, Math.Max(1, s_q4ChunkRows));
+        Q4EnsureChunkScratch(chunk);
+        _state.EnsureCapacity(chunk);
+        int vocab = Config.VocabSize;
+        int totalRows = lastTokenLogitsOnly ? 1 : T;
+        var result = UnmanagedTensor.Allocate(new TensorShape(totalRows, vocab), DType.Float32, deviceId);
+        try
+        {
+            for (int c0 = 0; c0 < T; c0 += chunk)
+            {
+                int tc = Math.Min(chunk, T - c0);
+                bool lastChunk = c0 + tc == T;
+                int headRows = lastTokenLogitsOnly ? (lastChunk ? 1 : 0) : tc;
+                int resultRow = lastTokenLogitsOnly ? 0 : c0;
+                ForwardQwen4ExpChunk(tokenIds.Slice(c0, tc), positions.Slice(c0, tc), kvCache, tc, headRows, result, resultRow);
+            }
+            _stream.Synchronize();
+        }
+        catch
+        {
+            result.Dispose();
+            throw;
+        }
+        return result;
+    }
+
+    private void ForwardQwen4ExpChunk(ReadOnlySpan<int> tokens, ReadOnlySpan<int> positions, IKvCache? kvCache, int tc, int headRows, UnmanagedTensor result, int resultRow)
+    {
+        var q4 = _q4!;
+        nint streamH = _stream.Handle;
+        int H = Config.HiddenSize, S = q4.Streams;
+        float eps = Config.NormEpsilon;
+        bool reference = q4.Reference;
+
+        fixed (int* tp = tokens) CudaDriverApi.cuMemcpyHtoDAsync_v2(_state.TokenIdsDevice, (nint)tp, (nuint)(tc * sizeof(int)), streamH).ThrowOnError();
+        fixed (int* pp = positions) CudaDriverApi.cuMemcpyHtoDAsync_v2(_state.PositionsDevice, (nint)pp, (nuint)(tc * sizeof(int)), streamH).ThrowOnError();
+
+        // ── embedding -> HiddenState (F32) -> 4 residual streams ──
+        Q4EmbedRows(tokens, tc);
+        _kernels.LaunchQ4eBroadcast(reference, _state.HiddenState, q4.Residual, tc, S, H, streamH);
+
+        for (int il = 0; il < _layers.Length; il++)
+        {
+            ref readonly DeviceLayer lw = ref _layers[il];
+            if (_moeLora is { } layerLora) { layerLora.Layer = il; layerLora.Mutation = LoraMutation; }
+
+            if (q4.Ple[il] is { } ple) Q4ApplyPle(il, ple, tokens, tc);
+
+            // ── token mixer: GR read -> block -> GR write ──
+            Q4GrRead(q4.AttnGr[il], tc, wantInject: true);
+            if (lw.Gdn is { } gdnW) ForwardGdnBody(gdnW, il, tc, H, eps);
+            else ForwardQsaBody(lw.FullAttn!.Value, q4.Indexers[il]!, il, tc, positions, kvCache);
+            _kernels.LaunchQ4eWrite(reference, q4.Residual, _state.NormOutput, q4.Gains, tc, S, H, streamH);
+
+            // ── MoE ──
+            Q4GrRead(q4.FfnGr[il], tc, wantInject: true);
+            if (lw.Moe.SharedGateDevice is { Length: > 0 })
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(_state.GateScratch, _state.NormOutput, (nuint)((long)tc * H * sizeof(float)), streamH).ThrowOnError();
+            ForwardMoeBody(lw, tc, H);
+            _kernels.LaunchQ4eWrite(reference, q4.Residual, _state.NormOutput, q4.Gains, tc, S, H, streamH);
+        }
+
+        if (headRows <= 0) return;
+
+        // ── head mixer (replaces the final norm) + LM head, on the last `headRows` rows ──
+        int firstRow = tc - headRows;
+        nint resRows = q4.Residual + (nint)((long)firstRow * S * H * q4.ResidualBytesPerElement);
+        Q4GrReadFrom(q4.Head, resRows, headRows, wantInject: false);
+        _state.EnsureLogitsCapacity(headRows);
+        GemmLmHead(_outputDevice, _outputQt, _state.NormOutput, _state.Logits, _outputOutputDim, _outputInputDim, headRows);
+        _stream.Synchronize();
+        long bytes = (long)headRows * Config.VocabSize * sizeof(float);
+        CudaDriverApi.cuMemcpyDtoH_v2(result.DataPointer + (nint)((long)resultRow * Config.VocabSize * sizeof(float)), _state.Logits, (nuint)bytes).ThrowOnError();
+    }
+
+    /// <summary>Gated-residual read over the whole chunk residual: leaves the block input in NormOutput and (optionally) the write gains in <c>Gains</c>.</summary>
+    private void Q4GrRead(Q4GrWeights gr, int rows, bool wantInject) => Q4GrReadFrom(gr, _q4!.Residual, rows, wantInject);
+
+    private void Q4GrReadFrom(Q4GrWeights gr, nint residual, int rows, bool wantInject)
+    {
+        var q4 = _q4!;
+        nint streamH = _stream.Handle;
+        int S = q4.Streams, H = Config.HiddenSize;
+        _kernels.LaunchQ4eGroupRmsNorm(q4.Reference, residual, gr.Norm, q4.Xn, rows * S, S, H, Config.NormEpsilon, streamH);
+        Gemm(gr.Down, gr.DownQt, q4.Xn, q4.Low, gr.DownOut, gr.DownIn, rows);
+        _kernels.LaunchQ4eActivateLowRank(q4.Low, (long)rows * gr.DownOut, S, streamH);
+        Gemm(gr.Up, gr.UpQt, q4.Low, q4.Mix, gr.UpOut, gr.UpIn, rows);
+        _kernels.LaunchQ4eMixAndMean(q4.Mix, q4.Xn, _state.NormOutput, rows, S, H, streamH);
+        if (wantInject && gr.Inject != 0)
+        {
+            Gemm(gr.Inject, gr.InjectQt, q4.Xn, q4.Gains, gr.InjectOut, gr.InjectIn, rows);
+            _kernels.LaunchQ4eInjectGains(q4.Gains, (long)rows * S, S, streamH);
+        }
+    }
+
+    private void Q4EmbedRows(ReadOnlySpan<int> tokens, int tc)
+    {
+        nint streamH = _stream.Handle;
+        int H = Config.HiddenSize;
+        if (_tokenEmbedQt is QuantizationType.F32 or QuantizationType.F16 or QuantizationType.Q8_0)
+        {
+            _kernels.LaunchEmbeddingLookupF32(_tokenEmbedDevice, _tokenEmbedQt, _state.TokenIdsDevice, _state.HiddenState, tc, H, streamH);
+            return;
+        }
+        // Block-quantized table (Q4_K / Q5_K / Q6_K / IQ*): dequantize only the looked-up rows to F16 and widen (no F32 copy of the vocab table, CLAUDE.md rule 2).
+        long rowBytes = Dequantize.RowByteSize(H, _tokenEmbedQt);
+        EnsureActivF16InScratch((long)tc * H);
+        for (int t = 0; t < tc; t++)
+            _kernels.LaunchDequantToF16(_tokenEmbedDevice + (nint)(tokens[t] * rowBytes), _tokenEmbedQt, _activF16InScratch + (nint)((long)t * H * sizeof(ushort)), H, streamH);
+        _kernels.LaunchConvertF16ToF32(_activF16InScratch, _state.HiddenState, tc * H, streamH);
+    }
+
+    /// <summary>
+    /// The n-gram (PLE) layer: round-trips the residual through the host (<see cref="Qwen4ExpPleBranch.Apply"/>, bit-identical to the CPU host), exactly as the
+    /// Vulkan host does. One layer on the released model; the table stays in the host mapping.
+    /// </summary>
+    private void Q4ApplyPle(int layer, Qwen4ExpPleBranch ple, ReadOnlySpan<int> tokens, int tc)
+    {
+        var q4 = _q4!;
+        nint streamH = _stream.Handle;
+        long n = (long)tc * q4.Streams * Config.HiddenSize;
+        _kernels.LaunchQ4eResidualToF32(q4.Reference, q4.Residual, q4.Xn, n, streamH);
+        _stream.Synchronize();
+        if (q4.PleHost is null || q4.PleHost.Length < n) q4.PleHost = new float[n];
+        fixed (float* hp = q4.PleHost)
+        {
+            CudaDriverApi.cuMemcpyDtoH_v2((nint)hp, q4.Xn, (nuint)(n * sizeof(float))).ThrowOnError();
+            ple.Apply(tokens, q4.PleState[layer]!, new Span<float>(hp, checked((int)n)));
+            CudaDriverApi.cuMemcpyHtoD_v2(q4.Xn, (nint)hp, (nuint)(n * sizeof(float))).ThrowOnError();
+        }
+        _kernels.LaunchQ4eResidualFromF32(q4.Reference, q4.Xn, q4.Residual, n, streamH);
+    }
+
+    // ───────────────────────────────── QSA layer ─────────────────────────────────
+
+    /// <summary>
+    /// QSA attention layer: the Qwen3.5 full-attention projections (fused <c>[q | gate]</c>, k, v, o; LoRA sites as the hybrid), the indexer, and the gather attention
+    /// over the F16 K/V cache (dense while the visible block count fits the budget, selected blocks plus the partial tail beyond it). Block input in NormOutput;
+    /// the output replaces it.
+    /// </summary>
+    private void ForwardQsaBody(in DeviceFullAttn attn, Q4Indexer ix, int layer, int tc, ReadOnlySpan<int> positions, IKvCache? kvCache)
+    {
+        var q4 = _q4!;
+        var cfg = q4.Q4;
+        nint streamH = _stream.Handle;
+        int nH = Config.NumAttentionHeads, nKv = Config.NumKvHeads, d = Config.HeadDim;
+        int qElems = nH * d, kvElems = nKv * d;
+        int idxHeads = cfg.IndexerHeadCount, idxDim = cfg.IndexerKeyLength, bs = q4.IndexerBlockSize, budget = q4.BudgetBlocks;
+        float eps = Config.NormEpsilon;
+        nint normOut = _state.NormOutput, qgBuf = _state.QGateScratch, q = _state.QScratch, k = _state.KScratch, v = _state.VScratch;
+        nint gate = _state.GateScratch, attnOut = _state.AttnOutput;
+
+        Gemm(attn.QDevice, attn.QQt, normOut, qgBuf, attn.QOutputDim, attn.QInputDim, tc);
+        ApplyLoraSite("q_proj", normOut, qgBuf, tc);   // on the FUSED [q | gate] output, before the split
+        _kernels.LaunchQ4eSplitQGate(qgBuf, q, gate, tc, nH, d, streamH);
+        Gemm(attn.KDevice, attn.KQt, normOut, k, attn.KOutputDim, attn.KInputDim, tc);
+        Gemm(attn.VDevice, attn.VQt, normOut, v, attn.VOutputDim, attn.VInputDim, tc);
+        ApplyLoraSite("k_proj", normOut, k, tc);
+        ApplyLoraSite("v_proj", normOut, v, tc);
+        // The indexer reads the same block input (no LoRA site: it cannot be adapted).
+        Gemm(ix.QProj, ix.QQt, normOut, q4.Iq, ix.QOut, ix.QIn, tc);
+        Gemm(ix.KProj, ix.KQt, normOut, q4.Ik, ix.KOut, ix.KIn, tc);
+
+        _kernels.LaunchRmsNormF32(q, attn.QNormDevice, q, d, eps, tc * nH, streamH);
+        _kernels.LaunchRmsNormF32(k, attn.KNormDevice, k, d, eps, tc * nKv, streamH);
+        _kernels.LaunchRmsNormF32(q4.Iq, ix.QNorm, q4.Iq, idxDim, eps, tc * idxHeads, streamH);
+        _kernels.LaunchRoPEF32(q, k, _state.PositionsDevice, tc, nH, nKv, d, _ropeDim, _ropeTheta, 1, streamH);
+        _kernels.LaunchRoPEF32(q4.Iq, q4.Iq, _state.PositionsDevice, tc, idxHeads, 0, idxDim, _ropeDim, _ropeTheta, 1, streamH);
+
+        // ── K/V -> F16 cache (cached) or per-call F16 scratch (uncached window) ──
+        nint kc, vc;
+        if (kvCache is not null)
+        {
+            int slot = _kvSlotForLayer[layer];
+            WriteF16KvRows(slot, k, v, positions, nKv, d);
+            kc = _f16KCache![slot]; vc = _f16VCache![slot];
+        }
+        else
+        {
+            _kernels.LaunchConvertF32ToF16(k, q4.UncachedK + (nint)((long)positions[0] * kvElems * sizeof(ushort)), tc * kvElems, streamH);
+            _kernels.LaunchConvertF32ToF16(v, q4.UncachedV + (nint)((long)positions[0] * kvElems * sizeof(ushort)), tc * kvElems, streamH);
+            kc = q4.UncachedK; vc = q4.UncachedV;
+        }
+
+        // ── indexer append: pool the blocks this chunk completes, then rewrite the partial tail ──
+        int first = ix.TokenCount;
+        int newTotal = first + tc;
+        Q4EnsureIndexerCapacity(ix, newTotal / bs + 1);
+        int completed = newTotal / bs - first / bs;
+        _kernels.LaunchQ4eIdxPool(q4.Reference, q4.Ik, ix.Tail, ix.Pooled, ix.KNorm, first, completed, bs, idxDim, eps, _ropeDim, _ropeTheta, streamH);
+        _kernels.LaunchQ4eIdxTail(q4.Reference, q4.Ik, ix.Tail, first, tc, bs, idxDim, streamH);
+        ix.TokenCount = newTotal;
+
+        // ── attention ──
+        float scale = 1.0f / MathF.Sqrt(d);
+        int maxVisible = (positions[tc - 1] + 1) / bs;
+        if (maxVisible <= budget)
+        {
+            _kernels.LaunchQ4eQsaAttention(q, kc, vc, 0, _state.PositionsDevice, attnOut, 0, tc, nH, nKv, d, bs, budget, scale, streamH);
+        }
+        else
+        {
+            int esize = q4.IndexerBytesPerElement;
+            long stride = maxVisible;
+            int rowsPerStep = (int)Math.Clamp(Q4ScoreBudgetBytes / (stride * esize), 1, tc);
+            Q4Ensure(ref q4.Scores, ref q4.ScoresBytes, (long)rowsPerStep * stride * esize, "Qwen4Exp indexer scores");
+            Q4Ensure(ref q4.Sel, ref q4.SelBytes, (long)rowsPerStep * budget * sizeof(int), "Qwen4Exp selected blocks");
+            for (int r0 = 0; r0 < tc; r0 += rowsPerStep)
+            {
+                int rows = Math.Min(rowsPerStep, tc - r0);
+                _kernels.LaunchQ4eIdxScore(q4.Reference, q4.Iq, ix.Pooled, q4.Scores, _state.PositionsDevice, r0, rows, idxHeads, idxDim, bs, budget, maxVisible, stride, streamH);
+                _kernels.LaunchQ4eQsaSelect(q4.Reference, q4.Scores, q4.Sel, _state.PositionsDevice, r0, rows, bs, budget, stride, streamH);
+                _kernels.LaunchQ4eQsaAttention(q, kc, vc, q4.Sel, _state.PositionsDevice, attnOut, r0, rows, nH, nKv, d, bs, budget, scale, streamH);
+            }
+        }
+
+        if (_kernels.HasElementwiseF32) _kernels.LaunchSigmoidMulF32(attnOut, gate, (long)tc * qElems, streamH);
+        else LaunchSigmoidMulHostFallback(attnOut, gate, (long)tc * qElems);
+        Gemm(attn.ODevice, attn.OQt, attnOut, _state.NormOutput, attn.OOutputDim, attn.OInputDim, tc);
+        ApplyLoraSite("o_proj", attnOut, _state.NormOutput, tc);
+    }
+
+    // ───────────────────────────────── checkpoint ─────────────────────────────────
+
+    /// <summary>Recurrent checkpoint of a Qwen4-Exp trunk: the GDN state plus each indexer's partial-block tail and count and each n-gram state.</summary>
+    private sealed class Q4Checkpoint(object? gdn, nint[] tails, int[] counts, Qwen4ExpPleState?[] ple) : IDisposable
+    {
+        public object? Gdn { get; } = gdn;
+        public nint[] Tails { get; } = tails;
+        public int[] Counts { get; } = counts;
+        public Qwen4ExpPleState?[] Ple { get; } = ple;
+
+        public void Dispose()
+        {
+            (Gdn as IDisposable)?.Dispose();
+            foreach (nint t in Tails) if (t != 0) CudaDriverApi.cuMemFree_v2(t);
+            foreach (var p in Ple) p?.Dispose();
+        }
+    }
+
+    private object? CheckpointQwen4Exp(object? gdn)
+    {
+        var q4 = _q4!;
+        long tailBytes = (long)q4.IndexerBlockSize * q4.Q4.IndexerKeyLength * q4.IndexerBytesPerElement;
+        var tails = new nint[q4.Indexers.Length];
+        var counts = new int[q4.Indexers.Length];
+        var ple = new Qwen4ExpPleState?[q4.Indexers.Length];
+        try
+        {
+            for (int i = 0; i < tails.Length; i++)
+            {
+                if (q4.Indexers[i] is { } ix)
+                {
+                    AdmitDeviceGrowth(tailBytes, "Qwen4Exp indexer tail checkpoint");
+                    tails[i] = AllocDevice(tailBytes);
+                    CudaDriverApi.cuMemcpyDtoDAsync_v2(tails[i], ix.Tail, (nuint)tailBytes, _stream.Handle).ThrowOnError();
+                    counts[i] = ix.TokenCount;
+                }
+                if (q4.PleState[i] is { } ps)
+                {
+                    ple[i] = q4.Ple[i]!.CreateState();
+                    ple[i]!.CopyFrom(ps);
+                }
+            }
+            _stream.Synchronize();
+        }
+        catch
+        {
+            foreach (nint t in tails) if (t != 0) CudaDriverApi.cuMemFree_v2(t);
+            foreach (var p in ple) p?.Dispose();
+            (gdn as IDisposable)?.Dispose();
+            throw;
+        }
+        return new Q4Checkpoint(gdn, tails, counts, ple);
+    }
+
+    private void RestoreQwen4Exp(Q4Checkpoint cp)
+    {
+        var q4 = _q4!;
+        long tailBytes = (long)q4.IndexerBlockSize * q4.Q4.IndexerKeyLength * q4.IndexerBytesPerElement;
+        for (int i = 0; i < q4.Indexers.Length; i++)
+        {
+            if (q4.Indexers[i] is { } ix)
+            {
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(ix.Tail, cp.Tails[i], (nuint)tailBytes, _stream.Handle).ThrowOnError();
+                ix.TokenCount = cp.Counts[i];
+            }
+            if (q4.PleState[i] is { } ps && cp.Ple[i] is { } saved) ps.CopyFrom(saved);
+        }
+        _stream.Synchronize();
+    }
+
+    /// <summary>Bytes a Qwen4-Exp checkpoint adds to the GDN snapshot (indexer tails + n-gram state).</summary>
+    private long Q4CheckpointExtraBytes()
+    {
+        var q4 = _q4!;
+        long bytes = 0;
+        foreach (var ix in q4.Indexers) if (ix is not null) bytes += (long)q4.IndexerBlockSize * q4.Q4.IndexerKeyLength * q4.IndexerBytesPerElement;
+        foreach (var s in q4.PleState) if (s is not null) bytes += s.StateBytes;
+        return bytes;
+    }
+}

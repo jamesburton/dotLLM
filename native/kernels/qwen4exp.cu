@@ -1,0 +1,401 @@
+// Qwen4-Exp (Qwen3.8-Flash-Next) CUDA kernels (issue #2168): the 4-stream gated residual ("hyper-connection", GR), the QSA indexer
+// (block pooling, scoring, top-k selection) and the QSA gather attention. CPU references: Qwen4ExpGatedResidual.cs and Qwen4ExpQsa.cs.
+//
+// Storage rule (CLAUDE.md "Precision & Expansion Rules", #1107): the cross-layer residual streams and the indexer's pooled keys / tail /
+// scores are the only tensors this file stores, and each is templated on its element type. The default ("compact") instantiations are
+// BF16 residual and F16 indexer state; the _f32 instantiations exist as the reference arm for parity tests (reference/baseline
+// comparisons are the rule's standing exception). Every reduction accumulates in F32 registers.
+// Indexing is size_t / int64_t throughout (CUDA `long` is 32-bit on Windows).
+
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <math.h>
+
+template <typename T> struct Q4eCvt;
+template <> struct Q4eCvt<float>
+{
+    static __device__ __forceinline__ float ld(const float* p, size_t i) { return p[i]; }
+    static __device__ __forceinline__ void st(float* p, size_t i, float v) { p[i] = v; }
+};
+template <> struct Q4eCvt<__half>
+{
+    static __device__ __forceinline__ float ld(const __half* p, size_t i) { return __half2float(p[i]); }
+    static __device__ __forceinline__ void st(__half* p, size_t i, float v) { p[i] = __float2half_rn(v); }
+};
+template <> struct Q4eCvt<__nv_bfloat16>
+{
+    static __device__ __forceinline__ float ld(const __nv_bfloat16* p, size_t i) { return __bfloat162float(p[i]); }
+    static __device__ __forceinline__ void st(__nv_bfloat16* p, size_t i, float v) { p[i] = __float2bfloat16_rn(v); }
+};
+
+__device__ __forceinline__ float* q4e_smem() { extern __shared__ float q4e_dyn_smem[]; return q4e_dyn_smem; }
+__device__ __forceinline__ float q4e_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+// Block-wide sum of `v`; `red` is __shared__ float[32]; every thread receives the total. blockDim.x must be a multiple of 32.
+__device__ __forceinline__ float q4e_block_sum(float v, float* red)
+{
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    __syncthreads();
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    const int nw = blockDim.x >> 5;
+    float t = (lane < nw) ? red[lane] : 0.0f;
+    for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+    return t;
+}
+
+__device__ __forceinline__ float q4e_block_max(float v, float* red)
+{
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    __syncthreads();
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    const int nw = blockDim.x >> 5;
+    float t = (lane < nw) ? red[lane] : -3.0e38f;
+    for (int o = 16; o > 0; o >>= 1) t = fmaxf(t, __shfl_xor_sync(0xffffffffu, t, o));
+    return t;
+}
+
+// ───────────────────────────── gated residual ─────────────────────────────
+
+// res[t, s, :] = emb[t, :]   (Qwen4ExpGatedResidual.Broadcast)
+template <typename RT>
+__device__ void q4e_broadcast_impl(const float* __restrict__ emb, RT* __restrict__ res, int T, int S, int H)
+{
+    const size_t row = (size_t)S * H, total = (size_t)T * row;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x)
+    {
+        const size_t t = i / row, h = (i - t * row) % (size_t)H;
+        Q4eCvt<RT>::st(res, i, emb[t * H + h]);
+    }
+}
+
+// xn[t, s, :] = rmsnorm(res[t, s, :]) * gamma[s, :]   grid = T * S blocks   (Qwen4ExpGatedResidual.GroupRmsNorm)
+template <typename RT>
+__device__ void q4e_group_rmsnorm_impl(const RT* __restrict__ res, const float* __restrict__ gamma, float* __restrict__ xn, int S, int H, float eps)
+{
+    __shared__ float red[32];
+    const size_t base = (size_t)blockIdx.x * H;
+    const int s = blockIdx.x % S;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < H; i += blockDim.x) { const float v = Q4eCvt<RT>::ld(res, base + i); ss += v * v; }
+    ss = q4e_block_sum(ss, red);
+    const float scale = 1.0f / sqrtf(ss / (float)H + eps);
+    for (int i = threadIdx.x; i < H; i += blockDim.x)
+        xn[base + i] = Q4eCvt<RT>::ld(res, base + i) * scale * gamma[(size_t)s * H + i];
+}
+
+// res[t, s, :] += gains[t, s] * y[t, :]   (Qwen4ExpGatedResidual.Write)
+template <typename RT>
+__device__ void q4e_write_impl(RT* __restrict__ res, const float* __restrict__ y, const float* __restrict__ gains, int T, int S, int H)
+{
+    const size_t row = (size_t)S * H, total = (size_t)T * row;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x)
+    {
+        const size_t t = i / row, rem = i - t * row, s = rem / (size_t)H, h = rem - s * (size_t)H;
+        Q4eCvt<RT>::st(res, i, Q4eCvt<RT>::ld(res, i) + gains[t * S + s] * y[t * H + h]);
+    }
+}
+
+template <typename RT>
+__device__ void q4e_to_f32_impl(const RT* __restrict__ src, float* __restrict__ dst, size_t n)
+{
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) dst[i] = Q4eCvt<RT>::ld(src, i);
+}
+
+template <typename RT>
+__device__ void q4e_from_f32_impl(const float* __restrict__ src, RT* __restrict__ dst, size_t n)
+{
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) Q4eCvt<RT>::st(dst, i, src[i]);
+}
+
+#define Q4E_RES_KERNELS(SUF, RT) \
+extern "C" __global__ void __launch_bounds__(256) q4e_broadcast_##SUF(const float* emb, RT* res, int T, int S, int H) { q4e_broadcast_impl<RT>(emb, res, T, S, H); } \
+extern "C" __global__ void __launch_bounds__(256) q4e_group_rmsnorm_##SUF(const RT* res, const float* gamma, float* xn, int S, int H, float eps) { q4e_group_rmsnorm_impl<RT>(res, gamma, xn, S, H, eps); } \
+extern "C" __global__ void __launch_bounds__(256) q4e_write_##SUF(RT* res, const float* y, const float* gains, int T, int S, int H) { q4e_write_impl<RT>(res, y, gains, T, S, H); } \
+extern "C" __global__ void __launch_bounds__(256) q4e_res_to_f32_##SUF(const RT* src, float* dst, size_t n) { q4e_to_f32_impl<RT>(src, dst, n); } \
+extern "C" __global__ void __launch_bounds__(256) q4e_res_from_f32_##SUF(const float* src, RT* dst, size_t n) { q4e_from_f32_impl<RT>(src, dst, n); }
+
+Q4E_RES_KERNELS(f32, float)
+Q4E_RES_KERNELS(bf16, __nv_bfloat16)
+
+// v = silu(v / S)   (Qwen4ExpGatedResidual.ActivateLowRank)
+extern "C" __global__ void __launch_bounds__(256) q4e_activate_low_rank(float* v, size_t n, int S)
+{
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
+    {
+        const float a = v[i] / (float)S;
+        v[i] = a / (1.0f + expf(-a));
+    }
+}
+
+// h[t, :] = mean_s( sigmoid(up[t, s, :]) * xn[t, s, :] )   grid = T blocks   (Qwen4ExpGatedResidual.MixAndMean)
+extern "C" __global__ void __launch_bounds__(256) q4e_mix_and_mean(const float* __restrict__ up, const float* __restrict__ xn, float* __restrict__ h, int S, int H)
+{
+    const size_t t = blockIdx.x, row = (size_t)S * H;
+    for (int i = threadIdx.x; i < H; i += blockDim.x)
+    {
+        float acc = q4e_sigmoid(up[t * row + i]) * xn[t * row + i];
+        for (int s = 1; s < S; s++) acc += q4e_sigmoid(up[t * row + (size_t)s * H + i]) * xn[t * row + (size_t)s * H + i];
+        h[t * H + i] = acc * (1.0f / (float)S);
+    }
+}
+
+// g = 2 * sigmoid(g / S)   (Qwen4ExpGatedResidual.InjectGains)
+extern "C" __global__ void __launch_bounds__(256) q4e_inject_gains(float* g, size_t n, int S)
+{
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
+        g[i] = 2.0f * q4e_sigmoid(g[i] * (1.0f / (float)S));
+}
+
+// ───────────────────────────── QSA indexer ─────────────────────────────
+
+// Pools every block that completes inside this chunk. Token p of the sequence is read from `tail` (positions [b0*bs, first), b0 = first / bs)
+// or from `chunk` (positions [first, first + T)). Mean (F32, summed in token order, then * 1/bs), RMS norm with gamma, NeoX rope at the block's
+// first position over the first ropeDim channels (Qwen4ExpIndexerCache.Append). grid = number of completed blocks, dyn smem = (d + 32) floats.
+template <typename IT>
+__device__ void q4e_idx_pool_impl(const float* __restrict__ chunk, const IT* __restrict__ tail, IT* __restrict__ pooled, const float* __restrict__ gamma,
+                                  int first, int bs, int d, float eps, int ropeDim, float theta)
+{
+    float* sm = q4e_smem();
+    float* mean = sm;
+    float* red = sm + d;
+    const int b0 = first / bs;
+    const int b = b0 + blockIdx.x;
+    float ss = 0.0f;
+    for (int c = threadIdx.x; c < d; c += blockDim.x)
+    {
+        float acc = 0.0f;
+        for (int j = 0; j < bs; j++)
+        {
+            const int p = b * bs + j;
+            acc += (p < first) ? Q4eCvt<IT>::ld(tail, (size_t)(p - b0 * bs) * d + c) : chunk[(size_t)(p - first) * d + c];
+        }
+        const float m = acc * (1.0f / (float)bs);
+        mean[c] = m;
+        ss += m * m;
+    }
+    ss = q4e_block_sum(ss, red);
+    const float scale = 1.0f / sqrtf(ss / (float)d + eps);
+    __syncthreads();
+    for (int c = threadIdx.x; c < d; c += blockDim.x) mean[c] = mean[c] * scale * gamma[c];
+    __syncthreads();
+    const int half = ropeDim / 2;
+    const float startPos = (float)((size_t)b * bs);
+    for (int c = threadIdx.x; c < d; c += blockDim.x)
+    {
+        float v = mean[c];
+        if (c < ropeDim)
+        {
+            const int i = c < half ? c : c - half;
+            const float freq = 1.0f / powf(theta, (float)(2 * i) / (float)ropeDim);
+            const float angle = startPos * freq;
+            const float cs = cosf(angle), sn = sinf(angle);
+            const float x0 = mean[i], x1 = mean[i + half];
+            v = (c < half) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
+        }
+        Q4eCvt<IT>::st(pooled, (size_t)b * d + c, v);
+    }
+}
+
+// New partial-block tail after the chunk: tokens [newTotal - newTotal % bs, newTotal). One block; dyn smem = bs * d floats (staged so the
+// in-place overlap with the old tail cannot race).
+template <typename IT>
+__device__ void q4e_idx_tail_impl(const float* __restrict__ chunk, IT* __restrict__ tail, int first, int T, int bs, int d)
+{
+    float* sm = q4e_smem();
+    const int newTotal = first + T, tailNew = newTotal % bs, b0 = first / bs;
+    for (int e = threadIdx.x; e < tailNew * d; e += blockDim.x)
+    {
+        const int j = e / d, c = e - j * d;
+        const int p = newTotal - tailNew + j;
+        sm[e] = (p < first) ? Q4eCvt<IT>::ld(tail, (size_t)(p - b0 * bs) * d + c) : chunk[(size_t)(p - first) * d + c];
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < tailNew * d; e += blockDim.x) Q4eCvt<IT>::st(tail, (size_t)e, sm[e]);
+}
+
+// scores[r, b] = (sum_h max(0, dot(iq[tok, h, :], pooled[b, :]))) / sqrt(d) for every complete block visible to row r's position, rows whose
+// visible block count fits the budget are dense and skipped. grid = (ceil(maxBlocks / 8), rows), 256 threads (8 warps, one block per warp).
+template <typename IT>
+__device__ void q4e_idx_score_impl(const float* __restrict__ iq, const IT* __restrict__ pooled, IT* __restrict__ scores, const int* __restrict__ positions,
+                                   int row0, int heads, int d, int bs, int budgetBlocks, size_t scoreStride)
+{
+    float* qs = q4e_smem();
+    const int r = blockIdx.y, tok = row0 + r;
+    const int nb = (positions[tok] + 1) / bs;
+    if (nb <= budgetBlocks) return;
+    for (int e = threadIdx.x; e < heads * d; e += blockDim.x) qs[e] = iq[(size_t)tok * heads * d + e];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int b = blockIdx.x * 8 + warp;
+    if (b >= nb) return;
+    const float inv = 1.0f / sqrtf((float)d);
+    float s = 0.0f;
+    for (int h = 0; h < heads; h++)
+    {
+        float dot = 0.0f;
+        for (int c = lane; c < d; c += 32) dot += qs[h * d + c] * Q4eCvt<IT>::ld(pooled, (size_t)b * d + c);
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        if (dot > 0.0f) s += dot;
+    }
+    if (lane == 0) Q4eCvt<IT>::st(scores, (size_t)r * scoreStride + b, s * inv);
+}
+
+// Block-wide exclusive scan of an int flag; returns the exclusive prefix and writes the block total to *total. blockDim.x == 1024.
+__device__ __forceinline__ int q4e_block_excl_scan(int v, int* warpSums, int* total)
+{
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int x = v;
+    for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+    __syncthreads();
+    if (lane == 31) warpSums[warp] = x;
+    __syncthreads();
+    if (warp == 0)
+    {
+        int w = warpSums[lane];
+        int wx = w;
+        for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, wx, o); if (lane >= o) wx += y; }
+        warpSums[lane] = wx - w;      // exclusive prefix of the warp sums
+        if (lane == 31) *total = wx;
+    }
+    __syncthreads();
+    return warpSums[warp] + x - v;
+}
+
+__device__ __forceinline__ unsigned q4e_key_bits(float s) { return __float_as_uint(s > 0.0f ? s : 0.0f); }   // scores are >= 0: the bit pattern orders like the value
+
+// Top `budgetBlocks` blocks of each sparse row by (score desc, index asc), emitted in ASCENDING block order (Qwen4ExpQsa.SelectBlocks).
+// The k-th largest key is found by a 32-step bitwise search, then ties at that key take the lowest indices. grid = rows, 1024 threads.
+template <typename IT>
+__device__ void q4e_qsa_select_impl(const IT* __restrict__ scores, int* __restrict__ sel, const int* __restrict__ positions,
+                                    int row0, int bs, int budgetBlocks, size_t scoreStride)
+{
+    __shared__ int cnt, total, warpSums[32];
+    const int r = blockIdx.x, tok = row0 + r;
+    const int nb = (positions[tok] + 1) / bs;
+    if (nb <= budgetBlocks) return;
+    const IT* sc = scores + (size_t)r * scoreStride;
+    unsigned prefix = 0;
+    for (int bit = 31; bit >= 0; bit--)
+    {
+        const unsigned cand = prefix | (1u << bit);
+        if (threadIdx.x == 0) cnt = 0;
+        __syncthreads();
+        int local = 0;
+        for (int b = threadIdx.x; b < nb; b += blockDim.x) local += (q4e_key_bits(Q4eCvt<IT>::ld(sc, b)) >= cand) ? 1 : 0;
+        atomicAdd(&cnt, local);
+        __syncthreads();
+        if (cnt >= budgetBlocks) prefix = cand;
+        __syncthreads();
+    }
+    // Number of keys strictly above the threshold, then the tie quota.
+    if (threadIdx.x == 0) cnt = 0;
+    __syncthreads();
+    int local = 0;
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) local += (q4e_key_bits(Q4eCvt<IT>::ld(sc, b)) > prefix) ? 1 : 0;
+    atomicAdd(&cnt, local);
+    __syncthreads();
+    const int need = budgetBlocks - cnt;     // ties to take, lowest index first
+    int eqBase = 0, selBase = 0;
+    for (int c0 = 0; c0 < nb; c0 += blockDim.x)
+    {
+        const int b = c0 + threadIdx.x;
+        const unsigned k = (b < nb) ? q4e_key_bits(Q4eCvt<IT>::ld(sc, b)) : 0u;
+        const int gt = (b < nb && k > prefix) ? 1 : 0;
+        const int eq = (b < nb && k == prefix) ? 1 : 0;
+        const int eqEx = q4e_block_excl_scan(eq, warpSums, &total);
+        const int eqTotal = total;
+        const int chosen = gt || (eq && (eqBase + eqEx) < need);
+        const int selEx = q4e_block_excl_scan(chosen, warpSums, &total);
+        if (chosen) sel[(size_t)r * budgetBlocks + selBase + selEx] = b;
+        selBase += total;
+        eqBase += eqTotal;
+        __syncthreads();
+    }
+}
+
+#define Q4E_IDX_KERNELS(SUF, IT) \
+extern "C" __global__ void __launch_bounds__(256) q4e_idx_pool_##SUF(const float* chunk, const IT* tail, IT* pooled, const float* gamma, int first, int bs, int d, float eps, int ropeDim, float theta) { q4e_idx_pool_impl<IT>(chunk, tail, pooled, gamma, first, bs, d, eps, ropeDim, theta); } \
+extern "C" __global__ void __launch_bounds__(256) q4e_idx_tail_##SUF(const float* chunk, IT* tail, int first, int T, int bs, int d) { q4e_idx_tail_impl<IT>(chunk, tail, first, T, bs, d); } \
+extern "C" __global__ void __launch_bounds__(256) q4e_idx_score_##SUF(const float* iq, const IT* pooled, IT* scores, const int* positions, int row0, int heads, int d, int bs, int budgetBlocks, size_t scoreStride) { q4e_idx_score_impl<IT>(iq, pooled, scores, positions, row0, heads, d, bs, budgetBlocks, scoreStride); } \
+extern "C" __global__ void __launch_bounds__(1024) q4e_qsa_select_##SUF(const IT* scores, int* sel, const int* positions, int row0, int bs, int budgetBlocks, size_t scoreStride) { q4e_qsa_select_impl<IT>(scores, sel, positions, row0, bs, budgetBlocks, scoreStride); }
+
+Q4E_IDX_KERNELS(f32, float)
+Q4E_IDX_KERNELS(f16, __half)
+
+// ───────────────────────────── QSA gather attention ─────────────────────────────
+
+// One (row, head) per block, 128 threads. Keys: dense rows (visible complete blocks fit the budget) attend positions [0, pos]; sparse rows attend the
+// selected blocks (ascending) then the partial tail block (Qwen4ExpQsa.BuildKeyList). K / V are read straight from the F16 cache (no widened copy).
+// Softmax in F32 registers / shared memory. dyn smem = (maxKeys + d) floats, maxKeys = budgetBlocks * bs + bs - 1.
+extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention(
+    const float* __restrict__ q,          // [T, nH, d] F32 (normed, roped)
+    const __half* __restrict__ kc,        // [maxLen, nKV * d] F16
+    const __half* __restrict__ vc,
+    const int* __restrict__ sel,          // [rows, budgetBlocks]
+    const int* __restrict__ positions,
+    float* __restrict__ out,              // [T, nH, d]
+    int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale)
+{
+    float* sm = q4e_smem();
+    const int r = blockIdx.x, tok = row0 + r, h = blockIdx.y;
+    const int pos = positions[tok];
+    const int nb = (pos + 1) / bs;
+    const bool dense = nb <= budgetBlocks;
+    const int tailCount = pos + 1 - nb * bs;
+    const int n = dense ? pos + 1 : budgetBlocks * bs + tailCount;
+    const int maxKeys = budgetBlocks * bs + bs - 1;
+    float* scores = sm;
+    float* qs = sm + maxKeys;
+    __shared__ float red[32];
+    const int kvh = h / (nH / nKV);
+    const size_t kvElems = (size_t)nKV * d;
+    for (int c = threadIdx.x; c < d; c += blockDim.x) qs[c] = q[((size_t)tok * nH + h) * d + c];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float localMax = -3.0e38f;
+    for (int i = warp; i < n; i += 4)
+    {
+        const int key = dense ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs));
+        const __half* kp = kc + (size_t)key * kvElems + (size_t)kvh * d;
+        float dot = 0.0f;
+        for (int c = lane; c < d; c += 32) dot += qs[c] * __half2float(kp[c]);
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        dot *= scale;
+        if (lane == 0) scores[i] = dot;
+        localMax = fmaxf(localMax, dot);
+    }
+    const float mx = q4e_block_max(localMax, red);    // also orders the scores[] writes before the reads below
+    float localSum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { const float e = expf(scores[i] - mx); scores[i] = e; localSum += e; }
+    const float sum = q4e_block_sum(localSum, red);
+    __syncthreads();
+    for (int c = threadIdx.x; c < d; c += blockDim.x)
+    {
+        float acc = 0.0f;
+        for (int i = 0; i < n; i++)
+        {
+            const int key = dense ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs));
+            acc += scores[i] * __half2float(vc[(size_t)key * kvElems + (size_t)kvh * d + c]);
+        }
+        out[((size_t)tok * nH + h) * d + c] = acc / sum;
+    }
+}
+
+// De-interleaves the fused [q | gate] projection: qg[t, h, 0:d] -> q, qg[t, h, d:2d] -> gate (one launch instead of 2 * T * numHeads memcpys).
+extern "C" __global__ void __launch_bounds__(256) q4e_split_qgate(const float* __restrict__ qg, float* __restrict__ q, float* __restrict__ gate, int T, int nH, int d)
+{
+    const size_t total = (size_t)T * nH * d;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x)
+    {
+        const size_t th = i / (size_t)d, c = i - th * (size_t)d;
+        const size_t src = th * 2 * (size_t)d + c;
+        q[i] = qg[src];
+        gate[i] = qg[src + d];
+    }
+}

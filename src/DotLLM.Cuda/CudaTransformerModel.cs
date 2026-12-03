@@ -4262,7 +4262,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     internal static void RejectUnsupportedArchitecture(ModelConfig config)
     {
         if (config.Architecture == Architecture.Qwen4Exp)
-            throw new NotSupportedException(Qwen4ExpConfig.UnsupportedMessage("CUDA"));
+            throw new NotSupportedException("Qwen4Exp does not run on the plain CudaTransformerModel (4-stream gated residual, QSA indexer, n-gram branch); CudaModelLoader.CreateFromGguf routes it to its own host (CudaQwen3MoeHybridTransformerModel in Qwen4Exp mode, #2168).");
         if (config.Architecture == Architecture.MiMoV2)
             throw new NotSupportedException(ModelConfig.MiMoV2UnsupportedMessage("CUDA"));
         if (config.Architecture == Architecture.Glm4Moe)

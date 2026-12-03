@@ -127,7 +127,18 @@ public static class CudaModelLoader
                     + "and weight the wrong experts. Use the CPU backend. Tracked in issue #742.");
 
             case Architecture.Qwen4Exp:
-                throw new NotSupportedException(Qwen4ExpConfig.UnsupportedMessage("CUDA"));
+            {
+                // #2168: Qwen4Exp runs on the Qwen3.5 hybrid's building blocks (GDN / MoE / quantized GEMM) in "Q4 mode"; see
+                // CudaQwen3MoeHybridTransformerModel.Qwen4Exp.cs. The Edge0 skeleton (experts in a strata pack, 145B) and the MTP head have no CUDA path yet.
+                if (DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf))
+                    throw new NotSupportedException(
+                        "Qwen4Exp CUDA: this GGUF is an Edge0 skeleton (routed experts live in a strata pack beside it). CUDA does not read strata packs yet - the 145B latent-MoE " +
+                        "needs per-expert streaming from the pack, which does not fit the resident-bank design of this host. Tracked in the Edge0 epic #1966 (CUDA follow-up of #2168); " +
+                        "use the Vulkan or CPU backend.");
+                var q4e = Architectures.CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(
+                    gguf, config, Architectures.CudaQwen4ExpPrecisionSetting.FromEnvironment(), deviceId, ptxDir);
+                return (q4e, size => q4e.CreateKvCache(size));
+            }
 
             case Architecture.Glm4Moe:
                 throw new NotSupportedException(ModelConfig.Glm4MoeUnsupportedMessage("CUDA"));
