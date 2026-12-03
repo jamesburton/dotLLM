@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.PositionEncoding;
 using DotLLM.Core.Tensors;
@@ -248,6 +249,44 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
     }
 
     /// <inheritdoc/>
+    public bool SupportsRuntimeLora => true;
+
+    // Each stage sees the adapter through a window of ITS layers (stage-local indices), staged as F16 on ITS device (#2143).
+    private ILoraAdapter? _windowsFor;
+    private DotLLM.Core.Lora.LayerWindowLoraAdapter? _w0, _w1;
+
+    private (ILoraAdapter W0, ILoraAdapter W1) Windows(ILoraAdapter adapter)
+    {
+        if (!ReferenceEquals(_windowsFor, adapter))
+        {
+            _w0 = new DotLLM.Core.Lora.LayerWindowLoraAdapter(adapter, 0, _splitLayer);
+            _w1 = new DotLLM.Core.Lora.LayerWindowLoraAdapter(adapter, _splitLayer, Config.NumLayers - _splitLayer);
+            _windowsFor = adapter;
+        }
+        return (_w0!, _w1!);
+    }
+
+    /// <inheritdoc/>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        var (w0, w1) = Windows(adapter);
+        _stage0.ValidateAdapter(w0);
+        _stage1.ValidateAdapter(w1);
+    }
+
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
+    {
+        if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
+        RequireAdapterAcceptable(adapter);   // both stages, before stage 0 advances any state
+        var (w0, w1) = Windows(adapter);
+        _stage0.SetAdapter(w0);
+        _stage1.SetAdapter(w1);
+        try { return Forward(tokenIds, positions, deviceId, kvCache); }
+        finally { _stage0.ClearAdapter(); _stage1.ClearAdapter(); }
+    }
+
+    /// <inheritdoc/>
     public void Dispose()
     {
         _spillMonitor.Dispose();
@@ -458,6 +497,26 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
         RunLayers(positions, seqLen, kvCache);
     }
 
+    // ── LoRA (#2143): this stage's window of the adapter, staged on THIS device ──
+
+    private readonly CudaWindowLora _lora = new();
+
+    /// <summary>Selects the adapter window (layer indices local to this stage) for the next forwards, staging its F16 factors on this stage's own device.</summary>
+    internal void SetAdapter(ILoraAdapter? window)
+    {
+        _context.MakeCurrent();
+        _lora.Select(window, _config, _kernels, _stream.Handle);
+    }
+
+    /// <summary>Stops applying the adapter (the staged factors stay resident for the next request with it).</summary>
+    internal void ClearAdapter() => _lora.Select(null, _config, _kernels, _stream.Handle);
+
+    /// <summary>Refuses, before any compute, an adapter entry of this stage's window with no hook or a wrong shape.</summary>
+    internal void ValidateAdapter(ILoraAdapter window) => CudaWindowLora.Validate(window, _layerCount, _weights);
+
+    private void Lora(int layer, string proj, nint xDev, nint yDev, int seqLen)
+        => _lora.Apply(layer, proj, xDev, yDev, seqLen, _state, _stream.Handle, _cublas.Handle);
+
     // ── Shared layer loop (mirrors HybridVulkanCudaTransformerModel.EnqueueCudaPhase) ──
 
     private void RunLayers(ReadOnlySpan<int> positions, int seqLen, CudaKvCache? kvCache)
@@ -504,6 +563,12 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
                 lw.KOutputDim, lw.KInputDim, seqLen, s, cublasH);
             Project(lw.VQuant, lw.VQuantType, lw.V, _state.NormOutput, _state.V,
                 lw.VOutputDim, lw.VInputDim, seqLen, s, cublasH);
+            if (_lora.Active)   // #2143: the delta joins each projection's output (stage-local layer index; the adapter is this stage's window)
+            {
+                Lora(local, "q_proj", _state.NormOutput, _state.Q, seqLen);
+                Lora(local, "k_proj", _state.NormOutput, _state.K, seqLen);
+                Lora(local, "v_proj", _state.NormOutput, _state.V, seqLen);
+            }
 
             if (lw.QBias != 0) _kernels.LaunchBiasAdd(_state.Q, lw.QBias, lw.QOutputDim, seqLen, s);
             if (lw.KBias != 0) _kernels.LaunchBiasAdd(_state.K, lw.KBias, lw.KOutputDim, seqLen, s);
@@ -542,6 +607,7 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
 
             Project(lw.OQuant, lw.OQuantType, lw.O, _state.AttnOutput, _state.NormOutput,
                 lw.OOutputDim, lw.OInputDim, seqLen, s, cublasH);
+            if (_lora.Active) Lora(local, "o_proj", _state.AttnOutput, _state.NormOutput, seqLen);
             if (lw.OBias != 0) _kernels.LaunchBiasAdd(_state.NormOutput, lw.OBias, lw.OOutputDim, seqLen, s);
 
             _kernels.LaunchFusedAddRmsNorm(_state.Residual, _state.NormOutput,
@@ -552,6 +618,11 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
                 lw.GateOutputDim, lw.GateInputDim, seqLen, s, cublasH);
             Project(lw.UpQuant, lw.UpQuantType, lw.Up, _state.NormOutput, _state.FfnUp,
                 lw.UpOutputDim, lw.UpInputDim, seqLen, s, cublasH);
+            if (_lora.Active)
+            {
+                Lora(local, "gate_proj", _state.NormOutput, _state.FfnGate, seqLen);
+                Lora(local, "up_proj", _state.NormOutput, _state.FfnUp, seqLen);
+            }
 
             if (lw.GateBias != 0) _kernels.LaunchBiasAdd(_state.FfnGate, lw.GateBias, lw.GateOutputDim, seqLen, s);
             if (lw.UpBias != 0) _kernels.LaunchBiasAdd(_state.FfnUp, lw.UpBias, lw.UpOutputDim, seqLen, s);
@@ -561,6 +632,7 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
 
             Project(lw.DownQuant, lw.DownQuantType, lw.Down, _state.SiluOutput, _state.NormOutput,
                 lw.DownOutputDim, lw.DownInputDim, seqLen, s, cublasH);
+            if (_lora.Active) Lora(local, "down_proj", _state.SiluOutput, _state.NormOutput, seqLen);
             if (lw.DownBias != 0) _kernels.LaunchBiasAdd(_state.NormOutput, lw.DownBias, lw.DownOutputDim, seqLen, s);
 
             if (local < _layerCount - 1)
@@ -682,6 +754,7 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
     public void Dispose()
     {
         _context.MakeCurrent();
+        _lora.Dispose();
         if (_tempF32Device != 0)
         {
             CudaDriverApi.cuMemFree_v2(_tempF32Device);

@@ -508,6 +508,109 @@ public sealed unsafe class VulkanPipelineParityTests
         return null;
     }
 
+    // ── LoRA across the pipeline (#2143): each stage applies its window of the adapter on its own device ──
+
+    private static DotLLM.Core.Lora.LoraAdapter BuildPipelineAdapter(string name, int seed, float alpha = 8f, int rank = 2)
+    {
+        var rng = new Random(seed);
+        var adapter = new DotLLM.Core.Lora.LoraAdapter(name, rank, alpha, ["q_proj"]);
+        int qOut = NumAttentionHeads * HeadDim, kvOut = NumKvHeads * HeadDim;
+        for (int l = 0; l < NumLayers; l++)
+        {
+            foreach (var (proj, i, o) in new[] { ("q_proj", HiddenSize, qOut), ("k_proj", HiddenSize, kvOut), ("v_proj", HiddenSize, kvOut), ("o_proj", qOut, HiddenSize),
+                         ("gate_proj", HiddenSize, IntermediateSize), ("up_proj", HiddenSize, IntermediateSize), ("down_proj", IntermediateSize, HiddenSize) })
+            {
+                nint b = DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)i * rank), a = DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)rank * o);
+                var bs = new Span<float>((void*)b, i * rank); var asp = new Span<float>((void*)a, rank * o);
+                for (int k = 0; k < bs.Length; k++) bs[k] = (float)((rng.NextDouble() * 2 - 1) * 0.2);
+                for (int k = 0; k < asp.Length; k++) asp[k] = (float)((rng.NextDouble() * 2 - 1) * 0.2);
+                adapter.AddLayerWeights(l, proj, new DotLLM.Core.Lora.LoraLayerWeights(a, b, i, o));
+            }
+        }
+        return adapter;
+    }
+
+    /// <summary>
+    /// The pipeline applies the adapter on both stages: prefill and decode (KV carried across both stages) under an adapter equal the single-device model under the same
+    /// adapter; the adapter measurably acts; a base request afterwards equals base.
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(SplitPoints))]
+    public void PipelineModel_UnderAnAdapter_MatchesTheSingleDeviceModelUnderTheSameAdapter(int splitAt)
+    {
+        Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan loader/driver available.");
+        string? spvDir = FindSpvDir();
+        Skip.If(spvDir is null, "SPIR-V shader files not found; build with Vulkan SDK.");
+        int[] preIds = [3, 1, 4, 2]; int[] prePos = [0, 1, 2, 3];
+        int[] decIds = [5]; int[] decPos = [4];
+        using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
+        using var device = VulkanDevice.Create();
+        using var adapter = BuildPipelineAdapter("a", 7);
+
+        float[] fullBase, fullAdapter, fullDecAdapter;
+        using (var full = VulkanTransformerModel.BuildFromPrebuiltWeights(device, fixture.Config, fixture.Weights, spvDir!))
+        {
+            using (ITensor t = full.Forward(preIds, prePos, 0, null)) fullBase = LastRow(t);
+            using (ITensor t = full.Forward(preIds, prePos, 0, null, adapter)) fullAdapter = LastRow(t);
+            using var kv = full.CreateKvCache(MaxSeqLen);
+            using (var _ = full.Forward(preIds, prePos, 0, kv, adapter)) { }
+            using (ITensor t = full.Forward(decIds, decPos, 0, kv, adapter)) fullDecAdapter = LastRow(t);
+        }
+        Assert.True(MaxAbsDiff(fullBase, fullAdapter) > 1e-2f, "the adapter must visibly act");
+
+        using var pipe = VulkanPipelineTransformerModel.BuildFromPrebuiltWeights(device, device, fixture.Config, fixture.Weights, splitAt, spvDir!);
+        Assert.True(((IModel)pipe).SupportsRuntimeLora);
+        float[] pipeAdapter, pipeBase, pipeDecAdapter;
+        using (ITensor t = pipe.Forward(preIds, prePos, 0, null, adapter)) pipeAdapter = LastRow(t);
+        using (ITensor t = pipe.Forward(preIds, prePos, 0, null)) pipeBase = LastRow(t);
+        using var pkv = pipe.CreateKvCache(MaxSeqLen);
+        using (var _ = pipe.Forward(preIds, prePos, 0, pkv, adapter)) { }
+        using (ITensor t = pipe.Forward(decIds, decPos, 0, pkv, adapter)) pipeDecAdapter = LastRow(t);
+
+        AssertLogitsMatch(fullAdapter, pipeAdapter, $"lora-prefill/split={splitAt}");
+        AssertLogitsMatch(fullBase, pipeBase, $"lora-base-after/split={splitAt}");
+        AssertLogitsMatch(fullDecAdapter, pipeDecAdapter, $"lora-decode/split={splitAt}");
+    }
+
+    /// <summary>Pipelined ForwardBatch: adapter A, none and adapter B in one batch, each result equals the per-request single-device forward with its own adapter.</summary>
+    [SkippableFact]
+    public void PipelinedForwardBatch_MixedAdapters_EachRequestGetsItsOwn()
+    {
+        Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan loader/driver available.");
+        string? spvDir = FindSpvDir();
+        Skip.If(spvDir is null, "SPIR-V shader files not found; build with Vulkan SDK.");
+        using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
+        using var device = VulkanDevice.Create();
+        using var a = BuildPipelineAdapter("a", 7);
+        using var b = BuildPipelineAdapter("b", 19);
+        int[] ids = [3, 1, 4, 2]; int[] pos = [0, 1, 2, 3];
+        DotLLM.Core.Lora.ILoraAdapter?[] adapters = [a, null, b];
+
+        var expected = new List<float[]>();
+        using (var full = VulkanTransformerModel.BuildFromPrebuiltWeights(device, fixture.Config, fixture.Weights, spvDir!))
+            foreach (var ad in adapters)
+                using (ITensor t = ad is null ? full.Forward(ids, pos, 0, null) : full.Forward(ids, pos, 0, null, ad)) expected.Add(LastRow(t));
+        Assert.True(MaxAbsDiff(expected[0], expected[1]) > 1e-2f && MaxAbsDiff(expected[0], expected[2]) > 1e-2f && MaxAbsDiff(expected[1], expected[2]) > 1e-2f, "A, base and B must be distinguishable");
+
+        using var pipe = VulkanPipelineTransformerModel.BuildFromPrebuiltWeights(device, device, fixture.Config, fixture.Weights, 2, spvDir!);
+        var kvs = adapters.Select(_ => pipe.CreateKvCache(MaxSeqLen)).ToArray();
+        try
+        {
+            var reqs = adapters.Select((ad, i) => new SequenceForwardRequest { TokenIds = ids, Positions = pos, KvCache = kvs[i], Adapter = ad }).ToArray();
+            var res = pipe.ForwardBatch(reqs, 0);
+            try { for (int i = 0; i < res.Count; i++) AssertLogitsMatch(expected[i], LastRow(res[i]), $"batch-request-{i}"); }
+            finally { foreach (var r in res) r.Dispose(); }
+        }
+        finally { foreach (var k in kvs) k.Dispose(); }
+    }
+
+    private static float MaxAbsDiff(float[] x, float[] y)
+    {
+        float m = 0f;
+        for (int i = 0; i < x.Length; i++) m = MathF.Max(m, MathF.Abs(x[i] - y[i]));
+        return m;
+    }
+
     // ── Synthetic 4-layer dense fixture (mirrors HybridVulkanCudaParityTests.DenseFixture) ──
     private sealed unsafe class DenseFixture : IDisposable
     {

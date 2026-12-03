@@ -35,7 +35,15 @@ public sealed class LayerWindowLoraAdapter(ILoraAdapter inner, int first, int co
         => (uint)layerIndex < (uint)count ? inner.GetLayerWeights(layerIndex + first, projName, region) : null;
 
     /// <inheritdoc/>
-    public bool IsCompatible(ModelConfig baseConfig) => inner.IsCompatible(baseConfig);
+    /// <remarks>Checks the window's entries (window-local layer indices) against <paramref name="baseConfig"/>, which a split model gives as the config of the slice it runs.</remarks>
+    public bool IsCompatible(ModelConfig baseConfig)
+    {
+        var entries = EnumerateWeights();
+        if (entries is null) return inner.IsCompatible(baseConfig);
+        foreach (var (layer, proj, _, w) in entries)
+            if (!LoraAdapter.IsCompatibleEntry(layer, proj, w, baseConfig)) return false;
+        return true;
+    }
 
     /// <inheritdoc/>
     public IReadOnlyList<(int Layer, string Proj, LoraRegion Region, LoraLayerWeights Weights)>? EnumerateWeights()

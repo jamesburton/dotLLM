@@ -6308,6 +6308,13 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// <param name="kvCache">This stage's KV cache (sized to its layer window), or null for a cacheless prefill.</param>
     /// <returns>Logits for the last position — identical shape/semantics to <see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?)"/>.</returns>
     internal ITensor ForwardFromHidden(ReadOnlySpan<float> hiddenRows, ReadOnlySpan<int> positions, IKvCache? kvCache)
+        => ForwardFromHidden(hiddenRows, positions, kvCache, adapter: null);
+
+    /// <summary>
+    /// <see cref="ForwardFromHidden(ReadOnlySpan{float}, ReadOnlySpan{int}, IKvCache?)"/> with a LoRA adapter whose layer indices are local to this stage
+    /// (a <see cref="LayerWindowLoraAdapter"/> over the stage's layers, #2143): the stage's layers apply the adapter exactly as a whole-model forward does.
+    /// </summary>
+    internal ITensor ForwardFromHidden(ReadOnlySpan<float> hiddenRows, ReadOnlySpan<int> positions, IKvCache? kvCache, ILoraAdapter? adapter)
     {
         if (_diffusionMaskMode != AttentionMaskMode.Causal)
             throw new NotSupportedException("ForwardFromHidden supports only the causal path.");
@@ -6324,7 +6331,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         try
         {
             int[] dummyTokens = new int[seqLen]; // all zeros; embedding gather is skipped
-            return Forward(dummyTokens, positions, deviceId: 0, kvCache);
+            return adapter is null
+                ? Forward(dummyTokens, positions, deviceId: 0, kvCache)
+                : Forward(dummyTokens, positions, deviceId: 0, kvCache, adapter);
         }
         finally
         {

@@ -133,8 +133,8 @@ naming the model; **None** = the model has no implementation on that backend):
 | Mamba-3 | **refuses** | **refuses** | **refuses** |
 | OVHcloud Olala | **refuses** | None | **refuses** |
 | Inkling 2 | **refuses** | None | **refuses** |
-| Qwen3.5 dense hybrid on a `--gpu-layers N` CUDA/CPU split (`HybridQwen3HybridDenseTransformerModel`) | None | **refuses** (run the model on one device) | None |
-| Multi-device pipeline (`CudaPipelineTransformerModel`, `VulkanPipelineTransformerModel`), `HybridVulkanCudaTransformerModel` | None | **refuses** | **refuses** |
+| Qwen3.5 dense hybrid on a `--gpu-layers N` CUDA/CPU split (`HybridQwen3HybridDenseTransformerModel`) | None | **applies** on both halves (#2143): GPU head F16 factors on the device, CPU tail host factors, each through a `LayerWindowLoraAdapter` (CUDA test pending: `HybridQwen3HybridDenseTransformerModelSplitParityTests`) | None |
+| Multi-device pipeline (`CudaPipelineTransformerModel`, `VulkanPipelineTransformerModel`), `HybridVulkanCudaTransformerModel` | None | **applies** (#2143): each stage / half applies its window of the adapter (stage-local layer indices) on its own device, factors staged per device; dense layer sites only (q/k/v/o, gate/up/down); CUDA tests pending | **applies** (Vulkan pipeline: each stage is a `VulkanTransformerModel`; pipelined `ForwardBatch` carries each request's adapter) |
 | Encoders (BERT / nomic-bert / EmbeddingGemma) | **refuses** | None | **refuses** |
 
 The dense GPU hosts decide **per site**, not per model. `CudaTransformerModel` applies q/k/v/o and dense gate/up/down; `RequireAdapterAcceptable` refuses, naming them, only the
@@ -171,6 +171,14 @@ the adapter. Verified on the CPU by merging the adapter into the F32 weights of 
 2. Vulkan Gemma 4 refuses (no hook in its recorders).
 3. Admission is per site on all three dense hosts: the CPU model refuses any projection name without an apply site (a shared-expert target, for one, which `MoeSwiGluMlp` used to skip silently),
    the Vulkan model also checks layer layout, expert index and expert shape, and the absorbed-MLA `kv_b_proj` refusal at admission, so a server request gets 400 and the CLI one line instead of a mid-forward failure.
+
+## Adapters across devices (#2143)
+
+A model whose layers run on more than one device never sees a global layer index on each device: the GPU/CPU split's CPU tail and every pipeline stage index their layers
+from 0. `LayerWindowLoraAdapter(adapter, first, count)` is a view of layers `[first, first + count)` re-indexed from 0 (factors shared, not copied, not owned), and each
+half receives the window it owns: the same adapter is applied on whichever device runs each layer, the factors are staged on that device only (F16 on CUDA, the Vulkan
+adapter cache on Vulkan, host memory on the CPU tail), and the adapter is validated against BOTH halves before the first one runs, so a refusal never leaves one half advanced.
+The CUDA dense-FP16 layer loops (pipeline stage, Vulkan+CUDA hybrid) share `CudaWindowLora`. Switching adapters on a CUDA stage restages its factors (one resident adapter per device).
 
 ## Qwen4-Exp CPU path (#845)
 

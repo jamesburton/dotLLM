@@ -345,16 +345,52 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache)
+        => ForwardWindows(tokenIds, positions, kvCache, null, null);
+
+    /// <inheritdoc/>
+    public bool SupportsRuntimeLora => true;
+
+    // The Vulkan half and the CUDA half each see the adapter through a window of ITS layers (local indices); each device stages the factors it needs (#2143).
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<DotLLM.Core.Lora.ILoraAdapter, DotLLM.Core.Lora.ILoraAdapter[]> _windows = new();
+    private readonly CudaWindowLora _lora = new();
+
+    private DotLLM.Core.Lora.ILoraAdapter[] Windows(DotLLM.Core.Lora.ILoraAdapter adapter)
+        => _windows.GetValue(adapter, a => new DotLLM.Core.Lora.ILoraAdapter[]
+        {
+            new DotLLM.Core.Lora.LayerWindowLoraAdapter(a, 0, _numVulkanLayers),
+            new DotLLM.Core.Lora.LayerWindowLoraAdapter(a, _numVulkanLayers, Config.NumLayers - _numVulkanLayers),
+        });
+
+    /// <inheritdoc/>
+    public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
+    {
+        var w = Windows(adapter);
+        _vulkanModel.RequireAdapterAcceptable(w[0]);
+        CudaWindowLora.Validate(w[1], Config.NumLayers - _numVulkanLayers, _cudaWeights);
+    }
+
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
+    {
+        if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
+        RequireAdapterAcceptable(adapter);   // both halves, before the Vulkan half advances any state
+        var w = Windows(adapter);
+        return ForwardWindows(tokenIds, positions, kvCache, w[0], w[1]);
+    }
+
+    private ITensor ForwardWindows(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache,
+        DotLLM.Core.Lora.ILoraAdapter? vulkanWindow, DotLLM.Core.Lora.ILoraAdapter? cudaWindow)
     {
         var vulkanCudaCache = kvCache as HybridVulkanCudaKvCache;
         int seqLen = tokenIds.Length;
 
         // ── PHASE 1: Vulkan (embedding + layers 0..V-1), host download ──
-        using var vulkanHiddenTensor = RunVulkanPhase(tokenIds, positions, vulkanCudaCache);
+        using var vulkanHiddenTensor = RunVulkanPhase(tokenIds, positions, vulkanCudaCache, vulkanWindow);
 
         // ── PHASE 2+3: CUDA enqueue (async on the stream), then finish (sync + DtoH) ──
-        EnqueueCudaPhase(vulkanHiddenTensor.DataPointer, positions, seqLen, vulkanCudaCache);
-        return FinishCudaPhase();
+        EnqueueCudaPhase(vulkanHiddenTensor.DataPointer, positions, seqLen, vulkanCudaCache, cudaWindow);
+        try { return FinishCudaPhase(); }
+        finally { _lora.Select(null, Config, _kernels, _stream.Handle); }
     }
 
     /// <summary>
@@ -420,16 +456,22 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
         // The host blocks inside Vulkan(i) on the iGPU fence while the eGPU runs
         // CUDA(i-1) — that wait is the overlap window.
 
+        // Every request carries its own adapter (#2143): admitted for both halves before anything runs.
+        foreach (var r in requests)
+            if (r.Adapter is { } ra) RequireAdapterAcceptable(ra);
+
         var first = requests[0];
-        var hiddenCurrent = RunVulkanPhase(first.TokenIds, first.Positions, AsHybridCache(first.KvCache));
+        var firstW = first.Adapter is { } fa ? Windows(fa) : null;
+        var hiddenCurrent = RunVulkanPhase(first.TokenIds, first.Positions, AsHybridCache(first.KvCache), firstW?[0]);
         EnqueueCudaPhase(hiddenCurrent.DataPointer, first.Positions, first.TokenIds.Length,
-            AsHybridCache(first.KvCache));
+            AsHybridCache(first.KvCache), firstW?[1]);
 
         for (int i = 1; i < n; i++)
         {
             var req = requests[i];
             // Vulkan stage for stream i — runs on the iGPU while CUDA(i-1) is in flight on the eGPU.
-            var hiddenNext = RunVulkanPhase(req.TokenIds, req.Positions, AsHybridCache(req.KvCache));
+            var reqW = req.Adapter is { } qa ? Windows(qa) : null;
+            var hiddenNext = RunVulkanPhase(req.TokenIds, req.Positions, AsHybridCache(req.KvCache), reqW?[0]);
 
             // Drain CUDA(i-1): sync + read its logits. Its scratch/staging are now free.
             results[i - 1] = FinishCudaPhase();
@@ -438,7 +480,7 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
 
             // Enqueue CUDA(i) (synchronous H2D consumes hiddenCurrent, then async kernels).
             EnqueueCudaPhase(hiddenCurrent.DataPointer, req.Positions, req.TokenIds.Length,
-                AsHybridCache(req.KvCache));
+                AsHybridCache(req.KvCache), reqW?[1]);
         }
 
         results[n - 1] = FinishCudaPhase();
@@ -458,10 +500,11 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     /// pipelined path.
     /// </summary>
     private ITensor RunVulkanPhase(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
-                                   HybridVulkanCudaKvCache? vulkanCudaCache)
+                                   HybridVulkanCudaKvCache? vulkanCudaCache, DotLLM.Core.Lora.ILoraAdapter? window = null)
     {
-        using var vulkanLogits = _vulkanModel.Forward(tokenIds, positions, deviceId: -1,
-            kvCache: vulkanCudaCache?.VulkanCache);
+        using var vulkanLogits = window is null
+            ? _vulkanModel.Forward(tokenIds, positions, deviceId: -1, kvCache: vulkanCudaCache?.VulkanCache)
+            : _vulkanModel.Forward(tokenIds, positions, deviceId: -1, vulkanCudaCache?.VulkanCache, window);
         return _vulkanModel.DownloadHiddenState(tokenIds.Length);
     }
 
@@ -474,7 +517,7 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     /// kernels run asynchronously; call <see cref="FinishCudaPhase"/> to drain.
     /// </summary>
     private void EnqueueCudaPhase(nint hostHiddenPtr, ReadOnlySpan<int> positions, int seqLen,
-                                  HybridVulkanCudaKvCache? vulkanCudaCache)
+                                  HybridVulkanCudaKvCache? vulkanCudaCache, DotLLM.Core.Lora.ILoraAdapter? cudaWindow = null)
     {
         int hiddenSize = Config.HiddenSize;
         int numHeads = Config.NumAttentionHeads;
@@ -487,6 +530,9 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
 
         _context.MakeCurrent();
         _cudaState.EnsureCapacity(seqLen);
+        // Select the CUDA-half adapter here, after the previous request's CUDA work was drained (the pipelined batch calls Finish(i-1) before Enqueue(i)),
+        // so re-staging on an adapter change never frees factors an in-flight forward still reads (#2143).
+        _lora.Select(cudaWindow, Config, _kernels, _stream.Handle);
 
         nint s = _stream.Handle;
         nint cublasH = _cublas.Handle;
@@ -539,6 +585,12 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
                 lw.KOutputDim, lw.KInputDim, seqLen, s, cublasH);
             Project(lw.VQuant, lw.VQuantType, lw.V, _cudaState.NormOutput, _cudaState.V,
                 lw.VOutputDim, lw.VInputDim, seqLen, s, cublasH);
+            if (_lora.Active)   // #2143
+            {
+                _lora.Apply(localLayer, "q_proj", _cudaState.NormOutput, _cudaState.Q, seqLen, _cudaState, s, cublasH);
+                _lora.Apply(localLayer, "k_proj", _cudaState.NormOutput, _cudaState.K, seqLen, _cudaState, s, cublasH);
+                _lora.Apply(localLayer, "v_proj", _cudaState.NormOutput, _cudaState.V, seqLen, _cudaState, s, cublasH);
+            }
 
             if (lw.QBias != 0) _kernels.LaunchBiasAdd(_cudaState.Q, lw.QBias, lw.QOutputDim, seqLen, s);
             if (lw.KBias != 0) _kernels.LaunchBiasAdd(_cudaState.K, lw.KBias, lw.KOutputDim, seqLen, s);
@@ -577,6 +629,7 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
 
             Project(lw.OQuant, lw.OQuantType, lw.O, _cudaState.AttnOutput, _cudaState.NormOutput,
                 lw.OOutputDim, lw.OInputDim, seqLen, s, cublasH);
+            if (_lora.Active) _lora.Apply(localLayer, "o_proj", _cudaState.AttnOutput, _cudaState.NormOutput, seqLen, _cudaState, s, cublasH);
             if (lw.OBias != 0) _kernels.LaunchBiasAdd(_cudaState.NormOutput, lw.OBias, lw.OOutputDim, seqLen, s);
 
             _kernels.LaunchFusedAddRmsNorm(_cudaState.Residual, _cudaState.NormOutput,
@@ -587,6 +640,11 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
                 lw.GateOutputDim, lw.GateInputDim, seqLen, s, cublasH);
             Project(lw.UpQuant, lw.UpQuantType, lw.Up, _cudaState.NormOutput, _cudaState.FfnUp,
                 lw.UpOutputDim, lw.UpInputDim, seqLen, s, cublasH);
+            if (_lora.Active)
+            {
+                _lora.Apply(localLayer, "gate_proj", _cudaState.NormOutput, _cudaState.FfnGate, seqLen, _cudaState, s, cublasH);
+                _lora.Apply(localLayer, "up_proj", _cudaState.NormOutput, _cudaState.FfnUp, seqLen, _cudaState, s, cublasH);
+            }
 
             if (lw.GateBias != 0) _kernels.LaunchBiasAdd(_cudaState.FfnGate, lw.GateBias, lw.GateOutputDim, seqLen, s);
             if (lw.UpBias != 0) _kernels.LaunchBiasAdd(_cudaState.FfnUp, lw.UpBias, lw.UpOutputDim, seqLen, s);
@@ -596,6 +654,7 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
 
             Project(lw.DownQuant, lw.DownQuantType, lw.Down, _cudaState.SiluOutput, _cudaState.NormOutput,
                 lw.DownOutputDim, lw.DownInputDim, seqLen, s, cublasH);
+            if (_lora.Active) _lora.Apply(localLayer, "down_proj", _cudaState.SiluOutput, _cudaState.NormOutput, seqLen, _cudaState, s, cublasH);
             if (lw.DownBias != 0) _kernels.LaunchBiasAdd(_cudaState.NormOutput, lw.DownBias, lw.DownOutputDim, seqLen, s);
 
             if (layer < totalLayers - 1)
@@ -698,6 +757,7 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     {
         _spillMonitor.Dispose();
         _context.MakeCurrent();
+        _lora.Dispose();
         if (_tempF32Device != 0)
         {
             CudaDriverApi.cuMemFree_v2(_tempF32Device);
@@ -720,6 +780,9 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
 /// </summary>
 public sealed class PipelinedRequest
 {
+    /// <summary>The request's own LoRA adapter (#2143), or null for the base model.</summary>
+    public DotLLM.Core.Lora.ILoraAdapter? Adapter { get; init; }
+
     /// <summary>Token ids for this forward pass (decode: a single token).</summary>
     public required int[] TokenIds { get; init; }
 

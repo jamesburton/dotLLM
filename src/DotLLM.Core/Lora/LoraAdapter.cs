@@ -192,7 +192,7 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
         return true;
     }
 
-    private static bool IsCompatibleEntry(int layer, string proj, LoraLayerWeights w, ModelConfig baseConfig)
+    internal static bool IsCompatibleEntry(int layer, string proj, LoraLayerWeights w, ModelConfig baseConfig)
     {
         {
             // The self-conditioning sentinel is not a real transformer layer index —

@@ -198,6 +198,41 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
     /// KV-cache; pass null for a cacheless prefill.
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
+        => ForwardCore(tokenIds, positions, deviceId, kvCache, null, null);
+
+    /// <inheritdoc/>
+    /// <remarks>Class-level capability; a stage whose architecture has no hook (Gemma 4) refuses the adapter at <see cref="RequireAdapterAcceptable"/>.</remarks>
+    public bool SupportsRuntimeLora => true;
+
+    // Each stage sees the adapter through a window of ITS layers (stage-local indices); its device uploads and caches the factors it needs (#2143).
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<DotLLM.Core.Lora.ILoraAdapter, DotLLM.Core.Lora.ILoraAdapter[]> _windows = new();
+
+    private DotLLM.Core.Lora.ILoraAdapter[] Windows(DotLLM.Core.Lora.ILoraAdapter adapter)
+        => _windows.GetValue(adapter, a => new DotLLM.Core.Lora.ILoraAdapter[]
+        {
+            new DotLLM.Core.Lora.LayerWindowLoraAdapter(a, 0, _splitLayer),
+            new DotLLM.Core.Lora.LayerWindowLoraAdapter(a, _splitLayer, Config.NumLayers - _splitLayer),
+        });
+
+    /// <inheritdoc/>
+    public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
+    {
+        var w = Windows(adapter);
+        _stage0.RequireAdapterAcceptable(w[0]);
+        _stage1.RequireAdapterAcceptable(w[1]);
+    }
+
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
+    {
+        if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
+        RequireAdapterAcceptable(adapter);   // both stages, before stage 0 advances any state
+        var w = Windows(adapter);
+        return ForwardCore(tokenIds, positions, deviceId, kvCache, w[0], w[1]);
+    }
+
+    private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
+        DotLLM.Core.Lora.ILoraAdapter? window0, DotLLM.Core.Lora.ILoraAdapter? window1)
     {
         if (tokenIds.Length != positions.Length)
             throw new ArgumentException("tokenIds and positions must have the same length.");
@@ -211,12 +246,14 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
 
         // Stage 0 on device 0: embedding + layers [0..SplitLayer). Discard its (head-less here) logits; the
         // hidden state is what crosses the boundary.
-        using (var _ = _stage0.Forward(tokenIds, positions, deviceId: 0, pipeline?.Stage0)) { }
+        using (var _ = window0 is null
+            ? _stage0.Forward(tokenIds, positions, deviceId: 0, pipeline?.Stage0)
+            : _stage0.Forward(tokenIds, positions, deviceId: 0, pipeline?.Stage0, window0)) { }
         using ITensor hidden = _stage0.DownloadHiddenState(seqLen); // device0 → host FP32
 
         // Stage 1 on device 1: resume from the host hidden rows, run layers [SplitLayer..L) + norm + LM head.
         var hiddenRows = new ReadOnlySpan<float>((void*)hidden.DataPointer, seqLen * Config.HiddenSize);
-        return _stage1.ForwardFromHidden(hiddenRows, positions, pipeline?.Stage1); // host → device1
+        return _stage1.ForwardFromHidden(hiddenRows, positions, pipeline?.Stage1, window1); // host → device1
     }
 
     /// <summary>
@@ -235,15 +272,15 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
         ArgumentNullException.ThrowIfNull(requests);
         int n = requests.Count;
         if (n == 0) return [];
-        // The two-device pipeline has no LoRA path (#2108): refuse up front instead of running the base model.
+        // Every request carries its own adapter (#2143): admit them all (both stages) before any stage runs, so a refusal never leaves earlier requests advanced.
         for (int i = 0; i < n; i++)
-            if (requests[i].Adapter is not null)
-                throw new DotLLM.Core.Lora.LoraNotSupportedException(typeof(VulkanPipelineTransformerModel));
+            if (requests[i].Adapter is { } requestAdapter)
+                RequireAdapterAcceptable(requestAdapter);
         var results = new ITensor[n];
         if (n == 1)
         {
             var r = requests[0];
-            results[0] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache);
+            results[0] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter);
             return results;
         }
 
@@ -265,11 +302,14 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
                     int seqLen = req.TokenIds.Length;
                     // Stage 0 on device 0, then copy the hidden state into a managed array so device 0 can
                     // immediately reuse its HiddenState buffer for sequence i+1.
-                    using (var _ = _stage0.Forward(req.TokenIds.Span, req.Positions.Span, deviceId: 0, pipeline?.Stage0)) { }
+                    var win = req.Adapter is { } ra ? Windows(ra) : null;
+                    using (var _ = win is null
+                        ? _stage0.Forward(req.TokenIds.Span, req.Positions.Span, deviceId: 0, pipeline?.Stage0)
+                        : _stage0.Forward(req.TokenIds.Span, req.Positions.Span, deviceId: 0, pipeline?.Stage0, win[0])) { }
                     float[] rows = new float[seqLen * Config.HiddenSize];
                     using (ITensor h = _stage0.DownloadHiddenState(seqLen))
                         new ReadOnlySpan<float>((void*)h.DataPointer, rows.Length).CopyTo(rows);
-                    queue.Add(new HandoffItem(i, rows, req.Positions), cts.Token);
+                    queue.Add(new HandoffItem(i, rows, req.Positions, win?[1]), cts.Token);
                 }
             }
             catch (OperationCanceledException) { /* consumer bailed — stop quietly */ }
@@ -285,7 +325,7 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
             {
                 var req = requests[item.Index];
                 var pipeline = req.KvCache as VulkanPipelineKvCache;
-                results[item.Index] = _stage1.ForwardFromHidden(item.Hidden, item.Positions.Span, pipeline?.Stage1);
+                results[item.Index] = _stage1.ForwardFromHidden(item.Hidden, item.Positions.Span, pipeline?.Stage1, item.Window1);
             }
         }
         catch
@@ -303,7 +343,7 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
         return results;
     }
 
-    private readonly record struct HandoffItem(int Index, float[] Hidden, ReadOnlyMemory<int> Positions);
+    private readonly record struct HandoffItem(int Index, float[] Hidden, ReadOnlyMemory<int> Positions, DotLLM.Core.Lora.ILoraAdapter? Window1);
 
     /// <inheritdoc/>
     public void Dispose()
