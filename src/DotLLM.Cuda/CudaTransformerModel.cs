@@ -2560,7 +2560,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 if (!ReferenceEquals(_cudaLora?.Source, r.Adapter))
                 {
                     _cudaLora?.Dispose();
-                    _cudaLora = CudaLoraWeights.Stage(r.Adapter!, Config, _kernels, _stream.Handle);
+                    _cudaLora = StageDenseLora(r.Adapter!);
                 }
                 _currentAdapter = r.Adapter;
                 _moeLora = StageMoeLora(r.Adapter!);
@@ -2608,7 +2608,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         if (!ReferenceEquals(_cudaLora?.Source, adapter))
         {
             _cudaLora?.Dispose();
-            _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle);
+            _cudaLora = StageDenseLora(adapter);
         }
 
         _currentAdapter = adapter;
@@ -5542,7 +5542,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         DisposeStepGraph();          // the exec first: it was captured against the scratch below
         _denseDecodeV2.Dispose();
         _cudaLora?.Dispose();
-        _mlaLora?.Dispose();
+        DisposeMlaLora();
         foreach (var (_, h) in _moeLoraCache) h?.Dispose();
         _moeLoraCache.Clear();
         _moeLoraStaged = null;

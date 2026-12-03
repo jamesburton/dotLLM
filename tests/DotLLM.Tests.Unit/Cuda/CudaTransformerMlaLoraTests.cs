@@ -23,6 +23,12 @@ internal static unsafe class MlaLoraFixture
     public const int Hidden = 24, NumLayers = 2, NumHeads = 3, Vocab = 12, QkNope = 6, QkRope = 4, VHead = 6, KvLora = 12, QLora = 10, Inter = 28;
     public const int QTotal = NumHeads * (QkNope + QkRope), KvA = KvLora + QkRope, KvB = NumHeads * (QkNope + VHead), OIn = NumHeads * VHead;
     public static readonly int[] Tok = [3, 1, 4, 2, 6], Pos = [0, 1, 2, 3, 4];
+
+    // Base-weight choices that make EVERY site matter (#2143 review: the first fixture's factorised layer 1 moved the logits by 6% of scale at its weakest site). Found by a sweep
+    // over the seed and the q_b weight amplitude: with these, each single-site adapter moves the CPU logits by at least 15% of the logit scale (asserted in
+    // CudaMlaLoraCpuOracleTests), where the GPU hook-vs-merged bound is 0.6%. The factorised Q path needs a sharper q_b (3.2) for the layer-1 scores to depend on Q at all.
+    public const float QbWeightAmp = 3.2f;
+    public static int BaseSeed(bool factorised) => factorised ? 9 : 8;
     public const int DecodeTok = 5, DecodePos = 5;
 
     /// <summary>Every adaptable site of one layer of the variant (factorised or monolithic Q), the dense FFN included.</summary>
@@ -72,8 +78,9 @@ internal static unsafe class MlaLoraFixture
     };
 
     /// <summary>All the checkpoint tensors, in write order, as (name, shape, values).</summary>
-    public static List<(string Name, int[] Shape, float[] Values)> Weights(bool factorised, int seed)
+    public static List<(string Name, int[] Shape, float[] Values)> Weights(bool factorised)
     {
+        int seed = BaseSeed(factorised);
         var w = new List<(string, int[], float[])>();
         void Add(string name, int[] shape, float amp, int s, float center = 0f, float jitter = 0f)
         {
@@ -99,7 +106,7 @@ internal static unsafe class MlaLoraFixture
             {
                 Add($"{p}.self_attn.q_a_proj.weight", [QLora, Hidden], 0.8f, s + 2);
                 Add($"{p}.self_attn.q_a_layernorm.weight", [QLora], 0f, s + 3, 1f, 0.05f);
-                Add($"{p}.self_attn.q_b_proj.weight", [QTotal, QLora], 0.8f, s + 4);
+                Add($"{p}.self_attn.q_b_proj.weight", [QTotal, QLora], QbWeightAmp, s + 4);
             }
             else Add($"{p}.self_attn.q_proj.weight", [QTotal, Hidden], 0.8f, s + 2);
             Add($"{p}.self_attn.kv_a_proj_with_mqa.weight", [KvA, Hidden], 0.8f, s + 5);
@@ -114,9 +121,9 @@ internal static unsafe class MlaLoraFixture
     }
 
     /// <summary>Writes the checkpoint; with <paramref name="merge"/> the adapter is folded into the F32 weights first (<c>W[o,i] += (alpha/rank) sum_r A[o,r] B[r,i]</c>): the independent oracle.</summary>
-    public static void Write(string path, bool factorised, int seed, ILoraAdapter? merge = null)
+    public static void Write(string path, bool factorised, ILoraAdapter? merge = null)
     {
-        var weights = Weights(factorised, seed);
+        var weights = Weights(factorised);
         if (merge is not null)
         {
             float scale = merge.Alpha / merge.Rank; int rank = merge.Rank;
@@ -140,14 +147,14 @@ internal static unsafe class MlaLoraFixture
     }
 
     /// <summary>An adapter over <paramref name="sites"/> with deterministic factors (FNV seed per site and layer), rounded to F16 when <paramref name="narrowToF16"/> so the device holds exactly the oracle's values.</summary>
-    public static LoraAdapter BuildAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, float alpha, int seed = 11, float? amplitude = null, bool narrowToF16 = true)
+    public static LoraAdapter BuildAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, float alpha, int seed = 11, float? amplitude = null, bool narrowToF16 = true, bool swapLayers = false)
     {
         var adapter = new LoraAdapter(name, rank, alpha, ["fixture"]);
         foreach (var (layer, proj) in sites)
         {
             var (inDim, outDim) = Dims(proj);
             float amp = amplitude ?? DefaultAmplitude(proj);
-            var rng = new Random(Qwen3MoeHybridLoraFixture.StableSeed(seed, layer, proj));
+            var rng = new Random(Qwen3MoeHybridLoraFixture.StableSeed(seed, swapLayers ? layer ^ 1 : layer, proj));   // swapLayers: each layer carries the OTHER layer's factors (the WrongLayer mutant, as an adapter)
             nint b = LoraAdapter.AllocAligned((long)rank * inDim), a = LoraAdapter.AllocAligned((long)outDim * rank);
             for (long i = 0; i < (long)rank * inDim; i++) ((float*)b)[i] = Narrow(((float)rng.NextDouble() * 2f - 1f) * amp, narrowToF16);
             for (long i = 0; i < (long)outDim * rank; i++) ((float*)a)[i] = Narrow(((float)rng.NextDouble() * 2f - 1f) * amp, narrowToF16);
@@ -159,7 +166,8 @@ internal static unsafe class MlaLoraFixture
     /// <summary>Per-site factor amplitude, chosen so each site's effect on the logits stands clear of F16 noise: the Q sites act only through the attention scores (and q_a through an RMSNorm), so they need a much larger delta than the sites on the value path.</summary>
     public static float DefaultAmplitude(string proj) => proj switch
     {
-        "q_a_proj" or "q_b_proj" or "q_proj" => 1.5f,
+        "q_a_proj" => 3.0f,   // its delta passes through the Q-latent RMSNorm, which removes its magnitude: only the direction change survives
+        "q_b_proj" or "q_proj" => 1.5f,
         "kv_b_proj" => 1.0f,
         "kv_a_proj_with_mqa" => 0.8f,
         "o_proj" => 1.5f,
@@ -167,6 +175,69 @@ internal static unsafe class MlaLoraFixture
     };
 
     private static float Narrow(float v, bool f16) => f16 ? (float)(Half)v : v;
+
+    // Bounds of the GPU suite, here so the CPU class can prove the fixture clears them. Both CUDA runs are F16, so hook-vs-merged differs only by where the F16 rounding falls and by the
+    // accumulation order: MergedRel of the logit scale plus 1% of the effect. A mutant must miss the oracle by MutantFrac of the effect of the adapter it is run with.
+    public const float MergedRel = 0.006f, CpuEffectFrac = 0.05f, MutantFrac = 0.2f;
+
+    /// <summary>The sites the adapter of a mutant run covers: only the sites the mutant gets wrong, so "a fraction of the effect" is a fraction of what the mutant can change.</summary>
+    public static IEnumerable<(int Layer, string Proj)> MutantSites(CudaMlaLoraHook.Mutant mutant, bool factorised)
+    {
+        string[] sites = mutant switch
+        {
+            CudaMlaLoraHook.Mutant.SkipKvB => ["kv_b_proj"],
+            CudaMlaLoraHook.Mutant.DropQaQb => ["q_a_proj", "q_b_proj"],
+            CudaMlaLoraHook.Mutant.QbUnnormedInput => ["q_b_proj"],
+            CudaMlaLoraHook.Mutant.KpeDropped or CudaMlaLoraHook.Mutant.KvAAfterNorm => ["kv_a_proj_with_mqa"],
+            _ => AttentionSites(factorised),
+        };
+        for (int l = 0; l < NumLayers; l++) foreach (string s in sites) yield return (l, s);
+    }
+
+    /// <summary>Every (mutant, Q variant) the suites run; the factorised-Q mutants only exist on the factorised variant.</summary>
+    public static IEnumerable<object[]> MutantCases()
+    {
+        foreach (CudaMlaLoraHook.Mutant m in Enum.GetValues<CudaMlaLoraHook.Mutant>())
+        {
+            if (m == CudaMlaLoraHook.Mutant.None) continue;
+            yield return [m, true];
+            if (m is not (CudaMlaLoraHook.Mutant.DropQaQb or CudaMlaLoraHook.Mutant.QbUnnormedInput)) yield return [m, false];
+        }
+    }
+
+    /// <summary>The adapter a mutant run uses.</summary>
+    public static LoraAdapter MutantAdapter(CudaMlaLoraHook.Mutant mutant, bool factorised) => BuildAdapter("mut", MutantSites(mutant, factorised), rank: 3, alpha: 6f);
+
+    /// <summary>
+    /// The adapter whose CORRECT application equals what <paramref name="mutant"/> computes from <see cref="MutantAdapter"/> (null: no adapter at all), when the mistake can be written as
+    /// one: a skipped site is an adapter without it, the wrong layer is the layers' factors swapped, a dropped scale is alpha = rank, a K_pe drop is the K_pe rows of A zeroed. A wrong input
+    /// (<see cref="CudaMlaLoraHook.Mutant.QbUnnormedInput"/>) and a wrong place (<see cref="CudaMlaLoraHook.Mutant.KvAAfterNorm"/>) are not linear in the right input, so they are not
+    /// expressible and are judged on the GPU only.
+    /// </summary>
+    public static bool TryMutantEquivalent(CudaMlaLoraHook.Mutant mutant, bool factorised, out LoraAdapter? equivalent)
+    {
+        equivalent = null;
+        var sites = MutantSites(mutant, factorised);
+        switch (mutant)
+        {
+            case CudaMlaLoraHook.Mutant.SkipAll or CudaMlaLoraHook.Mutant.SkipKvB or CudaMlaLoraHook.Mutant.DropQaQb:
+                return true;   // every site of the mutant's adapter is skipped: the base model
+            case CudaMlaLoraHook.Mutant.WrongLayer:
+                equivalent = BuildAdapter("mut-eq", sites, rank: 3, alpha: 6f, swapLayers: true); return true;
+            case CudaMlaLoraHook.Mutant.DropScale:
+                equivalent = BuildAdapter("mut-eq", sites, rank: 3, alpha: 3f); return true;
+            case CudaMlaLoraHook.Mutant.KpeDropped:
+                equivalent = BuildAdapter("mut-eq", sites, rank: 3, alpha: 6f);
+                foreach (var (layer, proj) in sites)
+                {
+                    var w = equivalent.GetLayerWeights(layer, proj)!.Value;
+                    new Span<float>((float*)w.AHandle + KvLora * 3, (KvA - KvLora) * 3).Clear();   // A is [out, rank]: rows KvLora.. are the K_pe outputs
+                }
+                return true;
+            default:
+                return false;
+        }
+    }
 
     /// <summary>Every attention site of the variant on every layer, plus the dense FFN projections when asked.</summary>
     public static IEnumerable<(int Layer, string Proj)> AllSites(bool factorised, bool withFfn)
@@ -226,16 +297,48 @@ public sealed class CudaMlaLoraCpuOracleTests : IDisposable
     public void CpuHook_EqualsMergedWeights_AndMovesTheLogits(bool factorised, int layer, string site)
     {
         string basePath = Path.Combine(_scratch, $"b{factorised}.safetensors"), mergedPath = Path.Combine(_scratch, $"m{factorised}-{layer}-{site}.safetensors");
-        if (!File.Exists(basePath)) MlaLoraFixture.Write(basePath, factorised, seed: 5);
+        if (!File.Exists(basePath)) MlaLoraFixture.Write(basePath, factorised);
         using var adapter = MlaLoraFixture.BuildAdapter($"one-{layer}-{site}", [(layer, site)], rank: 3, alpha: 6f);
-        MlaLoraFixture.Write(mergedPath, factorised, seed: 5, merge: adapter);
+        MlaLoraFixture.Write(mergedPath, factorised, merge: adapter);
         float[] b = MlaLoraFixture.Cpu(basePath, factorised, null, true), h = MlaLoraFixture.Cpu(basePath, factorised, adapter, true), m = MlaLoraFixture.Cpu(mergedPath, factorised, null, false);
         float[] m2 = MlaLoraFixture.Cpu(mergedPath, factorised, null, true);
         float effect = MlaLoraFixture.MaxDiff(b, h), scale = MlaLoraFixture.MaxAbs(b);
         _out.WriteLine($"{(factorised ? "factorised" : "monolithic")} layer {layer} '{site}': logit scale {scale:F3}, effect {effect:F4}, hook-vs-merged {MlaLoraFixture.MaxDiff(h, m2):E2}");
-        Assert.True(effect > 0.05f * scale, $"the adapter barely moves the CPU logits ({effect:E3} against scale {scale:F3}); a parity check against it would be vacuous");
+        // 15% of the logit scale: 25 times the GPU suite's hook-vs-merged bound (MergedRel = 0.6% of scale), so a site that is dropped or misplaced cannot hide inside it.
+        Assert.True(effect > MinSiteEffect * scale, $"the adapter barely moves the CPU logits ({effect:E3} against scale {scale:F3}, need {MinSiteEffect:P0}); a parity check against it would be thin");
         Assert.True(MlaLoraFixture.MaxDiff(h, m2) < 2e-4f * scale + 1e-5f, $"the CPU hook differs from the merged-weights oracle by {MlaLoraFixture.MaxDiff(h, m2):E3}");
         Assert.Equal(m.Length, h.Length / 2);
+    }
+
+    private const float MinSiteEffect = 0.15f;
+
+    public static IEnumerable<object[]> MutantCases() => MlaLoraFixture.MutantCases();
+
+    /// <summary>
+    /// The fixture is strong enough for the GPU mutants: for each mutant that can be written as an adapter, the CPU model with that adapter misses the CPU model with the real one by at least
+    /// TWICE the fraction of the effect the GPU test demands and FIVE times its hook-vs-merged bound. The adapter of every mutant (expressible or not) moves the logits by 15% of scale.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(MutantCases))]
+    public void MutantEquivalentAdapter_MissesTheRealOne_WellAboveTheGpuBounds(CudaMlaLoraHook.Mutant mutant, bool factorised)
+    {
+        string basePath = Path.Combine(_scratch, $"mb{factorised}.safetensors");
+        if (!File.Exists(basePath)) MlaLoraFixture.Write(basePath, factorised);
+        using var adapter = MlaLoraFixture.MutantAdapter(mutant, factorised);
+        float[] b = MlaLoraFixture.Cpu(basePath, factorised, null, true), real = MlaLoraFixture.Cpu(basePath, factorised, adapter, true);
+        float scale = MlaLoraFixture.MaxAbs(b), effect = MlaLoraFixture.MaxDiff(b, real);
+        Assert.True(effect > MinSiteEffect * scale, $"{mutant}: its adapter moves the logits by only {effect:E3} (scale {scale:F3})");
+        if (!MlaLoraFixture.TryMutantEquivalent(mutant, factorised, out LoraAdapter? eq))
+        {
+            _out.WriteLine($"{mutant} ({(factorised ? "factorised" : "monolithic")}): effect {effect:F4} of scale {scale:F3}; not expressible as an adapter, judged on the GPU only");
+            return;
+        }
+        float[] bad = eq is null ? b : MlaLoraFixture.Cpu(basePath, factorised, eq, true);
+        eq?.Dispose();
+        float miss = MlaLoraFixture.MaxDiff(real, bad), gpuBound = MlaLoraFixture.MergedRel * scale + 0.01f * effect;
+        _out.WriteLine($"{mutant} ({(factorised ? "factorised" : "monolithic")}): effect {effect:F4} of scale {scale:F3}, mutant miss {miss:F4} = {miss / effect:P0} of the effect, GPU bound {gpuBound:F4}");
+        Assert.True(miss > 2f * MlaLoraFixture.MutantFrac * effect, $"{mutant}: the mistake moves the logits by only {miss / effect:P0} of the effect; the GPU test needs {MlaLoraFixture.MutantFrac:P0}");
+        Assert.True(miss > 5f * gpuBound, $"{mutant}: the mistake ({miss:E3}) is within 5x of the GPU hook-vs-merged bound ({gpuBound:E3})");
     }
 
     /// <summary>All sites together (FFN included): prefill and decode, hook against merged weights.</summary>
@@ -245,9 +348,9 @@ public sealed class CudaMlaLoraCpuOracleTests : IDisposable
     public void CpuHook_AllSites_EqualsMergedWeights(bool factorised)
     {
         string basePath = Path.Combine(_scratch, $"ab{factorised}.safetensors"), mergedPath = Path.Combine(_scratch, $"am{factorised}.safetensors");
-        MlaLoraFixture.Write(basePath, factorised, seed: 5);
+        MlaLoraFixture.Write(basePath, factorised);
         using var adapter = MlaLoraFixture.BuildAdapter("all", MlaLoraFixture.AllSites(factorised, withFfn: true), rank: 2, alpha: 4f, amplitude: 0.2f);
-        MlaLoraFixture.Write(mergedPath, factorised, seed: 5, merge: adapter);
+        MlaLoraFixture.Write(mergedPath, factorised, merge: adapter);
         float[] b = MlaLoraFixture.Cpu(basePath, factorised, null, true), h = MlaLoraFixture.Cpu(basePath, factorised, adapter, true), m = MlaLoraFixture.Cpu(mergedPath, factorised, null, true);
         float scale = MlaLoraFixture.MaxAbs(b);
         _out.WriteLine($"scale {scale:F3}, effect {MlaLoraFixture.MaxDiff(b, h):F4}, hook-vs-merged {MlaLoraFixture.MaxDiff(h, m):E2}");
@@ -282,16 +385,22 @@ public sealed class CudaMlaLoraCpuOracleTests : IDisposable
     [InlineData(true, "k_proj", MlaLoraFixture.Hidden, MlaLoraFixture.QTotal)]
     [InlineData(true, "v_proj", MlaLoraFixture.Hidden, MlaLoraFixture.QTotal)]
     [InlineData(true, "q_proj", MlaLoraFixture.Hidden, MlaLoraFixture.QTotal)]
+    [InlineData(false, "q_a_proj", MlaLoraFixture.Hidden, MlaLoraFixture.QLora)]     // a factorised site on a monolithic-Q model
+    [InlineData(false, "q_b_proj", MlaLoraFixture.QLora, MlaLoraFixture.QTotal)]
     public void CpuModel_RefusesWhatMlaHasNoSiteFor(bool factorised, string proj, int inDim, int outDim)
     {
         string path = Path.Combine(_scratch, $"refuse{factorised}.safetensors");
-        MlaLoraFixture.Write(path, factorised, seed: 5);
+        MlaLoraFixture.Write(path, factorised);
         using var sf = SafetensorsFile.Open(path);
         using var m = TransformerModel.LoadFromSafetensors(sf, MlaLoraFixture.Config(factorised));
         using var adapter = new LoraAdapter("probe", 2, 4f, ["fixture"]);
         adapter.AddLayerWeights(0, proj, new LoraLayerWeights(LoraAdapter.AllocAligned(outDim * 2L), LoraAdapter.AllocAligned(2L * inDim), inDim, outDim));
         var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(adapter));
         Assert.Contains($"layer 0 '{proj}'", ex.Message);
+        // The forward refuses with the SAME exception type (the server maps it to 400 lora_not_supported); a q_a / q_b entry on a monolithic-Q model used to pass admission and fail here
+        // as a generic InvalidOperationException (HTTP 500).
+        Assert.Throws<LoraNotSupportedException>(() => m.Forward(MlaLoraFixture.Tok, MlaLoraFixture.Pos, -1, null, adapter).Dispose());
+        Assert.Throws<LoraNotSupportedException>(() => DotLLM.Core.Lora.LoraAdmission.EnsureSupported(m, adapter));
     }
 
     /// <summary>The CPU model accepts every MLA site name, so the two hosts agree on the vocabulary, and the CUDA hook's site list is exactly the CPU's.</summary>
@@ -302,7 +411,7 @@ public sealed class CudaMlaLoraCpuOracleTests : IDisposable
         foreach (bool f in new[] { true, false })
         {
             string path = Path.Combine(_scratch, $"names{f}.safetensors");
-            MlaLoraFixture.Write(path, f, seed: 5);
+            MlaLoraFixture.Write(path, f);
             using var sf = SafetensorsFile.Open(path);
             using var m = TransformerModel.LoadFromSafetensors(sf, MlaLoraFixture.Config(f));
             using var adapter = MlaLoraFixture.BuildAdapter("names", MlaLoraFixture.AllSites(f, withFfn: true), rank: 2, alpha: 4f);
@@ -316,17 +425,18 @@ public sealed class CudaMlaLoraCpuOracleTests : IDisposable
 /// Runtime LoRA on the CUDA MLA attention (#2143): q_a / q_b (factorised Q) or q (monolithic Q), kv_a_proj_with_mqa, kv_b_proj and o_proj, on every layer, plus the dense FFN of the same model. The
 /// CPU model (itself proven equal to merged weights by <see cref="CudaMlaLoraCpuOracleTests"/>) and the CUDA model on a checkpoint with the adapter folded into the F32 weights are the oracles,
 /// on the same non-square synthetic checkpoint. Each site is run alone on each layer, then all sites (prefill and prefill + a KV decode step, so a kv_b delta must have reached the cache),
-/// with null / zero-scale identity, refusal tests and the hook mutants (skipped site, wrong layer, dropped scale, q_a for q_b) which must each fail the parity check.
+/// with null / zero-scale identity, refusal tests, the scratch / staging byte counts, and the hook mutants (skipped sites, wrong layer, dropped scale, wrong q_b input, K_pe drop, kv_a delta after
+/// the latent norm) which must each fail the parity check.
 /// <b>Not run on the dev host (no NVIDIA GPU): the RTX 3060 run is the evidence.</b>
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection(CudaCollection.Name)]
 public sealed class CudaTransformerMlaLoraTests : IDisposable
 {
-    // Both CUDA runs here are F16 (cuBLAS HGEMM), so hook-vs-merged differs only by where the F16 rounding falls (the merged weights round W + dW once; the hook rounds the base output and adds the F32 delta)
-    // and by the accumulation order. The CPU oracle is F32 throughout, so it carries the whole F16 drift of the model as well: its bound is the measured BASE drift (cpu vs cuda, no adapter) plus a small
-    // fraction of the effect. A mutant must clear MutantFrac of the effect (well above both bounds), and every effect is asserted large in CudaMlaLoraCpuOracleTests.
-    private const float MergedRel = 0.006f, CpuEffectFrac = 0.05f, MutantFrac = 0.2f;
+    // Both CUDA runs here are F16 (cuBLAS HGEMM), so hook-vs-merged differs only by where the F16 rounding falls (the merged weights round W + dW once; the hook rounds the base output, then the
+    // output plus the F32-accumulated delta) and by the accumulation order. The CPU oracle is F32 throughout, so the adapter's EFFECT is compared (the base drift cancels). A mutant must clear
+    // MutantFrac of the effect of an adapter that covers only the sites the mutant gets wrong; CudaMlaLoraCpuOracleTests proves on the CPU that each expressible mistake clears twice that.
+    private const float MergedRel = MlaLoraFixture.MergedRel, CpuEffectFrac = MlaLoraFixture.CpuEffectFrac, MutantFrac = MlaLoraFixture.MutantFrac;
 
     private readonly string _scratch = Path.Combine(Path.GetTempPath(), $"dotllm-cuda-mla-lora-{Guid.NewGuid():N}");
     private readonly ITestOutputHelper _out;
@@ -346,7 +456,7 @@ public sealed class CudaTransformerMlaLoraTests : IDisposable
     private string BasePath(bool factorised)
     {
         string p = Path.Combine(_scratch, $"base-{factorised}.safetensors");
-        if (!File.Exists(p)) MlaLoraFixture.Write(p, factorised, seed: 5);
+        if (!File.Exists(p)) MlaLoraFixture.Write(p, factorised);
         return p;
     }
 
@@ -380,7 +490,7 @@ public sealed class CudaTransformerMlaLoraTests : IDisposable
     private float CheckAdapter(bool factorised, string ptx, LoraAdapter adapter, string what, bool decode = true, long minApplied = 1)
     {
         string basePath = BasePath(factorised), mergedPath = Path.Combine(_scratch, $"merged-{Guid.NewGuid():N}.safetensors");
-        MlaLoraFixture.Write(mergedPath, factorised, seed: 5, merge: adapter);
+        MlaLoraFixture.Write(mergedPath, factorised, merge: adapter);
         float[] gpuBase = Gpu(basePath, factorised, ptx, null, decode), cpuBase = MlaLoraFixture.Cpu(basePath, factorised, null, decode);
         long applied = 0;
         float[] gpu = Gpu(basePath, factorised, ptx, adapter, decode, inspect: m => applied = m.MlaLoraHook?.AppliedSites ?? 0);
@@ -429,7 +539,7 @@ public sealed class CudaTransformerMlaLoraTests : IDisposable
         if (tmpBf16 is null) { CheckAdapter(factorised, ptx!, adapter, $"all sites, rank {rank}", minApplied: 2 * MlaLoraFixture.AttentionSites(factorised).Length); return; }
         // BF16 stage-1 tmp rounds the rank-sum to 2^-9: a looser merged bound, same oracle.
         string mergedPath = Path.Combine(_scratch, $"merged-bf-{Guid.NewGuid():N}.safetensors");
-        MlaLoraFixture.Write(mergedPath, factorised, seed: 5, merge: adapter);
+        MlaLoraFixture.Write(mergedPath, factorised, merge: adapter);
         float[] merged = Gpu(mergedPath, factorised, ptx!, null, true);
         float[] gpu = Gpu(BasePath(factorised), factorised, ptx!, adapter, true, tmpBf16: true);
         float scale = MlaLoraFixture.MaxAbs(merged);
@@ -488,22 +598,21 @@ public sealed class CudaTransformerMlaLoraTests : IDisposable
         Assert.True(MlaLoraFixture.MaxDiff(before, MlaLoraFixture.Row(with, 0)) > 0.05f * MlaLoraFixture.MaxAbs(before));
     }
 
-    /// <summary>Each deliberate mistake must fail the parity the real implementation passes, and must change the output so it cannot pass by being inert.</summary>
+    public static IEnumerable<object[]> MutantCases() => MlaLoraFixture.MutantCases();
+
+    /// <summary>
+    /// Each deliberate mistake must fail the parity the real implementation passes, by a fifth of the effect of an adapter that covers only the sites the mistake touches (so a mistake on one
+    /// site is not diluted by the others): skipped sites (all, kv_b, the factorised-Q pair), the other layer's factors, a dropped scale, a q_b delta read from the un-normed Q latent, a kv_a
+    /// delta that misses the K_pe columns, and a kv_a delta added after the latent RMSNorm.
+    /// </summary>
     [SkippableTheory]
-    [InlineData(CudaMlaLoraHook.Mutant.SkipAll, true)]
-    [InlineData(CudaMlaLoraHook.Mutant.SkipKvB, true)]
-    [InlineData(CudaMlaLoraHook.Mutant.SkipKvB, false)]
-    [InlineData(CudaMlaLoraHook.Mutant.WrongLayer, true)]
-    [InlineData(CudaMlaLoraHook.Mutant.WrongLayer, false)]
-    [InlineData(CudaMlaLoraHook.Mutant.DropScale, true)]
-    [InlineData(CudaMlaLoraHook.Mutant.DropScale, false)]
-    [InlineData(CudaMlaLoraHook.Mutant.SwapQaQb, true)]
+    [MemberData(nameof(MutantCases))]
     public void Mutants_AreCaughtByTheMergedWeightsParityCheck(CudaMlaLoraHook.Mutant mutant, bool factorised)
     {
         Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
-        using var adapter = MlaLoraFixture.BuildAdapter("mut", MlaLoraFixture.AllSites(factorised, withFfn: false), rank: 3, alpha: 6f);
+        using var adapter = MlaLoraFixture.MutantAdapter(mutant, factorised);
         string mergedPath = Path.Combine(_scratch, $"merged-mut-{Guid.NewGuid():N}.safetensors");
-        MlaLoraFixture.Write(mergedPath, factorised, seed: 5, merge: adapter);
+        MlaLoraFixture.Write(mergedPath, factorised, merge: adapter);
         float[] merged = Gpu(mergedPath, factorised, ptx!, null, true), real = Gpu(BasePath(factorised), factorised, ptx!, adapter, true);
         float[] baseline = Gpu(BasePath(factorised), factorised, ptx!, null, true);
         float scale = MlaLoraFixture.MaxAbs(baseline), effect = MlaLoraFixture.MaxDiff(baseline, merged);
@@ -512,6 +621,48 @@ public sealed class CudaTransformerMlaLoraTests : IDisposable
         float miss = MlaLoraFixture.MaxDiff(merged, bad);
         _out.WriteLine($"{mutant} ({(factorised ? "factorised" : "monolithic")}): {miss:F4} from the oracle (effect {effect:F4}, bound {MergedRel * scale + 0.01f * effect:F4})");
         Assert.True(miss > MutantFrac * effect && miss > MergedRel * scale + 0.01f * effect, $"{mutant} survived: it stays within {miss:E3} of the merged-weights oracle (effect {effect:E3})");
+    }
+
+    /// <summary>
+    /// No F32 copy of any activation: the hook's whole scratch is the stage-1 tmp (rows rounded up to a power of two x rank x 4 bytes, or x 2 as BF16), its resident factors are the MLA
+    /// attention sites only, as F16, and the dense path staged only the FFN sites (no q_proj / o_proj factor is resident twice).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void Scratch_IsTheStage1TmpOnly_AndEachFactorIsStagedOnce(bool factorised, bool tmpBf16)
+    {
+        Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
+        const int rank = 3;
+        using var adapter = MlaLoraFixture.BuildAdapter("bytes", MlaLoraFixture.AllSites(factorised, withFfn: true), rank: rank, alpha: 6f, amplitude: 0.2f);
+        long scratch = -1, factors = -1; int dense = -1;
+        Gpu(BasePath(factorised), factorised, ptx!, adapter, decode: true, tmpBf16: tmpBf16,
+            inspect: m => { scratch = m.MlaLoraHook!.ScratchBytes; factors = m.MlaLoraHook.DeviceBytes; dense = m.DenseLoraSiteCount; });
+        long wantFactors = 0;
+        foreach (var (_, proj) in MlaLoraFixture.AllSites(factorised, withFfn: false)) { var (i, o) = MlaLoraFixture.Dims(proj); wantFactors += (long)rank * (i + o) * sizeof(ushort); }
+        _out.WriteLine($"scratch {scratch} B, MLA factors {factors} B, dense sites {dense}");
+        Assert.Equal(CudaMlaLoraHook.TmpBytesFor(MlaLoraFixture.Tok.Length, rank, tmpBf16), scratch);   // 8 rows x rank 3 x 4 = 96 B (48 B as BF16); the decode step reuses it
+        Assert.Equal(wantFactors, factors);
+        Assert.Equal(MlaLoraFixture.NumLayers * MlaLoraFixture.FfnSites.Length, dense);
+    }
+
+    /// <summary>Adapters that alternate keep their staging (the hook cache holds the last four): four forwards over two adapters stage twice, and each adapter's output repeats bit for bit.</summary>
+    [SkippableFact]
+    public void AlternatingAdapters_ReuseTheirStaging()
+    {
+        Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
+        using var a = MlaLoraFixture.BuildAdapter("a", MlaLoraFixture.AllSites(true, false), rank: 3, alpha: 6f, seed: 11);
+        using var b = MlaLoraFixture.BuildAdapter("b", MlaLoraFixture.AllSites(true, false), rank: 2, alpha: 4f, seed: 23);
+        using var sf = SafetensorsFile.Open(BasePath(true));
+        using var m = CudaTransformerModel.LoadFromSafetensors(sf, MlaLoraFixture.Config(true), deviceId: 0, ptxDir: ptx);
+        float[] Run(ILoraAdapter? ad) { using ITensor t = m.Forward(MlaLoraFixture.Tok, MlaLoraFixture.Pos, 0, null, ad); return MlaLoraFixture.Row(t, 0); }
+        float[] a1 = Run(a), b1 = Run(b), a2 = Run(a), b2 = Run(b), none = Run(null);
+        Assert.Equal(2, m.MlaLoraStagings);
+        Assert.Equal(a1, a2);
+        Assert.Equal(b1, b2);
+        Assert.True(MlaLoraFixture.MaxDiff(a1, b1) > 0.05f * MlaLoraFixture.MaxAbs(none), "the two adapters give the same logits: a stale hook would be invisible");
+        Assert.True(MlaLoraFixture.MaxDiff(a1, none) > 0.05f * MlaLoraFixture.MaxAbs(none));
     }
 
     /// <summary>Entries the model has no site for, or whose shape misfits, are refused by name before any device work; the sites it has are accepted and the dense FFN of the same model stays accepted.</summary>

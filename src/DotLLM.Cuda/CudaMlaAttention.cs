@@ -828,7 +828,7 @@ public static unsafe partial class CudaMlaAttention
                 weightQuant: layer.QBProjQuant, weightQt: layer.QBProjQuantType,
                 dequantScratch: scratch.DequantScratch,
                 outputF16: scratch.Q);
-            lora?.Apply(kernels, stream, "q_b_proj", scratch.QLatentNorm, scratch.Q, seqLen, qLora, qTotal);
+            lora?.Apply(kernels, stream, "q_b_proj", lora.QbInput(scratch.QLatentNorm, scratch.QLatent), scratch.Q, seqLen, qLora, qTotal);
         }
         else
         {
@@ -850,7 +850,7 @@ public static unsafe partial class CudaMlaAttention
             weightQuant: layer.KvAProjWithMqaQuant, weightQt: layer.KvAProjWithMqaQuantType,
             dequantScratch: scratch.DequantScratch,
             outputF16: scratch.CompressedKv);
-        lora?.Apply(kernels, stream, "kv_a_proj_with_mqa", scratch.NormHidden, scratch.CompressedKv, seqLen, hiddenSize, kvAOut);
+        lora?.Apply(kernels, stream, "kv_a_proj_with_mqa", scratch.NormHidden, scratch.CompressedKv, seqLen, hiddenSize, kvAOut, latentWidth: kvLora);
 
         // Extract latent half (first kvLora F16s of each row), RMSNorm.
         ExtractLatentSliceF16(
@@ -858,6 +858,7 @@ public static unsafe partial class CudaMlaAttention
         kernels.LaunchMlaRmsNormF16(
             scratch.KvLatentNorm, layer.KvALayernormWeight, scratch.KvLatentNormOut,
             seqLen, kvLora, rmsNormEps, stream);
+        lora?.ApplyKvAAfterNormMutant(kernels, stream, scratch.NormHidden, scratch.KvLatentNormOut, seqLen, hiddenSize, kvLora);   // test seam, a no-op in production
 
         // KV-B expansion (FP16 HGEMM, optionally preceded by on-device dequant).
         ProjectF16OrQuant(

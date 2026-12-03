@@ -11,9 +11,13 @@ namespace DotLLM.Cuda;
 /// K_nope / V split, so the delta reaches the cache) and <c>o_proj</c> (input: the attention output).
 /// The CUDA path always expands <c>kv_b</c> per forward (expanded cache), so the absorbed-path delta expansion of the CPU (<c>ApplyKvBProjLoraDeltaExpanded</c>) is not needed:
 /// adding the delta to the expanded rows is the same maths.
-/// Activations on this path are F16 and the fused kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110) takes F32 x / y, so each site stages x and y to F32 scratch with the
-/// existing convert kernels, applies the fused delta (F16 factors widened in registers, F32 accumulate, F32 stage-1 tmp by default, any rank) and folds y back to F16.
-/// Scratch is allocated lazily, only on a forward with an adapter, and grown on demand; there is no host sync. This path is eager (MLA models never use a decode graph).
+/// Activations on this path are F16 and stay F16: the delta runs through the F16-activation kernels (<see cref="CudaKernels.LaunchLoraDeltaF16Act"/>, lora_delta_f16act.cu), which
+/// read the F16 input rows and the F16 factors in registers, accumulate in F32 and add into the F16 output rows in place (round to nearest even). There is no F32 copy of x or y
+/// (precision rule 1). The only scratch is the stage-1 partial <c>tmp[rows, rank]</c>: <c>rows * rank * 4</c> bytes as F32 (the default, PRECISION.md E22) or <c>* 2</c> as BF16
+/// (<c>DOTLLM_LORA_TMP=bf16</c>), e.g. 256 KiB for a 4096-row prefill at rank 16 and 64 B for a decode step. It is shared by all sites, grown by powers of two and admitted against
+/// free VRAM; a grown-out buffer is retired (freed with the hook) rather than freed mid-stream, so an adapter forward adds no host sync and the hook holds at most twice its
+/// largest tmp. Only the MLA attention sites of the adapter are staged here (the dense FFN sites of the same model are staged by <see cref="CudaLoraWeights"/>).
+/// This path is eager (MLA models never use a decode graph).
 /// <b>Build-verified only on the dev host (no NVIDIA GPU); the CUDA tests listed in the PR must run on the RTX 3060.</b>
 /// </summary>
 public sealed unsafe class CudaMlaLoraHook : IDisposable
@@ -63,19 +67,23 @@ public sealed unsafe class CudaMlaLoraHook : IDisposable
         WrongLayer,
         /// <summary>Drops the <c>alpha / rank</c> scale (applies it as 1).</summary>
         DropScale,
-        /// <summary>Applies the <c>q_a_proj</c> delta as <c>q_b_proj</c> and vice versa (when the dims differ the site is dropped, which the test also sees).</summary>
-        SwapQaQb,
+        /// <summary>Skips both factorised-Q sites (<c>q_a_proj</c>, <c>q_b_proj</c>).</summary>
+        DropQaQb,
+        /// <summary>Wrong input: the <c>q_b_proj</c> delta reads the Q latent BEFORE its RMSNorm (same shape as the right input).</summary>
+        QbUnnormedInput,
+        /// <summary>The <c>kv_a_proj_with_mqa</c> delta reaches the latent columns only: the shared K_pe columns lose it.</summary>
+        KpeDropped,
+        /// <summary>Wrong place: the latent part of the <c>kv_a_proj_with_mqa</c> delta is added AFTER the latent RMSNorm instead of before it (the K_pe part is right).</summary>
+        KvAAfterNorm,
     }
 
     private static bool? s_tmpBf16Env;
 
     private readonly CudaLoraWeightsF16 _weights;
-    private nint _tmp;      // [rows, rank], F32 (default) or BF16
+    private nint _tmp;                             // [rows, rank], F32 (default) or BF16
     private long _tmpBytes;
-    private nint _xF32;     // [rows, inDim]
-    private long _xBytes;
-    private nint _yF32;     // [rows, outDim]
-    private long _yBytes;
+    private readonly List<nint> _retired = [];     // grown-out buffers (queued kernels may still read them), freed with the hook
+    private nint _mutantA;                         // mutants only: a copy of one site's A with some output rows zeroed
     private bool _disposed;
 
     /// <summary>The adapter this hook was staged from.</summary>
@@ -87,7 +95,7 @@ public sealed unsafe class CudaMlaLoraHook : IDisposable
     /// <summary>Mutation for the test suite; <see cref="Mutant.None"/> in production.</summary>
     public Mutant Mutation { get; set; }
 
-    /// <summary>Overrides the stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (F32 unless it is <c>bf16</c>).</summary>
+    /// <summary>Overrides the stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (F32 unless it is <c>bf16</c>, PRECISION.md E22).</summary>
     public bool? TmpBf16Override { get; set; }
 
     private bool TmpBf16 => TmpBf16Override ?? (s_tmpBf16Env ??= Architectures.CudaQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")));
@@ -95,26 +103,39 @@ public sealed unsafe class CudaMlaLoraHook : IDisposable
     /// <summary>Number of <see cref="Apply"/> calls that found a site and ran the delta (lets a test prove the hook was reached).</summary>
     public long AppliedSites { get; private set; }
 
-    /// <summary>Resident device bytes of the staged F16 factors.</summary>
+    /// <summary>Resident device bytes of the staged F16 factors (MLA attention sites only).</summary>
     public long DeviceBytes => _weights.DeviceBytes;
 
-    /// <summary>Stages <paramref name="adapter"/> on the device as F16 factors.</summary>
-    public CudaMlaLoraHook(ILoraAdapter adapter) => _weights = CudaLoraWeightsF16.Stage(adapter);
+    /// <summary>Device bytes of the stage-1 tmp scratch this hook holds (the live buffer plus retired ones): the whole scratch of the MLA LoRA path.</summary>
+    public long ScratchBytes { get; private set; }
+
+    /// <summary>Stages the MLA attention sites of <paramref name="adapter"/> on the device as F16 factors.</summary>
+    public CudaMlaLoraHook(ILoraAdapter adapter) => _weights = CudaLoraWeightsF16.Stage(adapter, IsSite);
+
+    /// <summary>Bytes of the stage-1 tmp allocated for <paramref name="rows"/> token rows at <paramref name="rank"/> (rows rounded up to a power of two).</summary>
+    public static long TmpBytesFor(int rows, int rank, bool bf16)
+        => (long)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Max(rows, 1)) * rank * (bf16 ? sizeof(ushort) : sizeof(float));
+
+    private bool Skips(string proj) => Mutation switch
+    {
+        Mutant.SkipAll => true,
+        Mutant.SkipKvB => proj == "kv_b_proj",
+        Mutant.DropQaQb => proj is "q_a_proj" or "q_b_proj",
+        _ => false,
+    };
 
     /// <summary>True when the adapter targets <paramref name="proj"/> of <see cref="Layer"/> with a non-zero scale (so <see cref="Apply"/> would run the delta).</summary>
     public bool Targets(string proj)
-    {
-        if (Mutation == Mutant.SkipAll || (Mutation == Mutant.SkipKvB && proj == "kv_b_proj")) return false;
-        return _weights.Scale != 0f && _weights.TryGet(ResolveLayer(), ResolveSite(proj), out _, out _, out _, out _);
-    }
+        => !Skips(proj) && _weights.Scale != 0f && _weights.TryGet(ResolveLayer(), proj, out _, out _, out _, out _);
 
     private int ResolveLayer() => Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
 
-    private string ResolveSite(string proj) => Mutation == Mutant.SwapQaQb ? proj switch { "q_a_proj" => "q_b_proj", "q_b_proj" => "q_a_proj", _ => proj } : proj;
+    /// <summary>Test seam: the input rows of the <c>q_b_proj</c> delta, the normed Q latent unless <see cref="Mutant.QbUnnormedInput"/> is set.</summary>
+    internal nint QbInput(nint normedLatent, nint unnormedLatent) => Mutation == Mutant.QbUnnormedInput ? unnormedLatent : normedLatent;
 
     /// <summary>
     /// Adds the adapter's delta for <paramref name="proj"/> of <see cref="Layer"/> to the F16 output rows <paramref name="yF16"/> from the F16 input rows
-    /// <paramref name="xF16"/> (the projection's own input), after the base projection. No-op when the adapter does not target the site and when the scale is 0
+    /// <paramref name="xF16"/> (the projection's own input), after the base projection, in place. No-op when the adapter does not target the site and when the scale is 0
     /// (so <paramref name="yF16"/> stays bit-identical).
     /// </summary>
     /// <param name="kernels">Kernel launcher.</param>
@@ -125,35 +146,67 @@ public sealed unsafe class CudaMlaLoraHook : IDisposable
     /// <param name="rows">Row count.</param>
     /// <param name="inDim">The projection's input width.</param>
     /// <param name="outDim">The projection's output width.</param>
-    public void Apply(CudaKernels kernels, nint stream, string proj, nint xF16, nint yF16, int rows, int inDim, int outDim)
+    /// <param name="latentWidth">For <c>kv_a_proj_with_mqa</c>: the latent width (kv_lora_rank), the columns before the K_pe ones. Only the test mutants read it.</param>
+    public void Apply(CudaKernels kernels, nint stream, string proj, nint xF16, nint yF16, int rows, int inDim, int outDim, int latentWidth = 0)
     {
-        if (rows <= 0 || Mutation == Mutant.SkipAll || (Mutation == Mutant.SkipKvB && proj == "kv_b_proj")) return;
-        if (!_weights.TryGet(ResolveLayer(), ResolveSite(proj), out nint a, out nint b, out int wIn, out int wOut)) return;
-        if (Mutation == Mutant.SwapQaQb && (wIn != inDim || wOut != outDim)) return;   // the swapped site has other dims: the mutant drops it
+        if (rows <= 0 || Skips(proj)) return;
+        if (!_weights.TryGet(ResolveLayer(), proj, out nint a, out nint b, out int wIn, out int wOut)) return;
         if (wIn != inDim || wOut != outDim)
             throw new InvalidOperationException(
                 $"LoRA adapter '{Source.Name}' layer={Layer} proj='{proj}' shape ({wIn}x{wOut}) does not match the MLA projection ({inDim}x{outDim}).");
         float scale = _weights.Scale;
         if (scale == 0f) return;   // y + 0 would turn -0 into +0: leave y untouched
+        if (!kernels.HasLoraDeltaF16Act)
+            throw new NotSupportedException("CUDA MLA LoRA: lora_delta_f16act.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
         if (Mutation == Mutant.DropScale) scale = 1f;
         int rank = _weights.Rank;
-        bool bf16 = TmpBf16;
-        Ensure(ref _tmp, ref _tmpBytes, (long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
-        Ensure(ref _xF32, ref _xBytes, (long)rows * inDim * sizeof(float));
-        Ensure(ref _yF32, ref _yBytes, (long)rows * outDim * sizeof(float));
-        kernels.LaunchConvertF16ToF32(xF16, _xF32, rows * inDim, stream);
-        kernels.LaunchConvertF16ToF32(yF16, _yF32, rows * outDim, stream);
-        kernels.LaunchLoraDeltaF16(_xF32, b, a, _tmp, _yF32, rows, inDim, outDim, rank, scale, stream, rank, bf16);   // y += scale * A (B x), F32 accumulate
-        kernels.LaunchConvertF32ToF16(_yF32, yF16, rows * outDim, stream);
+        var mode = TmpBf16 ? CudaKernels.LoraTmpMode.Bf16 : CudaKernels.LoraTmpMode.F32;
+        nint tmp = EnsureTmp(rows, rank, mode != CudaKernels.LoraTmpMode.F32);
+        if (proj == "kv_a_proj_with_mqa" && Mutation is Mutant.KpeDropped or Mutant.KvAAfterNorm)
+            a = Mutation == Mutant.KpeDropped ? MaskedA(a, outDim, rank, latentWidth, outDim) : MaskedA(a, outDim, rank, 0, latentWidth);
+        kernels.LaunchLoraDeltaF16ActReduce(xF16, b, tmp, rows, inDim, rank, stream, mode);          // tmp = B x, F32 accumulate
+        kernels.LaunchLoraDeltaF16ActApply(tmp, a, yF16, rows, outDim, rank, scale, stream, mode);   // y = rn_f16(y + scale * A tmp), in place
         AppliedSites++;
     }
 
-    private static void Ensure(ref nint ptr, ref long have, long bytes)
+    /// <summary>
+    /// Test seam, a no-op unless <see cref="Mutant.KvAAfterNorm"/> is set: adds the latent part of the <c>kv_a_proj_with_mqa</c> delta to the latent rows AFTER their RMSNorm
+    /// (<paramref name="yLatentNormF16"/> <c>[rows, latentWidth]</c>), which is the wrong place; <see cref="Apply"/> then leaves the latent columns of the projection output alone.
+    /// </summary>
+    internal void ApplyKvAAfterNormMutant(CudaKernels kernels, nint stream, nint xF16, nint yLatentNormF16, int rows, int inDim, int latentWidth)
     {
-        if (ptr != 0 && have >= bytes) return;
-        if (ptr != 0) { CudaDriverApi.cuMemFree_v2(ptr); ptr = 0; have = 0; }
-        CudaDriverApi.cuMemAlloc_v2(out ptr, (nuint)bytes).ThrowOnError();
-        have = bytes;
+        if (Mutation != Mutant.KvAAfterNorm || rows <= 0 || _weights.Scale == 0f) return;
+        if (!_weights.TryGet(ResolveLayer(), "kv_a_proj_with_mqa", out nint a, out nint b, out _, out _)) return;
+        int rank = _weights.Rank;
+        var mode = TmpBf16 ? CudaKernels.LoraTmpMode.Bf16 : CudaKernels.LoraTmpMode.F32;
+        nint tmp = EnsureTmp(rows, rank, mode != CudaKernels.LoraTmpMode.F32);
+        kernels.LaunchLoraDeltaF16ActReduce(xF16, b, tmp, rows, inDim, rank, stream, mode);
+        kernels.LaunchLoraDeltaF16ActApply(tmp, a, yLatentNormF16, rows, latentWidth, rank, _weights.Scale, stream, mode);   // A's first latentWidth rows are its latent rows
+    }
+
+    /// <summary>The stage-1 tmp for <paramref name="rows"/> x <paramref name="rank"/>. Growth is by powers of two and admitted against free VRAM; the old buffer is retired, not freed (queued kernels may still read it).</summary>
+    private nint EnsureTmp(int rows, int rank, bool bf16)
+    {
+        long need = (long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float));
+        if (_tmp != 0 && _tmpBytes >= need) return _tmp;
+        long bytes = TmpBytesFor(rows, rank, bf16);
+        CudaAdmission.EnsureFits($"MLA LoRA stage-1 tmp ({rows} rows, rank {rank})", bytes, remedies: "Lower the prefill chunk or the adapter rank, or free VRAM.");
+        CudaDriverApi.cuMemAlloc_v2(out nint fresh, (nuint)bytes).ThrowOnError();
+        if (_tmp != 0) _retired.Add(_tmp);
+        _tmp = fresh; _tmpBytes = bytes; ScratchBytes += bytes;
+        return _tmp;
+    }
+
+    /// <summary>Mutants only: a device copy of <paramref name="a"/> <c>[outDim, rank]</c> with the output rows <c>[zeroFrom, zeroTo)</c> zeroed.</summary>
+    private nint MaskedA(nint a, int outDim, int rank, int zeroFrom, int zeroTo)
+    {
+        long bytes = (long)outDim * rank * sizeof(ushort);
+        if (_mutantA != 0) _retired.Add(_mutantA);   // a queued launch of an earlier site may still read the previous copy
+        CudaDriverApi.cuMemAlloc_v2(out _mutantA, (nuint)bytes).ThrowOnError();
+        CudaDriverApi.cuMemcpyDtoD_v2(_mutantA, a, (nuint)bytes).ThrowOnError();
+        if (zeroTo > zeroFrom)
+            CudaDriverApi.cuMemsetD8_v2(_mutantA + (nint)((long)zeroFrom * rank * sizeof(ushort)), 0, (nuint)((long)(zeroTo - zeroFrom) * rank * sizeof(ushort))).ThrowOnError();
+        return _mutantA;
     }
 
     /// <inheritdoc/>
@@ -163,7 +216,9 @@ public sealed unsafe class CudaMlaLoraHook : IDisposable
         _disposed = true;
         _weights.Dispose();
         if (_tmp != 0) { CudaDriverApi.cuMemFree_v2(_tmp); _tmp = 0; }
-        if (_xF32 != 0) { CudaDriverApi.cuMemFree_v2(_xF32); _xF32 = 0; }
-        if (_yF32 != 0) { CudaDriverApi.cuMemFree_v2(_yF32); _yF32 = 0; }
+        if (_mutantA != 0) { CudaDriverApi.cuMemFree_v2(_mutantA); _mutantA = 0; }
+        foreach (nint p in _retired) CudaDriverApi.cuMemFree_v2(p);
+        _retired.Clear();
+        ScratchBytes = 0;
     }
 }
