@@ -23,6 +23,12 @@ internal sealed unsafe class DenseMoeLoraFixture
 
     public const string RouterSite = "mlp.gate", SharedGateVectorSite = "mlp.shared_expert_gate";
 
+    /// <summary>The fused HF DeepSeek sites (#2143): ONE factor pair per projection of width n * <see cref="SharedInter"/> (gate/up output rows, down input columns); expert k owns slice k.</summary>
+    public const string FusedGate = "mlp.shared_experts.gate_proj", FusedUp = "mlp.shared_experts.up_proj", FusedDown = "mlp.shared_experts.down_proj";
+
+    /// <summary>Number of shared experts (0 none, 1 the Qwen1.5 style gated expert, more = DeepSeek-style indexed shared experts, ungated).</summary>
+    public int SharedExperts { get; private set; }
+
     private readonly Dictionary<string, (int[] Shape, float[] Data)> _tensors = [];
     private readonly List<string> _order = [];
 
@@ -36,9 +42,10 @@ internal sealed unsafe class DenseMoeLoraFixture
     public bool NormTopK { get; private set; }
 
     /// <summary>Builds the fixture. <paramref name="shared"/> adds the shared expert and its gate vector; <paramref name="normTopK"/> picks the top-k renormalisation.</summary>
-    public static DenseMoeLoraFixture Build(int seed, bool shared = true, bool normTopK = true)
+    public static DenseMoeLoraFixture Build(int seed, bool shared = true, bool normTopK = true, int sharedExperts = 1)
     {
-        var f = new DenseMoeLoraFixture { Shared = shared, NormTopK = normTopK };
+        if (sharedExperts < 1) throw new ArgumentOutOfRangeException(nameof(sharedExperts));
+        var f = new DenseMoeLoraFixture { Shared = shared, NormTopK = normTopK, SharedExperts = shared ? sharedExperts : 0 };
         f.BuildInternal(seed);
         return f;
     }
@@ -67,7 +74,7 @@ internal sealed unsafe class DenseMoeLoraFixture
             Moe = new MoeConfig
             {
                 NumExperts = NumExperts, NumExpertsPerTok = TopK, MoeIntermediateSize = MoeInter, NormTopKProb = NormTopK, DecoderSparseStep = 1,
-                SharedExpertIntermediateSize = Shared ? SharedInter : null, NumSharedExperts = Shared ? 1 : 0, HasSharedExpertGate = Shared,
+                SharedExpertIntermediateSize = Shared ? SharedInter : null, NumSharedExperts = SharedExperts, HasSharedExpertGate = Shared && SharedExperts == 1,
             },
             ChatTemplate = null,
         };
@@ -90,7 +97,16 @@ internal sealed unsafe class DenseMoeLoraFixture
                 Add($"{p}.mlp.experts.{e}.up_proj.weight", [MoeInter, Hidden], rng, 0.2f);
                 Add($"{p}.mlp.experts.{e}.down_proj.weight", [Hidden, MoeInter], rng, 0.2f);
             }
-            if (Shared)
+            if (Shared && SharedExperts > 1)
+            {
+                for (int k = 0; k < SharedExperts; k++)   // indexed-plural layout: one dense SwiGLU MLP per shared expert, summed ungated
+                {
+                    Add($"{p}.mlp.shared_experts.{k}.gate_proj.weight", [SharedInter, Hidden], rng, 0.2f);
+                    Add($"{p}.mlp.shared_experts.{k}.up_proj.weight", [SharedInter, Hidden], rng, 0.2f);
+                    Add($"{p}.mlp.shared_experts.{k}.down_proj.weight", [Hidden, SharedInter], rng, 0.2f);
+                }
+            }
+            else if (Shared)
             {
                 Add($"{p}.mlp.shared_expert.gate_proj.weight", [SharedInter, Hidden], rng, 0.2f);
                 Add($"{p}.mlp.shared_expert.up_proj.weight", [SharedInter, Hidden], rng, 0.2f);
@@ -126,6 +142,8 @@ internal sealed unsafe class DenseMoeLoraFixture
     /// <summary>The tensor an adapter site addresses (the router and the shared-gate vector are managed arrays here too).</summary>
     private float[] TensorOf(int layer, string proj)
     {
+        if (proj is FusedGate or FusedUp or FusedDown)
+            throw new InvalidOperationException("the fused shared-experts sites are merged per expert slice by Merge");
         string p = $"model.layers.{layer}";
         string name = proj switch
         {
@@ -160,9 +178,15 @@ internal sealed unsafe class DenseMoeLoraFixture
         }
     }
 
-    /// <summary>The (input, output) dims of one site.</summary>
-    public static (int In, int Out) DimsOf(string proj)
+    /// <summary>The (input, output) dims of one site. The fused <c>mlp.shared_experts.*</c> sites are n * <see cref="SharedInter"/> wide (<paramref name="sharedExperts"/> = n).</summary>
+    public static (int In, int Out) DimsOf(string proj, int sharedExperts = 1)
     {
+        int width = sharedExperts * SharedInter;
+        switch (proj)
+        {
+            case FusedGate or FusedUp: return (Hidden, width);
+            case FusedDown: return (width, Hidden);
+        }
         foreach (var s in SitesOf()) if (s.Proj == proj) return (s.In, s.Out);
         throw new ArgumentException($"unknown site '{proj}'");
     }
@@ -171,12 +195,12 @@ internal sealed unsafe class DenseMoeLoraFixture
     /// An adapter over <paramref name="sites"/> with distinct random factors per (layer, site) (B = [rank, in], A = [out, rank]); the seed mixes the layer and name (stable FNV-1a) so the same
     /// site on two layers gets different factors. <paramref name="narrowToF16"/> rounds every factor through F16 so a GPU suite that stores F16 factors compares against the same numbers.
     /// </summary>
-    public static LoraAdapter BuildAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, float alpha, int seed = 11, float amplitude = 0.15f, bool narrowToF16 = false)
+    public static LoraAdapter BuildAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, float alpha, int seed = 11, float amplitude = 0.15f, bool narrowToF16 = false, int sharedExperts = 1)
     {
         var adapter = new LoraAdapter(name, rank, alpha, ["fixture"]);
         foreach (var (layer, proj) in sites)
         {
-            var (inDim, outDim) = DimsOf(proj);
+            var (inDim, outDim) = DimsOf(proj, sharedExperts);
             var rng = new Random(StableSeed(seed, layer, proj));
             nint b = LoraAdapter.AllocAligned((long)rank * inDim), a = LoraAdapter.AllocAligned((long)outDim * rank);
             for (long i = 0; i < (long)rank * inDim; i++) ((float*)b)[i] = Narrow(((float)rng.NextDouble() * 2f - 1f) * amplitude, narrowToF16);
@@ -209,6 +233,28 @@ internal sealed unsafe class DenseMoeLoraFixture
     /// <summary>The router sites of every layer.</summary>
     public static IEnumerable<(int Layer, string Proj)> RouterSites() { for (int l = 0; l < NumLayers; l++) yield return (l, RouterSite); }
 
+    /// <summary>
+    /// Merges one fused shared-experts site into the per-expert tensors: with several shared experts, gate/up output rows [k*sI,(k+1)*sI) go to expert k's [sI, hidden] tensor and down input columns
+    /// [k*sI,(k+1)*sI) to expert k's [hidden, sI] tensor; with one shared expert the fused site is that expert's own projection (the singular tensor).
+    /// </summary>
+    private void MergeFused(int layer, string proj, float* A, float* B, LoraLayerWeights w, int rank, float scale)
+    {
+        string p = $"model.layers.{layer}.mlp";
+        string kind = proj == FusedGate ? "gate_proj" : proj == FusedUp ? "up_proj" : "down_proj";
+        for (int o = 0; o < w.OutputDim; o++)
+            for (int i = 0; i < w.InputDim; i++)
+            {
+                double d = 0;
+                for (int r = 0; r < rank; r++) d += (double)A[o * rank + r] * B[r * w.InputDim + i];
+                float delta = (float)(scale * d);
+                if (SharedExperts == 1) { _tensors[$"{p}.shared_expert.{kind}.weight"].Data[(long)o * w.InputDim + i] += delta; continue; }
+                int k, row, col, width;
+                if (kind == "down_proj") { k = i / SharedInter; row = o; col = i % SharedInter; width = SharedInter; }
+                else { k = o / SharedInter; row = o % SharedInter; col = i; width = Hidden; }
+                _tensors[$"{p}.shared_experts.{k}.{kind}.weight"].Data[(long)row * width + col] += delta;
+            }
+    }
+
     /// <summary>Merges <paramref name="adapter"/> into the F32 tensors in place: <c>W[o, i] += (alpha / rank) sum_r A[o, r] B[r, i]</c>. The independent oracle: no hook code involved.</summary>
     public void Merge(ILoraAdapter adapter)
     {
@@ -217,6 +263,11 @@ internal sealed unsafe class DenseMoeLoraFixture
         foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
         {
             float* A = (float*)w.AHandle, B = (float*)w.BHandle;
+            if (proj is FusedGate or FusedUp or FusedDown)
+            {
+                MergeFused(layer, proj, A, B, w, rank, scale);
+                continue;
+            }
             float[] dst = TensorOf(layer, proj);
             for (int o = 0; o < w.OutputDim; o++)
                 for (int i = 0; i < w.InputDim; i++)

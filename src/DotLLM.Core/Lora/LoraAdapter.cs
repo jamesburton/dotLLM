@@ -303,6 +303,12 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
             case "mlp.shared_expert.down_proj":
                 ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: 1 } sd && w.InputDim == sd.SharedExpertIntermediateSize && w.OutputDim == cfg.HiddenSize;
                 return true;
+            case "mlp.shared_experts.gate_proj" or "mlp.shared_experts.up_proj":   // #2143: ONE fused site of width n*sI (DeepSeek HF name; on a loader that already fused them into one expert n = 1 and sI is the total)
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: > 0 } fg && w.InputDim == cfg.HiddenSize && w.OutputDim == fg.NumSharedExperts * fg.SharedExpertIntermediateSize;
+                return true;
+            case "mlp.shared_experts.down_proj":
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: > 0 } fd && w.InputDim == fd.NumSharedExperts * fd.SharedExpertIntermediateSize && w.OutputDim == cfg.HiddenSize;
+                return true;
             default:
                 return false;
         }

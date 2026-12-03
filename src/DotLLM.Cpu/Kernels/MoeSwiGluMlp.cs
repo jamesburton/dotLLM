@@ -571,8 +571,6 @@ public static unsafe partial class MoeSwiGluMlp
             throw new ArgumentException("hidden too small", nameof(hidden));
         if (output.Length < (long)seqLen * hiddenSize)
             throw new ArgumentException("output too small", nameof(output));
-        if (sharedLora && loraAdapter is not null && sharedGateProj.Length > 1)
-            throw new ArgumentException("Shared-expert LoRA addresses one shared expert (mlp.shared_expert.*); this layer has several.", nameof(sharedLora));
         if ((gateExpsScale is not null && gateExpsScale.Length < numExperts)
             || (upExpsScale is not null && upExpsScale.Length < numExperts)
             || (downExpsScale is not null && downExpsScale.Length < numExperts))
@@ -717,6 +715,10 @@ public static unsafe partial class MoeSwiGluMlp
                 fixed (float* sdBatch = sharedDownBatchBuf)
                 fixed (float* sharedGatePtr = sharedExpertGate)
                 {
+                    float[]? sharedSiluAll = sharedLora && loraAdapter is not null && numSharedExperts > 1 && loraLayer >= 0
+                        && loraAdapter.GetLayerWeights(loraLayer, SharedExpertsDownSite) is not null
+                        ? ArrayPool<float>.Shared.Rent((int)((long)seqLen * numSharedExperts * sharedIntermediateSize)) : null;
+                    try {
                     for (int k = 0; k < numSharedExperts; k++)
                     {
                         SharedProjection(sharedGateProj[k], sharedGateRaw, sharedGateRawQt, k, hiddenPtr, sgBatch,
@@ -726,8 +728,20 @@ public static unsafe partial class MoeSwiGluMlp
                         if (sharedLora && loraAdapter is not null)
                         {
                             // #2121: the shared expert's delta is added after the projection's own output scale (the #2124 order), before SwiGLU.
-                            ApplyLoraDelta(loraAdapter, loraLayer, SharedGateSite, hiddenPtr, sgBatch, seqLen, hiddenSize, sharedIntermediateSize);
-                            ApplyLoraDelta(loraAdapter, loraLayer, SharedUpSite, hiddenPtr, suBatch, seqLen, hiddenSize, sharedIntermediateSize);
+                            if (numSharedExperts == 1)
+                            {
+                                ApplyLoraDelta(loraAdapter, loraLayer, SharedGateSite, hiddenPtr, sgBatch, seqLen, hiddenSize, sharedIntermediateSize);
+                                ApplyLoraDelta(loraAdapter, loraLayer, SharedUpSite, hiddenPtr, suBatch, seqLen, hiddenSize, sharedIntermediateSize);
+                                // The HF DeepSeek name of the same fused MLP (n_shared experts already fused into this one expert by the loader): an adapter carries one spelling, the other is a no-op.
+                                ApplyLoraDelta(loraAdapter, loraLayer, SharedExpertsGateSite, hiddenPtr, sgBatch, seqLen, hiddenSize, sharedIntermediateSize);
+                                ApplyLoraDelta(loraAdapter, loraLayer, SharedExpertsUpSite, hiddenPtr, suBatch, seqLen, hiddenSize, sharedIntermediateSize);
+                            }
+                            else
+                            {
+                                // #2143: SEVERAL shared experts: the adapter's mlp.shared_experts.{gate,up}_proj is ONE fused projection of width n*sI; expert k owns output rows [k*sI,(k+1)*sI).
+                                ApplyLoraDeltaOutputSlice(loraAdapter, loraLayer, SharedExpertsGateSite, hiddenPtr, sgBatch, seqLen, hiddenSize, numSharedExperts * sharedIntermediateSize, k * sharedIntermediateSize, sharedIntermediateSize);
+                                ApplyLoraDeltaOutputSlice(loraAdapter, loraLayer, SharedExpertsUpSite, hiddenPtr, suBatch, seqLen, hiddenSize, numSharedExperts * sharedIntermediateSize, k * sharedIntermediateSize, sharedIntermediateSize);
+                            }
                         }
 
                         var sharedGateSpanBatch = new Span<float>(sgBatch, seqLen * sharedIntermediateSize);
@@ -746,12 +760,19 @@ public static unsafe partial class MoeSwiGluMlp
                         }
 
                         if (ActivationRangeProbe.On) ActivationRangeProbe.Record(loraLayer, "shexp_down_in", ssBatch, (long)seqLen * sharedIntermediateSize);
+                        if (sharedSiluAll is not null)   // keep expert k's activation as the [k*sI,(k+1)*sI) slice of the fused down projection's input row
+                            for (int t = 0; t < seqLen; t++)
+                                new ReadOnlySpan<float>(ssBatch + (long)t * sharedIntermediateSize, sharedIntermediateSize)
+                                    .CopyTo(sharedSiluAll.AsSpan((int)((long)t * numSharedExperts * sharedIntermediateSize + (long)k * sharedIntermediateSize), sharedIntermediateSize));
                         if (k == 0)
                         {
                             SharedProjection(sharedDownProj[k], sharedDownRaw, sharedDownRawQt, k, ssBatch, sdBatch,
                                 hiddenSize, sharedIntermediateSize, seqLen, threadPool, packedLegacyExperts, sharedDownScale);
-                            if (sharedLora && loraAdapter is not null)   // before the sigmoid shared-expert gate scales the row
+                            if (sharedLora && loraAdapter is not null && numSharedExperts == 1)   // before the sigmoid shared-expert gate scales the row
+                            {
                                 ApplyLoraDelta(loraAdapter, loraLayer, SharedDownSite, ssBatch, sdBatch, seqLen, sharedIntermediateSize, hiddenSize);
+                                ApplyLoraDelta(loraAdapter, loraLayer, SharedExpertsDownSite, ssBatch, sdBatch, seqLen, sharedIntermediateSize, hiddenSize);
+                            }
                         }
                         else
                         {
@@ -773,6 +794,13 @@ public static unsafe partial class MoeSwiGluMlp
                                 ArrayPool<float>.Shared.Return(tmp);
                             }
                         }
+                    }
+
+                    if (sharedSiluAll is not null)
+                    {
+                        // #2143: the fused shared-experts down_proj acts on the CONCATENATED activations [s_0 | s_1 | ...]; its delta joins the summed shared output, before the sigmoid gate.
+                        fixed (float* allPtr = sharedSiluAll)
+                            ApplyLoraDelta(loraAdapter, loraLayer, SharedExpertsDownSite, allPtr, sdBatch, seqLen, numSharedExperts * sharedIntermediateSize, hiddenSize);
                     }
 
                     // #2131: the shared-expert gate vector's LoRA delta (hidden -> 1) joins the gate LOGIT, before the sigmoid.
@@ -799,6 +827,7 @@ public static unsafe partial class MoeSwiGluMlp
                         sharedScaleBuf![t] = scale;
                     }
                     if (gateDeltaBuf is not null) ArrayPool<float>.Shared.Return(gateDeltaBuf);
+                    } finally { if (sharedSiluAll is not null) ArrayPool<float>.Shared.Return(sharedSiluAll); }
                 }
             }
 
@@ -1545,10 +1574,33 @@ public static unsafe partial class MoeSwiGluMlp
     /// <summary>Adapter site names of the single shared expert (HF module names), applied when <c>sharedLora</c> is set (#2121).</summary>
     internal const string RouterSite = "mlp.gate", SharedExpertGateVectorSite = "mlp.shared_expert_gate";
 
+    /// <summary>Several shared experts (DeepSeek style, #2143): ONE fused site per projection of width n*sI (gate/up output rows, down input columns), expert k owning slice [k*sI,(k+1)*sI).</summary>
+    internal const string SharedExpertsGateSite = "mlp.shared_experts.gate_proj", SharedExpertsUpSite = "mlp.shared_experts.up_proj", SharedExpertsDownSite = "mlp.shared_experts.down_proj";
+
     internal const string SharedGateSite = "mlp.shared_expert.gate_proj", SharedUpSite = "mlp.shared_expert.up_proj", SharedDownSite = "mlp.shared_expert.down_proj";
 
     private static string ExpertProjectionName(int expert, string projection)
         => $"mlp.experts.{expert}.{projection}";
+
+    /// <summary>
+    /// The delta of a FUSED projection restricted to output rows [<paramref name="sliceOffset"/>, +<paramref name="sliceWidth"/>): y[t, :sliceWidth] += scale * A[slice rows] (B x[t]).
+    /// <paramref name="fusedOutputDim"/> is the adapter factor's full output width; the A factor is [outputDim, rank] row-major, so a slice of output rows is a contiguous sub-block of A.
+    /// </summary>
+    internal static void ApplyLoraDeltaOutputSlice(
+        ILoraAdapter? adapter, int layer, string projection,
+        float* input, float* output, int seqLen, int inputDim, int fusedOutputDim, int sliceOffset, int sliceWidth)
+    {
+        if (adapter is null || layer < 0) return;
+        if (adapter.GetLayerWeights(layer, projection) is not { } w) return;
+        if (w.InputDim != inputDim || w.OutputDim != fusedOutputDim)
+            throw new InvalidOperationException(
+                $"LoRA adapter '{adapter.Name}' layer={layer} proj='{projection}' shape ({w.InputDim}x{w.OutputDim}) does not match the fused shared-experts projection ({inputDim}x{fusedOutputDim}).");
+        var aDType = w.ResolvedAWeightDType;
+        int aElemBytes = aDType == LoraWeightDType.F32 ? 4 : 2;
+        byte* aSlice = (byte*)w.AHandle + (long)sliceOffset * adapter.Rank * aElemBytes;
+        LoraDelta.Apply(input, (void*)w.BHandle, aSlice, output, seqLen, inputDim, sliceWidth, adapter.Rank, adapter.Alpha / adapter.Rank,
+            w.WeightDType, aDType, 0);
+    }
 
     internal static void ApplyLoraDelta(
         ILoraAdapter? adapter,
