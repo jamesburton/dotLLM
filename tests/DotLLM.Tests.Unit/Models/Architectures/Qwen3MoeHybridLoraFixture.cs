@@ -60,9 +60,21 @@ internal sealed unsafe class Qwen3MoeHybridLoraFixture : IDisposable
         }
     }
 
+    /// <summary>The routing sites of every layer (#2131): the router <c>mlp.gate</c> (hidden -> experts) and the shared-expert gate vector (hidden -> 1).</summary>
+    public static IEnumerable<(int Layer, string Proj)> RoutingSites()
+    {
+        for (int l = 0; l < NumLayers; l++)
+        {
+            yield return (l, Qwen3MoeHybridLora.RouterSite);
+            yield return (l, Qwen3MoeHybridLora.SharedGateVectorSite);
+        }
+    }
+
     /// <summary>The adaptable (input, output) dims of one site on one layer.</summary>
     public static (int In, int Out) DimsOf(int layer, string proj)
     {
+        if (proj == Qwen3MoeHybridLora.RouterSite) return (Hidden, NumExperts);
+        if (proj == Qwen3MoeHybridLora.SharedGateVectorSite) return (Hidden, 1);
         if (proj.StartsWith("mlp.experts.", StringComparison.Ordinal))   // any expert index (a many-expert fixture), by projection kind
             return proj.EndsWith("down_proj", StringComparison.Ordinal) ? (MoeInter, Hidden) : (Hidden, MoeInter);
         foreach (var s in SitesOf(layer)) if (s.Proj == proj) return (s.In, s.Out);
@@ -121,8 +133,24 @@ internal sealed unsafe class Qwen3MoeHybridLoraFixture : IDisposable
         int rank = adapter.Rank;
         foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
         {
-            float* W = (float*)_weights[(layer, proj)];
             float* A = (float*)w.AHandle, B = (float*)w.BHandle;
+            if (proj == Qwen3MoeHybridLora.RouterSite || proj == Qwen3MoeHybridLora.SharedGateVectorSite)
+            {
+                // The router and the shared gate vector are managed F32 arrays on the layer, not native weights.
+                var moe = Layers[layer].Moe;
+                var dst = proj == Qwen3MoeHybridLora.RouterSite
+                    ? System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(moe.Gate), moe.Gate.Length)
+                    : moe.SharedExpertGate!.AsSpan();
+                for (int o = 0; o < w.OutputDim; o++)
+                    for (int i = 0; i < w.InputDim; i++)
+                    {
+                        double d = 0;
+                        for (int r = 0; r < rank; r++) d += (double)A[o * rank + r] * B[r * w.InputDim + i];
+                        dst[o * w.InputDim + i] += (float)(scale * d);
+                    }
+                continue;
+            }
+            float* W = (float*)_weights[(layer, proj)];
             for (int o = 0; o < w.OutputDim; o++)
                 for (int i = 0; i < w.InputDim; i++)
                 {
