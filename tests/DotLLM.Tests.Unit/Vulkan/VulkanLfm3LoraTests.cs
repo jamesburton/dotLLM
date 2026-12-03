@@ -1,0 +1,295 @@
+using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Models.Architectures;
+using DotLLM.Models.Gguf;
+using DotLLM.Tests.Unit.Models.Lfm3;
+using DotLLM.Vulkan;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace DotLLM.Tests.Unit.Vulkan;
+
+/// <summary>
+/// Runtime LoRA on the Vulkan LFM3 model (#2204): the shared contract <see cref="Lfm3LoraSites"/> on the synthetic 4-layer fixture of <see cref="Lfm3LoraTests"/> (conv, sliding attention, conv, global attention with a partial
+/// rotary, sandwich norms, attn_gate). Oracle: the adapter merged into the F32 weights of an identical Vulkan model (factors rounded to F16 as the device stores them); a Q8_0-base arm compares the adapter effect with the CPU model.
+/// </summary>
+[Collection("VulkanKernels")]
+[Trait("Category", "GPU")]
+public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisposable
+{
+    private readonly List<IDisposable> _owned = [];
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "dotllm-vk-lfm3-lora-" + Guid.NewGuid().ToString("N"));
+    private VulkanDevice? _device;
+
+    public void Dispose()
+    {
+        foreach (var d in Enumerable.Reverse(_owned)) d.Dispose();
+        _device?.Dispose();
+        if (Directory.Exists(_dir)) Directory.Delete(_dir, true);
+    }
+
+    private static readonly (string Proj, string Tensor, int In, int Out, int[] Layers)[] SiteTable = Lfm3LoraTests.SiteTable;
+    public static IEnumerable<object[]> SiteRank() => SiteTable.SelectMany(s => new[] { 3, 17 }.Select(r => new object[] { s.Proj, r }));
+    private static Func<int, string, bool> OnlySite(string proj) => (_, p) => p == proj;
+
+    private LoraAdapter MakeAdapter(int rank, float alpha, Func<int, string, bool> select, int seed = 2204)
+    {
+        var ad = new LoraAdapter("vk-lfm3-test", rank, alpha, SiteTable.Select(s => s.Proj).ToArray());
+        foreach (var s in SiteTable)
+            foreach (int layer in s.Layers)
+            {
+                if (!select(layer, s.Proj)) continue;
+                var rng = new Random(seed + layer * 101 + s.Proj.Sum(c => (int)c) % 997);
+                nint a = LoraAdapter.AllocAligned((long)s.Out * rank), b = LoraAdapter.AllocAligned((long)rank * s.In);
+                for (int i = 0; i < s.Out * rank; i++) ((float*)a)[i] = (float)(rng.NextDouble() * 2 - 1) * 0.35f;
+                for (int i = 0; i < rank * s.In; i++) ((float*)b)[i] = (float)(rng.NextDouble() * 2 - 1) * 0.35f;
+                ad.AddLayerWeights(layer, s.Proj, new LoraLayerWeights(a, b, s.In, s.Out));
+            }
+        _owned.Add(ad);
+        return ad;
+    }
+
+    private static float RoundHalf(float v) => (float)(Half)v;
+
+    private static Func<string, float[], float[]> MergeEdit(LoraAdapter ad)
+    {
+        float scale = ad.Alpha / ad.Rank;
+        return (name, values) =>
+        {
+            foreach (var s in SiteTable)
+                foreach (int layer in s.Layers)
+                {
+                    if (name != $"blk.{layer}.{s.Tensor}.weight" || ad.GetLayerWeights(layer, s.Proj) is not { } w) continue;
+                    float* a = (float*)w.AHandle, b = (float*)w.BHandle;
+                    for (int o = 0; o < s.Out; o++)
+                        for (int i = 0; i < s.In; i++)
+                        {
+                            float acc = 0;
+                            for (int r = 0; r < ad.Rank; r++) acc += RoundHalf(a[o * ad.Rank + r]) * RoundHalf(b[r * s.In + i] * scale);
+                            values[o * s.In + i] += acc;
+                        }
+                }
+            return values;
+        };
+    }
+
+    private VulkanLfm3TransformerModel Load(string name, Func<string, float[], float[]>? edit = null, bool q8 = false)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        Directory.CreateDirectory(_dir);
+        string path = Path.Combine(_dir, name);
+        File.WriteAllBytes(path, Lfm3LoraTests.Build(edit, q8));
+        var gguf = GgufFile.Open(path);
+        _owned.Add(gguf);
+        _device ??= VulkanDevice.Create();
+        var (loaded, _) = VulkanModelLoader.CreateFromGguf(_device, gguf, Lfm3LoraTests.Config, spvDir);
+        var model = Assert.IsType<VulkanLfm3TransformerModel>(loaded);
+        Assert.True(model.TrySetAllRowLogitsLimit(5));
+        _owned.Add(model);
+        return model;
+    }
+
+    private static float[] Rows(ITensor t) { using (t) return new ReadOnlySpan<float>((void*)t.DataPointer, t.Shape[0] * t.Shape[1]).ToArray(); }
+    private static float MaxAbs(float[] a) => a.Max(MathF.Abs);
+    private static float MaxDiff(float[] a, float[] b) => a.Zip(b, (x, y) => MathF.Abs(x - y)).Max();
+    private static float Tol(float[] reference) => 2e-5f + 4e-5f * MaxAbs(reference);
+
+    private static readonly int[] Prompt = [1, 4, 7, 2, 9];
+    private static readonly int[] PromptPos = [0, 1, 2, 3, 4];
+    private const int V = Lfm3LoraTests.V;
+
+    /// <summary>Cached prefill (5 rows, crosses the sliding window of 4) then one decode token; all logits concatenated.</summary>
+    private static float[] Run(VulkanLfm3TransformerModel m, ILoraAdapter? adapter)
+    {
+        m.ResetSequenceState();
+        using var kv = m.CreateKvCache(16);
+        var p = Rows(((IModel)m).Forward(Prompt, PromptPos, -1, kv, adapter));
+        var d = Rows(((IModel)m).Forward([3], [5], -1, kv, adapter));
+        return [.. p, .. d];
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(SiteRank))]
+    public void RuntimeMatchesMergedWeights_PrefillAndDecode(string proj, int rank)
+    {
+        var model = Load("base.gguf");
+        var ad = MakeAdapter(rank, rank * 0.5f, OnlySite(proj));
+        var merged = Load("merged.gguf", MergeEdit(ad));
+        float[] baseline = Run(model, null), runtime = Run(model, ad), expected = Run(merged, null);
+        float effect = MaxDiff(expected, baseline), err = MaxDiff(expected, runtime);
+        output.WriteLine($"{proj} rank {rank}: effect {effect:E3}, runtime-vs-merged error {err:E3}, tol {Tol(expected):E3}");
+        Assert.True(effect > 50 * Tol(expected), $"{proj} has no measurable effect ({effect:E3})");
+        Assert.True(err < Tol(expected), $"{proj}: runtime vs merged {err:E3} >= {Tol(expected):E3}");
+        Assert.Equal(baseline, Run(model, null));
+    }
+
+    [SkippableFact]
+    public void AllSitesTogether_MatchMerged_AndHooksRan()
+    {
+        var model = Load("base.gguf");
+        var ad = MakeAdapter(5, 7.5f, (_, _) => true);
+        var merged = Load("merged.gguf", MergeEdit(ad));
+        float[] expected = Run(merged, null);
+        long before = model.LoraSiteDispatches;
+        float[] runtime = Run(model, ad);
+        long dispatches = model.LoraSiteDispatches - before;
+        output.WriteLine($"all sites: error {MaxDiff(expected, runtime):E3}, tol {Tol(expected):E3}, dispatches {dispatches}");
+        Assert.Equal(2 * (2 * 2 + 2 * 5 + 4 * 3), dispatches);   // 2 forwards x (2 conv layers x 2 + 2 attention layers x 5 + 4 dense layers x 3)
+        Assert.True(MaxDiff(expected, runtime) < Tol(expected));
+    }
+
+    [SkippableFact]
+    public void QuantizedBase_AdapterEffectMatchesTheCpuModel_WithoutExpandingWeights()
+    {
+        var vk = Load("q8.gguf", q8: true);
+        Directory.CreateDirectory(_dir);
+        string path = Path.Combine(_dir, "cpu-q8.gguf");
+        File.WriteAllBytes(path, Lfm3LoraTests.Build(null, true));
+        var gguf = GgufFile.Open(path); _owned.Add(gguf);
+        var cpu = Lfm3TransformerModel.LoadFromGguf(gguf, Lfm3LoraTests.Config); _owned.Add(cpu);
+        var ad = MakeAdapter(4, 6f, (_, _) => true);
+        long before = vk.ComputeMemoryBytes;
+        vk.ResetSequenceState();
+        float[] vkBase = Rows(((IModel)vk).Forward(Prompt, PromptPos, -1, null, null));
+        vk.ResetSequenceState();
+        float[] vkAd = Rows(((IModel)vk).Forward(Prompt, PromptPos, -1, null, ad));
+        float[] cpuBase = Rows(((IModel)cpu).Forward(Prompt, PromptPos, -1, null, null)); cpu.ResetSequenceState();
+        float[] cpuAd = Rows(((IModel)cpu).Forward(Prompt, PromptPos, -1, null, ad));
+        float[] vkEffect = vkAd.Zip(vkBase, (a, b) => a - b).ToArray(), cpuEffect = cpuAd.Zip(cpuBase, (a, b) => a - b).ToArray();
+        float err = MaxDiff(vkEffect, cpuEffect);
+        output.WriteLine($"Q8_0 base: effect scale {MaxAbs(cpuEffect):E3}, vulkan-vs-cpu effect error {err:E3}, base vulkan-vs-cpu {MaxDiff(vkBase, cpuBase):E3}; model bytes {before} -> {vk.ComputeMemoryBytes}");
+        Assert.True(MaxAbs(cpuEffect) > 1e-2f);
+        Assert.True(err < 0.03f * MaxAbs(cpuEffect) + 1e-3f, $"effect error {err:E3} vs scale {MaxAbs(cpuEffect):E3}");
+        // The adapter path never widens the packed weights: the model's own weight / scratch footprint does not move (factors and tmp are the host's, counted apart).
+        Assert.Equal(before, vk.ComputeMemoryBytes);
+    }
+
+    [SkippableFact]
+    public void NullAndZeroScaleAdaptersAreBitIdenticalToBase_AndSwitchingIsIsolated()
+    {
+        var model = Load("base.gguf");
+        float[] baseline = Run(model, null);
+        Assert.Equal(baseline, Run(model, MakeAdapter(6, 0f, (_, _) => true)));
+        var a = MakeAdapter(4, 6f, (_, _) => true, seed: 1);
+        var b = MakeAdapter(4, 6f, (_, _) => true, seed: 2);
+        float[] ra = Run(model, a), rb = Run(model, b);
+        Assert.True(MaxDiff(ra, rb) > 1e-3f && MaxDiff(ra, baseline) > 1e-3f);
+        Assert.Equal(ra, Run(model, a));
+        Assert.Equal(rb, Run(model, b));
+        Assert.Equal(baseline, Run(model, null));
+    }
+
+    [SkippableFact]
+    public void ForwardBatch_AppliesEachRequestsOwnAdapter()
+    {
+        var model = Load("base.gguf");
+        var ad = MakeAdapter(4, 6f, (_, _) => true);
+        float[] withAd = Rows(((IModel)model).Forward(Prompt, PromptPos, -1, null, ad));
+        model.ResetSequenceState();
+        float[] baseline = Rows(((IModel)model).Forward(Prompt, PromptPos, -1, null, null));
+        using var s1 = model.CreateSequenceState()!; using var s2 = model.CreateSequenceState()!;
+        using var kv1 = model.CreateKvCache(16); using var kv2 = model.CreateKvCache(16);
+        var rows = model.ForwardBatch(
+        [
+            new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv1, SsmState = (ISsmState)s1, Adapter = ad },
+            new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv2, SsmState = (ISsmState)s2 },
+        ], -1);
+        float[] r0 = Rows(rows[0]), r1 = Rows(rows[1]);
+        Assert.True(MaxDiff(withAd, r0) < 1e-3f && MaxDiff(baseline, r1) < 1e-3f && MaxDiff(r0, r1) > 1e-3f);
+    }
+
+    [SkippableFact]
+    public void StateAndKvAreNeverSharedAcrossAdaptersOrBase()
+    {
+        var model = Load("base.gguf");
+        var a = MakeAdapter(4, 6f, (_, _) => true, seed: 1);
+        var b = MakeAdapter(4, 6f, (_, _) => true, seed: 2);
+        float[] oneShot = Run(model, a);
+        model.ResetSequenceState();
+        using (var kv = model.CreateKvCache(16))
+        {
+            Rows(((IModel)model).Forward(Prompt, PromptPos, -1, kv, null));
+            Assert.Throws<InvalidOperationException>(() => ((IModel)model).Forward([3], [5], -1, kv, a));
+            Rows(((IModel)model).Forward([3], [5], -1, kv, null));
+        }
+        model.ResetSequenceState();
+        using (var kv = model.CreateKvCache(16))
+        {
+            Rows(((IModel)model).Forward(Prompt, PromptPos, -1, kv, a));
+            Assert.Throws<InvalidOperationException>(() => ((IModel)model).Forward([3], [5], -1, kv, null));
+            Assert.Throws<InvalidOperationException>(() => ((IModel)model).Forward([3], [5], -1, kv, b));
+            Assert.Equal(oneShot.Skip(5 * V).ToArray(), Rows(((IModel)model).Forward([3], [5], -1, kv, a)));
+        }
+        using var s = model.CreateSequenceState()!;
+        var ss = (ISsmState)s;
+        using (var kv = model.CreateKvCache(16))
+            Rows(model.ForwardBatch([new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv, SsmState = ss, Adapter = a }], -1)[0]);
+        using (var freshKv = model.CreateKvCache(16))
+            Assert.Throws<InvalidOperationException>(() => model.ForwardBatch([new() { TokenIds = new[] { 3 }, Positions = new[] { 5 }, KvCache = freshKv, SsmState = ss, Adapter = b }], -1));
+        using var kv2 = model.CreateKvCache(16);
+        float[] restarted = Rows(model.ForwardBatch([new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv2, SsmState = ss, Adapter = b }], -1)[0]);
+        using var s3 = model.CreateSequenceState()!; using var kv3 = model.CreateKvCache(16);
+        float[] fresh = Rows(model.ForwardBatch([new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv3, SsmState = (ISsmState)s3, Adapter = b }], -1)[0]);
+        Assert.Equal(fresh, restarted);
+    }
+
+    [SkippableFact]
+    public void StateGuardMutant_IsDetected()
+    {
+        var model = Load("base.gguf");
+        var a = MakeAdapter(4, 6f, (_, _) => true);
+        model.LoraMut = VulkanLfm3TransformerModel.LoraMutantVk.NoStateGuard;
+        model.ResetSequenceState();
+        using var kv = model.CreateKvCache(16);
+        Rows(((IModel)model).Forward(Prompt, PromptPos, -1, kv, null));
+        Assert.Null(Record.Exception(() => ((IModel)model).Forward([3], [5], -1, kv, a)));   // the real guard refuses exactly this
+    }
+
+    [SkippableTheory]
+    [InlineData("SkipConv")]
+    [InlineData("SkipAttention")]
+    [InlineData("SkipAttnGate")]
+    [InlineData("SkipDense")]
+    [InlineData("WrongLayer")]
+    public void Mutants_MustFailTheMergedOracle(string mutantName)
+    {
+        var model = Load("base.gguf");
+        var ad = MakeAdapter(5, 7.5f, (_, _) => true);
+        var merged = Load("merged.gguf", MergeEdit(ad));
+        float[] expected = Run(merged, null);
+        Assert.True(MaxDiff(expected, Run(model, ad)) < Tol(expected));   // control
+        model.LoraMut = Enum.Parse<VulkanLfm3TransformerModel.LoraMutantVk>(mutantName);
+        float err = MaxDiff(expected, Run(model, ad));
+        output.WriteLine($"{mutantName}: error {err:E3} vs tol {Tol(expected):E3}");
+        Assert.True(err > 10 * Tol(expected), $"mutant {mutantName} survived: error {err:E3}");
+    }
+
+    [SkippableFact]
+    public void Admission_RefusesBeforeAnyStateChange_AndRankAboveTheKernelLimit()
+    {
+        var model = Load("base.gguf");
+        float[] baseline = Run(model, null);
+        LoraAdapter One(int layer, string proj, int inDim, int outDim, int rank = 2)
+        {
+            var ad = new LoraAdapter("bad", rank, 2f, [proj]);
+            ad.AddLayerWeights(layer, proj, new LoraLayerWeights(LoraAdapter.AllocAligned((long)outDim * rank), LoraAdapter.AllocAligned((long)rank * inDim), inDim, outDim));
+            _owned.Add(ad);
+            return ad;
+        }
+        foreach (var (ad, names) in new (LoraAdapter, string)[]
+        {
+            (One(0, "q_proj", 32, 32), "layer 0 'q_proj'"), (One(1, "in_proj", 32, 96), "layer 1 'in_proj'"), (One(1, "q_proj", 31, 32), "factors"),
+            (One(0, "mlp.experts.0.gate_proj", 32, 64), "no such site"),
+            (One(1, "q_proj", 32, 32, rank: DotLLM.Vulkan.Kernels.LoraDeltaGemvFusedF32Kernel.MaxRank + 1), "rank"),
+        })
+        {
+            var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(ad));
+            Assert.Contains(names, ex.Message);
+            Assert.Throws<LoraNotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, ad));
+        }
+        Assert.Equal(baseline, Run(model, null));
+        Assert.Null(model.DefaultStateOwnerForTest.Owner);
+        Assert.True(model.SupportsRuntimeLora);
+    }
+}

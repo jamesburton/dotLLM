@@ -61,13 +61,23 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
 
     public static IEnumerable<object[]> SiteRank() => SiteTable.SelectMany(s => new[] { 3, 17 }.Select(r => new object[] { s.Proj, r }));
 
-    internal static byte[] Build(Func<string, float[], float[]>? edit = null)
+    internal static byte[] Build(Func<string, float[], float[]>? edit = null, bool q8Projections = false)
     {
         var w = new GgufWriter();
         var rng = new Random(2199);
         void Add(string name, int[] shape, float? constant = null)
         {
             int n = shape.Aggregate(1, (a, b) => a * b);
+            if (q8Projections && edit is null && shape.Length == 2 && !name.Contains("embd") && !name.Contains("conv.weight"))
+            {
+                // Packed Q8_0 base projections (34-byte blocks: f16 scale + 32 int8), random but fixed.
+                int blocks = n / 32;
+                byte[] q = new byte[blocks * 34];
+                rng.NextBytes(q);
+                for (int i = 0; i < blocks; i++) BitConverter.TryWriteBytes(q.AsSpan(i * 34, 2), BitConverter.HalfToInt16Bits((Half)0.0015f));
+                w.AddTensor(name, shape, (uint)QuantizationType.Q8_0, q);
+                return;
+            }
             float[] values = Enumerable.Range(0, n).Select(_ => constant ?? (float)(rng.NextDouble() * 2 - 1) * 0.2f).ToArray();
             if (edit is not null) values = edit(name, values);
             w.AddTensor(name, shape, (uint)QuantizationType.F32, MemoryMarshal.AsBytes(values.AsSpan()).ToArray());
