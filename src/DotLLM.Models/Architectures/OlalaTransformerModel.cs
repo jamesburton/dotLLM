@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Numerics.Tensors;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Cpu.Kernels;
@@ -28,7 +29,7 @@ internal delegate void OlalaTraceSink(string name, ReadOnlySpan<float> data, int
 /// <para>The model owns its sequence state (SSM, angle, trapezoid and token-shift state, attention K/V); positions must continue it
 /// (<c>positions[i] == state.Length + i</c>) and a call at position 0 restarts it. An external <see cref="IKvCache"/> is ignored.</para>
 /// </remarks>
-public sealed unsafe class OlalaTransformerModel : IModel
+public sealed unsafe partial class OlalaTransformerModel : IModel
 {
     private readonly record struct MatRef(nint Ptr, QuantizationType Qt, int In, int Out);
 
@@ -274,6 +275,7 @@ public sealed unsafe class OlalaTransformerModel : IModel
                 throw new ArgumentException($"olala keeps its own sequence state: positions[{i}] = {positions[i]} but the state is at {state.Length + i}.");
         if (state.Length + T > Config.MaxSequenceLength)
             throw new ArgumentOutOfRangeException(nameof(positions), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
+        state.AdapterBinding.Bind(_lora, nameof(OlalaSequenceState));   // a state advanced under one adapter (or the base model) is never continued by another (#2143)
         return ForwardBody(tokenIds, deviceId, state, lastTokenLogitsOnly);
     }
 
@@ -307,7 +309,7 @@ public sealed unsafe class OlalaTransformerModel : IModel
                     OlalaOps.GeodesicUpdate(res.AsSpan(t * H, H), mix.AsSpan(t * H, H), res.AsSpan(t * H, H), blk.GeoMixScale, blk.GeoMixBias, blk.Index);
                 Trace?.Invoke($"blk.{blk.Index}.post_mixer", res.AsSpan(0, T * H), T, H);
 
-                ForwardMoe(blk.Moe, res, mix, T);
+                ForwardMoe(blk.Moe, res, mix, T, blk.Index);
                 Trace?.Invoke($"blk.{blk.Index}.mlp_out", mix.AsSpan(0, T * H), T, H);
                 for (int t = 0; t < T; t++)
                     OlalaOps.GeodesicUpdate(res.AsSpan(t * H, H), mix.AsSpan(t * H, H), res.AsSpan(t * H, H), blk.GeoMlpScale, blk.GeoMlpBias, blk.Index);
@@ -355,14 +357,14 @@ public sealed unsafe class OlalaTransformerModel : IModel
         float[] y = ArrayPool<float>.Shared.Rent(T * yW);
         try
         {
-            GemmSpan(blk.SsmIn, x.AsSpan(0, T * H), zxdt, T);
-            GemmSpan(blk.SsmInDyn, x.AsSpan(0, T * H), dyn, T);
+            GemmSite(blk.SsmIn, OlalaLoraSites.SsmIn, blk.Index, x.AsSpan(0, T * H), zxdt, T);
+            GemmSite(blk.SsmInDyn, OlalaLoraSites.SsmInDyn, blk.Index, x.AsSpan(0, T * H), dyn, T);
             var s = st.Ssm[blk.Ordinal];
             for (int t = 0; t < T; t++)
                 OlalaOps.Mamba3MimoStep(_geo, blk.Mamba!, zxdt.AsSpan(t * inW, inW), dyn.AsSpan(t * dynW, dynW),
                                         s.Ssm.Span, s.Angle.Span, s.K.Span, s.V.Span, y.AsSpan(t * yW, yW), pool: _pool);
             Trace?.Invoke($"blk.{blk.Index}.ssm_y", y.AsSpan(0, T * yW), T, yW);
-            GemmSpan(blk.MixerOut, y, mixOut, T);
+            GemmSite(blk.MixerOut, OlalaLoraSites.AttnOutput, blk.Index, y, mixOut, T);
         }
         finally
         {
@@ -397,12 +399,12 @@ public sealed unsafe class OlalaTransformerModel : IModel
         try
         {
             var xs = x.AsSpan(0, T * H);
-            GemmSpan(blk.Q, xs, q, T);
-            GemmSpan(blk.WaK, xs, ak, T); GemmSpan(blk.WaV, xs, av, T);
-            GemmSpan(blk.WbK, xs, bk, T); GemmSpan(blk.WbV, xs, bv, T);
-            GemmSpan(blk.ShiftK, xs, sk, T); GemmSpan(blk.ShiftV, xs, sv, T);
-            GemmSpan(blk.Lambda, xs, lam, T);
-            GemmSpan(blk.Gate, xs, gate, T);
+            GemmSite(blk.Q, OlalaLoraSites.AttnQ, blk.Index, xs, q, T);
+            GemmSite(blk.WaK, OlalaLoraSites.AttnWaK, blk.Index, xs, ak, T); GemmSite(blk.WaV, OlalaLoraSites.AttnWaV, blk.Index, xs, av, T);
+            GemmSite(blk.WbK, OlalaLoraSites.AttnWbK, blk.Index, xs, bk, T); GemmSite(blk.WbV, OlalaLoraSites.AttnWbV, blk.Index, xs, bv, T);
+            GemmSite(blk.ShiftK, OlalaLoraSites.AttnShiftK, blk.Index, xs, sk, T); GemmSite(blk.ShiftV, OlalaLoraSites.AttnShiftV, blk.Index, xs, sv, T);
+            GemmSite(blk.Lambda, OlalaLoraSites.AttnLambda, blk.Index, xs, lam, T);
+            GemmSite(blk.Gate, OlalaLoraSites.AttnGate, blk.Index, xs, gate, T);
 
             float[] rawK = ArrayPool<float>.Shared.Rent(kvW), rawV = ArrayPool<float>.Shared.Rent(kvW);
             float[] prevK = ArrayPool<float>.Shared.Rent(kvW), prevV = ArrayPool<float>.Shared.Rent(kvW);
@@ -496,7 +498,7 @@ public sealed unsafe class OlalaTransformerModel : IModel
                 ArrayPool<float>.Shared.Return(scores); ArrayPool<float>.Shared.Return(attnOut);
             }
             Trace?.Invoke($"blk.{blk.Index}.attn_y", yv.AsSpan(0, T * gateW), T, gateW);
-            GemmSpan(blk.MixerOut, yv, mixOut, T);
+            GemmSite(blk.MixerOut, OlalaLoraSites.AttnOutput, blk.Index, yv, mixOut, T);
         }
         finally
         {
@@ -515,7 +517,7 @@ public sealed unsafe class OlalaTransformerModel : IModel
     /// <c>down(x)</c> (<c>relu(up e x)^2</c> then <c>down e</c>), the weighted sum goes back up to the hidden width; the shared expert is
     /// <c>fc2(relu(fc1 x)^2)</c> on <c>x</c>; the result is routed + shared.
     /// </summary>
-    private void ForwardMoe(MoeWeights m, float[] x, float[] y, int T)
+    private void ForwardMoe(MoeWeights m, float[] x, float[] y, int T, int layer)
     {
         int H = _hidden, E = _o.ExpertCount, K = _o.ExpertUsedCount, lat = m.LatentDown.Out, ff = _o.ExpertFfLength;
         float[] logits = ArrayPool<float>.Shared.Rent(T * E);
@@ -527,7 +529,7 @@ public sealed unsafe class OlalaTransformerModel : IModel
         try
         {
             // Router on the F32 residual, weights read in place (F32 GGUF tensor -> GemmF32; no managed copy).
-            GemmSpan(m.Router, x.AsSpan(0, T * H), logits, T);
+            GemmSite(m.Router, OlalaLoraSites.Router, layer, x.AsSpan(0, T * H), logits, T);
             Span<float> scored = stackalloc float[E];
             Span<float> sig = stackalloc float[E];
             for (int t = 0; t < T; t++)
@@ -544,19 +546,19 @@ public sealed unsafe class OlalaTransformerModel : IModel
                     selWeight[t * K + i] = sig[selExpert[t * K + i]] / (sum + 1e-20f) * _o.ExpertWeightsScale;
             }
 
-            GemmSpan(m.LatentDown, x.AsSpan(0, T * H), x0, T);
+            GemmSite(m.LatentDown, OlalaLoraSites.LatentDown, layer, x.AsSpan(0, T * H), x0, T);
             Array.Clear(routedLat, 0, T * lat);
-            ExecuteExperts(m, x0, routedLat, selExpert, selWeight, T, K, E, lat, ff);
-            GemmSpan(m.LatentUp, routedLat.AsSpan(0, T * lat), routed, T);
+            ExecuteExperts(m, x0, routedLat, selExpert, selWeight, T, K, E, lat, ff, layer);
+            GemmSite(m.LatentUp, OlalaLoraSites.LatentUp, layer, routedLat.AsSpan(0, T * lat), routed, T);
 
             // Shared expert on the residual itself.
             int sff = m.SharedUp.Out;
             float[] sh = ArrayPool<float>.Shared.Rent(T * sff);
             try
             {
-                GemmSpan(m.SharedUp, x.AsSpan(0, T * H), sh, T);
+                GemmSite(m.SharedUp, OlalaLoraSites.SharedUp, layer, x.AsSpan(0, T * H), sh, T);
                 ReluSquared(sh.AsSpan(0, T * sff));
-                GemmSpan(m.SharedDown, sh.AsSpan(0, T * sff), y, T);
+                GemmSite(m.SharedDown, OlalaLoraSites.SharedDown, layer, sh.AsSpan(0, T * sff), y, T);
             }
             finally { ArrayPool<float>.Shared.Return(sh); }
             TensorPrimitives.Add(y.AsSpan(0, T * H), routed.AsSpan(0, T * H), y.AsSpan(0, T * H));
@@ -568,7 +570,7 @@ public sealed unsafe class OlalaTransformerModel : IModel
         }
     }
 
-    private void ExecuteExperts(MoeWeights m, float[] x0, float[] outLat, int[] selExpert, float[] selWeight, int T, int K, int E, int lat, int ff)
+    private void ExecuteExperts(MoeWeights m, float[] x0, float[] outLat, int[] selExpert, float[] selWeight, int T, int K, int E, int lat, int ff, int layer)
     {
         // Bucket (token, slot) assignments by expert so each expert runs one batched GEMM over its tokens.
         // Pooled (zero-alloc hot path): rented arrays may be longer than asked, so every use below is bounded by E + 1 / T * K.
@@ -596,11 +598,20 @@ public sealed unsafe class OlalaTransformerModel : IModel
                 try
                 {
                     for (int i = 0; i < n; i++) x0.AsSpan(tokenOf[start + i] * lat, lat).CopyTo(xin.AsSpan(i * lat, lat));
+                    float[]? unweighted = null;   // test-only mutant: the routed-expert down delta added without the routing weight
                     fixed (float* xp = xin) fixed (float* hp = h) fixed (float* yp = yo)
                     {
                         Gemm(m.UpExps + (nint)(e * m.UpExpertBytes), m.UpQt, xp, hp, ff, lat, n, _pool);
+                        if (LoraMutant != OlalaLoraMutant.UpDeltaAfterActivation) ExpertLora(layer, e, up: true, xp, hp, n, lat, ff);
                         ReluSquared(h.AsSpan(0, n * ff));
+                        if (LoraMutant == OlalaLoraMutant.UpDeltaAfterActivation) ExpertLora(layer, e, up: true, xp, hp, n, lat, ff);
                         Gemm(m.DownExps + (nint)(e * m.DownExpertBytes), m.DownQt, hp, yp, lat, ff, n, _pool);
+                        if (LoraMutant == OlalaLoraMutant.ExpertDeltaUnweighted && _lora is not null)
+                        {
+                            unweighted = new float[n * lat];
+                            fixed (float* dp = unweighted) ExpertLora(layer, e, up: false, hp, dp, n, ff, lat);
+                        }
+                        else ExpertLora(layer, e, up: false, hp, yp, n, ff, lat);
                     }
                     for (int i = 0; i < n; i++)
                     {
@@ -608,6 +619,7 @@ public sealed unsafe class OlalaTransformerModel : IModel
                         var dst = outLat.AsSpan(tokenOf[start + i] * lat, lat);
                         var src = yo.AsSpan(i * lat, lat);
                         for (int c = 0; c < lat; c++) dst[c] += w * src[c];
+                        if (unweighted is not null) for (int c = 0; c < lat; c++) dst[c] += unweighted[i * lat + c];
                     }
                 }
                 finally { ArrayPool<float>.Shared.Return(xin); ArrayPool<float>.Shared.Return(h); ArrayPool<float>.Shared.Return(yo); }

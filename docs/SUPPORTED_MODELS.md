@@ -124,7 +124,7 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | `Qwen3MoeHybrid` | applies (experts, GDN, attention, shared expert, router `mlp.gate`, shared-expert gate vector; #2121, #2131) | applies (same sites; the router / gate-vector hooks are build-verified, RTX 3060 run pending) | applies (same sites; rank <= 32; #2121, #2131) |
 | `Qwen4Exp` | applies | None | refuses |
 | `Lfm2Moe` | applies | refuses | refuses |
-| `Olala` | refuses (separate agent, #2143) | applies every linear site incl. router, shared and routed experts, any rank (**implemented, unverified on hardware**, #1984) | refuses (separate agent, #2143) |
+| `Olala` | applies every linear site incl. router, shared and routed experts (#2166) | applies every linear site incl. router, shared and routed experts, any rank (**implemented, unverified on hardware**, #1984) | refuses (separate agent, #2143) |
 | `Lfm3`, `NemotronH`, `NemotronHMoe`, `Mamba3`, `Inkling2` | refuses | refuses (Mamba-3, Nemotron-H; others have no CUDA model) | refuses |
 | Encoders (`Bert`, `NomicBert`, `NomicBertMoe`, `GemmaEmbedding`) | refuses | None | refuses |
 

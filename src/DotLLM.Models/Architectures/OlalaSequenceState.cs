@@ -127,6 +127,9 @@ public sealed class OlalaSequenceState : IDisposable
     /// <summary>Tokens consumed so far.</summary>
     public int Length { get; internal set; }
 
+    /// <summary>Pins this state to the LoRA adapter (or base model) that advanced it; a different adapter cannot continue it (#2143).</summary>
+    public DotLLM.Core.Lora.RecurrentAdapterBinding AdapterBinding { get; } = new();
+
     internal OlalaSequenceState(OlalaConfig o, ModelConfig config)
     {
         Ssm = new OlalaSsmLayerState[o.SsmLayerCount];
@@ -150,6 +153,7 @@ public sealed class OlalaSequenceState : IDisposable
     /// <summary>Re-zeroes everything and restarts at position 0.</summary>
     public void Reset()
     {
+        AdapterBinding.Reset();
         foreach (var s in Ssm) s.Reset();
         foreach (var a in Attn) a.Reset();
         Length = 0;
