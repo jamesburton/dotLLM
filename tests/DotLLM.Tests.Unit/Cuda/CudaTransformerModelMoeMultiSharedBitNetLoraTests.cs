@@ -56,10 +56,12 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         return null;
     }
 
-    private static float[] LastRow(ITensor t, int vocab)
+    /// <summary>The LAST row of a logits tensor. The CPU host returns one row per input token, the CUDA host only the last; the shape is asserted, not assumed.</summary>
+    private static float[] LastRow(ITensor t, int expectedRows, int vocab)
     {
-        Assert.Equal(1, t.Shape[0]);
-        return new ReadOnlySpan<float>((void*)t.DataPointer, vocab).ToArray();
+        Assert.Equal(vocab, t.Shape[1]);
+        Assert.Equal(expectedRows, t.Shape[0]);
+        return new ReadOnlySpan<float>((float*)t.DataPointer + (long)(t.Shape[0] - 1) * vocab, vocab).ToArray();
     }
 
     private static float MaxDiff(float[] a, float[] b) { float m = 0; for (int i = 0; i < a.Length; i++) m = MathF.Max(m, MathF.Abs(a[i] - b[i])); return m; }
@@ -88,6 +90,17 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         }
     }
 
+    /// <summary>Compares the adapter's EFFECT (hook - base) on CUDA with the same effect on the CPU, so the base CPU-vs-CUDA F32/F16 drift cancels instead of loosening a bound.</summary>
+    private void AssertEffectClose(float[] cpuBase, float[] cpuHook, float[] cudaBase, float[] cudaHook, string what, float effect)
+    {
+        Assert.Equal(cpuBase.Length, cudaBase.Length);
+        float worst = 0;
+        for (int i = 0; i < cpuBase.Length; i++)
+            worst = MathF.Max(worst, MathF.Abs((cpuHook[i] - cpuBase[i]) - (cudaHook[i] - cudaBase[i])));
+        _out.WriteLine($"{what}: base CPU-vs-CUDA drift {MaxDiff(cpuBase, cudaBase):E3}, effect {effect:E3}, worst effect mismatch {worst:E3}");
+        Assert.True(worst <= AbsTol + 0.05f * effect, $"{what}: the adapter's effect differs between CPU and CUDA by {worst:E3} (floor {AbsTol:E3} + 5% of the effect {effect:E3})");
+    }
+
     // ───────────────────────────── several shared experts (fused sites) ─────────────────────────────
 
     private (float[] Logits, List<int[]> Sel) CpuDense(Fx fx, ILoraAdapter? adapter, bool decode)
@@ -98,10 +111,10 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         using var m = TransformerModel.LoadFromSafetensors(sf, fx.Config);
         using var kv = new SimpleKvCache(Fx.NumLayers, Fx.NumKvHeads, Fx.HeadDim, Fx.MaxSeqLen);
         using ITensor p = m.Forward(Tok, Pos, -1, kv, adapter);
-        float[] r = LastRow(p, Fx.Vocab);
+        float[] r = LastRow(p, Tok.Length, Fx.Vocab);   // CPU: every prompt row
         if (!decode) return (r, []);
         using ITensor d = m.Forward([5], [Tok.Length], -1, kv, adapter);
-        return (r.Concat(LastRow(d, Fx.Vocab)).ToArray(), []);
+        return (r.Concat(LastRow(d, 1, Fx.Vocab)).ToArray(), []);
     }
 
     private (float[] Logits, List<int[]> Sel) GpuDense(Fx fx, string ptx, ILoraAdapter? adapter, bool decode, CudaMoeLoraHook.Mutant mutant = CudaMoeLoraHook.Mutant.None, Action<CudaTransformerModel>? inspect = null)
@@ -118,8 +131,8 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
             m.LoraMutation = mutant;
             using var kv = m.CreateKvCache(Fx.MaxSeqLen);
             using ITensor p = m.Forward(Tok, Pos, -1, kv, adapter);
-            float[] r = LastRow(p, Fx.Vocab);
-            if (decode) { using ITensor d = m.Forward([5], [Tok.Length], -1, kv, adapter); r = r.Concat(LastRow(d, Fx.Vocab)).ToArray(); }
+            float[] r = LastRow(p, 1, Fx.Vocab);   // CUDA: last row only
+            if (decode) { using ITensor d = m.Forward([5], [Tok.Length], -1, kv, adapter); r = r.Concat(LastRow(d, 1, Fx.Vocab)).ToArray(); }
             inspect?.Invoke(m);
             return (r, calls);
         }
@@ -164,7 +177,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         Assert.True(applied >= 1, "the CUDA hook never reached the site");
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel, Fx.TopK));
         AssertClose(merged.Logits, hooked.Logits, $"layer {layer} '{site}' vs merged", effect);
-        AssertClose(CpuDense(Build(), adapter, false).Logits, hooked.Logits, $"layer {layer} '{site}' vs CPU", effect);
+        AssertEffectClose(CpuDense(Build(), null, false).Logits, CpuDense(Build(), adapter, false).Logits, baseRun.Logits, hooked.Logits, $"layer {layer} '{site}' vs CPU", effect);
     }
 
     /// <summary>All fused sites + router + sparse out-of-order experts in one adapter, prefill and prefill + KV decode.</summary>
@@ -187,7 +200,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         Assert.True(effect > EffectMin);
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel, Fx.TopK));
         AssertClose(merged.Logits, hooked.Logits, "fused mix vs merged", effect);
-        AssertClose(CpuDense(Build(), adapter, decode).Logits, hooked.Logits, "fused mix vs CPU", effect);
+        AssertEffectClose(CpuDense(Build(), null, decode).Logits, CpuDense(Build(), adapter, decode).Logits, b.Logits, hooked.Logits, "fused mix vs CPU", effect);
     }
 
     /// <summary>The HF DeepSeek spelling on a layer the loader already fused into ONE shared expert (n = 1): the plural site is that expert's own projection.</summary>
@@ -260,7 +273,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         using var sf = SafetensorsFile.Open(path);
         using var m = TransformerModel.LoadFromSafetensors(sf, BN.ModelConfig());
         using ITensor p = m.Forward(BN.Tok, BN.Pos, -1, null, adapter);
-        return (new ReadOnlySpan<float>((void*)(p.DataPointer + (nint)((long)(BN.Tok.Length - 1) * BN.MVocab * sizeof(float))), BN.MVocab).ToArray(), []);   // the CPU host returns every row without a KV cache   // the CPU selections are asserted by BitNetMoeLoraTests (MoeRoutingProbe is process-global, not usable beside the CUDA collection)
+        return (LastRow(p, BN.Tok.Length, BN.MVocab), []);   // CPU: every prompt row
     }
 
     private (float[] Logits, List<int[]> Sel) GpuBitNet(string path, string ptx, ILoraAdapter? adapter, CudaMoeLoraHook.Mutant mutant = CudaMoeLoraHook.Mutant.None, Action<CudaTransformerModel>? inspect = null)
@@ -274,7 +287,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
             m.UseGraphCapture = false;
             m.LoraMutation = mutant;
             using ITensor p = m.Forward(BN.Tok, BN.Pos, deviceId: 0, kvCache: null, adapter);
-            var r = LastRow(p, BN.MVocab);
+            var r = LastRow(p, 1, BN.MVocab);
             inspect?.Invoke(m);
             return (r, calls);
         }
@@ -301,10 +314,8 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         _out.WriteLine($"router={router} experts={experts}: CPU effect {effect:E3}, applied {applied}");
         Assert.True(effect > 1e-3f, "the adapter barely moves the CPU logits; parity would be vacuous");
         Assert.True(applied >= 1, "the CUDA hook never reached the BitNet MoE layer");
-        float dev = MaxDiff(cpu.Logits, gpu.Logits);
-        Assert.True(dev <= BitNetTol, $"CUDA vs CPU hook deviation {dev:E3} > {BitNetTol:E3}");
-        // and the base-vs-adapted CUDA delta follows the CPU delta (a no-op hook inside the tolerance would pass the line above)
         var gpuBase = GpuBitNet(path, ptx!, null);
+        AssertEffectClose(baseCpu.Logits, cpu.Logits, gpuBase.Logits, gpu.Logits, $"BitNet router={router} experts={experts}", effect);
         Assert.True(MaxDiff(gpuBase.Logits, gpu.Logits) > 0.25f * effect, "the CUDA adapter forward barely differs from the CUDA base forward");
     }
 
@@ -364,7 +375,8 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         var mutated = GpuBitNet(path, ptx!, adapter, mutant);
         float effect = MaxDiff(baseCpu.Logits, cpu.Logits);
         Assert.True(effect > 1e-3f);
-        float dev = MaxDiff(cpu.Logits, mutated.Logits);
+        var gpuBase = GpuBitNet(path, ptx!, null);
+        float dev = 0; for (int i = 0; i < cpu.Logits.Length; i++) dev = MathF.Max(dev, MathF.Abs((cpu.Logits[i] - baseCpu.Logits[i]) - (mutated.Logits[i] - gpuBase.Logits[i])));   // effect mismatch: base CPU-vs-CUDA drift cancels
         _out.WriteLine($"{mutant} on {what}: CPU effect {effect:E3}, deviation from the CPU hook {dev:E3}");
         Assert.True(dev > MutantFrac * effect, $"mutant {mutant} on {what} survived: deviation {dev:E3} vs effect {effect:E3}");
     }
