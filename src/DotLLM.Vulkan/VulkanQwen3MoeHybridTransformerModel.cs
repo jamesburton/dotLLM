@@ -1625,13 +1625,13 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             seqLen * hiddenSize);
     }
 
+    /// <summary>Test seam (#2131): called after each GPU-placed MoE layer's submission (not the fused single-token layer) with the layer and the selected expert ids <c>[seqLen * topK]</c>; null (default) = off.</summary>
+    internal Action<int, int[]>? RoutingTap { get; set; }
+
     /// <summary>
     /// Runs one GPU-placed layer's MoE FFN: the existing resident/streaming
     /// indexed-matmul path, unchanged from pre-#370 behaviour.
     /// </summary>
-    /// <summary>Test seam (#2131): called after each GPU-placed MoE layer's submission (not the fused single-token layer) with the layer and the selected expert ids <c>[seqLen * topK]</c>; null (default) = off.</summary>
-    internal Action<int, int[]>? RoutingTap { get; set; }
-
     private void RunGpuPlacedMoeLayer(
         int layer, Qwen3MoeLayerWeights lw,
         in VulkanQwen3MoeHybridWeights.LayerBuffers layerBuf,
@@ -3141,7 +3141,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         if (moeW.SharedExpertGate is not null)
         {
             // #2131: the fused gate-logit + sigmoid + add cannot take a delta; while the adapter targets the gate vector of this layer the decomposed path runs (logit GEMV, delta, sigmoid-gated add).
-            bool gateVectorLora = _currentLora?.Get(_loraLayer, Qwen3MoeHybridLora.SharedGateVectorSite) is not null;
+            bool gateVectorLora = _currentLora?.Get(LoraMut == LoraMutantVk.WrongLayer ? _loraLayer ^ 1 : _loraLayer, Qwen3MoeHybridLora.SharedGateVectorSite) is not null;   // honours the WrongLayer mutant like ApplyLoraVk, so it exercises the wrong layer's delta rather than a skip
             if (seqLen > 1 && (hidden & 3) == 0 && !gateVectorLora && _kernels.MoeSharedGateAdd is { } fusedGate)
             {
                 // Issue #693: gate logit (a 1 x hidden dot per token) + sigmoid + gated add in ONE pass. The M = 1 F32 GEMM below launched a
