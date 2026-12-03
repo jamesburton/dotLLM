@@ -8,10 +8,11 @@ using DotLLM.Models.Architectures;
 namespace DotLLM.Cuda.Architectures;
 
 /// <summary>
-/// Runtime LoRA for the CUDA Qwen3.5 / 3.6 MoE hybrid (#2108), matching the CPU <see cref="Qwen3MoeHybridTransformerModel"/> exactly: only the routed-expert
-/// projections <c>mlp.experts.{j}.{gate,up,down}_proj</c> carry an adapter, scale <c>alpha / rank</c>, delta added to each expert's gate / up GEMM output
-/// (before SwiGLU) and down GEMM output; the shared expert, router, GDN and attention are not adaptable and an adapter with any such entry is refused whole
-/// (<see cref="Qwen3MoeHybridLora.RequireExpertSitesOnly"/>, #2121). Factors are resident as F16 (<see cref="CudaLoraWeightsF16"/>, the #2101 approach) and the
+/// Runtime LoRA for the CUDA Qwen3.5 / 3.6 MoE hybrid (#2108, #2121), matching the CPU <see cref="Qwen3MoeHybridTransformerModel"/> exactly (the site contract is
+/// <see cref="Qwen3MoeHybridLora"/>): routed experts <c>mlp.experts.{j}.{gate,up,down}_proj</c> (delta added to each expert's gate / up GEMM output before SwiGLU and down
+/// GEMM output), Gated-DeltaNet <c>in_proj_qkv / in_proj_z / in_proj_a / in_proj_b / out_proj</c>, full-attention <c>q_proj</c> (the fused <c>[q | gate]</c>) <c>/ k_proj / v_proj / o_proj</c>
+/// and the shared expert <c>mlp.shared_expert.{gate,up,down}_proj</c>, scale <c>alpha / rank</c>; a target with no hook (the router, the shared-expert gate vector) is refused whole
+/// (<see cref="Qwen3MoeHybridLora.RequireKnownSites"/>). Factors are resident as F16 (<see cref="CudaLoraWeightsF16"/>, the #2101 approach) and the
 /// delta is the fused low-rank kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110) per expert site with an F32 stage-1 tmp by default, BF16 opt-in (<see cref="CudaMoeLoraHook"/>); no F32 widen scratch.
 /// While an adapter is active the MoE layer takes the per-expert loop (no device-routed decode, no bucketed prefill, no grouped GEMV). There is no decode graph.
 /// <b>Build-verified only on the dev host (no NVIDIA GPU).</b>
@@ -21,7 +22,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     private CudaMoeLoraHook? _moeLora;          // the active adapter's hook while a forward runs; null otherwise (this model has no decode graph, so no capture is keyed on it)
     private CudaMoeLoraHook? _moeLoraStaged;    // cached staging of the last adapter (re-used while the same adapter object is passed)
 
-    /// <summary>Applies a routed-expert runtime LoRA adapter (#2108); any other target is refused.</summary>
+    /// <summary>Applies a runtime LoRA adapter (#2108, #2121): experts, GDN, attention and the shared expert; a target with no hook is refused.</summary>
     public bool SupportsRuntimeLora => true;
 
     /// <summary>Test seam: a deliberately wrong delta (mutants); <see cref="CudaMoeLoraHook.Mutant.None"/> in production.</summary>
@@ -75,10 +76,48 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _validatedAdapter)) return;
-        Qwen3MoeHybridLora.RequireExpertSitesOnly(adapter, nameof(CudaQwen3MoeHybridTransformerModel));
+        Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(CudaQwen3MoeHybridTransformerModel));
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(CudaQwen3MoeHybridTransformerModel), _layers.Length, Config.HiddenSize,
-            layer => (_layers[layer].Moe.NumExperts, _layers[layer].Moe.IntermediateSize));
+            layer => (_layers[layer].Moe.NumExperts, _layers[layer].Moe.IntermediateSize), NonExpertSiteShape);
         _validatedAdapter = adapter;
+    }
+
+    /// <summary>Base-projection (input, output) dims of a non-expert LoRA site, or null when the layer has no such projection (the CPU model's twin).</summary>
+    private (int In, int Out)? NonExpertSiteShape(int layer, string proj)
+    {
+        ref readonly DeviceLayer lw = ref _layers[layer];
+        if (Qwen3MoeHybridLora.Classify(proj) == Qwen3MoeHybridLora.SiteKind.Shared)
+        {
+            int sI = lw.Moe.SharedIntermediateSize;
+            if (sI <= 0 || lw.Moe.SharedGateDevice is not { Length: 1 }) return null;
+            return proj == Qwen3MoeHybridLora.SharedDownProj ? (sI, Config.HiddenSize) : (Config.HiddenSize, sI);
+        }
+        if (lw.Gdn is { } g)
+            return proj switch
+            {
+                "in_proj_qkv" => (g.QkvInputDim, g.QkvOutputDim),
+                "in_proj_z" => (g.GateInputDim, g.GateOutputDim),
+                "in_proj_a" => (g.AlphaInputDim, g.AlphaOutputDim),
+                "in_proj_b" => (g.BetaInputDim, g.BetaOutputDim),
+                "out_proj" => (g.OutInputDim, g.OutOutputDim),
+                _ => null,
+            };
+        if (lw.FullAttn is { } a)
+            return proj switch
+            {
+                "q_proj" => (a.QInputDim, a.QOutputDim),
+                "k_proj" => (a.KInputDim, a.KOutputDim),
+                "v_proj" => (a.VInputDim, a.VOutputDim),
+                "o_proj" => (a.OInputDim, a.OOutputDim),
+                _ => null,
+            };
+        return null;
+    }
+
+    /// <summary>Adds the active adapter's delta for (<see cref="CudaMoeLoraHook.Layer"/>, <paramref name="proj"/>) to <paramref name="y"/> after its base projection; a no-op without an adapter or without that site.</summary>
+    private void ApplyLoraSite(string proj, nint x, nint y, int rows)
+    {
+        if (_moeLora is { } lora) lora.ApplySite(_kernels, _stream.Handle, proj, x, y, rows);
     }
 
     private void DisposeLora()

@@ -2096,6 +2096,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         long hiddenBytes = (long)seqLen * hiddenSize * sizeof(float);
         var kinds = _layout.LayerKind;
         ref readonly DeviceLayer lw = ref _layers[layerIdx];
+        if (_moeLora is { } layerLora) { layerLora.Layer = layerIdx; layerLora.Mutation = LoraMutation; }   // #2108/#2121: every adapted site of this layer addresses it
 
         // 1. Token mixing — residual = hidden; normOut = RmsNorm(hidden, attn_norm).
         CudaDriverApi.cuMemcpyDtoDAsync_v2(_state.Residual, _state.HiddenState,
@@ -2135,7 +2136,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
                 (nuint)hiddenBytes, streamH).ThrowOnError();
         }
 
-        if (_moeLora is { } moeLora) { moeLora.Layer = layerIdx; moeLora.Mutation = LoraMutation; }
         ForwardMoeBody(lw, seqLen, hiddenSize);
 
         // 4. Second residual add: hidden = residual + normOut.
@@ -2182,8 +2182,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // ── 1. Projections from the normed input ──
         Gemm(gdnW.QkvDevice, gdnW.QkvQt, normOut, qkvBuf,
              gdnW.QkvOutputDim, gdnW.QkvInputDim, seqLen);
+        ApplyLoraSite("in_proj_qkv", normOut, qkvBuf, seqLen);   // #2121: after the base projection, before conv / scan
         Gemm(gdnW.GateDevice, gdnW.GateQt, normOut, zBuf,
              gdnW.GateOutputDim, gdnW.GateInputDim, seqLen);
+        ApplyLoraSite("in_proj_z", normOut, zBuf, seqLen);
         if (gdnW.GatesNarrowedToBf16)
         {
             GemmGdnGateBf16(gdnW.AlphaDevice, normOut, alphaBuf, gdnW.AlphaOutputDim, gdnW.AlphaInputDim, seqLen);
@@ -2196,6 +2198,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             Gemm(gdnW.BetaDevice, gdnW.BetaQt, normOut, betaBuf,
                  gdnW.BetaOutputDim, gdnW.BetaInputDim, seqLen);
         }
+        ApplyLoraSite("in_proj_a", normOut, alphaBuf, seqLen);   // both gate branches (F32 GEMM and BF16-narrowed); before the decay and sigmoid
+        ApplyLoraSite("in_proj_b", normOut, betaBuf, seqLen);
 
         // ── 2. Decay g and write-gate beta ──
         // g[t, vh] = exp(softplus(alpha[t, vh] + dt_bias[vh]) * A[vh])
@@ -2310,6 +2314,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // ── 7. ssm_out projection into NormOutput ──
         Gemm(gdnW.OutDevice, gdnW.OutQt, gdnOut, normOut,
              gdnW.OutOutputDim, gdnW.OutInputDim, seqLen);
+        ApplyLoraSite("out_proj", gdnOut, normOut, seqLen);   // #2121: input is the gated scan output
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -2341,6 +2346,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
         // ── 1. Fused Q+Gate projection ──
         Gemm(attn.QDevice, attn.QQt, normOut, qgBuf, attn.QOutputDim, attn.QInputDim, seqLen);
+        ApplyLoraSite("q_proj", normOut, qgBuf, seqLen);   // #2121: on the FUSED [q | gate] output, before the de-interleave
         DumpDevice2D($"blk.{layer}.fa_qg", qgBuf, seqLen, qgElems);
 
         // ── 2. De-interleave QG → Q and Gate. Per-token layout:
@@ -2370,6 +2376,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // ── 3. K and V projections ──
         Gemm(attn.KDevice, attn.KQt, normOut, k, attn.KOutputDim, attn.KInputDim, seqLen);
         Gemm(attn.VDevice, attn.VQt, normOut, v, attn.VOutputDim, attn.VInputDim, seqLen);
+        ApplyLoraSite("k_proj", normOut, k, seqLen);   // before QK-norm / RoPE, as the base k
+        ApplyLoraSite("v_proj", normOut, v, seqLen);
         DumpDevice2D($"blk.{layer}.fa_k", k, seqLen, numKvHeads * headDim);
         DumpDevice2D($"blk.{layer}.fa_v", v, seqLen, numKvHeads * headDim);
 
@@ -2469,6 +2477,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // ── 8. Output projection ──
         Gemm(attn.ODevice, attn.OQt, attnOut, _state.NormOutput,
              attn.OOutputDim, attn.OInputDim, seqLen);
+        ApplyLoraSite("o_proj", attnOut, _state.NormOutput, seqLen);   // #2121: input is the sigmoid-gated attention output
     }
 
     /// <summary>
@@ -2890,6 +2899,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             _sharedGateBuf, seqLen, hiddenSize, sI, streamH);
         CudaGemm.LinearF32(_cublas.Handle, sharedInput, moe.SharedUpDevice[0],
             _sharedUpBuf, seqLen, hiddenSize, sI, streamH);
+        ApplyLoraSite(Qwen3MoeHybridLora.SharedGateProj, sharedInput, _sharedGateBuf, seqLen);   // #2121: before SwiGLU
+        ApplyLoraSite(Qwen3MoeHybridLora.SharedUpProj, sharedInput, _sharedUpBuf, seqLen);
 
         // 3. SwiGLU element-wise: silu(gate) * up → silu buffer.
         _kernels.LaunchSwiGLUF32(_sharedGateBuf, _sharedUpBuf, _sharedSiluBuf,
@@ -2898,6 +2909,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // 4. down proj into a dedicated buffer, then sum into outF32.
         CudaGemm.LinearF32(_cublas.Handle, _sharedSiluBuf, moe.SharedDownDevice[0],
             _sharedDownBuf, seqLen, sI, hiddenSize, streamH);
+        ApplyLoraSite(Qwen3MoeHybridLora.SharedDownProj, _sharedSiluBuf, _sharedDownBuf, seqLen);   // before the sigmoid shared-expert gate scales the row
 
         if (hasGate)
         {

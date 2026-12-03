@@ -1,0 +1,242 @@
+using System.Runtime.InteropServices;
+using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
+using DotLLM.Core.PositionEncoding;
+using DotLLM.Models.Architectures;
+using Architecture = DotLLM.Core.Configuration.Architecture;
+
+namespace DotLLM.Tests.Unit.Models.Architectures;
+
+/// <summary>
+/// Synthetic F32 qwen35moe fixture for the non-expert LoRA tests (#2121), shared by the CPU and CUDA suites: 4 layers (GDN, GDN, attention, attention) so that every site exists
+/// on TWO layers of its kind (a wrong-layer bug cannot hide as "skip"), a shared expert, and pairwise-distinct widths (hidden 32, MoE intermediate 48, shared intermediate 40,
+/// 3 GDN value heads, 3 query heads x 16 = 48 against 16 K/V) so that no site is square and a swapped in/out dim is detectable. Every projection weight is a plain F32 matrix the
+/// oracle can merge an adapter into: <c>W' = W + (alpha / rank) A B</c>, which is mathematically the runtime delta <c>y += (alpha / rank) (x B^T) A^T</c>.
+/// </summary>
+internal sealed unsafe class Qwen3MoeHybridLoraFixture : IDisposable
+{
+    public const int VocabSize = 8, Hidden = 32, NumHeads = 3, NumKvHeads = 1, HeadDim = 16, RopeDim = 8, MaxSeqLen = 8;
+    public const int MoeInter = 48, SharedInter = 40, NumExperts = 4, TopK = 2;
+    public const int NVHead = 3, NKHead = 1, DState = 8, DConv = 4;
+    public const int NumLayers = 4;
+    public static readonly HybridLayerKind[] Kinds = [HybridLayerKind.GatedDeltaNet, HybridLayerKind.GatedDeltaNet, HybridLayerKind.Attention, HybridLayerKind.Attention];
+
+    private readonly List<nint> _allocs = [];
+    private readonly Dictionary<(int Layer, string Proj), nint> _weights = [];
+
+    public ModelConfig Config = null!;
+    public Qwen3MoeLayerWeights[] Layers = null!;
+    public float[] OutputNormWeight = null!;
+    public nint TokenEmbedPtr, OutputWeightPtr;
+
+    /// <summary>Base-projection (input, output) dims of every adaptable site on <paramref name="layer"/> (expert sites are listed per expert).</summary>
+    public static IEnumerable<(string Proj, int In, int Out)> SitesOf(int layer)
+    {
+        int vDim = NVHead * DState, kDim = NKHead * DState, qkv = 2 * kDim + vDim, qElems = NumHeads * HeadDim, kv = NumKvHeads * HeadDim;
+        if (Kinds[layer] == HybridLayerKind.GatedDeltaNet)
+        {
+            yield return ("in_proj_qkv", Hidden, qkv);
+            yield return ("in_proj_z", Hidden, vDim);
+            yield return ("in_proj_a", Hidden, NVHead);
+            yield return ("in_proj_b", Hidden, NVHead);
+            yield return ("out_proj", vDim, Hidden);
+        }
+        else
+        {
+            yield return ("q_proj", Hidden, 2 * qElems);
+            yield return ("k_proj", Hidden, kv);
+            yield return ("v_proj", Hidden, kv);
+            yield return ("o_proj", qElems, Hidden);
+        }
+        yield return (Qwen3MoeHybridLora.SharedGateProj, Hidden, SharedInter);
+        yield return (Qwen3MoeHybridLora.SharedUpProj, Hidden, SharedInter);
+        yield return (Qwen3MoeHybridLora.SharedDownProj, SharedInter, Hidden);
+        for (int e = 0; e < NumExperts; e++)
+        {
+            yield return ($"mlp.experts.{e}.gate_proj", Hidden, MoeInter);
+            yield return ($"mlp.experts.{e}.up_proj", Hidden, MoeInter);
+            yield return ($"mlp.experts.{e}.down_proj", MoeInter, Hidden);
+        }
+    }
+
+    /// <summary>The adaptable (input, output) dims of one site on one layer.</summary>
+    public static (int In, int Out) DimsOf(int layer, string proj)
+    {
+        foreach (var s in SitesOf(layer)) if (s.Proj == proj) return (s.In, s.Out);
+        throw new ArgumentException($"layer {layer} has no site '{proj}'");
+    }
+
+    /// <summary>
+    /// An adapter over <paramref name="sites"/> with distinct random factors per (layer, site) (B = [rank, in], A = [out, rank]); the seed mixes the layer and name so that the same
+    /// site on two layers gets different factors.
+    /// </summary>
+    public static LoraAdapter BuildAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, float alpha, int seed = 11, float amplitude = 0.5f)
+    {
+        var adapter = new LoraAdapter(name, rank, alpha, ["fixture"]);
+        foreach (var (layer, proj) in sites)
+        {
+            var (inDim, outDim) = DimsOf(layer, proj);
+            var rng = new Random(HashCode.Combine(seed, layer, proj));
+            nint b = LoraAdapter.AllocAligned((long)rank * inDim), a = LoraAdapter.AllocAligned((long)outDim * rank);
+            for (long i = 0; i < (long)rank * inDim; i++) ((float*)b)[i] = ((float)rng.NextDouble() * 2f - 1f) * amplitude;
+            for (long i = 0; i < (long)outDim * rank; i++) ((float*)a)[i] = ((float)rng.NextDouble() * 2f - 1f) * amplitude;
+            adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inDim, outDim));
+        }
+        return adapter;
+    }
+
+    /// <summary>Every site on every layer, except the routed experts (which the existing expert suites cover) when <paramref name="withExperts"/> is false.</summary>
+    public static IEnumerable<(int Layer, string Proj)> AllSites(bool withExperts)
+    {
+        for (int l = 0; l < NumLayers; l++)
+            foreach (var s in SitesOf(l))
+                if (withExperts || !s.Proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) yield return (l, s.Proj);
+    }
+
+    /// <summary>Merges <paramref name="adapter"/> into the F32 weights in place: <c>W[o, i] += (alpha / rank) sum_r A[o, r] B[r, i]</c>. The independent oracle: no hook code involved.</summary>
+    public void Merge(ILoraAdapter adapter)
+    {
+        float scale = adapter.Alpha / adapter.Rank;
+        int rank = adapter.Rank;
+        foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
+        {
+            float* W = (float*)_weights[(layer, proj)];
+            float* A = (float*)w.AHandle, B = (float*)w.BHandle;
+            for (int o = 0; o < w.OutputDim; o++)
+                for (int i = 0; i < w.InputDim; i++)
+                {
+                    double d = 0;
+                    for (int r = 0; r < rank; r++) d += (double)A[o * rank + r] * B[r * w.InputDim + i];
+                    W[(long)o * w.InputDim + i] += (float)(scale * d);
+                }
+        }
+    }
+
+    public static Qwen3MoeHybridLoraFixture Build(int seed)
+    {
+        var f = new Qwen3MoeHybridLoraFixture();
+        f.BuildInternal(seed);
+        return f;
+    }
+
+    private void BuildInternal(int seed)
+    {
+        var rng = new Random(seed);
+        var layout = new HybridLayerLayout { LayerKind = Kinds, HeadCountKv = [0, 0, NumKvHeads, NumKvHeads], FeedForwardLength = [0, 0, 0, 0] };
+        Config = new ModelConfig
+        {
+            Architecture = Architecture.Qwen3MoeHybrid,
+            VocabSize = VocabSize,
+            HiddenSize = Hidden,
+            IntermediateSize = 0,
+            NumLayers = NumLayers,
+            NumAttentionHeads = NumHeads,
+            NumKvHeads = NumKvHeads,
+            HeadDim = HeadDim,
+            MaxSequenceLength = MaxSeqLen,
+            AttentionType = AttentionType.GQA,
+            PositionEncodingType = PositionEncodingType.RoPE,
+            RoPEConfig = new RoPEConfig(Theta: 10000.0f, DimensionCount: RopeDim, Type: RoPEType.NeoX),
+            ActivationFunction = ActivationFunction.SiLU,
+            NormType = NormType.RMSNorm,
+            NormEpsilon = 1e-5f,
+            TiedEmbeddings = false,
+            HybridLayout = layout,
+            GdnConfig = new GatedDeltaNetConfig(FullAttnInterval: 3, NVHead: NVHead, NKHead: NKHead, DState: DState, DInner: NVHead * DState, DConv: DConv),
+            Moe = new MoeConfig
+            {
+                NumExperts = NumExperts, NumExpertsPerTok = TopK, MoeIntermediateSize = MoeInter, NormTopKProb = true,
+                SharedExpertIntermediateSize = SharedInter, NumSharedExperts = 1, HasSharedExpertGate = true, DecoderSparseStep = 1,
+            },
+            ChatTemplate = null,
+        };
+        TokenEmbedPtr = Alloc(VocabSize * Hidden, rng, 0.2f);
+        OutputNormWeight = Norm(Hidden, rng);
+        OutputWeightPtr = Alloc(VocabSize * Hidden, rng, 0.2f);
+        Layers = new Qwen3MoeLayerWeights[NumLayers];
+        for (int l = 0; l < NumLayers; l++)
+        {
+            bool gdn = Kinds[l] == HybridLayerKind.GatedDeltaNet;
+            Layers[l] = new Qwen3MoeLayerWeights
+            {
+                AttnNormWeight = Norm(Hidden, rng),
+                PostAttnNormWeight = Norm(Hidden, rng),
+                Gdn = gdn ? BuildGdn(l, rng) : null,
+                FullAttn = gdn ? null : BuildAttn(l, rng),
+                Moe = BuildMoe(l, rng),
+            };
+        }
+    }
+
+    private nint Weight(int layer, string proj, int count, Random rng, float amp)
+    {
+        nint p = Alloc(count, rng, amp);
+        _weights[(layer, proj)] = p;
+        return p;
+    }
+
+    private GdnTokenMixingWeights BuildGdn(int l, Random rng)
+    {
+        int convDim = (2 * NKHead + NVHead) * DState, vDim = NVHead * DState, qkv = 2 * NKHead * DState + vDim;
+        return new GdnTokenMixingWeights
+        {
+            QkvWeight = Weight(l, "in_proj_qkv", Hidden * qkv, rng, 0.2f), QkvQuantType = QuantizationType.F32, QkvInputDim = Hidden, QkvOutputDim = qkv,
+            GateWeight = Weight(l, "in_proj_z", Hidden * vDim, rng, 0.2f), GateQuantType = QuantizationType.F32, GateInputDim = Hidden, GateOutputDim = vDim,
+            A = Negative(NVHead, rng),
+            AlphaWeight = Weight(l, "in_proj_a", Hidden * NVHead, rng, 0.2f), AlphaQuantType = QuantizationType.F32, AlphaInputDim = Hidden, AlphaOutputDim = NVHead,
+            BetaWeight = Weight(l, "in_proj_b", Hidden * NVHead, rng, 0.2f), BetaQuantType = QuantizationType.F32, BetaInputDim = Hidden, BetaOutputDim = NVHead,
+            Conv1dWeight = Fill(DConv * convDim, rng, 0.1f), Conv1dBias = new float[convDim], DtBias = Fill(NVHead, rng, 0.1f), SsmNormWeight = Norm(DState, rng),
+            OutWeight = Weight(l, "out_proj", vDim * Hidden, rng, 0.2f), OutQuantType = QuantizationType.F32, OutInputDim = vDim, OutOutputDim = Hidden,
+        };
+    }
+
+    private Qwen3FullAttnWeights BuildAttn(int l, Random rng)
+    {
+        int qOut = 2 * NumHeads * HeadDim, kv = NumKvHeads * HeadDim, oIn = NumHeads * HeadDim;
+        return new Qwen3FullAttnWeights
+        {
+            QWeight = Weight(l, "q_proj", Hidden * qOut, rng, 0.2f), QQuantType = QuantizationType.F32, QInputDim = Hidden, QOutputDim = qOut,
+            KWeight = Weight(l, "k_proj", Hidden * kv, rng, 0.2f), KQuantType = QuantizationType.F32, KInputDim = Hidden, KOutputDim = kv,
+            VWeight = Weight(l, "v_proj", Hidden * kv, rng, 0.2f), VQuantType = QuantizationType.F32, VInputDim = Hidden, VOutputDim = kv,
+            OWeight = Weight(l, "o_proj", oIn * Hidden, rng, 0.2f), OQuantType = QuantizationType.F32, OInputDim = oIn, OOutputDim = Hidden,
+            NumKvHeads = NumKvHeads, QNormWeight = Norm(HeadDim, rng), KNormWeight = Norm(HeadDim, rng),
+        };
+    }
+
+    private MoeLayerWeights BuildMoe(int l, Random rng)
+    {
+        var w1 = new nint[NumExperts]; var w2 = new nint[NumExperts]; var w3 = new nint[NumExperts];
+        for (int e = 0; e < NumExperts; e++)
+        {
+            w1[e] = Weight(l, $"mlp.experts.{e}.gate_proj", MoeInter * Hidden, rng, 0.2f);
+            w3[e] = Weight(l, $"mlp.experts.{e}.up_proj", MoeInter * Hidden, rng, 0.2f);
+            w2[e] = Weight(l, $"mlp.experts.{e}.down_proj", Hidden * MoeInter, rng, 0.2f);
+        }
+        return new MoeLayerWeights(
+            gate: Fill(NumExperts * Hidden, rng, 0.3f), w1: w1, w2: w2, w3: w3, numExperts: NumExperts, numExpertsPerTok: TopK, hiddenSize: Hidden,
+            intermediateSize: MoeInter, normTopKProb: true,
+            sharedGateProj: [Weight(l, Qwen3MoeHybridLora.SharedGateProj, SharedInter * Hidden, rng, 0.2f)],
+            sharedUpProj: [Weight(l, Qwen3MoeHybridLora.SharedUpProj, SharedInter * Hidden, rng, 0.2f)],
+            sharedDownProj: [Weight(l, Qwen3MoeHybridLora.SharedDownProj, Hidden * SharedInter, rng, 0.2f)],
+            sharedIntermediateSize: SharedInter, sharedExpertGate: Fill(Hidden, rng, 0.3f));
+    }
+
+    private nint Alloc(int count, Random rng, float amp)
+    {
+        nint p = (nint)NativeMemory.AlignedAlloc((nuint)((long)count * sizeof(float)), 64);
+        _allocs.Add(p);
+        for (int i = 0; i < count; i++) ((float*)p)[i] = ((float)rng.NextDouble() * 2f - 1f) * amp;
+        return p;
+    }
+
+    private static float[] Fill(int n, Random rng, float amp) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = ((float)rng.NextDouble() * 2f - 1f) * amp; return a; }
+    private static float[] Norm(int n, Random rng) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = 1f + ((float)rng.NextDouble() * 2f - 1f) * 0.05f; return a; }
+    private static float[] Negative(int n, Random rng) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = -((float)rng.NextDouble() * 0.5f + 0.1f); return a; }
+
+    public void Dispose()
+    {
+        foreach (nint p in _allocs) NativeMemory.AlignedFree((void*)p);
+        _allocs.Clear();
+    }
+}

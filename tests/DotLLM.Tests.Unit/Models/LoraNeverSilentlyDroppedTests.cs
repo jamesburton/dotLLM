@@ -162,20 +162,22 @@ public sealed class LoraNeverSilentlyDroppedTests
     }
 
     /// <summary>
-    /// The qwen35moe models (CPU and CUDA) apply routed-expert LoRA only; an adapter with any other target is refused WHOLE before any compute, naming every
-    /// unsupported site and the tracking issue (#2121), through every adapter-carrying overload.
+    /// The qwen35moe models (CPU and CUDA) apply routed-expert, GDN, attention and shared-expert LoRA (#2121); an adapter with any target that has no hook (the router, the
+    /// shared-expert gate vector, a bare dense FFN name) is refused WHOLE before any compute, naming every such site, through every adapter-carrying overload.
     /// </summary>
     [Theory]
     [InlineData(typeof(Qwen3MoeHybridTransformerModel))]
     [InlineData(typeof(DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel))]
-    public void Qwen35Moe_RefusesAnAdapterWithNonExpertSites_NamingThemAndTheTracker(Type modelType)
+    public void Qwen35Moe_RefusesAnAdapterWithUnhookedSites_NamingThem(Type modelType)
     {
         var model = Uninitialized(modelType);
         var adapter = new DotLLM.Core.Lora.LoraAdapter("mixed", rank: 1, alpha: 1f, targetModules: ["q_proj"]);
         nint a = DotLLM.Core.Lora.LoraAdapter.AllocAligned(4), b = DotLLM.Core.Lora.LoraAdapter.AllocAligned(4);
         adapter.AddLayerWeights(0, "mlp.experts.0.gate_proj", new LoraLayerWeights(a, b, 4, 4));
-        adapter.AddLayerWeights(1, "q_proj", new LoraLayerWeights(a, b, 4, 4));
-        adapter.AddLayerWeights(2, "mlp.shared_expert.down_proj", new LoraLayerWeights(a, b, 4, 4));
+        adapter.AddLayerWeights(0, "q_proj", new LoraLayerWeights(a, b, 4, 4));   // hooked: not blamed
+        adapter.AddLayerWeights(1, "mlp.gate", new LoraLayerWeights(a, b, 4, 4));
+        adapter.AddLayerWeights(2, "mlp.shared_expert_gate", new LoraLayerWeights(a, b, 4, 4));
+        adapter.AddLayerWeights(3, "gate_proj", new LoraLayerWeights(a, b, 4, 4));
         foreach (var call in new Func<ITensor>[]
         {
             () => model.Forward(Tok, Pos, 0, null, adapter),
@@ -183,10 +185,11 @@ public sealed class LoraNeverSilentlyDroppedTests
         })
         {
             var ex = Assert.Throws<LoraNotSupportedException>(() => call());
-            Assert.Contains("layer 1 'q_proj'", ex.Message);
-            Assert.Contains("layer 2 'mlp.shared_expert.down_proj'", ex.Message);
-            Assert.DoesNotContain("mlp.experts.0.gate_proj'", ex.Message);   // the supported site is not blamed
-            Assert.Contains("#2121", ex.Message);
+            Assert.Contains("layer 1 'mlp.gate'", ex.Message);
+            Assert.Contains("layer 2 'mlp.shared_expert_gate'", ex.Message);
+            Assert.Contains("layer 3 'gate_proj'", ex.Message);
+            Assert.DoesNotContain("mlp.experts.0.gate_proj'", ex.Message);   // the supported sites are not blamed
+            Assert.DoesNotContain("layer 0 'q_proj'", ex.Message);
         }
     }
 
