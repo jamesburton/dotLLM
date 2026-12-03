@@ -473,8 +473,11 @@ During the activation hand-off (a request that just loaded a model keeps first u
 does not swap it away and force a reload) `/v1/status` reports `busy` with `busy_with: "req#N (activated <id>, preparing to generate)"`,
 and yielding requests count in `waiting_requests`.
 
-`/ready` answers 503 during a load. Requests arriving while a model loads queue behind it. Known gap: requests routed
-through the continuous-batch scheduler (streaming or not) bypass the lock, so they are not re-validated after a swap.
+`/ready` answers 503 during a load. Requests arriving while a model loads queue behind it. Requests routed
+through the continuous-batch scheduler (streaming or not) do not hold the lock while generating, but they are bound to their model
+the same way (#2116): each takes the lock briefly, re-activates the model it was admitted for if a swap replaced it, and captures that model's
+scheduler and tokenizer as a pair, so a request is never enqueued on another model's scheduler. A model with no scheduler (a "base + adapter"
+variant) takes the generator path. A swap that disposes the scheduler after it was captured fails the request; it does not move it.
 
 **SSE keep-alive.** A streaming request (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`) that waits - for a load or for the lock,
 in the model-activation phase as well as the generation phase - receives an SSE comment every 10 s:
