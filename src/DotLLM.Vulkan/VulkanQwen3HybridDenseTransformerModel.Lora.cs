@@ -61,6 +61,18 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     private ILoraAdapter? _loraValidated;
     private ILoraAdapter? _loraCachesFor;   // the adapter whose descriptor sets the delta kernels' caches hold
 
+    /// <summary>The largest adapter rank the delta kernel handles (the kernel's own limit: the validator follows it, nothing here hard-codes it).</summary>
+    internal static int MaxLoraRank => LoraDeltaGemvFusedF32Kernel.MaxRank;
+
+    /// <inheritdoc/>
+    /// <remarks>Admission surface (server 400 / CLI one line): the same validation the forward runs, reported as a refusal.</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        try { ValidateLoraAdapter(adapter); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException and not LoraNotSupportedException)
+        { throw new LoraNotSupportedException(ex.Message); }
+    }
+
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState, IGdnState? gdnState = null)
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: mtpState);
@@ -93,9 +105,17 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     }
 
     /// <summary>Every adapted site must be one the model has on that layer kind, with the base projection's shape (checked before any command buffer opens).</summary>
+    /// <remarks>
+    /// Every refusal that can occur for an adapter is made HERE, before any request of a batch runs and before any device upload: the rank limit the delta kernel reports
+    /// (<see cref="MaxLoraRank"/>), the shaders / factor-format needed, then region / layer / site / shape. A refusal in <c>ForwardWithAdapter</c> (after the upload) would leave
+    /// earlier requests of a batch advanced.
+    /// </remarks>
     internal void ValidateLoraAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
+        if (adapter.Rank > MaxLoraRank)
+            throw new NotSupportedException($"Vulkan Qwen3.5 hybrid LoRA supports rank <= {MaxLoraRank}; adapter '{adapter.Name}' has rank {adapter.Rank}.");
+        LoraKernel(FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()));   // missing shaders / a bad DOTLLM_VK_LORA_FACTORS surface now, not mid-batch
         var entries = adapter.EnumerateWeights()
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
         var kinds = _layout.LayerKind;
