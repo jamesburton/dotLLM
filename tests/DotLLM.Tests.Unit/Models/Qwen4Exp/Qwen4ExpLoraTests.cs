@@ -148,6 +148,83 @@ public sealed unsafe class Qwen4ExpLoraTests : IDisposable
         return worst / scale;
     }
 
+    // ── PEFT directory in Hugging Face layout (#2143) ──
+
+    /// <summary>Grouped (HF) row/column order from the tiled (GGUF) one: HF position (k * r + j) * hd + d reads GGUF position (j * nk + k) * hd + d. The inverse of the converter, written as an explicit scatter.</summary>
+    private static float[] ToHfRows(float[] m, int rows, int cols, int first, int nk, int r, int hd)
+    {
+        var o = (float[])m.Clone();
+        for (int k = 0; k < nk; k++)
+            for (int j = 0; j < r; j++)
+                for (int d = 0; d < hd; d++)
+                    Array.Copy(m, (first + (j * nk + k) * hd + d) * cols, o, (first + (k * r + j) * hd + d) * cols, cols);
+        return o;
+    }
+
+    private static float[] ToHfCols(float[] m, int rows, int cols, int nk, int r, int hd)
+    {
+        var o = (float[])m.Clone();
+        for (int row = 0; row < rows; row++)
+            for (int k = 0; k < nk; k++)
+                for (int j = 0; j < r; j++)
+                    for (int d = 0; d < hd; d++)
+                        o[row * cols + (k * r + j) * hd + d] = m[row * cols + (j * nk + k) * hd + d];
+        return o;
+    }
+
+    /// <summary>
+    /// The same adapter, written as a Hugging Face PEFT directory (HF value-head order: the GGUF-layout factors are permuted back) and loaded by <see cref="PeftAdapterLoader"/>, equals the merged-weights
+    /// model on the Qwen4-Exp CPU path: confirms the GDN permutation end to end on a model with NKHead 2 != NVHead 4 (this fixture has NK == r, so the permutation is an involution here and the loader
+    /// suite, with NK 2 / NV 6, is what pins its direction) and that the loaded adapter is accepted and applied by the model.
+    /// </summary>
+    [Fact]
+    public void PeftDirectoryInHfLayout_EqualsMergedWeights_OnEveryGdnAndAttentionSite()
+    {
+        var (model, cfg) = Load("base.gguf");
+        var sites = Sites(cfg, seed: 8);
+        var (merged, _) = Load("merged-peft.gguf", Merge(sites));
+        var gdn = cfg.GdnConfig!.Value;
+        int nk = gdn.NKHead, r = gdn.NVHead / nk, dk = gdn.DState, vDim = gdn.NVHead * dk;
+
+        string dir = Path.Combine(_dir, "peft");
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, "adapter_config.json"),
+            System.Text.Json.JsonSerializer.Serialize(new { r = Rank, lora_alpha = Alpha, target_modules = new[] { "q_proj" }, task_type = "CAUSAL_LM", use_rslora = false, use_dora = false }));
+        var b = new DotLLM.Tests.Unit.Models.SafeTensors.SafetensorsFixtureBuilder();
+        foreach (var site in sites)
+        {
+            float[] loraA = site.B, loraB = site.A;   // PEFT lora_A [r, in] = dotLLM B, lora_B [out, r] = dotLLM A
+            switch (site.Proj)
+            {
+                case "in_proj_qkv": loraB = ToHfRows(loraB, site.Out, Rank, 2 * nk * dk, nk, r, dk); break;
+                case "in_proj_z": loraB = ToHfRows(loraB, site.Out, Rank, 0, nk, r, dk); break;
+                case "in_proj_a": case "in_proj_b": loraB = ToHfRows(loraB, site.Out, Rank, 0, nk, r, 1); break;
+                case "out_proj": loraA = ToHfCols(loraA, Rank, site.In, nk, r, dk); break;
+            }
+            string mod = site.Proj switch
+            {
+                "in_proj_qkv" or "in_proj_z" or "in_proj_a" or "in_proj_b" or "out_proj" => "linear_attn." + site.Proj,
+                "q_proj" or "k_proj" or "v_proj" or "o_proj" => "self_attn." + site.Proj,
+                _ => site.Proj,
+            };
+            string stem = $"base_model.model.model.layers.{site.Layer}.{mod}";
+            b.AddFloat32($"{stem}.lora_A.weight", [Rank, site.In], loraA);
+            b.AddFloat32($"{stem}.lora_B.weight", [site.Out, Rank], loraB);
+        }
+        b.WriteTo(Path.Combine(dir, "adapter_model.safetensors"));
+        var loaded = PeftAdapterLoader.LoadFromDirectory("peft", dir, cfg);
+        _d.Add(loaded);
+        Assert.Equal(sites.Count, loaded.EnumerateWeights()!.Count);
+
+        int T = Fx.Int("seq_len");
+        var baseline = Rows(model.Forward(Ids, Pos(T), -1));
+        var runtime = Rows(model.Forward(Ids, Pos(T), -1, kvCache: null, loaded));
+        var reference = Rows(merged.Forward(Ids, Pos(T), -1));
+        float rel = MaxRel(reference, runtime), effect = MaxRel(reference, baseline);
+        Assert.True(effect > 0.05f, $"the adapter barely changes the logits ({effect:E3})");
+        Assert.True(rel < 2e-3f * effect + 1e-4f, $"PEFT-loaded vs merged: {rel:E3} (adapter effect {effect:E3})");
+    }
+
     // ── tests ──
 
     [Fact]

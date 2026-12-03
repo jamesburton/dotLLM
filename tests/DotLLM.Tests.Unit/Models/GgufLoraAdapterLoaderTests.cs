@@ -148,9 +148,51 @@ public sealed class GgufLoraAdapterLoaderTests : IDisposable
 
         string emb = Write(w => Site(w, "token_embd.weight", 4, 1, 3, 1f));
         Assert.Contains("token_embd", Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("t", emb)).Message, StringComparison.Ordinal);
+    }
 
-        string mixed = Write(w => { Site(w, "blk.0.attn_output.weight", 4, 1, 3, 1f); Site(w, "blk.0.ffn_down.weight", 4, 2, 3, 1f); });
-        Assert.Contains("mixes ranks", Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("t", mixed)).Message, StringComparison.Ordinal);
+    [Fact]
+    public unsafe void Load_MixedRanks_UseLlamaCppPerTensorScale_AlphaOverTheTensorsOwnRank()
+    {
+        // llama.cpp reads the rank from each lora_b (llama-adapter.h get_scale: rank = b->ne[0]) and scales alpha / THAT rank (#2172): rank 1 -> 4, rank 4 -> 1 at alpha 4.
+        string mixed = Write(w => { Site(w, "blk.0.attn_output.weight", 5, 1, 3, 1f); Site(w, "blk.0.ffn_down.weight", 5, 4, 3, 10f); }, alpha: 4f);
+        using var a = GgufLoraAdapterLoader.Load("t", mixed, narrowF32ToF16: false);
+        Assert.Equal(4, a.Rank);   // the maximum site rank
+        ILoraAdapter view = a;
+        var big = a.GetLayerWeights(0, "down_proj")!.Value;
+        var small = a.GetLayerWeights(0, "o_proj")!.Value;
+        Assert.Equal(4, view.RankFor(in big));
+        Assert.Equal(1f, view.ScaleFor(in big));    // alpha / 4
+        Assert.Equal(1, view.RankFor(in small));
+        Assert.Equal(4f, view.ScaleFor(in small));  // alpha / 1
+        // The small site's buffers are exactly [1, 5] and [3, 1], not padded to rank 4.
+        Assert.Equal(Enumerable.Range(0, 5).Select(i => 1f + i), new ReadOnlySpan<float>((void*)small.BHandle, 5).ToArray());
+        Assert.Equal(Enumerable.Range(0, 3).Select(i => -1f - i), new ReadOnlySpan<float>((void*)small.AHandle, 3).ToArray());
+        // A blend weight multiplies the per-site scale.
+        var half = new ScaledLoraAdapter(a, 0.5f);
+        Assert.Equal(2f, half.ScaleFor(in small));
+        // No alpha key: scale 1 at every site, whatever its rank (llama.cpp: `alpha ? ... : scale`).
+        string unit = Write(w => { Site(w, "blk.0.attn_output.weight", 5, 1, 3, 1f); Site(w, "blk.0.ffn_down.weight", 5, 4, 3, 10f); }, withAlpha: false);
+        using var u = GgufLoraAdapterLoader.Load("t", unit, narrowF32ToF16: false);
+        ILoraAdapter uv = u;
+        var us = u.GetLayerWeights(0, "o_proj")!.Value; var ub = u.GetLayerWeights(0, "down_proj")!.Value;
+        Assert.Equal(1f, uv.ScaleFor(in us)); Assert.Equal(1f, uv.ScaleFor(in ub));
+    }
+
+    [Fact]
+    public void Compose_MixedRankSites_SumsRanksPerSite_AndKeepsTheirOwnScales()
+    {
+        string mixed = Write(w => { Site(w, "blk.0.attn_output.weight", 5, 1, 3, 1f); Site(w, "blk.0.ffn_down.weight", 5, 4, 3, 10f); }, alpha: 4f);
+        using var a = GgufLoraAdapterLoader.Load("t", mixed, narrowF32ToF16: false);
+        var cfg = new DotLLM.Core.Models.ModelConfig
+        {
+            Architecture = DotLLM.Core.Configuration.Architecture.Llama, VocabSize = 2, HiddenSize = 3, IntermediateSize = 5, NumLayers = 1, NumAttentionHeads = 1, NumKvHeads = 1, HeadDim = 3, MaxSequenceLength = 8,
+        };
+        using var c = LoraComposer.Compose([(a, 1f), (a, 1f)], cfg);
+        ILoraAdapter cv = c;
+        var small = c.GetLayerWeights(0, "o_proj")!.Value; var big = c.GetLayerWeights(0, "down_proj")!.Value;
+        Assert.Equal(2, cv.RankFor(in small));   // 1 + 1
+        Assert.Equal(8, cv.RankFor(in big));     // 4 + 4
+        Assert.Equal(8, c.Rank);
     }
 
     [Fact]
@@ -161,6 +203,94 @@ public sealed class GgufLoraAdapterLoaderTests : IDisposable
         Assert.IsAssignableFrom<ILoraAdapter>(a);
         Assert.True(GgufLoraAdapterLoader.IsGgufAdapterPath(path));
         Assert.False(GgufLoraAdapterLoader.IsGgufAdapterPath(Path.GetTempPath()));
+    }
+
+    /// <summary>
+    /// MoE sites (#2143), llama.cpp names from llama-arch.cpp: router <c>ffn_gate_inp</c>, shared gate vector <c>ffn_gate_inp_shexp</c>, shared expert <c>ffn_{gate,up,down}_shexp</c>
+    /// load as the model site names, and a STACKED <c>ffn_*_exps</c> tensor (convert_lora_to_gguf.py: torch.stack of the per-expert PEFT factors, torch lora_a [E, r, in] / lora_b [E, out, r],
+    /// ggml [in, r, E] / [r, out, E]) expands into one <c>mlp.experts.{e}.*</c> entry per expert, expert e = the e-th contiguous slab.
+    /// </summary>
+    [Fact]
+    public unsafe void Load_MapsRouterSharedAndStackedExperts_ExpertEIsTheEthSlab()
+    {
+        const int inDim = 4, rank = 2, outDim = 3, experts = 3;
+        string path = Write(w =>
+        {
+            Site(w, "blk.1.ffn_gate_inp.weight", inDim, rank, 5, 1f);
+            Site(w, "blk.1.ffn_gate_inp_shexp.weight", inDim, rank, 1, 2f);
+            Site(w, "blk.1.ffn_gate_shexp.weight", inDim, rank, outDim, 3f);
+            Site(w, "blk.1.ffn_up_shexp.weight", inDim, rank, outDim, 4f);
+            Site(w, "blk.1.ffn_down_shexp.weight", outDim, rank, inDim, 5f);
+            w.AddTensor("blk.1.ffn_gate_exps.weight.lora_a", [inDim, rank, experts], 0, F32(Enumerable.Range(0, inDim * rank * experts).Select(i => 1000f + i).ToArray()));
+            w.AddTensor("blk.1.ffn_gate_exps.weight.lora_b", [rank, outDim, experts], 0, F32(Enumerable.Range(0, rank * outDim * experts).Select(i => -2000f - i).ToArray()));
+            w.AddTensor("blk.1.ffn_down_exps.weight.lora_a", [outDim, rank, experts], 0, F32(Enumerable.Range(0, outDim * rank * experts).Select(i => 3000f + i).ToArray()));
+            w.AddTensor("blk.1.ffn_down_exps.weight.lora_b", [rank, inDim, experts], 0, F32(Enumerable.Range(0, rank * inDim * experts).Select(i => -4000f - i).ToArray()));
+        }, alpha: 2f);
+
+        using var a = GgufLoraAdapterLoader.Load("t", path, narrowF32ToF16: false);
+        Assert.Equal((inDim, 5), Dims(a.GetLayerWeights(1, Qwen3MoeHybridLora.RouterSite)));
+        Assert.Equal((inDim, 1), Dims(a.GetLayerWeights(1, Qwen3MoeHybridLora.SharedGateVectorSite)));
+        Assert.Equal((inDim, outDim), Dims(a.GetLayerWeights(1, Qwen3MoeHybridLora.SharedGateProj)));
+        Assert.Equal((inDim, outDim), Dims(a.GetLayerWeights(1, Qwen3MoeHybridLora.SharedUpProj)));
+        Assert.Equal((outDim, inDim), Dims(a.GetLayerWeights(1, Qwen3MoeHybridLora.SharedDownProj)));
+        Assert.Equal(5 + 2 * experts, a.EnumerateWeights()!.Count());
+        for (int e = 0; e < experts; e++)
+        {
+            var g = a.GetLayerWeights(1, $"mlp.experts.{e}.gate_proj")!.Value;
+            Assert.Equal((inDim, outDim), (g.InputDim, g.OutputDim));
+            Assert.Equal(Enumerable.Range(0, inDim * rank).Select(i => 1000f + e * inDim * rank + i), new ReadOnlySpan<float>((void*)g.BHandle, inDim * rank).ToArray());
+            Assert.Equal(Enumerable.Range(0, rank * outDim).Select(i => -2000f - e * rank * outDim - i), new ReadOnlySpan<float>((void*)g.AHandle, rank * outDim).ToArray());
+            var d = a.GetLayerWeights(1, $"mlp.experts.{e}.down_proj")!.Value;
+            Assert.Equal((outDim, inDim), (d.InputDim, d.OutputDim));
+            Assert.Equal(Enumerable.Range(0, outDim * rank).Select(i => 3000f + e * outDim * rank + i), new ReadOnlySpan<float>((void*)d.BHandle, outDim * rank).ToArray());
+            Assert.Equal(Enumerable.Range(0, rank * inDim).Select(i => -4000f - e * rank * inDim - i), new ReadOnlySpan<float>((void*)d.AHandle, rank * inDim).ToArray());
+        }
+        Assert.Null(a.GetLayerWeights(1, $"mlp.experts.{experts}.gate_proj"));   // control: no expert beyond E
+    }
+
+    /// <summary>
+    /// A stacked-expert tensor of a LOWER rank than the adapter's maximum (#2172): the slab, the byte offsets and every per-expert entry come from the tensor's own rank
+    /// (sized from the adapter-level rank it would be cut wrongly and read past its end), and each entry carries its own SiteRank and llama.cpp scale alpha / rank.
+    /// </summary>
+    [Fact]
+    public unsafe void Load_StackedExpertsOfALowerRank_AreSlicedAtTheirOwnRank_AndCarryTheirOwnScale()
+    {
+        const int inDim = 4, outDim = 3, experts = 3, big = 4, small = 2;
+        string path = Write(w =>
+        {
+            Site(w, "blk.1.ffn_up_shexp.weight", inDim, big, outDim, 1f);   // rank 4 sets the adapter-level (maximum) rank
+            w.AddTensor("blk.1.ffn_gate_exps.weight.lora_a", [inDim, small, experts], 0, F32(Enumerable.Range(0, inDim * small * experts).Select(i => 1000f + i).ToArray()));
+            w.AddTensor("blk.1.ffn_gate_exps.weight.lora_b", [small, outDim, experts], 0, F32(Enumerable.Range(0, small * outDim * experts).Select(i => -2000f - i).ToArray()));
+        }, alpha: 8f);
+        using var a = GgufLoraAdapterLoader.Load("t", path, narrowF32ToF16: false);
+        Assert.Equal(big, a.Rank);
+        ILoraAdapter v = a;
+        var shared = a.GetLayerWeights(1, Qwen3MoeHybridLora.SharedUpProj)!.Value;
+        Assert.Equal(2f, v.ScaleFor(in shared));   // 8 / 4
+        for (int e = 0; e < experts; e++)
+        {
+            var g = a.GetLayerWeights(1, $"mlp.experts.{e}.gate_proj")!.Value;
+            Assert.Equal(small, v.RankFor(in g));
+            Assert.Equal(4f, v.ScaleFor(in g));    // 8 / 2
+            Assert.Equal(Enumerable.Range(0, inDim * small).Select(i => 1000f + e * inDim * small + i), new ReadOnlySpan<float>((void*)g.BHandle, inDim * small).ToArray());
+            Assert.Equal(Enumerable.Range(0, small * outDim).Select(i => -2000f - e * small * outDim - i), new ReadOnlySpan<float>((void*)g.AHandle, small * outDim).ToArray());
+        }
+    }
+
+    private static (int In, int Out) Dims(LoraLayerWeights? w) => (w!.Value.InputDim, w.Value.OutputDim);
+
+    /// <summary>Stacked expert factors that are not 3-D (or whose expert counts differ) are refused, never read as one expert.</summary>
+    [Fact]
+    public void Load_RefusesMalformedStackedExperts()
+    {
+        string flat = Write(w => Site(w, "blk.0.ffn_up_exps.weight", 4, 2, 3, 1f));
+        Assert.Contains("stacked expert", Assert.Throws<InvalidDataException>(() => GgufLoraAdapterLoader.Load("t", flat)).Message, StringComparison.Ordinal);
+        string mismatch = Write(w =>
+        {
+            w.AddTensor("blk.0.ffn_up_exps.weight.lora_a", [4, 2, 3], 0, F32(new float[24]));
+            w.AddTensor("blk.0.ffn_up_exps.weight.lora_b", [2, 3, 2], 0, F32(new float[12]));
+        });
+        Assert.Throws<InvalidDataException>(() => GgufLoraAdapterLoader.Load("t", mismatch));
     }
 
     public void Dispose() { foreach (var f in _files) { try { File.Delete(f); } catch (IOException) { } } }

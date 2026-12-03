@@ -91,11 +91,9 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     {
         if (Mutation == Mutant.SkipAll || rows <= 0) return;
         int e = Mutation == Mutant.WrongExpert ? (expert + 1) % _numExperts : expert;
-        if (!_weights.TryGet(Layer, $"mlp.experts.{e}.{proj}", out nint a, out nint b, out int inDim, out int outDim)) return;
-        float scale = _weights.Scale;
+        if (!_weights.TryGet(Layer, $"mlp.experts.{e}.{proj}", out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale)) return;
         if (scale == 0f) return;   // y + 0 would turn -0 into +0: leave y untouched
         if (Mutation == Mutant.DropScale) scale = 1f;
-        int rank = _weights.Rank;
         bool bf16 = TmpBf16;
         EnsureTmp((long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
 
@@ -141,11 +139,9 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || rows <= 0) return;
         if (Mutation == Mutant.SkipRouting && proj is "mlp.gate" or "mlp.shared_expert_gate") return;
         int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
-        if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
-        float scale = _weights.Scale;
+        if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale)) return;
         if (scale == 0f) return;   // y + 0 would turn -0 into +0: leave y untouched
         if (Mutation == Mutant.DropScale) scale = 1f;
-        int rank = _weights.Rank;
         bool bf16 = TmpBf16;
         EnsureTmp((long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
         kernels.LaunchLoraDeltaF16(x, b, a, _tmp, y, rows, inDim, outDim, rank, scale, stream, rank, bf16);   // y += scale * A (B x), F32 accumulate
@@ -157,7 +153,7 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     {
         if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || (Mutation == Mutant.SkipRouting && proj is "mlp.gate" or "mlp.shared_expert_gate")) return false;
         int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
-        return _weights.Scale != 0f && _weights.TryGet(layer, proj, out _, out _, out _, out _);
+        return _weights.TryGet(layer, proj, out _, out _, out _, out _, out _, out float scale) && scale != 0f;
     }
 
     private void EnsureTmp(long bytes)

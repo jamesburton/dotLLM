@@ -101,9 +101,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     private void ApplyLoraF32(int layer, string proj, nint x, nint y, int seqLen)
     {
         if (_lora is null || _loraWeights is null) return;
-        if (!_loraWeights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
-        int rank = _loraWeights.Rank;
-        float scale = _loraWeights.Scale;
+        if (!_loraWeights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale)) return;
         if (LoraMutCuda == LoraMutantCuda.SkipAll || scale == 0f) return;   // scale 0: y stays bit-identical (y + 0 would turn -0 into +0)
         if (LoraMutCuda == LoraMutantCuda.DropScale) scale = 1f;
         int passes = LoraMutCuda == LoraMutantCuda.ApplyTwice ? 2 : 1;

@@ -113,7 +113,9 @@ public static class ModifierSetDigest
             Int(layer); Int(name.Length); sha.AppendData(name); Int((int)region);
             Int(lw.InputDim); Int(lw.OutputDim);
             Int((int)lw.WeightDType); Int((int)lw.ResolvedAWeightDType);
-            long r = adapter.Rank;
+            // Per-site rank and scale (#2172): hashed only when the loader recorded them, so a uniform adapter's digest is unchanged.
+            if (lw.SiteRank > 0 || !float.IsNaN(lw.SiteScale)) { Int(lw.SiteRank); Int(BitConverter.SingleToInt32Bits(lw.SiteScale)); }
+            long r = lw.SiteRank > 0 ? lw.SiteRank : adapter.Rank;
             Bytes(lw.AHandle, ElementBytes(lw.ResolvedAWeightDType, (long)lw.OutputDim * r, lw.OutputDim, r));
             Bytes(lw.BHandle, ElementBytes(lw.WeightDType, r * lw.InputDim, r, lw.InputDim));
         }

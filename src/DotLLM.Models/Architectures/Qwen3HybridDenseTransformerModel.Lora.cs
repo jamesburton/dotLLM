@@ -188,9 +188,10 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
         var a = _lora;
         if (a is null) return;
         if (a.GetLayerWeights(layer, proj) is not { } w) return;
-        float scale = a.Alpha / a.Rank;
+        float scale = a.ScaleFor(in w);
+        int rank = a.RankFor(in w);   // this site's own rank (#2172)
         LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, false);
-        if (LoraTmpEmulation != 0) { ApplyLoraTmpEmulated(x, w, y, seqLen, inDim, outDim, a.Rank, scale, proj); LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, true); return; }
+        if (LoraTmpEmulation != 0) { ApplyLoraTmpEmulated(x, w, y, seqLen, inDim, outDim, rank, scale, proj); LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, true); return; }
         int passes = LoraMut == LoraMutant.ApplyTwice ? 2 : 1;
         for (int p = 0; p < passes; p++)
         {
@@ -206,13 +207,13 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
                     int e = t + 1;
                     while (e < seqLen && ((mask is not null && mask[e]) == keepImage) == keep) e++;
                     if (keep)
-                        LoraDelta.Apply(x + (long)t * inDim, (void*)w.BHandle, (void*)w.AHandle, y + (long)t * outDim, e - t, inDim, outDim, a.Rank, scale,
+                        LoraDelta.Apply(x + (long)t * inDim, (void*)w.BHandle, (void*)w.AHandle, y + (long)t * outDim, e - t, inDim, outDim, rank, scale,
                                         w.WeightDType, w.ResolvedAWeightDType);
                     t = e;
                 }
                 continue;
             }
-            LoraDelta.Apply(x, (void*)w.BHandle, (void*)w.AHandle, y, seqLen, inDim, outDim, a.Rank, scale, w.WeightDType, w.ResolvedAWeightDType);
+            LoraDelta.Apply(x, (void*)w.BHandle, (void*)w.AHandle, y, seqLen, inDim, outDim, rank, scale, w.WeightDType, w.ResolvedAWeightDType);
         }
         LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, true);
     }

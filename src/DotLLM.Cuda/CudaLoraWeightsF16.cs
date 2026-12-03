@@ -13,16 +13,16 @@ namespace DotLLM.Cuda;
 /// </summary>
 public sealed unsafe class CudaLoraWeightsF16 : IDisposable
 {
-    private readonly Dictionary<(int Layer, string Proj), (nint A, nint B, int In, int Out)> _sites;
+    private readonly Dictionary<(int Layer, string Proj), (nint A, nint B, int In, int Out, int Rank, float Scale)> _sites;
     private bool _disposed;
 
     /// <summary>The adapter these buffers were staged from.</summary>
     public ILoraAdapter Source { get; }
 
-    /// <summary>LoRA rank.</summary>
+    /// <summary>LoRA rank; the MAXIMUM site rank when the sites differ (#2172). A site's own rank is the <c>rank</c> out of <see cref="TryGet"/>.</summary>
     public int Rank { get; }
 
-    /// <summary><c>alpha / rank</c>.</summary>
+    /// <summary><c>alpha / rank</c> of the adapter-level defaults; a site's own scale is the <c>scale</c> out of <see cref="TryGet"/>.</summary>
     public float Scale { get; }
 
     /// <summary>Resident device bytes of all F16 factors.</summary>
@@ -31,17 +31,17 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
     /// <summary>True once the device factors have been freed; <see cref="TryGet"/> then refuses rather than hand out freed pointers.</summary>
     public bool IsDisposed => _disposed;
 
-    private CudaLoraWeightsF16(ILoraAdapter source, int rank, float scale, Dictionary<(int, string), (nint, nint, int, int)> sites)
+    private CudaLoraWeightsF16(ILoraAdapter source, int rank, float scale, Dictionary<(int, string), (nint, nint, int, int, int, float)> sites)
     {
         Source = source; Rank = rank; Scale = scale; _sites = sites;
     }
 
-    /// <summary>F16 device pointers of one site, or false when the adapter does not target it.</summary>
-    public bool TryGet(int layer, string proj, out nint a, out nint b, out int inputDim, out int outputDim)
+    /// <summary>F16 device pointers of one site and its own rank and scale (#2172), or false when the adapter does not target it.</summary>
+    public bool TryGet(int layer, string proj, out nint a, out nint b, out int inputDim, out int outputDim, out int rank, out float scale)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_sites.TryGetValue((layer, proj), out var s)) { a = s.A; b = s.B; inputDim = s.In; outputDim = s.Out; return true; }
-        a = b = 0; inputDim = outputDim = 0; return false;
+        if (_sites.TryGetValue((layer, proj), out var s)) { a = s.A; b = s.B; inputDim = s.In; outputDim = s.Out; rank = s.Rank; scale = s.Scale; return true; }
+        a = b = 0; inputDim = outputDim = rank = 0; scale = 0f; return false;
     }
 
     /// <summary>Uploads every site of <paramref name="adapter"/> (enumerated, so any projection name) to the device as F16.</summary>
@@ -51,7 +51,7 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
         var entries = adapter.EnumerateWeights()
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites.");
         int rank = adapter.Rank;
-        var sites = new Dictionary<(int, string), (nint, nint, int, int)>();
+        var sites = new Dictionary<(int, string), (nint, nint, int, int, int, float)>();
         var allocs = new List<nint>();
         long bytes = 0;
         try
@@ -59,10 +59,11 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
             foreach (var (layer, proj, region, w) in entries)
             {
                 if (region != LoraRegion.Any) throw new NotSupportedException($"LoRA adapter '{adapter.Name}': region-scoped entry '{proj}' is not supported on CUDA.");
-                long bElems = (long)rank * w.InputDim, aElems = (long)w.OutputDim * rank;
+                int siteRank = adapter.RankFor(in w);
+                long bElems = (long)siteRank * w.InputDim, aElems = (long)w.OutputDim * siteRank;
                 nint bDev = UploadF16(w.BHandle, w.WeightDType, bElems, allocs);
                 nint aDev = UploadF16(w.AHandle, w.ResolvedAWeightDType, aElems, allocs);
-                sites[(layer, proj)] = (aDev, bDev, w.InputDim, w.OutputDim);
+                sites[(layer, proj)] = (aDev, bDev, w.InputDim, w.OutputDim, siteRank, adapter.ScaleFor(in w));
                 bytes += (bElems + aElems) * sizeof(ushort);
             }
         }

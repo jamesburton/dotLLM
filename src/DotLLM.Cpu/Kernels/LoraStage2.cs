@@ -199,7 +199,7 @@ public static unsafe class LoraStage2
     {
         if (cpuAdapter is null) return 0;
         if (!IsAvx512FastPathSupported) return 0;
-        if (cpuAdapter.Rank != 16) return 0;
+        if (cpuAdapter.Rank < 16) return 0;   // max site rank; each site is gated on its own rank below (#2172)
 
         // O(1) early-exit when this adapter has already been prewarmed —
         // critical because Forward(adapter) is called per decode token, so
@@ -215,9 +215,10 @@ public static unsafe class LoraStage2
             if (cpuAdapter.GetLayerWeights(layer, proj) is not { } w) continue;
             if (w.ATransposedHandle != 0) continue;
             if (w.AHandle == 0) continue;
+            if (((DotLLM.Core.Lora.ILoraAdapter)cpuAdapter).RankFor(in w) != 16) continue;
 
             nint freshlyBuilt = BuildATransposedF32FromDType(
-                w.AHandle, w.ResolvedAWeightDType, w.OutputDim, cpuAdapter.Rank);
+                w.AHandle, w.ResolvedAWeightDType, w.OutputDim, 16);
             cpuAdapter.InstallATransposedHandle(layer, proj, freshlyBuilt);
             built++;
         }
