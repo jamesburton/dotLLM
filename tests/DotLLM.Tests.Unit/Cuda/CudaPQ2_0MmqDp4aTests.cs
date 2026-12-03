@@ -327,7 +327,7 @@ public sealed class CudaPQ2_0MmqDp4aTests
     }
 
     /// <summary>Downloads the quantizer output and undoes the in-chunk permutation.</summary>
-    private static (sbyte[] Q, float[] D) DownloadQuant(nint devQ, nint devMeta, int elems)
+    internal static (sbyte[] Q, float[] D) DownloadQuant(nint devQ, nint devMeta, int elems)
     {
         sbyte[] permuted = Download<sbyte>(devQ, elems);
         int[] meta = Download<int>(devMeta, elems / 32 * 2);
@@ -339,7 +339,7 @@ public sealed class CudaPQ2_0MmqDp4aTests
         return (q, d);
     }
 
-    private static unsafe T[] Download<T>(nint dev, long count) where T : unmanaged
+    internal static unsafe T[] Download<T>(nint dev, long count) where T : unmanaged
     {
         var host = new T[count];
         fixed (T* p = host)
@@ -347,7 +347,7 @@ public sealed class CudaPQ2_0MmqDp4aTests
         return host;
     }
 
-    private static nint Alloc(long bytes)
+    internal static nint Alloc(long bytes)
     {
         CudaDriverApi.cuMemAlloc_v2(out nint p, (nuint)bytes).ThrowOnError();
         return p;

@@ -157,6 +157,16 @@ public sealed unsafe partial class CudaKernels : IDisposable
     // int8 tensor-core tile of the same GEMM (pq2_0_mmq_mma.ptx, issue #1222): compute_86 PTX, so it
     // only loads on sm_80+; absent, the 64-column tile falls back to the dp4a 32-column one.
     private readonly CudaModule? _pq2_0MmqMmaModule;
+    // Packed upstream-ggml Q2_0 PREFILL GEMM (issue #2079): q2_0_mmq_dp4a.ptx (two dp4a tiles) and q2_0_mmq_mma.ptx (sm_86+, compute_86 PTX
+    // int8 tensor-core tile). Both optional and read the raw 18-byte GGUF blocks in place; they consume the PQ2_0 dp4a quantizer's
+    // activation scratch, so HasPQ2_0GemvDp4a must hold too. All zero when absent/stale/unJITable: Q2_0 prefill then keeps the
+    // #2074 dequant-to-F16 + cuBLAS expansion fallback.
+    private readonly CudaModule? _q2_0MmqDp4aModule;
+    private readonly nint _q2_0MmqDp4aBn32Func;
+    private readonly nint _q2_0MmqDp4aBn16Func;
+    private readonly string? _q2_0MmqUnavailableReason;
+    private readonly CudaModule? _q2_0MmqMmaModule;
+    private readonly nint _q2_0MmqMmaFunc;
     private readonly nint _pq2_0MmqMmaFunc;
     private readonly nint _quantizedGemvQ2_KMmqPreqFunc;
     private readonly nint _quantizedGemvQ4_KMmqPreqFunc;
@@ -1039,6 +1049,46 @@ public sealed unsafe partial class CudaKernels : IDisposable
             catch (CudaException)
             {
                 _pq2_0MmqMmaFunc = 0;   // pre-Ampere device: the compute_86 PTX does not JIT
+            }
+        }
+
+        string q2_0MmqDp4aPath = Path.Combine(ptxDir, "q2_0_mmq_dp4a.ptx");
+        if (File.Exists(q2_0MmqDp4aPath))
+        {
+            try
+            {
+                _q2_0MmqDp4aModule = CudaModule.LoadFromFile(q2_0MmqDp4aPath);
+                _q2_0MmqDp4aBn32Func = _q2_0MmqDp4aModule.TryGetFunction("q2_0_mmq_dp4a_f32y_bn32");
+                _q2_0MmqDp4aBn16Func = _q2_0MmqDp4aModule.TryGetFunction("q2_0_mmq_dp4a_f32y_bn16");
+                if (_q2_0MmqDp4aBn32Func == 0 || _q2_0MmqDp4aBn16Func == 0)
+                    _q2_0MmqUnavailableReason = "q2_0_mmq_dp4a.ptx is stale (missing q2_0_mmq_dp4a_f32y_bn32 or _bn16)";
+            }
+            catch (CudaException ex)
+            {
+                _q2_0MmqDp4aBn32Func = 0;
+                _q2_0MmqDp4aBn16Func = 0;
+                _q2_0MmqUnavailableReason = $"q2_0_mmq_dp4a.ptx failed to load: {ex.Message}";
+            }
+        }
+        else
+        {
+            _q2_0MmqUnavailableReason = $"q2_0_mmq_dp4a.ptx not found in {ptxDir}";
+        }
+
+        string q2_0MmqMmaPath = Path.Combine(ptxDir, "q2_0_mmq_mma.ptx");
+        if (File.Exists(q2_0MmqMmaPath))
+        {
+            try
+            {
+                _q2_0MmqMmaModule = CudaModule.LoadFromFile(q2_0MmqMmaPath);
+                _q2_0MmqMmaFunc = _q2_0MmqMmaModule.TryGetFunction("q2_0_mmq_mma_f32y");
+                if (_q2_0MmqMmaFunc == 0)
+                    Console.Error.WriteLine("[dotLLM.Cuda] q2_0_mmq_mma.ptx is stale (missing q2_0_mmq_mma_f32y) - Q2_0 prefill uses the dp4a MMQ tiles (issue #2079).");
+            }
+            catch (CudaException ex)
+            {
+                _q2_0MmqMmaFunc = 0;   // pre-sm_86 device: the compute_86 PTX does not JIT
+                Console.Error.WriteLine($"[dotLLM.Cuda] q2_0_mmq_mma.ptx did not load (needs sm_86+: {ex.Message}) - Q2_0 prefill uses the dp4a MMQ tiles (issue #2079).");
             }
         }
 
@@ -7590,6 +7640,79 @@ public sealed unsafe partial class CudaKernels : IDisposable
                 0, stream, (nint)args, 0).ThrowOnError();
     }
 
+    /// <summary>Token columns per tile of the Q2_0 int8 tensor-core MMQ (<c>q2_0_mmq_mma_f32y</c>, issue #2079).</summary>
+    public const int Q2_0MmqTileColumnsMma = 64;
+
+    /// <summary>Output rows per tile of the Q2_0 int8 tensor-core MMQ.</summary>
+    public const int Q2_0MmqTileRowsMma = 128;
+
+    /// <summary>Whether the Q2_0 int8 tensor-core prefill GEMM (<c>q2_0_mmq_mma.ptx</c>, sm_86+ / compute_86 PTX) loaded.</summary>
+    public bool HasQ2_0MmqMma => _q2_0MmqMmaFunc != 0;
+
+    /// <summary>
+    /// Whether the in-place Q2_0 prefill GEMM (<c>q2_0_mmq_dp4a.ptx</c>, issue #2079) is loaded. It consumes
+    /// <see cref="LaunchPQ2_0Dp4aQuantizeX"/>'s output, so <see cref="HasPQ2_0GemvDp4a"/> must hold too.
+    /// </summary>
+    public bool HasQ2_0Mmq => _q2_0MmqDp4aBn32Func != 0 && _q2_0MmqDp4aBn16Func != 0 && _hasPQ2_0GemvDp4a;
+
+    /// <summary>Why <see cref="HasQ2_0Mmq"/> is false, or <see langword="null"/> when it is true.</summary>
+    public string? Q2_0MmqUnavailableReason =>
+        HasQ2_0Mmq ? null : _q2_0MmqUnavailableReason ?? _pq2_0GemvDp4aUnavailableReason ?? "pq2_0_gemv_dp4a.ptx (activation quantizer) not loaded";
+
+    /// <summary>
+    /// In-place upstream-ggml Q2_0 prefill GEMM (issue #2079): <c>y[s, row] = W[row, :] · x[s, :]</c> for <c>s &lt; columns</c>,
+    /// reading the raw GGUF Q2_0 blocks (18 B per 64 elements, row stride <c>k/64*18</c>) and decoding them in registers, on int8
+    /// activations from <see cref="LaunchPQ2_0Dp4aQuantizeX"/> (the CPU W2A8 numerics). No F16 weight scratch.
+    /// </summary>
+    /// <param name="quantWeight">Raw Q2_0 weight <c>[n, k]</c>.</param>
+    /// <param name="xQ8">Quantized activations <c>[columns, k]</c>.</param>
+    /// <param name="xMeta">Quantizer metadata <c>[columns, k/32]</c>.</param>
+    /// <param name="yF32">F32 output <c>[columns, n]</c>.</param>
+    /// <param name="n">Output rows.</param>
+    /// <param name="k">Input width, a multiple of 64.</param>
+    /// <param name="columns">Token columns (any positive count; tails are masked).</param>
+    /// <param name="tileColumns">16 or 32 (dp4a tiles) or <see cref="Q2_0MmqTileColumnsMma"/> (falls back to 32 when not loaded).</param>
+    /// <param name="stream">CUDA stream.</param>
+    public void LaunchQ2_0Mmq(nint quantWeight, nint xQ8, nint xMeta, nint yF32,
+        int n, int k, int columns, int tileColumns, nint stream)
+    {
+        if (columns <= 0)
+            throw new ArgumentOutOfRangeException(nameof(columns), columns, "columns must be positive.");
+        if (k <= 0 || k % 64 != 0)
+            throw new ArgumentException($"Q2_0 k must be a positive multiple of 64, got {k}.", nameof(k));
+        if (n <= 0) return;
+
+        nint wArg = quantWeight, qArg = xQ8, mArg = xMeta, yArg = yF32;
+        int nArg = n, kArg = k, cArg = columns;
+        void** args = stackalloc void*[] { &wArg, &qArg, &mArg, &yArg, &nArg, &kArg, &cArg };
+
+        if (tileColumns == Q2_0MmqTileColumnsMma)
+        {
+            if (_q2_0MmqMmaFunc != 0)
+            {
+                CudaDriverApi.cuLaunchKernel(_q2_0MmqMmaFunc,
+                        (uint)((columns + Q2_0MmqTileColumnsMma - 1) / Q2_0MmqTileColumnsMma),
+                        (uint)((n + Q2_0MmqTileRowsMma - 1) / Q2_0MmqTileRowsMma), 1,
+                        BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+                return;
+            }
+            tileColumns = Pq2_0MmqTileColumnsWide;
+        }
+
+        bool narrow = tileColumns == Pq2_0MmqTileColumnsNarrow;
+        if (!narrow && tileColumns != Pq2_0MmqTileColumnsWide)
+            throw new ArgumentOutOfRangeException(nameof(tileColumns), tileColumns,
+                $"Q2_0 MMQ tiles are {Pq2_0MmqTileColumnsNarrow}, {Pq2_0MmqTileColumnsWide} or {Q2_0MmqTileColumnsMma} columns.");
+        nint func = narrow ? _q2_0MmqDp4aBn16Func : _q2_0MmqDp4aBn32Func;
+        if (func == 0)
+            throw new InvalidOperationException($"q2_0_mmq_dp4a_f32y_bn{tileColumns} not loaded ({_q2_0MmqUnavailableReason}).");
+        int tileRows = narrow ? Pq2_0MmqTileRowsNarrow : Pq2_0MmqTileRowsWide;
+        CudaDriverApi.cuLaunchKernel(func,
+                (uint)((columns + tileColumns - 1) / tileColumns),
+                (uint)((n + tileRows - 1) / tileRows), 1,
+                BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
     /// <summary>Whether the TurboQuant KV codec kernels are loaded (turboquant.ptx present).</summary>
     public bool TurboQuantAvailable => _turboquantDequantF32Func != 0 && _turboquantEncodeF32Func != 0;
 
@@ -9099,6 +9222,8 @@ public sealed unsafe partial class CudaKernels : IDisposable
         _pq2_0GemvDp4aModule?.Dispose();
         _pq2_0MmqDp4aModule?.Dispose();
         _pq2_0MmqMmaModule?.Dispose();
+        _q2_0MmqDp4aModule?.Dispose();
+        _q2_0MmqMmaModule?.Dispose();
         _kvWriteModule?.Dispose();
         _fusedRopeKvWriteModule?.Dispose();
         _attentionMlaModule?.Dispose();
