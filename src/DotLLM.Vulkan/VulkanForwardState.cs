@@ -245,6 +245,21 @@ internal sealed class VulkanForwardState : IDisposable
     public VulkanDevice.Buffer? LoraDelta { get; private set; }     // [seqLen, outputDim]
     public VulkanDevice.Buffer? LoraDeltaSum { get; private set; }  // [seqLen, outputDim]
 
+    // Absorbed-MLA kv_b LoRA stage-1 scratch (#2158): [seqLen, numHeads * rank] F32. Lazy (null without such an adapter); released with the layer scratch when the capacity grows.
+    private int _mlaLoraHeadPerTok;
+    public VulkanDevice.Buffer? MlaLoraHeadTmp { get; private set; }
+
+    /// <summary>Ensures <see cref="MlaLoraHeadTmp"/> holds <paramref name="perTokenFloats"/> floats per token; true when it was (re)allocated (descriptor sets are stale).</summary>
+    public bool EnsureMlaLoraHeadTmp(int perTokenFloats)
+    {
+        if (perTokenFloats <= 0) throw new ArgumentOutOfRangeException(nameof(perTokenFloats));
+        if (MlaLoraHeadTmp is not null && perTokenFloats <= _mlaLoraHeadPerTok) return false;
+        MlaLoraHeadTmp?.Dispose();
+        _mlaLoraHeadPerTok = Math.Max(_mlaLoraHeadPerTok, perTokenFloats);
+        MlaLoraHeadTmp = _device.AllocateDeviceLocal((long)_capacitySeqLen * _mlaLoraHeadPerTok * sizeof(float));
+        return true;
+    }
+
     private bool _disposed;
 
     public long AllocatedBytes { get; private set; }
@@ -660,6 +675,8 @@ internal sealed class VulkanForwardState : IDisposable
         LoraTmp?.Dispose(); LoraTmp = null;
         LoraDelta?.Dispose(); LoraDelta = null;
         LoraDeltaSum?.Dispose(); LoraDeltaSum = null;
+        MlaLoraHeadTmp?.Dispose(); MlaLoraHeadTmp = null;
+        _mlaLoraHeadPerTok = 0;
         _loraCapacityRank = 0;
         _loraCapacityOutputDim = 0;
 

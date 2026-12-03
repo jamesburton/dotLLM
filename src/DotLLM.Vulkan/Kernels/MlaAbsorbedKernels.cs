@@ -145,6 +145,40 @@ public sealed class MlaHeadGemmQ8Kernel : MlaAbsorbedKernelBase
 }
 
 /// <summary>
+/// Strided per-head low-rank GEMV (<c>mla_lora_head_f32.comp</c>) for the MLA runtime-LoRA hooks (#2158):
+/// <c>out[t,h,i] (+)= mul * sum_j W[wBase + h*wHeadStride + i*wIStride + j*wJStride] * x[t*xTokStride + h*xHeadStride + j]</c>, all strides in floats.
+/// Reads the adapter's F32 factors in place (transposed / per-head slices through the strides), so the absorbed-path kv_b delta never materialises kv_b.
+/// </summary>
+internal sealed class MlaLoraHeadKernel : MlaAbsorbedKernelBase
+{
+    private const int GroupSize = 64;
+    private const long GroupsPerRow = 32768;
+
+    /// <summary>Loads <c>mla_lora_head_f32.spv</c>.</summary>
+    public static MlaLoraHeadKernel Create(VulkanDevice device, string spvDir) => new(device, spvDir);
+    private MlaLoraHeadKernel(VulkanDevice device, string spvDir) : base(device, spvDir, "mla_lora_head_f32", 3, 14 * sizeof(uint)) { }
+
+    /// <summary>Records one dispatch; see the type remarks for the index formula.</summary>
+    public void Record(nint cmdBuf, VulkanDevice.Buffer w, VulkanDevice.Buffer x, VulkanDevice.Buffer output,
+        int m, int k, int numHeads, int seqLen,
+        int xTokStride, int xHeadStride, int oTokStride, int oHeadStride,
+        long wBase, int wHeadStride, int wIStride, int wJStride, bool accumulate, float mul = 1f)
+    {
+        if (m <= 0 || k <= 0 || numHeads <= 0 || seqLen <= 0) throw new ArgumentOutOfRangeException(nameof(m));
+        long total = (long)seqLen * numHeads * m;
+        if (total > uint.MaxValue || wBase > uint.MaxValue) throw new ArgumentOutOfRangeException(nameof(seqLen), "MLA LoRA head dispatch exceeds 32-bit indexing.");
+        Span<nint> bufs = [w.Handle, x.Handle, output.Handle];
+        Span<uint> pc =
+        [
+            (uint)m, (uint)k, (uint)numHeads, (uint)seqLen, (uint)xTokStride, (uint)xHeadStride, (uint)oTokStride, (uint)oHeadStride,
+            (uint)wBase, (uint)wHeadStride, (uint)wIStride, (uint)wJStride, accumulate ? 1u : 0u, F(mul),
+        ];
+        long groups = (total + GroupSize - 1) / GroupSize;
+        Dispatch(cmdBuf, bufs, pc, (uint)Math.Min(groups, GroupsPerRow), (uint)((groups + GroupsPerRow - 1) / GroupsPerRow));
+    }
+}
+
+/// <summary>
 /// Attention over the absorbed-MLA latent cache (<c>attention_mla_absorbed_f32.comp</c>) plus its split-KV merge.
 /// </summary>
 public sealed class MlaAbsorbedAttentionKernel : MlaAbsorbedKernelBase
