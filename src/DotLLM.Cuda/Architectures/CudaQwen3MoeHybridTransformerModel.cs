@@ -2915,6 +2915,15 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         {
             // sigmoid_logit = hidden · gate (per token) — compute per-token sigmoid scale,
             // then a scaled add into outF32.
+            if (_moeLora is { } gateLora && gateLora.Targets(Qwen3MoeHybridLora.SharedGateVectorSite))
+            {
+                // #2131: the gate vector's LoRA delta (hidden -> 1) joins the LOGIT before the sigmoid. The fused logit+sigmoid kernel cannot take a delta, so while the adapter targets this
+                // site the logit is computed by a plain GEMV, the delta added to it, and an in-place sigmoid turns it into the scale (same values as the fused kernel up to summation order).
+                CudaGemm.LinearF32(_cublas.Handle, sharedInput, moe.SharedExpertGateDevice, _sharedScaleBuf, seqLen, hiddenSize, 1, streamH);
+                ApplyLoraSite(Qwen3MoeHybridLora.SharedGateVectorSite, sharedInput, _sharedScaleBuf, seqLen);
+                _kernels.LaunchSigmoidF32(_sharedScaleBuf, seqLen, streamH);
+            }
+            else
             _kernels.LaunchMoeSigmoidLogitF32(
                 sharedInput, moe.SharedExpertGateDevice, _sharedScaleBuf,
                 seqLen, hiddenSize, streamH);
