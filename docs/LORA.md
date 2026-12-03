@@ -129,7 +129,7 @@ naming the model; **None** = the model has no implementation on that backend):
 | Qwen 4 experimental (`Qwen4Exp`) | applies | None | **refuses** (CPU only, #845) |
 | Liquid LFM2-MoE (`Lfm2Moe`) | applies | **refuses** | **refuses** |
 | Liquid LFM3 | **refuses** | None | **refuses** |
-| Nemotron-H and Nemotron-H MoE | **refuses** | **refuses** | **refuses** |
+| Nemotron-H and Nemotron-H MoE (`NemotronHTransformerModel`, `NemotronHLora`, #2143) | applies Mamba2 in/out, attention q/k/v/o, dense FFN up/down, router, routed experts, shared expert and LatentMoE down/up (grouped and per-token MoE bodies, `ForwardBatch`, DFlash verify) | **refuses** (in progress, #2143) | **refuses** (in progress, #2143) |
 | Mamba-3 | **refuses** | **refuses** | **refuses** |
 | OVHcloud Olala | **refuses** | None | **refuses** |
 | Inkling 2 | **refuses** | None | **refuses** |

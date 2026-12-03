@@ -34,6 +34,26 @@ public static unsafe class PeftAdapterLoader
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <summary>
+    /// Nemotron-H / Nemotron-H MoE (<c>nvidia/NVIDIA-Nemotron-*</c>, #2143) LoRA tensors: modules live under <c>backbone.layers.N.mixer</c> (verified against the Nemotron-3-Nano index: <c>mixer.experts.{j}.up_proj</c>,
+    /// <c>mixer.gate</c>); the Mamba2 / attention / dense FFN projections keep their names, the router <c>gate</c> is the site <c>mlp.gate</c>, <c>shared_experts.*</c> the shared expert and
+    /// <c>fc1_latent_proj</c> / <c>fc2_latent_proj</c> the LatentMoE down / up projections.
+    /// </summary>
+    private static readonly Regex NemotronHPathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?(?:model\.)?backbone\.layers\.(?<layer>\d+)\.mixer\.(?<mod>in_proj|out_proj|q_proj|k_proj|v_proj|o_proj|up_proj|down_proj|gate|experts\.\d+\.(?:up|down)_proj|shared_experts\.(?:up|down)_proj|fc1_latent_proj|fc2_latent_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>The runtime site name of a Nemotron-H PEFT module path (the <c>mod</c> group of <see cref="NemotronHPathRegex"/>).</summary>
+    internal static string NemotronHSiteName(string mod) => mod switch
+    {
+        "gate" => NemotronHLora.Router,
+        "fc1_latent_proj" => NemotronHLora.LatentDown,
+        "fc2_latent_proj" => NemotronHLora.LatentUp,
+        "shared_experts.up_proj" => NemotronHLora.SharedUp,
+        "shared_experts.down_proj" => NemotronHLora.SharedDown,
+        _ => mod.StartsWith("experts.", StringComparison.Ordinal) ? "mlp." + mod : mod,   // in_proj, out_proj, q/k/v/o, up/down, experts.j.* -> mlp.experts.j.*
+    };
+
+    /// <summary>
     /// DiffusionGemma's <c>decoder.self_conditioning.{gate,up,down}_proj</c> LoRA tensors —
     /// the model-level self-conditioning module (runs once per forward, not inside the
     /// per-layer loop, so it has no real transformer layer index). Matched separately from
@@ -212,6 +232,13 @@ public static unsafe class PeftAdapterLoader
                 region = match.Groups["enc"].Success ? LoraRegion.Encoder
                     : match.Groups["dec"].Success ? LoraRegion.Decoder
                     : LoraRegion.Any;
+            }
+            else if (NemotronHPathRegex.Match(tensor.Name) is { Success: true } nemMatch)
+            {
+                layer = int.Parse(nemMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                proj = NemotronHSiteName(nemMatch.Groups["mod"].Value);
+                which = nemMatch.Groups["which"].Value;
+                region = LoraRegion.Any;
             }
             else if (ParamWrapperExpertPathRegex.Match(tensor.Name) is { Success: true } wrapperMatch)
             {

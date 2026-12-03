@@ -32,7 +32,24 @@ public static unsafe class GgufLoraAdapterLoader
         => IsGgufAdapterPath(path) ? Load(name, path, baseConfig) : PeftAdapterLoader.LoadFromDirectory(name, path, baseConfig);
 
     /// <summary>GGUF site name (<c>attn_output</c>) to the projection name the runtime models use (<c>o_proj</c>); null when not a projection site.</summary>
-    internal static string? MapSite(string site) => site switch
+    internal static string? MapSite(string site) => MapGeneric(site);
+
+    /// <summary>
+    /// <see cref="MapSite(string)"/> with the Nemotron-H family (#2143): <c>ssm_in</c> / <c>ssm_out</c> are the Mamba2 projections (<c>in_proj</c> / <c>out_proj</c>, not the Qwen3.5 GDN names),
+    /// the router is <c>ffn_gate_inp</c>, the shared expert <c>ffn_{up,down}_shexp</c> and the LatentMoE projections <c>ffn_latent_{down,up}</c>.
+    /// </summary>
+    internal static string? MapSiteNemotronH(string site) => site switch
+    {
+        "ssm_in" => "in_proj", "ssm_out" => "out_proj",
+        "attn_q" => "q_proj", "attn_k" => "k_proj", "attn_v" => "v_proj", "attn_output" => "o_proj",
+        "ffn_up" => "up_proj", "ffn_down" => "down_proj",
+        "ffn_gate_inp" => NemotronHLora.Router,
+        "ffn_up_shexp" => NemotronHLora.SharedUp, "ffn_down_shexp" => NemotronHLora.SharedDown,
+        "ffn_latent_down" => NemotronHLora.LatentDown, "ffn_latent_up" => NemotronHLora.LatentUp,
+        _ => null,
+    };
+
+    private static string? MapGeneric(string site) => site switch
     {
         "attn_q" => "q_proj",
         "attn_k" => "k_proj",
@@ -69,6 +86,7 @@ public static unsafe class GgufLoraAdapterLoader
         bool hasAlpha = md.TryGetValue("adapter.lora.alpha", out _) || md.TryGetValue("adapter.lora_alpha", out _);
         float alpha = md.TryGetValue("adapter.lora.alpha", out _) ? md.GetFloat32("adapter.lora.alpha") : md.GetFloat32OrDefault("adapter.lora_alpha", 0f);
 
+        bool nemotronH = baseConfig?.Architecture is DotLLM.Core.Configuration.Architecture.NemotronH or DotLLM.Core.Configuration.Architecture.NemotronHMoe;
         var pairs = new Dictionary<(int Layer, string Proj), (GgufTensorDescriptor A, GgufTensorDescriptor? B)>();
         var vision = new List<string>();
         var unsupported = new List<string>();
@@ -90,7 +108,7 @@ public static unsafe class GgufLoraAdapterLoader
             if (!stem.StartsWith("blk.", StringComparison.Ordinal)) { unsupported.Add(n); continue; }
             int dot = stem.IndexOf('.', 4);
             if (dot < 0 || !int.TryParse(stem.AsSpan(4, dot - 4), out int layer)) { unsupported.Add(n); continue; }
-            string? proj = MapSite(stem[(dot + 1)..]);
+            string? proj = nemotronH ? MapSiteNemotronH(stem[(dot + 1)..]) : MapSite(stem[(dot + 1)..]);
             if (proj is null) { unsupported.Add(n); continue; }
             var key = (layer, proj);
             pairs.TryGetValue(key, out var cur);
