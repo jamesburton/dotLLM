@@ -164,12 +164,14 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
             using (ITensor t = m.Forward(ids, pos, -1, null, null)) vkBase = Copy(t);
             using (ITensor t = m.Forward(ids, pos, -1, null, ad)) vk = Copy(t);
         }
+        // The Vulkan dense host returns the last row only: compare the CPU model's last row.
+        cpuBase = cpuBase[^V..]; cpu = cpu[^V..]; if (cpu32.Length > 0) cpu32 = cpu32[^V..];
         float effect = MaxDiff(cpuBase, cpu);
         Assert.True(effect > 0.02f, $"rank {rank}: the adapter barely moves the CPU logits ({effect:E2})");
-        if (rank > 32) Assert.True(MaxDiff(cpu, cpu32) > 0.05f * effect, $"rank {rank}: a rank-32 truncation moves the logits by only {MaxDiff(cpu, cpu32):E2} (effect {effect:E2}); the case cannot see a cap");
-        // Vulkan vs CPU: the base models agree (same F32 weights), so the adapted ones must agree up to the F32 kernel noise plus a small fraction of the effect.
+        float tol = 5e-3f + 0.005f * effect;   // F32 kernels on both sides: the tolerance must stay below what dropping a SINGLE rank (rank 33) does
+        if (rank > 32) Assert.True(MaxDiff(cpu, cpu32) > 1.2f * tol, $"rank {rank}: a rank-32 truncation moves the logits by only {MaxDiff(cpu, cpu32):E2} (tol {tol:E2}, effect {effect:E2}); the case cannot see a cap");
         Assert.True(MaxDiff(cpuBase, vkBase) < 5e-3f, $"base models disagree by {MaxDiff(cpuBase, vkBase):E2}");
-        Assert.True(MaxDiff(cpu, vk) < 5e-3f + 0.02f * effect, $"rank {rank}: Vulkan vs CPU adapter {MaxDiff(cpu, vk):E2} (effect {effect:E2})");
+        Assert.True(MaxDiff(cpu, vk) < tol, $"rank {rank}: Vulkan vs CPU adapter {MaxDiff(cpu, vk):E2} (tol {tol:E2}, effect {effect:E2})");
     }
 
     // ───────────────────────── Qwen3.5 dense hybrid (Bonsai) vs the CPU dense hybrid ─────────────────────────
@@ -239,7 +241,16 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
             float[] eCpu32 = Cpu(ad32).Zip(cpuBase, (a, b) => a - b).ToArray();
             Assert.True(MaxDiff(eCpu, eCpu32) > 0.05f * effect, $"rank {rank}: a rank-32 truncation changes the effect by only {MaxDiff(eCpu, eCpu32):E2} (effect {effect:E2})");
         }
-        Assert.True(MaxDiff(eCpu, eVk) < 0.05f * effect + 3e-3f, $"rank {rank}: adapter effect differs between CPU and Vulkan by {MaxDiff(eCpu, eVk):E2} (effect {effect:E2})");
+        // The Q4_0 base models differ between backends (activation quantisation) and the difference rides through the adapter's nonlinear path: 5-8% of the effect measured at ranks 33 / 128.
+        float tol = 0.12f * effect + 3e-3f;
+        Assert.True(MaxDiff(eCpu, eVk) < tol, $"rank {rank}: adapter effect differs between CPU and Vulkan by {MaxDiff(eCpu, eVk):E2} (effect {effect:E2}, tol {tol:E2})");
+        if (rank >= 64)
+        {
+            // a Vulkan host that stopped at 32 ranks would sit at roughly |full - truncated| from the CPU effect: that must be well outside the tolerance
+            using var ad32 = ToAdapter("r32b", sites, rank, alpha, keep: 32);
+            float[] eCpu32 = Cpu(ad32).Zip(cpuBase, (a, b) => a - b).ToArray();
+            Assert.True(MaxDiff(eCpu, eCpu32) > 1.5f * tol, $"rank {rank}: a rank-32 host would differ from the CPU effect by only {MaxDiff(eCpu, eCpu32):E2} against tol {tol:E2}");
+        }
     }
 
     // ───────────────────────── Qwen3.5 MoE hybrid: experts (packed), GDN, attention, shared expert, vs the merged oracle ─────────────────────────
