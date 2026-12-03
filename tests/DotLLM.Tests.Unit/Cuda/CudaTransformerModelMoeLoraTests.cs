@@ -302,7 +302,7 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
         yield return [CudaMoeLoraHook.Mutant.WrongLayer, Fx.SharedGateVectorSite];
         yield return [CudaMoeLoraHook.Mutant.WrongLayer, "mlp.shared_expert.down_proj"];
         yield return [CudaMoeLoraHook.Mutant.WrongExpert, "mlp.experts.2.down_proj"];
-        yield return [CudaMoeLoraHook.Mutant.WrongExpert, "mlp.experts.4.gate_proj"];
+        yield return [CudaMoeLoraHook.Mutant.WrongExpert, "mlp.experts.5.gate_proj"];
         yield return [CudaMoeLoraHook.Mutant.SkipAll, "mlp.experts.2.up_proj"];
         yield return [CudaMoeLoraHook.Mutant.DropScale, "mlp.experts.3.up_proj"];
     }
@@ -319,7 +319,7 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
         var merged = Gpu(Merged(Mk(), adapter), ptx!, null, false);
         var mutated = Gpu(Mk(), ptx!, adapter, false, mutant);
         float effect = MaxDiff(baseRun.Logits, merged.Logits);
-        Assert.True(effect > EffectMin);
+        Assert.True(effect > EffectMin, $"fixture: the mutant site '{site}' (layer {layer}) has no effect (merged-vs-base max logit change {effect:E2} <= {EffectMin:E0}); the site is not routed to enough in this prompt, so the mutant could not be told apart. DenseMoeCudaFixtureMarginTests asserts this on the CPU.");
         float dev = MaxDiff(merged.Logits, mutated.Logits);
         _out.WriteLine($"{mutant} on '{site}': effect {effect:E3}, deviation from the merged oracle {dev:E3}, selection diffs {SelectionDiffs(merged.Sel, mutated.Sel)}");
         Assert.True(dev > MutantFrac * effect || SelectionDiffs(merged.Sel, mutated.Sel) > 0, $"mutant {mutant} on '{site}' survived: deviation {dev:E3} vs effect {effect:E3}");

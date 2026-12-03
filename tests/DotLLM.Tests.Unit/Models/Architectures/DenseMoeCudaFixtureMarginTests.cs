@@ -55,6 +55,49 @@ public sealed class DenseMoeCudaFixtureMarginTests : IDisposable
         Assert.True(flips >= 3, $"only {flips} selections flipped");
     }
 
+    private const float EffectMin = 2e-3f;   // CudaTransformerModelMoeLoraTests.EffectMin
+    private const int MutantLayer = 1;       // the layer Mutants_AreCaughtByTheMergedOracle adapts
+
+    /// <summary>
+    /// Every site the CUDA mutant / single-site tests adapt is LIVE on the CPU prompt: an expert site's expert is selected in its layer for at least 2 tokens; every mutant case's effect (base vs the adapter merged) exceeds 5x (single-site cases 3x)
+    /// the effect floor; and for the WrongExpert mutant the adapter's delta merged into expert (e+1) % N (what the mutant computes) differs from the right model by more than the survival bar (<c>MutantFrac * effect</c>) with margin.
+    /// A mutant on a site nobody routes to would otherwise fail on the GPU as a bare precondition.
+    /// </summary>
+    [Fact]
+    public void EveryMutantAndSingleSiteCase_IsLive_AndWrongExpertIsDistinguishable()
+    {
+        var baseRun = DenseMoeMargin.RunPrefill(CudaTransformerModelMoeLoraTests.Mk(), null, _scratch);
+        var cases = new List<(string Name, int Layer, string Site, bool WrongExpert)>();
+        foreach (var row in CudaTransformerModelMoeLoraTests.Mutants())
+            cases.Add((row[0].ToString()!, MutantLayer, (string)row[1], row[0].ToString() == "WrongExpert"));
+        foreach (var row in CudaTransformerModelMoeLoraTests.Cases()) cases.Add(("single", (int)row[0], (string)row[1], false));
+        foreach (var (name, layer, site, wrong) in cases)
+        {
+            using var adapter = Fx.BuildAdapter($"m-{site}", [(layer, site)], rank: 3, alpha: 6f, amplitude: name == "single" ? CudaTransformerModelMoeLoraTests.AmpOf(site) : MathF.Max(0.4f, CudaTransformerModelMoeLoraTests.AmpOf(site)), narrowToF16: true);
+            var fx = CudaTransformerModelMoeLoraTests.Mk(); fx.Merge(adapter);
+            var merged = DenseMoeMargin.RunPrefill(fx, null, _scratch);
+            float effect = 0; for (int i = 0; i < merged.Logits.Length; i++) effect = MathF.Max(effect, MathF.Abs(merged.Logits[i] - baseRun.Logits[i]));
+            float factor = name == "single" ? 3f : 5f;   // mutants 5x; single-site cases 3x (the weakest, the layer-2 shared gate vector, is 4.3x)
+            Assert.True(effect > factor * EffectMin, $"{name} '{site}' layer {layer}: effect {effect:E2} <= {factor} x {EffectMin:E0}: the site is not live in this fixture");
+            if (site.StartsWith("mlp.experts.", StringComparison.Ordinal))
+            {
+                int expert = int.Parse(site.Split('.')[2]);
+                var sel = baseRun.Selections[layer];
+                int tokens = 0;
+                for (int t = 0; t < sel.Length; t += Fx.TopK) if (sel.AsSpan(t, Fx.TopK).Contains(expert)) tokens++;
+                Assert.True(tokens >= 2, $"{name} '{site}' layer {layer}: expert {expert} is selected for {tokens} token(s) (< 2) in the prompt; pick a routed expert");
+            }
+            if (wrong)
+            {
+                var wfx = CudaTransformerModelMoeLoraTests.Mk();
+                wfx.Merge(adapter, p => $"mlp.experts.{(int.Parse(p.Split('.')[2]) + 1) % Fx.NumExperts}.{p.Split('.')[3]}");
+                var wrongRun = DenseMoeMargin.RunPrefill(wfx, null, _scratch);
+                float dev = 0; for (int i = 0; i < wrongRun.Logits.Length; i++) dev = MathF.Max(dev, MathF.Abs(wrongRun.Logits[i] - merged.Logits[i]));
+                Assert.True(dev > 0.1f * effect, $"{name} '{site}': applying the delta to expert (e+1) % N moves the logits by only {dev:E2} (effect {effect:E2}): the wrong-expert mutant would not be distinguishable");
+            }
+        }
+    }
+
     /// <summary>The guard can fail: with a fixture whose router weights are nearly uniform the gaps collapse below the margin (so a passing run above is evidence, not a vacuous tap).</summary>
     [Fact]
     public void TheGuardDetectsANearTie()
