@@ -30,7 +30,23 @@ namespace DotLLM.Models.Architectures;
 public static unsafe class PeftAdapterLoader
 {
     private static readonly Regex ProjectionPathRegex = new(
-        @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.)?layers\.(?<layer>\d+)\.(?<scope>self_attn|mlp)\.(?<proj>q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.|language_model\.)?layers\.(?<layer>\d+)\.(?<scope>self_attn|mlp)\.(?<proj>q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Qwen3.5 / 3.6 hybrid sites that are not plain <c>self_attn</c> / <c>mlp</c> projections (#2143): the Gated-DeltaNet projections
+    /// <c>linear_attn.{in_proj_qkv,in_proj_z,in_proj_a,in_proj_b,out_proj}</c>, the shared expert <c>mlp.shared_expert.{gate,up,down}_proj</c>, the router
+    /// <c>mlp.gate</c> and the shared-expert gate vector <c>mlp.shared_expert_gate</c>. The captured <c>site</c> is the adapter site name the models use
+    /// (<c>linear_attn.</c> stripped, see <see cref="DotLLM.Models.Architectures.Qwen3MoeHybridLora"/>). Anchored on the <c>.lora_</c> suffix so <c>mlp.gate</c> cannot match
+    /// <c>mlp.gate_proj</c>. Real example (Qwen3.5-0.8B PEFT adapter): <c>base_model.model.model.language_model.layers.1.linear_attn.out_proj.lora_A.weight</c>.
+    /// </summary>
+    private static readonly Regex HybridSitePathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?model\.(?:language_model\.)?layers\.(?<layer>\d+)\.(?:linear_attn\.(?<gdn>in_proj_qkv|in_proj_z|in_proj_a|in_proj_b|out_proj)|(?<other>mlp\.shared_expert\.(?:gate|up|down)_proj|mlp\.shared_expert_gate|mlp\.gate))\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>The fused Qwen3-Next projections (<c>in_proj_qkvz</c> / <c>in_proj_ba</c>): no dotLLM architecture consumes them (see <see cref="LoadTensors"/>).</summary>
+    private static readonly Regex FusedGdnPathRegex = new(
+        @"\.linear_attn\.(?:in_proj_qkvz|in_proj_ba)\.lora_",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <summary>
@@ -62,7 +78,7 @@ public static unsafe class PeftAdapterLoader
     /// use) instead of a bare projection name.
     /// </summary>
     private static readonly Regex MoeExpertPathRegex = new(
-        @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.)?layers\.(?<layer>\d+)\.mlp\.experts\.(?<expert>\d+)\.(?<proj>gate_proj|up_proj|down_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.|language_model\.)?layers\.(?<layer>\d+)\.mlp\.experts\.(?<expert>\d+)\.(?<proj>gate_proj|up_proj|down_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <summary>
@@ -89,7 +105,7 @@ public static unsafe class PeftAdapterLoader
     /// stacked layout semantics (A expert-major, B expert-minor, fused gate‖up split).
     /// </summary>
     private static readonly Regex ParamWrapperExpertPathRegex = new(
-        @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.)?layers\.(?<layer>\d+)\.experts(?<inner>\.base_layer)?\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.|language_model\.)?layers\.(?<layer>\d+)\.experts(?<inner>\.base_layer)?\.lora_(?<which>A|B)(?:\.default)?\.weight$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <summary>
@@ -150,7 +166,7 @@ public static unsafe class PeftAdapterLoader
         try
         {
             using var safetensors = SafetensorsFile.Open(safetensorsPath);
-            LoadTensors(safetensors, adapter, meta.Rank, meta.TargetParameters, preserveSourceDType);
+            LoadTensors(safetensors, adapter, meta.Rank, meta.TargetParameters, preserveSourceDType, baseConfig);
 
             if (baseConfig is not null && !adapter.IsCompatible(baseConfig))
             {
@@ -172,7 +188,7 @@ public static unsafe class PeftAdapterLoader
     }
 
     private static void LoadTensors(SafetensorsFile file, LoraAdapter adapter, int rank,
-                                    IReadOnlyList<string> targetParameters, bool preserveSourceDType = false)
+                                    IReadOnlyList<string> targetParameters, bool preserveSourceDType = false, ModelConfig? baseConfig = null)
     {
         // Group tensors by (layer, proj, region) so we can validate that A and B
         // arrive in matched pairs. Per PEFT convention the writer typically
@@ -212,6 +228,19 @@ public static unsafe class PeftAdapterLoader
                 region = match.Groups["enc"].Success ? LoraRegion.Encoder
                     : match.Groups["dec"].Success ? LoraRegion.Decoder
                     : LoraRegion.Any;
+            }
+            else if (FusedGdnPathRegex.IsMatch(tensor.Name))
+            {
+                throw new NotSupportedException(
+                    $"PEFT tensor '{tensor.Name}' targets the fused Qwen3-Next projection (in_proj_qkvz / in_proj_ba). dotLLM has no Qwen3-Next architecture: the Qwen3.5 / 3.6 hybrids "
+                    + "consume separate in_proj_qkv / in_proj_z / in_proj_a / in_proj_b (llama.cpp does not tile the Qwen3-Next layout either), so this adapter cannot be applied to a model dotLLM loads.");
+            }
+            else if (HybridSitePathRegex.Match(tensor.Name) is { Success: true } hybridMatch)
+            {
+                layer = int.Parse(hybridMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                proj = hybridMatch.Groups["gdn"].Success ? hybridMatch.Groups["gdn"].Value : hybridMatch.Groups["other"].Value;
+                which = hybridMatch.Groups["which"].Value;
+                region = LoraRegion.Any;
             }
             else if (ParamWrapperExpertPathRegex.Match(tensor.Name) is { Success: true } wrapperMatch)
             {
@@ -320,7 +349,8 @@ public static unsafe class PeftAdapterLoader
         {
             throw new InvalidDataException(
                 "PEFT adapter contains tensor names that do not match the expected "
-                + "{base_model.model.|model.}[decoder.|encoder.language_model.]layers.{i}.{self_attn|mlp}.{proj}.lora_{A|B}[.default].weight "
+                + "{base_model.model.|model.}[decoder.|encoder.language_model.|language_model.]layers.{i}.{self_attn|mlp}.{proj}.lora_{A|B}[.default].weight "
+                + "(or linear_attn.{in_proj_qkv|in_proj_z|in_proj_a|in_proj_b|out_proj}, mlp.shared_expert.{gate|up|down}_proj, mlp.gate, mlp.shared_expert_gate) "
                 + "convention. Unrecognised: " + string.Join(", ", unrecognised));
         }
 
@@ -440,6 +470,20 @@ public static unsafe class PeftAdapterLoader
                 {
                     if (aHandle != 0) System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)aHandle);
                     if (bHandle != 0) System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)bHandle);
+                    throw;
+                }
+            }
+
+            if (GdnValueHeadLayout.IsGdnSite(proj))
+            {
+                try
+                {
+                    GdnValueHeadLayout.ToGgufLayout(proj, layer, baseConfig, aHandle, bHandle, inputDim, outputDim, rank, storeDType == LoraWeightDType.F32 ? 4 : 2);
+                }
+                catch
+                {
+                    System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)aHandle);
+                    System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)bHandle);
                     throw;
                 }
             }
