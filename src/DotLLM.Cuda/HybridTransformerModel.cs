@@ -25,6 +25,9 @@ namespace DotLLM.Cuda;
 /// </summary>
 public sealed unsafe class HybridTransformerModel : IModel
 {
+    /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
+    public bool SupportsRuntimeLora => true;
+
     // #1848 / #1834: WDDM sysmem-fallback detector for this CUDA host. Created with the model object (baseline: this process's shared usage then,
     // so later growth past dedicated VRAM warns); polls in the background, never on the inference thread. No-op off Windows.
     private readonly GpuSpillMonitor _spillMonitor = new(() => "HybridTransformerModel");
@@ -500,6 +503,10 @@ public sealed unsafe class HybridTransformerModel : IModel
             throw;
         }
     }
+
+    /// <inheritdoc/>
+    /// <remarks>Every forward returns the last position's row alone (#2030).</remarks>
+    public int MaxAllRowLogitsLength => 1;
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)

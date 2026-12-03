@@ -91,7 +91,13 @@ def main():
         proj = rel0.split("/")[0].replace("DotLLM.", "")
         if len(best) > 230:
             best = best[:227].rstrip() + "..."
-        groups[proj].append((v, best or "(not described in source)", rel0.split("/")[-1]))
+        names = []
+        for rel, _, _ in found[v]:
+            n = rel.split("/")[-1]
+            if n not in names:
+                names.append(n)
+        shown = ", ".join(f"`{n}`" for n in names[:3]) + (f" +{len(names) - 3} more" if len(names) > 3 else "")
+        groups[proj].append((v, best or "(not described in source)", shown))
     out = [BEGIN, ""]
     for proj in sorted(groups):
         out.append(f"#### {proj}")
@@ -99,7 +105,7 @@ def main():
         out.append("| Variable | What the source says | Defined in |")
         out.append("|---|---|---|")
         for v, d, f in groups[proj]:
-            out.append(f"| `{v}` | {d} | `{f}` |")
+            out.append(f"| `{v}` | {d} | {f} |")
         out.append("")
     out.append(END)
     text = "\n".join(out)

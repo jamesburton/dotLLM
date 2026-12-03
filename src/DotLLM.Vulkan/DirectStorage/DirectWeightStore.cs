@@ -24,7 +24,7 @@ namespace DotLLM.Vulkan.DirectStorage;
 /// cannot be created. The caller then stages as before. Reads are asynchronous; <see cref="WaitAll"/> (called by
 /// <see cref="VulkanStagingBuffer"/> at the end of each load) blocks until every read landed, and a failed read throws there.
 /// </para>
-/// <para>Opt-in with <c>DOTLLM_VULKAN_DIRECT_STORAGE=1</c> until the A/B on the shipping models has been recorded in #1304.</para>
+/// <para>Default on Windows UMA when <c>dstorage.dll</c> is present (#1994); see <see cref="EnabledFor"/>.</para>
 /// </remarks>
 internal sealed unsafe class DirectWeightStore : IDisposable
 {
@@ -46,9 +46,35 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     internal static int StagingMiB { get; } =
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VULKAN_DS_STAGING_MIB"), out int v) && v is >= 4 and <= 2048 ? v : 64;
 
-    /// <summary>True when <c>DOTLLM_VULKAN_DIRECT_STORAGE=1</c>. Read per call (tests toggle it).</summary>
-    internal static bool Enabled =>
-        string.Equals(Environment.GetEnvironmentVariable("DOTLLM_VULKAN_DIRECT_STORAGE"), "1", StringComparison.Ordinal);
+    /// <summary>dstorage.dll found (cached: the per-tensor gate must be cheap).</summary>
+    private static readonly Lazy<bool> s_dllAvailable = new(DirectStorageInstaller.IsAvailable);
+
+    /// <summary>
+    /// Whether the DirectStorage tier runs for <paramref name="device"/> (#1994). <c>DOTLLM_VULKAN_DIRECT_STORAGE</c>: <c>0</c> = never,
+    /// <c>1</c> = always (any device, DLL permitting), unset = <b>on for an integrated (UMA) device on Windows when <c>dstorage.dll</c> is
+    /// present</b>. Discrete GPUs keep staging by default (their weights must reach VRAM anyway). Read per call (tests toggle it).
+    /// </summary>
+    internal static bool EnabledFor(VulkanDevice device)
+        => Decide(Environment.GetEnvironmentVariable("DOTLLM_VULKAN_DIRECT_STORAGE"), OperatingSystem.IsWindows(),
+            device.PhysicalDeviceTypeValue == VkPhysicalDeviceType.IntegratedGpu, s_dllAvailable.Value);
+
+    /// <summary>The pure tri-state decision behind <see cref="EnabledFor"/> (testable without a device).</summary>
+    internal static bool Decide(string? env, bool windows, bool integrated, bool dllPresent)
+    {
+        if (string.Equals(env, "0", StringComparison.Ordinal)) return false;
+        if (string.Equals(env, "1", StringComparison.Ordinal)) return true;
+        return windows && integrated && dllPresent;
+    }
+
+    /// <summary>True when the default would apply but for a missing DLL: Windows, integrated device, tier not switched off.</summary>
+    internal static bool WouldBeDefaultButDllMissing(VulkanDevice device)
+    {
+        string? v = Environment.GetEnvironmentVariable("DOTLLM_VULKAN_DIRECT_STORAGE");
+        if (v is "0" or "1") return false;
+        return OperatingSystem.IsWindows()
+            && device.PhysicalDeviceTypeValue == VkPhysicalDeviceType.IntegratedGpu
+            && DirectStorageInstaller.IsSupportedPlatform && !s_dllAvailable.Value;
+    }
 
     private static readonly object s_lock = new();
     private static readonly Dictionary<VulkanDevice, DirectWeightStore> s_byDevice = [];
@@ -100,18 +126,71 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         public required VulkanDevice.Buffer Slab;
         public long Used;
         public bool Dedicated;
+        public bool Scratch;
+
+        /// <summary>Drops the D3D12 heap + resource (idempotent). Vulkan's import holds its own reference to the allocation.</summary>
+        public void ReleaseD3d()
+        {
+            nint r = Resource, h = D3dHeap;
+            if (h != 0) Interlocked.Decrement(ref s_liveD3dHeaps);
+            Resource = 0;
+            D3dHeap = 0;
+            ComVtbl.Release(r);
+            ComVtbl.Release(h);
+        }
     }
+
+    private static int s_liveD3dHeaps;
+
+    /// <summary>D3D12 heap objects currently held by any store (created minus released). Tests and diagnostics.</summary>
+    internal static int LiveD3d12Heaps => Volatile.Read(ref s_liveD3dHeaps);
+
+    /// <summary>
+    /// D3D12 "local" usage fraction (of the DXGI budget) that DirectStorage heaps may not push the process past,
+    /// <c>DOTLLM_VULKAN_DS_BUDGET_PCT</c> (default 75). Measured on Strix Halo (#2044): the device is removed at
+    /// ~85 GiB of a 101 GiB budget (84%), so the margin is deliberately generous.
+    /// </summary>
+    internal static double BudgetFraction { get; } =
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VULKAN_DS_BUDGET_PCT"), out int pct) && pct is >= 10 and <= 100 ? pct / 100.0 : 0.75;
+
+    /// <summary>
+    /// Retire window, <c>DOTLLM_VULKAN_DS_RETIRE_MIB</c> (default 2048, range 64..65536): once this many bytes of reads were enqueued since
+    /// the last drain, the next heap first drains and releases the D3D12 side of the finished dedicated heaps (#2044).
+    /// </summary>
+    internal static long RetireEveryBytes { get; } =
+        (long.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VULKAN_DS_RETIRE_MIB"), out long rm) && rm is >= 64 and <= 65536 ? rm : 2048) << 20;
+
+    /// <summary>
+    /// The admission rule (#2044), pure so it is testable without a device: may a heap of <paramref name="heapBytes"/> be created
+    /// given D3D12's <paramref name="currentUsage"/> and <paramref name="budget"/>? While a heap is live on both sides (the D3D12
+    /// heap and the Vulkan import of it are each charged) it costs <b>twice</b> its size, so the projection is
+    /// <c>usage + 2 x heap</c>. An unknown budget (0) admits.
+    /// </summary>
+    internal static bool AdmitHeap(long currentUsage, long budget, long heapBytes, double fraction)
+        => budget <= 0 || currentUsage + 2 * heapBytes <= (long)(budget * fraction);
+
+    /// <summary>This store's retire window (bytes); starts at <see cref="RetireEveryBytes"/>. Tests shrink it so the mid-load retire runs on small data.</summary>
+    internal long RetireWindowBytes { get; set; } = RetireEveryBytes;
 
     private readonly VulkanDevice _device;
     private readonly Dictionary<string, nint> _files = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<Heap> _heaps = [];
     private nint _d3dDevice;
+    private nint _adapter;
     private nint _fence;
     private nint _event;
     private ulong _fenceValue;
     private nint _dsFactory;
     private nint _dsQueue;
+
+    // Transient loads (#2082) use their OWN queue and fence: waiting for a one-tensor read must not drain the persistent queue, whose big reads would
+    // otherwise be serialized with the host 96 times (measured: +600 ms of a 2.9 s Bonsai 2.5 load with a shared queue).
+    private nint _dsQueueT;
+    private nint _fenceT;
+    private nint _eventT;
+    private ulong _fenceValueT;
     private int _pendingRequests;
+    private long _inflightBytes;
     private bool _disposed;
 
     /// <summary>Why the store is unusable on this device (empty when usable).</summary>
@@ -146,6 +225,8 @@ internal sealed unsafe class DirectWeightStore : IDisposable
                 {
                     hr = D3dNative.D3D12CreateDevice(adapter, D3dNative.D3D_FEATURE_LEVEL_11_0, D3dNative.IidD3D12Device, out _d3dDevice);
                     if (hr < 0) { FailureReason = $"D3D12CreateDevice(0x{hr:X8})"; return; }
+                    _adapter = adapter; // kept for QueryVideoMemoryInfo; released in ReleaseDevice
+                    adapter = 0;
                 }
                 finally { ComVtbl.Release(adapter); }
             }
@@ -174,12 +255,26 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         if (s_getFactory != null) return true;
         string? found = DirectStorageInstaller.FindDll();
         nint module = 0;
-        // dstorage.dll resolves dstoragecore.dll through the default search path, not its own folder, so a copy outside
-        // the app directory needs the core module loaded first (DStorageGetFactory returns E_NOTIMPL otherwise).
+        // Full path, restricted search (own folder + System32): a dstorage.dll in the CWD or on PATH is never loaded.
+        // dstorage.dll does NOT import dstoragecore.dll: it LoadLibrary's it by bare name at DStorageGetFactory time, with the default search
+        // order. For a pair outside the application directory (the install dir after the NuGet fetch, DOTLLM_DIRECTSTORAGE_DIR) that fails and the
+        // factory returns E_NOTIMPL (0x80004001), so every tensor is declined (#1994 regression of the LoadLibraryEx change). Load the core by
+        // FULL PATH first, from the same directory: the later bare-name load then resolves to this already-mapped module, and no CWD/PATH search runs.
+        if (found is not null && !DirectStorageInstaller.PairVersionsMatch(Path.GetDirectoryName(found)!))
+        {
+            why = "dstorage_pair_version_mismatch";
+            return false;
+        }
         if (found is not null)
-            _ = NativeLibrary.TryLoad(Path.Combine(Path.GetDirectoryName(found)!, "dstoragecore.dll"), out _);
-        if (!(found is not null && NativeLibrary.TryLoad(found, out module))
-            && !NativeLibrary.TryLoad("dstorage.dll", out module))
+        {
+            string core = Path.Combine(Path.GetDirectoryName(found)!, "dstoragecore.dll");
+            if (!DirectStorageInstaller.TryLoad(core, out _))
+            {
+                why = "dstoragecore.dll_not_loadable";
+                return false;
+            }
+        }
+        if (found is null || !DirectStorageInstaller.TryLoad(found, out module))
         {
             why = "dstorage.dll_not_found";
             return false;
@@ -201,7 +296,156 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     /// <param name="srcPtr">Address of the tensor inside an open <see cref="GgufFile"/>'s mapping.</param>
     /// <param name="bytes">Tensor size in bytes (as stored in the file).</param>
     /// <param name="buf">The tensor's device buffer; its size is <paramref name="bytes"/> rounded up to a uint.</param>
-    internal bool TryLoad(nint srcPtr, long bytes, out VulkanDevice.Buffer? buf)
+    internal bool TryLoad(nint srcPtr, long bytes, out VulkanDevice.Buffer? buf) => TryLoadCore(srcPtr, bytes, transient: false, out buf);
+
+    /// <summary>
+    /// Loads a small tensor into a TRANSIENT sub-buffer of the store's reusable scratch heap and waits for the read on the transient queue only, so the caller
+    /// can run a device kernel on it straight away. Hand the buffer back to <see cref="ReleaseTransient"/> before the next transient load (the scratch heap
+    /// is reused; it is freed at <see cref="Seal"/>). Not counted in <see cref="LoadedTensorCount"/>. Used to narrow GDN gates on the device (#2082).
+    /// </summary>
+    internal bool TryLoadTransient(nint srcPtr, long bytes, out VulkanDevice.Buffer? buf) => TryLoadCore(srcPtr, bytes, transient: true, out buf);
+
+    /// <summary>
+    /// A plain device-local buffer carved from the open DirectStorage slabs (first fit, else a fresh slab): no read is enqueued. The narrowed GDN gates (#2082)
+    /// take the room the F32 originals would have occupied instead of opening a separate allocation next to slabs whose slack is already paid for.
+    /// Null when the store is unusable, or the buffer would not fit a slab.
+    /// </summary>
+    internal VulkanDevice.Buffer? TryAllocateInSlab(long bytes)
+    {
+        if (_disposed || Failed || bytes <= 0) return null;
+        long padded = (bytes + 3) & ~3L;
+        if (padded >= DedicatedThresholdBytes) return null;
+        var sub = Place(padded, out _);
+        return sub?.Buffer;
+    }
+
+    /// <summary>
+    /// Loads SEVERAL small tensors into transient sub-buffers of one scratch heap, enqueues every read, and waits ONCE on the transient queue
+    /// (one drain for the whole batch instead of one per tensor). All or nothing: false (nothing kept) if any tensor cannot be placed or read.
+    /// Hand every buffer back with <see cref="ReleaseTransientBatch"/>; the heap is freed then, so the peak is the batch's total bytes.
+    /// </summary>
+    internal bool TryLoadTransientBatch(IReadOnlyList<(nint Src, long Bytes)> items, out List<VulkanDevice.Buffer> buffers)
+    {
+        buffers = [];
+        if (_disposed || Failed || items.Count == 0) return false;
+        long total = 0;
+        foreach (var (_, bytes) in items) total += AlignUp((bytes + 3) & ~3L, 256) + 256;
+        if (total >= (long)_device.MaxStorageBufferRange) return Decline("batch_too_large");
+        if (!EnsureTransientQueue(out string tWhy)) return Decline(tWhy);
+
+        var planned = new List<(long FileOffset, nint DsFile, long Bytes, long Padded)>();
+        try
+        {
+            foreach (var (src, bytes) in items)
+            {
+                if (!GgufFile.TryResolveFileRange(src, bytes, out string path, out long fileOffset)) return Decline("not_file_backed");
+                if (!_files.TryGetValue(path, out nint dsFile))
+                {
+                    int hr = DStorageNative.OpenFile(_dsFactory, path, out dsFile);
+                    if (hr < 0) return Decline($"OpenFile(0x{hr:X8})");
+                    _files[path] = dsFile;
+                }
+                planned.Add((fileOffset, dsFile, bytes, (bytes + 3) & ~3L));
+            }
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
+        {
+            FailureReason = e.Message;
+            return Decline("store_unavailable");
+        }
+
+        // A dedicated batch heap sized for the whole batch (replaces any scratch heap; freed again by ReleaseTransientBatch).
+        if (_scratch is not null)
+        {
+            var old = _scratch;
+            _scratch = null;
+            _heaps.Remove(old);
+            old.ReleaseD3d();
+            old.Slab.ReleaseSlabRef();
+        }
+        var heap = OpenHeap(AlignUp(total, HeapAlignment), dedicated: false, out string why);
+        if (heap is null) return Decline(why);
+        heap.Scratch = true;
+        _scratch = heap;
+        heap.Used = 0;
+
+        // Carve EVERY sub-buffer first: a carve failure then leaves no read queued into a heap that is about to be freed.
+        var offsets = new long[planned.Count];
+        for (int i = 0; i < planned.Count; i++)
+        {
+            var carved = CarveSubBuffer(heap, planned[i].Padded, out why);
+            if (carved is null)
+            {
+                ReleaseTransientBatch(buffers);
+                buffers = [];
+                return Decline("batch carve failed: " + why);
+            }
+            buffers.Add(carved.Value.Item2);
+            offsets[i] = carved.Value.Item3;
+        }
+
+        try
+        {
+            for (int i = 0; i < planned.Count; i++)
+            {
+                long remaining = planned[i].Bytes, fileCursor = planned[i].FileOffset, destCursor = offsets[i];
+                while (remaining > 0)
+                {
+                    uint chunk = (uint)Math.Min(remaining, RequestBytes);
+                    DStorageNative.EnqueueRequest(_dsQueueT, new DStorageNative.Request
+                    {
+                        OptionsWord0 = 0,
+                        OptionsWord1 = 2,
+                        SourceFile = planned[i].DsFile,
+                        SourceOffset = (ulong)fileCursor,
+                        SourceSize = chunk,
+                        DestResource = heap.Resource,
+                        DestOffset = (ulong)destCursor,
+                        DestSize = chunk,
+                        UncompressedSize = chunk,
+                    });
+                    remaining -= chunk;
+                    fileCursor += chunk;
+                    destCursor += chunk;
+                }
+                if ((i & 31) == 31) { DStorageNative.Submit(_dsQueueT); WaitTransient(); }   // bound the pending requests by the queue capacity
+            }
+            DStorageNative.Submit(_dsQueueT);
+            WaitTransient();
+        }
+        catch
+        {
+            // Reads may still be queued into this heap: submit and wait them out before it is freed.
+            try { DStorageNative.Submit(_dsQueueT); WaitTransient(); } catch { /* the original failure is the one to report */ }
+            ReleaseTransientBatch(buffers);
+            buffers = [];
+            throw;
+        }
+        LastFallbackReason = string.Empty;
+        return true;
+    }
+
+    /// <summary>Frees the buffers of <see cref="TryLoadTransientBatch"/> and the batch heap behind them.</summary>
+    internal void ReleaseTransientBatch(List<VulkanDevice.Buffer> buffers)
+    {
+        foreach (var b in buffers) b.Dispose();
+        buffers.Clear();
+        if (_scratch is { } h)
+        {
+            _scratch = null;
+            _heaps.Remove(h);
+            h.ReleaseD3d();
+            h.Slab.ReleaseSlabRef();
+        }
+    }
+
+    /// <summary>Frees a buffer from <see cref="TryLoadTransient"/> and its heap (immediately; this store's reference is dropped too).</summary>
+    internal void ReleaseTransient(VulkanDevice.Buffer buf)
+    {
+        buf.Dispose();                       // drops the sub-buffer's slab reference; the scratch heap itself stays for the next transient load
+    }
+
+    private bool TryLoadCore(nint srcPtr, long bytes, bool transient, out VulkanDevice.Buffer? buf)
     {
         buf = null;
         if (_disposed || Failed) return Decline("store_unavailable");
@@ -228,9 +472,18 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         }
 
         // Place it: a dedicated, exactly-sized heap for big tensors; otherwise first fit in the open slab.
-        var sub = Place(padded, out string placeWhy);
+        var sub = transient ? PlaceTransient(padded, out string placeWhy) : Place(padded, out placeWhy);
         if (sub is null) return Decline(placeWhy);
         var (heap, subBuffer, offset) = sub.Value;
+
+        nint queue = _dsQueue;
+        if (transient && !EnsureTransientQueue(out string tWhy))
+        {
+            buf = null;
+            subBuffer.Dispose();
+            return Decline(tWhy);
+        }
+        if (transient) queue = _dsQueueT;
 
         // Pending requests are bounded by the queue capacity: drain before it fills.
         long remaining = bytes;
@@ -238,7 +491,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         long destCursor = offset;
         while (remaining > 0)
         {
-            if (_pendingRequests >= MaxPendingRequests) DrainQueue();
+            if (!transient && _pendingRequests >= MaxPendingRequests) DrainQueue();
             uint chunk = (uint)Math.Min(remaining, RequestBytes);
             var req = new DStorageNative.Request
             {
@@ -252,19 +505,76 @@ internal sealed unsafe class DirectWeightStore : IDisposable
                 DestSize = chunk,
                 UncompressedSize = chunk,
             };
-            DStorageNative.EnqueueRequest(_dsQueue, req);
-            _pendingRequests++;
+            DStorageNative.EnqueueRequest(queue, req);
+            if (!transient)
+            {
+                _pendingRequests++;
+                _inflightBytes += chunk;
+            }
             remaining -= chunk;
             fileCursor += chunk;
             destCursor += chunk;
         }
-        DStorageNative.Submit(_dsQueue);
+        DStorageNative.Submit(queue);
+        if (s_trace && D3dNative.GetDeviceRemovedReason(_d3dDevice) != 0)
+            Console.Error.WriteLine($"[ds-mem] DEVICE REMOVED right after enqueue of {bytes >> 20} MiB: {Diagnose()}");
+
+        if (transient)
+        {
+            try { WaitTransient(); }         // the caller reads it on the device right away; waits on the transient queue only
+            catch
+            {
+                ReleaseTransient(subBuffer); // a failed read must not leak the sub-buffer or its heap
+                throw;
+            }
+            LastFallbackReason = string.Empty;
+            buf = subBuffer;
+            return true;
+        }
 
         LoadedTensorCount++;
         LoadedBytes += bytes;
         LastFallbackReason = string.Empty;
         buf = subBuffer;
         return true;
+    }
+
+    private bool EnsureTransientQueue(out string why)
+    {
+        why = string.Empty;
+        if (_dsQueueT != 0) return true;
+        if (!EnsureSession(out why)) return false;     // the factory
+        int hr = D3dNative.CreateFence(_d3dDevice, out _fenceT);
+        if (hr < 0) { why = $"CreateFence(T)(0x{hr:X8})"; return false; }
+        _eventT = D3dNative.CreateEvent(0, 0, 0, 0);
+        if (_eventT == 0) { why = "CreateEvent(T)"; return false; }
+        var qd = new DStorageNative.QueueDesc { SourceType = 0, Capacity = DStorageNative.MaxQueueCapacity, Priority = 0, Device = _d3dDevice };
+        int qr = DStorageNative.CreateQueue(_dsFactory, qd, out _dsQueueT);
+        if (qr < 0) { why = $"CreateQueue(T)(0x{qr:X8})"; _dsQueueT = 0; return false; }
+        return true;
+    }
+
+    /// <summary>Waits for the reads enqueued on the transient queue only; throws on a failed request like <see cref="WaitAll"/>.</summary>
+    private void WaitTransient()
+    {
+        ulong value = ++_fenceValueT;
+        DStorageNative.EnqueueSignal(_dsQueueT, _fenceT, value);
+        DStorageNative.Submit(_dsQueueT);
+        if (D3dNative.FenceGetCompletedValue(_fenceT) < value)
+        {
+            int hr = D3dNative.FenceSetEventOnCompletion(_fenceT, value, _eventT);
+            if (hr < 0) throw new InvalidOperationException($"DirectStorage transient fence wait failed (0x{hr:X8}).");
+            D3dNative.WaitForSingleObject(_eventT, 0xFFFFFFFF);
+        }
+        byte* record = stackalloc byte[DStorageNative.ErrorRecordSize];
+        new Span<byte>(record, DStorageNative.ErrorRecordSize).Clear();
+        DStorageNative.RetrieveErrorRecord(_dsQueueT, record);
+        uint failures = *(uint*)(record + DStorageNative.ErrorRecordFailureCountOffset);
+        if (failures != 0)
+        {
+            int hr = *(int*)(record + DStorageNative.ErrorRecordHResultOffset);
+            throw new IOException($"DirectStorage failed {failures} transient read request(s); first failure 0x{hr:X8}.");
+        }
     }
 
     private bool Decline(string reason)
@@ -300,6 +610,35 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// ONE reusable scratch heap serves every transient load (one heap creation per load instead of one per tensor: 96 GDN gates of Bonsai 2.5 would
+    /// otherwise each create, import and free a D3D12 heap). Grown (replaced) when a larger tensor arrives; freed at <see cref="Seal"/>. Each load carves a
+    /// fresh sub-buffer at offset 0, so the previous one must have been released (callers load, narrow and release one at a time).
+    /// </summary>
+    private Heap? _scratch;
+
+    private (Heap Heap, VulkanDevice.Buffer Buffer, long Offset)? PlaceTransient(long padded, out string why)
+    {
+        why = string.Empty;
+        if (_scratch is not null && _scratch.Slab.Size < padded)
+        {
+            var old = _scratch;
+            _scratch = null;
+            _heaps.Remove(old);
+            old.ReleaseD3d();
+            old.Slab.ReleaseSlabRef();
+        }
+        if (_scratch is null)
+        {
+            var heap = OpenHeap(AlignUp(padded, HeapAlignment), dedicated: false, out why);
+            if (heap is null) return null;
+            heap.Scratch = true;
+            _scratch = heap;
+        }
+        _scratch.Used = 0;
+        return CarveSubBuffer(_scratch, padded, out why);
+    }
+
     private (Heap Heap, VulkanDevice.Buffer Buffer, long Offset)? Place(long padded, out string why)
     {
         why = string.Empty;
@@ -314,7 +653,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         // keeps the unused bytes - allocated device memory - to a fraction of one slab), then a fresh slab.
         foreach (var open in _heaps)
         {
-            if (open.Dedicated) continue;
+            if (open.Dedicated || open.Scratch) continue;
             var carved = CarveSubBuffer(open, padded, out why);
             if (carved is not null) return carved;
             if (why != "slab_full") return null;
@@ -369,6 +708,8 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     private Heap? OpenHeap(long bytes, bool dedicated, out string why)
     {
         why = string.Empty;
+        if (_inflightBytes >= RetireWindowBytes) DrainAndRetire();
+        if (!AdmitAgainstBudget(bytes, out why)) return null;
         var desc = new D3dNative.HeapDesc
         {
             SizeInBytes = (ulong)bytes,
@@ -377,28 +718,24 @@ internal sealed unsafe class DirectWeightStore : IDisposable
             Flags = D3dNative.HeapFlagShared | D3dNative.HeapFlagAllowOnlyBuffers,
         };
         int hr = D3dNative.CreateHeap(_d3dDevice, desc, out nint d3dHeap);
-        if (hr < 0) { why = $"CreateHeap(0x{hr:X8})"; return null; }
+        if (hr < 0) { why = $"CreateHeap(0x{hr:X8}; {Diagnose()})"; return null; }
+        if (s_trace && (_heaps.Count & 15) == 0) Console.Error.WriteLine($"[ds-mem] heaps={_heaps.Count} +{bytes >> 20} MiB; {Diagnose()}");
 
         nint resource = 0, sharedHandle = 0;
         VulkanDevice.Buffer? slab = null;
         try
         {
             hr = D3dNative.CreateBufferResource(_d3dDevice, d3dHeap, 0, (ulong)bytes, out resource);
-            if (hr < 0) { why = $"CreatePlacedResource(0x{hr:X8})"; return null; }
+            if (hr < 0) { why = $"CreatePlacedResource(0x{hr:X8}; {Diagnose()})"; return null; }
             hr = D3dNative.CreateSharedHandle(_d3dDevice, d3dHeap, out sharedHandle);
             if (hr < 0) { why = $"CreateSharedHandle(0x{hr:X8})"; return null; }
-
             slab = _device.TryImportD3D12Heap(sharedHandle, bytes, out why);
             if (slab is null) return null;
 
-            nint capturedHeap = d3dHeap, capturedResource = resource;
-            slab.FreeHook = () =>
-            {
-                ComVtbl.Release(capturedResource);
-                ComVtbl.Release(capturedHeap);
-            };
+            Interlocked.Increment(ref s_liveD3dHeaps);
             slab.AddSlabRef(); // this store's reference, released by Seal / Dispose
             var heap = new Heap { D3dHeap = d3dHeap, Resource = resource, Slab = slab, Dedicated = dedicated };
+            slab.FreeHook = heap.ReleaseD3d; // no-op when the heap was already retired after its reads landed
             _heaps.Add(heap);
             d3dHeap = 0;
             resource = 0;
@@ -415,7 +752,52 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         }
     }
 
+    private static readonly bool s_trace = Environment.GetEnvironmentVariable("DOTLLM_VULKAN_MEM_TRACE") == "1";
+
+    /// <summary>D3D12's current "local" usage of this process on the adapter (bytes), 0 when unknown. Tests and diagnostics.</summary>
+    internal long D3d12LocalUsageBytes()
+        => _adapter != 0 && D3dNative.QueryVideoMemoryInfo(_adapter, false, out var i) >= 0 ? (long)i.CurrentUsage : 0;
+
+    /// <summary>"removed=0x.. local usage/budget MiB, nonlocal usage/budget MiB, ds-live MiB": what D3D12 itself thinks (diagnostics).</summary>
+    internal string Diagnose()
+    {
+        if (_d3dDevice == 0 || _adapter == 0) return "no_device";
+        int removed = D3dNative.GetDeviceRemovedReason(_d3dDevice);
+        int lhr = D3dNative.QueryVideoMemoryInfo(_adapter, false, out var l);
+        string local = lhr >= 0 ? $"local {l.CurrentUsage >> 20}/{l.Budget >> 20} MiB (avail-for-reservation {l.AvailableForReservation >> 20})" : $"local n/a(0x{lhr:X8})";
+        int nhr = D3dNative.QueryVideoMemoryInfo(_adapter, true, out var n);
+        string non = nhr >= 0 ? $"nonlocal {n.CurrentUsage >> 20}/{n.Budget >> 20} MiB" : $"nonlocal n/a(0x{nhr:X8})";
+        D3dNative.GetAdapterMemory(_adapter, out long ded, out long shr);
+        return $"removed=0x{removed:X8}, adapter dedicated {ded >> 20} MiB shared {shr >> 20} MiB, {local}, {non}, heaps={_heaps.Count}, ds_loaded={LoadedBytes >> 20} MiB";
+    }
+
+    /// <summary>Checks D3D12's own usage/budget (what the OS acts on) before a heap is created; retires finished heaps once if over.</summary>
+    private bool AdmitAgainstBudget(long bytes, out string why)
+    {
+        why = string.Empty;
+        if (_adapter == 0 || D3dNative.QueryVideoMemoryInfo(_adapter, false, out var info) < 0) return true;
+        if (AdmitHeap((long)info.CurrentUsage, (long)info.Budget, bytes, BudgetFraction)) return true;
+        DrainAndRetire(); // finished heaps give back their D3D12-side charge
+        if (D3dNative.QueryVideoMemoryInfo(_adapter, false, out info) < 0
+            || AdmitHeap((long)info.CurrentUsage, (long)info.Budget, bytes, BudgetFraction)) return true;
+        why = $"d3d12_budget(usage {info.CurrentUsage >> 20} MiB + 2 x {bytes >> 20} MiB exceeds {(int)(BudgetFraction * 100)}% of {info.Budget >> 20} MiB)";
+        // No per-store warning here: the declined tensors are counted in the model ledger and VulkanModelLoader prints ONE warning per load (#2044).
+        return false;
+    }
+
     private static long AlignUp(long value, long alignment) => (value + alignment - 1) / alignment * alignment;
+
+    /// <summary>
+    /// Waits for every enqueued read, then drops the D3D12 side (heap + resource) of every dedicated heap: its reads have landed and
+    /// Vulkan's import keeps the allocation alive, so the second charge (#2044: D3D12 and Vulkan each count a shared heap) goes away.
+    /// Only called between tensors, never while a tensor's requests are still being enqueued. Open slabs stay until <see cref="Seal"/>.
+    /// </summary>
+    private void DrainAndRetire()
+    {
+        WaitAll();
+        foreach (var h in _heaps)
+            if (h.Dedicated) h.ReleaseD3d();   // the transient scratch heap is deliberately kept: it is reused until Seal
+    }
 
     private void DrainQueue()
     {
@@ -440,6 +822,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
             D3dNative.WaitForSingleObject(_event, 0xFFFFFFFF);
         }
         _pendingRequests = 0;
+        _inflightBytes = 0;
 
         byte* record = stackalloc byte[DStorageNative.ErrorRecordSize];
         new Span<byte>(record, DStorageNative.ErrorRecordSize).Clear();
@@ -466,18 +849,27 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     /// </summary>
     internal void Seal()
     {
-        try { WaitAll(); }
+        try
+        {
+            WaitAll();
+            foreach (var h in _heaps) h.ReleaseD3d(); // every read landed; Vulkan owns the memory from here
+            if (s_trace) Console.Error.WriteLine($"[ds-mem] seal: {Diagnose()}");
+        }
         finally
         {
             foreach (var f in _files.Values) DStorageNative.CloseFile(f);
             _files.Clear();
             DStorageNative.CloseQueue(_dsQueue);
             _dsQueue = 0;
+            if (_dsQueueT != 0) { DStorageNative.CloseQueue(_dsQueueT); _dsQueueT = 0; }
+            if (_eventT != 0) { D3dNative.CloseHandle(_eventT); _eventT = 0; }
+            ComVtbl.Release(_fenceT); _fenceT = 0;
             ComVtbl.Release(_dsFactory);
             _dsFactory = 0;
             _pendingRequests = 0;
             foreach (var h in _heaps) h.Slab.ReleaseSlabRef();
             _heaps.Clear();
+            _scratch = null;
         }
     }
 
@@ -486,6 +878,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         if (_event != 0) { D3dNative.CloseHandle(_event); _event = 0; }
         ComVtbl.Release(_fence); _fence = 0;
         ComVtbl.Release(_d3dDevice); _d3dDevice = 0;
+        ComVtbl.Release(_adapter); _adapter = 0;
     }
 
     /// <inheritdoc/>

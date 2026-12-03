@@ -21,6 +21,33 @@ tag always agree.
 
 The tray reads `https://api.github.com/repos/jamesburton/dotLLM/releases` by default ([TRAY.md](TRAY.md)).
 
+## Flaky tests: retry failed tests once (#2052)
+
+`dev-version` needs `build`, `unit-tests` and `integration-tests` to be green, so an unretried flaky test used to mean no
+`v0.3.0-dev.N` release and no NuGet push for that SHA (7 of 75 dev pushes in two weeks). Policy (chosen 2026-11-27): **every
+`dotnet test` step in `ci.yml` (unit, chunk-cache client, the AVX-off and `DOTLLM_CPU_ISA` legs, and integration) runs through
+`scripts/ci/test-retry.py`, which retries failed tests once**, on PR runs as well as `dev` pushes. The one exception is the
+deterministic `.spv` freshness check, which greps its own `dotnet test` output and is not a flake candidate.
+
+- **Mechanism.** The test projects are xUnit v2 on VSTest, so there is no Microsoft.Testing.Platform retry extension. The script runs
+  `dotnet test` with the TRX logger, parses the failed tests from the TRX, and reruns only those (`--no-build`, original `--filter`
+  AND-ed with the failed set). Failed tests are identified by **method**, not by display name, so every case of a failed xUnit
+  Theory reruns (a name diff keeping the `(arg: ...)` suffix drops Theory cases). The retry only counts if each first-attempt
+  failure appears as *Passed* in the retry's TRX, so a filter that matches nothing (exit 0, "no test matches") cannot fake a pass.
+- **Host crash / abort / hang** (e.g. #2050) cannot be filtered by name, so the **whole project** is rerun once.
+- **Never retried:** build/restore failures, release/publish steps, and any run with more than 30 failed methods (a regression, not
+  a flake). One retry only; a test that fails twice fails the job, and `dev-version`'s `needs:` is unchanged.
+- **Visibility.** Each retry is logged with test names and the first-attempt failure message, raises a `::warning` annotation, and
+  adds a section to the job summary headed "PASSED ON RETRY" (or "FAILED AFTER RETRY"). Names matching `scripts/ci/known-flakes.tsv`
+  link to their tracking issue (#1985, #2049, #2050, #2051, #1696, #1737); add a line there (one `Class\.Method` per row) when a
+  new flake is filed. On a host crash, which names no test, the patterns are matched against the crash output instead (#2050's
+  `CountdownEvent` underflow). The link list never influences whether a test is retried.
+- **Diagnostics (#2055).** Runs use `--blame-crash`; the TRX files of both attempts and any crash sequence/dump are uploaded as
+  the `test-results-unit` / `test-results-integration` artifact when the job fails **or a retry rescued it** (the script sets
+  `TEST_RETRIED`), so a flake's first-attempt evidence survives a green run. The unit job's limit is 60 min (about 27 normally) so a
+  hang plus a whole-project retry fits.
+- A green run with a "passed on retry" banner is a signal to fix or track the flake, not to ignore it.
+
 ## Verifying a download
 
 These builds are **not Authenticode-signed**, so Windows SmartScreen will show "unrecognized app". What is published instead:
@@ -73,7 +100,24 @@ repo variable names: `CHUNKCACHE_TOOL_PACKAGE_ID` (the tool; also renames the pa
 `DOTLLM_TOOL_PACKAGE_ID`. Every push to `dev` creates a `0.3.0-dev.<n>` prerelease and publishes each package whose variable is
 set, so set the variables only once the PRs are merged. Run it with `dnx dotllm-chunkcache --prerelease -- mcp --help`.
 The tool bundles the MIT client, so its nupkg carries the client licence at `THIRD-PARTY-NOTICES/DotLLM.ChunkCache.Client/LICENSE`
-and the repository `NOTICE` (the client is the repository's one MIT exception). Other bundled dependencies' notices: #1964.
+and the repository `NOTICE` (the client is the repository's one MIT exception).
+
+**Third-party notices (#1964).** Every shipped executable carries a generated `THIRD-PARTY-NOTICES.txt`: the `dotllm` and
+`chunkcache` tool packages (in `tools/<tfm>/any/`), and the single-file, AOT and tray release archives (beside the executable;
+the tray's as `THIRD-PARTY-NOTICES-tray.txt`). `build/ThirdPartyNotices.targets`, imported by those three projects, writes it at
+publish time (a tool pack runs publish) from the NuGet packages actually copied into the output, each with its licence text
+and any notice files it ships, plus, for a self-contained publish, the .NET runtime packs' `LICENSE` and `THIRD-PARTY-NOTICES`.
+It is generated, not checked in, so a dependency bump cannot leave it stale. The build fails for a package whose licence it
+cannot reproduce: an expression other than MIT or Apache-2.0 with no licence file in the package. Add that licence's text
+under `build/licenses/` and map it in the targets. Library packages reference their dependencies rather than bundling them,
+so they carry no notices file. DirectStorage is not redistributed (`DotLLMBundleDirectStorage=false` in `release.yml`).
+
+Code ported or copied INTO dotLLM's own assemblies and kernels (`ptx/`, `spv/`) is not a package, so no generated list can
+find it: the repository `NOTICE` covers it, with the MIT licences of llama.cpp / ggml (including the PrismML fork) and
+tiktoken. `NOTICE` is packed into every nupkg (root `Directory.Build.props`), copied into every release archive, and appended
+to every generated `THIRD-PARTY-NOTICES.txt`. When porting from another upstream, add it to `NOTICE` with its licence. CI's
+Release build job packs both tools and publishes one self-contained CLI, so a notices failure shows on the PR, not first on the
+post-merge dev release.
 
 Availability checked on nuget.org on 2026-10-05:
 

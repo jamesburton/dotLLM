@@ -99,16 +99,34 @@ public static class LoraEndpoints
     /// Resolves a <c>lora_adapter</c> request field against the server's
     /// registry. Returns <c>null</c> when the field is unset or empty;
     /// throws <see cref="LoraAdapterNotFoundException"/> with the available
-    /// names when the requested adapter is unknown.
+    /// names when the requested adapter is unknown, and
+    /// <see cref="DotLLM.Core.Lora.LoraNotSupportedException"/> when the loaded model cannot apply adapters (#2108).
     /// </summary>
     public static ILoraAdapter? Resolve(string? loraAdapterName, ServerState state)
     {
+        // A model served as "base + adapter" (#2111) applies its adapter to every request, and takes no other: stacking a request adapter on top
+        // would be an undefined combination, and ignoring it would silently answer with something else than was asked for.
+        if (state.Generator?.DefaultAdapter is not null)
+        {
+            // Null: the adapter is NOT passed per request. The generator of this model applies its own DefaultAdapter on every path (chat, completions,
+            // Messages, Ollama, ...), so a request that raced a model swap can never carry this model's adapter object onto another model.
+            if (string.IsNullOrWhiteSpace(loraAdapterName)) return null;
+            throw new LoraAdapterNotFoundException(
+                $"Model '{state.Options.ModelId}' is a LoRA adapter variant ('{state.Options.VariantSpec}'): it already applies its adapter to every request " +
+                "and takes no per-request lora_adapter. Remove the field, or request the stock model for another adapter.");
+        }
+
         if (string.IsNullOrWhiteSpace(loraAdapterName))
             return null;
 
         var registry = state.LoraRegistry;
         var adapter = registry?.Get(loraAdapterName);
-        if (adapter is not null) return adapter;
+        if (adapter is not null)
+        {
+            // A model that does not apply adapters must refuse here (HTTP 400 lora_not_supported), never run the base model (#2108).
+            DotLLM.Core.Lora.LoraAdmission.EnsureSupported(state.Model, adapter);
+            return adapter;
+        }
 
         var available = registry?.List() ?? Array.Empty<string>();
         string availableStr = available.Count == 0

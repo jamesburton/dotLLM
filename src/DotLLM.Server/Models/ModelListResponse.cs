@@ -64,6 +64,22 @@ public sealed record ModelInfoDto
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ModelMetaDto? Meta { get; init; }
 
+    /// <summary>
+    /// The model-variants-index tag this model is (e.g. <c>abliterated</c>, <c>abliterated:kelsey</c>, #2105): from the download sidecar, or a
+    /// profile's <c>variant</c>. Omitted for a stock model.
+    /// </summary>
+    [JsonPropertyName("variant")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Variant { get; init; }
+
+    /// <summary>
+    /// For a model that is the stock base plus a LoRA adapter (#2111): <c>repo/file</c> of the adapter, applied at runtime to every request of this
+    /// model id and never to the stock base's id. Omitted otherwise.
+    /// </summary>
+    [JsonPropertyName("variant_adapter")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? VariantAdapter { get; init; }
+
     /// <summary>The device this model runs on (<c>cpu</c>, <c>vulkan</c>, <c>gpu:0</c>; the resolved one for <c>auto</c>) (#1822). Omitted when not loaded.</summary>
     [JsonPropertyName("device")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

@@ -121,6 +121,8 @@ public class QuantFormatTests
             ["Q5_0"] = QuantFormat.Q5_0BlockBytes, ["Q5_1"] = QuantFormat.Q5_1BlockBytes,
             ["Q8_0"] = QuantFormat.Q8_0BlockBytes, ["Q8_1"] = QuantFormat.Q8_1BlockBytes,
             ["Q2K"] = QuantFormat.Q2_KBlockBytes, ["Q3K"] = QuantFormat.Q3_KBlockBytes,
+            // gen_moe_grouped_iq.py spells K-quants with the underscore (Q3_K_BLOCK_BYTES, #1981).
+            ["Q3_K"] = QuantFormat.Q3_KBlockBytes,
             ["Q4K"] = QuantFormat.Q4_KBlockBytes, ["Q5K"] = QuantFormat.Q5_KBlockBytes,
             ["Q6K"] = QuantFormat.Q6_KBlockBytes, ["Q8K"] = QuantFormat.Q8_KBlockBytes,
             ["IQ1_S"] = QuantFormat.IQ1_SBlockBytes, ["IQ2_XXS"] = QuantFormat.IQ2_XXSBlockBytes,
@@ -136,7 +138,7 @@ public class QuantFormatTests
         {
             ("q8_0", QuantFormat.Q8_0BlockBytes), ("q8_1", QuantFormat.Q8_1BlockBytes),
             ("q5_0", QuantFormat.Q5_0BlockBytes), ("q5_1", QuantFormat.Q5_1BlockBytes),
-            ("q4_0", QuantFormat.Q4_0BlockBytes), ("q4_1", QuantFormat.Q4_1BlockBytes),
+            ("q4_0", QuantFormat.Q4_0BlockBytes), ("q4_1", QuantFormat.Q4_1BlockBytes), ("q2_0", QuantFormat.Q2_0BlockBytes),
             ("iq4_nl", QuantFormat.IQ4_NLBlockBytes), ("mxfp4", QuantFormat.Mxfp4BlockBytes),
             ("iq2_xxs", QuantFormat.IQ2_XXSBlockBytes), ("iq2_xs", QuantFormat.IQ2_XSBlockBytes), ("iq1_m", QuantFormat.IQ1_MBlockBytes),
         };

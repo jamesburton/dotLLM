@@ -105,6 +105,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     /// <summary>Tiering counters on one line (hit rate, SSD bytes, stall split); null when not tiered.</summary>
     public string? ExpertTierSummary => _tier?.Describe();
+    /// <summary>Edge0 (G3, #1981): the strata pack and the FP8 n-gram file the skeleton was opened with; owned, disposed with the model. Null for a stock file.</summary>
+    private DotLLM.Models.Edge0.Edge0Pack? _edge0Pack;
+    private GgufFile? _edge0Ple;
     private readonly Qwen4ExpPleBranch? _ple;
     private readonly VulkanQwen4ExpPleGpu? _pleGpu;
     private readonly int _pleLayer;
@@ -480,7 +483,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     }
 
     private ITensor ForwardChunked(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, VulkanQwen4ExpSequenceState state,
-                                   IKvCache? kvCache, bool lastTokenLogitsOnly, bool allRows, int cap)
+                                   IKvCache? kvCache, bool lastTokenLogitsOnly, bool allRows, int cap, VulkanQwen4ExpMtpState? mtp = null)
     {
         int total = tokenIds.Length;
         bool wantAll = allRows || (!lastTokenLogitsOnly && total <= _allRowLogitsLimit);
@@ -492,7 +495,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             {
                 int n = Math.Min(cap, total - a);
                 var part = ForwardCore(tokenIds.Slice(a, n), positions.Slice(a, n), deviceId, state, kvCache, lastTokenLogitsOnly: !wantAll,
-                    mtp: null, snapRows: 0, allRows: wantAll);
+                    mtp: mtp, snapRows: 0, allRows: wantAll);   // each chunk absorbs into the MTP head as its own batch (carry/seed chain across calls, #2011)
                 if (wantAll)
                 {
                     using (part)
@@ -502,6 +505,15 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             }
         }
         catch { result?.Dispose(); last?.Dispose(); throw; }
+        if (mtp is not null)
+        {
+            // The last chunk's absorb left the captured rows (and the queued seed) indexed within that chunk: rebase them onto the whole call, so
+            // SeedFromCapturedRow / CapturedRowCount mean the same as after a one-shot forward (rows of earlier chunks are not kept and still refuse).
+            int a0 = (total - 1) / cap * cap;
+            mtp.CapturedFirst += a0;
+            mtp.CapturedTotal += a0;
+            if (mtp.PendingSeedRow >= 0) mtp.PendingSeedRow += a0;
+        }
         return wantAll ? result! : last!;
     }
 
@@ -509,8 +521,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                                 IKvCache? kvCache, bool lastTokenLogitsOnly, VulkanQwen4ExpMtpState? mtp = null, int snapRows = 0, bool allRows = false)
     {
         ArgumentNullException.ThrowIfNull(state);
-        if (mtp is null && snapRows == 0 && tokenIds.Length > MaxRowsPerForward && tokenIds.Length == positions.Length)
-            return ForwardChunked(tokenIds, positions, deviceId, state, kvCache, lastTokenLogitsOnly, allRows, MaxRowsPerForward);
+        if (snapRows == 0 && tokenIds.Length > MaxRowsPerForward && tokenIds.Length == positions.Length)
+            return ForwardChunked(tokenIds, positions, deviceId, state, kvCache, lastTokenLogitsOnly, allRows, MaxRowsPerForward, mtp);
         if (snapRows > 0 && !ReferenceEquals(state, _defaultState))
             throw new InvalidOperationException("Row snapshots are only recorded on the model-owned state.");
         VulkanNemotronHKvCache kv;
@@ -796,6 +808,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>Test hook (#885): gated-residual reads recorded on the fused path.</summary>
     internal long GrFusedReads { get; private set; }
 
+    /// <summary>Test hook (Edge0 G3): Edge0 layers recorded on the group-skipping decode path.</summary>
+    internal long Edge0SkipLayersForTest => _core.Edge0SkipLayersCount;
+    internal long Edge0WideDispatchesForTest => _core.Edge0WideDispatches;
+    /// <summary>Test hook: bytes of the Edge0 per-forward scratch (F16 D output + F16 U slab).</summary>
+    internal long Edge0ScratchBytesForTest => _core.Edge0ScratchBytes;
+
     /// <summary>Test hook (#885): decode MoE layers that used the fused scatter + shared-gate add kernel.</summary>
     internal long CombineFusedLayers => _core.Q4CombineFusedLayers;
 
@@ -963,6 +981,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _defaultState.Dispose();
         foreach (var m in _moe) m.Dispose();
         _tier?.Dispose();
+        _edge0Pack?.Dispose();
+        _edge0Ple?.Dispose();
         foreach (var g in _attnGr) g.Dispose();
         foreach (var g in _ffnGr) g.Dispose();
         _headGr.Dispose();

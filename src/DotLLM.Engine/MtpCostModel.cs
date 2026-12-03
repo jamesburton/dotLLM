@@ -89,23 +89,35 @@ public sealed class MtpCostModel
         lock (_lock) return ExpectedTokensLocked(k);
     }
 
-    private double ExpectedTokensLocked(int k)
+    // z > 0 swaps each observed acceptance for its Wilson upper bound (an optimistic estimate that tightens as observations accumulate).
+    private double ExpectedTokensLocked(int k, double z = 0)
     {
-        double prior = PriorLocked();
+        double prior = PriorLocked(z);
         double chain = 1.0, tokens = 1.0;
         for (int i = 1; i <= Math.Min(k, MaxK); i++)
         {
-            chain *= _accN[i] > 0 ? _acc[i] : prior;
+            chain *= _accN[i] > 0 ? AcceptanceLocked(i, z) : prior;
             tokens += chain;
         }
         return tokens;
     }
 
+    /// <summary>Observations after which a position's acceptance EMA stops tightening (its weight floor is <see cref="AcceptanceAlphaFloor"/>).</summary>
+    private const int MaxEffectiveSamples = 33;   // the EMA's weight floor: the Wilson bound stops tightening here
+
+    private double AcceptanceLocked(int i, double z)
+    {
+        double p = _acc[i];
+        if (z <= 0) return p;
+        double n = Math.Min(_accN[i], MaxEffectiveSamples), z2 = z * z;
+        return Math.Min(1.0, (p + z2 / (2 * n) + z * Math.Sqrt(p * (1 - p) / n + z2 / (4 * n * n))) / (1 + z2 / n));
+    }
+
     // A position never observed inherits the observed positions' mean, so a long K that has only run short rounds is not judged on a fixed prior.
-    private double PriorLocked()
+    private double PriorLocked(double z = 0)
     {
         double sum = 0; int n = 0;
-        for (int i = 1; i <= MaxK; i++) if (_accN[i] > 0) { sum += _acc[i]; n++; }
+        for (int i = 1; i <= MaxK; i++) if (_accN[i] > 0) { sum += AcceptanceLocked(i, z); n++; }
         return n > 0 ? sum / n : PriorAcceptance;
     }
 
@@ -161,6 +173,28 @@ public sealed class MtpCostModel
         }
     }
 
+    /// <summary>
+    /// Like <see cref="BestK"/> but with every observed acceptance replaced by its Wilson upper bound at <paramref name="z"/> standard errors: the best
+    /// ms per token MTP could plausibly reach given the evidence so far. A handful of rounds leaves the bound wide, so a request cannot be judged a
+    /// loser on one unlucky stretch of drafts (#2095: 3 of 13 drafts accepted in the first rounds of a run that accepts 64%).
+    /// </summary>
+    public (int K, double MsPerToken) OptimisticBestK(int maxK, double z)
+    {
+        maxK = Math.Clamp(maxK, 1, MaxK);
+        lock (_lock)
+        {
+            int best = maxK; double bestMs = 0;
+            for (int k = 1; k <= maxK; k++)
+            {
+                double c = PredictRoundMsLocked(k);
+                if (c <= 0) continue;
+                double perTok = c / ExpectedTokensLocked(k, z);
+                if (bestMs == 0 || perTok < bestMs) { bestMs = perTok; best = k; }
+            }
+            return (best, bestMs);
+        }
+    }
+
     /// <summary>Predicted ms per generated token at draft length <paramref name="k"/>; 0 when unknown.</summary>
     public double MsPerToken(int k)
     {
@@ -197,6 +231,26 @@ public sealed class MtpRoundController
     public const double FallbackMargin = 0.04;
 
     /// <summary>
+    /// Confidence (standard errors of a Wilson upper bound on each draft position's acceptance) used while the request is young: until its
+    /// <see cref="FallbackWindowRounds"/>-round window is full the fall-back acts on the OPTIMISTIC cost, so only a loss that survives the benefit of the
+    /// doubt drops MTP (a 3-of-13 opening must not condemn a run that accepts 64%). The bound cannot be left on for good: the cost model persists across
+    /// requests and its acceptance EMA stops tightening at about 33 observations, so a permanent optimism would hide a moderate (1.10-1.15x) loser
+    /// indefinitely. Once the window is full the rule is the plain point estimate AND the window's measured ms/token.
+    /// </summary>
+    public const double FallbackConfidenceZ = 1.28;
+
+    /// <summary>
+    /// Diagnostic override of <see cref="FallbackConfidenceZ"/> (<c>DOTLLM_MTP_FALLBACK_Z</c>): <c>0</c> reproduces the pre-#2095 point-estimate fall-back, so a
+    /// same-session A/B of old against new gate needs no second build. Not a tuning knob.
+    /// </summary>
+    public static double FallbackZ { get; } = ParseFallbackZ(Environment.GetEnvironmentVariable("DOTLLM_MTP_FALLBACK_Z"));
+
+    /// <summary>Parses the override; anything that is not a finite number &gt;= 0 (empty, garbage, NaN, Infinity, negative) yields <see cref="FallbackConfidenceZ"/>.</summary>
+    public static double ParseFallbackZ(string? text)
+        => double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var z) && double.IsFinite(z) && z >= 0
+            ? z : FallbackConfidenceZ;
+
+    /// <summary>
     /// Zero-draft calibration rounds a request runs when its gate has no plain-decode sample yet (#906). The first <see cref="CalibrationColdRounds"/> are cold
     /// (clock ramp, first-use pipelines, cold n-gram pages: 140-260 ms against 45 ms warm on UD-IQ4_XS in a fresh process) and are not counted; the median of
     /// the rest is the request's plain reference and the gate's first plain sample.
@@ -216,6 +270,12 @@ public sealed class MtpRoundController
     private readonly int _configuredK;
     private int _round;
     private int _roundsThisRequest;
+    private readonly Queue<(double Ms, int Tokens)> _window = new();
+    private double _windowMs;
+    private int _windowTokens;
+
+    /// <summary>Rounds of this request whose measured time and tokens back the fall-back (the model's prediction alone can be skewed by one stall).</summary>
+    public const int FallbackWindowRounds = 24;
     private int _calibrationLeft;
     private int _calibrationSeen;
     private readonly List<double> _calibrationSamples = new();
@@ -293,7 +353,24 @@ public sealed class MtpRoundController
             return;
         }
         _roundsThisRequest++;
+        _window.Enqueue((roundMs, emitted)); _windowMs += roundMs; _windowTokens += emitted;
+        if (_window.Count > FallbackWindowRounds) { var old = _window.Dequeue(); _windowMs -= old.Ms; _windowTokens -= old.Tokens; }
+        if (MtpAdaptiveGate.TraceEnabled && _roundsThisRequest <= MinRoundsForFallback + 3)
+            Console.Error.WriteLine($"[mtp] round {_roundsThisRequest}: K={k} emitted={emitted} {roundMs:F1} ms; best K now {_model.BestK(_configuredK).K}");
         _model.RecordRound(k, emitted - 1, roundMs);
+    }
+
+    /// <summary>
+    /// Hands the gate the figure a fall-back was decided on (this request's measured ms per generated token over its last <see cref="FallbackWindowRounds"/> rounds) as this context band's MTP sample, so the
+    /// loss is remembered and later requests stop retrying MTP (#2018): the fall-back floor leaves too few tokens for the gate's own minimum sample.
+    /// </summary>
+    public void RecordFallback()
+    {
+        // The figure the decision rested on: what this request measured over its recent rounds (the model's best-K estimate when there are none).
+        double perTok = _windowTokens > 0 ? _windowMs / _windowTokens : _model.BestK(_configuredK).MsPerToken;
+        _gate?.RecordFallback(perTok);
+        if (MtpAdaptiveGate.TraceEnabled)
+            Console.Error.WriteLine($"[mtp] fell back after {_roundsThisRequest} rounds: recent-rounds MTP {perTok:F1} ms/token recorded as the MTP sample");
     }
 
     /// <summary>
@@ -304,7 +381,11 @@ public sealed class MtpRoundController
     {
         if (plainMsPerToken <= 0) plainMsPerToken = CalibratedPlainMsPerToken;
         if (plainMsPerToken <= 0 || _roundsThisRequest < MinRoundsForFallback) return false;
-        var (_, perTok) = _model.BestK(_configuredK);
-        return perTok > 0 && perTok > plainMsPerToken * (1.0 + FallbackMargin);
+        // Optimism only while the window is still filling; afterwards point estimate AND window (see FallbackConfidenceZ).
+        var (_, perTok) = _model.OptimisticBestK(_configuredK, _window.Count >= FallbackWindowRounds ? 0 : FallbackZ);
+        if (!(perTok > 0 && perTok > plainMsPerToken * (1.0 + FallbackMargin))) return false;
+        // Second opinion from what this request actually measured over its last rounds: after 140 good rounds (45 ms/token against 54 plain) one
+        // stalled stretch skewed the model to 71 ms/token and dropped a winning run (#2095). FallbackZ 0 keeps the old, model-only rule.
+        return FallbackZ <= 0 || _windowTokens <= 0 || _windowMs / _windowTokens > plainMsPerToken * (1.0 + FallbackMargin);
     }
 }

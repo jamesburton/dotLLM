@@ -21,6 +21,9 @@ namespace DotLLM.Models.Architectures;
 /// </summary>
 public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Core.Diagnostics.IResidualModifierHost, DotLLM.Core.Diagnostics.IHiddenStateTapHost
 {
+    /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
+    public bool SupportsRuntimeLora => true;
+
     /// <summary>Q8_0 block: 2 bytes (Half scale) + 32 bytes (sbyte values).</summary>
     private const int Q8_0BlockBytes = QuantFormat.Q8_0BlockBytes;
 
@@ -614,7 +617,7 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
         // hoisting it out of the per-Apply lazy path eliminates first-token
         // latency contamination AND smooths low-iteration BDN measurement
         // variance. No-op for rank != 16 or non-AVX-512 hosts.
-        LoraStage2.PrewarmAdapter(adapter as LoraAdapter);
+        LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(adapter));
 
         _currentAdapter = adapter;
         try
@@ -663,7 +666,7 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
             if (adapter is not null)
             {
                 ValidateAdapterForModel(adapter);
-                LoraStage2.PrewarmAdapter(adapter as LoraAdapter);
+                LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(adapter));
             }
             return Forward(tokenIds, positions, deviceId, kvCache: null);
         }
@@ -3792,7 +3795,7 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
                 if (r.Adapter is not null)
                 {
                     ValidateAdapterForModel(r.Adapter);
-                    LoraStage2.PrewarmAdapter(r.Adapter as LoraAdapter);
+                    LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(r.Adapter));
                     _currentAdapter = r.Adapter;
                 }
                 try
@@ -4222,6 +4225,35 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
         }
     }
 
+    private ILoraAdapter? _sitesValidated;   // last adapter whose site names passed: the per-forward check is one reference compare
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Accepts only the projection names this model has an apply site for: q/k/v/o and gate/up/down, the MLA projections (q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o) and
+    /// the per-expert <c>mlp.experts.{j}.{gate,up,down}_proj</c>. Anything else (a shared-expert target, for one: <c>MoeSwiGluMlp</c> skips them) is refused by name rather
+    /// than dropped (#2108).
+    /// </remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _sitesValidated)) return;
+        if (adapter.EnumerateWeights() is { } entries)
+        {
+            List<string>? bad = null;
+            foreach (var (layer, proj, _, _) in entries)
+            {
+                bool known = proj is "q_proj" or "k_proj" or "v_proj" or "o_proj" or "gate_proj" or "up_proj" or "down_proj"
+                                 or "q_a_proj" or "q_b_proj" or "kv_a_proj_with_mqa" or "kv_b_proj"
+                             || Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _);
+                if (!known) (bad ??= []).Add($"layer {layer} '{proj}'");
+            }
+            if (bad is not null)
+                throw new LoraNotSupportedException(
+                    $"LoRA adapter '{adapter.Name}': {nameof(TransformerModel)} has no apply site for these adapter sites: {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")} "
+                    + "(shared-expert and other targets are not adapted). The adapter is refused rather than partly applied.");
+        }
+        _sitesValidated = adapter;
+    }
+
     /// <summary>
     /// Validates that <paramref name="adapter"/> is compatible with this
     /// model and that its targeted projections do not collide with
@@ -4229,6 +4261,7 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
     /// </summary>
     private void ValidateAdapterForModel(ILoraAdapter adapter)
     {
+        RequireAdapterAcceptable(adapter);   // #2108: an entry with no apply site is refused by name (cached per adapter)
         if (!adapter.IsCompatible(Config))
             throw new InvalidOperationException(
                 $"LoRA adapter '{adapter.Name}' is not compatible with the loaded model "
@@ -4558,6 +4591,8 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
             MatMul.GemvI2_S((byte*)weights, x, y, m, k, _threadPool);
         else if (qt == QuantizationType.TERN_B64_F16)
             TernB64F16.GemvQ8((byte*)weights, x, y, m, k, _threadPool);   // overlay ternary (#1706): packed blocks, int8 activations
+        else if (qt == QuantizationType.Q2_0)
+            MatMul.GemvQ2_0((byte*)weights, x, y, m, k, _threadPool);   // upstream ggml Q2_0 x Q8_0, packed (#2074)
         else if (qt == QuantizationType.PQ2_0)
             MatMul.GemvPQ2_0((byte*)weights, x, y, m, k, _threadPool);
         else if (qt == QuantizationType.PTQ1_0)
@@ -4624,6 +4659,8 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
             MatMul.GemmI2_S((byte*)weights, b, c, m, k, n, _threadPool);
         else if (qt == QuantizationType.TERN_B64_F16)
             TernB64F16.GemmQ8((byte*)weights, b, c, m, k, n, _threadPool);   // overlay ternary (#1706)
+        else if (qt == QuantizationType.Q2_0)
+            MatMul.GemmQ2_0((byte*)weights, b, c, m, k, n, _threadPool);   // (#2074)
         else if (qt == QuantizationType.PQ2_0)
             MatMul.GemmPQ2_0((byte*)weights, b, c, m, k, n, _threadPool);
         else if (qt == QuantizationType.PTQ1_0)

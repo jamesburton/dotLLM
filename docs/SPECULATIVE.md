@@ -293,6 +293,15 @@ can also be bound from `appsettings.json` by a host that binds `ServerOptions` f
 configuration. Vocabulary compatibility (above) is validated at startup with a clear error
 on all three surfaces.
 
+**When speculation is refused** (`SpeculationSupport`, draft models and prompt lookup; #2030): a recurrent target with no
+state checkpoint, a request with a LoRA adapter (the speculative forwards do not apply it), and a quantized KV-cache with
+an FP16 window (`--cache-window`; rows that left the window cannot be restored). Each decodes plain and says why.
+
+**Where the draft runs** (`DraftModelLoader`, shared by `run`, `chat` and `serve`; #2064): on the target's device (CPU, the
+same Vulkan device, or the same CUDA ordinal). It runs on the CPU, with a warning, when it is not a dense-host architecture,
+when it is an MLA model on CUDA, or when loading it on the GPU fails. A target that cannot verify drafts loads no draft at all. A draft the size of the
+target cannot be faster than plain decode, because it costs one forward per output token; use a much smaller one.
+
 Note: when a draft model is configured, `serve` uses the single-request `TextGenerator`
 path — the continuous-batch scheduler does not support draft models yet and is not started.
 
@@ -317,10 +326,10 @@ plain step, with no recurrent checkpoint.
   and confirms each by comparing tokens, so bucket collisions never match. Buffers are pooled and sized once to the KV
   capacity; the decode loop allocates nothing.
 - **When it engages**: greedy requests with no logprobs, no draft model and no MTP round (both take priority), on a backend
-  whose verify forward returns every row's logits (`IModel.MaxAllRowLogitsLength > 1` after `TrySetAllRowLogitsLimit`). The
-  dense CUDA model (`CudaTransformerModel`) computes the LM head on the last row only, so lookup stays off there; its
-  hybrid models, CPU and Vulkan qualify. `serve` takes the continuous-batch scheduler offline while it is on, as for a draft
-  model. Settings: `ServerOptions.PromptLookup`; per-request override not yet.
+  whose verify forward returns every row's logits (`IModel.MaxAllRowLogitsLength > 1` after `TrySetAllRowLogitsLimit`). CPU,
+  Vulkan and the dense CUDA model qualify. Dense CUDA widens to at most 8 rows, projecting each with its own in-place GEMV
+  (#2030); its Gemma forwards, its MLA models (their K/V cache cannot be rolled back), the CUDA pipeline, the CUDA hybrid
+  hosts and Mamba-3 return one row, so lookup and draft models stay off there. `serve` takes the continuous-batch scheduler offline while it is on, as for a draft model. Settings: `ServerOptions.PromptLookup`; per-request override not yet.
 - **Stats**: `speculative_draft_tokens` / `speculative_accepted_tokens` count drafts and accepted drafts only (the round's
   bonus/correction token is the target's own); this now holds for the draft-model loop too.
 
@@ -997,6 +1006,17 @@ the head 1.0 GiB smaller. UD-IQ4_XS, K = 4: 1.17x -> 1.56x of plain decode (K = 
   (ISTA IQ2_XS with the native Q8_0 head at K = 8, 0.9x) is handled by the controller picking a shorter K, not by the fall-back, so it neither gained nor lost
   from the calibration beyond noise. A stall in the first MTP rounds (measured once, while the box was building code: 700 ms per round) can trigger a spurious
   fall-back in the first request; the next re-probe (up to 16 requests later) recovers it.
+- *A fall-back is a measurement (#2018).* The fall-back fires after 5 rounds, which commit about 9 tokens, and `RecordSegment` drops segments under
+  `MinSampleTokens` (12); so the MTP arm stayed at n=0, and every later request (serve too) retried MTP, fell back again and paid the rounds again. The
+  controller now hands the gate the figure the fall-back was decided on (`MtpRoundController.RecordFallback`: the cost model's best-K ms per token; the
+  cost model drops only the first round it ever sees as cold) as the MTP sample, so the arm is measured, the loser is only re-probed on the usual doubling
+  schedule, and the request's MTP segment is not recorded a second time (a late fall-back's segment averages in the rounds that won and would say MTP
+  wins). The estimate is provisional: the next real MTP segment replaces it rather than blending in, so a stalled first request (10x plain) costs one
+  re-probe interval, not nine re-probes stretched over about 2,900 requests by the back-off. A context-band verdict is kept: `MtpAdaptiveGate.ForContext(promptTokens)` returns this gate for prompts up
+  to 512 tokens and a lazily created sibling (own arms, re-probe schedule and cost model) for each doubling above it, so a loss measured at 2.4K is
+  remembered at 2.4K and not charged to short prompts. Early rounds are noisy: the K model has two cost samples at the configured K and an unmeasured-K
+  guess of `K + 1 + FixedRows` rows (Edge0 on Vulkan: K=1 round 98 ms, K=4 141 ms, so `FixedRows` is about 4.8, not 1.5), and one rejected round makes
+  the best K 1 for the next round (`DOTLLM_MTP_TRACE=1` prints the first 8 rounds with K and the best K afterwards).
 - *Re-probing.* A losing arm is re-measured every 40 decisions; a clear loss (> 10 %) doubles the interval up to 640.
 - *serve attaches the head.* `serve` never attached the separate qwen4exp head (only `run` did), so the default-on serve path never speculated on this
   model. It now attaches an auto-detected `mtp-*.gguf` and logs the outcome; a head that does not fit the device is declined with the numbers and serving
@@ -1779,3 +1799,109 @@ The scheduler's host path was already position-seeded (`SamplerPipeline.Sample` 
 `SamplerPipeline.DeviceGumbelSpec` (inverse temperature + `GumbelFilter(TopK, MinP)`) generalises `DeviceGumbelInvTemperature`: any flat-options Gumbel pipeline with temperature, top-k and/or min-p and no logit processors / top-p / top-n-sigma is device-drawable. `gumbel_argmax_rows_f32.comp` now takes two parameter vectors per row (seed, index, 1/T, top-k, log min-p) and reproduces the host samplers exactly: top-k finds the k-th largest scaled value by a 32-step bisection on its order-preserving key, keeps everything strictly above it plus the FIRST `k - countAbove` ties in index order (`TopKSampler`), and min-p thresholds at `max + MathF.Log(minP)` computed in F32 (`MinPSampler`). Vocabularies up to 2^20. `IModel.SupportsDeviceGumbelFilter` + the `ForwardGumbelSampled(..., GumbelFilter, ...)` overload / `GumbelDraw.TopK,MinP` expose it; the scheduler and `MtpSpeculativeDecoder` use it when the model reports support.
 
 The dense qwen35 host draws in place. Gemma4 / generic dense (`VulkanTransformerModel`), Qwen4Exp, Qwen3-MoE-hybrid and Nemotron-H have no in-place LM-head hook, so they use `GumbelHostLogitsDrawer`: the host's own forward returns the logits, which are uploaded (a UMA host-to-device copy, ~1 MB per row, the one bounce this adds) and drawn by the same kernel. Measured on Llama-3.2-1B Q8_0 (`VulkanTransformerModel`, 128k vocab, scheduler, T=0.7, 64 tok, paired A/B alternating, 3 reps): pure temperature host -> device 109.7 -> 230.3 tok/s at 2 seqs and 132.6 -> 335.9 at 8 seqs. With top-k 40 + min-p 0.05 the host path is already cheap (it only draws noise for the survivors), so the device filter is a wash there: 225.5 -> 222.5 (2 seqs), 315.7 -> 329.4 (8 seqs); on Tev1-4B (dense qwen35, in place) 148.6 -> 166.8 tok/s at 8 seqs and 55.2 -> 53.3 at 2, MTP e2e unchanged (64.4 host vs 64.7 device median). Text is identical host vs device in every rep (also plain == MTP-device 9/9). The only unverified-on-real-model hosts are Gemma4-MTP, Qwen4Exp, Qwen3-MoE-hybrid and Nemotron-H themselves (shared drawer, covered by `VulkanGumbelHostLogitsDrawerTests` and the `VulkanTransformerModel` run).
+
+### Edge0 draft-vocabulary head (#2013, measured: opt-in, net slower)
+
+The Edge0 pack ships `mtp/draft_vocab.bin` (106,299 of 248,320 token ids, unsorted: base subset order, then appended ids). `DOTLLM_EDGE0_DRAFT_VOCAB=1` makes each Vulkan draft step score only those rows of the Q8_0 LM head and map the argmax back to the full vocabulary id. The rows are read in place by `matmul_q8_0_mmvq_rows.comp` (the Q8_0 MMVQ with an int32 row-id table; each subset row is bit-identical to the same row of the full GEMV); no weight is copied or widened, and the only extra device memory is the 425 KB id table and 425 KB compact logits. Verify is untouched, so every emitted token is still the verify argmax. `ForwardMtp` (full logit row) is unchanged.
+
+Measured on the Strix Halo (Edge0-145B-q3k, 4 prompts x 96 greedy tokens x 3 reps, subset and full interleaved in one session, reversed order on alternate reps):
+
+| | full vocabulary | draft vocabulary |
+|---|---|---|
+| LM-head bytes per draft step | 675.4 MB | 289.1 MB (+0.4 MB ids) |
+| draft step wall time | 14.7 / 14.6 ms (K=3 / K=4) | 13.6 / 13.6 ms |
+| acceptance K=3 | 65.9% | 59.2% |
+| acceptance K=4 | 66.2% | 55.7% |
+| tokens per verify round K=3 / K=4 | 2.98 / 3.66 | 2.78 / 3.25 |
+| decode tok/s incl. prefill K=3 | 8.6-10.0 | 8.4-9.8 |
+| decode tok/s incl. prefill K=4 | 8.8-12.9 | 8.2-11.6 |
+
+An audit run (every subset step also scores the full vocabulary) found the subset argmax equal to the full argmax in 89.8% of 471 steps; in the other 10.2% the full argmax is outside the subset (unreachable by construction), and in 0 steps was it inside the subset yet different. So the mapping is exact and the cost is the subset itself: the 1 ms saved per draft step is smaller than the acceptance it gives up (tok/s down roughly 5-9%), hence opt-in. Text was identical to full-vocabulary drafting in 12/12 runs per K even though the accept decisions differed in all of them (verify decides).
+
+The subset is not ours to get wrong: the pack's `draft_vocab.bin` is byte-identical (SHA-256 `b1e1d3a7...cb91`) to edge0-strata 0.1.40.3's shipped default `data/draft_vocab.bin`, and strata uses it the same way: on by default, draft logits over those rows of the trunk's `output.weight` (gathered into a compact copy rather than read in place), argmax over the subset, mapped back through the table, no full-vocabulary rescore; a token outside the subset is simply never drafted (`tools/draft_vocab.py` docstring, `src/core/mtp.cpp` `MtpDrafter::bind` / draft step). `STRATA_MTP_FULL_HEAD=1` is its full-head reference arm. Strata's case for the subset is VRAM and LM-head bandwidth on discrete GPUs; on this UMA box the head is ~1 ms of a ~14.7 ms draft step, so the acceptance it costs dominates.
+
+## Inkling 2 DSpark drafter (issue #2039)
+
+`dspark-Inkling-2-Mini-Q8_0.gguf` (`unsloth/Inkling-2-Mini-GGUF`) is a block drafter with an rnn Markov head for the Inkling 2 target (CPU; Vulkan is #2046). It takes the model's MTP slot through `IDFlashDraftAttachable` / `IMtpState`, so the unmodified `MtpSpeculativeDecoder`, the adaptive gate and the KV rollback are reused; the target adds visit-indexed layer taps, per-row short-conv snapshots (`ForwardWithRecurrentSnapshots` / `RestoreRecurrentStateToRow`) and a row-count-invariant forward. `--dspark <path>` (run, chat, serve) attaches it explicitly (a failure refuses to start); a `dspark-*.gguf` beside the model is auto-attached (a failure is logged and ignored; `DOTLLM_DSPARK=0` opts out); `DOTLLM_DSPARK_DRAFT` sets the draft width (default 3). Semantics, parity against llama.cpp, mutants and measurements: `docs/INKLING2.md` sections 13-15. On the CPU it is a net loss (0.59-0.67x forced; a 4-row verify of the 128-expert MoE costs 3.5x a decode) and the gate keeps it off.
+
+## Bonsai 2.5 27B small-n verify GEMV (issue #2094)
+
+**PQ2_0 already verified on the multi-column GEMV.** The #2083 stage profile labelled the 4-row verify `matmul_pq2_0_f32_gemm_ladder_128x128x4`; that was the profiler's label, not the dispatch (`ProfNoteMatmul` printed `gemm` for every `seqLen != 1`; it now names the kernel `PQ2_0SmallNDispatch` picks). Proof by perturbation, Bonsai 2.5 27B PQ2_0, MTP ungated, code prompt, 64 tokens: `DOTLLM_VK_PQ2_0_MULTICOL_MAX_N=0` (switches the multi-column GEMV off: the one-row GEMV runs once per row for n=2..4 (`DefaultGemvLoopMaxN`), the GEMM above that) ran 20.7 tok/s, the default ran 32.6. The profiler now labels that loop `matmul_pq2_0_gemv_loop<n>`. No PQ2_0 kernel changed.
+
+**PTQ1_0 had no small-n kernel** (`seqLen == 1 ? GEMV : untiled GEMM`). `matmul_ptq1_0_f32_gemv_multicol_{2..8}` reads each packed byte once, unpacks its base-3 trits once and applies them to all 2..8 activation columns; the weights stay packed (rule 2). Lane map, accumulation order and tree reduce match the one-column decode GEMV, and the accumulators are `precise` in both shaders: without that, the two shaders contracted `fma` differently and 4 of 20 parity cases differed from the decode kernel by 1 ULP (a verify row must reproduce the decode step). `DOTLLM_VK_SMALLROW_GEMV=0` restores the GEMM path.
+
+Verify-round cost against rows (Strix 8060S, `DOTLLM_MTP_TRACE=1`, ungated, code prompt, 128 tokens, `--speculative-k n-1`; one run each, ms per verify; n=1 is one plain token):
+
+| rows n | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| PQ2_0 | 45 | 60 | 70 | 76 | 88 | 96 | 102 | 111 |
+| PTQ1_0 after | 137 | 152 | 158 | 178 | 209 | 234 | 271 | 320 |
+| PTQ1_0 before (GEMM) | 137 | 258 | - | 444 | - | - | - | 820 |
+
+MTP tok/s, PTQ1_0-mtp, Vulkan, ungated, `-n 128` (87 on the code prompt, which ends early), fresh process and 45 s idle per run, arms rotated, one discarded warm-up, 2 reps (prose 1). "before" is `DOTLLM_VK_SMALLROW_GEMV=0`. Text matched plain greedy decode in every arm (Q&A, 602-token and prose compared after stripping the trace; code compared by eye):
+
+| prompt (tokens) | plain | MTP before | MTP after | after / plain | verify ms before -> after |
+|---|---|---|---|---|---|
+| code (21) | 7.14-7.16 | 6.48-6.63 | 14.23-15.12 | 1.99-2.12x | 454-465 -> 180-195 |
+| Q&A (17) | 7.27-7.28 | 4.98-5.37 | 9.72-12.38 | 1.34-1.70x | 460-495 -> 185-236 |
+| prose (18) | 7.28 | 5.11 | 11.57 | 1.59x | 447 -> 183 |
+| 602-token | 6.56-7.15 | 5.21-6.01 | 13.29-13.48 | 1.9-2.1x | 470-554 -> 193-195 |
+
+PTQ1_0 prompts stay at or under 602 tokens on Vulkan: the untiled PTQ1_0 prefill GEMM loses the device at 3.1K until #2096 lands. Not re-measured: DFlash2 (its 8-row verify takes the same GEMVs; PQ2_0 unchanged, PTQ1_0 8 rows now 320 ms against 820), PQ2_0 MTP tok/s before and after (no code change), the MoE host's PTQ1_0 path (same kernels, no model to run). Q&A shows a wide range (verify 185 vs 236 ms between two reps), so treat PTQ1_0 speed-ups as +-15%.
+
+**Gated vs ungated.** Every table above is **ungated** (`DOTLLM_MTP_ADAPTIVE=0`). The Vulkan hybrid-dense host now returns `MtpGatePriorBytes = long.MaxValue` (as the CUDA dense and Vulkan MoE hosts do), so the **default, gated** run tries MTP first; before, the 6 GiB size prior kept Bonsai 2.5 PTQ1_0 (~5.7 GiB) on plain decode. Default-gate PTQ1_0 runs (`DOTLLM_MTP_TRACE=1`, 128 tokens, 2 reps; the second rep ran on a throttled part, verify 200-240 ms against 160-170 ms): code 14.24 / 9.13 tok/s, Q&A 12.04 / 9.25, prose 9.91 / 9.71 (plain 7.1-7.3), `used=MTP` throughout. Fall-back check: Tev1-4B Q4_K_M no longer loses with MTP on this build (plain 59.0, gated 100.2, ungated 107.6 tok/s), so it cannot show the gate declining. Instead, PTQ1_0 with the new kernel switched off (`DOTLLM_VK_SMALLROW_GEMV=0`, verify 286-352 ms, about 2.1-2.6 plain steps for 1.7-2.5 tokens per round) ran gated at 6.72 (code) and 5.74 (Q&A) tok/s against about 7.2 plain: the gate stayed on MTP for these 87-128 token requests and lost 7-20%, because its per-request calibration needs more rounds than that to see a small loss. `FreshRequest_KeepsDraftingOnlyWhereItMeasuresFaster` covers the clear-loss case (7x verify) inside 128 tokens, and `VulkanHybridDensePrior_TriesMtpFirst` guards the prior.
+
+**`precise` on the decode shader.** `matmul_ptq1_0_f32_gemv.spv` is shared by every host that loads PTQ1_0 on Vulkan, including the generic `VulkanTransformerModel`, so its decode arithmetic changed (accumulators `precise`, no `fma` contraction). Same-session ABBA with the pre-change and new `.spv` swapped in bin, plain decode, code prompt, 128 tokens, 45 s idle between runs (order old, new, alt, alt, new, old; "alt" = explicit `fma(t, x, part)` plus `fma(scale, part, acc)`): old 6.94 / 7.39, new 6.84 / 7.13, alt 6.16 / 6.95 tok/s. The spread between two runs of one arm (about 7%) exceeds the old-vs-new gap (about 2.5%, new slower), so no regression is resolved; the greedy text of all six runs is identical. The `fma` variant was not adopted because it measured no faster.
+
+**Cross-device.** CPU has no equivalent small-n PTQ1_0 kernel, and CUDA refuses PTQ1_0 at load (no PTQ1_0 kernels), so there is nothing to mirror there.
+
+## Bonsai 2.5 27B: DFlash2 drafter vs the official Q4_0 MTP head (issue #2083)
+
+Ternary-Bonsai-2.5-27B `PQ2_0-mtp` / `PTQ1_0-mtp`, `dotllm run --temp 0 -n 192` (CPU: `-n 128`), Strix Halo (8060S Vulkan; Zen 5 CPU). MTP head = the `blk.64` Q4_0 head embedded in the GGUF (K=3, 4 verify rows). DFlash2 = `naklitechie/Qwen3.8-27B-DFlash2-ternary-bonsai2` (`Qwen3.8-27B-DFlash2-r3-Q4_K_M.gguf`) via `--dflash` (K=7, 8 verify rows, drafter on the target's device, `VulkanDFlashBackend`). "Ungated" = `DOTLLM_MTP_ADAPTIVE=0`; "gated" = the default adaptive gate. Every run, on both backends and every arm, produced text **identical** to plain greedy decode.
+
+**Protocol (the trap).** Back-to-back runs on this UMA part throttle: plain decode fell from 21.9 to 8.5 tok/s after ~10 minutes of continuous GPU load, and a first sweep without gaps reported phantom speed-ups of 1.6-2.7x (plain was the throttled arm). Every number below used a fresh process per run, 45 s (Vulkan) / 30 s (CPU) idle before each run, arms rotated per repetition, one discarded warm-up. With that, the Vulkan PQ2_0 min-max spread is up to about 7% (typically 1-3%); PTQ1_0 3.1K plain spans 5.5-6.8 over its 2 reps.
+
+### Vulkan, PQ2_0 (decode tok/s, median of 3; speed-up over same-session plain; the 8.9K row has 2 reps, so its figure is the upper of the 2)
+
+| prompt (tokens) | plain | MTP ungated | DFlash2 ungated | MTP gated | DFlash2 gated |
+|---|---|---|---|---|---|
+| code (54) | 21.9 | 33.5 (1.53x) | 31.7 (1.45x) | 32.9 (1.50x) | 35.1 (1.60x) |
+| Q&A (40) | 21.9 | 32.1 (1.46x) | 29.1 (1.33x) | 30.6 (1.40x) | 31.7 (1.45x) |
+| prose (38) | 21.8 | 25.8 (1.18x) | 18.5 (0.85x) | 25.5 (1.17x) | 24.7 (1.13x) |
+| long 3.1K | 20.6 | 25.6 (1.24x) | 18.1 (0.88x) | 20.1 (0.98x) | 19.6 (0.95x) |
+| long 8.9K | 18.9 | 18.1 (0.96x) | 18.9 (1.00x) | 18.2 (0.96x) | 19.6 (1.04x) |
+
+Acceptance / tokens per round (ungated): MTP code 66% / 2.97, Q&A 61% / 2.84, prose 44% / 2.33, 3.1K 64% / 2.89, 8.9K 60% / 2.80. DFlash2: code 43% / 4.00, Q&A 38% / 3.71, prose 19% / 2.30, 3.1K 26% / 2.83, 8.9K 38% / 3.42. Verify round: MTP 77 ms (4 rows) vs a 45.6 ms plain step at short context; DFlash2 113 ms (8 rows). At 8.9K neither drafter pays on Vulkan: the verify round costs about as much as the tokens it saves (123-169 ms per round). At 3.1K the default gate turns MTP off after a few calibration rounds (0.98x) even though ungated MTP gives 1.24x; that is tracked in #2095.
+
+### PTQ1_0-mtp, Vulkan (MTP A/B; 3 reps; the 3.1K row has 2 reps, upper of 2 shown, plain 5.5-6.8)
+
+| prompt | plain | MTP ungated | MTP gated |
+|---|---|---|---|
+| code | 7.3 | 6.3 (0.86x) | 7.3 (1.00x, 0 drafts) |
+| Q&A | 7.3 | 6.0 (0.82x) | 7.3 (1.00x, 0 drafts) |
+| 3.1K | 6.8 | 5.1 (0.76x) | = plain (0 drafts) |
+
+Acceptance is the same as PQ2_0 (61-66%), but the 4-row verify costs 443-553 ms against ~137 ms for one plain token (3.2-4x for 4 rows: PTQ1_0 dispatches `seqLen == 1 ? GEMV : GEMM`, so a verify batch takes the untiled GEMM, `VulkanQwen3HybridDenseTransformerModel.cs` around :3300). The gate correctly declines, so MTP is harmless but useless on PTQ1_0 until it has a small-n path.
+
+### CPU, PQ2_0 (3 reps; the 3.1K row has 2 reps, upper of 2 shown)
+
+| prompt | plain | MTP ungated | DFlash2 ungated | MTP gated |
+|---|---|---|---|---|
+| code | 8.7 | 9.8 (1.13x) | 7.1 (0.82x) | 10.1 (1.16x) |
+| Q&A | 8.7 | 8.1 (0.93x) | 5.8 (0.66x) | 8.9 (1.02x) |
+| prose | 8.6 | 6.9 (0.80x) | 4.0 (0.47x) | 8.2 (0.96x) |
+| long 3.1K | 5.9 | 4.2 (0.72x) | 2.8 (0.48x) | 5.5 (0.92x) |
+
+On the CPU a 4-row verify costs 277-645 ms against 115-180 ms for one plain token. MTP wins on code (1.13-1.16x) and loses ungated on Q&A, prose and 3.1K (0.93x, 0.80x, 0.72x); the gate recovers most of that (1.02x, 0.96x, 0.92x). DFlash2 (8 rows, 499-1170 ms) loses everywhere.
+
+### Stage profile (Vulkan, PQ2_0, `DOTLLM_VULKAN_HYBRID_PROFILE=1`)
+
+One-row decode forward: 44.4 ms attributed (51.9 wall): FFN projections 25.1 ms (57%), GDN projections 8.8 (20%), attention projections 2.7, LM head 1.6, norms 1.3, GDN scan 1.1, Hadamard 1.1; all projections are `matmul_pq2_0_gemv`. Four-row verify forward: 74.0 ms attributed (85.0 wall), 1.67x one row: FFN 40.7 (55%), GDN projections 14.2, attention projections 4.2, LM head 2.7; the profile labels every projection as the `matmul_pq2_0_f32_gemm_ladder_128x128x4` GEMM at n=4, although `PQ2_0SmallNDispatch.Record` is meant to route n=2..16 to the multi-column GEMV (`VulkanQwen3HybridDenseTransformerModel.cs` around :3291); why the verify batch shows as the GEMM is being investigated in #2094. For PTQ1_0 the dispatch is `seqLen == 1 ? GEMV : GEMM` (around :3300), so there is no small-n path.
+
+### The MTP head on Vulkan keeps its Q4_0 blocks (precision rule 2)
+
+`VulkanBonsai25MtpHeadResidencyTests` loads the real checkpoint and compares the head's device bytes (`MtpHeadWeightBytes`, from `VulkanQwen3HybridDenseMtpWeights.AllocatedBytes`) to the packed `blk.64.*` bytes in the file: **238,983,168 B (227.9 MiB) on the device, 238,983,168 B in the file, ratio 1.000**: the head is uploaded packed, with no load-time widening. Negative control (`DOTLLM_VK_HYBRID_LEGACY_PACKED=0` semantics, the F32 widening arm): 1,698,797,568 B (7.11x), so the bound can fail. The per-sequence head KV (`VulkanMtpState`) is separate and small.
+
+### Which drafter attaches by default
+
+MTP (embedded head, auto-attached) is the default today and the data supports keeping it: DFlash2 is within +-0.1x of the gated MTP on every Vulkan cell (code +0.10, Q&A +0.05, prose -0.04, 3.1K -0.03, 8.9K +0.08), loses clearly when ungated on prose and long prompts, loses on the CPU, and needs a separate 1.1 GB file. `--dflash` stays an explicit opt-in for code-heavy Vulkan serving.

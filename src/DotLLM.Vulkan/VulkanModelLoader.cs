@@ -98,6 +98,12 @@ public static class VulkanModelLoader
         GgufFile gguf, ModelConfig config, int? physicalIndex, int nCpuMoeLayers = -1)
         => CreateFromGguf(physicalIndex is int i ? GetDevice(i) : SharedDevice, gguf, config, ResolveSpvDir(), nCpuMoeLayers);
 
+    /// <summary>Tensors the DirectStorage tier declined during the most recent model load (#2044); 0 when none or off Vulkan.</summary>
+    public static int LastLoadDirectStorageDeclinedTensors => VulkanWeightImportPolicy.ModelDirectDeclinedTensors;
+
+    /// <summary>Bytes copied through host memory during the most recent model load (#2044).</summary>
+    public static long LastLoadHostStagedBytes => VulkanWeightImportPolicy.ModelHostStagedBytes;
+
     /// <summary>
     /// Creates the architecture-appropriate Vulkan model for <paramref name="gguf"/>.
     /// </summary>
@@ -121,6 +127,18 @@ public static class VulkanModelLoader
     public static (IModel Model, Func<int, IKvCache> KvCacheFactory) CreateFromGguf(
         VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir,
         int nCpuMoeLayers = -1)
+    {
+        ArgumentNullException.ThrowIfNull(device);
+        VulkanWeightImportPolicy.BeginModelLoad();
+        var created = CreateFromGgufCore(device, gguf, config, spvDir, nCpuMoeLayers);
+        // #1994: one DirectStorage-fallback warning per model load (bytes copied through host memory), whatever number of loaders/staging buffers ran.
+        string dsWarn = VulkanWeightImportPolicy.EndModelLoad(device);
+        if (dsWarn.Length > 0) Console.Error.WriteLine(dsWarn);
+        return created;
+    }
+
+    private static (IModel Model, Func<int, IKvCache> KvCacheFactory) CreateFromGgufCore(
+        VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir, int nCpuMoeLayers)
     {
         ArgumentNullException.ThrowIfNull(device);
         ArgumentNullException.ThrowIfNull(gguf);
@@ -197,7 +215,20 @@ public static class VulkanModelLoader
                 throw new NotSupportedException(RicursiveConfig.UnsupportedMessage("Vulkan"));
 
             case Architecture.Olala:
-                throw new NotSupportedException(OlalaConfig.UnsupportedMessage("Vulkan"));
+            {
+                // OVHcloud Olala (#1983): Mamba-3 MIMO + differential TPA + latent MoE; BF16 activations, F32 recurrent state, weights read in place.
+                // The model owns its sequence state (like the CPU model), so the engine KV cache is unused.
+                var olala = VulkanOlalaTransformerModel.BuildFromGguf(device, gguf, config, spvDir);
+                return (olala, size => olala.CreateKvCacheHandle(size));
+            }
+
+            case Architecture.Inkling2:
+            {
+                // Thinking Machines Inkling 2 (#2034): looped MoE, depth mixing, relative-position attention. BF16 activations, F16 (or q8_0) ring/linear KV,
+                // NVFP4 / Q8_0 weights read in place. The model owns its sequence state (KV + conv state), so the engine KV cache is unused.
+                var inkling = VulkanInkling2TransformerModel.BuildFromGguf(device, gguf, config, spvDir);
+                return (inkling, size => inkling.CreateKvCacheHandle(size));
+            }
 
             case Architecture.Mamba3:
                 throw new NotSupportedException(

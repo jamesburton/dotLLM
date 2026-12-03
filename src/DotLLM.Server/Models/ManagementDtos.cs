@@ -228,6 +228,41 @@ public sealed record DeviceInfoDto
     [JsonPropertyName("compute_capability")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ComputeCapability { get; init; }
+
+    /// <summary>PCI vendor id (GPU backends), when known. Part of the tuning-result device identity (#1902).</summary>
+    [JsonPropertyName("pci_vendor_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public uint? PciVendorId { get; init; }
+
+    /// <summary>PCI device id (Vulkan; CUDA through NVML), when known.</summary>
+    [JsonPropertyName("pci_device_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public uint? PciDeviceId { get; init; }
+
+    /// <summary>Driver version: the raw Vulkan <c>driverVersion</c>, or the NVIDIA driver version from NVML (e.g. <c>566.36</c>).</summary>
+    [JsonPropertyName("driver_version")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DriverVersion { get; init; }
+
+    /// <summary>True on an integrated (UMA) GPU, whose memory limit drifts and so stays out of the tuning key (#1902); null when unknown or not integrated.</summary>
+    [JsonPropertyName("is_integrated")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? IsIntegrated { get; init; }
+
+    /// <summary>Graphics API version: Vulkan <c>apiVersion</c> as <c>major.minor.patch</c>, or the CUDA version the driver supports (<c>cuDriverGetVersion</c>).</summary>
+    [JsonPropertyName("api_version")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ApiVersion { get; init; }
+
+    /// <summary>Vulkan <c>VkDriverId</c> (Vulkan 1.2+), when known.</summary>
+    [JsonPropertyName("driver_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DriverId { get; init; }
+
+    /// <summary>Vulkan <c>driverInfo</c>: the driver's own version string (Vulkan 1.2+), when known.</summary>
+    [JsonPropertyName("driver_info")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DriverInfo { get; init; }
 }
 
 // ───────────────────────────────── pull (#454) ─────────────────────────────────
@@ -239,14 +274,29 @@ public sealed record ModelPullRequest
     [JsonPropertyName("repo_id")]
     public required string RepoId { get; init; }
 
-    /// <summary>File within the repo, e.g. <c>Qwen2.5-3B-Instruct-Q4_K_M.gguf</c>.</summary>
+    /// <summary>File within the repo, e.g. <c>Qwen2.5-3B-Instruct-Q4_K_M.gguf</c>. Required unless <see cref="Variant"/> is set (a variant pins its file).</summary>
     [JsonPropertyName("filename")]
-    public required string Filename { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Filename { get; init; }
 
-    /// <summary>Git revision. Defaults to <c>main</c>.</summary>
+    /// <summary>Git revision. Defaults to <c>main</c>. Not allowed together with <see cref="Variant"/> (a variant pins its revision).</summary>
     [JsonPropertyName("revision")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Revision { get; init; }
+
+    /// <summary>
+    /// Variant tag from the model variants index (#2105), e.g. <c>abliterated</c> or <c>abliterated:kelsey</c>. <see cref="RepoId"/> is then the
+    /// BASE model repo (optionally narrowed by <see cref="Quant"/>), <see cref="Filename"/> must be omitted, and the pinned file is downloaded
+    /// at its pinned revision and sha256-verified. Unknown variant: 400 <c>variant_not_found</c> listing the available ones; never stock.
+    /// </summary>
+    [JsonPropertyName("variant")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Variant { get; init; }
+
+    /// <summary>Quant / file family of the base to take the variant for (e.g. <c>PQ2_0-mtp</c>); only with <see cref="Variant"/>.</summary>
+    [JsonPropertyName("quant")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Quant { get; init; }
 
     /// <summary>
     /// When true or omitted, the response is an SSE progress stream. When false the call returns
@@ -320,12 +370,99 @@ public sealed record ModelPullJobDto
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ModelPath { get; init; }
 
+    /// <summary>The variant tag (<c>abliterated</c>, <c>abliterated:kelsey</c>) when this job pulls a variant (#2105); omitted for a stock pull.</summary>
+    [JsonPropertyName("variant")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Variant { get; init; }
+
+    /// <summary>The sha256 the downloaded file was verified against (variant pulls only); set when the job completed, i.e. the check passed.</summary>
+    [JsonPropertyName("verified_sha256")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? VerifiedSha256 { get; init; }
+
+    /// <summary>For a base + LoRA adapter variant (#2111): the path of the verified adapter GGUF (the job's own file is the stock base); omitted otherwise.</summary>
+    [JsonPropertyName("adapter_path")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AdapterPath { get; init; }
+
+    /// <summary>The sha256 the adapter was verified against (adapter variants only; set when the job completed).</summary>
+    [JsonPropertyName("adapter_sha256")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AdapterSha256 { get; init; }
+
+    /// <summary>A warning the job raised (a variant pull that moved an older same-size file aside: its path, size and that it is safe to delete); omitted otherwise.</summary>
+    [JsonPropertyName("warning")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Warning { get; init; }
+
     [JsonPropertyName("started_at")]
     public long StartedAt { get; init; }
 
     [JsonPropertyName("completed_at")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? CompletedAt { get; init; }
+}
+
+/// <summary>One entry of the model variants index, as <c>GET /v1/models/variants</c> reports it (#2105).</summary>
+public sealed record ModelVariantInfoDto
+{
+    /// <summary>Base model repo.</summary>
+    [JsonPropertyName("base")] public string? Base { get; init; }
+    /// <summary>Quant / file family of the base.</summary>
+    [JsonPropertyName("quant")] public string? Quant { get; init; }
+    /// <summary>Variant tag, as passed to <c>--variant</c> / the pull request's <c>variant</c>: <c>tag</c> or <c>tag:source</c>.</summary>
+    [JsonPropertyName("variant")] public string? Variant { get; init; }
+    /// <summary>Repo the file comes from.</summary>
+    [JsonPropertyName("repo")] public string? Repo { get; init; }
+    /// <summary>Pinned file name.</summary>
+    [JsonPropertyName("file")] public string? File { get; init; }
+    /// <summary>Pinned revision.</summary>
+    [JsonPropertyName("revision")] public string? Revision { get; init; }
+    /// <summary>Pinned sha256.</summary>
+    [JsonPropertyName("sha256")] public string? Sha256 { get; init; }
+    /// <summary>Size in bytes when known.</summary>
+    [JsonPropertyName("size_bytes")] [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? SizeBytes { get; init; }
+    /// <summary>Licence.</summary>
+    [JsonPropertyName("license")] public string? License { get; init; }
+    /// <summary>Notes.</summary>
+    [JsonPropertyName("notes")] [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Notes { get; init; }
+    /// <summary>Warning flags (e.g. <c>empty-greedy-replies</c>).</summary>
+    [JsonPropertyName("flags")] public string[]? Flags { get; init; }
+    /// <summary>True when a sha256-verified copy is already on disk (for an adapter variant: the stock base AND the adapter).</summary>
+    [JsonPropertyName("downloaded")] public bool? Downloaded { get; init; }
+    /// <summary>
+    /// For a "base + LoRA adapter" variant (#2111): the adapter pin. <see cref="Repo"/>, <see cref="File"/>, <see cref="Revision"/> and
+    /// <see cref="Sha256"/> then describe the stock BASE file; the adapter is applied at runtime and never merged. Omitted for a whole-file variant.
+    /// </summary>
+    [JsonPropertyName("adapter")] [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ModelVariantAdapterInfoDto? Adapter { get; init; }
+}
+
+/// <summary>The adapter pin of a "base + LoRA adapter" entry of <c>GET /v1/models/variants</c> (#2111).</summary>
+public sealed record ModelVariantAdapterInfoDto
+{
+    /// <summary>Adapter repo.</summary>
+    [JsonPropertyName("repo")] public string? Repo { get; init; }
+    /// <summary>Adapter file.</summary>
+    [JsonPropertyName("file")] public string? File { get; init; }
+    /// <summary>Pinned adapter revision.</summary>
+    [JsonPropertyName("revision")] public string? Revision { get; init; }
+    /// <summary>Pinned adapter sha256.</summary>
+    [JsonPropertyName("sha256")] public string? Sha256 { get; init; }
+    /// <summary>Adapter size in bytes when known.</summary>
+    [JsonPropertyName("size_bytes")] [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? SizeBytes { get; init; }
+    /// <summary>Adapter licence.</summary>
+    [JsonPropertyName("license")] public string? License { get; init; }
+    /// <summary>Default scale applied on top of the adapter's own alpha/rank scale.</summary>
+    [JsonPropertyName("scale")] public double? Scale { get; init; }
+    /// <summary>The model id this variant is served and requested as (the stock base's id plus the variant suffix).</summary>
+    [JsonPropertyName("model_id")] public string? ModelId { get; init; }
+}
+
+/// <summary>Response for <c>GET /v1/models/variants</c>.</summary>
+public sealed record ModelVariantListResponse
+{
+    /// <summary>The index entries (for <c>?base=</c> only that base), preferred first.</summary>
+    [JsonPropertyName("variants")] public ModelVariantInfoDto[]? Variants { get; init; }
 }
 
 /// <summary>Response for <c>GET /v1/models/pull</c>.</summary>

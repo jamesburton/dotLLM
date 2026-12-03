@@ -23,6 +23,23 @@ public sealed partial class TextGenerator
 
     /// <summary>Bytes one mid-history step checkpoint holds (issue #1286), or 0 when steps are off.</summary>
     public long RecurrentStepCheckpointBytes => _stepTokens > 0 ? _checkpointBytes : 0;
+
+    /// <summary>
+    /// The LoRA adapter this generator applies to every request that does not name one (#2111): a model served as a "base + adapter" variant.
+    /// It is bound to the generator because the generator is bound to one loaded model and owns that model's prefix and recurrent caches, so the
+    /// adapter and its caches live and die together and a request for the stock model (another generator) can never see it. With an adapter
+    /// MTP and DFlash do not engage (their verify forwards carry none), no recurrent prefix is restored or left behind, and
+    /// <see cref="CreateSession"/> is refused.
+    /// </summary>
+    public DotLLM.Core.Lora.ILoraAdapter? DefaultAdapter { get; set; }
+
+    /// <summary>Frees the <see cref="DefaultAdapter"/> (the wrapped adapter of a scaled one too) and clears it. Called when the model it belongs to is unloaded.</summary>
+    public void ReleaseDefaultAdapter()
+    {
+        var a = DefaultAdapter;
+        DefaultAdapter = null;
+        (a is DotLLM.Core.Lora.ScaledLoraAdapter scaled ? scaled.Inner : a)?.Dispose();
+    }
     /// <summary>Tier used for the most recent request's prefix hit.</summary>
     public string? LastPrefixCacheTier { get; private set; }
     /// <summary>Milliseconds spent restoring the most recent request's prefix.</summary>

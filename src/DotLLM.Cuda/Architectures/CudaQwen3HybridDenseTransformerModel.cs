@@ -6,6 +6,7 @@ using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Cpu.Kernels;
 using DotLLM.Cuda.Interop;
+using DotLLM.Models.Architectures;
 using DotLLM.Models.Architectures.DFlash;
 using DotLLM.Models.Gguf;
 
@@ -41,6 +42,9 @@ namespace DotLLM.Cuda.Architectures;
 /// </remarks>
 public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel, IContextLimitable, IRecurrentPrefixSnapshotProvider, DotLLM.Core.Diagnostics.IHiddenStateTapHost, ICudaResidualModifierHost
 {
+    /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
+    public bool SupportsRuntimeLora => true;
+
     /// <summary>Optional PostLayer residual modifier (#1919): called on the F32 HiddenState after every layer's closing add; a set modifier bypasses the decode graph. Null costs one branch per layer.</summary>
     public ICudaResidualModifier? ResidualModifier { get; set; }
 
@@ -119,6 +123,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     private nint _activQ8MetaScratch;
     private bool _warnedNoPQ2_0GemvDp4a;
     private bool _warnedNoPQ2_0Mmq;     // #490
+    // #2074: set once the Q2_0 dequant + cuBLAS fallback (> Q2_0GemvMaxCols rows) has been logged (rule 2: an expansion fallback is logged).
+    private bool _warnedQ2_0DequantFallback;
+    private bool _warnedNoQ2_0Mmq;          // #2079
+    private int _q2_0MmqLaunches;           // #2079 (Q2_0MmqLaunchCount)
     private int _dp4aGemvLaunches;      // test-visible launch counters (Dp4aLaunchCounts)
     private int _dp4aQuantizeLaunches;
     private int _pq2_0MmqLaunches;      // #490 (Pq2_0MmqLaunchCount)
@@ -1574,6 +1582,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
                 (nuint)(seqLen * sizeof(int)), streamH).ThrowOnError();
         }
 
+        _vision.SetPlain();   // a head-only instance never carries images (issue #2073)
         float[] embedHost = new float[(long)seqLen * hiddenSize];
         for (int t = 0; t < seqLen; t++)
         {
@@ -1714,8 +1723,12 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
 
         nint qkvDevice = UploadRawTensor(dataBase, qkvDesc, allocs);
         nint gateDevice = UploadRawTensor(dataBase, gateDesc, allocs);
-        nint alphaDevice = UploadRawTensor(dataBase, alphaDesc, allocs);
-        nint betaDevice = UploadRawTensor(dataBase, betaDesc, allocs);
+        // #2082: Bonsai 2.5 declares ssm_alpha/ssm_beta F32 although every value is exactly BF16 (Bonsai 2 declared them BF16). Opt-in on CUDA
+        // (DOTLLM_CUDA_GDN_GATE_BF16_NARROW=1; build-verified only, see GemmGdnGateBf16): the device copy is BF16, half the bytes.
+        // Both gates of a layer narrow together or not at all (GemmGdnGateBf16 serves the pair).
+        bool gatesNarrowed = CanNarrowGatePair(dataBase, alphaDesc, betaDesc);
+        nint alphaDevice = UploadGdnGateRaw(dataBase, alphaDesc, allocs, gatesNarrowed, out var alphaQt);
+        nint betaDevice = UploadGdnGateRaw(dataBase, betaDesc, allocs, gatesNarrowed, out var betaQt);
         nint outDevice = UploadRawTensor(dataBase, outDesc, allocs);
 
         nint conv1dWeightDevice = UploadF32Tensor(dataBase, conv1dWDesc, gdn.DConv * convDim, allocs);
@@ -1736,11 +1749,12 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             GateDevice = gateDevice, GateQt = gateDesc.QuantizationType,
             GateInputDim = gateDesc.Shape[0], GateOutputDim = gateDesc.Shape[1],
 
-            AlphaDevice = alphaDevice, AlphaQt = alphaDesc.QuantizationType,
+            AlphaDevice = alphaDevice, AlphaQt = alphaQt,
             AlphaInputDim = alphaDesc.Shape[0], AlphaOutputDim = alphaDesc.Shape[1],
 
-            BetaDevice = betaDevice, BetaQt = betaDesc.QuantizationType,
+            BetaDevice = betaDevice, BetaQt = betaQt,
             BetaInputDim = betaDesc.Shape[0], BetaOutputDim = betaDesc.Shape[1],
+            GatesNarrowedToBf16 = gatesNarrowed,
 
             Conv1dWeightDevice = conv1dWeightDevice,
             Conv1dBiasDevice = conv1dBiasDevice,
@@ -1976,19 +1990,22 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         => ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState: null);
 
     /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
+                           int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
+        => ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, mtpState: null, lastTokenLogitsOnly: false);
+
+    /// <inheritdoc/>
     /// <remarks>
     /// MTP (issue #253): when <paramref name="mtpState"/> is a <see cref="CudaMtpState"/> on a
     /// model with <see cref="SupportsMtp"/> true, this call additionally D2H-copies the trunk's
     /// pre-final-norm hidden state for every position in <paramref name="tokenIds"/> into it — see
     /// the capture point inside <see cref="ForwardCore"/>. The returned logits are byte-identical
-    /// to calling without <paramref name="mtpState"/>. <paramref name="adapter"/> is accepted (per
-    /// the <see cref="IModel"/> contract) but has no effect — this model has no LoRA support, same
-    /// as every other overload here.
+    /// to calling without <paramref name="mtpState"/>. <paramref name="adapter"/> is applied as runtime LoRA
+    /// (#2097, see <c>CudaQwen3HybridDenseTransformerModel.Lora.cs</c>); a non-null adapter together with an MTP state throws.
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
-        => ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly: false,
-                        mtpState: mtpState);
+        => ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, mtpState, lastTokenLogitsOnly: false);
 
     /// <inheritdoc/>
     /// <remarks>
@@ -2000,8 +2017,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter,
                            IMtpState? mtpState, bool lastTokenLogitsOnly)
-        => ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly,
-                        mtpState: mtpState);
+        => ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, mtpState, lastTokenLogitsOnly);
 
     /// <summary>
     /// Default prefill tile, in tokens (issue #494). A prefill forward's working set — the F32
@@ -2255,6 +2271,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             // host's EmbedTokens code path, run on the same host rows (issue #479).
             if (_hadamard is { } embRot)
                 embRot.RotateInverseInPlaceHost(pEmbedHost, seqLen, hiddenSize);
+            // Image input (issue #2073): image rows replace their slots' embeddings (primal basis), rope mode + positions are decided.
+            PrepareVision(positions, kvCache, pEmbedHost, hiddenSize, mtpCapture is not null || _dflashCall is not null, streamH);
             CudaDriverApi.cuMemcpyHtoDAsync_v2(_state.HiddenState, (nint)pEmbedHost,
                 (nuint)((long)seqLen * hiddenSize * sizeof(float)), streamH).ThrowOnError();
         }
@@ -2271,7 +2289,9 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             DotLLM.Core.Diagnostics.HiddenStateTapRegistry.PathCounters.AddCudaGraphBypassed();
             CudaHiddenStateTaps.LogOnce("cuda-graph", "a hidden-state tap is attached: the CUDA decode graph is bypassed and the layer loop runs eagerly.");
         }
-        bool graphed = ts is null && seqLen <= MaxGraphRows && _dflashCall is null && ResidualModifier is null   // #1919: a graph replay never reaches the per-layer PostLayer call
+        // #2073: a shifted / M-RoPE forward rotates from RopePositionsDevice, which a captured graph does not read: run it eagerly.
+        if (_vision.Mode != VisionRopeMode.Plain) _aheadValid = false;
+        bool graphed = ts is null && _vision.Mode == VisionRopeMode.Plain && seqLen <= MaxGraphRows && _dflashCall is null && ResidualModifier is null   // #1919: a graph replay never reaches the per-layer PostLayer call
             && TryForwardDecodeGraph(positions, hiddenSize, numHeads, numKvHeads, headDim, eps, kvCache);
         if (!graphed)
         {
@@ -2969,10 +2989,12 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// reuses), so a test that switches the path on can prove it is not measuring the fallback.
     /// </summary>
     internal bool PQ2_0MmqAvailable => _kernels.HasPQ2_0MmqDp4a && _kernels.HasPQ2_0GemvDp4a;
+    internal bool Q2_0MmqAvailable => _kernels.HasQ2_0Mmq;   // #2079
 
     /// <inheritdoc/>
     public ITensor ForwardMtp(IMtpState state, int tokenId, int position)
     {
+        ThrowIfRopeDeltaActive();
         if (state is DFlashMtpState dflash)
             return ForwardDFlashDraft(dflash, tokenId, position);
         var (mtpHead, mtp) = ValidateMtpCall(state);
@@ -3016,6 +3038,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// <inheritdoc/>
     public int ForwardMtpArgMax(IMtpState state, int tokenId, int position)
     {
+        ThrowIfRopeDeltaActive();
         if (state is DFlashMtpState dflash)
             return ForwardDFlashArgMax(dflash, tokenId, position);
         var (mtpHead, mtp) = ValidateMtpCall(state);
@@ -3528,7 +3551,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         }
         ProfMark("layer-resid1-norm2");
 
-        ForwardDenseFfnBody(lw, seqLen, hiddenSize);
+        ForwardDenseFfnBody(lw, layerIdx, seqLen, hiddenSize);
         if (debug) { _stream.Synchronize(); Console.Error.WriteLine($"[hybrid-debug] layer {layerIdx} ffn done"); Console.Error.Flush(); }
 
         ProfStart();
@@ -3670,7 +3693,12 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         // dominated by the fixed shared-x staging overhead, not compute, so fusing them (unlike
         // gate+up/K+V above, which showed no measurable win — compute already dominates there)
         // avoids paying that staging cost twice.
-        if (!TryFusedPQ2_0Gemm2(gdnW.AlphaDevice, gdnW.AlphaQt, gdnW.BetaDevice, gdnW.BetaQt,
+        if (gdnW.GatesNarrowedToBf16)
+        {
+            GemmGdnGateBf16(gdnW.AlphaDevice, normOut, alphaBuf, gdnW.AlphaOutputDim, gdnW.AlphaInputDim, seqLen);
+            GemmGdnGateBf16(gdnW.BetaDevice, normOut, betaBuf, gdnW.BetaOutputDim, gdnW.BetaInputDim, seqLen);
+        }
+        else if (!TryFusedPQ2_0Gemm2(gdnW.AlphaDevice, gdnW.AlphaQt, gdnW.BetaDevice, gdnW.BetaQt,
                 normOut, alphaBuf, betaBuf, gdnW.AlphaOutputDim, gdnW.BetaOutputDim,
                 gdnW.AlphaInputDim, gdnW.BetaInputDim, seqLen, xQuantized: abDp4aShared))
         {
@@ -3678,6 +3706,13 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
                  gdnW.AlphaOutputDim, gdnW.AlphaInputDim, seqLen, xQuantized: abDp4aShared);
             Gemm(gdnW.BetaDevice, gdnW.BetaQt, normOut, betaBuf,
                  gdnW.BetaOutputDim, gdnW.BetaInputDim, seqLen, xQuantized: abDp4aShared);
+        }
+        if (_lora is not null)   // LoRA (#2097): the adapter's input is the unrotated attn_norm output
+        {
+            ApplyLoraF32(absoluteLayerIdx, "in_proj_qkv", normOut, qkvBuf, seqLen);
+            ApplyLoraF32(absoluteLayerIdx, "in_proj_z", normOut, zBuf, seqLen);
+            ApplyLoraF32(absoluteLayerIdx, "in_proj_a", normOut, alphaBuf, seqLen);
+            ApplyLoraF32(absoluteLayerIdx, "in_proj_b", normOut, betaBuf, seqLen);
         }
         ProfMark("gdn-1-proj");
 
@@ -3872,6 +3907,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         }
         Gemm(gdnW.OutDevice, gdnW.OutQt, outIn, normOut,
              gdnW.OutOutputDim, gdnW.OutInputDim, seqLen);
+        if (_lora is not null) ApplyLoraF32(absoluteLayerIdx, "out_proj", gdnOut, normOut, seqLen);
         ProfMark("gdn-7-outproj");
     }
 
@@ -3914,6 +3950,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             && SharesDp4aInput(attn.KQt, attn.VQt, attn.KInputDim, attn.VInputDim, seqLen);
         if (attnDp4aShared) QuantizeDp4aInput(projIn, attn.QInputDim, seqLen);
         Gemm(attn.QDevice, attn.QQt, projIn, qgBuf, attn.QOutputDim, attn.QInputDim, seqLen, xQuantized: attnDp4aShared);
+        if (_lora is not null) ApplyLoraF32(layer, "q_proj", normOut, qgBuf, seqLen);
         DumpDevice2D($"blk.{layer}.fa_qg", qgBuf, seqLen, qgElems);
         ProfMark("attn-1-qgproj");
 
@@ -3958,6 +3995,11 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             Gemm(attn.KDevice, attn.KQt, projIn, k, attn.KOutputDim, attn.KInputDim, seqLen, xQuantized: attnDp4aShared);
             Gemm(attn.VDevice, attn.VQt, projIn, v, attn.VOutputDim, attn.VInputDim, seqLen, xQuantized: attnDp4aShared);
         }
+        if (_lora is not null)
+        {
+            ApplyLoraF32(layer, "k_proj", normOut, k, seqLen);
+            ApplyLoraF32(layer, "v_proj", normOut, v, seqLen);
+        }
         DumpDevice2D($"blk.{layer}.fa_k", k, seqLen, numKvHeads * headDim);
         DumpDevice2D($"blk.{layer}.fa_v", v, seqLen, numKvHeads * headDim);
         ProfMark("attn-3-kvproj");
@@ -3972,9 +4014,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         ProfMark("attn-4-qknorm");
 
         // ── 5. RoPE — partial-rotary NeoX ──
-        _kernels.LaunchRoPEF32(q, k, _state.PositionsDevice,
-            seqLen, numHeads, numKvHeads, headDim, _ropeDim, _ropeTheta, 1, streamH,
-            ropeInvFreq: _ropeYarnInvFreq, ropeMscale: _ropeYarnMscale);
+        LaunchAttentionRope(q, k, seqLen, numHeads, numKvHeads, headDim, streamH);
         DumpDevice2D($"blk.{layer}.fa_q_postrope", q, seqLen, qElems);
         DumpDevice2D($"blk.{layer}.fa_k_postrope", k, seqLen, numKvHeads * headDim);
         ProfMark("attn-5-rope");
@@ -4287,6 +4327,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         }
         Gemm(attn.ODevice, attn.OQt, oIn, _state.NormOutput,
              attn.OOutputDim, attn.OInputDim, seqLen);
+        if (_lora is not null) ApplyLoraF32(layer, "o_proj", attnOut, _state.NormOutput, seqLen);
         ProfMark("attn-8-outproj");
     }
 
@@ -4770,7 +4811,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// <see cref="CudaQwen3HybridDenseForwardState.NormOutput"/> and writes the FFN output
     /// back to the same buffer. Entirely on-device — no host round-trip.
     /// </summary>
-    private void ForwardDenseFfnBody(in DeviceLayer lw, int seqLen, int hiddenSize)
+    private void ForwardDenseFfnBody(in DeviceLayer lw, int layer, int seqLen, int hiddenSize)
     {
         nint streamH = _stream.Handle;
         nint normOut = _state.NormOutput;
@@ -4794,6 +4835,11 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             Gemm(lw.GateWeight, lw.GateQt, ffnIn, ffnGate, lw.GateOutputDim, lw.GateInputDim, seqLen);
             Gemm(lw.UpWeight, lw.UpQt, ffnIn, ffnUp, lw.UpOutputDim, lw.UpInputDim, seqLen);
         }
+        if (_lora is not null)   // LoRA (#2097): unrotated post-attn-norm input
+        {
+            ApplyLoraF32(layer, "gate_proj", normOut, ffnGate, seqLen);
+            ApplyLoraF32(layer, "up_proj", normOut, ffnUp, seqLen);
+        }
         ProfMark("ffn-1-gateup");
         _kernels.LaunchSwiGLUF32(ffnGate, ffnUp, siluOut, _intermediateSize, seqLen, streamH);
         ProfMark("ffn-2-swiglu");
@@ -4806,6 +4852,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
                 permuteGdnValueHeads: false, streamH);
         }
         Gemm(lw.DownWeight, lw.DownQt, downIn, normOut, lw.DownOutputDim, lw.DownInputDim, seqLen);
+        if (_lora is not null) ApplyLoraF32(layer, "down_proj", siluOut, normOut, seqLen);
         ProfMark("ffn-3-down");
     }
 
@@ -4828,6 +4875,35 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// the dp4a path skips its own quantize launch. Only meaningful when <see cref="Dp4aActive"/> is
     /// true for <c>qt</c>; ignored otherwise.
     /// </remarks>
+    private nint _gateWidenScratch;
+    private long _gateWidenScratchElems;
+
+    /// <summary>
+    /// #2082: runs a narrowed (BF16-on-device) GDN gate. The gate is tiny (NVHead x hidden), so it is widened into a bounded grow-only F32 scratch
+    /// (BF16 to F32 is an exact shift) and run through the same cuBLAS LinearF32 as an F32-declared gate: the result is bit-identical to the F32
+    /// route, unlike the F16 dequant route a BF16 tensor takes through <see cref="Gemm"/>, which would also round the activations to F16.
+    /// Build-verified only: no CUDA GPU was reachable when this was written.
+    /// </summary>
+    private void GemmGdnGateBf16(nint weightBf16, nint x, nint y, int m, int k, int seqLen)
+    {
+        long elems = (long)m * k;
+        if (elems > _gateWidenScratchElems)
+        {
+            FreeIfNonZero(ref _gateWidenScratch);
+            _gateWidenScratchElems = 0;
+            AdmitDeviceGrowth(elems * sizeof(float), $"GDN gate BF16->F32 scratch ({elems:N0} elements)");
+            _gateWidenScratch = AllocDevice(elems * sizeof(float));
+            _gateWidenScratchElems = elems;
+            // CLAUDE.md rule 2: a widened scratch is an expansion; log its byte cost (bounded, grow-only, one gate at a time).
+            Console.Error.WriteLine(
+                $"[dotLLM.Cuda] GDN gates are stored BF16 (DOTLLM_CUDA_GDN_GATE_BF16_NARROW=1) and widened per call into an F32 scratch: {elems * sizeof(float):N0} bytes " +
+                $"({elems:N0} elements, grow-only, one gate at a time) (issue #2082).");
+        }
+        nint streamH = _stream.Handle;
+        _kernels.LaunchDequantToF32(weightBf16, QuantizationType.BF16, _gateWidenScratch, checked((int)elems), streamH);
+        CudaGemm.LinearF32(_cublas.Handle, x, _gateWidenScratch, y, seqLen, k, m, streamH);
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Gemm(nint weight, QuantizationType qt, nint x, nint y, int m, int k, int seqLen,
         bool xQuantized = false)
@@ -4849,6 +4925,25 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             if (xQuantized) AssertDp4aQuantizedFor(x, k, seqLen);
             else QuantizeDp4aInput(x, k, seqLen);
             LaunchPq2_0Quantized(weight, y, m, k, seqLen, streamH);
+            return;
+        }
+
+        // #2074: upstream ggml Q2_0 (Ternary-Bonsai-2.5 Q2_0 file): 1..8 rows read the packed blocks in place. Wider batches fall through to the
+        // bounded dequant + cuBLAS path below (LaunchDequantToF16 has a Q2_0 arm); that expansion is demand-sized, grow-only F16 scratch, see #495 / #1107.
+        if (qt == QuantizationType.Q2_0 && seqLen <= CudaKernels.Q2_0GemvMaxCols && (k % 64) == 0)
+        {
+            _kernels.LaunchQ2_0GemvF32(weight, x, y, m, k, seqLen, streamH);
+            return;
+        }
+
+        // #2079: wider Q2_0 batches (prefill, perplexity) read the raw blocks in place through the dp4a / int8-mma MMQ on Q8-style
+        // activations (the PQ2_0 quantizer), instead of widening the matrix to F16 scratch for cuBLAS below.
+        if (Q2_0MmqActive(qt, k, seqLen))
+        {
+            QuantizeDp4aInput(x, k, seqLen);
+            _kernels.LaunchQ2_0Mmq(weight, _activQ8InScratch, _activQ8MetaScratch, y, m, k, seqLen,
+                CudaSmallSGemvDispatch.MmqTileColumns(seqLen, _kernels.HasQ2_0MmqMma), streamH);
+            _q2_0MmqLaunches++;
             return;
         }
 
@@ -4925,6 +5020,15 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         int activOutElems = checked((int)((long)seqLen * m));
         EnsureActivF16InScratch(activInElems);
         EnsureActivF16OutScratch(activOutElems);
+        if (qt == QuantizationType.Q2_0 && !_warnedQ2_0DequantFallback)
+        {
+            // #2074 / CLAUDE.md rule 2: the in-place Q2_0 prefill GEMM is off (DOTLLM_CUDA_Q2_0_MMQ=0) or its PTX / the dp4a quantizer PTX is missing or stale, so this projection is widened to F16 scratch
+            // (admitted against free VRAM by EnsureDequantScratchF16Weight). Logged once per model.
+            _warnedQ2_0DequantFallback = true;
+            Console.Error.WriteLine(
+                $"[dotLLM.Cuda] Q2_0 prefill GEMM not in use above {CudaKernels.Q2_0GemvMaxCols} rows (DOTLLM_CUDA_Q2_0_MMQ=0 or PTX missing): {seqLen}-row projections dequantize " +
+                $"the weight to F16 scratch for cuBLAS (this one {totalElems * sizeof(ushort) >> 20} MiB; grow-only, admitted against free VRAM) (issue #2074).");
+        }
         EnsureDequantScratchF16Weight(totalElems);   // #495: demand-sized, grow-only
 
         if (qt == QuantizationType.I2_S)
@@ -4956,7 +5060,9 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// </summary>
     private void GemmLmHead(nint weight, QuantizationType qt, nint x, nint y, int m, int k, int seqLen)
     {
-        if (seqLen == 1 || qt == QuantizationType.F32 || CudaWideProjection.BoundedLmHeadOverride == false)
+        if (seqLen == 1 || qt == QuantizationType.F32 || CudaWideProjection.BoundedLmHeadOverride == false
+            || (qt == QuantizationType.Q2_0 && seqLen <= CudaKernels.Q2_0GemvMaxCols)    // #2074: packed GEMV, no head expansion
+            || Q2_0MmqActive(qt, k, seqLen))                                              // #2079: in-place MMQ, no head expansion
         {
             Gemm(weight, qt, x, y, m, k, seqLen);
             return;
@@ -5107,6 +5213,27 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     }
 
     /// <summary>
+    /// Whether a <paramref name="qt"/> projection over <paramref name="seqLen"/> rows takes the in-place Q2_0 prefill GEMM
+    /// (issue #2079): upstream-ggml Q2_0, wider than the 8-column GEMV, not opted out
+    /// (<see cref="CudaSmallSGemvDispatch.Q2_0MmqEnvVar"/>=0), and the Q2_0 MMQ plus the dp4a quantizer PTX loaded. When the PTX is
+    /// missing or stale it warns once and returns <see langword="false"/>, so the #2074 dequant + cuBLAS expansion keeps running
+    /// (and logs that it is doing so).
+    /// </summary>
+    private bool Q2_0MmqActive(QuantizationType qt, int k, int seqLen)
+    {
+        if (qt != QuantizationType.Q2_0 || !CudaSmallSGemvDispatch.CoversQ2_0Mmq(seqLen)) return false;
+        System.Diagnostics.Debug.Assert(k % 64 == 0, "a Q2_0 row is whole 64-element blocks, so k is always a multiple of 64");
+        if (_kernels.HasQ2_0Mmq) return true;
+        if (!_warnedNoQ2_0Mmq)
+        {
+            _warnedNoQ2_0Mmq = true;
+            Console.Error.WriteLine("[dotLLM.Cuda] the in-place Q2_0 prefill GEMM is unavailable (" + _kernels.Q2_0MmqUnavailableReason +
+                ") - keeping dequant-to-F16 + cuBLAS for wide Q2_0 projections (issue #2079).");
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Runs the PQ2_0 projection that matches <paramref name="seqLen"/> over the already-quantized
     /// activation scratch: #485's exact-width GEMV at 1..8 rows, #490's tiled GEMM above.
     /// </summary>
@@ -5154,9 +5281,12 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// </summary>
     internal int Pq2_0MmqLaunchCount => _pq2_0MmqLaunches;
 
+    /// <summary>Test hook (issue #2079): in-place Q2_0 prefill GEMM launches - the control proving a wide forward took the new kernel, not dequant + cuBLAS.</summary>
+    internal int Q2_0MmqLaunchCount => _q2_0MmqLaunches;
+
     /// <summary>Resets <see cref="Dp4aLaunchCounts"/> and <see cref="Pq2_0MmqLaunchCount"/>.</summary>
     internal void ResetDp4aLaunchCounts()
-        => (_dp4aGemvLaunches, _dp4aQuantizeLaunches, _pq2_0MmqLaunches) = (0, 0, 0);
+        => (_dp4aGemvLaunches, _dp4aQuantizeLaunches, _pq2_0MmqLaunches, _q2_0MmqLaunches) = (0, 0, 0, 0);
 
     /// <summary>
     /// Quantizes <paramref name="x"/> (<c>[seqLen, k]</c> F32) into the dp4a int8 scratch (issue #485).
@@ -5382,6 +5512,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         if (_disposed) return;
         _disposed = true;
         _context.MakeCurrent();
+        DisposeLora();
         DisposeDecodeGraph();
         DisposeDFlash();
         _tapState?.Dispose();
@@ -5391,6 +5522,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             FreeLayer(ref _layers[i]);
         }
 
+        FreeIfNonZero(ref _gateWidenScratch);
+        _gateWidenScratchElems = 0;
         FreeIfNonZero(ref _dequantScratchF16Weight);
         _dequantScratchF16WeightElems = 0;
         FreeIfNonZero(ref _activF16InScratch);
@@ -5426,6 +5559,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         FreeIfNonZero(ref _attnMmaDecodeQF16);
         FreeIfNonZero(ref _attnFlashPrefillQF16);
         FreeIfNonZero(ref _ropeYarnInvFreq);
+        FreeIfNonZero(ref _mropeAxisDevice);
 
         // MTP (issue #253): free the trailing NextN head's device weights (a no-op when absent).
         if (_mtpHead is { } mtpHead)
@@ -5598,6 +5732,38 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         return s_pq2_0RepackFunc;
     }
 
+    /// <summary>#2082: <c>DOTLLM_CUDA_GDN_GATE_BF16_NARROW=1</c> stores exactly-BF16 F32 GDN gates as BF16 on device. Opt-in until it has run on a CUDA GPU.</summary>
+    internal static bool GdnGateBf16NarrowEnabled { get; set; } = GdnGateNarrowing.EnvEnabled("DOTLLM_CUDA_GDN_GATE_BF16_NARROW", defaultOn: false);
+
+    /// <summary>True when narrowing is enabled and BOTH gates are F32 tensors whose every value is exactly BF16 (and whose row length is even).</summary>
+    private static bool CanNarrowGatePair(GgufDataBase dataBase, GgufTensorDescriptor alpha, GgufTensorDescriptor beta)
+    {
+        static GdnGateNarrowing.GateTensor Of(GgufDataBase db, GgufTensorDescriptor d)
+            => GdnGateNarrowing.GateOf(d, GdnGateBf16NarrowEnabled ? db.Of(d) : 0);
+        if (!GdnGateBf16NarrowEnabled) return false;
+        return GdnGateNarrowing.CanNarrowPair(true, Of(dataBase, alpha), Of(dataBase, beta));
+    }
+
+    /// <summary>Uploads an alpha/beta gate tensor; with <paramref name="narrow"/> (a checked, exactly-BF16 F32 tensor) the device copy is BF16.</summary>
+    private static nint UploadGdnGateRaw(GgufDataBase dataBase, GgufTensorDescriptor desc, List<nint> allocs, bool narrow, out QuantizationType qt)
+    {
+        qt = desc.QuantizationType;
+        if (!narrow)
+            return UploadRawTensor(dataBase, desc, allocs);
+        long count = desc.Shape.ElementCount;
+        // Aligned native scratch, never a managed array (CLAUDE.md memory rules); freed as soon as the copy is on the device.
+        nint host = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)(count * sizeof(ushort)), 64);
+        try
+        {
+            GdnGateNarrowing.NarrowToBf16(dataBase.Of(desc), (ushort*)host, count);
+            nint device = AllocDevice(count * sizeof(ushort), allocs);
+            CopyHtoD(device, host, count * sizeof(ushort));
+            qt = QuantizationType.BF16;
+            return device;
+        }
+        finally { System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)host); }
+    }
+
     private static nint UploadRawTensor(GgufDataBase dataBase, GgufTensorDescriptor desc, List<nint>? allocs = null)
     {
         int innerDim = desc.Shape[0];
@@ -5703,6 +5869,9 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         public QuantizationType BetaQt;
         public int BetaInputDim;
         public int BetaOutputDim;
+
+        /// <summary>#2082: alpha and beta were F32 in the file but exactly BF16, and are stored BF16 on device; GemmGdnGateBf16 runs them.</summary>
+        public bool GatesNarrowedToBf16;
 
         public nint Conv1dWeightDevice;
         public nint Conv1dBiasDevice;

@@ -1,0 +1,130 @@
+using DotLLM.Core.Attention;
+using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Cuda.Interop;
+using DotLLM.Models.Architectures;
+
+namespace DotLLM.Cuda.Architectures;
+
+/// <summary>
+/// Runtime LoRA for the CUDA Qwen3.5 / 3.6 MoE hybrid (#2108, #2121), matching the CPU <see cref="Qwen3MoeHybridTransformerModel"/> exactly (the site contract is
+/// <see cref="Qwen3MoeHybridLora"/>): routed experts <c>mlp.experts.{j}.{gate,up,down}_proj</c> (delta added to each expert's gate / up GEMM output before SwiGLU and down
+/// GEMM output), Gated-DeltaNet <c>in_proj_qkv / in_proj_z / in_proj_a / in_proj_b / out_proj</c>, full-attention <c>q_proj</c> (the fused <c>[q | gate]</c>) <c>/ k_proj / v_proj / o_proj</c>
+/// and the shared expert <c>mlp.shared_expert.{gate,up,down}_proj</c>, scale <c>alpha / rank</c>; a target with no hook (the router, the shared-expert gate vector) is refused whole
+/// (<see cref="Qwen3MoeHybridLora.RequireKnownSites"/>). Factors are resident as F16 (<see cref="CudaLoraWeightsF16"/>, the #2101 approach) and the
+/// delta is the fused low-rank kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110) per expert site with an F32 stage-1 tmp by default, BF16 opt-in (<see cref="CudaMoeLoraHook"/>); no F32 widen scratch.
+/// While an adapter is active the MoE layer takes the per-expert loop (no device-routed decode, no bucketed prefill, no grouped GEMV). There is no decode graph.
+/// <b>Build-verified only on the dev host (no NVIDIA GPU).</b>
+/// </summary>
+public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
+{
+    private CudaMoeLoraHook? _moeLora;          // the active adapter's hook while a forward runs; null otherwise (this model has no decode graph, so no capture is keyed on it)
+    private CudaMoeLoraHook? _moeLoraStaged;    // cached staging of the last adapter (re-used while the same adapter object is passed)
+
+    /// <summary>Applies a runtime LoRA adapter (#2108, #2121): experts, GDN, attention and the shared expert; a target with no hook is refused.</summary>
+    public bool SupportsRuntimeLora => true;
+
+    /// <summary>Test seam: a deliberately wrong delta (mutants); <see cref="CudaMoeLoraHook.Mutant.None"/> in production.</summary>
+    internal CudaMoeLoraHook.Mutant LoraMutation { get; set; }
+
+    /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (F32 by default, <c>bf16</c> opts in; as the Qwen3.5 hybrid).</summary>
+    internal bool? LoraTmpBf16Override { get; set; }
+
+    /// <summary>The staged hook of the last adapter, for tests (mutants, applied-site counts); null before the first adapter forward.</summary>
+    internal CudaMoeLoraHook? StagedLoraHook => _moeLoraStaged;
+
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
+        => ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, lastTokenLogitsOnly: false);
+
+    private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
+        ILoraAdapter? adapter, bool lastTokenLogitsOnly)
+    {
+        if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        RequireAdapterAcceptable(adapter);   // before any device work or state change (cached per adapter)
+        _context.MakeCurrent();
+        if (!_kernels.HasLoraDeltaF16)
+            throw new NotSupportedException("CUDA Qwen3.5 MoE hybrid: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
+        if (!ReferenceEquals(_moeLoraStaged?.Source, adapter))
+        {
+            _moeLoraStaged?.Dispose();
+            _moeLoraStaged = null;
+            _moeLoraStaged = new CudaMoeLoraHook(adapter, MoeNumExperts());
+        }
+        _moeLoraStaged.TmpBf16Override = LoraTmpBf16Override;
+        _moeLora = _moeLoraStaged;
+        try { return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly); }
+        finally { _moeLora = null; }
+    }
+
+    private int MoeNumExperts()
+    {
+        for (int i = 0; i < _layers.Length; i++)
+            if (_layers[i].Moe.NumExperts > 0) return _layers[i].Moe.NumExperts;
+        throw new InvalidOperationException("The model has no routed-expert layer to adapt.");
+    }
+
+    private ILoraAdapter? _validatedAdapter;   // last adapter that passed validation: the per-forward check is one reference compare
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Every entry must be a routed-expert site that exists on its layer with the expert projection's shape, checked before anything is staged or enqueued (an
+    /// adapter with any other target is refused whole, naming the sites). Cached per adapter instance.
+    /// </remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _validatedAdapter)) return;
+        Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(CudaQwen3MoeHybridTransformerModel));
+        Qwen3MoeHybridLora.RequireFit(adapter, nameof(CudaQwen3MoeHybridTransformerModel), _layers.Length, Config.HiddenSize,
+            layer => (_layers[layer].Moe.NumExperts, _layers[layer].Moe.IntermediateSize), NonExpertSiteShape);
+        _validatedAdapter = adapter;
+    }
+
+    /// <summary>Base-projection (input, output) dims of a non-expert LoRA site, or null when the layer has no such projection (the CPU model's twin).</summary>
+    private (int In, int Out)? NonExpertSiteShape(int layer, string proj)
+    {
+        ref readonly DeviceLayer lw = ref _layers[layer];
+        if (Qwen3MoeHybridLora.Classify(proj) == Qwen3MoeHybridLora.SiteKind.Shared)
+        {
+            int sI = lw.Moe.SharedIntermediateSize;
+            if (sI <= 0 || lw.Moe.SharedGateDevice is not { Length: 1 }) return null;
+            return proj == Qwen3MoeHybridLora.SharedDownProj ? (sI, Config.HiddenSize) : (Config.HiddenSize, sI);
+        }
+        if (lw.Gdn is { } g)
+            return proj switch
+            {
+                "in_proj_qkv" => (g.QkvInputDim, g.QkvOutputDim),
+                "in_proj_z" => (g.GateInputDim, g.GateOutputDim),
+                "in_proj_a" => (g.AlphaInputDim, g.AlphaOutputDim),
+                "in_proj_b" => (g.BetaInputDim, g.BetaOutputDim),
+                "out_proj" => (g.OutInputDim, g.OutOutputDim),
+                _ => null,
+            };
+        if (lw.FullAttn is { } a)
+            return proj switch
+            {
+                "q_proj" => (a.QInputDim, a.QOutputDim),
+                "k_proj" => (a.KInputDim, a.KOutputDim),
+                "v_proj" => (a.VInputDim, a.VOutputDim),
+                "o_proj" => (a.OInputDim, a.OOutputDim),
+                _ => null,
+            };
+        return null;
+    }
+
+    /// <summary>Adds the active adapter's delta for (<see cref="CudaMoeLoraHook.Layer"/>, <paramref name="proj"/>) to <paramref name="y"/> after its base projection; a no-op without an adapter or without that site.</summary>
+    private void ApplyLoraSite(string proj, nint x, nint y, int rows)
+    {
+        if (_moeLora is { } lora) lora.ApplySite(_kernels, _stream.Handle, proj, x, y, rows);
+    }
+
+    private void DisposeLora()
+    {
+        _moeLoraStaged?.Dispose();
+        _moeLoraStaged = null;
+        _moeLora = null;
+        _validatedAdapter = null;
+    }
+}

@@ -24,6 +24,9 @@ internal sealed class ModelsForm : Form
     private readonly ListView _pulls = NewListView();
     private readonly TextBox _repoId = new() { PlaceholderText = "org/repo (Hugging Face)" };
     private readonly TextBox _filename = new() { PlaceholderText = "model-Q4_K_M.gguf" };
+    private readonly ComboBox _variant = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 260 };
+    private readonly Label _variantNote = new() { AutoSize = true, ForeColor = System.Drawing.Color.DarkOrange, Text = "" };
+    private IReadOnlyList<PullVariantChoice> _variantChoices = PullVariantViewModel.BuildChoices(null);
     private readonly ComboBox _loadDevice = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 130 };
     private readonly TextBox _loadKeepAlive = new() { Width = 90, PlaceholderText = "keep-alive s" };
     private readonly Label _statusLabel = new() { AutoSize = true, Text = "" };
@@ -43,6 +46,7 @@ internal sealed class ModelsForm : Form
         MinimizeBox = false;
 
         _resident.Columns.Add("Model", 280);
+        _resident.Columns.Add("Variant", 110);
         _resident.Columns.Add("Active", 60);
         _resident.Columns.Add("Size", 90);
         _resident.Columns.Add("Idle", 80);
@@ -50,15 +54,20 @@ internal sealed class ModelsForm : Form
         _resident.Columns.Add("Auto-unload in", 120);
 
         _available.Columns.Add("Model id", 280);
+        _available.Columns.Add("Variant", 110);
         _available.Columns.Add("Repo", 240);
         _available.Columns.Add("Size", 90);
         _available.Columns.Add("Enabled", 80);
 
         _pulls.Columns.Add("Job", 200);
-        _pulls.Columns.Add("File", 280);
+        _pulls.Columns.Add("File", 240);
+        _pulls.Columns.Add("Variant", 110);
         _pulls.Columns.Add("Status", 100);
         _pulls.Columns.Add("Progress", 140);
 
+        ShowVariantChoices(_variantChoices);
+        _variant.SelectedIndexChanged += (_, _) => OnVariantSelected();
+        _repoId.Leave += async (_, _) => await LoadVariantsAsync().ConfigureAwait(true);
         Controls.Add(BuildLayout());
         _poll.Tick += async (_, _) => await ReloadAsync().ConfigureAwait(true);
 
@@ -159,7 +168,8 @@ internal sealed class ModelsForm : Form
             SetStatus($"Loading {model.ModelId}…");
             await _api.LoadModelAsync(new TrayLoadRequest
             {
-                Model = model.FullPath,
+                // A base + LoRA adapter variant (#2111) is loaded by its model id: its path is the stock base, which would load without the adapter.
+                Model = model.LoadReference,
                 Device = _loadDevice.SelectedIndex > 0 ? (string)_loadDevice.SelectedItem! : null,
                 KeepAlive = keepAlive,
             }).ConfigureAwait(true);
@@ -203,26 +213,59 @@ internal sealed class ModelsForm : Form
         panel.Controls.Add(new Label { Text = "Pull:", AutoSize = true, Padding = new Padding(0, 6, 4, 0) });
         panel.Controls.Add(_repoId);
         panel.Controls.Add(_filename);
+        panel.Controls.Add(new Label { Text = "Variant:", AutoSize = true, Padding = new Padding(8, 6, 2, 0) });
+        panel.Controls.Add(_variant);
+        panel.Controls.Add(_variantNote);
         panel.Controls.Add(Button("Start download", async () =>
         {
-            if (string.IsNullOrWhiteSpace(_repoId.Text) || string.IsNullOrWhiteSpace(_filename.Text))
+            // Stock unless a variant is picked: the dropdown starts on "Stock" and is repopulated per repo, never preselected.
+            var choice = _variant.SelectedIndex >= 0 && _variant.SelectedIndex < _variantChoices.Count ? _variantChoices[_variant.SelectedIndex] : null;
+            if (!PullVariantViewModel.TryBuildRequest(_repoId.Text, _filename.Text, choice, out var pullRequest, out var pullError))
             {
-                SetStatus("Both a repo id and a filename are required.");
+                SetStatus(pullError ?? "Both a repo id and a filename are required.");
                 return;
             }
 
             // Non-streaming start: the job outlives this dialog either way (only DELETE cancels),
             // and the Downloads list polls GET /v1/models/pull, which also re-attaches to jobs
             // started before the tray was opened.
-            var job = await _api.StartPullAsync(new TrayPullRequest
-            {
-                RepoId = _repoId.Text.Trim(),
-                Filename = _filename.Text.Trim(),
-            }).ConfigureAwait(true);
+            var job = await _api.StartPullAsync(pullRequest!).ConfigureAwait(true);
 
-            SetStatus($"Download {job.Id} started. It continues even if you close this window.");
+            SetStatus($"Download {job.Id} started" + (job.Variant is { } v ? $" (variant {v}; sha256 is verified on completion)" : "")
+                + ". It continues even if you close this window.");
         }));
         return panel;
+    }
+
+    private void ShowVariantChoices(IReadOnlyList<PullVariantChoice> choices)
+    {
+        _variantChoices = choices;
+        _variant.Items.Clear();
+        foreach (var c in choices) _variant.Items.Add(c.Label);
+        _variant.SelectedIndex = 0;   // always stock
+        OnVariantSelected();
+    }
+
+    private void OnVariantSelected()
+    {
+        var choice = _variant.SelectedIndex >= 0 && _variant.SelectedIndex < _variantChoices.Count ? _variantChoices[_variant.SelectedIndex] : null;
+        _filename.Enabled = choice is null || choice.IsStock;   // a variant pins its own file
+        _variantNote.Text = choice?.Warning ?? "";
+    }
+
+    /// <summary>Repopulates the variant dropdown for the repo typed in the pull box (stock stays the selected, first choice).</summary>
+    private async Task LoadVariantsAsync()
+    {
+        string repo = _repoId.Text.Trim();
+        try
+        {
+            var list = repo.Length == 0 ? null : await _api.GetVariantsAsync(repo).ConfigureAwait(true);
+            ShowVariantChoices(PullVariantViewModel.BuildChoices(list?.Variants));
+        }
+        catch (Exception ex) when (ex is DotLlmApiException or HttpRequestException or TaskCanceledException)
+        {
+            ShowVariantChoices(PullVariantViewModel.BuildChoices(null));
+        }
     }
 
     private Control PullButtons()
@@ -289,6 +332,7 @@ internal sealed class ModelsForm : Form
             Fill(_resident, resident.Data ?? [], model =>
             [
                 model.Id ?? "",
+                model.VariantLabel,
                 model.IsActive ? "yes" : "",
                 FormatBytes(model.SizeBytes),
                 FormatSeconds(model.IdleSeconds),
@@ -300,6 +344,7 @@ internal sealed class ModelsForm : Form
             Fill(_available, available.Models ?? [], model =>
             [
                 model.ModelId ?? "",
+                model.VariantLabel,
                 model.RepoId ?? "",
                 FormatBytes(model.SizeBytes),
                 // IsEnabled, not Enabled: an absent `enabled` means enabled. Reading the raw
@@ -311,6 +356,7 @@ internal sealed class ModelsForm : Form
             [
                 job.Id ?? "",
                 job.Filename ?? "",
+                job.Variant ?? "",
                 job.Status ?? "",
                 job.Percent is { } percent
                     ? percent.ToString("0.0", CultureInfo.CurrentCulture) + "%"

@@ -36,6 +36,8 @@ public sealed partial class TextGenerator
     private readonly PromptLookupOptions? _promptLookup;
     private readonly Func<ModelConfig, int, Core.Attention.IKvCache>? _draftKvCacheFactory;
     private readonly int _speculativeCandidates;
+    private bool _warnedDraftUnsupported;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _reportedSpeculationBlockers = new();
     private readonly int _mtpCandidates;   // MTP depth: the model's preferred K when the caller kept the library default
     private readonly bool _mtpEnabled;
     private readonly HybridPrefillDecodeStrategy? _hybridStrategy;
@@ -104,7 +106,21 @@ public sealed partial class TextGenerator
     private readonly bool _extraCheckpoints;
     private long _recurrentTokenClock;        // prompt tokens the single slot has been asked about: the own-length clock
     private long _legacyPrefixProtected;      // single-slot requests that ran cold to protect an unexpired conversation
+    private IReadOnlyList<DotLLM.Core.Vision.ImageSpan>? _requestImages;   // image spans of the running request (#2035); null when it has none. Such a request reuses and stores no prefix
     private int _requestSavePoint = -1;       // the running request's save point (start of its last user message), or -1
+    /// <summary>
+    /// The adapter a request runs with: its own, else <see cref="DefaultAdapter"/>. On a generator that has a default, a DIFFERENT non-null adapter is refused: it
+    /// can only be an adapter resolved against another model (a request that raced a model swap), and running it would stack or replace the variant's own.
+    /// </summary>
+    private ILoraAdapter? EffectiveAdapter(ILoraAdapter? adapter)
+    {
+        var d = DefaultAdapter;
+        if (d is not null && adapter is not null && !ReferenceEquals(adapter, d))
+            throw new InvalidOperationException("This model is served with its own LoRA adapter (a base + adapter variant); a different adapter cannot be applied to it.");
+        return adapter ?? d;
+    }
+
+    private bool _requestHadAdapter;          // the running request carries a LoRA adapter: it may not leave a recurrent checkpoint a base-model request could restore
     private bool _lastLookupProtected;        // the most recent request was a protected miss (telemetry)
 
     /// <summary>A recurrent-state checkpoint at <paramref name="Position"/> tokens of its entry's history.</summary>
@@ -289,6 +305,11 @@ public sealed partial class TextGenerator
         _speculativeCandidates = speculativeCandidates;
         _mtpCandidates = speculativeCandidates == DefaultSpeculativeCandidates && model.MtpPreferredDraftTokens > 0
             ? Math.Min(model.MtpPreferredDraftTokens, MtpCostModel.MaxK) : speculativeCandidates;
+        if (model.SupportsMtp && _mtpCandidates > model.MtpMaxDraftTokens)
+        {
+            Console.Error.WriteLine($"[mtp] K={_mtpCandidates} exceeds the {model.MtpMaxDraftTokens} drafts this model's drafter produces per round; using K={model.MtpMaxDraftTokens}.");
+            _mtpCandidates = model.MtpMaxDraftTokens;
+        }
         _mtpEnabled = mtpEnabled;
         _hybridStrategy = hybridStrategy;
         _prefillChunkSize = prefillChunkSize;
@@ -403,8 +424,11 @@ public sealed partial class TextGenerator
         CancellationToken cancellationToken = default)
     {
         options ??= new InferenceOptions();
+        adapter = EffectiveAdapter(adapter);   // a model served as "base + adapter" (#2111) applies it on EVERY path through this generator
+        LoraAdmission.EnsureSupported(_model, adapter);   // #2108: refuse before any prefill, never run the base model and drop the adapter
 
         int[] promptIds = _tokenizer.Encode(prompt);
+        promptIds = ExpandImagePlaceholders(promptIds, options, adapter);
         int promptLen = promptIds.Length;
         int maxTokens = options.MaxTokens;
         int vocabSize = _model.Config.VocabSize;
@@ -473,9 +497,10 @@ public sealed partial class TextGenerator
         // MTP needs the whole sequence absorbed into its head from position 0 (issue #469). A
         // prefix-cache hit skips the cached prefix's forward, so it decodes with MTP only when the
         // snapshot kept the head state that absorbed that prefix (issue #1088).
-        var mtpGate = GateFor(pipeline.IsStochastic);
+        var mtpGate = GateFor(pipeline.IsStochastic)?.ForContext(promptLen);
         var resumedMtp = TakeResumedMtpState();
-        bool useMtp = ShouldUseMtp(captureLogprobs) && (cachedTokenCount == 0 || resumedMtp is not null)
+        // The prefix-hit condition goes first: a context-gated drafter (IContextGatedMtp) attaches inside ShouldUseMtp, and a hit without a resumed head cannot speculate anyway.
+        bool useMtp = (cachedTokenCount == 0 || resumedMtp is not null) && ShouldUseMtp(captureLogprobs, (int)Math.Min((long)promptLen + maxTokens, int.MaxValue), adapter)
             && (mtpGate?.ShouldUseMtp(maxTokens) ?? true);
         TraceGate(mtpGate, pipeline.IsStochastic, useMtp, captureLogprobs, cachedTokenCount);
         if (useMtp)
@@ -735,8 +760,8 @@ public sealed partial class TextGenerator
             }
 
             int specDrafted = 0, specAccepted = 0, specSteps = 0;
-            bool useDraftSpec = _draftModel != null && !captureLogprobs && IsEffectivelyGreedy(options);
-            bool useLookupSpec = UsePromptLookup(useDraftSpec, useMtp, captureLogprobs, options);
+            bool useDraftSpec = UseDraftSpec(captureLogprobs, options, kvCache, adapter);
+            bool useLookupSpec = UsePromptLookup(useDraftSpec, useMtp, captureLogprobs, options, kvCache, adapter);
             int mtpFallbackStep = 0;                // > 0: the MTP rounds measured slower than plain decode; plain decode resumes at this step (#900)
             long mtpTicks = 0; int mtpTokens = 0;   // MTP-segment wall ticks / committed tokens, for the adaptive gate
 
@@ -750,7 +775,7 @@ public sealed partial class TextGenerator
                     greedy: true, seed: options.Seed);
                 Core.Attention.IKvCache? draftKvCache = useDraftSpec ? AllocateDraftKvCache(cacheSize) : null;
                 PromptLookupDrafter? lookup = useLookupSpec ? CreatePromptLookupDrafter(promptIds, generatedIds, cacheSize) : null;
-                int specK = lookup is null ? _speculativeCandidates : Math.Min(_promptLookup!.DraftTokens, _model.MaxAllRowLogitsLength - 1);
+                int specK = Math.Min(lookup is null ? _speculativeCandidates : _promptLookup!.DraftTokens, _model.MaxAllRowLogitsLength - 1);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(specK + 1);
                 try
                 {
@@ -851,7 +876,7 @@ public sealed partial class TextGenerator
                         if (pos >= cacheSize) break;
 
                         // The measured MTP round cost per token is above plain decode's: finish this request on the plain loop below.
-                        if (mtpCtl is not null && mtpCtl.ShouldFallBack(mtpGate!.PlainMsPerToken)) { mtpFallbackStep = step; break; }
+                        if (mtpCtl is not null && mtpCtl.ShouldFallBack(mtpGate!.PlainMsPerToken)) { mtpFallbackStep = step; mtpCtl.RecordFallback(); break; }
 
                         int remaining = maxTokens - step;
                         int k = mtpCtl?.NextK(remaining) ?? Math.Min(_mtpCandidates, remaining);
@@ -1009,7 +1034,7 @@ public sealed partial class TextGenerator
                 prefillTicks * 1000.0 / Stopwatch.Frequency,
                 decodeTicks * 1000.0 / Stopwatch.Frequency,
                 finishReason);
-            RecordMtpGate(mtpGate, useMtp, generatedIds.Count, mtpTicks, mtpTokens, decodeTicks, samplerTicks);
+            RecordMtpGate(mtpGate, useMtp, generatedIds.Count, mtpTicks, mtpTokens, decodeTicks, samplerTicks, fellBack: mtpFallbackStep > 0);
             return BuildResponse(promptLen, generatedIds, finishReason,
                 prefillTicks, decodeTicks, samplerTicks, GetKvCacheBytes(kvCache), cachedTokenCount,
                 specDrafted, specAccepted, specSteps, logprobsList?.ToArray(),
@@ -1046,8 +1071,11 @@ public sealed partial class TextGenerator
         ILoraAdapter? adapter = null)
     {
         options ??= new InferenceOptions();
+        adapter = EffectiveAdapter(adapter);   // see GenerateCore
+        LoraAdmission.EnsureSupported(_model, adapter);   // #2108: refuse before any prefill, never run the base model and drop the adapter
 
         int[] promptIds = _tokenizer.Encode(prompt);
+        promptIds = ExpandImagePlaceholders(promptIds, options, adapter);
         int promptLen = promptIds.Length;
         int maxTokens = options.MaxTokens;
         int vocabSize = _model.Config.VocabSize;
@@ -1102,9 +1130,10 @@ public sealed partial class TextGenerator
         long kvBytes = GetKvCacheBytes(kvCache);
 
         // Hybrid mode: same gating as the non-streaming path, MTP on a prefix hit included (issue #1088).
-        var mtpGate = GateFor(pipeline.IsStochastic);
+        var mtpGate = GateFor(pipeline.IsStochastic)?.ForContext(promptLen);
         var resumedMtp = TakeResumedMtpState();
-        bool useMtp = ShouldUseMtp(captureLogprobs) && (cachedTokenCount == 0 || resumedMtp is not null)
+        // The prefix-hit condition goes first: a context-gated drafter (IContextGatedMtp) attaches inside ShouldUseMtp, and a hit without a resumed head cannot speculate anyway.
+        bool useMtp = (cachedTokenCount == 0 || resumedMtp is not null) && ShouldUseMtp(captureLogprobs, (int)Math.Min((long)promptLen + maxTokens, int.MaxValue), adapter)
             && (mtpGate?.ShouldUseMtp(maxTokens) ?? true);
         TraceGate(mtpGate, pipeline.IsStochastic, useMtp, captureLogprobs, cachedTokenCount);
         if (useMtp)
@@ -1125,6 +1154,7 @@ public sealed partial class TextGenerator
         long prefillTicks = 0;
         long decodeTicks = 0;
         long mtpTicks = 0; int mtpTokens = 0;   // MTP-segment wall ticks / committed tokens, for the adaptive gate (read in the finally)
+        int mtpFallbackStep = 0;                // > 0: the MTP rounds measured slower than plain decode; plain decode resumes at this step (#900)
         long samplerTicks = 0;
 
         try
@@ -1291,9 +1321,8 @@ public sealed partial class TextGenerator
             }
 
             int specDrafted = 0, specAccepted = 0, specSteps = 0;
-            bool useDraftSpec = _draftModel != null && !captureLogprobs && IsEffectivelyGreedy(options);
-            bool useLookupSpec = UsePromptLookup(useDraftSpec, useMtp, captureLogprobs, options);
-            int mtpFallbackStep = 0;                // > 0: the MTP rounds measured slower than plain decode; plain decode resumes at this step (#900)
+            bool useDraftSpec = UseDraftSpec(captureLogprobs, options, kvCache, adapter);
+            bool useLookupSpec = UsePromptLookup(useDraftSpec, useMtp, captureLogprobs, options, kvCache, adapter);
 
             // Speculative decode disabled when logprobs requested — no per-position logit access.
             // Also disabled when sampling isn't effectively greedy (see Wave 8 / issue #121).
@@ -1304,7 +1333,7 @@ public sealed partial class TextGenerator
                     greedy: true, seed: options.Seed);
                 Core.Attention.IKvCache? draftKvCache = useDraftSpec ? AllocateDraftKvCache(cacheSize) : null;
                 PromptLookupDrafter? lookup = useLookupSpec ? CreatePromptLookupDrafter(promptIds, generatedIds, cacheSize) : null;
-                int specK = lookup is null ? _speculativeCandidates : Math.Min(_promptLookup!.DraftTokens, _model.MaxAllRowLogitsLength - 1);
+                int specK = Math.Min(lookup is null ? _speculativeCandidates : _promptLookup!.DraftTokens, _model.MaxAllRowLogitsLength - 1);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(specK + 1);
                 try
                 {
@@ -1416,7 +1445,7 @@ public sealed partial class TextGenerator
                         if (pos >= cacheSize) break;
 
                         // See the non-streaming loop: fall back to plain decode when MTP measures slower.
-                        if (mtpCtl is not null && mtpCtl.ShouldFallBack(mtpGate!.PlainMsPerToken)) { mtpFallbackStep = step; break; }
+                        if (mtpCtl is not null && mtpCtl.ShouldFallBack(mtpGate!.PlainMsPerToken)) { mtpFallbackStep = step; mtpCtl.RecordFallback(); break; }
 
                         int remaining = maxTokens - step;
                         int kk = mtpCtl?.NextK(remaining) ?? Math.Min(_mtpCandidates, remaining);
@@ -1587,7 +1616,7 @@ public sealed partial class TextGenerator
                 prefillTicks * 1000.0 / Stopwatch.Frequency,
                 decodeTicks * 1000.0 / Stopwatch.Frequency,
                 FinishReason.Length);
-            RecordMtpGate(mtpGate, useMtp, generatedIds.Count, mtpTicks, mtpTokens, decodeTicks, samplerTicks);
+            RecordMtpGate(mtpGate, useMtp, generatedIds.Count, mtpTicks, mtpTokens, decodeTicks, samplerTicks, fellBack: mtpFallbackStep > 0);
             DropRecurrentPrefixIfRequestFailed();
             ArrayPool<char>.Shared.Return(stopScratch);
             ReleaseRequestMtpState(mtpState);
@@ -1634,10 +1663,21 @@ public sealed partial class TextGenerator
         _lastLookupProtected = false;
         LastPrefixCacheTier = null; LastPrefixRestoreMilliseconds = 0;
         if (adapter is not null) ClearRecurrentPrefixCacheCore();
+        _requestHadAdapter = adapter is not null;
+        // A request carrying images (#2035) reuses no prefix: the cached tokens' ids are identical for different images (same placeholder), so a
+        // token-keyed hit would serve another image's KV. It starts from fresh state and stores nothing (StoreInPrefixCache).
+        if (_requestImages is not null)
+        {
+            if (_model.RequiresPerSequenceState) _model.ResetSequenceState();
+            return (AllocateKvCache(Math.Min(promptLen + maxTokens, _model.Config.MaxSequenceLength)), 0, true);
+        }
         // The conversation's save point (issue #1654), used by the agent-aware policy only: a recurrent model checkpoints there,
         // and a stored entry remembers it as the line below which a later request still belongs to the same conversation.
         if (_recurrentPolicy == PrefixCachePolicy.Agent || _prefixCache?.Policy == PrefixCachePolicy.Agent)
             _requestSavePoint = RecurrentSnapshotBoundary.FromSavePointPrefix(promptIds, _tokenizer, savePointPrefix, RecurrentPrefixMinTokens);
+        // An adapter request restores no recurrent prefix (see below), so it must not LEAVE one either: its save-point and end-of-reply checkpoints
+        // would be adapter-conditioned state filed under the base model's tokens, and a later request without the adapter would restore it.
+        if (adapter is not null) _requestSavePoint = -1;
         // A recurrent (Gated DeltaNet / SSM) model carries per-sequence state that has no position
         // addressing: reusing only the KV half of a cached prefix would leave that state at the END of
         // the previous request. So recurrent models never take a KV-only prefix hit, and every
@@ -1655,14 +1695,16 @@ public sealed partial class TextGenerator
         }
 
         // Cross-request prefix trie (Step 37) takes priority — multiple sessions share blocks.
-        if (_prefixTrieManager != null && !recurrent)
+        // An adapter request neither looks up nor stores in the dense prefix caches: they are keyed by tokens only, so adapter-conditioned KV would be served to
+        // a request without the adapter (and base KV to one with it).
+        if (_prefixTrieManager != null && !recurrent && adapter is null)
         {
             int cacheSize = Math.Min(promptLen + maxTokens, _model.Config.MaxSequenceLength);
             var admission = _prefixTrieManager.Admit(promptIds, cacheSize);
             return (admission.Cache, admission.CachedTokens, true);
         }
 
-        if (_prefixCache != null && !recurrent)
+        if (_prefixCache != null && !recurrent && adapter is null)
         {
             var (entry, matchedTokens) = _prefixCache.FindMatch(promptIds, out var protectedEntry, out int protectedShared);
 
@@ -1804,12 +1846,14 @@ public sealed partial class TextGenerator
     {
         // Every normal end of a request passes through here (before its terminal token is yielded): the request succeeded.
         _recurrentPrefixRequestPending = false;
+        if (_requestImages is not null) return;   // image requests are never retained (see ResolveKvCache)
+        if (_requestHadAdapter) return;           // adapter-conditioned KV / state is never filed under the base model's tokens (see ResolveKvCache)
 
         // Recurrent models never reuse a KV-only prefix (see ResolveKvCache): nothing to store. The agent-aware single slot does
         // checkpoint the state at the end of the reply, so the next turn skips the reply too (issue #1654).
         if (_model.RequiresPerSequenceState)
         {
-            if (_extraCheckpoints) TakeEndOfReplyCheckpoint(kvCache, promptIds, generatedIds);
+            if (_extraCheckpoints && !_requestHadAdapter) TakeEndOfReplyCheckpoint(kvCache, promptIds, generatedIds);
             return;
         }
 
@@ -1915,12 +1959,44 @@ public sealed partial class TextGenerator
         => options.Temperature <= 0f && options.RepetitionPenalty == 1.0f
            && !options.IgnoreEos && options.MinTokens <= 0;   // #1345: the mask changes the argmax; a raw-argmax verify would not see it
 
+    // Where rollback or the adapter cannot be honoured, decode plain: said once per distinct reason (#2030).
+    private bool SpeculationBlocked(string source, Core.Attention.IKvCache kvCache, ILoraAdapter? adapter)
+    {
+        if (SpeculationSupport.RequestBlocker(_model, kvCache, adapter is not null) is not { } reason)
+            return false;
+        if (_reportedSpeculationBlockers.TryAdd($"{source}: {reason}", true))
+            Console.Error.WriteLine($"[spec] {source} ignored: {reason}; decoding without speculation.");
+        return true;
+    }
+
+    // Draft-model speculation is greedy-only and, like prompt lookup, needs a verify forward that returns every row's logits:
+    // widened here where the backend allows it. A last-row-only target (the dense CUDA host) decodes without the draft (#2030).
+    private bool UseDraftSpec(bool captureLogprobs, DotLLM.Core.Configuration.InferenceOptions options,
+        Core.Attention.IKvCache kvCache, ILoraAdapter? adapter)
+    {
+        if (_draftModel is null || captureLogprobs || !IsEffectivelyGreedy(options)
+            || SpeculationBlocked("draft model", kvCache, adapter))
+            return false;
+        _model.TrySetAllRowLogitsLimit(_speculativeCandidates + 1);
+        if (_model.MaxAllRowLogitsLength > 1)
+            return true;
+        if (!_warnedDraftUnsupported)
+        {
+            _warnedDraftUnsupported = true;
+            Console.Error.WriteLine($"[spec] draft model ignored: {_model.GetType().Name} returns only the last row of logits; " +
+                "decoding without speculation.");
+        }
+        return false;
+    }
+
     // Prompt lookup (#1293) is the fallback draft source: a draft model or an MTP round takes priority. It shares the draft-model
     // path's greedy gate, since its drafts carry no probabilities for sampled acceptance. It also needs a verify forward that
     // returns every row's logits: widened here where the backend allows it, off where it never can (last-row-only backends).
-    private bool UsePromptLookup(bool useDraftSpec, bool useMtp, bool captureLogprobs, DotLLM.Core.Configuration.InferenceOptions options)
+    private bool UsePromptLookup(bool useDraftSpec, bool useMtp, bool captureLogprobs, DotLLM.Core.Configuration.InferenceOptions options,
+        Core.Attention.IKvCache kvCache, ILoraAdapter? adapter)
     {
-        if (_promptLookup is null || useDraftSpec || useMtp || captureLogprobs || !IsEffectivelyGreedy(options))
+        if (_promptLookup is null || useDraftSpec || useMtp || captureLogprobs || !IsEffectivelyGreedy(options)
+            || SpeculationBlocked("prompt lookup", kvCache, adapter))
             return false;
         _model.TrySetAllRowLogitsLimit(_promptLookup.DraftTokens + 1);
         return _model.MaxAllRowLogitsLength > 1;
@@ -2450,7 +2526,7 @@ public sealed partial class TextGenerator
     /// an MTP sample from its round wall time (the rounds already contain their sampling) and, when it fell back to plain decode mid-request, a plain
     /// sample from the tail.
     /// </summary>
-    private static void RecordMtpGate(MtpAdaptiveGate? gate, bool usedMtp, int generated, long mtpTicks, int mtpTokens, long decodeTicks, long samplerTicks)
+    private static void RecordMtpGate(MtpAdaptiveGate? gate, bool usedMtp, int generated, long mtpTicks, int mtpTokens, long decodeTicks, long samplerTicks, bool fellBack = false)
     {
         if (gate is null) return;
         if (MtpAdaptiveGate.TraceEnabled)
@@ -2460,7 +2536,9 @@ public sealed partial class TextGenerator
             gate.Record(false, generated, (decodeTicks + samplerTicks) * 1000.0 / Stopwatch.Frequency);
             return;
         }
-        gate.RecordSegment(true, mtpTokens, mtpTicks * 1000.0 / Stopwatch.Frequency);
+        // A fall-back already recorded the loss through the controller (RecordFallback); its short segment would be dropped or double-counted here.
+        if (!fellBack)
+            gate.RecordSegment(true, mtpTokens, mtpTicks * 1000.0 / Stopwatch.Frequency);
         int plainTokens = generated - 1 - mtpTokens;
         if (plainTokens > 0)
             gate.RecordSegment(false, plainTokens, (decodeTicks - mtpTicks + samplerTicks) * 1000.0 / Stopwatch.Frequency);
@@ -2468,8 +2546,35 @@ public sealed partial class TextGenerator
 
     // Sampled requests speculate too (#900): the decoder does exact speculative sampling against the prepared distribution. Logprob capture still
     // opts out (no per-position logits to read back).
-    private bool ShouldUseMtp(bool captureLogprobs)
-        => _mtpEnabled && _draftModel is null && _model.SupportsMtp && !captureLogprobs;
+    private bool ShouldUseMtp(bool captureLogprobs, int contextTokens, ILoraAdapter? adapter = null)
+        => _mtpEnabled && _draftModel is null && !captureLogprobs
+           && adapter is null   // the MTP/DFlash verify forwards carry no adapter (#2097): a speculated step would verify against the BASE model
+           && _requestImages is null   // the image prefill carries no MTP state (IImageInputModel.ForwardWithImages), so MTP would draft from a stale head
+           && (_model is IContextGatedMtp gated ? gated.PrepareMtpFor(contextTokens) : _model.SupportsMtp);   // last: a context-gated drafter (Vulkan DSpark) attaches here, above its threshold only
+
+    /// <summary>
+    /// Expands the chat template's image placeholders (issue #2035): each of <see cref="InferenceOptions.Images"/> consumes one occurrence of
+    /// <see cref="InferenceOptions.ImagePlaceholderTokenId"/> in the encoded prompt and widens it to the image's token count; the resulting
+    /// <see cref="_requestImages"/> spans are what the prefill feeds to <see cref="DotLLM.Core.Vision.IImageInputModel"/>.
+    /// </summary>
+    private int[] ExpandImagePlaceholders(int[] promptIds, InferenceOptions options, ILoraAdapter? adapter)
+    {
+        _requestImages = null;
+        if (options.Images is not { Count: > 0 } images) return promptIds;
+        if (_model is not DotLLM.Core.Vision.IImageInputModel imageInputModel)
+            throw new NotSupportedException($"The loaded model ({_model.Config.Architecture}) does not accept image input.");
+        // A model that does not apply the adapter on the image prefill would silently answer from the BASE model (user review of #2037): refuse up front (#2097).
+        if (adapter is not null && !imageInputModel.SupportsImageLora)
+            throw new NotSupportedException($"Image input cannot be combined with a LoRA adapter on the {_model.Config.Architecture} model: its image prefill does not apply the adapter.");
+        imageInputModel.EnsureImagesSupported();
+        if (options.ImagePlaceholderTokenId is not { } placeholder)
+            throw new ArgumentException("InferenceOptions.Images requires ImagePlaceholderTokenId.", nameof(options));
+        var (expanded, starts) = DotLLM.Core.Vision.ImagePlaceholders.Expand(promptIds, placeholder, images.Select(i => i.Tokens).ToArray());
+        var spans = new List<DotLLM.Core.Vision.ImageSpan>(images.Count);
+        for (int i = 0; i < images.Count; i++) spans.Add(new DotLLM.Core.Vision.ImageSpan(starts[i], images[i]));
+        _requestImages = spans;
+        return expanded;
+    }
 
     /// <summary>
     /// Runs the prompt-suffix prefill forward pass(es) against <paramref name="kvCache"/>.
@@ -2530,8 +2635,10 @@ public sealed partial class TextGenerator
                 // chunk only the final row is read. So opt in to last-row-only logits. Models that
                 // ignore the hint keep returning [len, vocab] and both call sites index
                 // Shape[0]-1, so the behaviour is unchanged for them.
-                logits = _model.Forward(promptIds.AsSpan(prefillStart + offset, len), positions,
-                    deviceId: -1, kvCache, adapter, mtpState, lastTokenLogitsOnly: true);
+                logits = _requestImages is not null && _model is DotLLM.Core.Vision.IImageInputModel imageModel
+                    ? imageModel.ForwardWithImages(promptIds.AsSpan(prefillStart + offset, len), positions, -1, _requestImages, kvCache, lastTokenLogitsOnly: true, adapter)
+                    : _model.Forward(promptIds.AsSpan(prefillStart + offset, len), positions,
+                        deviceId: -1, kvCache, adapter, mtpState, lastTokenLogitsOnly: true);
                 offset += len;
 
                 // Forward returned host logits, so the device has finished this chunk: count completed work, not queued.

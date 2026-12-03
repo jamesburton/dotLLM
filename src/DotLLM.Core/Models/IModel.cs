@@ -31,6 +31,13 @@ public interface IModel : IDisposable
     int MtpPreferredDraftTokens => 0;
 
     /// <summary>
+    /// The most drafts per round this model's drafter can produce (<see cref="int.MaxValue"/> = no limit). A block drafter (DFlash, DSpark) builds its whole block
+    /// in one pass for a fixed width (<c>DOTLLM_DFLASH_DRAFT</c> / <c>DOTLLM_DSPARK_DRAFT</c>, at most its block size minus one), so a caller K above it has no
+    /// draft to serve: <c>TextGenerator</c> and <c>MtpSpeculativeDecoder</c> cap K here (and say so once) instead of failing mid-request.
+    /// </summary>
+    int MtpMaxDraftTokens => int.MaxValue;
+
+    /// <summary>
     /// Total bytes of committed memory holding repacked (layout-transformed) copies of the model
     /// weights, or 0 when the backend does not repack. This is memory in addition to the
     /// memory-mapped weight file, not a subset of it.
@@ -108,12 +115,34 @@ public interface IModel : IDisposable
     /// <param name="adapter">
     /// Optional LoRA adapter. When null, behaves byte-equivalently to the
     /// adapter-less <see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?)"/>
-    /// overload (default implementation forwards to it).
+    /// overload (the default implementation forwards to it when null, and throws
+    /// <see cref="NotSupportedException"/> when non-null: a model never silently drops an adapter).
     /// </param>
     /// <returns>Logits tensor of shape [seq, vocab_size] for all input positions.</returns>
     ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
                     IKvCache? kvCache, ILoraAdapter? adapter)
-        => Forward(tokenIds, positions, deviceId, kvCache);
+        => adapter is null
+            ? Forward(tokenIds, positions, deviceId, kvCache)
+            : throw new LoraNotSupportedException(GetType());
+
+    /// <summary>
+    /// True when this model instance applies a runtime LoRA adapter passed to the adapter-aware
+    /// <c>Forward</c> (#2108). The default is <see langword="false"/>, matching the default
+    /// <c>Forward</c>, which throws <see cref="LoraNotSupportedException"/> on a non-null adapter: no
+    /// model silently ignores an adapter. A model that overrides the adapter-aware <c>Forward</c> to
+    /// apply the adapter also overrides this to <see langword="true"/>; engine, server and CLI use it
+    /// to refuse an adapter request up front (HTTP 400 <c>lora_not_supported</c>) instead of failing
+    /// mid-prefill.
+    /// </summary>
+    bool SupportsRuntimeLora => false;
+
+    /// <summary>
+    /// Adapter-level admission, called by <see cref="LoraAdmission.EnsureSupported"/> after <see cref="SupportsRuntimeLora"/> and before any prefill: a model that
+    /// applies adapters only at some sites (or only some shapes) throws <see cref="LoraNotSupportedException"/> here for an adapter it cannot apply WHOLE, instead of
+    /// skipping the unsupported entries or failing mid-generation. The default accepts every adapter. Implementations cache the result per adapter instance.
+    /// </summary>
+    /// <param name="adapter">The adapter requested for a forward.</param>
+    void RequireAdapterAcceptable(ILoraAdapter adapter) { }
 
     /// <summary>
     /// Runs a forward pass with an explicit attention-mask mode (causal / bidirectional / hybrid).

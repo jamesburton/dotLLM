@@ -229,6 +229,8 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
             tokenEmbedWeight, tokenEmbedQt, hostTokenEmbedding ? 1 : config.VocabSize, config.HiddenSize);
         totalBytes += tokenEmbed.TotalBytes;
 
+        // #2082: narrow every GDN gate in one DirectStorage drain + one pair of command buffers before the layer loop (the per-gate path is the fallback).
+        using var gateBatch = GdnGateBatch.Begin(device, cpuLayers.Select(l => l.Gdn).OfType<GdnTokenMixingWeights>());
         var layers = new LayerBuffers[config.NumLayers];
         for (int i = 0; i < config.NumLayers; i++)
         {
@@ -298,6 +300,216 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
             outputW, outputDeviceQt, outputOutputDim, outputInputDim, total);
     }
 
+    /// <summary>#2082: GDN gate BF16 narrowing. Unset: a gate DirectStorage takes is narrowed on the device (no host copy), an aliased gate is kept, a staged gate is narrowed on the host; 1: force host narrowing; 0: off.</summary>
+    internal static DotLLM.Models.Architectures.GdnGateNarrowing.Mode GdnGateNarrowMode { get; set; } =
+        DotLLM.Models.Architectures.GdnGateNarrowing.ParseMode(Environment.GetEnvironmentVariable("DOTLLM_VK_GDN_GATE_BF16_NARROW"));
+
+    /// <summary>
+    /// Uploads a GDN alpha/beta gate projection. An F32 source whose every value is exactly representable in BF16 (the low 16 bits of each
+    /// word are zero, as in Bonsai 2.5's F32-declared tensors that were BF16 in Bonsai 2) is uploaded as BF16: lossless per request, half the bytes. Default (#2082): narrowed only where the F32 gates would be staged anyway (the zero-copy import declined them); an aliased F32 gate is kept, so the default never costs device memory. DOTLLM_VK_GDN_GATE_BF16_NARROW=1 forces narrowing, =0 turns it off. Narrowing saves 45 MiB on Bonsai 2.5 when staged and costs 45 MiB when it replaces an alias. The ForwardBatchFused_SameGemmRoute mismatch that held this back was the BF16 multi-column GEMV ignoring SmallRowGemvEnabled, not the narrowing. The narrowed copy is a staged upload, so the F32 source pages are dead afterwards and are noted for the #438 release.
+    /// Anything else goes through <see cref="UploadProjectionMatrix"/> unchanged.
+    /// </summary>
+    internal static unsafe VulkanDevice.Buffer UploadGdnGateProjection(
+        VulkanDevice device, VulkanStagingBuffer staging, nint src, QuantizationType qt, int outputDim, int inputDim, bool allowNarrow,
+        out QuantizationType deviceQt, out long uploadedBytes)
+    {
+        var mode = allowNarrow ? GdnGateNarrowMode : DotLLM.Models.Architectures.GdnGateNarrowing.Mode.Off;
+        var uploader = new GateUploader(device, staging, src, qt, outputDim, inputDim);
+        var buf = DotLLM.Models.Architectures.GdnGateNarrowing.Upload(mode, qt == QuantizationType.F32, (inputDim & 1) == 0, uploader, out var kind);
+        LastGateUploadKind = kind;
+        deviceQt = uploader.DeviceQt;
+        uploadedBytes = uploader.UploadedBytes;
+        return buf;
+    }
+
+    /// <summary>
+    /// Narrows every GDN gate of a model in one pass before the layer loop (#2082): all the gates are read by DirectStorage into ONE transient heap with a single
+    /// drain, narrowed by one command buffer with a flag word per gate, and the results are handed to <see cref="UploadGdnGateProjection"/> as it reaches each
+    /// gate. Without the batch every gate pays its own queue drain behind the persistent reads (+14 % on a 2.9 s Bonsai 2.5 load, +21 % with a shared queue).
+    /// Null (per-gate path) when the policy is not Auto, DirectStorage or the kernel is unavailable, or any gate is not eligible.
+    /// </summary>
+    internal sealed class GdnGateBatch : IDisposable
+    {
+        [ThreadStatic] private static GdnGateBatch? s_current;
+
+        internal static GdnGateBatch? Current => s_current;
+
+        private readonly VulkanDevice _device;
+        private readonly Dictionary<nint, (VulkanDevice.Buffer? Narrowed, bool Inexact)> _results = new();
+
+        private GdnGateBatch(VulkanDevice device) { _device = device; }
+
+        internal static GdnGateBatch? Begin(VulkanDevice device, IEnumerable<GdnTokenMixingWeights> layers)
+        {
+            if (GdnGateNarrowMode != DotLLM.Models.Architectures.GdnGateNarrowing.Mode.Auto) return null;
+            var items = new List<(nint Src, long Bytes)>();
+            var counts = new List<long>();
+            foreach (var g in layers)
+            {
+                foreach (var (w, qt, o, i) in new[] { (g.AlphaWeight, g.AlphaQuantType, g.AlphaOutputDim, g.AlphaInputDim), (g.BetaWeight, g.BetaQuantType, g.BetaOutputDim, g.BetaInputDim) })
+                {
+                    if (qt != QuantizationType.F32 || (i & 1) != 0) continue;
+                    if (!Kernels.GdnGateNarrowF32Kernel.Fits((long)o * i)) return null;   // checked before anything is loaded
+                    items.Add((w, (long)o * i * sizeof(float)));
+                    counts.Add((long)o * i);
+                }
+            }
+            if (items.Count == 0 || items.Count > Kernels.KernelSupport.DefaultMaxSetsPerPool) return null;
+            var kernel = Kernels.GdnGateNarrowF32Kernel.For(device);
+            if (kernel is null || !VulkanWeightImportPolicy.TryDirectTransientBatch(device, items, out var transients))
+                return null;
+            var batch = new GdnGateBatch(device);
+            try
+            {
+                var results = new Kernels.GdnGateNarrowF32Kernel.NarrowResult[items.Count];
+                var narrowed = new VulkanDevice.Buffer?[items.Count];
+                kernel.TryNarrowBatch(transients, counts,
+                    bytes => VulkanWeightImportPolicy.TryAllocateInDirectSlab(device, bytes) ?? device.AllocateDeviceLocal(bytes),
+                    results, narrowed);
+                for (int k = 0; k < items.Count; k++)
+                {
+                    if (results[k] == Kernels.GdnGateNarrowF32Kernel.NarrowResult.Unsupported) continue;   // per-gate path decides
+                    batch._results[items[k].Src] = (narrowed[k], results[k] == Kernels.GdnGateNarrowF32Kernel.NarrowResult.Inexact);
+                }
+            }
+            catch
+            {
+                batch.Dispose();
+                throw;
+            }
+            finally { VulkanWeightImportPolicy.ReleaseDirectTransientBatch(device, transients); }
+            s_current = batch;
+            return batch;
+        }
+
+        /// <summary>Hands out the prefetched verdict of the gate at <paramref name="src"/>; false when it was not part of the batch.</summary>
+        internal bool TryTake(nint src, out VulkanDevice.Buffer? narrowed, out bool inexact)
+        {
+            narrowed = null;
+            inexact = false;
+            if (!_results.Remove(src, out var r)) return false;
+            narrowed = r.Narrowed;
+            inexact = r.Inexact;
+            return true;
+        }
+
+        public void Dispose()
+        {
+            if (ReferenceEquals(s_current, this)) s_current = null;
+            foreach (var r in _results.Values) r.Narrowed?.Dispose();
+            _results.Clear();
+        }
+    }
+
+    /// <summary>Test hook: what the last <see cref="UploadGdnGateProjection"/> did.</summary>
+    internal static DotLLM.Models.Architectures.GdnGateNarrowing.UploadKind LastGateUploadKind { get; private set; }
+
+    /// <summary>The Vulkan side of <see cref="DotLLM.Models.Architectures.GdnGateNarrowing.Upload{TBuf}"/>.</summary>
+    private sealed unsafe class GateUploader(VulkanDevice device, VulkanStagingBuffer staging, nint src, QuantizationType qt, int outputDim, int inputDim)
+        : DotLLM.Models.Architectures.GdnGateNarrowing.IGateUploader<VulkanDevice.Buffer>
+    {
+        private readonly long _count = (long)outputDim * inputDim;
+
+        public QuantizationType DeviceQt { get; private set; } = QuantizationType.F32;
+
+        public long UploadedBytes { get; private set; }
+
+        public DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult TryDirectNarrow(out VulkanDevice.Buffer? narrowed)
+        {
+            narrowed = null;
+            if (GdnGateBatch.Current is { } batch && batch.TryTake(src, out var pre, out bool preInexact))
+            {
+                if (preInexact)
+                {
+                    VulkanWeightImportPolicy.NoteDirectNarrowInexact();
+                    return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Inexact;
+                }
+                narrowed = pre;
+                VulkanWeightImportPolicy.NoteDirectNarrowed(_count * sizeof(float));
+                DeviceQt = QuantizationType.BF16;
+                UploadedBytes = _count * 2;
+                return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Narrowed;
+            }
+            var kernel = Kernels.GdnGateNarrowF32Kernel.For(device);
+            // The dispatch limit is checked BEFORE anything is loaded: an unsupported size must not cost a transient read.
+            if (kernel is null || !Kernels.GdnGateNarrowF32Kernel.Fits(_count) || !VulkanWeightImportPolicy.TryDirectTransient(device, src, _count * sizeof(float), out var transient))
+                return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Declined;
+            var results = new Kernels.GdnGateNarrowF32Kernel.NarrowResult[1];
+            var outBufs = new VulkanDevice.Buffer?[1];
+            try
+            {
+                // Two passes inside: a verdict first, and the BF16 destination (room in the DirectStorage slabs where the F32 original would have lived)
+                // is allocated only if the gate is exact, so a rejected gate leaves nothing behind.
+                kernel.TryNarrowBatch([transient!], [_count],
+                    bytes => VulkanWeightImportPolicy.TryAllocateInDirectSlab(device, bytes) ?? device.AllocateDeviceLocal(bytes), results, outBufs);
+            }
+            finally { VulkanWeightImportPolicy.ReleaseDirectTransient(device, transient!); }
+            narrowed = outBufs[0];
+            if (results[0] == Kernels.GdnGateNarrowF32Kernel.NarrowResult.Unsupported)
+                return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Declined;
+            if (DotLLM.Models.Architectures.GdnGateNarrowing.FromKernelVerdict(narrowed is not null) == DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Inexact)
+            {
+                VulkanWeightImportPolicy.NoteDirectNarrowInexact();
+                return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Inexact;
+            }
+            VulkanWeightImportPolicy.NoteDirectNarrowed(_count * sizeof(float));
+            DeviceQt = QuantizationType.BF16;
+            UploadedBytes = _count * 2;
+            return DotLLM.Models.Architectures.GdnGateNarrowing.DirectResult.Narrowed;
+        }
+
+        public bool TryDirectF32(out VulkanDevice.Buffer? kept)
+        {
+            if (VulkanWeightImportPolicy.TryDirectPersistent(device, src, _count * sizeof(float), out kept))
+            {
+                DeviceQt = QuantizationType.F32;
+                UploadedBytes = _count * sizeof(float);
+                return true;
+            }
+            return false;
+        }
+
+        public bool TryHostAlias(out VulkanDevice.Buffer? alias)
+        {
+            // DirectStorage was already offered by TryDirectNarrow (a transient load never counts as a decline); only the host alias is left.
+            if (VulkanWeightImportPolicy.TryImport(device, src, _count * sizeof(float), out alias, allowDirect: false))
+            {
+                DeviceQt = QuantizationType.F32;
+                UploadedBytes = _count * sizeof(float);
+                return true;
+            }
+            return false;
+        }
+
+        public bool IsExactlyBf16() => DotLLM.Models.Architectures.GdnGateNarrowing.IsExactlyBf16(src, _count);
+
+        public VulkanDevice.Buffer HostNarrow()
+        {
+            // Aligned native scratch (never a managed array); freed on return, UploadBytes copies into the staging slot first.
+            nint tmp = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)(_count * 2), 64);
+            try
+            {
+                DotLLM.Models.Architectures.GdnGateNarrowing.NarrowToBf16(src, (ushort*)tmp, _count);
+                UploadedBytes = _count * 2;
+                var buf = device.AllocateDeviceLocal(UploadedBytes);
+                staging.UploadBytes(tmp, UploadedBytes, buf);
+                // The F32 source is dead after this copy: count it as staged so the #438 ledger and the source-page release see it.
+                VulkanWeightImportPolicy.NoteStaged(src, _count * sizeof(float), "gdn_gate_bf16_narrowed");
+                DeviceQt = QuantizationType.BF16;
+                return buf;
+            }
+            finally { System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)tmp); }
+        }
+
+        public VulkanDevice.Buffer KeepF32(bool importTried)
+        {
+            var buf = UploadProjectionMatrix(device, staging, src, qt, outputDim, inputDim, forceF32: false, out var deviceQt, out long bytes, importTried);
+            DeviceQt = deviceQt;
+            UploadedBytes = bytes;
+            return buf;
+        }
+    }
+
     internal static GdnLayerBuffers UploadGdnLayer(
         VulkanDevice device, VulkanStagingBuffer staging,
         GdnTokenMixingWeights gdnW, out long uploadedBytes)
@@ -307,10 +519,12 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
             gdnW.QkvOutputDim, gdnW.QkvInputDim, forceF32: false, out var qkvQt, out long qkvBytes);
         var gate = UploadProjectionMatrix(device, staging, gdnW.GateWeight, gdnW.GateQuantType,
             gdnW.GateOutputDim, gdnW.GateInputDim, forceF32: false, out var gateQt, out long gateBytes);
-        var alpha = UploadProjectionMatrix(device, staging, gdnW.AlphaWeight, gdnW.AlphaQuantType,
-            gdnW.AlphaOutputDim, gdnW.AlphaInputDim, forceF32: false, out var alphaQt, out long alphaBytes);
-        var beta = UploadProjectionMatrix(device, staging, gdnW.BetaWeight, gdnW.BetaQuantType,
-            gdnW.BetaOutputDim, gdnW.BetaInputDim, forceF32: false, out var betaQt, out long betaBytes);
+        // Bonsai 2.5 declares ssm_alpha/ssm_beta F32 where Bonsai 2 declared BF16; every value is exactly BF16-representable (checked at upload),
+        // so the device copy is narrowed to BF16 where it would be staged anyway (half the bytes, the kernels Bonsai 2 used; DOTLLM_VK_GDN_GATE_BF16_NARROW=1 forces, =0 opts out): see UploadGdnGateProjection (#2072, #2082).
+        var alpha = UploadGdnGateProjection(device, staging, gdnW.AlphaWeight, gdnW.AlphaQuantType,
+            gdnW.AlphaOutputDim, gdnW.AlphaInputDim, allowNarrow: true, out var alphaQt, out long alphaBytes);
+        var beta = UploadGdnGateProjection(device, staging, gdnW.BetaWeight, gdnW.BetaQuantType,
+            gdnW.BetaOutputDim, gdnW.BetaInputDim, allowNarrow: true, out var betaQt, out long betaBytes);
         var conv1dWeight = UploadFloatArray(device, staging, gdnW.Conv1dWeight);
         var conv1dBias = UploadFloatArray(device, staging, gdnW.Conv1dBias);
         var ssmNorm = UploadFloatArray(device, staging, gdnW.SsmNormWeight);
@@ -418,6 +632,10 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
     // to die with VK_ERROR_OUT_OF_DEVICE_MEMORY on a heap that looked empty
     // (.docs/BONSAI2_27B_SUPPORT.md). Keeping it packed is not an optimisation here, it is the
     // difference between loading and not loading.
+    // Upstream ggml Q2_0 (#2074: Ternary-Bonsai-2.5 Q2_0 file): 18 bytes per 64 weights, codes -1/0/+1/+2 times an fp16 block scale. Same argument as
+    // PQ2_0: 2.25 bpw packed against 32 widened, so keeping it packed is the difference between loading and not. K % 64 == 0.
+    private static bool KeepQ2_0(QuantizationType qt, int k) => qt == QuantizationType.Q2_0 && (k % 64) == 0;
+
     private static bool KeepPQ2_0(QuantizationType qt, int k) => qt == QuantizationType.PQ2_0 && (k % 128) == 0;
 
     // PTQ1_0 packs the same 128 weights into 28 bytes (1.75 bpw) — the same argument as PQ2_0
@@ -436,7 +654,7 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
         || KeepIq3Xxs(qt, k) || KeepIq3S(qt, k)
         || KeepQ5_0(qt, k, legacyPacked ?? LegacyPackedEnabled) || KeepQ5_1(qt, k, legacyPacked ?? LegacyPackedEnabled)
         || KeepQ4_0(qt, k, legacyPacked ?? LegacyPackedEnabled) || KeepQ4_1(qt, k, legacyPacked ?? LegacyPackedEnabled)
-        || KeepF16(qt, k) || KeepBf16(qt, k) || KeepPQ2_0(qt, k) || KeepPTQ1_0(qt, k);
+        || KeepF16(qt, k) || KeepBf16(qt, k) || KeepPQ2_0(qt, k) || KeepPTQ1_0(qt, k) || KeepQ2_0(qt, k);
 
     /// <summary>
     /// The on-device storage type this loader gives a <paramref name="qt"/> projection whose contraction axis is <paramref name="k"/>:
@@ -470,6 +688,7 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
         if (KeepBf16(qt, k)) return QuantizationType.BF16;
         if (KeepPQ2_0(qt, k)) return QuantizationType.PQ2_0;
         if (KeepPTQ1_0(qt, k)) return QuantizationType.PTQ1_0;
+        if (KeepQ2_0(qt, k)) return QuantizationType.Q2_0;
         return QuantizationType.F32;
     }
 
@@ -589,7 +808,8 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
         nint srcPtr, QuantizationType qt, int outputDim, int inputDim,
         bool forceF32,
         out QuantizationType deviceQuantType,
-        out long uploadedBytes)
+        out long uploadedBytes,
+        bool importTried = false)
     {
         long elems = (long)outputDim * inputDim;
         long sourceBytes = Dequantize.RowByteSize(inputDim, qt) * outputDim;
@@ -617,7 +837,7 @@ internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
 
         // An F32 source reaches the device byte-for-byte even on the "widening" arm —
         // there is nothing to widen — so it is an import candidate too (#508).
-        if (qt == QuantizationType.F32
+        if (qt == QuantizationType.F32 && !importTried   // importTried: the caller already offered it to every import tier (#2082)
             && VulkanWeightImportPolicy.TryImport(device, srcPtr, uploadedBytes, out var importedF32))
             return importedF32!;
 

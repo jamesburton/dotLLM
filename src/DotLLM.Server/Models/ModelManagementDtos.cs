@@ -28,6 +28,19 @@ public sealed record AvailableModelDto
     [JsonPropertyName("size_bytes")]
     public long SizeBytes { get; init; }
 
+    /// <summary>The variants-index tag this file is (<c>abliterated</c>, <c>abliterated:kelsey</c>, #2105), from its download sidecar; omitted for stock.</summary>
+    [JsonPropertyName("variant")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Variant { get; init; }
+
+    /// <summary>
+    /// For a "base + LoRA adapter" variant (#2111): <c>repo/file</c> of the adapter GGUF. Such a row is not a file: <see cref="FullPath"/> is the stock
+    /// base, and it is loaded by <see cref="ModelId"/> (never by path, which would load the stock model without the adapter). Omitted otherwise.
+    /// </summary>
+    [JsonPropertyName("variant_adapter")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? VariantAdapter { get; init; }
+
     /// <summary>
     /// (#454) The model key a load of this file produces — the same id <c>GET /v1/models</c>
     /// reports and the enable/disable routes take. Lets a client correlate the two listings

@@ -98,7 +98,7 @@ public sealed class CudaBonsai2DequantScratchTests
                 $"expected less than the old load-time size ({Mib(lmHeadBytes)}), got {Mib(afterGenPrefill)}");
 
             // (b) All-rows prefill (what perplexity's whole-window forward does): the lm_head really
-            //     is dequantized, so the buffer MUST grow to it. This is the correctness half of the
+            //     is dequantized (in tiles since #1099), so the buffer MUST grow to the tile. This is the correctness half of the
             //     change — lazy must not mean absent.
             using (var kv = model.CreateKvCache(PromptTokens.Length + 2))
             using (ITensor _ = model.Forward(PromptTokens, Positions(PromptTokens.Length), -1, kv,
@@ -109,7 +109,11 @@ public sealed class CudaBonsai2DequantScratchTests
             model.ResetSequenceState();
             long afterFullPrefill = model.DequantScratchF16WeightBytes;
             _out.WriteLine($"after all-rows prefill:                {Mib(afterFullPrefill)}");
-            Assert.Equal(lmHeadBytes, afterFullPrefill);
+            // Since #1099 the all-rows head is dequantized in bounded row tiles (CudaWideProjection), so the
+            // scratch stays at the widest tile instead of growing to the whole head. Measured on the 3060 (2026-11-30):
+            // 170 MiB (= the ffn tile) against the 2425 MiB the head used to need.
+            Assert.True(afterFullPrefill > 0 && afterFullPrefill <= ffnBytes && afterFullPrefill < lmHeadBytes,
+                $"expected the bounded tile ({Mib(ffnBytes)}), not the whole head ({Mib(lmHeadBytes)}); got {Mib(afterFullPrefill)}");
 
             // (c) Grow-only: a narrower projection after a wide one must not reallocate downwards.
             using (var kv = model.CreateKvCache(PromptTokens.Length + 2))
@@ -118,7 +122,7 @@ public sealed class CudaBonsai2DequantScratchTests
             {
             }
 
-            Assert.Equal(lmHeadBytes, model.DequantScratchF16WeightBytes);
+            Assert.Equal(afterFullPrefill, model.DequantScratchF16WeightBytes);
         }
         finally
         {
@@ -168,6 +172,8 @@ public sealed class CudaBonsai2DequantScratchTests
             // always take the dequant path (measured: 491,520 elements = 960 KiB), so "every
             // projection" was never literally true. What this test is really asserting is that the
             // weight-sized lm_head tile never appears; bound it well under that instead of at zero.
+            // The fixture is now Bonsai 2.5 (#2072), whose gates are F32 and run through cuBLAS LinearF32, so
+            // the dequant scratch stays at zero here and the BF16-gate dequant arm has no real-weight coverage.
             long alphaBetaCeiling = TileBytes(config.HiddenSize, 64);
             Assert.InRange(model.DequantScratchF16WeightBytes, 0L, alphaBetaCeiling);
             Assert.True(model.DequantScratchF16WeightBytes < lmHeadBytes / 100,
@@ -270,7 +276,7 @@ public sealed class CudaBonsai2DequantScratchTests
     private static string? FindCheckpoint()
     {
         return TestFixtureResolver.ResolveFile(
-            "DOTLLM_BONSAI2_MTP_GGUF", "ProCreations", "Ternary-Bonsai-2-27B-MTP", "*MTP*.gguf").Path;
+            "DOTLLM_BONSAI2_MTP_GGUF", "prism-ml", "Ternary-Bonsai-2.5-27B-GGUF", "Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf").Path;
     }
 
     private static string SkipUnlessCudaWithFwht()

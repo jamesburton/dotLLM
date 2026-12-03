@@ -23,7 +23,7 @@ public static class CompletionEndpoint
         // (#369) Activate the requested model — see ChatCompletionEndpoint for the same pattern.
         // (#1023 review) Keep-alive comments while a streaming request waits here for a load or the lock, as on chat.
         await using var keepAlive = request.Stream ? SseKeepAlive.Start(httpContext, state.DescribeWait, state.KeepAliveInterval) : null;
-        var activationError = await state.EnsureActiveAsync(request.Model, request.KeepAlive, httpContext.RequestAborted);
+        var (activationError, activatedModelId, view) = await state.ActivateForRequestAsync(request.Model, request.KeepAlive, httpContext.RequestAborted);
         if (activationError is not null)
         {
             await SseResponse.WriteOpenAiErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(activationError, param: "model", code: DotLLM.HuggingFace.AmbiguousModelReferenceException.CodeFor(activationError)));
@@ -46,7 +46,7 @@ public static class CompletionEndpoint
 
         var ct = httpContext.RequestAborted;
         var requestId = RequestConverter.GenerateRequestId();
-        var modelId = state.Options.ModelId;
+        var modelId = activatedModelId;   // (#2116) the id the activation returned under the gate, not whatever is active by now
 
         // Validate prefix_id reference (Step 37).
         if (!string.IsNullOrWhiteSpace(request.PrefixId))
@@ -65,16 +65,16 @@ public static class CompletionEndpoint
         {
             adapter = LoraEndpoints.Resolve(request.LoraAdapter, state);
         }
-        catch (LoraAdapterNotFoundException ex)
+        catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException)
         {
-            await SseResponse.WriteOpenAiErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter"));
+            await SseResponse.WriteOpenAiErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter", code: ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : null));
             return;
         }
 
         // Validate prompt length against model context
-        int maxTokens = request.MaxTokens ?? state.EffectiveSamplingDefaults.MaxTokens;
+        int maxTokens = request.MaxTokens ?? state.EffectiveSamplingDefaultsFor(view).MaxTokens;
         var promptError = RequestValidator.ValidatePromptLength(
-            request.Prompt, state.Tokenizer!, state.Config!.MaxSequenceLength,
+            request.Prompt, view.Tokenizer!, view.Config!.MaxSequenceLength,
             maxTokens, out int effectiveMaxTokens, out _);
         if (promptError is not null)
         {
@@ -83,16 +83,20 @@ public static class CompletionEndpoint
         }
 
         var options = RequestConverter.ToInferenceOptions(request,
-            state.EffectiveSamplingDefaults,
+            state.EffectiveSamplingDefaultsFor(view),
             new DotLLM.Core.Configuration.ThreadingConfig(
-                state.Options.Threads, state.Options.DecodeThreads));
+                view.Options.Threads, view.Options.DecodeThreads));
         options = options with { MaxTokens = effectiveMaxTokens };
 
-        if (request.Stream && state.Scheduler is { } scheduler && adapter is null && !options.Logprobs)
+        // (#2116) The admitted model's scheduler + tokenizer, captured together under the gate (re-activating the model if a swap replaced it).
+        var streamBinding = request.Stream && adapter is null && !options.Logprobs
+            ? await state.BindSchedulerAsync(modelId, ct)
+            : null;
+        if (streamBinding is not null)
         {
             // (#1266) Same routing as the non-streaming path: on the scheduler, with no gate or model lease.
             await WriteCompletionStreamAsync(httpContext,
-                ServerState.SchedulerStream(state, scheduler, httpContext, state.Tokenizer!.Encode(request.Prompt), options),
+                ServerState.SchedulerStream(state, streamBinding.Scheduler, httpContext, streamBinding.Tokenizer.Encode(request.Prompt), options, modelId),
                 ServerState.WithoutGate,
                 requestId, modelId, request.WantsUsageChunk, ct, state.KeepAliveInterval);
         }
@@ -125,9 +129,12 @@ public static class CompletionEndpoint
         // Route through the continuous-batch scheduler when it's the right shape for it: no LoRA
         // adapter, no logprobs capture (scheduler doesn't surface per-token logprobs yet). Multiple
         // concurrent requests pipeline through one model dispatch per scheduler iteration.
-        if (state.Scheduler is { } scheduler && adapter is null && !options.Logprobs)
+        // (#2116) Bound to the admitted model's scheduler under the gate, not whatever scheduler is live now.
+        var binding = adapter is null && !options.Logprobs ? await state.BindSchedulerAsync(modelId, ct) : null;
+        if (binding is not null)
         {
-            int[] promptIds = state.Tokenizer!.Encode(prompt);
+            var scheduler = binding.Scheduler;
+            int[] promptIds = binding.Tokenizer.Encode(prompt);
             var inferenceRequest = new InferenceRequest
             {
                 TokenIds = promptIds,
@@ -138,7 +145,7 @@ public static class CompletionEndpoint
                     ? k as string
                     : null,
             };
-            result = await state.EnqueueTrackedAsync(scheduler, inferenceRequest, ct);
+            result = await state.EnqueueTrackedAsync(scheduler, inferenceRequest, ct, modelId);
         }
         else
         {

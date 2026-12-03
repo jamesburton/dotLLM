@@ -16,6 +16,7 @@ equivalent, device selection, KV-cache sizing, and the environment variables the
 - [Model references](#model-references)
 - [Device selection](#device-selection)
 - [KV-cache sizing](#kv-cache-sizing)
+- [Auto-tuned settings (`--auto`)](#auto-tuned-settings---auto)
 - [Commands](#commands): [model](#dotllm-model) - [list](#dotllm-list) - [run](#dotllm-run) - [chat](#dotllm-chat) - [serve](#dotllm-serve) - [ps](#dotllm-ps) - [stop](#dotllm-stop) - [bench](#dotllm-bench) - [perplexity](#dotllm-perplexity) - [embed](#dotllm-embed) - [debug](#dotllm-debug-debug-builds-only)
 - [JSON output and exit codes](#json-output-and-exit-codes)
 - [Companion tool: chunkcache](#companion-tool-chunkcache)
@@ -26,7 +27,7 @@ equivalent, device selection, KV-cache sizing, and the environment variables the
 | Command | What it does |
 |---|---|
 | `dotllm list` | List local models (dotllm store, Hugging Face hub cache, ollama store) and model profiles. Alias of `model list`. |
-| `dotllm model search`, `pull`, `info`, `list`, `add`, `delete` (`rm`), `create`, `show`, `cp`, `import-ollama` | Find, download, register and manage models and named profiles. |
+| `dotllm model search`, `pull`, `variants`, `info`, `list`, `add`, `delete` (`rm`), `create`, `show`, `cp`, `import-ollama` | Find, download, register and manage models and named profiles. |
 | `dotllm run <model>` | One-shot text generation with a performance summary (`--json` for machine output). |
 | `dotllm chat <model>` | Interactive multi-turn REPL using the model's chat template. |
 | `dotllm serve [model]` | HTTP server: OpenAI-, Anthropic- and ollama-compatible APIs and a web chat UI. |
@@ -52,6 +53,28 @@ Every `<model>` argument of `run`, `chat`, `serve`, `bench`, `perplexity` and `e
 | a bare stem or filename | a local model, only when exactly one local model has that name (ambiguity is an error listing the candidates) |
 | `llama3.2:3b` | a model in your ollama store, loaded in place (`OLLAMA_MODELS`, else `~/.ollama/models`) |
 | a profile name | the profile's base model (`dotllm model create`) |
+
+**Variants (#2105).** `--variant <tag>` on `model pull`, `run` and `serve` (and a profile's `variant` field, and the tray's pull dialog) swaps the
+stock file for a curated alternative build of the same base model, for example an abliterated Bonsai 2.5. `<model>` then names the **base**
+(`prism-ml/Ternary-Bonsai-2.5-27B-GGUF`, optionally `:PQ2_0-mtp`). Stock is the default everywhere; a variant is used only when you ask for it.
+The index is embedded in the build and overridable by `~/.dotllm/variants.json` (`DOTLLM_VARIANTS_FILE`); each entry pins the repo, exact file,
+git revision and sha256, plus the licence and notes. The file is picked by that pin, never by the quant-substring heuristic, and its sha256 is
+verified after download (a mismatch is an error and nothing is recorded). A variant the index lacks for that base or quant is an error that lists
+the variants that do exist; it never falls back to stock. When several entries share a tag the first listed wins (each of them must then name a `source`, or the index is refused); `--variant abliterated:kelsey`
+picks one by producer. The download sidecar `<mirror file>.dotllm.json` records which variant a file is, and `dotllm list` (a `Variant` column and
+`variant` in `--json`), `GET /v1/models/available`, `/v1/models` and `/api/tags` show it. List the index with `dotllm model variants`.
+
+**Adapter variants (#2111).** An index entry can also be *the stock base file plus a LoRA adapter* (the `AtomicChat` and `gyr0zepp` abliteration
+adapters for Bonsai 2.5, `--variant abliterated:atomicchat-lora` / `abliterated:gyr0zepp-lora`). Such an entry pins the **stock base** (repo, file,
+revision, sha256: the same `prism-ml` PQ2_0-mtp file as stock) and, in an `adapter` block, the adapter repo, file, revision, sha256, licence and a
+default scale; the index file is version 2 (a version-1 file with an `adapter` block is refused, so an older build can never read the entry and serve
+stock under the variant's name). `run`, `serve` and `model pull` resolve both files, verify both against their pins, and apply the adapter at
+runtime (the `--lora` machinery: a delta after the base GEMM, never merged; the base stays packed). With an adapter MTP and DFlash are off and the
+continuous-batch scheduler is not used (their forwards carry no adapter); combining `--variant` with `--lora` stacks the two adapters. Only
+base files an adapter is verified on are listed (today `PQ2_0-mtp`). `serve` registers the model under its **own id**, the stock base's id plus
+`+<tag>+<source>`, e.g. `prism-ml/Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf+abliterated+atomicchat-lora`: a request for the plain
+base id is never answered with the adapter. `dotllm list` marks the adapter file `<spec> (adapter)` and lists each downloaded pair under *Variants =
+stock base + LoRA adapter* (`adapter_variants` in `--json`); the stock base file is never marked as a variant.
 
 `run`, `chat` and `bench` download missing Hugging Face models (resumable, with progress). The server only does so with `--auto-pull`.
 Where models live: the dotLLM store `~/.dotllm/models/` (`DOTLLM_MODELS_DIR` relocates it), the Hugging Face hub cache
@@ -153,6 +176,47 @@ and for recurrent/hybrid models `--prefix-snapshots`, `--prefix-snapshot-host-bu
 Environment equivalents of the format flags (an explicit flag wins): `DOTLLM_HYBRID_KV` (CUDA hybrid-dense: `f16|q8_0|q4_0|k8v4|k4v8`), `DOTLLM_VK_KV` (Vulkan: `f16`, `f32` for A/B),
 `DOTLLM_CUDA_KV_VMM=0` (CUDA hybrid: disable in-place KV growth), `DOTLLM_VK_QWEN4EXP_CONTEXT` and `DOTLLM_VK_QWEN4EXP_KV` (qwen4exp on Vulkan).
 
+## Auto-tuned settings (`--auto`)
+
+`--auto` on `run`, `chat`, `serve` and `bench` (#1902) applies the **saved tuning result** for this model, device and build: the placement and
+speed settings a measured search found best (device, GPU layers, MoE offload, KV format, paged or not, prefill chunk size, MTP, speculative K,
+threads, expected concurrency, context). `--auto-profile <name>` picks the profile (default `chat`; it is the only one so far).
+
+**It only reuses.** `--auto` never starts a search and never measures anything. The command that produces results, `dotllm tune`, is not in
+this release yet (#1902, slice 2); until then a result can only come from a tuning run of a later build.
+
+- **Where results live:** `~/.dotllm/tuning/<model-hash>/<scope>-<profile>.json` (`DOTLLM_TUNING_DIR` moves the root). `<model-hash>` is the
+  GGUF's SHA-256 (cached by path, size and mtime), `hf:<blob id>` for a file in the Hugging Face hub cache, or a digest of a safetensors
+  directory. `<scope>` is the device key (backend, PCI ids and GPU name, or the CPU model) for an explicit `--device`, or `auto-<machine key>`
+  for `--device auto`, whose result names the winning device; an explicit-device result is never found by `auto` or the reverse. Every file
+  carries a SHA-256 checksum of its content.
+- **The four outcomes**, printed as `auto: ...` lines (stderr with `--json`):
+
+  | Outcome | When | What runs |
+  |---|---|---|
+  | hit | the key matches and the run finished | the saved settings |
+  | stale | only a *stale-level* field differs: GPU driver or API version, OS build, dotLLM release, kernel files or kernel assemblies, .NET runtime, a `DOTLLM_*` tuning/A-B variable, the tuner protocol | the saved settings, plus a warning naming old and new values (for a variable, its name) and `dotllm tune ... --recheck` |
+  | partial | the tuning run stopped early | the saved settings, plus a warning and the `dotllm tune` command to finish |
+  | miss | no file, a damaged or hand-edited file (checksum), a different schema, model, model modifiers (overlay, ternary adapters, separate MTP or DFlash head), device, profile or KV quality budget | **today's defaults**, plus the exact `dotllm tune <model> --profile <p> [--device <d>]` command to run |
+
+- **Explicit flags win**, per setting. `--cache-type-k q8_0 --auto` keeps your K and takes the saved V. TurboQuant is the exception: a saved
+  `tq` pair is applied whole or not at all, so a flag on either side drops the saved pair (a mixed tq pair is refused, #1895).
+- **TurboQuant needs `--no-paged`**, so a saved TurboQuant result applies only to `run`, `chat`, `bench` or a single-user `serve`. A
+  multi-session `serve` drops it with a warning (tracked: it lifts when TurboQuant lands on the paged pools, #1893).
+- **Apply-time checks.** A saved placement is admitted only when its memory is bounded and fits now: its recorded peak host bytes against
+  free RAM and, for a GPU placement, its recorded peak device bytes against the device's free memory (on an integrated GPU device and host
+  share one pool, so their sum must fit free RAM and the device peak must fit the device-local heap). A result that did not record a peak,
+  or a dedicated device whose free memory cannot be read, is not admitted. If it is not admitted, **all** saved settings are dropped and the
+  defaults run, with the reason (and required and free bytes) in the warning; nothing spills. A setting this build refuses (for example a
+  TurboQuant request the current host cannot run in place) is dropped with its reason, never replaced by another one.
+- **Context.** The recorded peaks were measured at the result's tuned context, so they bound only that much. A served context above it, a
+  result without a tuned context, or a served context that is not known before load is not admitted, and the defaults run. The served context
+  is `--ctx-size` when given; otherwise the saved context on `serve`, prompt + deepest depth + generated tokens on `bench`, and the prompt's
+  UTF-8 bytes + `--max-tokens` + 256 on `run`. `chat` grows toward the model window, so it needs `--ctx-size` (or a saved context).
+- **Where each value came from** is reported on `GET /v1/status` (and so `/props` `activity`) as `settings_source`: `flag`, `auto` or `default`
+  per setting ([SERVER.md](SERVER.md#model-swaps-get-v1status-and-sse-keep-alive-1023)). Without `--auto` the field is absent and nothing changes.
+- `--auto` costs one store lookup before the model loads, and nothing at all when it is not given.
+
 ## Commands
 
 Conventions in the option tables: an option with a `<type>` takes a value; a bare option is a switch (default `off`). `unset` means there is no fixed default - the
@@ -160,7 +224,7 @@ description says what happens when it is omitted. Arguments in `<angle>` bracket
 
 ### dotllm model
 
-Subcommands: `search`, `pull`, `info`, `list`, `add`, `delete` (alias `rm`), `create`, `show`, `cp`, `import-ollama`. Profiles live in `~/.dotllm/profiles/`
+Subcommands: `search`, `pull`, `variants`, `info`, `list`, `add`, `delete` (alias `rm`), `create`, `show`, `cp`, `import-ollama`. Profiles live in `~/.dotllm/profiles/`
 (`DOTLLM_PROFILES_DIR` overrides); the server applies a profile's system prompt, sampling defaults, device and keep-alive when a request names it.
 `run` and `chat` resolve a profile to its base model but do not apply its system prompt or sampling.
 
@@ -188,13 +252,38 @@ dotllm model pull TheBloke/Llama-2-7B-GGUF --file llama-2-7b.Q4_K_M.gguf
 
 Free disk space is checked before the download; see [SERVER.md](SERVER.md#model-names-the-hub-cache-and-pulling-714).
 
+`--variant` downloads a pinned variant of the base model instead (see [Model references](#model-references)):
+
+```text
+dotllm model pull prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0-mtp --variant abliterated
+dotllm model pull prism-ml/Ternary-Bonsai-2.5-27B-GGUF --variant abliterated:kelsey
+```
+
 <!-- BEGIN options:model pull -->
 | Option | Default | Env | Description |
 |---|---|---|---|
 | `<repo-id>` |  |  | HuggingFace repository ID (e.g. 'TheBloke/Llama-2-7B-GGUF'). |
 | `--dir`, `-d` `<text>` | unset |  | Destination directory. Defaults to ~/.dotllm/models/. |
 | `--file`, `-f` `<text>` | unset |  | Specific GGUF filename to download. If omitted, lists available files for selection. |
+| `--variant` `<text>` | unset |  | Variant tag from the model variants index (e.g. 'abliterated', or 'abliterated:kelsey' to pick a producer). <repo-id> is then the BASE model, optionally with ':quant' (e.g. 'prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0-mtp'); the indexed file is downloaded at its pinned revision and its sha256 is verified. A variant the index lacks is an error (never stock). List them with 'dotllm model variants'. |
 <!-- END options:model pull -->
+
+#### dotllm model variants
+
+```text
+dotllm model variants
+dotllm model variants prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+```
+
+Lists the variants index: base, quant, the `--variant` spec, source repo, licence, whether a verified copy is local, and flags. A flag is a
+known issue to read before choosing it (`empty-greedy-replies`: greedy decoding returned an empty reply on some prompts). Only Apache-2.0
+entries are listed for now; licence gating for others is undecided.
+
+<!-- BEGIN options:model variants -->
+| Option | Default | Env | Description |
+|---|---|---|---|
+| `[base]` |  |  | Only the variants of this base model (e.g. 'prism-ml/Ternary-Bonsai-2.5-27B-GGUF'). Omit to list every indexed base. |
+<!-- END options:model variants -->
 
 #### dotllm model list
 
@@ -203,7 +292,7 @@ Also available as the top-level [`dotllm list`](#dotllm-list).
 <!-- BEGIN options:model list -->
 | Option | Default | Env | Description |
 |---|---|---|---|
-| `--json` | off |  | Print one JSON object {"version": 1, "models": array, "profiles": array} instead of tables (model: repo, filename, quant, size_bytes, path, downloaded_at). Nothing else is written to stdout. |
+| `--json` | off |  | Print one JSON object {"version": 1, "models": array, "profiles": array} instead of tables (model: repo, filename, quant, size_bytes, path, downloaded_at, variant: the variants-index tag recorded at pull time, null for stock, or '<tag> (adapter)' for the LoRA adapter file of a base + adapter variant; adapter_variants: id, variant, base, quant, base_path, adapter_path and scale of each downloaded base + LoRA adapter variant). Nothing else is written to stdout. |
 | `--paths` | off |  | Add a Path column (full file path) to the model table. Always present in --json output. |
 <!-- END options:model list -->
 
@@ -279,6 +368,7 @@ Creating an existing name overwrites it. A chain of profiles (`fast` -> `terse` 
 | `--temperature` `<number>` | unset |  | Default sampling temperature for requests that omit it. 0 = greedy. |
 | `--top-k` `<int>` | unset |  | Default top-K for requests that omit it. 0 = disabled. |
 | `--top-p` `<number>` | unset |  | Default top-P (nucleus) threshold, 0..1, for requests that omit it. |
+| `--variant` `<text>` | unset |  | Variant tag from the variants index (e.g. 'abliterated'): --from then names the BASE model and the profile loads the pinned variant file instead of stock. Checked against the index now; a variant it lacks is an error. Unset = stock. |
 <!-- END options:model create -->
 
 #### dotllm model show
@@ -326,13 +416,13 @@ dotllm list --json           # {"version":1,"models":[{repo,filename,quant,size_
 <!-- BEGIN options:list -->
 | Option | Default | Env | Description |
 |---|---|---|---|
-| `--json` | off |  | Print one JSON object {"version": 1, "models": array, "profiles": array} instead of tables (model: repo, filename, quant, size_bytes, path, downloaded_at). Nothing else is written to stdout. |
+| `--json` | off |  | Print one JSON object {"version": 1, "models": array, "profiles": array} instead of tables (model: repo, filename, quant, size_bytes, path, downloaded_at, variant: the variants-index tag recorded at pull time, null for stock, or '<tag> (adapter)' for the LoRA adapter file of a base + adapter variant; adapter_variants: id, variant, base, quant, base_path, adapter_path and scale of each downloaded base + LoRA adapter variant). Nothing else is written to stdout. |
 | `--paths` | off |  | Add a Path column (full file path) to the model table. Always present in --json output. |
 <!-- END options:list -->
 
 ### dotllm run
 
-One-shot generation: tokenizes the prompt (with the chat template where the model has one), generates up to `--max-tokens`, then prints the text and a summary
+One-shot generation: tokenizes the prompt as raw text (a plain completion; the chat template is applied only when `--tools` is given), generates up to `--max-tokens`, then prints the text and a summary
 (tokens, prefill/decode tokens per second, memory, KV size). Greedy unless `--temp` > 0. `--json` prints a single JSON object (text, usage, timings, memory, backend
 diagnostics) and sends everything else to stderr.
 
@@ -354,6 +444,8 @@ Option groups: sampling (`--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-*`
 | Option | Default | Env | Description |
 |---|---|---|---|
 | `<model>` |  |  | Path to a GGUF file or HuggingFace repo ID (e.g., QuantFactory/SmolLM-135M-GGUF). |
+| `--auto` | off |  | Apply the saved tuning result for this model, device and build (device, GPU layers, KV format, prefill chunk, MTP, threads...). Explicit flags always win. On a miss it runs the defaults and prints the exact 'dotllm tune' command to run; a result that is stale (driver, build, runtime or DOTLLM_* override changed) is still applied, with a warning naming what changed and the 'dotllm tune --recheck' command. The saved placement must still fit free memory, or the defaults run (never spills). Never starts a search. See docs/CLI.md#auto-tuned-settings---auto. |
+| `--auto-profile` `<text>` | unset |  | With --auto: the tuning profile to look up (default chat). Only the built-in chat profile exists in this slice. |
 | `--cache-type-k` `<text>` | unset | `DOTLLM_HYBRID_KV` | KV-cache KEY storage: f32, f16, q8_0 or q4_0 (bytes/element 4, 2, 1.0625, 0.5625). Synonym of --kv-quant-k where that exists (give only one; conflicting values are an error). Unset: the backend default - F32 in the contiguous CPU cache (run/chat), F16 in GPU caches, Q8_0 blocks in the paged CPU cache (pass f16 for BOTH K and V to keep F16 there). On the CUDA hybrid-dense model (Bonsai-2, Qwen3.5/3.6) f32 means 'not given' (DOTLLM_HYBRID_KV applies) and quantized KV needs numKvHeads*headDim % 32 == 0. 'run' and 'bench' warn when the model/backend cannot honour a format. TurboQuant (tq, tq1..tq8; pass the same value for -k and -v) is read in place, as codes plus norms with no decoded history, on the CPU, dense CUDA and Vulkan hosts for serve (--no-paged), run, chat and bench; hybrid, recurrent, MLA and pipeline hosts refuse it (#1887). The QJL form (trailing q) runs on the CPU only (#1894). Sizing: docs/CLI.md#kv-cache-sizing. |
 | `--cache-type-v` `<text>` | unset |  | KV-cache VALUE storage: f32, f16, q8_0 or q4_0 (bytes/element 4, 2, 1.0625, 0.5625). Synonym of --kv-quant-v where that exists. K and V may differ (e.g. -k q8_0 -v q4_0), except TurboQuant, which must match on both sides. See --cache-type-k. |
 | `--cache-window` `<int>` | 0 |  | Mixed-precision window: the most recent N tokens stay in full precision, older tokens are quantized on eviction (0 = quantize everything). Only used when --cache-type-k/-v is q8_0 or q4_0; ignored by the hybrid-dense models, which store the whole KV in one format. Refused with TurboQuant, whose cache holds codes only. |
@@ -368,9 +460,12 @@ Option groups: sampling (`--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-*`
 | `--dry-multiplier` `<number>` | 0 |  | DRY (Don't Repeat Yourself) repetition penalty multiplier. 0 = disabled (default). |
 | `--dry-penalty-last-n` `<int>` | 0 |  | Number of recent tokens considered for DRY matching. 0 = full history. |
 | `--dry-sequence-breaker` `<text>` | unset |  | Token string that resets DRY n-gram matching, repeatable. Default: newline, ':', '"', '*'. |
+| `--dspark` `<text>` | unset | `DOTLLM_DSPARK_MIN_CONTEXT` | Path of the Inkling 2 DSpark drafter GGUF (dspark-Inkling-2-Mini-Q8_0.gguf, unsloth/Inkling-2-Mini-GGUF). It takes the MTP slot: drafts are verified by the MTP speculative decoder behind the adaptive gate, greedy output is identical to plain decode. Default: a dspark-*.gguf beside the model is auto-attached (an environment switch opts it out, see the environment table); an explicit path that cannot be attached stops the run, an auto-detected one is logged and ignored. inkling2 models on the CPU and on Vulkan (on Vulkan an auto-detected drafter attaches lazily above `DOTLLM_DSPARK_MIN_CONTEXT` tokens; an explicit path is always on). |
 | `--frequency-penalty` `<number>` | 0 |  | OpenAI-style frequency penalty: subtracted proportionally to occurrence count. 0 = disabled. |
 | `--gpu-layers` `<int>` | unset |  | CUDA layer placement: 'auto' (the largest number of leading layers whose weights, KV for the context and scratch fit in free VRAM; the rest run on the CPU), or N leading layers on the GPU and the rest on the CPU (0 = CPU only, 'all' or -1 = every layer). Omit for the device default: every layer with --device gpu, and with --device auto an automatic split when the model does not fit a CUDA device whole. Ignored on vulkan (whole model is device-resident). |
 | `--grammar` `<text>` | unset |  | GBNF grammar string or file path (prefixed with @) for grammar response format. |
+| `--image` `<text>` | unset |  | Image file (PNG or binary PPM) to include in the prompt; repeatable. Needs a vision model (Inkling 2 or Bonsai 2.5) and its mmproj GGUF (--mmproj, or an *mmproj*.gguf next to the model). The prompt is wrapped as one user turn: the images first, then the text. |
+| `--image-over-limit` `<text>` | unset | `DOTLLM_IMAGE_OVER_LIMIT` | What to do with an --image that needs more image tokens than the model allows (4096 for Inkling 2 and Bonsai 2.5): 'refuse' (default) stops with an error; 'downscale' resizes it to fit with a bicubic filter, as llama.cpp does. Default: refuse. Falls back to DOTLLM_IMAGE_OVER_LIMIT. The other image bounds are the DOTLLM_IMAGE_* variables (docs/CLI.md). |
 | `--json` | off |  | Output result as a single JSON object (suppresses all formatted output). |
 | `--kv-quant-k` `<text>` | unset | `DOTLLM_HYBRID_KV` | KV-cache key storage: f16, q8_0, q4_0, or TurboQuant tq1..tq8 (both sides the same tq format). Synonym of --cache-type-k. For the CUDA hybrid-dense model (Bonsai-2 / qwen35) overrides DOTLLM_HYBRID_KV; quantized KV needs numKvHeads*headDim % 32 == 0. |
 | `--kv-quant-v` `<text>` | unset |  | KV-cache value storage: f16, q8_0, q4_0, or TurboQuant tq1..tq8 (both sides the same tq format). Synonym of --cache-type-v. See --kv-quant-k. |
@@ -380,6 +475,7 @@ Option groups: sampling (`--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-*`
 | `--lora` `<text>` | unset |  | Path to a PEFT LoRA adapter dir; repeatable to stack adapters, optional weight 'path=0.7'. Omit for base. |
 | `--max-tokens`, `-n` `<int>` | 128 |  | Maximum number of tokens to generate (default 128). Also sizes the KV cache for this run: prompt tokens + this value, capped at the model's context length. |
 | `--min-p` `<number>` | 0 |  | Min-P sampling threshold. 0 = disabled. |
+| `--mmproj` `<text>` | unset |  | Vision projector GGUF (mmproj) for --image. Default: the first *mmproj*.gguf in the model's directory. |
 | `--moe-cache-mib` `<text>` | unset | `DOTLLM_MOE_CACHE_MIB` | VRAM expert-cache size in MiB when experts are offloaded; default 'auto' = the measured free-VRAM budget. Larger values are clamped to the budget. Env fallback: DOTLLM_MOE_CACHE_MIB. |
 | `--moe-cache-policy` `<text>` | unset | `DOTLLM_MOE_CACHE_POLICY` | Expert-cache replacement policy: 'slru' (default), 'lru' or 'lfu'. Env fallback: DOTLLM_MOE_CACHE_POLICY. |
 | `--moe-calibrate` | off | `DOTLLM_MOE_CALIBRATE` | Re-run the MoE offload cost calibration (PCIe bandwidth, sync latency, CPU time per expert) instead of reading the cached record in %LOCALAPPDATA%/dotllm/moe-calibration.json. Env fallback: DOTLLM_MOE_CALIBRATE=1. |
@@ -419,6 +515,7 @@ Option groups: sampling (`--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-*`
 | `--top-k` `<int>` | 0 |  | Top-K sampling. 0 = disabled. |
 | `--top-nsigma`, `--top-n-sigma` `<number>` | -1 |  | Top-nσ sampling threshold. Negative = disabled (default). |
 | `--top-p` `<number>` | 1 |  | Top-P (nucleus) sampling threshold. Default: 1. |
+| `--variant` `<text>` | unset |  | Run a variant of the base model from the variants index (e.g. 'abliterated'; 'abliterated:kelsey' picks a producer) instead of stock. <model> is then the BASE repo, optionally 'owner/repo:quant'. The pinned file is downloaded if missing and its sha256 is verified. A variant the index lacks is an error, never a fallback to stock. See 'dotllm model variants'. |
 | `--verbose` | off |  | Print extra diagnostics after the run (e.g. the MoE expert-offload summary: cache size, hit rate, H2D MB/token, copy wait). |
 | `--yarn-attn-factor` `<number>` | unset |  | YaRN attention factor override. |
 | `--yarn-beta-fast` `<number>` | unset |  | YaRN beta-fast parameter override. |
@@ -447,6 +544,8 @@ dotllm chat Qwen/Qwen3-0.6B-GGUF --tools @tools.json --tool-choice auto
 | Option | Default | Env | Description |
 |---|---|---|---|
 | `<model>` |  |  | Path to a GGUF file or HuggingFace repo ID (e.g., QuantFactory/SmolLM-135M-GGUF). |
+| `--auto` | off |  | Apply the saved tuning result for this model, device and build (device, GPU layers, KV format, prefill chunk, MTP, threads...). Explicit flags always win. On a miss it runs the defaults and prints the exact 'dotllm tune' command to run; a result that is stale (driver, build, runtime or DOTLLM_* override changed) is still applied, with a warning naming what changed and the 'dotllm tune --recheck' command. The saved placement must still fit free memory, or the defaults run (never spills). Never starts a search. See docs/CLI.md#auto-tuned-settings---auto. |
+| `--auto-profile` `<text>` | unset |  | With --auto: the tuning profile to look up (default chat). Only the built-in chat profile exists in this slice. |
 | `--cache-type-k` `<text>` | unset | `DOTLLM_HYBRID_KV` | KV-cache KEY storage: f32, f16, q8_0 or q4_0 (bytes/element 4, 2, 1.0625, 0.5625). Synonym of --kv-quant-k where that exists (give only one; conflicting values are an error). Unset: the backend default - F32 in the contiguous CPU cache (run/chat), F16 in GPU caches, Q8_0 blocks in the paged CPU cache (pass f16 for BOTH K and V to keep F16 there). On the CUDA hybrid-dense model (Bonsai-2, Qwen3.5/3.6) f32 means 'not given' (DOTLLM_HYBRID_KV applies) and quantized KV needs numKvHeads*headDim % 32 == 0. 'run' and 'bench' warn when the model/backend cannot honour a format. TurboQuant (tq, tq1..tq8; pass the same value for -k and -v) is read in place, as codes plus norms with no decoded history, on the CPU, dense CUDA and Vulkan hosts for serve (--no-paged), run, chat and bench; hybrid, recurrent, MLA and pipeline hosts refuse it (#1887). The QJL form (trailing q) runs on the CPU only (#1894). Sizing: docs/CLI.md#kv-cache-sizing. |
 | `--cache-type-v` `<text>` | unset |  | KV-cache VALUE storage: f32, f16, q8_0 or q4_0 (bytes/element 4, 2, 1.0625, 0.5625). Synonym of --kv-quant-v where that exists. K and V may differ (e.g. -k q8_0 -v q4_0), except TurboQuant, which must match on both sides. See --cache-type-k. |
 | `--cache-window` `<int>` | 0 |  | Mixed-precision window: the most recent N tokens stay in full precision, older tokens are quantized on eviction (0 = quantize everything). Only used when --cache-type-k/-v is q8_0 or q4_0; ignored by the hybrid-dense models, which store the whole KV in one format. Refused with TurboQuant, whose cache holds codes only. |
@@ -456,6 +555,7 @@ dotllm chat Qwen/Qwen3-0.6B-GGUF --tools @tools.json --tool-choice auto
 | `--decode-threads` `<int>` | 0 |  | Number of threads for decode. 0 = auto (caps at memory channel count). |
 | `--device`, `-d` `<text>` | `auto` | `DOTLLM_VULKAN_DEVICE_INDEX` | Compute device: 'auto' (default: CUDA if the model fits, else Vulkan, else CPU - with a warning if it ends on the CPU), 'cpu', 'vulkan' (the default Vulkan GPU), 'vulkan:N' (Vulkan physical device N), 'gpu'/'cuda' (CUDA device 0), 'gpu:N'/'cuda:N' (CUDA ordinal N). Case-insensitive. An explicit GPU that cannot be honoured is an error, never a silent CPU run. Env: DOTLLM_VULKAN_DEVICE_INDEX picks the Vulkan device behind plain 'vulkan'. |
 | `--dflash` `<text>` | unset |  | Path of a DFlash / DFlash2 drafter GGUF (arch 'dflash', e.g. z-lab/Qwen3.8-27B-DFlash2-GGUF). It takes the MTP slot: drafts are verified by the MTP speculative decoder, greedy output is identical to plain decode. qwen35 targets on CPU, CUDA or Vulkan (drafter on the CPU). Overrides an embedded MTP head. |
+| `--dspark` `<text>` | unset | `DOTLLM_DSPARK_MIN_CONTEXT` | Path of the Inkling 2 DSpark drafter GGUF (dspark-Inkling-2-Mini-Q8_0.gguf, unsloth/Inkling-2-Mini-GGUF). It takes the MTP slot: drafts are verified by the MTP speculative decoder behind the adaptive gate, greedy output is identical to plain decode. Default: a dspark-*.gguf beside the model is auto-attached (an environment switch opts it out, see the environment table); an explicit path that cannot be attached stops the run, an auto-detected one is logged and ignored. inkling2 models on the CPU and on Vulkan (on Vulkan an auto-detected drafter attaches lazily above `DOTLLM_DSPARK_MIN_CONTEXT` tokens; an explicit path is always on). |
 | `--gpu-layers` `<int>` | unset |  | CUDA layer placement: 'auto' (the largest number of leading layers whose weights, KV for the context and scratch fit in free VRAM; the rest run on the CPU), or N leading layers on the GPU and the rest on the CPU (0 = CPU only, 'all' or -1 = every layer). Omit for the device default: every layer with --device gpu, and with --device auto an automatic split when the model does not fit a CUDA device whole. Ignored on vulkan (whole model is device-resident). |
 | `--grammar` `<text>` | unset |  | GBNF grammar string or file path (prefixed with @) for grammar response format. |
 | `--lookup-draft` `<int>` | 8 |  | Maximum drafts per prompt-lookup round. Default 8. |
@@ -535,6 +635,8 @@ Notes on interplay:
 | `[model]` |  |  | Path to a GGUF file or HuggingFace repo ID. Omit to start without a model (load from UI). |
 | `--allow-lora-admin` | off |  | Enable the LoRA admin API: POST /v1/lora/load and DELETE /v1/lora/{name}. Off by default. |
 | `--allow-model-admin` | off |  | Enable the model-administration API (#454): POST /v1/models/unload, /pull, /enable, /disable and PUT /v1/settings. Off by default. |
+| `--auto` | off |  | Apply the saved tuning result for this model, device and build (device, GPU layers, KV format, prefill chunk, MTP, threads...). Explicit flags always win. On a miss it runs the defaults and prints the exact 'dotllm tune' command to run; a result that is stale (driver, build, runtime or DOTLLM_* override changed) is still applied, with a warning naming what changed and the 'dotllm tune --recheck' command. The saved placement must still fit free memory, or the defaults run (never spills). Never starts a search. See docs/CLI.md#auto-tuned-settings---auto. |
+| `--auto-profile` `<text>` | unset |  | With --auto: the tuning profile to look up (default chat). Only the built-in chat profile exists in this slice. |
 | `--auto-pull` | off |  | Download a missing Hugging Face model when a request names one (e.g. model "owner/repo:Q4_K_M"), like 'ollama run' does. Off by default: remote clients should not be able to start multi-gigabyte downloads. |
 | `--cache-type-k` `<text>` | unset | `DOTLLM_HYBRID_KV` | KV-cache KEY storage: f32, f16, q8_0 or q4_0 (bytes/element 4, 2, 1.0625, 0.5625). Synonym of --kv-quant-k where that exists (give only one; conflicting values are an error). Unset: the backend default - F32 in the contiguous CPU cache (run/chat), F16 in GPU caches, Q8_0 blocks in the paged CPU cache (pass f16 for BOTH K and V to keep F16 there). On the CUDA hybrid-dense model (Bonsai-2, Qwen3.5/3.6) f32 means 'not given' (DOTLLM_HYBRID_KV applies) and quantized KV needs numKvHeads*headDim % 32 == 0. 'run' and 'bench' warn when the model/backend cannot honour a format. TurboQuant (tq, tq1..tq8; pass the same value for -k and -v) is read in place, as codes plus norms with no decoded history, on the CPU, dense CUDA and Vulkan hosts for serve (--no-paged), run, chat and bench; hybrid, recurrent, MLA and pipeline hosts refuse it (#1887). The QJL form (trailing q) runs on the CPU only (#1894). Sizing: docs/CLI.md#kv-cache-sizing. |
 | `--cache-type-v` `<text>` | unset |  | KV-cache VALUE storage: f32, f16, q8_0 or q4_0 (bytes/element 4, 2, 1.0625, 0.5625). Synonym of --kv-quant-v where that exists. K and V may differ (e.g. -k q8_0 -v q4_0), except TurboQuant, which must match on both sides. See --cache-type-k. |
@@ -554,15 +656,21 @@ Notes on interplay:
 | `--decode-threads` `<int>` | 0 |  | CPU threads for the decode phase. 0 = auto (capped at the memory-channel count, since decode is bandwidth-bound). |
 | `--device`, `-d` `<text>` | `auto` | `DOTLLM_VULKAN_DEVICE_INDEX` | Compute device: 'auto' (default: CUDA if the model fits, else Vulkan, else CPU - with a warning if it ends on the CPU), 'cpu', 'vulkan' (the default Vulkan GPU), 'vulkan:N' (Vulkan physical device N), 'gpu'/'cuda' (CUDA device 0), 'gpu:N'/'cuda:N' (CUDA ordinal N). Case-insensitive. An explicit GPU that cannot be honoured is an error, never a silent CPU run. Env: DOTLLM_VULKAN_DEVICE_INDEX picks the Vulkan device behind plain 'vulkan'. A model profile's device overrides it for that model. |
 | `--dflash` `<text>` | unset |  | Path of a DFlash / DFlash2 drafter GGUF (arch 'dflash'). It takes the MTP slot; qwen35 targets on CPU, CUDA or Vulkan (drafter on the CPU). |
+| `--dspark` `<text>` | unset |  | Path of the Inkling 2 DSpark drafter GGUF (dspark-Inkling-2-Mini-Q8_0.gguf). It takes the MTP slot behind the adaptive gate. Default: a dspark-*.gguf beside the model is auto-attached (an environment switch opts it out, see the environment table); an explicit path that cannot be attached refuses to start, an auto-detected one is logged and ignored. |
 | `--expected-concurrency` `<int>` | 0 | `DOTLLM_VK_SCHEDULER` | Expected number of concurrently decoding requests. At 5 or more, Vulkan hybrid models serve through the continuous-batch scheduler (measured +73% aggregate decode throughput at 8 concurrent on Tev1-4B; parity at 4 or fewer). At 5 or more, default-on MTP is dropped for the model. 0 (default) keeps the serial per-request path. DOTLLM_VK_SCHEDULER=0\|1 overrides. |
 | `--gpu-layers` `<int>` | unset |  | CUDA layer placement: 'auto' (the largest number of leading layers whose weights, KV for the context and scratch fit in free VRAM; the rest run on the CPU), or N leading layers on the GPU and the rest on the CPU (0 = CPU only, 'all' or -1 = every layer). Omit for the device default: every layer with --device gpu, and with --device auto an automatic split when the model does not fit a CUDA device whole. Ignored on vulkan (whole model is device-resident). |
 | `--host` `<text>` | `localhost` |  | Address to bind (default localhost = loopback only). Use 0.0.0.0 to serve the network - the inference endpoints are unauthenticated, so pair that with a firewall or reverse proxy. /metrics is on by default for loopback binds only. |
+| `--image-over-limit` `<text>` | unset | `DOTLLM_IMAGE_OVER_LIMIT` | Image input: what to do with an image that needs more image tokens than the model allows (4096 for Inkling 2 and Bonsai 2.5). 'refuse' (default) answers 400; 'downscale' resizes it to fit with a bicubic filter, as llama.cpp does. Falls back to DOTLLM_IMAGE_OVER_LIMIT. |
 | `--keep-alive` `<number>` | 300 |  | Idle-unload timeout in seconds (ollama parity). Default 300 (5 min); 0 = unload after every request; negative = never unload. A model profile's keep_alive overrides it for that model. |
 | `--kv-quant-k` `<text>` | unset | `DOTLLM_HYBRID_KV` | KV-cache key storage: f16, q8_0, q4_0, or TurboQuant tq1..tq8 (both sides the same tq format). Synonym of --cache-type-k. For the CUDA hybrid-dense model (Bonsai-2 / qwen35) overrides DOTLLM_HYBRID_KV; quantized KV needs numKvHeads*headDim % 32 == 0. |
 | `--kv-quant-v` `<text>` | unset |  | KV-cache value storage: f16, q8_0, q4_0, or TurboQuant tq1..tq8 (both sides the same tq format). Synonym of --cache-type-v. See --kv-quant-k. |
 | `--lookup-draft` `<int>` | 8 |  | Maximum drafts per prompt-lookup round. Default 8. |
 | `--lookup-ngram` `<int>` | 6 |  | Longest context suffix (tokens) prompt lookup matches; shorter matches down to 2 tokens are used when it does not recur. Default 6. |
+| `--max-image-pixels` `<int>` | unset | `DOTLLM_IMAGE_MAX_PIXELS` | Image input: most decoded pixels in one image. Default 33554432 (2^25, 8K UHD fits). Falls back to DOTLLM_IMAGE_MAX_PIXELS. |
+| `--max-image-side` `<int>` | unset | `DOTLLM_IMAGE_MAX_SIDE` | Image input: longest accepted image side in pixels. Default 65536. Falls back to DOTLLM_IMAGE_MAX_SIDE. |
+| `--max-images` `<int>` | unset | `DOTLLM_IMAGE_MAX_IMAGES` | Image input (vision models): most images one chat request may carry. Default 16. Falls back to DOTLLM_IMAGE_MAX_IMAGES; the flag wins. |
 | `--max-messages` `<int>` | unset | `DOTLLM_MAX_MESSAGES` | Maximum messages accepted per chat request on /v1/chat/completions and /v1/messages. Default 8192; 0 = unlimited. Falls back to the DOTLLM_MAX_MESSAGES environment variable; the flag wins. The prompt-length-vs-context check still applies. |
+| `--max-request-image-pixels` `<int>` | unset | `DOTLLM_IMAGE_MAX_REQUEST_PIXELS` | Image input: most decoded pixels all images of one request may hold. Default 67108864 (2^26). Falls back to DOTLLM_IMAGE_MAX_REQUEST_PIXELS. |
 | `--max-resident-models` `<int>` | 1 |  | Maximum number of models kept loaded at once, counting the active one. Default 1 = classic single-model hot-swap (loading another model unloads the current one). Above 1, earlier models stay resident (instant switching) and, when a load would exceed the count or --resident-memory-budget, the least recently used ones are evicted first. |
 | `--metrics` | off |  | Serve Prometheus metrics at GET /metrics on any bind. Default: on for loopback binds only. |
 | `--moe-cache-mib` `<text>` | unset | `DOTLLM_MOE_CACHE_MIB` | VRAM expert-cache size in MiB when experts are offloaded; default 'auto' = the measured free-VRAM budget. Larger values are clamped to the budget. Env fallback: DOTLLM_MOE_CACHE_MIB. |
@@ -611,6 +719,7 @@ Notes on interplay:
 | `--tensor-overlay` `<text>` | unset |  | Overlay GGUF replacing named FFN tensors (blk.L.ffn_{gate,up,down}.weight, or blk.L.ffn_{gate,up,down}.E.weight for expert E), e.g. with TERN_B64_F16 ternary experts. Unknown names, shape mismatches and a base-hash mismatch are errors. CPU backend, plain transformer / MoE-GGUF models only. |
 | `--ternary-adapter` `<text>` | unset |  | Ternary residual adapter (.nsadapter or adapter GGUF, docs/TERNARY_ADAPTER.md) applied to every request; CPU and Vulkan models with a residual hook (see docs/TERNARY_ADAPTER.md), any other model fails the load; repeatable to compose. |
 | `--threads` `<int>` | 0 |  | CPU threads for inference. 0 = auto (all cores); 1 = single-threaded. |
+| `--variant` `<text>` | unset |  | Serve a variant of the base model from the variants index (e.g. 'abliterated'; 'abliterated:kelsey' picks a producer) instead of stock. The model argument is then the BASE repo, optionally 'owner/repo:quant'. The pinned file is downloaded if missing and its sha256 is verified. A variant the index lacks is an error, never a fallback to stock. A model profile's 'variant' does the same per model. See 'dotllm model variants'. |
 | `--warmup-iterations` `<int>` | 3 |  | Number of warm-up iterations (default: 3). More iterations improve JIT optimization via Dynamic PGO. |
 | `--yarn-attn-factor` `<number>` | unset |  | YaRN attention factor override. |
 | `--yarn-beta-fast` `<number>` | unset |  | YaRN beta-fast parameter override. |
@@ -664,6 +773,8 @@ dotllm bench QuantFactory/SmolLM-135M-GGUF --device vulkan --depth-list 512,2048
 | Option | Default | Env | Description |
 |---|---|---|---|
 | `<model>` |  |  | Path to a GGUF file or HuggingFace repo ID (e.g., QuantFactory/SmolLM-135M-GGUF). |
+| `--auto` | off |  | Apply the saved tuning result for this model, device and build (device, GPU layers, KV format, prefill chunk, MTP, threads...). Explicit flags always win. On a miss it runs the defaults and prints the exact 'dotllm tune' command to run; a result that is stale (driver, build, runtime or DOTLLM_* override changed) is still applied, with a warning naming what changed and the 'dotllm tune --recheck' command. The saved placement must still fit free memory, or the defaults run (never spills). Never starts a search. See docs/CLI.md#auto-tuned-settings---auto. |
+| `--auto-profile` `<text>` | unset |  | With --auto: the tuning profile to look up (default chat). Only the built-in chat profile exists in this slice. |
 | `--cpu-moe` | off | `DOTLLM_CPU_MOE` | Keep every MoE layer's routed experts on the CPU (llama.cpp --cpu-moe). CUDA nemotron_h_moe: never cached, always computed on the CPU; other CUDA MoE models (e.g. Flint): computed on the CPU from the mmap'd file; Vulkan Qwen3MoeHybrid (bench): as --n-cpu-moe with every layer. Env fallback: DOTLLM_CPU_MOE=1. |
 | `--ctx-size`, `--ctx` `<int>` | unset | `DOTLLM_MOE_CTX` | Context window in tokens (llama.cpp -c). For nemotron_h_moe it caps the model's context and is what the MoE expert-offload VRAM budget reserves KV cache for (default: the model's maximum context, e.g. 262144 for Nemotron 3.5 Bolt). Lower it to leave more VRAM for the expert cache. Env fallback: DOTLLM_MOE_CTX. |
 | `--decode-threads` `<int>` | 0 |  | Number of threads for decode. 0 = auto (caps at memory channel count). |
@@ -718,6 +829,7 @@ dotllm perplexity QuantFactory/SmolLM-135M-GGUF --docs-file docs.jsonl --docs-ou
 | `--gpu-layers` `<int>` | unset |  | Number of transformer layers to offload to GPU. 0 = CPU only. Omit for default (0 with --device cpu, all with a GPU device). |
 | `--kv-cache` `<text>` | `none` |  | KV-cache storage used while scoring: 'none' (default: cacheless forward pass, exact K/V baseline), 'f32' (FP32 cache), 'q8_0' or 'q4_0' (quantized cache; bytes/element 1.0625 / 0.5625). With a cache the forward pass reads K/V back from it, so perplexity measures the quality cost of that KV storage. Compare against the 'none' run on the same corpus. |
 | `--kv-window` `<int>` | 0 |  | Full-precision window for a quantized --kv-cache: the most recent N tokens stay in FP32 and older ones are quantized on eviction. 0 (default) = quantize every token immediately. Only applies when --kv-cache is q8_0 or q4_0. |
+| `--lora` `<text>` | unset |  | A GGUF or PEFT LoRA adapter applied to every scored forward, 'path' or 'path=weight'; repeatable (stacked). Needs a model that applies runtime adapters (Qwen3.5+ hybrid on cpu or vulkan); the adapter is never silently ignored. |
 | `--max-doc-tokens` `<int>` | 0 |  | --docs-file only: truncate every document's sequence (BOS included) to this many tokens. 0 = never truncate; a document longer than the context limit is then an error. |
 | `--max-tokens`, `-n` `<int>` | 0 |  | Cap on corpus tokens consumed. 0 = unbounded. |
 | `--mode` `<text>` | `sliding-window` |  | Scoring mode: sliding-window (default, llama.cpp-comparable) or teacher-forced. |
@@ -733,6 +845,7 @@ dotllm perplexity QuantFactory/SmolLM-135M-GGUF --docs-file docs.jsonl --docs-ou
 | `--threads` `<int>` | 0 |  | Compute threads. 0 = auto. |
 | `--tokens-file` `<text>` | unset |  | Read pre-tokenized whitespace-separated ids instead of tokenizing --corpus. Isolates scoring from tokenization when comparing against another implementation. |
 | `--unscored-prefix` `<int>` | -1 |  | Leading tokens of each window used as context only. -1 selects context/2 (llama.cpp's default). |
+| `--variant` `<text>` | unset |  | Score a variant of the base model from the variants index (e.g. 'abliterated:atomicchat-lora'); <model> is then the BASE. A base + LoRA adapter variant is scored as stock base plus the adapter applied at runtime (never merged). |
 | `--yarn-attn-factor` `<number>` | unset |  | YaRN attention factor override. |
 | `--yarn-orig-ctx` `<int>` | unset |  | YaRN original context length override. |
 <!-- END options:perplexity -->
@@ -790,7 +903,7 @@ Registered only in Debug builds of the CLI (they are absent from release package
   `ps.json`, `error.json`); `CliJsonTests` validates real command output against them.
 
 `list --json` / `model list --json` (`model-list.json`): `version`; `models`: array of `repo`, `filename`, `quant` (parsed from the file name, `-` when none),
-`size_bytes`, `path`, `downloaded_at` (ISO 8601 last-write time); `profiles`: array of `name`, optional `from`, optional `device`.
+`size_bytes`, `path`, `downloaded_at` (ISO 8601 last-write time), optional `variant` (the variants-index spec recorded at pull time; `<spec> (adapter)` for the LoRA adapter file of a base + adapter variant); `profiles`: array of `name`, optional `from`, optional `device`; optional `adapter_variants` (only when a base + LoRA adapter variant is fully downloaded and verified, #2111): array of `id` (the model id to serve), `variant`, `base`, `quant`, `base_path`, `adapter_path`, `scale`.
 
 `model info --json` (`model-info.json`): `version`, `repo`, optional `author`, `downloads`, `likes`, optional `pipeline`, `tags` (array of strings), optional `local_path`
 (directory of the already-downloaded files of that repo), `gguf_files`: array of `filename`, `size_bytes`, `quant`, `local` (boolean), sorted by file name.
@@ -831,13 +944,16 @@ Some variables are read at process start, others per model load - set them befor
 |---|---|---|
 | `DOTLLM_MODELS_DIR` | `~/.dotllm/models` | Directory of the dotLLM model store (`model pull` target, `list` source). |
 | `DOTLLM_PROFILES_DIR` | `~/.dotllm/profiles` | Where `model create` stores profiles. |
+| `HF_ENDPOINT` | `https://huggingface.co` | Hub base URL the downloader resolves files against (huggingface_hub's own variable; mirrors, and tests pointing at a dead port). |
+| `DOTLLM_VARIANTS_FILE` | `~/.dotllm/variants.json` | Override/extension of the embedded model variants index (`--variant`): an entry with the same base, quant, variant and source replaces the built-in one, others are added. A malformed file is an error. |
 | `HF_HUB_CACHE`, `HF_HOME` | `~/.cache/huggingface/hub` | Hugging Face hub cache that is searched (read in place) and downloaded into. `HF_HUB_CACHE` wins over `HF_HOME/hub`. |
 | `HF_TOKEN` | unset | Token sent with Hugging Face requests (gated or private repos). |
 | `OLLAMA_MODELS` | `~/.ollama/models` | Location of the ollama store used for `llama3.2:3b`-style references and `import-ollama`. |
 | `DOTLLM_URL` | `http://localhost:8080` | Server base URL for `ps` and `stop` when `--url` is absent. |
 | `DOTLLM_NO_PROMPT` | unset | `1` suppresses the first-run offer to install the DirectStorage runtime that `run`, `chat`, `bench` and `serve` make on Windows in an interactive terminal. |
 | `DOTLLM_DIRECTSTORAGE_DIR` | package folder | Directory holding the DirectStorage runtime DLLs. |
-| `DOTLLM_VULKAN_DIRECT_STORAGE` | off | `1` loads Vulkan weights straight from disk into device memory via DirectStorage (Windows, opt-in). |
+| `DOTLLM_VULKAN_DIRECT_STORAGE` | on (Windows UMA with `dstorage.dll`) | `0` disables; `1` forces DirectStorage weight loading (disk straight into device memory) on any device. |
+| `DOTLLM_TUNING_DIR` | `~/.dotllm/tuning` | Root of the saved tuning results that `--auto` reads (#1902). |
 | `DOTLLM_HASH_CACHE_DIR` | `~/.dotllm/hash-cache` | Cache of file digests used to verify `--tensor-overlay` base hashes. |
 | `DOTLLM_GGUF_MAP_COW` | off | `1` maps GGUF files copy-on-write instead of read-only. |
 | `DOTLLM_ALLOW_UNKNOWN_PRETOKENIZER` | off | `1` loads a GGUF whose tokenizer pre-type is unknown with the GPT-2 pipeline instead of refusing (tokenization may differ from the reference). |
@@ -854,6 +970,11 @@ Some variables are read at process start, others per model load - set them befor
 | `DOTLLM_VK_SCHEDULER_MAX_SEQS` | 8 | Concurrent sequences the Vulkan scheduler admits (each owns a device KV cache and state slot). |
 | `DOTLLM_SCHED_RECURRENT_PREFIX` | 4 | Recurrent prefix-snapshot entries kept by the scheduler for hybrid models; `0` disables. |
 | `DOTLLM_MTP_ADAPTIVE` | on | `0` turns the adaptive MTP gate off (MTP then engages whenever enabled). |
+| `DOTLLM_EDGE0_MTP` | on | `0` stops `run` / `chat` / `serve` auto-attaching the Edge0 MTP draft head from the `mtp/` folder beside `model-skeleton.gguf` (#2014). The head is attached behind the adaptive gate (`DOTLLM_MTP_ADAPTIVE`); one log line says when it attached. Measured on Strix Halo after the adaptive-gate fix (#2020: a fall-back is now recorded so later requests stop retrying MTP, and the gate is per context band), decode tok/s: 39-token prompt auto 25.8-26.0 vs forced (`DOTLLM_MTP_ADAPTIVE=0`) 27.5-27.8 vs off 17.0 (about 1.5x plain); 2,166 tokens auto 21.3-21.4 / forced 21.9-22.1 / off 16.1-16.3; 6,114 tokens forced 19.2 / off 16.1. On a clean box auto never fell back at any context up to 6.1K (#2014). `--mtp-head <mtp-dir>` attaches a folder explicitly. Needs about 0.65 GiB of device memory for the head plus verify snapshots; it is declined, with a warning, when the device has no room, and a malformed folder is skipped with a warning. |
+| `DOTLLM_DSPARK` | on | `0` stops `run` / `chat` / `serve` auto-attaching a `dspark-*.gguf` Inkling 2 DSpark drafter found beside the model (#2039); an explicit `--dspark` still attaches. The adaptive gate keeps the drafter off whenever it loses (it does on the CPU; Vulkan numbers in docs/INKLING2.md section 16). |
+| `DOTLLM_DSPARK_DRAFT` | 3 | Drafts per round of the Inkling 2 DSpark drafter (1 to block size - 1 = 7). A larger `--draft-tokens` is capped to it with a one-line note. |
+| `DOTLLM_DSPARK_MIN_CONTEXT` | 12288 | Vulkan Inkling 2 only (#2046): an auto-detected `dspark-*.gguf` is attached (about 0.5 GB of device memory, plus the adaptive gate's calibration rounds) only for a request whose prompt tokens + `--max-tokens` reach this many tokens; below it nothing is allocated and the request decodes plainly. `0` = every request, `off` = never (opt in with `--dspark`, which forces the drafter on at every length). Measured on the Strix iGPU: the drafter loses below ~8K tokens (0.67x at 4K, 0.90x at 8K), is at parity at 12K and wins at 16K (1.44x). The adaptive gate stays active once attached. |
+| `DOTLLM_DSPARK_LOGITS` | f16 | Storage of the Vulkan DSpark drafter's logits `[(block - 1) x vocab]`: `f16` (2.8 MiB) or `f32` (5.6 MiB, the A/B arm). Measured argmax-identical on the 594 oracle draft tokens and 177 probe rows (#2046). |
 | `DOTLLM_MTP_CALIBRATE` | on | `0` skips the MTP cold-start calibration rounds. |
 | `DOTLLM_GUMBEL_SAMPLING` | off | Position-seeded Gumbel-max sampling for every stochastic pipeline. |
 | `DOTLLM_EMBED_BATCH_WINDOW_MS` | 2 | Milliseconds the embedding endpoint waits to coalesce concurrent requests (0 = natural batching only). |
@@ -952,7 +1073,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_PQ2_PLANAR` | True when the planar PQ2_0 kernels are enabled: on by default with AVX2 (#1620), off with DOTLLM_PQ2_PLANAR=0, and off when DOTLLM_PQ2_W2A8=0 asks for the unquantized-activation float tier (planar also quantizes activations, so... | `MatMul.PQ2Planar.cs` |
 | `DOTLLM_PQ2_PLANAR_NMAX` | Largest n routed to the blocked planar GEMM when the planar toggle is on (DOTLLM_PQ2_PLANAR_NMAX; 1 = decode GEMV only; default PQ2_0PlanarDefaultMaxN). 16 is the largest cut that never lost to production on the three PQ2_0 mod... | `MatMul.PQ2PlanarBlocked.cs` |
 | `DOTLLM_PQ2_SMALLN_MAX` | Largest token count routed to the W2A8 GEMM tier (DOTLLM_PQ2_SMALLN_MAX, default unbounded since #1386; 1 restores the float tier for every n>=2). | `MatMul.PQ2S.cs` |
-| `DOTLLM_PQ2_W2A8` | True when the planar PQ2_0 kernels are enabled: on by default with AVX2 (#1620), off with DOTLLM_PQ2_PLANAR=0, and off when DOTLLM_PQ2_W2A8=0 asks for the unquantized-activation float tier (planar also quantizes activations, so... | `MatMul.PQ2Planar.cs` |
+| `DOTLLM_PQ2_W2A8` | True when the planar PQ2_0 kernels are enabled: on by default with AVX2 (#1620), off with DOTLLM_PQ2_PLANAR=0, and off when DOTLLM_PQ2_W2A8=0 asks for the unquantized-activation float tier (planar also quantizes activations, so... | `MatMul.PQ2Planar.cs`, `MatMul.PQ2S.cs` |
 | `DOTLLM_Q4E_DIAG_F32ACT` | Diagnostic (#873): when true every quantized expert GEMM dequantizes the weights to F32 and dots them with the UNQUANTIZED F32 activations (no Q8_K/Q8_0 activation quantization) - the "F32-decoded control" that separates activa... | `MoeSwiGluMlp.cs` |
 | `DOTLLM_TERN_F32ACT` | True when DOTLLM_TERN_F32ACT=1: dense/expert ternary projections run the F32-activation scalar reference kernel (oracle mode). | `TernB64F16.cs` |
 
@@ -977,6 +1098,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_CUDA_FLASH_ATTN_MINSEQ` | Sequence-length crossover. Read once from DOTLLM_CUDA_FLASH_ATTN_MINSEQ (a positive integer) or the measured default. | `CudaFlashAttention.cs` |
 | `DOTLLM_CUDA_G3_ATTN` | G3 tensor-core prefill-attention path: two cuBLAS strided-batched GEMMs around a coalesced causal-softmax kernel, replacing the FP32 CUDA-core attention_f16 kernel for pure-prefill attention on throttle-prone GeForce Ampere par... | `CudaG3Attention.cs` |
 | `DOTLLM_CUDA_G3_OFFSET` | Kill switch for the offset path (#1594): DOTLLM_CUDA_G3_OFFSET=0 sends prefills over a cached prefix back to attention_f16. Mutable so a test can compare both in one process. | `CudaG3Attention.cs` |
+| `DOTLLM_CUDA_GDN_GATE_BF16_NARROW` | #2089 (#2082): DOTLLM_CUDA_GDN_GATE_BF16_NARROW=1 stores exactly-BF16 F32 GDN gates as BF16 on device. Opt-in until it has run on a CUDA GPU. | `CudaQwen3HybridDenseTransformerModel.cs`, `CudaQwen3MoeHybridTransformerModel.cs` |
 | `DOTLLM_CUDA_GEMM_16F` | G1 toggle: switches the prefill GEMM compute type from CUBLAS_COMPUTE_32F (FP16 inputs, FP32 accumulate - throttled to ~half rate on GeForce Ampere) to CUBLAS_COMPUTE_16F (FP16 accumulate - full tensor-core rate). Compute-16F r... | `CudaGemm.cs` |
 | `DOTLLM_CUDA_HOST_EMBED` | Whether the CUDA model will RETAIN the host TransformerWeights after upload (and therefore must NOT stream-free per-tensor host scratch during upload). This is a conservative SUPERSET of the constructor's retain condition (_use... | `CudaTransformerModel.cs` |
 | `DOTLLM_CUDA_HYBRID_GRAPH` | Environment switch for the decode graph; 0 keeps eager launches. | `CudaQwen3HybridDenseTransformerModel.DecodeGraph.cs` |
@@ -997,6 +1119,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_CUDA_PQ2_0_MMQ` | Environment variable that, when set to 1, routes PQ2_0 projections WIDER than MaxColumns (prefill, and perplexity's whole-window forward) to the packed dp4a GEMM (issue #490) instead of dequantizing the matrix to F16 for cuBLAS... | `CudaSmallSGemvDispatch.cs` |
 | `DOTLLM_CUDA_PQ2_0_MMQ_BN` | Environment variable forcing the PQ2_0 MMQ column tile (16, 32, or 64 for the int8 tensor-core tile); unset picks MmqTileColumns(int, bool)'s width for the token count. | `CudaSmallSGemvDispatch.cs` |
 | `DOTLLM_CUDA_PQ2_0_S1_MULTI` | Environment variable that, when 0, sends seqLen == 1 PQ2_0 decode back to the single-column kernel (default: multi-column S=1). | `CudaSmallSGemvDispatch.cs` |
+| `DOTLLM_CUDA_Q2_0_MMQ` | Environment variable for the in-place upstream-ggml Q2_0 prefill GEMM (issue #2079). On by default (rule 2: the alternative widens every wide Q2_0 projection to an F16 scratch copy for cuBLAS); 0 restores that #2074 dequant + c... | `CudaSmallSGemvDispatch.cs` |
 | `DOTLLM_CUDA_Q8_RB_GEMV` | Env switch: DOTLLM_CUDA_Q8_RB_GEMV=0 disables this kernel. | `CudaQ8_0RbGemv.cs` |
 | `DOTLLM_CUDA_Q8_RB_MULTI_SPECIALIZED` | Env switch (issue #492): DOTLLM_CUDA_Q8_RB_MULTI_SPECIALIZED=0 keeps LaunchMulti on the generic _rb_multi kernel, so the specialised entry points can be A/B'd against the exact code that shipped with #486. | `CudaQ8_0RbGemv.cs` |
 | `DOTLLM_CUDA_Q8_STAGED_GEMV` | when DOTLLM_CUDA_Q8_STAGED_GEMV=0 disables the staged kernel. | `CudaQ8_0StagedGemv.cs` |
@@ -1031,13 +1154,14 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_FORCE_DIRECT_GEMV` | Force direct GEMV path, disabling MMQ and MMVQ-Large variants. Useful for diagnostics to isolate dequant vs advanced GEMV kernels. Set environment variable DOTLLM_FORCE_DIRECT_GEMV=1 to enable. | `CudaKernels.cs` |
 | `DOTLLM_GDN_SCAN_APPROX_SPLIT4` | Opt-in (default OFF) env-var gate for LaunchGdnScanStepF32CoopSplit4. Enabling this trades away gdn_scan_step_f32's documented bit-exact CPU/GPU parity - the row-split reduction reassociates the retrieve/read accumulation (inde... | `CudaKernels.cs` |
 | `DOTLLM_GRAPH_MAX_DEPTH` | Issue #218: generalizes BitNetGraphCaptureMaxDepth's depth-ceiling mitigation to every graph-capable architecture, not just BitNet. #213/#217 found and fixed the regression for BitNet specifically; #218 confirmed via real-model... | `CudaTransformerModel.cs` |
-| `DOTLLM_HYBRID_DEBUG` | 4. Second residual add: hidden = residual + normOut. | `CudaQwen3HybridDenseTransformerModel.cs` |
+| `DOTLLM_HYBRID_DEBUG` | (not described in source) | `CudaQwen3HybridDenseTransformerModel.cs`, `CudaQwen3MoeHybridTransformerModel.cs` |
 | `DOTLLM_HYBRID_KVQ_PER_ROW` | Issue #1068: per-row fused quantized-KV attention for short multi-row forwards. Default ON wherever the fused decode tier is on; DOTLLM_HYBRID_KVQ_PER_ROW=0 restores dequant-to-scratch for A/B measurement. | `CudaQwen3HybridDenseTransformerModel.cs` |
 | `DOTLLM_HYBRID_KV_FUSED` | (not described in source) | `CudaQwen3HybridDenseTransformerModel.cs` |
 | `DOTLLM_HYBRID_PROFILE` |  One-off category profiler (DOTLLM_HYBRID_PROFILE=1). Coarse (Stopwatch + per-mark Synchronize - the sync itself perturbs true pipelined timing, so this is for RELATIVE category comparison only, not absolute steady-state throug... | `CudaQwen3HybridDenseTransformerModel.cs` |
 | `DOTLLM_HYBRID_VRAM_LEDGER` | DOTLLM_HYBRID_VRAM_LEDGER=1: log the model-owned KV/staging bytes once (issue #956 Phase 0). | `CudaQwen3HybridDenseTransformerModel.cs` |
 | `DOTLLM_I2S_MOE_BATCHED_GEMM` | Runtime gate for the batched I2_S GEMM kernel (issue #250) in ForwardBitNetI2S's per-expert gate/up/down projections. Mirrors MatMul.I2S.I2SGemmTile's DOTLLM_I2S_TILE convention on the CPU side: defaults to on (when the kernel... | `CudaMoeFfn.cs` |
 | `DOTLLM_KQUANT_GEMV` | K-quant decode GEMV selector (#1298), DOTLLM_KQUANT_GEMV: auto (default, per-shape rule in UseKQuantRows4), rows4 (force the warp-per-row kernel wherever it exists) or large (force the legacy one-row-per-block MMVQ-large kernel... | `CudaKernels.cs` |
+| `DOTLLM_LORA_TMP` | LoRA stage-1 tmp[rows, rank] storage (#2110): F32 by default (a measured precision-rule-1 exception, docs/PRECISION.md E22: BF16 tmp is measurably lossy for cancelling adapters, CUDA KL 1.1e-3 / 2.1e-3). DOTLLM_LORA_TMP=bf16 op... | `CudaMoeLoraHook.cs`, `CudaQwen3HybridDenseTransformerModel.Lora.cs`, `VulkanQwen3HybridDenseTransformerModel.Lora.cs` +1 more |
 | `DOTLLM_MMQ_BATCHED_MIN_SEQLEN` | Minimum prefill seqLen (inclusive) at which the batched-MMQ Q4_K kernel is preferred over the dequant->cuBLAS HGEMM fallback - mirrors llama.cpp's MMVQ_MAX_BATCH_SIZE / MMQ_DP4A_MAX_BATCH_SIZE crossover gating (docs/perf/MMA_BA... | `CudaKernels.cs` |
 | `DOTLLM_NVFP4_DECODE_GEMV` | Which NVFP4 decode GEMV UseNvfp4Dp4a picks (#1061). Environment variable DOTLLM_NVFP4_DECODE_GEMV=auto\|dp4a\|f32; anything else is Nvfp4DecodeGemv.Auto. | `CudaKernels.cs` |
 | `DOTLLM_PROFILE_LAUNCH` | Launch-ceiling profiling (env DOTLLM_PROFILE_LAUNCH=1). Measures CPU-side kernel-dispatch time (queue all launches, no GPU wait) vs the full forward including the single _stream.Synchronize(). Zero-cost when the env var is unset. | `CudaTransformerModel.cs` |
@@ -1046,10 +1170,11 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 
 | Variable | What the source says | Defined in |
 |---|---|---|
-| `DOTLLM_DEVICE_GUMBEL` | Env switch: DOTLLM_DEVICE_GUMBEL=0 keeps the verify rows' Gumbel draw on the host (logits read back) even when the model can draw on the device. | `MtpSpeculativeDecoder.cs` |
+| `DOTLLM_DEVICE_GUMBEL` | Env switch: DOTLLM_DEVICE_GUMBEL=0 keeps the verify rows' Gumbel draw on the host (logits read back) even when the model can draw on the device. | `MtpSpeculativeDecoder.cs`, `ContinuousBatchScheduler.cs` |
 | `DOTLLM_MTP_DRAFT_ARGMAX` | Env switch that forces full-logits draft steps even on models with a native draft argmax. | `MtpSpeculativeDecoder.cs` |
+| `DOTLLM_MTP_FALLBACK_Z` | Diagnostic override of FallbackConfidenceZ (DOTLLM_MTP_FALLBACK_Z): 0 reproduces the pre-#2095 point-estimate fall-back, so a same-session A/B of old against new gate needs no second build. Not a tuning knob. | `MtpCostModel.cs` |
 | `DOTLLM_MTP_GDN_SNAPSHOTS` | Env switch that forces checkpoint + replay even on snapshot-capable models. | `MtpSpeculativeDecoder.cs` |
-| `DOTLLM_MTP_TRACE` | #820: only what is NOT resident yet counts. The per-forward scratch (DOTLLM_VK_PLANNED_ROWS) is allocated at load and is already in `live`; the old estimate added a flat 1 GiB for it again (and KV at full capacity without the i... | `MtpAdaptiveGate.cs` |
+| `DOTLLM_MTP_TRACE` | #820: only what is NOT resident yet counts. The per-forward scratch (DOTLLM_VK_PLANNED_ROWS) is allocated at load and is already in `live`; the old estimate added a flat 1 GiB for it again (and KV at full capacity without the i... | `MtpAdaptiveGate.cs`, `VulkanQwen4ExpTransformerModel.Mtp.cs` |
 | `DOTLLM_PPL_LOGITS_DUMP` | Debug aid (#862): DOTLLM_PPL_LOGITS_DUMP= appends every window's raw float32 logits (all rows, [context][vocab], row i predicts token i+1) so a cross-engine KL can be computed offline over the FULL vocabulary (not a top-k trunc... | `PerplexityEvaluator.cs` |
 | `DOTLLM_PPL_NLL_DUMP` | Debug aid (#737): DOTLLM_PPL_NLL_DUMP= writes one "window pos token nll" line per scored token, for per-token diffing against llama.cpp's --kl-divergence-base log-probs. | `PerplexityEvaluator.cs` |
 
@@ -1060,15 +1185,20 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_CPU_MTP_KV` | Environment variable selecting the head KV format: f16 (default), q8_0, q4_0 or f32 (reference arm only). | `CpuMtpState.cs` |
 | `DOTLLM_CPU_SERIAL_ELTWISE` | Test/diagnostic switch (also DOTLLM_CPU_SERIAL_ELTWISE=1): run the per-token FFN stages serially. | `TransformerModel.cs` |
 | `DOTLLM_DFLASH_DRAFT_VOCAB` | Draft-vocabulary limit (#1360): DOTLLM_DFLASH_DRAFT_VOCAB=K reads only token ids [0, K) of the lm-head for proposals; 0 = full; unset = the target's default. | `DFlashDrafter.cs` |
-| `DOTLLM_DFLASH_TRACE` | DOTLLM_DFLASH_TRACE=1: per-request draft / inject wall time on stderr at dispose. | `DFlashMtpState.cs` |
+| `DOTLLM_DFLASH_TRACE` | DOTLLM_DFLASH_TRACE=1: per-request draft / inject wall time on stderr at dispose. | `DFlashMtpState.cs`, `VulkanDFlashBackend.cs` |
 | `DOTLLM_DIAG_EMBED_NOISE` | DIAGNOSTIC (DOTLLM_DIAG_EMBED_NOISE=&lt;eps&gt;): multiplies every embedding element by 1 + eps*u, u in [-1,1] (fixed seed): the noise-injection floor probe (#1599). | `TransformerModel.cs` |
 | `DOTLLM_DIAG_F32ACT_ALL` | DIAGNOSTIC (DOTLLM_DIAG_F32ACT_ALL=1): every quantized dense projection runs dequantize-rows x F32 activations instead of the quantized-activation kernels (combine with DOTLLM_Q4E_DIAG_F32ACT=1 for the MoE banks). The F32-activ... | `TransformerModel.cs` |
+| `DOTLLM_EDGE0_COLSCALE` | Environment variable selecting the diagnostic column-scale arm (inverse \| direct \| none); unset = inverse. | `Edge0Model.cs` |
+| `DOTLLM_EDGE0_F32_ACT` | Diagnostic A/B (DOTLLM_EDGE0_F32_ACT=1): D, U and the shared expert dequantise their Q8_0 / Q4_0 weights and dot against the F32 activations instead of quantising the activations to int8 first. Slower; used to measure how much... | `Edge0LatentMoe.cs` |
+| `DOTLLM_EDGE0_LATENT` | (not described in source) | `Edge0Model.cs` |
 | `DOTLLM_EMBED_PAR_MIN` | Minimum batch size for one-sequence-per-core execution; below it a batch runs sequentially on the pooled kernels. Env DOTLLM_EMBED_PAR_MIN overrides (benchmarking). | `BertEncoderModel.cs` |
 | `DOTLLM_G4_PROF` | Env-gated (DOTLLM_G4_PROF=1) stopwatch buckets for the Gemma-4 CPU layer path. | `G4Prof.cs` |
 | `DOTLLM_I2S_CACHE` | Builds a BitNetI2SCacheContext for a BitNet checkpoint so repeated loads reuse the ternary I2_S packing instead of re-quantizing bf16 weights. The cache lives in a hidden .dotllm-i2s-cache folder beside the checkpoint and is ke... | `ModelLoader.cs` |
-| `DOTLLM_LITTLEBIT_DENSE_CONTROL` | Loads a NanoQuant composite (issue #869) from a GGUF and registers it as a LittleBit-kind weight. A non-empty rowSplits splits the stacked output rows (attn_qkv) into one weight per entry. With DOTLLM_LITTLEBIT_DENSE_CONTROL=1... | `FactorizedWeights.cs` |
+| `DOTLLM_INKLING2_CONV_STATE` | DOTLLM_INKLING2_CONV_STATE=f16\|bf16: storage of the carried short-conv state (#2084). Unset = the default for the activation format. (The CPU reference also accepts f32; on Vulkan f32 is ignored with a warning, the model has n... | `Inkling2TransformerModel.cs`, `VulkanInkling2TransformerModel.cs` |
+| `DOTLLM_INKLING2_LOOP_CONTROLLER` | Options from DOTLLM_INKLING2_LOOP_CONTROLLER (f32\|q8_0\|f16\|bf16) and DOTLLM_INKLING2_CONV_STATE (f32\|bf16\|f16; F16 is the #2084 trial arm); unset variables keep the defaults. Used by the measurement harness; a bad value th... | `Inkling2TransformerModel.cs` |
+| `DOTLLM_LITTLEBIT_DENSE_CONTROL` | Loads a NanoQuant composite (issue #869) from a GGUF and registers it as a LittleBit-kind weight. A non-empty rowSplits splits the stacked output rows (attn_qkv) into one weight per entry. With DOTLLM_LITTLEBIT_DENSE_CONTROL=1... | `FactorizedWeights.cs`, `SafetensorsTensorResolver.cs` |
 | `DOTLLM_LORA_FORCE_Q8_PREQUANT` | Phase 4d.5 / Gap 2 - fast-path plumbing: when both base and adapter B are Q8_0 AND the caller pre-quantised x, we can route stage 1 through `MatMul.GemmQ8_0(preQuantizedInput=preQuantX)` and skip the activation-quant cost. The... | `LoraProjection.cs` |
-| `DOTLLM_MOE_LEGACY_PACKED` | (not described in source) | `Lfm2MoeTransformerModel.cs` |
+| `DOTLLM_MOE_LEGACY_PACKED` | (not described in source) | `Lfm2MoeTransformerModel.cs`, `Lfm3TransformerModel.cs` |
 | `DOTLLM_MTP_ABSORB_PER_TOKEN` | Selects how an MTP-carrying trunk Forward absorbs its batch into the MTP head's KV-cache (issue #472): one batched, KV-only head pass over all S rows (the default), or the #469 reference loop that runs the full single-token hea... | `MtpAbsorbDispatch.cs` |
 | `DOTLLM_MTP_HNORM` | Env var selecting the MTP hnorm convention: stream (default) or joint. | `Qwen4ExpTransformerModel.Mtp.cs` |
 | `DOTLLM_NEMOTRON_MOE_GROUPED` | DOTLLM_NEMOTRON_MOE_GROUPED=0 forces the per-token MoE body for every batch size (the reference arm for #1039). Settable from tests. | `NemotronHTransformerModel.cs` |
@@ -1079,12 +1209,15 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_TRACE_LAYERS` | Opt-in diagnostic tracing for Nemotron-H forward pass. All checks are gated on environment variables read once at process startup, so when diagnostics are disabled the overhead is a single predictable branch per layer and no st... | `NemotronHDiagnostics.cs` |
 | `DOTLLM_TRACE_SSM` | Opt-in diagnostic tracing for Nemotron-H forward pass. All checks are gated on environment variables read once at process startup, so when diagnostics are disabled the overhead is a single predictable branch per layer and no st... | `NemotronHDiagnostics.cs` |
 | `DOTLLM_TRACE_SSM_LAYER` | (not described in source) | `NemotronHDiagnostics.cs` |
+| `DOTLLM_VISION_DEVICE` | Environment variable that forces the CPU vision encoder even when the model can build a device encoder (cpu). | `VisionSupport.cs` |
+| `DOTLLM_VISION_EMBD_PRECISION` | Environment variable that selects the VisionEmbedPrecision of patch_embd / position_embd when the caller does not (f32, f16, bf16; default bf16). | `Inkling2VisionEncoder.cs` |
 
 #### Server
 
 | Variable | What the source says | Defined in |
 |---|---|---|
-| `DOTLLM_VK_QWEN4EXP_QSA` | Issue #1324: qwen4exp on Vulkan sizes its K/V + indexer caches at load, so the serve options that decide the window are handed to it first: --ctx-size becomes the requested capacity (reduced to what fits the device) and the K/V... | `ServerStartup.cs` |
+| `DOTLLM_MMPROJ` | DOTLLM_MMPROJ: path of the vision projector GGUF for image input (default: the *mmproj*.gguf next to the model file, preferring one named after the model). | `ImageInput.cs` |
+| `DOTLLM_VK_QWEN4EXP_QSA` | Issue #1324: qwen4exp on Vulkan sizes its K/V + indexer caches at load, so the serve options that decide the window are handed to it first: --ctx-size becomes the requested capacity (reduced to what fits the device) and the K/V... | `ServerStartup.cs`, `VulkanQwen4ExpQsa.cs` |
 
 #### Tray.Core
 
@@ -1096,14 +1229,24 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 
 | Variable | What the source says | Defined in |
 |---|---|---|
+| `DOTLLM_EDGE0_DRAFT_VOCAB` | Edge0 draft steps score only the pack's draft vocabulary (draft_vocab.bin, the LM head's Q8_0 rows read in place) instead of the full vocabulary (#2013). Verify is unchanged, so the text cannot change; only the drafts do. OPT-I... | `VulkanQwen4ExpTransformerModel.Mtp.cs` |
+| `DOTLLM_EDGE0_SKIP_GROUPS` | Single-row decode skips the D / U groups no selected expert uses (edge0_d_mmvq / edge0_u_mmvq): identical numerics, fewer bytes. DOTLLM_EDGE0_SKIP_GROUPS=0 (or setting this) visits every group (A/B). | `VulkanQwen3MoeHybridTransformerModel.Edge0.cs` |
+| `DOTLLM_EDGE0_WIDE_GEMV` | The F16-output wide GEMVs serve D and U at 9..16 rows (#2004). Off (DOTLLM_EDGE0_WIDE_GEMV=0) sends those rows to the blocked coopmat GEMM, the pre-#2004 behaviour (the A/B arm). | `VulkanQwen3MoeHybridTransformerModel.Edge0.cs` |
 | `DOTLLM_EMBED_PACK` | True when documents can be packed into one embedding forward: the validated plain-causal decoder shape (Qwen3), the coopmat flash kernel serving the head dim, no window / soft-cap / sinks / distinct V dim, and row strides that... | `VulkanTransformerModel.cs` |
-| `DOTLLM_EMBED_PACK_TOKENS` | Token budget of one packed forward. Env DOTLLM_EMBED_PACK_TOKENS overrides (default 1024, as the decoder embedder). | `VulkanBertEncoderModel.cs` |
+| `DOTLLM_EMBED_PACK_TOKENS` | Token budget of one packed forward. Env DOTLLM_EMBED_PACK_TOKENS overrides (default 1024, as the decoder embedder). | `VulkanBertEncoderModel.cs`, `VulkanGemmaEmbeddingModel.cs`, `VulkanTransformerModel.cs` |
 | `DOTLLM_GPTOSS_DEBUG_OFF` | MiMo-V2 (#955): sink-attention kernels (shared with gpt-oss) and the attention-output compaction kernel. Refuses to run a model whose sliding layers lack their attention sinks (silently dropping them would be wrong logits). | `VulkanTransformerModel.cs` |
+| `DOTLLM_INKLING2_ACT` | DOTLLM_INKLING2_ACT=f16\|bf16\|f32: activation storage format of the Vulkan text model and its DSpark drafter (default f16 since #2075; bf16 = the previous default; f32 = measurement arm, not for the drafter). | `VulkanInkling2TransformerModel.cs` |
+| `DOTLLM_INKLING2_ACT_F32_IMAGE_CHUNKS` | DOTLLM_INKLING2_ACT_F32_IMAGE_CHUNKS=1: prefill chunks that carry image rows run on an F32 scratch set (+49.6 MB at chunk 128, allocated on the first such chunk); text chunks and decode keep the base format. | `VulkanInkling2TransformerModel.cs` |
+| `DOTLLM_INKLING2_KV` | Options from DOTLLM_INKLING2_KV (f16\|q8_0); unset keeps the defaults, a bad value throws. | `VulkanInkling2TransformerModel.cs` |
+| `DOTLLM_INKLING2_SPV_OVERRIDE` | (not described in source) | `VulkanInkling2TransformerModel.cs`, `VulkanInkling2VisionEncoder.cs` |
+| `DOTLLM_INKLING2_VK_CHUNK` | (not described in source) | `VulkanInkling2TransformerModel.cs` |
 | `DOTLLM_MTP_HEADROOM_CANARY` | Test hook / switch for the second-device canary (see VulkanHeadroomCanary). Env DOTLLM_MTP_HEADROOM_CANARY=0 turns it off, leaving only the arithmetic estimate. | `VulkanQwen4ExpTransformerModel.Mtp.cs` |
 | `DOTLLM_MTP_HEADROOM_EXTRA_MIB` | DOTLLM_MTP_HEADROOM_EXTRA_MIB is a diagnostic: it asks the probe for that much more, which makes "the head does not fit" reproducible on demand (a competing process only takes memory from this one when it arrives AFTER the load... | `VulkanQwen4ExpTransformerModel.Mtp.cs` |
 | `DOTLLM_MTP_HEAD_REQUANT` | Env DOTLLM_MTP_HEAD_REQUANT: 0 = keep the head's native routed-bank quantisation, 1 (default) = re-quantise a Q8_0 head's routed banks (Q4_K gate/up, Q5_1 down), 2 = only when the native head does not fit the device. Measured o... | `VulkanQwen4ExpTransformerModel.Mtp.cs` |
 | `DOTLLM_NEMOTRON_VERIFY_COPY` | Read-only verify (#1237, default when the register scan serves the model): the verify scan reads the live state and never writes it; the accepted rows are replayed into it afterwards. No copy of the state exists. DOTLLM_NEMOTRO... | `VulkanNemotronHTransformerModel.DFlash.cs` |
 | `DOTLLM_TIER_DEBUG` | (not described in source) | `VulkanExpertTier.cs` |
+| `DOTLLM_VISION_ACT` | DOTLLM_VISION_ACT=f16\|bf16\|f32: ViT activation storage format (default f16 since #2075; bf16 = the previous default; f32 = measurement arm). | `VulkanInkling2VisionEncoder.cs`, `VulkanQwenVlVisionEncoder.cs` |
+| `DOTLLM_VISION_ROPE_F32` | DOTLLM_VISION_ROPE_F32=1: measurement arm, RoPE cos/sin table in F32 instead of F16 (the F16 table is not part of the BF16 gap, docs/INKLING2.md 12c). | `VulkanInkling2VisionEncoder.cs` |
 | `DOTLLM_VK_BATCH_FUSE` | Opt-out for the fused batched forward (DOTLLM_VK_BATCH_FUSE=0): falls back to the serial per-sequence loop, which is the bit-identity oracle. | `VulkanQwen3HybridDenseTransformerModel.cs` |
 | `DOTLLM_VK_BATCH_FUSE_GDN` | Opt-out for stacking the GDN projections (DOTLLM_VK_BATCH_FUSE_GDN=0); the stacked FFN stays on. | `VulkanQwen3HybridDenseTransformerModel.cs` |
 | `DOTLLM_VK_BATCH_FUSE_MIN_ROWS` | Smallest total row count worth stacking. Measured on Tev1-4B decode (one row per sequence, same-window interleaved, reference-checked): stacked vs the serial loop = 0.56x at 2 sequences, 0.79x at 3, 1.00x at 4, 1.18x at 5, 1.35... | `VulkanQwen3HybridDenseTransformerModel.cs` |
@@ -1121,9 +1264,10 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_VK_FLASH_HD256` | Environment override for the wide-head variant: br16 (default), br8, or off. | `VulkanFlashAttentionF32Kernel.cs` |
 | `DOTLLM_VK_FLASH_HD512` | #914: optional 512-dim variant (Gemma-4 global layers). Same degrade-don't-throw contract as the wide SPV; only meaningful on top of a loaded wide variant so SupportedMaxHeadDim stays monotone. | `VulkanFlashAttentionF32Kernel.cs` |
 | `DOTLLM_VK_FUSED_ROPE_KV_F16` | Writer + split-KV decode twin. The GQA-grouped split pass (one KV read per (KV head, sub-group) instead of one per query head) is on for every F16-eligible dense architecture: glm4moe (#1612, 8K 2.3x), Granite / TwIL (#1744, 32... | `VulkanTransformerModel.cs` |
-| `DOTLLM_VK_FUSE_FORWARD` | Single-token decode as one command buffer (DOTLLM_VK_FUSE_FORWARD=0 at startup turns it off; settable for in-process A/B). | `VulkanQwen3HybridDenseTransformerModel.Profiling.cs` |
+| `DOTLLM_VK_FUSE_FORWARD` | Single-token decode as one command buffer (DOTLLM_VK_FUSE_FORWARD=0 at startup turns it off; settable for in-process A/B). | `VulkanQwen3HybridDenseTransformerModel.Profiling.cs`, `VulkanQwen3MoeHybridTransformerModel.cs` |
 | `DOTLLM_VK_FUSE_MIXED_MOE` | #1814, on by default (DOTLLM_VK_FUSE_MIXED_MOE=0 restores the per-layer path): single-token decode stays one command buffer when some layers' resident banks miss RecordMoeDecodeFast (Clover's Q8_0 layer 0), recording the genera... | `VulkanQwen3MoeHybridTransformerModel.cs` |
 | `DOTLLM_VK_GDN_CONV_FUSED` | (not described in source) | `VulkanQwen3MoeHybridKernels.cs` |
+| `DOTLLM_VK_GDN_GATE_BF16_NARROW` | #2082: GDN gate BF16 narrowing. Unset: a gate DirectStorage takes is narrowed on the device (no host copy), an aliased gate is kept, a staged gate is narrowed on the host; 1: force host narrowing; 0: off. | `VulkanQwen3MoeHybridWeights.cs` |
 | `DOTLLM_VK_GDN_SCAN_VARIANT` | Raw VkPipeline handle - diagnostics only, so VulkanDevice.GetShaderStatisticsAmd can report this kernel's post-compile VGPR/SGPR/LDS/scratch allocation. No codepath's correctness or performance depends on it. | `GdnScanMultiTokenF32Kernel.cs` |
 | `DOTLLM_VK_GEMMA4_PLE_GPU` | Creates the Gemma-4 dense-PLE GPU input pipeline (#916): the F32 per_layer_model_proj device copy (mirrors the qwen4exp VulkanQwen4ExpPleGpu approach), its norm weight and the combine kernel. DOTLLM_VK_GEMMA4_PLE_GPU=0 keeps th... | `VulkanTransformerModel.cs` |
 | `DOTLLM_VK_GEMM_SPLITK` | Env var that disables split-K (0) for A/B runs. | `CoopmatSplitK.cs` |
@@ -1136,31 +1280,32 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_VK_KEEP_HOST_SHARED` | #890: the shared-expert gate/up/down F32 host copies (LoadMoe.SharedF32) existed only to be uploaded as F16; every copy is drained above. They are ~3.3 GiB of private memory on the real UD-Q4_K_XL file, and the OS caps a proces... | `VulkanQwen4ExpTransformerModel.Loading.cs` |
 | `DOTLLM_VK_KV_INPLACE` | Environment variable: 0 disables in-place block KV (#1884) so q8_0 / q4_0 KV runs on the dequant-scratch cache (A/B only). | `VulkanTransformerModel.cs` |
 | `DOTLLM_VK_LFM2_HOST_PROFILE` | Host-side split of a decode forward (DOTLLM_VK_LFM2_HOST_PROFILE=1): command recording, submit + GPU wait, logits download; printed per 32 tokens. | `VulkanLfm2MoeTransformerModel.cs` |
-| `DOTLLM_VK_LFM2_Q8_GATEUP_MMVQ` | The layer-less host sizes its MoE scratch from config.Moe; LFM3 has none, so hand it a one-expert placeholder it never uses. | `VulkanLfm2MoeTransformerModel.cs` |
+| `DOTLLM_VK_LFM2_Q8_GATEUP_MMVQ` | The layer-less host sizes its MoE scratch from config.Moe; LFM3 has none, so hand it a one-expert placeholder it never uses. | `VulkanLfm2MoeTransformerModel.cs`, `VulkanLfm3TransformerModel.cs` |
 | `DOTLLM_VK_LFM2_STAGE_PROFILE` | GPU-timestamp stage profile (DOTLLM_VK_LFM2_STAGE_PROFILE=ts): one BOTTOM_OF_PIPE stamp per stage in the real submission structure; per-forward breakdown on stderr (decode: averaged over 32 forwards). | `VulkanLfm2MoeTransformerModel.cs` |
 | `DOTLLM_VK_LFM3_ATTN_CHUNK` | DOTLLM_VK_LFM3_ATTN_CHUNK=0 disables query-row slicing of long prefills (A/B and bisection). | `VulkanLfm3TransformerModel.cs` |
 | `DOTLLM_VK_LFM3_GLOBAL_GQA` | A/B switch (DOTLLM_VK_LFM3_GLOBAL_GQA=0): global-attention prefills go back to the per-head coopmat flash kernel. | `VulkanLfm3TransformerModel.cs` |
 | `DOTLLM_VK_LFM3_SLIDING_OPT` | A/B switch (DOTLLM_VK_LFM3_SLIDING_OPT=0): restores the pre-#1572 behaviour (full-range split-KV, per-head flash) for sliding layers. | `VulkanLfm3TransformerModel.cs` |
 | `DOTLLM_VK_LMHEAD_BF16_TO_Q8` | #1816: a BF16 LM head is requantized to Q8_0 at load, ON by default (James, #1829; DOTLLM_VK_LMHEAD_BF16_TO_Q8=0 keeps exact BF16). The head is the largest per-token read of a decode (Clover-35B-A3B: [248320 x 2048] BF16 = 1.02... | `VulkanQwen3MoeHybridWeights.cs` |
+| `DOTLLM_VK_LORA_FACTORS` | The factor format a model that has the 16-bit shaders (the Qwen3.5 hybrid) asks for: DOTLLM_VK_LORA_FACTORS = f32 \| f16 \| bf16, default F16; an unknown value throws. The parameterless Upload(VulkanDevice, ILoraAdapter) / GetO... | `VulkanLoraAdapter.cs` |
 | `DOTLLM_VK_MAMBA2_SCAN_LEGACY` | Environment variable that disables this kernel so the reference scan is used (A/B). | `Mamba2SelectiveScanRegsF32Kernel.cs` |
 | `DOTLLM_VK_MLA_LEGACY` | (not described in source) | `VulkanWeights.cs` |
 | `DOTLLM_VK_MMQ_CM1` | DOTLLM_VK_MMQ_CM1=0 disables the int8-coopmat GEMMs (A/B against the F16 coopmat GEMMs). | `MatMulMmqCm1Kernel.cs` |
 | `DOTLLM_VK_MMQ_CM1_DENSE` | #1226: opt-in (DOTLLM_VK_MMQ_CM1_DENSE=1). Measured on the 8060S (Qwen3.8-27B pp512): 300 tok/s against 335-348 for the F16 coopmat GEMM, whose 128x128 tile already runs these shapes at 17-20 TFLOP/s; the MoE grouped form is wh... | `VulkanQwen3MoeHybridKernels.cs` |
-| `DOTLLM_VK_MOE_DECODE_FUSED` | One-line diagnostic that makes the chosen bank storage type observable (#371): the only place that knows whether the resident-quant overlay engaged or silently fell back to F32. | `VulkanQwen3MoeHybridKernels.cs` |
+| `DOTLLM_VK_MOE_DECODE_FUSED` | One-line diagnostic that makes the chosen bank storage type observable (#371): the only place that knows whether the resident-quant overlay engaged or silently fell back to F32. | `VulkanQwen3MoeHybridKernels.cs`, `VulkanQwen3MoeHybridTransformerModel.cs`, `VulkanTransformerModel.cs` |
 | `DOTLLM_VK_MOE_DOWN_RESCALE` | A/B and test switch for the grouped MoE down-input rescale (#1171); DOTLLM_VK_MOE_DOWN_RESCALE=0 disables it. | `VulkanTransformerModel.cs` |
 | `DOTLLM_VK_MOE_FUSED_GLUE` | (not described in source) | `VulkanQwen3MoeHybridKernels.cs` |
-| `DOTLLM_VK_MOE_GROUPED` | #1677: native dense IQ prefill GEMMs on the shared codebooks (TryCreate gates on coopmat + wave64 + the SPIR-V + the env opt-out). | `VulkanQwen3MoeHybridKernels.cs` |
-| `DOTLLM_VK_MOE_GROUPED_MIN_TOKENS` | MoE layers recorded by TryRecordMoeLayerDecodeFused (test hook). | `VulkanQwen3MoeHybridTransformerModel.cs` |
+| `DOTLLM_VK_MOE_GROUPED` | #1677: native dense IQ prefill GEMMs on the shared codebooks (TryCreate gates on coopmat + wave64 + the SPIR-V + the env opt-out). | `VulkanQwen3MoeHybridKernels.cs`, `VulkanTransformerModel.cs` |
+| `DOTLLM_VK_MOE_GROUPED_MIN_TOKENS` | MoE layers recorded by TryRecordMoeLayerDecodeFused (test hook). | `VulkanQwen3MoeHybridTransformerModel.cs`, `VulkanTransformerModel.cs` |
 | `DOTLLM_VK_MOE_GROUPED_MMQ` | #986: dp4a grouped MMQ kernels (preferred over coopmat when available). DOTLLM_VK_MOE_GROUPED_MMQ=0 disables. | `VulkanQwen3MoeHybridKernels.cs` |
 | `DOTLLM_VK_MOE_GROUPED_TILE` | Output rows per workgroup. The multi-subgroup shaders assume wave64 (subgroup = 64 threads = one 16-row M tile), so they are chosen only on a wave64 device. Default 64; DOTLLM_VK_MOE_GROUPED_TILE = 16 \| 64 overrides (16 = the... | `MoeGroupedMatmulKQuantCoopmatKernel.cs` |
 | `DOTLLM_VK_MOE_INDEXED_MMQ` | #383/#633: dp4a indexed-matmul MMQ for Q4_K-resident gate/up (+ Q5_K down) banks. Default-on after real-model validation (Qwen3.6-35B-A3B Q4_K_M, Strix Halo: pp128 23 -> 75, tg 13.3 -> 18.1 tok/s, PPL within noise); DOTLLM_VK_M... | `VulkanQwen3MoeHybridTransformerModel.cs` |
 | `DOTLLM_VK_MOE_INDIRECT_TILES` | (not described in source) | `VulkanQwen3MoeHybridKernels.cs` |
-| `DOTLLM_VK_MOE_IQ_GROUPED` | #823: grouped IQ kernels (16-row tiles). DOTLLM_VK_MOE_IQ_GROUPED=0 leaves IQ banks on the MMVQ path for every row count. | `VulkanQwen3MoeHybridKernels.cs` |
+| `DOTLLM_VK_MOE_IQ_GROUPED` | #823: grouped IQ kernels (16-row tiles). DOTLLM_VK_MOE_IQ_GROUPED=0 leaves IQ banks on the MMVQ path for every row count. | `VulkanQwen3MoeHybridKernels.cs`, `VulkanTransformerModel.cs` |
 | `DOTLLM_VK_MOE_IQ_V2` | Default for new kernels; DOTLLM_VK_MOE_IQ_V2=0 selects the V1 shaders (A/B and bisection). | `MoeIndexedMatmulIqMmvqKernel.cs` |
 | `DOTLLM_VK_MOE_IQ_VARIANT` | #1348/#1353: the grouped IQ MoE kernels run 64 tokens per workgroup (n64diet; n32diet selectable) on layers where gate/up and down both have that variant, and the 16-token kernels elsewhere. DOTLLM_VK_MOE_IQ_VARIANT=off (or 0)... | `VulkanQwen3MoeHybridTransformerModel.cs` |
-| `DOTLLM_VK_MOE_MMVQ` | #823 A/B switch: DOTLLM_VK_IQ_RESIDENT=0 widens IQ expert banks to F32 as before (pairs with the residency estimate). | `VulkanQwen3MoeHybridKernels.cs` |
+| `DOTLLM_VK_MOE_MMVQ` | #823 A/B switch: DOTLLM_VK_IQ_RESIDENT=0 widens IQ expert banks to F32 as before (pairs with the residency estimate). | `VulkanQwen3MoeHybridKernels.cs`, `VulkanQwen3MoeMoeUpload.cs`, `VulkanTransformerModel.cs` |
 | `DOTLLM_VK_MOE_MMVQ_MAX_ROWS` | Largest row count the MMVQ arm is PREFERRED over the expert-grouped coopmat GEMM (default 4, measured crossover; DOTLLM_VK_MOE_MMVQ_MAX_ROWS overrides). Above it, layers whose banks the grouped path supports go grouped (EffGrou... | `VulkanTransformerModel.cs` |
-| `DOTLLM_VK_MOE_MR` | #912: indexed dp4a MMVQ twins of the scalar decode kernels. K-quant ones take the xDiv broadcast (no expanded-input copy); they bypass UseKQuantMmvq on purpose - that gate is the DENSE-GEMV finding (#801); Qwen3.6-35B-A3B / Gem... | `VulkanQwen3MoeHybridKernels.cs` |
+| `DOTLLM_VK_MOE_MR` | #912: indexed dp4a MMVQ twins of the scalar decode kernels. K-quant ones take the xDiv broadcast (no expanded-input copy); they bypass UseKQuantMmvq on purpose - that gate is the DENSE-GEMV finding (#801); Qwen3.6-35B-A3B / Gem... | `VulkanQwen3MoeHybridKernels.cs`, `VulkanTransformerModel.cs` |
 | `DOTLLM_VK_MOE_MR_MIN_ROWS` | Smallest token count that takes the multi-row routed-MoE MMVQ variants (#876); 0 = never (A/B). Default 2 leaves single-token decode on the proven kernels (DOTLLM_VK_MOE_MR_MIN_ROWS=1 opts decode in: -9% 1-row forward on the re... | `VulkanQwen3MoeHybridTransformerModel.cs` |
 | `DOTLLM_VK_MOE_Q4K_DOWN_MMVQ` | Q4_K routed down banks take the dp4a MMVQ decode kernel (#1794). Before, no Qwen3MoeHybrid file in use had a Q4_K down bank, so the type was missing and decode fell to the one-thread-per-cell F32-in indexed kernel. DOTLLM_VK_MO... | `VulkanQwen3MoeHybridTransformerModel.cs` |
 | `DOTLLM_VK_MOE_Q4_1_V2` | DOTLLM_VK_MOE_Q4_1_V2=0 keeps the v1 grouped path (A/B). | `MoeGroupedQ4_1V2Kernel.cs` |
@@ -1177,6 +1322,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_VK_NEMOTRON_GEMV_ROWS` | Environment override of the exact GEMVs' rows per workgroup, decode,verify (tuning A/B; e.g. 2,4). | `VulkanNemotronHTransformerModel.DFlash.cs` |
 | `DOTLLM_VK_NEMOTRON_KQUANT_NR` | (not described in source) | `VulkanNemotronHTransformerModel.DFlash.cs` |
 | `DOTLLM_VK_NEMOTRON_KQUANT_ROWS` | #1459: per-n NR for the legacy-quant / Q8_0 kernels (Nano Q4_K_M sweep); an explicit DOTLLM_VK_NEMOTRON_GEMV_ROWS wins. | `VulkanNemotronHTransformerModel.DFlash.cs` |
+| `DOTLLM_VK_NEMOTRON_MOE_CM1_TILE` | #2041: DOTLLM_VK_NEMOTRON_MOE_CM1_TILE = 32 / 64 pins the token-row tile of the grouped int8-coopmat expert GEMMs; unset or "auto" picks it per batch from the mean routed rows per expert (SelectCm1RowTile). | `VulkanNemotronHTransformerModel.cs` |
 | `DOTLLM_VK_NEMOTRON_MOE_GROUPED` | DOTLLM_VK_NEMOTRON_MOE_GROUPED=0 keeps every routed layer on the indexed (per-row) expert kernels (#1046). | `VulkanNemotronHTransformerModel.cs` |
 | `DOTLLM_VK_NEMOTRON_MOE_GROUPED_MIN_TOKENS` | Smallest batch that takes the grouped prefill; below it the indexed MMVQ wins (same threshold as the Qwen3-MoE host). | `VulkanNemotronHTransformerModel.cs` |
 | `DOTLLM_VK_NEMOTRON_MOE_MMVQ` | DOTLLM_VK_NEMOTRON_MOE_MMVQ=0 routes the routed experts through the F32-activation indexed kernels (exact reference arm) instead of dp4a MMVQ. | `VulkanNemotronHTransformerModel.cs` |
@@ -1200,6 +1346,10 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_VK_PQ2_0_MULTIROW` | Environment variable; 0 disables the #474 multi-row kernels (read once). | `MatMulPQ2_0GemvF32Kernel.cs` |
 | `DOTLLM_VK_PREFILL_LAYERS_PER_SUBMIT` | Fixed layers per submission for a prefill longer than FuseMaxSeqLen when DOTLLM_VK_PREFILL_LAYERS_PER_SUBMIT is set (1 = one per layer), else 0: the submissions are then bounded by _submitBudget (issue #1100). | `VulkanQwen3HybridDenseTransformerModel.Profiling.cs` |
 | `DOTLLM_VK_PREFILL_SUBMIT_LOG` | DOTLLM_VK_PREFILL_SUBMIT_LOG=1: one stderr line per budgeted prefill forward (submissions, longest, fitted rates). | `VulkanQwen3HybridDenseTransformerModel.Profiling.cs` |
+| `DOTLLM_VK_PTQ1_GEMM_LEGACY` | #2096: tiled 128x128 coopmat arm. Needs VK_KHR_cooperative_matrix and a native 64-wide subgroup (the shader indexes a 2x2 grid of NSG=4 wave64 subgroups by gl_SubgroupID; on a wave32 device the 256-thread group holds 8 subgroup... | `MatMulPTQ1_0GemmF32Kernel.cs` |
+| `DOTLLM_VK_PTQ1_GEMM_ROWS` | Rows per submission of the untiled PTQ1_0 FFN and token-mixer projection GEMMs (#2109, #2123; DOTLLM_VK_PTQ1_GEMM_ROWS, 0 = never split). Floor 16 so a slice is always on the GEMM route (the multi-column GEMV takes 2..8 rows).... | `VulkanQwen3HybridDenseTransformerModel.cs` |
+| `DOTLLM_VK_PTQ1_HEAD_ROWS` | PTQ1_0 LM-head rows per submission (#2081; DOTLLM_VK_PTQ1_HEAD_ROWS, 0 = never split). The PTQ1_0 prefill GEMM is the untiled one-workgroup-per-(row, token) kernel, ~6 ms per head row on a 248k-row vocabulary (Strix, Bonsai 2 2... | `VulkanQwen3HybridDenseTransformerModel.cs` |
+| `DOTLLM_VK_PTQ1_TILED_MIN_N` | Smallest token slice routed to the 128x128 coopmat kernel (#2096). Below it the 128-row N tile is mostly padding and the untiled one-workgroup-per-(row, token) kernel is cheaper; DOTLLM_VK_PTQ1_TILED_MIN_N overrides. | `MatMulPTQ1_0GemmF32Kernel.cs` |
 | `DOTLLM_VK_Q2_K_GEMM_LEGACY` | Environment variable that disables this kernel so the tiled F32 GEMM is used (A/B). | `MatMulQ2KGemmCoopmatKernel.cs` |
 | `DOTLLM_VK_Q3_K_GEMM_LEGACY` | Environment variable that disables this kernel so the tiled F32 GEMM is used (A/B). | `MatMulQ3KGemmCoopmatKernel.cs` |
 | `DOTLLM_VK_Q4E_BF16_AS_F16` | #823: the ISTA GSQ-RCO files store the gated-residual low-rank projections as BF16, whose prefill GEMM is the plain tiled F32 kernel (about 3.4 s of a 7 s 1K-token prefill: 4 projections x 48 layers). F16 has the cooperative-ma... | `VulkanQwen4ExpGrWeights.cs` |
@@ -1223,7 +1373,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_VK_Q4_0_GEMM_LEGACY` | Environment variable that disables this kernel so the caller declines the native path (A/B). | `MatMulQ4_0GemmCoopmatKernel.cs` |
 | `DOTLLM_VK_Q4_0_NATIVE` | #1018 A/B switch: DOTLLM_VK_Q4_0_NATIVE=0 disables every native Q4_0 Vulkan kernel (dense and routed banks): Q4_0 expert banks widen to F32 as before and the LFM2 loader falls back to its exact Q4_0 -> Q8_0 transcode. | `VulkanQwen3MoeMoeUpload.cs` |
 | `DOTLLM_VK_Q4_0_PREFILL_Q8_1` | Load-time default of Q4_0PrefillQ8_1: 1 = on, 0 = off (kernels not even created), unset = on. | `VulkanTransformerModel.cs` |
-| `DOTLLM_VK_Q4_0_V2` | Default shader generation: V2 (a lane owns a whole 18-byte block; ~3x fewer load instructions per weight byte, issue #1018) unless DOTLLM_VK_Q4_0_V2=0 selects the V1 4-lanes-per-block shader (A/B). | `MatMulQ4_0MmvqKernel.cs` |
+| `DOTLLM_VK_Q4_0_V2` | Default shader generation: V2 (a lane owns a whole 18-byte block; ~3x fewer load instructions per weight byte, issue #1018) unless DOTLLM_VK_Q4_0_V2=0 selects the V1 4-lanes-per-block shader (A/B). | `MatMulQ4_0MmvqKernel.cs`, `MoeIndexedMatmulIqMmvqKernel.cs` |
 | `DOTLLM_VK_Q4_1_PREFILL_Q8_1` | Load-time default of Q4_1PrefillQ8_1: 1 = on, 0 = off (kernels not even created), unset = auto. | `VulkanTransformerModel.cs` |
 | `DOTLLM_VK_Q4_GEMM_SMALL` | DOTLLM_VK_Q4_GEMM_SMALL=0 keeps every shape on the 128x128 tile (A/B). | `MatMulQ4_0GemmCoopmatKernel.cs` |
 | `DOTLLM_VK_Q4_K_GEMM_LEGACY` | Environment variable that disables this kernel so the tiled F32 GEMM is used (A/B). | `MatMulQ4KGemmCoopmatKernel.cs` |
@@ -1256,29 +1406,29 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_VK_SINK_SPLIT` | Runtime A/B switch for split-KV gpt-oss decode attention (default on; DOTLLM_VK_SINK_SPLIT=0 disables). | `VulkanTransformerModel.cs` |
 | `DOTLLM_VK_SMALLROW_ATTN_MAX_ROWS` | Largest row count served by the small-row split-KV attention (MiMo-V2 and gpt-oss sink layers; default 4, hard cap VulkanSplitKvRowsAttentionKernel.MaxRows; DOTLLM_VK_SMALLROW_ATTN_MAX_ROWS; 0 = off). | `VulkanTransformerModel.SmallRow.cs` |
 | `DOTLLM_VK_SMALLROW_F32_MAX_ROWS` | Largest row count served by the F32 multi-column GEMV (router, F32 projections; default 4; DOTLLM_VK_SMALLROW_F32_MAX_ROWS; 0 = off). | `VulkanTransformerModel.SmallRow.cs` |
-| `DOTLLM_VK_SMALLROW_GEMV` | Runtime switch for the 2..8-row multi-column GEMVs (#876); DOTLLM_VK_SMALLROW_GEMV=0 at startup disables (A/B and diagnostics). | `VulkanQwen3HybridDenseTransformerModel.SmallRow.cs` |
+| `DOTLLM_VK_SMALLROW_GEMV` | Runtime switch for the 2..8-row multi-column GEMVs (#876); DOTLLM_VK_SMALLROW_GEMV=0 at startup disables (A/B and diagnostics). | `VulkanQwen3HybridDenseTransformerModel.SmallRow.cs`, `VulkanQwen3MoeHybridTransformerModel.cs` |
 | `DOTLLM_VK_SMALLROW_K_GEMV` | DOTLLM_VK_SMALLROW_K_GEMV=0 keeps Q4_K / Q5_K / IQ4_XS 2..16-row forwards on the MMQ / GEMM path (#917 A/B). Runtime switch. | `VulkanTransformerModel.SmallRow.cs` |
 | `DOTLLM_VK_SMALLROW_K_MAX_ROWS` | Largest row count served by the K-quant multi-column GEMVs here (#917; DOTLLM_VK_SMALLROW_K_MAX_ROWS, default 16, hard cap 16; 0 = off). | `VulkanTransformerModel.SmallRow.cs` |
 | `DOTLLM_VK_SMALLROW_LEGACYQ` | DOTLLM_VK_SMALLROW_LEGACYQ=0 keeps Q8_0 5..16-row and Q4_0 / Q5_0 2..16-row forwards on the MMQ / GEMM path (#1420 A/B). Runtime switch. | `VulkanTransformerModel.SmallRow.cs` |
 | `DOTLLM_VK_SMALLROW_Q6K_MAX_ROWS` | Largest row count served by the Q6_K multi-column GEMV (default 4; DOTLLM_VK_SMALLROW_Q6K_MAX_ROWS; 0 restores the MMQ / GEMM path). Runtime A/B switch. | `VulkanTransformerModel.SmallRow.cs` |
-| `DOTLLM_VK_SMALLROW_Q6K_R2_MIN_ROWS` | Smallest row count that takes the two-output-rows-per-workgroup Q6_K kernel (default 3: at 2 columns the single-row kernel is as fast; 3..4 columns are load-issue bound there; DOTLLM_VK_SMALLROW_Q6K_R2_MIN_ROWS; 99 = never). | `VulkanQwen3HybridDenseTransformerModel.SmallRow.cs` |
+| `DOTLLM_VK_SMALLROW_Q6K_R2_MIN_ROWS` | Smallest row count that takes the two-output-rows-per-workgroup Q6_K kernel (default 3: at 2 columns the single-row kernel is as fast; 3..4 columns are load-issue bound there; DOTLLM_VK_SMALLROW_Q6K_R2_MIN_ROWS; 99 = never). | `VulkanQwen3HybridDenseTransformerModel.SmallRow.cs`, `VulkanTransformerModel.SmallRow.cs` |
 | `DOTLLM_VK_SMALLROW_Q8WIDE` | True when rows beyond the Q8_1 MMVQ multi kernel's cap (and up to 16) run the FP32-activation Q8_0 multi GEMV (#1420). | `VulkanTransformerModel.SmallRow.cs` |
 | `DOTLLM_VK_SMALLROW_Q8_MAX_ROWS` | Largest row count served by the Q8_0 MMVQ multi-column GEMV (lm_head, Q8_0 projections; default 4; DOTLLM_VK_SMALLROW_Q8_MAX_ROWS; 0 = off). | `VulkanTransformerModel.SmallRow.cs` |
-| `DOTLLM_VK_SMALLROW_WIDE` | DOTLLM_VK_SMALLROW_WIDE=0 caps the multi-column GEMVs at 8 rows again (#1365: A/B and diagnostics; 9..16 rows then take the GEMM path with its 340-570 ms fixed cost). Pair it with DOTLLM_VK_PQ2_0_MULTICOL_MAX_N=8 for PQ2_0 weig... | `VulkanQwen3HybridDenseTransformerModel.SmallRow.cs` |
+| `DOTLLM_VK_SMALLROW_WIDE` | DOTLLM_VK_SMALLROW_WIDE=0 caps the multi-column GEMVs at 8 rows again (#1365: A/B and diagnostics; 9..16 rows then take the GEMM path with its 340-570 ms fixed cost). Pair it with DOTLLM_VK_PQ2_0_MULTICOL_MAX_N=8 for PQ2_0 weig... | `VulkanQwen3HybridDenseTransformerModel.SmallRow.cs`, `VulkanQwen3MoeHybridTransformerModel.cs` |
 | `DOTLLM_VK_SPIN_WAIT` | Fence wait policy. A blocking vkWaitForFences sleeps the host thread, and on this class of machine (Strix Halo UMA, Windows/WDDM) the wake-up costs ~1.3 ms per forward: with a spin on vkGetFenceStatus instead, Tev1-4B decode we... | `VulkanDevice.cs` |
 | `DOTLLM_VK_STAGE_TS` | GPU-timestamp stage mode (#885): DOTLLM_VK_STAGE_TS=1 or StageTimestamps=true. Instead of submit+wait per stage (which pays ~50 us of fence round trip each and distorts a 2000-dispatch decode), each stage writes a BOTTOM_OF_PIP... | `VulkanQwen3MoeHybridTransformerModel.cs` |
-| `DOTLLM_VK_SUBMIT_BUDGET_MS` | The budget from DOTLLM_VK_SUBMIT_BUDGET_MS when it parses to a positive number, else DefaultBudgetSeconds. A new budget. | `VulkanPrefillSubmitBudget.cs` |
+| `DOTLLM_VK_SUBMIT_BUDGET_MS` | The budget from DOTLLM_VK_SUBMIT_BUDGET_MS when it parses to a positive number, else DefaultBudgetSeconds. DOTLLM_VK_SUBMIT_BUDGET_MS is the target GPU time per Vulkan prefill submission in milliseconds (default 1000; 600 for a... | `VulkanPrefillSubmitBudget.cs`, `VulkanQwen3HybridDenseTransformerModel.Profiling.cs` |
 | `DOTLLM_VULKAN_533_GATE` | #533 vendor policy. The defect - coopmat P.V not reproducing the same accumulator for the 0 * v contributions of masked / padding columns - is an AMD implementation property: an RTX 3060 is exactly 0-differing at every KV lengt... | `VulkanFlashAttentionCoopmatKernel.cs` |
 | `DOTLLM_VULKAN_ATTN_PREFILL` | Environment variable: ref keeps ordinary prefill on the per-head flash kernel (#1548 A/B and oracle). | `VulkanTransformerModel.cs` |
 | `DOTLLM_VULKAN_ATTN_QPOS` | Environment variable: ref forces the reference per-query-position kernel (#1540 A/B and oracle). | `VulkanTransformerModel.cs` |
-| `DOTLLM_VULKAN_BANK_PREALLOC` | (not described in source) | `VulkanQwen3MoeMoeUpload.cs` |
+| `DOTLLM_VULKAN_BANK_PREALLOC` | DOTLLM_VULKAN_BANK_PREALLOC=0 allocates each layer's banks inline instead of ahead on background threads (#874). Off with DirectStorage active (#1994): the banks are then read straight into their own heaps, so allocating them a... | `VulkanQwen3MoeMoeUpload.cs` |
 | `DOTLLM_VULKAN_DECODE_PROFILE` | Legacy COMPUTE->TRANSFER blanket barrier - see BarrierComputeToCompute. | `VulkanTransformerModel.cs` |
 | `DOTLLM_VULKAN_DECODE_PROFILE_GPU` | DOTLLM_VULKAN_DECODE_PROFILE_GPU=1 additionally writes a BOTTOM_OF_PIPE timestamp at every op-category boundary (~300 queries/token on a 30-layer model) and reports per-category GPU time. Since every dispatch is barrier-seriali... | `VulkanTransformerModel.cs` |
 | `DOTLLM_VULKAN_DECODE_SPLIT_LAYER` | Default 8 (see sweep above). Was briefly 0 during #148: intermittent DEVICE_LOSTs turned out to be cumulative gfx1151 driver-state degradation after heavy load/dispose churn (24/24 clean across the splitxbarrier matrix once the... | `VulkanTransformerModel.cs` |
-| `DOTLLM_VULKAN_DEVICE_GUMBEL` | Env switch: DOTLLM_VULKAN_DEVICE_GUMBEL=0 turns the device draw off (the host path then reads the logits back). | `VulkanQwen3HybridDenseTransformerModel.Gumbel.cs` |
+| `DOTLLM_VULKAN_DEVICE_GUMBEL` | Env switch: DOTLLM_VULKAN_DEVICE_GUMBEL=0 turns the device draw off (the host path then reads the logits back). | `VulkanQwen3HybridDenseTransformerModel.Gumbel.cs`, `GumbelHostLogitsDrawer.cs` |
 | `DOTLLM_VULKAN_DISABLE_COOPMAT_ATTENTION` | Env-var opt-out for the cooperative-matrix Flash-Attention prefill kernel (issue #149). Set DOTLLM_VULKAN_DISABLE_COOPMAT_ATTENTION=1 to force prefill attention onto the scalar VulkanFlashAttentionF32Kernel - the A/B baseline a... | `VulkanTransformerModel.cs` |
 | `DOTLLM_VULKAN_DISABLE_EMBED_GPU_DEQUANT` | Set DOTLLM_VULKAN_DISABLE_EMBED_GPU_DEQUANT=1 to force the legacy CPU dequant of the token-embed table (streamed through staging). Used by the embedding-row parity test as the discriminating baseline, and as an operational esca... | `VulkanWeights.cs` |
-| `DOTLLM_VULKAN_DISABLE_EMBED_RESIDENT` | True when a format table with rows of hidden elements can be gathered packed: the format has a gather shader, it is present in spvDir, and rows are whole blocks. DOTLLM_VULKAN_DISABLE_EMBED_RESIDENT=1 answers false (the widened... | `VulkanWeights.cs` |
+| `DOTLLM_VULKAN_DISABLE_EMBED_RESIDENT` | True when a format table with rows of hidden elements can be gathered packed: the format has a gather shader, it is present in spvDir, and rows are whole blocks. DOTLLM_VULKAN_DISABLE_EMBED_RESIDENT=1 answers false (the widened... | `VulkanWeights.cs`, `EmbedGatherF32Kernel.cs` |
 | `DOTLLM_VULKAN_DISABLE_FLASH_ATTENTION` | Env-var opt-out for the Flash-Attention prefill path. Set DOTLLM_VULKAN_DISABLE_FLASH_ATTENTION=1 to force every dispatch onto the legacy per-token AttentionF32Kernel. | `VulkanTransformerModel.cs` |
 | `DOTLLM_VULKAN_DISABLE_FUSED_LORA_DELTA` | Fused fast path: two dispatches (B-reduce + A-accumulate-in-place) in place of the original four. Gated by SPV availability + rank cap. | `VulkanTransformerModel.cs` |
 | `DOTLLM_VULKAN_DISABLE_FUSED_RMSNORM_MATMUL` | Opt-out switch - default is fused-on. On RDNA3.5 the fused path wins by ~3-5% in median paired-run min latency and is more resilient to dispatch-time contention. Set the env var to "1" to bypass on hardware where fusion regress... | `VulkanTransformerModel.cs` |
@@ -1299,8 +1449,10 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_VULKAN_DISABLE_Q6K_COOPMAT` | Prefill length from which the blocked coopmat K-quant GEMM replaces dp4a MMQ; lives in VulkanDensePrefillGemmPolicy (#1149). | `VulkanTransformerModel.cs` |
 | `DOTLLM_VULKAN_DISABLE_SPLIT_DECODE` | Env-var opt-out for the split-KV (Flash-Decoding) decode path (issues #345/#346). Set DOTLLM_VULKAN_DISABLE_SPLIT_DECODE=1 to force every decode dispatch onto the legacy per-token AttentionF32Kernel - used for same-session A/B... | `VulkanTransformerModel.cs` |
 | `DOTLLM_VULKAN_DISABLE_WAVE32` | Env-var opt-out for the targeted wave32 MMVQ pin (issue #54). Set DOTLLM_VULKAN_DISABLE_WAVE32=1 to force the default (unset) subgroup-size path on the decode MMVQ pipelines - e.g. to A/B benchmark wave32 vs the driver default,... | `Wave32SubgroupControl.cs` |
+| `DOTLLM_VULKAN_DS_BUDGET_PCT` | D3D12 "local" usage fraction (of the DXGI budget) that DirectStorage heaps may not push the process past, DOTLLM_VULKAN_DS_BUDGET_PCT (default 75). Measured on Strix Halo (#2044): the device is removed at ~85 GiB of a 101 GiB b... | `DirectWeightStore.cs` |
 | `DOTLLM_VULKAN_DS_HEAP_ALIGN_MIB` | D3D12 heap alignment: 64 KiB, or 4 MiB with DOTLLM_VULKAN_DS_HEAP_ALIGN_MIB=4 (the only two values D3D12 accepts). | `DirectWeightStore.cs` |
 | `DOTLLM_VULKAN_DS_REQUEST_MIB` | Size of one DirectStorage read request (MiB), DOTLLM_VULKAN_DS_REQUEST_MIB, default 16. | `DirectWeightStore.cs` |
+| `DOTLLM_VULKAN_DS_RETIRE_MIB` | Retire window, DOTLLM_VULKAN_DS_RETIRE_MIB (default 2048, range 64..65536): once this many bytes of reads were enqueued since the last drain, the next heap first drains and releases the D3D12 side of the finished dedicated heap... | `DirectWeightStore.cs` |
 | `DOTLLM_VULKAN_DS_STAGING_MIB` | DirectStorage staging ring size (MiB), DOTLLM_VULKAN_DS_STAGING_MIB, default 64. | `DirectWeightStore.cs` |
 | `DOTLLM_VULKAN_EMBED_CHUNK_LIMIT_BYTES` | Diagnostic: DOTLLM_VULKAN_EMBED_CHUNK_LIMIT_BYTES forces a smaller chunk limit on a real model. | `VulkanChunkedRowTable.cs` |
 | `DOTLLM_VULKAN_ENABLE_IQ2XXS_MMQ` | Opt-IN gate for the IQ2_XXS dp4a MMQ prefill kernel (issue #344). It is OFF by default: on the gfx1151 iGPU the AMD driver miscompiles this grid-codebook shader into a GPU fault once a single submit's total work is large (verif... | `VulkanTransformerModel.cs` |
@@ -1314,7 +1466,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_VULKAN_HAZARD_BARRIERS` |  Hazard-scoped barriers (issue #144)  Legacy behaviour emitted a full-pipeline barrier after essentially every dispatch (~573/token on SmolLM decode), serialising the GPU so wall time = sum of op times. The hazard tracker repla... | `VulkanTransformerModel.cs` |
 | `DOTLLM_VULKAN_HAZARD_DEBUG` | Diagnostic (issue #144): DOTLLM_VULKAN_HAZARD_DEBUG=1 prints the first guards of the process with the buffer that forced each barrier. | `VulkanHazardTracker.cs` |
 | `DOTLLM_VULKAN_HAZARD_VALIDATE` | Debug aid: keep the tracker armed but force a barrier at every guard - legacy-equivalent ordering through the tracked code path. | `VulkanTransformerModel.cs` |
-| `DOTLLM_VULKAN_HOST_IMPORT_WRITABLE` | DOTLLM_VULKAN_HOST_IMPORT_WRITABLE=1: import read-only GGUF ranges through a shared writable alias view (#1190). Read per call. | `VulkanWeightImportPolicy.cs` |
+| `DOTLLM_VULKAN_HOST_IMPORT_WRITABLE` | Whether a refused read-only import is retried through a shared writable alias view of the same file range (#1190, #1991). DOTLLM_VULKAN_HOST_IMPORT_WRITABLE: 0 = never, 1 = on (a discrete GPU still refuses the import, #507), un... | `VulkanWeightImportPolicy.cs` |
 | `DOTLLM_VULKAN_HYBRID_PROFILE` | (not described in source) | `VulkanQwen3HybridDenseTransformerModel.Profiling.cs` |
 | `DOTLLM_VULKAN_HYBRID_PROFILE_MINSEQ` | (not described in source) | `VulkanQwen3HybridDenseTransformerModel.Profiling.cs` |
 | `DOTLLM_VULKAN_HYBRID_PROFILE_OUT` | (not described in source) | `VulkanQwen3HybridDenseTransformerModel.Profiling.cs` |
@@ -1325,7 +1477,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_VULKAN_LEGACY_BARRIERS` |  Hazard-scoped barriers (issue #144)  Legacy behaviour emitted a full-pipeline barrier after essentially every dispatch (~573/token on SmolLM decode), serialising the GPU so wall time = sum of op times. The hazard tracker repla... | `VulkanTransformerModel.cs` |
 | `DOTLLM_VULKAN_MEM_DIAG` | DOTLLM_VULKAN_MEM_DIAG=1 dumps the physical-device heap/type table to stderr when a map/alloc hits a transient memory failure - the issue #146 diagnosis aid. | `VulkanDevice.cs` |
 | `DOTLLM_VULKAN_MEM_RETRIES` | Number of retries after a transient memory failure (VK_ERROR_MEMORY_MAP_FAILED / host / device OOM) on vkMapMemory and vkAllocateMemory. Under memory pressure on UMA boxes (issue #146: back-to-back heavy runs on Strix Halo, the... | `VulkanDevice.cs` |
-| `DOTLLM_VULKAN_MEM_TRACE` | #890: the shared-expert gate/up/down F32 host copies (LoadMoe.SharedF32) existed only to be uploaded as F16; every copy is drained above. They are ~3.3 GiB of private memory on the real UD-Q4_K_XL file, and the OS caps a proces... | `VulkanDevice.cs` |
+| `DOTLLM_VULKAN_MEM_TRACE` | #890: the shared-expert gate/up/down F32 host copies (LoadMoe.SharedF32) existed only to be uploaded as F16; every copy is drained above. They are ~3.3 GiB of private memory on the real UD-Q4_K_XL file, and the OS caps a proces... | `VulkanDevice.cs`, `VulkanQwen3MoeMoeUpload.cs`, `VulkanQwen4ExpTransformerModel.Loading.cs` +4 more |
 | `DOTLLM_VULKAN_MMVQ_DUAL` | Env-var OPT-IN for the fused dual-output MMVQ dispatch (issue #71). Default is OFF - this is a measured, documented NON-win, kept opt-in rather than removed. Profiling on RTX 3060 (SmolLM-135M Q8_0 decode, DOTLLM_VULKAN_DECODE_... | `VulkanTransformerModel.cs` |
 | `DOTLLM_VULKAN_MMVQ_NO_SHARE` | Env-var opt-out for the shared-activation-quant optimisation on the MMVQ decode path. Set DOTLLM_VULKAN_MMVQ_NO_SHARE=1 to quantize the activation per projection (the original per-call behaviour) instead of once per same-input... | `VulkanTransformerModel.cs` |
 | `DOTLLM_VULKAN_MOE_PREFILL_PROFILE` | Coarse env-gated prefill profiler (DOTLLM_VULKAN_MOE_PREFILL_PROFILE=1), mirroring VulkanTransformerModel's per-category profiler but at per-layer-submission granularity (2a token-mixing vs 2b MoE FFN) since this model already... | `VulkanQwen3MoeHybridTransformerModel.cs` |

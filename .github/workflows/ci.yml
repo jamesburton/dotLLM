@@ -39,11 +39,33 @@ jobs:
       - name: Build
         run: dotnet build -c ${{ matrix.configuration }}
 
+      # (#1964) Third-party notices are generated at publish and FAIL the build for a bundled dependency whose licence they cannot
+      # reproduce. Release packs/publishes only after merge (release.yml), so exercise the same targets here: both tool packages
+      # (framework-dependent) and one self-contained CLI publish (adds the .NET runtime packs), then check the files shipped.
+      - name: Third-party notices (tool packs + self-contained publish)
+        if: matrix.configuration == 'Release'
+        run: |
+          set -euo pipefail
+          dotnet pack tools/DotLLM.ChunkCache -c Release --no-restore -o artifacts/ci-notices
+          dotnet pack src/DotLLM.Cli -c Release --no-restore -o artifacts/ci-notices
+          dotnet publish src/DotLLM.Cli/DotLLM.Cli.csproj -c Release -r linux-x64 --self-contained true -p:DebugType=none -o artifacts/ci-notices/linux-x64
+          # The listing is captured first: piping unzip into `grep -q` under pipefail fails on unzip's SIGPIPE.
+          for p in artifacts/ci-notices/dotllm-chunkcache.*.nupkg artifacts/ci-notices/DotLLM.Cli.*.nupkg; do
+            listing="$(unzip -Z1 "$p")"
+            grep -qx 'NOTICE' <<< "$listing" || { echo "::error::$p has no NOTICE"; exit 1; }
+            grep -qx 'tools/net10.0/any/THIRD-PARTY-NOTICES.txt' <<< "$listing" || { echo "::error::$p has no THIRD-PARTY-NOTICES.txt"; exit 1; }
+          done
+          grep -q 'microsoft.netcore.app.runtime.linux-x64' artifacts/ci-notices/linux-x64/THIRD-PARTY-NOTICES.txt \
+            || { echo "::error::the self-contained publish's notices do not list the .NET runtime pack"; exit 1; }
+          grep -q 'The ggml authors' artifacts/ci-notices/linux-x64/THIRD-PARTY-NOTICES.txt \
+            || { echo "::error::the notices do not carry the repository NOTICE (llama.cpp / ggml)"; exit 1; }
+
   unit-tests:
     name: Unit Tests
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # ~27 min normally; 60 leaves room for a hang (5 min blame-hang) plus a whole-project retry (#2052).
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -87,12 +109,12 @@ jobs:
           case "$got" in "$pin"*) ;; *) echo "::error::glslc '$got' is not the pinned '$pin' (native/vulkan/glslc.version); VulkanSpvFreshnessTests would skip"; exit 1 ;; esac
 
       - name: Unit Tests
-        run: dotnet test tests/DotLLM.Tests.Unit/ -c Release --filter "Category!=GPU&Category!=Benchmark" --blame-hang-timeout 5m
+        run: python3 scripts/ci/test-retry.py --label unit -- dotnet test tests/DotLLM.Tests.Unit/ -c Release --filter "Category!=GPU&Category!=Benchmark" --blame-hang-timeout 5m
 
       # The MIT client package has no DotLLM.* project references, so its tests are a separate project.
       # The Overhead benchmark test is Release-only/Category=Benchmark and stays out of CI.
       - name: Chunk-cache client tests
-        run: dotnet test tests/DotLLM.ChunkCache.Client.Tests/ -c Release --filter "Category!=Benchmark" --blame-hang-timeout 5m
+        run: python3 scripts/ci/test-retry.py --label chunkcache-client -- dotnet test tests/DotLLM.ChunkCache.Client.Tests/ -c Release --filter "Category!=Benchmark" --blame-hang-timeout 5m
 
       # The freshness test is a SkippableFact, and the full run above only prints totals: assert here that it really ran.
       - name: Tracked .spv freshness actually ran (not skipped)
@@ -114,7 +136,7 @@ jobs:
           # .NET 10 groups AVX-512 F/BW/CD/DQ/VL under one knob; DOTNET_EnableAVX512F alone is ignored there (#1623, measured on 10.0.11).
           # EnableAVX=0 already implies it - this is explicit, not load-bearing.
           DOTNET_EnableAVX512: "0"
-        run: dotnet test tests/DotLLM.Tests.Unit/ -c Release --no-build --filter "FullyQualifiedName!~DotLLM.Tests.Unit.Vulkan&Category!=GPU&Category!=Benchmark" --blame-hang-timeout 5m
+        run: python3 scripts/ci/test-retry.py --label unit-noavx -- dotnet test tests/DotLLM.Tests.Unit/ -c Release --no-build --filter "FullyQualifiedName!~DotLLM.Tests.Unit.Vulkan&Category!=GPU&Category!=Benchmark" --blame-hang-timeout 5m
 
       # DOTLLM_CPU_ISA (src/DotLLM.Cpu/CpuFeatures.cs, docs/CPU_FEATURE_GATING.md) caps the highest tier dotLLM dispatches to, on a
       # runner that has everything: scalar = no SIMD intrinsics at all, v128 = SSSE3/SSE4.1 only, avx2 = no AVX-512.
@@ -124,10 +146,21 @@ jobs:
           fail=0
           for isa in scalar v128 avx2; do
             echo "::group::DOTLLM_CPU_ISA=$isa"
-            DOTLLM_CPU_ISA=$isa dotnet test tests/DotLLM.Tests.Unit/ -c Release --no-build --filter "FullyQualifiedName!~DotLLM.Tests.Unit.Vulkan&Category!=GPU&Category!=Benchmark" --blame-hang-timeout 5m || fail=1
+            DOTLLM_CPU_ISA=$isa python3 scripts/ci/test-retry.py --label "unit-isa-$isa" -- dotnet test tests/DotLLM.Tests.Unit/ -c Release --no-build --filter "FullyQualifiedName!~DotLLM.Tests.Unit.Vulkan&Category!=GPU&Category!=Benchmark" --blame-hang-timeout 5m || fail=1
             echo "::endgroup::"
           done
           exit $fail
+
+      # TRX results of both attempts plus --blame-crash sequences/dumps (#2052, #2055). Also uploaded when a retry rescued
+      # the job (test-retry.py sets TEST_RETRIED), so a flake's first-attempt TRX and a crash dump are not lost on a green run.
+      - name: Upload test results
+        if: failure() || cancelled() || env.TEST_RETRIED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-unit
+          path: ${{ runner.temp }}/test-results
+          if-no-files-found: ignore
+          retention-days: 7
 
   integration-tests:
     name: Integration Tests
@@ -197,7 +230,7 @@ jobs:
             dotllm-test-models-
 
       - name: Integration Tests
-        run: dotnet test tests/DotLLM.Tests.Integration/ -c Release --blame-hang-timeout 5m
+        run: python3 scripts/ci/test-retry.py --label integration -- dotnet test tests/DotLLM.Tests.Integration/ -c Release --blame-hang-timeout 5m
 
       - name: Inventory cached test models
         id: inventory
@@ -235,6 +268,17 @@ jobs:
         with:
           path: ~/.dotllm/test-cache
           key: dotllm-test-models-${{ steps.fixtures.outputs.hash }}-${{ steps.inventory.outputs.present }}
+
+      # TRX results of both attempts plus --blame-crash sequences/dumps (#2052, #2055). Also uploaded when a retry rescued
+      # the job (test-retry.py sets TEST_RETRIED), so a flake's first-attempt TRX and a crash dump are not lost on a green run.
+      - name: Upload test results
+        if: failure() || cancelled() || env.TEST_RETRIED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-integration
+          path: ${{ runner.temp }}/test-results
+          if-no-files-found: ignore
+          retention-days: 7
 
   # ---- Fork dev channel ---------------------------------------------------------------------------------------------------------
   # Every push to `dev` that passes the jobs above publishes a prerelease `v<DEV_BASE_VERSION>-dev.<commit count>` through the same

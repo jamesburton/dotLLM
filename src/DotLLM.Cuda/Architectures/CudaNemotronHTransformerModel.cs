@@ -1321,14 +1321,14 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
 
-        _context.MakeCurrent();
-
+        // Refuse an adapter BEFORE touching the CUDA context (#2108): a refusal does no device work.
         for (int i = 0; i < requests.Count; i++)
         {
             if (requests[i].Adapter is not null)
-                throw new NotSupportedException(
-                    "CudaNemotronHTransformerModel.ForwardBatch does not support LoRA adapters.");
+                throw new DotLLM.Core.Lora.LoraNotSupportedException(typeof(CudaNemotronHTransformerModel));
         }
+
+        _context.MakeCurrent();
 
         if (requests.Count >= 2)
         {

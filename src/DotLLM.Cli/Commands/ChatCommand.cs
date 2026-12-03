@@ -314,6 +314,13 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         [Description("Path of a separate MTP head GGUF (qwen4exp ships it as mtp-*.gguf beside the quantisation folders). Default: auto-detected next to the model; a head that does not fit the device is declined with a warning.")]
         public string? MtpHead { get; set; }
 
+        /// <summary>Inkling 2 DSpark drafter GGUF (issue #2039).</summary>
+        [CommandOption("--dspark")]
+        [Description("Path of the Inkling 2 DSpark drafter GGUF (dspark-Inkling-2-Mini-Q8_0.gguf, unsloth/Inkling-2-Mini-GGUF). It takes the MTP slot: drafts are verified by the " +
+                     "MTP speculative decoder behind the adaptive gate, greedy output is identical to plain decode. Default: a dspark-*.gguf beside the model is auto-attached " +
+                     "(an environment switch opts it out, see the environment table); an explicit path that cannot be attached stops the run, an auto-detected one is logged and ignored. inkling2 models on the CPU and on Vulkan (on Vulkan an auto-detected drafter attaches lazily above `DOTLLM_DSPARK_MIN_CONTEXT` tokens; an explicit path is always on).")]
+        public string? DSpark { get; set; }
+
         /// <summary>DFlash / DFlash2 block-diffusion drafter GGUF (issue #1175).</summary>
         [CommandOption("--dflash")]
         [Description("Path of a DFlash / DFlash2 drafter GGUF (arch 'dflash', e.g. z-lab/Qwen3.8-27B-DFlash2-GGUF). It takes the MTP slot: drafts are verified by the " +
@@ -325,6 +332,16 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         [Description("Maximum prompt tokens per prefill forward pass (llama.cpp -ub analog). 0 = whole prompt in one pass (default).")]
         [DefaultValue(0)]
         public int PrefillChunkSize { get; set; }
+
+        /// <summary>Apply the saved tuning result (#1902).</summary>
+        [CommandOption("--auto")]
+        [Description(DotLLM.Cli.Helpers.AutoCli.Help)]
+        public bool Auto { get; set; }
+
+        /// <summary>Profile looked up by <c>--auto</c>.</summary>
+        [CommandOption("--auto-profile <NAME>")]
+        [Description(DotLLM.Cli.Helpers.AutoCli.ProfileHelp)]
+        public string? AutoProfile { get; set; }
 
         /// <summary>Maximum recurrent prefix snapshots.</summary>
         [CommandOption("--prefix-snapshots")]
@@ -372,6 +389,24 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
     }
 
     /// <inheritdoc/>
+    /// <summary>Copies the settings a saved tuning result chose onto <paramref name="s"/>. A null member keeps the flag or default.</summary>
+    internal static void ApplyAuto(Settings s, DotLLM.Server.Tuning.TunedSettings t)
+    {
+        if (t.Device is not null) s.Device = t.Device;
+        if (t.GpuLayers is not null) s.GpuLayers = t.GpuLayers;
+        if (t.MoeOffload is not null) s.MoeOffload = t.MoeOffload;
+        if (t.MoeCacheMib is not null) s.MoeCacheMib = t.MoeCacheMib.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (t.NCpuMoe is not null) s.NCpuMoe = t.NCpuMoe;
+        if (t.CacheTypeK is not null) s.CacheTypeK = t.CacheTypeK;
+        if (t.CacheTypeV is not null) s.CacheTypeV = t.CacheTypeV;
+        if (t.Paged is not null) s.Paged = t.Paged.Value;
+        if (t.PrefillChunkSize is not null) s.PrefillChunkSize = t.PrefillChunkSize.Value;
+        if (t.MtpEnabled is not null) s.NoMtp = !t.MtpEnabled.Value;
+        if (t.SpeculativeK is not null) s.SpeculativeK = t.SpeculativeK.Value;
+        if (t.Threads is not null) s.Threads = t.Threads.Value;
+        if (t.DecodeThreads is not null) s.DecodeThreads = t.DecodeThreads.Value;
+    }
+
     public override async Task<int> ExecuteAsync(CommandContext context, Settings settings)
     {
         // Reject an unrecognised --device up front: it used to fall through to the CPU silently (#468/#790).
@@ -379,6 +414,21 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         {
             DeviceCli.PrintError(deviceError, json: false);
             return 1;
+        }
+
+        // --auto (#1902): resolve the model first so its saved tuning result can be looked up, then apply it BEFORE the flag checks below.
+        // Without --auto this is skipped and the order is unchanged.
+        string? hfDir = null;
+        string? resolvedPath = null;
+        if (settings.Auto)
+        {
+            hfDir = RunCommand.TryResolveHfDirectory(settings.Model);
+            resolvedPath = hfDir ?? GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true);
+            if (resolvedPath is null)
+                return 1;
+            var applied = DotLLM.Cli.Helpers.AutoCli.Resolve(DotLLM.Server.Tuning.AutoCommand.Chat, settings.Model, resolvedPath, settings.Device,
+                settings.AutoProfile, settings.CtxSize ?? 0, DotLLM.Cli.Helpers.AutoCli.RunChatSupported, json: false, mtpHead: settings.MtpHead, dflash: settings.DFlash);
+            if (applied is not null) ApplyAuto(settings, applied.Applied);
         }
         if (MoeOffloadCli.Validate(settings.MoeValues) is { } moeError)
         {
@@ -405,19 +455,20 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         // HuggingFace safetensors directory (config.json + *.safetensors /
         // index.json)? Auto-detected; loads via the safetensors path. The GGUF
         // path is unchanged.
-        string? hfDir = RunCommand.TryResolveHfDirectory(settings.Model);
-
-        string resolvedPath;
-        if (hfDir is not null)
+        if (resolvedPath is null)
         {
-            resolvedPath = hfDir;
-        }
-        else
-        {
-            var ggufPath = GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true);
-            if (ggufPath is null)
-                return 1;
-            resolvedPath = ggufPath;
+            hfDir = RunCommand.TryResolveHfDirectory(settings.Model);
+            if (hfDir is not null)
+            {
+                resolvedPath = hfDir;
+            }
+            else
+            {
+                var ggufPath = GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true);
+                if (ggufPath is null)
+                    return 1;
+                resolvedPath = ggufPath;
+            }
         }
 
         GgufFile? gguf = null;
@@ -478,15 +529,26 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
                         throw new NotSupportedException($"--dflash: {model.GetType().Name} cannot drive a DFlash drafter (qwen35 targets on CPU, CUDA or Vulkan only for now).");
                     dflashTarget.AttachDFlashDrafter(settings.DFlash);
                 }
+                else if (!settings.NoMtp && (settings.DSpark is not null || model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost))
+                {
+                    // Inkling 2 DSpark drafter (#2039): explicit --dspark is fatal on failure, an auto-detected sibling is logged and ignored.
+                    try { DotLLM.Models.Architectures.DSpark.Inkling2DSparkResolver.TryAttach(model, resolvedPath, settings.DSpark); }
+                    catch (Exception ex) when (settings.DSpark is null)
+                    {
+                        Console.Error.WriteLine($"WARNING: DSpark drafter not attached ({ex.GetType().Name}: {ex.Message}); decoding without speculation.");
+                    }
+                }
                 else if (!settings.NoMtp)
                 {
                     // qwen4exp ships its MTP draft head as a separate GGUF (#820): attach the explicit or auto-detected sibling; plain decode if it cannot be attached.
                     try
                     {
-                        DotLLM.Models.Architectures.Qwen4ExpMtpHeadResolver.TryAttach(model, resolvedPath, settings.MtpHead,
+                        string? attachedHead = DotLLM.Models.Architectures.Qwen4ExpMtpHeadResolver.TryAttach(model, resolvedPath, settings.MtpHead,
                             trunkBytes: model is DotLLM.Core.Models.IMtpHeadAttachable ? DotLLM.HuggingFace.ModelResolver.FileLength(resolvedPath) : -1);
+                        if (attachedHead is not null && System.IO.Directory.Exists(attachedHead))
+                            Console.Error.WriteLine($"MTP: attached Edge0 head ({attachedHead}); the adaptive gate drafts only while acceptance pays ({DotLLM.Models.Architectures.Qwen4ExpMtpHeadResolver.Edge0EnvVar}=0 opts out).");
                     }
-                    catch (Exception ex) when (ex is not FileNotFoundException && (settings.MtpHead is null || ex is NotSupportedException))
+                    catch (Exception ex) when (settings.MtpHead is null || ex is NotSupportedException)   // auto-detected: never fatal; explicit: only 'this model cannot take one' is
                     {
                         Console.Error.WriteLine($"WARNING: MTP head not attached ({ex.GetType().Name}: {ex.Message}); decoding without speculation.");
                     }
@@ -756,6 +818,7 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
 
         // Load speculative draft model if requested (mirrors `dotllm run` wiring).
         IModel? draftModel = null;
+        Func<ModelConfig, int, DotLLM.Core.Attention.IKvCache>? draftKvFactory = null;
         GgufFile? draftGguf = null;
         if (!string.IsNullOrEmpty(settings.SpeculativeModel))
         {
@@ -784,13 +847,18 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
                 return 1;
             }
 
-            draftModel = TransformerModel.LoadFromGguf(draftGguf, draftConfig,
-                new ThreadingConfig(settings.Threads, settings.DecodeThreads));
-            AnsiConsole.MarkupLine($"[dim]Speculative decoding: K={settings.SpeculativeK}, draft={Path.GetFileName(draftPath)}[/]");
+            // #2064: the draft goes on the target's device; a target that cannot verify drafts loads none.
+            var draft = DotLLM.Server.DraftModelLoader.Load(model!, deviceOutcome.Resolved, draftGguf, draftConfig, settings.SpeculativeK,
+                new ThreadingConfig(settings.Threads, settings.DecodeThreads),
+                message => AnsiConsole.MarkupLine($"[yellow]WARNING: {Markup.Escape(message)}[/]"));
+            draftModel = draft?.Model;
+            draftKvFactory = draft?.KvCacheFactory;
+            if (draft is not null)
+                AnsiConsole.MarkupLine($"[dim]Speculative decoding: K={settings.SpeculativeK}, draft={Path.GetFileName(draftPath)} on {draft.Device}[/]");
         }
 
         var generator = new TextGenerator(model!, tokenizer!, kvFactory, prefixCache,
-            draftModel: draftModel, speculativeCandidates: settings.SpeculativeK,
+            draftModel: draftModel, draftKvCacheFactory: draftKvFactory, speculativeCandidates: settings.SpeculativeK,
             mtpEnabled: !settings.NoMtp, mtpAdaptive: true, recurrentPrefixCache: !settings.NoPromptCache,
             // #1851: a GPU/CPU split prefills in chunks (1024 unless --prefill-chunk-size), the scratch it was planned for.
             prefillChunkSize: model is DotLLM.Cuda.HybridTransformerModel

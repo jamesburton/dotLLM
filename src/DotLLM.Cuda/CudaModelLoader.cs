@@ -143,6 +143,9 @@ public static class CudaModelLoader
                 return (olala, size => olala.CreateKvCache(size));
             }
 
+            case Architecture.Inkling2:
+                throw new NotSupportedException(Inkling2Config.UnsupportedMessage("CUDA"));
+
             case Architecture.MiMoV2:
                 throw new NotSupportedException(ModelConfig.MiMoV2UnsupportedMessage("CUDA"));
 

@@ -525,6 +525,7 @@ public static unsafe partial class MoeSwiGluMlp
     /// <param name="sharedGateScale">Per-tensor output scale of the shared-expert gate projection (1 = none).</param>
     /// <param name="sharedUpScale">Per-tensor output scale of the shared-expert up projection (1 = none).</param>
     /// <param name="sharedDownScale">Per-tensor output scale of the shared-expert down projection (1 = none).</param>
+    /// <param name="sharedLora">When true and <paramref name="loraAdapter"/> targets <c>mlp.shared_expert.{gate,up,down}_proj</c> of <paramref name="loraLayer"/>, the delta is added to the single shared expert's projections after their output scale (#2121). Off by default: only hosts that validate those sites opt in.</param>
     [SkipLocalsInit]
     public static void ExecuteRoutedFromAssignments(
         ReadOnlySpan<float> hidden,
@@ -546,12 +547,15 @@ public static unsafe partial class MoeSwiGluMlp
         ReadOnlySpan<nint> sharedUpRaw = default, QuantizationType sharedUpRawQt = QuantizationType.F32,
         ReadOnlySpan<nint> sharedDownRaw = default, QuantizationType sharedDownRawQt = QuantizationType.F32,
         float[]? gateExpsScale = null, float[]? upExpsScale = null, float[]? downExpsScale = null,
-        float sharedGateScale = 1f, float sharedUpScale = 1f, float sharedDownScale = 1f)
+        float sharedGateScale = 1f, float sharedUpScale = 1f, float sharedDownScale = 1f,
+        bool sharedLora = false)
     {
         if (hidden.Length < (long)seqLen * hiddenSize)
             throw new ArgumentException("hidden too small", nameof(hidden));
         if (output.Length < (long)seqLen * hiddenSize)
             throw new ArgumentException("output too small", nameof(output));
+        if (sharedLora && loraAdapter is not null && sharedGateProj.Length > 1)
+            throw new ArgumentException("Shared-expert LoRA addresses one shared expert (mlp.shared_expert.*); this layer has several.", nameof(sharedLora));
         if ((gateExpsScale is not null && gateExpsScale.Length < numExperts)
             || (upExpsScale is not null && upExpsScale.Length < numExperts)
             || (downExpsScale is not null && downExpsScale.Length < numExperts))
@@ -702,6 +706,12 @@ public static unsafe partial class MoeSwiGluMlp
                             sharedIntermediateSize, hiddenSize, seqLen, threadPool, packedLegacyExperts, sharedGateScale);
                         SharedProjection(sharedUpProj[k], sharedUpRaw, sharedUpRawQt, k, hiddenPtr, suBatch,
                             sharedIntermediateSize, hiddenSize, seqLen, threadPool, packedLegacyExperts, sharedUpScale);
+                        if (sharedLora && loraAdapter is not null)
+                        {
+                            // #2121: the shared expert's delta is added after the projection's own output scale (the #2124 order), before SwiGLU.
+                            ApplyLoraDelta(loraAdapter, loraLayer, SharedGateSite, hiddenPtr, sgBatch, seqLen, hiddenSize, sharedIntermediateSize);
+                            ApplyLoraDelta(loraAdapter, loraLayer, SharedUpSite, hiddenPtr, suBatch, seqLen, hiddenSize, sharedIntermediateSize);
+                        }
 
                         var sharedGateSpanBatch = new Span<float>(sgBatch, seqLen * sharedIntermediateSize);
                         var sharedUpSpanBatch = new Span<float>(suBatch, seqLen * sharedIntermediateSize);
@@ -723,6 +733,8 @@ public static unsafe partial class MoeSwiGluMlp
                         {
                             SharedProjection(sharedDownProj[k], sharedDownRaw, sharedDownRawQt, k, ssBatch, sdBatch,
                                 hiddenSize, sharedIntermediateSize, seqLen, threadPool, packedLegacyExperts, sharedDownScale);
+                            if (sharedLora && loraAdapter is not null)   // before the sigmoid shared-expert gate scales the row
+                                ApplyLoraDelta(loraAdapter, loraLayer, SharedDownSite, ssBatch, sdBatch, seqLen, sharedIntermediateSize, hiddenSize);
                         }
                         else
                         {
@@ -1052,6 +1064,12 @@ public static unsafe partial class MoeSwiGluMlp
                     hiddenSize, intermediateSize, batch,
                     preQuantizedInput: null, threadPool, ctx.PackedLegacy);
 
+                // Per-expert NVFP4 output scale belongs to the base GEMM only (#2124): apply it BEFORE the LoRA delta, as gate/up do
+                // (and Vulkan), so the delta is not scaled by it. The F16-range rescale below stays in the scatter: it multiplies
+                // base and delta alike because the delta is computed from the same rescaled input.
+                if (ctx.DownScale is not null)
+                    ScaleInPlace(downBatchPtr, (long)batch * hiddenSize, ctx.DownScale[e]);
+
                 if (loraAdapter is not null)
                     ApplyLoraDelta(loraAdapter, loraLayer, ExpertProjectionName(e, "down_proj"),
                         siluBatchPtr, downBatchPtr, batch, intermediateSize, hiddenSize);
@@ -1064,8 +1082,8 @@ public static unsafe partial class MoeSwiGluMlp
                     int slot = bucketSlots[start + b];
                     var src = new ReadOnlySpan<float>(downBatchPtr + (long)b * hiddenSize, hiddenSize);
                     var dst = new Span<float>(scatterDownPtr + (long)(t * numExpertsPerTok + slot) * hiddenSize, hiddenSize);
-                    // F16-range rescale (a power of two, exact) times the down bank's per-expert NVFP4 scale.
-                    float rowScale = ctx.DownScale is null ? downScaleBuf[b] : downScaleBuf[b] * ctx.DownScale[e];
+                    // F16-range rescale (a power of two, exact); the per-expert NVFP4 scale was applied above, before the LoRA delta.
+                    float rowScale = downScaleBuf[b];
                     if (rowScale != 1f)
                         TensorPrimitives.Multiply(src, rowScale, dst);
                     else
@@ -1492,6 +1510,9 @@ public static unsafe partial class MoeSwiGluMlp
         }
     }
 
+    /// <summary>Adapter site names of the single shared expert (HF module names), applied when <c>sharedLora</c> is set (#2121).</summary>
+    internal const string SharedGateSite = "mlp.shared_expert.gate_proj", SharedUpSite = "mlp.shared_expert.up_proj", SharedDownSite = "mlp.shared_expert.down_proj";
+
     private static string ExpertProjectionName(int expert, string projection)
         => $"mlp.experts.{expert}.{projection}";
 
@@ -1521,7 +1542,7 @@ public static unsafe partial class MoeSwiGluMlp
         // with no extra work; per-expert MoE projections each get their own
         // cached buffer, indexed by the synthetic projection name.
         nint aTransposedHandle = LoraStage2.EnsureATransposedF32(
-            adapter as LoraAdapter, layer, projection, in w, adapter.Rank);
+            LoraAdapter.AsConcrete(adapter), layer, projection, in w, adapter.Rank);
         LoraDelta.Apply(input, (void*)w.BHandle, (void*)w.AHandle, output,
             seqLen, inputDim, outputDim, adapter.Rank, scale,
             w.WeightDType, w.WeightDType, aTransposedHandle);

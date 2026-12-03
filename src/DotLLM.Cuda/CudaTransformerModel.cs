@@ -23,6 +23,59 @@ namespace DotLLM.Cuda;
 /// </summary>
 public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimitable, DotLLM.Core.Diagnostics.IHiddenStateTapHost, ICudaResidualModifierHost
 {
+    /// <summary>
+    /// False (an adapter is REFUSED, never silently dropped, #2108) only for the dedicated F32 dense forward that has no LoRA hook at all: the Gemma family and
+    /// the other models <see cref="UsesF32DenseForward"/> routes there (Granite with non-foldable scalars, OLMo 2, SmolLM3). Everything else applies the adapter after
+    /// q/k/v/o and the dense gate/up/down GEMMs, and <see cref="RequireAdapterAcceptable"/> refuses, per site, the entries that have no hook (MLA attention, routed-expert
+    /// MoE FFN, any other projection name); an attention-only adapter on a MoE model is applied. A model that is not yet constructed (reflection) reports the class-level capability.
+    /// </summary>
+    public bool SupportsRuntimeLora => _weights is null || !(_isGemma4 || _isGemmaFamily);
+
+    private ILoraAdapter? _loraValidated;   // last adapter that passed RequireAdapterAcceptable: the per-forward check is one reference compare
+
+    /// <inheritdoc/>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _loraValidated)) return;
+        if (_isGemma4 || _isGemmaFamily)
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(),
+                "The CUDA F32 dense forward (Gemma family, Granite with non-foldable scalars, OLMo 2, SmolLM3) has no LoRA hook.");
+        var entries = adapter.EnumerateWeights();
+        if (entries is null && (_weights.MlaLayers is not null || _weights.MoeLayers is not null))
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(
+                $"LoRA adapter '{adapter.Name}' cannot enumerate its sites, so it cannot be checked against this model's MLA / MoE layers; refusing it rather than risk dropping entries.");
+        if (entries is not null)
+        {
+            bool mla = _weights.MlaLayers is not null;
+            var moe = _weights.MoeLayers;
+            List<string>? bad = null;
+            foreach (var (layer, proj, _, _) in entries)
+            {
+                string? why = proj switch
+                {
+                    "q_proj" or "k_proj" or "v_proj" or "o_proj" => mla ? "MLA attention has no LoRA hook on CUDA" : null,
+                    "gate_proj" or "up_proj" or "down_proj" => moe is not null && (uint)layer < (uint)moe.Length && moe[layer] is not null
+                        ? "the routed-expert MoE FFN has no LoRA hook on CUDA" : null,
+                    _ => "not an adaptable projection on CUDA (q/k/v/o and dense gate/up/down only)",
+                };
+                if (why is not null) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");
+            }
+            if (bad is not null)
+                throw new DotLLM.Core.Lora.LoraNotSupportedException(
+                    $"LoRA '{adapter.Name}': {nameof(CudaTransformerModel)} cannot apply these adapter sites: {string.Join("; ", bad.Take(8))}{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. "
+                    + "The adapter is refused rather than partly applied (the CPU model applies MLA attention and routed-expert adapters; Vulkan applies MLA q / o / kv_b and routed experts).");
+        }
+        _loraValidated = adapter;
+    }
+
+    /// <summary>The route check an adapter forward needs on top of <see cref="RequireAdapterAcceptable"/>: the uncached high-precision (IQ-quant) forward has no LoRA hook, the cached one does.</summary>
+    private void RequireLoraRoute(IKvCache? kvCache)
+    {
+        if (_useHighPrecisionForward && kvCache is null && _weights.MlaLayers is null && _weights.MoeLayers is null)
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(),
+                "This call runs the uncached high-precision (IQ-quant) forward, which has no LoRA hook; pass a KV cache.");
+    }
+
     /// <summary>Optional PostLayer residual modifier (#1919): called after every layer of the eager forward; a set modifier bypasses the decode graphs. Null costs one branch per layer.</summary>
     public ICudaResidualModifier? ResidualModifier { get; set; }
 
@@ -296,10 +349,46 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         => seqLen == 1 && layerSinks == 0 && enabled && hasKernel;
 
     /// <summary>
-    /// Every forward returns the last row's logits only (the LM head runs on one row), so a multi-token verify cannot be
-    /// checked row by row. Declared so speculative callers (prompt lookup, #1293) see it instead of reading past the buffer.
+    /// Most rows one forward projects through the LM head. Each row is its own in-place GEMV: a batched projection of a quantized
+    /// LM head would expand the whole vocab x hidden matrix into a scratch sized for layer projections (#1099).
     /// </summary>
-    public int MaxAllRowLogitsLength => 1;
+    internal const int MaxLogitRows = 8;
+
+    private int _allRowLogitsLimit = 1;
+    private nint _rowLogitsF16;     // [MaxLogitRows, vocab] F16, allocated by the first multi-row forward
+    private bool _lastLogitsOnly;
+
+    /// <summary>
+    /// Longest forward that returns a logit row per token: 1 until a caller widens it with
+    /// <see cref="TrySetAllRowLogitsLimit"/> (speculative verification, #2030). Longer forwards return the last row only.
+    /// </summary>
+    public int MaxAllRowLogitsLength => _allRowLogitsLimit;
+
+    /// <summary>
+    /// Raises <see cref="MaxAllRowLogitsLength"/> to <paramref name="maxSeqLen"/>, capped at <see cref="MaxLogitRows"/>.
+    /// False on the Gemma forwards, which project one row, and on MLA models: the MLA attention appends to its own K/V cache,
+    /// which speculation cannot roll back, so a rejected draft would stay in the history.
+    /// </summary>
+    /// <param name="maxSeqLen">Rows the caller wants back from one forward.</param>
+    /// <returns>True when a forward of <paramref name="maxSeqLen"/> tokens now returns every row.</returns>
+    public bool TrySetAllRowLogitsLimit(int maxSeqLen)
+    {
+        if (_isGemma4 || _isGemmaFamily || _weights.MlaLayers is not null) return false;
+        _allRowLogitsLimit = Math.Max(_allRowLogitsLimit, Math.Min(maxSeqLen, MaxLogitRows));
+        return maxSeqLen <= _allRowLogitsLimit;
+    }
+
+    /// <summary>
+    /// As the four-argument forward, but <paramref name="lastTokenLogitsOnly"/> keeps the result at one row even within the
+    /// all-row limit (prefill reads nothing else).
+    /// </summary>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
+                           bool lastTokenLogitsOnly)
+    {
+        _lastLogitsOnly = lastTokenLogitsOnly;
+        try { return Forward(tokenIds, positions, deviceId, kvCache); }
+        finally { _lastLogitsOnly = false; }
+    }
 
     /// <summary>
     /// Power of two the F16 residual stream is carried at on architectures whose residual nears the F16 range (Flint, #1191):
@@ -2121,33 +2210,45 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             }
         }
 
-        // 5. Final RmsNorm (last token only). For BitNet, read the FP32 residual directly so the
-        // large final residual is never truncated to FP16.
+        // 5. Final RmsNorm over the rows the LM head projects: the last token, or every token of a short forward when a
+        // speculative caller widened the all-row limit (#2030). Captured and deferred forwards are single-row. For BitNet, read
+        // the FP32 residual directly so the large final residual is never truncated to FP16.
+        int logitRows = !_lastLogitsOnly && deferredHostDest == 0 && !capturing && !stepCapturing
+            && seqLen > 1 && seqLen <= _allRowLogitsLimit ? seqLen : 1;
         if (fp32Res && numLayers > 0)
         {
-            nint lastResF32 = _state.ResidualF32 + (nint)((long)(seqLen - 1) * hiddenSize * sizeof(float));
+            nint lastResF32 = _state.ResidualF32 + (nint)((long)(seqLen - logitRows) * hiddenSize * sizeof(float));
             _kernels.LaunchRmsNormF32InF16W(lastResF32, _weights.OutputNormWeight, _state.NormOutput,
-                hiddenSize, eps, 1, s);
+                hiddenSize, eps, logitRows, s);
         }
         else
         {
-            nint lastHidden = _state.HiddenState + (nint)((long)(seqLen - 1) * hiddenSize * h);
+            nint lastHidden = _state.HiddenState + (nint)((long)(seqLen - logitRows) * hiddenSize * h);
             _kernels.LaunchRmsNorm(lastHidden, _weights.OutputNormWeight, _state.NormOutput,
-                hiddenSize, numLayers > 0 ? resEps : eps, 1, s);
+                hiddenSize, numLayers > 0 ? resEps : eps, logitRows, s);
         }
         MarkProfile(ProfileCategory.Norm);
-        // Tap: PreLmHead, one row (row 0 of NormOutput). An all-row tap already took its rows above.
+        // Tap: PreLmHead, one row: the last token's. An all-row tap already took its rows above.
         if (ts is not null && !(seqLen > 1 && ts.Wants(HookPoint.PreLmHead, -1) && ts.WantsAll(HookPoint.PreLmHead, -1))
-            && !ts.TapSite(HookPoint.PreLmHead, -1, true, 1, _state.NormOutput, h, 1f, s, out tapAt))
+            && !ts.TapSite(HookPoint.PreLmHead, -1, true, 1,
+                _state.NormOutput + (nint)((long)(logitRows - 1) * hiddenSize * h), h, 1f, s, out tapAt))
             return TapAborted(tapAt);
 
-        // 6. LM head (last token only) → FP16 logits, then convert to FP32
-        Project(_weights.OutputWeightQuant, _weights.OutputQuantType, _weights.OutputWeight,
-            _state.NormOutput, _state.LogitsF16,
-            _weights.OutputOutputDim, _weights.OutputInputDim, 1);
+        // 6. LM head -> FP16 logits. One row is converted to FP32 on the device; several are downloaded as FP16 and widened on
+        // the host, so no wider device store is added.
+        if (logitRows > 1 && _rowLogitsF16 == 0)
+            CudaDriverApi.cuMemAlloc_v2(out _rowLogitsF16, (nuint)((long)MaxLogitRows * vocabSize * h)).ThrowOnError();
+        for (int row = 0; row < logitRows; row++)
+        {
+            nint rowOut = logitRows == 1 ? _state.LogitsF16 : _rowLogitsF16 + (nint)((long)row * vocabSize * h);
+            Project(_weights.OutputWeightQuant, _weights.OutputQuantType, _weights.OutputWeight,
+                _state.NormOutput + (nint)((long)row * hiddenSize * h), rowOut,
+                _weights.OutputOutputDim, _weights.OutputInputDim, 1);
+        }
         MarkProfile(ProfileCategory.LmHead);
 
-        _kernels.LaunchConvertF16ToF32(_state.LogitsF16, _state.LogitsF32, vocabSize, s);
+        if (logitRows == 1)
+            _kernels.LaunchConvertF16ToF32(_state.LogitsF16, _state.LogitsF32, vocabSize, s);
         MarkProfile(ProfileCategory.Convert);
 
         if (ProfilingEnabled)
@@ -2223,11 +2324,14 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             }
         }
 
-        // 8. D2H copy FP32 logits to CPU UnmanagedTensor
-        var shape = new TensorShape(1, vocabSize);
+        // 8. D2H copy of the logits to a CPU UnmanagedTensor
+        var shape = new TensorShape(logitRows, vocabSize);
         var result = UnmanagedTensor.Allocate(shape, DType.Float32, deviceId: -1);
-        CudaDriverApi.cuMemcpyDtoH_v2(result.DataPointer, _state.LogitsF32,
-            (nuint)(vocabSize * sizeof(float))).ThrowOnError();
+        if (logitRows == 1)
+            CudaDriverApi.cuMemcpyDtoH_v2(result.DataPointer, _state.LogitsF32,
+                (nuint)(vocabSize * sizeof(float))).ThrowOnError();
+        else
+            DownloadRowLogits(result.DataPointer, logitRows * vocabSize);
 
         if (ts is not null && !ts.Immediate)
         {
@@ -2350,6 +2454,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         if (_tapState?.Registry.Current is not null)
             return ForwardBatchTapped(requests, deviceId);
 
+        for (int i = 0; i < requests.Count; i++)
+            if (requests[i].Adapter is { } ra) { RequireAdapterAcceptable(ra); RequireLoraRoute(requests[i].KvCache); }   // #2108
         int vocabSize = Config.VocabSize;
         EnsureBatchPinnedHostBuffers(requests.Count, vocabSize);
         nint[] pinned = _batchPinnedHostBuffers!;
@@ -2404,6 +2510,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         if (adapter is null)
             return Forward(tokenIds, positions, deviceId, kvCache);
 
+        RequireAdapterAcceptable(adapter);   // #2108: before any device work
+        RequireLoraRoute(kvCache);
         _context.MakeCurrent();
         if (!ReferenceEquals(_cudaLora?.Source, adapter))
         {
@@ -4165,6 +4273,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             throw new NotSupportedException(
                 "The olala architecture (OVHcloud Olala) cannot run on the generic CudaTransformerModel: it has Mamba-3 MIMO and differential-TPA mixers, "
                 + "a geodesic residual and a latent sigmoid-router MoE. It runs through CudaModelLoader.CreateFromGguf (CudaOlalaTransformerModel, issue #1984).");
+        if (config.Architecture == Architecture.Inkling2)
+            throw new NotSupportedException(Inkling2Config.UnsupportedMessage("CUDA"));
         if (config.Architecture == Architecture.GraniteMoe)
             throw new NotSupportedException(
                 "Architecture GraniteMoe (Granite-3.x MoE, GGUF granitemoe) is not supported on the CUDA backend: the "
@@ -4576,6 +4686,22 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
         CudaGemm.LinearF32(_cublas.Handle, inputF32, weightF32, outputF32,
             seqLen, inputDim, outputDim, s);
+    }
+
+    /// <summary>Downloads the first <paramref name="count"/> FP16 values of the multi-row logits and widens them into <paramref name="destination"/>.</summary>
+    private unsafe void DownloadRowLogits(nint destination, int count)
+    {
+        Half[] half = System.Buffers.ArrayPool<Half>.Shared.Rent(count);
+        try
+        {
+            fixed (Half* source = half)
+                CudaDriverApi.cuMemcpyDtoH_v2((nint)source, _rowLogitsF16, (nuint)((long)count * sizeof(ushort))).ThrowOnError();
+            System.Numerics.Tensors.TensorPrimitives.ConvertToSingle(half.AsSpan(0, count), new Span<float>((void*)destination, count));
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<Half>.Shared.Return(half);
+        }
     }
 
     /// <summary>
@@ -5382,6 +5508,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         _mlaKvCache?.Dispose();
         _moeScratch?.Dispose();
         _moeHost?.Dispose();
+        if (_rowLogitsF16 != 0) { CudaDriverApi.cuMemFree_v2(_rowLogitsF16); _rowLogitsF16 = 0; }
         _g3Attention.Dispose();
         _spillMonitor.Dispose();
         _state.Dispose();

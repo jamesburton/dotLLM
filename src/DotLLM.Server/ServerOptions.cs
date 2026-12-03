@@ -249,6 +249,9 @@ public sealed record ServerOptions
     /// <summary>DFlash / DFlash2 drafter GGUF (<c>--dflash</c>, issue #1175); it takes the model's MTP slot. Null = none.</summary>
     public string? DFlashPath { get; init; }
 
+    /// <summary>Inkling 2 DSpark drafter GGUF (<c>--dspark</c>, issue #2039). Null = auto-detect a <c>dspark-*.gguf</c> beside the model.</summary>
+    public string? DSparkPath { get; init; }
+
     /// <summary>
     /// How reasoning ("thinking") output is separated from the answer (#767): <c>--reasoning-format
     /// none|auto|deepseek</c>. <see cref="DotLLM.Tokenizers.Reasoning.ReasoningFormat.Auto"/> (default) splits
@@ -295,6 +298,23 @@ public sealed record ServerOptions
     /// </summary>
     public int? ContextSize { get; init; }
 
+    /// <summary>
+    /// The profile named by <c>--auto</c> (#1902); null when the server was not started with <c>--auto</c>, in which case nothing here
+    /// changes behaviour.
+    /// </summary>
+    public string? AutoProfile { get; init; }
+
+    /// <summary>Where each tuned setting came from under <c>--auto</c> (<c>flag</c>, <c>auto</c>, <c>default</c>); null without <c>--auto</c>.</summary>
+    public IReadOnlyDictionary<string, string>? SettingSources { get; init; }
+
+    /// <summary>
+    /// Bounds on image input of <c>/v1/chat/completions</c> (issue #2035; user ruling 2026-11-27): image count, decoded pixels per request and per image,
+    /// side length, and whether an image needing more image tokens than the model allows is refused (default) or downscaled. Set with
+    /// <c>--max-images</c>, <c>--max-request-image-pixels</c>, <c>--max-image-pixels</c>, <c>--max-image-side</c>, <c>--image-over-limit</c> or the
+    /// <c>DOTLLM_IMAGE_*</c> variables (<see cref="DotLLM.Core.Vision.ImageLimits.Resolve"/>); the flag wins.
+    /// </summary>
+    public DotLLM.Core.Vision.ImageLimits ImageLimits { get; init; } = DotLLM.Core.Vision.ImageLimits.Default;
+
     /// <summary>Default for <see cref="EffectiveMaxMessages"/> when <see cref="MaxMessages"/> is unset.</summary>
     public const int DefaultMaxMessages = 8192;
 
@@ -336,6 +356,20 @@ public sealed record ServerOptions
 
     /// <summary>Model display name (derived from file path).</summary>
     public string ModelId { get; init; } = "default";
+
+    /// <summary>
+    /// The LoRA adapter GGUF of a "base + adapter" model variant (#2111), or null for every other model. It is a property of the LOADED MODEL:
+    /// <see cref="ServerStartup.LoadModel"/> loads it, binds it to that model's generator as the default adapter, and builds no scheduler (the
+    /// continuous-batch path carries no adapter). Activating any other model id resets it to null (<see cref="ServerState"/>), so the adapter
+    /// can never leak onto the plain base id.
+    /// </summary>
+    public string? VariantAdapterPath { get; init; }
+
+    /// <summary>Weight applied to <see cref="VariantAdapterPath"/> on top of its own alpha/rank scale (the index entry's default scale); null = 1.</summary>
+    public float? VariantAdapterScale { get; init; }
+
+    /// <summary>The variant spec (<c>tag[:source]</c>) the loaded model is, for listings; null for a stock model.</summary>
+    public string? VariantSpec { get; init; }
 
     /// <summary>
     /// RoPE scaling overrides applied on top of the GGUF-derived config at load time
@@ -516,6 +550,7 @@ public sealed record ServerOptions
         bool mtpExplicit = false;
         string? mtpHeadPath = null;
         string? dflashPath = null;
+        string? dsparkPath = null;
         var reasoningFormat = DotLLM.Tokenizers.Reasoning.ReasoningFormat.Auto;
         int? prefillChunkSize = null;
         string? ropeScaling = null;
@@ -532,6 +567,9 @@ public sealed record ServerOptions
         bool? metrics = null;
         bool allowLoraAdmin = false;
         int? maxMessagesCli = null;
+        int? maxImagesCli = null, maxImageSideCli = null;
+        long? maxRequestImagePixelsCli = null, maxImagePixelsCli = null;
+        string? imageOverLimitCli = null;
         string? tensorOverlay = null;
         bool overlaySkipBaseHash = false;
         int promptCacheStep = 0;
@@ -627,6 +665,8 @@ public sealed record ServerOptions
                     mtpHeadPath = next; i++; break;
                 case "--dflash":
                     dflashPath = next; i++; break;
+                case "--dspark":
+                    dsparkPath = next; i++; break;
                 case "--reasoning-format":
                     reasoningFormat = DotLLM.Tokenizers.Reasoning.ReasoningFormats.Parse(next ?? ""); i++; break;
                 case "--prefill-chunk-size" or "--ubatch-size":
@@ -695,6 +735,16 @@ public sealed record ServerOptions
                     chunkStoreNamespaceBudget = next ?? throw new ArgumentException("--chunk-store-namespace-budget requires a byte size."); i++; break;
                 case "--max-messages":
                     maxMessagesCli = int.Parse(next!, System.Globalization.CultureInfo.InvariantCulture); i++; break;
+                case "--max-images":
+                    maxImagesCli = int.Parse(next!, System.Globalization.CultureInfo.InvariantCulture); i++; break;
+                case "--max-request-image-pixels":
+                    maxRequestImagePixelsCli = long.Parse(next!, System.Globalization.CultureInfo.InvariantCulture); i++; break;
+                case "--max-image-pixels":
+                    maxImagePixelsCli = long.Parse(next!, System.Globalization.CultureInfo.InvariantCulture); i++; break;
+                case "--max-image-side":
+                    maxImageSideCli = int.Parse(next!, System.Globalization.CultureInfo.InvariantCulture); i++; break;
+                case "--image-over-limit":
+                    imageOverLimitCli = next ?? throw new ArgumentException("--image-over-limit requires 'refuse' or 'downscale'."); i++; break;
                 default:
                     // Positional: treat as model if not set
                     if (model is null && !arg.StartsWith('-'))
@@ -762,6 +812,7 @@ public sealed record ServerOptions
             MtpExplicit = mtpExplicit,
             MtpHeadPath = mtpHeadPath,
             DFlashPath = dflashPath,
+            DSparkPath = dsparkPath,
             ReasoningFormat = reasoningFormat,
             PrefillChunkSize = prefillChunkSize,
             KeepAliveSeconds = keepAliveSeconds,
@@ -773,6 +824,7 @@ public sealed record ServerOptions
             ChunkCache = DotLLM.Server.ChunkCache.ChunkCacheOptions.Create(chunkCache, chunkCacheMaxChunks, chunkStore, chunkCacheApiKeys, chunkCacheAllowShortKeys,
                 chunkStoreWrite, chunkStoreBudget, chunkStoreIndexOnly, chunkStoreNamespaceBudget),
             MaxMessages = ResolveMaxMessages(maxMessagesCli, Environment.GetEnvironmentVariable(MaxMessagesEnvVar)),
+            ImageLimits = DotLLM.Core.Vision.ImageLimits.Resolve(maxImagesCli, maxRequestImagePixelsCli, maxImagePixelsCli, maxImageSideCli, imageOverLimitCli),
             ModelId = modelId,
             RopeOverride = BuildRopeOverride(ropeScaling, ropeFreqBase, ropeScale,
                 yarnOrigCtx, yarnAttnFactor, yarnBetaFast, yarnBetaSlow),

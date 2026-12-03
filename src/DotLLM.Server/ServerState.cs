@@ -75,11 +75,19 @@ public sealed class ServerState : IDisposable
     /// <see cref="ContinuousBatchSchedulerService.EnqueueAsync"/> held in flight (#1606): the scheduler paths take neither the request
     /// gate nor the model lease, so this scope is all that keeps the idle sweep from unloading the model under the generation.
     /// </summary>
-    internal async Task<InferenceResponse> EnqueueTrackedAsync(ContinuousBatchSchedulerService scheduler, InferenceRequest request, CancellationToken ct)
+    internal async Task<InferenceResponse> EnqueueTrackedAsync(ContinuousBatchSchedulerService scheduler, InferenceRequest request, CancellationToken ct, string? modelId = null)
     {
         using var scope = BeginRequest();
-        return await scheduler.EnqueueAsync(request, ct).ConfigureAwait(false);
+        try { return await scheduler.EnqueueAsync(request, ct).ConfigureAwait(false); }
+        // (#2116) A swap disposed the bound scheduler between BindSchedulerAsync and here: the model is gone, the request is not
+        // moved to another one. A 503 the client can retry, not a 500.
+        catch (ObjectDisposedException) { throw SwappedOut(modelId); }
+        // A swap disposing the scheduler cancels its in-flight sequences while the request's own token is untouched.
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw SwappedOut(modelId); }
     }
+
+    private static ModelUnavailableException SwappedOut(string? modelId) =>
+        new(modelId ?? "(unknown)", "the model was swapped out while the request was scheduled");
 
     /// <summary>Handle returned by <see cref="BeginRequest"/>.</summary>
     internal sealed class InFlightScope(ServerState owner, RequestProgress progress, RequestProgress? previous) : IDisposable
@@ -301,9 +309,10 @@ public sealed class ServerState : IDisposable
     /// <param name="state">The server state, whose in-flight count the stream holds while enumerated (#1606).</param>
     /// <param name="promptIds">The encoded prompt.</param>
     /// <param name="options">The resolved inference options.</param>
+    /// <param name="modelId">The model the scheduler belongs to, named in the 503 when a swap disposed it first (#2116).</param>
     /// <returns>A token source, started by the endpoint's stream writer.</returns>
     internal static Func<CancellationToken, IAsyncEnumerable<GenerationToken>> SchedulerStream(
-        ServerState state, ContinuousBatchSchedulerService scheduler, HttpContext httpContext, int[] promptIds, InferenceOptions options)
+        ServerState state, ContinuousBatchSchedulerService scheduler, HttpContext httpContext, int[] promptIds, InferenceOptions options, string? modelId = null)
     {
         var request = new InferenceRequest
         {
@@ -311,16 +320,25 @@ public sealed class ServerState : IDisposable
             Options = options,
             ApiKey = httpContext.Items.TryGetValue(RateLimitMiddleware.ApiKeyItemKey, out var k) ? k as string : null,
         };
-        return ct => TrackedAsync(state, scheduler.StreamAsync(request, ct), ct);
+        return ct => TrackedAsync(state, scheduler.StreamAsync(request, ct), modelId, ct);
     }
 
     /// <summary>Holds an in-flight scope (#1606) for as long as the scheduler stream is being enumerated, released on completion, error, cancel or abandon.</summary>
     private static async IAsyncEnumerable<GenerationToken> TrackedAsync(
-        ServerState state, IAsyncEnumerable<GenerationToken> inner, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+        ServerState state, IAsyncEnumerable<GenerationToken> inner, string? modelId, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
         using var scope = state.BeginRequest();
-        await foreach (var token in inner.WithCancellation(ct).ConfigureAwait(false))
-            yield return token;
+        await using var e = inner.GetAsyncEnumerator(ct);
+        while (true)
+        {
+            // (#2116) A disposed (swapped-out) scheduler refuses the stream on its first step: surface it as a model-unavailable 503.
+            bool more;
+            try { more = await e.MoveNextAsync().ConfigureAwait(false); }
+            catch (ObjectDisposedException) { throw SwappedOut(modelId); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw SwappedOut(modelId); }
+            if (!more) yield break;
+            yield return e.Current;
+        }
     }
 
     /// <summary>The <c>execute</c> step for a <see cref="SchedulerStream"/>: runs the work directly, with no gate or lease.</summary>
@@ -339,14 +357,20 @@ public sealed class ServerState : IDisposable
     public SamplingDefaults SamplingDefaults { get; set; } = new();
 
     /// <summary>The active model's profile (#716), looked up by its model id, or null when it was not loaded through a profile name.</summary>
-    public ModelProfile? ActiveProfile =>
-        ModelProfileStore.Resolve(Options.ModelId) is { } r ? ModelProfileStore.Merge(r.Chain) : null;
+    public ModelProfile? ActiveProfile => ProfileFor(Options.ModelId);
+
+    /// <summary>The profile of model <paramref name="modelId"/> (#2116: a request resolves its own admitted model's, not the live one's).</summary>
+    internal static ModelProfile? ProfileFor(string modelId) =>
+        ModelProfileStore.Resolve(modelId) is { } r ? ModelProfileStore.Merge(r.Chain) : null;
 
     /// <summary>
     /// <see cref="SamplingDefaults"/> overlaid with the active profile's values: what a request that omits a parameter gets. The global defaults
     /// (<c>/v1/config</c>) are never modified by a profile.
     /// </summary>
     public SamplingDefaults EffectiveSamplingDefaults => ActiveProfile is { } p ? SamplingDefaults.OverlayProfile(p) : SamplingDefaults;
+
+    /// <summary><see cref="EffectiveSamplingDefaults"/> for an admitted model's captured profile (#2116).</summary>
+    internal SamplingDefaults EffectiveSamplingDefaultsFor(ModelView view) => view.Profile is { } p ? SamplingDefaults.OverlayProfile(p) : SamplingDefaults;
 
     /// <summary>Path of the currently loaded GGUF file.</summary>
     public string LoadedModelPath { get; set; } = "";
@@ -644,6 +668,7 @@ public sealed class ServerState : IDisposable
             PrefillTokensDone = first?.PrefillTokensDone,
             PrefillTokensTotal = first?.PrefillTokensTotal,
             DecodeTokens = first?.DecodeTokens,
+            SettingsSource = Options.SettingSources,
             Requests = requests.Count == 0 ? null : requests.Select(p => new Models.InFlightRequestStatus
             {
                 Request = p.Tag,
@@ -939,15 +964,41 @@ public sealed class ServerState : IDisposable
     /// after each use, negative = never).
     /// </param>
     /// <param name="ct">Cancellation token for the load/reload, if one is needed.</param>
-    public async Task<string?> EnsureActiveAsync(string? requestedModel, double? keepAliveOverride, CancellationToken ct)
+    public async Task<string?> EnsureActiveAsync(string? requestedModel, double? keepAliveOverride, CancellationToken ct) =>
+        (await ActivateForRequestAsync(requestedModel, keepAliveOverride, ct).ConfigureAwait(false)).Error;
+
+    /// <summary>
+    /// <see cref="EnsureActiveAsync"/>, also returning the id of the model it activated (#2116). That id is read under the gate that did
+    /// the activation (or, on the already-active fast path, confirmed twice around the read), so it names the model the request was
+    /// admitted for. Reading <c>state.Options.ModelId</c> after the call instead names whatever a concurrent swap has made active by then.
+    /// </summary>
+    /// <param name="requestedModel">The request's <c>model</c> field; null or empty keeps the active model.</param>
+    /// <param name="keepAliveOverride">Per-request keep-alive override.</param>
+    /// <param name="ct">Cancels the gate wait and any load.</param>
+    /// <returns>The activation error (null on success) and, on success, the activated model's id.</returns>
+    public async Task<ActivationResult> ActivateForRequestAsync(string? requestedModel, double? keepAliveOverride, CancellationToken ct)
+    {
+        var result = await ActivateForRequestCoreAsync(requestedModel, keepAliveOverride, ct).ConfigureAwait(false);
+        if (result.Error is null) AfterAdmission?.Invoke(result.ModelId);
+        return result;
+    }
+
+    /// <summary>Test seam (#2116): runs on the request thread right after a successful activation, outside the gate, i.e. in the window where a concurrent swap can land.</summary>
+    internal Action<string>? AfterAdmission { get; set; }
+
+    private async Task<ActivationResult> ActivateForRequestCoreAsync(string? requestedModel, double? keepAliveOverride, CancellationToken ct)
     {
         if (ServerLog.RequestTag is not null)
             ServerLog.Info($"model={(string.IsNullOrWhiteSpace(requestedModel) ? "(active)" : requestedModel)}");
 
         if (MatchesActiveAndReady(requestedModel))
         {
-            Touch(keepAliveOverride);
-            return null;
+            var view = CaptureView();
+            if (MatchesActiveAndReady(requestedModel) && string.Equals(Options.ModelId, view.ModelId, StringComparison.Ordinal))
+            {
+                Touch(keepAliveOverride);
+                return new ActivationResult(null, view.ModelId, view);
+            }
         }
 
         await AcquireGateHonouringGrantAsync("model activation", () => !MatchesActiveAndReady(requestedModel), ct).ConfigureAwait(false);
@@ -963,7 +1014,79 @@ public sealed class ServerState : IDisposable
                 _activationGrant?.Release();
                 _activationGrant = new ActivationGrant(me, Options.ModelId, DateTimeOffset.UtcNow + ActivationGrantWindow);
             }
-            return error;
+            var view = CaptureView();
+            return new ActivationResult(error, error is null ? view.ModelId : "", view);
+        }
+        finally { ReleaseGate(); }
+    }
+
+    /// <summary>The model-owned objects a request renders its prompt with (#2116), captured together with the id they belong to.</summary>
+    /// <param name="ModelId">The model's id.</param>
+    /// <param name="Tokenizer">Its tokenizer.</param>
+    /// <param name="ChatTemplate">Its chat template.</param>
+    /// <param name="Config">Its configuration (context length, hidden size).</param>
+    /// <param name="Model">The model itself (for capability checks; never run from here).</param>
+    /// <param name="ToolCallParser">Its tool-call parser.</param>
+    /// <param name="Options">The options it was loaded with (reasoning format, thread counts, prompt-cache policy, ...).</param>
+    /// <param name="Profile">Its profile (system prompt, sampling overlay), resolved from <paramref name="ModelId"/>.</param>
+    public sealed record ModelView(string ModelId, ITokenizer? Tokenizer, IChatTemplate? ChatTemplate, ModelConfig? Config, IModel? Model,
+        IToolCallParser? ToolCallParser, ServerOptions Options, ModelProfile? Profile);
+
+    /// <summary>Outcome of <see cref="ActivateForRequestAsync"/>.</summary>
+    /// <param name="Error">Null on success.</param>
+    /// <param name="ModelId">The activated model's id (empty on failure).</param>
+    /// <param name="View">The activated model's tokenizer, template and config, captured with the id.</param>
+    public sealed record ActivationResult(string? Error, string ModelId, ModelView View);
+
+    private ModelView CaptureView()
+    {
+        var options = Options;
+        return new(options.ModelId, Tokenizer, ChatTemplate, Config, Model, ToolCallParser, options, ProfileFor(options.ModelId));
+    }
+
+    /// <summary>
+    /// A scheduler together with the tokenizer of the model it belongs to, captured under the gate (#2116).
+    /// </summary>
+    /// <param name="Scheduler">The continuous-batch scheduler of <paramref name="ModelId"/>.</param>
+    /// <param name="Tokenizer">The tokenizer of the same model.</param>
+    /// <param name="ModelId">The model both belong to.</param>
+    internal sealed record SchedulerBinding(ContinuousBatchSchedulerService Scheduler, ITokenizer Tokenizer, string ModelId);
+
+    /// <summary>
+    /// Binds a request admitted against <paramref name="admittedModelId"/> to that model's scheduler (#2116), the scheduler-path
+    /// counterpart of <see cref="ExecuteAsync(string, Func{TextGenerator, Task}, CancellationToken)"/>.
+    /// </summary>
+    /// <remarks>
+    /// The scheduler paths take no gate while generating, so reading <see cref="Scheduler"/> after <see cref="EnsureActiveAsync"/> raced
+    /// any swap in between: the request was handed to whatever model's scheduler was live. Here, under the gate, the admitted model is
+    /// re-checked (and re-activated if a swap replaced it) and its scheduler and tokenizer are captured as a pair. A model that has no
+    /// scheduler (a "base + adapter" variant, a draft/prompt-lookup model, a diffusion model) yields <see langword="null"/>: the caller
+    /// takes the generator path, which re-validates the same way. A scheduler disposed by a swap AFTER this returns fails the enqueue; it
+    /// never runs the request on another model.
+    /// </remarks>
+    /// <param name="admittedModelId">The model the request was admitted (and its prompt rendered) for, from <see cref="ActivateForRequestAsync"/>.</param>
+    /// <param name="ct">Cancels the gate wait and any re-activation.</param>
+    /// <returns>The binding, or null when the admitted model runs without a scheduler.</returns>
+    /// <exception cref="ModelUnavailableException">The admitted model is no longer active and could not be re-activated.</exception>
+    internal async Task<SchedulerBinding?> BindSchedulerAsync(string admittedModelId, CancellationToken ct)
+    {
+        await AcquireGateHonouringGrantAsync("schedule", () => !ModelIsActive(admittedModelId), ct).ConfigureAwait(false);
+        try
+        {
+            if (!ModelIsActive(admittedModelId))
+            {
+                ServerLog.Info($"model changed before scheduling (active: {(IsReady ? Options.ModelId : "none")}); re-activating {admittedModelId}");
+                string? error = await ActivateLockedAsync(admittedModelId, keepAliveOverride: null, ct).ConfigureAwait(false);
+                if (error is not null || Model is null || !ModelIsActive(admittedModelId))
+                    throw new ModelUnavailableException(admittedModelId, error ?? "no model is loaded");
+            }
+            if (Scheduler is not { } scheduler || Tokenizer is not { } tokenizer)
+                return null;
+
+            // The activation grant (#1023) is deliberately NOT released here: the scheduler path generates after the gate is dropped, so
+            // the grant must keep a request for another model from swapping this one away (StopSchedulerAsync would cancel it
+            // mid-generation) until this request ends or the grant window passes.
+            return new SchedulerBinding(scheduler, tokenizer, Options.ModelId);
         }
         finally { ReleaseGate(); }
     }
@@ -1051,11 +1174,19 @@ public sealed class ServerState : IDisposable
 
                 reloadPath = resolvedPath;
                 var profile = ModelProfileStore.Resolve(targetKey) is { } rp ? ModelProfileStore.Merge(rp.Chain) : null;
+                // (#2111) The adapter of a "base + adapter" variant is a property of the model being loaded, decided afresh for EVERY load: a request for
+                // the stock id after a variant must not inherit the previous model's adapter from `Options`, so all three fields are always reset.
+                // A variant whose adapter is missing or fails its pin fails the activation; it is never loaded without the adapter.
+                var variantAdapter = ServerStartup.ResolveVariantAdapter(targetKey);
                 loadOptions = Options with
                 {
+                    VariantAdapterPath = variantAdapter?.AdapterPath,
+                    VariantAdapterScale = variantAdapter?.Scale,
+                    VariantSpec = variantAdapter?.Spec,
                     Model = targetKey,
                     Quant = null,
-                    ModelId = issued is not null ? targetKey : ServerStartup.ModelIdFor(targetKey, resolvedPath),
+                    ModelId = AdapterVariantId.TryParse(targetKey) is { } adapterEntry ? AdapterVariantId.Of(adapterEntry)
+                        : issued is not null ? targetKey : ServerStartup.ModelIdFor(targetKey, resolvedPath),
                     Device = profile?.Device ?? Options.Device,
                     GpuLayers = profile?.GpuLayers ?? Options.GpuLayers,
                     // (#1416) A chat-triggered load must not inherit the previous model's per-load KV choice (e.g. a Q8 the new model rejects).
@@ -1464,6 +1595,9 @@ public sealed class ServerState : IDisposable
 
         if (PagedFactory is null || KvCacheFactory is null || DraftModel is not null || Options.PromptLookup is not null || Model is null || Tokenizer is null)
             return;
+        // A model served as "base + adapter" (#2111) never gets a scheduler: the batch forward carries no adapter (see ServerStartup.LoadModelCore).
+        if (!ServerStartup.SchedulerAllowed(Options, Generator))
+            return;
 
         var schedulerOptions = ServerStartup.ResolveSchedulerOptions(Options);
         Scheduler = new ContinuousBatchSchedulerService(
@@ -1502,6 +1636,7 @@ public sealed class ServerState : IDisposable
     private void DisposeActiveLiveFieldsKeepPathAndOptions()
     {
         Generator?.ClearRecurrentPrefixCache();   // releases the snapshot's KV cache + state checkpoint
+        Generator?.ReleaseDefaultAdapter();
         PrefixCache?.Dispose();
         PrefixTrieManager?.Dispose();
         PagedFactory?.Dispose();
@@ -1550,6 +1685,7 @@ public sealed class ServerState : IDisposable
         RateLimitManager?.Dispose();
         PullManager.Dispose();
         Generator?.ClearRecurrentPrefixCache();
+        Generator?.ReleaseDefaultAdapter();
         PrefixCache?.Dispose();
         PrefixTrieManager?.Dispose();
         PagedFactory?.Dispose();

@@ -250,6 +250,13 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
     public MatMulQ4_0MmvqKernel? MatMulQ4_1Mmvq { get; private set; }
     /// <summary>Dense Q4_1 128x128x4 coopmat prefill GEMM (#921); null without cooperative matrices / wave64.</summary>
     public MatMulQ4_0GemmCoopmatKernel? MatMulQ4_1GemmCoopmat { get; private set; }
+    // #2074: upstream ggml Q2_0 (18 B per 64 elements; the Q4_0 kernel classes' Q2_0 variants): F32-in GEMV, tiled GEMM, 128x128x4 coopmat GEMM.
+    /// <summary>Dense Q2_0 F32-in decode GEMV (#2074).</summary>
+    public MatMulQ4_0GemvF32Kernel? MatMulQ2_0Gemv { get; private set; }
+    /// <summary>Dense Q2_0 tiled F32-in prefill GEMM (#2074).</summary>
+    public MatMulQ4_0GemmF32Kernel? MatMulQ2_0Gemm { get; private set; }
+    /// <summary>Dense Q2_0 128x128x4 coopmat prefill GEMM (#2074); null without cooperative matrices / wave64.</summary>
+    public MatMulQ4_0GemmCoopmatKernel? MatMulQ2_0GemmCoopmat { get; private set; }
     /// <summary>Dense Q5_0 F32-in decode GEMV (#921).</summary>
     public MatMulQ5_0GemvF32Kernel? MatMulQ5_0Gemv { get; private set; }
     /// <summary>Dense Q5_0 tiled F32-in prefill GEMM (#921).</summary>
@@ -336,6 +343,8 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
     public MatMulPQ2_0GemmF32Kernel MatMulPQ2_0Gemm { get; }
     /// <summary>PTQ1_0 (PrismML Bonsai dense-trit ternary) GEMV — decode.</summary>
     public MatMulPTQ1_0GemvF32Kernel MatMulPTQ1_0 { get; }
+    /// <summary>PTQ1_0 small-n (2..8 column) GEMV for speculative verify (#2094).</summary>
+    public MatMulPTQ1_0GemvMultiF32Kernel MatMulPTQ1_0Multi { get; }
     /// <summary>PTQ1_0 GEMM — prefill. Untiled correctness-first kernel (#436), not a tuned one.</summary>
     public MatMulPTQ1_0GemmF32Kernel MatMulPTQ1_0Gemm { get; }
     public MatMulF16GemvF32Kernel MatMulF16 { get; }
@@ -428,6 +437,9 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
 
     private VulkanDevice? _device;
     private string? _spvDir;
+
+    /// <summary>Directory the compiled <c>.spv</c> modules are loaded from (the LoRA delta kernels load lazily from it, #2121).</summary>
+    internal string SpvDir => _spvDir ?? throw new InvalidOperationException("The kernel registry has no SPIR-V directory.");
 
     /// <summary>
     /// Returns the narrow-KV kernels for <paramref name="storage"/>, building them on first use (issue #1102).
@@ -585,7 +597,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         MatMulIq3SGemvF32Kernel matmulIq3S, MatMulIq3SGemmF32Kernel matmulIq3SGemm,
         MatMulIq1SGemvF32Kernel matmulIq1S, MatMulIq1SGemmF32Kernel matmulIq1SGemm,
         MatMulPQ2_0GemvF32Kernel matmulPQ2_0, MatMulPQ2_0GemmF32Kernel matmulPQ2_0Gemm,
-        MatMulPTQ1_0GemvF32Kernel matmulPTQ1_0, MatMulPTQ1_0GemmF32Kernel matmulPTQ1_0Gemm,
+        MatMulPTQ1_0GemvF32Kernel matmulPTQ1_0, MatMulPTQ1_0GemvMultiF32Kernel matmulPTQ1_0Multi, MatMulPTQ1_0GemmF32Kernel matmulPTQ1_0Gemm,
         MatMulF16GemvF32Kernel matmulF16, MatMulF16GemmF32Kernel matmulF16Gemm,
         MatMulF16GemmCoopmatKernel? matmulF16GemmCoopmat,
         MatMulBf16GemvF32Kernel matmulBf16, MatMulBf16GemmF32Kernel matmulBf16Gemm,
@@ -625,7 +637,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         MatMulIq3S = matmulIq3S; MatMulIq3SGemm = matmulIq3SGemm;
         MatMulIq1S = matmulIq1S; MatMulIq1SGemm = matmulIq1SGemm;
         MatMulPQ2_0 = matmulPQ2_0; MatMulPQ2_0Gemm = matmulPQ2_0Gemm;
-        MatMulPTQ1_0 = matmulPTQ1_0; MatMulPTQ1_0Gemm = matmulPTQ1_0Gemm;
+        MatMulPTQ1_0 = matmulPTQ1_0; MatMulPTQ1_0Multi = matmulPTQ1_0Multi; MatMulPTQ1_0Gemm = matmulPTQ1_0Gemm;
         MatMulF16 = matmulF16; MatMulF16Gemm = matmulF16Gemm;
         MatMulF16GemmCoopmat = matmulF16GemmCoopmat;
         MatMulBf16 = matmulBf16; MatMulBf16Gemm = matmulBf16Gemm;
@@ -709,6 +721,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         var matmulPQ2_0 = MatMulPQ2_0GemvF32Kernel.Create(device, spvDir);
         var matmulPQ2_0Gemm = MatMulPQ2_0GemmF32Kernel.Create(device, spvDir);
         var matmulPTQ1_0 = MatMulPTQ1_0GemvF32Kernel.Create(device, spvDir);
+        var matmulPTQ1_0Multi = MatMulPTQ1_0GemvMultiF32Kernel.Create(device, spvDir);
         var matmulPTQ1_0Gemm = MatMulPTQ1_0GemmF32Kernel.Create(device, spvDir);
         var matmulF16 = MatMulF16GemvF32Kernel.Create(device, spvDir);
         var matmulF16Gemm = MatMulF16GemmF32Kernel.Create(device, spvDir);
@@ -817,7 +830,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
             matmulIq3S, matmulIq3SGemm,
             matmulIq1S, matmulIq1SGemm,
             matmulPQ2_0, matmulPQ2_0Gemm,
-            matmulPTQ1_0, matmulPTQ1_0Gemm,
+            matmulPTQ1_0, matmulPTQ1_0Multi, matmulPTQ1_0Gemm,
             matmulF16, matmulF16Gemm, matmulF16GemmCoopmat,
             matmulBf16, matmulBf16Gemm,
             rmsnorm, rope, attention, flashAttention, flashAttentionCoopmat, splitKvAttention, swiglu, add, silu, conv1d,
@@ -1044,6 +1057,13 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
             if (MatMulQ4_0GemmCoopmatKernel.IsSupportedOn(device, spvDir, QuantizationType.Q4_1))
                 kernels.MatMulQ4_1GemmCoopmat = MatMulQ4_0GemmCoopmatKernel.Create(device, spvDir, QuantizationType.Q4_1);
         }
+        if (File.Exists(Path.Combine(spvDir, "matmul_q2_0_f32_gemv.spv")) && File.Exists(Path.Combine(spvDir, "matmul_q2_0_f32_gemm.spv")))
+        {
+            kernels.MatMulQ2_0Gemv = MatMulQ4_0GemvF32Kernel.Create(device, spvDir, QuantizationType.Q2_0);
+            kernels.MatMulQ2_0Gemm = MatMulQ4_0GemmF32Kernel.Create(device, spvDir, QuantizationType.Q2_0);
+            if (MatMulQ4_0GemmCoopmatKernel.IsSupportedOn(device, spvDir, QuantizationType.Q2_0))
+                kernels.MatMulQ2_0GemmCoopmat = MatMulQ4_0GemmCoopmatKernel.Create(device, spvDir, QuantizationType.Q2_0);
+        }
         if (File.Exists(Path.Combine(spvDir, "matmul_q5_0_f32_gemv.spv")) && File.Exists(Path.Combine(spvDir, "matmul_q5_0_f32_gemm.spv")))
         {
             kernels.MatMulQ5_0Gemv = MatMulQ5_0GemvF32Kernel.Create(device, spvDir);
@@ -1111,6 +1131,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         MatMulPQ2_0.InvalidateDescriptorCache();
         MatMulPQ2_0Gemm.InvalidateDescriptorCache();
         MatMulPTQ1_0.InvalidateDescriptorCache();
+        MatMulPTQ1_0Multi.InvalidateDescriptorCache();
         MatMulPTQ1_0Gemm.InvalidateDescriptorCache();
         MatMulF16.InvalidateDescriptorCache();
         MatMulF16Gemm.InvalidateDescriptorCache();
@@ -1202,6 +1223,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         MatMulQ4_0GemmCoopmat?.InvalidateDescriptorCache();
         MatMulQ4_0Gemm?.InvalidateDescriptorCache();
         MatMulQ4_0Gemv?.InvalidateDescriptorCache();
+        MatMulQ2_0Gemv?.InvalidateDescriptorCache(); MatMulQ2_0Gemm?.InvalidateDescriptorCache(); MatMulQ2_0GemmCoopmat?.InvalidateDescriptorCache();
         MatMulQ4_1Gemv?.InvalidateDescriptorCache(); MatMulQ4_1Gemm?.InvalidateDescriptorCache(); MatMulQ4_1Mmvq?.InvalidateDescriptorCache(); MatMulQ4_1GemmCoopmat?.InvalidateDescriptorCache();
         MatMulQ5_0Gemv?.InvalidateDescriptorCache(); MatMulQ5_0Gemm?.InvalidateDescriptorCache(); MatMulQ5_0GemmCoopmat?.InvalidateDescriptorCache();
         MatMulQ5_1Gemv?.InvalidateDescriptorCache(); MatMulQ5_1Gemm?.InvalidateDescriptorCache();
@@ -1217,6 +1239,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         YarnRope?.Dispose();
         MatMulQ4_0Gemm?.Dispose();
         MatMulQ4_0Gemv?.Dispose();
+        MatMulQ2_0Gemv?.Dispose(); MatMulQ2_0Gemm?.Dispose(); MatMulQ2_0GemmCoopmat?.Dispose();
         MatMulQ4_1Gemv?.Dispose(); MatMulQ4_1Gemm?.Dispose(); MatMulQ4_1Mmvq?.Dispose(); MatMulQ4_1GemmCoopmat?.Dispose();
         MatMulQ5_0Gemv?.Dispose(); MatMulQ5_0Gemm?.Dispose(); MatMulQ5_0GemmCoopmat?.Dispose();
         MatMulQ5_1Gemv?.Dispose(); MatMulQ5_1Gemm?.Dispose();
@@ -1285,6 +1308,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         MatMulF16.Dispose();
         MatMulPTQ1_0Gemm.Dispose();
         MatMulPTQ1_0.Dispose();
+        MatMulPTQ1_0Multi.Dispose();
         MatMulPQ2_0Gemm.Dispose();
         MatMulPQ2_0.Dispose();
         MatMulIq1SGemm.Dispose();

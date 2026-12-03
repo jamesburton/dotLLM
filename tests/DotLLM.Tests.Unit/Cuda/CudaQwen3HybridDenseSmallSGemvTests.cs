@@ -120,6 +120,53 @@ public sealed class CudaQwen3HybridDenseSmallSGemvTests : IDisposable
     }
 
     /// <summary>
+    /// Issue #2098 regression: the dp4a launch counters report what a forward launched, not what an abandoned
+    /// decode-graph capture touched on the way to a scratch growth. The first forward at a new width needs scratch to
+    /// grow, which aborts the capture mid-layer (<c>CaptureAllocationException</c>) and re-runs the step eagerly; the
+    /// layers launched before the abort used to leave their counts behind, so a FRESH model (no warm scratch) reported
+    /// more launches at S = 3 than at S = 1. A graph-off model never captures, so it is the oracle.
+    /// </summary>
+    [SkippableFact]
+    public void Dp4a_LaunchCounts_AreIndependentOfAbandonedGraphCapture()
+    {
+        string ptxDir = CudaPQ2_0GemvDp4aTests.SkipUnlessDp4aKernel();
+        string path = SyntheticQwen35HybridDenseMtpGguf.Write(
+            Path.Combine(_scratch, "qwen35-pq2_0-dp4a-counts.gguf"), withMtp: false, pq2_0Projections: true);
+        bool? savedGraph = CudaQwen3HybridDenseTransformerModel.DecodeGraphOverride;
+        try
+        {
+            ((int, int) S3, (int, int) S1, int Fallbacks) Measure(bool graph)
+            {
+                CudaQwen3HybridDenseTransformerModel.DecodeGraphOverride = graph;
+                CudaSmallSGemvDispatch.Dp4aOverride = true;
+                using var gguf = GgufFile.Open(path);
+                var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+                using var model = CudaQwen3HybridDenseTransformerModel.LoadFromGguf(gguf, config, deviceId: 0, ptxDir);
+                // Batched first on a fresh model: the scratch has only ever seen S = 1 prefill rows.
+                RunBatched(model, config.VocabSize, Prompt, Continuation, out var c3);
+                RunSingles(model, config.VocabSize, Prompt, Continuation, out var c1);
+                return (c3, c1, model.DecodeGraphCounts.EagerFallbacks);
+            }
+
+            var eager = Measure(graph: false);
+            var graphed = Measure(graph: true);
+            _out.WriteLine($"graph off: S=3 {eager.S3}, S=1 {eager.S1}; graph on: S=3 {graphed.S3}, S=1 {graphed.S1}, " +
+                           $"abandoned captures {graphed.Fallbacks}");
+            // Non-vacuity: the regression only exists if a capture was actually abandoned. Zero abandoned captures means the fixture no longer forces
+            // scratch growth at the first S = 3 forward, and the equalities below would pass whether or not the counters are rolled back.
+            Assert.True(graphed.Fallbacks > 0, "no decode-graph capture was abandoned: the fixture does not exercise the counter rollback (#2098)");
+            Assert.Equal(eager.S1, eager.S3);
+            Assert.Equal(eager.S3, graphed.S3);
+            Assert.Equal(eager.S1, graphed.S1);
+        }
+        finally
+        {
+            CudaQwen3HybridDenseTransformerModel.DecodeGraphOverride = savedGraph;
+            CudaSmallSGemvDispatch.Dp4aOverride = null;
+        }
+    }
+
+    /// <summary>
     /// The dp4a arms on the real Bonsai 2 27B MTP checkpoint (skipped unless present).
     /// </summary>
     /// <remarks>
@@ -458,6 +505,6 @@ public sealed class CudaQwen3HybridDenseSmallSGemvTests : IDisposable
     private static string? FindBonsai2Checkpoint()
     {
         return TestFixtureResolver.ResolveFile(
-            "DOTLLM_BONSAI2_MTP_GGUF", "ProCreations", "Ternary-Bonsai-2-27B-MTP", "*MTP*.gguf").Path;
+            "DOTLLM_BONSAI2_MTP_GGUF", "prism-ml", "Ternary-Bonsai-2.5-27B-GGUF", "Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf").Path;
     }
 }

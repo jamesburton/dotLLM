@@ -773,6 +773,13 @@ All kernels compiled to PTX, loaded via `cuModuleLoadData`, launched via `cuLaun
 | Embedding (F16) | `embedding.cu` | `embedding_lookup_f16` | 256 | seqLen | None |
 | Embedding (Q8_0) | `embedding.cu` | `embedding_lookup_q8_0` | 256 | seqLen | None |
 
+**LoRA delta (#2110, F32-activation hybrid; F16 factors read directly, F32 accumulate, F32 `tmp` by default, BF16 opt-in via `DOTLLM_LORA_TMP=bf16`):**
+
+| Kernel | File | Function Name | Block Size | Grid Size | Shared Mem |
+|---|---|---|---|---|---|
+| LoRA B-reduce `tmp = x.B^T` | `lora_delta_f16.cu` | `lora_delta_b_reduce_f16` | 128 | rank × ceil(rows/4) | 4 warps × 4 rows of partials |
+| LoRA A-apply `y += scale * tmp.A^T` | `lora_delta_f16.cu` | `lora_delta_a_apply_f16` | 128 | ceil(out/128) × ceil(rows/4) | None |
+
 **Dequantization (quantized weights → FP16 scratch):**
 
 | Kernel | File | Function Name |
@@ -1537,4 +1544,30 @@ Measured 2026-11-09 on a Strix Halo iGPU (gfx1151, Windows, Adrenalin `amdhip64_
 - Confirm tests did not skip: a skipped run exits 0. Without ZLUDA on `PATH` the narrow filter `CudaI2SGemv|CudaArgMaxF32|CudaDeviceTests` skips all 34; with it, all 34 pass.
 - Run `DotLLM.Tests.Unit.Cuda` in batches (about 20 min total; use `--blame-hang-timeout`). Result: 908 passed, 309 failed, 140 skipped. About 262 failures are `cublasCreate` -> `CUBLAS_STATUS_NOT_SUPPORTED` (no rocBLAS on `HIP_PATH`), 40 are the hd256 flash-prefill kernels (`invalid value`, probably the >64 KB dynamic shared-memory opt-in; RDNA LDS is 64 KB), the rest are a register-count assertion, one K-quant tolerance miss and a temp-file collision.
 - What it proves: our PTX compiles and launches, integer/dequant/dp4a/MMQ/ternary/I2S/SSM/MoE kernels pass (some bit-exact by test design). What it cannot prove: NVIDIA bit-parity (f16 `mma.sync` is a software fallback, approximate intrinsics differ), >64 KB shared-memory kernels, cuBLAS paths, occupancy/register claims, or any performance. A failure on ZLUDA is not proof of a dotLLM bug.
+- Update 2026-11-28 (#2030): the `cublasCreate` -> `NOT_SUPPORTED` failures above came from the call that follows it,
+  `cublasSetMathMode(1)`, which ZLUDA refuses. `CudaCublasHandle` now keeps the default mode on that status, so dense
+  model forwards run. rocBLAS must be loadable: also put `%HIP_PATH%\bin` (ROCm 7.1) on the test process `PATH`. The
+  pass/fail counts above were not re-measured.
+- Flash-attention prefill fails with `CUDA error 801` (`cuOccupancyMaxActiveBlocksPerMultiprocessor`). For a model run
+  set `DOTLLM_CUDA_KVQ_FLASH_PREFILL=0 DOTLLM_CUDA_F16_FLASH_PREFILL=0 DOTLLM_CUDA_FLASH_ATTN=0`. A process that used
+  ZLUDA may not exit after its work is done in a Python harness; `dotllm run` and `dotnet test` exited normally.
 - The real RTX 3060 (`framework`) and Kaggle T4 remain the parity gate. ZLUDA is a single-maintainer project.
+
+## GDN gate BF16 narrowing on the hybrid hosts (#2082, #2089)
+
+Bonsai 2.5 declares the GDN `ssm_alpha` / `ssm_beta` gates F32 although every value is exactly BF16. With `DOTLLM_CUDA_GDN_GATE_BF16_NARROW=1` both CUDA hybrid hosts
+(`CudaQwen3HybridDenseTransformerModel`, `CudaQwen3MoeHybridTransformerModel`) store the pair as BF16 on the device (half the bytes) when BOTH gates are F32, have an even
+row length and pass the exactness scan (`GdnGateNarrowing.CanNarrowPair`, shared with the Vulkan hosts' `IsExactlyBf16` / `NarrowToBf16`); otherwise both stay F32. Each call widens the one
+gate being run into a bounded, grow-only F32 scratch (admitted against free VRAM, byte cost logged once to stderr) and runs the same cuBLAS `LinearF32` as an F32 gate, so the result is bit-identical to
+the F32 route. Opt-in (default off) until it has run on a CUDA GPU: the MoE host is covered by `CudaForward_GdnGateBf16Narrowing_IsBitIdenticalToF32Route` (synthetic fixture), the real-model run is still owed.
+
+## Upstream-ggml Q2_0 in-place prefill GEMM (#2079)
+
+Upstream `Q2_0` (GGUF type 42, 64 elements / 18 bytes: fp16 `d` + 16 code bytes, value `d * (code - 1)`, codes -1/0/+1/+2) prefill used to dequantize each projection to an F16 scratch (up to `m*k*2` bytes, 170 MiB for the 17408x5120 FFN) and call cuBLAS, a CLAUDE.md rule-2 expansion (#2074). `Gemm` now sends every width above the 8-column GEMV (`CudaKernels.Q2_0GemvMaxCols`) through an MMQ that reads the raw GGUF blocks in place and decodes them in registers:
+
+- `native/kernels/q2_0_mmq_dp4a.cu` (`q2_0_mmq_dp4a_f32y_bn32`, BM=128/BN=32, and `_bn16`, BM=256/BN=16 for <= 16 tokens) and `native/kernels/q2_0_mmq_mma.cu` (`q2_0_mmq_mma_f32y`, BM=128/BN=64, `mma.m16n8k32` s8, sm_86+: compute_86 PTX, gated on the module loading, logged once to stderr and replaced by the dp4a tile when it does not load). Tails in rows and columns are masked, `k % 64 == 0` is required.
+- Activations are quantized by the PQ2_0 dp4a quantizer (`pq2_0_dp4a_quantize_x`: Q8_0-style int8 per 32, half-rounded scale, per-block sum) so the numerics are the CPU W2A8 tier's (Q2_0 x Q8_0). A Q2_0 code word of qs bytes covers 16 elements with element `4j+i` at bit `8j+2i`, which is exactly the pairing of that quantizer's permuted layout, so `(w >> 2i) & 0x03030303` feeds dp4a / mma directly and `sum (code-1)*q = sum code*q - sum q` is seeded into the dp4a chain (the mma path applies `-1` per byte with `__vsub4`).
+- The weights are NOT repacked (the PQ2_0 MMQ needs a split layout). An 18-byte block is only 2-byte aligned, so staging assembles the code words from 16-bit loads; one block (two activation blocks, one `d`) is staged per step. All three tiles run the same per-output `fmaf` chain and are bit-identical to each other.
+- Dispatch: `CudaSmallSGemvDispatch.CoversQ2_0Mmq`. On by default; `DOTLLM_CUDA_Q2_0_MMQ=0` restores the dequant + cuBLAS expansion (logged once). `DOTLLM_CUDA_PQ2_0_MMQ_BN` also pins this tile (16/32/64). If either PTX is missing or stale it warns once and keeps the expansion fallback. The LM head at perplexity widths takes the same kernel (no row-tiled dequant). The activation quantization is not shared between sibling projections yet (Q2_0 is not in `BothDp4a`).
+- Tests: `CudaQ2_0Tests.Mmq_MatchesReferences` (random blocks with all four codes; ragged n/S, odd and even block counts; exact-integer reference over the GPU's own int8 activations, the CPU Q8_0 quantizer + `VecDotQ2_0Q8_0Scalar`, bit-identity between tiles). Mutants shown to die on an RTX 3060 (8 of 8): dropped `- sum q`, wrong half-block, code 3 clamped to +1, column-tail store mask, dropped last block (dp4a); dropped `-1` bias, wrong activation word, wrong row scale (mma).
+- Measured on framework's RTX 3060 (Bonsai 2.5 27B Q2_0-mtp, same session, ABBA, `bench -n 4 -r 2`, two repeats each; framework is a contended laptop eGPU box, so read ratios, not absolutes): prefill 514 / 517-527 / 516-519 tok/s at 512 / 1K / 3K tokens against 293 / 342-344 / 342 for the dequant + cuBLAS arm (`DOTLLM_CUDA_Q2_0_MMQ=0`), 1.75x / 1.5x / 1.5x; decode unchanged (6.8-6.9). nvidia-smi sampled peak VRAM is 198-220 MiB lower (the F16 weight scratch is gone; the sampler misses short peaks, so this is a lower bound). Perplexity, first 1024 tokens, ctx 512: CUDA MMQ 11.3120, CUDA dequant arm 11.3134, CPU 11.3144. Greedy text (275-token code prompt, 128 tokens, `--no-mtp`) is identical between the MMQ and dequant arms.

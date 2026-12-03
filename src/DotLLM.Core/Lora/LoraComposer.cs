@@ -100,9 +100,9 @@ public static unsafe class LoraComposer
                     foreach (var (a, _) in stack)
                     {
                         var w = a.GetLayerWeights(layer, proj)!.Value;
-                        if (w.WeightDType != LoraWeightDType.F32 || w.ResolvedAWeightDType != LoraWeightDType.F32)
+                        if (w.WeightDType == LoraWeightDType.Q8_0 || w.ResolvedAWeightDType == LoraWeightDType.Q8_0)
                             throw new NotSupportedException(
-                                $"LoRA stacking is F32-only; adapter '{a.Name}' layer {layer} '{proj}' " +
+                                $"LoRA stacking supports F32, F16 and BF16 factors (widened into the F32 composite); adapter '{a.Name}' layer {layer} '{proj}' " +
                                 $"is {w.WeightDType}.");
                         if (inputDim < 0) { inputDim = w.InputDim; outputDim = w.OutputDim; }
                         else if (w.InputDim != inputDim || w.OutputDim != outputDim)
@@ -124,18 +124,15 @@ public static unsafe class LoraComposer
                         int rank = a.Rank;
                         float scale = weight * (a.Alpha / a.Rank);
 
-                        // B block: contiguous [rank, inputDim] copy at row offset.
-                        Buffer.MemoryCopy((void*)w.BHandle, bDst + (long)rowOffset * inputDim,
-                            (long)rank * inputDim * sizeof(float),
-                            (long)rank * inputDim * sizeof(float));
+                        // B block: contiguous [rank, inputDim] at row offset, widened to F32 (F16 / BF16 factors, e.g. a GGUF adapter narrowed at load).
+                        float* bBlock = bDst + (long)rowOffset * inputDim;
+                        for (long i = 0, n = (long)rank * inputDim; i < n; i++) bBlock[i] = ReadFactor(w.BHandle, w.WeightDType, i);
 
-                        // A block: per output row, copy [rank] cols at col offset, pre-scaled.
-                        float* aSrc = (float*)w.AHandle; // [outputDim, rank]
+                        // A block: per output row, [rank] cols at col offset, pre-scaled, widened.
                         for (int o = 0; o < outputDim; o++)
                         {
-                            float* src = aSrc + (long)o * rank;
                             float* dst = aDst + (long)o * rSum + rowOffset;
-                            for (int r = 0; r < rank; r++) dst[r] = src[r] * scale;
+                            for (int r = 0; r < rank; r++) dst[r] = ReadFactor(w.AHandle, w.ResolvedAWeightDType, (long)o * rank + r) * scale;
                         }
                         rowOffset += rank;
                     }
@@ -152,4 +149,12 @@ public static unsafe class LoraComposer
         }
         return composite;
     }
+
+    private static unsafe float ReadFactor(nint basePtr, LoraWeightDType dtype, long index) => dtype switch
+    {
+        LoraWeightDType.F32 => ((float*)basePtr)[index],
+        LoraWeightDType.F16 => (float)((Half*)basePtr)[index],
+        LoraWeightDType.BF16 => BitConverter.UInt32BitsToSingle((uint)((ushort*)basePtr)[index] << 16),
+        _ => throw new NotSupportedException($"LoRA factor type {dtype} cannot be widened."),
+    };
 }

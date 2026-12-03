@@ -9,6 +9,16 @@ ASP.NET Minimal API server providing OpenAI-compatible endpoints. Wires together
 ### `POST /v1/chat/completions`
 Primary chat endpoint. Accepts OpenAI-compatible request format.
 
+**Images (issue #2035).** `content` may be an array of parts: `{"type":"text","text":...}` and `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`
+(PNG or binary PPM; JPEG is rejected with 400 `invalid_image`; remote URLs are not fetched). Supported by vision models only (Inkling 2, CPU backend today); the vision
+projector is the `mmproj*.gguf` next to the model file (or `DOTLLM_MMPROJ`), loaded on the first image request. A request with images bypasses the continuous-batch scheduler and
+reuses/retains no prompt prefix cache. A text part may carry a `chunk` annotation (see the chunk-cache section). Untrusted-input bounds (checked before any encode) are
+**configurable**; defaults: 16 images per request (`--max-images`, `DOTLLM_IMAGE_MAX_IMAGES`), 2^26 decoded pixels per request (`--max-request-image-pixels`, `DOTLLM_IMAGE_MAX_REQUEST_PIXELS`),
+2^25 pixels per image (`--max-image-pixels`, `DOTLLM_IMAGE_MAX_PIXELS`) and 65536 per side (`--max-image-side`, `DOTLLM_IMAGE_MAX_SIDE`), refused from the PNG header before allocating; a PNG
+stream too short for its declared size is refused (the deflate-ratio bound); one rendered placeholder per image; and the prompt widened by the images' token counts must fit the context
+(400 `context_length_exceeded`; `max_tokens` is clamped to what is left, after the thinking-budget reserve). An image needing more than 4,096 image tokens is **refused** (400) by default;
+`--image-over-limit downscale` (`DOTLLM_IMAGE_OVER_LIMIT=downscale`) resizes it to fit with llama.cpp's bicubic instead. Images cannot be combined with `lora_adapter` (400). See `docs/INKLING2.md` section 12.
+
 **Request body**:
 ```json
 {
@@ -68,7 +78,7 @@ annotations are validated and run under `exact` (default) or `shadow`: the outpu
 request, and the response gains a `chunk_cache` report (blocking response; the finish-reason chunk when streaming) and
 `timings.chunk_n` / `chunk_recomputed_n` (0). `balanced` / `fast` / `auto` are served `exact` with a reason. With the
 flag off it is ignored like any unknown field, so an annotated body behaves byte for byte like the plain one. On this surface a span
-addresses a message's string `content` through the manifest; array `content` stays a 400. Store lookups use the caller's
+addresses a message's string `content` through the manifest (`part: 0`), or a `text` part of array `content` (manifest `at.part` is the index in the array, or an inline `chunk` on the part; ruling 19, which refused array content, was superseded on 2026-11-27, #2035). Store lookups use the caller's
 server-assigned namespace (its `--chunk-cache-api-keys` key, or the default for a local caller); a caller the chunk-cache
 control plane would refuse is still served, but with no store lookups, and `report: "per_chunk"` adds per-chunk status
 only for an authenticated caller ([Chunk-cache authentication](#chunk-cache-authentication-opt-in)). The control plane,
@@ -88,7 +98,9 @@ processors these fields drive. `POST /v1/completions` accepts the same sampling 
 > **Adapter selection**: `lora_adapter` (a dotLLM extension, not part of the OpenAI surface)
 > selects a registered LoRA adapter for this request on `/v1/chat/completions` and
 > `/v1/completions`. Omit it, or send null, to run the base model. An unknown name is a `400`
-> (`param: "lora_adapter"`) that lists the loaded adapters. `GET /v1/lora` lists the registered
+> (`param: "lora_adapter"`) that lists the loaded adapters. A model that cannot apply adapters (see the
+> [support matrix](LORA.md#lora-support-matrix-and-the-no-silent-drop-rule-2108)) answers `400` with
+> `code: "lora_not_supported"` rather than running the base model. `GET /v1/lora` lists the registered
 > names. Adapters are registered at run time with `POST /v1/lora/load` (`{"name", "path"}`, a
 > HuggingFace PEFT directory with `adapter_config.json` + `adapter_model.safetensors`) and removed
 > with `DELETE /v1/lora/{name}`. Both admin routes need `--allow-lora-admin` (otherwise `403`). A
@@ -412,7 +424,7 @@ disposed or different model.
   "state": "loading",
   "is_ready": false,
   "model_id": null,
-  "loading_model_id": "BoldingBuilds/Ternary-Bonsai-2-27B-Abliterated-v2-PQ2_0-MTP-GGUF/Ternary-Bonsai-2-27B-Abliterated-v2-PQ2_0-MTP.gguf",
+  "loading_model_id": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
   "loading_since": "2026-10-16T14:12:54.921+00:00",
   "loading_elapsed_seconds": 41.3,
   "loading_request": "req#12",
@@ -433,6 +445,7 @@ disposed or different model.
 | `device` | the device the active model runs on (`cpu`, `vulkan`, `gpu:0`; the resolved one for `--device auto`); null when no model is ready (#1822) |
 | `device_fallback` / `device_fallback_reason` | `true` and the reason (failed devices, errors, the performance consequence) when `--device auto` fell back to the CPU after a faster device failed to load the model; `false` / null otherwise (#1822) |
 | `prefill_tokens_done` / `prefill_tokens_total` / `decode_tokens` | the **oldest** in-flight request's live progress (mirrors `requests[0]`); null when nothing is in flight (#1822) |
+| `settings_source` | present only when the server was started with `--auto` (#1902): a map from each tunable setting (`device`, `gpu_layers`, `moe_offload`, `cache_type_k`, `cache_type_v`, `paged`, `prefill_chunk_size`, `mtp`, `speculative_k`, `threads`, `decode_threads`, `expected_concurrency`, `ctx_size`) to where its value came from: `flag` (an explicit command-line flag), `auto` (a saved tuning result) or `default`. Omitted without `--auto` |
 | `requests` | every in-flight request, oldest first, or null: `request` (`req#N`), `phase` (`waiting`, `prefill`, `decode`), `elapsed_seconds`, `prompt_tokens`, `cached_tokens` (prefix-cache hits), `prefill_tokens_done` / `prefill_tokens_total` (computed tokens, hits excluded), `decode_tokens` (#1822) |
 
 **Live progress (#1822).** The counters move *during* the work, so a client can tell slow from wedged:
@@ -460,8 +473,28 @@ During the activation hand-off (a request that just loaded a model keeps first u
 does not swap it away and force a reload) `/v1/status` reports `busy` with `busy_with: "req#N (activated <id>, preparing to generate)"`,
 and yielding requests count in `waiting_requests`.
 
-`/ready` answers 503 during a load. Requests arriving while a model loads queue behind it. Known gap: requests routed
-through the continuous-batch scheduler (streaming or not) bypass the lock, so they are not re-validated after a swap.
+`/ready` answers 503 during a load. Requests arriving while a model loads queue behind it. Requests routed
+through the continuous-batch scheduler (streaming or not) do not hold the lock while generating, but they are bound to their model
+the same way (#2116): each takes the lock briefly, re-activates the model it was admitted for if a swap replaced it, and captures that model's
+scheduler and tokenizer as a pair, so a request is never enqueued on another model's scheduler. A model with no scheduler (a "base + adapter"
+variant) takes the generator path. Binding does not release the #1023 activation grant: a request for another model still waits for the
+requester that just activated its model until that request ends (or the grant window passes), so it cannot dispose the scheduler under the
+generation.
+
+The prompt is rendered, and the context length checked, from a view captured together with the activated model's id
+(`ServerState.ActivateForRequestAsync`): its tokenizer, chat template, config, tool-call parser, options and profile (system prompt,
+sampling overlay). A swap between activation and rendering cannot give a request another model's template format, system prompt or
+tool-call parser. `/v1/messages/count_tokens` and `/v1/embeddings` use the same view. Not yet covered: the image-input path, the diffusion
+route and chunk-cache lookup still read live state (#2136, #2137, #2138).
+
+**503 when the admitted model is gone.** Two cases end in `ModelUnavailable`: the admitted model could not be re-activated when the request
+bound to its scheduler (or ran on the generator path), and a swap disposed the scheduler, or cancelled its in-flight sequences while the
+request's own token was untouched. The wire shape depends on the API: `/v1/chat/completions`, `/v1/completions`, `/api/generate`,
+`/api/chat` and the other OpenAI-shaped routes answer `503` with `{"error": {"type": "api_error", "code": "model_not_loaded", ...}}`;
+`/v1/messages` answers `503` with the Anthropic envelope `{"type": "error", "error": {"type": "api_error", ...}}`. `/v1/embeddings` reports
+it through its own error envelope with status 503. Once an SSE stream has started the same error is sent in-stream (`data: {"error": ...}`
+then `data: [DONE]` on the OpenAI shape; `event: error` on Anthropic's). A swap that lands mid-generation therefore ends the request with
+this error, never a bare 500 or a silently truncated stream. Tracked: nothing drains in-flight scheduler work before a swap (#2135).
 
 **SSE keep-alive.** A streaming request (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`) that waits - for a load or for the lock,
 in the model-activation phase as well as the generation phase - receives an SSE comment every 10 s:
@@ -543,6 +576,47 @@ multi-gigabyte transfers by naming a repo. Without it a miss answers `model_not_
 hint. `dotllm model pull owner/repo:Q4_K_M` selects the file by tag without a prompt and now also writes to the hub cache. `dotllm model delete`
 removes every link (mirror, snapshot) and the blob when it is unambiguous (same length and first MiB, exactly one candidate); it matches every
 file of a repo unless you narrow it with `--quant`.
+
+**Model variants (#2105).** A curated index of alternative builds of a base model (first: abliterated Bonsai 2.5 27B, producers `heretic` and
+`kelsey`) is embedded in the build and overridable by `~/.dotllm/variants.json` (`DOTLLM_VARIANTS_FILE`). Each entry pins repo, exact file,
+git revision, sha256 and licence; the file is chosen by that pin, not by the quant-substring heuristic, and its sha256 is checked after the
+download. Stock is the default everywhere and there is no server-wide preference (`/v1/settings` has none, on purpose: it would silently change
+what every pull returns). Where a variant is chosen:
+
+| Surface | How |
+|---|---|
+| `dotllm model pull\|run\|serve <base> --variant <tag>` | CLI; `serve` registers the model under the variant file's own id, so a request for the base name never reaches it |
+| model profile `variant` (`dotllm model create x --from <base> --variant <tag>`) | the profile loads the pinned variant file; a profile whose variant is not in the index (or whose file fails the sha256 check) fails the load with `variant_not_found` / `variant_checksum_mismatch` and never loads stock |
+| `POST /v1/models/pull {"repo_id": "<base>", "variant": "abliterated", "quant": "PQ2_0-mtp"}` | `filename` and `revision` must be omitted (the index pins them: 400). The job reports `variant` and, once completed, `verified_sha256`. An unknown variant or quant is 400 `variant_not_found` whose message lists the variants that exist; no job is started |
+| `GET /v1/models/variants[?base=owner/repo]` | the index (ungated): `variant` (`tag` or `tag:source`, what to send back), `quant`, `repo`, `file`, `revision`, `sha256`, `license`, `notes`, `flags`, `downloaded` |
+
+Which variant a file is, is recorded in a sidecar next to its model-store entry (`~/.dotllm/models/{owner}/{repo}/{file}.dotllm.json`: base, quant,
+variant, sha256 and size it was verified against; never written into the Hugging Face hub cache). `variant` then appears in `GET /v1/models/available`,
+`GET /v1/models` (resident models; a profile reports its own `variant`), the ollama `/api/tags` entries and `dotllm list`; it is omitted for stock files.
+A copy fetched by other tools (`hf download`) is hashed once on first use, hardlinked (never copied) into the model store and recorded, so it is listed as downloaded and not hashed again; where no hardlink is possible (another volume) it is used in place and hashed on each resolution. The pinned revision's snapshot is tried first, so a newer snapshot of another revision cannot hide it. After a download the blob is hashed and so is any store entry that already existed (an older same-size stock pull is moved aside as `*.stale-<time>` and replaced by a link to the verified blob). A cached blob that does not match its own content-hash name is removed with its links so a retry downloads again; if the Hub serves other bytes than the index pins, the error names the snapshot and blob to remove. Index validation: `revision` must be a 40-character hex commit, `repo`/`base` an `owner/name` id, `file` plain `/`-separated names (no `..`, drive, `:stream`), and entries that share a base, quant and tag must each have a `source`. Error codes (`variant_not_found`, `variant_checksum_mismatch`, `variant_index_invalid`) are reported by `POST /v1/models/pull`, `POST /v1/models/load` and by chat/completion/embedding requests that trigger a load. The tray's pull dialog reads `/v1/models/variants`.
+Only Apache-2.0 entries are listed for now; there is no licence-acceptance flow.
+
+**Adapter variants (#2111): a variant that is the stock base plus a LoRA adapter.** An index entry with an `adapter` block (index version 2) pins the
+stock base file in its own `repo`/`file`/`revision`/`sha256` and the adapter (repo, file, revision, sha256, licence, default `scale`) in the block; both
+are verified, and the adapter is applied at runtime by the model's own generator (never merged). What the server guarantees:
+
+- **Identity.** The variant's model id is the stock base's id plus `+<tag>+<source>` (`.../Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf+abliterated+atomicchat-lora`).
+  It resolves to the stock base file but is a different model: residency, the model catalog, `/v1/models` and request matching key by the id, so a
+  request for the plain base id is answered by the stock model and a request for the variant id by base + adapter (the server activates the one asked for; with the default single resident model that is a swap, with `--max-resident-models` > 1 the other is stashed with its adapter intact). The adapter
+  belongs to the load: every activation recomputes it (the stock id after a variant inherits nothing), and a variant whose adapter is missing or fails
+  its sha256 fails the request with `model_not_found` / `variant_checksum_mismatch` instead of loading without it. `POST /v1/models/load` with an explicit `path` for a variant id (or a variant profile) is 400 `variant_path_conflict`: the path names one file, and the id would otherwise register the stock file under the variant's id.
+- **Every path applies it.** The adapter is the *default adapter of that model's `TextGenerator`*, so chat, completions, the Anthropic Messages route,
+  the Ollama routes and tool calling all run it with no per-endpoint wiring. The continuous-batch scheduler is not built for such a model (its batch
+  forward carries no adapter), MTP and DFlash are off (their verify forwards would check against the base model), recurrent prefix checkpoints taken
+  under an adapter are never left for a base request to restore, `/v1/chunk-cache` annotations are ignored, and a generation session is refused.
+  A request-level `lora_adapter` on a variant model is a 400 (it would stack on, or be ignored by, the variant's own adapter).
+- **Where it is chosen.** `dotllm serve <base> --variant abliterated:atomicchat-lora`, a request/`/v1/models/load` naming the variant id, or a model
+  profile whose `variant` is the entry. `POST /v1/models/pull` with such a variant downloads the adapter, then the stock base, and completes when both
+  match their pins; the job reports `adapter_path` and `adapter_sha256`. `GET /v1/models/variants` shows an `adapter` object (pin, scale, `model_id`).
+- **Listings.** `GET /v1/models` adds `variant_adapter` (`repo/file` of the adapter) beside `variant`; `GET /v1/models/available` lists the pair as one row
+  (`variant_adapter` set, `full_path` = the stock base, load it by `model_id`, never by path) and hides the adapter GGUF itself; `/api/tags` lists it under
+  its own id. The sidecar sits on the **adapter** (`kind: "adapter"`, `scale`, `applies_to`); the stock base never gets one, so it keeps listing as stock.
+  The stock base's verification is cached beside it as `<file>.dotllm-verified.json` (sha256 + length + write time; the file is hashed again when its length or write time changed). The adapter itself is small and is hashed on every resolve.
 
 ## Custom models: `model add`, profiles (Modelfile equivalent), `ps` / `stop` (#716)
 

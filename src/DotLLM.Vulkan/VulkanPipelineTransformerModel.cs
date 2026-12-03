@@ -180,6 +180,13 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
     }
 
     /// <inheritdoc/>
+    /// <remarks>Stage 1 runs the LM head, so its row limit is the pipeline's (#2030).</remarks>
+    public int MaxAllRowLogitsLength => _stage1.MaxAllRowLogitsLength;
+
+    /// <inheritdoc/>
+    public bool TrySetAllRowLogitsLimit(int maxSeqLen) => _stage1.TrySetAllRowLogitsLimit(maxSeqLen);
+
+    /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
         => Forward(tokenIds, positions, deviceId, kvCache: null);
 
@@ -228,6 +235,10 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
         ArgumentNullException.ThrowIfNull(requests);
         int n = requests.Count;
         if (n == 0) return [];
+        // The two-device pipeline has no LoRA path (#2108): refuse up front instead of running the base model.
+        for (int i = 0; i < n; i++)
+            if (requests[i].Adapter is not null)
+                throw new DotLLM.Core.Lora.LoraNotSupportedException(typeof(VulkanPipelineTransformerModel));
         var results = new ITensor[n];
         if (n == 1)
         {

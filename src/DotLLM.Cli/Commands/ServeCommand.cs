@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using DotLLM.Engine;
+using DotLLM.HuggingFace;
 using DotLLM.Server;
 using Spectre.Console;
 using Spectre.Console.Cli;
@@ -108,6 +109,11 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
         [CommandOption("--quant|-q")]
         [Description("Quantization filter when multiple GGUF files exist (e.g., Q4_K_M, Q8_0).")]
         public string? Quant { get; set; }
+
+        /// <summary>Model variant tag (#2105).</summary>
+        [CommandOption("--variant")]
+        [Description("Serve a variant of the base model from the variants index (e.g. 'abliterated'; 'abliterated:kelsey' picks a producer) instead of stock. The model argument is then the BASE repo, optionally 'owner/repo:quant'. The pinned file is downloaded if missing and its sha256 is verified. A variant the index lacks is an error, never a fallback to stock. A model profile's 'variant' does the same per model. See 'dotllm model variants'.")]
+        public string? Variant { get; set; }
 
         /// <summary>KV-cache key quantization type.</summary>
         [CommandOption("--cache-type-k")]
@@ -225,6 +231,12 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
                      "directory and the one above it (a head that does not fit the device is declined with a startup message and serving continues without it).")]
         public string? MtpHead { get; set; }
 
+        /// <summary>Inkling 2 DSpark drafter GGUF (issue #2039).</summary>
+        [CommandOption("--dspark")]
+        [Description("Path of the Inkling 2 DSpark drafter GGUF (dspark-Inkling-2-Mini-Q8_0.gguf). It takes the MTP slot behind the adaptive gate. Default: a dspark-*.gguf beside the model is auto-attached " +
+                     "(an environment switch opts it out, see the environment table); an explicit path that cannot be attached refuses to start, an auto-detected one is logged and ignored.")]
+        public string? DSpark { get; set; }
+
         /// <summary>DFlash / DFlash2 drafter GGUF (issue #1175).</summary>
         [CommandOption("--dflash")]
         [Description("Path of a DFlash / DFlash2 drafter GGUF (arch 'dflash'). It takes the MTP slot; qwen35 targets on CPU, CUDA or Vulkan (drafter on the CPU).")]
@@ -271,6 +283,32 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
         [Description("Maximum messages accepted per chat request on /v1/chat/completions and /v1/messages. Default 8192; 0 = unlimited. " +
                      "Falls back to the DOTLLM_MAX_MESSAGES environment variable; the flag wins. The prompt-length-vs-context check still applies.")]
         public int? MaxMessages { get; set; }
+
+        /// <summary>Image input: most images per request (#2035).</summary>
+        [CommandOption("--max-images")]
+        [Description("Image input (vision models): most images one chat request may carry. Default 16. Falls back to DOTLLM_IMAGE_MAX_IMAGES; the flag wins.")]
+        public int? MaxImages { get; set; }
+
+        /// <summary>Image input: decoded pixels per request (#2035).</summary>
+        [CommandOption("--max-request-image-pixels")]
+        [Description("Image input: most decoded pixels all images of one request may hold. Default 67108864 (2^26). Falls back to DOTLLM_IMAGE_MAX_REQUEST_PIXELS.")]
+        public long? MaxRequestImagePixels { get; set; }
+
+        /// <summary>Image input: decoded pixels per image (#2035).</summary>
+        [CommandOption("--max-image-pixels")]
+        [Description("Image input: most decoded pixels in one image. Default 33554432 (2^25, 8K UHD fits). Falls back to DOTLLM_IMAGE_MAX_PIXELS.")]
+        public long? MaxImagePixels { get; set; }
+
+        /// <summary>Image input: longest side (#2035).</summary>
+        [CommandOption("--max-image-side")]
+        [Description("Image input: longest accepted image side in pixels. Default 65536. Falls back to DOTLLM_IMAGE_MAX_SIDE.")]
+        public int? MaxImageSide { get; set; }
+
+        /// <summary>Image input: policy for an image over the model's image-token limit (#2035).</summary>
+        [CommandOption("--image-over-limit")]
+        [Description("Image input: what to do with an image that needs more image tokens than the model allows (4096 for Inkling 2 and Bonsai 2.5). " +
+                     "'refuse' (default) answers 400; 'downscale' resizes it to fit with a bicubic filter, as llama.cpp does. Falls back to DOTLLM_IMAGE_OVER_LIMIT.")]
+        public string? ImageOverLimit { get; set; }
 
         /// <summary>Download a missing Hugging Face model when a request or load names one.</summary>
         [CommandOption("--auto-pull")]
@@ -418,6 +456,16 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
         [Description("RoPE scaling override: 'none', 'linear', 'yarn', 'ntk', 'dynamic'. Overrides the GGUF-derived value.")]
         public string? RopeScaling { get; set; }
 
+        /// <summary>Apply the saved tuning result (#1902).</summary>
+        [CommandOption("--auto")]
+        [Description(DotLLM.Cli.Helpers.AutoCli.Help)]
+        public bool Auto { get; set; }
+
+        /// <summary>Profile looked up by <c>--auto</c>.</summary>
+        [CommandOption("--auto-profile <NAME>")]
+        [Description(DotLLM.Cli.Helpers.AutoCli.ProfileHelp)]
+        public string? AutoProfile { get; set; }
+
         [CommandOption("--rope-freq-base")]
         [Description("RoPE base frequency (theta) override. Overrides the GGUF-derived value.")]
         public float? RopeFreqBase { get; set; }
@@ -514,6 +562,11 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
         public int RateLimitConcurrency { get; set; }
     }
 
+    /// <summary>The image limits of a <c>serve</c> invocation: the flags, else <c>DOTLLM_IMAGE_*</c>, else the defaults. Throws <see cref="ArgumentException"/> on a malformed value.</summary>
+    internal static DotLLM.Core.Vision.ImageLimits ResolveImageLimits(Settings settings, Func<string, string?>? env = null)
+        => DotLLM.Core.Vision.ImageLimits.Resolve(settings.MaxImages, settings.MaxRequestImagePixels, settings.MaxImagePixels, settings.MaxImageSide,
+            settings.ImageOverLimit, env);
+
     /// <summary>
     /// The <see cref="ServerOptions"/> a <c>serve</c> invocation runs with, from its parsed settings (pure, so a test can check what
     /// reaches the server, e.g. that an omitted <c>--prefill-chunk-size</c> stays null so the backend default applies, #1862).
@@ -525,6 +578,7 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
         => new ServerOptions
         {
             MaxMessages = maxMessages,
+            ImageLimits = ResolveImageLimits(settings),
             Model = settings.Model ?? "",
             ExpectedConcurrency = settings.ExpectedConcurrency,
             AutoPull = settings.AutoPull,
@@ -556,6 +610,7 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
             MtpExplicit = settings.Mtp && !settings.NoMtp,
             MtpHeadPath = settings.MtpHead,
             DFlashPath = settings.DFlash,
+            DSparkPath = settings.DSpark,
             ReasoningFormat = DotLLM.Tokenizers.Reasoning.ReasoningFormats.Parse(settings.ReasoningFormat),
             ReasoningBudget = Math.Max(-1, settings.ReasoningBudget),
             ReasoningBudgetMessage = settings.ReasoningBudgetMessage,
@@ -619,7 +674,90 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
         };
     }
 
+    /// <summary>
+    /// <see cref="BuildServerOptions"/> after applying the saved tuning result when <c>--auto</c> was given (#1902). With no <c>--auto</c>, or no
+    /// resolved model path, it is exactly <see cref="BuildServerOptions"/>. The one place <c>serve</c> consults the store.
+    /// </summary>
+    /// <param name="settings">The parsed settings; mutated with what the saved result chose.</param>
+    /// <param name="maxMessages">The resolved <c>--max-messages</c> cap.</param>
+    /// <param name="resolvedPath">The resolved model file, or null when none was given at startup.</param>
+    /// <returns>The options, with <see cref="ServerOptions.SettingSources"/> filled under <c>--auto</c>.</returns>
+    internal static ServerOptions BuildServerOptionsAuto(Settings settings, int? maxMessages, string? resolvedPath)
+    {
+        DotLLM.Server.Tuning.AutoApplied? applied = null;
+        if (settings.Auto && resolvedPath is not null)
+        {
+            applied = DotLLM.Cli.Helpers.AutoCli.Resolve(DotLLM.Server.Tuning.AutoCommand.Serve, settings.Model ?? "", resolvedPath,
+                settings.Device, settings.AutoProfile, settings.CtxSize is > 0 ? settings.CtxSize.Value : 0, DotLLM.Cli.Helpers.AutoCli.ServeSupported,
+                json: false, settings.TensorOverlay, settings.TernaryAdapterPaths, settings.MtpHead, settings.DFlash);
+            if (applied is not null) ApplyAuto(settings, applied.Applied);
+        }
+        var options = BuildServerOptions(settings, maxMessages);
+        return applied is null
+            ? options
+            : options with
+            {
+                AutoProfile = string.IsNullOrWhiteSpace(settings.AutoProfile) ? DotLLM.Server.Tuning.AutoEntry.DefaultProfile : settings.AutoProfile,
+                SettingSources = DotLLM.Cli.Helpers.AutoCli.SourceMap(applied),
+            };
+    }
+
+    /// <summary>Copies the settings a saved tuning result chose onto <paramref name="s"/>. A null member keeps the flag or default.</summary>
+    internal static void ApplyAuto(Settings s, DotLLM.Server.Tuning.TunedSettings t)
+    {
+        if (t.Device is not null) s.Device = t.Device;
+        if (t.GpuLayers is not null) s.GpuLayers = t.GpuLayers;
+        if (t.MoeOffload is not null) s.MoeOffload = t.MoeOffload;
+        if (t.MoeCacheMib is not null) s.MoeCacheMib = t.MoeCacheMib.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (t.NCpuMoe is not null) s.NCpuMoe = t.NCpuMoe;
+        if (t.CacheTypeK is not null) s.CacheTypeK = t.CacheTypeK;
+        if (t.CacheTypeV is not null) s.CacheTypeV = t.CacheTypeV;
+        if (t.Paged is not null) s.NoPaged = !t.Paged.Value;
+        if (t.PrefillChunkSize is not null) s.PrefillChunkSize = t.PrefillChunkSize;
+        if (t.MtpEnabled is not null) s.NoMtp = !t.MtpEnabled.Value;
+        if (t.SpeculativeK is not null) s.SpeculativeK = t.SpeculativeK.Value;
+        if (t.Threads is not null) s.Threads = t.Threads.Value;
+        if (t.DecodeThreads is not null) s.DecodeThreads = t.DecodeThreads.Value;
+        if (t.ExpectedConcurrency is not null) s.ExpectedConcurrency = t.ExpectedConcurrency.Value;
+        if (t.ContextSize is not null) s.CtxSize = t.ContextSize;
+    }
+
     /// <inheritdoc/>
+    /// <summary>
+    /// For <c>serve --variant</c> (#2105) the model is served under its own file id: <see cref="ServerOptions.Model"/> (the name a request may
+    /// use to mean "the model this server was started with") becomes that id instead of the BASE reference, so a request for the base
+    /// (stock) is not answered by the variant. Without a variant the options are returned unchanged.
+    /// </summary>
+    /// <param name="options">The options with <see cref="ServerOptions.ModelId"/> already set.</param>
+    /// <param name="variant">The <c>--variant</c> value.</param>
+    internal static ServerOptions WithVariantIdentity(ServerOptions options, string? variant) =>
+        string.IsNullOrWhiteSpace(variant) ? options : options with { Model = options.ModelId, Quant = null };
+
+    /// <summary>
+    /// The options of a model served as a "base + LoRA adapter" variant (#2111): its own id (never the stock base's), the adapter file, its default
+    /// scale, and the variant spec for listings.
+    /// </summary>
+    /// <param name="options">The options with the stock identity already set.</param>
+    /// <param name="variant">The resolved adapter variant.</param>
+    internal static ServerOptions WithAdapterVariant(ServerOptions options, ResolvedVariant variant)
+    {
+        string id = variant.ModelId;
+        return options with
+        {
+            ModelId = id, Model = id, Quant = null,
+            VariantAdapterPath = variant.AdapterPath, VariantAdapterScale = variant.AdapterScale, VariantSpec = variant.Entry.Spec,
+        };
+    }
+
+    /// <summary>Resolves the model file to serve (the variant's verified file(s) with <c>--variant</c>); null after printing the failure.</summary>
+    private static string? ResolveServeModel(Settings settings, ref ResolvedVariant? variant)
+    {
+        if (string.IsNullOrWhiteSpace(settings.Variant))
+            return GgufFileResolver.Resolve(settings.Model!, settings.Quant, allowPull: true);
+        variant = GgufFileResolver.ResolveVariantFull(settings.Model!, settings.Quant, settings.Variant, allowPull: true);
+        return variant?.ModelPath;
+    }
+
     public override async Task<int> ExecuteAsync(CommandContext context, Settings settings)
     {
         // Timestamp every "[dotllm] ..." line from here on, startup load included (#1021).
@@ -656,6 +794,7 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
         {
             maxMessages = ServerOptions.ResolveMaxMessages(
                 settings.MaxMessages, Environment.GetEnvironmentVariable(ServerOptions.MaxMessagesEnvVar));
+            _ = ResolveImageLimits(settings);   // a malformed --max-images / DOTLLM_IMAGE_* value fails here, not at the first image request
         }
         catch (ArgumentException ex)
         {
@@ -663,7 +802,26 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
             return 1;
         }
 
-        var serverOptions = BuildServerOptions(settings, maxMessages);
+        if (!string.IsNullOrWhiteSpace(settings.Variant) && string.IsNullOrEmpty(settings.Model))
+        {
+            AnsiConsole.MarkupLine("[red]--variant needs the base model to serve: dotllm serve owner/repo --variant TAG (optionally owner/repo:QUANT).[/]");
+            return 1;
+        }
+
+        // --auto (#1902): resolve the model first so its saved tuning result can be looked up before anything loads. Without --auto this is
+        // skipped entirely, so nothing below changes.
+        string? autoResolvedPath = null;
+        ResolvedVariant? resolvedVariant = null;   // set when --variant resolved (whole file or base + adapter)
+        if (settings.Auto && !string.IsNullOrEmpty(settings.Model))
+        {
+            autoResolvedPath = ResolveServeModel(settings, ref resolvedVariant);
+            if (autoResolvedPath is null)
+                return 1;
+        }
+        else if (settings.Auto)
+            AnsiConsole.MarkupLine("[yellow]auto: no model given at startup, so there is nothing to look up; running the defaults[/]");
+
+        var serverOptions = BuildServerOptionsAuto(settings, maxMessages, autoResolvedPath);
 
         // --chunk-store-write: own the store BEFORE the model loads, so a second writer on the same directory fails in
         // seconds rather than after loading (and holding) a whole model; the writer started later uses this claim.
@@ -682,13 +840,20 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
         if (!string.IsNullOrEmpty(settings.Model))
         {
             // Resolve and load model
-            var resolvedPath = GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true);
+            var resolvedPath = autoResolvedPath ?? ResolveServeModel(settings, ref resolvedVariant);
             if (resolvedPath is null)
                 return 1;
 
             // The stable id of this file (#1021): owner/repo/rel for a store file, the full path for a file outside the stores - the same
             // key a later load/request of it produces, and never a bare stem a client could persist and later see resolve elsewhere.
             serverOptions = serverOptions with { ModelId = ServerStartup.ModelIdFor(settings.Model, resolvedPath) };
+            // A variant is served under its own file id, never under the base name: a request for the base model (stock) must not be
+            // answered by the variant just because the server was started with the base reference (#2105).
+            serverOptions = WithVariantIdentity(serverOptions, settings.Variant);
+            // A "base + LoRA adapter" variant (#2111) is served under its OWN id (the stock base's id plus the variant suffix) with the adapter bound to
+            // the loaded model; the plain base id still means the stock file.
+            if (resolvedVariant is { AdapterPath: not null } av)
+                serverOptions = WithAdapterVariant(serverOptions, av);
 
             try
             {

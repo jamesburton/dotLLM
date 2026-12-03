@@ -36,6 +36,22 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         [Description("Input prompt for generation. Required unless --prompt-file is given.")]
         public string? Prompt { get; set; }
 
+        [CommandOption("--image")]
+        [Description("Image file (PNG or binary PPM) to include in the prompt; repeatable. Needs a vision model (Inkling 2 or Bonsai 2.5) and its mmproj GGUF " +
+                     "(--mmproj, or an *mmproj*.gguf next to the model). The prompt is wrapped as one user turn: the images first, then the text.")]
+        public string[] Images { get; set; } = Array.Empty<string>();
+
+        [CommandOption("--image-over-limit")]
+        [Description("What to do with an --image that needs more image tokens than the model allows (4096 for Inkling 2 and Bonsai 2.5): 'refuse' (default) stops with an error; " +
+                     "'downscale' resizes it to fit with a bicubic filter, as llama.cpp does. Default: refuse. Falls back to DOTLLM_IMAGE_OVER_LIMIT. " +
+                     "The other image bounds are the DOTLLM_IMAGE_* variables (docs/CLI.md).")]
+        public string? ImageOverLimit { get; set; }
+
+        /// <summary>Vision projector GGUF for <c>--image</c>.</summary>
+        [CommandOption("--mmproj")]
+        [Description("Vision projector GGUF (mmproj) for --image. Default: the first *mmproj*.gguf in the model's directory.")]
+        public string? Mmproj { get; set; }
+
         [CommandOption("--prompt-file")]
         [Description("Read the prompt from a file instead of --prompt. " +
                      "A single trailing newline is stripped. Mutually exclusive with --prompt.")]
@@ -242,6 +258,10 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         [Description("Quantization filter when multiple GGUF files exist (e.g., Q4_K_M, Q8_0).")]
         public string? Quant { get; set; }
 
+        [CommandOption("--variant")]
+        [Description("Run a variant of the base model from the variants index (e.g. 'abliterated'; 'abliterated:kelsey' picks a producer) instead of stock. <model> is then the BASE repo, optionally 'owner/repo:quant'. The pinned file is downloaded if missing and its sha256 is verified. A variant the index lacks is an error, never a fallback to stock. See 'dotllm model variants'.")]
+        public string? Variant { get; set; }
+
         [CommandOption("--json")]
         [Description("Output result as a single JSON object (suppresses all formatted output).")]
         [DefaultValue(false)]
@@ -356,6 +376,13 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                      "Ignored for models whose GGUF embeds the head.")]
         public string? MtpHead { get; set; }
 
+        /// <summary>Inkling 2 DSpark drafter GGUF (issue #2039).</summary>
+        [CommandOption("--dspark")]
+        [Description("Path of the Inkling 2 DSpark drafter GGUF (dspark-Inkling-2-Mini-Q8_0.gguf, unsloth/Inkling-2-Mini-GGUF). It takes the MTP slot: drafts are verified by the " +
+                     "MTP speculative decoder behind the adaptive gate, greedy output is identical to plain decode. Default: a dspark-*.gguf beside the model is auto-attached " +
+                     "(an environment switch opts it out, see the environment table); an explicit path that cannot be attached stops the run, an auto-detected one is logged and ignored. inkling2 models on the CPU and on Vulkan (on Vulkan an auto-detected drafter attaches lazily above `DOTLLM_DSPARK_MIN_CONTEXT` tokens; an explicit path is always on).")]
+        public string? DSpark { get; set; }
+
         /// <summary>DFlash / DFlash2 block-diffusion drafter GGUF (issue #1175).</summary>
         [CommandOption("--dflash")]
         [Description("Path of a DFlash / DFlash2 drafter GGUF (arch 'dflash', e.g. z-lab/Qwen3.8-27B-DFlash2-GGUF). It takes the MTP slot: drafts are verified by the " +
@@ -394,6 +421,53 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         [CommandOption(DotLLM.Cli.Helpers.TensorOverlayCli.SkipHashOption)]
         [Description(DotLLM.Cli.Helpers.TensorOverlayCli.SkipHashHelp)]
         public bool OverlaySkipBaseHash { get; set; }
+
+        /// <summary>Apply the saved tuning result (#1902).</summary>
+        [CommandOption("--auto")]
+        [Description(DotLLM.Cli.Helpers.AutoCli.Help)]
+        public bool Auto { get; set; }
+
+        /// <summary>Profile looked up by <c>--auto</c>.</summary>
+        [CommandOption("--auto-profile <NAME>")]
+        [Description(DotLLM.Cli.Helpers.AutoCli.ProfileHelp)]
+        public string? AutoProfile { get; set; }
+    }
+
+    /// <summary>Copies the settings a saved tuning result chose onto <paramref name="s"/>. A null member keeps the flag or default.</summary>
+    /// <summary>
+    /// Upper bound on the context a run fills, for <c>--auto</c> admission (#1902): the prompt's UTF-8 byte count (byte-level BPE and
+    /// byte-fallback SentencePiece never emit more tokens than bytes) plus <c>--max-tokens</c> plus 256 for BOS and a chat template.
+    /// 0 (unknown, so not admitted) when the prompt cannot be sized.
+    /// </summary>
+    internal static int RunContextBound(Settings s)
+    {
+        long promptBytes;
+        try
+        {
+            if (s.Prompt is not null) promptBytes = System.Text.Encoding.UTF8.GetByteCount(s.Prompt);
+            else if (s.PromptFile is not null && File.Exists(s.PromptFile)) promptBytes = new FileInfo(s.PromptFile).Length;
+            else return 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 0; }
+        long bound = promptBytes + Math.Max(0, s.MaxTokens) + 256;
+        return bound > int.MaxValue ? 0 : (int)bound;
+    }
+
+    internal static void ApplyAuto(Settings s, DotLLM.Server.Tuning.TunedSettings t)
+    {
+        if (t.Device is not null) s.Device = t.Device;
+        if (t.GpuLayers is not null) s.GpuLayers = t.GpuLayers;
+        if (t.MoeOffload is not null) s.MoeOffload = t.MoeOffload;
+        if (t.MoeCacheMib is not null) s.MoeCacheMib = t.MoeCacheMib.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (t.NCpuMoe is not null) s.NCpuMoe = t.NCpuMoe;
+        if (t.CacheTypeK is not null) s.CacheTypeK = t.CacheTypeK;
+        if (t.CacheTypeV is not null) s.CacheTypeV = t.CacheTypeV;
+        if (t.Paged is not null) s.Paged = t.Paged.Value;
+        if (t.PrefillChunkSize is not null) s.PrefillChunkSize = t.PrefillChunkSize.Value;
+        if (t.MtpEnabled is not null) s.NoMtp = !t.MtpEnabled.Value;
+        if (t.SpeculativeK is not null) s.SpeculativeK = t.SpeculativeK.Value;
+        if (t.Threads is not null) s.Threads = t.Threads.Value;
+        if (t.DecodeThreads is not null) s.DecodeThreads = t.DecodeThreads.Value;
     }
 
     public override async Task<int> ExecuteAsync(CommandContext context, Settings settings)
@@ -416,6 +490,23 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         {
             DeviceCli.PrintError(deviceError, settings.Json);
             return 1;
+        }
+
+        // --auto (#1902): resolve the model first so its saved tuning result can be looked up, then apply it BEFORE the flag checks below,
+        // so what --auto chose is validated like any flag. Without --auto this is skipped and the order is unchanged.
+        string? hfDir = null;
+        string? resolvedPath = null;
+        string? variantAdapterSpec = null;   // "path=scale" of a base + LoRA adapter variant (#2111); runs through the --lora machinery
+        if (settings.Auto)
+        {
+            hfDir = string.IsNullOrWhiteSpace(settings.Variant) ? TryResolveHfDirectory(settings.Model) : null;
+            resolvedPath = hfDir ?? ResolveModelFile(settings, out variantAdapterSpec);
+            if (resolvedPath is null)
+                return 1;
+            var applied = DotLLM.Cli.Helpers.AutoCli.Resolve(DotLLM.Server.Tuning.AutoCommand.Run, settings.Model, resolvedPath, settings.Device,
+                settings.AutoProfile, settings.CtxSize ?? RunContextBound(settings), DotLLM.Cli.Helpers.AutoCli.RunChatSupported, settings.Json, settings.TensorOverlay,
+                settings.TernaryAdapterPaths, settings.MtpHead, settings.DFlash);
+            if (applied is not null) ApplyAuto(settings, applied.Applied);
         }
         if (MoeOffloadCli.Validate(settings.MoeValues) is { } moeError)
         {
@@ -442,19 +533,20 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         // HuggingFace safetensors directory? (config.json + *.safetensors /
         // model.safetensors.index.json). Auto-detected; loads via the
         // safetensors path instead of GGUF. The GGUF path is unchanged.
-        string? hfDir = TryResolveHfDirectory(settings.Model);
-
-        string resolvedPath;
-        if (hfDir is not null)
+        if (resolvedPath is null)
         {
-            resolvedPath = hfDir;
-        }
-        else
-        {
-            var ggufPath = GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true);
-            if (ggufPath is null)
-                return 1;
-            resolvedPath = ggufPath;
+            hfDir = string.IsNullOrWhiteSpace(settings.Variant) ? TryResolveHfDirectory(settings.Model) : null;
+            if (hfDir is not null)
+            {
+                resolvedPath = hfDir;
+            }
+            else
+            {
+                var ggufPath = ResolveModelFile(settings, out variantAdapterSpec);
+                if (ggufPath is null)
+                    return 1;
+                resolvedPath = ggufPath;
+            }
         }
 
         string? mtpHeadPath = null;
@@ -515,6 +607,20 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     throw new NotSupportedException($"--dflash: {model.GetType().Name} cannot drive a DFlash drafter (qwen35 targets on CPU, CUDA or Vulkan only for now).");
                 dflashTarget.AttachDFlashDrafter(settings.DFlash);
             }
+            else if (!settings.NoMtp && (settings.DSpark is not null || model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost))
+            {
+                // Inkling 2 DSpark drafter (#2039): explicit --dspark is fatal on failure, an auto-detected sibling is logged and ignored.
+                try
+                {
+                    mtpHeadPath = DotLLM.Models.Architectures.DSpark.Inkling2DSparkResolver.TryAttach(model, resolvedPath, settings.DSpark);
+                    if (mtpHeadPath is not null && model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost { DeferredDrafter: { } deferred })
+                        Console.Error.WriteLine($"[dspark] drafter {Path.GetFileName(mtpHeadPath)} found; it attaches only when prompt + max tokens reach {(deferred.MinContext == int.MaxValue ? "never (opt-in with --dspark)" : deferred.MinContext + " tokens")} (DOTLLM_DSPARK_MIN_CONTEXT).");
+                }
+                catch (Exception ex) when (settings.DSpark is null)
+                {
+                    Console.Error.WriteLine($"WARNING: DSpark drafter not attached ({ex.GetType().Name}: {ex.Message}); decoding without speculation.");
+                }
+            }
             else if (!settings.NoMtp)
             {
                 // qwen4exp ships its MTP draft head as a separate GGUF (#820): attach the explicit or auto-detected sibling.
@@ -523,7 +629,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     mtpHeadPath = DotLLM.Models.Architectures.Qwen4ExpMtpHeadResolver.TryAttach(model, resolvedPath, settings.MtpHead,
                         trunkBytes: model is DotLLM.Core.Models.IMtpHeadAttachable ? DotLLM.HuggingFace.ModelResolver.FileLength(resolvedPath) : -1);
                 }
-                catch (Exception ex) when (ex is not FileNotFoundException && (settings.MtpHead is null || ex is NotSupportedException))
+                catch (Exception ex) when (settings.MtpHead is null || ex is NotSupportedException)   // auto-detected: never fatal; explicit: only 'this model cannot take one' is
                 {
                     // An auto-detected head that cannot be attached (device memory, a mismatched file) must not take the run down: plain decode works.
                     Console.Error.WriteLine($"WARNING: MTP head not attached ({ex.GetType().Name}: {ex.Message}); decoding without speculation.");
@@ -605,14 +711,27 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         ILoraAdapter? compositeAdapter = null;
         ILoraAdapter? loraAdapter = null;
 
-        if (settings.LoraPaths.Length > 0)
+        // A "base + adapter" variant (#2111) is applied through the same path as --lora (runtime, never merged), first in the stack.
+        string[] loraSpecs = variantAdapterSpec is null ? settings.LoraPaths : [variantAdapterSpec, .. settings.LoraPaths];
+
+        // #2108: a model that does not apply adapters (e.g. a hybrid --gpu-layers N split, Mamba/NemotronH, the pipeline models) is refused
+        // up front with a one-line error, before any adapter file is read. It used to fail inside the first forward with a stack trace.
+        // Based on loraSpecs (not settings.LoraPaths) so an adapter VARIANT is covered too.
+        if (loraSpecs.Length > 0 && !model.SupportsRuntimeLora)
         {
-            var stack = new List<(ILoraAdapter adapter, float weight)>(settings.LoraPaths.Length);
-            for (int i = 0; i < settings.LoraPaths.Length; i++)
+            Console.Error.WriteLine($"--lora: {new LoraNotSupportedException(model.GetType()).Message}");
+            model.Dispose(); gguf?.Dispose(); safetensorsSource?.Dispose();
+            return 1;
+        }
+
+        if (loraSpecs.Length > 0)
+        {
+            var stack = new List<(ILoraAdapter adapter, float weight)>(loraSpecs.Length);
+            for (int i = 0; i < loraSpecs.Length; i++)
             {
-                var (path, weight) = LoraSpec.Parse(settings.LoraPaths[i]);
+                var (path, weight) = LoraSpec.Parse(loraSpecs[i]);
                 string adapterName = $"cli[{i}]";
-                var inner = PeftAdapterLoader.LoadFromDirectory(adapterName, path, config);
+                var inner = GgufLoraAdapterLoader.LoadAny(adapterName, path, config);
                 innerAdapters.Add(inner);
                 if (!inner.IsCompatible(config))
                     throw new InvalidOperationException(
@@ -622,8 +741,8 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
 
             if (stack.Count == 1)
             {
-                // Single adapter: pass directly; avoids the F32-only composer constraint.
-                loraAdapter = stack[0].adapter;
+                // Single adapter: pass directly (avoids the F32-only composer constraint); a path=weight spec scales it at the application point.
+                loraAdapter = stack[0].weight == 1f ? stack[0].adapter : new ScaledLoraAdapter(stack[0].adapter, stack[0].weight);
             }
             else
             {
@@ -631,6 +750,16 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 compositeAdapter = LoraComposer.Compose(stack, config);
                 loraAdapter = compositeAdapter;
             }
+        }
+        // #2108: adapter-level admission (sites / shapes the model cannot apply whole): one line before any prefill, no stack trace.
+        try { LoraAdmission.EnsureSupported(model, loraAdapter); }
+        catch (LoraNotSupportedException ex)
+        {
+            Console.Error.WriteLine($"--lora: {ex.Message}");
+            foreach (var inner in innerAdapters) inner.Dispose();
+            compositeAdapter?.Dispose();
+            model.Dispose(); gguf?.Dispose(); safetensorsSource?.Dispose();
+            return 1;
         }
 
         // Ternary residual adapter(s) (#1616, #1711): attached through the shared TernaryAdapterAttach (CPU hook or Vulkan device modifier);
@@ -688,6 +817,54 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         }
         var toolChoice = ChatCommand.ParseToolChoice(settings.ToolChoiceStr, tools);
 
+        // Image input (#2035): encode the images, wrap the prompt as one chat turn of content parts (images first, then the text) through
+        // the model's own template; the engine widens each rendered placeholder to the image's token count.
+        List<DotLLM.Core.Vision.ImageEmbeddings>? imageEmbeddings = null;
+        if (settings.Images.Length > 0)
+        {
+            try
+            {
+                if (model is DotLLM.Core.Vision.IImageInputModel imageCapable) imageCapable.EnsureImagesSupported();   // before the encode
+                if (model is not DotLLM.Core.Vision.IImageInputModel)
+                    throw new NotSupportedException($"--image: the {config.Architecture} model does not accept image input (supported: Inkling 2 and Bonsai 2.5 / Qwen3.5+ hybrid with a Qwen3-VL mmproj).");
+                if (gguf is null) throw new NotSupportedException("--image needs a GGUF model with an embedded chat template.");
+                // A LoRA adapter rides the image prefill (#2097) on a model that applies it there; any other model would silently run the base model: refuse, as the server does.
+                if (loraAdapter is not null && model is not DotLLM.Core.Vision.IImageInputModel { SupportsImageLora: true })
+                    throw new NotSupportedException($"--image cannot be combined with --lora on the {config.Architecture} model: its image prefill does not apply the adapter.");
+                var imageLimits = DotLLM.Core.Vision.ImageLimits.Resolve(overLimit: settings.ImageOverLimit);
+                if (settings.Images.Length > imageLimits.MaxImagesPerRequest)
+                    throw new NotSupportedException($"--image: {settings.Images.Length} images given, at most {imageLimits.MaxImagesPerRequest} are accepted (DOTLLM_IMAGE_MAX_IMAGES).");
+                string? mmproj = settings.Mmproj ?? DotLLM.Models.Vision.VisionSupport.FindMmproj(resolvedPath!);
+                if (mmproj is null || !File.Exists(mmproj))
+                    throw new FileNotFoundException("--image: no vision projector found; pass --mmproj <mmproj-*.gguf> (or place it next to the model).");
+                var parts = new List<ChatContentPart>();
+                imageEmbeddings = new List<DotLLM.Core.Vision.ImageEmbeddings>();
+                using (var encoder = DotLLM.Models.Vision.VisionSupport.LoadEncoderForChecked(model, mmproj, threadingInfo, imageLimits.OverLimit))
+                {
+                    foreach (string path in settings.Images)
+                    {
+                        var img = DotLLM.Models.Vision.ImageDecoder.Load(path, imageLimits);
+                        imageEmbeddings.Add(encoder.Encode(img));
+                        parts.Add(new ChatContentPart { Type = "image_url", ImageUrl = "file:" + Path.GetFileName(path) });
+                    }
+                }
+                parts.Add(new ChatContentPart { Type = "text", Text = prompt });
+                var imageTemplate = GgufChatTemplateFactory.TryCreate(gguf.Metadata, tokenizer, config.Architecture)
+                    ?? throw new NotSupportedException("--image: the model has no chat template that can place images.");
+                effectivePrompt = imageTemplate.Apply(
+                    new List<ChatMessage> { new() { Role = "user", Content = prompt, ContentParts = parts } },
+                    new ChatTemplateOptions { AddGenerationPrompt = true });
+            }
+            catch (Exception ex) when (ex is NotSupportedException or FileNotFoundException or InvalidDataException or IOException or ArgumentException)
+            {
+                if (settings.Json) Console.Error.WriteLine($"Error: {ex.Message}");
+                else AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]");
+                if (imageEmbeddings is not null) foreach (var e in imageEmbeddings) e.Dispose();
+                model.Dispose(); gguf?.Dispose(); safetensorsSource?.Dispose();
+                return 1;
+            }
+        }
+
         // Build inference options from CLI flags
         var responseFormat = settings.ResponseFormat.ToLowerInvariant() switch
         {
@@ -736,7 +913,10 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             MaxTokens = settings.MaxTokens,
             Seed = settings.Seed,
             ResponseFormat = responseFormat,
-            Threading = threadingInfo
+            Threading = threadingInfo,
+            Images = imageEmbeddings,
+            ImagePlaceholderTokenId = imageEmbeddings is null ? null : tokenizer.Encode(DotLLM.Models.Vision.VisionSupport.ImagePlaceholderText(config.Architecture)) is { Length: 1 } ph ? ph[0]
+                : throw new InvalidOperationException("the tokenizer does not map the image placeholder to a single token")
         };
 
         if (!settings.Json)
@@ -895,6 +1075,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
 
             // Load speculative draft model if requested
             IModel? draftModel = null;
+            Func<ModelConfig, int, DotLLM.Core.Attention.IKvCache>? draftKvFactory = null;
             GgufFile? draftGguf = null;
             if (!string.IsNullOrEmpty(settings.SpeculativeModel))
             {
@@ -920,25 +1101,37 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     return 1;
                 }
 
-                draftModel = TransformerModel.LoadFromGguf(draftGguf, draftConfig,
-                    new ThreadingConfig(settings.Threads, settings.DecodeThreads));
+                // #2064: the draft goes on the target's device; a target that cannot verify drafts loads none.
+                var draft = DotLLM.Server.DraftModelLoader.Load(model, deviceOutcome.Resolved, draftGguf, draftConfig, settings.SpeculativeK,
+                    new ThreadingConfig(settings.Threads, settings.DecodeThreads),
+                    message =>
+                    {
+                        if (settings.Json) Console.Error.WriteLine($"WARNING: {message}");
+                        else AnsiConsole.MarkupLine($"[yellow]WARNING: {Markup.Escape(message)}[/]");
+                    });
+                draftModel = draft?.Model;
+                draftKvFactory = draft?.KvCacheFactory;
 
-                if (!settings.Json)
-                    AnsiConsole.MarkupLine($"[dim]Speculative decoding: K={settings.SpeculativeK}, draft={System.IO.Path.GetFileName(draftPath)}[/]");
+                if (draft is not null && !settings.Json)
+                    AnsiConsole.MarkupLine($"[dim]Speculative decoding: K={settings.SpeculativeK}, draft={System.IO.Path.GetFileName(draftPath)} on {draft.Device}[/]");
 
-                if (settings.LoraPaths.Length > 0)
+                if (loraSpecs.Length > 0)
                 {
-                    const string specLoraWarning = "WARNING: --lora with speculative decoding does not adapt the draft model; acceptance rates may degrade.";
+                    const string specLoraWarning = "WARNING: --lora turns draft-model speculation off: the speculative forwards do not apply the adapter.";
                     if (settings.Json) Console.Error.WriteLine(specLoraWarning);
                     else AnsiConsole.MarkupLine($"[yellow]{Markup.Escape(specLoraWarning)}[/]");
                 }
             }
 
+            // Disposed before the target (inner scope): a GPU draft shares the target's device.
+            using GgufFile? ownedDraftGguf = draftGguf;
+            using IModel? ownedDraft = draftModel;
+
             if (!settings.Json && draftModel is null && !settings.NoMtp && model.SupportsMtp)
-                AnsiConsole.MarkupLine($"[dim]MTP self-speculative decoding: K={(settings.SpeculativeK == DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates && model.MtpPreferredDraftTokens > 0 ? model.MtpPreferredDraftTokens : settings.SpeculativeK)} ({(mtpHeadPath is null ? "model carries an MTP head" : "head: " + Markup.Escape(System.IO.Path.GetFileName(mtpHeadPath)))}; disable with --no-mtp)[/]");
+                AnsiConsole.MarkupLine($"[dim]MTP self-speculative decoding: K={(settings.SpeculativeK == DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates && model.MtpPreferredDraftTokens > 0 ? model.MtpPreferredDraftTokens : settings.SpeculativeK)} ({(mtpHeadPath is null ? "model carries an MTP head" : (System.IO.Directory.Exists(mtpHeadPath) ? "Edge0 head: " + Markup.Escape(mtpHeadPath) + "; adaptive gate on; DOTLLM_EDGE0_MTP=0 opts out" : "head: " + Markup.Escape(System.IO.Path.GetFileName(mtpHeadPath))))}; disable with --no-mtp)[/]");
 
             var generator = new TextGenerator(model, tokenizer, kvFactory,
-                draftModel: draftModel, speculativeCandidates: settings.SpeculativeK,
+                draftModel: draftModel, draftKvCacheFactory: draftKvFactory, speculativeCandidates: settings.SpeculativeK,
                 mtpEnabled: !settings.NoMtp, mtpAdaptive: true,
                 // #1851: a GPU/CPU split prefills in chunks (1024 unless --prefill-chunk-size), the scratch it was planned for.
                 prefillChunkSize: model is DotLLM.Cuda.HybridTransformerModel
@@ -968,6 +1161,18 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                         timings = token.Timings ?? default;
                     }
                 }
+            }
+            catch (LoraNotSupportedException ex)
+            {
+                // #2108: the generator refused an adapter the model cannot apply; a one-line error, not a stack trace.
+                if (settings.Json)
+                    Console.Error.WriteLine($"Error: {ex.Message}");
+                else
+                {
+                    Console.WriteLine();
+                    AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]");
+                }
+                return 1;
             }
             catch (DotLLM.Core.Configuration.DeviceMemoryAdmissionException ex)
             {
@@ -1006,14 +1211,14 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             {
                 modelWeightsBytes = gguf.IsSplit
                     ? gguf.DataSectionLength
-                    : new FileInfo(resolvedPath).Length - gguf.DataSectionOffset;
+                    : ResolvedFileLength(resolvedPath) - gguf.DataSectionOffset;
             }
             else
             {
                 // HF safetensors: sum the on-disk shard sizes in the directory.
                 modelWeightsBytes = Directory
                     .EnumerateFiles(resolvedPath, "*.safetensors", SearchOption.TopDirectoryOnly)
-                    .Sum(f => new FileInfo(f).Length);
+                    .Sum(f => ResolvedFileLength(f));
             }
             long computeBytes = model.ComputeMemoryBytes;
             int cacheSize = Math.Min(promptLen + settings.MaxTokens, config.MaxSequenceLength);
@@ -1210,6 +1415,13 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         return 0;
     }
 
+    /// <summary>File length following a symlink (HF snapshot entries are links to blobs; the link's own length is a few bytes) (#1991).</summary>
+    private static long ResolvedFileLength(string path)
+    {
+        var fi = new FileInfo(path);
+        return (fi.ResolveLinkTarget(returnFinalTarget: true) as FileInfo)?.Length ?? fi.Length;
+    }
+
     private static string PerfLine(string label, double ms, int? tokens, double? tokPerSec)
     {
         var labelPart = $"[dim]{label,-14}[/]";
@@ -1266,6 +1478,22 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
 
         var match = Regex.Match(Path.GetFileName(resolvedPath), @"\.(Q[\w]+)\.gguf$", RegexOptions.IgnoreCase);
         return match.Success ? match.Groups[1].Value : "unknown";
+    }
+
+    /// <summary>
+    /// Resolves the GGUF to load. With <c>--variant</c> (#2105, #2111) it is the verified variant file, or for a "base + adapter" variant the verified
+    /// stock base, and <paramref name="variantAdapterSpec"/> receives the <c>path=scale</c> spec of its LoRA adapter (null otherwise).
+    /// </summary>
+    private static string? ResolveModelFile(Settings settings, out string? variantAdapterSpec)
+    {
+        variantAdapterSpec = null;
+        if (string.IsNullOrWhiteSpace(settings.Variant))
+            return GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true);
+        var r = GgufFileResolver.ResolveVariantFull(settings.Model, settings.Quant, settings.Variant, allowPull: true);
+        if (r is null) return null;
+        if (r.AdapterPath is not null)
+            variantAdapterSpec = r.AdapterPath + "=" + r.AdapterScale.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+        return r.ModelPath;
     }
 
     /// <summary>

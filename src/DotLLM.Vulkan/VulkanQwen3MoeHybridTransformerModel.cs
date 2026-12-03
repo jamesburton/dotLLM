@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using Architecture = DotLLM.Core.Configuration.Architecture;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Cpu.Kernels;
@@ -106,7 +107,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     internal readonly long[] MoePathCounts = new long[Enum.GetValues<MoePath>().Length];
 
     /// <summary>Record-time counters for the 2..8-row fast paths (#876): prove a fast path ran by counting, not by IsSupported.</summary>
-    internal enum SmallRowPath { F32Multi, F16Multi, Q8Multi, MoeQ4KMr, MoeQ5_1Mr, QuantMulti }
+    internal enum SmallRowPath { F32Multi, F16Multi, Q8Multi, MoeQ4KMr, MoeQ5_1Mr, QuantMulti, Ptq1Multi }
     internal readonly long[] SmallRowPathCounts = new long[Enum.GetValues<SmallRowPath>().Length];
     private void CountSmallRow(SmallRowPath p) => SmallRowPathCounts[(int)p]++;
     private void CountMoePath(MoePath p) => MoePathCounts[(int)p]++;
@@ -805,7 +806,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // An eager KV growth between forwards (a session's TryGrowTo, issue #1919) frees and re-creates the K/V buffers: drop the
         // handle-keyed descriptor caches, a recycled handle would otherwise bind a set naming the freed buffer and read zeros.
         resized |= VulkanNemotronHKvCache.PrepareForForward(null, 0, ref _seenKvBufferEpoch);
-        if (resized) { _kernels.InvalidateAll(); _iqF16Prefill?.InvalidateDescriptorCache(); ResidualModifier?.InvalidateDescriptorCache(); }
+        if (resized) { _kernels.InvalidateAll(); _iqF16Prefill?.InvalidateDescriptorCache(); ResidualModifier?.InvalidateDescriptorCache(); InvalidateLoraCaches(); }
 
         // Rows the LM head covers (#1188): every row of a short batch (a speculative verify is K+1 rows and is indexed row by row), the last
         // row of a long prefill. Resolved before any recording: growing the buffer invalidates the descriptor caches.
@@ -820,7 +821,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         long profT0 = profActive ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 
         // Single-token decode with resident fast-path banks in every layer: the whole forward is ONE command buffer (see ForwardDecodeFused).
-        if (seqLen == 1 && mtpCapture is null && ResidualModifier is null && FuseDecodeEnabled && CanFuseMoeDecode(hiddenSize))
+        if (seqLen == 1 && mtpCapture is null && ResidualModifier is null && FuseDecodeEnabled && LoraBypassesFusedRoutes && CanFuseMoeDecode(hiddenSize))
+            LoraFusedDecodeBypasses++;   // #2121: the single command buffer has no delta hooks; an adapter takes the per-layer route below
+        if (seqLen == 1 && mtpCapture is null && ResidualModifier is null && FuseDecodeEnabled && LoraRoutes.FusedSingleToken(LoraBypassesFusedRoutes) && CanFuseMoeDecode(hiddenSize))
         {
             if (taps is null)
                 return ForwardDecodeFused(tokenIds, positions, gdnCache, kvCache, kinds, hiddenSize, vocabSize, numHeads, numKvHeads, headDim, eps);
@@ -1021,15 +1024,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
 
-        // Qwen3MoeHybrid has no LoRA path today — reject adapter-bearing requests up front.
+        // #2121: every request carries its own adapter (this host loops the requests, there is no stacked batch): admit all of them before anything runs,
+        // so a refusal never leaves earlier requests' recurrent state advanced.
         for (int i = 0; i < requests.Count; i++)
-        {
-            if (requests[i].Adapter is not null)
-                throw new NotSupportedException(
-                    "VulkanQwen3MoeHybridTransformerModel.ForwardBatch does not support LoRA " +
-                    "adapters (no Qwen3MoeHybrid LoRA path today). Re-issue the request without " +
-                    "an adapter.");
-        }
+            if (requests[i].Adapter is { } requestAdapter)
+                RequireAdapterAcceptable(requestAdapter);
 
         // Multi-seq dispatch without per-seq GDN state would silently corrupt the
         // model-owned recurrent state across sequences. Detect this misuse before
@@ -1063,7 +1062,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 if (tapped) _tapState!.SeqId = i;
                 try
                 {
-                    results[i] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.GdnState);
+                    results[i] = ForwardAdapter(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.GdnState, r.Adapter, mtpState: null);
                     done++;
                 }
                 finally
@@ -1125,6 +1124,13 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             _state.NormOutput, _state.GdnBetaBuf,
             outputDim: gdnW.BetaOutputDim, inputDim: gdnW.BetaInputDim, seqLen: seqLen);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        if (_currentLora is not null)   // #2121: the adapter's input is the post-attn-norm activation; the deltas land before the decay / sigmoid / conv
+        {
+            ApplyLoraVk(cmdBuf, absoluteLayerIdx, "in_proj_qkv", _state.NormOutput, _state.GdnQkvBuf, seqLen, gdnW.QkvInputDim, gdnW.QkvOutputDim);
+            ApplyLoraVk(cmdBuf, absoluteLayerIdx, "in_proj_z", _state.NormOutput, _state.GdnZBuf, seqLen, gdnW.GateInputDim, gdnW.GateOutputDim);
+            ApplyLoraVk(cmdBuf, absoluteLayerIdx, "in_proj_a", _state.NormOutput, _state.GdnAlphaBuf, seqLen, gdnW.AlphaInputDim, gdnW.AlphaOutputDim);
+            ApplyLoraVk(cmdBuf, absoluteLayerIdx, "in_proj_b", _state.NormOutput, _state.GdnBetaBuf, seqLen, gdnW.BetaInputDim, gdnW.BetaOutputDim);
+        }
         TmStage("gdn_proj", seqLen);
 
         // ── 2. Fused on-device decay g and sigmoid(β) ─────────────────────────
@@ -1266,6 +1272,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         RecordMatmul(cmdBuf, gdnW.OutWeight, gdnW.OutDeviceQuantType,
             _state.GdnOut, _state.NormOutput,
             outputDim: gdnW.OutOutputDim, inputDim: gdnW.OutInputDim, seqLen: seqLen);
+        if (_currentLora is not null) ApplyLoraVk(cmdBuf, absoluteLayerIdx, "out_proj", _state.GdnOut, _state.NormOutput, seqLen, gdnW.OutInputDim, gdnW.OutOutputDim);   // #2121: input is the gated scan output
         TmStage("gdn_outproj", seqLen);
     }
 
@@ -1294,6 +1301,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             _state.NormOutput, _state.QGateScratch,
             outputDim: attnW.QOutputDim, inputDim: attnW.QInputDim, seqLen: seqLen, xqReady: attnXq);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        if (_currentLora is not null) ApplyLoraVk(cmdBuf, absoluteLayerIdx, "q_proj", _state.NormOutput, _state.QGateScratch, seqLen, attnW.QInputDim, attnW.QOutputDim);   // #2121: on the FUSED [q | gate] output, before the de-interleave
         TmStage("attn_qproj", seqLen);
 
         // 2. De-interleave per head into Q and Gate scratch buffers.
@@ -1334,6 +1342,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             _state.NormOutput, _state.V,
             outputDim: attnW.VOutputDim, inputDim: attnW.VInputDim, seqLen: seqLen, xqReady: attnXq);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        if (_currentLora is not null)   // #2121: before QK-norm / RoPE, as the base k and v
+        {
+            ApplyLoraVk(cmdBuf, absoluteLayerIdx, "k_proj", _state.NormOutput, _state.K, seqLen, attnW.KInputDim, attnW.KOutputDim);
+            ApplyLoraVk(cmdBuf, absoluteLayerIdx, "v_proj", _state.NormOutput, _state.V, seqLen, attnW.VInputDim, attnW.VOutputDim);
+        }
         TmStage("attn_kvproj_deint", seqLen);
 
         // 4. QK-norm — per-head RMSNorm with attn_q_norm / attn_k_norm weights.
@@ -1458,6 +1471,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         RecordMatmul(cmdBuf, attnW.OWeight, attnW.ODeviceQuantType,
             _state.AttnOutput, _state.NormOutput,
             outputDim: attnW.OOutputDim, inputDim: attnW.OInputDim, seqLen: seqLen);
+        if (_currentLora is not null) ApplyLoraVk(cmdBuf, absoluteLayerIdx, "o_proj", _state.AttnOutput, _state.NormOutput, seqLen, attnW.OInputDim, attnW.OOutputDim);   // #2121: input is the sigmoid-gated attention output
     }
 
     // ── MoE FFN ──────────────────────────────────────────────────────────────
@@ -1627,6 +1641,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // source allows (~25 GB Q6_K, or smaller for Q4_K, vs ~120 GB F32 at
         // qwen35moe-A3B scale — the only way the resident layout fits on a
         // 128 GB Strix Halo unified-memory host).
+        _loraLayer = layer;   // #2121: the delta hooks of this layer's MoE record address it
         VulkanQwen3MoeMoeUpload.LayerBundle moeBuf;
         bool disposeAfterLayer;
         if (_residentMoeEnabled)
@@ -1651,7 +1666,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         KernelSupport.HostToComputeBarrier(cmdBuf);
 
         // The fused single-token layer has no coreset hook: a Clover preview (#1828) always takes RecordMoeLayer.
-        if (blockCoresetTopP <= 0f && CanRecordMoeDecodeFast(moeBuf, seqLen, hiddenSize))
+        if (blockCoresetTopP <= 0f && LoraRoutes.FusedSingleToken(LoraBypassesFusedRoutes) && CanRecordMoeDecodeFast(moeBuf, seqLen, hiddenSize))   // #2121: the fused single-token layer has no delta hooks
         {
             RecordMoeDecodeFast(cmdBuf, moeBuf, layerBuf, hiddenSize, eps);
             KernelSupport.ComputeToHostBarrier(cmdBuf);
@@ -1912,7 +1927,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         {
             var hostSpan = hostBuf.AsSpan(0, elemCount);
             _device.Download(_state.NormOutput, hostSpan);
-            RunMoeLayerOnCpu(_cpuLayers[layer].Moe, seqLen, hiddenSize, hostSpan, blockCoresetTopP);
+            RunMoeLayerOnCpu(_cpuLayers[layer].Moe, seqLen, hiddenSize, hostSpan, blockCoresetTopP, _currentLoraSource, layer);   // #2121: the CPU kernel applies the experts' and the shared expert's deltas
             _device.Upload(hostSpan, _state.NormOutput);
         }
         finally
@@ -1945,7 +1960,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// separate delta system; CPU-placed layers under an active LoRA
     /// adapter are a known v1 gap (#370 ledger).
     /// </summary>
-    private static unsafe void RunMoeLayerOnCpu(MoeLayerWeights moe, int seqLen, int hiddenSize, Span<float> normOut, float blockCoresetTopP = 0f)
+    private static unsafe void RunMoeLayerOnCpu(MoeLayerWeights moe, int seqLen, int hiddenSize, Span<float> normOut, float blockCoresetTopP = 0f,
+        ILoraAdapter? adapter = null, int adapterLayer = -1)
     {
         int numExperts = moe.NumExperts;
         int numExpertsPerTok = moe.NumExpertsPerTok;
@@ -2026,9 +2042,10 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 sharedDownProj: moe.SharedDownProj,
                 sharedIntermediateSize: moe.SharedIntermediateSize,
                 sharedExpertGate: sharedGateSpan,
-                loraAdapter: null,
-                loraLayer: -1,
-                threadPool: null);
+                loraAdapter: adapter,
+                loraLayer: adapter is null ? -1 : adapterLayer,
+                threadPool: null,
+                sharedLora: adapter is not null);
         }
         finally
         {
@@ -2476,10 +2493,18 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         nint cmdBuf, VulkanQwen3MoeMoeUpload.LayerBundle moeW,
         VulkanDevice.Buffer? postAttnNormWeight, int seqLen, int hidden, float eps, float blockCoresetTopP = 0f)
     {
+        if (_currentLora is not null && (moeW.Edge0 is not null || moeW.Edge0Mtp is not null))
+            throw new LoraNotSupportedException("A LoRA adapter cannot run on Edge0 latent experts (no delta hook).");
+        if (moeW.Edge0 is not null) { RecordEdge0MoeLayer(cmdBuf, moeW, seqLen); return; }   // Edge0 latent MoE (G3, #1981)
+        if (moeW.Edge0Mtp is not null) { RecordEdge0MtpMoeLayer(cmdBuf, moeW, seqLen); return; }   // Edge0 MTP head experts (G6, #1990)
         int interm = moeW.IntermediateSize;
         int numE = moeW.NumExperts;
         int topK = moeW.NumExpertsPerTok;
         int expandedRows = seqLen * topK;
+        bool lora = _currentLora is not null;
+        if (lora && moeW.Tier is not null)
+            throw new LoraNotSupportedException("A LoRA adapter cannot run on tiered routed experts (no delta hook); load the model without expert tiering.");
+        bool loraRoutes = LoraBypassesFusedRoutes;   // #2121: the grouped coopmat experts and the overlapped shared chain have no delta hooks
         MoeStageBegin();
 
         // qwen4exp (no post-attention norm): the block input is already in NormOutput. Single-token decode on the fused indexed-MMVQ chain (#885);
@@ -2494,7 +2519,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // #1452: the shared-expert chain has no dependency on the routed experts until the final gated add, so (2..8 rows, packed Q8_0 shared
         // weights) its steps ride the routed chain's barrier epochs instead of running as ~11 serial barrier epochs after the scatter.
         _ovNext = -1;
-        bool ovShared = CanOverlapShared(moeW, seqLen, hidden);
+        bool ovShared = LoraRoutes.OverlappedShared(loraRoutes) && CanOverlapShared(moeW, seqLen, hidden);
         if (ovShared) OvBegin(moeW, postAttnNormWeight, seqLen, hidden, eps);
 
         // 1. Router gate logits.
@@ -2538,7 +2563,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
         // Issue #637: prefill batches group the routed rows by expert and run each expert's weights through a coopmat GEMM once per
         // 16-row tile (the indexed kernels below re-read an expert's weights for every routed row). Resident Q4_K gate/up + Q5_K/Q6_K down only (UD-Q4_K_M mixes both down types).
-        bool grouped = seqLen >= GroupedMinTokens
+        bool grouped = LoraRoutes.GroupedExperts(seqLen, GroupedMinTokens, loraRoutes)
             && GroupedKernelsFit(moeW, hidden, interm)
             && _kernels.MoeExpertOffsets is not null && _kernels.MoeExpandGroupByExpert is not null && _kernels.MoeUngroupScatter is not null
             && (hidden % 256) == 0;
@@ -2655,6 +2680,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         OvPoint(cmdBuf);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         MoeStage("gate_up");
+        if (lora)   // #2121: per-expert deltas on the gate / up rows, before SwiGLU (the F32 broadcast activation is the input on every route above)
+        {
+            ApplyExpertLoraVk(cmdBuf, _loraLayer, "gate_proj", _state.MoeExpandedInput, _state.MoeGateInter, expandedRows, hidden, interm);
+            ApplyExpertLoraVk(cmdBuf, _loraLayer, "up_proj", _state.MoeExpandedInput, _state.MoeUpInter, expandedRows, hidden, interm);
+        }
 
         // 5. SwiGLU: silu(gate) * up
         _kernels.SwiGlu.Record(cmdBuf, _state.MoeGateInter, _state.MoeUpInter, _state.MoeSiluInter,
@@ -2702,6 +2732,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         OvPoint(cmdBuf);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         MoeStage("down");
+        if (lora) ApplyExpertLoraVk(cmdBuf, _loraLayer, "down_proj", _state.MoeSiluInter, _state.MoeDownRows, expandedRows, interm, hidden);   // #2121: before the router weight scales the rows
 
         }
 
@@ -3073,6 +3104,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             _state.MoeSharedInput, _state.MoeSharedUp,
             outputDim: sharedI, inputDim: hidden, seqLen: seqLen);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        if (_currentLora is not null)   // #2121: after the base projections, before SwiGLU
+        {
+            ApplyLoraVk(cmdBuf, _loraLayer, Qwen3MoeHybridLora.SharedGateProj, _state.MoeSharedInput, _state.MoeSharedGate, seqLen, hidden, sharedI);
+            ApplyLoraVk(cmdBuf, _loraLayer, Qwen3MoeHybridLora.SharedUpProj, _state.MoeSharedInput, _state.MoeSharedUp, seqLen, hidden, sharedI);
+        }
         MoeStage("shx_gateup");
 
         _kernels.SwiGlu.Record(cmdBuf, _state.MoeSharedGate, _state.MoeSharedUp, _state.MoeSharedSilu,
@@ -3084,6 +3120,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             _state.MoeSharedSilu, _state.MoeSharedSumA,
             outputDim: hidden, inputDim: sharedI, seqLen: seqLen);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        if (_currentLora is not null) ApplyLoraVk(cmdBuf, _loraLayer, Qwen3MoeHybridLora.SharedDownProj, _state.MoeSharedSilu, _state.MoeSharedSumA, seqLen, sharedI, hidden);   // before the sigmoid shared-expert gate scales the row
         MoeStage("shx_down");
 
         if (moeW.SharedExpertGate is not null)
@@ -3242,6 +3279,19 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                     (_kernels.MatMulQ4_0Gemm ?? throw new InvalidOperationException("Native Q4_0 projection without a Q4_0 GEMM kernel."))
                         .Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
                 break;
+            case QuantizationType.Q2_0:
+                // #2074: upstream ggml Q2_0 (18 B per 64 weights; kept packed by VulkanQwen3MoeHybridWeights.KeepQ2_0). F32-in GEMV for decode, the 128x128x4
+                // coopmat GEMM for prefill where the device has it, else the tiled F32 GEMM. Weights are read packed; nothing is widened.
+                if (_kernels.MatMulQ2_0Gemv is null || _kernels.MatMulQ2_0Gemm is null)
+                    throw new InvalidOperationException("Q2_0 weights are device-resident but the Q2_0 kernels were not created.");
+                LegacyQuantDispatchCount++;
+                if (seqLen == 1)
+                    _kernels.MatMulQ2_0Gemv.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim);
+                else if (_kernels.MatMulQ2_0GemmCoopmat is not null)
+                    _kernels.MatMulQ2_0GemmCoopmat.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
+                else
+                    _kernels.MatMulQ2_0Gemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
+                break;
             case QuantizationType.Q4_1:
                 // #921: kept packed by VulkanQwen3MoeHybridWeights.KeepQ4_1 (20-byte blocks, value d * nibble + m). Decode on the dp4a MMVQ
                 // against the shared Q8_1 row, else the F32-in GEMV; prefill on the 128x128x4 coopmat GEMM, else the tiled F32 GEMM.
@@ -3397,7 +3447,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 // which reads the weights once for all of them; the 128x128 GEMM tile costs
                 // 4-6 single-token GEMVs even at n = 2.
                 PQ2_0SmallNDispatch.Record(cmdBuf, _kernels.MatMulPQ2_0, _kernels.MatMulPQ2_0Gemm,
-                    weights, input, output, m: outputDim, k: inputDim, n: seqLen, hostMaxColumns: PQ2_0SmallNDispatch.UnvalidatedHostMaxColumns);
+                    weights, input, output, m: outputDim, k: inputDim, n: seqLen, hostMaxColumns: PQ2_0SmallNDispatch.UnvalidatedHostMaxColumns, smallRowGemv: SmallRowGemvEnabled);
                 break;
             case QuantizationType.PTQ1_0:
                 // PTQ1_0 (PrismML Bonsai dense-trit ternary, type 143): 128-element group
@@ -3405,10 +3455,19 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 // 28 bytes per group against PQ2_0's 34, with the fp16 scale at the END of the
                 // block. Prefill goes through the untiled correctness-first GEMM (#436) — slow,
                 // but present, so no sequence length reaches the default and throws.
-                if (seqLen == 1)
-                    _kernels.MatMulPTQ1_0.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim);
-                else
-                    _kernels.MatMulPTQ1_0Gemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
+                switch (MatMulPTQ1_0GemvMultiF32Kernel.Select(seqLen, inputDim, SmallRowGemvEnabled))
+                {
+                    case MatMulPTQ1_0GemvMultiF32Kernel.Route.Gemv:
+                        _kernels.MatMulPTQ1_0.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim);
+                        break;
+                    case MatMulPTQ1_0GemvMultiF32Kernel.Route.Multi:   // #2094: 2..8 verify rows read the packed trits once
+                        CountSmallRow(SmallRowPath.Ptq1Multi);
+                        _kernels.MatMulPTQ1_0Multi.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
+                        break;
+                    default:
+                        _kernels.MatMulPTQ1_0Gemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
+                        break;
+                }
                 break;
             case QuantizationType.F16:
                 if (seqLen == 1)
@@ -3423,7 +3482,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             case QuantizationType.BF16:
                 if (seqLen == 1)
                     _kernels.MatMulBf16.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim);
-                else if (seqLen <= (SmallRowWideEnabled ? MatMulBf16GemvMultiF32Kernel.WideMaxColumns : MatMulBf16GemvMultiF32Kernel.MaxColumns) && _kernels.MatMulBf16Multi is { } bf16Multi)
+                else if (SmallRowGemvEnabled && seqLen <= (SmallRowWideEnabled ? MatMulBf16GemvMultiF32Kernel.WideMaxColumns : MatMulBf16GemvMultiF32Kernel.MaxColumns) && _kernels.MatMulBf16Multi is { } bf16Multi)
                     bf16Multi.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);   // #706: thin BF16 projections at 2..8 rows
                 else
                     _kernels.MatMulBf16Gemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
@@ -3503,6 +3562,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         CloseCheckpoints();
         DisposeMtp();
         _submit.Dispose();
+        DisposeLora();
         // Resident MoE bundles outlive single forwards in the default mode;
         // free them here before kernels and the device go away.
         for (int i = 0; i < _residentMoeBundles.Length; i++)
@@ -3510,6 +3570,10 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             _residentMoeBundles[i]?.Dispose();
             _residentMoeBundles[i] = null;
         }
+        FreeEdge0Scratch();
+        _edge0Kernels?.Dispose();
+        _mtpPlanar?.Dispose();
+        _draftRows?.Dispose();
         _moeUnitScale?.Dispose();
         _state.Dispose();
         _weights.Dispose();

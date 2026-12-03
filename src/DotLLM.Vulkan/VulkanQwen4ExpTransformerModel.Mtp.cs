@@ -22,12 +22,12 @@ namespace DotLLM.Vulkan;
 /// QSA over the head's own dense K/V cells, GR-write, GR-read, MoE, GR-write, head mixer, the trunk's LM head. The block runs on a one-layer
 /// <see cref="VulkanQwen3MoeHybridTransformerModel"/> (same kernels, own scratch, own K/V), the residual plumbing on this class's.
 /// <c>eh_proj</c> is split once at load into its embedding and hidden halves (row-wise block copies of the Q8_0 matrix) so the front needs two
-/// plain matmuls and one add instead of a concatenation.</para>
+/// plain matmuls and one add instead of a concatenation (the Edge0 head, which ships the halves as <c>fc_embedding</c> / <c>fc_hidden</c>, uploads them in place).</para>
 /// <para><b>Exactness.</b> Every emitted token is the verify row's argmax (the decoder accepts a draft only when it equals it), so the output is
 /// the verify path's greedy, never a draft's. On Vulkan the multi-row kernels are not bit-identical to the 1-row decode (KL 2e-3..1.4e-2,
 /// top-1 identical in the #876 measurements), so a near-tie can resolve differently from plain decode; that rate is measured, not assumed.</para>
 /// </remarks>
-public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IMtpHeadAttachable
+public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHeadAttachable
 {
     /// <summary>Cells the head processes per command buffer when absorbing a trunk batch (bounds the head core's scratch).</summary>
     internal const int AbsorbChunk = 64;
@@ -43,6 +43,25 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IMtpHeadAtta
     private int _snapBase, _snapRowsRecorded;
 
     private float[]? _mtpLogits;
+
+    /// <summary>
+    /// Edge0 draft steps score only the pack's draft vocabulary (<c>draft_vocab.bin</c>, the LM head's Q8_0 rows read in place) instead of the
+    /// full vocabulary (#2013). Verify is unchanged, so the text cannot change; only the drafts do. OPT-IN (<c>DOTLLM_EDGE0_DRAFT_VOCAB=1</c> at startup, or setting this): measured net slower, because the subset costs more acceptance than the cheaper LM head saves (see docs/SPECULATIVE.md).
+    /// Applies to the arg-max draft path; <see cref="ForwardMtp"/> always returns the full logit row.
+    /// </summary>
+    public static bool Edge0DraftVocabEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_EDGE0_DRAFT_VOCAB") == "1";
+
+    /// <summary>Diagnostic (#2013): also score the full vocabulary on every subset step and count agreement; off by default (costs a full LM-head GEMV per step).</summary>
+    internal static bool DraftVocabAudit { get; set; }
+
+    /// <summary>Audit counters: steps, same token, full argmax outside the subset (unreachable by the subset), full argmax inside yet different (must be 0 except exact ties).</summary>
+    internal long AuditSteps, AuditAgree, AuditFullTopOutsideSubset, AuditDisagreeInside;
+
+    /// <summary>Test / proof hook: draft steps that scored the vocabulary subset.</summary>
+    internal long SubsetDraftSteps;
+
+    /// <summary>Whether an Edge0 draft-vocab subset is attached (regardless of <see cref="Edge0DraftVocabEnabled"/>).</summary>
+    internal bool HasDraftVocabSubset => _mtp?.DraftVocab is not null;
 
     /// <summary>Env var selecting the MTP <c>hnorm</c> convention: <c>stream</c> (default) or <c>joint</c> (same as the CPU oracle).</summary>
     public const string HnormEnvVar = Qwen4ExpTransformerModel.HnormEnvVar;
@@ -85,6 +104,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IMtpHeadAtta
         public required VulkanDevice.Buffer E, A, HN, B, Pair, RFront, RWork;
         public required List<nint> Owned;
         public GgufFile? OwnedFile;
+        /// <summary>Edge0 draft-vocab subset (#2013); null when the pack's LM head is not a Q8_0 matrix the row kernel reads, or the kernel is missing.</summary>
+        public Edge0DraftVocabHead? DraftVocab;
         /// <summary>Layer index of the head's attention block inside <see cref="Core"/> (0 for the real head's one-layer core).</summary>
         public int AttnLayer;
         /// <summary>Stand-in head (benchmarking): core, MoE bundle and GR weights belong to the trunk and are not disposed here.</summary>
@@ -92,6 +113,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IMtpHeadAtta
 
         public void Dispose()
         {
+            DraftVocab?.Dispose();
             if (SharedWithTrunk)
             {
                 EhEmb.Dispose(); EhHid.Dispose(); Enorm.Dispose(); Hnorm.Dispose();
@@ -132,7 +154,27 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IMtpHeadAtta
     /// </summary>
     /// <param name="headFile">An opened GGUF carrying the head; must outlive the model unless <paramref name="ownsFile"/>.</param>
     /// <param name="ownsFile">Dispose <paramref name="headFile"/> with the model.</param>
-    public void AttachMtpHead(GgufFile headFile, bool ownsFile = false)
+    public void AttachMtpHead(GgufFile headFile, bool ownsFile = false) => AttachMtpHead(headFile, ownsFile, edge0Head: null);
+
+    /// <summary>
+    /// Opens the Edge0 draft head in <paramref name="mtpDir"/> (<c>dense.txt</c> / <c>dense.bin</c> / <c>experts.bin</c> / <c>draft_vocab.bin</c>, G6 #1990), maps it in place (on UMA the
+    /// planar Q2_0 experts are imported, not copied) and attaches it through the ordinary head path; the model owns the pack.
+    /// </summary>
+    /// <param name="mtpDir">The <c>mtp</c> folder of the Edge0 model.</param>
+    public void AttachEdge0MtpHead(string mtpDir)
+    {
+        var pack = DotLLM.Models.Edge0.Edge0MtpPack.Open(mtpDir, Config.VocabSize,
+            importableViews: _device.HasExternalMemoryHost && !VulkanWeightImportPolicy.IsDisabled);
+        GgufFile? view = null;
+        try
+        {
+            view = pack.BuildHeadGguf(Config, ggmlExpertBanks: false, trunk: _gguf, viewOwnsPack: true);
+            AttachMtpHead(view, ownsFile: true, edge0Head: pack);
+        }
+        catch { if (view is not null) view.Dispose(); else pack.Dispose(); throw; }
+    }
+
+    private void AttachMtpHead(GgufFile headFile, bool ownsFile, DotLLM.Models.Edge0.Edge0MtpPack? edge0Head)
     {
         ArgumentNullException.ThrowIfNull(headFile);
         if (_mtp is not null) throw new InvalidOperationException("An MTP head is already attached.");
@@ -140,7 +182,11 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IMtpHeadAtta
         if (_spvDir is null) throw new InvalidOperationException("The model was not built by BuildFromGguf (no SPIR-V directory).");
         var tensors = headFile.TensorsByName;
         var cfg = Qwen4ExpTensors.HeadConfig(Config, tensors);   // #1529: the head carries its own expert count
-        var problems = Qwen4ExpTensors.FindProblems(tensors, cfg, includeTrunk: false, includeMtp: true);
+        IReadOnlyList<string> problems = Qwen4ExpTensors.FindProblems(tensors, cfg, includeTrunk: false, includeMtp: true, skeleton: edge0Head is not null);
+        // "skeleton" drops the routed-expert tensors (read from the pack) but also expects the Edge0 skeleton's [embd, 1] spelling of the shared-expert gate; the head's is the stock [embd] (same bytes).
+        // Only that shape spelling is waived: a MISSING shared-expert gate (or any other problem) still fails the attach.
+        if (edge0Head is not null)
+            problems = problems.Where(p => !(p.Contains("ffn_gate_inp_shexp.weight' has shape [", StringComparison.Ordinal) && p.Contains("expected [" + Config.HiddenSize + ", 1]", StringComparison.Ordinal))).ToList();
         if (problems.Count > 0)
             throw new InvalidDataException("qwen4exp MTP head tensor table does not match the contract: " +
                                            string.Join("; ", problems.Take(8)) + (problems.Count > 8 ? $"; (+{problems.Count - 8} more)" : ""));
@@ -163,6 +209,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IMtpHeadAtta
                 && kv.Value.Shape[0] % (target == QuantizationType.Q4_K ? 256 : 32) == 0)
                 requantSaving += bytes - Dequantize.RowByteSize(kv.Value.Shape[0], target) * rows;
         }
+        if (edge0Head is not null && !edge0Head.ImportableViews) headBytes += DotLLM.Models.Edge0.Edge0MtpPack.Experts * DotLLM.Models.Edge0.Edge0MtpPack.ExpertBlobBytes;   // copied, not imported
         long snapBytes = DefaultSnapshotBytes();
         // #900: the Q8_0 head (~3 GiB) is what keeps MTP off the 79 GiB UD-Q4_K_XL; its routed banks re-quantised to Q4_K / Q5_1 save ~0.9 GiB and run the
         // fused single-token MoE chain. Mode 0 = never, 1 (default) = whenever the banks are Q8_0, 2 = only when the native head does not fit.
@@ -187,7 +234,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IMtpHeadAtta
                 {
                     AttnNormWeight = [1f], PostAttnNormWeight = [1f], Gdn = null,
                     FullAttn = LoadAttention(b, headFile, tensors, nKv, Config.HeadDim),
-                    Moe = LoadMoe(il, headFile, tensors, cfg, owned, requantRoutedBanks: requant),
+                    Moe = LoadMoe(il, headFile, tensors, cfg, owned, requantRoutedBanks: requant, skipRoutedBanks: edge0Head is not null),
                 },
             };
             // A one-layer attention core: the head's block reuses the validated QSA / MoE kernels. Its embedding table and LM head are never
@@ -228,13 +275,22 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IMtpHeadAtta
                 long fullRow = Dequantize.RowByteSize(2 * H, eh.QuantizationType), halfRow = Dequantize.RowByteSize(H, eh.QuantizationType);
                 if (fullRow != 2 * halfRow)
                     throw new NotSupportedException($"nextn.eh_proj quant {eh.QuantizationType} cannot be split at the embedding/hidden boundary.");
-                nint src = headFile.TensorDataPointer(eh);
-                nint pe = (nint)NativeMemory.AlignedAlloc((nuint)(halfRow * H), 64), ph = (nint)NativeMemory.AlignedAlloc((nuint)(halfRow * H), 64);
-                owned.Add(pe); owned.Add(ph);
-                for (int o = 0; o < H; o++)
+                nint pe, ph;
+                if (edge0Head is not null && eh.QuantizationType == QuantizationType.Q8_0)
                 {
-                    Buffer.MemoryCopy((void*)(src + (nint)(o * fullRow)), (void*)(pe + (nint)(o * halfRow)), halfRow, halfRow);
-                    Buffer.MemoryCopy((void*)(src + (nint)(o * fullRow + halfRow)), (void*)(ph + (nint)(o * halfRow)), halfRow, halfRow);
+                    // The Edge0 head ships the two halves as separate matrices (fc_embedding / fc_hidden): read them in place instead of splitting the joined view copy.
+                    pe = edge0Head.Dense["fc_embedding.weight"].Pointer; ph = edge0Head.Dense["fc_hidden.weight"].Pointer;
+                }
+                else
+                {
+                    nint src = headFile.TensorDataPointer(eh);
+                    pe = (nint)NativeMemory.AlignedAlloc((nuint)(halfRow * H), 64); ph = (nint)NativeMemory.AlignedAlloc((nuint)(halfRow * H), 64);
+                    owned.Add(pe); owned.Add(ph);
+                    for (int o = 0; o < H; o++)
+                    {
+                        Buffer.MemoryCopy((void*)(src + (nint)(o * fullRow)), (void*)(pe + (nint)(o * halfRow)), halfRow, halfRow);
+                        Buffer.MemoryCopy((void*)(src + (nint)(o * fullRow + halfRow)), (void*)(ph + (nint)(o * halfRow)), halfRow, halfRow);
+                    }
                 }
                 ehEmb = VulkanQwen3MoeHybridWeights.UploadProjectionMatrix(_device, staging, pe, eh.QuantizationType, H, H, false, out embQt, out long b1);
                 ehHid = VulkanQwen3MoeHybridWeights.UploadProjectionMatrix(_device, staging, ph, eh.QuantizationType, H, H, false, out hidQt, out long b2);
@@ -242,7 +298,15 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IMtpHeadAtta
                 enorm = VulkanQwen3MoeHybridWeights.UploadFloatArray(_device, staging, F32(headFile, tensors, n + "enorm.weight", H));
                 hnorm = VulkanQwen3MoeHybridWeights.UploadFloatArray(_device, staging, F32(headFile, tensors, n + "hnorm.weight", hcDim));
             }
-            moe = VulkanQwen3MoeMoeUpload.UploadLayer(_device, layers[0].Moe, H, residentQuant: true, sharedPackedDefault: false);
+            Edge0MtpExperts? mtpExperts = null;
+            if (edge0Head is not null)
+            {
+                core.Q4AttachMtpPlanar(MoeIndexedPlanarQ2MmvqKernel.TryCreate(_device, _spvDir)
+                    ?? throw new NotSupportedException("The Edge0 MTP head needs the planar Q2_0 MMVQ kernel (integer dot product, wave32)."));
+                using var expStaging = VulkanStagingBuffer.Create(_device, 64L << 20);
+                mtpExperts = Edge0MtpExperts.Upload(_device, expStaging, edge0Head);
+            }
+            moe = VulkanQwen3MoeMoeUpload.UploadLayer(_device, layers[0].Moe, H, residentQuant: true, sharedPackedDefault: false, mtpExperts: mtpExperts);
 
             long rowBytes = (long)hcDim * 4;
             VulkanDevice.Buffer Scratch(long bytes) { var x = _device.AllocateDeviceLocal(bytes); bufs.Add(x); return x; }
@@ -255,6 +319,18 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IMtpHeadAtta
                 Pair = Scratch(AbsorbChunk * rowBytes), RFront = Scratch(AbsorbChunk * rowBytes), RWork = Scratch(AbsorbChunk * rowBytes),
                 Owned = owned, OwnedFile = ownsFile ? headFile : null,
             };
+            if (edge0Head is not null && edge0Head.DraftVocab.Length > 0)
+            {
+                var w = _core.Q4Weights;
+                // The pack checks the ids against the tokenizer vocabulary; the shader indexes LM-head rows unchecked, so bound them by the head's row count too.
+                if (edge0Head.DraftVocab.Max() >= w.OutputOutputDim)
+                    Console.Error.WriteLine($"[dotLLM] Edge0 draft vocabulary names a token beyond the LM head's {w.OutputOutputDim} rows; drafting over the full vocabulary.");
+                else if (w.OutputDeviceQuantType == QuantizationType.Q8_0 && (w.OutputInputDim & 31) == 0 && _core.Q4AttachDraftRows(_spvDir))
+                {
+                    using var vstaging = VulkanStagingBuffer.Create(_device, 4L << 20);
+                    head.DraftVocab = Edge0DraftVocabHead.Create(_device, vstaging, edge0Head.DraftVocab);
+                }
+            }
             // The head's absorb chunk and the trunk's embedding gather / GR plumbing both run AbsorbChunk rows: size the trunk scratch up front.
             EnsureScratch(AbsorbChunk);
             if (_core.Q4EnsureCapacity(AbsorbChunk)) { _gr.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
@@ -638,9 +714,20 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IMtpHeadAtta
         Barrier();
         if ((skip & 16) == 0) RecordGrRead(cmd, h.HeadGr, h.RWork, tst.NormOutput, 1, inject: false);
         var w0 = _core.Q4Weights;
+        var sub = logits.IsEmpty && Edge0DraftVocabEnabled ? h.DraftVocab : null;   // the full row is wanted (ForwardMtp) -> no subset
+        bool subset = false;
         if ((skip & 2) == 0)
-            _core.Q4RecordMatmul(cmd, w0.OutputWeight, w0.OutputDeviceQuantType, tst.NormOutput, tst.Logits,
-                outputDim: w0.OutputOutputDim, inputDim: w0.OutputInputDim, seqLen: 1);
+        {
+            if (sub is not null)
+                subset = _core.Q4TryRecordMatmulRows(cmd, w0.OutputWeight, tst.NormOutput, sub.Logits, sub.IdsBuffer,
+                    m: sub.Ids.Length, k: w0.OutputInputDim, weightRows: w0.OutputOutputDim);
+            if (!subset || DraftVocabAudit)
+            {
+                if (subset) KernelSupport.ComputeToComputeBarrier(cmd);
+                _core.Q4RecordMatmul(cmd, w0.OutputWeight, w0.OutputDeviceQuantType, tst.NormOutput, tst.Logits,
+                    outputDim: w0.OutputOutputDim, inputDim: w0.OutputInputDim, seqLen: 1);
+            }
+        }
         KernelSupport.ComputeToHostBarrier(cmd);
         long tSub = System.Diagnostics.Stopwatch.GetTimestamp();
         submit.SubmitAndWait();
@@ -648,10 +735,30 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IMtpHeadAtta
         st.MarkCovered(position);
         DraftSteps++;
 
-        _mtpLogits ??= new float[_vocab];
-        _device.Download(tst.Logits, _mtpLogits);
-        if (!logits.IsEmpty) _mtpLogits.AsSpan().CopyTo(logits);
-        int top = TensorPrimitives.IndexOfMax((ReadOnlySpan<float>)_mtpLogits);
+        int top;
+        if (subset)
+        {
+            SubsetDraftSteps++;
+            _device.Download(sub!.Logits, sub.Host);
+            top = Edge0DraftVocabHead.ArgMax(sub.Host, sub.Ids);
+            if (DraftVocabAudit)
+            {
+                _mtpLogits ??= new float[_vocab];
+                _device.Download(tst.Logits, _mtpLogits);
+                int fullTop = TensorPrimitives.IndexOfMax((ReadOnlySpan<float>)_mtpLogits);
+                AuditSteps++;
+                if (fullTop == top) AuditAgree++;
+                else if (Array.IndexOf(sub.Ids, fullTop) < 0) AuditFullTopOutsideSubset++;
+                else AuditDisagreeInside++;   // the full argmax IS in the subset yet the subset argmax differs: a bug (or an exact tie)
+            }
+        }
+        else
+        {
+            _mtpLogits ??= new float[_vocab];
+            _device.Download(tst.Logits, _mtpLogits);
+            if (!logits.IsEmpty) _mtpLogits.AsSpan().CopyTo(logits);
+            top = TensorPrimitives.IndexOfMax((ReadOnlySpan<float>)_mtpLogits);
+        }
         long tPf = System.Diagnostics.Stopwatch.GetTimestamp();
         _dRecTicks += tSub - td0;
         _dSubTicks += tDl - tSub;

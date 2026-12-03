@@ -36,6 +36,18 @@ public sealed record TrayModelInfo
     /// <summary>Approximate resident footprint in bytes.</summary>
     [JsonPropertyName("size_bytes")]
     public long SizeBytes { get; init; }
+
+    /// <summary>Variants-index tag (<c>abliterated</c>, <c>abliterated:kelsey</c>, #2105); null for a stock model.</summary>
+    [JsonPropertyName("variant")]
+    public string? Variant { get; init; }
+
+    /// <summary><c>repo/file</c> of the LoRA adapter when this model is the stock base plus an adapter (#2111); null otherwise.</summary>
+    [JsonPropertyName("variant_adapter")]
+    public string? VariantAdapter { get; init; }
+
+    /// <summary>The Variant column text: the tag, marked "+ LoRA" when the variant is the stock base plus an adapter.</summary>
+    [JsonIgnore]
+    public string VariantLabel => TrayVariantText.Label(Variant, VariantAdapter);
 }
 
 /// <summary>Response body of <c>GET /v1/models</c>.</summary>
@@ -64,6 +76,25 @@ public sealed record TrayAvailableModel
     /// <summary>On-disk size in bytes.</summary>
     [JsonPropertyName("size_bytes")]
     public long SizeBytes { get; init; }
+
+    /// <summary>Variants-index tag this file is (#2105); null for a stock file.</summary>
+    [JsonPropertyName("variant")]
+    public string? Variant { get; init; }
+
+    /// <summary>
+    /// <c>repo/file</c> of the LoRA adapter when this row is the stock base plus an adapter (#2111): the row is not a file, <see cref="FullPath"/> is
+    /// the stock base, and a load must name <see cref="ModelId"/> (see <see cref="LoadReference"/>) or the stock model would load without the adapter.
+    /// </summary>
+    [JsonPropertyName("variant_adapter")]
+    public string? VariantAdapter { get; init; }
+
+    /// <summary>The Variant column text: the tag, marked "+ LoRA" when the variant is the stock base plus an adapter.</summary>
+    [JsonIgnore]
+    public string VariantLabel => TrayVariantText.Label(Variant, VariantAdapter);
+
+    /// <summary>What to send as <c>model</c> to load this row: the model id for a base + adapter variant (never the base's path), the file path otherwise.</summary>
+    [JsonIgnore]
+    public string? LoadReference => VariantAdapter is not null ? ModelId : FullPath;
 
     /// <summary>(#454) The model key a load of this file produces — correlates with <see cref="TrayModelInfo.Id"/>.</summary>
     [JsonPropertyName("model_id")]
@@ -331,14 +362,25 @@ public sealed record TrayPullRequest
     [JsonPropertyName("repo_id")]
     public string? RepoId { get; init; }
 
-    /// <summary>File within the repo.</summary>
+    /// <summary>File within the repo. Omitted when pulling a variant (the index pins it).</summary>
     [JsonPropertyName("filename")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Filename { get; init; }
 
-    /// <summary>Git revision. Defaults to <c>main</c> server-side.</summary>
+    /// <summary>Git revision. Defaults to <c>main</c> server-side. Never sent with a <see cref="Variant"/> (the index pins it).</summary>
     [JsonPropertyName("revision")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Revision { get; init; }
+
+    /// <summary>Variants-index tag to pull (#2105): <see cref="RepoId"/> is then the BASE model and <see cref="Filename"/> is omitted. Null = stock.</summary>
+    [JsonPropertyName("variant")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Variant { get; init; }
+
+    /// <summary>Quant / file family of the base the variant replaces (only with <see cref="Variant"/>).</summary>
+    [JsonPropertyName("quant")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Quant { get; init; }
 
     /// <summary>
     /// True/omitted streams SSE; false returns 202 and the caller polls. Note the server treats an
@@ -400,6 +442,18 @@ public sealed record TrayPullJob
     [JsonPropertyName("model_path")]
     public string? ModelPath { get; init; }
 
+    /// <summary>Variants-index tag this job pulls (#2105); null for a stock pull.</summary>
+    [JsonPropertyName("variant")]
+    public string? Variant { get; init; }
+
+    /// <summary>The sha256 a variant download was verified against; set once the job completed.</summary>
+    [JsonPropertyName("verified_sha256")]
+    public string? VerifiedSha256 { get; init; }
+
+    /// <summary>A warning the job raised (for example an older file moved aside, safe to delete); null otherwise.</summary>
+    [JsonPropertyName("warning")]
+    public string? Warning { get; init; }
+
     /// <summary>Unix seconds at which the job started.</summary>
     [JsonPropertyName("started_at")]
     public long StartedAt { get; init; }
@@ -412,6 +466,68 @@ public sealed record TrayPullJob
     [JsonIgnore]
     public bool IsTerminal =>
         Status is "completed" or "failed" or "cancelled";
+}
+
+/// <summary>One model-variants-index entry, from <c>GET /v1/models/variants</c> (#2105).</summary>
+public sealed record TrayVariantInfo
+{
+    /// <summary>Base model repo.</summary>
+    [JsonPropertyName("base")] public string? Base { get; init; }
+    /// <summary>Quant / file family of the base.</summary>
+    [JsonPropertyName("quant")] public string? Quant { get; init; }
+    /// <summary>Variant spec to send as <c>variant</c> (<c>tag</c> or <c>tag:source</c>).</summary>
+    [JsonPropertyName("variant")] public string? Variant { get; init; }
+    /// <summary>Repo the file comes from.</summary>
+    [JsonPropertyName("repo")] public string? Repo { get; init; }
+    /// <summary>Pinned file.</summary>
+    [JsonPropertyName("file")] public string? File { get; init; }
+    /// <summary>Pinned revision.</summary>
+    [JsonPropertyName("revision")] public string? Revision { get; init; }
+    /// <summary>Pinned sha256.</summary>
+    [JsonPropertyName("sha256")] public string? Sha256 { get; init; }
+    /// <summary>Size in bytes when known.</summary>
+    [JsonPropertyName("size_bytes")] public long? SizeBytes { get; init; }
+    /// <summary>Licence.</summary>
+    [JsonPropertyName("license")] public string? License { get; init; }
+    /// <summary>Notes.</summary>
+    [JsonPropertyName("notes")] public string? Notes { get; init; }
+    /// <summary>Warning flags.</summary>
+    [JsonPropertyName("flags")] public string[]? Flags { get; init; }
+    /// <summary>True when a verified copy is already local (for a base + adapter variant: both files).</summary>
+    [JsonPropertyName("downloaded")] public bool? Downloaded { get; init; }
+    /// <summary>The adapter of a "base + LoRA adapter" variant (#2111), whose <see cref="Repo"/>/<see cref="File"/> then name the stock base; null for a whole-file variant.</summary>
+    [JsonPropertyName("adapter")] public TrayVariantAdapterInfo? Adapter { get; init; }
+}
+
+/// <summary>The adapter pin of a base + LoRA adapter entry of <c>GET /v1/models/variants</c> (#2111).</summary>
+public sealed record TrayVariantAdapterInfo
+{
+    /// <summary>Adapter repo.</summary>
+    [JsonPropertyName("repo")] public string? Repo { get; init; }
+    /// <summary>Adapter file.</summary>
+    [JsonPropertyName("file")] public string? File { get; init; }
+    /// <summary>Adapter licence.</summary>
+    [JsonPropertyName("license")] public string? License { get; init; }
+    /// <summary>Default scale.</summary>
+    [JsonPropertyName("scale")] public double? Scale { get; init; }
+    /// <summary>The model id the variant is served as.</summary>
+    [JsonPropertyName("model_id")] public string? ModelId { get; init; }
+}
+
+/// <summary>Text for the tray's variant columns.</summary>
+public static class TrayVariantText
+{
+    /// <summary>The tag, with "+ LoRA" appended for a variant that is the stock base plus an adapter; empty for stock.</summary>
+    public static string Label(string? variant, string? adapter) =>
+        string.IsNullOrEmpty(variant) ? "" : adapter is null ? variant : variant + " (+ LoRA)";
+}
+
+/// <summary>Response body of <c>GET /v1/models/variants</c>.</summary>
+public sealed record TrayVariantList
+{
+    /// <summary>The index entries.</summary>
+    [JsonPropertyName("variants")]
+    public TrayVariantInfo[]? Variants { get; init; }
 }
 
 /// <summary>Response body of <c>GET /v1/models/pull</c>.</summary>

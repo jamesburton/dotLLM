@@ -176,19 +176,28 @@ public static class OllamaApiEndpoint
     // ───────────────────────────────────── tags / ps / show ─────────────────────────────────────
 
     /// <summary>The names a client can use: profiles first, then every local model (ollama-store ones as name:tag).</summary>
-    private static List<(string Name, string Path, long Size, DateTimeOffset Modified, string? Quant)> ListNames()
+    private static List<(string Name, string Path, long Size, DateTimeOffset Modified, string? Quant, string? Variant)> ListNames()
     {
-        var result = new List<(string, string, long, DateTimeOffset, string?)>();
+        var result = new List<(string, string, long, DateTimeOffset, string?, string?)>();
         foreach (var (name, profile) in ModelProfileStore.List())
         {
             string? path;
-            try { path = ModelResolver.ResolveLocal(profile.From ?? "", null, includeOllama: true); }
+            string? profileVariant = ModelProfileStore.Resolve(name) is { } pr ? ModelProfileStore.Merge(pr.Chain).Variant : profile.Variant;
+            try
+            {
+                // A variant profile lists its pinned variant file (sidecar-verified, never hashed here), not the stock one (#2105).
+                path = profileVariant is not null
+                    ? ModelVariantStore.TryFindRecordedResolved(ModelVariantIndex.SelectFor(ModelProfileStore.Resolve(name)?.BaseReference ?? profile.From ?? "", null, profileVariant))?.ModelPath
+                    : ModelResolver.ResolveLocal(profile.From ?? "", null, includeOllama: true);
+            }
             catch (AmbiguousModelReferenceException) { path = null; }   // listed unresolved; a request naming it gets the candidate list (#1021)
+            catch (ModelVariantException) { path = null; }              // listed unresolved; a request naming it gets the variant error
             long size = path is null ? 0 : ModelResolver.FileLength(path);
-            result.Add((name, path ?? profile.From ?? "", size, path is null ? DateTimeOffset.UtcNow : File.GetLastWriteTimeUtc(path), QuantOf(path ?? profile.From)));
+            result.Add((name, path ?? profile.From ?? "", size, path is null ? DateTimeOffset.UtcNow : File.GetLastWriteTimeUtc(path), QuantOf(path ?? profile.From), profileVariant));
         }
         foreach (var m in ModelResolver.EnumerateLocal(includeOllama: true))
         {
+            if (ModelVariantStore.ReadRecord(m) is { IsAdapter: true }) continue;   // the LoRA adapter file of a base + adapter variant (#2111) is no model; its variant is listed below
             string stem = System.IO.Path.GetFileNameWithoutExtension(m.Filename);
             string name = ModelResolver.IdFor(m);   // repo-qualified: a bare stem collides across repos (two "q4_k_m"s listed as one)
             if (m.RepoId.StartsWith("ollama/", StringComparison.Ordinal))
@@ -197,8 +206,21 @@ public static class OllamaApiEndpoint
                 if (stem.StartsWith(safe + "-", StringComparison.Ordinal)) name = safe.Replace('_', '/') + ":" + stem[(safe.Length + 1)..];
             }
             if (result.Any(r => r.Item1.Equals(name, StringComparison.OrdinalIgnoreCase))) continue;   // a profile of that name shadows it
-            result.Add((name, m.FullPath, m.SizeBytes, m.DownloadedAt, QuantOf(m.Filename)));
+            result.Add((name, m.FullPath, m.SizeBytes, m.DownloadedAt, QuantOf(m.Filename), ModelVariantStore.ReadRecord(m)?.Spec));
         }
+        // Base + LoRA adapter variants (#2111): listed under their own id, never as the stock base.
+        try
+        {
+            foreach (var e in ModelVariantIndex.Load().Entries.Where(e => e.IsAdapter))
+            {
+                if (ModelVariantStore.TryFindRecordedResolved(e) is not { } r) continue;
+                string vid = AdapterVariantId.Of(e);
+                if (result.Any(x => x.Item1.Equals(vid, StringComparison.OrdinalIgnoreCase))) continue;
+                result.Add((vid, r.ModelPath, ModelResolver.FileLength(r.ModelPath) + ModelResolver.FileLength(r.AdapterPath!),
+                    File.GetLastWriteTimeUtc(r.AdapterPath!), QuantOf(e.File), e.Spec));
+            }
+        }
+        catch (ModelVariantException) { /* a broken index is reported by /v1/models/variants */ }
         return result;
     }
 
@@ -243,7 +265,7 @@ public static class OllamaApiEndpoint
     private static void Tags(Utf8JsonWriter w, ServerState state)
     {
         w.WriteStartArray("models");
-        foreach (var (name, path, size, modified, quant) in ListNames())
+        foreach (var (name, path, size, modified, quant, variant) in ListNames())
         {
             w.WriteStartObject();
             w.WriteString("name", name); w.WriteString("model", name);
@@ -251,6 +273,7 @@ public static class OllamaApiEndpoint
             w.WriteNumber("size", size);
             w.WriteString("digest", Digest(path, size));
             Details(w, quant);
+            if (variant is not null) w.WriteString("variant", variant);   // dotLLM extension (#2105): absent for a stock model
             w.WriteEndObject();
         }
         w.WriteEndArray();
@@ -286,6 +309,7 @@ public static class OllamaApiEndpoint
         string? path;
         try { path = ServerStartup.ResolveModelPath(name, null); }
         catch (AmbiguousModelReferenceException ex) { await Error(c, 400, ex.Message); return; }
+        catch (ModelVariantException ex) { await Error(c, 400, ex.Message); return; }
         if (path is null) { await Error(c, 404, $"model '{name}' not found"); return; }
 
         var mf = new StringBuilder($"FROM {profile?.From ?? path}\n");
@@ -365,7 +389,7 @@ public static class OllamaApiEndpoint
 
         double? keepAlive = ParseKeepAlive(root);
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        var activationError = await state.EnsureActiveAsync(name, keepAlive, ct);
+        var (activationError, activatedModelId, view) = await state.ActivateForRequestAsync(name, keepAlive, ct);
         if (activationError is not null)
         {
             await Error(c, activationError.Contains("not found", StringComparison.OrdinalIgnoreCase) ? 404 : 400,
@@ -373,7 +397,7 @@ public static class OllamaApiEndpoint
                     ? $"model '{name}' not found, try pulling it first" : activationError);
             return;
         }
-        if (!state.IsReady || state.Generator is null || state.ChatTemplate is null || state.Tokenizer is null)
+        if (!state.IsReady || state.Generator is null || view.ChatTemplate is null || view.Tokenizer is null)
         { await Error(c, 503, "no model loaded"); return; }
         double loadMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
 
@@ -394,7 +418,7 @@ public static class OllamaApiEndpoint
         // (#767) `think` -> the template's enable_thinking (and a level string -> reasoning_effort). A `format`
         // (JSON / schema) constrains decoding from the first token and cannot coexist with an open think block,
         // so it defaults thinking off unless `think: true` was asked for.
-        var options = BuildOptions(root, state.EffectiveSamplingDefaults, new ThreadingConfig(state.Options.Threads, state.Options.DecodeThreads));
+        var options = BuildOptions(root, state.EffectiveSamplingDefaultsFor(view), new ThreadingConfig(view.Options.Threads, view.Options.DecodeThreads));
         bool constrained = options.ResponseFormat is not (null or ResponseFormat.Text);
         ParseThink(root, out bool? think, out string? thinkLevel);
         var templateOptions = ReasoningSupport.BuildTemplateOptions(null, think, thinkLevel, null, constrained);
@@ -413,7 +437,7 @@ public static class OllamaApiEndpoint
                     ReasoningContent = Str(m, "thinking"),
                 });
             if (messages.Count == 0) { await Error(c, 400, "messages must not be empty"); return; }
-            if (!ReasoningSupport.TryApply(state.ChatTemplate, ProfileSystemPrompt.Apply(state.ActiveProfile?.System, messages.ToArray()),
+            if (!ReasoningSupport.TryApply(view.ChatTemplate, ProfileSystemPrompt.Apply(view.Profile?.System, messages.ToArray()),
                     templateOptions, out finalPrompt, out string? chatErr, out _))
             { await Error(c, 400, chatErr!); return; }
         }
@@ -424,15 +448,15 @@ public static class OllamaApiEndpoint
             var messages = new List<ChatMessage>();
             if (Str(root, "system") is { Length: > 0 } sys) messages.Add(new ChatMessage { Role = "system", Content = sys });
             messages.Add(new ChatMessage { Role = "user", Content = prompt! });
-            if (!ReasoningSupport.TryApply(state.ChatTemplate, ProfileSystemPrompt.Apply(state.ActiveProfile?.System, messages.ToArray()),
+            if (!ReasoningSupport.TryApply(view.ChatTemplate, ProfileSystemPrompt.Apply(view.Profile?.System, messages.ToArray()),
                     templateOptions, out finalPrompt, out string? genErr, out _))
             { await Error(c, 400, genErr!); return; }
         }
 
-        var plan = ReasoningSupport.Plan(state.Options.ReasoningFormat, null, constrained, finalPrompt, out _, state.ChatTemplate);
+        var plan = ReasoningSupport.Plan(view.Options.ReasoningFormat, null, constrained, finalPrompt, out _, view.ChatTemplate);
         options = plan.Gate(options, ReasoningSupport.UngatedStops);
         bool stream = !(root.TryGetProperty("stream", out var sv) && sv.ValueKind == JsonValueKind.False);
-        string modelId = state.Options.ModelId;
+        string modelId = activatedModelId;   // (#2116) the id the activation returned under the gate, not whatever is active by now
         string created() => DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
 
         void Chunk(Utf8JsonWriter w, string text, bool done, string? doneReason, InferenceTimings? t, int evalCount, double totalMs, string? thinking = null)
@@ -464,14 +488,16 @@ public static class OllamaApiEndpoint
         if (!stream)
         {
             InferenceResponse? result = null;
-            if (state.Scheduler is { } scheduler)
+            // (#2116) Bound to the admitted model's scheduler under the gate, not whatever scheduler is live now.
+            var binding = await state.BindSchedulerAsync(modelId, ct);
+            if (binding is not null)
             {
-                result = await state.EnqueueTrackedAsync(scheduler, new InferenceRequest
+                result = await state.EnqueueTrackedAsync(binding.Scheduler, new InferenceRequest
                 {
-                    TokenIds = state.Tokenizer.Encode(finalPrompt),
+                    TokenIds = binding.Tokenizer.Encode(finalPrompt),
                     Options = options,
                     ApiKey = c.Items.TryGetValue(RateLimitMiddleware.ApiKeyItemKey, out var k) ? k as string : null,
-                }, ct);
+                }, ct, modelId);
             }
             else
                 await state.ExecuteAsync(modelId, g => { result = g.Generate(finalPrompt, options, cancellationToken: ct); return Task.CompletedTask; }, ct);
@@ -479,7 +505,7 @@ public static class OllamaApiEndpoint
             RateLimitMiddleware.GetLease(c)?.ReportActualTokens(result!.PromptTokenCount + result.GeneratedTokenCount);
             c.Response.ContentType = "application/json; charset=utf-8";
             using var ms2 = new MemoryStream();
-            var (reasoning, answer, _) = plan.SplitComplete(result!.Text, state.Tokenizer);
+            var (reasoning, answer, _) = plan.SplitComplete(result!.Text, view.Tokenizer);
             using (var w = new Utf8JsonWriter(ms2))
                 Chunk(w, answer, true, result.FinishReason == FinishReason.Length ? "length" : "stop", result.Timings, result.GeneratedTokenCount,
                     System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds, reasoning);
@@ -524,8 +550,9 @@ public static class OllamaApiEndpoint
         }
 
         // (#1266) Same routing as the non-streaming path: on the scheduler, with no gate or model lease.
-        if (state.Scheduler is { } streamScheduler)
-            await StreamAsync(ServerState.SchedulerStream(state, streamScheduler, c, state.Tokenizer.Encode(finalPrompt), options)(ct));
+        var streamBinding = await state.BindSchedulerAsync(modelId, ct);   // (#2116)
+        if (streamBinding is not null)
+            await StreamAsync(ServerState.SchedulerStream(state, streamBinding.Scheduler, c, streamBinding.Tokenizer.Encode(finalPrompt), options, modelId)(ct));
         else
             await state.ExecuteAsync(modelId, g => StreamAsync(g.GenerateStreamingTokensAsync(finalPrompt, options, ct)), ct);
 

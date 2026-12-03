@@ -58,6 +58,94 @@ namespace DotLLM.Vulkan;
 /// </remarks>
 public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IVulkanResidualModifierHost, DotLLM.Core.Diagnostics.IHiddenStateTapHost
 {
+    /// <summary>
+    /// Applies a runtime LoRA adapter (#2108) on every host layout except the Gemma 4 backbone (Gemma 4 and DiffusionGemma), whose attention and FFN recorders
+    /// (<c>RecordGemma4Attention</c> / <c>RecordGemma4Ffn</c>) have no LoRA hook: an adapter is refused there, never silently dropped. A model that is not yet
+    /// constructed (reflection) reports the class-level capability.
+    /// </summary>
+    public bool SupportsRuntimeLora => Config is null || !IsGemma4Backbone;
+
+    private bool IsGemma4Backbone => Config.Architecture is DotLLM.Core.Configuration.Architecture.Gemma4 or DotLLM.Core.Configuration.Architecture.DiffusionGemma;
+
+    private ILoraAdapter? _loraValidated;   // last adapter that passed RequireAdapterAcceptable: the per-forward check is one reference compare
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Per site (#2108): an entry is accepted only when this model has an apply site for it on that layer's layout; every other entry is refused by name, so nothing is
+    /// uploaded and then skipped. Also here (they used to fail mid-forward): the adapter / model compatibility check, the absorbed-MLA <c>kv_b_proj</c> refusal and the
+    /// routed-expert shape check. Cached per adapter instance.
+    /// </remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _loraValidated)) return;
+        if (IsGemma4Backbone)
+            throw new LoraNotSupportedException(GetType(), "The Vulkan Gemma 4 attention / FFN recorders have no LoRA hook (CPU applies Gemma 4 adapters).");
+        if (_weights is null) return;   // not constructed (reflection): class-level capability only
+        var layers = _weights.Layers;
+        var entries = adapter.EnumerateWeights();
+        if (entries is null)
+        {
+            bool layout = false;
+            for (int i = 0; i < layers.Length && !layout; i++) layout = layers[i].Mla is not null || layers[i].Moe is not null;
+            if (layout)
+                throw new LoraNotSupportedException(
+                    $"LoRA adapter '{adapter.Name}' cannot enumerate its sites, so it cannot be checked against this model's MLA / MoE layers; refusing it rather than risk dropping entries.");
+            if (!adapter.IsCompatible(Config)) throw NotCompatible(adapter);
+            _loraValidated = adapter;
+            return;
+        }
+        List<string>? bad = null;
+        foreach (var (layer, proj, region, w) in entries)
+        {
+            string? why = region != LoraRegion.Any ? "region-scoped entries are not supported"
+                : (uint)layer >= (uint)layers.Length ? $"the model has {layers.Length} layers"
+                : LoraSiteRefusal(in layers[layer], proj, w);
+            if (why is not null) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");
+        }
+        if (bad is not null)
+            throw new LoraNotSupportedException(
+                $"LoRA adapter '{adapter.Name}': {nameof(VulkanTransformerModel)} cannot apply these adapter sites: {string.Join("; ", bad.Take(8))}{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. "
+                + "The adapter is refused rather than partly applied.");
+        // After the per-site check, so an unsupported site is named precisely instead of failing as a generic mismatch; this covers the dense shapes.
+        if (!adapter.IsCompatible(Config)) throw NotCompatible(adapter);
+        _loraValidated = adapter;
+    }
+
+    private static LoraNotSupportedException NotCompatible(ILoraAdapter adapter)
+        => new($"LoRA adapter '{adapter.Name}' is not compatible with the loaded model (layer count, hidden size, or per-projection dimensions mismatch).");
+
+    /// <summary>Why <paramref name="proj"/> has no apply site on a layer of this layout (or null when it has one). Mirrors the <c>MaybeApplyLoraDelta</c> / expert call sites.</summary>
+    private string? LoraSiteRefusal(in VulkanWeights.LayerBuffers lw, string proj, LoraLayerWeights w)
+    {
+        var mla = lw.Mla;
+        switch (proj)
+        {
+            case "q_proj":
+                return mla is { QLoraRank: > 0 } ? "this MLA layer factorises Q (q_a_proj / q_b_proj)" : null;
+            case "q_a_proj" or "q_b_proj":
+                return mla is { QLoraRank: > 0 } ? null : "no factorised Q on this layer";
+            case "kv_b_proj":
+                return mla is null ? "not an MLA layer" : _mlaAbsorbed ? "kv_b is never materialised on the absorbed MLA path" : null;
+            case "kv_a_proj_with_mqa":
+                return "the Vulkan MLA path splits it into latent and rope projections and has no hook (the CPU model applies it)";
+            case "k_proj" or "v_proj":
+                return mla is not null ? "MLA layers have no k_proj / v_proj" : null;
+            case "o_proj":
+                return null;
+            case "gate_proj" or "up_proj" or "down_proj":
+                return lw.Moe is not null ? "MoE layer: the dense FFN has no site, routed experts are adapted as mlp.experts.{j}.*" : null;
+        }
+        if (!Qwen3MoeHybridLora.TryParseExpertSite(proj, out int expert, out string kind))
+            return "no apply site for this projection on Vulkan (shared-expert and other targets are not adapted)";
+        if (lw.Moe is not { } moe) return "no routed experts on this layer";
+        if (_moeIndexedLoraDelta is null) return "the indexed per-expert LoRA kernel is not available in this build";
+        if (expert >= moe.NumExperts) return $"expert {expert} is outside the layer's {moe.NumExperts} experts";
+        (int inDim, int outDim) = kind == "down_proj" ? (moe.IntermediateSize, moe.HiddenSize) : (moe.HiddenSize, moe.IntermediateSize);
+        return w.InputDim != inDim || w.OutputDim != outDim
+            ? $"factor shape {w.InputDim}x{w.OutputDim} differs from the expert projection {inDim}x{outDim} (input x output)"
+            : null;
+    }
+
     private readonly VulkanDevice _device;
     private readonly VulkanWeights _weights;
     private readonly VulkanForwardState _state;
@@ -4268,7 +4356,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (adapter is null)
             return Forward(tokenIds, positions, deviceId, kvCache);
 
-        ValidateAdapterForModel(adapter);
+        RequireAdapterAcceptable(adapter);   // #2108: sites, compatibility, absorbed-MLA kv_b and expert shapes, all before any device work
 
         // Resolve / lazy-upload device-side LoRA buffers. Subsequent forwards
         // with the same adapter hit the cache and pay zero upload cost.
@@ -4298,18 +4386,6 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         }
     }
 
-    /// <summary>
-    /// Validates that <paramref name="adapter"/> is compatible with this
-    /// model. Projection support is governed by <see cref="ILoraAdapter.IsCompatible"/>;
-    /// unsupported runtime sites are no-ops rather than validation failures.
-    /// </summary>
-    private void ValidateAdapterForModel(ILoraAdapter adapter)
-    {
-        if (!adapter.IsCompatible(Config))
-            throw new InvalidOperationException(
-                $"LoRA adapter '{adapter.Name}' is not compatible with the loaded model "
-                + "(layer count, hidden size, or per-projection dimensions mismatch).");
-    }
 
     /// <summary>
     /// Phase 5f — Vulkan ForwardBatch override. Fuses the intra-block matmuls
@@ -4363,9 +4439,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (requests.Count == 0) return Array.Empty<ITensor>();
         if (requests.Count == 1)
         {
-            var r0 = requests[0];
-            return new[] { Forward(r0.TokenIds.Span, r0.Positions.Span,
-                                   deviceId, r0.KvCache, r0.Adapter) };
+            return new[] { ForwardRequest(requests[0], deviceId) };
         }
 
         // Partition into "simple" (fused batched path) and "complex" (per-seq fallback).
@@ -4421,10 +4495,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             var r = requests[i];
             // A compact sliding-window cache (#1176) stores rows relative to a per-layer base and may
             // need growing first; the batched KV scatter writes absolute rows, so it takes the per-seq path.
-            bool simple = !modelHasMlaOrMoe
-                       && r.Adapter is null
-                       && r.KvCache is VulkanKvCache { HasCompactWindows: false } bc
-                       && (bc.Storage == VulkanKvStorage.F32 || (bc.Storage == VulkanKvStorage.F16 && _kvF16Writer is { SupportsScatter: true } && _attentionKvF16 is not null));
+            bool simple = IsFusedBatchEligible(modelHasMlaOrMoe, r.Adapter, r.KvCache as VulkanKvCache,
+                _kvF16Writer is { SupportsScatter: true } && _attentionKvF16 is not null);
             (simple ? simpleIdx : complexIdx).Add(i);
         }
 
@@ -4438,7 +4510,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             if (tapped) _tapState!.SeqId = i;
             try
             {
-                results[i] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter);
+                results[i] = ForwardRequest(r, deviceId);
             }
             finally
             {
@@ -4450,10 +4522,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (simpleIdx.Count < 2)
         {
             foreach (int i in simpleIdx)
-            {
-                var r = requests[i];
-                results[i] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter);
-            }
+                results[i] = ForwardRequest(requests[i], deviceId);
             return results;
         }
 
@@ -4461,6 +4530,20 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         ForwardBatchSimple(requests, simpleIdx, deviceId, results);
         return results;
     }
+
+    /// <summary>
+    /// Whether one batched request may take the fused (packed) batch path. A request that carries a LoRA adapter NEVER does (#2108): the fused layer loop has no LoRA sites,
+    /// so it would answer from the base model; it falls back to the per-sequence <c>Forward(adapter)</c>. Extracted so a test can pin that without a GPU.
+    /// </summary>
+    internal static bool IsFusedBatchEligible(bool modelBlocksFusion, ILoraAdapter? adapter, VulkanKvCache? cache, bool f16ScatterAvailable)
+        => !modelBlocksFusion
+           && adapter is null
+           && cache is { HasCompactWindows: false } bc
+           && (bc.Storage == VulkanKvStorage.F32 || (bc.Storage == VulkanKvStorage.F16 && f16ScatterAvailable));
+
+    /// <summary>The per-sequence forward of one batched request, carrying the request's own adapter (the fallback and single-request routes of <see cref="ForwardBatch"/>).</summary>
+    private ITensor ForwardRequest(SequenceForwardRequest r, int deviceId)
+        => Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter);
 
     /// <summary>Count of <see cref="ForwardBatch"/> calls that took the fused batched path (test hook: proves a cache format is batchable, #1151).</summary>
     public long ForwardBatchFusedCount { get; private set; }
