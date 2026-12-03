@@ -75,31 +75,32 @@ public static class EmbeddingsEndpoint
     /// </summary>
     internal static async Task<EmbedResult> ComputeAsync(ServerState state, EmbeddingRequest request, CancellationToken ct)
     {
-        var activationError = await state.EnsureActiveAsync(request.Model, keepAliveOverride: null, ct);
+        var (activationError, admittedModelId, view) = await state.ActivateForRequestAsync(request.Model, keepAliveOverride: null, ct);
         if (activationError is not null)
         {
             return EmbedResult.Fail(400, activationError);
         }
 
-        if (!state.IsReady || state.Model is null || state.Tokenizer is null || state.Config is null)
+        if (!state.IsReady || view.Model is null || view.Tokenizer is null || view.Config is null)
         {
             return EmbedResult.Fail(503, "No model loaded");
         }
 
-        if (state.Model is not IEmbeddingModel preGateModel)
+        if (view.Model is not IEmbeddingModel preGateModel)
         {
-            return EmbedResult.Fail(501, $"The loaded model ({state.Model.GetType().Name}) does not support embedding extraction. "
+            return EmbedResult.Fail(501, $"The loaded model ({view.Model.GetType().Name}) does not support embedding extraction. "
                 + "POST /v1/embeddings is implemented for the CPU backend and, for decoder embedders (Qwen3-Embedding), Vulkan (#1406); "
                 + "run the server with --device cpu or --device vulkan to use it.");
         }
 
-        string admittedModelId = state.Options.ModelId;
-        int outDims = state.Config.HiddenSize;
+        // (#2116) admittedModelId and the model/config/tokenizer below are the activated model's, captured together under the gate.
+        var config = view.Config;
+        int outDims = config.HiddenSize;
         if (request.Dimensions is { } dims)
         {
-            if (dims < 1 || dims > state.Config.HiddenSize)
+            if (dims < 1 || dims > config.HiddenSize)
             {
-                return EmbedResult.Fail(400, $"'dimensions' must be between 1 and the model's hidden size ({state.Config.HiddenSize}), got {dims}.");
+                return EmbedResult.Fail(400, $"'dimensions' must be between 1 and the model's hidden size ({config.HiddenSize}), got {dims}.");
             }
             outDims = dims;
         }
@@ -140,20 +141,20 @@ public static class EmbeddingsEndpoint
                 + "Pass \"pooling\": \"last\" (or \"mean\"/\"cls\") explicitly.");
         }
 
-        var tokenizer = state.Tokenizer;
+        var tokenizer = view.Tokenizer;
         // #1398: decoder embedders pooled on the last token need the EOS appended to text inputs.
         var parsed = EmbeddingInputParser.Parse(
             request.Input,
             text => EmbeddingPooler.AppendEos(
                 tokenizer.Encode(text).ToArray(), preGateModel.DeclaredPoolingType, preGateModel.AppendsEosForLastPooling, tokenizer.EosTokenId, request.AddEos),
-            state.Config.VocabSize);
+            config.VocabSize);
         if (!parsed.Ok)
         {
             return EmbedResult.Fail(400, parsed.Error!);
         }
 
         var sequences = parsed.Sequences!;
-        int maxSeq = state.Config.MaxSequenceLength;
+        int maxSeq = config.MaxSequenceLength;
         for (int i = 0; i < sequences.Count; i++)
         {
             if (sequences[i].Length > maxSeq)
@@ -163,7 +164,7 @@ public static class EmbeddingsEndpoint
         }
 
         bool normalize = request.Normalize ?? true;
-        int hiddenSize = state.Config.HiddenSize;
+        int hiddenSize = config.HiddenSize;
 
         int promptTokens = 0;
         foreach (var seq in sequences) promptTokens += seq.Length;
