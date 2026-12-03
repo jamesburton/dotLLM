@@ -236,6 +236,28 @@ public sealed unsafe class TransformerModelMoeRoutingLoraTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// A bare dense <c>gate_proj</c> / <c>up_proj</c> / <c>down_proj</c> entry on a MoE layer has no apply site (the MoE branch replaces the dense FFN; HF / llama.cpp name the experts
+    /// <c>mlp.experts.{j}.*</c> and the shared expert <c>mlp.shared_expert.*</c>): it used to pass admission and be silently dropped (logit difference exactly 0). It is refused by name, like on CUDA and Vulkan.
+    /// </summary>
+    [Theory]
+    [InlineData("gate_proj", Fx.Hidden, Fx.MoeInter)]
+    [InlineData("up_proj", Fx.Hidden, Fx.MoeInter)]
+    [InlineData("down_proj", Fx.MoeInter, Fx.Hidden)]
+    public void DenseFfnNameOnAMoeLayer_IsRefusedByName_NotSilentlyDropped(string proj, int inDim, int outDim)
+    {
+        string path = Path.Combine(_scratch, "dense-name.safetensors");
+        var fx = Fx.Build(5);
+        fx.WriteTo(path);
+        using var sf = SafetensorsFile.Open(path);
+        using var model = TransformerModel.LoadFromSafetensors(sf, fx.Config);
+        using var adapter = new LoraAdapter("dense-on-moe", 2, 4f, ["fixture"]);
+        adapter.AddLayerWeights(1, proj, new LoraLayerWeights(LoraAdapter.AllocAligned((long)outDim * 2), LoraAdapter.AllocAligned(2L * inDim), inDim, outDim));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(adapter));
+        Assert.Contains($"layer 1 '{proj}'", ex.Message);
+        Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(model, adapter));
+    }
+
     /// <summary>A router factor of the wrong width is rejected before any compute, not read out of bounds.</summary>
     [Fact]
     public void WrongWidthRouterFactor_IsRejectedBeforeCompute()
