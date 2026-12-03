@@ -318,6 +318,23 @@ public sealed unsafe class LoraEmbeddingLmHeadTests : IDisposable
         finally { runtime.Model.Dispose(); runtime.File.Dispose(); merged.Model.Dispose(); merged.File.Dispose(); }
     }
 
+    /// <summary>A host with no embedding / head hook refuses the adapter by name, before any compute (never a silent drop): the CPU Qwen3.5 / 3.6 MoE hybrid stands for the hosts that are not wired yet.</summary>
+    [Theory]
+    [InlineData("embed_tokens")]
+    [InlineData("lm_head")]
+    public void AHostWithoutAHook_RefusesTheModelLevelSiteByName(string site)
+    {
+        using var fx = DotLLM.Tests.Unit.Models.Architectures.Qwen3MoeHybridLoraFixture.Build(5);
+        const int hidden = DotLLM.Tests.Unit.Models.Architectures.Qwen3MoeHybridLoraFixture.Hidden, vocab = DotLLM.Tests.Unit.Models.Architectures.Qwen3MoeHybridLoraFixture.VocabSize;
+        int inDim = site == "embed_tokens" ? vocab : hidden, outDim = site == "embed_tokens" ? hidden : vocab;
+        using var adapter = new LoraAdapter("m", 2, 4f, [site]);
+        adapter.AddLayerWeights(LoraAdapter.ModelLayerIndex, site, new LoraLayerWeights(LoraAdapter.AllocAligned(outDim * 2), LoraAdapter.AllocAligned(2 * inDim), inDim, outDim));
+        using var m = Qwen3MoeHybridTransformerModel.BuildFromPrebuiltWeights(fx.Config, fx.Layers, fx.OutputNormWeight, fx.TokenEmbedPtr, QuantizationType.F32,
+            fx.OutputWeightPtr, QuantizationType.F32, vocab, hidden);
+        var ex = Assert.Throws<LoraNotSupportedException>(() => m.Forward([1, 2], [0, 1], -1, null, adapter));
+        Assert.Contains(site, ex.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void ModelLevelSites_AreCheckedAgainstTheModelShape()
     {
