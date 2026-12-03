@@ -238,8 +238,8 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
 
     /// <summary>Hooks without a site, a site on the wrong layer kind and a misfit shape are refused before any device work, as on the CPU.</summary>
     [SkippableTheory]
-    [InlineData("mlp.gate", 0, 32, 4)]
-    [InlineData("mlp.shared_expert_gate", 0, 32, 1)]
+    [InlineData("mlp.gate", 0, 32, 5)]   // wrong width (#2131: the router is hooked, shape-checked)
+    [InlineData("mlp.shared_expert_gate", 0, 32, 2)]   // wrong width (#2131)
     [InlineData("q_proj", 0, 32, 96)]            // an attention site on a GDN layer
     [InlineData("in_proj_qkv", 2, 32, 40)]       // a GDN site on an attention layer
     [InlineData("q_proj", 2, 96, 32)]            // swapped in/out dims
