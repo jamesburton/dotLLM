@@ -6,7 +6,10 @@ namespace DotLLM.Models.Architectures;
 /// <summary>Validates the runtime projections implemented by the LFM2 hybrid model.</summary>
 internal static class Lfm2Lora
 {
-    public static void Validate(ILoraAdapter adapter, ModelConfig config)
+    /// <param name="adapter">The adapter to admit.</param>
+    /// <param name="config">The model's config.</param>
+    /// <param name="allowRoutedExperts">False on a backend with no routed-expert hook: such an entry is refused whole, naming it (a <see cref="LoraNotSupportedException"/>), never skipped.</param>
+    public static void Validate(ILoraAdapter adapter, ModelConfig config, bool allowRoutedExperts = true)
     {
         if (adapter.Rank <= 0) throw new ArgumentException("LoRA rank must be positive.", nameof(adapter));
         var entries = adapter.EnumerateWeights()
@@ -14,6 +17,7 @@ internal static class Lfm2Lora
         foreach (var (layer, proj, region, w) in entries)
         {
             string site = $"LoRA '{adapter.Name}' layer {layer} projection '{proj}'";
+            if (region != LoraRegion.Any) throw new LoraNotSupportedException($"{site}: region-scoped entries are not supported by LFM2 (a text-only model: the region would be silently dropped).");
             if ((uint)layer >= (uint)config.NumLayers) throw new ArgumentException($"{site}: layer is outside the model.");
             int h = config.HiddenSize, q = config.NumAttentionHeads * config.HeadDim;
             int kv = config.HybridLayout!.HeadCountKv[layer] * config.HeadDim;
@@ -32,6 +36,8 @@ internal static class Lfm2Lora
                 default:
                     if (proj.StartsWith("mlp.experts.", StringComparison.Ordinal))
                     {
+                        if (!allowRoutedExperts)
+                            throw new LoraNotSupportedException($"{site}: this LFM2 backend has no routed-expert LoRA hook yet (conv in_proj / out_proj, attention q / k / v / o and dense gate / up / down apply). The adapter is refused rather than half applied.");
                         string[] parts = proj.Split('.');
                         if (moe && parts.Length == 4 && int.TryParse(parts[2], out int e) && (uint)e < (uint)config.Moe.NumExperts && parts[2] == e.ToString(System.Globalization.CultureInfo.InvariantCulture) && parts[3] is "gate_proj" or "up_proj" or "down_proj")
                         { expected = parts[3] == "down_proj" ? (config.Moe.MoeIntermediateSize, h) : (h, config.Moe.MoeIntermediateSize); break; }
