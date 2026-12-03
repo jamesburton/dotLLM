@@ -29,6 +29,10 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
     /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    /// <remarks>Whole-adapter admission before any prefill (#2167): every entry must be a site this model applies, on the right layer kind, with the base projection's shape.</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter) => Lfm2Lora.Validate(adapter, Config);
+
     private readonly GgufFile? _gguf;
     private readonly Lfm2Layer[] _layers;
     private readonly float[] _outputNormWeight;
@@ -322,8 +326,16 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
         // previous prompt's short-conv history first. A caller-threaded state is never touched.
         if (kvCache is null && state is null && positions[0] == 0)
             ResetSequenceState();
+        var boundState = state ?? _defaultState;
+        {
+            // Conv history and cached K/V are adapter-dependent: never continue one adapter's (or base's) under another (#2199).
+            bool continuing = positions[0] > 0;
+            if (kvCache is not null) LoraOwnership.Bind(kvCache, adapter, continuing, hasHistory: kvCache.CurrentLength > 0, "KV cache");
+            if (LoraOwnership.Bind(boundState, adapter, continuing, hasHistory: true, "LFM2 conv state")) boundState.Reset();
+            LoraOwnership.Bind(boundState, adapter, false, false, "LFM2 conv state");
+        }
         var prevState = _activeState;
-        _activeState = state ?? _defaultState;
+        _activeState = boundState;
         try
         {
             _s.Ensure(T, Config, _lCache, 0);

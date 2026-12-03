@@ -34,6 +34,23 @@ public static unsafe class PeftAdapterLoader
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <summary>
+    /// Liquid LFM2 / LFM2-MoE / LFM3 module names (#2167), verified against the safetensors tensor index of <c>LiquidAI/LFM3-1.7B</c>
+    /// (<c>model.layers.N.conv.{in_proj,out_proj}</c>, <c>self_attn.{q,k,v,o}_proj</c> and the per-head gate <c>self_attn.gate_proj</c>, <c>feed_forward.{w1,w2,w3}</c>;
+    /// LFM2 writes the attention output as <c>self_attn.out_proj</c>). Mapped to the runtime site names: <c>conv.in_proj</c> / <c>conv.out_proj</c> to <c>in_proj</c> / <c>out_proj</c>
+    /// (the short-conv projections), <c>self_attn.out_proj</c> to <c>o_proj</c>, <c>self_attn.gate_proj</c> to <c>attn_gate</c> (NOT the FFN <c>gate_proj</c>), <c>feed_forward.w1</c> /
+    /// <c>w3</c> / <c>w2</c> to the dense FFN <c>gate_proj</c> / <c>up_proj</c> / <c>down_proj</c>. Matched BEFORE <see cref="ProjectionPathRegex"/>, which would read
+    /// <c>self_attn.gate_proj</c> as the FFN gate.
+    /// </summary>
+    private static readonly Regex LfmPathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?model\.layers\.(?<layer>\d+)\.(?:conv\.(?<cp>in_proj|out_proj)|self_attn\.(?<ap>out_proj|gate_proj)|feed_forward\.(?<fp>w1|w2|w3))\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static string MapLfmProjection(Match m)
+        => m.Groups["cp"].Success ? m.Groups["cp"].Value
+         : m.Groups["ap"].Success ? (m.Groups["ap"].Value == "out_proj" ? "o_proj" : "attn_gate")
+         : m.Groups["fp"].Value switch { "w1" => "gate_proj", "w3" => "up_proj", _ => "down_proj" };
+
+    /// <summary>
     /// DiffusionGemma's <c>decoder.self_conditioning.{gate,up,down}_proj</c> LoRA tensors —
     /// the model-level self-conditioning module (runs once per forward, not inside the
     /// per-layer loop, so it has no real transformer layer index). Matched separately from
@@ -203,8 +220,16 @@ public static unsafe class PeftAdapterLoader
             string which; // "A" or "B"
             LoraRegion region;
 
+            var lfmMatch = LfmPathRegex.Match(tensor.Name);
             var match = ProjectionPathRegex.Match(tensor.Name);
-            if (match.Success)
+            if (lfmMatch.Success)
+            {
+                layer = int.Parse(lfmMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                proj = MapLfmProjection(lfmMatch);
+                which = lfmMatch.Groups["which"].Value;
+                region = LoraRegion.Any;
+            }
+            else if (match.Success)
             {
                 layer = int.Parse(match.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
                 proj = match.Groups["proj"].Value;

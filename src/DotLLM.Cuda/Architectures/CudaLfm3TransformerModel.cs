@@ -31,11 +31,11 @@ namespace DotLLM.Cuda.Architectures;
 /// A rejected speculative draft therefore leaves no trace, unlike the CPU and Vulkan hosts the issue describes.
 /// </para>
 /// <para>
-/// <b>LoRA.</b> Refused by name (<see cref="LoraNotSupportedException"/>): LFM3 has no LoRA site contract on any backend yet (the CPU model throws "LoRA adapters are not supported for
-/// LFM3 yet"; #1571, #2143), and this host does not invent a second one.
+/// <b>LoRA</b> (#2169, epic #2143): all ten sites of the shared contract <see cref="Lfm3LoraSites"/>, admitted whole through <see cref="Lfm3LoraSites.Validate"/> and applied through the
+/// fused F16-factor delta kernel; see the <c>Lora</c> partial. The conv state and the K/V are bound to their adapter (<see cref="LoraOwnership"/>).
 /// </para>
 /// </remarks>
-public sealed unsafe class CudaLfm3TransformerModel : IModel
+public sealed unsafe partial class CudaLfm3TransformerModel : IModel
 {
     private readonly GpuSpillMonitor _spillMonitor = new(() => "CudaLfm3TransformerModel");
     private readonly CudaContext _context;
@@ -368,6 +368,7 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
         _context.MakeCurrent(); _stream.Synchronize();
         foreach (var l in _layers) if (l.IsConv)
             CudaDriverApi.cuMemsetD8_v2(l.ConvState, 0, (nuint)((long)(_lCache - 1) * Config.HiddenSize * sizeof(float))).ThrowOnError();
+        LoraOwnership.Clear(_stateOwner);   // a zero state belongs to nobody (the next forward binds it)
     }
 
     private sealed class ConvCheckpoint(nint[] states) : IDisposable
@@ -395,7 +396,9 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
             _stream.Synchronize();
         }
         catch { foreach (nint p in states) if (p != 0) CudaDriverApi.cuMemFree_v2(p); throw; }
-        return new ConvCheckpoint(states);
+        var checkpoint = new ConvCheckpoint(states);
+        LoraOwnership.Copy(_stateOwner, checkpoint);   // the snapshot is the adapter's history, not the base model's
+        return checkpoint;
     }
 
     /// <inheritdoc/>
@@ -410,6 +413,7 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
         for (int i = 0; i < _layers.Length; i++)
             if (_layers[i].IsConv) Copy(_layers[i].ConvState, cp.States[i], bytes);
         _stream.Synchronize();
+        LoraOwnership.Copy(cp, _stateOwner);
     }
 
     /// <inheritdoc/>
@@ -418,15 +422,6 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
     /// <inheritdoc/>
     public bool TrySetAllRowLogitsLimit(int maxSeqLen) { _allRowLogitsLimit = Math.Max(_allRowLogitsLimit, maxSeqLen); return true; }
 
-    // ───────────────────────────── LoRA (named refusal) ─────────────────────────────
-
-    private const string LoraRefusal =
-        "CUDA LFM3 refuses runtime LoRA by name: LFM3 has no LoRA site contract on any backend yet (the CPU model throws 'LoRA adapters are not supported for LFM3 yet'; follow-up of #1571, " +
-        "epic #2143), and this host does not invent a second contract. It will apply the CPU contract once that lands.";
-
-    /// <inheritdoc/>
-    public void RequireAdapterAcceptable(ILoraAdapter adapter) => throw new LoraNotSupportedException(typeof(CudaLfm3TransformerModel), LoraRefusal);
-
     // ───────────────────────────── forward ─────────────────────────────
 
     /// <inheritdoc/>
@@ -434,22 +429,15 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
-        => ForwardCore(tokenIds, positions, deviceId, kvCache, tokenIds.Length > _allRowLogitsLimit);
+        => ForwardCore(tokenIds, positions, deviceId, kvCache, tokenIds.Length > _allRowLogitsLimit, null);
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly)
-        => ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);
-
-    /// <inheritdoc/>
-    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
-    {
-        if (adapter is not null) RequireAdapterAcceptable(adapter);
-        return Forward(tokenIds, positions, deviceId, kvCache);
-    }
+        => ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, null);
 
     /// <summary>
     /// One request at a time against the one model-owned recurrent state (as the LFM2 host): several interleaved sequences would corrupt the conv state, so they are refused by name.
-    /// An adapter on any request is refused (see <see cref="RequireAdapterAcceptable"/>).
+    /// Each request carries its own adapter (or none), admitted whole through <see cref="RequireAdapterAcceptable"/>.
     /// </summary>
     public IReadOnlyList<ITensor> ForwardBatch(IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
     {
@@ -457,10 +445,10 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
         if (requests.Count > 1 || requests.Any(r => r.SsmState is not null))
             throw new NotSupportedException("CUDA LFM3 supports one model-owned recurrent sequence at a time: a ForwardBatch of several sequences (or one carrying its own SsmState) is not supported.");
         foreach (var r in requests) if (r.Adapter is not null) RequireAdapterAcceptable(r.Adapter);
-        return requests.Select(r => ForwardCore(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.LastTokenLogitsOnly)).ToArray();
+        return requests.Select(r => ForwardCore(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.LastTokenLogitsOnly, r.Adapter)).ToArray();
     }
 
-    private ITensor ForwardCore(ReadOnlySpan<int> ids, ReadOnlySpan<int> positions, int deviceId, IKvCache? cache, bool lastOnly)
+    private ITensor ForwardCore(ReadOnlySpan<int> ids, ReadOnlySpan<int> positions, int deviceId, IKvCache? cache, bool lastOnly, ILoraAdapter? adapter)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         int T = ids.Length, H = Config.HiddenSize, V = Config.VocabSize;
@@ -478,10 +466,16 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
             throw new ArgumentException("CUDA LFM3 cached forwards must append contiguous positions at the handle's length, within its capacity.", nameof(positions));
         if (cache is not null && !ReferenceEquals(cache, _cacheOwner) && cache.CurrentLength > 0)
             throw new NotSupportedException("CUDA LFM3 cannot resume another handle's K/V: the storage is model-owned and was overwritten.");
+        if (adapter is not null) RequireAdapterAcceptable(adapter);   // whole-adapter admission (Lfm3LoraSites.Validate) before any device work
         _context.MakeCurrent();
+        int chunk = Math.Min(T, Math.Max(1, ChunkRows));
+        // Whole-adapter admission and staging before any state is touched (a refusal or a failed staging leaves the model exactly as it was).
+        if (adapter is not null) PrepareLora(adapter, chunk);
 
         // A forward at position 0 is a new sequence, with or without a KV handle: drop the conv history first (#1786 contract).
         if (positions[0] == 0) ResetSequenceState();
+        // The conv state and the K/V depend on the adapter that produced them: never continue one adapter's (or the base model's) under another.
+        BindOwnership(cache, adapter, positions[0]);
 
         if (cache is not null)
         {
@@ -490,9 +484,9 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
             _kvLength = positions[0];
         }
 
-        int chunk = Math.Min(T, Math.Max(1, ChunkRows));
         int totalRows = lastOnly ? 1 : T;
         var result = UnmanagedTensor.Allocate(new TensorShape(totalRows, V), DType.Float32, deviceId);
+        _activeLora = adapter;
         try
         {
             // Uncached window: K/V of every attention layer for the whole call (a later chunk reads its own layer's earlier rows).
@@ -518,6 +512,7 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
             _stream.Synchronize();
         }
         catch { result.Dispose(); throw; }
+        finally { _activeLora = null; }
         if (cache is CudaHybridKvCacheHandle handle) { handle.Advance(positions[T - 1] + 1); _kvLength = positions[T - 1] + 1; }
         return result;
     }
@@ -545,8 +540,10 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
             if (l.IsConv)
             {
                 Project(l.In, norm, proj, R);
+                ApplyLora(i, Lfm3LoraSites.InProj, norm, proj, R);
                 _lfm2.Conv(l.ConvState, proj, l.ConvWeight, mix, _lCache, H, R, streamH);
                 Project(l.Out, mix, norm, R);
+                ApplyLora(i, Lfm3LoraSites.OutProj, mix, norm, R);
             }
             else Attention(l, i, R, positions, posDev, norm, kc, vc);
             if (l.PostOperatorNorm != 0 && Mutation != Lfm3Mutant.NoPostNorms) _kernels.LaunchRmsNormF32(norm, l.PostOperatorNorm, norm, H, eps, R, streamH);
@@ -555,8 +552,10 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
             Copy(residual, hidden, hb);
             _kernels.LaunchRmsNormF32(hidden, l.FfnNorm, norm, H, eps, R, streamH);
             Project(l.Gate, norm, gate, R); Project(l.Up, norm, up, R);
+            ApplyLora(i, Lfm3LoraSites.GateProj, norm, gate, R); ApplyLora(i, Lfm3LoraSites.UpProj, norm, up, R);   // before SwiGLU
             _kernels.LaunchSwiGLUF32(gate, up, gate, F, R, streamH);
             Project(l.Down, gate, norm, R);
+            ApplyLora(i, Lfm3LoraSites.DownProj, gate, norm, R);   // takes the SwiGLU output
             if (l.PostFfnNorm != 0 && Mutation != Lfm3Mutant.NoPostNorms) _kernels.LaunchRmsNormF32(norm, l.PostFfnNorm, norm, H, eps, R, streamH);
             _kernels.LaunchAddF32(residual, norm, hidden, R * H, streamH);
         }
@@ -597,6 +596,9 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
         nint q = Scratch("q", (long)R * qE * sizeof(float)), k = Scratch("k", (long)R * kvE * sizeof(float)), v = Scratch("v", (long)R * kvE * sizeof(float));
         nint gate = Scratch("attn_gate", (long)R * nh * sizeof(float)), attnOut = Scratch("attn_out", (long)R * qE * sizeof(float));
         Project(l.Q, norm, q, R); Project(l.K, norm, k, R); Project(l.V, norm, v, R); Project(l.AttnGate, norm, gate, R);
+        // q / k / v deltas join before QK-norm and RoPE; the gate delta joins the gate LOGITS (the attention kernel applies the sigmoid).
+        ApplyLora(layerIndex, Lfm3LoraSites.QProj, norm, q, R); ApplyLora(layerIndex, Lfm3LoraSites.KProj, norm, k, R);
+        ApplyLora(layerIndex, Lfm3LoraSites.VProj, norm, v, R); ApplyLora(layerIndex, Lfm3LoraSites.AttnGate, norm, gate, R);
         _kernels.LaunchRmsNormF32(q, l.QNorm, q, hd, eps, R * nh, streamH);
         _kernels.LaunchRmsNormF32(k, l.KNorm, k, hd, eps, R * nkv, streamH);
         // Sliding layers rotate every pair with theta 1e4; global layers use theta 1e6 and rotate only the first rope_freqs pairs (the zero-frequency tail is the identity).
@@ -613,6 +615,7 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
 
         _lfm3.Attention(q, kc[slot], vc[slot], gate, posDev, attnOut, R, nh, nkv, hd, Mutation == Lfm3Mutant.SlidingAsGlobal ? 0 : l.Window, 1.0f / MathF.Sqrt(hd), streamH);
         Project(l.O, attnOut, norm, R);
+        ApplyLora(layerIndex, Lfm3LoraSites.OProj, attnOut, norm, R);   // takes the sigmoid-gated attention output
     }
 
     /// <inheritdoc/>
@@ -624,6 +627,7 @@ public sealed unsafe class CudaLfm3TransformerModel : IModel
         CudaDriverApi.cuCtxSetCurrent(_context.Handle);
         CudaDriverApi.cuStreamSynchronize(_stream.Handle);
         FreeKv();
+        DisposeLora();
         foreach (var b in _scratch.Values) CudaDriverApi.cuMemFree_v2(b.Ptr);
         foreach (nint p in _weights) CudaDriverApi.cuMemFree_v2(p);
         _scratch.Clear(); _weights.Clear();

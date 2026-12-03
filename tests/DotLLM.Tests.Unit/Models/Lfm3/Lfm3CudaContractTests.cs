@@ -90,19 +90,25 @@ public sealed unsafe class Lfm3CudaContractTests : IDisposable
         Assert.NotNull(SpeculationSupport.TargetBlocker(cpu));                                                       // #2032 remains open on CPU (and Vulkan); not this PR's scope
     }
 
+    /// <summary>
+    /// The host applies LoRA through the shared contract (#2169, #2199): <c>SupportsRuntimeLora</c> is true, and an adapter with a site the layer does not have is refused whole, naming it, through
+    /// <c>RequireAdapterAcceptable</c>, the adapter-aware <c>Forward</c> (both overloads) and <c>ForwardBatch</c>, all before any device state is touched (an uninitialised host with only its config set).
+    /// </summary>
     [Fact]
-    public void CudaHost_RefusesLoraByName_BeforeTouchingAnyDevice()
+    public void CudaHost_AdmitsThroughTheSharedContract_BeforeTouchingAnyDevice()
     {
+        var cpu = Load(SyntheticLfm3Gguf.Tiny, "cpu-config");
         var cuda = (CudaLfm3TransformerModel)RuntimeHelpers.GetUninitializedObject(typeof(CudaLfm3TransformerModel));
-        var adapter = new DotLLM.Core.Lora.LoraAdapter("x", 2, 4f, ["q_proj"]);
-        Assert.False(((IModel)cuda).SupportsRuntimeLora);
-        var ex = Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(cuda, adapter));
-        Assert.Contains("CudaLfm3TransformerModel", ex.Message);
-        var ex2 = Assert.Throws<LoraNotSupportedException>(() => cuda.RequireAdapterAcceptable(adapter));
-        Assert.Contains("no LoRA site contract", ex2.Message);
+        typeof(CudaLfm3TransformerModel).GetField("<Config>k__BackingField", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(cuda, cpu.Config);
+        Assert.True(((IModel)cuda).SupportsRuntimeLora);
+        using var adapter = new DotLLM.Core.Lora.LoraAdapter("x", 2, 4f, ["q_proj"]);
+        adapter.AddLayerWeights(0, "q_proj", new LoraLayerWeights(DotLLM.Core.Lora.LoraAdapter.AllocAligned(2L * 128), DotLLM.Core.Lora.LoraAdapter.AllocAligned(2L * 64), 64, 128));   // layer 0 is a conv layer
+        var ex = Assert.Throws<LoraNotSupportedException>(() => cuda.RequireAdapterAcceptable(adapter));
+        Assert.Contains("layer 0 'q_proj'", ex.Message);
         Assert.Throws<LoraNotSupportedException>(() => cuda.Forward([1], [0], 0, null, adapter));
+        Assert.Throws<LoraNotSupportedException>(() => cuda.Forward([1], [0], 0, null, adapter, null, true));
+        Assert.Throws<LoraNotSupportedException>(() => ((IModel)cuda).Forward([1], [0], 0, null, adapter, DotLLM.Core.Attention.AttentionMaskSpec.Causal));
         var req = new SequenceForwardRequest { TokenIds = new[] { 1 }, Positions = new[] { 0 }, KvCache = null!, Adapter = adapter };
         Assert.Throws<LoraNotSupportedException>(() => cuda.ForwardBatch([req], 0));
-        adapter.Dispose();
     }
 }

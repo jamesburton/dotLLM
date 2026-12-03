@@ -33,8 +33,8 @@ internal static class SyntheticLfm3Gguf
 {
     public static Lfm3Geometry Tiny => new();
 
-    /// <summary>Builds the fixture. <paramref name="proj"/> is the storage type of every projection and the (tied) embedding; norms, conv weights and gates' scalars stay F32.</summary>
-    public static byte[] Build(Lfm3Geometry g, QuantizationType proj = QuantizationType.F32, uint seed = 0xA17Fu)
+    /// <summary>Builds the fixture. <paramref name="edit"/> (optional) rewrites each projection matrix <c>[out, in]</c> row-major before encoding (used to merge a LoRA adapter into F32 weights). <paramref name="proj"/> is the storage type of every projection and the (tied) embedding; norms, conv weights and gates' scalars stay F32.</summary>
+    public static byte[] Build(Lfm3Geometry g, QuantizationType proj = QuantizationType.F32, uint seed = 0xA17Fu, Func<string, float[], float[]>? edit = null)
     {
         var rng = new Random((int)seed);
         var w = new GgufWriter();
@@ -64,6 +64,7 @@ internal static class SyntheticLfm3Gguf
         void Mat(string name, int ne0, int ne1, QuantizationType qt)
         {
             float[] data = R(ne0 * ne1, 1.0f / MathF.Sqrt(ne0));      // activations stay O(1) through the sandwich norms
+            if (edit is not null) data = edit(name, data);              // LoRA merge oracle (#2169): rewrite the weight before it is encoded
             w.AddTensor(name, [ne0, ne1], (uint)qt, Encode(data, qt));
         }
         void Vec(string name, float[] data) => w.AddTensor(name, [data.Length], (uint)QuantizationType.F32, Encode(data, QuantizationType.F32));
