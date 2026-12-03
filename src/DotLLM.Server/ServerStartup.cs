@@ -716,10 +716,7 @@ public static class ServerStartup
         Console.WriteLine($"[dotllm] Loading model from {resolvedPath}...");
         if (options.VariantAdapterPath is not null)
         {
-            // MTP / DFlash verify forwards carry no adapter: a speculated step would verify against the BASE model. Off for this model, said once.
-            if (options.MtpEnabled || options.DFlashPath is not null)
-                Console.WriteLine("[dotllm] LoRA adapter variant: MTP and DFlash speculation are off for this model (their verify forwards do not apply the adapter); decoding plain.");
-            options = options with { MtpEnabled = false, DFlashPath = null };
+            // MTP / DFlash stay on for an adapter variant (#2143): the verify forwards carry the adapter; a model that does not claim IModel.SupportsMtpWithAdapter decodes plain.
         }
         var gguf = GgufFile.Open(resolvedPath);
         string? overlayDigest = null;
