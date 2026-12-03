@@ -260,7 +260,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         using var sf = SafetensorsFile.Open(path);
         using var m = TransformerModel.LoadFromSafetensors(sf, BN.ModelConfig());
         using ITensor p = m.Forward(BN.Tok, BN.Pos, -1, null, adapter);
-        return (LastRow(p, BN.MVocab), []);   // the CPU selections are asserted by BitNetMoeLoraTests (MoeRoutingProbe is process-global, not usable beside the CUDA collection)
+        return (new ReadOnlySpan<float>((void*)(p.DataPointer + (nint)((long)(BN.Tok.Length - 1) * BN.MVocab * sizeof(float))), BN.MVocab).ToArray(), []);   // the CPU host returns every row without a KV cache   // the CPU selections are asserted by BitNetMoeLoraTests (MoeRoutingProbe is process-global, not usable beside the CUDA collection)
     }
 
     private (float[] Logits, List<int[]> Sel) GpuBitNet(string path, string ptx, ILoraAdapter? adapter, CudaMoeLoraHook.Mutant mutant = CudaMoeLoraHook.Mutant.None, Action<CudaTransformerModel>? inspect = null)

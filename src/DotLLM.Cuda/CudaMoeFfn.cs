@@ -1112,6 +1112,8 @@ public static unsafe class CudaMoeFfn
                 (nint)p, scratch.TopkIdx,
                 (nuint)((long)totalAssign * sizeof(int))).ThrowOnError();
 
+        RoutingTap?.Invoke(topkIdxHost);   // test seam: the selected experts (the stream is already synchronised), null in production
+
         Span<int> counts = stackalloc int[E];
         counts.Clear();
         for (int i = 0; i < totalAssign; i++)
