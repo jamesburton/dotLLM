@@ -127,6 +127,44 @@ public sealed unsafe class VulkanQwen3HybridDenseLoraBatchTests : IDisposable
         finally { foreach (var k in kvs) k.Dispose(); foreach (var gd in gdns) gd.Dispose(); }
     }
 
+    /// <summary>
+    /// The rank the delta kernel cannot take is refused at admission and BEFORE any request of a batch runs (a [base, over-rank adapter] batch used to run request 0, advancing
+    /// its KV and GDN state, then throw after the factors were uploaded). The limit is the kernel's own, not a number in the test.
+    /// </summary>
+    [SkippableFact]
+    public void OverRankAdapter_IsRefusedAtAdmission_AndBeforeAnyRequestOfABatchRuns()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        string path = SyntheticQwen35HybridDenseMtpGguf.Write(Path.Combine(_scratch, "q35r.gguf"), withMtp: false);
+        using var gguf = GgufFile.Open(path);
+        var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        using var device = VulkanDevice.Create();
+        using var model = VulkanQwen3HybridDenseTransformerModel.BuildFromGguf(device, gguf, config, spv);
+        using var over = BuildAdapter(config, "over", 3, rank: VulkanQwen3HybridDenseTransformerModel.MaxLoraRank + 1);
+        Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(over));
+        Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(model, over));
+
+        using var kv0 = model.CreateKvCache(16); using var kv1 = model.CreateKvCache(16);
+        using var g0 = model.CreateGdnStateCache(); using var g1 = model.CreateGdnStateCache();
+        var reqs = new[]
+        {
+            new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv0, GdnState = g0 },
+            new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv1, GdnState = g1, Adapter = over },
+        };
+        Assert.ThrowsAny<Exception>(() => model.ForwardBatch(reqs, -1));
+        Assert.Equal(0, kv0.CurrentLength);   // request 0 never ran: its KV is untouched
+
+        // control: the same batch with a within-rank adapter runs both requests.
+        using var ok = BuildAdapter(config, "ok", 3, rank: Math.Min(3, VulkanQwen3HybridDenseTransformerModel.MaxLoraRank));
+        var reqs2 = new[]
+        {
+            new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv0, GdnState = g0 },
+            new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv1, GdnState = g1, Adapter = ok },
+        };
+        foreach (var r in model.ForwardBatch(reqs2, -1)) r.Dispose();
+        Assert.Equal(Tok.Length, kv0.CurrentLength);
+    }
+
     /// <summary>An adapter the model cannot apply is refused before ANY request of the batch runs (the base request in front of it must not advance).</summary>
     [SkippableFact]
     public void ForwardBatch_RefusesAnUnappliableAdapter_BeforeAnyRequestRuns()
