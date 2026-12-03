@@ -59,6 +59,7 @@ echo "=== process census BEFORE ==="
 powershell.exe -NoProfile -Command "Get-Process | Sort-Object WS -Descending | Select-Object -First 8 Name,Id,@{n='WS_MB';e={[int](\$_.WS/1MB)}} | Format-Table -AutoSize | Out-String -Width 120"
 
 bash "$REPO/scripts/gpu-lock.sh" acquire "$AGENT" "issue 445 RGP capture of the GDN scan ($ARM)" "$WAIT" || exit 1
+export DOTLLM_GPU_TESTS=1  # #2190: the suite skips every GPU test without this; set only while holding the GPU lock (acquired above)
 
 echo "=== starting RadeonDeveloperPanelCLI (auto-capture $RGP_AUTO) ==="
 powershell.exe -NoProfile -Command \
