@@ -117,6 +117,16 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
         }
     }
 
+    /// <summary>
+    /// The active LoRA adapter and the layer whose experts the next <see cref="Run"/> / <see cref="Compute"/> computes (#2143): the CPU leg adds the same per-expert
+    /// <c>mlp.experts.{j}.{gate,up,down}_proj</c> deltas the GPU leg's hook adds, through <c>MoeSwiGluMlp.ExecuteRoutedFromAssignments</c>. Null = no adapter. Set by the model's MoE
+    /// layer call before each layer; an adapter forward never takes the graph-captured host job (the dense host bypasses its graphs under an adapter).
+    /// </summary>
+    internal DotLLM.Core.Lora.ILoraAdapter? LoraAdapter { get; set; }
+
+    /// <summary>Layer index <see cref="LoraAdapter"/> addresses.</summary>
+    internal int LoraLayer { get; set; } = -1;
+
     private sealed record HostJob(CudaMoeHostExperts Owner, DotLLM.Models.Architectures.MoeLayerWeights Moe, nint HostTopkIdx,
         int SeqLen);
 
@@ -205,7 +215,7 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
                 numExperts: numExperts, numExpertsPerTok: k, hiddenSize: hidden, intermediateSize: inter, seqLen: seqLen,
                 sharedGateProj: default, sharedUpProj: default, sharedDownProj: default,
                 sharedIntermediateSize: 0, sharedExpertGate: default,
-                loraAdapter: null, loraLayer: -1,
+                loraAdapter: LoraAdapter, loraLayer: LoraLayer,
                 threadPool: _pool,
                 packedLegacyExperts: _packedLegacyExperts);
             ExpertsComputed += uniqueCount;
