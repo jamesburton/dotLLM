@@ -235,6 +235,38 @@ public sealed unsafe class CudaPipelineParityTests
         AssertLogitsMatch(fullDecA, pDecA, $"lora-A-decode/split={splitAt}");
     }
 
+    /// <summary>
+    /// One adapter per site class (q, k, v, o, gate, up, down), pipeline split 2 vs the single-device CUDA model under the same adapter. An adapter touching every site
+    /// can hide a dropped site behind the others; here each class alone must reach both stages' output (a stage that skips the site, or mis-indexes its window, fails
+    /// only its own case). The effect floors are uncalibrated (no CUDA on the authoring box): the test prints the measured effect.
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(DenseSyntheticLoraAdapter.SiteClasses), MemberType = typeof(DenseSyntheticLoraAdapter))]
+    public void PipelineModel_SingleSiteAdapter_MatchesTheSingleDeviceModel(string site)
+    {
+        Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available.");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir is null, "PTX kernel files not found; build the CUDA native kernels.");
+        int[] ids = [3, 1, 4, 2]; int[] pos = [0, 1, 2, 3];
+        using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
+        using var adapter = DenseSyntheticLoraAdapter.Build("one-" + site, 11, NumLayers, HiddenSize, NumAttentionHeads * HeadDim, NumKvHeads * HeadDim, IntermediateSize, amp: 0.5f, only: [site]);
+
+        float[] fullBase, fullA;
+        using (var full = CudaTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, 0, ptxDir!))
+        {
+            using (ITensor t = full.Forward(ids, pos, 0, null)) fullBase = LastTokenLogits(t);
+            using (ITensor t = full.Forward(ids, pos, 0, null, adapter)) fullA = LastTokenLogits(t);
+        }
+        float effect = DenseSyntheticLoraAdapter.MaxAbsDiff(fullBase, fullA);
+        _out.WriteLine($"[{site}] single-device adapter effect max|dlogit|={effect:E3}");
+        Assert.True(effect > 4 * AbsTol, $"adapter on {site} alone must visibly act (effect {effect:E3}); raise amp if this fires");
+
+        using var pipe = CudaPipelineTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, 2, 0, 0, ptxDir!);
+        float[] pA;
+        using (ITensor t = pipe.Forward(ids, pos, 0, null, adapter)) pA = LastTokenLogits(t);
+        AssertLogitsMatch(fullA, pA, $"lora-{site}/split=2");
+    }
+
     /// <summary>The CUDA pipeline refuses, before stage 0 runs, an adapter entry its stages cannot apply (a projection with no hook, a wrong shape, a layer it does not have).</summary>
     [SkippableFact]
     public void PipelineModel_RefusesAnUnappliableAdapter_BeforeAnyStageRuns()

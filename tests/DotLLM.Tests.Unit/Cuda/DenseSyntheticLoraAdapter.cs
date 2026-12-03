@@ -1,3 +1,4 @@
+using Xunit;
 using DotLLM.Core.Lora;
 
 namespace DotLLM.Tests.Unit.Cuda;
@@ -5,7 +6,10 @@ namespace DotLLM.Tests.Unit.Cuda;
 /// <summary>A deterministic adapter over q/k/v/o and dense gate/up/down of every layer of the small dense GPU parity fixtures (#2143).</summary>
 internal static class DenseSyntheticLoraAdapter
 {
-    public static unsafe LoraAdapter Build(string name, int seed, int layers, int hidden, int qOut, int kvOut, int inter, int rank = 2, float alpha = 8f, float amp = 0.2f)
+    /// <summary>One entry per projection class the CUDA layer loop hooks: a per-site adapter (<c>only</c>) makes a dropped or mis-indexed site visible on its own.</summary>
+    public static TheoryData<string> SiteClasses => new() { "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj" };
+
+    public static unsafe LoraAdapter Build(string name, int seed, int layers, int hidden, int qOut, int kvOut, int inter, int rank = 2, float alpha = 8f, float amp = 0.2f, string[]? only = null)
     {
         var rng = new Random(seed);
         var adapter = new LoraAdapter(name, rank, alpha, ["q_proj"]);
@@ -17,6 +21,7 @@ internal static class DenseSyntheticLoraAdapter
                 ("gate_proj", hidden, inter), ("up_proj", hidden, inter), ("down_proj", inter, hidden),
             })
             {
+                if (only is not null && Array.IndexOf(only, proj) < 0) continue;
                 nint b = LoraAdapter.AllocAligned((long)i * rank), a = LoraAdapter.AllocAligned((long)rank * o);
                 var bs = new Span<float>((void*)b, i * rank); var asp = new Span<float>((void*)a, rank * o);
                 for (int k = 0; k < bs.Length; k++) bs[k] = (float)((rng.NextDouble() * 2 - 1) * amp);
