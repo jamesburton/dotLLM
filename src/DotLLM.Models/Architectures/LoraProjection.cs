@@ -76,7 +76,7 @@ public static unsafe class LoraProjection
         // Any-region entry belonging to a different delta. Region-tagged adapters take the
         // slower per-token GEMV stage 2 instead — a documented perf-only gap, not a
         // correctness one.
-        nint aTransposedHandle = region == LoraRegion.Any
+        nint aTransposedHandle = region == LoraRegion.Any && layer != LoraAdapter.ModelLayerIndex   // never a vocab-wide F32 cache (precision rule 1)
             ? LoraStage2.EnsureATransposedF32(LoraAdapter.AsConcrete(adapter), layer, projName, in w, adapter.Rank)
             : 0;
 

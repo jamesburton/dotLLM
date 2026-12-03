@@ -1367,7 +1367,7 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
         // boundary residual stream saved by the preceding window.
         if (hiddenIn.IsEmpty)
         {
-            EmbeddingLookup(tokenIds, hidden, hiddenSize);
+            EmbeddingLookup(tokenIds, hidden, hiddenSize, _currentAdapter);
             if (s_diagEmbedNoise != 0f)
             {
                 var nr = new Random(1234);
@@ -3623,6 +3623,10 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
         G4Prof.E(13,_tl);
         DotLLM.Cpu.CpuStageProf.E(8, _tlp);
 
+        // LM-head LoRA (#2173): an ordinary linear delta over the final-normed rows, added to the raw logits BEFORE the Granite divisor and the Gemma soft-cap (llama.cpp applies
+        // build_lora_mm(output) before both). Not the tied embedding: only a site that targets lm_head reaches here.
+        LoraProjection.Apply(_currentAdapter, LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, hidden, logits, seqLen, Config.HiddenSize, vocabSize, _threadPool);
+
         // Optional Gemma 2/3 final-logit soft-cap (z' = cap * tanh(z / cap)).
         // Fires when Config.FinalLogitSoftcap is non-null and positive. Uses
         // TensorPrimitives.Tanh for the SIMD-accelerated kernel.
@@ -3848,6 +3852,14 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
                 _weights.OutputOutputDim, _weights.OutputInputDim, outTotal,
                 null, in rwOutput);
 
+            // Per-request LM-head LoRA (#2173): adapter requests are the per-sequence ("complex") subgroup, their kept rows sit at outOffsets[i]; each gets its OWN adapter's delta.
+            for (int i = 0; i < requests.Count; i++)
+            {
+                if (requests[i].Adapter is not { } headAdapter) continue;
+                LoraProjection.Apply(headAdapter, LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite,
+                    hidden + (long)outOffsets[i] * hiddenSize, logitsPtr + (long)outOffsets[i] * vocabSize, LogitRows(requests[i]), hiddenSize, vocabSize, _threadPool);
+            }
+
             // Optional Gemma 2/3 final-logit soft-cap over the entire batched logits
             // block. Same convention as the per-seq path; no-op when not configured.
             ApplyFinalLogitSoftcap(logitsPtr, (long)outTotal * vocabSize);
@@ -4019,7 +4031,7 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
         {
             var r = requests[simpleIdxs[s]];
             int n = r.TokenIds.Length;
-            EmbeddingLookup(r.TokenIds.Span, hidden + (long)packedOffsets[s] * hiddenSize, hiddenSize);
+            EmbeddingLookup(r.TokenIds.Span, hidden + (long)packedOffsets[s] * hiddenSize, hiddenSize, r.Adapter);
         }
 
         // 2. TRANSFORMER LAYERS
@@ -4264,8 +4276,22 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
         if (adapter.EnumerateWeights() is { } entries)
         {
             List<string>? bad = null;
-            foreach (var (layer, proj, _, _) in entries)
+            foreach (var (layer, proj, _, mw) in entries)
             {
+                if (layer == LoraAdapter.ModelLayerIndex)
+                {
+                    // Model-level sites (#2173): applied by EmbeddingLookup / RunLmHead. Refused by name where this model would read the base table unadapted.
+                    string? why = proj switch
+                    {
+                        LoraAdapter.EmbedTokensSite => _weights.SelfCond is not null
+                            ? "DiffusionGemma self-conditioning soft-embeds from the table directly and has no embedding-LoRA hook"
+                            : mw.WeightDType == LoraWeightDType.Q8_0 ? "Q8_0 factors are not read per token" : null,
+                        LoraAdapter.LmHeadSite => null,
+                        _ => "unknown model-level site",
+                    };
+                    if (why is not null) (bad ??= []).Add($"'{proj}' ({why})");
+                    continue;
+                }
                 bool known = proj is "q_proj" or "k_proj" or "v_proj" or "o_proj" or "gate_proj" or "up_proj" or "down_proj"
                                  or "q_a_proj" or "q_b_proj" or "kv_a_proj_with_mqa" or "kv_b_proj"
                              || Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _);
@@ -5010,10 +5036,14 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
     /// <summary>
     /// Copies or dequantizes one row of the embedding table per token into the hidden state buffer.
     /// </summary>
-    private void EmbeddingLookup(ReadOnlySpan<int> tokenIds, float* hidden, int hiddenSize)
+    private void EmbeddingLookup(ReadOnlySpan<int> tokenIds, float* hidden, int hiddenSize, ILoraAdapter? adapter = null)
     {
         nint embPtr = _weights.TokenEmbedWeight;
         var qt = _weights.TokenEmbedQuantType;
+        // Embedding LoRA (#2173): a column GATHER of the down factor per token, never a GEMM; added BEFORE the Gemma embedding scale (peft Embedding.forward multiplies the
+        // adapter output by the module's embed_scale too). Only this lookup is adapted: a tied LM head, the self-conditioning soft-embed sweep and the PLE identity table read
+        // the base table, exactly as peft only wraps the embed_tokens MODULE.
+        LoraLayerWeights? embLora = adapter?.GetLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite);
 
         for (int t = 0; t < tokenIds.Length; t++)
         {
@@ -5054,6 +5084,8 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
                 Dequantize.ToFloat32(rowPtr, hiddenSize, qt, destSpan);
             }
 
+            if (embLora is { } ew) AddEmbeddingLoraRow(adapter!, in ew, tokenId, destSpan);
+
             // Gemma embedding scaling: multiply by sqrt(hidden_size). No-op for
             // every architecture that leaves ModelConfig.EmbeddingScale null
             // (_embeddingScale == 1.0f), so non-Gemma output is bit-identical.
@@ -5061,6 +5093,41 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
                 TensorPrimitives.Multiply(destSpan, _embeddingScale, destSpan);
         }
     }
+
+    /// <summary>
+    /// <c>row += scale * A * B[:, token]</c> for the embedding LoRA site (#2173): B (down) is <c>[rank, vocab]</c> (PEFT <c>lora_embedding_A</c>), A (up) <c>[hidden, rank]</c>
+    /// (<c>lora_embedding_B</c>); F32 accumulate over the rank, factors widened per element (F32 / F16 / BF16).
+    /// </summary>
+    private static void AddEmbeddingLoraRow(ILoraAdapter adapter, in LoraLayerWeights w, int token, Span<float> row)
+    {
+        int rank = adapter.Rank;
+        float scale = adapter.Alpha / adapter.Rank;
+        if (scale == 0f) return;
+        Span<float> coef = stackalloc float[Math.Min(rank, 256)];
+        float[]? rented = null;
+        if (rank > coef.Length) { rented = ArrayPool<float>.Shared.Rent(rank); coef = rented.AsSpan(0, rank); }
+        try
+        {
+            for (int k = 0; k < rank; k++) coef[k] = ReadLoraFactor(w.BHandle, w.WeightDType, (long)k * w.InputDim + token);
+            var aDt = w.ResolvedAWeightDType;
+            for (int o = 0; o < row.Length; o++)
+            {
+                float acc = 0f;
+                long baseIdx = (long)o * rank;
+                for (int k = 0; k < rank; k++) acc += ReadLoraFactor(w.AHandle, aDt, baseIdx + k) * coef[k];
+                row[o] += scale * acc;
+            }
+        }
+        finally { if (rented is not null) ArrayPool<float>.Shared.Return(rented); }
+    }
+
+    private static float ReadLoraFactor(nint basePtr, LoraWeightDType dt, long index) => dt switch
+    {
+        LoraWeightDType.F32 => ((float*)basePtr)[index],
+        LoraWeightDType.F16 => (float)((Half*)basePtr)[index],
+        LoraWeightDType.BF16 => BitConverter.UInt32BitsToSingle((uint)((ushort*)basePtr)[index] << 16),
+        _ => throw new LoraNotSupportedException($"The embedding LoRA site holds {dt} factors; only F32, F16 and BF16 are read per token."),
+    };
 
     /// <summary>
     /// Gathers the Per-Layer Embeddings (PLE) token-identity rows into
