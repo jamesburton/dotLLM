@@ -24,7 +24,7 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
 {
     // F16 factor narrowing moves the logits in proportion to the adapter's effect (calibrated CPU-side over 36 draws: median 0.1-0.3% of the effect, the draws used here at 0.16-0.30%), so the
     // merged-oracle bound is a fixed floor plus 1% of the effect, and a mutant must clear 5% of it (5x the bound; the fused-path drop only loses the decode row, 10% of the effect).
-    private const float MergeTol = 2e-3f, EffectFrac = 0.01f, MutantFrac = 0.05f;
+    private const float MergeTol = 2e-3f, EffectFrac = 0.01f, Bf16EffectFrac = 0.03f, MutantFrac = 0.05f;   // BF16 (8 mantissa bits) is bounded at 3% of the effect, under the 5% a mutant must clear
     private const float CpuTol = 8e-3f;
     private const float EffectMin = 4e-3f;
     private static readonly int[] Tok = [3, 1, 4, 2, 6], Pos = [0, 1, 2, 3, 4];
@@ -182,7 +182,7 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         float[] adapted = Gpu(fx, spv, adapter, false, configure: m => { m.FactorFormatOverride = format; m.LoraTmpBf16Override = bf16Tmp; });
         // BF16 keeps 8 mantissa bits (and the BF16 tmp rounds the stage-1 sum): bound the error against the size of the effect, not a fixed number.
         float effect = MaxDiff(Gpu(fx, spv, null, false), merged);
-        float tol = bf16Tmp || format == VulkanLoraAdapter.FactorFormat.BF16 ? 0.1f * effect : MergeTol + EffectFrac * effect;
+        float tol = bf16Tmp || format == VulkanLoraAdapter.FactorFormat.BF16 ? MergeTol + Bf16EffectFrac * effect : MergeTol + EffectFrac * effect;
         Assert.True(effect > EffectMin);
         Assert.True(MaxDiff(merged, adapted) < tol, $"{format} bf16tmp={bf16Tmp}: {MaxDiff(merged, adapted):E2} (effect {effect:E2})");
     }
@@ -220,6 +220,99 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         // The suite's own amplitude (0.1) must show no flip; the 0.3 draws document the tail (one of six flips at 12% of the effect, an implementation-independent near-tie crossing).
         Assert.True(small.Max() < 0.02, $"BF16-tmp decode error at the suite's amplitude reaches {small.Max():P2} of the effect");
         Assert.True(ratios[ratios.Count / 2] < 0.01, $"median BF16-tmp error {ratios[ratios.Count / 2]:P2} of the effect");
+    }
+
+    /// <summary>
+    /// A real model has 256 experts. The per-expert path gave every adapted expert projection its own descriptor set (768 per layer, 1024 per kernel cache), so the SECOND layer overflowed the
+    /// cache mid-forward, after the recurrent state advanced. The packed path costs one set and one dispatch per (layer, projection): this adapts all 256 experts of every layer and runs prefill
+    /// and decode, against the merged oracle, and pins the dispatch count to (layers x 3) per forward. Fails on the per-expert implementation (descriptor overflow).
+    /// </summary>
+    [SkippableFact]
+    public void ManyExperts_AllAdapted_OnePackedDispatchPerLayerProjection_NoDescriptorOverflow()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        const int Experts = 256;
+        using var fx = Fx.Build(5, Experts);
+        using var adapter = Fx.BuildAdapter("many", Fx.AllSites(withExperts: true, numExperts: Experts), rank: 1, alpha: 2f, amplitude: 0.1f, narrowToF16: true);
+        long dispatches = 0;
+        float[] adapted = Gpu(fx, spv, adapter, true, inspect: m => dispatches = m.LoraExpertDispatches);
+        float[] baseLogits = Gpu(fx, spv, null, true);
+        using var merged = Fx.Build(5, Experts);
+        merged.Merge(adapter);
+        float[] mergedLogits = Gpu(merged, spv, null, true);
+        float effect = MaxDiff(baseLogits, mergedLogits);
+        Assert.True(effect > EffectMin, $"effect {effect:E2}");
+        Assert.True(MaxDiff(mergedLogits, adapted) < MergeTol + EffectFrac * effect, $"256-expert adapter vs merged {MaxDiff(mergedLogits, adapted):E2} (effect {effect:E2})");
+        // prefill + one decode step, each: 4 layers x (gate, up, down) packed dispatches (the per-expert path recorded up to 256 x 3 x 4 per forward)
+        Assert.Equal(2 * Fx.NumLayers * 3, dispatches);
+    }
+
+    /// <summary>An adapter with more sites than one delta kernel's descriptor cache holds is refused at admission (nothing run), never failed mid-forward.</summary>
+    [SkippableFact]
+    public void AnAdapterBeyondTheDescriptorBudget_IsRefusedAtAdmission()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var fx = Fx.Build(5);
+        using var device = VulkanDevice.Create();
+        using var model = Build(fx, device, spv);
+        var adapter = new LoraAdapter("huge", 1, 2f, ["fixture"]);
+        nint a = LoraAdapter.AllocAligned(4), b = LoraAdapter.AllocAligned(4);
+        string[] names = ["in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj"];
+        for (int layer = 0; layer < 130; layer++)
+            foreach (string n in names) adapter.AddLayerWeights(layer, n, new LoraLayerWeights(a, b, 2, 2));   // 1170 token-level sites; shapes are never reached
+        // Not disposed: every entry shares the same two tiny handles (disposing would free them 1170 times).
+        var ex = Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(model, adapter));
+        Assert.Contains("descriptor sets", ex.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The route decisions an adapter forces. Each fused / grouped route only exists on resident quantized banks (not reachable from the F32 synthetic fixture), and none has a delta hook, so each
+    /// predicate must say "not this route" while an adapter is active; removing the adapter term from any of them fails here.
+    /// </summary>
+    [Fact]
+    public void LoraRoutes_RefuseEveryRouteWithoutADeltaHook_WhileAnAdapterIsActive()
+    {
+        // grouped coopmat experts: only without an adapter, and only from the token threshold
+        Assert.True(VulkanQwen3MoeHybridTransformerModel.LoraRoutes.GroupedExperts(seqLen: 64, groupedMinTokens: 16, adapterBypass: false));
+        Assert.False(VulkanQwen3MoeHybridTransformerModel.LoraRoutes.GroupedExperts(seqLen: 64, groupedMinTokens: 16, adapterBypass: true));
+        Assert.False(VulkanQwen3MoeHybridTransformerModel.LoraRoutes.GroupedExperts(seqLen: 8, groupedMinTokens: 16, adapterBypass: false));
+        // overlapped shared-expert chain
+        Assert.True(VulkanQwen3MoeHybridTransformerModel.LoraRoutes.OverlappedShared(adapterBypass: false));
+        Assert.False(VulkanQwen3MoeHybridTransformerModel.LoraRoutes.OverlappedShared(adapterBypass: true));
+        // fused single-token MoE layer and single-command-buffer decode
+        Assert.True(VulkanQwen3MoeHybridTransformerModel.LoraRoutes.FusedSingleToken(adapterBypass: false));
+        Assert.False(VulkanQwen3MoeHybridTransformerModel.LoraRoutes.FusedSingleToken(adapterBypass: true));
+    }
+
+    /// <summary>
+    /// One batch of two requests, the first with an adapter and the second without, each with its own recurrent state and KV cache: each result must equal the single-request forward of that request.
+    /// Passing the wrong adapter (or null) for a request fails the first; applying it to both fails the second.
+    /// </summary>
+    [SkippableFact]
+    public void ForwardBatch_MixedAdapterAndNullRequests_EachGetsItsOwn()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var fx = Fx.Build(5);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.1f, narrowToF16: true);
+        float[] withAdapter = Gpu(fx, spv, adapter, false);
+        float[] without = Gpu(fx, spv, null, false);
+        Assert.True(MaxDiff(withAdapter, without) > EffectMin);
+        using var device = VulkanDevice.Create();
+        using var model = Build(fx, device, spv);
+        using var kv0 = model.CreateKvCache(Fx.MaxSeqLen);
+        using var kv1 = model.CreateKvCache(Fx.MaxSeqLen);
+        var reqs = new[]
+        {
+            new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv0, Adapter = adapter, GdnState = model.CreateGdnStateCache() },
+            new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv1, Adapter = null, GdnState = model.CreateGdnStateCache() },
+        };
+        var results = model.ForwardBatch(reqs, -1);
+        try
+        {
+            Assert.True(MaxDiff(CopyAll(results[0]), withAdapter) < 1e-4f, "request 0 did not get its adapter");
+            Assert.True(MaxDiff(CopyAll(results[1]), without) < 1e-4f, "request 1 (no adapter) was given one");
+        }
+        finally { foreach (var r in results) r.Dispose(); }
     }
 
     /// <summary>With every MoE layer CPU-placed the routed experts and the shared expert run through the CPU kernel, which now applies the adapter (it used to drop it silently).</summary>

@@ -554,7 +554,7 @@ public static unsafe partial class MoeSwiGluMlp
             throw new ArgumentException("hidden too small", nameof(hidden));
         if (output.Length < (long)seqLen * hiddenSize)
             throw new ArgumentException("output too small", nameof(output));
-        if (sharedLora && sharedGateProj.Length > 1)
+        if (sharedLora && loraAdapter is not null && sharedGateProj.Length > 1)
             throw new ArgumentException("Shared-expert LoRA addresses one shared expert (mlp.shared_expert.*); this layer has several.", nameof(sharedLora));
         if ((gateExpsScale is not null && gateExpsScale.Length < numExperts)
             || (upExpsScale is not null && upExpsScale.Length < numExperts)

@@ -31,7 +31,7 @@ internal sealed unsafe class Qwen3MoeHybridLoraFixture : IDisposable
     public nint TokenEmbedPtr, OutputWeightPtr;
 
     /// <summary>Base-projection (input, output) dims of every adaptable site on <paramref name="layer"/> (expert sites are listed per expert).</summary>
-    public static IEnumerable<(string Proj, int In, int Out)> SitesOf(int layer)
+    public static IEnumerable<(string Proj, int In, int Out)> SitesOf(int layer, int numExperts = NumExperts)
     {
         int vDim = NVHead * DState, kDim = NKHead * DState, qkv = 2 * kDim + vDim, qElems = NumHeads * HeadDim, kv = NumKvHeads * HeadDim;
         if (Kinds[layer] == HybridLayerKind.GatedDeltaNet)
@@ -52,7 +52,7 @@ internal sealed unsafe class Qwen3MoeHybridLoraFixture : IDisposable
         yield return (Qwen3MoeHybridLora.SharedGateProj, Hidden, SharedInter);
         yield return (Qwen3MoeHybridLora.SharedUpProj, Hidden, SharedInter);
         yield return (Qwen3MoeHybridLora.SharedDownProj, SharedInter, Hidden);
-        for (int e = 0; e < NumExperts; e++)
+        for (int e = 0; e < numExperts; e++)
         {
             yield return ($"mlp.experts.{e}.gate_proj", Hidden, MoeInter);
             yield return ($"mlp.experts.{e}.up_proj", Hidden, MoeInter);
@@ -63,6 +63,8 @@ internal sealed unsafe class Qwen3MoeHybridLoraFixture : IDisposable
     /// <summary>The adaptable (input, output) dims of one site on one layer.</summary>
     public static (int In, int Out) DimsOf(int layer, string proj)
     {
+        if (proj.StartsWith("mlp.experts.", StringComparison.Ordinal))   // any expert index (a many-expert fixture), by projection kind
+            return proj.EndsWith("down_proj", StringComparison.Ordinal) ? (MoeInter, Hidden) : (Hidden, MoeInter);
         foreach (var s in SitesOf(layer)) if (s.Proj == proj) return (s.In, s.Out);
         throw new ArgumentException($"layer {layer} has no site '{proj}'");
     }
@@ -105,10 +107,10 @@ internal sealed unsafe class Qwen3MoeHybridLoraFixture : IDisposable
     }
 
     /// <summary>Every site on every layer, except the routed experts (which the existing expert suites cover) when <paramref name="withExperts"/> is false.</summary>
-    public static IEnumerable<(int Layer, string Proj)> AllSites(bool withExperts)
+    public static IEnumerable<(int Layer, string Proj)> AllSites(bool withExperts, int numExperts = NumExperts)
     {
         for (int l = 0; l < NumLayers; l++)
-            foreach (var s in SitesOf(l))
+            foreach (var s in SitesOf(l, numExperts))
                 if (withExperts || !s.Proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) yield return (l, s.Proj);
     }
 
@@ -143,9 +145,12 @@ internal sealed unsafe class Qwen3MoeHybridLoraFixture : IDisposable
         }
     }
 
-    public static Qwen3MoeHybridLoraFixture Build(int seed)
+    private int _numExperts = NumExperts;
+
+    /// <summary>Builds the fixture; <paramref name="numExperts"/> raises the routed-expert count (a real model has 256: the descriptor-set budget of the per-expert LoRA path scales with it).</summary>
+    public static Qwen3MoeHybridLoraFixture Build(int seed, int numExperts = NumExperts)
     {
-        var f = new Qwen3MoeHybridLoraFixture();
+        var f = new Qwen3MoeHybridLoraFixture { _numExperts = numExperts };
         f.BuildInternal(seed);
         return f;
     }
@@ -176,7 +181,7 @@ internal sealed unsafe class Qwen3MoeHybridLoraFixture : IDisposable
             GdnConfig = new GatedDeltaNetConfig(FullAttnInterval: 3, NVHead: NVHead, NKHead: NKHead, DState: DState, DInner: NVHead * DState, DConv: DConv),
             Moe = new MoeConfig
             {
-                NumExperts = NumExperts, NumExpertsPerTok = TopK, MoeIntermediateSize = MoeInter, NormTopKProb = true,
+                NumExperts = _numExperts, NumExpertsPerTok = TopK, MoeIntermediateSize = MoeInter, NormTopKProb = true,
                 SharedExpertIntermediateSize = SharedInter, NumSharedExperts = 1, HasSharedExpertGate = true, DecoderSparseStep = 1,
             },
             ChatTemplate = null,
@@ -236,15 +241,15 @@ internal sealed unsafe class Qwen3MoeHybridLoraFixture : IDisposable
 
     private MoeLayerWeights BuildMoe(int l, Random rng)
     {
-        var w1 = new nint[NumExperts]; var w2 = new nint[NumExperts]; var w3 = new nint[NumExperts];
-        for (int e = 0; e < NumExperts; e++)
+        var w1 = new nint[_numExperts]; var w2 = new nint[_numExperts]; var w3 = new nint[_numExperts];
+        for (int e = 0; e < _numExperts; e++)
         {
             w1[e] = Weight(l, $"mlp.experts.{e}.gate_proj", MoeInter * Hidden, rng, 0.2f);
             w3[e] = Weight(l, $"mlp.experts.{e}.up_proj", MoeInter * Hidden, rng, 0.2f);
             w2[e] = Weight(l, $"mlp.experts.{e}.down_proj", Hidden * MoeInter, rng, 0.2f);
         }
         return new MoeLayerWeights(
-            gate: Fill(NumExperts * Hidden, rng, 0.3f), w1: w1, w2: w2, w3: w3, numExperts: NumExperts, numExpertsPerTok: TopK, hiddenSize: Hidden,
+            gate: Fill(_numExperts * Hidden, rng, 0.3f), w1: w1, w2: w2, w3: w3, numExperts: _numExperts, numExpertsPerTok: TopK, hiddenSize: Hidden,
             intermediateSize: MoeInter, normTopKProb: true,
             sharedGateProj: [Weight(l, Qwen3MoeHybridLora.SharedGateProj, SharedInter * Hidden, rng, 0.2f)],
             sharedUpProj: [Weight(l, Qwen3MoeHybridLora.SharedUpProj, SharedInter * Hidden, rng, 0.2f)],

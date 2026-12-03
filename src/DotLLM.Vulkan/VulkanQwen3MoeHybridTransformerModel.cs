@@ -821,9 +821,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         long profT0 = profActive ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 
         // Single-token decode with resident fast-path banks in every layer: the whole forward is ONE command buffer (see ForwardDecodeFused).
-        if (seqLen == 1 && mtpCapture is null && ResidualModifier is null && FuseDecodeEnabled && CanFuseMoeDecode(hiddenSize) && LoraBypassesFusedRoutes)
+        if (seqLen == 1 && mtpCapture is null && ResidualModifier is null && FuseDecodeEnabled && LoraBypassesFusedRoutes && CanFuseMoeDecode(hiddenSize))
             LoraFusedDecodeBypasses++;   // #2121: the single command buffer has no delta hooks; an adapter takes the per-layer route below
-        if (seqLen == 1 && mtpCapture is null && ResidualModifier is null && FuseDecodeEnabled && !LoraBypassesFusedRoutes && CanFuseMoeDecode(hiddenSize))
+        if (seqLen == 1 && mtpCapture is null && ResidualModifier is null && FuseDecodeEnabled && LoraRoutes.FusedSingleToken(LoraBypassesFusedRoutes) && CanFuseMoeDecode(hiddenSize))
         {
             if (taps is null)
                 return ForwardDecodeFused(tokenIds, positions, gdnCache, kvCache, kinds, hiddenSize, vocabSize, numHeads, numKvHeads, headDim, eps);
@@ -1666,7 +1666,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         KernelSupport.HostToComputeBarrier(cmdBuf);
 
         // The fused single-token layer has no coreset hook: a Clover preview (#1828) always takes RecordMoeLayer.
-        if (blockCoresetTopP <= 0f && !LoraBypassesFusedRoutes && CanRecordMoeDecodeFast(moeBuf, seqLen, hiddenSize))   // #2121: the fused single-token layer has no delta hooks
+        if (blockCoresetTopP <= 0f && LoraRoutes.FusedSingleToken(LoraBypassesFusedRoutes) && CanRecordMoeDecodeFast(moeBuf, seqLen, hiddenSize))   // #2121: the fused single-token layer has no delta hooks
         {
             RecordMoeDecodeFast(cmdBuf, moeBuf, layerBuf, hiddenSize, eps);
             KernelSupport.ComputeToHostBarrier(cmdBuf);
@@ -2493,6 +2493,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         nint cmdBuf, VulkanQwen3MoeMoeUpload.LayerBundle moeW,
         VulkanDevice.Buffer? postAttnNormWeight, int seqLen, int hidden, float eps, float blockCoresetTopP = 0f)
     {
+        if (_currentLora is not null && (moeW.Edge0 is not null || moeW.Edge0Mtp is not null))
+            throw new LoraNotSupportedException("A LoRA adapter cannot run on Edge0 latent experts (no delta hook).");
         if (moeW.Edge0 is not null) { RecordEdge0MoeLayer(cmdBuf, moeW, seqLen); return; }   // Edge0 latent MoE (G3, #1981)
         if (moeW.Edge0Mtp is not null) { RecordEdge0MtpMoeLayer(cmdBuf, moeW, seqLen); return; }   // Edge0 MTP head experts (G6, #1990)
         int interm = moeW.IntermediateSize;
@@ -2517,7 +2519,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // #1452: the shared-expert chain has no dependency on the routed experts until the final gated add, so (2..8 rows, packed Q8_0 shared
         // weights) its steps ride the routed chain's barrier epochs instead of running as ~11 serial barrier epochs after the scatter.
         _ovNext = -1;
-        bool ovShared = !loraRoutes && CanOverlapShared(moeW, seqLen, hidden);
+        bool ovShared = LoraRoutes.OverlappedShared(loraRoutes) && CanOverlapShared(moeW, seqLen, hidden);
         if (ovShared) OvBegin(moeW, postAttnNormWeight, seqLen, hidden, eps);
 
         // 1. Router gate logits.
@@ -2561,7 +2563,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
         // Issue #637: prefill batches group the routed rows by expert and run each expert's weights through a coopmat GEMM once per
         // 16-row tile (the indexed kernels below re-read an expert's weights for every routed row). Resident Q4_K gate/up + Q5_K/Q6_K down only (UD-Q4_K_M mixes both down types).
-        bool grouped = seqLen >= GroupedMinTokens && !loraRoutes
+        bool grouped = LoraRoutes.GroupedExperts(seqLen, GroupedMinTokens, loraRoutes)
             && GroupedKernelsFit(moeW, hidden, interm)
             && _kernels.MoeExpertOffsets is not null && _kernels.MoeExpandGroupByExpert is not null && _kernels.MoeUngroupScatter is not null
             && (hidden % 256) == 0;
