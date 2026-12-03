@@ -2391,14 +2391,14 @@ public sealed unsafe partial class CudaKernels : IDisposable
     /// without FMA contraction and reduce in a fixed order, so the result is bit-identical to the scalar reference the tests carry.
     /// </summary>
     public void LaunchLoraDeltaF16Act(nint xF16, nint b, nint a, nint tmp, nint yF16, int rows, int inDim, int outDim, int rank, float scale, nint stream,
-        LoraTmpMode tmpMode = LoraTmpMode.F32, bool factorsBf16 = false)
+        LoraTmpMode tmpMode = LoraTmpMode.Bf16, bool factorsBf16 = false)
     {
         LaunchLoraDeltaF16ActReduce(xF16, b, tmp, rows, inDim, rank, stream, tmpMode, factorsBf16);
         LaunchLoraDeltaF16ActApply(tmp, a, yF16, rows, outDim, rank, scale, stream, tmpMode, factorsBf16);
     }
 
     /// <summary>Stage 1 of <see cref="LaunchLoraDeltaF16Act"/>: <c>tmp[t, r] = sum_k B[r, k] * x[t, k]</c>.</summary>
-    public void LaunchLoraDeltaF16ActReduce(nint xF16, nint b, nint tmp, int rows, int inDim, int rank, nint stream, LoraTmpMode tmpMode = LoraTmpMode.F32, bool factorsBf16 = false)
+    public void LaunchLoraDeltaF16ActReduce(nint xF16, nint b, nint tmp, int rows, int inDim, int rank, nint stream, LoraTmpMode tmpMode = LoraTmpMode.Bf16, bool factorsBf16 = false)
     {
         uint rowTiles = (uint)((rows + LoraRowsPerBlock - 1) / LoraRowsPerBlock);
         nint xArg = xF16, bArg = b, tmpArg = tmp;
@@ -2408,7 +2408,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
     }
 
     /// <summary>Stage 2 of <see cref="LaunchLoraDeltaF16Act"/>: <c>y[t, m] = rn_f16(y[t, m] + scale * sum_r A[m, r] * tmp[t, r])</c>, in place on the F16 rows.</summary>
-    public void LaunchLoraDeltaF16ActApply(nint tmp, nint a, nint yF16, int rows, int outDim, int rank, float scale, nint stream, LoraTmpMode tmpMode = LoraTmpMode.F32, bool factorsBf16 = false)
+    public void LaunchLoraDeltaF16ActApply(nint tmp, nint a, nint yF16, int rows, int outDim, int rank, float scale, nint stream, LoraTmpMode tmpMode = LoraTmpMode.Bf16, bool factorsBf16 = false)
     {
         uint rowTiles = (uint)((rows + LoraRowsPerBlock - 1) / LoraRowsPerBlock);
         nint tmpArg = tmp, aArg = a, yArg = yF16;

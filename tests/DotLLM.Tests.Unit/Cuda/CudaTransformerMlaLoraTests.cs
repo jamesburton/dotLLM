@@ -178,7 +178,8 @@ internal static unsafe class MlaLoraFixture
 
     // Bounds of the GPU suite, here so the CPU class can prove the fixture clears them. Both CUDA runs are F16, so hook-vs-merged differs only by where the F16 rounding falls and by the
     // accumulation order: MergedRel of the logit scale plus 1% of the effect. A mutant must miss the oracle by MutantFrac of the effect of the adapter it is run with.
-    public const float MergedRel = 0.006f, CpuEffectFrac = 0.05f, MutantFrac = 0.2f;
+    // MergedEffectFrac: 2% of the effect with the default BF16 stage-1 tmp (each partial is rounded to 2^-9 relative), 1% with the F32 opt-out.
+    public const float MergedRel = 0.006f, MergedEffectFrac = 0.02f, MergedEffectFracF32Tmp = 0.01f, CpuEffectFrac = 0.05f, MutantFrac = 0.2f;
 
     /// <summary>The sites the adapter of a mutant run covers: only the sites the mutant gets wrong, so "a fraction of the effect" is a fraction of what the mutant can change.</summary>
     public static IEnumerable<(int Layer, string Proj)> MutantSites(CudaMlaLoraHook.Mutant mutant, bool factorised)
@@ -335,7 +336,7 @@ public sealed class CudaMlaLoraCpuOracleTests : IDisposable
         }
         float[] bad = eq is null ? b : MlaLoraFixture.Cpu(basePath, factorised, eq, true);
         eq?.Dispose();
-        float miss = MlaLoraFixture.MaxDiff(real, bad), gpuBound = MlaLoraFixture.MergedRel * scale + 0.01f * effect;
+        float miss = MlaLoraFixture.MaxDiff(real, bad), gpuBound = MlaLoraFixture.MergedRel * scale + MlaLoraFixture.MergedEffectFrac * effect;
         _out.WriteLine($"{mutant} ({(factorised ? "factorised" : "monolithic")}): effect {effect:F4} of scale {scale:F3}, mutant miss {miss:F4} = {miss / effect:P0} of the effect, GPU bound {gpuBound:F4}");
         Assert.True(miss > 2f * MlaLoraFixture.MutantFrac * effect, $"{mutant}: the mistake moves the logits by only {miss / effect:P0} of the effect; the GPU test needs {MlaLoraFixture.MutantFrac:P0}");
         Assert.True(miss > 5f * gpuBound, $"{mutant}: the mistake ({miss:E3}) is within 5x of the GPU hook-vs-merged bound ({gpuBound:E3})");
@@ -401,6 +402,38 @@ public sealed class CudaMlaLoraCpuOracleTests : IDisposable
         // as a generic InvalidOperationException (HTTP 500).
         Assert.Throws<LoraNotSupportedException>(() => m.Forward(MlaLoraFixture.Tok, MlaLoraFixture.Pos, -1, null, adapter).Dispose());
         Assert.Throws<LoraNotSupportedException>(() => DotLLM.Core.Lora.LoraAdmission.EnsureSupported(m, adapter));
+    }
+
+    /// <summary>
+    /// The MLA hook's stage-1 tmp is BF16 by default and F32 only through the override or <c>DOTLLM_LORA_TMP=f32</c> (owner decision 2026-12-03; the sibling of #2142's
+    /// <c>LoraTmpDefaultTests</c>). No device: an uninitialised hook is enough, the decision reads only the override and the env parser. A <c>TmpBf16Override ?? false</c> mutant fails the
+    /// first assertion; an unset-means-F32 parser fails the third.
+    /// </summary>
+    [SkippableFact]
+    public void MlaHook_TmpDefaultIsBf16_F32IsTheOptOut()
+    {
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP") is not null, "DOTLLM_LORA_TMP is set; the default cannot be observed");
+        var hook = (CudaMlaLoraHook)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(CudaMlaLoraHook));
+        var tmpBf16 = typeof(CudaMlaLoraHook).GetProperty("TmpBf16", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        Assert.True((bool)tmpBf16.GetValue(hook)!, "the default must be BF16");
+        hook.TmpBf16Override = false;
+        Assert.False((bool)tmpBf16.GetValue(hook)!);
+        hook.TmpBf16Override = true;
+        Assert.True((bool)tmpBf16.GetValue(hook)!);
+    }
+
+    /// <summary>The env values: unset and <c>bf16</c> are BF16, <c>f32</c> is the opt-out, anything else is an error naming the value (the shared strict parser).</summary>
+    [Fact]
+    public void MlaHook_TmpEnv_ParsesLikeTheOtherHooks()
+    {
+        Assert.True(CudaMlaLoraHook.TmpBf16FromEnv(null));
+        Assert.True(CudaMlaLoraHook.TmpBf16FromEnv("  "));
+        Assert.True(CudaMlaLoraHook.TmpBf16FromEnv("bf16"));
+        Assert.True(CudaMlaLoraHook.TmpBf16FromEnv("BF16"));
+        Assert.False(CudaMlaLoraHook.TmpBf16FromEnv("f32"));
+        Assert.False(CudaMlaLoraHook.TmpBf16FromEnv("F32"));
+        var ex = Assert.Throws<ArgumentException>(() => CudaMlaLoraHook.TmpBf16FromEnv("fp32"));
+        Assert.Contains("fp32", ex.Message);
     }
 
     /// <summary>The CPU model accepts every MLA site name, so the two hosts agree on the vocabulary, and the CUDA hook's site list is exactly the CPU's.</summary>
@@ -499,7 +532,7 @@ public sealed class CudaTransformerMlaLoraTests : IDisposable
         _out.WriteLine($"{what}: logit scale {scale:F3}, effect {effect:F4}, base cpu/cuda drift {drift:E2}, applied {applied}, hook-vs-merged {MlaLoraFixture.MaxDiff(gpu, merged):E2}, hook-vs-cpu {MlaLoraFixture.MaxDiff(gpu, cpu):E2}");
         Assert.True(effect > 0.05f * scale, $"{what}: the adapter barely moves the CUDA logits ({effect:E3}); parity would be vacuous");
         Assert.True(applied >= minApplied, $"{what}: the CUDA MLA hook ran {applied} sites, expected at least {minApplied}");
-        AssertNear(merged, gpu, MergedRel * scale + 0.01f * effect, $"{what} vs CUDA on merged weights");
+        AssertNear(merged, gpu, MergedRel * scale + MlaLoraFixture.MergedEffectFrac * effect, $"{what} vs CUDA on merged weights");
         // CPU hosts return every prompt row and CUDA the last: both helpers here already take the LAST row (Row(p, Tok.Length - 1) vs Row(p, 0)). Compare the adapter's EFFECT (with minus without), so the F16 drift of the
         // base model cancels instead of widening the bound.
         float[] cpuEffect = cpu.Zip(cpuBase, (x, y) => x - y).ToArray(), gpuEffect = gpu.Zip(gpuBase, (x, y) => x - y).ToArray();
@@ -531,19 +564,21 @@ public sealed class CudaTransformerMlaLoraTests : IDisposable
     [InlineData(true, 2, null)]
     [InlineData(false, 2, null)]
     [InlineData(true, 48, null)]
-    [InlineData(false, 3, true)]
+    [InlineData(false, 3, false)]
     public void AllSites_MatchMergedWeightsAndCpu(bool factorised, int rank, bool? tmpBf16)
     {
         Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         using var adapter = MlaLoraFixture.BuildAdapter("all", MlaLoraFixture.AllSites(factorised, withFfn: true), rank: rank, alpha: 2f * rank, amplitude: rank > 8 ? 0.1f : 0.2f);
         if (tmpBf16 is null) { CheckAdapter(factorised, ptx!, adapter, $"all sites, rank {rank}", minApplied: 2 * MlaLoraFixture.AttentionSites(factorised).Length); return; }
-        // BF16 stage-1 tmp rounds the rank-sum to 2^-9: a looser merged bound, same oracle.
-        string mergedPath = Path.Combine(_scratch, $"merged-bf-{Guid.NewGuid():N}.safetensors");
+        // The F32 opt-out (the default BF16 tmp is what every other case runs): same oracle, the tighter bound, and it must really be another mode than the default.
+        string mergedPath = Path.Combine(_scratch, $"merged-f32-{Guid.NewGuid():N}.safetensors");
         MlaLoraFixture.Write(mergedPath, factorised, merge: adapter);
-        float[] merged = Gpu(mergedPath, factorised, ptx!, null, true);
-        float[] gpu = Gpu(BasePath(factorised), factorised, ptx!, adapter, true, tmpBf16: true);
-        float scale = MlaLoraFixture.MaxAbs(merged);
-        AssertNear(merged, gpu, 0.06f * scale, "BF16 tmp vs merged weights");
+        float[] merged = Gpu(mergedPath, factorised, ptx!, null, true), baseline = Gpu(BasePath(factorised), factorised, ptx!, null, true);
+        float[] gpu = Gpu(BasePath(factorised), factorised, ptx!, adapter, true, tmpBf16: tmpBf16), dflt = Gpu(BasePath(factorised), factorised, ptx!, adapter, true);
+        float scale = MlaLoraFixture.MaxAbs(baseline), effect = MlaLoraFixture.MaxDiff(baseline, merged);
+        _out.WriteLine($"F32 tmp: hook-vs-merged {MlaLoraFixture.MaxDiff(gpu, merged):E2}; default (BF16) tmp: {MlaLoraFixture.MaxDiff(dflt, merged):E2}; F32 vs BF16 tmp {MlaLoraFixture.MaxDiff(gpu, dflt):E2} (scale {scale:F3}, effect {effect:F4})");
+        AssertNear(merged, gpu, MergedRel * scale + MlaLoraFixture.MergedEffectFracF32Tmp * effect, "F32 tmp vs merged weights");
+        Assert.NotEqual(gpu, dflt);
     }
 
     /// <summary>A kv_b delta changes what is CACHED (the expanded K_nope / V rows): prefill with the adapter and decode WITHOUT it must still differ from an adapter-free run, because only the cached rows carry the delta.</summary>
@@ -616,11 +651,12 @@ public sealed class CudaTransformerMlaLoraTests : IDisposable
         float[] merged = Gpu(mergedPath, factorised, ptx!, null, true), real = Gpu(BasePath(factorised), factorised, ptx!, adapter, true);
         float[] baseline = Gpu(BasePath(factorised), factorised, ptx!, null, true);
         float scale = MlaLoraFixture.MaxAbs(baseline), effect = MlaLoraFixture.MaxDiff(baseline, merged);
-        AssertNear(merged, real, MergedRel * scale + 0.01f * effect, "control (real implementation)");
+        float bound = MergedRel * scale + MlaLoraFixture.MergedEffectFrac * effect;
+        AssertNear(merged, real, bound, "control (real implementation)");
         float[] bad = Gpu(BasePath(factorised), factorised, ptx!, adapter, true, mutant);
         float miss = MlaLoraFixture.MaxDiff(merged, bad);
-        _out.WriteLine($"{mutant} ({(factorised ? "factorised" : "monolithic")}): {miss:F4} from the oracle (effect {effect:F4}, bound {MergedRel * scale + 0.01f * effect:F4})");
-        Assert.True(miss > MutantFrac * effect && miss > MergedRel * scale + 0.01f * effect, $"{mutant} survived: it stays within {miss:E3} of the merged-weights oracle (effect {effect:E3})");
+        _out.WriteLine($"{mutant} ({(factorised ? "factorised" : "monolithic")}): {miss:F4} from the oracle (effect {effect:F4}, bound {bound:F4})");
+        Assert.True(miss > MutantFrac * effect && miss > bound, $"{mutant} survived: it stays within {miss:E3} of the merged-weights oracle (effect {effect:E3})");
     }
 
     /// <summary>
@@ -628,10 +664,10 @@ public sealed class CudaTransformerMlaLoraTests : IDisposable
     /// attention sites only, as F16, and the dense path staged only the FFN sites (no q_proj / o_proj factor is resident twice).
     /// </summary>
     [SkippableTheory]
+    [InlineData(true, null)]
+    [InlineData(false, null)]
     [InlineData(true, false)]
-    [InlineData(false, false)]
-    [InlineData(true, true)]
-    public void Scratch_IsTheStage1TmpOnly_AndEachFactorIsStagedOnce(bool factorised, bool tmpBf16)
+    public void Scratch_IsTheStage1TmpOnly_AndEachFactorIsStagedOnce(bool factorised, bool? tmpBf16)
     {
         Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         const int rank = 3;
@@ -642,7 +678,7 @@ public sealed class CudaTransformerMlaLoraTests : IDisposable
         long wantFactors = 0;
         foreach (var (_, proj) in MlaLoraFixture.AllSites(factorised, withFfn: false)) { var (i, o) = MlaLoraFixture.Dims(proj); wantFactors += (long)rank * (i + o) * sizeof(ushort); }
         _out.WriteLine($"scratch {scratch} B, MLA factors {factors} B, dense sites {dense}");
-        Assert.Equal(CudaMlaLoraHook.TmpBytesFor(MlaLoraFixture.Tok.Length, rank, tmpBf16), scratch);   // 8 rows x rank 3 x 4 = 96 B (48 B as BF16); the decode step reuses it
+        Assert.Equal(CudaMlaLoraHook.TmpBytesFor(MlaLoraFixture.Tok.Length, rank, tmpBf16 ?? true), scratch);   // default BF16: 8 rows x rank 3 x 2 = 48 B (96 B with the F32 opt-out); the decode step reuses it
         Assert.Equal(wantFactors, factors);
         Assert.Equal(MlaLoraFixture.NumLayers * MlaLoraFixture.FfnSites.Length, dense);
     }

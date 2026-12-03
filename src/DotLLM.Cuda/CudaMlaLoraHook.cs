@@ -13,8 +13,8 @@ namespace DotLLM.Cuda;
 /// adding the delta to the expanded rows is the same maths.
 /// Activations on this path are F16 and stay F16: the delta runs through the F16-activation kernels (<see cref="CudaKernels.LaunchLoraDeltaF16Act"/>, lora_delta_f16act.cu), which
 /// read the F16 input rows and the F16 factors in registers, accumulate in F32 and add into the F16 output rows in place (round to nearest even). There is no F32 copy of x or y
-/// (precision rule 1). The only scratch is the stage-1 partial <c>tmp[rows, rank]</c>: <c>rows * rank * 4</c> bytes as F32 (the default, PRECISION.md E22) or <c>* 2</c> as BF16
-/// (<c>DOTLLM_LORA_TMP=bf16</c>), e.g. 256 KiB for a 4096-row prefill at rank 16 and 64 B for a decode step. It is shared by all sites, grown by powers of two and admitted against
+/// (precision rule 1). The only scratch is the stage-1 partial <c>tmp[rows, rank]</c>: <c>rows * rank * 2</c> bytes as BF16 (the default, owner decision 2026-12-03) or <c>* 4</c> as F32
+/// (<c>DOTLLM_LORA_TMP=f32</c>), e.g. 128 KiB for a 4096-row prefill at rank 16 and 32 B for a decode step. It is shared by all sites, grown by powers of two and admitted against
 /// free VRAM; a grown-out buffer is retired (freed with the hook) rather than freed mid-stream, so an adapter forward adds no host sync and the hook holds at most twice its
 /// largest tmp. Only the MLA attention sites of the adapter are staged here (the dense FFN sites of the same model are staged by <see cref="CudaLoraWeights"/>).
 /// This path is eager (MLA models never use a decode graph).
@@ -80,7 +80,7 @@ public sealed unsafe class CudaMlaLoraHook : IDisposable
     private static bool? s_tmpBf16Env;
 
     private readonly CudaLoraWeightsF16 _weights;
-    private nint _tmp;                             // [rows, rank], F32 (default) or BF16
+    private nint _tmp;                             // [rows, rank], BF16 (default) or F32
     private long _tmpBytes;
     private readonly List<nint> _retired = [];     // grown-out buffers (queued kernels may still read them), freed with the hook
     private nint _mutantA;                         // mutants only: a copy of one site's A with some output rows zeroed
@@ -95,10 +95,17 @@ public sealed unsafe class CudaMlaLoraHook : IDisposable
     /// <summary>Mutation for the test suite; <see cref="Mutant.None"/> in production.</summary>
     public Mutant Mutation { get; set; }
 
-    /// <summary>Overrides the stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (F32 unless it is <c>bf16</c>, PRECISION.md E22).</summary>
+    /// <summary>Overrides the stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 unless it is <c>f32</c>).</summary>
     public bool? TmpBf16Override { get; set; }
 
-    private bool TmpBf16 => TmpBf16Override ?? (s_tmpBf16Env ??= Architectures.CudaQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")));
+    private bool TmpBf16 => TmpBf16Override ?? (s_tmpBf16Env ??= TmpBf16FromEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")));
+
+    /// <summary>
+    /// BF16 by default (owner decision 2026-12-03: BF16 stage-1 tmp everywhere), <c>f32</c> opts out. A set value goes through the shared strict parser of the other CUDA LoRA hooks
+    /// (an unknown value throws), so this hook accepts exactly what they accept. Until #2142 flips that parser's own default the unset case is decided here; afterwards the two agree.
+    /// </summary>
+    internal static bool TmpBf16FromEnv(string? value)
+        => string.IsNullOrWhiteSpace(value) || Architectures.CudaQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(value);
 
     /// <summary>Number of <see cref="Apply"/> calls that found a site and ran the delta (lets a test prove the hook was reached).</summary>
     public long AppliedSites { get; private set; }

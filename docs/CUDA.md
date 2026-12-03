@@ -780,7 +780,7 @@ All kernels compiled to PTX, loaded via `cuModuleLoadData`, launched via `cuLaun
 | LoRA B-reduce `tmp = x.B^T` | `lora_delta_f16.cu` | `lora_delta_b_reduce_f16` | 128 | rank × ceil(rows/4) | 4 warps × 4 rows of partials |
 | LoRA A-apply `y += scale * tmp.A^T` | `lora_delta_f16.cu` | `lora_delta_a_apply_f16` | 128 | ceil(out/128) × ceil(rows/4) | None |
 
-**LoRA delta over F16 activations (#2143, the CUDA MLA attention; x and y are F16 and are read / updated in place, so there is no F32 copy of either; F16 or BF16 factor bits, F32 accumulate, the same `tmp` modes; built with `-fmad=false` and a fixed reduction order, so the result is bit-identical to the scalar model in `LoraDeltaF16ActReferenceTests`):**
+**LoRA delta over F16 activations (#2143, the CUDA MLA attention; x and y are F16 and are read / updated in place, so there is no F32 copy of either; F16 or BF16 factor bits, F32 accumulate, BF16 `tmp` by default with `DOTLLM_LORA_TMP=f32` as the opt-out; built with `-fmad=false` and a fixed reduction order, so the result is bit-identical to the scalar model in `LoraDeltaF16ActReferenceTests`):**
 
 | Kernel | File | Function Name | Block Size | Grid Size | Shared Mem |
 |---|---|---|---|---|---|

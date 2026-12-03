@@ -12,7 +12,7 @@ public sealed unsafe partial class CudaTransformerModel
     /// <summary>Test seam (mutants) applied to the MLA LoRA hook of every forward; <see cref="CudaMlaLoraHook.Mutant.None"/> in production.</summary>
     internal CudaMlaLoraHook.Mutant MlaLoraMutation { get; set; }
 
-    /// <summary>Test seam: overrides the stage-1 tmp storage of the MLA LoRA hook (true = BF16); null follows <c>DOTLLM_LORA_TMP</c>.</summary>
+    /// <summary>Test seam: overrides the stage-1 tmp storage of the MLA LoRA hook (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 unless it is <c>f32</c>).</summary>
     internal bool? MlaLoraTmpBf16Override { get; set; }
 
     /// <summary>The MLA LoRA hook of the last adapter forward (null before one, and on non-MLA models). Lets a test prove the hook was reached.</summary>
