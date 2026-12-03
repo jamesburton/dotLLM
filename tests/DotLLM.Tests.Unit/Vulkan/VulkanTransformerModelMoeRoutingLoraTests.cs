@@ -323,17 +323,17 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
     public void PluralSharedExperts_MatchMergedWeights(bool indexed, string site)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
-        var naming = indexed ? Fx.SharedNaming.IndexedPlural : Fx.SharedNaming.FusedPlural;
-        int n = indexed ? Fx.IndexedSharedCount : 1;
-        var sites = (site == "all" ? Fx.PluralSharedSites(n).Select(x => x.Proj) : [site]).SelectMany(p => Enumerable.Range(0, Fx.NumLayers).Where(l => site == "all" || l == 1).Select(l => (l, p))).ToList();
-        using var adapter = Fx.BuildAdapter("plural", sites, rank: 3, alpha: 6f, amplitude: 0.3f, sharedCount: n);
-        var b = Gpu(Fx.Build(5, naming: naming), spv, null);
-        var fxm = Fx.Build(5, naming: naming);
+        int n = indexed ? 2 : 1;
+        string naming = indexed ? "indexed" : "fused";
+        var sites = (site == "all" ? new[] { Fx.FusedGate, Fx.FusedUp, Fx.FusedDown } : [site]).SelectMany(p => Enumerable.Range(0, Fx.NumLayers).Where(l => site == "all" || l == 1).Select(l => (l, p))).ToList();
+        using var adapter = Fx.BuildAdapter("plural", sites, rank: 3, alpha: 6f, amplitude: 0.3f, sharedExperts: n);
+        var b = Gpu(Fx.Build(5, sharedExperts: n), spv, null);
+        var fxm = Fx.Build(5, sharedExperts: n);
         fxm.Merge(adapter);
         var merged = Gpu(fxm, spv, null);
         float effect = MaxDiff(b.Logits, merged.Logits);
         Assert.True(effect > EffectMin, $"{naming} '{site}': the adapter barely moves the merged logits ({effect:E2})");
-        var hooked = Gpu(Fx.Build(5, naming: naming), spv, adapter);
+        var hooked = Gpu(Fx.Build(5, sharedExperts: n), spv, adapter);
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
         Assert.True(hooked.Hits.Keys.Any(k => k.StartsWith("mlp.shared_experts.", StringComparison.Ordinal)), "the plural hook never reached its site");
         float diff = MaxDiff(merged.Logits, hooked.Logits);
@@ -345,15 +345,15 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
     public void PluralAdmission_AcceptsTheFusedSites_AndRefusesWrongWidthOrNoSharedExpert()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
-        var fx = Fx.Build(5, naming: Fx.SharedNaming.IndexedPlural);
+        var fx = Fx.Build(5, sharedExperts: 2);
         string path = Path.Combine(_scratch, "pl.safetensors");
         fx.WriteTo(path);
         using var sf = SafetensorsFile.Open(path);
         using var model = VulkanTransformerModel.LoadFromSafetensors(sf, fx.Config, spv);
-        using var ok = Fx.BuildAdapter("ok", Fx.PluralSharedSites(Fx.IndexedSharedCount).Select(x => (1, x.Proj)), 2, 4f, sharedCount: Fx.IndexedSharedCount);
+        using var ok = Fx.BuildAdapter("ok", new[] { Fx.FusedGate, Fx.FusedUp, Fx.FusedDown }.Select(p => (1, p)), 2, 4f, sharedExperts: 2);
         LoraAdmission.EnsureSupported(model, ok);
         model.RequireAdapterAcceptable(ok);
-        using var narrow = Fx.BuildAdapter("narrow", [(1, "mlp.shared_experts.gate_proj")], 2, 4f, sharedCount: 1);   // one expert wide on a two-expert layer
+        using var narrow = Fx.BuildAdapter("narrow", [(1, "mlp.shared_experts.gate_proj")], 2, 4f, sharedExperts: 1);   // one expert wide on a two-expert layer
         var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(narrow));
         Assert.Contains("mlp.shared_experts.gate_proj", ex.Message, StringComparison.Ordinal);
 

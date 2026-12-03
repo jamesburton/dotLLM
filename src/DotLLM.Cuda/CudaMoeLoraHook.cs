@@ -39,6 +39,8 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         GateAfterSigmoid,
         /// <summary>Applies a non-expert site's delta of the OTHER layer of the pair (<c>layer ^ 1</c>; test fixtures pair 0/1 and 2/3, so the kind matches) (#2121).</summary>
         WrongLayer,
+        /// <summary>Several shared experts: expert <c>k</c> takes slice <c>(k + 1) % n</c> of the fused gate / up site's output rows instead of its own (#2143).</summary>
+        WrongSharedSlice,
     }
 
     // Stage-1 tmp storage (#2110): F32 by default, DOTLLM_LORA_TMP=bf16 opts in; parsed with the Qwen3.5 hybrid's strict parser (an unknown value throws instead of silently defaulting).
@@ -153,6 +155,30 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         bool bf16 = TmpBf16;
         EnsureTmp((long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
         kernels.LaunchLoraDeltaF16(x, b, a, _tmp, y, rows, inDim, outDim, rank, scale, stream, rank, bf16);   // y += scale * A (B x), F32 accumulate
+        AppliedSites++;
+    }
+
+    /// <summary>
+    /// The delta of a FUSED site restricted to output rows [<paramref name="sliceIndex"/> * <paramref name="sliceWidth"/>, +<paramref name="sliceWidth"/>) (#2143, several shared experts): the A factor
+    /// is <c>[outDim, rank]</c> row-major, so a slice of output rows is a contiguous block starting <c>sliceIndex * sliceWidth * rank</c> F16 elements in. <paramref name="y"/> is the slice's own
+    /// <c>[rows, sliceWidth]</c> buffer. No-op when the adapter does not target the site or the scale is 0.
+    /// </summary>
+    public void ApplySiteOutputSlice(CudaKernels kernels, nint stream, string proj, nint x, nint y, int rows, int sliceIndex, int sliceCount, int sliceWidth)
+    {
+        if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || rows <= 0) return;
+        int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
+        if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
+        if (outDim != sliceCount * sliceWidth)
+            throw new InvalidOperationException($"LoRA site '{proj}' has output width {outDim}, but the layer has {sliceCount} shared experts of width {sliceWidth}.");
+        float scale = _weights.Scale;
+        if (scale == 0f) return;
+        if (Mutation == Mutant.DropScale) scale = 1f;
+        int k = Mutation == Mutant.WrongSharedSlice ? (sliceIndex + 1) % sliceCount : sliceIndex;
+        int rank = _weights.Rank;
+        bool bf16 = TmpBf16;
+        EnsureTmp((long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
+        nint aSlice = a + (nint)((long)k * sliceWidth * rank * sizeof(ushort));
+        kernels.LaunchLoraDeltaF16(x, b, aSlice, _tmp, y, rows, inDim, sliceWidth, rank, scale, stream, rank, bf16);
         AppliedSites++;
     }
 
