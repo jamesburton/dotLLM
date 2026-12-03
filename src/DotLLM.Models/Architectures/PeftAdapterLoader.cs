@@ -101,6 +101,11 @@ public static unsafe class PeftAdapterLoader
     /// Optional base-model <see cref="ModelConfig"/>. When supplied, the loader
     /// validates layer count, hidden size, and per-projection dimensions and
     /// throws <see cref="InvalidDataException"/> at load time on mismatch.
+    /// It also decides the q/k row order: for a llama.cpp GGUF of the Llama family the
+    /// q_proj / k_proj up-projection rows are permuted the way the converter permuted the
+    /// base (#2200, <see cref="LlamaCppQkRowPermutation"/>). Without a config the factors
+    /// stay in Hugging Face order, which is only correct for a base in that order, so
+    /// pass the config whenever the adapter will run on a GGUF.
     /// </param>
     /// <param name="preserveSourceDType">
     /// When <c>true</c>, F16 / BF16 source tensors are stored verbatim in the
@@ -161,6 +166,10 @@ public static unsafe class PeftAdapterLoader
                     + $"kv_out={baseConfig.NumKvHeads * baseConfig.HeadDim}, "
                     + $"intermediate={baseConfig.IntermediateSize}). See adapter shapes above.");
             }
+
+            // PEFT factors are in Hugging Face row order; a llama.cpp GGUF of the Llama family stores q/k rows permuted (#2200).
+            if (baseConfig is not null)
+                LlamaCppQkRowPermutation.ApplyToPeftAdapter(adapter, baseConfig);
 
             transferred = true;
             return adapter;

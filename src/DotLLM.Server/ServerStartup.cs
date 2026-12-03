@@ -194,11 +194,13 @@ public static class ServerStartup
     /// <summary>
     /// Builds the process-wide LoRA adapter registry. The factory delegate
     /// uses <see cref="PeftAdapterLoader.LoadFromDirectory"/> so adapters can
-    /// be loaded from disk via <c>POST /v1/lora/load</c>.
+    /// be loaded from disk via <c>POST /v1/lora/load</c>. <paramref name="baseConfig"/> is the
+    /// loaded model's config: the PEFT loader needs it to put q/k rows into the order of a
+    /// llama.cpp Llama-family GGUF (#2200). Null only for the bare (no model) state.
     /// </summary>
-    public static ILoraAdapterRegistry CreateLoraRegistry()
+    public static ILoraAdapterRegistry CreateLoraRegistry(ModelConfig? baseConfig = null)
         => new LoraAdapterRegistry(
-            (name, path) => GgufLoraAdapterLoader.LoadAny(name, path, baseConfig: null));
+            (name, path) => GgufLoraAdapterLoader.LoadAny(name, path, baseConfig));
 
     /// <summary>
     /// Loads a model from the given GGUF path and returns a fully populated <see cref="ServerState"/>.
@@ -353,7 +355,7 @@ public static class ServerStartup
             Tokenizer = tokenizer,
             LoadedModelPath = resolvedPath,
             CurrentGguf = gguf,
-            LoraRegistry = CreateLoraRegistry(),
+            LoraRegistry = CreateLoraRegistry(config),
             Residency = CreateResidencyManager(options),
             EstimatedBytes = SafeFileLength(resolvedPath),
             LastUsedUtc = DateTimeOffset.UtcNow,
@@ -1266,7 +1268,7 @@ public static class ServerStartup
             DraftGguf = draftGguf,
             MtpActive = mtpActive,
             MtpStatus = mtpDecision.Status,
-            LoraRegistry = CreateLoraRegistry(),
+            LoraRegistry = CreateLoraRegistry(config),
             Residency = CreateResidencyManager(options),
             EstimatedBytes = estimatedBytes,
             LastUsedUtc = DateTimeOffset.UtcNow,
