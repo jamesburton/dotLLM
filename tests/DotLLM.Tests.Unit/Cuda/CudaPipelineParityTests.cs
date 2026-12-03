@@ -215,6 +215,8 @@ public sealed unsafe class CudaPipelineParityTests
             using (ITensor t = full.Forward(decIds, decPos, 0, kv, adapter)) fullDecA = LastTokenLogits(t);
         }
         Assert.True(DenseSyntheticLoraAdapter.MaxAbsDiff(fullBase, fullA) > 1e-2f, "adapter A must visibly act");
+        // Substitution: the base output stands in for a pipeline that dropped the adapter; the SAME comparison band must reject it, or the matches below prove nothing.
+        Assert.ThrowsAny<Exception>(() => AssertLogitsMatch(fullA, fullBase, "substitution: base vs adapter"));
         Assert.True(DenseSyntheticLoraAdapter.MaxAbsDiff(fullA, fullB) > 1e-2f, "A and B must be distinguishable");
 
         using var pipe = CudaPipelineTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, splitAt, 0, 0, ptxDir!);
@@ -238,7 +240,7 @@ public sealed unsafe class CudaPipelineParityTests
     /// <summary>
     /// One adapter per site class (q, k, v, o, gate, up, down), pipeline split 2 vs the single-device CUDA model under the same adapter. An adapter touching every site
     /// can hide a dropped site behind the others; here each class alone must reach both stages' output (a stage that skips the site, or mis-indexes its window, fails
-    /// only its own case). The effect floors are uncalibrated (no CUDA on the authoring box): the test prints the measured effect.
+    /// only its own case). Each case asserts by substitution that the no-adapter output FAILS the same comparison band (uncalibrated on a GPU: the authoring box has no CUDA).
     /// </summary>
     [SkippableTheory]
     [MemberData(nameof(DenseSyntheticLoraAdapter.SiteClasses), MemberType = typeof(DenseSyntheticLoraAdapter))]
@@ -259,7 +261,9 @@ public sealed unsafe class CudaPipelineParityTests
         }
         float effect = DenseSyntheticLoraAdapter.MaxAbsDiff(fullBase, fullA);
         _out.WriteLine($"[{site}] single-device adapter effect max|dlogit|={effect:E3}");
-        Assert.True(effect > 4 * AbsTol, $"adapter on {site} alone must visibly act (effect {effect:E3}); raise amp if this fires");
+        // Substitution (the discrimination proof): the no-adapter output must FAIL the very band the pipeline is held to. If it passes, this site's adapter is too weak
+        // to be observable at this tolerance (raise amp), and the match below would not detect a stage that dropped the site.
+        Assert.ThrowsAny<Exception>(() => AssertLogitsMatch(fullA, fullBase, $"substitution[{site}]: base vs adapter"));
 
         using var pipe = CudaPipelineTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, 2, 0, 0, ptxDir!);
         float[] pA;

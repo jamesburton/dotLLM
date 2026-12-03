@@ -242,7 +242,7 @@ every GDN `ssm_out` and the MLA / per-expert sites).
 **Real-data oracle (CPU, text prompt).** The AtomicChat adapter removes one direction `r = -lora_b` (unit norm, the same at every site) from every residual writer. The mean `|r . y|` of the projection
 output before / after the delta: `ffn_down` 0.513 / 0.0010, `ssm_out` 0.382 / 0.0006, `attn_output` 0.473 / 0.0010, so the adapted math is right, not merely consistent across backends. A synthetic
 all-12-site adapter (q/k/v, `in_proj_*`, gate/up included, rank 2) agrees between CPU and Vulkan (max KL 2.5e-4 image, 2.3e-4 text) and visibly acts on CPU (KL 3.8e-2). `IsCompatible` knows the GDN sites and
-the fused gated `q_proj`, so `dotllm run --lora` accepts the real adapter on the Bonsai 2.5 config (`Real_Adapter_IsCompatibleWithTheBonsai25Config_ButAWrongShapeIsNot`). A GPU/CPU partial-offload split refuses an adapter.
+the fused gated `q_proj`, so `dotllm run --lora` accepts the real adapter on the Bonsai 2.5 config (`Real_Adapter_IsCompatibleWithTheBonsai25Config_ButAWrongShapeIsNot`). A GPU/CPU partial-offload split applies the adapter on both halves (#2143, see the support matrix above).
 
 **Evidence (CPU, Bonsai 2.5 27B PQ2_0-mtp, the real `Ternary-Bonsai-2.5-27B-Uncensored-LoRA` rank-1 adapter, 128 sites, synthetic 6x4 image, 36-token prompt + 4 decode steps,
 teacher-forced on the base run's tokens, `Bonsai25ImageLoraTests`).** A null adapter and a zero-scale adapter are bit-identical to no LoRA (max |dlogit| 0); the real adapter moves the

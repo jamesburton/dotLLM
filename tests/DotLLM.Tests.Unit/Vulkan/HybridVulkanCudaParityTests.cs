@@ -237,6 +237,8 @@ public sealed unsafe class HybridVulkanCudaParityTests
             using (ITensor t = cuda.Forward(decIds, decPos, 0, kv, adapter)) cudaDecA = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
         }
         Assert.True(DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.MaxAbsDiff(cudaBase, cudaA) > 1e-2f, "adapter A must visibly act");
+        // Substitution: the base output stands in for a hybrid that dropped the adapter; the SAME (wide) hybrid band must reject it, or the matches below prove nothing.
+        Assert.ThrowsAny<Exception>(() => AssertLogitsMatch(cudaA, cudaBase, "substitution: base vs adapter"));
 
         using var device = VulkanDevice.Create();
         using var model = HybridVulkanCudaTransformerModel.BuildFromPrebuiltWeights(
@@ -260,7 +262,7 @@ public sealed unsafe class HybridVulkanCudaParityTests
 
     /// <summary>
     /// One adapter per site class, hybrid split 2 vs pure CUDA under the same adapter. The hybrid band (AbsTol 5e-2) is wide, so an every-site adapter can hide a dropped
-    /// site; each class alone, at an amplitude that moves the logits by far more than the band, cannot. Effect floors are uncalibrated: the test prints the measured effect.
+    /// site; each class alone, at an amplitude that moves the logits by far more than the band, cannot. Each case asserts by substitution that the no-adapter output FAILS the same comparison band (uncalibrated on a GPU: the authoring box has no CUDA).
     /// </summary>
     [SkippableTheory]
     [MemberData(nameof(DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.SiteClasses), MemberType = typeof(DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter))]
@@ -283,7 +285,9 @@ public sealed unsafe class HybridVulkanCudaParityTests
         }
         float effect = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.MaxAbsDiff(cudaBase, cudaA);
         _out.WriteLine($"[{site}] pure-CUDA adapter effect max|dlogit|={effect:E3}");
-        Assert.True(effect > 2 * AbsTol, $"adapter on {site} alone must act by more than the hybrid band (effect {effect:E3}); raise amp if this fires");
+        // Substitution (the discrimination proof): the no-adapter output must FAIL the very band the hybrid is held to (AbsTol 5e-2 + RelTol 0.1 x |ref|). If it passes, this
+        // site's adapter is too weak to be observable at this tolerance (raise amp), and the match below would not detect a half that dropped the site.
+        Assert.ThrowsAny<Exception>(() => AssertLogitsMatch(cudaA, cudaBase, $"substitution[{site}]: base vs adapter"));
 
         using var device = VulkanDevice.Create();
         using var model = HybridVulkanCudaTransformerModel.BuildFromPrebuiltWeights(
