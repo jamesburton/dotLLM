@@ -49,6 +49,19 @@ __device__ __forceinline__ float warpSum(float v)
     return v;
 }
 
+// ── runtime LoRA support (#1984): stage-1 intermediate tmp[rows][rank] ─────────────────────────────────────────────────
+// tmpMode 0: F32; 1: BF16 round-to-nearest-even (the default, DOTLLM_LORA_TMP); 2: BF16 truncation (test mutant only).
+__device__ __forceinline__ float ldTmp(const void* tmp, size_t i, int mode)
+{
+    return mode ? bf2f(reinterpret_cast<const bf16_t*>(tmp)[i]) : reinterpret_cast<const float*>(tmp)[i];
+}
+__device__ __forceinline__ void stTmp(void* tmp, size_t i, float v, int mode)
+{
+    if (mode == 2) reinterpret_cast<bf16_t*>(tmp)[i] = (bf16_t)(__float_as_uint(v) >> 16);
+    else if (mode == 1) reinterpret_cast<bf16_t*>(tmp)[i] = f2bf(v);
+    else reinterpret_cast<float*>(tmp)[i] = v;
+}
+
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float siluf_(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float softplusf_(float x) { return x > 20.0f ? x : (x < -20.0f ? expf(x) : log1pf(expf(x))); }
@@ -230,7 +243,7 @@ GEMV_KERNEL(olala_gemv_f32_t8, WT_F32, 8)
 // Up: Y[a][row] = relu(W[e_a][row] . X[token(a)])^2, a = token * K + slot. grid (ceil(Out / 8), T * K).
 template <int WT>
 __device__ __forceinline__ void moe_up_impl(const uint8_t* W, size_t expertBytes, size_t rowBytes, const int* idx, const act_t* X,
-                                            act_t* Y, int In, int Out, int K)
+                                            act_t* Y, int In, int Out, int K, int epi)
 {
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     int row = blockIdx.x * 8 + warp;
@@ -240,7 +253,8 @@ __device__ __forceinline__ void moe_up_impl(const uint8_t* W, size_t expertBytes
     float acc[1];
     warp_dots<WT, 1>(W + e * expertBytes + (size_t)row * rowBytes, X + (size_t)t * In, (size_t)In, 1, In, lane, acc);
     float v = warpSum(acc[0]);
-    if (lane == 0) { v = fmaxf(v, 0.0f); stA(Y + (size_t)a * Out + row, v * v); }
+    // epi 1 (default): ReLU^2. epi 0: the pre-activation (a LoRA delta joins before the ReLU^2 and olala_lora_moe_up_apply finishes it).
+    if (lane == 0) { if (epi == 1) { v = fmaxf(v, 0.0f); v *= v; } stA(Y + (size_t)a * Out + row, v); }
 }
 
 // Down: Y[t][row] = sum_s w[t][s] * (W[e_ts][row] . Hid[t * K + s]). grid (ceil(Out / 8), T).
@@ -266,8 +280,8 @@ __device__ __forceinline__ void moe_down_impl(const uint8_t* W, size_t expertByt
 
 #define MOE_KERNELS(SUFFIX, WT)                                                                                                \
     extern "C" __global__ void __launch_bounds__(256) olala_moe_up_##SUFFIX(const uint8_t* __restrict__ W, size_t expertBytes,   \
-        size_t rowBytes, const int* __restrict__ idx, const act_t* __restrict__ X, act_t* __restrict__ Y, int In, int Out, int K) \
-    { moe_up_impl<WT>(W, expertBytes, rowBytes, idx, X, Y, In, Out, K); }                                                       \
+        size_t rowBytes, const int* __restrict__ idx, const act_t* __restrict__ X, act_t* __restrict__ Y, int In, int Out, int K, int epi) \
+    { moe_up_impl<WT>(W, expertBytes, rowBytes, idx, X, Y, In, Out, K, epi); }                                                       \
     extern "C" __global__ void __launch_bounds__(256) olala_moe_down_##SUFFIX(const uint8_t* __restrict__ W, size_t expertBytes, \
         size_t rowBytes, const int* __restrict__ idx, const float* __restrict__ wts, const act_t* __restrict__ Hid,             \
         act_t* __restrict__ Y, int In, int Out, int K)                                                                          \
@@ -283,7 +297,8 @@ MOE_KERNELS(f32, WT_F32)
 // Dynamic smem: (H + 2 * E) floats.
 extern "C" __global__ void __launch_bounds__(256) olala_route(
     const float* __restrict__ Wr, const float* __restrict__ bias, const act_t* __restrict__ X, int* __restrict__ idxOut,
-    float* __restrict__ wOut, int H, int E, int K, float scale)
+    float* __restrict__ wOut, int H, int E, int K, float scale,
+    const void* __restrict__ lTmp, const __half* __restrict__ lA, int lRank, float lScale, int lMode)
 {
     extern __shared__ float sm[];
     float* xs = sm;            // [H]
@@ -298,7 +313,17 @@ extern "C" __global__ void __launch_bounds__(256) olala_route(
         float s = 0.0f;
         for (int i = lane; i < H; i += 32) s += r[i] * xs[i];
         s = warpSum(s);
-        if (lane == 0) { float g = sigmoidf_(s); sig[e] = g; sc[e] = g + bias[e]; }
+        if (lane == 0)
+        {
+            // Runtime LoRA on the router (#1984): the delta joins the F32 logit before the sigmoid, bias and top-k. lRank == 0: no adapter, nothing changes.
+            if (lRank > 0)
+            {
+                float d = 0.0f;
+                for (int r = 0; r < lRank; ++r) d += __half2float(lA[(size_t)e * lRank + r]) * ldTmp(lTmp, (size_t)t * lRank + r, lMode);
+                s += lScale * d;
+            }
+            float g = sigmoidf_(s); sig[e] = g; sc[e] = g + bias[e];
+        }
     }
     __syncthreads();
     if (warp == 0)
@@ -755,4 +780,145 @@ extern "C" __global__ void __launch_bounds__(256) olala_attn_combine(
         float gt = siluf_(ldA(gate + (size_t)t * gateW + i) + gateBias);
         stA(out + (size_t)t * gateW + i, (a - lambda * nz) * gt);
     }
+}
+
+// ── runtime LoRA deltas (#1984): y += scale * A (B x), F16 factors widened in registers, F32 accumulation ─────────────────────────
+// Same two-stage shape as lora_delta_f16.cu, but x and y are the model's stored activations (act_t: BF16 in the shipped build, F32 in the control arm),
+// because Olala activations must never be widened to an F32 scratch. The delta is added to the stored y (one extra rounding of y, like the base
+// projection's own store). epi 1 applies ReLU^2 to (y + delta): the sites whose base GEMV fuses the activation (shared / routed up) run without it when adapted.
+#define LORA_ROWS 4
+#define LORA_BLOCK 128
+
+// Stage 1: tmp[t, r] = sum_k B[r, k] x[t, k]. grid (rank, ceil(rows / LORA_ROWS)), block LORA_BLOCK.
+extern "C" __global__ void __launch_bounds__(LORA_BLOCK) olala_lora_b_reduce(
+    const act_t* __restrict__ x, const __half* __restrict__ B, void* __restrict__ tmp, int inDim, int rank, int rows, int tmpMode)
+{
+    const int r = blockIdx.x, t0 = blockIdx.y * LORA_ROWS, tid = threadIdx.x;
+    const __half* b = B + (size_t)r * inDim;
+    float acc[LORA_ROWS];
+#pragma unroll
+    for (int j = 0; j < LORA_ROWS; j++) acc[j] = 0.0f;
+    for (int k = tid; k < inDim; k += LORA_BLOCK)
+    {
+        const float bv = __half2float(b[k]);
+#pragma unroll
+        for (int j = 0; j < LORA_ROWS; j++)
+            if (t0 + j < rows) acc[j] += bv * ldA(x + (size_t)(t0 + j) * inDim + k);
+    }
+    __shared__ float part[LORA_BLOCK / 32][LORA_ROWS];
+    const int lane = tid & 31, warp = tid >> 5;
+#pragma unroll
+    for (int j = 0; j < LORA_ROWS; j++)
+    {
+        float v = warpSum(acc[j]);
+        if (lane == 0) part[warp][j] = v;
+    }
+    __syncthreads();
+    if (tid < LORA_ROWS && t0 + tid < rows)
+    {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < LORA_BLOCK / 32; w++) sum += part[w][tid];
+        stTmp(tmp, (size_t)(t0 + tid) * rank + r, sum, tmpMode);
+    }
+}
+
+// Stage 2: y[t, m] = epi(y[t, m] + scale * sum_r A[m, r] tmp[t, r]). grid (ceil(outDim / LORA_BLOCK), ceil(rows / LORA_ROWS)).
+extern "C" __global__ void __launch_bounds__(LORA_BLOCK) olala_lora_a_apply(
+    const void* __restrict__ tmp, const __half* __restrict__ A, act_t* __restrict__ y, int outDim, int rank, int rows, float scale, int tmpMode, int epi)
+{
+    const int m = blockIdx.x * LORA_BLOCK + threadIdx.x, t0 = blockIdx.y * LORA_ROWS;
+    if (m >= outDim) return;
+    const __half* a = A + (size_t)m * rank;
+    float acc[LORA_ROWS];
+#pragma unroll
+    for (int j = 0; j < LORA_ROWS; j++) acc[j] = 0.0f;
+    for (int r = 0; r < rank; r++)
+    {
+        const float av = __half2float(a[r]);
+#pragma unroll
+        for (int j = 0; j < LORA_ROWS; j++)
+            if (t0 + j < rows) acc[j] += av * ldTmp(tmp, (size_t)(t0 + j) * rank + r, tmpMode);
+    }
+#pragma unroll
+    for (int j = 0; j < LORA_ROWS; j++)
+        if (t0 + j < rows)
+        {
+            act_t* p = y + (size_t)(t0 + j) * outDim + m;
+            float v = ldA(p) + scale * acc[j];
+            if (epi == 1) { v = fmaxf(v, 0.0f); v *= v; }
+            stA(p, v);
+        }
+}
+
+// Routed experts: per-expert factor pointer tables (device arrays of 64-bit pointers, 0 = that expert is not adapted).
+// Stage 1: tmp[a, r] = sum_k B_e[r, k] x[row(a), k], a = token * K + slot, e = idx[a]. xPerSlot 0: row(a) = a / K (the up input), 1: row(a) = a (the down input).
+// grid (rank, T * K), block LORA_BLOCK. An unadapted expert writes zeros so stage 2 is always well defined.
+extern "C" __global__ void __launch_bounds__(LORA_BLOCK) olala_lora_moe_b_reduce(
+    const act_t* __restrict__ x, const unsigned long long* __restrict__ bTable, const int* __restrict__ idx, void* __restrict__ tmp,
+    int inDim, int rank, int K, int xPerSlot, int tmpMode)
+{
+    const int r = blockIdx.x, a = blockIdx.y, tid = threadIdx.x;
+    const __half* B = reinterpret_cast<const __half*>(bTable[idx[a]]);
+    float acc = 0.0f;
+    if (B)
+    {
+        const act_t* xr = x + (size_t)(xPerSlot ? a : a / K) * inDim;
+        const __half* b = B + (size_t)r * inDim;
+        for (int k = tid; k < inDim; k += LORA_BLOCK) acc += __half2float(b[k]) * ldA(xr + k);
+    }
+    __shared__ float part[LORA_BLOCK / 32];
+    acc = warpSum(acc);
+    if ((tid & 31) == 0) part[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0)
+    {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < LORA_BLOCK / 32; w++) sum += part[w];
+        stTmp(tmp, (size_t)a * rank + r, sum, tmpMode);
+    }
+}
+
+// Up stage 2: hid[a, m] = relu(hid[a, m] + scale * sum_r A_e[m, r] tmp[a, r])^2 for EVERY (a, m): the base up ran without its ReLU^2 (epi 0), so unadapted experts finish here too.
+extern "C" __global__ void __launch_bounds__(LORA_BLOCK) olala_lora_moe_up_apply(
+    const void* __restrict__ tmp, const unsigned long long* __restrict__ aTable, const int* __restrict__ idx, act_t* __restrict__ y,
+    int outDim, int rank, float scale, int tmpMode)
+{
+    const int m = blockIdx.x * LORA_BLOCK + threadIdx.x, a = blockIdx.y;
+    if (m >= outDim) return;
+    const __half* A = reinterpret_cast<const __half*>(aTable[idx[a]]);
+    float v = ldA(y + (size_t)a * outDim + m);
+    if (A)
+    {
+        const __half* ar = A + (size_t)m * rank;
+        float acc = 0.0f;
+        for (int r = 0; r < rank; r++) acc += __half2float(ar[r]) * ldTmp(tmp, (size_t)a * rank + r, tmpMode);
+        v += scale * acc;
+    }
+    v = fmaxf(v, 0.0f);
+    stA(y + (size_t)a * outDim + m, v * v);
+}
+
+// Down stage 2: y[t, m] += scale * sum_s w[t, s] * sum_r A_e[m, r] tmp[t * K + s, r]  (the routing-weighted sum, applied to the delta). grid (ceil(outDim / LORA_BLOCK), T).
+extern "C" __global__ void __launch_bounds__(LORA_BLOCK) olala_lora_moe_down_apply(
+    const void* __restrict__ tmp, const unsigned long long* __restrict__ aTable, const int* __restrict__ idx, const float* __restrict__ wts,
+    act_t* __restrict__ y, int outDim, int rank, int K, float scale, int tmpMode)
+{
+    const int m = blockIdx.x * LORA_BLOCK + threadIdx.x, t = blockIdx.y;
+    if (m >= outDim) return;
+    float total = 0.0f;
+    bool any = false;
+    for (int s = 0; s < K; ++s)
+    {
+        const size_t a = (size_t)t * K + s;
+        const __half* A = reinterpret_cast<const __half*>(aTable[idx[a]]);
+        if (!A) continue;
+        any = true;
+        const __half* ar = A + (size_t)m * rank;
+        float acc = 0.0f;
+        for (int r = 0; r < rank; r++) acc += __half2float(ar[r]) * ldTmp(tmp, a * rank + r, tmpMode);
+        total += wts[a] * acc;
+    }
+    if (any) { act_t* p = y + (size_t)t * outDim + m; stA(p, ldA(p) + scale * total); }
 }

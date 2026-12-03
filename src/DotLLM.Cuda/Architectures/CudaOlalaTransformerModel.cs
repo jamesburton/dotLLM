@@ -1,5 +1,6 @@
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Cpu.Kernels;
@@ -28,7 +29,7 @@ internal delegate void CudaOlalaTraceSink(string name, nint deviceBf16, int rows
 /// <para>Weights are uploaded from the memory-mapped GGUF with <c>cuMemcpyHtoD</c> from pageable memory, like the other CUDA loaders
 /// (a disk-to-device direct route is a platform gap tracked under CLAUDE.md rule 3, not added here).</para>
 /// </remarks>
-public sealed unsafe class CudaOlalaTransformerModel : IModel
+public sealed unsafe partial class CudaOlalaTransformerModel : IModel
 {
     /// <summary>Default tokens per internal prefill chunk (bounds the scratch buffers; the recurrence and the K/V history continue across chunks).</summary>
     internal const int DefaultPrefillChunk = 256;
@@ -437,7 +438,7 @@ public sealed unsafe class CudaOlalaTransformerModel : IModel
             if (posBase == 0) Trace?.Invoke($"blk.{b.Index}.mixer_out", mix, c, H);
             _k.Geodesic(res, mix, H, b.GeoMixScale, b.GeoMixBias, b.Index, c, s);
             if (posBase == 0) Trace?.Invoke($"blk.{b.Index}.post_mixer", res, c, H);
-            MoeLayer(b.Moe, res, mix, c);
+            MoeLayer(b.Index, b.Moe, res, mix, c);
             if (posBase == 0) Trace?.Invoke($"blk.{b.Index}.mlp_out", mix, c, H);
             _k.Geodesic(res, mix, H, b.GeoMlpScale, b.GeoMlpBias, b.Index, c, s);
             if (posBase == 0) Trace?.Invoke($"blk.{b.Index}.l_out", res, c, H);
@@ -460,11 +461,14 @@ public sealed unsafe class CudaOlalaTransformerModel : IModel
         long act = _actBytes; nint s = _stream.Handle;
         nint zxdt = Scratch("zxdt", c * (long)Hs * ph * act), dyn = Scratch("dyn", c * (long)dynW * act), y = Scratch("ssm_y", c * (long)Hs * P * act);
         _k.Gemv(b.SsmIn.Kind, b.SsmIn.Ptr, b.SsmIn.In, b.SsmIn.Out, x, zxdt, c, false, 0, 0, s);
+        LoraDelta(b.Index, OlalaLoraSites.SsmIn, b.SsmIn.In, b.SsmIn.Out, x, zxdt, c);
         _k.Gemv(b.SsmInDyn.Kind, b.SsmInDyn.Ptr, b.SsmInDyn.In, b.SsmInDyn.Out, x, dyn, c, false, 0, 0, s);
+        LoraDelta(b.Index, OlalaLoraSites.SsmInDyn, b.SsmInDyn.In, b.SsmInDyn.Out, x, dyn, c);
         _k.Mamba(zxdt, dyn, c, b.Ssm, b.Angle, b.TrapK, b.TrapV, b.BNorm, b.CNorm, b.BBias, b.CBias, b.DtBias, b.D, b.MimoX, b.MimoZ, b.MimoO,
                  y, Hs, P, N, R, A, _eps, s);
         if (_length == 0) Trace?.Invoke($"blk.{b.Index}.ssm_y", y, c, Hs * P);
         _k.Gemv(b.MixerOut.Kind, b.MixerOut.Ptr, b.MixerOut.In, b.MixerOut.Out, y, mixOut, c, false, 0, 0, s);
+        LoraDelta(b.Index, OlalaLoraSites.AttnOutput, b.MixerOut.In, b.MixerOut.Out, y, mixOut, c);
     }
 
     private void AttentionLayer(Blk b, nint x, nint mixOut, int c, int posBase)
@@ -478,31 +482,87 @@ public sealed unsafe class CudaOlalaTransformerModel : IModel
         nint bk = Scratch("bk", c * (long)rank * hd * act), bv = Scratch("bv", c * (long)rank * hd * act);
         nint sk = Scratch("sk", c * (long)nk * act), sv = Scratch("sv", c * (long)nk * act), lam = Scratch("lam", c * (long)nk * act);
         nint gate = Scratch("gate", c * (long)gateW * act), attn = Scratch("attn", c * (long)qW * act), yv = Scratch("attn_y", c * (long)gateW * act);
-        void G(Mat m, nint dst) => _k.Gemv(m.Kind, m.Ptr, m.In, m.Out, x, dst, c, false, 0, 0, s);
-        G(b.Q, q); G(b.WaK, ak); G(b.WaV, av); G(b.WbK, bk); G(b.WbV, bv); G(b.ShiftK, sk); G(b.ShiftV, sv); G(b.Lambda, lam); G(b.Gate, gate);
+        void G(Mat m, nint dst, string site)
+        {
+            _k.Gemv(m.Kind, m.Ptr, m.In, m.Out, x, dst, c, false, 0, 0, s);
+            LoraDelta(b.Index, site, m.In, m.Out, x, dst, c);
+        }
+        G(b.Q, q, OlalaLoraSites.AttnQ); G(b.WaK, ak, OlalaLoraSites.AttnWaK); G(b.WaV, av, OlalaLoraSites.AttnWaV);
+        G(b.WbK, bk, OlalaLoraSites.AttnWbK); G(b.WbV, bv, OlalaLoraSites.AttnWbV);
+        G(b.ShiftK, sk, OlalaLoraSites.AttnShiftK); G(b.ShiftV, sv, OlalaLoraSites.AttnShiftV);
+        G(b.Lambda, lam, OlalaLoraSites.AttnLambda); G(b.Gate, gate, OlalaLoraSites.AttnGate);
         _k.TpaKv(ak, av, bk, bv, sk, sv, b.LastK, b.LastV, b.KCache, b.VCache, b.KNorm, posBase, c, nk, rank, hd, _eps, s);
         _k.TpaCarry(ak, av, bk, bv, b.LastK, b.LastV, c, nk, rank, hd, s);
         _k.Attention(q, b.KCache, b.VCache, attn, b.QNorm, b.Scaler, posBase, c, nq, nk, hd, _window, _softcap, _eps, s);
         _k.Combine(attn, lam, gate, yv, c, nk, group, hd, _o.GateBias, s);
         if (_length == 0) Trace?.Invoke($"blk.{b.Index}.attn_y", yv, c, gateW);
         _k.Gemv(b.MixerOut.Kind, b.MixerOut.Ptr, b.MixerOut.In, b.MixerOut.Out, yv, mixOut, c, false, 0, 0, s);
+        LoraDelta(b.Index, OlalaLoraSites.AttnOutput, b.MixerOut.In, b.MixerOut.Out, yv, mixOut, c);
     }
 
-    /// <summary>Latent MoE + shared expert: <c>y = LatentUp(sum_s w_s Down_e(relu(Up_e(LatentDown x))^2)) + SharedDown(relu(SharedUp x)^2)</c>.</summary>
-    private void MoeLayer(MoeW m, nint x, nint y, int c)
+    /// <summary>
+    /// Latent MoE + shared expert: <c>y = LatentUp(sum_s w_s Down_e(relu(Up_e(LatentDown x))^2)) + SharedDown(relu(SharedUp x)^2)</c>. Under an adapter every linear site may carry a delta
+    /// (<see cref="OlalaLoraSites"/>); a site the adapter does not target keeps the fused, unadapted kernel.
+    /// </summary>
+    private void MoeLayer(int layer, MoeW m, nint x, nint y, int c)
     {
         int H = _hidden, E = _o.ExpertCount, K = _o.ExpertUsedCount, lat = _o.MoeLatentSize, ff = _o.ExpertFfLength, sff = m.SharedUp.Out;
         long act = _actBytes; nint s = _stream.Handle;
         nint idx = Scratch("route_idx", (long)c * K * 4), wts = Scratch("route_w", (long)c * K * 4);
         nint x0 = Scratch("x0", c * (long)lat * act), hid = Scratch("moe_hid", (long)c * K * ff * act), ylat = Scratch("ylat", c * (long)lat * act);
         nint routed = Scratch("routed", c * (long)H * act), sh = Scratch("shared_h", c * (long)sff * act);
-        _k.Route(m.Router, m.ExpertBias, x, idx, wts, H, E, K, _o.ExpertWeightsScale, c, s);
+
+        // router: the delta joins the F32 logit inside the fused kernel (before the sigmoid, the selection bias and the top-k)
+        if (TryLoraSite(layer, OlalaLoraSites.Router, out nint ra, out nint rb))
+        {
+            int rank = _loraWeights!.Rank, mode = LoraTmpMode;
+            nint tmp = LoraTmpBuffer(c);
+            _k.LoraStage1(x, rb, tmp, c, H, rank, mode, s);
+            _k.Route(m.Router, m.ExpertBias, x, idx, wts, H, E, K, _o.ExpertWeightsScale, c, s, tmp, ra, rank, LoraScale, mode);
+        }
+        else _k.Route(m.Router, m.ExpertBias, x, idx, wts, H, E, K, _o.ExpertWeightsScale, c, s);
+
         _k.Gemv(m.LatentDown.Kind, m.LatentDown.Ptr, m.LatentDown.In, m.LatentDown.Out, x, x0, c, false, 0, 0, s);
-        _k.MoeUp(m.UpKind, m.UpExps, m.UpExpertBytes, lat, ff, idx, x0, hid, c, K, s);
+        LoraDelta(layer, OlalaLoraSites.LatentDown, m.LatentDown.In, m.LatentDown.Out, x, x0, c);
+
+        var tables = LoraExpertTables(layer);
+        bool upLora = tables is { UpA: not 0 } && !(LoraMutant == CudaOlalaLoraMutant.SkipSite && SiteMatches(OlalaLoraSites.ExpertUpPrefix + "0", LoraMutantSite));
+        bool downLora = tables is { DownA: not 0 } && !(LoraMutant == CudaOlalaLoraMutant.SkipSite && SiteMatches(OlalaLoraSites.ExpertDownPrefix + "0", LoraMutantSite));
+        int rows = c * K;
+        if (upLora)
+        {
+            int rank = _loraWeights!.Rank, mode = LoraTmpMode;
+            nint tmp = LoraTmpBuffer(rows);
+            _k.MoeUp(m.UpKind, m.UpExps, m.UpExpertBytes, lat, ff, idx, x0, hid, c, K, s, relu2: false);   // pre-activation
+            _k.LoraMoeStage1(x0, tables!.UpB, idx, tmp, lat, rank, K, perSlotInput: false, rows, mode, s);
+            _k.LoraMoeUpApply(tmp, tables.UpA, idx, hid, ff, rank, LoraScale, mode, rows, s);              // + delta, then ReLU^2 of every row
+        }
+        else _k.MoeUp(m.UpKind, m.UpExps, m.UpExpertBytes, lat, ff, idx, x0, hid, c, K, s);
         _k.MoeDown(m.DownKind, m.DownExps, m.DownExpertBytes, ff, lat, idx, wts, hid, ylat, c, K, s);
+        if (downLora)
+        {
+            int rank = _loraWeights!.Rank, mode = LoraTmpMode;
+            nint tmp = LoraTmpBuffer(rows);
+            _k.LoraMoeStage1(hid, tables!.DownB, idx, tmp, ff, rank, K, perSlotInput: true, rows, mode, s);
+            _k.LoraMoeDownApply(tmp, tables.DownA, idx, wts, ylat, lat, rank, K, LoraScale, mode, c, s);
+        }
         _k.Gemv(m.LatentUp.Kind, m.LatentUp.Ptr, m.LatentUp.In, m.LatentUp.Out, ylat, routed, c, false, 0, 0, s);
-        _k.Gemv(m.SharedUp.Kind, m.SharedUp.Ptr, m.SharedUp.In, m.SharedUp.Out, x, sh, c, false, 1, 0, s);
+        LoraDelta(layer, OlalaLoraSites.LatentUp, m.LatentUp.In, m.LatentUp.Out, ylat, routed, c);
+
+        // shared expert: an adapted up runs without its fused ReLU^2 and the delta kernel applies it after the sum
+        if (LoraMutant == CudaOlalaLoraMutant.SharedUpReluBeforeDelta)
+        {
+            _k.Gemv(m.SharedUp.Kind, m.SharedUp.Ptr, m.SharedUp.In, m.SharedUp.Out, x, sh, c, false, 1, 0, s);
+            LoraDelta(layer, OlalaLoraSites.SharedUp, m.SharedUp.In, m.SharedUp.Out, x, sh, c);
+        }
+        else if (TryLoraSite(layer, OlalaLoraSites.SharedUp, out _, out _))
+        {
+            _k.Gemv(m.SharedUp.Kind, m.SharedUp.Ptr, m.SharedUp.In, m.SharedUp.Out, x, sh, c, false, 0, 0, s);
+            LoraDelta(layer, OlalaLoraSites.SharedUp, m.SharedUp.In, m.SharedUp.Out, x, sh, c, relu2: true);
+        }
+        else _k.Gemv(m.SharedUp.Kind, m.SharedUp.Ptr, m.SharedUp.In, m.SharedUp.Out, x, sh, c, false, 1, 0, s);
         _k.Gemv(m.SharedDown.Kind, m.SharedDown.Ptr, m.SharedDown.In, m.SharedDown.Out, sh, y, c, false, 2, routed, s);
+        LoraDelta(layer, OlalaLoraSites.SharedDown, m.SharedDown.In, m.SharedDown.Out, sh, y, c);   // linear: joins after the fused residual add
     }
 
     // ───────────────────────────── lifetime ─────────────────────────────
@@ -515,6 +575,7 @@ public sealed unsafe class CudaOlalaTransformerModel : IModel
         _disposed = true;
         CudaDriverApi.cuCtxSetCurrent(_context.Handle);
         CudaDriverApi.cuStreamSynchronize(_stream.Handle);
+        DisposeLora();
         foreach (var b in _scratch.Values) CudaDriverApi.cuMemFree_v2(b.Ptr);
         foreach (nint p in _allocs) CudaDriverApi.cuMemFree_v2(p);
         _scratch.Clear(); _allocs.Clear();

@@ -131,7 +131,7 @@ naming the model; **None** = the model has no implementation on that backend):
 | Liquid LFM3 | **refuses** | None | **refuses** |
 | Nemotron-H and Nemotron-H MoE | **refuses** | **refuses** | **refuses** |
 | Mamba-3 | **refuses** | **refuses** | **refuses** |
-| OVHcloud Olala | **refuses** | None | **refuses** |
+| OVHcloud Olala (`CudaOlalaTransformerModel`, `OlalaLoraSites`, #1984 / #2143) | **refuses** (the CPU / Vulkan hooks are a separate agent's work; this PR defines only the site contract in Core) | applies every linear site: M `ssm_in` / `ssm_in_dyn` / `attn_output`; V `attn_q` / `attn_wa_{k,v}` / `attn_wb_{k,v}` / `attn_shift_{k,v}` / `attn_lambda` / `attn_gate` / `attn_output`; every layer's F32 router `ffn_gate_inp` (delta joins the F32 logit before the sigmoid and top-k), `ffn_latent_{down,up}`, shared `ffn_{up,down}_shexp` (up delta joins before the ReLU^2), routed `ffn_{up,down}_exps.{j}` (per expert, any subset, down delta routing-weighted); any rank (no cap), F16 factors read in place, BF16 stage-1 tmp by default (`DOTLLM_LORA_TMP=f32` opts into F32). **CUDA: implemented, unverified on hardware** (`CudaOlalaLoraTests` pending on the RTX 3060) | **refuses** (separate agent) |
 | Inkling 2 | **refuses** | None | **refuses** |
 | Qwen3.5 dense hybrid on a `--gpu-layers N` CUDA/CPU split (`HybridQwen3HybridDenseTransformerModel`) | None | **refuses** (run the model on one device) | None |
 | Multi-device pipeline (`CudaPipelineTransformerModel`, `VulkanPipelineTransformerModel`), `HybridVulkanCudaTransformerModel` | None | **refuses** | **refuses** |

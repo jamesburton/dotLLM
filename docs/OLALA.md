@@ -1,6 +1,6 @@
 # Olala (OVHcloud) — architecture notes
 
-**Status:** CPU reference forward (issue #1970, epic #1969). Vulkan forward: issue #1983 (section 8). CUDA forward: issue #1984 (section 9).
+**Status:** CPU reference forward (issue #1970, epic #1969). Vulkan forward: issue #1983 (section 8). CUDA forward: issue #1984 (section 9); CUDA runtime LoRA on every linear site: implemented, unverified on hardware (section 10).
 Models: `OVHaiLLM/Olala-v1.0-mini-7A1B` (HF `model_type: olala`, `OlalaForCausalLM`, custom code) and the later translate / summarise / SFT /
 base variants that share the arch. GGUF: `OVHaiLLM/Olala-v1.0-mini-7A1B-GGUF` (`general.architecture = olala`).
 
@@ -319,3 +319,39 @@ kv head `h % nk`, gate bias dropped, TPA not divided by rank, embedding not L2-n
 Survivors in the BF16 arm: (1) token shift not masked at position 0 on **K**: not equivalent (the K RMSNorm cancels the uniform scale only up to its eps), but its effect (KL 1.4e-8) is far below BF16 noise; the F32 control arm kills it (KL 1.35e-8 against the 1e-11 gate).
 (2) SSM state rounded to BF16 every step: below the tolerance on a 12-token sequence, the documented #1971 evidence gap.
 F32 control arm (gates KL < 1e-11, |dlogit| < 1e-5): the first five mutants run (trapezoid K carry, angle, V-side and K-side token-shift mask, soft cap) were all killed; the run was cut short when framework rebooted (see the PR), the rest of the control-arm set is not yet recorded.
+
+## 10. Runtime LoRA on CUDA (issue #1984, epic #2143) — implemented, unverified on hardware
+
+`CudaOlalaTransformerModel` (partial, `CudaOlalaTransformerModel.Lora.cs`) applies a runtime adapter at **every linear site**; the contract is `DotLLM.Core.Lora.OlalaLoraSites`
+(names = the GGUF tensor names without `blk.N.` / `.weight`, so a GGUF adapter maps by identity). `SupportsRuntimeLora` is true; `RequireAdapterAcceptable` refuses an adapter WHOLE (a non-linear target such as
+`ssm_mimo_x`, a V-only site on an M layer, an expert index >= 256, a region entry, a wrong factor shape), naming up to eight sites, before any compute. `LoraAdapter.IsCompatible` has an Olala branch (shapes per layer kind).
+**Dependency:** the CPU and Vulkan Olala LoRA (the site contract in a Models-side class, the PEFT to GGUF mapping including the row permutation of `ssm_in` between the HF layout and the per-head interleave) is another agent's work and
+was not open when this landed; if it defines a different class or site names, `OlalaLoraSites` is the thing to reconcile (one file, constants + shapes + `Validate`).
+
+| site | where the delta joins |
+|---|---|
+| M: `ssm_in`, `ssm_in_dyn`, `attn_output` | on the stored BF16 output of the projection, before the Mamba kernel / the geodesic |
+| V: `attn_q`, `attn_wa_{k,v}`, `attn_wb_{k,v}`, `attn_shift_{k,v}`, `attn_lambda`, `attn_gate`, `attn_output` | on the stored output, before TPA reconstruction / token shift / sigmoid / SiLU |
+| `ffn_gate_inp` (router) | on the **F32 logit inside `olala_route`**, before the sigmoid, the selection bias and the top-6 (stage 1 writes only `tmp[c, rank]`); no F32 logit tensor is stored |
+| `ffn_latent_down`, `ffn_latent_up` | on the stored output |
+| `ffn_up_shexp` | before the ReLU^2: the base GEMV runs without its fused activation and `olala_lora_a_apply` applies `relu(y + delta)^2` |
+| `ffn_down_shexp` | after the fused residual add (the sum is linear) |
+| `ffn_up_exps.{j}` | before the ReLU^2: `olala_moe_up` (epi 0) -> per-expert stage 1 -> `olala_lora_moe_up_apply` applies `relu(y + delta)^2` to **every** (token, slot) row, so an unadapted expert still gets its activation |
+| `ffn_down_exps.{j}` | `olala_lora_moe_down_apply` adds `scale * sum_s w[t,s] * delta_e(s)` to the already summed output (the delta is routing-weighted like the expert output) |
+
+**Precision.** Factors are resident as F16 (`CudaLoraWeightsF16`, F32/BF16 host factors narrowed once; a value beyond 65504 is refused), read in registers, F32 accumulate. The model's activations are BF16 and are **never widened**:
+the delta kernels (`olala_lora_*` in `olala.cu`, in both the BF16 and the F32-control PTX) read `x` and read-modify-write `y` as `act_t`, so an adapted site output is rounded one extra time (the base GEMV's own store is the first). The stage-1
+intermediate `tmp[rows, rank]` is **BF16 by default** (`DOTLLM_LORA_TMP=f32` selects F32; any other value is an error); the stage-2 sum, the router logit and the routing weights stay F32 in registers. A scale of 0 skips every launch and keeps the fused base kernels,
+so the logits are bit-identical to the unadapted forward. Any rank (loops, no static limit; the Qwen host's 256 cap does not exist here); rank only changes the `tmp` buffer and the factor bytes.
+
+**VRAM (7A1B, per unit of rank, F16 factors).** Non-expert sites 1,082,764 elements = **2.17 MB per rank** (29 M layers 15,024 + 7 V layers 31,876 + 36 x 11,776 for router / latent / shared); routed experts, all 256 x 36 layers x (up + down) =
+21,233,664 elements = **42.5 MB per rank**. Rank 16 all non-expert sites: 35 MB; plus all experts: 715 MB. Rank 64 plus all experts: 2.9 GB (q8_0-safe2 weights 6.9 GB + this = 9.8 GB, inside 12 GB with the 512 MiB reserve);
+rank 128 plus all experts does not fit a 12 GB card and is refused up front by an admission check (`StageAdapter`: factors + 256 MiB reserve against free VRAM, no spill, the previous adapter stays live). Other components: 4 expert pointer
+tables per adapted layer, 256 x 8 B each (295 KB for all 36 layers); `tmp` 3 KB per rank (256-token chunk x top-6 rows x 2 B). The recurrent state (section 4) and the K/V history are unchanged.
+
+**State.** The model owns one sequence state: one adapter (or none) must serve a whole sequence (prefill and decode); the recurrent state and K/V history computed under one adapter are not valid under another, and a call at position 0 restarts them.
+There is no `ForwardBatch` on this model (single owned sequence), so the "batch" of the tests is a multi-token prefill chunk (chunk sizes 1 / 3 / default are bit-identical under an adapter).
+
+**Tests (RTX 3060 runner, none run here).** `CudaOlalaLoraTests` (GPU, needs `$DOTLLM_OLALA_ORACLE_DIR/tiny.gguf`, default `~/.dotllm/test-cache/olala-oracle`): the oracle is the CPU Olala forward on a merged-weights copy
+(`W + (alpha/rank) A B` in F32, `OlalaLoraTestSupport.WriteMerged`), so it needs no CPU LoRA path. Arms: the F32-activation control with an F32 tmp (KL < 1e-9, |dlogit| < 1e-4; sees every site) and the shipped BF16 arm (KL < 2e-4); all tolerances are
+**provisional** until measured. No-GPU guards: `CudaOlalaLoraSitesTests` (site table vs the 7A1B tensor shapes, admission, `IsCompatible`, the PTX entry points and the `olala_route` parameter count).

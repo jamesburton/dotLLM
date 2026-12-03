@@ -21,6 +21,7 @@ internal sealed unsafe class CudaOlalaKernels : IDisposable
     private readonly CudaModule _module;
     private readonly nint[] _gemv1 = new nint[4], _gemv8 = new nint[4], _moeUp = new nint[4], _moeDown = new nint[4], _embed = new nint[4];
     private readonly nint _route, _geodesic, _mamba, _tpaKv, _tpaCarry, _attn, _combine;
+    private readonly nint _loraB, _loraA, _loraMoeB, _loraMoeUp, _loraMoeDown;
 
     private static readonly string[] Suffix = ["q8_0", "q6_k", "bf16", "f32"];
 
@@ -46,6 +47,11 @@ internal sealed unsafe class CudaOlalaKernels : IDisposable
             _tpaCarry = _module.GetFunction("olala_tpa_carry");
             _attn = _module.GetFunction("olala_attn");
             _combine = _module.GetFunction("olala_attn_combine");
+            _loraB = _module.GetFunction("olala_lora_b_reduce");
+            _loraA = _module.GetFunction("olala_lora_a_apply");
+            _loraMoeB = _module.GetFunction("olala_lora_moe_b_reduce");
+            _loraMoeUp = _module.GetFunction("olala_lora_moe_up_apply");
+            _loraMoeDown = _module.GetFunction("olala_lora_moe_down_apply");
         }
         catch { _module.Dispose(); throw; }
     }
@@ -81,11 +87,15 @@ internal sealed unsafe class CudaOlalaKernels : IDisposable
         Launch(fn, (uint)((outDim + 7) / 8), single ? 1u : (uint)((tokens + 7) / 8), 256, 0, stream, args);
     }
 
-    /// <summary>Routed-expert up projection with ReLU^2: <c>Y[t*K+s] = relu(Up[e_ts] . X[t])^2</c>.</summary>
-    public void MoeUp(OlalaWeightKind kind, nint bank, long expertBytes, int inDim, int outDim, nint idx, nint x, nint y, int tokens, int k, nint stream)
+    /// <summary>
+    /// Routed-expert up projection: <c>Y[t*K+s] = relu(Up[e_ts] . X[t])^2</c>; <paramref name="relu2"/> false stores the pre-activation (a LoRA delta joins before the
+    /// activation, then <see cref="LoraMoeUpApply"/> finishes it).
+    /// </summary>
+    public void MoeUp(OlalaWeightKind kind, nint bank, long expertBytes, int inDim, int outDim, nint idx, nint x, nint y, int tokens, int k, nint stream, bool relu2 = true)
     {
         ulong eb = (ulong)expertBytes, rb = (ulong)RowBytes(kind, inDim);
-        void** args = stackalloc void*[] { &bank, &eb, &rb, &idx, &x, &y, &inDim, &outDim, &k };
+        int epi = relu2 ? 1 : 0;
+        void** args = stackalloc void*[] { &bank, &eb, &rb, &idx, &x, &y, &inDim, &outDim, &k, &epi };
         Launch(_moeUp[(int)kind], (uint)((outDim + 7) / 8), (uint)(tokens * k), 256, 0, stream, args);
     }
 
@@ -97,10 +107,15 @@ internal sealed unsafe class CudaOlalaKernels : IDisposable
         Launch(_moeDown[(int)kind], (uint)((outDim + 7) / 8), (uint)tokens, 256, 0, stream, args);
     }
 
-    /// <summary>Router + sigmoid + top-K of (score + bias) + renormalisation, fused so scores are never rounded.</summary>
-    public void Route(nint router, nint bias, nint x, nint idx, nint wts, int hidden, int experts, int k, float scale, int tokens, nint stream)
+    /// <summary>
+    /// Router + sigmoid + top-K of (score + bias) + renormalisation, fused so scores are never rounded. With a router LoRA site, <paramref name="loraTmp"/> is the
+    /// stage-1 <c>tmp[tokens, loraRank]</c> and <paramref name="loraA"/> the F16 A factor <c>[experts, loraRank]</c>; the delta joins each logit in registers before the sigmoid.
+    /// <paramref name="loraRank"/> 0 is the unadapted router, unchanged.
+    /// </summary>
+    public void Route(nint router, nint bias, nint x, nint idx, nint wts, int hidden, int experts, int k, float scale, int tokens, nint stream,
+                      nint loraTmp = 0, nint loraA = 0, int loraRank = 0, float loraScale = 0f, int loraMode = 0)
     {
-        void** args = stackalloc void*[] { &router, &bias, &x, &idx, &wts, &hidden, &experts, &k, &scale };
+        void** args = stackalloc void*[] { &router, &bias, &x, &idx, &wts, &hidden, &experts, &k, &scale, &loraTmp, &loraA, &loraRank, &loraScale, &loraMode };
         Launch(_route, (uint)tokens, 1, 256, (uint)((hidden + 2 * experts) * 4), stream, args);
     }
 
@@ -157,6 +172,55 @@ internal sealed unsafe class CudaOlalaKernels : IDisposable
     {
         void** args = stackalloc void*[] { &attn, &lam, &gate, &output, &kvHeads, &group, &headDim, &gateBias };
         Launch(_combine, (uint)tokens, 1, 256, 0, stream, args);
+    }
+
+    /// <summary>Rows of tokens served by one block of the dense LoRA kernels (must match <c>LORA_ROWS</c> in olala.cu).</summary>
+    private const int LoraRows = 4;
+
+    /// <summary>
+    /// Dense LoRA delta <c>y[t,:] = epi(y[t,:] + scale * A (B x[t,:]))</c> on stored activations (<paramref name="relu2"/>: ReLU^2 of the sum, for the sites whose
+    /// base GEMV ran without its fused activation). F16 factors <paramref name="b"/> <c>[rank, inDim]</c>, <paramref name="a"/> <c>[outDim, rank]</c>; two stream-ordered launches
+    /// through <paramref name="tmp"/> <c>[rows, rank]</c> (F32, or BF16 per <paramref name="tmpMode"/>: 1 round-to-nearest-even, 2 truncation = test mutant).
+    /// </summary>
+    public void LoraDelta(nint x, nint b, nint a, nint tmp, nint y, int rows, int inDim, int outDim, int rank, float scale, int tmpMode, bool relu2, nint stream, int rankA = -1)
+    {
+        if (rankA < 0) rankA = rank;
+        uint tiles = (uint)((rows + LoraRows - 1) / LoraRows);
+        int epi = relu2 ? 1 : 0;
+        void** a1 = stackalloc void*[] { &x, &b, &tmp, &inDim, &rank, &rows, &tmpMode };
+        Launch(_loraB, (uint)rank, tiles, 128, 0, stream, a1);
+        void** a2 = stackalloc void*[] { &tmp, &a, &y, &outDim, &rankA, &rows, &scale, &tmpMode, &epi };
+        Launch(_loraA, (uint)((outDim + 127) / 128), tiles, 128, 0, stream, a2);
+    }
+
+    /// <summary>Stage 1 only (the router LoRA: <paramref name="tmp"/> <c>[rows, rank]</c> is consumed by <see cref="Route"/>).</summary>
+    public void LoraStage1(nint x, nint b, nint tmp, int rows, int inDim, int rank, int tmpMode, nint stream)
+    {
+        uint tiles = (uint)((rows + LoraRows - 1) / LoraRows);
+        void** a1 = stackalloc void*[] { &x, &b, &tmp, &inDim, &rank, &rows, &tmpMode };
+        Launch(_loraB, (uint)rank, tiles, 128, 0, stream, a1);
+    }
+
+    /// <summary>Routed-expert LoRA stage 1: <c>tmp[a] = B_e(a) x[row(a)]</c> over the per-expert factor pointer table <paramref name="bTable"/>.</summary>
+    public void LoraMoeStage1(nint x, nint bTable, nint idx, nint tmp, int inDim, int rank, int k, bool perSlotInput, int rows, int tmpMode, nint stream)
+    {
+        int perSlot = perSlotInput ? 1 : 0;
+        void** args = stackalloc void*[] { &x, &bTable, &idx, &tmp, &inDim, &rank, &k, &perSlot, &tmpMode };
+        Launch(_loraMoeB, (uint)rank, (uint)rows, 128, 0, stream, args);
+    }
+
+    /// <summary>Routed-expert up LoRA stage 2 and the ReLU^2 of every (token, slot) row (the base up ran without it).</summary>
+    public void LoraMoeUpApply(nint tmp, nint aTable, nint idx, nint y, int outDim, int rank, float scale, int tmpMode, int rows, nint stream)
+    {
+        void** args = stackalloc void*[] { &tmp, &aTable, &idx, &y, &outDim, &rank, &scale, &tmpMode };
+        Launch(_loraMoeUp, (uint)((outDim + 127) / 128), (uint)rows, 128, 0, stream, args);
+    }
+
+    /// <summary>Routed-expert down LoRA stage 2: adds the routing-weighted delta to the already summed output.</summary>
+    public void LoraMoeDownApply(nint tmp, nint aTable, nint idx, nint wts, nint y, int outDim, int rank, int k, float scale, int tmpMode, int tokens, nint stream)
+    {
+        void** args = stackalloc void*[] { &tmp, &aTable, &idx, &wts, &y, &outDim, &rank, &k, &scale, &tmpMode };
+        Launch(_loraMoeDown, (uint)((outDim + 127) / 128), (uint)tokens, 128, 0, stream, args);
     }
 
     public void Dispose() => _module.Dispose();

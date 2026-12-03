@@ -1,0 +1,242 @@
+using DotLLM.Core.Attention;
+using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Cuda.Interop;
+
+namespace DotLLM.Cuda.Architectures;
+
+/// <summary>Deliberately wrong LoRA implementations of <see cref="CudaOlalaTransformerModel"/> that prove the tests can fail (CLAUDE.md "Prove the Test Can Fail"). Test-only.</summary>
+internal enum CudaOlalaLoraMutant
+{
+    /// <summary>The real implementation.</summary>
+    None,
+    /// <summary>The adapter is admitted and then ignored.</summary>
+    SkipAll,
+    /// <summary>Every delta is applied twice.</summary>
+    ApplyTwice,
+    /// <summary>The <c>alpha / rank</c> scale is replaced by 1.</summary>
+    DropScale,
+    /// <summary>Stage 2 reads rank - 1 columns of A.</summary>
+    RankOffByOne,
+    /// <summary>The site named by <see cref="CudaOlalaTransformerModel.LoraMutantSite"/> is skipped (a trailing <c>*</c> matches a prefix).</summary>
+    SkipSite,
+    /// <summary>The adapter factors of layer <c>(layer + 1) % layers</c> are applied.</summary>
+    WrongLayer,
+    /// <summary>The shared-expert up delta joins after the ReLU^2 instead of before it.</summary>
+    SharedUpReluBeforeDelta,
+}
+
+/// <summary>
+/// Runtime LoRA on the CUDA Olala forward (#1984, epic #2143). Site contract: <see cref="OlalaLoraSites"/> (every linear projection incl. the F32 router, the shared expert and the routed experts).
+/// Factors are resident as F16 (<see cref="CudaLoraWeightsF16"/>) and read directly by the fused two-stage kernels of <c>olala.cu</c> (<c>olala_lora_*</c>): widened in registers, F32 accumulate. The model's
+/// activations are BF16 (never widened), so the delta kernels read and write the stored activation in place (one extra rounding of the site output, like its own store); the stage-1 intermediate
+/// <c>tmp[rows, rank]</c> is BF16 by default (<c>DOTLLM_LORA_TMP=f32</c> opts into F32). The delta joins the projection output before whatever consumes it: the router delta joins the F32 logit before the sigmoid and
+/// the top-k, the shared and routed up deltas join before the ReLU^2 (the base GEMV then runs without its fused activation and the delta kernel applies it), the routed down delta is weighted by the routing weight.
+/// A scale of 0 skips every launch, so the logits are bit-identical to the unadapted forward. The adapter is applied to the model-owned sequence state, so one adapter (or none) must serve a whole sequence:
+/// the recurrent state and the K/V history computed under one adapter are not valid under another.
+/// <b>Build-verified only on the dev host (no NVIDIA GPU); run the CUDA tests listed in the PR before merging.</b>
+/// </summary>
+public sealed unsafe partial class CudaOlalaTransformerModel
+{
+    private sealed class ExpertTables
+    {
+        public nint UpA, UpB, DownA, DownB;     // device arrays of E F16-factor pointers (0 entry = expert not adapted); 0 = no site of that kind in this layer
+    }
+
+    private ILoraAdapter? _lora;
+    private CudaLoraWeightsF16? _loraWeights;
+    private Dictionary<int, ExpertTables>? _loraExperts;
+    private ILoraAdapter? _loraValidated;
+
+    /// <summary>Test seam (mutants), default none.</summary>
+    internal CudaOlalaLoraMutant LoraMutant { get; set; }
+
+    /// <summary>Site name (or prefix ending in <c>*</c>) skipped by <see cref="CudaOlalaLoraMutant.SkipSite"/>.</summary>
+    internal string? LoraMutantSite { get; set; }
+
+    /// <summary>
+    /// Stage-1 tmp mode override for tests: 0 F32, 1 BF16 round-to-nearest-even, 2 BF16 truncation (a deliberately wrong mode). Null follows <c>DOTLLM_LORA_TMP</c> (default BF16).
+    /// </summary>
+    internal int? LoraTmpModeOverride { get; set; }
+
+    private static int? s_loraTmpEnv;
+
+    /// <summary>Unset or <c>bf16</c> is BF16 (the default, 1), <c>f32</c> is F32 (0); anything else is an error rather than a silent default.</summary>
+    internal static int ParseLoraTmpEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? 1
+        : v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? 0
+        : throw new ArgumentException($"DOTLLM_LORA_TMP='{v}' is not one of f32, bf16.");
+
+    private int LoraTmpMode => LoraTmpModeOverride ?? (s_loraTmpEnv ??= ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")));
+
+    /// <inheritdoc/>
+    public bool SupportsRuntimeLora => true;
+
+    /// <summary>Test hook: the staged adapter and whether its device factors are still live.</summary>
+    internal (ILoraAdapter? Source, bool Live) LoraWeightsStateForTest => (_loraWeights?.Source, _loraWeights is { IsDisposed: false });
+
+    /// <summary>Resident device bytes of the staged adapter: the F16 factors plus the per-layer expert pointer tables.</summary>
+    internal long LoraDeviceBytes => (_loraWeights?.DeviceBytes ?? 0) + (_loraExperts?.Count ?? 0) * 4L * _o.ExpertCount * sizeof(ulong);
+
+    /// <inheritdoc/>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        ArgumentNullException.ThrowIfNull(adapter);
+        if (ReferenceEquals(adapter, _loraValidated)) return;
+        OlalaLoraSites.Validate(adapter, nameof(CudaOlalaTransformerModel), Config);
+        _loraValidated = adapter;
+    }
+
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
+        => ForwardWithAdapter(tokenIds, positions, adapter, lastTokenLogitsOnly: false);
+
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
+        => ForwardWithAdapter(tokenIds, positions, adapter, lastTokenLogitsOnly: false);
+
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState,
+                           bool lastTokenLogitsOnly)
+        => ForwardWithAdapter(tokenIds, positions, adapter, lastTokenLogitsOnly);
+
+    private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, ILoraAdapter? adapter, bool lastTokenLogitsOnly)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (adapter is null) return ForwardCore(tokenIds, positions, lastTokenLogitsOnly);
+        RequireAdapterAcceptable(adapter);
+        _context.MakeCurrent();
+        StageAdapter(adapter);
+        _lora = adapter;
+        try { return ForwardCore(tokenIds, positions, lastTokenLogitsOnly); }
+        finally { _lora = null; }
+    }
+
+    /// <summary>Uploads <paramref name="adapter"/> (F16 factors plus the routed-expert pointer tables) unless it is already staged; the previous adapter stays live if staging throws.</summary>
+    private void StageAdapter(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(_loraWeights?.Source, adapter) && _loraWeights is { IsDisposed: false }) return;
+        // Admission (CLAUDE.md rule 2 spirit): the F16 factors must fit free VRAM next to the resident weights; refuse rather than fail mid-copy or spill. The previous adapter,
+        // still resident while the new one stages, counts against the free memory (it is freed only after the new one is up).
+        long need = 0;
+        foreach (var (_, _, _, w) in adapter.EnumerateWeights()!) need += ((long)w.InputDim + w.OutputDim) * adapter.Rank * sizeof(ushort);
+        CudaDriverApi.cuMemGetInfo_v2(out nuint free, out nuint total).ThrowOnError();
+        long reserve = 256L << 20;   // scratch growth for the tmp buffer and the pointer tables
+        if (need + reserve > (long)free)
+            throw new InvalidOperationException($"CUDA olala: LoRA adapter '{adapter.Name}' needs {need / (1 << 20)} MiB of F16 factors (rank {adapter.Rank}) but only {(long)free / (1 << 20)} MiB of {(long)total / (1 << 20)} MiB are free "
+                                                + "after the resident weights and state. The factors are never widened or spilled; use a lower rank, adapt fewer experts, or free GPU memory.");
+        CudaLoraWeightsF16? staged = null;
+        Dictionary<int, ExpertTables>? tables = null;
+        try
+        {
+            staged = CudaLoraWeightsF16.Stage(adapter);
+            tables = BuildExpertTables(adapter, staged);
+        }
+        catch
+        {
+            if (tables is not null) FreeExpertTables(tables);
+            staged?.Dispose();
+            throw;
+        }
+        var oldW = _loraWeights; var oldT = _loraExperts;
+        _loraWeights = staged; _loraExperts = tables;
+        oldW?.Dispose();
+        if (oldT is not null) FreeExpertTables(oldT);
+    }
+
+    private Dictionary<int, ExpertTables> BuildExpertTables(ILoraAdapter adapter, CudaLoraWeightsF16 staged)
+    {
+        var result = new Dictionary<int, ExpertTables>();
+        int e = _o.ExpertCount;
+        var layers = new HashSet<int>();
+        foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)
+            if (OlalaLoraSites.TryParseExpertSite(proj, out _, out _)) layers.Add(layer);
+        var (upNames, downNames) = OlalaLoraSites.ExpertSiteNames(e);
+        try
+        {
+            foreach (int layer in layers)
+            {
+                var up = new ulong[2][]; var down = new ulong[2][];
+                for (int i = 0; i < 2; i++) { up[i] = new ulong[e]; down[i] = new ulong[e]; }
+                bool anyUp = false, anyDown = false;
+                for (int j = 0; j < e; j++)
+                {
+                    if (staged.TryGet(layer, upNames[j], out nint ua, out nint ub, out _, out _)) { up[0][j] = (ulong)ua; up[1][j] = (ulong)ub; anyUp = true; }
+                    if (staged.TryGet(layer, downNames[j], out nint da, out nint db, out _, out _)) { down[0][j] = (ulong)da; down[1][j] = (ulong)db; anyDown = true; }
+                }
+                var t = new ExpertTables();
+                result[layer] = t;
+                if (anyUp) { t.UpA = UploadTable(up[0]); t.UpB = UploadTable(up[1]); }
+                if (anyDown) { t.DownA = UploadTable(down[0]); t.DownB = UploadTable(down[1]); }
+            }
+        }
+        catch { FreeExpertTables(result); throw; }
+        return result;
+    }
+
+    private static nint UploadTable(ulong[] table)
+    {
+        CudaDriverApi.cuMemAlloc_v2(out nint p, (nuint)(table.Length * sizeof(ulong))).ThrowOnError();
+        fixed (ulong* src = table) CudaDriverApi.cuMemcpyHtoD_v2(p, (nint)src, (nuint)(table.Length * sizeof(ulong))).ThrowOnError();
+        return p;
+    }
+
+    private static void FreeExpertTables(Dictionary<int, ExpertTables> tables)
+    {
+        foreach (var t in tables.Values)
+            foreach (nint p in new[] { t.UpA, t.UpB, t.DownA, t.DownB })
+                if (p != 0) CudaDriverApi.cuMemFree_v2(p);
+        tables.Clear();
+    }
+
+    private void DisposeLora()
+    {
+        _loraWeights?.Dispose(); _loraWeights = null;
+        if (_loraExperts is not null) FreeExpertTables(_loraExperts);
+        _loraExperts = null;
+    }
+
+    // ───────────────────────────── per-site application ─────────────────────────────
+
+    private bool LoraActive => _lora is not null && _loraWeights is not null && LoraMutant != CudaOlalaLoraMutant.SkipAll;
+
+    private float LoraScale => _loraWeights is null ? 0f : LoraMutant == CudaOlalaLoraMutant.DropScale ? 1f : _loraWeights.Scale;
+
+    private int LoraRankA => LoraMutant == CudaOlalaLoraMutant.RankOffByOne && _loraWeights!.Rank > 1 ? _loraWeights.Rank - 1 : _loraWeights!.Rank;
+
+    private int LoraLayerKey(int layer) => LoraMutant == CudaOlalaLoraMutant.WrongLayer ? (layer + 1) % _blocks.Length : layer;
+
+    private static bool SiteMatches(string site, string? pattern)
+        => pattern is not null && (pattern.EndsWith('*') ? site.StartsWith(pattern.AsSpan(0, pattern.Length - 1), StringComparison.Ordinal) : site == pattern);
+
+    /// <summary>The device factors of (<paramref name="layer"/>, <paramref name="site"/>) when the active adapter targets it with a non-zero scale.</summary>
+    private bool TryLoraSite(int layer, string site, out nint a, out nint b)
+    {
+        a = b = 0;
+        if (!LoraActive || LoraScale == 0f) return false;   // scale 0: every launch is skipped, the logits stay bit-identical
+        if (LoraMutant == CudaOlalaLoraMutant.SkipSite && SiteMatches(site, LoraMutantSite)) return false;
+        return _loraWeights!.TryGet(LoraLayerKey(layer), site, out a, out b, out _, out _);
+    }
+
+    private nint LoraTmpBuffer(long rows)
+    {
+        int rank = _loraWeights!.Rank;
+        long bytes = rows * rank * (LoraTmpMode == 0 ? 4 : 2);
+        return Scratch("lora_tmp", bytes);
+    }
+
+    /// <summary><c>y = epi(y + scale (x B^T) A^T)</c> when the active adapter targets (layer, site); false when it does not (the caller then keeps the fused base epilogue).</summary>
+    private bool LoraDelta(int layer, string site, int inDim, int outDim, nint x, nint y, int rows, bool relu2 = false)
+    {
+        if (!TryLoraSite(layer, site, out nint a, out nint b)) return false;
+        int rank = _loraWeights!.Rank, mode = LoraTmpMode;
+        nint tmp = LoraTmpBuffer(rows);
+        int passes = LoraMutant == CudaOlalaLoraMutant.ApplyTwice ? 2 : 1;
+        for (int p = 0; p < passes; p++)
+            _k.LoraDelta(x, b, a, tmp, y, rows, inDim, outDim, rank, LoraScale, mode, relu2, _stream.Handle, LoraRankA);
+        return true;
+    }
+
+    private ExpertTables? LoraExpertTables(int layer)
+        => LoraActive && LoraScale != 0f && _loraExperts is not null && _loraExperts.TryGetValue(LoraLayerKey(layer), out var t) ? t : null;
+}
