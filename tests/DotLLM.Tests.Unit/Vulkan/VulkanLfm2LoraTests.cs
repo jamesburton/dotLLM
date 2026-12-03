@@ -14,7 +14,8 @@ namespace DotLLM.Tests.Unit.Vulkan;
 
 /// <summary>
 /// Runtime LoRA on the Vulkan LFM2 / LFM2.5-MoE model, non-MoE sites (#2167, epic #2143). The fixture is the synthetic 3-layer model of
-/// <see cref="VulkanLfm2PackedParityTests"/> with F32 projections and Q4_0 routed banks: layer 0 = short-conv + dense FFN, layer 1 = attention + MoE, layer 2 = short-conv + MoE.
+/// <see cref="VulkanLfm2PackedParityTests"/>, extended to five layers so every site kind occurs twice or more (a cross-layer mix-up is visible): 0 = short-conv + dense FFN, 1 = attention + dense FFN, 2 = short-conv + MoE, 3 = attention + MoE, 4 = short-conv + MoE.
+/// Projections are F32 (oracle arms) or Q4_0 / Q8_0 (the packed-base arm); routed banks are Q4_0.
 /// Oracle: the same adapter MERGED into the F32 projection weights of an identical Vulkan model (factors rounded to F16 exactly as the device stores them, so only accumulation order differs).
 /// </summary>
 [Collection("VulkanKernels")]
@@ -36,15 +37,15 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
     // proj -> (GGUF tensor, in, out, layers that have it)
     internal static readonly (string Proj, string Tensor, int In, int Out, int[] Layers)[] SiteTable =
     [
-        ("in_proj", "shortconv.in_proj", 32, 96, [0, 2]),
-        ("out_proj", "shortconv.out_proj", 32, 32, [0, 2]),
-        ("q_proj", "attn_q", 32, 32, [1]),
-        ("k_proj", "attn_k", 32, 16, [1]),
-        ("v_proj", "attn_v", 32, 16, [1]),
-        ("o_proj", "attn_output", 32, 32, [1]),
-        ("gate_proj", "ffn_gate", 32, 64, [0]),
-        ("up_proj", "ffn_up", 32, 64, [0]),
-        ("down_proj", "ffn_down", 64, 32, [0]),
+        ("in_proj", "shortconv.in_proj", 32, 96, [0, 2, 4]),
+        ("out_proj", "shortconv.out_proj", 32, 32, [0, 2, 4]),
+        ("q_proj", "attn_q", 32, 32, [1, 3]),
+        ("k_proj", "attn_k", 32, 16, [1, 3]),
+        ("v_proj", "attn_v", 32, 16, [1, 3]),
+        ("o_proj", "attn_output", 32, 32, [1, 3]),
+        ("gate_proj", "ffn_gate", 32, 64, [0, 1]),
+        ("up_proj", "ffn_up", 32, 64, [0, 1]),
+        ("down_proj", "ffn_down", 64, 32, [0, 1]),
     ];
 
     public static IEnumerable<object[]> SiteRank()
@@ -95,16 +96,36 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         };
     }
 
-    internal static ModelConfig Config => VulkanLfm2PackedParityTests.Config;
+    internal static ModelConfig Config => new()
+    {
+        Architecture = Architecture.Lfm2Moe, HiddenSize = 32, VocabSize = 48, IntermediateSize = 64,
+        NumLayers = 5, NumAttentionHeads = 4, NumKvHeads = 2, HeadDim = 8, MaxSequenceLength = 32,
+        ShortConvCacheLength = 3,
+        HybridLayout = new()
+        {
+            LayerKind = [HybridLayerKind.ShortConv, HybridLayerKind.Attention, HybridLayerKind.ShortConv, HybridLayerKind.Attention, HybridLayerKind.ShortConv],
+            HeadCountKv = [0, 2, 0, 2, 0], FeedForwardLength = [64, 64, 0, 0, 0],
+        },
+        Moe = new() { NumExperts = 4, NumExpertsPerTok = 2, MoeIntermediateSize = 64, MlpOnlyLayers = [0, 1], SigmoidGating = true, NormTopKProb = true, NormalizeExpertWeights = true, HasSelectionBias = true },
+    };
 
     /// <summary>The PackedParity fixture with F32 projections, Q4_0 routed banks, and an optional edit of the F32 tensors (rng consumption is identical with or without the edit).</summary>
-    internal static byte[] Build(Func<string, float[], float[]>? edit = null)
+    internal static byte[] Build(Func<string, float[], float[]>? edit = null, QuantizationType? projQuant = null)
     {
         var w = new GgufWriter();
         var rng = new Random(1030);
         void Add(string name, int[] shape, bool norm = false)
         {
             int n = shape.Aggregate(1, (x, y) => x * y);
+            if (projQuant is { } pq && edit is null && shape.Length == 2 && !name.Contains("embd") && !name.Contains("conv.weight") && !name.Contains("gate_inp"))
+            {
+                int blockBytes = pq == QuantizationType.Q4_0 ? 18 : 34, blocks = n / 32;
+                byte[] q = new byte[blocks * blockBytes];
+                rng.NextBytes(q);
+                for (int i = 0; i < blocks; i++) BitConverter.TryWriteBytes(q.AsSpan(i * blockBytes, 2), BitConverter.HalfToInt16Bits((Half)(pq == QuantizationType.Q4_0 ? 0.012f : 0.0015f)));
+                w.AddTensor(name, shape, (uint)pq, q);
+                return;
+            }
             float[] values = Enumerable.Range(0, n).Select(_ => norm ? 1f : (float)(rng.NextDouble() * 2 - 1) * 0.12f).ToArray();
             if (edit is not null) values = edit(name, values);
             w.AddTensor(name, shape, (uint)QuantizationType.F32, MemoryMarshal.AsBytes(values.AsSpan()).ToArray());
@@ -118,25 +139,25 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
             w.AddTensor(name, shape, (uint)QuantizationType.Q4_0, bytes);
         }
         Add("token_embd.weight", [32, 48]); Add("token_embd_norm.weight", [32], true);
-        for (int l = 0; l < 3; l++)
+        for (int l = 0; l < 5; l++)
         {
             string p = $"blk.{l}.";
             Add(p + "attn_norm.weight", [32], true); Add(p + "ffn_norm.weight", [32], true);
-            if (l != 1) { Add(p + "shortconv.in_proj.weight", [32, 96]); Add(p + "shortconv.out_proj.weight", [32, 32]); Add(p + "shortconv.conv.weight", [3, 32]); }
+            if (l % 2 == 0) { Add(p + "shortconv.in_proj.weight", [32, 96]); Add(p + "shortconv.out_proj.weight", [32, 32]); Add(p + "shortconv.conv.weight", [3, 32]); }
             else { Add(p + "attn_q.weight", [32, 32]); Add(p + "attn_k.weight", [32, 16]); Add(p + "attn_v.weight", [32, 16]); Add(p + "attn_output.weight", [32, 32]); Add(p + "attn_q_norm.weight", [8], true); Add(p + "attn_k_norm.weight", [8], true); }
-            if (l == 0) { Add(p + "ffn_gate.weight", [32, 64]); Add(p + "ffn_up.weight", [32, 64]); Add(p + "ffn_down.weight", [64, 32]); }
+            if (l <= 1) { Add(p + "ffn_gate.weight", [32, 64]); Add(p + "ffn_up.weight", [32, 64]); Add(p + "ffn_down.weight", [64, 32]); }
             else { Add(p + "ffn_gate_inp.weight", [32, 4]); Add(p + "exp_probs_b.bias", [4]); Bank(p + "ffn_gate_exps.weight", [32, 64, 4]); Bank(p + "ffn_up_exps.weight", [32, 64, 4]); Bank(p + "ffn_down_exps.weight", [64, 32, 4]); }
         }
         return w.Build();
     }
 
-    private VulkanLfm2MoeTransformerModel Load(string name, Func<string, float[], float[]>? edit = null)
+    private VulkanLfm2MoeTransformerModel Load(string name, Func<string, float[], float[]>? edit = null, QuantizationType? projQuant = null)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         _spvDir = spvDir;
         Directory.CreateDirectory(_dir);
         string path = Path.Combine(_dir, name);
-        File.WriteAllBytes(path, Build(edit));
+        File.WriteAllBytes(path, Build(edit, projQuant));
         var gguf = GgufFile.Open(path);
         _owned.Add(gguf);
         _device ??= VulkanDevice.Create();
@@ -147,11 +168,11 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         return model;
     }
 
-    private Lfm2MoeTransformerModel LoadCpu(string name)
+    private Lfm2MoeTransformerModel LoadCpu(string name, QuantizationType? projQuant = null)
     {
         Directory.CreateDirectory(_dir);
         string path = Path.Combine(_dir, name);
-        File.WriteAllBytes(path, Build());
+        File.WriteAllBytes(path, Build(null, projQuant));
         var gguf = GgufFile.Open(path);
         _owned.Add(gguf);
         var m = Lfm2MoeTransformerModel.LoadFromGguf(gguf, Config);
@@ -207,7 +228,7 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         long dispatches = model.LoraSiteDispatches - before;
         float err = MaxDiff(expected, runtime);
         output.WriteLine($"all sites: effect {MaxDiff(expected, baseline):E3}, error {err:E3}, tol {Tol(expected):E3}, site dispatches {dispatches}");
-        Assert.Equal(2 * (2 + 3 + 4 + 2), dispatches);   // prefill + decode: conv0 (2) + dense0 (3) + attention1 (4) + conv2 (2)
+        Assert.Equal(2 * (3 * 2 + 2 * 4 + 2 * 3), dispatches);   // prefill + decode: 3 conv layers x 2 + 2 attention layers x 4 + 2 dense layers x 3
         Assert.True(err < Tol(expected), $"error {err:E3}");
     }
 
@@ -295,8 +316,8 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         using (var kv = model.CreateKvCache(16))
         {
             Rows(((IModel)model).Forward([1, 4, 7], [0, 1, 2], -1, kv, null));
-            Assert.Throws<InvalidOperationException>(() => ((IModel)model).Forward([3], [3], -1, kv, a));
-            Assert.Throws<InvalidOperationException>(() => ((IModel)model).Forward([3], [3], -1, kv, b));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [3], -1, kv, a));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [3], -1, kv, b));
             // ... and the base continuation still works after the refusal (nothing was advanced).
             Rows(((IModel)model).Forward([3], [3], -1, kv, null));
         }
@@ -305,8 +326,8 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         using (var kv = model.CreateKvCache(16))
         {
             Rows(((IModel)model).Forward([1, 4, 7], [0, 1, 2], -1, kv, a));
-            Assert.Throws<InvalidOperationException>(() => ((IModel)model).Forward([3], [3], -1, kv, null));
-            Assert.Throws<InvalidOperationException>(() => ((IModel)model).Forward([3], [3], -1, kv, b));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [3], -1, kv, null));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [3], -1, kv, b));
             Assert.Equal(oneShot.Skip(3 * 48).ToArray(), Rows(((IModel)model).Forward([3], [3], -1, kv, a)));
         }
         // A caller-threaded state is guarded the same way, independently of the KV cache.
@@ -316,7 +337,7 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
             using var kv = model.CreateKvCache(16);
             Rows(model.ForwardBatch([new() { TokenIds = new[] { 1, 4, 7 }, Positions = new[] { 0, 1, 2 }, KvCache = kv, SsmState = ss, Adapter = a }], -1)[0]);
             using var freshKv = model.CreateKvCache(16);   // a fresh KV isolates the state guard
-            Assert.Throws<InvalidOperationException>(() => model.ForwardBatch([new() { TokenIds = new[] { 3 }, Positions = new[] { 3 }, KvCache = freshKv, SsmState = ss, Adapter = b }], -1));
+            Assert.Throws<LoraStateConflictException>(() => model.ForwardBatch([new() { TokenIds = new[] { 3 }, Positions = new[] { 3 }, KvCache = freshKv, SsmState = ss, Adapter = b }], -1));
             // A new sequence (position 0) under another adapter drops the stale history and equals a run on a fresh state.
             using var kv2 = model.CreateKvCache(16);
             float[] restarted = Rows(model.ForwardBatch([new() { TokenIds = new[] { 1, 4, 7 }, Positions = new[] { 0, 1, 2 }, KvCache = kv2, SsmState = ss, Adapter = b }], -1)[0]);
@@ -359,6 +380,55 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         Assert.True(err > 10 * Tol(expected), $"mutant {mutant} survived: error {err:E3}");
     }
 
+    /// <summary>
+    /// Per-site error sweep over three seeds (rank 3): the log shows whether an outlier (the 1.7e-5 gate_proj of the first run) follows the site or moves with the seed.
+    /// </summary>
+    [SkippableFact]
+    public void ErrorSweep_PerSiteAndSeed_StaysUnderTheTolerance()
+    {
+        var model = Load("base.gguf");
+        float[] baseline = Run(model, null);
+        var worst = new Dictionary<string, float>();
+        foreach (var site in SiteTable)
+            foreach (int seed in new[] { 11, 23, 37 })
+            {
+                var ad = MakeAdapter(3, 1.5f, OnlySite(site.Proj), seed);
+                var merged = Load($"merged-{site.Proj}-{seed}.gguf", MergeEdit(ad));
+                float[] expected = Run(merged, null), runtime = Run(model, ad);
+                float err = MaxDiff(expected, runtime);
+                output.WriteLine($"sweep {site.Proj} seed {seed}: error {err:E3}, effect {MaxDiff(expected, baseline):E3}, tol {Tol(expected):E3}");
+                worst[site.Proj] = Math.Max(worst.GetValueOrDefault(site.Proj), err);
+                Assert.True(err < Tol(expected), $"{site.Proj} seed {seed}: {err:E3}");
+                merged.Dispose(); _owned.Remove(merged);
+            }
+        output.WriteLine("worst per site: " + string.Join(", ", worst.Select(kv => $"{kv.Key}={kv.Value:E2}")));
+    }
+
+    /// <summary>Real LFM2.5 checkpoints are quantized: Q4_0 / Q8_0 base projections plus a delta. No merged oracle exists for packed weights, so the adapter EFFECT is compared with the CPU model on the same GGUF.</summary>
+    [SkippableTheory]
+    [InlineData("Q4_0")]
+    [InlineData("Q8_0")]
+    public void PackedBaseProjections_AdapterEffectMatchesTheCpuModel(string quant)
+    {
+        var pq = Enum.Parse<QuantizationType>(quant);
+        var vk = Load($"{quant}.gguf", projQuant: pq);
+        var cpu = LoadCpu($"cpu-{quant}.gguf", pq);
+        var ad = MakeAdapter(4, 6f, (_, _) => true);
+        long before = vk.ComputeMemoryBytes;
+        vk.ResetSequenceState();
+        float[] vkBase = Rows(((IModel)vk).Forward([1, 4, 7], [0, 1, 2], -1, null, null));
+        vk.ResetSequenceState();
+        float[] vkAd = Rows(((IModel)vk).Forward([1, 4, 7], [0, 1, 2], -1, null, ad));
+        float[] cpuBase = Rows(((IModel)cpu).Forward([1, 4, 7], [0, 1, 2], -1, null, null)); cpu.ResetSequenceState();
+        float[] cpuAd = Rows(((IModel)cpu).Forward([1, 4, 7], [0, 1, 2], -1, null, ad));
+        float[] vkEffect = vkAd.Zip(vkBase, (a, b) => a - b).ToArray(), cpuEffect = cpuAd.Zip(cpuBase, (a, b) => a - b).ToArray();
+        float err = MaxDiff(vkEffect, cpuEffect);
+        output.WriteLine($"{quant} base: effect scale {MaxAbs(cpuEffect):E3}, vulkan-vs-cpu effect error {err:E3}, base vulkan-vs-cpu {MaxDiff(vkBase, cpuBase):E3}; model bytes {before} -> {vk.ComputeMemoryBytes}");
+        Assert.True(MaxAbs(cpuEffect) > 1e-2f);
+        Assert.True(err < 0.03f * MaxAbs(cpuEffect) + 1e-3f, $"effect error {err:E3} vs scale {MaxAbs(cpuEffect):E3}");
+        Assert.Equal(before, vk.ComputeMemoryBytes);   // the adapter path never widens the packed weights
+    }
+
     [SkippableFact]
     public void Admission_RefusesRoutedExpertsRouterRankAndWrongShapeBeforeAnyStateChange()
     {
@@ -376,11 +446,11 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         // The router has no hook: refused.
         var router = new LoraAdapter("router", 2, 2f, ["ffn_gate_inp"]);
         router.AddLayerWeights(2, "router", new LoraLayerWeights(LoraAdapter.AllocAligned(4 * 2), LoraAdapter.AllocAligned(2 * 32), 32, 4)); _owned.Add(router);
-        Assert.Throws<NotSupportedException>(() => model.RequireAdapterAcceptable(router));
+        Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(router));
 
         // Wrong layer kind / wrong shape: ArgumentException from the shared validator.
-        Assert.Throws<ArgumentException>(() => model.RequireAdapterAcceptable(MakeAdapterAt(0, "q_proj", 32, 32)));
-        Assert.Throws<ArgumentException>(() => model.RequireAdapterAcceptable(MakeAdapterAt(0, "in_proj", 31, 96)));
+        Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(MakeAdapterAt(0, "q_proj", 32, 32)));
+        Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(MakeAdapterAt(0, "in_proj", 31, 96)));
 
         // Rank above the Vulkan delta kernel limit: refused at admission, naming the limit (not mid-forward).
         var big = MakeAdapter(Math.Max(33, DotLLM.Vulkan.Kernels.LoraDeltaGemvFusedF32Kernel.MaxRank + 1), 1f, OnlySite("q_proj"));

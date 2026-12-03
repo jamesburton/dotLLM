@@ -102,9 +102,9 @@ public static class ChatCompletionEndpoint
         {
             adapter = LoraEndpoints.Resolve(request.LoraAdapter, state);
         }
-        catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException)
+        catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException or DotLLM.Core.Lora.LoraStateConflictException)
         {
-            await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter", code: ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : null), keepAlive);
+            await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter", code: ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : ex is DotLLM.Core.Lora.LoraStateConflictException ? DotLLM.Core.Lora.LoraStateConflictException.ErrorCode : null), keepAlive);
             return;
         }
 
