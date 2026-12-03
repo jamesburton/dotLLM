@@ -82,6 +82,8 @@ In continuous batching, different sequences may use different adapters:
 
 This is less efficient than uniform batching but the LoRA matmuls are small (low rank) so the overhead is modest.
 
+**Scheduler contract (#2143).** `ContinuousBatchScheduler` carries the request's adapter on every forward of the sequence and groups a mixed batch by adapter *instance* (base group first, results scattered back in submission order; two distinct adapters that share a name are different groups). An adapter sequence never reads or writes the KV prefix trie and never restores or files a recurrent snapshot: the trie is keyed by tokens only, so adapter-conditioned KV must not be served to the base model or to another adapter. The adapter is admitted at `Submit` through the model the scheduler runs (`IModel.RequireAdapterAcceptable`: site names everywhere, and on `TransformerModel` the shapes too), so an adapter resolved for a model that was swapped out is refused there instead of failing a batch together with its co-batched requests. The server resolves the name against the admitted model's view; a swap that lands after the model is bound disposes the scheduler, which cancels its queued and active adapter requests (HTTP 503 `model unavailable`, never re-run on another model). Draining in-flight scheduler work on a swap is #2135.
+
 ## Adapter Stacking (multi-adapter composition)
 
 Distinct from per-sequence batching above, **stacking** composes 2+ adapters onto a *single* request — e.g. `--lora instruct --lora tooluse --lora coding`, optionally weighted (`--lora coding=0.7`). The composed behaviour is the additive sum of each adapter's delta:
