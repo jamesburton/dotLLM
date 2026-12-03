@@ -17,7 +17,7 @@ namespace DotLLM.Tests.Unit.Models.Lora;
 /// </summary>
 public sealed unsafe class PeftGdnRankPatternTests : IDisposable
 {
-    private const int Hidden = 20, NK = 2, NV = 6, DState = 4, SiteRank = 5, GlobalRank = 3, VDim = NV * DState, Qkv = (2 * NK + NV) * DState, SharedInter = 12;
+    private const int Hidden = 20, NK = 2, NV = 6, DState = 4, SiteRank = 5, GlobalRank = 3, SharedRank = 7, VDim = NV * DState, Qkv = (2 * NK + NV) * DState, SharedInter = 12;
     private readonly string _scratch = Path.Combine(Path.GetTempPath(), $"dotllm-peft-gdnrp-{Guid.NewGuid():N}");
 
     public PeftGdnRankPatternTests() => Directory.CreateDirectory(_scratch);
@@ -60,8 +60,8 @@ public sealed unsafe class PeftGdnRankPatternTests : IDisposable
         }
         if (withSharedUp)
         {
-            b.AddFloat32($"{P}mlp.shared_expert.up_proj.lora_A.weight", [GlobalRank, Hidden], Fill(77, GlobalRank * Hidden));
-            b.AddFloat32($"{P}mlp.shared_expert.up_proj.lora_B.weight", [SharedInter, GlobalRank], Fill(78, SharedInter * GlobalRank));
+            b.AddFloat32($"{P}mlp.shared_expert.up_proj.lora_A.weight", [SharedRank, Hidden], Fill(77, SharedRank * Hidden));
+            b.AddFloat32($"{P}mlp.shared_expert.up_proj.lora_B.weight", [SharedInter, SharedRank], Fill(78, SharedInter * SharedRank));
         }
         b.WriteTo(Path.Combine(dir, "adapter_model.safetensors"));
         return dir;
@@ -86,13 +86,14 @@ public sealed unsafe class PeftGdnRankPatternTests : IDisposable
     public void GdnSite_WithARankPatternOverride_EqualsTheUniformAdapterOfThatRank()
     {
         var cfg = Config();
-        // Patterned: global r = 3 / alpha 6, but every linear_attn module is rank 5 / alpha 10 (scale 2); the shared-expert site stays at rank 3 (scale 2 as well: 6/3).
-        using var patterned = PeftAdapterLoader.LoadFromDirectory("p", Write(GlobalRank, 6, new Dictionary<string, int> { ["linear_attn.*"] = SiteRank }, new Dictionary<string, double> { ["linear_attn.*"] = 10 }, withSharedUp: true), cfg);
+        // Patterned: global r = 3 / alpha 6, but every linear_attn module is rank 5 / alpha 10 (scale 2); the shared-expert up_proj is rank 7 with the global alpha 6.
+        using var patterned = PeftAdapterLoader.LoadFromDirectory("p", Write(GlobalRank, 6, new Dictionary<string, int> { ["linear_attn.*"] = SiteRank, ["shared_expert.up_proj"] = SharedRank }, new Dictionary<string, double> { ["linear_attn.*"] = 10 }, withSharedUp: true), cfg);
         // Reference: the same GDN tensors under a plain global r = 5 / alpha 10.
         using var uniform = PeftAdapterLoader.LoadFromDirectory("u", Write(SiteRank, 10, null, null, withSharedUp: false), cfg);
-        Assert.Equal(SiteRank, patterned.Rank);
+        // The adapter-level rank is the shared expert's 7, ABOVE the GDN sites' 5: a stride taken from the adapter-level rank would corrupt the GDN sites.
+        Assert.Equal(SharedRank, patterned.Rank);
         var up = patterned.GetLayerWeights(0, "mlp.shared_expert.up_proj")!.Value;
-        Assert.Equal(GlobalRank, ((ILoraAdapter)patterned).RankFor(in up));
+        Assert.Equal(SharedRank, ((ILoraAdapter)patterned).RankFor(in up));
         foreach (var (_, site, _, _) in Gdn)
         {
             var p = patterned.GetLayerWeights(0, site)!.Value; var u = uniform.GetLayerWeights(0, site)!.Value;
