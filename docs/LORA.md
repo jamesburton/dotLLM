@@ -159,8 +159,7 @@ non-square (32 / 48) synthetic fixture, so a swapped in/out dim is detectable (t
 
 1. LoRA on the GDN, attention and shared-expert targets of the qwen35moe models is not implemented on any backend (#2121); such an adapter is refused, not half applied.
 2. Vulkan qwen35moe refuses adapters (no Vulkan MoE LoRA path); Vulkan Gemma 4 refuses (no hook in its recorders).
-3. Known pre-existing bug, not changed here (#2124): the CPU `MoeSwiGluMlp` adds the per-expert down delta before the NVFP4 per-expert output scale, so the delta is scaled too (Vulkan is correct).
-4. Admission is per site on all three dense hosts: the CPU model refuses any projection name without an apply site (a shared-expert target, for one, which `MoeSwiGluMlp` used to skip silently),
+3. Admission is per site on all three dense hosts: the CPU model refuses any projection name without an apply site (a shared-expert target, for one, which `MoeSwiGluMlp` used to skip silently),
    the Vulkan model also checks layer layout, expert index and expert shape, and the absorbed-MLA `kv_b_proj` refusal at admission, so a server request gets 400 and the CLI one line instead of a mid-forward failure.
 
 ## Qwen4-Exp CPU path (#845)
