@@ -438,6 +438,9 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
     private VulkanDevice? _device;
     private string? _spvDir;
 
+    /// <summary>Directory the compiled <c>.spv</c> modules are loaded from (the LoRA delta kernels load lazily from it, #2121).</summary>
+    internal string SpvDir => _spvDir ?? throw new InvalidOperationException("The kernel registry has no SPIR-V directory.");
+
     /// <summary>
     /// Returns the narrow-KV kernels for <paramref name="storage"/>, building them on first use (issue #1102).
     /// </summary>

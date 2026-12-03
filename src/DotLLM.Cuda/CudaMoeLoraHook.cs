@@ -29,6 +29,10 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         SkipAll,
         /// <summary>Swaps the site's input and output dims (invisible when hidden == expert intermediate).</summary>
         SwapDims,
+        /// <summary>Skips every non-expert site (GDN, attention, shared expert) and applies the routed experts only: the pre-#2121 behaviour (#2121).</summary>
+        SkipNonExpert,
+        /// <summary>Applies a non-expert site's delta of the OTHER layer of the pair (<c>layer ^ 1</c>; test fixtures pair 0/1 and 2/3, so the kind matches) (#2121).</summary>
+        WrongLayer,
     }
 
     // Stage-1 tmp storage (#2110): F32 by default, DOTLLM_LORA_TMP=bf16 opts in; parsed with the Qwen3.5 hybrid's strict parser (an unknown value throws instead of silently defaulting).
@@ -116,6 +120,32 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         {
             kernels.LaunchLoraDeltaF16(x, b, a, _tmp, y, rows, inDim, outDim, rank, scale, stream, rank, bf16);   // y += scale * A (B x), F32 accumulate
         }
+        AppliedSites++;
+    }
+
+    /// <summary>
+    /// Adds the adapter's delta for a NON-expert site (<paramref name="proj"/>: a GDN projection, <c>q/k/v/o_proj</c> or <c>mlp.shared_expert.*_proj</c>) of <see cref="Layer"/> to
+    /// <paramref name="y"/>, from the F32 input rows <paramref name="x"/> (<paramref name="rows"/> x in), after the base projection (#2121). No-op when the adapter does not target the
+    /// site, and when the scale is 0 (so <paramref name="y"/> stays bit-identical).
+    /// </summary>
+    /// <param name="kernels">Kernel launcher (the fused LoRA delta).</param>
+    /// <param name="stream">Stream the base projection ran on; the delta is stream-ordered after it.</param>
+    /// <param name="proj">Site name.</param>
+    /// <param name="x">Device F32 input rows.</param>
+    /// <param name="y">Device F32 output rows to accumulate into.</param>
+    /// <param name="rows">Row count.</param>
+    public void ApplySite(CudaKernels kernels, nint stream, string proj, nint x, nint y, int rows)
+    {
+        if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || rows <= 0) return;
+        int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
+        if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
+        float scale = _weights.Scale;
+        if (scale == 0f) return;   // y + 0 would turn -0 into +0: leave y untouched
+        if (Mutation == Mutant.DropScale) scale = 1f;
+        int rank = _weights.Rank;
+        bool bf16 = TmpBf16;
+        EnsureTmp((long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
+        kernels.LaunchLoraDeltaF16(x, b, a, _tmp, y, rows, inDim, outDim, rank, scale, stream, rank, bf16);   // y += scale * A (B x), F32 accumulate
         AppliedSites++;
     }
 
