@@ -40,13 +40,13 @@ not, and a PEFT adapter with q/k sites on these bases was applied to the wrong r
 
 | Base | GGUF q/k rows vs HF | PEFT q/k rows permuted at load |
 |---|---|---|
-| `llama` GGUF (HF Llama 1/2/3, Mistral, Mixtral, TinyLlama, Falcon3/Falcon-E, Mistral consolidated format, which is stored interleaved already), `llada`, `mistral3`, `granite`, `granitemoe`, `smollm3` | permuted | yes |
+| `llama` GGUF (HF Llama 1/2/3, Mistral, Mixtral, TinyLlama, Falcon3/Falcon-E, Mistral consolidated format (stored interleaved already; from reading the converter, not tested)), `llada`, `mistral3`, `granite`, `granitemoe`, `smollm3` | permuted | yes |
 | the same architectures loaded from safetensors (HF order, NeoX RoPE) | HF order | no |
 | `deepseek2` / `deepseek3` (NORM, but HF stores the rope dims interleaved and the converter does not permute) | HF order | no |
 | NEOX architectures (Qwen 2/3/3.5, Phi, Gemma, OLMo 2, LFM2, gpt-oss, BitNet, ...) | HF order | no |
 
 The key is `config.Architecture` in {Llama, Mistral, Mixtral, Granite, GraniteMoe, SmolLM3} with an effective NORM RoPE and no MLA, so a config is required: pass the
-base `ModelConfig` to `PeftAdapterLoader.LoadFromDirectory` / `GgufLoraAdapterLoader.LoadAny` (the CLI and the server's `POST /v1/lora/load` registry do). Without a config the
+base `ModelConfig` to `PeftAdapterLoader.LoadFromDirectory` / `GgufLoraAdapterLoader.LoadAny` (the CLI does; the server's `POST /v1/lora/load` registry reads the current model's config at each load, because it survives model swaps; an adapter keeps the layout of the model current when it was loaded). Without a config the
 factors stay in HF order. DoRA (#2194, not on dev yet) must permute its magnitude vector and pair the per-row norm with the same permutation.
 
 **Evidence (`PeftRopePermuteRealOracleTests`, env-gated `DOTLLM_PEFT_ROPE_PERMUTE_ORACLE`, fixtures from `Reference/gen_peft_rope_permute_oracle.py`).** Tiny random HF models
@@ -60,8 +60,8 @@ difference| over the last 4 of 16 positions against transformers + peft (adapter
 | qwen3 GGUF (control) + PEFT dir / adapter GGUF | 1.6e-6 | 1.6e-6 |
 
 Mutants, each failing the oracle: no permutation (1.70), the inverse permutation (3.13), k only (4.49), k with the query head count (4.67), permuting every base (qwen3 control
-4.86), permuting the adapter GGUF too (2.56). `PeftQkRowPermutationTests` (always on, no fixtures) also fails on the first five and on a server registry that drops the
-config; only the oracle covers the adapter-GGUF arm.
+4.86), permuting the adapter GGUF too (2.56). `PeftQkRowPermutationTests` (always on, no fixtures) also fails on the first five and on a server registry that captures the
+config at construction instead of reading it per load; only the oracle covers the adapter-GGUF arm.
 
 Earlier validations: the Zorbland check (Qwen3-4B, NEOX) and the Bonsai 2 / 2.5 adapters (`qwen35`, adapter GGUFs) used unaffected bases. The Phase 4d macro-benches on
 `Llama-3.2-1B-Instruct.Q8_0.gguf` used an affected base with a synthetic adapter, but measure speed only (row order does not change cost). The TinyLlama PEFT integration tests
