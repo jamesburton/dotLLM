@@ -196,9 +196,12 @@ public static class ServerStartup
     /// uses <see cref="PeftAdapterLoader.LoadFromDirectory"/> so adapters can
     /// be loaded from disk via <c>POST /v1/lora/load</c>.
     /// </summary>
-    public static ILoraAdapterRegistry CreateLoraRegistry()
+    /// <param name="baseConfig">
+    /// The loaded model's config. A PEFT adapter with Gated-DeltaNet tensors needs it (the value-head permutation depends on the head counts, #2143) and is refused without it.
+    /// </param>
+    public static ILoraAdapterRegistry CreateLoraRegistry(ModelConfig? baseConfig = null)
         => new LoraAdapterRegistry(
-            (name, path) => GgufLoraAdapterLoader.LoadAny(name, path, baseConfig: null));
+            (name, path) => GgufLoraAdapterLoader.LoadAny(name, path, baseConfig));
 
     /// <summary>
     /// Loads a model from the given GGUF path and returns a fully populated <see cref="ServerState"/>.
@@ -353,7 +356,7 @@ public static class ServerStartup
             Tokenizer = tokenizer,
             LoadedModelPath = resolvedPath,
             CurrentGguf = gguf,
-            LoraRegistry = CreateLoraRegistry(),
+            LoraRegistry = CreateLoraRegistry(config),
             Residency = CreateResidencyManager(options),
             EstimatedBytes = SafeFileLength(resolvedPath),
             LastUsedUtc = DateTimeOffset.UtcNow,
@@ -1266,7 +1269,7 @@ public static class ServerStartup
             DraftGguf = draftGguf,
             MtpActive = mtpActive,
             MtpStatus = mtpDecision.Status,
-            LoraRegistry = CreateLoraRegistry(),
+            LoraRegistry = CreateLoraRegistry(config),
             Residency = CreateResidencyManager(options),
             EstimatedBytes = estimatedBytes,
             LastUsedUtc = DateTimeOffset.UtcNow,

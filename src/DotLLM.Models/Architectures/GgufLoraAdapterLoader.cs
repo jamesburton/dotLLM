@@ -47,8 +47,20 @@ public static unsafe class GgufLoraAdapterLoader
         "ffn_gate" => "gate_proj",
         "ffn_up" => "up_proj",
         "ffn_down" => "down_proj",
+        // MoE (llama-arch.cpp tensor names): router, shared-expert gate vector, shared expert, and the STACKED routed experts (expanded per expert at load).
+        "ffn_gate_inp" => Qwen3MoeHybridLora.RouterSite,
+        "ffn_gate_inp_shexp" => Qwen3MoeHybridLora.SharedGateVectorSite,
+        "ffn_gate_shexp" => Qwen3MoeHybridLora.SharedGateProj,
+        "ffn_up_shexp" => Qwen3MoeHybridLora.SharedUpProj,
+        "ffn_down_shexp" => Qwen3MoeHybridLora.SharedDownProj,
+        "ffn_gate_exps" => StackedExperts + "gate_proj",
+        "ffn_up_exps" => StackedExperts + "up_proj",
+        "ffn_down_exps" => StackedExperts + "down_proj",
         _ => null,
     };
+
+    /// <summary>Prefix of the pseudo site a stacked <c>ffn_{gate,up,down}_exps</c> tensor is keyed under before it is expanded into <c>mlp.experts.{j}.{kind}</c> entries.</summary>
+    private const string StackedExperts = "mlp.experts.*.";
 
     /// <summary>Loads the adapter GGUF at <paramref name="path"/>.</summary>
     /// <exception cref="NotSupportedException">The file is not a LoRA adapter, or targets the vision tower or an unsupported tensor.</exception>
@@ -111,6 +123,12 @@ public static unsafe class GgufLoraAdapterLoader
         {
             if (p.A.Name is null || p.B is null)
                 throw new InvalidDataException($"LoRA adapter '{path}': layer {key.Layer} '{key.Proj}' has only one of lora_a / lora_b.");
+            bool stacked = key.Proj.StartsWith(StackedExperts, StringComparison.Ordinal);
+            // A stacked expert tensor is torch.stack of the per-expert PEFT factors (convert_lora_to_gguf.py, dim 0): torch lora_a [E, r, in] / lora_b [E, out, r], i.e. ggml [in, r, E] / [r, out, E].
+            if (stacked && (p.A.Shape.Rank != 3 || p.B.Value.Shape.Rank != 3 || p.A.Shape[2] != p.B.Value.Shape[2]))
+                throw new InvalidDataException($"LoRA adapter '{path}': layer {key.Layer} '{key.Proj}' is a stacked expert tensor and needs 3-D lora_a [in, rank, experts] / lora_b [rank, out, experts] (got {p.A.Shape} / {p.B.Value.Shape}).");
+            if (!stacked && (p.A.Shape.Rank != 2 || p.B.Value.Shape.Rank != 2))
+                throw new InvalidDataException($"LoRA adapter '{path}': layer {key.Layer} '{key.Proj}' expects 2-D factors (got {p.A.Shape} / {p.B.Value.Shape}).");
             int r = p.A.Shape[1];
             if (p.B.Value.Shape[0] != r)
                 throw new InvalidDataException($"LoRA adapter '{path}': layer {key.Layer} '{key.Proj}' rank mismatch (lora_a {p.A.Shape}, lora_b {p.B.Value.Shape}).");
@@ -124,7 +142,7 @@ public static unsafe class GgufLoraAdapterLoader
         float adapterAlpha = unitScale ? rank : alpha;   // adapter-level Alpha / Rank: the scale of the largest-rank sites
         alpha = adapterAlpha;
 
-        var targets = pairs.Keys.Select(k => k.Proj).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
+        var targets = pairs.Keys.Select(k => k.Proj.StartsWith(StackedExperts, StringComparison.Ordinal) ? "mlp.experts." + k.Proj[StackedExperts.Length..] : k.Proj).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
         var adapter = new LoraAdapter(name, rank, alpha, targets);
         try
         {
@@ -144,33 +162,46 @@ public static unsafe class GgufLoraAdapterLoader
                 if (narrow) dt = LoraWeightDType.F16;
                 int esz = dt == LoraWeightDType.F32 ? 4 : 2;
                 int inDim = aDesc.Shape[0], outDim = bDesc.Shape[1];
-                int siteRank = aDesc.Shape[1];               // this tensor's own rank (#2172)
-                long aBytes = (long)inDim * siteRank * esz;  // dotLLM B [rank, in]
-                long bBytes = (long)outDim * siteRank * esz; // dotLLM A [out, rank]
-                nint bH = (nint)NativeMemory.AlignedAlloc((nuint)aBytes, 64);
-                nint aH = (nint)NativeMemory.AlignedAlloc((nuint)bBytes, 64);
-                try
+                bool stacked = key.Proj.StartsWith(StackedExperts, StringComparison.Ordinal);
+                int count = stacked ? aDesc.Shape[2] : 1;
+                // This tensor's OWN rank (#2172), never the adapter-level (maximum) rank: a stacked-expert slab, its byte offsets and every per-expert entry are sized and marked from it.
+                int siteRank = aDesc.Shape[1];
+                long aElemsOne = (long)inDim * siteRank, bElemsOne = (long)outDim * siteRank;
+                bool ownRank = siteRank != rank;
+                float siteScale = ownRank ? (unitScale ? 1f : alpha0 / siteRank) : float.NaN;
+                for (int e = 0; e < count; e++)
                 {
-                    if (narrow)
+                    string proj = stacked ? $"mlp.experts.{e}.{key.Proj[StackedExperts.Length..]}" : key.Proj;
+                    long aBytes = aElemsOne * esz;      // dotLLM B [rank, in]
+                    long bBytes = bElemsOne * esz;      // dotLLM A [out, rank]
+                    nint bH = (nint)NativeMemory.AlignedAlloc((nuint)aBytes, 64);
+                    nint aH = (nint)NativeMemory.AlignedAlloc((nuint)bBytes, 64);
+                    try
                     {
-                        NarrowToF16((float*)file.TensorDataPointer(aDesc), (Half*)bH, (long)inDim * siteRank, path, key);
-                        NarrowToF16((float*)file.TensorDataPointer(bDesc), (Half*)aH, (long)outDim * siteRank, path, key);
+                        nint srcA = file.TensorDataPointer(aDesc), srcB = file.TensorDataPointer(bDesc);
+                        // expert e is the e-th contiguous slab of the stacked tensor (the source element size is that of the file, F32 unless it was F16/BF16).
+                        int srcEsz = dt == LoraWeightDType.F32 || narrow ? 4 : 2;
+                        srcA += (nint)(e * aElemsOne * srcEsz);
+                        srcB += (nint)(e * bElemsOne * srcEsz);
+                        if (narrow)
+                        {
+                            NarrowToF16((float*)srcA, (Half*)bH, aElemsOne, path, (key.Layer, proj));
+                            NarrowToF16((float*)srcB, (Half*)aH, bElemsOne, path, (key.Layer, proj));
+                        }
+                        else
+                        {
+                            Buffer.MemoryCopy((void*)srcA, (void*)bH, aBytes, aBytes);
+                            Buffer.MemoryCopy((void*)srcB, (void*)aH, bBytes, bBytes);
+                        }
+                        adapter.AddLayerWeights(key.Layer, proj, new LoraLayerWeights(aH, bH, inDim, outDim, dt,
+                            SiteRank: ownRank ? siteRank : 0, SiteScale: siteScale));
                     }
-                    else
+                    catch
                     {
-                        Buffer.MemoryCopy((void*)file.TensorDataPointer(aDesc), (void*)bH, aBytes, aBytes);
-                        Buffer.MemoryCopy((void*)file.TensorDataPointer(bDesc), (void*)aH, bBytes, bBytes);
+                        NativeMemory.AlignedFree((void*)aH);
+                        NativeMemory.AlignedFree((void*)bH);
+                        throw;
                     }
-                    // A site whose rank is not the adapter's (the maximum) carries its own rank and llama.cpp's per-tensor scale.
-                    adapter.AddLayerWeights(key.Layer, key.Proj, new LoraLayerWeights(aH, bH, inDim, outDim, dt,
-                        SiteRank: siteRank == rank ? 0 : siteRank,
-                        SiteScale: siteRank == rank ? float.NaN : (unitScale ? 1f : alpha0 / siteRank)));
-                }
-                catch
-                {
-                    NativeMemory.AlignedFree((void*)aH);
-                    NativeMemory.AlignedFree((void*)bH);
-                    throw;
                 }
             }
         }
