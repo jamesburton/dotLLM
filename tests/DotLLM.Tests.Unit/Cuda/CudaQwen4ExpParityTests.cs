@@ -1,0 +1,375 @@
+using System.Runtime.InteropServices;
+using DotLLM.Core.Attention;
+using DotLLM.Core.Configuration;
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Cuda;
+using DotLLM.Cuda.Architectures;
+using DotLLM.Models;
+using DotLLM.Models.Architectures;
+using DotLLM.Models.Gguf;
+using DotLLM.Tests.Unit.Models.Qwen4Exp;
+using DotLLM.Tests.Unit.Vulkan;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace DotLLM.Tests.Unit.Cuda;
+
+/// <summary>CPU oracle + CUDA model pair loaded from the same random-weight <c>qwen4exp</c> checkpoint (issue #2168).</summary>
+internal sealed unsafe class Q4eCudaRig : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "dotllm-q4e-cuda-" + Guid.NewGuid().ToString("N"));
+    private readonly GgufFile _cpuGguf;
+    public ModelConfig Config { get; }
+    public Qwen4ExpTransformerModel Cpu { get; }
+    public string FilePath { get; }
+
+    /// <summary>The CPU oracle for <paramref name="gguf"/>; the CUDA side is loaded explicitly with <see cref="LoadCuda"/>.</summary>
+    public Q4eCudaRig(byte[] gguf)
+    {
+        Directory.CreateDirectory(_dir);
+        FilePath = Path.Combine(_dir, "q4e.gguf");
+        File.WriteAllBytes(FilePath, gguf);
+        var (cpu, cg, config) = ModelLoader.LoadFromGguf(FilePath);
+        _cpuGguf = cg; Cpu = (Qwen4ExpTransformerModel)cpu; Config = config;
+    }
+
+    /// <summary>The same checkpoint on CUDA at an explicit precision (the loader reads <c>DOTLLM_Q4E_CUDA_PRECISION</c>; tests need both arms in one process).</summary>
+    public static CudaQwen3MoeHybridTransformerModel LoadCuda(string path, string ptx, CudaQwen4ExpPrecision precision, out GgufFile gguf)
+    {
+        gguf = GgufFile.Open(path);
+        return CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, GgufModelConfigExtractor.Extract(gguf.Metadata), precision, 0, ptx);
+    }
+
+    public static float[] Row(ITensor t, int row)
+    {
+        int v = t.Shape[1];
+        return new ReadOnlySpan<float>((void*)(t.DataPointer + (nint)((long)row * v * 4)), v).ToArray();
+    }
+
+    public void Dispose()
+    {
+        Cpu.Dispose(); _cpuGguf.Dispose();
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }
+    }
+}
+
+/// <summary>Skip helpers shared by the Qwen4-Exp CUDA test classes.</summary>
+internal static class Q4eCudaEnv
+{
+    public static bool Cuda() => OperatingSystem.IsWindows()
+        ? NativeLibrary.TryLoad("nvcuda.dll", out nint h) && Free(h) && DeviceOk()
+        : NativeLibrary.TryLoad("libcuda.so.1", out nint h2) && Free(h2) && DeviceOk();
+    private static bool Free(nint h) { NativeLibrary.Free(h); return true; }
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static bool DeviceOk() => CudaDevice.IsAvailable();
+
+    public static string? Ptx()
+    {
+        foreach (var d in new[] { Path.Combine(AppContext.BaseDirectory, "ptx"), Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "native", "ptx") })
+        {
+            string full = Path.GetFullPath(d);
+            if (Directory.Exists(full) && File.Exists(Path.Combine(full, "qwen4exp.ptx"))) return full;
+        }
+        return null;
+    }
+
+    public static void SkipUnlessReady(out string ptx)
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU");
+        string? p = Ptx();
+        Skip.If(p is null, "qwen4exp.ptx not found (rebuild native/ptx)");
+        ptx = p!;
+    }
+}
+
+/// <summary>
+/// Whole-model parity of the CUDA Qwen4-Exp host (#2168) against the CPU oracle <c>Qwen4ExpTransformerModel</c> on random-weight checkpoints
+/// (<c>Qwen4ExpRandomGguf</c>, the same fixtures the Vulkan host is checked with: 2 GDN key heads vs 4 value heads, 4 query heads over 2 KV heads, 3 indexer
+/// heads). Two precision arms: <see cref="CudaQwen4ExpPrecision.Reference"/> (F32 residual / indexer state, isolates logic errors) and the shipping
+/// <see cref="CudaQwen4ExpPrecision.Compact"/> (BF16 residual, F16 indexer; looser bound, reports the measured error). The sparse-QSA tests use a 4-block budget so
+/// selection is active at a few dozen tokens, and carry a sensitivity control (the dense CPU forward must differ from the sparse one).
+/// <b>Not run on the dev host (no NVIDIA GPU): the RTX 3060 run is the evidence. All bounds are provisional until measured.</b>
+/// </summary>
+[Trait("Category", "GPU")]
+[Collection(CudaCollection.Name)]
+public sealed class CudaQwen4ExpParityTests
+{
+    // Provisional (unmeasured): Reference differs from the CPU oracle by F16 K/V storage, F16 GEMM staging of quantized weights and summation order only.
+    private const double RefRelL2 = 5e-3, RefKl = 5e-4;
+    // Compact adds BF16 residual rounding (2^-9 per layer write) and F16 indexer scores.
+    private const double CompactRelL2 = 5e-2, CompactKl = 5e-3;
+    private readonly ITestOutputHelper _out;
+    public CudaQwen4ExpParityTests(ITestOutputHelper output) => _out = output;
+
+    public static IEnumerable<object[]> Variants() =>
+    [
+        ["tiny-f32", 0],
+        ["hd256-f32", 6],
+        ["e512-f32", 2],
+        ["tiny-q8q51", 1],
+        ["kq256-kquant", 4],
+        ["inter640-q4k-q51", 8],
+        ["inter640-hc-bf16", 20],
+    ];
+
+    private static (double RelL2, double Kl) Worst(Q4eCudaRig rig, ITensor cpu, ITensor cuda, int rows)
+    {
+        double worstRel = 0, worstKl = 0;
+        Assert.Equal(rows, cpu.Shape[0]); Assert.Equal(rows, cuda.Shape[0]);
+        for (int r = 0; r < rows; r++)
+        {
+            var (rel, kl, _) = VulkanQwen4ExpParityTests.Compare(Q4eCudaRig.Row(cpu, r), Q4eCudaRig.Row(cuda, r));
+            worstRel = Math.Max(worstRel, rel); worstKl = Math.Max(worstKl, kl);
+        }
+        return (worstRel, worstKl);
+    }
+
+    /// <summary>Prefill (all rows) then single-token decode steps through the KV handle, both arms, against the CPU oracle.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(Variants))]
+    public void PrefillThenDecode_MatchesCpuOracle(string name, int variant)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        foreach (var precision in new[] { CudaQwen4ExpPrecision.Reference, CudaQwen4ExpPrecision.Compact })
+        {
+            using var rig = new Q4eCudaRig(VulkanQwen4ExpParityTests.Build(variant));
+            using var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, precision, out var cg);
+            using var _ = cg;
+            var kv = cuda.CreateKvCache(rig.Config.MaxSequenceLength);
+            int V = rig.Config.VocabSize, T = 37;
+            var ids = VulkanQwen4ExpParityTests.Ids(T, V, seed: 11);
+            var pos = Enumerable.Range(0, T).ToArray();
+            double relBound = precision == CudaQwen4ExpPrecision.Reference ? RefRelL2 : CompactRelL2;
+            double klBound = precision == CudaQwen4ExpPrecision.Reference ? RefKl : CompactKl;
+
+            using (var c = rig.Cpu.Forward(ids, pos, -1))
+            using (var g = cuda.Forward(ids, pos, -1, kv))
+            {
+                var (rel, kl) = Worst(rig, c, g, T);
+                _out.WriteLine($"{name} [{precision}] prefill T={T}: worst relL2 {rel:E3}, KL {kl:E3}");
+                Assert.True(rel < relBound && kl < klBound, $"{name} [{precision}] prefill: relL2 {rel:E3} (bound {relBound:E1}), KL {kl:E3} (bound {klBound:E1})");
+            }
+            for (int step = 0; step < 4; step++)
+            {
+                int tok = (step * 5 + 1) % V, p = T + step;
+                using var c = rig.Cpu.Forward([tok], [p], -1);
+                using var g = cuda.Forward([tok], [p], -1, kv);
+                var (rel, kl) = Worst(rig, c, g, 1);
+                _out.WriteLine($"{name} [{precision}] decode step {step}: relL2 {rel:E3}, KL {kl:E3}");
+                Assert.True(rel < relBound && kl < klBound, $"{name} [{precision}] decode step {step}: relL2 {rel:E3}, KL {kl:E3}");
+            }
+            Assert.Equal(T + 4, kv.CurrentLength);
+        }
+    }
+
+    private static Q4eGeometry SparseGeometry => Qwen4ExpRandomGguf.Tiny with { Budget = 16, Context = 256 };   // 4 blocks of 4 tokens: sparse beyond 20 tokens
+
+    /// <summary>Beyond the budget the indexer selects blocks: CUDA follows the CPU's SPARSE forward, which differs from the dense forward (the control that proves selection is active).</summary>
+    [SkippableFact]
+    public void SparseQsa_MatchesCpuSparse_AndNotDense()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        byte[] gguf = Qwen4ExpRandomGguf.Build(SparseGeometry, Q4eQuant.F32);
+        using var rig = new Q4eCudaRig(gguf);
+        using var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Reference, out var cg);
+        using var _ = cg;
+        int V = rig.Config.VocabSize, T = 90;
+        var ids = VulkanQwen4ExpParityTests.Ids(T, V, seed: 5);
+        var pos = Enumerable.Range(0, T).ToArray();
+
+        // Control: dense vs sparse CPU forwards must disagree, else this fixture cannot tell selection from no selection.
+        using var sparseCpu = rig.Cpu.Forward(ids, pos, -1);
+        rig.Cpu.ResetSequenceState();
+        rig.Cpu.SetForceDenseAttention(true);
+        using var denseCpu = rig.Cpu.Forward(ids, pos, -1);
+        rig.Cpu.SetForceDenseAttention(false);
+        rig.Cpu.ResetSequenceState();
+        double denseVsSparse = 0;
+        for (int r = 30; r < T; r++) denseVsSparse = Math.Max(denseVsSparse, VulkanQwen4ExpParityTests.Compare(Q4eCudaRig.Row(sparseCpu, r), Q4eCudaRig.Row(denseCpu, r)).RelL2);
+        _out.WriteLine($"control: CPU dense vs sparse worst relL2 {denseVsSparse:E3}");
+        Assert.True(denseVsSparse > 10 * RefRelL2, $"the sparse fixture is insensitive to selection ({denseVsSparse:E3}); the test could not fail");
+
+        var kv = cuda.CreateKvCache(rig.Config.MaxSequenceLength);
+        using var g = cuda.Forward(ids, pos, -1, kv);
+        double sparseRel = 0, denseRel = 0;
+        for (int r = 0; r < T; r++)
+        {
+            sparseRel = Math.Max(sparseRel, VulkanQwen4ExpParityTests.Compare(Q4eCudaRig.Row(sparseCpu, r), Q4eCudaRig.Row(g, r)).RelL2);
+            if (r >= 30) denseRel = Math.Max(denseRel, VulkanQwen4ExpParityTests.Compare(Q4eCudaRig.Row(denseCpu, r), Q4eCudaRig.Row(g, r)).RelL2);
+        }
+        _out.WriteLine($"CUDA vs CPU sparse worst relL2 {sparseRel:E3}; CUDA vs CPU dense (rows >= 30) {denseRel:E3}");
+        Assert.True(sparseRel < RefRelL2, $"CUDA sparse QSA diverges from the CPU sparse forward: {sparseRel:E3}");
+        Assert.True(denseRel > 10 * RefRelL2, "CUDA agrees with the DENSE forward: selection is not active on CUDA");
+    }
+
+    /// <summary>Below the budget the selection set is every block: sparse == dense (CPU dense with a huge budget vs CUDA with the default).</summary>
+    [SkippableFact]
+    public void BelowBudget_EqualsDense()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Q4eCudaRig(Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Tiny, Q4eQuant.F32));   // budget 256 tokens
+        using var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Reference, out var cg);
+        using var _ = cg;
+        int T = 60;     // 15 complete blocks, budget 64 blocks
+        var ids = VulkanQwen4ExpParityTests.Ids(T, rig.Config.VocabSize, seed: 3);
+        var pos = Enumerable.Range(0, T).ToArray();
+        rig.Cpu.SetForceDenseAttention(true);
+        using var cpuDense = rig.Cpu.Forward(ids, pos, -1);
+        using var g = cuda.Forward(ids, pos, -1, cuda.CreateKvCache(128));
+        var (rel, kl) = Worst(rig, cpuDense, g, T);
+        _out.WriteLine($"below budget: relL2 {rel:E3}, KL {kl:E3}");
+        Assert.True(rel < RefRelL2 && kl < RefKl, $"below-budget CUDA differs from dense: {rel:E3}");
+    }
+
+    /// <summary>A prompt split at a non-block boundary equals the single-shot prompt: the indexer's partial-block tail carries across calls (sparse regime).</summary>
+    [SkippableTheory]
+    [InlineData(10)]
+    [InlineData(23)]
+    [InlineData(1)]
+    public void SplitPrefill_EqualsSingleShot_AcrossIndexerTail(int firstChunk)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        string path = Path.Combine(Path.GetTempPath(), "dotllm-q4e-split-" + Guid.NewGuid().ToString("N") + ".gguf");
+        File.WriteAllBytes(path, Qwen4ExpRandomGguf.Build(SparseGeometry, Q4eQuant.F32));
+        try
+        {
+            using var a = Q4eCudaRig.LoadCuda(path, ptx, CudaQwen4ExpPrecision.Reference, out var ga);
+            using var b = Q4eCudaRig.LoadCuda(path, ptx, CudaQwen4ExpPrecision.Reference, out var gb);
+            using var _a = ga; using var _b = gb;
+            int V = a.Config.VocabSize, T = 70;
+            var ids = VulkanQwen4ExpParityTests.Ids(T, V, seed: 17);
+            var kvA = a.CreateKvCache(128); var kvB = b.CreateKvCache(128);
+            using var whole = a.Forward(ids, Enumerable.Range(0, T).ToArray(), -1, kvA, lastTokenLogitsOnly: true);
+            using (b.Forward(ids.AsSpan(0, firstChunk), Enumerable.Range(0, firstChunk).ToArray(), -1, kvB, lastTokenLogitsOnly: true)) { }
+            using var tail = b.Forward(ids.AsSpan(firstChunk), Enumerable.Range(firstChunk, T - firstChunk).ToArray(), -1, kvB, lastTokenLogitsOnly: true);
+            var (rel, kl, _) = VulkanQwen4ExpParityTests.Compare(Q4eCudaRig.Row(whole, 0), Q4eCudaRig.Row(tail, 0));
+            _out.WriteLine($"split at {firstChunk}: relL2 {rel:E3}, KL {kl:E3}");
+            Assert.True(rel < 1e-4, $"split prefill diverges from single-shot: relL2 {rel:E3}");
+        }
+        finally { try { File.Delete(path); } catch (IOException) { } }
+    }
+
+    /// <summary>An uncached window (no KV handle) equals the cached forward of the same tokens.</summary>
+    [SkippableFact]
+    public void UncachedWindow_EqualsCached()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        string path = Path.Combine(Path.GetTempPath(), "dotllm-q4e-unc-" + Guid.NewGuid().ToString("N") + ".gguf");
+        File.WriteAllBytes(path, Qwen4ExpRandomGguf.Build(SparseGeometry, Q4eQuant.F32));
+        try
+        {
+            using var m = Q4eCudaRig.LoadCuda(path, ptx, CudaQwen4ExpPrecision.Reference, out var g);
+            using var _ = g;
+            int T = 64;
+            var ids = VulkanQwen4ExpParityTests.Ids(T, m.Config.VocabSize, seed: 23);
+            var pos = Enumerable.Range(0, T).ToArray();
+            using var cached = m.Forward(ids, pos, -1, m.CreateKvCache(128));
+            using var uncached = m.Forward(ids, pos, -1);
+            for (int r = 0; r < T; r++)
+                Assert.True(VulkanQwen4ExpParityTests.Compare(Q4eCudaRig.Row(cached, r), Q4eCudaRig.Row(uncached, r)).RelL2 < 1e-5, $"row {r}: cached and uncached windows differ");
+        }
+        finally { try { File.Delete(path); } catch (IOException) { } }
+    }
+
+    /// <summary>A forward at position 0 starts a new sequence (GDN, conv, indexer and n-gram state are reset): running B after A equals running B alone.</summary>
+    [SkippableFact]
+    public void PositionZero_ResetsAllRecurrentState()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        string path = Path.Combine(Path.GetTempPath(), "dotllm-q4e-reset-" + Guid.NewGuid().ToString("N") + ".gguf");
+        File.WriteAllBytes(path, Qwen4ExpRandomGguf.Build(SparseGeometry, Q4eQuant.F32));
+        try
+        {
+            using var m = Q4eCudaRig.LoadCuda(path, ptx, CudaQwen4ExpPrecision.Reference, out var g);
+            using var _ = g;
+            int V = m.Config.VocabSize;
+            var a = VulkanQwen4ExpParityTests.Ids(50, V, seed: 1); var b = VulkanQwen4ExpParityTests.Ids(30, V, seed: 2);
+            using (m.Forward(a, Enumerable.Range(0, a.Length).ToArray(), -1, m.CreateKvCache(128))) { }
+            using var afterA = m.Forward(b, Enumerable.Range(0, b.Length).ToArray(), -1, m.CreateKvCache(128));
+            using var m2 = Q4eCudaRig.LoadCuda(path, ptx, CudaQwen4ExpPrecision.Reference, out var g2);
+            using var _2 = g2;
+            using var alone = m2.Forward(b, Enumerable.Range(0, b.Length).ToArray(), -1, m2.CreateKvCache(128));
+            for (int r = 0; r < b.Length; r++)
+                Assert.Equal(Q4eCudaRig.Row(alone, r), Q4eCudaRig.Row(afterA, r));
+        }
+        finally { try { File.Delete(path); } catch (IOException) { } }
+    }
+
+    /// <summary>Checkpoint, a speculative forward, KV rollback + restore, then the same tokens again: bit-identical logits (GDN, conv, indexer tail and n-gram state all roll back).</summary>
+    [SkippableTheory]
+    [InlineData(CudaQwen4ExpPrecision.Reference)]
+    [InlineData(CudaQwen4ExpPrecision.Compact)]
+    public void CheckpointRestore_RollsBackEveryRecurrentState(CudaQwen4ExpPrecision precision)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        string path = Path.Combine(Path.GetTempPath(), "dotllm-q4e-ckpt-" + Guid.NewGuid().ToString("N") + ".gguf");
+        File.WriteAllBytes(path, Qwen4ExpRandomGguf.Build(SparseGeometry, Q4eQuant.F32));
+        try
+        {
+            using var m = Q4eCudaRig.LoadCuda(path, ptx, precision, out var g);
+            using var _ = g;
+            Assert.True(((IModel)m).SupportsRecurrentStateCheckpoint);
+            int V = m.Config.VocabSize, N = 43;      // 43 % 4 != 0: the checkpoint lands inside an indexer block
+            var ids = VulkanQwen4ExpParityTests.Ids(N + 9, V, seed: 31);
+            var kv = m.CreateKvCache(128);
+            using (m.Forward(ids.AsSpan(0, N), Enumerable.Range(0, N).ToArray(), -1, kv)) { }
+            var ckpt = m.CheckpointRecurrentState();
+            Assert.NotNull(ckpt);
+            float[] first;
+            using (var r1 = m.Forward(ids.AsSpan(N, 9), Enumerable.Range(N, 9).ToArray(), -1, kv)) first = Q4eCudaRig.Row(r1, 8);
+            kv.Rollback(N);
+            // Without the restore the indexer would be at N + 9 tokens: the forward at position N must refuse by name, not silently attend wrong blocks.
+            Assert.Throws<InvalidOperationException>(() => m.Forward([1], [N], -1, kv));
+            m.RestoreRecurrentState(ckpt);
+            float[] second;
+            using (var r2 = m.Forward(ids.AsSpan(N, 9), Enumerable.Range(N, 9).ToArray(), -1, kv)) second = Q4eCudaRig.Row(r2, 8);
+            Assert.Equal(first, second);
+            (ckpt as IDisposable)?.Dispose();
+        }
+        finally { try { File.Delete(path); } catch (IOException) { } }
+    }
+
+    /// <summary>Test mutants (committed before mutating): each deliberately wrong behaviour must break CPU parity on a fixture where it matters.</summary>
+    [SkippableTheory]
+    [InlineData(1)]   // Q4Mutant.GdnSiluGate
+    [InlineData(2)]   // Q4Mutant.SkipPle
+    [InlineData(3)]   // Q4Mutant.SkipIndexerTail
+    public void Mutants_BreakParity(int mutantId)
+    {
+        var mutant = (CudaQwen3MoeHybridTransformerModel.Q4Mutant)mutantId;
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Q4eCudaRig(Qwen4ExpRandomGguf.Build(SparseGeometry, Q4eQuant.F32));
+        using var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Reference, out var cg);
+        using var _ = cg;
+        cuda.Q4Mutation = mutant;
+        int T = 90;
+        var ids = VulkanQwen4ExpParityTests.Ids(T, rig.Config.VocabSize, seed: 5);
+        var pos = Enumerable.Range(0, T).ToArray();
+        // SkipIndexerTail only bites across calls (the tail is what carries): feed in two chunks.
+        using var cpu = rig.Cpu.Forward(ids, pos, -1);
+        var kv = cuda.CreateKvCache(128);
+        double worst = 0;
+        using (var a = cuda.Forward(ids.AsSpan(0, 45), pos.AsSpan(0, 45), -1, kv)) { }
+        using (var b = cuda.Forward(ids.AsSpan(45), pos.AsSpan(45), -1, kv))
+            for (int r = 0; r < b.Shape[0]; r++) worst = Math.Max(worst, VulkanQwen4ExpParityTests.Compare(Q4eCudaRig.Row(cpu, 45 + r), Q4eCudaRig.Row(b, r)).RelL2);
+        _out.WriteLine($"mutant {mutant}: worst relL2 {worst:E3}");
+        Assert.True(worst > 10 * RefRelL2, $"mutant {mutant} survived: relL2 {worst:E3} is within 10x the parity bound");
+    }
+
+    /// <summary>Reports the per-component device bytes of the loaded model for the PR table (no assertion beyond sanity).</summary>
+    [SkippableFact]
+    public void VramBreakdown_IsReported()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Q4eCudaRig(Qwen4ExpRandomGguf.Build(SparseGeometry, Q4eQuant.F32));
+        using var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Compact, out var cg);
+        using var _ = cg;
+        var kv = cuda.CreateKvCache(128);
+        var ids = VulkanQwen4ExpParityTests.Ids(40, rig.Config.VocabSize);
+        using (cuda.Forward(ids, Enumerable.Range(0, 40).ToArray(), -1, kv)) { }
+        var q4 = cuda.Q4!;
+        _out.WriteLine($"compute (scratch+state+GDN) {cuda.ComputeMemoryBytes:N0} B; q4 scratch {q4.ScratchBytes:N0} B; indexer state {q4.IndexerStateBytes:N0} B; checkpoint {cuda.RecurrentStateCheckpointBytes:N0} B");
+        Assert.True(q4.ScratchBytes > 0 && q4.IndexerStateBytes > 0);
+    }
+}

@@ -76,7 +76,7 @@ and dense CUDA; a dense-host draft model runs on the target's device (#2064). HI
 | OpenAI gpt-oss | `GptOss` | Partially-Optimised | Basic | Highly-Optimised | Sliding/dense alternation, attention sinks, YaRN, MXFP4 MoE. CPU expert GEMV is per-token. CUDA dequantizes MXFP4 experts per call; synthetic evidence only. Vulkan record is prefill. |
 | IBM Granite (dense 3.x / 4.x) | `Granite` | Highly-Optimised | Partially-Optimised / Basic | Highly-Optimised | GQA with scalar multipliers. CUDA tier depends on the scalars: attention-only (e.g. TwIL-8B) takes the optimised path, full-scalar models the F32 forward. Vulkan deep decode is 0.41-0.87x llama.cpp; CPU prefill 0.45-0.66x. |
 | OLMo 2 | `Olmo2` | Partially-Optimised† | Basic | Partially-Optimised† | Whole-projection QK-norm. OLMo 3 is refused. |
-| Qwen 4 experimental (incl. Edge0) | `Qwen4Exp` | Partially-Optimised† | None | Highly-Optimised | Gated DeltaNet + QSA sparse attention + MoE. MTP on CPU and Vulkan. No DFlash, pipeline multi-GPU or vision tower. CPU is a reference forward. |
+| Qwen 4 experimental (incl. Edge0) | `Qwen4Exp` | Partially-Optimised† | Basic (implemented, unverified on hardware) | Highly-Optimised | Gated DeltaNet + QSA sparse attention + MoE. MTP on CPU and Vulkan. No DFlash, pipeline multi-GPU or vision tower. CPU is a reference forward. **CUDA (#2168)**: runs on the Qwen3.5 hybrid host's building blocks (stock GGUF only; synthetic fixtures; build-verified, RTX 3060 run pending); resident expert banks, so no released checkpoint fits 12 GB. Edge0 (strata pack), MTP and hidden-state taps refuse by name. See [CUDA.md](CUDA.md#qwen4-exp-qwen38-flash-next-cuda-host-2168). |
 | Xiaomi MiMo-V2 / V2.5 / V2.6 | `MiMoV2` | Partially-Optimised† | None | Highly-Optimised | Sliding window + sinks, MoE, K/V head dims differ (CPU pads V to K width). MTP head ignored. |
 | Recursive Flint | `Flint` | Partially-Optimised† | Highly-Optimised | Highly-Optimised | Sliding + full (NoPE) layers, sinks, MoE. CUDA is Highly-Optimised for Q4_1, with CPU/GPU hybrid offload (needed on 12 GB). |
 | GLM-4.5 MoE (Air, REAP) | `Glm4Moe` | Partially-Optimised† | None | Highly-Optimised | GQA + MoE. No MTP. Vulkan decode behind llama.cpp. CPU: rejected as a draft model. |
@@ -122,7 +122,7 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | `Olmo2`, `SmolLM3`, Granite with non-foldable scalars | applies | refuses | applies |
 | `Qwen3HybridDense` (Bonsai 2 / 2.5) | applies | applies (refuses on a `--gpu-layers N` split) | applies |
 | `Qwen3MoeHybrid` | applies (experts, GDN, attention, shared expert; router / shared-expert gate refused, #2121) | applies (same sites; RTX 3060 run pending) | applies (same sites; rank <= 32; #2121) |
-| `Qwen4Exp` | applies | None | refuses |
+| `Qwen4Exp` | applies | applies (implemented, unverified on hardware, #2168) | refuses |
 | `Lfm2Moe` | applies | refuses | refuses |
 | `Lfm3`, `NemotronH`, `NemotronHMoe`, `Mamba3`, `Olala`, `Inkling2` | refuses | refuses (Mamba-3, Nemotron-H; others have no CUDA model) | refuses |
 | Encoders (`Bert`, `NomicBert`, `NomicBertMoe`, `GemmaEmbedding`) | refuses | None | refuses |

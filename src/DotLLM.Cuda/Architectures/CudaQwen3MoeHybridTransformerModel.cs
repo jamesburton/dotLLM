@@ -2351,7 +2351,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         _kernels.LaunchRmsNormF32(gdnOut, gdnW.SsmNormDevice, gdnOut,
             dState, eps, seqLen * nVHead, streamH);
         // gdnOut *= silu(z). silu(z) = z * sigmoid(z); SwiGLU(gate=z, up=gdnOut) = silu(z)*up.
-        if (_q4 is not null)
+        if (_q4 is not null && Q4Mutation != Q4Mutant.GdnSiluGate)
         {
             // qwen4exp: norm(core) * SIGMOID(z), not silu (llama.cpp qwen4exp.cpp build_norm_gated; CPU Qwen4ExpTransformerModel.ForwardGdn).
             if (_kernels.HasElementwiseF32) _kernels.LaunchSigmoidMulF32(gdnOut, zBuf, (long)seqLen * vDim, streamH);

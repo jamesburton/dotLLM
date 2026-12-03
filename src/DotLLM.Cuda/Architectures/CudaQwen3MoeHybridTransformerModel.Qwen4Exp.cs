@@ -28,6 +28,22 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>Device byte budget of the transient indexer score matrix (<c>rows x visible blocks</c>) per sparse-attention step.</summary>
     private const long Q4ScoreBudgetBytes = 64L << 20;
 
+    /// <summary>Deliberately wrong behaviours the GPU tests apply to prove their assertions can fail (test seam; <see cref="Q4Mutant.None"/> in production).</summary>
+    internal enum Q4Mutant
+    {
+        /// <summary>The shipping behaviour.</summary>
+        None,
+        /// <summary>The GDN output gate uses silu (the Qwen3.5 form) instead of sigmoid.</summary>
+        GdnSiluGate,
+        /// <summary>The n-gram branch is skipped.</summary>
+        SkipPle,
+        /// <summary>The indexer's partial-block tail is never rewritten after a chunk.</summary>
+        SkipIndexerTail,
+    }
+
+    /// <summary>Test seam, see <see cref="Q4Mutant"/>.</summary>
+    internal Q4Mutant Q4Mutation { get; set; }
+
     /// <summary>True when this instance is a <c>qwen4exp</c> trunk.</summary>
     internal bool IsQwen4Exp => _q4 is not null;
 
@@ -325,7 +341,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             ref readonly DeviceLayer lw = ref _layers[il];
             if (_moeLora is { } layerLora) { layerLora.Layer = il; layerLora.Mutation = LoraMutation; }
 
-            if (q4.Ple[il] is { } ple) Q4ApplyPle(il, ple, tokens, tc);
+            if (q4.Ple[il] is { } ple && Q4Mutation != Q4Mutant.SkipPle) Q4ApplyPle(il, ple, tokens, tc);
 
             // ── token mixer: GR read -> block -> GR write ──
             Q4GrRead(q4.AttnGr[il], tc, wantInject: true);
@@ -469,7 +485,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         Q4EnsureIndexerCapacity(ix, newTotal / bs + 1);
         int completed = newTotal / bs - first / bs;
         _kernels.LaunchQ4eIdxPool(q4.Reference, q4.Ik, ix.Tail, ix.Pooled, ix.KNorm, first, completed, bs, idxDim, eps, _ropeDim, _ropeTheta, streamH);
-        _kernels.LaunchQ4eIdxTail(q4.Reference, q4.Ik, ix.Tail, first, tc, bs, idxDim, streamH);
+        if (Q4Mutation != Q4Mutant.SkipIndexerTail) _kernels.LaunchQ4eIdxTail(q4.Reference, q4.Ik, ix.Tail, first, tc, bs, idxDim, streamH);
         ix.TokenCount = newTotal;
 
         // ── attention ──
