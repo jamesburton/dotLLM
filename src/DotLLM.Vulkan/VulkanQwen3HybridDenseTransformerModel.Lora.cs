@@ -61,6 +61,12 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     private ILoraAdapter? _loraValidated;
     private ILoraAdapter? _loraCachesFor;   // the adapter whose descriptor sets the delta kernels' caches hold
 
+    /// <summary>Descriptor sets cached by the LoRA delta kernels (test seam: after an adapter switch only the new adapter's sets remain).</summary>
+    internal int LoraCachedSets => _loraKernels.Sum(k => k?.CachedSets ?? 0);
+
+    /// <summary>Times the delta kernels' caches were reset because a different adapter became active (test seam).</summary>
+    internal int LoraCacheSwitchResets { get; private set; }
+
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState: mtpState);
@@ -84,9 +90,11 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
             _loraTmpBytes = neededBytes;
             changed = true;
         }
+        bool switched = _loraCachesFor is not null && !ReferenceEquals(_loraCachesFor, adapter);
         if (changed) { InvalidateDescriptorCaches(); foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = null; }   // a recycled buffer handle must not bind a stale set
         // The delta kernels' caches hold 1024 sets and never evict: a different adapter's sites are dead weight, so a switch starts them empty (about 3-4 cached adapters used to overflow them, #2121 review).
         if (!ReferenceEquals(_loraCachesFor, adapter)) { foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = adapter; }
+        if (switched) LoraCacheSwitchResets++;
         _currentLora = vk;
         try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState: null); }
         finally { _currentLora = null; }

@@ -106,6 +106,16 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             throw new LoraNotSupportedException(
                 $"LoRA adapter '{adapter.Name}': {nameof(VulkanTransformerModel)} cannot apply these adapter sites: {string.Join("; ", bad.Take(8))}{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. "
                 + "The adapter is refused rather than partly applied.");
+        // Descriptor-set budget (#2131): each token-level site takes one set in each stage of the fused delta kernel, and every (layer, projection) expert GROUP one set in the packed expert
+        // kernel however many experts it adapts; each cache holds DescriptorSetCache.Capacity sets and an overflow throws mid-forward. Refuse here what could not fit.
+        int tokenSites = 0;
+        var expertGroups = new HashSet<(int, string)>();
+        foreach (var (layer, proj, _, _) in entries)
+            if (Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out string expertKind)) expertGroups.Add((layer, expertKind)); else tokenSites++;
+        if (tokenSites > DescriptorSetCache.Capacity || expertGroups.Count > DescriptorSetCache.Capacity)
+            throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': {tokenSites} token-level sites and {expertGroups.Count} expert groups exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; the adapter is refused rather than failing mid-forward.");
+        if (expertGroups.Count > 0 && adapter.Rank > MoeIndexedLoraDeltaW16Kernel.MaxRank)
+            throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': rank {adapter.Rank} on routed-expert sites exceeds the packed expert kernel's limit of {MoeIndexedLoraDeltaW16Kernel.MaxRank}; re-export with a lower rank or run it on CPU / CUDA.");
         // After the per-site check, so an unsupported site is named precisely instead of failing as a generic mismatch; this covers the dense shapes.
         if (!adapter.IsCompatible(Config)) throw NotCompatible(adapter);
         _loraValidated = adapter;
@@ -1141,7 +1151,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     // TILE_M-wide output tile; the scalar variant remains for decode (small N)
     // where the GEMV-style scalar dispatch wins.
     private readonly MoeIndexedMatmulTiledF32Kernel? _moeIndexedMatmulTiled;
-    private readonly MoeIndexedLoraDeltaF32Kernel? _moeIndexedLoraDelta;
+    private readonly MoeIndexedLoraDeltaW16Kernel? _moeIndexedLoraDelta;
     private readonly MoeExpertOffsetsKernel? _moeExpertOffsets;
     private readonly MoeExpandGroupByExpertF32Kernel? _moeExpandGroupByExpert;
     private readonly MoeGroupedMatmulF16CoopmatKernel? _moeGroupedMatmulF16Coopmat;
@@ -2195,7 +2205,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         MoeIndexedMatmulQ5_1MmvqKernel? moeIndexedMatmulQ5_1Mmvq,
         MoeIndexedMatmulQ8_0MmvqKernel? moeIndexedMatmulQ8Mmvq,
         MoeIndexedMatmulTiledF32Kernel? moeIndexedMatmulTiled,
-        MoeIndexedLoraDeltaF32Kernel? moeIndexedLoraDelta,
+        MoeIndexedLoraDeltaW16Kernel? moeIndexedLoraDelta,
         MoeExpertOffsetsKernel? moeExpertOffsets,
         MoeExpandGroupByExpertF32Kernel? moeExpandGroupByExpert,
         MoeGroupedMatmulF16CoopmatKernel? moeGroupedMatmulF16Coopmat,
@@ -2997,7 +3007,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         MoeIndexedMatmulQ5_1MmvqKernel? moeIndexedMatmulQ5_1Mmvq = null;
         MoeIndexedMatmulQ8_0MmvqKernel? moeIndexedMatmulQ8Mmvq = null;
         MoeIndexedMatmulTiledF32Kernel? moeIndexedMatmulTiled = null;
-        MoeIndexedLoraDeltaF32Kernel? moeIndexedLoraDelta = null;
+        MoeIndexedLoraDeltaW16Kernel? moeIndexedLoraDelta = null;
         MoeExpertOffsetsKernel? moeExpertOffsets = null;
         MoeExpandGroupByExpertF32Kernel? moeExpandGroupByExpert = null;
         MoeGroupedMatmulF16CoopmatKernel? moeGroupedMatmulF16Coopmat = null;
@@ -3037,7 +3047,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 }
             }
             moeIndexedMatmulTiled = MoeIndexedMatmulTiledF32Kernel.Create(device, spvDir);
-            moeIndexedLoraDelta = MoeIndexedLoraDeltaF32Kernel.Create(device, spvDir);
+            moeIndexedLoraDelta = MoeIndexedLoraDeltaW16Kernel.Create(device, spvDir);
             moeExpertOffsets = MoeExpertOffsetsKernel.Create(device, spvDir);
             moeExpandGroupByExpert = MoeExpandGroupByExpertF32Kernel.Create(device, spvDir);
             if (device.HasCooperativeMatrix)
@@ -4360,7 +4370,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
 
         // Resolve / lazy-upload device-side LoRA buffers. Subsequent forwards
         // with the same adapter hit the cache and pay zero upload cost.
-        var vkLora = _loraCache.GetOrAdd(adapter);
+        var vkLora = _loraCache.GetOrAdd(adapter, VulkanLoraAdapter.FactorFormat.F32, packExperts: true);
 
         // Size LoRA scratch for this adapter's largest output dim. seqLen is
         // honoured via _state._capacitySeqLen (set in EnsureCapacity below
@@ -4371,9 +4381,18 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
         bool resized = _state.EnsureCapacity(seqLen);
-        bool loraResized = _state.EnsureLoraScratch(vkLora.Rank, vkLora.MaxOutputDim);
+        bool loraResized = _state.EnsureLoraScratch(vkLora.Rank, Math.Max(1, vkLora.MaxOutputDim));   // an experts-only adapter has no token-level site (the packed expert kernel keeps its stage-1 tmp in shared memory)
         if (resized || loraResized)
             InvalidateKernelCaches();
+        // The LoRA delta kernels' descriptor caches hold DescriptorSetCache.Capacity sets and never evict (an overflow throws MID-forward); one adapter's sites fit (admission checks it),
+        // the sets of a previous adapter are dead weight, so switching adapters starts from empty caches (~4 cached adapters used to overflow them).
+        if (!ReferenceEquals(_loraCachesFor, adapter))
+        {
+            if (_loraCachesFor is not null) LoraCacheSwitchResets++;
+            _loraDeltaGemvFused?.InvalidateDescriptorCache();
+            _moeIndexedLoraDelta?.InvalidateDescriptorCache();
+            _loraCachesFor = adapter;
+        }
 
         _currentLora = vkLora;
         try
@@ -8986,6 +9005,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         }
     }
 
+    /// <summary>
+    /// Records the routed-expert LoRA delta of <paramref name="layer"/>'s <paramref name="projection"/> into the expanded rows <paramref name="y"/> (#2131): ONE packed dispatch for every
+    /// adapted expert of the (layer, projection) (<see cref="VulkanLoraAdapter.GetExperts"/>: one factor buffer pair + an expert-to-slot table; the shader picks each row's expert from
+    /// <paramref name="indices"/>, rows routed to an expert the adapter does not target are untouched). A per-expert buffer pair made one descriptor set per adapted expert projection
+    /// (768 per layer on a 256-expert model) and overflowed the 1024-set cache mid-forward.
+    /// </summary>
     private void MaybeApplyMoeIndexedLoraDeltas(
         nint cmdBuf,
         int layer,
@@ -9000,24 +9025,36 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     {
         var lora = _currentLora;
         if (lora is null || _moeIndexedLoraDelta is null) return;
+        if (LoraMutExperts == LoraMutantMoe.SkipExperts) return;
+        if (lora.GetExperts(layer, projection) is not { } pe) return;
 
-        for (int expert = 0; expert < numExperts; expert++)
-        {
-            string projName = $"mlp.experts.{expert}.{projection}";
-            var lb = lora.Get(layer, projName);
-            if (lb is not { } w) continue;
+        if (pe.InputDim != inputDim || pe.OutputDim != outputDim)
+            throw new InvalidOperationException(
+                $"LoRA adapter '{lora.Source.Name}' layer={layer} expert '{projection}' shape "
+                + $"({pe.InputDim}x{pe.OutputDim}) does not match MoE projection ({inputDim}x{outputDim}).");
 
-            if (w.InputDim != inputDim || w.OutputDim != outputDim)
-                throw new InvalidOperationException(
-                    $"LoRA adapter '{lora.Source.Name}' layer={layer} proj='{projName}' shape "
-                    + $"({w.InputDim}x{w.OutputDim}) does not match MoE projection ({inputDim}x{outputDim}).");
-
-            _moeIndexedLoraDelta.Record(cmdBuf,
-                x, indices, w.B, w.A, y,
-                rows: rows, inputDim: inputDim, outputDim: outputDim,
-                rank: w.Rank, expert: expert);
-        }
+        BarrierComputeToCompute(cmdBuf);   // the delta RMWs y: order it after the base expert matmul's write
+        _moeIndexedLoraDelta.Record(cmdBuf, x, indices, pe.SlotOf, pe.B, pe.A, y,
+            rows: rows, inputDim: inputDim, outputDim: outputDim, rank: pe.Rank,
+            numExperts: Math.Min(pe.NumExperts, numExperts), fmt: 2 /* F32 factors */);
+        LoraExpertDispatches++;
     }
+
+    /// <summary>Test seam (mutants): the deliberate defect in the dense host's packed expert LoRA path (default none).</summary>
+    internal enum LoraMutantMoe { None, SkipExperts }
+
+    internal LoraMutantMoe LoraMutExperts { get; set; }
+
+    /// <summary>Packed expert delta dispatches recorded (proof hook: the hooks ran, once per (layer, projection) however many experts are adapted).</summary>
+    internal long LoraExpertDispatches { get; private set; }
+
+    /// <summary>Descriptor sets cached by the LoRA delta kernels (test seam: stays bounded by sites, not by adapted experts).</summary>
+    internal int LoraCachedSets => (_loraDeltaGemvFused?.CachedSets ?? 0) + (_moeIndexedLoraDelta?.CachedSets ?? 0);
+
+    /// <summary>Times the LoRA delta kernels' descriptor caches were reset because a different adapter became active (test seam).</summary>
+    internal int LoraCacheSwitchResets { get; private set; }
+
+    private ILoraAdapter? _loraCachesFor;   // the adapter whose descriptor sets the LoRA delta kernels' caches hold
 
     /// <summary>
     /// Dispatches the LoRA delta for <paramref name="projName"/> at
