@@ -326,8 +326,16 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
         // previous prompt's short-conv history first. A caller-threaded state is never touched.
         if (kvCache is null && state is null && positions[0] == 0)
             ResetSequenceState();
+        var boundState = state ?? _defaultState;
+        {
+            // Conv history and cached K/V are adapter-dependent: never continue one adapter's (or base's) under another (#2199).
+            bool continuing = positions[0] > 0;
+            if (kvCache is not null) LoraOwnership.Bind(kvCache, adapter, continuing, hasHistory: kvCache.CurrentLength > 0, "KV cache");
+            if (LoraOwnership.Bind(boundState, adapter, continuing, hasHistory: true, "LFM2 conv state")) boundState.Reset();
+            LoraOwnership.Bind(boundState, adapter, false, false, "LFM2 conv state");
+        }
         var prevState = _activeState;
-        _activeState = state ?? _defaultState;
+        _activeState = boundState;
         try
         {
             _s.Ensure(T, Config, _lCache, 0);
