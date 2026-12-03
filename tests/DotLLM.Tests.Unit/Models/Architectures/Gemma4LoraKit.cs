@@ -1,0 +1,171 @@
+using DotLLM.Core.Lora;
+using DotLLM.Core.Tensors;
+using DotLLM.Models.Gguf;
+
+namespace DotLLM.Tests.Unit.Models.Architectures;
+
+/// <summary>
+/// Shared fixture kit for the Gemma 4 / DiffusionGemma LoRA tests (#2159): non-degenerate synthetic checkpoints, a deterministic adapter whose factors are already rounded to F16
+/// (so a device that stores F16 factors holds exactly the values the F32 oracle uses), and the same adapter MERGED into the F32 weights of an otherwise identical checkpoint.
+/// </summary>
+public static class Gemma4LoraKit
+{
+    /// <summary>
+    /// The MoE (26B-shaped) fixture, all-F32 so a merge is exact: 8 layers, global every 4th (sliding 0,1,2,4,5,6, global 3 and 7: two layers of each kind), hidden 256 against
+    /// q 64 / 128, kv 32 / 32 and a dense FFN of 64, so no projection is square. The sequence in the tests is longer than the sliding window (8).
+    /// </summary>
+    public static SyntheticGemma4Config MoeCfg => SyntheticGemma4Gguf.Tiny.AllF32() with { BlockCount = 8, GlobalLayerStride = 4 };
+
+    /// <summary>The dense-PLE (E4B-shaped) fixture: no experts, per-layer embeddings, layers 4-7 share K/V (no k/v projections), V on every layer, all-F32.</summary>
+    public static SyntheticGemma4Config DenseCfg => SyntheticGemma4Gguf.E4BLike.AllF32();
+
+    /// <summary>How an adapter's sites are chosen.</summary>
+    /// <param name="Rank">LoRA rank.</param>
+    /// <param name="Alpha">LoRA alpha (scale = alpha / rank).</param>
+    /// <param name="Seed">PRNG seed.</param>
+    /// <param name="KOnVLessLayers">Include <c>k_proj</c> on V-less global layers: the CPU keeps V = the RAW K projection there, so a merged-weights model (whose K carries the delta into V) differs by design; leave it off for a merge comparison.</param>
+    /// <param name="Layers">Layers to adapt (null = all).</param>
+    /// <param name="Attention">Include q/k/v/o.</param>
+    /// <param name="Ffn">Include the dense gate/up/down.</param>
+    public sealed record Spec(int Rank = 4, float Alpha = 16f, int Seed = 1, bool KOnVLessLayers = false, int[]? Layers = null, bool Attention = true, bool Ffn = true);
+
+    private static float F16(float v) => (float)(Half)v;
+
+    /// <summary>The (inDim, outDim) of one site on one layer of <paramref name="cfg"/>.</summary>
+    public static (int In, int Out) Dims(SyntheticGemma4Config cfg, int layer, string proj)
+    {
+        bool global = cfg.IsGlobalLayer(layer);
+        int hd = global ? cfg.GlobalHeadDim : cfg.SlidingHeadDim;
+        int kv = global ? cfg.GlobalKvHeads : cfg.SlidingKvHeads;
+        int ff = cfg.DenseFeedForward * (cfg.DoubleWideSharedKvFfn && cfg.SharedKvLayers > 0 && layer >= cfg.BlockCount - cfg.SharedKvLayers ? 2 : 1);
+        return proj switch
+        {
+            "q_proj" => (cfg.HiddenSize, cfg.HeadCount * hd),
+            "k_proj" or "v_proj" => (cfg.HiddenSize, kv * hd),
+            "o_proj" => (cfg.HeadCount * hd, cfg.HiddenSize),
+            "gate_proj" or "up_proj" => (cfg.HiddenSize, ff),
+            "down_proj" => (ff, cfg.HiddenSize),
+            _ => throw new ArgumentException(proj),
+        };
+    }
+
+    /// <summary>The sites <paramref name="spec"/> adapts on <paramref name="cfg"/>.</summary>
+    public static IEnumerable<(int Layer, string Proj)> Sites(SyntheticGemma4Config cfg, Spec spec)
+    {
+        for (int l = 0; l < cfg.BlockCount; l++)
+        {
+            if (spec.Layers is not null && Array.IndexOf(spec.Layers, l) < 0) continue;
+            bool global = cfg.IsGlobalLayer(l);
+            bool shared = cfg.SharedKvLayers > 0 && l >= cfg.BlockCount - cfg.SharedKvLayers;
+            bool vLess = global && !cfg.GlobalLayersHaveV;
+            if (spec.Attention)
+            {
+                yield return (l, "q_proj");
+                if (!shared && (!vLess || spec.KOnVLessLayers)) yield return (l, "k_proj");
+                if (!shared && !vLess) yield return (l, "v_proj");
+                yield return (l, "o_proj");
+            }
+            if (spec.Ffn)
+            {
+                yield return (l, "gate_proj");
+                yield return (l, "up_proj");
+                yield return (l, "down_proj");
+            }
+        }
+    }
+
+    /// <summary>Host factors of one site: <c>A [out, rank]</c> and <c>B [rank, in]</c> row-major, F16-representable.</summary>
+    public static (float[] A, float[] B) Factors(SyntheticGemma4Config cfg, Spec spec, int layer, string proj)
+    {
+        var (inDim, outDim) = Dims(cfg, layer, proj);
+        int h = spec.Seed * 7919 + layer * 131;
+        foreach (char c in proj) h = h * 31 + c;   // stable across processes (string.GetHashCode is randomised)
+        var rng = new Random(h);
+        var b = new float[spec.Rank * inDim];
+        var a = new float[outDim * spec.Rank];
+        for (int i = 0; i < b.Length; i++) b[i] = F16((float)((rng.NextDouble() * 2 - 1) * 0.2));
+        for (int i = 0; i < a.Length; i++) a[i] = F16((float)((rng.NextDouble() * 2 - 1) * 0.2));
+        return (a, b);
+    }
+
+    /// <summary>Builds the adapter (host F32 factors, the values already F16-representable).</summary>
+    public static unsafe LoraAdapter BuildAdapter(string name, SyntheticGemma4Config cfg, Spec spec)
+    {
+        var adapter = new LoraAdapter(name, spec.Rank, spec.Alpha, ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]);
+        foreach (var (layer, proj) in Sites(cfg, spec))
+        {
+            var (a, b) = Factors(cfg, spec, layer, proj);
+            var (inDim, outDim) = Dims(cfg, layer, proj);
+            nint bPtr = LoraAdapter.AllocAligned((long)spec.Rank * inDim);
+            nint aPtr = LoraAdapter.AllocAligned((long)outDim * spec.Rank);
+            b.CopyTo(new Span<float>((void*)bPtr, b.Length));
+            a.CopyTo(new Span<float>((void*)aPtr, a.Length));
+            adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(aPtr, bPtr, inDim, outDim));
+        }
+        return adapter;
+    }
+
+    private static string? TensorSite(string tensor, out int layer, out string proj)
+    {
+        layer = -1; proj = "";
+        if (!tensor.StartsWith("blk.", StringComparison.Ordinal)) return null;
+        int dot = tensor.IndexOf('.', 4);
+        if (dot < 0 || !int.TryParse(tensor.AsSpan(4, dot - 4), out layer)) return null;
+        string rest = tensor[(dot + 1)..];
+        proj = rest switch
+        {
+            "attn_q.weight" => "q_proj",
+            "attn_k.weight" => "k_proj",
+            "attn_v.weight" => "v_proj",
+            "attn_output.weight" => "o_proj",
+            "ffn_gate.weight" => "gate_proj",
+            "ffn_up.weight" => "up_proj",
+            "ffn_down.weight" => "down_proj",
+            _ => "",
+        };
+        return proj.Length == 0 ? null : proj;
+    }
+
+    /// <summary>The checkpoint with <paramref name="spec"/>'s adapter merged into its F32 weights: <c>W[o, k] += alpha/rank * sum_r A[o, r] * B[r, k]</c>.</summary>
+    public static byte[] BuildMerged(SyntheticGemma4Config cfg, bool diffusion, uint seed, Spec spec)
+    {
+        var sites = new HashSet<(int, string)>(Sites(cfg, spec));
+        float scale = spec.Alpha / spec.Rank;
+        return SyntheticGemma4Gguf.BuildTransformed(cfg, diffusion, seed, (name, inK, outM, w) =>
+        {
+            if (TensorSite(name, out int layer, out string proj) is null || !sites.Contains((layer, proj))) return w;
+            var (a, b) = Factors(cfg, spec, layer, proj);
+            var m = (float[])w.Clone();
+            for (int o = 0; o < outM; o++)
+                for (int r = 0; r < spec.Rank; r++)
+                {
+                    float ao = scale * a[o * spec.Rank + r];
+                    if (ao == 0f) continue;
+                    for (int k = 0; k < inK; k++) m[(long)o * inK + k] += ao * b[r * inK + k];
+                }
+            return m;
+        });
+    }
+
+    /// <summary>Copies the logits tensor into a flat array.</summary>
+    public static unsafe float[] Flat(ITensor t)
+    {
+        int n = 1;
+        for (int i = 0; i < t.Shape.Rank; i++) n *= t.Shape[i];
+        return new ReadOnlySpan<float>((void*)t.DataPointer, n).ToArray();
+    }
+
+    /// <summary>Largest absolute difference (infinity on a non-finite value).</summary>
+    public static float MaxDiff(float[] a, float[] b)
+    {
+        if (a.Length != b.Length) throw new ArgumentException($"length {a.Length} != {b.Length}");
+        float m = 0;
+        for (int i = 0; i < a.Length; i++)
+        {
+            float d = MathF.Abs(a[i] - b[i]);
+            if (!float.IsFinite(d)) return float.PositiveInfinity;
+            if (d > m) m = d;
+        }
+        return m;
+    }
+}

@@ -66,6 +66,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
         };
     }
 
+    /// <summary>Test seam (mutant): upload with the <c>alpha / rank</c> scale dropped (applied as 1). Production never sets it.</summary>
+    internal static bool TestDropScale { get; set; }
+
     /// <summary>Storage format of this adapter's device factors.</summary>
     public FactorFormat Format { get; private set; }
 
@@ -122,7 +125,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
             throw new ArgumentException("LoRA adapter rank must be positive.", nameof(adapter));
 
         int rank = adapter.Rank;
-        float scale = adapter.Alpha / adapter.Rank;
+        float scale = TestDropScale ? 1f : adapter.Alpha / adapter.Rank;   // TestDropScale: test seam (mutant), never set in production
 
         var layers = new Dictionary<(int, string), LayerBuffers>();
         var packed = new Dictionary<(int, string), PackedExperts>();
