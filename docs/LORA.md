@@ -128,7 +128,7 @@ naming the model; **None** = the model has no implementation on that backend):
 | Qwen3.5 / 3.6 MoE hybrid (`Qwen3MoeHybrid`) | applies routed experts, GDN, attention, the shared expert (#2121), the router `mlp.gate` and the shared-expert gate vector `mlp.shared_expert_gate` (#2131); a target with no hook is refused whole | applies the same sites (same contract; the router / gate-vector hooks are build-verified on the dev host, RTX 3060 run pending) | applies the same sites (experts, GDN, attention, shared expert, router, gate vector; rank <= 32; the fused decode / MoE routes bypass to adapter-aware ones; #2121, #2131) |
 | Qwen 4 experimental (`Qwen4Exp`) | applies | None | **refuses** (CPU only, #845) |
 | Liquid LFM2-MoE (`Lfm2Moe`) | applies | **refuses** | **refuses** |
-| Liquid LFM3 | **refuses** | None | **refuses** |
+| Liquid LFM3 | **refuses** | **refuses** (named; the CUDA host exists since #2169 but no LFM3 site contract exists on any backend, so it does not invent one) | **refuses** |
 | Nemotron-H and Nemotron-H MoE | **refuses** | **refuses** | **refuses** |
 | Mamba-3 | **refuses** | **refuses** | **refuses** |
 | OVHcloud Olala | **refuses** | None | **refuses** |

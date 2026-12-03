@@ -94,6 +94,13 @@ public static class CudaModelLoader
                 return (lfm, size => lfm.CreateKvCache(size));
             }
 
+            case Architecture.Lfm3:
+            {
+                // #2169: dedicated host; runtime LoRA is a named refusal (no LFM3 site contract exists on any backend yet).
+                var lfm3 = Architectures.CudaLfm3TransformerModel.LoadFromGguf(gguf, config, deviceId, ptxDir);
+                return (lfm3, size => lfm3.CreateKvCache(size));
+            }
+
             case Architecture.Qwen3MoeHybrid:
             {
                 var moe = Architectures.CudaQwen3MoeHybridTransformerModel
