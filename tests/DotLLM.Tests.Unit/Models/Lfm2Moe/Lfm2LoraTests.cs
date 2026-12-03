@@ -109,13 +109,6 @@ public sealed unsafe class Lfm2LoraTests : IDisposable
         Assert.Throws<NotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, Adapter("in_proj", projectionOverride: "mlp.experts.99.gate_proj")));
         Assert.Throws<NotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, Adapter("in_proj", layerOverride: 2, projectionOverride: "mlp.experts.01.gate_proj")));
     }
-    [Fact]
-    public void VulkanDirectForwardRejectsAdaptersBeforeAnyDeviceAccess()
-    {
-        // The guard must run before command recording or state mutation, including through IModel.
-        var model = (IModel)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(DotLLM.Vulkan.VulkanLfm2MoeTransformerModel));
-        Assert.Throws<NotSupportedException>(() => model.Forward([1], [0], -1, null, Adapter("q_proj")));
-    }
     [Fact] public void WrongLayerAndShapeRejectedBeforeStateMutation()
     {
         var model = Load("base.gguf");

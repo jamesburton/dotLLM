@@ -32,8 +32,12 @@ public static unsafe class GgufLoraAdapterLoader
         => IsGgufAdapterPath(path) ? Load(name, path, baseConfig) : PeftAdapterLoader.LoadFromDirectory(name, path, baseConfig);
 
     /// <summary>GGUF site name (<c>attn_output</c>) to the projection name the runtime models use (<c>o_proj</c>); null when not a projection site.</summary>
-    internal static string? MapSite(string site) => site switch
+    internal static string? MapSite(string site, DotLLM.Core.Configuration.Architecture? arch = null) => site switch
     {
+        // LFM2 / LFM2-MoE / LFM3 (#2167): the short-conv projections, and LFM3's per-head attention gate (distinct from the Qwen3.5 attn_gate = GDN in_proj_z).
+        "shortconv.in_proj" => "in_proj",
+        "shortconv.out_proj" => "out_proj",
+        "attn_gate" when arch == DotLLM.Core.Configuration.Architecture.Lfm3 => "attn_gate",
         "attn_q" => "q_proj",
         "attn_k" => "k_proj",
         "attn_v" => "v_proj",
@@ -90,7 +94,7 @@ public static unsafe class GgufLoraAdapterLoader
             if (!stem.StartsWith("blk.", StringComparison.Ordinal)) { unsupported.Add(n); continue; }
             int dot = stem.IndexOf('.', 4);
             if (dot < 0 || !int.TryParse(stem.AsSpan(4, dot - 4), out int layer)) { unsupported.Add(n); continue; }
-            string? proj = MapSite(stem[(dot + 1)..]);
+            string? proj = MapSite(stem[(dot + 1)..], baseConfig?.Architecture);
             if (proj is null) { unsupported.Add(n); continue; }
             var key = (layer, proj);
             pairs.TryGetValue(key, out var cur);

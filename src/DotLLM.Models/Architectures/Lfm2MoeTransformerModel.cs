@@ -29,6 +29,10 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
     /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    /// <remarks>Whole-adapter admission before any prefill (#2167): every entry must be a site this model applies, on the right layer kind, with the base projection's shape.</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter) => Lfm2Lora.Validate(adapter, Config);
+
     private readonly GgufFile? _gguf;
     private readonly Lfm2Layer[] _layers;
     private readonly float[] _outputNormWeight;

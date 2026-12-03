@@ -1,0 +1,94 @@
+using DotLLM.Core.Attention;
+using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
+using DotLLM.Models.Architectures;
+using DotLLM.Vulkan.Kernels;
+
+namespace DotLLM.Vulkan;
+
+/// <summary>
+/// Runtime LoRA on the Vulkan LFM2 / LFM2.5-MoE model (#2167, epic #2143), the mirror of the CPU <see cref="Lfm2MoeTransformerModel"/> and its site contract (<see cref="Lfm2Lora"/>):
+/// gated short-conv <c>in_proj</c> (the fused B/C/X output, before the gate and the depthwise conv) and <c>out_proj</c> (takes the gated conv output); attention <c>q_proj</c> / <c>k_proj</c> /
+/// <c>v_proj</c> (before QK-norm and RoPE) and <c>o_proj</c>; dense-layer FFN <c>gate_proj</c> / <c>up_proj</c> (before SwiGLU) and <c>down_proj</c>. The delta is added to the output of
+/// whatever in-place kernel runs the base projection (packed Q4_0, Q8_0 or F32), so no quantized weight is ever expanded; factors are F16 with <c>alpha / rank</c> folded into <c>B</c> and the
+/// stage-1 tmp follows <c>DOTLLM_LORA_TMP</c>, via the layer-less host's fused delta kernels (<see cref="VulkanQwen3MoeHybridTransformerModel.LfmApplyLora"/>).
+/// <para>
+/// Recurrent state and KV are bound to the adapter that wrote them: a conv state or KV prefix is never continued under another adapter or under the base model (the history is
+/// adapter-projected); see <see cref="VulkanLfm2ConvStateCache.BindLoraOwner"/>. Routed-expert targets have no hook yet and are refused whole, naming them.
+/// </para>
+/// </summary>
+public sealed unsafe partial class VulkanLfm2MoeTransformerModel
+{
+    private ILoraAdapter? _loraValidated;
+    private VulkanLoraAdapter? _lora;   // the adapter active for the forward in flight (null = base)
+
+    /// <inheritdoc/>
+    public bool SupportsRuntimeLora => true;
+
+    /// <summary>Test seam (mutants): the deliberate defect to apply (default none).</summary>
+    internal enum LoraMutantVk
+    {
+        /// <summary>The real behaviour.</summary>
+        None,
+        /// <summary>The short-conv sites (<c>in_proj</c>, <c>out_proj</c>) are dropped.</summary>
+        SkipConv,
+        /// <summary>The attention sites (q / k / v / o) are dropped.</summary>
+        SkipAttention,
+        /// <summary>The dense FFN sites (gate / up / down) are dropped.</summary>
+        SkipDense,
+        /// <summary>Every site consults the adapter entry of layer <c>(layer + 2) % layers</c> (fixtures: conv layers 0 and 2 swap their factors; a site with no entry there is dropped).</summary>
+        WrongLayer,
+        /// <summary>The adapter-ownership guard on conv state and KV is skipped (a state written under one adapter is continued under another).</summary>
+        NoStateGuard,
+    }
+
+    internal LoraMutantVk LoraMut { get; set; }
+
+    /// <summary>Delta dispatches recorded (proof hook: the hooks ran).</summary>
+    internal long LoraSiteDispatches => _host.LfmLoraSiteDispatches;
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Whole-adapter admission before any device work or state change: every entry must be a site this model applies (<see cref="Lfm2Lora.Validate"/>: layer kind, shape; routed experts
+    /// refused until their hook lands), the rank must fit the Vulkan delta kernel, and the sites must fit the delta kernels' descriptor caches. Cached per adapter instance.
+    /// </remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _loraValidated)) return;
+        Lfm2Lora.Validate(adapter, Config, allowRoutedExperts: false);
+        if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
+            throw new LoraNotSupportedException(
+                $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan delta-kernel limit of {LoraDeltaGemvFusedF32Kernel.MaxRank} on VulkanLfm2MoeTransformerModel. Run it on CPU, or re-export at a lower rank.");
+        int sites = 0;
+        foreach (var _ in adapter.EnumerateWeights()!) sites++;
+        if (sites > DescriptorSetCache.Capacity)
+            throw new LoraNotSupportedException(
+                $"LoRA '{adapter.Name}': {sites} sites exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; refused rather than failing mid-forward.");
+        _loraValidated = adapter;
+    }
+
+    /// <summary>Records the delta of (<paramref name="layer"/>, <paramref name="proj"/>) into <paramref name="y"/> when the active adapter targets the site.</summary>
+    private void LoraSite(nint cmd, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int seqLen, int inputDim, int outputDim)
+    {
+        if (_lora is not { } lora) return;
+        switch (LoraMut)
+        {
+            case LoraMutantVk.SkipConv when proj is "in_proj" or "out_proj": return;
+            case LoraMutantVk.SkipAttention when proj is "q_proj" or "k_proj" or "v_proj" or "o_proj": return;
+            case LoraMutantVk.SkipDense when proj is "gate_proj" or "up_proj" or "down_proj": return;
+            case LoraMutantVk.WrongLayer: layer = (layer + 2) % Config.NumLayers; break;
+        }
+        _host.LfmApplyLora(cmd, lora, layer, proj, x, y, seqLen, inputDim, outputDim);
+    }
+
+    /// <summary>Binds the conv state and the KV cache to the adapter of the forward about to run (<see cref="VulkanLfm2ConvStateCache.BindLoraOwner"/>).</summary>
+    private void BindLoraOwners(ILoraAdapter? adapter, VulkanLfm2ConvStateCache state, IKvCache? kvCache, bool continuing)
+    {
+        if (LoraMut == LoraMutantVk.NoStateGuard) return;
+        if (kvCache is VulkanNemotronHKvCache kv) kv.BindLoraOwner(adapter, continuing);
+        state.BindLoraOwner(adapter, continuing);
+    }
+
+    /// <summary>Test seam: the binding of the model-owned default state.</summary>
+    internal (bool Set, object? Owner) DefaultStateOwnerForTest => _defaultState.LoraOwnerForTest;
+}

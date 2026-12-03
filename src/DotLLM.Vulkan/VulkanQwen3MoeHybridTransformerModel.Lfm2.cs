@@ -31,4 +31,28 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     internal int LfmGroupedMinTokens { get => GroupedMinTokens; set => GroupedMinTokens = value; }
 
     internal long[] LfmMoePathCounts => MoePathCounts;
+
+    /// <summary>
+    /// LoRA site hook for <see cref="VulkanLfm2MoeTransformerModel"/> (#2167): adds the delta of (<paramref name="layer"/>, <paramref name="proj"/>) to <paramref name="y"/> (the base projection
+    /// output, any quantization: the delta reads the F32 input <paramref name="x"/> and never touches the base weights) when <paramref name="lora"/> targets that site. A leading barrier
+    /// orders it after the base projection's write of <paramref name="y"/>; a trailing one orders the shared stage-1 tmp and the read-modify-write of <paramref name="y"/> before the next dispatch.
+    /// The host's own active-adapter state is NOT used or set, so the host's MoE route decisions are untouched by a conv / attention / dense-FFN adapter.
+    /// </summary>
+    internal bool LfmApplyLora(nint cmdBuf, VulkanLoraAdapter lora, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int seqLen, int inputDim, int outputDim)
+    {
+        if (lora.Get(layer, proj) is not { } w) return false;
+        if (w.InputDim != inputDim || w.OutputDim != outputDim)
+            throw new InvalidOperationException($"LoRA layer {layer} '{proj}' is {w.InputDim}x{w.OutputDim}; the base projection is {inputDim}x{outputDim}.");
+        var kernel = LoraKernel(lora.Format);
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        kernel.Record(cmdBuf, x, w.B, w.A, y, _loraTmp!, seqLen: seqLen, inputDim: inputDim, outputDim: outputDim, rank: w.Rank);
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        LoraSiteDispatches++;
+        return true;
+    }
+
+    /// <summary>Drops the LoRA delta kernels' descriptor caches (a scratch buffer the layer-less host's user owns was reallocated, so a cached set could bind a recycled handle).</summary>
+    internal void LfmInvalidateLoraCaches() => InvalidateLoraCaches();
+
+    internal long LfmLoraSiteDispatches => LoraSiteDispatches;
 }
