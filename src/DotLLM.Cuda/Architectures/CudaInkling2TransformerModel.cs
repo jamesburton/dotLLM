@@ -23,30 +23,30 @@ public sealed record CudaInkling2Options(int MaxChunk = 128, bool ConvStateF16 =
     /// than ignored: <c>DOTLLM_INKLING2_KV=q8_0</c> and <c>DOTLLM_INKLING2_ACT=bf16|f32</c> (Vulkan arms), <c>DOTLLM_INKLING2_CONV_STATE=f32</c> and
     /// <c>DOTLLM_INKLING2_LOOP_CONTROLLER</c> other than <c>bf16</c> (CPU A/B arms). A bad value throws.
     /// </summary>
-    public static CudaInkling2Options FromEnvironment()
+    public static CudaInkling2Options FromEnvironment() => FromValues(
+        Environment.GetEnvironmentVariable("DOTLLM_INKLING2_CUDA_CHUNK"), Environment.GetEnvironmentVariable("DOTLLM_INKLING2_KV"), Environment.GetEnvironmentVariable("DOTLLM_INKLING2_ACT"),
+        Environment.GetEnvironmentVariable("DOTLLM_INKLING2_LOOP_CONTROLLER"), Environment.GetEnvironmentVariable("DOTLLM_INKLING2_CONV_STATE"));
+
+    /// <summary>The parser behind <see cref="FromEnvironment"/> (the raw values of the five variables; null / empty = unset), so the refusals are testable without touching the process environment.</summary>
+    internal static CudaInkling2Options FromValues(string? chunk, string? kv, string? act, string? loopController, string? convState)
     {
         var o = new CudaInkling2Options();
-        string? ch = Environment.GetEnvironmentVariable("DOTLLM_INKLING2_CUDA_CHUNK");
-        if (!string.IsNullOrEmpty(ch)) o = o with { MaxChunk = int.Parse(ch, System.Globalization.CultureInfo.InvariantCulture) };
-        string? kv = Environment.GetEnvironmentVariable("DOTLLM_INKLING2_KV");
+        if (!string.IsNullOrEmpty(chunk)) o = o with { MaxChunk = int.Parse(chunk, System.Globalization.CultureInfo.InvariantCulture) };
         if (!string.IsNullOrEmpty(kv) && !kv.Equals("f16", StringComparison.OrdinalIgnoreCase))
             throw new NotSupportedException($"DOTLLM_INKLING2_KV='{kv}': the CUDA Inkling 2 model stores K/V as F16 only (the q8_0 KV arm is Vulkan-only; see issue #2179).");
-        string? act = Environment.GetEnvironmentVariable("DOTLLM_INKLING2_ACT");
         if (!string.IsNullOrEmpty(act) && !act.Equals("f16", StringComparison.OrdinalIgnoreCase))
             throw new NotSupportedException($"DOTLLM_INKLING2_ACT='{act}': the CUDA Inkling 2 model stores activations as F16 only (CLAUDE.md precision rule 1; the bf16 / f32 arms are Vulkan and measurement arms).");
-        string? lc = Environment.GetEnvironmentVariable("DOTLLM_INKLING2_LOOP_CONTROLLER");
-        if (!string.IsNullOrEmpty(lc) && !lc.Equals("bf16", StringComparison.OrdinalIgnoreCase))
-            throw new NotSupportedException($"DOTLLM_INKLING2_LOOP_CONTROLLER='{lc}': the CUDA Inkling 2 model stores the loop controllers as BF16 (user ruling 2026-11-26; docs/INKLING2.md section 8); the F32 / Q8_0 / F16 arms are CPU A/B overrides.");
-        string? cs = Environment.GetEnvironmentVariable("DOTLLM_INKLING2_CONV_STATE");
-        if (!string.IsNullOrEmpty(cs))
+        if (!string.IsNullOrEmpty(loopController) && !loopController.Equals("bf16", StringComparison.OrdinalIgnoreCase))
+            throw new NotSupportedException($"DOTLLM_INKLING2_LOOP_CONTROLLER='{loopController}': the CUDA Inkling 2 model stores the loop controllers as BF16 (user ruling 2026-11-26; docs/INKLING2.md section 8); the F32 / Q8_0 / F16 arms are CPU A/B overrides.");
+        if (!string.IsNullOrEmpty(convState))
             o = o with
             {
-                ConvStateF16 = cs.ToLowerInvariant() switch
+                ConvStateF16 = convState.ToLowerInvariant() switch
                 {
                     "f16" => true,
                     "bf16" => false,
                     "f32" => throw new NotSupportedException("DOTLLM_INKLING2_CONV_STATE=f32: the CUDA Inkling 2 model has no F32 conv state (CPU A/B arm); use bf16 or f16."),
-                    _ => throw new ArgumentException($"DOTLLM_INKLING2_CONV_STATE='{cs}': expected bf16 or f16 for the CUDA model."),
+                    _ => throw new ArgumentException($"DOTLLM_INKLING2_CONV_STATE='{convState}': expected bf16 or f16 for the CUDA model."),
                 },
             };
         return o;
