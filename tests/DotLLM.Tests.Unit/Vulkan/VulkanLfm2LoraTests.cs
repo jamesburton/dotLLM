@@ -529,6 +529,7 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         var e = RunProbed(merged, null, [.. points]);
         (int Layer, string Point)? first = null;
         var exactFailures = new List<string>();
+        var moeFfnErrors = new List<string>();
         foreach (var p in points)
         {
             float err = MaxDiff(e.Probes[p], r.Probes[p]);
@@ -537,13 +538,15 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
             output.WriteLine($"layer {p.Layer} {p.Point,-8}: error {err:E3}, tol {tol:E3}, effect {MaxDiff(e.Probes[p], b.Probes[p]):E3}"
                 + (bankUpstream ? "  [Q4_0 bank upstream]" : "") + (err >= tol ? "  ABOVE" : ""));
             if (err >= tol) first ??= p;
+            if (p.Point == "ffn" && moe.IsMoeLayer(p.Layer)) moeFfnErrors.Add($"layer {p.Layer} ffn {err:E3} (tol {tol:E3})");
             if (!bankUpstream && !(err < tol)) exactFailures.Add($"layer {p.Layer} {p.Point}: {err:E3} >= {tol:E3}");
         }
         float logitErr = MaxDiff(e.Logits, r.Logits);
         output.WriteLine($"final logits: error {logitErr:E3}, exact tier {Tol(e.Logits):E3}, quantised-downstream bound {QuantTol(e.Logits):E3}; first point above its tolerance: {(first is { } f0 ? $"layer {f0.Layer} {f0.Point}" : "none")}");
         Assert.True(exactFailures.Count == 0, "not exact with no quantised layer upstream (a per-site bug): " + string.Join("; ", exactFailures));
         if (first is { } f)
-            Assert.True(f.Point == "ffn" && moe.IsMoeLayer(f.Layer), $"first divergence at layer {f.Layer} {f.Point}, which is not a Q4_0 MoE FFN output");
+            Assert.True(f.Point == "ffn" && moe.IsMoeLayer(f.Layer), $"first divergence at layer {f.Layer} {f.Point}, which is not a Q4_0 MoE FFN output; "
+                + $"the MoE FFN outputs were {string.Join(", ", moeFfnErrors)} (a sub-tolerance flip there that a later operator amplifies lands here too: compare with the bank-free points, which passed)");
         Assert.True(logitErr < QuantTol(e.Logits), $"logits {logitErr:E3}");
     }
 
@@ -562,13 +565,14 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         float[] vkBase = Rows(((IModel)vk).Forward([1, 4, 7], [0, 1, 2], -1, null, null));
         var warm = MakeAdapter(ad.Rank, 1f, OnlySite("q_proj"), seed: 5);
         Rows(((IModel)vk).Forward([1, 4, 7], [0, 1, 2], -1, null, warm));
-        long weights0 = vk.DeviceWeightBytes, model0 = vk.ComputeMemoryBytes, live0 = vk.DeviceForTest.TotalLiveBytes();
+        long weights0 = vk.DeviceWeightBytes, model0 = vk.ComputeMemoryBytes, live0 = vk.DeviceForTest.TotalLiveBytes(), count0 = vk.DeviceForTest.LiveAllocationCount;
         var types0 = vk.ProjectionStorageTypes;
         float[] vkAd = Rows(((IModel)vk).Forward([1, 4, 7], [0, 1, 2], -1, null, ad));
-        long growth = vk.DeviceForTest.TotalLiveBytes() - live0;
+        long growth = vk.DeviceForTest.TotalLiveBytes() - live0, newAllocs = vk.DeviceForTest.LiveAllocationCount - count0;
+        int siteLayers = SiteTable.Sum(s => s.Layers.Count(l => ad.GetLayerWeights(l, s.Proj) is not null));
         output.WriteLine($"{quant} base: projection storage {string.Join(",", types0.SelectMany(t => t).Where(t => t is not null).Distinct())}; weight bytes {weights0} -> {vk.DeviceWeightBytes}; "
             + $"model bytes {model0} -> {vk.ComputeMemoryBytes}; device live growth over the adapter forward {growth} B; adapter factors {vk.LastLoraDeviceBytes} B requested "
-            + $"(F16 expected {F16FactorBytes(ad)}), {vk.LastLoraAllocatedBytes} B allocated");
+            + $"(F16 expected {F16FactorBytes(ad)}), {vk.LastLoraAllocatedBytes} B allocated; new live allocations {newAllocs} (expected {2 * siteLayers}: A and B per adapted site)");
         Assert.Equal(weights0, vk.DeviceWeightBytes);
         Assert.Equal(model0, vk.ComputeMemoryBytes);
         Assert.Equal(types0.SelectMany(t => t), vk.ProjectionStorageTypes.SelectMany(t => t));
