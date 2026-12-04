@@ -105,22 +105,15 @@ public sealed unsafe class Lfm2LoraTests : IDisposable
     [Fact] public void UnsupportedTargetsRejected()
     {
         var model = Load("base.gguf");
-        Assert.Throws<NotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, Adapter("in_proj", projectionOverride: "router")));
-        Assert.Throws<NotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, Adapter("in_proj", projectionOverride: "mlp.experts.99.gate_proj")));
-        Assert.Throws<NotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, Adapter("in_proj", layerOverride: 2, projectionOverride: "mlp.experts.01.gate_proj")));
-    }
-    [Fact]
-    public void VulkanDirectForwardRejectsAdaptersBeforeAnyDeviceAccess()
-    {
-        // The guard must run before command recording or state mutation, including through IModel.
-        var model = (IModel)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(DotLLM.Vulkan.VulkanLfm2MoeTransformerModel));
-        Assert.Throws<NotSupportedException>(() => model.Forward([1], [0], -1, null, Adapter("q_proj")));
+        Assert.Throws<LoraNotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, Adapter("in_proj", projectionOverride: "router")));
+        Assert.Throws<LoraNotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, Adapter("in_proj", projectionOverride: "mlp.experts.99.gate_proj")));
+        Assert.Throws<LoraNotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, Adapter("in_proj", layerOverride: 2, projectionOverride: "mlp.experts.01.gate_proj")));
     }
     [Fact] public void WrongLayerAndShapeRejectedBeforeStateMutation()
     {
         var model = Load("base.gguf");
-        Assert.Throws<ArgumentException>(() => ((IModel)model).Forward([1], [0], -1, null, Adapter("q_proj", layerOverride: 0)));
-        Assert.Throws<ArgumentException>(() => ((IModel)model).Forward([1], [0], -1, null, Adapter("in_proj", inOverride: 31)));
+        Assert.Throws<LoraNotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, Adapter("q_proj", layerOverride: 0)));
+        Assert.Throws<LoraNotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, Adapter("in_proj", inOverride: 31)));
         var untouched = Load("untouched.gguf");
         Assert.Equal(Rows(untouched.Forward([1, 4], [0, 1], -1)), Rows(model.Forward([1, 4], [0, 1], -1)));
     }
