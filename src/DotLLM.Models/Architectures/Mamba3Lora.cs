@@ -41,6 +41,7 @@ public static class Mamba3Lora
     /// <param name="siteShape">Base projection (input, output) of a site.</param>
     public static void Validate(ILoraAdapter adapter, string modelName, int numLayers, Func<string, (int In, int Out)> siteShape)
     {
+        LoraDora.RequireNone(adapter, modelName);   // no Mamba-3 host applies the DoRA per-output scale (#2171)
         var entries = adapter.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"{modelName} needs an enumerable LoRA adapter so every target can be validated before compute.");
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");

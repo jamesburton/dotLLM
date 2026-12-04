@@ -26,6 +26,9 @@ public sealed unsafe partial class CudaMamba3TransformerModel
     /// <summary>Test seam: a deliberately wrong delta (mutants); <see cref="CudaMoeLoraHook.Mutant.None"/> in production.</summary>
     internal CudaMoeLoraHook.Mutant LoraMutation { get; set; }
 
+    /// <summary>Test seam (mutant): a site name (<c>in_proj</c> or <c>out_proj</c>) whose delta is skipped on every layer; null in production.</summary>
+    internal string? LoraSkipSite { get; set; }
+
     /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c>.</summary>
     internal bool? LoraTmpBf16Override { get; set; }
 
@@ -35,6 +38,7 @@ public sealed unsafe partial class CudaMamba3TransformerModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
+        LoraDora.RequireNone(adapter, nameof(CudaMamba3TransformerModel));   // DoRA is not additive: refused by name, first, before any field is read (#2171)
         if (ReferenceEquals(adapter, _loraValidated)) return;
         Mamba3Lora.Validate(adapter, nameof(CudaMamba3TransformerModel), _numLayers,
             proj => proj == "in_proj" ? (Config.HiddenSize, _m3.InputProjectionDim) : (_m3.DInner, Config.HiddenSize));
@@ -74,7 +78,7 @@ public sealed unsafe partial class CudaMamba3TransformerModel
     /// <summary>Adds the active adapter's delta for (<paramref name="layer"/>, <paramref name="proj"/>) to <paramref name="y"/> after its base GEMM; a no-op without an adapter.</summary>
     private void ApplyLoraSite(int layer, string proj, nint x, nint y, int rows)
     {
-        if (_lora is not { } lora) return;
+        if (_lora is not { } lora || proj == LoraSkipSite) return;
         lora.Layer = layer;
         lora.ApplySite(_kernels, _stream.Handle, proj, x, y, rows);
     }

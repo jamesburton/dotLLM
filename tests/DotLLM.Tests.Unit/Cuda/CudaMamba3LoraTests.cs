@@ -18,6 +18,7 @@ namespace DotLLM.Tests.Unit.Cuda;
 /// merged weights by that suite) is the oracle; every adapter is built with F16-narrowed factors, exactly what the device holds, so the two run the SAME values and differ only by accumulation order.
 /// Covers each site group, all sites, both stage-1 tmp modes, zero-scale identity, the hook mutants (skip all, skip non-expert, wrong layer, dropped scale) which must each fail parity, admission,
 /// <c>ForwardBatch</c> and the state-to-adapter binding. The CUDA model returns the last token's logits only.
+/// Run <c>CudaMamba3LoraKernelTests</c> first, in its own process (a CUDA 716 fault is sticky for the process). Every test prints its measured error.
 /// <b>Not run on the dev host (no NVIDIA GPU): the RTX 3060 run is the evidence.</b>
 /// </summary>
 [Trait("Category", "GPU")]
@@ -124,9 +125,20 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
         Assert.True(err < AbsTol + BfEffectFrac * effect);
     }
 
+    /// <summary>Mutants: skip in_proj only, skip out_proj only (host seam <c>LoraSkipSite</c>), wrong layer, unscaled delta (dropped <c>alpha / rank</c>), skip everything.</summary>
     public static IEnumerable<object[]> Mutants() =>
-        new[] { false, true }.SelectMany(m => new[] { CudaMoeLoraHook.Mutant.SkipAll, CudaMoeLoraHook.Mutant.SkipNonExpert, CudaMoeLoraHook.Mutant.WrongLayer, CudaMoeLoraHook.Mutant.DropScale }
-            .Select(x => new object[] { m, x.ToString() }));
+        new[] { false, true }.SelectMany(m => new[] { "SkipInProj", "SkipOutProj", nameof(CudaMoeLoraHook.Mutant.WrongLayer), nameof(CudaMoeLoraHook.Mutant.DropScale), nameof(CudaMoeLoraHook.Mutant.SkipAll) }
+            .Select(x => new object[] { m, x }));
+
+    private static void ApplyMutant(CudaMamba3TransformerModel m, string mutant)
+    {
+        switch (mutant)
+        {
+            case "SkipInProj": m.LoraSkipSite = "in_proj"; break;
+            case "SkipOutProj": m.LoraSkipSite = "out_proj"; break;
+            default: m.LoraMutation = Enum.Parse<CudaMoeLoraHook.Mutant>(mutant); break;
+        }
+    }
 
     [SkippableTheory]
     [MemberData(nameof(Mutants))]
@@ -137,7 +149,7 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
         using var ad = F.Adapter(s, "m", F.AllSites(), narrowToF16: true);
         float[] baseLogits = Gpu(s, path, null), cpu = Cpu(s, path, ad);
         float effect = MaxDiff(cpu, baseLogits);
-        float[] bad = Gpu(s, path, ad, configure: m => m.LoraMutation = Enum.Parse<CudaMoeLoraHook.Mutant>(mutant));
+        float[] bad = Gpu(s, path, ad, configure: m => ApplyMutant(m, mutant));
         float err = MaxDiff(bad, cpu);
         _out.WriteLine($"mimo={mimo} {mutant}: effect {effect:G4}, mutant error {err:G3} (bound {AbsTol + EffectFrac * effect:G3}, mutant must exceed {MutantFrac * effect:G3})");
         Assert.True(err > AbsTol + EffectFrac * effect && err > MutantFrac * effect, $"{mutant} survived");
@@ -152,7 +164,9 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
         float[] b = Gpu(s, path, null);
         using var zero = F.Adapter(s, "z", F.AllSites(), alpha: 0f, narrowToF16: true);
         float[] z = Gpu(s, path, zero);
-        for (int i = 0; i < b.Length; i++) Assert.True(b[i] == z[i], $"zero-scale adapter changed logit {i}");
+        int changed = 0; for (int i = 0; i < b.Length; i++) if (b[i] != z[i]) changed++;
+        _out.WriteLine($"mimo={mimo} zero-scale: {changed} of {b.Length} logits differ from the base forward (must be 0), max |diff| {MaxDiff(b, z):G3}");
+        Assert.True(changed == 0, $"zero-scale adapter changed {changed} logits");
         using var model = Build(s, path, out var sf);
         using (sf)
         {
@@ -185,8 +199,10 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
             ], -1);
             try
             {
-                Assert.True(MaxDiff(Copy(outs[0]), cpuAd) < AbsTol + EffectFrac * MaxDiff(cpuAd, cpuBase), "ForwardBatch dropped or mis-applied request 0's adapter");
-                Assert.True(MaxDiff(Copy(outs[1]), cpuBase) < AbsTol, "ForwardBatch leaked request 0's adapter into request 1");
+                float effect = MaxDiff(cpuAd, cpuBase), e0 = MaxDiff(Copy(outs[0]), cpuAd), e1 = MaxDiff(Copy(outs[1]), cpuBase);
+                _out.WriteLine($"mimo={mimo} ForwardBatch: effect {effect:G4}, request 0 (adapter) vs CPU {e0:G3} (bound {AbsTol + EffectFrac * effect:G3}), request 1 (base) vs CPU {e1:G3} (bound {AbsTol:G3})");
+                Assert.True(e0 < AbsTol + EffectFrac * effect, "ForwardBatch dropped or mis-applied request 0's adapter");
+                Assert.True(e1 < AbsTol, "ForwardBatch leaked request 0's adapter into request 1");
             }
             finally { foreach (var t in outs) t.Dispose(); }
             Assert.Throws<InvalidOperationException>(() => model.ForwardWithAdapter([1], [F.Prompt.Length], -1, s1, null));
