@@ -27,6 +27,22 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     /// <inheritdoc/>
     public bool SupportsImageLora => true;
 
+    /// <summary>
+    /// The site names this host's LoRA admission accepts (#2215; routed experts as <c>mlp.experts.0.*</c> samples of the <c>mlp.experts.{j}.*</c> pattern). Admission asserts every
+    /// accepted site is one of them (<see cref="IsVulkanLoraSiteName"/>, exactly <see cref="Inkling2Lora.Classify"/> != None), and the uploader (<see cref="VulkanInkling2LoraAdapter"/>,
+    /// its own per-layer slabs) stages every entry under <see cref="LoraSiteContract"/>: nothing is skipped by name.
+    /// </summary>
+    internal static readonly string[] VulkanLoraSiteNames =
+        ["q_proj", "k_proj", "v_proj", "o_proj", "gate_attn", "attn_sink_proj", "rel_proj", "k_conv_proj", "v_conv_proj", Inkling2Lora.Router,
+         .. Inkling2Lora.ControllerKinds.SelectMany(k => Inkling2Lora.ControllerMats.Select(m => $"controllers.{k}.{m}")),
+         "mlp.experts.0.gate_proj", "mlp.experts.0.up_proj", "mlp.experts.0.down_proj"];
+
+    /// <summary>True when <paramref name="proj"/> is a site this host admits (the predicate admission uses).</summary>
+    internal static bool IsVulkanLoraSiteName(string proj) => Inkling2Lora.Classify(proj) != Inkling2Lora.SiteKind.None;
+
+    /// <summary>This host's uploader contract (#2215): every admitted site is staged by its own uploader (experts as indexed per-layer units); nothing is applied elsewhere.</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanInkling2TransformerModel));
+
     private ILoraAdapter? _loraValidated;
     private VulkanLoraAdapter.FactorFormat _loraValidatedFormat;
     private VulkanInkling2LoraAdapter? _loraCached;
@@ -101,6 +117,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         catch (ArgumentException e) { throw new LoraNotSupportedException($"LoRA '{adapter.Name}': {e.Message}"); }
         if (ReferenceEquals(adapter, _loraValidated) && format == _loraValidatedFormat) return;
         Inkling2Lora.Validate(adapter, Config, nameof(VulkanInkling2TransformerModel));
+        foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)
+            if (!IsVulkanLoraSiteName(proj))   // #2215: an admitted site must be a declared site name (the uploader contract test relies on it)
+                throw new InvalidOperationException($"{nameof(VulkanInkling2TransformerModel)} admitted LoRA site '{proj}', which is missing from {nameof(VulkanLoraSiteNames)}.");
         VulkanInkling2LoraAdapter.Admit(adapter, format, _nPhys, VulkanInkling2LoraAdapter.SlabRange(_device));
         _loraValidated = adapter;
         _loraValidatedFormat = format;

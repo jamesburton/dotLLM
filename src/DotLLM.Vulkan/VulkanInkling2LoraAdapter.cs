@@ -77,7 +77,13 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
     {
         var entries = adapter.EnumerateWeights() ?? throw new LoraNotSupportedException("Vulkan Inkling 2 needs an enumerable LoRA adapter.");
         var byLayer = new List<(string Proj, LoraLayerWeights W)>?[numLayers];
-        foreach (var (layer, proj, _, w) in entries) (byLayer[layer] ??= []).Add((proj, w));
+        foreach (var (layer, proj, region, w) in entries)
+        {
+            // #2215: every entry is staged here (a per-layer unit, dense or expert-indexed); none is skipped by name. A region-scoped entry is refused by DispositionOf.
+            if (VulkanLoraAdapter.DispositionOf(proj, region, VulkanInkling2TransformerModel.LoraSiteContract) != VulkanLoraAdapter.SiteDisposition.Upload)
+                throw new LoraNotSupportedException($"LoRA '{adapter.Name}': layer {layer} '{proj}' would not be staged by the Vulkan Inkling 2 uploader.");
+            (byLayer[layer] ??= []).Add((proj, w));
+        }
         foreach (var list in byLayer) list?.Sort((a, b) => string.CompareOrdinal(a.Proj, b.Proj));   // a deterministic unit order
         return byLayer;
     }

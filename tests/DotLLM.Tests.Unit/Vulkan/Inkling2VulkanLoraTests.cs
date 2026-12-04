@@ -456,6 +456,30 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         Assert.True(plain.AsSpan().SequenceEqual(hooked), $"{act}: the unhooked forward differs from the hooked one by {MaxAbs(plain, hooked)}: a barrier the mid-buffer flushes hide");
     }
 
+    /// <summary>
+    /// #2215, device-free: the declared site names are exactly what <see cref="Inkling2Lora"/> admits (every declared name classifies, every admitted name of the fixture is
+    /// declared-by-pattern), and Inkling 2's own uploader stages every admitted site of every layer (dense units and expert-indexed units) with no name filter: an adapter on
+    /// all of them passes the uploader's disposition pass, and a region-scoped entry is refused by name rather than skipped.
+    /// </summary>
+    [Fact]
+    public void Uploader_StagesEveryAdmittedSite_NoNameFilter()
+    {
+        foreach (string n in VulkanInkling2TransformerModel.VulkanLoraSiteNames)
+            Assert.NotEqual(Inkling2Lora.SiteKind.None, Inkling2Lora.Classify(n));
+        foreach (var (_, proj) in Inkling2LoraFixture.AllSites())
+            Assert.True(VulkanInkling2TransformerModel.IsVulkanLoraSiteName(proj), proj);
+        Assert.False(VulkanInkling2TransformerModel.IsVulkanLoraSiteName("attn_q_clip"));
+        using var all = Inkling2LoraFixture.BuildAdapter("all", Inkling2LoraFixture.AllSites(), 3, Alpha);
+        VulkanInkling2LoraAdapter.Admit(all, VulkanLoraAdapter.FactorFormat.F16, Inkling2LoraFixture.NumLayers, uint.MaxValue);   // runs the uploader's per-entry disposition pass
+        foreach (var (_, proj, _, _) in all.EnumerateWeights()!)
+            Assert.Equal(VulkanLoraAdapter.SiteDisposition.Upload, VulkanLoraAdapter.DispositionOf(proj, LoraRegion.Any, VulkanInkling2TransformerModel.LoraSiteContract));
+        var scoped = new LoraAdapter("scoped", 2, 2f, ["x"]);
+        scoped.AddLayerWeights(0, "q_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(Inkling2LoraFixture.QW * 2L), LoraAdapter.AllocAligned(2L * Inkling2LoraFixture.Hidden),
+            Inkling2LoraFixture.Hidden, Inkling2LoraFixture.QW), Enum.GetValues<LoraRegion>().First(r => r != LoraRegion.Any));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => VulkanInkling2LoraAdapter.Admit(scoped, VulkanLoraAdapter.FactorFormat.F16, Inkling2LoraFixture.NumLayers, uint.MaxValue));
+        Assert.Contains("q_proj", ex.Message);
+        scoped.Dispose();
+    }
     /// <summary>A DoRA adapter (per-output magnitude vectors: not additive) is refused by name by the Vulkan uploader itself, before it touches the device.</summary>
     [Fact]
     public void Uploader_RefusesDora_NamingIt()
