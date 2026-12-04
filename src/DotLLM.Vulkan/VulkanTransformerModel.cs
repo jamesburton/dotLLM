@@ -96,6 +96,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             return;
         }
         List<string>? bad = null;
+        HashSet<(int Layer, string Kind)>? singular = null, plural = null;
         int tokenSites = 0;
         foreach (var (layer, proj, region, w) in entries)
         {
@@ -104,7 +105,15 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 : (uint)layer >= (uint)layers.Length ? $"the model has {layers.Length} layers"
                 : LoraSiteRefusal(in layers[layer], proj, w);
             if (why is not null) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");
+            if (proj.StartsWith("mlp.shared_expert.", StringComparison.Ordinal)) (singular ??= []).Add((layer, proj["mlp.shared_expert.".Length..]));
+            else if (proj.StartsWith("mlp.shared_experts.", StringComparison.Ordinal)) (plural ??= []).Add((layer, proj["mlp.shared_experts.".Length..]));
         }
+        // Both spellings of the SAME shared projection of one layer would stack two deltas on one weight (the single-expert recorder applies both names): refused by name,
+        // as on the CPU and CUDA hosts (#2143).
+        if (singular is not null && plural is not null)
+            foreach (var (layer, kind) in singular)
+                if (plural.Contains((layer, kind)))
+                    (bad ??= []).Add($"layer {layer} 'mlp.shared_expert.{kind}' and 'mlp.shared_experts.{kind}' (both spellings target the same shared projection: use one)");
         if (bad is not null)
             throw new LoraNotSupportedException(
                 $"LoRA adapter '{adapter.Name}': {nameof(VulkanTransformerModel)} cannot apply these adapter sites: {string.Join("; ", bad.Take(8))}{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. "

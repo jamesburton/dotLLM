@@ -413,6 +413,27 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
         Assert.Throws<LoraNotSupportedException>(() => model2.RequireAdapterAcceptable(none));
     }
 
+    /// <summary>
+    /// Admission: both spellings (<c>mlp.shared_expert.*</c> and the plural <c>mlp.shared_experts.*</c>) of the SAME shared projection of one layer would stack two deltas on one
+    /// weight (the single-expert recorder applies both names), so the adapter is refused naming both, as on CPU and CUDA; the two spellings on DIFFERENT layers, or for different
+    /// projections, are accepted (control).
+    /// </summary>
+    [SkippableFact]
+    public void Admission_RefusesBothSpellingsOfOneSharedProjection()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var fx = Mk();
+        string path = Path.Combine(_scratch, "spell.safetensors");
+        fx.WriteTo(path);
+        using var sf = SafetensorsFile.Open(path);
+        using var model = VulkanTransformerModel.LoadFromSafetensors(sf, fx.Config, spv);
+        using var ok = Fx.BuildAdapter("ok", [(0, "mlp.shared_expert.gate_proj"), (1, "mlp.shared_experts.gate_proj"), (1, "mlp.shared_expert.up_proj")], 2, 4f);
+        model.RequireAdapterAcceptable(ok);
+        using var both = Fx.BuildAdapter("both", [(1, "mlp.shared_expert.down_proj"), (1, "mlp.shared_experts.down_proj")], 2, 4f);
+        var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(both));
+        Assert.Contains("'mlp.shared_expert.down_proj' and 'mlp.shared_experts.down_proj'", ex.Message, StringComparison.Ordinal);
+    }
+
     /// <summary>Admission: every site is accepted on a model that has it; a shared site on a model without a shared expert is refused BY NAME; a wrong width is refused whole before any compute.</summary>
     [SkippableFact]
     public void Admission_AcceptsTheSites_AndRefusesSitesTheModelDoesNotHave()
