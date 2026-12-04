@@ -26,6 +26,7 @@ public sealed class VulkanLoraSiteContractTests
         [typeof(VulkanTransformerModel)],
         [typeof(VulkanQwen3HybridDenseTransformerModel)],
         [typeof(VulkanQwen3MoeHybridTransformerModel)],
+        [typeof(VulkanInkling2TransformerModel)],   // its own uploader (VulkanInkling2LoraAdapter); see Inkling2VulkanLoraTests.Uploader_StagesEveryAdmittedSite_NoNameFilter
     ];
 
     /// <summary>Reads a host's declared site names, name predicate and uploader contract (internal statics).</summary>
