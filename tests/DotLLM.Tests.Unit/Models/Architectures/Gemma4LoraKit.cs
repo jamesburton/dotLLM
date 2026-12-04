@@ -27,9 +27,19 @@ public static class Gemma4LoraKit
     /// <param name="Layers">Layers to adapt (null = all).</param>
     /// <param name="Attention">Include q/k/v/o.</param>
     /// <param name="Ffn">Include the dense gate/up/down.</param>
-    public sealed record Spec(int Rank = 4, float Alpha = 16f, int Seed = 1, bool KOnVLessLayers = false, int[]? Layers = null, bool Attention = true, bool Ffn = true);
+    /// <param name="FactorsBf16">Round the (F16-exact) factors to BF16, round-to-nearest-even: the values a device that stores BF16 factors holds.</param>
+    public sealed record Spec(int Rank = 4, float Alpha = 16f, int Seed = 1, bool KOnVLessLayers = false, int[]? Layers = null, bool Attention = true, bool Ffn = true, bool FactorsBf16 = false);
 
     private static float F16(float v) => (float)(Half)v;
+
+    /// <summary>Round-to-nearest-even to BF16 (the 16 high bits of the F32), widened back to F32: how a GPU stores a BF16 stage-1 tmp or factor.</summary>
+    public static float Bf16(float v)
+    {
+        if (float.IsNaN(v)) return v;
+        uint bits = BitConverter.SingleToUInt32Bits(v);
+        bits = (bits + 0x7FFFu + ((bits >> 16) & 1u)) & 0xFFFF0000u;
+        return BitConverter.UInt32BitsToSingle(bits);
+    }
 
     /// <summary>The (inDim, outDim) of one site on one layer of <paramref name="cfg"/>.</summary>
     public static (int In, int Out) Dims(SyntheticGemma4Config cfg, int layer, string proj)
@@ -85,6 +95,11 @@ public static class Gemma4LoraKit
         var a = new float[outDim * spec.Rank];
         for (int i = 0; i < b.Length; i++) b[i] = F16((float)((rng.NextDouble() * 2 - 1) * 0.2));
         for (int i = 0; i < a.Length; i++) a[i] = F16((float)((rng.NextDouble() * 2 - 1) * 0.2));
+        if (spec.FactorsBf16)
+        {
+            for (int i = 0; i < b.Length; i++) b[i] = Bf16(b[i]);
+            for (int i = 0; i < a.Length; i++) a[i] = Bf16(a[i]);
+        }
         return (a, b);
     }
 
@@ -127,7 +142,7 @@ public static class Gemma4LoraKit
     }
 
     /// <summary>The checkpoint with <paramref name="spec"/>'s adapter merged into its F32 weights: <c>W[o, k] += alpha/rank * sum_r A[o, r] * B[r, k]</c>.</summary>
-    public static byte[] BuildMerged(SyntheticGemma4Config cfg, bool diffusion, uint seed, Spec spec)
+    public static byte[] BuildMerged(SyntheticGemma4Config cfg, bool diffusion, uint seed, Spec spec, bool roundWeightsF16 = false)
     {
         var sites = new HashSet<(int, string)>(Sites(cfg, spec));
         float scale = spec.Alpha / spec.Rank;
@@ -143,8 +158,35 @@ public static class Gemma4LoraKit
                     if (ao == 0f) continue;
                     for (int k = 0; k < inK; k++) m[(long)o * inK + k] += ao * b[r * inK + k];
                 }
+            if (roundWeightsF16) for (int i = 0; i < m.Length; i++) m[i] = F16(m[i]);   // what a device that stores F16 weights holds
             return m;
         });
+    }
+
+    /// <summary>
+    /// The CPU model on <paramref name="path"/> under <paramref name="adapter"/>, returning the LAST row for an autoregressive forward and every row for a diffusion Hybrid(5) forward.
+    /// <paramref name="bf16Tmp"/> rounds the LoRA stage-1 <c>tmp[rows, rank]</c> to BF16 (round-to-nearest-even) exactly where a GPU stores it, so the result PREDICTS the device's default
+    /// (BF16-tmp) output from the F32 reference.
+    /// </summary>
+    public static float[] CpuRun(string path, DotLLM.Core.Lora.ILoraAdapter? adapter, bool diffusion, int[] tok, int[] pos, bool bf16Tmp = false)
+    {
+        var (model, gguf, cfg) = DotLLM.Models.ModelLoader.LoadFromGguf(path, DotLLM.Core.Configuration.ThreadingConfig.SingleThreaded);
+        using (gguf) using (model)
+        {
+            DotLLM.Cpu.Kernels.LoraDelta.TestStage1Hook = bf16Tmp ? span => { for (int i = 0; i < span.Length; i++) span[i] = Bf16(span[i]); } : null;
+            try
+            {
+                if (!diffusion)
+                {
+                    using ITensor t = model.Forward(tok, pos, -1, null, adapter, DotLLM.Core.Attention.AttentionMaskSpec.Causal);
+                    return Flat(t)[^cfg.VocabSize..];
+                }
+                model.SetDiffusionSelfCond(ReadOnlySpan<float>.Empty, 0, scUse: 0f);
+                using ITensor d = model.Forward(tok, pos, -1, null, adapter, DotLLM.Core.Attention.AttentionMaskSpec.Hybrid(5));
+                return Flat(d);
+            }
+            finally { DotLLM.Cpu.Kernels.LoraDelta.TestStage1Hook = null; }
+        }
     }
 
     /// <summary>Copies the logits tensor into a flat array.</summary>

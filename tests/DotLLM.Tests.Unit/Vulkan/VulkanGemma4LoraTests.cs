@@ -17,7 +17,10 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// <c>RecordGemma4Ffn</c> / the dense-only FFN, F16 factors through the <c>lora_delta_*_w16</c> two-dispatch kernel (rank above the fused cap keeps F32 factors and the unfused chain).
 /// Oracles: the adapter MERGED into the F32 weights of an identical Vulkan model (tight: same kernels, only the delta differs) and the CPU model under the same adapter (looser:
 /// accumulation order and routing). Fixtures are non-square and have two layers of each kind (<see cref="Kit"/>); every adapter factor is already F16-representable, so the device
-/// holds exactly the oracle's values. Mutants (skip all, skip attention, skip FFN, wrong layer, dropped scale) must each fall outside the tight bound by a wide margin.
+/// holds exactly the oracle's values. Since #2142 the stage-1 tmp is BF16 by default, and BF16 tmp / BF16 factors move the Gemma 4 logits by a few percent of the adapter's effect (the attention
+/// sites amplify a relative 2^-9 rounding through QK-norm and a sharp softmax). That shift is PREDICTED on the CPU (the round-to-nearest-even emulation of
+/// <c>Gemma4LoraBf16PredictionCpuTests</c>) and asserted: the tight comparisons pin an F32 tmp, and each BF16 arm is asserted against the CPU emulation of the same rounding and against the F16 /
+/// F32-tmp run with a margin of 3x the predicted shift. Mutants (skip all, skip attention, skip FFN, wrong layer, dropped scale) must each fall outside the tight bound by a wide margin.
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection("VulkanKernels")]
@@ -69,6 +72,7 @@ public sealed class VulkanGemma4LoraTests : IDisposable
         using var gguf = GgufFile.Open(path);
         var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
         using var model = VulkanTransformerModel.LoadFromGguf(gguf, cfg, spv);
+        model.LoraTmpBf16Override = false;   // the tight comparisons pin an F32 stage-1 tmp; a test opts into BF16 inside its body
         return body(model);
     }
 
@@ -113,7 +117,45 @@ public sealed class VulkanGemma4LoraTests : IDisposable
         AssertCpuClose(cpuBase, vkBase, 0f, what + " (base, no adapter)");   // the fixture is stable across backends, so the adapter parity measures the delta
         Assert.True(vsMerged <= Bound(effect), $"{what}: Vulkan adapter vs the adapter merged into F32 weights differ by {vsMerged:E3} > {Bound(effect):E3} (effect {effect:E3})");
         AssertCpuClose(cpuAd, vkAd, effect, what + " (adapter, vs CPU)");
+        if (expectFormat == VulkanLoraAdapter.FactorFormat.F16) AssertReducedPrecisionArms(basePath, spv, cfg, diffusion, spec, adapter, vkBase, vkAd, cpuBase, effect, what);
         return (vkBase, vkAd, vkMerged, effect);
+    }
+
+    private static bool Has16BitStorage()
+    {
+        using var probe = VulkanDevice.Create();
+        return probe.NumericFeatures.StorageBuffer16BitAccess;
+    }
+
+    /// <summary>
+    /// The BF16 stage-1 tmp (the default since #2142; needs storageBuffer16BitAccess) and BF16 factors, each asserted against the CPU emulation of the same rounding (tight: only accumulation order
+    /// differs) and against the F16-factor / F32-tmp run with a margin of 3x the predicted shift (k = 3: the rounding realisation differs slightly by summation order). Both must differ from the reference,
+    /// else the switch is not live. The scale (alpha / rank = 4) is a power of two, so folding it into B before narrowing is exact.
+    /// </summary>
+    private void AssertReducedPrecisionArms(string basePath, string spv, SyntheticGemma4Config cfg, bool diffusion, Kit.Spec spec, LoraAdapter adapter, float[] vkBase, float[] vkAd, float[] cpuBase, float effect, string what)
+    {
+        float baseNoise = Kit.MaxDiff(vkBase, cpuBase);
+        float tight = MergeFloor + 3 * baseNoise + 0.02f * effect;
+        float[] cpuF32 = Kit.CpuRun(basePath, adapter, diffusion, Tok, Pos);
+        float[] cpuEmuTmp = Kit.CpuRun(basePath, adapter, diffusion, Tok, Pos, bf16Tmp: true);
+        using var adapterBf16 = Kit.BuildAdapter("vk-g4-bf16f-" + what, cfg, spec with { FactorsBf16 = true });
+        float[] cpuEmuFac = Kit.CpuRun(basePath, adapterBf16, diffusion, Tok, Pos);
+        float pTmp = Kit.MaxDiff(cpuF32, cpuEmuTmp), pFac = Kit.MaxDiff(cpuF32, cpuEmuFac);
+
+        float[] vkFac = Vk(basePath, spv, m => { m.LoraFactorFormatOverride = VulkanLoraAdapter.FactorFormat.BF16; var r = Forward(m, adapter, diffusion); Assert.Equal(VulkanLoraAdapter.FactorFormat.BF16, m.LastLoraFormat); return r; });
+        float facVsEmu = Kit.MaxDiff(vkFac, cpuEmuFac), facVsF16 = Kit.MaxDiff(vkFac, vkAd);
+        _out.WriteLine($"{what} BF16 factors: predicted shift {pFac:E3} ({pFac / effect:P2} of effect)  vulkan-vs-cpu-emulated={facVsEmu:E3} (bound {tight:E3})  vulkan-vs-f16-factors={facVsF16:E3} (margin 3x = {3 * pFac + MergeFloor:E3})");
+        Assert.True(facVsEmu <= tight, $"{what}: BF16 factors on Vulkan vs the CPU BF16-factor emulation {facVsEmu:E3} > {tight:E3}");
+        Assert.True(facVsF16 <= 3 * pFac + MergeFloor, $"{what}: BF16 vs F16 factors moved the logits by {facVsF16:E3} > 3 x predicted {pFac:E3}");
+        Assert.True(facVsF16 > 0f, $"{what}: the BF16-factor arm must differ from F16");
+
+        if (!Has16BitStorage()) { _out.WriteLine($"{what}: no storageBuffer16BitAccess, BF16 tmp arm skipped"); return; }
+        float[] vkTmp = Vk(basePath, spv, m => { m.LoraTmpBf16Override = true; return Forward(m, adapter, diffusion); });
+        float tmpVsEmu = Kit.MaxDiff(vkTmp, cpuEmuTmp), tmpVsF32 = Kit.MaxDiff(vkTmp, vkAd);
+        _out.WriteLine($"{what} BF16 tmp: predicted shift {pTmp:E3} ({pTmp / effect:P2} of effect)  vulkan-vs-cpu-emulated={tmpVsEmu:E3} (bound {tight:E3})  vulkan-vs-f32-tmp={tmpVsF32:E3} (margin 3x = {3 * pTmp + MergeFloor:E3})");
+        Assert.True(tmpVsEmu <= tight, $"{what}: BF16 tmp on Vulkan vs the CPU BF16-tmp emulation {tmpVsEmu:E3} > {tight:E3}");
+        Assert.True(tmpVsF32 <= 3 * pTmp + MergeFloor, $"{what}: BF16 vs F32 tmp moved the logits by {tmpVsF32:E3} > 3 x predicted {pTmp:E3}");
+        Assert.True(tmpVsF32 > 0f, $"{what}: the BF16-tmp arm must differ from the F32 arm");
     }
 
     // ─────────────────────────────────── Gemma 4 (26B-shaped, MoE) ───────────────────────────────────
@@ -201,7 +243,7 @@ public sealed class VulkanGemma4LoraTests : IDisposable
         Compare(Kit.MoeCfg, false, new Kit.Spec(Rank: 1, Alpha: 3f, Seed: 9), spv, "gemma4-moe-rank1");
     }
 
-    /// <summary>Control arms: F32 factors on the same sites (the dense host's historical storage) match the merged weights, and the opt-in BF16 stage-1 tmp stays within its (looser) fraction of the effect.</summary>
+    /// <summary>Control arm: F32 factors on the same sites (the dense host's historical storage) match the merged weights. The BF16 factor / tmp arms are asserted against the CPU prediction in <c>Compare</c>.</summary>
     [SkippableFact]
     public void Gemma4Moe_FactorAndTmpControls_StayWithinTheirBounds()
     {
@@ -219,22 +261,6 @@ public sealed class VulkanGemma4LoraTests : IDisposable
         Assert.Equal(VulkanLoraAdapter.FactorFormat.F32, f32);
         Assert.True(Kit.MaxDiff(a32, vkMerged) <= Bound(effect), $"F32-factor control: {Kit.MaxDiff(a32, vkMerged):E3}");
 
-        var bf = default(VulkanLoraAdapter.FactorFormat?);
-        float[] abf = Vk(basePath, spv, m => { m.LoraFactorFormatOverride = VulkanLoraAdapter.FactorFormat.BF16; var r = Forward(m, adapter, false); bf = m.LastLoraFormat; return r; });
-        Assert.Equal(VulkanLoraAdapter.FactorFormat.BF16, bf);
-        // BF16 FACTORS narrow the (F16-exact) factors again: 8 mantissa bits, a bound of 3% of the effect.
-        float dbf = Kit.MaxDiff(abf, vkMerged);
-        _out.WriteLine($"BF16 factors: {dbf:E3} (bound {Bound(effect, Bf16EffectFrac):E3})");
-        // Measured on the runner: 4.3e-2 against an effect of ~0.7 (about 6%), versus 2.9e-4 for F16 factors: BF16 keeps 7 mantissa bits to F16's 10 (8x coarser) and the deltas compound across 8 layers
-        // and the q/k norms. A control arm, not a production default, so it is bounded at 10% of the effect (a skipped or mis-scaled site is >= 70%).
-        Assert.True(dbf <= 0.10f * effect, $"BF16 factors: {dbf:E3} > {0.10f * effect:E3}");
-
-        using (var probe = VulkanDevice.Create())
-            Skip.IfNot(probe.NumericFeatures.StorageBuffer16BitAccess, "no storageBuffer16BitAccess: BF16 stage-1 tmp is not available");
-        float[] tmp16 = Vk(basePath, spv, m => { m.LoraTmpBf16Override = true; return Forward(m, adapter, false); });
-        float dt = Kit.MaxDiff(tmp16, vkMerged);
-        _out.WriteLine($"BF16 stage-1 tmp: {dt:E3} (bound {0.05f * effect:E3})");
-        Assert.True(dt <= 0.05f * effect, $"BF16 tmp: {dt:E3} > {0.05f * effect:E3}");   // only the stage-1 sum is rounded (BF16 factors above were ~6%), so tighter than that arm
     }
 
     // ─────────────────────────────────── dense-PLE (E2B/E4B-shaped), shared KV ───────────────────────────────────

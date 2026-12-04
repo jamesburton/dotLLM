@@ -15,9 +15,10 @@ namespace DotLLM.Tests.Unit.Cuda;
 /// <summary>
 /// Runtime LoRA on the CUDA Gemma 4 / DiffusionGemma forward (#2159): q/k/v/o and the dense (shared) gate/up/down after the base GEMM of the F32 forward, F16 factors through the fused
 /// <c>lora_delta_f16</c> kernel (F32 accumulate, any rank). Oracles: the CPU model under the same adapter, and the adapter MERGED into the F32 weights of an identical CUDA model (the
-/// merged weights are narrowed to F16 on upload, so that arm carries the F16 weight rounding and is bounded by the measured base-model drift). The bounds are adaptive: a multiple of the
-/// measured CUDA-vs-CPU drift of the BASE model plus a fraction of the adapter's effect, so they follow the fixture instead of a guessed constant. Mutants (skip all, wrong layer, dropped scale,
-/// skip) must each clear 5% of the effect. <b>Build-verified only on the dev host (no NVIDIA GPU); these classes run on the RTX 3060 runner.</b>
+/// merged weights are narrowed to F16 on upload). Since #2142 the stage-1 tmp is BF16 by default, which moves the Gemma 4 logits by a few percent of the adapter's effect (the attention sites
+/// amplify a relative 2^-9 rounding through QK-norm and a sharp softmax): that shift is PREDICTED on the CPU (<c>Gemma4LoraBf16PredictionCpuTests</c>, the BF16 round-to-nearest-even of tmp at the
+/// kernel's store point) and asserted, never absorbed into a bound. The tight comparisons pin an F32 tmp; the BF16 default is asserted against the CPU emulation of BF16 and against the F32
+/// run with a stated margin (3x the predicted shift). Bounds: a floor plus 3x the measured CUDA-vs-CPU drift of the BASE model plus a fraction of the effect. Mutants must each clear 5% of the effect. <b>Build-verified only on the dev host (no NVIDIA GPU); these classes run on the RTX 3060 runner.</b>
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection(CudaCollection.Name)]
@@ -67,6 +68,7 @@ public sealed class CudaGemma4LoraTests : IDisposable
     private static float[] CuRun(string path, ILoraAdapter? adapter, Action<CudaTransformerModel>? configure = null, int[]? ids = null, int[]? pos = null)
         => Cu(path, m =>
         {
+            m.Gemma4LoraTmpBf16Override = false;   // the tight comparisons pin an F32 stage-1 tmp; a test opts into BF16 through configure
             configure?.Invoke(m);
             using ITensor t = m.Forward(ids ?? Tok, pos ?? Pos, -1, null, adapter);
             return Last(Kit.Flat(t), m.Config.VocabSize);
@@ -77,16 +79,26 @@ public sealed class CudaGemma4LoraTests : IDisposable
     private Arms Compare(SyntheticGemma4Config cfg, bool diffusion, Kit.Spec spec, string what)
     {
         string basePath = Write(Build(cfg, diffusion)), mergedPath = Write(Kit.BuildMerged(cfg, diffusion, Seed, spec));
+        string mergedF16Path = Write(Kit.BuildMerged(cfg, diffusion, Seed, spec, roundWeightsF16: true));
         using var adapter = Kit.BuildAdapter("cu-g4-" + what, cfg, spec);
         float[] cuBase = CuRun(basePath, null), cuAd = CuRun(basePath, adapter), cuMerged = CuRun(mergedPath, null);
+        float[] cuAdBf16 = CuRun(basePath, adapter, m => m.Gemma4LoraTmpBf16Override = true);
         float[] cpuBase = Cpu(basePath, null, Tok, Pos), cpuAd = Cpu(basePath, adapter, Tok, Pos);
+        float[] cpuEmuBf16 = Kit.CpuRun(basePath, adapter, false, Tok, Pos, bf16Tmp: true);   // CPU with the stage-1 tmp rounded to BF16 (RNE): the prediction
+        float[] cpuMergedF16 = Kit.CpuRun(mergedF16Path, null, false, Tok, Pos);              // CPU with the merged weights narrowed to F16: the merged-oracle prediction
         float effect = Kit.MaxDiff(cuBase, cuAd), drift = Kit.MaxDiff(cuBase, cpuBase);
         float bound = Floor + DriftMult * drift + EffectFrac * effect;
+        float pTmp = Kit.MaxDiff(cpuAd, cpuEmuBf16), pW = Kit.MaxDiff(cpuAd, cpuMergedF16);
         float vsCpu = Kit.MaxDiff(cuAd, cpuAd), vsMerged = Kit.MaxDiff(cuAd, cuMerged);
-        _out.WriteLine($"{what}: effect={effect:E3} base-drift(cuda vs cpu)={drift:E3} adapter-vs-cpu={vsCpu:E3} adapter-vs-merged={vsMerged:E3} bound={bound:E3}");
+        float bfVsEmu = Kit.MaxDiff(cuAdBf16, cpuEmuBf16), bfVsF32 = Kit.MaxDiff(cuAdBf16, cuAd);
+        _out.WriteLine($"{what}: effect={effect:E3} base-drift(cuda vs cpu)={drift:E3} bound={bound:E3} | F32 tmp: vs-cpu={vsCpu:E3} vs-merged={vsMerged:E3} (merged bound {bound + 2 * pW:E3}, predicted F16-weight shift {pW:E3}) "
+            + $"| BF16 tmp: vs-cpu-emulated-bf16={bfVsEmu:E3} vs-cuda-f32={bfVsF32:E3} (predicted BF16-tmp shift {pTmp:E3} = {pTmp / effect:P2} of effect; margin 3x = {3 * pTmp + Floor:E3}) vs-cpu-f32={Kit.MaxDiff(cuAdBf16, cpuAd):E3}");
         Assert.True(effect > EffectMin, $"{what}: the adapter must visibly move the CUDA logits ({effect:E3})");
-        Assert.True(vsCpu <= bound, $"{what}: CUDA adapter vs CPU adapter {vsCpu:E3} > {bound:E3}");
-        Assert.True(vsMerged <= bound, $"{what}: CUDA adapter vs merged weights {vsMerged:E3} > {bound:E3}");
+        Assert.True(vsCpu <= bound, $"{what}: CUDA adapter (F32 tmp) vs CPU adapter {vsCpu:E3} > {bound:E3}");
+        Assert.True(vsMerged <= bound + 2 * pW, $"{what}: CUDA adapter (F32 tmp) vs merged weights {vsMerged:E3} > {bound + 2 * pW:E3} (predicted F16 weight shift {pW:E3})");
+        Assert.True(bfVsEmu <= bound, $"{what}: CUDA BF16-tmp adapter vs the CPU BF16-tmp emulation {bfVsEmu:E3} > {bound:E3}: the shift is not the predicted rounding");
+        Assert.True(bfVsF32 <= 3 * pTmp + Floor, $"{what}: BF16 vs F32 tmp on CUDA moved the logits by {bfVsF32:E3} > 3 x predicted {pTmp:E3}");
+        Assert.True(bfVsF32 > 0f, $"{what}: the BF16 tmp arm must differ from the F32 arm, else the override is not live");
         return new Arms(cuBase, cuAd, cuMerged, cpuBase, cpuAd, effect, drift, bound);
     }
 
@@ -169,22 +181,6 @@ public sealed class CudaGemma4LoraTests : IDisposable
         Assert.True(Kit.MaxDiff(cuAd, cpuAd) <= bound);
     }
 
-    /// <summary>The opt-in BF16 stage-1 tmp (DOTLLM_LORA_TMP=bf16) stays within a looser fraction of the effect.</summary>
-    [SkippableFact]
-    public void Gemma4Moe_Bf16Tmp_StaysWithinItsBound()
-    {
-        Skip.IfNot(Cuda(), "No CUDA GPU");
-        var cfg = Kit.MoeCfg;
-        var spec = new Kit.Spec();
-        var a = Compare(cfg, false, spec, "cuda-gemma4-moe-tmp");
-        string basePath = Write(Build(cfg, false));
-        using var adapter = Kit.BuildAdapter("cu-g4-bf", cfg, spec);
-        float d = Kit.MaxDiff(CuRun(basePath, adapter, m => m.Gemma4LoraTmpBf16Override = true), a.CpuAd);
-        float bar = Floor + DriftMult * a.Drift + 0.03f * a.Effect;
-        _out.WriteLine($"BF16 tmp vs cpu: {d:E3} (bound {bar:E3})");
-        Assert.True(d <= bar);
-    }
-
     /// <summary>The dense-PLE tower (shared-KV layers carry no k/v sites), cacheless and through the FP16 KV cache (prefill then decode).</summary>
     [SkippableFact]
     public void Gemma4DensePleSharedKv_AllSites_MatchCpu_Cacheless_AndCachedDecode()
@@ -197,6 +193,7 @@ public sealed class CudaGemma4LoraTests : IDisposable
         using var adapter = Kit.BuildAdapter("cu-g4-kv", cfg, spec);
         float[] cached = Cu(basePath, m =>
         {
+            m.Gemma4LoraTmpBf16Override = false;
             using var kv = m.CreateKvCache(maxSeqLen: 16);
             int last = Tok.Length - 1;
             using (m.Forward(Tok.AsSpan(0, last), Pos.AsSpan(0, last), -1, kv, adapter)) { }
