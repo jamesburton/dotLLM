@@ -423,6 +423,45 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         Assert.Contains("DoRA", ex.Message);
     }
 
+    /// <summary>Upload-time failures are admission-time refusals (no device needed): a factor outside F16 after the alpha / rank fold, and a layer slab over the storage-buffer range.</summary>
+    [Fact]
+    public void Admit_RefusesF16OverflowAndOversizedSlabs_ByName_BeforeAnyDeviceWork()
+    {
+        using var big = Inkling2LoraFixture.BuildAdapter("big", [(2, "q_proj")], 5, alpha: 5e6f);   // scale 1e6: B * 1e6 leaves the F16 range
+        var ex = Assert.Throws<LoraNotSupportedException>(() => VulkanInkling2LoraAdapter.Admit(big, VulkanLoraAdapter.FactorFormat.F16, Inkling2LoraFixture.NumLayers, uint.MaxValue));
+        Assert.Contains("layer 2 'q_proj'", ex.Message);
+        Assert.Contains("F16", ex.Message);
+        VulkanInkling2LoraAdapter.Admit(big, VulkanLoraAdapter.FactorFormat.BF16, Inkling2LoraFixture.NumLayers, uint.MaxValue);   // BF16 holds it
+
+        using var all = Inkling2LoraFixture.BuildAdapter("all", Inkling2LoraFixture.AllSites(), 5, Alpha);
+        VulkanInkling2LoraAdapter.Admit(all, VulkanLoraAdapter.FactorFormat.F16, Inkling2LoraFixture.NumLayers, uint.MaxValue);
+        var over = Assert.Throws<LoraNotSupportedException>(() => VulkanInkling2LoraAdapter.Admit(all, VulkanLoraAdapter.FactorFormat.F16, Inkling2LoraFixture.NumLayers, 4096));
+        Assert.Contains("layer 0", over.Message);
+        Assert.Contains("storage-buffer range", over.Message);
+    }
+
+    /// <summary>A bad <c>DOTLLM_VK_LORA_FACTORS</c> is an admission refusal (<see cref="LoraNotSupportedException"/>) before the sequence moves; the adapter's device bytes are counted.</summary>
+    [SkippableFact]
+    public void BadFactorEnvironment_IsRefusedAtAdmission_AndAdapterBytesAreCounted()
+    {
+        var m = Vk(Fx(grid: false), Opt(Inkling2ActFormat.F16));
+        using var adapter = Inkling2LoraFixture.BuildAdapter("e", Inkling2LoraFixture.AllSites(), 5, Alpha);
+        string? old = Environment.GetEnvironmentVariable("DOTLLM_VK_LORA_FACTORS");
+        Environment.SetEnvironmentVariable("DOTLLM_VK_LORA_FACTORS", "f8");
+        try
+        {
+            var ex = Assert.Throws<LoraNotSupportedException>(() => ((IModel)m).Forward(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, null, adapter));
+            Assert.Contains("DOTLLM_VK_LORA_FACTORS", ex.Message);
+            Assert.Equal(0, m.Length);
+        }
+        finally { Environment.SetEnvironmentVariable("DOTLLM_VK_LORA_FACTORS", old); }
+        long before = m.ComputeMemoryBytes;
+        VkRun(m, adapter);
+        long added = m.ComputeMemoryBytes - before;
+        _output.WriteLine($"adapter device bytes {m.LastLoraDeviceBytes}, compute bytes grew by {added}");
+        Assert.True(m.LastLoraDeviceBytes > 0 && added >= m.LastLoraDeviceBytes, $"the adapter's {m.LastLoraDeviceBytes} device bytes are not counted (grew by {added})");
+    }
+
     internal static LoraAdapter DoraAdapter()
     {
         var a = new LoraAdapter("dora", 2, 2f, ["q_proj"]);

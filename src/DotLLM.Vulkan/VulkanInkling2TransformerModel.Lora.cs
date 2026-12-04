@@ -28,6 +28,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     public bool SupportsImageLora => true;
 
     private ILoraAdapter? _loraValidated;
+    private VulkanLoraAdapter.FactorFormat _loraValidatedFormat;
     private VulkanInkling2LoraAdapter? _loraCached;
     private VulkanInkling2LoraAdapter? _lora;   // the adapter of the forward in flight
     private VulkanDevice.Buffer? _loraTmp;
@@ -83,11 +84,25 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
 
     /// <inheritdoc/>
     /// <remarks>Whole-adapter admission before any device work (<see cref="Inkling2Lora.Validate"/>); there is no rank or site-count limit.</remarks>
+    /// <remarks>
+    /// Also admits what the upload would otherwise only discover at the first forward (#2143), each as <see cref="LoraNotSupportedException"/>: a bad <c>DOTLLM_VK_LORA_FACTORS</c> /
+    /// <c>DOTLLM_LORA_TMP</c>, a factor value outside the F16 storage range, a layer slab over the device's storage-buffer range (<see cref="VulkanInkling2LoraAdapter.Admit"/>).
+    /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        if (ReferenceEquals(adapter, _loraValidated)) return;
+        LoraDora.RequireNone(adapter, nameof(VulkanInkling2TransformerModel));   // first, before the cache: DoRA is not additive
+        VulkanLoraAdapter.FactorFormat format;
+        try
+        {
+            format = FactorFormatOverride ?? VulkanLoraAdapter.FormatFromEnvironment();
+            if (format != VulkanLoraAdapter.FactorFormat.F32 && LoraTmpBf16Override is null) s_tmpBf16Env ??= ParseTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
+        }
+        catch (ArgumentException e) { throw new LoraNotSupportedException($"LoRA '{adapter.Name}': {e.Message}"); }
+        if (ReferenceEquals(adapter, _loraValidated) && format == _loraValidatedFormat) return;
         Inkling2Lora.Validate(adapter, Config, nameof(VulkanInkling2TransformerModel));
+        VulkanInkling2LoraAdapter.Admit(adapter, format, _nPhys, VulkanInkling2LoraAdapter.SlabRange(_device));
         _loraValidated = adapter;
+        _loraValidatedFormat = format;
     }
 
     /// <inheritdoc/>
@@ -118,23 +133,25 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     private void BeginLora(ILoraAdapter adapter)
     {
         RequireAdapterAcceptable(adapter);
-        var wanted = FactorFormatOverride ?? VulkanLoraAdapter.FormatFromEnvironment();
+        var wanted = _loraValidatedFormat;   // admitted (and parsed) by RequireAdapterAcceptable just above
         if (!ReferenceEquals(_loraCached?.Source, adapter) || _loraCached!.Format != wanted)
         {
             // A forward is synchronous (the submission is waited on before it returns), so nothing in flight still reads the previous adapter's buffers.
-            _loraCached?.Dispose();
+            if (_loraCached is { } old) { _deviceBytes -= old.DeviceBytes; old.Dispose(); }
             _loraCached = null;
             foreach (var k in _kernels.Values)
                 if (k.Name.StartsWith("inkling2_lora_", StringComparison.Ordinal)) k.InvalidateDescriptorCache();   // a recycled buffer handle must not bind a stale set
             _loraCached = VulkanInkling2LoraAdapter.Upload(_device, adapter, wanted, _nPhys, _experts);
+            _deviceBytes += _loraCached.DeviceBytes;
         }
         var vk = _loraCached!;
         long rows = (long)_chunk * Math.Max(1, _topk);
         long need = rows * vk.Rank * TmpElemBytes;   // bytes: the element size follows the tmp mode
         if (_loraTmp is null || _loraTmpElems < need)
         {
-            _loraTmp?.Dispose();
+            if (_loraTmp is { } oldTmp) { _deviceBytes -= oldTmp.Size; oldTmp.Dispose(); }
             _loraTmp = _device.AllocateDeviceLocal(Math.Max(16, need));
+            _deviceBytes += _loraTmp.Size;
             _loraTmpElems = need;
             foreach (var k in _kernels.Values)
                 if (k.Name.StartsWith("inkling2_lora_", StringComparison.Ordinal)) k.InvalidateDescriptorCache();
