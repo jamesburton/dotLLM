@@ -30,8 +30,13 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
     public bool SupportsRuntimeLora => true;
 
     /// <inheritdoc/>
-    /// <remarks>Whole-adapter admission before any prefill (#2167): every entry must be a site this model applies, on the right layer kind, with the base projection's shape.</remarks>
-    public void RequireAdapterAcceptable(ILoraAdapter adapter) => Lfm2Lora.Validate(adapter, Config);
+    /// <remarks>Whole-adapter admission before any prefill (#2167, #2143): every entry must be a site this model applies, on the right layer kind, with the base projection's shape, so a scheduler or server refuses an unappliable adapter at admission instead of failing the batch it joins.</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        try { Lfm2Lora.Validate(adapter, Config); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException and not LoraNotSupportedException)
+        { throw new LoraNotSupportedException(ex.Message); }
+    }
 
     private readonly GgufFile? _gguf;
     private readonly Lfm2Layer[] _layers;
