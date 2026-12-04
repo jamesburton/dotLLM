@@ -108,6 +108,36 @@ public sealed class VulkanLoraSiteContractTests
         Assert.Equal(new VulkanLoraAdapter.SiteContract("h", true).GetHashCode(), new VulkanLoraAdapter.SiteContract("h", true).GetHashCode());
     }
 
+    /// <summary>
+    /// #2219: the read-tracking seam itself, without a device. Reads are counted per key (own pairs by name, packed experts as <c>mlp.experts.*.{kind}</c>), an unread staged key
+    /// is reported, the staged set survives <c>Dispose</c> (hosts dispose their cache with the model before the test looks: the first GPU run saw "staged nothing"), and a
+    /// restart of the counters reports every key unread.
+    /// </summary>
+    [Fact]
+    public void ReadTracking_CountsLookups_ReportsUnreadKeys_AndSurvivesDispose()
+    {
+        using var src = new LoraAdapter("t", rank: 2, alpha: 2f, targetModules: ["q_proj"]);
+        var a = VulkanLoraAdapter.ForReadTrackingTest(src, [(0, "q_proj"), (1, "o_proj")], [(1, "up_proj")]);
+        a.TrackReads();
+        _ = a.Get(0, "q_proj");
+        _ = a.GetExperts(1, "up_proj");
+        Assert.Equal([(1, "o_proj")], a.UnreadKeys());
+        _ = a.Get(1, "o_proj");
+        Assert.Empty(a.UnreadKeys());
+        Assert.Equal(1, a.Reads[(1, VulkanLoraAdapter.PackedKeyPrefix + "up_proj")]);
+
+        a.Dispose();
+        Assert.Equal(3, a.StagedKeys.Count());
+        Assert.Empty(a.UnreadKeys());
+        a.TrackReads();
+        Assert.Equal(3, a.UnreadKeys().Count);
+
+        // Without tracking, Dispose keeps no snapshot (production pays nothing).
+        var b2 = VulkanLoraAdapter.ForReadTrackingTest(src, [(0, "q_proj")], []);
+        b2.Dispose();
+        Assert.Empty(b2.StagedKeys);
+    }
+
     [Fact]
     public void RegionScopedEntry_IsRefused_NamingTheSiteAndTheHost()
     {

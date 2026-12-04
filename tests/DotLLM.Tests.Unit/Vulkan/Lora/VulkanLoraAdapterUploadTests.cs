@@ -137,7 +137,8 @@ public sealed class VulkanLoraAdapterUploadTests
         adapter.AddLayerWeights(0, "mlp.experts.0.gate_proj",
             new LoraLayerWeights(AHandle: a3, BHandle: b3, InputDim: inputDim, OutputDim: outputDim));
 
-        // Unknown name — must be ignored by upload.
+        // Unknown name: staged too since #2215 / #2216 (the uploader has no allow-list; the old one silently dropped admitted sites it did not list). Which sites run is the
+        // host's admission, which refuses a name it cannot apply.
         nint b4 = LoraAdapter.AllocAligned((long)rank * inputDim);
         nint a4 = LoraAdapter.AllocAligned((long)outputDim * rank);
         new Span<float>((void*)b4, rank * inputDim).Clear();
@@ -151,7 +152,7 @@ public sealed class VulkanLoraAdapterUploadTests
         Assert.NotNull(vkLora.Get(0, "q_proj"));
         Assert.NotNull(vkLora.Get(0, "q_a_proj"));
         Assert.NotNull(vkLora.Get(0, "mlp.experts.0.gate_proj"));
-        Assert.Null(vkLora.Get(0, "not_a_projection"));
+        Assert.NotNull(vkLora.Get(0, "not_a_projection"));
     }
 
     /// <summary>

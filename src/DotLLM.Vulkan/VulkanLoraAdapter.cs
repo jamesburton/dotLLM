@@ -253,7 +253,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
     public readonly record struct PackedExperts(VulkanDevice.Buffer B, VulkanDevice.Buffer A, VulkanDevice.Buffer SlotOf, int InputDim, int OutputDim, int Rank, int NumExperts, int Slots) : IDisposable
     {
         /// <inheritdoc/>
-        public void Dispose() { B.Dispose(); A.Dispose(); SlotOf.Dispose(); }
+        public void Dispose() { B?.Dispose(); A?.Dispose(); SlotOf?.Dispose(); }   // null only in the device-free read-tracking test double
     }
 
     private Dictionary<(int Layer, string Kind), PackedExperts> _packed = new();
@@ -280,8 +280,24 @@ internal sealed class VulkanLoraAdapter : IDisposable
 
     private void CountRead((int, string) key) { _reads!.TryGetValue(key, out int n); _reads[key] = n + 1; }
 
-    /// <summary>Every staged key: own-pair sites by name, packed expert groups as <c>mlp.experts.*.{kind}</c>.</summary>
-    internal IEnumerable<(int Layer, string Proj)> StagedKeys => _layers.Keys.Concat(_packed.Keys.Select(k => (k.Layer, PackedKeyPrefix + k.Kind)));
+    /// <summary>
+    /// Every staged key: own-pair sites by name, packed expert groups as <c>mlp.experts.*.{kind}</c>. After <see cref="Dispose"/> (a host disposes its cache with the
+    /// model, before a test can look) this is the snapshot taken at disposal when read tracking was on; the first GPU run of #2219 read the cleared live maps instead
+    /// and saw nothing staged.
+    /// </summary>
+    internal IEnumerable<(int Layer, string Proj)> StagedKeys
+        => _stagedAtDispose ?? _layers.Keys.Concat(_packed.Keys.Select(k => (k.Layer, PackedKeyPrefix + k.Kind)));
+
+    private List<(int Layer, string Proj)>? _stagedAtDispose;
+
+    /// <summary>Device-free test double for the read-tracking seam: an adapter "staging" <paramref name="sites"/> and packed <paramref name="packedKinds"/> with no buffers.</summary>
+    internal static VulkanLoraAdapter ForReadTrackingTest(ILoraAdapter source, IEnumerable<(int Layer, string Proj)> sites, IEnumerable<(int Layer, string Kind)> packedKinds)
+    {
+        var layers = sites.ToDictionary(k => k, _ => default(LayerBuffers));
+        var made = new VulkanLoraAdapter(source, source.Rank, 1f, 0, layers);
+        foreach (var k in packedKinds) made._packed[k] = default;
+        return made;
+    }
 
     /// <summary>Staged keys no lookup has read since <see cref="TrackReads"/>: an admitted, uploaded site the forward never applied (#2219). Requires <see cref="TrackReads"/>.</summary>
     internal List<(int Layer, string Proj)> UnreadKeys()
@@ -599,10 +615,11 @@ internal sealed class VulkanLoraAdapter : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        if (_reads is not null) _stagedAtDispose = StagedKeys.ToList();   // #2219 test seam: keep what was staged for the post-forward check
         foreach (var lb in _layers.Values)
         {
-            lb.B.Dispose();
-            lb.A.Dispose();
+            lb.B?.Dispose();   // null only in the device-free read-tracking test double
+            lb.A?.Dispose();
         }
         _layers.Clear();
         foreach (var pe in _packed.Values) pe.Dispose();
