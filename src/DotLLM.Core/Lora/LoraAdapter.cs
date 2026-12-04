@@ -320,10 +320,16 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                 ok = cfg.Moe is { HasSharedExpertGate: true } && w.InputDim == cfg.HiddenSize && w.OutputDim == 1;
                 return true;
             case "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj":
-                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: 1 } sg && w.InputDim == cfg.HiddenSize && w.OutputDim == sg.SharedExpertIntermediateSize;
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: > 0 } sg && w.InputDim == cfg.HiddenSize && w.OutputDim == sg.SharedExpertIntermediateSize;
                 return true;
             case "mlp.shared_expert.down_proj":
-                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: 1 } sd && w.InputDim == sd.SharedExpertIntermediateSize && w.OutputDim == cfg.HiddenSize;
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: > 0 } sd && w.InputDim == sd.SharedExpertIntermediateSize && w.OutputDim == cfg.HiddenSize;
+                return true;
+            case "mlp.shared_experts.gate_proj" or "mlp.shared_experts.up_proj":   // #2143: ONE fused site. Width = the config's SharedExpertIntermediateSize when that is already the fused TOTAL (HF / GGUF DeepSeek: one fused MLP) or n * sI when it is per expert (indexed shared experts); the LOADED layer decides which, in each model's admission / kernel shape check
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: > 0 } fg && w.InputDim == cfg.HiddenSize && (w.OutputDim == fg.SharedExpertIntermediateSize || w.OutputDim == fg.NumSharedExperts * fg.SharedExpertIntermediateSize);
+                return true;
+            case "mlp.shared_experts.down_proj":
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: > 0 } fd && (w.InputDim == fd.SharedExpertIntermediateSize || w.InputDim == fd.NumSharedExperts * fd.SharedExpertIntermediateSize) && w.OutputDim == cfg.HiddenSize;
                 return true;
             default:
                 return false;
