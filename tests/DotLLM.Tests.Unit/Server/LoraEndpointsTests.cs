@@ -130,6 +130,31 @@ public sealed class LoraEndpointsTests
         Assert.Equal("present", adapter!.Name);
     }
 
+    /// <summary>
+    /// The adapter is admitted against the model the request was ADMITTED for (the view), not whichever is live by then (#2135): live state here has no model (it would accept
+    /// anything), the admitted view's model cannot apply adapters, so the request is refused with lora_not_supported, never run as that model's base.
+    /// </summary>
+    [Fact]
+    public void Resolve_WithAnAdmittedView_AdmitsAgainstTheAdmittedModel_NotTheLiveOne()
+    {
+        using var registry = new LoraAdapterRegistry((n, p) => NewSyntheticAdapter(n));
+        registry.Load("present", "p");
+        var state = NewState(registry);   // no live model
+        Assert.NotNull(LoraEndpoints.Resolve("present", state));
+        var view = new ServerState.ModelView("admitted", null, null, null, new NoLoraModel(), null, state.Options, null);
+        Assert.Throws<DotLLM.Core.Lora.LoraNotSupportedException>(() => LoraEndpoints.Resolve("present", state, view));
+    }
+
+    private sealed class NoLoraModel : DotLLM.Core.Models.IModel
+    {
+        public DotLLM.Core.Models.ModelConfig Config => throw new NotImplementedException();
+        public long ComputeMemoryBytes => 0;
+        public bool SupportsRuntimeLora => false;
+        public DotLLM.Core.Tensors.ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d) => throw new NotImplementedException();
+        public DotLLM.Core.Tensors.ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, DotLLM.Core.Attention.IKvCache? kv) => throw new NotImplementedException();
+        public void Dispose() { }
+    }
+
     [Fact]
     public void Resolve_NoRegistry_ThrowsForNonNullName()
     {

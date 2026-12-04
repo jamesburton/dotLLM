@@ -234,6 +234,24 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
             if (hybrid && !gdnLayer && proj == "q_proj")
                 return w.InputDim == baseConfig.HiddenSize && w.OutputDim == 2 * qOut;
 
+            // Qwen3.5 / 3.6 MoE hybrid FFN sites (#2143): shared expert, router, shared-expert gate vector.
+            if (baseConfig.Moe is { } moe)
+            {
+                int sharedInter = moe.SharedExpertIntermediateSize ?? 0;
+                switch (proj)
+                {
+                    case "mlp.shared_expert.gate_proj":
+                    case "mlp.shared_expert.up_proj":
+                        return sharedInter > 0 && w.InputDim == baseConfig.HiddenSize && w.OutputDim == sharedInter;
+                    case "mlp.shared_expert.down_proj":
+                        return sharedInter > 0 && w.InputDim == sharedInter && w.OutputDim == baseConfig.HiddenSize;
+                    case "mlp.gate":
+                        return w.InputDim == baseConfig.HiddenSize && w.OutputDim == moe.NumExperts;
+                    case "mlp.shared_expert_gate":
+                        return moe.HasSharedExpertGate && w.InputDim == baseConfig.HiddenSize && w.OutputDim == 1;
+                }
+            }
+
             // Validate the projection's input/output dimensions match the
             // base model's per-projection shape.
             switch (proj)
