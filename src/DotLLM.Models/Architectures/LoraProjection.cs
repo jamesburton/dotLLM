@@ -41,11 +41,19 @@ public static unsafe class LoraProjection
                              ComputeThreadPool? threadPool,
                              byte* preQuantX = null,
                              QuantizationType preQuantXType = QuantizationType.F32,
-                             LoraRegion region = LoraRegion.Any)
+                             LoraRegion region = LoraRegion.Any,
+                             bool allowDora = false)
     {
         if (adapter is null) return;
         var lora = adapter.GetLayerWeights(layer, projName, region);
         if (lora is not { } w) return;
+
+        // DoRA (#2171) is not additive: only a caller that applies the per-output scale g afterwards (TransformerModel.ApplyDoraScale) passes
+        // allowDora. Any other caller (e.g. the CPU layers of the CUDA partial-offload host) would run the adapter as plain LoRA: refuse.
+        if (w.HasMagnitude && !allowDora)
+            throw new LoraNotSupportedException(
+                $"LoRA adapter '{adapter.Name}' layer={layer} proj='{projName}' carries a DoRA magnitude vector and this host does not apply DoRA; "
+                + "it would silently run as plain LoRA.");
 
         // Defensive shape check — IsCompatible already validated dims, but
         // we re-check at the call site so a bug in dim plumbing surfaces
@@ -56,7 +64,8 @@ public static unsafe class LoraProjection
                 + $"({w.InputDim}x{w.OutputDim}) does not match base projection "
                 + $"({inputDim}x{outputDim}).");
 
-        float scale = adapter.Alpha / adapter.Rank;
+        float scale = LoraAdapterMath.SiteScale(adapter, in w);
+        int rank = LoraAdapterMath.SiteRank(adapter, in w);
 
         // Phase 4d.6 — outer-product stage-2 fast path. At rank=16 with
         // AVX-512 present, the per-token GEMV-then-MultiplyAdd stage 2
@@ -77,7 +86,7 @@ public static unsafe class LoraProjection
         // slower per-token GEMV stage 2 instead — a documented perf-only gap, not a
         // correctness one.
         nint aTransposedHandle = region == LoraRegion.Any
-            ? LoraStage2.EnsureATransposedF32(LoraAdapter.AsConcrete(adapter), layer, projName, in w, adapter.Rank)
+            ? LoraStage2.EnsureATransposedF32(LoraAdapter.AsConcrete(adapter), layer, projName, in w, rank)
             : 0;
 
         // Phase 4d.5 / Gap 2 — fast-path plumbing: when both base and adapter
@@ -97,13 +106,13 @@ public static unsafe class LoraProjection
         {
             LoraDelta.ApplyQ8_0BWithPreQuantX(
                 preQuantX, (byte*)w.BHandle, (void*)w.AHandle, y,
-                seqLen, inputDim, outputDim, adapter.Rank, scale,
+                seqLen, inputDim, outputDim, rank, scale,
                 w.ResolvedAWeightDType, threadPool, aTransposedHandle);
             return;
         }
 
         LoraDelta.Apply((float*)x, (void*)w.BHandle, (void*)w.AHandle, (float*)y,
-                        seqLen, inputDim, outputDim, adapter.Rank, scale,
+                        seqLen, inputDim, outputDim, rank, scale,
                         w.WeightDType, w.ResolvedAWeightDType, aTransposedHandle);
     }
 }

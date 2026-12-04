@@ -78,6 +78,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanTransformerModel));   // #2171
         if (IsGemma4Backbone)
             throw new LoraNotSupportedException(GetType(), "The Vulkan Gemma 4 attention / FFN recorders have no LoRA hook (CPU applies Gemma 4 adapters).");
         if (_weights is null) return;   // not constructed (reflection): class-level capability only

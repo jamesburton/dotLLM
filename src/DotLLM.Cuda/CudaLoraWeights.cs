@@ -133,6 +133,7 @@ public sealed unsafe class CudaLoraWeights : IDisposable
         CudaKernels kernels,
         nint stream)
     {
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaLoraWeights));   // #2171
         int rank = adapter.Rank;
         float scale = adapter.Alpha / rank;
         // A region-scoped entry (a prefix-only / suffix-only delta) has no site here: the lookup below would fall back to the single-region entry and
