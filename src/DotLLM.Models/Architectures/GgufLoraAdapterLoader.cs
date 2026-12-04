@@ -53,7 +53,7 @@ public static unsafe class GgufLoraAdapterLoader
     /// <exception cref="NotSupportedException">The file is not a LoRA adapter, targets the vision tower or an unsupported tensor, or mixes ranks.</exception>
     /// <param name="name">Adapter name.</param>
     /// <param name="path">The adapter GGUF.</param>
-    /// <param name="baseConfig">Unused (shape checks are the model's); kept for symmetry with the PEFT loader.</param>
+    /// <param name="baseConfig">The base the adapter will run on: q/k rows are converted to its order (#2200). Shape checks are the model's.</param>
     /// <param name="narrowF32ToF16">
     /// Store F32 factors as F16 (precision rule 1; the kernels widen per call, F32 accumulate). A value outside the F16 range is refused. Pass false only for a measurement control.
     /// </param>
@@ -163,6 +163,22 @@ public static unsafe class GgufLoraAdapterLoader
                     throw;
                 }
             }
+        }
+        catch
+        {
+            adapter.Dispose();
+            throw;
+        }
+
+        // convert_lora_to_gguf.py permutes q/k lora_b for the architectures whose base it permutes; put the rows in the order of the base we run on
+        // (#2200: e.g. a llama adapter GGUF on a safetensors Llama base is inverse-permuted back to Hugging Face order).
+        try
+        {
+            var source = LlamaCppQkRowPermutation.IsPermutingGgufArchitecture(md.GetStringOrDefault("general.architecture", ""))
+                ? LoraQkRowOrder.LlamaCppPermuted : LoraQkRowOrder.HuggingFace;
+            LlamaCppQkRowPermutation.ConvertToBaseOrder(adapter, source, baseConfig,
+                (layer, proj, region) => region == LoraRegion.Any && pairs.TryGetValue((layer, proj), out var p) && p.B is { } b
+                    ? b.Shape.ElementCount : null);
         }
         catch
         {

@@ -1797,6 +1797,29 @@ public static partial class GgufModelConfigExtractor
             "Cannot determine vocabulary size: neither '{arch}.vocab_size' nor 'tokenizer.ggml.tokens' found.");
     }
 
+    /// <summary>
+    /// The RoPE pairing <see cref="ExtractRoPEConfig"/> gives <paramref name="architecture"/> (architectures with their own config builder may override
+    /// it). NORM means the GGUF q/k rows are interleaved; whether that is because llama.cpp's converter permuted them is pinned per architecture by
+    /// <c>NormRopeArchitectureClassificationTests</c> (#2200). See the comment in <see cref="ExtractRoPEConfig"/> for the per-family reasons.
+    /// </summary>
+    internal static RoPEType DefaultGgufRopeType(Architecture architecture) => architecture switch
+    {
+        Architecture.Qwen or Architecture.QwenMoe
+            or Architecture.Qwen3MoeHybrid or Architecture.Qwen3HybridDense or Architecture.Qwen4Exp or Architecture.Phi
+            or Architecture.GptOss or Architecture.BitNet
+            // llama.cpp llama_model_rope_type: LFM2 / LFM2MOE are NEOX (HF layout).
+            or Architecture.Lfm2Moe or Architecture.Lfm3
+            // llama.cpp llama_model_rope_type: LLM_ARCH_GLM4_MOE is LLAMA_ROPE_TYPE_NEOX (the converter's
+            // Glm4MoeModel does not permute Q/K: "GLM4V_MOE uses Neox ordering already"); n_rot = rope.dimension_count = 64 of 128.
+            or Architecture.Glm4Moe
+            // llama.cpp llama_model_rope_type: gemma / gemma2 / gemma3 are NEOX, and their
+            // converter does not permute Q/K (HF rotate_half layout).
+            or Architecture.Gemma or Architecture.Gemma2 or Architecture.Gemma3 or Architecture.GemmaEmbedding
+            // llama.cpp llama_model_rope_type: olmo2 / olmoe are NEOX (HF layout, no permute); smollm3 stays NORM.
+            or Architecture.Olmo2 => RoPEType.NeoX,
+        _ => RoPEType.Norm,
+    };
+
     private static RoPEConfig? ExtractRoPEConfig(GgufMetadata metadata, string arch, int headDim,
         Architecture architecture)
     {
@@ -1832,23 +1855,7 @@ public static partial class GgufModelConfigExtractor
         // Falcon-E-3B, Falcon3-3B) go through the normal llama.cpp Llama conversion path (with the
         // permute) and correctly resolve to Architecture.Llama, not Architecture.BitNet, so they are
         // unaffected by this case.
-        RoPEType ropeType = architecture switch
-        {
-            Architecture.Qwen or Architecture.QwenMoe
-                or Architecture.Qwen3MoeHybrid or Architecture.Qwen3HybridDense or Architecture.Qwen4Exp or Architecture.Phi
-                or Architecture.GptOss or Architecture.BitNet
-                // llama.cpp llama_model_rope_type: LFM2 / LFM2MOE are NEOX (HF layout).
-                or Architecture.Lfm2Moe or Architecture.Lfm3
-                // llama.cpp llama_model_rope_type: LLM_ARCH_GLM4_MOE is LLAMA_ROPE_TYPE_NEOX (the converter's
-                // Glm4MoeModel does not permute Q/K: "GLM4V_MOE uses Neox ordering already"); n_rot = rope.dimension_count = 64 of 128.
-                or Architecture.Glm4Moe
-                // llama.cpp llama_model_rope_type: gemma / gemma2 / gemma3 are NEOX, and their
-                // converter does not permute Q/K (HF rotate_half layout).
-                or Architecture.Gemma or Architecture.Gemma2 or Architecture.Gemma3 or Architecture.GemmaEmbedding
-                // llama.cpp llama_model_rope_type: olmo2 / olmoe are NEOX (HF layout, no permute); smollm3 stays NORM.
-                or Architecture.Olmo2 => RoPEType.NeoX,
-            _ => RoPEType.Norm,
-        };
+        RoPEType ropeType = DefaultGgufRopeType(architecture);
 
         RoPEScalingType scalingType = RoPEScalingType.None;
         float scalingFactor = 1.0f;

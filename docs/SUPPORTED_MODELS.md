@@ -127,6 +127,11 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | `Lfm3`, `NemotronH`, `NemotronHMoe`, `Mamba3`, `Olala`, `Inkling2` | refuses | refuses (Mamba-3, Nemotron-H; others have no CUDA model) | refuses |
 | Encoders (`Bert`, `NomicBert`, `NomicBertMoe`, `GemmaEmbedding`) | refuses | None | refuses |
 
+Before #2200, a Hugging Face PEFT directory with `q_proj` / `k_proj` sites, loaded onto a llama.cpp GGUF of Llama, Mistral, Mixtral, Granite, Granite-MoE,
+SmolLM3 or LLaDA, was silently applied to the wrong q/k rows on every backend: llama.cpp's converter permutes those rows and the loader did not. An adapter GGUF
+on a safetensors base of the same families had the reverse problem. Results from such runs before #2200 are wrong. Both cases now convert the rows, and an
+adapter whose q/k row order does not match the model is refused. See [LORA.md](LORA.md#peft-adapters-on-llamacpp-gguf-bases-qk-row-order-2200).
+
 ## Matrix
 
 | Architecture | Enum | Tokenizer | RoPE | KV-cache | MoE | Required config fields | Verified on | Notes |
