@@ -144,6 +144,15 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
         finally { _lora = null; }
     }
 
+    /// <inheritdoc/>
+    /// <remarks>Admission surface: the forward's own validation, reported as a refusal before any request runs (#2143).</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        try { ValidateLoraAdapter(adapter); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException and not LoraNotSupportedException)
+        { throw new LoraNotSupportedException(ex.Message); }
+    }
+
     private void ValidateLoraAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
