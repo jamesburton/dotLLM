@@ -60,6 +60,14 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         finally { _lora = null; }
     }
 
+    /// <inheritdoc/>
+    /// <remarks>#2143: frees what this model staged for adapters the registry released; called by the server under the model's gate when an adapter goes,
+    /// so an idle model (or one serving only base requests) does not hold a deleted adapter's device memory.</remarks>
+    public void DrainReleasedLoraAdapters() { if (_loraReleased is { IsEmpty: false }) DrainReleasedLora(); }
+
+    /// <summary>The base forwards' drain: only outside an adapter forward (which drained at its own start, before staging its adapter).</summary>
+    private void DrainReleasedLoraOnBasePath() { if (_loraReleased is { IsEmpty: false } && _lora is null) DrainReleasedLora(); }
+
     // Adapters the registry released (#2143): their staged factors are freed at this model's next forward, on its own thread (LoraAdapterLifetime).
     private readonly LoraReleaseInbox _loraReleased = new();
 
@@ -67,8 +75,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     {
         while (_loraReleased is not null && _loraReleased.TryTake(out var released))
         {
-            if (ReferenceEquals(_loraValidated, released)) _loraValidated = null;
-            if (_loraWeights is not null && ReferenceEquals(_loraWeights.Source, released))
+            if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraValidated, released)) _loraValidated = null;
+            if (_loraWeights is not null && DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraWeights.Source, released))
             {
                 _context.MakeCurrent();
                 DeviceAllocEpoch++;   // a graph captured ahead baked these factor pointers

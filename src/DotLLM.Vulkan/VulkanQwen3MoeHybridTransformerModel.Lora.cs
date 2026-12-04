@@ -119,6 +119,14 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, IGdnState?, IMtpState?)"/> with an optional runtime LoRA adapter (#2121); a null adapter is the base path.
     /// The adapter is admitted whole before any device work, uploaded once (cached per adapter), and consulted for this call only.
     /// </summary>
+    /// <inheritdoc/>
+    /// <remarks>#2143: frees what this model staged for adapters the registry released; called by the server under the model's gate when an adapter goes,
+    /// so an idle model (or one serving only base requests) does not hold a deleted adapter's device memory.</remarks>
+    public void DrainReleasedLoraAdapters() { if (_loraReleased is { IsEmpty: false }) DrainReleasedLora(); }
+
+    /// <summary>The base forwards' drain: only outside an adapter forward (which drained at its own start, before staging its adapter).</summary>
+    private void DrainReleasedLoraOnBasePath() { if (_loraReleased is { IsEmpty: false } && _currentLora is null) DrainReleasedLora(); }
+
     // Adapters the registry released (#2143, LoraAdapterLifetime): their uploads are dropped at this model's next forward, on its own thread.
     private readonly LoraReleaseInbox _loraReleased = new();
 
@@ -127,7 +135,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         bool dropped = false;
         while (_loraReleased is not null && _loraReleased.TryTake(out var released))
         {
-            if (ReferenceEquals(_loraValidated, released)) _loraValidated = null;
+            if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraValidated, released)) _loraValidated = null;
             dropped |= _loraCache is not null && _loraCache.Remove(released) > 0;
         }
         // A freed buffer handle can be recycled by the next allocation: no descriptor set may still name one (as when the cache grows).

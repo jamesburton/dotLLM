@@ -61,6 +61,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         finally { _moeLora = null; }
     }
 
+    /// <inheritdoc/>
+    /// <remarks>#2143: frees what this model staged for adapters the registry released; called by the server under the model's gate when an adapter goes,
+    /// so an idle model (or one serving only base requests) does not hold a deleted adapter's device memory.</remarks>
+    public void DrainReleasedLoraAdapters() { if (_loraReleased is { IsEmpty: false }) DrainReleasedLora(); }
+
+    /// <summary>The base forwards' drain: only outside an adapter forward (which drained at its own start, before staging its adapter).</summary>
+    private void DrainReleasedLoraOnBasePath() { if (_loraReleased is { IsEmpty: false } && _moeLora is null) DrainReleasedLora(); }
+
     // Adapters the registry released (#2143): their staged factors are freed at this model's next forward, on its own thread (LoraAdapterLifetime).
     private readonly LoraReleaseInbox _loraReleased = new();
 
@@ -68,8 +76,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     {
         while (_loraReleased is not null && _loraReleased.TryTake(out var released))
         {
-            if (ReferenceEquals(_validatedAdapter, released)) _validatedAdapter = null;
-            if (_moeLoraStaged is not null && ReferenceEquals(_moeLoraStaged.Source, released))
+            if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_validatedAdapter, released)) _validatedAdapter = null;
+            if (_moeLoraStaged is not null && DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_moeLoraStaged.Source, released))
             {
                 _context.MakeCurrent();
                 _moeLoraStaged.Dispose();

@@ -615,7 +615,8 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
         int removed = 0;
         lock (_uploadLock)
         {
-            foreach (var key in _entries.Keys.Where(k => ReferenceEquals(k.Item1, adapter)).ToArray())
+            // Every upload of the adapter or of a view of it (a scaled or layer-window wrapper reads the same factors, #2143): the registry releases its own instance.
+            foreach (var key in _entries.Keys.Where(k => DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(k.Item1, adapter)).ToArray())
                 if (_entries.TryRemove(key, out var upload)) { upload.Dispose(); removed++; }
         }
         return removed;

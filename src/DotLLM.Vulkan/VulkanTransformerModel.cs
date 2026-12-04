@@ -1998,12 +1998,17 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     // (the cache used to keep every adapter ever used until the model was unloaded).
     private readonly LoraReleaseInbox _loraReleased = new();
 
+    /// <inheritdoc/>
+    /// <remarks>#2143: frees what this model staged for adapters the registry released; called by the server under the model's gate when an adapter goes,
+    /// so an idle model (or one serving only base requests) does not hold a deleted adapter's device memory.</remarks>
+    public void DrainReleasedLoraAdapters() { if (_loraReleased is { IsEmpty: false }) DrainReleasedLora(); }
+
     private void DrainReleasedLora()
     {
         bool dropped = false;
         while (_loraReleased is not null && _loraReleased.TryTake(out var released))
         {
-            if (ReferenceEquals(_loraValidated, released)) _loraValidated = null;
+            if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraValidated, released)) _loraValidated = null;
             dropped |= _loraCache.Remove(released) > 0;
         }
         if (dropped) InvalidateKernelCaches();   // a freed buffer handle can be recycled: no descriptor set may still name one

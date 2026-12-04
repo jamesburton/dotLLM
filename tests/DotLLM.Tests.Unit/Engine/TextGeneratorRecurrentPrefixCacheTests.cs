@@ -1124,6 +1124,55 @@ public sealed class TextGeneratorRecurrentPrefixCacheTests
         Assert.Equal(expectedBaseCached, cached.Generate(Prompt(31), Opts).Timings.CachedTokenCount);
     }
 
+    [Theory]
+    [InlineData(false, 0)]           // the growth fits only with one KV live: the parked base entry yields, the adapter request still resumes its entry
+    [InlineData(true, PrefixLen)]    // the control: the growth fits beside the parked entry, which is kept and restored afterwards
+    public void SingleSlot_ParkedEntry_YieldsItsKv_WhenTheActiveEntrysGrowthIsRefused(bool growthFitsBesideTheParkedEntry, int expectedBaseCached)
+    {
+        // #2143 review: the same yield as above for a refused GROWTH (EnsureRecurrentPrefixKvCapacity) of the active partition's resumed entry.
+        int live = 0;
+        Func<ModelConfig, int, IKvCache> kv = (cfg, size) =>
+        {
+            live++;
+            return new GrowableCountedKv(new SimpleKvCache(KvGeometry.FromConfig(cfg), size), () => live--,
+                () => growthFitsBesideTheParkedEntry || live <= 1);
+        };
+        var cached = new TextGenerator(new HistoryModel(), new CsvTokenizer(), kv, recurrentPrefixCache: true);
+        var adapter = new StubAdapter();
+        cached.Generate(Prompt(30), Opts);                                                             // the base entry
+        var first = cached.Generate(Unrelated, Opts, adapter: adapter);                               // the adapter entry; the base entry is parked
+        Assert.Equal(2, live);
+
+        // The adapter conversation continues with a reply long enough that its entry's KV must grow.
+        string next = string.Join(",", Unrelated.Split(',').Concat(first.GeneratedTokenIds.Select(t => t.ToString(System.Globalization.CultureInfo.InvariantCulture))).Append("7"));
+        var resumed = cached.Generate(next, Opts with { MaxTokens = 6000 }, adapter: adapter);
+        Assert.True(resumed.Timings.CachedTokenCount > 0, "the adapter request must resume its own entry (the growth must not be given up)");
+        Assert.Equal(expectedBaseCached, cached.Generate(Prompt(31), Opts).Timings.CachedTokenCount);
+    }
+
+    /// <summary><see cref="CountedKv"/> whose growth is admitted by <c>fits</c> (a stand-in for free device memory).</summary>
+    private sealed class GrowableCountedKv(SimpleKvCache inner, Action onDispose, Func<bool> fits) : IKvCache
+    {
+        private bool _disposed;
+        public int CurrentLength => inner.CurrentLength;
+        public int MaxLength => inner.MaxLength;
+        public bool TryGrowTo(int maxLength) => maxLength <= inner.MaxLength || (fits() && inner.TryGrowTo(maxLength));
+        public void Update(ITensor keys, ITensor values, ReadOnlySpan<int> positions, int layerIndex) => inner.Update(keys, values, positions, layerIndex);
+        public void Update(TensorRef keys, TensorRef values, ReadOnlySpan<int> positions, int layerIndex) => inner.Update(keys, values, positions, layerIndex);
+        public ITensor GetKeys(int layerIndex) => inner.GetKeys(layerIndex);
+        public ITensor GetValues(int layerIndex) => inner.GetValues(layerIndex);
+        public TensorRef GetKeysRef(int layerIndex) => inner.GetKeysRef(layerIndex);
+        public TensorRef GetValuesRef(int layerIndex) => inner.GetValuesRef(layerIndex);
+        public void Rollback(int length) => inner.Rollback(length);
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            inner.Dispose();
+            onDispose();
+        }
+    }
+
     [Fact]
     public void WithoutAnAdapter_TheSameSavePointRequest_DoesLeaveACheckpoint_SoTheAdapterTestAboveCanFail()
     {

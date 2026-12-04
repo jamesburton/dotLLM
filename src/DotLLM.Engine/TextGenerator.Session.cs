@@ -72,6 +72,24 @@ public sealed partial class TextGenerator
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(provenanceTag);
+        // #2143: a session of a "base + adapter" variant holds a share of the variant's adapter for its lifetime (it owns it once created).
+        var variantHold = adapterLease is null && (adapter is null || ReferenceEquals(adapter, DefaultAdapter)) ? HoldDefaultAdapter() : null;
+        try
+        {
+            if (variantHold is not null) { adapter = variantHold.Adapter; adapterLease = variantHold; }
+            return CreateSessionChecked(options, provenanceTag, currentProvenance, maxContextTokens, checkpointBudgetBytes, adapter, adapterLease);
+        }
+        catch
+        {
+            variantHold?.Dispose();   // not created: the caller's own lease stays with the caller, the variant hold is ours to release
+            throw;
+        }
+    }
+
+    private GenerationSession CreateSessionChecked(InferenceOptions options, CacheProvenanceTag provenanceTag,
+        Func<CacheProvenanceTag>? currentProvenance, int maxContextTokens, long checkpointBudgetBytes,
+        DotLLM.Core.Lora.ILoraAdapter? adapter, DotLLM.Core.Lora.LoraAdapterLease? adapterLease)
+    {
         adapter = EffectiveAdapter(adapter);   // a "base + adapter" variant (#2111) applies its adapter to its sessions too
         DotLLM.Core.Lora.LoraAdmission.EnsureSupported(_model, adapter);   // refuse before any state is allocated, never run the base model and drop the adapter
         // #2143: the tag is the identity the session's state is built under, so it must name the adapter that state is conditioned on (the effective one: a

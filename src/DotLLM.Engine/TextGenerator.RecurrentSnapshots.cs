@@ -32,15 +32,65 @@ public sealed partial class TextGenerator
     /// a session opened with <see cref="CreateSession(Core.Configuration.InferenceOptions, CacheProvenanceTag, Func{CacheProvenanceTag}?, int, long, ILoraAdapter?)"/>
     /// applies it too (its provenance tag must cover it).
     /// </summary>
-    public DotLLM.Core.Lora.ILoraAdapter? DefaultAdapter { get; set; }
+    /// <remarks>
+    /// Leased like a registry adapter (#2143): the generator holds the owning lease, every request (and session) through it takes a share for its whole run,
+    /// and <see cref="ReleaseDefaultAdapter"/> drops the generator's hold, so the adapter is disposed after the last request that runs with it, never under it.
+    /// </remarks>
+    public DotLLM.Core.Lora.ILoraAdapter? DefaultAdapter
+    {
+        get => _defaultAdapter;
+        set
+        {
+            _defaultAdapter = value;
+            _defaultAdapterReleased = false;
+            // The previous owning lease (if any) is dropped, not released: setting the property never disposed the adapter it replaced.
+            _defaultAdapterLease = value is null ? null : new LoraAdapterLease(value, () => DisposeVariantAdapter(value));
+        }
+    }
 
-    /// <summary>Frees the <see cref="DefaultAdapter"/> (the wrapped adapter of a scaled one too) and clears it. Called when the model it belongs to is unloaded.</summary>
+    private DotLLM.Core.Lora.ILoraAdapter? _defaultAdapter;
+    private LoraAdapterLease? _defaultAdapterLease;
+    private volatile bool _defaultAdapterReleased;
+
+    // The last hold on a variant's adapter went: tell the holders of state keyed on it (the model's staged copy, the prefix partitions), then free the
+    // adapter it views (a scaled adapter shares the wrapped one's factors and owns nothing).
+    private static void DisposeVariantAdapter(DotLLM.Core.Lora.ILoraAdapter adapter)
+    {
+        var inner = LoraAdapterLifetime.Unwrap(adapter);
+        try { LoraAdapterLifetime.NotifyReleased(inner); }
+        finally { inner.Dispose(); }
+    }
+
+    /// <summary>
+    /// Releases the generator's hold on <see cref="DefaultAdapter"/> and clears it (#2143): the adapter (the wrapped adapter of a scaled one) is disposed now, or
+    /// when the last request or session still running with it ends. Called when the model it belongs to is unloaded. Idempotent.
+    /// </summary>
     public void ReleaseDefaultAdapter()
     {
-        var a = DefaultAdapter;
-        DefaultAdapter = null;
-        (a is DotLLM.Core.Lora.ScaledLoraAdapter scaled ? scaled.Inner : a)?.Dispose();
+        var lease = Interlocked.Exchange(ref _defaultAdapterLease, null);
+        if (_defaultAdapter is not null) _defaultAdapterReleased = true;
+        _defaultAdapter = null;
+        lease?.Dispose();
     }
+
+    /// <summary>
+    /// A share of the variant's adapter for one request or session (#2143), or null when this generator has none. A generator whose variant adapter was
+    /// released refuses (the variant is gone): a request is never answered from the base model in its place.
+    /// </summary>
+    private LoraAdapterLease? HoldDefaultAdapter()
+    {
+        var owner = Volatile.Read(ref _defaultAdapterLease);
+        if (owner is null)
+        {
+            if (_defaultAdapterReleased) throw VariantReleased();
+            return null;
+        }
+        try { return owner.Share(); }
+        catch (ObjectDisposedException) { throw VariantReleased(); }
+    }
+
+    private static ObjectDisposedException VariantReleased() =>
+        new(nameof(TextGenerator), "This model's LoRA adapter variant was unloaded with the model; the request was not run (it would have answered from the base model).");
     /// <summary>Tier used for the most recent request's prefix hit.</summary>
     public string? LastPrefixCacheTier { get; private set; }
     /// <summary>Milliseconds spent restoring the most recent request's prefix.</summary>
@@ -55,6 +105,7 @@ public sealed partial class TextGenerator
         LastPrefixCacheTier = null; LastPrefixRestoreMilliseconds = 0;
         try
         {
+            using var variantHold = HoldDefaultAdapter();   // #2143: the variant's adapter outlives an unload racing this request
             ThrowIfRecurrentSessionOpen();   // #1919
             return UseCloverBlockDiffusion()
                 ? GenerateCloverBlock(prompt, options, onTokenGenerated, adapter, onTextGenerated, cancellationToken)
@@ -71,6 +122,7 @@ public sealed partial class TextGenerator
         LastPrefixCacheTier = null; LastPrefixRestoreMilliseconds = 0;
         try
         {
+            using var variantHold = HoldDefaultAdapter();   // #2143: held until the stream ends (or is abandoned)
             ThrowIfRecurrentSessionOpen();   // #1919
             var stream = UseCloverBlockDiffusion()
                 ? GenerateCloverBlockStreamingAsync(prompt, options, cancellationToken, adapter)   // Clover block diffusion (#1828), opt-in

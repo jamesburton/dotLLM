@@ -242,19 +242,24 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     // disposal), never from the releasing request's thread, which would race a forward staging another adapter.
     private readonly DotLLM.Core.Lora.LoraReleaseInbox _loraReleased = new();
 
+    /// <inheritdoc/>
+    /// <remarks>#2143: frees what this model staged for adapters the registry released; called by the server under the model's gate when an adapter goes,
+    /// so an idle model (or one serving only base requests) does not hold a deleted adapter's device memory.</remarks>
+    public void DrainReleasedLoraAdapters() { if (_loraReleased is { IsEmpty: false } && _currentAdapter is null) DrainReleasedLora(); }
+
     private void DrainReleasedLora()
     {
         while (_loraReleased is not null && _loraReleased.TryTake(out var released))
         {
-            if (ReferenceEquals(_loraValidated, released)) _loraValidated = null;
-            if (_cudaLora is not null && ReferenceEquals(_cudaLora.Source, released))
+            if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraValidated, released)) _loraValidated = null;
+            if (_cudaLora is not null && DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_cudaLora.Source, released))
             {
                 _context.MakeCurrent();
                 _cudaLora.Dispose();
                 _cudaLora = null;
             }
             // The MoE hooks (router / shared / routed-expert factors) are cached per adapter too.
-            int at = _moeLoraCache?.FindIndex(e => ReferenceEquals(e.Adapter, released)) ?? -1;
+            int at = _moeLoraCache?.FindIndex(e => DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(e.Adapter, released)) ?? -1;
             if (at >= 0)
             {
                 var hook = _moeLoraCache![at].Hook;
