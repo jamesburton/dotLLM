@@ -59,6 +59,9 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
         Lfm2Lora.Validate(adapter, Config, allowRoutedExperts: false, host: nameof(VulkanLfm2MoeTransformerModel));
+        foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it
+            if (!IsVulkanLoraSiteName(proj))
+                throw new LoraNotSupportedException($"LoRA '{adapter.Name}': site '{proj}' passed LFM2 validation but is not a declared VulkanLfm2MoeTransformerModel site; refused rather than skipped.");
         if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
             throw new LoraNotSupportedException(
                 $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan delta-kernel limit of {LoraDeltaGemvFusedF32Kernel.MaxRank} on VulkanLfm2MoeTransformerModel. Run it on CPU, or re-export at a lower rank.");
@@ -69,6 +72,18 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
                 $"LoRA '{adapter.Name}': {sites} sites exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; refused rather than failing mid-forward.");
         _loraValidated = adapter;
     }
+
+    /// <summary>
+    /// The site names this host's LoRA admission accepts (#2215): the short-conv, attention and dense-FFN sites (routed experts and the router are refused at admission
+    /// until their hooks land). Admission asserts every accepted site is in this set and the uploader stages each under <see cref="LoraSiteContract"/>.
+    /// </summary>
+    internal static readonly string[] VulkanLoraSiteNames = ["in_proj", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"];
+
+    /// <summary>True when <paramref name="proj"/> is one of <see cref="VulkanLoraSiteNames"/>.</summary>
+    internal static bool IsVulkanLoraSiteName(string proj) => Array.IndexOf(VulkanLoraSiteNames, proj) >= 0;
+
+    /// <summary>This host's uploader contract (#2215): every admitted site is staged as a factor pair; no packed experts, nothing applied elsewhere.</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanLfm2MoeTransformerModel));
 
     /// <summary>Records the delta of (<paramref name="layer"/>, <paramref name="proj"/>) into <paramref name="y"/> when the active adapter targets the site.</summary>
     private void LoraSite(nint cmd, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int seqLen, int inputDim, int outputDim)

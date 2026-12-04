@@ -335,7 +335,7 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
         var activeState = state ?? _defaultState;
         BindLoraOwners(adapter, activeState, kvCache, continuing: positions[0] > 0);
         var prevLora = _lora;
-        _lora = adapter is null ? null : _host.PrepareLoraAdapter(adapter, T, packExperts: false);
+        _lora = adapter is null ? null : _host.PrepareLoraAdapter(adapter, T, LoraSiteContract);
         var prev = _activeState;
         _activeState = activeState;
         try

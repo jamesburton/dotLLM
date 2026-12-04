@@ -41,6 +41,9 @@ public sealed unsafe partial class VulkanLfm3TransformerModel
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
         Lfm3LoraSites.Validate(adapter, nameof(VulkanLfm3TransformerModel), Config);
+        foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it
+            if (!IsVulkanLoraSiteName(proj))
+                throw new LoraNotSupportedException($"LoRA '{adapter.Name}': site '{proj}' passed LFM3 validation but is not a declared VulkanLfm3TransformerModel site; refused rather than skipped.");
         if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
             throw new LoraNotSupportedException(
                 $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan delta-kernel limit of {LoraDeltaGemvFusedF32Kernel.MaxRank} on VulkanLfm3TransformerModel. Run it on CPU, or re-export at a lower rank.");
@@ -51,6 +54,19 @@ public sealed unsafe partial class VulkanLfm3TransformerModel
                 $"LoRA '{adapter.Name}': {sites} sites exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; refused rather than failing mid-forward.");
         _loraValidated = adapter;
     }
+
+    /// <summary>
+    /// The site names this host's LoRA admission accepts (#2215): the whole <see cref="Lfm3LoraSites"/> contract, including <c>attn_gate</c>, which the old uploader
+    /// allow-list did not contain (the gate delta was silently never uploaded: runtime == base at that site on the first Radeon run). Admission asserts every
+    /// accepted site is declared, and the uploader stages each under <see cref="LoraSiteContract"/>.
+    /// </summary>
+    internal static readonly string[] VulkanLoraSiteNames = [.. Lfm3LoraSites.AllSites];
+
+    /// <summary>True when <paramref name="proj"/> is one of <see cref="VulkanLoraSiteNames"/>.</summary>
+    internal static bool IsVulkanLoraSiteName(string proj) => Lfm3LoraSites.IsSite(proj);
+
+    /// <summary>This host's uploader contract (#2215): every admitted site is staged as a factor pair; no packed experts, nothing applied elsewhere.</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanLfm3TransformerModel));
 
     private void LoraSite(nint cmd, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int seqLen, int inputDim, int outputDim)
     {

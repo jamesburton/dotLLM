@@ -24,12 +24,13 @@ namespace DotLLM.Cuda;
 public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimitable, DotLLM.Core.Diagnostics.IHiddenStateTapHost, ICudaResidualModifierHost
 {
     /// <summary>
-    /// False (an adapter is REFUSED, never silently dropped, #2108) only for the dedicated F32 dense forward that has no LoRA hook at all: the Gemma family and
-    /// the other models <see cref="UsesF32DenseForward"/> routes there (Granite with non-foldable scalars, OLMo 2, SmolLM3). Everything else applies the adapter after
+    /// False (an adapter is REFUSED, never silently dropped, #2108) only for the Gemma 4 / DiffusionGemma forward, which has no LoRA hook. The dedicated F32 dense
+    /// forward (the Gemma family and the other models <see cref="UsesF32DenseForward"/> routes there: Granite with non-foldable scalars, OLMo 2, SmolLM3) applies the
+    /// adapter after q/k/v/o and the dense gate/up/down GEMMs through the fused F16-factor kernel (#2160, <c>CudaTransformerModel.LoraF32.cs</c>). Everything else applies the adapter after
     /// q/k/v/o and the dense gate/up/down GEMMs, and <see cref="RequireAdapterAcceptable"/> refuses, per site, the entries that have no hook (MLA attention, routed-expert
     /// MoE FFN, any other projection name); an attention-only adapter on a MoE model is applied. A model that is not yet constructed (reflection) reports the class-level capability.
     /// </summary>
-    public bool SupportsRuntimeLora => _weights is null || !(_isGemma4 || _isGemmaFamily);
+    public bool SupportsRuntimeLora => _weights is null || !_isGemma4;
 
     private ILoraAdapter? _loraValidated;   // last adapter that passed RequireAdapterAcceptable: the per-forward check is one reference compare
 
@@ -38,9 +39,15 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaTransformerModel));   // #2171: DoRA is not additive; the delta kernels have no per-output scale yet
-        if (_isGemma4 || _isGemmaFamily)
+        if (_isGemma4)
             throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(),
-                "The CUDA F32 dense forward (Gemma family, Granite with non-foldable scalars, OLMo 2, SmolLM3) has no LoRA hook.");
+                "The CUDA Gemma 4 / DiffusionGemma forward has no LoRA hook.");
+        if (_isGemmaFamily)
+        {
+            ValidateF32DenseAdapter(adapter);
+            _loraValidated = adapter;
+            return;
+        }
         var entries = adapter.EnumerateWeights();
         if (entries is null && (_weights.MlaLayers is not null || _weights.MoeLayers is not null))
             throw new DotLLM.Core.Lora.LoraNotSupportedException(
@@ -50,8 +57,11 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             bool mla = _weights.MlaLayers is not null;
             var moe = _weights.MoeLayers;
             List<string>? bad = null;
+            var spellings = new HashSet<(int Layer, string Kind, bool Plural)>();
             foreach (var (layer, proj, _, w) in entries)
             {
+                if (proj.StartsWith("mlp.shared_expert.", StringComparison.Ordinal)) spellings.Add((layer, proj[(proj.LastIndexOf('.') + 1)..], false));
+                else if (proj.StartsWith("mlp.shared_experts.", StringComparison.Ordinal)) spellings.Add((layer, proj[(proj.LastIndexOf('.') + 1)..], true));
                 string? why = proj switch
                 {
                     "q_proj" or "k_proj" or "v_proj" or "o_proj" => mla ? "MLA attention has no LoRA hook on CUDA" : null,
@@ -61,6 +71,10 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 };
                 if (why is not null) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");
             }
+            // both spellings of the SAME shared projection of one layer would stack two deltas on one weight: refused by name
+            foreach (var (layer, kind, plural) in spellings)
+                if (!plural && spellings.Contains((layer, kind, true)))
+                    (bad ??= []).Add($"layer {layer} 'mlp.shared_expert.{kind}' and 'mlp.shared_experts.{kind}' (both spellings target the same shared projection: use one)");
             if (bad is not null)
                 throw new DotLLM.Core.Lora.LoraNotSupportedException(
                     $"LoRA '{adapter.Name}': {nameof(CudaTransformerModel)} cannot apply these adapter sites: {string.Join("; ", bad.Take(8))}{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. "
@@ -72,17 +86,17 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// <summary>
     /// Why a MoE site (routed expert <c>mlp.experts.{j}.{gate,up,down}_proj</c>, router <c>mlp.gate</c>, shared-expert gate vector <c>mlp.shared_expert_gate</c>, single shared expert
     /// <c>mlp.shared_expert.{gate,up,down}_proj</c>, #2143) has no apply site on <paramref name="layer"/> of THIS model, or null when it has one: the layer must be a MoE layer with those parts, the factor
-    /// shape must equal the base projection, and BitNet I2_S routed experts have no hook. The deltas run through <see cref="CudaMoeLoraHook"/> inside <see cref="CudaMoeFfn"/>.
+    /// shape must equal the base projection, and BitNet I2_S layers apply the router and routed-expert sites (no shared experts). Several shared experts take the fused <c>mlp.shared_experts.{gate,up,down}_proj</c> sites. The deltas run through <see cref="CudaMoeLoraHook"/> inside <see cref="CudaMoeFfn"/>.
     /// </summary>
     private string? MoeSiteRefusal(int layer, string proj, LoraLayerWeights w)
     {
         const string NoSite = "not an adaptable projection on CUDA (q/k/v/o, dense gate/up/down, and the MoE router / shared-expert / routed-expert sites)";
         bool expert = Qwen3MoeHybridLora.TryParseExpertSite(proj, out int e, out string kind);
         bool shared = proj is "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj" or "mlp.shared_expert.down_proj";
-        if (!expert && !shared && proj is not ("mlp.gate" or "mlp.shared_expert_gate")) return NoSite;
+        bool fused = proj is "mlp.shared_experts.gate_proj" or "mlp.shared_experts.up_proj" or "mlp.shared_experts.down_proj";   // #2143: several shared experts, one fused site of width n*sI
+        if (!expert && !shared && !fused && proj is not ("mlp.gate" or "mlp.shared_expert_gate")) return NoSite;
         var layers = _weights.MoeLayers;
         if (layers is null || (uint)layer >= (uint)layers.Length || layers[layer] is not { } m) return "not a MoE layer";
-        if (m.Precision == MoePrecision.BitNetI2S) return "BitNet I2_S MoE layers have no LoRA hook";
         int hidden = m.HiddenSize;
         (int In, int Out) want;
         if (expert)
@@ -91,9 +105,15 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             want = kind == "down_proj" ? (m.MoeIntermediateSize, hidden) : (hidden, m.MoeIntermediateSize);
         }
         else if (proj == "mlp.gate") want = (hidden, m.NumExperts);
+        else if (fused)
+        {
+            if (m.NumSharedExperts < 1 || m.SharedIntermediateSize <= 0) return "this layer has no shared expert";
+            int width = m.NumSharedExperts * m.SharedIntermediateSize;
+            want = proj == "mlp.shared_experts.down_proj" ? (width, hidden) : (hidden, width);
+        }
         else
         {
-            if (m.NumSharedExperts != 1 || m.SharedIntermediateSize <= 0) return $"adapter shared-expert sites address exactly one shared expert; this layer has {m.NumSharedExperts}";
+            if (m.NumSharedExperts != 1 || m.SharedIntermediateSize <= 0) return $"adapter shared-expert sites address exactly one shared expert; this layer has {m.NumSharedExperts} (several shared experts use the fused mlp.shared_experts.* sites)";
             if (proj == "mlp.shared_expert_gate")
             {
                 if (m.SharedExpertGate == 0) return "this layer has no shared-expert gate vector";
@@ -157,7 +177,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// <summary>The route check an adapter forward needs on top of <see cref="RequireAdapterAcceptable"/>: the uncached high-precision (IQ-quant) forward has no LoRA hook, the cached one does.</summary>
     private void RequireLoraRoute(IKvCache? kvCache)
     {
-        if (_useHighPrecisionForward && kvCache is null && _weights.MlaLayers is null && _weights.MoeLayers is null)
+        if (!_isGemmaFamily && _useHighPrecisionForward && kvCache is null && _weights.MlaLayers is null && _weights.MoeLayers is null)
             throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(),
                 "This call runs the uncached high-precision (IQ-quant) forward, which has no LoRA hook; pass a KV cache.");
     }
@@ -2602,7 +2622,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         RequireAdapterAcceptable(adapter);   // #2108: before any device work
         RequireLoraRoute(kvCache);
         _context.MakeCurrent();
-        if (!ReferenceEquals(_cudaLora?.Source, adapter))
+        if (_isGemmaFamily) StageF32DenseLora(adapter, tokenIds.Length);   // F16 factors read by the fused kernel against F32 activations (#2160)
+        else if (!ReferenceEquals(_cudaLora?.Source, adapter))
         {
             _cudaLora?.Dispose();
             _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle);
@@ -4448,8 +4469,6 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             throw new InvalidOperationException(
                 "Gemma F32 helper kernels not available. Compile native/kernels/gemma4_f32.cu to "
                 + "PTX (native/build.{sh,ps1}) and ensure gemma4_f32.ptx ships under runtimes/.../ptx.");
-        if (_currentAdapter is not null)
-            throw new NotSupportedException("LoRA adapters are not supported on the CUDA Gemma forward.");
         if (_gemmaNorms is null)
             throw new InvalidOperationException("CUDA Gemma norm gains were not uploaded.");
 
@@ -4536,6 +4555,13 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 lw.KOutputDim, lw.KInputDim, seqLen);
             ProjectF32(lw.VQuant, lw.VQuantType, lw.V, _state.NormOutputF32, _state.VF32,
                 lw.VOutputDim, lw.VInputDim, seqLen);
+            // LoRA (#2160): delta joins each projection output before the Gemma 3 / OLMo 2 QK-norm and RoPE, as on the CPU.
+            if (_currentAdapter is not null)
+            {
+                ApplyLoraF32(layer, "q_proj", _state.NormOutputF32, _state.QF32, seqLen);
+                ApplyLoraF32(layer, "k_proj", _state.NormOutputF32, _state.KF32, seqLen);
+                ApplyLoraF32(layer, "v_proj", _state.NormOutputF32, _state.VF32, seqLen);
+            }
 
             // Gemma 3 per-head Q/K RMSNorm (gain [headDim], (1+w) baked) before RoPE; norms.QNorm is 0 otherwise.
             // qkWhole (OLMo 2): one norm over the whole [n_heads*head_dim] / [n_kv_heads*head_dim] projection row.
@@ -4583,6 +4609,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
             ProjectF32(lw.OQuant, lw.OQuantType, lw.O, _state.AttnOutputF32, _state.NormOutputF32,
                 lw.OOutputDim, lw.OInputDim, seqLen);
+            if (_currentAdapter is not null)   // before the Gemma 2 / OLMo 2 post-attention norm and the residual scale
+                ApplyLoraF32(layer, "o_proj", _state.AttnOutputF32, _state.NormOutputF32, seqLen);
             if (gemma2)
                 _kernels.LaunchRmsNormF32(_state.NormOutputF32, norms.PostAttnNorm, _state.NormOutputF32,
                     hiddenSize, eps, seqLen, s);
@@ -4603,6 +4631,11 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 lw.GateOutputDim, lw.GateInputDim, seqLen);
             ProjectF32(lw.UpQuant, lw.UpQuantType, lw.Up, _state.NormOutputF32, _state.FfnUpF32,
                 lw.UpOutputDim, lw.UpInputDim, seqLen);
+            if (_currentAdapter is not null)   // before the GeGLU / SwiGLU activation
+            {
+                ApplyLoraF32(layer, "gate_proj", _state.NormOutputF32, _state.FfnGateF32, seqLen);
+                ApplyLoraF32(layer, "up_proj", _state.NormOutputF32, _state.FfnUpF32, seqLen);
+            }
             if (geglu)
                 _kernels.LaunchGeGLUTanhF32(_state.FfnGateF32, _state.FfnUpF32, _state.SiluOutputF32,
                     intermediate, seqLen, s);
@@ -4611,6 +4644,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                     intermediate, seqLen, s);
             ProjectF32(lw.DownQuant, lw.DownQuantType, lw.Down, _state.SiluOutputF32, _state.NormOutputF32,
                 lw.DownOutputDim, lw.DownInputDim, seqLen);
+            if (_currentAdapter is not null)   // before the post-FFN norm and the residual scale
+                ApplyLoraF32(layer, "down_proj", _state.SiluOutputF32, _state.NormOutputF32, seqLen);
             if (gemma2)
                 _kernels.LaunchRmsNormF32(_state.NormOutputF32, norms.PostFfnNorm, _state.NormOutputF32,
                     hiddenSize, eps, seqLen, s);
@@ -5539,6 +5574,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         DisposeStepGraph();          // the exec first: it was captured against the scratch below
         _denseDecodeV2.Dispose();
         _cudaLora?.Dispose();
+        DisposeF32DenseLora();
         foreach (var (_, h) in _moeLoraCache) h?.Dispose();
         _moeLoraCache.Clear();
         _moeLoraStaged = null;
