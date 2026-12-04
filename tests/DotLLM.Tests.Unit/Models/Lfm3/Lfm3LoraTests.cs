@@ -363,10 +363,63 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
         Assert.True(model.SupportsRuntimeLora);
     }
 
+    /// <summary>
+    /// The KV guard on its own: a FRESH (unbound) conv state at position &gt; 0 cannot refuse anything, so continuing an adapter-written KV cache under the base model (or a
+    /// base-written one under an adapter) must be refused by the KV binding itself. (In <see cref="StateAndKvAreNeverSharedAcrossAdaptersOrBase"/> every KV case also carries a
+    /// same-owner conv state that throws first, so deleting the KV bind survived it.) The same adapter continuing with a fresh state is the control: it is accepted.
+    /// </summary>
     [Fact]
-    public void Lfm2CpuModelSharesTheOwnershipGuard()
+    public void KvGuard_RefusesAForeignKv_EvenWithAFreshUnboundState()
     {
-        // The CPU LFM2 model had no guard either: a conv state written under one adapter must not continue under base.
+        var model = Load("base.gguf");
+        var a = MakeAdapter(4, 6f, (_, _) => true, seed: 1);
+        SimpleKvCache NewKv() => new(model.AttentionLayerCount, KvHeads, HeadDim, 32);
+        void Prefill(DotLLM.Core.Attention.IKvCache kv, ILoraAdapter? ad)
+        {
+            using var s = model.CreateSequenceState()!;
+            Rows(model.ForwardBatch([new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv, SsmState = (ISsmState)s, Adapter = ad }], -1)[0]);
+        }
+        void Continue(DotLLM.Core.Attention.IKvCache kv, ILoraAdapter? ad)
+        {
+            using var fresh = model.CreateSequenceState()!;
+            Rows(model.ForwardBatch([new() { TokenIds = new[] { 3 }, Positions = new[] { 5 }, KvCache = kv, SsmState = (ISsmState)fresh, Adapter = ad }], -1)[0]);
+        }
+
+        using (var kv = NewKv())
+        {
+            Prefill(kv, a);
+            var ex = Assert.Throws<LoraStateConflictException>(() => Continue(kv, null));
+            Assert.Contains("KV cache", ex.Message);
+            Continue(kv, a);   // control: the same adapter continues (the fresh state is not what refuses)
+        }
+        using (var kv = NewKv())
+        {
+            Prefill(kv, null);
+            var ex = Assert.Throws<LoraStateConflictException>(() => Continue(kv, a));
+            Assert.Contains("KV cache", ex.Message);
+            Continue(kv, null);
+        }
+    }
+
+    /// <summary>An adapter that gains an entry after it was admitted is validated again (the admission cache is keyed on the instance AND its entry count).</summary>
+    [Fact]
+    public void AnAdapterMutatedAfterAdmission_IsValidatedAgain()
+    {
+        var model = Load("base.gguf");
+        var a = MakeAdapter(4, 6f, OnlySite(Lfm3LoraSites.QProj));
+        model.RequireAdapterAcceptable(a);
+        a.AddLayerWeights(0, Lfm3LoraSites.QProj, new LoraLayerWeights(LoraAdapter.AllocAligned(32 * 4), LoraAdapter.AllocAligned(4 * 32), 32, 32));   // layer 0 is a conv layer
+        var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(a));
+        Assert.Contains("layer 0", ex.Message);
+    }
+
+    /// <summary>
+    /// <see cref="Lfm2ConvStateCache"/> bookkeeping with <see cref="LoraOwnership"/> directly (no model): bind, refuse a foreign continuation, restart, clone carries the
+    /// owner, reset clears it. The model-level guards are in <see cref="StateAndKvAreNeverSharedAcrossAdaptersOrBase"/> here and in <c>Lfm2LoraTests</c> for LFM2.
+    /// </summary>
+    [Fact]
+    public void Lfm2ConvStateCache_OwnershipBookkeeping()
+    {
         var (state, a) = (new Lfm2ConvStateCache(2, 2, 8), new object());
         Assert.False(LoraOwnership.Bind(state, a, continuing: false, hasHistory: true, "state"));
         Assert.Throws<LoraStateConflictException>(() => LoraOwnership.Bind(state, null, continuing: true, hasHistory: true, "state"));
