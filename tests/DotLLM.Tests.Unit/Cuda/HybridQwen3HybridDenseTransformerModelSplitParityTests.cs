@@ -174,11 +174,21 @@ public sealed unsafe class HybridQwen3HybridDenseTransformerModelSplitParityTest
     /// vacuous); a base forward afterwards equals the base oracle (no adapter state sticks on either half). Splits 1 and 3 put each half out of step with the
     /// [GDN, Attn] pattern (at split 2 a half that read the GLOBAL layer kinds from index 0 would still pass, #2152 review item 6).
     /// </summary>
+    /// <remarks>
+    /// The head's stage-1 tmp is BF16 by default (#2110). Its rounding alone moves these logits by up to ~7e-3 (CPU emulation over 40 adapter seeds: the 1.5e-3 bar fails for
+    /// 6-9 of them per split, F32 tmp for 1), so the exact CPU oracle is checked with the tmp pinned to F32 (<paramref name="bf16Tmp"/> false), and the BF16 default
+    /// against the CPU prediction of the same formats (<see cref="Qwen3HybridDenseSplitLoraTests.PredictSplitLogits"/>: F16 factors and a BF16-rounded tmp on the head's
+    /// layers, the plain CPU delta on the tail's). The 03ccba2d failures (3.385e-3, 1.738e-3, 2.631e-3) fell inside that BF16 range; the adapter's seed used to change
+    /// on every run (string hashing), so the test passed or failed by luck.
+    /// </remarks>
     [SkippableTheory]
-    [InlineData(1)]
-    [InlineData(2)]
-    [InlineData(3)]
-    public void HybridForward_UnderAnAdapter_MatchesCpuOracleUnderTheSameAdapter(int numGpuLayers)
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(3, false)]
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    [InlineData(3, true)]
+    public void HybridForward_UnderAnAdapter_MatchesCpuOracleUnderTheSameAdapter(int numGpuLayers, bool bf16Tmp)
     {
         Skip.IfNot(IsCudaDriverPresent(), "No CUDA GPU available");
         Skip.If(FindPtxDir() is null, "PTX files not found");
@@ -205,11 +215,17 @@ public sealed unsafe class HybridQwen3HybridDenseTransformerModelSplitParityTest
 
         using var model = HybridQwen3HybridDenseTransformerModel.LoadFromGguf(gguf, config, numGpuLayers, 0, ThreadingConfig.SingleThreaded);
         Assert.True(((IModel)model).SupportsRuntimeLora);
+        var head = (CudaQwen3HybridDenseTransformerModel)typeof(HybridQwen3HybridDenseTransformerModel)
+            .GetField("_headModel", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(model)!;
+        head.LoraTmpBf16Override = bf16Tmp;
+        float[] expected = bf16Tmp
+            ? DotLLM.Tests.Unit.Models.Architectures.Qwen3HybridDenseSplitLoraTests.PredictSplitLogits(gguf, config, numGpuLayers, bf16Tmp: true, tokenIds, positions)
+            : cpuAdapter;
         float[] splitAdapter, splitBase;
         using (ITensor t = model.Forward(tokenIds, positions, -1, null, adapter)) splitAdapter = Last(t, 3, vocab);
         using (ITensor t = model.Forward(tokenIds, positions, -1)) splitBase = Last(t, 3, vocab);
-        _out.WriteLine($"split {numGpuLayers}: adapter effect (cpu) {actMax:E3}");
-        AssertLogitsMatch(cpuAdapter, splitAdapter);
+        _out.WriteLine($"split {numGpuLayers} ({(bf16Tmp ? "BF16 tmp vs CPU prediction" : "F32 tmp vs exact CPU")}): adapter effect (cpu) {actMax:E3}");
+        AssertLogitsMatch(expected, splitAdapter);
         AssertLogitsMatch(cpuBase, splitBase);
     }
 

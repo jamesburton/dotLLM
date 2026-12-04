@@ -26,7 +26,16 @@ public sealed class Qwen3HybridDenseSplitLoraTests : IDisposable
         try { Directory.Delete(_scratch, recursive: true); } catch { /* best-effort */ }
     }
 
-    private static int SeedOf(int seed, int globalLayer, string proj) => seed * 7919 + globalLayer * 131 + proj.GetHashCode(StringComparison.Ordinal) % 9973;
+    // string.GetHashCode is randomised per process: the factors (and so a GPU run's BF16-tmp error) used to differ on every run, which no CPU run could reproduce
+    // (#2152 delta review). FNV-1a over the name is stable.
+    private static int SeedOf(int seed, int globalLayer, string proj) => seed * 7919 + globalLayer * 131 + (int)(StableHash(proj) % 9973);
+
+    private static uint StableHash(string s)
+    {
+        uint h = 2166136261;
+        foreach (char ch in s) { h ^= ch; h *= 16777619; }
+        return h;
+    }
 
     /// <summary>An adapter over every site of global layers [first, first + count), stored at index (globalLayer - indexBase); factor values depend on the GLOBAL layer only.</summary>
     internal static unsafe LoraAdapter Build(ModelConfig full, int first, int count, int indexBase, int seed, int rank = 2, float alpha = 8f, float amp = 0.3f)
@@ -261,4 +270,70 @@ public sealed class Qwen3HybridDenseSplitLoraTests : IDisposable
         Assert.False(new LayerWindowLoraAdapter(plain, 0, Split).HasDora);
         Assert.Throws<LoraNotSupportedException>(() => LoraDora.RequireNone(new LayerWindowLoraAdapter(dora, 0, Split), "window"));
     }
-}
+
+    /// <summary>Rounds, in place, every factor of <paramref name="adapter"/> on layers below <paramref name="layers"/> to F16 (what the CUDA head stages), leaving the rest F32.</summary>
+    internal static unsafe void RoundHeadFactorsToF16(LoraAdapter adapter, int layers)
+    {
+        foreach (var (layer, _, _, w) in adapter.EnumerateWeights()!)
+        {
+            if (layer >= layers) continue;
+            var b = new Span<float>((void*)w.BHandle, w.InputDim * adapter.Rank);
+            var a = new Span<float>((void*)w.AHandle, w.OutputDim * adapter.Rank);
+            for (int i = 0; i < b.Length; i++) b[i] = (float)(Half)b[i];
+            for (int i = 0; i < a.Length; i++) a[i] = (float)(Half)a[i];
+        }
+    }
+
+    /// <summary>
+    /// CPU prediction of the GPU/CPU split's last-row logits under the parity test's adapter (seed 3, rank 2, alpha 8, amp 0.2): the head's layers (below
+    /// <paramref name="split"/>) apply the delta with F16 factors and the stage-1 tmp rounded to BF16 (<paramref name="bf16Tmp"/>, the CUDA default since #2110) or kept
+    /// F32; the tail's layers apply the plain CPU delta. Everything else is the CPU forward, so the prediction isolates the LoRA storage formats.
+    /// </summary>
+    internal static unsafe float[] PredictSplitLogits(GgufFile gguf, ModelConfig cfg, int split, bool bf16Tmp, int[] tokens, int[] positions)
+    {
+        using var cpu = Qwen3HybridDenseTransformerModel.LoadFromGguf(gguf, cfg, ThreadingConfig.SingleThreaded);
+        using var adapter = Build(cfg, 0, cfg.NumLayers, 0, seed: 3, rank: 2, alpha: 8f, amp: 0.2f);
+        RoundHeadFactorsToF16(adapter, split);
+        cpu.LoraTmpEmulation = bf16Tmp ? 2 : 1;   // sequential F32 stage-1 sum, then (2) RNE to BF16
+        cpu.LoraTmpEmuLayerCount = split;
+        using ITensor t = cpu.Forward(tokens, positions, -1, null, adapter);
+        int vocab = cfg.VocabSize, rows = tokens.Length;
+        return new ReadOnlySpan<float>((void*)t.DataPointer, rows * vocab).Slice((rows - 1) * vocab, vocab).ToArray();
+    }
+
+    /// <summary>
+    /// Measurement for the CUDA split parity failure at 03ccba2d (#2152): how far the BF16 tmp on the head's layers alone moves the logits from the exact CPU oracle,
+    /// reported as the GPU test reports it (the first column over <c>1.5e-3 + 5e-3 |cpu|</c>, and the max). The F32-tmp arm (F16 factors only) must stay inside that bar.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public unsafe void SplitPrediction_Bf16TmpOnTheHeadLayers_VersusTheExactOracle(int split)
+    {
+        var (gguf, cfg) = Open(); using var _ = gguf;
+        int[] tokens = [3, 1, 4], positions = [0, 1, 2];
+        float[] exact;
+        using (var cpu = Qwen3HybridDenseTransformerModel.LoadFromGguf(gguf, cfg, ThreadingConfig.SingleThreaded))
+        using (var adapter = Build(cfg, 0, cfg.NumLayers, 0, seed: 3, rank: 2, alpha: 8f, amp: 0.2f))
+        using (ITensor t = cpu.Forward(tokens, positions, -1, null, adapter))
+            exact = new ReadOnlySpan<float>((void*)t.DataPointer, 3 * cfg.VocabSize).Slice(2 * cfg.VocabSize, cfg.VocabSize).ToArray();
+        float[] bf16 = PredictSplitLogits(gguf, cfg, split, bf16Tmp: true, tokens, positions);
+        float[] f32 = PredictSplitLogits(gguf, cfg, split, bf16Tmp: false, tokens, positions);
+
+        static (int Col, float Diff, float Bar, float Max) FirstOver(float[] cpu, float[] other)
+        {
+            int col = -1; float diff = 0, bar = 0, max = 0;
+            for (int c = 0; c < cpu.Length; c++)
+            {
+                float d = MathF.Abs(cpu[c] - other[c]), b = 1.5e-3f + 5e-3f * MathF.Abs(cpu[c]);
+                max = MathF.Max(max, d);
+                if (col < 0 && d > b) { col = c; diff = d; bar = b; }
+            }
+            return (col, diff, bar, max);
+        }
+        var p16 = FirstOver(exact, bf16);
+        var p32 = FirstOver(exact, f32);
+        Console.WriteLine($"PREDICT split {split}: bf16 tmp first-over col {p16.Col} |diff| {p16.Diff:E3} > {p16.Bar:E3}, max {p16.Max:E3}; f32 tmp first-over col {p32.Col}, max {p32.Max:E3}");
+        Assert.Equal(-1, p32.Col);   // F16 factors with an F32 tmp stay inside the GPU test's bar
+    }}

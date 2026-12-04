@@ -33,6 +33,9 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
     /// </summary>
     internal int LoraTmpEmulation { get; set; }
 
+    /// <summary>Emulate only on layers below this index (the GPU head of a GPU/CPU split: the CUDA delta runs there, the CPU tail runs the plain CPU delta); all layers by default.</summary>
+    internal int LoraTmpEmuLayerCount { get; set; } = int.MaxValue;
+
     /// <summary>Block size of the emulated CUDA reduction (mode 3 / 6): 32, 64, 128 (the kernel's) or 256.</summary>
     internal int LoraTmpEmuBlock { get; set; } = 128;
 
@@ -201,7 +204,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
         if (a.GetLayerWeights(layer, proj) is not { } w) return;
         float scale = a.Alpha / a.Rank;
         LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, false);
-        if (LoraTmpEmulation != 0) { ApplyLoraTmpEmulated(x, w, y, seqLen, inDim, outDim, a.Rank, scale, proj); LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, true); return; }
+        if (LoraTmpEmulation != 0 && layer < LoraTmpEmuLayerCount) { ApplyLoraTmpEmulated(x, w, y, seqLen, inDim, outDim, a.Rank, scale, proj); LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, true); return; }
         int passes = LoraMut == LoraMutant.ApplyTwice ? 2 : 1;
         for (int p = 0; p < passes; p++)
         {
