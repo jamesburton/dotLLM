@@ -33,6 +33,9 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
     /// <inheritdoc/>
     public bool SupportsRuntimeLora => true;
 
+    /// <summary>Test seam: drop one of the two state-ownership guards (#2143).</summary>
+    internal NemotronHLora.OwnerMutant LoraOwnerMutant { get; set; }
+
     /// <summary>Test seam: a deliberately wrong delta (mutants).</summary>
     internal CudaMoeLoraHook.Mutant LoraMutation { get; set; }
 

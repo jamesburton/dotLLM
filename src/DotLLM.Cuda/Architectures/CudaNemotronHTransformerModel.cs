@@ -1160,6 +1160,17 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
         // previous prompt's conv history and SSM state first (mirrors the CPU host). Threaded state is never touched.
         if (kvCache is null && _activeSsm is null && positions[0] == 0)
             ResetSequenceState();
+        // #2143: the SSM / conv state and the cached K/V are functions of the adapter that wrote them; never continue them under another (or the base model).
+        {
+            var bound = _activeSsm ?? _ssmCache;
+            var applied = _nemLora?.Source;
+            if (NemotronHLora.BindOwners(kvCache is null ? null : new NemotronHLora.KvOwnerView(kvCache, kvCache.CurrentLength), bound, applied, positions[0] > 0, LoraOwnerMutant))
+            {
+                _context.MakeCurrent();
+                bound.Reset();   // another owner's stale history at position 0: a new sequence
+                NemotronHLora.RebindState(bound, applied);
+            }
+        }
 
         int hiddenSize = Config.HiddenSize;
         int vocabSize = Config.VocabSize;
@@ -1334,6 +1345,14 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
         // Admit every request's adapter BEFORE touching the CUDA context (#2108): a refusal does no device work.
         for (int i = 0; i < requests.Count; i++)
             if (requests[i].Adapter is { } ra) RequireAdapterAcceptable(ra);
+        // ... and every request's state ownership (#2143): a foreign continuation is refused before the first request runs.
+        for (int i = 0; i < requests.Count; i++)
+        {
+            var r = requests[i];
+            var st = ResolveSsm(r.SsmState) ?? _ssmCache;
+            NemotronHLora.CheckOwners(r.KvCache is null ? null : new NemotronHLora.KvOwnerView(r.KvCache, r.KvCache.CurrentLength), null, st,
+                NemotronHLora.Applied(r.Adapter), r.Positions.Span[0] > 0, LoraOwnerMutant);
+        }
 
         _context.MakeCurrent();
 

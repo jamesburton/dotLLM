@@ -58,6 +58,72 @@ public static class NemotronHLora
         };
     }
 
+    /// <summary>Test seam: a deliberately missing ownership guard (mutants of the #2157 review's HIGH 1).</summary>
+    internal enum OwnerMutant
+    {
+        /// <summary>Both guards.</summary>
+        None,
+        /// <summary>The KV cache is never bound or checked.</summary>
+        SkipKv,
+        /// <summary>The recurrent (SSM + conv) state is never bound or checked.</summary>
+        SkipState,
+    }
+
+    private const string StateWhat = "Nemotron-H SSM / conv state";
+
+    /// <summary>
+    /// Refuses (without binding) a forward that would continue a KV cache or a recurrent state another adapter (or the base model) wrote: the conv history and the SSM
+    /// state are functions of the adapted in_proj / out_proj, the cached K/V of the adapted q/k/v. Used to admit a whole batch before any request runs.
+    /// </summary>
+    /// <param name="kvCache">The request's KV cache, or null.</param>
+    /// <param name="kvOwner">Reads a KV cache's owner (hosts whose cache tracks it itself), or null for <see cref="LoraOwnership"/>.</param>
+    /// <param name="state">The recurrent state the forward will advance.</param>
+    /// <param name="adapter">The adapter that will be APPLIED (null for none or a zero-scale adapter).</param>
+    /// <param name="continuing">Position 0 of the forward is greater than 0.</param>
+    /// <param name="mutant">Test seam.</param>
+    internal static void CheckOwners(KvOwnerView? kvCache, Func<object, (bool Bound, object? Owner)>? kvOwner, object state, ILoraAdapter? adapter, bool continuing,
+        OwnerMutant mutant = OwnerMutant.None)
+    {
+        if (!continuing) return;
+        if (kvCache is { } kv && mutant != OwnerMutant.SkipKv && kv.CurrentLength > 0)
+        {
+            var (bound, owner) = (kvOwner ?? LoraOwnership.Get)(kv.Holder);
+            if (bound && !ReferenceEquals(owner, adapter)) throw Conflict("KV cache", owner, adapter);
+        }
+        if (mutant != OwnerMutant.SkipState)
+        {
+            var (bound, owner) = LoraOwnership.Get(state);
+            if (bound && !ReferenceEquals(owner, adapter)) throw Conflict(StateWhat, owner, adapter);
+        }
+    }
+
+    /// <summary>
+    /// Binds the recurrent state (and, through <see cref="LoraOwnership"/>, a KV cache that does not track its owner itself) to the adapter of the forward about to run.
+    /// Throws <see cref="LoraStateConflictException"/> for a foreign continuation; returns true when the state held another owner's stale history and must be reset
+    /// (a forward at position 0). Call <see cref="CheckOwners"/> first when the KV cache tracks its own owner.
+    /// </summary>
+    internal static bool BindOwners(KvOwnerView? kvCache, object state, ILoraAdapter? adapter, bool continuing, OwnerMutant mutant = OwnerMutant.None)
+    {
+        CheckOwners(kvCache, null, state, adapter, continuing, mutant);
+        if (kvCache is { } kv && mutant != OwnerMutant.SkipKv) LoraOwnership.Bind(kv.Holder, adapter, continuing, kv.CurrentLength > 0, "KV cache");
+        if (mutant == OwnerMutant.SkipState) return false;
+        bool stale = LoraOwnership.Bind(state, adapter, continuing, hasHistory: true, StateWhat);
+        return stale;
+    }
+
+    /// <summary>Rebinds a state that was just reset (its owner cleared) to <paramref name="adapter"/>.</summary>
+    internal static void RebindState(object state, ILoraAdapter? adapter) => LoraOwnership.Bind(state, adapter, continuing: false, hasHistory: false, StateWhat);
+
+    /// <summary>The adapter a forward APPLIES: null for none and for a zero-scale adapter (which runs the base forward, so its state is the base model's).</summary>
+    internal static ILoraAdapter? Applied(ILoraAdapter? adapter) => adapter is not null && !LoraScale.IsZero(adapter) ? adapter : null;
+
+    /// <summary>A KV cache as the ownership guard sees it: the instance and its current length.</summary>
+    internal readonly record struct KvOwnerView(object Holder, int CurrentLength);
+
+    private static LoraStateConflictException Conflict(string what, object? owner, ILoraAdapter? adapter) => new(
+        $"The {what} belongs to {(owner is null ? "the base model" : "another LoRA adapter")} and cannot be continued under {(adapter is null ? "the base model" : "this LoRA adapter")}: "
+        + "Nemotron-H sequence state is never shared across adapters. Start a new sequence (position 0) or use a fresh state (#2143).");
+
     /// <summary>Parses <c>mlp.experts.{j}.{up|down}_proj</c>.</summary>
     public static bool TryParseExpertSite(string proj, out int expert, out string kind)
     {

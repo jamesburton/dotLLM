@@ -849,6 +849,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         // previous prompt's conv history and SSM state before recording (mirrors the CPU host). Threaded state is untouched.
         if (kvCache is null && _activeSsm is null && positions[0] == 0)
             ResetSequenceState();
+        BindLoraOwners(kvCache, positions[0] > 0);   // #2143: before any recording; refuses a foreign continuation
 
         int hiddenSize = Config.HiddenSize;
         int numHeads = Config.NumAttentionHeads;
@@ -1037,6 +1038,13 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
 
         // A batch with an adapter runs per sequence through the adapter-aware forward, each request with its OWN adapter (or none):
         // no cross-sequence fusion, because the stacked LM-head fan below has no delta hook.
+        // ... and every request's state ownership (#2143): a foreign continuation is refused before the first request runs.
+        for (int i = 0; i < requests.Count; i++)
+        {
+            var r = requests[i];
+            CheckLoraOwners(r.KvCache, ResolveSsm(r.SsmState) ?? _ssmCache, NemotronHLora.Applied(r.Adapter), r.Positions.Span[0] > 0);
+        }
+
         if (anyAdapter)
         {
             AdmitBatchLoraUploads(requests);   // every upload of the batch admitted before any request runs (#2140)

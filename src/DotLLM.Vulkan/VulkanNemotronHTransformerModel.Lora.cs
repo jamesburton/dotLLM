@@ -282,6 +282,40 @@ public sealed partial class VulkanNemotronHTransformerModel
         VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), fmt, LoraSiteContract, scratchBytes: Math.Max(0, tmp - _loraTmpBytes));
     }
 
+    /// <summary>Test seam: drop one of the two state-ownership guards (#2143).</summary>
+    internal NemotronHLora.OwnerMutant LoraOwnerMutant { get; set; }
+
+    private static NemotronHLora.KvOwnerView? KvView(IKvCache? kv) => kv is null ? null : new NemotronHLora.KvOwnerView(kv, kv.CurrentLength);
+
+    private static (bool Bound, object? Owner) KvOwner(object kv)
+        => kv is VulkanNemotronHKvCache vk ? vk.LoraOwnerState : DotLLM.Core.Lora.LoraOwnership.Get(kv);
+
+    private void CheckLoraOwners(IKvCache? kvCache, VulkanSsmStateCache state, ILoraAdapter? applied, bool continuing)
+        => NemotronHLora.CheckOwners(KvView(kvCache), KvOwner, state, applied, continuing, LoraOwnerMutant);
+
+    /// <summary>
+    /// Binds the KV cache (its own owner field, shared with the other Vulkan hosts) and the recurrent state (model-owned or threaded) to the adapter this forward
+    /// applies (#2143). A foreign continuation throws <see cref="LoraStateConflictException"/> before anything is recorded; another owner's stale state at position 0
+    /// is reset (a new sequence).
+    /// </summary>
+    private void BindLoraOwners(IKvCache? kvCache, bool continuing)
+    {
+        var state = _activeSsm ?? _ssmCache;
+        var applied = _currentLora?.Source;
+        CheckLoraOwners(kvCache, state, applied, continuing);
+        if (LoraOwnerMutant != NemotronHLora.OwnerMutant.SkipKv)
+        {
+            if (kvCache is VulkanNemotronHKvCache vk) vk.BindLoraOwner(applied, continuing);
+            else if (kvCache is not null) DotLLM.Core.Lora.LoraOwnership.Bind(kvCache, applied, continuing, kvCache.CurrentLength > 0, "KV cache");
+        }
+        if (LoraOwnerMutant != NemotronHLora.OwnerMutant.SkipState
+            && NemotronHLora.BindOwners(null, state, applied, continuing))
+        {
+            state.Reset();   // another owner's stale history at position 0: a new sequence
+            NemotronHLora.RebindState(state, applied);
+        }
+    }
+
     private int MaxTopK()
     {
         int k = 1;

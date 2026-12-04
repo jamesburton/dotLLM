@@ -31,6 +31,9 @@ public sealed unsafe partial class NemotronHTransformerModel
     private (string[] Up, string[] Down)? _loraExperts;
 
     internal NemotronHLoraMutant LoraMutant { get; set; }
+
+    /// <summary>Test seam: drop one of the two state-ownership guards (#2143).</summary>
+    internal NemotronHLora.OwnerMutant LoraOwnerMutant { get; set; }
     internal string? LoraMutantSite { get; set; }
 
     /// <summary>Test tap on every routing decision: (layer, token, sigmoid probabilities, selection bias, selected experts). Null (the default) costs one null check per token.</summary>

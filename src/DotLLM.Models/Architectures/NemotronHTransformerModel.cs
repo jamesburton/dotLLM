@@ -630,6 +630,15 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         // previous prompt's conv history and SSM state first. A caller-threaded state (_activeSsm) is never touched.
         if (kvCache is null && _activeSsm is null && positions[0] == 0)
             ResetSequenceState();
+        // #2143: the SSM / conv state and the cached K/V are functions of the adapter that wrote them; never continue them under another (or the base model).
+        {
+            var bound = _activeSsm ?? _ssmCache;
+            if (NemotronHLora.BindOwners(kvCache is null ? null : new NemotronHLora.KvOwnerView(kvCache, kvCache.CurrentLength), bound, _lora, positions[0] > 0, LoraOwnerMutant))
+            {
+                bound.Reset();   // another owner's stale history at position 0: a new sequence
+                NemotronHLora.RebindState(bound, _lora);
+            }
+        }
         int vocabSize = Config.VocabSize;
         bool lastOnly = lastTokenLogitsOnly && seqLen > 1;
         var result = UnmanagedTensor.Allocate(new TensorShape(lastOnly ? 1 : seqLen, vocabSize), DType.Float32, deviceId);
@@ -843,6 +852,14 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         // Admit every request's adapter before any forward (#2108): a refusal leaves no request half run.
         for (int i = 0; i < requests.Count; i++)
             if (requests[i].Adapter is { } ra) RequireAdapterAcceptable(ra);
+        // ... and every request's state ownership (#2143): a foreign continuation is refused before the first request runs.
+        for (int i = 0; i < requests.Count; i++)
+        {
+            var r = requests[i];
+            var st = ResolveSsm(r.SsmState) ?? _ssmCache;
+            NemotronHLora.CheckOwners(r.KvCache is null ? null : new NemotronHLora.KvOwnerView(r.KvCache, r.KvCache.CurrentLength), null, st,
+                NemotronHLora.Applied(r.Adapter), r.Positions.Span[0] > 0, LoraOwnerMutant);
+        }
 
         if (requests.Count >= 2)
         {
