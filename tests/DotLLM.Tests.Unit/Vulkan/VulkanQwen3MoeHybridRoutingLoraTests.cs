@@ -125,6 +125,40 @@ public sealed unsafe class VulkanQwen3MoeHybridRoutingLoraTests
         Assert.True(flips >= 3, $"only {flips} selections flipped: the router tests could not tell 'applied before top-k' from 'applied after'");
     }
 
+    /// <summary>
+    /// #2143: the same adapter written as a Hugging Face PEFT directory (GDN, shared expert, attention, experts, router, shared gate), loaded by <c>PeftAdapterLoader</c> and run on Vulkan, equals the
+    /// merged-weights Vulkan model with identical routing and the in-memory adapter's run. (This fixture has NKHead 1, so the value-head permutation is the identity here; the device receives the factors
+    /// the loader produced, the permutation itself is pinned by the CPU loader suite.)
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PeftLoadedAdapter_AllSites_MatchesMergedWeightsAndInMemoryAdapter(bool decode)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var fx = Fx.Build(5);
+        using var source = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true).Concat(Fx.RoutingSites()), rank: 2, alpha: 4f, amplitude: 0.1f, narrowToF16: true);
+        string dir = Qwen3MoeHybridPeftLoadLoraTests.WritePeft(Path.Combine(Path.GetTempPath(), $"dotllm-peft-vk-{Guid.NewGuid():N}"), source);
+        try
+        {
+            using var loaded = DotLLM.Models.Architectures.PeftAdapterLoader.LoadFromDirectory("hf", dir, fx.Config);
+            var baseRun = Gpu(fx, spv, null, decode);
+            var merged = Merged(source, spv, decode);
+            var fromMemory = Gpu(fx, spv, source, decode);
+            long dispatches = 0;
+            var fromDisk = Gpu(fx, spv, loaded, decode, inspect: m => dispatches = m.LoraSiteDispatches);
+            float effect = MaxDiff(baseRun.Logits, merged.Logits);
+            Assert.True(effect > EffectMin, $"the adapter barely moves the merged logits ({effect:E2})");
+            Assert.True(dispatches >= 1, "the Vulkan hook never ran for the PEFT-loaded adapter");
+            Assert.Equal(0, SelectionDiffs(merged.Sel, fromDisk.Sel));
+            float vsMemory = MaxDiff(fromMemory.Logits, fromDisk.Logits);
+            Assert.True(vsMemory < 1e-6f, $"PEFT-loaded vs in-memory adapter on Vulkan: {vsMemory:E2}");
+            float vsMerged = MaxDiff(merged.Logits, fromDisk.Logits);
+            Assert.True(vsMerged < MergeTol + EffectFrac * effect, $"PEFT-loaded vs merged on Vulkan: {vsMerged:E2} (effect {effect:E2})");
+        }
+        finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+    }
+
     /// <summary>Every site, routing included, prefill and prefill + a decode step (the single-token fused-route bypass).</summary>
     [SkippableTheory]
     [InlineData(false)]

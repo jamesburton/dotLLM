@@ -69,6 +69,12 @@ public static unsafe partial class MoeSwiGluMlp
     /// tolerance measures activation-quantization error rather than kernel divergence — and does so
     /// ISA-dependently, passing on a pre-AVX2 host. Issue #229.</para>
     /// </param>
+    /// <param name="loraAdapter">
+    /// Optional active LoRA adapter (#2143). Its <c>mlp.gate</c> delta joins the raw router logits before the router bias, softmax and top-k; its <c>mlp.experts.{j}.{gate,up,down}_proj</c>
+    /// deltas are added to the I2_S GEMM output of the rows routed to expert j (after the per-expert absmean scale, i.e. where llama.cpp <c>build_lora_mm_id</c> adds them), gate/up before the
+    /// relu² GLU and Sub-LN, down before the top-k weighting.
+    /// </param>
+    /// <param name="loraLayer">Layer index used to resolve the adapter entries (negative = none).</param>
     [SkipLocalsInit]
     public static void ExecuteBitNetMoe(
         ReadOnlySpan<float> hidden,
@@ -83,7 +89,8 @@ public static unsafe partial class MoeSwiGluMlp
         int hiddenSize, int intermediateSize, int seqLen,
         bool normTopKProb, float rmsEps,
         ComputeThreadPool? threadPool = null,
-        bool useFloatTier = false)
+        bool useFloatTier = false,
+        DotLLM.Core.Lora.ILoraAdapter? loraAdapter = null, int loraLayer = -1)
     {
         if (hidden.Length < (long)seqLen * hiddenSize)
             throw new ArgumentException("hidden too small", nameof(hidden));
@@ -124,7 +131,8 @@ public static unsafe partial class MoeSwiGluMlp
                 numExperts, numExpertsPerTok,
                 hiddenSize, seqLen,
                 normTopKProb,
-                gateBias);
+                gateBias,
+                loraAdapter: loraAdapter, loraLayer: loraLayer, routerLora: loraAdapter is not null);
 
             // Gather per-assignment input row (all top-k slots of token t share hidden[t])
             // and the routed expert id. assignExpert is laid out [t*k + slot] == row index.
@@ -162,6 +170,17 @@ public static unsafe partial class MoeSwiGluMlp
                     batchInPtr, upOutPtr, intermediateSize, hiddenSize, n,
                     rowExpertIds, threadPool, useFloatTier);
 
+                if (loraAdapter is not null && loraLayer >= 0)
+                {
+                    // #2143: routed-expert deltas on the (scaled) ternary projection outputs, before relu²·up and the Sub-LN.
+                    for (int a = 0; a < n; a++)
+                    {
+                        int e = rowExpertIds[a];
+                        ApplyLoraDelta(loraAdapter, loraLayer, ExpertProjectionName(e, "gate_proj"), batchInPtr + (long)a * hiddenSize, gateOutPtr + (long)a * intermediateSize, 1, hiddenSize, intermediateSize);
+                        ApplyLoraDelta(loraAdapter, loraLayer, ExpertProjectionName(e, "up_proj"), batchInPtr + (long)a * hiddenSize, upOutPtr + (long)a * intermediateSize, 1, hiddenSize, intermediateSize);
+                    }
+                }
+
                 // inter = ffn_sub_norm_e( relu²(gate) * up )   per-expert Sub-LN
                 for (int a = 0; a < n; a++)
                 {
@@ -177,6 +196,10 @@ public static unsafe partial class MoeSwiGluMlp
                     downBank, downRowBytes, downScales,
                     interPtr, downOutPtr, hiddenSize, intermediateSize, n,
                     rowExpertIds, threadPool, useFloatTier);
+
+                if (loraAdapter is not null && loraLayer >= 0)
+                    for (int a = 0; a < n; a++)
+                        ApplyLoraDelta(loraAdapter, loraLayer, ExpertProjectionName(rowExpertIds[a], "down_proj"), interPtr + (long)a * intermediateSize, downOutPtr + (long)a * hiddenSize, 1, intermediateSize, hiddenSize);
 
                 // Weighted top-k accumulation → output[t] = Σ_slot w * down_out[t*k+slot].
                 fixed (float* outPtr = output)

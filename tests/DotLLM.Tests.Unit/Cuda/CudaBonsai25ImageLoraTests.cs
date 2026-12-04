@@ -25,11 +25,12 @@ public sealed class CudaBonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLora
     private const double KlLimit = 3e-3;   // the Vulkan-vs-CPU image bound this port mirrors
 
     /// <summary>
-    /// CUDA-vs-CPU KL bound for stage 0 of the TEXT prompt with the real AtomicChat adapter (the final prefill row). That stage is so sensitive to the F32 reduction order of the
-    /// LoRA stage-1 tmp (the adapter cancels a 0.5 component to 0.001 at 128 sites) that two valid F32 reductions on the CPU alone differ by KL 6.6e-5 .. 1.5e-3 (sequential,
-    /// reverse, the CUDA kernel's warp-tree order at block 32/64/128/256 with and without FMA, exact double, and the normal CPU kernel; docs/PRECISION.md E22,
-    /// <c>Bonsai25LoraTmpBf16CpuReferenceTests</c>). The bound is 3x the largest of those, 5e-3, and only for this stage; every other stage and the image prompt keep
-    /// <see cref="KlLimit"/>. A dropped adapter sits at the adapter's own effect (CPU 3.6e-2), 7x above this bound, so the bound can still fail (asserted below).
+    /// CUDA-vs-CPU KL bound for stage 0 of the TEXT prompt with the real AtomicChat adapter (the final prefill row). The int8-activation (W2A8) PQ2_0 kernels of the CPU and CUDA digitise any perturbation
+    /// to a noise floor (docs/PRECISION.md E22, #2126), and the adapter cancels a 0.5 component to 0.001 at 128 sites, so ANY valid re-roll of the LoRA stage-1 tmp lands somewhere in that floor: two valid
+    /// F32 reductions on the CPU alone differ by KL 6.6e-5 .. 1.5e-3 (sequential, reverse, the CUDA kernel's warp-tree order at block 32/64/128/256 with and without FMA, exact double, the normal CPU
+    /// kernel; <c>Bonsai25LoraTmpBf16CpuReferenceTests</c>), and the BF16 tmp (the default since 2026-12-03) is one more re-roll: CUDA BF16-vs-F32 text KL 2.1e-3, CPU emulation 3.4e-4. The bound stays 5e-3
+    /// (2.4x the largest measured re-roll, 3x the largest CPU order spread; not loosened for BF16) and applies to this stage only; every other stage and the image prompt keep <see cref="KlLimit"/>.
+    /// A dropped adapter sits at the adapter's own effect (CPU 3.6e-2), 7x above this bound, so the bound can still fail (asserted below).
     /// </summary>
     private const double Stage0TextBound = 5e-3;
     private readonly Bonsai25ImageLoraTests.Fixture _fx;

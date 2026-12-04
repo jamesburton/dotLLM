@@ -96,9 +96,9 @@ public static unsafe class CudaMoeFfn
     internal static void ForwardWithHostExperts(
         nint hiddenF32, nint outputF32, int seqLen, CudaMoeLayerWeights weights,
         CudaMoeScratch scratch, nint cublasHandle, CudaKernels kernels, nint stream, CudaMoeHostExperts? hostExperts,
-        DotLLM.Models.Architectures.MoeLayerWeights? nextHostLayer = null, bool graphSafe = false)
+        DotLLM.Models.Architectures.MoeLayerWeights? nextHostLayer = null, bool graphSafe = false, CudaMoeLoraHook? lora = null)
         => ForwardCore(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, null, false, null, hostExperts,
-            nextHostLayer, graphSafe);
+            nextHostLayer, graphSafe, lora);
 
     /// <summary>Runs the expert body after architecture-specific routing populated scratch TopkIdx/TopkWeight.</summary>
     internal static void ForwardWithPrecomputedRouting(
@@ -107,6 +107,9 @@ public static unsafe class CudaMoeFfn
         Action<nint, nint, nint, int, int, int, nint>? packedQ4Projection = null)
         => ForwardCore(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, null, true, packedQ4Projection, null);
 
+    /// <summary>Test seam (null in production): called once per MoE layer invocation with the selected expert ids, token-major <c>[seqLen * topK]</c>, after the router's top-k. Reading them synchronises the stream and downloads them, so a tap must not be set while a decode graph captures (an adapter forward never captures).</summary>
+    internal static Action<int[]>? RoutingTap { get; set; }
+
     private static void ForwardCore(
         nint hiddenF32, nint outputF32, int seqLen, CudaMoeLayerWeights weights,
         CudaMoeScratch scratch, nint cublasHandle, CudaKernels kernels, nint stream,
@@ -114,9 +117,11 @@ public static unsafe class CudaMoeFfn
         Action<nint, nint, nint, int, int, int, nint>? packedQ4Projection, CudaMoeHostExperts? hostExperts,
         DotLLM.Models.Architectures.MoeLayerWeights? nextHostLayer = null, bool graphSafe = false, CudaMoeLoraHook? lora = null)
     {
-        if (lora is not null && (weights.Precision == MoePrecision.BitNetI2S || weights.HostExperts is not null || hostExperts is not null || graphSafe))
+        if (lora is not null && graphSafe)
             throw new DotLLM.Core.Lora.LoraNotSupportedException(typeof(CudaMoeFfn),
-                "Per-expert LoRA runs on the resident routed-expert path only (not BitNet I2_S, CPU-resident experts or graph capture).");
+                "MoE LoRA has no hook in a graph-captured decode.");
+        // CPU-resident experts (--cpu-moe, #1187) take the adapter through the CPU leg (#2143): the router / shared-expert deltas are applied here on the GPU, the routed-expert deltas by the CPU kernel
+        // (the adapter is passed to Run per call: nothing adapter-related is kept on the shared host-expert object, so a replayed decode graph can never pick up an earlier adapter's deltas).
         if (!kernels.HasMoeKernels)
             throw new InvalidOperationException(
                 "MoE kernels not available. Compile native/kernels/moe_ffn.cu to PTX.");
@@ -131,7 +136,7 @@ public static unsafe class CudaMoeFfn
         if (weights.Precision == MoePrecision.BitNetI2S)
         {
             ForwardBitNetI2S(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream,
-                forceUseI2SBatchedGemm);
+                forceUseI2SBatchedGemm, lora);
             return;
         }
 
@@ -154,7 +159,8 @@ public static unsafe class CudaMoeFfn
                 seqLen, hidden, E, stream);
 
             // ── Step 2a: router LoRA (#2131): llama.cpp adapts gate_inp, so the delta joins the raw logits BEFORE the router bias, softmax and top-k ──
-            lora?.ApplySite(kernels, stream, "mlp.gate", hiddenF32, scratch.Logits, seqLen);
+            if (lora?.Mutation != CudaMoeLoraHook.Mutant.RouterAfterTopk)
+                lora?.ApplySite(kernels, stream, "mlp.gate", hiddenF32, scratch.Logits, seqLen);
 
             // ── Step 2b: additive router bias (gpt-oss, issue #348) ──
             // MUST run before softmax/top-k — same ordering as ForwardBitNetI2S's identity-MoTE
@@ -188,6 +194,17 @@ public static unsafe class CudaMoeFfn
                     kernels.LaunchMoeRenormTopk(scratch.TopkWeight, seqLen, K, stream);
             }
 
+            // Test seams (null / not the mutant in production): the mutant applies the router delta only now, after the selection; the tap reads the selection.
+            if (lora?.Mutation == CudaMoeLoraHook.Mutant.RouterAfterTopk)
+                lora.ApplySite(kernels, stream, "mlp.gate", hiddenF32, scratch.Logits, seqLen);
+            if (RoutingTap is { } tap)
+            {
+                CudaDriverApi.cuStreamSynchronize(stream).ThrowOnError();
+                var ids = new int[totalAssign];
+                fixed (int* p = ids)
+                    CudaDriverApi.cuMemcpyDtoH_v2((nint)p, scratch.TopkIdx, (nuint)((long)totalAssign * sizeof(int))).ThrowOnError();
+                tap(ids);
+            }
         }
 
         // Device-routed decode (#1182): a resident layer on the fully grouped Q4_1 body builds its pointer arrays from the
@@ -237,11 +254,11 @@ public static unsafe class CudaMoeFfn
         {
             if (hostExperts is null)
                 throw new InvalidOperationException("This MoE layer keeps its routed experts on the CPU, but no CPU leg was supplied.");
-            if (TryRunHostLayerSplit(hiddenF32, outputF32, seqLen, weights, hostMoe, nextHostLayer, scratch, cublasHandle,
-                    kernels, stream, hostExperts, topkIdxHost, packedQ4Projection))
+            if (lora is null && TryRunHostLayerSplit(hiddenF32, outputF32, seqLen, weights, hostMoe, nextHostLayer, scratch, cublasHandle,
+                    kernels, stream, hostExperts, topkIdxHost, packedQ4Projection))   // the GPU/CPU split streams experts to the device: an adapter runs the whole layer on the CPU leg
                 return;
-            RunSharedExperts(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, packedQ4Projection);
-            hostExperts.Run(hostMoe, topkIdxHost, seqLen, scratch.DownBatch, stream);
+            RunSharedExperts(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, packedQ4Projection, lora);
+            hostExperts.Run(hostMoe, topkIdxHost, seqLen, scratch.DownBatch, stream, lora?.Source, lora?.Layer ?? -1);
             kernels.LaunchMoeAxpyUnweightedF32(outputF32, scratch.DownBatch, seqLen, hidden, stream);
             return;
         }
@@ -521,7 +538,7 @@ public static unsafe class CudaMoeFfn
         }
 
         // ── Step 8: shared-expert path (DeepSeek / Qwen1.5-MoE) ──
-        RunSharedExperts(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, packedQ4Projection);
+        RunSharedExperts(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, packedQ4Projection, lora);
     }
 
     /// <summary>
@@ -779,19 +796,38 @@ public static unsafe class CudaMoeFfn
     private static void RunSharedExperts(
         nint hiddenF32, nint outputF32, int seqLen, CudaMoeLayerWeights weights,
         CudaMoeScratch scratch, nint cublasHandle, CudaKernels kernels, nint stream,
-        Action<nint, nint, nint, int, int, int, nint>? packedQ4Projection)
+        Action<nint, nint, nint, int, int, int, nint>? packedQ4Projection, CudaMoeLoraHook? lora = null)
     {
         int hidden = weights.HiddenSize;
         if (weights.NumSharedExperts > 0 && weights.SharedIntermediateSize > 0)
         {
             int sI = weights.SharedIntermediateSize;
+            // Shared-expert LoRA (#2143): one shared expert uses mlp.shared_expert.*; several use the fused mlp.shared_experts.* sites (width n*sI, expert k = slice k). The gate vector stays single-expert.
+            int nShared = weights.NumSharedExperts;
+            bool multi = nShared > 1;
+            string gateSite = multi ? "mlp.shared_experts.gate_proj" : "mlp.shared_expert.gate_proj";
+            string upSite = multi ? "mlp.shared_experts.up_proj" : "mlp.shared_expert.up_proj";
+            string downSite = multi ? "mlp.shared_experts.down_proj" : "mlp.shared_expert.down_proj";
             // Compute sigmoid scale once per token if Qwen1.5-MoE shared_expert_gate.
             bool hasGate = weights.SharedExpertGate != 0;
             if (hasGate)
             {
-                kernels.LaunchMoeSigmoidLogitF32(
-                    hiddenF32, weights.SharedExpertGate, scratch.SharedScale,
-                    seqLen, hidden, stream);
+                if (lora is not null && !multi && lora.Targets("mlp.shared_expert_gate"))
+                {
+                    // The gate vector's LoRA delta (hidden -> 1) joins the LOGIT before the sigmoid. The fused logit+sigmoid kernel cannot take a delta, so while the adapter targets this site the
+                    // logit is a plain GEMV, the delta is added to it and an in-place sigmoid turns it into the scale (same values as the fused kernel up to summation order).
+                    CudaGemm.LinearF32(cublasHandle, hiddenF32, weights.SharedExpertGate, scratch.SharedScale, seqLen, hidden, 1, stream);
+                    bool afterSigmoid = lora.Mutation == CudaMoeLoraHook.Mutant.GateAfterSigmoid;   // test mutant: the delta joins the scale, not the logit
+                    if (!afterSigmoid) lora.ApplySite(kernels, stream, "mlp.shared_expert_gate", hiddenF32, scratch.SharedScale, seqLen);
+                    kernels.LaunchSigmoidF32(scratch.SharedScale, seqLen, stream);
+                    if (afterSigmoid) lora.ApplySite(kernels, stream, "mlp.shared_expert_gate", hiddenF32, scratch.SharedScale, seqLen);
+                }
+                else
+                {
+                    kernels.LaunchMoeSigmoidLogitF32(
+                        hiddenF32, weights.SharedExpertGate, scratch.SharedScale,
+                        seqLen, hidden, stream);
+                }
             }
 
             for (int s = 0; s < weights.NumSharedExperts; s++)
@@ -810,6 +846,19 @@ public static unsafe class CudaMoeFfn
                     dequantF16: scratch.DequantF16, dequantF32: scratch.DequantF32,
                 gemvInputF16: scratch.GemvInputF16, gemvOutputF16: scratch.GemvOutputF16,
                     outputF32: scratch.SharedUpBatch, packedQ4Projection: packedQ4Projection);
+                if (multi)
+                {
+                    lora?.ApplySiteOutputSlice(kernels, stream, gateSite, hiddenF32, scratch.SharedGateBatch, seqLen, s, nShared, sI);
+                    lora?.ApplySiteOutputSlice(kernels, stream, upSite, hiddenF32, scratch.SharedUpBatch, seqLen, s, nShared, sI);
+                }
+                else
+                {
+                    lora?.ApplySite(kernels, stream, gateSite, hiddenF32, scratch.SharedGateBatch, seqLen);   // after the projection, before SwiGLU
+                    lora?.ApplySite(kernels, stream, upSite, hiddenF32, scratch.SharedUpBatch, seqLen);
+                    // The HF DeepSeek spelling of the same fused MLP (the loader fused n_shared experts into this one): an adapter carries one spelling, the other is a no-op.
+                    lora?.ApplySite(kernels, stream, "mlp.shared_experts.gate_proj", hiddenF32, scratch.SharedGateBatch, seqLen);
+                    lora?.ApplySite(kernels, stream, "mlp.shared_experts.up_proj", hiddenF32, scratch.SharedUpBatch, seqLen);
+                }
                 kernels.LaunchSwiGLUF32(
                     scratch.SharedGateBatch, scratch.SharedUpBatch, scratch.SharedSiluBatch,
                     sI, seqLen, stream);
@@ -820,6 +869,13 @@ public static unsafe class CudaMoeFfn
                     dequantF16: scratch.DequantF16, dequantF32: scratch.DequantF32,
                 gemvInputF16: scratch.GemvInputF16, gemvOutputF16: scratch.GemvOutputF16,
                     outputF32: scratch.SharedDownBatch, packedQ4Projection: packedQ4Projection);
+                if (!multi)
+                {
+                    lora?.ApplySite(kernels, stream, downSite, scratch.SharedSiluBatch, scratch.SharedDownBatch, seqLen);   // before the sigmoid shared-expert gate scales the row
+                    lora?.ApplySite(kernels, stream, "mlp.shared_experts.down_proj", scratch.SharedSiluBatch, scratch.SharedDownBatch, seqLen);
+                }
+                else
+                    lora?.ApplySiteInputSlice(kernels, stream, downSite, scratch.SharedSiluBatch, scratch.SharedDownBatch, seqLen, s, nShared, sI);   // expert s's own input-column block of the fused down factor, on its own down output
 
                 if (hasGate)
                 {
@@ -833,8 +889,10 @@ public static unsafe class CudaMoeFfn
                         outputF32, scratch.SharedDownBatch, seqLen, hidden, stream);
                 }
             }
+
         }
     }
+
 
     /// <summary>
     /// Per-(expert, slot) weighted accumulation into <paramref name="outputF32"/>, extracted
@@ -952,7 +1010,7 @@ public static unsafe class CudaMoeFfn
         int seqLen,
         CudaMoeLayerWeights weights,
         CudaMoeScratch scratch, nint cublasHandle, CudaKernels kernels, nint stream,
-        bool? forceUseI2SBatchedGemm = null)
+        bool? forceUseI2SBatchedGemm = null, CudaMoeLoraHook? lora = null)
     {
         if (!kernels.HasBitNetMoeKernels)
             throw new InvalidOperationException(
@@ -993,6 +1051,10 @@ public static unsafe class CudaMoeFfn
             cublasHandle, hiddenF32, weights.Router, scratch.Logits,
             seqLen, hidden, E, stream);
 
+        // ── Step 2a: router LoRA (#2143), on the raw logits BEFORE the router bias and the top-k (CPU: Route(routerLora)). ──
+        if (lora?.Mutation != CudaMoeLoraHook.Mutant.RouterAfterTopk)
+            lora?.ApplySite(kernels, stream, "mlp.gate", hiddenF32, scratch.Logits, seqLen);
+
         // ── Step 2b: additive router bias (identity-MoTE / Qwen3 aux-loss-free routing) ──
         // MUST run before softmax/top-k — mirrors MoeSwiGluMlp.Route's CPU ordering exactly
         // (bias shifts both the top-k argmax AND the softmax probabilities feeding assignWeight).
@@ -1007,6 +1069,8 @@ public static unsafe class CudaMoeFfn
         // ── Step 4: optional renorm of top-k weights ──
         if (weights.NormTopKProb)
             kernels.LaunchMoeRenormTopk(scratch.TopkWeight, seqLen, K, stream);
+        if (lora?.Mutation == CudaMoeLoraHook.Mutant.RouterAfterTopk)
+            lora.ApplySite(kernels, stream, "mlp.gate", hiddenF32, scratch.Logits, seqLen);
 
         // ── Step 5: download top-k indices to host for per-expert bucketing (same strategy
         // as Forward — see its Step 5/6 comments for the full rationale). ──
@@ -1017,6 +1081,8 @@ public static unsafe class CudaMoeFfn
             CudaDriverApi.cuMemcpyDtoH_v2(
                 (nint)p, scratch.TopkIdx,
                 (nuint)((long)totalAssign * sizeof(int))).ThrowOnError();
+
+        RoutingTap?.Invoke(topkIdxHost);   // test seam: the selected experts (the stream is already synchronised), null in production
 
         Span<int> counts = stackalloc int[E];
         counts.Clear();
@@ -1103,11 +1169,24 @@ public static unsafe class CudaMoeFfn
                 }
             }
 
+            // 2b. Routed-expert LoRA (#2143): the delta joins the (absmean-scaled) ternary projection outputs, before relu²·GLU and the Sub-LN (llama.cpp build_lora_mm_id).
+            bool deltaAfterActivation = lora?.Mutation == CudaMoeLoraHook.Mutant.DeltaAfterActivation;   // test mutant: the delta lands on the activation output instead
+            if (!deltaAfterActivation)
+            {
+                lora?.Apply(kernels, stream, e, "gate_proj", scratch.GatheredInput, scratch.GateBatch, batch);
+                lora?.Apply(kernels, stream, e, "up_proj", scratch.GatheredInput, scratch.UpBatch, batch);
+            }
+
             // 3. inter = ffn_sub_norm_e( relu²(gate) * up ). relu²·GLU is elementwise over the
             //    whole [batch, I] block in one launch (same shape as LaunchSwiGLUF32); the
             //    per-expert Sub-LN is RMSNorm — per-row-independent, so one call over
             //    rows=batch with this expert's Sub-LN weight covers the whole bucket, in-place.
             kernels.LaunchReLU2GLUF32(scratch.GateBatch, scratch.UpBatch, scratch.SiluBatch, I, batch, stream);
+            if (deltaAfterActivation)
+            {
+                lora!.Apply(kernels, stream, e, "gate_proj", scratch.GatheredInput, scratch.SiluBatch, batch);
+                lora.Apply(kernels, stream, e, "up_proj", scratch.GatheredInput, scratch.SiluBatch, batch);
+            }
             kernels.LaunchRmsNormF32(
                 scratch.SiluBatch, weights.ExpertFfnSubNormF32[e], scratch.SiluBatch,
                 I, weights.RmsEps, batch, stream);
@@ -1131,6 +1210,8 @@ public static unsafe class CudaMoeFfn
                         n: hidden, k: I, stream);
                 }
             }
+
+            lora?.Apply(kernels, stream, e, "down_proj", scratch.SiluBatch, scratch.DownBatch, batch);   // #2143: on the down output, before the router weight scales the row
 
             // 5. Per-slot weighted axpy into output — shared with the F32/Quantized path.
             DispatchExpertAxpySlots(
@@ -1397,6 +1478,7 @@ public sealed unsafe class CudaMoeScratch : IDisposable
     internal nint DownRowScale => _downRowScale;
     internal nint SharedGateBatch => _sharedGateBatch;
     internal nint SharedUpBatch => _sharedUpBatch;
+
     internal nint SharedSiluBatch => _sharedSiluBatch;
     internal nint SharedDownBatch => _sharedDownBatch;
     internal nint SharedScale => _sharedScale;
