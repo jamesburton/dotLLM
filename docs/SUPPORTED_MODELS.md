@@ -116,12 +116,12 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 |---|---|---|---|
 | Plain-GQA dense-host architectures (Llama, Mistral, Phi, Qwen, Granite with foldable scalars, BitNet, ...) | applies | applies | applies |
 | MLA (`DeepSeekV2`, `DeepSeekV3`) | applies | dense-FFN sites only; MLA attention entries refused | applies, any rank (`kv_a_proj_with_mqa`, and `kv_b_proj` on the absorbed path through its absorbed product, #2158) |
-| MoE on the dense host (`Mixtral`, `QwenMoe`, `GraniteMoe`, `GptOss`, `Glm4Moe`, `MiMoV2`, `Flint`) | applies | attention and dense-layer FFN only; routed-expert entries refused | applies |
+| MoE on the dense host (`Mixtral`, `QwenMoe`, `GraniteMoe`, `GptOss`, `Glm4Moe`, `MiMoV2`, `Flint`) | applies (routed experts, router, shared expert and shared gate; #2143) | applies attention, dense-layer FFN, routed experts, router and shared sites (#2143; RTX 3060 framework run: 78/78 at 84f7545d, the CPU-vs-CUDA bound reworked afterwards) | applies routed experts (router / shared sites: see LORA.md) |
 | `Gemma`, `Gemma2`, `Gemma3` | applies | refuses | applies |
 | `Gemma4`, `DiffusionGemma` | applies | refuses | refuses |
 | `Olmo2`, `SmolLM3`, Granite with non-foldable scalars | applies | refuses | applies |
 | `Qwen3HybridDense` (Bonsai 2 / 2.5) | applies | applies (refuses on a `--gpu-layers N` split) | applies |
-| `Qwen3MoeHybrid` | applies (experts, GDN, attention, shared expert; router / shared-expert gate refused, #2121) | applies (same sites; RTX 3060 run pending) | applies (same sites; rank <= 32; #2121) |
+| `Qwen3MoeHybrid` | applies (experts, GDN, attention, shared expert, router `mlp.gate`, shared-expert gate vector; #2121, #2131) | applies (same sites; the router / gate-vector hooks are build-verified, RTX 3060 run pending) | applies (same sites; rank <= 32; #2121, #2131) |
 | `Qwen4Exp` | applies | None | refuses |
 | `Lfm2Moe` | applies | refuses | refuses |
 | `Lfm3`, `NemotronH`, `NemotronHMoe`, `Mamba3`, `Olala`, `Inkling2` | refuses | refuses (Mamba-3, Nemotron-H; others have no CUDA model) | refuses |

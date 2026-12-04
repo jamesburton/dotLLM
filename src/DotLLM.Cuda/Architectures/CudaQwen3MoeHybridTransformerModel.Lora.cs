@@ -11,7 +11,7 @@ namespace DotLLM.Cuda.Architectures;
 /// Runtime LoRA for the CUDA Qwen3.5 / 3.6 MoE hybrid (#2108, #2121), matching the CPU <see cref="Qwen3MoeHybridTransformerModel"/> exactly (the site contract is
 /// <see cref="Qwen3MoeHybridLora"/>): routed experts <c>mlp.experts.{j}.{gate,up,down}_proj</c> (delta added to each expert's gate / up GEMM output before SwiGLU and down
 /// GEMM output), Gated-DeltaNet <c>in_proj_qkv / in_proj_z / in_proj_a / in_proj_b / out_proj</c>, full-attention <c>q_proj</c> (the fused <c>[q | gate]</c>) <c>/ k_proj / v_proj / o_proj</c>
-/// and the shared expert <c>mlp.shared_expert.{gate,up,down}_proj</c>, scale <c>alpha / rank</c>; a target with no hook (the router, the shared-expert gate vector) is refused whole
+/// and the shared expert <c>mlp.shared_expert.{gate,up,down}_proj</c>, scale <c>alpha / rank</c>; the router <c>mlp.gate</c> (the delta joins the logits before softmax / top-k) and the shared-expert gate vector (the delta joins the gate logit before the sigmoid) (#2131); a target with no hook is refused whole
 /// (<see cref="Qwen3MoeHybridLora.RequireKnownSites"/>). Factors are resident as F16 (<see cref="CudaLoraWeightsF16"/>, the #2101 approach) and the
 /// delta is the fused low-rank kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110) per expert site with an F32 stage-1 tmp by default, BF16 opt-in (<see cref="CudaMoeLoraHook"/>); no F32 widen scratch.
 /// While an adapter is active the MoE layer takes the per-expert loop (no device-routed decode, no bucketed prefill, no grouped GEMV). There is no decode graph.
@@ -28,7 +28,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>Test seam: a deliberately wrong delta (mutants); <see cref="CudaMoeLoraHook.Mutant.None"/> in production.</summary>
     internal CudaMoeLoraHook.Mutant LoraMutation { get; set; }
 
-    /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (F32 by default, <c>bf16</c> opts in; as the Qwen3.5 hybrid).</summary>
+    /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 by default, <c>f32</c> opts out; as the Qwen3.5 hybrid).</summary>
     internal bool? LoraTmpBf16Override { get; set; }
 
     /// <summary>The staged hook of the last adapter, for tests (mutants, applied-site counts); null before the first adapter forward.</summary>
@@ -76,6 +76,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _validatedAdapter)) return;
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaQwen3MoeHybridTransformerModel));   // #2171
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(CudaQwen3MoeHybridTransformerModel));
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(CudaQwen3MoeHybridTransformerModel), _layers.Length, Config.HiddenSize,
             layer => (_layers[layer].Moe.NumExperts, _layers[layer].Moe.IntermediateSize), NonExpertSiteShape);
@@ -86,7 +87,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     private (int In, int Out)? NonExpertSiteShape(int layer, string proj)
     {
         ref readonly DeviceLayer lw = ref _layers[layer];
-        if (Qwen3MoeHybridLora.Classify(proj) == Qwen3MoeHybridLora.SiteKind.Shared)
+        var kind = Qwen3MoeHybridLora.Classify(proj);
+        if (kind == Qwen3MoeHybridLora.SiteKind.Router) return lw.Moe.NumExperts > 0 ? (Config.HiddenSize, lw.Moe.NumExperts) : null;   // #2131
+        if (kind == Qwen3MoeHybridLora.SiteKind.SharedGateVector)
+            return lw.Moe.SharedGateDevice is { Length: 1 } && lw.Moe.SharedExpertGateDevice != 0 ? (Config.HiddenSize, 1) : null;   // #2131
+        if (kind == Qwen3MoeHybridLora.SiteKind.Shared)
         {
             int sI = lw.Moe.SharedIntermediateSize;
             if (sI <= 0 || lw.Moe.SharedGateDevice is not { Length: 1 }) return null;
