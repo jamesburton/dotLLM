@@ -468,6 +468,13 @@ public static unsafe class LoraDelta
         }
     }
 
+    /// <summary>Dequantises a row-major <c>[rows, cols]</c> factor of any adapter dtype (incl. Q8_0 rows) to F32.</summary>
+    internal static void DequantRowsToF32(void* src, LoraWeightDType dtype, float[] dst, int rows, int cols)
+    {
+        if (dtype == LoraWeightDType.Q8_0) DequantizeQ8_0RowsToF32((byte*)src, dst.AsSpan(0, rows * cols), rows, cols);
+        else DequantToF32(src, dtype, dst, rows * cols);
+    }
+
     private static void DequantToF32(void* src, LoraWeightDType dtype, float[] dst, int count)
     {
         switch (dtype)
