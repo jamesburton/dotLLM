@@ -30,6 +30,10 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
     public bool SupportsRuntimeLora => true;
 
     /// <inheritdoc/>
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
+    /// <inheritdoc/>
     /// <remarks>Every site and shape is validated up front (#2143), so a scheduler or server refuses an unappliable adapter at admission instead of failing the batch it joins.</remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {

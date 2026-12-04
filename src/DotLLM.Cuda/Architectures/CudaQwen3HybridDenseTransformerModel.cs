@@ -48,6 +48,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// <inheritdoc/>
     public bool SupportsMtpWithAdapter => true;
 
+    /// <inheritdoc/>
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
     /// <summary>Optional PostLayer residual modifier (#1919): called on the F32 HiddenState after every layer's closing add; a set modifier bypasses the decode graph. Null costs one branch per layer.</summary>
     public ICudaResidualModifier? ResidualModifier { get; set; }
 

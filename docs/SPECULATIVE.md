@@ -294,7 +294,7 @@ configuration. Vocabulary compatibility (above) is validated at startup with a c
 on all three surfaces.
 
 **When speculation is refused** (`SpeculationSupport`, draft models and prompt lookup; #2030): a recurrent target with no
-state checkpoint, a request with a LoRA adapter on a target that does not claim `IModel.SupportsSpeculativeVerifyWithAdapter` (#2143; today the CPU `TransformerModel` and the CPU Qwen3.5 dense hybrid claim it, so their verify and replay forwards run the adapter and the base draft only costs acceptance), and a quantized KV-cache with
+state checkpoint, a request with a LoRA adapter on a target that does not claim `IModel.SupportsSpeculativeVerifyWithAdapter` (#2143; claimed by `TransformerModel` and the Qwen3.5 dense hybrid on CPU, Vulkan and CUDA, and by the CPU qwen35moe, LFM2-MoE and Qwen4Exp hosts: their verify and replay forwards run the adapter and the base draft only costs acceptance), and a quantized KV-cache with
 an FP16 window (`--cache-window`; rows that left the window cannot be restored). Each decodes plain and says why.
 
 **Where the draft runs** (`DraftModelLoader`, shared by `run`, `chat` and `serve`; #2064): on the target's device (CPU, the

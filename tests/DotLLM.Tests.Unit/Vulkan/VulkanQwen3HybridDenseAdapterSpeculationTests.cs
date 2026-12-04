@@ -82,4 +82,58 @@ public sealed class VulkanQwen3HybridDenseAdapterSpeculationTests : IDisposable
         RequireVulkan();
         AdapterSpeculationChecks.VerifyAndReplayPrimitives_UnderAdapter(_dir, Vulkan, _out);
     }
+
+    // ── Draft-model / prompt-lookup under an adapter (#2143): the hosts claim SupportsSpeculativeVerifyWithAdapter on these checks. ──
+
+    private SpecCase VulkanCase(string name) => name switch
+    {
+        "vulkan-dense-qwen3" => new SpecCase(name, (dir, tag) =>
+        {
+            var gguf = GgufFile.Open(AdapterSpeculationCases.DenseFixture(dir, tag));
+            var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+            var device = VulkanDevice.Create();
+            var m = VulkanTransformerModel.LoadFromGguf(device, gguf, config, _spvDir);
+            return new LoadedSpecModel(m, n => m.CreateKvCache(n), gguf, device);
+        }, c => SyntheticLoraAdapters.Dense(c, "dense-style", seed: 11), 24),
+        "vulkan-qwen35-hybrid" => new SpecCase(name, (dir, tag) =>
+        {
+            var gguf = GgufFile.Open(AdapterSpeculationCases.HybridFixture(dir, tag));
+            var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+            var device = VulkanDevice.Create();
+            var m = VulkanQwen3HybridDenseTransformerModel.BuildFromGguf(device, gguf, config, _spvDir);
+            return new LoadedSpecModel(m, n => m.CreateKvCache(n), gguf, device);
+        }, c => SyntheticLoraAdapters.Qwen35Hybrid(c, "hybrid-style", seed: 5), 30),
+        _ => throw new ArgumentException(name),
+    };
+
+    public static IEnumerable<object[]> EngineCases()
+    {
+        foreach (string m in new[] { "vulkan-dense-qwen3", "vulkan-qwen35-hybrid" })
+            foreach (bool lookup in new[] { false, true })
+                foreach (bool streaming in new[] { false, true })
+                    yield return [m, lookup, streaming];
+    }
+
+    public static IEnumerable<object[]> DecoderCases()
+    {
+        foreach (string m in new[] { "vulkan-dense-qwen3", "vulkan-qwen35-hybrid" })
+            foreach (bool lookup in new[] { false, true })
+                yield return [m, lookup];
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(EngineCases))]
+    public async Task DraftOrLookup_TextGenerator_UnderAdapter_EqualsPlain(string model, bool lookup, bool streaming)
+    {
+        RequireVulkan();
+        await AdapterSpeculationCases.TextGenerator_UnderAdapter_EqualsPlain(_dir, VulkanCase(model), lookup, streaming, _out);
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(DecoderCases))]
+    public void DraftOrLookup_DecoderRounds_UnderAdapter_MatchPlain_AndDroppingTheAdapterDiverges(string model, bool lookup)
+    {
+        RequireVulkan();
+        AdapterSpeculationCases.DecoderRounds_UnderAdapter_MatchPlain_AndDroppingTheAdapterDiverges(_dir, VulkanCase(model), lookup, _out);
+    }
 }

@@ -92,4 +92,56 @@ public sealed class CudaQwen3HybridDenseAdapterSpeculationTests : IDisposable
         RequireCuda();
         AdapterSpeculationChecks.VerifyAndReplayPrimitives_UnderAdapter(_dir, Cuda, _out);
     }
+
+    // ── Draft-model / prompt-lookup under an adapter (#2143): the hosts claim SupportsSpeculativeVerifyWithAdapter on these checks. ──
+
+    private SpecCase CudaCase(string name) => name switch
+    {
+        "cuda-dense-qwen3" => new SpecCase(name, (dir, tag) =>
+        {
+            var gguf = GgufFile.Open(AdapterSpeculationCases.DenseFixture(dir, tag));
+            var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+            var m = CudaTransformerModel.LoadFromGguf(gguf, config, deviceId: 0, _ptx);
+            return new LoadedSpecModel(m, n => m.CreateKvCache(n), gguf);
+        }, c => SyntheticLoraAdapters.Dense(c, "dense-style", seed: 11), 24),
+        "cuda-qwen35-hybrid" => new SpecCase(name, (dir, tag) =>
+        {
+            var gguf = GgufFile.Open(AdapterSpeculationCases.HybridFixture(dir, tag));
+            var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+            var m = CudaQwen3HybridDenseTransformerModel.LoadFromGguf(gguf, config, deviceId: 0, _ptx);
+            return new LoadedSpecModel(m, n => m.CreateKvCache(n), gguf);
+        }, c => SyntheticLoraAdapters.Qwen35Hybrid(c, "hybrid-style", seed: 5), 30),
+        _ => throw new ArgumentException(name),
+    };
+
+    public static IEnumerable<object[]> EngineCases()
+    {
+        foreach (string m in new[] { "cuda-dense-qwen3", "cuda-qwen35-hybrid" })
+            foreach (bool lookup in new[] { false, true })
+                foreach (bool streaming in new[] { false, true })
+                    yield return [m, lookup, streaming];
+    }
+
+    public static IEnumerable<object[]> DecoderCases()
+    {
+        foreach (string m in new[] { "cuda-dense-qwen3", "cuda-qwen35-hybrid" })
+            foreach (bool lookup in new[] { false, true })
+                yield return [m, lookup];
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(EngineCases))]
+    public async Task DraftOrLookup_TextGenerator_UnderAdapter_EqualsPlain(string model, bool lookup, bool streaming)
+    {
+        RequireCuda();
+        await AdapterSpeculationCases.TextGenerator_UnderAdapter_EqualsPlain(_dir, CudaCase(model), lookup, streaming, _out);
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(DecoderCases))]
+    public void DraftOrLookup_DecoderRounds_UnderAdapter_MatchPlain_AndDroppingTheAdapterDiverges(string model, bool lookup)
+    {
+        RequireCuda();
+        AdapterSpeculationCases.DecoderRounds_UnderAdapter_MatchPlain_AndDroppingTheAdapterDiverges(_dir, CudaCase(model), lookup, _out);
+    }
 }
