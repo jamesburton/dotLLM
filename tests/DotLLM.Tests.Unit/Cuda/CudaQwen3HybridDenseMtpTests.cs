@@ -690,4 +690,32 @@ public sealed class CudaQwen3HybridDenseMtpTests : IDisposable
             return best;
         }
     }
+
+    /// <summary>
+    /// #2131 review: a zero-scale adapter with an MTP state is exactly a no-adapter request: the forward captures every hidden row (a shortcut that dropped the state left
+    /// <c>SeedFromCapturedRow</c> with stale rows) and the next draft is bit-identical to the base run's. The CPU twin is <c>Qwen3HybridDenseZeroScaleLoraTests</c>.
+    /// </summary>
+    [SkippableFact]
+    public unsafe void ZeroScaleAdapter_WithMtpState_CapturesRows_AndDraftsLikeTheBase()
+    {
+        Skip.IfNot(IsCudaDriverPresent(), "No CUDA GPU available");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir is null, "PTX files not found");
+        string path = WriteFixture(withMtp: true);
+        int[] tokenIds = [0, 1, 2, 3], positions = [0, 1, 2, 3];
+        using var gguf = GgufFile.Open(path);
+        var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        using var zero = DotLLM.Tests.Unit.Models.Architectures.Qwen3HybridDenseZeroScaleLoraTests.GateAdapter(config, alpha: 0f);
+        float[] Run(DotLLM.Core.Lora.ILoraAdapter? adapter)
+        {
+            using var model = CudaQwen3HybridDenseTransformerModel.LoadFromGguf(gguf, config, deviceId: 0, ptxDir!);
+            using var kv = model.CreateKvCache(maxSeqLen: 64);
+            using var mtp = model.CreateMtpState()!;
+            using (model.Forward(tokenIds, positions, deviceId: -1, kv, adapter, mtp)) { }
+            Assert.Equal(tokenIds.Length, mtp.CapturedRowCount);
+            using ITensor draft = model.ForwardMtp(mtp, tokenId: 4, position: tokenIds.Length);
+            return new ReadOnlySpan<float>((void*)draft.DataPointer, config.VocabSize).ToArray();
+        }
+        Assert.Equal(Run(null).Select(BitConverter.SingleToInt32Bits), Run(zero).Select(BitConverter.SingleToInt32Bits));
+    }
 }

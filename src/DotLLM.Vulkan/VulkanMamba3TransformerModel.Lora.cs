@@ -11,8 +11,9 @@ namespace DotLLM.Vulkan;
 /// Runtime LoRA for the Vulkan Mamba-3 host (#2164, epic #2143), matching the CPU <see cref="Mamba3TransformerModel"/> (site contract <see cref="Mamba3Lora"/>): the delta
 /// <c>y += (x B) A</c> (scale <c>alpha / rank</c> pre-folded into <c>B</c> at upload) runs as the fused two-dispatch LoRA-delta kernel in the same command buffer right after
 /// the <c>in_proj</c> matmul (before the host split / scan) and right after the <c>out_proj</c> matmul. The base in_proj / out_proj stay packed in whatever format they are
-/// resident in (no merge, no expansion). F16 factors by default (<c>DOTLLM_VK_LORA_FACTORS</c>), F32 stage-1 tmp by default (<c>DOTLLM_LORA_TMP=bf16</c> opts in); rank is
-/// limited to <see cref="LoraDeltaGemvFusedF32Kernel.MaxRank"/> by the fused shader and refused above it at admission, never half applied. A scale of 0 uploads <c>B = 0</c>.
+/// resident in (no merge, no expansion). F16 factors by default (<c>DOTLLM_VK_LORA_FACTORS</c>), BF16 stage-1 tmp by default (#2142; <c>DOTLLM_LORA_TMP=f32</c> opts out); any
+/// rank (#2140: the delta kernels loop over the rank, no cap). A scale of 0 uploads <c>B = 0</c>. Uploads go through the shared LRU cache, which admits them against free device
+/// memory and evicts least-recently-used uploads of other adapters (#2140); the descriptor caches are reset when its <c>Epoch</c> moves.
 /// <para>
 /// <b>Recurrent state.</b> A state advanced under an adapter is conditioned on it. Every <see cref="VulkanMamba3State"/> (the model-owned one included) is bound to the adapter, or the base
 /// model, that first advanced it (<see cref="RecurrentAdapterBinding"/>); a forward that would continue it under a different adapter (or none) is refused until the state is reset
@@ -73,8 +74,6 @@ public sealed partial class VulkanMamba3TransformerModel
             ref readonly var lw = ref _weights.Layers[0];
             return proj == "in_proj" ? (lw.InProjInputDim, lw.InProjOutputDim) : (lw.OutProjInputDim, lw.OutProjOutputDim);
         });
-        if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
-            throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan fused LoRA-delta kernel's limit of {LoraDeltaGemvFusedF32Kernel.MaxRank}; run this adapter on the CPU or CUDA host.");
         _loraValidated = adapter;
     }
 
@@ -92,17 +91,20 @@ public sealed partial class VulkanMamba3TransformerModel
         }
         RequireAdapterAcceptable(adapter);
         _loraCache ??= new VulkanLoraAdapterCache(_device);
-        int before = _loraCache.Count;
+        long before = _loraCache.Epoch;   // an eviction + upload keeps Count but frees buffers: compare the epoch (#2140)
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), LoraSiteContract);
         RequireEverySiteUploaded(adapter, vk);
         LoraKernel(vk.Format);
         LastLoraDeviceBytes = vk.DeviceBytes;
-        bool changed = _loraCache.Count != before;
+        bool changed = _loraCache.Epoch != before;
         long neededBytes = (long)tokenIds.Length * vk.Rank * (Bf16TmpUsable(vk.Format) ? sizeof(ushort) : sizeof(float));
         if (_loraTmp is null || _loraTmpBytes < neededBytes)
         {
+            // Admitted and allocated before the old tmp is released (#2140): a refusal or a failed allocation leaves the old, still valid tmp in place.
+            VulkanLoraAdmission.EnsureFits(_device, $"LoRA rank-{vk.Rank} stage-1 scratch for {tokenIds.Length} tokens", neededBytes);
+            var grown = _device.AllocateDeviceLocal(neededBytes);
             _loraTmp?.Dispose();
-            _loraTmp = _device.AllocateDeviceLocal(neededBytes);
+            _loraTmp = grown;
             _loraTmpBytes = neededBytes;
             changed = true;
         }

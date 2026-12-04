@@ -63,6 +63,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
 
     internal LoraMutantVk LoraMut { get; set; }
 
+    /// <summary>Test seam (mutant): false dispatches a zero-scale adapter's deltas like any other (the pre-fix behaviour); true (production) runs the base forward.</summary>
+    internal bool ZeroScaleRunsBase { get; set; } = true;
+
     /// <summary>Test seam: the factor storage format for the next adapter upload (null = <c>DOTLLM_VK_LORA_FACTORS</c>, F16 by default).</summary>
     internal VulkanLoraAdapter.FactorFormat? FactorFormatOverride { get; set; }
 
@@ -127,6 +130,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState);
         RequireAdapterAcceptable(adapter);
+        // #2131: a zero scale makes every delta zero, but dispatching it still turns -0 into +0 and bypasses the fused routes; the base forward is the bit-identical answer.
+        if (ZeroScaleRunsBase && LoraScale.IsZero(adapter)) return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState);
         if (mtpState is not null)
             throw new LoraNotSupportedException("VulkanQwen3MoeHybridTransformerModel: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         if (tokenIds.Length == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
@@ -149,18 +154,21 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     internal VulkanLoraAdapter PrepareLoraAdapter(ILoraAdapter adapter, int rows, VulkanLoraAdapter.SiteContract contract)
     {
         _loraCache ??= new VulkanLoraAdapterCache(_device);
-        int before = _loraCache.Count;
+        long before = _loraCache.Epoch;   // an eviction + upload keeps Count but frees buffers: compare the epoch
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), contract);
         LoraKernel(vk.Format);
         if (vk.PackedGroupCount > 0) _moeLoraPacked ??= MoeIndexedLoraDeltaW16Kernel.Create(_device, _kernels.SpvDir);
         LastLoraDeviceBytes = vk.DeviceBytes;
         LastLoraAllocatedBytes = vk.DeviceAllocatedBytes;
         long neededBytes = (long)rows * vk.Rank * LoraTmpElemBytes(vk.Format);
-        bool changed = _loraCache.Count != before;
+        bool changed = _loraCache.Epoch != before;
         if (_loraTmp is null || _loraTmpBytes < neededBytes)
         {
+            // Admitted and allocated before the old tmp is released: a refusal or a failed allocation leaves the old (smaller, still valid) tmp in place, never a disposed one.
+            VulkanLoraAdmission.EnsureFits(_device, $"LoRA rank-{vk.Rank} stage-1 scratch for {rows} tokens", neededBytes);
+            var grown = _device.AllocateDeviceLocal(neededBytes);
             _loraTmp?.Dispose();
-            _loraTmp = _device.AllocateDeviceLocal(neededBytes);
+            _loraTmp = grown;
             _loraTmpBytes = neededBytes;
             changed = true;
         }
@@ -192,7 +200,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <inheritdoc/>
     /// <remarks>
     /// Whole-adapter admission before any device work: every entry must be a site this model applies (<see cref="Qwen3MoeHybridLora.RequireKnownSites"/>, stateless), on a layer of the
-    /// right kind, with the base projection's shape, rank at most <see cref="LoraDeltaGemvFusedF32Kernel.MaxRank"/>, and no tiered / Edge0 expert layer in the model.
+    /// right kind, with the base projection's shape, any rank, and no tiered / Edge0 expert layer in the model.
     /// Cached per adapter instance.
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
@@ -200,17 +208,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         if (ReferenceEquals(adapter, _loraValidated)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanQwen3MoeHybridTransformerModel));   // #2171
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(VulkanQwen3MoeHybridTransformerModel));
-        if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
-            throw new LoraNotSupportedException(
-                $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan Qwen3.5 MoE hybrid limit of {LoraDeltaGemvFusedF32Kernel.MaxRank}. Re-export the adapter with a lower rank or run it on CPU / CUDA.");
         // Descriptor-set budget: every token-level site takes one set in each of the two delta stages' caches, every (layer, projection) expert group one in the packed kernel's; each cache holds
         // DescriptorSetCache.Capacity sets. Refuse here what could not fit, instead of throwing mid-forward after the recurrent state advanced.
         int tokenSites = 0;
-        var expertGroups = new HashSet<(int, string)>();
-        foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)
-            if (Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out string expertKind)) expertGroups.Add((layer, expertKind)); else tokenSites++;
-        if (tokenSites > DescriptorSetCache.Capacity || expertGroups.Count > DescriptorSetCache.Capacity)
-            throw new LoraNotSupportedException($"LoRA '{adapter.Name}': {tokenSites} token-level sites and {expertGroups.Count} expert groups exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; the adapter is refused rather than failing mid-forward.");
+        foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)
+            if (!Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _)) tokenSites++;
+        // One set per packed expert BUFFER: one per (layer, projection) unless a group exceeds maxStorageBufferRange (#2143).
+        int expertBuffers = VulkanLoraAdapter.CountPackedBuffers(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), VulkanLoraAdapter.PackedRange(_device));
+        if (tokenSites > DescriptorSetCache.Capacity || expertBuffers > DescriptorSetCache.Capacity)
+            throw new LoraNotSupportedException($"LoRA '{adapter.Name}': {tokenSites} token-level sites and {expertBuffers} packed expert buffers exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; the adapter is refused rather than failing mid-forward.");
         var moe = Config.Moe!;
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(VulkanQwen3MoeHybridTransformerModel), Config.NumLayers, Config.HiddenSize,
             layer => moe.IsMoeLayer(layer) ? (moe.NumExperts, moe.MoeIntermediateSize) : (0, 0),
@@ -292,15 +298,19 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     private void ApplyExpertLoraVk(nint cmdBuf, int layer, string kind, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int rows, int inputDim, int outputDim)
     {
         if (_currentLora is not { } lora || LoraMut == LoraMutantVk.SkipExperts) return;
-        if (lora.GetExperts(layer, kind) is not { } pe) return;
-        if (pe.InputDim != inputDim || pe.OutputDim != outputDim)
-            throw new InvalidOperationException($"LoRA layer {layer} expert '{kind}' is {pe.InputDim}x{pe.OutputDim}; the expert projection is {inputDim}x{outputDim}.");
-        KernelSupport.ComputeToComputeBarrier(cmdBuf);
-        // ONE dispatch for every adapted expert of this (layer, projection): the shader picks the expert per row from the routing indices.
-        _moeLoraPacked!.Record(cmdBuf, x, _state.MoeTopkIndices, pe.SlotOf, pe.B, pe.A, y, rows: rows, inputDim: inputDim, outputDim: outputDim, rank: pe.Rank, numExperts: pe.NumExperts,
-            fmt: lora.Format == VulkanLoraAdapter.FactorFormat.F32 ? 2 : (int)lora.Format);
-        KernelSupport.ComputeToComputeBarrier(cmdBuf);
-        LoraExpertDispatches++;
+        if (lora.GetExperts(layer, kind) is not { } chunks) return;
+        // ONE dispatch for every adapted expert of this (layer, projection): the shader picks the expert per row from the routing indices. A group larger than maxStorageBufferRange is
+        // split into several buffers (#2143), each slot table naming only its own experts, so every row is still touched by exactly one dispatch.
+        foreach (var pe in chunks)
+        {
+            if (pe.InputDim != inputDim || pe.OutputDim != outputDim)
+                throw new InvalidOperationException($"LoRA layer {layer} expert '{kind}' is {pe.InputDim}x{pe.OutputDim}; the expert projection is {inputDim}x{outputDim}.");
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            _moeLoraPacked!.Record(cmdBuf, x, _state.MoeTopkIndices, pe.SlotOf, pe.B, pe.A, y, rows: rows, inputDim: inputDim, outputDim: outputDim, rank: pe.Rank, numExperts: pe.NumExperts,
+                fmt: lora.Format == VulkanLoraAdapter.FactorFormat.F32 ? 2 : (int)lora.Format);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            LoraExpertDispatches++;
+        }
     }
 
     /// <summary>
@@ -321,6 +331,19 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
 
     /// <summary>True while an adapter is active and this route must take the adapter-aware path (false under the <see cref="LoraMutantVk.FusedPathDrop"/> mutant, which models a fused path that forgets it).</summary>
     private bool LoraBypassesFusedRoutes => _currentLora is not null && LoraMut != LoraMutantVk.FusedPathDrop;
+
+    /// <summary>
+    /// Admits the uploads (and the largest stage-1 scratch) a batch still needs before any of its requests runs (#2131 review). <paramref name="contract"/> is the uploader
+    /// contract the batch's forwards will pass to <see cref="PrepareLoraAdapter"/>: this model's own, or the layer-less host user's (<see cref="VulkanLfm2MoeTransformerModel"/>).
+    /// </summary>
+    internal void AdmitBatchLoraUploads(IReadOnlyList<SequenceForwardRequest> requests, VulkanLoraAdapter.SiteContract? contract = null)
+    {
+        var fmt = FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment());
+        long tmp = 0;
+        foreach (var r in requests)
+            if (r.Adapter is { } a && !LoraScale.IsZero(a)) tmp = Math.Max(tmp, (long)r.TokenIds.Length * a.Rank * LoraTmpElemBytes(fmt));
+        VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), fmt, contract ?? LoraSiteContract, scratchBytes: Math.Max(0, tmp - _loraTmpBytes));
+    }
 
     private void DisposeLora()
     {

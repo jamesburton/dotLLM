@@ -167,9 +167,30 @@ public sealed unsafe class VulkanMamba3LoraTests : IDisposable
         for (int i = 0; i < b.Length; i++) Assert.True(b[i] == again[i]);
     }
 
+    /// <summary>
+    /// #2140 removed the rank cap: ranks 33 and 64 (above the old fused-kernel limit of 32) run on Vulkan and match the merged-weights oracle with F32 factors (so a kernel that
+    /// silently truncated the rank loop at 32 would miss part of the delta and fail).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false, 33)]
+    [InlineData(true, 64)]
+    public void AnyRank_MatchesTheMergedWeights(bool mimo, int rank)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var s = F.S(mimo); string path = Fixture(s);
+        float[] baseLogits = Gpu(s, path, spv, null);
+        using var ad = F.Adapter(s, $"r{rank}", F.AllSites(), rank: rank, gpuAmp: true);
+        float[] o = Gpu(s, path, spv, null, merge: ad);
+        float[] a = Gpu(s, path, spv, ad, configure: m => m.FactorFormatOverride = VulkanLoraAdapter.FactorFormat.F32);
+        float effect = MaxDiff(o, baseLogits), err = MaxDiff(a, o), bound = 2e-4f + 1e-3f * effect;
+        _out.WriteLine($"mimo={mimo} rank {rank}: merged-oracle effect {effect:G4}, runtime-vs-merged {err:G3} (bound {bound:G3})");
+        Assert.True(effect > F.GpuMinSiteEffect, $"PRECONDITION: the rank-{rank} adapter moves the logits by only {effect}");
+        Assert.True(err < bound, $"rank {rank}: runtime LoRA differs from the merged oracle by {err}");
+    }
+
     [SkippableTheory]
     [MemberData(nameof(Shapes))]
-    public void Admission_RefusesWhatCannotBeAppliedWhole_AndRanksAboveTheKernelLimit(bool mimo)
+    public void Admission_RefusesWhatCannotBeAppliedWhole_AndAcceptsAnyRank(bool mimo)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         var s = F.S(mimo); string path = Fixture(s);
@@ -179,8 +200,8 @@ public sealed unsafe class VulkanMamba3LoraTests : IDisposable
         using var m = VulkanMamba3TransformerModel.BuildOnDevice(device, F.Config(s), weights, spv);
         using var ok = F.Adapter(s, "ok", F.AllSites(), gpuAmp: true);
         m.RequireAdapterAcceptable(ok);
-        using var tooBig = F.Adapter(s, "r33", F.AllSites(), rank: 33);
-        Assert.Contains("rank", Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(tooBig)).Message);
+        using var r33 = F.Adapter(s, "r33", F.AllSites(), rank: 33);
+        m.RequireAdapterAcceptable(r33);   // #2140: no rank cap (was refused above 32); the forward is checked by AnyRank_MatchesTheMergedWeights
         var bad = new LoraAdapter("bad", F.Rank, F.Alpha, ["x"]);
         bad.AddLayerWeights(0, "q_proj", new LoraLayerWeights(LoraAdapter.AllocAligned((long)s.Hidden * F.Rank), LoraAdapter.AllocAligned((long)F.Rank * s.Hidden), s.Hidden, s.Hidden));
         using (bad) Assert.Contains("q_proj", Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(bad)).Message);
