@@ -21,7 +21,6 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel
 {
     private CudaMoeLoraHook? _lora;          // the active adapter's hook while a forward runs; null otherwise (no decode graph on this host)
     private CudaMoeLoraHook? _loraStaged;    // cached staging of the last adapter (re-used while the same adapter object is passed)
-    private ILoraAdapter? _loraValidated;
     private bool[]? _loraExpertLayers;   // per layer: the staged adapter targets routed experts there (only those layers leave the fast MoE routes for the per-expert loop)
     private readonly object _stateOwnerToken = new();   // holder of the model's single-slot conv state in LoraOwnership
 
@@ -60,12 +59,15 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel
             _loraStaged?.Dispose();
             _loraStaged = null;
             _loraStaged = new CudaMoeLoraHook(adapter, Config.Moe!.NumExperts);
+            // Which layers the adapter targets with routed experts: computed once per staged adapter (an admitted adapter cannot change, see AlreadyAdmitted).
+            _loraExpertLayers ??= new bool[_layers.Length];
+            Array.Clear(_loraExpertLayers);
+            foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)
+                if (proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) _loraExpertLayers[layer] = true;
         }
-        _loraExpertLayers = new bool[_layers.Length];
-        foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)
-            if (proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) _loraExpertLayers[layer] = true;
         _loraStaged.TmpBf16Override = LoraTmpBf16Override;
         _loraStaged.Mutation = LoraMutation;
+        _loraStaged.ReserveTmp(tokenIds.Length);   // the stage-1 tmp is admitted and sized before the forward: nothing is allocated between launches
         _lora = _loraStaged;
         try { return Forward(tokenIds, positions, deviceId, kvCache); }
         finally { _lora = null; }
@@ -74,18 +76,34 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel
     /// <inheritdoc/>
     /// <remarks>
     /// Whole-adapter admission before anything is staged or enqueued (<see cref="Lfm2Lora.Validate"/>: sites, layer kinds, expert indices, shapes, regions), all as
-    /// <see cref="LoraNotSupportedException"/>. Any rank. Cached per adapter instance and entry count (an adapter that gains entries after admission is validated again).
+    /// <see cref="LoraNotSupportedException"/>. Any rank. Admitted once per adapter instance; an adapter that changed after admission is refused (typed), as its staged factors are cached per instance.
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        int entries = adapter.EnumerateWeights()?.Count() ?? -1;
-        if (ReferenceEquals(adapter, _loraValidated) && entries == _loraValidatedEntries) return;
+        if (AlreadyAdmitted(adapter, nameof(CudaLfm2MoeTransformerModel))) return;
         Lfm2Lora.Validate(adapter, Config, host: nameof(CudaLfm2MoeTransformerModel));
-        _loraValidated = adapter;
-        _loraValidatedEntries = entries;
+        MarkAdmitted(adapter);
     }
 
-    private int _loraValidatedEntries = -1;
+    /// <summary>
+    /// Adapters this host has admitted, with their entry count at admission. The device upload is cached per adapter INSTANCE, so an adapter that gains entries after it was
+    /// admitted would run its stale upload: it is refused, typed, instead (load the changed adapter as a new adapter). Weakly keyed: a dropped adapter leaves no entry.
+    /// </summary>
+    private System.Runtime.CompilerServices.ConditionalWeakTable<ILoraAdapter, System.Runtime.CompilerServices.StrongBox<int>>? _admittedLora;   // created on first admission
+
+    /// <summary>True when <paramref name="adapter"/> was admitted before and is unchanged; throws when it changed after admission (its cached upload would be stale).</summary>
+    private bool AlreadyAdmitted(ILoraAdapter adapter, string host)
+    {
+        if (_admittedLora is null || !_admittedLora.TryGetValue(adapter, out var admitted)) return false;
+        int now = LoraAdapter.EntryCountOf(adapter);
+        if (now == admitted.Value) return true;
+        throw new LoraNotSupportedException(
+            $"LoRA '{adapter.Name}' changed after it was first admitted on {host} ({admitted.Value} -> {now} entries): its device upload is cached per adapter instance, "
+            + "so it would run the stale upload. Load the changed adapter as a new adapter.");
+    }
+
+    private void MarkAdmitted(ILoraAdapter adapter) => (_admittedLora ??= new()).AddOrUpdate(adapter, new System.Runtime.CompilerServices.StrongBox<int>(LoraAdapter.EntryCountOf(adapter)));
+
 
     /// <summary>Binds the single-slot conv state and the KV handle to the adapter of the forward about to run; resets a stale conv state when the sequence restarts.</summary>
     private void BindLoraOwners(IKvCache? cache, int firstPosition)
@@ -124,6 +142,5 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel
         _loraStaged = null;
         _lora = null;
         _loraExpertLayers = null;
-        _loraValidated = null;
     }
 }

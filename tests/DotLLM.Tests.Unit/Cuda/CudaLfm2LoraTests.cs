@@ -7,6 +7,7 @@ using DotLLM.Cuda.Architectures;
 using DotLLM.Models.Architectures;
 using DotLLM.Models.Gguf;
 using DotLLM.Tests.Unit.Vulkan;
+using DotLLM.Tests.Unit.Models.Lfm2Moe;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -128,7 +129,18 @@ public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDispos
     /// Vulkan for this fixture in #2198: out_proj seed 23, 4.8e-4 at a logit scale of 1.08, exact at the hooked site and layer). Measured, as there: Tol + 2e-3 * max|logit|.
     /// The single-site oracle keeps the tight <see cref="Tol"/>; the mutants here exceed this bound by 570-880x on the CPU model of the same fixture.
     /// </summary>
-    private static float QuantTol(float[] reference) => Tol(reference) + 2e-3f * MaxAbs(reference);
+    /// <remarks>
+    /// Recalibrated from CUDA data: the RTX 3060 run at 4e9c9366 measured the all-sites control at 1.975e-3 against the former 2e-3 slope (93% of the bound), so the slope is
+    /// 8e-3, about 4x the measured worst; the mutants measured 1.2 and above, well over 100x this bound.
+    /// </remarks>
+    private static float QuantTol(float[] reference) => Tol(reference) + 8e-3f * MaxAbs(reference);
+
+    private Dictionary<int, float[]>? _biases;
+
+    /// <summary>A margin-safe MoE adapter (<see cref="Lfm2RouterMargin.Pick"/>): every CPU base and adapted selection gap above the margin, so CUDA and CPU route alike.</summary>
+    private LoraAdapter SafeMoeAdapter(Lfm2MoeTransformerModel cpu, float alpha, bool router, string[] kinds, int[] experts)
+        => Lfm2RouterMargin.Pick(seed => MakeMoeAdapter(4, alpha, router, kinds, experts, seed), 2210, cpu,
+            _biases ??= Lfm2RouterMargin.Biases(VulkanLfm2LoraTests.Build(), _dir, [2, 3, 4], 4), decode: false, requireMoved: false, output.WriteLine);
 
     private static float[] Run(CudaLfm2MoeTransformerModel m, Func<int, IKvCache> newKv, ILoraAdapter? adapter)
     {
@@ -189,7 +201,7 @@ public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDispos
     {
         var (model, kv, gguf) = Load("base.gguf");
         var cpu = LoadCpu(gguf);
-        var ad = MakeMoeAdapter(4, 6f, router, kinds, experts);
+        var ad = SafeMoeAdapter(cpu, 6f, router, kinds, experts);
         float[] cuda = CudaEffect(model, kv, ad), cpuEffect = CpuEffect(cpu, ad);
         float err = MaxDiff(cuda, cpuEffect), scale = MaxAbs(cpuEffect);
         output.WriteLine($"{label}: effect scale {scale:E3}, cuda-vs-cpu effect error {err:E3} ({err / scale:P2}), applied sites {model.StagedLoraHook?.AppliedSites}");
@@ -259,7 +271,7 @@ public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDispos
     {
         var (model, kv, gguf) = Load("base.gguf");
         var cpu = LoadCpu(gguf);
-        var ad = MakeMoeAdapter(4, 6f, true, ["gate_proj", "up_proj", "down_proj"], [0, 1, 2, 3]);
+        var ad = SafeMoeAdapter(cpu, 6f, true, ["gate_proj", "up_proj", "down_proj"], [0, 1, 2, 3]);
         float[] cpuEffect = CpuEffect(cpu, ad);
         float tol = 0.03f * MaxAbs(cpuEffect) + 1e-3f;
         float control = MaxDiff(CudaEffect(model, kv, ad), cpuEffect);

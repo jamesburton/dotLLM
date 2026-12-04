@@ -168,6 +168,16 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
         }
     }
 
+    /// <summary>Number of (layer, projection[, region]) entries; O(1), no allocation (hosts read it per forward to detect an adapter changed after admission).</summary>
+    public int EntryCount { get { lock (_lock) return _layers.Count + (_regionLayers?.Count ?? 0); } }
+
+    /// <summary>
+    /// Entry count of <paramref name="adapter"/>: O(1) for a <see cref="LoraAdapter"/> (or a <see cref="ScaledLoraAdapter"/> view of one), else the length of
+    /// <see cref="ILoraAdapter.EnumerateWeights"/> (-1 when it cannot be enumerated).
+    /// </summary>
+    public static int EntryCountOf(ILoraAdapter adapter)
+        => AsConcrete(adapter) is { } concrete ? concrete.EntryCount : adapter.EnumerateWeights()?.Count ?? -1;
+
     /// <summary>The concrete <see cref="LoraAdapter"/> behind <paramref name="adapter"/> (looking through <see cref="ScaledLoraAdapter"/> views), or null.</summary>
     public static LoraAdapter? AsConcrete(ILoraAdapter? adapter)
     {

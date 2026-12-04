@@ -243,6 +243,13 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         return _weights.Scale != 0f && _weights.TryGet(layer, proj, out _, out _, out _, out _);
     }
 
+    /// <summary>Admits and sizes the stage-1 tmp for sites of up to <paramref name="rows"/> rows before a forward starts, so no admission or allocation happens between launches.</summary>
+    /// <param name="rows">The forward's token count (no site of it runs more rows).</param>
+    public void ReserveTmp(int rows)
+    {
+        if (rows > 0) EnsureTmp((long)rows * _weights.Rank * (TmpBf16 ? sizeof(ushort) : sizeof(float)));
+    }
+
     private void EnsureTmp(long bytes)
     {
         if (_tmp != 0 && _tmpBytes >= bytes) return;

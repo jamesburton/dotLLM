@@ -75,5 +75,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
 
     internal long LfmLoraSiteDispatches => LoraSiteDispatches;
 
+    /// <summary>Packed expert buffers <paramref name="adapter"/> would upload in this host's factor format (split groups counted), for a layer-less user's descriptor budget.</summary>
+    internal int LfmCountPackedLoraBuffers(DotLLM.Core.Lora.ILoraAdapter adapter)
+        => VulkanLoraAdapter.CountPackedBuffers(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), VulkanLoraAdapter.PackedRange(_device));
+
     internal long LfmLoraExpertDispatches => LoraExpertDispatches;
 }
