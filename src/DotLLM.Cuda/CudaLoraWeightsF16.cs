@@ -50,6 +50,7 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
     public static CudaLoraWeightsF16 Stage(ILoraAdapter adapter, Func<string, bool>? include = null)
     {
         ArgumentNullException.ThrowIfNull(adapter);
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaLoraWeightsF16));   // #2171: lora_delta_f16.cu has no per-output scale yet
         var entries = adapter.EnumerateWeights()
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites.");
         int rank = adapter.Rank;

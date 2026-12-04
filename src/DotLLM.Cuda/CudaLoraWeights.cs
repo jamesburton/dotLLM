@@ -111,6 +111,7 @@ public sealed unsafe class CudaLoraWeights : IDisposable
         nint stream,
         Func<string, bool>? include = null)
     {
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaLoraWeights));   // #2171
         int rank = adapter.Rank;
         float scale = adapter.Alpha / rank;
 
