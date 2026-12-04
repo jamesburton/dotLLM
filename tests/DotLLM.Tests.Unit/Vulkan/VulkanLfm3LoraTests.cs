@@ -156,13 +156,14 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
         float[] vkBase = Rows(((IModel)vk).Forward(Prompt, PromptPos, -1, null, null));
         var warm = MakeAdapter(ad.Rank, 1f, OnlySite(Lfm3LoraSites.QProj), seed: 5);
         Rows(((IModel)vk).Forward(Prompt, PromptPos, -1, null, warm));
-        long weights0 = vk.DeviceWeightBytes, model0 = vk.ComputeMemoryBytes, live0 = vk.DeviceForTest.TotalLiveBytes();
+        long weights0 = vk.DeviceWeightBytes, model0 = vk.ComputeMemoryBytes, live0 = vk.DeviceForTest.TotalLiveBytes(), count0 = vk.DeviceForTest.LiveAllocationCount;
         var types0 = vk.ProjectionStorageTypes;
         float[] vkAd = Rows(((IModel)vk).Forward(Prompt, PromptPos, -1, null, ad));
-        long growth = vk.DeviceForTest.TotalLiveBytes() - live0;
+        long growth = vk.DeviceForTest.TotalLiveBytes() - live0, newAllocs = vk.DeviceForTest.LiveAllocationCount - count0;
+        int siteLayers = SiteTable.Sum(s => s.Layers.Count(l => ad.GetLayerWeights(l, s.Proj) is not null));
         output.WriteLine($"{label}: projection storage {string.Join(",", types0.SelectMany(t => t).Where(t => t is not null).Distinct())}; weight bytes {weights0} -> {vk.DeviceWeightBytes}; "
             + $"model bytes {model0} -> {vk.ComputeMemoryBytes}; device live growth over the adapter forward {growth} B; adapter factors {vk.LastLoraDeviceBytes} B requested "
-            + $"(F16 expected {F16FactorBytes(ad)}), {vk.LastLoraAllocatedBytes} B allocated");
+            + $"(F16 expected {F16FactorBytes(ad)}), {vk.LastLoraAllocatedBytes} B allocated; new live allocations {newAllocs} (expected {2 * siteLayers}: A and B per adapted site)");
         Assert.Equal(weights0, vk.DeviceWeightBytes);
         Assert.Equal(model0, vk.ComputeMemoryBytes);
         Assert.Equal(types0.SelectMany(t => t), vk.ProjectionStorageTypes.SelectMany(t => t));
