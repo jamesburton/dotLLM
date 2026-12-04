@@ -140,7 +140,9 @@ naming the model; **None** = the model has no implementation on that backend):
 The dense GPU hosts decide **per site**, not per model. `CudaTransformerModel` applies q/k/v/o and dense gate/up/down; `RequireAdapterAcceptable` refuses, naming them, only the
 entries that have no hook (an MLA attention entry, a routed-expert or MoE-layer FFN entry, any other projection name), so an attention-only adapter still works on a Mixtral,
 QwenMoe, OLMoE or gpt-oss GGUF. Only the F32 dense forward (the Gemma family, OLMo 2, SmolLM3 and Granite with non-foldable scalars) has no hook at all, so it reports
-`SupportsRuntimeLora = false`; the uncached high-precision (IQ-quant) forward, which takes no KV cache, is refused per call (pass a cache). `VulkanTransformerModel` applies every
+`SupportsRuntimeLora = false`; the uncached high-precision (IQ-quant) forward, which takes no KV cache, applies the adapter too (#2143: the fused F16-factor kernel over
+the F32 activations, reading the same single staged F16 copy as the cached path, admitted against free VRAM; stage-1 tmp F32 per PRECISION.md E22; CUDA, build-verified,
+`CudaHighPrecisionIqLoraTests` to run on the RTX 3060). `VulkanTransformerModel` applies every
 layout except the Gemma 4 backbone (Gemma 4, DiffusionGemma). The server's diffusion route (chat completions, streaming and not) applies the request's adapter on every denoise forward (#2143: it answered 400 `lora_not_supported` under #2108 because it
 dropped the adapter), and the diffusion generator keeps the prompt-KV fast path under an adapter: `IModel.DiffusionPrefillPromptKv` / `DiffusionDecodeWithPromptKv` take the adapter (the
 default interface implementation refuses a non-null one), the prompt K/V are captured WITH the adapter, and the store is per canvas block of one generation, so adapter K/V is never seen by a
@@ -251,7 +253,7 @@ Vulkan mutants die (applied twice KL 6.2, skipped entirely KL 0.26). Decode afte
 curated variants index (index version 2; see [CLI.md](CLI.md#model-references) and [SERVER.md](SERVER.md)). Both files are pinned (repo, file, 40-hex revision, sha256) and verified,
 the adapter is applied at runtime through the path above (measured on CPU and Vulkan; CUDA was not run for adapter variants; never merged, the packed base is untouched), the model is served under its own id
 (`.../Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf+abliterated+<source>`), and the plain base id is never answered with it. With an adapter MTP and DFlash are off, no scheduler is built,
-recurrent prefix checkpoints are keyed on adapter identity (an adapter request files and restores only its own adapter's partition and never restores base state, a base request never restores an adapter's, and at most one adapter partition is kept besides the base one; whether the other partition's entry survives a switch depends on the storage: in the tiered cache, and in the single slot on exclusive KV storage, it does, while in the single slot on shared KV storage (the CUDA Qwen3.5/3.6 hybrids' one model-owned slot) it is dropped, because the other partition's request overwrites the rows it points into), and a generation session applies the adapter (`CreateSession(..., adapter)`; a variant applies its own). `perplexity` takes `--lora` and `--variant` too, so the
+recurrent prefix checkpoints are keyed on adapter identity (see "Recurrent prefix partitions" under [Design Decisions](#design-decisions)), and a generation session applies the adapter (`CreateSession(..., adapter)`; a variant applies its own). `perplexity` takes `--lora` and `--variant` too, so the
 measurement below is of base + adapter and not of the base alone. Entries are Apache-2.0 only and restricted to `PQ2_0-mtp`, the only packing verified here.
 
 **Basis check (CPU, real activations, `Bonsai25ImageLoraTests.Oracle_`).** The AtomicChat file states its basis in its own GGUF metadata (`prism.abliterate.basis = "unfolded input basis; A = P^T (s * H(r^T W_fold)), B = -r"`, base `PTQ1_0`); gyr0zepp has no such key and builds `lora_A = w(l) * u^T W` from the decoded Q2_0 weights. AtomicChat reproduces the #2097 figures on the PQ2_0-mtp file (mean `|r.y|` before / after: `ffn_down` 0.513 / 0.0010,
@@ -283,6 +285,19 @@ same class as the kelsey empty-greedy-reply finding, frequency unmeasured, so th
 - **No weight merging**: Adapters are never merged into base weights (`W' = W + αBA`). This enables instant switching and concurrent adapters. Trade-off: small per-layer overhead vs. large flexibility gain.
 - **Adapter caching**: Loaded adapters kept in memory (GPU or CPU). Small footprint (10-100MB typical for 7B model adapter).
 - **Hot loading**: Adapters can be loaded/unloaded at runtime without restarting the server.
+- **Recurrent prefix partitions (#2143)**: a recurrent model's prefix checkpoints are keyed on adapter identity (by reference): the base model's partition
+  plus at most one adapter partition (a request under a different adapter drops it). An adapter request restores only its own adapter's checkpoints and
+  never base state; a base request never restores an adapter's. Whether the other partition's checkpoint survives a switch depends on where it lives:
+  - *Tiered cache* (`MaxEntries > 1` or a host / disk budget): one cache whose entries carry their partition, so both partitions' snapshots survive (they
+    are copies) and share ONE entry count, host budget and disk budget (two caches used to double them).
+  - *Single slot, exclusive KV storage* (CPU, Vulkan, the CUDA paged caches): the partition being left is parked with its entry and resumes afterwards. The
+    parked entry is a second resident KV of `2 x layers x kvHeads x headDim x its MaxLength x KV element bytes` plus one recurrent state per checkpoint (for
+    example 16 attention layers, 4 KV heads, head dim 256, F16, 8K positions: 512 MiB). It is not charged up front; it yields: when the active request's KV
+    allocation is refused (`DeviceMemoryAdmissionException`) or its growth is, the parked entry is dropped and the allocation retried.
+  - *Single slot, shared KV storage* (the CUDA Qwen3.5/3.6 hybrids: one model-owned slot behind every handle): the other partition's request overwrites the
+    rows the entry points into, so the entry is dropped when its partition is parked, and every fresh KV allocation (a request, a session, an image request,
+    an agent-policy cold run) drops any retained shared-storage entry. A base conversation therefore re-prefills after an adapter request there, as it did
+    before #2143.
 - **Adapter lifetime: leases (#2143)**: whoever runs with a registry adapter holds a lease (`ILoraAdapterRegistry.Acquire(name)`, an `IDisposable`): the server's chat
   and completions routes (streaming or not, released in a `finally`, so a client disconnect or an exception releases it too), the chunk-cache explain route, and a
   generation session opened with `CreateSession(..., LoraAdapterLease)` (released when the session is disposed). `Unload` (`DELETE /v1/lora/{name}`) removes the name at

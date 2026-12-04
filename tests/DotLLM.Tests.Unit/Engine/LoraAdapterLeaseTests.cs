@@ -123,13 +123,15 @@ public sealed class LoraAdapterLeaseTests
             using var lease = registry.Acquire("a") ?? throw new InvalidOperationException("no lease");   // what the server route does
             return gen.Generate("2,4,6", Opts, adapter: lease.Adapter);
         });
-        Assert.True(model.Entered.Wait(Wait), "the request never reached the forward");
+        try
+        {
+            Assert.True(model.Entered.Wait(Wait), "the request never reached the forward");
 
-        registry.Unload("a");                                          // DELETE /v1/lora/a while the forward runs
-        Assert.Equal(0, adapter.Disposals);
-        Assert.Null(registry.Acquire("a"));                            // a request after the unload gets no adapter
-
-        model.Gate.Set();
+            registry.Unload("a");                                      // DELETE /v1/lora/a while the forward runs
+            Assert.Equal(0, adapter.Disposals);
+            Assert.Null(registry.Acquire("a"));                        // a request after the unload gets no adapter
+        }
+        finally { model.Gate.Set(); }                                  // a failed assertion must not leave the request blocked
         var response = await request;                                  // every later forward of the request read the adapter without a throw
         Assert.NotEmpty(response.GeneratedTokenIds);
         Assert.True(model.AdapterForwards >= 2);                       // the prefill and at least one decode ran with it

@@ -19,6 +19,7 @@ public sealed class LoraLeaseHttpTests : IAsyncLifetime
     private static readonly TimeSpan Wait = TimeSpan.FromMinutes(2);   // a hang guard, not a timing assumption: every wait below is for an event
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "dotllm-lora-lease-" + Guid.NewGuid().ToString("N")[..12]);
     private ChunkCacheTestServer _server = null!;
+    private readonly List<GatedAdapter> _gated = [];   // every gate is opened before the server stops, so a failed assertion never leaves a request blocked
 
     public async Task InitializeAsync()
     {
@@ -29,6 +30,7 @@ public sealed class LoraLeaseHttpTests : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
+        foreach (var g in _gated) g.Gate.Set();
         await _server.DisposeAsync();
         try { Directory.Delete(_dir, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
@@ -65,6 +67,7 @@ public sealed class LoraLeaseHttpTests : IAsyncLifetime
     private (LoraAdapterRegistry Registry, GatedAdapter Adapter) Register(string name)
     {
         var adapter = new GatedAdapter(name);
+        _gated.Add(adapter);
         var registry = new LoraAdapterRegistry((_, _) => adapter);
         registry.Load(name, "synthetic");
         _server.State.LoraRegistry = registry;
