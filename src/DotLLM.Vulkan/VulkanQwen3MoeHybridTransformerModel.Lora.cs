@@ -169,6 +169,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanQwen3MoeHybridTransformerModel));   // #2171
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(VulkanQwen3MoeHybridTransformerModel));
         // Descriptor-set budget: every token-level site takes one set in each of the two delta stages' caches, every (layer, projection) expert group one in the packed kernel's; each cache holds
         // DescriptorSetCache.Capacity sets. Refuse here what could not fit, instead of throwing mid-forward after the recurrent state advanced.

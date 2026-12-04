@@ -63,7 +63,11 @@ public static unsafe class LoraComposer
 
         int totalRank = 0;
         foreach (var (a, _) in stack)
+        {
+            // DoRA is not additive (g = m / ||W0 + sBA|| depends on the adapter's own delta), so rank-concatenation would drop the magnitude.
+            LoraDora.RequireNone(a, "adapter stacking (LoraComposer rank-concatenation)");
             totalRank += a.Rank;
+        }
 
         if (totalRank > maxRank)
             throw new NotSupportedException(

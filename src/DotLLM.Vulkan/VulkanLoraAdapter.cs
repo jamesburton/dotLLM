@@ -124,8 +124,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// <exception cref="LoraNotSupportedException">One packed expert slot exceeds the device's <c>maxStorageBufferRange</c>.</exception>
     public static unsafe VulkanLoraAdapter UploadAs(VulkanDevice device, ILoraAdapter adapter, FactorFormat format, bool packExperts = false)
     {
-        ArgumentNullException.ThrowIfNull(device);
         ArgumentNullException.ThrowIfNull(adapter);
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanLoraAdapter));   // #2171: the lora_delta_*_w16 kernels have no per-output scale yet
+        ArgumentNullException.ThrowIfNull(device);
         if (adapter.Rank <= 0)
             throw new ArgumentException("LoRA adapter rank must be positive.", nameof(adapter));
 

@@ -45,15 +45,19 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
     }
 
     /// <summary>Uploads every site of <paramref name="adapter"/> (enumerated, so any projection name) to the device as F16.</summary>
-    public static CudaLoraWeightsF16 Stage(ILoraAdapter adapter)
+    /// <param name="adapter">The adapter.</param>
+    /// <param name="include">Optional site-name filter: only matching entries are uploaded (a host that applies the other sites through another path avoids staging them twice).</param>
+    public static CudaLoraWeightsF16 Stage(ILoraAdapter adapter, Func<string, bool>? include = null)
     {
         ArgumentNullException.ThrowIfNull(adapter);
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaLoraWeightsF16));   // #2171: lora_delta_f16.cu has no per-output scale yet
         var entries = adapter.EnumerateWeights()
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites.");
         int rank = adapter.Rank;
         // #2143: no rank cap, so the whole staging is admitted against free VRAM before anything is allocated (the caller stages before releasing the previous adapter).
         long need = 0;
-        foreach (var (_, _, _, w) in entries) need += ((long)rank * w.InputDim + (long)w.OutputDim * rank) * sizeof(ushort);
+        foreach (var (_, proj, _, w) in entries)
+            if (include is null || include(proj)) need += ((long)rank * w.InputDim + (long)w.OutputDim * rank) * sizeof(ushort);
         CudaAdmission.EnsureFits($"LoRA adapter '{adapter.Name}' (rank {rank}) F16 factors", need,
             remedies: "Use a lower-rank adapter, fewer stacked adapters, or free GPU memory");
         var sites = new Dictionary<(int, string), (nint, nint, int, int)>();
@@ -63,6 +67,7 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
         {
             foreach (var (layer, proj, region, w) in entries)
             {
+                if (include is not null && !include(proj)) continue;
                 if (region != LoraRegion.Any) throw new NotSupportedException($"LoRA adapter '{adapter.Name}': region-scoped entry '{proj}' is not supported on CUDA.");
                 long bElems = (long)rank * w.InputDim, aElems = (long)w.OutputDim * rank;
                 nint bDev = UploadF16(w.BHandle, w.WeightDType, bElems, allocs);
