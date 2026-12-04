@@ -22,6 +22,9 @@ public sealed unsafe partial class CudaTransformerModel
     /// <summary>Test seam: BF16 stage-1 tmp (true), F32 (false) or the environment (null).</summary>
     internal bool? Gemma4LoraTmpBf16Override { get; set; }
 
+    /// <summary>Stage-1 tmp format the last Gemma 4 site used (true = BF16, false = F32), for the test diagnostics that record which kernel variant each arm ran.</summary>
+    internal bool? Gemma4LoraLastTmpBf16 { get; private set; }
+
     /// <summary>Number of Gemma 4 sites the last-staged adapter ran (lets a test prove the hook was reached).</summary>
     internal long Gemma4LoraAppliedSites => _g4Lora?.AppliedSites ?? 0;
 
@@ -87,6 +90,7 @@ public sealed unsafe partial class CudaTransformerModel
         hook.Layer = layer;
         hook.Mutation = Gemma4LoraMutation;
         hook.TmpBf16Override = Gemma4LoraTmpBf16Override;
+        Gemma4LoraLastTmpBf16 = Gemma4LoraTmpBf16Override ?? Architectures.CudaQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
         hook.ApplySite(_kernels, _stream.Handle, proj, x, y, seqLen);
     }
 }

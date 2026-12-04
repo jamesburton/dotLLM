@@ -65,12 +65,15 @@ public sealed class CudaGemma4LoraTests : IDisposable
         return body(model);
     }
 
+    private static string s_lastVariant = "";   // which stage-1 tmp format and how many sites the last CuRun arm used (diagnostic print)
+
     private static float[] CuRun(string path, ILoraAdapter? adapter, Action<CudaTransformerModel>? configure = null, int[]? ids = null, int[]? pos = null)
         => Cu(path, m =>
         {
             m.Gemma4LoraTmpBf16Override = false;   // the tight comparisons pin an F32 stage-1 tmp; a test opts into BF16 through configure
             configure?.Invoke(m);
             using ITensor t = m.Forward(ids ?? Tok, pos ?? Pos, -1, null, adapter);
+            s_lastVariant = adapter is null ? "no adapter" : $"lora_delta_f16 tmp={(m.Gemma4LoraLastTmpBf16 is true ? "BF16" : "F32")}, {m.Gemma4LoraAppliedSites} sites applied";
             return Last(Kit.Flat(t), m.Config.VocabSize);
         });
 
@@ -78,23 +81,30 @@ public sealed class CudaGemma4LoraTests : IDisposable
 
     private Arms Compare(SyntheticGemma4Config cfg, bool diffusion, Kit.Spec spec, string what)
     {
+        // CUDA runs the DiffusionGemma file through its autoregressive Gemma 4 forward (no region embed / self-conditioning), which the CPU's diffusion architecture does NOT compute even with
+        // a causal mask (measured: base drift 0.78): the CPU oracle therefore runs the SAME tensors labelled gemma4 (SyntheticGemma4Gguf.BuildDiffusionTensorsAsGemma4).
         string basePath = Write(Build(cfg, diffusion)), mergedPath = Write(Kit.BuildMerged(cfg, diffusion, Seed, spec));
-        string mergedF16Path = Write(Kit.BuildMerged(cfg, diffusion, Seed, spec, roundWeightsF16: true));
+        string cpuBasePath = diffusion ? Write(SyntheticGemma4Gguf.BuildDiffusionTensorsAsGemma4(cfg, Seed)) : basePath;
+        string mergedF16Path = Write(Kit.BuildMerged(cfg, diffusion, Seed, spec, roundWeightsF16: true, diffusionAsGemma4Ar: diffusion));
         using var adapter = Kit.BuildAdapter("cu-g4-" + what, cfg, spec);
-        float[] cuBase = CuRun(basePath, null), cuAd = CuRun(basePath, adapter), cuMerged = CuRun(mergedPath, null);
-        float[] cuAdBf16 = CuRun(basePath, adapter, m => m.Gemma4LoraTmpBf16Override = true);
-        float[] cpuBase = Cpu(basePath, null, Tok, Pos), cpuAd = Cpu(basePath, adapter, Tok, Pos);
-        float[] cpuEmuBf16 = Kit.CpuRun(basePath, adapter, false, Tok, Pos, bf16Tmp: true);   // CPU with the stage-1 tmp rounded to BF16 (RNE): the prediction
-        float[] cpuMergedF16 = Kit.CpuRun(mergedF16Path, null, false, Tok, Pos);              // CPU with the merged weights narrowed to F16: the merged-oracle prediction
+        float[] cuBase = CuRun(basePath, null), cuAd = CuRun(basePath, adapter); string variantF32 = s_lastVariant;
+        float[] cuMerged = CuRun(mergedPath, null);
+        float[] cuAdBf16 = CuRun(basePath, adapter, m => m.Gemma4LoraTmpBf16Override = true); string variantBf16 = s_lastVariant;
+        float[] cpuBase = Cpu(cpuBasePath, null, Tok, Pos), cpuAd = Cpu(cpuBasePath, adapter, Tok, Pos);
+        float[] cpuEmuBf16 = Kit.CpuRun(cpuBasePath, adapter, false, Tok, Pos, bf16Tmp: true);   // CPU with the stage-1 tmp rounded to BF16 (RNE): the prediction
+        float[] cpuMergedF16 = Kit.CpuRun(mergedF16Path, null, false, Tok, Pos);                  // CPU with the merged weights narrowed to F16: the merged-oracle prediction
+        float mergedOracle = Kit.MaxDiff(cuMerged, cpuMergedF16);
         float effect = Kit.MaxDiff(cuBase, cuAd), drift = Kit.MaxDiff(cuBase, cpuBase);
         float bound = Floor + DriftMult * drift + EffectFrac * effect;
         float pTmp = Kit.MaxDiff(cpuAd, cpuEmuBf16), pW = Kit.MaxDiff(cpuAd, cpuMergedF16);
         float vsCpu = Kit.MaxDiff(cuAd, cpuAd), vsMerged = Kit.MaxDiff(cuAd, cuMerged);
         float bfVsEmu = Kit.MaxDiff(cuAdBf16, cpuEmuBf16), bfVsF32 = Kit.MaxDiff(cuAdBf16, cuAd);
+        _out.WriteLine($"{what}: arms: F32 arm = [{variantF32}]; BF16 arm = [{variantBf16}]; merged-weights oracle: CUDA(merged) vs CPU(merged, F16-narrowed) = {mergedOracle:E3}");
         _out.WriteLine($"{what}: effect={effect:E3} base-drift(cuda vs cpu)={drift:E3} bound={bound:E3} | F32 tmp: vs-cpu={vsCpu:E3} vs-merged={vsMerged:E3} (merged bound {bound + 2 * pW:E3}, predicted F16-weight shift {pW:E3}) "
             + $"| BF16 tmp: vs-cpu-emulated-bf16={bfVsEmu:E3} vs-cuda-f32={bfVsF32:E3} (predicted BF16-tmp shift {pTmp:E3} = {pTmp / effect:P2} of effect; margin 3x = {3 * pTmp + Floor:E3}) vs-cpu-f32={Kit.MaxDiff(cuAdBf16, cpuAd):E3}");
         Assert.True(effect > EffectMin, $"{what}: the adapter must visibly move the CUDA logits ({effect:E3})");
         Assert.True(vsCpu <= bound, $"{what}: CUDA adapter (F32 tmp) vs CPU adapter {vsCpu:E3} > {bound:E3}");
+        Assert.True(mergedOracle <= bound, $"{what}: the CUDA merged-weights MODEL differs from its own CPU prediction by {mergedOracle:E3} > {bound:E3}: the merged oracle, not the hook, is off (the hook already matched the CPU adapter within {vsCpu:E3})");
         Assert.True(vsMerged <= bound + 2 * pW, $"{what}: CUDA adapter (F32 tmp) vs merged weights {vsMerged:E3} > {bound + 2 * pW:E3} (predicted F16 weight shift {pW:E3})");
         Assert.True(bfVsEmu <= bound, $"{what}: CUDA BF16-tmp adapter vs the CPU BF16-tmp emulation {bfVsEmu:E3} > {bound:E3}: the shift is not the predicted rounding");
         Assert.True(bfVsF32 <= 3 * pTmp + Floor, $"{what}: BF16 vs F32 tmp on CUDA moved the logits by {bfVsF32:E3} > 3 x predicted {pTmp:E3}");
@@ -139,6 +149,47 @@ public sealed class CudaGemma4LoraTests : IDisposable
         float d = Kit.MaxDiff(CuRun(basePath, adapter, m => m.Gemma4LoraMutation = CudaMoeLoraHook.Mutant.WrongLayer), a.CpuAd);
         _out.WriteLine($"mutant WrongLayer: {d:E3} (must exceed {MutantFrac * a.Effect:E3})");
         Assert.True(d > MutantFrac * a.Effect, "the wrong-layer mutant was not detected");
+    }
+
+    /// <summary>
+    /// Localising diagnostic for an attention-only mismatch (#2159): each attention site kind alone on the sliding and on the global layers, then each layer alone with all its attention sites. For every
+    /// case it prints the hook (F32 tmp) vs the CPU adapter, the hook vs the CUDA merged-weights model, the merged model vs its own CPU F16-narrowed prediction, and the predicted F16 weight shift,
+    /// so one run says whether a site, a layer kind, a layer, or only the merged oracle deviates. Asserted: the hook matches the CPU adapter in every case (the hook is correct) and the
+    /// merged oracle matches its prediction in every case (else the oracle, not the hook, is wrong; the failure message names the case).
+    /// </summary>
+    [SkippableFact]
+    public void Gemma4Moe_PerSite_HookVsMergedDiagnostics()
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU");
+        var cfg = Kit.MoeCfg;
+        string basePath = Write(Build(cfg, false));
+        float[] cuBase = CuRun(basePath, null), cpuBase = Cpu(basePath, null, Tok, Pos);
+        float drift = Kit.MaxDiff(cuBase, cpuBase);
+        int[] sliding = [0, 1, 2, 4, 5, 6], global = [3, 7];
+        var cases = new List<(string Name, Kit.Spec Spec)>();
+        foreach (string proj in new[] { "q_proj", "k_proj", "v_proj", "o_proj" })
+        {
+            cases.Add(($"{proj} on sliding layers", new Kit.Spec(Ffn: false, Projs: [proj], Layers: sliding)));
+            if (proj is "q_proj" or "o_proj") cases.Add(($"{proj} on global layers", new Kit.Spec(Ffn: false, Projs: [proj], Layers: global)));
+        }
+        for (int l = 0; l < cfg.BlockCount; l++) cases.Add(($"layer {l} ({(cfg.IsGlobalLayer(l) ? "global" : "sliding")}) all attention sites", new Kit.Spec(Ffn: false, Layers: [l])));
+
+        var hookBad = new List<string>(); var oracleBad = new List<string>();
+        foreach (var (name, spec) in cases)
+        {
+            string mergedPath = Write(Kit.BuildMerged(cfg, false, Seed, spec)), mergedF16Path = Write(Kit.BuildMerged(cfg, false, Seed, spec, roundWeightsF16: true));
+            using var adapter = Kit.BuildAdapter("cu-g4-site", cfg, spec);
+            float[] cuAd = CuRun(basePath, adapter); string variant = s_lastVariant;
+            float[] cuMerged = CuRun(mergedPath, null), cpuAd = Cpu(basePath, adapter, Tok, Pos), cpuMergedF16 = Kit.CpuRun(mergedF16Path, null, false, Tok, Pos);
+            float effect = Kit.MaxDiff(cuBase, cuAd), hookVsCpu = Kit.MaxDiff(cuAd, cpuAd), hookVsMerged = Kit.MaxDiff(cuAd, cuMerged);
+            float oracle = Kit.MaxDiff(cuMerged, cpuMergedF16), pW = Kit.MaxDiff(cpuAd, cpuMergedF16);
+            float bound = Floor + DriftMult * drift + EffectFrac * effect;
+            _out.WriteLine($"[{name}] {variant}: effect={effect:E3} hook-vs-cpu={hookVsCpu:E3} hook-vs-merged={hookVsMerged:E3} merged-vs-its-CPU-F16-prediction={oracle:E3} predicted F16-weight shift={pW:E3} (bound {bound:E3})");
+            if (effect > 1e-4f && hookVsCpu > bound) hookBad.Add($"{name}: hook-vs-cpu {hookVsCpu:E3}");
+            if (oracle > bound) oracleBad.Add($"{name}: merged oracle {oracle:E3}");
+        }
+        Assert.True(hookBad.Count == 0, "the hook deviates from the CPU adapter at: " + string.Join("; ", hookBad));
+        Assert.True(oracleBad.Count == 0, "the CUDA merged-weights model deviates from its CPU F16 prediction at (the oracle, not the hook): " + string.Join("; ", oracleBad));
     }
 
     [SkippableFact]

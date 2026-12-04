@@ -27,9 +27,9 @@ public sealed class Gemma4LoraBf16PredictionCpuTests : IDisposable
 
     private string Write(byte[] bytes) { string p = Path.Combine(_dir, $"{Guid.NewGuid():N}.gguf"); File.WriteAllBytes(p, bytes); return p; }
 
-    private void Predict(SyntheticGemma4Config cfg, Kit.Spec spec, string what, bool expectBigAttentionShift, bool diffusion = false)
+    private void Predict(SyntheticGemma4Config cfg, Kit.Spec spec, string what, bool expectBigAttentionShift, bool diffusion = false, bool arDiffusion = false)
     {
-        string basePath = Write((diffusion ? SyntheticGemma4Gguf.BuildDiffusionGemma(cfg, Seed) : SyntheticGemma4Gguf.BuildGemma4(cfg, Seed)));
+        string basePath = Write(arDiffusion ? SyntheticGemma4Gguf.BuildDiffusionTensorsAsGemma4(cfg, Seed) : (diffusion ? SyntheticGemma4Gguf.BuildDiffusionGemma(cfg, Seed) : SyntheticGemma4Gguf.BuildGemma4(cfg, Seed)));
         using var adapter = Kit.BuildAdapter("bf16-" + what, cfg, spec);
         using var adapterBf16 = Kit.BuildAdapter("bf16f-" + what, cfg, spec with { FactorsBf16 = true });
         float[] none = Kit.CpuRun(basePath, null, diffusion, Tok, Pos);
@@ -37,7 +37,7 @@ public sealed class Gemma4LoraBf16PredictionCpuTests : IDisposable
         float[] f32Again = Kit.CpuRun(basePath, adapter, diffusion, Tok, Pos);
         float[] tmpBf16 = Kit.CpuRun(basePath, adapter, diffusion, Tok, Pos, bf16Tmp: true);
         float[] facBf16 = Kit.CpuRun(basePath, adapterBf16, diffusion, Tok, Pos);
-        float[] mergedF16 = Kit.CpuRun(Write(Kit.BuildMerged(cfg, diffusion, Seed, spec, roundWeightsF16: true)), null, diffusion, Tok, Pos);
+        float[] mergedF16 = Kit.CpuRun(Write(Kit.BuildMerged(cfg, diffusion, Seed, spec, roundWeightsF16: true, diffusionAsGemma4Ar: arDiffusion)), null, diffusion, Tok, Pos);
 
         float effect = Kit.MaxDiff(none, f32);
         float pTmp = Kit.MaxDiff(f32, tmpBf16), pFac = Kit.MaxDiff(f32, facBf16), pWeights = Kit.MaxDiff(f32, mergedF16);
@@ -60,6 +60,10 @@ public sealed class Gemma4LoraBf16PredictionCpuTests : IDisposable
     /// <summary>The DiffusionGemma unified [prompt | canvas] Hybrid forward (all rows compared): the Vulkan hybrid-vs-merged gap of 24% of the effect measured on the runner is checked against this prediction.</summary>
     [Fact]
     public void DiffusionGemma_Hybrid_AllSites() => Predict(Kit.MoeCfg, new Kit.Spec(), "diffusion-hybrid", expectBigAttentionShift: true, diffusion: true);
+
+    /// <summary>The DiffusionGemma tensors run through the autoregressive Gemma 4 forward (what CUDA computes for a DiffusionGemma file): the oracle of the CUDA diffusion test.</summary>
+    [Fact]
+    public void DiffusionTensorsAsGemma4Ar_AllSites() => Predict(Kit.MoeCfg, new Kit.Spec(), "diffusion-as-gemma4-ar", expectBigAttentionShift: true, arDiffusion: true);
 
     [Fact]
     public void DensePleSharedKv_AllSites() => Predict(Kit.DenseCfg, new Kit.Spec(), "dense-ple", expectBigAttentionShift: true);

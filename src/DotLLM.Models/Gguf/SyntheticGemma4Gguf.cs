@@ -130,6 +130,20 @@ public static class SyntheticGemma4Gguf
         => Build(config ?? Tiny, diffusion: true, seed);
 
     [ThreadStatic] private static Func<string, int, int, float[], float[]>? t_matrixTransform;
+    [ThreadStatic] private static bool t_diffusionTensorsAsGemma4;
+
+    /// <summary>
+    /// The DiffusionGemma checkpoint's tensors (same per-layer random stream, the enc_layer_output_scale and self-conditioning tensors included) labelled <c>gemma4</c> with no diffusion
+    /// metadata: the model a backend that only has the autoregressive Gemma 4 forward (CUDA) actually computes for a DiffusionGemma file, so an oracle can run the CPU autoregressive Gemma 4
+    /// forward on exactly those weights. <paramref name="transform"/> merges an adapter as in <see cref="BuildTransformed"/> (null = none).
+    /// </summary>
+    public static byte[] BuildDiffusionTensorsAsGemma4(SyntheticGemma4Config config, uint seed, Func<string, int, int, float[], float[]>? transform = null)
+    {
+        t_diffusionTensorsAsGemma4 = true;
+        t_matrixTransform = transform;
+        try { return Build(config, diffusion: true, seed); }
+        finally { t_diffusionTensorsAsGemma4 = false; t_matrixTransform = null; }
+    }
 
     /// <summary>
     /// Builds the fixture with every 2-D weight matrix passed through <paramref name="transform"/> (tensor name, inK, outM, row-major <c>[outM, inK]</c> values) BEFORE it is
@@ -160,7 +174,7 @@ public static class SyntheticGemma4Gguf
     private static byte[] Build(SyntheticGemma4Config cfg, bool diffusion, uint seed)
     {
         cfg.Validate();
-        string arch = diffusion ? "diffusion-gemma" : "gemma4";
+        string arch = diffusion && !t_diffusionTensorsAsGemma4 ? "diffusion-gemma" : "gemma4";
         var w = new GgufWriter();
         var rng = new Xorshift(seed);
 
@@ -228,7 +242,7 @@ public static class SyntheticGemma4Gguf
             w.AddUInt32($"{arch}.attention.shared_kv_layers", (uint)cfg.SharedKvLayers);
 
         // Diffusion-only metadata.
-        if (diffusion)
+        if (diffusion && !t_diffusionTensorsAsGemma4)
         {
             w.AddUInt32("diffusion.canvas_length", (uint)cfg.CanvasLength);
             w.AddBool($"{arch}.attention.causal", false);

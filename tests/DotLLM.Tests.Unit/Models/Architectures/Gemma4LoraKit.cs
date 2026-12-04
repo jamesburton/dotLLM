@@ -27,8 +27,9 @@ public static class Gemma4LoraKit
     /// <param name="Layers">Layers to adapt (null = all).</param>
     /// <param name="Attention">Include q/k/v/o.</param>
     /// <param name="Ffn">Include the dense gate/up/down.</param>
+    /// <param name="Projs">Restrict to these projection names (null = every site the other flags allow): one site kind at a time for the per-site diagnostics.</param>
     /// <param name="FactorsBf16">Round the (F16-exact) factors to BF16, round-to-nearest-even: the values a device that stores BF16 factors holds.</param>
-    public sealed record Spec(int Rank = 4, float Alpha = 16f, int Seed = 1, bool KOnVLessLayers = false, int[]? Layers = null, bool Attention = true, bool Ffn = true, bool FactorsBf16 = false);
+    public sealed record Spec(int Rank = 4, float Alpha = 16f, int Seed = 1, bool KOnVLessLayers = false, int[]? Layers = null, bool Attention = true, bool Ffn = true, bool FactorsBf16 = false, string[]? Projs = null);
 
     private static float F16(float v) => (float)(Half)v;
 
@@ -61,6 +62,9 @@ public static class Gemma4LoraKit
 
     /// <summary>The sites <paramref name="spec"/> adapts on <paramref name="cfg"/>.</summary>
     public static IEnumerable<(int Layer, string Proj)> Sites(SyntheticGemma4Config cfg, Spec spec)
+        => spec.Projs is null ? AllSites(cfg, spec) : AllSites(cfg, spec).Where(x => Array.IndexOf(spec.Projs, x.Proj) >= 0);
+
+    private static IEnumerable<(int Layer, string Proj)> AllSites(SyntheticGemma4Config cfg, Spec spec)
     {
         for (int l = 0; l < cfg.BlockCount; l++)
         {
@@ -142,11 +146,11 @@ public static class Gemma4LoraKit
     }
 
     /// <summary>The checkpoint with <paramref name="spec"/>'s adapter merged into its F32 weights: <c>W[o, k] += alpha/rank * sum_r A[o, r] * B[r, k]</c>.</summary>
-    public static byte[] BuildMerged(SyntheticGemma4Config cfg, bool diffusion, uint seed, Spec spec, bool roundWeightsF16 = false)
+    public static byte[] BuildMerged(SyntheticGemma4Config cfg, bool diffusion, uint seed, Spec spec, bool roundWeightsF16 = false, bool diffusionAsGemma4Ar = false)
     {
         var sites = new HashSet<(int, string)>(Sites(cfg, spec));
         float scale = spec.Alpha / spec.Rank;
-        return SyntheticGemma4Gguf.BuildTransformed(cfg, diffusion, seed, (name, inK, outM, w) =>
+        Func<string, int, int, float[], float[]> transform = (name, inK, outM, w) =>
         {
             if (TensorSite(name, out int layer, out string proj) is null || !sites.Contains((layer, proj))) return w;
             var (a, b) = Factors(cfg, spec, layer, proj);
@@ -160,7 +164,8 @@ public static class Gemma4LoraKit
                 }
             if (roundWeightsF16) for (int i = 0; i < m.Length; i++) m[i] = F16(m[i]);   // what a device that stores F16 weights holds
             return m;
-        });
+        };
+        return diffusionAsGemma4Ar ? SyntheticGemma4Gguf.BuildDiffusionTensorsAsGemma4(cfg, seed, transform) : SyntheticGemma4Gguf.BuildTransformed(cfg, diffusion, seed, transform);
     }
 
     /// <summary>
