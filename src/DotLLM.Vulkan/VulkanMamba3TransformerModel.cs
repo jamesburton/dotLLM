@@ -76,7 +76,7 @@ namespace DotLLM.Vulkan;
 /// flips <see cref="VulkanMamba3State.MarkBoundaryPrimed"/> for the next call.
 /// </para>
 /// </remarks>
-public sealed class VulkanMamba3TransformerModel : IModel
+public sealed partial class VulkanMamba3TransformerModel : IModel
 {
     private readonly VulkanDevice _device;
     private readonly VulkanMamba3Weights _weights;
@@ -395,7 +395,7 @@ public sealed class VulkanMamba3TransformerModel : IModel
 
         var submit = device.CreateSubmitContext();
 
-        return new VulkanMamba3TransformerModel(
+        var built = new VulkanMamba3TransformerModel(
             device, ownsDevice,
             config, weights, state, recurrent,
             matmul, matmulQ8, matmulQ8Gemm, matmulQ8GemmCoopmat,
@@ -418,6 +418,8 @@ public sealed class VulkanMamba3TransformerModel : IModel
             matmulBf16, matmulBf16Gemm,
             rmsnorm, dataRope, sisoScan, mimoScan, boundary, add,
             submit);
+        built._spvDir = spvDir;
+        return built;
     }
 
     /// <inheritdoc/>
@@ -497,6 +499,7 @@ public sealed class VulkanMamba3TransformerModel : IModel
         // prompt's recurrent state first (the CPU host allocates a fresh scratch state per uncached call, so this matches it).
         if (kvCache is null && mambaState is null && positions[0] == 0)
             ResetSequenceState();
+        recurrent.AdapterBinding.Bind(_activeAdapter, mambaState is null ? "The model-owned Mamba-3 recurrent state" : "This Mamba-3 recurrent state");
 
         int hiddenSize = Config.HiddenSize;
         int vocabSize = Config.VocabSize;
@@ -569,6 +572,7 @@ public sealed class VulkanMamba3TransformerModel : IModel
             RecordMatmul(cmdBuf, lw.InProj, lw.InProjDeviceQuantType,
                 _state.NormOutput, _state.Proj,
                 outputDim: lw.InProjOutputDim, inputDim: lw.InProjInputDim, seqLen: seqLen);
+            ApplyLoraVk(cmdBuf, layer, "in_proj", _state.NormOutput, _state.Proj, seqLen, lw.InProjInputDim, lw.InProjOutputDim);   // runtime LoRA (#2164): after the base matmul, before the host split
 
             // The matmul writes Proj (which is host-visible). We need a compute → host
             // barrier so the host map below sees the kernel's writes, then SubmitAndWait
@@ -751,6 +755,7 @@ public sealed class VulkanMamba3TransformerModel : IModel
             RecordMatmul(cmdBuf, lw.OutProj, lw.OutProjDeviceQuantType,
                 _state.YScan, _state.BlockOut,
                 outputDim: lw.OutProjOutputDim, inputDim: lw.OutProjInputDim, seqLen: seqLen);
+            ApplyLoraVk(cmdBuf, layer, "out_proj", _state.YScan, _state.BlockOut, seqLen, lw.OutProjInputDim, lw.OutProjOutputDim);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
 
             // Residual add: NewHidden = OldHidden (Residual) + BlockOut, written into
@@ -899,19 +904,11 @@ public sealed class VulkanMamba3TransformerModel : IModel
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
 
-        // Reject LoRA adapters — no Mamba-3 Vulkan LoRA path today.
-        for (int i = 0; i < requests.Count; i++)
-        {
-            if (requests[i].Adapter is not null)
-                throw new NotSupportedException(
-                    "VulkanMamba3TransformerModel.ForwardBatch does not support LoRA adapters " +
-                    "(no Mamba-3 LoRA path today). Re-issue the request without an adapter.");
-        }
-
         if (requests.Count == 1)
         {
             var r0 = requests[0];
-            return new[] { Forward(r0.TokenIds.Span, r0.Positions.Span, deviceId, r0.KvCache, r0.MambaState) };
+            AdmitBatch(requests);
+            return new[] { ForwardWithAdapter(r0.TokenIds.Span, r0.Positions.Span, deviceId, r0.KvCache, r0.MambaState, r0.Adapter) };
         }
 
         // Multi-seq path: every request must supply its own MambaState to keep
@@ -927,11 +924,22 @@ public sealed class VulkanMamba3TransformerModel : IModel
                     nameof(requests));
         }
 
+        AdmitBatch(requests);   // #2164 review: adapters, state types, state bindings and device memory admitted before ANY request runs
+
         var results = new ITensor[requests.Count];
-        for (int i = 0; i < requests.Count; i++)
+        int done = 0;
+        try
         {
-            var r = requests[i];
-            results[i] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.MambaState);
+            for (; done < requests.Count; done++)
+            {
+                var r = requests[done];
+                results[done] = ForwardWithAdapter(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.MambaState, r.Adapter);
+            }
+        }
+        catch
+        {
+            for (int i = 0; i < done; i++) results[i].Dispose();   // an unexpected failure mid-batch never leaks the finished requests' tensors
+            throw;
         }
         return results;
     }
@@ -1448,6 +1456,7 @@ public sealed class VulkanMamba3TransformerModel : IModel
     /// <inheritdoc/>
     public void Dispose()
     {
+        DisposeLora();
         _submit.Dispose();
         _state.Dispose();
         _weights.Dispose();

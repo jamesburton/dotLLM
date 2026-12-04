@@ -45,6 +45,9 @@ public sealed unsafe class CudaMamba3StateCache : IMambaState
 
     private bool _disposed;
 
+    /// <summary>Pins this state to the LoRA adapter (or base model) that advanced it; a different adapter cannot continue it (#2143).</summary>
+    public DotLLM.Core.Lora.RecurrentAdapterBinding AdapterBinding { get; } = new();
+
     /// <inheritdoc/>
     public int NumLayers => _numLayers;
 
@@ -175,6 +178,7 @@ public sealed unsafe class CudaMamba3StateCache : IMambaState
             throw new ArgumentException("Destination CudaMamba3StateCache shape does not match this cache's shape.", nameof(destination));
         }
 
+        destination.AdapterBinding.CopyFrom(AdapterBinding);   // the copied contents keep their owner (#2164): a clone of adapter-advanced state stays bound to that adapter
         if (_numLayers == 0) return;
 
         long ssmBytes = (long)_numLayers * _ssmStateElementsPerLayer * sizeof(float);
@@ -191,6 +195,7 @@ public sealed unsafe class CudaMamba3StateCache : IMambaState
     /// <inheritdoc/>
     public void Reset()
     {
+        AdapterBinding.Reset();
         ThrowIfDisposed();
         if (_numLayers == 0) return;
         long ssmBytes = (long)_numLayers * _ssmStateElementsPerLayer * sizeof(float);

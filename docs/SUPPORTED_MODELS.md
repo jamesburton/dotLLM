@@ -59,7 +59,7 @@ and dense CUDA; a dense-host draft model runs on the target's device (#2064). HI
 | DeepSeek-V3 | `DeepSeekV3` | Partially-Optimised | None | Partially-Optimised† | MLA + MoE. Synthetic / tiny-random evidence only. CUDA refuses sigmoid-gated checkpoints; behaviour for files lacking the gating key is `?`. |
 | NVIDIA Nemotron-H (4B / 9B) | `NemotronH` | Partially-Optimised† | Partially-Optimised | Highly-Optimised | Mamba-2 + GQA hybrid. DFlash on CPU and Vulkan. No MTP, no LoRA batching on CUDA. CPU selective scan is scalar. Vulkan prefill trails llama.cpp. |
 | Nemotron 3.5 Lightning / Bolt (Nemotron-H MoE) | `NemotronHMoe` | Highly-Optimised | Partially-Optimised | Highly-Optimised | Mamba-2 + GQA + MoE. DFlash on CPU and Vulkan. MTP block is trimmed (no MTP). MXFP4/NVFP4 expert banks refused on Vulkan. CPU prefill 0.22-0.41x llama.cpp. CUDA not validated on a full real model. |
-| Mamba-3 (pure SSM) | `Mamba3` | Basic | Basic | Basic | Safetensors only; GPU use is library-only (the CLI runs safetensors on CPU). Vulkan quant kernels are reached only by tests. Draft / prompt-lookup speculation: `?` [3]. No MTP, paged KV or LoRA. |
+| Mamba-3 (pure SSM) | `Mamba3` | Basic | Basic | Basic | Safetensors only; GPU use is library-only (the CLI runs safetensors on CPU). Vulkan quant kernels are reached only by tests. Draft / prompt-lookup speculation: `?` [3]. No MTP or paged KV. Runtime LoRA on `in_proj` / `out_proj` on CPU, CUDA and Vulkan (#2164). |
 | Mixtral | `Mixtral` | Partially-Optimised | Partially-Optimised | Partially-Optimised† | GQA + MoE. CPU experts run per-token GEMV (no grouped prefill GEMM). Safetensors experts are F32. No real-weight CUDA or Vulkan run found. |
 | Qwen-MoE (Qwen1.5 / 2 / 3-MoE) and OLMoE | `QwenMoe` | Partially-Optimised | Partially-Optimised | OLMoE: Highly-Optimised; Qwen-MoE: Partially-Optimised† | GQA + MoE, optional sliding window. CPU experts run per-token GEMV. GGUF `qwen2moe` shared expert on CPU: `?` [2]. Vulkan record is OLMoE prefill; no real Qwen-MoE GPU run found. |
 | IBM Granite-3.x MoE | `GraniteMoe` | Partially-Optimised | None | Partially-Optimised† | GQA + MoE. CPU experts run per-token GEMV. CUDA refuses at load (#764). |
@@ -124,8 +124,9 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | `Qwen3MoeHybrid` | applies (experts, GDN, attention, shared expert, router `mlp.gate`, shared-expert gate vector; #2121, #2131) | applies (same sites incl. the router / gate-vector hooks; RTX 3060: 91/91 at `1f99a40a`) | applies (same sites; any rank; #2121, #2131, #2143) |
 | `Qwen4Exp` | applies | None | refuses |
 | `Lfm2Moe` | applies | refuses | applies conv / attention / dense-FFN; routed experts refused |
+| `Mamba3` | applies (`in_proj`, `out_proj`; #2164) | applies (same sites; RTX 3060 at `da7ba2d1`: kernel 23/23, model 18/18) | applies (same sites, any rank; Radeon 8060S at `ebe14ae6`: 20/20) |
 | `Inkling2` | applies (every linear site incl. router, experts and loop controllers; image + LoRA; #2143) | None (no CUDA model) | applies (same sites, any rank, image + LoRA; #2143) |
-| `NemotronH`, `NemotronHMoe`, `Mamba3`, `Olala` | refuses | refuses (Mamba-3, Nemotron-H; others have no CUDA model) | refuses |
+| `NemotronH`, `NemotronHMoe`, `Olala` | refuses | refuses (Nemotron-H; others have no CUDA model) | refuses |
 | `Lfm3` | applies (#2199) | None (CUDA host in draft) | applies (#2204) |
 | Encoders (`Bert`, `NomicBert`, `NomicBertMoe`, `GemmaEmbedding`) | refuses | None | refuses |
 

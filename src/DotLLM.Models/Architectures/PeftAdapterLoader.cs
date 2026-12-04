@@ -151,6 +151,11 @@ public static unsafe class PeftAdapterLoader
         @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.|language_model\.)?layers\.(?<layer>\d+)\.(?:mlp\.)?experts(?<inner>\.base_layer)?\.lora_(?<which>A|B)(?:\.default)?\.weight$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    /// <summary>Mamba-3 (#2164) LoRA tensors: <c>backbone.layers.N.mixer.{in_proj,out_proj}.lora_{A,B}.weight</c> (real tensor names of <c>ib-ssm/mamba3-370M-10BT</c>).</summary>
+    private static readonly Regex Mamba3PathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?(?:model\.)?backbone\.layers\.(?<layer>\d+)\.mixer\.(?<proj>in_proj|out_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     /// <summary>
     /// DoRA magnitude-vector tensor suffix. peft 0.22 saves <c>{module}.lora_magnitude_vector</c> (no <c>.weight</c>, no adapter name: the
     /// <c>ParameterDict</c>/<c>DoraLinearLayer.weight</c> is stripped by <c>get_peft_model_state_dict</c>); older or named-adapter dumps carry
@@ -427,6 +432,14 @@ public static unsafe class PeftAdapterLoader
                     wPair.BTensor = tensor;
                 }
                 continue;
+            }
+            else if (Mamba3PathRegex.Match(tensor.Name) is { Success: true } m3Match)
+            {
+                // Mamba-3 (#2164): backbone.layers.N.mixer.{in_proj,out_proj} (module names verified against the ib-ssm/mamba3-370M-10BT safetensors header).
+                layer = int.Parse(m3Match.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                proj = m3Match.Groups["proj"].Value;
+                which = m3Match.Groups["which"].Value;
+                region = LoraRegion.Any;
             }
             else
             {

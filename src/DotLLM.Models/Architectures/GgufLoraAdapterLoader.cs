@@ -97,7 +97,10 @@ public static unsafe class GgufLoraAdapterLoader
     /// <exception cref="NotSupportedException">The file is not a LoRA adapter, targets the vision tower or an unsupported tensor, or mixes ranks.</exception>
     /// <param name="name">Adapter name.</param>
     /// <param name="path">The adapter GGUF.</param>
-    /// <param name="baseConfig">Unused (shape checks are the model's); kept for symmetry with the PEFT loader.</param>
+    /// <param name="baseConfig">
+    /// The base model's config when known. Shape checks are the model's; it only selects base-specific GGUF names: on a Mamba-3 base (#2164) llama.cpp's
+    /// <c>blk.N.ssm_in</c> maps to <c>in_proj</c> (<c>ssm_out</c> already maps to <c>out_proj</c> everywhere). Without a Mamba-3 config <c>ssm_in</c> is refused as before.
+    /// </param>
     /// <param name="narrowF32ToF16">
     /// Store F32 factors as F16 (precision rule 1; the kernels widen per call, F32 accumulate). A value outside the F16 range is refused. Pass false only for a measurement control.
     /// </param>
@@ -140,7 +143,8 @@ public static unsafe class GgufLoraAdapterLoader
             if (!stem.StartsWith("blk.", StringComparison.Ordinal)) { unsupported.Add(n); continue; }
             int dot = stem.IndexOf('.', 4);
             if (dot < 0 || !int.TryParse(stem.AsSpan(4, dot - 4), out int layer)) { unsupported.Add(n); continue; }
-            string? proj = MapSite(stem[(dot + 1)..], adapterArch);
+            string siteName = stem[(dot + 1)..];
+            string? proj = siteName == "ssm_in" && baseConfig?.Mamba3Config is not null ? "in_proj" : MapSite(siteName, adapterArch);   // #2164: Mamba-3's fused in_proj under llama.cpp's mamba naming
             if (proj is null) { unsupported.Add(n); continue; }
             var key = (layer, proj);
             pairs.TryGetValue(key, out var cur);
