@@ -72,6 +72,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// <summary>Total device bytes of all factor buffers.</summary>
     public long DeviceBytes { get; private set; }
 
+    /// <summary>Device bytes actually allocated for all factor buffers (<c>VkMemoryRequirements.size</c>, which can exceed <see cref="DeviceBytes"/>): what the device's live-byte accounting adds.</summary>
+    public long DeviceAllocatedBytes { get; private set; }
+
     /// <summary>Per-(layer, projection) device buffers + dimensions.</summary>
     public readonly record struct LayerBuffers(
         VulkanDevice.Buffer B,
@@ -116,8 +119,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// <summary>Uploads with an explicit factor storage format.</summary>
     public static unsafe VulkanLoraAdapter UploadAs(VulkanDevice device, ILoraAdapter adapter, FactorFormat format, bool packExperts = false)
     {
-        ArgumentNullException.ThrowIfNull(device);
         ArgumentNullException.ThrowIfNull(adapter);
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanLoraAdapter));   // #2171: the lora_delta_*_w16 kernels have no per-output scale yet
+        ArgumentNullException.ThrowIfNull(device);
         if (adapter.Rank <= 0)
             throw new ArgumentException("LoRA adapter rank must be positive.", nameof(adapter));
 
@@ -205,6 +209,8 @@ internal sealed class VulkanLoraAdapter : IDisposable
         var made = new VulkanLoraAdapter(adapter, rank, scale, maxOutputDim, layers) { Format = format, _packed = packed };
         foreach (var lb in layers.Values) made.DeviceBytes += lb.B.Size + lb.A.Size;
         foreach (var pe in packed.Values) made.DeviceBytes += pe.B.Size + pe.A.Size + pe.SlotOf.Size;
+        foreach (var lb in layers.Values) made.DeviceAllocatedBytes += lb.B.AllocatedBytes + lb.A.AllocatedBytes;
+        foreach (var pe in packed.Values) made.DeviceAllocatedBytes += pe.B.AllocatedBytes + pe.A.AllocatedBytes + pe.SlotOf.AllocatedBytes;
         return made;
     }
 
@@ -520,6 +526,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
              or "in_proj_qkv" or "in_proj_z" or "in_proj_a" or "in_proj_b" or "out_proj"   // Qwen3.5 hybrid Gated DeltaNet sites (#2097)
              or "q_a_proj" or "q_b_proj" or "kv_a_proj_with_mqa" or "kv_b_proj"
              or "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj" or "mlp.shared_expert.down_proj"   // Qwen3.5 MoE hybrid shared expert (#2121); a model with no hook refuses them at admission
+             or "mlp.gate" or "mlp.shared_expert_gate"   // Qwen3.5 MoE hybrid router and shared-expert gate vector (#2131); a model with no hook refuses them at admission (an un-uploaded site would be silently dropped)
              || proj.StartsWith("mlp.experts.", StringComparison.Ordinal);
 
     /// <summary>
