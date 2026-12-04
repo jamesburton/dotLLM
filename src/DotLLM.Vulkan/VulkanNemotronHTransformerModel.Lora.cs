@@ -116,6 +116,13 @@ public sealed partial class VulkanNemotronHTransformerModel
     private VulkanLoraAdapter? BeginLora(ILoraAdapter adapter, int maxRows)
     {
         RequireAdapterAcceptable(adapter);
+        if (NemotronHLora.IsZeroScale(adapter))
+        {
+            // Every site's effective scale is 0: the base forward, bit for bit (no upload, no dispatch, no bypassed grouped-expert route).
+            var prev0 = _currentLora;
+            _currentLora = null;
+            return prev0;
+        }
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), packExperts: true);

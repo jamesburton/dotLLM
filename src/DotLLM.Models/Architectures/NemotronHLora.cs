@@ -58,6 +58,20 @@ public static class NemotronHLora
         };
     }
 
+    /// <summary>
+    /// True when every site's effective scale (<see cref="LoraAdapterMath.SiteScale"/>) is 0, so the adapter is the identity and the host runs its BASE forward
+    /// (bit-identical, no staging, no bypassed route). Never true for a DoRA adapter or one that cannot list its sites. Local twin of the shared
+    /// <c>LoraScale.IsZero</c> of PR #2140; replace with it when that lands.
+    /// </summary>
+    /// <param name="adapter">The (already admitted) adapter.</param>
+    public static bool IsZeroScale(ILoraAdapter adapter)
+    {
+        if (adapter.HasDora || adapter.EnumerateWeights() is not { } entries) return false;
+        foreach (var (_, _, _, w) in entries)
+            if (LoraAdapterMath.SiteScale(adapter, w) != 0f) return false;
+        return true;
+    }
+
     /// <summary>Parses <c>mlp.experts.{j}.{up|down}_proj</c>.</summary>
     public static bool TryParseExpertSite(string proj, out int expert, out string kind)
     {

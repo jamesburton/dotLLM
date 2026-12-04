@@ -149,56 +149,65 @@ public sealed unsafe class CudaNemotronHLoraTests : IDisposable
 
     public static IEnumerable<object[]> ExpertSites() => Fx.ExpertSites().Select(s => new object[] { s.Layer, s.Proj });
 
+    /// <summary>
+    /// A resident expert site runs the UNFUSED device path (the base's expert kernels, F32 activations, deltas before relu-squared), so hook and grid-merged model
+    /// share the arithmetic: tight. The CPU effect cross-check uses the F32-bank twin (F32 expert activations, as the device kernels).
+    /// </summary>
     [SkippableTheory]
     [MemberData(nameof(ExpertSites))]
-    public void ExpertSite_AppliesOnTheHostPath_AndItsEffectMatchesTheCpu(int layer, string proj)
+    public void ExpertSite_MatchesTheGridMergedOracle_OnTheDevicePath(int layer, string proj)
     {
-        var fx = NewFx();
-        var cuda = Cuda(fx);
-        var cpu = Cpu(fx);
+        var cuda = Cuda(NewFx());
+        var twin = new Fx(f32Banks: true); _owned.Add(twin);
+        var cpu = Cpu(twin);
         using var ad = Fx.GridAdapter("g", [(layer, proj)], scaleExp: layer == 7 ? 1 : 0);
-        using var zero = Fx.GridAdapter("z0", [(layer, proj)]);
-        using var zeroScale = new LoraAdapter("z", Fx.Rank, 0f, ["x"]);
-        foreach (var (l, p, _, w) in zero.EnumerateWeights()!) zeroScale.AddLayerWeights(l, p, new LoraLayerWeights(Copy(w.AHandle, (long)w.OutputDim * Fx.Rank), Copy(w.BHandle, (long)Fx.Rank * w.InputDim), w.InputDim, w.OutputDim));
-        // Both MoE layers on the host path in EVERY run: a zero-factor entry on the other MoE layer (delta exactly 0) makes NemLoraTargetsExperts true there too.
-        // Otherwise the other layer runs the device expert kernels (F32 activations) while the CPU Q8_0 reference quantizes them to int8, which alone is ~0.10 on
-        // these logits (NemotronHLoraGpuFixtureTests.ActivationTwins_*): the first runner saw exactly that as a 0.100 "base floor" on every layer-7 case.
-        int other = layer == Fx.MoeLayers[0] ? Fx.MoeLayers[1] : Fx.MoeLayers[0];
-        PadHostPath(ad, other);
-        PadHostPath(zeroScale, other);
         var mfx = NewFx();
         mfx.MergeInto(ad);
         var mcuda = Cuda(mfx);
-        // Base = the same model with the zero-scale adapter: the layer's experts take the host path on BOTH sides, so the effect is the delta alone, not the
-        // host-vs-device arithmetic of the whole layer.
-        long hostBefore = cuda.LoraHostExpertLayers;
-        var b = RunCuda(cuda, zeroScale);
+        var b = RunCuda(cuda, null);
+        long dev0 = cuda.LoraDeviceExpertLayers, host0 = cuda.LoraHostExpertLayers;
         var a = RunCuda(cuda, ad);
-        Assert.True(cuda.LoraHostExpertLayers >= hostBefore + 4, "both MoE layers must take the host path in the base and adapted runs");
-        var m = RunCuda(mcuda, zeroScale);   // merged weights, same host path
+        Assert.True(cuda.LoraDeviceExpertLayers > dev0 && cuda.LoraHostExpertLayers == host0, "a resident adapted expert layer must take the device path, never the host path");
+        var m = RunCuda(mcuda, null);
         float effect = Fx.MaxDiff(a.Logits, b.Logits, "effect"), err = Fx.MaxDiff(a.Logits, m.Logits, "merged");
         float[] cb = Fx.Run(cpu, null), ca = Fx.Run(cpu, ad);
         var cr = Fx.CpuRouting(cpu, ad);
-        float cross = Fx.MaxDiff(Fx.Sub(a.Logits, b.Logits), Fx.Sub(ca, cb), "effect CUDA vs CPU"), floor = Fx.MaxDiff(b.Logits, cb, "base (host path) vs CPU");
-        _output.WriteLine($"layer {layer} {proj}: effect {effect:G4}, hook vs grid-merged (host path) {err:G3}, effect CUDA vs CPU {cross:G3}, base floor {floor:G3}, CPU gap {cr.MinGap:G3}");
+        float cross = Fx.MaxDiff(Fx.Sub(a.Logits, b.Logits), Fx.Sub(ca, cb), "effect CUDA vs CPU"), floor = Fx.MaxDiff(b.Logits, cb, "base vs CPU F32 twin");
+        _output.WriteLine($"layer {layer} {proj}: effect {effect:G4}, hook vs grid-merged (device path) {err:G3}, effect CUDA vs CPU F32 twin {cross:G3}, base floor {floor:G3}, CPU gap {cr.MinGap:G3}");
         Assert.True(effect > Fx.MinEffect, $"layer {layer} {proj}: the expert's own effect {effect} is below {Fx.MinEffect}");
         AssertSameRouting(a.Routing, m.Routing, $"layer {layer} {proj}: hook vs merged");
         AssertSameRouting(a.Routing, Fx.MoeLayers.Select(l => cr.Selected[l]).ToArray(), $"layer {layer} {proj}: CUDA vs CPU");
-        Assert.True(err < 0.01f + 0.6f * effect, $"layer {layer} {proj}: CUDA expert LoRA vs grid-merged {err} (effect {effect}): the delta did not apply");
-        Assert.True(floor < BaseVsCpu, $"FIXTURE BROKEN: base CUDA-vs-CPU {floor}");
-        float tol = 3f * floor + 0.02f + 0.05f * effect;   // the host expert code IS the CPU's (int8 activations on both sides); only the device parts around it differ
-        Assert.True(cross < tol, $"layer {layer} {proj}: CUDA expert LoRA effect differs from the CPU's by {cross} (tolerance {tol})");
+        float tol = 2e-3f + 2e-3f * effect;   // grid factors are exact in F16; F32 activations on both sides
+        Assert.True(err < tol, $"layer {layer} {proj}: CUDA expert LoRA vs grid-merged {err} (tolerance {tol}, effect {effect})");
+        Assert.True(floor < BaseVsCpu, $"FIXTURE BROKEN: base CUDA-vs-CPU F32 twin {floor}");
+        float ctol = 3f * floor + 0.02f + 0.03f * effect;
+        Assert.True(cross < ctol, $"layer {layer} {proj}: CUDA expert LoRA effect differs from the CPU's by {cross} (tolerance {ctol})");
     }
 
-    /// <summary>Adds an all-zero expert entry (exactly zero delta) on MoE layer <paramref name="layer"/>, so that layer's experts run on the host path (the CPU Q8_0 code).</summary>
-    private static void PadHostPath(LoraAdapter ad, int layer)
+    /// <summary>
+    /// Attaching an adapter must not change the base arithmetic: an adapter whose expert factors are all ZERO but whose scale is not (so the unfused device path
+    /// runs, unlike the zero-scale shortcut) reproduces the base logits.
+    /// </summary>
+    [SkippableFact]
+    public void ZeroFactorExpertAdapter_RunsTheDevicePath_AndKeepsTheBase()
     {
-        string site = "mlp.experts.0.up_proj";
-        var (i, o) = Fx.Dims(layer, site);
-        nint a = LoraAdapter.AllocAligned((long)o * Fx.Rank), b = LoraAdapter.AllocAligned((long)Fx.Rank * i);
-        new Span<float>((void*)a, o * Fx.Rank).Clear();
-        new Span<float>((void*)b, Fx.Rank * i).Clear();
-        ad.AddLayerWeights(layer, site, new LoraLayerWeights(a, b, i, o));
+        var cuda = Cuda(NewFx());
+        float[] b = Fx.Run(cuda, null);
+        using var ad = new LoraAdapter("zf", Fx.Rank, Fx.Alpha, ["x"]);
+        foreach (var (l, p) in Fx.ExpertSites())
+        {
+            var (i, o) = Fx.Dims(l, p);
+            nint a = LoraAdapter.AllocAligned((long)o * Fx.Rank), bb = LoraAdapter.AllocAligned((long)Fx.Rank * i);
+            new Span<float>((void*)a, o * Fx.Rank).Clear();
+            new Span<float>((void*)bb, Fx.Rank * i).Clear();
+            ad.AddLayerWeights(l, p, new LoraLayerWeights(a, bb, i, o));
+        }
+        long dev0 = cuda.LoraDeviceExpertLayers;
+        float[] z = Fx.Run(cuda, ad);
+        float d = Fx.MaxDiff(b, z, "zero-factor");
+        _output.WriteLine($"zero-factor expert adapter (device path ran {cuda.LoraDeviceExpertLayers - dev0} layer calls): |base - adapted| {d:G3}");
+        Assert.True(cuda.LoraDeviceExpertLayers > dev0, "the unfused device expert path did not run");
+        Assert.True(d < 1e-5f, $"attaching a zero-delta expert adapter moved the base logits by {d}: the adapted route changes the base arithmetic");
     }
 
     private static nint Copy(nint src, long floats)
@@ -210,27 +219,34 @@ public sealed unsafe class CudaNemotronHLoraTests : IDisposable
 
     public static IEnumerable<object[]> OffloadModes() => [["offload"], ["cpu-moe"]];
 
-    /// <summary>Offloaded (#1070) and static CPU (<c>--cpu-moe</c>) expert layers take the host LoRA path: no refusal, the resident model's output, and no cache damage.</summary>
+    /// <summary>
+    /// Offloaded (#1070) and static CPU (<c>--cpu-moe</c>) expert layers accept expert targets and run them on the host path (the CPU model's expert code): the adapted
+    /// output matches the CPU model running the same adapter, and the base forward is unchanged after it (no cache damage).
+    /// </summary>
     [SkippableTheory]
     [MemberData(nameof(OffloadModes))]
-    public void OffloadedExperts_AcceptExpertTargets_AndMatchTheResidentModel(string mode)
+    public void OffloadedExperts_AcceptExpertTargets_AndMatchTheCpuHostCode(string mode)
     {
         var fx = NewFx();
-        var resident = Cuda(fx);
+        var cpu = Cpu(fx);
         var options = mode == "offload"
             ? new MoeOffloadOptions { Mode = MoeOffloadMode.On, Cold = MoeColdMode.Copy, CacheMib = 1 }
             : new MoeOffloadOptions { Mode = MoeOffloadMode.On, Cold = MoeColdMode.Copy, CpuMoeLayers = MoeOffloadOptions.AllLayers, CpuThreads = 2 };
         var off = Cuda(fx, options);
         Assert.NotNull(off.MoeOffload);
-        using var ad = Fx.GridAdapter("o", Fx.ExpertSites());   // every expert of both MoE layers: both take the host path
+        using var ad = Fx.GridAdapter("o", Fx.ExpertSites());   // every expert of both MoE layers
         off.RequireAdapterAcceptable(ad);                        // was refused by name before #2143's offload hook
         float[] offBase0 = Fx.Run(off, null);
-        float[] resA = Fx.Run(resident, ad), offA = Fx.Run(off, ad);
+        long host0 = off.LoraHostExpertLayers;
+        float[] offA = Fx.Run(off, ad);
+        Assert.True(off.LoraHostExpertLayers > host0, "offloaded adapted layers must take the host path");
         float[] offBase1 = Fx.Run(off, null);
-        float effect = Fx.MaxDiff(resA, Fx.Run(resident, null), "effect"), err = Fx.MaxDiff(offA, resA, "offloaded vs resident"), drift = Fx.MaxDiff(offBase0, offBase1, "base before/after");
-        _output.WriteLine($"{mode}: effect {effect:G4}, adapted offloaded vs resident {err:G3}, offloaded base before vs after the adapted forward {drift:G3}");
+        float[] cpuA = Fx.Run(cpu, ad), cpuB = Fx.Run(cpu, null);
+        float effect = Fx.MaxDiff(cpuA, cpuB, "cpu effect"), err = Fx.MaxDiff(offA, cpuA, "offloaded vs CPU"), drift = Fx.MaxDiff(offBase0, offBase1, "base before/after"),
+            baseShift = Fx.MaxDiff(offBase0, cpuB, "offloaded base vs CPU base");
+        _output.WriteLine($"{mode}: CPU effect {effect:G4}, adapted offloaded vs CPU (both int8 host experts) {err:G3}, offloaded base vs CPU base {baseShift:G3}, base before vs after {drift:G3}");
         Assert.True(effect > Fx.MinEffect);
-        Assert.True(err < 1e-5f, $"{mode}: adapted offloaded output differs from the resident model's by {err}");
+        Assert.True(err < 0.05f, $"{mode}: adapted offloaded output differs from the CPU model's by {err}");
         Assert.True(drift == 0f, $"{mode}: the base forward changed after an adapted one ({drift}): the offload state was disturbed");
     }
 
@@ -258,18 +274,15 @@ public sealed unsafe class CudaNemotronHLoraTests : IDisposable
         var cuda = Cuda(NewFx());
         float[] b = Fx.Run(cuda, null);
         using var zero = Fx.RandomAdapter("z", Fx.AllSites(), alpha: 0f);
+        long dev0 = cuda.LoraDeviceExpertLayers, host0 = cuda.LoraHostExpertLayers;
         float[] z = Fx.Run(cuda, zero);
-        float zd = Fx.MaxDiff(b, z, "zero");
+        for (int i = 0; i < b.Length; i++) Assert.True(b[i] == z[i], $"zero-scale adapter changed logit {i}: {b[i]} vs {z[i]}");
+        Assert.True(cuda.LoraDeviceExpertLayers == dev0 && cuda.LoraHostExpertLayers == host0, "a zero-scale adapter must run the base forward (no adapted expert route)");
         using var live = Fx.RandomAdapter("l", Fx.AllSites());
         float effect = Fx.MaxDiff(Fx.Run(cuda, live), b, "live");
-        _output.WriteLine($"zero-scale vs base {zd:G3} (the zero-scale adapter routes the experts through the host path), all-sites effect {effect:G4}");
-        // A zero-scale adapter that targets experts still takes the host expert path, whose int8 activation rounding differs from the device kernels.
-        Assert.True(zd < 0.05f, $"zero-scale adapter moved the logits by {zd}");
+        _output.WriteLine($"zero-scale: bit-identical; all-sites effect {effect:G4}");
         Assert.True(effect > Fx.MinEffect);
-        Assert.True(cuda.StagedLoraHook!.AppliedSites > 0 && cuda.LoraHostExpertLayers > 0, "the device delta hooks and the host expert path must both have run");
-        using var zeroDense = Fx.RandomAdapter("zd", Fx.NonExpertSites(), alpha: 0f);
-        float[] zz = Fx.Run(cuda, zeroDense);
-        for (int i = 0; i < b.Length; i++) Assert.True(b[i] == zz[i], $"zero-scale non-expert adapter changed logit {i}");
+        Assert.True(cuda.StagedLoraHook!.AppliedSites > 0 && cuda.LoraDeviceExpertLayers > dev0, "the device delta hooks and the device expert path must both have run");
         float[] again = Fx.Run(cuda, null);
         for (int i = 0; i < b.Length; i++) Assert.True(b[i] == again[i], $"the base forward after an adapted one differs at {i}");
     }

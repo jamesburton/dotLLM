@@ -568,7 +568,8 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         // Runtime LoRA (#2143): an adapter that targets a routed expert of this layer runs the experts on the host with the deltas, resident
         // or offloaded alike (moe.Host holds the CPU weights either way; the #1071 cold leg computes on the same pointers). Decided before the
         // schedule so an offloaded layer then plans no cache copies (a planned copy that never ran would leave a cache slot unfilled).
-        bool hostExperts = NemLoraTargetsExperts(moe);
+        bool adaptedExperts = NemLoraTargetsExperts(moe);
+        bool hostExperts = adaptedExperts && moe.Offloaded;   // offloaded / cpu-moe layers: the host path (their experts are not all resident)
         CudaDriverApi.cuEventSynchronize(_moeEvent).ThrowOnError();
         _offload?.HarvestCopyWait();
         var sched = BuildMoeSchedule(moe, n, hostExperts);
@@ -582,8 +583,13 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         nint slotOut = _moeSlotOut;
         if (hostExperts)
         {
-            // The adapter targets a routed expert of this layer: the host runs the experts with the deltas (see CudaNemotronHTransformerModel.Lora.cs).
+            // The adapter targets a routed expert of an offloaded layer: the host runs the experts with the deltas (see CudaNemotronHTransformerModel.Lora.cs).
             slotOut = RunLoraHostExperts(moe, sched, n, expertIn, expertDim, streamH);
+        }
+        else if (adaptedExperts)
+        {
+            // Resident layer: the same device expert kernels on F32 activations as the base, unfused so the deltas join before relu-squared (#2143).
+            slotOut = RunLoraDeviceExperts(moe, sched, n, expertIn, expertDim, streamH);
         }
         else if (moe.Offloaded)
         {

@@ -14,8 +14,10 @@ namespace DotLLM.Cuda.Architectures;
 /// F32 with <c>DOTLLM_LORA_TMP=f32</c>) through <see cref="CudaMoeLoraHook"/>, added after the base projection and after its per-tensor output scale: Mamba2 in / out, attention q / k / v / o, dense FFN
 /// up / down, the router (the delta joins the logits before they are copied to the host for routing), the shared expert and the LatentMoE projections.
 /// <para>
-/// <b>Routed experts.</b> The grouped expert kernels fuse up and relu-squared and write slot-indexed rows, so there is no contiguous per-expert row block to hook the device delta into. A MoE layer
-/// whose adapter targets an expert therefore runs its experts on the host with <see cref="NemotronHMoeExpertCompute"/> (the CPU model's exact expert computation including the LoRA hooks): the expert
+/// <b>Routed experts.</b> A RESIDENT layer whose adapter targets an expert replays its schedule in schedule order on the same device expert kernels (up without the fused
+/// relu-squared, the up delta, relu-squared, down, the down delta, gather back to slot order; <see cref="RunLoraDeviceExperts"/>), so the base arithmetic (F32
+/// activations) is unchanged: the host path rounds expert activations to int8, which alone moved these logits by 0.103 on the RTX 3060. An OFFLOADED layer
+/// (whose experts are not all resident) runs its experts on the host with <see cref="NemotronHMoeExpertCompute"/> (the CPU model's exact expert computation including the LoRA hooks): the expert
 /// input is read back, each scheduled group runs on the host weights, and the slot rows go back to the device before the weighted sum. This is correct for any adapter and any rank and slower than the
 /// device kernels; it is used only on layers whose adapter touches an expert. Layers with offloaded experts (#1070, including
 /// <c>--cpu-moe</c> layers) take the same host path: <c>moe.Host</c> holds the CPU weights in both cases, and such a layer call plans no expert-cache copies.
@@ -40,8 +42,90 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
     /// <summary>The staged hook of the last adapter, for tests (applied-site counts); null before the first adapter forward.</summary>
     internal CudaMoeLoraHook? StagedLoraHook => _nemLoraStaged;
 
-    /// <summary>Layers whose experts ran on the host because the adapter targets them (test / proof hook).</summary>
+    /// <summary>Offloaded layers whose experts ran on the host because the adapter targets them (test / proof hook).</summary>
     internal long LoraHostExpertLayers { get; private set; }
+
+    /// <summary>Resident layers whose experts ran the unfused device path with the deltas (test / proof hook).</summary>
+    internal long LoraDeviceExpertLayers { get; private set; }
+
+    private nint _loraXSched, _loraOSched, _loraIdx;
+    private long _loraRowsCap, _loraIdxCap;
+    private int[] _loraIdxHost = [];
+
+    private void FreeLoraExpertScratch()
+    {
+        if (_loraXSched != 0) { CudaDriverApi.cuMemFree_v2(_loraXSched); _loraXSched = 0; }
+        if (_loraOSched != 0) { CudaDriverApi.cuMemFree_v2(_loraOSched); _loraOSched = 0; }
+        if (_loraIdx != 0) { CudaDriverApi.cuMemFree_v2(_loraIdx); _loraIdx = 0; }
+        _loraRowsCap = 0; _loraIdxCap = 0;
+    }
+
+    /// <summary>
+    /// The routed experts of one block of a RESIDENT layer whose adapter targets an expert, on the device, with the same expert kernels and F32 activations as
+    /// the base forward, so attaching an adapter never changes the base arithmetic (the host path rounds activations to int8). The base path fuses relu-squared
+    /// into the up GEMV and writes slot-indexed rows; here the schedule is replayed in SCHEDULE ORDER (an identity slot list), so every expert's rows are
+    /// contiguous: up (no relu) -> + up delta on the gathered input rows -> relu-squared -> down -> + down delta -> gather back to slot order.
+    /// </summary>
+    private nint RunLoraDeviceExperts(DeviceMoe moe, in MoeSchedule sched, int n, nint expertIn, int expertDim, nint streamH)
+    {
+        LoraDeviceExpertLayers++;
+        var hook = _nemLora!;
+        hook.NumExperts = moe.NumExperts;
+        int topK = moe.NumExpertsPerTok, slots = n * topK, inter = moe.MoeIntermediateSize;
+        byte* stage = (byte*)_moePinned + _moePinnedScheduleOffset;
+        int* groupStart = (int*)(stage + sched.GroupStartOffset), slotIds = (int*)(stage + sched.SlotIdsOffset), slotToken = (int*)(stage + sched.SlotTokenOffset);
+
+        // Index arrays: identity (schedule position = slot id of the replay), token of each position, and the inverse permutation (slot -> position).
+        if (_loraIdxHost.Length < 3 * slots) _loraIdxHost = new int[3 * slots];
+        for (int p = 0; p < slots; p++)
+        {
+            int s = slotIds[p];
+            _loraIdxHost[p] = p;
+            _loraIdxHost[slots + p] = slotToken[s];
+            _loraIdxHost[2 * slots + s] = p;
+        }
+        long rowsNeeded = (long)slots * expertDim, idxNeeded = 3L * slots;
+        CudaDriverApi.cuStreamSynchronize(streamH).ThrowOnError();   // the previous adapted layer's kernels may still read the index / scratch buffers
+        if (rowsNeeded > _loraRowsCap)
+        {
+            if (_loraXSched != 0) CudaDriverApi.cuMemFree_v2(_loraXSched);
+            if (_loraOSched != 0) CudaDriverApi.cuMemFree_v2(_loraOSched);
+            CudaDriverApi.cuMemAlloc_v2(out _loraXSched, (nuint)(rowsNeeded * sizeof(float))).ThrowOnError();
+            CudaDriverApi.cuMemAlloc_v2(out _loraOSched, (nuint)(rowsNeeded * sizeof(float))).ThrowOnError();
+            _loraRowsCap = rowsNeeded;
+        }
+        if (idxNeeded > _loraIdxCap)
+        {
+            if (_loraIdx != 0) CudaDriverApi.cuMemFree_v2(_loraIdx);
+            CudaDriverApi.cuMemAlloc_v2(out _loraIdx, (nuint)(idxNeeded * sizeof(int))).ThrowOnError();
+            _loraIdxCap = idxNeeded;
+        }
+        fixed (int* h = _loraIdxHost) CudaDriverApi.cuMemcpyHtoD_v2(_loraIdx, (nint)h, (nuint)(idxNeeded * sizeof(int))).ThrowOnError();
+        nint ident = _loraIdx, tok = _loraIdx + (nint)((long)slots * sizeof(int)), inv = _loraIdx + (nint)(2L * slots * sizeof(int));
+
+        nint upPtrs = _moeSchedDevice + (nint)sched.UpPtrsOffset, downPtrs = _moeSchedDevice + (nint)sched.DownPtrsOffset;
+        nint gs = _moeSchedDevice + (nint)sched.GroupStartOffset;
+        long fl = sizeof(float);
+
+        _kernels.LaunchMoeExpertGroupedGemvF32(moe.UpQt, upPtrs, gs, ident, tok, expertIn, _moeMid, inter, expertDim, sched.Groups, relu2: false, streamH);
+        MoePathCounters.CountLaunch(moe.UpQt, sched.Groups);
+        _kernels.LaunchMoeGatherTokenRowsF32(expertIn, _loraXSched, tok, slots, expertDim, streamH);
+        for (int g = 0; g < sched.Groups; g++)
+        {
+            int s0 = groupStart[g], cnt = groupStart[g + 1] - s0;
+            hook.Apply(_kernels, streamH, _moeGroupExperts[g], "up_proj", _loraXSched + (nint)(s0 * expertDim * fl), _moeMid + (nint)(s0 * inter * fl), cnt);
+        }
+        _kernels.LaunchReluSquaredInplaceF32(_moeMid, slots * inter, streamH);
+        _kernels.LaunchMoeExpertGroupedGemvF32(moe.DownQt, downPtrs, gs, ident, xRow: 0, _moeMid, _loraOSched, expertDim, inter, sched.Groups, relu2: false, streamH);
+        MoePathCounters.CountLaunch(moe.DownQt, sched.Groups);
+        for (int g = 0; g < sched.Groups; g++)
+        {
+            int s0 = groupStart[g], cnt = groupStart[g + 1] - s0;
+            hook.Apply(_kernels, streamH, _moeGroupExperts[g], "down_proj", _moeMid + (nint)(s0 * inter * fl), _loraOSched + (nint)(s0 * expertDim * fl), cnt);
+        }
+        _kernels.LaunchMoeGatherTokenRowsF32(_loraOSched, _moeSlotOut, inv, slots, expertDim, streamH);
+        return _moeSlotOut;
+    }
 
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
@@ -95,6 +179,13 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         RequireAdapterAcceptable(adapter);
+        if (NemotronHLora.IsZeroScale(adapter))
+        {
+            // Every site's effective scale is 0: the base forward, bit for bit (no staging, no unfused expert route).
+            var prev0 = _nemLora;
+            _nemLora = null;
+            return prev0;
+        }
         _context.MakeCurrent();
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA Nemotron-H: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
@@ -119,6 +210,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
 
     private void DisposeNemLora()
     {
+        FreeLoraExpertScratch();
         _nemLoraStaged?.Dispose();
         _nemLoraStaged = null;
         _nemLora = null;
