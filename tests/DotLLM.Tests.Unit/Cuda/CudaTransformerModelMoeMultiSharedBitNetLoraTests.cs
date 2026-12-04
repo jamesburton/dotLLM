@@ -249,6 +249,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
     {
         yield return [CudaMoeLoraHook.Mutant.WrongSharedSlice, Fx.FusedGate];
         yield return [CudaMoeLoraHook.Mutant.WrongSharedSlice, Fx.FusedUp];
+        yield return [CudaMoeLoraHook.Mutant.WrongSharedSlice, Fx.FusedDown];   // the DOWN input-column block of the wrong shared expert
         yield return [CudaMoeLoraHook.Mutant.WrongLayer, Fx.FusedGate];
         yield return [CudaMoeLoraHook.Mutant.WrongLayer, Fx.FusedDown];
         yield return [CudaMoeLoraHook.Mutant.SkipAll, Fx.FusedDown];
@@ -291,6 +292,10 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         Assert.Contains("mlp.shared_expert.up_proj", ex.Message);
         using var wrong = Fx.BuildAdapter("wrong", [(1, Fx.FusedGate)], 2, 4f, sharedExperts: 2);
         Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(wrong));
+        using var narrow = Fx.BuildAdapter("narrow", [(1, Fx.FusedDown)], 2, 4f, sharedExperts: 1);   // width sI on a 3 x sI layer
+        Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(narrow));
+        using var both = Fx.BuildAdapter("both", [(1, "mlp.shared_expert.up_proj"), (1, Fx.FusedUp)], 2, 4f, sharedExperts: 1);   // both spellings of one projection (also refused by the singular rule on a 3-expert layer)
+        Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(both));
     }
 
     // ───────────────────────────── BitNet I2_S MoE ─────────────────────────────
@@ -329,8 +334,6 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         }
         finally { CudaMoeFfn.RoutingTap = null; }
     }
-
-    private const float BitNetTol = 8e-2f;   // the full-model I2_S parity tolerance of CudaTransformerModelBitNetMoeTests (reduction-order drift compounds)
 
     /// <summary>Router + experts on the BitNet MoE layer: the CUDA hook equals the CPU hook (validated against the independent reference by BitNetMoeLoraTests); the hook reached the layer.</summary>
     [SkippableTheory]
@@ -394,6 +397,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         yield return [CudaMoeLoraHook.Mutant.WrongExpert, "experts"];
         yield return [CudaMoeLoraHook.Mutant.SkipAll, "experts"];
         yield return [CudaMoeLoraHook.Mutant.DropScale, "experts"];
+        yield return [CudaMoeLoraHook.Mutant.DeltaAfterActivation, "experts"];   // gate / up delta after relu²·GLU instead of on the projection outputs
         yield return [CudaMoeLoraHook.Mutant.RouterAfterTopk, "router"];
         yield return [CudaMoeLoraHook.Mutant.SkipRouting, "router"];
         yield return [CudaMoeLoraHook.Mutant.WrongLayer, "router"];

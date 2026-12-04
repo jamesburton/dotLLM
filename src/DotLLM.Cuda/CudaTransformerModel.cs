@@ -50,8 +50,11 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             bool mla = _weights.MlaLayers is not null;
             var moe = _weights.MoeLayers;
             List<string>? bad = null;
+            var spellings = new HashSet<(int Layer, string Kind, bool Plural)>();
             foreach (var (layer, proj, _, w) in entries)
             {
+                if (proj.StartsWith("mlp.shared_expert.", StringComparison.Ordinal)) spellings.Add((layer, proj[(proj.LastIndexOf('.') + 1)..], false));
+                else if (proj.StartsWith("mlp.shared_experts.", StringComparison.Ordinal)) spellings.Add((layer, proj[(proj.LastIndexOf('.') + 1)..], true));
                 string? why = proj switch
                 {
                     "q_proj" or "k_proj" or "v_proj" or "o_proj" => mla ? "MLA attention has no LoRA hook on CUDA" : null,
@@ -61,6 +64,10 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 };
                 if (why is not null) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");
             }
+            // both spellings of the SAME shared projection of one layer would stack two deltas on one weight: refused by name
+            foreach (var (layer, kind, plural) in spellings)
+                if (!plural && spellings.Contains((layer, kind, true)))
+                    (bad ??= []).Add($"layer {layer} 'mlp.shared_expert.{kind}' and 'mlp.shared_experts.{kind}' (both spellings target the same shared projection: use one)");
             if (bad is not null)
                 throw new DotLLM.Core.Lora.LoraNotSupportedException(
                     $"LoRA '{adapter.Name}': {nameof(CudaTransformerModel)} cannot apply these adapter sites: {string.Join("; ", bad.Take(8))}{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. "

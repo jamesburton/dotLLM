@@ -286,8 +286,8 @@ public sealed class MultiSharedBitNetFixtureMarginTests : IDisposable
     [Fact]
     public void TheGuard_CanFail()
     {
-        var fx = Fx.Build(DenseSeed, true, true, 0f, NShared);
-        Assert.True(DenseMoeMargin.Measure(fx, null, false, _scratch).MinGap < MinGap);
+        // seed 1 / scale 1 genuinely near-ties (a scan found smallest gaps of 7e-5 there): the same measurement must report it, and the margin test above would fail on it
+        Assert.True(DenseMin(1, 1f).Gap < MinGap, "the near-tie seed no longer near-ties: pick another control seed from the scan");
     }
 
     /// <summary>Scan (set DOTLLM_MARGIN_SCAN=1): prints the smallest gap per seed x router scale for both fixtures; the winners were copied into the constants above.</summary>

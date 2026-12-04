@@ -808,8 +808,6 @@ public static unsafe class CudaMoeFfn
             string gateSite = multi ? "mlp.shared_experts.gate_proj" : "mlp.shared_expert.gate_proj";
             string upSite = multi ? "mlp.shared_experts.up_proj" : "mlp.shared_expert.up_proj";
             string downSite = multi ? "mlp.shared_experts.down_proj" : "mlp.shared_expert.down_proj";
-            bool fusedDown = multi && lora is not null && lora.Targets(downSite);
-            nint siluAll = fusedDown ? scratch.SharedSiluAll((long)seqLen * nShared * sI) : 0;
             // Compute sigmoid scale once per token if Qwen1.5-MoE shared_expert_gate.
             bool hasGate = weights.SharedExpertGate != 0;
             if (hasGate)
@@ -876,8 +874,8 @@ public static unsafe class CudaMoeFfn
                     lora?.ApplySite(kernels, stream, downSite, scratch.SharedSiluBatch, scratch.SharedDownBatch, seqLen);   // before the sigmoid shared-expert gate scales the row
                     lora?.ApplySite(kernels, stream, "mlp.shared_experts.down_proj", scratch.SharedSiluBatch, scratch.SharedDownBatch, seqLen);
                 }
-                else if (fusedDown)
-                    CopySliceIntoRows(scratch.SharedSiluBatch, siluAll, seqLen, sI, nShared, s, stream);   // expert s's activation = columns [s*sI,(s+1)*sI) of the fused down input
+                else
+                    lora?.ApplySiteInputSlice(kernels, stream, downSite, scratch.SharedSiluBatch, scratch.SharedDownBatch, seqLen, s, nShared, sI);   // expert s's own input-column block of the fused down factor, on its own down output
 
                 if (hasGate)
                 {
@@ -892,33 +890,9 @@ public static unsafe class CudaMoeFfn
                 }
             }
 
-            if (fusedDown)
-            {
-                // The fused down_proj acts on the concatenated activations [s_0 | s_1 | ...]; the delta is linear, so it joins the sum of the shared outputs, gated like each of them.
-                kernels.LaunchMoeZeroF32(scratch.SharedDownBatch, seqLen * hidden, stream);
-                lora!.ApplySite(kernels, stream, downSite, siluAll, scratch.SharedDownBatch, seqLen);
-                if (hasGate)
-                    kernels.LaunchMoeAxpyScaledPerTokenF32(outputF32, scratch.SharedDownBatch, scratch.SharedScale, seqLen, hidden, stream);
-                else
-                    kernels.LaunchMoeAxpyUnweightedF32(outputF32, scratch.SharedDownBatch, seqLen, hidden, stream);
-            }
         }
     }
 
-    /// <summary>Copies the <c>[rows, width]</c> F32 block <paramref name="src"/> into columns [<paramref name="index"/>*width, +width) of the <c>[rows, count*width]</c> block <paramref name="dst"/> (one strided copy; per-row fallback).</summary>
-    private static void CopySliceIntoRows(nint src, nint dst, int rows, int width, int count, int index, nint stream)
-    {
-        long widthBytes = (long)width * sizeof(float), pitchBytes = widthBytes * count;
-        var copy = new CudaDriverApi.CudaMemcpy2D
-        {
-            SrcMemoryType = CudaDriverApi.CU_MEMORYTYPE_DEVICE, SrcDevice = src, SrcPitch = (nuint)widthBytes,
-            DstMemoryType = CudaDriverApi.CU_MEMORYTYPE_DEVICE, DstDevice = dst + (nint)(index * widthBytes), DstPitch = (nuint)pitchBytes,
-            WidthInBytes = (nuint)widthBytes, Height = (nuint)rows,
-        };
-        if (CudaDriverApi.cuMemcpy2DAsync_v2(ref copy, stream) == 0) return;
-        for (int r = 0; r < rows; r++)
-            CudaDriverApi.cuMemcpyDtoDAsync_v2(dst + (nint)(r * pitchBytes + index * widthBytes), src + (nint)(r * widthBytes), (nuint)widthBytes, stream).ThrowOnError();
-    }
 
     /// <summary>
     /// Per-(expert, slot) weighted accumulation into <paramref name="outputF32"/>, extracted
@@ -1196,14 +1170,23 @@ public static unsafe class CudaMoeFfn
             }
 
             // 2b. Routed-expert LoRA (#2143): the delta joins the (absmean-scaled) ternary projection outputs, before relu²·GLU and the Sub-LN (llama.cpp build_lora_mm_id).
-            lora?.Apply(kernels, stream, e, "gate_proj", scratch.GatheredInput, scratch.GateBatch, batch);
-            lora?.Apply(kernels, stream, e, "up_proj", scratch.GatheredInput, scratch.UpBatch, batch);
+            bool deltaAfterActivation = lora?.Mutation == CudaMoeLoraHook.Mutant.DeltaAfterActivation;   // test mutant: the delta lands on the activation output instead
+            if (!deltaAfterActivation)
+            {
+                lora?.Apply(kernels, stream, e, "gate_proj", scratch.GatheredInput, scratch.GateBatch, batch);
+                lora?.Apply(kernels, stream, e, "up_proj", scratch.GatheredInput, scratch.UpBatch, batch);
+            }
 
             // 3. inter = ffn_sub_norm_e( relu²(gate) * up ). relu²·GLU is elementwise over the
             //    whole [batch, I] block in one launch (same shape as LaunchSwiGLUF32); the
             //    per-expert Sub-LN is RMSNorm — per-row-independent, so one call over
             //    rows=batch with this expert's Sub-LN weight covers the whole bucket, in-place.
             kernels.LaunchReLU2GLUF32(scratch.GateBatch, scratch.UpBatch, scratch.SiluBatch, I, batch, stream);
+            if (deltaAfterActivation)
+            {
+                lora!.Apply(kernels, stream, e, "gate_proj", scratch.GatheredInput, scratch.SiluBatch, batch);
+                lora.Apply(kernels, stream, e, "up_proj", scratch.GatheredInput, scratch.SiluBatch, batch);
+            }
             kernels.LaunchRmsNormF32(
                 scratch.SiluBatch, weights.ExpertFfnSubNormF32[e], scratch.SiluBatch,
                 I, weights.RmsEps, batch, stream);
@@ -1496,18 +1479,6 @@ public sealed unsafe class CudaMoeScratch : IDisposable
     internal nint SharedGateBatch => _sharedGateBatch;
     internal nint SharedUpBatch => _sharedUpBatch;
 
-    private nint _sharedSiluAll;    // [seqLen, n*sI] F32: the concatenated shared-expert activations a fused (several-shared) LoRA down_proj reads (#2143); grown on demand
-    private long _sharedSiluAllElems;
-
-    /// <summary>The concatenated shared-expert activation buffer with room for <paramref name="elems"/> floats (grown on demand, only while an adapter targets the fused down site).</summary>
-    internal nint SharedSiluAll(long elems)
-    {
-        if (_sharedSiluAll != 0 && _sharedSiluAllElems >= elems) return _sharedSiluAll;
-        FreeIf(ref _sharedSiluAll);
-        _sharedSiluAll = AllocF32(elems);
-        _sharedSiluAllElems = elems;
-        return _sharedSiluAll;
-    }
     internal nint SharedSiluBatch => _sharedSiluBatch;
     internal nint SharedDownBatch => _sharedDownBatch;
     internal nint SharedScale => _sharedScale;
@@ -1700,7 +1671,6 @@ public sealed unsafe class CudaMoeScratch : IDisposable
         FreeIf(ref _siluBatch); FreeIf(ref _downBatch); FreeIf(ref _downRowScale);
         FreeIf(ref _sharedGateBatch); FreeIf(ref _sharedUpBatch);
         FreeIf(ref _sharedSiluBatch); FreeIf(ref _sharedDownBatch);
-        FreeIf(ref _sharedSiluAll); _sharedSiluAllElems = 0;
         FreeIf(ref _sharedScale);
         FreeIf(ref _dequantF16); FreeIf(ref _dequantF32);
         FreeIf(ref _gemvInputF16); FreeIf(ref _gemvOutputF16);
