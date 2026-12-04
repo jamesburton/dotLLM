@@ -15,6 +15,8 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// Runtime LoRA on the Vulkan Mamba-3 host (#2164): the Vulkan mirror of <c>Mamba3LoraTests</c> on the same two-layer SISO and MIMO fixtures (<see cref="Mamba3LoraFixture"/>). Oracles: the adapter
 /// MERGED into the F32 weights of an identical Vulkan model (same kernels, only the delta differs) and the CPU model running the adapter. F32 factors are the tight control; the default F16 factors
 /// carry the scale-folded rounding of <c>B</c>, bounded as a fixed floor plus a fraction of the adapter's effect. Mutants (skip in_proj, skip out_proj, wrong layer, applied twice) must each fail.
+/// Adapters use the GPU amplitudes (<see cref="Mamba3LoraFixture.GpuInAmp"/>, <see cref="Mamba3LoraFixture.GpuOutAmp"/>) so every single site moves the logits by more than
+/// <see cref="Mamba3LoraFixture.GpuMinSiteEffect"/>; each site is checked alone against the merged oracle, the precondition first.
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection("VulkanKernels")]
@@ -71,21 +73,28 @@ public sealed unsafe class VulkanMamba3LoraTests : IDisposable
 
     [SkippableTheory]
     [MemberData(nameof(Shapes))]
-    public void F32Factors_MatchTheMergedWeights_EverySiteGroup(bool mimo)
+    public void F32Factors_MatchTheMergedWeights_EverySiteAlone_AndEveryGroup(bool mimo)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         var s = F.S(mimo); string path = Fixture(s);
         float[] baseLogits = Gpu(s, path, spv, null);
-        foreach (string g in new[] { "in_proj", "out_proj", "*" })
+        var cases = F.AllSites().Select(x => ($"L{x.Item1} {x.Item2}", (IEnumerable<(int, string)>)new[] { x }))
+            .Concat(new[] { "in_proj", "out_proj", "*" }.Select(g => ($"group {g}", Sites(g))));
+        var failures = new List<string>();
+        foreach (var (name, sites) in cases)
         {
-            using var ad = F.Adapter(s, g, Sites(g));
-            float[] a = Gpu(s, path, spv, ad, configure: m => m.FactorFormatOverride = VulkanLoraAdapter.FactorFormat.F32);
+            using var ad = F.Adapter(s, "f32", sites, gpuAmp: true);
             float[] o = Gpu(s, path, spv, null, merge: ad);
-            float effect = MaxDiff(a, baseLogits), err = MaxDiff(a, o);
-            _out.WriteLine($"mimo={mimo} {g} F32 factors: effect {effect:G4}, runtime-vs-merged {err:G3}");
-            Assert.True(effect > EffectMin, $"{g}: the adapter must move the logits (effect {effect})");
-            Assert.True(err < 2e-4f + 1e-3f * effect, $"{g}: runtime LoRA differs from the merged oracle by {err}");
+            float[] a = Gpu(s, path, spv, ad, configure: m => m.FactorFormatOverride = VulkanLoraAdapter.FactorFormat.F32);
+            float oracleEffect = MaxDiff(o, baseLogits), effect = MaxDiff(a, baseLogits), err = MaxDiff(a, o);
+            float bound = 2e-4f + 1e-3f * oracleEffect;
+            _out.WriteLine($"mimo={mimo} {name} F32 factors: merged-oracle effect {oracleEffect:G4}, runtime effect {effect:G4}, runtime-vs-merged {err:G3} (bound {bound:G3})");
+            // Precondition first: the same-backend merged oracle must see this site; a zero runtime effect is then a dropped site, never a surviving mutant.
+            if (oracleEffect <= F.GpuMinSiteEffect) failures.Add($"{name}: PRECONDITION the merged oracle moves the logits by only {oracleEffect} (<= {F.GpuMinSiteEffect})");
+            else if (effect <= F.GpuMinSiteEffect * 0.5f) failures.Add($"{name}: the runtime adapter does not apply this site (effect {effect}, merged oracle {oracleEffect})");
+            else if (err >= bound) failures.Add($"{name}: runtime LoRA differs from the merged oracle by {err} (bound {bound})");
         }
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
     }
 
     [SkippableTheory]
@@ -95,12 +104,14 @@ public sealed unsafe class VulkanMamba3LoraTests : IDisposable
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         var s = F.S(mimo); string path = Fixture(s);
         float[] baseLogits = Gpu(s, path, spv, null);
-        using var ad = F.Adapter(s, "f16", F.AllSites(), narrowToF16: true);
+        using var ad = F.Adapter(s, "f16", F.AllSites(), gpuAmp: true, narrowToF16: true);
         float[] a = Gpu(s, path, spv, ad);
         float[] o = Gpu(s, path, spv, null, merge: ad), c = Cpu(s, path, ad);
         float effect = MaxDiff(a, baseLogits), errMerged = MaxDiff(a, o), errCpu = MaxDiff(a, c);
-        _out.WriteLine($"mimo={mimo} F16 factors: effect {effect:G4}, vs merged {errMerged:G3}, vs CPU adapter {errCpu:G3}");
-        Assert.True(effect > EffectMin);
+        // Bounds: the F16 rounding of the scale-folded B moves these logits by at most 0.18% of the effect (2.6e-3 absolute), measured on the CPU at the same amplitudes
+        // (Mamba3LoraDeltaReferenceTests.GpuSuiteAdapter_EverySiteAlone_MovesTheCpuLogits); the bounds below leave ~5x headroom over that.
+        _out.WriteLine($"mimo={mimo} F16 factors: effect {effect:G4}, vs merged {errMerged:G3} (bound {2e-3f + 0.01f * effect:G3}), vs CPU adapter {errCpu:G3} (bound {5e-3f + 0.02f * effect:G3})");
+        Assert.True(effect > F.GpuMinSiteEffect, $"the adapter must move the logits (effect {effect})");
         Assert.True(errMerged < 2e-3f + 0.01f * effect, $"vs merged {errMerged}");
         Assert.True(errCpu < 5e-3f + 0.02f * effect, $"vs CPU {errCpu}");
     }
@@ -114,11 +125,22 @@ public sealed unsafe class VulkanMamba3LoraTests : IDisposable
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         var s = F.S(mimo); string path = Fixture(s);
-        using var ad = F.Adapter(s, "m", F.AllSites());
+        using var ad = F.Adapter(s, "m", F.AllSites(), gpuAmp: true);
         float[] baseLogits = Gpu(s, path, spv, null);
         float[] good = Gpu(s, path, spv, ad, configure: m => m.FactorFormatOverride = VulkanLoraAdapter.FactorFormat.F32);
         float[] bad = Gpu(s, path, spv, ad, configure: m => { m.FactorFormatOverride = VulkanLoraAdapter.FactorFormat.F32; m.LoraMut = Enum.Parse<VulkanMamba3TransformerModel.LoraMutantVk>(mutant); });
         float effect = MaxDiff(good, baseLogits), moved = MaxDiff(good, bad);
+        string? group = mutant switch { "SkipIn" => "in_proj", "SkipOut" => "out_proj", _ => null };
+        if (group is not null)
+        {
+            // Precondition: the skipped site group, merged into the weights alone (same backend, no LoRA code), must move the logits; then a mutant that moves nothing
+            // means the runtime never applied that site (the first run's SkipIn "moved 0": in_proj was never uploaded).
+            using var only = F.Adapter(s, "only", Sites(group), gpuAmp: true);
+            float siteEffect = MaxDiff(Gpu(s, path, spv, null, merge: only), baseLogits);
+            _out.WriteLine($"mimo={mimo} {mutant}: the {group} sites alone (merged oracle) move the logits by {siteEffect:G4}");
+            Assert.True(siteEffect > F.GpuMinSiteEffect, $"PRECONDITION: the {group} sites alone move the logits by only {siteEffect}");
+            Assert.True(effect > 0.5f * F.GpuMinSiteEffect, $"the runtime adapter does not move the logits (effect {effect})");
+        }
         _out.WriteLine($"mimo={mimo} {mutant}: effect {effect:G4}, mutant moves the logits by {moved:G4}");
         Assert.True(moved > 2e-4f + 1e-3f * effect, $"{mutant} survived (moved {moved}, effect {effect})");
     }
@@ -136,10 +158,10 @@ public sealed unsafe class VulkanMamba3LoraTests : IDisposable
         int[] pos = Enumerable.Range(0, F.Prompt.Length).ToArray();
         float[] Run(ILoraAdapter? a) { using var r = ((IModel)m).Forward(F.Prompt, pos, -1, null, a); return Copy(r); }
         float[] b = Run(null);
-        using var zero = F.Adapter(s, "z", F.AllSites(), alpha: 0f);
+        using var zero = F.Adapter(s, "z", F.AllSites(), gpuAmp: true, alpha: 0f);
         float[] z = Run(zero);
         for (int i = 0; i < b.Length; i++) Assert.True(b[i] == z[i], $"zero-scale adapter changed logit {i}: {b[i]} vs {z[i]}");
-        using var live = F.Adapter(s, "l", F.AllSites());
+        using var live = F.Adapter(s, "l", F.AllSites(), gpuAmp: true);
         Assert.True(MaxDiff(Run(live), b) > EffectMin);
         float[] again = Run(null);
         for (int i = 0; i < b.Length; i++) Assert.True(b[i] == again[i]);
@@ -155,7 +177,7 @@ public sealed unsafe class VulkanMamba3LoraTests : IDisposable
         using var sf = SafetensorsFile.Open(path);
         using var weights = F.LoadWeights(s, sf);
         using var m = VulkanMamba3TransformerModel.BuildOnDevice(device, F.Config(s), weights, spv);
-        using var ok = F.Adapter(s, "ok", F.AllSites());
+        using var ok = F.Adapter(s, "ok", F.AllSites(), gpuAmp: true);
         m.RequireAdapterAcceptable(ok);
         using var tooBig = F.Adapter(s, "r33", F.AllSites(), rank: 33);
         Assert.Contains("rank", Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(tooBig)).Message);
@@ -174,8 +196,8 @@ public sealed unsafe class VulkanMamba3LoraTests : IDisposable
         using var sf = SafetensorsFile.Open(path);
         using var weights = F.LoadWeights(s, sf);
         using var m = VulkanMamba3TransformerModel.BuildOnDevice(device, F.Config(s), weights, spv);
-        using var ad = F.Adapter(s, "bound", F.AllSites());
-        using var other = F.Adapter(s, "other", F.AllSites(), seed: 99);
+        using var ad = F.Adapter(s, "bound", F.AllSites(), gpuAmp: true);
+        using var other = F.Adapter(s, "other", F.AllSites(), gpuAmp: true, seed: 99);
         int[] pre = F.Prompt[..4];
         using var st = m.CreateMambaState();
         using (m.ForwardWithAdapter(pre, [0, 1, 2, 3], -1, null, st, ad)) { }

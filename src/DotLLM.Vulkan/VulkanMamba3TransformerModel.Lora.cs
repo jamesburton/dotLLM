@@ -94,6 +94,7 @@ public sealed partial class VulkanMamba3TransformerModel
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()));
+        RequireEverySiteUploaded(adapter, vk);
         LoraKernel(vk.Format);
         LastLoraDeviceBytes = vk.DeviceBytes;
         bool changed = _loraCache.Count != before;
@@ -111,6 +112,17 @@ public sealed partial class VulkanMamba3TransformerModel
         _activeAdapter = adapter;
         try { return Forward(tokenIds, positions, deviceId, kvCache, mambaState); }
         finally { _currentLora = null; _activeAdapter = null; }
+    }
+
+    /// <summary>
+    /// Every admitted site must have device factors: the uploader skips names outside its allow-list, and a skipped site would be a silent drop (the first Vulkan run of
+    /// #2164 lost every <c>in_proj</c> delta that way). Refuses before any state is touched.
+    /// </summary>
+    private static void RequireEverySiteUploaded(ILoraAdapter adapter, VulkanLoraAdapter vk)
+    {
+        foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)
+            if (vk.Get(layer, proj) is null)
+                throw new LoraNotSupportedException($"LoRA '{adapter.Name}' layer {layer} '{proj}': the Vulkan uploader staged no factors for this site; refusing rather than silently dropping it.");
     }
 
     /// <summary>Records the delta of <paramref name="proj"/> at <paramref name="layer"/> into <paramref name="y"/> (the base projection output) when the active adapter targets it.</summary>

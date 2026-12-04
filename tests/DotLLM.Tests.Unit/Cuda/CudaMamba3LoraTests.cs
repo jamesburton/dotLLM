@@ -94,21 +94,31 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
 
     [SkippableTheory]
     [MemberData(nameof(Shapes))]
-    public void EverySiteGroup_MatchesTheCpuModel_AndMovesTheLogits(bool mimo)
+    public void EverySiteAlone_AndEveryGroup_MatchesTheCpuModel(bool mimo)
     {
         Skip.IfNot(Cuda() && Ptx() is not null, "no CUDA device / PTX");
         var s = F.S(mimo); string path = Fixture(s);
         float[] baseLogits = Gpu(s, path, null);
-        foreach (string g in new[] { "in_proj", "out_proj", "*" })
+        float[] cpuBase = Cpu(s, path, null);
+        _out.WriteLine($"mimo={mimo} base: CUDA-vs-CPU {MaxDiff(baseLogits, cpuBase):G3}");
+        var cases = F.AllSites().Select(x => ($"L{x.Item1} {x.Item2}", (IEnumerable<(int, string)>)new[] { x }))
+            .Concat(new[] { "in_proj", "out_proj", "*" }.Select(g => ($"group {g}", Sites(g))));
+        var failures = new List<string>();
+        foreach (var (name, sites) in cases)
         {
-            using var ad = F.Adapter(s, g, Sites(g), narrowToF16: true);
-            float[] a = Gpu(s, path, ad, inspect: m => Assert.Equal((long)Sites(g).Count(), m.StagedLoraHook!.AppliedSites));
+            using var ad = F.Adapter(s, "site", sites, narrowToF16: true, gpuAmp: true);
+            long applied = -1;
+            float[] a = Gpu(s, path, ad, inspect: m => applied = m.StagedLoraHook!.AppliedSites);
             float[] c = Cpu(s, path, ad);
-            float effect = MaxDiff(a, baseLogits), err = MaxDiff(a, c);
-            _out.WriteLine($"mimo={mimo} {g}: effect {effect:G4}, CUDA-vs-CPU {err:G3}");
-            Assert.True(effect > EffectMin, $"{g}: the adapter must move the logits (effect {effect})");
-            Assert.True(err < AbsTol + EffectFrac * effect, $"{g}: CUDA runtime LoRA differs from the CPU model by {err}");
+            float oracleEffect = MaxDiff(c, cpuBase), effect = MaxDiff(a, baseLogits), err = MaxDiff(a, c);
+            float bound = AbsTol + EffectFrac * oracleEffect;
+            _out.WriteLine($"mimo={mimo} {name}: CPU effect {oracleEffect:G4}, CUDA effect {effect:G4}, CUDA-vs-CPU {err:G3} (bound {bound:G3}), applied sites {applied}");
+            if (oracleEffect <= F.GpuMinSiteEffect) failures.Add($"{name}: PRECONDITION the CPU oracle moves the logits by only {oracleEffect}");
+            else if (applied != sites.Count()) failures.Add($"{name}: {applied} sites applied, {sites.Count()} expected");
+            else if (effect <= F.GpuMinSiteEffect * 0.5f) failures.Add($"{name}: the CUDA adapter does not apply this site (effect {effect})");
+            else if (err >= bound) failures.Add($"{name}: CUDA runtime LoRA differs from the CPU model by {err} (bound {bound})");
         }
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
     }
 
     [SkippableTheory]
@@ -118,7 +128,7 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
         Skip.IfNot(Cuda() && Ptx() is not null, "no CUDA device / PTX");
         var s = F.S(mimo); string path = Fixture(s);
         float[] baseLogits = Gpu(s, path, null);
-        using var ad = F.Adapter(s, "bf", F.AllSites(), narrowToF16: true);
+        using var ad = F.Adapter(s, "bf", F.AllSites(), gpuAmp: true, narrowToF16: true);
         float[] a = Gpu(s, path, ad, configure: m => m.LoraTmpBf16Override = true);
         float effect = MaxDiff(Cpu(s, path, ad), baseLogits), err = MaxDiff(a, Cpu(s, path, ad));
         _out.WriteLine($"mimo={mimo} BF16 tmp: effect {effect:G4}, CUDA-vs-CPU {err:G3}");
@@ -146,9 +156,18 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
     {
         Skip.IfNot(Cuda() && Ptx() is not null, "no CUDA device / PTX");
         var s = F.S(mimo); string path = Fixture(s);
-        using var ad = F.Adapter(s, "m", F.AllSites(), narrowToF16: true);
+        using var ad = F.Adapter(s, "m", F.AllSites(), gpuAmp: true, narrowToF16: true);
         float[] baseLogits = Gpu(s, path, null), cpu = Cpu(s, path, ad);
         float effect = MaxDiff(cpu, baseLogits);
+        string? group = mutant switch { "SkipInProj" => "in_proj", "SkipOutProj" => "out_proj", _ => null };
+        if (group is not null)
+        {
+            // Precondition: the skipped site group alone must move the CPU logits, so a surviving skip mutant means the device dropped that site, not that the site is inert.
+            using var only = F.Adapter(s, "only", Sites(group), gpuAmp: true, narrowToF16: true);
+            float siteEffect = MaxDiff(Cpu(s, path, only), Cpu(s, path, null));
+            _out.WriteLine($"mimo={mimo} {mutant}: the {group} sites alone move the CPU logits by {siteEffect:G4}");
+            Assert.True(siteEffect > F.GpuMinSiteEffect, $"PRECONDITION: the {group} sites alone move the logits by only {siteEffect}");
+        }
         float[] bad = Gpu(s, path, ad, configure: m => ApplyMutant(m, mutant));
         float err = MaxDiff(bad, cpu);
         _out.WriteLine($"mimo={mimo} {mutant}: effect {effect:G4}, mutant error {err:G3} (bound {AbsTol + EffectFrac * effect:G3}, mutant must exceed {MutantFrac * effect:G3})");
@@ -162,7 +181,7 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
         Skip.IfNot(Cuda() && Ptx() is not null, "no CUDA device / PTX");
         var s = F.S(mimo); string path = Fixture(s);
         float[] b = Gpu(s, path, null);
-        using var zero = F.Adapter(s, "z", F.AllSites(), alpha: 0f, narrowToF16: true);
+        using var zero = F.Adapter(s, "z", F.AllSites(), gpuAmp: true, alpha: 0f, narrowToF16: true);
         float[] z = Gpu(s, path, zero);
         int changed = 0; for (int i = 0; i < b.Length; i++) if (b[i] != z[i]) changed++;
         _out.WriteLine($"mimo={mimo} zero-scale: {changed} of {b.Length} logits differ from the base forward (must be 0), max |diff| {MaxDiff(b, z):G3}");
@@ -183,8 +202,8 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
     {
         Skip.IfNot(Cuda() && Ptx() is not null, "no CUDA device / PTX");
         var s = F.S(mimo); string path = Fixture(s);
-        using var ad = F.Adapter(s, "fb", F.AllSites(), narrowToF16: true);
-        using var other = F.Adapter(s, "other", F.AllSites(), seed: 99, narrowToF16: true);
+        using var ad = F.Adapter(s, "fb", F.AllSites(), gpuAmp: true, narrowToF16: true);
+        using var other = F.Adapter(s, "other", F.AllSites(), gpuAmp: true, seed: 99, narrowToF16: true);
         float[] cpuAd = Cpu(s, path, ad), cpuBase = Cpu(s, path, null);
         using var model = Build(s, path, out var sf);
         using (sf)

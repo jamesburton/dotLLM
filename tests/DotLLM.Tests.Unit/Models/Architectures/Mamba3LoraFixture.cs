@@ -20,6 +20,17 @@ internal static unsafe class Mamba3LoraFixture
     public const float Alpha = 7f;
     public static readonly int[] Prompt = [3, 5, 7, 2, 9, 1, 4];
 
+    /// <summary>Factor amplitudes of the GPU suites' adapters (<c>gpuAmp: true</c>), per site kind: chosen so every single site moves the logits far above the GPU tolerances
+    /// (checked on CPU by <c>Mamba3LoraDeltaReferenceTests.GpuSuiteAdapter_EverySiteAlone_MovesTheCpuLogits</c>); at the default 0.5 some sites moved them by only ~5e-4 (measured
+    /// minimum per site at 1.5 / 8: 0.109, SISO layer 0 in_proj).</summary>
+    public const float GpuInAmp = 1.5f;
+
+    /// <summary>See <see cref="GpuInAmp"/> (out_proj sites).</summary>
+    public const float GpuOutAmp = 8f;
+
+    /// <summary>Smallest per-site logit effect the GPU suites accept as a precondition.</summary>
+    public const float GpuMinSiteEffect = 0.05f;
+
     public sealed record Shape(bool Mimo, int Hidden, int Heads, int HeadDim, int State, int MimoRank)
     {
         public int DInner => Heads * HeadDim;
@@ -122,13 +133,15 @@ internal static unsafe class Mamba3LoraFixture
     public static (int In, int Out) Dims(Shape s, string proj) => proj == "in_proj" ? (s.Hidden, s.InProj) : (s.DInner, s.Hidden);
 
     /// <summary>A seeded adapter at the given sites. <paramref name="rank"/> defaults to <see cref="Rank"/>; <paramref name="narrowToF16"/> rounds the factors to F16 (what a GPU host stages), so oracles compare the same values.</summary>
-    public static LoraAdapter Adapter(Shape s, string name, IEnumerable<(int Layer, string Proj)> sites, float alpha = Alpha, int seed = 11, float amp = 0.5f, int rank = Rank, bool narrowToF16 = false)
+    public static LoraAdapter Adapter(Shape s, string name, IEnumerable<(int Layer, string Proj)> sites, float alpha = Alpha, int seed = 11, float amp = 0.5f, int rank = Rank, bool narrowToF16 = false, bool gpuAmp = false)
     {
+        float baseAmp = amp;
         var ad = new LoraAdapter(name, rank, alpha, ["x"]);
         foreach (var (l, proj) in sites)
         {
             var (i, o) = Dims(s, proj);
             var rng = new Random((int)Seed(seed, proj, l));
+            amp = gpuAmp ? (proj == "in_proj" ? GpuInAmp : GpuOutAmp) : baseAmp;
             nint b = LoraAdapter.AllocAligned((long)rank * i), a = LoraAdapter.AllocAligned((long)o * rank);
             float Draw() { float v = ((float)rng.NextDouble() * 2f - 1f) * amp; return narrowToF16 ? (float)(Half)v : v; }
             for (long k = 0; k < (long)rank * i; k++) ((float*)b)[k] = Draw();

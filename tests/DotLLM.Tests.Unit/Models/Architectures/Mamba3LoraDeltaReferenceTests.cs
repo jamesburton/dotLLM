@@ -52,6 +52,83 @@ public sealed unsafe class Mamba3LoraDeltaReferenceTests
         Assert.True(rU > 1 && rL > 1, "the reference bound cannot tell a mutant delta from the right one");
     }
 
+    /// <summary>
+    /// Precondition of the GPU suites (#2164): at the GPU amplitudes (<see cref="F.GpuInAmp"/>, <see cref="F.GpuOutAmp"/>) every single site, alone, must move the CPU model's
+    /// last-token logits far above the GPU tolerances (a site with ~zero effect turns a silently dropped delta into a surviving mutant, as the first Vulkan run showed), the
+    /// CPU runtime adapter must still match the merged-weights oracle there, and the F16 rounding of the scale-folded <c>B</c> that the Vulkan host stores (default factors) is
+    /// measured here on the CPU so the Vulkan F16 bound rests on a number. Prints every value.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GpuSuiteAdapter_EverySiteAlone_MovesTheCpuLogits(bool mimo)
+    {
+        var s = F.S(mimo);
+        string path = Path.Combine(Path.GetTempPath(), $"dotllm-m3effect-{Environment.ProcessId}-{Guid.NewGuid():N}.safetensors");
+        try
+        {
+            F.WriteFixture(s, path);
+            float[] Run(DotLLM.Core.Lora.ILoraAdapter? ad, DotLLM.Core.Lora.ILoraAdapter? merge = null)
+            {
+                using var sf = DotLLM.Models.SafeTensors.SafetensorsFile.Open(path);
+                using var m = Mamba3TransformerModel.FromLoadedWeights(F.Config(s), F.LoadWeights(s, sf, merge), sf);
+                using var r = ((DotLLM.Core.Models.IModel)m).Forward(F.Prompt, Enumerable.Range(0, F.Prompt.Length).ToArray(), -1, null, ad);
+                return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray()[^F.Vocab..];
+            }
+            static float Diff(float[] x, float[] y) { float e = 0; for (int i = 0; i < x.Length; i++) e = MathF.Max(e, float.IsFinite(x[i] - y[i]) ? MathF.Abs(x[i] - y[i]) : float.PositiveInfinity); return e; }
+            float[] b = Run(null);
+            float min = float.MaxValue, worstFoldFrac = 0;
+            foreach (var site in F.AllSites().Append((-1, "*")))
+            {
+                var sites = site.Item1 < 0 ? F.AllSites() : new[] { site };
+                using var ad = F.Adapter(s, "eff", sites, gpuAmp: true, narrowToF16: true);
+                using var folded = FoldScaleIntoBAsF16(ad);
+                float[] a = Run(ad), merged = Run(null, merge: ad), fold = Run(folded);
+                float e = Diff(a, b), err = Diff(a, merged), foldErr = Diff(fold, a);
+                string name = site.Item1 < 0 ? "all" : $"L{site.Item1} {site.Item2}";
+                _out.WriteLine($"mimo={mimo} amp in/out={F.GpuInAmp}/{F.GpuOutAmp} site {name}: CPU effect {e:G4}, runtime-vs-merged {err:G3}, F16 scale-fold rounding moves the logits {foldErr:G3} ({foldErr / e:P3} of the effect)");
+                Assert.True(float.IsFinite(e), "non-finite logits");
+                Assert.True(err < 1e-5f + 1e-5f * e, $"{name}: CPU runtime differs from the merged oracle by {err}");
+                min = MathF.Min(min, e);
+                worstFoldFrac = MathF.Max(worstFoldFrac, foldErr / e);
+            }
+            _out.WriteLine($"mimo={mimo}: smallest per-site effect {min:G4}; worst F16 scale-fold rounding {worstFoldFrac:P3} of the effect");
+            Assert.True(min > F.GpuMinSiteEffect, $"a site moves the logits by only {min} (< {F.GpuMinSiteEffect})");
+        }
+        finally { try { File.Delete(path); } catch (IOException) { } }
+    }
+
+    /// <summary>
+    /// The Vulkan uploader stages only site names on its allow-list and skips the rest; <c>in_proj</c> was missing, so every Mamba-3 in_proj delta was silently dropped on
+    /// Vulkan (first RTX-less Radeon run of #2164: SkipIn "moved 0"). Device-free guard: every Mamba-3 site passes the uploader's filter.
+    /// </summary>
+    [Theory]
+    [InlineData("in_proj")]
+    [InlineData("out_proj")]
+    public void VulkanUploader_StagesEveryMamba3Site(string site)
+    {
+        Assert.True(Mamba3Lora.IsSite(site));
+        var filter = typeof(DotLLM.Vulkan.VulkanLoraAdapter).GetMethod("IsStandardTransformerProj",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        Assert.True((bool)filter.Invoke(null, [site])!, $"VulkanLoraAdapter would skip the Mamba-3 site '{site}' at upload (a silent drop)");
+    }
+
+    /// <summary>The Vulkan host's default factor storage, emulated on the CPU: <c>B' = f16(scale * B)</c>, <c>A</c> as is, scale 1 (alpha = rank).</summary>
+    private static DotLLM.Core.Lora.LoraAdapter FoldScaleIntoBAsF16(DotLLM.Core.Lora.ILoraAdapter ad)
+    {
+        float scale = ad.Alpha / ad.Rank;
+        var o = new DotLLM.Core.Lora.LoraAdapter(ad.Name + "-fold", ad.Rank, ad.Rank, ["x"]);
+        foreach (var (l, proj, _, w) in ad.EnumerateWeights()!)
+        {
+            long nb = (long)ad.Rank * w.InputDim, na = (long)w.OutputDim * ad.Rank;
+            nint bb = DotLLM.Core.Lora.LoraAdapter.AllocAligned(nb), aa = DotLLM.Core.Lora.LoraAdapter.AllocAligned(na);
+            for (long k = 0; k < nb; k++) ((float*)bb)[k] = (float)(Half)(scale * ((float*)w.BHandle)[k]);
+            for (long k = 0; k < na; k++) ((float*)aa)[k] = ((float*)w.AHandle)[k];
+            o.AddLayerWeights(l, proj, new DotLLM.Core.Lora.LoraLayerWeights(aa, bb, w.InputDim, w.OutputDim));
+        }
+        return o;
+    }
+
     [Theory]
     [InlineData(7, 7)]
     [InlineData(6, 7)]
