@@ -138,6 +138,41 @@ public static class MoeOffloadPlanner
     public static bool LooksSpilled(double poolBytesPerSecond, double referenceBytesPerSecond, double maxSlowdown = 5.0)
         => referenceBytesPerSecond > 0 && poolBytesPerSecond * maxSlowdown < referenceBytesPerSecond;
 
+    /// <summary>
+    /// Decision over interleaved spill-probe rounds (#2235). A spill is slow on EVERY round: one cold round (clocks and the PCIe
+    /// link still ramping, a timer-noise-sized read) cannot refuse a placement, because a real spill (the pool living in shared
+    /// system memory) reads slowly however warm the GPU is. A round whose pool read took under
+    /// <paramref name="minJudgedSeconds"/> is too short to tell spill from noise and counts as not spilled.
+    /// </summary>
+    /// <param name="rounds">Per round: seconds to read the sampled pool bytes, and seconds to read the same volume from the reference.</param>
+    /// <param name="bytes">Bytes read per timed pass.</param>
+    /// <param name="maxSlowdown">Tolerated slowdown (<see cref="LooksSpilled"/>).</param>
+    /// <param name="minJudgedSeconds">Shortest pool read that is judged.</param>
+    /// <returns>True when every round looks spilled (and there is at least one round).</returns>
+    public static bool IsSpilled(IReadOnlyList<(double PoolSeconds, double RefSeconds)> rounds, long bytes,
+        double maxSlowdown = 5.0, double minJudgedSeconds = 0.5e-3)
+    {
+        if (rounds.Count == 0 || bytes <= 0) return false;
+        foreach (var (poolSeconds, refSeconds) in rounds)
+        {
+            if (poolSeconds < minJudgedSeconds) return false;
+            double poolBw = bytes / Math.Max(poolSeconds, 1e-9), refBw = bytes / Math.Max(refSeconds, 1e-9);
+            if (!LooksSpilled(poolBw, refBw, maxSlowdown)) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Whether the spill probe can be skipped (#2235): the probed allocations are a small fraction of the VRAM still free after
+    /// they were made, so WDDM had no reason to put any of them in shared memory.
+    /// </summary>
+    /// <param name="probedBytes">Bytes of the cache pools and the staging arena.</param>
+    /// <param name="freeBytesAfterAllocation">Free device memory measured after allocating them.</param>
+    /// <param name="headroomFactor">Free memory must be at least this many times <paramref name="probedBytes"/>.</param>
+    /// <returns>True to skip the probe.</returns>
+    public static bool SpillProbeCanBeSkipped(long probedBytes, long freeBytesAfterAllocation, double headroomFactor = 4.0)
+        => freeBytesAfterAllocation > 0 && freeBytesAfterAllocation >= probedBytes * headroomFactor;
+
     /// <summary>Whether the offloaded banks may be held as one pinned host copy (else they stream through a staging ring).</summary>
     /// <param name="offloadedBytes">Total bytes of the offloaded expert banks.</param>
     /// <param name="physicalRamBytes">Physical RAM of the host.</param>
