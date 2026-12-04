@@ -79,7 +79,9 @@ public sealed class VulkanGemma4LoraTests : IDisposable
     private float[] VkRun(string path, string spv, ILoraAdapter? adapter, bool diffusion, Action<VulkanTransformerModel>? configure = null)
         => Vk(path, spv, m => { configure?.Invoke(m); return Forward(m, adapter, diffusion); });
 
-    private static float Bound(float effect, float frac = EffectFrac) => MergeFloor + frac * effect;
+    // Same-kernel merged comparison: the floor alone (#2143 review). Measured |adapter - merged| is at most 5.6e-4 over every fixture (the floor is 2e-3), so an effect-proportional
+    // term (1% of an effect of ~0.7 = 7e-3) only widened the bound past anything a dropped site of that size could be seen through. Pass a fraction explicitly where one is wanted.
+    private static float Bound(float effect, float frac = 0f) => MergeFloor + frac * effect;
 
     private void Report(string what, float effect, float vsMerged, float vsCpu, float baseNoise)
         => _out.WriteLine($"{what}: effect={effect:E3}  vulkan-adapter-vs-merged={vsMerged:E3} (bound {Bound(effect):E3})  vulkan-adapter-vs-cpu-adapter={vsCpu:E3}  vulkan-base-vs-cpu-base={baseNoise:E3}");
@@ -482,7 +484,7 @@ public sealed class VulkanGemma4LoraTests : IDisposable
         using var adapter = Kit.BuildAdapter("vk-g4-kv", cfg, spec);
         int[] ids = Tok[..7], pos = Pos[..7];   // within the sliding window, so cached and cacheless windows coincide
         int last = ids.Length - 1;
-        var (cacheless, decoded, baseLast) = Vk(basePath, spv, m =>
+        var (cacheless, decoded, baseLast, noAdapterDecode) = Vk(basePath, spv, m =>
         {
             int vocab = m.Config.VocabSize;
             float[] all;
@@ -493,13 +495,18 @@ public sealed class VulkanGemma4LoraTests : IDisposable
             using (var _ = m.Forward(ids.AsSpan(0, last), pos.AsSpan(0, last), -1, kv, adapter)) { }
             float[] dec;
             using (ITensor t = m.Forward(ids.AsSpan(last, 1), pos.AsSpan(last, 1), -1, kv, adapter)) dec = Kit.Flat(t);
-            return (all[^vocab..], dec[^vocab..], bl[^vocab..]);
+            // Substitution: the same adapter-applied prefill, but the single-token decode runs WITHOUT the adapter: it must NOT match the cacheless adapter forward.
+            using var kv2 = m.CreateKvCache(16);
+            using (var _ = m.Forward(ids.AsSpan(0, last), pos.AsSpan(0, last), -1, kv2, adapter)) { }
+            float[] noAd;
+            using (ITensor t = m.Forward(ids.AsSpan(last, 1), pos.AsSpan(last, 1), -1, kv2, null)) noAd = Kit.Flat(t);
+            return (all[^vocab..], dec[^vocab..], bl[^vocab..], noAd[^vocab..]);
         });
-        float effect = Kit.MaxDiff(cacheless, baseLast), drift = Kit.MaxDiff(cacheless, decoded);
-        _out.WriteLine($"kv decode: effect={effect:E3} cacheless-vs-decode={drift:E3}");
+        float effect = Kit.MaxDiff(cacheless, baseLast), drift = Kit.MaxDiff(cacheless, decoded), dropped = Kit.MaxDiff(cacheless, noAdapterDecode);
+        _out.WriteLine($"kv decode: effect={effect:E3} cacheless-vs-decode={drift:E3} (bound {MergeFloor:E3}; measured 1.2e-4) decode-without-adapter-vs-cacheless={dropped:E3} (must exceed {MutantFrac * effect:E3})");
         Assert.True(effect > EffectMin, "the adapter must move the last-row logits");
-        AssertCpuClose(cacheless, decoded, 0f, "cached decode vs cacheless (adapter)");
-        Assert.True(drift < 0.5f * effect, "cached decode must carry the adapter's effect");
+        Assert.True(drift <= MergeFloor, $"cached decode vs the cacheless adapter forward differ by {drift:E3} > {MergeFloor:E3}");   // the measured floor, not the 6e-2 CPU envelope
+        Assert.True(dropped > MutantFrac * effect, "a decode that drops the adapter was not detected");
     }
 
     // ─────────────────────────────────── admission ───────────────────────────────────
