@@ -56,7 +56,7 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
     }
 
     private sealed class Wrapped(IModel inner, bool recurrent = false, bool checkpoint = false, bool adapterVerify = false,
-        CheckpointTracker? tracker = null) : IModel
+        CheckpointTracker? tracker = null, bool throwInVerify = false) : IModel
     {
         public ModelConfig Config => inner.Config;
         public long ComputeMemoryBytes => 0;
@@ -67,6 +67,29 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
         public void ResetSequenceState() { }
         public object CheckpointRecurrentState() => tracker?.New() ?? new object();
         public void RestoreRecurrentState(object? checkpoint) { }
+        // A multi-row forward once a checkpoint exists is the verify forward (the prefill precedes the first checkpoint).
+        private void MaybeThrow(int rows)
+        {
+            if (throwInVerify && rows > 1 && tracker is { Created: > 0 }) throw new InvalidOperationException("injected verify failure");
+        }
+        public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
+        { MaybeThrow(tokenIds.Length); return inner.Forward(tokenIds, positions, deviceId); }
+        public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
+        { MaybeThrow(tokenIds.Length); return inner.Forward(tokenIds, positions, deviceId, kvCache); }
+        public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
+        { MaybeThrow(tokenIds.Length); return inner.Forward(tokenIds, positions, deviceId, kvCache, adapter); }
+        public void Dispose() { }
+    }
+
+    /// <summary>A context-gated drafter host (the Vulkan Inkling 2 DSpark shape): SupportsMtp stays false until PrepareMtpFor attaches the drafter.</summary>
+    private sealed class Gated(IModel inner, bool hasDrafter) : IModel, IContextGatedMtp
+    {
+        public int Prepared;
+        public ModelConfig Config => inner.Config;
+        public long ComputeMemoryBytes => 0;
+        public bool SupportsRuntimeLora => true;
+        public bool HasMtpDrafter => hasDrafter;
+        public bool PrepareMtpFor(int contextTokens) { Prepared++; return false; }
         public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
             => inner.Forward(tokenIds, positions, deviceId);
         public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
@@ -169,6 +192,55 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
         Assert.True(drafted > 0, "nothing was drafted");
         Assert.True(tracker.Created > 0, "no checkpoint was taken: the check could not fail");
         Assert.Equal(tracker.Created, tracker.Disposed);
+    }
+
+    /// <summary>
+    /// A verify forward that throws still releases the checkpoint taken for the round (#2143 review L2): the dispose sits in a finally, so
+    /// the exception path must not leak a pooled device checkpoint. The control requires the checkpoint to exist when the forward throws.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ThrowingVerifyForward_StillReleasesTheCheckpoint(bool lookup)
+    {
+        var tracker = new CheckpointTracker();
+        var target = new Wrapped(_tiny.Model, recurrent: true, checkpoint: true, tracker: tracker, throwInVerify: true);
+        var ex = Assert.ThrowsAny<Exception>(() => Drafted(target, _tiny.Model, lookup));
+        Assert.Contains("injected verify failure", ex.ToString());
+        Assert.True(tracker.Created > 0, "no checkpoint was taken before the throw: the check could not fail");
+        Assert.Equal(tracker.Created, tracker.Disposed);
+    }
+
+    /// <summary>
+    /// #2143 review L3: a context-gated drafter (SupportsMtp false until PrepareMtpFor) under an adapter on a model that does not claim
+    /// SupportsMtpWithAdapter must say, by model name, that it decodes plain: never silently. Controls: the same request without an adapter reaches
+    /// PrepareMtpFor (nothing is logged); a gated model with no drafter configured stays quiet under an adapter.
+    /// </summary>
+    [Fact]
+    public void ContextGatedDrafter_UnderAnAdapter_IsRefusedByName_NotSilently()
+    {
+        using var adapter = new EmptyAdapter();
+        string Run(Gated model, ILoraAdapter? a)
+        {
+            var err = new StringWriter();
+            var old = Console.Error;
+            Console.SetError(err);
+            try { new TextGenerator(model, new IdsTokenizer(), mtpEnabled: true).Generate(Prompt, Opts(), adapter: a); }
+            finally { Console.SetError(old); }
+            return err.ToString();
+        }
+
+        var withDrafter = new Gated(_tiny.Model, hasDrafter: true);
+        string log = Run(withDrafter, adapter);
+        Assert.Contains("MTP ignored under a LoRA adapter", log);
+        Assert.Contains(nameof(Gated), log);
+        Assert.Equal(0, withDrafter.Prepared);   // the drafter was never attached for this request
+
+        var control = new Gated(_tiny.Model, hasDrafter: true);
+        Assert.DoesNotContain("MTP ignored", Run(control, null));
+        Assert.True(control.Prepared > 0, "control: without an adapter the gate is consulted");
+
+        Assert.DoesNotContain("MTP ignored", Run(new Gated(_tiny.Model, hasDrafter: false), adapter));
     }
 
     [Fact]

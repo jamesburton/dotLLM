@@ -1326,6 +1326,14 @@ public static class ServerStartup
     /// </summary>
     internal static void TryAttachSeparateMtpHead(IModel model, string resolvedPath, ServerOptions options)
     {
+        // An adapter variant applies its adapter to every request of this model (#2143). A model whose MTP / DFlash / DSpark verify forwards do not
+        // claim the adapter would decode plain on every request, so attaching a head would only burn device memory: skip it, by name.
+        if (options.VariantAdapterPath is not null && !model.SupportsMtpWithAdapter)
+        {
+            Console.WriteLine($"[dotllm] MTP/DFlash/DSpark head not attached for LoRA variant '{options.VariantSpec}': {model.GetType().Name} does not claim " +
+                              "IModel.SupportsMtpWithAdapter (its verify forwards do not apply the adapter), so the head could never be used; decoding without it.");
+            return;
+        }
         if (model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost || options.DSparkPath is not null)
         {
             // Inkling 2 DSpark drafter (#2039): an explicit --dspark that cannot attach refuses to start; an auto-detected sibling is logged and ignored.

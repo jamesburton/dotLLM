@@ -1963,7 +1963,7 @@ public sealed partial class TextGenerator
     private bool MtpBlockedByAdapter()
     {
         if (SpeculationSupport.MtpAdapterBlocker(_model) is not { } reason) return false;
-        if (_model.SupportsMtp && _reportedSpeculationBlockers.TryAdd($"mtp: {reason}", true))
+        if ((_model.SupportsMtp || _model is IContextGatedMtp { HasMtpDrafter: true }) && _reportedSpeculationBlockers.TryAdd($"mtp: {reason}", true))
             Console.Error.WriteLine($"[spec] MTP ignored under a LoRA adapter: {reason}; decoding without speculation.");
         return true;
     }
