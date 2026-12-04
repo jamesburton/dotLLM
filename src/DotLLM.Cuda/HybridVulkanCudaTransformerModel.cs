@@ -351,33 +351,57 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     public bool SupportsRuntimeLora => true;
 
     // The Vulkan half and the CUDA half each see the adapter through a window of ITS layers (local indices); each device stages the factors it needs (#2143).
-    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<DotLLM.Core.Lora.ILoraAdapter, DotLLM.Core.Lora.ILoraAdapter[]> _windows = new();
+    // Windows and the admission verdict are cached per adapter in a weak table (thread-safe; admission never writes forward state).
+    private DotLLM.Core.Lora.LoraLayerWindows? _loraWindows;
+    private DotLLM.Core.Lora.LoraLayerWindows LoraWindows
+        => LazyInitializer.EnsureInitialized(ref _loraWindows, () => new DotLLM.Core.Lora.LoraLayerWindows(0, _numVulkanLayers, Config.NumLayers));
     private readonly CudaWindowLora _lora = new();
 
-    private DotLLM.Core.Lora.ILoraAdapter[] Windows(DotLLM.Core.Lora.ILoraAdapter adapter)
-        => _windows.GetValue(adapter, a => new DotLLM.Core.Lora.ILoraAdapter[]
-        {
-            new DotLLM.Core.Lora.LayerWindowLoraAdapter(a, 0, _numVulkanLayers),
-            new DotLLM.Core.Lora.LayerWindowLoraAdapter(a, _numVulkanLayers, Config.NumLayers - _numVulkanLayers),
-        });
-
     /// <inheritdoc/>
+    /// <remarks>Read-only and cached per adapter: the Vulkan half's per-site check of its window and the CUDA half's sites, shapes and rank.</remarks>
     public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
     {
+        if (LoraWindows.IsAdmitted(adapter)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(HybridVulkanCudaTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
-        DotLLM.Core.Lora.LayerWindowLoraAdapter.RequireWithinModel(adapter, Config.NumLayers);   // a window would silently drop an out-of-model layer
-        var w = Windows(adapter);
-        _vulkanModel.RequireAdapterAcceptable(w[0]);
-        CudaWindowLora.Validate(w[1], Config.NumLayers - _numVulkanLayers, _cudaWeights);
+        LoraWindows.Admit(adapter, w =>
+        {
+            _vulkanModel.RequireAdapterAcceptable(w[0]);
+            CudaWindowLora.Validate(w[1], Config.NumLayers - _numVulkanLayers, _cudaWeights);
+        });
     }
 
     /// <inheritdoc/>
+    /// <remarks>Both halves' factors are uploaded / staged (CUDA admitted against free VRAM) before the Vulkan half runs: a refusal leaves both KV caches untouched.</remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
-        RequireAdapterAcceptable(adapter);   // both halves, before the Vulkan half advances any state
-        var w = Windows(adapter);
+        RequireAdapterAcceptable(adapter);
+        var w = LoraWindows.Get(adapter);
+        PrepareAdapters([w[1]], [(w[0], tokenIds.Length)]);
         return ForwardWindows(tokenIds, positions, kvCache, w[0], w[1]);
+    }
+
+    /// <summary>
+    /// Before ANY device runs (#2143): uploads each Vulkan window (and sizes its scratch for its rows) and stages every CUDA window, admitted against free VRAM. The CUDA
+    /// stream must be idle (the previous forward finished), since staged copies the coming forwards do not use may be evicted.
+    /// </summary>
+    private void PrepareAdapters(IReadOnlyList<DotLLM.Core.Lora.ILoraAdapter> cudaWindows,
+        IReadOnlyList<(DotLLM.Core.Lora.ILoraAdapter Window, int Rows)> vulkanWindows)
+    {
+        foreach (var (vw, rows) in vulkanWindows) _vulkanModel.PrepareAdapter(vw, rows);
+        _context.MakeCurrent();
+        _lora.Prepare(cudaWindows, Config, _kernels, _stream.Handle, _cudaState);
+    }
+
+    /// <summary>
+    /// Frees both halves' copies of <paramref name="adapter"/> (any view; matched by <see cref="DotLLM.Core.Lora.LoraAdapterIdentity.Root"/>) at the next adapter
+    /// forward, on the forward thread. Any thread. The hook for the registry's release notification (#2175).
+    /// </summary>
+    /// <param name="adapter">The released adapter.</param>
+    internal void ReleaseAdapter(DotLLM.Core.Lora.ILoraAdapter adapter)
+    {
+        _lora.Release(adapter);
+        _vulkanModel.ReleaseAdapterUploads(adapter);
     }
 
     private ITensor ForwardWindows(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache,
@@ -392,7 +416,7 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
         // ── PHASE 2+3: CUDA enqueue (async on the stream), then finish (sync + DtoH) ──
         EnqueueCudaPhase(vulkanHiddenTensor.DataPointer, positions, seqLen, vulkanCudaCache, cudaWindow);
         try { return FinishCudaPhase(); }
-        finally { _lora.Select(null, Config, _kernels, _stream.Handle); }
+        finally { _lora.Select(null); }
     }
 
     /// <summary>
@@ -458,12 +482,22 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
         // The host blocks inside Vulkan(i) on the iGPU fence while the eGPU runs
         // CUDA(i-1) — that wait is the overlap window.
 
-        // Every request carries its own adapter (#2143): admitted for both halves before anything runs.
+        // Every request carries its own adapter (#2143): admitted for both halves, and every distinct window uploaded / staged on its device, before anything runs.
+        // The CUDA half then only flips a pointer per request, so CUDA(i-1) in flight never loses the factors it reads.
+        List<DotLLM.Core.Lora.ILoraAdapter>? cudaWindows = null;
+        List<(DotLLM.Core.Lora.ILoraAdapter, int)>? vulkanWindows = null;
         foreach (var r in requests)
-            if (r.Adapter is { } ra) RequireAdapterAcceptable(ra);
+        {
+            if (r.Adapter is not { } ra) continue;
+            RequireAdapterAcceptable(ra);
+            var rw = LoraWindows.Get(ra);
+            (cudaWindows ??= []).Add(rw[1]);
+            (vulkanWindows ??= []).Add((rw[0], r.TokenIds.Length));
+        }
+        if (cudaWindows is not null) PrepareAdapters(cudaWindows, vulkanWindows!);
 
         var first = requests[0];
-        var firstW = first.Adapter is { } fa ? Windows(fa) : null;
+        var firstW = first.Adapter is { } fa ? LoraWindows.Get(fa) : null;
         var hiddenCurrent = RunVulkanPhase(first.TokenIds, first.Positions, AsHybridCache(first.KvCache), firstW?[0]);
         EnqueueCudaPhase(hiddenCurrent.DataPointer, first.Positions, first.TokenIds.Length,
             AsHybridCache(first.KvCache), firstW?[1]);
@@ -472,7 +506,7 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
         {
             var req = requests[i];
             // Vulkan stage for stream i — runs on the iGPU while CUDA(i-1) is in flight on the eGPU.
-            var reqW = req.Adapter is { } qa ? Windows(qa) : null;
+            var reqW = req.Adapter is { } qa ? LoraWindows.Get(qa) : null;
             var hiddenNext = RunVulkanPhase(req.TokenIds, req.Positions, AsHybridCache(req.KvCache), reqW?[0]);
 
             // Drain CUDA(i-1): sync + read its logits. Its scratch/staging are now free.
@@ -532,9 +566,8 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
 
         _context.MakeCurrent();
         _cudaState.EnsureCapacity(seqLen);
-        // Select the CUDA-half adapter here, after the previous request's CUDA work was drained (the pipelined batch calls Finish(i-1) before Enqueue(i)),
-        // so re-staging on an adapter change never frees factors an in-flight forward still reads (#2143).
-        _lora.Select(cudaWindow, Config, _kernels, _stream.Handle);
+        // Select the CUDA-half window (staged by PrepareAdapters before any device ran; a pointer flip, nothing is staged or freed here, #2143).
+        _lora.Select(cudaWindow);
 
         nint s = _stream.Handle;
         nint cublasH = _cublas.Handle;

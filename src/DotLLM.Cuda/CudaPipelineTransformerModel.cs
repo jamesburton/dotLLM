@@ -251,41 +251,49 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
     /// <inheritdoc/>
     public bool SupportsRuntimeLora => true;
 
-    // Each stage sees the adapter through a window of ITS layers (stage-local indices), staged as F16 on ITS device (#2143).
-    private ILoraAdapter? _windowsFor;
-    private DotLLM.Core.Lora.LayerWindowLoraAdapter? _w0, _w1;
-
-    private (ILoraAdapter W0, ILoraAdapter W1) Windows(ILoraAdapter adapter)
-    {
-        if (!ReferenceEquals(_windowsFor, adapter))
-        {
-            _w0 = new DotLLM.Core.Lora.LayerWindowLoraAdapter(adapter, 0, _splitLayer);
-            _w1 = new DotLLM.Core.Lora.LayerWindowLoraAdapter(adapter, _splitLayer, Config.NumLayers - _splitLayer);
-            _windowsFor = adapter;
-        }
-        return (_w0!, _w1!);
-    }
+    // Each stage sees the adapter through a window of ITS layers (stage-local indices), staged as F16 on ITS device (#2143). The windows and the admission verdict
+    // are cached per adapter in a weak table: admission (request threads) never writes forward state, and a forward under adapter A keeps A's window instances (so
+    // its staged factors) however many other adapters are admitted meanwhile.
+    private LoraLayerWindows? _loraWindows;
+    private LoraLayerWindows LoraWindows => LazyInitializer.EnsureInitialized(ref _loraWindows, () => new LoraLayerWindows(0, _splitLayer, Config.NumLayers));
 
     /// <inheritdoc/>
+    /// <remarks>Read-only and cached per adapter (a decode step pays one table lookup): sites, shapes, region and rank on both stages' windows.</remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
+        if (LoraWindows.IsAdmitted(adapter)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaPipelineTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
-        DotLLM.Core.Lora.LayerWindowLoraAdapter.RequireWithinModel(adapter, Config.NumLayers);   // a window would silently drop an out-of-model layer
-        var (w0, w1) = Windows(adapter);
-        _stage0.ValidateAdapter(w0);
-        _stage1.ValidateAdapter(w1);
+        LoraWindows.Admit(adapter, w =>
+        {
+            _stage0.ValidateAdapter(w[0]);
+            _stage1.ValidateAdapter(w[1]);
+        });
     }
 
     /// <inheritdoc/>
+    /// <remarks>Both stages' factors are staged (admitted against each device's free VRAM) before stage 0 runs: a refusal leaves both devices' KV untouched.</remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
-        RequireAdapterAcceptable(adapter);   // both stages, before stage 0 advances any state
-        var (w0, w1) = Windows(adapter);
-        _stage0.SetAdapter(w0);
-        _stage1.SetAdapter(w1);
+        RequireAdapterAcceptable(adapter);
+        var w = LoraWindows.Get(adapter);
+        _stage0.PrepareAdapter(w[0]);
+        _stage1.PrepareAdapter(w[1]);
+        _stage0.SelectAdapter(w[0]);
+        _stage1.SelectAdapter(w[1]);
         try { return Forward(tokenIds, positions, deviceId, kvCache); }
-        finally { _stage0.ClearAdapter(); _stage1.ClearAdapter(); }
+        finally { _stage0.SelectAdapter(null); _stage1.SelectAdapter(null); }
+    }
+
+    /// <summary>
+    /// Frees both stages' staged copies of <paramref name="adapter"/> (any view of it; matched by <see cref="LoraAdapterIdentity.Root"/>) at the next adapter forward,
+    /// on the forward thread. Any thread. The hook for the registry's release notification (#2175).
+    /// </summary>
+    /// <param name="adapter">The released adapter.</param>
+    internal void ReleaseAdapter(ILoraAdapter adapter)
+    {
+        _stage0.ReleaseAdapter(adapter);
+        _stage1.ReleaseAdapter(adapter);
     }
 
     /// <inheritdoc/>
@@ -503,15 +511,18 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
 
     private readonly CudaWindowLora _lora = new();
 
-    /// <summary>Selects the adapter window (layer indices local to this stage) for the next forwards, staging its F16 factors on this stage's own device.</summary>
-    internal void SetAdapter(ILoraAdapter? window)
+    /// <summary>Stages the adapter window's F16 factors on this stage's own device (admitted against its free VRAM) and sizes the delta scratch. Before any stage runs.</summary>
+    internal void PrepareAdapter(ILoraAdapter window)
     {
         _context.MakeCurrent();
-        _lora.Select(window, _config, _kernels, _stream.Handle);
+        _lora.Prepare([window], _config, _kernels, _stream.Handle, _state);
     }
 
-    /// <summary>Stops applying the adapter (the staged factors stay resident for the next request with it).</summary>
-    internal void ClearAdapter() => _lora.Select(null, _config, _kernels, _stream.Handle);
+    /// <summary>Applies a prepared window (layer indices local to this stage) in the next forwards, or none when null (the staged factors stay resident).</summary>
+    internal void SelectAdapter(ILoraAdapter? window) => _lora.Select(window);
+
+    /// <summary>Queues the release of this device's staged copies of <paramref name="adapter"/> (freed at the next prepare). Any thread.</summary>
+    internal void ReleaseAdapter(ILoraAdapter adapter) => _lora.Release(adapter);
 
     /// <summary>Refuses, before any compute, an adapter entry of this stage's window with no hook or a wrong shape.</summary>
     internal void ValidateAdapter(ILoraAdapter window) => CudaWindowLora.Validate(window, _layerCount, _weights);

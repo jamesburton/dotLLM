@@ -204,33 +204,46 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
     /// <remarks>Class-level capability; a stage whose architecture has no hook (Gemma 4) refuses the adapter at <see cref="RequireAdapterAcceptable"/>.</remarks>
     public bool SupportsRuntimeLora => true;
 
-    // Each stage sees the adapter through a window of ITS layers (stage-local indices); its device uploads and caches the factors it needs (#2143).
-    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<DotLLM.Core.Lora.ILoraAdapter, DotLLM.Core.Lora.ILoraAdapter[]> _windows = new();
-
-    private DotLLM.Core.Lora.ILoraAdapter[] Windows(DotLLM.Core.Lora.ILoraAdapter adapter)
-        => _windows.GetValue(adapter, a => new DotLLM.Core.Lora.ILoraAdapter[]
-        {
-            new DotLLM.Core.Lora.LayerWindowLoraAdapter(a, 0, _splitLayer),
-            new DotLLM.Core.Lora.LayerWindowLoraAdapter(a, _splitLayer, Config.NumLayers - _splitLayer),
-        });
+    // Each stage sees the adapter through a window of ITS layers (stage-local indices); its device uploads and caches the factors it needs (#2143). Windows and the
+    // admission verdict are cached per adapter in a weak table (thread-safe; admission never writes forward state).
+    private DotLLM.Core.Lora.LoraLayerWindows? _loraWindows;
+    private DotLLM.Core.Lora.LoraLayerWindows LoraWindows
+        => LazyInitializer.EnsureInitialized(ref _loraWindows, () => new DotLLM.Core.Lora.LoraLayerWindows(0, _splitLayer, Config.NumLayers));
 
     /// <inheritdoc/>
+    /// <remarks>Read-only and cached per adapter: each stage's per-site check of its window (with the stage's global layer offset for per-layer shapes).</remarks>
     public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
     {
+        if (LoraWindows.IsAdmitted(adapter)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanPipelineTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
-        DotLLM.Core.Lora.LayerWindowLoraAdapter.RequireWithinModel(adapter, Config.NumLayers);   // a window would silently drop an out-of-model layer
-        var w = Windows(adapter);
-        _stage0.RequireAdapterAcceptable(w[0]);
-        _stage1.RequireAdapterAcceptable(w[1]);
+        LoraWindows.Admit(adapter, w =>
+        {
+            _stage0.RequireAdapterAcceptable(w[0]);
+            _stage1.RequireAdapterAcceptable(w[1]);
+        });
     }
 
     /// <inheritdoc/>
+    /// <remarks>Both stages' factors are uploaded (and their scratch sized) before stage 0 runs: a refusal leaves both devices' KV untouched.</remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
-        RequireAdapterAcceptable(adapter);   // both stages, before stage 0 advances any state
-        var w = Windows(adapter);
+        RequireAdapterAcceptable(adapter);
+        var w = LoraWindows.Get(adapter);
+        _stage0.PrepareAdapter(w[0], tokenIds.Length);
+        _stage1.PrepareAdapter(w[1], tokenIds.Length);
         return ForwardCore(tokenIds, positions, deviceId, kvCache, w[0], w[1]);
+    }
+
+    /// <summary>
+    /// Frees both stages' uploads of <paramref name="adapter"/> (any view; matched by <see cref="DotLLM.Core.Lora.LoraAdapterIdentity.Root"/>) at their next adapter
+    /// forward. Any thread. The hook for the registry's release notification (#2175).
+    /// </summary>
+    /// <param name="adapter">The released adapter.</param>
+    internal void ReleaseAdapter(DotLLM.Core.Lora.ILoraAdapter adapter)
+    {
+        _stage0.ReleaseAdapterUploads(adapter);
+        _stage1.ReleaseAdapterUploads(adapter);
     }
 
     private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
@@ -274,10 +287,16 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
         ArgumentNullException.ThrowIfNull(requests);
         int n = requests.Count;
         if (n == 0) return [];
-        // Every request carries its own adapter (#2143): admit them all (both stages) before any stage runs, so a refusal never leaves earlier requests advanced.
+        // Every request carries its own adapter (#2143): admit them all and upload every window on its stage (scratch sized for its rows) before any stage runs and
+        // before the producer / consumer threads start, so a refusal never leaves earlier requests advanced and no upload races a running stage.
         for (int i = 0; i < n; i++)
             if (requests[i].Adapter is { } requestAdapter)
+            {
                 RequireAdapterAcceptable(requestAdapter);
+                var rw = LoraWindows.Get(requestAdapter);
+                _stage0.PrepareAdapter(rw[0], requests[i].TokenIds.Length);
+                _stage1.PrepareAdapter(rw[1], requests[i].TokenIds.Length);
+            }
         var results = new ITensor[n];
         if (n == 1)
         {
@@ -304,7 +323,7 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
                     int seqLen = req.TokenIds.Length;
                     // Stage 0 on device 0, then copy the hidden state into a managed array so device 0 can
                     // immediately reuse its HiddenState buffer for sequence i+1.
-                    var win = req.Adapter is { } ra ? Windows(ra) : null;
+                    var win = req.Adapter is { } ra ? LoraWindows.Get(ra) : null;
                     using (var _ = win is null
                         ? _stage0.Forward(req.TokenIds.Span, req.Positions.Span, deviceId: 0, pipeline?.Stage0)
                         : _stage0.Forward(req.TokenIds.Span, req.Positions.Span, deviceId: 0, pipeline?.Stage0, win[0])) { }

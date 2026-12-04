@@ -176,29 +176,26 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
 
     // The two halves see the adapter through layer windows: the GPU head owns global layers [0, N) (factors staged on the GPU as F16), the CPU tail owns [N, L)
     // with SLICE-LOCAL indices (factors read from host memory). One adapter, applied on whichever device runs each layer, no copies (#2143).
-    private DotLLM.Core.Lora.ILoraAdapter? _windowsFor;
-    private DotLLM.Core.Lora.LayerWindowLoraAdapter? _headWindow, _tailWindow;
-
-    private (DotLLM.Core.Lora.ILoraAdapter Head, DotLLM.Core.Lora.ILoraAdapter Tail) Windows(DotLLM.Core.Lora.ILoraAdapter adapter)
-    {
-        if (!ReferenceEquals(_windowsFor, adapter))
-        {
-            _headWindow = new DotLLM.Core.Lora.LayerWindowLoraAdapter(adapter, 0, _numGpuLayers);
-            _tailWindow = new DotLLM.Core.Lora.LayerWindowLoraAdapter(adapter, _numGpuLayers, Config.NumLayers - _numGpuLayers);
-            _windowsFor = adapter;
-        }
-        return (_headWindow!, _tailWindow!);
-    }
+    // Windows and the admission verdict are cached per adapter in a weak table: thread-safe, admission (request threads) never writes forward state, and a forward
+    // under adapter A keeps A's head window instance however many adapters are admitted meanwhile (the head stages and graph-captures by window identity).
+    private DotLLM.Core.Lora.LoraLayerWindows? _loraWindows;
+    private DotLLM.Core.Lora.LoraLayerWindows LoraWindows
+        => LazyInitializer.EnsureInitialized(ref _loraWindows, () => new DotLLM.Core.Lora.LoraLayerWindows(0, _numGpuLayers, Config.NumLayers));
 
     /// <inheritdoc/>
-    /// <remarks>Refuses an adapter site on either device that has no hook or a wrong shape, before any compute (neither half has run, so no state is half-advanced).</remarks>
+    /// <remarks>
+    /// Refuses an adapter site on either device that has no hook or a wrong shape, before any compute (neither half has run, so no state is half-advanced).
+    /// Read-only and cached per adapter (a decode step pays one table lookup).
+    /// </remarks>
     public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
     {
+        if (LoraWindows.IsAdmitted(adapter)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(HybridQwen3HybridDenseTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
-        DotLLM.Core.Lora.LayerWindowLoraAdapter.RequireWithinModel(adapter, Config.NumLayers);   // a window would silently drop an out-of-model layer
-        var (head, tail) = Windows(adapter);
-        _headModel.ValidateHeadAdapter(head);
-        _tailModel.ValidateTailAdapter(tail);
+        LoraWindows.Admit(adapter, w =>
+        {
+            _headModel.ValidateHeadAdapter(w[0]);
+            _tailModel.ValidateTailAdapter(w[1]);
+        });
     }
 
     /// <inheritdoc/>
@@ -228,7 +225,8 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
         if (adapter is not null)
         {
             RequireAdapterAcceptable(adapter);   // both halves, before the head advances any state
-            (headAdapter, tailAdapter) = Windows(adapter);
+            var w = LoraWindows.Get(adapter);
+            (headAdapter, tailAdapter) = (w[0], w[1]);
         }
         var split = kvCache as Qwen3HybridDenseSplitKvCache;
         if (kvCache is not null && split is null)

@@ -196,13 +196,13 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
         return true;
     }
 
-    internal static bool IsCompatibleEntry(int layer, string proj, LoraLayerWeights w, ModelConfig baseConfig)
+    internal static bool IsCompatibleEntry(int layer, string proj, LoraLayerWeights w, ModelConfig baseConfig, bool checkLayerBound = true)
     {
         {
             // The self-conditioning sentinel is not a real transformer layer index —
             // skip the layer-count bound check for it. Every other entry validates
             // against the real per-layer bound as before.
-            if (layer != SelfConditioningLayerIndex && (uint)layer >= (uint)baseConfig.NumLayers)
+            if (checkLayerBound && layer != SelfConditioningLayerIndex && (uint)layer >= (uint)baseConfig.NumLayers)
                 return false;
 
             // Gemma-4-family models have a PER-LAYER head dim / kv-head count: global

@@ -107,8 +107,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             throw new LoraNotSupportedException(
                 $"LoRA adapter '{adapter.Name}': {nameof(VulkanTransformerModel)} cannot apply these adapter sites: {string.Join("; ", bad.Take(8))}{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. "
                 + "The adapter is refused rather than partly applied.");
-        // After the per-site check, so an unsupported site is named precisely instead of failing as a generic mismatch; this covers the dense shapes.
-        if (!adapter.IsCompatible(Config)) throw NotCompatible(adapter);
+        // After the per-site check, so an unsupported site is named precisely instead of failing as a generic mismatch; this covers the dense shapes. A pipeline stage
+        // (_firstLayer > 0) holds window-local indices while its per-layer config tables are the whole model's: translate them, as the stage's own layer loop does (#2143).
+        if (!LayerWindowLoraAdapter.IsCompatibleAt(adapter, Config, _firstLayer)) throw NotCompatible(adapter);
         _loraValidated = adapter;
     }
 
@@ -4358,6 +4359,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             return Forward(tokenIds, positions, deviceId, kvCache);
 
         RequireAdapterAcceptable(adapter);   // #2108: sites, compatibility, absorbed-MLA kv_b and expert shapes, all before any device work
+        if (!_releasedUploads.IsEmpty) DrainReleasedUploads();   // #2143: on this model's thread, before anything of this forward is recorded
 
         // Resolve / lazy-upload device-side LoRA buffers. Subsequent forwards
         // with the same adapter hit the cache and pay zero upload cost.
@@ -4387,6 +4389,45 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         }
     }
 
+    /// <summary>
+    /// Uploads <paramref name="adapter"/>'s factors and sizes the activation and LoRA scratch for <paramref name="rows"/> tokens, ahead of the forward (#2143): a model
+    /// split across devices calls this for EVERY device before any of them runs, so an upload or allocation failure cannot leave another device's KV advanced.
+    /// Idempotent; the forward's own calls then find everything in place. Call on this model's forward thread.
+    /// </summary>
+    /// <param name="adapter">The adapter (for a pipeline stage, its window).</param>
+    /// <param name="rows">Tokens of the coming forward.</param>
+    internal void PrepareAdapter(ILoraAdapter adapter, int rows)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rows);
+        RequireAdapterAcceptable(adapter);
+        if (!_releasedUploads.IsEmpty) DrainReleasedUploads();
+        var vkLora = _loraCache.GetOrAdd(adapter);
+        bool resized = _state.EnsureCapacity(rows);
+        bool loraResized = _state.EnsureLoraScratch(vkLora.Rank, vkLora.MaxOutputDim);
+        if (resized || loraResized)
+            InvalidateKernelCaches();
+    }
+
+    // Adapters released by their owner (#2143), matched by root so the uploads of every view (a pipeline window, a scaled view) go with it. Drained on the forward thread.
+    private readonly System.Collections.Concurrent.ConcurrentQueue<ILoraAdapter> _releasedUploads = new();
+
+    /// <summary>
+    /// Queues the release of every upload of <paramref name="adapter"/> (any view of it, matched by <see cref="LoraAdapterIdentity.Root"/>); dropped at this model's next
+    /// adapter forward or <see cref="PrepareAdapter"/>, on its own thread. Any thread.
+    /// </summary>
+    /// <param name="adapter">The released adapter.</param>
+    internal void ReleaseAdapterUploads(ILoraAdapter adapter) => _releasedUploads.Enqueue(LoraAdapterIdentity.Root(adapter));
+
+    private void DrainReleasedUploads()
+    {
+        bool dropped = false;
+        while (_releasedUploads.TryDequeue(out var root))
+        {
+            if (_loraValidated is { } v && ReferenceEquals(LoraAdapterIdentity.Root(v), root)) _loraValidated = null;
+            dropped |= _loraCache.RemoveRoot(root) > 0;
+        }
+        if (dropped) InvalidateKernelCaches();   // a freed buffer handle can be recycled: no descriptor set may still name one
+    }
 
     /// <summary>
     /// Phase 5f — Vulkan ForwardBatch override. Fuses the intra-block matmuls
