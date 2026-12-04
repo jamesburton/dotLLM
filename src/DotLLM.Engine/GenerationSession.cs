@@ -88,6 +88,10 @@ public sealed class GenerationSession : IAsyncDisposable
     // neither change nor be dropped part-way (the session has its own caches; it never shares a prefix cache with a request).
     private readonly DotLLM.Core.Lora.ILoraAdapter? _adapter;
 
+    // The registry lease that keeps _adapter alive (#2143), owned by the session: released at the very end of the disposal, after the last forward
+    // (a disposal requested mid-operation runs when that operation ends), so an unload during the session cannot free the adapter under it.
+    private readonly DotLLM.Core.Lora.LoraAdapterLease? _adapterLease;
+
     /// <summary>The adapter this session's forwards apply, or null for the base model.</summary>
     public DotLLM.Core.Lora.ILoraAdapter? Adapter => _adapter;
 
@@ -101,9 +105,10 @@ public sealed class GenerationSession : IAsyncDisposable
 
     internal GenerationSession(TextGenerator owner, InferenceOptions options, CacheProvenanceTag tag,
         Func<CacheProvenanceTag>? currentProvenance, IKvCache kv, int maxContext, long checkpointBudgetBytes, IDecodingConstraint? initialConstraint = null,
-        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null, DotLLM.Core.Lora.LoraAdapterLease? adapterLease = null)
     {
         _adapter = adapter;
+        _adapterLease = adapterLease;
         _constraint = initialConstraint;
         _attachPos = 0;
         _maxContext = Math.Max(maxContext, kv.MaxLength);
@@ -175,7 +180,7 @@ public sealed class GenerationSession : IAsyncDisposable
     /// <summary>
     /// Throws <see cref="InvalidOperationException"/> naming the differing fields when <paramref name="current"/> is not
     /// identical to the <see cref="ProvenanceTag"/> the session was created under. Called automatically with the live view
-    /// on every operation when a provider was given to <see cref="TextGenerator.CreateSession"/>.
+    /// on every operation when a provider was given to <c>TextGenerator.CreateSession</c>.
     /// </summary>
     public void ValidateProvenance(CacheProvenanceTag current)
     {
@@ -394,7 +399,11 @@ public sealed class GenerationSession : IAsyncDisposable
             finally
             {
                 try { if (_model.RequiresPerSequenceState) _model.ResetSequenceState(); }
-                finally { _owner.ReleaseSession(); }
+                finally
+                {
+                    try { _owner.ReleaseSession(); }
+                    finally { _adapterLease?.Dispose(); }   // #2143: last, once nothing of this session can run a forward any more
+                }
             }
         }
     }

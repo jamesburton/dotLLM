@@ -394,16 +394,19 @@ public static class ChunkCacheEndpoint
         }
 
         // As the chat route: a named adapter must be loaded (else 400), and a request with one is looked up under its own keys (#1915).
-        DotLLM.Core.Lora.ILoraAdapter? adapter;
+        DotLLM.Core.Lora.LoraAdapterLease? adapterLease;
         try
         {
-            adapter = LoraEndpoints.Resolve(request.LoraAdapter, state);
+            adapterLease = LoraEndpoints.Resolve(request.LoraAdapter, state);
         }
         catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException)
         {
             await WriteAsync(context, StatusCodes.Status400BadRequest, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter", code: ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : null));
             return;
         }
+        // #2143: the plan hashes the adapter's factors (its chunk identity); the lease keeps them alive until the response is written.
+        using var heldAdapterLease = adapterLease;
+        DotLLM.Core.Lora.ILoraAdapter? adapter = adapterLease?.Adapter;
 
         var exchange = ChunkCacheExchange.Begin(parsed, caller)!;
         if (exchange.Prepare(state, rendered.Messages, rendered.Messages.Length - rendered.EngineMessages.Length,

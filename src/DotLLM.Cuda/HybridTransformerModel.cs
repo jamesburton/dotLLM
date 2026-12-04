@@ -82,6 +82,7 @@ public sealed unsafe class HybridTransformerModel : IModel
     // path is byte-identical to the 4-arg Forward.
     private ILoraAdapter? _currentAdapter;
     private CudaLoraWeights? _cudaLora;
+    private readonly LoraReleaseInbox _loraReleased = new();   // #2143: adapters the registry released, freed at the next adapter forward
 
     /// <inheritdoc/>
     public ModelConfig Config { get; }
@@ -530,10 +531,15 @@ public sealed unsafe class HybridTransformerModel : IModel
             return Forward(tokenIds, positions, deviceId, kvCache); // byte-equivalent
 
         _context.MakeCurrent();
+        // #2143: a staged adapter the registry has since released is freed here, on this model's thread (LoraAdapterLifetime).
+        while (_loraReleased.TryTake(out var released))
+            if (ReferenceEquals(_cudaLora?.Source, released)) { _cudaLora!.Dispose(); _cudaLora = null; }
         if (!ReferenceEquals(_cudaLora?.Source, adapter))
         {
             _cudaLora?.Dispose();
+            _cudaLora = null;
             _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle);
+            _loraReleased.Watch(adapter);
         }
 
         _currentAdapter = adapter;

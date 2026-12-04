@@ -45,16 +45,43 @@ public sealed unsafe class CudaLoraWeights : IDisposable
     /// </summary>
     public float Scale { get; }
 
+    /// <summary>Device bytes the staged F16 factors hold (#2143: the one copy per model, the cached and the high-precision forwards share it).</summary>
+    public long DeviceBytes { get; }
+
     private CudaLoraWeights(
         ILoraAdapter source,
         int rank,
         float scale,
-        Dictionary<(int, string), (nint, nint, int, int)> buffers)
+        Dictionary<(int, string), (nint, nint, int, int)> buffers,
+        long deviceBytes)
     {
         Source = source;
         Rank = rank;
         Scale = scale;
         _buffers = buffers;
+        DeviceBytes = deviceBytes;
+    }
+
+    /// <summary>
+    /// Peak device bytes <see cref="Stage"/> allocates for <paramref name="adapter"/> (#2143, admitted before staging): the resident F16 factors,
+    /// plus the transient F32 upload scratch of F32 factors (held until the one synchronisation at the end of the staging).
+    /// </summary>
+    /// <param name="adapter">The adapter.</param>
+    /// <param name="cfg">The model configuration (layer count).</param>
+    /// <returns>The bytes.</returns>
+    public static long EstimatePeakStagingBytes(ILoraAdapter adapter, ModelConfig cfg)
+    {
+        long rank = adapter.Rank, total = 0;
+        for (int layer = 0; layer < cfg.NumLayers; layer++)
+            foreach (string proj in ProjNames)
+            {
+                if (adapter.GetLayerWeights(layer, proj) is not { } w) continue;
+                long a = w.OutputDim * rank, b = rank * w.InputDim;
+                total += (a + b) * sizeof(ushort);
+                if (w.ResolvedAWeightDType == LoraWeightDType.F32) total += a * sizeof(float);
+                if (w.WeightDType == LoraWeightDType.F32) total += b * sizeof(float);
+            }
+        return total;
     }
 
     /// <summary>
@@ -108,8 +135,13 @@ public sealed unsafe class CudaLoraWeights : IDisposable
     {
         int rank = adapter.Rank;
         float scale = adapter.Alpha / rank;
+        // A region-scoped entry (a prefix-only / suffix-only delta) has no site here: the lookup below would fall back to the single-region entry and
+        // silently drop it. Refuse the adapter instead (#2143, as the high-precision path's old F16 staging did).
+        if (adapter.EnumerateWeights() is { } entries && entries.FirstOrDefault(e => e.Region != LoraRegion.Any) is { Proj: not null } regional)
+            throw new NotSupportedException($"LoRA adapter '{adapter.Name}': region-scoped entry '{regional.Proj}' ({regional.Region}) is not supported on CUDA.");
 
         var buffers = new Dictionary<(int, string), (nint, nint, int, int)>();
+        long deviceBytes = 0;
         // Temporary F32 device scratch pointers; freed after synchronization.
         var f32Scratch = new List<nint>();
         // Tracks every successfully-allocated persistent F16 pointer for error-path cleanup.
@@ -145,6 +177,7 @@ public sealed unsafe class CudaLoraWeights : IDisposable
                                 kernels, stream, f32Scratch, layer, proj);
 
                     buffers[(layer, proj)] = (aF16Dev, bF16Dev, w.InputDim, w.OutputDim);
+                    deviceBytes += aF16Bytes + bF16Bytes;
                 }
             }
 
@@ -170,7 +203,7 @@ public sealed unsafe class CudaLoraWeights : IDisposable
             throw;
         }
 
-        return new CudaLoraWeights(adapter, rank, scale, buffers);
+        return new CudaLoraWeights(adapter, rank, scale, buffers, deviceBytes);
     }
 
     /// <summary>
@@ -212,9 +245,30 @@ public sealed unsafe class CudaLoraWeights : IDisposable
                 break;
             }
 
+            case LoraWeightDType.BF16:
+            {
+                // #2143: narrowed to F16 on the host (no BF16→F16 kernel), as the high-precision path's former F16 staging did; a value
+                // outside the F16 range is refused rather than turned into infinity.
+                var tmp = System.Buffers.ArrayPool<Half>.Shared.Rent(elements);
+                try
+                {
+                    ushort* src = (ushort*)hostHandle;
+                    for (int i = 0; i < elements; i++)
+                    {
+                        float v = BitConverter.UInt32BitsToSingle((uint)src[i] << 16);
+                        if (Math.Abs(v) > 65504f)
+                            throw new ArgumentException($"LoRA factor value {v} (layer {layer}, '{proj}') does not fit F16.");
+                        tmp[i] = (Half)v;
+                    }
+                    fixed (Half* p = tmp)
+                        CudaDriverApi.cuMemcpyHtoD_v2(f16Dev, (nint)p, (nuint)((long)elements * sizeof(ushort))).ThrowOnError();
+                }
+                finally { System.Buffers.ArrayPool<Half>.Shared.Return(tmp); }
+                break;
+            }
+
             default:
-                // BF16 (no BF16→F16 kernel exists) and Q8_0 (GPU dequant out of
-                // scope) fail safely instead of silently over-reading the host
+                // Q8_0 (GPU dequant out of scope) fails safely instead of silently over-reading the host
                 // buffer. The F16 device buffers are already tracked in f16Allocs,
                 // so the caller's catch frees them.
                 throw new NotSupportedException(

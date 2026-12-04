@@ -251,7 +251,7 @@ Vulkan mutants die (applied twice KL 6.2, skipped entirely KL 0.26). Decode afte
 curated variants index (index version 2; see [CLI.md](CLI.md#model-references) and [SERVER.md](SERVER.md)). Both files are pinned (repo, file, 40-hex revision, sha256) and verified,
 the adapter is applied at runtime through the path above (measured on CPU and Vulkan; CUDA was not run for adapter variants; never merged, the packed base is untouched), the model is served under its own id
 (`.../Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf+abliterated+<source>`), and the plain base id is never answered with it. With an adapter MTP and DFlash are off, no scheduler is built,
-recurrent prefix checkpoints are keyed on adapter identity (an adapter request files and restores only its own adapter's partition, a base request never sees it, base entries survive), and a generation session applies the adapter (`CreateSession(..., adapter)`; a variant applies its own). `perplexity` takes `--lora` and `--variant` too, so the
+recurrent prefix checkpoints are keyed on adapter identity (an adapter request files and restores only its own adapter's partition and never restores base state, a base request never restores an adapter's, and at most one adapter partition is kept besides the base one; whether the other partition's entry survives a switch depends on the storage: in the tiered cache, and in the single slot on exclusive KV storage, it does, while in the single slot on shared KV storage (the CUDA Qwen3.5/3.6 hybrids' one model-owned slot) it is dropped, because the other partition's request overwrites the rows it points into), and a generation session applies the adapter (`CreateSession(..., adapter)`; a variant applies its own). `perplexity` takes `--lora` and `--variant` too, so the
 measurement below is of base + adapter and not of the base alone. Entries are Apache-2.0 only and restricted to `PQ2_0-mtp`, the only packing verified here.
 
 **Basis check (CPU, real activations, `Bonsai25ImageLoraTests.Oracle_`).** The AtomicChat file states its basis in its own GGUF metadata (`prism.abliterate.basis = "unfolded input basis; A = P^T (s * H(r^T W_fold)), B = -r"`, base `PTQ1_0`); gyr0zepp has no such key and builds `lora_A = w(l) * u^T W` from the decoded Q2_0 weights. AtomicChat reproduces the #2097 figures on the PQ2_0-mtp file (mean `|r.y|` before / after: `ffn_down` 0.513 / 0.0010,
@@ -283,6 +283,15 @@ same class as the kelsey empty-greedy-reply finding, frequency unmeasured, so th
 - **No weight merging**: Adapters are never merged into base weights (`W' = W + αBA`). This enables instant switching and concurrent adapters. Trade-off: small per-layer overhead vs. large flexibility gain.
 - **Adapter caching**: Loaded adapters kept in memory (GPU or CPU). Small footprint (10-100MB typical for 7B model adapter).
 - **Hot loading**: Adapters can be loaded/unloaded at runtime without restarting the server.
+- **Adapter lifetime: leases (#2143)**: whoever runs with a registry adapter holds a lease (`ILoraAdapterRegistry.Acquire(name)`, an `IDisposable`): the server's chat
+  and completions routes (streaming or not, released in a `finally`, so a client disconnect or an exception releases it too), the chunk-cache explain route, and a
+  generation session opened with `CreateSession(..., LoraAdapterLease)` (released when the session is disposed). `Unload` (`DELETE /v1/lora/{name}`) removes the name at
+  once (a new request gets 400 not-found) but disposes the adapter only when the last lease is released, exactly once; disposing the registry (shutdown) does the same for
+  every adapter. A disposed `LoraAdapter` throws `ObjectDisposedException` from `GetLayerWeights` / `EnumerateWeights`, so a reference that escaped a lease fails loudly
+  instead of running as the base model. When the adapter is disposed, the models that staged it are told (`LoraAdapterLifetime`), and each frees its device copy
+  (CUDA single-slot factors, the Vulkan per-adapter upload cache) at its own next forward or at its disposal, on its own thread (freeing from the releasing request's
+  thread would race a forward on another adapter); the generator drops that adapter's recurrent prefix partition the same way, under its generation gate. The CLI owns
+  its adapters outright (no registry, no unload) and disposes them in a `finally` after the last forward.
 
 ## Performance — Macro-Bench (Phase 4d.3)
 

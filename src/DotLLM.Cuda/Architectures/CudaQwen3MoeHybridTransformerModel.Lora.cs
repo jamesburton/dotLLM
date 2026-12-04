@@ -41,6 +41,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
         ILoraAdapter? adapter, bool lastTokenLogitsOnly)
     {
+        if (!_loraReleased.IsEmpty) DrainReleasedLora();   // #2143: on this model's thread, before anything of this forward is enqueued
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);
         ObjectDisposedException.ThrowIf(_disposed, this);
         RequireAdapterAcceptable(adapter);   // before any device work or state change (cached per adapter)
@@ -52,11 +53,29 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             _moeLoraStaged?.Dispose();
             _moeLoraStaged = null;
             _moeLoraStaged = new CudaMoeLoraHook(adapter, MoeNumExperts());
+            _loraReleased.Watch(adapter);   // #2143: freed when the registry releases it
         }
         _moeLoraStaged.TmpBf16Override = LoraTmpBf16Override;
         _moeLora = _moeLoraStaged;
         try { return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly); }
         finally { _moeLora = null; }
+    }
+
+    // Adapters the registry released (#2143): their staged factors are freed at this model's next forward, on its own thread (LoraAdapterLifetime).
+    private readonly LoraReleaseInbox _loraReleased = new();
+
+    private void DrainReleasedLora()
+    {
+        while (_loraReleased.TryTake(out var released))
+        {
+            if (ReferenceEquals(_validatedAdapter, released)) _validatedAdapter = null;
+            if (_moeLoraStaged is not null && ReferenceEquals(_moeLoraStaged.Source, released))
+            {
+                _context.MakeCurrent();
+                _moeLoraStaged.Dispose();
+                _moeLoraStaged = null;
+            }
+        }
     }
 
     private int MoeNumExperts()

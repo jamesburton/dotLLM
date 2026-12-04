@@ -28,8 +28,9 @@ public sealed partial class TextGenerator
     /// The LoRA adapter this generator applies to every request that does not name one (#2111): a model served as a "base + adapter" variant.
     /// It is bound to the generator because the generator is bound to one loaded model and owns that model's prefix and recurrent caches, so the
     /// adapter and its caches live and die together and a request for the stock model (another generator) can never see it. With an adapter
-    /// MTP and DFlash do not engage (their verify forwards carry none), no recurrent prefix is restored or left behind, and
-    /// <see cref="CreateSession"/> is refused.
+    /// MTP and DFlash do not engage (their verify forwards carry none), recurrent prefix checkpoints go to the adapter's own partition (#2143), and
+    /// a session opened with <see cref="CreateSession(Core.Configuration.InferenceOptions, CacheProvenanceTag, Func{CacheProvenanceTag}?, int, long, ILoraAdapter?)"/>
+    /// applies it too (its provenance tag must cover it).
     /// </summary>
     public DotLLM.Core.Lora.ILoraAdapter? DefaultAdapter { get; set; }
 

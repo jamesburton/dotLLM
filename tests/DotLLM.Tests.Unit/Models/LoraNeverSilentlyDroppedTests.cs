@@ -539,7 +539,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         Assert.DoesNotContain("   at ", ex.Message);
 
         state.Model = new ApplyingModel();
-        Assert.NotNull(LoraEndpoints.Resolve("x", state));
+        using (var lease = LoraEndpoints.Resolve("x", state)) Assert.NotNull(lease);   // #2143: a lease, released here
         Assert.Null(LoraEndpoints.Resolve(null, state));
         state.Model = new DefaultOnlyModel();
         Assert.Null(LoraEndpoints.Resolve(null, state));   // a request without an adapter is unaffected

@@ -95,7 +95,10 @@ public sealed partial class TextGenerator
     /// <summary>Makes the partition of <paramref name="adapter"/> (null = base) the active one. Called under the generation gate, before the request resolves its prefix.</summary>
     private void SelectRecurrentPartition(ILoraAdapter? adapter)
     {
-        if (!_recurrentPrefixEnabled || ReferenceEquals(adapter, _activePartitionAdapter)) return;
+        if (!_recurrentPrefixEnabled) return;
+        if (!_partitionAdaptersReleased.IsEmpty) DropReleasedAdapterPartitions();
+        if (adapter is not null) _partitionAdaptersReleased.Watch(adapter);   // its partition goes when the registry disposes it (#2143)
+        if (ReferenceEquals(adapter, _activePartitionAdapter)) return;
         var previous = CaptureActivePartition();
         var previousAdapter = _activePartitionAdapter;
         // A parked single-slot entry on shared storage would point into the rows the other partition's requests are about to overwrite: drop it, never park it.
@@ -122,6 +125,30 @@ public sealed partial class TextGenerator
         }
         LoadActivePartition(next);
         _activePartitionAdapter = adapter;
+    }
+
+    // Adapters whose last registry lease was released (LoraAdapterLifetime): their partitions are dropped under the generation gate, at the next request.
+    private readonly LoraReleaseInbox _partitionAdaptersReleased = new();
+
+    /// <summary>Drops the single-slot entry and tiered entries of every adapter the registry has released since the last request (#2143).</summary>
+    private void DropReleasedAdapterPartitions()
+    {
+        while (_partitionAdaptersReleased.TryTake(out var released))
+        {
+            _tieredSnapshots?.RemovePartition(released);
+            if (ReferenceEquals(released, _activePartitionAdapter))
+            {
+                var active = CaptureActivePartition();
+                DropPartition(active, adapter: null);   // its tiered entries went above
+                LoadActivePartition(new RecurrentPartition());
+            }
+            else if (_parked is not null && ReferenceEquals(released, _parkedPartitionAdapter))
+            {
+                DropPartition(_parked, adapter: null);
+                _parked = null;
+                _parkedPartitionAdapter = null;
+            }
+        }
     }
 
     /// <summary>Disposes a partition's single-slot entry and, for an adapter partition, its tiered entries.</summary>

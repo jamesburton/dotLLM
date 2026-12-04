@@ -918,6 +918,7 @@ public sealed class TextGeneratorRecurrentPrefixCacheTests
         public IReadOnlyList<string> TargetModules => ["down_proj"];
         public LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, LoraRegion region = LoraRegion.Any) => null;
         public bool IsCompatible(ModelConfig baseConfig) => true;
+        public IReadOnlyList<(int Layer, string Proj, LoraRegion Region, LoraLayerWeights Weights)>? EnumerateWeights() => [];   // enumerable (no sites): its content digest is defined (#2143 provenance)
         public void Dispose() { }
     }
 
@@ -955,7 +956,7 @@ public sealed class TextGeneratorRecurrentPrefixCacheTests
         cached.DefaultAdapter = adapter;
         var tag = new DotLLM.Engine.CacheProvenanceTag("m", "t", "p", "a", "k");
 
-        await using (var session = cached.CreateSession(Opts, tag))
+        await using (var session = cached.CreateSession(Opts, tag.WithLora(adapter)))   // #2143: the tag must cover the variant's adapter
         {
             Assert.Same(adapter, session.Adapter);
             await session.PrefillAsync(Run(5, 12));
@@ -966,7 +967,7 @@ public sealed class TextGeneratorRecurrentPrefixCacheTests
 
         // An explicit session adapter on a generator with no default; the control session on the plain generator carries none.
         model.Adapters.Clear();
-        await using (var session = plain.CreateSession(Opts, tag, adapter: adapter))
+        await using (var session = plain.CreateSession(Opts, tag.WithLora(adapter), adapter: adapter))
         {
             await session.PrefillAsync(Run(5, 12));
             await session.GenerateUntilBoundaryAsync(new DotLLM.Engine.Samplers.StopConditions.MaxTokensStopCondition(3));
@@ -1084,6 +1085,22 @@ public sealed class TextGeneratorRecurrentPrefixCacheTests
         Check(cached, plain, model, Unrelated);                                                        // a third entry: the LRU one (a's) goes
         Assert.Equal(2, cached.RecurrentPrefixStatistics.Entries);
         Assert.Equal(0, cached.Generate(Prompt(34), Opts, adapter: a).Timings.CachedTokenCount);
+    }
+
+    [Fact]
+    public void AnAdapterTheRegistryReleased_LosesItsPartition_AtTheNextRequest()
+    {
+        // #2143: when the registry disposes an adapter (its last lease released) the generator is told (LoraAdapterLifetime) and drops that adapter's
+        // partition under its gate at the next request, so a released adapter's checkpoints do not hold host / device memory until evicted.
+        var (cached, plain, model) = Build(snapshots: new() { MaxEntries = 4, HostBudgetBytes = 100000 });
+        var a = new StubAdapter();
+        Check(cached, plain, model, Prompt(30));                                   // base entry
+        cached.Generate(Unrelated, Opts, adapter: a);                              // a's entry
+        Assert.Equal(2, cached.RecurrentPrefixStatistics.Entries);
+
+        LoraAdapterLifetime.NotifyReleased(a);                                      // what LoraAdapterRegistry does before it disposes a
+        Assert.Equal(PrefixLen, Check(cached, plain, model, Prompt(31)).Timings.CachedTokenCount);   // the base entry is untouched ...
+        Assert.Equal(1, cached.RecurrentPrefixStatistics.Entries);                 // ... and a's is gone
     }
 
     [Theory]

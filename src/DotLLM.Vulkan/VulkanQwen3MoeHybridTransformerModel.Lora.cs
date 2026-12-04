@@ -116,9 +116,25 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, IGdnState?, IMtpState?)"/> with an optional runtime LoRA adapter (#2121); a null adapter is the base path.
     /// The adapter is admitted whole before any device work, uploaded once (cached per adapter), and consulted for this call only.
     /// </summary>
+    // Adapters the registry released (#2143, LoraAdapterLifetime): their uploads are dropped at this model's next forward, on its own thread.
+    private readonly LoraReleaseInbox _loraReleased = new();
+
+    private void DrainReleasedLora()
+    {
+        bool dropped = false;
+        while (_loraReleased.TryTake(out var released))
+        {
+            if (ReferenceEquals(_loraValidated, released)) _loraValidated = null;
+            dropped |= _loraCache is not null && _loraCache.Remove(released) > 0;
+        }
+        // A freed buffer handle can be recycled by the next allocation: no descriptor set may still name one (as when the cache grows).
+        if (dropped) { _kernels.InvalidateAll(); _iqF16Prefill?.InvalidateDescriptorCache(); InvalidateLoraCaches(); _loraCachesFor = null; }
+    }
+
     internal ITensor ForwardAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, IGdnState? gdnState,
         ILoraAdapter? adapter, IMtpState? mtpState)
     {
+        if (!_loraReleased.IsEmpty) DrainReleasedLora();
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState);
         RequireAdapterAcceptable(adapter);
         if (mtpState is not null)
@@ -128,6 +144,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), packExperts: true);
+        _loraReleased.Watch(adapter);   // #2143
         LoraKernel(vk.Format);
         if (vk.PackedGroupCount > 0) _moeLoraPacked ??= MoeIndexedLoraDeltaW16Kernel.Create(_device, _kernels.SpvDir);
         LastLoraDeviceBytes = vk.DeviceBytes;

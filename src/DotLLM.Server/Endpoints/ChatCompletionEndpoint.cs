@@ -97,16 +97,20 @@ public static class ChatCompletionEndpoint
         }
 
         // Resolve LoRA adapter (if requested) — bad name → 400 with available list
-        DotLLM.Core.Lora.ILoraAdapter? adapter;
+        DotLLM.Core.Lora.LoraAdapterLease? adapterLease;
         try
         {
-            adapter = LoraEndpoints.Resolve(request.LoraAdapter, state);
+            adapterLease = LoraEndpoints.Resolve(request.LoraAdapter, state);
         }
         catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException)
         {
             await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter", code: ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : null), keepAlive);
             return;
         }
+        // #2143: the lease is held until this method returns, i.e. past the request's last forward on every path below (every early
+        // return, streaming or not, a client disconnect, an exception), so an unload cannot dispose the adapter under the request.
+        using var heldAdapterLease = adapterLease;
+        DotLLM.Core.Lora.ILoraAdapter? adapter = adapterLease?.Adapter;
 
         if (!TryRender(request, state, out var rendered, out string? templateError, out string? templateParam, view))
         {

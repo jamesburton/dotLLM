@@ -60,16 +60,19 @@ public static class CompletionEndpoint
         }
 
         // Resolve LoRA adapter (if requested) — bad name → 400 with available list
-        DotLLM.Core.Lora.ILoraAdapter? adapter;
+        DotLLM.Core.Lora.LoraAdapterLease? adapterLease;
         try
         {
-            adapter = LoraEndpoints.Resolve(request.LoraAdapter, state);
+            adapterLease = LoraEndpoints.Resolve(request.LoraAdapter, state);
         }
         catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException)
         {
             await SseResponse.WriteOpenAiErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter", code: ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : null));
             return;
         }
+        // #2143: held until this method returns, past the request's last forward on every path (streaming or not, disconnect, exception).
+        using var heldAdapterLease = adapterLease;
+        DotLLM.Core.Lora.ILoraAdapter? adapter = adapterLease?.Adapter;
 
         // Validate prompt length against model context
         int maxTokens = request.MaxTokens ?? state.EffectiveSamplingDefaultsFor(view).MaxTokens;
