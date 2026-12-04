@@ -569,6 +569,21 @@ internal sealed class VulkanLoraAdapter : IDisposable
         return _layers.TryGetValue((layerIndex, projName), out var lb) ? lb : null;
     }
 
+    /// <summary>Largest output dim over every uploaded entry except <paramref name="projName"/> (0 when there is none).</summary>
+    public int MaxOutputDimExcept(string projName)
+    {
+        int m = 0;
+        foreach (var (key, lb) in _layers) if (key.Proj != projName && lb.OutputDim > m) m = lb.OutputDim;
+        return m;
+    }
+
+    /// <summary>True when any layer carries an uploaded entry for <paramref name="projName"/>.</summary>
+    public bool Has(string projName)
+    {
+        foreach (var key in _layers.Keys) if (key.Proj == projName) return true;
+        return false;
+    }
+
     /// <summary>Iterates every uploaded entry — diagnostics-only.</summary>
     public IReadOnlyDictionary<(int Layer, string Proj), LayerBuffers> Layers => _layers;
 
