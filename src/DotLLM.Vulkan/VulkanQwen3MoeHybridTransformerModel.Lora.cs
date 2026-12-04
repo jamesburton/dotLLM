@@ -67,14 +67,17 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     internal VulkanLoraAdapter.FactorFormat? FactorFormatOverride { get; set; }
 
     /// <summary>
-    /// Store the LoRA stage-1 <c>tmp[rows, rank]</c> as BF16 (2 bytes) instead of F32 (#2110). Default off (F32); needs 16-bit factors and the device's <c>storageBuffer16BitAccess</c>
-    /// (checked here: without it the F32 tmp is used). <c>DOTLLM_LORA_TMP=bf16</c> or this override turns it on; any other env value is an error.
+    /// Store the LoRA stage-1 <c>tmp[rows, rank]</c> as BF16 (2 bytes) instead of F32 (#2110). Default on (BF16, 2026-12-03); needs 16-bit factors and the device's <c>storageBuffer16BitAccess</c>
+    /// (checked here: without it the F32 tmp is used). <c>DOTLLM_LORA_TMP=f32</c> or this override turns it off; any other env value is an error.
     /// </summary>
     internal bool? LoraTmpBf16Override { get; set; }
 
     private static bool? s_loraTmpBf16Env;
     private bool LoraTmpBf16 => LoraTmpBf16Override ?? (s_loraTmpBf16Env ??= VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")));
-    private bool Bf16TmpUsable(VulkanLoraAdapter.FactorFormat f) => LoraTmpBf16 && f != VulkanLoraAdapter.FactorFormat.F32 && _device.NumericFeatures.StorageBuffer16BitAccess;
+    private bool Bf16TmpUsable(VulkanLoraAdapter.FactorFormat f) => LoraTmpBf16 && f != VulkanLoraAdapter.FactorFormat.F32 && (Storage16BitOverride ?? _device.NumericFeatures.StorageBuffer16BitAccess);
+
+    /// <summary>Test seam: simulates a device with (true) or without (false) <c>storageBuffer16BitAccess</c>; null reads the device.</summary>
+    internal bool? Storage16BitOverride { get; set; }
     private int LoraTmpElemBytes(VulkanLoraAdapter.FactorFormat f) => Bf16TmpUsable(f) ? sizeof(ushort) : sizeof(float);
 
     /// <summary>Device bytes of the factors of the adapter last used (test / reporting seam).</summary>
