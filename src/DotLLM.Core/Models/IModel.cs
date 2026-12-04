@@ -592,6 +592,14 @@ public interface IModel : IDisposable
     bool SupportsMtpWithAdapter => false;
 
     /// <summary>
+    /// True when this model's multi-row <c>Forward(..., adapter)</c> applies the adapter to every returned logit row and to the recurrent replay
+    /// after a rejection, so draft-model and prompt-lookup speculation verify against the adapter-applied target (#2143) and greedy output equals plain
+    /// decode under that adapter. Set only where a greedy-identity test under an adapter that changes the output covers it. Default
+    /// <see langword="false"/>: the engine decodes such a request plain and logs why (never verifying against the base model).
+    /// </summary>
+    bool SupportsSpeculativeVerifyWithAdapter => false;
+
+    /// <summary>
     /// Longest <c>tokenIds</c> length for which <c>Forward</c> returns a logit row per input
     /// position rather than the last position's row alone. <see cref="int.MaxValue"/> (the default)
     /// means the documented <c>[seq, vocab]</c> contract always holds.

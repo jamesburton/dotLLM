@@ -174,6 +174,9 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
                 $"{targetModel.GetType().Name} does not support MTP (SupportsMtp=false). " +
                 "Check SupportsMtp before constructing an MtpSpeculativeDecoder round.",
                 nameof(targetModel));
+        // #2143: a model that does not claim adapter-carrying MTP/DFlash verify forwards would verify against the BASE model, or drop the hidden rows.
+        if (adapter is not null && SpeculationSupport.MtpAdapterBlocker(targetModel) is { } adapterBlocker)
+            throw new DotLLM.Core.Lora.LoraNotSupportedException($"MTP/DFlash speculation under LoRA adapter '{adapter.Name}': {adapterBlocker}. Decode without MTP.");
 
         // The verify forward writes positions position..position+k, so k is bounded by the target
         // KV-cache (the MTP state is sized for the whole sequence by the caller).

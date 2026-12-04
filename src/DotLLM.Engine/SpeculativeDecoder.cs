@@ -114,6 +114,7 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
         Span<int> outputBuffer,
         DotLLM.Core.Lora.ILoraAdapter? adapter)
     {
+        RequireAdapterVerify(targetModel, adapter);
         // Clamp K to remaining cache capacity
         int maxPos = Math.Min(kvCacheTarget.MaxLength, kvCacheDraft.MaxLength);
         int k = Math.Min(numCandidates, maxPos - position - 1);
@@ -200,6 +201,13 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
         }
     }
 
+    // #2143: a target that does not claim adapter-carrying verify forwards would verify against the BASE model; refuse instead of running it.
+    private static void RequireAdapterVerify(IModel targetModel, DotLLM.Core.Lora.ILoraAdapter? adapter)
+    {
+        if (adapter is not null && SpeculationSupport.AdapterBlocker(targetModel) is { } blocker)
+            throw new DotLLM.Core.Lora.LoraNotSupportedException($"Speculative decoding under LoRA adapter '{adapter.Name}': {blocker}. Decode without speculation.");
+    }
+
     /// <summary>
     /// Prompt-lookup speculation (issue #1293): drafts up to <paramref name="numCandidates"/> tokens with
     /// <paramref name="drafter"/> (no draft model) and verifies them with the target exactly as
@@ -228,6 +236,7 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
         Span<int> outputBuffer,
         DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
+        RequireAdapterVerify(targetModel, adapter);
         int maxPos = kvCacheTarget.MaxLength;
         if (maxPos - position < 1)
             return default;

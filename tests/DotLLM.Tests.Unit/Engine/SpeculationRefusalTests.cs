@@ -14,9 +14,11 @@ using TinyQwen = DotLLM.Tests.Unit.Engine.PrefixCacheFailedRequestTests.TinyQwen
 namespace DotLLM.Tests.Unit.Engine;
 
 /// <summary>
-/// Issue #2030 review: speculation rolls rejected drafts back by cutting the KV length, and its forwards take no adapter. Where that
-/// is not enough, greedy output silently differs from plain decode, so neither draft models nor prompt lookup may engage. Each case
-/// pairs the refusal with a control arm that does speculate, so a test cannot pass because nothing ever drafts.
+/// Issue #2030 review: speculation rolls rejected drafts back by cutting the KV length. Where that is not enough, greedy output silently
+/// differs from plain decode, so neither draft models nor prompt lookup may engage. An adapter request speculates only on a target that claims
+/// <see cref="IModel.SupportsSpeculativeVerifyWithAdapter"/> (#2143; identity under an adapter that changes the output is
+/// <c>AdapterSpeculationIdentityTests</c>). Each case pairs the refusal with a control arm that does speculate, so a test cannot pass because
+/// nothing ever drafts.
 /// </summary>
 public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
 {
@@ -29,13 +31,14 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
     private static InferenceOptions Opts() => new() { Temperature = 0f, MaxTokens = 24 };
 
     /// <summary>The real model, optionally claiming recurrent state that cannot be checkpointed.</summary>
-    private sealed class Wrapped(IModel inner, bool recurrent = false, bool checkpoint = false) : IModel
+    private sealed class Wrapped(IModel inner, bool recurrent = false, bool checkpoint = false, bool adapterVerify = false) : IModel
     {
         public ModelConfig Config => inner.Config;
         public long ComputeMemoryBytes => 0;
         public bool RequiresPerSequenceState => recurrent;
         public bool SupportsRecurrentStateCheckpoint => checkpoint;
         public bool SupportsRuntimeLora => true;   // it forwards to the real model, which applies adapters
+        public bool SupportsSpeculativeVerifyWithAdapter => adapterVerify;
         public void ResetSequenceState() { }
         public object CheckpointRecurrentState() => new();
         public void RestoreRecurrentState(object? checkpoint) { }
@@ -44,7 +47,7 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
         public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
             => inner.Forward(tokenIds, positions, deviceId, kvCache);
         public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
-            => inner.Forward(tokenIds, positions, deviceId, kvCache);
+            => inner.Forward(tokenIds, positions, deviceId, kvCache, adapter);
         public void Dispose() { }
     }
 
@@ -81,7 +84,7 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
     }
 
     [Fact]
-    public async Task Streaming_RefusesTheSameWay_ExceptForAnAdapter()
+    public async Task Streaming_RefusesTheSameWay()
     {
         async Task<int> Streamed(IModel target, ILoraAdapter? adapter = null)
         {
@@ -95,7 +98,9 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
         using var emptyAdapter = new EmptyAdapter();
         Assert.True(await Streamed(new Wrapped(_tiny.Model)) > 0, "control arm drafted nothing");
         Assert.Equal(0, await Streamed(new Wrapped(_tiny.Model, recurrent: true)));
-        Assert.True(await Streamed(new Wrapped(_tiny.Model), emptyAdapter) > 0, "an adapter no longer blocks speculation (#2143): the verify forwards carry it");
+        Assert.Equal(0, await Streamed(new Wrapped(_tiny.Model), emptyAdapter));
+        Assert.True(await Streamed(new Wrapped(_tiny.Model, adapterVerify: true), emptyAdapter) > 0,
+            "a target that claims adapter-carrying verify forwards speculates under an adapter (#2143)");
     }
 
     [Theory]
@@ -114,12 +119,14 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void LoraRequest_StillSpeculates_BecauseTheVerifyForwardsCarryTheAdapter(bool lookup)
+    public void LoraRequest_SpeculatesOnlyOnATargetThatClaimsAdapterVerify(bool lookup)
     {
         var target = new Wrapped(_tiny.Model);
         Assert.True(Drafted(target, _tiny.Model, lookup) > 0, "control arm drafted nothing");
         using var adapter = new EmptyAdapter();
-        Assert.True(Drafted(target, _tiny.Model, lookup, adapter: adapter) > 0, "an adapter no longer blocks speculation (#2143)");
+        Assert.Equal(0, Drafted(target, _tiny.Model, lookup, adapter: adapter));
+        Assert.True(Drafted(new Wrapped(_tiny.Model, adapterVerify: true), _tiny.Model, lookup, adapter: adapter) > 0,
+            "a target that claims adapter-carrying verify forwards speculates under an adapter (#2143)");
     }
 
     [Fact]

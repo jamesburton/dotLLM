@@ -718,10 +718,8 @@ public static class ServerStartup
     private static ServerState LoadModelCore(string resolvedPath, ServerOptions options)
     {
         Console.WriteLine($"[dotllm] Loading model from {resolvedPath}...");
-        if (options.VariantAdapterPath is not null)
-        {
-            // MTP / DFlash stay on for an adapter variant (#2143): the verify forwards carry the adapter; a model that does not claim IModel.SupportsMtpWithAdapter decodes plain.
-        }
+        // MTP / DFlash stay on for an adapter variant (#2143): the verify forwards carry the adapter; a model that does not claim
+        // IModel.SupportsMtpWithAdapter decodes plain (TextGenerator logs why).
         var gguf = GgufFile.Open(resolvedPath);
         string? overlayDigest = null;
         if (options.TensorOverlayPath is { } overlayPath)
@@ -1130,7 +1128,9 @@ public static class ServerStartup
                 throw;
             }
             generator.DefaultAdapter = variantAdapter;
-            Console.WriteLine($"[dotllm] LoRA adapter variant '{options.VariantSpec}': {Path.GetFileName(variantAdapterPath)} x{(options.VariantAdapterScale ?? 1f).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} applied to every request of this model (runtime delta, no merge); no scheduler, no speculation.");
+            Console.WriteLine($"[dotllm] LoRA adapter variant '{options.VariantSpec}': {Path.GetFileName(variantAdapterPath)} x{(options.VariantAdapterScale ?? 1f).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} applied to every request of this model (runtime delta, no merge); no scheduler; " +
+                $"MTP/DFlash {(!model.SupportsMtp ? "n/a (no head)" : model.SupportsMtpWithAdapter ? "verify under the adapter" : "off (verify forwards do not claim the adapter)")}, " +
+                $"draft-model / prompt-lookup speculation {(model.SupportsSpeculativeVerifyWithAdapter ? "verify under the adapter" : "off (verify forwards do not claim the adapter)")}.");
         }
         if (prefillChunk > 0)
             Console.WriteLine($"[dotllm] Prefill chunk size: {prefillChunk} tokens per forward pass" +

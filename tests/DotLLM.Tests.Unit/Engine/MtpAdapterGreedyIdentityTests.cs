@@ -33,51 +33,6 @@ public sealed class MtpAdapterGreedyIdentityTests : IDisposable
         try { Directory.Delete(_scratch, recursive: true); } catch { /* best-effort */ }
     }
 
-    /// <summary>A deterministic rank-3 adapter over every adaptable site of the synthetic hybrid, strong enough to change greedy decoding.</summary>
-    private static unsafe LoraAdapter BuildAdapter(ModelConfig cfg, string name, int seed, float alpha = 24f, int rank = 3, float amp = 0.3f)
-    {
-        var rng = new Random(seed);
-        var kinds = cfg.HybridLayout!.LayerKind;
-        var g = cfg.GdnConfig!.Value;
-        int hidden = cfg.HiddenSize, inter = cfg.IntermediateSize;
-        var adapter = new LoraAdapter(name, rank, alpha, ["q_proj"]);
-        void Add(int layer, string proj, int inDim, int outDim)
-        {
-            nint b = LoraAdapter.AllocAligned((long)inDim * rank);
-            nint a = LoraAdapter.AllocAligned((long)rank * outDim);
-            var bs = new Span<float>((void*)b, inDim * rank);
-            var asp = new Span<float>((void*)a, rank * outDim);
-            for (int i = 0; i < bs.Length; i++) bs[i] = (float)((rng.NextDouble() * 2 - 1) * amp);
-            for (int i = 0; i < asp.Length; i++) asp[i] = (float)((rng.NextDouble() * 2 - 1) * amp);
-            adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inDim, outDim));
-        }
-        for (int l = 0; l < cfg.NumLayers; l++)
-        {
-            if (kinds[l] == HybridLayerKind.GatedDeltaNet)
-            {
-                int vDim = g.NVHead * g.DState;
-                Add(l, "in_proj_qkv", hidden, (2 * g.NKHead + g.NVHead) * g.DState);
-                Add(l, "in_proj_z", hidden, vDim);
-                Add(l, "in_proj_a", hidden, g.NVHead);
-                Add(l, "in_proj_b", hidden, g.NVHead);
-                Add(l, "out_proj", vDim, hidden);
-            }
-            else
-            {
-                int qOut = cfg.NumAttentionHeads * cfg.GetLayerHeadDim(l);
-                int kvOut = cfg.GetLayerKvHeads(l) * cfg.GetLayerHeadDim(l);
-                Add(l, "q_proj", hidden, 2 * qOut);
-                Add(l, "k_proj", hidden, kvOut);
-                Add(l, "v_proj", hidden, kvOut);
-                Add(l, "o_proj", qOut, hidden);
-            }
-            Add(l, "gate_proj", hidden, inter);
-            Add(l, "up_proj", hidden, inter);
-            Add(l, "down_proj", inter, hidden);
-        }
-        return adapter;
-    }
-
     private (Qwen3HybridDenseTransformerModel Model, GgufFile Gguf, ModelConfig Config) Load(string name, int contextLength = 512)
     {
         var gguf = GgufFile.Open(SyntheticQwen35HybridDenseMtpGguf.Write(Path.Combine(_scratch, name), withMtp: true, contextLength: contextLength));
@@ -104,7 +59,7 @@ public sealed class MtpAdapterGreedyIdentityTests : IDisposable
         var (m1, g1, c1) = Load("a.gguf"); using var _1 = g1; using var __1 = m1;
         var (m2, g2, c2) = Load("b.gguf"); using var _2 = g2; using var __2 = m2;
         var (m3, g3, c3) = Load("c.gguf"); using var _3 = g3; using var __3 = m3;
-        using var adapter = BuildAdapter(c1, "style", seed: 5);
+        using var adapter = SyntheticLoraAdapters.Qwen35Hybrid(c1, "style", seed: 5);
         Assert.True(m1.SupportsMtpWithAdapter);
         string prompt = Csv(MtpLongContextHarness.Prompt(24, c1.VocabSize));
 
@@ -142,7 +97,7 @@ public sealed class MtpAdapterGreedyIdentityTests : IDisposable
     {
         const int start = 3, total = 14, k = 3;
         var (pm, pg, pc) = Load("plain.gguf"); using var _p = pg; using var __p = pm;
-        using var adapter = BuildAdapter(pc, "style", seed: 5);
+        using var adapter = SyntheticLoraAdapters.Qwen35Hybrid(pc, "style", seed: 5);
         List<int> plain = PlainGreedy(pm, pc, adapter, start, total);
 
         List<int> Speculative(string file, bool dropAdapter, out int rejections, out int drafted)
@@ -206,7 +161,7 @@ public sealed class MtpAdapterGreedyIdentityTests : IDisposable
     {
         var (m1, g1, c1) = Load("pl1.gguf"); using var _1 = g1; using var __1 = m1;
         var (m2, g2, c2) = Load("pl2.gguf"); using var _2 = g2; using var __2 = m2;
-        using var adapter = BuildAdapter(c1, "style", seed: 5);
+        using var adapter = SyntheticLoraAdapters.Qwen35Hybrid(c1, "style", seed: 5);
         // A short period repeated: every suffix has an earlier occurrence, so the n-gram index hits from the first round.
         string prompt = Csv(Enumerable.Range(0, 30).Select(i => 2 + i % 4).ToArray());
 
@@ -220,5 +175,72 @@ public sealed class MtpAdapterGreedyIdentityTests : IDisposable
         _out.WriteLine($"plain =[{string.Join(",", plain.GeneratedTokenIds)}] lookup=[{string.Join(",", lookup.GeneratedTokenIds)}] drafts={lookup.Timings.SpeculativeDraftTokens} accepted={lookup.Timings.SpeculativeAcceptedTokens}");
         Assert.Equal(plain.GeneratedTokenIds, lookup.GeneratedTokenIds);
         Assert.True(lookup.Timings.SpeculativeDraftTokens > 0, "prompt lookup must engage under an adapter (it was blocked)");
+    }
+
+    /// <summary>
+    /// A zero-weight adapter (<c>--lora x=0</c>) with MTP must behave exactly like the base model with MTP: same ids AND the same draft / accepted counts.
+    /// Text identity alone cannot catch a host shortcut that skips the adapter for a zero scale but also drops the MTP state (<c>mtpState: null</c>): the
+    /// verify still corrects every draft, so only the head's acceptance moves. Guards the merge with #2140 (its zero-scale shortcut on the hybrid hosts).
+    /// The Vulkan / CUDA counterparts are <c>VulkanQwen3HybridDenseAdapterSpeculationTests</c> / <c>CudaQwen3HybridDenseAdapterSpeculationTests</c>.
+    /// </summary>
+    [Fact]
+    public void ZeroScaleAdapter_WithMtp_MatchesBaseWithMtp_IncludingAcceptance()
+    {
+        var (m1, g1, c1) = Load("z1.gguf"); using var _1 = g1; using var __1 = m1;
+        var (m2, g2, _) = Load("z2.gguf"); using var _2 = g2; using var __2 = m2;
+        var (m3, g3, _) = Load("z3.gguf"); using var _3 = g3; using var __3 = m3;
+        using var inner = SyntheticLoraAdapters.Qwen35Hybrid(c1, "style", seed: 5);
+        var zero = new ScaledLoraAdapter(inner, 0f);
+        string prompt = Csv(MtpLongContextHarness.Prompt(24, c1.VocabSize));
+
+        var baseMtp = Gen(m1, mtp: true).Generate(prompt, Opts());
+        var zeroMtp = Gen(m2, mtp: true).Generate(prompt, Opts(), adapter: zero);
+        var plain = Gen(m3, mtp: false).Generate(prompt, Opts());
+        _out.WriteLine($"base mtp: drafts={baseMtp.Timings.SpeculativeDraftTokens} accepted={baseMtp.Timings.SpeculativeAcceptedTokens}; " +
+            $"zero-scale mtp: drafts={zeroMtp.Timings.SpeculativeDraftTokens} accepted={zeroMtp.Timings.SpeculativeAcceptedTokens}");
+
+        Assert.Equal(plain.GeneratedTokenIds, baseMtp.GeneratedTokenIds);
+        Assert.Equal(baseMtp.GeneratedTokenIds, zeroMtp.GeneratedTokenIds);
+        Assert.True(baseMtp.Timings.SpeculativeDraftTokens > 0, "MTP must engage on the base request");
+        Assert.Equal(baseMtp.Timings.SpeculativeDraftTokens, zeroMtp.Timings.SpeculativeDraftTokens);
+        Assert.Equal(baseMtp.Timings.SpeculativeAcceptedTokens, zeroMtp.Timings.SpeculativeAcceptedTokens);
+        Assert.Equal(baseMtp.Timings.SpeculativeSteps, zeroMtp.Timings.SpeculativeSteps);
+    }
+
+    /// <summary>
+    /// The adaptive MTP gate keeps its statistics per adapter (#2143): an adapter's requests are recorded in that adapter's gate and leave the base gate
+    /// untouched, and base requests leave the adapter's gate untouched, so a low-acceptance adapter cannot turn MTP off for base requests or vice versa.
+    /// </summary>
+    [Fact]
+    public void AdaptiveGate_StatisticsAreKeptPerAdapter()
+    {
+        var (m, g, c) = Load("gate.gguf"); using var _g = g; using var _m = m;
+        using var adapter = SyntheticLoraAdapters.Qwen35Hybrid(c, "style", seed: 5);
+        using var other = SyntheticLoraAdapters.Qwen35Hybrid(c, "other", seed: 6);
+        var gen = new TextGenerator(m, new TokenIdsTokenizer(c.VocabSize),
+            (cfg, size) => new SimpleKvCache(m.AttentionLayerCount, cfg.NumKvHeads, cfg.HeadDim, size), mtpEnabled: true, mtpAdaptive: true, speculativeCandidates: 3);
+        var baseGate = gen.MtpGateFor(null);
+        Assert.NotNull(baseGate);   // DOTLLM_MTP_ADAPTIVE=0 would remove the gate
+        var adapterGate = gen.MtpGateFor(adapter)!;
+        var otherGate = gen.MtpGateFor(other)!;
+        Assert.NotSame(baseGate, adapterGate);
+        Assert.Same(adapterGate, gen.MtpGateFor(adapter));
+        string fresh = baseGate.Describe();
+        string prompt = Csv(MtpLongContextHarness.Prompt(24, c.VocabSize));
+
+        gen.Generate(prompt, Opts(40), adapter: adapter);
+        _out.WriteLine($"after adapter request: base [{baseGate.Describe()}], adapter [{adapterGate.Describe()}]");
+        Assert.Equal(fresh, baseGate.Describe());          // the adapter request did not touch the base gate
+        Assert.NotEqual(fresh, adapterGate.Describe());    // it was recorded in its own gate
+        string adapterAfter = adapterGate.Describe();
+
+        gen.Generate(prompt, Opts(40));
+        _out.WriteLine($"after base request: base [{baseGate.Describe()}], adapter [{adapterGate.Describe()}]");
+        Assert.NotEqual(fresh, baseGate.Describe());
+        Assert.Equal(adapterAfter, adapterGate.Describe()); // the base request did not touch the adapter gate
+        Assert.Equal(fresh, otherGate.Describe());         // nor another adapter's
+
+        gen.ResetMtpGate();
+        Assert.Equal(fresh, adapterGate.Describe());       // the warm-up reset clears every adapter's gate too
     }
 }
