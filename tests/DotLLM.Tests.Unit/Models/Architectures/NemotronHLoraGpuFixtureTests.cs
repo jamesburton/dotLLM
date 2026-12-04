@@ -14,10 +14,16 @@ namespace DotLLM.Tests.Unit.Models.Architectures;
 /// </summary>
 public sealed class NemotronHLoraGpuFixtureTests(ITestOutputHelper output)
 {
-    [Fact]
-    public void Base_IsSane_AndRoutingUsesEveryExpertWithMargin()
+    /// <summary>The SSM storages the GPU suites build (CUDA: F32Scaled; Vulkan: Nvfp4Scaled and F32Unscaled) and the Vulkan F32-arm twin.</summary>
+    public static IEnumerable<object[]> Storages() => Enum.GetNames<Fx.SsmStorage>().Select(s => new object[] { s });
+    public static IEnumerable<object[]> GpuStorages() => new[] { nameof(Fx.SsmStorage.F32Scaled), nameof(Fx.SsmStorage.Nvfp4Scaled), nameof(Fx.SsmStorage.F32Unscaled) }.Select(s => new object[] { s });
+
+    [Theory]
+    [MemberData(nameof(Storages))]
+    public void Base_IsSane_AndRoutingUsesEveryExpertWithMargin(string storage)
     {
-        using var fx = new Fx();
+        var ssm = Enum.Parse<Fx.SsmStorage>(storage);
+        using var fx = new Fx(ssm: ssm);
         using var cpu = fx.BuildCpu();
         float[] b = Fx.Run(cpu, null);
         Fx.AssertBaseSane(b, "CPU");
@@ -31,13 +37,14 @@ public sealed class NemotronHLoraGpuFixtureTests(ITestOutputHelper output)
         Assert.True(routing.MinGap >= Fx.MinRouterGap, $"base router gap {routing.MinGap} < {Fx.MinRouterGap}");
     }
 
-    public static IEnumerable<object[]> Groups() => Fx.CrossCheckGroups().Select(g => new object[] { g });
+    public static IEnumerable<object[]> Groups() => Fx.CrossCheckGroups().SelectMany(g => GpuStorages().Select(s => new object[] { g, s[0] }));
 
     [Theory]
     [MemberData(nameof(Groups))]
-    public void CrossCheckAdapter_KeepsTheRouterMargin(string group)
+    public void CrossCheckAdapter_KeepsTheRouterMargin(string group, string storage)
     {
-        using var fx = new Fx();
+        var ssm = Enum.Parse<Fx.SsmStorage>(storage);
+        using var fx = new Fx(ssm: ssm);
         using var cpu = fx.BuildCpu();
         using var ad = Fx.GroupAdapter(group);
         var r = Fx.CpuRouting(cpu, ad);
@@ -45,7 +52,9 @@ public sealed class NemotronHLoraGpuFixtureTests(ITestOutputHelper output)
         Assert.True(r.MinGap >= Fx.MinRouterGap, $"{group}: router gap {r.MinGap} < {Fx.MinRouterGap}: a cross-backend effect comparison could see a flipped expert");
     }
 
-    public static IEnumerable<object[]> Sites() => Fx.AllSites().Select(s => new object[] { s.Layer, s.Proj });
+    public static IEnumerable<object[]> Sites() => Fx.AllSites().Select(s => new object[] { s.Layer, s.Proj, nameof(Fx.SsmStorage.F32Scaled) })
+        .Concat(Fx.AllSites().Where(s => s.Proj is "in_proj" or "out_proj")
+            .SelectMany(s => new[] { new object[] { s.Layer, s.Proj, nameof(Fx.SsmStorage.Nvfp4AsF32Scaled) }, new object[] { s.Layer, s.Proj, nameof(Fx.SsmStorage.F32Unscaled) } }));
     public static IEnumerable<object[]> ExpertSitesF32() => Fx.ExpertSites().Select(s => new object[] { s.Layer, s.Proj });
 
     /// <summary>
@@ -72,23 +81,24 @@ public sealed class NemotronHLoraGpuFixtureTests(ITestOutputHelper output)
     /// <summary>Every single site moves the CPU logits (so its GPU case can fail), and its merged oracle (F32 or Q8_0 grid) matches the CPU hook.</summary>
     [Theory]
     [MemberData(nameof(Sites))]
-    public void EverySite_HasItsOwnEffect_AndTheMergedOracleMatchesTheCpuHook(int layer, string proj)
+    public void EverySite_HasItsOwnEffect_AndTheMergedOracleMatchesTheCpuHook(int layer, string proj, string storage)
     {
-        using var fx = new Fx();
+        var ssm = Enum.Parse<Fx.SsmStorage>(storage);
+        using var fx = new Fx(ssm: ssm);
         using var cpu = fx.BuildCpu();
         bool expert = Fx.IsExpertSite(proj);
         using var ad = expert ? Fx.GridAdapter("s", [(layer, proj)], scaleExp: layer == 7 ? 1 : 0) : Fx.RandomAdapter("s", [(layer, proj)]);
         float[] b = Fx.Run(cpu, null), a = Fx.Run(cpu, ad);
         float effect = Fx.MaxDiff(a, b, "effect");
 
-        using var mfx = new Fx();
+        using var mfx = new Fx(ssm: ssm);
         mfx.MergeInto(ad);
         using var mcpu = mfx.BuildCpu();
         float[] merged = Fx.Run(mcpu, null);
         float err = Fx.MaxDiff(a, merged, "merged");
         var rh = Fx.CpuRouting(cpu, ad);
         var rm = Fx.CpuRouting(mcpu, null);
-        output.WriteLine($"layer {layer} {proj}: effect {effect:G4}, CPU hook vs merged {err:G3}, router gap hook {rh.MinGap:G3} merged {rm.MinGap:G3}");
+        output.WriteLine($"{ssm} layer {layer} {proj}: effect {effect:G4}, CPU hook vs merged {err:G3}, router gap hook {rh.MinGap:G3} merged {rm.MinGap:G3}");
         foreach (int l in Fx.MoeLayers)
             Assert.True(rh.Selected[l].SequenceEqual(rm.Selected[l]), $"layer {layer} {proj}: MoE layer {l} selections differ between the hook and the merged model");
         Assert.True(effect > Fx.MinEffect, $"layer {layer} {proj}: the site's own effect {effect} is below {Fx.MinEffect}; the fixture cannot test it");
@@ -107,11 +117,13 @@ public sealed class NemotronHLoraGpuFixtureTests(ITestOutputHelper output)
     /// inputs of the down projections), so a GPU arm must be compared with ITS twin, never across. Both twins route identically and keep the router margin for the
     /// base and every cross-check adapter, so either is a valid reference for selections.
     /// </summary>
-    [Fact]
-    public void ActivationTwins_RouteIdentically_WithMargin_AndTheirGapIsMeasured()
+    [Theory]
+    [MemberData(nameof(GpuStorages))]
+    public void ActivationTwins_RouteIdentically_WithMargin_AndTheirGapIsMeasured(string storage)
     {
-        using var fq = new Fx();
-        using var ff = new Fx(f32Banks: true);
+        var ssm = Enum.Parse<Fx.SsmStorage>(storage);
+        using var fq = new Fx(ssm: ssm);
+        using var ff = new Fx(f32Banks: true, ssm: fq.CpuTwinSsm);
         using var cq = fq.BuildCpu();
         using var cf = ff.BuildCpu();
         float[] bq = Fx.Run(cq, null), bf = Fx.Run(cf, null);
@@ -156,6 +168,26 @@ public sealed class NemotronHLoraGpuFixtureTests(ITestOutputHelper output)
         float moved = Fx.MaxDiff(good, bad, "mutant");
         output.WriteLine($"{mutant} {site}: moves the CPU logits by {moved:G4}");
         Assert.True(moved > 0.05f, $"{mutant} {site} survived on the CPU (moved {moved})");
+    }
+
+    /// <summary>
+    /// The Vulkan loader's own scale predicate (<c>VulkanNemotronHWeights.ValidateSsmScales</c>, #1038) on every SSM layer the Vulkan suite builds, base and merged:
+    /// a fixture the loader refuses fails here on the CPU, not on the runner. Control: the CUDA / CPU storage (F32 with scale 0.5 / 2) IS refused.
+    /// </summary>
+    [Fact]
+    public void VulkanSuiteFixtures_PassTheVulkanLoadersScaleCheck_AndTheControlIsRefused()
+    {
+        foreach (var ssm in new[] { Fx.SsmStorage.Nvfp4Scaled, Fx.SsmStorage.F32Unscaled })
+        {
+            using var fx = new Fx(ssm: ssm);
+            foreach (var l in fx.Layers) if (l.Ssm is { } s) DotLLM.Vulkan.VulkanNemotronHWeights.ValidateSsmScales(s);
+            using var ad = Fx.RandomAdapter("m", Fx.NonExpertSites());
+            fx.MergeInto(ad);
+            foreach (var l in fx.Layers) if (l.Ssm is { } s) DotLLM.Vulkan.VulkanNemotronHWeights.ValidateSsmScales(s);
+            output.WriteLine($"{ssm}: accepted base and merged; ssm_in {fx.Layers[0].Ssm!.InQuantType} x {fx.Layers[0].Ssm!.InScale}");
+        }
+        using var control = new Fx(ssm: Fx.SsmStorage.F32Scaled);
+        Assert.Contains("ssm_in", Assert.Throws<NotSupportedException>(() => DotLLM.Vulkan.VulkanNemotronHWeights.ValidateSsmScales(control.Layers[0].Ssm!)).Message);
     }
 
     [Fact]

@@ -45,7 +45,12 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
         _dev?.Dispose();
     }
 
-    private Fx NewFx() { var fx = new Fx(); _owned.Add(fx); return fx; }
+    /// <summary>
+    /// The Vulkan fixture: NVFP4 SSM projections with per-tensor scales 0.5 / 2 (the only storage whose X.scale the Vulkan loader applies, #1038; real checkpoints
+    /// carry X.scale on NVFP4 tensors), so the delta-after-scale placement is observable; <see cref="Fx.SsmStorage.F32Unscaled"/> is the scale-1 F32 arm of the SSM
+    /// sites. NemotronHLoraGpuFixtureTests runs the loader's own scale predicate on both, base and merged.
+    /// </summary>
+    private Fx NewFx(string ssm = nameof(Fx.SsmStorage.Nvfp4Scaled)) { var fx = new Fx(ssm: Enum.Parse<Fx.SsmStorage>(ssm)); _owned.Add(fx); return fx; }
 
     /// <summary>A Vulkan model of <paramref name="fx"/>: all-row logits, routing capture on, stage-1 tmp pinned to F32 (the defaults are tested separately).</summary>
     private VulkanNemotronHTransformerModel Vk(Fx fx)
@@ -68,7 +73,7 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
     /// the dp4a arm quantizes its activations per 32-block like the CPU Q8_0 GEMM, so its reference is the Q8_0 fixture. The twins differ by 0.10 on the base logits
     /// (NemotronHLoraGpuFixtureTests.ActivationTwins_*), so an arm is never compared across.
     /// </summary>
-    private NemotronHTransformerModel CpuTwin(bool mmvq) { var t = new Fx(f32Banks: !mmvq); _owned.Add(t); return Cpu(t); }
+    private NemotronHTransformerModel CpuTwin(bool mmvq) { var t = new Fx(f32Banks: !mmvq, ssm: Fx.SsmStorage.Nvfp4AsF32Scaled); _owned.Add(t); return Cpu(t); }   // NVFP4 SSM values as F32: the Vulkan NVFP4 GEMV reads F32 activations
 
     /// <summary>Vulkan-vs-CPU base bound per arm: F32 arm vs the F32 twin (accumulation order only), dp4a arm vs the Q8_0 CPU (Q8_1 vs Q8_0 activation rounding).</summary>
     private static float BaseVsCpu(bool mmvq) => mmvq ? 0.25f : 0.02f;
@@ -122,16 +127,18 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
 
     // ───────────────────────────── same-backend merged oracle, per site ─────────────────────────────
 
-    public static IEnumerable<object[]> NonExpertSites() => Fx.NonExpertSites().Select(s => new object[] { s.Layer, s.Proj });
+    public static IEnumerable<object[]> NonExpertSites() => Fx.NonExpertSites().Select(s => new object[] { s.Layer, s.Proj, nameof(Fx.SsmStorage.Nvfp4Scaled) })
+        .Concat(Fx.NonExpertSites().Where(s => s.Proj is "in_proj" or "out_proj").Select(s => new object[] { s.Layer, s.Proj, nameof(Fx.SsmStorage.F32Unscaled) }));
 
+    /// <remarks>On <c>Nvfp4Scaled</c> the merged model stores a merged ssm projection as F32 <c>scale * deq(W) + dW</c> with scale 1 (an NVFP4 tensor cannot hold W + dW / scale).</remarks>
     [SkippableTheory]
     [MemberData(nameof(NonExpertSites))]
-    public void NonExpertSite_MatchesTheSameBackendMergedOracle(int layer, string proj)
+    public void NonExpertSite_MatchesTheSameBackendMergedOracle(int layer, string proj, string ssm)
     {
-        var vk = Vk(NewFx());
+        var vk = Vk(NewFx(ssm));
         Arm(false);
         using var ad = Fx.RandomAdapter("s", [(layer, proj)]);
-        var mfx = NewFx();
+        var mfx = NewFx(ssm);
         mfx.MergeInto(ad);
         var mvk = Vk(mfx);
         var b = RunVk(vk, null);
@@ -139,7 +146,7 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
         var a = RunVk(vk, ad);
         var m = RunVk(mvk, null);
         float effect = Fx.MaxDiff(a.Logits, b.Logits, "effect"), err = Fx.MaxDiff(a.Logits, m.Logits, "merged");
-        _output.WriteLine($"layer {layer} {proj}: effect {effect:G4}, Vulkan hook vs same-backend merged {err:G3}");
+        _output.WriteLine($"{ssm} layer {layer} {proj}: effect {effect:G4}, Vulkan hook vs same-backend merged {err:G3}");
         Assert.True(effect > Fx.MinEffect, $"layer {layer} {proj}: the site's own effect {effect} is below {Fx.MinEffect}; the delta never reached the logits (or the fixture cannot test it)");
         AssertArm(false, a.Mmvq, a.F32, "hook"); AssertArm(false, m.Mmvq, m.F32, "merged");
         AssertSameRouting(a.Routing, m.Routing, $"layer {layer} {proj}: hook vs merged");

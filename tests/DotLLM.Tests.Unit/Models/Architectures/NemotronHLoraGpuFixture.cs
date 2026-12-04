@@ -76,10 +76,45 @@ internal sealed unsafe class NemotronHLoraGpuFixture : IDisposable
     public bool F32Banks { get; }
     private QuantizationType BankType => F32Banks ? QuantizationType.F32 : QuantizationType.Q8_0;
 
-    public NemotronHLoraGpuFixture(int seed = DefaultSeed, bool f32Banks = false)
+    /// <summary>How the Mamba2 <c>in_proj</c> / <c>out_proj</c> are stored and scaled.</summary>
+    public enum SsmStorage
     {
-        Seed = seed;
+        /// <summary>F32 with per-tensor scales 0.5 / 2 (CPU, CUDA). The Vulkan loader refuses it: only its NVFP4 matmul applies X.scale (#1038).</summary>
+        F32Scaled,
+        /// <summary>F32 with scale 1 (the Vulkan F32 arm).</summary>
+        F32Unscaled,
+        /// <summary>NVFP4 with scales 0.5 / 2 (the Vulkan scaled arm; real Nemotron-H checkpoints carry X.scale only on NVFP4 tensors).</summary>
+        Nvfp4Scaled,
+        /// <summary>CPU twin of <see cref="Nvfp4Scaled"/>: the same dequantized values stored F32 with the same scales (no activation rounding on the CPU).</summary>
+        Nvfp4AsF32Scaled,
+    }
+
+    /// <summary>The SSM projection storage of this fixture.</summary>
+    public SsmStorage Ssm { get; }
+
+    /// <summary>The fixture whose CPU run is the F32-activation reference of this one on a GPU F32 arm (F32 banks; NVFP4 SSM projections as their F32 values).</summary>
+    public SsmStorage CpuTwinSsm => Ssm == SsmStorage.Nvfp4Scaled ? SsmStorage.Nvfp4AsF32Scaled : Ssm;
+
+    private readonly Dictionary<(int Layer, string Proj), (nint Ptr, QuantizationType Qt, float Scale, int In, int Out)> _ssmProj = new();
+    private readonly Dictionary<int, float[]> _norms = new();
+
+    /// <summary>
+    /// Default seed per SSM storage, each chosen by a CPU scan (seeds 1..200) for expert coverage and router gaps &gt;= <see cref="MinRouterGap"/> on the fixture AND its
+    /// F32-activation twin, for the base and every cross-check adapter: F32Scaled 112 (worst gap 0.0076), Nvfp4Scaled / its twin 27 (0.0080), F32Unscaled 62 (0.0093).
+    /// The storage changes the model, so one seed does not serve all three.
+    /// </summary>
+    public static int DefaultSeedFor(SsmStorage ssm) => ssm switch
+    {
+        SsmStorage.Nvfp4Scaled or SsmStorage.Nvfp4AsF32Scaled => 27,
+        SsmStorage.F32Unscaled => 62,
+        _ => DefaultSeed,
+    };
+
+    public NemotronHLoraGpuFixture(int? seed = null, bool f32Banks = false, SsmStorage ssm = SsmStorage.F32Scaled)
+    {
+        Seed = seed ?? DefaultSeedFor(ssm);
         F32Banks = f32Banks;
+        Ssm = ssm;
         Config = new ModelConfig
         {
             Architecture = Architecture.NemotronHMoe, VocabSize = Vocab, HiddenSize = Hidden, IntermediateSize = FfnInter, NumLayers = Kinds.Length,
@@ -104,22 +139,11 @@ internal sealed unsafe class NemotronHLoraGpuFixture : IDisposable
             switch (Kinds[l])
             {
                 case HybridLayerKind.Ssm:
-                    {
-                        var a = new float[NHead];
-                        for (int i = 0; i < a.Length; i++) a[i] = -(0.05f + 0.1f * (float)new Random((int)StableSeed(seed, "a", l * 10 + i)).NextDouble());
-                        Layers[l] = new NemotronHLayerWeights
-                        {
-                            AttnNormWeight = norm,
-                            Ssm = new NemotronHSsmWeights
-                            {
-                                InWeight = Mat(l, "in_proj", InProj * Hidden, 0.2f), InQuantType = QuantizationType.F32, InInputDim = Hidden, InOutputDim = InProj, InScale = InScale,
-                                Conv1dWeight = Rnd("conv", l, DConv * (DInner + 2 * NGroup * DState), 0.3f, 0f), Conv1dBias = Rnd("convb", l, DInner + 2 * NGroup * DState, 0.1f, 0f),
-                                A = a, D = Rnd("d", l, NHead, 0.1f, 0f), DtBias = Rnd("dtb", l, NHead, 0.1f, 0f), NormWeight = Rnd("ssmnorm", l, DInner, 0.05f, 1f),
-                                OutWeight = Mat(l, "out_proj", Hidden * DInner, 0.05f), OutQuantType = QuantizationType.F32, OutInputDim = DInner, OutOutputDim = Hidden, OutScale = OutScale,
-                            },
-                        };
-                        break;
-                    }
+                    _norms[l] = norm;
+                    SsmProjection(l, "in_proj", Hidden, InProj, 0.2f, InScale, 5);
+                    SsmProjection(l, "out_proj", DInner, Hidden, 0.05f, OutScale, 7);
+                    Layers[l] = BuildSsmLayer(l);
+                    break;
                 case HybridLayerKind.Attention:
                     Layers[l] = new NemotronHLayerWeights
                     {
@@ -179,6 +203,86 @@ internal sealed unsafe class NemotronHLoraGpuFixture : IDisposable
     public void Dispose() { foreach (nint p in _allocs) NativeMemory.AlignedFree((void*)p); _allocs.Clear(); }
 
     // ───────────────────────────── construction ─────────────────────────────
+
+    /// <summary>
+    /// One Mamba2 projection in this fixture's <see cref="Ssm"/> storage. The NVFP4 form is the F32 matrix rounded to the nearest E2M1 code times a fixed
+    /// sub-block scale <c>2^-dExp</c> (exact in UE4M3), so its dequantized values are known exactly and the <see cref="SsmStorage.Nvfp4AsF32Scaled"/> twin holds them.
+    /// </summary>
+    private void SsmProjection(int l, string proj, int inDim, int outDim, float amp, float scale, int dExp)
+    {
+        bool scaled = Ssm != SsmStorage.F32Unscaled;
+        float s = scaled ? scale : 1f;
+        if (Ssm is SsmStorage.F32Scaled or SsmStorage.F32Unscaled)
+        {
+            _ssmProj[(l, proj)] = (Mat(l, proj, inDim * outDim, amp), QuantizationType.F32, s, inDim, outDim);
+            return;
+        }
+        byte[] q = Nvfp4Nearest(Rnd(proj, l, inDim * outDim, amp, 0f), dExp);
+        var deq = new float[inDim * outDim];
+        fixed (byte* p = q) Dequantize.ToFloat32((nint)p, deq.Length, QuantizationType.NVFP4, deq);
+        if (Ssm == SsmStorage.Nvfp4AsF32Scaled)
+        {
+            nint f = Native(deq);
+            Mats[(l, proj)] = f;
+            _ssmProj[(l, proj)] = (f, QuantizationType.F32, s, inDim, outDim);
+            return;
+        }
+        nint b = (nint)NativeMemory.AlignedAlloc((nuint)q.Length, 64);
+        _allocs.Add(b);
+        q.CopyTo(new Span<byte>((void*)b, q.Length));
+        _ssmProj[(l, proj)] = (b, QuantizationType.NVFP4, s, inDim, outDim);
+    }
+
+    /// <summary>NVFP4 blocks (4 UE4M3 sub-block scales + 32 nibble bytes per 64) of <paramref name="w"/>: every sub-block scale is <c>2^-dExp</c>, each element the nearest code.</summary>
+    private static byte[] Nvfp4Nearest(float[] w, int dExp)
+    {
+        byte sb = (byte)((8 - dExp) << 3);   // UE4M3 (exp 8 - dExp, mantissa 0) halved by the format = 2^-dExp
+        var table = new float[16];
+        var probe = new byte[36];
+        var y = new float[64];
+        for (int c = 0; c < 16; c++)
+        {
+            for (int k = 0; k < 4; k++) probe[k] = sb;
+            for (int k = 4; k < 36; k++) probe[k] = (byte)(c | (c << 4));
+            fixed (byte* p = probe) Dequantize.ToFloat32((nint)p, 64, QuantizationType.NVFP4, y);
+            table[c] = y[0];
+        }
+        if (table.Max() <= 0 || table.Min() >= 0) throw new InvalidOperationException($"NVFP4 probe failed (scale byte 0x{sb:X2})");
+        var q = new byte[w.Length / 64 * 36];
+        for (int blk = 0; blk < w.Length / 64; blk++)
+        {
+            for (int k = 0; k < 4; k++) q[blk * 36 + k] = sb;
+            for (int s = 0; s < 4; s++)
+                for (int j = 0; j < 16; j++)
+                {
+                    float v = w[blk * 64 + 16 * s + j];
+                    int best = 0;
+                    for (int c = 1; c < 16; c++) if (MathF.Abs(table[c] - v) < MathF.Abs(table[best] - v)) best = c;
+                    int at = blk * 36 + 4 + 8 * s + (j & 7);
+                    q[at] |= (byte)(j < 8 ? best : best << 4);
+                }
+        }
+        return q;
+    }
+
+    private NemotronHLayerWeights BuildSsmLayer(int l)
+    {
+        var a = new float[NHead];
+        for (int i = 0; i < a.Length; i++) a[i] = -(0.05f + 0.1f * (float)new Random((int)StableSeed(Seed, "a", l * 10 + i)).NextDouble());
+        var pin = _ssmProj[(l, "in_proj")];
+        var pout = _ssmProj[(l, "out_proj")];
+        return new NemotronHLayerWeights
+        {
+            AttnNormWeight = _norms[l],
+            Ssm = new NemotronHSsmWeights
+            {
+                InWeight = pin.Ptr, InQuantType = pin.Qt, InInputDim = pin.In, InOutputDim = pin.Out, InScale = pin.Scale,
+                Conv1dWeight = Rnd("conv", l, DConv * (DInner + 2 * NGroup * DState), 0.3f, 0f), Conv1dBias = Rnd("convb", l, DInner + 2 * NGroup * DState, 0.1f, 0f),
+                A = a, D = Rnd("d", l, NHead, 0.1f, 0f), DtBias = Rnd("dtb", l, NHead, 0.1f, 0f), NormWeight = Rnd("ssmnorm", l, DInner, 0.05f, 1f),
+                OutWeight = pout.Ptr, OutQuantType = pout.Qt, OutInputDim = pout.In, OutOutputDim = pout.Out, OutScale = pout.Scale,
+            },
+        };
+    }
 
     /// <summary>FNV-1a over the name, the seed and a salt: nothing depends on <c>HashCode</c>.</summary>
     public static uint StableSeed(int seed, string name, int salt = 0)
@@ -363,7 +467,24 @@ internal sealed unsafe class NemotronHLoraGpuFixture : IDisposable
                 continue;
             }
 
-            float div = proj == "in_proj" ? InScale : proj == "out_proj" ? OutScale : 1f;
+            if (proj is "in_proj" or "out_proj" && Ssm is SsmStorage.Nvfp4Scaled or SsmStorage.Nvfp4AsF32Scaled)
+            {
+                // A scaled NVFP4 projection cannot hold W + dW / scale: the merged model stores the effective matrix scale * deq(W) + dW in F32 with scale 1
+                // (accepted by every loader). The CPU twin takes the same path, so the CPU validates this merge.
+                var sp = _ssmProj[(l, proj)];
+                var deq = new float[sp.In * sp.Out];
+                if (sp.Qt == QuantizationType.F32) new ReadOnlySpan<float>((void*)sp.Ptr, deq.Length).CopyTo(deq);
+                else Dequantize.ToFloat32(sp.Ptr, deq.Length, sp.Qt, deq);
+                for (int o = 0; o < sp.Out; o++)
+                    for (int i = 0; i < sp.In; i++)
+                        deq[o * sp.In + i] = (float)(sp.Scale * (double)deq[o * sp.In + i] + Delta(o, i));
+                nint f = Native(deq);
+                Mats[(l, proj)] = f;
+                _ssmProj[(l, proj)] = (f, QuantizationType.F32, 1f, sp.In, sp.Out);
+                Layers[l] = BuildSsmLayer(l);
+                continue;
+            }
+            float div = proj is "in_proj" or "out_proj" ? _ssmProj[(l, proj)].Scale : 1f;
             float* W = (float*)Mats[(l, proj)];
             for (int o = 0; o < w.OutputDim; o++)
                 for (int i = 0; i < w.InputDim; i++)

@@ -445,6 +445,16 @@ internal sealed class VulkanNemotronHWeights : IDisposable
     /// Refuses a per-tensor output scale on a projection whose device storage has no kernel that applies
     /// it — only the NVFP4 matmul takes one (#1038).
     /// </summary>
+    /// <summary>
+    /// The load-time check of one Mamba2 layer's per-tensor scales (#1038): only the NVFP4 kernel multiplies by a per-tensor X.scale, so a scale on any other
+    /// device storage would run unscaled. Checked before anything is allocated; internal so test fixtures run the loader's own predicate on the CPU.
+    /// </summary>
+    internal static void ValidateSsmScales(NemotronHSsmWeights ssmW)
+    {
+        ThrowIfScaleUnsupported("ssm_in", ssmW.InScale, DeviceQuantTypeFor(ssmW.InQuantType, ssmW.InInputDim));
+        ThrowIfScaleUnsupported("ssm_out", ssmW.OutScale, DeviceQuantTypeFor(ssmW.OutQuantType, ssmW.OutInputDim));
+    }
+
     internal static void ThrowIfScaleUnsupported(string what, float scale, QuantizationType deviceQt)
     {
         if (scale != 1.0f && deviceQt != QuantizationType.NVFP4)
@@ -655,10 +665,7 @@ internal sealed class VulkanNemotronHWeights : IDisposable
         VulkanDevice device, VulkanStagingBuffer staging, VulkanWeightArena arena,
         NemotronHSsmWeights ssmW, out long uploadedBytes)
     {
-        // #1038: only the NVFP4 kernel multiplies by a per-tensor X.scale; a scale on any other device
-        // storage would run unscaled. Checked before anything is allocated.
-        ThrowIfScaleUnsupported("ssm_in", ssmW.InScale, DeviceQuantTypeFor(ssmW.InQuantType, ssmW.InInputDim));
-        ThrowIfScaleUnsupported("ssm_out", ssmW.OutScale, DeviceQuantTypeFor(ssmW.OutQuantType, ssmW.OutInputDim));
+        ValidateSsmScales(ssmW);
         uploadedBytes = 0;
         var inBuf = UploadProjectionMatrix(device, staging, arena,
             ssmW.InWeight, ssmW.InQuantType, ssmW.InOutputDim, ssmW.InInputDim,
