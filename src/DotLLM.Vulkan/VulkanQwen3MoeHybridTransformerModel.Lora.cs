@@ -176,7 +176,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)
             if (!Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _)) tokenSites++;
         // One set per packed expert BUFFER: one per (layer, projection) unless a group exceeds maxStorageBufferRange (#2143).
-        int expertBuffers = VulkanLoraAdapter.CountPackedBuffers(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), _device.MaxStorageBufferRange);
+        int expertBuffers = VulkanLoraAdapter.CountPackedBuffers(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), VulkanLoraAdapter.PackedRange(_device));
         if (tokenSites > DescriptorSetCache.Capacity || expertBuffers > DescriptorSetCache.Capacity)
             throw new LoraNotSupportedException($"LoRA '{adapter.Name}': {tokenSites} token-level sites and {expertBuffers} packed expert buffers exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; the adapter is refused rather than failing mid-forward.");
         var moe = Config.Moe!;

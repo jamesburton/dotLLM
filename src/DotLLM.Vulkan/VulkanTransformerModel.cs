@@ -112,7 +112,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         int tokenSites = 0;
         foreach (var (_, proj, _, _) in entries)
             if (!Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _)) tokenSites++;
-        int expertBuffers = VulkanLoraAdapter.CountPackedBuffers(adapter, VulkanLoraAdapter.FactorFormat.F32, _device.MaxStorageBufferRange);
+        int expertBuffers = VulkanLoraAdapter.CountPackedBuffers(adapter, VulkanLoraAdapter.FactorFormat.F32, VulkanLoraAdapter.PackedRange(_device));
         if (tokenSites > DescriptorSetCache.Capacity || expertBuffers > DescriptorSetCache.Capacity)
             throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': {tokenSites} token-level sites and {expertBuffers} packed expert buffers exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; the adapter is refused rather than failing mid-forward.");
         // After the per-site check, so an unsupported site is named precisely instead of failing as a generic mismatch; this covers the dense shapes.

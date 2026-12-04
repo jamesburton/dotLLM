@@ -57,13 +57,13 @@ public sealed class LoraAnyRankHarnessCpuTests(ITestOutputHelper output) : IDisp
     {
         using var fx = Fx.Build(5);
         using var adapter = Qwen3MoeHybridLoraAnyRankRoutingMarginTests.Adapter(rank);
-        using var padded = CudaLoraAnyRankTests.Pad(adapter, rank, 2 * rank);
+        using var padded = LoraRankArms.Pad(adapter, rank, 2 * rank);
         float[] baseRows = CudaLoraAnyRankTests.Cpu(fx, null), full = CudaLoraAnyRankTests.Cpu(fx, adapter), pad = CudaLoraAnyRankTests.Cpu(fx, padded);
         float effect = CudaLoraAnyRankTests.MaxDiff(baseRows, full), padDiff = CudaLoraAnyRankTests.MaxDiff(full, pad);
         string msg = $"rank {rank}: effect {effect:E3}, padded to {2 * rank} {padDiff:E3}";
         if (rank > 32)
         {
-            using var a32 = CudaLoraAnyRankTests.Truncate(adapter, rank, 32);
+            using var a32 = LoraRankArms.Truncate(adapter, rank, 32);
             float trunc = CudaLoraAnyRankTests.MaxDiff(full, CudaLoraAnyRankTests.Cpu(fx, a32));
             msg += $", rank-32 truncation {trunc:E3}";
             Assert.True(trunc > 0.05f * effect, msg);

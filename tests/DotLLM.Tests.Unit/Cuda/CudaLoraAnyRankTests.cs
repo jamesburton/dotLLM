@@ -10,6 +10,7 @@ using DotLLM.Engine.KvCache;
 using DotLLM.Models.Architectures;
 using DotLLM.Models.SafeTensors;
 using DotLLM.Tests.Unit.Models.Architectures;
+using DotLLM.Tests.Unit.Models.Lora;
 using DotLLM.Tests.Unit.Models.SafeTensors;
 using Xunit;
 using Fx = DotLLM.Tests.Unit.Models.Architectures.Qwen3MoeHybridLoraFixture;
@@ -267,36 +268,6 @@ public sealed unsafe class CudaLoraAnyRankTests : IDisposable
         return Rows(p);
     }
 
-    /// <summary>The first <paramref name="keep"/> ranks of <paramref name="full"/> with alpha / rank unchanged.</summary>
-    internal static LoraAdapter Truncate(LoraAdapter full, int rank, int keep)
-    {
-        var t = new LoraAdapter("trunc", keep, full.Alpha * keep / rank, ["fixture"]);
-        foreach (var (layer, proj, _, w) in full.EnumerateWeights()!)
-        {
-            nint b = LoraAdapter.AllocAligned((long)keep * w.InputDim), a = LoraAdapter.AllocAligned((long)w.OutputDim * keep);
-            for (int k = 0; k < keep; k++) for (int i = 0; i < w.InputDim; i++) ((float*)b)[k * w.InputDim + i] = ((float*)w.BHandle)[k * w.InputDim + i];
-            for (int m = 0; m < w.OutputDim; m++) for (int k = 0; k < keep; k++) ((float*)a)[m * keep + k] = ((float*)w.AHandle)[m * rank + k];
-            t.AddLayerWeights(layer, proj, new LoraLayerWeights(AHandle: a, BHandle: b, InputDim: w.InputDim, OutputDim: w.OutputDim));
-        }
-        return t;
-    }
-
-    /// <summary>The first <paramref name="rank"/> ranks of <paramref name="full"/> zero-padded to <paramref name="padTo"/> with alpha / rank unchanged (the padded ranks add exact zeros).</summary>
-    internal static LoraAdapter Pad(LoraAdapter full, int rank, int padTo)
-    {
-        var t = new LoraAdapter("pad", padTo, full.Alpha * padTo / rank, ["fixture"]);
-        foreach (var (layer, proj, _, w) in full.EnumerateWeights()!)
-        {
-            nint b = LoraAdapter.AllocAligned((long)padTo * w.InputDim), a = LoraAdapter.AllocAligned((long)w.OutputDim * padTo);
-            new Span<float>((float*)b, padTo * w.InputDim).Clear();
-            new Span<float>((float*)a, w.OutputDim * padTo).Clear();
-            for (int k = 0; k < rank; k++) for (int i = 0; i < w.InputDim; i++) ((float*)b)[k * w.InputDim + i] = ((float*)w.BHandle)[k * w.InputDim + i];
-            for (int m = 0; m < w.OutputDim; m++) for (int k = 0; k < rank; k++) ((float*)a)[m * padTo + k] = ((float*)w.AHandle)[m * rank + k];
-            t.AddLayerWeights(layer, proj, new LoraLayerWeights(AHandle: a, BHandle: b, InputDim: w.InputDim, OutputDim: w.OutputDim));
-        }
-        return t;
-    }
-
     /// <summary>
     /// qwen35moe CUDA host, every site (experts, router, shared gate, GDN, attention, shared expert) at any rank, against the CPU model. The adapter (<see cref="Qwen3MoeHybridLoraAnyRankRoutingMarginTests.Adapter"/>)
     /// is pinned to one whose expert selections survive +-3% of its scale on the CPU at every rank here, so a cross-backend difference is not an expert flip at a near-tie (the first RTX 3060 run's rank-128
@@ -313,7 +284,7 @@ public sealed unsafe class CudaLoraAnyRankTests : IDisposable
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         using var fx = Fx.Build(5);
         using var adapter = Qwen3MoeHybridLoraAnyRankRoutingMarginTests.Adapter(rank);
-        using var padded = Pad(adapter, rank, 2 * rank);
+        using var padded = LoraRankArms.Pad(adapter, rank, 2 * rank);
         float[] cpuBase = Cpu(fx, null), cpu = Cpu(fx, adapter);
         float effect = MaxDiff(cpuBase, cpu);
         Assert.True(effect > 4e-3f, $"rank {rank}: effect {effect:E2}");
@@ -322,7 +293,7 @@ public sealed unsafe class CudaLoraAnyRankTests : IDisposable
         string measured = $"rank {rank}: effect {effect:E3}, base CPU vs CUDA {baseDiff:E3}, CUDA vs CPU {cross:E3}, CUDA rank {rank} vs zero-padded to {2 * rank} {padDiff:E3}";
         if (rank > 32)
         {
-            using var a32 = Truncate(adapter, rank, 32);
+            using var a32 = LoraRankArms.Truncate(adapter, rank, 32);
             float truncCpu = MaxDiff(cpu, Cpu(fx, a32)), truncGpu = MaxDiff(gpu, Gpu(fx, ptx!, a32));
             measured += $", rank-32 truncation moves CPU {truncCpu:E3} / CUDA {truncGpu:E3}";
             Assert.True(truncCpu > 0.05f * effect, measured + " (the truncation barely changes the CPU logits)");

@@ -414,6 +414,51 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
     }
 
     /// <summary>
+    /// A zero-scale adapter runs the BASE forward (#2131 review): nothing is uploaded, no delta is dispatched and no fused route is bypassed, which is what makes it bit-identical on every route
+    /// (a dispatched zero delta turns -0 into +0, and a bypassed fused route is a different reduction). Sensitive control: with the early return disabled (<c>ZeroScaleRunsBase = false</c>, the
+    /// pre-fix behaviour) the same adapter dispatches deltas, so the counters can see the regression even where the logits happen to agree.
+    /// </summary>
+    [SkippableFact]
+    public void ZeroScale_RunsTheBaseForward_NoUploadNoDispatch()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var fx = Fx.Build(5);
+        using var zero = Fx.BuildAdapter("zero", Fx.AllSites(true).Concat(Fx.RoutingSites()), rank: 2, alpha: 0f);
+        long sites = -1, experts = -1, bypasses = -1, bytes = -1;
+        float[] b = Gpu(fx, spv, null, true);
+        float[] z = Gpu(fx, spv, zero, true, inspect: m => { sites = m.LoraSiteDispatches; experts = m.LoraExpertDispatches; bypasses = m.LoraFusedDecodeBypasses; bytes = m.LastLoraDeviceBytes; });
+        Assert.Equal(b.Select(BitConverter.SingleToInt32Bits), z.Select(BitConverter.SingleToInt32Bits));
+        Assert.Equal(0, sites);
+        Assert.Equal(0, experts);
+        Assert.Equal(0, bypasses);
+        Assert.Equal(0, bytes);
+        long mutantSites = 0;
+        Gpu(fx, spv, zero, true, configure: m => m.ZeroScaleRunsBase = false, inspect: m => mutantSites = m.LoraSiteDispatches + m.LoraExpertDispatches);
+        Assert.True(mutantSites > 0, "control: with the zero-scale early return disabled the adapter dispatched nothing, so this test could not see the regression");
+    }
+
+    /// <summary>
+    /// The zero-scale route on the single-command-buffer fused decode (#2131 review: the synthetic fixture only takes it with resident banks on some devices, so this skips elsewhere; the real-model
+    /// twin is <c>Qwen36ZeroScaleLoraFusedDecodeTests</c> in the integration suite): a zero-scale adapter keeps the fused decode (counter moves, no bypass) and is bit-identical to the base.
+    /// </summary>
+    [SkippableFact]
+    public void ZeroScale_KeepsTheFusedDecode_BitIdentical()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var fx = Fx.Build(5);
+        using var zero = Fx.BuildAdapter("zero", Fx.AllSites(true).Concat(Fx.RoutingSites()), rank: 2, alpha: 0f);
+        long fusedBase = 0, fusedZero = 0, bypass = -1, bypassMutant = 0;
+        float[] b = WithResidentMoe(() => Gpu(fx, spv, null, true, inspect: m => fusedBase = m.FusedDecodeForwards));
+        Skip.If(fusedBase == 0, "the synthetic MoE fixture does not take the fused decode path on this device");
+        float[] z = WithResidentMoe(() => Gpu(fx, spv, zero, true, inspect: m => { fusedZero = m.FusedDecodeForwards; bypass = m.LoraFusedDecodeBypasses; }));
+        Assert.Equal(fusedBase, fusedZero);
+        Assert.Equal(0, bypass);
+        Assert.Equal(b.Select(BitConverter.SingleToInt32Bits), z.Select(BitConverter.SingleToInt32Bits));
+        WithResidentMoe(() => Gpu(fx, spv, zero, true, configure: m => m.ZeroScaleRunsBase = false, inspect: m => bypassMutant = m.LoraFusedDecodeBypasses));
+        Assert.True(bypassMutant > 0, "control: without the zero-scale early return the fused decode is bypassed");
+    }
+
+    /// <summary>
     /// The single-token fused decode (one command buffer, no delta hooks) is bypassed while an adapter is active: the control run takes it (counter), the adapter run does not (bypass
     /// counter) and still matches the merged oracle. Skips when the synthetic fixture does not take the fused path on this device (as the tap test does).
     /// </summary>

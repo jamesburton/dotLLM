@@ -7,6 +7,7 @@ using DotLLM.Engine.KvCache;
 using DotLLM.Models.Architectures;
 using DotLLM.Models.SafeTensors;
 using DotLLM.Tests.Unit.Models.Architectures;
+using DotLLM.Tests.Unit.Models.Lora;
 using DotLLM.Tests.Unit.Models.SafeTensors;
 using DotLLM.Vulkan;
 using Xunit;
@@ -18,8 +19,9 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// <summary>
 /// No LoRA rank cap on any Vulkan host (#2143): the dense <see cref="VulkanTransformerModel"/> (token sites q/k/v/o AND the packed routed experts), the Qwen3.5 dense hybrid and the Qwen3.5 MoE
 /// hybrid, at ranks 1, 32, 33, 64 and 128 (and an odd 97), with the CPU model as the reference (the qwen35moe host against the adapter MERGED into an identical Vulkan model, the tight oracle of its
-/// own suite). Every adapter above rank 32 is also run TRUNCATED to its first 32 ranks on the CPU reference: that run must be clearly different, which is what a rank-32 mutant would produce, so the
-/// ranks above 32 are observable.
+/// own suite). Those cross-backend tolerances are noise-aware and cannot see one dropped rank, so every case also runs the SAME-BACKEND arms on the Vulkan host (#2143 review): the adapter
+/// zero-padded to twice its rank (alpha / rank kept) must equal the adapter to ~1e-6, and above rank 32 the rank-32 truncation must differ by far more than that, so a cap or a short tmp
+/// stride cannot pass. <c>LoraAnyRankHarnessCpuTests</c> runs the same arms on the CPU reference.
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection("VulkanKernels")]
@@ -37,9 +39,9 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
         try { Directory.Delete(_scratch, true); } catch { /* best-effort */ }
     }
 
-    private static float Hash(int seed, long i) => MathF.Sin(0.61803398875f * (i + 1) + seed * 0.37f);
-    private static unsafe float[] Copy(ITensor t) { int n = checked((int)t.Shape.ElementCount); var f = new float[n]; new ReadOnlySpan<float>((void*)t.DataPointer, n).CopyTo(f); return f; }
-    private static float MaxDiff(float[] a, float[] b)
+    internal static float Hash(int seed, long i) => MathF.Sin(0.61803398875f * (i + 1) + seed * 0.37f);
+    internal static unsafe float[] Copy(ITensor t) { int n = checked((int)t.Shape.ElementCount); var f = new float[n]; new ReadOnlySpan<float>((void*)t.DataPointer, n).CopyTo(f); return f; }
+    internal static float MaxDiff(float[] a, float[] b)
     {
         Assert.Equal(a.Length, b.Length);
         float m = 0;
@@ -48,9 +50,9 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
     }
 
     /// <summary>Host factors of one site: B [rank, in], A [out, rank] row-major, F16-representable (what the Vulkan model stores by default).</summary>
-    private sealed record SiteF(int Layer, string Proj, int In, int Out, float[] B, float[] A);
+    internal sealed record SiteF(int Layer, string Proj, int In, int Out, float[] B, float[] A);
 
-    private static List<SiteF> MakeSites(IEnumerable<(int Layer, string Proj, int In, int Out)> sites, int rank, int seed, float amp)
+    internal static List<SiteF> MakeSites(IEnumerable<(int Layer, string Proj, int In, int Out)> sites, int rank, int seed, float amp)
     {
         var list = new List<SiteF>();
         foreach (var (layer, proj, inD, outD) in sites)
@@ -63,25 +65,47 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
         return list;
     }
 
-    private static LoraAdapter ToAdapter(string name, IReadOnlyList<SiteF> sites, int rank, float alpha, int keep = int.MaxValue)
+    /// <summary>
+    /// The adapter over <paramref name="sites"/> (rank <paramref name="rank"/>, alpha <paramref name="alpha"/>): its first <paramref name="keep"/> ranks (a truncation) zero-padded to
+    /// <paramref name="padTo"/> stored ranks (0 = none). Alpha is scaled with the stored rank, so alpha / rank (the scale) is the same in every arm.
+    /// </summary>
+    internal static LoraAdapter ToAdapter(string name, IReadOnlyList<SiteF> sites, int rank, float alpha, int keep = int.MaxValue, int padTo = 0)
     {
-        int r = Math.Min(rank, keep);
-        var adapter = new LoraAdapter(name, r, alpha, ["fixture"]);
+        int live = Math.Min(rank, keep), r = Math.Max(live, padTo);
+        var adapter = new LoraAdapter(name, r, alpha * r / rank, ["fixture"]);
         foreach (var s in sites)
         {
             nint b = LoraAdapter.AllocAligned((long)r * s.In), a = LoraAdapter.AllocAligned((long)s.Out * r);
-            for (int k = 0; k < r; k++) for (int i = 0; i < s.In; i++) ((float*)b)[k * s.In + i] = s.B[k * s.In + i];      // the first r rows of B
-            for (int m = 0; m < s.Out; m++) for (int k = 0; k < r; k++) ((float*)a)[m * r + k] = s.A[m * rank + k];       // the first r columns of A
+            for (int k = 0; k < r; k++) for (int i = 0; i < s.In; i++) ((float*)b)[k * s.In + i] = k < live ? s.B[k * s.In + i] : 0f;   // the first rows of B, then zero rows
+            for (int m = 0; m < s.Out; m++) for (int k = 0; k < r; k++) ((float*)a)[m * r + k] = k < live ? s.A[m * rank + k] : 0f;       // the first columns of A, then zero columns
             adapter.AddLayerWeights(s.Layer, s.Proj, new LoraLayerWeights(AHandle: a, BHandle: b, InputDim: s.In, OutputDim: s.Out));
         }
         return adapter;
     }
 
+    /// <summary>
+    /// The same-backend check (#2143 review): the adapter zero-padded to twice its rank must give the adapter's own logits (to ~1e-6: the padded terms are exact zeros on every kernel), and
+    /// above rank 32 its rank-32 truncation must differ by far more than that. Cross-backend tolerances are noise-aware and cannot see one dropped rank; this can.
+    /// </summary>
+    private static string AssertSameBackendArms(int rank, float[] full, float[] padded, float[]? truncated32, string who)
+    {
+        float padDiff = MaxDiff(full, padded);
+        string m = $"{who} rank {rank}: same-backend padded-to-{2 * rank} {padDiff:E3}";
+        if (truncated32 is not null)
+        {
+            float trunc = MaxDiff(full, truncated32);
+            m += $", rank-32 truncation {trunc:E3}";
+            Assert.True(trunc > 50f * Math.Max(padDiff, 1e-6f), m + " (the truncation is not clearly different: a rank cap would pass)");
+        }
+        Assert.True(padDiff <= 1e-5f, m + " (zero-padding the rank changed the result)");
+        return m;
+    }
+
     // ───────────────────────── dense host: Mixtral-convention MoE (token sites + packed experts) ─────────────────────────
 
-    private const int H = 16, Layers = 2, Heads = 2, HD = 8, V = 8, Inter = 24, E = 4, TopK = 2;
+    internal const int H = 16, Layers = 2, Heads = 2, HD = 8, V = 8, Inter = 24, E = 4, TopK = 2;
 
-    private static ModelConfig MixtralConfig() => new()
+    internal static ModelConfig MixtralConfig() => new()
     {
         Architecture = Architecture.Mixtral, VocabSize = V, HiddenSize = H, IntermediateSize = Inter, NumLayers = Layers, NumAttentionHeads = Heads, NumKvHeads = Heads, HeadDim = HD,
         MaxSequenceLength = 16, AttentionType = AttentionType.GQA, PositionEncodingType = PositionEncodingType.RoPE,
@@ -89,9 +113,11 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
         NormEpsilon = 1e-5f, TiedEmbeddings = false, Moe = new MoeConfig { NumExperts = E, NumExpertsPerTok = TopK, MoeIntermediateSize = Inter }, ChatTemplate = null,
     };
 
-    private string WriteMixtral()
+    private string WriteMixtral() => WriteMixtral(_scratch);
+
+    internal static string WriteMixtral(string dir)
     {
-        string path = Path.Combine(_scratch, "mixtral.safetensors");
+        string path = Path.Combine(dir, $"mixtral-{Guid.NewGuid():N}.safetensors");
         var b = new SafetensorsFixtureBuilder();
         void Add(string name, int[] shape, float amp, int seed, float center = 0f, float jitter = 0f)
         {
@@ -124,7 +150,7 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
         return path;
     }
 
-    private static IEnumerable<(int, string, int, int)> DenseSites()
+    internal static IEnumerable<(int, string, int, int)> DenseSites()
     {
         for (int l = 0; l < Layers; l++)
         {
@@ -136,7 +162,24 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
         }
     }
 
-    /// <summary>The dense Vulkan host (q/k/v/o through the fused token-site kernel, every expert through the packed kernel) equals the CPU model at every rank, and rank 33+ is not a rank-32 run.</summary>
+    internal static readonly int[] DenseIds = [0, 1, 2, 3, 4, 5, 6, 7, 1, 3, 5, 7];
+
+    /// <summary>The dense host fixture's adapter sites at <paramref name="rank"/> (amp ~ r^-1/4 keeps the weight delta ~ amp^2 sqrt(r) rank-independent).</summary>
+    internal static List<SiteF> DenseAdapterSites(int rank) => MakeSites(DenseSites(), rank, seed: 2143, amp: 0.35f / MathF.Pow(rank, 0.25f));
+
+    /// <summary>The CPU dense host's LAST row for <paramref name="adapter"/> (the Vulkan dense host returns the last row only).</summary>
+    internal static float[] CpuDenseLastRow(string path, ILoraAdapter? adapter)
+    {
+        using var sf = SafetensorsFile.Open(path);
+        using var m = TransformerModel.LoadFromSafetensors(sf, MixtralConfig());
+        using ITensor t = m.Forward(DenseIds, Enumerable.Range(0, DenseIds.Length).ToArray(), -1, null, adapter);
+        return Copy(t)[^V..];
+    }
+
+    /// <summary>
+    /// The dense Vulkan host (q/k/v/o through the fused token-site kernel, every expert through the packed kernel) equals the CPU model at every rank (cross-backend, noise-aware), and on the
+    /// Vulkan host itself the zero-padded adapter equals the adapter while its rank-32 truncation does not (same-backend, sharp).
+    /// </summary>
     [SkippableTheory]
     [MemberData(nameof(RankCases))]
     public void DenseHost_TokenSitesAndPackedExperts_AnyRank_MatchTheCpuModel(int rank)
@@ -144,41 +187,74 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         string path = WriteMixtral();
         var cfg = MixtralConfig();
-        int[] ids = [0, 1, 2, 3, 4, 5, 6, 7, 1, 3, 5, 7], pos = Enumerable.Range(0, ids.Length).ToArray();
-        var sites = MakeSites(DenseSites(), rank, seed: 2143, amp: 0.35f / MathF.Pow(rank, 0.25f));   // amp ~ r^-1/4 keeps the weight delta ~ amp^2 sqrt(r) rank-independent
+        int[] ids = DenseIds, pos = Enumerable.Range(0, ids.Length).ToArray();
+        var sites = DenseAdapterSites(rank);
         float alpha = 2f * rank;   // scale 2 at every rank
 
-        float[] cpuBase, cpu, cpu32 = [], vkBase, vk;
-        using (var sf = SafetensorsFile.Open(path))
-        using (var m = TransformerModel.LoadFromSafetensors(sf, cfg))
-        {
-            using var ad = ToAdapter("r", sites, rank, alpha);
-            using (ITensor t = m.Forward(ids, pos, -1, null, null)) cpuBase = Copy(t);
-            using (ITensor t = m.Forward(ids, pos, -1, null, ad)) cpu = Copy(t);
-            if (rank > 32) { using var ad32 = ToAdapter("r32", sites, rank, alpha, keep: 32); using ITensor t = m.Forward(ids, pos, -1, null, ad32); cpu32 = Copy(t); }
-        }
+        using var ad = ToAdapter("r", sites, rank, alpha);
+        using var adPad = ToAdapter("pad", sites, rank, alpha, padTo: 2 * rank);
+        using var ad32 = rank > 32 ? ToAdapter("r32", sites, rank, alpha, keep: 32) : null;
+        float[] cpuBase = CpuDenseLastRow(path, null), cpu = CpuDenseLastRow(path, ad);
+        float[] vkBase, vk, vkPad, vk32 = [];
         using (var sf = SafetensorsFile.Open(path))
         using (var m = VulkanTransformerModel.LoadFromSafetensors(sf, cfg, spv))
         {
-            using var ad = ToAdapter("r", sites, rank, alpha);
             using (ITensor t = m.Forward(ids, pos, -1, null, null)) vkBase = Copy(t);
             using (ITensor t = m.Forward(ids, pos, -1, null, ad)) vk = Copy(t);
+            using (ITensor t = m.Forward(ids, pos, -1, null, adPad)) vkPad = Copy(t);
+            if (ad32 is not null) { using ITensor t = m.Forward(ids, pos, -1, null, ad32); vk32 = Copy(t); }
         }
-        // The Vulkan dense host returns the last row only: compare the CPU model's last row.
-        cpuBase = cpuBase[^V..]; cpu = cpu[^V..]; if (cpu32.Length > 0) cpu32 = cpu32[^V..];
+        Assert.Equal(V, vk.Length);   // the Vulkan dense host returns the last row only
         float effect = MaxDiff(cpuBase, cpu);
         Assert.True(effect > 0.02f, $"rank {rank}: the adapter barely moves the CPU logits ({effect:E2})");
-        float tol = 5e-3f + 0.005f * effect;   // F32 kernels on both sides: the tolerance must stay below what dropping a SINGLE rank (rank 33) does
-        if (rank > 32) Assert.True(MaxDiff(cpu, cpu32) > 1.2f * tol, $"rank {rank}: a rank-32 truncation moves the logits by only {MaxDiff(cpu, cpu32):E2} (tol {tol:E2}, effect {effect:E2}); the case cannot see a cap");
-        Assert.True(MaxDiff(cpuBase, vkBase) < 5e-3f, $"base models disagree by {MaxDiff(cpuBase, vkBase):E2}");
-        Assert.True(MaxDiff(cpu, vk) < tol, $"rank {rank}: Vulkan vs CPU adapter {MaxDiff(cpu, vk):E2} (tol {tol:E2}, effect {effect:E2})");
+        string same = AssertSameBackendArms(rank, vk, vkPad, ad32 is null ? null : vk32, "Vulkan dense host");
+        float tol = 5e-3f + 0.005f * effect;
+        string m2 = $"{same}; base CPU vs Vulkan {MaxDiff(cpuBase, vkBase):E3}; adapter CPU vs Vulkan {MaxDiff(cpu, vk):E3} (tol {tol:E2}, effect {effect:E3})";
+        Console.WriteLine(m2);
+        Assert.True(MaxDiff(cpuBase, vkBase) < 5e-3f, m2);
+        Assert.True(MaxDiff(cpu, vk) < tol, m2);
+    }
+
+    /// <summary>
+    /// A packed expert group split across several buffers (#2143: a group past <c>maxStorageBufferRange</c>; forced here with <see cref="VulkanLoraAdapter.PackedRangeOverride"/> to one expert per
+    /// buffer) gives the same logits, bit for bit, as one buffer per group (each routed row is touched by exactly one dispatch), with one dispatch per buffer.
+    /// </summary>
+    [SkippableFact]
+    public void DenseHost_PackedExpertsSplitAcrossBuffers_IsBitIdentical()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        const int rank = 33;
+        string path = WriteMixtral();
+        var cfg = MixtralConfig();
+        int[] ids = DenseIds, pos = Enumerable.Range(0, ids.Length).ToArray();
+        var sites = DenseAdapterSites(rank);
+        (float[] Logits, long Dispatches) Run(ulong? range)
+        {
+            using var ad = ToAdapter("r", sites, rank, 2f * rank);   // a fresh adapter per run: the upload (and its split) is cached per adapter instance
+            using var sf = SafetensorsFile.Open(path);
+            using var m = VulkanTransformerModel.LoadFromSafetensors(sf, cfg, spv);
+            VulkanLoraAdapter.PackedRangeOverride = range;
+            try
+            {
+                using ITensor t = m.Forward(ids, pos, -1, null, ad);
+                return (Copy(t), m.LoraExpertDispatches);
+            }
+            finally { VulkanLoraAdapter.PackedRangeOverride = null; }
+        }
+        var whole = Run(null);
+        ulong oneExpert = (ulong)(Math.Max((long)rank * H, (long)Inter * rank) * sizeof(float)) + 4;   // F32 factors on the dense host: exactly one expert per buffer
+        var split = Run(oneExpert);
+        Console.WriteLine($"packed split: dispatches {whole.Dispatches} -> {split.Dispatches}, max diff {MaxDiff(whole.Logits, split.Logits):E3}");
+        Assert.Equal(whole.Dispatches * E, split.Dispatches);
+        Assert.Equal(whole.Logits.Select(BitConverter.SingleToInt32Bits), split.Logits.Select(BitConverter.SingleToInt32Bits));
     }
 
     // ───────────────────────── Qwen3.5 dense hybrid (Bonsai) vs the CPU dense hybrid ─────────────────────────
 
-    private const int HybridHidden = 256, HybridVocab = 8, HybridKvHeads = 2, HybridHeadDim = 64, HybridMaxSeq = 16;
+    internal const int HybridHidden = 256, HybridVocab = 8, HybridKvHeads = 2, HybridHeadDim = 64, HybridMaxSeq = 16;
+    internal static readonly int[] HybridIds = [3, 1, 4], HybridPos = [0, 1, 2];
 
-    private static IEnumerable<(int, string, int, int)> HybridSites(VulkanHybridLegacyQuantForwardTests.LegacyQuantFixture fx)
+    internal static IEnumerable<(int, string, int, int)> HybridSites(VulkanHybridLegacyQuantForwardTests.LegacyQuantFixture fx)
     {
         for (int l = 0; l < fx.DenseLayers.Length; l++)
         {
@@ -198,9 +274,22 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
         }
     }
 
+    /// <summary>The dense hybrid fixture's adapter sites at <paramref name="rank"/>.</summary>
+    internal static List<SiteF> HybridAdapterSites(VulkanHybridLegacyQuantForwardTests.LegacyQuantFixture fx, int rank) => MakeSites(HybridSites(fx), rank, seed: 31, amp: 0.12f / MathF.Pow(rank, 0.25f));
+
+    /// <summary>The CPU dense hybrid (Q4_0 projections) on the fixture.</summary>
+    internal static float[] CpuHybrid(VulkanHybridLegacyQuantForwardTests.LegacyQuantFixture fx, ILoraAdapter? ad)
+    {
+        using var m = Qwen3HybridDenseTransformerModel.BuildFromPrebuiltWeights(fx.DenseConfig, fx.DenseLayers, fx.OutputNormWeight, fx.TokenEmbedPtr, QuantizationType.F32,
+            fx.OutputWeightPtr, QuantizationType.Q4_0, HybridVocab, HybridHidden);
+        using var kv = new SimpleKvCache(m.AttentionLayerCount, HybridKvHeads, HybridHeadDim, HybridMaxSeq);
+        using ITensor t = m.Forward(HybridIds, HybridPos, -1, kv, ad);
+        return Copy(t);
+    }
+
     /// <summary>
-    /// The Vulkan dense hybrid vs the CPU dense hybrid on Q4_0 projections. The two backends differ in base-model kernel arithmetic (activation quantisation), so the ADAPTER's effect
-    /// (adapted minus base, per backend) is compared, not the raw logits.
+    /// The Vulkan dense hybrid vs the CPU dense hybrid on Q4_0 projections: the two bases are measured against each other (asserted and printed: the cross-backend tolerance assumes they
+    /// differ by kernel arithmetic only), the ADAPTER's effect (adapted minus base, per backend) is compared across backends, and the same-backend padded / truncated arms are checked on Vulkan.
     /// </summary>
     [SkippableTheory]
     [MemberData(nameof(RankCases))]
@@ -209,48 +298,33 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         Skip.If(!VulkanQwen3MoeMoeUpload.Q4_0NativeEnabled, "DOTLLM_VK_Q4_0_NATIVE=0");
         using var fx = VulkanHybridLegacyQuantForwardTests.LegacyQuantFixture.Build(seed: 2143, QuantizationType.Q4_0);
-        var sites = MakeSites(HybridSites(fx), rank, seed: 31, amp: 0.12f / MathF.Pow(rank, 0.25f));
+        var sites = HybridAdapterSites(fx, rank);
         float alpha = 2f * rank;
-        int[] ids = [3, 1, 4], pos = [0, 1, 2];
 
-        float[] Cpu(ILoraAdapter? ad)
-        {
-            using var m = Qwen3HybridDenseTransformerModel.BuildFromPrebuiltWeights(fx.DenseConfig, fx.DenseLayers, fx.OutputNormWeight, fx.TokenEmbedPtr, QuantizationType.F32,
-                fx.OutputWeightPtr, QuantizationType.Q4_0, HybridVocab, HybridHidden);
-            using var kv = new SimpleKvCache(m.AttentionLayerCount, HybridKvHeads, HybridHeadDim, HybridMaxSeq);
-            using ITensor t = m.Forward(ids, pos, -1, kv, ad);
-            return Copy(t);
-        }
         float[] Vk(ILoraAdapter? ad)
         {
             using var device = VulkanDevice.Create();
             using var m = VulkanQwen3HybridDenseTransformerModel.BuildFromPrebuiltWeights(device, fx.DenseConfig, fx.DenseLayers, fx.OutputNormWeight, fx.OutputWeightPtr, QuantizationType.Q4_0,
                 HybridVocab, HybridHidden, fx.TokenEmbedPtr, QuantizationType.F32, spv);
             using var kv = m.CreateKvCache(HybridMaxSeq);
-            using ITensor t = m.Forward(ids, pos, -1, kv, ad);
+            using ITensor t = m.Forward(HybridIds, HybridPos, -1, kv, ad);
             return Copy(t);
         }
         using var adapter = ToAdapter("r", sites, rank, alpha);
-        float[] cpuBase = Cpu(null), cpuAd = Cpu(adapter), vkBase = Vk(null), vkAd = Vk(adapter);
+        using var adPad = ToAdapter("pad", sites, rank, alpha, padTo: 2 * rank);
+        using var ad32 = rank > 32 ? ToAdapter("r32", sites, rank, alpha, keep: 32) : null;
+        float[] cpuBase = CpuHybrid(fx, null), cpuAd = CpuHybrid(fx, adapter), vkBase = Vk(null), vkAd = Vk(adapter), vkPad = Vk(adPad);
+        float[]? vk32 = ad32 is null ? null : Vk(ad32);
         float[] eCpu = cpuAd.Zip(cpuBase, (a, b) => a - b).ToArray(), eVk = vkAd.Zip(vkBase, (a, b) => a - b).ToArray();
-        float effect = eCpu.Max(MathF.Abs);
+        float effect = eCpu.Max(MathF.Abs), baseDiff = MaxDiff(cpuBase, vkBase), baseMax = cpuBase.Max(MathF.Abs);
         Assert.True(effect > 0.02f, $"rank {rank}: the adapter barely moves the CPU logits ({effect:E2})");
-        if (rank > 32)
-        {
-            using var ad32 = ToAdapter("r32", sites, rank, alpha, keep: 32);
-            float[] eCpu32 = Cpu(ad32).Zip(cpuBase, (a, b) => a - b).ToArray();
-            Assert.True(MaxDiff(eCpu, eCpu32) > 0.05f * effect, $"rank {rank}: a rank-32 truncation changes the effect by only {MaxDiff(eCpu, eCpu32):E2} (effect {effect:E2})");
-        }
-        // The Q4_0 base models differ between backends (activation quantisation) and the difference rides through the adapter's nonlinear path: 5-8% of the effect measured at ranks 33 / 128.
+        string same = AssertSameBackendArms(rank, vkAd, vkPad, vk32, "Vulkan dense hybrid");
         float tol = 0.12f * effect + 3e-3f;
-        Assert.True(MaxDiff(eCpu, eVk) < tol, $"rank {rank}: adapter effect differs between CPU and Vulkan by {MaxDiff(eCpu, eVk):E2} (effect {effect:E2}, tol {tol:E2})");
-        if (rank >= 64)
-        {
-            // a Vulkan host that stopped at 32 ranks would sit at roughly |full - truncated| from the CPU effect: that must be well outside the tolerance
-            using var ad32 = ToAdapter("r32b", sites, rank, alpha, keep: 32);
-            float[] eCpu32 = Cpu(ad32).Zip(cpuBase, (a, b) => a - b).ToArray();
-            Assert.True(MaxDiff(eCpu, eCpu32) > 1.5f * tol, $"rank {rank}: a rank-32 host would differ from the CPU effect by only {MaxDiff(eCpu, eCpu32):E2} against tol {tol:E2}");
-        }
+        string m2 = $"{same}; base CPU vs Vulkan {baseDiff:E3} (max |logit| {baseMax:E3}); adapter effect CPU vs Vulkan {MaxDiff(eCpu, eVk):E3} (effect {effect:E3}, tol {tol:E2})";
+        Console.WriteLine(m2);
+        // The bases are the same Q4_0 weights; they differ only by kernel arithmetic (activation quantisation, reduction order). Bound it, so the effect tolerance below is not hiding a base bug.
+        Assert.True(baseDiff < 0.05f * baseMax + 5e-3f, m2 + " (the two base models disagree)");
+        Assert.True(MaxDiff(eCpu, eVk) < tol, m2);
     }
 
     // ───────────────────────── Qwen3.5 MoE hybrid: experts (packed), GDN, attention, shared expert, vs the merged oracle ─────────────────────────
@@ -267,7 +341,10 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
         return Copy(p);
     }
 
-    /// <summary>Every site of the qwen35moe host (experts through the packed kernel, the rest through the fused token-site kernel) at every rank vs the adapter merged into an identical Vulkan model.</summary>
+    /// <summary>
+    /// Every site of the qwen35moe host (experts through the packed kernel, the rest through the fused token-site kernel) at every rank vs the adapter merged into an identical Vulkan model,
+    /// plus the same-backend padded / truncated arms of the runtime adapter.
+    /// </summary>
     [SkippableTheory]
     [MemberData(nameof(RankCases))]
     public void Qwen35MoeHost_AllSites_AnyRank_MatchTheMergedWeights(int rank)
@@ -276,35 +353,18 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
         using var fx = Fx.Build(5);
         float alpha = 2f * rank;
         using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank, alpha, amplitude: 0.18f / MathF.Pow(rank, 0.25f), narrowToF16: true);
+        using var padded = LoraRankArms.Pad(adapter, rank, 2 * rank);
+        using var ad32 = rank > 32 ? LoraRankArms.Truncate(adapter, rank, 32) : null;
         float[] baseLogits = Gpu(fx, spv, null);
         float[] merged;
         using (var fxm = Fx.Build(5)) { fxm.Merge(adapter); merged = Gpu(fxm, spv, null); }
         float effect = MaxDiff(baseLogits, merged);
         Assert.True(effect > 4e-3f, $"rank {rank}: effect {effect:E2}");
-        if (rank > 32)
-        {
-            // the merged-weights oracle of the rank-32-truncated adapter must differ clearly
-            var sites = Fx.AllSites(withExperts: true).ToList();
-            using var ad32 = TruncatedFixtureAdapter(adapter, rank, 32);
-            float[] merged32;
-            using (var fxm = Fx.Build(5)) { fxm.Merge(ad32); merged32 = Gpu(fxm, spv, null); }
-            Assert.True(MaxDiff(merged, merged32) > 0.05f * effect, $"rank {rank}: a rank-32 truncation moves the merged logits by only {MaxDiff(merged, merged32):E2} (effect {effect:E2})");
-        }
-        float[] adapted = Gpu(fx, spv, adapter);
-        Assert.True(MaxDiff(merged, adapted) < 2e-3f + 0.01f * effect, $"rank {rank}: runtime delta vs merged weights {MaxDiff(merged, adapted):E2} (effect {effect:E2})");
-    }
-
-    /// <summary>The first <paramref name="keep"/> ranks of <paramref name="full"/> (alpha scaled so alpha / rank is unchanged), for the truncation check.</summary>
-    private static LoraAdapter TruncatedFixtureAdapter(LoraAdapter full, int rank, int keep)
-    {
-        var t = new LoraAdapter("trunc", keep, full.Alpha * keep / rank, ["fixture"]);
-        foreach (var (layer, proj, _, w) in full.EnumerateWeights()!)
-        {
-            nint b = LoraAdapter.AllocAligned((long)keep * w.InputDim), a = LoraAdapter.AllocAligned((long)w.OutputDim * keep);
-            for (int k = 0; k < keep; k++) for (int i = 0; i < w.InputDim; i++) ((float*)b)[k * w.InputDim + i] = ((float*)w.BHandle)[k * w.InputDim + i];
-            for (int m = 0; m < w.OutputDim; m++) for (int k = 0; k < keep; k++) ((float*)a)[m * keep + k] = ((float*)w.AHandle)[m * rank + k];
-            t.AddLayerWeights(layer, proj, new LoraLayerWeights(AHandle: a, BHandle: b, InputDim: w.InputDim, OutputDim: w.OutputDim));
-        }
-        return t;
+        float[] adapted = Gpu(fx, spv, adapter), adaptedPad = Gpu(fx, spv, padded);
+        float[]? adapted32 = ad32 is null ? null : Gpu(fx, spv, ad32);
+        string same = AssertSameBackendArms(rank, adapted, adaptedPad, adapted32, "Vulkan qwen35moe");
+        string m2 = $"{same}; runtime delta vs merged weights {MaxDiff(merged, adapted):E3} (effect {effect:E3})";
+        Console.WriteLine(m2);
+        Assert.True(MaxDiff(merged, adapted) < 2e-3f + 0.01f * effect, m2);
     }
 }

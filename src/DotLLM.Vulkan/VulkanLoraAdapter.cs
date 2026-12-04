@@ -131,7 +131,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
 
         int rank = adapter.Rank;
         float scale = adapter.Alpha / adapter.Rank;
-        ulong maxRange = EffectiveMaxRange(device.MaxStorageBufferRange);
+        ulong maxRange = PackedRange(device);
 
         // Sites first (no device work), so the whole upload can be admitted before any allocation.
         var sites = CollectSites(adapter, packExperts);
@@ -227,6 +227,18 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// <summary>Device bytes of a factor of <paramref name="elements"/> in <paramref name="format"/> (16-bit formats pad to a whole 32-bit word).</summary>
     internal static long FactorBytes(long elements, FactorFormat format)
         => format == FactorFormat.F32 ? elements * sizeof(float) : ((elements + 1) / 2) * 4;
+
+    private static readonly AsyncLocal<ulong?> s_packedRangeOverride = new();
+
+    /// <summary>Test seam: a smaller storage-buffer range for the packed expert buffers of the current async flow, so a test can force a group to split (#2143).</summary>
+    internal static ulong? PackedRangeOverride
+    {
+        get => s_packedRangeOverride.Value;
+        set => s_packedRangeOverride.Value = value;
+    }
+
+    /// <summary>The range packed expert buffers must fit: <see cref="PackedRangeOverride"/>, else the device's <c>maxStorageBufferRange</c> (via <see cref="EffectiveMaxRange"/>).</summary>
+    internal static ulong PackedRange(VulkanDevice device) => PackedRangeOverride ?? EffectiveMaxRange(device.MaxStorageBufferRange);
 
     /// <summary>The device's <c>maxStorageBufferRange</c>, or the 32-bit shader-offset ceiling when it cannot be read.</summary>
     internal static ulong EffectiveMaxRange(ulong reported) => reported == 0 ? uint.MaxValue : Math.Min(reported, uint.MaxValue);
