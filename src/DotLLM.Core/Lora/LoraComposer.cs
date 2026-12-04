@@ -68,6 +68,8 @@ public static unsafe class LoraComposer
         bool enumerable = true;
         foreach (var (a, _) in stack)
         {
+            // DoRA is not additive (g = m / ||W0 + sBA|| depends on the adapter's own delta), so rank-concatenation would drop the magnitude.
+            LoraDora.RequireNone(a, "adapter stacking (LoraComposer rank-concatenation)");
             var entries = a.EnumerateWeights();
             if (entries is null) { enumerable = false; break; }
             foreach (var (layer, proj, region, w) in entries)

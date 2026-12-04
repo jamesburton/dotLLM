@@ -110,6 +110,7 @@ public sealed unsafe class CudaLoraWeights : IDisposable
         CudaKernels kernels,
         nint stream)
     {
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaLoraWeights));   // #2171
         int rank = adapter.Rank;   // the maximum site rank; each site below uses its own
         float scale = adapter.Alpha / rank;
 

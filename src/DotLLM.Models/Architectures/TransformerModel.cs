@@ -19,7 +19,7 @@ namespace DotLLM.Models.Architectures;
 /// Transformer forward pass: embedding lookup → N × transformer blocks → final norm → LM head → logits.
 /// Operates entirely on the CPU using pre-allocated scratch buffers for zero-allocation inference.
 /// </summary>
-public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Core.Diagnostics.IResidualModifierHost, DotLLM.Core.Diagnostics.IHiddenStateTapHost
+public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, DotLLM.Core.Diagnostics.IResidualModifierHost, DotLLM.Core.Diagnostics.IHiddenStateTapHost
 {
     /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
     public bool SupportsRuntimeLora => true;
@@ -4261,6 +4261,7 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _sitesValidated)) return;
+        if (adapter.HasDora) RequireDoraAcceptable(adapter);   // #2171: DoRA is applied on dense q/k/v/o + gate/up/down only; everything else is refused by name
         if (adapter.EnumerateWeights() is { } entries)
         {
             List<string>? bad = null;
@@ -4276,6 +4277,7 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
                     $"LoRA adapter '{adapter.Name}': {nameof(TransformerModel)} has no apply site for these adapter sites: {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")} "
                     + "(shared-expert and other targets are not adapted). The adapter is refused rather than partly applied.");
         }
+        EnsureDoraScales(adapter);   // #2171: the DoRA row-norm pass runs at ADMISSION (server startup, /v1/lora/load, CLI --lora), not in the first request
         _sitesValidated = adapter;
     }
 
@@ -4291,6 +4293,7 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
             throw new InvalidOperationException(
                 $"LoRA adapter '{adapter.Name}' is not compatible with the loaded model "
                 + "(layer count, hidden size, or per-projection dimensions mismatch).");
+        EnsureDoraScales(adapter);   // #2171: DoRA row-norm pass, once per (adapter, scale) on this model
 
         // Phase 4d.2: MLA / MoE rejections are lifted. The standard
         // ApplyLoraDelta call sites are only reached on non-MLA / dense FFN
@@ -4368,7 +4371,9 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
 
         LoraProjection.Apply(_currentAdapter, layer, projName, x, y,
                              seqLen, inputDim, outputDim, _threadPool,
-                             preQuantX, preQuantXType);
+                             preQuantX, preQuantXType, allowDora: true);
+        // DoRA (#2171): the per-output scale follows the delta (plain LoRA: no-op). The self-conditioning and diffusion-region paths above refuse DoRA at admission.
+        ApplyDoraScale(layer, projName, y, seqLen, outputDim);
     }
 
     /// <summary>
@@ -5279,6 +5284,7 @@ public sealed unsafe class TransformerModel : IModel, IEmbeddingModel, DotLLM.Co
         _mlaKvState?.Dispose();
         _mlaLatentKvState?.Dispose();
         if (_littleBitScratch is not null) foreach (var s0 in _littleBitScratch) s0.Dispose();
+        DisposeDoraScales();
         _weights.Dispose(); // free R4-interleaved weight buffers and any owned bf16→F32 scratch
         // _mmapAnchor is not owned by us — caller disposes the GgufFile / SafetensorsFile.
     }

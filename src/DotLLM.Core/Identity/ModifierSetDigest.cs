@@ -118,6 +118,8 @@ public static class ModifierSetDigest
             long r = lw.SiteRank > 0 ? lw.SiteRank : adapter.Rank;
             Bytes(lw.AHandle, ElementBytes(lw.ResolvedAWeightDType, (long)lw.OutputDim * r, lw.OutputDim, r));
             Bytes(lw.BHandle, ElementBytes(lw.WeightDType, r * lw.InputDim, r, lw.InputDim));
+            // DoRA magnitude (#2171): two adapters that differ only in m are different adapters (a plain site hashes exactly as before).
+            if (lw.HasMagnitude) Bytes(lw.MagnitudeHandle, (long)lw.OutputDim * 4);
         }
         string digest = Convert.ToHexStringLower(sha.GetHashAndReset());
         LoraDigests.TryAdd(adapter, digest);

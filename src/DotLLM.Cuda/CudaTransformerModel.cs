@@ -37,6 +37,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaTransformerModel));   // #2171: DoRA is not additive; the delta kernels have no per-output scale yet
         if (_isGemma4 || _isGemmaFamily)
             throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(),
                 "The CUDA F32 dense forward (Gemma family, Granite with non-foldable scalars, OLMo 2, SmolLM3) has no LoRA hook.");

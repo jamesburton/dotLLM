@@ -50,6 +50,7 @@ public sealed class CudaDevice
     /// </summary>
     public static bool IsAvailable()
     {
+        CudaTestGate.Check(); // #2190: before the try, which would swallow the guard's exception
         try
         {
             // Probe for the CUDA driver library before any P/Invoke.
@@ -87,6 +88,7 @@ public sealed class CudaDevice
     /// <summary>Returns the number of CUDA-capable GPUs.</summary>
     public static int GetDeviceCount()
     {
+        CudaTestGate.Check(); // #2190
         CudaLibraryResolver.Register();
         CudaDriverApi.cuInit(0).ThrowOnError();
         CudaDriverApi.cuDeviceGetCount(out int count).ThrowOnError();
@@ -99,6 +101,7 @@ public sealed class CudaDevice
     /// </summary>
     public static int? TryGetDriverVersion()
     {
+        CudaTestGate.Check(); // #2190
         try
         {
             CudaLibraryResolver.Register();
@@ -111,6 +114,7 @@ public sealed class CudaDevice
     /// <summary>Queries device properties for the given ordinal.</summary>
     public static CudaDevice GetDevice(int ordinal)
     {
+        CudaTestGate.Check(); // #2190
         CudaLibraryResolver.Register();
         CudaDriverApi.cuInit(0).ThrowOnError();
 

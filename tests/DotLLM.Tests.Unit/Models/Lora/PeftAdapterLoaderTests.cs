@@ -354,7 +354,7 @@ public sealed class PeftAdapterLoaderTests : IDisposable
     }
 
     [Fact]
-    public void LoadFromDirectory_RejectsUseDora()
+    public void LoadFromDirectory_UseDoraWithoutMagnitudeVectors_IsRefusedNotRunAsPlainLora()
     {
         var cfg = BuildBaseConfig();
         string dir = Path.Combine(_scratch, "dora");
@@ -368,10 +368,12 @@ public sealed class PeftAdapterLoaderTests : IDisposable
                 [cfg.NumAttentionHeads * cfg.HeadDim, 8])
             .WriteTo(Path.Combine(dir, "adapter_model.safetensors"));
 
-        Assert.Throws<NotSupportedException>(() =>
+        // #2171: DoRA is supported, but use_dora=true with no lora_magnitude_vector tensors would silently run as plain LoRA.
+        var ex = Assert.Throws<InvalidDataException>(() =>
         {
             PeftAdapterLoader.LoadFromDirectory("dora", dir, cfg);
         });
+        Assert.Contains("lora_magnitude_vector", ex.Message);
     }
 
     [Fact]
