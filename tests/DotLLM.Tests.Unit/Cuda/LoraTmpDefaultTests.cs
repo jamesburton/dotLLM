@@ -14,6 +14,7 @@ namespace DotLLM.Tests.Unit.Cuda;
 /// instance is enough because each decision reads only its override, the env parser and the storage-capability seam. Mutants such as <c>LoraTmpBf16Override ?? false</c> in any of the four
 /// properties (the default flipped back to F32) fail the first assertion of the matching test.
 /// </summary>
+[Collection(CudaCollection.Name)]
 public sealed class LoraTmpDefaultTests
 {
     private const BindingFlags Any = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
