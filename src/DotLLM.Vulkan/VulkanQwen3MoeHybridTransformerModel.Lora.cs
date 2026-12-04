@@ -80,6 +80,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>Device bytes of the factors of the adapter last used (test / reporting seam).</summary>
     internal long LastLoraDeviceBytes { get; private set; }
 
+    /// <summary>Allocated device bytes of the factor buffers of the adapter last used (<see cref="VulkanLoraAdapter.DeviceAllocatedBytes"/>; test seam).</summary>
+    internal long LastLoraAllocatedBytes { get; private set; }
+
     /// <summary>Forwards (single-token decode) that would have been one fused command buffer but took the per-layer adapter-aware route instead (proof hook).</summary>
     internal long LoraFusedDecodeBypasses { get; private set; }
 
@@ -145,6 +148,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         LoraKernel(vk.Format);
         if (vk.PackedGroupCount > 0) _moeLoraPacked ??= MoeIndexedLoraDeltaW16Kernel.Create(_device, _kernels.SpvDir);
         LastLoraDeviceBytes = vk.DeviceBytes;
+        LastLoraAllocatedBytes = vk.DeviceAllocatedBytes;
         long neededBytes = (long)rows * vk.Rank * LoraTmpElemBytes(vk.Format);
         bool changed = _loraCache.Count != before;
         if (_loraTmp is null || _loraTmpBytes < neededBytes)

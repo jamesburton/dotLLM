@@ -1823,6 +1823,9 @@ public sealed class VulkanDevice : IDisposable
         private readonly uint _heapIndex;
         private readonly long _allocatedBytes;
 
+        /// <summary>Bytes this buffer added to the device's live-byte accounting (<c>VkMemoryRequirements.size</c>); 0 for a sub-buffer of a slab or an imported host range.</summary>
+        internal long AllocatedBytes => _allocatedBytes;
+
         // Sub-allocation (#1174): a buffer bound into another buffer's memory (a VulkanWeightArena slab)
         // releases its slab reference instead of freeing memory; a slab frees its memory when the last
         // reference (the arena's own, plus one per sub-buffer) goes.
