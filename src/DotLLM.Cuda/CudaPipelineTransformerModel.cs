@@ -255,7 +255,13 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
     // are cached per adapter in a weak table: admission (request threads) never writes forward state, and a forward under adapter A keeps A's window instances (so
     // its staged factors) however many other adapters are admitted meanwhile.
     private LoraLayerWindows? _loraWindows;
-    private LoraLayerWindows LoraWindows => LazyInitializer.EnsureInitialized(ref _loraWindows, () => new LoraLayerWindows(0, _splitLayer, Config.NumLayers));
+    private LoraLayerWindows LoraWindows => Volatile.Read(ref _loraWindows) ?? InitLoraWindows();   // no delegate per access (the decode hot path)
+
+    private LoraLayerWindows InitLoraWindows()
+    {
+        Interlocked.CompareExchange(ref _loraWindows, new LoraLayerWindows(0, _splitLayer, Config.NumLayers), null);
+        return _loraWindows!;
+    }
 
     /// <inheritdoc/>
     /// <remarks>Read-only and cached per adapter (a decode step pays one table lookup): sites, shapes, region and rank on both stages' windows.</remarks>
@@ -276,9 +282,9 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
         RequireAdapterAcceptable(adapter);
-        var w = LoraWindows.Get(adapter);
-        _stage0.PrepareAdapter(w[0]);
-        _stage1.PrepareAdapter(w[1]);
+        var w = LoraWindows.Applied(adapter);   // null where the adapter has no entry on a stage's layers: that stage runs its base path
+        if (w[0] is { } w0) _stage0.PrepareAdapter(w0);
+        if (w[1] is { } w1) _stage1.PrepareAdapter(w1);
         _stage0.SelectAdapter(w[0]);
         _stage1.SelectAdapter(w[1]);
         try { return Forward(tokenIds, positions, deviceId, kvCache); }
@@ -515,7 +521,7 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
     internal void PrepareAdapter(ILoraAdapter window)
     {
         _context.MakeCurrent();
-        _lora.Prepare([window], _config, _kernels, _stream.Handle, _state);
+        _lora.PrepareOne(window, _config, _kernels, _stream.Handle, _state);
     }
 
     /// <summary>Applies a prepared window (layer indices local to this stage) in the next forwards, or none when null (the staged factors stay resident).</summary>

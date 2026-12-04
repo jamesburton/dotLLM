@@ -49,6 +49,7 @@ public sealed class LoraLayerWindows
     private sealed class Entry(LayerWindowLoraAdapter[] windows)
     {
         public readonly LayerWindowLoraAdapter[] Windows = windows;
+        public LayerWindowLoraAdapter?[]? Applied;   // set once, before Admitted
         public volatile bool Admitted;
     }
 
@@ -105,6 +106,21 @@ public sealed class LoraLayerWindows
         if (e.Admitted) return;
         LayerWindowLoraAdapter.RequireWithinModel(adapter, NumLayers);
         validateWindows(e.Windows);
+        var applied = new LayerWindowLoraAdapter?[e.Windows.Length];
+        for (int i = 0; i < applied.Length; i++)
+            applied[i] = e.Windows[i].EnumerateWeights() is { Count: > 0 } ? e.Windows[i] : null;
+        e.Applied = applied;
         e.Admitted = true;
     }
+
+    /// <summary>
+    /// The windows a forward applies, one per device: null where the adapter has no entry on that device's layers (an adapter touching only some layers), so that device
+    /// runs its base path and stages nothing (an empty window would size scratch for zero-width sites). Requires <see cref="Admit"/>.
+    /// </summary>
+    /// <param name="adapter">An admitted adapter.</param>
+    /// <returns>Per device, its window or null.</returns>
+    /// <exception cref="InvalidOperationException">The adapter was not admitted on this set.</exception>
+    public IReadOnlyList<LayerWindowLoraAdapter?> Applied(ILoraAdapter adapter)
+        => _table.TryGetValue(adapter, out var e) && e.Admitted ? e.Applied!
+            : throw new InvalidOperationException($"LoRA adapter '{adapter.Name}' was not admitted before the forward (#2143).");
 }

@@ -9,12 +9,13 @@ internal static class DenseSyntheticLoraAdapter
     /// <summary>One entry per projection class the CUDA layer loop hooks: a per-site adapter (<c>only</c>) makes a dropped or mis-indexed site visible on its own.</summary>
     public static TheoryData<string> SiteClasses => new() { "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj" };
 
-    public static unsafe LoraAdapter Build(string name, int seed, int layers, int hidden, int qOut, int kvOut, int inter, int rank = 2, float alpha = 8f, float amp = 0.2f, string[]? only = null)
+    public static unsafe LoraAdapter Build(string name, int seed, int layers, int hidden, int qOut, int kvOut, int inter, int rank = 2, float alpha = 8f, float amp = 0.2f, string[]? only = null, int? onlyLayer = null)
     {
         var rng = new Random(seed);
         var adapter = new LoraAdapter(name, rank, alpha, ["q_proj"]);
         for (int l = 0; l < layers; l++)
         {
+            if (onlyLayer is int ol && l != ol) continue;   // an adapter on one layer: the other device's window is empty (#2152 review)
             foreach (var (proj, i, o) in new[]
             {
                 ("q_proj", hidden, qOut), ("k_proj", hidden, kvOut), ("v_proj", hidden, kvOut), ("o_proj", qOut, hidden),

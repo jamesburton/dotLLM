@@ -52,7 +52,7 @@ internal sealed unsafe class CudaWindowLora : IDisposable
     public void Prepare(IReadOnlyList<ILoraAdapter> windows, ModelConfig config, CudaKernels kernels, nint stream, CudaForwardState state)
     {
         _active = null;
-        DrainReleased();
+        if (!_released.IsEmpty) DrainReleased();
         int maxRank = 0;
         foreach (var w in windows)
         {
@@ -61,6 +61,23 @@ internal sealed unsafe class CudaWindowLora : IDisposable
         }
         if (maxRank > 0)
             state.EnsureLoraRank(maxRank);   // #2140 seam: CudaForwardState's own entry point once #2140 merges; CudaLoraRankSeam until then
+    }
+
+    /// <summary>
+    /// <see cref="Prepare(IReadOnlyList{ILoraAdapter}, ModelConfig, CudaKernels, nint, CudaForwardState)"/> for one window: the per-token path, which allocates nothing
+    /// once the window is staged.
+    /// </summary>
+    /// <param name="window">The window the coming forward will select.</param>
+    /// <param name="config">Model config.</param>
+    /// <param name="kernels">This device's kernels.</param>
+    /// <param name="stream">This device's stream.</param>
+    /// <param name="state">This device's forward state.</param>
+    public void PrepareOne(ILoraAdapter window, ModelConfig config, CudaKernels kernels, nint stream, CudaForwardState state)
+    {
+        _active = null;
+        if (!_released.IsEmpty) DrainReleased();
+        if (!_staged.ContainsKey(window)) StageOne(window, [window], config, kernels, stream);
+        state.EnsureLoraRank(window.Rank);   // #2140 seam (see Prepare above)
     }
 
     private void StageOne(ILoraAdapter window, IReadOnlyList<ILoraAdapter> keep, ModelConfig config, CudaKernels kernels, nint stream)

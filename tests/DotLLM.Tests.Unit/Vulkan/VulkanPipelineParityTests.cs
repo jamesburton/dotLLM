@@ -614,8 +614,8 @@ public sealed unsafe class VulkanPipelineParityTests
     // ── Synthetic 4-layer dense fixture (mirrors HybridVulkanCudaParityTests.DenseFixture) ──
     /// <summary>
     /// A refused adapter leaves BOTH stages' KV untouched (#2152 review item 3): an adapter whose only bad entry is on a stage-1 layer (a wrong shape) is refused before
-    /// stage 0 runs (stage 0's own window is fine), typed, and the next base decode equals the single-device model's. Uploads and scratch for both stages are also prepared
-    /// before stage 0 runs, so an upload failure is in the same position.
+    /// stage 0 runs (stage 0's own window is fine), typed, and the next base decode equals the single-device model's. This exercises an ADMISSION refusal; an
+    /// upload failure goes through the same pre-stage preparation but is not exercised here (no upload-only refusal exists on Vulkan to trigger it).
     /// </summary>
     [SkippableFact]
     public void PipelineModel_RefusedAdapter_LeavesBothStagesKvUntouched()
@@ -651,6 +651,34 @@ public sealed unsafe class VulkanPipelineParityTests
         float[] pDec;
         using (ITensor t = pipe.Forward(decIds, decPos, 0, kv)) pDec = LastRow(t);
         Assert.True(MaxAbsDiff(fullDec, pDec) < 5e-3f, $"base decode after the refusal must equal the single-device model (max|diff| {MaxAbsDiff(fullDec, pDec):E3})");
+    }
+    /// <summary>
+    /// An adapter on ONE layer (#2152 review): layer 0 leaves stage 1's window empty, the last layer stage 0's (an empty window used to size the LoRA scratch for
+    /// zero-width sites and fail untyped). That stage runs its base path. Split 2, vs the single-device model under the same adapter; the adapter must act.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(0)]
+    [InlineData(NumLayers - 1)]
+    public void PipelineModel_AdapterOnOneLayer_OtherStageRunsBase_MatchesTheSingleDeviceModel(int layer)
+    {
+        Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan loader/driver available.");
+        string? spvDir = FindSpvDir();
+        Skip.If(spvDir is null, "SPIR-V shader files not found; build with Vulkan SDK.");
+        int[] ids = [3, 1, 4, 2]; int[] pos = [0, 1, 2, 3];
+        using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
+        using var device = VulkanDevice.Create();
+        using var adapter = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.Build("one-layer", 13, NumLayers, HiddenSize, NumAttentionHeads * HeadDim, NumKvHeads * HeadDim, IntermediateSize, amp: 0.5f, onlyLayer: layer);
+        float[] fullBase, fullA;
+        using (var full = VulkanTransformerModel.BuildFromPrebuiltWeights(device, fixture.Config, fixture.Weights, spvDir!))
+        {
+            using (ITensor t = full.Forward(ids, pos, 0, null)) fullBase = LastRow(t);
+            using (ITensor t = full.Forward(ids, pos, 0, null, adapter)) fullA = LastRow(t);
+        }
+        Assert.True(MaxAbsDiff(fullBase, fullA) > 1e-2f, $"the one-layer adapter must visibly act ({MaxAbsDiff(fullBase, fullA):E3})");
+        using var pipe = VulkanPipelineTransformerModel.BuildFromPrebuiltWeights(device, device, fixture.Config, fixture.Weights, 2, spvDir!);
+        float[] pA;
+        using (ITensor t = pipe.Forward(ids, pos, 0, null, adapter)) pA = LastRow(t);
+        Assert.True(MaxAbsDiff(fullA, pA) < 5e-3f, $"layer {layer}: pipeline under the adapter vs single device max|diff| {MaxAbsDiff(fullA, pA):E3}");
     }
     private sealed unsafe class DenseFixture : IDisposable
     {

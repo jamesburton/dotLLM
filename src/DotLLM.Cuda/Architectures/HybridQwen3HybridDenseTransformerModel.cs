@@ -179,8 +179,13 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
     // Windows and the admission verdict are cached per adapter in a weak table: thread-safe, admission (request threads) never writes forward state, and a forward
     // under adapter A keeps A's head window instance however many adapters are admitted meanwhile (the head stages and graph-captures by window identity).
     private DotLLM.Core.Lora.LoraLayerWindows? _loraWindows;
-    private DotLLM.Core.Lora.LoraLayerWindows LoraWindows
-        => LazyInitializer.EnsureInitialized(ref _loraWindows, () => new DotLLM.Core.Lora.LoraLayerWindows(0, _numGpuLayers, Config.NumLayers));
+    private DotLLM.Core.Lora.LoraLayerWindows LoraWindows => Volatile.Read(ref _loraWindows) ?? InitLoraWindows();   // no delegate per access
+
+    private DotLLM.Core.Lora.LoraLayerWindows InitLoraWindows()
+    {
+        Interlocked.CompareExchange(ref _loraWindows, new DotLLM.Core.Lora.LoraLayerWindows(0, _numGpuLayers, Config.NumLayers), null);
+        return _loraWindows!;
+    }
 
     /// <inheritdoc/>
     /// <remarks>
@@ -225,7 +230,7 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
         if (adapter is not null)
         {
             RequireAdapterAcceptable(adapter);   // both halves, before the head advances any state
-            var w = LoraWindows.Get(adapter);
+            var w = LoraWindows.Applied(adapter);   // null where the adapter has no entry on a half's layers: that half runs its base path
             (headAdapter, tailAdapter) = (w[0], w[1]);
         }
         var split = kvCache as Qwen3HybridDenseSplitKvCache;

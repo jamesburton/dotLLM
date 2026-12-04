@@ -33,7 +33,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         _context.MakeCurrent();
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA Qwen3.5 hybrid: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
-        ValidateLoraAdapter(adapter);
+        // No ValidateLoraAdapter here: the split host admitted this window (ValidateHeadAdapter, cached per adapter), and the head's single-slot validation cache
+        // would re-walk the adapter on every step of interleaved requests with different adapters (#2152 review item 5).
         if (!ReferenceEquals(_loraWeights?.Source, adapter))
         {
             // Stage first: if it throws (F16 range, dtype, OOM) the previous adapter's factors are still live and still the active ones.
@@ -79,7 +80,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         _context.MakeCurrent();
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA Qwen3.5 hybrid: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
-        ValidateLoraAdapter(adapter);
+        // No ValidateLoraAdapter here: the split host admitted this window (ValidateHeadAdapter, cached per adapter), and the head's single-slot validation cache
+        // would re-walk the adapter on every step of interleaved requests with different adapters (#2152 review item 5).
         if (!ReferenceEquals(_loraWeights?.Source, adapter))
         {
             // Stage first: if it throws the previous adapter's factors are still live.

@@ -376,6 +376,34 @@ public sealed unsafe class CudaPipelineParityTests
         Assert.True(diff <= bound, $"pipeline adapter delta differs from the CPU model's by {diff:E3} > {bound:E3}");
     }
 
+    /// <summary>
+    /// An adapter on ONE layer (#2152 review): the other stage's window is empty and runs its base path (no staging, no selection). First layer (stage 1 empty) and
+    /// last layer (stage 0 empty), split 2, vs the single-device CUDA model under the same adapter; the substitution (base output) must fail the same band.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(0)]
+    [InlineData(NumLayers - 1)]
+    public void PipelineModel_AdapterOnOneLayer_OtherStageRunsBase_MatchesTheSingleDeviceModel(int layer)
+    {
+        Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available.");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir is null, "PTX kernel files not found; build the CUDA native kernels.");
+        int[] ids = [3, 1, 4, 2]; int[] pos = [0, 1, 2, 3];
+        using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
+        using var adapter = DenseSyntheticLoraAdapter.Build("one-layer", 13, NumLayers, HiddenSize, NumAttentionHeads * HeadDim, NumKvHeads * HeadDim, IntermediateSize, amp: 0.5f, onlyLayer: layer);
+        float[] fullBase, fullA;
+        using (var full = CudaTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, 0, ptxDir!))
+        {
+            using (ITensor t = full.Forward(ids, pos, 0, null)) fullBase = LastTokenLogits(t);
+            using (ITensor t = full.Forward(ids, pos, 0, null, adapter)) fullA = LastTokenLogits(t);
+        }
+        _out.WriteLine($"[layer {layer}] single-device adapter effect max|dlogit|={DenseSyntheticLoraAdapter.MaxAbsDiff(fullBase, fullA):E3}");
+        Assert.ThrowsAny<Exception>(() => AssertLogitsMatch(fullA, fullBase, $"substitution[layer {layer}]: base vs adapter"));
+        using var pipe = CudaPipelineTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, 2, 0, 0, ptxDir!);
+        float[] pA;
+        using (ITensor t = pipe.Forward(ids, pos, 0, null, adapter)) pA = LastTokenLogits(t);
+        AssertLogitsMatch(fullA, pA, $"lora-layer{layer}/split=2");
+    }
     private static float[] CpuLastRow(ITensor logits, int rows)
     {
         using (logits)

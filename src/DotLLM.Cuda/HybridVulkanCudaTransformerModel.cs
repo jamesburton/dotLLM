@@ -353,8 +353,13 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     // The Vulkan half and the CUDA half each see the adapter through a window of ITS layers (local indices); each device stages the factors it needs (#2143).
     // Windows and the admission verdict are cached per adapter in a weak table (thread-safe; admission never writes forward state).
     private DotLLM.Core.Lora.LoraLayerWindows? _loraWindows;
-    private DotLLM.Core.Lora.LoraLayerWindows LoraWindows
-        => LazyInitializer.EnsureInitialized(ref _loraWindows, () => new DotLLM.Core.Lora.LoraLayerWindows(0, _numVulkanLayers, Config.NumLayers));
+    private DotLLM.Core.Lora.LoraLayerWindows LoraWindows => Volatile.Read(ref _loraWindows) ?? InitLoraWindows();   // no delegate per access
+
+    private DotLLM.Core.Lora.LoraLayerWindows InitLoraWindows()
+    {
+        Interlocked.CompareExchange(ref _loraWindows, new DotLLM.Core.Lora.LoraLayerWindows(0, _numVulkanLayers, Config.NumLayers), null);
+        return _loraWindows!;
+    }
     private readonly CudaWindowLora _lora = new();
 
     /// <inheritdoc/>
@@ -376,8 +381,13 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
         RequireAdapterAcceptable(adapter);
-        var w = LoraWindows.Get(adapter);
-        PrepareAdapters([w[1]], [(w[0], tokenIds.Length)]);
+        var w = LoraWindows.Applied(adapter);   // null where the adapter has no entry on a half's layers: that half runs its base path
+        if (w[0] is { } vw) _vulkanModel.PrepareAdapter(vw, tokenIds.Length);
+        if (w[1] is { } cw)
+        {
+            _context.MakeCurrent();
+            _lora.PrepareOne(cw, Config, _kernels, _stream.Handle, _cudaState);
+        }
         return ForwardWindows(tokenIds, positions, kvCache, w[0], w[1]);
     }
 
@@ -389,6 +399,7 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
         IReadOnlyList<(DotLLM.Core.Lora.ILoraAdapter Window, int Rows)> vulkanWindows)
     {
         foreach (var (vw, rows) in vulkanWindows) _vulkanModel.PrepareAdapter(vw, rows);
+        if (cudaWindows.Count == 0) return;
         _context.MakeCurrent();
         _lora.Prepare(cudaWindows, Config, _kernels, _stream.Handle, _cudaState);
     }
@@ -490,14 +501,14 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
         {
             if (r.Adapter is not { } ra) continue;
             RequireAdapterAcceptable(ra);
-            var rw = LoraWindows.Get(ra);
-            (cudaWindows ??= []).Add(rw[1]);
-            (vulkanWindows ??= []).Add((rw[0], r.TokenIds.Length));
+            var rw = LoraWindows.Applied(ra);
+            if (rw[1] is { } cw) (cudaWindows ??= []).Add(cw);
+            if (rw[0] is { } vw) (vulkanWindows ??= []).Add((vw, r.TokenIds.Length));
         }
-        if (cudaWindows is not null) PrepareAdapters(cudaWindows, vulkanWindows!);
+        if (cudaWindows is not null || vulkanWindows is not null) PrepareAdapters(cudaWindows ?? [], vulkanWindows ?? []);
 
         var first = requests[0];
-        var firstW = first.Adapter is { } fa ? LoraWindows.Get(fa) : null;
+        var firstW = first.Adapter is { } fa ? LoraWindows.Applied(fa) : null;
         var hiddenCurrent = RunVulkanPhase(first.TokenIds, first.Positions, AsHybridCache(first.KvCache), firstW?[0]);
         EnqueueCudaPhase(hiddenCurrent.DataPointer, first.Positions, first.TokenIds.Length,
             AsHybridCache(first.KvCache), firstW?[1]);
@@ -506,7 +517,7 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
         {
             var req = requests[i];
             // Vulkan stage for stream i — runs on the iGPU while CUDA(i-1) is in flight on the eGPU.
-            var reqW = req.Adapter is { } qa ? LoraWindows.Get(qa) : null;
+            var reqW = req.Adapter is { } qa ? LoraWindows.Applied(qa) : null;
             var hiddenNext = RunVulkanPhase(req.TokenIds, req.Positions, AsHybridCache(req.KvCache), reqW?[0]);
 
             // Drain CUDA(i-1): sync + read its logits. Its scratch/staging are now free.

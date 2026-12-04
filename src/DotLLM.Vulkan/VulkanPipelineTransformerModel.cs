@@ -207,8 +207,13 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
     // Each stage sees the adapter through a window of ITS layers (stage-local indices); its device uploads and caches the factors it needs (#2143). Windows and the
     // admission verdict are cached per adapter in a weak table (thread-safe; admission never writes forward state).
     private DotLLM.Core.Lora.LoraLayerWindows? _loraWindows;
-    private DotLLM.Core.Lora.LoraLayerWindows LoraWindows
-        => LazyInitializer.EnsureInitialized(ref _loraWindows, () => new DotLLM.Core.Lora.LoraLayerWindows(0, _splitLayer, Config.NumLayers));
+    private DotLLM.Core.Lora.LoraLayerWindows LoraWindows => Volatile.Read(ref _loraWindows) ?? InitLoraWindows();   // no delegate per access
+
+    private DotLLM.Core.Lora.LoraLayerWindows InitLoraWindows()
+    {
+        Interlocked.CompareExchange(ref _loraWindows, new DotLLM.Core.Lora.LoraLayerWindows(0, _splitLayer, Config.NumLayers), null);
+        return _loraWindows!;
+    }
 
     /// <summary>
     /// The site names this host's admission can accept (#2215): each stage is a <see cref="VulkanTransformerModel"/> that admits and uploads its window under its own
@@ -240,9 +245,9 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
         RequireAdapterAcceptable(adapter);
-        var w = LoraWindows.Get(adapter);
-        _stage0.PrepareAdapter(w[0], tokenIds.Length);
-        _stage1.PrepareAdapter(w[1], tokenIds.Length);
+        var w = LoraWindows.Applied(adapter);   // null where the adapter has no entry on a stage's layers: that stage runs its base path
+        if (w[0] is { } w0) _stage0.PrepareAdapter(w0, tokenIds.Length);
+        if (w[1] is { } w1) _stage1.PrepareAdapter(w1, tokenIds.Length);
         return ForwardCore(tokenIds, positions, deviceId, kvCache, w[0], w[1]);
     }
 
@@ -304,9 +309,9 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
             if (requests[i].Adapter is { } requestAdapter)
             {
                 RequireAdapterAcceptable(requestAdapter);
-                var rw = LoraWindows.Get(requestAdapter);
-                _stage0.PrepareAdapter(rw[0], requests[i].TokenIds.Length);
-                _stage1.PrepareAdapter(rw[1], requests[i].TokenIds.Length);
+                var rw = LoraWindows.Applied(requestAdapter);
+                if (rw[0] is { } w0) _stage0.PrepareAdapter(w0, requests[i].TokenIds.Length);
+                if (rw[1] is { } w1) _stage1.PrepareAdapter(w1, requests[i].TokenIds.Length);
             }
         var results = new ITensor[n];
         if (n == 1)
@@ -334,7 +339,7 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
                     int seqLen = req.TokenIds.Length;
                     // Stage 0 on device 0, then copy the hidden state into a managed array so device 0 can
                     // immediately reuse its HiddenState buffer for sequence i+1.
-                    var win = req.Adapter is { } ra ? LoraWindows.Get(ra) : null;
+                    var win = req.Adapter is { } ra ? LoraWindows.Applied(ra) : null;
                     using (var _ = win is null
                         ? _stage0.Forward(req.TokenIds.Span, req.Positions.Span, deviceId: 0, pipeline?.Stage0)
                         : _stage0.Forward(req.TokenIds.Span, req.Positions.Span, deviceId: 0, pipeline?.Stage0, win[0])) { }

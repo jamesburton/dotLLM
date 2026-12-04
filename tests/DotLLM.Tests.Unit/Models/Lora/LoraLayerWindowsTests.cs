@@ -100,6 +100,24 @@ public sealed class LoraLayerWindowsTests
         Assert.False(set.IsAdmitted(r));
     }
 
+    /// <summary>
+    /// A device whose window holds no entry of the adapter gets null (it runs its base path and stages nothing): an empty window would size the Vulkan LoRA scratch for
+    /// zero-width sites and fail untyped. Only after admission.
+    /// </summary>
+    [Fact]
+    public void Applied_IsNullForADeviceWithNoEntry_AndRequiresAdmission()
+    {
+        var set = new LoraLayerWindows(0, 2, 4);
+        using var lastOnly = new LoraAdapter("last", 2, 4f, ["k_proj"]);
+        AddK(lastOnly, 3, 64);
+        Assert.Throws<InvalidOperationException>(() => set.Applied(lastOnly));
+        set.Admit(lastOnly, _ => { });
+        var applied = set.Applied(lastOnly);
+        Assert.Null(applied[0]);
+        Assert.Same(set.Get(lastOnly)[1], applied[1]);
+        Assert.Same(applied, set.Applied(lastOnly));   // computed once at admission, not per token
+    }
+
     /// <summary>Windows cover the bounds, re-indexed from 0.</summary>
     [Fact]
     public void Get_GivesOneWindowPerDevice_OverItsBounds()

@@ -69,6 +69,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
 
     private ILoraAdapter? _loraValidated;   // last adapter that passed RequireAdapterAcceptable: the per-forward check is one reference compare
 
+    // Every adapter that passed (#2143): interleaved requests with different adapters (a pipelined batch, the scheduler) would otherwise re-walk the adapter each step
+    // through the single slot above. Weak: an entry lives as long as its adapter.
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<ILoraAdapter, object> _loraAdmitted = new();
+
     /// <inheritdoc/>
     /// <remarks>
     /// Per site (#2108): an entry is accepted only when this model has an apply site for it on that layer's layout; every other entry is refused by name, so nothing is
@@ -78,6 +82,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
+        if (_loraAdmitted is not null && _loraAdmitted.TryGetValue(adapter, out _)) { _loraValidated = adapter; return; }
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanTransformerModel));   // #2171
         if (IsGemma4Backbone)
             throw new LoraNotSupportedException(GetType(), "The Vulkan Gemma 4 attention / FFN recorders have no LoRA hook (CPU applies Gemma 4 adapters).");
@@ -113,6 +118,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // (_firstLayer > 0) holds window-local indices while its per-layer config tables are the whole model's: translate them, as the stage's own layer loop does (#2143).
         if (!LayerWindowLoraAdapter.IsCompatibleAt(adapter, Config, _firstLayer)) throw NotCompatible(adapter);
         _loraValidated = adapter;
+        _loraAdmitted?.AddOrUpdate(adapter, string.Empty);
     }
 
     /// <summary>
@@ -4442,6 +4448,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         while (_releasedUploads.TryDequeue(out var root))
         {
             if (_loraValidated is { } v && ReferenceEquals(LoraAdapterIdentity.Root(v), root)) _loraValidated = null;
+            // The weak admitted table keeps verdicts of a released adapter only as long as something references it; a released adapter is not passed again.
             dropped |= _loraCache.RemoveRoot(root) > 0;
         }
         if (dropped) InvalidateKernelCaches();   // a freed buffer handle can be recycled: no descriptor set may still name one
