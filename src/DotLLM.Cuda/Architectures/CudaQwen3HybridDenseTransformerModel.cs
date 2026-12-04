@@ -1114,6 +1114,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     {
         ArgumentNullException.ThrowIfNull(gguf);
         ArgumentNullException.ThrowIfNull(config);
+        ValidateLoraTmpEnv();   // a typo in DOTLLM_LORA_TMP fails here, before any device allocation, not on the first decode step
         if (config.Architecture != Architecture.Qwen3HybridDense)
             throw new ArgumentException(
                 $"CudaQwen3HybridDenseTransformerModel requires Architecture.Qwen3HybridDense, got {config.Architecture}.",
