@@ -60,6 +60,7 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
     /// <param name="experts">Routed experts per layer.</param>
     public static VulkanInkling2LoraAdapter Upload(VulkanDevice device, ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, int numLayers, int experts)
     {
+        LoraDora.RequireNone(adapter, "the Vulkan Inkling 2 LoRA uploader");
         int rank = adapter.Rank;
         float scale = adapter.Alpha / rank;
         var entries = adapter.EnumerateWeights() ?? throw new LoraNotSupportedException("Vulkan Inkling 2 needs an enumerable LoRA adapter.");

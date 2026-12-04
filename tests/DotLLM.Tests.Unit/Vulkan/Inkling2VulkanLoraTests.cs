@@ -414,6 +414,26 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         Assert.True(plain.AsSpan().SequenceEqual(hooked), $"{act}: the unhooked forward differs from the hooked one by {MaxAbs(plain, hooked)}: a barrier the mid-buffer flushes hide");
     }
 
+    /// <summary>A DoRA adapter (per-output magnitude vectors: not additive) is refused by name by the Vulkan uploader itself, before it touches the device.</summary>
+    [Fact]
+    public void Uploader_RefusesDora_NamingIt()
+    {
+        using var dora = DoraAdapter();
+        var ex = Assert.Throws<LoraNotSupportedException>(() => VulkanInkling2LoraAdapter.Upload(null!, dora, VulkanLoraAdapter.FactorFormat.F16, Inkling2LoraFixture.NumLayers, Inkling2LoraFixture.Experts));
+        Assert.Contains("DoRA", ex.Message);
+    }
+
+    internal static LoraAdapter DoraAdapter()
+    {
+        var a = new LoraAdapter("dora", 2, 2f, ["q_proj"]);
+        nint m = LoraAdapter.AllocAligned(Inkling2LoraFixture.QW);
+        new Span<float>((void*)m, Inkling2LoraFixture.QW).Fill(1f);
+        a.AddLayerWeights(0, "q_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(Inkling2LoraFixture.QW * 2L), LoraAdapter.AllocAligned(2L * Inkling2LoraFixture.Hidden),
+            Inkling2LoraFixture.Hidden, Inkling2LoraFixture.QW, MagnitudeHandle: m));
+        Assert.True(a.HasDora);
+        return a;
+    }
+
     [Fact]
     public void LoraTmpEnvironment_ParsesF32Bf16AndDefault_AndRejectsTheRest()
     {

@@ -137,6 +137,17 @@ public sealed class Inkling2LoraTests : IDisposable
         Assert.True(err < Tol, $"grid adapter: runtime differs from the merge by {err}");
     }
 
+    /// <summary>DoRA is not additive: the CPU model refuses a DoRA adapter by name at admission, before any state moves, on every adapter-carrying entry point.</summary>
+    [Fact]
+    public void DoraAdapter_IsRefusedByName_BeforeAnyState()
+    {
+        var (model, _) = Load();
+        using var dora = DotLLM.Tests.Unit.Vulkan.Inkling2VulkanLoraTests.DoraAdapter();
+        var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(dora));
+        Assert.Contains("DoRA", ex.Message);
+        Assert.Contains("DoRA", Assert.Throws<LoraNotSupportedException>(() => Run(model, Prompt, dora)).Message);
+    }
+
     [Fact]
     public void AllSites_ChunkedPrefillAndDecode_MatchTheMergedOracle()
     {
