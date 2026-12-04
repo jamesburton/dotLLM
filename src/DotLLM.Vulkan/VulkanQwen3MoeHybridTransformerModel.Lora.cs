@@ -131,7 +131,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
             throw new LoraNotSupportedException("VulkanQwen3MoeHybridTransformerModel: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         if (tokenIds.Length == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
 
-        var vk = PrepareLoraAdapter(adapter, tokenIds.Length, packExperts: true);
+        var vk = PrepareLoraAdapter(adapter, tokenIds.Length, LoraSiteContract);
         _currentLora = vk;
         _currentLoraSource = adapter;
         try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState: null); }
@@ -143,11 +143,14 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// and drops every descriptor cache that could hold a stale set (a recycled buffer handle, or a different adapter). Shared by this model's own forward and by the layer-less host
     /// users (<see cref="VulkanLfm2MoeTransformerModel"/>, #2167). Does not make the adapter active.
     /// </summary>
-    internal VulkanLoraAdapter PrepareLoraAdapter(ILoraAdapter adapter, int rows, bool packExperts)
+    /// <param name="adapter">The adapter to stage.</param>
+    /// <param name="rows">Rows of the forward about to run (sizes the stage-1 tmp).</param>
+    /// <param name="contract">The calling host's uploader site contract (#2215): this model's own <see cref="LoraSiteContract"/>, or the layer-less host user's.</param>
+    internal VulkanLoraAdapter PrepareLoraAdapter(ILoraAdapter adapter, int rows, VulkanLoraAdapter.SiteContract contract)
     {
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
-        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), packExperts: packExperts);
+        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), contract);
         LoraKernel(vk.Format);
         if (vk.PackedGroupCount > 0) _moeLoraPacked ??= MoeIndexedLoraDeltaW16Kernel.Create(_device, _kernels.SpvDir);
         LastLoraDeviceBytes = vk.DeviceBytes;
@@ -169,6 +172,22 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         if (switched) LoraCacheSwitchResets++;
         return vk;
     }
+
+    /// <summary>
+    /// The site names this host's LoRA admission can accept (#2215; routed experts as <c>mlp.experts.0.*</c> samples of the <c>mlp.experts.{j}.*</c> pattern). Admission
+    /// asserts every site it accepts is in this set (<see cref="IsVulkanLoraSiteName"/>), and the uploader stages every entry under <see cref="LoraSiteContract"/>, so a
+    /// device-free test can check that each admitted site is staged or declared handled elsewhere, never skipped.
+    /// </summary>
+    internal static readonly string[] VulkanLoraSiteNames =
+        ["in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj",
+         Qwen3MoeHybridLora.SharedGateProj, Qwen3MoeHybridLora.SharedUpProj, Qwen3MoeHybridLora.SharedDownProj, Qwen3MoeHybridLora.RouterSite, Qwen3MoeHybridLora.SharedGateVectorSite,
+         "mlp.experts.0.gate_proj", "mlp.experts.0.up_proj", "mlp.experts.0.down_proj"];
+
+    /// <summary>True when <paramref name="proj"/> is a site this host admits: exactly <see cref="Qwen3MoeHybridLora.Classify"/> != None, which admission uses.</summary>
+    internal static bool IsVulkanLoraSiteName(string proj) => Qwen3MoeHybridLora.Classify(proj) != Qwen3MoeHybridLora.SiteKind.None;
+
+    /// <summary>This host's uploader contract (#2215): routed experts packed per (layer, projection), every other admitted site staged; nothing is applied elsewhere.</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanQwen3MoeHybridTransformerModel), PackExperts: true);
 
     /// <inheritdoc/>
     /// <remarks>
