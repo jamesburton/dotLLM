@@ -113,8 +113,19 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// </summary>
     public static VulkanLoraAdapter Upload(VulkanDevice device, ILoraAdapter adapter) => UploadAs(device, adapter, FactorFormat.F32);
 
+    /// <summary>
+    /// The site-name policy of an architecture whose adapter targets are not the HF transformer names (Olala, #2166): <paramref name="IsDenseSite"/> selects the
+    /// per-site entries, <paramref name="ParseExpert"/> maps a routed-expert site to (expert, kind) for packing. With a policy, every enumerated entry must be either
+    /// a dense site or an expert site, and the upload throws rather than silently leave one behind.
+    /// </summary>
+    internal sealed record SitePolicy(Func<string, bool> IsDenseSite, Func<string, (int Expert, string Kind)?> ParseExpert);
+
     /// <summary>Uploads with an explicit factor storage format.</summary>
-    public static unsafe VulkanLoraAdapter UploadAs(VulkanDevice device, ILoraAdapter adapter, FactorFormat format, bool packExperts = false)
+    public static VulkanLoraAdapter UploadAs(VulkanDevice device, ILoraAdapter adapter, FactorFormat format, bool packExperts = false)
+        => UploadAs(device, adapter, format, packExperts, policy: null);
+
+    /// <summary>Uploads with an explicit factor storage format and an optional architecture site-name policy (null = the HF transformer names).</summary>
+    internal static unsafe VulkanLoraAdapter UploadAs(VulkanDevice device, ILoraAdapter adapter, FactorFormat format, bool packExperts, SitePolicy? policy)
     {
         ArgumentNullException.ThrowIfNull(device);
         ArgumentNullException.ThrowIfNull(adapter);
@@ -147,8 +158,17 @@ internal sealed class VulkanLoraAdapter : IDisposable
             {
                 foreach (var (layer, proj, region, w) in entries)
                 {
-                    if (region != LoraRegion.Any || !IsStandardTransformerProj(proj)) continue;
-                    if (packExperts && proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) continue;   // packed below, one buffer pair per (layer, projection)
+                    if (policy is not null)
+                    {
+                        if (region != LoraRegion.Any) throw new ArgumentException($"LoRA layer {layer} '{proj}': region-scoped entries are not uploaded.");
+                        if (policy.ParseExpert(proj) is not null) { if (packExperts) continue; }
+                        else if (!policy.IsDenseSite(proj)) throw new ArgumentException($"LoRA layer {layer} '{proj}' is neither a site nor an expert site of this architecture.");
+                    }
+                    else
+                    {
+                        if (region != LoraRegion.Any || !IsStandardTransformerProj(proj)) continue;
+                        if (packExperts && proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) continue;   // packed below, one buffer pair per (layer, projection)
+                    }
 
                     var lb = UploadOne(device, w, rank, scale, format);
                     layers[(layer, proj)] = lb;
@@ -193,7 +213,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
 
         if (packExperts)
         {
-            try { PackExperts(device, adapter, rank, scale, format, packed); }
+            try { PackExperts(device, adapter, rank, scale, format, packed, policy); }
             catch
             {
                 foreach (var lb in layers.Values) { lb.B.Dispose(); lb.A.Dispose(); }
@@ -212,7 +232,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// One device-resident factor pair per (layer, projection kind) holding every adapted expert's factors back to back (<c>B</c> [slot, rank, in], <c>A</c> [slot, out, rank], <c>alpha / rank</c> folded into <c>B</c>) plus
     /// <c>slotOf[expert]</c> (-1 = not adapted). One descriptor set and one dispatch per (layer, projection) however many experts the adapter targets; the packed size is the adapted experts only.
     /// </summary>
-    public readonly record struct PackedExperts(VulkanDevice.Buffer B, VulkanDevice.Buffer A, VulkanDevice.Buffer SlotOf, int InputDim, int OutputDim, int Rank, int NumExperts, int Slots) : IDisposable
+    /// <remarks><paramref name="HostSlotOf"/> is the host copy of <paramref name="SlotOf"/> (test mutants build a permuted table from it).</remarks>
+    public readonly record struct PackedExperts(VulkanDevice.Buffer B, VulkanDevice.Buffer A, VulkanDevice.Buffer SlotOf, int InputDim, int OutputDim, int Rank, int NumExperts, int Slots,
+                                                int[]? HostSlotOf = null) : IDisposable
     {
         /// <inheritdoc/>
         public void Dispose() { B.Dispose(); A.Dispose(); SlotOf.Dispose(); }
@@ -229,18 +251,30 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// <summary>Number of per-site (non-packed) entries; each takes one descriptor set per delta stage.</summary>
     public int SiteCount => _layers.Count;
 
-    private static unsafe void PackExperts(VulkanDevice device, ILoraAdapter adapter, int rank, float scale, FactorFormat format, Dictionary<(int, string), PackedExperts> packed)
+    private static unsafe void PackExperts(VulkanDevice device, ILoraAdapter adapter, int rank, float scale, FactorFormat format, Dictionary<(int, string), PackedExperts> packed,
+                                           SitePolicy? policy = null)
     {
         var groups = new Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>>();
         foreach (var (layer, proj, region, w) in adapter.EnumerateWeights() ?? [])
         {
-            if (region != LoraRegion.Any || !proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) continue;
-            var parts = proj.Split('.');   // mlp.experts.{e}.{kind}
-            if (parts.Length != 4 || !int.TryParse(parts[2], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int expert)
-                || expert.ToString(System.Globalization.CultureInfo.InvariantCulture) != parts[2])
-                throw new ArgumentException($"LoRA expert site '{proj}' is not mlp.experts.{{j}}.{{gate,up,down}}_proj (canonical decimal index).");
-            if (!groups.TryGetValue((layer, parts[3]), out var list)) groups[(layer, parts[3])] = list = new();
-            if (list.Any(e => e.Expert == expert)) throw new ArgumentException($"LoRA layer {layer}: duplicate expert {expert} for '{parts[3]}'.");   // a duplicate would silently overwrite its slot
+            if (region != LoraRegion.Any) continue;
+            int expert; string kind;
+            if (policy is not null)
+            {
+                if (policy.ParseExpert(proj) is not { } pe) continue;
+                (expert, kind) = pe;
+            }
+            else
+            {
+                if (!proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) continue;
+                var parts = proj.Split('.');   // mlp.experts.{e}.{kind}
+                if (parts.Length != 4 || !int.TryParse(parts[2], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out expert)
+                    || expert.ToString(System.Globalization.CultureInfo.InvariantCulture) != parts[2])
+                    throw new ArgumentException($"LoRA expert site '{proj}' is not mlp.experts.{{j}}.{{gate,up,down}}_proj (canonical decimal index).");
+                kind = parts[3];
+            }
+            if (!groups.TryGetValue((layer, kind), out var list)) groups[(layer, kind)] = list = new();
+            if (list.Any(e => e.Expert == expert)) throw new ArgumentException($"LoRA layer {layer}: duplicate expert {expert} for '{kind}'.");   // a duplicate would silently overwrite its slot
             list.Add((expert, w));
         }
         foreach (var ((layer, kind), list) in groups)
@@ -283,7 +317,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
             }
             catch { b?.Dispose(); a?.Dispose(); s?.Dispose(); throw; }
             finally { pool.Return(bAll); pool.Return(aAll); }
-            packed[(layer, kind)] = new PackedExperts(b, a, s, inDim, outDim, rank, numExperts, list.Count);
+            packed[(layer, kind)] = new PackedExperts(b, a, s, inDim, outDim, rank, numExperts, list.Count, slotOf);
         }
     }
 

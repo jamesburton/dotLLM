@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Cpu.Kernels;
@@ -20,7 +21,11 @@ internal delegate void OlalaVkTraceSink(string name, float[] data, int rows, int
 /// default: CLAUDE.md precision rule 1 forbids F32 activation storage without the user's sign-off.
 /// </param>
 /// <param name="MaxChunk">Tokens per submission (prefill chunk), bounds the activation scratch.</param>
-internal sealed record OlalaVulkanOptions(bool ActivationF32 = false, int MaxChunk = 256);
+/// <param name="AllowF32Weights">
+/// TEST-ONLY (#2166): accept F32 projection weights, read in place by the <c>*_f32</c> shaders. The merged-weights LoRA oracle stores an adapted projection as
+/// <c>W + scale A B</c> in F32 so the oracle is exact (a BF16 merge moves the synthetic model's logits by as much as the adapter does). Never set by the loader.
+/// </param>
+internal sealed record OlalaVulkanOptions(bool ActivationF32 = false, int MaxChunk = 256, bool AllowF32Weights = false);
 
 /// <summary>
 /// Vulkan forward of OVHcloud Olala (<c>olala</c>, issue #1983; CPU reference: <see cref="OlalaTransformerModel"/>, semantics in
@@ -36,7 +41,7 @@ internal sealed record OlalaVulkanOptions(bool ActivationF32 = false, int MaxChu
 /// <para>The model owns its sequence state like the CPU model: positions must continue it, and a call at position 0 restarts it. One command
 /// buffer per chunk of <see cref="OlalaVulkanOptions.MaxChunk"/> tokens (decode = one submission per token).</para>
 /// </remarks>
-public sealed unsafe class VulkanOlalaTransformerModel : IModel
+public sealed unsafe partial class VulkanOlalaTransformerModel : IModel
 {
     private sealed class Mat
     {
@@ -95,6 +100,10 @@ public sealed unsafe class VulkanOlalaTransformerModel : IModel
     // barrier tracking
     private readonly HashSet<nint> _pendingW = new(), _pendingR = new();
     private nint _cmd;
+    private long _dispatches;
+
+    /// <summary>Dispatches recorded since construction (diagnostics: the LoRA dispatch cost per forward is the difference of two readings).</summary>
+    internal long Dispatches => _dispatches;
 
     /// <inheritdoc/>
     public ModelConfig Config { get; }
@@ -226,6 +235,7 @@ public sealed unsafe class VulkanOlalaTransformerModel : IModel
             if (l.LastKv is { } k) _device.FillBufferSynchronous(k, 0);
         }
         _length = 0;
+        _binding.Reset();
     }
 
     // ───────────────────────────── loading ─────────────────────────────
@@ -273,7 +283,7 @@ public sealed unsafe class VulkanOlalaTransformerModel : IModel
                 QuantizationType.Q8_0 => inDim % 32 == 0,
                 QuantizationType.Q6_K => inDim % 256 == 0,
                 QuantizationType.BF16 => inDim % 2 == 0,
-                QuantizationType.F32 => allowF32,
+                QuantizationType.F32 => allowF32 || opt.AllowF32Weights,
                 _ => false,
             };
             if (!ok)
@@ -408,6 +418,7 @@ public sealed unsafe class VulkanOlalaTransformerModel : IModel
     private static string Wt(QuantizationType qt) => qt switch
     {
         QuantizationType.Q8_0 => "q8_0", QuantizationType.Q6_K => "q6_k", QuantizationType.BF16 => "bf16",
+        QuantizationType.F32 => "f32",   // test-only merged-weights oracle (OlalaVulkanOptions.AllowF32Weights)
         _ => throw new NotSupportedException($"olala Vulkan has no kernel for {qt}."),
     };
 
@@ -433,6 +444,7 @@ public sealed unsafe class VulkanOlalaTransformerModel : IModel
             if (((writeMask >> i) & 1u) != 0) _pendingW.Add(bufs[i].Handle); else _pendingR.Add(bufs[i].Handle);
         }
         k.Record(_cmd, bufs, push, gx, gy, gz);
+        _dispatches++;
     }
 
     private static uint F(float f) => BitConverter.SingleToUInt32Bits(f);
@@ -517,21 +529,23 @@ public sealed unsafe class VulkanOlalaTransformerModel : IModel
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
-        => ForwardCore(tokenIds, positions, deviceId, lastOnly: false);
+        => ForwardCore(tokenIds, positions, deviceId, lastOnly: false, adapter: null);
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
-        => ForwardCore(tokenIds, positions, deviceId, lastOnly: false);
+        => ForwardCore(tokenIds, positions, deviceId, lastOnly: false, adapter: null);
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly)
-        => ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly);
+        => ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly, adapter: null);
 
-    private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, bool lastOnly)
+    private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, bool lastOnly, ILoraAdapter? adapter)
     {
         int T = tokenIds.Length;
         if (T == 0 || T != positions.Length) throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
-        if (positions[0] == 0 && _length != 0) ResetSequenceState();
+        if (adapter is not null) RequireAdapterAcceptable(adapter);   // the adapter is admitted whole before any state change
+        // Position 0 starts a new sequence. A bound state at length 0 is one a failed forward left behind: reset it too.
+        if (positions[0] == 0 && (_length != 0 || _binding.IsBound)) ResetSequenceState();
         for (int i = 0; i < T; i++)
             if (positions[i] != _length + i)
                 throw new ArgumentException($"olala keeps its own sequence state: positions[{i}] = {positions[i]} but the state is at {_length + i}.");
@@ -540,6 +554,9 @@ public sealed unsafe class VulkanOlalaTransformerModel : IModel
         for (int i = 0; i < T; i++)
             if ((uint)tokenIds[i] >= (uint)_vocab)
                 throw new ArgumentOutOfRangeException(nameof(tokenIds), $"Token ID {tokenIds[i]} at position {i} is out of range [0, {_vocab}).");
+        // The recurrent state and the K/V history are pinned to the adapter (or the base model) that advanced them (#2143): a different one cannot continue them.
+        _binding.Bind(adapter, "The olala Vulkan sequence state");
+        BeginLora(adapter);
         EnsureKvCapacity(_length + T);
 
         int rows = lastOnly ? 1 : T;
@@ -556,6 +573,7 @@ public sealed unsafe class VulkanOlalaTransformerModel : IModel
             }
         }
         catch { result.Dispose(); throw; }
+        finally { _loraOn = false; }
         _length += T;
         return result;
     }
@@ -611,24 +629,25 @@ public sealed unsafe class VulkanOlalaTransformerModel : IModel
 
     private void RecordSsm(Layer l, int T)
     {
-        Gemv(l.SsmIn!, _res, _zxdt, T); Sp("M ssm_in");
-        Gemv(l.SsmInDyn!, _res, _dyn, T); Sp("M ssm_in_dyn");
+        Gemv(l.SsmIn!, _res, _zxdt, T); LoraDense(l.Index, OlalaLoraSites.SsmIn, l.SsmIn!, _res, _zxdt, T); Sp("M ssm_in");
+        Gemv(l.SsmInDyn!, _res, _dyn, T); LoraDense(l.Index, OlalaLoraSites.SsmInDyn, l.SsmInDyn!, _res, _dyn, T); Sp("M ssm_in_dyn");
         var k = Kernel("mamba", "olala_mamba3_step", 5, 7, (uint)_N, (uint)_R);
         Run(k, (1u << 3) | (1u << 4), [(uint)T, (uint)_heads, (uint)_P, (uint)_N, (uint)_R, (uint)_A, F(_eps)], (uint)_heads, 1, 1,
             _zxdt, _dyn, l.Params!, l.SsmState!, _ssmY);
         Sp("M mamba3_step");
         TraceBuf($"blk.{l.Index}.ssm_y", _ssmY, T, _heads * _P);
-        Gemv(l.MixerOut, _ssmY, _mix, T); Sp("M out_proj");
+        Gemv(l.MixerOut, _ssmY, _mix, T); LoraDense(l.Index, OlalaLoraSites.AttnOutput, l.MixerOut, _ssmY, _mix, T); Sp("M out_proj");
     }
 
     private void RecordAttention(Layer l, int T, int basePos)
     {
-        Gemv(l.Q!, _res, _q, T);
-        Gemv(l.WaK!, _res, _ak, T); Gemv(l.WaV!, _res, _av, T);
-        Gemv(l.WbK!, _res, _bk, T); Gemv(l.WbV!, _res, _bv, T);
-        Gemv(l.ShiftK!, _res, _sk, T); Gemv(l.ShiftV!, _res, _sv, T);
-        Gemv(l.Lambda!, _res, _lam, T);
-        Gemv(l.Gate!, _res, _gate, T);
+        void G(Mat w, VulkanDevice.Buffer y, string site) { Gemv(w, _res, y, T); LoraDense(l.Index, site, w, _res, y, T); }
+        G(l.Q!, _q, OlalaLoraSites.AttnQ);
+        G(l.WaK!, _ak, OlalaLoraSites.AttnWaK); G(l.WaV!, _av, OlalaLoraSites.AttnWaV);
+        G(l.WbK!, _bk, OlalaLoraSites.AttnWbK); G(l.WbV!, _bv, OlalaLoraSites.AttnWbV);
+        G(l.ShiftK!, _sk, OlalaLoraSites.AttnShiftK); G(l.ShiftV!, _sv, OlalaLoraSites.AttnShiftV);
+        G(l.Lambda!, _lam, OlalaLoraSites.AttnLambda);
+        G(l.Gate!, _gate, OlalaLoraSites.AttnGate);
         Sp("V proj gemvs (9)");
         var kv = Kernel("tpakv", "olala_tpa_kv", 10, 7);
         uint[] pc0 = [(uint)T, (uint)basePos, (uint)_nk, (uint)_hd, (uint)_rank, 0u, F(_eps)];
@@ -641,25 +660,76 @@ public sealed unsafe class VulkanOlalaTransformerModel : IModel
             (uint)_nk, (uint)T, 1, _q, l.KCache!, l.VCache!, _lam, _gate, l.QNorm!, l.Scaler!, _attnY);
         Sp("V tpa_attn");
         TraceBuf($"blk.{l.Index}.attn_y", _attnY, T, _nk * _snr * _hd);
-        Gemv(l.MixerOut, _attnY, _mix, T); Sp("V out_proj");
+        Gemv(l.MixerOut, _attnY, _mix, T); LoraDense(l.Index, OlalaLoraSites.AttnOutput, l.MixerOut, _attnY, _mix, T); Sp("V out_proj");
     }
 
+    /// <summary>
+    /// Latent MoE + shared expert. Under an adapter every linear site may carry a delta (<see cref="OlalaLoraSites"/>); an ADAPTED router, shared up or routed up switches to its
+    /// delta-input / pre-activation variant, an unadapted one keeps its fused kernel.
+    /// </summary>
     private void RecordMoe(Layer l, int T)
     {
-        var route = Kernel("route", "olala_moe_route", 5, 4);
-        Run(route, (1u << 3) | (1u << 4), [(uint)_hidden, (uint)_experts, (uint)_topk, F(_o.ExpertWeightsScale)], (uint)T, 1, 1,
-            l.RouterW, _res, l.ExpertBias, _sel, _selW);
+        if (TryLoraSite(l.Index, OlalaLoraSites.Router, _hidden, _experts, out var router))
+        {
+            // the delta joins the F32 logit inside the route kernel (before the sigmoid, the selection bias and the top-k); the logit is never stored
+            LoraStage1(_res, router.B, T, _hidden, 0);
+            LoraRouterDispatches++;
+            uint tmpF32 = LoraTmpF32 ? 1u : 0u;
+            var routeL = Kernel($"lorarouter|{tmpF32}", "olala_moe_route_lora", 7, 7, tmpF32);
+            Run(routeL, (1u << 3) | (1u << 4),
+                [(uint)_hidden, (uint)_experts, (uint)_topk, F(_o.ExpertWeightsScale), (uint)_loraStaged!.Rank, (uint)LoraFmt,
+                 LoraMutant == VulkanOlalaLoraMutant.RouterDeltaAfterTopK ? 1u : 0u],
+                (uint)T, 1, 1, l.RouterW, _res, l.ExpertBias, _sel, _selW, _loraTmp!, router.A);
+        }
+        else
+        {
+            var route = Kernel("route", "olala_moe_route", 5, 4);
+            Run(route, (1u << 3) | (1u << 4), [(uint)_hidden, (uint)_experts, (uint)_topk, F(_o.ExpertWeightsScale)], (uint)T, 1, 1,
+                l.RouterW, _res, l.ExpertBias, _sel, _selW);
+        }
         Sp("moe route");
-        Gemv(l.LatentDown, _res, _x0, T); Sp("moe latent_down");
-        var up = Kernel("moeup|" + Wt(l.UpExps.Qt), "olala_moe_up_" + Wt(l.UpExps.Qt), 4, 3);
-        Run(up, 1u << 2, [(uint)_ff, (uint)_lat, (uint)_topk], (uint)_ff, (uint)(T * _topk), 1, l.UpExps.Buf, _x0, _h, _sel);
+        EmitSelection(l.Index, T);
+        Gemv(l.LatentDown, _res, _x0, T); LoraDense(l.Index, OlalaLoraSites.LatentDown, l.LatentDown, _res, _x0, T); Sp("moe latent_down");
+
+        int rows = T * _topk;
+        bool upLora = TryLoraExperts(l.Index, up: true, out var upPe, out var upSlots);
+        bool upAfterAct = LoraMutant == VulkanOlalaLoraMutant.UpDeltaAfterActivation;
+        bool preact = upLora && !upAfterAct;
+        var up = preact
+            ? Kernel("moeuppre|" + Wt(l.UpExps.Qt), "olala_moe_up_preact_" + Wt(l.UpExps.Qt), 4, 3)
+            : Kernel("moeup|" + Wt(l.UpExps.Qt), "olala_moe_up_" + Wt(l.UpExps.Qt), 4, 3);
+        Run(up, 1u << 2, [(uint)_ff, (uint)_lat, (uint)_topk], (uint)_ff, (uint)rows, 1, l.UpExps.Buf, _x0, _h, _sel);
+        if (upLora)
+        {
+            // + delta, then ReLU^2 of EVERY (token, slot) row: the pre-activation up ran without it (the mutant adds the delta after the fused ReLU^2 instead)
+            LoraStage1(_x0, upPe.B, rows, _lat, 1, _sel, upSlots, upPe.NumExperts);
+            LoraStage2(upPe.A, _h, rows, _ff, 1, upAfterAct ? 0 : 1, _sel, upSlots, null, upPe.NumExperts);
+            LoraExpertDispatches += 2;
+        }
         Sp("moe up_exps");
         var down = Kernel("moedown|" + Wt(l.DownExps.Qt), "olala_moe_down_" + Wt(l.DownExps.Qt), 5, 3);
         Run(down, 1u << 2, [(uint)_lat, (uint)_ff, (uint)_topk], (uint)_lat, (uint)T, 1, l.DownExps.Buf, _h, _routedLat, _sel, _selW);
+        if (TryLoraExperts(l.Index, up: false, out var downPe, out var downSlots))
+        {
+            // per (token, slot) B h, then per token the routing-weighted sum of A tmp over the adapted slots
+            LoraStage1(_h, downPe.B, rows, _ff, 2, _sel, downSlots, downPe.NumExperts);
+            var w = LoraMutant == VulkanOlalaLoraMutant.DownDeltaUnweighted ? OnesSelW() : _selW;
+            LoraStage2(downPe.A, _routedLat, T, _lat, 2, 0, _sel, downSlots, w, downPe.NumExperts);
+            LoraExpertDispatches += 2;
+        }
         Sp("moe down_exps");
-        Gemv(l.LatentUp, _routedLat, _routed, T); Sp("moe latent_up");
-        Gemv(l.SharedUp, _res, _sh, T, epi: 1); Sp("moe shared_up");
-        Gemv(l.SharedDown, _sh, _mix, T, epi: 2, aux: _routed); Sp("moe shared_down");
+        Gemv(l.LatentUp, _routedLat, _routed, T); LoraDense(l.Index, OlalaLoraSites.LatentUp, l.LatentUp, _routedLat, _routed, T); Sp("moe latent_up");
+        if (TryLoraSite(l.Index, OlalaLoraSites.SharedUp, l.SharedUp.In, l.SharedUp.Out, out _))
+        {
+            // an adapted shared up runs without its fused ReLU^2 and stage 2 applies it after the delta (the mutant: the delta after the fused ReLU^2)
+            Gemv(l.SharedUp, _res, _sh, T, epi: upAfterAct ? 1 : 0);
+            LoraDense(l.Index, OlalaLoraSites.SharedUp, l.SharedUp, _res, _sh, T, epi: upAfterAct ? 0 : 1);
+        }
+        else Gemv(l.SharedUp, _res, _sh, T, epi: 1);
+        Sp("moe shared_up");
+        Gemv(l.SharedDown, _sh, _mix, T, epi: 2, aux: _routed);
+        LoraDense(l.Index, OlalaLoraSites.SharedDown, l.SharedDown, _sh, _mix, T);   // linear: joins after the fused residual add
+        Sp("moe shared_down");
     }
 
     // ───────────────────────────── lifetime ─────────────────────────────
@@ -693,6 +763,7 @@ public sealed unsafe class VulkanOlalaTransformerModel : IModel
     /// <inheritdoc/>
     public void Dispose()
     {
+        DisposeLora();
         foreach (var k in _kernels.Values) k.Dispose();
         _kernels.Clear();
         _submit.Dispose();

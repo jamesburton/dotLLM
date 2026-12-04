@@ -16,12 +16,46 @@ layout(set = 0, binding = 2, std430) readonly  buffer BufBias { float ebias[]; }
 layout(set = 0, binding = 3, std430) writeonly buffer BufSel  { uint sel[]; };      // [T, topk]
 layout(set = 0, binding = 4, std430) writeonly buffer BufSelW { ACT_T selw[]; };    // [T, topk]
 
+#ifdef LORA_DELTA
+// Runtime LoRA on the router (#2166): the delta joins the F32 logit BEFORE the sigmoid, the selection bias and the top-k, in registers (the logit is never stored).
+//   logit[e] += sum_r A[e, r] * tmp[t, r]     (tmp = B x from olala_lora_b, BF16 or F32 per TMP_F32; alpha / rank folded into B; A F16 / BF16 / F32 per fmt)
+// late = 1 is a TEST-ONLY mutant (proves the tests can fail): the selection uses the base scores and only the routing weights see the delta.
+layout(constant_id = 0) const uint TMP_F32 = 0u;
+layout(set = 0, binding = 5, std430) readonly  buffer BufTmp  { uint tmpw[]; };
+layout(set = 0, binding = 6, std430) readonly  buffer BufA    { uint aw[]; };
+layout(push_constant) uniform PushConstants {
+    uint H;
+    uint E;       // <= 1024
+    uint topk;    // <= 16
+    float scale;
+    uint rank;
+    uint fmt;     // factor storage: 0 F16, 1 BF16, 2 F32
+    uint late;
+} pc;
+float loraA(uint e) {
+    if (pc.fmt == 2u) return uintBitsToFloat(aw[e]);
+    uint w = aw[e >> 1u];
+    if (pc.fmt == 0u) { vec2 h = unpackHalf2x16(w); return (e & 1u) == 0u ? h.x : h.y; }
+    return (e & 1u) == 0u ? bf16Lo(w) : bf16Hi(w);
+}
+float loraTmp(uint t, uint r) {
+    if (TMP_F32 == 1u) return uintBitsToFloat(tmpw[t * pc.rank + r]);
+    uint w = tmpw[t * ((pc.rank + 1u) >> 1u) + (r >> 1u)];
+    return (r & 1u) == 0u ? bf16Lo(w) : bf16Hi(w);
+}
+float loraDelta(uint t, uint e) {
+    float acc = 0.0;
+    for (uint r = 0u; r < pc.rank; ++r) acc = fma(loraA(e * pc.rank + r), loraTmp(t, r), acc);
+    return acc;
+}
+#else
 layout(push_constant) uniform PushConstants {
     uint H;
     uint E;       // <= 1024
     uint topk;    // <= 16
     float scale;
 } pc;
+#endif
 
 shared vec4  sx4[1024];           // the token row (H <= 4096, H % 4 == 0)
 shared float sig[1024];           // sigmoid scores
@@ -54,12 +88,26 @@ void main() {
             a3 = fma(w3.x, x.x, a3); a3 = fma(w3.y, x.y, a3); a3 = fma(w3.z, x.z, a3); a3 = fma(w3.w, x.w, a3);
         }
         a0 = subgroupAdd(a0); a1 = subgroupAdd(a1); a2 = subgroupAdd(a2); a3 = subgroupAdd(a3);
+#ifdef LORA_DELTA
+        if (subgroupElect()) {
+            float a[4] = float[4](a0, a1, a2, a3);
+            for (uint j = 0u; j < 4u; ++j) {
+                uint e = e0 + j;
+                if (e >= pc.E) break;
+                float ad = a[j] + loraDelta(t, e);
+                float sa = sigmoidF(ad);
+                sig[e] = sa;
+                scored[e] = (pc.late != 0u ? sigmoidF(a[j]) : sa) + ebias[e];
+            }
+        }
+#else
         if (subgroupElect()) {
             float s0 = sigmoidF(a0); sig[e0] = s0; scored[e0] = s0 + ebias[e0];
             if (e0 + 1u < pc.E) { float s1 = sigmoidF(a1); sig[e0 + 1u] = s1; scored[e0 + 1u] = s1 + ebias[e0 + 1u]; }
             if (e0 + 2u < pc.E) { float s2 = sigmoidF(a2); sig[e0 + 2u] = s2; scored[e0 + 2u] = s2 + ebias[e0 + 2u]; }
             if (e0 + 3u < pc.E) { float s3 = sigmoidF(a3); sig[e0 + 3u] = s3; scored[e0 + 3u] = s3 + ebias[e0 + 3u]; }
         }
+#endif
     }
     barrier();
 

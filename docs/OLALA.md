@@ -1,6 +1,6 @@
 # Olala (OVHcloud) — architecture notes
 
-**Status:** CPU reference forward (issue #1970, epic #1969). Vulkan forward: issue #1983 (section 8). CUDA forward: issue #1984 (section 9); CUDA runtime LoRA on every linear site: implemented, unverified on hardware (section 10).
+**Status:** CPU reference forward (issue #1970, epic #1969). Vulkan forward: issue #1983 (section 8). CUDA forward: issue #1984 (section 9); CUDA runtime LoRA on every linear site: implemented, unverified on hardware (section 10); Vulkan runtime LoRA: implemented, unverified on hardware (section 11).
 Models: `OVHaiLLM/Olala-v1.0-mini-7A1B` (HF `model_type: olala`, `OlalaForCausalLM`, custom code) and the later translate / summarise / SFT /
 base variants that share the arch. GGUF: `OVHaiLLM/Olala-v1.0-mini-7A1B-GGUF` (`general.architecture = olala`).
 
@@ -361,3 +361,44 @@ Kernel-level mutants (`scripts/olala-lora-mutants.ps1`, 12 edits of `olala.cu`, 
 only for adapted experts, routed down unweighted or reading the wrong hidden row, dense apply always ReLU^2 / scale dropped / wrong row stride, `olala_moe_up` ignoring `epi`, BF16 tmp rounding replaced by truncation) need the GPU run; `-GenerateOnly`
 proves every patch applies and compiles (done on the dev host: 12 of 12). `OlalaLoraMergedOracleCpuTests` (CPU only) proves the instrument: the alpha-0 merge is bit-identical to the base forward, the merged tensors equal `W + scale A B` (expert slice only),
 the factors are F16-exact, and every one of the 19 site groups moves the CPU logits (weakest: `attn_shift_k`, KL 3e-6).
+
+## 11. Runtime LoRA on Vulkan (issue #2166, epic #2143) — implemented, unverified on hardware
+
+`VulkanOlalaTransformerModel` (partial, `VulkanOlalaTransformerModel.Lora.cs`) applies a runtime adapter at every site of `OlalaLoraSites` (same contract, admission and refusals as
+the CPU and CUDA hosts; never merged; quantized weights stay quantized). Kernels (bodies `olala_lora_b.glsl` / `olala_lora_a.glsl`, wrappers from `gen_olala_wrappers.py`, each in the BF16 and
+the `_f32act` reference arm):
+
+| site | Vulkan route when adapted (an unadapted site keeps the fused kernel) |
+|---|---|
+| dense sites (M `ssm_in` / `ssm_in_dyn`, V projections, `attn_output`, latent, shared down) | base GEMV, then `olala_lora_b` (stage 1, `tmp = B x`, x = the stored activation) and `olala_lora_a` (stage 2, in-place `y += A tmp` on the stored output) |
+| `ffn_gate_inp` (router) | stage 1, then `olala_moe_route_lora` (`olala_moe_route.glsl` + `LORA_DELTA`): `A tmp` joins the F32 logit in registers before the sigmoid, the bias and the top-k; no logit is stored |
+| `ffn_up_shexp` | GEMV with epilogue 0 (no ReLU^2), then stage 1 and stage 2 with ReLU^2 after the delta |
+| `ffn_up_exps.{j}` | `olala_moe_up_preact_*` (`MOE_UP_PREACT`, pre-activation store), expert-indexed stage 1 (`x0[p / topk]`), stage 2 MODE 1: delta for an adapted expert, ReLU^2 for **every** (token, slot) row |
+| `ffn_down_exps.{j}` | base `olala_moe_down`, expert-indexed stage 1 (`h[p]`), stage 2 MODE 2: per token `sum_s w[t,s] * delta_e(s)` over the adapted slots (routing-weighted like the expert output) |
+
+Expert factors are packed one buffer pair per (layer, up/down) with a `slotOf[expert]` table (`VulkanLoraAdapter.UploadAs` with the Olala `SitePolicy`; any subset of experts; one descriptor set per
+(layer, projection)). The upload is checked against the adapter (every dense and expert entry must reach the device) and the previous adapter is released only once the new one is up.
+
+**Precision.** Factors F16 by default (`DOTLLM_VK_LORA_FACTORS` = f32 | f16 | bf16), `alpha / rank` folded into B before narrowing, widened in registers, F32 accumulate. Activations are read and
+written as stored (BF16), never widened: an adapted site output is rounded once more than the base. `tmp[rows, rank]` is BF16 by default (two ranks per 32-bit word; `DOTLLM_LORA_TMP=f32` selects F32;
+any other value is an error), never F16 (B h on ReLU^2 activations of ~1e9 would overflow it). Any rank: stage 1 tiles the rank axis by 8 per workgroup, stage 2 and the router loop over it. The delta
+kernels read factors and tmp as 32-bit words and activations through the 16-bit storage every Olala kernel already needs: `BuildFromGguf` refuses a device without `storageBuffer16BitAccess`, so no
+LoRA path can run without it and no fallback is needed. No new FP32 storage: tmp is BF16 (the F32 tmp is an opt-out), the F32 SSM state is the existing signed-off exception.
+
+**Dispatches per layer** (all sites adapted; prefill and decode alike): M 13 -> 32 (+6 mixer, +13 MoE), V 22 -> 55 (+20 mixer, +13 MoE). The MoE +13 is router +1 (stage 1; the route kernel is
+swapped, not added), latent down / latent up / shared up / shared down / routed up / routed down +2 each (the shared-up GEMV and the routed up are swapped for their unfused variants). 7A1B
+(29 M + 7 V + embed + LM head): 533 -> 1,315 dispatches per forward. Untargeted sites cost nothing; `alpha = 0` records no delta and keeps every fused kernel (bit-identical to the base).
+Factor memory is the CUDA figure above (2.17 MB per rank for the non-expert sites, 42.5 MB per rank for all experts); tmp is ~3 KB per rank (256-token chunk x top-6 rows, BF16). There is no
+free-memory admission check yet (an allocation failure during staging throws and keeps the previous adapter).
+
+**State.** One model-owned sequence; it is bound to the adapter that advanced it with `RecurrentAdapterBinding` (bound in the forward before any device work, reset by `ResetSequenceState` and by a
+call at position 0): continuing it under another adapter or the base model throws and changes nothing.
+
+**Tests (a Vulkan runner; none run on the dev host).** `VulkanOlalaLoraTests` (GPU, fixture `SyntheticOlalaGguf`, `MVMMV`, 8 experts top 3): the oracle is the adapter MERGED into the weights of an
+identical GGUF on the SAME backend (`OlalaLoraSyntheticFixture.WriteMerged`: `W + (alpha/rank) A B` in double, stored as F32 and read in place by the TEST-ONLY F32-weight shaders `olala_{gemv,moe_up,moe_up_preact,moe_down}_f32`,
+`OlalaVulkanOptions.AllowF32Weights`, never set by the loader; a BF16 merge is not an oracle here: on the CPU it moves the all-sites logits by 1.06 against an adapter effect of 1.5), every layer's expert selection asserted identical before
+logits; per site group (21, incl. even-experts-only up / down so unadapted experts are routed in the same forward) in both activation arms; all sites at rank 4 and rank 37; F32 tmp; BF16 and F32
+factors; null and alpha-0 bit identity (the alpha-0 BF16 rewrite bit-identical; the alpha-0 F32 merge prints the oracle's kernel floor); adapter switch, base after adapter and binding; refusal before any state change; mutants (each site group skipped,
+wrong layer, router delta after the top-k, shared / routed up delta after ReLU^2, routed down unweighted, wrong expert for up and down) that must deviate by more than 3x the correct hook's error or change a selection; a CPU cross-check of
+adapter EFFECTS on a fixture whose router gaps are asserted on the CPU. Tolerances are **provisional** and every test prints its measured error. `OlalaLoraVulkanFixtureCpuTests` (CPU) proves the
+instrument: alpha-0 merge byte-identical, merged tensors = round(W + scale A B) only in the adapted slice, CPU hook = CPU F32 merge, the BF16 merge floor, the router gaps, the env parser and the SPIR-V presence.

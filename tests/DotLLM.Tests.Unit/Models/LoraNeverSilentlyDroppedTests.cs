@@ -47,6 +47,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         "Qwen3MoeHybridTransformerModel",
         "Qwen4ExpTransformerModel",
         "TransformerModel",
+        "VulkanOlalaTransformerModel",
         "VulkanQwen3HybridDenseTransformerModel",
         "VulkanQwen3MoeHybridTransformerModel",
         "VulkanTransformerModel",
