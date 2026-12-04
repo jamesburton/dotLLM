@@ -210,6 +210,17 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
     private DotLLM.Core.Lora.LoraLayerWindows LoraWindows
         => LazyInitializer.EnsureInitialized(ref _loraWindows, () => new DotLLM.Core.Lora.LoraLayerWindows(0, _splitLayer, Config.NumLayers));
 
+    /// <summary>
+    /// The site names this host's admission can accept (#2215): each stage is a <see cref="VulkanTransformerModel"/> that admits and uploads its window under its own
+    /// contract, so the pipeline's set and contract are its stages'.
+    /// </summary>
+    internal static readonly string[] VulkanLoraSiteNames = VulkanTransformerModel.VulkanLoraSiteNames;
+
+    /// <summary>True when <paramref name="proj"/> is one of <see cref="VulkanLoraSiteNames"/> (any expert index).</summary>
+    internal static bool IsVulkanLoraSiteName(string proj) => VulkanTransformerModel.IsVulkanLoraSiteName(proj);
+
+    /// <summary>The uploader contract the stages use (#2215).</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = VulkanTransformerModel.LoraSiteContract;
     /// <inheritdoc/>
     /// <remarks>Read-only and cached per adapter: each stage's per-site check of its window (with the stage's global layer offset for per-layer shapes).</remarks>
     public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
