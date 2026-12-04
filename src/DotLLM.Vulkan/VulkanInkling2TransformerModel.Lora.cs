@@ -66,14 +66,11 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
 
     private static bool? s_tmpBf16Env;
     private bool Tmp16 => (_loraCached?.Format ?? VulkanLoraAdapter.FactorFormat.F16) != VulkanLoraAdapter.FactorFormat.F32
-                          && (LoraTmpBf16Override ?? (s_tmpBf16Env ??= ParseTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"))));
+                          && (LoraTmpBf16Override ?? (s_tmpBf16Env ??= VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"))));
     private string TmpName => Tmp16 ? "_t16" : "";
     private string TmpKey => Tmp16 ? "|t16" : "";
     private long TmpElemBytes => Tmp16 ? sizeof(ushort) : sizeof(float);
 
-    internal static bool ParseTmpEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
-        : v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? false
-        : throw new ArgumentException($"DOTLLM_LORA_TMP='{v}' is not one of f32, bf16.");
     internal string? LoraMutSite { get; set; }
 
     /// <summary>Test seam: the factor storage format of the next adapter upload (null = <c>DOTLLM_VK_LORA_FACTORS</c>, F16 by default).</summary>
@@ -99,7 +96,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         try
         {
             format = FactorFormatOverride ?? VulkanLoraAdapter.FormatFromEnvironment();
-            if (format != VulkanLoraAdapter.FactorFormat.F32 && LoraTmpBf16Override is null) s_tmpBf16Env ??= ParseTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
+            if (format != VulkanLoraAdapter.FactorFormat.F32 && LoraTmpBf16Override is null) s_tmpBf16Env ??= VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
         }
         catch (ArgumentException e) { throw new LoraNotSupportedException($"LoRA '{adapter.Name}': {e.Message}"); }
         if (ReferenceEquals(adapter, _loraValidated) && format == _loraValidatedFormat) return;

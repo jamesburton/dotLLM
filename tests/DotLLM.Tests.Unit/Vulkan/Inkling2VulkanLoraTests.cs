@@ -610,11 +610,11 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     [Fact]
     public void LoraTmpEnvironment_ParsesF32Bf16AndDefault_AndRejectsTheRest()
     {
-        Assert.True(VulkanInkling2TransformerModel.ParseTmpEnv(null));
-        Assert.True(VulkanInkling2TransformerModel.ParseTmpEnv(""));
-        Assert.True(VulkanInkling2TransformerModel.ParseTmpEnv("BF16"));
-        Assert.False(VulkanInkling2TransformerModel.ParseTmpEnv("f32"));
-        Assert.Throws<ArgumentException>(() => VulkanInkling2TransformerModel.ParseTmpEnv("f16"));
+        Assert.True(VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(null));
+        Assert.True(VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(""));
+        Assert.True(VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv("BF16"));
+        Assert.False(VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv("f32"));
+        Assert.Throws<ArgumentException>(() => VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv("f16"));
     }
 
     // ───────────────────────────── identity, factor formats ─────────────────────────────
