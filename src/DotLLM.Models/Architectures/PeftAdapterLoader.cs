@@ -208,8 +208,7 @@ public static unsafe class PeftAdapterLoader
             }
 
             // PEFT factors are in Hugging Face row order; a llama.cpp GGUF of the Llama family stores q/k rows permuted (#2200).
-            if (baseConfig is not null)
-                LlamaCppQkRowPermutation.ApplyToPeftAdapter(adapter, baseConfig);
+            LlamaCppQkRowPermutation.ConvertToBaseOrder(adapter, LoraQkRowOrder.HuggingFace, baseConfig, PeftUpProjectionElements(safetensors));
 
             transferred = true;
             return adapter;
@@ -218,6 +217,20 @@ public static unsafe class PeftAdapterLoader
         {
             if (!transferred) adapter.Dispose();
         }
+    }
+
+    /// <summary>Element counts of the q/k <c>lora_B</c> tensors as stored in the file (the row-width source for the #2200 permutation).</summary>
+    private static LlamaCppQkRowPermutation.UpProjectionElements PeftUpProjectionElements(SafetensorsFile file)
+    {
+        var counts = new Dictionary<(int, string, LoraRegion), long>();
+        foreach (var t in file.Tensors)
+        {
+            var m = ProjectionPathRegex.Match(t.Name);
+            if (!m.Success || m.Groups["which"].Value != "B" || m.Groups["proj"].Value is not ("q_proj" or "k_proj")) continue;
+            var region = m.Groups["enc"].Success ? LoraRegion.Encoder : m.Groups["dec"].Success ? LoraRegion.Decoder : LoraRegion.Any;
+            counts[(int.Parse(m.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture), m.Groups["proj"].Value, region)] = t.ElementCount;
+        }
+        return (layer, proj, region) => counts.TryGetValue((layer, proj, region), out long n) ? n : null;
     }
 
     private static void LoadTensors(SafetensorsFile file, LoraAdapter adapter, int rank,

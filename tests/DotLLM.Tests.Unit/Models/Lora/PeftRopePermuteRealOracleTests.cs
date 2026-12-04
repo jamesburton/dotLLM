@@ -1,4 +1,5 @@
 using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Models;
 using DotLLM.Models.Architectures;
@@ -60,26 +61,42 @@ public sealed unsafe class PeftRopePermuteRealOracleTests(Xunit.Abstractions.ITe
         return m;
     }
 
+    /// <summary>
+    /// <paramref name="kind"/>: llama (affected), qwen3 (control), llama_dora (affected base, DoRA adapter: the magnitude vector follows the rows).
+    /// <paramref name="baseForm"/>: <c>gguf</c> (llama.cpp-converted, q/k permuted for llama) or <c>safetensors</c> (the HF checkpoint, HF order: an adapter
+    /// GGUF, which <c>convert_lora_to_gguf.py</c> permuted, must be inverse-permuted for it). <paramref name="adapterForm"/>: <c>peft</c> directory or
+    /// <c>gguf</c> adapter.
+    /// </summary>
     [SkippableTheory]
-    [InlineData("llama", "peft")]
-    [InlineData("llama", "gguf")]
-    [InlineData("qwen3", "peft")]
-    [InlineData("qwen3", "gguf")]
-    public void AdapterOnLlamaCppGguf_MatchesTransformersPeftLogits(string kind, string adapterForm)
+    [InlineData("llama", "gguf", "peft")]
+    [InlineData("llama", "gguf", "gguf")]
+    [InlineData("llama", "safetensors", "gguf")]
+    [InlineData("llama", "safetensors", "peft")]
+    [InlineData("qwen3", "gguf", "peft")]
+    [InlineData("qwen3", "gguf", "gguf")]
+    [InlineData("llama_dora", "gguf", "peft")]
+    public void AdapterOnLlamaCppGguf_MatchesTransformersPeftLogits(string kind, string baseForm, string adapterForm)
     {
         string? dir = Dir(kind);
         Skip.If(dir is null, "DOTLLM_PEFT_ROPE_PERMUTE_ORACLE is not set (or the fixture directory has no model-f32.gguf).");
+        Skip.If(baseForm == "safetensors" && !File.Exists(Path.Combine(dir!, "hf", "model.safetensors")), "the fixture has no hf/ safetensors base.");
         var (baseRef, bShape) = ReadNpy(Path.Combine(dir!, "base_logits.npy"));
         var (adaptedRef, _) = ReadNpy(Path.Combine(dir!, "adapted_logits.npy"));
         int tail = bShape[0], vocab = bShape[1];
         using var meta = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(dir!, "reference.json")));
         int[] ids = meta.RootElement.GetProperty("ids").EnumerateArray().Select(e => e.GetInt32()).ToArray();
 
-        var (model, gguf, config) = ModelLoader.LoadFromGguf(Path.Combine(dir!, "model-f32.gguf"));
-        using var _m = model; using var _g = gguf;
+        IModel model; IDisposable source; ModelConfig config;
+        if (baseForm == "gguf")
+            (model, source, config) = ModelLoader.LoadFromGguf(Path.Combine(dir!, "model-f32.gguf"));
+        else
+            (model, source, config) = ModelLoader.LoadFromSafetensors(Path.Combine(dir!, "hf"));
+        using var _m = model; using var _g = source;
         using LoraAdapter adapter = adapterForm == "peft"
             ? PeftAdapterLoader.LoadFromDirectory("real", Path.Combine(dir!, "adapter"), config)
             : GgufLoraAdapterLoader.Load("real", Path.Combine(dir!, "adapter-f32.gguf"), config, narrowF32ToF16: false);
+        Assert.Equal(LoraQkRowOrders.For(config), adapter.QkRowOrder);
+        DotLLM.Core.Lora.LoraAdmission.EnsureSupported(model, adapter);   // the path every engine / server / CLI request takes (and the DoRA norm pass)
         Assert.Equal(4, adapter.Rank);
         var loadedSites = adapter.EnumerateWeights()!.Select(e => e.Proj).ToHashSet(StringComparer.Ordinal);
         foreach (string site in new[] { "q_proj", "k_proj", "v_proj", "o_proj" })
@@ -95,6 +112,7 @@ public sealed unsafe class PeftRopePermuteRealOracleTests(Xunit.Abstractions.ITe
 
         // The GGUF adapter is read without the default F16 narrowing (measurement control): the question here is the row order, not the storage precision.
         float tol = 1e-3f * scale;
+        var failures = new List<string>();   // every position is measured and logged before any assert, so a failure reports all of them
         for (int t = 0; t < tail; t++)
         {
             int n = ids.Length - (tail - 1 - t);
@@ -107,10 +125,13 @@ public sealed unsafe class PeftRopePermuteRealOracleTests(Xunit.Abstractions.ITe
 
             float baseErr = MaxDiff(baseOurs, baseRef.AsSpan(t * vocab, vocab));
             float adaptedErr = MaxDiff(adaptedOurs, adaptedRef.AsSpan(t * vocab, vocab));
-            output.WriteLine($"[#2200 oracle] {kind}/{adapterForm} pos {n - 1}: base err {baseErr:E2}, adapted err {adaptedErr:E2}, adapter effect {refEffect:E2}, scale {scale:E2}");
-            Assert.True(baseErr < 1e-3f * scale, $"position {t}: base GGUF vs transformers differ by {baseErr:E2} (scale {scale:E2}): the fixture itself is off");
-            Assert.True(adaptedErr < tol, $"position {t}: adapted dotLLM ({adapterForm}) vs transformers + peft differ by {adaptedErr:E2} (tolerance {tol:E2}, adapter effect {refEffect:E2})");
-            Assert.True(adaptedErr * 20 < refEffect, "the adapted run must be far closer to the reference than the un-adapted run is");
+            output.WriteLine($"[#2200 oracle] {kind}/{baseForm}/{adapterForm} pos {n - 1}: base err {baseErr:E2}, adapted err {adaptedErr:E2}, adapter effect {refEffect:E2}, scale {scale:E2}");
+            if (baseErr >= 1e-3f * scale)
+                failures.Add($"position {n - 1}: base ({baseForm}) vs transformers differ by {baseErr:E2} (scale {scale:E2}): the fixture itself is off");
+            if (adaptedErr >= tol || adaptedErr * 20 >= refEffect)
+                failures.Add($"position {n - 1}: adapted dotLLM ({baseForm} base, {adapterForm} adapter) vs transformers + peft differ by {adaptedErr:E2} "
+                             + $"(tolerance {tol:E2}, adapter effect {refEffect:E2})");
         }
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
     }
 }

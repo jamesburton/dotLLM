@@ -199,8 +199,17 @@ public static class ServerStartup
     /// (#2200). An adapter keeps the layout of the model that was current when it was loaded.
     /// </summary>
     public static ILoraAdapterRegistry CreateLoraRegistry(Func<ModelConfig?>? baseConfig = null)
-        => new LoraAdapterRegistry(
-            (name, path) => GgufLoraAdapterLoader.LoadAny(name, path, baseConfig?.Invoke()));
+        => new LoraAdapterRegistry((name, path) =>
+        {
+            var config = baseConfig?.Invoke();
+            // A PEFT directory is in Hugging Face q/k row order; which order it must be stored in depends on the base, so with no current model
+            // (bare start, idle-unloaded, mid-swap) it is refused rather than guessed (#2200). Admission re-checks the order against the model that runs it.
+            if (config is null && !GgufLoraAdapterLoader.IsGgufAdapterPath(path))
+                throw new LoraNotSupportedException(
+                    $"LoRA adapter '{name}': a PEFT directory needs the base model to be active (its q_proj / k_proj row order depends on the base, #2200), "
+                    + "and no model is active now. Send a request to (or load) the model first, then load the adapter.");
+            return GgufLoraAdapterLoader.LoadAny(name, path, config);
+        });
 
     /// <summary>Gives <paramref name="state"/> a LoRA registry that resolves the base config from the state itself at each load (#2200).</summary>
     private static ServerState WithLoraRegistry(ServerState state)

@@ -1,3 +1,4 @@
+using System.Buffers;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
@@ -5,8 +6,8 @@ using DotLLM.Core.Models;
 namespace DotLLM.Models.Architectures;
 
 /// <summary>
-/// The q/k row permutation llama.cpp's converter applies to Llama-family checkpoints, applied to a Hugging Face PEFT adapter so that it lines up with a
-/// GGUF base (#2200).
+/// The q/k row permutation llama.cpp's converter applies to Llama-family checkpoints, applied to a LoRA adapter so that its rows line up with the base
+/// (#2200).
 /// </summary>
 /// <remarks>
 /// <para>
@@ -14,41 +15,43 @@ namespace DotLLM.Models.Architectures;
 /// <c>k_proj</c> with <c>permute(w, n_head, n_kv_head)</c>, where <c>permute</c> reshapes the rows to <c>[heads, 2, head_dim / 2]</c> and swaps the last two
 /// axes: GGUF row <c>h*hd + 2i + c</c> is HF row <c>h*hd + c*hd/2 + i</c>. That turns HF's <c>rotate_half</c> pairing into the interleaved pairing of NORM
 /// RoPE, which is what dotLLM runs these GGUFs with (<see cref="RoPEType.Norm"/>). <c>convert_lora_to_gguf.py</c> pushes adapter tensors through the same
-/// <c>modify_tensors</c>, so an adapter GGUF's <c>lora_b</c> is already permuted; a PEFT directory is not, and its q/k <c>lora_B</c> (dotLLM's A, <c>[out, r]</c>)
-/// must get the same row permutation or the delta lands on the wrong rows.
+/// <c>modify_tensors</c>, so an adapter GGUF of such an architecture has its <c>lora_b</c> permuted; a PEFT directory is in HF order.
 /// </para>
 /// <para>
-/// Which bases: the architectures whose llama.cpp converter permutes (<c>LlamaModel</c> and subclasses with <c>undo_permute</c> left true: <c>llama</c> (HF
-/// Llama, Mistral, Mixtral), <c>mistral3</c> (<c>Ministral3Model</c>), <c>granite</c> / <c>granitemoe</c>, <c>smollm3</c>; <c>llada</c> uses the identical
-/// <c>LLaDAModel.permute</c>), and only when the config came from a GGUF: the safetensors loader keeps HF order and sets <see cref="RoPEType.NeoX"/> for the
-/// same architectures, so the effective RoPE type is the discriminator. Mistral's consolidated format (<c>undo_permute = False</c>) is stored interleaved
-/// already, so its GGUF has the same layout. Not affected: DeepSeek-V2/V3 (NORM, but HF already stores the rope dims interleaved and the converter does
-/// not permute), and every NEOX architecture (Qwen, Phi, Gemma, OLMo 2, ...).
+/// The loaders convert the stored up-projection (<c>lora_B</c> / <c>lora_b</c>, dotLLM's A, <c>[out, rank]</c>) and the DoRA magnitude vector of every
+/// <c>q_proj</c> / <c>k_proj</c> site from the order their source is in to the order of the base, and record the result in
+/// <see cref="LoraAdapter.QkRowOrder"/>; admission refuses the adapter on a base of the other order. Which bases are permuted:
+/// <see cref="LoraQkRowOrders.BaseRowsArePermuted"/>. The DoRA row norm <c>||W0 + s*B*A||</c> is formed later against the base, so it pairs base row
+/// <c>o</c> with the converted adapter row <c>o</c> automatically.
 /// </para>
 /// </remarks>
 internal static unsafe class LlamaCppQkRowPermutation
 {
     /// <summary>
-    /// True when <paramref name="config"/> describes a GGUF base whose q/k rows are in llama.cpp's permuted order rather than Hugging Face order.
+    /// Element count of one site's stored up-projection, as the LOADER knows it from the source tensor's shape (independent of the adapter's rank
+    /// bookkeeping), or null when the site is unknown to the source.
     /// </summary>
-    internal static bool BaseRowsArePermuted(ModelConfig config)
-        => config.Architecture is Architecture.Llama or Architecture.Mistral or Architecture.Mixtral
-               or Architecture.Granite or Architecture.GraniteMoe or Architecture.SmolLM3
-           && config.MlaConfig is null
-           && config.PositionEncodingType == PositionEncodingType.RoPE
-           && config.RoPEConfig is { Type: RoPEType.Norm };
+    internal delegate long? UpProjectionElements(int layer, string proj, LoraRegion region);
 
     /// <summary>
-    /// Permutes the up-projection rows (<c>lora_B</c>, dotLLM's A buffer) of every <c>q_proj</c> / <c>k_proj</c> entry of a PEFT-loaded
-    /// <paramref name="adapter"/> into llama.cpp's order when <see cref="BaseRowsArePermuted"/> holds. A no-op otherwise. Must run exactly once, on adapters
-    /// read from a Hugging Face PEFT directory (never on an adapter GGUF, which <c>convert_lora_to_gguf.py</c> already permuted).
+    /// Converts the q/k sites of <paramref name="adapter"/> from <paramref name="source"/> to the order of <paramref name="config"/>'s base and records it.
+    /// Without a config the factors stay in <paramref name="source"/> order (recorded as such, so admission can still refuse a mismatch).
     /// </summary>
-    internal static void ApplyToPeftAdapter(LoraAdapter adapter, ModelConfig config)
+    internal static void ConvertToBaseOrder(LoraAdapter adapter, LoraQkRowOrder source, ModelConfig? config, UpProjectionElements elements)
     {
-        if (!BaseRowsArePermuted(config)) return;
-        var entries = adapter.EnumerateWeights();
-        if (entries is null) return;
-        foreach (var (layer, proj, _, w) in entries)
+        bool hasQk = false;
+        foreach (var (_, proj, _, _) in adapter.EnumerateWeights() ?? [])
+            hasQk |= proj is "q_proj" or "k_proj";
+        if (!hasQk) { adapter.QkRowOrder = LoraQkRowOrder.Unspecified; return; }
+        var target = config is null ? source : LoraQkRowOrders.For(config);
+        if (target != source)
+            Permute(adapter, config!, inverse: source == LoraQkRowOrder.LlamaCppPermuted, elements);
+        adapter.QkRowOrder = target;
+    }
+
+    private static void Permute(LoraAdapter adapter, ModelConfig config, bool inverse, UpProjectionElements elements)
+    {
+        foreach (var (layer, proj, region, w) in adapter.EnumerateWeights()!)
         {
             int heads = proj switch
             {
@@ -68,31 +71,65 @@ internal static unsafe class LlamaCppQkRowPermutation
             int rows = w.OutputDim;
             if (rows != heads * config.HeadDim || rows % (2 * heads) != 0)
                 throw new InvalidDataException(
-                    $"PEFT adapter layer {layer} '{proj}' has {rows} output rows, which does not split into {heads} heads of an even head_dim {config.HeadDim}; "
-                    + "cannot apply llama.cpp's q/k row permutation for this GGUF base.");
-            PermuteRows((byte*)w.AHandle, heads, rows / heads, (long)adapter.Rank * elemBytes);
+                    $"LoRA adapter layer {layer} '{proj}' has {rows} output rows, which does not split into {heads} heads of an even head_dim {config.HeadDim}; "
+                    + "cannot apply llama.cpp's q/k row permutation for this base.");
+
+            // The row width comes from the source tensor's own shape, never from adapter-wide rank bookkeeping: with per-site ranks (rank_pattern) the
+            // adapter's Rank is a maximum, and a row size taken from it would read and write past this site's buffer. The two must agree, or we stop.
+            long count = elements(layer, proj, region)
+                ?? throw new InvalidOperationException($"LoRA layer {layer} '{proj}' ({region}): the loader has no source shape for this site.");
+            if (count % rows != 0)
+                throw new InvalidDataException($"LoRA layer {layer} '{proj}': up-projection has {count} elements, not a multiple of {rows} rows.");
+            long siteRank = count / rows;
+            int bookkept = LoraAdapterMath.SiteRank(adapter, w);
+            if (siteRank != bookkept)
+                throw new InvalidOperationException(
+                    $"LoRA layer {layer} '{proj}': the stored up-projection has rank {siteRank} but the adapter reports rank {bookkept} for this site; "
+                    + "refusing to permute rows of an unknown width (#2200).");
+
+            PermuteRows((byte*)w.AHandle, heads, rows / heads, siteRank * elemBytes, inverse);
+            if (w.HasMagnitude)
+                PermuteRows((byte*)w.MagnitudeHandle, heads, rows / heads, sizeof(float), inverse);   // DoRA m is [out] F32: one value per row
         }
     }
 
     /// <summary>
-    /// In place: <c>dst[h*hd + 2i + c] = src[h*hd + c*hd/2 + i]</c> for each head <c>h</c>, <c>i &lt; hd/2</c>, <c>c ∈ {0, 1}</c>; rows of
-    /// <paramref name="rowBytes"/> bytes. Exactly llama.cpp's <c>permute(w, n_head, n_head_kv)</c> with <paramref name="heads"/> already resolved.
+    /// In place, per head of <paramref name="headDim"/> rows of <paramref name="rowBytes"/> bytes: forward is llama.cpp's
+    /// <c>permute(w, n_head, n_head_kv)</c> (<c>dst[2i + c] = src[c*hd/2 + i]</c>), inverse undoes it (<c>dst[c*hd/2 + i] = src[2i + c]</c>).
     /// </summary>
-    internal static void PermuteRows(byte* data, int heads, int headDim, long rowBytes)
+    internal static void PermuteRows(byte* data, int heads, int headDim, long rowBytes, bool inverse = false)
     {
         int half = headDim / 2;
         long headBytes = headDim * rowBytes;
-        byte[] scratch = new byte[headBytes];
-        fixed (byte* tmp = scratch)
+        byte[] rented = ArrayPool<byte>.Shared.Rent(checked((int)headBytes));
+        try
         {
-            for (int h = 0; h < heads; h++)
+            fixed (byte* tmp = rented)
             {
-                byte* head = data + h * headBytes;
-                Buffer.MemoryCopy(head, tmp, headBytes, headBytes);
-                for (int i = 0; i < half; i++)
-                    for (int c = 0; c < 2; c++)
-                        Buffer.MemoryCopy(tmp + (long)(c * half + i) * rowBytes, head + (long)(2 * i + c) * rowBytes, rowBytes, rowBytes);
+                for (int h = 0; h < heads; h++)
+                {
+                    byte* head = data + h * headBytes;
+                    Buffer.MemoryCopy(head, tmp, headBytes, headBytes);
+                    for (int i = 0; i < half; i++)
+                        for (int c = 0; c < 2; c++)
+                        {
+                            long hfRow = c * half + i, ggufRow = 2 * i + c;
+                            long from = inverse ? ggufRow : hfRow, to = inverse ? hfRow : ggufRow;
+                            Buffer.MemoryCopy(tmp + from * rowBytes, head + to * rowBytes, rowBytes, rowBytes);
+                        }
+                }
             }
         }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
     }
+
+    /// <summary>
+    /// GGUF <c>general.architecture</c> values whose llama.cpp converter permutes q/k, so an adapter GGUF made by <c>convert_lora_to_gguf.py</c> for that
+    /// architecture is in <see cref="LoraQkRowOrder.LlamaCppPermuted"/> order. Mirrors <see cref="LoraQkRowOrders.IsPermutingArchitecture"/>.
+    /// </summary>
+    internal static bool IsPermutingGgufArchitecture(string arch) => arch.ToLowerInvariant() is
+        "llama" or "llada" or "mistral" or "mistral3" or "mixtral" or "granite" or "granitemoe" or "smollm3";
 }

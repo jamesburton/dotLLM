@@ -81,7 +81,20 @@ public static unsafe class LoraComposer
             foreach (var p in StandardProjections) projNames.Add(p);
 
         string name = "stack[" + string.Join("+", stack.Select(s => s.adapter.Name)) + "]";
-        var composite = new LoraAdapter(name, totalRank, totalRank, projNames.ToArray());
+        // q/k row order (#2200): the stack inherits the one stated order; two different stated orders cannot share a base.
+        var qkOrder = LoraQkRowOrder.Unspecified;
+        foreach (var (a, _) in stack)
+        {
+            var o = LoraAdapter.AsConcrete(a)?.QkRowOrder ?? LoraQkRowOrder.Unspecified;
+            if (o == LoraQkRowOrder.Unspecified) continue;
+            if (qkOrder != LoraQkRowOrder.Unspecified && qkOrder != o)
+                throw new LoraNotSupportedException(
+                    $"LoRA stack mixes adapters whose q_proj / k_proj rows are in different orders (Hugging Face and llama.cpp-permuted, #2200); "
+                    + "load every adapter for the same base model.");
+            qkOrder = o;
+        }
+
+        var composite = new LoraAdapter(name, totalRank, totalRank, projNames.ToArray()) { QkRowOrder = qkOrder };
 
         try
         {
