@@ -11,7 +11,7 @@ namespace DotLLM.Cuda.Architectures;
 /// short-conv <c>in_proj</c> / <c>out_proj</c>, attention <c>q</c> / <c>k</c> / <c>v</c> / <c>o</c> (q / k / v before QK-norm and RoPE), the dense layers' <c>gate</c> / <c>up</c> (before SwiGLU) / <c>down</c>, the
 /// router <c>mlp.gate</c> (its delta joins the raw logits BEFORE the sigmoid, the selection bias and the top-k, so it can change the selected experts) and the routed experts
 /// <c>mlp.experts.{j}.{gate,up,down}_proj</c> (per-expert loop, down delta before the router weight scales the rows). The delta is the fused F16-factor low-rank kernel
-/// (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, <see cref="CudaMoeLoraHook"/>): F16 factors widened in registers, F32 accumulate, F32 stage-1 tmp by default and BF16 with <c>DOTLLM_LORA_TMP=bf16</c>, any rank. It runs
+/// (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, <see cref="CudaMoeLoraHook"/>): F16 factors widened in registers, F32 accumulate, BF16 stage-1 tmp by default (#2142; F32 with <c>DOTLLM_LORA_TMP=f32</c>), any rank. It runs
 /// after the base projection on whatever kernel produced it (packed Q4_0 x Q8_1, Q8_0, F32), so no quantized weight is expanded for the adapter. While an adapter is active every MoE layer takes the per-expert loop
 /// (no device-routed decode, no bucketed prefill). The model's single-slot conv state and KV are bound to the adapter that wrote them (<see cref="LoraOwnership"/>): continuing either under another adapter or under
 /// the base model throws <see cref="LoraStateConflictException"/>, a restart at position 0 resets the stale conv state.
@@ -37,7 +37,7 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel
     /// <summary>Test seam (mutant): skips the adapter-ownership guard on the conv state and KV.</summary>
     internal bool LoraOwnershipGuardDisabled { get; set; }
 
-    /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c>.</summary>
+    /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 when unset, #2142).</summary>
     internal bool? LoraTmpBf16Override { get; set; }
 
     /// <summary>The staged hook of the last adapter, for tests (applied-site counts); null before the first adapter forward.</summary>

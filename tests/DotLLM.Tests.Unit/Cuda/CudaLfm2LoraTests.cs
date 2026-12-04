@@ -108,6 +108,7 @@ public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDispos
         var (loaded, cacheFactory) = CudaModelLoader.CreateFromGguf(gguf, VulkanLfm2LoraTests.Config, 0, Path.Combine(AppContext.BaseDirectory, "ptx"));
         var model = Assert.IsType<CudaLfm2MoeTransformerModel>(loaded); _owned.Add(model);
         Assert.True(model.TrySetAllRowLogitsLimit(8));
+        model.LoraTmpBf16Override = false;   // the merged oracle and Tol are for the F32 stage-1 tmp (BF16 is the default since #2142)
         return (model, n => cacheFactory(n), gguf);
     }
 
