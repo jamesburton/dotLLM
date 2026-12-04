@@ -87,6 +87,7 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
         var (loaded, _) = VulkanModelLoader.CreateFromGguf(_device, gguf, Lfm3LoraTests.Config, spvDir);
         var model = Assert.IsType<VulkanLfm3TransformerModel>(loaded);
         Assert.True(model.TrySetAllRowLogitsLimit(5));
+        model.LoraTmpBf16Override = false;   // the merged oracle and its tolerance are for the F32 stage-1 tmp (BF16 is the default since #2142)
         _owned.Add(model);
         return model;
     }

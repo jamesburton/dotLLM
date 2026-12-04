@@ -95,6 +95,9 @@ public sealed unsafe partial class VulkanLfm3TransformerModel
     /// <summary>Allocated device bytes (<c>VkMemoryRequirements.size</c>) of the factor buffers of the adapter last prepared.</summary>
     internal long LastLoraAllocatedBytes => _host.LastLoraAllocatedBytes;
 
+    /// <summary>Test seam: the host's LoRA stage-1 tmp format (<c>true</c> = BF16, <c>false</c> = F32, null = <c>DOTLLM_LORA_TMP</c>, BF16 by default since #2142). The merged-weights oracle is exact only for the F32 tmp.</summary>
+    internal bool? LoraTmpBf16Override { get => _host.LoraTmpBf16Override; set => _host.LoraTmpBf16Override = value; }
+
     /// <summary>The device this model lives on (test seam: live-allocation accounting).</summary>
     internal VulkanDevice DeviceForTest => _device;
 
