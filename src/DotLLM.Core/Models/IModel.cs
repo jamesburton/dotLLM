@@ -142,7 +142,13 @@ public interface IModel : IDisposable
     /// skipping the unsupported entries or failing mid-generation. The default accepts every adapter. Implementations cache the result per adapter instance.
     /// </summary>
     /// <param name="adapter">The adapter requested for a forward.</param>
-    void RequireAdapterAcceptable(ILoraAdapter adapter) { }
+    void RequireAdapterAcceptable(ILoraAdapter adapter) => LoraDora.RequireSupported(this, adapter);
+
+    /// <summary>
+    /// True when this model applies DoRA adapters (<see cref="ILoraAdapter.HasDora"/>: a per-output magnitude scale on top of the LoRA delta, #2171).
+    /// The default is <see langword="false"/>: a DoRA adapter is refused by name rather than run as plain LoRA. Only the dense CPU <c>TransformerModel</c> declares it today.
+    /// </summary>
+    bool SupportsDoraLora => false;
 
     /// <summary>
     /// Runs a forward pass with an explicit attention-mask mode (causal / bidirectional / hybrid).
@@ -199,8 +205,8 @@ public interface IModel : IDisposable
     /// <summary>
     /// True when this model implements the DiffusionGemma prompt-KV (PKV) prefill/decode
     /// cache — the throughput optimisation that captures the prompt's per-layer K/V once
-    /// (<see cref="DiffusionPrefillPromptKv"/>) and reuses them on every denoise step
-    /// (<see cref="DiffusionDecodeWithPromptKv"/>) instead of recomputing the prompt prefix.
+    /// (<c>DiffusionPrefillPromptKv</c>) and reuses them on every denoise step
+    /// (<c>DiffusionDecodeWithPromptKv</c>) instead of recomputing the prompt prefix.
     /// Default false: callers fall back to the cacheless unified <c>[prompt | canvas]</c> forward.
     /// </summary>
     bool SupportsDiffusionPromptKv => false;
@@ -208,7 +214,7 @@ public interface IModel : IDisposable
     /// <summary>
     /// PKV <b>prefill</b>: runs a prompt-only causal forward (over the <paramref name="promptTokens"/>)
     /// and captures each transformer layer's post-norm/post-rope prompt <c>K</c> and weight-less-normed
-    /// prompt <c>V</c> into <paramref name="store"/> for reuse by <see cref="DiffusionDecodeWithPromptKv"/>.
+    /// prompt <c>V</c> into <paramref name="store"/> for reuse by <c>DiffusionDecodeWithPromptKv</c>.
     /// </summary>
     /// <remarks>
     /// <para>The captured K/V are byte-equivalent to the prompt rows the cacheless unified forward would
@@ -243,13 +249,52 @@ public interface IModel : IDisposable
     /// <param name="canvasTokens">Canvas token ids for this step (length C).</param>
     /// <param name="positions">Canvas RoPE positions (<c>promptLen .. promptLen+C-1</c>).</param>
     /// <param name="deviceId">Target device for computation.</param>
-    /// <param name="store">Prompt-KV store filled by a prior <see cref="DiffusionPrefillPromptKv"/>.</param>
+    /// <param name="store">Prompt-KV store filled by a prior <c>DiffusionPrefillPromptKv</c>.</param>
     /// <returns>Logits tensor of shape <c>[C, vocabSize]</c> for the canvas positions.</returns>
     ITensor DiffusionDecodeWithPromptKv(
         ReadOnlySpan<int> canvasTokens, ReadOnlySpan<int> positions, int deviceId,
         DiffusionPromptKvStore store)
         => throw new NotSupportedException(
             $"{GetType().Name} does not support DiffusionGemma prompt-KV decode.");
+
+    /// <summary>
+    /// Adapter-aware PKV <b>prefill</b>: the plain prefill with a runtime LoRA adapter applied to the prompt rows, so the
+    /// captured K/V are the adapter-applied ones the unified forward would compute (#2143). A <see langword="null"/>
+    /// adapter is the plain overload. The default refuses a non-null adapter
+    /// (<see cref="DotLLM.Core.Lora.LoraNotSupportedException"/>), never ignoring it. A store filled under one adapter must
+    /// only be decoded with the same adapter (the store is per generation, never shared).
+    /// </summary>
+    /// <param name="promptTokens">Prompt token ids (the causal prefix to cache).</param>
+    /// <param name="positions">Position indices for the prompt tokens.</param>
+    /// <param name="store">Destination prompt-KV store.</param>
+    /// <param name="adapter">LoRA adapter to apply, or <see langword="null"/> for the base model.</param>
+    void DiffusionPrefillPromptKv(
+        ReadOnlySpan<int> promptTokens, ReadOnlySpan<int> positions, DiffusionPromptKvStore store,
+        DotLLM.Core.Lora.ILoraAdapter? adapter)
+    {
+        if (adapter is not null)
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(), "Its diffusion prompt-KV prefill does not apply an adapter.");
+        DiffusionPrefillPromptKv(promptTokens, positions, store);
+    }
+
+    /// <summary>
+    /// Adapter-aware PKV <b>decode</b>: the plain canvas-only decode with a runtime LoRA adapter applied to the canvas
+    /// rows (#2143). Must be the adapter the store was prefilled with. The default refuses a non-null adapter.
+    /// </summary>
+    /// <param name="canvasTokens">Canvas token ids for this step.</param>
+    /// <param name="positions">Canvas RoPE positions.</param>
+    /// <param name="deviceId">Target device for computation.</param>
+    /// <param name="store">Prompt-KV store filled by the adapter-aware prefill.</param>
+    /// <param name="adapter">LoRA adapter to apply, or <see langword="null"/> for the base model.</param>
+    /// <returns>Logits tensor of shape <c>[C, vocabSize]</c>.</returns>
+    ITensor DiffusionDecodeWithPromptKv(
+        ReadOnlySpan<int> canvasTokens, ReadOnlySpan<int> positions, int deviceId,
+        DiffusionPromptKvStore store, DotLLM.Core.Lora.ILoraAdapter? adapter)
+    {
+        if (adapter is not null)
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(), "Its diffusion prompt-KV decode does not apply an adapter.");
+        return DiffusionDecodeWithPromptKv(canvasTokens, positions, deviceId, store);
+    }
 
     /// <summary>
     /// True when this model's per-sequence forward carries recurrent state (SSM / linear-attention)

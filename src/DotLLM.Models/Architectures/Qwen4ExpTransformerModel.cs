@@ -583,6 +583,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
     private void ValidateAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _validatedAdapter)) return;
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(Qwen4ExpTransformerModel));   // #2171
         Qwen4ExpLoraContext.Validate(adapter, Config);
         _validatedAdapter = adapter;
     }

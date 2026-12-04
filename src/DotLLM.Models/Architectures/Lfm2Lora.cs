@@ -9,9 +9,11 @@ internal static class Lfm2Lora
     /// <param name="adapter">The adapter to admit.</param>
     /// <param name="config">The model's config.</param>
     /// <param name="allowRoutedExperts">False on a backend with no routed-expert hook: such an entry is refused whole, naming it (a <see cref="LoraNotSupportedException"/>), never skipped.</param>
-    public static void Validate(ILoraAdapter adapter, ModelConfig config, bool allowRoutedExperts = true)
+    /// <param name="host">The model named in a refusal (the DoRA refusal names the host that cannot apply it).</param>
+    public static void Validate(ILoraAdapter adapter, ModelConfig config, bool allowRoutedExperts = true, string host = nameof(Lfm2MoeTransformerModel))
     {
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, host);   // #2171
         var entries = adapter.EnumerateWeights()
             ?? throw new LoraNotSupportedException("LFM2 LoRA requires an enumerable adapter so every target can be validated before state changes.");
         foreach (var (layer, proj, region, w) in entries)
