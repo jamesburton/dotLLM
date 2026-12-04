@@ -70,6 +70,7 @@ public static unsafe class GgufLoraAdapterLoader
         float alpha = md.TryGetValue("adapter.lora.alpha", out _) ? md.GetFloat32("adapter.lora.alpha") : md.GetFloat32OrDefault("adapter.lora_alpha", 0f);
 
         var pairs = new Dictionary<(int Layer, string Proj), (GgufTensorDescriptor A, GgufTensorDescriptor? B)>();
+        GgufTensorDescriptor? embdA = null, embdB = null;   // token_embd: lora_a is TRANSPOSED by the converter ([vocab, rank] row-major), see below
         var vision = new List<string>();
         var unsupported = new List<string>();
         foreach (var t in file.Tensors)
@@ -87,6 +88,9 @@ public static unsafe class GgufLoraAdapterLoader
             string stem = n[..^7];   // drop ".lora_a" / ".lora_b"
             if (!stem.EndsWith(".weight", StringComparison.Ordinal)) { unsupported.Add(n); continue; }
             stem = stem[..^7];
+            // Model-level sites (#2173): llama.cpp names the LM head "output" (an ordinary [hidden, rank] / [rank, vocab] pair) and the embedding "token_embd".
+            if (stem == "output") { var okey = (LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite); pairs.TryGetValue(okey, out var ocur); pairs[okey] = isA ? (t, ocur.B) : (ocur.A, t); continue; }
+            if (stem == "token_embd") { if (isA) embdA = t; else embdB = t; continue; }
             if (!stem.StartsWith("blk.", StringComparison.Ordinal)) { unsupported.Add(n); continue; }
             int dot = stem.IndexOf('.', 4);
             if (dot < 0 || !int.TryParse(stem.AsSpan(4, dot - 4), out int layer)) { unsupported.Add(n); continue; }
@@ -103,7 +107,9 @@ public static unsafe class GgufLoraAdapterLoader
         if (unsupported.Count > 0)
             throw new NotSupportedException(
                 $"LoRA adapter '{path}' has tensors the runtime cannot apply: {string.Join(", ", unsupported.Take(5))}{(unsupported.Count > 5 ? ", ..." : "")}.");
-        if (pairs.Count == 0) throw new NotSupportedException($"LoRA adapter '{path}' has no LoRA tensors.");
+        if (embdA is null != embdB is null)
+            throw new InvalidDataException($"LoRA adapter '{path}': token_embd has only one of lora_a / lora_b.");
+        if (pairs.Count == 0 && embdA is null) throw new NotSupportedException($"LoRA adapter '{path}' has no LoRA tensors.");
 
         int rank = 0;
         foreach (var (key, p) in pairs)
@@ -116,9 +122,18 @@ public static unsafe class GgufLoraAdapterLoader
             if (rank == 0) rank = r;
             else if (rank != r) throw new NotSupportedException($"LoRA adapter '{path}' mixes ranks ({rank} and {r}); one rank per adapter is supported.");
         }
+        if (embdA is { } ea)
+        {
+            // converter: `lora_a = lora_a.T` for token_embd (llm_build_inp_embd gathers rows of it): ggml lora_a [rank, vocab] (torch [vocab, rank]), lora_b [rank, hidden].
+            int er = ea.Shape[0];
+            if (embdB!.Value.Shape[0] != er)
+                throw new InvalidDataException($"LoRA adapter '{path}': token_embd rank mismatch (lora_a {ea.Shape}, lora_b {embdB.Value.Shape}).");
+            if (rank == 0) rank = er;
+            else if (rank != er) throw new NotSupportedException($"LoRA adapter '{path}' mixes ranks ({rank} and {er}); one rank per adapter is supported.");
+        }
         if (!hasAlpha || alpha == 0f) alpha = rank;   // no alpha key, or alpha 0 -> scale 1 (as llama.cpp)
 
-        var targets = pairs.Keys.Select(k => k.Proj).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
+        var targets = pairs.Keys.Select(k => k.Proj).Concat(embdA is null ? [] : [LoraAdapter.EmbedTokensSite]).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
         var adapter = new LoraAdapter(name, rank, alpha, targets);
         try
         {
@@ -169,6 +184,66 @@ public static unsafe class GgufLoraAdapterLoader
             adapter.Dispose();
             throw;
         }
+        try
+        {
+            if (embdA is { } ea2) AddTokenEmbedding(adapter, path, file, ea2, embdB!.Value, rank, narrowF32ToF16);
+        }
+        catch
+        {
+            adapter.Dispose();
+            throw;
+        }
         return adapter;
+    }
+
+    /// <summary>
+    /// <c>token_embd.weight.lora_a/b</c> into the embedding site: lora_a is [vocab, rank] row-major (the converter transposes the PEFT <c>lora_embedding_A</c> [rank, vocab]); the site
+    /// stores B (down) as [rank, vocab] like every other site, so the factor is transposed back here; lora_b is [hidden, rank] verbatim (A, up).
+    /// </summary>
+    private static void AddTokenEmbedding(LoraAdapter adapter, string path, GgufFile file, GgufTensorDescriptor a, GgufTensorDescriptor b, int rank, bool narrowF32ToF16)
+    {
+        if (a.QuantizationType != b.QuantizationType)
+            throw new NotSupportedException($"LoRA adapter '{path}': token_embd mixes factor types {a.QuantizationType}/{b.QuantizationType}.");
+        LoraWeightDType dt = a.QuantizationType switch
+        {
+            QuantizationType.F32 => LoraWeightDType.F32,
+            QuantizationType.F16 => LoraWeightDType.F16,
+            QuantizationType.BF16 => LoraWeightDType.BF16,
+            _ => throw new NotSupportedException($"LoRA adapter '{path}': factor type {a.QuantizationType} is not supported (F32, F16 or BF16)."),
+        };
+        bool narrow = narrowF32ToF16 && dt == LoraWeightDType.F32;
+        if (narrow) dt = LoraWeightDType.F16;
+        int esz = dt == LoraWeightDType.F32 ? 4 : 2;
+        int vocab = a.Shape[1], hidden = b.Shape[1];
+        long bElems = (long)rank * vocab, aElems = (long)hidden * rank;
+        nint bH = (nint)NativeMemory.AlignedAlloc((nuint)(bElems * esz), 64);
+        nint aH = (nint)NativeMemory.AlignedAlloc((nuint)(aElems * esz), 64);
+        try
+        {
+            byte* src = (byte*)file.TensorDataPointer(a);
+            int srcEsz = dt == LoraWeightDType.F32 || narrow ? 4 : 2;
+            for (long v = 0; v < vocab; v++)
+                for (int k = 0; k < rank; k++)
+                {
+                    byte* from = src + ((long)v * rank + k) * srcEsz;
+                    long to = (long)k * vocab + v;
+                    if (narrow)
+                    {
+                        float f = *(float*)from;
+                        if (Math.Abs(f) > 65504f) throw new InvalidDataException($"LoRA adapter '{path}': token_embd has a factor value {f} outside the F16 range.");
+                        ((Half*)bH)[to] = (Half)f;
+                    }
+                    else Buffer.MemoryCopy(from, (byte*)bH + to * esz, esz, esz);
+                }
+            if (narrow) NarrowToF16((float*)file.TensorDataPointer(b), (Half*)aH, aElems, path, (LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite));
+            else Buffer.MemoryCopy((void*)file.TensorDataPointer(b), (void*)aH, aElems * esz, aElems * esz);
+            adapter.AddLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite, new LoraLayerWeights(aH, bH, vocab, hidden, dt));
+        }
+        catch
+        {
+            NativeMemory.AlignedFree((void*)aH);
+            NativeMemory.AlignedFree((void*)bH);
+            throw;
+        }
     }
 }

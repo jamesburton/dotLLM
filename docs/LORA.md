@@ -94,6 +94,38 @@ Because the delta is linear, `LoraComposer.Compose` realises this by **rank-conc
 
 Constraints (current): stacked adapters must have **uniform site coverage** (every `(layer, projection)` targeted by one is targeted by all) and **F32 weights**. A single `--lora` bypasses composition entirely (so non-F32 single adapters are unaffected). GPU stacked-parity is validated by a separate env-gated test.
 
+## Embedding and LM-head LoRA (#2173)
+
+PEFT `target_modules` containing `embed_tokens` / `lm_head` (llama.cpp: `token_embd` / `output`) load as two MODEL-level sites, keyed with `LoraAdapter.ModelLayerIndex` (-2) and the
+names `embed_tokens` / `lm_head`.
+
+| Site | PEFT tensors | Stored as | Application |
+|---|---|---|---|
+| `embed_tokens` | `...embed_tokens.lora_embedding_A` `[r, vocab]`, `...lora_embedding_B` `[hidden, r]` (bare Parameters: **no** `.weight` suffix) | `InputDim = vocab`, `OutputDim = hidden`; B (down) `[r, vocab]` = `lora_embedding_A` verbatim, A (up) `[hidden, r]` = `lora_embedding_B` | a **column gather**, not a GEMM: `row(t) += scale * A * B[:, t]`, F32 accumulate, added **before** the Gemma embedding scale (peft multiplies the adapter output by the module's `embed_scale` too) |
+| `lm_head` | `...lm_head.lora_A.weight` `[r, hidden]`, `lora_B.weight` `[vocab, r]` (next to `model`, not under it) | an ordinary linear site | `logits += scale * A (B h)` on the raw logits, **before** the Granite divisor and the Gemma soft-cap (llama.cpp applies `build_lora_mm(output)` before both); all producers (`RunLmHead`, last-row-only, the batched `ForwardBatch` head with each request's own adapter) |
+
+**Tied embeddings.** peft wraps modules, so an adapter on `embed_tokens` changes only the lookup and one on `lm_head` only the head, tied or not; peft's own tied-weights handling
+(`ensure_weight_tying`) ties adapters only for `modules_to_save`, never LoRA targets. dotLLM does the same: nothing crosses over (real-peft case `embed_only_tied`: the head delta is exactly 0;
+`TiedModel_EmbeddingAdapter_DoesNotReachTheHead` shows the cross-applied answer is measurably different). The self-conditioning soft-embed sweep and the Gemma PLE identity table read the base
+table (they are not the `embed_tokens` module's forward). llama.cpp's converter refuses an `lm_head` adapter on a tied model (`convert_lora_to_gguf.py`: "lm_head is present in adapter, but is
+ignored in base model"); dotLLM applies it (peft's runtime forward does).
+
+**`modules_to_save` and trainable tokens are not LoRA.** `modules_to_save` / `trainable_token_indices` in `adapter_config.json`, and plain full tensors (`...lm_head.weight`,
+`...embed_tokens.weight`, `...embed_tokens.base_layer.weight` - what peft saves next to an embedding LoRA when the vocabulary was resized -, `...modules_to_save.default.weight`) are refused by name
+with a message saying so. Supporting them would take an adapter-owned replacement of the embedding / LM-head table (a vocab x hidden tensor per adapter, selected per request and resident next to
+the shared base table on every device, with its own prefix-cache identity); it is not implemented. Before this change the embedding tensors were skipped silently (an adapter that changed the
+embedding ran with the change dropped).
+
+**Hosts.** CPU dense host (`TransformerModel`): applies both sites, on every forward path. Every other host refuses an adapter that carries either site by name, per site, before any compute
+(its admission knows only layer-keyed sites): `CudaTransformerModel`, `VulkanTransformerModel`, the CUDA/Vulkan/CPU Qwen3.5 hybrids, `Qwen3MoeHybrid` (CPU/CUDA/Vulkan), Qwen4Exp, LFM2-MoE. **Remaining
+work**, per host: a gather kernel for the embedding (the down factor is `[rank, vocab]`; a GPU host wants it transposed `[vocab, rank]` at staging, as llama.cpp stores it) and one more
+linear site after the head GEMM, ahead of the soft-cap, on each of those hosts. The CPU path factors are F16/BF16/F32 as loaded (no FP32 widening), and no vocab-wide F32 transposed-A cache is
+built for these sites (precision rule 1).
+
+Verification: `LoraEmbeddingLmHeadTests`: the real peft (`scripts/lora/peft_embedding_lmhead_oracle.py` -> `peft_embedding_lmhead_oracle.json`: plain and Gemma-scaled embeddings, tied and untied),
+and merged-weights models on the CPU host (embedding table and head rebuilt as `W + scale * delta`, tied models rebuilt with different tables); `GgufLoraAdapterLoaderTests` for `token_embd`
+(the converter's transposed `lora_a`) and `output`.
+
 ## LoRA support matrix and the no-silent-drop rule (#2108)
 
 **Rule.** No model silently ignores an adapter. The adapter-aware `IModel.Forward` default (the 5-argument overload, which the 6- and 7-argument

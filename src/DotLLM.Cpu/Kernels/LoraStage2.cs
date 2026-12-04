@@ -212,6 +212,8 @@ public static unsafe class LoraStage2
         var keys = new List<(int Layer, string Proj)>(cpuAdapter.LayerWeights.Keys);
         foreach (var (layer, proj) in keys)
         {
+            // The embedding / LM-head sites are vocab-wide: a transposed-A cache there would be new FP32 storage of vocab x 16 (precision rule 1); they never take this fast path.
+            if (layer == DotLLM.Core.Lora.LoraAdapter.ModelLayerIndex) continue;
             if (cpuAdapter.GetLayerWeights(layer, proj) is not { } w) continue;
             if (w.ATransposedHandle != 0) continue;
             if (w.AHandle == 0) continue;

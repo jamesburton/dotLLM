@@ -27,7 +27,7 @@ namespace DotLLM.Models.Architectures;
 /// load (only F32, F16, BF16 implemented this commit — anything else throws).
 /// </para>
 /// </remarks>
-public static unsafe class PeftAdapterLoader
+public static unsafe partial class PeftAdapterLoader
 {
     private static readonly Regex ProjectionPathRegex = new(
         @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.)?layers\.(?<layer>\d+)\.(?<scope>self_attn|mlp)\.(?<proj>q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
@@ -169,6 +169,7 @@ public static unsafe class PeftAdapterLoader
 
         // ── adapter_config.json ─────────────────────────────────────
         var meta = ParseAdapterConfig(configPath);
+        RequireNoFullReplacementModules(name, configPath);   // modules_to_save / trainable_token_indices: full replacement weights, not LoRA (#2173)
         if (meta.UseRsLora)
             throw new NotSupportedException(
                 $"PEFT adapter '{name}' has use_rslora=true. rsLoRA scaling is a follow-up; "
@@ -233,14 +234,9 @@ public static unsafe class PeftAdapterLoader
 
         foreach (var tensor in file.Tensors)
         {
-            // Embedding / lm_head LoRA — rare, log via a structured exception
-            // rather than silently dropping when encountered.
-            if (tensor.Name.Contains("lora_embedding_A", StringComparison.Ordinal)
-                || tensor.Name.Contains("lora_embedding_B", StringComparison.Ordinal))
-            {
-                // Skip with a record so the diagnostic is auditable.
-                continue;
-            }
+            // Embedding / lm_head LoRA (#2173) are model-level sites, applied by the host; a modules_to_save / trainable-token replacement weight is refused by name. They were
+            // silently skipped here before (an adapter that changed the embedding ran with the change dropped).
+            if (TryClaimModelSiteTensor(adapter.Name, tensor, pending)) continue;
 
             if (MagnitudeSuffixRegex.Match(tensor.Name) is { Success: true } magMatch)
             {
