@@ -50,8 +50,11 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             bool mla = _weights.MlaLayers is not null;
             var moe = _weights.MoeLayers;
             List<string>? bad = null;
+            var spellings = new HashSet<(int Layer, string Kind, bool Plural)>();
             foreach (var (layer, proj, _, w) in entries)
             {
+                if (proj.StartsWith("mlp.shared_expert.", StringComparison.Ordinal)) spellings.Add((layer, proj[(proj.LastIndexOf('.') + 1)..], false));
+                else if (proj.StartsWith("mlp.shared_experts.", StringComparison.Ordinal)) spellings.Add((layer, proj[(proj.LastIndexOf('.') + 1)..], true));
                 string? why = proj switch
                 {
                     "q_proj" or "k_proj" or "v_proj" or "o_proj" => mla ? "MLA attention has no LoRA hook on CUDA" : null,
@@ -61,6 +64,10 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 };
                 if (why is not null) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");
             }
+            // both spellings of the SAME shared projection of one layer would stack two deltas on one weight: refused by name
+            foreach (var (layer, kind, plural) in spellings)
+                if (!plural && spellings.Contains((layer, kind, true)))
+                    (bad ??= []).Add($"layer {layer} 'mlp.shared_expert.{kind}' and 'mlp.shared_experts.{kind}' (both spellings target the same shared projection: use one)");
             if (bad is not null)
                 throw new DotLLM.Core.Lora.LoraNotSupportedException(
                     $"LoRA '{adapter.Name}': {nameof(CudaTransformerModel)} cannot apply these adapter sites: {string.Join("; ", bad.Take(8))}{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. "
@@ -72,17 +79,17 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// <summary>
     /// Why a MoE site (routed expert <c>mlp.experts.{j}.{gate,up,down}_proj</c>, router <c>mlp.gate</c>, shared-expert gate vector <c>mlp.shared_expert_gate</c>, single shared expert
     /// <c>mlp.shared_expert.{gate,up,down}_proj</c>, #2143) has no apply site on <paramref name="layer"/> of THIS model, or null when it has one: the layer must be a MoE layer with those parts, the factor
-    /// shape must equal the base projection, and BitNet I2_S routed experts have no hook. The deltas run through <see cref="CudaMoeLoraHook"/> inside <see cref="CudaMoeFfn"/>.
+    /// shape must equal the base projection, and BitNet I2_S layers apply the router and routed-expert sites (no shared experts). Several shared experts take the fused <c>mlp.shared_experts.{gate,up,down}_proj</c> sites. The deltas run through <see cref="CudaMoeLoraHook"/> inside <see cref="CudaMoeFfn"/>.
     /// </summary>
     private string? MoeSiteRefusal(int layer, string proj, LoraLayerWeights w)
     {
         const string NoSite = "not an adaptable projection on CUDA (q/k/v/o, dense gate/up/down, and the MoE router / shared-expert / routed-expert sites)";
         bool expert = Qwen3MoeHybridLora.TryParseExpertSite(proj, out int e, out string kind);
         bool shared = proj is "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj" or "mlp.shared_expert.down_proj";
-        if (!expert && !shared && proj is not ("mlp.gate" or "mlp.shared_expert_gate")) return NoSite;
+        bool fused = proj is "mlp.shared_experts.gate_proj" or "mlp.shared_experts.up_proj" or "mlp.shared_experts.down_proj";   // #2143: several shared experts, one fused site of width n*sI
+        if (!expert && !shared && !fused && proj is not ("mlp.gate" or "mlp.shared_expert_gate")) return NoSite;
         var layers = _weights.MoeLayers;
         if (layers is null || (uint)layer >= (uint)layers.Length || layers[layer] is not { } m) return "not a MoE layer";
-        if (m.Precision == MoePrecision.BitNetI2S) return "BitNet I2_S MoE layers have no LoRA hook";
         int hidden = m.HiddenSize;
         (int In, int Out) want;
         if (expert)
@@ -91,9 +98,15 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             want = kind == "down_proj" ? (m.MoeIntermediateSize, hidden) : (hidden, m.MoeIntermediateSize);
         }
         else if (proj == "mlp.gate") want = (hidden, m.NumExperts);
+        else if (fused)
+        {
+            if (m.NumSharedExperts < 1 || m.SharedIntermediateSize <= 0) return "this layer has no shared expert";
+            int width = m.NumSharedExperts * m.SharedIntermediateSize;
+            want = proj == "mlp.shared_experts.down_proj" ? (width, hidden) : (hidden, width);
+        }
         else
         {
-            if (m.NumSharedExperts != 1 || m.SharedIntermediateSize <= 0) return $"adapter shared-expert sites address exactly one shared expert; this layer has {m.NumSharedExperts}";
+            if (m.NumSharedExperts != 1 || m.SharedIntermediateSize <= 0) return $"adapter shared-expert sites address exactly one shared expert; this layer has {m.NumSharedExperts} (several shared experts use the fused mlp.shared_experts.* sites)";
             if (proj == "mlp.shared_expert_gate")
             {
                 if (m.SharedExpertGate == 0) return "this layer has no shared-expert gate vector";
@@ -1557,6 +1570,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         bool profile = s_profileLaunch && seqLen == 1;
         long dispatchStartTs = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 
+        if (_currentAdapter is null) _state.NoteNoActiveAdapter();   // #2131 review: base traffic gives a large adapter's LoRA columns back at this regrow
         _state.EnsureCapacity(seqLen);
 
         if (ProfilingEnabled)
@@ -2537,13 +2551,14 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             return fallback;
         }
 
+        for (int i = 0; i < requests.Count; i++)
+            if (requests[i].Adapter is { } ra) { RequireAdapterAcceptable(ra); RequireLoraRoute(requests[i].KvCache); }   // #2108
+        AdmitBatchLora(requests);   // #2131 review: device memory too, before ANY request runs (the tapped path included)
+
         // A tap delivers after the stream synchronize that ends each forward, so every request runs its own synchronous forward
         // instead of the deferred pinned-logits batch (one synchronize for the whole batch); the request index is the sample's sequence id.
         if (_tapState?.Registry.Current is not null)
             return ForwardBatchTapped(requests, deviceId);
-
-        for (int i = 0; i < requests.Count; i++)
-            if (requests[i].Adapter is { } ra) { RequireAdapterAcceptable(ra); RequireLoraRoute(requests[i].KvCache); }   // #2108
         int vocabSize = Config.VocabSize;
         EnsureBatchPinnedHostBuffers(requests.Count, vocabSize);
         nint[] pinned = _batchPinnedHostBuffers!;
@@ -2613,6 +2628,31 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             _currentAdapter = null;
             _moeLora = null;
         }
+    }
+
+    /// <summary>
+    /// Admits the device memory a batch's adapters need before any of its requests runs (#2131 review): the adapters are staged one at a time (the previous one released first),
+    /// so the peak is the largest adapter's staging, plus the stage-1 scratch grown to the largest rank, plus the MoE-site factors of every adapter whose hook is not cached yet.
+    /// A refusal leaves every request of the batch un-run.
+    /// </summary>
+    private void AdmitBatchLora(IReadOnlyList<SequenceForwardRequest> requests)
+    {
+        long largest = 0, moe = 0; int maxRank = 0, maxRows = 0;
+        var seen = new HashSet<ILoraAdapter>(ReferenceEqualityComparer.Instance);
+        foreach (var r in requests)
+        {
+            if (r.Adapter is not { } a || LoraScale.IsZero(a) || !seen.Add(a)) continue;
+            if (!ReferenceEquals(_cudaLora?.Source, a)) largest = Math.Max(largest, CudaLoraWeights.PlannedBytes(a, Config));
+            maxRank = Math.Max(maxRank, a.Rank);
+            maxRows = Math.Max(maxRows, r.TokenIds.Length);
+            if (_weights.MoeLayers is not null && _moeLoraCache.FindIndex(e => ReferenceEquals(e.Adapter, a)) < 0)
+                moe += CudaLoraWeightsF16.PlannedBytes(a, p => p.StartsWith("mlp.", StringComparison.Ordinal));
+        }
+        if (seen.Count == 0) return;
+        int rows = Math.Max(maxRows, 1);
+        long tmpGrowth = Math.Max(0, CudaForwardState.LoraTmpBytes(rows, maxRank) - CudaForwardState.LoraTmpBytes(rows, _state.LoraRankCapacity));
+        CudaAdmission.EnsureFits($"LoRA staging of a {seen.Count}-adapter batch", largest + moe + tmpGrowth, releasedBytes: largest > 0 ? (_cudaLora?.DeviceBytes ?? 0) : 0,
+            remedies: "Use lower-rank adapters, fewer distinct adapters per batch, or free GPU memory");
     }
 
     /// <summary>
@@ -3714,6 +3754,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         float eps = Config.NormEpsilon;
         nint s = _stream.Handle;
 
+        if (_currentAdapter is null) _state.NoteNoActiveAdapter();   // #2131 review: base traffic gives a large adapter's LoRA columns back at this regrow
         _state.EnsureCapacity(seqLen);
 
         fixed (int* tokenPtr = tokenIds)
@@ -3895,6 +3936,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         float eps = Config.NormEpsilon;
         nint s = _stream.Handle;
 
+        if (_currentAdapter is null) _state.NoteNoActiveAdapter();   // #2131 review: base traffic gives a large adapter's LoRA columns back at this regrow
         _state.EnsureCapacity(seqLen);
         EnsureGemma4Staging(seqLen, hiddenSize);
         _moeScratch ??= new CudaMoeScratch();
@@ -4507,6 +4549,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         float attnSoftcap = Config.AttnLogitSoftcap ?? 0f;
         float finalSoftcap = Config.FinalLogitSoftcap ?? 0f;
 
+        if (_currentAdapter is null) _state.NoteNoActiveAdapter();   // #2131 review: base traffic gives a large adapter's LoRA columns back at this regrow
         _state.EnsureCapacity(seqLen);
         if (cache is not null)
             EnsureGemmaKvScratch((long)kvLen * kvStride);

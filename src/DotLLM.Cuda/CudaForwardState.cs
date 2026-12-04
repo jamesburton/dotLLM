@@ -202,11 +202,11 @@ internal sealed class CudaForwardState : IDisposable
     internal void EnsureLoraRank(int rank)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rank);
-        _activeLoraRank = rank;
-        if (rank <= LoraRankCapacity) return;
+        if (rank <= LoraRankCapacity) { _activeLoraRank = rank; return; }
         if (_currentSeqLen == 0)
         {
             LoraRankCapacity = rank;   // nothing allocated: EnsureCapacity allocates capacity x rank
+            _activeLoraRank = rank;
             return;
         }
         long oldBytes = LoraTmpBytes(_currentSeqLen, LoraRankCapacity);
@@ -220,7 +220,17 @@ internal sealed class CudaForwardState : IDisposable
         LoraRankCapacity = rank;
         SequenceBytes += newBytes - oldBytes;
         Generation++;
+        _activeLoraRank = rank;   // only after the growth succeeded: a refused adapter must not size (or refuse) the next regrow
     }
+
+    /// <summary>
+    /// Records that the forward about to run has no adapter (#2131 review): the active rank drops to 0, so the next regrow sizes <see cref="LoraTmp"/> at the default
+    /// columns again instead of a previous large adapter's (base-only traffic gives the columns back, and a base request is never refused for an adapter's scratch).
+    /// </summary>
+    internal void NoteNoActiveAdapter() => _activeLoraRank = 0;
+
+    /// <summary>The rank of the adapter last staged successfully, 0 when the last forward had none (test seam).</summary>
+    internal int ActiveLoraRank => _activeLoraRank;
 
     private readonly bool _useFp32Residual;
     private readonly bool _f32Activations;

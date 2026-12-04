@@ -137,25 +137,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
         // Sites first (no device work), so the whole upload can be admitted before any allocation.
         var sites = CollectSites(adapter, packExperts);
         var groups = packExperts ? CollectExpertGroups(adapter) : new();
-        long totalBytes = 0, largest = 0;
-        foreach (var (_, _, w) in sites)
-        {
-            long b = FactorBytes((long)rank * w.InputDim, format), a = FactorBytes((long)w.OutputDim * rank, format);
-            totalBytes += b + a;
-            largest = Math.Max(largest, Math.Max(b, a));
-        }
-        foreach (var ((layer, kind), list) in groups)
-        {
-            var (inDim, outDim, numExperts) = GroupShape(layer, kind, list);
-            int perBuffer = SlotsPerPackedBuffer(rank, inDim, outDim, format, maxRange, layer, kind);
-            for (int first = 0; first < list.Count; first += perBuffer)
-            {
-                int slots = Math.Min(perBuffer, list.Count - first);
-                long b = FactorBytes((long)slots * rank * inDim, format), a = FactorBytes((long)slots * outDim * rank, format);
-                totalBytes += b + a + (long)numExperts * sizeof(int);
-            }
-            largest = Math.Max(largest, Math.Max((long)rank * inDim, (long)outDim * rank) * (format == FactorFormat.F32 ? sizeof(float) : sizeof(ushort)));
-        }
+        var (totalBytes, largest) = PlanBytes(sites, groups, rank, format, maxRange);
         VulkanLoraAdmission.EnsureFits(device, $"LoRA adapter '{adapter.Name}' (rank {rank}, {format} factors)", totalBytes);
 
         var layers = new Dictionary<(int, string), LayerBuffers>();
@@ -188,6 +170,38 @@ internal sealed class VulkanLoraAdapter : IDisposable
         foreach (var lb in layers.Values) made.DeviceBytes += lb.B.Size + lb.A.Size;
         foreach (var chunks in packed.Values) foreach (var pe in chunks) made.DeviceBytes += pe.B.Size + pe.A.Size + pe.SlotOf.Size;
         return made;
+    }
+
+    /// <summary>
+    /// Device bytes <see cref="UploadAs"/> would allocate for <paramref name="adapter"/> (factors plus slot tables), without any device work: what a batch admits up front for
+    /// every adapter it has not uploaded yet, before any request of the batch runs (#2131 review).
+    /// </summary>
+    internal static long PlannedDeviceBytes(ILoraAdapter adapter, FactorFormat format, bool packExperts, ulong maxRange)
+        => PlanBytes(CollectSites(adapter, packExperts), packExperts ? CollectExpertGroups(adapter) : new(), adapter.Rank, format, EffectiveMaxRange(maxRange)).Total;
+
+    private static (long Total, long Largest) PlanBytes(List<(int Layer, string Proj, LoraLayerWeights W)> sites,
+        Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>> groups, int rank, FactorFormat format, ulong maxRange)
+    {
+        long totalBytes = 0, largest = 0;
+        foreach (var (_, _, w) in sites)
+        {
+            long b = FactorBytes((long)rank * w.InputDim, format), a = FactorBytes((long)w.OutputDim * rank, format);
+            totalBytes += b + a;
+            largest = Math.Max(largest, Math.Max(b, a));
+        }
+        foreach (var ((layer, kind), list) in groups)
+        {
+            var (inDim, outDim, numExperts) = GroupShape(layer, kind, list);
+            int perBuffer = SlotsPerPackedBuffer(rank, inDim, outDim, format, maxRange, layer, kind);
+            for (int first = 0; first < list.Count; first += perBuffer)
+            {
+                int slots = Math.Min(perBuffer, list.Count - first);
+                long b = FactorBytes((long)slots * rank * inDim, format), a = FactorBytes((long)slots * outDim * rank, format);
+                totalBytes += b + a + (long)numExperts * sizeof(int);
+            }
+            largest = Math.Max(largest, Math.Max((long)rank * inDim, (long)outDim * rank) * (format == FactorFormat.F32 ? sizeof(float) : sizeof(ushort)));
+        }
+        return (totalBytes, largest);
     }
 
     /// <summary>Every per-site (non-packed) entry, in upload order: enumerated when the adapter can list its sites, else the canonical-name scan.</summary>
@@ -590,8 +604,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
 internal sealed class VulkanLoraAdapterCache : IDisposable
 {
     private readonly VulkanDevice _device;
-    private readonly ConcurrentDictionary<(ILoraAdapter, VulkanLoraAdapter.FactorFormat, bool), VulkanLoraAdapter> _entries = new();
+    private readonly ConcurrentDictionary<(ILoraAdapter, VulkanLoraAdapter.FactorFormat, bool), (VulkanLoraAdapter Upload, long LastUse)> _entries = new();
     private readonly object _uploadLock = new();
+    private long _clock;
     private bool _disposed;
 
     public VulkanLoraAdapterCache(VulkanDevice device)
@@ -600,29 +615,78 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
         _device = device;
     }
 
+    /// <summary>
+    /// Bumped whenever an upload is added or evicted (#2131 review). A host compares it, not <see cref="Count"/>, to decide whether its kernels' descriptor caches may hold a
+    /// set naming a freed buffer: an eviction followed by an upload leaves the count unchanged.
+    /// </summary>
+    public long Epoch { get; private set; }
+
+    /// <summary>Uploads evicted to make room (test seam).</summary>
+    internal int Evictions { get; private set; }
+
     /// <summary>Resolves an upload for <paramref name="adapter"/>, uploading on first use.</summary>
     public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter) => GetOrAdd(adapter, VulkanLoraAdapter.FactorFormat.F32);
 
-    /// <summary>Resolves an upload of <paramref name="adapter"/> in <paramref name="format"/>, uploading on first use.</summary>
-    public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, bool packExperts = false)
+    /// <summary>Whether <paramref name="adapter"/> is already uploaded in <paramref name="format"/> (a batch admits only the uploads it still needs).</summary>
+    public bool Contains(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, bool packExperts = false) => _entries.ContainsKey((adapter, format, packExperts));
+
+    /// <summary>Device bytes of the cached uploads whose adapter is not in <paramref name="keep"/>: what eviction could free for them.</summary>
+    public long EvictableBytes(IReadOnlySet<ILoraAdapter> keep)
+    {
+        long b = 0;
+        foreach (var (k, v) in _entries) if (!keep.Contains(k.Item1)) b += v.Upload.DeviceBytes;
+        return b;
+    }
+
+    /// <summary>
+    /// Resolves an upload of <paramref name="adapter"/> in <paramref name="format"/>, uploading on first use. When the new upload does not fit in free device memory, the least
+    /// recently used uploads are evicted (freed) first, never one of <paramref name="keep"/> (the adapters of the batch being run); only when nothing evictable is left does the
+    /// upload's admission refuse it. Safe because a host calls this at its forward entry, between forwards: every host's forward waits for its submission before returning (the
+    /// logits are downloaded), so no command buffer in flight names an evicted buffer, and the host drops its descriptor caches when <see cref="Epoch"/> moves. Leases of a released
+    /// adapter (#2175) are the complementary path: they free an upload when its adapter is released; this frees one only under memory pressure.
+    /// </summary>
+    public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, bool packExperts = false, IReadOnlySet<ILoraAdapter>? keep = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var key = (adapter, format, packExperts);
-        if (_entries.TryGetValue(key, out var existing)) return existing;
+        if (_entries.TryGetValue(key, out var existing)) { Touch(key, existing.Upload); return existing.Upload; }
 
         // Serialise uploads — the upload path uses a transient ArrayPool
         // scratch + per-buffer Allocate that we'd rather not race on.
         lock (_uploadLock)
         {
-            if (_entries.TryGetValue(key, out existing)) return existing;
-            var fresh = VulkanLoraAdapter.UploadAs(_device, adapter, format, packExperts);
-            if (!_entries.TryAdd(key, fresh))
+            if (_entries.TryGetValue(key, out existing)) { Touch(key, existing.Upload); return existing.Upload; }
+            long need = VulkanLoraAdapter.PlannedDeviceBytes(adapter, format, packExperts, VulkanLoraAdapter.PackedRange(_device));
+            while (!VulkanLoraAdmission.Fits(_device, need) && EvictOne(adapter, keep)) { }
+            var fresh = VulkanLoraAdapter.UploadAs(_device, adapter, format, packExperts);   // admits again (and refuses with the standard message when nothing more could be freed)
+            if (!_entries.TryAdd(key, (fresh, Interlocked.Increment(ref _clock))))
             {
                 fresh.Dispose();
-                return _entries[key];
+                return _entries[key].Upload;
             }
+            Epoch++;
             return fresh;
         }
+    }
+
+    private void Touch((ILoraAdapter, VulkanLoraAdapter.FactorFormat, bool) key, VulkanLoraAdapter upload)
+        => _entries[key] = (upload, Interlocked.Increment(ref _clock));
+
+    /// <summary>Frees the least recently used upload that is neither <paramref name="incoming"/> nor in <paramref name="keep"/>; false when there is none.</summary>
+    private bool EvictOne(ILoraAdapter incoming, IReadOnlySet<ILoraAdapter>? keep)
+    {
+        (ILoraAdapter, VulkanLoraAdapter.FactorFormat, bool)? victim = null;
+        long oldest = long.MaxValue;
+        foreach (var (k, v) in _entries)
+        {
+            if (ReferenceEquals(k.Item1, incoming) || (keep?.Contains(k.Item1) ?? false)) continue;
+            if (v.LastUse < oldest) { oldest = v.LastUse; victim = k; }
+        }
+        if (victim is not { } key || !_entries.TryRemove(key, out var removed)) return false;
+        removed.Upload.Dispose();
+        Evictions++;
+        Epoch++;
+        return true;
     }
 
     /// <summary>Number of cached entries — diagnostics-only.</summary>
@@ -633,7 +697,7 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        foreach (var v in _entries.Values) v.Dispose();
+        foreach (var v in _entries.Values) v.Upload.Dispose();
         _entries.Clear();
     }
 }

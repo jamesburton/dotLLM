@@ -110,19 +110,9 @@ public sealed unsafe class CudaLoraWeights : IDisposable
         int rank = adapter.Rank;
         float scale = adapter.Alpha / rank;
 
-        // #2143: no rank cap, so the whole staging is admitted against free VRAM before anything is allocated: every site's F16 factors plus, at the peak, the F32 upload scratch of
-        // every F32-sourced factor (all of it is held until the one synchronize below).
-        long f16Total = 0, f32Peak = 0;
-        for (int layer = 0; layer < cfg.NumLayers; layer++)
-            foreach (string proj in ProjNames)
-            {
-                if (adapter.GetLayerWeights(layer, proj) is not { } w) continue;
-                long elems = (long)w.OutputDim * rank + (long)rank * w.InputDim;
-                f16Total += elems * sizeof(ushort);
-                if (w.ResolvedAWeightDType == LoraWeightDType.F32) f32Peak += (long)w.OutputDim * rank * sizeof(float);
-                if (w.WeightDType == LoraWeightDType.F32) f32Peak += (long)rank * w.InputDim * sizeof(float);
-            }
-        CudaAdmission.EnsureFits($"LoRA adapter '{adapter.Name}' (rank {rank}) factors", f16Total + f32Peak,
+        // #2143: no rank cap, so the whole staging is admitted against free VRAM before anything is allocated (PlannedBytes: the F16 factors plus the peak F32 upload scratch).
+        long planned = PlannedBytes(adapter, cfg);
+        CudaAdmission.EnsureFits($"LoRA adapter '{adapter.Name}' (rank {rank}) factors", planned,
             remedies: "Use a lower-rank adapter, fewer stacked adapters, F16 adapter factors, or free GPU memory");
 
         var buffers = new Dictionary<(int, string), (nint, nint, int, int)>();
@@ -187,6 +177,40 @@ public sealed unsafe class CudaLoraWeights : IDisposable
         }
 
         return new CudaLoraWeights(adapter, rank, scale, buffers);
+    }
+
+    /// <summary>
+    /// Device bytes <see cref="Stage"/> needs at its peak for <paramref name="adapter"/>, without device work: every site's F16 factors plus the F32 upload scratch of every F32-sourced
+    /// factor (all of it is held until the one synchronize). A batch admits this for its adapters before any request runs (#2131 review).
+    /// </summary>
+    /// <param name="adapter">The adapter.</param>
+    /// <param name="cfg">Model configuration (layer count).</param>
+    /// <returns>Bytes.</returns>
+    public static long PlannedBytes(ILoraAdapter adapter, ModelConfig cfg)
+    {
+        int rank = adapter.Rank;
+        long f16Total = 0, f32Peak = 0;
+        for (int layer = 0; layer < cfg.NumLayers; layer++)
+            foreach (string proj in ProjNames)
+            {
+                if (adapter.GetLayerWeights(layer, proj) is not { } w) continue;
+                long elems = (long)w.OutputDim * rank + (long)rank * w.InputDim;
+                f16Total += elems * sizeof(ushort);
+                if (w.ResolvedAWeightDType == LoraWeightDType.F32) f32Peak += (long)w.OutputDim * rank * sizeof(float);
+                if (w.WeightDType == LoraWeightDType.F32) f32Peak += (long)rank * w.InputDim * sizeof(float);
+            }
+        return f16Total + f32Peak;
+    }
+
+    /// <summary>Resident device bytes of the staged F16 factors.</summary>
+    public long DeviceBytes
+    {
+        get
+        {
+            long b = 0;
+            foreach (var (_, _, i, o) in _buffers.Values) b += ((long)o * Rank + (long)Rank * i) * sizeof(ushort);
+            return b;
+        }
     }
 
     /// <summary>

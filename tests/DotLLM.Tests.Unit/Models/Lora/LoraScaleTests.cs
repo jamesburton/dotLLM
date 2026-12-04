@@ -44,4 +44,44 @@ public sealed class LoraScaleTests
         Assert.False(LoraScale.IsZero(dora));
         Assert.False(LoraScale.IsZero(new ScaledLoraAdapter(dora, 0f)));
     }
+
+    /// <summary>
+    /// Per site, not adapter-wide (#2131 review, ahead of per-site alpha #2207): an adapter whose adapter-level scale is 0 but whose one site has a non-zero effective scale (a PEFT
+    /// <c>lora_alpha: 0</c> with an <c>alpha_pattern</c> entry) is NOT zero, or every host would silently drop it. The per-site scale is injected through the seam.
+    /// </summary>
+    [Fact]
+    public void AdapterLevelZero_ButOneSiteNonZero_IsNotZero()
+    {
+        const int rank = 2;
+        var a = new LoraAdapter("pattern", rank, 0f, ["q_proj", "v_proj"]);
+        try
+        {
+            a.AddLayerWeights(0, "q_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(3 * rank), LoraAdapter.AllocAligned(rank * 4), 4, 3));
+            a.AddLayerWeights(0, "v_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(5 * rank), LoraAdapter.AllocAligned(rank * 4), 4, 5));
+            Assert.Equal(0f, LoraScale.Of(a));
+            Assert.True(LoraScale.IsZero(a, (ad, w) => 0f));
+            Assert.False(LoraScale.IsZero(a, (ad, w) => w.OutputDim == 5 ? 0.5f : 0f));   // only v_proj has a scale
+            Assert.True(LoraScale.IsZero(a));   // today's LoraAdapterMath.SiteScale is adapter-wide: every site 0
+        }
+        finally { a.Dispose(); }
+    }
+
+    /// <summary>An adapter that cannot list its sites is never treated as zero (its per-site scales cannot be checked): it takes the adapter path, never a silent drop.</summary>
+    [Fact]
+    public void NonEnumerableAdapter_IsNotZero()
+    {
+        using var inner = Adapter(0f, dora: false);
+        Assert.False(LoraScale.IsZero(new NoEnumeration(inner)));
+    }
+
+    private sealed class NoEnumeration(ILoraAdapter inner) : ILoraAdapter
+    {
+        public string Name => inner.Name;
+        public int Rank => inner.Rank;
+        public float Alpha => inner.Alpha;
+        public IReadOnlyList<string> TargetModules => inner.TargetModules;
+        public LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, LoraRegion region = LoraRegion.Any) => inner.GetLayerWeights(layerIndex, projName, region);
+        public bool IsCompatible(DotLLM.Core.Models.ModelConfig baseConfig) => inner.IsCompatible(baseConfig);
+        public void Dispose() { }
+    }
 }

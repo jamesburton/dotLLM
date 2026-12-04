@@ -70,14 +70,17 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     internal VulkanLoraAdapter.FactorFormat? FactorFormatOverride { get; set; }
 
     /// <summary>
-    /// Store the LoRA stage-1 <c>tmp[rows, rank]</c> as BF16 (2 bytes) instead of F32 (#2110). Default off (F32); needs 16-bit factors and the device's <c>storageBuffer16BitAccess</c>
-    /// (checked here: without it the F32 tmp is used). <c>DOTLLM_LORA_TMP=bf16</c> or this override turns it on; any other env value is an error.
+    /// Store the LoRA stage-1 <c>tmp[rows, rank]</c> as BF16 (2 bytes) instead of F32 (#2110). Default on (BF16, 2026-12-03); needs 16-bit factors and the device's <c>storageBuffer16BitAccess</c>
+    /// (checked here: without it the F32 tmp is used). <c>DOTLLM_LORA_TMP=f32</c> or this override turns it off; any other env value is an error.
     /// </summary>
     internal bool? LoraTmpBf16Override { get; set; }
 
     private static bool? s_loraTmpBf16Env;
     private bool LoraTmpBf16 => LoraTmpBf16Override ?? (s_loraTmpBf16Env ??= VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")));
-    private bool Bf16TmpUsable(VulkanLoraAdapter.FactorFormat f) => LoraTmpBf16 && f != VulkanLoraAdapter.FactorFormat.F32 && _device.NumericFeatures.StorageBuffer16BitAccess;
+    private bool Bf16TmpUsable(VulkanLoraAdapter.FactorFormat f) => LoraTmpBf16 && f != VulkanLoraAdapter.FactorFormat.F32 && (Storage16BitOverride ?? _device.NumericFeatures.StorageBuffer16BitAccess);
+
+    /// <summary>Test seam: simulates a device with (true) or without (false) <c>storageBuffer16BitAccess</c>; null reads the device.</summary>
+    internal bool? Storage16BitOverride { get; set; }
     private int LoraTmpElemBytes(VulkanLoraAdapter.FactorFormat f) => Bf16TmpUsable(f) ? sizeof(ushort) : sizeof(float);
 
     /// <summary>Device bytes of the factors of the adapter last used (test / reporting seam).</summary>
@@ -131,13 +134,13 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         if (tokenIds.Length == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
 
         _loraCache ??= new VulkanLoraAdapterCache(_device);
-        int before = _loraCache.Count;
+        long before = _loraCache.Epoch;   // an eviction + upload keeps Count but frees buffers: compare the epoch
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), packExperts: true);
         LoraKernel(vk.Format);
         if (vk.PackedGroupCount > 0) _moeLoraPacked ??= MoeIndexedLoraDeltaW16Kernel.Create(_device, _kernels.SpvDir);
         LastLoraDeviceBytes = vk.DeviceBytes;
         long neededBytes = (long)tokenIds.Length * vk.Rank * LoraTmpElemBytes(vk.Format);
-        bool changed = _loraCache.Count != before;
+        bool changed = _loraCache.Epoch != before;
         if (_loraTmp is null || _loraTmpBytes < neededBytes)
         {
             // Admitted and allocated before the old tmp is released: a refusal or a failed allocation leaves the old (smaller, still valid) tmp in place, never a disposed one.
@@ -294,6 +297,16 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
 
     /// <summary>True while an adapter is active and this route must take the adapter-aware path (false under the <see cref="LoraMutantVk.FusedPathDrop"/> mutant, which models a fused path that forgets it).</summary>
     private bool LoraBypassesFusedRoutes => _currentLora is not null && LoraMut != LoraMutantVk.FusedPathDrop;
+
+    /// <summary>Admits the uploads (and the largest stage-1 scratch) a batch still needs before any of its requests runs (#2131 review).</summary>
+    private void AdmitBatchLoraUploads(IReadOnlyList<SequenceForwardRequest> requests)
+    {
+        var fmt = FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment());
+        long tmp = 0;
+        foreach (var r in requests)
+            if (r.Adapter is { } a && !LoraScale.IsZero(a)) tmp = Math.Max(tmp, (long)r.TokenIds.Length * a.Rank * LoraTmpElemBytes(fmt));
+        VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), fmt, packExperts: true, scratchBytes: Math.Max(0, tmp - _loraTmpBytes));
+    }
 
     private void DisposeLora()
     {

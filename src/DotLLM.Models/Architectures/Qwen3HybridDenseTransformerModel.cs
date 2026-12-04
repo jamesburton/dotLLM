@@ -1791,6 +1791,10 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
 
+        // Every request's adapter is validated before any request runs: a refusal must not leave earlier requests' KV / GDN state advanced (#2143).
+        for (int i = 0; i < requests.Count; i++)
+            if (requests[i].Adapter is { } requestAdapter) RequireAdapterAcceptable(requestAdapter);
+
         DotLLM.Core.Diagnostics.AbortableTapKvGuard.RefuseAbortableBatch(_taps.Current);
         var results = new ITensor[requests.Count];
         int done = 0;

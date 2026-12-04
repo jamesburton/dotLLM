@@ -526,8 +526,14 @@ public sealed unsafe class HybridTransformerModel : IModel
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
     {
-        if (adapter is null || LoraScale.IsZero(adapter))
-            return Forward(tokenIds, positions, deviceId, kvCache); // byte-equivalent (a zero-scale delta would still turn -0 into +0, #2131)
+        if (adapter is null)
+            return Forward(tokenIds, positions, deviceId, kvCache); // byte-equivalent
+        // Validated BEFORE the zero-scale shortcut (#2131 review): an adapter this model cannot run is refused at weight 0 too, never silently accepted.
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(HybridTransformerModel));
+        if (!adapter.IsCompatible(Config))
+            throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' is not compatible with the loaded model (layer count, hidden size, or per-projection dimensions mismatch).");
+        if (LoraScale.IsZero(adapter))
+            return Forward(tokenIds, positions, deviceId, kvCache); // a zero-scale delta would still turn -0 into +0 (#2131): the base forward is bit-identical
 
         _context.MakeCurrent();
         // #2143: grow the rank scratch first (admitted, allocate-then-free: a refusal leaves the previous adapter staged and usable), then replace a different adapter's
@@ -608,6 +614,7 @@ public sealed unsafe class HybridTransformerModel : IModel
         bool isBitNet = Config.Architecture == DotLLM.Core.Configuration.Architecture.BitNet;
         bool fp32Res = _gpuState.ResidualF32 != 0 && isBitNet;
 
+        if (_currentAdapter is null) _gpuState.NoteNoActiveAdapter();   // #2131 review: base traffic gives a large adapter's LoRA columns back at this regrow
         _gpuState.EnsureCapacity(seqLen);
 
         // 1. Upload tokenIds + positions

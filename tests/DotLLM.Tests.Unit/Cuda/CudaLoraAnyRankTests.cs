@@ -200,11 +200,11 @@ public sealed unsafe class CudaLoraAnyRankTests : IDisposable
         {
             float truncDiff = MaxDiff(gpu, g[3]);
             measured += $", CUDA vs its rank-32 truncation {truncDiff:E3}";
-            // The padded arm adds exact zeros (cuBLAS may pick another algorithm for the longer K, so not necessarily bit-exact on the F16 path); a cap, or a tmp stride that is not the adapter's
-            // rank, would make the full adapter look like a truncation or like garbage instead.
-            Assert.True(padDiff < 0.02f * truncDiff, measured + " (padded arm not far tighter than the truncation)");
+            Assert.True(truncDiff > 50f * Math.Max(padDiff, 1e-6f), measured + " (the truncation is not clearly different)");
         }
-        else Assert.True(padDiff < 0.02f * effect, measured);
+        // The padded arm adds exact zeros; the RTX 3060 measured it at exactly 0 at every rank (8b040f81), so it is bounded absolutely: a kernel dropping ONE rank column moves the
+        // result by about effect / rank (1.5e-4 at rank 300), which a bound relative to the truncation (0.02 x 9.6e-2 = 1.9e-3) could not see.
+        Assert.True(padDiff <= 1e-5f, measured + " (zero-padding the rank changed the CUDA result)");
         Console.WriteLine(measured);
         Assert.True(effectDiff < 0.1f * effect + 5e-3f, measured);
     }

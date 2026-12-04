@@ -4373,6 +4373,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // Resolve / lazy-upload device-side LoRA buffers. Subsequent forwards
         // with the same adapter hit the cache and pay zero upload cost.
         var vkLora = _loraCache.GetOrAdd(adapter, VulkanLoraAdapter.FactorFormat.F32, packExperts: true);
+        bool uploadsChanged = _loraCache.Epoch != _loraCacheEpochSeen;   // an eviction (#2131 review) may have freed buffers a cached set still names
+        _loraCacheEpochSeen = _loraCache.Epoch;
 
         // Size LoRA scratch for this adapter's largest output dim. seqLen is
         // honoured via _state._capacitySeqLen (set in EnsureCapacity below
@@ -4388,9 +4390,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             InvalidateKernelCaches();
         // The LoRA delta kernels' descriptor caches hold DescriptorSetCache.Capacity sets and never evict (an overflow throws MID-forward); one adapter's sites fit (admission checks it),
         // the sets of a previous adapter are dead weight, so switching adapters starts from empty caches (~4 cached adapters used to overflow them).
-        if (!ReferenceEquals(_loraCachesFor, adapter))
+        if (!ReferenceEquals(_loraCachesFor, adapter) || uploadsChanged)
         {
-            if (_loraCachesFor is not null) LoraCacheSwitchResets++;
+            if (_loraCachesFor is not null && !ReferenceEquals(_loraCachesFor, adapter)) LoraCacheSwitchResets++;
             _loraDeltaGemvFused?.InvalidateDescriptorCache();
             _moeIndexedLoraDelta?.InvalidateDescriptorCache();
             _loraCachesFor = adapter;
@@ -4462,6 +4464,14 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         {
             return new[] { ForwardRequest(requests[0], deviceId) };
         }
+
+        // #2131 review: every adapter of the batch is admitted (sites, then the device memory its upload needs) before ANY request runs, so a refusal never leaves earlier
+        // requests' KV advanced. The stage-1 scratch growth is not pre-admitted (bounded by capacity x rank x 4 B per request; see EnsureLoraScratch).
+        bool anyAdapter = false;
+        for (int i = 0; i < requests.Count; i++)
+            if (requests[i].Adapter is { } a) { RequireAdapterAcceptable(a); anyAdapter = true; }
+        if (anyAdapter)
+            VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), VulkanLoraAdapter.FactorFormat.F32, packExperts: true, scratchBytes: 0);
 
         // Partition into "simple" (fused batched path) and "complex" (per-seq fallback).
         // Simple = no LoRA adapter, KvCache is VulkanKvCache, and the model itself
@@ -9061,6 +9071,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     internal int LoraCacheSwitchResets { get; private set; }
 
     private ILoraAdapter? _loraCachesFor;   // the adapter whose descriptor sets the LoRA delta kernels' caches hold
+    private long _loraCacheEpochSeen;       // VulkanLoraAdapterCache.Epoch the LoRA delta kernels' caches were filled under
 
     /// <summary>
     /// Dispatches the LoRA delta for <paramref name="projName"/> at

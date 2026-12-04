@@ -44,6 +44,19 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
         a = b = 0; inputDim = outputDim = 0; return false;
     }
 
+    /// <summary>Device bytes <see cref="Stage"/> allocates for <paramref name="adapter"/> (the F16 factors of the included sites), without device work.</summary>
+    /// <param name="adapter">The adapter.</param>
+    /// <param name="include">Optional site-name filter, as for <see cref="Stage"/>.</param>
+    /// <returns>Bytes.</returns>
+    public static long PlannedBytes(ILoraAdapter adapter, Func<string, bool>? include = null)
+    {
+        long need = 0;
+        int rank = adapter.Rank;
+        foreach (var (_, proj, _, w) in adapter.EnumerateWeights() ?? [])
+            if (include is null || include(proj)) need += ((long)rank * w.InputDim + (long)w.OutputDim * rank) * sizeof(ushort);
+        return need;
+    }
+
     /// <summary>Uploads every site of <paramref name="adapter"/> (enumerated, so any projection name) to the device as F16.</summary>
     /// <param name="adapter">The adapter.</param>
     /// <param name="include">Optional site-name filter: only matching entries are uploaded (a host that applies the other sites through another path avoids staging them twice).</param>
@@ -55,9 +68,7 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites.");
         int rank = adapter.Rank;
         // #2143: no rank cap, so the whole staging is admitted against free VRAM before anything is allocated (the caller stages before releasing the previous adapter).
-        long need = 0;
-        foreach (var (_, proj, _, w) in entries)
-            if (include is null || include(proj)) need += ((long)rank * w.InputDim + (long)w.OutputDim * rank) * sizeof(ushort);
+        long need = PlannedBytes(adapter, include);
         CudaAdmission.EnsureFits($"LoRA adapter '{adapter.Name}' (rank {rank}) F16 factors", need,
             remedies: "Use a lower-rank adapter, fewer stacked adapters, or free GPU memory");
         var sites = new Dictionary<(int, string), (nint, nint, int, int)>();

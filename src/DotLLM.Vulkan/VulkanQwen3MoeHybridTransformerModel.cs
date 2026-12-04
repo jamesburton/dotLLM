@@ -1026,9 +1026,14 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
         // #2121: every request carries its own adapter (this host loops the requests, there is no stacked batch): admit all of them before anything runs,
         // so a refusal never leaves earlier requests' recurrent state advanced.
+        bool anyAdapter = false;
         for (int i = 0; i < requests.Count; i++)
             if (requests[i].Adapter is { } requestAdapter)
+            {
                 RequireAdapterAcceptable(requestAdapter);
+                anyAdapter = true;
+            }
+        if (anyAdapter) AdmitBatchLoraUploads(requests);   // #2131 review: device memory too, before any request runs
 
         // Multi-seq dispatch without per-seq GDN state would silently corrupt the
         // model-owned recurrent state across sequences. Detect this misuse before

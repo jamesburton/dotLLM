@@ -22,6 +22,8 @@ public sealed class CudaLoraRankScratchSizingTests
     [InlineData(1024, 8, 1024)]    // 256 is not below 1024/4 = 256: keep
     [InlineData(1028, 8, D)]       // far larger than needed (256 < 1028/4 = 257): back to the default floor
     [InlineData(4096, 8, D)]
+    [InlineData(4096, 0, D)]       // base-only traffic after a rank-4096 adapter (active rank reset to 0): the next regrow gives the columns back
+    [InlineData(1028, 0, D)]
     [InlineData(4096, 600, 600)]   // shrink to the active rank when it is above the floor
     [InlineData(4096, 1100, 4096)] // 1100 is not below 4096/4 = 1024: keep
     [InlineData(4096, 5000, 5000)] // grow again

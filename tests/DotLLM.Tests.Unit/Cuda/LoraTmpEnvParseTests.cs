@@ -4,12 +4,12 @@ using Xunit;
 
 namespace DotLLM.Tests.Unit.Cuda;
 
-/// <summary><c>DOTLLM_LORA_TMP</c>: unset or f32 is F32 (the default), bf16 is BF16, anything else (fp32, f16, typos) is an error, never a silent default (#2110).</summary>
+/// <summary><c>DOTLLM_LORA_TMP</c>: unset or bf16 is BF16 (the default since 2026-12-03), f32 is F32 (the opt-out), anything else (fp32, f16, typos) is an error, never a silent default (#2110).</summary>
 public sealed class LoraTmpEnvParseTests
 {
     [Theory]
-    [InlineData(null, false)]
-    [InlineData("", false)]
+    [InlineData(null, true)]
+    [InlineData("", true)]
     [InlineData("bf16", true)]
     [InlineData("BF16", true)]
     [InlineData("f32", false)]

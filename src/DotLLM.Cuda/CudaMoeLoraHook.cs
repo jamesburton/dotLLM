@@ -8,7 +8,7 @@ namespace DotLLM.Cuda;
 /// delta <c>y += scale * A (B x)</c> (scale <c>alpha / rank</c>) is added to that expert's gate / up GEMM output before SwiGLU and to its down GEMM output (before the
 /// router weight scales the row). Factors are resident as F16 (<see cref="CudaLoraWeightsF16"/>) and read directly by the fused low-rank kernel
 /// (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110): widened in registers, F32 accumulate, two stream-ordered launches through a small stage-1 <c>tmp[rows, rank]</c>
-/// that is F32 by default (a measured precision exception, docs/PRECISION.md E22; <c>DOTLLM_LORA_TMP=bf16</c> opts in, any other value is an error), the same mode and parser as the
+/// that is BF16 by default (2026-12-03, docs/PRECISION.md E22; <c>DOTLLM_LORA_TMP=f32</c> opts out, any other value is an error), the same mode and parser as the
 /// Qwen3.5 hybrid. No F32 widen scratch, no allocation after the tmp is sized, no host sync.
 /// The packed expert weights are never touched or expanded. The tmp buffer is re-sized only on growth. An adapter forward never captures or replays a decode CUDA graph (the dense host bypasses every graph while an adapter is active), so no capture is keyed on the adapter; the CPU leg of a `--cpu-moe` layer receives the adapter per call and a replayed graph always computes with none.
 /// <b>Build-verified only on the dev host (no NVIDIA GPU); the CUDA tests listed in the PR must run on the RTX 3060.</b>
@@ -38,13 +38,17 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         GateAfterSigmoid,
         /// <summary>Applies a non-expert site's delta of the OTHER layer of the pair (<c>layer ^ 1</c>; test fixtures pair 0/1 and 2/3, so the kind matches) (#2121).</summary>
         WrongLayer,
+        /// <summary>Several shared experts: expert <c>k</c> takes slice <c>(k + 1) % n</c> of the fused gate / up site's output rows, or of the fused down site's input-column blocks, instead of its own (#2143).</summary>
+        WrongSharedSlice,
+        /// <summary>BitNet I2_S layers: adds the gate / up delta to the relu²·GLU OUTPUT (after the activation, before the Sub-LN) instead of to the projection outputs (#2143).</summary>
+        DeltaAfterActivation,
     }
 
-    // Stage-1 tmp storage (#2110): F32 by default, DOTLLM_LORA_TMP=bf16 opts in; parsed with the Qwen3.5 hybrid's strict parser (an unknown value throws instead of silently defaulting).
+    // Stage-1 tmp storage (#2110): BF16 by default, DOTLLM_LORA_TMP=f32 opts out; parsed with the Qwen3.5 hybrid's strict parser (an unknown value throws instead of silently defaulting).
     private static bool? s_tmpBf16Env;
 
     private readonly CudaLoraWeightsF16 _weights;
-    private nint _tmp;                 // [rows, rank], F32 (default) or BF16
+    private nint _tmp;                 // [rows, rank], BF16 (default) or F32
     private long _tmpBytes;
     private bool _disposed;
 
@@ -57,7 +61,7 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     /// <summary>Mutation for the test suite; <see cref="Mutant.None"/> in production.</summary>
     public Mutant Mutation { get; set; }
 
-    /// <summary>Overrides the stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (F32 unless it is <c>bf16</c>).</summary>
+    /// <summary>Overrides the stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 unless it is <c>f32</c>).</summary>
     public bool? TmpBf16Override { get; set; }
 
     private bool TmpBf16 => TmpBf16Override ?? (s_tmpBf16Env ??= Architectures.CudaQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")));
@@ -66,7 +70,7 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     public long AppliedSites { get; private set; }
 
     /// <summary>Resident device bytes of the staged F16 factors.</summary>
-    public long DeviceBytes => _weights.DeviceBytes;
+    public long DeviceBytes => _weights.DeviceBytes + _blockBytes;
 
     /// <summary>Stages <paramref name="adapter"/> on the device as F16 factors.</summary>
     /// <param name="adapter">The adapter (every site must already be validated as a routed-expert site).</param>
@@ -158,6 +162,77 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         AppliedSites++;
     }
 
+    /// <summary>
+    /// The delta of a FUSED site restricted to output rows [<paramref name="sliceIndex"/> * <paramref name="sliceWidth"/>, +<paramref name="sliceWidth"/>) (#2143, several shared experts): the A factor
+    /// is <c>[outDim, rank]</c> row-major, so a slice of output rows is a contiguous block starting <c>sliceIndex * sliceWidth * rank</c> F16 elements in. <paramref name="y"/> is the slice's own
+    /// <c>[rows, sliceWidth]</c> buffer. No-op when the adapter does not target the site or the scale is 0.
+    /// </summary>
+    public void ApplySiteOutputSlice(CudaKernels kernels, nint stream, string proj, nint x, nint y, int rows, int sliceIndex, int sliceCount, int sliceWidth)
+    {
+        if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || rows <= 0) return;
+        int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
+        if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
+        if (outDim != sliceCount * sliceWidth)
+            throw new InvalidOperationException($"LoRA site '{proj}' has output width {outDim}, but the layer has {sliceCount} shared experts of width {sliceWidth}.");
+        float scale = _weights.Scale;
+        if (scale == 0f) return;
+        if (Mutation == Mutant.DropScale) scale = 1f;
+        int k = Mutation == Mutant.WrongSharedSlice ? (sliceIndex + 1) % sliceCount : sliceIndex;
+        int rank = _weights.Rank;
+        bool bf16 = TmpBf16;
+        EnsureTmp((long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
+        nint aSlice = a + (nint)((long)k * sliceWidth * rank * sizeof(ushort));
+        kernels.LaunchLoraDeltaF16(x, b, aSlice, _tmp, y, rows, inDim, sliceWidth, rank, scale, stream, rank, bf16);
+        AppliedSites++;
+    }
+
+    private readonly Dictionary<(int Layer, string Proj, int Count), nint> _inputBlocks = [];   // per fused site: n contiguous [rank, sliceWidth] F16 blocks of the B factor (#2143)
+    private long _blockBytes;
+
+    /// <summary>
+    /// The delta of a FUSED site restricted to INPUT columns of expert <paramref name="sliceIndex"/> (#2143, the down factor of several shared experts): <c>y += scale * A (B[:, slice] x)</c> with
+    /// <paramref name="x"/> the expert's own <c>[rows, sliceWidth]</c> activations and <paramref name="y"/> its own down output. B is <c>[rank, n*sliceWidth]</c> row-major, so a column block is not contiguous:
+    /// on first use the site's B is split into n contiguous <c>[rank, sliceWidth]</c> F16 blocks (one 2D device copy per block, adapter-sized, counted in <see cref="DeviceBytes"/>), after which each expert's
+    /// delta is a plain launch. No activation concatenation, no per-forward allocation after the first use.
+    /// </summary>
+    public void ApplySiteInputSlice(CudaKernels kernels, nint stream, string proj, nint x, nint y, int rows, int sliceIndex, int sliceCount, int sliceWidth)
+    {
+        if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || rows <= 0) return;
+        int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
+        if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
+        if (inDim != sliceCount * sliceWidth)
+            throw new InvalidOperationException($"LoRA site '{proj}' has input width {inDim}, but the layer has {sliceCount} shared experts of width {sliceWidth}.");
+        float scale = _weights.Scale;
+        if (scale == 0f) return;
+        if (Mutation == Mutant.DropScale) scale = 1f;
+        int rank = _weights.Rank;
+        if (!_inputBlocks.TryGetValue((layer, proj, sliceCount), out nint blocks))
+        {
+            long bytes = (long)sliceCount * rank * sliceWidth * sizeof(ushort);
+            CudaDriverApi.cuMemAlloc_v2(out blocks, (nuint)bytes).ThrowOnError();
+            for (int k = 0; k < sliceCount; k++)
+            {
+                var copy = new CudaDriverApi.CudaMemcpy2D
+                {
+                    SrcMemoryType = CudaDriverApi.CU_MEMORYTYPE_DEVICE, SrcDevice = b + (nint)((long)k * sliceWidth * sizeof(ushort)), SrcPitch = (nuint)((long)inDim * sizeof(ushort)),
+                    DstMemoryType = CudaDriverApi.CU_MEMORYTYPE_DEVICE, DstDevice = blocks + (nint)((long)k * rank * sliceWidth * sizeof(ushort)), DstPitch = (nuint)((long)sliceWidth * sizeof(ushort)),
+                    WidthInBytes = (nuint)((long)sliceWidth * sizeof(ushort)), Height = (nuint)rank,
+                };
+                if (CudaDriverApi.cuMemcpy2DAsync_v2(ref copy, stream) != 0)
+                    for (int r = 0; r < rank; r++)
+                        CudaDriverApi.cuMemcpyDtoDAsync_v2(blocks + (nint)(((long)k * rank + r) * sliceWidth * sizeof(ushort)), b + (nint)(((long)r * inDim + (long)k * sliceWidth) * sizeof(ushort)), (nuint)((long)sliceWidth * sizeof(ushort)), stream).ThrowOnError();
+            }
+            _inputBlocks[(layer, proj, sliceCount)] = blocks;
+            _blockBytes += bytes;
+        }
+        int e = Mutation == Mutant.WrongSharedSlice ? (sliceIndex + 1) % sliceCount : sliceIndex;
+        bool bf16 = TmpBf16;
+        EnsureTmp((long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
+        nint block = blocks + (nint)((long)e * rank * sliceWidth * sizeof(ushort));
+        kernels.LaunchLoraDeltaF16(x, block, a, _tmp, y, rows, sliceWidth, outDim, rank, scale, stream, rank, bf16);
+        AppliedSites++;
+    }
+
     /// <summary>True when the adapter targets <paramref name="proj"/> of <see cref="Layer"/> with a non-zero scale (so <see cref="ApplySite"/> would change <c>y</c>): a host that must restructure its compute for the delta (the shared-expert gate logit) asks first and keeps its fused path otherwise.</summary>
     public bool Targets(string proj)
     {
@@ -183,6 +258,8 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         if (_disposed) return;
         _disposed = true;
         _weights.Dispose();
+        foreach (var blocks in _inputBlocks.Values) CudaDriverApi.cuMemFree_v2(blocks);
+        _inputBlocks.Clear();
         if (_tmp != 0) { CudaDriverApi.cuMemFree_v2(_tmp); _tmp = 0; }
     }
 }
