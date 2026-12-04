@@ -89,6 +89,18 @@ public static class MlaAttention
     internal static bool t_diagLoraTmpBf16;
 
     /// <summary>
+    /// Test seam (#2143), false in production: the rows a MLA LoRA delta is added to are rounded to F16 before the delta (the base projection's F16 store on the GPU) and again after
+    /// it (the hook's in-place F16 store). Emulates on the CPU the two F16 stores of the CUDA hook at each adapted site, which is where a tmp-mode change gets digitised. Thread-static.
+    /// </summary>
+    [ThreadStatic]
+    internal static bool t_diagLoraF16Store;
+
+    private static void RoundToF16(Span<float> v)
+    {
+        for (int i = 0; i < v.Length; i++) v[i] = (float)(Half)v[i];
+    }
+
+    /// <summary>
     /// Full MLA forward pass from hidden states to post-<c>o_proj</c> output.
     /// Scalar reference implementation — optimise later.
     /// </summary>
@@ -472,6 +484,17 @@ public static class MlaAttention
                 + $"({inputDim}x{outputDim}).");
 
         float scale = adapter.Alpha / adapter.Rank;
+        if (t_diagLoraF16Store)
+        {
+            Span<float> rows = output.Slice(0, seqLen * outputDim);
+            RoundToF16(rows);
+            bool saved = t_diagLoraF16Store;
+            t_diagLoraF16Store = false;
+            try { ApplyLoraDelta(adapter, layer, projection, input, output, seqLen, inputDim, outputDim); }
+            finally { t_diagLoraF16Store = saved; }
+            RoundToF16(rows);
+            return;
+        }
         if (t_diagLoraTmpBf16 && w.WeightDType == LoraWeightDType.F32 && w.ResolvedAWeightDType == LoraWeightDType.F32)
         {
             int rank = adapter.Rank;
