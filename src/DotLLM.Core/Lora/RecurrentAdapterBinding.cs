@@ -22,17 +22,57 @@ public sealed class RecurrentAdapterBinding
     /// <exception cref="InvalidOperationException">The state was advanced under a different adapter (or the base model).</exception>
     public void Bind(ILoraAdapter? adapter, string stateName)
     {
-        ILoraAdapter? inner = adapter;
-        while (inner is ScaledLoraAdapter scaled) inner = scaled.Inner;
-        float alpha = adapter?.Alpha ?? 0f;
+        var (inner, alpha) = Identity(adapter);
         if (!_bound)
         {
             _bound = true; _inner = inner; _alpha = alpha;
             return;
         }
-        if (ReferenceEquals(_inner, inner) && _alpha == alpha) return;
+        RequireSame(_inner, _alpha, inner, alpha, stateName);
+    }
+
+    /// <summary>The check <see cref="Bind"/> makes, without recording anything: throws when <paramref name="adapter"/> could not continue this state.</summary>
+    /// <param name="adapter">The adapter (null = the base model).</param>
+    /// <param name="stateName">Name for the message.</param>
+    /// <exception cref="InvalidOperationException">The state was advanced under a different adapter (or the base model).</exception>
+    public void RequireCanBind(ILoraAdapter? adapter, string stateName)
+    {
+        if (!_bound) return;
+        var (inner, alpha) = Identity(adapter);
+        RequireSame(_inner, _alpha, inner, alpha, stateName);
+    }
+
+    /// <summary>
+    /// Whole-batch admission (#2164 review): checks, before ANY request of a batch runs, that every state of the batch can be bound to its request's adapter, including a
+    /// state that appears twice (the first request would bind it, so the second must agree). Records nothing: a refusal leaves every state as it was.
+    /// </summary>
+    /// <param name="uses">Per request: the state's binding (null for an ephemeral state), the adapter that will advance it (null = the base model, including a zero-scale
+    /// adapter that runs the base forward), and a name for the message.</param>
+    /// <exception cref="InvalidOperationException">Some state cannot be continued by its request.</exception>
+    public static void RequireBatch(IEnumerable<(RecurrentAdapterBinding? Binding, ILoraAdapter? Adapter, string StateName)> uses)
+    {
+        var pending = new Dictionary<RecurrentAdapterBinding, (ILoraAdapter? Inner, float Alpha)>(ReferenceEqualityComparer.Instance);
+        foreach (var (binding, adapter, name) in uses)
+        {
+            if (binding is null) continue;
+            var id = Identity(adapter);
+            if (pending.TryGetValue(binding, out var first)) RequireSame(first.Inner, first.Alpha, id.Inner, id.Alpha, name);
+            else { binding.RequireCanBind(adapter, name); pending[binding] = id; }
+        }
+    }
+
+    private static (ILoraAdapter? Inner, float Alpha) Identity(ILoraAdapter? adapter)
+    {
+        ILoraAdapter? inner = adapter;
+        while (inner is ScaledLoraAdapter scaled) inner = scaled.Inner;
+        return (inner, adapter?.Alpha ?? 0f);
+    }
+
+    private static void RequireSame(ILoraAdapter? boundInner, float boundAlpha, ILoraAdapter? inner, float alpha, string stateName)
+    {
+        if (ReferenceEquals(boundInner, inner) && boundAlpha == alpha) return;
         throw new InvalidOperationException(
-            $"{stateName} was advanced under {Describe(_inner)} and cannot be continued under {Describe(inner)}: recurrent state computed under one LoRA adapter must never be reused by another adapter or by the base model. "
+            $"{stateName} was advanced under {Describe(boundInner)} and cannot be continued under {Describe(inner)}: recurrent state computed under one LoRA adapter must never be reused by another adapter or by the base model. "
             + "Reset the state (a new sequence) or use a per-sequence state.");
     }
 

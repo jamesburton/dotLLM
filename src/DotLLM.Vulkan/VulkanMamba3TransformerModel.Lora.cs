@@ -90,6 +90,13 @@ public sealed partial class VulkanMamba3TransformerModel
             return Forward(tokenIds, positions, deviceId, kvCache, mambaState);
         }
         RequireAdapterAcceptable(adapter);
+        // #2164 review: a zero scale makes every delta zero (and adding it would turn -0 into +0): the base forward is the bit-identical answer, with no upload.
+        if (LoraScale.IsZero(adapter))
+        {
+            _activeAdapter = null;
+            return Forward(tokenIds, positions, deviceId, kvCache, mambaState);
+        }
+        BindingTarget(kvCache, mambaState, positions)?.RequireCanBind(adapter, "This Mamba-3 recurrent state");   // a foreign-bound state is refused before any upload
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         long before = _loraCache.Epoch;   // an eviction + upload keeps Count but frees buffers: compare the epoch (#2140)
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), LoraSiteContract);
@@ -114,6 +121,45 @@ public sealed partial class VulkanMamba3TransformerModel
         _activeAdapter = adapter;
         try { return Forward(tokenIds, positions, deviceId, kvCache, mambaState); }
         finally { _currentLora = null; _activeAdapter = null; }
+    }
+
+    /// <summary>
+    /// The binding the forward will bind: a caller-owned <see cref="VulkanMamba3State"/>, or the model-owned state. It is null when the forward resets the model-owned state
+    /// first (an uncached position-0 forward starts a new sequence), and for a state of the wrong type (the forward refuses that itself).
+    /// </summary>
+    private RecurrentAdapterBinding? BindingTarget(IKvCache? kvCache, IMambaState? mambaState, ReadOnlySpan<int> positions)
+        => mambaState is VulkanMamba3State vk ? vk.AdapterBinding
+            : mambaState is null && !(kvCache is null && positions.Length > 0 && positions[0] == 0) ? _recurrent.AdapterBinding
+            : null;
+
+    /// <summary>
+    /// Whole-batch admission (#2164 review), before ANY request runs:
+    /// <list type="bullet">
+    /// <item>every adapter is admitted;</item>
+    /// <item>every state is a <see cref="VulkanMamba3State"/>;</item>
+    /// <item>every state can be bound to its request's effective adapter (a zero-scale adapter runs the base forward);</item>
+    /// <item>every upload the batch still needs, plus the largest stage-1 scratch growth, fits in device memory, counting LRU eviction of other adapters' uploads (#2140).</item>
+    /// </list>
+    /// A refusal leaves every state untouched and runs no request.
+    /// </summary>
+    internal void AdmitBatch(IReadOnlyList<SequenceForwardRequest> requests)
+    {
+        bool anyAdapter = false;
+        for (int i = 0; i < requests.Count; i++)
+        {
+            var r = requests[i];
+            if (r.MambaState is not null and not VulkanMamba3State)
+                throw new ArgumentException($"VulkanMamba3TransformerModel requires a VulkanMamba3State; request[{i}] has {r.MambaState.GetType().Name}.", nameof(requests));
+            if (r.Adapter is { } a) { RequireAdapterAcceptable(a); anyAdapter = true; }
+        }
+        static ILoraAdapter? Effective(ILoraAdapter? a) => a is not null && !LoraScale.IsZero(a) ? a : null;
+        RecurrentAdapterBinding.RequireBatch(requests.Select((r, i) => (BindingTarget(r.KvCache, r.MambaState, r.Positions.Span), Effective(r.Adapter), $"request[{i}]'s Mamba-3 recurrent state")));
+        if (!anyAdapter) return;
+        var fmt = FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment());
+        long tmp = 0;
+        foreach (var r in requests)
+            if (Effective(r.Adapter) is { } a) tmp = Math.Max(tmp, (long)r.TokenIds.Length * a.Rank * (Bf16TmpUsable(fmt) ? sizeof(ushort) : sizeof(float)));
+        VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), fmt, LoraSiteContract, scratchBytes: Math.Max(0, tmp - _loraTmpBytes));
     }
 
     /// <summary>The site names this host's admission accepts (#2215 contract; <see cref="Mamba3Lora.IsSite"/>).</summary>

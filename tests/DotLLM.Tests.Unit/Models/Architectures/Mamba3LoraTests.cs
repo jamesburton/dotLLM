@@ -236,6 +236,85 @@ public sealed unsafe class Mamba3LoraTests : IDisposable
         Assert.True(MaxDiff(Read(r), oAll) < Tol);
     }
 
+    public static IEnumerable<object[]> RefusedBatches() =>
+        new[] { false, true }.SelectMany(m => new[] { "unhooked-site", "foreign-bound-state", "same-state-two-adapters" }.Select(c => new object[] { m, c }));
+
+    /// <summary>
+    /// #2164 review (HIGH): a batch is admitted whole BEFORE any request runs. In each case request 0 is valid (adapter A on a fresh state s0) and a later request cannot run:
+    /// an adapter with an unhooked site (<c>norm</c>), a state already bound to another adapter, or s0 itself listed again under another adapter. The batch must throw
+    /// with no request run: s0 stays unbound and its SSM / angle buffers stay all zero. Before the fix request 0 ran, advanced and bound s0, then request 1 threw (and its
+    /// result tensor leaked), so a retry advanced s0 twice.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(RefusedBatches))]
+    public void ForwardBatch_RefusedRequest_RunsNoRequest_AndLeavesEveryStateUntouched(bool mimo, string refusal)
+    {
+        var s = S(mimo); string path = WriteFixture(s);
+        var model = Model(s, path);
+        using var a = Adapter(s, "A", AllSites());
+        using var b = Adapter(s, "B", AllSites(), seed: 99);
+        int[] pos = Enumerable.Range(0, Prompt.Length).ToArray();
+        using var s0 = new Mamba3State(Config(s));
+        using var s1 = new Mamba3State(Config(s));
+        ILoraAdapter? second = a;
+        Mamba3State secondState = s1;
+        LoraAdapter? bad = null;
+        switch (refusal)
+        {
+            case "unhooked-site":
+                bad = new LoraAdapter("bad", Rank, Alpha, ["x"]);
+                bad.AddLayerWeights(0, "norm", new LoraLayerWeights(LoraAdapter.AllocAligned((long)s.Hidden * Rank), LoraAdapter.AllocAligned((long)Rank * s.Hidden), s.Hidden, s.Hidden));
+                second = bad;
+                break;
+            case "foreign-bound-state":
+                using (model.ForwardWithAdapter([Prompt[0]], [0], -1, s1, b)) { }   // s1 now belongs to B
+                break;
+            case "same-state-two-adapters":
+                second = b; secondState = s0;
+                break;
+        }
+        try
+        {
+            var reqs = new[]
+            {
+                new SequenceForwardRequest { TokenIds = Prompt, Positions = pos, KvCache = null!, Adapter = a, MambaState = s0 },
+                new SequenceForwardRequest { TokenIds = Prompt, Positions = pos, KvCache = null!, Adapter = second, MambaState = secondState },
+            };
+            var ex = Record.Exception(() => ((IModel)model).ForwardBatch(reqs, -1));
+            _output.WriteLine($"mimo={mimo} {refusal}: {ex?.GetType().Name}: {ex?.Message}");
+            Assert.True(ex is LoraNotSupportedException or InvalidOperationException, $"expected a refusal, got {ex?.GetType().Name ?? "none"}");
+            Assert.False(s0.AdapterBinding.IsBound, "request 0 ran: its state was bound before the batch was refused");
+            for (int l = 0; l < Layers; l++)
+            {
+                Assert.True(s0.SsmState(l).IndexOfAnyExcept(0f) < 0, $"request 0 advanced its SSM state (layer {l})");
+                Assert.True(s0.CumAngle(l).IndexOfAnyExcept(0f) < 0, $"request 0 advanced its angle state (layer {l})");
+            }
+        }
+        finally { bad?.Dispose(); }
+    }
+
+    /// <summary>
+    /// #2164 review (MEDIUM): a zero-scale adapter runs the base forward on every host (validated first, nothing staged), so it is bit-identical to no adapter and the state
+    /// it advances belongs to the base model: the base may continue it, a non-zero adapter may not, and the admission still refuses an unhooked site.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    public void ZeroScale_RunsTheBaseForward_AndBindsTheStateToTheBase(bool mimo)
+    {
+        var s = S(mimo); string path = WriteFixture(s);
+        var model = Model(s, path);
+        using var zero = Adapter(s, "zero", AllSites(), alpha: 0f);
+        using var a = Adapter(s, "A", AllSites());
+        using var st = new Mamba3State(Config(s));
+        using (model.ForwardWithAdapter(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, st, zero)) { }
+        Assert.Equal((true, (ILoraAdapter?)null, 0f), st.AdapterBinding.Owner);
+        using (model.ForwardWithAdapter([1], [Prompt.Length], -1, st, null)) { }   // the base continues it
+        Assert.Throws<InvalidOperationException>(() => model.ForwardWithAdapter([1], [Prompt.Length + 1], -1, st, a));
+        var badZero = new LoraAdapter("bad0", Rank, 0f, ["x"]);
+        badZero.AddLayerWeights(0, "norm", new LoraLayerWeights(LoraAdapter.AllocAligned((long)s.Hidden * Rank), LoraAdapter.AllocAligned((long)Rank * s.Hidden), s.Hidden, s.Hidden));
+        using (badZero) Assert.Throws<LoraNotSupportedException>(() => model.ForwardWithAdapter(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, null, badZero));
+    }
+
     // ───────────────────────────── loaders ─────────────────────────────
 
     private string TempPath(string suffix)

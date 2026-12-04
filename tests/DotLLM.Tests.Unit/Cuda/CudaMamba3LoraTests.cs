@@ -210,6 +210,54 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// #2164 review (HIGH): a batch is admitted whole before any request runs. Request 0 is valid (adapter A on a fresh state s0); request 1 has an unhooked site (<c>norm</c>)
+    /// or a state already bound to another adapter. The batch must throw, and s0 must be untouched: unbound, and a later A forward on it equals A on a fresh state.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false, "unhooked-site")]
+    [InlineData(true, "foreign-bound-state")]
+    public void ForwardBatch_RefusedRequest_RunsNoRequest_AndLeavesEveryStateUntouched(bool mimo, string refusal)
+    {
+        Skip.IfNot(Cuda() && Ptx() is not null, "no CUDA device / PTX");
+        var s = F.S(mimo); string path = Fixture(s);
+        using var a = F.Adapter(s, "A", F.AllSites(), gpuAmp: true, narrowToF16: true);
+        using var b = F.Adapter(s, "B", F.AllSites(), gpuAmp: true, seed: 99, narrowToF16: true);
+        using var model = Build(s, path, out var sf);
+        using (sf)
+        {
+            var cfg = F.Config(s);
+            using var s0 = new CudaMamba3StateCache(cfg.Mamba3Config!, F.Layers);
+            using var s1 = new CudaMamba3StateCache(cfg.Mamba3Config!, F.Layers);
+            using var fresh = new CudaMamba3StateCache(cfg.Mamba3Config!, F.Layers);
+            ILoraAdapter second = a;
+            LoraAdapter? bad = null;
+            if (refusal == "unhooked-site")
+            {
+                bad = new LoraAdapter("bad", F.Rank, F.Alpha, ["x"]);
+                bad.AddLayerWeights(0, "norm", new LoraLayerWeights(LoraAdapter.AllocAligned((long)s.Hidden * F.Rank), LoraAdapter.AllocAligned((long)F.Rank * s.Hidden), s.Hidden, s.Hidden));
+                second = bad;
+            }
+            else using (model.ForwardWithAdapter([F.Prompt[0]], [0], -1, s1, b)) { }   // s1 now belongs to B
+            try
+            {
+                var ex = Record.Exception(() => ((IModel)model).ForwardBatch(
+                [
+                    new SequenceForwardRequest { TokenIds = F.Prompt, Positions = Pos, KvCache = null!, Adapter = a, MambaState = s0 },
+                    new SequenceForwardRequest { TokenIds = F.Prompt, Positions = Pos, KvCache = null!, Adapter = second, MambaState = s1 },
+                ], -1));
+                _out.WriteLine($"mimo={mimo} {refusal}: {ex?.GetType().Name}: {ex?.Message}");
+                Assert.True(ex is LoraNotSupportedException or InvalidOperationException, $"expected a refusal, got {ex?.GetType().Name ?? "none"}");
+                Assert.False(s0.AdapterBinding.IsBound, "request 0 ran before the batch was refused");
+                float[] onS0, onFresh;
+                using (var r = model.ForwardWithAdapter(F.Prompt, Pos, -1, s0, a)) onS0 = Copy(r);
+                using (var r = model.ForwardWithAdapter(F.Prompt, Pos, -1, fresh, a)) onFresh = Copy(r);
+                Assert.True(onS0.AsSpan().SequenceEqual(onFresh), "request 0 advanced its state before the batch was refused");
+            }
+            finally { bad?.Dispose(); }
+        }
+    }
+
     [SkippableTheory]
     [MemberData(nameof(Shapes))]
     public void ForwardBatch_AppliesEachRequestsAdapter_AndTheStateIsBoundToIt(bool mimo)

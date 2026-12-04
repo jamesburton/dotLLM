@@ -907,6 +907,7 @@ public sealed partial class VulkanMamba3TransformerModel : IModel
         if (requests.Count == 1)
         {
             var r0 = requests[0];
+            AdmitBatch(requests);
             return new[] { ForwardWithAdapter(r0.TokenIds.Span, r0.Positions.Span, deviceId, r0.KvCache, r0.MambaState, r0.Adapter) };
         }
 
@@ -923,11 +924,22 @@ public sealed partial class VulkanMamba3TransformerModel : IModel
                     nameof(requests));
         }
 
+        AdmitBatch(requests);   // #2164 review: adapters, state types, state bindings and device memory admitted before ANY request runs
+
         var results = new ITensor[requests.Count];
-        for (int i = 0; i < requests.Count; i++)
+        int done = 0;
+        try
         {
-            var r = requests[i];
-            results[i] = ForwardWithAdapter(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.MambaState, r.Adapter);
+            for (; done < requests.Count; done++)
+            {
+                var r = requests[done];
+                results[done] = ForwardWithAdapter(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.MambaState, r.Adapter);
+            }
+        }
+        catch
+        {
+            for (int i = 0; i < done; i++) results[i].Dispose();   // an unexpected failure mid-batch never leaks the finished requests' tensors
+            throw;
         }
         return results;
     }

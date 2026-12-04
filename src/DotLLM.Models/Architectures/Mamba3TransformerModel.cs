@@ -312,13 +312,24 @@ public sealed unsafe partial class Mamba3TransformerModel : IModel
             }
         }
 
+        AdmitBatch(requests);   // #2164 review: every adapter, state type and state binding admitted before ANY request runs
+
         var results = new ITensor[requests.Count];
-        for (int i = 0; i < requests.Count; i++)
+        int done = 0;
+        try
         {
-            var r = requests[i];
-            results[i] = r.Adapter is null
-                ? Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.MambaState)
-                : ForwardWithAdapter(r.TokenIds.Span, r.Positions.Span, deviceId, r.MambaState, r.Adapter);
+            for (; done < requests.Count; done++)
+            {
+                var r = requests[done];
+                results[done] = r.Adapter is null
+                    ? Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.MambaState)
+                    : ForwardWithAdapter(r.TokenIds.Span, r.Positions.Span, deviceId, r.MambaState, r.Adapter);
+            }
+        }
+        catch
+        {
+            for (int i = 0; i < done; i++) results[i].Dispose();   // an unexpected failure mid-batch never leaks the finished requests' tensors
+            throw;
         }
         return results;
     }

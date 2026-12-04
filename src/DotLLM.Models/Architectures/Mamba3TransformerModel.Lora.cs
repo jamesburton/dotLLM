@@ -98,18 +98,46 @@ public sealed unsafe partial class Mamba3TransformerModel
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache: null, mambaState);
         RequireAdapterAcceptable(adapter);
+        // #2164 review: a zero scale makes every delta zero, and adding it would still turn -0 into +0; the base forward is the bit-identical answer (and binds the state to the base model).
+        if (LoraScale.IsZero(adapter)) return Forward(tokenIds, positions, deviceId, kvCache: null, mambaState);
         var prev = _lora;
         _lora = adapter;
         try { return Forward(tokenIds, positions, deviceId, kvCache: null, mambaState); }
         finally { _lora = prev; }
     }
 
+    /// <summary>
+    /// Whole-batch admission (#2164 review), before ANY request runs: every adapter is admitted, every state is a <see cref="Mamba3State"/>, and every state can be bound to its
+    /// request's effective adapter (a zero-scale adapter runs the base forward). A refusal leaves every state untouched.
+    /// </summary>
+    internal void AdmitBatch(IReadOnlyList<SequenceForwardRequest> requests)
+    {
+        for (int i = 0; i < requests.Count; i++)
+        {
+            var r = requests[i];
+            if (r.MambaState is not null and not Mamba3State)
+                throw new ArgumentException($"Mamba3TransformerModel requires a Mamba3State; request[{i}] has {r.MambaState.GetType().Name}.", nameof(requests));
+            if (r.Adapter is { } a) RequireAdapterAcceptable(a);
+        }
+        RecurrentAdapterBinding.RequireBatch(requests.Select((r, i) => ((r.MambaState as Mamba3State)?.AdapterBinding,
+            r.Adapter is { } a && !LoraScale.IsZero(a) ? a : null, $"request[{i}]'s {nameof(Mamba3State)}")));
+    }
+
+    // One delegate per layer, built once (#2164 review: the hook used to allocate a closure per layer per forward on the hot path); it reads the active adapter when called.
+    private Mamba3LoraSite[]? _loraHooks;
+
     /// <summary>The block hook for <paramref name="layer"/>, or null without an active adapter (the zero-cost path).</summary>
     private Mamba3LoraSite? LoraHook(int layer)
     {
+        if (_lora is null) return null;
+        var hooks = _loraHooks ??= Enumerable.Range(0, Config.NumLayers).Select(l => (Mamba3LoraSite)((site, x, y, n, inDim, outDim) => ApplyLoraSite(l, site, x, y, n, inDim, outDim))).ToArray();
+        return hooks[layer];
+    }
+
+    private void ApplyLoraSite(int layer, string site, ReadOnlySpan<float> x, Span<float> y, int n, int inDim, int outDim)
+    {
         var ad = _lora;
-        if (ad is null) return null;
-        return (site, x, y, n, inDim, outDim) =>
+        if (ad is null) return;
         {
             int key = layer;
             switch (LoraMutant)
@@ -123,6 +151,6 @@ public sealed unsafe partial class Mamba3TransformerModel
                 if (LoraEmulateBf16Tmp) ApplyBf16TmpDelta(use, key, site, xp, yp, n, inDim, outDim);
                 else LoraProjection.Apply(use, key, site, xp, yp, n, inDim, outDim, threadPool: null);
             }
-        };
+        }
     }
 }

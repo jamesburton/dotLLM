@@ -124,7 +124,7 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | `Qwen3MoeHybrid` | applies (experts, GDN, attention, shared expert, router `mlp.gate`, shared-expert gate vector; #2121, #2131) | applies (same sites incl. the router / gate-vector hooks; RTX 3060: 91/91 at `1f99a40a`) | applies (same sites; any rank; #2121, #2131, #2143) |
 | `Qwen4Exp` | applies | None | refuses |
 | `Lfm2Moe` | applies | refuses | applies conv / attention / dense-FFN; routed experts refused |
-| `Mamba3` | applies (`in_proj`, `out_proj`; #2164) | applies (same sites; RTX 3060: kernel 23/23, model 18/18) | applies (same sites; Radeon 8060S: 18/18) |
+| `Mamba3` | applies (`in_proj`, `out_proj`; #2164) | applies (same sites; RTX 3060 at `da7ba2d1`: kernel 23/23, model 18/18) | applies (same sites, any rank; Radeon 8060S at `ebe14ae6`: 20/20) |
 | `Inkling2` | applies (every linear site incl. router, experts and loop controllers; image + LoRA; #2143) | None (no CUDA model) | applies (same sites, any rank, image + LoRA; #2143) |
 | `NemotronH`, `NemotronHMoe`, `Olala` | refuses | refuses (Nemotron-H; others have no CUDA model) | refuses |
 | `Lfm3` | applies (#2199) | None (CUDA host in draft) | refuses |

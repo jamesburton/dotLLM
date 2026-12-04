@@ -60,10 +60,12 @@ public sealed unsafe class VulkanMamba3LoraTests : IDisposable
         return Copy(r);
     }
 
-    private static float[] Cpu(F.Shape s, string path, ILoraAdapter? adapter)
+    /// <summary>The CPU oracle; <paramref name="bf16Tmp"/> rounds the stage-1 tmp to BF16 exactly as the GPU kernels' BF16 mode (the CPU prediction of that mode).</summary>
+    private static float[] Cpu(F.Shape s, string path, ILoraAdapter? adapter, bool bf16Tmp = false)
     {
         using var sf = SafetensorsFile.Open(path);
         using var m = Mamba3TransformerModel.FromLoadedWeights(F.Config(s), F.LoadWeights(s, sf), sf);
+        m.LoraEmulateBf16Tmp = bf16Tmp;
         using ITensor r = ((IModel)m).Forward(F.Prompt, Enumerable.Range(0, F.Prompt.Length).ToArray(), -1, null, adapter);
         var all = Copy(r);
         return all[^F.Vocab..];
@@ -186,6 +188,74 @@ public sealed unsafe class VulkanMamba3LoraTests : IDisposable
         _out.WriteLine($"mimo={mimo} rank {rank}: merged-oracle effect {effect:G4}, runtime-vs-merged {err:G3} (bound {bound:G3})");
         Assert.True(effect > F.GpuMinSiteEffect, $"PRECONDITION: the rank-{rank} adapter moves the logits by only {effect}");
         Assert.True(err < bound, $"rank {rank}: runtime LoRA differs from the merged oracle by {err}");
+    }
+
+    /// <summary>
+    /// #2164 review (LOW): above the old rank cap, the PRODUCT defaults (F16 factors with the scale folded into B, BF16 stage-1 tmp when the device has 16-bit storage) against the
+    /// CPU model running the same F16-narrowed factors with the same BF16 tmp rounding (<c>LoraEmulateBf16Tmp</c>); the F32-factor arm above checks the merged oracle.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false, 33)]
+    [InlineData(true, 64)]
+    public void AnyRank_DefaultF16FactorsAndBf16Tmp_MatchTheCpuPrediction(bool mimo, int rank)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        bool bf16Tmp;
+        using (var probe = VulkanDevice.Create()) bf16Tmp = probe.NumericFeatures.StorageBuffer16BitAccess;
+        var s = F.S(mimo); string path = Fixture(s);
+        using var ad = F.Adapter(s, $"r{rank}", F.AllSites(), rank: rank, gpuAmp: true, narrowToF16: true);
+        float[] a = Gpu(s, path, spv, ad, configure: m => { m.FactorFormatOverride = null; m.LoraTmpBf16Override = null; });   // the defaults
+        float[] cpu = Cpu(s, path, ad, bf16Tmp), cpuF32 = Cpu(s, path, ad), cpuBase = Cpu(s, path, null);
+        float effect = MaxDiff(cpuF32, cpuBase), pred = MaxDiff(cpu, cpuF32), err = MaxDiff(a, cpu), bound = 5e-3f + 0.02f * effect;
+        _out.WriteLine($"mimo={mimo} rank {rank} defaults (F16 factors, {(bf16Tmp ? "BF16" : "F32 (no 16-bit storage)")} tmp): effect {effect:G4}, CPU BF16 prediction {pred:G3}, Vulkan-vs-CPU {err:G3} (bound {bound:G3})");
+        Assert.True(effect > F.GpuMinSiteEffect, $"PRECONDITION: the rank-{rank} adapter moves the logits by only {effect}");
+        Assert.True(err < bound, $"rank {rank}: Vulkan defaults differ from the CPU prediction by {err}");
+    }
+
+    /// <summary>
+    /// #2164 review (HIGH): a batch is admitted whole before any request runs. Request 0 is valid (adapter A on a fresh state s0); request 1 has an unhooked site (<c>norm</c>)
+    /// or a state already bound to another adapter. The batch must throw, and s0 must be untouched: unbound, and a later A forward on it equals A on a fresh state.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false, "unhooked-site")]
+    [InlineData(true, "foreign-bound-state")]
+    public void ForwardBatch_RefusedRequest_RunsNoRequest_AndLeavesEveryStateUntouched(bool mimo, string refusal)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var s = F.S(mimo); string path = Fixture(s);
+        using var device = VulkanDevice.Create();
+        using var sf = SafetensorsFile.Open(path);
+        using var weights = F.LoadWeights(s, sf);
+        using var m = VulkanMamba3TransformerModel.BuildOnDevice(device, F.Config(s), weights, spv);
+        using var a = F.Adapter(s, "A", F.AllSites(), gpuAmp: true);
+        using var b = F.Adapter(s, "B", F.AllSites(), gpuAmp: true, seed: 99);
+        int[] pos = Enumerable.Range(0, F.Prompt.Length).ToArray();
+        using var s0 = m.CreateMambaState(); using var s1 = m.CreateMambaState(); using var fresh = m.CreateMambaState();
+        ILoraAdapter second = a;
+        LoraAdapter? bad = null;
+        if (refusal == "unhooked-site")
+        {
+            bad = new LoraAdapter("bad", F.Rank, F.Alpha, ["x"]);
+            bad.AddLayerWeights(0, "norm", new LoraLayerWeights(LoraAdapter.AllocAligned((long)s.Hidden * F.Rank), LoraAdapter.AllocAligned((long)F.Rank * s.Hidden), s.Hidden, s.Hidden));
+            second = bad;
+        }
+        else using (m.ForwardWithAdapter([F.Prompt[0]], [0], -1, null, s1, b)) { }   // s1 now belongs to B
+        try
+        {
+            var ex = Record.Exception(() => ((IModel)m).ForwardBatch(
+            [
+                new SequenceForwardRequest { TokenIds = F.Prompt, Positions = pos, KvCache = null!, Adapter = a, MambaState = s0 },
+                new SequenceForwardRequest { TokenIds = F.Prompt, Positions = pos, KvCache = null!, Adapter = second, MambaState = s1 },
+            ], -1));
+            _out.WriteLine($"mimo={mimo} {refusal}: {ex?.GetType().Name}: {ex?.Message}");
+            Assert.True(ex is LoraNotSupportedException or InvalidOperationException, $"expected a refusal, got {ex?.GetType().Name ?? "none"}");
+            Assert.False(((VulkanMamba3State)s0).AdapterBinding.IsBound, "request 0 ran before the batch was refused");
+            float[] onS0, onFresh;
+            using (var r = m.ForwardWithAdapter(F.Prompt, pos, -1, null, s0, a)) onS0 = Copy(r);
+            using (var r = m.ForwardWithAdapter(F.Prompt, pos, -1, null, fresh, a)) onFresh = Copy(r);
+            Assert.True(onS0.AsSpan().SequenceEqual(onFresh), "request 0 advanced its state before the batch was refused");
+        }
+        finally { bad?.Dispose(); }
     }
 
     [SkippableTheory]
