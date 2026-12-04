@@ -90,16 +90,33 @@ public sealed class MultiSharedBitNetFixtureMarginTests : IDisposable
         return sites;
     }
 
+    /// <summary>
+    /// BitNet adapter of the CUDA suite. Expert-only adapters use a SMALL amplitude and alpha/rank = 8: a large delta (amp 0.5, alpha/rank 2) dominates the pre-norm activation, so the per-expert Sub-LN
+    /// and the final RMSNorm normalise its scale away and a dropped alpha/rank moves the logits by only ~5% of the effect (the DropScale mutant survived on the 3060). At amp 0.03 / alpha 32 the
+    /// delta stays comparable to the base and DropScale deviates by ~90% of the effect on the CPU (asserted by <see cref="MultiSharedBitNetLiveCaseTests"/>). Adapters with a router keep the large router
+    /// amplitude (the router needs to flip selections) and a moderate expert amplitude.
+    /// </summary>
+    internal static LoraAdapter BitNetAdapter(string name, bool router, bool experts, float? alpha = null, bool downOnly = false)
+    {
+        var sites = BitNetSites(router, experts);
+        if (downOnly) sites = sites.Where(x => x.Item2 == "mlp.gate" || x.Item2.EndsWith("down_proj")).ToList();
+        return !router
+            ? BN.MakeAdapter(name, sites, amp: ExpertAmp, alpha: alpha ?? ExpertAlpha, narrowToF16: true)
+            : BN.MakeAdapter(name, sites, amp: experts ? 0.1f : 0.4f, alpha: alpha ?? 8f, routerAmp: BitNetRouterAmp, narrowToF16: true);
+    }
+
+    internal const float ExpertAmp = 0.03f, ExpertAlpha = 32f;
+
     /// <summary>Every BitNet scenario of the CUDA suite: (name, adapter-or-null, router-merged file?).</summary>
     internal static List<(string Name, LoraAdapter? Adapter, bool MergedRouter)> BitNetScenarios(int seed = BitNetSeed, float scale = BitNetScale)
     {
         var r = new List<(string, LoraAdapter?, bool)> { ("base", null, false) };
         foreach (var (router, experts) in new[] { (true, false), (false, true), (true, true) })
-            r.Add(($"hook router={router} experts={experts}", BN.MakeAdapter("bn", BitNetSites(router, experts, seed, scale), amp: 0.4f, routerAmp: BitNetRouterAmp, narrowToF16: true), false));
+            r.Add(($"hook router={router} experts={experts}", BitNetAdapter("bn", router, experts), false));
         var rt = BN.MakeAdapter("router", BitNetSites(true, false), amp: 0.4f, routerAmp: BitNetRouterAmp, narrowToF16: true);
         r.Add(("router vs merged", rt, true));
         foreach (string what in new[] { "experts", "router" })
-            r.Add(($"mutant {what}", BN.MakeAdapter("bn-mut", BitNetSites(what == "router", what == "experts", seed, scale), amp: 0.5f, routerAmp: BitNetRouterAmp, narrowToF16: true), false));
+            r.Add(($"mutant {what}", BitNetAdapter("bn-mut", what == "router", what == "experts"), false));
         return r;
     }
 

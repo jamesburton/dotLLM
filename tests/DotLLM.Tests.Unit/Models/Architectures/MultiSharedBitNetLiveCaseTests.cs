@@ -123,4 +123,31 @@ public sealed unsafe class MultiSharedBitNetLiveCaseTests : IDisposable
                 Assert.True(effect > 5e-3f, $"BitNet {name}: effect {effect:E3} <= 5e-3 at seed {G.BitNetSeed} / scale {G.BitNetScale}");
             }
     }
+
+    /// <summary>
+    /// The BitNet DropScale mutant (alpha/rank applied as 1) must be FAR from the right model on the CPU for the expert adapters of the CUDA suite, so a surviving CUDA mutant cannot be fixture
+    /// inertness. With the first fixture (amp 0.5, alpha/rank 2) it was: the delta dominated the pre-norm activation and the per-expert Sub-LN / final RMSNorm normalised its scale away, the dropped scale
+    /// moved the logits by only ~5% of the effect (also with a down-only adapter, because the residual stream, not the delta's scale, then feeds the final norm). Here: deviation &gt; 50% of the effect, for
+    /// the all-sites expert adapter and for the down-only case (no norm after the down projection's own Sub-LN input).
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BitNetDropScale_IsFarFromTheRightScale_OnTheCpu(bool downOnly)
+    {
+        string path = BN.BuildModelFile(_scratch, null, G.BitNetSeed, G.BitNetScale);
+        float[] Run(ILoraAdapter? a)
+        {
+            using var sf = SafetensorsFile.Open(path);
+            using var m = TransformerModel.LoadFromSafetensors(sf, BN.ModelConfig());
+            using ITensor t = m.Forward(BN.Tok, BN.Pos, -1, null, a);
+            return Last(t, BN.MVocab);
+        }
+        using var good = G.BitNetAdapter("good", false, true, downOnly: downOnly);
+        using var dropped = G.BitNetAdapter("dropped", false, true, alpha: 4f, downOnly: downOnly);   // alpha == rank (4): scale 1, exactly what the DropScale mutant applies
+        var b = Run(null); var g = Run(good); var d = Run(dropped);
+        float effect = Max(b, g), dev = Max(g, d);
+        Assert.True(effect > 5e-3f, $"effect {effect:E3} too small");
+        Assert.True(dev > 0.5f * effect, $"DropScale deviates by only {dev:E3} against an effect of {effect:E3} ({dev / effect:P1}): the CUDA mutant would survive again");
+    }
 }

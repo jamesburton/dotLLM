@@ -91,14 +91,17 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
     }
 
     /// <summary>Compares the adapter's EFFECT (hook - base) on CUDA with the same effect on the CPU, so the base CPU-vs-CUDA F32/F16 drift cancels instead of loosening a bound.</summary>
-    private void AssertEffectClose(float[] cpuBase, float[] cpuHook, float[] cudaBase, float[] cudaHook, string what, float effect)
+    private void AssertEffectClose(float[] cpuBase, float[] cpuHook, float[] cudaBase, float[] cudaHook, string what, float effect, float driftFactor = 0f)
     {
         Assert.Equal(cpuBase.Length, cudaBase.Length);
         float worst = 0;
         for (int i = 0; i < cpuBase.Length; i++)
             worst = MathF.Max(worst, MathF.Abs((cpuHook[i] - cpuBase[i]) - (cudaHook[i] - cudaBase[i])));
         _out.WriteLine($"{what}: base CPU-vs-CUDA drift {MaxDiff(cpuBase, cudaBase):E3}, effect {effect:E3}, worst effect mismatch {worst:E3}");
-        Assert.True(worst <= AbsTol + 0.05f * effect, $"{what}: the adapter's effect differs between CPU and CUDA by {worst:E3} (floor {AbsTol:E3} + 5% of the effect {effect:E3})");
+        // BitNet: the CPU runs the W2A8 tier (int8-quantised activations feed the ternary GEMMs) while CUDA runs F32 activations, so the base forwards differ by ~5e-2 (measured on the 3060) and the same
+        // activation quantisation re-digitises the adapter's delta on the CPU side: the effect mismatch scales with the measured base drift, hence the bound AbsTol + driftFactor x drift + 5% effect (as in the dense MoE suite).
+        float bound = AbsTol + driftFactor * MaxDiff(cpuBase, cudaBase) + 0.05f * effect;
+        Assert.True(worst <= bound, $"{what}: the adapter's effect differs between CPU and CUDA by {worst:E3} (bound {bound:E3} = {AbsTol:E3} + {driftFactor} x base drift + 5% of the effect {effect:E3})");
     }
 
     // ───────────────────────────── several shared experts (fused sites) ─────────────────────────────
@@ -338,7 +341,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         string path = BnPath(_scratch);
-        using var adapter = BN.MakeAdapter("bn", MultiSharedBitNetFixtureMarginTests.BitNetSites(router, experts), amp: 0.4f, routerAmp: MultiSharedBitNetFixtureMarginTests.BitNetRouterAmp, narrowToF16: true);
+        using var adapter = MultiSharedBitNetFixtureMarginTests.BitNetAdapter("bn", router, experts);
         var baseCpu = CpuBitNet(path, null);
         var cpu = CpuBitNet(path, adapter);
         long applied = 0;
@@ -349,7 +352,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         Assert.True(applied >= 1, "the CUDA hook never reached the BitNet MoE layer");
         Assert.Equal(0, SelectionDiffs(cpu.Sel, gpu.Sel, BN.MTopK));   // identical selections, asserted before the logits
         var gpuBase = GpuBitNet(path, ptx!, null);
-        AssertEffectClose(baseCpu.Logits, cpu.Logits, gpuBase.Logits, gpu.Logits, $"BitNet router={router} experts={experts}", effect);
+        AssertEffectClose(baseCpu.Logits, cpu.Logits, gpuBase.Logits, gpu.Logits, $"BitNet router={router} experts={experts}", effect, driftFactor: 1.5f);
         Assert.True(MaxDiff(gpuBase.Logits, gpu.Logits) > 0.25f * effect, "the CUDA adapter forward barely differs from the CUDA base forward");
     }
 
@@ -403,7 +406,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         string path = BnPath(_scratch);
-        using var adapter = BN.MakeAdapter("bn-mut", MultiSharedBitNetFixtureMarginTests.BitNetSites(what == "router", what == "experts"), amp: 0.5f, routerAmp: MultiSharedBitNetFixtureMarginTests.BitNetRouterAmp, narrowToF16: true);
+        using var adapter = MultiSharedBitNetFixtureMarginTests.BitNetAdapter("bn-mut", what == "router", what == "experts");
         var baseCpu = CpuBitNet(path, null);
         var cpu = CpuBitNet(path, adapter);
         var mutated = GpuBitNet(path, ptx!, adapter, mutant);
