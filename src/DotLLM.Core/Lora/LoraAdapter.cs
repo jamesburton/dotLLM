@@ -234,6 +234,17 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
             if (hybrid && !gdnLayer && proj == "q_proj")
                 return w.InputDim == baseConfig.HiddenSize && w.OutputDim == 2 * qOut;
 
+            // Liquid LFM2 / LFM2-MoE / LFM3 (#2167): the gated short-conv in_proj (fused B/C/X) / out_proj and LFM3's per-head attention gate.
+            if (baseConfig.Architecture is Configuration.Architecture.Lfm2Moe or Configuration.Architecture.Lfm3 && proj is "in_proj" or "out_proj" or "attn_gate")
+            {
+                return proj switch
+                {
+                    "in_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == 3 * baseConfig.HiddenSize,
+                    "out_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.HiddenSize,
+                    _ => baseConfig.Architecture == Configuration.Architecture.Lfm3 && w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.NumAttentionHeads,
+                };
+            }
+
             // Qwen3.5 / 3.6 MoE hybrid FFN sites (#2143): shared expert, router, shared-expert gate vector.
             if (baseConfig.Moe is { } moe)
             {
@@ -264,7 +275,11 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                     if (w.InputDim != baseConfig.HiddenSize || w.OutputDim != kvOut) return false;
                     break;
                 case "o_proj":
-                    if (w.InputDim != qOut || w.OutputDim != baseConfig.HiddenSize) return false;
+                    // The attention output feeding o_proj is heads * V head dim: an MLA model's v_head_dim (DeepSeek: 128 against a 192 Q/K head) and a distinct-value-head-dim model's V dim
+                    // (MiMo-V2: 128 against 192), not heads * the Q/K head dim. Checking qOut here refused every real MLA o_proj adapter (#2143).
+                    int attnOut = baseConfig.MlaConfig is { } oMla ? baseConfig.NumAttentionHeads * oMla.VHeadDim
+                        : baseConfig.HasDistinctValueHeadDim ? baseConfig.NumAttentionHeads * baseConfig.GetValueHeadDim() : qOut;
+                    if (w.InputDim != attnOut || w.OutputDim != baseConfig.HiddenSize) return false;
                     break;
                 case "gate_proj":
                 case "up_proj":

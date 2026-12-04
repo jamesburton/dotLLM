@@ -254,9 +254,15 @@ internal sealed class VulkanForwardState : IDisposable
     {
         if (perTokenBytes <= 0) throw new ArgumentOutOfRangeException(nameof(perTokenBytes));
         if (MlaLoraHeadTmp is not null && perTokenBytes <= _mlaLoraHeadPerTokBytes) return false;
+        // #2143: this scratch grows with the adapter's rank and no rank is capped, so the growth is admitted against free device memory and allocated BEFORE the old buffer
+        // is released (as EnsureLoraScratch does): a refusal or a failed allocation leaves the previous, still valid scratch in place.
+        int newPerTok = Math.Max(_mlaLoraHeadPerTokBytes, perTokenBytes);
+        long bytes = (long)_capacitySeqLen * newPerTok;
+        VulkanLoraAdmission.EnsureFits(_device, $"absorbed-MLA kv_b LoRA stage-1 scratch for {_capacitySeqLen} tokens", bytes);
+        var grown = _device.AllocateDeviceLocal(bytes);
         MlaLoraHeadTmp?.Dispose();
-        _mlaLoraHeadPerTokBytes = Math.Max(_mlaLoraHeadPerTokBytes, perTokenBytes);
-        MlaLoraHeadTmp = _device.AllocateDeviceLocal((long)_capacitySeqLen * _mlaLoraHeadPerTokBytes);
+        MlaLoraHeadTmp = grown;
+        _mlaLoraHeadPerTokBytes = newPerTok;
         return true;
     }
 
@@ -383,17 +389,32 @@ internal sealed class VulkanForwardState : IDisposable
         int newRank = Math.Max(_loraCapacityRank, rank);
         int newOutputDim = Math.Max(_loraCapacityOutputDim, outputDim);
 
-        LoraTmp?.Dispose();
-        LoraDelta?.Dispose();
-        LoraDeltaSum?.Dispose();
-
         long tmpBytes = (long)_capacitySeqLen * newRank * sizeof(float);
         long deltaBytes = (long)_capacitySeqLen * newOutputDim * sizeof(float);
 
-        // Device-local: written by matmul_f32 / add kernels, never host-mapped.
-        LoraTmp = _device.AllocateDeviceLocal(tmpBytes);
-        LoraDelta = _device.AllocateDeviceLocal(deltaBytes);
-        LoraDeltaSum = _device.AllocateDeviceLocal(deltaBytes);
+        // #2143: no rank cap, so the growth is admitted against free device memory, and the new buffers are allocated BEFORE the old ones are released: a refusal or a failed
+        // allocation leaves the previous (valid) scratch and capacities in place, never disposed buffers behind non-null fields. The capacities reset to 0 at every EnsureCapacity
+        // regrow, so a far larger adapter's columns are given back at the next regrow.
+        VulkanLoraAdmission.EnsureFits(_device, $"LoRA rank-{newRank} scratch for {_capacitySeqLen} tokens", tmpBytes + 2 * deltaBytes);
+        VulkanDevice.Buffer? tmp = null, delta = null, deltaSum = null;
+        try
+        {
+            // Device-local: written by matmul_f32 / add kernels, never host-mapped.
+            tmp = _device.AllocateDeviceLocal(tmpBytes);
+            delta = _device.AllocateDeviceLocal(deltaBytes);
+            deltaSum = _device.AllocateDeviceLocal(deltaBytes);
+        }
+        catch
+        {
+            tmp?.Dispose(); delta?.Dispose(); deltaSum?.Dispose();
+            throw;
+        }
+        LoraTmp?.Dispose();
+        LoraDelta?.Dispose();
+        LoraDeltaSum?.Dispose();
+        LoraTmp = tmp;
+        LoraDelta = delta;
+        LoraDeltaSum = deltaSum;
         _loraCapacityRank = newRank;
         _loraCapacityOutputDim = newOutputDim;
         return true;

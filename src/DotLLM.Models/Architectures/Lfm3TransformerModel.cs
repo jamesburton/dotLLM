@@ -50,9 +50,54 @@ public sealed unsafe class Lfm3TransformerModel : IModel
     private readonly bool _ownsThreadPool;
     private readonly Lfm3Scratch _s = new();
     private Lfm2ConvStateCache? _activeState;
+    private ILoraAdapter? _activeAdapter;
+    private ILoraAdapter? _loraValidated;
+
+    /// <summary>Test seam (mutants): a deliberately wrong LoRA implementation (default none).</summary>
+    internal enum LoraMutantCpu { None, SkipConv, SkipAttention, SkipAttnGate, SkipDense, WrongLayer, NoOwnershipGuard }
+
+    internal LoraMutantCpu LoraMut { get; set; }
 
     /// <inheritdoc/>
     public ModelConfig Config { get; }
+
+    /// <inheritdoc/>
+    /// <remarks>Applies the shared site contract <see cref="Lfm3LoraSites"/> (#2199): conv in/out, attention q/k/v/attn_gate/o, dense gate/up/down.</remarks>
+    public bool SupportsRuntimeLora => true;
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// The result is cached per adapter instance AND its entry count, so an adapter that gained entries (<c>LoraAdapter.AddLayerWeights</c>) after it was admitted is
+    /// validated again instead of running its new, unchecked sites.
+    /// </remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        int entries = adapter.EnumerateWeights()?.Count() ?? -1;
+        if (ReferenceEquals(adapter, _loraValidated) && entries == _loraValidatedEntries) return;
+        Lfm3LoraSites.Validate(adapter, nameof(Lfm3TransformerModel), Config);
+        _loraValidated = adapter;
+        _loraValidatedEntries = entries;
+    }
+
+    private int _loraValidatedEntries = -1;
+
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
+        => ForwardCore(tokenIds, positions, deviceId, kvCache, null, false, adapter);
+
+    private void ApplyLora(int layer, string proj, float* x, float* y, int tokens, int input, int output)
+    {
+        if (_activeAdapter is null) return;
+        switch (LoraMut)
+        {
+            case LoraMutantCpu.SkipConv when proj is Lfm3LoraSites.InProj or Lfm3LoraSites.OutProj: return;
+            case LoraMutantCpu.SkipAttention when proj is Lfm3LoraSites.QProj or Lfm3LoraSites.KProj or Lfm3LoraSites.VProj or Lfm3LoraSites.OProj: return;
+            case LoraMutantCpu.SkipAttnGate when proj is Lfm3LoraSites.AttnGate: return;
+            case LoraMutantCpu.SkipDense when proj is Lfm3LoraSites.GateProj or Lfm3LoraSites.UpProj or Lfm3LoraSites.DownProj: return;
+            case LoraMutantCpu.WrongLayer: layer = (layer + 2) % Config.NumLayers; break;
+        }
+        LoraProjection.Apply(_activeAdapter, layer, proj, x, y, tokens, input, output, _threadPool);
+    }
 
     /// <inheritdoc/>
     public long ComputeMemoryBytes => _s.AllocatedBytes + _defaultState.AllocatedBytes;
@@ -318,16 +363,14 @@ public sealed unsafe class Lfm3TransformerModel : IModel
             var r = requests[i];
             if (requests.Count > 1 && r.SsmState is null)
                 throw new ArgumentException($"ForwardBatch with {requests.Count} requests requires a per-seq SsmState; request[{i}] has none.");
-            if (r.Adapter is not null)
-                throw new NotSupportedException("LoRA adapters are not supported for LFM3 yet.");
-            results[i] = ForwardCore(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, ResolveState(r.SsmState), r.LastTokenLogitsOnly);
+            results[i] = ForwardCore(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, ResolveState(r.SsmState), r.LastTokenLogitsOnly, r.Adapter);
         }
         return results;
     }
 
     [SkipLocalsInit]
     private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
-                                IKvCache? kvCache, Lfm2ConvStateCache? state, bool lastOnly)
+                                IKvCache? kvCache, Lfm2ConvStateCache? state, bool lastOnly, ILoraAdapter? adapter = null)
     {
         int T = tokenIds.Length;
         if (T == 0 || T != positions.Length)
@@ -338,12 +381,26 @@ public sealed unsafe class Lfm3TransformerModel : IModel
             if ((uint)positions[i] >= (uint)Config.MaxSequenceLength)
                 throw new ArgumentOutOfRangeException(nameof(positions), $"Position {positions[i]} at index {i} exceeds max sequence length {Config.MaxSequenceLength}.");
 
+        // Whole-adapter admission before any state is touched (#2199).
+        if (adapter is not null) RequireAdapterAcceptable(adapter);
+
         // #1786: an uncached forward on the model-owned conv state that starts at position 0 is a new sequence: drop the
         // previous prompt's short-conv history first. A caller-threaded state is never touched.
         if (kvCache is null && state is null && positions[0] == 0)
             ResetSequenceState();
+        var boundState = state ?? _defaultState;
+        if (LoraMut != LoraMutantCpu.NoOwnershipGuard)
+        {
+            // Conv history and cached K/V are adapter-dependent: never continue one adapter's (or base's) under another (#2199; issue #2032 is about speculative rollback and is untouched).
+            bool continuing = positions[0] > 0;
+            if (kvCache is not null) LoraOwnership.Bind(kvCache, adapter, continuing, hasHistory: kvCache.CurrentLength > 0, "KV cache");
+            if (LoraOwnership.Bind(boundState, adapter, continuing, hasHistory: true, "LFM3 conv state")) boundState.Reset();
+            LoraOwnership.Bind(boundState, adapter, false, false, "LFM3 conv state");   // Reset cleared the owner; rebind
+        }
+        var prevAdapter = _activeAdapter;
+        _activeAdapter = adapter;
         var prevState = _activeState;
-        _activeState = state ?? _defaultState;
+        _activeState = boundState;
         try
         {
             _s.Ensure(T, Config, _lCache, _ropeHalf);
@@ -371,7 +428,7 @@ public sealed unsafe class Lfm3TransformerModel : IModel
 
                 new Span<float>(hidden, T * H).CopyTo(new Span<float>(residual, T * H));
                 RmsRows(hidden, lw.FfnNorm, eps, normOut, T, H);
-                ForwardDense(lw, T, H, normOut);
+                ForwardDense(lw, layer, T, H, normOut);
                 if (TensorDump.Enabled) TensorDump.Dump2D($"blk.{layer}.ffn_out", normOut, T, H);
                 if (lw.PostFfnNorm is not null)
                     RmsRows(normOut, lw.PostFfnNorm, eps, normOut, T, H);
@@ -390,6 +447,7 @@ public sealed unsafe class Lfm3TransformerModel : IModel
         finally
         {
             _activeState = prevState;
+            _activeAdapter = prevAdapter;
         }
     }
 
@@ -402,6 +460,7 @@ public sealed unsafe class Lfm3TransformerModel : IModel
         float* buf = _s.ConvBuf;         // [(L-1+T), H]
         float* y = _s.ConvOut;           // [T, H]
         Gemm(lw.InProj.Ptr, lw.InProj.Qt, normOut, proj, lw.InProj.OutDim, lw.InProj.InDim, T);
+        ApplyLora(layer, Lfm3LoraSites.InProj, normOut, proj, T, lw.InProj.InDim, lw.InProj.OutDim);
 
         float* st = _activeState!.Layer(convOrdinal);
         new Span<float>(st, (L - 1) * H).CopyTo(new Span<float>(buf, (L - 1) * H));
@@ -424,6 +483,7 @@ public sealed unsafe class Lfm3TransformerModel : IModel
         new Span<float>(buf + (long)T * H, (L - 1) * H).CopyTo(new Span<float>(st, (L - 1) * H));
         if (TensorDump.Enabled) TensorDump.Dump2D($"blk.{layer}.conv_y", y, T, H);
         Gemm(lw.OutProj.Ptr, lw.OutProj.Qt, y, normOut, lw.OutProj.OutDim, lw.OutProj.InDim, T);
+        ApplyLora(layer, Lfm3LoraSites.OutProj, y, normOut, T, lw.OutProj.InDim, lw.OutProj.OutDim);
     }
 
     /// <summary>
@@ -480,6 +540,11 @@ public sealed unsafe class Lfm3TransformerModel : IModel
         Gemm(a.KWeight, a.KQuantType, normOut, k, a.KOutputDim, a.KInputDim, T);
         Gemm(a.VWeight, a.VQuantType, normOut, v, a.VOutputDim, a.VInputDim, T);
         Gemm(lw.AttnGate.Ptr, lw.AttnGate.Qt, normOut, gate, lw.AttnGate.OutDim, lw.AttnGate.InDim, T);
+        // q / k / v deltas join before QK-norm and RoPE; the gate delta joins the gate logits before the sigmoid.
+        ApplyLora(layer, Lfm3LoraSites.QProj, normOut, q, T, a.QInputDim, a.QOutputDim);
+        ApplyLora(layer, Lfm3LoraSites.KProj, normOut, k, T, a.KInputDim, a.KOutputDim);
+        ApplyLora(layer, Lfm3LoraSites.VProj, normOut, v, T, a.VInputDim, a.VOutputDim);
+        ApplyLora(layer, Lfm3LoraSites.AttnGate, normOut, gate, T, lw.AttnGate.InDim, lw.AttnGate.OutDim);
         Mamba3QkNorm.Execute(new Span<float>(q, T * qE), a.QNormWeight, Config.NormEpsilon, T, nh, hd);
         Mamba3QkNorm.Execute(new Span<float>(k, T * kvE), a.KNormWeight, Config.NormEpsilon, T, nkv, hd);
         bool sliding = lw.Window is not null;
@@ -514,18 +579,22 @@ public sealed unsafe class Lfm3TransformerModel : IModel
             }
         }
         Gemm(a.OWeight, a.OQuantType, attnOut, normOut, a.OOutputDim, a.OInputDim, T);
+        ApplyLora(layer, Lfm3LoraSites.OProj, attnOut, normOut, T, a.OInputDim, a.OOutputDim);
     }
 
-    private void ForwardDense(Lfm3Layer lw, int T, int H, float* normOut)
+    private void ForwardDense(Lfm3Layer lw, int layer, int T, int H, float* normOut)
     {
         int F = lw.DenseGate.OutDim;
         float* g = _s.FfnGate, u = _s.FfnUp;
         Gemm(lw.DenseGate.Ptr, lw.DenseGate.Qt, normOut, g, F, H, T);
         Gemm(lw.DenseUp.Ptr, lw.DenseUp.Qt, normOut, u, lw.DenseUp.OutDim, H, T);
+        ApplyLora(layer, Lfm3LoraSites.GateProj, normOut, g, T, H, F);   // gate / up deltas join before SwiGLU
+        ApplyLora(layer, Lfm3LoraSites.UpProj, normOut, u, T, H, lw.DenseUp.OutDim);
         var gs = new Span<float>(g, T * F);
         SiLu.Execute(gs, gs);
         TensorPrimitives.Multiply(gs, new ReadOnlySpan<float>(u, T * F), gs);
         Gemm(lw.DenseDown.Ptr, lw.DenseDown.Qt, g, normOut, lw.DenseDown.OutDim, F, T);
+        ApplyLora(layer, Lfm3LoraSites.DownProj, g, normOut, T, F, lw.DenseDown.OutDim);   // takes the SwiGLU output
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────

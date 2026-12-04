@@ -1823,6 +1823,9 @@ public sealed class VulkanDevice : IDisposable
         private readonly uint _heapIndex;
         private readonly long _allocatedBytes;
 
+        /// <summary>Bytes this buffer added to the device's live-byte accounting (<c>VkMemoryRequirements.size</c>); 0 for a sub-buffer of a slab or an imported host range.</summary>
+        internal long AllocatedBytes => _allocatedBytes;
+
         // Sub-allocation (#1174): a buffer bound into another buffer's memory (a VulkanWeightArena slab)
         // releases its slab reference instead of freeing memory; a slab frees its memory when the last
         // reference (the arena's own, plus one per sub-buffer) goes.
@@ -2912,6 +2915,23 @@ public sealed class VulkanDevice : IDisposable
         }
         return DotLLM.Core.Configuration.DeviceMemoryBudget.ClampSimulatedCapacity(   // #1295
             VulkanMemoryCapacity.ResidentCapacityBytes(sizes, flags, PhysicalDeviceTypeValue));
+    }
+
+    /// <summary>
+    /// Copies <paramref name="source"/> through <paramref name="staging"/> into <paramref name="dst"/> at byte offset <paramref name="dstOffset"/> and waits: lets a caller stream a large
+    /// device-local buffer through one bounded staging buffer, chunk by chunk (#2143).
+    /// </summary>
+    public unsafe void UploadToDeviceLocalAt(ReadOnlySpan<byte> source, Buffer staging, Buffer dst, ulong dstOffset)
+    {
+        if (source.Length > staging.Size)
+            throw new ArgumentException("Staging buffer too small.", nameof(staging));
+        if (dstOffset + (ulong)source.Length > (ulong)dst.Size)
+            throw new ArgumentException("Destination buffer too small.", nameof(dst));
+        if (source.Length == 0) return;
+        nint mapped = MapMemoryWithRetry(staging.Memory, 0, (ulong)source.Length, "vkMapMemory staging");
+        try { source.CopyTo(new Span<byte>((void*)mapped, source.Length)); }
+        finally { VulkanApi.vkUnmapMemory(_device, staging.Memory); }
+        CopyBufferRangeSynchronous(staging, dst, 0, dstOffset, (ulong)source.Length);
     }
 
     /// <summary>
