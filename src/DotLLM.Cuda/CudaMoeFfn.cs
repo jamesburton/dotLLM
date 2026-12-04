@@ -110,6 +110,25 @@ public static unsafe class CudaMoeFfn
     /// <summary>Test seam (null in production): called once per MoE layer invocation with the selected expert ids, token-major <c>[seqLen * topK]</c>, after the router's top-k. Reading them synchronises the stream and downloads them, so a tap must not be set while a decode graph captures (an adapter forward never captures).</summary>
     internal static Action<int[]>? RoutingTap { get; set; }
 
+    /// <summary>
+    /// Test seam (null in production): called after each per-expert packed-Q4_0 down rescale with the row factors <c>2^k</c> of that expert's rows (1 = untouched). Reading them
+    /// synchronises the stream and downloads them, so a tap must not be set while a decode graph captures (an adapter forward never captures). A test uses it to prove its
+    /// fixture drives rows past the 1024 guard (k >= 2), the precondition of the down-delta order test.
+    /// </summary>
+    internal static Action<float[]>? DownRowScaleTap { get; set; }
+
+    /// <summary>Test seam (mutant, false in production): the per-expert down LoRA delta joins AFTER the multiply back instead of before it, the pre-#2210 order, which leaves the delta too small by the row factor.</summary>
+    internal static bool DownDeltaAfterRescaleMutant { get; set; }
+
+    private static void TapDownRowScale(Action<float[]> tap, nint downRowScale, int rows, nint stream)
+    {
+        var f = new float[rows];
+        CudaDriverApi.cuStreamSynchronize(stream).ThrowOnError();
+        fixed (float* p = f)
+            CudaDriverApi.cuMemcpyDtoH_v2((nint)p, downRowScale, (nuint)((long)rows * sizeof(float))).ThrowOnError();
+        tap(f);
+    }
+
     private static void ForwardCore(
         nint hiddenF32, nint outputF32, int seqLen, CudaMoeLayerWeights weights,
         CudaMoeScratch scratch, nint cublasHandle, CudaKernels kernels, nint stream,
@@ -511,7 +530,10 @@ public static unsafe class CudaMoeFfn
             bool downRescale = packedQ4Projection is not null && weights.Precision == MoePrecision.Quantized
                 && weights.DownProjQuantType == QuantizationType.Q4_0;
             if (downRescale)
+            {
                 kernels.LaunchMoePow2RescaleRows(scratch.SiluBatch, scratch.DownRowScale, batch, I, stream);
+                if (DownRowScaleTap is { } tap) TapDownRowScale(tap, scratch.DownRowScale, batch, stream);
+            }
             ProjectF32OrQuant(weights.Precision, cublasHandle, kernels, stream,
                 scratch.SiluBatch, batch, K: I, M: hidden,
                 weightF32: weights.DownProj[e],
@@ -521,9 +543,10 @@ public static unsafe class CudaMoeFfn
                 outputF32: scratch.DownBatch, packedQ4Projection: packedQ4Projection);
             // LoRA (#2108): the down delta joins the expert's down GEMM output, from the SwiGLU output rows. With the packed Q4_0 down the rows were divided by a power of two (above), so
             // the delta (which reads the same divided rows) joins BEFORE the multiply back: the scale then applies to base and delta alike, exactly (#2210; the CPU twin is #2124 / #2130).
-            lora?.Apply(kernels, stream, e, "down_proj", scratch.SiluBatch, scratch.DownBatch, batch);
+            if (!DownDeltaAfterRescaleMutant) lora?.Apply(kernels, stream, e, "down_proj", scratch.SiluBatch, scratch.DownBatch, batch);
             if (downRescale)
                 kernels.LaunchMoeScaleRows(scratch.DownBatch, scratch.DownRowScale, batch, hidden, stream);
+            if (DownDeltaAfterRescaleMutant) lora?.Apply(kernels, stream, e, "down_proj", scratch.SiluBatch, scratch.DownBatch, batch);   // test mutant: the pre-#2210 order (the delta joins AFTER the multiply back)
             if (weights.DownExpsBiasF32 != 0)
                 kernels.LaunchMoeGateBiasAddF32(
                     scratch.DownBatch, weights.DownExpsBiasF32 + (nint)((long)e * hidden * sizeof(float)),

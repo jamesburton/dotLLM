@@ -99,12 +99,12 @@ public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDispos
         };
     }
 
-    private (CudaLfm2MoeTransformerModel Model, Func<int, IKvCache> NewKv, GgufFile Gguf) Load(string name, Func<string, float[], float[]>? edit = null)
+    private (CudaLfm2MoeTransformerModel Model, Func<int, IKvCache> NewKv, GgufFile Gguf) Load(string name, Func<string, float[], float[]>? edit = null, float bankScale = 0.012f)
     {
         Skip.IfNot(CudaDevice.IsAvailable(), "CUDA device unavailable");
         Directory.CreateDirectory(_dir);
         string path = Path.Combine(_dir, name);
-        File.WriteAllBytes(path, VulkanLfm2LoraTests.Build(edit));
+        File.WriteAllBytes(path, VulkanLfm2LoraTests.Build(edit, null, bankScale));
         var gguf = GgufFile.Open(path); _owned.Add(gguf);
         var (loaded, cacheFactory) = CudaModelLoader.CreateFromGguf(gguf, VulkanLfm2LoraTests.Config, 0, Path.Combine(AppContext.BaseDirectory, "ptx"));
         var model = Assert.IsType<CudaLfm2MoeTransformerModel>(loaded); _owned.Add(model);
@@ -138,9 +138,9 @@ public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDispos
     private Dictionary<int, float[]>? _biases;
 
     /// <summary>A margin-safe MoE adapter (<see cref="Lfm2RouterMargin.Pick"/>): every CPU base and adapted selection gap above the margin, so CUDA and CPU route alike.</summary>
-    private LoraAdapter SafeMoeAdapter(Lfm2MoeTransformerModel cpu, float alpha, bool router, string[] kinds, int[] experts)
+    private LoraAdapter SafeMoeAdapter(Lfm2MoeTransformerModel cpu, float alpha, bool router, string[] kinds, int[] experts, bool decode = false)
         => Lfm2RouterMargin.Pick(seed => MakeMoeAdapter(4, alpha, router, kinds, experts, seed), 2210, cpu,
-            _biases ??= Lfm2RouterMargin.Biases(VulkanLfm2LoraTests.Build(), _dir, [2, 3, 4], 4), decode: false, requireMoved: false, output.WriteLine);
+            _biases ??= Lfm2RouterMargin.Biases(VulkanLfm2LoraTests.Build(), _dir, [2, 3, 4], 4), decode: decode, requireMoved: false, output.WriteLine);
 
     private static float[] Run(CudaLfm2MoeTransformerModel m, Func<int, IKvCache> newKv, ILoraAdapter? adapter)
     {
@@ -184,11 +184,12 @@ public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDispos
         return a.Zip(b, (x, y) => x - y).ToArray();
     }
 
-    private static float[] CudaEffect(CudaLfm2MoeTransformerModel m, Func<int, IKvCache> newKv, ILoraAdapter ad)
+    private static float[] CudaEffect(CudaLfm2MoeTransformerModel m, Func<int, IKvCache> newKv, ILoraAdapter ad, Action? beforeAdapted = null)
     {
         m.ResetSequenceState();
         using var kv1 = (IDisposable)newKv(16);
         float[] b = Rows(((IModel)m).Forward([1, 4, 7], [0, 1, 2], -1, (IKvCache)kv1, null));
+        beforeAdapted?.Invoke();
         m.ResetSequenceState();
         using var kv2 = (IDisposable)newKv(16);
         float[] a = Rows(((IModel)m).Forward([1, 4, 7], [0, 1, 2], -1, (IKvCache)kv2, ad));
@@ -208,6 +209,111 @@ public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDispos
         Assert.True(scale > 1e-2f, $"cpu effect scale {scale:E3} is not > 1e-2");
         Assert.True(err < 0.03f * scale + 1e-3f, $"{label}: effect error {err:E3} vs scale {scale:E3}");
         Assert.True(model.StagedLoraHook!.AppliedSites > 0, "the hooks never ran");
+    }
+
+    /// <summary>Cached prefill (3 rows) then one decode token (fresh KV and state), base and adapted: the adapter effect over all four rows, CUDA.</summary>
+    private static float[] CudaCachedEffect(CudaLfm2MoeTransformerModel m, Func<int, IKvCache> newKv, ILoraAdapter ad)
+        => Run(m, newKv, ad).Zip(Run(m, newKv, null), (a, b) => a - b).ToArray();
+
+    private float[] CpuCachedEffect(Lfm2MoeTransformerModel cpu, ILoraAdapter ad)
+    {
+        float[] CpuRun(ILoraAdapter? a)
+        {
+            cpu.ResetSequenceState();
+            using var kv = new DotLLM.Engine.KvCache.SimpleKvCache(cpu.AttentionLayerCount, 2, 8, 32);
+            var p = Rows(((IModel)cpu).Forward([1, 4, 7], [0, 1, 2], -1, kv, a));
+            var d = Rows(((IModel)cpu).Forward([3], [3], -1, kv, a));
+            return [.. p, .. d];
+        }
+        return CpuRun(ad).Zip(CpuRun(null), (a, b) => a - b).ToArray();
+    }
+
+    /// <summary>
+    /// Router and routed-expert LoRA through a cached DECODE step (seqLen 1 on a filled KV and conv state, the single-token MoE routes), not only the uncached prefill (#2212, the
+    /// CUDA twin of the Vulkan test of the same name): the CUDA effect over the prefill rows and the decode row follows the CPU model's. Margin-safe adapters over prefill and decode.
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(MoeSiteClasses))]
+    public void Decode_RouterAndRoutedExperts_EffectMatchesTheCpuModel(string label, bool router, string[] kinds, int[] experts)
+    {
+        var (model, kv, gguf) = Load("base.gguf");
+        var cpu = LoadCpu(gguf);
+        var ad = SafeMoeAdapter(cpu, 6f, router, kinds, experts, decode: true);
+        float[] cuda = CudaCachedEffect(model, kv, ad), cpuEffect = CpuCachedEffect(cpu, ad);
+        float err = MaxDiff(cuda, cpuEffect), scale = MaxAbs(cpuEffect), bound = 0.03f * scale + 1e-3f;
+        float decodeErr = MaxDiff(cuda[^48..], cpuEffect[^48..]), decodeScale = MaxAbs(cpuEffect[^48..]);
+        output.WriteLine($"{label} (prefill + decode): effect scale {scale:E3}, cuda-vs-cpu error {err:E3}, bound {bound:E3}; decode row alone: effect {decodeScale:E3}, error {decodeErr:E3}");
+        Assert.True(decodeScale > 1e-3f, $"{label}: the adapter has no measurable effect on the decode row ({decodeScale:E3})");
+        Assert.True(err < bound, $"{label}: prefill + decode effect error {err:E3} >= bound {bound:E3} (decode row {decodeErr:E3})");
+    }
+
+    /// <summary>The F16 block scale of the large-activation fixture (<see cref="VulkanLfm2LoraTests.Build"/>): measured on the CPU model, the packed-down guard's factors are 2^1 on 12, 2^2 on 11 and 2^3 on 1 of the 24 (layer, token, expert) rows of the cached run.</summary>
+    private const float LargeBankScale = 1f;
+
+    /// <summary>
+    /// The packed-Q4_0 down rescale (#2210). Rows whose SwiGLU max passes 1024 are divided by 2^k before the packed down GEMM and the output multiplied back; the down LoRA delta reads the
+    /// divided rows, so it must join BEFORE the multiply back. The standard fixture never passes 1024, so this uses the large-activation fixture. Precondition (read back from the device):
+    /// rows with k >= 2 reach the guard during the ADAPTER forward. Control: the real order matches the CPU model's effect. Mutant (<see cref="CudaMoeFfn.DownDeltaAfterRescaleMutant"/>,
+    /// the old order): the delta of a k-row is too small by 2^k, so the error must exceed 3x the bound.
+    /// </summary>
+    [SkippableFact]
+    public void DownDelta_OnRescaledRows_MatchesTheCpuModel_AndTheOldOrderFails()
+    {
+        var (model, kv, gguf) = Load("big.gguf", bankScale: LargeBankScale);
+        var cpu = LoadCpu(gguf);
+        var ad = SafeMoeAdapter(cpu, 6f, false, ["down_proj"], [0, 1, 2, 3]);
+        float[] cpuEffect = CpuEffect(cpu, ad);
+        float tol = 0.03f * MaxAbs(cpuEffect) + 1e-3f;
+        Assert.True(MaxAbs(cpuEffect) > 1e-2f, $"cpu effect scale {MaxAbs(cpuEffect):E3} is not > 1e-2");
+        var factors = new List<float>();
+        CudaMoeFfn.DownRowScaleTap = f => { lock (factors) factors.AddRange(f); };
+        float control, mutant;
+        try
+        {
+            control = MaxDiff(CudaEffect(model, kv, ad, beforeAdapted: factors.Clear), cpuEffect);
+            string hist = string.Join(" ", factors.GroupBy(f => f).OrderBy(g => g.Key).Select(g => $"2^{(int)MathF.Round(MathF.Log2(g.Key))}:{g.Count()}"));
+            output.WriteLine($"rescale factors read back during the adapter forward: {hist}");
+            Assert.True(factors.Count(f => f >= 4f) >= 1, $"no row reached k >= 2 in the adapter forward (factors: {hist}); the fixture cannot see the down-delta order");
+            CudaMoeFfn.DownDeltaAfterRescaleMutant = true;
+            mutant = MaxDiff(CudaEffect(model, kv, ad), cpuEffect);
+        }
+        finally { CudaMoeFfn.DownRowScaleTap = null; CudaMoeFfn.DownDeltaAfterRescaleMutant = false; }
+        output.WriteLine($"down delta on rescaled rows: control error {control:E3}, old-order mutant error {mutant:E3}, bound {tol:E3}, cpu effect scale {MaxAbs(cpuEffect):E3}");
+        Assert.True(control < tol, $"control (delta before the multiply back) cuda-vs-cpu effect error {control:E3} >= bound {tol:E3}");
+        Assert.True(mutant > 3 * tol, $"the old order survived: error {mutant:E3} is not > 3 x bound {tol:E3} (control {control:E3})");
+    }
+
+    /// <summary>
+    /// Control seed sweep (#2212): the all-sites control of <see cref="NonMoeMutants_MustFailTheMergedOracle"/> over several adapter seeds (2210, the default; 23, the seed that was worst on Vulkan #2198;
+    /// and four more). Every control must stay under <see cref="QuantTol"/> and every <c>SkipNonExpert</c> mutant above ten times it. Prints each seed's error as a fraction of the bound and the worst, so the
+    /// bound's headroom over the measured worst case is on record.
+    /// </summary>
+    [SkippableFact]
+    public void AllSitesControl_StaysUnderTheBound_AcrossSeeds()
+    {
+        var (model, kv, _) = Load("base.gguf");
+        var lines = new List<string>();
+        var bad = new List<string>();
+        float worstRatio = 0;
+        foreach (int seed in new[] { 2210, 23, 37, 101, 777, 2204 })
+        {
+            var ad = MakeAdapter(5, 7.5f, (_, _) => true, seed: seed);
+            var (merged, mkv, _) = Load($"merged-{seed}.gguf", MergeEdit(ad));
+            float[] expected = Run(merged, mkv, null);
+            float bound = QuantTol(expected);
+            model.LoraMutation = CudaMoeLoraHook.Mutant.None;
+            float control = MaxDiff(expected, Run(model, kv, ad));
+            model.LoraMutation = CudaMoeLoraHook.Mutant.SkipNonExpert;
+            float mutant = MaxDiff(expected, Run(model, kv, ad));
+            model.LoraMutation = CudaMoeLoraHook.Mutant.None;
+            worstRatio = MathF.Max(worstRatio, control / bound);
+            lines.Add($"seed {seed}: control {control:E3} = {control / bound:P1} of bound {bound:E3} (exact tier {Tol(expected):E3}); SkipNonExpert mutant {mutant:E3} = {mutant / bound:F0}x bound");
+            if (!(control < bound)) bad.Add($"seed {seed}: control {control:E3} >= bound {bound:E3}");
+            if (!(mutant > 10 * bound)) bad.Add($"seed {seed}: mutant {mutant:E3} not > 10 x bound {bound:E3}");
+        }
+        foreach (var l in lines) output.WriteLine(l);
+        output.WriteLine($"worst control over {lines.Count} seeds: {worstRatio:P1} of the bound (headroom {1 / worstRatio:F1}x)");
+        Assert.True(bad.Count == 0, string.Join("; ", bad) + " | " + string.Join(" | ", lines));
     }
 
     [SkippableFact]
