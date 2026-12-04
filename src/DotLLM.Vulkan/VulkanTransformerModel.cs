@@ -68,6 +68,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     private bool IsGemma4Backbone => Config.Architecture is DotLLM.Core.Configuration.Architecture.Gemma4 or DotLLM.Core.Configuration.Architecture.DiffusionGemma;
 
     private ILoraAdapter? _loraValidated;   // last adapter that passed RequireAdapterAcceptable: the per-forward check is one reference compare
+    /// <summary>The upload the kernels' descriptor caches were last filled for (#2143): a switch resets them.</summary>
+    private VulkanLoraAdapter? _lastLoraForCaches;
+    /// <summary>Descriptor-cache resets caused by an adapter switch (test hook, #2143).</summary>
+    internal int LoraCacheResets { get; private set; }
 
     /// <inheritdoc/>
     /// <remarks>
@@ -98,10 +102,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         List<string>? bad = null;
         HashSet<(int Layer, string Kind)>? singular = null, plural = null;
         HashSet<int>? expertLayers = null;
-        int tokenSites = 0;
         foreach (var (layer, proj, region, w) in entries)
         {
-            if (!proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) tokenSites++;
             string? why = region != LoraRegion.Any ? "region-scoped entries are not supported"
                 : (uint)layer >= (uint)layers.Length ? $"the model has {layers.Length} layers"
                 : LoraSiteRefusal(in layers[layer], proj, w);
@@ -131,10 +133,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             throw new LoraNotSupportedException(
                 $"LoRA adapter '{adapter.Name}': {nameof(VulkanTransformerModel)} cannot apply these adapter sites: {string.Join("; ", bad.Take(8))}{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. "
                 + "The adapter is refused rather than partly applied.");
-        // Descriptor-set budget: every token-level site takes one set in each of the two fused delta stages' caches, and each cache holds DescriptorSetCache.Capacity sets;
-        // refuse here what could not fit instead of throwing mid-forward (#2143, the qwen35moe host's twin).
-        if (tokenSites > DescriptorSetCache.Capacity)
-            throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': {tokenSites} token-level sites exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; the adapter is refused rather than failing mid-forward.");
+        // No descriptor-set budget refusal (#2143): every site (token-level, split plural shared, routed expert) is one tuple per delta kernel, and a full
+        // DescriptorSetCache chains another pool instead of overflowing mid-forward; the caches are reset when the adapter changes (Forward), so tuples do not accumulate.
         // After the per-site check, so an unsupported site is named precisely instead of failing as a generic mismatch; this covers the dense shapes.
         if (!adapter.IsCompatible(Config)) throw NotCompatible(adapter);
         _loraValidated = adapter;
@@ -4526,8 +4526,15 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
         bool resized = _state.EnsureCapacity(seqLen);
         bool loraResized = _state.EnsureLoraScratch(vkLora.Rank, vkLora.MaxOutputDim);
-        if (resized || loraResized)
+        // #2143: a different adapter brings a different set of factor buffers; drop the previous adapter's tuples (no command buffer is recording here)
+        // so alternating adapters never accumulate descriptor sets.
+        bool adapterChanged = !ReferenceEquals(vkLora, _lastLoraForCaches);
+        _lastLoraForCaches = vkLora;
+        if (resized || loraResized || adapterChanged)
+        {
+            if (adapterChanged) LoraCacheResets++;
             InvalidateKernelCaches();
+        }
 
         _currentLora = vkLora;
         try
@@ -6054,7 +6061,11 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         //     diffusion generator gathers logit rows for the masked canvas
         //     positions, not just the last token). Returns [seqLen, vocab].
         if (allRowHead || (_diffusionMaskMode != AttentionMaskMode.Causal && Config.DiffusionConfig is not null))
-            return FinishDiffusionForward(cmdBuf, seqLen, hiddenSize, vocabSize, eps, deviceId);
+        {
+            var rows = FinishDiffusionForward(cmdBuf, seqLen, hiddenSize, vocabSize, eps, deviceId);
+            if (RoutingTap is not null) FlushRoutingTap(seqLen);   // test seam (#2143): the all-row head submits and waits inside; it skipped the flush (prefill taps were empty)
+            return rows;
+        }
 
         // 3. Final RMSNorm on the last token only, then LM head.
         //    The last hidden state was just written by the final layer's

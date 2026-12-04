@@ -168,6 +168,11 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
     internal const float EffectMin = 0.05f;
     /// <summary>Base logits through two kernels over the same packed banks (MMVQ: Q8_1 activations; scalar: F32), relative to the logits' own magnitude: a wrong dequant is O(1).</summary>
     private const double KernelAgree = 0.05;
+    /// <summary>
+    /// MAX per-row delta error between two Vulkan arms over the same packed weights, on rows whose selections match (decode rows measured 1.6e-2 to 2.4e-2 at 6b545524;
+    /// every mutant is 1.0 or more): a fixed cap, not derived, so one bad row cannot hide behind a median.
+    /// </summary>
+    private const double SameBackendMax = 0.1;
 
     private double DerivedBound(string tag, double baseDistance, double floor)
     {
@@ -215,6 +220,79 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         foreach (var p in new[] { "gate_proj", "up_proj", "down_proj" })
             Assert.True(hits.GetValueOrDefault($"experts.{p}@{arm}") == expected,
                 $"expert {p} deltas rode the {arm} arm {hits.GetValueOrDefault($"experts.{p}@{arm}")} times (expected {expected}); hits: {string.Join(", ", hits.Select(kv => $"{kv.Key}={kv.Value}"))}");
+    }
+
+    /// <summary>Logits of one <see cref="VkRows"/> pass and its per-forward, per-MoE-layer expert selections (routing tap).</summary>
+    private static float[] VkRowsSel(VulkanTransformerModel vk, int[] ids, ILoraAdapter? adapter, out List<(int Layer, int[] Sel)> sel)
+    {
+        var taps = new List<(int, int[])>();
+        vk.RoutingTap = (l, s) => taps.Add((l, s));
+        try { var rows = VkRows(vk, ids, adapter); sel = taps; return rows; }
+        finally { vk.RoutingTap = null; }
+    }
+
+    /// <summary>
+    /// Per token row: true when both passes selected the same top-k expert SET at every MoE layer. A row whose selection differs mixes other experts on one
+    /// side, so its logits differ by O(their scale) with every kernel correct; such rows are excluded from the MAX bound (and counted and printed).
+    /// </summary>
+    private bool[] SameSelectionRows(string tag, List<(int Layer, int[] Sel)> a, List<(int Layer, int[] Sel)> b)
+    {
+        int topK = SyntheticFlintGguf.TopK, forward = -1, tokenBase = 0, lastLayer = int.MaxValue;
+        Assert.Equal(MoeLayers.Length * (1 + Decode), a.Count);   // every MoE layer of the prefill and of each decode step was tapped
+        Assert.Equal(a.Count, b.Count);
+        var same = Enumerable.Repeat(true, Prefill + Decode).ToArray();
+        for (int i = 0; i < a.Count; i++)
+        {
+            Assert.Equal(a[i].Layer, b[i].Layer);
+            if (a[i].Layer <= lastLayer) { forward++; tokenBase = forward == 0 ? 0 : Prefill + forward - 1; }
+            lastLayer = a[i].Layer;
+            for (int t = 0; t < a[i].Sel.Length / topK; t++)
+                if (!a[i].Sel.AsSpan(t * topK, topK).ToArray().Order().SequenceEqual(b[i].Sel.AsSpan(t * topK, topK).ToArray().Order()))
+                {
+                    same[tokenBase + t] = false;
+                    _output.WriteLine($"[{tag}] selection differs: layer {a[i].Layer} row {tokenBase + t}: [{string.Join(",", a[i].Sel.AsSpan(t * topK, topK).ToArray())}] vs [{string.Join(",", b[i].Sel.AsSpan(t * topK, topK).ToArray())}]");
+                }
+        }
+        _output.WriteLine($"[{tag}] rows with differing selections: {same.Count(s => !s)} ({string.Join(",", Enumerable.Range(0, same.Length).Where(r => !same[r]))})");
+        return same;
+    }
+
+    /// <summary>Largest per-row max|a - b| / max|scale| over the rows of <paramref name="phase"/> that <paramref name="use"/> keeps.</summary>
+    private double MaxRel(string tag, float[] a, float[] b, float[] scale, bool[] use, Phase phase)
+    {
+        int vocab = SyntheticFlintGguf.Vocab;
+        var (from, to) = RowsOf(phase);
+        double worst = 0; int worstRow = -1, used = 0;
+        for (int r = from; r < to; r++)
+        {
+            if (!use[r]) continue;
+            used++;
+            float num = 0, den = 0;
+            for (int c = 0; c < vocab; c++) { num = MathF.Max(num, MathF.Abs(a[r * vocab + c] - b[r * vocab + c])); den = MathF.Max(den, MathF.Abs(scale[r * vocab + c])); }
+            double rel = num / Math.Max(den, 1e-9);
+            if (rel > worst) { worst = rel; worstRow = r; }
+        }
+        _output.WriteLine($"[{tag} {phase}] matched rows={used}/{to - from} MAX rel={worst:E2} (row {worstRow})");
+        Assert.True(used > 0, $"[{tag} {phase}] no row has the same selections on both sides: the comparison would be vacuous");
+        return worst;
+    }
+
+    /// <summary>
+    /// Same-backend gate (#2143 review): over the rows whose selections match on both sides in BOTH the base and the adapted runs, the MAX per-row delta error
+    /// (relative to the reference delta's row scale) must stay under <see cref="SameBackendMax"/> in each phase, so an arm-specific fault on a single row is caught.
+    /// </summary>
+    private void AssertDeltaAgreesOnMatchedRows(string tag, float[] aBase, float[] aAdapted, float[] refBase, float[] refAdapted,
+        List<(int Layer, int[] Sel)> aBaseSel, List<(int Layer, int[] Sel)> aAdaptedSel, List<(int Layer, int[] Sel)> refBaseSel, List<(int Layer, int[] Sel)> refAdaptedSel)
+    {
+        bool[] baseSame = SameSelectionRows($"{tag} base", aBaseSel, refBaseSel), adaptedSame = SameSelectionRows($"{tag} adapted", aAdaptedSel, refAdaptedSel);
+        bool[] use = baseSame.Zip(adaptedSame, (x, y) => x && y).ToArray();
+        float[] refDelta = Sub(refAdapted, refBase), delta = Sub(aAdapted, aBase);
+        foreach (var phase in new[] { Phase.Prefill, Phase.Decode })
+        {
+            double baseMax = MaxRel($"{tag} base", aBase, refBase, refDelta, use, phase);
+            double d = MaxRel($"{tag} delta", delta, refDelta, refDelta, use, phase);
+            Assert.True(d < SameBackendMax, $"[{tag} {phase}] the adapter delta disagrees with the same-backend reference on a matched row (MAX {d:E2} >= {SameBackendMax:E2}; base MAX {baseMax:E2})");
+        }
     }
 
     /// <summary>The per-forward, per-MoE-layer expert selections of one <see cref="VkRows"/> pass (via the routing tap).</summary>
@@ -332,16 +410,16 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
 
         // Oracles with the grouped arms off: the base runs take the same expert arms as the adapted runs.
         vk.GroupedMoeEnabled = false;
-        float[] baseFast = VkRows(vk, ids, null), adaptedFast = VkRows(vk, ids, adapter);
+        float[] baseFast = VkRowsSel(vk, ids, null, out var baseFastSel), adaptedFast = VkRowsSel(vk, ids, adapter, out var adaptedFastSel);
         vk.GenericMoeMmvqEnabled = false;
-        float[] baseSlow = VkRows(vk, ids, null);
+        float[] baseSlow = VkRowsSel(vk, ids, null, out var baseSlowSel);
         long mmvqS0 = vk.GenericMoeMmvqLayerCount, scalarS0 = vk.GenericMoeScalarLayerCount, q4S0 = vk.MoeIndexedLegacy4BitDispatchCount;
-        float[] adaptedSlow = VkRows(vk, ids, adapter);
+        float[] adaptedSlow = VkRowsSel(vk, ids, adapter, out var adaptedSlowSel);
         Assert.Equal(0, vk.GenericMoeMmvqLayerCount - mmvqS0);
         Assert.Equal(LayerForwards, vk.GenericMoeScalarLayerCount - scalarS0);
         if (IsQ4(routed)) Assert.Equal(LayerForwards * 3, vk.MoeIndexedLegacy4BitDispatchCount - q4S0);
         Assert.True(Effect(Sub(adaptedSlow, baseSlow)) > EffectMin, "the expert adapter barely moves the Vulkan logits");
-        ReportSelectionFlips(vk, ids, adapter, $"{routed} adapted mmvq-vs-scalar");
+
 
         // The scalar kernel itself (no adapter) agrees with the MMVQ kernel on the same packed banks, in the phase(s) where they differ (MMVQ's Q8_1 activations are the
         // only difference). Q4_x: every row; Q8_0: the decode rows (its prefill is scalar on both sides).
@@ -351,6 +429,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         if (!IsQ4(routed)) Assert.True(Rel($"{routed} base logits, both scalar", baseFast, baseSlow, baseFast, Phase.Prefill) < 1e-6, "Q8_0 prefill rows run the scalar arm on both sides and must match");   // control rows
 
         AssertDeltaAgrees($"{routed} mmvq-vs-scalar", baseFast, adaptedFast, baseSlow, adaptedSlow, SameBackendFloor);
+        AssertDeltaAgreesOnMatchedRows($"{routed} mmvq-vs-scalar", baseFast, adaptedFast, baseSlow, adaptedSlow, baseFastSel, adaptedFastSel, baseSlowSel, adaptedSlowSel);
         AssertCpuAgrees($"experts {routed}", fx, ids, adapter, baseFast, adaptedFast);
     }
 
@@ -370,15 +449,14 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         using var adapter = ExpertAdapter();
 
         float[] refBase, refAdapted;
-        List<(int Layer, int[] Sel)> refSel;
+        List<(int Layer, int[] Sel)> refBaseSel, refAdaptedSel;
         using (var withMmvq = Load(fx.Gguf, fx.Config, spv))
         {
             SkipUnlessPacked(withMmvq, routed);
             Skip.IfNot(withMmvq.GenericMoeMmvqAvailable, "no generic MoE MMVQ kernels on this device: there is no MMVQ reference");
             withMmvq.GroupedMoeEnabled = false;
-            refBase = VkRows(withMmvq, ids, null);
-            refAdapted = VkRows(withMmvq, ids, adapter);
-            refSel = Selections(withMmvq, ids, adapter);
+            refBase = VkRowsSel(withMmvq, ids, null, out refBaseSel);
+            refAdapted = VkRowsSel(withMmvq, ids, adapter, out refAdaptedSel);
         }
 
         using var vk = Load(fx.Gguf, fx.Config, spv);
@@ -386,7 +464,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         Assert.False(vk.GenericMoeMmvqAvailable);
         vk.GroupedMoeEnabled = false;
         long scalarB0 = vk.GenericMoeScalarLayerCount;
-        float[] baseRows = VkRows(vk, ids, null);   // no-adapter control: the bank runs without MMVQ
+        float[] baseRows = VkRowsSel(vk, ids, null, out var baseSel);   // no-adapter control: the bank runs without MMVQ
         Assert.Equal(LayerForwards, vk.GenericMoeScalarLayerCount - scalarB0);
         Phase differing = IsQ4(routed) ? Phase.All : Phase.Decode;
         double kernel = Rel($"{routed} base logits no-mmvq-vs-mmvq model (vs base magnitude)", baseRows, refBase, refBase, differing);
@@ -395,7 +473,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         long mmvq0 = vk.GenericMoeMmvqLayerCount, scalar0 = vk.GenericMoeScalarLayerCount, q40 = vk.MoeIndexedLegacy4BitDispatchCount;
         var hits = new Dictionary<string, int>();
         vk.LoraSiteHits = hits;
-        float[] adapted = VkRows(vk, ids, adapter);
+        float[] adapted = VkRowsSel(vk, ids, adapter, out var adaptedSel);
         _output.WriteLine($"mmvq unavailable, {routed}: scalar layers={vk.GenericMoeScalarLayerCount - scalar0} q4 dispatches={vk.MoeIndexedLegacy4BitDispatchCount - q40}; hits: {string.Join(", ", hits.Select(kv => $"{kv.Key}={kv.Value}"))}");
         Assert.Equal(0, vk.GenericMoeMmvqLayerCount - mmvq0);
         Assert.Equal(LayerForwards, vk.GenericMoeScalarLayerCount - scalar0);
@@ -404,8 +482,8 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         AssertExpertArm(hits, "mmvq", 0);
 
         vk.LoraSiteHits = null;
-        PrintSelectionFlips($"{routed} adapted mmvq model vs no-mmvq model", refSel, Selections(vk, ids, adapter));
         AssertDeltaAgrees($"{routed} scalar(no mmvq)-vs-mmvq model", baseRows, adapted, refBase, refAdapted, SameBackendFloor);
+        AssertDeltaAgreesOnMatchedRows($"{routed} scalar(no mmvq)-vs-mmvq model", baseRows, adapted, refBase, refAdapted, baseSel, adaptedSel, refBaseSel, refAdaptedSel);
         AssertCpuAgrees($"mmvq-unavailable {routed}", fx, ids, adapter, baseRows, adapted);
     }
 
