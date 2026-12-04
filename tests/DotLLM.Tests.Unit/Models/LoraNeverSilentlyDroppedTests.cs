@@ -41,10 +41,15 @@ public sealed class LoraNeverSilentlyDroppedTests
         "CudaQwen3MoeHybridTransformerModel",
         "CudaTransformerModel",
         "HybridTransformerModel",
+        "HybridQwen3HybridDenseTransformerModel",
+        "CudaPipelineTransformerModel",
+        "VulkanPipelineTransformerModel",
+        "HybridVulkanCudaTransformerModel",
         "Inkling2TransformerModel",
         "Lfm2MoeTransformerModel",
         "NemotronHTransformerModel",
         "Lfm3TransformerModel",
+        "VulkanLfm3TransformerModel",
         "VulkanLfm2MoeTransformerModel",
         "Qwen3HybridDenseTransformerModel",
         "Qwen3MoeHybridTransformerModel",
@@ -143,7 +148,11 @@ public sealed class LoraNeverSilentlyDroppedTests
     [Fact]
     public void EveryVulkanLoraHost_DeclaresItsSiteContract_AndNoAdmittedSiteIsSkipped()
     {
-        var hosts = ConcreteModels().Where(t => t.Assembly == typeof(VulkanLoraAdapter).Assembly && Uninitialized(t).SupportsRuntimeLora).ToList();
+        // Enumeration relies on SupportsRuntimeLora answering on an UNINITIALISED instance (RuntimeHelpers.GetUninitializedObject: no constructor ran, fields are default).
+        // Hosts answer the class-level capability there (VulkanTransformerModel: Config is null -> true). A getter that throws on default fields is treated as CLAIMING
+        // (#2219), so a host cannot fall out of this check by crashing in it.
+        static bool Claims(Type t) { try { return Uninitialized(t).SupportsRuntimeLora; } catch (Exception) { return true; } }
+        var hosts = ConcreteModels().Where(t => t.Assembly == typeof(VulkanLoraAdapter).Assembly && Claims(t)).ToList();
         Assert.True(hosts.Count >= 3, $"only {hosts.Count} Vulkan LoRA hosts enumerated");
         var failures = new List<string>();
         foreach (var t in hosts)
