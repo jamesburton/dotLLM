@@ -739,7 +739,7 @@ public static class ChatCompletionEndpoint
         }, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not ModelUnavailableException
-                                   and not DotLLM.Core.Configuration.DeviceMemoryAdmissionException && !ct.IsCancellationRequested)
+                                   and not DotLLM.Core.Configuration.DeviceMemoryAdmissionException and not DotLLM.Core.Lora.LoraNotSupportedException && !ct.IsCancellationRequested)
         {
             // #1324: a fault after the SSE response has started (a model that cannot continue) used to escape as an unhandled Kestrel
             // exception and a truncated stream. A GPU-memory/context refusal still goes to UseModelUnavailableHandler (400

@@ -304,6 +304,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
 
         // #2143: an adapter this model cannot apply WHOLE is refused here, before the request is queued (never run as the base model).
         DotLLM.Core.Lora.LoraAdmission.EnsureSupported(_model, request.Adapter);
+        if (request.Adapter is { } batchedAdapter) _model.RequireBatchedAdapterAcceptable(batchedAdapter);   // the batched forward must carry it too: never admitted and then thrown inside a shared batch
 
         var options = request.Options;
         int maxTokens = Math.Max(1, options.MaxTokens);
@@ -729,12 +730,21 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
     /// results come back in the caller's order. A host whose fused batch cannot stack different adapters thus still fuses every group.
     /// </summary>
     internal IReadOnlyList<ITensor> ForwardBatchByAdapter(List<SequenceForwardRequest> batch)
+        => ForwardBatchByAdapter(batch, null)!;
+
+    /// <summary>
+    /// As above, but with <paramref name="errors"/> (one slot per request, cleared here) a group whose forward throws fails ONLY that group's requests: their slots in the result
+    /// are null and their error slot holds the exception, while the other groups' results are returned. Without it the first failure propagates and the caller fails the whole batch.
+    /// A homogeneous batch is one group, so a failure there still fails every request (they all share the same adapter).
+    /// </summary>
+    internal IReadOnlyList<ITensor?>? ForwardBatchByAdapter(List<SequenceForwardRequest> batch, Exception?[]? errors)
     {
+        if (errors is not null) Array.Clear(errors, 0, Math.Min(errors.Length, batch.Count));
         var first = batch[0].Adapter;
         bool mixed = false;
         for (int i = 1; i < batch.Count && !mixed; i++)
             mixed = !ReferenceEquals(batch[i].Adapter, first);
-        if (!mixed) return _model.ForwardBatch(batch, deviceId: -1);
+        if (!mixed) return _model.ForwardBatch(batch, deviceId: -1)!;
 
         var indexed = new (int Index, SequenceForwardRequest Req)[batch.Count];
         for (int i = 0; i < batch.Count; i++) indexed[i] = (i, batch[i]);
@@ -746,7 +756,14 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             {
                 var sub = new List<SequenceForwardRequest>(g.Requests.Count);
                 foreach (var x in g.Requests) sub.Add(x.Req);
-                var res = _model.ForwardBatch(sub, deviceId: -1);
+                IReadOnlyList<ITensor> res;
+                try { res = _model.ForwardBatch(sub, deviceId: -1); }
+                catch (Exception ex) when (errors is not null)
+                {
+                    // Failure isolation: this adapter's group fails, the others (base included) keep their results.
+                    foreach (var x in g.Requests) errors[x.Index] = ex;
+                    continue;
+                }
                 for (int j = 0; j < g.Requests.Count; j++) results[g.Requests[j].Index] = res[j];
             }
         }
@@ -755,7 +772,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             foreach (var r in results) r?.Dispose();   // do not leak the groups that completed
             throw;
         }
-        return results!;
+        return results;
     }
 
     /// <summary>Fuses the <paramref name="readyCount"/> ready decoders in <see cref="_decodeReady"/>
@@ -792,11 +809,12 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         if (TryDeviceGumbelDecode(readyCount))
             return;
 
-        IReadOnlyList<ITensor> results;
+        IReadOnlyList<ITensor?> results;
         long fwdStart = Stopwatch.GetTimestamp();
+        if (_batchErrors.Length < readyCount) _batchErrors = new Exception?[readyCount];
         try
         {
-            results = ForwardBatchByAdapter(_decodeBatch);
+            results = ForwardBatchByAdapter(_decodeBatch, _batchErrors)!;
         }
         catch (OperationCanceledException)
         {
@@ -813,7 +831,13 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         for (int j = 0; j < readyCount; j++)
         {
             var seq = _decodeReady[j];
-            ITensor logits = results[j];
+            if (_batchErrors[j] is { } groupError)
+            {
+                // Only this adapter group failed (ForwardBatchByAdapter isolates it): fail these sequences, the rest of the batch proceeds.
+                FailOneSequence(seq, groupError, removeFromActive: true);
+                continue;
+            }
+            ITensor logits = results[j]!;
             seq.DecodeTicks += perSeqTicks;
             try
             {
@@ -936,6 +960,25 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
 
     /// <summary>Fails every ready decoder when the batched forward itself threw (a batch-scoped
     /// model error — e.g. device-lost / OOM — cannot be isolated to one sequence).</summary>
+    private Exception?[] _batchErrors = [];
+
+    /// <summary>Releases one sequence's KV and ends it as cancelled (a cancellation) or failed (anything else).</summary>
+    private void FailOneSequence(SchedulerRequest seq, Exception ex, bool removeFromActive)
+    {
+        ReleaseKvCache(seq);
+        if (ex is OperationCanceledException)
+        {
+            seq.State = SequenceState.Cancelled;
+            seq.Cancel();
+        }
+        else
+        {
+            seq.State = SequenceState.Completed;
+            seq.Fail(ex);
+        }
+        if (removeFromActive) _active.Remove(seq);
+    }
+
     private void FailReadyDecoders(int readyCount, Exception? ex)
     {
         for (int j = 0; j < readyCount; j++)
@@ -1287,11 +1330,12 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         // its per-sequence state, no such host has a limit today, and sending it down the stateless per-sequence path would lose that state.
         if (ShouldBatch(count) && !(PrefillOverBound() && !_supportsThreadedState))
         {
-            IReadOnlyList<ITensor> results;
+            IReadOnlyList<ITensor?> results;
             long fwdStart = Stopwatch.GetTimestamp();
+            if (_batchErrors.Length < count) _batchErrors = new Exception?[count];
             try
             {
-                results = ForwardBatchByAdapter(_prefillBatch);
+                results = ForwardBatchByAdapter(_prefillBatch, _batchErrors)!;
             }
             catch (OperationCanceledException)
             {
@@ -1309,7 +1353,12 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             for (int i = 0; i < count; i++)
             {
                 var seq = _prefillReady[i].Seq;
-                ITensor logits = results[i];
+                if (_batchErrors[i] is { } groupError)
+                {
+                    FailOneSequence(seq, groupError, removeFromActive: false);   // only this adapter group failed; not yet in _active
+                    continue;
+                }
+                ITensor logits = results[i]!;
                 seq.PrefillTicks += perSeqTicks;
                 try
                 {

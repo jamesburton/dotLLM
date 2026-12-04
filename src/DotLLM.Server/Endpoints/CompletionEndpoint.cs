@@ -263,7 +263,7 @@ public static class CompletionEndpoint
             }, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not ModelUnavailableException
-                                   and not DotLLM.Core.Configuration.DeviceMemoryAdmissionException && !ct.IsCancellationRequested)
+                                   and not DotLLM.Core.Configuration.DeviceMemoryAdmissionException and not DotLLM.Core.Lora.LoraNotSupportedException && !ct.IsCancellationRequested)
         {
             // A GPU-memory refusal (issue #1068) escapes to UseModelUnavailableHandler, which reports it as a 400
             // context_length_exceeded the client can act on, not a 500.

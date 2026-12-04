@@ -145,6 +145,14 @@ public interface IModel : IDisposable
     void RequireAdapterAcceptable(ILoraAdapter adapter) { }
 
     /// <summary>
+    /// The scheduler's question at <c>Submit</c> (#2143): can this model's BATCHED forward (<see cref="ForwardBatch"/>) carry <paramref name="adapter"/>? A model whose batched
+    /// path is narrower than its single-request path (a batch that refuses an adapter the single forward applies) throws <see cref="LoraNotSupportedException"/> here, so the
+    /// request is refused up front instead of being admitted and then throwing inside a batch it shares with other requests. The default is the single-request answer.
+    /// </summary>
+    /// <param name="adapter">The adapter requested for a scheduled sequence.</param>
+    void RequireBatchedAdapterAcceptable(ILoraAdapter adapter) => RequireAdapterAcceptable(adapter);
+
+    /// <summary>
     /// Runs a forward pass with an explicit attention-mask mode (causal / bidirectional / hybrid).
     /// </summary>
     /// <remarks>

@@ -219,6 +219,63 @@ public sealed class PrefixCachedSchedulerTests
         Assert.Equal(64, fix.Scheduler.CachedPromptTokens);
     }
 
+    private static InferenceRequest Req(int[] prompt, DotLLM.Core.Lora.ILoraAdapter? ad, int maxTokens) =>
+        new() { TokenIds = prompt, Options = new InferenceOptions { Temperature = 0f, MaxTokens = maxTokens }, Adapter = ad };
+
+    /// <summary>
+    /// Failure isolation (#2143): an adapter whose forward throws takes down ONLY its own group. A base request and a good adapter batched with it still complete with the
+    /// same tokens they produce alone. Run for a failure in the prefill step and for one that only fails in the decode step (so the batched decode, not the prefill, is
+    /// what isolates it).
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ABadAdapterInABatch_FailsOnlyItsOwnSequences_NotTheBaseOrOtherAdapterRequests(bool failOnlyDecode)
+    {
+        var prompt = MakePrompt(seed: 5, count: 24);
+        using var good = new DotLLM.Core.Lora.LoraAdapter("good", 1, 1f, ["q_proj"]);
+        using var bad = new DotLLM.Core.Lora.LoraAdapter("bad", 1, 1f, ["q_proj"]);
+
+        // Solo references (no failure configured).
+        List<int> soloBase, soloGood;
+        using (var fix = new Fixture(totalBlocks: 256, usePrefixCache: false))
+        {
+            var h1 = fix.Scheduler.Submit(Req(prompt, null, 4)); DriveUntilIdle(fix.Scheduler); soloBase = [.. (await h1.Completion).GeneratedTokenIds];
+            var h2 = fix.Scheduler.Submit(Req(prompt, good, 4)); DriveUntilIdle(fix.Scheduler); soloGood = [.. (await h2.Completion).GeneratedTokenIds];
+        }
+
+        using var mixed = new Fixture(totalBlocks: 256, usePrefixCache: false);
+        mixed.Model.FailAdapter = "bad";
+        mixed.Model.FailOnlyDecode = failOnlyDecode;
+        var hBase = mixed.Scheduler.Submit(Req(prompt, null, 4));
+        var hBad1 = mixed.Scheduler.Submit(Req(prompt, bad, 4));
+        var hGood = mixed.Scheduler.Submit(Req(prompt, good, 4));
+        var hBad2 = mixed.Scheduler.Submit(Req(prompt, bad, 4));
+        DriveUntilIdle(mixed.Scheduler);
+
+        Assert.Equal(soloBase, (await hBase.Completion).GeneratedTokenIds);
+        Assert.Equal(soloGood, (await hGood.Completion).GeneratedTokenIds);
+        var e1 = await Assert.ThrowsAsync<InvalidOperationException>(() => hBad1.Completion);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => hBad2.Completion);
+        Assert.Contains("bad", e1.Message);
+        Assert.True(mixed.Scheduler.IsIdle);
+    }
+
+    /// <summary>A model whose batched forward cannot carry an adapter refuses it at Submit, before it is queued; a base request beside it is unaffected.</summary>
+    [Fact]
+    public async Task AnAdapterTheBatchedForwardCannotCarry_IsRefusedAtSubmit_AndNeverJoinsABatch()
+    {
+        using var fix = new Fixture(totalBlocks: 256, usePrefixCache: false);
+        fix.Model.RefuseBatchedAdapter = "nope";
+        using var nope = new DotLLM.Core.Lora.LoraAdapter("nope", 1, 1f, ["q_proj"]);
+        var prompt = MakePrompt(seed: 6, count: 16);
+        var hBase = fix.Scheduler.Submit(Req(prompt, null, 3));
+        Assert.Throws<DotLLM.Core.Lora.LoraNotSupportedException>(() => fix.Scheduler.Submit(Req(prompt, nope, 3)));
+        DriveUntilIdle(fix.Scheduler);
+        Assert.Equal(3, (await hBase.Completion).GeneratedTokenIds.ToArray().Length);
+        Assert.All(fix.Model.AdaptersSeen, a => Assert.Null(a));   // nothing of the refused adapter ever reached a forward
+    }
+
     private static void DriveUntilIdle(IBatchScheduler scheduler, int maxIterations = 2000)
     {
         for (int i = 0; i < maxIterations; i++)
@@ -297,8 +354,21 @@ public sealed class PrefixCachedSchedulerTests
         public bool SupportsRuntimeLora => true;
         public List<DotLLM.Core.Lora.ILoraAdapter?> AdaptersSeen { get; } = [];
 
+        /// <summary>Name of an adapter whose forward throws (when <see cref="FailOnlyDecode"/> is set, only for single-token forwards: the decode step).</summary>
+        public string? FailAdapter { get; set; }
+        public bool FailOnlyDecode { get; set; }
+        /// <summary>Name of an adapter whose BATCHED forward cannot be carried: refused at Submit by <see cref="RequireBatchedAdapterAcceptable"/>.</summary>
+        public string? RefuseBatchedAdapter { get; set; }
+        public void RequireBatchedAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
+        {
+            if (adapter.Name == RefuseBatchedAdapter)
+                throw new DotLLM.Core.Lora.LoraNotSupportedException($"mock: the batched forward cannot carry adapter '{adapter.Name}'.");
+        }
+
         public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
         {
+            if (adapter is not null && adapter.Name == FailAdapter && (!FailOnlyDecode || tokenIds.Length == 1))
+                throw new InvalidOperationException($"mock: adapter '{adapter.Name}' fails");
             AdaptersSeen.Add(adapter);
             return Forward(tokenIds, positions, deviceId, kvCache);
         }
