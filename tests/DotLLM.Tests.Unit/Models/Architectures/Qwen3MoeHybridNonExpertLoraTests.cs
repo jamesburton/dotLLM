@@ -221,8 +221,8 @@ public sealed unsafe class Qwen3MoeHybridNonExpertLoraTests
     }
 
     [Theory]
-    [InlineData("mlp.gate", 0, 32, 4)]                       // the router: no hook
-    [InlineData("mlp.shared_expert_gate", 0, 32, 1)]         // the sigmoid shared-expert gate vector: no hook
+    [InlineData("mlp.gate", 0, 32, 5)]                       // the router with a wrong width (#2131: hooked, shape-checked)
+    [InlineData("mlp.shared_expert_gate", 0, 32, 2)]         // the shared gate vector with a wrong width (#2131)
     [InlineData("gate_proj", 0, 32, 48)]                     // a bare dense FFN name: this architecture has no dense FFN
     [InlineData("ssm_alpha_proj", 0, 32, 3)]                 // an unknown name
     [InlineData("q_proj", 0, 32, 96)]                        // an attention site on a GDN layer
@@ -253,10 +253,10 @@ public sealed unsafe class Qwen3MoeHybridNonExpertLoraTests
         using var fx = Fx.Build(5);
         using var model = NewModel(fx);
         using var adapter = Fx.BuildAdapter("mixed", [(0, "in_proj_qkv"), (2, "q_proj")], 2, 4f);
-        var (i, o) = (Fx.Hidden, 4);
-        adapter.AddLayerWeights(1, "mlp.gate", new LoraLayerWeights(LoraAdapter.AllocAligned(o * 2L), LoraAdapter.AllocAligned(2L * i), i, o));
+        var (i, o) = (Fx.Hidden, 48);
+        adapter.AddLayerWeights(1, "gate_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(o * 2L), LoraAdapter.AllocAligned(2L * i), i, o));
         var ex = Assert.Throws<LoraNotSupportedException>(() => model.Forward(Tok, Pos, -1, null, adapter));
-        Assert.Contains("layer 1 'mlp.gate'", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("layer 1 'gate_proj'", ex.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("layer 0 'in_proj_qkv'", ex.Message, StringComparison.Ordinal);   // the supported sites are not blamed
     }
 

@@ -44,6 +44,7 @@ public static class LoraAdmission
     {
         if (adapter is null || model is null) return;
         if (!model.SupportsRuntimeLora) throw new LoraNotSupportedException(model.GetType());
+        LoraDora.RequireSupported(model, adapter);   // DoRA is not additive: a model that does not apply the per-output scale refuses it (#2171)
         model.RequireAdapterAcceptable(adapter);   // per-adapter sites / shapes: an adapter the model cannot apply WHOLE is refused here, before prefill
     }
 }
