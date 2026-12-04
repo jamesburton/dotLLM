@@ -310,17 +310,20 @@ public sealed class ServerState : IDisposable
     /// <param name="promptIds">The encoded prompt.</param>
     /// <param name="options">The resolved inference options.</param>
     /// <param name="modelId">The model the scheduler belongs to, named in the 503 when a swap disposed it first (#2116).</param>
-    /// <param name="adapter">The request's resolved LoRA adapter, carried on every forward of the scheduled sequence (#2143), or null.</param>
+    /// <param name="adapterLease">The handler's lease on the request's LoRA adapter, or null (#2143). The adapter is carried on every forward of the
+    /// scheduled sequence; the scheduler takes its own lease from this one when the stream submits (the handler must still hold it then, as it does
+    /// for the whole stream) and releases that one on its own thread when it retires the sequence.</param>
     /// <returns>A token source, started by the endpoint's stream writer.</returns>
     internal static Func<CancellationToken, IAsyncEnumerable<GenerationToken>> SchedulerStream(
         ServerState state, ContinuousBatchSchedulerService scheduler, HttpContext httpContext, int[] promptIds, InferenceOptions options, string? modelId = null,
-        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
+        DotLLM.Core.Lora.LoraAdapterLease? adapterLease = null)
     {
         var request = new InferenceRequest
         {
             TokenIds = promptIds,
             Options = options,
-            Adapter = adapter,   // the request's own adapter rides the scheduler (#2143)
+            Adapter = adapterLease?.Adapter,   // the request's own adapter rides the scheduler (#2143)
+            AdapterLease = adapterLease,
             ApiKey = httpContext.Items.TryGetValue(RateLimitMiddleware.ApiKeyItemKey, out var k) ? k as string : null,
         };
         return ct => TrackedAsync(state, scheduler.StreamAsync(request, ct), modelId, ct);

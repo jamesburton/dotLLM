@@ -240,10 +240,10 @@ public static class ChatCompletionEndpoint
         {
             if (request.Stream)
                 await HandleStreamingAsync(request, state, httpContext, prompt, options,
-                    requestId, modelId, tools, effectiveToolParser, adapter, plan, ct, forcedToolCall, keepAlive, chunkCache);
+                    requestId, modelId, tools, effectiveToolParser, adapterLease, plan, ct, forcedToolCall, keepAlive, chunkCache);
             else
                 await HandleNonStreamingAsync(request, state, view.Tokenizer!, httpContext, prompt, options,
-                    requestId, modelId, tools, effectiveToolParser, adapter, plan, ct, chunkCache);
+                    requestId, modelId, tools, effectiveToolParser, adapterLease, plan, ct, chunkCache);
         }
         finally
         {
@@ -319,11 +319,12 @@ public static class ChatCompletionEndpoint
         string requestId, string modelId,
         ToolDefinition[]? tools,
         IToolCallParser? toolParser,
-        DotLLM.Core.Lora.ILoraAdapter? adapter,
+        DotLLM.Core.Lora.LoraAdapterLease? adapterLease,
         ReasoningPlan plan,
         CancellationToken ct,
         ChunkCacheExchange? chunkCache = null)
     {
+        var adapter = adapterLease?.Adapter;   // the handler holds the lease past this method; a scheduled sequence takes its own (#2143)
         int choiceCount = request.ChoiceCount;
         var results = new InferenceResponse[choiceCount];
 
@@ -346,6 +347,7 @@ public static class ChatCompletionEndpoint
                     TokenIds = promptIds,
                     Options = SeedForChoice(options, i),
                     Adapter = adapter,
+                    AdapterLease = adapterLease,   // the scheduler shares it at Submit and releases its share on its own thread (#2143)
                 }, ct, modelId);
             }
             // All n submitted before awaiting any: the scheduler batches concurrent sequences into
@@ -526,13 +528,14 @@ public static class ChatCompletionEndpoint
         string requestId, string modelId,
         ToolDefinition[]? tools,
         IToolCallParser? toolParser,
-        DotLLM.Core.Lora.ILoraAdapter? adapter,
+        DotLLM.Core.Lora.LoraAdapterLease? adapterLease,
         ReasoningPlan plan,
         CancellationToken ct,
         bool forcedToolCall,
         SseKeepAlive? keepAlive,
         ChunkCacheExchange? chunkCache = null)
     {
+        var adapter = adapterLease?.Adapter;   // the handler holds the lease past this method; a scheduled sequence takes its own (#2143)
         // (#1266) Same routing as the non-streaming path: on the scheduler, with no gate or model lease.
         // (#2116) Bound to the admitted model's scheduler under the gate (re-activating it if a swap replaced it).
         var binding = !options.Logprobs && options.Images is null
@@ -542,7 +545,7 @@ public static class ChatCompletionEndpoint
         {
             await WriteChatStreamAsync(
                 request, httpContext,
-                ServerState.SchedulerStream(state, binding.Scheduler, httpContext, binding.Tokenizer.Encode(prompt), options, modelId, adapter),
+                ServerState.SchedulerStream(state, binding.Scheduler, httpContext, binding.Tokenizer.Encode(prompt), options, modelId, adapterLease),
                 ServerState.WithoutGate,
                 requestId, modelId, tools, toolParser, plan, ct, forcedToolCall,
                 keepAlive, state.DescribeWait, state.KeepAliveInterval, chunkCache);

@@ -120,8 +120,23 @@ public sealed class LoraAdapterRegistry : ILoraAdapterRegistry
         {
             if (!_adapters.TryGetValue(name, out var slot) || slot.Unloaded) return null;
             slot.Leases++;
-            return new LoraAdapterLease(slot.Adapter, () => Release(slot));
+            return NewLease(slot);
         }
+    }
+
+    // Every lease, shared or acquired, is one count on the slot: LeaseCount reports them all, and the last one released disposes the adapter.
+    private LoraAdapterLease NewLease(Slot slot) => new(slot.Adapter, () => Release(slot), () => Share(slot));
+
+    /// <summary><see cref="LoraAdapterLease.Share"/>: one more count on <paramref name="slot"/>, under the lease lock, even after the name was unloaded.</summary>
+    private LoraAdapterLease Share(Slot slot)
+    {
+        lock (_leaseLock)
+        {
+            // Only reachable through a lease that was held when Share was called; Disposed means every lease raced to release first.
+            if (slot.Disposed) throw new ObjectDisposedException(slot.Adapter.Name, "The adapter was already disposed: its last lease was released.");
+            slot.Leases++;
+        }
+        return NewLease(slot);
     }
 
     /// <summary>Leases currently held on the adapter loaded as <paramref name="name"/> (0 when it is not loaded). Diagnostics and tests.</summary>

@@ -294,6 +294,31 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
     internal ISchedulerRequest Submit(InferenceRequest request, CancellationToken cancellationToken, ChannelWriter<GenerationToken>? stream)
     {
         ArgumentNullException.ThrowIfNull(request);
+
+        // #2143: the scheduler's OWN lease on the request's adapter, taken first (while the caller's lease is held, as the caller must) so
+        // every refusal below releases it, and released only by this scheduler, on its thread, when it retires the sequence.
+        DotLLM.Core.Lora.LoraAdapterLease? lease = null;
+        if (request.AdapterLease is { } callerLease)
+        {
+            if (request.Adapter is not null && !ReferenceEquals(request.Adapter, callerLease.Adapter))
+                throw new ArgumentException("InferenceRequest.Adapter must be null or the adapter of InferenceRequest.AdapterLease.", nameof(request));
+            lease = callerLease.Share();
+            if (request.Adapter is null) request = request with { Adapter = callerLease.Adapter };
+        }
+        try
+        {
+            return SubmitCore(request, cancellationToken, stream, lease);
+        }
+        catch
+        {
+            lease?.Dispose();   // refused: nothing was queued, so nothing else will release it
+            throw;
+        }
+    }
+
+    private SchedulerRequest SubmitCore(InferenceRequest request, CancellationToken cancellationToken, ChannelWriter<GenerationToken>? stream,
+        DotLLM.Core.Lora.LoraAdapterLease? lease)
+    {
         if (_disposed) throw new ObjectDisposedException(nameof(ContinuousBatchScheduler));
 
         // Validate prompt non-empty (mirrors TextGenerator guard but throws here — scheduler
@@ -388,6 +413,8 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 var s = (SchedulerRequest)state!;
                 // We cannot safely free the KV-cache here — the scheduler thread may be in the
                 // middle of decoding this sequence. Mark for cancellation; Step() will collect it.
+                // Nor release the adapter lease (#2143): the sweep does, on the scheduler thread, after the last forward.
+                s.CancelRequested = true;
                 s.State = SequenceState.Cancelled;
                 s.Cancel();
             }, seq);
@@ -398,8 +425,15 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         // submissionOrder as the final FIFO tie-break. Fairness state is computed under _queueLock.
         lock (_queueLock)
         {
+            // Dispose sets _disposed before it drains the queue under this lock: a request enqueued after that drain would never be retired.
+            if (_disposed)
+            {
+                seq.CancellationRegistration.Dispose();
+                throw new ObjectDisposedException(nameof(ContinuousBatchScheduler));
+            }
             if (_options.EnableFairness)
                 seq.FairnessTag = ComputeFairnessStartTag(request.ApiKey, cost: promptIds.Length + maxTokens);
+            if (lease is not null) seq.TakeAdapterLease(lease);
             _pendingQueue.Enqueue(seq, (-(int)request.Priority, seq.FairnessTag, seq.SubmissionOrder));
         }
         return seq;
@@ -497,9 +531,10 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         for (int i = _active.Count - 1; i >= 0; i--)
         {
             var s = _active[i];
-            if (s.State == SequenceState.Cancelled)
+            if (s.State == SequenceState.Cancelled || s.CancelRequested)
             {
-                ReleaseKvCache(s);
+                s.State = SequenceState.Cancelled;
+                RetireSequence(s);
                 _active.RemoveAt(i);
                 didWork = true;
             }
@@ -536,9 +571,10 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             }
 
             // Cancelled while queued — drop without admission.
-            if (head.State == SequenceState.Cancelled)
+            if (head.State == SequenceState.Cancelled || head.CancelRequested)
             {
                 lock (_queueLock) { _pendingQueue.TryDequeue(out _, out _); }
+                RetireSequence(head);   // #2143: retired here, on the scheduler thread (a preempted one may still hold recurrent state; its lease goes too)
                 continue;
             }
 
@@ -613,13 +649,13 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             catch (OperationCanceledException)
             {
                 seq.State = SequenceState.Cancelled;
-                ReleaseKvCache(seq);
+                RetireSequence(seq);
                 seq.Cancel();
             }
             catch (Exception ex)
             {
                 seq.State = SequenceState.Completed;
-                ReleaseKvCache(seq);
+                RetireSequence(seq);
                 seq.Fail(ex);
             }
         }
@@ -852,14 +888,14 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             catch (OperationCanceledException)
             {
                 seq.State = SequenceState.Cancelled;
-                ReleaseKvCache(seq);
+                RetireSequence(seq);
                 seq.Cancel();
                 _active.Remove(seq);
             }
             catch (Exception ex)
             {
                 seq.State = SequenceState.Completed;
-                ReleaseKvCache(seq);
+                RetireSequence(seq);
                 seq.Fail(ex);
                 _active.Remove(seq);
             }
@@ -943,14 +979,14 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             catch (OperationCanceledException)
             {
                 seq.State = SequenceState.Cancelled;
-                ReleaseKvCache(seq);
+                RetireSequence(seq);
                 seq.Cancel();
                 _active.Remove(seq);
             }
             catch (Exception ex)
             {
                 seq.State = SequenceState.Completed;
-                ReleaseKvCache(seq);
+                RetireSequence(seq);
                 seq.Fail(ex);
                 _active.Remove(seq);
             }
@@ -965,7 +1001,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
     /// <summary>Releases one sequence's KV and ends it as cancelled (a cancellation) or failed (anything else).</summary>
     private void FailOneSequence(SchedulerRequest seq, Exception ex, bool removeFromActive)
     {
-        ReleaseKvCache(seq);
+        RetireSequence(seq);
         if (ex is OperationCanceledException)
         {
             seq.State = SequenceState.Cancelled;
@@ -984,7 +1020,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         for (int j = 0; j < readyCount; j++)
         {
             var seq = _decodeReady[j];
-            ReleaseKvCache(seq);
+            RetireSequence(seq);
             if (ex is null)
             {
                 seq.State = SequenceState.Cancelled;
@@ -1016,14 +1052,14 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         catch (OperationCanceledException)
         {
             seq.State = SequenceState.Cancelled;
-            ReleaseKvCache(seq);
+            RetireSequence(seq);
             seq.Cancel();
             _active.Remove(seq);
         }
         catch (Exception ex)
         {
             seq.State = SequenceState.Completed;
-            ReleaseKvCache(seq);
+            RetireSequence(seq);
             seq.Fail(ex);
             _active.Remove(seq);
         }
@@ -1369,13 +1405,13 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 catch (OperationCanceledException)
                 {
                     seq.State = SequenceState.Cancelled;
-                    ReleaseKvCache(seq);
+                    RetireSequence(seq);
                     seq.Cancel();
                 }
                 catch (Exception ex)
                 {
                     seq.State = SequenceState.Completed;
-                    ReleaseKvCache(seq);
+                    RetireSequence(seq);
                     seq.Fail(ex);
                 }
                 finally
@@ -1411,7 +1447,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 catch (OperationCanceledException)
                 {
                     seq.State = SequenceState.Cancelled;
-                    ReleaseKvCache(seq);
+                    RetireSequence(seq);
                     seq.Cancel();
                     posOff += p.ForwardLen;
                     continue;
@@ -1419,7 +1455,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 catch (Exception ex)
                 {
                     seq.State = SequenceState.Completed;
-                    ReleaseKvCache(seq);
+                    RetireSequence(seq);
                     seq.Fail(ex);
                     posOff += p.ForwardLen;
                     continue;
@@ -1437,13 +1473,13 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 catch (OperationCanceledException)
                 {
                     seq.State = SequenceState.Cancelled;
-                    ReleaseKvCache(seq);
+                    RetireSequence(seq);
                     seq.Cancel();
                 }
                 catch (Exception ex)
                 {
                     seq.State = SequenceState.Completed;
-                    ReleaseKvCache(seq);
+                    RetireSequence(seq);
                     seq.Fail(ex);
                 }
                 finally { logits.Dispose(); }
@@ -1513,7 +1549,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         for (int i = 0; i < _prefillReady.Count; i++)
         {
             var seq = _prefillReady[i].Seq;
-            ReleaseKvCache(seq);
+            RetireSequence(seq);
             if (ex is null)
             {
                 seq.State = SequenceState.Cancelled;
@@ -1951,7 +1987,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             timings.PrefillTimeMs + timings.DecodeTimeMs, seq.FinishReason.ToString());
 
         EmitFinalStreamToken(seq, response);
-        ReleaseKvCache(seq);
+        RetireSequence(seq);
         seq.CancellationRegistration.Dispose();
         seq.Complete(response);
     }
@@ -2007,6 +2043,17 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             DecodeTokenCount = decodeSteps,
             KvCacheBytes = kvBytes,
         };
+    }
+
+    /// <summary>
+    /// Retires a sequence that leaves this scheduler for good (completed, failed, cancelled, or the scheduler disposed): frees its KV-cache and
+    /// recurrent state, then releases its adapter lease (#2143). Always on the scheduler's thread, after the sequence's last forward. Not used
+    /// for preemption (the sequence keeps its lease and resumes) or a prefill/decode handoff (the lease moves with the sequence).
+    /// </summary>
+    private void RetireSequence(SchedulerRequest seq)
+    {
+        try { ReleaseKvCache(seq); }
+        finally { seq.ReleaseAdapterLease(); }
     }
 
     private void ReleaseKvCache(SchedulerRequest seq)
@@ -2070,7 +2117,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         // Cancel everything in flight.
         foreach (var active in _active)
         {
-            ReleaseKvCache(active);
+            RetireSequence(active);
             active.Cancel();
             active.CancellationRegistration.Dispose();
         }
@@ -2085,6 +2132,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         {
             while (_pendingQueue.TryDequeue(out var pending, out _))
             {
+                pending.ReleaseAdapterLease();   // #2143: queued, so no forward is running with it
                 pending.Cancel();
                 pending.CancellationRegistration.Dispose();
             }

@@ -99,7 +99,7 @@ public static class CompletionEndpoint
         {
             // (#1266) Same routing as the non-streaming path: on the scheduler, with no gate or model lease.
             await WriteCompletionStreamAsync(httpContext,
-                ServerState.SchedulerStream(state, streamBinding.Scheduler, httpContext, streamBinding.Tokenizer.Encode(request.Prompt), options, modelId, adapter),
+                ServerState.SchedulerStream(state, streamBinding.Scheduler, httpContext, streamBinding.Tokenizer.Encode(request.Prompt), options, modelId, adapterLease),
                 ServerState.WithoutGate,
                 requestId, modelId, request.WantsUsageChunk, ct, state.KeepAliveInterval);
         }
@@ -117,16 +117,17 @@ public static class CompletionEndpoint
         }
         else
             await HandleNonStreamingAsync(state, httpContext, request.Prompt, options,
-                requestId, modelId, adapter, ct);
+                requestId, modelId, adapterLease, ct);
     }
 
     private static async Task HandleNonStreamingAsync(
         ServerState state, HttpContext httpContext,
         string prompt, DotLLM.Core.Configuration.InferenceOptions options,
         string requestId, string modelId,
-        DotLLM.Core.Lora.ILoraAdapter? adapter,
+        DotLLM.Core.Lora.LoraAdapterLease? adapterLease,
         CancellationToken ct)
     {
+        var adapter = adapterLease?.Adapter;   // the handler holds the lease past this method; a scheduled sequence takes its own (#2143)
         InferenceResponse? result = null;
 
         // Route through the continuous-batch scheduler when it's the right shape for it: no logprobs capture (scheduler doesn't surface per-token logprobs yet);
@@ -143,6 +144,7 @@ public static class CompletionEndpoint
                 TokenIds = promptIds,
                 Options = options,
                 Adapter = adapter,   // #2143
+                AdapterLease = adapterLease,   // the scheduler shares it at Submit and releases its share on its own thread
                 // Carry the resolved API key (stashed by RateLimitMiddleware) for the scheduler's
                 // per-key admission fairness; null when rate limiting / key resolution is off.
                 ApiKey = httpContext.Items.TryGetValue(RateLimitMiddleware.ApiKeyItemKey, out var k)
