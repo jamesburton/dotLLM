@@ -34,7 +34,7 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
     public bool SupportsSpeculativeVerifyWithAdapter => true;
 
     /// <inheritdoc/>
-    /// <remarks>Every site and shape is validated up front (#2143), so a scheduler or server refuses an unappliable adapter at admission instead of failing the batch it joins.</remarks>
+    /// <remarks>Whole-adapter admission before any prefill (#2167, #2143): every entry must be a site this model applies, on the right layer kind, with the base projection's shape, so a scheduler or server refuses an unappliable adapter at admission instead of failing the batch it joins.</remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         try { Lfm2Lora.Validate(adapter, Config); }
