@@ -27,13 +27,41 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
     /// #2219: every site the Qwen3.5 MoE hybrid staged (GDN, attention, shared expert, packed routed-expert groups) is looked up by a prefill + decode forward (red arm
     /// inside <c>VulkanLoraReadTracking</c>).
     /// </summary>
-    [SkippableFact]
-    public void EveryStagedSite_IsReadByTheForward()
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EveryStagedSite_IsReadByTheForward(bool dropGateVectorApply)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f);
-        DotLLM.Tests.Unit.Vulkan.Lora.VulkanLoraReadTracking.Run(() => Gpu(fx, spv, adapter, decode: true), _out.WriteLine);
+        // Every site incl. routing (router + shared-expert gate vector), so the gate-vector path (probed with the non-counting Has, applied through Get) is covered.
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true).Concat(Fx.RoutingSites()).Distinct(), rank: 2, alpha: 4f, amplitude: 0.1f);
+        if (dropGateVectorApply)
+        {
+            // Red arm for M1 (#2219 review): the decomposed gate path is chosen but its apply is dropped. With a counting probe this stayed green; now the check must name the site.
+            var ex = Record.Exception(() => RunTracked(fx, spv, adapter, VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.SkipGateVectorApply));
+            _out.WriteLine($"SkipGateVectorApply mutant: {ex?.Message ?? "no failure (SURVIVED)"}");
+            Assert.True(ex is not null && ex.Message.Contains(Qwen3MoeHybridLora.SharedGateVectorSite), "dropping the gate-vector apply was not caught by the read check");
+            return;
+        }
+        RunTracked(fx, spv, adapter, VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.None);
+    }
+
+    private void RunTracked(Fx fx, string spv, ILoraAdapter adapter, VulkanQwen3MoeHybridTransformerModel.LoraMutantVk mutant)
+    {
+        using var tracker = new DotLLM.Tests.Unit.Vulkan.Lora.VulkanLoraReadTracking(_out.WriteLine);
+        {
+            using var device = VulkanDevice.Create();
+            using var m = Build(fx, device, spv);
+            m.LoraTmpBf16Override = false;
+            m.LoraMut = mutant;
+            using var kv = m.CreateKvCache(Fx.MaxSeqLen);
+            using (m.Forward(Tok, Pos, -1, kv, adapter)) { }
+            tracker.Check("prefill");
+            using (m.Forward([5], [Tok.Length], -1, kv, adapter)) { }   // seqLen == 1 decode (the fused single-command-buffer path)
+            tracker.Check("decode");
+        }
+        tracker.AssertRedArm();
     }
 
     // F16 factor narrowing moves the logits in proportion to the adapter's effect (calibrated CPU-side over 36 draws: median 0.1-0.3% of the effect, the draws used here at 0.16-0.30%), so the

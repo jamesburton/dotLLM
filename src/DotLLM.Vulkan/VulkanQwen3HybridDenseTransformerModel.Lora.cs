@@ -127,6 +127,36 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     /// <summary>This host's uploader contract (#2215): every admitted site is staged; nothing is applied elsewhere.</summary>
     internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanQwen3HybridDenseTransformerModel));
 
+    /// <summary>
+    /// The per-site half of admission, device-free (#2219, so a CPU test pins the typed refusals): every entry must be region-free, on a layer of the model, a site of that
+    /// layer's kind (<paramref name="siteShape"/> returns null otherwise) with the base projection's shape, and a declared site name. Every refusal is a
+    /// <see cref="LoraNotSupportedException"/> naming the adapter and the site.
+    /// </summary>
+    /// <param name="adapter">The adapter.</param>
+    /// <param name="kinds">Per-layer kind (Gated DeltaNet or full attention).</param>
+    /// <param name="siteShape">(layer, site, isGdnLayer) to the base projection's (input, output) dims, or null when the layer has no such site.</param>
+    internal static void ValidateLoraSites(ILoraAdapter adapter, IReadOnlyList<HybridLayerKind> kinds, Func<int, string, bool, (int In, int Out)?> siteShape)
+    {
+        var entries = adapter.EnumerateWeights()
+            ?? throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
+        foreach (var (layer, proj, region, w) in entries)
+        {
+            if (region != LoraRegion.Any)
+                throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': region-scoped entries ('{proj}', {region}) are not supported by the Qwen3.5 hybrid.");
+            if ((uint)layer >= (uint)kinds.Count)
+                throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' targets layer {layer}; the model has {kinds.Count} layers.");
+            bool gdn = kinds[layer] == HybridLayerKind.GatedDeltaNet;
+            var shape = siteShape(layer, proj, gdn)
+                ?? throw new LoraNotSupportedException(
+                    $"LoRA adapter '{adapter.Name}': '{proj}' is not an adaptable site on layer {layer} ({(gdn ? "Gated DeltaNet" : "full attention")}) of the Qwen3.5 hybrid.");
+            if (w.InputDim != shape.In || w.OutputDim != shape.Out)
+                throw new LoraNotSupportedException(
+                    $"LoRA adapter '{adapter.Name}' layer {layer} '{proj}' is {w.InputDim}x{w.OutputDim}; the base projection is {shape.In}x{shape.Out}.");
+            if (!IsVulkanLoraSiteName(proj))   // #2215: an admitted site must be a declared site name (the uploader contract test relies on it)
+                throw new InvalidOperationException($"{nameof(VulkanQwen3HybridDenseTransformerModel)} admitted LoRA site '{proj}', which is missing from {nameof(VulkanLoraSiteNames)}.");
+        }
+    }
+
     /// <summary>Whole-adapter admission; every refusal is a <see cref="LoraNotSupportedException"/> naming the site (#2219: was NotSupportedException / ArgumentException).</summary>
     internal void ValidateLoraAdapter(ILoraAdapter adapter)
     {
@@ -135,18 +165,11 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         if (adapter.Rank > MaxLoraRank)
             throw new LoraNotSupportedException($"Vulkan Qwen3.5 hybrid LoRA supports rank <= {MaxLoraRank}; adapter '{adapter.Name}' has rank {adapter.Rank}.");
         LoraKernel(FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()));   // missing shaders / a bad DOTLLM_VK_LORA_FACTORS surface now, not mid-batch
-        var entries = adapter.EnumerateWeights()
-            ?? throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
         var kinds = _layout.LayerKind;
-        foreach (var (layer, proj, region, w) in entries)
+        ValidateLoraSites(adapter, kinds, (layer, proj, gdn) =>
         {
-            if (region != LoraRegion.Any)
-                throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': region-scoped entries ('{proj}', {region}) are not supported by the Qwen3.5 hybrid.");
-            if ((uint)layer >= (uint)kinds.Length)
-                throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' targets layer {layer}; the model has {kinds.Length} layers.");
             ref readonly var lb = ref _weights.Layers[layer];
-            bool gdn = kinds[layer] == HybridLayerKind.GatedDeltaNet;
-            (int inDim, int outDim) = proj switch
+            return proj switch
             {
                 "in_proj_qkv" when gdn => (lb.Gdn!.Value.QkvInputDim, lb.Gdn.Value.QkvOutputDim),
                 "in_proj_z" when gdn => (lb.Gdn!.Value.GateInputDim, lb.Gdn.Value.GateOutputDim),
@@ -160,15 +183,9 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
                 "gate_proj" => (lb.Ffn.GateInputDim, lb.Ffn.GateOutputDim),
                 "up_proj" => (lb.Ffn.UpInputDim, lb.Ffn.UpOutputDim),
                 "down_proj" => (lb.Ffn.DownInputDim, lb.Ffn.DownOutputDim),
-                _ => throw new LoraNotSupportedException(
-                    $"LoRA adapter '{adapter.Name}': '{proj}' is not an adaptable site on layer {layer} ({(gdn ? "Gated DeltaNet" : "full attention")}) of the Qwen3.5 hybrid."),
+                _ => ((int, int)?)null,
             };
-            if (w.InputDim != inDim || w.OutputDim != outDim)
-                throw new LoraNotSupportedException(
-                    $"LoRA adapter '{adapter.Name}' layer {layer} '{proj}' is {w.InputDim}x{w.OutputDim}; the base projection is {inDim}x{outDim}.");
-            if (!IsVulkanLoraSiteName(proj))   // #2215: an admitted site must be a declared site name (the uploader contract test relies on it)
-                throw new InvalidOperationException($"{nameof(VulkanQwen3HybridDenseTransformerModel)} admitted LoRA site '{proj}', which is missing from {nameof(VulkanLoraSiteNames)}.");
-        }
+        });
         _loraValidated = adapter;
     }
 

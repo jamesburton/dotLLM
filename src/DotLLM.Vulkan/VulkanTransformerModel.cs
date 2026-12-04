@@ -6826,7 +6826,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         int rope = mlaW.QkRopeHeadDim;
         int cDim = kvLora + rope;
         int qkHead = mlaW.QkHeadDim;
-        if (_currentLora?.Get(layer, "kv_b_proj") is not null)
+        if (_currentLora?.Has(layer, "kv_b_proj") == true)   // #2219: a non-counting probe (a refusal, never an apply)
             throw new NotSupportedException(
                 "A LoRA adapter targeting kv_b_proj cannot run on the absorbed MLA path (kv_b is never materialised); "
                 + "set DOTLLM_VK_MLA_LEGACY=1 to use the expanded path.");

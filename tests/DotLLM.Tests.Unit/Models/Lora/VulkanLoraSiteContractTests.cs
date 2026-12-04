@@ -106,6 +106,9 @@ public sealed class VulkanLoraSiteContractTests
         Assert.True(delegates.Length == 0, $"SiteContract has delegate members ({string.Join(", ", delegates)}): they break cache-key equality");
         Assert.Equal(new VulkanLoraAdapter.SiteContract("h", true), new VulkanLoraAdapter.SiteContract("h", true));
         Assert.Equal(new VulkanLoraAdapter.SiteContract("h", true).GetHashCode(), new VulkanLoraAdapter.SiteContract("h", true).GetHashCode());
+        // The cache key ignores only the host label: two hosts' contracts with the same staging fields share one upload; PackExperts separates them.
+        Assert.Equal(VulkanLoraAdapterCache.KeyOf(new("HostA", true)), VulkanLoraAdapterCache.KeyOf(new("HostB", true)));
+        Assert.NotEqual(VulkanLoraAdapterCache.KeyOf(new("HostA", true)), VulkanLoraAdapterCache.KeyOf(new("HostA", false)));
     }
 
     /// <summary>
@@ -119,6 +122,9 @@ public sealed class VulkanLoraSiteContractTests
         using var src = new LoraAdapter("t", rank: 2, alpha: 2f, targetModules: ["q_proj"]);
         var a = VulkanLoraAdapter.ForReadTrackingTest(src, [(0, "q_proj"), (1, "o_proj")], [(1, "up_proj")]);
         a.TrackReads();
+        Assert.True(a.Has(1, "o_proj"));   // a path-selection probe (M1): never counts as a read
+        Assert.False(a.Has(1, "q_proj"));
+        Assert.Equal(3, a.UnreadKeys().Count);
         _ = a.Get(0, "q_proj");
         _ = a.GetExperts(1, "up_proj");
         Assert.Equal([(1, "o_proj")], a.UnreadKeys());
@@ -136,6 +142,40 @@ public sealed class VulkanLoraSiteContractTests
         var b2 = VulkanLoraAdapter.ForReadTrackingTest(src, [(0, "q_proj")], []);
         b2.Dispose();
         Assert.Empty(b2.StagedKeys);
+    }
+
+    /// <summary>
+    /// #2219 (L4): the Qwen3.5 dense hybrid's per-site admission refuses with a typed <see cref="LoraNotSupportedException"/> naming the site, device-free. Before #2219 the
+    /// same refusals were <c>NotSupportedException</c> / <c>ArgumentException</c>, which the server did not map to a 400 with the LoRA code. Two layers: 0 Gated DeltaNet, 1 full
+    /// attention, hidden 8.
+    /// </summary>
+    [Theory]
+    [InlineData(5, "q_proj", 8, 16, "layer 5")]                 // layer outside the model
+    [InlineData(0, "q_proj", 8, 16, "'q_proj'")]                // attention site on a Gated DeltaNet layer
+    [InlineData(1, "in_proj_qkv", 8, 24, "'in_proj_qkv'")]      // GDN site on an attention layer
+    [InlineData(0, "not_a_site", 8, 8, "'not_a_site'")]         // unknown site
+    [InlineData(1, "o_proj", 8, 9, "o_proj")]                   // wrong factor shape
+    public void HybridDense_SiteRefusals_AreTypedAndNameTheSite(int layer, string proj, int inDim, int outDim, string named)
+    {
+        using var ad = new LoraAdapter("bad", rank: 2, alpha: 2f, targetModules: [proj]);
+        ad.AddLayerWeights(layer, proj, new LoraLayerWeights(LoraAdapter.AllocAligned((long)outDim * 2), LoraAdapter.AllocAligned(2L * inDim), inDim, outDim));
+        DotLLM.Core.Models.HybridLayerKind[] kinds = [DotLLM.Core.Models.HybridLayerKind.GatedDeltaNet, DotLLM.Core.Models.HybridLayerKind.Attention];
+        (int, int)? Shape(int l, string p, bool gdn) => p switch
+        {
+            "in_proj_qkv" when gdn => (8, 24),
+            "q_proj" when !gdn => (8, 16),
+            "o_proj" when !gdn => (16, 8),
+            _ => null,
+        };
+        var ex = Assert.Throws<LoraNotSupportedException>(() => VulkanQwen3HybridDenseTransformerModel.ValidateLoraSites(ad, kinds, Shape));
+        _out.WriteLine(ex.Message);
+        Assert.Contains(named, ex.Message);
+
+        // And a valid site of each kind is admitted (the refusals are not blanket).
+        using var ok = new LoraAdapter("ok", rank: 2, alpha: 2f, targetModules: ["in_proj_qkv", "q_proj"]);
+        ok.AddLayerWeights(0, "in_proj_qkv", new LoraLayerWeights(LoraAdapter.AllocAligned(24L * 2), LoraAdapter.AllocAligned(2L * 8), 8, 24));
+        ok.AddLayerWeights(1, "q_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(16L * 2), LoraAdapter.AllocAligned(2L * 8), 8, 16));
+        VulkanQwen3HybridDenseTransformerModel.ValidateLoraSites(ok, kinds, Shape);
     }
 
     [Fact]

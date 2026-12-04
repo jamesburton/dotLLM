@@ -59,6 +59,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         SkipRouting,
         /// <summary>Applies the router delta to the logits AFTER the top-k kernel consumed them (selection and weights ignore it).</summary>
         RouterAfterTopk,
+        /// <summary>Chooses the decomposed gate path for an adapted gate vector but drops its apply (#2219: the read-tracking check must catch it; the probe is non-counting).</summary>
+        SkipGateVectorApply,
     }
 
     internal LoraMutantVk LoraMut { get; set; }

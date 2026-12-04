@@ -52,7 +52,7 @@ public sealed class VulkanLoraForwardParityTests : IDisposable
         try { Directory.Delete(_scratch, recursive: true); } catch { /* best-effort */ }
     }
 
-    /// <summary>#2219: every site the dense host staged for the adapter is looked up by the forward (admitted, uploaded and APPLIED; red arm inside <see cref="VulkanLoraReadTracking"/>).</summary>
+    /// <summary>#2219: every site the dense host staged is read by the prefill AND, on its own, by a seqLen-1 decode forward (red arm: <see cref="VulkanLoraReadTracking.AssertRedArm"/>).</summary>
     [SkippableFact]
     public void EveryStagedSite_IsReadByTheForward()
     {
@@ -61,12 +61,17 @@ public sealed class VulkanLoraForwardParityTests : IDisposable
         WriteSyntheticFixture(fixturePath);
         var cfg = BuildConfig();
         using var adapter = BuildSyntheticAdapter(cfg, rank: 4, alpha: 16f, zeroFactors: false, seed: 7);
-        VulkanLoraReadTracking.Run(() =>
+        using var tracker = new VulkanLoraReadTracking(_out.WriteLine);
         {
             using var sf = SafetensorsFile.Open(fixturePath);
             using var model = VulkanTransformerModel.LoadFromSafetensors(sf, cfg, spvDir);
-            using ITensor logits = model.Forward([1, 2, 3], [0, 1, 2], deviceId: -1, kvCache: null, adapter: adapter);
-        }, _out.WriteLine);
+            using var kv = model.CreateKvCache(16);
+            using (model.Forward([1, 2, 3], [0, 1, 2], -1, kv, adapter)) { }
+            tracker.Check("prefill");
+            using (model.Forward([4], [3], -1, kv, adapter)) { }   // seqLen == 1: the decode path must apply every site on its own
+            tracker.Check("decode");
+        }
+        tracker.AssertRedArm();
     }
 
     [SkippableFact]

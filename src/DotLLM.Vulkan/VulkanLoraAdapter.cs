@@ -597,6 +597,12 @@ internal sealed class VulkanLoraAdapter : IDisposable
     }
 
     /// <summary>
+    /// True when the adapter staged factors for (<paramref name="layerIndex"/>, <paramref name="projName"/>), WITHOUT counting a read (#2219): for path selection only (a
+    /// fused path that cannot take a delta). The apply itself must go through <see cref="Get"/>, which the read-tracking test counts, so a probe can never stand in for an apply.
+    /// </summary>
+    public bool Has(int layerIndex, string projName) => _layers.ContainsKey((layerIndex, projName));
+
+    /// <summary>
     /// Looks up the device buffers for <paramref name="layerIndex"/> /
     /// <paramref name="projName"/>. Returns <c>null</c> when the adapter
     /// does not target that site (no LoRA delta to apply).
@@ -641,9 +647,12 @@ internal sealed class VulkanLoraAdapter : IDisposable
 internal sealed class VulkanLoraAdapterCache : IDisposable
 {
     private readonly VulkanDevice _device;
-    // Keyed on plain values only (#2219): the contract's PackExperts (the one field that changes what is staged), never the contract object or its host name, so the legacy
-    // packExperts overloads and a host's own contract resolve to ONE upload of an adapter.
-    private readonly ConcurrentDictionary<(ILoraAdapter, VulkanLoraAdapter.FactorFormat, bool PackExperts), VulkanLoraAdapter> _entries = new();
+    // Keyed on plain values only (#2219): the contract with its Host (a message label) blanked by KeyOf, so the legacy packExperts overloads and a host's own contract resolve
+    // to ONE upload of an adapter, and any future contract field that changes what is staged is part of the key automatically.
+    private readonly ConcurrentDictionary<(ILoraAdapter, VulkanLoraAdapter.FactorFormat, VulkanLoraAdapter.SiteContract), VulkanLoraAdapter> _entries = new();
+
+    /// <summary>The staging-relevant part of a contract: everything but the host label (#2219).</summary>
+    internal static VulkanLoraAdapter.SiteContract KeyOf(VulkanLoraAdapter.SiteContract contract) => contract with { Host = "" };
     private readonly object _uploadLock = new();
     private bool _disposed;
 
@@ -665,7 +674,7 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(contract);
-        var key = (adapter, format, contract.PackExperts);
+        var key = (adapter, format, KeyOf(contract));
         if (_entries.TryGetValue(key, out var existing)) return existing;
 
         // Serialise uploads — the upload path uses a transient ArrayPool

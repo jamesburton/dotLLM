@@ -83,8 +83,7 @@ public sealed unsafe class VulkanQwen3HybridDenseLoraBatchTests : IDisposable
     private static readonly int[] Tok = [3, 1, 4, 2];
     private static readonly int[] Pos = [0, 1, 2, 3];
 
-    /// <summary>Adapter A, none, adapter B and adapter A again in ONE batch, each with its own KV cache and GDN state, equal their own single-request forwards; A, B and base differ.</summary>
-    /// <summary>#2219: every site the Qwen3.5 dense hybrid staged (GDN, attention, FFN) is looked up by the forward (red arm inside <c>VulkanLoraReadTracking</c>).</summary>
+    /// <summary>#2219: every site the Qwen3.5 dense hybrid staged (GDN, attention, FFN) is read by the prefill AND, on its own, by a seqLen-1 decode forward (red arm: <c>VulkanLoraReadTracking.AssertRedArm</c>).</summary>
     [SkippableFact]
     public void EveryStagedSite_IsReadByTheForward()
     {
@@ -94,14 +93,19 @@ public sealed unsafe class VulkanQwen3HybridDenseLoraBatchTests : IDisposable
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
         using var device = VulkanDevice.Create();
         using var a = BuildAdapter(config, "a", 5);
-        DotLLM.Tests.Unit.Vulkan.Lora.VulkanLoraReadTracking.Run(() =>
+        using var tracker = new DotLLM.Tests.Unit.Vulkan.Lora.VulkanLoraReadTracking(_out.WriteLine);
         {
             using var m = VulkanQwen3HybridDenseTransformerModel.BuildFromGguf(device, gguf, config, spv);
             using var kv = m.CreateKvCache(16);
-            using var r = m.Forward(Tok, Pos, -1, kv, a);
-        }, _out.WriteLine);
+            using (m.Forward(Tok, Pos, -1, kv, a)) { }
+            tracker.Check("prefill");
+            using (m.Forward([5], [Tok.Length], -1, kv, a)) { }   // seqLen == 1 decode
+            tracker.Check("decode");
+        }
+        tracker.AssertRedArm();
     }
 
+    /// <summary>Adapter A, none, adapter B and adapter A again in ONE batch, each with its own KV cache and GDN state, equal their own single-request forwards; A, B and base differ.</summary>
     [SkippableFact]
     public void ForwardBatch_MixedAdapterAdapterNone_EachRequestGetsItsOwn()
     {
