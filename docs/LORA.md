@@ -411,6 +411,21 @@ into the base GEMM epilogue AFTER the delta stage, or applies it later, must ins
   (CUDA single-slot factors, the Vulkan per-adapter upload cache) at its own next forward or at its disposal, on its own thread (freeing from the releasing request's
   thread would race a forward on another adapter); the generator drops that adapter's recurrent prefix partition the same way, under its generation gate. The CLI owns
   its adapters outright (no registry, no unload) and disposes them in a `finally` after the last forward.
+  - **Sharing a lease.** `LoraAdapterLease.Share()` takes another, independent hold on the same adapter (counted by the registry under its lease lock); it works after
+    the name was unloaded (re-acquiring by name would not) and throws on a released lease. The continuous-batch scheduler uses it: `InferenceRequest.AdapterLease` is
+    the caller's lease, `Submit` shares it (and releases the share on a refusal), and the scheduler releases its share **on its own thread** when it retires the
+    sequence (completion, every failure path, the cancelled sweep, a queued cancel, `Dispose`), never in the cancellation callback: a cancelled request's task
+    completes while its sequence may still be inside a forward, and the handler's own lease is then gone. Preemption keeps the share; a prefill/decode handoff moves it
+    with the sequence.
+  - **Freed without waiting for the next adapter forward.** Every host that stages adapters (CUDA dense / CPU+GPU hybrid / Qwen3.5 dense and MoE hybrids, Vulkan dense
+    and Qwen3.5 hybrids) also drains on its base forwards, and implements `IModel.DrainReleasedLoraAdapters()`; the server subscribes to
+    `LoraAdapterLifetime.Released` and runs that drain under the request gate and the scheduler's model lease, so an idle model frees a deleted adapter's device copy too.
+  - **Views.** A holder may stage a view of the registry's adapter (`ScaledLoraAdapter`, a per-device layer window): views implement `ILoraAdapterView`,
+    `LoraAdapterLifetime.Watch` keys on the unwrapped adapter (`LoraAdapterLifetime.Unwrap`) and posts the object that was watched, and the drains match through
+    `LoraAdapterLifetime.SameAdapter`, so releasing the registry's instance frees every view's upload.
+  - **A variant's built-in adapter** (`TextGenerator.DefaultAdapter`) is leased the same way: the generator holds the owning lease, `Generate`, streaming and sessions
+    share it, and `ReleaseDefaultAdapter` (model unload) disposes it after the last of them; a request after the release is refused (`ObjectDisposedException`), never
+    answered from the base model.
 
 ## Performance — Macro-Bench (Phase 4d.3)
 

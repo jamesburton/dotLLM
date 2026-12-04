@@ -378,6 +378,12 @@ A request may carry `InferenceRequest.Adapter` (the resolved `lora_adapter`). Un
 - **Device-sampled decode** (`ForwardBatchGumbelSampled`, no adapter parameter) is off for the whole decode step while any ready sequence carries an adapter. This is the same whole-batch fallback a constraint or a top-k/top-p sampler already forces, restricting it to the adapter group's rows is not done, and its tok/s cost is NOT measured (it needs a GPU decode bench with a mixed batch; the cost is one vocabulary-row readback and host sampling for every row instead of one id per row).
 - **Prefix-cache isolation.** The KV prefix trie and the recurrent prefix snapshots are keyed by tokens only. An adapter sequence never reads or writes either: it gets a plain uncached KV-cache (never `IsPrefixCached`), restores no snapshot and files none, so adapter-conditioned KV/state can never be served to a request without the adapter, to another adapter, and base entries are never overwritten. (A per-adapter cache key would let adapter requests share a prefix among themselves; not done.)
 - A model served as "base + adapter" (#2111) still builds no scheduler.
+- **Lifetime.** `InferenceRequest.AdapterLease` is the caller's registry lease (the caller keeps owning it and must hold it while it calls `Submit`). `Submit` takes the
+  scheduler's own lease from it (`LoraAdapterLease.Share`) and releases that one if it refuses the request. The scheduler releases its lease only on its own thread, in
+  `RetireSequence` (completion, every failure path, the cancelled sweep) and for a queued cancel or `Dispose`, never in the caller's cancellation callback (which can
+  complete the task while the sequence is still in a forward). A preempted sequence keeps it; a prefill/decode handoff moves it with the `SchedulerRequest`. The sweep
+  also retires a sequence whose callback fired while its own thread overwrote the state after a forward (`CancelRequested`). `Dispose` must run after the run loop
+  stopped (the server's `StopSchedulerAsync` awaits it).
 
 ## Prefix-cache hook (`ISchedulerPrefixCache`)
 
