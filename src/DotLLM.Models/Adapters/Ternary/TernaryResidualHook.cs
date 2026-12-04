@@ -25,7 +25,11 @@ public enum TernaryScaleFormat
 /// </summary>
 public sealed unsafe class TernaryResidualHook : IResidualModifier, IDisposable
 {
-    /// <summary>Largest summed rank accepted at one layer (mirrors <c>CudaForwardState.MaxLoraRank</c>).</summary>
+    /// <summary>
+    /// Largest summed rank accepted at one layer. Structural, not a scratch size: the per-rank intermediates of every backend live in fixed 256-entry workgroup arrays (the Vulkan
+    /// <c>ternary_adapter_residual_f32.comp</c> and CUDA <c>ternary_adapter_residual_f32.cu</c> run one thread per rank column) and the CPU kernel in a stack strip; lifting it is a kernel
+    /// change tracked under #2143. (LoRA adapters have no rank cap.)
+    /// </summary>
     public const int MaxRankPerLayer = 256;
 
     private readonly int _d;

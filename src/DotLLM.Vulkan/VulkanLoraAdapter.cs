@@ -238,7 +238,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
     }
 
     /// <summary>The range packed expert buffers must fit: <see cref="PackedRangeOverride"/>, else the device's <c>maxStorageBufferRange</c> (via <see cref="EffectiveMaxRange"/>).</summary>
-    internal static ulong PackedRange(VulkanDevice device) => PackedRangeOverride ?? EffectiveMaxRange(device.MaxStorageBufferRange);
+    internal static ulong PackedRange(VulkanDevice? device) => PackedRangeOverride ?? EffectiveMaxRange(device?.MaxStorageBufferRange ?? 0);   // no device (an admission-only test model): the 32-bit ceiling
 
     /// <summary>The device's <c>maxStorageBufferRange</c>, or the 32-bit shader-offset ceiling when it cannot be read.</summary>
     internal static ulong EffectiveMaxRange(ulong reported) => reported == 0 ? uint.MaxValue : Math.Min(reported, uint.MaxValue);
