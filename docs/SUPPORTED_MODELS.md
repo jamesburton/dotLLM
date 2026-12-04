@@ -80,7 +80,7 @@ and dense CUDA; a dense-host draft model runs on the target's device (#2064). HI
 | Xiaomi MiMo-V2 / V2.5 / V2.6 | `MiMoV2` | Partially-Optimised† | None | Highly-Optimised | Sliding window + sinks, MoE, K/V head dims differ (CPU pads V to K width). MTP head ignored. |
 | Recursive Flint | `Flint` | Partially-Optimised† | Highly-Optimised | Highly-Optimised | Sliding + full (NoPE) layers, sinks, MoE. CUDA is Highly-Optimised for Q4_1, with CPU/GPU hybrid offload (needed on 12 GB). |
 | GLM-4.5 MoE (Air, REAP) | `Glm4Moe` | Partially-Optimised† | None | Highly-Optimised | GQA + MoE. No MTP. Vulkan decode behind llama.cpp. CPU: rejected as a draft model. |
-| Liquid LFM2-MoE (GGUF `lfm2moe`) | `Lfm2Moe` | Partially-Optimised† | Partially-Optimised | Highly-Optimised | Short-conv + GQA hybrid, MoE. Vulkan record (LFM2.5): tg ~96, pp512 ~2.0k tok/s (was 56 / 1.0k before native Q4_0; #1018, PR #1019). LoRA: CPU applies all sites; Vulkan applies conv / attention / dense-FFN / router / routed-expert sites (#2167, #2210); CUDA refuses. No MTP/DFlash. CUDA evidence is synthetic. |
+| Liquid LFM2-MoE (GGUF `lfm2moe`) | `Lfm2Moe` | Partially-Optimised† | Partially-Optimised | Highly-Optimised | Short-conv + GQA hybrid, MoE. Vulkan record (LFM2.5): tg ~96, pp512 ~2.0k tok/s (was 56 / 1.0k before native Q4_0; #1018, PR #1019). LoRA: CPU, Vulkan and CUDA apply conv / attention / dense-FFN / router / routed-expert sites (#2167, #2210; CUDA build-verified, RTX 3060 run pending). No MTP/DFlash. CUDA evidence is synthetic. |
 | Liquid LFM3 | `Lfm3` | Highly-Optimised | None | Highly-Optimised | Short-conv + sliding/global GQA. LoRA on CPU (#2199). No recurrent snapshots on Vulkan. Draft / prompt-lookup speculation on CPU: `?` [3]. CPU prefill 0.28-0.41x llama.cpp. |
 | ricursiveAI Ripple | `Ricursive` | None | None | None | Config and tokenizer only; no forward pass. |
 | OVHcloud Olala | `Olala` | Partially-Optimised† | None | Highly-Optimised | Mamba-3 MIMO + differential tensor-product attention + latent MoE. No MTP, paged KV or batching. CPU draft / prompt-lookup speculation: `?` [3]. |
@@ -123,7 +123,7 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | `Qwen3HybridDense` (Bonsai 2 / 2.5) | applies | applies (refuses on a `--gpu-layers N` split) | applies |
 | `Qwen3MoeHybrid` | applies (experts, GDN, attention, shared expert; router / shared-expert gate refused, #2121) | applies (same sites; RTX 3060 run pending) | applies (same sites; rank <= 32; #2121) |
 | `Qwen4Exp` | applies | None | refuses |
-| `Lfm2Moe` | applies (router + experts included, #2210) | refuses | applies conv / attention / dense-FFN / router / routed experts (#2210) |
+| `Lfm2Moe` | applies (router + experts included, #2210) | applies (#2210; RTX 3060 run pending) | applies conv / attention / dense-FFN / router / routed experts (#2210) |
 | `NemotronH`, `NemotronHMoe`, `Mamba3`, `Olala`, `Inkling2` | refuses | refuses (Mamba-3, Nemotron-H; others have no CUDA model) | refuses |
 | `Lfm3` | applies (#2199) | None (CUDA host in draft) | applies (#2204) |
 | Encoders (`Bert`, `NomicBert`, `NomicBertMoe`, `GemmaEmbedding`) | refuses | None | refuses |

@@ -1,0 +1,321 @@
+using DotLLM.Core.Attention;
+using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Cuda;
+using DotLLM.Cuda.Architectures;
+using DotLLM.Models.Architectures;
+using DotLLM.Models.Gguf;
+using DotLLM.Tests.Unit.Vulkan;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace DotLLM.Tests.Unit.Cuda;
+
+/// <summary>
+/// Runtime LoRA on the CUDA LFM2-MoE host (#2210). Build-verified on the dev host (no NVIDIA GPU); run on the RTX 3060 runner. The fixture is the five-layer model of <see cref="VulkanLfm2LoraTests"/>
+/// (3 conv, 2 attention, 2 dense FFN, 3 MoE layers of 4 experts / top-2, Q4_0 routed banks). Non-MoE sites have a merged-weights oracle (F32 projections, factors rounded to F16 as the device stores them);
+/// router and routed-expert sites compare the adapter EFFECT with the CPU model (Q4_0 banks cannot be merged).
+/// </summary>
+[Collection(CudaCollection.Name)]
+[Trait("Category", "GPU")]
+public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDisposable
+{
+    private readonly List<IDisposable> _owned = [];
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "dotllm-cuda-lfm2-lora-" + Guid.NewGuid().ToString("N"));
+
+    public void Dispose()
+    {
+        foreach (var d in Enumerable.Reverse(_owned)) d.Dispose();
+        if (Directory.Exists(_dir)) Directory.Delete(_dir, true);
+    }
+
+    private static readonly (string Proj, string Tensor, int In, int Out, int[] Layers)[] SiteTable = VulkanLfm2LoraTests.SiteTable;
+    public static IEnumerable<object[]> SiteRank() => SiteTable.SelectMany(s => new[] { 3, 17 }.Select(r => new object[] { s.Proj, r }));
+    private static Func<int, string, bool> OnlySite(string proj) => (_, p) => p == proj;
+
+    private LoraAdapter MakeAdapter(int rank, float alpha, Func<int, string, bool> select, int seed = 2210)
+    {
+        var ad = new LoraAdapter("cuda-lfm2-test", rank, alpha, SiteTable.Select(s => s.Proj).ToArray());
+        foreach (var s in SiteTable)
+            foreach (int layer in s.Layers)
+            {
+                if (!select(layer, s.Proj)) continue;
+                var rng = new Random(seed + layer * 101 + s.Proj.Sum(c => (int)c) % 997);
+                nint a = LoraAdapter.AllocAligned((long)s.Out * rank), b = LoraAdapter.AllocAligned((long)rank * s.In);
+                for (int i = 0; i < s.Out * rank; i++) ((float*)a)[i] = (float)(rng.NextDouble() * 2 - 1) * 0.35f;
+                for (int i = 0; i < rank * s.In; i++) ((float*)b)[i] = (float)(rng.NextDouble() * 2 - 1) * 0.35f;
+                ad.AddLayerWeights(layer, s.Proj, new LoraLayerWeights(a, b, s.In, s.Out));
+            }
+        _owned.Add(ad);
+        return ad;
+    }
+
+    /// <summary>Router (32 -> 4) and/or routed experts on the MoE layers 2, 3, 4.</summary>
+    private LoraAdapter MakeMoeAdapter(int rank, float alpha, bool router, string[] expertKinds, int[] experts, int seed = 2210)
+    {
+        var ad = new LoraAdapter("cuda-lfm2-moe", rank, alpha, ["mlp.gate", "mlp.experts"]);
+        foreach (int layer in new[] { 2, 3, 4 })
+        {
+            void Add(string proj, int inDim, int outDim)
+            {
+                var rng = new Random(seed + layer * 101 + proj.Sum(c => (int)c) % 997);
+                nint af = LoraAdapter.AllocAligned((long)outDim * rank), bf = LoraAdapter.AllocAligned((long)rank * inDim);
+                for (int i = 0; i < outDim * rank; i++) ((float*)af)[i] = (float)(rng.NextDouble() * 2 - 1) * 0.35f;
+                for (int i = 0; i < rank * inDim; i++) ((float*)bf)[i] = (float)(rng.NextDouble() * 2 - 1) * 0.35f;
+                ad.AddLayerWeights(layer, proj, new LoraLayerWeights(af, bf, inDim, outDim));
+            }
+            if (router) Add("mlp.gate", 32, 4);
+            foreach (int e in experts)
+                foreach (string kind in expertKinds)
+                    Add($"mlp.experts.{e}.{kind}", kind == "down_proj" ? 64 : 32, kind == "down_proj" ? 32 : 64);
+        }
+        _owned.Add(ad);
+        return ad;
+    }
+
+    private static float RoundHalf(float v) => (float)(Half)v;
+
+    private static Func<string, float[], float[]> MergeEdit(LoraAdapter ad)
+    {
+        float scale = ad.Alpha / ad.Rank;
+        return (name, values) =>
+        {
+            foreach (var s in SiteTable)
+                foreach (int layer in s.Layers)
+                {
+                    if (name != $"blk.{layer}.{s.Tensor}.weight" || ad.GetLayerWeights(layer, s.Proj) is not { } w) continue;
+                    float* a = (float*)w.AHandle, b = (float*)w.BHandle;
+                    for (int o = 0; o < s.Out; o++)
+                        for (int i = 0; i < s.In; i++)
+                        {
+                            float acc = 0;
+                            for (int r = 0; r < ad.Rank; r++) acc += RoundHalf(a[o * ad.Rank + r]) * RoundHalf(b[r * s.In + i] * scale);
+                            values[o * s.In + i] += acc;
+                        }
+                }
+            return values;
+        };
+    }
+
+    private (CudaLfm2MoeTransformerModel Model, Func<int, IKvCache> NewKv, GgufFile Gguf) Load(string name, Func<string, float[], float[]>? edit = null)
+    {
+        Skip.IfNot(CudaDevice.IsAvailable(), "CUDA device unavailable");
+        Directory.CreateDirectory(_dir);
+        string path = Path.Combine(_dir, name);
+        File.WriteAllBytes(path, VulkanLfm2LoraTests.Build(edit));
+        var gguf = GgufFile.Open(path); _owned.Add(gguf);
+        var (loaded, cacheFactory) = CudaModelLoader.CreateFromGguf(gguf, VulkanLfm2LoraTests.Config, 0, Path.Combine(AppContext.BaseDirectory, "ptx"));
+        var model = Assert.IsType<CudaLfm2MoeTransformerModel>(loaded); _owned.Add(model);
+        Assert.True(model.TrySetAllRowLogitsLimit(8));
+        return (model, n => cacheFactory(n), gguf);
+    }
+
+    private Lfm2MoeTransformerModel LoadCpu(GgufFile gguf)
+    {
+        var m = Lfm2MoeTransformerModel.LoadFromGguf(gguf, VulkanLfm2LoraTests.Config); _owned.Add(m); return m;
+    }
+
+    private static float[] Rows(ITensor t) { using (t) return new ReadOnlySpan<float>((void*)t.DataPointer, t.Shape[0] * t.Shape[1]).ToArray(); }
+    private static float MaxAbs(float[] a) => a.Max(MathF.Abs);
+    private static float MaxDiff(float[] a, float[] b) => a.Zip(b, (x, y) => MathF.Abs(x - y)).Max();
+    private static float Tol(float[] reference) => 3e-5f + 5e-5f * MaxAbs(reference);
+
+    private static float[] Run(CudaLfm2MoeTransformerModel m, Func<int, IKvCache> newKv, ILoraAdapter? adapter)
+    {
+        m.ResetSequenceState();
+        using var kv = (IDisposable)newKv(16);
+        var cache = (IKvCache)kv;
+        var p = Rows(((IModel)m).Forward([1, 4, 7], [0, 1, 2], -1, cache, adapter));
+        var d = Rows(((IModel)m).Forward([3], [3], -1, cache, adapter));
+        return [.. p, .. d];
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(SiteRank))]
+    public void NonMoeSites_MatchMergedWeights_PrefillAndDecode(string proj, int rank)
+    {
+        var (model, kv, _) = Load("base.gguf");
+        var ad = MakeAdapter(rank, rank * 0.5f, OnlySite(proj));
+        var (merged, mkv, _) = Load("merged.gguf", MergeEdit(ad));
+        float[] baseline = Run(model, kv, null), runtime = Run(model, kv, ad), expected = Run(merged, mkv, null);
+        float effect = MaxDiff(expected, baseline), err = MaxDiff(expected, runtime);
+        output.WriteLine($"{proj} rank {rank}: effect {effect:E3}, runtime-vs-merged error {err:E3}, tol {Tol(expected):E3}");
+        Assert.True(effect > 50 * Tol(expected), $"{proj} has no measurable effect");
+        Assert.True(err < Tol(expected), $"{proj}: runtime vs merged {err:E3} >= {Tol(expected):E3}");
+        Assert.Equal(baseline, Run(model, kv, null));
+    }
+
+    public static IEnumerable<object[]> MoeSiteClasses() =>
+    [
+        ["router", true, new[] { "gate_proj" }, Array.Empty<int>()],
+        ["gate", false, new[] { "gate_proj" }, new[] { 1, 3 }],
+        ["up", false, new[] { "up_proj" }, new[] { 1, 3 }],
+        ["down", false, new[] { "down_proj" }, new[] { 1, 3 }],
+        ["all", true, new[] { "gate_proj", "up_proj", "down_proj" }, new[] { 0, 1, 2, 3 }],
+    ];
+
+    private float[] CpuEffect(Lfm2MoeTransformerModel cpu, ILoraAdapter ad)
+    {
+        cpu.ResetSequenceState();
+        float[] b = Rows(((IModel)cpu).Forward([1, 4, 7], [0, 1, 2], -1, null, null)); cpu.ResetSequenceState();
+        float[] a = Rows(((IModel)cpu).Forward([1, 4, 7], [0, 1, 2], -1, null, ad));
+        return a.Zip(b, (x, y) => x - y).ToArray();
+    }
+
+    private static float[] CudaEffect(CudaLfm2MoeTransformerModel m, Func<int, IKvCache> newKv, ILoraAdapter ad)
+    {
+        m.ResetSequenceState();
+        using var kv1 = (IDisposable)newKv(16);
+        float[] b = Rows(((IModel)m).Forward([1, 4, 7], [0, 1, 2], -1, (IKvCache)kv1, null));
+        m.ResetSequenceState();
+        using var kv2 = (IDisposable)newKv(16);
+        float[] a = Rows(((IModel)m).Forward([1, 4, 7], [0, 1, 2], -1, (IKvCache)kv2, ad));
+        return a.Zip(b, (x, y) => x - y).ToArray();
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(MoeSiteClasses))]
+    public void RouterAndRoutedExperts_EffectMatchesTheCpuModel(string label, bool router, string[] kinds, int[] experts)
+    {
+        var (model, kv, gguf) = Load("base.gguf");
+        var cpu = LoadCpu(gguf);
+        var ad = MakeMoeAdapter(4, 6f, router, kinds, experts);
+        float[] cuda = CudaEffect(model, kv, ad), cpuEffect = CpuEffect(cpu, ad);
+        float err = MaxDiff(cuda, cpuEffect), scale = MaxAbs(cpuEffect);
+        output.WriteLine($"{label}: effect scale {scale:E3}, cuda-vs-cpu effect error {err:E3} ({err / scale:P2}), applied sites {model.StagedLoraHook?.AppliedSites}");
+        Assert.True(scale > 1e-2f);
+        Assert.True(err < 0.03f * scale + 1e-3f, $"{label}: effect error {err:E3} vs scale {scale:E3}");
+        Assert.True(model.StagedLoraHook!.AppliedSites > 0, "the hooks never ran");
+    }
+
+    [SkippableFact]
+    public void ZeroScaleAndNullAdapters_AreBitIdenticalToBase_AndSwitchingIsIsolated()
+    {
+        var (model, kv, _) = Load("base.gguf");
+        float[] baseline = Run(model, kv, null);
+        Assert.Equal(baseline, Run(model, kv, MakeAdapter(6, 0f, (_, _) => true)));                                    // hook returns early at scale 0: y untouched
+        Assert.Equal(baseline, Run(model, kv, MakeMoeAdapter(4, 0f, true, ["gate_proj", "up_proj", "down_proj"], [0, 1, 2, 3])));
+        var a = MakeAdapter(4, 6f, (_, _) => true, seed: 1); var b = MakeAdapter(4, 6f, (_, _) => true, seed: 2);
+        float[] ra = Run(model, kv, a), rb = Run(model, kv, b);
+        Assert.True(MaxDiff(ra, rb) > 1e-3f && MaxDiff(ra, baseline) > 1e-3f);
+        Assert.Equal(ra, Run(model, kv, a));
+        Assert.Equal(baseline, Run(model, kv, null));
+    }
+
+    [SkippableFact]
+    public void StateAndKvAreNeverSharedAcrossAdaptersOrBase()
+    {
+        var (model, newKv, _) = Load("base.gguf");
+        var a = MakeAdapter(4, 6f, (_, _) => true, seed: 1); var b = MakeAdapter(4, 6f, (_, _) => true, seed: 2);
+        float[] oneShot = Run(model, newKv, a);
+        model.ResetSequenceState();
+        using (var kv = (IDisposable)newKv(16))
+        {
+            var cache = (IKvCache)kv;
+            Rows(((IModel)model).Forward([1, 4, 7], [0, 1, 2], -1, cache, null));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [3], -1, cache, a));
+            Rows(((IModel)model).Forward([3], [3], -1, cache, null));
+        }
+        model.ResetSequenceState();
+        using (var kv = (IDisposable)newKv(16))
+        {
+            var cache = (IKvCache)kv;
+            Rows(((IModel)model).Forward([1, 4, 7], [0, 1, 2], -1, cache, a));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [3], -1, cache, null));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [3], -1, cache, b));
+            Assert.Equal(oneShot.Skip(3 * 48).ToArray(), Rows(((IModel)model).Forward([3], [3], -1, cache, a)));
+        }
+    }
+
+    [SkippableFact]
+    public void ForwardBatch_CarriesTheAdapter()
+    {
+        var (model, newKv, _) = Load("base.gguf");
+        var ad = MakeAdapter(4, 6f, (_, _) => true);
+        float[] viaForward = Run(model, newKv, ad);
+        model.ResetSequenceState();
+        using var kv = (IDisposable)newKv(16);
+        var r = model.ForwardBatch([new() { TokenIds = new[] { 1, 4, 7 }, Positions = new[] { 0, 1, 2 }, KvCache = (IKvCache)kv, Adapter = ad }], -1);
+        Assert.Equal(viaForward.Take(3 * 48).ToArray(), Rows(r[0]));
+    }
+
+    [SkippableTheory]
+    [InlineData("SkipNonExpert")]
+    [InlineData("SkipRouter")]
+    [InlineData("WrongExpert")]
+    [InlineData("DropScale")]
+    [InlineData("SwapLayers")]
+    public void Mutants_MustFailTheOracle(string mutantName)
+    {
+        var (model, kv, gguf) = Load("base.gguf");
+        var cpu = LoadCpu(gguf);
+        var ad = MakeMoeAdapter(4, 6f, true, ["gate_proj", "up_proj", "down_proj"], [0, 1, 2, 3]);
+        float[] cpuEffect = CpuEffect(cpu, ad);
+        float tol = 0.03f * MaxAbs(cpuEffect) + 1e-3f;
+        Assert.True(MaxDiff(CudaEffect(model, kv, ad), cpuEffect) < tol);   // control
+        if (mutantName == "SwapLayers") model.LoraSwapLayersMutant = true; else model.LoraMutation = Enum.Parse<CudaMoeLoraHook.Mutant>(mutantName);
+        float err = MaxDiff(CudaEffect(model, kv, ad), cpuEffect);
+        output.WriteLine($"{mutantName}: error {err:E3} vs tolerance {tol:E3}");
+        Assert.True(err > 3 * tol, $"mutant {mutantName} survived: error {err:E3}");
+    }
+
+    [SkippableTheory]
+    [InlineData("SkipNonExpert")]
+    [InlineData("SwapLayers")]
+    public void NonMoeMutants_MustFailTheMergedOracle(string mutantName)
+    {
+        var (model, kv, _) = Load("base.gguf");
+        var ad = MakeAdapter(5, 7.5f, (_, _) => true);
+        var (merged, mkv, _) = Load("merged.gguf", MergeEdit(ad));
+        float[] expected = Run(merged, mkv, null);
+        Assert.True(MaxDiff(expected, Run(model, kv, ad)) < Tol(expected));
+        if (mutantName == "SwapLayers") model.LoraSwapLayersMutant = true; else model.LoraMutation = Enum.Parse<CudaMoeLoraHook.Mutant>(mutantName);
+        float err = MaxDiff(expected, Run(model, kv, ad));
+        output.WriteLine($"{mutantName}: error {err:E3} vs tol {Tol(expected):E3}");
+        Assert.True(err > 10 * Tol(expected));
+    }
+
+    [SkippableFact]
+    public void OwnershipGuardMutant_LetsTheDefectThrough()
+    {
+        var (model, newKv, _) = Load("base.gguf");
+        var a = MakeAdapter(4, 6f, (_, _) => true);
+        model.LoraOwnershipGuardDisabled = true;
+        model.ResetSequenceState();
+        using var kv = (IDisposable)newKv(16);
+        Rows(((IModel)model).Forward([1, 4, 7], [0, 1, 2], -1, (IKvCache)kv, null));
+        Assert.Null(Record.Exception(() => ((IModel)model).Forward([3], [3], -1, (IKvCache)kv, a)));
+    }
+
+    [SkippableFact]
+    public void Admission_RefusesBeforeAnyStateChange()
+    {
+        var (model, kv, _) = Load("base.gguf");
+        float[] baseline = Run(model, kv, null);
+        LoraAdapter One(int layer, string proj, int inDim, int outDim)
+        {
+            var ad = new LoraAdapter("bad", 2, 2f, [proj]);
+            ad.AddLayerWeights(layer, proj, new LoraLayerWeights(LoraAdapter.AllocAligned((long)outDim * 2), LoraAdapter.AllocAligned(2L * inDim), inDim, outDim));
+            _owned.Add(ad);
+            return ad;
+        }
+        foreach (var ad in new[] { One(0, "q_proj", 32, 32), One(0, "mlp.gate", 32, 4), One(2, "mlp.experts.9.gate_proj", 32, 64), One(0, "mlp.experts.1.gate_proj", 32, 64), One(2, "mlp.gate", 32, 3), One(1, "in_proj", 32, 96) })
+        {
+            Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(ad));
+            Assert.Throws<LoraNotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, ad));
+        }
+        Assert.Equal(baseline, Run(model, kv, null));
+        Assert.True(model.SupportsRuntimeLora);
+    }
+
+    [SkippableFact]
+    public void RankAbove32_IsAppliedNotRefused()
+    {
+        var (model, kv, _) = Load("base.gguf");
+        var (merged, mkv, _) = Load("merged.gguf", MergeEdit(MakeAdapter(40, 20f, OnlySite("q_proj"))));
+        var ad = MakeAdapter(40, 20f, OnlySite("q_proj"));
+        float[] expected = Run(merged, mkv, null), runtime = Run(model, kv, ad);
+        Assert.True(MaxDiff(expected, runtime) < Tol(expected));
+    }
+}

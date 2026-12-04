@@ -1,0 +1,119 @@
+using DotLLM.Core.Attention;
+using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Models.Architectures;
+
+namespace DotLLM.Cuda.Architectures;
+
+/// <summary>
+/// Runtime LoRA on the CUDA LFM2 / LFM2.5 MoE host (#2210, epic #2143), the mirror of the CPU <see cref="Lfm2MoeTransformerModel"/> and the Vulkan model (the site contract is <see cref="Lfm2Lora"/>):
+/// short-conv <c>in_proj</c> / <c>out_proj</c>, attention <c>q</c> / <c>k</c> / <c>v</c> / <c>o</c> (q / k / v before QK-norm and RoPE), the dense layers' <c>gate</c> / <c>up</c> (before SwiGLU) / <c>down</c>, the
+/// router <c>mlp.gate</c> (its delta joins the raw logits BEFORE the sigmoid, the selection bias and the top-k, so it can change the selected experts) and the routed experts
+/// <c>mlp.experts.{j}.{gate,up,down}_proj</c> (per-expert loop, down delta before the router weight scales the rows). The delta is the fused F16-factor low-rank kernel
+/// (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, <see cref="CudaMoeLoraHook"/>): F16 factors widened in registers, F32 accumulate, F32 stage-1 tmp by default and BF16 with <c>DOTLLM_LORA_TMP=bf16</c>, any rank. It runs
+/// after the base projection on whatever kernel produced it (packed Q4_0 x Q8_1, Q8_0, F32), so no quantized weight is expanded for the adapter. While an adapter is active every MoE layer takes the per-expert loop
+/// (no device-routed decode, no bucketed prefill). The model's single-slot conv state and KV are bound to the adapter that wrote them (<see cref="LoraOwnership"/>): continuing either under another adapter or under
+/// the base model throws <see cref="LoraStateConflictException"/>, a restart at position 0 resets the stale conv state.
+/// <b>Build-verified only on the dev host (no NVIDIA GPU); the CUDA tests listed in the PR run on the RTX 3060.</b>
+/// </summary>
+public sealed unsafe partial class CudaLfm2MoeTransformerModel
+{
+    private CudaMoeLoraHook? _lora;          // the active adapter's hook while a forward runs; null otherwise (no decode graph on this host)
+    private CudaMoeLoraHook? _loraStaged;    // cached staging of the last adapter (re-used while the same adapter object is passed)
+    private ILoraAdapter? _loraValidated;
+    private bool[]? _loraExpertLayers;   // per layer: the staged adapter targets routed experts there (only those layers leave the fast MoE routes for the per-expert loop)
+    private readonly object _stateOwnerToken = new();   // holder of the model's single-slot conv state in LoraOwnership
+
+    /// <inheritdoc/>
+    public bool SupportsRuntimeLora => true;
+
+    /// <summary>Test seam: a deliberately wrong delta (mutants); <see cref="CudaMoeLoraHook.Mutant.None"/> in production.</summary>
+    internal CudaMoeLoraHook.Mutant LoraMutation { get; set; }
+
+    /// <summary>Test seam (mutant): every site consults the adapter entry of the NEXT layer that has the same site (a swap, not a drop).</summary>
+    internal bool LoraSwapLayersMutant { get; set; }
+
+    /// <summary>Test seam (mutant): skips the adapter-ownership guard on the conv state and KV.</summary>
+    internal bool LoraOwnershipGuardDisabled { get; set; }
+
+    /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c>.</summary>
+    internal bool? LoraTmpBf16Override { get; set; }
+
+    /// <summary>The staged hook of the last adapter, for tests (applied-site counts); null before the first adapter forward.</summary>
+    internal CudaMoeLoraHook? StagedLoraHook => _loraStaged;
+
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
+    {
+        if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        RequireAdapterAcceptable(adapter);   // before any device work or state change (cached per adapter)
+        _context.MakeCurrent();
+        if (!_kernels.HasLoraDeltaF16)
+            throw new NotSupportedException("CUDA LFM2 LoRA: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
+        if (!ReferenceEquals(_loraStaged?.Source, adapter))
+        {
+            _loraStaged?.Dispose();
+            _loraStaged = null;
+            _loraStaged = new CudaMoeLoraHook(adapter, Config.Moe!.NumExperts);
+        }
+        _loraExpertLayers = new bool[_layers.Length];
+        foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)
+            if (proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) _loraExpertLayers[layer] = true;
+        _loraStaged.TmpBf16Override = LoraTmpBf16Override;
+        _loraStaged.Mutation = LoraMutation;
+        _lora = _loraStaged;
+        try { return Forward(tokenIds, positions, deviceId, kvCache); }
+        finally { _lora = null; }
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>Whole-adapter admission before anything is staged or enqueued (<see cref="Lfm2Lora.Validate"/>: sites, layer kinds, expert indices, shapes, regions), all as <see cref="LoraNotSupportedException"/>. Cached per adapter instance.</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _loraValidated)) return;
+        Lfm2Lora.Validate(adapter, Config);
+        _loraValidated = adapter;
+    }
+
+    /// <summary>Binds the single-slot conv state and the KV handle to the adapter of the forward about to run; resets a stale conv state when the sequence restarts.</summary>
+    private void BindLoraOwners(IKvCache? cache, int firstPosition)
+    {
+        if (LoraOwnershipGuardDisabled) return;
+        object? owner = _lora?.Source;
+        bool continuing = firstPosition > 0;
+        if (cache is not null) LoraOwnership.Bind(cache, owner, continuing, hasHistory: cache.CurrentLength > 0, "KV cache");
+        if (LoraOwnership.Bind(_stateOwnerToken, owner, continuing, hasHistory: true, "LFM2 conv state")) ResetSequenceState();
+        LoraOwnership.Bind(_stateOwnerToken, owner, false, false, "LFM2 conv state");   // a reset cleared the owner: rebind
+    }
+
+    /// <summary>Adds the active adapter's delta for (<paramref name="layer"/>, <paramref name="proj"/>) to <paramref name="y"/> after its base projection; a no-op without an adapter or without that site.</summary>
+    private void LoraSite(int layer, string proj, nint x, nint y, int rows)
+    {
+        if (_lora is not { } lora) return;
+        lora.Layer = LoraSwapLayersMutant ? NextLayerWithSite(layer, proj) : layer;
+        lora.ApplySite(_kernels, _stream.Handle, proj, x, y, rows);
+    }
+
+    private int NextLayerWithSite(int layer, string proj)
+    {
+        for (int d = 1; d < _layers.Length; d++)
+        {
+            int l = (layer + d) % _layers.Length;
+            bool conv = _layers[l]!.ConvState != 0;
+            bool has = proj is "in_proj" or "out_proj" ? conv : proj is "q_proj" or "k_proj" or "v_proj" or "o_proj" ? !conv : proj == "mlp.gate" ? _layers[l]!.Moe is not null : _layers[l]!.Moe is null;
+            if (has) return l;
+        }
+        return layer;
+    }
+
+    private void DisposeLora()
+    {
+        _loraStaged?.Dispose();
+        _loraStaged = null;
+        _lora = null;
+        _loraExpertLayers = null;
+        _loraValidated = null;
+    }
+}

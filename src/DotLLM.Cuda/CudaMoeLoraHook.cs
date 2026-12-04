@@ -31,6 +31,8 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         SwapDims,
         /// <summary>Skips every non-expert site (GDN, attention, shared expert) and applies the routed experts only: the pre-#2121 behaviour (#2121).</summary>
         SkipNonExpert,
+        /// <summary>Drops the router site's delta (<c>mlp.gate</c>) only (#2210).</summary>
+        SkipRouter,
         /// <summary>Applies a non-expert site's delta of the OTHER layer of the pair (<c>layer ^ 1</c>; test fixtures pair 0/1 and 2/3, so the kind matches) (#2121).</summary>
         WrongLayer,
     }
@@ -136,7 +138,7 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     /// <param name="rows">Row count.</param>
     public void ApplySite(CudaKernels kernels, nint stream, string proj, nint x, nint y, int rows)
     {
-        if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || rows <= 0) return;
+        if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || (Mutation == Mutant.SkipRouter && proj == "mlp.gate") || rows <= 0) return;
         int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
         if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
         float scale = _weights.Scale;
