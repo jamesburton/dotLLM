@@ -127,7 +127,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
     /// <summary>Bytes of the recorded conv-window snapshots (conv-state format: BF16, or F16 with the opt-in), 0 until the first <see cref="ForwardWithRecurrentSnapshots"/>.</summary>
     public long SnapshotBytes => _snapBuf?.Size ?? 0;
 
-    internal VulkanDevice DeviceForTests => _device;
+    private bool _seqAdapted;   // the sequence has rows that ran with a LoRA adapter (#2143)
+
+        internal VulkanDevice DeviceForTests => _device;
 
     /// <summary>Test hook: sets the sequence length without touching any state (the SkipRestore mutant test).</summary>
     internal void ForceLengthForTests(int length) { _length = length; _rollbackPending = false; }
@@ -162,8 +164,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
     public bool SupportsRecurrentRowSnapshots => true;
 
     /// <inheritdoc/>
+    /// <remarks>Carries no LoRA adapter (no adapter parameter): on a sequence that ran with one it refuses by name instead of verifying against the base model (#2143).</remarks>
     public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, IMtpState? mtpState)
-        => ForwardCore(tokenIds, positions, deviceId, lastOnly: false, ds: AsState(mtpState), recordRows: true);
+        => _seqAdapted && positions.Length > 0 && positions[0] != 0 ? throw Inkling2Lora.SnapshotVerifyUnderAdapter(nameof(VulkanInkling2TransformerModel)) : ForwardCore(tokenIds, positions, deviceId, lastOnly: false, ds: AsState(mtpState), recordRows: true);
 
     /// <inheritdoc/>
     public void RestoreRecurrentStateToRow(int row)
@@ -227,11 +230,11 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
-        => adapter is not null ? throw new NotSupportedException("inkling2 on Vulkan has no LoRA support.") : ForwardCore(tokenIds, positions, deviceId, lastOnly: false, ds: AsState(mtpState));
+        => ForwardCore(tokenIds, positions, deviceId, lastOnly: false, ds: AsState(mtpState), adapter: adapter);
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
-        => adapter is not null ? throw new NotSupportedException("inkling2 on Vulkan has no LoRA support.") : ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly, ds: AsState(mtpState));
+        => ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly, ds: AsState(mtpState), adapter: adapter);
 
     /// <inheritdoc/>
     public int ForwardMtpArgMax(IMtpState state, int tokenId, int position)

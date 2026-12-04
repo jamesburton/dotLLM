@@ -83,18 +83,17 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
     /// <inheritdoc/>
     /// <remarks>
     /// Whole-adapter admission before any device work or state change: every entry must be a site this model applies (<see cref="Lfm2Lora.Validate"/>: layer kind, shape; routed experts
-    /// refused until their hook lands), the rank must fit the Vulkan delta kernel, and the sites must fit the delta kernels' descriptor caches. Cached per adapter instance.
+    /// on dense layers or outside the model refused), and the sites must fit the delta kernels' descriptor caches. Any rank (#2143: the delta kernel has no rank limit; the device
+    /// memory of the factors and the stage-1 tmp is admitted when they are staged). Cached per adapter instance and entry count.
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        if (ReferenceEquals(adapter, _loraValidated)) return;
+        int entries = adapter.EnumerateWeights()?.Count() ?? -1;
+        if (ReferenceEquals(adapter, _loraValidated) && entries == _loraValidatedEntries) return;
         Lfm2Lora.Validate(adapter, Config, host: nameof(VulkanLfm2MoeTransformerModel));
         foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it
             if (!IsVulkanLoraSiteName(proj))
                 throw new LoraNotSupportedException($"LoRA '{adapter.Name}': site '{proj}' passed LFM2 validation but is not a declared VulkanLfm2MoeTransformerModel site; refused rather than skipped.");
-        if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
-            throw new LoraNotSupportedException(
-                $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan delta-kernel limit of {LoraDeltaGemvFusedF32Kernel.MaxRank} on VulkanLfm2MoeTransformerModel. Run it on CPU, or re-export at a lower rank.");
         // Descriptor-set budget: every token-level site (router included) takes one set in each delta stage's cache, every (layer, projection) expert group one in the packed kernel's.
         int tokenSites = 0;
         var expertGroups = new HashSet<(int, string)>();
@@ -106,7 +105,10 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
             throw new LoraNotSupportedException(
                 $"LoRA '{adapter.Name}': {tokenSites} token-level sites and {expertGroups.Count} expert groups exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; refused rather than failing mid-forward.");
         _loraValidated = adapter;
+        _loraValidatedEntries = entries;
     }
+
+    private int _loraValidatedEntries = -1;
 
     /// <summary>
     /// The site names this host's LoRA admission accepts (#2215): the short-conv, attention and dense-FFN sites, the router <c>mlp.gate</c> and the routed experts

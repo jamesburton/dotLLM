@@ -408,7 +408,7 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
     }
 
     [SkippableFact]
-    public void Admission_RefusesBeforeAnyStateChange_AndRankAboveTheKernelLimit()
+    public void Admission_RefusesBeforeAnyStateChange()
     {
         var model = Load("base.gguf");
         float[] baseline = Run(model, null);
@@ -423,7 +423,6 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
         {
             (One(0, "q_proj", 32, 32), "layer 0 'q_proj'"), (One(1, "in_proj", 32, 96), "layer 1 'in_proj'"), (One(1, "q_proj", 31, 32), "factors"),
             (One(0, "mlp.experts.0.gate_proj", 32, 64), "no such site"),
-            (One(1, "q_proj", 32, 32, rank: DotLLM.Vulkan.Kernels.LoraDeltaGemvFusedF32Kernel.MaxRank + 1), "rank"),
         })
         {
             var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(ad));
@@ -433,5 +432,45 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
         Assert.Equal(baseline, Run(model, null));
         Assert.Null(model.DefaultStateOwnerForTest.Owner);
         Assert.True(model.SupportsRuntimeLora);
+    }
+
+    /// <summary>Any rank (#2140 removed the Vulkan delta-kernel rank limit): a rank-40 q_proj adapter is admitted and matches the merged model at the site output.</summary>
+    [SkippableFact]
+    public void AnyRank_Rank40_MatchesMergedAtTheSite()
+    {
+        var model = Load("base.gguf");
+        var ad = MakeAdapter(40, 20f, (l, p) => l == 1 && p == Lfm3LoraSites.QProj);
+        model.RequireAdapterAcceptable(ad);
+        var merged = Load("merged-rank40.gguf", MergeEdit(ad));
+        (int, string) site = (1, Lfm3LoraSites.QProj);
+        var b = RunProbed(model, null, site);
+        var r = RunProbed(model, ad, site);
+        var e = RunProbed(merged, null, site);
+        float err = MaxDiff(e.Probes[site], r.Probes[site]), tol = SiteTol(e.Probes[site]), effect = MaxDiff(e.Probes[site], b.Probes[site]);
+        output.WriteLine($"rank 40 q_proj: site error {err:E3} (tol {tol:E3}, effect {effect:E3})");
+        Assert.True(effect > 100 * tol, $"rank-40 adapter has no measurable effect at the site ({effect:E3} vs tol {tol:E3})");
+        Assert.True(err < tol, $"rank-40 site output runtime vs merged {err:E3} >= {tol:E3}");
+    }
+
+    /// <summary>
+    /// Batch admission (#2140): an unappliable adapter anywhere in a batch is refused before ANY request of it runs, so a request ahead of it in the batch has not advanced
+    /// its KV cache or conv state.
+    /// </summary>
+    [SkippableFact]
+    public void ForwardBatch_RefusesTheWholeBatchBeforeAnyRequestRuns()
+    {
+        var model = Load("base.gguf");
+        var bad = new LoraAdapter("bad", 2, 2f, ["q_proj"]);
+        bad.AddLayerWeights(0, "q_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(32 * 2), LoraAdapter.AllocAligned(2 * 32), 32, 32));   // layer 0 is a conv layer
+        _owned.Add(bad);
+        using var s1 = model.CreateSequenceState()!; using var s2 = model.CreateSequenceState()!;
+        using var kv1 = model.CreateKvCache(16); using var kv2 = model.CreateKvCache(16);
+        var ex = Assert.Throws<LoraNotSupportedException>(() => model.ForwardBatch(
+        [
+            new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv1, SsmState = (ISsmState)s1 },
+            new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv2, SsmState = (ISsmState)s2, Adapter = bad },
+        ], -1));
+        output.WriteLine($"refused: {ex.Message}");
+        Assert.True(kv1.CurrentLength == 0, $"the first request ran before the batch was refused: its KV holds {kv1.CurrentLength} positions");
     }
 }

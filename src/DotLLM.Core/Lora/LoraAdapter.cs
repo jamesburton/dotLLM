@@ -276,7 +276,11 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                     if (w.InputDim != baseConfig.HiddenSize || w.OutputDim != kvOut) return false;
                     break;
                 case "o_proj":
-                    if (w.InputDim != qOut || w.OutputDim != baseConfig.HiddenSize) return false;
+                    // The attention output feeding o_proj is heads * V head dim: an MLA model's v_head_dim (DeepSeek: 128 against a 192 Q/K head) and a distinct-value-head-dim model's V dim
+                    // (MiMo-V2: 128 against 192), not heads * the Q/K head dim. Checking qOut here refused every real MLA o_proj adapter (#2143).
+                    int attnOut = baseConfig.MlaConfig is { } oMla ? baseConfig.NumAttentionHeads * oMla.VHeadDim
+                        : baseConfig.HasDistinctValueHeadDim ? baseConfig.NumAttentionHeads * baseConfig.GetValueHeadDim() : qOut;
+                    if (w.InputDim != attnOut || w.OutputDim != baseConfig.HiddenSize) return false;
                     break;
                 case "gate_proj":
                 case "up_proj":

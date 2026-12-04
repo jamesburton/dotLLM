@@ -348,6 +348,12 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
     public IReadOnlyList<ITensor> ForwardBatch(IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
     {
         ArgumentNullException.ThrowIfNull(requests);
+        // #2131 review: every adapter of the batch is admitted (sites, then the device memory its upload and the stage-1 tmp need) before ANY request runs, so a refusal never
+        // leaves earlier requests' conv state and KV advanced.
+        bool anyAdapter = false;
+        for (int i = 0; i < requests.Count; i++)
+            if (requests[i].Adapter is { } a) { RequireAdapterAcceptable(a); anyAdapter = true; }
+        if (anyAdapter) _host.AdmitBatchLoraUploads(requests, LoraSiteContract);
         var results = new ITensor[requests.Count];
         for (int i = 0; i < requests.Count; i++)
         {
@@ -453,6 +459,9 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
 
         // Whole-adapter admission before any state is touched (#2167): server 400 / CLI one line, never a half-applied forward.
         if (adapter is not null) RequireAdapterAcceptable(adapter);
+        // #2131: a zero-scale adapter is exactly a no-adapter request (validated above, so one this model cannot run is still refused): nothing is uploaded or dispatched, and
+        // the conv state and KV it writes are the base model's, so they are bound to the base.
+        if (adapter is not null && LoraScale.IsZero(adapter)) adapter = null;
 
         // #1786: an uncached forward on the model-owned conv state that starts at position 0 is a new sequence: drop the
         // previous prompt's short-conv history first (mirrors the CPU host). A caller-threaded state is never touched.

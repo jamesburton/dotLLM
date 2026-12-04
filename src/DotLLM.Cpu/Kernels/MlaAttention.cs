@@ -74,6 +74,33 @@ namespace DotLLM.Cpu.Kernels;
 public static class MlaAttention
 {
     /// <summary>
+    /// Test seam (#2143), false in production: the <c>q_b_proj</c> LoRA delta reads the Q latent BEFORE its RMSNorm, the same deliberate mistake as the CUDA hook's
+    /// <c>QbUnnormedInput</c> mutant, so a CPU test can measure how far that mistake moves the logits on a fixture before the GPU mutant is trusted to be observable.
+    /// Thread-static: only the calling thread's forwards are affected.
+    /// </summary>
+    [ThreadStatic]
+    internal static bool t_diagQbDeltaFromUnnormedLatent;
+
+    /// <summary>
+    /// Test seam (#2143), false in production: every MLA LoRA delta stores its stage-1 partial <c>tmp = B x</c> as BF16 (round to nearest even) before stage 2, as the CUDA and
+    /// Vulkan kernels do by default, so a CPU test can predict how far the BF16 tmp moves the logits against the F32 tmp. F32 factors only. Thread-static.
+    /// </summary>
+    [ThreadStatic]
+    internal static bool t_diagLoraTmpBf16;
+
+    /// <summary>
+    /// Test seam (#2143), false in production: the rows a MLA LoRA delta is added to are rounded to F16 before the delta (the base projection's F16 store on the GPU) and again after
+    /// it (the hook's in-place F16 store). Emulates on the CPU the two F16 stores of the CUDA hook at each adapted site, which is where a tmp-mode change gets digitised. Thread-static.
+    /// </summary>
+    [ThreadStatic]
+    internal static bool t_diagLoraF16Store;
+
+    private static void RoundToF16(Span<float> v)
+    {
+        for (int i = 0; i < v.Length; i++) v[i] = (float)(Half)v[i];
+    }
+
+    /// <summary>
     /// Full MLA forward pass from hidden states to post-<c>o_proj</c> output.
     /// Scalar reference implementation — optimise later.
     /// </summary>
@@ -227,7 +254,7 @@ public static class MlaAttention
             }
 
             ApplyLoraDelta(loraAdapter, loraLayer, "q_b_proj",
-                qLatentNormBuf, qBuf, seqLen, qLoraRank, qTotal);
+                t_diagQbDeltaFromUnnormedLatent ? qLatentBuf : qLatentNormBuf, qBuf, seqLen, qLoraRank, qTotal);
         }
         else
         {
@@ -457,6 +484,39 @@ public static class MlaAttention
                 + $"({inputDim}x{outputDim}).");
 
         float scale = adapter.Alpha / adapter.Rank;
+        if (t_diagLoraF16Store)
+        {
+            Span<float> rows = output.Slice(0, seqLen * outputDim);
+            RoundToF16(rows);
+            bool saved = t_diagLoraF16Store;
+            t_diagLoraF16Store = false;
+            try { ApplyLoraDelta(adapter, layer, projection, input, output, seqLen, inputDim, outputDim); }
+            finally { t_diagLoraF16Store = saved; }
+            RoundToF16(rows);
+            return;
+        }
+        if (t_diagLoraTmpBf16 && w.WeightDType == LoraWeightDType.F32 && w.ResolvedAWeightDType == LoraWeightDType.F32)
+        {
+            int rank = adapter.Rank;
+            float* bF = (float*)w.BHandle, aF = (float*)w.AHandle;   // B [rank, in], A [out, rank]
+            Span<float> tmp = rank <= 256 ? stackalloc float[rank] : new float[rank];
+            for (int t = 0; t < seqLen; t++)
+            {
+                for (int r = 0; r < rank; r++)
+                {
+                    float s = 0f;
+                    for (int k = 0; k < inputDim; k++) s += bF[r * inputDim + k] * input[t * inputDim + k];
+                    tmp[r] = BitConverter.UInt32BitsToSingle((uint)OlalaOps.ToBf16(s) << 16);
+                }
+                for (int m = 0; m < outputDim; m++)
+                {
+                    float acc = 0f;
+                    for (int r = 0; r < rank; r++) acc += aF[m * rank + r] * tmp[r];
+                    output[t * outputDim + m] += scale * acc;
+                }
+            }
+            return;
+        }
         // Phase 4d.6 — opt into the outer-product stage-2 fast path when
         // available (rank=16 + AVX-512). EnsureATransposedF32 is idempotent
         // and cheap on the cached path.
@@ -631,7 +691,7 @@ public static class MlaAttention
             }
 
             ApplyLoraDelta(loraAdapter, loraLayer, "q_b_proj",
-                qLatentNormBuf, qBuf, seqLen, qLoraRank, qTotal);
+                t_diagQbDeltaFromUnnormedLatent ? qLatentBuf : qLatentNormBuf, qBuf, seqLen, qLoraRank, qTotal);
         }
         else
         {
@@ -1042,7 +1102,7 @@ public static class MlaAttention
             }
 
             ApplyLoraDelta(loraAdapter, loraLayer, "q_b_proj",
-                qLatentNormBuf, qBuf, seqLen, qLoraRank, qTotal);
+                t_diagQbDeltaFromUnnormedLatent ? qLatentBuf : qLatentNormBuf, qBuf, seqLen, qLoraRank, qTotal);
         }
         else
         {

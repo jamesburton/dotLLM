@@ -34,26 +34,28 @@ public sealed unsafe partial class VulkanLfm3TransformerModel
 
     /// <inheritdoc/>
     /// <remarks>
-    /// Whole-adapter admission before any device work or state change: <see cref="Lfm3LoraSites.Validate"/> (sites, layer kinds, shapes, regions), the Vulkan delta-kernel rank limit, and the delta kernels' descriptor budget.
-    /// Cached per adapter instance.
+    /// Whole-adapter admission before any device work or state change: <see cref="Lfm3LoraSites.Validate"/> (sites, layer kinds, shapes, regions), the declared site contract
+    /// and the delta kernels' descriptor budget. Any rank (#2140: the delta kernels have no rank limit; the device memory of the factors and the stage-1 tmp is admitted when they
+    /// are staged, and for a batch before any of its requests runs). Cached per adapter instance and entry count.
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        if (ReferenceEquals(adapter, _loraValidated)) return;
+        int entries = adapter.EnumerateWeights()?.Count() ?? -1;
+        if (ReferenceEquals(adapter, _loraValidated) && entries == _loraValidatedEntries) return;
         Lfm3LoraSites.Validate(adapter, nameof(VulkanLfm3TransformerModel), Config);
         foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it
             if (!IsVulkanLoraSiteName(proj))
                 throw new LoraNotSupportedException($"LoRA '{adapter.Name}': site '{proj}' passed LFM3 validation but is not a declared VulkanLfm3TransformerModel site; refused rather than skipped.");
-        if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
-            throw new LoraNotSupportedException(
-                $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan delta-kernel limit of {LoraDeltaGemvFusedF32Kernel.MaxRank} on VulkanLfm3TransformerModel. Run it on CPU, or re-export at a lower rank.");
         int sites = 0;
         foreach (var _ in adapter.EnumerateWeights()!) sites++;
         if (sites > DescriptorSetCache.Capacity)
             throw new LoraNotSupportedException(
                 $"LoRA '{adapter.Name}': {sites} sites exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; refused rather than failing mid-forward.");
         _loraValidated = adapter;
+        _loraValidatedEntries = entries;
     }
+
+    private int _loraValidatedEntries = -1;
 
     /// <summary>
     /// The site names this host's LoRA admission accepts (#2215): the whole <see cref="Lfm3LoraSites"/> contract, including <c>attn_gate</c>, which the old uploader

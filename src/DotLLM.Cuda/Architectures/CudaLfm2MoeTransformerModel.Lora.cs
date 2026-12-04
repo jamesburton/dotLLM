@@ -49,6 +49,9 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
         ObjectDisposedException.ThrowIf(_disposed, this);
         RequireAdapterAcceptable(adapter);   // before any device work or state change (cached per adapter)
+        // #2140: a zero-scale adapter is exactly a no-adapter request (validated above, so one this model cannot run is still refused): nothing is staged or launched, and
+        // the conv state and KV it writes are the base model's, so they are bound to the base.
+        if (LoraScale.IsZero(adapter)) return Forward(tokenIds, positions, deviceId, kvCache);
         _context.MakeCurrent();
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA LFM2 LoRA: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
@@ -69,13 +72,20 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel
     }
 
     /// <inheritdoc/>
-    /// <remarks>Whole-adapter admission before anything is staged or enqueued (<see cref="Lfm2Lora.Validate"/>: sites, layer kinds, expert indices, shapes, regions), all as <see cref="LoraNotSupportedException"/>. Cached per adapter instance.</remarks>
+    /// <remarks>
+    /// Whole-adapter admission before anything is staged or enqueued (<see cref="Lfm2Lora.Validate"/>: sites, layer kinds, expert indices, shapes, regions), all as
+    /// <see cref="LoraNotSupportedException"/>. Any rank. Cached per adapter instance and entry count (an adapter that gains entries after admission is validated again).
+    /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        if (ReferenceEquals(adapter, _loraValidated)) return;
-        Lfm2Lora.Validate(adapter, Config);
+        int entries = adapter.EnumerateWeights()?.Count() ?? -1;
+        if (ReferenceEquals(adapter, _loraValidated) && entries == _loraValidatedEntries) return;
+        Lfm2Lora.Validate(adapter, Config, host: nameof(CudaLfm2MoeTransformerModel));
         _loraValidated = adapter;
+        _loraValidatedEntries = entries;
     }
+
+    private int _loraValidatedEntries = -1;
 
     /// <summary>Binds the single-slot conv state and the KV handle to the adapter of the forward about to run; resets a stale conv state when the sequence restarts.</summary>
     private void BindLoraOwners(IKvCache? cache, int firstPosition)
