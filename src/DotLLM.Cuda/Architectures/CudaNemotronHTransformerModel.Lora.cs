@@ -88,16 +88,24 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         CudaDriverApi.cuStreamSynchronize(streamH).ThrowOnError();   // the previous adapted layer's kernels may still read the index / scratch buffers
         if (rowsNeeded > _loraRowsCap)
         {
+            // #2140: admitted and allocated before the old buffers are released (released bytes count as freeable).
+            long bytes = 2 * rowsNeeded * sizeof(float);
+            CudaAdmission.EnsureFits("LoRA expert-path row scratch", bytes, releasedBytes: 2 * _loraRowsCap * sizeof(float), remedies: "Use a shorter prompt or free GPU memory");
+            CudaDriverApi.cuMemAlloc_v2(out nint x, (nuint)(rowsNeeded * sizeof(float))).ThrowOnError();
+            nint o;
+            try { CudaDriverApi.cuMemAlloc_v2(out o, (nuint)(rowsNeeded * sizeof(float))).ThrowOnError(); }
+            catch { CudaDriverApi.cuMemFree_v2(x); throw; }
             if (_loraXSched != 0) CudaDriverApi.cuMemFree_v2(_loraXSched);
             if (_loraOSched != 0) CudaDriverApi.cuMemFree_v2(_loraOSched);
-            CudaDriverApi.cuMemAlloc_v2(out _loraXSched, (nuint)(rowsNeeded * sizeof(float))).ThrowOnError();
-            CudaDriverApi.cuMemAlloc_v2(out _loraOSched, (nuint)(rowsNeeded * sizeof(float))).ThrowOnError();
+            _loraXSched = x; _loraOSched = o;
             _loraRowsCap = rowsNeeded;
         }
         if (idxNeeded > _loraIdxCap)
         {
+            CudaAdmission.EnsureFits("LoRA expert-path index scratch", idxNeeded * sizeof(int), releasedBytes: _loraIdxCap * sizeof(int));
+            CudaDriverApi.cuMemAlloc_v2(out nint idx, (nuint)(idxNeeded * sizeof(int))).ThrowOnError();
             if (_loraIdx != 0) CudaDriverApi.cuMemFree_v2(_loraIdx);
-            CudaDriverApi.cuMemAlloc_v2(out _loraIdx, (nuint)(idxNeeded * sizeof(int))).ThrowOnError();
+            _loraIdx = idx;
             _loraIdxCap = idxNeeded;
         }
         fixed (int* h = _loraIdxHost) CudaDriverApi.cuMemcpyHtoD_v2(_loraIdx, (nint)h, (nuint)(idxNeeded * sizeof(int))).ThrowOnError();
@@ -179,7 +187,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         RequireAdapterAcceptable(adapter);
-        if (NemotronHLora.IsZeroScale(adapter))
+        if (DotLLM.Core.Lora.LoraScale.IsZero(adapter))
         {
             // Every site's effective scale is 0: the base forward, bit for bit (no staging, no unfused expert route).
             var prev0 = _nemLora;
@@ -191,9 +199,13 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
             throw new NotSupportedException("CUDA Nemotron-H: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
         if (!ReferenceEquals(_nemLoraStaged?.Source, adapter))
         {
+            // #2140: admitted, then staged BEFORE the previous adapter is released (a refusal or a failed upload leaves the previous staging usable); the release is
+            // counted as freeable for the admission.
+            CudaAdmission.EnsureFits($"LoRA '{adapter.Name}' factor upload", CudaLoraWeightsF16.PlannedBytes(adapter), releasedBytes: _nemLoraStaged?.DeviceBytes ?? 0,
+                remedies: "Use a lower-rank adapter or free GPU memory");
+            var staged = new CudaMoeLoraHook(adapter, _layers.Where(l => l.Moe is not null).Select(l => l.Moe!.NumExperts).DefaultIfEmpty(1).Max());
             _nemLoraStaged?.Dispose();
-            _nemLoraStaged = null;
-            _nemLoraStaged = new CudaMoeLoraHook(adapter, _layers.Where(l => l.Moe is not null).Select(l => l.Moe!.NumExperts).DefaultIfEmpty(1).Max());
+            _nemLoraStaged = staged;
         }
         _nemLoraStaged.TmpBf16Override = LoraTmpBf16Override;
         _nemLoraStaged.Mutation = LoraMutation;

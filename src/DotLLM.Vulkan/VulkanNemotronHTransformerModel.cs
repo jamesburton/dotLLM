@@ -1039,6 +1039,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         // no cross-sequence fusion, because the stacked LM-head fan below has no delta hook.
         if (anyAdapter)
         {
+            AdmitBatchLoraUploads(requests);   // every upload of the batch admitted before any request runs (#2140)
             var adapted = new ITensor[requests.Count];
             try
             {

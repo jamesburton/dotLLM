@@ -14,7 +14,8 @@ namespace DotLLM.Vulkan;
 /// <see cref="MoeIndexedLoraDeltaW16Kernel"/> (one dispatch per (layer, projection), the shader picks each expanded row's expert) for the routed experts, recorded right after the base projection;
 /// factors are resident F16 (BF16 / F32 by <c>DOTLLM_VK_LORA_FACTORS</c>) with <c>alpha / rank</c> folded into <c>B</c>. While an adapter is active the MoE layer takes the indexed (non-grouped,
 /// no xDiv) expert path, whose expanded rows the delta hooks into; the grouped coopmat / MMQ prefill has no delta hook and is bypassed, never silently skipped.
-/// The rank limit is the shared delta kernels' (<see cref="LoraDeltaGemvFusedF32Kernel.MaxRank"/>); it is lifted for every host at once by the tiled-rank work of the epic.
+/// No rank cap (#2140: the delta kernels walk the rank in tiles). Uploads and the stage-1 scratch are admitted against free device memory before they are
+/// allocated, and a grown scratch is allocated before the old one is released; a batch admits every upload before any request runs.
 /// </summary>
 public sealed partial class VulkanNemotronHTransformerModel
 {
@@ -86,9 +87,6 @@ public sealed partial class VulkanNemotronHTransformerModel
         LoraDora.RequireNone(adapter, nameof(VulkanNemotronHTransformerModel));   // #2171: first, so even an unbuilt host refuses DoRA by name
         if (ReferenceEquals(adapter, _loraValidated)) return;
         NemotronHLora.Validate(adapter, nameof(VulkanNemotronHTransformerModel), Config.NumLayers, LoraSiteShape);
-        if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
-            throw new LoraNotSupportedException(
-                $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the shared Vulkan delta kernels' limit of {LoraDeltaGemvFusedF32Kernel.MaxRank} (lifted for all hosts by the epic's tiled-rank work).");
         if (adapter.EnumerateWeights()!.Count(e => !NemotronHLora.TryParseExpertSite(e.Proj, out _, out _)) > DescriptorSetCache.Capacity)
             throw new LoraNotSupportedException($"LoRA '{adapter.Name}': more token-level sites than the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel holds.");
         _loraValidated = adapter;
@@ -127,7 +125,7 @@ public sealed partial class VulkanNemotronHTransformerModel
     private VulkanLoraAdapter? BeginLora(ILoraAdapter adapter, int maxRows)
     {
         RequireAdapterAcceptable(adapter);
-        if (NemotronHLora.IsZeroScale(adapter))
+        if (DotLLM.Core.Lora.LoraScale.IsZero(adapter))
         {
             // Every site's effective scale is 0: the base forward, bit for bit (no upload, no dispatch, no bypassed grouped-expert route).
             var prev0 = _currentLora;
@@ -135,16 +133,20 @@ public sealed partial class VulkanNemotronHTransformerModel
             return prev0;
         }
         _loraCache ??= new VulkanLoraAdapterCache(_device);
-        int before = _loraCache.Count;
+        long before = _loraCache.Epoch;   // an eviction + upload keeps Count but frees buffers: compare the epoch
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), LoraSiteContract);
         LoraKernel(vk.Format);
         if (vk.PackedGroupCount > 0) _moeLoraPacked ??= MoeIndexedLoraDeltaW16Kernel.Create(_device, _spvDir);
         long needed = (long)maxRows * vk.Rank * LoraTmpElemBytes(vk.Format);
-        bool changed = _loraCache.Count != before;
+        bool changed = _loraCache.Epoch != before;
         if (_loraTmp is null || _loraTmpBytes < needed)
         {
+            // Admitted and allocated before the old tmp is released: a refusal or a failed allocation leaves the old (smaller, still valid) tmp in place.
+            long bytes = Math.Max(16, needed);
+            VulkanLoraAdmission.EnsureFits(_device, $"LoRA rank-{vk.Rank} stage-1 scratch for {maxRows} rows", bytes);
+            var grown = _device.AllocateDeviceLocal(bytes);
             _loraTmp?.Dispose();
-            _loraTmp = _device.AllocateDeviceLocal(Math.Max(16, needed));
+            _loraTmp = grown;
             _loraTmpBytes = needed;
             changed = true;
         }
@@ -187,14 +189,18 @@ public sealed partial class VulkanNemotronHTransformerModel
     {
         if (_currentLora is not { } lora) return;
         int key = LoraLayerKey(layer, "mlp.experts.*." + kind);
-        if (key < 0 || lora.GetExperts(key, kind) is not { } pe) return;
-        if (pe.InputDim != inputDim || pe.OutputDim != outputDim)
-            throw new InvalidOperationException($"LoRA layer {key} expert '{kind}' is {pe.InputDim}x{pe.OutputDim}; the expert projection is {inputDim}x{outputDim}.");
-        KernelSupport.ComputeToComputeBarrier(cmdBuf);
-        _moeLoraPacked!.Record(cmdBuf, x, _state.MoeTopkIndices!, pe.SlotOf, pe.B, pe.A, y, rows: rows, inputDim: inputDim, outputDim: outputDim, rank: pe.Rank, numExperts: pe.NumExperts,
-            fmt: lora.Format == VulkanLoraAdapter.FactorFormat.F32 ? 2 : (int)lora.Format);
-        KernelSupport.ComputeToComputeBarrier(cmdBuf);
-        LoraExpertDispatches++;
+        if (key < 0 || lora.GetExperts(key, kind) is not { } chunks) return;
+        // A group larger than maxStorageBufferRange is split into several buffers (#2140), each slot table naming only its own experts: every row is touched by exactly one dispatch.
+        foreach (var pe in chunks)
+        {
+            if (pe.InputDim != inputDim || pe.OutputDim != outputDim)
+                throw new InvalidOperationException($"LoRA layer {key} expert '{kind}' is {pe.InputDim}x{pe.OutputDim}; the expert projection is {inputDim}x{outputDim}.");
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            _moeLoraPacked!.Record(cmdBuf, x, _state.MoeTopkIndices!, pe.SlotOf, pe.B, pe.A, y, rows: rows, inputDim: inputDim, outputDim: outputDim, rank: pe.Rank, numExperts: pe.NumExperts,
+                fmt: lora.Format == VulkanLoraAdapter.FactorFormat.F32 ? 2 : (int)lora.Format);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            LoraExpertDispatches++;
+        }
     }
 
     /// <summary>LoRA-aware forward (#2143): the adapter is admitted whole before any device work.</summary>
@@ -264,6 +270,16 @@ public sealed partial class VulkanNemotronHTransformerModel
         if (_routingCapture is null) return;
         foreach (var b in _routingCapture) b?.Dispose();
         _routingCapture = null;
+    }
+
+    /// <summary>Admits every upload (and the largest stage-1 scratch) a batch still needs before any of its requests runs (#2140).</summary>
+    private void AdmitBatchLoraUploads(IReadOnlyList<SequenceForwardRequest> requests)
+    {
+        var fmt = FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment());
+        long tmp = 0;
+        foreach (var r in requests)
+            if (r.Adapter is { } a && !LoraScale.IsZero(a)) tmp = Math.Max(tmp, (long)Math.Max(r.TokenIds.Length, 1) * Math.Max(1, MaxTopK()) * a.Rank * LoraTmpElemBytes(fmt));
+        VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), fmt, LoraSiteContract, scratchBytes: Math.Max(0, tmp - _loraTmpBytes));
     }
 
     private int MaxTopK()

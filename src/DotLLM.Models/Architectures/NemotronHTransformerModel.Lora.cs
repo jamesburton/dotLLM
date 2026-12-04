@@ -94,7 +94,7 @@ public sealed unsafe partial class NemotronHTransformerModel
     {
         RequireAdapterAcceptable(adapter);
         var prev = _lora;
-        _lora = NemotronHLora.IsZeroScale(adapter) ? null : adapter;   // a zero-scale adapter is the base forward, bit for bit
+        _lora = DotLLM.Core.Lora.LoraScale.IsZero(adapter) ? null : adapter;   // a zero-scale adapter is the base forward, bit for bit
         return prev;
     }
 

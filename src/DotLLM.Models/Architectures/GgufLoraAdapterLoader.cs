@@ -47,8 +47,36 @@ public static unsafe class GgufLoraAdapterLoader
     };
 
 
-    /// <summary>GGUF site name (<c>attn_output</c>) to the projection name the runtime models use (<c>o_proj</c>); null when not a projection site.</summary>
-    internal static string? MapSite(string site, string? adapterArchitecture = null) => site switch
+    /// <summary>
+    /// Maps a llama.cpp LoRA site name to the runtime site, by model family: Inkling 2 (#2143) has its own site names, and <c>attn_gate</c> there is the attention OUTPUT gate (<c>gate_attn</c>), not the Qwen3.5 GDN
+    /// <c>in_proj_z</c> the generic map assigns it. llama.cpp names (<c>inkling2.cpp</c>): attn_q/k/v/output, attn_gate, attn_sink_proj, attn_rel, attn_k_conv_proj / attn_v_conv_proj, ffn_gate_inp,
+    /// loop_{q,k,v,ffn}_ctrl_{down,gain,forget}.
+    /// </summary>
+    internal static string? MapSite(string site, string? adapterArchitecture = null)
+    {
+        if (adapterArchitecture is "inkling2" or "inkling2_loop")
+        {
+            switch (site)
+            {
+                case "attn_q": return "q_proj";
+                case "attn_k": return "k_proj";
+                case "attn_v": return "v_proj";
+                case "attn_output": return "o_proj";
+                case "attn_gate": return "gate_attn";
+                case "attn_sink_proj": return "attn_sink_proj";
+                case "attn_rel": return "rel_proj";
+                case "attn_k_conv_proj": return "k_conv_proj";
+                case "attn_v_conv_proj": return "v_conv_proj";
+                case "ffn_gate_inp": return "mlp.gate";
+            }
+            if (site.Split('_') is ["loop", var kind and ("q" or "k" or "v" or "ffn"), "ctrl", var mat and ("down" or "gain" or "forget")])
+                return $"controllers.{kind switch { "q" => "attn", "ffn" => "mlp", _ => kind }}.{mat}_weight";
+            return null;
+        }
+        return MapGeneric(site, adapterArchitecture);
+    }
+
+    private static string? MapGeneric(string site, string? adapterArchitecture) => site switch
     {
         // LFM2 / LFM2-MoE / LFM3 (#2167): the short-conv projections, and LFM3's per-head attention gate (distinct from the Qwen3.5 attn_gate = GDN in_proj_z).
         "shortconv.in_proj" => "in_proj",
@@ -104,6 +132,9 @@ public static unsafe class GgufLoraAdapterLoader
         // The adapter file names the architecture it was trained for (llama.cpp writes general.architecture); the server loads adapters with no base config, so this must not depend on one (#2167).
         string adapterArch = md.GetStringOrDefault("general.architecture", "");
         if (adapterArch.Length == 0 && baseConfig is not null) adapterArch = baseConfig.Architecture == DotLLM.Core.Configuration.Architecture.Lfm3 ? "lfm3" : "";
+        // Inkling 2 (#2143): a supplied base config wins over the adapter file's own architecture.
+        if (baseConfig is not null)
+            adapterArch = baseConfig.Architecture == DotLLM.Core.Configuration.Architecture.Inkling2 ? "inkling2" : adapterArch is "inkling2" or "inkling2_loop" ? "" : adapterArch;
         bool nemotronH = baseConfig?.Architecture is DotLLM.Core.Configuration.Architecture.NemotronH or DotLLM.Core.Configuration.Architecture.NemotronHMoe || adapterArch is "nemotron_h" or "nemotron_h_moe";   // #2143: ssm_in / ssm_out are the Mamba2 projections here
         var pairs = new Dictionary<(int Layer, string Proj), (GgufTensorDescriptor A, GgufTensorDescriptor? B)>();
         var vision = new List<string>();

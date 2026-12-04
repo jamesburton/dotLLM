@@ -12,6 +12,9 @@ namespace DotLLM.Tests.Unit.Models.Architectures;
 /// <see cref="Fx.MinRouterGap"/> for the base and every cross-check adapter, a measurable effect of every single site (a dead site passes any oracle), and both merged
 /// oracles (F32 sites with the ssm scales; the Q8_0 grid for expert sites) agreeing with the CPU hooks.
 /// </summary>
+// Serialized with the classes that toggle NemotronHTransformerModel.GroupedMoePrefill: a toggle between a hook run and its merged run switches the MoE body (grouped vs per-token)
+// between the two and moved a tight oracle case once in ~6 parallel runs (layer 1 v_proj, F32Scaled).
+[Collection("NemotronHMoeStatics")]
 public sealed class NemotronHLoraGpuFixtureTests(ITestOutputHelper output)
 {
     /// <summary>The SSM storages the GPU suites build (CUDA: F32Scaled; Vulkan: Nvfp4Scaled and F32Unscaled) and the Vulkan F32-arm twin.</summary>
