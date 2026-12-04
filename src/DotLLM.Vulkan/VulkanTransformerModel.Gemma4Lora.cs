@@ -20,6 +20,9 @@ public sealed partial class VulkanTransformerModel
     /// <summary>Factor format and device bytes of the adapter the last adapter-carrying forward used (test / reporting seam).</summary>
     internal VulkanLoraAdapter.FactorFormat? LastLoraFormat { get; private set; }
 
+    /// <summary>Whether the 16-bit delta kernels of the adapter-carrying forward last run stored the stage-1 tmp as BF16 (test / reporting seam; false for F32 factors).</summary>
+    internal bool LastLoraTmpBf16 { get; private set; }
+
     /// <summary>Resident device bytes of the factors of the adapter last used.</summary>
     internal long LastLoraDeviceBytes { get; private set; }
 

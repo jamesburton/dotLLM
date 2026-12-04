@@ -4446,6 +4446,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // with the same adapter hit the cache and pay zero upload cost.
         var vkLora = _loraCache.GetOrAdd(adapter, ChooseLoraFactorFormat(adapter), LoraSiteContract);   // F32 factors on every layout but the Gemma 4 backbone (16-bit there, #2159)
         LastLoraFormat = vkLora.Format;
+        LastLoraTmpBf16 = vkLora.Format != VulkanLoraAdapter.FactorFormat.F32 && LoraTmpBf16Wanted;
         LastLoraDeviceBytes = vkLora.DeviceBytes;
         if (!ReferenceEquals(_loraW16CachesFor, adapter)) { InvalidateLoraW16Caches(); _loraW16CachesFor = adapter; }   // the delta kernels' descriptor caches never evict: an adapter switch starts them empty
 

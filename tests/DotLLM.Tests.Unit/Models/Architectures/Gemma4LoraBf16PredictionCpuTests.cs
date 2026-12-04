@@ -227,6 +227,166 @@ public sealed class Gemma4LoraBf16PredictionCpuTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// The Vulkan rank-1 / scale-3 BF16-factor failure at a57ab71b (#2159 round 6). The device holds <c>BF16(3 * B)</c> (<c>VulkanLoraAdapter.UploadOne</c> folds alpha / rank into the F16-exact B in F32,
+    /// then narrows; bit-checked by <see cref="RankOne_ScaleThree_HostStagedBytes_EqualTheHeldEmulator"/>), the old emulator held <c>BF16(B)</c> and applied the 3 at runtime: two different 2^-9 roundings of
+    /// every B element on a fixture whose BF16-factor shift is 40% of the effect, so the old emulator was the wrong oracle (held vs old 3.1e-1 here, against a tight bound of 2e-2). It does NOT explain the
+    /// device: the held BF16 emulator is 4.5e-2 from the held F16 one, but the runner measured the device's BF16 arm 1.807e-1 from its F16 arm (which matches the held F16 emulator to 1.25e-3), and a
+    /// base-drift-sized perturbation moves every arm by only ~3e-3 (<see cref="RankOne_ScaleThree_SensitivityToBaseDrift"/>). The remaining ~0.13 is device-side and unexplained; the Vulkan class now gates the
+    /// BF16-factor arm on the held emulator and adds an exact-grid kernel-format A/B and a repeat arm to localise it. Also pins: a power-of-two scale makes both fold orders bit-identical (every other
+    /// Vulkan case), and the held factors merged into F32 weights equal the held adapter (the merged oracle the Vulkan test now uses).
+    /// </summary>
+    [Fact]
+    public void RankOne_ScaleThree_Bf16Factors_FoldOrder_ReproducesTheVulkanGap()
+    {
+        var cfg = Kit.MoeCfg;
+        var spec = new Kit.Spec(Rank: 1, Alpha: 3f, Seed: 9);
+        string basePath = Write(SyntheticGemma4Gguf.BuildGemma4(cfg, Seed));
+        using var plain = Kit.BuildAdapter("r1-plain", cfg, spec);
+        using var oldEmu = Kit.BuildAdapter("r1-old-emu", cfg, spec with { FactorsBf16 = true });
+        using var heldF16 = Kit.BuildDeviceHeldAdapter("r1-held-f16", cfg, spec);
+        using var heldBf16 = Kit.BuildDeviceHeldAdapter("r1-held-bf16", cfg, spec with { FactorsBf16 = true });
+        float[] none = Kit.CpuRun(basePath, null, false, Tok, Pos);
+        float[] f32 = Kit.CpuRun(basePath, plain, false, Tok, Pos);
+        float[] old = Kit.CpuRun(basePath, oldEmu, false, Tok, Pos);
+        float[] hF16 = Kit.CpuRun(basePath, heldF16, false, Tok, Pos);
+        float[] hBf16 = Kit.CpuRun(basePath, heldBf16, false, Tok, Pos);
+        float[] hF16Tmp = Kit.CpuRun(basePath, heldF16, false, Tok, Pos, bf16Tmp: true);
+        float[] plainTmp = Kit.CpuRun(basePath, plain, false, Tok, Pos, bf16Tmp: true);
+        float[] mergedHeld = Kit.CpuRun(Write(Kit.BuildMerged(cfg, false, Seed, spec, deviceHeld: true)), null, false, Tok, Pos);
+
+        float effect = Kit.MaxDiff(none, f32);
+        float oldShift = Kit.MaxDiff(f32, old), heldVsOld = Kit.MaxDiff(hBf16, old), bf16VsF16 = Kit.MaxDiff(hBf16, hF16), f16Held = Kit.MaxDiff(hF16, f32);
+        float tmpHeldShift = Kit.MaxDiff(hF16Tmp, hF16), tmpPlainVsHeld = Kit.MaxDiff(plainTmp, hF16Tmp), mergedVsHeld = Kit.MaxDiff(mergedHeld, hF16);
+        // The Vulkan tight bound for this case: MergeFloor 2e-3 + 3 x base drift (7.75e-4) + 2% of the effect.
+        float tight = 2e-3f + 3 * 7.75e-4f + 0.02f * effect;
+        _out.WriteLine($"rank1/scale3: effect={effect:E3}; old-emulator BF16-factor shift vs F32 = {oldShift:E3} (runner printed 3.091e-1)");
+        _out.WriteLine($"  held BF16(3B) vs old emulator 3*BF16(B) = {heldVsOld:E3} (runner device vs old emulator 3.539e-1; tight bound {tight:E3})");
+        _out.WriteLine($"  held BF16(3B) vs held F16(3B) = {bf16VsF16:E3} (runner device BF16 vs device F16 factors 1.807e-1)");
+        _out.WriteLine($"  held F16(3B) vs plain CPU adapter = {f16Held:E3} (runner device F16 vs plain CPU adapter 1.129e-2, held shift 1.046e-2)");
+        _out.WriteLine($"  held F16 BF16-tmp shift = {tmpHeldShift:E3}; plain-adapter BF16 tmp vs held BF16 tmp = {tmpPlainVsHeld:E3}; held merged into F32 vs held adapter = {mergedVsHeld:E3}");
+
+        Assert.True(effect > 0.3f);
+        Assert.True(heldVsOld > tight, $"substitution: the old fold order must be distinguishable from the device's at the tight bound ({heldVsOld:E3} <= {tight:E3}), else the gate cannot see it");
+        Assert.True(f16Held > 0f && f16Held < 0.05f * effect, $"the F16 held re-rounding is live and small ({f16Held:E3})");
+        Assert.True(mergedVsHeld < 1e-3f, $"the held factors merged into F32 weights must equal the held adapter (accumulation order only): {mergedVsHeld:E3}");
+
+        // Control: a power-of-two scale (alpha 16, rank 4 = 4) makes both fold orders the same values, so no other Vulkan case changes.
+        var p2 = new Kit.Spec();
+        using var p2Old = Kit.BuildAdapter("p2-old-emu", cfg, p2 with { FactorsBf16 = true });
+        using var p2Held = Kit.BuildDeviceHeldAdapter("p2-held-bf16", cfg, p2 with { FactorsBf16 = true });
+        using var p2Plain = Kit.BuildAdapter("p2-plain", cfg, p2);
+        using var p2HeldF16 = Kit.BuildDeviceHeldAdapter("p2-held-f16", cfg, p2);
+        float p2Bf16 = Kit.MaxDiff(Kit.CpuRun(basePath, p2Old, false, Tok, Pos), Kit.CpuRun(basePath, p2Held, false, Tok, Pos));
+        float p2F16 = Kit.MaxDiff(Kit.CpuRun(basePath, p2Plain, false, Tok, Pos), Kit.CpuRun(basePath, p2HeldF16, false, Tok, Pos));
+        _out.WriteLine($"power-of-two scale 4: held vs old emulator BF16 = {p2Bf16:E3}, F16 = {p2F16:E3}");
+        Assert.True(p2Bf16 < 1e-5f && p2F16 < 1e-5f, $"a power-of-two scale folds exactly: {p2Bf16:E3} / {p2F16:E3}");
+    }
+
+    /// <summary>
+    /// How sensitive is each rank-1 / scale-3 arm to a perturbation of the size of the device-vs-CPU base drift? Every 2-D base matrix gets a deterministic relative perturbation (1e-5..1e-3), and each arm
+    /// (held F16 factors, held BF16 factors, old emulator) is compared with its unperturbed self: a pointwise device-vs-emulator gate is only meaningful when this is far below the tight bound.
+    /// </summary>
+    [Fact]
+    public void RankOne_ScaleThree_SensitivityToBaseDrift()
+    {
+        var cfg = Kit.MoeCfg;
+        var spec = new Kit.Spec(Rank: 1, Alpha: 3f, Seed: 9);
+        string basePath = Write(SyntheticGemma4Gguf.BuildGemma4(cfg, Seed));
+        using var heldF16 = Kit.BuildDeviceHeldAdapter("s-held-f16", cfg, spec);
+        using var heldBf16 = Kit.BuildDeviceHeldAdapter("s-held-bf16", cfg, spec with { FactorsBf16 = true });
+        using var oldEmu = Kit.BuildAdapter("s-old", cfg, spec with { FactorsBf16 = true });
+        float[] b0 = Kit.CpuRun(basePath, null, false, Tok, Pos), f0 = Kit.CpuRun(basePath, heldF16, false, Tok, Pos), h0 = Kit.CpuRun(basePath, heldBf16, false, Tok, Pos), o0 = Kit.CpuRun(basePath, oldEmu, false, Tok, Pos);
+        foreach (float rel in new[] { 1e-5f, 1e-4f, 1e-3f })
+        {
+            uint st = 0x2545F491u;
+            string pPath = Write(SyntheticGemma4Gguf.BuildTransformed(cfg, false, Seed, (name, inK, outM, w) =>
+            {
+                var r = (float[])w.Clone();
+                for (int i = 0; i < r.Length; i++) { st = st * 1664525u + 1013904223u; r[i] *= 1f + rel * (((st >> 8) / (float)(1 << 24)) * 2f - 1f); }
+                return r;
+            }));
+            float drift = Kit.MaxDiff(b0, Kit.CpuRun(pPath, null, false, Tok, Pos));
+            float dF16 = Kit.MaxDiff(f0, Kit.CpuRun(pPath, heldF16, false, Tok, Pos)), dBf16 = Kit.MaxDiff(h0, Kit.CpuRun(pPath, heldBf16, false, Tok, Pos)), dOld = Kit.MaxDiff(o0, Kit.CpuRun(pPath, oldEmu, false, Tok, Pos));
+            _out.WriteLine($"weights x (1 +- {rel:E0}): base drift={drift:E3}; held F16 moved {dF16:E3}; held BF16 moved {dBf16:E3}; old emulator moved {dOld:E3}");
+        }
+        // The same drift on the delta itself (a relative perturbation of the stage-1 sum, no rounding), for the rank-1 arms and for moe-all's BF16-factor arm (runner: Vulkan vs emulator 1.130e-2 there).
+        using var allBf16 = Kit.BuildAdapter("s-all-bf16", cfg, new Kit.Spec(FactorsBf16: true));
+        float[] a0 = Kit.CpuRun(basePath, allBf16, false, Tok, Pos);
+        foreach (float nz in new[] { 1e-6f, 1e-4f, 1e-3f })
+            _out.WriteLine($"delta x (1 +- {nz:E0}): held F16 moved {Kit.MaxDiff(f0, Kit.CpuRun(basePath, heldF16, false, Tok, Pos, stage1Noise: nz)):E3}; held BF16 moved {Kit.MaxDiff(h0, Kit.CpuRun(basePath, heldBf16, false, Tok, Pos, stage1Noise: nz)):E3}; "
+                + $"old emulator moved {Kit.MaxDiff(o0, Kit.CpuRun(basePath, oldEmu, false, Tok, Pos, stage1Noise: nz)):E3}; moe-all BF16 factors moved {Kit.MaxDiff(a0, Kit.CpuRun(basePath, allBf16, false, Tok, Pos, stage1Noise: nz)):E3}");
+    }
+
+    /// <summary>
+    /// The host half of the Vulkan 16-bit upload, bit for bit: the bytes <c>VulkanLoraAdapter.UploadOne</c> stages for the rank-1 / scale-3 adapter (scale folded into B by <c>DequantAndScale</c>, then
+    /// <c>Narrow</c>) equal <see cref="Kit.DeviceHeldFactors"/> for F16 and BF16 on every site. So the device holds exactly what the held emulator assumes, and any device-vs-held-emulator gap is device-side.
+    /// </summary>
+    [Fact]
+    public unsafe void RankOne_ScaleThree_HostStagedBytes_EqualTheHeldEmulator()
+    {
+        var cfg = Kit.MoeCfg;
+        var spec = new Kit.Spec(Rank: 1, Alpha: 3f, Seed: 9);
+        float scale = spec.Alpha / spec.Rank;
+        int sites = 0;
+        foreach (var fmt in new[] { DotLLM.Vulkan.VulkanLoraAdapter.FactorFormat.F16, DotLLM.Vulkan.VulkanLoraAdapter.FactorFormat.BF16 })
+        {
+            bool bf16 = fmt == DotLLM.Vulkan.VulkanLoraAdapter.FactorFormat.BF16;
+            foreach (var (layer, proj) in Kit.Sites(cfg, spec))
+            {
+                var (a, b) = Kit.Factors(cfg, spec, layer, proj);   // the host adapter's F32 (F16-exact) values
+                var (ha, hb) = Kit.DeviceHeldFactors(cfg, spec with { FactorsBf16 = bf16 }, layer, proj);
+                var (inDim, _) = Kit.Dims(cfg, layer, proj);
+                var scaled = new float[b.Length];
+                fixed (float* bp = b) DotLLM.Vulkan.VulkanLoraAdapter.DequantAndScale(bp, LoraWeightDType.F32, inDim, spec.Rank, scale, scaled);
+                ushort[] bBits = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(DotLLM.Vulkan.VulkanLoraAdapter.Narrow(scaled, fmt)).ToArray();
+                ushort[] aBits = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(DotLLM.Vulkan.VulkanLoraAdapter.Narrow(a, fmt)).ToArray();
+                for (int i = 0; i < hb.Length; i++)
+                    Assert.Equal(BitConverter.SingleToUInt32Bits(hb[i]), Widen(bBits[i], bf16));
+                for (int i = 0; i < ha.Length; i++)
+                    Assert.Equal(BitConverter.SingleToUInt32Bits(ha[i]), Widen(aBits[i], bf16));
+                sites++;
+            }
+        }
+        _out.WriteLine($"{sites} (site, format) pairs: staged B / A bits == held emulator bits");
+        Assert.True(sites > 40);
+
+        static uint Widen(ushort h, bool bf16) => bf16 ? (uint)h << 16 : BitConverter.SingleToUInt32Bits((float)BitConverter.UInt16BitsToHalf(h));
+    }
+
+    /// <summary>
+    /// The exact-grid rank-1 / scale-3 fixture of the Vulkan kernel-format A/B (<c>Gemma4Moe_RankOne_ScaleThree_ExactGrid_Bf16EqualsF16</c>): base weights on 2^-9, A on 2^-3, B on 2^-6, so 3B is a
+    /// multiple of 3/64 below 39/64 and every factor is exact in F16 AND BF16. Pins on the CPU that both fold orders and both formats hold the same values (so a device BF16 arm must equal its F16 arm), that
+    /// the held factors merged into F32 weights equal the adapter, and that the adapter still moves the logits enough for the comparison to fail.
+    /// </summary>
+    [Fact]
+    public void RankOne_ScaleThree_ExactGrid_EveryFormatHoldsTheSameValues()
+    {
+        var cfg = Kit.MoeCfg;
+        var spec = new Kit.Spec(Rank: 1, Alpha: 3f, Seed: 9, Grid: true);
+        string basePath = Write(Kit.GridBase(cfg, false, Seed));
+        using var plain = Kit.BuildAdapter("g-plain", cfg, spec);
+        using var oldEmu = Kit.BuildAdapter("g-old", cfg, spec with { FactorsBf16 = true });
+        using var hF16 = Kit.BuildDeviceHeldAdapter("g-hf16", cfg, spec);
+        using var hBf16 = Kit.BuildDeviceHeldAdapter("g-hbf16", cfg, spec with { FactorsBf16 = true });
+        float[] none = Kit.CpuRun(basePath, null, false, Tok, Pos), f32 = Kit.CpuRun(basePath, plain, false, Tok, Pos);
+        float[] merged = Kit.CpuRun(Write(Kit.BuildMerged(cfg, false, Seed, spec)), null, false, Tok, Pos);
+        float effect = Kit.MaxDiff(none, f32);
+        float dOld = Kit.MaxDiff(f32, Kit.CpuRun(basePath, oldEmu, false, Tok, Pos)), dF16 = Kit.MaxDiff(f32, Kit.CpuRun(basePath, hF16, false, Tok, Pos)), dBf16 = Kit.MaxDiff(f32, Kit.CpuRun(basePath, hBf16, false, Tok, Pos));
+        _out.WriteLine($"exact-grid rank1/scale3: effect={effect:E3}; plain vs old BF16 emulator {dOld:E3}, vs held F16 {dF16:E3}, vs held BF16 {dBf16:E3}; vs merged {Kit.MaxDiff(f32, merged):E3}");
+        Assert.True(effect > 0.3f, $"the grid adapter must move the logits (effect {effect:E3})");
+        foreach (var (layer, proj) in Kit.Sites(cfg, spec))
+        {
+            var (a, b) = Kit.Factors(cfg, spec, layer, proj);
+            var (ha, hb) = Kit.DeviceHeldFactors(cfg, spec with { FactorsBf16 = true }, layer, proj);
+            var (fa, fb) = Kit.DeviceHeldFactors(cfg, spec, layer, proj);
+            for (int i = 0; i < b.Length; i++) { Assert.Equal(3f * b[i], hb[i]); Assert.Equal(hb[i], fb[i]); }
+            for (int i = 0; i < a.Length; i++) { Assert.Equal(a[i], ha[i]); Assert.Equal(ha[i], fa[i]); }
+        }
+        Assert.True(dOld < 1e-5f && dF16 < 1e-5f && dBf16 < 1e-5f, "every format and fold order holds the plain values on the grid");
+        Assert.True(Kit.MaxDiff(f32, merged) < 1e-3f);
+    }
+
     [Fact]
     public void DensePleSharedKv_AllSites() => Predict(Kit.DenseCfg, new Kit.Spec(), "dense-ple", expectBigAttentionShift: true);
 }

@@ -95,43 +95,47 @@ public sealed class VulkanGemma4LoraTests : IDisposable
         }
     }
 
-    /// <summary>The full comparison for one fixture and adapter spec: CPU base == Vulkan base, Vulkan adapter == merged and == CPU adapter, the factors really are 16-bit.</summary>
+    /// <summary>
+    /// The full comparison for one fixture and adapter spec: CPU base == Vulkan base, Vulkan adapter == merged and == CPU adapter, the factors really are 16-bit.
+    /// When alpha / rank is not a power of two on the 16-bit path, the host folds the scale into B BEFORE narrowing (<c>VulkanLoraAdapter.UploadOne</c>), so the device holds <c>N(scale * B)</c>: every oracle
+    /// (the CPU adapter, the merged weights, the reduced-precision emulators) is then built from those device-held factors (<see cref="Kit.DeviceHeldFactors"/>), and every comparison keeps its plain tight bound.
+    /// </summary>
     private (float[] VkBase, float[] VkAd, float[] VkMerged, float Effect) Compare(SyntheticGemma4Config cfg, bool diffusion, Kit.Spec spec, string spv, string what,
         VulkanLoraAdapter.FactorFormat expectFormat = VulkanLoraAdapter.FactorFormat.F16)
     {
+        bool held = expectFormat != VulkanLoraAdapter.FactorFormat.F32 && !Kit.IsPowerOfTwoScale(spec.Alpha / spec.Rank);
         string basePath = Write(Build(cfg, diffusion));
-        string mergedPath = Write(Kit.BuildMerged(cfg, diffusion, Seed, spec));
+        string mergedPath = Write(Kit.BuildMerged(cfg, diffusion, Seed, spec, deviceHeld: held));
         using var adapter = Kit.BuildAdapter("vk-g4-" + what, cfg, spec);
+        using var heldAdapter = held ? Kit.BuildDeviceHeldAdapter("vk-g4-held-" + what, cfg, spec) : null;
+        var oracle = heldAdapter ?? adapter;
         var fmt = default(VulkanLoraAdapter.FactorFormat?);
+        bool tmp16 = true;
         float[] vkBase = VkRun(basePath, spv, null, diffusion);
-        float[] vkAd = Vk(basePath, spv, m => { var r = Forward(m, adapter, diffusion); fmt = m.LastLoraFormat; return r; });
+        float[] vkAd = Vk(basePath, spv, m => { var r = Forward(m, adapter, diffusion); fmt = m.LastLoraFormat; tmp16 = m.LastLoraTmpBf16; return r; });
         float[] vkMerged = VkRun(mergedPath, spv, null, diffusion);
         float[] cpuBase = Cpu(basePath, null, diffusion);
-        float[] cpuAd = Cpu(basePath, adapter, diffusion);
+        float[] cpuAd = Cpu(basePath, oracle, diffusion);
 
         float effect = Kit.MaxDiff(vkBase, vkAd);
         float vsMerged = Kit.MaxDiff(vkAd, vkMerged), vsCpu = Kit.MaxDiff(vkAd, cpuAd), noise = Kit.MaxDiff(vkBase, cpuBase);
-        Report(what, effect, vsMerged, vsCpu, noise);
+        Report(what + (held ? " [oracles hold the device's N(scale*B)]" : ""), effect, vsMerged, vsCpu, noise);
+        _out.WriteLine($"{what}: arm = [{fmt} factors, tmp={(tmp16 ? "BF16" : "F32")}]");
         Assert.Equal(expectFormat, fmt);
+        Assert.False(tmp16, $"{what}: the tight arm must run an F32 stage-1 tmp");
         Assert.True(effect > EffectMin, $"{what}: the adapter must visibly move the Vulkan logits (effect {effect:E3}), else the parity below cannot fail");
         AssertCpuClose(cpuBase, vkBase, 0f, what + " (base, no adapter)");   // the fixture is stable across backends, so the adapter parity measures the delta
-        // alpha / rank not a power of two: the host folds the scale into B BEFORE narrowing it to 16 bits, so the device holds B' = F16(scale * B) (a 2^-12 relative re-rounding the CPU adapter does not have).
-        // That is PREDICTED on the CPU (the device-held adapter) and asserted tightly against it; the plain CPU adapter / merged weights are allowed exactly that predicted shift (x1.5) on top.
-        float heldShift = 0f;
-        if (expectFormat == VulkanLoraAdapter.FactorFormat.F16 && !Kit.IsPowerOfTwoScale(spec.Alpha / spec.Rank))
+        if (held)
         {
-            using var held = Kit.BuildDeviceHeldAdapter("vk-g4-held-" + what, cfg, spec);
-            float[] cpuHeld = Cpu(basePath, held, diffusion);
-            heldShift = Kit.MaxDiff(cpuAd, cpuHeld);
-            float vsHeld = Kit.MaxDiff(vkAd, cpuHeld);
-            _out.WriteLine($"{what}: scale {spec.Alpha / spec.Rank} is not a power of two: device-held F16(scale*B) predicted shift vs the plain CPU adapter {heldShift:E3} ({heldShift / effect:P2} of effect); vulkan vs the device-held CPU adapter {vsHeld:E3} (bound {Bound(effect):E3})");
-            Assert.True(heldShift > 0f, $"{what}: the folded-scale re-rounding must be live on the CPU prediction");
-            Assert.True(vsHeld <= Bound(effect), $"{what}: Vulkan adapter vs the CPU adapter holding the factors as the device does (F16(scale*B)) {vsHeld:E3} > {Bound(effect):E3}");
+            // Printed, not asserted: how far the device's folded-then-narrowed factors are from the plain adapter (what a kernel-side scale removes, #2224).
+            float[] cpuPlain = Cpu(basePath, adapter, diffusion);
+            float[] vkPlainMerged = VkRun(Write(Kit.BuildMerged(cfg, diffusion, Seed, spec)), spv, null, diffusion);
+            _out.WriteLine($"{what}: scale {spec.Alpha / spec.Rank} is not a power of two: held-vs-plain CPU adapter {Kit.MaxDiff(cpuAd, cpuPlain):E3} ({Kit.MaxDiff(cpuAd, cpuPlain) / effect:P2} of effect); "
+                + $"vulkan vs plain CPU adapter {Kit.MaxDiff(vkAd, cpuPlain):E3}, vs plain merged {Kit.MaxDiff(vkAd, vkPlainMerged):E3}");
         }
-        float mergedBound = Bound(effect) + 1.5f * heldShift;
-        Assert.True(vsMerged <= mergedBound, $"{what}: Vulkan adapter vs the adapter merged into F32 weights differ by {vsMerged:E3} > {mergedBound:E3} (effect {effect:E3}, predicted folded-scale shift {heldShift:E3})");
-        AssertCpuClose(cpuAd, vkAd, effect + 1.5f * heldShift / EffectFrac, what + " (adapter, vs CPU)");
-        if (expectFormat == VulkanLoraAdapter.FactorFormat.F16) AssertReducedPrecisionArms(basePath, spv, cfg, diffusion, spec, adapter, vkBase, vkAd, cpuBase, effect, what);
+        Assert.True(vsMerged <= Bound(effect), $"{what}: Vulkan adapter vs the adapter merged into F32 weights differ by {vsMerged:E3} > {Bound(effect):E3} (effect {effect:E3})");
+        AssertCpuClose(cpuAd, vkAd, effect, what + " (adapter, vs CPU)");
+        if (expectFormat == VulkanLoraAdapter.FactorFormat.F16) AssertReducedPrecisionArms(basePath, spv, cfg, diffusion, spec, adapter, held, vkBase, vkAd, cpuBase, effect, what);
         return (vkBase, vkAd, vkMerged, effect);
     }
 
@@ -144,27 +148,42 @@ public sealed class VulkanGemma4LoraTests : IDisposable
     /// <summary>
     /// The BF16 stage-1 tmp (the default since #2142; needs storageBuffer16BitAccess) and BF16 factors, each asserted against the CPU emulation of the same rounding (tight: only accumulation order
     /// differs) and against the F16-factor / F32-tmp run with a margin of 3x the predicted shift (k = 3: the rounding realisation differs slightly by summation order). Both must differ from the reference,
-    /// else the switch is not live. The scale (alpha / rank = 4) is a power of two, so folding it into B before narrowing is exact.
+    /// else the switch is not live. With a power-of-two scale folding it into B before narrowing is exact; otherwise (<paramref name="held"/>) every emulator is built from the device-held N(scale * B).
     /// </summary>
-    private void AssertReducedPrecisionArms(string basePath, string spv, SyntheticGemma4Config cfg, bool diffusion, Kit.Spec spec, LoraAdapter adapter, float[] vkBase, float[] vkAd, float[] cpuBase, float effect, string what)
+    private void AssertReducedPrecisionArms(string basePath, string spv, SyntheticGemma4Config cfg, bool diffusion, Kit.Spec spec, LoraAdapter adapter, bool held, float[] vkBase, float[] vkAd, float[] cpuBase, float effect, string what)
     {
         float baseNoise = Kit.MaxDiff(vkBase, cpuBase);
         float tight = MergeFloor + 3 * baseNoise + 0.02f * effect;
-        float[] cpuF32 = Kit.CpuRun(basePath, adapter, diffusion, Tok, Pos);
-        float[] cpuEmuTmp = Kit.CpuRun(basePath, adapter, diffusion, Tok, Pos, bf16Tmp: true);
-        using var adapterBf16 = Kit.BuildAdapter("vk-g4-bf16f-" + what, cfg, spec with { FactorsBf16 = true });
+        // held: the device holds N(scale * B) (scale folded before narrowing), so the F16 reference, the BF16-tmp emulator and the BF16-factor emulator are all built from those held factors. The old
+        // emulator (BF16(B), scale applied at runtime) models a different rounding of every B element: 3.1e-1 from the held one on the rank-1 / scale-3 fixture (Gemma4LoraBf16PredictionCpuTests).
+        using var f16Ref = held ? Kit.BuildDeviceHeldAdapter("vk-g4-held16-" + what, cfg, spec) : null;
+        using var adapterBf16 = held ? Kit.BuildDeviceHeldAdapter("vk-g4-heldbf-" + what, cfg, spec with { FactorsBf16 = true }) : Kit.BuildAdapter("vk-g4-bf16f-" + what, cfg, spec with { FactorsBf16 = true });
+        float[] cpuF32 = Kit.CpuRun(basePath, f16Ref ?? adapter, diffusion, Tok, Pos);
+        float[] cpuEmuTmp = Kit.CpuRun(basePath, f16Ref ?? adapter, diffusion, Tok, Pos, bf16Tmp: true);
         float[] cpuEmuFac = Kit.CpuRun(basePath, adapterBf16, diffusion, Tok, Pos);
         float pTmp = Kit.MaxDiff(cpuF32, cpuEmuTmp), pFac = Kit.MaxDiff(cpuF32, cpuEmuFac);
 
-        float[] vkFac = Vk(basePath, spv, m => { m.LoraFactorFormatOverride = VulkanLoraAdapter.FactorFormat.BF16; var r = Forward(m, adapter, diffusion); Assert.Equal(VulkanLoraAdapter.FactorFormat.BF16, m.LastLoraFormat); return r; });
+        bool facTmp16 = true;
+        Func<float[]> runFac = () => Vk(basePath, spv, m => { m.LoraFactorFormatOverride = VulkanLoraAdapter.FactorFormat.BF16; var r = Forward(m, adapter, diffusion); Assert.Equal(VulkanLoraAdapter.FactorFormat.BF16, m.LastLoraFormat); facTmp16 = m.LastLoraTmpBf16; return r; });
+        float[] vkFac = runFac();
+        Assert.False(facTmp16, $"{what}: the BF16-factor arm must run an F32 stage-1 tmp");
         float facVsEmu = Kit.MaxDiff(vkFac, cpuEmuFac), facVsF16 = Kit.MaxDiff(vkFac, vkAd);
-        _out.WriteLine($"{what} BF16 factors: predicted shift {pFac:E3} ({pFac / effect:P2} of effect)  vulkan-vs-cpu-emulated={facVsEmu:E3} (bound {tight:E3})  vulkan-vs-f16-factors={facVsF16:E3} (margin 3x = {3 * pFac + MergeFloor:E3})");
+        _out.WriteLine($"{what} BF16 factors{(held ? " (held N(scale*B) emulators)" : "")}: arm = [BF16 factors, tmp=F32]  predicted shift {pFac:E3} ({pFac / effect:P2} of effect)  vulkan-vs-cpu-emulated={facVsEmu:E3} (bound {tight:E3})  vulkan-vs-f16-factors={facVsF16:E3} (margin 3x = {3 * pFac + MergeFloor:E3})");
+        if (held)
+        {
+            // Repeat on a fresh model: a nondeterministic device arm (a race) shows here directly, with no emulator involved.
+            float repeat = Kit.MaxDiff(vkFac, runFac());
+            _out.WriteLine($"{what} BF16 factors: repeat on a fresh model differs by {repeat:E3}");
+            Assert.True(repeat <= MergeFloor, $"{what}: the BF16-factor arm is not repeatable ({repeat:E3})");
+        }
         Assert.True(facVsEmu <= tight, $"{what}: BF16 factors on Vulkan vs the CPU BF16-factor emulation {facVsEmu:E3} > {tight:E3}");
         Assert.True(facVsF16 <= 3 * pFac + MergeFloor, $"{what}: BF16 vs F16 factors moved the logits by {facVsF16:E3} > 3 x predicted {pFac:E3}");
         Assert.True(facVsF16 > 0f, $"{what}: the BF16-factor arm must differ from F16");
 
         if (!Has16BitStorage()) { _out.WriteLine($"{what}: no storageBuffer16BitAccess, BF16 tmp arm skipped"); return; }
-        float[] vkTmp = Vk(basePath, spv, m => { m.LoraTmpBf16Override = true; return Forward(m, adapter, diffusion); });
+        bool tmpArm16 = false;
+        float[] vkTmp = Vk(basePath, spv, m => { m.LoraTmpBf16Override = true; var r = Forward(m, adapter, diffusion); tmpArm16 = m.LastLoraTmpBf16; return r; });
+        Assert.True(tmpArm16, $"{what}: the BF16-tmp arm must run a BF16 stage-1 tmp");
         float tmpVsEmu = Kit.MaxDiff(vkTmp, cpuEmuTmp), tmpVsF32 = Kit.MaxDiff(vkTmp, vkAd);
         _out.WriteLine($"{what} BF16 tmp: predicted shift {pTmp:E3} ({pTmp / effect:P2} of effect)  vulkan-vs-cpu-emulated={tmpVsEmu:E3} (bound {tight:E3})  vulkan-vs-f32-tmp={tmpVsF32:E3} (margin 3x = {3 * pTmp + MergeFloor:E3})");
         // NOT a pointwise comparison: the stage-1 sum the device rounds is computed from ITS activations, which differ from the CPU's by the base drift (~1e-3 relative, printed as vulkan-base-vs-cpu-base), and a
@@ -255,12 +274,53 @@ public sealed class VulkanGemma4LoraTests : IDisposable
         Compare(Kit.MoeCfg, false, new Kit.Spec(Rank: 40, Alpha: 40f, Layers: [0, 1, 3, 7]), spv, "gemma4-moe-rank40", VulkanLoraAdapter.FactorFormat.F32);
     }
 
-    /// <summary>Rank 1 (the smallest) and an alpha != rank (scale 3): both on the 16-bit path.</summary>
+    /// <summary>
+    /// Rank 1 (the smallest) and an alpha != rank (scale 3): both on the 16-bit path. Scale 3 is not a power of two, so the device holds N(3 * B) and every oracle is built from those held factors
+    /// (<see cref="Compare"/>); the BF16-factor arm is also repeated on a fresh model.
+    /// </summary>
     [SkippableFact]
     public void Gemma4Moe_RankOne_ScaleThree_MatchesMergedAndCpu()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         Compare(Kit.MoeCfg, false, new Kit.Spec(Rank: 1, Alpha: 3f, Seed: 9), spv, "gemma4-moe-rank1");
+    }
+
+    /// <summary>
+    /// Kernel-format A/B with NO emulator (#2159 round 6, the rank-1 / scale-3 BF16-factor gap): on the exact grid (base on 2^-9, A on 2^-3, B on 2^-6, so 3B is a multiple of 3/64 below 39/64) every factor
+    /// value is exact in F16 AND BF16 and the scale fold is exact, so the BF16-factor arm and the F16-factor arm hold bit-identical values and differ only in the shader's decode branch (<c>fmt</c>). They must
+    /// agree to the device's own repeat floor (both arms run twice on fresh models), and each must match the plain CPU adapter and the merged weights within the tight bound. A failure here localises the
+    /// gap to the BF16 decode / kernel path on the device; a pass with the non-grid rank-1 arm still failing points at the values the device holds (the CPU checks those bits already match the held emulator).
+    /// </summary>
+    [SkippableFact]
+    public void Gemma4Moe_RankOne_ScaleThree_ExactGrid_Bf16EqualsF16()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var cfg = Kit.MoeCfg;
+        var spec = new Kit.Spec(Rank: 1, Alpha: 3f, Seed: 9, Grid: true);
+        string basePath = Write(Kit.GridBase(cfg, false, Seed)), mergedPath = Write(Kit.BuildMerged(cfg, false, Seed, spec));
+        using var adapter = Kit.BuildAdapter("vk-g4-grid-r1", cfg, spec);
+        float[] Run(VulkanLoraAdapter.FactorFormat f) => Vk(basePath, spv, m =>
+        {
+            m.LoraFactorFormatOverride = f;
+            var r = Forward(m, adapter, false);
+            Assert.Equal(f, m.LastLoraFormat);
+            Assert.False(m.LastLoraTmpBf16);
+            return r;
+        });
+        float[] vkBase = VkRun(basePath, spv, null, false), vkMerged = VkRun(mergedPath, spv, null, false);
+        float[] f16 = Run(VulkanLoraAdapter.FactorFormat.F16), f16b = Run(VulkanLoraAdapter.FactorFormat.F16);
+        float[] bf = Run(VulkanLoraAdapter.FactorFormat.BF16), bfb = Run(VulkanLoraAdapter.FactorFormat.BF16);
+        float[] cpuBase = Cpu(basePath, null, false), cpuAd = Cpu(basePath, adapter, false);
+        float effect = Kit.MaxDiff(vkBase, f16), noise = Kit.MaxDiff(vkBase, cpuBase);
+        float floor = Math.Max(Kit.MaxDiff(f16, f16b), Kit.MaxDiff(bf, bfb));
+        float ab = Kit.MaxDiff(bf, f16);
+        float tight = MergeFloor + 3 * noise + 0.02f * effect;
+        _out.WriteLine($"exact-grid rank1/scale3: effect={effect:E3} base drift={noise:E3}; BF16 vs F16 factors={ab:E3} (repeat floor {floor:E3}); F16 vs CPU={Kit.MaxDiff(f16, cpuAd):E3}, BF16 vs CPU={Kit.MaxDiff(bf, cpuAd):E3} (bound {tight:E3}); "
+            + $"F16 vs merged={Kit.MaxDiff(f16, vkMerged):E3}, BF16 vs merged={Kit.MaxDiff(bf, vkMerged):E3} (bound {Bound(effect):E3})");
+        Assert.True(effect > EffectMin, $"the grid adapter must move the logits (effect {effect:E3})");
+        Assert.True(ab <= floor + 1e-5f, $"BF16 and F16 factors hold identical values on the grid, so the two kernel formats must agree to the repeat floor: {ab:E3} > {floor:E3} + 1e-5");
+        Assert.True(Kit.MaxDiff(f16, vkMerged) <= Bound(effect) && Kit.MaxDiff(bf, vkMerged) <= Bound(effect), "each format must match the merged weights tightly");
+        Assert.True(Kit.MaxDiff(f16, cpuAd) <= tight && Kit.MaxDiff(bf, cpuAd) <= tight, "each format must match the CPU adapter within the tight bound");
     }
 
     /// <summary>Control arm: F32 factors on the same sites (the dense host's historical storage) match the merged weights. The BF16 factor / tmp arms are asserted against the CPU prediction in <c>Compare</c>.</summary>

@@ -131,19 +131,33 @@ public static class Gemma4LoraKit
     }
 
     /// <summary>
-    /// The adapter AS A 16-BIT-FACTOR DEVICE HOLDS IT when alpha / rank is not a power of two: the host folds the scale into B BEFORE narrowing (<c>B' = F16(scale * B)</c>, scale 1 afterwards), and
-    /// scale * B needs more than 11 significant bits (3 * an F16 value needs up to 13), so B' differs from the F16-exact B by up to 2^-12 relative. For a power-of-two scale the fold is exact and this equals
-    /// <see cref="BuildAdapter"/>. The prediction of a Vulkan 16-bit-factor arm (#2159, the rank-1 / scale-3 case).
+    /// The factors of one site AS A 16-BIT-FACTOR VULKAN DEVICE HOLDS THEM (<c>VulkanLoraAdapter.UploadOne</c>): the host folds <c>scale = alpha / rank</c> into the F16-exact B in F32 and THEN narrows,
+    /// so the device holds <c>B' = N(scale * B)</c> and <c>A' = N(A)</c> with the scale already applied (N = F16, or BF16 round-to-nearest-even when <see cref="Spec.FactorsBf16"/>). For a power-of-two
+    /// scale <c>N(scale * B) == scale * N(B)</c> and this equals <see cref="Factors"/>; otherwise <c>scale * B</c> needs more significant bits than N keeps (3 * an F16 value needs up to 13), so
+    /// B' is a re-rounding of the scaled value: up to 2^-12 relative for F16, and for BF16 a DIFFERENT 2^-9 rounding than <c>scale * BF16(B)</c> (the old emulator's order, #2159 round 6). Goes away when the scale moves into the kernel (#2224).
+    /// </summary>
+    public static (float[] A, float[] B) DeviceHeldFactors(SyntheticGemma4Config cfg, Spec spec, int layer, string proj)
+    {
+        float scale = spec.Alpha / spec.Rank;
+        Func<float, float> narrow = spec.FactorsBf16 ? Bf16 : F16;
+        var (a, b) = Factors(cfg, spec with { FactorsBf16 = false }, layer, proj);   // the host's F16-exact values, before any narrowing
+        for (int i = 0; i < b.Length; i++) b[i] = narrow(scale * b[i]);
+        for (int i = 0; i < a.Length; i++) a[i] = narrow(a[i]);
+        return (a, b);
+    }
+
+    /// <summary>
+    /// The adapter AS A 16-BIT-FACTOR VULKAN DEVICE HOLDS IT (<see cref="DeviceHeldFactors"/>: scale folded into B before narrowing, then scale 1). With <see cref="Spec.FactorsBf16"/> the factors are
+    /// narrowed to BF16 the way the device's BF16-factor arm holds them; the CPU's stage-1 seam then also rounds the same (already scaled) <c>B' x</c> the device's BF16 tmp holds.
+    /// The prediction of every Vulkan 16-bit-factor arm when alpha / rank is not a power of two (the rank-1 / scale-3 case).
     /// </summary>
     public static unsafe LoraAdapter BuildDeviceHeldAdapter(string name, SyntheticGemma4Config cfg, Spec spec)
     {
-        float scale = spec.Alpha / spec.Rank;
         var adapter = new LoraAdapter(name, spec.Rank, spec.Rank, ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]);   // alpha == rank: scale 1, already folded into B
         foreach (var (layer, proj) in Sites(cfg, spec))
         {
-            var (a, b) = Factors(cfg, spec, layer, proj);
+            var (a, b) = DeviceHeldFactors(cfg, spec, layer, proj);
             var (inDim, outDim) = Dims(cfg, layer, proj);
-            for (int i = 0; i < b.Length; i++) b[i] = F16(scale * b[i]);
             nint bPtr = LoraAdapter.AllocAligned((long)spec.Rank * inDim);
             nint aPtr = LoraAdapter.AllocAligned((long)outDim * spec.Rank);
             b.CopyTo(new Span<float>((void*)bPtr, b.Length));
@@ -195,11 +209,11 @@ public static class Gemma4LoraKit
         return diffusionAsGemma4Ar ? SyntheticGemma4Gguf.BuildDiffusionTensorsAsGemma4(cfg, seed, t) : SyntheticGemma4Gguf.BuildTransformed(cfg, diffusion, seed, t);
     }
 
-    /// <summary>The checkpoint with <paramref name="spec"/>'s adapter merged into its F32 weights: <c>W[o, k] += alpha/rank * sum_r A[o, r] * B[r, k]</c>.</summary>
-    public static byte[] BuildMerged(SyntheticGemma4Config cfg, bool diffusion, uint seed, Spec spec, bool roundWeightsF16 = false, bool diffusionAsGemma4Ar = false, F16Scope scope = F16Scope.MergedOnly)
+    /// <summary>The checkpoint with <paramref name="spec"/>'s adapter merged into its F32 weights: <c>W[o, k] += alpha/rank * sum_r A[o, r] * B[r, k]</c>. <paramref name="deviceHeld"/> merges the factors a 16-bit-factor Vulkan device holds instead (<see cref="DeviceHeldFactors"/>, scale already folded).</summary>
+    public static byte[] BuildMerged(SyntheticGemma4Config cfg, bool diffusion, uint seed, Spec spec, bool roundWeightsF16 = false, bool diffusionAsGemma4Ar = false, F16Scope scope = F16Scope.MergedOnly, bool deviceHeld = false)
     {
         var sites = new HashSet<(int, string)>(Sites(cfg, spec));
-        float scale = spec.Alpha / spec.Rank;
+        float scale = deviceHeld ? 1f : spec.Alpha / spec.Rank;   // deviceHeld: the factors already carry the scale (DeviceHeldFactors)
         Func<string, int, int, float[], float[]> transform = (name, inK, outM, w) =>
         {
             bool isSite = TensorSite(name, out int layer, out string proj) is not null;
@@ -215,7 +229,7 @@ public static class Gemma4LoraKit
                 }
                 return w;
             }
-            var (a, b) = Factors(cfg, spec, layer, proj);
+            var (a, b) = deviceHeld ? DeviceHeldFactors(cfg, spec, layer, proj) : Factors(cfg, spec, layer, proj);
             var m = (float[])w.Clone();
             for (int o = 0; o < outM; o++)
                 for (int r = 0; r < spec.Rank; r++)
@@ -243,7 +257,8 @@ public static class Gemma4LoraKit
             uint noiseState = 0x9E3779B9u;
             // stage1Noise: a deterministic relative perturbation of the F32 stage-1 sum BEFORE the BF16 rounding, standing in for the different accumulation order of a GPU reduction (relative error ~1e-6 on a
             // cancelling dot product). It decides which near-tie roundings flip, so emulator-vs-noisy-emulator is the NOISE FLOOR any device-vs-emulator comparison has to be judged against.
-            DotLLM.Cpu.Kernels.LoraDelta.TestStage1Hook = bf16Tmp ? span =>
+            // With bf16Tmp false the noise is applied alone (no rounding): the sensitivity of an arm to a drift-sized perturbation of its delta.
+            DotLLM.Cpu.Kernels.LoraDelta.TestStage1Hook = bf16Tmp || stage1Noise != 0f ? span =>
             {
                 for (int i = 0; i < span.Length; i++)
                 {
@@ -253,7 +268,7 @@ public static class Gemma4LoraKit
                         noiseState = noiseState * 1664525u + 1013904223u;
                         v *= 1f + stage1Noise * (((noiseState >> 8) / (float)(1 << 24)) * 2f - 1f);
                     }
-                    span[i] = Bf16(v);
+                    span[i] = bf16Tmp ? Bf16(v) : v;
                 }
             } : null;
             try

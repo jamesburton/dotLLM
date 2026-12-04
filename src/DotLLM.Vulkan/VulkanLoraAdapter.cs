@@ -337,7 +337,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
     }
 
     /// <summary>Narrows F32 to the 16-bit storage format (round-to-nearest-even for BF16) and pads to a whole number of 32-bit words.</summary>
-    private static byte[] Narrow(ReadOnlySpan<float> src, FactorFormat f)
+    internal static byte[] Narrow(ReadOnlySpan<float> src, FactorFormat f)
     {
         var bytes = new byte[((src.Length + 1) / 2) * 4];
         var dst = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(new Span<byte>(bytes));
@@ -468,7 +468,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// non-F32 adapter. This method makes those paths correct as well.
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void DequantAndScale(
+    internal static unsafe void DequantAndScale(
         void* src, LoraWeightDType dtype, int elementsPerRow, int rows, float scale, Span<float> dst)
     {
         long count = (long)rows * elementsPerRow;
