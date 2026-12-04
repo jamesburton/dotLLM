@@ -72,6 +72,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// <summary>Total device bytes of all factor buffers.</summary>
     public long DeviceBytes { get; private set; }
 
+    /// <summary>Device bytes actually allocated for all factor buffers (<c>VkMemoryRequirements.size</c>, which can exceed <see cref="DeviceBytes"/>): what the device's live-byte accounting adds.</summary>
+    public long DeviceAllocatedBytes { get; private set; }
+
     /// <summary>Per-(layer, projection) device buffers + dimensions.</summary>
     public readonly record struct LayerBuffers(
         VulkanDevice.Buffer B,
@@ -246,6 +249,8 @@ internal sealed class VulkanLoraAdapter : IDisposable
         var made = new VulkanLoraAdapter(adapter, rank, scale, maxOutputDim, layers) { Format = format, _packed = packed };
         foreach (var lb in layers.Values) made.DeviceBytes += lb.B.Size + lb.A.Size;
         foreach (var pe in packed.Values) made.DeviceBytes += pe.B.Size + pe.A.Size + pe.SlotOf.Size;
+        foreach (var lb in layers.Values) made.DeviceAllocatedBytes += lb.B.AllocatedBytes + lb.A.AllocatedBytes;
+        foreach (var pe in packed.Values) made.DeviceAllocatedBytes += pe.B.AllocatedBytes + pe.A.AllocatedBytes + pe.SlotOf.AllocatedBytes;
         return made;
     }
 
