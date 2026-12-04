@@ -16,8 +16,8 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// Runtime LoRA on the Vulkan Gemma 4 backbone (Gemma 4 and DiffusionGemma, #2159): q/k/v/o in <c>RecordGemma4Attention</c> and the dense (shared) gate/up/down in
 /// <c>RecordGemma4Ffn</c> / the dense-only FFN, F16 factors through the <c>lora_delta_*_w16</c> two-dispatch kernel (rank above the fused cap keeps F32 factors and the unfused chain).
 /// Oracles: the adapter MERGED into the F32 weights of an identical Vulkan model (tight: same kernels, only the delta differs) and the CPU model under the same adapter (looser:
-/// accumulation order and routing). Fixtures are non-square and have two layers of each kind (<see cref="Kit"/>); every adapter factor is already F16-representable, so the device
-/// holds exactly the oracle's values. Since #2142 the stage-1 tmp is BF16 by default, and BF16 tmp / BF16 factors move the Gemma 4 logits by a few percent of the adapter's effect (the attention
+/// accumulation order and routing). Fixtures are non-square and have two layers of each kind (<see cref="Kit"/>); every adapter factor is already F16-representable, so with a power-of-two
+/// alpha / rank the device holds exactly the oracle's values (otherwise the host folds the scale into B before narrowing and every oracle is built from the device-held factors, #2224). Since #2142 the stage-1 tmp is BF16 by default, and BF16 tmp / BF16 factors move the Gemma 4 logits by a few percent of the adapter's effect (the attention
 /// sites amplify a relative 2^-9 rounding through QK-norm and a sharp softmax). That shift is PREDICTED on the CPU (the round-to-nearest-even emulation of
 /// <c>Gemma4LoraBf16PredictionCpuTests</c>) and asserted: the tight comparisons pin an F32 tmp, and each BF16 arm is asserted against the CPU emulation of the same rounding and against the F16 /
 /// F32-tmp run with a margin of 3x the predicted shift. Mutants (skip all, skip attention, skip FFN, wrong layer, dropped scale) must each fall outside the tight bound by a wide margin.
@@ -276,13 +276,15 @@ public sealed class VulkanGemma4LoraTests : IDisposable
 
     /// <summary>
     /// Rank 1 (the smallest) and an alpha != rank (scale 3): both on the 16-bit path. Scale 3 is not a power of two, so the device holds N(3 * B) and every oracle is built from those held factors
-    /// (<see cref="Compare"/>); the BF16-factor arm is also repeated on a fresh model.
+    /// (<see cref="Compare"/>); the BF16-factor arm is also repeated on a fresh model. The adapter seed is one whose arms survive drift-sized perturbations (CPU-swept), so the tight gates measure the kernel.
     /// </summary>
     [SkippableFact]
     public void Gemma4Moe_RankOne_ScaleThree_MatchesMergedAndCpu()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
-        Compare(Kit.MoeCfg, false, new Kit.Spec(Rank: 1, Alpha: 3f, Seed: 9), spv, "gemma4-moe-rank1");
+        // Adapter seed 15: its four arms survive 32 drift directions at 3e-4 (Gemma4LoraBf16PredictionCpuTests.RankOne_ScaleThree_Seed15_SurvivesTheDriftSweep). Seed 9 (a57ab71b) is a near-tie on its
+        // BF16-factor arm (a drift-sized perturbation moves it 0.16), which is what the device realised; see the diagnostic below.
+        Compare(Kit.MoeCfg, false, new Kit.Spec(Rank: 1, Alpha: 3f, Seed: 15), spv, "gemma4-moe-rank1");
     }
 
     /// <summary>
@@ -321,6 +323,38 @@ public sealed class VulkanGemma4LoraTests : IDisposable
         Assert.True(ab <= floor + 1e-5f, $"BF16 and F16 factors hold identical values on the grid, so the two kernel formats must agree to the repeat floor: {ab:E3} > {floor:E3} + 1e-5");
         Assert.True(Kit.MaxDiff(f16, vkMerged) <= Bound(effect) && Kit.MaxDiff(bf, vkMerged) <= Bound(effect), "each format must match the merged weights tightly");
         Assert.True(Kit.MaxDiff(f16, cpuAd) <= tight && Kit.MaxDiff(bf, cpuAd) <= tight, "each format must match the CPU adapter within the tight bound");
+    }
+
+    /// <summary>
+    /// Diagnostic on the a57ab71b failing values (adapter seed 9, a near-tie on its BF16-factor arm): the device-held BF16 factors, given to the device as a scale-1 host adapter whose values are exact in
+    /// F16 and BF16 (<see cref="Kit.BuildHeldBf16ValuesAdapter"/>), uploaded once as F16 and once as BF16. The two kernel formats then hold bit-identical values and must agree to the repeat floor
+    /// (asserted: clears the BF16 decode on exactly these values). The distance of each to the CPU model of the same values is PRINTED, not asserted: the CPU drift sweep shows this fixture moves by up to 0.16
+    /// under a drift-sized perturbation, so a large distance here, equal on both formats, is the near-tie realised on the device, not the BF16 path.
+    /// </summary>
+    [SkippableFact]
+    public void Gemma4Moe_RankOne_Seed9_HeldBf16Values_Bf16EqualsF16_Diagnostics()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var cfg = Kit.MoeCfg;
+        var spec = new Kit.Spec(Rank: 1, Alpha: 3f, Seed: 9);
+        string basePath = Write(Build(cfg, false));
+        using var vals = Kit.BuildHeldBf16ValuesAdapter("vk-g4-r1-heldvals", cfg, spec);
+        float[] Run(VulkanLoraAdapter.FactorFormat f) => Vk(basePath, spv, m =>
+        {
+            m.LoraFactorFormatOverride = f;
+            var r = Forward(m, vals, false);
+            Assert.Equal(f, m.LastLoraFormat);
+            Assert.False(m.LastLoraTmpBf16);
+            return r;
+        });
+        float[] vkBase = VkRun(basePath, spv, null, false);
+        float[] f16 = Run(VulkanLoraAdapter.FactorFormat.F16), f16b = Run(VulkanLoraAdapter.FactorFormat.F16);
+        float[] bf = Run(VulkanLoraAdapter.FactorFormat.BF16), bfb = Run(VulkanLoraAdapter.FactorFormat.BF16);
+        float[] cpuBase = Cpu(basePath, null, false), cpuVals = Cpu(basePath, vals, false);
+        float floor = Math.Max(Kit.MaxDiff(f16, f16b), Kit.MaxDiff(bf, bfb)), ab = Kit.MaxDiff(bf, f16);
+        _out.WriteLine($"seed-9 held-BF16 values: effect={Kit.MaxDiff(vkBase, f16):E3} base drift={Kit.MaxDiff(vkBase, cpuBase):E3}; BF16 vs F16 format={ab:E3} (repeat floor {floor:E3}); "
+            + $"F16 format vs CPU={Kit.MaxDiff(f16, cpuVals):E3}, BF16 format vs CPU={Kit.MaxDiff(bf, cpuVals):E3} (not asserted: near-tie fixture)");
+        Assert.True(ab <= floor + 1e-5f, $"identical values in both formats must give the same output: {ab:E3} > {floor:E3} + 1e-5");
     }
 
     /// <summary>Control arm: F32 factors on the same sites (the dense host's historical storage) match the merged weights. The BF16 factor / tmp arms are asserted against the CPU prediction in <c>Compare</c>.</summary>

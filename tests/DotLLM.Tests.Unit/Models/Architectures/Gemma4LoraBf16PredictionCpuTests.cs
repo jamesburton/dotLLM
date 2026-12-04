@@ -231,9 +231,9 @@ public sealed class Gemma4LoraBf16PredictionCpuTests : IDisposable
     /// The Vulkan rank-1 / scale-3 BF16-factor failure at a57ab71b (#2159 round 6). The device holds <c>BF16(3 * B)</c> (<c>VulkanLoraAdapter.UploadOne</c> folds alpha / rank into the F16-exact B in F32,
     /// then narrows; bit-checked by <see cref="RankOne_ScaleThree_HostStagedBytes_EqualTheHeldEmulator"/>), the old emulator held <c>BF16(B)</c> and applied the 3 at runtime: two different 2^-9 roundings of
     /// every B element on a fixture whose BF16-factor shift is 40% of the effect, so the old emulator was the wrong oracle (held vs old 3.1e-1 here, against a tight bound of 2e-2). It does NOT explain the
-    /// device: the held BF16 emulator is 4.5e-2 from the held F16 one, but the runner measured the device's BF16 arm 1.807e-1 from its F16 arm (which matches the held F16 emulator to 1.25e-3), and a
-    /// base-drift-sized perturbation moves every arm by only ~3e-3 (<see cref="RankOne_ScaleThree_SensitivityToBaseDrift"/>). The remaining ~0.13 is device-side and unexplained; the Vulkan class now gates the
-    /// BF16-factor arm on the held emulator and adds an exact-grid kernel-format A/B and a repeat arm to localise it. Also pins: a power-of-two scale makes both fold orders bit-identical (every other
+    /// device on its own: the held BF16 emulator is 4.5e-2 from the held F16 one, but the runner measured the device's BF16 arm 1.807e-1 from its F16 arm (which matches the held F16 emulator to 1.25e-3).
+    /// One fixed perturbation direction moves every arm by only ~3e-3 (<see cref="RankOne_ScaleThree_SensitivityToBaseDrift"/>), but 32 directions find one that moves the held BF16 arm by 0.16
+    /// (<see cref="RankOne_ScaleThree_Seed9_IsANearTieOnItsBf16Arm"/>): seed 9 is a near-tie on that arm, so the Vulkan rank-1 test moved to a seed that survives the sweep. Also pins: a power-of-two scale makes both fold orders bit-identical (every other
     /// Vulkan case), and the held factors merged into F32 weights equal the held adapter (the merged oracle the Vulkan test now uses).
     /// </summary>
     [Fact]
@@ -316,6 +316,93 @@ public sealed class Gemma4LoraBf16PredictionCpuTests : IDisposable
         foreach (float nz in new[] { 1e-6f, 1e-4f, 1e-3f })
             _out.WriteLine($"delta x (1 +- {nz:E0}): held F16 moved {Kit.MaxDiff(f0, Kit.CpuRun(basePath, heldF16, false, Tok, Pos, stage1Noise: nz)):E3}; held BF16 moved {Kit.MaxDiff(h0, Kit.CpuRun(basePath, heldBf16, false, Tok, Pos, stage1Noise: nz)):E3}; "
                 + $"old emulator moved {Kit.MaxDiff(o0, Kit.CpuRun(basePath, oldEmu, false, Tok, Pos, stage1Noise: nz)):E3}; moe-all BF16 factors moved {Kit.MaxDiff(a0, Kit.CpuRun(basePath, allBf16, false, Tok, Pos, stage1Noise: nz)):E3}");
+    }
+
+    /// <summary>
+    /// The largest move of each arm the Vulkan rank-1 test compares (plain adapter, device-held F16 factors, device-held BF16 factors, held F16 + BF16 tmp) over 32 perturbation directions of every base matrix
+    /// at <paramref name="rel"/> relative (base drift of the order of the Vulkan-vs-CPU drift, 7.75e-4) and of the delta (stage-1 sum). A fixture whose arm moves far under SOME direction sits near a tie
+    /// (an expert flip / softmax near-tie): a device realises one direction, the CPU none, so a pointwise device-vs-CPU gate on that arm measures the tie, not the kernel.
+    /// </summary>
+    private (float Drift, float Plain, float F16, float Bf16, float Tmp, float DeltaF16, float DeltaBf16) DriftSweep(SyntheticGemma4Config cfg, Kit.Spec spec, float rel)
+    {
+        string basePath = Write(spec.Grid ? Kit.GridBase(cfg, false, Seed) : SyntheticGemma4Gguf.BuildGemma4(cfg, Seed));
+        using var plain = Kit.BuildAdapter("sw-plain", cfg, spec);
+        using var heldF16 = Kit.BuildDeviceHeldAdapter("sw-held-f16", cfg, spec);
+        using var heldBf16 = Kit.BuildDeviceHeldAdapter("sw-held-bf16", cfg, spec with { FactorsBf16 = true });
+        float[] n0 = Kit.CpuRun(basePath, null, false, Tok, Pos), p0 = Kit.CpuRun(basePath, plain, false, Tok, Pos), f0 = Kit.CpuRun(basePath, heldF16, false, Tok, Pos);
+        float[] h0 = Kit.CpuRun(basePath, heldBf16, false, Tok, Pos), t0 = Kit.CpuRun(basePath, heldF16, false, Tok, Pos, bf16Tmp: true);
+        float drift = 0, mp = 0, mf = 0, mb = 0, mt = 0, df = 0, db = 0;
+        for (uint seed = 1; seed <= 32; seed++)
+        {
+            uint ns = seed * 2654435761u, st = ns;
+            string pPath = Write(SyntheticGemma4Gguf.BuildTransformed(cfg, false, Seed, (name, inK, outM, w) =>
+            {
+                var r = spec.Grid ? Kit.OnGrid(w) : (float[])w.Clone();
+                for (int i = 0; i < r.Length; i++) { st = st * 1664525u + 1013904223u; r[i] *= 1f + rel * (((st >> 8) / (float)(1 << 24)) * 2f - 1f); }
+                return r;
+            }));
+            drift = Math.Max(drift, Kit.MaxDiff(n0, Kit.CpuRun(pPath, null, false, Tok, Pos)));
+            mp = Math.Max(mp, Kit.MaxDiff(p0, Kit.CpuRun(pPath, plain, false, Tok, Pos)));
+            mf = Math.Max(mf, Kit.MaxDiff(f0, Kit.CpuRun(pPath, heldF16, false, Tok, Pos)));
+            mb = Math.Max(mb, Kit.MaxDiff(h0, Kit.CpuRun(pPath, heldBf16, false, Tok, Pos)));
+            mt = Math.Max(mt, Kit.MaxDiff(t0, Kit.CpuRun(pPath, heldF16, false, Tok, Pos, bf16Tmp: true)));
+            df = Math.Max(df, Kit.MaxDiff(f0, Kit.CpuRun(basePath, heldF16, false, Tok, Pos, stage1Noise: rel, noiseSeed: ns)));
+            db = Math.Max(db, Kit.MaxDiff(h0, Kit.CpuRun(basePath, heldBf16, false, Tok, Pos, stage1Noise: rel, noiseSeed: ns)));
+            File.Delete(pPath);
+        }
+        _out.WriteLine($"seed {spec.Seed}{(spec.Grid ? " (exact grid)" : "")}, {rel:E0} relative x 32 directions: max base drift {drift:E3}; max move on the weights: plain {mp:E3}, held F16 {mf:E3}, held BF16 {mb:E3}, held F16 + BF16 tmp {mt:E3}; "
+            + $"on the delta: held F16 {df:E3}, held BF16 {db:E3}");
+        return (drift, mp, mf, mb, mt, df, db);
+    }
+
+    /// <summary>
+    /// The a57ab71b rank-1 fixture (adapter seed 9) is a NEAR-TIE on its BF16-factor arm: some drift-sized perturbation directions move the held-BF16 output by ~0.16 (the device's unexplained BF16-arm gap
+    /// was >= 0.13), while one fixed direction moved it 3e-3. That is why the device and the held emulator disagreed; the Vulkan rank-1 test now uses a seed that survives the sweep
+    /// (<see cref="RankOne_ScaleThree_Seed15_SurvivesTheDriftSweep"/>). Pinned so the explanation cannot silently go stale.
+    /// </summary>
+    [Fact]
+    public void RankOne_ScaleThree_Seed9_IsANearTieOnItsBf16Arm()
+    {
+        var r = DriftSweep(Kit.MoeCfg, new Kit.Spec(Rank: 1, Alpha: 3f, Seed: 9), 3e-4f);
+        Assert.True(r.Bf16 > 0.1f, $"seed 9's held-BF16 arm is expected to jump under some drift direction ({r.Bf16:E3})");
+    }
+
+    /// <summary>
+    /// The rank-1 / scale-3 fixture the Vulkan test uses (adapter seed 15, chosen from 16 seeds as the one whose four arms all survive): under 32 drift directions at 3e-4 relative (base drift several times
+    /// the device's) no arm moves by more than 1e-2, so a tight pointwise device-vs-CPU gate on each arm measures the kernel. The exact-grid variant (seed 9 on the grid) is swept too.
+    /// </summary>
+    [Fact]
+    public void RankOne_ScaleThree_Seed15_SurvivesTheDriftSweep()
+    {
+        var r = DriftSweep(Kit.MoeCfg, new Kit.Spec(Rank: 1, Alpha: 3f, Seed: 15), 3e-4f);
+        Assert.True(Math.Max(Math.Max(r.Plain, r.F16), Math.Max(r.Bf16, r.Tmp)) < 1e-2f, "every arm of the seed-15 rank-1 fixture must survive drift-sized perturbations");
+        Assert.True(Math.Max(r.DeltaF16, r.DeltaBf16) < 1e-2f);
+        var g = DriftSweep(Kit.MoeCfg, new Kit.Spec(Rank: 1, Alpha: 3f, Seed: 9, Grid: true), 3e-4f);
+        Assert.True(Math.Max(g.Plain, g.F16) < 1e-2f, "the exact-grid rank-1 fixture must survive drift-sized perturbations");
+    }
+
+    /// <summary>The held-BF16-values host adapter of the Vulkan kernel-format A/B on seed 9: every value is exact in F16 and in BF16 (so both formats hold identical bits), and it is the held-BF16 model up to the flushed subnormals.</summary>
+    [Fact]
+    public unsafe void HeldBf16ValuesAdapter_IsExactInBothFormats()
+    {
+        var cfg = Kit.MoeCfg;
+        var spec = new Kit.Spec(Rank: 1, Alpha: 3f, Seed: 9);
+        using var vals = Kit.BuildHeldBf16ValuesAdapter("hv", cfg, spec);
+        int n = 0;
+        foreach (var (layer, proj, _, w) in vals.EnumerateWeights()!)
+        {
+            foreach (var (h, len) in new[] { (w.BHandle, spec.Rank * w.InputDim), (w.AHandle, w.OutputDim * spec.Rank) })
+            {
+                var v = new ReadOnlySpan<float>((void*)h, len);
+                foreach (float x in v) { Assert.Equal(x, (float)(Half)x); Assert.Equal(x, Kit.Bf16(x)); n++; }
+            }
+        }
+        string basePath = Write(SyntheticGemma4Gguf.BuildGemma4(cfg, Seed));
+        using var held = Kit.BuildDeviceHeldAdapter("hb", cfg, spec with { FactorsBf16 = true });
+        float d = Kit.MaxDiff(Kit.CpuRun(basePath, vals, false, Tok, Pos), Kit.CpuRun(basePath, held, false, Tok, Pos));
+        _out.WriteLine($"{n} values exact in F16 and BF16; flushed-subnormal adapter vs held BF16 adapter {d:E3}");
+        Assert.True(n > 1000);
+        Assert.True(d < 1e-3f, $"flushing the F16 subnormals must not change the model: {d:E3}");
     }
 
     /// <summary>

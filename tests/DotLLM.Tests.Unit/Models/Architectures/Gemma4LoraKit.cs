@@ -167,6 +167,29 @@ public static class Gemma4LoraKit
         return adapter;
     }
 
+    /// <summary>
+    /// A HOST adapter (scale 1) whose values are exactly the BF16 factors a Vulkan device holds for <paramref name="spec"/> (<see cref="DeviceHeldFactors"/> with BF16), with any value below the F16 normal
+    /// range (2^-14) flushed to 0 so every value is ALSO exact in F16: uploaded as F16 or as BF16 factors the device holds bit-identical values, so the two kernel formats can be compared on the very values of
+    /// the failing rank-1 arm (#2159 round 6) with no emulator.
+    /// </summary>
+    public static unsafe LoraAdapter BuildHeldBf16ValuesAdapter(string name, SyntheticGemma4Config cfg, Spec spec)
+    {
+        var adapter = new LoraAdapter(name, spec.Rank, spec.Rank, ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]);
+        foreach (var (layer, proj) in Sites(cfg, spec))
+        {
+            var (a, b) = DeviceHeldFactors(cfg, spec with { FactorsBf16 = true }, layer, proj);
+            for (int i = 0; i < b.Length; i++) if (MathF.Abs(b[i]) < 6.103515625e-5f) b[i] = 0f;
+            for (int i = 0; i < a.Length; i++) if (MathF.Abs(a[i]) < 6.103515625e-5f) a[i] = 0f;
+            var (inDim, outDim) = Dims(cfg, layer, proj);
+            nint bPtr = LoraAdapter.AllocAligned((long)spec.Rank * inDim);
+            nint aPtr = LoraAdapter.AllocAligned((long)outDim * spec.Rank);
+            b.CopyTo(new Span<float>((void*)bPtr, b.Length));
+            a.CopyTo(new Span<float>((void*)aPtr, a.Length));
+            adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(aPtr, bPtr, inDim, outDim));
+        }
+        return adapter;
+    }
+
     /// <summary>True when <paramref name="scale"/> is a power of two (folding it into an F16 / BF16 factor is then exact).</summary>
     public static bool IsPowerOfTwoScale(float scale) => scale > 0f && (BitConverter.SingleToInt32Bits(scale) & 0x007FFFFF) == 0;
 
@@ -249,12 +272,12 @@ public static class Gemma4LoraKit
     /// <paramref name="bf16Tmp"/> rounds the LoRA stage-1 <c>tmp[rows, rank]</c> to BF16 (round-to-nearest-even) exactly where a GPU stores it, so the result PREDICTS the device's default
     /// (BF16-tmp) output from the F32 reference.
     /// </summary>
-    public static float[] CpuRun(string path, DotLLM.Core.Lora.ILoraAdapter? adapter, bool diffusion, int[] tok, int[] pos, bool bf16Tmp = false, float stage1Noise = 0f)
+    public static float[] CpuRun(string path, DotLLM.Core.Lora.ILoraAdapter? adapter, bool diffusion, int[] tok, int[] pos, bool bf16Tmp = false, float stage1Noise = 0f, uint noiseSeed = 0x9E3779B9u)
     {
         var (model, gguf, cfg) = DotLLM.Models.ModelLoader.LoadFromGguf(path, DotLLM.Core.Configuration.ThreadingConfig.SingleThreaded);
         using (gguf) using (model)
         {
-            uint noiseState = 0x9E3779B9u;
+            uint noiseState = noiseSeed;   // a different seed = a different perturbation direction
             // stage1Noise: a deterministic relative perturbation of the F32 stage-1 sum BEFORE the BF16 rounding, standing in for the different accumulation order of a GPU reduction (relative error ~1e-6 on a
             // cancelling dot product). It decides which near-tie roundings flip, so emulator-vs-noisy-emulator is the NOISE FLOOR any device-vs-emulator comparison has to be judged against.
             // With bf16Tmp false the noise is applied alone (no rounding): the sensitivity of an arm to a drift-sized perturbation of its delta.
