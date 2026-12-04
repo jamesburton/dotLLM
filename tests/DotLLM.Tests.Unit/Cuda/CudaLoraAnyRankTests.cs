@@ -247,11 +247,16 @@ public sealed unsafe class CudaLoraAnyRankTests : IDisposable
     }
 
     /// <summary>
-    /// #2131 review: a REFUSED large adapter must not size the next regrow. The rank-4096 growth is refused (admission seam), and the following base-only forward that regrows the
-    /// sequence buffers must allocate the default 256 columns and must not be refused itself (the active rank was set before admission and stayed at 4096).
+    /// #2131 review: a REFUSED large adapter must not size the next regrow, and must leave no device memory behind. The refusal comes from the admission seam (a fake free-bytes
+    /// reading installed around the adapter forward only), never from real exhaustion, so the test does not depend on how much VRAM the runner has free. Two entry states:
+    /// <paramref name="warm"/> = sequence buffers already allocated (the rank-4096 scratch growth is what is refused, in <c>EnsureLoraRank</c>), and cold = nothing allocated
+    /// yet (the rank is only recorded, and the factor staging is what is refused). In both, the scratch accounting after the refusal equals the accounting before it, and the
+    /// following base-only forward that regrows the sequence buffers allocates the default 256 columns and is not refused itself.
     /// </summary>
-    [SkippableFact]
-    public void DenseHost_RefusedLargeAdapter_DoesNotSizeTheNextBaseRegrow()
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DenseHost_RefusedLargeAdapter_DoesNotSizeTheNextBaseRegrow(bool warm)
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         string path = WriteMixtral();
@@ -259,18 +264,36 @@ public sealed unsafe class CudaLoraAnyRankTests : IDisposable
         using var sf = SafetensorsFile.Open(path);
         using var m = CudaTransformerModel.LoadFromSafetensors(sf, Config(), 0, ptx);
         var state = m.ForwardStateForTests;
-        CudaAdmission.FreeBytesOverride = () => CudaAdmission.ReserveBytes;   // nothing above the reserve: every growth is refused
+        if (warm)
+        {
+            using var kv0 = m.CreateKvCache(16);
+            using (m.Forward([0, 1], [0, 1], -1, kv0, null)) { }   // 2-token sequence buffers exist: the adapter's scratch growth is a real reallocation
+        }
+        // Everything the refused forward needs besides the adapter is allocated BEFORE the seam is installed (the first RTX 3060 run failed here: the KV cache was created
+        // under the seam and was itself refused, so the adapter forward never ran).
+        using var kv = m.CreateKvCache(16);
+        long allocatedBefore = state.AllocatedBytes, sequenceBefore = state.SequenceBytes;
+        var generationBefore = state.Generation;
+        long refusalsBefore = CudaAdmission.RefusalCount;
+        Assert.Equal(CudaForwardState.DefaultLoraRank, state.LoraRankCapacity);
+        CudaAdmission.FreeBytesOverride = () => CudaAdmission.ReserveBytes;   // nothing above the reserve: every admission is refused
         try
         {
-            using var kv = m.CreateKvCache(16);
-            Assert.Throws<DeviceMemoryAdmissionException>(() => m.Forward(DenseIds, DensePos, -1, kv, big));
+            var ex = Assert.Throws<DeviceMemoryAdmissionException>(() => m.Forward(DenseIds, DensePos, -1, kv, big));
+            Assert.Contains("LoRA", ex.Message);   // the adapter's scratch or factors were refused, not some other allocation
         }
         finally { CudaAdmission.FreeBytesOverride = null; }
+        Assert.True(CudaAdmission.RefusalCount > refusalsBefore, "the seam refused nothing");
+        // Accounting: a refused adapter left the forward scratch exactly as it was (no buffer swapped, grown or leaked), and no adapter rank is pending.
+        Assert.Equal(allocatedBefore, state.AllocatedBytes);
+        Assert.Equal(sequenceBefore, state.SequenceBytes);
+        Assert.Equal(generationBefore, state.Generation);
         Assert.Equal(CudaForwardState.DefaultLoraRank, state.LoraRankCapacity);
         Assert.Equal(0, state.ActiveLoraRank);
         using var kv2 = m.CreateKvCache(16);
-        using (m.Forward(DenseIds, DensePos, -1, kv2, null)) { }   // regrows 1 -> 8 tokens: must size 256 columns, not 4096
+        using (m.Forward(DenseIds, DensePos, -1, kv2, null)) { }   // regrows to 8 tokens: must size 256 columns, not 4096, and must not be refused
         Assert.Equal(CudaForwardState.DefaultLoraRank, state.LoraRankCapacity);
+        Assert.Equal(0, state.ActiveLoraRank);
     }
 
     /// <summary>#2131 review: after a large adapter, base-only traffic gives the columns back at the next regrow (the active rank resets when a forward has no adapter).</summary>

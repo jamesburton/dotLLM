@@ -194,7 +194,7 @@ internal sealed class CudaForwardState : IDisposable
     /// forward or a graph capture (no graph is captured while an adapter is active). A growth is admitted against free VRAM (#1848) and allocated BEFORE the old buffer is
     /// freed, so a refusal (<see cref="Core.Configuration.DeviceMemoryAdmissionException"/>) or a failed allocation leaves the state exactly as it was (old buffer, old
     /// capacity); only a completed swap advances <see cref="LoraRankCapacity"/>, <see cref="SequenceBytes"/> and <see cref="Generation"/>. With no sequence buffers
-    /// (capacity 0) only the column count is recorded and <see cref="EnsureCapacity"/> sizes the buffer. Never shrinks here: a shrink waits for the next regrow,
+    /// (capacity 0) only the active rank is recorded and <see cref="EnsureCapacity"/> sizes the buffer from it (the capacity is unchanged until then). Never shrinks here: a shrink waits for the next regrow,
     /// which reallocates anyway.
     /// </summary>
     /// <param name="rank">The staged adapter's rank.</param>
@@ -205,7 +205,8 @@ internal sealed class CudaForwardState : IDisposable
         if (rank <= LoraRankCapacity) { _activeLoraRank = rank; return; }
         if (_currentSeqLen == 0)
         {
-            LoraRankCapacity = rank;   // nothing allocated: EnsureCapacity allocates capacity x rank
+            // Nothing allocated: only the active rank is recorded, and EnsureCapacity sizes capacity x rank from it (NextLoraColumns). LoraRankCapacity is NOT advanced here:
+            // no growth was admitted or allocated yet, and a staging that is then refused must leave the columns as they were (the caller clears the active rank).
             _activeLoraRank = rank;
             return;
         }

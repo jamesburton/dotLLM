@@ -544,7 +544,12 @@ public sealed unsafe class HybridTransformerModel : IModel
             var old = _cudaLora;
             _cudaLora = null;
             old?.Dispose();
-            _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle);
+            try { _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle); }
+            catch
+            {
+                _gpuState.NoteNoActiveAdapter();   // a refused / failed staging must not size (or refuse) the next regrow with this adapter's rank
+                throw;
+            }
         }
 
         _currentAdapter = adapter;
