@@ -344,6 +344,7 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
         }
         finally
         {
+            DropProbes();
             _activeState = prev;
             _lora = prevLora;
         }
@@ -472,6 +473,7 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
             }
             Fb(cmd);
             kern.Add.Record(cmd, st.Residual, st.NormOutput, st.HiddenState, T * H);
+            Probe(cmd, layer, "operator", st.HiddenState, (long)T * H);
             Fb(cmd);
             VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, st.HiddenState, st.Residual, 0, 0, hiddenBytes);
             Fb(cmd);
@@ -489,6 +491,7 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
             }
             Fb(cmd);
             kern.Add.Record(cmd, st.Residual, st.NormOutput, st.HiddenState, T * H);
+            Probe(cmd, layer, "ffn", st.HiddenState, (long)T * H);
             if (prof) _host.Q4Stage("norm+resid");
 
             // Windows TDR: a single submission must finish within ~2 s. A long prefill of the whole stack does not, so a multi-row
@@ -524,6 +527,7 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
         if (prof) _host.Q4Stage("head");
         KernelSupport.ComputeToHostBarrier(cmd);
         submit.SubmitAndWait();
+        CollectProbes();   // test seam: no-op unless ProbesForTest is set
         if (prof) ReportStages(T);
 
         var result = UnmanagedTensor.Allocate(new TensorShape(rows, V), DType.Float32, deviceId: -1);

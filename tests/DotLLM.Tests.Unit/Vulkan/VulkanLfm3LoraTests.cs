@@ -97,6 +97,50 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
     private static float MaxDiff(float[] a, float[] b) => a.Zip(b, (x, y) => MathF.Abs(x - y)).Max();
     private static float Tol(float[] reference) => 2e-5f + 4e-5f * MaxAbs(reference);
 
+    /// <summary>At the adapted projection's own output: the same GEMM inputs on both sides, only the accumulation order differs (expected ~1e-7 relative).</summary>
+    private static float SiteTol(float[] reference) => 5e-6f + 1e-5f * MaxAbs(reference);
+
+    /// <summary>At the end of the adapted layer's operator / dense FFN, where nothing between the site and the point rounds below F32.</summary>
+    private static float LayerTol(float[] reference) => 1e-5f + 2e-5f * MaxAbs(reference);
+
+    /// <summary>
+    /// Final logits, which pass through the attention layers. The prefill attention kernel (GQA flash, cooperative matrix) rounds Q (and K / V) to F16 by default, so a
+    /// last-bit accumulation-order difference upstream of an attention layer can tip one F16 rounding step. Measured, not derived: Radeon run at 0cb705c0, out_proj rank 3
+    /// 4.4e-4 and up_proj rank 3 2.3e-4 at a logit scale of ~1.8; a CPU emulation of this fixture with F16-rounded Q/K/V gave 5 of 120 (site, rank, seed) rows above the
+    /// exact tier (worst 5.0e-4, out_proj rank 3 seed 2204) and 0 of 120 with F32 attention. About 4x headroom; the smallest site effect here (~0.2) is ~30x this bound.
+    /// </summary>
+    private static float AttnTol(float[] reference) => Tol(reference) + 2e-3f * MaxAbs(reference);
+
+    /// <summary><see cref="Run"/> with probe points captured; each point's rows are the prefill rows followed by the decode row.</summary>
+    private static (float[] Logits, Dictionary<(int Layer, string Point), float[]> Probes) RunProbed(VulkanLfm3TransformerModel m, ILoraAdapter? adapter, params (int Layer, string Point)[] points)
+    {
+        m.ProbesForTest = points;
+        m.ProbeRows.Clear();
+        try
+        {
+            float[] logits = Run(m, adapter);
+            var probes = m.ProbeRows.ToDictionary(kv => kv.Key, kv => kv.Value.SelectMany(r => r).ToArray());
+            foreach (var p in points) Assert.True(probes.ContainsKey(p), $"probe {p} was never reached");
+            return (logits, probes);
+        }
+        finally
+        {
+            m.ProbesForTest = null;
+            m.ProbeRows.Clear();
+        }
+    }
+
+    /// <summary>
+    /// The exact layer-level point for a site, or null: conv sites at the operator output, dense sites at the FFN output, attn_gate and o_proj at the operator output (the
+    /// attention core's inputs are the base model's). q / k / v feed the F16-rounding attention kernel themselves, so their layer output is not an exact comparison.
+    /// </summary>
+    private static (int Layer, string Point)? LayerPoint(int layer, string proj) => proj switch
+    {
+        Lfm3LoraSites.QProj or Lfm3LoraSites.KProj or Lfm3LoraSites.VProj => null,
+        Lfm3LoraSites.GateProj or Lfm3LoraSites.UpProj or Lfm3LoraSites.DownProj => (layer, "ffn"),
+        _ => (layer, "operator"),
+    };
+
     private static readonly int[] Prompt = [1, 4, 7, 2, 9];
     private static readonly int[] PromptPos = [0, 1, 2, 3, 4];
     private const int V = Lfm3LoraTests.V;
@@ -111,34 +155,73 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
         return [.. p, .. d];
     }
 
+    /// <summary>
+    /// Every site at every layer that has it, ranks 3 and 17, prefill + decode, one layer's site at a time: the projection output and (where exact, <see cref="LayerPoint"/>)
+    /// the layer output match the merged model to the accumulation-order tier; the final logits within <see cref="AttnTol"/>. Every row is printed before any assertion.
+    /// </summary>
     [SkippableTheory]
     [MemberData(nameof(SiteRank))]
     public void RuntimeMatchesMergedWeights_PrefillAndDecode(string proj, int rank)
     {
         var model = Load("base.gguf");
-        var ad = MakeAdapter(rank, rank * 0.5f, OnlySite(proj));
-        var merged = Load("merged.gguf", MergeEdit(ad));
-        float[] baseline = Run(model, null), runtime = Run(model, ad), expected = Run(merged, null);
-        float effect = MaxDiff(expected, baseline), err = MaxDiff(expected, runtime);
-        output.WriteLine($"{proj} rank {rank}: effect {effect:E3}, runtime-vs-merged error {err:E3}, tol {Tol(expected):E3}");
-        Assert.True(effect > 50 * Tol(expected), $"{proj} has no measurable effect ({effect:E3})");
-        Assert.True(err < Tol(expected), $"{proj}: runtime vs merged {err:E3} >= {Tol(expected):E3}");
-        Assert.Equal(baseline, Run(model, null));
+        float[] baselineLogits = Run(model, null);
+        var failures = new List<string>();
+        foreach (int layer in SiteTable.First(t => t.Proj == proj).Layers)
+        {
+            var ad = MakeAdapter(rank, rank * 0.5f, (l, p) => l == layer && p == proj);
+            var merged = Load($"merged-{proj}-{layer}-{rank}.gguf", MergeEdit(ad));
+            (int, string) site = (layer, proj);
+            var lp = LayerPoint(layer, proj);
+            (int, string)[] points = lp is { } l2 ? [site, l2] : [site];
+            var b = RunProbed(model, null, points);
+            var r = RunProbed(model, ad, points);
+            var e = RunProbed(merged, null, points);
+            float siteErr = MaxDiff(e.Probes[site], r.Probes[site]), siteTol = SiteTol(e.Probes[site]), siteEffect = MaxDiff(e.Probes[site], b.Probes[site]);
+            float logitErr = MaxDiff(e.Logits, r.Logits), logitTol = AttnTol(e.Logits), logitEffect = MaxDiff(e.Logits, b.Logits);
+            string layerText = "layer output: not exact (feeds the F16-rounding attention)";
+            if (lp is { } lpt)
+            {
+                float layerErr = MaxDiff(e.Probes[lpt], r.Probes[lpt]), layerTol = LayerTol(e.Probes[lpt]);
+                layerText = $"{lpt.Point} error {layerErr:E3} (tol {layerTol:E3})";
+                if (!(layerErr < layerTol)) failures.Add($"{proj} layer {layer} rank {rank}: {lpt.Point} output runtime vs merged {layerErr:E3} >= {layerTol:E3}");
+            }
+            output.WriteLine($"{proj} layer {layer} rank {rank}: site error {siteErr:E3} (tol {siteTol:E3}, effect {siteEffect:E3}); {layerText}; "
+                + $"logits error {logitErr:E3} (bound {logitTol:E3}, exact tier {Tol(e.Logits):E3}, effect {logitEffect:E3})");
+            if (!(siteEffect > 100 * siteTol)) failures.Add($"{proj} layer {layer} rank {rank}: site effect {siteEffect:E3} is not > 100 x tol {siteTol:E3} (the oracle could not fail)");
+            if (!(siteErr < siteTol)) failures.Add($"{proj} layer {layer} rank {rank}: site output runtime vs merged {siteErr:E3} >= {siteTol:E3}");
+            if (!(logitErr < logitTol)) failures.Add($"{proj} layer {layer} rank {rank}: logits runtime vs merged {logitErr:E3} >= {logitTol:E3}");
+            merged.Dispose(); _owned.Remove(merged);
+        }
+        float[] after = Run(model, null);
+        if (!after.SequenceEqual(baselineLogits)) failures.Add($"the adapters left a residue: base logits moved by {MaxDiff(after, baselineLogits):E3}");
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
     }
 
+    /// <summary>
+    /// All sites at once: exact at the end of layer 0's FFN (its conv and dense sites, nothing rounding below F32 upstream), final logits within <see cref="AttnTol"/>, and
+    /// every hook dispatched.
+    /// </summary>
     [SkippableFact]
     public void AllSitesTogether_MatchMerged_AndHooksRan()
     {
         var model = Load("base.gguf");
         var ad = MakeAdapter(5, 7.5f, (_, _) => true);
         var merged = Load("merged.gguf", MergeEdit(ad));
-        float[] expected = Run(merged, null);
+        (int, string) probe = (0, "ffn");
+        var baseline = RunProbed(model, null, probe);
+        var expected = RunProbed(merged, null, probe);
         long before = model.LoraSiteDispatches;
-        float[] runtime = Run(model, ad);
+        var runtime = RunProbed(model, ad, probe);
         long dispatches = model.LoraSiteDispatches - before;
-        output.WriteLine($"all sites: error {MaxDiff(expected, runtime):E3}, tol {Tol(expected):E3}, dispatches {dispatches}");
-        Assert.Equal(2 * (2 * 2 + 2 * 5 + 4 * 3), dispatches);   // 2 forwards x (2 conv layers x 2 + 2 attention layers x 5 + 4 dense layers x 3)
-        Assert.True(MaxDiff(expected, runtime) < Tol(expected));
+        float layerErr = MaxDiff(expected.Probes[probe], runtime.Probes[probe]), layerTol = LayerTol(expected.Probes[probe]), layerEffect = MaxDiff(expected.Probes[probe], baseline.Probes[probe]);
+        float logitErr = MaxDiff(expected.Logits, runtime.Logits), logitTol = AttnTol(expected.Logits);
+        const long expectedDispatches = 2 * (2 * 2 + 2 * 5 + 4 * 3);   // 2 forwards x (2 conv layers x 2 + 2 attention layers x 5 + 4 dense layers x 3)
+        output.WriteLine($"all sites: layer-0 ffn error {layerErr:E3} (tol {layerTol:E3}, effect {layerEffect:E3}); logits error {logitErr:E3} (bound {logitTol:E3}, effect {MaxDiff(expected.Logits, baseline.Logits):E3}); "
+            + $"dispatches {dispatches} (expected {expectedDispatches})");
+        Assert.True(dispatches == expectedDispatches, $"site dispatches {dispatches}, expected {expectedDispatches}");
+        Assert.True(layerEffect > 100 * layerTol, $"no measurable effect at layer 0's FFN output ({layerEffect:E3} vs tol {layerTol:E3})");
+        Assert.True(layerErr < layerTol, $"layer-0 ffn output runtime vs merged {layerErr:E3} >= {layerTol:E3}");
+        Assert.True(logitErr < logitTol, $"logits runtime vs merged {logitErr:E3} >= {logitTol:E3}");
     }
 
     /// <summary>F16 factor bytes of <paramref name="ad"/>: <c>2 * rank * (in + out)</c> per adapted (layer, site).</summary>
@@ -164,11 +247,12 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
         output.WriteLine($"{label}: projection storage {string.Join(",", types0.SelectMany(t => t).Where(t => t is not null).Distinct())}; weight bytes {weights0} -> {vk.DeviceWeightBytes}; "
             + $"model bytes {model0} -> {vk.ComputeMemoryBytes}; device live growth over the adapter forward {growth} B; adapter factors {vk.LastLoraDeviceBytes} B requested "
             + $"(F16 expected {F16FactorBytes(ad)}), {vk.LastLoraAllocatedBytes} B allocated; new live allocations {newAllocs} (expected {2 * siteLayers}: A and B per adapted site)");
-        Assert.Equal(weights0, vk.DeviceWeightBytes);
-        Assert.Equal(model0, vk.ComputeMemoryBytes);
-        Assert.Equal(types0.SelectMany(t => t), vk.ProjectionStorageTypes.SelectMany(t => t));
+        Assert.True(weights0 == vk.DeviceWeightBytes, $"{label}: weight bytes moved {weights0} -> {vk.DeviceWeightBytes}");
+        Assert.True(model0 == vk.ComputeMemoryBytes, $"{label}: model bytes moved {model0} -> {vk.ComputeMemoryBytes}");
+        Assert.True(types0.SelectMany(t => t).SequenceEqual(vk.ProjectionStorageTypes.SelectMany(t => t)), $"{label}: resident projection types changed");
         Assert.All(types0.SelectMany(t => t).Where(t => t is not null), t => Assert.True(t == QuantizationType.Q8_0, $"a Q8_0 projection is resident as {t}"));
-        Assert.Equal(F16FactorBytes(ad), vk.LastLoraDeviceBytes);   // the factors themselves are F16, never widened
+        Assert.True(F16FactorBytes(ad) == vk.LastLoraDeviceBytes,   // the factors themselves are F16, never widened, and every site was uploaded
+            $"{label}: adapter factors {vk.LastLoraDeviceBytes} B, expected {F16FactorBytes(ad)} B (F16, all {siteLayers} adapted sites); new allocations {newAllocs}, expected {2 * siteLayers}");
         return (vkBase, vkAd, growth, vk.LastLoraAllocatedBytes);
     }
 
@@ -188,7 +272,7 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
         var cpu = Lfm3TransformerModel.LoadFromGguf(gguf, Lfm3LoraTests.Config); _owned.Add(cpu);
         var ad = MakeAdapter(4, 6f, (_, _) => true);
         var (vkBase, vkAd, growth, factorAllocated) = Q8Footprint(vk, ad, "Q8_0 base");
-        Assert.Equal(factorAllocated, growth);
+        Assert.True(factorAllocated == growth, $"device live growth over the adapter forward {growth} B, expected exactly the factor allocations {factorAllocated} B (excess {growth - factorAllocated} B)");
 
         float[] cpuBase = Rows(((IModel)cpu).Forward(Prompt, PromptPos, -1, null, null)); cpu.ResetSequenceState();
         float[] cpuAd = Rows(((IModel)cpu).Forward(Prompt, PromptPos, -1, null, ad));
@@ -201,7 +285,8 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
 
         long live1 = vk.DeviceForTest.TotalLiveBytes();
         Rows(((IModel)vk).Forward(Prompt, PromptPos, -1, null, ad));
-        Assert.Equal(live1, vk.DeviceForTest.TotalLiveBytes());   // steady state: a second adapter forward allocates nothing
+        long live2 = vk.DeviceForTest.TotalLiveBytes();
+        Assert.True(live1 == live2, $"a second adapter forward allocated {live2 - live1} B (steady state must allocate nothing)");
     }
 
     /// <summary>The footprint check can fail: a mutant that keeps a widened F16 copy of each adapted base projection is caught.</summary>
@@ -226,7 +311,7 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
         var a = MakeAdapter(4, 6f, (_, _) => true, seed: 1);
         var b = MakeAdapter(4, 6f, (_, _) => true, seed: 2);
         float[] ra = Run(model, a), rb = Run(model, b);
-        Assert.True(MaxDiff(ra, rb) > 1e-3f && MaxDiff(ra, baseline) > 1e-3f);
+        Assert.True(MaxDiff(ra, rb) > 1e-3f && MaxDiff(ra, baseline) > 1e-3f, $"adapters must differ from each other ({MaxDiff(ra, rb):E3}) and from base ({MaxDiff(ra, baseline):E3}) by > 1e-3");
         Assert.Equal(ra, Run(model, a));
         Assert.Equal(rb, Run(model, b));
         Assert.Equal(baseline, Run(model, null));
@@ -248,7 +333,8 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
             new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv2, SsmState = (ISsmState)s2 },
         ], -1);
         float[] r0 = Rows(rows[0]), r1 = Rows(rows[1]);
-        Assert.True(MaxDiff(withAd, r0) < 1e-3f && MaxDiff(baseline, r1) < 1e-3f && MaxDiff(r0, r1) > 1e-3f);
+        Assert.True(MaxDiff(withAd, r0) < 1e-3f && MaxDiff(baseline, r1) < 1e-3f && MaxDiff(r0, r1) > 1e-3f,
+            $"batch row 0 vs its single run {MaxDiff(withAd, r0):E3} (< 1e-3), row 1 vs base {MaxDiff(baseline, r1):E3} (< 1e-3), rows apart {MaxDiff(r0, r1):E3} (> 1e-3)");
     }
 
     [SkippableFact]
@@ -298,6 +384,7 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
         Assert.Null(Record.Exception(() => ((IModel)model).Forward([3], [5], -1, kv, a)));   // the real guard refuses exactly this
     }
 
+    /// <summary>Each site mutant must fail the merged oracle at the final logits by far more than <see cref="AttnTol"/>; the control (the real implementation) passes it on the same fixture.</summary>
     [SkippableTheory]
     [InlineData("SkipConv")]
     [InlineData("SkipAttention")]
@@ -310,11 +397,14 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
         var ad = MakeAdapter(5, 7.5f, (_, _) => true);
         var merged = Load("merged.gguf", MergeEdit(ad));
         float[] expected = Run(merged, null);
-        Assert.True(MaxDiff(expected, Run(model, ad)) < Tol(expected));   // control
+        float tol = AttnTol(expected);
+        float control = MaxDiff(expected, Run(model, ad));
+        output.WriteLine($"control: error {control:E3} vs bound {tol:E3}");
+        Assert.True(control < tol, $"control (real implementation) runtime vs merged {control:E3} >= bound {tol:E3}");
         model.LoraMut = Enum.Parse<VulkanLfm3TransformerModel.LoraMutantVk>(mutantName);
         float err = MaxDiff(expected, Run(model, ad));
-        output.WriteLine($"{mutantName}: error {err:E3} vs tol {Tol(expected):E3}");
-        Assert.True(err > 10 * Tol(expected), $"mutant {mutantName} survived: error {err:E3}");
+        output.WriteLine($"{mutantName}: error {err:E3} vs bound {tol:E3} (control {control:E3})");
+        Assert.True(err > 10 * tol, $"mutant {mutantName} survived: error {err:E3} is not > 10 x bound {tol:E3}");
     }
 
     [SkippableFact]
