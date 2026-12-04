@@ -748,6 +748,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     private ITensor? ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
                            IKvCache? kvCache, IGdnState? gdnState, IMtpState? mtpState)
     {
+        DrainReleasedLoraOnBasePath();   // #2143: a released adapter's staged copy goes under base-only traffic too
         var taps = _tapSnap;
         var tapState = _tapState;
         ForwardAbortInfo tapAbortAt = default;
@@ -1021,6 +1022,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     public IReadOnlyList<ITensor> ForwardBatch(
         IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
     {
+        DrainReleasedLoraOnBasePath();   // #2143: a released adapter's staged copy goes under base-only traffic too
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
 

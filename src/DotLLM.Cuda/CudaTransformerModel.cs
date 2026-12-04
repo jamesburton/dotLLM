@@ -84,6 +84,41 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     }
 
     /// <summary>
+    /// The route check an adapter forward needs on top of <see cref="RequireAdapterAcceptable"/>. The uncached high-precision (IQ-quant) forward applies the adapter too
+    /// (#2143, <see cref="ApplyLoraHighPrecision"/>), so no route is refused any more; kept as the single place a future route without a hook would be refused.
+    /// </summary>
+    private void RequireLoraRoute(IKvCache? kvCache) { }
+
+    // Uncached high-precision (F32-activation) forward (#2143): it reads the SAME staged F16 factors as the cached path (_cudaLora, one device copy per model,
+    // admitted against free VRAM in StageCudaLora, replaced when another adapter is staged) through the fused low-rank kernel (widened in registers, F32 accumulate,
+    // the F32 activations as the input), the kernel the Qwen3.5 hybrid uses. Its stage-1 tmp[rows, rank] is F32 by default: the measured precision-rule-1
+    // exception docs/PRECISION.md E22 for this kernel (BF16 tmp is measurably lossy for cancelling adapters); DOTLLM_LORA_TMP=bf16 opts in to 2 bytes. Cost:
+    // rows x rank x 4 bytes (prefill 512 x rank 16 = 32 KiB), grown on demand, admitted, freed with the model.
+    private nint _loraHpTmp;
+    private long _loraHpTmpBytes;
+    private static readonly bool s_loraHpTmpBf16 = DotLLM.Cuda.Architectures.CudaQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
+
+    /// <summary>Test hook: when set, the stage-1 tmp is BF16 (otherwise <c>DOTLLM_LORA_TMP</c>).</summary>
+    internal bool? LoraHpTmpBf16Override { get; set; }
+    private bool LoraHpTmpBf16 => LoraHpTmpBf16Override ?? s_loraHpTmpBf16;
+
+    /// <summary>Deliberately wrong high-precision LoRA behaviours for the CUDA parity test's mutants (#2143). Never set outside a test.</summary>
+    internal enum HighPrecisionLoraMutant { None, SkipOProj, SkipDownProj, DropScale, ApplyTwice }
+
+    /// <summary>Test hook: the active mutant of <see cref="ApplyLoraHighPrecision"/>.</summary>
+    internal HighPrecisionLoraMutant HpLoraMutant { get; set; }
+
+    /// <summary>Test observable: delta launches the uncached high-precision forward made (proof that the IQ-quant path, not the cached one, applied the adapter).</summary>
+    internal long HighPrecisionLoraLaunches { get; private set; }
+
+    /// <summary>Test observable: forwards that ran <see cref="ForwardHighPrecision"/>.</summary>
+    internal long HighPrecisionForwards { get; private set; }
+
+    /// <summary>Test observable: the adapter whose F16 factors are staged (<c>null</c> when none) and their device bytes.</summary>
+    internal (ILoraAdapter? Source, long DeviceBytes) StagedLoraForTest => (_cudaLora?.Source, _cudaLora?.DeviceBytes ?? 0);
+
+
+    /// <summary>
     /// Why a MoE site (routed expert <c>mlp.experts.{j}.{gate,up,down}_proj</c>, router <c>mlp.gate</c>, shared-expert gate vector <c>mlp.shared_expert_gate</c>, single shared expert
     /// <c>mlp.shared_expert.{gate,up,down}_proj</c>, #2143) has no apply site on <paramref name="layer"/> of THIS model, or null when it has one: the layer must be a MoE layer with those parts, the factor
     /// shape must equal the base projection, and BitNet I2_S layers apply the router and routed-expert sites (no shared experts). Several shared experts take the fused <c>mlp.shared_experts.{gate,up,down}_proj</c> sites. The deltas run through <see cref="CudaMoeLoraHook"/> inside <see cref="CudaMoeFfn"/>.
@@ -174,12 +209,96 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         return hook;
     }
 
-    /// <summary>The route check an adapter forward needs on top of <see cref="RequireAdapterAcceptable"/>: the uncached high-precision (IQ-quant) forward has no LoRA hook, the cached one does.</summary>
-    private void RequireLoraRoute(IKvCache? kvCache)
+    private void EnsureHighPrecisionLora(int rows)
     {
-        if (!_isGemmaFamily && _useHighPrecisionForward && kvCache is null && _weights.MlaLayers is null && _weights.MoeLayers is null)
-            throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(),
-                "This call runs the uncached high-precision (IQ-quant) forward, which has no LoRA hook; pass a KV cache.");
+        if (!_kernels.HasLoraDeltaF16)
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(), "lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
+        if (_cudaLora is null || !ReferenceEquals(_cudaLora.Source, _currentAdapter))
+            throw new InvalidOperationException("The adapter's factors were not staged before the high-precision forward (Forward(..., adapter) stages them).");
+        long need = (long)rows * _cudaLora.Rank * (LoraHpTmpBf16 ? sizeof(ushort) : sizeof(float));
+        if (_loraHpTmp == 0 || _loraHpTmpBytes < need)
+        {
+            CudaAdmission.EnsureFits($"LoRA stage-1 scratch ({rows} rows x rank {_cudaLora.Rank})", need, releasedBytes: _loraHpTmpBytes,
+                remedies: "Shorten the prompt or free device memory.");
+            if (_loraHpTmp != 0) CudaDriverApi.cuMemFree_v2(_loraHpTmp);
+            _loraHpTmp = 0; _loraHpTmpBytes = 0;   // freed: nothing may use the old pointer even if the allocation below fails
+            CudaDriverApi.cuMemAlloc_v2(out _loraHpTmp, (nuint)need).ThrowOnError();
+            _loraHpTmpBytes = need;
+        }
+    }
+
+    /// <summary>Adds the active adapter's delta for (<paramref name="layer"/>, <paramref name="proj"/>) to the F32 projection output <paramref name="y"/> (input <paramref name="x"/> F32).</summary>
+    private void ApplyLoraHighPrecision(int layer, string proj, nint x, nint y, int rows)
+    {
+        if (_currentAdapter is null || _cudaLora is null) return;
+        if (!_cudaLora.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
+        float scale = _cudaLora.Scale;
+        var mutant = HpLoraMutant;
+        if (scale == 0f) return;   // y stays bit-identical to the base run (y + 0 would turn -0 into +0)
+        if (mutant == HighPrecisionLoraMutant.SkipOProj && proj == "o_proj" || mutant == HighPrecisionLoraMutant.SkipDownProj && proj == "down_proj") return;
+        if (mutant == HighPrecisionLoraMutant.DropScale) scale = 1f;
+        int passes = mutant == HighPrecisionLoraMutant.ApplyTwice ? 2 : 1;
+        for (int p = 0; p < passes; p++)
+        {
+            _kernels.LaunchLoraDeltaF16(x, b, a, _loraHpTmp, y, rows, inDim, outDim, _cudaLora.Rank, scale, _stream.Handle, tmpBf16: LoraHpTmpBf16);
+            HighPrecisionLoraLaunches++;
+        }
+    }
+
+    // Adapters the registry released (#2143, LoraAdapterLifetime): their staged factors are freed on this model's own thread, at its next forward (or at its
+    // disposal), never from the releasing request's thread, which would race a forward staging another adapter.
+    private readonly DotLLM.Core.Lora.LoraReleaseInbox _loraReleased = new();
+
+    /// <inheritdoc/>
+    /// <remarks>#2143: frees what this model staged for adapters the registry released; called by the server under the model's gate when an adapter goes,
+    /// so an idle model (or one serving only base requests) does not hold a deleted adapter's device memory.</remarks>
+    public void DrainReleasedLoraAdapters() { if (_loraReleased is { IsEmpty: false } && _currentAdapter is null) DrainReleasedLora(); }
+
+    private void DrainReleasedLora()
+    {
+        while (_loraReleased is not null && _loraReleased.TryTake(out var released))
+        {
+            if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraValidated, released)) _loraValidated = null;
+            if (_cudaLora is not null && DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_cudaLora.Source, released))
+            {
+                _context.MakeCurrent();
+                _cudaLora.Dispose();
+                _cudaLora = null;
+            }
+            if (_loraF16 is not null && DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraF16.Source, released))   // the F32 dense (Gemma family) forward's copy (#2160)
+            {
+                _context.MakeCurrent();
+                _loraF16.Dispose();
+                _loraF16 = null;
+            }
+            // The MoE hooks (router / shared / routed-expert factors) are cached per adapter too.
+            int at = _moeLoraCache?.FindIndex(e => DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(e.Adapter, released)) ?? -1;
+            if (at >= 0)
+            {
+                var hook = _moeLoraCache![at].Hook;
+                _moeLoraCache.RemoveAt(at);
+                if (ReferenceEquals(_moeLoraStaged, hook)) _moeLoraStaged = null;
+                if (hook is not null) { _context.MakeCurrent(); hook.Dispose(); }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Makes <paramref name="adapter"/>'s F16 factors the staged ones (#2143): one device copy per model, shared by the cached and the uncached high-precision
+    /// forwards, admitted against free VRAM (the previous adapter's copy, freed first, counts as free), and released when another adapter replaces it, when the
+    /// registry releases the adapter (<see cref="DrainReleasedLora"/>), or with the model.
+    /// </summary>
+    private void StageCudaLora(ILoraAdapter adapter)
+    {
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();
+        if (ReferenceEquals(_cudaLora?.Source, adapter)) return;
+        long need = CudaLoraWeights.EstimatePeakStagingBytes(adapter, Config);
+        CudaAdmission.EnsureFits($"LoRA adapter '{adapter.Name}' (F16 factors)", need, releasedBytes: _cudaLora?.DeviceBytes ?? 0,
+            remedies: "Use a smaller adapter, or free device memory.");
+        _cudaLora?.Dispose();
+        _cudaLora = null;   // freed: a failed staging below must not leave a dangling copy behind
+        _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle);
+        _loraReleased?.Watch(adapter);
     }
 
     /// <summary>Optional PostLayer residual modifier (#1919): called after every layer of the eager forward; a set modifier bypasses the decode graphs. Null costs one branch per layer.</summary>
@@ -1408,6 +1527,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache)
     {
+        // A released adapter's factors are freed here too, so base-only traffic after an unload does not keep them (#2143). An adapter forward staged its
+        // own adapter just before (StageCudaLora), and a released adapter can never be the current one (its lease is gone), so this frees nothing in use.
+        if (_loraReleased is { IsEmpty: false } && _currentAdapter is null) DrainReleasedLora();
         var r = ForwardInternal(tokenIds, positions, deviceId, kvCache,
             suppressGraphCapture: false, deferredHostDest: 0)
             ?? throw new DotLLM.Core.Diagnostics.ForwardAbortedException(_tapAbort);
@@ -2574,11 +2696,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             bool hasAdapter = r.Adapter is not null;
             if (hasAdapter)
             {
-                if (!ReferenceEquals(_cudaLora?.Source, r.Adapter))
-                {
-                    _cudaLora?.Dispose();
-                    _cudaLora = CudaLoraWeights.Stage(r.Adapter!, Config, _kernels, _stream.Handle);
-                }
+                StageCudaLora(r.Adapter!);   // #2143: admitted, one copy, released with the adapter
                 _currentAdapter = r.Adapter;
                 _moeLora = StageMoeLora(r.Adapter!);
             }
@@ -2623,11 +2741,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         RequireLoraRoute(kvCache);
         _context.MakeCurrent();
         if (_isGemmaFamily) StageF32DenseLora(adapter, tokenIds.Length);   // F16 factors read by the fused kernel against F32 activations (#2160)
-        else if (!ReferenceEquals(_cudaLora?.Source, adapter))
-        {
-            _cudaLora?.Dispose();
-            _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle);
-        }
+        else StageCudaLora(adapter);   // #2143: the one staged copy, read by the cached and the uncached high-precision forwards alike
 
         _currentAdapter = adapter;
         _moeLora = StageMoeLora(adapter);
@@ -3727,6 +3841,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         nint s = _stream.Handle;
 
         _state.EnsureCapacity(seqLen);
+        HighPrecisionForwards++;
+        if (_currentAdapter is not null) EnsureHighPrecisionLora(seqLen);   // #2143: the staged factors (one copy) and the stage-1 scratch
 
         fixed (int* tokenPtr = tokenIds)
             CudaDriverApi.cuMemcpyHtoD_v2(_state.TokenIdsDevice, (nint)tokenPtr,
@@ -3772,6 +3888,12 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 lw.KOutputDim, lw.KInputDim, seqLen);
             ProjectF32(lw.VQuant, lw.VQuantType, lw.V, _state.NormOutputF32, _state.VF32,
                 lw.VOutputDim, lw.VInputDim, seqLen);
+            if (_currentAdapter is not null)   // #2143: the delta joins each projection's F32 output (the adapter's input is the normed activation)
+            {
+                ApplyLoraHighPrecision(layer, "q_proj", _state.NormOutputF32, _state.QF32, seqLen);
+                ApplyLoraHighPrecision(layer, "k_proj", _state.NormOutputF32, _state.KF32, seqLen);
+                ApplyLoraHighPrecision(layer, "v_proj", _state.NormOutputF32, _state.VF32, seqLen);
+            }
 
             if (lw.QBias != 0 && !DebugSkipBias) _kernels.LaunchBiasAddF32(_state.QF32, lw.QBias, lw.QOutputDim, seqLen, s);
             if (lw.KBias != 0 && !DebugSkipBias) _kernels.LaunchBiasAddF32(_state.KF32, lw.KBias, lw.KOutputDim, seqLen, s);
@@ -3797,6 +3919,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
             ProjectF32(lw.OQuant, lw.OQuantType, lw.O, _state.AttnOutputF32, _state.NormOutputF32,
                 lw.OOutputDim, lw.OInputDim, seqLen);
+            if (_currentAdapter is not null) ApplyLoraHighPrecision(layer, "o_proj", _state.AttnOutputF32, _state.NormOutputF32, seqLen);
             if (lw.OBias != 0) _kernels.LaunchBiasAddF32(_state.NormOutputF32, lw.OBias, lw.OOutputDim, seqLen, s);
 
             _kernels.LaunchAddF32(_state.ResidualF32, _state.NormOutputF32, _state.ResidualF32,
@@ -3810,6 +3933,11 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 lw.GateOutputDim, lw.GateInputDim, seqLen);
             ProjectF32(lw.UpQuant, lw.UpQuantType, lw.Up, _state.NormOutputF32, _state.FfnUpF32,
                 lw.UpOutputDim, lw.UpInputDim, seqLen);
+            if (_currentAdapter is not null)
+            {
+                ApplyLoraHighPrecision(layer, "gate_proj", _state.NormOutputF32, _state.FfnGateF32, seqLen);
+                ApplyLoraHighPrecision(layer, "up_proj", _state.NormOutputF32, _state.FfnUpF32, seqLen);
+            }
             if (lw.GateBias != 0) _kernels.LaunchBiasAddF32(_state.FfnGateF32, lw.GateBias, lw.GateOutputDim, seqLen, s);
             if (lw.UpBias != 0) _kernels.LaunchBiasAddF32(_state.FfnUpF32, lw.UpBias, lw.UpOutputDim, seqLen, s);
 
@@ -3818,6 +3946,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
             ProjectF32(lw.DownQuant, lw.DownQuantType, lw.Down, _state.SiluOutputF32, _state.NormOutputF32,
                 lw.DownOutputDim, lw.DownInputDim, seqLen);
+            if (_currentAdapter is not null) ApplyLoraHighPrecision(layer, "down_proj", _state.SiluOutputF32, _state.NormOutputF32, seqLen);
             if (lw.DownBias != 0) _kernels.LaunchBiasAddF32(_state.NormOutputF32, lw.DownBias, lw.DownOutputDim, seqLen, s);
 
             _kernels.LaunchAddF32(_state.ResidualF32, _state.NormOutputF32, _state.ResidualF32,
@@ -5574,6 +5703,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         DisposeStepGraph();          // the exec first: it was captured against the scratch below
         _denseDecodeV2.Dispose();
         _cudaLora?.Dispose();
+        _cudaLora = null;
+        if (_loraHpTmp != 0) { CudaDriverApi.cuMemFree_v2(_loraHpTmp); _loraHpTmp = 0; }
         DisposeF32DenseLora();
         foreach (var (_, h) in _moeLoraCache) h?.Dispose();
         _moeLoraCache.Clear();

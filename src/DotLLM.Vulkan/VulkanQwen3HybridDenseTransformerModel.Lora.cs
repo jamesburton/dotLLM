@@ -64,6 +64,29 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     private ILoraAdapter? _loraValidated;
     private ILoraAdapter? _loraCachesFor;   // the adapter whose descriptor sets the delta kernels' caches hold
 
+    /// <inheritdoc/>
+    /// <remarks>#2143: frees what this model staged for adapters the registry released; called by the server under the model's gate when an adapter goes,
+    /// so an idle model (or one serving only base requests) does not hold a deleted adapter's device memory.</remarks>
+    public void DrainReleasedLoraAdapters() { if (_loraReleased is { IsEmpty: false }) DrainReleasedLora(); }
+
+    /// <summary>The base forwards' drain: only outside an adapter forward (which drained at its own start, before staging its adapter).</summary>
+    private void DrainReleasedLoraOnBasePath() { if (_loraReleased is { IsEmpty: false } && _currentLora is null) DrainReleasedLora(); }
+
+    // Adapters the registry released (#2143, LoraAdapterLifetime): their uploads are dropped at this model's next forward, on its own thread.
+    private readonly LoraReleaseInbox _loraReleased = new();
+
+    private void DrainReleasedLora()
+    {
+        bool dropped = false;
+        while (_loraReleased is not null && _loraReleased.TryTake(out var released))
+        {
+            if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraValidated, released)) _loraValidated = null;
+            dropped |= _loraCache is not null && _loraCache.Remove(released) > 0;
+        }
+        // A freed buffer handle can be recycled by the next allocation: no descriptor set may still name one (as when the cache grows below).
+        if (dropped) { InvalidateDescriptorCaches(); foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = null; }
+    }
+
     /// <summary>The largest adapter rank the delta kernel handles (the kernel's own limit: the validator follows it, nothing here hard-codes it).</summary>
     internal static int MaxLoraRank => LoraDeltaGemvFusedF32Kernel.MaxRank;
 
@@ -78,6 +101,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
 
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState, IGdnState? gdnState = null)
     {
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: mtpState);
         if (mtpState is not null)
             throw new NotSupportedException("Vulkan Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
@@ -85,6 +109,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), LoraSiteContract);
+        _loraReleased?.Watch(adapter);   // #2143
         LoraKernel(vk.Format);
         LastLoraDeviceBytes = vk.DeviceBytes;
         if (vk.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)

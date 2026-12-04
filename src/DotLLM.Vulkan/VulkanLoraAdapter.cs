@@ -610,9 +610,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
 /// </summary>
 /// <remarks>
 /// Caching is by reference identity on <see cref="ILoraAdapter"/> — same
-/// instance, same upload. If the host disposes the source adapter without
-/// removing it from the cache, the next forward against that adapter will
-/// throw at the lookup; the constraint is documented at the model level.
+/// instance, same upload. An adapter the registry releases is dropped by the
+/// owning model at its next forward (<see cref="Remove"/>, #2143); a disposed
+/// adapter that is passed again throws (its factors are gone).
 /// </remarks>
 internal sealed class VulkanLoraAdapterCache : IDisposable
 {
@@ -658,6 +658,24 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
 
     /// <summary>Number of cached entries — diagnostics-only.</summary>
     public int Count => _entries.Count;
+
+    /// <summary>
+    /// Disposes and drops every upload of <paramref name="adapter"/> (each format / packing), #2143: called by the owning model, on its own thread at the
+    /// start of a forward, for an adapter the registry released. Nothing in flight can bind them then (the adapter's last request ended, and its forwards
+    /// waited for their submissions). The caller must invalidate the descriptor caches that may hold these buffers' handles (a freed handle can be recycled).
+    /// </summary>
+    /// <returns>The number of uploads dropped.</returns>
+    public int Remove(ILoraAdapter adapter)
+    {
+        int removed = 0;
+        lock (_uploadLock)
+        {
+            // Every upload of the adapter or of a view of it (a scaled or layer-window wrapper reads the same factors, #2143): the registry releases its own instance.
+            foreach (var key in _entries.Keys.Where(k => DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(k.Item1, adapter)).ToArray())
+                if (_entries.TryRemove(key, out var upload)) { upload.Dispose(); removed++; }
+        }
+        return removed;
+    }
 
     /// <inheritdoc/>
     public void Dispose()

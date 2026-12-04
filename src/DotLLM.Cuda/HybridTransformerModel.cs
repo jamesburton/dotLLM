@@ -82,6 +82,7 @@ public sealed unsafe class HybridTransformerModel : IModel
     // path is byte-identical to the 4-arg Forward.
     private ILoraAdapter? _currentAdapter;
     private CudaLoraWeights? _cudaLora;
+    private readonly LoraReleaseInbox _loraReleased = new();   // #2143: adapters the registry released, freed at the next adapter forward
 
     /// <inheritdoc/>
     public ModelConfig Config { get; }
@@ -512,6 +513,22 @@ public sealed unsafe class HybridTransformerModel : IModel
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
         => Forward(tokenIds, positions, deviceId, kvCache: null);
 
+    /// <summary>Frees the staged factors of adapters the registry released (#2143); a no-op inside an adapter forward.</summary>
+    /// <remarks>#2143: frees what this model staged for adapters the registry released; called by the server under the model's gate when an adapter goes,
+    /// so an idle model (or one serving only base requests) does not hold a deleted adapter's device memory.</remarks>
+    public void DrainReleasedLoraAdapters()
+    {
+        if (_loraReleased is not { IsEmpty: false } || _currentAdapter is not null) return;
+        _context.MakeCurrent();
+        DrainReleasedLora();
+    }
+
+    private void DrainReleasedLora()
+    {
+        while (_loraReleased is not null && _loraReleased.TryTake(out var released))
+            if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_cudaLora?.Source, released)) { _cudaLora!.Dispose(); _cudaLora = null; }
+    }
+
     /// <inheritdoc/>
     /// <remarks>
     /// Implements <see cref="IModel"/>'s default 5-arg overload. When
@@ -530,10 +547,14 @@ public sealed unsafe class HybridTransformerModel : IModel
             return Forward(tokenIds, positions, deviceId, kvCache); // byte-equivalent
 
         _context.MakeCurrent();
+        // #2143: a staged adapter the registry has since released is freed here, on this model's thread (LoraAdapterLifetime).
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();
         if (!ReferenceEquals(_cudaLora?.Source, adapter))
         {
             _cudaLora?.Dispose();
+            _cudaLora = null;
             _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle);
+            _loraReleased?.Watch(adapter);
         }
 
         _currentAdapter = adapter;
@@ -557,6 +578,7 @@ public sealed unsafe class HybridTransformerModel : IModel
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache)
     {
+        DrainReleasedLoraAdapters();   // #2143: a released adapter's staged copy goes under base-only traffic too (no-op inside an adapter forward)
         _context.MakeCurrent();
         int maxSeq = Config.MaxSequenceLength;
         for (int i = 0; i < positions.Length; i++)

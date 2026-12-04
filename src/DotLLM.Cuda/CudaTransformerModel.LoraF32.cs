@@ -73,12 +73,14 @@ public sealed unsafe partial class CudaTransformerModel
     {
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA F32 dense forward LoRA: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();   // #2143: a released adapter's copy goes first, on this model's thread
         if (!ReferenceEquals(_loraF16?.Source, adapter))
         {
             var staged = CudaLoraWeightsF16.Stage(adapter);   // if it throws, the previous adapter is still live
             var old = _loraF16;
             _loraF16 = staged;
             old?.Dispose();
+            _loraReleased?.Watch(adapter);   // #2143: freed when the registry releases it
         }
         long needBytes = (long)rows * adapter.Rank * ((LoraTmpBf16DenseOverride ?? LoraTmpBf16Dense) ? sizeof(ushort) : sizeof(float));
         if (_loraTmpF32Dense == 0 || _loraTmpF32DenseBytes < needBytes)

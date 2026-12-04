@@ -32,6 +32,56 @@ namespace DotLLM.Server;
 /// </remarks>
 public sealed class ServerState : IDisposable
 {
+    /// <summary>Subscribes to adapter releases (#2143): the live model drops a released adapter's device copy under the gate, even when idle.</summary>
+    /// <remarks>The subscription is weak: a state that was never disposed (tests) does not stay alive through the static event.</remarks>
+    public ServerState()
+    {
+        var self = new WeakReference<ServerState>(this);
+        Action<DotLLM.Core.Lora.ILoraAdapter>? handler = null;
+        handler = a =>
+        {
+            if (self.TryGetTarget(out var state)) state.OnLoraAdapterReleased(a);
+            else DotLLM.Core.Lora.LoraAdapterLifetime.Released -= handler;
+        };
+        _loraReleasedHandler = handler;
+        DotLLM.Core.Lora.LoraAdapterLifetime.Released += handler;
+    }
+
+    private readonly Action<DotLLM.Core.Lora.ILoraAdapter> _loraReleasedHandler;
+
+    private int _loraDrainPending;
+    private volatile bool _loraDrainStopped;
+
+    /// <summary>Completed when the most recent release-triggered drain has run (tests).</summary>
+    internal Task LoraDrainTask { get; private set; } = Task.CompletedTask;
+
+    // Runs on the releasing thread (a request's, or the scheduler's inside a step): never touch the model here, only schedule the drain.
+    private void OnLoraAdapterReleased(DotLLM.Core.Lora.ILoraAdapter _)
+    {
+        if (_loraDrainStopped || Interlocked.Exchange(ref _loraDrainPending, 1) == 1) return;   // one pending drain covers every release before it runs
+        LoraDrainTask = Task.Run(DrainReleasedLoraAsync);
+    }
+
+    /// <summary>Frees what the live model (and its draft) staged for released adapters, under the request gate and the scheduler's model lease: no forward runs meanwhile.</summary>
+    private async Task DrainReleasedLoraAsync()
+    {
+        try
+        {
+            await AcquireGateAsync("lora-release", CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                Interlocked.Exchange(ref _loraDrainPending, 0);   // a release after this point schedules another drain
+                if (_loraDrainStopped) return;
+                using var lease = Scheduler is { } scheduler ? await scheduler.AcquireModelAsync(CancellationToken.None).ConfigureAwait(false) : null;
+                Model?.DrainReleasedLoraAdapters();
+                DraftModel?.DrainReleasedLoraAdapters();
+            }
+            finally { ReleaseGate(); }
+        }
+        catch (ObjectDisposedException) { /* shutting down */ }
+        catch (Exception ex) { ServerLog.Info($"lora: freeing a released adapter's device copy failed ({ex.GetType().Name}: {ex.Message}); it goes at the model's next forward or unload"); }
+    }
+
     private readonly SemaphoreSlim _requestGate = new(1, 1);
 
     /// <summary>Requests currently generating on the active model, on ANY path (gated or scheduler); see <see cref="BeginRequest"/> (#1606).</summary>
@@ -310,17 +360,20 @@ public sealed class ServerState : IDisposable
     /// <param name="promptIds">The encoded prompt.</param>
     /// <param name="options">The resolved inference options.</param>
     /// <param name="modelId">The model the scheduler belongs to, named in the 503 when a swap disposed it first (#2116).</param>
-    /// <param name="adapter">The request's resolved LoRA adapter, carried on every forward of the scheduled sequence (#2143), or null.</param>
+    /// <param name="adapterLease">The handler's lease on the request's LoRA adapter, or null (#2143). The adapter is carried on every forward of the
+    /// scheduled sequence; the scheduler takes its own lease from this one when the stream submits (the handler must still hold it then, as it does
+    /// for the whole stream) and releases that one on its own thread when it retires the sequence.</param>
     /// <returns>A token source, started by the endpoint's stream writer.</returns>
     internal static Func<CancellationToken, IAsyncEnumerable<GenerationToken>> SchedulerStream(
         ServerState state, ContinuousBatchSchedulerService scheduler, HttpContext httpContext, int[] promptIds, InferenceOptions options, string? modelId = null,
-        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
+        DotLLM.Core.Lora.LoraAdapterLease? adapterLease = null)
     {
         var request = new InferenceRequest
         {
             TokenIds = promptIds,
             Options = options,
-            Adapter = adapter,   // the request's own adapter rides the scheduler (#2143)
+            Adapter = adapterLease?.Adapter,   // the request's own adapter rides the scheduler (#2143)
+            AdapterLease = adapterLease,
             ApiKey = httpContext.Items.TryGetValue(RateLimitMiddleware.ApiKeyItemKey, out var k) ? k as string : null,
         };
         return ct => TrackedAsync(state, scheduler.StreamAsync(request, ct), modelId, ct);
@@ -1671,6 +1724,8 @@ public sealed class ServerState : IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
+        _loraDrainStopped = true;
+        DotLLM.Core.Lora.LoraAdapterLifetime.Released -= _loraReleasedHandler;
         // The chunk-store writer first: its worker may be waiting for (or holding) the model, which is disposed below. If it
         // is still inside an encode after its shutdown timeout, the model and the request gate are NOT freed under it: they
         // are left for the process exit (a native use-after-free would crash, and a crash dump would hold chunk text).

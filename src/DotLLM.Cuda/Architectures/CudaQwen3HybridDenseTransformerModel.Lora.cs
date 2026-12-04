@@ -27,6 +27,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
         ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
     {
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();   // #2143: on this model's thread, before anything of this forward is enqueued
         if (adapter is null) return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState);
         if (mtpState is not null)
             throw new NotSupportedException("CUDA Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
@@ -42,6 +43,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
             _loraWeights = staged;
             DeviceAllocEpoch++;   // a graph captured ahead baked the old factor pointers
             old?.Dispose();
+            _loraReleased?.Watch(adapter);   // #2143: freed when the registry releases it
         }
         long need = (long)tokenIds.Length * adapter.Rank;
         long needBytes = need * (LoraTmpBf16 ? sizeof(ushort) : sizeof(float));
@@ -56,6 +58,32 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         _lora = adapter;
         try { return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState: null); }
         finally { _lora = null; }
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>#2143: frees what this model staged for adapters the registry released; called by the server under the model's gate when an adapter goes,
+    /// so an idle model (or one serving only base requests) does not hold a deleted adapter's device memory.</remarks>
+    public void DrainReleasedLoraAdapters() { if (_loraReleased is { IsEmpty: false }) DrainReleasedLora(); }
+
+    /// <summary>The base forwards' drain: only outside an adapter forward (which drained at its own start, before staging its adapter).</summary>
+    private void DrainReleasedLoraOnBasePath() { if (_loraReleased is { IsEmpty: false } && _lora is null) DrainReleasedLora(); }
+
+    // Adapters the registry released (#2143): their staged factors are freed at this model's next forward, on its own thread (LoraAdapterLifetime).
+    private readonly LoraReleaseInbox _loraReleased = new();
+
+    private void DrainReleasedLora()
+    {
+        while (_loraReleased is not null && _loraReleased.TryTake(out var released))
+        {
+            if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraValidated, released)) _loraValidated = null;
+            if (_loraWeights is not null && DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraWeights.Source, released))
+            {
+                _context.MakeCurrent();
+                DeviceAllocEpoch++;   // a graph captured ahead baked these factor pointers
+                _loraWeights.Dispose();
+                _loraWeights = null;
+            }
+        }
     }
 
     /// <summary>Every adapted site must exist on that layer kind with the base projection's shape (checked before anything is enqueued).</summary>

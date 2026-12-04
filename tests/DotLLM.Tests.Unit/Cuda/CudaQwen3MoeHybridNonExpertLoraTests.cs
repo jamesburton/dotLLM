@@ -132,6 +132,36 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
     }
 
     /// <summary>With no override and no <c>DOTLLM_LORA_TMP</c> every site stores tmp as BF16 (bit-identical to the explicit BF16 arm, different from F32), so the product default is covered by the BF16 bound in <see cref="AllSites_MatchCpu"/> (#2126).</summary>
+    /// <summary>
+    /// #2143: an adapter the registry released is freed by BASE-only traffic (no adapter forward follows) and by the server's idle drain
+    /// (<see cref="DotLLM.Core.Models.IModel.DrainReleasedLoraAdapters"/>), also when the model staged a VIEW of it (the registry releases the inner instance).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AReleasedAdapter_IsFreed_ByBaseOnlyTraffic_AndByAnIdleDrain(bool stagedThroughAView)
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
+        using var fx = Fx.Build(5);
+        using var a = Fx.BuildAdapter("released-a", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f, narrowToF16: true);
+        using var b = Fx.BuildAdapter("released-b", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f, narrowToF16: true);
+        ILoraAdapter View(ILoraAdapter x) => stagedThroughAView ? new ScaledLoraAdapter(x, 1f) : x;
+        using var m = CudaQwen3MoeHybridTransformerModel.BuildFromPrebuiltWeights(fx.Config, fx.Layers, fx.OutputNormWeight, fx.TokenEmbedPtr, QuantizationType.F32,
+            fx.OutputWeightPtr, QuantizationType.F32, Fx.VocabSize, Fx.Hidden, deviceId: 0, ptxDir: ptx);
+
+        using (var kv = new SimpleKvCache(m.AttentionLayerCount, Fx.NumKvHeads, Fx.HeadDim, Fx.MaxSeqLen)) using (m.Forward(Tok, Pos, -1, kv, View(a))) { }
+        Assert.NotNull(m.StagedLoraHook);
+        LoraAdapterLifetime.NotifyReleased(a);                                   // the registry releases its own instance, never the view
+        using (var kv = new SimpleKvCache(m.AttentionLayerCount, Fx.NumKvHeads, Fx.HeadDim, Fx.MaxSeqLen)) using (m.Forward(Tok, Pos, -1, kv)) { }   // base-only traffic
+        Assert.Null(m.StagedLoraHook);
+
+        using (var kv = new SimpleKvCache(m.AttentionLayerCount, Fx.NumKvHeads, Fx.HeadDim, Fx.MaxSeqLen)) using (m.Forward(Tok, Pos, -1, kv, View(b))) { }
+        Assert.NotNull(m.StagedLoraHook);
+        LoraAdapterLifetime.NotifyReleased(b);
+        m.DrainReleasedLoraAdapters();                                           // an idle model: the server's drain, under its gate
+        Assert.Null(m.StagedLoraHook);
+    }
+
     [SkippableFact]
     public void DefaultTmp_IsBf16()
     {

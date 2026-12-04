@@ -75,7 +75,7 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     /// read-only view for diagnostics; runtime lookups should use
     /// <see cref="GetLayerWeights"/>.
     /// </summary>
-    public IReadOnlyDictionary<(int Layer, string Proj), LoraLayerWeights> LayerWeights => _layers;
+    public IReadOnlyDictionary<(int Layer, string Proj), LoraLayerWeights> LayerWeights { get { ThrowIfDisposed(); return _layers; } }
 
     /// <summary>
     /// Creates a new adapter shell. Per-layer factors are added with
@@ -139,8 +139,10 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     }
 
     /// <inheritdoc/>
+    /// <exception cref="ObjectDisposedException">The adapter was disposed: its factors are freed, and answering "no weights" would run the base model silently (#2143).</exception>
     public LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, LoraRegion region = LoraRegion.Any)
     {
+        ThrowIfDisposed();
         if (string.IsNullOrEmpty(projName)) return null;
 
         if (region != LoraRegion.Any
@@ -156,10 +158,12 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     }
 
     /// <inheritdoc/>
+    /// <exception cref="ObjectDisposedException">The adapter was disposed (#2143).</exception>
     public IReadOnlyList<(int Layer, string Proj, LoraRegion Region, LoraLayerWeights Weights)>? EnumerateWeights()
     {
         lock (_lock)
         {
+            ThrowIfDisposed();
             var all = new List<(int, string, LoraRegion, LoraLayerWeights)>(_layers.Count + (_regionLayers?.Count ?? 0));
             foreach (var ((layer, proj), w) in _layers) all.Add((layer, proj, LoraRegion.Any, w));
             if (_regionLayers is not null)
@@ -179,6 +183,7 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     public bool IsCompatible(ModelConfig baseConfig)
     {
         ArgumentNullException.ThrowIfNull(baseConfig);
+        ThrowIfDisposed();   // #2143: its weight table is cleared, and "compatible" would let a forward run as the base model
 
         foreach (var ((layer, proj), w) in _layers)
         {
@@ -472,6 +477,11 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
 
         lock (_lock)
         {
+            if (Volatile.Read(ref _disposed))
+            {
+                if (aTransposed != 0) NativeMemory.AlignedFree((void*)aTransposed);   // it would never be freed: the adapter's buffers are gone
+                ThrowIfDisposed();
+            }
             if (!_layers.TryGetValue(key, out var w)) return 0;
             if (w.ATransposedHandle != 0)
             {
@@ -488,11 +498,21 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
         }
     }
 
+    /// <summary>True once <see cref="Dispose"/> ran: every accessor of the factors then throws <see cref="ObjectDisposedException"/>.</summary>
+    public bool IsDisposed => Volatile.Read(ref _disposed);
+
+    private void ThrowIfDisposed()
+    {
+        if (Volatile.Read(ref _disposed))
+            throw new ObjectDisposedException(nameof(LoraAdapter),
+                $"LoRA adapter '{Name}' was disposed (unloaded); a forward that still carries it must fail rather than run the base model (#2143).");
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true;
+        Volatile.Write(ref _disposed, true);
         lock (_lock)
         {
             foreach (var w in _layers.Values)
