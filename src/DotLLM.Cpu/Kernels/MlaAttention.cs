@@ -82,6 +82,13 @@ public static class MlaAttention
     internal static bool t_diagQbDeltaFromUnnormedLatent;
 
     /// <summary>
+    /// Test seam (#2143), false in production: every MLA LoRA delta stores its stage-1 partial <c>tmp = B x</c> as BF16 (round to nearest even) before stage 2, as the CUDA and
+    /// Vulkan kernels do by default, so a CPU test can predict how far the BF16 tmp moves the logits against the F32 tmp. F32 factors only. Thread-static.
+    /// </summary>
+    [ThreadStatic]
+    internal static bool t_diagLoraTmpBf16;
+
+    /// <summary>
     /// Full MLA forward pass from hidden states to post-<c>o_proj</c> output.
     /// Scalar reference implementation — optimise later.
     /// </summary>
@@ -465,6 +472,28 @@ public static class MlaAttention
                 + $"({inputDim}x{outputDim}).");
 
         float scale = adapter.Alpha / adapter.Rank;
+        if (t_diagLoraTmpBf16 && w.WeightDType == LoraWeightDType.F32 && w.ResolvedAWeightDType == LoraWeightDType.F32)
+        {
+            int rank = adapter.Rank;
+            float* bF = (float*)w.BHandle, aF = (float*)w.AHandle;   // B [rank, in], A [out, rank]
+            Span<float> tmp = rank <= 256 ? stackalloc float[rank] : new float[rank];
+            for (int t = 0; t < seqLen; t++)
+            {
+                for (int r = 0; r < rank; r++)
+                {
+                    float s = 0f;
+                    for (int k = 0; k < inputDim; k++) s += bF[r * inputDim + k] * input[t * inputDim + k];
+                    tmp[r] = BitConverter.UInt32BitsToSingle((uint)OlalaOps.ToBf16(s) << 16);
+                }
+                for (int m = 0; m < outputDim; m++)
+                {
+                    float acc = 0f;
+                    for (int r = 0; r < rank; r++) acc += aF[m * rank + r] * tmp[r];
+                    output[t * outputDim + m] += scale * acc;
+                }
+            }
+            return;
+        }
         // Phase 4d.6 — opt into the outer-product stage-2 fast path when
         // available (rank=16 + AVX-512). EnsureATransposedF32 is idempotent
         // and cheap on the cached path.
