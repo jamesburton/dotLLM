@@ -84,7 +84,7 @@ and dense CUDA; a dense-host draft model runs on the target's device (#2064). HI
 | Liquid LFM3 | `Lfm3` | Highly-Optimised | None | Highly-Optimised | Short-conv + sliding/global GQA. No recurrent snapshots on Vulkan. Draft / prompt-lookup speculation on CPU: `?` [3]. CPU prefill 0.28-0.41x llama.cpp. |
 | ricursiveAI Ripple | `Ricursive` | None | None | None | Config and tokenizer only; no forward pass. |
 | OVHcloud Olala | `Olala` | Partially-Optimised† | None | Highly-Optimised | Mamba-3 MIMO + differential tensor-product attention + latent MoE. No MTP, paged KV or batching. CPU draft / prompt-lookup speculation: `?` [3]. |
-| Thinking Machines Inkling 2 (Inkling-2-Mini) | `Inkling2` | Partially-Optimised | None | Highly-Optimised | Looped MoE (3 passes over layers 6-17) with depth mixing, relative-position attention with sinks, short convs. NVFP4 / Q8_0 read in place on both. CPU is a reference forward (scalar attention / mix / convs; `loop_msg_query` widened per visit; 22.8 / 9.8 tok/s prefill / decode). Vulkan (#2034): ring KV on local layers, F16 or q8_0 KV; 81-95 / 26.5-28.8 tok/s (llama.cpp comparison: INKLING2.md section 11). CUDA refuses. No vision tower, DSpark drafter, prefix snapshots or rollback. See [INKLING2.md](INKLING2.md). |
+| Thinking Machines Inkling 2 (Inkling-2-Mini) | `Inkling2` | Partially-Optimised | None | Highly-Optimised | Looped MoE (3 passes over layers 6-17) with depth mixing, relative-position attention with sinks, short convs. NVFP4 / Q8_0 read in place on both. CPU is a reference forward (scalar attention / mix / convs; `loop_msg_query` widened per visit; 22.8 / 9.8 tok/s prefill / decode). Vulkan (#2034): ring KV on local layers, F16 or q8_0 KV; 81-95 / 26.5-28.8 tok/s (llama.cpp comparison: INKLING2.md section 11). CUDA refuses. Vision tower (image input) and DSpark drafter on CPU and Vulkan. Runtime LoRA on CPU and Vulkan (#2143): every linear site on every loop pass, any rank, image + LoRA; DSpark does not run under an adapter; CUDA has no Inkling 2 forward. No prefix-cache snapshots. See [INKLING2.md](INKLING2.md). |
 | Z.ai GLM-5.3-Flash (`glm5next`) | (none yet) | None | None | None | Planned. KDA linear attention + DSA sparse MLA. |
 | Gemma 4 MTP drafter | `Gemma4Assistant` | N/A | N/A | N/A (drafter) | Not a standalone model. Attaches to a Gemma 4 trunk on Vulkan only (limited validation); CPU and CUDA have no drafter support. Standalone CPU load is `?`. |
 | BERT-class encoder | `Bert` | Highly-Optimised | None | Highly-Optimised | Embedding only (tiers rate the encoder forward). See [EMBEDDINGS.md](EMBEDDINGS.md). |
@@ -124,7 +124,8 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | `Qwen3MoeHybrid` | applies (experts, GDN, attention, shared expert, router `mlp.gate`, shared-expert gate vector; #2121, #2131) | applies (same sites incl. the router / gate-vector hooks; RTX 3060: 91/91 at `1f99a40a`) | applies (same sites; any rank; #2121, #2131, #2143) |
 | `Qwen4Exp` | applies | None | refuses |
 | `Lfm2Moe` | applies | refuses | applies conv / attention / dense-FFN; routed experts refused |
-| `Lfm3`, `NemotronH`, `NemotronHMoe`, `Mamba3`, `Olala`, `Inkling2` | refuses | refuses (Mamba-3, Nemotron-H; others have no CUDA model) | refuses |
+| `Inkling2` | applies (every linear site incl. router, experts and loop controllers; image + LoRA; #2143) | None (no CUDA model) | applies (same sites, any rank, image + LoRA; #2143) |
+| `Lfm3`, `NemotronH`, `NemotronHMoe`, `Mamba3`, `Olala` | refuses | refuses (Mamba-3, Nemotron-H; others have no CUDA model) | refuses |
 | Encoders (`Bert`, `NomicBert`, `NomicBertMoe`, `GemmaEmbedding`) | refuses | None | refuses |
 
 ## Matrix
