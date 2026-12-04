@@ -21,8 +21,8 @@ namespace DotLLM.Models.Architectures;
 /// the loader normalises both forms.
 /// </para>
 /// <para>
-/// Only plain LoRA is supported in Phase 4a. <c>use_rslora</c> and
-/// <c>use_dora</c> are rejected with a clear <see cref="NotSupportedException"/>;
+/// Plain LoRA and DoRA (<c>use_dora=true</c>, #2171: <c>lora_magnitude_vector</c> per site) are supported; <c>use_rslora</c> is
+/// rejected with a clear <see cref="NotSupportedException"/>;
 /// quantised adapter weights (F16 / BF16 / Q8_0) are decoded to F32 during
 /// load (only F32, F16, BF16 implemented this commit — anything else throws).
 /// </para>
@@ -93,6 +93,46 @@ public static unsafe class PeftAdapterLoader
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <summary>
+    /// DoRA magnitude-vector tensor suffix. peft 0.22 saves <c>{module}.lora_magnitude_vector</c> (no <c>.weight</c>, no adapter name: the
+    /// <c>ParameterDict</c>/<c>DoraLinearLayer.weight</c> is stripped by <c>get_peft_model_state_dict</c>); older or named-adapter dumps carry
+    /// <c>.default</c> and/or <c>.weight</c>, so all spellings are accepted.
+    /// </summary>
+    private static readonly Regex MagnitudeSuffixRegex = new(
+        @"\.lora_magnitude_vector(?:\.default)?(?:\.weight)?$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>Resolves a per-site tensor name (dense projection, per-expert MoE projection or DiffusionGemma self-conditioning) to its storage key.</summary>
+    private static bool TryResolveSite(string name, out int layer, out string proj, out LoraRegion region)
+    {
+        var m = ProjectionPathRegex.Match(name);
+        if (m.Success)
+        {
+            layer = int.Parse(m.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+            proj = m.Groups["proj"].Value;
+            region = m.Groups["enc"].Success ? LoraRegion.Encoder : m.Groups["dec"].Success ? LoraRegion.Decoder : LoraRegion.Any;
+            return true;
+        }
+        m = MoeExpertPathRegex.Match(name);
+        if (m.Success)
+        {
+            layer = int.Parse(m.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+            proj = $"mlp.experts.{m.Groups["expert"].Value}.{m.Groups["proj"].Value}";
+            region = m.Groups["enc"].Success ? LoraRegion.Encoder : m.Groups["dec"].Success ? LoraRegion.Decoder : LoraRegion.Any;
+            return true;
+        }
+        m = SelfConditioningPathRegex.Match(name);
+        if (m.Success)
+        {
+            layer = LoraAdapter.SelfConditioningLayerIndex;
+            proj = m.Groups["proj"].Value;
+            region = LoraRegion.Any;
+            return true;
+        }
+        layer = 0; proj = ""; region = LoraRegion.Any;
+        return false;
+    }
+
+    /// <summary>
     /// Loads a PEFT LoRA adapter from the directory at <paramref name="path"/>.
     /// </summary>
     /// <param name="name">Logical name to register under.</param>
@@ -138,10 +178,10 @@ public static unsafe class PeftAdapterLoader
             throw new NotSupportedException(
                 $"PEFT adapter '{name}' has use_rslora=true. rsLoRA scaling is a follow-up; "
                 + "Phase 4a covers plain LoRA only.");
-        if (meta.UseDora)
+        if (meta.UseDora && meta.FanInFanOut)
             throw new NotSupportedException(
-                $"PEFT adapter '{name}' has use_dora=true. DoRA scaling is a follow-up; "
-                + "Phase 4a covers plain LoRA only.");
+                $"PEFT adapter '{name}' has use_dora=true with fan_in_fan_out=true (a transposed Conv1D base layer): the DoRA row-norm axis "
+                + "would be the other one. Not supported.");
         if (!string.IsNullOrEmpty(meta.TaskType)
             && !StringComparer.OrdinalIgnoreCase.Equals(meta.TaskType, "CAUSAL_LM"))
         {
@@ -155,7 +195,7 @@ public static unsafe class PeftAdapterLoader
         try
         {
             using var safetensors = SafetensorsFile.Open(safetensorsPath);
-            LoadTensors(safetensors, adapter, meta.Rank, meta.TargetParameters, preserveSourceDType);
+            LoadTensors(safetensors, adapter, meta.Rank, meta.TargetParameters, preserveSourceDType, meta.UseDora);
 
             if (baseConfig is not null && !adapter.IsCompatible(baseConfig))
             {
@@ -181,8 +221,12 @@ public static unsafe class PeftAdapterLoader
     }
 
     private static void LoadTensors(SafetensorsFile file, LoraAdapter adapter, int rank,
-                                    IReadOnlyList<string> targetParameters, bool preserveSourceDType = false)
+                                    IReadOnlyList<string> targetParameters, bool preserveSourceDType = false,
+                                    bool useDora = false)
     {
+        // DoRA magnitude vectors (PEFT layer.lora_magnitude_vector, saved as "<module>.lora_magnitude_vector[.default][.weight]", shape
+        // [out_features]), keyed like the factor pairs. Attached to their site after the pair is built.
+        var magnitudes = new Dictionary<(int Layer, string Proj, LoraRegion Region), SafetensorsTensorDescriptor>();
         // Group tensors by (layer, proj, region) so we can validate that A and B
         // arrive in matched pairs. Per PEFT convention the writer typically
         // emits both halves together but we don't assume ordering. DiffusionGemma
@@ -204,6 +248,21 @@ public static unsafe class PeftAdapterLoader
                 || tensor.Name.Contains("lora_embedding_B", StringComparison.Ordinal))
             {
                 // Skip with a record so the diagnostic is auditable.
+                continue;
+            }
+
+            if (MagnitudeSuffixRegex.Match(tensor.Name) is { Success: true } magMatch)
+            {
+                // DoRA magnitude vector: resolve its site by pretending it is the site's lora_A tensor.
+                string probe = string.Concat(tensor.Name.AsSpan(0, magMatch.Index), ".lora_A.weight");
+                if (!TryResolveSite(probe, out int mLayer, out string mProj, out LoraRegion mRegion))
+                {
+                    unrecognised.Add(tensor.Name);
+                    continue;
+                }
+                if (!magnitudes.TryAdd((mLayer, mProj, mRegion), tensor))
+                    throw new InvalidDataException(
+                        $"PEFT adapter has duplicate lora_magnitude_vector entry for layer={mLayer} proj='{mProj}' region={mRegion}.");
                 continue;
             }
 
@@ -351,6 +410,28 @@ public static unsafe class PeftAdapterLoader
             FactorizeParamWrapperPair(file, adapter, rank, targetParameters, wLayer, wRegion, wPair);
         }
 
+        // DoRA consistency: the config flag and the tensors must agree, otherwise the adapter would run as plain LoRA (flag set, tensors
+        // missing) or silently drop its magnitudes (tensors present, flag clear).
+        if (!useDora && magnitudes.Count > 0)
+            throw new InvalidDataException(
+                $"PEFT adapter has {magnitudes.Count} lora_magnitude_vector tensor(s) but adapter_config.json does not set use_dora=true "
+                + $"(first: '{magnitudes.Values.First().Name}').");
+        if (useDora && wrapperPending.Count > 0)
+            throw new NotSupportedException(
+                "PEFT adapter sets use_dora=true and targets fused-expert parameters (target_parameters / ParamWrapper): peft has no DoRA for "
+                + "ParamWrapper, and a DoRA norm over a fused expert tensor is not defined here.");
+        if (useDora)
+        {
+            foreach (var key in pending.Keys)
+                if (!magnitudes.ContainsKey(key))
+                    throw new InvalidDataException(
+                        $"PEFT adapter sets use_dora=true but layer={key.Layer} proj='{key.Proj}' region={key.Region} has no lora_magnitude_vector.");
+            foreach (var key in magnitudes.Keys)
+                if (!pending.ContainsKey(key))
+                    throw new InvalidDataException(
+                        $"PEFT adapter has a lora_magnitude_vector for layer={key.Layer} proj='{key.Proj}' region={key.Region} with no lora_A / lora_B.");
+        }
+
         foreach (var ((layer, proj, region), pair) in pending)
         {
             if (!pair.AAssigned)
@@ -453,12 +534,29 @@ public static unsafe class PeftAdapterLoader
                 }
             }
 
+            nint magHandle = 0;
+            if (useDora)
+            {
+                // m is [out_features]; kept F32 (load-time storage only: it is read once to form g, no forward reads it).
+                var mt = magnitudes[(layer, proj, region)];
+                magHandle = LoraAdapter.AllocAligned(outputDim);
+                try { CopyTensorAsF32(file, mt, (float*)magHandle, outputDim); }
+                catch
+                {
+                    System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)magHandle);
+                    System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)aHandle);
+                    System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)bHandle);
+                    throw;
+                }
+            }
+
             adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(
                 AHandle: aHandle,
                 BHandle: bHandle,
                 InputDim: inputDim,
                 OutputDim: outputDim,
-                WeightDType: storeDType), region);
+                WeightDType: storeDType,
+                MagnitudeHandle: magHandle), region);
         }
     }
 
@@ -779,7 +877,9 @@ public static unsafe class PeftAdapterLoader
         if (root.TryGetProperty("task_type", out var task) && task.ValueKind == JsonValueKind.String)
             taskType = task.GetString();
 
-        return new AdapterConfigMeta(rank, alpha, targets, targetParameters, dropout, useRslora, useDora, taskType);
+        bool fanInFanOut = root.TryGetProperty("fan_in_fan_out", out var fifo) && fifo.ValueKind is JsonValueKind.True;
+
+        return new AdapterConfigMeta(rank, alpha, targets, targetParameters, dropout, useRslora, useDora, taskType, fanInFanOut);
     }
 
     private sealed record AdapterConfigMeta(
@@ -790,7 +890,8 @@ public static unsafe class PeftAdapterLoader
         float Dropout,
         bool UseRsLora,
         bool UseDora,
-        string? TaskType);
+        string? TaskType,
+        bool FanInFanOut = false);
 
     private sealed class PendingPair
     {
