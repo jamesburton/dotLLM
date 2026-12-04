@@ -1,4 +1,4 @@
-﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using Architecture = DotLLM.Core.Configuration.Architecture;
@@ -859,6 +859,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         bool scratchResized = _state.EnsureCapacity(seqLen);
         if (scratchResized)
             InvalidateKernelCaches();
+        EnsureRoutingCapture(seqLen);   // test seam (#2143); a bool check when off
 
         ValidateTokenIds(tokenIds);
         UploadPositions(positions);
@@ -1014,18 +1015,43 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
 
-        // NemotronH does not currently expose a LoRA-aware Forward overload — the
-        // IModel default 5-arg Forward simply forwards to the 4-arg version, ignoring
-        // any adapter. Reject adapter-bearing requests up front so callers don't get
-        // silently un-adapted logits.
-        // A request with an adapter (#2143) runs per sequence through the adapter-aware forward (no cross-sequence fusion, and the stacked LM-head fan has no delta hook).
-        if (requests.Any(r => r.Adapter is not null))
+        // Runtime LoRA (#2143): every request's adapter is admitted before any device work (#2108), so a refusal leaves no request half run.
+        bool anyAdapter = false;
+        for (int i = 0; i < requests.Count; i++)
+            if (requests[i].Adapter is { } ra) { RequireAdapterAcceptable(ra); anyAdapter = true; }
+
+        // 2+ requests need per-seq SSM state — a null would silently share the model-owned _ssmCache and
+        // corrupt concurrent decode (mirrors the Mamba-3 / Qwen3-MoE multi-seq contract). Checked before
+        // the adapter branch: adapted sequences share the same recurrent-state hazard.
+        if (requests.Count >= 2)
         {
-            var adapted = new ITensor[requests.Count];
             for (int i = 0; i < requests.Count; i++)
             {
-                var r = requests[i];
-                adapted[i] = ForwardAdapted(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.SsmState, r.Adapter);
+                if (requests[i].SsmState is null)
+                    throw new ArgumentException(
+                        $"VulkanNemotronHTransformerModel.ForwardBatch with {requests.Count} requests requires " +
+                        $"every request to supply a per-seq SsmState; request[{i}] has none.",
+                        nameof(requests));
+            }
+        }
+
+        // A batch with an adapter runs per sequence through the adapter-aware forward, each request with its OWN adapter (or none):
+        // no cross-sequence fusion, because the stacked LM-head fan below has no delta hook.
+        if (anyAdapter)
+        {
+            var adapted = new ITensor[requests.Count];
+            try
+            {
+                for (int i = 0; i < requests.Count; i++)
+                {
+                    var r = requests[i];
+                    adapted[i] = ForwardAdapted(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.SsmState, r.Adapter);
+                }
+            }
+            catch
+            {
+                foreach (var t in adapted) t?.Dispose();
+                throw;
             }
             return adapted;
         }
@@ -1034,17 +1060,6 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         {
             var r0 = requests[0];
             return new[] { Forward(r0.TokenIds.Span, r0.Positions.Span, deviceId, r0.KvCache, r0.SsmState) };
-        }
-
-        // 2+ requests need per-seq SSM state — a null would silently share the model-owned _ssmCache and
-        // corrupt concurrent decode (mirrors the Mamba-3 / Qwen3-MoE multi-seq contract).
-        for (int i = 0; i < requests.Count; i++)
-        {
-            if (requests[i].SsmState is null)
-                throw new ArgumentException(
-                    $"VulkanNemotronHTransformerModel.ForwardBatch with {requests.Count} requests requires " +
-                    $"every request to supply a per-seq SsmState; request[{i}] has none.",
-                    nameof(requests));
         }
 
         // Partition simple / complex. Simple = KvCache is a VulkanNemotronHKvCache
@@ -1930,6 +1945,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         _reluSquared.Record(cmdBuf, _state.FfnIntermediate, n: seqLen * sharedInter);
         k.Router.Record(cmdBuf, _state.MoeRouterLogits!, m.SelectionBias, _state.MoeTopkIndices!, _state.MoeTopkWeights!,
             seqLen: seqLen, numExperts: numE, k: topK, normTopKProb: m.NormalizeWeights, weightsScale: m.WeightsScale);
+        RecordRoutingCapture(cmdBuf, layer, seqLen, topK);
         // A small batch keeps the per-(token, slot) indexed kernels, so each row matches its decode step bit for bit (#1237).
         // An active adapter takes the indexed (non-grouped, no xDiv) expert path: its expanded rows are where the per-expert delta hooks in (the grouped coopmat / MMQ prefill has none).
         bool loraActive = _currentLora is not null;
@@ -2828,7 +2844,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
     public void Dispose()
     {
         _gumbelHostDrawer?.Dispose();
-        _loraCache?.Dispose(); _loraTmp?.Dispose(); _moeLoraPacked?.Dispose();
+        _loraCache?.Dispose(); _loraTmp?.Dispose(); _moeLoraPacked?.Dispose(); DisposeRoutingCapture();
         foreach (var lk in _loraKernels) lk?.Dispose();
         DisposeDFlash();
         // Phase 5f mirror — ForwardBatch lm_head scratch (null when never invoked).

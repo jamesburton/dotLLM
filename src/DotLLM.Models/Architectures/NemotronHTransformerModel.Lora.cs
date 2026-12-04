@@ -33,12 +33,19 @@ public sealed unsafe partial class NemotronHTransformerModel
     internal NemotronHLoraMutant LoraMutant { get; set; }
     internal string? LoraMutantSite { get; set; }
 
+    /// <summary>Test tap on every routing decision: (layer, token, sigmoid probabilities, selection bias, selected experts). Null (the default) costs one null check per token.</summary>
+    internal delegate void RoutingTapHandler(int layer, int token, ReadOnlySpan<float> probs, ReadOnlySpan<float> selectionBias, ReadOnlySpan<int> selected);
+
+    /// <summary>See <see cref="RoutingTapHandler"/>; tests use it to assert router margins and expert coverage of a fixture (#2143).</summary>
+    internal RoutingTapHandler? RoutingTap { get; set; }
+
     /// <inheritdoc/>
     public bool SupportsRuntimeLora => true;
 
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
+        LoraDora.RequireNone(adapter, nameof(NemotronHTransformerModel));   // #2171: first, so even an unbuilt host refuses DoRA by name
         if (ReferenceEquals(adapter, _loraValidated)) return;
         NemotronHLora.Validate(adapter, nameof(NemotronHTransformerModel), _layers.Length, LoraSiteShape);
         _loraValidated = adapter;
@@ -118,7 +125,8 @@ public sealed unsafe partial class NemotronHTransformerModel
     private NemotronHMoeLora MoeLora(int expert)
     {
         if (_lora is null) return default;
-        var names = _loraExperts ??= NemotronHLora.ExpertSiteNames(_layers[_loraLayer].Moe!.NumExperts);
+        int nExperts = _layers[_loraLayer].Moe!.NumExperts;
+        if (_loraExperts is not { } names || names.Up.Length < nExperts) _loraExperts = names = NemotronHLora.ExpertSiteNames(nExperts);   // per-layer expert counts vary (Bolt)
         int up = LoraKey(names.Up[expert]), down = LoraKey(names.Down[expert]);
         return new NemotronHMoeLora(_lora, up, down, names.Up[expert], names.Down[expert]);
     }

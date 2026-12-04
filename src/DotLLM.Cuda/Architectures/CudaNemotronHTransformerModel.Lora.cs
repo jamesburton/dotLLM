@@ -10,14 +10,15 @@ namespace DotLLM.Cuda.Architectures;
 
 /// <summary>
 /// Runtime LoRA on the CUDA Nemotron-H / Nemotron-H MoE model (#2143), matching the CPU <see cref="NemotronHTransformerModel"/> and the shared site contract <see cref="NemotronHLora"/>.
-/// Factors are resident F16 (<see cref="CudaLoraWeightsF16"/>) and the delta is the fused low-rank kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, F32 stage-1 tmp unless
-/// <c>DOTLLM_LORA_TMP=bf16</c>) through <see cref="CudaMoeLoraHook"/>, added after the base projection and after its per-tensor output scale: Mamba2 in / out, attention q / k / v / o, dense FFN
+/// Factors are resident F16 (<see cref="CudaLoraWeightsF16"/>) and the delta is the fused low-rank kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, BF16 stage-1 tmp by default since #2142,
+/// F32 with <c>DOTLLM_LORA_TMP=f32</c>) through <see cref="CudaMoeLoraHook"/>, added after the base projection and after its per-tensor output scale: Mamba2 in / out, attention q / k / v / o, dense FFN
 /// up / down, the router (the delta joins the logits before they are copied to the host for routing), the shared expert and the LatentMoE projections.
 /// <para>
 /// <b>Routed experts.</b> The grouped expert kernels fuse up and relu-squared and write slot-indexed rows, so there is no contiguous per-expert row block to hook the device delta into. A MoE layer
 /// whose adapter targets an expert therefore runs its experts on the host with <see cref="NemotronHMoeExpertCompute"/> (the CPU model's exact expert computation including the LoRA hooks): the expert
 /// input is read back, each scheduled group runs on the host weights, and the slot rows go back to the device before the weighted sum. This is correct for any adapter and any rank and slower than the
-/// device kernels; it is used only on layers whose adapter touches an expert. Layers with offloaded experts (#1070) are refused whole for expert targets until the offload path gets the same hook.
+/// device kernels; it is used only on layers whose adapter touches an expert. Layers with offloaded experts (#1070, including
+/// <c>--cpu-moe</c> layers) take the same host path: <c>moe.Host</c> holds the CPU weights in both cases, and such a layer call plans no expert-cache copies.
 /// </para>
 /// <b>Build-verified only on the dev host (no NVIDIA GPU).</b>
 /// </summary>
@@ -45,13 +46,9 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
+        LoraDora.RequireNone(adapter, nameof(CudaNemotronHTransformerModel));   // #2171: first, so even an unbuilt host refuses DoRA by name
         if (ReferenceEquals(adapter, _nemLoraValidated)) return;
         NemotronHLora.Validate(adapter, nameof(CudaNemotronHTransformerModel), _layers.Length, LoraSiteShape);
-        foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)
-            if (NemotronHLora.TryParseExpertSite(proj, out _, out _) && _layers[layer].Moe is { Offloaded: true })
-                throw new LoraNotSupportedException(
-                    $"LoRA '{adapter.Name}' layer {layer} '{proj}': the layer's experts are offloaded to the host store (#1070); the offloaded expert path has no LoRA hook yet "
-                    + "(the resident path runs adapted experts on the host). Load the model without expert offload to adapt its experts.");
         _nemLoraValidated = adapter;
     }
 

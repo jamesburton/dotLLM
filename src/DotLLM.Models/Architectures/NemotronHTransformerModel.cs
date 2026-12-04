@@ -840,6 +840,10 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
 
+        // Admit every request's adapter before any forward (#2108): a refusal leaves no request half run.
+        for (int i = 0; i < requests.Count; i++)
+            if (requests[i].Adapter is { } ra) RequireAdapterAcceptable(ra);
+
         if (requests.Count >= 2)
         {
             for (int i = 0; i < requests.Count; i++)
@@ -934,6 +938,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
                     Gemm(moe.GateInpWeight, moe.GateInpQuantType, h, logits, nExpert, hiddenSize, 1, null);
                     Lora(NemotronHLora.Router, h, logits, 1, hiddenSize, nExpert);
                     RouteToken(moe, logitsBuf.AsSpan(0, nExpert), selBuf.AsSpan(0, nExpert), topIdx, w);
+                    RoutingTap?.Invoke(_loraLayer, t, logitsBuf.AsSpan(0, nExpert), moe.SelectionBias, topIdx);
 
                     if (latent > 0)
                     {
@@ -1120,6 +1125,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
             {
                 RouteToken(moe, new Span<float>(logits + (long)t * nExpert, nExpert), selSpan,
                     topIdx.AsSpan(t * topK, topK), new Span<float>(w + (long)t * topK, topK));
+                RoutingTap?.Invoke(_loraLayer, t, new ReadOnlySpan<float>(logits + (long)t * nExpert, nExpert), moe.SelectionBias, topIdx.AsSpan(t * topK, topK));
                 for (int k2 = 0; k2 < topK; k2++) counts[topIdx[t * topK + k2] + 1]++;
             }
             for (int e = 0; e < nExpert; e++) counts[e + 1] += counts[e];   // counts[e] = first slot of expert e

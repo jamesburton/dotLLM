@@ -72,6 +72,7 @@ public sealed partial class VulkanNemotronHTransformerModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
+        LoraDora.RequireNone(adapter, nameof(VulkanNemotronHTransformerModel));   // #2171: first, so even an unbuilt host refuses DoRA by name
         if (ReferenceEquals(adapter, _loraValidated)) return;
         NemotronHLora.Validate(adapter, nameof(VulkanNemotronHTransformerModel), Config.NumLayers, LoraSiteShape);
         if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
@@ -189,6 +190,57 @@ public sealed partial class VulkanNemotronHTransformerModel
         var prev = BeginLora(adapter, Math.Max(tokenIds.Length, 1) * Math.Max(1, MaxTopK()));
         try { return Forward(tokenIds, positions, deviceId, kvCache, ssmState); }
         finally { _currentLora = prev; }
+    }
+
+    // ── Test seam: the routed experts each MoE layer selected in the last forward (#2143), so a test can assert the selections of two runs equal before comparing them. ──
+
+    /// <summary>When true, every forward copies each MoE layer's top-k indices to a host-readable buffer (one copy per MoE layer; off by default, a bool check).</summary>
+    internal bool CaptureRouting { get; set; }
+    private VulkanDevice.Buffer?[]? _routingCapture;
+    private int _routingCaptureSeqLen;
+
+    /// <summary>Sizes the capture buffers before recording (an allocation can recycle a freed handle the kernels key descriptor sets on, so caches are invalidated).</summary>
+    private void EnsureRoutingCapture(int seqLen)
+    {
+        _routingCaptureSeqLen = seqLen;
+        if (!CaptureRouting) return;
+        _routingCapture ??= new VulkanDevice.Buffer?[Config.NumLayers];
+        bool allocated = false;
+        for (int l = 0; l < Config.NumLayers; l++)
+        {
+            if (_weights.Layers[l].Moe is not { } m) continue;
+            long bytes = (long)seqLen * m.NumExpertsPerTok * sizeof(int);
+            if (_routingCapture[l] is { } b && b.Size >= bytes) continue;
+            _routingCapture[l]?.Dispose();
+            _routingCapture[l] = _device.AllocateHostReadback(Math.Max(16, bytes));
+            allocated = true;
+        }
+        if (allocated) InvalidateKernelCaches();
+    }
+
+    private void RecordRoutingCapture(nint cmdBuf, int layer, int seqLen, int topK)
+    {
+        if (!CaptureRouting || _routingCapture?[layer] is not { } dst) return;
+        KernelSupport.ComputeToTransferBarrier(cmdBuf);
+        RecordCopyBufferRange(cmdBuf, _state.MoeTopkIndices!, dst, 0, 0, (ulong)((long)seqLen * topK * sizeof(int)));
+        KernelSupport.TransferToComputeBarrier(cmdBuf);
+    }
+
+    /// <summary>The <c>[seqLen, topK]</c> experts MoE layer <paramref name="layer"/> selected in the last forward with <see cref="CaptureRouting"/> on.</summary>
+    internal int[] CapturedRouting(int layer)
+    {
+        var buf = _routingCapture?[layer] ?? throw new InvalidOperationException($"no routing captured for layer {layer} (set CaptureRouting before the forward).");
+        int n = _routingCaptureSeqLen * _weights.Layers[layer].Moe!.Value.NumExpertsPerTok;
+        var raw = new float[n];
+        _device.Download(buf, raw);
+        return System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(raw).ToArray();
+    }
+
+    private void DisposeRoutingCapture()
+    {
+        if (_routingCapture is null) return;
+        foreach (var b in _routingCapture) b?.Dispose();
+        _routingCapture = null;
     }
 
     private int MaxTopK()
