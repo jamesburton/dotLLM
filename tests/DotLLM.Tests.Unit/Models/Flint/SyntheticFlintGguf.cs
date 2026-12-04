@@ -28,7 +28,7 @@ internal static class SyntheticFlintGguf
         /// <summary>When false every sink is -30 (no effect), to prove the sinks are read.</summary>
         public bool Sinks { get; init; } = true;
 
-        /// <summary>Routed gate/up/down bank type (F32, F16, Q8_0 or Q4_1).</summary>
+        /// <summary>Routed gate/up/down bank type (F32, F16, Q8_0, Q4_0 or Q4_1).</summary>
         public QuantizationType RoutedQuant { get; init; } = QuantizationType.F32;
 
         /// <summary>Shared-expert projection type (F32, Q8_0 or Q4_1).</summary>
@@ -202,6 +202,8 @@ internal static class SyntheticFlintGguf
                 return Bytes(data);
             case QuantizationType.Q4_1:
                 return EncodeQ4_1(data);
+            case QuantizationType.Q4_0:
+                return EncodeQ4_0(data);
             case QuantizationType.F16:
             {
                 var half = new Half[data.Length];
@@ -227,6 +229,30 @@ internal static class SyntheticFlintGguf
     }
 
     /// <summary>ggml block_q4_1: f16 d, f16 m, 16 bytes of nibbles (element j low, j + 16 high); x = q * d + m.</summary>
+    /// <summary>ggml block_q4_0 (quantize_row_q4_0_ref): f16 d = max / -8 (max = the signed value of largest magnitude), 16 bytes of nibbles (element j low, j + 16 high); x = d * (q - 8).</summary>
+    internal static byte[] EncodeQ4_0(float[] data)
+    {
+        const int qk = 32, blockBytes = 18;
+        var bytes = new byte[data.Length / qk * blockBytes];
+        for (int b = 0; b < data.Length / qk; b++)
+        {
+            var x = data.AsSpan(b * qk, qk);
+            float amax = 0f, max = 0f;
+            foreach (float v in x) if (MathF.Abs(v) > amax) { amax = MathF.Abs(v); max = v; }
+            float d = max / -8f;
+            float id = d != 0 ? 1f / d : 0f;
+            int o = b * blockBytes;
+            BitConverter.TryWriteBytes(bytes.AsSpan(o, 2), (Half)d);
+            for (int j = 0; j < qk / 2; j++)
+            {
+                int lo = Math.Min(15, (int)(x[j] * id + 8.5f));
+                int hi = Math.Min(15, (int)(x[j + qk / 2] * id + 8.5f));
+                bytes[o + 2 + j] = (byte)(lo | (hi << 4));
+            }
+        }
+        return bytes;
+    }
+
     internal static byte[] EncodeQ4_1(float[] data)
     {
         const int qk = 32, blockBytes = 20;

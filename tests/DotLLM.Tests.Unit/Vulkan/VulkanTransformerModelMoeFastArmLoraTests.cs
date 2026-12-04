@@ -192,6 +192,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
     /// </summary>
     [SkippableTheory]
     [InlineData(QuantizationType.Q4_1)]
+    [InlineData(QuantizationType.Q4_0)]
     [InlineData(QuantizationType.Q8_0)]
     public void ExpertAdapter_RunsTheIndexedArmsWithDeltas_AndMatchesTheScalarArmAndTheCpuHook(QuantizationType routed)
     {
@@ -211,7 +212,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         long grouped = vk.GroupedMoeDispatchCount - grouped0, mmvq = vk.GenericMoeMmvqLayerCount - mmvq0, scalar = vk.GenericMoeScalarLayerCount - scalar0;
         _output.WriteLine($"expert adapter, {routed}: grouped={grouped} mmvq={mmvq} scalar={scalar}; hits: {string.Join(", ", hits.Select(kv => $"{kv.Key}={kv.Value}"))}");
         Assert.Equal(0, grouped);   // the grouped arms cannot take the indexed delta: bypassed for these layers
-        int mmvqForwards = routed == QuantizationType.Q4_1 ? LayerForwards : MoeLayers.Length * Decode;
+        int mmvqForwards = routed is QuantizationType.Q4_0 or QuantizationType.Q4_1 ? LayerForwards : MoeLayers.Length * Decode;
         int scalarForwards = LayerForwards - mmvqForwards;
         Assert.Equal(mmvqForwards, mmvq);
         Assert.Equal(scalarForwards, scalar);
@@ -225,7 +226,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         float[] adaptedSlow = VkRows(vk, ids, adapter);
         Assert.Equal(0, vk.GenericMoeMmvqLayerCount - mmvqS0);
         Assert.Equal(LayerForwards, vk.GenericMoeScalarLayerCount - scalarS0);
-        if (routed == QuantizationType.Q4_1) Assert.Equal(LayerForwards * 3, vk.MoeIndexedLegacy4BitDispatchCount - q4S0);
+        if (routed is QuantizationType.Q4_0 or QuantizationType.Q4_1) Assert.Equal(LayerForwards * 3, vk.MoeIndexedLegacy4BitDispatchCount - q4S0);
 
         float[] deltaSlow = Sub(adaptedSlow, baseSlow);
         Assert.True(Effect(deltaSlow) > EffectMin, $"the expert adapter barely moves the Vulkan logits ({Effect(deltaSlow):E2})");
@@ -243,6 +244,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
     /// </summary>
     [SkippableTheory]
     [InlineData(QuantizationType.Q4_1)]
+    [InlineData(QuantizationType.Q4_0)]
     [InlineData(QuantizationType.Q8_0)]
     public void MmvqUnavailable_ExpertAdapterRunsTheInPlaceScalarArm(QuantizationType routed)
     {
@@ -267,7 +269,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         _output.WriteLine($"mmvq unavailable, {routed}: scalar layers={vk.GenericMoeScalarLayerCount - scalar0} q4 dispatches={vk.MoeIndexedLegacy4BitDispatchCount - q40}; hits: {string.Join(", ", hits.Select(kv => $"{kv.Key}={kv.Value}"))}");
         Assert.Equal(0, vk.GenericMoeMmvqLayerCount - mmvq0);
         Assert.Equal(LayerForwards, vk.GenericMoeScalarLayerCount - scalar0);
-        if (routed == QuantizationType.Q4_1) Assert.Equal(LayerForwards * 3, vk.MoeIndexedLegacy4BitDispatchCount - q40);
+        if (routed is QuantizationType.Q4_0 or QuantizationType.Q4_1) Assert.Equal(LayerForwards * 3, vk.MoeIndexedLegacy4BitDispatchCount - q40);
         AssertExpertArm(hits, "scalar", LayerForwards);
         AssertExpertArm(hits, "mmvq", 0);
 
@@ -319,6 +321,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
     [SkippableTheory]
     [InlineData(QuantizationType.Q8_0)]
     [InlineData(QuantizationType.Q4_1)]
+    [InlineData(QuantizationType.Q4_0)]
     public void MmvqSwitchOff_BaseAndExpertAdapter_RunTheScalarArm(QuantizationType routed)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
