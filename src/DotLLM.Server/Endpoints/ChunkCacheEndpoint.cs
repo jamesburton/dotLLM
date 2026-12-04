@@ -399,9 +399,9 @@ public static class ChunkCacheEndpoint
         {
             adapterLease = LoraEndpoints.Resolve(request.LoraAdapter, state);
         }
-        catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException)
+        catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException or DotLLM.Core.Lora.LoraStateConflictException)
         {
-            await WriteAsync(context, StatusCodes.Status400BadRequest, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter", code: ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : null));
+            await WriteAsync(context, StatusCodes.Status400BadRequest, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter", code: ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : ex is DotLLM.Core.Lora.LoraStateConflictException ? DotLLM.Core.Lora.LoraStateConflictException.ErrorCode : null));
             return;
         }
         // #2143: the plan hashes the adapter's factors (its chunk identity); the lease keeps them alive until the response is written.

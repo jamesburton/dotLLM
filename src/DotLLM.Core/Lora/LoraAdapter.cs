@@ -239,6 +239,17 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
             if (hybrid && !gdnLayer && proj == "q_proj")
                 return w.InputDim == baseConfig.HiddenSize && w.OutputDim == 2 * qOut;
 
+            // Liquid LFM2 / LFM2-MoE / LFM3 (#2167): the gated short-conv in_proj (fused B/C/X) / out_proj and LFM3's per-head attention gate.
+            if (baseConfig.Architecture is Configuration.Architecture.Lfm2Moe or Configuration.Architecture.Lfm3 && proj is "in_proj" or "out_proj" or "attn_gate")
+            {
+                return proj switch
+                {
+                    "in_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == 3 * baseConfig.HiddenSize,
+                    "out_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.HiddenSize,
+                    _ => baseConfig.Architecture == Configuration.Architecture.Lfm3 && w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.NumAttentionHeads,
+                };
+            }
+
             // Qwen3.5 / 3.6 MoE hybrid FFN sites (#2143): shared expert, router, shared-expert gate vector.
             if (baseConfig.Moe is { } moe)
             {

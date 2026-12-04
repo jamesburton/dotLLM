@@ -80,7 +80,7 @@ and dense CUDA; a dense-host draft model runs on the target's device (#2064). HI
 | Xiaomi MiMo-V2 / V2.5 / V2.6 | `MiMoV2` | Partially-Optimised† | None | Highly-Optimised | Sliding window + sinks, MoE, K/V head dims differ (CPU pads V to K width). MTP head ignored. |
 | Recursive Flint | `Flint` | Partially-Optimised† | Highly-Optimised | Highly-Optimised | Sliding + full (NoPE) layers, sinks, MoE. CUDA is Highly-Optimised for Q4_1, with CPU/GPU hybrid offload (needed on 12 GB). |
 | GLM-4.5 MoE (Air, REAP) | `Glm4Moe` | Partially-Optimised† | None | Highly-Optimised | GQA + MoE. No MTP. Vulkan decode behind llama.cpp. CPU: rejected as a draft model. |
-| Liquid LFM2-MoE (GGUF `lfm2moe`) | `Lfm2Moe` | Partially-Optimised† | Partially-Optimised | Highly-Optimised | Short-conv + GQA hybrid, MoE. Vulkan record (LFM2.5): tg ~96, pp512 ~2.0k tok/s (was 56 / 1.0k before native Q4_0; #1018, PR #1019). LoRA on CPU only. No MTP/DFlash. CUDA evidence is synthetic. |
+| Liquid LFM2-MoE (GGUF `lfm2moe`) | `Lfm2Moe` | Partially-Optimised† | Partially-Optimised | Highly-Optimised | Short-conv + GQA hybrid, MoE. Vulkan record (LFM2.5): tg ~96, pp512 ~2.0k tok/s (was 56 / 1.0k before native Q4_0; #1018, PR #1019). LoRA: CPU applies all sites; Vulkan applies conv / attention / dense-FFN sites (routed experts and router refused, #2167); CUDA refuses. No MTP/DFlash. CUDA evidence is synthetic. |
 | Liquid LFM3 | `Lfm3` | Highly-Optimised | None | Highly-Optimised | Short-conv + sliding/global GQA. No recurrent snapshots on Vulkan. Draft / prompt-lookup speculation on CPU: `?` [3]. CPU prefill 0.28-0.41x llama.cpp. |
 | ricursiveAI Ripple | `Ricursive` | None | None | None | Config and tokenizer only; no forward pass. |
 | OVHcloud Olala | `Olala` | Partially-Optimised† | None | Highly-Optimised | Mamba-3 MIMO + differential tensor-product attention + latent MoE. No MTP, paged KV or batching. CPU draft / prompt-lookup speculation: `?` [3]. |
@@ -115,7 +115,7 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | Architecture(s) | CPU | CUDA | Vulkan |
 |---|---|---|---|
 | Plain-GQA dense-host architectures (Llama, Mistral, Phi, Qwen, Granite with foldable scalars, BitNet, ...) | applies | applies (the uncached IQ-quant high-precision forward too since #2143, which refused per call before; build-verified, RTX 3060 run pending) | applies |
-| MLA (`DeepSeekV2`, `DeepSeekV3`) | applies | dense-FFN sites only; MLA attention entries refused | applies (`kv_a_proj_with_mqa` and, on the absorbed path, `kv_b_proj` entries refused) |
+| MLA (`DeepSeekV2`, `DeepSeekV3`) | applies | dense-FFN sites only; MLA attention entries refused | applies, any rank (`kv_a_proj_with_mqa`, and `kv_b_proj` on the absorbed path through its absorbed product, #2158) |
 | MoE on the dense host (`Mixtral`, `QwenMoe`, `GraniteMoe`, `GptOss`, `Glm4Moe`, `MiMoV2`, `Flint`) | applies (routed experts, router, shared expert and shared gate; several shared experts through the fused `mlp.shared_experts.*` sites; BitNet I2_S MoE layers: router and routed experts; #2143) | applies attention, dense-layer FFN, routed experts, router and shared sites, several shared experts (fused sites) and BitNet I2_S MoE layers (#2143; RTX 3060 runs: dense suite 38/38, multi-shared / BitNet suite green at 9c0fb96e except one BitNet DropScale fixture, fixed afterwards, rerun pending) | applies routed experts (router / shared sites: see LORA.md) |
 | `Gemma`, `Gemma2`, `Gemma3` | applies | applies (#2160) | applies |
 | `Gemma4`, `DiffusionGemma` | applies | refuses | refuses |
@@ -123,7 +123,7 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | `Qwen3HybridDense` (Bonsai 2 / 2.5) | applies | applies (refuses on a `--gpu-layers N` split) | applies |
 | `Qwen3MoeHybrid` | applies (experts, GDN, attention, shared expert, router `mlp.gate`, shared-expert gate vector; #2121, #2131) | applies (same sites; the router / gate-vector hooks are build-verified, RTX 3060 run pending) | applies (same sites; rank <= 32; #2121, #2131) |
 | `Qwen4Exp` | applies | None | refuses |
-| `Lfm2Moe` | applies | refuses | refuses |
+| `Lfm2Moe` | applies | refuses | applies conv / attention / dense-FFN; routed experts refused |
 | `Lfm3`, `NemotronH`, `NemotronHMoe`, `Mamba3`, `Olala`, `Inkling2` | refuses | refuses (Mamba-3, Nemotron-H; others have no CUDA model) | refuses |
 | Encoders (`Bert`, `NomicBert`, `NomicBertMoe`, `GemmaEmbedding`) | refuses | None | refuses |
 
