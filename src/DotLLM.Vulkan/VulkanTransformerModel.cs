@@ -120,7 +120,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// device-free test can check that each admitted site is staged or declared handled elsewhere, never skipped.
     /// </summary>
     internal static readonly string[] VulkanLoraSiteNames =
-        ["q_proj", "k_proj", "v_proj", "o_proj", "q_a_proj", "q_b_proj", "kv_b_proj", "gate_proj", "up_proj", "down_proj",
+        ["q_proj", "k_proj", "v_proj", "o_proj", "q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "gate_proj", "up_proj", "down_proj",
          "mlp.experts.0.gate_proj", "mlp.experts.0.up_proj", "mlp.experts.0.down_proj"];
 
     /// <summary>True when <paramref name="proj"/> is one of <see cref="VulkanLoraSiteNames"/> (any expert index).</summary>
