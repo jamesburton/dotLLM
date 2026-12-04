@@ -37,6 +37,13 @@ public sealed class Qwen3MoeHybridLoraAnyRankRoutingMarginTests
     internal static LoraAdapter Adapter(int rank, int seed = AdapterSeed)
         => Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank, 2f * rank, seed: seed, amplitude: Amplitude / MathF.Pow(rank, 0.25f), narrowToF16: true);
 
+    /// <summary>
+    /// The adapter the Vulkan same-backend test builds (<c>VulkanLoraAnyRankHostTests.Qwen35MoeHost_AllSites_AnyRank_MatchTheMergedWeights</c>), which also runs ranks 32 and 97.
+    /// The pinned seed has a router gap of 3.3e-3 at rank 32, so that rank keeps seed 11 (2.4e-2 there; seed 11 is the near-tie only at rank 128, 8.3e-6). The gaps are asserted on
+    /// the CPU by <c>LoraAnyRankRouterMarginTests.VulkanQwen35MoeFixture_HasNoRouterNearTie</c>.
+    /// </summary>
+    internal static LoraAdapter VulkanAdapter(int rank) => Adapter(rank, rank == 32 ? 11 : AdapterSeed);
+
     private sealed class Capture : MoeRoutingProbe.ISink
     {
         public readonly List<int[]> Calls = [];

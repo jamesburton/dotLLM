@@ -405,11 +405,12 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
 
     private static readonly int[] Tok = [3, 1, 4, 2, 6], Pos = [0, 1, 2, 3, 4];
 
-    private static float[] Gpu(Fx fx, string spv, ILoraAdapter? adapter)
+    private static float[] Gpu(Fx fx, string spv, ILoraAdapter? adapter, bool? tmpBf16 = null)
     {
         using var device = VulkanDevice.Create();
         using var m = VulkanQwen3MoeHybridTransformerModel.BuildFromPrebuiltWeights(device, fx.Config, fx.Layers, fx.OutputNormWeight, fx.OutputWeightPtr, QuantizationType.F32,
             Fx.VocabSize, Fx.Hidden, fx.TokenEmbedPtr, QuantizationType.F32, spv, 0);
+        m.LoraTmpBf16Override = tmpBf16;   // null = the host's default (BF16 since #2126)
         using var kv = m.CreateKvCache(Fx.MaxSeqLen);
         using ITensor p = m.Forward(Tok, Pos, -1, kv, adapter);
         return Copy(p);
@@ -418,6 +419,12 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
     /// <summary>
     /// Every site of the qwen35moe host (experts through the packed kernel, the rest through the fused token-site kernel) at every rank vs the adapter merged into an identical Vulkan model,
     /// plus the same-backend padded / truncated arms of the runtime adapter.
+    /// <para>
+    /// The adapter is the one whose router top-k gap is asserted on the CPU at every rank here (<c>LoraAnyRankRouterMarginTests.VulkanQwen35MoeFixture_HasNoRouterNearTie</c>,
+    /// >= 0.015). The former default seed had a gap of 8.3e-6 at rank 128: once the stage-1 tmp became BF16 by default (#2126) the runtime arm picked a different expert there
+    /// (3.5e-1 on the Radeon 8060S at a58aa79b) while every other rank stayed at 2e-3..7e-3. Two runtime arms are compared with the merged weights: the default tmp (BF16) at the
+    /// tolerance a 2^-9 relative tmp allows, and the F32 tmp control at a tight bound, which is the one that would show a dropped low-effect site.
+    /// </para>
     /// </summary>
     [SkippableTheory]
     [MemberData(nameof(RankCases))]
@@ -425,8 +432,7 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var fx = Fx.Build(5);
-        float alpha = 2f * rank;
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank, alpha, amplitude: 0.18f / MathF.Pow(rank, 0.25f), narrowToF16: true);
+        using var adapter = Qwen3MoeHybridLoraAnyRankRoutingMarginTests.VulkanAdapter(rank);
         using var padded = LoraRankArms.Pad(adapter, rank, 2 * rank);
         using var ad32 = rank > 32 ? LoraRankArms.Truncate(adapter, rank, 32) : null;
         float[] baseLogits = Gpu(fx, spv, null);
@@ -437,8 +443,11 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
         float[] adapted = Gpu(fx, spv, adapter), adaptedPad = Gpu(fx, spv, padded);
         float[]? adapted32 = ad32 is null ? null : Gpu(fx, spv, ad32);
         string same = AssertSameBackendArms(rank, adapted, adaptedPad, adapted32, "Vulkan qwen35moe");
-        string m2 = $"{same}; runtime delta vs merged weights {MaxDiff(merged, adapted):E3} (effect {effect:E3})";
+        float[] adaptedF32Tmp = Gpu(fx, spv, adapter, tmpBf16: false);
+        float dDefault = MaxDiff(merged, adapted), dF32Tmp = MaxDiff(merged, adaptedF32Tmp);
+        string m2 = $"{same}; runtime delta vs merged weights {dDefault:E3} (default tmp), {dF32Tmp:E3} (F32 tmp) (effect {effect:E3})";
         Console.WriteLine(m2);
-        Assert.True(MaxDiff(merged, adapted) < 2e-3f + 0.01f * effect, m2);
+        Assert.True(dDefault < 2e-3f + 0.01f * effect, m2);
+        Assert.True(dF32Tmp < 1e-3f + 1e-3f * effect, m2 + " (F32 tmp control)");
     }
 }
