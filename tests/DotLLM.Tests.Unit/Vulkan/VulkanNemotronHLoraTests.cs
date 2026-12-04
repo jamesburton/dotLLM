@@ -55,9 +55,10 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
     /// <summary>A Vulkan model of <paramref name="fx"/>: all-row logits, routing capture on, stage-1 tmp pinned to F32 (the defaults are tested separately).</summary>
     private VulkanNemotronHTransformerModel Vk(Fx fx)
     {
-        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_SKIP_VULKAN") == "1", "DOTLLM_SKIP_VULKAN=1");
-        VulkanMatMulF32KernelTests.SkipIfUnavailable(out _spv);
-        _dev ??= VulkanDevice.Create();
+        EnsureDevice();
+        // The MoE expert kernel set (dp4a MMVQ vs F32 indexed) is chosen when the model is BUILT, from MoeMmvqEnabled: set it here, from the arm the test selected.
+        // (At 3fb3912e the arm was switched after construction, so the "F32 arm" cases ran dp4a: 45 arm-precondition failures and 15 base floors of 0.043.)
+        VulkanNemotronHTransformerModel.MoeMmvqEnabled = _mmvq;
         var vk = VulkanNemotronHTransformerModel.BuildFromPrebuiltWeights(_dev, fx.Config, fx.Layers, fx.OutNorm, fx.Output, QuantizationType.F32, Fx.Vocab, Fx.Hidden, fx.Embed, QuantizationType.F32, _spv);
         _owned.Add(vk);
         Assert.True(vk.TrySetAllRowLogitsLimit(Fx.Prompt.Length), "FIXTURE BROKEN: the Vulkan model refused all-row logits");
@@ -81,8 +82,23 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
     /// <summary>Selects the MoE expert arm for the rest of the test (restored at dispose): true = dp4a MMVQ (default), false = the F32-activation indexed kernels.</summary>
     private void Arm(bool mmvq)
     {
+        EnsureDevice();
         if (mmvq) Skip.If(_dev is { HasIntegerDotProduct: false }, "device lacks integer dot product");
-        VulkanNemotronHTransformerModel.MoeMmvqEnabled = mmvq;
+        _mmvq = mmvq;
+    }
+
+    /// <summary>The MoE arm the next <see cref="Vk"/> builds (default: dp4a, the production default; F32 indexed where the device lacks integer dot product).</summary>
+    private bool _mmvq = true;
+
+    private void EnsureDevice()
+    {
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_SKIP_VULKAN") == "1", "DOTLLM_SKIP_VULKAN=1");
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out _spv);
+        if (_dev is null)
+        {
+            _dev = VulkanDevice.Create();
+            _mmvq = _dev.HasIntegerDotProduct;
+        }
     }
 
     private (float[] Logits, int[][] Routing, long Mmvq, long F32) RunVk(VulkanNemotronHTransformerModel vk, ILoraAdapter? ad)
@@ -110,8 +126,8 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
     [InlineData(false)]
     public void Base_IsSane_MatchesTheCpu_AndRoutesLikeIt(bool mmvq)
     {
+        Arm(mmvq);   // BEFORE the model is built: the MoE kernel set is chosen at construction
         var vk = Vk(NewFx());
-        Arm(mmvq);
         var cpu = CpuTwin(mmvq);
         var (vb, vr, viaMmvq, viaF32) = RunVk(vk, null);
         Fx.AssertBaseSane(vb, "Vulkan");
@@ -135,8 +151,8 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
     [MemberData(nameof(NonExpertSites))]
     public void NonExpertSite_MatchesTheSameBackendMergedOracle(int layer, string proj, string ssm)
     {
+        Arm(false);   // BEFORE the model is built: the MoE kernel set is chosen at construction
         var vk = Vk(NewFx(ssm));
-        Arm(false);
         using var ad = Fx.RandomAdapter("s", [(layer, proj)]);
         var mfx = NewFx(ssm);
         mfx.MergeInto(ad);
@@ -161,8 +177,8 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
     [MemberData(nameof(ExpertSiteArms))]
     public void ExpertSite_MatchesTheGridMergedOracle(int layer, string proj, bool mmvq)
     {
+        Arm(mmvq);   // BEFORE the model is built: the MoE kernel set is chosen at construction
         var vk = Vk(NewFx());
-        Arm(mmvq);
         using var ad = Fx.GridAdapter("g", [(layer, proj)], scaleExp: layer == 7 ? 1 : 0);   // layer 7: alpha / rank = 2 on the expert path
         var mfx = NewFx();
         mfx.MergeInto(ad);   // throws unless the merged bank re-quantizes with zero rounding
@@ -186,8 +202,8 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
     [SkippableFact]
     public void DefaultArms_AllNonExpertSites_MatchTheMergedOracle()
     {
+        Arm(true);   // BEFORE the model is built: the MoE kernel set is chosen at construction
         var vk = Vk(NewFx());
-        Arm(true);
         vk.LoraTmpBf16Override = null;
         using var ad = Fx.RandomAdapter("all", Fx.NonExpertSites());
         var mfx = NewFx();
@@ -212,8 +228,8 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
     [MemberData(nameof(Groups))]
     public void Group_EffectMatchesTheCpu_WithTheSameSelections(string group)
     {
+        Arm(false);   // BEFORE the model is built: the MoE kernel set is chosen at construction
         var vk = Vk(NewFx());
-        Arm(false);
         var cpu = CpuTwin(false);   // F32 activations on both sides
         using var ad = Fx.GroupAdapter(group);
         var vb = RunVk(vk, null);
