@@ -168,6 +168,16 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
         }
     }
 
+    /// <summary>Number of (layer, projection[, region]) entries; O(1), no allocation (hosts read it per forward to detect an adapter changed after admission).</summary>
+    public int EntryCount { get { lock (_lock) return _layers.Count + (_regionLayers?.Count ?? 0); } }
+
+    /// <summary>
+    /// Entry count of <paramref name="adapter"/>: O(1) for a <see cref="LoraAdapter"/> (or a <see cref="ScaledLoraAdapter"/> view of one), else the length of
+    /// <see cref="ILoraAdapter.EnumerateWeights"/> (-1 when it cannot be enumerated).
+    /// </summary>
+    public static int EntryCountOf(ILoraAdapter adapter)
+        => AsConcrete(adapter) is { } concrete ? concrete.EntryCount : adapter.EnumerateWeights()?.Count ?? -1;
+
     /// <summary>The concrete <see cref="LoraAdapter"/> behind <paramref name="adapter"/> (looking through <see cref="ScaledLoraAdapter"/> views), or null.</summary>
     public static LoraAdapter? AsConcrete(ILoraAdapter? adapter)
     {
@@ -235,10 +245,11 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                 return w.InputDim == baseConfig.HiddenSize && w.OutputDim == 2 * qOut;
 
             // Liquid LFM2 / LFM2-MoE / LFM3 (#2167): the gated short-conv in_proj (fused B/C/X) / out_proj and LFM3's per-head attention gate.
-            if (baseConfig.Architecture is Configuration.Architecture.Lfm2Moe or Configuration.Architecture.Lfm3 && proj is "in_proj" or "out_proj" or "attn_gate")
+            if (baseConfig.Architecture is Configuration.Architecture.Lfm2Moe or Configuration.Architecture.Lfm3 && proj is "in_proj" or "out_proj" or "attn_gate" or "mlp.gate")
             {
                 return proj switch
                 {
+                    "mlp.gate" => baseConfig.Architecture == Configuration.Architecture.Lfm2Moe && baseConfig.Moe is { } lm && w.InputDim == baseConfig.HiddenSize && w.OutputDim == lm.NumExperts,
                     "in_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == 3 * baseConfig.HiddenSize,
                     "out_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.HiddenSize,
                     _ => baseConfig.Architecture == Configuration.Architecture.Lfm3 && w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.NumAttentionHeads,

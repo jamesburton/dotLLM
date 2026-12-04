@@ -6,6 +6,7 @@ using DotLLM.Core.Tensors;
 using DotLLM.Models.Architectures;
 using DotLLM.Models.Gguf;
 using DotLLM.Vulkan;
+using DotLLM.Tests.Unit.Models.Lfm2Moe;
 using Xunit;
 using Xunit.Abstractions;
 using Architecture = DotLLM.Core.Configuration.Architecture;
@@ -117,7 +118,10 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
     };
 
     /// <summary>The PackedParity fixture with F32 projections, Q4_0 routed banks, and an optional edit of the F32 tensors (rng consumption is identical with or without the edit).</summary>
-    internal static byte[] Build(Func<string, float[], float[]>? edit = null, QuantizationType? projQuant = null)
+    /// <param name="edit">Optional edit of the F32 tensors (rng consumption is identical with or without it).</param>
+    /// <param name="projQuant">Q4_0 / Q8_0 base projections instead of F32.</param>
+    /// <param name="bankScale">The F16 block scale of the Q4_0 routed banks (0.012 by default; a large one drives the SwiGLU rows past the packed-down F16 guard).</param>
+    internal static byte[] Build(Func<string, float[], float[]>? edit = null, QuantizationType? projQuant = null, float bankScale = 0.012f)
     {
         var w = new GgufWriter();
         var rng = new Random(1030);
@@ -142,7 +146,7 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
             int blocks = shape.Aggregate(1, (x, y) => x * y) / 32;
             byte[] bytes = new byte[blocks * 18];
             rng.NextBytes(bytes);
-            for (int i = 0; i < blocks; i++) BitConverter.TryWriteBytes(bytes.AsSpan(i * 18, 2), BitConverter.HalfToInt16Bits((Half)0.012f));
+            for (int i = 0; i < blocks; i++) BitConverter.TryWriteBytes(bytes.AsSpan(i * 18, 2), BitConverter.HalfToInt16Bits((Half)bankScale));
             w.AddTensor(name, shape, (uint)QuantizationType.Q4_0, bytes);
         }
         Add("token_embd.weight", [32, 48]); Add("token_embd_norm.weight", [32], true);
@@ -348,7 +352,7 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         float[] vkEffect = vkAd.Zip(vkBase, (a, b) => a - b).ToArray(), cpuEffect = cpuAd.Zip(cpuBase, (a, b) => a - b).ToArray();
         float err = MaxDiff(vkEffect, cpuEffect);
         output.WriteLine($"effect scale {MaxAbs(cpuEffect):E3}, vulkan-vs-cpu effect error {err:E3}, base vulkan-vs-cpu {MaxDiff(vkBase, cpuBase):E3}");
-        Assert.True(MaxAbs(cpuEffect) > 1e-3f);
+        Assert.True(MaxAbs(cpuEffect) > 1e-3f, $"cpu adapter effect {MaxAbs(cpuEffect):E3} is not > 1e-3");
         Assert.True(err < 0.02f * MaxAbs(cpuEffect) + 1e-4f, $"effect error {err:E3} vs scale {MaxAbs(cpuEffect):E3}");
 
         static void Rows2(VulkanLfm2MoeTransformerModel m, ILoraAdapter? a, out float[] r)
@@ -655,18 +659,14 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         var model = Load("base.gguf");
         float[] baseline = Run(model, null);
 
-        // Routed expert on a MoE layer: refused, naming the site.
-        var experts = new LoraAdapter("experts", 2, 2f, ["mlp.experts.1.gate_proj"]);
-        nint a = LoraAdapter.AllocAligned(64 * 2), b = LoraAdapter.AllocAligned(2 * 32);
-        experts.AddLayerWeights(2, "mlp.experts.1.gate_proj", new LoraLayerWeights(a, b, 32, 64)); _owned.Add(experts);
-        var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(experts));
-        Assert.Contains("mlp.experts.1.gate_proj", ex.Message);
-        Assert.Throws<LoraNotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, experts));
-
-        // The router has no hook: refused.
-        var router = new LoraAdapter("router", 2, 2f, ["ffn_gate_inp"]);
-        router.AddLayerWeights(2, "router", new LoraLayerWeights(LoraAdapter.AllocAligned(4 * 2), LoraAdapter.AllocAligned(2 * 32), 32, 4)); _owned.Add(router);
-        Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(router));
+        // Router and routed experts apply now (#2210); what stays refused is a site that does not exist: a router or an expert on a DENSE layer, an expert outside the model, a wrong shape.
+        var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(MakeAdapterAt(0, "mlp.gate", 32, 4)));
+        Assert.Contains("layer 0 projection 'mlp.gate'", ex.Message);
+        ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(MakeAdapterAt(2, "mlp.experts.9.gate_proj", 32, 64)));
+        Assert.Contains("mlp.experts.9.gate_proj", ex.Message);
+        Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(MakeAdapterAt(0, "mlp.experts.1.gate_proj", 32, 64)));   // layer 0 is dense
+        Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(MakeAdapterAt(2, "mlp.gate", 32, 3)));                       // 4 experts, not 3
+        Assert.Throws<LoraNotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, MakeAdapterAt(2, "mlp.experts.1.down_proj", 64, 31)));
 
         // Wrong layer kind / wrong shape: ArgumentException from the shared validator.
         Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(MakeAdapterAt(0, "q_proj", 32, 32)));
@@ -678,6 +678,231 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         // Nothing above touched the state: the base run is bit-identical, and the model-owned state was never bound to an adapter.
         Assert.Equal(baseline, Run(model, null));
         Assert.Null(model.DefaultStateOwnerForTest.Owner);
+    }
+
+    // ── router and routed experts (#2210) ────────────────────────────────────────────────────────────
+
+    private static readonly int[] MoeLayers = [2, 3, 4];
+
+    /// <summary>An adapter on the MoE layers: the router (32 -> 4) and/or routed experts <paramref name="experts"/> (gate / up 32 -> 64, down 64 -> 32), seeded factors.</summary>
+    private LoraAdapter MakeMoeAdapter(int rank, float alpha, bool router, string[] expertKinds, int[] experts, int seed = 2210)
+    {
+        var ad = new LoraAdapter("vk-lfm2-moe", rank, alpha, ["mlp.gate", "mlp.experts"]);
+        foreach (int layer in MoeLayers)
+        {
+            void Add(string proj, int inDim, int outDim)
+            {
+                var rng = new Random(seed + layer * 101 + proj.Sum(c => (int)c) % 997);
+                nint af = LoraAdapter.AllocAligned((long)outDim * rank), bf = LoraAdapter.AllocAligned((long)rank * inDim);
+                for (int i = 0; i < outDim * rank; i++) ((float*)af)[i] = (float)(rng.NextDouble() * 2 - 1) * 0.35f;
+                for (int i = 0; i < rank * inDim; i++) ((float*)bf)[i] = (float)(rng.NextDouble() * 2 - 1) * 0.35f;
+                ad.AddLayerWeights(layer, proj, new LoraLayerWeights(af, bf, inDim, outDim));
+            }
+            if (router) Add("mlp.gate", 32, 4);
+            foreach (int e in experts)
+                foreach (string kind in expertKinds)
+                    Add($"mlp.experts.{e}.{kind}", kind == "down_proj" ? 64 : 32, kind == "down_proj" ? 32 : 64);
+        }
+        _owned.Add(ad);
+        return ad;
+    }
+
+    private sealed class RoutingTap : DotLLM.Cpu.MoeRoutingProbe.ISink
+    {
+        public readonly List<int[]> Calls = [];
+        public void Record(int layer, int seqLen, int topK, ReadOnlySpan<int> experts, ReadOnlySpan<float> weights) => Calls.Add(experts.ToArray());
+    }
+
+    /// <summary>CPU model effect (adapter minus base) and Vulkan model effect on the same GGUF and the same uncached prompt; Vulkan routes through the adapter-aware MoE path.</summary>
+    private (float[] Vk, float[] Cpu, float Base) Effects(VulkanLfm2MoeTransformerModel vk, Lfm2MoeTransformerModel cpu, ILoraAdapter ad)
+    {
+        vk.ResetSequenceState();
+        float[] vkBase = Rows(((IModel)vk).Forward([1, 4, 7], [0, 1, 2], -1, null, null));
+        vk.ResetSequenceState();
+        float[] vkAd = Rows(((IModel)vk).Forward([1, 4, 7], [0, 1, 2], -1, null, ad));
+        cpu.ResetSequenceState();
+        float[] cpuBase = Rows(((IModel)cpu).Forward([1, 4, 7], [0, 1, 2], -1, null, null));
+        cpu.ResetSequenceState();
+        float[] cpuAd = Rows(((IModel)cpu).Forward([1, 4, 7], [0, 1, 2], -1, null, ad));
+        return (vkAd.Zip(vkBase, (a, b) => a - b).ToArray(), cpuAd.Zip(cpuBase, (a, b) => a - b).ToArray(), MaxDiff(vkBase, cpuBase));
+    }
+
+    public static IEnumerable<object[]> MoeSiteClasses() =>
+    [
+        ["router", true, new[] { "gate_proj" }, Array.Empty<int>()],       // router only (expert list empty: no expert sites)
+        ["gate", false, new[] { "gate_proj" }, new[] { 1, 3 }],
+        ["up", false, new[] { "up_proj" }, new[] { 1, 3 }],
+        ["down", false, new[] { "down_proj" }, new[] { 1, 3 }],
+        ["all", true, new[] { "gate_proj", "up_proj", "down_proj" }, new[] { 0, 1, 2, 3 }],
+    ];
+
+    [SkippableTheory]
+    [MemberData(nameof(MoeSiteClasses))]
+    public void RouterAndRoutedExperts_EffectMatchesTheCpuModel(string label, bool router, string[] kinds, int[] experts)
+    {
+        var vk = Load("base.gguf");
+        var cpu = LoadCpu("cpu.gguf");
+        var ad = SafeMoeAdapter(cpu, 6f, router, kinds, experts);
+        var (vkEffect, cpuEffect, baseDiff) = Effects(vk, cpu, ad);
+        float err = MaxDiff(vkEffect, cpuEffect), scale = MaxAbs(cpuEffect);
+        output.WriteLine($"{label}: effect scale {scale:E3}, vulkan-vs-cpu effect error {err:E3} ({err / scale:P2}), base vulkan-vs-cpu {baseDiff:E3}, expert dispatches so far {vk.LoraExpertDispatches}");
+        Assert.True(scale > 1e-2f, $"{label}: the adapter has no measurable effect on the CPU reference");
+        Assert.True(err < 0.03f * scale + 1e-3f, $"{label}: effect error {err:E3} vs scale {scale:E3}");
+        if (experts.Length > 0) Assert.True(vk.LoraExpertDispatches > 0, "the expert hooks never ran");
+    }
+
+    private Dictionary<int, float[]>? _biases;
+
+    /// <summary>The fixture's per-layer selection bias, for <see cref="Lfm2RouterMargin"/>.</summary>
+    private Dictionary<int, float[]> Biases() => _biases ??= Lfm2RouterMargin.Biases(Build(), _dir, MoeLayers, Config.Moe!.NumExperts);
+
+    /// <summary>A margin-safe MoE adapter (<see cref="Lfm2RouterMargin.Pick"/>): the first seed from 2210 whose base and adapted CPU runs keep every selection gap above the margin.</summary>
+    private LoraAdapter SafeMoeAdapter(Lfm2MoeTransformerModel cpu, float alpha, bool router, string[] kinds, int[] experts, bool decode = false, bool requireMoved = false)
+        => Lfm2RouterMargin.Pick(seed => MakeMoeAdapter(4, alpha, router, kinds, experts, seed), 2210, cpu, Biases(), decode, requireMoved, output.WriteLine);
+
+    /// <summary>
+    /// The router delta joins the logits BEFORE the top-k: with 4 experts / top-2 it must be able to change the SELECTION, not only the weights. The adapter is the first
+    /// seed (CPU-asserted, deterministic) that moves at least one selection while every base and adapted selection keeps a gap of <see cref="Lfm2RouterMargin.Margin"/>
+    /// (the first Radeon run, 9f5a2000, failed with seed 2210 at an adapted gap of 8.3e-5); then the Vulkan model must follow the CPU model's effect.
+    /// </summary>
+    [SkippableFact]
+    public void Router_ChangesTheSelectedExperts_AsOnTheCpuModel()
+    {
+        var cpu = LoadCpu("cpu.gguf");
+        var ad = SafeMoeAdapter(cpu, 12f, router: true, [], [], requireMoved: true);
+        var vk = Load("base.gguf");
+        var (vkEffect, cpuEffect, baseDist) = Effects(vk, cpu, ad);
+        float err = MaxDiff(vkEffect, cpuEffect), scale = MaxAbs(cpuEffect), bound = 0.03f * scale + 1e-3f;
+        output.WriteLine($"selection-moving router: effect scale {scale:E3}, error {err:E3} ({err / scale:P2}), bound {bound:E3}, base vulkan-vs-cpu {baseDist:E3}");
+        Assert.True(err < bound, $"router effect vulkan vs cpu {err:E3} >= bound {bound:E3} (effect scale {scale:E3}, base vulkan-vs-cpu {baseDist:E3})");
+    }
+
+    /// <summary>Cached prefill (3 rows) then one decode token on each backend (fresh KV and state), base and adapted: the adapter effect over all four rows.</summary>
+    private (float[] Vk, float[] Cpu) CachedEffects(VulkanLfm2MoeTransformerModel vk, Lfm2MoeTransformerModel cpu, ILoraAdapter ad)
+    {
+        float[] vkEffect = Run(vk, ad).Zip(Run(vk, null), (a, b) => a - b).ToArray();
+        float[] CpuRun(ILoraAdapter? a)
+        {
+            cpu.ResetSequenceState();
+            using var kv = new DotLLM.Engine.KvCache.SimpleKvCache(cpu.AttentionLayerCount, 2, 8, 32);
+            var p = Rows(((IModel)cpu).Forward([1, 4, 7], [0, 1, 2], -1, kv, a));
+            var d = Rows(((IModel)cpu).Forward([3], [3], -1, kv, a));
+            return [.. p, .. d];
+        }
+        return (vkEffect, CpuRun(ad).Zip(CpuRun(null), (a, b) => a - b).ToArray());
+    }
+
+    /// <summary>
+    /// Router and routed-expert LoRA through a cached DECODE step (seqLen 1 on a filled KV and conv state, the single-token MoE routes), not only the uncached prefill:
+    /// the Vulkan effect over the prefill rows and the decode row follows the CPU model's. Margin-safe adapters over the prefill and the decode token.
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(MoeSiteClasses))]
+    public void Decode_RouterAndRoutedExperts_EffectMatchesTheCpuModel(string label, bool router, string[] kinds, int[] experts)
+    {
+        var cpu = LoadCpu("cpu.gguf");
+        var ad = SafeMoeAdapter(cpu, 6f, router, kinds, experts, decode: true);
+        var vk = Load("base.gguf");
+        var (vkEffect, cpuEffect) = CachedEffects(vk, cpu, ad);
+        float err = MaxDiff(vkEffect, cpuEffect), scale = MaxAbs(cpuEffect), bound = 0.03f * scale + 1e-3f;
+        float decodeErr = MaxDiff(vkEffect[^48..], cpuEffect[^48..]), decodeScale = MaxAbs(cpuEffect[^48..]);
+        output.WriteLine($"{label} (prefill + decode): effect scale {scale:E3}, vulkan-vs-cpu error {err:E3}, bound {bound:E3}; decode row alone: effect {decodeScale:E3}, error {decodeErr:E3}");
+        Assert.True(decodeScale > 1e-3f, $"{label}: the adapter has no measurable effect on the decode row ({decodeScale:E3})");
+        Assert.True(err < bound, $"{label}: prefill + decode effect error {err:E3} >= bound {bound:E3} (decode row {decodeErr:E3})");
+    }
+
+    [SkippableTheory]
+    [InlineData("SkipRouter", true, "gate_proj,up_proj,down_proj")]
+    [InlineData("SkipExperts", false, "gate_proj,up_proj,down_proj")]
+    [InlineData("SkipExpertDown", false, "down_proj")]
+    public void MoeMutants_MustFailTheCpuEffectParity(string mutantName, bool router, string kindList)
+    {
+        var vk = Load("base.gguf");
+        var cpu = LoadCpu("cpu.gguf");
+        var ad = SafeMoeAdapter(cpu, 6f, router, kindList.Split(','), router ? [] : [1, 3]);
+        var (vkOk, cpuEffect, _) = Effects(vk, cpu, ad);
+        float tol = 0.03f * MaxAbs(cpuEffect) + 1e-3f;
+        float control = MaxDiff(vkOk, cpuEffect);
+        Assert.True(control < tol, $"control (real implementation) vulkan-vs-cpu effect error {control:E3} >= tolerance {tol:E3}");
+        vk.LoraMut = Enum.Parse<VulkanLfm2MoeTransformerModel.LoraMutantVk>(mutantName);
+        var (vkMut, _, _) = Effects(vk, cpu, ad);
+        float err = MaxDiff(vkMut, cpuEffect);
+        output.WriteLine($"{mutantName}: error {err:E3} vs tolerance {tol:E3} (control {control:E3})");
+        Assert.True(err > 3 * tol, $"mutant {mutantName} survived: error {err:E3} is not > 3 x tolerance {tol:E3}");
+    }
+
+    /// <summary>A zero-scale MoE adapter takes the zero-scale shortcut (#2140): it runs the base forward, bit-identically; switching back from a live adapter is exact too.</summary>
+    [SkippableFact]
+    public void MoeAdapter_ZeroScale_IsBitIdenticalToBase_AndSwitchingBackIsExact()
+    {
+        var model = Load("base.gguf");
+        float[] baseline = Run(model, null);
+        var zero = MakeMoeAdapter(4, 0f, router: true, ["gate_proj", "up_proj", "down_proj"], [0, 1, 2, 3]);
+        Assert.Equal(baseline, Run(model, zero));
+        var live = MakeMoeAdapter(4, 6f, router: true, ["gate_proj", "up_proj", "down_proj"], [1, 3]);
+        Assert.NotEqual(baseline, Run(model, live));
+        Assert.Equal(baseline, Run(model, null));   // nothing left behind: the base routes are bit-identical again
+    }
+
+    /// <summary>
+    /// A LIVE scale with all-zero B factors: the shortcut does not apply, so the adapter-aware MoE routes run (indexed kernels instead of the grouped coopmat ones, no fused
+    /// single-token layer) and every delta is exactly zero; the result may differ from the base routes by kernel noise only.
+    /// </summary>
+    [SkippableFact]
+    public void MoeAdapter_ZeroFactors_LiveScale_StaysWithinNoiseOfBase()
+    {
+        var model = Load("base.gguf");
+        float[] baseline = Run(model, null);
+        var ad = MakeMoeAdapter(4, 6f, router: true, ["gate_proj", "up_proj", "down_proj"], [0, 1, 2, 3]);
+        foreach (var (_, _, _, w) in ad.EnumerateWeights()!)
+            new Span<float>((void*)w.BHandle, w.InputDim * ad.Rank).Clear();
+        long before = model.LoraExpertDispatches;
+        float[] zeroDelta = Run(model, ad);
+        float d = MaxDiff(baseline, zeroDelta);
+        output.WriteLine($"live-scale zero-factor MoE adapter vs base: max difference {d:E3} (tol {Tol(baseline):E3}), expert dispatches {model.LoraExpertDispatches - before}");
+        Assert.True(model.LoraExpertDispatches > before, "the adapter-aware expert routes did not run (the shortcut must not apply to a live scale)");
+        Assert.True(d < Tol(baseline), $"zero-factor MoE adapter vs base {d:E3} >= {Tol(baseline):E3}");
+    }
+
+    /// <summary>
+    /// The upload (and its device-memory admission) runs before the conv state is reset or bound: a refused upload leaves the state, its history and its owner as they were,
+    /// so the base sequence it interrupted continues and equals the uninterrupted run.
+    /// </summary>
+    [SkippableFact]
+    public void RefusedUpload_LeavesStateAndOwnerUnchanged_AndBaseContinues()
+    {
+        var model = Load("base.gguf");
+        float[] oneShot = Run(model, null);
+        var ad = MakeAdapter(4, 6f, (_, _) => true, seed: 7);
+        model.ResetSequenceState();
+        using var kv = model.CreateKvCache(16);
+        Rows(((IModel)model).Forward([1, 4, 7], [0, 1, 2], -1, kv, null));
+        var ownerBefore = model.DefaultStateOwnerForTest;
+        Exception? refused;
+        VulkanLoraAdmission.FreeBytesOverride = () => 0;
+        try
+        {
+            using var kv2 = model.CreateKvCache(16);
+            refused = Record.Exception(() => ((IModel)model).Forward([1, 4, 7], [0, 1, 2], -1, kv2, ad));   // a new sequence on the model-owned state, refused at upload
+        }
+        finally { VulkanLoraAdmission.FreeBytesOverride = null; }
+        output.WriteLine($"refused: {refused?.GetType().Name}: {refused?.Message}");
+        Assert.True(refused is not null, "the upload was not refused with no free device memory");
+        Assert.True(model.DefaultStateOwnerForTest == ownerBefore, $"the state owner moved from {ownerBefore} to {model.DefaultStateOwnerForTest} on a refused upload");
+        float[] next = Rows(((IModel)model).Forward([3], [3], -1, kv, null));
+        Assert.Equal(oneShot.Skip(3 * 48).ToArray(), next);
+    }
+
+    /// <summary>An adapter that gains an entry after it was admitted (and uploaded) is refused, typed, instead of running its stale cached upload.</summary>
+    [SkippableFact]
+    public void AnAdapterChangedAfterAdmission_IsRefused()
+    {
+        var model = Load("base.gguf");
+        var ad = MakeAdapter(4, 6f, OnlySite("q_proj"));
+        Run(model, ad);
+        ad.AddLayerWeights(1, "k_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(16 * 4), LoraAdapter.AllocAligned(4 * 32), 32, 16));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => Run(model, ad));
+        Assert.Contains("changed after it was first admitted", ex.Message);
     }
 
     private LoraAdapter MakeAdapterAt(int layer, string proj, int inDim, int outDim)
