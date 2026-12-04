@@ -246,7 +246,7 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
         Assert.Contains("shape", ex.Message);
     }
 
-    /// <summary>An adapter with a target that has no hook (the router) is refused whole, naming the site, before anything runs (#2121 hooked the other non-expert targets).</summary>
+    /// <summary>An adapter with a target that has no hook (an unknown projection) is refused whole, naming the site, before anything runs (#2121 hooked the other non-expert targets, #2131 the router).</summary>
     [SkippableFact]
     public void AdapterWithAnUnhookedTarget_IsRefusedWhole()
     {
@@ -255,8 +255,8 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
         using var adapter = ExpertAdapter(fx.Config, alpha: 8f);
         nint b = LoraAdapter.AllocAligned((long)Rank * HiddenSize), a = LoraAdapter.AllocAligned((long)HiddenSize * Rank);
         Fill((float*)b, Rank * HiddenSize, new Random(1), 0.1f); Fill((float*)a, HiddenSize * Rank, new Random(2), 0.1f);
-        adapter.AddLayerWeights(0, "mlp.gate", new LoraLayerWeights(a, b, HiddenSize, HiddenSize));
+        adapter.AddLayerWeights(0, "ssm_alpha_proj", new LoraLayerWeights(a, b, HiddenSize, HiddenSize));
         var ex = Assert.Throws<LoraNotSupportedException>(() => Gpu(fx, ptx!, Tok, Pos, adapter));
-        Assert.Contains("mlp.gate", ex.Message);
+        Assert.Contains("ssm_alpha_proj", ex.Message);
     }
 }

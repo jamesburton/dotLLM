@@ -9,8 +9,9 @@ namespace DotLLM.Vulkan;
 
 /// <summary>
 /// Runtime LoRA for the Vulkan Qwen3.5 / 3.6 MoE hybrid (#2121), the mirror of the CPU <see cref="Qwen3MoeHybridTransformerModel"/> and the CUDA model with the same
-/// site contract (<see cref="Qwen3MoeHybridLora"/>): routed experts, Gated-DeltaNet, full attention (the fused <c>[q | gate]</c> <c>q_proj</c>) and the shared expert; the router,
-/// the shared-expert gate vector and anything else is refused whole before any device work. Factors are resident as F16 (BF16 / F32 by <c>DOTLLM_VK_LORA_FACTORS</c>) with
+/// site contract (<see cref="Qwen3MoeHybridLora"/>): routed experts, Gated-DeltaNet, full attention (the fused <c>[q | gate]</c> <c>q_proj</c>) and the shared expert; the router
+/// (<c>mlp.gate</c>, delta on the logits before softmax / top-k) and the shared-expert gate vector (<c>mlp.shared_expert_gate</c>, delta on the gate logit before the sigmoid) are applied too (#2131);
+/// anything else is refused whole before any device work. Factors are resident as F16 (BF16 / F32 by <c>DOTLLM_VK_LORA_FACTORS</c>) with
 /// <c>alpha / rank</c> folded into <c>B</c>, widened in registers, F32 accumulate; the delta of a token-level site is the two-dispatch fused kernel of the dense hybrid
 /// (<see cref="LoraDeltaGemvFusedF32Kernel"/>, F32 stage-1 tmp by default, BF16 opt-in behind <c>storageBuffer16BitAccess</c>) and the delta of an expert site is the indexed
 /// kernel (<see cref="MoeIndexedLoraDeltaW16Kernel"/>: one packed factor buffer and one dispatch per (layer, projection); F16, BF16 or the F32-factor control), both recorded in the same command buffer right after
@@ -54,6 +55,10 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         FusedPathDrop,
         /// <summary>Applies the shared expert's delta nowhere (the shared hooks are dropped).</summary>
         SkipShared,
+        /// <summary>Drops the router and shared-gate-vector sites only (the pre-#2131 behaviour for them).</summary>
+        SkipRouting,
+        /// <summary>Applies the router delta to the logits AFTER the top-k kernel consumed them (selection and weights ignore it).</summary>
+        RouterAfterTopk,
     }
 
     internal LoraMutantVk LoraMut { get; set; }
@@ -159,6 +164,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanQwen3MoeHybridTransformerModel));   // #2171
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(VulkanQwen3MoeHybridTransformerModel));
         if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
             throw new LoraNotSupportedException(
@@ -188,7 +194,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>Base-projection (input, output) dims of a non-expert LoRA site, or null when the layer has no such projection (the CPU / CUDA models' twin).</summary>
     private (int In, int Out)? NonExpertSiteShape(int layer, string proj)
     {
-        if (Qwen3MoeHybridLora.Classify(proj) == Qwen3MoeHybridLora.SiteKind.Shared)
+        var siteKind = Qwen3MoeHybridLora.Classify(proj);
+        if (siteKind == Qwen3MoeHybridLora.SiteKind.Router) return _cpuLayers[layer].Moe.NumExperts > 0 ? (Config.HiddenSize, _cpuLayers[layer].Moe.NumExperts) : null;   // #2131
+        if (siteKind == Qwen3MoeHybridLora.SiteKind.SharedGateVector)
+            return _cpuLayers[layer].Moe is { HasSharedExpert: true, SharedExpertGate.Length: > 0 } ? (Config.HiddenSize, 1) : null;   // #2131
+        if (siteKind == Qwen3MoeHybridLora.SiteKind.Shared)
         {
             var m = _cpuLayers[layer].Moe;
             if (!m.HasSharedExpert || m.NumSharedExperts != 1) return null;
@@ -228,6 +238,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         if (_currentLora is not { } lora) return;
         var kind = Qwen3MoeHybridLora.Classify(proj);
         if (LoraMut == LoraMutantVk.SkipNonExpert || (LoraMut == LoraMutantVk.SkipShared && kind == Qwen3MoeHybridLora.SiteKind.Shared)) return;
+        if (LoraMut == LoraMutantVk.SkipRouting && kind is Qwen3MoeHybridLora.SiteKind.Router or Qwen3MoeHybridLora.SiteKind.SharedGateVector) return;
         if (LoraMut == LoraMutantVk.WrongLayer) layer ^= 1;
         if (lora.Get(layer, proj) is not { } w) return;
         if (w.InputDim != inputDim || w.OutputDim != outputDim)

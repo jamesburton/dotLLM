@@ -393,7 +393,7 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var fx = Fx.Build(5);
-        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true).Concat(Fx.RoutingSites()), rank: 2, alpha: 4f, amplitude: 0.1f);   // routing sites (#2131) reach CPU-placed layers through MoeSwiGluMlp.Route / Execute
         float[] baseLogits = Gpu(fx, spv, null, false, nCpuMoe: Fx.NumLayers);
         float[] merged = GpuMerged(adapter, spv, false, nCpuMoe: Fx.NumLayers);
         float[] adapted = Gpu(fx, spv, adapter, false, nCpuMoe: Fx.NumLayers);
@@ -469,8 +469,8 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
     }
 
     [SkippableTheory]
-    [InlineData("mlp.gate", 0, 32, 4, 2)]
-    [InlineData("mlp.shared_expert_gate", 0, 32, 1, 2)]
+    [InlineData("mlp.gate", 0, 32, 5, 2)]   // wrong width (#2131: the router is hooked, shape-checked)
+    [InlineData("mlp.shared_expert_gate", 0, 32, 2, 2)]   // wrong width (#2131)
     [InlineData("gate_proj", 0, 32, 48, 2)]
     [InlineData("q_proj", 0, 32, 96, 2)]
     [InlineData("in_proj_qkv", 2, 32, 40, 2)]
