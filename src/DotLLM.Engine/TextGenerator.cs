@@ -256,7 +256,7 @@ public sealed partial class TextGenerator
     private ILoraAdapter? EffectiveAdapter(ILoraAdapter? adapter)
     {
         var d = DefaultAdapter;
-        if (d is null && _defaultAdapterReleased) throw VariantReleased();   // #2143: never the base model in the variant's place
+        if (adapter is null && d is null && _defaultAdapterReleased) throw VariantReleased();   // #2143: never the base model in the variant's place
         if (d is not null && adapter is not null && !ReferenceEquals(adapter, d))
             throw new InvalidOperationException("This model is served with its own LoRA adapter (a base + adapter variant); a different adapter cannot be applied to it.");
         return adapter ?? d;

@@ -67,9 +67,11 @@ public sealed partial class TextGenerator
     /// </summary>
     public void ReleaseDefaultAdapter()
     {
-        var lease = Interlocked.Exchange(ref _defaultAdapterLease, null);
+        // Order matters: a request that finds no owning lease must already see the released flag (it refuses), and one that took a share before the swap
+        // runs with the adapter its share names (never re-reading DefaultAdapter), so the dispose below can only be the last hold or a no-op.
         if (_defaultAdapter is not null) _defaultAdapterReleased = true;
         _defaultAdapter = null;
+        var lease = Interlocked.Exchange(ref _defaultAdapterLease, null);
         lease?.Dispose();
     }
 
@@ -106,6 +108,7 @@ public sealed partial class TextGenerator
         try
         {
             using var variantHold = HoldDefaultAdapter();   // #2143: the variant's adapter outlives an unload racing this request
+            adapter ??= variantHold?.Adapter;               // run with the adapter the hold names, never a re-read of DefaultAdapter
             ThrowIfRecurrentSessionOpen();   // #1919
             return UseCloverBlockDiffusion()
                 ? GenerateCloverBlock(prompt, options, onTokenGenerated, adapter, onTextGenerated, cancellationToken)
@@ -123,6 +126,7 @@ public sealed partial class TextGenerator
         try
         {
             using var variantHold = HoldDefaultAdapter();   // #2143: held until the stream ends (or is abandoned)
+            adapter ??= variantHold?.Adapter;               // run with the adapter the hold names, never a re-read of DefaultAdapter
             ThrowIfRecurrentSessionOpen();   // #1919
             var stream = UseCloverBlockDiffusion()
                 ? GenerateCloverBlockStreamingAsync(prompt, options, cancellationToken, adapter)   // Clover block diffusion (#1828), opt-in
