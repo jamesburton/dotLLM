@@ -206,7 +206,7 @@ message naming it: the image encoder never carries an adapter.
 
 **Images.** `IImageInputModel.ForwardWithImages(..., adapter)` (`SupportsImageLora`) carries the adapter through the whole image prefill and the decode after it. Image-embedding
 rows run through the same adapted layers as text rows, so they get the delta (llama.cpp applies a context adapter to every row of the text graph; the mmproj encoder is a separate
-graph). A model that does not wire it (Inkling 2, which has no runtime LoRA at all, so its plain `Forward(adapter)` now throws too) refuses with a clear message instead of ignoring.
+graph). A model that does not wire it refuses with a clear message instead of ignoring. (Inkling 2 wires it on CPU and Vulkan since #2143: the delta reaches the image rows, never the vision encoder.)
 MTP/DFlash are disabled while an adapter is active (their verify forwards carry none). Vulkan: rank <= 32 (fused delta kernel), factors stored **F16** on the device (`DOTLLM_VK_LORA_FACTORS=f32|f16|bf16`, default f16, anything else is an error; every other Vulkan model keeps F32 factors and the F32 kernels; the `lora_delta_*_w16` shaders widen in registers and
 accumulate in F32); the stacked batch forward refuses adapters; the F16-activation down-projection fast path is skipped. CUDA: factors resident as F16 (`CudaLoraWeightsF16`), applied by the fused kernel described below (#2110), the decode CUDA graph stays engaged. **CUDA status at the #2101 head 773fd90d (before #2110):** image and text parity against CPU, null / zero-scale identity and the mutants pass; decode-graph bypass,
 VRAM budget, the `CudaQwen3HybridDense*` regression suites and the CLI path are still pending. Both Vulkan `Forward(adapter)` and the

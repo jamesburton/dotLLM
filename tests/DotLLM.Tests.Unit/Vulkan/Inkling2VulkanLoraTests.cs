@@ -388,6 +388,42 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         Assert.True(err < Floor + F32Frac * effect, $"chunked adapted prefill differs from the single-chunk one by {err}");
     }
 
+    /// <summary>
+    /// The production path: every other test runs with the route / trace hooks, which submit and wait mid-command-buffer (between the route kernel writing <c>_sel</c> and the expert
+    /// delta kernels reading it). Here the default factors and the default (BF16) tmp run through a plain forward with no hook on each activation arm, and must equal the hooked run
+    /// bitwise: a missing barrier that the flushes would hide shows as a difference.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(Inkling2ActFormat.F32)]
+    [InlineData(Inkling2ActFormat.F16)]
+    [InlineData(Inkling2ActFormat.Bf16)]
+    public void UnhookedDefaultPath_IsBitwiseEqualToTheHookedRun(Inkling2ActFormat act)
+    {
+        var fx = Fx();
+        using var adapter = SeparatedGrid("all", Inkling2LoraFixture.AllSites(), 40);
+        var m = Vk(fx, Opt(act));
+        float[] hooked = VkRun(m, adapter).Logits;   // RouteTrace: a submit-and-wait after every route kernel
+        m.ResetSequenceState();
+        int[] pos = Enumerable.Range(0, Prompt.Length).ToArray();
+        float[] plain;
+        using (var r = ((IModel)m).Forward(Prompt, pos, -1, null, adapter))
+            plain = new ReadOnlySpan<float>((void*)r.DataPointer, Prompt.Length * r.Shape[1]).ToArray();
+        float[] baseLogits = VkRun(m, null).Logits;
+        _output.WriteLine($"{act}: unhooked vs hooked max diff {MaxAbs(plain, hooked):G3}, effect {MaxAbs(plain, baseLogits):G4}");
+        Assert.True(MaxAbs(plain, baseLogits) > MinEffect, "the plain forward dropped the adapter");
+        Assert.True(plain.AsSpan().SequenceEqual(hooked), $"{act}: the unhooked forward differs from the hooked one by {MaxAbs(plain, hooked)}: a barrier the mid-buffer flushes hide");
+    }
+
+    [Fact]
+    public void LoraTmpEnvironment_ParsesF32Bf16AndDefault_AndRejectsTheRest()
+    {
+        Assert.True(VulkanInkling2TransformerModel.ParseTmpEnv(null));
+        Assert.True(VulkanInkling2TransformerModel.ParseTmpEnv(""));
+        Assert.True(VulkanInkling2TransformerModel.ParseTmpEnv("BF16"));
+        Assert.False(VulkanInkling2TransformerModel.ParseTmpEnv("f32"));
+        Assert.Throws<ArgumentException>(() => VulkanInkling2TransformerModel.ParseTmpEnv("f16"));
+    }
+
     // ───────────────────────────── identity, factor formats ─────────────────────────────
 
     [SkippableFact]

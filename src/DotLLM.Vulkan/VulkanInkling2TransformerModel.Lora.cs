@@ -66,7 +66,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     private string TmpKey => Tmp16 ? "|t16" : "";
     private long TmpElemBytes => Tmp16 ? sizeof(ushort) : sizeof(float);
 
-    private static bool ParseTmpEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
+    internal static bool ParseTmpEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
         : v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? false
         : throw new ArgumentException($"DOTLLM_LORA_TMP='{v}' is not one of f32, bf16.");
     internal string? LoraMutSite { get; set; }
