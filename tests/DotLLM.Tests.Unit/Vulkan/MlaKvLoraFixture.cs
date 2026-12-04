@@ -57,7 +57,7 @@ internal static class MlaKvLoraFixture
         return center + scale * ((x / 4294967296.0f) * 2f - 1f);
     }
 
-    private static float[] Values(long n, int seed, float scale, float center = 0f)
+    internal static float[] Values(long n, int seed, float scale, float center = 0f)
     {
         var v = new float[n];
         for (long i = 0; i < n; i++) v[i] = Gen(i, seed, scale, center);
@@ -96,7 +96,7 @@ internal static class MlaKvLoraFixture
     }
 
     /// <summary>Per-layer base k_b [Nope, KvLora, Heads] and v_b [KvLora, VHead, Heads] values (Q8_0-representable when the shape is absorbed).</summary>
-    private static (float[] KB, float[] VB, byte[]? KBytes, byte[]? VBytes) KvB(MlaKvLoraShape s, int layer)
+    internal static (float[] KB, float[] VB, byte[]? KBytes, byte[]? VBytes) KvB(MlaKvLoraShape s, int layer)
     {
         float[] kb = Values((long)s.Nope * s.KvLora * s.Heads, 100 * (layer + 1) + 9, 0.1f);
         float[] vb = Values((long)s.KvLora * s.VHead * s.Heads, 100 * (layer + 1) + 10, 0.1f);

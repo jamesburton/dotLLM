@@ -24,8 +24,8 @@ public sealed class VulkanMlaKvLoraTests(ITestOutputHelper output)
     private const float AbsTol = 1e-3f;
     private const float RelTol = 5e-4f;
 
-    /// <summary>BF16 stage-1 intermediate of the absorbed kv_b chains (the default, DOTLLM_LORA_TMP): one BF16 rounding (2^-9 relative) of a rank-sized vector, scaled by how much the adapter moves the logits.</summary>
-    private const float Bf16TmpRelOfControl = 4e-3f;
+    // The BF16 stage-1 intermediate of the absorbed kv_b chains (the default, DOTLLM_LORA_TMP) is checked against a CPU emulation of that exact rounding
+    // (MlaKvLoraBf16TmpPredictionTests): the Vulkan BF16 arm may sit at most PredictionSlack x the predicted shift from the F32 arm (and from the CPU / merged references).
 
     public static IEnumerable<object[]> Cases()
     {
@@ -84,12 +84,22 @@ public sealed class VulkanMlaKvLoraTests(ITestOutputHelper output)
         const int steps = 3;
         string basePath = MlaKvLoraFixture.Write(s);
         string mergedPath = MlaKvLoraFixture.Write(s, (sites, rank, alpha));
-        VulkanTransformerModel.MlaLoraHeadTmpBf16Override = tmp == "bf16";
+        bool bf = tmp == "bf16";
+        VulkanTransformerModel.MlaLoraHeadTmpBf16Override = bf;
         try
         {
             using var adapter = MlaKvLoraFixture.Adapter(sites, rank, alpha);
             long before = MlaAbsorbedKernelBase.TotalDispatches;
             float[] vk = Vk(basePath, spvDir, s, prefill, steps, adapter, out bool absorbed);
+            float predicted = 0f, vkF32Shift = 0f;
+            if (bf)
+            {
+                predicted = MlaKvLoraBf16TmpPredictionTests.Predict(rank, kvA, kvB, out _);
+                VulkanTransformerModel.MlaLoraHeadTmpBf16Override = false;
+                float[] vkF32 = Vk(basePath, spvDir, s, prefill, steps, adapter, out _);
+                VulkanTransformerModel.MlaLoraHeadTmpBf16Override = true;
+                vkF32Shift = MlaKvLoraFixture.MaxAbsDiff(vkF32, vk);
+            }
             Assert.Equal(s.Q8KvB, absorbed);   // the absorbed fixture really takes the absorbed path, the expanded one the legacy one
             if (absorbed) Assert.True(MlaAbsorbedKernelBase.TotalDispatches > before, "the absorbed MLA kernels did not run");
             float[] cpuAdapter = MlaKvLoraFixture.CpuStream(basePath, s, prefill, steps, adapter);
@@ -97,10 +107,11 @@ public sealed class VulkanMlaKvLoraTests(ITestOutputHelper output)
             float[] cpuMerged = MlaKvLoraFixture.CpuStream(mergedPath, s, prefill, steps, null);
 
             float control = MlaKvLoraFixture.MaxAbsDiff(cpuBase, cpuAdapter);
-            float extra = tmp == "bf16" ? Bf16TmpRelOfControl * control : 0f;
+            float extra = MlaKvLoraBf16TmpPredictionTests.PredictionSlack * predicted;
             bool okCpu = Close(cpuAdapter, vk, extra, out float errCpu);
             bool okMerged = Close(cpuMerged, vk, extra, out float errMerged);
-            output.WriteLine($"{shapeName} rank={rank} kvA={kvA} kvB={kvB} tmp={tmp} absorbed={absorbed}: control={control:E3} vulkan-vs-cpu-adapter={errCpu:E3} vulkan-vs-cpu-merged={errMerged:E3}");
+            output.WriteLine($"{shapeName} rank={rank} kvA={kvA} kvB={kvB} tmp={tmp} absorbed={absorbed}: control={control:E3} vulkan-vs-cpu-adapter={errCpu:E3} vulkan-vs-cpu-merged={errMerged:E3} predicted-bf16-shift={predicted:E3} vulkan-bf16-vs-f32-shift={vkF32Shift:E3}");
+            if (bf) Assert.True(vkF32Shift <= MlaKvLoraBf16TmpPredictionTests.PredictionSlack * predicted + AbsTol, $"the BF16-intermediate arm moved by {vkF32Shift:E3} vs the F32 arm; the CPU emulation of the rounding predicts {predicted:E3}");
             Assert.True(control > MlaKvLoraFixture.ControlFloor, $"adapter did not move the CPU outputs ({control:E3})");
             Assert.True(okCpu, $"Vulkan differs from the CPU adapter run by {errCpu:E3} (control {control:E3})");
             Assert.True(okMerged, $"Vulkan differs from the adapter merged into F32 weights by {errMerged:E3} (control {control:E3})");
