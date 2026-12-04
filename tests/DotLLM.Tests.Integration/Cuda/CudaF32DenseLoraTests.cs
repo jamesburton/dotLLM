@@ -208,7 +208,7 @@ public sealed unsafe class CudaF32DenseLoraTests
             for (int t = 0; t < cpuBase.Length; t++) cpuVsMerged = MathF.Max(cpuVsMerged, MaxDiff(cpuAd[t], cpuMerged[t]));
             Assert.True(effect > MinEffect, $"{n}: the adapter must move the logits visibly (effect {effect:E3}); a weak fixture cannot tell right from wrong");
 
-            float[][] cuda = CudaRows(basePath, adapter, m => m.LoraTmpBf16DenseOverride = tmpBf16);
+            float[][] cuda = CudaRows(basePath, adapter, m => m.LoraTmpBf16DenseOverride = tmpBf16 ?? false);   // the default arms pin the F32 tmp (the bound below is the F32 one); the BF16 arm opts in
             float vsAdapter = WorstVsCpu(cuda, cpuAd), vsMerged = WorstVsCpu(cuda, cpuMerged);
             // The bf16 stage-1 tmp rounds the rank-sized sum to 2^-9 relative: a larger fraction of the effect than the F32 arm.
             float mag = cpuAd.Max(r => r.Max(MathF.Abs));   // the F16 logits head and F16 KV store scale with the logit magnitude
@@ -333,6 +333,7 @@ public sealed unsafe class CudaF32DenseLoraTests
 /// CPU-only half of <see cref="CudaF32DenseLoraTests"/> (runs on every host): the fixtures must be able to tell right from wrong. The CPU model under the adapter must agree with the CPU model
 /// of the adapter merged into the F32 weights (so the oracles are the same function), and the adapter must move the logits by more than <see cref="CudaF32DenseLoraTests.MinEffect"/>.
 /// </summary>
+[Collection(GpuCollection.Name)]   // CPU-only, but the GPU-collection guard (#483) keys on the Cuda namespace
 public sealed class CudaF32DenseLoraCpuOracleTests
 {
     private readonly ITestOutputHelper _out;
