@@ -736,6 +736,25 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
         }
     }
 
+    /// <summary>
+    /// Disposes and drops every upload whose adapter is <paramref name="root"/> or a view of it (<see cref="LoraAdapterIdentity.Root"/>: a pipeline stage's
+    /// <see cref="LayerWindowLoraAdapter"/>, a <see cref="ScaledLoraAdapter"/>), in every format / packing (#2143). A by-reference removal would miss the views, so a split
+    /// model would keep every released adapter's uploads until it is unloaded. Call on the owning model's forward thread, then invalidate its descriptor caches.
+    /// </summary>
+    /// <param name="root">The released adapter.</param>
+    /// <returns>The number of uploads dropped.</returns>
+    public int RemoveRoot(ILoraAdapter root)
+    {
+        int removed = 0;
+        lock (_uploadLock)
+        {
+            foreach (var key in _entries.Keys.Where(k => ReferenceEquals(LoraAdapterIdentity.Root(k.Item1), root)).ToArray())
+                if (_entries.TryRemove(key, out var upload)) { upload.Upload.Dispose(); removed++; }
+        }
+        if (removed > 0) Epoch++;   // cached descriptor sets may name the freed buffers
+        return removed;
+    }
+
     private void Touch((ILoraAdapter, VulkanLoraAdapter.FactorFormat, VulkanLoraAdapter.SiteContract) key, VulkanLoraAdapter upload)
         => _entries[key] = (upload, Interlocked.Increment(ref _clock));
 
