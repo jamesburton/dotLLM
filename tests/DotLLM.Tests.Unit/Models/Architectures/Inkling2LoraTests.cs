@@ -65,7 +65,7 @@ public sealed class Inkling2LoraTests : IDisposable
     }
 
     // The adapter's effect on the logits must dwarf the merged-vs-runtime difference, or the oracle cannot fail.
-    private const float Tol = 2e-3f, MinEffect = 0.05f;
+    private const float Tol = 2e-3f, MinEffect = 10 * Tol;   // the effect must be 10x the parity bound (k_conv_proj moves the logits by 0.043 with the width-192 experts)
 
     private static bool IsExpertGroup(string proj, string kind) => proj.StartsWith("mlp.experts.", StringComparison.Ordinal) && proj.EndsWith(kind, StringComparison.Ordinal);
 
@@ -150,6 +150,37 @@ public sealed class Inkling2LoraTests : IDisposable
         var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(dora));
         Assert.Contains("DoRA", ex.Message);
         Assert.Contains("DoRA", Assert.Throws<LoraNotSupportedException>(() => Run(model, Prompt, dora)).Message);
+    }
+
+    /// <summary>
+    /// The NVFP4 arm of the grid fixture: the written NVFP4 expert banks decode (llama.cpp's <c>dequantize_row_nvfp4</c> port) bit-exactly to the fixture's F32 values, before and
+    /// after merging an all-expert grid adapter, and a merged value off the E2M1 integers is caught by the self-check.
+    /// </summary>
+    [Fact]
+    public unsafe void Nvfp4GridFixture_EncodesTheBanksExactly_BeforeAndAfterTheMerge()
+    {
+        using var fx = new Inkling2LoraFixture(nvfp4Experts: true);
+        using var adapter = fx.BuildGridAdapter("x", Inkling2LoraFixture.AllSites(), 5);
+        using var mfx = new Inkling2LoraFixture(nvfp4Experts: true);
+        mfx.Merge(adapter);
+        mfx.AssertMergedIsExact();
+        foreach (var f in new[] { fx, mfx })
+        {
+            using var file = GgufFile.Open(f.WriteGguf(q8: true));
+            int banks = 0;
+            foreach (var t in file.Tensors.Where(t => t.Name.EndsWith("_exps.weight", StringComparison.Ordinal)))
+            {
+                Assert.Equal(QuantizationType.NVFP4, t.QuantizationType);
+                float[] want = f.Tensors[t.Name].Data, got = new float[want.Length];
+                DotLLM.Cpu.Kernels.Dequantize.ToFloat32(file.DataBasePointer + (nint)t.DataOffset, want.Length, QuantizationType.NVFP4, got);
+                Assert.True(want.AsSpan().SequenceEqual(got), $"{t.Name} does not decode to the fixture values");
+                banks++;
+            }
+            Assert.Equal(2 * Inkling2LoraFixture.NumLayers, banks);
+        }
+        Assert.NotEqual(fx.Tensors["blk.3.ffn_down_exps.weight"].Data, mfx.Tensors["blk.3.ffn_down_exps.weight"].Data);
+        mfx.Tensors["blk.0.ffn_down_exps.weight"].Data[0] = 5 * MathF.ScaleB(1f, -4);   // 5 steps: not an E2M1 integer
+        Assert.Throws<InvalidOperationException>(mfx.AssertMergedIsExact);
     }
 
     [Fact]

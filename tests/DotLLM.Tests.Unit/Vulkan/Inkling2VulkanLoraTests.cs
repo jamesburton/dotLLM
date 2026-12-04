@@ -71,9 +71,9 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         return vk;
     }
 
-    private Inkling2LoraFixture Fx(bool grid = true, bool q8Exact = false)
+    private Inkling2LoraFixture Fx(bool grid = true, bool q8Exact = false, bool nvfp4 = false)
     {
-        var fx = new Inkling2LoraFixture(q8Exact: q8Exact, grid: grid);
+        var fx = new Inkling2LoraFixture(q8Exact: q8Exact, grid: grid, nvfp4Experts: nvfp4);
         _owned.Add(fx);
         return fx;
     }
@@ -136,9 +136,12 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     }
 
     /// <summary>The merged-weights oracle: a fresh grid fixture with the adapter merged (proved exact in the Vulkan storage), run without an adapter.</summary>
-    private Out Merged(ILoraAdapter adapter, Inkling2VulkanOptions opt, IReadOnlyList<ImageSpan>? images = null)
+    /// <summary>A fresh fixture with the same options as <paramref name="like"/> (the merged oracle's own weights).</summary>
+    private Inkling2LoraFixture FxLike(Inkling2LoraFixture like) => Fx(like.Grid, like.Q8Exact, like.Nvfp4Experts);
+
+    private Out Merged(Inkling2LoraFixture like, ILoraAdapter adapter, Inkling2VulkanOptions opt, IReadOnlyList<ImageSpan>? images = null)
     {
-        var mfx = Fx();
+        var mfx = FxLike(like);
         mfx.Merge(adapter);
         mfx.AssertMergedIsExact();
         return VkRun(Vk(mfx, opt), null, images);
@@ -151,7 +154,7 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         var opt = Opt(act, chunk);
         var m = model ?? Vk(fx, opt);
         m.LoraTmpBf16Override = tmpBf16;
-        Out b = VkRun(m, null, images), h = VkRun(m, adapter, images), o = Merged(adapter, opt, images);
+        Out b = VkRun(m, null, images), h = VkRun(m, adapter, images), o = Merged(fx, adapter, opt, images);
         AssertSameSelections(o, h, what);
         float effect = MaxAbs(o.Logits, b.Logits), err = MaxAbs(o.Logits, h.Logits), bound = Floor + FracOf(act) * effect;
         _output.WriteLine($"{what}: effect {effect:G4}, hook vs merged {err:G3} ({err / effect:P2} of the effect), bound {bound:G3}");
@@ -268,7 +271,7 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         Traced b = VkTraced(m, null, images);
         configure?.Invoke(m);
         Traced h = VkTraced(m, adapter, images);
-        var mfx = Fx();
+        var mfx = FxLike(fx);
         mfx.Merge(adapter);
         mfx.AssertMergedIsExact();
         Traced o = VkTraced(Vk(mfx, opt), null, images);
@@ -534,7 +537,7 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         }
         var m = Vk(fx, opt);
         Out b = Decode(m, null), h = Decode(m, adapter);
-        var mfx = Fx();
+        var mfx = FxLike(fx);
         mfx.Merge(adapter);
         mfx.AssertMergedIsExact();
         Out o = Decode(Vk(mfx, opt), null);
@@ -543,6 +546,58 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         _output.WriteLine($"token-by-token decode: effect {effect:G4}, hook vs merged {err:G3} ({err / effect:P2}), bound {bound:G3}");
         Assert.True(effect > MinEffect);
         Assert.True(err <= bound, $"decode: the hook differs from the merged weights by {err} (effect {effect}); bound {bound}");
+    }
+
+    // ───────────────────────────── NVFP4 expert banks (the production format of Inkling-2-Mini) ─────────────────────────────
+
+    public static IEnumerable<object[]> Nvfp4SiteCases()
+    {
+        foreach (var act in new[] { Inkling2ActFormat.F32, Inkling2ActFormat.F16, Inkling2ActFormat.Bf16 })
+            foreach (int layer in new[] { 0, 3 })
+                foreach (string s in new[] { "experts:gate_proj", "experts:up_proj", "experts:down_proj" })
+                    yield return [layer, s, act];
+    }
+
+    /// <summary>The NVFP4 LoRA shader variants (gate / up and down), per expert kind and layer, hook vs merged per trace: the merged NVFP4 bank is exact (see <see cref="Inkling2LoraFixture.Nvfp4Experts"/>).</summary>
+    [SkippableTheory]
+    [MemberData(nameof(Nvfp4SiteCases))]
+    public void Nvfp4Experts_SingleSite_MatchTheMergedWeights(int layer, string site, Inkling2ActFormat act)
+    {
+        var fx = Fx(nvfp4: true);
+        using var adapter = SiteAdapter(fx, layer, site);
+        PerTrace(fx, adapter, layer, false, act, $"NVFP4 {act} layer {layer} {site}");
+    }
+
+    [SkippableFact]
+    public void Nvfp4Experts_AllSites_MatchTheMergedWeights_ThroughTheNvfp4Kernels()
+    {
+        var fx = Fx(nvfp4: true);
+        using var adapter = SeparatedGrid("all", Inkling2LoraFixture.AllSites(), 5, nvfp4: true);
+        var m = Vk(fx, Opt(Inkling2ActFormat.F32));
+        HookVsMerged(fx, adapter, Inkling2ActFormat.F32, "NVFP4 experts, all sites", model: m);
+        Assert.Contains(m.KernelKeysForTests, k => k.StartsWith("moeuplora|nvfp4|1", StringComparison.Ordinal));
+        Assert.Contains(m.KernelKeysForTests, k => k.StartsWith("moedownlora|nvfp4|1", StringComparison.Ordinal));
+    }
+
+    public static IEnumerable<object[]> Nvfp4Mutants() =>
+    [
+        ["SwapGateUp", "experts:gate_proj"], ["DeltaBeforeExpertScale", "experts:gate_proj"], ["DeltaBeforeExpertScale", "experts:down_proj"],
+        ["DownDeltaAfterRoutingWeight", "experts:down_proj"], ["SkipSite", "experts:up_proj"],
+    ];
+
+    [SkippableTheory]
+    [MemberData(nameof(Nvfp4Mutants))]
+    public void Nvfp4Mutant_FailsThePerSiteOracle(string mutantName, string site)
+    {
+        const int layer = 3;
+        var fx = Fx(nvfp4: true);
+        using var adapter = SiteAdapter(fx, layer, site);
+        string? mutSite = mutantName == "SkipSite" ? "mlp.experts.*." + site["experts:".Length..] : null;
+        var v = MeasureTrace(fx, adapter, layer, false, Inkling2ActFormat.F32,
+            configure: m => { m.LoraMut = Enum.Parse<VulkanInkling2TransformerModel.LoraMutantVk>(mutantName); m.LoraMutSite = mutSite; });
+        string? why = v.Failure(margin: 4);
+        _output.WriteLine($"NVFP4 {mutantName} on layer {layer} {site}: {why ?? "SURVIVED"} (err {v.Err:E2}, bound {v.Bound:E2}, {v.Err / v.Bound:F1}x)");
+        Assert.True(why is not null, $"NVFP4 {mutantName} survived the per-site oracle");
     }
 
     [Fact]
@@ -616,7 +671,7 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         using var adapter = SeparatedGrid("img", Inkling2LoraFixture.AllSites(), 5);
         var m = Vk(fx, Opt(act, 5));
         var (effect, _, bound) = HookVsMerged(fx, adapter, act, $"{act} act, image + LoRA", chunk: 5, images: spans, model: m);
-        Out o = Merged(adapter, Opt(act, 5), spans);
+        Out o = Merged(fx, adapter, Opt(act, 5), spans);
         m.LoraMut = VulkanInkling2TransformerModel.LoraMutantVk.DropOnImages;
         Out dropped = VkRun(m, adapter, spans);
         m.LoraMut = VulkanInkling2TransformerModel.LoraMutantVk.None;
@@ -665,16 +720,16 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     }
 
     /// <summary>The first grid adapter (seed 13 up) whose merged model routes every token with a top-k margin above <see cref="SeparatedMargin"/>.</summary>
-    private LoraAdapter SeparatedGrid(string name, IEnumerable<(int, string)> sites, int rank, int minRank = 0)
+    private LoraAdapter SeparatedGrid(string name, IEnumerable<(int, string)> sites, int rank, int minRank = 0, bool nvfp4 = false)
     {
         var list = sites.ToList();
-        var gen = Fx();
+        var gen = Fx(nvfp4: nvfp4);
         for (int seed = 13; seed < 64; seed++)
         {
             float margin;
             using (var probe = gen.BuildGridAdapter(name, list, rank, seed, minRank: minRank))
             {
-                var mfx = Fx();
+                var mfx = FxLike(gen);
                 mfx.Merge(probe);
                 margin = CpuMinMargin(mfx, null);
             }

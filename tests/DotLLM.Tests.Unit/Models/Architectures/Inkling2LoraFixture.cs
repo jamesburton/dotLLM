@@ -10,7 +10,7 @@ namespace DotLLM.Tests.Unit.Models.Architectures;
 /// <summary>
 /// Synthetic Inkling 2 (<c>inkling2_loop</c>) GGUF for the runtime-LoRA suites (#2143), shared by the CPU and Vulkan tests. Geometry (every dimension the model contracts on is distinct, so a swapped
 /// in/out dim or a wrong site shape cannot hide in a square matrix): hidden 64, 3 query heads x 128 = 384 against 1 K/V head x 128, 16 relative lanes (48 relative logits), 4 conv taps, 4 experts of
-/// width 96 (top-2), controller rank 8, vocabulary 14 (padded 16). Six layers in blocks of two, the loop core is layers 2..3 with two passes: layers 0, 2, 4 are local and 1, 3, 5 are global, so there
+/// width 192 (top-2; a multiple of 64 so the down bank can be NVFP4), controller rank 8, vocabulary 14 (padded 16). Six layers in blocks of two, the loop core is layers 2..3 with two passes: layers 0, 2, 4 are local and 1, 3, 5 are global, so there
 /// are two layers of each kind (a wrong-layer bug cannot hide as "skip") and both kinds sit inside and outside the looped core (a slot-keyed or first-pass-only bug shows from the second pass).
 /// The head geometry (128 x 3 per K/V head, 16 relative lanes, 4 taps) is the one the Vulkan kernels are written for, so the same fixture runs on both backends.
 /// <para>
@@ -20,7 +20,7 @@ namespace DotLLM.Tests.Unit.Models.Architectures;
 /// </summary>
 internal sealed unsafe class Inkling2LoraFixture : IDisposable
 {
-    public const int Hidden = 64, NumHeads = 3, NumKvHeads = 1, HeadDim = 128, RelLen = 16, Taps = 4, Experts = 4, TopK = 2, ExpertFf = 96;
+    public const int Hidden = 64, NumHeads = 3, NumKvHeads = 1, HeadDim = 128, RelLen = 16, Taps = 4, Experts = 4, TopK = 2, ExpertFf = 192;
     public const int Vocab = 14, PaddedVocab = 16, NumLayers = 6, Block = 2, LoopStart = 2, LoopEnd = 4, Passes = 2, GateRank = 8, Window = 8, Extent = 16;
     public const int QW = NumHeads * HeadDim, KvW = NumKvHeads * HeadDim;
     public static readonly bool[] Local = [true, false, true, false, true, false];
@@ -33,9 +33,11 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
     /// <summary>The per-expert scales of the two banks (the NVFP4 contract, here on F32 banks): index <c>[layer][expert]</c>; the oracle divides the merged delta by them.</summary>
     public readonly float[][] GateUpScale = new float[NumLayers][], DownScale = new float[NumLayers][];
 
-    public Inkling2LoraFixture(int seed = 7, bool q8Exact = false, bool grid = false)
+    public Inkling2LoraFixture(int seed = 7, bool q8Exact = false, bool grid = false, bool nvfp4Experts = false)
     {
         Seed = seed;
+        Nvfp4Experts = nvfp4Experts;
+        grid |= nvfp4Experts;
         Q8Exact = q8Exact || grid;
         Grid = grid;
         Build();
@@ -44,6 +46,41 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
     }
 
     public int Seed { get; }
+
+    /// <summary>
+    /// NVFP4 arm (implies grid mode): the routed-expert banks are written NVFP4 (Inkling-2-Mini's production format) instead of Q8_0. Every bank element is <c>k * 2^-4</c> with
+    /// <c>|k| &lt;= 2</c> and every NVFP4 sub-block scale is exactly <c>2^-4</c>; a grid adapter puts one <c>+-1</c> step per element on an expert site (two after a 0.5 expert scale), so
+    /// the merged values are integers in <c>[-4, 4]</c> steps, all of them E2M1 codes: NVFP4 stores the merged bank exactly too (<see cref="AssertMergedIsExact"/>).
+    /// </summary>
+    public bool Nvfp4Experts { get; }
+
+    private const int Nvfp4Exp = 4;
+
+    /// <summary>True when <paramref name="name"/> is stored Q8_0 in the quantized GGUF (the expert banks are NVFP4 in the NVFP4 arm).</summary>
+    private bool IsQ8(string name) => QuantizesToQ8(name) && !(Nvfp4Experts && IsExpertBank(name));
+
+    private static bool IsExpertBank(string name) => name.EndsWith("_exps.weight", StringComparison.Ordinal);
+
+    /// <summary>E2M1 code of the integer <paramref name="k"/> in <c>[-4, 4]</c> (0, 1, 2, 3, 4 = codes 0, 2, 4, 5, 6; bit 3 is the sign).</summary>
+    private static byte E2M1(int k) => (byte)((k < 0 ? 8 : 0) | Math.Abs(k) switch { 0 => 0, 1 => 2, 2 => 4, 3 => 5, 4 => 6, _ => throw new ArgumentOutOfRangeException(nameof(k), k, "not an exact E2M1 integer") });
+
+    /// <summary>NVFP4 blocks of an all-integer-step tensor (every sub-block scale <c>2^-4</c>, UE4M3 byte 0x18; element order as llama.cpp's <c>block_nvfp4</c>).</summary>
+    private static byte[] EncodeNvfp4(float[] data)
+    {
+        float step = MathF.ScaleB(1f, -Nvfp4Exp);
+        var b = new byte[data.Length / 64 * 36];
+        for (int blk = 0; blk < data.Length / 64; blk++)
+            for (int sb = 0; sb < 4; sb++)
+            {
+                b[blk * 36 + sb] = (7 - Nvfp4Exp) << 3;
+                for (int j = 0; j < 8; j++)
+                {
+                    int lo = (int)(data[blk * 64 + 16 * sb + j] / step), hi = (int)(data[blk * 64 + 16 * sb + 8 + j] / step);
+                    b[blk * 36 + 4 + 8 * sb + j] = (byte)(E2M1(lo) | (E2M1(hi) << 4));
+                }
+            }
+        return b;
+    }
 
     // ───────────────────────────── grid mode: a merged-weights oracle that survives Q8_0 / BF16 storage ─────────────────────────────
 
@@ -72,9 +109,16 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
     {
         foreach (var name in Tensors.Keys.ToList())
         {
-            bool q8 = QuantizesToQ8(name), bf = IsControllerOrRouter(name);
-            if (!q8 && !bf) continue;
             var (dims, data) = Tensors[name];
+            if (Nvfp4Experts && IsExpertBank(name))
+            {
+                GridExp[name] = Nvfp4Exp;
+                var r4 = new Random((int)StableSeed(Seed, name, 98));
+                Tensors[name] = (dims, data.Select(_ => r4.Next(-2, 3) * MathF.ScaleB(1f, -Nvfp4Exp)).ToArray());
+                continue;
+            }
+            bool q8 = IsQ8(name), bf = IsControllerOrRouter(name);
+            if (!q8 && !bf) continue;
             float max = data.Max(MathF.Abs);
             int kMax = q8 ? 50 : 200;
             int e = (int)Math.Ceiling(-Math.Log2(max / kMax));   // step <= max / kMax: the snapped values use most of the range
@@ -110,7 +154,7 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
             div = kind == "down_proj" ? DownScale[layer][e] : GateUpScale[layer][e];
         }
         else tensor = TensorOf(layer, proj);
-        return (tensor, GridExp[tensor], div, QuantizesToQ8(tensor));
+        return (tensor, GridExp[tensor], div, IsQ8(tensor));
     }
 
     /// <summary>
@@ -126,7 +170,9 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
         foreach (var (layer, proj) in sites)
         {
             var (inDim, outDim) = DimsOf(layer, proj);
-            var (_, exp, _, q8) = GridSite(layer, proj);
+            var (tensor, exp, _, q8) = GridSite(layer, proj);
+            int nnz = nnzPerRow, g = gain;
+            if (Nvfp4Experts && IsExpertBank(tensor)) { nnz = 1; g = 1; }   // one +-1 step per element: the merged bank stays on the E2M1 integers
             int pb = (exp + scaleLog2) / 2, pa = exp + scaleLog2 - pb;
             float av = MathF.ScaleB(1f, -pa), bv = MathF.ScaleB(1f, -pb);
             var rng = new Random((int)StableSeed(seed, proj, layer));
@@ -142,8 +188,8 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
             for (int o = 0; o < outDim; o++)
             {
                 var allowed = Enumerable.Range(minRank, rank - minRank).Where(r => !q8 || (r & 1) != (o & 1)).ToList();
-                foreach (int r in allowed.OrderBy(_ => rng.Next()).Take(Math.Min(nnzPerRow, allowed.Count)))
-                    ((float*)a)[o * rank + r] = (rng.Next(2) == 0 ? -1 : 1) * rng.Next(1, gain + 1) * av;
+                foreach (int r in allowed.OrderBy(_ => rng.Next()).Take(Math.Min(nnz, allowed.Count)))
+                    ((float*)a)[o * rank + r] = (rng.Next(2) == 0 ? -1 : 1) * rng.Next(1, g + 1) * av;
             }
             adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inDim, outDim));
         }
@@ -158,7 +204,16 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
     {
         foreach (var (name, (_, data)) in Tensors)
         {
-            if (QuantizesToQ8(name))
+            if (Nvfp4Experts && IsExpertBank(name))
+            {
+                float step = MathF.ScaleB(1f, -Nvfp4Exp);
+                for (int i = 0; i < data.Length; i++)
+                {
+                    float k = data[i] / step;
+                    if (k != MathF.Round(k) || Math.Abs(k) > 4) throw new InvalidOperationException($"{name}[{i}] = {k} steps is not an exact NVFP4 E2M1 integer: the grid oracle would be noisy");
+                }
+            }
+            else if (IsQ8(name))
             {
                 byte[] q = Quantize.FromFloat32(data, data.Length, QuantizationType.Q8_0);
                 var back = new float[data.Length];
@@ -186,7 +241,7 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
     {
         foreach (var name in Tensors.Keys.ToList())
         {
-            if (!QuantizesToQ8(name)) continue;
+            if (!IsQ8(name)) continue;
             var (dims, data) = Tensors[name];
             byte[] q = Quantize.FromFloat32(data, data.Length, QuantizationType.Q8_0);
             var back = new float[data.Length];
@@ -394,7 +449,7 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
     /// <summary>A deep copy (so an oracle can merge into its own weights).</summary>
     public Inkling2LoraFixture Clone()
     {
-        var c = new Inkling2LoraFixture(Seed, Q8Exact, Grid);   // same seed and options: identical weights, no shared arrays
+        var c = new Inkling2LoraFixture(Seed, Q8Exact, Grid, Nvfp4Experts);   // same seed and options: identical weights, no shared arrays
         return c;
     }
 
@@ -431,7 +486,9 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
         w.AddBool($"{a}.loop.varying", false);
         foreach (var (name, (dims, data)) in Tensors)
         {
-            if (q8 && QuantizesToQ8(name))
+            if (q8 && Nvfp4Experts && IsExpertBank(name))
+                w.AddTensor(name, dims, (uint)QuantizationType.NVFP4, EncodeNvfp4(data));
+            else if (q8 && IsQ8(name))
             {
                 byte[] q = Quantize.FromFloat32(data, data.Length, QuantizationType.Q8_0);
                 w.AddTensor(name, dims, (uint)QuantizationType.Q8_0, q);

@@ -188,6 +188,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     private readonly int _H, _vocab, _nh, _nkv, _hd, _nPhys, _chunk, _ff, _topk, _experts, _qW, _kvW, _relLen, _ringCap, _maxBlocks;
     private readonly float _eps;
     private readonly Dictionary<string, OlalaKernel> _kernels = new();
+
+    /// <summary>Test seam: the keys of every kernel built so far (proves which shader variants ran).</summary>
+    internal IReadOnlyCollection<string> KernelKeysForTests => _kernels.Keys;
     private readonly VulkanDevice.Buffer _dummy;
     private readonly List<VulkanDevice.Buffer> _owned = new();
     private readonly VulkanDevice.SubmitContext _submit;
