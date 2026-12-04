@@ -201,6 +201,11 @@ adapter cache on Vulkan, host memory on the CPU tail).
 - The CUDA dense-FP16 layer loops (pipeline stage, Vulkan+CUDA hybrid) share `CudaWindowLora`: staged copies are kept per window until the adapter is released (matched by
   `LoraAdapterIdentity.Root`, through window and scaled views) or VRAM runs short, when copies the current forward does not use are evicted; the per-request selection in
   a pipelined batch is a pointer flip, so the CUDA request in flight never loses its factors.
+- The Qwen3.5 GPU/CPU split's CUDA head stages one adapter at a time (F16, `CudaLoraWeightsF16`), admitted against free VRAM like `CudaWindowLora` (a shortfall is a
+  `DeviceMemoryAdmissionException`, a factor it cannot hold a `LoraNotSupportedException`); requests that interleave adapters re-stage on every switch (#2223).
+- **Releasing an adapter frees its device copies on every split host.** `LoraAdapterRegistry` calls `LoraAdapterLifetime.NotifyReleased` before it disposes an adapter;
+  a split host's `LoraLayerWindows` watches the ROOT of each adapter it admitted (the registry releases the root, never a view), and the host drains the notification at its
+  next admission into its release, which queues the free for each device's forward thread (CUDA staged windows, Vulkan uploads by root, the Qwen3.5 head's staged copy).
 
 ## PEFT loader: Gated-DeltaNet, shared-expert and routing tensors (#2143)
 

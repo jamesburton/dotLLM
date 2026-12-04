@@ -188,6 +188,14 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
     }
 
     /// <inheritdoc/>
+    /// <remarks>#2143: hands each adapter the registry released (watched by root when it was admitted) to this host's release, which queues the free of every device copy of
+    /// it (any view) for that device's forward thread; the copies go at the device's next adapter forward. Also runs at every admission. Thread-safe.</remarks>
+    public void DrainReleasedLoraAdapters()
+    {
+        if (LoraWindows.HasReleased) LoraWindows.DrainReleased(ReleaseAdapter);
+    }
+
+    /// <inheritdoc/>
     /// <remarks>
     /// Refuses an adapter site on either device that has no hook or a wrong shape, before any compute (neither half has run, so no state is half-advanced).
     /// Read-only and cached per adapter (a decode step pays one table lookup).
@@ -195,6 +203,7 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
     public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
     {
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(HybridQwen3HybridDenseTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
+        DrainReleasedLoraAdapters();   // #2143: adapters the registry released since (LoraAdapterLifetime); queues the frees only, so any thread
         if (LoraWindows.IsAdmitted(adapter)) return;   // the decode hot path: one table lookup
         LoraWindows.Admit(adapter, w =>
         {
@@ -202,6 +211,13 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
             _tailModel.ValidateTailAdapter(w[1]);
         });
     }
+
+    /// <summary>
+    /// Frees the GPU head's staged factors of <paramref name="adapter"/> (or any view of it) at the head's next adapter forward (#2143); the CPU tail reads the host
+    /// factors in place and holds no copy. Called through <see cref="DotLLM.Core.Lora.LoraLayerWindows.DrainReleased"/> when the registry releases the adapter. Any thread.
+    /// </summary>
+    /// <param name="adapter">The released adapter.</param>
+    internal void ReleaseAdapter(DotLLM.Core.Lora.ILoraAdapter adapter) => _headModel.ReleaseAdapter(adapter);
 
     /// <inheritdoc/>
     /// <remarks>Applies the adapter on both halves (see <see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?)"/>): GPU head layers with F16 factors staged on the device, CPU tail layers with the host factors.</remarks>

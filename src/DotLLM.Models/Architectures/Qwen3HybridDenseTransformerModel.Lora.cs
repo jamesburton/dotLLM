@@ -168,17 +168,18 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
                 throw new ArgumentException($"LoRA adapter '{adapter.Name}' targets layer {layer}; the model has {_layers.Length} layers.");
             var lw = _layers[layer];
             bool gdn = kinds[layer] == HybridLayerKind.GatedDeltaNet;
+            // A site whose layer block is absent (a kind table out of step with the layers) falls through to the typed refusal below, never a null dereference.
             (int inDim, int outDim) = proj switch
             {
-                "in_proj_qkv" when gdn => (lw.Gdn!.QkvInputDim, lw.Gdn.QkvOutputDim),
-                "in_proj_z" when gdn => (lw.Gdn!.GateInputDim, lw.Gdn.GateOutputDim),
-                "in_proj_a" when gdn => (lw.Gdn!.AlphaInputDim, lw.Gdn.AlphaOutputDim),
-                "in_proj_b" when gdn => (lw.Gdn!.BetaInputDim, lw.Gdn.BetaOutputDim),
-                "out_proj" when gdn => (lw.Gdn!.OutInputDim, lw.Gdn.OutOutputDim),
-                "q_proj" when !gdn => (lw.FullAttn!.QInputDim, lw.FullAttn.QOutputDim),
-                "k_proj" when !gdn => (lw.FullAttn!.KInputDim, lw.FullAttn.KOutputDim),
-                "v_proj" when !gdn => (lw.FullAttn!.VInputDim, lw.FullAttn.VOutputDim),
-                "o_proj" when !gdn => (lw.FullAttn!.OInputDim, lw.FullAttn.OOutputDim),
+                "in_proj_qkv" when gdn && lw.Gdn is not null => (lw.Gdn.QkvInputDim, lw.Gdn.QkvOutputDim),
+                "in_proj_z" when gdn && lw.Gdn is not null => (lw.Gdn.GateInputDim, lw.Gdn.GateOutputDim),
+                "in_proj_a" when gdn && lw.Gdn is not null => (lw.Gdn.AlphaInputDim, lw.Gdn.AlphaOutputDim),
+                "in_proj_b" when gdn && lw.Gdn is not null => (lw.Gdn.BetaInputDim, lw.Gdn.BetaOutputDim),
+                "out_proj" when gdn && lw.Gdn is not null => (lw.Gdn.OutInputDim, lw.Gdn.OutOutputDim),
+                "q_proj" when !gdn && lw.FullAttn is not null => (lw.FullAttn.QInputDim, lw.FullAttn.QOutputDim),
+                "k_proj" when !gdn && lw.FullAttn is not null => (lw.FullAttn.KInputDim, lw.FullAttn.KOutputDim),
+                "v_proj" when !gdn && lw.FullAttn is not null => (lw.FullAttn.VInputDim, lw.FullAttn.VOutputDim),
+                "o_proj" when !gdn && lw.FullAttn is not null => (lw.FullAttn.OInputDim, lw.FullAttn.OOutputDim),
                 "gate_proj" => (lw.GateInputDim, lw.GateOutputDim),
                 "up_proj" => (lw.UpInputDim, lw.UpOutputDim),
                 "down_proj" => (lw.DownInputDim, lw.DownOutputDim),

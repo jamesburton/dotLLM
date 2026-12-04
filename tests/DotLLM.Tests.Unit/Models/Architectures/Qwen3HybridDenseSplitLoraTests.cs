@@ -146,11 +146,16 @@ public sealed class Qwen3HybridDenseSplitLoraTests : IDisposable
 
         // Mutant: a window at offset 0 reads the head's factors as the tail's. Where the head's layer kinds differ from the tail's (split 1, 3) the shapes do not
         // fit and the tail refuses it; where they agree (split 2) it runs and must differ.
+        // The correct window is admitted at every split (a tail that read its layer kinds out of step with its layers refuses it here, with the typed message).
+        Assert.Null(Record.Exception(() => tail.ValidateTailAdapter(new LayerWindowLoraAdapter(global, split, Blocks - split))));
         var misOffset = new LayerWindowLoraAdapter(global, 0, Blocks - split);
         if (split % Interval == 0)
             Assert.True(MaxDiff(TailLogits(tail, cfg, misOffset), viaLocal) > 1e-3f, "a window at the wrong offset must be detected");
         else
-            Assert.ThrowsAny<NotSupportedException>(() => tail.ValidateTailAdapter(misOffset));
+        {
+            var ex = Assert.ThrowsAny<NotSupportedException>(() => tail.ValidateTailAdapter(misOffset));
+            Assert.Contains("is not an adaptable site on layer", ex.Message);   // the typed refusal, not a null dereference of the missing layer block
+        }
     }
 
     /// <summary>An adapter site that does not exist on the tail's layer kind is refused by the tail's validator before any compute.</summary>
@@ -172,8 +177,48 @@ public sealed class Qwen3HybridDenseSplitLoraTests : IDisposable
             nint b = LoraAdapter.AllocAligned(cfg.HiddenSize), a = LoraAdapter.AllocAligned(cfg.HiddenSize);
             bad.AddLayerWeights(split, wrongSite, new LoraLayerWeights(a, b, cfg.HiddenSize, cfg.HiddenSize));
         }
-        Assert.ThrowsAny<NotSupportedException>(() => tail.ValidateTailAdapter(new LayerWindowLoraAdapter(bad, split, Blocks - split)));
+        var ex = Assert.ThrowsAny<NotSupportedException>(() => tail.ValidateTailAdapter(new LayerWindowLoraAdapter(bad, split, Blocks - split)));
+        Assert.Contains($"'{wrongSite}' is not an adaptable site on layer 0", ex.Message);
         tail.ValidateTailAdapter(new LayerWindowLoraAdapter(good, split, Blocks - split));   // control: the good one passes
+    }
+
+    /// <summary>Counts <see cref="ILoraAdapter.EnumerateWeights"/> calls (the walk that validation does and a step must not).</summary>
+    private sealed class CountingAdapter(ILoraAdapter inner) : ILoraAdapter
+    {
+        public int Enumerations;
+        public string Name => inner.Name;
+        public int Rank => inner.Rank;
+        public float Alpha => inner.Alpha;
+        public IReadOnlyList<string> TargetModules => inner.TargetModules;
+        public LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, LoraRegion region = LoraRegion.Any) => inner.GetLayerWeights(layerIndex, projName, region);
+        public bool IsCompatible(ModelConfig baseConfig) => inner.IsCompatible(baseConfig);
+        public IReadOnlyList<(int Layer, string Proj, LoraRegion Region, LoraLayerWeights Weights)>? EnumerateWeights() { Enumerations++; return inner.EnumerateWeights(); }
+        public void Dispose() { }
+    }
+
+    /// <summary>
+    /// The tail forward does not re-validate (the split host's admission is cached per adapter): steps of interleaved requests with different adapters never walk an
+    /// adapter's sites (#2152 delta review; the tail's single-slot memo used to re-walk, and allocate, on every switch).
+    /// </summary>
+    [Fact]
+    public void TailForward_UnderInterleavedAdapters_DoesNotReWalkTheAdapter()
+    {
+        var (gguf, cfg) = Open(); using var _ = gguf;
+        using var tail = Qwen3HybridDenseTransformerModel.LoadTailFromGguf(gguf, cfg, Split, ThreadingConfig.SingleThreaded);
+        using var a = Build(cfg, 0, Blocks, 0, seed: 3);
+        using var b = Build(cfg, 0, Blocks, 0, seed: 5);
+        var ca = new CountingAdapter(a);
+        var cb = new CountingAdapter(b);
+        var wa = new LayerWindowLoraAdapter(ca, Split, Blocks - Split);
+        var wb = new LayerWindowLoraAdapter(cb, Split, Blocks - Split);
+        tail.ValidateTailAdapter(wa);   // admission (the split host does this once per adapter)
+        tail.ValidateTailAdapter(wb);
+        int admittedA = ca.Enumerations, admittedB = cb.Enumerations;
+        float[] la = TailLogits(tail, cfg, wa), lb = TailLogits(tail, cfg, wb);
+        for (int i = 0; i < 3; i++) { TailLogits(tail, cfg, wa); TailLogits(tail, cfg, wb); }
+        Assert.Equal(admittedA, ca.Enumerations);
+        Assert.Equal(admittedB, cb.Enumerations);
+        Assert.True(MaxDiff(la, lb) > 1e-3f, "the two adapters must act differently");   // control: both were applied
     }
 
     private static unsafe LoraAdapter OneSite(int layer, bool dora = false)

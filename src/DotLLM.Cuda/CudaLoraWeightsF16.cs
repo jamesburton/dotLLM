@@ -44,6 +44,19 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
         a = b = 0; inputDim = outputDim = 0; return false;
     }
 
+    /// <summary>Device bytes <see cref="Stage"/> allocates for <paramref name="adapter"/> (the resident F16 factors; non-F16 factors are converted in host memory, so there is no device scratch).</summary>
+    /// <param name="adapter">The adapter.</param>
+    /// <param name="include">The same site-name filter <see cref="Stage"/> is given.</param>
+    /// <returns>The bytes.</returns>
+    public static long EstimateDeviceBytes(ILoraAdapter adapter, Func<string, bool>? include = null)
+    {
+        ArgumentNullException.ThrowIfNull(adapter);
+        long rank = adapter.Rank, total = 0;
+        foreach (var (_, proj, _, w) in adapter.EnumerateWeights() ?? [])
+            if (include is null || include(proj)) total += ((long)w.OutputDim * rank + rank * w.InputDim) * sizeof(ushort);
+        return total;
+    }
+
     /// <summary>Uploads every site of <paramref name="adapter"/> (enumerated, so any projection name) to the device as F16.</summary>
     /// <param name="adapter">The adapter.</param>
     /// <param name="include">Optional site-name filter: only matching entries are uploaded (a host that applies the other sites through another path avoids staging them twice).</param>

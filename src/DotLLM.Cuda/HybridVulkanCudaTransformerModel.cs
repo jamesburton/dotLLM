@@ -363,10 +363,19 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     private readonly CudaWindowLora _lora = new();
 
     /// <inheritdoc/>
+    /// <remarks>#2143: hands each adapter the registry released (watched by root when it was admitted) to this host's release, which queues the free of every device copy of
+    /// it (any view) for that device's forward thread; the copies go at the device's next adapter forward. Also runs at every admission. Thread-safe.</remarks>
+    public void DrainReleasedLoraAdapters()
+    {
+        if (LoraWindows.HasReleased) LoraWindows.DrainReleased(ReleaseAdapter);
+    }
+
+    /// <inheritdoc/>
     /// <remarks>Read-only and cached per adapter: the Vulkan half's per-site check of its window and the CUDA half's sites, shapes and rank.</remarks>
     public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
     {
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(HybridVulkanCudaTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
+        DrainReleasedLoraAdapters();   // #2143: adapters the registry released since (LoraAdapterLifetime); queues the frees only, so any thread
         if (LoraWindows.IsAdmitted(adapter)) return;   // the decode hot path: one table lookup
         LoraWindows.Admit(adapter, w =>
         {

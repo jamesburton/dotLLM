@@ -10,7 +10,7 @@ namespace DotLLM.Core.Lora;
 /// <param name="inner">The full adapter (global layer indices).</param>
 /// <param name="first">First global layer of the window.</param>
 /// <param name="count">Number of layers in the window.</param>
-public sealed class LayerWindowLoraAdapter(ILoraAdapter inner, int first, int count) : ILoraAdapter
+public sealed class LayerWindowLoraAdapter(ILoraAdapter inner, int first, int count) : ILoraAdapterView
 {
     /// <summary>The wrapped full adapter.</summary>
     public ILoraAdapter Inner => inner;

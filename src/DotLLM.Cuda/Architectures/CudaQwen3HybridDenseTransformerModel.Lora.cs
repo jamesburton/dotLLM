@@ -30,30 +30,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         if (adapter is null) return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState);
         if (mtpState is not null)
             throw new NotSupportedException("CUDA Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
-        _context.MakeCurrent();
-        if (!_kernels.HasLoraDeltaF16)
-            throw new NotSupportedException("CUDA Qwen3.5 hybrid: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
-        // No ValidateLoraAdapter here: the split host admitted this window (ValidateHeadAdapter, cached per adapter), and the head's single-slot validation cache
-        // would re-walk the adapter on every step of interleaved requests with different adapters (#2152 review item 5).
-        if (!ReferenceEquals(_loraWeights?.Source, adapter))
-        {
-            // Stage first: if it throws (F16 range, dtype, OOM) the previous adapter's factors are still live and still the active ones.
-            var staged = CudaLoraWeightsF16.Stage(adapter);
-            var old = _loraWeights;
-            _loraWeights = staged;
-            DeviceAllocEpoch++;   // a graph captured ahead baked the old factor pointers
-            old?.Dispose();
-        }
-        long need = (long)tokenIds.Length * adapter.Rank;
-        long needBytes = need * (LoraTmpBf16 ? sizeof(ushort) : sizeof(float));
-        if (_loraTmp == 0 || _loraTmpBytes < needBytes)
-        {
-            if (_loraTmp != 0) CudaDriverApi.cuMemFree_v2(_loraTmp);
-            _loraTmp = 0; _loraTmpBytes = 0;   // freed: nothing may use the old pointer even if the allocation below fails
-            DeviceAllocEpoch++;                // a graph captured ahead baked the old tmp pointer
-            CudaDriverApi.cuMemAlloc_v2(out _loraTmp, (nuint)needBytes).ThrowOnError();
-            _loraTmpBytes = needBytes;
-        }
+        // The whole-model forward validates (single-slot memo); only the split host's head window skips it (ForwardHead, admitted by the host). 21434333f dropped this
+        // call here too, so a whole-model adapter forward ran unvalidated (#2152 delta review).
+        ValidateLoraAdapter(adapter);
+        StageLora(adapter, tokenIds.Length);
         _lora = adapter;
         try { return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState: null); }
         finally { _lora = null; }
@@ -75,17 +55,33 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     /// <summary>Validates the adapter against this model's layers (before any compute).</summary>
     internal void ValidateHeadAdapter(ILoraAdapter adapter) => ValidateLoraAdapter(adapter);
 
+    /// <summary>
+    /// Stages <paramref name="adapter"/>'s factors on this device (F16) and sizes the stage-1 tmp for <paramref name="rows"/> tokens, both admitted against free VRAM
+    /// (<see cref="CudaAdmission"/>, like <c>CudaWindowLora</c>): a shortfall is a <see cref="DotLLM.Core.Configuration.DeviceMemoryAdmissionException"/>, a factor dtype or
+    /// value the device cannot hold a <see cref="LoraNotSupportedException"/>. Nothing is allocated before admission, and on a refusal the previous adapter's factors stay
+    /// live. Steady state (same adapter, tmp large enough) checks nothing and allocates nothing.
+    /// </summary>
     private void StageLora(ILoraAdapter adapter, int rows)
     {
         _context.MakeCurrent();
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA Qwen3.5 hybrid: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
+        if (!_loraReleasedRoots.IsEmpty) DrainReleasedHeadLora();
         // No ValidateLoraAdapter here: the split host admitted this window (ValidateHeadAdapter, cached per adapter), and the head's single-slot validation cache
         // would re-walk the adapter on every step of interleaved requests with different adapters (#2152 review item 5).
         if (!ReferenceEquals(_loraWeights?.Source, adapter))
         {
-            // Stage first: if it throws the previous adapter's factors are still live.
-            var staged = CudaLoraWeightsF16.Stage(adapter);
+            // Admit, then stage: if either throws the previous adapter's factors are still live (they are freed only once the new ones exist, so they count as used).
+            CudaAdmission.EnsureFits($"LoRA adapter '{adapter.Name}' factors (F16, this device's layers)", CudaLoraWeightsF16.EstimateDeviceBytes(adapter),
+                remedies: "Use a lower-rank adapter, fewer adapted modules, or free GPU memory");
+            CudaLoraWeightsF16 staged;
+            try { staged = CudaLoraWeightsF16.Stage(adapter); }
+            catch (LoraNotSupportedException) { throw; }
+            catch (Exception ex) when (ex is NotSupportedException or ArgumentException)
+            {
+                // A factor dtype or value this device cannot hold (e.g. Q8_0 factors, an F16 overflow): typed, so the server answers 4xx, not 500.
+                throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' cannot be staged on this CUDA device: {ex.Message}");
+            }
             var old = _loraWeights;
             _loraWeights = staged;
             DeviceAllocEpoch++;   // a graph captured ahead baked the old factor pointers
@@ -94,11 +90,34 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         long needBytes = (long)rows * adapter.Rank * (LoraTmpBf16 ? sizeof(ushort) : sizeof(float));
         if (_loraTmp == 0 || _loraTmpBytes < needBytes)
         {
+            CudaAdmission.EnsureFits($"LoRA delta scratch for {rows} rows x rank {adapter.Rank}", needBytes, releasedBytes: _loraTmpBytes,
+                remedies: "Use a lower-rank adapter, a shorter prompt chunk, or free GPU memory");
             if (_loraTmp != 0) CudaDriverApi.cuMemFree_v2(_loraTmp);
-            _loraTmp = 0; _loraTmpBytes = 0;
-            DeviceAllocEpoch++;
+            _loraTmp = 0; _loraTmpBytes = 0;   // freed: nothing may use the old pointer even if the allocation below fails
+            DeviceAllocEpoch++;                // a graph captured ahead baked the old tmp pointer
             CudaDriverApi.cuMemAlloc_v2(out _loraTmp, (nuint)needBytes).ThrowOnError();
             _loraTmpBytes = needBytes;
+        }
+    }
+
+    // Adapters released by their owner (#2143), as roots: the staged factors of a view of one (the split host's head window) go with it. Drained on the forward thread.
+    private readonly System.Collections.Concurrent.ConcurrentQueue<ILoraAdapter> _loraReleasedRoots = new();
+
+    /// <summary>Queues the release of this head's staged factors when they belong to <paramref name="adapter"/> or a view of it; freed at the next adapter forward. Any thread.</summary>
+    /// <param name="adapter">The released adapter.</param>
+    internal void ReleaseAdapter(ILoraAdapter adapter) => _loraReleasedRoots.Enqueue(LoraAdapterIdentity.Root(adapter));
+
+    private void DrainReleasedHeadLora()
+    {
+        while (_loraReleasedRoots.TryDequeue(out var root))
+        {
+            if (_loraValidated is { } v && ReferenceEquals(LoraAdapterIdentity.Root(v), root)) _loraValidated = null;
+            if (_loraWeights is { } staged && ReferenceEquals(LoraAdapterIdentity.Root(staged.Source), root))
+            {
+                _loraWeights = null;
+                DeviceAllocEpoch++;   // a graph captured ahead baked these factor pointers
+                staged.Dispose();
+            }
         }
     }
 
@@ -129,15 +148,15 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
             bool gdn = kinds[layer] == HybridLayerKind.GatedDeltaNet;
             (int inDim, int outDim) = proj switch
             {
-                "in_proj_qkv" when gdn => (lw.Gdn!.Value.QkvInputDim, lw.Gdn.Value.QkvOutputDim),
-                "in_proj_z" when gdn => (lw.Gdn!.Value.GateInputDim, lw.Gdn.Value.GateOutputDim),
-                "in_proj_a" when gdn => (lw.Gdn!.Value.AlphaInputDim, lw.Gdn.Value.AlphaOutputDim),
-                "in_proj_b" when gdn => (lw.Gdn!.Value.BetaInputDim, lw.Gdn.Value.BetaOutputDim),
-                "out_proj" when gdn => (lw.Gdn!.Value.OutInputDim, lw.Gdn.Value.OutOutputDim),
-                "q_proj" when !gdn => (lw.FullAttn!.Value.QInputDim, lw.FullAttn.Value.QOutputDim),
-                "k_proj" when !gdn => (lw.FullAttn!.Value.KInputDim, lw.FullAttn.Value.KOutputDim),
-                "v_proj" when !gdn => (lw.FullAttn!.Value.VInputDim, lw.FullAttn.Value.VOutputDim),
-                "o_proj" when !gdn => (lw.FullAttn!.Value.OInputDim, lw.FullAttn.Value.OOutputDim),
+                "in_proj_qkv" when gdn && lw.Gdn is not null => (lw.Gdn.Value.QkvInputDim, lw.Gdn.Value.QkvOutputDim),
+                "in_proj_z" when gdn && lw.Gdn is not null => (lw.Gdn.Value.GateInputDim, lw.Gdn.Value.GateOutputDim),
+                "in_proj_a" when gdn && lw.Gdn is not null => (lw.Gdn.Value.AlphaInputDim, lw.Gdn.Value.AlphaOutputDim),
+                "in_proj_b" when gdn && lw.Gdn is not null => (lw.Gdn.Value.BetaInputDim, lw.Gdn.Value.BetaOutputDim),
+                "out_proj" when gdn && lw.Gdn is not null => (lw.Gdn.Value.OutInputDim, lw.Gdn.Value.OutOutputDim),
+                "q_proj" when !gdn && lw.FullAttn is not null => (lw.FullAttn.Value.QInputDim, lw.FullAttn.Value.QOutputDim),
+                "k_proj" when !gdn && lw.FullAttn is not null => (lw.FullAttn.Value.KInputDim, lw.FullAttn.Value.KOutputDim),
+                "v_proj" when !gdn && lw.FullAttn is not null => (lw.FullAttn.Value.VInputDim, lw.FullAttn.Value.VOutputDim),
+                "o_proj" when !gdn && lw.FullAttn is not null => (lw.FullAttn.Value.OInputDim, lw.FullAttn.Value.OOutputDim),
                 "gate_proj" => (lw.GateInputDim, lw.GateOutputDim),
                 "up_proj" => (lw.UpInputDim, lw.UpOutputDim),
                 "down_proj" => (lw.DownInputDim, lw.DownOutputDim),

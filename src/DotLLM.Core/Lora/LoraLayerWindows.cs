@@ -12,19 +12,7 @@ public static class LoraAdapterIdentity
     /// </summary>
     /// <param name="adapter">An adapter or a view of one.</param>
     /// <returns>The innermost adapter.</returns>
-    public static ILoraAdapter Root(ILoraAdapter adapter)
-    {
-        ArgumentNullException.ThrowIfNull(adapter);
-        while (true)
-        {
-            switch (adapter)
-            {
-                case LayerWindowLoraAdapter w: adapter = w.Inner; continue;
-                case ScaledLoraAdapter s: adapter = s.Inner; continue;
-                default: return adapter;
-            }
-        }
-    }
+    public static ILoraAdapter Root(ILoraAdapter adapter) => LoraAdapterLifetime.Unwrap(adapter);   // both views are ILoraAdapterView
 }
 
 /// <summary>
@@ -45,6 +33,7 @@ public sealed class LoraLayerWindows
 {
     private readonly int[] _bounds;
     private readonly ConditionalWeakTable<ILoraAdapter, Entry> _table = new();
+    private readonly LoraReleaseInbox _released = new();   // roots of admitted adapters their registry has released (LoraAdapterLifetime)
 
     private sealed class Entry(LayerWindowLoraAdapter[] windows)
     {
@@ -111,6 +100,21 @@ public sealed class LoraLayerWindows
             applied[i] = e.Windows[i].EnumerateWeights() is { Count: > 0 } ? e.Windows[i] : null;
         e.Applied = applied;
         e.Admitted = true;
+        _released.Watch(LoraAdapterIdentity.Root(adapter));   // once per adapter (admission is cached): the registry releases the root, never a view
+    }
+
+    /// <summary>True when an admitted adapter was released (<see cref="LoraAdapterLifetime.NotifyReleased"/>) since the last <see cref="DrainReleased"/>; a cheap hot-path check.</summary>
+    public bool HasReleased => !_released.IsEmpty;
+
+    /// <summary>
+    /// Hands every adapter released since the last call (a root: release the device copies of it and of every view of it, by <see cref="LoraAdapterIdentity.Root"/>) to
+    /// <paramref name="release"/>, the host's own release, which must only queue the free for the device's forward thread.
+    /// </summary>
+    /// <param name="release">The host's release hook.</param>
+    public void DrainReleased(Action<ILoraAdapter> release)
+    {
+        ArgumentNullException.ThrowIfNull(release);
+        while (_released.TryTake(out var root)) release(root);
     }
 
     /// <summary>

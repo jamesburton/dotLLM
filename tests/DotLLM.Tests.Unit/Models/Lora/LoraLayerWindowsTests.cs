@@ -250,4 +250,29 @@ public sealed class LoraLayerWindowsTests
             .ToArray();
         Assert.True(writable.Length == 0, $"{type.Name} holds writable adapter field(s) {string.Join(", ", writable)}; cache per adapter in LoraLayerWindows instead.");
     }
-}
+
+    /// <summary>
+    /// Releasing an adapter reaches the split host (#2143): a registry Unload posts the ROOT of every admitted adapter (here admitted through a scaled view) to the window
+    /// set, which hands it to the host's release once; an adapter never admitted there posts nothing. A set that watched the view would never hear of it (the registry
+    /// releases the root), and the device copies of an unloaded adapter would live until the model is unloaded.
+    /// </summary>
+    [Fact]
+    public void RegistryUnload_ReachesTheSplitHostsRelease_ByRoot()
+    {
+        var loaded = new Dictionary<string, GatedAdapter>();
+        using var registry = new LoraAdapterRegistry((name, _) => loaded[name] = new GatedAdapter(name));
+        registry.Load("a", "unused");
+        registry.Load("b", "unused");
+        var windows = new LoraLayerWindows(0, 2, 4);
+        windows.Admit(new ScaledLoraAdapter(loaded["a"], 0.5f), _ => { });
+        Assert.False(windows.HasReleased);
+
+        registry.Unload("b");   // never admitted on this set
+        Assert.False(windows.HasReleased);
+        registry.Unload("a");
+        Assert.True(windows.HasReleased);
+        var released = new List<ILoraAdapter>();
+        windows.DrainReleased(released.Add);
+        Assert.Same(loaded["a"], Assert.Single(released));
+        Assert.False(windows.HasReleased);
+    }}
