@@ -1,0 +1,85 @@
+using DotLLM.Core.Attention;
+using DotLLM.Core.Models;
+using DotLLM.Models.Gguf;
+using DotLLM.Tests.Unit.Engine;
+using DotLLM.Vulkan;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace DotLLM.Tests.Unit.Vulkan;
+
+/// <summary>
+/// Speculation under a LoRA adapter on the Vulkan Qwen3.5 dense hybrid (#2143): the backend-neutral <see cref="AdapterSpeculationChecks"/> (validated on
+/// the CPU in <see cref="Qwen3HybridDenseAdapterSpeculationTests"/>). MTP + adapter verify parity, greedy identity (streaming and not), the zero-scale +
+/// MTP acceptance identity, decoder rounds across rejections with a drop-the-adapter arm that must diverge, and the verify / replay primitives a
+/// draft-model / prompt-lookup opt-in (<see cref="IModel.SupportsSpeculativeVerifyWithAdapter"/>) would rest on.
+/// </summary>
+[Trait("Category", "GPU")]
+[Collection("VulkanKernels")]
+public sealed class VulkanQwen3HybridDenseAdapterSpeculationTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), $"dotllm-vk-adapter-spec-{Guid.NewGuid():N}");
+    private readonly ITestOutputHelper _out;
+    private readonly List<VulkanDevice> _devices = [];
+    private string _spvDir = "";
+
+    public VulkanQwen3HybridDenseAdapterSpeculationTests(ITestOutputHelper output)
+    {
+        _out = output;
+        Directory.CreateDirectory(_dir);
+    }
+
+    public void Dispose()
+    {
+        foreach (var d in _devices) d.Dispose();
+        try { Directory.Delete(_dir, recursive: true); } catch { /* best-effort */ }
+    }
+
+    // Devices are disposed with the class, after every model built on them.
+    private (IModel, Func<int, IKvCache>) Vulkan(GgufFile gguf, ModelConfig config)
+    {
+        var device = VulkanDevice.Create();
+        _devices.Add(device);
+        var m = VulkanQwen3HybridDenseTransformerModel.BuildFromGguf(device, gguf, config, _spvDir);
+        return (m, size => m.CreateKvCache(size));
+    }
+
+    private void RequireVulkan() => VulkanMatMulF32KernelTests.SkipIfUnavailable(out _spvDir);
+
+    [SkippableFact]
+    public void MtpCapturingForward_UnderAdapter_MatchesAdapterForward()
+    {
+        RequireVulkan();
+        AdapterSpeculationChecks.MtpCapturingForward_UnderAdapter_MatchesAdapterForward(_dir, Vulkan, _out);
+    }
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GreedyUnderAdapter_MtpOn_EqualsMtpOff(bool streaming)
+    {
+        RequireVulkan();
+        await AdapterSpeculationChecks.GreedyUnderAdapter_MtpOn_EqualsMtpOff(_dir, Vulkan, streaming, _out);
+    }
+
+    [SkippableFact]
+    public void ZeroScaleAdapter_WithMtp_MatchesBaseWithMtp()
+    {
+        RequireVulkan();
+        AdapterSpeculationChecks.ZeroScaleAdapter_WithMtp_MatchesBaseWithMtp(_dir, Vulkan, _out);
+    }
+
+    [SkippableFact]
+    public void MtpDecoderRounds_UnderAdapter_MatchPlainAdapterGreedy()
+    {
+        RequireVulkan();
+        AdapterSpeculationChecks.MtpDecoderRounds_UnderAdapter_MatchPlainAdapterGreedy(_dir, Vulkan, _out);
+    }
+
+    [SkippableFact]
+    public void VerifyAndReplayPrimitives_UnderAdapter()
+    {
+        RequireVulkan();
+        AdapterSpeculationChecks.VerifyAndReplayPrimitives_UnderAdapter(_dir, Vulkan, _out);
+    }
+}
