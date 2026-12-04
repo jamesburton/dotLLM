@@ -10,7 +10,7 @@ namespace DotLLM.Cuda;
 /// The stage-1 tmp is BF16 by default and F32 with <c>DOTLLM_LORA_TMP=f32</c> (same parser and default as the Qwen3.5 hybrid, #2142); it is sized and admitted at staging for the forward's row count, never grown mid-forward.
 /// Sites: q/k/v/o and the dense (shared) gate/up/down. The routed experts (fused gate_up bank, per-expert down scale), region-scoped entries and the self-conditioning module have no hook
 /// here and are refused by name. The CUDA Gemma 4 forward is autoregressive only (no diffusion canvas forward), so the diffusion region split never arises.
-/// <b>Build-verified only on the dev host (no NVIDIA GPU); the CUDA tests listed in the PR must run on the RTX 3060.</b>
+/// <b>Validated on the RTX 3060 runner at PR head 7aee0349 (13/13 CudaGemma4LoraTests); the host-rule tests added afterwards (batch admission, stage-then-release, tmp sized at staging, zero scale) are build-verified here and await the runner.</b>
 /// </summary>
 public sealed unsafe partial class CudaTransformerModel
 {
@@ -55,8 +55,8 @@ public sealed unsafe partial class CudaTransformerModel
         foreach (var (layer, proj, region, _) in entries)
         {
             string? why;
-            if (region != LoraRegion.Any) why = "region-scoped (diffusion encoder / decoder) entries have no CUDA hook: the CUDA Gemma 4 forward is autoregressive only";
-            else if (layer == LoraAdapter.SelfConditioningLayerIndex) why = "the diffusion self-conditioning module has no CUDA forward (the CPU model applies it)";
+            if (region != LoraRegion.Any) why = "region-scoped (diffusion encoder / decoder) entries have no CUDA hook: the CUDA Gemma 4 forward is autoregressive only; to be filled, #2236";
+            else if (layer == LoraAdapter.SelfConditioningLayerIndex) why = "the diffusion self-conditioning module has no CUDA forward (the CPU model applies it; to be filled, #2236)";
             else if ((uint)layer >= (uint)g4.Length) why = $"the model has {g4.Length} layers";
             else
                 why = proj switch
@@ -66,7 +66,7 @@ public sealed unsafe partial class CudaTransformerModel
                     "v_proj" => !Config.LayerHasOwnKv(layer) ? "shared-KV layer: no V projection"
                         : g4[layer]!.VFromK ? "V-less global layer: V is the raw K projection, there is no v_proj weight" : null,
                     _ => DotLLM.Models.Architectures.Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _)
-                        ? "Gemma 4 routed experts have no LoRA hook on CUDA (fused gate_up bank, per-expert down scale; the CPU model applies them)"
+                        ? "Gemma 4 routed experts have no LoRA hook on CUDA (fused gate_up bank, per-expert down scale; the CPU model applies them; to be filled, #2236)"
                         : "no apply site for this projection on the Gemma 4 backbone",
                 };
             if (why is not null) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");

@@ -18,7 +18,7 @@ namespace DotLLM.Tests.Unit.Cuda;
 /// merged weights are narrowed to F16 on upload). Since #2142 the stage-1 tmp is BF16 by default, which moves the Gemma 4 logits by a few percent of the adapter's effect (the attention sites
 /// amplify a relative 2^-9 rounding through QK-norm and a sharp softmax): that shift is PREDICTED on the CPU (<c>Gemma4LoraBf16PredictionCpuTests</c>, the BF16 round-to-nearest-even of tmp at the
 /// kernel's store point) and asserted, never absorbed into a bound. The tight comparisons pin an F32 tmp; the BF16 default is asserted against the CPU emulation of BF16 and against the F32
-/// run with a stated margin (3x the predicted shift). Bounds: a floor plus 3x the measured CUDA-vs-CPU drift of the BASE model plus a fraction of the effect. Mutants must each clear 5% of the effect. <b>Build-verified only on the dev host (no NVIDIA GPU); these classes run on the RTX 3060 runner.</b>
+/// run with a stated margin (3x the predicted shift). Bounds: a floor plus 3x the measured CUDA-vs-CPU drift of the BASE model plus a fraction of the effect. Mutants must each clear 5% of the effect. <b>13/13 passed on the RTX 3060 runner at PR head 7aee0349; the host-rule tests (batch admission, refused switch, tmp at staging, zero scale) were added after that run and are build-verified on the dev host (no NVIDIA GPU) until the runner reruns.</b>
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection(CudaCollection.Name)]

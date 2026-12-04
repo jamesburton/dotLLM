@@ -105,7 +105,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             string? why = region != LoraRegion.Any ? (IsGemma4Backbone
                     ? "region-scoped (diffusion encoder / decoder) entries have no Vulkan hook: the delta would need a per-row-range split of every site; the CPU model applies them"
                     : "region-scoped entries are not supported")
-                : layer == LoraAdapter.SelfConditioningLayerIndex ? "the diffusion self-conditioning module has no LoRA hook on Vulkan (the CPU model applies it)"
+                : layer == LoraAdapter.SelfConditioningLayerIndex ? "the diffusion self-conditioning module has no LoRA hook on Vulkan (the CPU model applies it; to be filled, #2236)"
                 : (uint)layer >= (uint)layers.Length ? $"the model has {layers.Length} layers"
                 : LoraSiteRefusal(in layers[layer], layer, proj, w);
             if (why is null && !IsVulkanLoraSiteName(proj))   // #2215: an admitted site must be a declared site name (the uploader contract test relies on it)
@@ -173,7 +173,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                         : g4.VFromK ? "V-less global layer: V is the raw K projection, there is no v_proj weight" : null;
                 default:
                     return Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _)
-                        ? "Gemma 4 routed experts have no LoRA hook on Vulkan (fused gate_up bank, per-expert down scale; the CPU model applies them)"
+                        ? "Gemma 4 routed experts have no LoRA hook on Vulkan (fused gate_up bank, per-expert down scale; the CPU model applies them; to be filled, #2236)"
                         : "no apply site for this projection on the Gemma 4 backbone";
             }
         }
