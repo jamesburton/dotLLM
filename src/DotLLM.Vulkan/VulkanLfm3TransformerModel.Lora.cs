@@ -1,4 +1,5 @@
 using DotLLM.Core.Attention;
+using DotLLM.Core.Configuration;
 using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Vulkan.Kernels;
@@ -19,7 +20,12 @@ public sealed unsafe partial class VulkanLfm3TransformerModel
     public bool SupportsRuntimeLora => true;
 
     /// <summary>Test seam (mutants): the deliberate defect to apply (default none).</summary>
-    internal enum LoraMutantVk { None, SkipConv, SkipAttention, SkipAttnGate, SkipDense, WrongLayer, NoStateGuard }
+    internal enum LoraMutantVk
+    {
+        None, SkipConv, SkipAttention, SkipAttnGate, SkipDense, WrongLayer, NoStateGuard,
+        /// <summary>The delta is applied correctly, but every adapted site also allocates (and keeps) a widened F16 copy of its base projection: the expansion precision rule 2 forbids.</summary>
+        ExpandBase,
+    }
 
     internal LoraMutantVk LoraMut { get; set; }
 
@@ -57,8 +63,40 @@ public sealed unsafe partial class VulkanLfm3TransformerModel
             case LoraMutantVk.SkipDense when proj is Lfm3LoraSites.GateProj or Lfm3LoraSites.UpProj or Lfm3LoraSites.DownProj: return;
             case LoraMutantVk.WrongLayer: layer = (layer + 2) % Config.NumLayers; break;
         }
-        _host.LfmApplyLora(cmd, lora, layer, proj, x, y, seqLen, inputDim, outputDim);
+        if (_host.LfmApplyLora(cmd, lora, layer, proj, x, y, seqLen, inputDim, outputDim) && LoraMut == LoraMutantVk.ExpandBase
+            && _expandMutantBuffers.Count < Config.NumLayers * 10)
+            _expandMutantBuffers.Add(_device.AllocateDeviceLocal((long)inputDim * outputDim * sizeof(ushort)));
     }
+
+    private readonly List<VulkanDevice.Buffer> _expandMutantBuffers = [];
+
+    private void DisposeLoraTestState()
+    {
+        foreach (var b in _expandMutantBuffers) b.Dispose();
+        _expandMutantBuffers.Clear();
+    }
+
+    // ── Footprint seams (packed-base arm): the base weights' bytes and storage types, and the adapter factor allocations ──────
+
+    /// <summary>Device bytes of the model's weights as uploaded. Never changes after load.</summary>
+    internal long DeviceWeightBytes => _deviceWeightBytes;
+
+    /// <summary>Storage type of every projection of every layer as resident on the device (null for a projection the layer does not have).</summary>
+    internal QuantizationType?[][] ProjectionStorageTypes => _layers.Select(l => new QuantizationType?[]
+    {
+        l.InProj is null ? null : l.InProjQt, l.OutProj is null ? null : l.OutProjQt,
+        l.Q is null ? null : l.QQt, l.K is null ? null : l.KQt, l.V is null ? null : l.VQt, l.O is null ? null : l.OQt, l.AttnGate is null ? null : l.AttnGateQt,
+        l.Gate is null ? null : l.GateQt, l.Up is null ? null : l.UpQt, l.Down is null ? null : l.DownQt,
+    }).ToArray();
+
+    /// <summary>Requested bytes of the factor buffers of the adapter last prepared (F16 factors: <c>2 * rank * (in + out)</c> per site).</summary>
+    internal long LastLoraDeviceBytes => _host.LastLoraDeviceBytes;
+
+    /// <summary>Allocated device bytes (<c>VkMemoryRequirements.size</c>) of the factor buffers of the adapter last prepared.</summary>
+    internal long LastLoraAllocatedBytes => _host.LastLoraAllocatedBytes;
+
+    /// <summary>The device this model lives on (test seam: live-allocation accounting).</summary>
+    internal VulkanDevice DeviceForTest => _device;
 
     private void BindLoraOwners(ILoraAdapter? adapter, VulkanLfm2ConvStateCache state, IKvCache? kvCache, bool continuing)
     {
