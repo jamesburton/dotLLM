@@ -1202,7 +1202,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                 sharedDownRaw: moe.SharedDownRaw, sharedDownRawQt: moe.SharedDownRawQt,
                 gateExpsScale: moe.GateExpsScale, upExpsScale: moe.UpExpsScale, downExpsScale: moe.DownExpsScale,
                 sharedGateScale: moe.SharedGateScale, sharedUpScale: moe.SharedUpScale, sharedDownScale: moe.SharedDownScale,
-                sharedLora: moe.SharedGateProj.Length == 1);
+                sharedLora: moe.SharedGateProj.Length >= 1);
         }
         finally
         {
@@ -2142,7 +2142,8 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                         seqLen: seqLen,
                         normTopKProb: moe.NormTopKProb,
                         rmsEps: eps,
-                        threadPool: _threadPool);
+                        threadPool: _threadPool,
+                        loraAdapter: _currentAdapter, loraLayer: layer);
                 }
                 // Quantized-expert path (gpt-oss): consume the raw GGUF expert
                 // banks directly (MXFP4/Q8_0), with router/expert biases,
@@ -2210,7 +2211,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                         loraLayer: layer,
                         useGeGLU: _useGeGLU,
                         routerLora: true,
-                        sharedLora: moe.SharedGateProj.Length == 1);
+                        sharedLora: moe.SharedGateProj.Length >= 1);
                 }
                 else
                 {
@@ -4268,8 +4269,8 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
     /// <remarks>
     /// Accepts only the projection names this model has an apply site for: q/k/v/o and gate/up/down, the MLA projections (q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o), the
     /// per-expert <c>mlp.experts.{j}.{gate,up,down}_proj</c>, the router <c>mlp.gate</c> (its delta joins the raw logits before the bias, softmax and top-k, so it can change the
-    /// selected experts, #2143) and, on a layer with exactly one shared expert, <c>mlp.shared_expert.{gate,up,down}_proj</c> and <c>mlp.shared_expert_gate</c> (before the sigmoid).
-    /// Anything else is refused by name rather than dropped (#2108), and so is a MoE site on a layer that has no such MoE part (a dense layer, a BitNet I2_S MoE layer).
+    /// selected experts, #2143) on a layer with exactly one shared expert <c>mlp.shared_expert.{gate,up,down}_proj</c> and <c>mlp.shared_expert_gate</c> (before the sigmoid), and the fused <c>mlp.shared_experts.{gate,up,down}_proj</c> (HF DeepSeek name, width n*sI; with several shared experts expert k = slice [k*sI,(k+1)*sI), with one it is that expert's own site, #2143).
+    /// Anything else is refused by name rather than dropped (#2108), and so is a MoE site on a layer that has no such MoE part (a dense layer, a shared-expert site on a layer without shared experts). BitNet I2_S MoE layers apply the router and routed-expert sites (#2143).
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
@@ -4278,16 +4279,24 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         if (adapter.EnumerateWeights() is { } entries)
         {
             List<string>? bad = null;
-            foreach (var (layer, proj, _, _) in entries)
+            var spellings = new HashSet<(int Layer, string Kind, bool Plural)>();
+            foreach (var (layer, proj, _, w) in entries)
             {
+                if (proj.StartsWith("mlp.shared_expert.", StringComparison.Ordinal)) spellings.Add((layer, proj[(proj.LastIndexOf('.') + 1)..], false));
+                else if (proj.StartsWith("mlp.shared_experts.", StringComparison.Ordinal)) spellings.Add((layer, proj[(proj.LastIndexOf('.') + 1)..], true));
                 bool known = proj is "q_proj" or "k_proj" or "v_proj" or "o_proj" or "gate_proj" or "up_proj" or "down_proj"
                                  or "q_a_proj" or "q_b_proj" or "kv_a_proj_with_mqa" or "kv_b_proj"
                                  or "mlp.gate" or "mlp.shared_expert_gate"
                                  or "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj" or "mlp.shared_expert.down_proj"
+                                 or "mlp.shared_experts.gate_proj" or "mlp.shared_experts.up_proj" or "mlp.shared_experts.down_proj"
                              || Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _);
                 if (!known) { (bad ??= []).Add($"layer {layer} '{proj}'"); continue; }
-                if (MoeSiteRefusal(layer, proj) is { } why) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");
+                if (MoeSiteRefusal(layer, proj, w) is { } why) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");
             }
+            // both spellings of the SAME shared projection of one layer would stack two deltas on one weight: refused by name
+            foreach (var (layer, kind, plural) in spellings)
+                if (!plural && spellings.Contains((layer, kind, true)))
+                    (bad ??= []).Add($"layer {layer} 'mlp.shared_expert.{kind}' and 'mlp.shared_experts.{kind}' (both spellings target the same shared projection: use one)");
             if (bad is not null)
                 throw new LoraNotSupportedException(
                     $"LoRA adapter '{adapter.Name}': {nameof(TransformerModel)} has no apply site for these adapter sites: {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")} "
@@ -4303,7 +4312,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
     }
 
     /// <summary>Why a MoE site (router, shared expert, shared gate vector, routed expert) has no apply site on <paramref name="layer"/> of THIS model (or null when it has one).</summary>
-    private string? MoeSiteRefusal(int layer, string proj)
+    private string? MoeSiteRefusal(int layer, string proj, LoraLayerWeights w)
     {
         bool expert = Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _);
         if ((uint)layer >= (uint)_weights.Layers.Length) return null;   // IsCompatible reports the layer range
@@ -4315,12 +4324,21 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         if (!expert && !proj.StartsWith("mlp.", StringComparison.Ordinal)) return null;
         var moe = _weights.Layers[layer].Moe;
         if (moe is null) return "not a MoE layer";
-        if (moe.IsBitNetI2S) return "BitNet I2_S MoE layers have no LoRA hook";
         if (proj == "mlp.shared_expert_gate")
             return moe.SharedExpertGate is null ? "this layer has no shared-expert gate vector"
                 : moe.SharedGateProj.Length != 1 ? "the shared-expert gate vector addresses exactly one shared expert" : null;
-        if (proj.StartsWith("mlp.shared_expert.", StringComparison.Ordinal))
-            return moe.SharedGateProj.Length != 1 ? "adapter shared-expert sites address exactly one shared expert; this layer has " + moe.SharedGateProj.Length : null;
+        bool singular = proj.StartsWith("mlp.shared_expert.", StringComparison.Ordinal), plural = proj.StartsWith("mlp.shared_experts.", StringComparison.Ordinal);
+        if (singular && moe.SharedGateProj.Length != 1)
+            return "adapter shared-expert sites address exactly one shared expert; this layer has " + moe.SharedGateProj.Length + " (several shared experts use the fused mlp.shared_experts.* sites)";
+        if (plural && moe.SharedGateProj.Length < 1) return "this layer has no shared expert";
+        if (singular || plural)
+        {
+            // #2143: the factor must match the LOADED projection (one fused expert of width sI, or n experts of sI each: fused width n*sI): mirrors the CUDA check, so a width the kernel would reject mid-request is refused at admission
+            int width = moe.SharedGateProj.Length * moe.SharedIntermediateSize;
+            bool down = proj.EndsWith("down_proj", StringComparison.Ordinal);
+            bool ok = down ? w.InputDim == width && w.OutputDim == _weights.HiddenSize : w.InputDim == _weights.HiddenSize && w.OutputDim == width;
+            if (!ok) return $"factor shape {w.InputDim}x{w.OutputDim} differs from the loaded shared projection ({(down ? width + "x" + _weights.HiddenSize : _weights.HiddenSize + "x" + width)}, input x output)";
+        }
         return null;
     }
 
