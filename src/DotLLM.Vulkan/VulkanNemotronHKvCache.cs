@@ -666,12 +666,32 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
     public ITensor GetValues(int layerIndex)
         => throw new NotSupportedException("VulkanNemotronHKvCache does not materialise cached values as CPU tensors.");
 
+    // Adapter that produced the cached K/V (#2167): the attention K/V of an adapted model are adapter-dependent, so a prefix written under one adapter (or the
+    // base model) must not be continued under another. Tracked by reference; copied by snapshot / restore; cleared when the cache empties.
+    private object? _loraOwner;
+    private bool _loraOwnerSet;
+
+    /// <summary>
+    /// Binds this cache to the adapter (null = base) of the forward that is about to run. Continuing (<paramref name="continuing"/>: position &gt; 0) a non-empty cache that
+    /// another owner wrote is refused; a forward at position 0 rebinds.
+    /// </summary>
+    internal void BindLoraOwner(object? adapter, bool continuing)
+    {
+        if (_loraOwnerSet && !ReferenceEquals(_loraOwner, adapter) && continuing && _currentLength > 0)
+            throw new DotLLM.Core.Lora.LoraStateConflictException(
+                "The KV cache holds K/V written by " + (_loraOwner is null ? "the base model" : "another LoRA adapter") + " and cannot be continued under "
+                + (adapter is null ? "the base model" : "this LoRA adapter") + ": cached K/V are never shared across adapters. Start a new sequence (position 0) or use a fresh cache.");
+        _loraOwner = adapter;
+        _loraOwnerSet = true;
+    }
+
     /// <inheritdoc/>
     public void Rollback(int length)
     {
         if ((uint)length > (uint)_currentLength)
             throw new ArgumentOutOfRangeException(nameof(length));
         _currentLength = length;
+        if (length == 0) { _loraOwner = null; _loraOwnerSet = false; }
     }
 
     /// <inheritdoc/>
@@ -690,6 +710,8 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
         var copy = new VulkanNemotronHKvCache(_device, _kvSlotForLayer, _attentionLayerCount, _numKvHeads, _headDim, length, _storage);
         copy.CopyPrefixFrom(this, length);
         copy._currentLength = length;
+        copy._loraOwner = _loraOwner;
+        copy._loraOwnerSet = _loraOwnerSet;
         return copy;
     }
 
@@ -705,6 +727,8 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
         EnsureCapacity(length);   // lazy destinations only grow here; the caller drops its descriptor caches when it restores into one
         CopyPrefixFrom(source, length);
         _currentLength = length;
+        _loraOwner = source._loraOwner;
+        _loraOwnerSet = source._loraOwnerSet;
     }
 
     private void CopyPrefixFrom(VulkanNemotronHKvCache source, int length)
@@ -728,7 +752,7 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
     }
 
     /// <summary>Resets the visible length. Used when starting a new sequence.</summary>
-    public void Reset() => _currentLength = 0;
+    public void Reset() { _currentLength = 0; _loraOwner = null; _loraOwnerSet = false; }
 
     /// <inheritdoc/>
     public void Dispose()
