@@ -118,7 +118,11 @@ public sealed class Inkling2LoraTests : IDisposable
         // the Vulkan suite's single-site adapters: gain 10 on every non-expert site of every layer stays exact too
         for (int l = 0; l < Inkling2LoraFixture.NumLayers; l++)
         {
-            using var strong = probe.BuildGridAdapter("strong", Inkling2LoraFixture.SitesOf(l).Where(s => !s.Proj.StartsWith("mlp.experts.", StringComparison.Ordinal)).Select(s => (l, s.Proj)), 5, gain: 10);
+            var dense = Inkling2LoraFixture.SitesOf(l).Where(s => !s.Proj.StartsWith("mlp.experts.", StringComparison.Ordinal) && !s.Proj.StartsWith("controllers.", StringComparison.Ordinal)).Select(s => (l, s.Proj));
+            var ctrl = Inkling2LoraFixture.SitesOf(l).Where(s => s.Proj.StartsWith("controllers.", StringComparison.Ordinal)).Select(s => (l, s.Proj));
+            using var strong = probe.BuildGridAdapter("strong", dense, 16, nnzPerRow: 7, gain: 10);
+            using var strongCtrl = probe.BuildGridAdapter("strongc", ctrl, 5, gain: 10);
+            if (ctrl.Any()) { using var cfx = new Inkling2LoraFixture(grid: true); cfx.Merge(strongCtrl); cfx.AssertMergedIsExact(); }
             using var sfx = new Inkling2LoraFixture(grid: true);
             sfx.Merge(strong);
             sfx.AssertMergedIsExact();

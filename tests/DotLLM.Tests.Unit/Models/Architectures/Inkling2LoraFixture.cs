@@ -60,6 +60,12 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
     /// <summary>Grid step exponent <c>e</c> (step <c>2^-e</c>) of each snapped tensor.</summary>
     public readonly Dictionary<string, int> GridExp = new();
 
+    /// <summary>
+    /// The Q8_0 anchor of row <c>R = j / inDim</c> sits at column <c>i = j % inDim</c> with <c>i % 32 == R % 32</c>: one per 32-block per row, on a column that moves with the row, so no
+    /// input column is an anchor for every row (the grid adapter keeps <c>B</c> non-zero on every column and zeroes the delta at the anchors through a rank-parity split instead).
+    /// </summary>
+    internal static bool IsAnchor(long j, int inDim) => (j % inDim) % 32 == (j / inDim) % 32;
+
     private static bool IsControllerOrRouter(string name) => name.Contains("_ctrl_", StringComparison.Ordinal) || name.EndsWith("ffn_gate_inp.weight", StringComparison.Ordinal);
 
     private void SnapToGrid()
@@ -78,7 +84,7 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
             var snapped = new float[data.Length];
             for (int j = 0; j < data.Length; j++)
             {
-                if (q8 && j % 32 == 0) { snapped[j] = (rng.Next(2) == 0 ? -127 : 127) * step; continue; }
+                if (q8 && IsAnchor(j, dims[0])) { snapped[j] = (rng.Next(2) == 0 ? -127 : 127) * step; continue; }
                 int k = Math.Clamp((int)MathF.Round(data[j] / step), -kMax, kMax);
                 snapped[j] = k * step;
             }
@@ -87,8 +93,10 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
         for (int il = 0; il < NumLayers; il++)
             for (int e = 0; e < Experts; e++)
             {
-                GateUpScale[il][e] = (StableSeed(Seed, $"gus{il}.{e}") & 1) == 0 ? 0.5f : 1f;   // in place: the .scale tensors share these arrays
-                DownScale[il][e] = (StableSeed(Seed, $"ds{il}.{e}") & 1) == 0 ? 0.5f : 1f;
+                // In place (the .scale tensors share these arrays). The down scale is always the other value, so a gate-up / down scale swap, or a delta placed on the wrong side
+                // of the scale, moves every expert.
+                GateUpScale[il][e] = (StableSeed(Seed, $"gus{il}.{e}") & 1) == 0 ? 0.5f : 1f;
+                DownScale[il][e] = GateUpScale[il][e] == 0.5f ? 1f : 0.5f;
             }
     }
 
@@ -110,25 +118,33 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
     /// <c>[minRank, rank)</c>, B is <c>{-1, 0, 1} * 2^-pb</c> with zero anchor columns, and <c>pa + pb</c> is the target tensor's grid exponent. The factors are exact in F16 and
     /// BF16 (so this adapter cannot see factor narrowing: the random-factor tests cover that).
     /// </summary>
-    public LoraAdapter BuildGridAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, int seed = 13, int nnzPerRow = 6, int minRank = 0, int gain = 3)
+    public LoraAdapter BuildGridAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, int seed = 13, int nnzPerRow = 6, int minRank = 0, int gain = 3, int scaleLog2 = 1)
     {
         if (!Grid) throw new InvalidOperationException("grid adapters need a grid-mode fixture");
-        var adapter = new LoraAdapter(name, rank, rank, ["fixture-grid"]);
+        // alpha = rank * 2^scaleLog2 (default 2 * rank): the alpha / rank fold is a real factor 2, so a dropped or inverted fold moves the output; the factor exponents absorb it.
+        var adapter = new LoraAdapter(name, rank, MathF.ScaleB(rank, scaleLog2), ["fixture-grid"]);
         foreach (var (layer, proj) in sites)
         {
             var (inDim, outDim) = DimsOf(layer, proj);
             var (_, exp, _, q8) = GridSite(layer, proj);
-            int pb = exp / 2, pa = exp - pb;
+            int pb = (exp + scaleLog2) / 2, pa = exp + scaleLog2 - pb;
             float av = MathF.ScaleB(1f, -pa), bv = MathF.ScaleB(1f, -pb);
             var rng = new Random((int)StableSeed(seed, proj, layer));
             nint b = LoraAdapter.AllocAligned((long)rank * inDim), a = LoraAdapter.AllocAligned((long)outDim * rank);
+            // Q8_0 sites: B[r, i] is non-zero only when r and i have the same parity, and row o of A only uses ranks of the other parity than o (every bank row index has the
+            // parity of o: the expert row bases are even), so delta[o, i] = 0 whenever i and o share a parity, which includes every anchor (i = o mod 32), while every column of B is used.
             for (long i = 0; i < (long)rank * inDim; i++)
-                ((float*)b)[i] = q8 && (i % inDim) % 32 == 0 ? 0f : (rng.Next(3) - 1) * bv;
+            {
+                long r = i / inDim, col = i % inDim;
+                ((float*)b)[i] = q8 && (r & 1) != (col & 1) ? 0f : (rng.Next(3) - 1) * bv;
+            }
             new Span<float>((void*)a, outDim * rank).Clear();
-            int span = rank - minRank, nnz = Math.Min(nnzPerRow, span);
             for (int o = 0; o < outDim; o++)
-                foreach (int r in Enumerable.Range(minRank, span).OrderBy(_ => rng.Next()).Take(nnz))
+            {
+                var allowed = Enumerable.Range(minRank, rank - minRank).Where(r => !q8 || (r & 1) != (o & 1)).ToList();
+                foreach (int r in allowed.OrderBy(_ => rng.Next()).Take(Math.Min(nnzPerRow, allowed.Count)))
                     ((float*)a)[o * rank + r] = (rng.Next(2) == 0 ? -1 : 1) * rng.Next(1, gain + 1) * av;
+            }
             adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inDim, outDim));
         }
         return adapter;

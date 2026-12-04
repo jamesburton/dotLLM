@@ -1161,7 +1161,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             bool swap = LoraMut == LoraMutantVk.SwapGateUp;
             LoraExpert(lg ? gSlab : null, gTab, _mn, guDelta, P, H, _ff, _topk, 2 * _ff, swap ? _ff : 0);
             LoraExpert(lu ? uSlab : null, uTab, _mn, guDelta, P, H, _ff, _topk, 2 * _ff, swap ? 0 : _ff);
-            var upL = Kernel($"moeuplora|{gt}|{(lw.GateUpScale is null ? 0 : 1)}", "inkling2_moe_gate_up_lora_" + gt, 6, 5, true, lw.GateUpScale is null ? 0u : 1u);
+            uint guMut = LoraMut == LoraMutantVk.DeltaBeforeExpertScale ? 1u : 0u;   // test-only shader placement mutant (spec constant 1; 0 = the real kernel)
+            var upL = Kernel($"moeuplora|{gt}|{(lw.GateUpScale is null ? 0 : 1)}|m{guMut}", "inkling2_moe_gate_up_lora_" + gt, 6, 5, true, lw.GateUpScale is null ? 0u : 1u, guMut);
             Run(upL, 1u << 2, [(uint)_ff, (uint)H, (uint)_topk, F(_c.SituBeta), F(_c.SituLinearBeta)], (uint)_ff, (uint)P, 1, lw.GateUp, _mn, _h, _sel, lw.GateUpScale ?? _dummy, guDelta);
         }
         else
@@ -1174,7 +1175,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         {
             var (_, _, dDelta) = LoraDeltaScratch();
             LoraExpert(dSlab, dTab, _h, dDelta, P, _ff, H, 1, H, 0);   // x = the SITU output of every (token, slot) row
-            var downL = Kernel($"moedownlora|{dt}|{(lw.DownScale is null ? 0 : 1)}", "inkling2_moe_down_lora_" + dt, 7, 3, true, lw.DownScale is null ? 0u : 1u);
+            uint dnMut = LoraMut switch { LoraMutantVk.DeltaBeforeExpertScale => 1u, LoraMutantVk.DownDeltaAfterRoutingWeight => 2u, _ => 0u };
+            var downL = Kernel($"moedownlora|{dt}|{(lw.DownScale is null ? 0 : 1)}|m{dnMut}", "inkling2_moe_down_lora_" + dt, 7, 3, true, lw.DownScale is null ? 0u : 1u, dnMut);
             Run(downL, 1u << 2, [(uint)H, (uint)_ff, (uint)_topk], (uint)H, (uint)T, 1, lw.Down, _h, _moe, _sel, _selW, lw.DownScale ?? _dummy, dDelta);
         }
         else

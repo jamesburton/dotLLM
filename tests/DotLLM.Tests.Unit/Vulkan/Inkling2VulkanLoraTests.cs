@@ -186,13 +186,14 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     public static IEnumerable<object[]> SiteLayerActCases()
     {
         foreach (var c in SiteLayerCases()) yield return [c[0], c[1], Inkling2ActFormat.F32];
-        // 16-bit arms: only where the site's effect clears 3x the floor (measured; a single weak site on the looped layer moves its output by ~1x the BF16 floor, so the oracle could not
-        // fail there): every site of prelude layer 0, and on looped layer 3 the expert kinds, the router and the four controllers together. The looped layer's attention sites run
-        // together in SixteenBitArms_OneLayerAllSites_BothTmpModes_MatchTheMergedWeights.
+        // 16-bit arms: every site of prelude layer 0 (local: q / k / v all read one normed input); the attention sites of prelude layer 1 (global: q, k and v read three
+        // different normed inputs, and the k / v conv projections exist); on looped layer 3 the expert kinds, the router and the four controllers together. Each must clear 3x
+        // the floor (asserted); the looped layer's single attention sites do not (measured), and run together in SixteenBitArms_OneLayerAllSites_BothTmpModes_MatchTheMergedWeights.
         foreach (var act in new[] { Inkling2ActFormat.F16, Inkling2ActFormat.Bf16 })
         {
             foreach (var c in SiteLayerCases())
                 if ((int)c[0] == 0) yield return [c[0], c[1], act];
+            foreach (string s in new[] { "q_proj", "k_proj", "v_proj", "k_conv_proj", "v_conv_proj" }) yield return [1, s, act];
             foreach (string s in new[] { "experts:gate_proj", "experts:up_proj", "experts:down_proj", "mlp.gate", "controllers:*" }) yield return [3, s, act];
         }
     }
@@ -235,7 +236,8 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     /// Per-trace hook vs merged with the adapter on ONE layer: every trace before the first one the merged weights change must be bitwise equal across base, hook and merged (a wrong-layer
     /// or early application shows there); at that trace the layer's expert selections must agree, and the hook output must match the merged output to about one activation rounding.
     /// </summary>
-    private sealed record TraceVerdict(string FirstName, string ExpectedName, string? EarlyChange, bool SameSelections, int Slot, double Effect, double Err, double Bound)
+    private sealed record TraceVerdict(string FirstName, string ExpectedName, string? EarlyChange, bool SameSelections, int Slot, double Effect, double Err, double Bound,
+        string LastName, double LastEffect, double LastErr, double LastBound)
     {
         /// <summary>Why the hook fails the oracle (null = it passes).</summary>
         public string? Failure(double margin = 1) =>
@@ -243,8 +245,19 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
             : EarlyChange is not null ? $"the hook changed '{EarlyChange}', before the adapted layer"
             : !SameSelections ? $"slot {Slot} selections differ between hook and merged"
             : Err > margin * Bound ? $"the hook differs from the merged weights at '{FirstName}' by relL2 {Err:E2} (effect {Effect:E2}); bound {Bound:E2} x {margin}"
+            : LastErr > margin * LastBound ? $"the hook differs from the merged weights at the layer's last visit '{LastName}' by relL2 {LastErr:E2} (effect {LastEffect:E2}); bound {LastBound:E2} x {margin}"
             : null;
     }
+
+    /// <summary>
+    /// The last visit of a looped layer (pass 1) is downstream of the first: the hook-vs-merged drift of the first visit and the layers in between is carried into it, so its floor is
+    /// a multiple of the first-visit floor (measured, see the PR body). Checking it catches a delta dropped on a later pass, which the first visit cannot see.
+    /// </summary>
+    private const float LastVisitFloorFactor = 4f;
+
+    /// <summary>The trace of layer <paramref name="layer"/>'s last visit (pass 1 for the looped layers).</summary>
+    private static string LastTraceOf(int layer) =>
+        layer >= Inkling2LoraFixture.LoopStart && layer < Inkling2LoraFixture.LoopEnd ? $"pass1.l{layer}" : FirstTraceOf(layer, false);
 
     /// <summary>Measures the per-trace oracle (see <see cref="PerTrace"/>); <paramref name="configure"/> runs on the hook model (mutants, tmp mode).</summary>
     private TraceVerdict MeasureTrace(Inkling2LoraFixture fx, ILoraAdapter adapter, int layer, bool controllers, Inkling2ActFormat act,
@@ -268,22 +281,37 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         bool same = h.Sel[slot].Count == o.Sel[slot].Count
                     && Enumerable.Range(0, h.Sel[slot].Count / K).All(t => h.Sel[slot].GetRange(t * K, K).Order().SequenceEqual(o.Sel[slot].GetRange(t * K, K).Order()));
         double effect = RelL2(o.Traces[first].Data, b.Traces[first].Data), err = RelL2(h.Traces[first].Data, o.Traces[first].Data);
-        return new TraceVerdict(name, FirstTraceOf(layer, controllers), early, same, slot, effect, err, TraceFloor(act) + TraceFrac * effect);
+        string lastName = LastTraceOf(layer);
+        int last = Enumerable.Range(0, b.Traces.Count).Last(i => b.Traces[i].Name == lastName);
+        double lastEffect = 0, lastErr = 0, lastBound = double.PositiveInfinity;
+        if (last > first)
+        {
+            lastEffect = RelL2(o.Traces[last].Data, b.Traces[last].Data);
+            lastErr = RelL2(h.Traces[last].Data, o.Traces[last].Data);
+            lastBound = LastVisitFloorFactor * TraceFloor(act) + TraceFrac * lastEffect;
+        }
+        return new TraceVerdict(name, FirstTraceOf(layer, controllers), early, same, slot, effect, err, TraceFloor(act) + TraceFrac * effect, lastName, lastEffect, lastErr, lastBound);
     }
 
     private TraceVerdict PerTrace(Inkling2LoraFixture fx, ILoraAdapter adapter, int layer, bool controllers, Inkling2ActFormat act, string what,
         bool? tmpBf16 = null, IReadOnlyList<ImageSpan>? images = null, int chunk = 128)
     {
         var v = MeasureTrace(fx, adapter, layer, controllers, act, images, chunk, m => m.LoraTmpBf16Override = tmpBf16);
-        _output.WriteLine($"{what}: at '{v.FirstName}' effect relL2 {v.Effect:E2}, hook vs merged relL2 {v.Err:E2} ({v.Err / v.Effect:P2} of the effect), bound {v.Bound:E2}");
+        _output.WriteLine($"{what}: at '{v.FirstName}' effect relL2 {v.Effect:E2}, hook vs merged relL2 {v.Err:E2} ({v.Err / v.Effect:P2} of the effect), bound {v.Bound:E2}"
+            + (double.IsFinite(v.LastBound) ? $"; last visit '{v.LastName}' effect {v.LastEffect:E2}, hook vs merged {v.LastErr:E2}, bound {v.LastBound:E2}" : ""));
         Assert.True(v.Failure() is null, $"{what}: {v.Failure()}");
         Assert.True(v.Effect > TraceMinEffectFactor * TraceFloor(act), $"{what}: the merged adapter moves '{v.FirstName}' by relL2 {v.Effect:E2}, under {TraceMinEffectFactor}x the floor: the oracle could not fail");
         return v;
     }
 
-    /// <summary>The single-site adapter: gain 10 on the dense sites and the controllers (a weak site would sit under the floor), 3 on the expert banks (whose merged delta doubles under a 0.5 scale).</summary>
-    private static LoraAdapter SiteAdapter(Inkling2LoraFixture fx, int layer, string site)
-        => fx.BuildGridAdapter($"{layer}-{site}", SitesOf(layer, site), 5, gain: site.StartsWith("experts:", StringComparison.Ordinal) ? 3 : 10);
+    /// <summary>
+    /// The single-site adapter, as strong as the exact-merge headroom allows (a weak site would sit under the floor): the dense sites rank 16, 7 entries per A row, gain 10 (at most 70
+    /// grid steps of the 77 the Q8_0 anchors leave); the controllers rank 5, gain 10 (50 of their 56); the expert banks rank 5, gain 3 (a 0.5 expert scale doubles the merged delta).
+    /// </summary>
+    internal static LoraAdapter SiteAdapter(Inkling2LoraFixture fx, int layer, string site)
+        => site.StartsWith("experts:", StringComparison.Ordinal) ? fx.BuildGridAdapter($"{layer}-{site}", SitesOf(layer, site), 5, gain: 3)
+        : site.StartsWith("controllers:", StringComparison.Ordinal) ? fx.BuildGridAdapter($"{layer}-{site}", SitesOf(layer, site), 5, gain: 10)
+        : fx.BuildGridAdapter($"{layer}-{site}", SitesOf(layer, site), 16, nnzPerRow: 7, gain: 10);
 
     /// <summary>One site (an expert kind = every expert of the layer; a controller kind = its down / gain / forget) on one layer, alone: hook == merged at that layer's output.</summary>
     [SkippableTheory]
@@ -304,7 +332,11 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         ["SkipSite", "attn_sink_proj", "attn_sink_proj"], ["SkipSite", "rel_proj", "rel_proj"], ["SkipSite", "k_conv_proj", "k_conv_proj"], ["SkipSite", "v_conv_proj", "v_conv_proj"],
         ["SkipSite", "mlp.gate", "mlp.gate"], ["SkipSite", "mlp.experts.*.gate_proj", "experts:gate_proj"], ["SkipSite", "mlp.experts.*.up_proj", "experts:up_proj"],
         ["SkipSite", "mlp.experts.*.down_proj", "experts:down_proj"], ["SkipSite", "controllers.*", "controllers:attn"],
-        ["WrongLayer", null!, "q_proj"], ["Pass0Only", null!, "controllers:mlp"], ["SwapGateUp", null!, "experts:gate_proj"],
+        ["WrongLayer", null!, "q_proj"], ["Pass0Only", null!, "controllers:mlp"], ["Pass0Only", null!, "q_proj"], ["Pass0Only", null!, "experts:down_proj"],
+        ["SwapGateUp", null!, "experts:gate_proj"],
+        // shader placement (spec-constant mutants of the expert LoRA kernels): every expert scale is 0.5 or 1, so a delta on the wrong side of it, or outside the routing weight, moves
+        ["DeltaBeforeExpertScale", null!, "experts:gate_proj"], ["DeltaBeforeExpertScale", null!, "experts:up_proj"], ["DeltaBeforeExpertScale", null!, "experts:down_proj"],
+        ["DownDeltaAfterRoutingWeight", null!, "experts:down_proj"],
     ];
 
     [SkippableTheory]
@@ -471,6 +503,46 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
             Inkling2LoraFixture.Hidden, Inkling2LoraFixture.QW, MagnitudeHandle: m));
         Assert.True(a.HasDora);
         return a;
+    }
+
+    /// <summary>
+    /// Token-by-token decode (T = 1 every step: the single-row kernels and the KV / conv-state carry): all sites, hook vs merged on F32 activations, after a 4-token prefill.
+    /// Expert selections are compared over the whole run.
+    /// </summary>
+    [SkippableFact]
+    public void TokenByTokenDecode_MatchesTheMergedWeights()
+    {
+        var fx = Fx();
+        using var adapter = SeparatedGrid("all", Inkling2LoraFixture.AllSites(), 5);
+        var opt = Opt(Inkling2ActFormat.F32);
+        Out Decode(VulkanInkling2TransformerModel m, ILoraAdapter? a)
+        {
+            var sel = new Dictionary<int, List<int>>();
+            m.RouteTrace = (slot, s) => { if (!sel.TryGetValue(slot, out var l)) sel[slot] = l = []; l.AddRange(s); };
+            try
+            {
+                m.ResetSequenceState();
+                var logits = new List<float>();
+                using (var r = ((IModel)m).Forward(Prompt.AsSpan(0, 4), [0, 1, 2, 3], -1, null, a))
+                    logits.AddRange(new ReadOnlySpan<float>((void*)r.DataPointer, 4 * r.Shape[1]).ToArray());
+                for (int t = 4; t < Prompt.Length; t++)
+                    using (var r = ((IModel)m).Forward(Prompt.AsSpan(t, 1), [t], -1, null, a))
+                        logits.AddRange(new ReadOnlySpan<float>((void*)r.DataPointer, r.Shape[1]).ToArray());
+                return new Out(logits.ToArray(), sel);
+            }
+            finally { m.RouteTrace = null; }
+        }
+        var m = Vk(fx, opt);
+        Out b = Decode(m, null), h = Decode(m, adapter);
+        var mfx = Fx();
+        mfx.Merge(adapter);
+        mfx.AssertMergedIsExact();
+        Out o = Decode(Vk(mfx, opt), null);
+        AssertSameSelections(o, h, "decode");
+        float effect = MaxAbs(o.Logits, b.Logits), err = MaxAbs(o.Logits, h.Logits), bound = Floor + F32Frac * effect;
+        _output.WriteLine($"token-by-token decode: effect {effect:G4}, hook vs merged {err:G3} ({err / effect:P2}), bound {bound:G3}");
+        Assert.True(effect > MinEffect);
+        Assert.True(err <= bound, $"decode: the hook differs from the merged weights by {err} (effect {effect}); bound {bound}");
     }
 
     [Fact]

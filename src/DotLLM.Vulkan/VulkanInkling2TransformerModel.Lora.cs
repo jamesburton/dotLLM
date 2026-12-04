@@ -50,6 +50,10 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         SwapGateUp,
         /// <summary>The image prefill runs the base model.</summary>
         DropOnImages,
+        /// <summary>Shader placement (spec constant): the expert gate / up / down delta joins BEFORE the per-expert scale instead of after it.</summary>
+        DeltaBeforeExpertScale,
+        /// <summary>Shader placement (spec constant): the expert down delta joins AFTER the routing weight (unweighted) instead of before it.</summary>
+        DownDeltaAfterRoutingWeight,
     }
 
     internal LoraMutantVk LoraMut { get; set; }
