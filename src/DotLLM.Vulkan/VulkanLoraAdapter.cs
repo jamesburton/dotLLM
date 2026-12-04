@@ -120,20 +120,18 @@ internal sealed class VulkanLoraAdapter : IDisposable
         Upload,
         /// <summary>A routed-expert site staged into the packed per-(layer, projection) buffers (<see cref="GetExperts"/>); only when the host asks for packing.</summary>
         PackedExperts,
-        /// <summary>Declared by the calling host as applied elsewhere (e.g. on a CPU-placed layer): deliberately not staged.</summary>
-        HandledElsewhere,
     }
 
     /// <summary>
-    /// The site contract a Vulkan LoRA host hands the uploader (#2215). Every entry the adapter enumerates is uploaded, packed (routed experts, when
-    /// <paramref name="PackExperts"/>), or declared by the host as handled elsewhere (<paramref name="HandledElsewhere"/>); a region-scoped entry throws
-    /// <see cref="LoraNotSupportedException"/> naming the site and <paramref name="Host"/>. There is no name allow-list: the host's admission decides which sites it
-    /// applies, and whatever it admitted is staged, so a site cannot be admitted and then dropped by the uploader.
+    /// The site contract a Vulkan LoRA host hands the uploader (#2215). Every entry the adapter enumerates is uploaded, or packed (routed experts, when
+    /// <paramref name="PackExperts"/>); a region-scoped entry throws <see cref="LoraNotSupportedException"/> naming the site and <paramref name="Host"/>. There is no
+    /// name allow-list: the host's admission decides which sites it applies, and whatever it admitted is staged, so a site cannot be admitted and then dropped by the uploader.
+    /// Plain values only (#2219): the cache keys an upload on (adapter, format, <paramref name="PackExperts"/>), so a contract built per call can never miss the cache and
+    /// re-upload. A "handled elsewhere" declaration (a site applied on a CPU-placed layer) is added when a host first needs one, as a value, not a delegate.
     /// </summary>
-    /// <param name="Host">The calling host, named in refusals.</param>
+    /// <param name="Host">The calling host, named in refusals (not part of the cache key).</param>
     /// <param name="PackExperts">Stage routed-expert sites (<c>mlp.experts.{j}.*</c>) packed per (layer, projection) instead of one pair per expert.</param>
-    /// <param name="HandledElsewhere">Site names the host applies without device factors; null when there are none.</param>
-    public sealed record SiteContract(string Host, bool PackExperts = false, Func<string, bool>? HandledElsewhere = null);
+    public sealed record SiteContract(string Host, bool PackExperts = false);
 
     /// <summary>The disposition of one adapter entry under <paramref name="contract"/> (pure: what <see cref="UploadAs(VulkanDevice, ILoraAdapter, FactorFormat, SiteContract)"/> does with it).</summary>
     /// <exception cref="LoraNotSupportedException">A region-scoped entry (no Vulkan host applies one).</exception>
@@ -143,11 +141,10 @@ internal sealed class VulkanLoraAdapter : IDisposable
         if (region != LoraRegion.Any)
             throw new LoraNotSupportedException($"LoRA site '{proj}' is region-scoped ({region}); {contract.Host} on Vulkan has no region-scoped apply path, so the adapter is refused rather than the entry dropped.");
         if (contract.PackExperts && proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) return SiteDisposition.PackedExperts;
-        if (contract.HandledElsewhere?.Invoke(proj) == true) return SiteDisposition.HandledElsewhere;
         return SiteDisposition.Upload;
     }
 
-    /// <summary>Uploads with an explicit factor storage format (contract: <paramref name="packExperts"/>, nothing handled elsewhere).</summary>
+    /// <summary>Uploads with an explicit factor storage format (contract: <paramref name="packExperts"/>).</summary>
     public static VulkanLoraAdapter UploadAs(VulkanDevice device, ILoraAdapter adapter, FactorFormat format, bool packExperts = false)
         => UploadAs(device, adapter, format, new SiteContract(nameof(VulkanLoraAdapter), packExperts));
 
@@ -262,7 +259,36 @@ internal sealed class VulkanLoraAdapter : IDisposable
     private Dictionary<(int Layer, string Kind), PackedExperts> _packed = new();
 
     /// <summary>Packed expert factors of <paramref name="layer"/>'s <paramref name="kind"/> (<c>gate_proj</c> / <c>up_proj</c> / <c>down_proj</c>), or null when the adapter targets none (needs <c>packExperts</c>).</summary>
-    public PackedExperts? GetExperts(int layer, string kind) => _packed.TryGetValue((layer, kind), out var p) ? p : null;
+    public PackedExperts? GetExperts(int layer, string kind)
+    {
+        if (_reads is not null) CountRead((layer, PackedKeyPrefix + kind));
+        return _packed.TryGetValue((layer, kind), out var p) ? p : null;
+    }
+
+    // ── Read tracking (#2219): a test seam with one null check of production cost ──────────────────────────────────────────────────────────────────────────────
+
+    /// <summary>The pseudo site name a packed expert group is reported under by <see cref="StagedKeys"/> / <see cref="UnreadKeys"/>.</summary>
+    internal const string PackedKeyPrefix = "mlp.experts.*.";
+
+    /// <summary>Test seam: when set on the uploading thread, called with every freshly uploaded adapter (so a test can reach the instance a host's private cache holds).</summary>
+    [ThreadStatic] internal static Action<VulkanLoraAdapter>? OnUploadedForTest;
+
+    private Dictionary<(int Layer, string Proj), int>? _reads;
+
+    /// <summary>Test seam: starts (or restarts) counting <see cref="Get"/> / <see cref="GetExperts"/> lookups per key. Off by default: production pays one null check per lookup.</summary>
+    internal void TrackReads() => _reads = new();
+
+    private void CountRead((int, string) key) { _reads!.TryGetValue(key, out int n); _reads[key] = n + 1; }
+
+    /// <summary>Every staged key: own-pair sites by name, packed expert groups as <c>mlp.experts.*.{kind}</c>.</summary>
+    internal IEnumerable<(int Layer, string Proj)> StagedKeys => _layers.Keys.Concat(_packed.Keys.Select(k => (k.Layer, PackedKeyPrefix + k.Kind)));
+
+    /// <summary>Staged keys no lookup has read since <see cref="TrackReads"/>: an admitted, uploaded site the forward never applied (#2219). Requires <see cref="TrackReads"/>.</summary>
+    internal List<(int Layer, string Proj)> UnreadKeys()
+        => _reads is null ? throw new InvalidOperationException("TrackReads was not called.") : StagedKeys.Where(k => !_reads.ContainsKey(k)).OrderBy(k => k.Layer).ThenBy(k => k.Proj, StringComparer.Ordinal).ToList();
+
+    /// <summary>Lookups per key since <see cref="TrackReads"/> (test reporting).</summary>
+    internal IReadOnlyDictionary<(int Layer, string Proj), int> Reads => _reads ?? new Dictionary<(int, string), int>();
 
     /// <summary>Number of packed (layer, projection) expert groups (descriptor-set accounting, one per group).</summary>
     public int PackedGroupCount => _packed.Count;
@@ -561,6 +587,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// </summary>
     public LayerBuffers? Get(int layerIndex, string projName)
     {
+        if (_reads is not null) CountRead((layerIndex, projName));
         return _layers.TryGetValue((layerIndex, projName), out var lb) ? lb : null;
     }
 
@@ -597,7 +624,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
 internal sealed class VulkanLoraAdapterCache : IDisposable
 {
     private readonly VulkanDevice _device;
-    private readonly ConcurrentDictionary<(ILoraAdapter, VulkanLoraAdapter.FactorFormat, VulkanLoraAdapter.SiteContract), VulkanLoraAdapter> _entries = new();
+    // Keyed on plain values only (#2219): the contract's PackExperts (the one field that changes what is staged), never the contract object or its host name, so the legacy
+    // packExperts overloads and a host's own contract resolve to ONE upload of an adapter.
+    private readonly ConcurrentDictionary<(ILoraAdapter, VulkanLoraAdapter.FactorFormat, bool PackExperts), VulkanLoraAdapter> _entries = new();
     private readonly object _uploadLock = new();
     private bool _disposed;
 
@@ -618,7 +647,8 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
     public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, VulkanLoraAdapter.SiteContract contract)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var key = (adapter, format, contract);
+        ArgumentNullException.ThrowIfNull(contract);
+        var key = (adapter, format, contract.PackExperts);
         if (_entries.TryGetValue(key, out var existing)) return existing;
 
         // Serialise uploads — the upload path uses a transient ArrayPool
@@ -627,6 +657,7 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
         {
             if (_entries.TryGetValue(key, out existing)) return existing;
             var fresh = VulkanLoraAdapter.UploadAs(_device, adapter, format, contract);
+            VulkanLoraAdapter.OnUploadedForTest?.Invoke(fresh);   // #2219 test seam (null in production)
             if (!_entries.TryAdd(key, fresh))
             {
                 fresh.Dispose();

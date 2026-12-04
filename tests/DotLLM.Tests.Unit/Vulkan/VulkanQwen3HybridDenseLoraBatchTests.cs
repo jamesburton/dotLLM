@@ -19,6 +19,8 @@ namespace DotLLM.Tests.Unit.Vulkan;
 public sealed unsafe class VulkanQwen3HybridDenseLoraBatchTests : IDisposable
 {
     private readonly string _scratch = Directory.CreateTempSubdirectory("dotllm-vk-hybrid-lora-batch-").FullName;
+    private readonly Xunit.Abstractions.ITestOutputHelper _out;
+    public VulkanQwen3HybridDenseLoraBatchTests(Xunit.Abstractions.ITestOutputHelper output) => _out = output;
     private const float Tol = 2e-3f;
     private const float EffectMin = 5e-3f;
 
@@ -82,6 +84,24 @@ public sealed unsafe class VulkanQwen3HybridDenseLoraBatchTests : IDisposable
     private static readonly int[] Pos = [0, 1, 2, 3];
 
     /// <summary>Adapter A, none, adapter B and adapter A again in ONE batch, each with its own KV cache and GDN state, equal their own single-request forwards; A, B and base differ.</summary>
+    /// <summary>#2219: every site the Qwen3.5 dense hybrid staged (GDN, attention, FFN) is looked up by the forward (red arm inside <c>VulkanLoraReadTracking</c>).</summary>
+    [SkippableFact]
+    public void EveryStagedSite_IsReadByTheForward()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        string path = SyntheticQwen35HybridDenseMtpGguf.Write(Path.Combine(_scratch, "q35-reads.gguf"), withMtp: false);
+        using var gguf = GgufFile.Open(path);
+        var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        using var device = VulkanDevice.Create();
+        using var a = BuildAdapter(config, "a", 5);
+        DotLLM.Tests.Unit.Vulkan.Lora.VulkanLoraReadTracking.Run(() =>
+        {
+            using var m = VulkanQwen3HybridDenseTransformerModel.BuildFromGguf(device, gguf, config, spv);
+            using var kv = m.CreateKvCache(16);
+            using var r = m.Forward(Tok, Pos, -1, kv, a);
+        }, _out.WriteLine);
+    }
+
     [SkippableFact]
     public void ForwardBatch_MixedAdapterAdapterNone_EachRequestGetsItsOwn()
     {

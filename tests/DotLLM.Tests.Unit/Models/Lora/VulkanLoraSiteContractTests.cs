@@ -54,7 +54,6 @@ public sealed class VulkanLoraSiteContractTests
             {
                 VulkanLoraAdapter.SiteDisposition.Upload => true,
                 VulkanLoraAdapter.SiteDisposition.PackedExperts => contract.PackExperts && n.StartsWith("mlp.experts.", StringComparison.Ordinal),
-                VulkanLoraAdapter.SiteDisposition.HandledElsewhere => contract.HandledElsewhere is not null,
                 _ => false,
             };
             if (!ok) bad.Add($"'{n}' -> {d}");
@@ -92,9 +91,21 @@ public sealed class VulkanLoraSiteContractTests
         var packed = new VulkanLoraAdapter.SiteContract("h", PackExperts: true);
         Assert.Equal(VulkanLoraAdapter.SiteDisposition.PackedExperts, VulkanLoraAdapter.DispositionOf("mlp.experts.7.up_proj", LoraRegion.Any, packed));
         Assert.Equal(VulkanLoraAdapter.SiteDisposition.Upload, VulkanLoraAdapter.DispositionOf("mlp.shared_expert.up_proj", LoraRegion.Any, packed));
-        var elsewhere = new VulkanLoraAdapter.SiteContract("h", HandledElsewhere: p => p == "q_proj");
-        Assert.Equal(VulkanLoraAdapter.SiteDisposition.HandledElsewhere, VulkanLoraAdapter.DispositionOf("q_proj", LoraRegion.Any, elsewhere));
-        Assert.Equal(VulkanLoraAdapter.SiteDisposition.Upload, VulkanLoraAdapter.DispositionOf("k_proj", LoraRegion.Any, elsewhere));
+        Assert.Equal(VulkanLoraAdapter.SiteDisposition.Upload, VulkanLoraAdapter.DispositionOf("mlp.experts.7.up_proj", LoraRegion.Any, new VulkanLoraAdapter.SiteContract("h")));
+    }
+
+    /// <summary>
+    /// #2219: the contract holds plain values only, so contracts built per call compare equal and the upload cache (keyed on adapter, format and PackExperts) can never miss
+    /// and re-upload. A delegate member (the removed <c>HandledElsewhere</c>) would compare by reference: a capturing lambda per forward re-uploads the factors until OOM.
+    /// </summary>
+    [Fact]
+    public void SiteContract_HoldsPlainValuesOnly_SoPerCallContractsAreEqual()
+    {
+        var members = typeof(VulkanLoraAdapter.SiteContract).GetProperties(BindingFlags.Public | BindingFlags.Instance);
+        var delegates = members.Where(p => typeof(Delegate).IsAssignableFrom(p.PropertyType)).Select(p => p.Name).ToArray();
+        Assert.True(delegates.Length == 0, $"SiteContract has delegate members ({string.Join(", ", delegates)}): they break cache-key equality");
+        Assert.Equal(new VulkanLoraAdapter.SiteContract("h", true), new VulkanLoraAdapter.SiteContract("h", true));
+        Assert.Equal(new VulkanLoraAdapter.SiteContract("h", true).GetHashCode(), new VulkanLoraAdapter.SiteContract("h", true).GetHashCode());
     }
 
     [Fact]

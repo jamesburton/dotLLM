@@ -22,6 +22,20 @@ namespace DotLLM.Tests.Unit.Vulkan;
 [Collection("VulkanKernels")]
 public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
 {
+
+    /// <summary>
+    /// #2219: every site the Qwen3.5 MoE hybrid staged (GDN, attention, shared expert, packed routed-expert groups) is looked up by a prefill + decode forward (red arm
+    /// inside <c>VulkanLoraReadTracking</c>).
+    /// </summary>
+    [SkippableFact]
+    public void EveryStagedSite_IsReadByTheForward()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var fx = Fx.Build(5);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f);
+        DotLLM.Tests.Unit.Vulkan.Lora.VulkanLoraReadTracking.Run(() => Gpu(fx, spv, adapter, decode: true), _out.WriteLine);
+    }
+
     // F16 factor narrowing moves the logits in proportion to the adapter's effect (calibrated CPU-side over 36 draws: median 0.1-0.3% of the effect, the draws used here at 0.16-0.30%), so the
     // merged-oracle bound is a fixed floor plus 1% of the effect, and a mutant must clear 5% of it (5x the bound; the fused-path drop only loses the decode row, 10% of the effect).
     private const float MergeTol = 2e-3f, EffectFrac = 0.01f, Bf16EffectFrac = 0.03f, MutantFrac = 0.05f;   // BF16 (8 mantissa bits) is bounded at 3% of the effect, under the 5% a mutant must clear

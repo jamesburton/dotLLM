@@ -267,12 +267,15 @@ max |dlogit| 0.31, BF16 1.2e-3 / 0.36, text F16 8.0e-4 / 0.29, BF16 2.9e-4 / 0.1
 every GDN `ssm_out` and the MLA / per-expert sites).
 
 **Vulkan uploader site contract (#2215).** `VulkanLoraAdapter` has no site-name allow-list (one silently dropped every admitted site it did not list: the Mamba-3
-`in_proj` delta on #2182, `mlp.gate` before #2141). A host passes its `VulkanLoraAdapter.SiteContract` (host name, `PackExperts`, optional `HandledElsewhere`
-predicate), and every enumerated entry is then staged, packed (routed experts) or declared handled elsewhere. A region-scoped entry throws `LoraNotSupportedException`
+`in_proj` delta on #2182, `mlp.gate` before #2141). A host passes its `VulkanLoraAdapter.SiteContract` (host name, `PackExperts`; plain values only, so the upload cache, keyed on
+adapter, format and `PackExperts`, can never miss and re-upload, #2219), and every enumerated entry is then staged or packed (routed experts). A region-scoped entry throws `LoraNotSupportedException`
 naming the site and the host. Each Vulkan LoRA host declares static `VulkanLoraSiteNames`, `IsVulkanLoraSiteName` and `LoraSiteContract`, and its admission asserts
 that every site it accepts is a declared name. Two tests guard this:
 `VulkanLoraSiteContractTests` (device-free, per host) and `LoraNeverSilentlyDroppedTests.EveryVulkanLoraHost_DeclaresItsSiteContract_AndNoAdmittedSiteIsSkipped`,
-which fails for a new Vulkan host without the declaration.
+which fails for a new Vulkan host without the declaration. "Admitted and staged but never applied" is caught on the GPU (#2219): `VulkanLoraAdapter` counts
+`Get` / `GetExperts` lookups per key when a test turns it on (`TrackReads`; production pays one null check), and one parity class per host asserts that every staged
+key was read by a forward (`VulkanLoraForwardParityTests`, `VulkanQwen3HybridDenseLoraBatchTests`, `VulkanQwen3MoeHybridNonExpertLoraTests`:
+`EveryStagedSite_IsReadByTheForward`).
 
 **Real-data oracle (CPU, text prompt).** The AtomicChat adapter removes one direction `r = -lora_b` (unit norm, the same at every site) from every residual writer. The mean `|r . y|` of the projection
 output before / after the delta: `ffn_down` 0.513 / 0.0010, `ssm_out` 0.382 / 0.0006, `attn_output` 0.473 / 0.0010, so the adapted math is right, not merely consistent across backends. A synthetic

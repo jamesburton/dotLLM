@@ -38,9 +38,11 @@ public sealed class VulkanLoraForwardParityTests : IDisposable
     private const float RelTol = 1e-3f;
 
     private readonly string _scratch;
+    private readonly Xunit.Abstractions.ITestOutputHelper _out;
 
-    public VulkanLoraForwardParityTests()
+    public VulkanLoraForwardParityTests(Xunit.Abstractions.ITestOutputHelper output)
     {
+        _out = output;
         _scratch = Path.Combine(Path.GetTempPath(), $"dotllm-vk-lora-{Guid.NewGuid():N}");
         Directory.CreateDirectory(_scratch);
     }
@@ -48,6 +50,23 @@ public sealed class VulkanLoraForwardParityTests : IDisposable
     public void Dispose()
     {
         try { Directory.Delete(_scratch, recursive: true); } catch { /* best-effort */ }
+    }
+
+    /// <summary>#2219: every site the dense host staged for the adapter is looked up by the forward (admitted, uploaded and APPLIED; red arm inside <see cref="VulkanLoraReadTracking"/>).</summary>
+    [SkippableFact]
+    public void EveryStagedSite_IsReadByTheForward()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        string fixturePath = Path.Combine(_scratch, "base-reads.safetensors");
+        WriteSyntheticFixture(fixturePath);
+        var cfg = BuildConfig();
+        using var adapter = BuildSyntheticAdapter(cfg, rank: 4, alpha: 16f, zeroFactors: false, seed: 7);
+        VulkanLoraReadTracking.Run(() =>
+        {
+            using var sf = SafetensorsFile.Open(fixturePath);
+            using var model = VulkanTransformerModel.LoadFromSafetensors(sf, cfg, spvDir);
+            using ITensor logits = model.Forward([1, 2, 3], [0, 1, 2], deviceId: -1, kvCache: null, adapter: adapter);
+        }, _out.WriteLine);
     }
 
     [SkippableFact]

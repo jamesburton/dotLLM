@@ -80,7 +80,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: mtpState);
         if (mtpState is not null)
-            throw new NotSupportedException("Vulkan Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
+            throw new LoraNotSupportedException("Vulkan Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         ValidateLoraAdapter(adapter);
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
@@ -88,7 +88,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         LoraKernel(vk.Format);
         LastLoraDeviceBytes = vk.DeviceBytes;
         if (vk.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
-            throw new NotSupportedException($"Vulkan Qwen3.5 hybrid LoRA supports rank <= {LoraDeltaGemvFusedF32Kernel.MaxRank}; adapter '{adapter.Name}' has rank {vk.Rank}.");
+            throw new LoraNotSupportedException($"Vulkan Qwen3.5 hybrid LoRA supports rank <= {LoraDeltaGemvFusedF32Kernel.MaxRank}; adapter '{adapter.Name}' has rank {vk.Rank}.");
         long needed = (long)tokenIds.Length * vk.Rank;
         bool changed = _loraCache.Count != before;
         long neededBytes = needed * LoraTmpElemBytes(vk.Format);
@@ -116,7 +116,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     /// <summary>
     /// The site names this host's LoRA admission can accept (#2215; routed experts as <c>mlp.experts.0.*</c> samples of the <c>mlp.experts.{j}.*</c> pattern). Admission
     /// asserts every site it accepts is in this set (<see cref="IsVulkanLoraSiteName"/>), and the uploader stages every entry under <see cref="LoraSiteContract"/>, so a
-    /// device-free test can check that each admitted site is staged or declared handled elsewhere, never skipped.
+    /// device-free test can check that each admitted site is staged, never skipped.
     /// </summary>
     internal static readonly string[] VulkanLoraSiteNames =
         ["in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"];
@@ -127,22 +127,23 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     /// <summary>This host's uploader contract (#2215): every admitted site is staged; nothing is applied elsewhere.</summary>
     internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanQwen3HybridDenseTransformerModel));
 
+    /// <summary>Whole-adapter admission; every refusal is a <see cref="LoraNotSupportedException"/> naming the site (#2219: was NotSupportedException / ArgumentException).</summary>
     internal void ValidateLoraAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanQwen3HybridDenseTransformerModel));   // #2171
         if (adapter.Rank > MaxLoraRank)
-            throw new NotSupportedException($"Vulkan Qwen3.5 hybrid LoRA supports rank <= {MaxLoraRank}; adapter '{adapter.Name}' has rank {adapter.Rank}.");
+            throw new LoraNotSupportedException($"Vulkan Qwen3.5 hybrid LoRA supports rank <= {MaxLoraRank}; adapter '{adapter.Name}' has rank {adapter.Rank}.");
         LoraKernel(FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()));   // missing shaders / a bad DOTLLM_VK_LORA_FACTORS surface now, not mid-batch
         var entries = adapter.EnumerateWeights()
-            ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
+            ?? throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
         var kinds = _layout.LayerKind;
         foreach (var (layer, proj, region, w) in entries)
         {
             if (region != LoraRegion.Any)
-                throw new NotSupportedException($"LoRA adapter '{adapter.Name}': region-scoped entries ('{proj}', {region}) are not supported by the Qwen3.5 hybrid.");
+                throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': region-scoped entries ('{proj}', {region}) are not supported by the Qwen3.5 hybrid.");
             if ((uint)layer >= (uint)kinds.Length)
-                throw new ArgumentException($"LoRA adapter '{adapter.Name}' targets layer {layer}; the model has {kinds.Length} layers.");
+                throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' targets layer {layer}; the model has {kinds.Length} layers.");
             ref readonly var lb = ref _weights.Layers[layer];
             bool gdn = kinds[layer] == HybridLayerKind.GatedDeltaNet;
             (int inDim, int outDim) = proj switch
@@ -159,11 +160,11 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
                 "gate_proj" => (lb.Ffn.GateInputDim, lb.Ffn.GateOutputDim),
                 "up_proj" => (lb.Ffn.UpInputDim, lb.Ffn.UpOutputDim),
                 "down_proj" => (lb.Ffn.DownInputDim, lb.Ffn.DownOutputDim),
-                _ => throw new NotSupportedException(
+                _ => throw new LoraNotSupportedException(
                     $"LoRA adapter '{adapter.Name}': '{proj}' is not an adaptable site on layer {layer} ({(gdn ? "Gated DeltaNet" : "full attention")}) of the Qwen3.5 hybrid."),
             };
             if (w.InputDim != inDim || w.OutputDim != outDim)
-                throw new ArgumentException(
+                throw new LoraNotSupportedException(
                     $"LoRA adapter '{adapter.Name}' layer {layer} '{proj}' is {w.InputDim}x{w.OutputDim}; the base projection is {inDim}x{outDim}.");
             if (!IsVulkanLoraSiteName(proj))   // #2215: an admitted site must be a declared site name (the uploader contract test relies on it)
                 throw new InvalidOperationException($"{nameof(VulkanQwen3HybridDenseTransformerModel)} admitted LoRA site '{proj}', which is missing from {nameof(VulkanLoraSiteNames)}.");
