@@ -52,7 +52,7 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
     /// re-quantizing would add a re-quantization error of the same order as the delta. In grid mode every Q8_0-destined tensor is <c>k * 2^-e</c> per 32-block with an anchor
     /// <c>|k| = 127</c> at the block's first column and <c>|k| &lt;= 50</c> elsewhere, so the Q8_0 block scale is exactly <c>2^-e</c>; the controllers and the router are
     /// <c>k * 2^-e</c> with <c>|k| &lt;= 200</c> (exact in BF16); the per-expert scales are 0.5 or 1. A <see cref="BuildGridAdapter"/> delta is an integer multiple of the same
-    /// step, at most 18 steps per element (36 after an expert scale of 0.5, under the 77 of headroom), and never touches an anchor column, so <c>W + delta</c> (divided by an expert scale) stays exactly representable: the merged model
+    /// step, at most <c>nnz * gain</c> steps per element (18 at the default gain 3, 36 after an expert scale of 0.5; the Q8_0 headroom is 77, the controllers' 56), and never touches an anchor column, so <c>W + delta</c> (divided by an expert scale) stays exactly representable: the merged model
     /// stores the merged weights without rounding (<see cref="AssertMergedIsExact"/> proves it), and hook vs merged differ only in accumulation order and activation rounding.
     /// </summary>
     public bool Grid { get; }
@@ -106,11 +106,11 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
     }
 
     /// <summary>
-    /// A grid-mode adapter (<c>alpha == rank</c>, so the scale is 1): each row of A has <paramref name="nnzPerRow"/> entries of <c>+-{1, 2, 3} * 2^-pa</c> on ranks drawn from
+    /// A grid-mode adapter (<c>alpha == rank</c>, so the scale is 1): each row of A has <paramref name="nnzPerRow"/> entries of <c>+-{1 .. gain} * 2^-pa</c> on ranks drawn from
     /// <c>[minRank, rank)</c>, B is <c>{-1, 0, 1} * 2^-pb</c> with zero anchor columns, and <c>pa + pb</c> is the target tensor's grid exponent. The factors are exact in F16 and
     /// BF16 (so this adapter cannot see factor narrowing: the random-factor tests cover that).
     /// </summary>
-    public LoraAdapter BuildGridAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, int seed = 13, int nnzPerRow = 6, int minRank = 0)
+    public LoraAdapter BuildGridAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, int seed = 13, int nnzPerRow = 6, int minRank = 0, int gain = 3)
     {
         if (!Grid) throw new InvalidOperationException("grid adapters need a grid-mode fixture");
         var adapter = new LoraAdapter(name, rank, rank, ["fixture-grid"]);
@@ -128,7 +128,7 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
             int span = rank - minRank, nnz = Math.Min(nnzPerRow, span);
             for (int o = 0; o < outDim; o++)
                 foreach (int r in Enumerable.Range(minRank, span).OrderBy(_ => rng.Next()).Take(nnz))
-                    ((float*)a)[o * rank + r] = (rng.Next(2) == 0 ? -1 : 1) * rng.Next(1, 4) * av;
+                    ((float*)a)[o * rank + r] = (rng.Next(2) == 0 ? -1 : 1) * rng.Next(1, gain + 1) * av;
             adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inDim, outDim));
         }
         return adapter;

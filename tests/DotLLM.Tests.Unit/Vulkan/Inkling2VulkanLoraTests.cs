@@ -191,8 +191,9 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     }
 
     // Per-trace oracle (relative L2 at the first layer output the adapter touches): nothing chaotic happens upstream, so the floor is about one activation rounding.
-    private static float TraceFloor(Inkling2ActFormat act) => act switch { Inkling2ActFormat.F32 => 1e-5f, Inkling2ActFormat.F16 => 2e-3f, _ => 1.5e-2f };
-    private const float TraceFrac = 0.02f, TraceMinEffect = 1e-3f;
+    // Measured floors (PR body): F32 max 4.2e-4 (k_proj / v_proj: the F16 KV and the BF16 conv inputs digitize accumulation-order drift), F16 max 1.2e-3, BF16 max 6.6e-3; none scales with the effect.
+    private static float TraceFloor(Inkling2ActFormat act) => act switch { Inkling2ActFormat.F32 => 6e-4f, Inkling2ActFormat.F16 => 1.6e-3f, _ => 1e-2f };
+    private const float TraceFrac = 0.02f, TraceMinEffectFactor = 3f;
 
     private sealed record Traced(List<(string Name, float[] Data)> Traces, Dictionary<int, List<int>> Sel);
 
@@ -227,33 +228,55 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     /// Per-trace hook vs merged with the adapter on ONE layer: every trace before the first one the merged weights change must be bitwise equal across base, hook and merged (a wrong-layer
     /// or early application shows there); at that trace the layer's expert selections must agree, and the hook output must match the merged output to about one activation rounding.
     /// </summary>
-    private (double Effect, double Err, double Bound) PerTrace(Inkling2LoraFixture fx, ILoraAdapter adapter, int layer, bool controllers, Inkling2ActFormat act, string what,
-        bool? tmpBf16 = null, IReadOnlyList<ImageSpan>? images = null, int chunk = 128)
+    private sealed record TraceVerdict(string FirstName, string ExpectedName, string? EarlyChange, bool SameSelections, int Slot, double Effect, double Err, double Bound)
+    {
+        /// <summary>Why the hook fails the oracle (null = it passes).</summary>
+        public string? Failure(double margin = 1) =>
+            FirstName != ExpectedName ? $"the merged weights first change trace '{FirstName}', expected '{ExpectedName}'"
+            : EarlyChange is not null ? $"the hook changed '{EarlyChange}', before the adapted layer"
+            : !SameSelections ? $"slot {Slot} selections differ between hook and merged"
+            : Err > margin * Bound ? $"the hook differs from the merged weights at '{FirstName}' by relL2 {Err:E2} (effect {Effect:E2}); bound {Bound:E2} x {margin}"
+            : null;
+    }
+
+    /// <summary>Measures the per-trace oracle (see <see cref="PerTrace"/>); <paramref name="configure"/> runs on the hook model (mutants, tmp mode).</summary>
+    private TraceVerdict MeasureTrace(Inkling2LoraFixture fx, ILoraAdapter adapter, int layer, bool controllers, Inkling2ActFormat act,
+        IReadOnlyList<ImageSpan>? images = null, int chunk = 128, Action<VulkanInkling2TransformerModel>? configure = null)
     {
         var opt = Opt(act, chunk);
         var m = Vk(fx, opt);
-        m.LoraTmpBf16Override = tmpBf16;
-        Traced b = VkTraced(m, null, images), h = VkTraced(m, adapter, images);
+        Traced b = VkTraced(m, null, images);
+        configure?.Invoke(m);
+        Traced h = VkTraced(m, adapter, images);
         var mfx = Fx();
         mfx.Merge(adapter);
         mfx.AssertMergedIsExact();
         Traced o = VkTraced(Vk(mfx, opt), null, images);
         Assert.Equal(b.Traces.Select(t => t.Name), o.Traces.Select(t => t.Name));
+        Assert.Equal(b.Traces.Select(t => t.Name), h.Traces.Select(t => t.Name));
         int first = Enumerable.Range(0, b.Traces.Count).First(i => !b.Traces[i].Data.AsSpan().SequenceEqual(o.Traces[i].Data));
         string name = b.Traces[first].Name;
-        Assert.True(name == FirstTraceOf(layer, controllers), $"{what}: the merged weights first change trace '{name}', expected '{FirstTraceOf(layer, controllers)}'");
-        for (int i = 0; i < first; i++)
-            Assert.True(h.Traces[i].Data.AsSpan().SequenceEqual(b.Traces[i].Data), $"{what}: the hook changed '{h.Traces[i].Name}', before the adapted layer");
-        int slot = SlotOf(name);
-        Assert.True(h.Sel[slot].SequenceEqual(o.Sel[slot]) || Enumerable.Range(0, Prompt.Length).All(t => h.Sel[slot].GetRange(t * 2, 2).Order().SequenceEqual(o.Sel[slot].GetRange(t * 2, 2).Order())),
-            $"{what}: slot {slot} selections differ between hook and merged");
+        string? early = Enumerable.Range(0, first).Where(i => !h.Traces[i].Data.AsSpan().SequenceEqual(b.Traces[i].Data)).Select(i => h.Traces[i].Name).FirstOrDefault();
+        int slot = SlotOf(name), K = Inkling2LoraFixture.TopK;
+        bool same = h.Sel[slot].Count == o.Sel[slot].Count
+                    && Enumerable.Range(0, h.Sel[slot].Count / K).All(t => h.Sel[slot].GetRange(t * K, K).Order().SequenceEqual(o.Sel[slot].GetRange(t * K, K).Order()));
         double effect = RelL2(o.Traces[first].Data, b.Traces[first].Data), err = RelL2(h.Traces[first].Data, o.Traces[first].Data);
-        double bound = TraceFloor(act) + TraceFrac * effect;
-        _output.WriteLine($"{what}: at '{name}' effect relL2 {effect:E2}, hook vs merged relL2 {err:E2} ({err / effect:P2} of the effect), bound {bound:E2}");
-        Assert.True(effect > TraceMinEffect, $"{what}: the merged adapter barely moves '{name}' ({effect:E2})");
-        Assert.True(err <= bound, $"{what}: the hook differs from the merged weights at '{name}' by relL2 {err:E2} (effect {effect:E2}); bound {bound:E2}");
-        return (effect, err, bound);
+        return new TraceVerdict(name, FirstTraceOf(layer, controllers), early, same, slot, effect, err, TraceFloor(act) + TraceFrac * effect);
     }
+
+    private TraceVerdict PerTrace(Inkling2LoraFixture fx, ILoraAdapter adapter, int layer, bool controllers, Inkling2ActFormat act, string what,
+        bool? tmpBf16 = null, IReadOnlyList<ImageSpan>? images = null, int chunk = 128)
+    {
+        var v = MeasureTrace(fx, adapter, layer, controllers, act, images, chunk, m => m.LoraTmpBf16Override = tmpBf16);
+        _output.WriteLine($"{what}: at '{v.FirstName}' effect relL2 {v.Effect:E2}, hook vs merged relL2 {v.Err:E2} ({v.Err / v.Effect:P2} of the effect), bound {v.Bound:E2}");
+        Assert.True(v.Failure() is null, $"{what}: {v.Failure()}");
+        Assert.True(v.Effect > TraceMinEffectFactor * TraceFloor(act), $"{what}: the merged adapter moves '{v.FirstName}' by relL2 {v.Effect:E2}, under {TraceMinEffectFactor}x the floor: the oracle could not fail");
+        return v;
+    }
+
+    /// <summary>The single-site adapter: gain 10 on the dense sites and the controllers (a weak site would sit under the floor), 3 on the expert banks (whose merged delta doubles under a 0.5 scale).</summary>
+    private static LoraAdapter SiteAdapter(Inkling2LoraFixture fx, int layer, string site)
+        => fx.BuildGridAdapter($"{layer}-{site}", SitesOf(layer, site), 5, gain: site.StartsWith("experts:", StringComparison.Ordinal) ? 3 : 10);
 
     /// <summary>One site (an expert kind = every expert of the layer; a controller kind = its down / gain / forget) on one layer, alone: hook == merged at that layer's output.</summary>
     [SkippableTheory]
@@ -261,8 +284,34 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     public void SingleSite_OnOneLayer_MatchesTheMergedWeights(int layer, string site, Inkling2ActFormat act)
     {
         var fx = Fx();
-        using var adapter = fx.BuildGridAdapter($"{layer}-{site}", SitesOf(layer, site), 5);
+        using var adapter = SiteAdapter(fx, layer, site);
         PerTrace(fx, adapter, layer, site.StartsWith("controllers:", StringComparison.Ordinal), act, $"{act} layer {layer} {site}");
+    }
+
+    /// <summary>
+    /// Each mutant against the per-site oracle it targets (single-site adapter on looped global layer 3, which has every site kind and both passes): the oracle must reject it by at least 4x.
+    /// </summary>
+    public static IEnumerable<object[]> TraceMutants() =>
+    [
+        ["SkipSite", "q_proj", "q_proj"], ["SkipSite", "k_proj", "k_proj"], ["SkipSite", "v_proj", "v_proj"], ["SkipSite", "o_proj", "o_proj"], ["SkipSite", "gate_attn", "gate_attn"],
+        ["SkipSite", "attn_sink_proj", "attn_sink_proj"], ["SkipSite", "rel_proj", "rel_proj"], ["SkipSite", "k_conv_proj", "k_conv_proj"], ["SkipSite", "v_conv_proj", "v_conv_proj"],
+        ["SkipSite", "mlp.gate", "mlp.gate"], ["SkipSite", "mlp.experts.*.gate_proj", "experts:gate_proj"], ["SkipSite", "mlp.experts.*.up_proj", "experts:up_proj"],
+        ["SkipSite", "mlp.experts.*.down_proj", "experts:down_proj"], ["SkipSite", "controllers.*", "controllers:attn"],
+        ["WrongLayer", null!, "q_proj"], ["Pass0Only", null!, "controllers:mlp"], ["SwapGateUp", null!, "experts:gate_proj"],
+    ];
+
+    [SkippableTheory]
+    [MemberData(nameof(TraceMutants))]
+    public void Mutant_FailsThePerSiteOracle(string mutantName, string? mutSite, string site)
+    {
+        const int layer = 3;
+        var fx = Fx();
+        using var adapter = SiteAdapter(fx, layer, site);
+        var v = MeasureTrace(fx, adapter, layer, site.StartsWith("controllers:", StringComparison.Ordinal), Inkling2ActFormat.F32,
+            configure: m => { m.LoraMut = Enum.Parse<VulkanInkling2TransformerModel.LoraMutantVk>(mutantName); m.LoraMutSite = mutSite; });
+        string? why = v.Failure(margin: 4);
+        _output.WriteLine($"{mutantName} {mutSite} on layer {layer} {site}: {why ?? "SURVIVED"} (err {v.Err:E2}, bound {v.Bound:E2}, {v.Err / v.Bound:F1}x)");
+        Assert.True(why is not null, $"{mutantName} {mutSite} survived the per-site oracle: err {v.Err:E2} under 4x the bound {v.Bound:E2}");
     }
 
     /// <summary>Every site of a looped global layer at rank 70 through both tmp modes on each 16-bit arm (the end-to-end tmp check is the F32 arm's).</summary>
@@ -287,6 +336,9 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         var spans = new[] { new ImageSpan(3, MakeImage(4)) };
         using var adapter = fx.BuildGridAdapter("img0", Inkling2LoraFixture.SitesOf(0).Select(s => (0, s.Proj)), 5);
         PerTrace(fx, adapter, 0, false, Inkling2ActFormat.F16, "F16 act, image + LoRA on layer 0", images: spans, chunk: 5);
+        var drop = MeasureTrace(fx, adapter, 0, false, Inkling2ActFormat.F16, spans, 5, m => m.LoraMut = VulkanInkling2TransformerModel.LoraMutantVk.DropOnImages);
+        _output.WriteLine($"DropOnImages (F16, per trace): {drop.Failure(margin: 4) ?? "SURVIVED"}");
+        Assert.True(drop.Failure(margin: 4) is not null, "the image-path-drops-the-adapter mutant survived the per-trace oracle");
     }
 
     // ───────────────────────────── all sites: ranks, activation arms, tmp modes ─────────────────────────────
@@ -299,7 +351,7 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     public void AllSites_AnyRank_EachActivationArm_MatchTheMergedWeights(Inkling2ActFormat act, int rank, int minRank)
     {
         var fx = Fx();
-        using var adapter = fx.BuildGridAdapter("all", Inkling2LoraFixture.AllSites(), rank, minRank: minRank);
+        using var adapter = SeparatedGrid("all", Inkling2LoraFixture.AllSites(), rank, minRank);
         var m = Vk(fx, Opt(act));
         HookVsMerged(fx, adapter, act, $"{act} act, rank {rank}{(minRank > 0 ? $" (ranks >= {minRank} only)" : "")}", model: m);
         Assert.True(m.LoraDenseDispatches > 0 && m.LoraExpertDispatches > 0, "the dense and the expert-indexed delta kernels must both have run");
@@ -312,7 +364,7 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     public void Stage1Tmp_Bf16Default_AndF32OptOut_MatchTheMergedWeights(Inkling2ActFormat act, bool bf16)
     {
         var fx = Fx();
-        using var adapter = fx.BuildGridAdapter("all", Inkling2LoraFixture.AllSites(), 40);
+        using var adapter = SeparatedGrid("all", Inkling2LoraFixture.AllSites(), 40);
         HookVsMerged(fx, adapter, act, $"{act} act, {(bf16 ? "BF16" : "F32")} tmp", tmpBf16: bf16);
     }
 
@@ -321,7 +373,7 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     {
         // MaxChunk 5 splits the 12-token prompt into 5 + 5 + 2: a chunk-0-only bug, or a stale per-chunk delta buffer, shows against the merged model and the single-chunk run.
         var fx = Fx();
-        using var adapter = fx.BuildGridAdapter("all", Inkling2LoraFixture.AllSites(), 5);
+        using var adapter = SeparatedGrid("all", Inkling2LoraFixture.AllSites(), 5);
         var (effect, _, _) = HookVsMerged(fx, adapter, Inkling2ActFormat.F32, "chunked (5)", chunk: 5);
         float[] chunked = VkRun(Vk(fx, Opt(Inkling2ActFormat.F32, 5)), adapter).Logits, whole = VkRun(Vk(fx, Opt(Inkling2ActFormat.F32)), adapter).Logits;
         float err = MaxAbs(chunked, whole);
@@ -354,8 +406,9 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     public void NarrowFactors_StayAFractionOfTheEffect_AgainstF32Factors(int formatId, float frac)
     {
         var format = (VulkanLoraAdapter.FactorFormat)formatId;
-        var m = Vk(Fx(grid: false), Opt(Inkling2ActFormat.F32));
-        using var adapter = Inkling2LoraFixture.BuildAdapter("all", Inkling2LoraFixture.AllSites(), 5, Alpha);
+        var fx = Fx(grid: false, q8Exact: true);
+        var m = Vk(fx, Opt(Inkling2ActFormat.F32));
+        using var adapter = SeparatedRandom(fx, 5, 0.15f);
         m.FactorFormatOverride = VulkanLoraAdapter.FactorFormat.F32;
         Out f32 = VkRun(m, adapter);
         m.FactorFormatOverride = format;
@@ -366,36 +419,6 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         _output.WriteLine($"{format} factors vs F32 factors: {err:G3} ({err / effect:P2} of {effect:G4})");
         Assert.True(effect > MinEffect);
         Assert.True(err < Floor + frac * effect, $"{format} factors differ from F32 factors by {err} (effect {effect})");
-    }
-
-    // ───────────────────────────── mutants ─────────────────────────────
-
-    public static IEnumerable<object[]> Mutants() =>
-    [
-        ["SkipSite", "q_proj"], ["SkipSite", "k_proj"], ["SkipSite", "v_proj"], ["SkipSite", "o_proj"], ["SkipSite", "gate_attn"], ["SkipSite", "attn_sink_proj"], ["SkipSite", "rel_proj"],
-        ["SkipSite", "k_conv_proj"], ["SkipSite", "v_conv_proj"], ["SkipSite", "mlp.gate"], ["SkipSite", "mlp.experts.*.gate_proj"], ["SkipSite", "mlp.experts.*.up_proj"],
-        ["SkipSite", "mlp.experts.*.down_proj"], ["SkipSite", "controllers.*"],
-        ["WrongLayer", null!], ["Pass0Only", null!], ["SwapGateUp", null!],
-    ];
-
-    /// <summary>Each mutant against the merged-weights oracle: it must miss the parity bound by at least 4x (so the parity tests above can fail).</summary>
-    [SkippableTheory]
-    [MemberData(nameof(Mutants))]
-    public void Mutant_FailsTheMergedOracle(string mutantName, string? site)
-    {
-        var fx = Fx();
-        var opt = Opt(Inkling2ActFormat.F32);
-        var m = Vk(fx, opt);
-        using var adapter = fx.BuildGridAdapter("m", Inkling2LoraFixture.AllSites(), 5);
-        Out o = Merged(adapter, opt), b = VkRun(m, null);
-        float effect = MaxAbs(o.Logits, b.Logits), bound = Floor + F32Frac * effect;
-        m.LoraMut = Enum.Parse<VulkanInkling2TransformerModel.LoraMutantVk>(mutantName);
-        m.LoraMutSite = site;
-        Out bad = VkRun(m, adapter);
-        m.LoraMut = VulkanInkling2TransformerModel.LoraMutantVk.None;
-        float err = MaxAbs(bad.Logits, o.Logits);
-        _output.WriteLine($"{mutantName} {site}: misses the merged oracle by {err:G4} ({err / bound:F1}x the bound {bound:G3}; effect {effect:G4})");
-        Assert.True(err > 4 * bound, $"{mutantName} {site} survived: {err} vs the merged oracle, under 4x the bound {bound}");
     }
 
     // ───────────────────────────── images ─────────────────────────────
@@ -416,7 +439,7 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     {
         var fx = Fx();
         var spans = new[] { new ImageSpan(3, MakeImage(4)) };   // positions 3..6 straddle the chunk-5 boundary
-        using var adapter = fx.BuildGridAdapter("img", Inkling2LoraFixture.AllSites(), 5);
+        using var adapter = SeparatedGrid("img", Inkling2LoraFixture.AllSites(), 5);
         var m = Vk(fx, Opt(act, 5));
         var (effect, _, bound) = HookVsMerged(fx, adapter, act, $"{act} act, image + LoRA", chunk: 5, images: spans, model: m);
         Out o = Merged(adapter, Opt(act, 5), spans);
@@ -457,6 +480,52 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         Assert.True(err < CpuTol, $"base Vulkan differs from the CPU by {err} on the q8-exact fixture");
     }
 
+    // A near-tie top-k decision flips on any perturbation (the floors above), and a flip makes logit parity meaningless: the end-to-end tests draw their adapter seed so that the CPU
+    // reference on the exact same weights (the merged grid fixture, or the q8-exact fixture with the adapter) keeps every top-k margin above this.
+    private const float SeparatedMargin = 5e-3f;
+
+    private float CpuMinMargin(Inkling2LoraFixture exactFx, ILoraAdapter? adapter)
+    {
+        CpuRun(Cpu(exactFx), adapter);
+        return MinMargin(LastCpuScores);
+    }
+
+    /// <summary>The first grid adapter (seed 13 up) whose merged model routes every token with a top-k margin above <see cref="SeparatedMargin"/>.</summary>
+    private LoraAdapter SeparatedGrid(string name, IEnumerable<(int, string)> sites, int rank, int minRank = 0)
+    {
+        var list = sites.ToList();
+        var gen = Fx();
+        for (int seed = 13; seed < 64; seed++)
+        {
+            float margin;
+            using (var probe = gen.BuildGridAdapter(name, list, rank, seed, minRank: minRank))
+            {
+                var mfx = Fx();
+                mfx.Merge(probe);
+                margin = CpuMinMargin(mfx, null);
+            }
+            if (margin <= SeparatedMargin) continue;
+            _output.WriteLine($"{name} rank {rank}: grid seed {seed}, min top-k margin {margin:E2}");
+            return gen.BuildGridAdapter(name, list, rank, seed, minRank: minRank);
+        }
+        throw new InvalidOperationException($"no grid adapter seed keeps the routing separated for {name} rank {rank}");
+    }
+
+    /// <summary>The first random-factor all-sites adapter (seed 11 up) whose CPU run on <paramref name="exactFx"/> keeps every top-k margin above <see cref="SeparatedMargin"/>.</summary>
+    private LoraAdapter SeparatedRandom(Inkling2LoraFixture exactFx, int rank, float amplitude)
+    {
+        for (int seed = 11; seed < 64; seed++)
+        {
+            float margin;
+            using (var probe = Inkling2LoraFixture.BuildAdapter("all", Inkling2LoraFixture.AllSites(), rank, Alpha, seed, amplitude))
+                margin = CpuMinMargin(exactFx, probe);
+            if (margin <= SeparatedMargin) continue;
+            _output.WriteLine($"random rank {rank}: seed {seed}, min top-k margin {margin:E2}");
+            return Inkling2LoraFixture.BuildAdapter("all", Inkling2LoraFixture.AllSites(), rank, Alpha, seed, amplitude);
+        }
+        throw new InvalidOperationException($"no random adapter seed keeps the routing separated at rank {rank}");
+    }
+
     private static float MinMargin(Dictionary<int, float[]> scores)
     {
         float min = float.MaxValue;
@@ -477,7 +546,7 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         var fx = Fx(grid: false, q8Exact: true);
         var vk = Vk(fx, Opt(Inkling2ActFormat.F32));
         vk.FactorFormatOverride = VulkanLoraAdapter.FactorFormat.F32;
-        using var adapter = Inkling2LoraFixture.BuildAdapter("all", Inkling2LoraFixture.AllSites(), 40, Alpha, amplitude: 0.1f);
+        using var adapter = SeparatedRandom(fx, 40, 0.1f);
         var cpu = Cpu(fx);
         Out cb = CpuRun(cpu, null), ca = CpuRun(cpu, adapter), va = VkRun(vk, adapter);
         AssertSameSelections(ca, va, "adapted CPU vs Vulkan");

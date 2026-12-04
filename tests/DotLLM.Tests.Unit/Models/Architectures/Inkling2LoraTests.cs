@@ -115,6 +115,14 @@ public sealed class Inkling2LoraTests : IDisposable
         var mfx = new Inkling2LoraFixture(grid: true);
         mfx.Merge(adapter);
         mfx.AssertMergedIsExact();
+        // the Vulkan suite's single-site adapters: gain 10 on every non-expert site of every layer stays exact too
+        for (int l = 0; l < Inkling2LoraFixture.NumLayers; l++)
+        {
+            using var strong = probe.BuildGridAdapter("strong", Inkling2LoraFixture.SitesOf(l).Where(s => !s.Proj.StartsWith("mlp.experts.", StringComparison.Ordinal)).Select(s => (l, s.Proj)), 5, gain: 10);
+            using var sfx = new Inkling2LoraFixture(grid: true);
+            sfx.Merge(strong);
+            sfx.AssertMergedIsExact();
+        }
         // the self-check can fail: push one element past its block's anchor (the block scale changes, the block no longer round-trips)
         using var bad = new Inkling2LoraFixture(grid: true);
         bad.Tensors["blk.0.attn_q.weight"].Data[1] = MathF.ScaleB(200f, -bad.GridExp["blk.0.attn_q.weight"]);
