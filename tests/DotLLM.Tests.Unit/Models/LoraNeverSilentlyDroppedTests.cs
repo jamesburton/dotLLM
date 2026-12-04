@@ -130,6 +130,29 @@ public sealed class LoraNeverSilentlyDroppedTests
         _output.WriteLine($"{names.Count} concrete IModel types in {string.Join(", ", ShippedAssemblies().Select(a => a.GetName().Name))}");
     }
 
+    /// <summary>
+    /// #2215: every Vulkan LoRA host (a <c>DotLLM.Vulkan</c> model that claims <see cref="IModel.SupportsRuntimeLora"/>) declares its admitted site names and its uploader
+    /// contract, and every admitted name is staged or declared handled elsewhere, never skipped by the uploader. A new Vulkan host without the declaration fails here.
+    /// </summary>
+    [Fact]
+    public void EveryVulkanLoraHost_DeclaresItsSiteContract_AndNoAdmittedSiteIsSkipped()
+    {
+        var hosts = ConcreteModels().Where(t => t.Assembly == typeof(VulkanLoraAdapter).Assembly && Uninitialized(t).SupportsRuntimeLora).ToList();
+        Assert.True(hosts.Count >= 3, $"only {hosts.Count} Vulkan LoRA hosts enumerated");
+        var failures = new List<string>();
+        foreach (var t in hosts)
+        {
+            try
+            {
+                var bad = DotLLM.Tests.Unit.Models.Lora.VulkanLoraSiteContractTests.Violations(t);
+                if (bad.Count > 0) failures.Add($"{t.Name}: {string.Join(", ", bad)}");
+                _output.WriteLine($"{t.Name}: site contract OK");
+            }
+            catch (Exception ex) when (ex is Xunit.Sdk.XunitException) { failures.Add(ex.Message); }
+        }
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+    }
+
     [Fact]
     public void TheApplierSet_IsExactlyTheDocumentedOne()
     {

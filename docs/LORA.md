@@ -265,6 +265,14 @@ max |dlogit| 0.31, BF16 1.2e-3 / 0.36, text F16 8.0e-4 / 0.29, BF16 2.9e-4 / 0.1
 `ScaledLoraAdapter` (alpha x weight, factors and the CPU stage-2 cache shared); every uploader and validator walks `EnumerateWeights()`, never a name list, so a wrapped adapter loses no site (a name scan once dropped
 every GDN `ssm_out` and the MLA / per-expert sites).
 
+**Vulkan uploader site contract (#2215).** `VulkanLoraAdapter` has no site-name allow-list (one silently dropped every admitted site it did not list: the Mamba-3
+`in_proj` delta on #2182, `mlp.gate` before #2141). A host passes its `VulkanLoraAdapter.SiteContract` (host name, `PackExperts`, optional `HandledElsewhere`
+predicate), and every enumerated entry is then staged, packed (routed experts) or declared handled elsewhere. A region-scoped entry throws `LoraNotSupportedException`
+naming the site and the host. Each Vulkan LoRA host declares static `VulkanLoraSiteNames`, `IsVulkanLoraSiteName` and `LoraSiteContract`, and its admission asserts
+that every site it accepts is a declared name. Two tests guard this:
+`VulkanLoraSiteContractTests` (device-free, per host) and `LoraNeverSilentlyDroppedTests.EveryVulkanLoraHost_DeclaresItsSiteContract_AndNoAdmittedSiteIsSkipped`,
+which fails for a new Vulkan host without the declaration.
+
 **Real-data oracle (CPU, text prompt).** The AtomicChat adapter removes one direction `r = -lora_b` (unit norm, the same at every site) from every residual writer. The mean `|r . y|` of the projection
 output before / after the delta: `ffn_down` 0.513 / 0.0010, `ssm_out` 0.382 / 0.0006, `attn_output` 0.473 / 0.0010, so the adapted math is right, not merely consistent across backends. A synthetic
 all-12-site adapter (q/k/v, `in_proj_*`, gate/up included, rank 2) agrees between CPU and Vulkan (max KL 2.5e-4 image, 2.3e-4 text) and visibly acts on CPU (KL 3.8e-2). `IsCompatible` knows the GDN sites and
