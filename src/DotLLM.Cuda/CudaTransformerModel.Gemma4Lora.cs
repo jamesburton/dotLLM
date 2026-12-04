@@ -25,6 +25,13 @@ public sealed unsafe partial class CudaTransformerModel
     /// <summary>Number of Gemma 4 sites the last-staged adapter ran (lets a test prove the hook was reached).</summary>
     internal long Gemma4LoraAppliedSites => _g4Lora?.AppliedSites ?? 0;
 
+    /// <summary>Admits every request's adapter (and its route) before any request of a per-sequence batch runs, so a refusal never follows an earlier request's KV advance.</summary>
+    private void ValidateBatchAdapters(IReadOnlyList<DotLLM.Core.Models.SequenceForwardRequest> requests)
+    {
+        for (int i = 0; i < requests.Count; i++)
+            if (requests[i].Adapter is { } ra) { RequireAdapterAcceptable(ra); RequireLoraRoute(requests[i].KvCache); }
+    }
+
     /// <summary>Per-site admission of the Gemma 4 forward: names every entry that has no hook, so nothing is uploaded and then skipped.</summary>
     private void RequireGemma4AdapterAcceptable(ILoraAdapter adapter)
     {

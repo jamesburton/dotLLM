@@ -4485,6 +4485,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             return new[] { ForwardRequest(requests[0], deviceId) };
         }
 
+        // Admit EVERY request's adapter before any request runs (#2159 review): a refusal on request i must not follow an earlier request's KV advance.
+        for (int i = 0; i < requests.Count; i++)
+            if (requests[i].Adapter is { } batchAdapter) RequireAdapterAcceptable(batchAdapter);
+
         // Partition into "simple" (fused batched path) and "complex" (per-seq fallback).
         // Simple = no LoRA adapter, KvCache is VulkanKvCache, and the model itself
         // carries no MLA / MoE layer (dense VulkanTransformerModel does not support

@@ -296,6 +296,32 @@ public sealed class LoraNeverSilentlyDroppedTests
         Assert.Contains("CudaTransformerModel", ex.Message);
     }
 
+    private static SequenceForwardRequest[] TwoRequests(ILoraAdapter? second)
+        => [new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = null!, Adapter = null },
+            new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = null!, Adapter = second }];
+
+    private static DotLLM.Core.Lora.LoraAdapter DoraAdapter()
+    {
+        var a = new DotLLM.Core.Lora.LoraAdapter("dora", rank: 1, alpha: 1f, targetModules: ["q_proj"]);
+        nint f = DotLLM.Core.Lora.LoraAdapter.AllocAligned(4);
+        a.AddLayerWeights(0, "q_proj", new LoraLayerWeights(f, f, 4, 4, MagnitudeHandle: f));
+        return a;
+    }
+
+    /// <summary>
+    /// A refused adapter on request 1 must be refused BEFORE request 0 runs (it would advance request 0's KV cache first otherwise). The uninitialised models cannot run a forward at all, so
+    /// the refusal surfacing as <see cref="LoraNotSupportedException"/> (not a null dereference from starting to run request 0) shows the admission precedes any work; CUDA Gemma 4 and the Vulkan dense host (#2159).
+    /// </summary>
+    [Fact]
+    public void ForwardBatch_AdmitsEveryRequestsAdapter_BeforeAnyRequestRuns()
+    {
+        var cuda = UninitCudaGemma4();
+        Assert.Throws<LoraNotSupportedException>(() => cuda.ForwardBatch(TwoRequests(SiteAdapter((0, "mlp.experts.1.down_proj"))), 0));
+        Assert.Throws<LoraNotSupportedException>(() => cuda.ForwardBatch(TwoRequests(DoraAdapter()), 0));
+        var vk = (DotLLM.Vulkan.VulkanTransformerModel)Uninitialized(typeof(DotLLM.Vulkan.VulkanTransformerModel));
+        Assert.Throws<LoraNotSupportedException>(() => vk.ForwardBatch(TwoRequests(DoraAdapter()), 0));
+    }
+
     private static DotLLM.Core.Lora.LoraAdapter SiteAdapter(params (int Layer, string Proj)[] sites)
     {
         var a = new DotLLM.Core.Lora.LoraAdapter("sites", rank: 1, alpha: 1f, targetModules: ["x"]);
