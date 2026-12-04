@@ -2566,7 +2566,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             // below would otherwise leave earlier requests' KV advanced when a later request's adapter is refused.
             for (int i = 0; i < requests.Count; i++)
                 if (requests[i].Adapter is { } ga) { RequireAdapterAcceptable(ga); RequireLoraRoute(requests[i].KvCache); }
-            if (_isGemmaFamily) AdmitBatchF32DenseLora(requests);
+            if (_isGemma4) AdmitBatchGemma4Lora(requests);   // #2143 review: Gemma 4 factors + stage-1 tmp, in request order
+            else if (_isGemmaFamily) AdmitBatchF32DenseLora(requests);
             var fallback = new ITensor[requests.Count];
             for (int i = 0; i < requests.Count; i++)
             {
@@ -2641,7 +2642,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             return Forward(tokenIds, positions, deviceId, kvCache);   // #2131: a zero delta would still turn -0 into +0; the base forward is bit-identical
         _context.MakeCurrent();
         if (_isGemma4)
-            StageGemma4Lora(adapter);   // F16 factors for the F32 Gemma 4 forward (#2159); the F16-activation staging below does not apply
+            StageGemma4Lora(adapter, tokenIds.Length);   // F16 factors for the F32 Gemma 4 forward (#2159); the F16-activation staging below does not apply
         else if (_isGemmaFamily) StageF32DenseLora(adapter, tokenIds.Length);   // F16 factors read by the fused kernel against F32 activations (#2160); admitted in the staging (#2143)
         else StageAdapter(adapter, tokenIds.Length);
 

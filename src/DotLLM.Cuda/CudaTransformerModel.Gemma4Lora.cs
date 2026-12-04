@@ -7,7 +7,7 @@ namespace DotLLM.Cuda;
 /// (<see cref="CudaLoraWeightsF16"/>, half the F32 bytes, widened in registers) and each site runs the fused two-launch low-rank kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>,
 /// F32 accumulate, any rank) through <see cref="CudaMoeLoraHook.ApplySite"/> right after the base projection, before the per-head norms / RoPE for q/k/v, after the o projection and
 /// before the GeGLU for gate/up, after the down projection for down: the CPU <c>RunGemma4Layer</c> / <c>Gemma4DenseFfn</c> order. The packed weights are never merged, expanded or touched.
-/// The stage-1 tmp is F32 unless <c>DOTLLM_LORA_TMP=bf16</c> (same parser as the Qwen3.5 hybrid).
+/// The stage-1 tmp is BF16 by default and F32 with <c>DOTLLM_LORA_TMP=f32</c> (same parser and default as the Qwen3.5 hybrid, #2142); it is sized and admitted at staging for the forward's row count, never grown mid-forward.
 /// Sites: q/k/v/o and the dense (shared) gate/up/down. The routed experts (fused gate_up bank, per-expert down scale), region-scoped entries and the self-conditioning module have no hook
 /// here and are refused by name. The CUDA Gemma 4 forward is autoregressive only (no diffusion canvas forward), so the diffusion region split never arises.
 /// <b>Build-verified only on the dev host (no NVIDIA GPU); the CUDA tests listed in the PR must run on the RTX 3060.</b>
@@ -24,6 +24,15 @@ public sealed unsafe partial class CudaTransformerModel
 
     /// <summary>Stage-1 tmp format the last Gemma 4 site used (true = BF16, false = F32), for the test diagnostics that record which kernel variant each arm ran.</summary>
     internal bool? Gemma4LoraLastTmpBf16 { get; private set; }
+
+    /// <summary>Source adapter of the staged Gemma 4 hook (null when none): lets a test prove a refused switch kept the previous adapter.</summary>
+    internal ILoraAdapter? Gemma4LoraStagedSource => _g4Lora?.Source;
+
+    /// <summary>Stage-1 tmp bytes the staged Gemma 4 hook holds (0 when none), for the staging-time sizing tests.</summary>
+    internal long Gemma4LoraTmpCapacityBytes => _g4Lora?.TmpCapacityBytes ?? 0;
+
+    /// <summary>Count of Gemma 4 site entries with an adapter active (incremented before the delta launch): zero growth across a refused forward proves no compute was reached.</summary>
+    internal long Gemma4LoraSiteEntries { get; private set; }
 
     /// <summary>Number of Gemma 4 sites the last-staged adapter ran (lets a test prove the hook was reached).</summary>
     internal long Gemma4LoraAppliedSites => _g4Lora?.AppliedSites ?? 0;
@@ -71,13 +80,60 @@ public sealed unsafe partial class CudaTransformerModel
                 $"LoRA adapter '{adapter.Name}' is not compatible with the loaded model (layer count, hidden size, or per-projection dimensions mismatch).");
     }
 
-    /// <summary>Stages <paramref name="adapter"/> as F16 factors for the Gemma 4 forward (once per adapter instance).</summary>
-    private void StageGemma4Lora(ILoraAdapter adapter)
+    /// <summary>
+    /// Stages <paramref name="adapter"/> as F16 factors for the Gemma 4 forward (once per adapter instance) and sizes its stage-1 tmp for <paramref name="rows"/> rows, before any
+    /// compute of the forward (#2143 review). The new factors are staged BEFORE the previous adapter's are released (as <c>StageF32DenseLora</c>): a refused switch (factors or tmp)
+    /// disposes only what it just built and leaves the previous adapter staged and usable.
+    /// </summary>
+    private void StageGemma4Lora(ILoraAdapter adapter, int rows)
     {
-        if (_g4Lora is not null && ReferenceEquals(_g4Lora.Source, adapter)) return;
-        _g4Lora?.Dispose();
-        _g4Lora = null;
-        _g4Lora = new CudaMoeLoraHook(adapter, numExperts: 0);
+        if (_g4Lora is not null && ReferenceEquals(_g4Lora.Source, adapter))
+        {
+            _g4Lora.TmpBf16Override = Gemma4LoraTmpBf16Override;
+            _g4Lora.ReserveTmp(rows);   // a longer prompt than the last: admitted here, the old tmp stays valid on a refusal
+            return;
+        }
+        var staged = new CudaMoeLoraHook(adapter, numExperts: 0);   // throws (admission) with the previous adapter still live
+        try
+        {
+            staged.TmpBf16Override = Gemma4LoraTmpBf16Override;
+            staged.ReserveTmp(rows);
+        }
+        catch { staged.Dispose(); throw; }
+        var old = _g4Lora;
+        _g4Lora = staged;
+        old?.Dispose();
+    }
+
+    /// <summary>
+    /// Admits the device memory a batch's adapters need on the Gemma 4 forward before any request runs (#2143 review; the twin of <c>AdmitBatchF32DenseLora</c>). The requests run
+    /// one at a time and <see cref="StageGemma4Lora"/> stages a new adapter's factors and tmp BEFORE releasing the previous hook, so the peak is walked in request order; a same-adapter
+    /// request that needs a bigger tmp allocates the grown one before freeing the old. A refusal leaves every request of the batch un-run.
+    /// </summary>
+    private void AdmitBatchGemma4Lora(IReadOnlyList<DotLLM.Core.Models.SequenceForwardRequest> requests)
+    {
+        bool bf16 = Gemma4LoraTmpBf16Override ?? Architectures.CudaQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
+        ILoraAdapter? staged = _g4Lora?.Source;
+        long stagedFactors = _g4Lora?.DeviceBytes ?? 0, stagedTmp = _g4Lora?.TmpCapacityBytes ?? 0, delta = 0, peak = 0;
+        int adapters = 0;
+        foreach (var r in requests)
+        {
+            if (r.Adapter is not { } a || LoraScale.IsZero(a)) continue;   // a zero-scale adapter runs the base forward: nothing is staged
+            adapters++;
+            long tmp = CudaMoeLoraHook.TmpBytesFor(r.TokenIds.Length, a.Rank, bf16);
+            if (ReferenceEquals(staged, a))
+            {
+                if (tmp > stagedTmp) { peak = Math.Max(peak, delta + tmp); delta += tmp - stagedTmp; stagedTmp = tmp; }
+                continue;
+            }
+            long factors = CudaLoraWeightsF16.PlannedBytes(a);
+            peak = Math.Max(peak, delta + factors + tmp);          // the new hook (factors + its own tmp) while the previous one is still resident
+            delta += factors + tmp - (stagedFactors + stagedTmp);  // then the previous hook is released
+            staged = a; stagedFactors = factors; stagedTmp = tmp;
+        }
+        if (adapters == 0) return;
+        CudaAdmission.EnsureFits($"LoRA staging of a {adapters}-request adapter batch (Gemma 4 forward)", peak,
+            remedies: "Use lower-rank adapters, fewer distinct adapters per batch, a shorter prompt, or free GPU memory");
     }
 
     /// <summary>Applies the active adapter's delta for one (layer, proj) site of the Gemma 4 forward: <c>y += scale * A (B x)</c> on the F32 rows. No-op without an adapter or a site.</summary>
@@ -87,6 +143,7 @@ public sealed unsafe partial class CudaTransformerModel
         var hook = _g4Lora;
         if (hook is null || !ReferenceEquals(hook.Source, _currentAdapter))
             throw new InvalidOperationException("A Gemma 4 LoRA forward ran without its adapter staged.");
+        Gemma4LoraSiteEntries++;
         hook.Layer = layer;
         hook.Mutation = Gemma4LoraMutation;
         hook.TmpBf16Override = Gemma4LoraTmpBf16Override;

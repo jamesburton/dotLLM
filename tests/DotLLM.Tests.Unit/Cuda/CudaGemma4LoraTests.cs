@@ -335,4 +335,123 @@ public sealed class CudaGemma4LoraTests : IDisposable
             return 0;
         });
     }
+
+    // ---- Host rules shared with the F32 dense forward (#2143 review of #2188): admission before compute, stage-then-release, tmp sized at staging ----------------------------------------
+
+    private static void Refusing(long extraBytes, Action body)
+    {
+        CudaAdmission.FreeBytesOverride = () => CudaAdmission.ReserveBytes + extraBytes;   // admission sees exactly this much free above the reserve
+        try { body(); }
+        finally { CudaAdmission.FreeBytesOverride = null; }
+    }
+
+    /// <summary>
+    /// A batch whose LATER adapter cannot be admitted is refused whole, before request 0 runs: request 0's KV stays at length 0 and no site was entered. With the memory restored the same
+    /// batch runs (a control that could have disagreed). Mutant (runner): drop the <c>AdmitBatchGemma4Lora</c> call from ForwardBatch, request 0 then advances its KV before request 1 throws.
+    /// </summary>
+    [SkippableFact]
+    public void Gemma4_Batch_LaterAdapterNotAdmitted_LeavesRequestZeroUntouched()
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU");
+        string path = Write(Build(Kit.MoeCfg, false));
+        using var small = Kit.BuildAdapter("cu-g4-adm-small", Kit.MoeCfg, new Kit.Spec(Rank: 4));
+        using var big = Kit.BuildAdapter("cu-g4-adm-big", Kit.MoeCfg, new Kit.Spec(Rank: 64, Seed: 2));
+        Cu(path, m =>
+        {
+            m.Gemma4LoraTmpBf16Override = false;
+            using var kv0 = m.CreateKvCache(16); using var kv1 = m.CreateKvCache(16);
+            var batch = new[]
+            {
+                new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv0, Adapter = small },
+                new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv1, Adapter = big },
+            };
+            long rows = Tok.Length, tmpSmall = rows * 4 * sizeof(float);
+            long smallBytes = CudaLoraWeightsF16.PlannedBytes(small), bigBytes = CudaLoraWeightsF16.PlannedBytes(big), tmpBig = rows * 64 * sizeof(float);
+            long free = smallBytes + tmpSmall + (bigBytes + tmpBig) / 2;   // request 0 alone fits; the batch's peak (small resident while big stages) does not
+            Assert.True(free < smallBytes + tmpSmall + bigBytes + tmpBig && free >= smallBytes + tmpSmall);
+            long refusals = CudaAdmission.RefusalCount;
+            Refusing(free, () => Assert.Throws<DeviceMemoryAdmissionException>(() => m.ForwardBatch(batch, -1)));
+            Assert.True(CudaAdmission.RefusalCount > refusals, "the seam refused nothing");
+            Assert.Equal(0, kv0.CurrentLength);
+            Assert.Equal(0, kv1.CurrentLength);
+            Assert.Equal(0, m.Gemma4LoraSiteEntries);
+            Assert.Null(m.Gemma4LoraStagedSource);
+            var results = m.ForwardBatch(batch, -1);   // control: with the memory back the same batch runs
+            foreach (var t in results) t.Dispose();
+            Assert.Equal(Tok.Length, kv0.CurrentLength);
+            Assert.Equal(Tok.Length, kv1.CurrentLength);
+            return 0;
+        });
+    }
+
+    /// <summary>
+    /// A refused adapter switch keeps the previous adapter staged and usable (the new one is staged before the old is released). Mutant (runner): dispose <c>_g4Lora</c> before staging, as
+    /// the reviewed head did: the staged source is then null after the refusal.
+    /// </summary>
+    [SkippableFact]
+    public void Gemma4_RefusedAdapterSwitch_KeepsThePreviousAdapterStagedAndUsable()
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU");
+        string path = Write(Build(Kit.MoeCfg, false));
+        using var a = Kit.BuildAdapter("cu-g4-sw-a", Kit.MoeCfg, new Kit.Spec(Rank: 4));
+        using var b = Kit.BuildAdapter("cu-g4-sw-b", Kit.MoeCfg, new Kit.Spec(Rank: 64, Seed: 2));
+        Cu(path, m =>
+        {
+            m.Gemma4LoraTmpBf16Override = false;
+            float[] first; using (ITensor t = m.Forward(Tok, Pos, -1, null, a)) first = Last(Kit.Flat(t), m.Config.VocabSize);
+            Assert.Same(a, m.Gemma4LoraStagedSource);
+            long tmpBefore = m.Gemma4LoraTmpCapacityBytes;
+            Refusing(CudaLoraWeightsF16.PlannedBytes(b) / 4, () => Assert.Throws<DeviceMemoryAdmissionException>(() => m.Forward(Tok, Pos, -1, null, b)));
+            Assert.Same(a, m.Gemma4LoraStagedSource);                  // the refused switch released nothing
+            Assert.Equal(tmpBefore, m.Gemma4LoraTmpCapacityBytes);
+            // Factors admitted but the tmp is not: the half-built hook is disposed, the previous one stays.
+            Refusing(CudaLoraWeightsF16.PlannedBytes(b) + 16, () => Assert.Throws<DeviceMemoryAdmissionException>(() => m.Forward(Tok, Pos, -1, null, b)));
+            Assert.Same(a, m.Gemma4LoraStagedSource);
+            float[] again; using (ITensor t = m.Forward(Tok, Pos, -1, null, a)) again = Last(Kit.Flat(t), m.Config.VocabSize);
+            Assert.Equal(0f, Kit.MaxDiff(first, again));               // same adapter, same logits, bit for bit
+            return 0;
+        });
+    }
+
+    /// <summary>
+    /// The stage-1 tmp is sized and admitted at staging for the forward's row count: a long prefill after a short one is refused before any site is entered (the reviewed head grew the tmp
+    /// inside the first site, after the embedding and norm were enqueued), and admitted once the memory is there. Mutant (runner): size the tmp lazily in <c>ApplySite</c> only.
+    /// </summary>
+    [SkippableFact]
+    public void Gemma4_LongPrefillAfterShort_TmpAdmittedAtStaging_NotMidForward()
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU");
+        string path = Write(Build(Kit.MoeCfg, false));
+        using var ad = Kit.BuildAdapter("cu-g4-tmp", Kit.MoeCfg, new Kit.Spec(Rank: 64));
+        Cu(path, m =>
+        {
+            m.Gemma4LoraTmpBf16Override = false;
+            using (m.Forward(Tok.AsSpan(0, 2), Pos.AsSpan(0, 2), -1, null, ad)) { }   // short: tmp sized for 2 rows
+            long shortBytes = m.Gemma4LoraTmpCapacityBytes, entries = m.Gemma4LoraSiteEntries;
+            Assert.Equal(2L * 64 * sizeof(float), shortBytes);
+            using var kv = m.CreateKvCache(16);
+            Refusing(256, () => Assert.Throws<DeviceMemoryAdmissionException>(() => m.Forward(Tok, Pos, -1, kv, ad)));   // growth is 9 rows x 64 x 4 B = 2304 B > 256 B
+            Assert.Equal(entries, m.Gemma4LoraSiteEntries);   // refused before any site ran
+            Assert.Equal(0, kv.CurrentLength);
+            Assert.Equal(shortBytes, m.Gemma4LoraTmpCapacityBytes);
+            using (m.Forward(Tok, Pos, -1, kv, ad)) { }       // admitted with the memory back
+            Assert.Equal((long)Tok.Length * 64 * sizeof(float), m.Gemma4LoraTmpCapacityBytes);
+            return 0;
+        });
+    }
+
+    /// <summary>A zero-scale adapter on the Gemma 4 and diffusion entry points returns the base logits bit for bit (no site runs, nothing is staged).</summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Gemma4_ZeroScaleAdapter_IsBitIdenticalToBase(bool diffusion)
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU");
+        string path = Write(Build(Kit.MoeCfg, diffusion));
+        using var zero = Kit.BuildAdapter("cu-g4-zero", Kit.MoeCfg, new Kit.Spec(Alpha: 0f));
+        using var live = Kit.BuildAdapter("cu-g4-zero-ctl", Kit.MoeCfg, new Kit.Spec());
+        float[] baseLogits = CuRun(path, null), zeroLogits = CuRun(path, zero), liveLogits = CuRun(path, live);
+        Assert.Equal(0f, Kit.MaxDiff(baseLogits, zeroLogits));
+        Assert.True(Kit.MaxDiff(baseLogits, liveLogits) > EffectMin, "the control adapter must move the logits, else the zero-scale arm proves nothing");
+    }
 }
