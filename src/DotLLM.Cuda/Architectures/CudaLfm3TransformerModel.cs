@@ -531,6 +531,7 @@ public sealed unsafe partial class CudaLfm3TransformerModel : IModel
         fixed (int* p = ids) CudaDriverApi.cuMemcpyHtoDAsync_v2(idDev, (nint)p, (nuint)(R * sizeof(int)), streamH).ThrowOnError();
         fixed (int* p = positions) CudaDriverApi.cuMemcpyHtoDAsync_v2(posDev, (nint)p, (nuint)(R * sizeof(int)), streamH).ThrowOnError();
         EmbedRows(ids, idDev, hidden, R);
+        Tap("embed", positions[0], hidden, R * H);
 
         for (int i = 0; i < _layers.Length; i++)
         {
@@ -541,23 +542,30 @@ public sealed unsafe partial class CudaLfm3TransformerModel : IModel
             {
                 Project(l.In, norm, proj, R);
                 ApplyLora(i, Lfm3LoraSites.InProj, norm, proj, R);
+                Tap($"L{i}.in_proj", positions[0], proj, R * 3 * H);
                 _lfm2.Conv(l.ConvState, proj, l.ConvWeight, mix, _lCache, H, R, streamH);
+                Tap($"L{i}.conv", positions[0], mix, R * H);
                 Project(l.Out, mix, norm, R);
                 ApplyLora(i, Lfm3LoraSites.OutProj, mix, norm, R);
             }
             else Attention(l, i, R, positions, posDev, norm, kc, vc);
+            Tap($"L{i}.mixer", positions[0], norm, R * H);
             if (l.PostOperatorNorm != 0 && Mutation != Lfm3Mutant.NoPostNorms) _kernels.LaunchRmsNormF32(norm, l.PostOperatorNorm, norm, H, eps, R, streamH);
             _kernels.LaunchAddF32(residual, norm, hidden, R * H, streamH);
+            Tap($"L{i}.res1", positions[0], hidden, R * H);
 
             Copy(residual, hidden, hb);
             _kernels.LaunchRmsNormF32(hidden, l.FfnNorm, norm, H, eps, R, streamH);
             Project(l.Gate, norm, gate, R); Project(l.Up, norm, up, R);
+            Tap($"L{i}.ffn_gate", positions[0], gate, R * F);
             ApplyLora(i, Lfm3LoraSites.GateProj, norm, gate, R); ApplyLora(i, Lfm3LoraSites.UpProj, norm, up, R);   // before SwiGLU
             _kernels.LaunchSwiGLUF32(gate, up, gate, F, R, streamH);
+            Tap($"L{i}.swiglu", positions[0], gate, R * F);
             Project(l.Down, gate, norm, R);
             ApplyLora(i, Lfm3LoraSites.DownProj, gate, norm, R);   // takes the SwiGLU output
             if (l.PostFfnNorm != 0 && Mutation != Lfm3Mutant.NoPostNorms) _kernels.LaunchRmsNormF32(norm, l.PostFfnNorm, norm, H, eps, R, streamH);
             _kernels.LaunchAddF32(residual, norm, hidden, R * H, streamH);
+            Tap($"L{i}.res2", positions[0], hidden, R * H);
         }
 
         if (headRows <= 0) return;
@@ -567,6 +575,18 @@ public sealed unsafe partial class CudaLfm3TransformerModel : IModel
         Project(_output, headIn, logits, headRows);
         _stream.Synchronize();
         CudaDriverApi.cuMemcpyDtoH_v2(result.DataPointer + (nint)((long)resultRow * Config.VocabSize * sizeof(float)), logits, (nuint)((long)headRows * Config.VocabSize * sizeof(float))).ThrowOnError();
+    }
+
+    /// <summary>Test seam (diagnosis only, null in production): called with a stage name, the chunk's first position and a host copy of that stage's F32 rows; each call synchronises the stream.</summary>
+    internal Action<string, int, float[]>? StageTap { get; set; }
+
+    private void Tap(string stage, int firstPosition, nint device, int floats)
+    {
+        if (StageTap is null) return;
+        _stream.Synchronize();
+        var host = new float[floats];
+        fixed (float* p = host) CudaDriverApi.cuMemcpyDtoH_v2((nint)p, device, (nuint)((long)floats * sizeof(float))).ThrowOnError();
+        StageTap(stage, firstPosition, host);
     }
 
     private void EmbedRows(ReadOnlySpan<int> ids, nint idDev, nint hidden, int R)
@@ -596,6 +616,7 @@ public sealed unsafe partial class CudaLfm3TransformerModel : IModel
         nint q = Scratch("q", (long)R * qE * sizeof(float)), k = Scratch("k", (long)R * kvE * sizeof(float)), v = Scratch("v", (long)R * kvE * sizeof(float));
         nint gate = Scratch("attn_gate", (long)R * nh * sizeof(float)), attnOut = Scratch("attn_out", (long)R * qE * sizeof(float));
         Project(l.Q, norm, q, R); Project(l.K, norm, k, R); Project(l.V, norm, v, R); Project(l.AttnGate, norm, gate, R);
+        Tap($"L{layerIndex}.q", positions[0], q, R * qE); Tap($"L{layerIndex}.k", positions[0], k, R * kvE); Tap($"L{layerIndex}.v", positions[0], v, R * kvE); Tap($"L{layerIndex}.gate", positions[0], gate, R * nh);
         // q / k / v deltas join before QK-norm and RoPE; the gate delta joins the gate LOGITS (the attention kernel applies the sigmoid).
         ApplyLora(layerIndex, Lfm3LoraSites.QProj, norm, q, R); ApplyLora(layerIndex, Lfm3LoraSites.KProj, norm, k, R);
         ApplyLora(layerIndex, Lfm3LoraSites.VProj, norm, v, R); ApplyLora(layerIndex, Lfm3LoraSites.AttnGate, norm, gate, R);
@@ -614,6 +635,7 @@ public sealed unsafe partial class CudaLfm3TransformerModel : IModel
         Copy(vc[slot] + (nint)(positions[0] * rowBytes), stage, R * rowBytes);
 
         _lfm3.Attention(q, kc[slot], vc[slot], gate, posDev, attnOut, R, nh, nkv, hd, Mutation == Lfm3Mutant.SlidingAsGlobal ? 0 : l.Window, 1.0f / MathF.Sqrt(hd), streamH);
+        Tap($"L{layerIndex}.attn_out", positions[0], attnOut, R * qE);
         Project(l.O, attnOut, norm, R);
         ApplyLora(layerIndex, Lfm3LoraSites.OProj, attnOut, norm, R);   // takes the sigmoid-gated attention output
     }
