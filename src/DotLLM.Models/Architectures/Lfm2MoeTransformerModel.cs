@@ -490,6 +490,7 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
         Span<int> unique = _s.MoeUniqueExperts.AsSpan(0, E);
 
         // Router LoRA (#2210): the shared MoE router hook (#2131) adds (alpha / rank) * (x B) A to the raw logits inside Route, before the selection bias, sigmoid and top-k.
+        if (DotLLM.Cpu.MoeRoutingProbe.Sink is not null) DotLLM.Cpu.MoeRoutingProbe.Layer = layer;   // routing tap: which layer the next Route call is (as TransformerModel, #1706)
         ILoraAdapter? routerAdapter = _activeAdapter is { } ad && ad.GetLayerWeights(layer, Lfm2Lora.Router) is not null && LoraMut != LoraMutantCpu.SkipRouter ? ad : null;
         int uniqueCount = MoeSwiGluMlp.Route(
             hidden: new ReadOnlySpan<float>(normOut, T * H), gateWeights: moe.Gate,

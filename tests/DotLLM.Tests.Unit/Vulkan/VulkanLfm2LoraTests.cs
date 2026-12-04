@@ -327,7 +327,7 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         float[] vkEffect = vkAd.Zip(vkBase, (a, b) => a - b).ToArray(), cpuEffect = cpuAd.Zip(cpuBase, (a, b) => a - b).ToArray();
         float err = MaxDiff(vkEffect, cpuEffect);
         output.WriteLine($"effect scale {MaxAbs(cpuEffect):E3}, vulkan-vs-cpu effect error {err:E3}, base vulkan-vs-cpu {MaxDiff(vkBase, cpuBase):E3}");
-        Assert.True(MaxAbs(cpuEffect) > 1e-3f);
+        Assert.True(MaxAbs(cpuEffect) > 1e-3f, $"cpu adapter effect {MaxAbs(cpuEffect):E3} is not > 1e-3");
         Assert.True(err < 0.02f * MaxAbs(cpuEffect) + 1e-4f, $"effect error {err:E3} vs scale {MaxAbs(cpuEffect):E3}");
 
         static void Rows2(VulkanLfm2MoeTransformerModel m, ILoraAdapter? a, out float[] r)
@@ -727,31 +727,95 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         if (experts.Length > 0) Assert.True(vk.LoraExpertDispatches > 0, "the expert hooks never ran");
     }
 
+    /// <summary>
+    /// Smallest gap, over every (layer, token) a run routes, between the K-th and (K+1)-th largest LFM2 SELECTION score: <c>sigmoid(logit) + selection_bias</c>, the
+    /// quantity top-k is taken on (the router logits come from <see cref="DotLLM.Cpu.MoeRoutingProbe.LogitsSink"/>, after the router LoRA delta).
+    /// </summary>
+    private sealed class SelectionGapSink(IReadOnlyDictionary<int, float[]> biasByLayer) : DotLLM.Cpu.MoeRoutingProbe.ILogitsSink
+    {
+        public float MinGap = float.PositiveInfinity;
+        public int Count;
+        public void Record(int layer, int token, int topK, ReadOnlySpan<float> logits)
+        {
+            var bias = biasByLayer[layer];
+            Span<float> score = stackalloc float[logits.Length];
+            for (int e = 0; e < logits.Length; e++) score[e] = 1f / (1f + MathF.Exp(-logits[e])) + bias[e];
+            score.Sort();
+            MinGap = MathF.Min(MinGap, score[^topK] - score[^(topK + 1)]);
+            Count++;
+        }
+    }
+
+    /// <summary>The fixture's per-layer selection bias (<c>blk.{l}.exp_probs_b.bias</c>), read from the GGUF the CPU model loads.</summary>
+    private Dictionary<int, float[]> SelectionBiases()
+    {
+        Directory.CreateDirectory(_dir);
+        string path = Path.Combine(_dir, "bias.gguf");
+        File.WriteAllBytes(path, Build());
+        using var g = GgufFile.Open(path);
+        var biases = new Dictionary<int, float[]>();
+        foreach (int layer in MoeLayers)
+            biases[layer] = new ReadOnlySpan<float>((void*)g.TensorDataPointer($"blk.{layer}.exp_probs_b.bias"), Config.Moe!.NumExperts).ToArray();
+        return biases;
+    }
+
+    /// <summary>
+    /// On the CPU model, for the uncached prompt the effect comparison uses: how many (layer, token, expert) selections <paramref name="ad"/> moves, of how many, and the
+    /// smallest selection-score gap of the base run and of the adapted run.
+    /// </summary>
+    internal (int Changed, int Selections, float BaseGap, float AdaptedGap) CpuRouterMargins(Lfm2MoeTransformerModel cpu, ILoraAdapter ad, IReadOnlyDictionary<int, float[]> biases)
+    {
+        var baseTap = new RoutingTap(); var adTap = new RoutingTap();
+        var baseGap = new SelectionGapSink(biases); var adGap = new SelectionGapSink(biases);
+        try
+        {
+            DotLLM.Cpu.MoeRoutingProbe.Sink = baseTap; DotLLM.Cpu.MoeRoutingProbe.LogitsSink = baseGap; cpu.ResetSequenceState();
+            Rows(((IModel)cpu).Forward([1, 4, 7], [0, 1, 2], -1, null, null));
+            DotLLM.Cpu.MoeRoutingProbe.Sink = adTap; DotLLM.Cpu.MoeRoutingProbe.LogitsSink = adGap; cpu.ResetSequenceState();
+            Rows(((IModel)cpu).Forward([1, 4, 7], [0, 1, 2], -1, null, ad));
+        }
+        finally { DotLLM.Cpu.MoeRoutingProbe.Sink = null; DotLLM.Cpu.MoeRoutingProbe.LogitsSink = null; }
+        static HashSet<(int, int, int)> Sel(RoutingTap t) => t.Calls.SelectMany((c, call) => Enumerable.Range(0, c.Length / 2).SelectMany(tok => new[] { (call, tok, c[tok * 2]), (call, tok, c[tok * 2 + 1]) })).ToHashSet();
+        var b = Sel(baseTap);
+        return (b.Except(Sel(adTap)).Count(), b.Count, baseGap.MinGap, adGap.MinGap);
+    }
+
+    /// <summary>
+    /// Selection-score gap the effect comparison needs on BOTH runs: a gap below the Vulkan-vs-CPU drift of the router inputs lets the two hosts pick different experts
+    /// for the same token, which moves the logits by far more than any LoRA error and fails the effect parity for a reason that is not the router hook. The first Radeon
+    /// run of this test (9f5a2000) failed the parity bound with the adapter of seed 2210, whose adapted run has a CPU selection gap of 8.3e-5 (a near-tie). The base run's
+    /// smallest gap on this fixture is 4.1e-3, and every other Vulkan-vs-CPU MoE effect test on the same base passes, so the router drift is below it; 2e-3 leaves half of it.
+    /// </summary>
+    private const float RouterSelectionMargin = 2e-3f;
+
+    /// <summary>
+    /// The router delta joins the logits BEFORE the top-k: with 4 experts / top-2 it must be able to change the SELECTION, not only the weights. The adapter is the first
+    /// seed (CPU-asserted, deterministic) that moves at least one selection while every base and adapted selection keeps a gap of <see cref="RouterSelectionMargin"/>;
+    /// then the Vulkan model must follow the CPU model's effect.
+    /// </summary>
     [SkippableFact]
     public void Router_ChangesTheSelectedExperts_AsOnTheCpuModel()
     {
-        // The router delta joins the logits BEFORE the top-k: with 4 experts / top-2 it must be able to change the SELECTION, not only the weights.
         var cpu = LoadCpu("cpu.gguf");
-        var ad = MakeMoeAdapter(4, 12f, router: true, [], []);
-        var baseTap = new RoutingTap(); var adTap = new RoutingTap();
-        try
+        var biases = SelectionBiases();
+        LoraAdapter? ad = null;
+        var tried = new List<string>();
+        for (int seed = 2210; seed < 2250 && ad is null; seed++)
         {
-            DotLLM.Cpu.MoeRoutingProbe.Sink = baseTap; cpu.ResetSequenceState();
-            Rows(((IModel)cpu).Forward([1, 4, 7, 2, 9], [0, 1, 2, 3, 4], -1, null, null));
-            DotLLM.Cpu.MoeRoutingProbe.Sink = adTap; cpu.ResetSequenceState();
-            Rows(((IModel)cpu).Forward([1, 4, 7, 2, 9], [0, 1, 2, 3, 4], -1, null, ad));
+            var candidate = MakeMoeAdapter(4, 12f, router: true, [], [], seed);
+            var m = CpuRouterMargins(cpu, candidate, biases);
+            string line = $"seed {seed}: moved {m.Changed} of {m.Selections} selections, min selection gap base {m.BaseGap:E3}, adapted {m.AdaptedGap:E3}";
+            output.WriteLine(line);
+            tried.Add(line);
+            if (m.Changed > 0 && m.BaseGap >= RouterSelectionMargin && m.AdaptedGap >= RouterSelectionMargin) ad = candidate;
         }
-        finally { DotLLM.Cpu.MoeRoutingProbe.Sink = null; }
-        static HashSet<(int, int, int)> Sel(RoutingTap t) => t.Calls.SelectMany((c, call) => Enumerable.Range(0, c.Length / 2).SelectMany(tok => new[] { (call, tok, c[tok * 2]), (call, tok, c[tok * 2 + 1]) })).ToHashSet();
-        var changed = Sel(baseTap).Except(Sel(adTap)).Count();
-        output.WriteLine($"router adapter changed {changed} (layer, token, expert) selections of {Sel(baseTap).Count}");
-        Assert.True(changed > 0, "the router adapter did not move any selection: the test could not distinguish before-top-k from after-top-k");
-        // ... and the Vulkan model follows the CPU model's effect on exactly this adapter (the Vulkan top-k saw the delta too).
+        Assert.True(ad is not null, $"no router adapter both moved a selection and kept every selection gap >= {RouterSelectionMargin:E1}: " + string.Join("; ", tried));
+
         var vk = Load("base.gguf");
-        var (vkEffect, cpuEffect, _) = Effects(vk, cpu, ad);
-        float err = MaxDiff(vkEffect, cpuEffect), scale = MaxAbs(cpuEffect);
-        output.WriteLine($"selection-moving router: effect scale {scale:E3}, error {err:E3} ({err / scale:P2})");
-        Assert.True(err < 0.03f * scale + 1e-3f);
+        var (vkEffect, cpuEffect, baseDist) = Effects(vk, cpu, ad!);
+        float err = MaxDiff(vkEffect, cpuEffect), scale = MaxAbs(cpuEffect), bound = 0.03f * scale + 1e-3f;
+        output.WriteLine($"selection-moving router: effect scale {scale:E3}, error {err:E3} ({err / scale:P2}), bound {bound:E3}, base vulkan-vs-cpu {baseDist:E3}");
+        Assert.True(err < bound, $"router effect vulkan vs cpu {err:E3} >= bound {bound:E3} (effect scale {scale:E3}, base vulkan-vs-cpu {baseDist:E3})");
     }
 
     [SkippableTheory]
@@ -783,7 +847,7 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         // alpha 0 folds into B, so every delta is exactly +0; the adapter-aware MoE routes (indexed kernels instead of the grouped coopmat ones) may differ from the base routes by kernel noise only.
         float d = MaxDiff(baseline, withZero);
         output.WriteLine($"zero-scale MoE adapter vs base: max difference {d:E3} (scale {MaxAbs(baseline):E3})");
-        Assert.True(d < Tol(baseline));
+        Assert.True(d < Tol(baseline), $"zero-scale MoE adapter vs base {d:E3} >= {Tol(baseline):E3}");
         var live = MakeMoeAdapter(4, 6f, router: true, ["gate_proj", "up_proj", "down_proj"], [1, 3]);
         Assert.NotEqual(baseline, Run(model, live));
         Assert.Equal(baseline, Run(model, null));   // nothing left behind: the base routes are bit-identical again
