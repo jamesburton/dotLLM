@@ -28,7 +28,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>Test seam: a deliberately wrong delta (mutants); <see cref="CudaMoeLoraHook.Mutant.None"/> in production.</summary>
     internal CudaMoeLoraHook.Mutant LoraMutation { get; set; }
 
-    /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (F32 by default, <c>bf16</c> opts in; as the Qwen3.5 hybrid).</summary>
+    /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 by default, <c>f32</c> opts out; as the Qwen3.5 hybrid).</summary>
     internal bool? LoraTmpBf16Override { get; set; }
 
     /// <summary>The staged hook of the last adapter, for tests (mutants, applied-site counts); null before the first adapter forward.</summary>

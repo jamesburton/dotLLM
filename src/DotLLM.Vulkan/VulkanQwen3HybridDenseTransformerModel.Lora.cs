@@ -29,20 +29,20 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
             ?? throw new NotSupportedException($"Vulkan LoRA ({f} factors) needs the lora_delta_* shaders, which are missing from this build.");
     }
 
-    // LoRA stage-1 tmp[rows, rank] storage (#2110): F32 by default (a measured precision-rule-1 exception, docs/PRECISION.md E22: BF16 tmp is measurably lossy for
-    // cancelling adapters, CUDA KL 1.1e-3 / 2.1e-3). DOTLLM_LORA_TMP=bf16 opts in to BF16 tmp (2 bytes, widened on read, F32 accumulate); f32 is also accepted.
+    // LoRA stage-1 tmp[rows, rank] storage (#2110): BF16 by default since 2026-12-03 (docs/PRECISION.md E22: the F32 exception was withdrawn; the CUDA KL 1e-3 that motivated it is the W2A8 int8-activation
+    // noise floor, Vulkan measures 5e-7). DOTLLM_LORA_TMP=f32 opts out to F32 tmp; bf16 is also accepted. The device needs storageBuffer16BitAccess and F16/BF16 factors, otherwise F32 tmp is used (Bf16TmpUsable).
     private static bool? s_loraTmpBf16Env;
 
     private static bool LoraTmpBf16FromEnv() => s_loraTmpBf16Env ??= ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
 
-    /// <summary>Unset or <c>f32</c> means F32 (the default), <c>bf16</c> means BF16; any other value (for example <c>fp32</c>) is an error rather than a silent default.</summary>
-    internal static bool ParseLoraTmpEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? false
-        : v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
+    /// <summary>Unset or <c>bf16</c> means BF16 (the default since 2026-12-03, docs/PRECISION.md E22), <c>f32</c> means F32 (the opt-out); any other value (for example <c>fp32</c>) is an error rather than a silent default.</summary>
+    internal static bool ParseLoraTmpEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
+        : v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? false
         : throw new ArgumentException($"DOTLLM_LORA_TMP='{v}' is not one of f32, bf16.");
 
     /// <summary>
     /// Store the LoRA stage-1 <c>tmp[rows, rank]</c> intermediate as BF16 (2 bytes, widened on read, F32 accumulate) instead of F32 (#2110).
-    /// Default off (F32); when on, F16/BF16 factors only (F32 factors keep F32 tmp) and the device needs <c>storageBuffer16BitAccess</c>. <c>DOTLLM_LORA_TMP=bf16</c> or this override (tests) turns it on.
+    /// Default on (BF16); needs F16/BF16 factors (F32 factors keep F32 tmp) and the device's <c>storageBuffer16BitAccess</c> (without it the F32 tmp is used). <c>DOTLLM_LORA_TMP=f32</c> or this override (tests) turns it off.
     /// </summary>
     internal bool? LoraTmpBf16Override { get; set; }
 
@@ -52,7 +52,10 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     private int LoraTmpElemBytes(VulkanLoraAdapter.FactorFormat f) => Bf16TmpUsable(f) ? sizeof(ushort) : sizeof(float);
 
     /// <summary>BF16 tmp needs 16-bit factors (the _w16t shaders) and the device's <c>storageBuffer16BitAccess</c> (the shaders use a <c>uint16_t</c> SSBO); otherwise F32 tmp with the _w16 shaders.</summary>
-    private bool Bf16TmpUsable(VulkanLoraAdapter.FactorFormat f) => LoraTmpBf16 && f != VulkanLoraAdapter.FactorFormat.F32 && _device.NumericFeatures.StorageBuffer16BitAccess;
+    private bool Bf16TmpUsable(VulkanLoraAdapter.FactorFormat f) => LoraTmpBf16 && f != VulkanLoraAdapter.FactorFormat.F32 && (Storage16BitOverride ?? _device.NumericFeatures.StorageBuffer16BitAccess);
+
+    /// <summary>Test seam: simulates a device with (true) or without (false) <c>storageBuffer16BitAccess</c>; null reads the device.</summary>
+    internal bool? Storage16BitOverride { get; set; }
 
     /// <summary>Device bytes of the factors of the adapter last used (test / reporting seam).</summary>
     internal long LastLoraDeviceBytes { get; private set; }
@@ -76,10 +79,22 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         if (dropped) { InvalidateDescriptorCaches(); foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = null; }
     }
 
-    private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
+    /// <summary>The largest adapter rank the delta kernel handles (the kernel's own limit: the validator follows it, nothing here hard-codes it).</summary>
+    internal static int MaxLoraRank => LoraDeltaGemvFusedF32Kernel.MaxRank;
+
+    /// <inheritdoc/>
+    /// <remarks>Admission surface (server 400 / CLI one line): the same validation the forward runs, reported as a refusal.</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        try { ValidateLoraAdapter(adapter); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException and not LoraNotSupportedException)
+        { throw new LoraNotSupportedException(ex.Message); }
+    }
+
+    private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState, IGdnState? gdnState = null)
     {
         if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();
-        if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState: mtpState);
+        if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: mtpState);
         if (mtpState is not null)
             throw new NotSupportedException("Vulkan Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         ValidateLoraAdapter(adapter);
@@ -105,15 +120,23 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         // The delta kernels' caches hold 1024 sets and never evict: a different adapter's sites are dead weight, so a switch starts them empty (about 3-4 cached adapters used to overflow them, #2121 review).
         if (!ReferenceEquals(_loraCachesFor, adapter)) { foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = adapter; }
         _currentLora = vk;
-        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState: null); }
+        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: null); }
         finally { _currentLora = null; }
     }
 
     /// <summary>Every adapted site must be one the model has on that layer kind, with the base projection's shape (checked before any command buffer opens).</summary>
-    private void ValidateLoraAdapter(ILoraAdapter adapter)
+    /// <remarks>
+    /// Every refusal that can occur for an adapter is made HERE, before any request of a batch runs and before any device upload: the rank limit the delta kernel reports
+    /// (<see cref="MaxLoraRank"/>), the shaders / factor-format needed, then region / layer / site / shape. A refusal in <c>ForwardWithAdapter</c> (after the upload) would leave
+    /// earlier requests of a batch advanced.
+    /// </remarks>
+    internal void ValidateLoraAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanQwen3HybridDenseTransformerModel));   // #2171
+        if (adapter.Rank > MaxLoraRank)
+            throw new NotSupportedException($"Vulkan Qwen3.5 hybrid LoRA supports rank <= {MaxLoraRank}; adapter '{adapter.Name}' has rank {adapter.Rank}.");
+        LoraKernel(FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()));   // missing shaders / a bad DOTLLM_VK_LORA_FACTORS surface now, not mid-batch
         var entries = adapter.EnumerateWeights()
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
         var kinds = _layout.LayerKind;
