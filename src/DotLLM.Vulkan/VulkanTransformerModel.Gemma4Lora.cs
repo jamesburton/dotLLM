@@ -25,6 +25,9 @@ public sealed partial class VulkanTransformerModel
     /// <summary>Resident device bytes of the factors of the adapter last used.</summary>
     internal long LastLoraDeviceBytes { get; private set; }
 
+    /// <summary>Count of adapter sites that got a delta dispatch recorded, across forwards (test seam: a site that silently did not run shows as a short count, whatever the bound).</summary>
+    internal long LoraAppliedSites { get; private set; }
+
     /// <summary>Test seam: the factor format the next Gemma 4 adapter upload uses (null = <c>DOTLLM_VK_LORA_FACTORS</c>).</summary>
     internal VulkanLoraAdapter.FactorFormat? LoraFactorFormatOverride { get; set; }
 

@@ -111,8 +111,9 @@ public sealed class VulkanGemma4LoraTests : IDisposable
         var oracle = heldAdapter ?? adapter;
         var fmt = default(VulkanLoraAdapter.FactorFormat?);
         bool tmp16 = true;
+        long sites = -1;
         float[] vkBase = VkRun(basePath, spv, null, diffusion);
-        float[] vkAd = Vk(basePath, spv, m => { var r = Forward(m, adapter, diffusion); fmt = m.LastLoraFormat; tmp16 = m.LastLoraTmpBf16; return r; });
+        float[] vkAd = Vk(basePath, spv, m => { var r = Forward(m, adapter, diffusion); fmt = m.LastLoraFormat; tmp16 = m.LastLoraTmpBf16; sites = m.LoraAppliedSites; return r; });
         float[] vkMerged = VkRun(mergedPath, spv, null, diffusion);
         float[] cpuBase = Cpu(basePath, null, diffusion);
         float[] cpuAd = Cpu(basePath, oracle, diffusion);
@@ -122,6 +123,8 @@ public sealed class VulkanGemma4LoraTests : IDisposable
         Report(what + (held ? " [oracles hold the device's N(scale*B)]" : ""), effect, vsMerged, vsCpu, noise);
         _out.WriteLine($"{what}: arm = [{fmt} factors, tmp={(tmp16 ? "BF16" : "F32")}]");
         Assert.Equal(expectFormat, fmt);
+        // Every site of the adapter ran exactly once (the CUDA test's "every site ran exactly once"): a dropped site cannot hide inside the bound, whatever its size.
+        Assert.Equal(adapter.EnumerateWeights()!.Count(), sites);
         Assert.False(tmp16, $"{what}: the tight arm must run an F32 stage-1 tmp");
         Assert.True(effect > EffectMin, $"{what}: the adapter must visibly move the Vulkan logits (effect {effect:E3}), else the parity below cannot fail");
         AssertCpuClose(cpuBase, vkBase, 0f, what + " (base, no adapter)");   // the fixture is stable across backends, so the adapter parity measures the delta
@@ -185,7 +188,7 @@ public sealed class VulkanGemma4LoraTests : IDisposable
         float[] vkTmp = Vk(basePath, spv, m => { m.LoraTmpBf16Override = true; var r = Forward(m, adapter, diffusion); tmpArm16 = m.LastLoraTmpBf16; return r; });
         Assert.True(tmpArm16, $"{what}: the BF16-tmp arm must run a BF16 stage-1 tmp");
         float tmpVsEmu = Kit.MaxDiff(vkTmp, cpuEmuTmp), tmpVsF32 = Kit.MaxDiff(vkTmp, vkAd);
-        _out.WriteLine($"{what} BF16 tmp: predicted shift {pTmp:E3} ({pTmp / effect:P2} of effect)  vulkan-vs-cpu-emulated={tmpVsEmu:E3} (bound {tight:E3})  vulkan-vs-f32-tmp={tmpVsF32:E3} (margin 3x = {3 * pTmp + MergeFloor:E3})");
+        _out.WriteLine($"{what} BF16 tmp: predicted shift {pTmp:E3} ({pTmp / effect:P2} of effect)  vulkan-vs-cpu-emulated={tmpVsEmu:E3} (bound {2.5f * pTmp + tight:E3} = 2.5 x predicted + {tight:E3})  vulkan-vs-f32-tmp={tmpVsF32:E3} (margin 3x = {3 * pTmp + MergeFloor:E3})");
         // NOT a pointwise comparison: the stage-1 sum the device rounds is computed from ITS activations, which differ from the CPU's by the base drift (~1e-3 relative, printed as vulkan-base-vs-cpu-base), and a
         // relative 1e-3 perturbation decides ~25% of the BF16 near-tie roundings, so the device and the emulator realise DIFFERENT roundings of the same distribution (CPU noise-floor test
         // Bf16Tmp_NoiseFloor_OfTheEmulatorComparison: emulator vs emulator+1e-3 noise is 0.28 for the diffusion fixture, where the runner measured 0.19, and 1.8e-2 for moe-attn, runner 2.6e-2). A pointwise bound
@@ -453,6 +456,15 @@ public sealed class VulkanGemma4LoraTests : IDisposable
             float[] dropped;
             using (ITensor t = m.DiffusionDecodeWithPromptKv(Tok.AsSpan(P), Pos.AsSpan(P), -1, store, null)) dropped = Kit.Flat(t);
             Assert.True(Kit.MaxDiff(dropped, unified) > MutantFrac * effect, "dropping the adapter on the canvas decode was not detected");
+
+            // Substitution: prefill WITHOUT the adapter, decode with it: the prompt K/V then lack the delta, so the canvas rows must differ from the unified adapter forward.
+            var plainStore = new DiffusionPromptKvStore(m.Config.NumLayers);
+            m.DiffusionPrefillPromptKv(Tok.AsSpan(0, P), Pos.AsSpan(0, P), plainStore, adapter: null);
+            float[] prefillDropped;
+            using (ITensor t = m.DiffusionDecodeWithPromptKv(Tok.AsSpan(P), Pos.AsSpan(P), -1, plainStore, adapter)) prefillDropped = Kit.Flat(t);
+            float dPrefill = Kit.MaxDiff(prefillDropped, unified);
+            _out.WriteLine($"PKV prefill without the adapter: |decode - unified| = {dPrefill:E3} (must exceed {MutantFrac * effect:E3})");
+            Assert.True(dPrefill > MutantFrac * effect, "dropping the adapter on the PROMPT prefill was not detected");
             return 0;
         });
     }
@@ -540,6 +552,107 @@ public sealed class VulkanGemma4LoraTests : IDisposable
             var ex = Assert.Throws<LoraNotSupportedException>(() => ((IModel)m).RequireAdapterAcceptable(SiteAdapter((5, "k_proj", LoraRegion.Any), (5, "v_proj", LoraRegion.Any), (5, "q_proj", LoraRegion.Any))));
             Assert.Contains("layer 5 'k_proj'", ex.Message);
             Assert.Contains("layer 5 'v_proj'", ex.Message);
+            return 0;
+        });
+    }
+
+    // ─────────────────────────────────── host rules (#2143 review of #2188) ───────────────────────────────────
+
+    /// <summary>
+    /// A refused adapter upload on the prompt-KV prefill leaves the stores untouched: admission and the upload happen BEFORE <c>BeginPrefill</c> resets either store. Mutant: call the stores'
+    /// <c>BeginPrefill</c> before the upload (the reviewed head): the caller's store then reports the refused prompt's length and the device store is reset.
+    /// </summary>
+    [SkippableFact]
+    public void DiffusionGemma_PromptKvPrefill_RefusedUpload_LeavesTheStoresUntouched()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var cfg = Kit.MoeCfg;
+        string path = Write(Build(cfg, true));
+        using var adapter = Kit.BuildAdapter("vk-dg-pkv-refuse", cfg, new Kit.Spec());
+        const int P = 5, Q = 3;
+        Vk(path, spv, m =>
+        {
+            m.SetDiffusionSelfCond(ReadOnlySpan<float>.Empty, 0, scUse: 0f);
+            var store = new DiffusionPromptKvStore(m.Config.NumLayers);
+            m.DiffusionPrefillPromptKv(Tok.AsSpan(0, P), Pos.AsSpan(0, P), store);   // a good base prefill of P rows
+            float[] before;
+            using (ITensor t = m.DiffusionDecodeWithPromptKv(Tok.AsSpan(P), Pos.AsSpan(P), -1, store)) before = Kit.Flat(t);
+            Assert.Equal(P, store.PromptLen);
+            Assert.Equal(P, m.DiffusionPromptKvDeviceLenForTests);
+            long reserve = DeviceMemoryBudget.ResolveReserveBytes(Environment.GetEnvironmentVariable(DeviceMemoryBudget.ReserveEnvVar));
+            VulkanLoraAdmission.FreeBytesOverride = () => reserve;   // nothing above the reserve: the adapter upload is refused
+            try { Assert.Throws<DeviceMemoryAdmissionException>(() => m.DiffusionPrefillPromptKv(Tok.AsSpan(0, Q), Pos.AsSpan(0, Q), store, adapter)); }
+            finally { VulkanLoraAdmission.FreeBytesOverride = null; }
+            Assert.Equal(P, store.PromptLen);                               // the caller's store was not reset to the refused prompt
+            Assert.Equal(P, m.DiffusionPromptKvDeviceLenForTests);          // nor the device-resident one
+            float[] after;
+            using (ITensor t = m.DiffusionDecodeWithPromptKv(Tok.AsSpan(P), Pos.AsSpan(P), -1, store)) after = Kit.Flat(t);
+            Assert.Equal(0f, Kit.MaxDiff(before, after));                   // and the prompt K/V it holds still decode identically
+            return 0;
+        });
+    }
+
+    /// <summary>
+    /// The batch admission keys the resident-upload lookup with the format the forward uploads in: a 16-bit upload already resident is found, not charged again. With nothing free above the reserve
+    /// a batch of the resident adapter runs, while a not-yet-uploaded adapter is refused (the control that could have disagreed). Mutant: admit with <c>FactorFormat.F32</c> (the reviewed head): the
+    /// resident batch is then over-charged and refused.
+    /// </summary>
+    [SkippableFact]
+    public void Gemma4_BatchAdmission_FindsTheResidentSixteenBitUpload()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var cfg = Kit.MoeCfg;
+        string path = Write(Build(cfg, false));
+        using var resident = Kit.BuildAdapter("vk-g4-adm-resident", cfg, new Kit.Spec());
+        using var fresh = Kit.BuildAdapter("vk-g4-adm-fresh", cfg, new Kit.Spec(Seed: 2));
+        Vk(path, spv, m =>
+        {
+            using (ITensor t = m.Forward(Tok, Pos, -1, null, resident)) { }
+            Assert.Equal(VulkanLoraAdapter.FactorFormat.F16, m.LastLoraFormat);
+            using var kv0 = m.CreateKvCache(16); using var kv1 = m.CreateKvCache(16); using var kv2 = m.CreateKvCache(16); using var kv3 = m.CreateKvCache(16);
+            SequenceForwardRequest Req(DotLLM.Core.Attention.IKvCache kv, ILoraAdapter a) => new() { TokenIds = Tok, Positions = Pos, KvCache = kv, Adapter = a };
+            long reserve = DeviceMemoryBudget.ResolveReserveBytes(Environment.GetEnvironmentVariable(DeviceMemoryBudget.ReserveEnvVar));
+            VulkanLoraAdmission.FreeBytesOverride = () => reserve;
+            try
+            {
+                var ok = m.ForwardBatch([Req(kv0, resident), Req(kv1, resident)], -1);   // resident: nothing to upload, nothing to admit
+                foreach (var t in ok) t.Dispose();
+                Assert.Equal(Tok.Length, kv0.CurrentLength);
+                Assert.Throws<DeviceMemoryAdmissionException>(() => m.ForwardBatch([Req(kv2, resident), Req(kv3, fresh)], -1));   // control: a fresh upload is charged
+                Assert.Equal(0, kv2.CurrentLength);
+            }
+            finally { VulkanLoraAdmission.FreeBytesOverride = null; }
+            return 0;
+        });
+    }
+
+    /// <summary>A zero-scale adapter returns the base logits bit for bit on the Gemma 4 and diffusion entry points (and the diffusion prompt-KV path); a live adapter is the control.</summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Gemma4_ZeroScaleAdapter_IsBitIdenticalToBase(bool diffusion)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var cfg = Kit.MoeCfg;
+        string path = Write(Build(cfg, diffusion));
+        using var zero = Kit.BuildAdapter("vk-g4-zero", cfg, new Kit.Spec(Alpha: 0f));
+        using var live = Kit.BuildAdapter("vk-g4-zero-ctl", cfg, new Kit.Spec());
+        float[] baseLogits = VkRun(path, spv, null, diffusion), zeroLogits = VkRun(path, spv, zero, diffusion), liveLogits = VkRun(path, spv, live, diffusion);
+        Assert.Equal(0f, Kit.MaxDiff(baseLogits, zeroLogits));
+        Assert.True(Kit.MaxDiff(baseLogits, liveLogits) > EffectMin, "the control adapter must move the logits, else the zero-scale arm proves nothing");
+        if (!diffusion) return;
+        Vk(path, spv, m =>
+        {
+            const int P = 5;
+            m.SetDiffusionSelfCond(ReadOnlySpan<float>.Empty, 0, scUse: 0f);
+            float[] Run(ILoraAdapter? a)
+            {
+                var store = new DiffusionPromptKvStore(m.Config.NumLayers);
+                m.DiffusionPrefillPromptKv(Tok.AsSpan(0, P), Pos.AsSpan(0, P), store, a);
+                using ITensor t = m.DiffusionDecodeWithPromptKv(Tok.AsSpan(P), Pos.AsSpan(P), -1, store, a);
+                return Kit.Flat(t);
+            }
+            Assert.Equal(0f, Kit.MaxDiff(Run(null), Run(zero)));
             return 0;
         });
     }

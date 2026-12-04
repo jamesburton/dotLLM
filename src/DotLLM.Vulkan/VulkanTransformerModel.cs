@@ -2069,6 +2069,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
 
     /// <summary>The adapter-upload cache (test seam: LRU eviction under memory pressure, #2131 review).</summary>
     internal VulkanLoraAdapterCache LoraUploadCacheForTests => _loraCache;
+
+    /// <summary>Prompt length of the device-resident diffusion prompt-KV store (0 before a prefill): lets a test prove a refused adapter prefill left it untouched (#2143 review).</summary>
+    internal int DiffusionPromptKvDeviceLenForTests => _pkvStore?.PromptLen ?? 0;
     private VulkanLoraAdapter? _currentLora;
 
     // Fused LoRA delta-GEMV (single dispatch in place of the four-step
@@ -4318,6 +4321,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         Span<int> kvBlockElems = numLayers <= 256 ? stackalloc int[numLayers] : new int[numLayers];
         for (int l = 0; l < numLayers; l++)
             kvBlockElems[l] = GemmaLayerKvHeads(l) * Config.GetLayerHeadDim(l);
+        // The adapter's upload and scratch are admitted FIRST (#2143 review of #2188): a refusal must leave both stores (the caller's and this model's device-resident one) untouched.
+        if (adapter is not null) PrepareAdapter(adapter, p);
         // The CPU-side store mirrors PromptLen for the generator's bookkeeping.
         store.BeginPrefill(p, kvBlockElems);
         // The device-resident store holds the actual K/V (allocated/grown OUTSIDE recording).
@@ -4532,7 +4537,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (!_releasedUploads.IsEmpty) DrainReleasedUploads();
         _loraPinned = keep;
         if (LoraScale.IsZero(adapter)) return;   // #2131: the forward runs the base path for it; nothing to upload
-        var vkLora = _loraCache.GetOrAdd(adapter, VulkanLoraAdapter.FactorFormat.F32, LoraSiteContract, keep);   // the forward's own key (#2215): one upload
+        var vkLora = _loraCache.GetOrAdd(adapter, ChooseLoraFactorFormat(adapter), LoraSiteContract, keep);   // the forward's own key (#2215, #2159): one upload
         EnsureLoraForwardScratch(vkLora, rows);
     }
 
@@ -4634,7 +4639,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         for (int i = 0; i < requests.Count; i++)
             if (requests[i].Adapter is { } a) { RequireAdapterAcceptable(a); anyAdapter = true; }
         if (anyAdapter)
-            VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), VulkanLoraAdapter.FactorFormat.F32, LoraSiteContract, scratchBytes: 0);   // F32 bytes: an upper bound for the Gemma 4 backbone's 16-bit factors (#2159)
+            VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), ChooseLoraFactorFormat(requests.First(r => r.Adapter is not null).Adapter!), LoraSiteContract, scratchBytes: 0);   // the format the forward uploads and keys the cache with (#2159): a resident 16-bit upload is found, not charged again
 
         // Partition into "simple" (fused batched path) and "complex" (per-seq fallback).
         // Simple = no LoRA adapter, KvCache is VulkanKvCache, and the model itself
@@ -9420,6 +9425,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (LoraMutation != LoraMutant.None && LoraMutantSkips(ref layer, projName)) return;   // test seam (mutants); one enum compare per site otherwise
         var lb = lora.Get(layer, projName);
         if (lb is not { } w) return;
+        LoraAppliedSites++;   // #2143 review: record-time count of the sites that really got a delta dispatch (tests assert it equals the adapter's site count)
 
         if (w.InputDim != inputDim || w.OutputDim != outputDim)
             throw new InvalidOperationException(
