@@ -45,6 +45,9 @@ public sealed unsafe class CudaLoraWeights : IDisposable
     /// </summary>
     public float Scale { get; }
 
+    /// <summary>Number of (layer, projection) sites staged on the device.</summary>
+    public int SiteCount => _buffers.Count;
+
     private CudaLoraWeights(
         ILoraAdapter source,
         int rank,
@@ -99,19 +102,21 @@ public sealed unsafe class CudaLoraWeights : IDisposable
     /// <param name="cfg">Model configuration; used to iterate layer indices.</param>
     /// <param name="kernels">CUDA kernel launcher (provides F32→F16 conversion).</param>
     /// <param name="stream">CUDA stream on which all uploads and conversions are queued.</param>
+    /// <param name="include">Optional site filter: a projection name it rejects is not staged (an MLA model stages its attention sites once, in <see cref="CudaMlaLoraHook"/>).</param>
     /// <returns>A new <see cref="CudaLoraWeights"/> owning all device allocations.</returns>
     public static CudaLoraWeights Stage(
         ILoraAdapter adapter,
         ModelConfig cfg,
         CudaKernels kernels,
-        nint stream)
+        nint stream,
+        Func<string, bool>? include = null)
     {
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaLoraWeights));   // #2171
         int rank = adapter.Rank;
         float scale = adapter.Alpha / rank;
 
         // #2143: no rank cap, so the whole staging is admitted against free VRAM before anything is allocated (PlannedBytes: the F16 factors plus the peak F32 upload scratch).
-        long planned = PlannedBytes(adapter, cfg);
+        long planned = PlannedBytes(adapter, cfg, include);   // only the sites this call stages: an over-count would refuse an adapter that fits
         CudaAdmission.EnsureFits($"LoRA adapter '{adapter.Name}' (rank {rank}) factors", planned,
             remedies: "Use a lower-rank adapter, fewer stacked adapters, F16 adapter factors, or free GPU memory");
 
@@ -127,6 +132,7 @@ public sealed unsafe class CudaLoraWeights : IDisposable
             {
                 foreach (string proj in ProjNames)
                 {
+                    if (include is not null && !include(proj)) continue;
                     LoraLayerWeights? maybeW = adapter.GetLayerWeights(layer, proj);
                     if (maybeW is not { } w)
                         continue;
@@ -185,14 +191,16 @@ public sealed unsafe class CudaLoraWeights : IDisposable
     /// </summary>
     /// <param name="adapter">The adapter.</param>
     /// <param name="cfg">Model configuration (layer count).</param>
+    /// <param name="include">Optional site filter, as for <see cref="Stage"/>: only the sites it accepts are counted.</param>
     /// <returns>Bytes.</returns>
-    public static long PlannedBytes(ILoraAdapter adapter, ModelConfig cfg)
+    public static long PlannedBytes(ILoraAdapter adapter, ModelConfig cfg, Func<string, bool>? include = null)
     {
         int rank = adapter.Rank;
         long f16Total = 0, f32Peak = 0;
         for (int layer = 0; layer < cfg.NumLayers; layer++)
             foreach (string proj in ProjNames)
             {
+                if (include is not null && !include(proj)) continue;   // the same site filter as Stage
                 if (adapter.GetLayerWeights(layer, proj) is not { } w) continue;
                 long elems = (long)w.OutputDim * rank + (long)rank * w.InputDim;
                 f16Total += elems * sizeof(ushort);

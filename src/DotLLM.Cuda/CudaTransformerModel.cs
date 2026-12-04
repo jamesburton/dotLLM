@@ -27,8 +27,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// False (an adapter is REFUSED, never silently dropped, #2108) only for the Gemma 4 / DiffusionGemma forward, which has no LoRA hook. The dedicated F32 dense
     /// forward (the Gemma family and the other models <see cref="UsesF32DenseForward"/> routes there: Granite with non-foldable scalars, OLMo 2, SmolLM3) applies the
     /// adapter after q/k/v/o and the dense gate/up/down GEMMs through the fused F16-factor kernel (#2160, <c>CudaTransformerModel.LoraF32.cs</c>). Everything else applies the adapter after
-    /// q/k/v/o and the dense gate/up/down GEMMs, and <see cref="RequireAdapterAcceptable"/> refuses, per site, the entries that have no hook (MLA attention, routed-expert
-    /// MoE FFN, any other projection name); an attention-only adapter on a MoE model is applied. A model that is not yet constructed (reflection) reports the class-level capability.
+    /// q/k/v/o and the dense gate/up/down GEMMs, and <see cref="RequireAdapterAcceptable"/> refuses, per site, the entries that have no hook (an MLA attention entry the layer lacks or whose shape mismatches, routed-expert
+    /// MoE FFN, any other projection name); MLA attention applies q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o (#2143); an attention-only adapter on a MoE model is applied. A model that is not yet constructed (reflection) reports the class-level capability.
     /// </summary>
     public bool SupportsRuntimeLora => _weights is null || !_isGemma4;
 
@@ -64,7 +64,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 else if (proj.StartsWith("mlp.shared_experts.", StringComparison.Ordinal)) spellings.Add((layer, proj[(proj.LastIndexOf('.') + 1)..], true));
                 string? why = proj switch
                 {
-                    "q_proj" or "k_proj" or "v_proj" or "o_proj" => mla ? "MLA attention has no LoRA hook on CUDA" : null,
+                    _ when mla && IsMlaAttentionProj(proj) => MlaSiteRefusal(layer, proj, w.InputDim, w.OutputDim),   // #2143: q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o are applied, per-site checked
+                    "q_proj" or "k_proj" or "v_proj" or "o_proj" => null,
                     "gate_proj" or "up_proj" or "down_proj" => moe is not null && (uint)layer < (uint)moe.Length && moe[layer] is not null
                         ? "this is a MoE layer: its dense FFN has no site, the routed experts are adapted as mlp.experts.{j}.*" : null,
                     _ => MoeSiteRefusal(layer, proj, w),
@@ -1674,6 +1675,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         }
 
         var residualModifier = ResidualModifier;
+        CudaMlaLoraHook? mlaLora = isMla && _currentAdapter is { } mlaAdapter ? GetMlaLoraHook(mlaAdapter) : null;   // #2143
         for (int layer = 0; layer < numLayers; layer++)
         {
             ref readonly var lw = ref _weights.Layers[layer];
@@ -1702,6 +1704,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 float scale = 1.0f / MathF.Sqrt(mlaLayer.QkNopeHeadDim + mlaLayer.QkRopeHeadDim);
                 scale *= Config.MlaConfig!.ComputeYarnSoftmaxScaleMultiplier();
                 _mlaScratchF16!.EnsureCapacity(seqLen, in mlaLayer);
+                if (mlaLora is not null) mlaLora.Layer = layer;
                 CudaMlaAttention.ForwardF16(
                     hiddenF16: _state.Residual,
                     outputF16: _state.NormOutput,
@@ -1717,7 +1720,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                     scratch: _mlaScratchF16,
                     cublasHandle: cublasH,
                     kernels: _kernels,
-                    stream: s);
+                    stream: s,
+                    lora: mlaLora);
                 _mlaKvCache!.Advance(layer, seqLen);
                 MarkProfile(ProfileCategory.QkvProj);
                 MarkProfile(ProfileCategory.RopeAndExtras);
@@ -2584,7 +2588,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             bool hasAdapter = r.Adapter is not null && !LoraScale.IsZero(r.Adapter);   // a zero-scale adapter runs the base forward (bit-identical, #2131)
             if (hasAdapter)
             {
-                StageAdapter(r.Adapter!);
+                StageAdapter(r.Adapter!, r.TokenIds.Length);
                 _currentAdapter = r.Adapter;
                 _moeLora = StageMoeLora(r.Adapter!);
             }
@@ -2631,7 +2635,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             return Forward(tokenIds, positions, deviceId, kvCache);   // #2131: a zero delta would still turn -0 into +0; the base forward is bit-identical
         _context.MakeCurrent();
         if (_isGemmaFamily) StageF32DenseLora(adapter, tokenIds.Length);   // F16 factors read by the fused kernel against F32 activations (#2160); admitted in the staging (#2143)
-        else StageAdapter(adapter);
+        else StageAdapter(adapter, tokenIds.Length);
 
         _currentAdapter = adapter;
         _moeLora = StageMoeLora(adapter);
@@ -2648,26 +2652,42 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
     /// <summary>
     /// Admits the device memory a batch's adapters need before any of its requests runs (#2131 review): the adapters are staged one at a time (the previous one released first),
-    /// so the peak is the largest adapter's staging, plus the stage-1 scratch grown to the largest rank, plus the MoE-site factors of every adapter whose hook is not cached yet.
-    /// A refusal leaves every request of the batch un-run.
+    /// so the peak is the largest adapter's staging, plus the stage-1 scratch grown to the largest rank, plus the MoE-site factors of every adapter whose hook is not cached yet,
+    /// plus, on an MLA model, the MLA attention factors of every adapter whose hook (<see cref="CudaMlaLoraHook"/>) is not cached yet and each hook's own stage-1 tmp where it
+    /// has to grow (evictions from the hook cache are not credited: conservative). A refusal leaves every request of the batch un-run.
     /// </summary>
     private void AdmitBatchLora(IReadOnlyList<SequenceForwardRequest> requests)
     {
-        long largest = 0, moe = 0; int maxRank = 0, maxRows = 0;
+        long largest = 0, moe = 0, mla = 0; int maxRank = 0, maxRows = 0;
+        bool isMla = _weights.MlaLayers is not null;
+        Func<string, bool>? dense = isMla ? static p => !CudaMlaLoraHook.IsSite(p) : null;   // the filter StageDenseLora stages with
+        bool mlaTmpBf16 = MlaLoraTmpBf16Override ?? CudaMlaLoraHook.TmpBf16FromEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
+        var mlaRows = isMla ? new Dictionary<ILoraAdapter, int>(ReferenceEqualityComparer.Instance) : null;
         var seen = new HashSet<ILoraAdapter>(ReferenceEqualityComparer.Instance);
         foreach (var r in requests)
         {
-            if (r.Adapter is not { } a || LoraScale.IsZero(a) || !seen.Add(a)) continue;
-            if (!ReferenceEquals(_cudaLora?.Source, a)) largest = Math.Max(largest, CudaLoraWeights.PlannedBytes(a, Config));
-            maxRank = Math.Max(maxRank, a.Rank);
+            if (r.Adapter is not { } a || LoraScale.IsZero(a)) continue;
+            if (mlaRows is not null) mlaRows[a] = Math.Max(mlaRows.GetValueOrDefault(a), r.TokenIds.Length);
             maxRows = Math.Max(maxRows, r.TokenIds.Length);
+            if (!seen.Add(a)) continue;
+            if (!ReferenceEquals(_cudaLora?.Source, a)) largest = Math.Max(largest, CudaLoraWeights.PlannedBytes(a, Config, dense));
+            maxRank = Math.Max(maxRank, a.Rank);
             if (_weights.MoeLayers is not null && _moeLoraCache.FindIndex(e => ReferenceEquals(e.Adapter, a)) < 0)
                 moe += CudaLoraWeightsF16.PlannedBytes(a, p => p.StartsWith("mlp.", StringComparison.Ordinal));
         }
         if (seen.Count == 0) return;
+        if (mlaRows is not null)
+            foreach (var (a, hookRows) in mlaRows)
+            {
+                var hook = _mlaLoraCache.Find(h => ReferenceEquals(h.Source, a));
+                long factors = hook is null ? CudaLoraWeightsF16.PlannedBytes(a, CudaMlaLoraHook.IsSite) : 0;
+                if (hook is null ? factors == 0 : !hook.HasSites) continue;   // no MLA attention site: the hook never allocates a tmp
+                long tmp = CudaMlaLoraHook.TmpBytesFor(hookRows, a.Rank, mlaTmpBf16);
+                mla += factors + (hook is not null && hook.TmpCapacityBytes >= (long)hookRows * a.Rank * (mlaTmpBf16 ? sizeof(ushort) : sizeof(float)) ? 0 : tmp);
+            }
         int rows = Math.Max(maxRows, 1);
         long tmpGrowth = Math.Max(0, CudaForwardState.LoraTmpBytes(rows, maxRank) - CudaForwardState.LoraTmpBytes(rows, _state.LoraRankCapacity));
-        CudaAdmission.EnsureFits($"LoRA staging of a {seen.Count}-adapter batch", largest + moe + tmpGrowth, releasedBytes: largest > 0 ? (_cudaLora?.DeviceBytes ?? 0) : 0,
+        CudaAdmission.EnsureFits($"LoRA staging of a {seen.Count}-adapter batch", largest + moe + mla + tmpGrowth, releasedBytes: largest > 0 ? (_cudaLora?.DeviceBytes ?? 0) : 0,
             remedies: "Use lower-rank adapters, fewer distinct adapters per batch, or free GPU memory");
     }
 
@@ -2676,14 +2696,25 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// usable); then a different adapter's factors replace the old ones, which are released and forgotten BEFORE staging, so a staging failure (admission refusal, dtype,
     /// out of memory) leaves no adapter staged rather than a disposed one whose <see cref="CudaLoraWeights.Source"/> still matches (the next request would read freed pointers).
     /// </summary>
-    private void StageAdapter(ILoraAdapter adapter)
+    /// <remarks>
+    /// On an MLA model the dense staging holds the FFN sites only (<see cref="StageDenseLora"/>), and the attention sites' hook (<see cref="CudaMlaLoraHook"/>, #2143) is staged
+    /// here too, with its stage-1 tmp sized for <paramref name="rows"/>: every allocation an adapter forward needs is admitted before the forward starts, so a refusal can
+    /// never come from between two MLA layers (the forward only looks the hook up).
+    /// </remarks>
+    private void StageAdapter(ILoraAdapter adapter, int rows)
     {
         _state.EnsureLoraRank(adapter.Rank);   // idempotent; also re-checked for an already-staged adapter, so a refused growth is retried, never skipped
-        if (ReferenceEquals(_cudaLora?.Source, adapter)) return;
-        var old = _cudaLora;
-        _cudaLora = null;
-        old?.Dispose();
-        try { _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle); }
+        try
+        {
+            if (!ReferenceEquals(_cudaLora?.Source, adapter))
+            {
+                var old = _cudaLora;
+                _cudaLora = null;
+                old?.Dispose();
+                _cudaLora = StageDenseLora(adapter);
+            }
+            if (_weights.MlaLayers is not null) GetMlaLoraHook(adapter).ReserveTmp(rows);
+        }
         catch
         {
             _state.NoteNoActiveAdapter();   // a refused / failed staging must not size (or refuse) the next regrow with this adapter's rank
@@ -5623,6 +5654,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         DisposeStepGraph();          // the exec first: it was captured against the scratch below
         _denseDecodeV2.Dispose();
         _cudaLora?.Dispose();
+        DisposeMlaLora();
         DisposeF32DenseLora();
         foreach (var (_, h) in _moeLoraCache) h?.Dispose();
         _moeLoraCache.Clear();
