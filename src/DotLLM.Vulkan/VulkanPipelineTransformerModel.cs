@@ -217,6 +217,8 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
     {
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanPipelineTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
+        DotLLM.Core.Lora.LayerWindowLoraAdapter.RequireWithinModel(adapter, Config.NumLayers);   // a window would silently drop an out-of-model layer
         var w = Windows(adapter);
         _stage0.RequireAdapterAcceptable(w[0]);
         _stage1.RequireAdapterAcceptable(w[1]);

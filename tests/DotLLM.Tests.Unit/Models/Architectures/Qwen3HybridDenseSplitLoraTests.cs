@@ -159,4 +159,41 @@ public sealed class Qwen3HybridDenseSplitLoraTests : IDisposable
         Assert.ThrowsAny<NotSupportedException>(() => tail.ValidateTailAdapter(new LayerWindowLoraAdapter(bad, Split, Blocks - Split)));
         tail.ValidateTailAdapter(new LayerWindowLoraAdapter(good, Split, Blocks - Split));   // control: the good one passes
     }
+
+    private static unsafe LoraAdapter OneSite(int layer, bool dora = false)
+    {
+        var a = new LoraAdapter("one", 1, 1f, ["q_proj"]);
+        nint f = LoraAdapter.AllocAligned(4), g = LoraAdapter.AllocAligned(4), m = dora ? LoraAdapter.AllocAligned(4) : 0;   // separate blocks: the adapter frees each handle once
+        a.AddLayerWeights(layer, "q_proj", dora ? new LoraLayerWeights(f, g, 4, 4, MagnitudeHandle: m) : new LoraLayerWeights(f, g, 4, 4));
+        return a;
+    }
+
+    /// <summary>
+    /// A window silently FILTERS an entry of a layer the model does not have (it belongs to no window), so a split host that validates only the windows would drop it. The
+    /// whole-model check refuses it; in-range layers and the self-conditioning sentinel pass. Found on the CUDA pipeline: an adapter with a layer-6 entry on a 4-layer model ran.
+    /// </summary>
+    [Fact]
+    public void RequireWithinModel_RefusesAnEntryOfALayerTheModelDoesNotHave_WhichAWindowWouldSilentlyDrop()
+    {
+        using var past = OneSite(Blocks + 2);
+        using var inRange = OneSite(Blocks - 1);
+        Assert.Empty(new LayerWindowLoraAdapter(past, 0, Split).EnumerateWeights()!);          // the hazard: both windows see nothing of it
+        Assert.Empty(new LayerWindowLoraAdapter(past, Split, Blocks - Split).EnumerateWeights()!);
+        var ex = Assert.Throws<LoraNotSupportedException>(() => LayerWindowLoraAdapter.RequireWithinModel(past, Blocks));
+        Assert.Contains("layer 6", ex.Message);
+        LayerWindowLoraAdapter.RequireWithinModel(inRange, Blocks);
+        using var sentinel = OneSite(LoraAdapter.SelfConditioningLayerIndex);
+        LayerWindowLoraAdapter.RequireWithinModel(sentinel, Blocks);
+    }
+
+    /// <summary>A window must report the wrapped adapter's DoRA, or a per-host DoRA refusal that sees only the window would run it as plain LoRA.</summary>
+    [Fact]
+    public void LayerWindow_ForwardsHasDora()
+    {
+        using var dora = OneSite(0, dora: true);
+        using var plain = OneSite(0);
+        Assert.True(new LayerWindowLoraAdapter(dora, 0, Split).HasDora);
+        Assert.False(new LayerWindowLoraAdapter(plain, 0, Split).HasDora);
+        Assert.Throws<LoraNotSupportedException>(() => LoraDora.RequireNone(new LayerWindowLoraAdapter(dora, 0, Split), "window"));
+    }
 }

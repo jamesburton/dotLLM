@@ -269,6 +269,8 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaPipelineTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
+        DotLLM.Core.Lora.LayerWindowLoraAdapter.RequireWithinModel(adapter, Config.NumLayers);   // a window would silently drop an out-of-model layer
         var (w0, w1) = Windows(adapter);
         _stage0.ValidateAdapter(w0);
         _stage1.ValidateAdapter(w1);

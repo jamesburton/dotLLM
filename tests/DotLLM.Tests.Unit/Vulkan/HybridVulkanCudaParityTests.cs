@@ -262,7 +262,7 @@ public sealed unsafe class HybridVulkanCudaParityTests
 
     /// <summary>
     /// One adapter per site class, hybrid split 2 vs pure CUDA under the same adapter. The hybrid band (AbsTol 5e-2) is wide, so an every-site adapter can hide a dropped
-    /// site; each class alone, at an amplitude that moves the logits by far more than the band, cannot. Each case asserts by substitution that the no-adapter output FAILS the same comparison band (uncalibrated on a GPU: the authoring box has no CUDA).
+    /// site; each class alone, at an amplitude that moves the logits by far more than the band, cannot. Because that band is too wide to be failed by a base output (seen on a runner for k_proj), each case also compares the adapter's DELTA over each model's own base, with a substitution (a zero delta) that must fail the same bound.
     /// </summary>
     [SkippableTheory]
     [MemberData(nameof(DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.SiteClasses), MemberType = typeof(DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter))]
@@ -275,7 +275,7 @@ public sealed unsafe class HybridVulkanCudaParityTests
         Skip.If(spvDir is null, "SPIR-V shader files not found; build with Vulkan SDK.");
         int[] ids = [3, 1, 4, 2]; int[] pos = [0, 1, 2, 3];
         using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
-        using var adapter = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.Build("one-" + site, 11, NumLayers, HiddenSize, NumAttentionHeads * HeadDim, NumKvHeads * HeadDim, IntermediateSize, amp: 0.5f, only: [site]);
+        using var adapter = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.Build("one-" + site, 11, NumLayers, HiddenSize, NumAttentionHeads * HeadDim, NumKvHeads * HeadDim, IntermediateSize, amp: 1.0f, only: [site]);
 
         float[] cudaBase, cudaA;
         using (var cuda = CudaTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, deviceId: 0, ptxDir: ptxDir!))
@@ -285,16 +285,26 @@ public sealed unsafe class HybridVulkanCudaParityTests
         }
         float effect = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.MaxAbsDiff(cudaBase, cudaA);
         _out.WriteLine($"[{site}] pure-CUDA adapter effect max|dlogit|={effect:E3}");
-        // Substitution (the discrimination proof): the no-adapter output must FAIL the very band the hybrid is held to (AbsTol 5e-2 + RelTol 0.1 x |ref|). If it passes, this
-        // site's adapter is too weak to be observable at this tolerance (raise amp), and the match below would not detect a half that dropped the site.
-        Assert.ThrowsAny<Exception>(() => AssertLogitsMatch(cudaA, cudaBase, $"substitution[{site}]: base vs adapter"));
-
         using var device = VulkanDevice.Create();
         using var model = HybridVulkanCudaTransformerModel.BuildFromPrebuiltWeights(
             fixture.Weights, fixture.Config, numVulkanLayers: 2, vulkanDevice: device, cudaDeviceId: 0, spvDir: spvDir!, ptxDir: ptxDir!);
         float[] hA;
         using (ITensor t = model.Forward(ids, pos, 0, null, adapter)) hA = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
         AssertLogitsMatch(cudaA, hA, $"lora-{site}/split=2");
+
+        // The element-wise band above (AbsTol 5e-2 + RelTol 0.1 x |ref|) is too wide to see a dropped k_proj: on the RTX 3060 the base output sat INSIDE it although the adapter moved
+        // the logits by 0.46, so a "base must fail the band" substitution cannot discriminate here. The discriminator is the adapter's own DELTA: what the hybrid's adapter adds over
+        // the hybrid's own base must match what pure CUDA's adapter adds over its base, to a fraction of the effect. A half that drops the site loses its share of the delta.
+        float[] hBase;
+        using (ITensor t = model.Forward(ids, pos, deviceId: -1)) hBase = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+        var cudaDelta = new float[VocabSize]; var hybridDelta = new float[VocabSize]; var zero = new float[VocabSize];
+        for (int c = 0; c < VocabSize; c++) { cudaDelta[c] = cudaA[c] - cudaBase[c]; hybridDelta[c] = hA[c] - hBase[c]; }
+        float deltaBound = 0.2f * effect + 0.5f * AbsTol;
+        float deltaErr = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.MaxAbsDiff(cudaDelta, hybridDelta);
+        float droppedErr = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.MaxAbsDiff(cudaDelta, zero);   // substitution: a hybrid that applied no adapter has a zero delta
+        _out.WriteLine($"[{site}] delta error hybrid-vs-cuda={deltaErr:E3}  dropped-adapter delta error={droppedErr:E3}  bound={deltaBound:E3}");
+        Assert.True(droppedErr > deltaBound, $"{site}: the delta check cannot tell a dropped adapter (error {droppedErr:E3}) from a match (bound {deltaBound:E3}); raise amp");
+        Assert.True(deltaErr <= deltaBound, $"{site}: the hybrid's adapter delta differs from pure CUDA's by {deltaErr:E3} (bound {deltaBound:E3}): a half does not apply this site");
     }
 
     /// <summary>The pipelined batch carries each request's own adapter through both halves: A, none and B in one <c>ForwardBatchedPipelined</c> equal the per-request forwards.</summary>

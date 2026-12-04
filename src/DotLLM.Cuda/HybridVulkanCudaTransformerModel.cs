@@ -364,6 +364,8 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
     {
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(HybridVulkanCudaTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
+        DotLLM.Core.Lora.LayerWindowLoraAdapter.RequireWithinModel(adapter, Config.NumLayers);   // a window would silently drop an out-of-model layer
         var w = Windows(adapter);
         _vulkanModel.RequireAdapterAcceptable(w[0]);
         CudaWindowLora.Validate(w[1], Config.NumLayers - _numVulkanLayers, _cudaWeights);

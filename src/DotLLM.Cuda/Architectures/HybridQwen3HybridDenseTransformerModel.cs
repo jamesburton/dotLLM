@@ -194,6 +194,8 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
     /// <remarks>Refuses an adapter site on either device that has no hook or a wrong shape, before any compute (neither half has run, so no state is half-advanced).</remarks>
     public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
     {
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(HybridQwen3HybridDenseTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
+        DotLLM.Core.Lora.LayerWindowLoraAdapter.RequireWithinModel(adapter, Config.NumLayers);   // a window would silently drop an out-of-model layer
         var (head, tail) = Windows(adapter);
         _headModel.ValidateHeadAdapter(head);
         _tailModel.ValidateTailAdapter(tail);

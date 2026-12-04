@@ -39,6 +39,7 @@ internal sealed unsafe class CudaWindowLora : IDisposable
     /// <param name="weights">This device's weights (per-layer projection dims).</param>
     public static void Validate(ILoraAdapter window, int layerCount, CudaWeights weights)
     {
+        DotLLM.Core.Lora.LoraDora.RequireNone(window, nameof(CudaWindowLora));   // #2171: the window forwards HasDora; the delta kernels have no per-output scale
         var entries = window.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"LoRA adapter '{window.Name}' cannot enumerate its sites; the layer window validates every site before compute.");
         foreach (var (layer, proj, region, w) in entries)
