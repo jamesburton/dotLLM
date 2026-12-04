@@ -20,16 +20,29 @@ internal static unsafe class Mamba3LoraFixture
     public const float Alpha = 7f;
     public static readonly int[] Prompt = [3, 5, 7, 2, 9, 1, 4];
 
-    /// <summary>Factor amplitudes of the GPU suites' adapters (<c>gpuAmp: true</c>), per site kind: chosen so every single site moves the logits far above the GPU tolerances
-    /// (checked on CPU by <c>Mamba3LoraDeltaReferenceTests.GpuSuiteAdapter_EverySiteAlone_MovesTheCpuLogits</c>); at the default 0.5 some sites moved them by only ~5e-4 (measured
-    /// minimum per site at 1.5 / 8: 0.109, SISO layer 0 in_proj).</summary>
-    public const float GpuInAmp = 1.5f;
+    /// <summary>
+    /// The GPU suites' adapter recipe (<c>gpuAmp: true</c>): per-kind factor amplitudes, an <c>alpha</c> that puts <c>alpha / rank</c> far from 1 (so a dropped scale is a large
+    /// error), and a seed. Chosen on the CPU by <c>Mamba3LoraDeltaReferenceTests.GpuSuiteAdapters_MeetEveryGpuPrecondition_WithMargin</c>, which runs EXACTLY the cases the CUDA and
+    /// Vulkan suites run (<see cref="GpuCases"/>, last-token logits, the same builder) and requires every effect and every mutant deviation to clear its GPU threshold 3x.
+    /// Scale <c>alpha / rank</c> = 0.25 (a power of two: the Vulkan scale fold into F16 <c>B</c> is exact; a dropped scale is a 4x delta). Measured minimum over SISO and MIMO:
+    /// single-site / group effect 0.162 (3.2x the 0.05 precondition), mutant deviation 0.37 (7.7x the largest requirement). Seed 2 was the only one of seeds 1-26 at these
+    /// amplitudes with every case above 3x (seed 11, the former default, gave the SISO in_proj group 0.08).
+    /// </summary>
+    public const float GpuInAmp = 3.5f, GpuOutAmp = 19f, GpuAlpha = 1.25f;
 
-    /// <summary>See <see cref="GpuInAmp"/> (out_proj sites).</summary>
-    public const float GpuOutAmp = 8f;
+    /// <summary>See <see cref="GpuInAmp"/>.</summary>
+    public const int GpuSeed = 2;
 
-    /// <summary>Smallest per-site logit effect the GPU suites accept as a precondition.</summary>
+    /// <summary>Smallest logit effect (any single site or site group) the GPU suites accept as a precondition.</summary>
     public const float GpuMinSiteEffect = 0.05f;
+
+    /// <summary>Every adapter site set the GPU suites build: each site alone, then the in_proj group, the out_proj group and all sites (CUDA <c>EverySiteAlone_AndEveryGroup</c>,
+    /// Vulkan <c>F32Factors_..._EverySiteAlone_AndEveryGroup</c>; the skip mutants' preconditions use the groups).</summary>
+    public static IEnumerable<(string Name, (int Layer, string Proj)[] Sites)> GpuCases()
+    {
+        foreach (var x in AllSites()) yield return ($"L{x.Item1} {x.Item2}", new[] { x });
+        foreach (string g in new[] { "in_proj", "out_proj", "*" }) yield return ($"group {g}", AllSites().Where(x => g == "*" || x.Item2 == g).ToArray());
+    }
 
     public sealed record Shape(bool Mimo, int Hidden, int Heads, int HeadDim, int State, int MimoRank)
     {
@@ -133,20 +146,24 @@ internal static unsafe class Mamba3LoraFixture
     public static (int In, int Out) Dims(Shape s, string proj) => proj == "in_proj" ? (s.Hidden, s.InProj) : (s.DInner, s.Hidden);
 
     /// <summary>A seeded adapter at the given sites. <paramref name="rank"/> defaults to <see cref="Rank"/>; <paramref name="narrowToF16"/> rounds the factors to F16 (what a GPU host stages), so oracles compare the same values.</summary>
-    public static LoraAdapter Adapter(Shape s, string name, IEnumerable<(int Layer, string Proj)> sites, float alpha = Alpha, int seed = 11, float amp = 0.5f, int rank = Rank, bool narrowToF16 = false, bool gpuAmp = false)
+    /// <param name="gpuAmp">Use the GPU suites' recipe (<see cref="GpuInAmp"/>, <see cref="GpuOutAmp"/>, <see cref="GpuAlpha"/>, <see cref="GpuSeed"/>) unless <paramref name="alpha"/> / <paramref name="seed"/> are given.</param>
+    /// <param name="layerOf">Test-only remap of the layer each site's factors are filed under (the CPU emulation of a wrong-layer mutant); identity when null.</param>
+    public static LoraAdapter Adapter(Shape s, string name, IEnumerable<(int Layer, string Proj)> sites, float? alpha = null, int? seed = null, float amp = 0.5f, int rank = Rank, bool narrowToF16 = false, bool gpuAmp = false,
+        Func<int, int>? layerOf = null)
     {
         float baseAmp = amp;
-        var ad = new LoraAdapter(name, rank, alpha, ["x"]);
+        var ad = new LoraAdapter(name, rank, alpha ?? (gpuAmp ? GpuAlpha : Alpha), ["x"]);
+        int sd = seed ?? (gpuAmp ? GpuSeed : 11);
         foreach (var (l, proj) in sites)
         {
             var (i, o) = Dims(s, proj);
-            var rng = new Random((int)Seed(seed, proj, l));
+            var rng = new Random((int)Seed(sd, proj, l));
             amp = gpuAmp ? (proj == "in_proj" ? GpuInAmp : GpuOutAmp) : baseAmp;
             nint b = LoraAdapter.AllocAligned((long)rank * i), a = LoraAdapter.AllocAligned((long)o * rank);
             float Draw() { float v = ((float)rng.NextDouble() * 2f - 1f) * amp; return narrowToF16 ? (float)(Half)v : v; }
             for (long k = 0; k < (long)rank * i; k++) ((float*)b)[k] = Draw();
             for (long k = 0; k < (long)o * rank; k++) ((float*)a)[k] = Draw();
-            ad.AddLayerWeights(l, proj, new LoraLayerWeights(a, b, i, o));
+            ad.AddLayerWeights(layerOf?.Invoke(l) ?? l, proj, new LoraLayerWeights(a, b, i, o));
         }
         return ad;
     }

@@ -108,8 +108,8 @@ public sealed unsafe class VulkanMamba3LoraTests : IDisposable
         float[] a = Gpu(s, path, spv, ad);
         float[] o = Gpu(s, path, spv, null, merge: ad), c = Cpu(s, path, ad);
         float effect = MaxDiff(a, baseLogits), errMerged = MaxDiff(a, o), errCpu = MaxDiff(a, c);
-        // Bounds: the F16 rounding of the scale-folded B moves these logits by at most 0.18% of the effect (2.6e-3 absolute), measured on the CPU at the same amplitudes
-        // (Mamba3LoraDeltaReferenceTests.GpuSuiteAdapter_EverySiteAlone_MovesTheCpuLogits); the bounds below leave ~5x headroom over that.
+        // Bounds: with the GPU recipe's scale 0.25 (a power of two) folding the scale into F16 B is exact on the F16-narrowed factors (measured 0 on the CPU,
+        // Mamba3LoraDeltaReferenceTests.GpuSuiteAdapters_MeetEveryGpuPrecondition_WithMargin), so the bounds only cover accumulation order and the shader's F32 math.
         _out.WriteLine($"mimo={mimo} F16 factors: effect {effect:G4}, vs merged {errMerged:G3} (bound {2e-3f + 0.01f * effect:G3}), vs CPU adapter {errCpu:G3} (bound {5e-3f + 0.02f * effect:G3})");
         Assert.True(effect > F.GpuMinSiteEffect, $"the adapter must move the logits (effect {effect})");
         Assert.True(errMerged < 2e-3f + 0.01f * effect, $"vs merged {errMerged}");

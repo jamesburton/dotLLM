@@ -53,18 +53,22 @@ public sealed unsafe class Mamba3LoraDeltaReferenceTests
     }
 
     /// <summary>
-    /// Precondition of the GPU suites (#2164): at the GPU amplitudes (<see cref="F.GpuInAmp"/>, <see cref="F.GpuOutAmp"/>) every single site, alone, must move the CPU model's
-    /// last-token logits far above the GPU tolerances (a site with ~zero effect turns a silently dropped delta into a surviving mutant, as the first Vulkan run showed), the
-    /// CPU runtime adapter must still match the merged-weights oracle there, and the F16 rounding of the scale-folded <c>B</c> that the Vulkan host stores (default factors) is
-    /// measured here on the CPU so the Vulkan F16 bound rests on a number. Prints every value.
+    /// Preconditions of the GPU suites (#2164), measured on the CPU with EXACTLY their adapters: the shared builder (<c>F.Adapter(..., gpuAmp: true, narrowToF16: true)</c>), the
+    /// same fixture, every site set they run (<see cref="F.GpuCases"/>: each site alone and each group) and the same row (the last token's logits). Every effect must clear the
+    /// precondition <see cref="F.GpuMinSiteEffect"/> 3x, and every hook mutant the CUDA and Vulkan suites apply (skip in_proj, skip out_proj, wrong layer, dropped scale, applied
+    /// twice), emulated here as the adapter it effectively runs, must move the logits by at least 3x the larger of the two suites' required deviations
+    /// (CUDA: <c>max(5% effect, 2e-3 + 0.3% effect)</c>; Vulkan: <c>2e-4 + 0.1% effect</c>). Also checks the CPU runtime against the merged oracle and measures the F16 rounding of
+    /// the scale-folded B that the Vulkan default stores. Prints every value. (The first CUDA run showed why the groups matter: SISO in_proj sites moved the logits by
+    /// 0.109 and 0.769 alone but only 0.019 together.)
     /// </summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void GpuSuiteAdapter_EverySiteAlone_MovesTheCpuLogits(bool mimo)
+    public void GpuSuiteAdapters_MeetEveryGpuPrecondition_WithMargin(bool mimo)
     {
         var s = F.S(mimo);
         string path = Path.Combine(Path.GetTempPath(), $"dotllm-m3effect-{Environment.ProcessId}-{Guid.NewGuid():N}.safetensors");
+        const float Margin = 3f;
         try
         {
             F.WriteFixture(s, path);
@@ -73,27 +77,46 @@ public sealed unsafe class Mamba3LoraDeltaReferenceTests
                 using var sf = DotLLM.Models.SafeTensors.SafetensorsFile.Open(path);
                 using var m = Mamba3TransformerModel.FromLoadedWeights(F.Config(s), F.LoadWeights(s, sf, merge), sf);
                 using var r = ((DotLLM.Core.Models.IModel)m).Forward(F.Prompt, Enumerable.Range(0, F.Prompt.Length).ToArray(), -1, null, ad);
-                return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray()[^F.Vocab..];
+                return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray()[^F.Vocab..];   // last token, as the GPU suites compare
             }
             static float Diff(float[] x, float[] y) { float e = 0; for (int i = 0; i < x.Length; i++) e = MathF.Max(e, float.IsFinite(x[i] - y[i]) ? MathF.Abs(x[i] - y[i]) : float.PositiveInfinity); return e; }
+            var failures = new List<string>();
             float[] b = Run(null);
-            float min = float.MaxValue, worstFoldFrac = 0;
-            foreach (var site in F.AllSites().Append((-1, "*")))
+            _out.WriteLine($"mimo={mimo} recipe: in amp {F.GpuInAmp}, out amp {F.GpuOutAmp}, alpha {F.GpuAlpha} (scale {F.GpuAlpha / F.Rank}), seed {F.GpuSeed}; base max|logit| {b.Max(MathF.Abs):G4}");
+            float worstFoldFrac = 0;
+            foreach (var (name, sites) in F.GpuCases())
             {
-                var sites = site.Item1 < 0 ? F.AllSites() : new[] { site };
                 using var ad = F.Adapter(s, "eff", sites, gpuAmp: true, narrowToF16: true);
                 using var folded = FoldScaleIntoBAsF16(ad);
                 float[] a = Run(ad), merged = Run(null, merge: ad), fold = Run(folded);
                 float e = Diff(a, b), err = Diff(a, merged), foldErr = Diff(fold, a);
-                string name = site.Item1 < 0 ? "all" : $"L{site.Item1} {site.Item2}";
-                _out.WriteLine($"mimo={mimo} amp in/out={F.GpuInAmp}/{F.GpuOutAmp} site {name}: CPU effect {e:G4}, runtime-vs-merged {err:G3}, F16 scale-fold rounding moves the logits {foldErr:G3} ({foldErr / e:P3} of the effect)");
-                Assert.True(float.IsFinite(e), "non-finite logits");
-                Assert.True(err < 1e-5f + 1e-5f * e, $"{name}: CPU runtime differs from the merged oracle by {err}");
-                min = MathF.Min(min, e);
+                _out.WriteLine($"mimo={mimo} {name}: effect {e:G4} (needs {Margin * F.GpuMinSiteEffect:G3}), runtime-vs-merged {err:G3}, F16 scale-fold {foldErr:G3} ({foldErr / e:P3})");
+                if (!(e >= Margin * F.GpuMinSiteEffect)) failures.Add($"{name}: effect {e}");
+                if (!(err < 1e-5f + 1e-5f * e)) failures.Add($"{name}: runtime vs merged {err}");
                 worstFoldFrac = MathF.Max(worstFoldFrac, foldErr / e);
             }
-            _out.WriteLine($"mimo={mimo}: smallest per-site effect {min:G4}; worst F16 scale-fold rounding {worstFoldFrac:P3} of the effect");
-            Assert.True(min > F.GpuMinSiteEffect, $"a site moves the logits by only {min} (< {F.GpuMinSiteEffect})");
+
+            using var full = F.Adapter(s, "full", F.AllSites(), gpuAmp: true, narrowToF16: true);
+            float[] good = Run(full);
+            float effect = Diff(good, b);
+            float required = MathF.Max(MathF.Max(0.05f * effect, 2e-3f + 0.003f * effect), 2e-4f + 1e-3f * effect);
+            var mutants = new (string Name, Func<DotLLM.Core.Lora.LoraAdapter> Make)[]
+            {
+                ("SkipInProj", () => F.Adapter(s, "m", F.AllSites().Where(x => x.Item2 != "in_proj"), gpuAmp: true, narrowToF16: true)),
+                ("SkipOutProj", () => F.Adapter(s, "m", F.AllSites().Where(x => x.Item2 != "out_proj"), gpuAmp: true, narrowToF16: true)),
+                ("WrongLayer", () => F.Adapter(s, "m", F.AllSites(), gpuAmp: true, narrowToF16: true, layerOf: l => l ^ 1)),
+                ("DropScale", () => F.Adapter(s, "m", F.AllSites(), alpha: F.Rank, gpuAmp: true, narrowToF16: true)),
+                ("ApplyTwice", () => F.Adapter(s, "m", F.AllSites(), alpha: 2 * F.GpuAlpha, gpuAmp: true, narrowToF16: true)),
+            };
+            foreach (var (name, make) in mutants)
+            {
+                using var mad = make();
+                float d = Diff(Run(mad), good);
+                _out.WriteLine($"mimo={mimo} mutant {name}: deviates {d:G4} from the full adapter (GPU suites require {required:G3}; with margin {Margin * required:G3})");
+                if (!(d >= Margin * required)) failures.Add($"mutant {name}: deviation {d} < {Margin * required}");
+            }
+            _out.WriteLine($"mimo={mimo}: all-sites effect {effect:G4}; worst F16 scale-fold rounding {worstFoldFrac:P3} of the effect");
+            Assert.True(failures.Count == 0, string.Join("; ", failures));
         }
         finally { try { File.Delete(path); } catch (IOException) { } }
     }
