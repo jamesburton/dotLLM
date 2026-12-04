@@ -12,6 +12,7 @@ namespace DotLLM.Tests.Unit.Cuda;
 /// Mutants, both run and reverted: the default flipped to F32 (<c>TmpBf16Override ?? false</c>) fails the first assertion of the first test; an unset value handed to the shared parser
 /// as it is on this branch (unset = F32 until #2142 lands) fails both tests.
 /// </summary>
+[Collection(CudaCollection.Name)]
 public sealed class CudaMlaLoraTmpDefaultTests
 {
     [SkippableFact]
