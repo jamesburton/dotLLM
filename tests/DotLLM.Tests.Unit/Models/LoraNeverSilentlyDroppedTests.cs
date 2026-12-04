@@ -248,6 +248,19 @@ public sealed class LoraNeverSilentlyDroppedTests
             arr.SetValue(RuntimeHelpers.GetUninitializedObject(elem), ml);
             SetField(w, "<MoeLayers>k__BackingField", arr);
         }
+        if (f32DenseForward)
+        {
+            // Two layers whose seven projections are all 4 (input) x 4 (output), so SiteAdapter's 4x4 factors match; Layers is a struct array.
+            var lType = wType.GetProperty("Layers")!.PropertyType.GetElementType()!;
+            var arr = Array.CreateInstance(lType, 2);
+            for (int i = 0; i < 2; i++)
+            {
+                object l = Activator.CreateInstance(lType)!;
+                foreach (var f in lType.GetFields().Where(f => f.FieldType == typeof(int))) f.SetValue(l, 4);
+                arr.SetValue(l, i);
+            }
+            SetField(w, "<Layers>k__BackingField", arr);
+        }
         SetField(model, "_weights", w);
         SetField(model, "_isGemmaFamily", f32DenseForward);
         return model;
@@ -376,16 +389,30 @@ public sealed class LoraNeverSilentlyDroppedTests
         Assert.DoesNotContain("layer 0 'gate_proj'", mlaEx.Message);
     }
 
-    /// <summary>The F32 dense forward (Gemma family, non-foldable Granite, OLMo 2, SmolLM3) has no LoRA hook at all: the model reports no support and refuses any adapter.</summary>
+    /// <summary>
+    /// The F32 dense forward (Gemma family, non-foldable Granite, OLMo 2, SmolLM3) applies q/k/v/o and gate/up/down (#2160): the model reports support and accepts those sites on every layer;
+    /// a projection with no hook, a layer outside the model, a region-scoped entry and a factor of the wrong shape are each refused by name.
+    /// </summary>
     [Fact]
-    public void CudaDenseHost_F32DenseForward_RefusesEveryAdapter()
+    public void CudaDenseHost_F32DenseForward_AppliesTheSevenSites_AndRefusesTheRest()
     {
         var m = UninitCuda(f32DenseForward: true);
-        Assert.False(m.SupportsRuntimeLora);
-        var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(SiteAdapter((0, "q_proj"))));
-        Assert.Contains("Gemma family", ex.Message);
-        Assert.Contains("OLMo 2", ex.Message);
-        Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(m, SiteAdapter((0, "q_proj"))));
+        Assert.True(m.SupportsRuntimeLora);
+        m.RequireAdapterAcceptable(SiteAdapter((0, "q_proj"), (1, "k_proj"), (0, "v_proj"), (1, "o_proj"), (0, "gate_proj"), (1, "up_proj"), (0, "down_proj")));
+        LoraAdmission.EnsureSupported(m, SiteAdapter((1, "down_proj")));
+
+        var ex = Assert.Throws<LoraNotSupportedException>(() => UninitCuda(f32DenseForward: true)
+            .RequireAdapterAcceptable(SiteAdapter((0, "q_proj"), (2, "k_proj"), (1, "mlp.experts.0.gate_proj"))));
+        Assert.Contains("layer 2 'k_proj'", ex.Message);
+        Assert.Contains("layer 1 'mlp.experts.0.gate_proj'", ex.Message);
+        Assert.DoesNotContain("layer 0 'q_proj'", ex.Message);
+
+        var wrongShape = new DotLLM.Core.Lora.LoraAdapter("shape", rank: 1, alpha: 1f, targetModules: ["x"]);
+        nint f = DotLLM.Core.Lora.LoraAdapter.AllocAligned(8);
+        wrongShape.AddLayerWeights(0, "q_proj", new LoraLayerWeights(f, f, 4, 8));
+        var shapeEx = Assert.Throws<LoraNotSupportedException>(() => UninitCuda(f32DenseForward: true).RequireAdapterAcceptable(wrongShape));
+        Assert.Contains("layer 0 'q_proj'", shapeEx.Message);
+        Assert.Contains("differs from the base projection", shapeEx.Message);
     }
 
     /// <summary>Vulkan dense host: every layout applies, the Gemma 4 backbone (Gemma 4, DiffusionGemma) included since #2159 (its recorders carry q/k/v/o and dense gate/up/down hooks; routed experts, region-scoped entries and the self-conditioning module are refused per site, see <c>VulkanGemma4LoraTests</c>).</summary>
