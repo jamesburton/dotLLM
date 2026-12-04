@@ -24,11 +24,13 @@ public sealed class MoeIndexedMatmulQ8_0F32Kernel : IDisposable
     private readonly ComputePipeline _pipeline;
     private readonly nint _descriptorPool;
     private readonly DescriptorSetCache _descriptorCache;
+    private readonly int _blockBytes;
     private bool _disposed;
 
     private MoeIndexedMatmulQ8_0F32Kernel(
-        VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool)
+        VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool, int blockBytes)
     {
+        _blockBytes = blockBytes;
         _device = device;
         _module = module;
         _pipeline = pipeline;
@@ -37,9 +39,27 @@ public sealed class MoeIndexedMatmulQ8_0F32Kernel : IDisposable
     }
 
     /// <summary>Loads <c>moe_indexed_matmul_q8_0_f32.spv</c> from <paramref name="spvDir"/>.</summary>
-    public static MoeIndexedMatmulQ8_0F32Kernel Create(VulkanDevice device, string spvDir)
+    public static MoeIndexedMatmulQ8_0F32Kernel Create(VulkanDevice device, string spvDir) => Create(device, spvDir, "moe_indexed_matmul_q8_0_f32.spv", Q8_0BlockBytes);
+
+    /// <summary>
+    /// The in-place scalar twins over 32-element legacy blocks (#2143): <c>moe_indexed_matmul_q4_0_f32.spv</c> (18-byte Q4_0 blocks) and
+    /// <c>moe_indexed_matmul_q4_1_f32.spv</c> (20-byte Q4_1 blocks). Same bindings and push constants; the bank is read in place (dequant in
+    /// registers, never widened). Null when the blob is absent.
+    /// </summary>
+    internal static MoeIndexedMatmulQ8_0F32Kernel? TryCreateLegacy4Bit(VulkanDevice device, string spvDir, QuantizationType qt)
     {
-        string path = Path.Combine(spvDir, "moe_indexed_matmul_q8_0_f32.spv");
+        (string spv, int blockBytes) = qt switch
+        {
+            QuantizationType.Q4_0 => ("moe_indexed_matmul_q4_0_f32.spv", QuantFormat.Q4_0BlockBytes),
+            QuantizationType.Q4_1 => ("moe_indexed_matmul_q4_1_f32.spv", QuantFormat.Q4_1BlockBytes),
+            _ => throw new ArgumentOutOfRangeException(nameof(qt), qt, "Q4_0 or Q4_1 only."),
+        };
+        return File.Exists(Path.Combine(spvDir, spv)) ? Create(device, spvDir, spv, blockBytes) : null;
+    }
+
+    private static MoeIndexedMatmulQ8_0F32Kernel Create(VulkanDevice device, string spvDir, string spvName, int blockBytes)
+    {
+        string path = Path.Combine(spvDir, spvName);
         if (!File.Exists(path))
             throw new FileNotFoundException(
                 $"Vulkan SPIR-V not found: {path}. Run native/vulkan/build.sh (or build.ps1) after installing the Vulkan SDK.");
@@ -65,7 +85,7 @@ public sealed class MoeIndexedMatmulQ8_0F32Kernel : IDisposable
         }
 
         nint pool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: 4);
-        return new MoeIndexedMatmulQ8_0F32Kernel(device, module, pipeline, pool);
+        return new MoeIndexedMatmulQ8_0F32Kernel(device, module, pipeline, pool, blockBytes);
     }
 
     internal void InvalidateDescriptorCache() => _descriptorCache.Reset();
@@ -95,7 +115,7 @@ public sealed class MoeIndexedMatmulQ8_0F32Kernel : IDisposable
             throw new ArgumentException($"k must be a multiple of {Q8_0GroupSize}, got {k}", nameof(k));
 
         int blocksPerRow = k / Q8_0GroupSize;
-        long rowBytes = (long)blocksPerRow * Q8_0BlockBytes;
+        long rowBytes = (long)blocksPerRow * _blockBytes;
         long bankBytes = (long)numExperts * m * rowBytes;
         long xBytes = (long)n * k * sizeof(float);
         long idxBytes = (long)n * sizeof(int);

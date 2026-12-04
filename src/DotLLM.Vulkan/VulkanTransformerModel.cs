@@ -1210,6 +1210,11 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     private readonly MoeIndexedMatmulF32Kernel? _moeIndexedMatmul;
     /// <summary>F16-bank indexed matmul (#2143): the arm F16 routed banks take while their experts carry LoRA (the grouped coopmat arm cannot take the indexed delta). Null when the SPIR-V is absent.</summary>
     private MoeIndexedMatmulF32Kernel? _moeIndexedMatmulF16;
+    /// <summary>
+    /// Q4_0 / Q4_1 routed-bank scalar indexed matmuls (#2143), reading the packed blocks in place: the arm those banks take when the indexed MMVQ
+    /// kernel is unavailable or switched off (before them such a bank had no non-MMVQ path at all, adapter or not). Null when the SPIR-V is absent.
+    /// </summary>
+    private MoeIndexedMatmulQ8_0F32Kernel? _moeIndexedMatmulQ4_0, _moeIndexedMatmulQ4_1;
     private readonly MoeIndexedMatmulQ8_0F32Kernel? _moeIndexedMatmulQ8;
     // Gemma-4 quantized experts: Q4_K (fused gate_up → split W1/W3) and Q5_1
     // (down, with the per-expert ffn_down_exps.scale folded in-shader). Keep the
@@ -3239,7 +3244,11 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             mlaNumHeads, mlaQkNope, mlaQkRope, mlaVHead,
             mlaScale, mlaRopeTheta);
         if (hasMoe)
+        {
             model._moeIndexedMatmulF16 = MoeIndexedMatmulF32Kernel.TryCreateF16(device, spvDir);
+            model._moeIndexedMatmulQ4_0 = MoeIndexedMatmulQ8_0F32Kernel.TryCreateLegacy4Bit(device, spvDir, QuantizationType.Q4_0);
+            model._moeIndexedMatmulQ4_1 = MoeIndexedMatmulQ8_0F32Kernel.TryCreateLegacy4Bit(device, spvDir, QuantizationType.Q4_1);
+        }
         if (hasMoe && config.Moe is { SigmoidGating: true })
             model._moeTopkSigmoid = MoeTopKSigmoidBiasF32Kernel.Create(device, spvDir);
         if (mlaAbsorbed)
@@ -6647,6 +6656,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _moeTopkSigmoid?.InvalidateDescriptorCache();
         _moeIndexedMatmul?.InvalidateDescriptorCache();
         _moeIndexedMatmulF16?.InvalidateDescriptorCache();
+        _moeIndexedMatmulQ4_0?.InvalidateDescriptorCache();
+        _moeIndexedMatmulQ4_1?.InvalidateDescriptorCache();
         _moeIndexedMatmulQ8?.InvalidateDescriptorCache();
         _moeIndexedMatmulQ4K?.InvalidateDescriptorCache();
         _moeIndexedMatmulQ5K?.InvalidateDescriptorCache();
@@ -8177,6 +8188,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         else
         {
             if (seqLen < 16) GenericMoeScalarDecodeLayerCount++;
+            GenericMoeScalarLayerCount++;
             // 5. Indexed expert matmuls: gate (W1) and up (W3) project the
             //    expanded input through the experts selected by topk indices.
             RecordMoeIndexedMatmul(cmdBuf,
@@ -8201,10 +8213,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             }
             MaybeApplyMoeIndexedLoraDeltas(cmdBuf, layer, "gate_proj",
                 _state.MoeExpandedInput!, _state.MoeTopkIndices!, _state.MoeGateInter!,
-                rows: expandedRows, inputDim: hidden, outputDim: interm, numExperts: numE);
+                rows: expandedRows, inputDim: hidden, outputDim: interm, numExperts: numE, arm: "scalar");
             MaybeApplyMoeIndexedLoraDeltas(cmdBuf, layer, "up_proj",
                 _state.MoeExpandedInput!, _state.MoeTopkIndices!, _state.MoeUpInter!,
-                rows: expandedRows, inputDim: hidden, outputDim: interm, numExperts: numE);
+                rows: expandedRows, inputDim: hidden, outputDim: interm, numExperts: numE, arm: "scalar");
             if (_currentLora is not null)
                 BarrierComputeToCompute(cmdBuf);
 
@@ -8235,7 +8247,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             }
             MaybeApplyMoeIndexedLoraDeltas(cmdBuf, layer, "down_proj",
                 _state.MoeSiluInter!, _state.MoeTopkIndices!, _state.MoeDownRows!,
-                rows: expandedRows, inputDim: interm, outputDim: hidden, numExperts: numE);
+                rows: expandedRows, inputDim: interm, outputDim: hidden, numExperts: numE, arm: "scalar");
             if (_currentLora is not null)
                 BarrierComputeToCompute(cmdBuf);
         }
@@ -8488,8 +8500,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     private bool CanUseGenericMoeMmvq(in VulkanWeights.MoeLayerBuffers moeW, int seqLen, int hidden, int interm, out bool xDiv)
     {
         xDiv = false;
-        // The enable switch is a perf A/B knob: LoRA correctness must not depend on it, so a layer whose experts carry LoRA and whose banks have no scalar kernel keeps this arm (#2143).
-        if (!GenericMoeMmvqEnabled && !(_loraExpertsHere && LacksScalarIndexedKernel(moeW))) return false;
+        // The enable switch is a perf A/B knob that selects the scalar indexed kernels instead: it must never strand a bank that has no scalar kernel (the codebook IQ
+        // formats, Q3_K, Q2_0), adapter or not, so such a layer keeps this arm (#2143; it used to throw at decode with the switch off even without LoRA).
+        if (!GenericMoeMmvqEnabled && !LacksScalarIndexedKernel(moeW)) return false;
         // Above 15 rows the grouped coopmat GEMM (or the scalar indexed kernel) is faster, but IQ-family / Q4_0 / Q4_1 banks have no scalar
         // indexed kernel: on a device without the grouped kernels (no wave64 coopmat, e.g. Arc) the MMVQ arm is their only path (#1171).
         // The same holds for a layer whose routed experts carry LoRA (#2143): the grouped arms are off for it, so a bank without a scalar kernel
@@ -8503,11 +8516,50 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         return true;
     }
 
-    private static bool LacksScalarIndexedKernel(in VulkanWeights.MoeLayerBuffers moeW)
+    private bool LacksScalarIndexedKernel(in VulkanWeights.MoeLayerBuffers moeW)
         => !ScalarIndexedKernelExists(moeW.W1DeviceQuantType) || !ScalarIndexedKernelExists(moeW.W2DeviceQuantType) || !ScalarIndexedKernelExists(moeW.W3DeviceQuantType);
 
-    private static bool ScalarIndexedKernelExists(QuantType qt)
-        => qt is QuantType.F32 or QuantType.Q8_0 or QuantType.Q4_K or QuantType.Q5_K or QuantType.Q6_K or QuantType.MXFP4 or QuantType.NVFP4;
+    /// <summary>
+    /// Whether <see cref="RecordMoeIndexedMatmul"/> can serve a routed bank of type <paramref name="qt"/> on this model (the scalar arm every expert-LoRA layer above the
+    /// MMVQ row limit falls to). MXFP4's scalar kernel lives in the gpt-oss kernel set, so a non-gpt-oss MXFP4 bank counts as MMVQ-only.
+    /// </summary>
+    private bool ScalarIndexedKernelExists(QuantType qt) => qt switch
+    {
+        QuantType.F32 or QuantType.Q8_0 or QuantType.Q4_K or QuantType.Q5_K or QuantType.Q6_K => true,
+        QuantType.F16 => _moeIndexedMatmulF16 is not null,
+        QuantType.Q4_0 => _moeIndexedMatmulQ4_0 is not null,
+        QuantType.Q4_1 => _moeIndexedMatmulQ4_1 is not null,
+        QuantType.MXFP4 => _gptOss is not null,
+        QuantType.NVFP4 => _moeIndexedNvfp4 is not null,
+        _ => false,
+    };
+
+    /// <summary>
+    /// Test seam (#2143): disposes and drops every generic-MoE MMVQ kernel, as on a model loaded with <c>DOTLLM_VK_MOE_MMVQ=0</c> or whose MMVQ blobs failed to build
+    /// (the banks stay packed: the loader keeps IQ-family banks packed on any integer-dot device). Lets a test separate "MMVQ unavailable" from the perf switch.
+    /// </summary>
+    internal void DropGenericMoeMmvqKernelsForTest()
+    {
+        _gmMmvqQ4K?.Dispose(); _gmMmvqQ4K = null;
+        _gmMmvqQ5K?.Dispose(); _gmMmvqQ5K = null;
+        _gmMmvqQ6K?.Dispose(); _gmMmvqQ6K = null;
+        _gmMmvqQ8_0?.Dispose(); _gmMmvqQ8_0 = null;
+        _gmMmvqMxfp4?.Dispose(); _gmMmvqMxfp4 = null;
+        _gmMmvqQ4KMr?.Dispose(); _gmMmvqQ4KMr = null;
+        foreach (var k in _gmMmvqIq.Values) k.Dispose();
+        _gmMmvqIq.Clear();
+    }
+
+    /// <summary>Why <see cref="RecordMoeIndexedMatmul"/> has no kernel for a <paramref name="qt"/> bank with contraction <paramref name="k"/>: the two conditions differ (#2143).</summary>
+    private string NoScalarIndexedKernelReason(QuantizationType qt, int k)
+    {
+        bool mmvq = GenericMoeMmvqBankSupported(qt, k, out _);
+        string what = mmvq
+            ? $"the indexed MMVQ kernel for {qt} exists but was not selected (row count above the MMVQ row limit, or the MMVQ switch off) and no grouped arm was taken"
+            : $"no indexed MMVQ kernel for {qt} is available on this model (device without integer dot product, DOTLLM_VK_MOE_MMVQ=0 / DOTLLM_VULKAN_DISABLE_MOE_MMVQ, the blob failed to build, or K={k} off its block granule)";
+        return $"{qt} routed-expert banks have no scalar indexed kernel: {what}. Without an adapter the same bank fails here at decode; a prefill of 16+ rows otherwise runs "
+            + "only on the grouped coopmat arm, which cannot take an expert adapter's indexed delta.";
+    }
 
     /// <summary>The MoE layer being recorded carries routed-expert LoRA sites (#2143): the expert arms that cannot take the indexed delta (grouped) are off for it. Set around the MoE FFN of each layer.</summary>
     private bool _loraExpertsHere;
@@ -8593,9 +8645,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (lora)   // #2143: routed-expert LoRA deltas join the gate / up outputs (after the in-kernel bias, as on the scalar arm), reading the F32 expanded input
         {
             MaybeApplyMoeIndexedLoraDeltas(cmdBuf, layer, "gate_proj", _state.MoeExpandedInput!, _state.MoeTopkIndices!, _state.MoeGateInter!,
-                rows: expandedRows, inputDim: hidden, outputDim: interm, numExperts: numE);
+                rows: expandedRows, inputDim: hidden, outputDim: interm, numExperts: numE, arm: "mmvq");
             MaybeApplyMoeIndexedLoraDeltas(cmdBuf, layer, "up_proj", _state.MoeExpandedInput!, _state.MoeTopkIndices!, _state.MoeUpInter!,
-                rows: expandedRows, inputDim: hidden, outputDim: interm, numExperts: numE);
+                rows: expandedRows, inputDim: hidden, outputDim: interm, numExperts: numE, arm: "mmvq");
             BarrierComputeToCompute(cmdBuf);
         }
         bool oai = g is { UseSwiGluOai: true } && !_gptOssDbg.PlainSwiGlu;
@@ -8631,7 +8683,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (lora)
         {
             MaybeApplyMoeIndexedLoraDeltas(cmdBuf, layer, "down_proj", _state.MoeSiluInter!, _state.MoeTopkIndices!, _state.MoeDownRows!,
-                rows: expandedRows, inputDim: interm, outputDim: hidden, numExperts: numE);
+                rows: expandedRows, inputDim: interm, outputDim: hidden, numExperts: numE, arm: "mmvq");
             BarrierComputeToCompute(cmdBuf);
         }
     }
@@ -9090,6 +9142,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// <summary>F16 routed-bank indexed matmuls dispatched (test hook, #2143).</summary>
     internal long MoeIndexedF16DispatchCount { get; private set; }
 
+    /// <summary>Q4_0 / Q4_1 routed-bank scalar indexed matmuls dispatched (test hook, #2143).</summary>
+    internal long MoeIndexedLegacy4BitDispatchCount { get; private set; }
+
+    /// <summary>Generic MoE layers whose routed experts ran on the scalar indexed kernels, at ANY row count (test hook, #2143; <see cref="GenericMoeScalarDecodeLayerCount"/> counts decode-sized ones only).</summary>
+    internal long GenericMoeScalarLayerCount { get; private set; }
+
     private void RecordMoeIndexedMatmul(
         nint cmdBuf,
         VulkanDevice.Buffer bank, VulkanDevice.Buffer x,
@@ -9165,9 +9223,18 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             return;
         }
 
+        if (weightQt is QuantizationType.Q4_0 or QuantizationType.Q4_1
+            && (weightQt == QuantizationType.Q4_0 ? _moeIndexedMatmulQ4_0 : _moeIndexedMatmulQ4_1) is { } legacy4)
+        {
+            // #2143: the packed Q4_0 / Q4_1 bank read in place (dequant in registers, F32 accumulate): the arm these banks take without an MMVQ kernel or with the switch off.
+            MoeIndexedLegacy4BitDispatchCount++;
+            legacy4.Record(cmdBuf, bank, x, indices, y, m: m, k: k, n: n, numExperts: numExperts);
+            return;
+        }
+
         if (weightQt != QuantizationType.F32)
             throw new NotSupportedException(MoeIqFormats.FromQuantizationType(weightQt) is not null
-                ? $"{weightQt} routed-expert banks are served only by the IQ MMVQ / grouped coopmat MoE arms (LoRA active, row count above the MMVQ limit without grouped kernels, or the kernels failed to build); the scalar indexed kernel has no {weightQt} path."
+                ? NoScalarIndexedKernelReason(weightQt, k)
                 : $"MoE indexed matmul does not support {weightQt} banks.");
 
         bool useTiled = _moeIndexedMatmulTiled is not null
@@ -9198,11 +9265,19 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         int rows,
         int inputDim,
         int outputDim,
-        int numExperts)
+        int numExperts,
+        string arm)
     {
         var lora = _currentLora;
-        if (lora is null || _moeIndexedLoraDelta is null || LoraMut == LoraMutantVk.SkipExperts) return;
+        if (lora is null || LoraMut == LoraMutantVk.SkipExperts) return;
+        if (_moeIndexedLoraDelta is null)
+        {
+            if (lora.HasExpertSites(layer))
+                throw new InvalidOperationException("MoE indexed LoRA delta kernel was not created; an expert adapter would be silently dropped.");
+            return;
+        }
         if (LoraMut == LoraMutantVk.WrongLayer) layer ^= 1;
+        bool hit = false;
 
         for (int expert = 0; expert < numExperts; expert++)
         {
@@ -9220,6 +9295,13 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 x, indices, w.B, w.A, y,
                 rows: rows, inputDim: inputDim, outputDim: outputDim,
                 rank: w.Rank, expert: target);
+            hit = true;
+        }
+        // Test seam (#2143): which expert arm carried the indexed deltas ("experts.{projection}@{arm}", one count per layer-forward and projection).
+        if (hit && LoraSiteHits is { } hits)
+        {
+            string key = $"experts.{projection}@{arm}";
+            hits[key] = hits.GetValueOrDefault(key) + 1;
         }
     }
 
@@ -11067,6 +11149,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _gmMmvqMxfp4?.Dispose();
         _gmMmvqQ4KMr?.Dispose();
         foreach (var iqk in _gmMmvqIq.Values) iqk.Dispose();
+        _moeIndexedMatmulQ4_0?.Dispose();
+        _moeIndexedMatmulQ4_1?.Dispose();
         foreach (var iqg in _grpIq.Values) iqg.Dispose();
         _moeIq1Codebooks?.Dispose();
         _attnCompact?.Dispose();
