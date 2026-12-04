@@ -44,6 +44,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);
         ObjectDisposedException.ThrowIf(_disposed, this);
         RequireAdapterAcceptable(adapter);   // before any device work or state change (cached per adapter)
+        if (LoraScale.IsZero(adapter))   // #2131: the hook already skips a zero delta, but the fused routes would still be bypassed; the base forward is bit-identical
+            return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);
         _context.MakeCurrent();
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA Qwen3.5 MoE hybrid: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");

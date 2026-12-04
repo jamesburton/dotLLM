@@ -526,16 +526,20 @@ public sealed unsafe class HybridTransformerModel : IModel
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
     {
-        if (adapter is null)
-            return Forward(tokenIds, positions, deviceId, kvCache); // byte-equivalent
+        if (adapter is null || LoraScale.IsZero(adapter))
+            return Forward(tokenIds, positions, deviceId, kvCache); // byte-equivalent (a zero-scale delta would still turn -0 into +0, #2131)
 
         _context.MakeCurrent();
+        // #2143: grow the rank scratch first (admitted, allocate-then-free: a refusal leaves the previous adapter staged and usable), then replace a different adapter's
+        // factors, forgetting the old ones BEFORE staging so a staging failure leaves no adapter staged rather than a disposed one whose Source still matches.
+        _gpuState.EnsureLoraRank(adapter.Rank);
         if (!ReferenceEquals(_cudaLora?.Source, adapter))
         {
-            _cudaLora?.Dispose();
+            var old = _cudaLora;
+            _cudaLora = null;
+            old?.Dispose();
             _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle);
         }
-        _gpuState.EnsureLoraRank(_cudaLora!.Rank);
 
         _currentAdapter = adapter;
         try

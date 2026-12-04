@@ -2463,15 +2463,10 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         for (int i = 0; i < requests.Count; i++)
         {
             var r = requests[i];
-            bool hasAdapter = r.Adapter is not null;
+            bool hasAdapter = r.Adapter is not null && !LoraScale.IsZero(r.Adapter);   // a zero-scale adapter runs the base forward (bit-identical, #2131)
             if (hasAdapter)
             {
-                if (!ReferenceEquals(_cudaLora?.Source, r.Adapter))
-                {
-                    _cudaLora?.Dispose();
-                    _cudaLora = CudaLoraWeights.Stage(r.Adapter!, Config, _kernels, _stream.Handle);
-                    _state.EnsureLoraRank(_cudaLora.Rank);
-                }
+                StageAdapter(r.Adapter!);
                 _currentAdapter = r.Adapter;
             }
             try
@@ -2513,13 +2508,10 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
         RequireAdapterAcceptable(adapter);   // #2108: before any device work
         RequireLoraRoute(kvCache);
+        if (LoraScale.IsZero(adapter))
+            return Forward(tokenIds, positions, deviceId, kvCache);   // #2131: a zero delta would still turn -0 into +0; the base forward is bit-identical
         _context.MakeCurrent();
-        if (!ReferenceEquals(_cudaLora?.Source, adapter))
-        {
-            _cudaLora?.Dispose();
-            _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle);
-        }
-        _state.EnsureLoraRank(_cudaLora!.Rank);   // the same adapter object can be re-staged by a rank-growing sibling model: idempotent
+        StageAdapter(adapter);
 
         _currentAdapter = adapter;
         try
@@ -2530,6 +2522,21 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         {
             _currentAdapter = null;
         }
+    }
+
+    /// <summary>
+    /// Makes <paramref name="adapter"/> the staged adapter (#2143). The rank scratch is grown first (admitted, allocate-then-free: a refusal leaves the previous adapter staged and
+    /// usable); then a different adapter's factors replace the old ones, which are released and forgotten BEFORE staging, so a staging failure (admission refusal, dtype,
+    /// out of memory) leaves no adapter staged rather than a disposed one whose <see cref="CudaLoraWeights.Source"/> still matches (the next request would read freed pointers).
+    /// </summary>
+    private void StageAdapter(ILoraAdapter adapter)
+    {
+        _state.EnsureLoraRank(adapter.Rank);   // idempotent; also re-checked for an already-staged adapter, so a refused growth is retried, never skipped
+        if (ReferenceEquals(_cudaLora?.Source, adapter)) return;
+        var old = _cudaLora;
+        _cudaLora = null;
+        old?.Dispose();
+        _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle);
     }
 
     /// <summary>

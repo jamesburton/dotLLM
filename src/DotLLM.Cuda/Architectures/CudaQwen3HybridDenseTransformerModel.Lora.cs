@@ -34,6 +34,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA Qwen3.5 hybrid: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
         ValidateLoraAdapter(adapter);
+        if (LoraScale.IsZero(adapter))   // #2131: a zero delta would still turn -0 into +0 at every site; the base forward is bit-identical
+            return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState: null);
         if (!ReferenceEquals(_loraWeights?.Source, adapter))
         {
             // Stage first: if it throws (F16 range, dtype, OOM) the previous adapter's factors are still live and still the active ones.
