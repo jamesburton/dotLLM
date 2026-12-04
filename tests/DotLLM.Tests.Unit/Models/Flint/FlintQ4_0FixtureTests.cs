@@ -47,4 +47,24 @@ public sealed class FlintQ4_0FixtureTests
         float effect = VulkanTransformerModelMoeFastArmLoraTests.Effect(VulkanTransformerModelMoeFastArmLoraTests.Sub(VulkanTransformerModelMoeFastArmLoraTests.CpuRows(fx, ids, adapter), baseRows));
         Assert.True(effect > VulkanTransformerModelMoeFastArmLoraTests.EffectMin * 10, $"the expert adapter barely moves the Q4_0 fixture on CPU ({effect:E2})");
     }
+
+    /// <summary>
+    /// The F16-bank fixture of the Vulkan F16 test (F16 routed banks, F32 dense and shared projections) and its F32-roundtrip twin forward on CPU, agree with each other
+    /// (same values), and the expert adapter moves them: the CPU side of that Vulkan test is live. (Its Vulkan load faulted on the F32 shared projections, #2143.)
+    /// </summary>
+    [Fact]
+    public void F16BankFixture_AndItsF32Twin_Forward_AndAgree()
+    {
+        var opts = VulkanTransformerModelMoeFastArmLoraTests.F16Opts();
+        using var fx = new FlintVulkanParityTests.Fixture(opts);
+        using var fx32 = new FlintVulkanParityTests.Fixture(opts with { F32Roundtrip = true });
+        int[] ids = FlintVulkanParityTests.Ids(VulkanTransformerModelMoeFastArmLoraTests.Prefill + VulkanTransformerModelMoeFastArmLoraTests.Decode);
+        using var adapter = VulkanTransformerModelMoeFastArmLoraTests.ExpertAdapter();
+        float[] f16 = VulkanTransformerModelMoeFastArmLoraTests.CpuRows(fx, ids, adapter), f32 = VulkanTransformerModelMoeFastArmLoraTests.CpuRows(fx32, ids, adapter);
+        float diff = 0, scale = 0;
+        for (int i = 0; i < f16.Length; i++) { diff = MathF.Max(diff, MathF.Abs(f16[i] - f32[i])); scale = MathF.Max(scale, MathF.Abs(f32[i])); }
+        Assert.True(diff <= 1e-2f * scale, $"the F16 fixture and its F32 twin disagree on CPU (max |diff| {diff:E2}, scale {scale:E2})");
+        float effect = VulkanTransformerModelMoeFastArmLoraTests.Effect(VulkanTransformerModelMoeFastArmLoraTests.Sub(f16, VulkanTransformerModelMoeFastArmLoraTests.CpuRows(fx, ids, null)));
+        Assert.True(effect > VulkanTransformerModelMoeFastArmLoraTests.EffectMin * 10, $"the expert adapter barely moves the F16 fixture on CPU ({effect:E2})");
+    }
 }

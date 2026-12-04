@@ -66,7 +66,20 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
 
     internal static LoraAdapter ExpertAdapter() => Adapter("experts", router: false, experts: AdaptedExperts, amp: 0.35f);
 
+    /// <summary>Loads through the Vulkan loader; an unexpected exception is rethrown with its full stack in the message (the runner's log shows messages, not stacks).</summary>
+    private static VulkanTransformerModel Load(DotLLM.Models.Gguf.GgufFile gguf, DotLLM.Core.Models.ModelConfig config, string spv)
+    {
+        try { return VulkanTransformerModel.LoadFromGguf(gguf, config, spv); }
+        catch (Exception ex) when (ex is not Xunit.Sdk.XunitException and not SkipException) { throw new Xunit.Sdk.XunitException($"Vulkan load failed: {ex}"); }
+    }
+
     private static float[] VkRows(VulkanTransformerModel vk, int[] ids, ILoraAdapter? adapter, int prefill = Prefill)
+    {
+        try { return VkRowsCore(vk, ids, adapter, prefill); }
+        catch (Exception ex) when (ex is not Xunit.Sdk.XunitException and not SkipException) { throw new Xunit.Sdk.XunitException($"Vulkan forward failed (adapter {adapter?.Name ?? "none"}): {ex}"); }
+    }
+
+    private static float[] VkRowsCore(VulkanTransformerModel vk, int[] ids, ILoraAdapter? adapter, int prefill)
     {
         int[] pos = Enumerable.Range(0, ids.Length).ToArray();
         using var cache = vk.CreateKvCache(128);
@@ -126,7 +139,21 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
             rel[r - from] = num / MathF.Max(den, 1e-9f);
         }
         double median = rel.OrderBy(x => x).ElementAt(rel.Length / 2);
-        _output.WriteLine($"[{tag} {phase}] rows={rel.Length} median rel={median:E2} max rel={rel.Max():E2}");
+        // Diagnostics for an outlier row: its own scale against the median row scale (a small-scale row inflates a per-row relative measure) and the same error
+        // measured against the MEDIAN row scale instead (scale-normalised: large only when the error itself is large).
+        var scales = new double[to - from];
+        var nums = new double[to - from];
+        for (int r = from; r < to; r++)
+        {
+            float num = 0, den = 0;
+            for (int c = 0; c < vocab; c++) { num = MathF.Max(num, MathF.Abs(a[r * vocab + c] - b[r * vocab + c])); den = MathF.Max(den, MathF.Abs(scale[r * vocab + c])); }
+            scales[r - from] = den; nums[r - from] = num;
+        }
+        double medScale = scales.OrderBy(x => x).ElementAt(scales.Length / 2);
+        int worst = Array.IndexOf(rel, rel.Max());
+        double maxNormalised = nums.Max() / Math.Max(medScale, 1e-9);
+        _output.WriteLine($"[{tag} {phase}] rows={rel.Length} median rel={median:E2} max rel={rel.Max():E2} (row {from + worst}: row scale {scales[worst]:E2} vs median scale {medScale:E2}); "
+            + $"max error / median scale={maxNormalised:E2}");
         return median;
     }
 
@@ -190,6 +217,52 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
                 $"expert {p} deltas rode the {arm} arm {hits.GetValueOrDefault($"experts.{p}@{arm}")} times (expected {expected}); hits: {string.Join(", ", hits.Select(kv => $"{kv.Key}={kv.Value}"))}");
     }
 
+    /// <summary>The per-forward, per-MoE-layer expert selections of one <see cref="VkRows"/> pass (via the routing tap).</summary>
+    private static List<(int Layer, int[] Sel)> Selections(VulkanTransformerModel vk, int[] ids, ILoraAdapter? adapter)
+    {
+        var taps = new List<(int, int[])>();
+        vk.RoutingTap = (l, s) => taps.Add((l, s));
+        try { VkRows(vk, ids, adapter); }
+        finally { vk.RoutingTap = null; }
+        return taps;
+    }
+
+    /// <summary>
+    /// Prints every (layer, token) whose top-k expert SET differs between two passes: a router near-tie flipped by a tiny upstream difference (Q8_1 activations vs F32)
+    /// changes which experts a token mixes, so that row's delta can differ by O(its scale) with every kernel correct. Diagnostic only.
+    /// </summary>
+    private void PrintSelectionFlips(string tag, List<(int Layer, int[] Sel)> a, List<(int Layer, int[] Sel)> b)
+    {
+        int topK = SyntheticFlintGguf.TopK, flips = 0, forward = -1, tokenBase = 0, lastLayer = int.MaxValue;
+        var rows = new SortedSet<int>();
+        for (int i = 0; i < Math.Min(a.Count, b.Count); i++)
+        {
+            if (a[i].Layer <= lastLayer) { forward++; tokenBase = forward == 0 ? 0 : Prefill + forward - 1; }
+            lastLayer = a[i].Layer;
+            for (int t = 0; t < a[i].Sel.Length / topK; t++)
+                if (!a[i].Sel.AsSpan(t * topK, topK).ToArray().Order().SequenceEqual(b[i].Sel.AsSpan(t * topK, topK).ToArray().Order()))
+                {
+                    flips++;
+                    rows.Add(tokenBase + t);
+                    _output.WriteLine($"[{tag}] selection differs: layer {a[i].Layer} row {tokenBase + t}: [{string.Join(",", a[i].Sel.AsSpan(t * topK, topK).ToArray())}] vs [{string.Join(",", b[i].Sel.AsSpan(t * topK, topK).ToArray())}]");
+                }
+        }
+        _output.WriteLine($"[{tag}] {flips} (layer, row) selection differences; rows {(rows.Count == 0 ? "none" : string.Join(",", rows))} (taps {a.Count} vs {b.Count})");
+    }
+
+    private void ReportSelectionFlips(VulkanTransformerModel vk, int[] ids, ILoraAdapter adapter, string tag)
+    {
+        bool sw = vk.GenericMoeMmvqEnabled;
+        try
+        {
+            vk.GenericMoeMmvqEnabled = true;
+            var fast = Selections(vk, ids, adapter);
+            vk.GenericMoeMmvqEnabled = false;
+            PrintSelectionFlips(tag, fast, Selections(vk, ids, adapter));
+        }
+        finally { vk.GenericMoeMmvqEnabled = sw; }
+    }
+
     private static bool IsQ4(QuantizationType qt) => qt is QuantizationType.Q4_0 or QuantizationType.Q4_1;
 
     /// <summary>A router-only adapter keeps the fast arms: the fused single-token layer at decode and (where the device has the grouped kernels) the grouped Q4_1 v2 prefill; the answer matches the CPU hook.</summary>
@@ -203,7 +276,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         int[] ids = FlintVulkanParityTests.Ids(Prefill + Decode);
         using var adapter = Adapter("router", router: true, experts: null, amp: 0.35f);
 
-        using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
+        using var vk = Load(fx.Gguf, fx.Config, spv);
         float[] baseRows = VkRows(vk, ids, null);
         long fusedBase = vk.GenericMoeDecodeFusedCount, groupedBase = vk.GroupedMoeQ4_1V2DispatchCount, mmvqBase = vk.GenericMoeMmvqLayerCount;
         var hits = new Dictionary<string, int>();
@@ -239,7 +312,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         int[] ids = FlintVulkanParityTests.Ids(Prefill + Decode);
         using var adapter = ExpertAdapter();
 
-        using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
+        using var vk = Load(fx.Gguf, fx.Config, spv);
         Skip.IfNot(vk.GenericMoeMmvqAvailable, "no generic MoE MMVQ kernels on this device (no integer dot product): the MMVQ arm is not on its path");
         SkipUnlessPacked(vk, routed);
         long grouped0 = vk.GroupedMoeDispatchCount, mmvq0 = vk.GenericMoeMmvqLayerCount, scalar0 = vk.GenericMoeScalarLayerCount;
@@ -268,6 +341,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         Assert.Equal(LayerForwards, vk.GenericMoeScalarLayerCount - scalarS0);
         if (IsQ4(routed)) Assert.Equal(LayerForwards * 3, vk.MoeIndexedLegacy4BitDispatchCount - q4S0);
         Assert.True(Effect(Sub(adaptedSlow, baseSlow)) > EffectMin, "the expert adapter barely moves the Vulkan logits");
+        ReportSelectionFlips(vk, ids, adapter, $"{routed} adapted mmvq-vs-scalar");
 
         // The scalar kernel itself (no adapter) agrees with the MMVQ kernel on the same packed banks, in the phase(s) where they differ (MMVQ's Q8_1 activations are the
         // only difference). Q4_x: every row; Q8_0: the decode rows (its prefill is scalar on both sides).
@@ -296,16 +370,18 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         using var adapter = ExpertAdapter();
 
         float[] refBase, refAdapted;
-        using (var withMmvq = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv))
+        List<(int Layer, int[] Sel)> refSel;
+        using (var withMmvq = Load(fx.Gguf, fx.Config, spv))
         {
             SkipUnlessPacked(withMmvq, routed);
             Skip.IfNot(withMmvq.GenericMoeMmvqAvailable, "no generic MoE MMVQ kernels on this device: there is no MMVQ reference");
             withMmvq.GroupedMoeEnabled = false;
             refBase = VkRows(withMmvq, ids, null);
             refAdapted = VkRows(withMmvq, ids, adapter);
+            refSel = Selections(withMmvq, ids, adapter);
         }
 
-        using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
+        using var vk = Load(fx.Gguf, fx.Config, spv);
         vk.DropGenericMoeMmvqKernelsForTest();
         Assert.False(vk.GenericMoeMmvqAvailable);
         vk.GroupedMoeEnabled = false;
@@ -327,6 +403,8 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         AssertExpertArm(hits, "scalar", LayerForwards);
         AssertExpertArm(hits, "mmvq", 0);
 
+        vk.LoraSiteHits = null;
+        PrintSelectionFlips($"{routed} adapted mmvq model vs no-mmvq model", refSel, Selections(vk, ids, adapter));
         AssertDeltaAgrees($"{routed} scalar(no mmvq)-vs-mmvq model", baseRows, adapted, refBase, refAdapted, SameBackendFloor);
         AssertCpuAgrees($"mmvq-unavailable {routed}", fx, ids, adapter, baseRows, adapted);
     }
@@ -345,7 +423,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         int[] ids = FlintVulkanParityTests.Ids(Prefill + Decode);
         int[] pos = Enumerable.Range(0, ids.Length).ToArray();
         using var adapter = ExpertAdapter();
-        using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
+        using var vk = Load(fx.Gguf, fx.Config, spv);
         SkipUnlessPacked(vk, QuantizationType.Q4_1);
         vk.DropGenericMoeMmvqKernelsForTest(alsoLegacy4BitScalar: true);
 
@@ -387,7 +465,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         using var fx = new FlintVulkanParityTests.Fixture(Opts(routed));
         int[] ids = FlintVulkanParityTests.Ids(Prefill + Decode);
         using var adapter = ExpertAdapter();
-        using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
+        using var vk = Load(fx.Gguf, fx.Config, spv);
         SkipUnlessPacked(vk, routed);
         vk.GenericMoeMmvqEnabled = false;
         long mmvqB0 = vk.GenericMoeMmvqLayerCount, scalarDecB0 = vk.GenericMoeScalarDecodeLayerCount;
@@ -407,7 +485,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         AssertCpuAgrees($"mmvq-off {routed}", fx, ids, adapter, VkRows(vk, ids, null), VkRows(vk, ids, adapter));
     }
 
-    private static SyntheticFlintGguf.Options F16Opts() => Opts(QuantizationType.F16) with { DenseQuant = QuantizationType.F32, SharedQuant = QuantizationType.F32 };
+    internal static SyntheticFlintGguf.Options F16Opts() => Opts(QuantizationType.F16) with { DenseQuant = QuantizationType.F32, SharedQuant = QuantizationType.F32 };
 
     /// <summary>
     /// F16 routed banks (kept raw only on a cooperative-matrix device): an expert adapter bypasses the grouped coopmat arm and runs the in-place F16 indexed kernel
@@ -425,13 +503,13 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         int[] ids = FlintVulkanParityTests.Ids(Prefill + Decode);
         using var adapter = ExpertAdapter();
 
-        using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
+        using var vk = Load(fx.Gguf, fx.Config, spv);
         var bankQt = vk.RoutedBankDeviceQuantTypeForTest(MoeLayers[0]);
         Skip.If(bankQt == QuantizationType.F32, "this device widens F16 routed banks to F32 (no cooperative matrix): the F16 indexed kernel is not on its path");
         Assert.Equal(QuantizationType.F16, bankQt);
 
         float[] refBase, refAdapted;
-        using (var vk32 = VulkanTransformerModel.LoadFromGguf(fxF32.Gguf, fxF32.Config, spv))
+        using (var vk32 = Load(fxF32.Gguf, fxF32.Config, spv))
         {
             Assert.Equal(QuantizationType.F32, vk32.RoutedBankDeviceQuantTypeForTest(MoeLayers[0]));
             refBase = VkRows(vk32, ids, null);
@@ -475,7 +553,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         using var fx = new FlintVulkanParityTests.Fixture(FlintVulkanParityTests.Q41(window: 4));
         int[] ids = FlintVulkanParityTests.Ids(Prefill + Decode);
         using var adapter = routerAdapter ? Adapter("router", true, null, 0.35f) : ExpertAdapter();
-        using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
+        using var vk = Load(fx.Gguf, fx.Config, spv);
         if (!routerAdapter) vk.GroupedMoeEnabled = false;   // base and adapted runs on the same expert arm
         float[] baseRows = VkRows(vk, ids, null);
         AssertCpuAgrees("unmutated", fx, ids, adapter, baseRows, VkRows(vk, ids, adapter));
@@ -505,10 +583,10 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
             var opts = F16Opts();
             using var fx = new FlintVulkanParityTests.Fixture(opts);
             using var fxF32 = new FlintVulkanParityTests.Fixture(opts with { F32Roundtrip = true });
-            using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
+            using var vk = Load(fx.Gguf, fx.Config, spv);
             Skip.IfNot(vk.RoutedBankDeviceQuantTypeForTest(MoeLayers[0]) == QuantizationType.F16, "this device widens F16 routed banks");
             float[] refBase, refAdapted;
-            using (var vk32 = VulkanTransformerModel.LoadFromGguf(fxF32.Gguf, fxF32.Config, spv))
+            using (var vk32 = Load(fxF32.Gguf, fxF32.Config, spv))
             {
                 refBase = VkRows(vk32, ids, null);
                 refAdapted = VkRows(vk32, ids, adapter);
@@ -519,7 +597,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         else
         {
             using var fx = new FlintVulkanParityTests.Fixture(Opts(routed));
-            using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
+            using var vk = Load(fx.Gguf, fx.Config, spv);
             Skip.IfNot(vk.GenericMoeMmvqAvailable, "no generic MoE MMVQ kernels on this device");
             SkipUnlessPacked(vk, routed);
             vk.GroupedMoeEnabled = false;
