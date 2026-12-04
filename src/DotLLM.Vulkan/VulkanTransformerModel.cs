@@ -102,6 +102,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 : layer == LoraAdapter.SelfConditioningLayerIndex ? "the diffusion self-conditioning module has no LoRA hook on Vulkan (the CPU model applies it)"
                 : (uint)layer >= (uint)layers.Length ? $"the model has {layers.Length} layers"
                 : LoraSiteRefusal(in layers[layer], layer, proj, w);
+            if (why is null && !IsVulkanLoraSiteName(proj))   // #2215: an admitted site must be a declared site name (the uploader contract test relies on it)
+                throw new InvalidOperationException($"{nameof(VulkanTransformerModel)} admitted LoRA site '{proj}', which is missing from {nameof(VulkanLoraSiteNames)}.");
             if (why is not null) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");
         }
         if (bad is not null)
@@ -112,6 +114,22 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (!adapter.IsCompatible(Config)) throw NotCompatible(adapter);
         _loraValidated = adapter;
     }
+
+    /// <summary>
+    /// The site names this host's LoRA admission can accept (#2215; routed experts as <c>mlp.experts.0.*</c> samples of the <c>mlp.experts.{j}.*</c> pattern). Admission
+    /// asserts every site it accepts is in this set (<see cref="IsVulkanLoraSiteName"/>), and the uploader stages every entry under <see cref="LoraSiteContract"/>, so a
+    /// device-free test can check that each admitted site is staged or declared handled elsewhere, never skipped.
+    /// </summary>
+    internal static readonly string[] VulkanLoraSiteNames =
+        ["q_proj", "k_proj", "v_proj", "o_proj", "q_a_proj", "q_b_proj", "kv_b_proj", "gate_proj", "up_proj", "down_proj",
+         "mlp.experts.0.gate_proj", "mlp.experts.0.up_proj", "mlp.experts.0.down_proj"];
+
+    /// <summary>True when <paramref name="proj"/> is one of <see cref="VulkanLoraSiteNames"/> (any expert index).</summary>
+    internal static bool IsVulkanLoraSiteName(string proj)
+        => Array.IndexOf(VulkanLoraSiteNames, proj) >= 0 || Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _);
+
+    /// <summary>This host's uploader contract (#2215): every admitted site is staged as its own pair (experts unpacked); nothing is applied elsewhere.</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanTransformerModel));
 
     private static LoraNotSupportedException NotCompatible(ILoraAdapter adapter)
         => new($"LoRA adapter '{adapter.Name}' is not compatible with the loaded model (layer count, hidden size, or per-projection dimensions mismatch).");
@@ -4400,7 +4418,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
 
         // Resolve / lazy-upload device-side LoRA buffers. Subsequent forwards
         // with the same adapter hit the cache and pay zero upload cost.
-        var vkLora = _loraCache.GetOrAdd(adapter, ChooseLoraFactorFormat(adapter));   // F32 factors on every layout but the Gemma 4 backbone (16-bit there, #2159)
+        var vkLora = _loraCache.GetOrAdd(adapter, ChooseLoraFactorFormat(adapter), LoraSiteContract);   // F32 factors on every layout but the Gemma 4 backbone (16-bit there, #2159)
         LastLoraFormat = vkLora.Format;
         LastLoraDeviceBytes = vkLora.DeviceBytes;
         if (!ReferenceEquals(_loraW16CachesFor, adapter)) { InvalidateLoraW16Caches(); _loraW16CachesFor = adapter; }   // the delta kernels' descriptor caches never evict: an adapter switch starts them empty
