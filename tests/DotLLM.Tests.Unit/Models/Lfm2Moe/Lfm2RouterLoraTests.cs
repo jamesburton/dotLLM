@@ -14,6 +14,7 @@ namespace DotLLM.Tests.Unit.Models.Lfm2Moe;
 /// Router LoRA on the CPU LFM2-MoE model (#2210) with a router that has room to change its SELECTION (4 experts, top 2): the same adapter merged into the F32 router weight must give the same
 /// logits, and the adapter must actually move expert selections (otherwise a delta applied after the top-k would pass too). CPU only; the fixture is the Vulkan test's five-layer model with Q4_0 routed banks.
 /// </summary>
+[Collection("MoeRoutingProbe")]   // the routing probe is process-global: any MoE forward in a parallel class would land in this class's tap
 public sealed unsafe class Lfm2RouterLoraTests(ITestOutputHelper output) : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "dotllm-lfm2-router-" + Guid.NewGuid().ToString("N"));
