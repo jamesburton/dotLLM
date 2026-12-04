@@ -126,7 +126,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (expertLayers is not null)
             foreach (int layer in expertLayers.Order())
                 if (layers[layer].Moe is { } moe && LacksScalarIndexedKernel(moe) && !IndexedMmvqServes(moe))
-                    (bad ??= []).Add($"layer {layer} routed experts ({moe.W1DeviceQuantType} / {moe.W3DeviceQuantType} / {moe.W2DeviceQuantType} banks: "
+                    (bad ??= []).Add(!ScalarIndexedOffsetsFit(moe)
+                        ? $"layer {layer} routed experts ({moe.W1DeviceQuantType} / {moe.W3DeviceQuantType} / {moe.W2DeviceQuantType} banks of {moe.NumExperts} x {moe.IntermediateSize} x {moe.HiddenSize}: "
+                            + "the bank holds more than 2^32 elements, beyond the u32 element offsets of the F32 / F16 scalar indexed kernel, and no indexed MMVQ kernel serves it)"
+                        : $"layer {layer} routed experts ({moe.W1DeviceQuantType} / {moe.W3DeviceQuantType} / {moe.W2DeviceQuantType} banks: "
                         + "no indexed MMVQ kernel is available on this model and the bank type has no scalar indexed kernel, so no expert arm can apply the delta; "
                         + "the same bank also has no decode path without an adapter)");
         if (bad is not null)
@@ -8714,7 +8717,21 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         && GenericMoeMmvqBankSupported(moeW.W2DeviceQuantType, moeW.IntermediateSize, out _);
 
     private bool LacksScalarIndexedKernel(in VulkanWeights.MoeLayerBuffers moeW)
-        => !ScalarIndexedKernelExists(moeW.W1DeviceQuantType) || !ScalarIndexedKernelExists(moeW.W2DeviceQuantType) || !ScalarIndexedKernelExists(moeW.W3DeviceQuantType);
+        => !ScalarIndexedKernelExists(moeW.W1DeviceQuantType) || !ScalarIndexedKernelExists(moeW.W2DeviceQuantType) || !ScalarIndexedKernelExists(moeW.W3DeviceQuantType)
+        || !ScalarIndexedOffsetsFit(moeW);
+
+    /// <summary>
+    /// The F32 and F16 scalar indexed kernels (<c>moe_indexed_matmul_f32/_f16.comp</c>) address the bank by a u32 ELEMENT offset
+    /// (<c>expert * M * K + m * K + k</c>), so a bank of more than 2^32 elements would wrap and read another expert's weights. Such a bank does not count as served by
+    /// the scalar arm (#2143); the block-quantised kernels index blocks, 32 or more elements each, and are not limited here.
+    /// </summary>
+    internal static bool ScalarIndexedOffsetsFit(QuantizationType qt, long numExperts, long m, long k)
+        => qt is not (QuantizationType.F32 or QuantizationType.F16) || numExperts * m * k <= (long)uint.MaxValue + 1;   // largest element index 2^32 - 1
+
+    private static bool ScalarIndexedOffsetsFit(in VulkanWeights.MoeLayerBuffers moeW)
+        => ScalarIndexedOffsetsFit(moeW.W1DeviceQuantType, moeW.NumExperts, moeW.IntermediateSize, moeW.HiddenSize)
+        && ScalarIndexedOffsetsFit(moeW.W3DeviceQuantType, moeW.NumExperts, moeW.IntermediateSize, moeW.HiddenSize)
+        && ScalarIndexedOffsetsFit(moeW.W2DeviceQuantType, moeW.NumExperts, moeW.HiddenSize, moeW.IntermediateSize);
 
     /// <summary>
     /// Whether <see cref="RecordMoeIndexedMatmul"/> can serve a routed bank of type <paramref name="qt"/> on this model (the scalar arm every expert-LoRA layer above the

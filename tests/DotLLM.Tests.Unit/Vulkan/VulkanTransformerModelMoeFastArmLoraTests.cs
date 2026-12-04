@@ -616,6 +616,48 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         AssertCpuAgrees("f16 experts", fx, ids, adapter, baseRows, adapted);
     }
 
+    /// <summary>
+    /// Alternating adapters (#2143): each switch resets the kernels' descriptor caches once (a repeat of the same adapter, and the forwards inside one pass, do not),
+    /// so the previous adapter's tuples never accumulate; and after the switches each adapter reproduces its own logits exactly as on its first pass.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(QuantizationType.Q4_1)]
+    [InlineData(QuantizationType.Q8_0)]
+    public void AlternatingAdapters_ResetTheCachesOncePerSwitch_AndReproduceEachAdaptersLogits(QuantizationType routed)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var fx = new FlintVulkanParityTests.Fixture(Opts(routed));
+        int[] ids = FlintVulkanParityTests.Ids(Prefill + Decode);
+        using var experts = ExpertAdapter();
+        using var router = Adapter("router", router: true, experts: [3], amp: 0.35f);
+
+        using var vk = Load(fx.Gguf, fx.Config, spv);
+        float[] baseRows = VkRows(vk, ids, null);
+        int r0 = vk.LoraCacheResets;
+        float[] e1 = VkRows(vk, ids, experts);
+        Assert.Equal(r0 + 1, vk.LoraCacheResets);            // first adapter: one reset for the whole pass (prefill + 3 decode forwards)
+        float[] e2 = VkRows(vk, ids, experts);
+        Assert.Equal(r0 + 1, vk.LoraCacheResets);            // same adapter again: no reset
+        _ = VkRows(vk, ids, null);                          // a base pass in between does not count as a switch
+        float[] r1 = VkRows(vk, ids, router);
+        Assert.Equal(r0 + 2, vk.LoraCacheResets);
+        float[] e3 = VkRows(vk, ids, experts);
+        Assert.Equal(r0 + 3, vk.LoraCacheResets);
+        float[] r2 = VkRows(vk, ids, router);
+        Assert.Equal(r0 + 4, vk.LoraCacheResets);
+
+        float[] eDelta = Sub(e1, baseRows), rDelta = Sub(r1, baseRows);
+        Assert.True(Effect(eDelta) > EffectMin && Effect(rDelta) > EffectMin, "an adapter barely moves the logits: the reproduction check would be vacuous");
+        Assert.True(Effect(Sub(e1, r1)) > EffectMin, "the two adapters give the same logits: a switch that kept the first adapter's sets could not be seen");
+        foreach (var (tag, a, b, scale) in new[] { ("experts repeat", e2, e1, eDelta), ("experts after switches", e3, e1, eDelta), ("router after switches", r2, r1, rDelta) })
+        {
+            float worst = 0;
+            for (int i = 0; i < a.Length; i++) worst = MathF.Max(worst, MathF.Abs(a[i] - b[i]));
+            _output.WriteLine($"[{routed} {tag}] max |diff| {worst:E2} (adapter effect {Effect(scale):E2})");
+            Assert.True(worst <= 1e-4f * Effect(scale), $"[{routed} {tag}] the logits moved after adapter switches (max |diff| {worst:E2}, effect {Effect(scale):E2})");
+        }
+    }
+
     /// <summary>The CPU agreement must be destroyed by each mutant (so the tests above can fail).</summary>
     [SkippableTheory]
     [InlineData("SkipExperts", false)]
