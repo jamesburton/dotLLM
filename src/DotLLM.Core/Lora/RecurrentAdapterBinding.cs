@@ -36,6 +36,20 @@ public sealed class RecurrentAdapterBinding
             + "Reset the state (a new sequence) or use a per-sequence state.");
     }
 
+    /// <summary>
+    /// Makes this binding a copy of <paramref name="source"/>: a state whose contents are copied from another (a clone, a checkpoint restore) inherits the owner of those
+    /// contents, so a clone of an adapter-advanced state can never be continued by the base model or another adapter.
+    /// </summary>
+    /// <param name="source">The binding of the state the contents came from.</param>
+    public void CopyFrom(RecurrentAdapterBinding source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        _bound = source._bound; _inner = source._inner; _alpha = source._alpha;
+    }
+
+    /// <summary>The identity the state is bound to, for tests: (bound, unwrapped adapter or null for the base model, effective alpha).</summary>
+    public (bool Bound, ILoraAdapter? Adapter, float Alpha) Owner => (_bound, _inner, _alpha);
+
     /// <summary>Unbinds the state (a new sequence starts).</summary>
     public void Reset() { _bound = false; _inner = null; _alpha = 0f; }
 

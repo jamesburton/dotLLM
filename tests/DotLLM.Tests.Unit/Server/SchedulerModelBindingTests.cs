@@ -102,6 +102,11 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         public ManualResetEventSlim ForwardEntered { get; } = new(false);
         public int HiddenForwards => Volatile.Read(ref _hiddenForwards);
 
+        /// <summary>Applies adapters (the stub ignores them), but its BATCHED forward does not carry them: the scheduler's Submit question refuses.</summary>
+        public bool SupportsRuntimeLora => true;
+        public void RequireBatchedAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter) =>
+            throw new DotLLM.Core.Lora.LoraNotSupportedException($"stub: the batched forward cannot carry adapter '{adapter.Name}'.");
+
         public unsafe ITensor ForwardHidden(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
         {
             Interlocked.Increment(ref _hiddenForwards);
@@ -465,6 +470,62 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         {
             await foreach (var _ in source(CancellationToken.None)) { }
         });
+    }
+
+    // ── #2143: a refusal at the scheduler's Submit is a 400 lora_not_supported, never a 500 ──
+
+    private static DotLLM.Core.Lora.LoraAdapter StubAdapter() => new("a", 1, 1f, ["q_proj"]);
+
+    [Fact]
+    public async Task EnqueueWithAnAdapterTheBatchedForwardCannotCarry_IsRefusedAtSubmit_BeforeAnyForward()
+    {
+        var x = Stash("model-x");
+        await Activate("model-x");
+        var binding = await _state!.BindSchedulerAsync("model-x", CancellationToken.None);
+        var request = new InferenceRequest { TokenIds = [3, 4, 5], Options = new InferenceOptions { MaxTokens = 4 }, Adapter = StubAdapter() };
+
+        await Assert.ThrowsAsync<DotLLM.Core.Lora.LoraNotSupportedException>(() =>
+            _state.EnqueueTrackedAsync(binding!.Scheduler, request, CancellationToken.None, binding.ModelId));
+        Assert.Equal(0, x.Model.Forwards);
+    }
+
+    [Fact]
+    public async Task StreamWithAnAdapterTheBatchedForwardCannotCarry_IsRefusedAtSubmit_BeforeAnyForward()
+    {
+        var x = Stash("model-x");
+        await Activate("model-x");
+        var binding = await _state!.BindSchedulerAsync("model-x", CancellationToken.None);
+        var source = ServerState.SchedulerStream(_state, binding!.Scheduler, new Microsoft.AspNetCore.Http.DefaultHttpContext(),
+            [3, 4, 5], new InferenceOptions { MaxTokens = 4 }, binding.ModelId, StubAdapter());
+
+        await Assert.ThrowsAsync<DotLLM.Core.Lora.LoraNotSupportedException>(async () =>
+        {
+            await foreach (var _ in source(CancellationToken.None)) { }
+        });
+        Assert.Equal(0, x.Model.Forwards);
+    }
+
+    /// <summary>The pipeline maps the refusal the scheduler throws (non-streaming: before the response starts) to a 400 with the stable code, on the OpenAI and the Messages surfaces.</summary>
+    [Theory]
+    [InlineData("/v1/chat/completions", "lora_not_supported")]
+    [InlineData("/v1/messages", "invalid_request_error")]
+    public async Task ALoraRefusalFromTheScheduler_IsA400_NotA500(string path, string expectedInBody)
+    {
+        var builder = new ApplicationBuilder(new ServiceCollection().BuildServiceProvider());
+        ModelUnavailableException.UseModelUnavailableHandler(builder);
+        builder.Run(_ => throw new DotLLM.Core.Lora.LoraNotSupportedException("stub: the batched forward cannot carry adapter 'a'."));
+        var pipeline = builder.Build();
+
+        var ctx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        ctx.Request.Path = path;
+        var body = new MemoryStream();
+        ctx.Response.Body = body;
+        await pipeline(ctx);
+
+        Assert.Equal(400, ctx.Response.StatusCode);
+        string text = Encoding.UTF8.GetString(body.ToArray());
+        Assert.Contains(expectedInBody, text, StringComparison.Ordinal);
+        Assert.Contains("cannot carry adapter", text, StringComparison.Ordinal);
     }
 
     // ── gap 3: count_tokens and embeddings read the activated model's tokenizer/template/config as one view ──

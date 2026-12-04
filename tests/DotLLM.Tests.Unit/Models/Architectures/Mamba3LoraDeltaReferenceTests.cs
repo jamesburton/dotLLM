@@ -122,8 +122,8 @@ public sealed unsafe class Mamba3LoraDeltaReferenceTests
     }
 
     /// <summary>
-    /// The Vulkan uploader stages only site names on its allow-list and skips the rest; <c>in_proj</c> was missing, so every Mamba-3 in_proj delta was silently dropped on
-    /// Vulkan (first RTX-less Radeon run of #2164: SkipIn "moved 0"). Device-free guard: every Mamba-3 site passes the uploader's filter.
+    /// The first Radeon run of #2164 lost every Mamba-3 <c>in_proj</c> delta to the uploader's old name allow-list. Device-free guard under the #2215 contract: both Mamba-3
+    /// sites are admitted by the Vulkan host and staged (not skipped, packed or declared elsewhere) under its own <c>LoraSiteContract</c>.
     /// </summary>
     [Theory]
     [InlineData("in_proj")]
@@ -131,9 +131,44 @@ public sealed unsafe class Mamba3LoraDeltaReferenceTests
     public void VulkanUploader_StagesEveryMamba3Site(string site)
     {
         Assert.True(Mamba3Lora.IsSite(site));
-        var filter = typeof(DotLLM.Vulkan.VulkanLoraAdapter).GetMethod("IsStandardTransformerProj",
-            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
-        Assert.True((bool)filter.Invoke(null, [site])!, $"VulkanLoraAdapter would skip the Mamba-3 site '{site}' at upload (a silent drop)");
+        Assert.True(DotLLM.Vulkan.VulkanMamba3TransformerModel.IsVulkanLoraSiteName(site));
+        Assert.Contains(site, DotLLM.Vulkan.VulkanMamba3TransformerModel.VulkanLoraSiteNames);
+        Assert.Equal(DotLLM.Vulkan.VulkanLoraAdapter.SiteDisposition.Upload,
+            DotLLM.Vulkan.VulkanLoraAdapter.DispositionOf(site, DotLLM.Core.Lora.LoraRegion.Any, DotLLM.Vulkan.VulkanMamba3TransformerModel.LoraSiteContract));
+    }
+
+    /// <summary>A copied binding keeps its owner, so a clone of adapter-advanced state refuses the base model and other adapters (CUDA <c>CudaMamba3StateCache.CopyTo</c> uses it).</summary>
+    [Fact]
+    public void RecurrentAdapterBinding_CopyFrom_CarriesTheOwner()
+    {
+        using var ad = F.Adapter(F.Siso, "own", F.AllSites());
+        using var other = F.Adapter(F.Siso, "other", F.AllSites(), seed: 99);
+        var src = new DotLLM.Core.Lora.RecurrentAdapterBinding();
+        src.Bind(ad, "src");
+        var dst = new DotLLM.Core.Lora.RecurrentAdapterBinding();
+        dst.CopyFrom(src);
+        Assert.Equal(src.Owner, dst.Owner);
+        Assert.Throws<InvalidOperationException>(() => dst.Bind(null, "dst"));
+        Assert.Throws<InvalidOperationException>(() => dst.Bind(other, "dst"));
+        dst.Bind(ad, "dst");   // the owner itself may continue
+        var unbound = new DotLLM.Core.Lora.RecurrentAdapterBinding();
+        dst.CopyFrom(unbound);
+        Assert.False(dst.IsBound);
+    }
+
+    /// <summary>
+    /// The CPU and Vulkan Mamba-3 states have no clone / copy / snapshot path today (only the CUDA cache does, and it carries the binding). If one is added, it must carry
+    /// <c>AdapterBinding</c> too: this test names the members so the addition is noticed.
+    /// </summary>
+    [Theory]
+    [InlineData(typeof(Mamba3State))]
+    [InlineData(typeof(DotLLM.Vulkan.VulkanMamba3State))]
+    public void CpuAndVulkanStates_HaveNoCopyPath_ThatCouldDropTheBinding(Type stateType)
+    {
+        string[] copyLike = ["Clone", "CopyTo", "CopyFrom", "Snapshot", "Restore", "Checkpoint"];
+        var found = stateType.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly)
+            .Where(m => copyLike.Any(c => m.Name.Contains(c, StringComparison.Ordinal))).Select(m => m.Name).ToArray();
+        Assert.True(found.Length == 0, $"{stateType.Name} gained a copy path ({string.Join(", ", found)}): carry AdapterBinding in it (see CudaMamba3StateCache.CopyTo) and test it, then update this test.");
     }
 
     /// <summary>The Vulkan host's default factor storage, emulated on the CPU: <c>B' = f16(scale * B)</c>, <c>A</c> as is, scale 1 (alpha = rank).</summary>

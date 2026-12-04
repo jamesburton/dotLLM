@@ -178,6 +178,7 @@ public sealed unsafe class CudaMamba3StateCache : IMambaState
             throw new ArgumentException("Destination CudaMamba3StateCache shape does not match this cache's shape.", nameof(destination));
         }
 
+        destination.AdapterBinding.CopyFrom(AdapterBinding);   // the copied contents keep their owner (#2164): a clone of adapter-advanced state stays bound to that adapter
         if (_numLayers == 0) return;
 
         long ssmBytes = (long)_numLayers * _ssmStateElementsPerLayer * sizeof(float);

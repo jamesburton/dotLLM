@@ -224,6 +224,18 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
                 Assert.True(e1 < AbsTol, "ForwardBatch leaked request 0's adapter into request 1");
             }
             finally { foreach (var t in outs) t.Dispose(); }
+            // A clone (and a CopyTo target) carries the binding: the base model cannot continue a copy of adapter-advanced state (#2164 review).
+            using (var clone = s1.Clone())
+            {
+                _out.WriteLine($"mimo={mimo} clone binding: {clone.AdapterBinding.Owner}");
+                Assert.True(clone.AdapterBinding.IsBound);
+                Assert.Throws<InvalidOperationException>(() => model.ForwardWithAdapter([1], [F.Prompt.Length], -1, clone, null));
+            }
+            using (var target = new CudaMamba3StateCache(cfg.Mamba3Config!, F.Layers))
+            {
+                s1.CopyTo(target);
+                Assert.Throws<InvalidOperationException>(() => model.ForwardWithAdapter([1], [F.Prompt.Length], -1, target, other));
+            }
             Assert.Throws<InvalidOperationException>(() => model.ForwardWithAdapter([1], [F.Prompt.Length], -1, s1, null));
             Assert.Throws<InvalidOperationException>(() => model.ForwardWithAdapter([1], [F.Prompt.Length], -1, s1, other));
             Assert.Throws<InvalidOperationException>(() => model.ForwardWithAdapter([1], [F.Prompt.Length], -1, s2, ad));

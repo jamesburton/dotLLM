@@ -93,7 +93,7 @@ public sealed partial class VulkanMamba3TransformerModel
         RequireAdapterAcceptable(adapter);
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
-        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()));
+        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), LoraSiteContract);
         RequireEverySiteUploaded(adapter, vk);
         LoraKernel(vk.Format);
         LastLoraDeviceBytes = vk.DeviceBytes;
@@ -114,9 +114,19 @@ public sealed partial class VulkanMamba3TransformerModel
         finally { _currentLora = null; _activeAdapter = null; }
     }
 
+    /// <summary>The site names this host's admission accepts (#2215 contract; <see cref="Mamba3Lora.IsSite"/>).</summary>
+    internal static readonly string[] VulkanLoraSiteNames = ["in_proj", "out_proj"];
+
+    /// <summary>True when <paramref name="proj"/> is a Mamba-3 LoRA site (what admission accepts).</summary>
+    internal static bool IsVulkanLoraSiteName(string proj) => Mamba3Lora.IsSite(proj);
+
+    /// <summary>This host's uploader contract (#2215): every admitted site is staged as its own pair; nothing is packed or applied elsewhere.</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanMamba3TransformerModel));
+
     /// <summary>
-    /// Every admitted site must have device factors: the uploader skips names outside its allow-list, and a skipped site would be a silent drop (the first Vulkan run of
-    /// #2164 lost every <c>in_proj</c> delta that way). Refuses before any state is touched.
+    /// Defence in depth over the #2215 uploader contract: every admitted site must have staged device factors before the forward records anything, so a site the
+    /// uploader did not stage (the first Vulkan run of #2164 lost every <c>in_proj</c> delta to the old name allow-list) is refused, never dropped. Refuses before any
+    /// state is touched.
     /// </summary>
     private static void RequireEverySiteUploaded(ILoraAdapter adapter, VulkanLoraAdapter vk)
     {

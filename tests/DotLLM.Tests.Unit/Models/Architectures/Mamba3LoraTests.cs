@@ -286,19 +286,45 @@ public sealed unsafe class Mamba3LoraTests : IDisposable
         Assert.True(MaxDiff(Run(model, ad), Run(model, null)) > 1e-6f);
     }
 
+    /// <summary>
+    /// GGUF adapters (#2164): llama.cpp's mamba naming <c>blk.N.ssm_in</c> / <c>blk.N.ssm_out</c> maps to <c>in_proj</c> / <c>out_proj</c> on a Mamba-3 base, and the loaded adapter
+    /// equals the same factors built directly (so the GGUF orientation is right); without a Mamba-3 base config <c>ssm_in</c> is still refused (never guessed).
+    /// </summary>
     [Fact]
-    public void Gguf_AdapterOnAMamba3Base_IsRefusedNotDropped_BecauseMamba3HasNoGgufConvention()
+    public void Gguf_SsmInSsmOut_MapToInProjOutProj_OnAMamba3Base_AndSsmInIsRefusedWithoutOne()
     {
-        // No Mamba-3 GGUF exists on any backend, so there is no site name to map: an adapter GGUF naming Mamba-style tensors is rejected by the loader (never half loaded).
         var s = Mamba3LoraFixture.Siso;
+        using var reference = Mamba3LoraFixture.Adapter(s, "ref", [(1, "in_proj"), (0, "out_proj")], narrowToF16: true);
         var w = new GgufWriter();
-        w.AddString("general.architecture", "mamba3"); w.AddString("general.type", "adapter"); w.AddString("adapter.type", "lora"); w.AddFloat32("adapter.lora.alpha", Rank + 2);
-        byte[] Bytes(int count) { var b = new byte[count * 4]; for (int i = 0; i < count; i++) BitConverter.TryWriteBytes(b.AsSpan(i * 4), 0.01f * (i % 7)); return b; }
-        string n = "blk.0.ssm_in.weight";
-        w.AddTensor(n + ".lora_a", [s.Hidden, Rank], (uint)QuantizationType.F32, Bytes(s.Hidden * Rank));
-        w.AddTensor(n + ".lora_b", [Rank, s.InProj], (uint)QuantizationType.F32, Bytes(Rank * s.InProj));
+        w.AddString("general.architecture", "mamba3"); w.AddString("general.type", "adapter"); w.AddString("adapter.type", "lora"); w.AddFloat32("adapter.lora.alpha", reference.Alpha);
+        byte[] F32(nint p, long n) { var b = new byte[n * 4]; new ReadOnlySpan<byte>((void*)p, b.Length).CopyTo(b); return b; }
+        foreach (var (layer, proj, gg) in new[] { (1, "in_proj", "ssm_in"), (0, "out_proj", "ssm_out") })
+        {
+            var lw = reference.GetLayerWeights(layer, proj)!.Value;
+            string n = $"blk.{layer}.{gg}.weight";
+            // llama.cpp lora_a is [rank, in] row-major (ne0 = in), lora_b is [out, rank] (ne0 = rank): the PEFT B / A layouts.
+            w.AddTensor(n + ".lora_a", [lw.InputDim, Rank], (uint)QuantizationType.F32, F32(lw.BHandle, (long)Rank * lw.InputDim));
+            w.AddTensor(n + ".lora_b", [Rank, lw.OutputDim], (uint)QuantizationType.F32, F32(lw.AHandle, (long)lw.OutputDim * Rank));
+        }
         string path = TempPath(".gguf");
         File.WriteAllBytes(path, w.Build());
-        Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("g", path, Config(s)));
+
+        using var loaded = GgufLoraAdapterLoader.Load("g", path, Config(s));
+        foreach (var (layer, proj) in new[] { (1, "in_proj"), (0, "out_proj") })
+        {
+            var got = loaded.GetLayerWeights(layer, proj);
+            Assert.True(got is not null, $"layer {layer} {proj} not loaded");
+            var want = reference.GetLayerWeights(layer, proj)!.Value;
+            Assert.Equal((want.InputDim, want.OutputDim), (got!.Value.InputDim, got.Value.OutputDim));
+        }
+
+        // Same logits as the directly built adapter: the factors and their orientation survived the GGUF round trip.
+        using var sf = SafetensorsFile.Open(WriteFixture(s));
+        using var model = Mamba3TransformerModel.FromLoadedWeights(Config(s), Mamba3LoraFixture.LoadWeights(s, sf), sf);
+        float diff = MaxDiff(Run(model, loaded), Run(model, reference)), effect = MaxDiff(Run(model, reference), Run(model, null));
+        _output.WriteLine($"GGUF ssm_in/ssm_out adapter vs direct: {diff:G3} (effect {effect:G4})");
+        Assert.True(effect > 1e-4f && diff < 1e-6f + 1e-5f * effect, $"GGUF-loaded adapter differs from the direct one by {diff}");
+
+        Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("g", path, baseConfig: null));
     }
 }
