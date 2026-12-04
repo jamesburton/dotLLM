@@ -3,6 +3,7 @@ using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Server.ChunkCache;
 using DotLLM.Tests.Unit.Server.ChunkCache;
+using Microsoft.AspNetCore.Builder;
 using Xunit;
 
 namespace DotLLM.Tests.Unit.Server;
@@ -19,13 +20,20 @@ public sealed class LoraLeaseHttpTests : IAsyncLifetime
     private static readonly TimeSpan Wait = TimeSpan.FromMinutes(2);   // a hang guard, not a timing assumption: every wait below is for an event
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "dotllm-lora-lease-" + Guid.NewGuid().ToString("N")[..12]);
     private ChunkCacheTestServer _server = null!;
-    private readonly List<GatedAdapter> _gated = [];   // every gate is opened before the server stops, so a failed assertion never leaves a request blocked
+    private readonly List<GatedAdapter> _gated = [];
+    private readonly ManualResetEventSlim _aborted = new(false);   // set when the server observes any request's client going away   // every gate is opened before the server stops, so a failed assertion never leaves a request blocked
 
     public async Task InitializeAsync()
     {
         string gguf = ChunkCacheTestServer.WriteModel(Path.Combine(_dir, "tiny.gguf"));
         _server = await ChunkCacheTestServer.StartAsync(gguf, ChunkCacheOptions.Disabled, paged: false,
-            customize: o => o with { AllowLoraAdminApi = true });
+            customize: o => o with { AllowLoraAdminApi = true },
+            // Lets the disconnect test wait until the SERVER has seen the client go (RequestAborted), instead of racing it.
+            configure: app => app.Use(async (ctx, next) =>
+            {
+                using var _ = ctx.RequestAborted.Register(() => _aborted.Set());
+                await next(ctx);
+            }));
     }
 
     public async Task DisposeAsync()
@@ -149,8 +157,10 @@ public sealed class LoraLeaseHttpTests : IAsyncLifetime
         Assert.Equal(1, registry.LeaseCount("a"));
 
         registry.Unload("a");                                                        // unloaded while the request is in its forward ...
+        _aborted.Reset();
         cts.Cancel();                                                                // ... and then the client goes away
         try { using var _ = await send; } catch (OperationCanceledException) { } catch (HttpRequestException) { }
+        Assert.True(_aborted.Wait(Wait), "the server never observed the disconnect");   // RequestAborted has fired: a lease tied to it would be gone now
         Assert.Equal(0, adapter.Disposals);                                          // the request is still in its forward: its lease holds
         adapter.Gate.Set();
         Eventually(() => Volatile.Read(ref adapter.Disposals) == 1, "a disconnected request never released its lease");
