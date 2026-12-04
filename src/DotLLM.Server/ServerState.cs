@@ -310,14 +310,17 @@ public sealed class ServerState : IDisposable
     /// <param name="promptIds">The encoded prompt.</param>
     /// <param name="options">The resolved inference options.</param>
     /// <param name="modelId">The model the scheduler belongs to, named in the 503 when a swap disposed it first (#2116).</param>
+    /// <param name="adapter">The request's resolved LoRA adapter, carried on every forward of the scheduled sequence (#2143), or null.</param>
     /// <returns>A token source, started by the endpoint's stream writer.</returns>
     internal static Func<CancellationToken, IAsyncEnumerable<GenerationToken>> SchedulerStream(
-        ServerState state, ContinuousBatchSchedulerService scheduler, HttpContext httpContext, int[] promptIds, InferenceOptions options, string? modelId = null)
+        ServerState state, ContinuousBatchSchedulerService scheduler, HttpContext httpContext, int[] promptIds, InferenceOptions options, string? modelId = null,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         var request = new InferenceRequest
         {
             TokenIds = promptIds,
             Options = options,
+            Adapter = adapter,   // the request's own adapter rides the scheduler (#2143)
             ApiKey = httpContext.Items.TryGetValue(RateLimitMiddleware.ApiKeyItemKey, out var k) ? k as string : null,
         };
         return ct => TrackedAsync(state, scheduler.StreamAsync(request, ct), modelId, ct);

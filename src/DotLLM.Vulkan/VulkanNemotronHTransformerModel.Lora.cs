@@ -69,6 +69,17 @@ public sealed partial class VulkanNemotronHTransformerModel
         _moeLoraPacked?.InvalidateDescriptorCache();
     }
 
+    /// <summary>The site names this host's admission accepts (#2215; routed experts as <c>mlp.experts.0.*</c> samples of <c>mlp.experts.{j}.*</c>).</summary>
+    internal static readonly string[] VulkanLoraSiteNames =
+        ["in_proj", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj", NemotronHLora.Router, NemotronHLora.SharedUp, NemotronHLora.SharedDown,
+         NemotronHLora.LatentDown, NemotronHLora.LatentUp, "mlp.experts.0.up_proj", "mlp.experts.0.down_proj"];
+
+    /// <summary>True when <paramref name="proj"/> is a site this host admits: exactly <see cref="NemotronHLora.Classify"/> != None, which admission uses.</summary>
+    internal static bool IsVulkanLoraSiteName(string proj) => NemotronHLora.Classify(proj) != NemotronHLora.SiteKind.None;
+
+    /// <summary>This host's uploader contract (#2215): routed experts packed per (layer, projection), every other admitted site staged.</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanNemotronHTransformerModel), PackExperts: true);
+
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
@@ -125,7 +136,7 @@ public sealed partial class VulkanNemotronHTransformerModel
         }
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
-        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), packExperts: true);
+        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), LoraSiteContract);
         LoraKernel(vk.Format);
         if (vk.PackedGroupCount > 0) _moeLoraPacked ??= MoeIndexedLoraDeltaW16Kernel.Create(_device, _spvDir);
         long needed = (long)maxRows * vk.Rank * LoraTmpElemBytes(vk.Format);
