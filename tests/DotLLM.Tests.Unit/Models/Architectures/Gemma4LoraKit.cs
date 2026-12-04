@@ -17,7 +17,7 @@ public static class Gemma4LoraKit
     public static SyntheticGemma4Config MoeCfg => SyntheticGemma4Gguf.Tiny.AllF32() with { BlockCount = 8, GlobalLayerStride = 4 };
 
     /// <summary>The dense-PLE (E4B-shaped) fixture: no experts, per-layer embeddings, layers 4-7 share K/V (no k/v projections), V on every layer, all-F32.</summary>
-    public static SyntheticGemma4Config DenseCfg => SyntheticGemma4Gguf.E4BLike.AllF32();
+    public static SyntheticGemma4Config DenseCfg => SyntheticGemma4Gguf.E4BLike.AllF32() with { RopeFreqsProportionalPairs = 2, GlobalRopeFreqBase = 20f };   // the proportional {1.0 x n, 1e30 x rest} rope_freqs of the released checkpoints, as the Vulkan / CUDA PLE parity tests use
 
     /// <summary>How an adapter's sites are chosen.</summary>
     /// <param name="Rank">LoRA rank.</param>
