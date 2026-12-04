@@ -96,3 +96,41 @@ public sealed class MlaKvLoraMutantMarginTests(ITestOutputHelper output)
         return c;
     }
 }
+
+/// <summary>
+/// #2221, CPU only: the BF16-arm mutants of <see cref="VulkanMlaKvLoraTests"/> can fail. With the BF16 emulation as the reference (the Vulkan BF16 arm is compared to it), each
+/// equivalent wrong adapter (kv_b nope / v rows dropped, doubled, other layer's factors, kv_a skipped) must move the output far outside the pointwise bound
+/// (1e-3 abs + 5e-4 rel + 0.1 x the predicted BF16 shift).
+/// </summary>
+public sealed class MlaKvLoraBf16MutantMarginTests(ITestOutputHelper output)
+{
+    private const float Margin = 3e-2f;
+
+    [Theory]
+    [InlineData(5, true, true)]
+    [InlineData(5, false, true)]
+    public void Bf16Arm_Mutants_AreFarOutsideTheBound(int rank, bool kvA, bool kvB)
+    {
+        var s = MlaKvLoraShape.Absorbed;
+        float alpha = 10f;
+        var sites = MlaKvLoraFixture.Sites(s, rank, kvA, kvB);
+        int[] prefill = [1, 3, 5];
+        float predicted = MlaKvLoraBf16TmpPredictionTests.Predict(rank, kvA, kvB, out _);
+        float[] Run(IReadOnlyList<MlaKvLoraFixture.Site> x, float a) => MlaAbsorbedLoraEmulator.Stream(s, prefill, 2, x, rank, a, bf16Tmp: true);
+        float[] good = Run(sites, alpha);
+        float bound = 1e-3f + 5e-4f * good.Max(MathF.Abs) + 0.1f * predicted;
+        IReadOnlyList<MlaKvLoraFixture.Site> ZeroKvB(bool nope) => sites.Select(x => x.Proj == "kv_b_proj" ? x with { A = MlaKvLoraFixture.ZeroKvBRows(x.A, s, rank, nope) } : x).ToList();
+        var d = new List<(string, float)>
+        {
+            ("kv_b nope rows dropped", MlaKvLoraFixture.MaxAbsDiff(good, Run(ZeroKvB(true), alpha))),
+            ("kv_b v rows dropped", MlaKvLoraFixture.MaxAbsDiff(good, Run(ZeroKvB(false), alpha))),
+            ("wrong layer", MlaKvLoraFixture.MaxAbsDiff(good, Run(sites.Select(x => x with { Layer = x.Layer ^ 1 }).ToList(), alpha))),
+        };
+        // Doubling only kv_b (the Vulkan ScaleX2 mutant doubles the kv_b chains' second stage on a kv_b-only adapter, kv_a's delta on a kv_a one).
+        d.Add(("doubled delta", MlaKvLoraFixture.MaxAbsDiff(good, Run(sites, alpha * 2))));
+        if (kvA) d.Add(("kv_a skipped", MlaKvLoraFixture.MaxAbsDiff(good, Run(sites.Where(x => x.Proj != "kv_a_proj_with_mqa").ToList(), alpha))));
+        output.WriteLine($"rank={rank} kvA={kvA} kvB={kvB}: predicted bf16 shift {predicted:E3}, pointwise bound {bound:E3}");
+        foreach (var (n, v) in d) output.WriteLine($"  {n}: shift {v:E3}");
+        foreach (var (n, v) in d) Assert.True(v > Margin && v > 5 * bound, $"'{n}' moves the BF16 reference by only {v:E3} (bound {bound:E3})");
+    }
+}
