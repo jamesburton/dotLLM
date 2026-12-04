@@ -249,6 +249,80 @@ public sealed unsafe class VulkanLoraAnyRankHostTests : IDisposable
         Assert.Equal(whole.Logits.Select(BitConverter.SingleToInt32Bits), split.Logits.Select(BitConverter.SingleToInt32Bits));
     }
 
+    /// <summary>
+    /// #2131 review: the adapter-upload cache never evicted, so with upload admission an accumulating cache turned into hard refusals. Under memory pressure (admission seam: only
+    /// room for one adapter's upload beside the reserve) a second adapter's upload evicts the least recently used one; both adapters still give their own logits (the first is
+    /// re-uploaded on its next use, and the descriptor caches are dropped when the cache epoch moves).
+    /// </summary>
+    [SkippableFact]
+    public void DenseHost_UploadCache_EvictsTheLeastRecentlyUsedUnderPressure()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        string path = WriteMixtral();
+        var cfg = MixtralConfig();
+        int[] ids = DenseIds, pos = Enumerable.Range(0, ids.Length).ToArray();
+        using var a = ToAdapter("a", DenseAdapterSites(8), 8, 16f);
+        using var b = ToAdapter("b", MakeSites(DenseSites(), 8, seed: 77, amp: 0.2f), 8, 16f);
+        float[] Run(VulkanTransformerModel m, ILoraAdapter ad) { using ITensor t = m.Forward(ids, pos, -1, null, ad); return Copy(t); }
+        float[] refA, refB;
+        using (var sf = SafetensorsFile.Open(path))
+        using (var m = VulkanTransformerModel.LoadFromSafetensors(sf, cfg, spv)) { refA = Run(m, a); refB = Run(m, b); }
+
+        using var sf2 = SafetensorsFile.Open(path);
+        using var m2 = VulkanTransformerModel.LoadFromSafetensors(sf2, cfg, spv);
+        var cache = m2.LoraUploadCacheForTests;
+        float[] gotA = Run(m2, a);
+        long oneUpload = VulkanLoraAdapter.PlannedDeviceBytes(b, VulkanLoraAdapter.FactorFormat.F32, packExperts: true, uint.MaxValue);
+        long reserve = DotLLM.Core.Configuration.DeviceMemoryBudget.ResolveReserveBytes(Environment.GetEnvironmentVariable(DotLLM.Core.Configuration.DeviceMemoryBudget.ReserveEnvVar));
+        // Free memory as admission sees it: room for one upload only until something is evicted, then room for it.
+        VulkanLoraAdmission.FreeBytesOverride = () => reserve + (cache.Evictions > 0 ? 2 * oneUpload : oneUpload / 2);
+        float[] gotB;
+        try { gotB = Run(m2, b); }
+        finally { VulkanLoraAdmission.FreeBytesOverride = null; }
+        Assert.Equal(1, cache.Evictions);
+        Assert.Equal(1, cache.Count);
+        float[] gotA2 = Run(m2, a);   // re-uploaded
+        Console.WriteLine($"upload cache: evictions {cache.Evictions}, one upload {oneUpload} B; a {MaxDiff(refA, gotA):E3}, b {MaxDiff(refB, gotB):E3}, a again {MaxDiff(refA, gotA2):E3}");
+        Assert.Equal(refA.Select(BitConverter.SingleToInt32Bits), gotA.Select(BitConverter.SingleToInt32Bits));
+        Assert.Equal(refB.Select(BitConverter.SingleToInt32Bits), gotB.Select(BitConverter.SingleToInt32Bits));
+        Assert.Equal(refA.Select(BitConverter.SingleToInt32Bits), gotA2.Select(BitConverter.SingleToInt32Bits));
+    }
+
+    /// <summary>
+    /// The qwen35moe twin of the packed-split test (#2131 review), with the host's default F16 factors: one expert per buffer (forced by <see cref="VulkanLoraAdapter.PackedRangeOverride"/>)
+    /// gives the same logits, bit for bit, as one buffer per group, with one dispatch per buffer.
+    /// </summary>
+    [SkippableFact]
+    public void Qwen35MoeHost_PackedExpertsSplitAcrossBuffers_F16_IsBitIdentical()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        const int rank = 33;
+        using var fx = Fx.Build(5);
+        (float[] Logits, long Dispatches) Run(ulong? range)
+        {
+            using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank, 2f * rank, amplitude: 0.18f / MathF.Pow(rank, 0.25f), narrowToF16: true);
+            using var device = VulkanDevice.Create();
+            using var m = VulkanQwen3MoeHybridTransformerModel.BuildFromPrebuiltWeights(device, fx.Config, fx.Layers, fx.OutputNormWeight, fx.OutputWeightPtr, QuantizationType.F32,
+                Fx.VocabSize, Fx.Hidden, fx.TokenEmbedPtr, QuantizationType.F32, spv, 0);
+            m.FactorFormatOverride = VulkanLoraAdapter.FactorFormat.F16;
+            VulkanLoraAdapter.PackedRangeOverride = range;
+            try
+            {
+                using var kv = m.CreateKvCache(Fx.MaxSeqLen);
+                using ITensor p = m.Forward(Tok, Pos, -1, kv, adapter);
+                return (Copy(p), m.LoraExpertDispatches);
+            }
+            finally { VulkanLoraAdapter.PackedRangeOverride = null; }
+        }
+        var whole = Run(null);
+        // F16 factors: the largest expert factor is max(rank x in, out x rank) halves; + 4 bytes of word padding = exactly one expert per buffer.
+        int maxElems = Math.Max(rank * Fx.Hidden, Math.Max(Fx.MoeInter * rank, rank * Fx.MoeInter));
+        var split = Run((ulong)(maxElems * sizeof(ushort)) + 4);
+        Console.WriteLine($"qwen35moe packed split (F16): dispatches {whole.Dispatches} -> {split.Dispatches}, max diff {MaxDiff(whole.Logits, split.Logits):E3}");
+        Assert.True(split.Dispatches > whole.Dispatches, "the split never happened");
+        Assert.Equal(whole.Logits.Select(BitConverter.SingleToInt32Bits), split.Logits.Select(BitConverter.SingleToInt32Bits));
+    }
+
     // ───────────────────────── Qwen3.5 dense hybrid (Bonsai) vs the CPU dense hybrid ─────────────────────────
 
     internal const int HybridHidden = 256, HybridVocab = 8, HybridKvHeads = 2, HybridHeadDim = 64, HybridMaxSeq = 16;

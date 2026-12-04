@@ -2001,6 +2001,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     // site in RecordMatmulWithLora to decide whether to dispatch the
     // LoRA delta on top of the base projection.
     private readonly VulkanLoraAdapterCache _loraCache;
+
+    /// <summary>The adapter-upload cache (test seam: LRU eviction under memory pressure, #2131 review).</summary>
+    internal VulkanLoraAdapterCache LoraUploadCacheForTests => _loraCache;
     private VulkanLoraAdapter? _currentLora;
 
     // Fused LoRA delta-GEMV (single dispatch in place of the four-step

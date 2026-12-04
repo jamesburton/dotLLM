@@ -246,6 +246,50 @@ public sealed unsafe class CudaLoraAnyRankTests : IDisposable
         Assert.True(d <= 1e-6f, $"rank 8 after rank 300 differs from a fresh model's rank 8 by {d:E3}");
     }
 
+    /// <summary>
+    /// #2131 review: a REFUSED large adapter must not size the next regrow. The rank-4096 growth is refused (admission seam), and the following base-only forward that regrows the
+    /// sequence buffers must allocate the default 256 columns and must not be refused itself (the active rank was set before admission and stayed at 4096).
+    /// </summary>
+    [SkippableFact]
+    public void DenseHost_RefusedLargeAdapter_DoesNotSizeTheNextBaseRegrow()
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
+        string path = WriteMixtral();
+        using var big = AttentionAdapter(4096);
+        using var sf = SafetensorsFile.Open(path);
+        using var m = CudaTransformerModel.LoadFromSafetensors(sf, Config(), 0, ptx);
+        var state = m.ForwardStateForTests;
+        CudaAdmission.FreeBytesOverride = () => CudaAdmission.ReserveBytes;   // nothing above the reserve: every growth is refused
+        try
+        {
+            using var kv = m.CreateKvCache(16);
+            Assert.Throws<DeviceMemoryAdmissionException>(() => m.Forward(DenseIds, DensePos, -1, kv, big));
+        }
+        finally { CudaAdmission.FreeBytesOverride = null; }
+        Assert.Equal(CudaForwardState.DefaultLoraRank, state.LoraRankCapacity);
+        Assert.Equal(0, state.ActiveLoraRank);
+        using var kv2 = m.CreateKvCache(16);
+        using (m.Forward(DenseIds, DensePos, -1, kv2, null)) { }   // regrows 1 -> 8 tokens: must size 256 columns, not 4096
+        Assert.Equal(CudaForwardState.DefaultLoraRank, state.LoraRankCapacity);
+    }
+
+    /// <summary>#2131 review: after a large adapter, base-only traffic gives the columns back at the next regrow (the active rank resets when a forward has no adapter).</summary>
+    [SkippableFact]
+    public void DenseHost_LargeAdapterThenBase_GivesTheColumnsBackAtTheNextRegrow()
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
+        string path = WriteMixtral();
+        using var big = AttentionAdapter(2048);
+        using var sf = SafetensorsFile.Open(path);
+        using var m = CudaTransformerModel.LoadFromSafetensors(sf, Config(), 0, ptx);
+        var state = m.ForwardStateForTests;
+        using (var kv = m.CreateKvCache(16)) using (m.Forward([0, 1], [0, 1], -1, kv, big)) { }
+        Assert.Equal(2048, state.LoraRankCapacity);
+        using (var kv = m.CreateKvCache(16)) using (m.Forward(DenseIds, DensePos, -1, kv, null)) { }   // base, regrows to 8 tokens
+        Assert.Equal(0, state.ActiveLoraRank);
+        Assert.Equal(CudaForwardState.DefaultLoraRank, state.LoraRankCapacity);
+    }
+
     // ───────────────────────── qwen35moe host: every site at any rank ─────────────────────────
 
     private static readonly int[] Tok = [3, 1, 4, 2, 6], Pos = [0, 1, 2, 3, 4];

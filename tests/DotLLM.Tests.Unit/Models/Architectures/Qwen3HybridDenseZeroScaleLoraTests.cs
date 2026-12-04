@@ -103,14 +103,15 @@ public sealed unsafe class Qwen3HybridDenseZeroScaleLoraTests : IDisposable
             var step2 = new[]
             {
                 new SequenceForwardRequest { TokenIds = next, Positions = nextPos, KvCache = kv0, GdnState = (IGdnState)g0 },
-                new SequenceForwardRequest { TokenIds = next, Positions = nextPos, KvCache = kv1, GdnState = (IGdnState)g1, Adapter = second },
+                new SequenceForwardRequest { TokenIds = next, Positions = nextPos, KvCache = kv1, GdnState = (IGdnState)g1 },   // no adapter: reads g1 as step 1 left it
             };
             var res = model.ForwardBatch(step2, -1);
             try { return Bits(res[1]); }
             finally { foreach (var r in res) r.Dispose(); }
         }
 
-        // The second request's decode step depends on its own GDN state after step 1: equal to the no-adapter run only if the zero-scale step advanced g1 (not the model's state).
+        // The second request's step-2 forward (no adapter) reads g1 as step 1 left it: equal to the all-base run only if the zero-scale step 1 advanced g1, not the model's own state
+        // (a shortcut that dropped the state would leave g1 fresh, and a shortcut that kept the adapter path on the model state would too).
         Assert.Equal(RunSecondStep(null), RunSecondStep(zero));
     }
 }

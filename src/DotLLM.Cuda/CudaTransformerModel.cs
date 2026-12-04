@@ -133,6 +133,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// <summary>The staged MoE hook of the last adapter (test seam), or null.</summary>
     internal CudaMoeLoraHook? StagedMoeLoraHook => _moeLoraStaged;
 
+    /// <summary>The forward scratch (test seam: LoRA rank columns and the active rank, #2131 review).</summary>
+    internal CudaForwardState ForwardStateForTests => _state;
+
     /// <summary>
     /// Stages (once per adapter object) and returns the MoE LoRA hook for an adapter forward, or null when this model has no MoE layer. The hook holds F16 factors resident on the device and the fused
     /// low-rank kernel reads them directly (#2110); an adapter forward bypasses every decode graph (the captured bodies carry no adapter), so no capture is keyed on the hook.
