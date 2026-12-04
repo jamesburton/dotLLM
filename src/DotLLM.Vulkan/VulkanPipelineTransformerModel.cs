@@ -314,13 +314,22 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
         if (n == 0) return [];
         // Every request carries its own adapter (#2143): admit them all and upload every window on its stage (scratch sized for its rows) before any stage runs and
         // before the producer / consumer threads start, so a refusal never leaves earlier requests advanced and no upload races a running stage.
+        // Each stage pins the whole batch's windows, so one request's upload never evicts another's under memory pressure (#2131 LRU eviction).
+        HashSet<DotLLM.Core.Lora.ILoraAdapter>? keep0 = null, keep1 = null;
         for (int i = 0; i < n; i++)
             if (requests[i].Adapter is { } requestAdapter)
             {
                 RequireAdapterAcceptable(requestAdapter);
                 var rw = LoraWindows.Applied(requestAdapter);
-                if (rw[0] is { } w0) _stage0.PrepareAdapter(w0, requests[i].TokenIds.Length);
-                if (rw[1] is { } w1) _stage1.PrepareAdapter(w1, requests[i].TokenIds.Length);
+                if (rw[0] is { } w0) (keep0 ??= new(ReferenceEqualityComparer.Instance)).Add(w0);
+                if (rw[1] is { } w1) (keep1 ??= new(ReferenceEqualityComparer.Instance)).Add(w1);
+            }
+        for (int i = 0; i < n; i++)
+            if (requests[i].Adapter is { } requestAdapter)
+            {
+                var rw = LoraWindows.Applied(requestAdapter);
+                if (rw[0] is { } w0) _stage0.PrepareAdapter(w0, requests[i].TokenIds.Length, keep0);
+                if (rw[1] is { } w1) _stage1.PrepareAdapter(w1, requests[i].TokenIds.Length, keep1);
             }
         var results = new ITensor[n];
         if (n == 1)

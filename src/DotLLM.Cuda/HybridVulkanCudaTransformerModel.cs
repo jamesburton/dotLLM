@@ -407,7 +407,10 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     private void PrepareAdapters(IReadOnlyList<DotLLM.Core.Lora.ILoraAdapter> cudaWindows,
         IReadOnlyList<(DotLLM.Core.Lora.ILoraAdapter Window, int Rows)> vulkanWindows)
     {
-        foreach (var (vw, rows) in vulkanWindows) _vulkanModel.PrepareAdapter(vw, rows);
+        // The Vulkan half pins every window of the batch, so one request's upload never evicts another's under memory pressure (#2131 LRU eviction).
+        HashSet<DotLLM.Core.Lora.ILoraAdapter>? keep = vulkanWindows.Count > 0 ? new(ReferenceEqualityComparer.Instance) : null;
+        foreach (var (vw, _) in vulkanWindows) keep!.Add(vw);
+        foreach (var (vw, rows) in vulkanWindows) _vulkanModel.PrepareAdapter(vw, rows, keep);
         if (cudaWindows.Count == 0) return;
         _context.MakeCurrent();
         _lora.Prepare(cudaWindows, Config, _kernels, _stream.Handle, _cudaState);

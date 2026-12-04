@@ -4,6 +4,8 @@ using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Models.Architectures;
 using DotLLM.Models.Gguf;
+using DotLLM.Engine.KvCache;
+using DotLLM.Core.Attention;
 using Xunit;
 
 namespace DotLLM.Tests.Unit.Models.Lfm2Moe;
@@ -116,5 +118,102 @@ public sealed unsafe class Lfm2LoraTests : IDisposable
         Assert.Throws<LoraNotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, Adapter("in_proj", inOverride: 31)));
         var untouched = Load("untouched.gguf");
         Assert.Equal(Rows(untouched.Forward([1, 4], [0, 1], -1)), Rows(model.Forward([1, 4], [0, 1], -1)));
+    }
+
+    // ── State isolation on the CPU LFM2-MoE model (#2199): the model-level guards, each also on its own ──────────────────────────
+
+    private SimpleKvCache NewKv(Lfm2MoeTransformerModel m) => new(m.AttentionLayerCount, 2, 8, 32);
+
+    private static float[] Batch(Lfm2MoeTransformerModel m, int[] tokens, int[] positions, IKvCache kv, Lfm2ConvStateCache state, ILoraAdapter? ad)
+        => Rows(m.ForwardBatch([new() { TokenIds = tokens, Positions = positions, KvCache = kv, SsmState = state, Adapter = ad }], -1)[0]);
+
+    /// <summary>Conv state and KV are never continued under another adapter or under the base model; the same adapter continues exactly; a restart at position 0 drops stale history.</summary>
+    [Fact]
+    public void StateAndKvAreNeverSharedAcrossAdaptersOrBase()
+    {
+        var model = Load("base.gguf");
+        var a = Adapter("in_proj"); var b = Adapter("q_proj");
+        float[] oneShot;
+        model.ResetSequenceState();
+        using (var kv = NewKv(model))
+        {
+            var p = Rows(((IModel)model).Forward([1, 4, 7], [0, 1, 2], -1, kv, a));
+            var d = Rows(((IModel)model).Forward([3], [3], -1, kv, a));
+            oneShot = [.. p, .. d];
+        }
+        // base prefill, then an adapter: refused; base continues afterwards.
+        model.ResetSequenceState();
+        using (var kv = NewKv(model))
+        {
+            Rows(((IModel)model).Forward([1, 4, 7], [0, 1, 2], -1, kv, null));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [3], -1, kv, a));
+            Rows(((IModel)model).Forward([3], [3], -1, kv, null));
+        }
+        // adapter prefill, then base / another adapter: refused; the same adapter continues bit-identically to the one-shot run.
+        model.ResetSequenceState();
+        using (var kv = NewKv(model))
+        {
+            Rows(((IModel)model).Forward([1, 4, 7], [0, 1, 2], -1, kv, a));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [3], -1, kv, null));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [3], -1, kv, b));
+            Assert.Equal(oneShot.Skip(3 * 48).ToArray(), Rows(((IModel)model).Forward([3], [3], -1, kv, a)));
+        }
+        // Caller-threaded conv state, guarded on its own (a fresh KV each time); a restart at position 0 under another adapter equals a fresh state.
+        using var s = (Lfm2ConvStateCache)model.CreateSequenceState()!;
+        using (var kv = NewKv(model)) Batch(model, [1, 4, 7], [0, 1, 2], kv, s, a);
+        using (var freshKv = NewKv(model))
+        {
+            var ex = Assert.Throws<LoraStateConflictException>(() => Batch(model, [3], [3], freshKv, s, b));
+            Assert.Contains("conv state", ex.Message);
+        }
+        float[] restarted, fresh;
+        using (var kv = NewKv(model)) restarted = Batch(model, [1, 4, 7], [0, 1, 2], kv, s, b);
+        using (var kv = NewKv(model)) using (var s2 = (Lfm2ConvStateCache)model.CreateSequenceState()!) fresh = Batch(model, [1, 4, 7], [0, 1, 2], kv, s2, b);
+        Assert.Equal(fresh, restarted);
+    }
+
+    /// <summary>The KV guard on its own: a fresh (unbound) conv state at position &gt; 0 cannot refuse, so the KV binding must (and the same adapter is the control).</summary>
+    [Fact]
+    public void KvGuard_RefusesAForeignKv_EvenWithAFreshUnboundState()
+    {
+        var model = Load("base.gguf");
+        var a = Adapter("in_proj");
+        foreach (var (writer, reader) in new (ILoraAdapter?, ILoraAdapter?)[] { (a, null), (null, a) })
+        {
+            using var kv = NewKv(model);
+            using (var s = (Lfm2ConvStateCache)model.CreateSequenceState()!) Batch(model, [1, 4, 7], [0, 1, 2], kv, s, writer);
+            using (var fresh = (Lfm2ConvStateCache)model.CreateSequenceState()!)
+            {
+                var ex = Assert.Throws<LoraStateConflictException>(() => Batch(model, [3], [3], kv, fresh, reader));
+                Assert.Contains("KV cache", ex.Message);
+            }
+            using (var fresh = (Lfm2ConvStateCache)model.CreateSequenceState()!) Batch(model, [3], [3], kv, fresh, writer);   // control: the writer itself continues
+        }
+    }
+
+    /// <summary>
+    /// A prefix snapshot taken under an adapter carries that adapter as the KV owner through restore: continuing the restored KV under the base model is refused (by the
+    /// KV binding: the continuation uses a fresh conv state), and the adapter itself continues from the restored state.
+    /// </summary>
+    [Fact]
+    public void PrefixSnapshotUnderAnAdapter_RestoresItsKvOwner()
+    {
+        var model = Load("base.gguf");
+        var a = Adapter("in_proj");
+        using var kv = NewKv(model);
+        using var s = (Lfm2ConvStateCache)model.CreateSequenceState()!;
+        Batch(model, [1, 4, 7], [0, 1, 2], kv, s, a);
+        using var snapshot = model.SnapshotSequencePrefix(kv, s, 3);
+        Assert.NotNull(snapshot);
+        using var kv2 = NewKv(model);
+        using var s2 = (Lfm2ConvStateCache)model.CreateSequenceState()!;
+        using (var s0 = (Lfm2ConvStateCache)model.CreateSequenceState()!) Batch(model, [1, 4, 7], [0, 1, 2], kv2, s0, null);   // kv2 was a base cache before the restore
+        model.RestoreSequencePrefix(snapshot!, kv2, s2);
+        using (var fresh = (Lfm2ConvStateCache)model.CreateSequenceState()!)
+        {
+            var ex = Assert.Throws<LoraStateConflictException>(() => Batch(model, [3], [3], kv2, fresh, null));
+            Assert.Contains("KV cache", ex.Message);
+        }
+        Batch(model, [3], [3], kv2, s2, a);   // the snapshot's own adapter continues from it
     }
 }

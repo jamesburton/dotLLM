@@ -38,6 +38,8 @@ internal static class SyntheticMiMoV2Gguf
         public float RouterStd { get; init; } = 0.6f;
         /// <summary>V head dim (default <see cref="VDim"/>). <see cref="KDim"/> makes V and K the same width, so only attention_value_scale stays MiMo-specific.</summary>
         public int ValueDim { get; init; } = VDim;
+        /// <summary>Called with each <c>attn_output.weight</c> (name, row-major <c>[hidden][heads * vDim]</c> values) before it is written, so a test can fold an o_proj adapter into the weights (#2143).</summary>
+        public Action<string, float[]>? PatchAttnOutput { get; init; }
     }
 
     public static byte[] Build(Options? options = null)
@@ -96,7 +98,7 @@ internal static class SyntheticMiMoV2Gguf
             int kv = sliding ? SlidingKv : GlobalKv;
             Norm(w, rng, $"{p}.attn_norm.weight", hidden);
             Matrix(w, rng, $"{p}.attn_qkv.weight", hidden, Heads * KDim + kv * KDim + kv * vDim, 1.4f / MathF.Sqrt(hidden));
-            Matrix(w, rng, $"{p}.attn_output.weight", Heads * vDim, hidden, 1.4f / MathF.Sqrt(Heads * vDim));
+            Matrix(w, rng, $"{p}.attn_output.weight", Heads * vDim, hidden, 1.4f / MathF.Sqrt(Heads * vDim), options.PatchAttnOutput);
             if (sliding)
             {
                 var sinks = new float[Heads];
@@ -142,10 +144,11 @@ internal static class SyntheticMiMoV2Gguf
 
     private static byte[] Bytes(float[] f) => MemoryMarshal.AsBytes(f.AsSpan()).ToArray();
 
-    private static void Matrix(GgufWriter w, Random rng, string name, int inK, int outM, float std)
+    private static void Matrix(GgufWriter w, Random rng, string name, int inK, int outM, float std, Action<string, float[]>? patch = null)
     {
         var f = new float[(long)inK * outM];
         for (long i = 0; i < f.Length; i++) f[i] = (float)(Gauss(rng) * std);
+        patch?.Invoke(name, f);
         w.AddTensor(name, [inK, outM], (uint)QuantizationType.F32, Bytes(f));
     }
 

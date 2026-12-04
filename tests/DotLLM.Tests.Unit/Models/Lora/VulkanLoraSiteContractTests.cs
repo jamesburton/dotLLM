@@ -27,6 +27,7 @@ public sealed class VulkanLoraSiteContractTests
         [typeof(VulkanQwen3HybridDenseTransformerModel)],
         [typeof(VulkanQwen3MoeHybridTransformerModel)],
         [typeof(VulkanPipelineTransformerModel)],   // #2143: its stages are VulkanTransformerModels; it declares their set and contract
+        [typeof(VulkanInkling2TransformerModel)],   // its own uploader (VulkanInkling2LoraAdapter); see Inkling2VulkanLoraTests.Uploader_StagesEveryAdmittedSite_NoNameFilter
     ];
 
     /// <summary>Reads a host's declared site names, name predicate and uploader contract (internal statics).</summary>
@@ -96,6 +97,21 @@ public sealed class VulkanLoraSiteContractTests
         var elsewhere = new VulkanLoraAdapter.SiteContract("h", HandledElsewhere: p => p == "q_proj");
         Assert.Equal(VulkanLoraAdapter.SiteDisposition.HandledElsewhere, VulkanLoraAdapter.DispositionOf("q_proj", LoraRegion.Any, elsewhere));
         Assert.Equal(VulkanLoraAdapter.SiteDisposition.Upload, VulkanLoraAdapter.DispositionOf("k_proj", LoraRegion.Any, elsewhere));
+    }
+
+    /// <summary>
+    /// A host whose forward reads routed experts only through the packed lookup (<c>VulkanLoraAdapter.GetExperts</c>) must ask for packing, or the uploader stages one pair per
+    /// expert where nothing reads it and every expert delta is dropped. <see cref="VulkanTransformerModel"/> moved to the packed expert kernel in #2131 while #2215 declared its
+    /// contract unpacked; the merge of the two is pinned here (the generic disposition check above accepts either value).
+    /// </summary>
+    [Theory]
+    [InlineData(typeof(VulkanTransformerModel))]
+    [InlineData(typeof(VulkanQwen3MoeHybridTransformerModel))]
+    public void HostsThatReadPackedExperts_AskTheUploaderToPackThem(Type host)
+    {
+        var (_, isName, contract) = Declared(host);
+        Assert.True(isName("mlp.experts.5.down_proj"));
+        Assert.Equal(VulkanLoraAdapter.SiteDisposition.PackedExperts, VulkanLoraAdapter.DispositionOf("mlp.experts.5.down_proj", LoraRegion.Any, contract));
     }
 
     [Fact]

@@ -44,17 +44,17 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
         a = b = 0; inputDim = outputDim = 0; return false;
     }
 
-    /// <summary>Device bytes <see cref="Stage"/> allocates for <paramref name="adapter"/> (the resident F16 factors; non-F16 factors are converted in host memory, so there is no device scratch).</summary>
+    /// <summary>Device bytes <see cref="Stage"/> allocates for <paramref name="adapter"/> (the F16 factors of the included sites), without device work.</summary>
     /// <param name="adapter">The adapter.</param>
-    /// <param name="include">The same site-name filter <see cref="Stage"/> is given.</param>
-    /// <returns>The bytes.</returns>
-    public static long EstimateDeviceBytes(ILoraAdapter adapter, Func<string, bool>? include = null)
+    /// <param name="include">Optional site-name filter, as for <see cref="Stage"/>.</param>
+    /// <returns>Bytes.</returns>
+    public static long PlannedBytes(ILoraAdapter adapter, Func<string, bool>? include = null)
     {
-        ArgumentNullException.ThrowIfNull(adapter);
-        long rank = adapter.Rank, total = 0;
+        long need = 0;
+        int rank = adapter.Rank;
         foreach (var (_, proj, _, w) in adapter.EnumerateWeights() ?? [])
-            if (include is null || include(proj)) total += ((long)w.OutputDim * rank + rank * w.InputDim) * sizeof(ushort);
-        return total;
+            if (include is null || include(proj)) need += ((long)rank * w.InputDim + (long)w.OutputDim * rank) * sizeof(ushort);
+        return need;
     }
 
     /// <summary>Uploads every site of <paramref name="adapter"/> (enumerated, so any projection name) to the device as F16.</summary>
@@ -67,6 +67,10 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
         var entries = adapter.EnumerateWeights()
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites.");
         int rank = adapter.Rank;
+        // #2143: no rank cap, so the whole staging is admitted against free VRAM before anything is allocated (the caller stages before releasing the previous adapter).
+        long need = PlannedBytes(adapter, include);
+        CudaAdmission.EnsureFits($"LoRA adapter '{adapter.Name}' (rank {rank}) F16 factors", need,
+            remedies: "Use a lower-rank adapter, fewer stacked adapters, or free GPU memory");
         var sites = new Dictionary<(int, string), (nint, nint, int, int)>();
         var allocs = new List<nint>();
         long bytes = 0;
@@ -101,21 +105,28 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
             CudaDriverApi.cuMemcpyHtoD_v2(dev, host, (nuint)bytes).ThrowOnError();
             return dev;
         }
-        var tmp = ArrayPool<Half>.Shared.Rent((int)elems);
+        // Narrowed through a bounded host chunk (#2143: with no rank cap a factor can exceed what one managed array should hold).
+        const int Chunk = 1 << 20;
+        var tmp = ArrayPool<Half>.Shared.Rent((int)Math.Min(elems, Chunk));
         try
         {
-            for (long i = 0; i < elems; i++)
+            for (long c = 0; c < elems; c += Chunk)
             {
-                float v = dtype switch
+                int n = (int)Math.Min(Chunk, elems - c);
+                for (int j = 0; j < n; j++)
                 {
-                    LoraWeightDType.F32 => ((float*)host)[i],
-                    LoraWeightDType.BF16 => BitConverter.UInt32BitsToSingle((uint)((ushort*)host)[i] << 16),
-                    _ => throw new NotSupportedException($"CUDA LoRA staging does not support {dtype} adapter factors (F32, F16 or BF16)."),
-                };
-                if (Math.Abs(v) > 65504f) throw new ArgumentException($"LoRA factor value {v} does not fit F16.");
-                tmp[i] = (Half)v;
+                    long i = c + j;
+                    float v = dtype switch
+                    {
+                        LoraWeightDType.F32 => ((float*)host)[i],
+                        LoraWeightDType.BF16 => BitConverter.UInt32BitsToSingle((uint)((ushort*)host)[i] << 16),
+                        _ => throw new NotSupportedException($"CUDA LoRA staging does not support {dtype} adapter factors (F32, F16 or BF16)."),
+                    };
+                    if (Math.Abs(v) > 65504f) throw new ArgumentException($"LoRA factor value {v} does not fit F16.");
+                    tmp[j] = (Half)v;
+                }
+                fixed (Half* p = tmp) CudaDriverApi.cuMemcpyHtoD_v2(dev + (nint)(c * sizeof(ushort)), (nint)p, (nuint)((long)n * sizeof(ushort))).ThrowOnError();
             }
-            fixed (Half* p = tmp) CudaDriverApi.cuMemcpyHtoD_v2(dev, (nint)p, (nuint)bytes).ThrowOnError();
         }
         finally { ArrayPool<Half>.Shared.Return(tmp); }
         return dev;

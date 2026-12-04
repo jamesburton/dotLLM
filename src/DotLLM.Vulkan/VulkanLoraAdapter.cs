@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Numerics.Tensors;
 using System.Runtime.CompilerServices;
+using DotLLM.Core.Configuration;
 using DotLLM.Core.Lora;
 using DotLLM.Cpu.Kernels;
 
@@ -155,6 +156,14 @@ internal sealed class VulkanLoraAdapter : IDisposable
         => UploadAs(device, adapter, format, new SiteContract(nameof(VulkanLoraAdapter), packExperts));
 
     /// <summary>Uploads with an explicit factor storage format under the calling host's <paramref name="contract"/> (#2215).</summary>
+    /// <remarks>
+    /// #2143: with no rank cap an adapter (or a stack of them) can be large, so the whole upload is admitted against free device memory BEFORE anything is allocated
+    /// (<see cref="VulkanLoraAdmission"/>, a typed <see cref="DeviceMemoryAdmissionException"/>), and every factor is streamed through one bounded staging buffer
+    /// (<see cref="VulkanStagingBuffer"/>, dequantised / narrowed row by row straight into the mapped staging memory): no whole-factor managed array, F32 or byte.
+    /// The <paramref name="contract"/> decides every entry's disposition (<see cref="DispositionOf"/>) while the sites are collected, before any device work.
+    /// </remarks>
+    /// <exception cref="DeviceMemoryAdmissionException">The factors do not fit in free device memory.</exception>
+    /// <exception cref="LoraNotSupportedException">A region-scoped entry, or one packed expert slot exceeds the device's <c>maxStorageBufferRange</c>.</exception>
     public static unsafe VulkanLoraAdapter UploadAs(VulkanDevice device, ILoraAdapter adapter, FactorFormat format, SiteContract contract)
     {
         ArgumentNullException.ThrowIfNull(contract);
@@ -167,96 +176,179 @@ internal sealed class VulkanLoraAdapter : IDisposable
 
         int rank = adapter.Rank;
         float scale = adapter.Alpha / adapter.Rank;
+        ulong maxRange = PackedRange(device);
+
+        // Sites first (no device work), so the whole upload can be admitted before any allocation.
+        var sites = CollectSites(adapter, contract);   // #2215: every entry staged, packed or declared by the host; a region-scoped one throws here
+        var groups = packExperts ? CollectExpertGroups(adapter) : new();
+        var (totalBytes, largest) = PlanBytes(sites, groups, rank, format, maxRange);
+        VulkanLoraAdmission.EnsureFits(device, $"LoRA adapter '{adapter.Name}' (rank {rank}, {format} factors)", totalBytes);
 
         var layers = new Dictionary<(int, string), LayerBuffers>();
-        var packed = new Dictionary<(int, string), PackedExperts>();
+        var packed = new Dictionary<(int, string), PackedExperts[]>();
         int maxOutputDim = 0;
-
         try
         {
-            // Probe the adapter for every (layer, proj) entry.
-            // ILoraAdapter does not expose its dictionary directly, so we
-            // walk the canonical projection names per layer up to a
-            // generous cap. For the concrete LoraAdapter the cost is one
-            // dictionary probe per (layer, name) — cheap. We stop scanning
-            // when we've gone two layers past the last populated layer
-            // (covers TinyLlama where only the last few layers are
-            // adapted, plus typical full-coverage adapters).
-            string[] canonicalNames = ["q_proj", "k_proj", "v_proj", "o_proj",
-                                       "gate_proj", "up_proj", "down_proj"];
-
-            // Any adapter that can list its sites (the concrete LoraAdapter, a ScaledLoraAdapter view, ...) is walked exactly, no scan cap, no name list: a name scan would silently
-            // drop every site it does not know (the Qwen3.5 GDN projections, MLA, per-expert) - #2097 review N1.
-            if (adapter.EnumerateWeights() is { } entries)
+            if (sites.Count > 0 || groups.Count > 0)
             {
-                foreach (var (layer, proj, region, w) in entries)
+                using var staging = VulkanStagingBuffer.Create(device, Math.Max(largest, 4096));
+                foreach (var (layer, proj, w) in sites)
                 {
-                    // #2215: no name allow-list (it silently dropped every admitted site it did not know: Mamba-3 in_proj on #2182). Each entry is staged, packed or declared.
-                    if (DispositionOf(proj, region, contract) != SiteDisposition.Upload) continue;   // packed below, or applied elsewhere by the host's own declaration
-
-                    var lb = UploadOne(device, w, rank, scale, format);
+                    var lb = UploadOne(device, staging, w, rank, scale, format);
                     layers[(layer, proj)] = lb;
                     if (lb.OutputDim > maxOutputDim) maxOutputDim = lb.OutputDim;
                 }
-            }
-            else
-            {
-                int consecutiveEmpty = 0;
-                bool everPopulated = false;
-                for (int layer = 0; layer < 4096; layer++)
-                {
-                    bool any = false;
-                    foreach (var name in canonicalNames)
-                    {
-                        var w = adapter.GetLayerWeights(layer, name);
-                        if (w is null) continue;
-
-                        var lb = UploadOne(device, w.Value, rank, scale, format);
-                        layers[(layer, name)] = lb;
-                        if (lb.OutputDim > maxOutputDim) maxOutputDim = lb.OutputDim;
-                        any = true;
-                    }
-                    if (any) { consecutiveEmpty = 0; everPopulated = true; }
-                    else if (everPopulated)
-                    {
-                        consecutiveEmpty++;
-                        if (consecutiveEmpty >= 2) break;
-                    }
-                }
+                foreach (var ((layer, kind), list) in groups)
+                    packed[(layer, kind)] = PackGroup(device, staging, layer, kind, list, rank, scale, format, maxRange);
+                staging.WaitAll();
             }
         }
         catch
         {
-            foreach (var lb in layers.Values)
-            {
-                lb.B.Dispose();
-                lb.A.Dispose();
-            }
+            foreach (var lb in layers.Values) { lb.B.Dispose(); lb.A.Dispose(); }
+            foreach (var chunks in packed.Values) foreach (var pe in chunks) pe.Dispose();
             throw;
-        }
-
-        if (packExperts)
-        {
-            try { PackExperts(device, adapter, rank, scale, format, packed); }
-            catch
-            {
-                foreach (var lb in layers.Values) { lb.B.Dispose(); lb.A.Dispose(); }
-                foreach (var pe in packed.Values) pe.Dispose();
-                throw;
-            }
         }
 
         var made = new VulkanLoraAdapter(adapter, rank, scale, maxOutputDim, layers) { Format = format, _packed = packed };
         foreach (var lb in layers.Values) made.DeviceBytes += lb.B.Size + lb.A.Size;
-        foreach (var pe in packed.Values) made.DeviceBytes += pe.B.Size + pe.A.Size + pe.SlotOf.Size;
+        foreach (var chunks in packed.Values) foreach (var pe in chunks) made.DeviceBytes += pe.B.Size + pe.A.Size + pe.SlotOf.Size;
         foreach (var lb in layers.Values) made.DeviceAllocatedBytes += lb.B.AllocatedBytes + lb.A.AllocatedBytes;
-        foreach (var pe in packed.Values) made.DeviceAllocatedBytes += pe.B.AllocatedBytes + pe.A.AllocatedBytes + pe.SlotOf.AllocatedBytes;
+        foreach (var chunks in packed.Values) foreach (var pe in chunks) made.DeviceAllocatedBytes += pe.B.AllocatedBytes + pe.A.AllocatedBytes + pe.SlotOf.AllocatedBytes;
         return made;
     }
 
     /// <summary>
-    /// One device-resident factor pair per (layer, projection kind) holding every adapted expert's factors back to back (<c>B</c> [slot, rank, in], <c>A</c> [slot, out, rank], <c>alpha / rank</c> folded into <c>B</c>) plus
-    /// <c>slotOf[expert]</c> (-1 = not adapted). One descriptor set and one dispatch per (layer, projection) however many experts the adapter targets; the packed size is the adapted experts only.
+    /// Device bytes <see cref="UploadAs(VulkanDevice, ILoraAdapter, FactorFormat, SiteContract)"/> would allocate for <paramref name="adapter"/> under <paramref name="contract"/> (factors plus slot tables), without any device work: what a batch admits up front for
+    /// every adapter it has not uploaded yet, before any request of the batch runs (#2131 review).
+    /// </summary>
+    internal static long PlannedDeviceBytes(ILoraAdapter adapter, FactorFormat format, SiteContract contract, ulong maxRange)
+        => PlanBytes(CollectSites(adapter, contract), contract.PackExperts ? CollectExpertGroups(adapter) : new(), adapter.Rank, format, EffectiveMaxRange(maxRange)).Total;
+
+    /// <summary><see cref="PlannedDeviceBytes(ILoraAdapter, FactorFormat, SiteContract, ulong)"/> under the default contract (<paramref name="packExperts"/>, nothing handled elsewhere).</summary>
+    internal static long PlannedDeviceBytes(ILoraAdapter adapter, FactorFormat format, bool packExperts, ulong maxRange)
+        => PlannedDeviceBytes(adapter, format, new SiteContract(nameof(VulkanLoraAdapter), packExperts), maxRange);
+
+    private static (long Total, long Largest) PlanBytes(List<(int Layer, string Proj, LoraLayerWeights W)> sites,
+        Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>> groups, int rank, FactorFormat format, ulong maxRange)
+    {
+        long totalBytes = 0, largest = 0;
+        foreach (var (_, _, w) in sites)
+        {
+            long b = FactorBytes((long)rank * w.InputDim, format), a = FactorBytes((long)w.OutputDim * rank, format);
+            totalBytes += b + a;
+            largest = Math.Max(largest, Math.Max(b, a));
+        }
+        foreach (var ((layer, kind), list) in groups)
+        {
+            var (inDim, outDim, numExperts) = GroupShape(layer, kind, list);
+            int perBuffer = SlotsPerPackedBuffer(rank, inDim, outDim, format, maxRange, layer, kind);
+            for (int first = 0; first < list.Count; first += perBuffer)
+            {
+                int slots = Math.Min(perBuffer, list.Count - first);
+                long b = FactorBytes((long)slots * rank * inDim, format), a = FactorBytes((long)slots * outDim * rank, format);
+                totalBytes += b + a + (long)numExperts * sizeof(int);
+            }
+            largest = Math.Max(largest, Math.Max((long)rank * inDim, (long)outDim * rank) * (format == FactorFormat.F32 ? sizeof(float) : sizeof(ushort)));
+        }
+        return (totalBytes, largest);
+    }
+
+    /// <summary>
+    /// Every per-site (non-packed) entry, in upload order: enumerated when the adapter can list its sites, else the canonical-name scan. Each enumerated entry's fate is
+    /// <see cref="DispositionOf"/> under <paramref name="contract"/> (#2215): staged here, packed (see <see cref="CollectExpertGroups"/>) or declared handled elsewhere by the host.
+    /// </summary>
+    /// <exception cref="LoraNotSupportedException">A region-scoped entry.</exception>
+    private static List<(int Layer, string Proj, LoraLayerWeights W)> CollectSites(ILoraAdapter adapter, SiteContract contract)
+    {
+        var sites = new List<(int, string, LoraLayerWeights)>();
+        // Any adapter that can list its sites (the concrete LoraAdapter, a ScaledLoraAdapter view, ...) is walked exactly, no scan cap, no name list: a name scan would silently
+        // drop every site it does not know (the Qwen3.5 GDN projections, MLA, per-expert) - #2097 review N1.
+        if (adapter.EnumerateWeights() is { } entries)
+        {
+            foreach (var (layer, proj, region, w) in entries)
+            {
+                // #2215: no name allow-list (it silently dropped every admitted site it did not know: Mamba-3 in_proj on #2182). Each entry is staged, packed or declared.
+                if (DispositionOf(proj, region, contract) != SiteDisposition.Upload) continue;   // packed (one buffer pair per (layer, projection)), or applied elsewhere by the host's own declaration
+                sites.Add((layer, proj, w));
+            }
+            return sites;
+        }
+        // Walk the canonical projection names per layer; stop two layers past the last populated one (covers adapters of only the last few layers).
+        string[] canonicalNames = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"];
+        int consecutiveEmpty = 0;
+        bool everPopulated = false;
+        for (int layer = 0; layer < 4096; layer++)
+        {
+            bool any = false;
+            foreach (var name in canonicalNames)
+            {
+                if (adapter.GetLayerWeights(layer, name) is not { } w) continue;
+                sites.Add((layer, name, w));
+                any = true;
+            }
+            if (any) { consecutiveEmpty = 0; everPopulated = true; }
+            else if (everPopulated && ++consecutiveEmpty >= 2) break;
+        }
+        return sites;
+    }
+
+    /// <summary>Device bytes of a factor of <paramref name="elements"/> in <paramref name="format"/> (16-bit formats pad to a whole 32-bit word).</summary>
+    internal static long FactorBytes(long elements, FactorFormat format)
+        => format == FactorFormat.F32 ? elements * sizeof(float) : ((elements + 1) / 2) * 4;
+
+    private static readonly AsyncLocal<ulong?> s_packedRangeOverride = new();
+
+    /// <summary>Test seam: a smaller storage-buffer range for the packed expert buffers of the current async flow, so a test can force a group to split (#2143).</summary>
+    internal static ulong? PackedRangeOverride
+    {
+        get => s_packedRangeOverride.Value;
+        set => s_packedRangeOverride.Value = value;
+    }
+
+    /// <summary>The range packed expert buffers must fit: <see cref="PackedRangeOverride"/>, else the device's <c>maxStorageBufferRange</c> (via <see cref="EffectiveMaxRange"/>).</summary>
+    internal static ulong PackedRange(VulkanDevice? device) => PackedRangeOverride ?? EffectiveMaxRange(device?.MaxStorageBufferRange ?? 0);   // no device (an admission-only test model): the 32-bit ceiling
+
+    /// <summary>The device's <c>maxStorageBufferRange</c>, or the 32-bit shader-offset ceiling when it cannot be read.</summary>
+    internal static ulong EffectiveMaxRange(ulong reported) => reported == 0 ? uint.MaxValue : Math.Min(reported, uint.MaxValue);
+
+    /// <summary>
+    /// Expert slots one packed buffer may hold (#2143): the largest count whose B and A buffers both stay within <paramref name="maxRange"/> (every kernel binds a storage buffer whole,
+    /// and the shaders' offsets are 32-bit). A group with more adapted experts is split across several buffer pairs, each with its own slot table (experts outside it are -1), so
+    /// every routed row is still touched by exactly one dispatch. Pure.
+    /// </summary>
+    /// <exception cref="LoraNotSupportedException">Not even one expert's factor fits a storage buffer.</exception>
+    internal static int SlotsPerPackedBuffer(int rank, int inDim, int outDim, FactorFormat format, ulong maxRange, int layer = -1, string kind = "")
+    {
+        long perSlot = Math.Max((long)rank * inDim, (long)outDim * rank) * (format == FactorFormat.F32 ? sizeof(float) : sizeof(ushort));
+        long usable = (long)Math.Min(maxRange, (ulong)long.MaxValue) - 4;   // the 16-bit formats pad the buffer to a whole word
+        if (perSlot > usable)
+            throw new LoraNotSupportedException(
+                $"LoRA expert factors at layer {layer} '{kind}' (rank {rank}, {inDim}x{outDim}) take {perSlot} bytes per expert, more than the device's maxStorageBufferRange ({maxRange} bytes) " +
+                "lets one compute shader bind; the adapter is refused rather than failing mid-forward.");
+        return (int)Math.Min(int.MaxValue, usable / perSlot);
+    }
+
+    /// <summary>
+    /// The packed factor buffers one adapter needs: one per (layer, projection) group unless a group is split by <see cref="SlotsPerPackedBuffer"/>. Each takes one descriptor set in the
+    /// packed kernel's cache, so a host's admission counts these, not groups. Pure over the adapter's metadata.
+    /// </summary>
+    internal static int CountPackedBuffers(ILoraAdapter adapter, FactorFormat format, ulong maxRange)
+    {
+        int count = 0;
+        foreach (var ((layer, kind), list) in CollectExpertGroups(adapter))
+        {
+            var (inDim, outDim, _) = GroupShape(layer, kind, list);
+            int per = SlotsPerPackedBuffer(adapter.Rank, inDim, outDim, format, EffectiveMaxRange(maxRange), layer, kind);
+            count += (list.Count + per - 1) / per;
+        }
+        return count;
+    }
+
+    /// <summary>
+    /// One device-resident factor pair per (layer, projection kind) holding adapted experts' factors back to back (<c>B</c> [slot, rank, in], <c>A</c> [slot, out, rank], <c>alpha / rank</c> folded into <c>B</c>) plus
+    /// <c>slotOf[expert]</c> (-1 = not in this buffer). One descriptor set and one dispatch per buffer; a (layer, projection) has one buffer unless its experts exceed the device's
+    /// <c>maxStorageBufferRange</c> (#2143), and the packed size is the adapted experts only.
     /// </summary>
     public readonly record struct PackedExperts(VulkanDevice.Buffer B, VulkanDevice.Buffer A, VulkanDevice.Buffer SlotOf, int InputDim, int OutputDim, int Rank, int NumExperts, int Slots) : IDisposable
     {
@@ -264,18 +356,22 @@ internal sealed class VulkanLoraAdapter : IDisposable
         public void Dispose() { B.Dispose(); A.Dispose(); SlotOf.Dispose(); }
     }
 
-    private Dictionary<(int Layer, string Kind), PackedExperts> _packed = new();
+    private Dictionary<(int Layer, string Kind), PackedExperts[]> _packed = new();
 
-    /// <summary>Packed expert factors of <paramref name="layer"/>'s <paramref name="kind"/> (<c>gate_proj</c> / <c>up_proj</c> / <c>down_proj</c>), or null when the adapter targets none (needs <c>packExperts</c>).</summary>
-    public PackedExperts? GetExperts(int layer, string kind) => _packed.TryGetValue((layer, kind), out var p) ? p : null;
+    /// <summary>
+    /// Packed expert factors of <paramref name="layer"/>'s <paramref name="kind"/> (<c>gate_proj</c> / <c>up_proj</c> / <c>down_proj</c>): usually one buffer, several when the group exceeds
+    /// <c>maxStorageBufferRange</c> (dispatch each), or null when the adapter targets none (needs <c>packExperts</c>).
+    /// </summary>
+    public PackedExperts[]? GetExperts(int layer, string kind) => _packed.TryGetValue((layer, kind), out var p) ? p : null;
 
-    /// <summary>Number of packed (layer, projection) expert groups (descriptor-set accounting, one per group).</summary>
-    public int PackedGroupCount => _packed.Count;
+    /// <summary>Number of packed expert buffers (descriptor-set accounting, one per buffer).</summary>
+    public int PackedGroupCount => _packed.Values.Sum(p => p.Length);
 
     /// <summary>Number of per-site (non-packed) entries; each takes one descriptor set per delta stage.</summary>
     public int SiteCount => _layers.Count;
 
-    private static unsafe void PackExperts(VulkanDevice device, ILoraAdapter adapter, int rank, float scale, FactorFormat format, Dictionary<(int, string), PackedExperts> packed)
+    /// <summary>Routed-expert entries grouped by (layer, projection kind), each list in enumeration order (slot order).</summary>
+    private static Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>> CollectExpertGroups(ILoraAdapter adapter)
     {
         var groups = new Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>>();
         foreach (var (layer, proj, region, w) in adapter.EnumerateWeights() ?? [])
@@ -289,153 +385,123 @@ internal sealed class VulkanLoraAdapter : IDisposable
             if (list.Any(e => e.Expert == expert)) throw new ArgumentException($"LoRA layer {layer}: duplicate expert {expert} for '{parts[3]}'.");   // a duplicate would silently overwrite its slot
             list.Add((expert, w));
         }
-        foreach (var ((layer, kind), list) in groups)
-        {
-            int inDim = list[0].W.InputDim, outDim = list[0].W.OutputDim, numExperts = list.Max(e => e.Expert) + 1;
-            if (list.Any(e => e.W.InputDim != inDim || e.W.OutputDim != outDim))
-                throw new ArgumentException($"LoRA layer {layer} '{kind}' experts do not share one shape.");
-            long bPer = (long)rank * inDim, aPer = (long)outDim * rank;
-            var pool = ArrayPool<float>.Shared;
-            float[] bAll = pool.Rent(checked((int)(bPer * list.Count)));
-            float[] aAll = pool.Rent(checked((int)(aPer * list.Count)));
-            var slotOf = new int[numExperts];
-            Array.Fill(slotOf, -1);
-            for (int slot = 0; slot < list.Count; slot++)
-            {
-                var (expert, w) = list[slot];
-                slotOf[expert] = slot;
-                DequantAndScale((void*)w.BHandle, w.WeightDType, inDim, rank, scale, bAll.AsSpan((int)(slot * bPer), (int)bPer));
-                var aSpan = aAll.AsSpan((int)(slot * aPer), (int)aPer);
-                if (w.ResolvedAWeightDType == LoraWeightDType.F32) new ReadOnlySpan<float>((void*)w.AHandle, (int)aPer).CopyTo(aSpan);
-                else DequantAndScale((void*)w.AHandle, w.ResolvedAWeightDType, rank, outDim, 1.0f, aSpan);
-            }
-            VulkanDevice.Buffer? b = null, a = null, s = null;
-            int bLen = (int)(bPer * list.Count), aLen = (int)(aPer * list.Count);
-            try
-            {
-                if (format == FactorFormat.F32)
-                {
-                    b = device.AllocateDeviceLocal(bLen * (long)sizeof(float)); UploadF32ToDeviceLocal(device, bAll.AsSpan(0, bLen), b);
-                    a = device.AllocateDeviceLocal(aLen * (long)sizeof(float)); UploadF32ToDeviceLocal(device, aAll.AsSpan(0, aLen), a);
-                }
-                else
-                {
-                    var bBytes = Narrow(bAll.AsSpan(0, bLen), format); b = device.AllocateDeviceLocal(bBytes.Length); UploadBytes(device, bBytes, b);
-                    var aBytes = Narrow(aAll.AsSpan(0, aLen), format); a = device.AllocateDeviceLocal(aBytes.Length); UploadBytes(device, aBytes, a);
-                }
-                s = device.AllocateDeviceLocal(slotOf.Length * (long)sizeof(int));
-                using (var staging = device.Allocate(slotOf.Length * (long)sizeof(int)))
-                    device.UploadToDeviceLocal(System.Runtime.InteropServices.MemoryMarshal.AsBytes(slotOf.AsSpan()), staging, s);
-            }
-            catch { b?.Dispose(); a?.Dispose(); s?.Dispose(); throw; }
-            finally { pool.Return(bAll); pool.Return(aAll); }
-            packed[(layer, kind)] = new PackedExperts(b, a, s, inDim, outDim, rank, numExperts, list.Count);
-        }
+        return groups;
     }
 
-    /// <summary>Narrows F32 to the 16-bit storage format (round-to-nearest-even for BF16) and pads to a whole number of 32-bit words.</summary>
-    private static byte[] Narrow(ReadOnlySpan<float> src, FactorFormat f)
+    private static (int InDim, int OutDim, int NumExperts) GroupShape(int layer, string kind, List<(int Expert, LoraLayerWeights W)> list)
     {
-        var bytes = new byte[((src.Length + 1) / 2) * 4];
-        var dst = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(new Span<byte>(bytes));
+        int inDim = list[0].W.InputDim, outDim = list[0].W.OutputDim;
+        if (list.Any(e => e.W.InputDim != inDim || e.W.OutputDim != outDim))
+            throw new ArgumentException($"LoRA layer {layer} '{kind}' experts do not share one shape.");
+        return (inDim, outDim, list.Max(e => e.Expert) + 1);
+    }
+
+    /// <summary>Uploads one (layer, projection) group as one or more packed buffers of at most <see cref="SlotsPerPackedBuffer"/> experts, streamed slot by slot through <paramref name="staging"/>.</summary>
+    private static PackedExperts[] PackGroup(VulkanDevice device, VulkanStagingBuffer staging, int layer, string kind, List<(int Expert, LoraLayerWeights W)> list,
+        int rank, float scale, FactorFormat format, ulong maxRange)
+    {
+        var (inDim, outDim, numExperts) = GroupShape(layer, kind, list);
+        int perBuffer = SlotsPerPackedBuffer(rank, inDim, outDim, format, maxRange, layer, kind);
+        long bPer = (long)rank * inDim, aPer = (long)outDim * rank;
+        var made = new List<PackedExperts>();
+        try
+        {
+            for (int first = 0; first < list.Count; first += perBuffer)
+            {
+                int slots = Math.Min(perBuffer, list.Count - first);
+                var slotOf = new int[numExperts];   // numExperts ints: the routing table, not factor data
+                Array.Fill(slotOf, -1);
+                VulkanDevice.Buffer? b = null, a = null, s = null;
+                try
+                {
+                    b = device.AllocateDeviceLocal(FactorBytes(slots * bPer, format));
+                    a = device.AllocateDeviceLocal(FactorBytes(slots * aPer, format));
+                    for (int slot = 0; slot < slots; slot++)
+                    {
+                        var (expert, w) = list[first + slot];
+                        slotOf[expert] = slot;
+                        StreamFactor(staging, b, slot * bPer, w.BHandle, w.WeightDType, rank, inDim, scale, format);
+                        StreamFactor(staging, a, slot * aPer, w.AHandle, w.ResolvedAWeightDType, outDim, rank, 1.0f, format);
+                    }
+                    s = device.AllocateDeviceLocal(slotOf.Length * (long)sizeof(int));
+                    staging.UploadFloats(System.Runtime.InteropServices.MemoryMarshal.Cast<int, float>(slotOf.AsSpan()), s);   // raw 32-bit copy of the int table
+                }
+                catch { b?.Dispose(); a?.Dispose(); s?.Dispose(); throw; }
+                made.Add(new PackedExperts(b, a, s, inDim, outDim, rank, numExperts, slots));
+            }
+        }
+        catch
+        {
+            foreach (var pe in made) pe.Dispose();
+            throw;
+        }
+        return made.ToArray();
+    }
+
+    /// <summary>
+    /// Streams one factor (<paramref name="rows"/> x <paramref name="rowElems"/>, host <paramref name="dtype"/>) into <paramref name="dst"/> at element <paramref name="dstElemOffset"/> in
+    /// <paramref name="format"/>, row by row: each row is dequantised (and scaled) into a row-sized scratch and narrowed straight into the mapped staging memory. Bounded host memory
+    /// (one row of floats plus the staging slots) whatever the rank.
+    /// </summary>
+    private static unsafe void StreamFactor(VulkanStagingBuffer staging, VulkanDevice.Buffer dst, long dstElemOffset, nint src, LoraWeightDType dtype, int rows, int rowElems,
+        float scale, FactorFormat format)
+    {
+        int eb = format == FactorFormat.F32 ? sizeof(float) : sizeof(ushort);
+        long srcRowBytes = dtype switch
+        {
+            LoraWeightDType.F32 => (long)rowElems * sizeof(float),
+            LoraWeightDType.F16 or LoraWeightDType.BF16 => (long)rowElems * sizeof(ushort),
+            LoraWeightDType.Q8_0 => (long)(rowElems / 32) * LoraAdapter.Q8_0BlockBytes,
+            _ => throw new NotSupportedException($"LoRA weight dtype {dtype} is not supported by VulkanLoraAdapter upload."),
+        };
+        float[] row = ArrayPool<float>.Shared.Rent(rowElems);
+        try
+        {
+            staging.UploadRows(rows, (long)rowElems * eb, dst, dstElemOffset * eb, (chunk, firstRow, count) =>
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    var r = row.AsSpan(0, rowElems);
+                    DequantAndScale((void*)(src + (nint)((firstRow + i) * srcRowBytes)), dtype, rowElems, 1, scale, r);
+                    NarrowInto(r, format, (byte*)chunk + (long)i * rowElems * eb);
+                }
+            });
+        }
+        finally { ArrayPool<float>.Shared.Return(row); }
+    }
+
+    /// <summary>Writes <paramref name="src"/> in <paramref name="f"/> (F32 copy, F16 with a range check, BF16 round-to-nearest-even) at <paramref name="dst"/>.</summary>
+    private static unsafe void NarrowInto(ReadOnlySpan<float> src, FactorFormat f, byte* dst)
+    {
+        if (f == FactorFormat.F32) { src.CopyTo(new Span<float>(dst, src.Length)); return; }
+        var d = new Span<ushort>(dst, src.Length);
         for (int i = 0; i < src.Length; i++)
         {
             if (f == FactorFormat.F16)
             {
                 float v = src[i];
                 if (Math.Abs(v) > 65504f) throw new ArgumentException($"LoRA factor value {v} does not fit F16; use bf16 or f32 (DOTLLM_VK_LORA_FACTORS).");
-                dst[i] = BitConverter.HalfToUInt16Bits((Half)v);
+                d[i] = BitConverter.HalfToUInt16Bits((Half)v);
             }
             else
             {
                 uint u = BitConverter.SingleToUInt32Bits(src[i]);
                 u += 0x7FFFu + ((u >> 16) & 1u);   // round to nearest even
-                dst[i] = (ushort)(u >> 16);
+                d[i] = (ushort)(u >> 16);
             }
         }
-        return bytes;
     }
 
-    private static void UploadBytes(VulkanDevice device, byte[] bytes, VulkanDevice.Buffer dst)
+    private static LayerBuffers UploadOne(VulkanDevice device, VulkanStagingBuffer staging, LoraLayerWeights w, int rank, float scale, FactorFormat format)
     {
-        using var staging = device.Allocate(bytes.Length);
-        device.UploadToDeviceLocal(bytes, staging, dst);
-    }
-
-    private static unsafe LayerBuffers UploadOne(
-        VulkanDevice device, LoraLayerWeights w, int rank, float scale, FactorFormat format)
-    {
-        long bElems = (long)rank * w.InputDim;
-        long aElems = (long)w.OutputDim * rank;
-        long elemBytes = format == FactorFormat.F32 ? sizeof(float) : sizeof(ushort);
-        long bBytes = format == FactorFormat.F32 ? bElems * elemBytes : ((bElems + 1) / 2) * 4;
-        long aBytes = format == FactorFormat.F32 ? aElems * elemBytes : ((aElems + 1) / 2) * 4;
-
-        var bBuf = device.AllocateDeviceLocal(bBytes);
+        // B [rank, in] with alpha / rank folded in (host dequant of F16 / BF16 / Q8_0 sources, once per adapter); A [out, rank] verbatim (Q8_0 is invalid for A: its contracted axis is the rank).
+        var bBuf = device.AllocateDeviceLocal(FactorBytes((long)rank * w.InputDim, format));
         VulkanDevice.Buffer? aBuf = null;
         try
         {
-            // Stage B into an F32 scratch with scale pre-folded. When the
-            // source dtype is non-F32 (F16 / BF16 / Q8_0 — Phase 4d.1 +
-            // Phase 4d.5 / Gap 1) we dequantise on the host once at upload
-            // time so the existing fused F32 device-side kernel runs
-            // unchanged. Adapter upload is one-shot per adapter (cached in
-            // VulkanLoraAdapterCache), so a per-element multiply or per-block
-            // Q8_0 dequant here has zero impact on inference throughput.
-            var pool = ArrayPool<float>.Shared;
-            float[] scratch = pool.Rent((int)bElems);
-            try
-            {
-                var dst = new Span<float>(scratch, 0, (int)bElems);
-                DequantAndScale(
-                    src: (void*)w.BHandle,
-                    dtype: w.WeightDType,
-                    elementsPerRow: w.InputDim,
-                    rows: rank,
-                    scale: scale,
-                    dst: dst);
-                if (format == FactorFormat.F32) UploadF32ToDeviceLocal(device, new ReadOnlySpan<float>(scratch, 0, (int)bElems), bBuf);
-                else UploadBytes(device, Narrow(new ReadOnlySpan<float>(scratch, 0, (int)bElems), format), bBuf);
-            }
-            finally
-            {
-                pool.Return(scratch);
-            }
-
-            aBuf = device.AllocateDeviceLocal(aBytes);
-            // A: convert to F32 in a scratch and upload. Scale is folded
-            // into B only, so A goes verbatim (Q8_0 is invalid for A per
-            // the LoraWeightDType contract — A's contracted axis is rank,
-            // below the Q8_0 block size of 32 — so we only handle
-            // F32 / F16 / BF16 here).
-            var aDType = w.ResolvedAWeightDType;
-            if (aDType == LoraWeightDType.F32)
-            {
-                var aSrc = new ReadOnlySpan<float>((void*)w.AHandle, (int)aElems);
-                if (format == FactorFormat.F32) UploadF32ToDeviceLocal(device, aSrc, aBuf);
-                else UploadBytes(device, Narrow(aSrc, format), aBuf);
-            }
-            else
-            {
-                float[] aScratch = pool.Rent((int)aElems);
-                try
-                {
-                    var dst = new Span<float>(aScratch, 0, (int)aElems);
-                    DequantAndScale(
-                        src: (void*)w.AHandle,
-                        dtype: aDType,
-                        elementsPerRow: rank, // A has shape [outputDim, rank]; row layout doesn't matter for the unscaled F32/F16/BF16 dequant
-                        rows: w.OutputDim,
-                        scale: 1.0f,
-                        dst: dst);
-                    if (format == FactorFormat.F32) UploadF32ToDeviceLocal(device, new ReadOnlySpan<float>(aScratch, 0, (int)aElems), aBuf);
-                    else UploadBytes(device, Narrow(new ReadOnlySpan<float>(aScratch, 0, (int)aElems), format), aBuf);
-                }
-                finally
-                {
-                    pool.Return(aScratch);
-                }
-            }
+            StreamFactor(staging, bBuf, 0, w.BHandle, w.WeightDType, rank, w.InputDim, scale, format);
+            aBuf = device.AllocateDeviceLocal(FactorBytes((long)w.OutputDim * rank, format));
+            StreamFactor(staging, aBuf, 0, w.AHandle, w.ResolvedAWeightDType, w.OutputDim, rank, 1.0f, format);
         }
         catch
         {
@@ -443,7 +509,6 @@ internal sealed class VulkanLoraAdapter : IDisposable
             aBuf?.Dispose();
             throw;
         }
-
         return new LayerBuffers(bBuf, aBuf, w.InputDim, w.OutputDim, rank);
     }
 
@@ -542,24 +607,6 @@ internal sealed class VulkanLoraAdapter : IDisposable
     }
 
     /// <summary>
-    /// Uploads <paramref name="src"/> to a device-local buffer. Routes via a
-    /// host-coherent staging buffer + <c>vkCmdCopyBuffer</c> because
-    /// device-local memory is not host-mappable on dGPUs.
-    /// </summary>
-    private static unsafe void UploadF32ToDeviceLocal(
-        VulkanDevice device, ReadOnlySpan<float> src, VulkanDevice.Buffer dst)
-    {
-        long bytes = (long)src.Length * sizeof(float);
-        // Staging buffer is host-visible; one allocation per UploadOne is
-        // acceptable for adapter upload (one-time per adapter) and keeps
-        // the API simple. UploadToDeviceLocal copies src bytes into the
-        // mapped staging buffer then issues a vkCmdCopyBuffer to dst.
-        using var staging = device.Allocate(bytes);
-        var srcBytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(src);
-        device.UploadToDeviceLocal(srcBytes, staging, dst);
-    }
-
-    /// <summary>
     /// Looks up the device buffers for <paramref name="layerIndex"/> /
     /// <paramref name="projName"/>. Returns <c>null</c> when the adapter
     /// does not target that site (no LoRA delta to apply).
@@ -598,7 +645,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
             lb.A.Dispose();
         }
         _layers.Clear();
-        foreach (var pe in _packed.Values) pe.Dispose();
+        foreach (var chunks in _packed.Values) foreach (var pe in chunks) pe.Dispose();
         _packed.Clear();
     }
 }
@@ -617,8 +664,11 @@ internal sealed class VulkanLoraAdapter : IDisposable
 internal sealed class VulkanLoraAdapterCache : IDisposable
 {
     private readonly VulkanDevice _device;
-    private readonly ConcurrentDictionary<(ILoraAdapter, VulkanLoraAdapter.FactorFormat, VulkanLoraAdapter.SiteContract), VulkanLoraAdapter> _entries = new();
+    // Keyed on the host's site contract too (#2215): the contract decides which entries are staged / packed, so two contracts are two different uploads. A host passes ONE static
+    // contract instance, so the key is stable across its calls (SiteContract is a record: Host and PackExperts compare by value, HandledElsewhere by delegate equality).
+    private readonly ConcurrentDictionary<(ILoraAdapter, VulkanLoraAdapter.FactorFormat, VulkanLoraAdapter.SiteContract), (VulkanLoraAdapter Upload, long LastUse)> _entries = new();
     private readonly object _uploadLock = new();
+    private long _clock;
     private bool _disposed;
 
     public VulkanLoraAdapterCache(VulkanDevice device)
@@ -627,31 +677,61 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
         _device = device;
     }
 
+    /// <summary>
+    /// Bumped whenever an upload is added or evicted (#2131 review). A host compares it, not <see cref="Count"/>, to decide whether its kernels' descriptor caches may hold a
+    /// set naming a freed buffer: an eviction followed by an upload leaves the count unchanged.
+    /// </summary>
+    public long Epoch { get; private set; }
+
+    /// <summary>Uploads evicted to make room (test seam).</summary>
+    internal int Evictions { get; private set; }
+
     /// <summary>Resolves an upload for <paramref name="adapter"/>, uploading on first use.</summary>
     public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter) => GetOrAdd(adapter, VulkanLoraAdapter.FactorFormat.F32);
 
-    /// <summary>Resolves an upload of <paramref name="adapter"/> in <paramref name="format"/>, uploading on first use.</summary>
-    public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, bool packExperts = false)
-        => GetOrAdd(adapter, format, new VulkanLoraAdapter.SiteContract(nameof(VulkanLoraAdapterCache), packExperts));
+    /// <summary>Whether <paramref name="adapter"/> is already uploaded in <paramref name="format"/> under <paramref name="contract"/> (a batch admits only the uploads it still needs).</summary>
+    public bool Contains(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, VulkanLoraAdapter.SiteContract contract) => _entries.ContainsKey((adapter, format, contract));
 
-    /// <summary>Resolves an upload of <paramref name="adapter"/> in <paramref name="format"/> under the host's site <paramref name="contract"/> (#2215), uploading on first use.</summary>
-    public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, VulkanLoraAdapter.SiteContract contract)
+    /// <summary>Device bytes of the cached uploads whose adapter is not in <paramref name="keep"/>: what eviction could free for them.</summary>
+    public long EvictableBytes(IReadOnlySet<ILoraAdapter> keep)
+    {
+        long b = 0;
+        foreach (var (k, v) in _entries) if (!keep.Contains(k.Item1)) b += v.Upload.DeviceBytes;
+        return b;
+    }
+
+    /// <summary>Resolves an upload of <paramref name="adapter"/> in <paramref name="format"/> under the default contract (<paramref name="packExperts"/>, nothing handled elsewhere), uploading on first use.</summary>
+    public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, bool packExperts = false, IReadOnlySet<ILoraAdapter>? keep = null)
+        => GetOrAdd(adapter, format, new VulkanLoraAdapter.SiteContract(nameof(VulkanLoraAdapterCache), packExperts), keep);
+
+    /// <summary>
+    /// Resolves an upload of <paramref name="adapter"/> in <paramref name="format"/> under the host's site <paramref name="contract"/> (#2215), uploading on first use. When the new
+    /// upload does not fit in free device memory, the least recently used uploads are evicted (freed) first, never one of <paramref name="keep"/> (the adapters of the batch being
+    /// run); only when nothing evictable is left does the upload's admission refuse it. Safe because a host calls this at its forward entry, between forwards: every host's forward
+    /// waits for its submission before returning (the logits are downloaded), so no command buffer in flight names an evicted buffer, and the host drops its descriptor caches when
+    /// <see cref="Epoch"/> moves. Leases of a released adapter (#2175) are the complementary path: they free an upload when its adapter is released; this frees one only under memory pressure.
+    /// </summary>
+    public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, VulkanLoraAdapter.SiteContract contract, IReadOnlySet<ILoraAdapter>? keep = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(contract);
         var key = (adapter, format, contract);
-        if (_entries.TryGetValue(key, out var existing)) return existing;
+        if (_entries.TryGetValue(key, out var existing)) { Touch(key, existing.Upload); return existing.Upload; }
 
         // Serialise uploads — the upload path uses a transient ArrayPool
         // scratch + per-buffer Allocate that we'd rather not race on.
         lock (_uploadLock)
         {
-            if (_entries.TryGetValue(key, out existing)) return existing;
-            var fresh = VulkanLoraAdapter.UploadAs(_device, adapter, format, contract);
-            if (!_entries.TryAdd(key, fresh))
+            if (_entries.TryGetValue(key, out existing)) { Touch(key, existing.Upload); return existing.Upload; }
+            long need = VulkanLoraAdapter.PlannedDeviceBytes(adapter, format, contract, VulkanLoraAdapter.PackedRange(_device));
+            while (!VulkanLoraAdmission.Fits(_device, need) && EvictOne(adapter, keep)) { }
+            var fresh = VulkanLoraAdapter.UploadAs(_device, adapter, format, contract);   // admits again (and refuses with the standard message when nothing more could be freed)
+            if (!_entries.TryAdd(key, (fresh, Interlocked.Increment(ref _clock))))
             {
                 fresh.Dispose();
-                return _entries[key];
+                return _entries[key].Upload;
             }
+            Epoch++;
             return fresh;
         }
     }
@@ -669,10 +749,32 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
         lock (_uploadLock)
         {
             foreach (var key in _entries.Keys.Where(k => ReferenceEquals(LoraAdapterIdentity.Root(k.Item1), root)).ToArray())
-                if (_entries.TryRemove(key, out var upload)) { upload.Dispose(); removed++; }
+                if (_entries.TryRemove(key, out var upload)) { upload.Upload.Dispose(); removed++; }
         }
+        if (removed > 0) Epoch++;   // cached descriptor sets may name the freed buffers
         return removed;
     }
+
+    private void Touch((ILoraAdapter, VulkanLoraAdapter.FactorFormat, VulkanLoraAdapter.SiteContract) key, VulkanLoraAdapter upload)
+        => _entries[key] = (upload, Interlocked.Increment(ref _clock));
+
+    /// <summary>Frees the least recently used upload that is neither <paramref name="incoming"/> nor in <paramref name="keep"/>; false when there is none.</summary>
+    private bool EvictOne(ILoraAdapter incoming, IReadOnlySet<ILoraAdapter>? keep)
+    {
+        (ILoraAdapter, VulkanLoraAdapter.FactorFormat, VulkanLoraAdapter.SiteContract)? victim = null;
+        long oldest = long.MaxValue;
+        foreach (var (k, v) in _entries)
+        {
+            if (ReferenceEquals(k.Item1, incoming) || (keep?.Contains(k.Item1) ?? false)) continue;
+            if (v.LastUse < oldest) { oldest = v.LastUse; victim = k; }
+        }
+        if (victim is not { } key || !_entries.TryRemove(key, out var removed)) return false;
+        removed.Upload.Dispose();
+        Evictions++;
+        Epoch++;
+        return true;
+    }
+
     /// <summary>Number of cached entries — diagnostics-only.</summary>
     public int Count => _entries.Count;
 
@@ -681,7 +783,7 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        foreach (var v in _entries.Values) v.Dispose();
+        foreach (var v in _entries.Values) v.Upload.Dispose();
         _entries.Clear();
     }
 }

@@ -9,6 +9,9 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 const uint NCOL = 1u;
 layout(constant_id = 0) const uint HASSCALE = 0u;
+#ifdef LORA_DELTA
+layout(constant_id = 1) const uint LORA_MUT = 0u;   // test-only placement mutant (0 = the real kernel; 1 = delta before the scale, 2 = delta after the routing weight)
+#endif
 
 layout(set = 0, binding = 0, std430) readonly  buffer BufW     { uint weight[]; };
 #ifdef ACT_F32
@@ -20,6 +23,10 @@ layout(set = 0, binding = 2, std430) writeonly buffer BufY     { ACT_T yout[]; }
 layout(set = 0, binding = 3, std430) readonly  buffer BufSel   { uint sel[]; };
 layout(set = 0, binding = 4, std430) readonly  buffer BufSelW  { ACT_T selw[]; };
 layout(set = 0, binding = 5, std430) readonly  buffer BufScale { float escale[]; };
+#ifdef LORA_DELTA
+// Runtime LoRA (#2143): the per-(token, slot) down deltas [T * topk, N], computed by inkling2_lora_{b,a} from the routed expert's adapter factors.
+layout(set = 0, binding = 6, std430) readonly  buffer BufLoraDelta { ACT_T ldelta[]; };
+#endif
 
 layout(push_constant) uniform PushConstants {
     uint N;       // output rows per expert (hidden)
@@ -61,8 +68,17 @@ void main() {
         rowDot(e * pc.N + m, pc.K, lane, 0u, 0u);
         reduceAcc(lane);
         float d = gTot[0];   // lane 0 only (gTot is zero elsewhere)
+#ifdef LORA_DELTA
+        if (LORA_MUT == 1u) d += actToF(ldelta[p * pc.N + m]);
+#endif
         if (HASSCALE == 1u) d *= escale[e];
+#ifdef LORA_DELTA
+        if (LORA_MUT == 0u) d += actToF(ldelta[p * pc.N + m]);   // after the per-expert scale, before the routing weight
+#endif
         total = fma(actToF(selw[p]), d, total);
+#ifdef LORA_DELTA
+        if (LORA_MUT == 2u) total += actToF(ldelta[p * pc.N + m]);
+#endif
     }
     if (lane == 0u) yout[t * pc.N + m] = fToAct(total);
 }

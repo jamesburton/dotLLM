@@ -28,11 +28,14 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
     {
         if (adapter is null) return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState);
+        // The whole-model forward validates (single-slot memo); only the split host's head window skips it (ForwardHead, admitted by the host).
+        ValidateLoraAdapter(adapter);
+        // #2131: a zero delta would still turn -0 into +0 at every site; the base forward is bit-identical. It is exactly a no-adapter request, so the MTP state goes through
+        // (its hidden-row capture must happen, or the next draft seeds from stale rows).
+        if (LoraScale.IsZero(adapter))
+            return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState);
         if (mtpState is not null)
             throw new NotSupportedException("CUDA Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
-        // The whole-model forward validates (single-slot memo); only the split host's head window skips it (ForwardHead, admitted by the host). 21434333f dropped this
-        // call here too, so a whole-model adapter forward ran unvalidated (#2152 delta review).
-        ValidateLoraAdapter(adapter);
         StageLora(adapter, tokenIds.Length);
         _lora = adapter;
         try { return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState: null); }
@@ -45,7 +48,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     /// </summary>
     internal ITensor ForwardHead(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache, ILoraAdapter? adapter)
     {
-        if (adapter is null) return ForwardHead(tokenIds, positions, kvCache);
+        if (adapter is null || LoraScale.IsZero(adapter)) return ForwardHead(tokenIds, positions, kvCache);   // #2131: a zero delta is the base forward, bit-identical
         StageLora(adapter, tokenIds.Length);
         _lora = adapter;
         try { return ForwardHead(tokenIds, positions, kvCache); }
@@ -71,9 +74,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         // would re-walk the adapter on every step of interleaved requests with different adapters (#2152 review item 5).
         if (!ReferenceEquals(_loraWeights?.Source, adapter))
         {
-            // Admit, then stage: if either throws the previous adapter's factors are still live (they are freed only once the new ones exist, so they count as used).
-            CudaAdmission.EnsureFits($"LoRA adapter '{adapter.Name}' factors (F16, this device's layers)", CudaLoraWeightsF16.EstimateDeviceBytes(adapter),
-                remedies: "Use a lower-rank adapter, fewer adapted modules, or free GPU memory");
+            // Stage (CudaLoraWeightsF16.Stage admits its F16 factors against free VRAM before allocating, #2140): if it throws the previous adapter's factors are still
+            // live (they are freed only once the new ones exist, so they count as used).
             CudaLoraWeightsF16 staged;
             try { staged = CudaLoraWeightsF16.Stage(adapter); }
             catch (LoraNotSupportedException) { throw; }

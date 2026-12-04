@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Reflection;
 using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 
@@ -14,7 +13,7 @@ namespace DotLLM.Cuda;
 /// <para>
 /// Three phases, each on its own thread discipline:
 /// <list type="bullet">
-/// <item><see cref="Validate"/> (admission): read-only, safe on any thread. Shapes, sites, region, DoRA, and the rank the dev delta scratch can hold.</item>
+/// <item><see cref="Validate"/> (admission): read-only, safe on any thread. Shapes, sites, region and DoRA (no rank cap: the delta scratch grows to the adapter, #2140).</item>
 /// <item><see cref="Prepare"/> (the forward thread, before ANY device of the split model runs, with no work of this device in flight): stages every window the
 /// forward or batch will use, admitted against free VRAM, and sizes the delta scratch for their largest rank. A refusal here leaves every device's KV untouched.</item>
 /// <item><see cref="Select"/> / <see cref="Apply"/> (mid-forward): a pointer flip and the GEMMs; nothing is checked, staged or allocated.</item>
@@ -54,13 +53,21 @@ internal sealed unsafe class CudaWindowLora : IDisposable
         _active = null;
         if (!_released.IsEmpty) DrainReleased();
         int maxRank = 0;
-        foreach (var w in windows)
+        foreach (var w in windows) maxRank = Math.Max(maxRank, w.Rank);
+        if (maxRank == 0) return;
+        // #2140's order: the rank scratch first (no rank cap; a growth is admitted and allocated before the old buffer is freed), then the factors (CudaLoraWeights.Stage
+        // admits them). A refusal at either step leaves the active rank cleared, so it cannot size the next regrow.
+        state.EnsureLoraRank(maxRank);
+        try
         {
-            maxRank = Math.Max(maxRank, w.Rank);
-            if (!_staged.ContainsKey(w)) StageOne(w, windows, config, kernels, stream);
+            foreach (var w in windows)
+                if (!_staged.ContainsKey(w)) StageOne(w, windows, config, kernels, stream);
         }
-        if (maxRank > 0)
-            state.EnsureLoraRank(maxRank);   // #2140 seam: CudaForwardState's own entry point once #2140 merges; CudaLoraRankSeam until then
+        catch
+        {
+            state.NoteNoActiveAdapter();
+            throw;
+        }
     }
 
     /// <summary>
@@ -76,24 +83,27 @@ internal sealed unsafe class CudaWindowLora : IDisposable
     {
         _active = null;
         if (!_released.IsEmpty) DrainReleased();
-        if (!_staged.ContainsKey(window)) StageOne(window, [window], config, kernels, stream);
-        state.EnsureLoraRank(window.Rank);   // #2140 seam (see Prepare above)
+        state.EnsureLoraRank(window.Rank);   // #2140's order (see Prepare above)
+        if (_staged.ContainsKey(window)) return;
+        try { StageOne(window, [window], config, kernels, stream); }
+        catch
+        {
+            state.NoteNoActiveAdapter();
+            throw;
+        }
     }
 
     private void StageOne(ILoraAdapter window, IReadOnlyList<ILoraAdapter> keep, ModelConfig config, CudaKernels kernels, nint stream)
     {
-        long bytes = EstimateStagingBytes(window);
-        if (!CudaAdmission.TryFit(bytes, out _))
+        if (!CudaAdmission.TryFit(CudaLoraWeights.PlannedBytes(window, config), out _))
         {
-            // Short of VRAM: drop the copies this forward does not use (re-staged on their next use), then admit for real.
+            // Short of VRAM: drop the copies this forward does not use (re-staged on their next use); CudaLoraWeights.Stage then admits for real (#2140).
             foreach (var key in _staged.Keys.Where(k => !keep.Contains(k, ReferenceEqualityComparer.Instance)).ToArray())
             {
                 _staged[key].Dispose();
                 _staged.Remove(key);
             }
         }
-        CudaAdmission.EnsureFits($"LoRA adapter '{window.Name}' factors (F16, this device's layers)", bytes,
-            remedies: "Use a lower-rank adapter, fewer adapted modules, or free GPU memory");
         CudaLoraWeights staged;
         try { staged = CudaLoraWeights.Stage(window, config, kernels, stream); }
         catch (LoraNotSupportedException) { throw; }
@@ -103,22 +113,6 @@ internal sealed unsafe class CudaWindowLora : IDisposable
             throw new LoraNotSupportedException($"LoRA adapter '{window.Name}' cannot be staged on this CUDA device: {ex.Message}");
         }
         _staged[window] = staged;
-    }
-
-    /// <summary>Peak device bytes <see cref="CudaLoraWeights.Stage"/> allocates for <paramref name="window"/>: the resident F16 factors plus the transient F32 upload scratch.</summary>
-    /// <param name="window">The window.</param>
-    /// <returns>The bytes.</returns>
-    internal static long EstimateStagingBytes(ILoraAdapter window)
-    {
-        long rank = window.Rank, total = 0;
-        foreach (var (_, _, _, w) in window.EnumerateWeights() ?? [])
-        {
-            long a = (long)w.OutputDim * rank, b = rank * w.InputDim;
-            total += (a + b) * sizeof(ushort);
-            if (w.ResolvedAWeightDType == LoraWeightDType.F32) total += a * sizeof(float);
-            if (w.WeightDType == LoraWeightDType.F32) total += b * sizeof(float);
-        }
-        return total;
     }
 
     /// <summary>Selects a window <see cref="Prepare"/>d for this forward (a pointer flip), or stops applying one when null.</summary>
@@ -148,14 +142,13 @@ internal sealed unsafe class CudaWindowLora : IDisposable
             }
     }
 
-    /// <summary>Refuses, before any compute, a window entry with no hook, outside the window's layers, a shape that differs from the base projection, or a rank the delta scratch cannot hold.</summary>
+    /// <summary>Refuses, before any compute, a window entry with no hook, outside the window's layers, or a shape that differs from the base projection (no rank cap, #2140).</summary>
     /// <param name="window">The adapter window.</param>
     /// <param name="layerCount">Layers on this device.</param>
     /// <param name="weights">This device's weights (per-layer projection dims).</param>
     public static void Validate(ILoraAdapter window, int layerCount, CudaWeights weights)
     {
         DotLLM.Core.Lora.LoraDora.RequireNone(window, nameof(CudaWindowLora));   // #2171: the window forwards HasDora; the delta kernels have no per-output scale
-        CudaLoraRankSeam.RequireRankFits(window);
         var entries = window.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"LoRA adapter '{window.Name}' cannot enumerate its sites; the layer window validates every site before compute.");
         foreach (var (layer, proj, region, w) in entries)
@@ -210,45 +203,5 @@ internal sealed unsafe class CudaWindowLora : IDisposable
         _active = null;
         foreach (var s in _staged.Values) s.Dispose();
         _staged.Clear();
-    }
-}
-
-/// <summary>
-/// The seam between this branch and #2140 (which removes <c>CudaForwardState.MaxLoraRank</c> and sizes the delta scratch per adapter with an instance
-/// <c>CudaForwardState.EnsureLoraRank(int)</c>). Written so the code compiles and is correct whichever merges first:
-/// <list type="bullet">
-/// <item>Before #2140: <see cref="EnsureLoraRank"/> below is the method <c>state.EnsureLoraRank(rank)</c> binds to; the scratch has a fixed rank width, read here by
-/// reflection (no compile-time reference to the constant), and a wider adapter is refused at admission (<see cref="RequireRankFits"/>), not mid-forward.</item>
-/// <item>After #2140: C# binds <c>state.EnsureLoraRank(rank)</c> to the instance method (an instance method always wins over an extension), the constant is gone,
-/// <see cref="FixedRankColumns"/> is null and nothing is refused for rank. This class is then dead and can be deleted.</item>
-/// </list>
-/// </summary>
-internal static class CudaLoraRankSeam
-{
-    /// <summary>The fixed rank width of the dev delta scratch, or null once the scratch is sized per adapter (#2140).</summary>
-    internal static readonly int? FixedRankColumns =
-        typeof(CudaForwardState).GetField("MaxLoraRank", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public) is { IsLiteral: true } f
-            ? f.GetRawConstantValue() as int?
-            : null;
-
-    /// <summary>Admission: refuses a rank the delta scratch cannot hold (only while the scratch has a fixed width).</summary>
-    /// <param name="adapter">The adapter or window.</param>
-    /// <exception cref="LoraNotSupportedException">The rank exceeds the fixed scratch width.</exception>
-    internal static void RequireRankFits(ILoraAdapter adapter)
-    {
-        if (FixedRankColumns is int cap && adapter.Rank > cap)
-            throw new LoraNotSupportedException(
-                $"LoRA adapter '{adapter.Name}': rank {adapter.Rank} exceeds the CUDA delta scratch width ({cap}) on this build; the scratch is sized per adapter once #2140 lands.");
-    }
-
-    /// <summary>Pre-#2140 stand-in for <c>CudaForwardState.EnsureLoraRank</c>: the scratch already holds every admitted rank.</summary>
-    /// <param name="state">The forward state.</param>
-    /// <param name="rank">The largest rank about to be applied.</param>
-    internal static void EnsureLoraRank(this CudaForwardState state, int rank)
-    {
-        if (FixedRankColumns is not int cap)
-            throw new InvalidOperationException("CudaForwardState has neither a fixed LoRA scratch width nor EnsureLoraRank (#2140); the delta scratch cannot be sized.");
-        if (rank > cap)
-            throw new LoraNotSupportedException($"LoRA rank {rank} exceeds the CUDA delta scratch width ({cap}) on this build.");
     }
 }
