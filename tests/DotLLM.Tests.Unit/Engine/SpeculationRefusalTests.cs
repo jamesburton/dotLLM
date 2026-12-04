@@ -31,7 +31,32 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
     private static InferenceOptions Opts() => new() { Temperature = 0f, MaxTokens = 24 };
 
     /// <summary>The real model, optionally claiming recurrent state that cannot be checkpointed.</summary>
-    private sealed class Wrapped(IModel inner, bool recurrent = false, bool checkpoint = false, bool adapterVerify = false) : IModel
+    /// <summary>Counts the recurrent checkpoints handed out and those disposed (a GPU host pools them; an undisposed one leaks device memory).</summary>
+    private sealed class CheckpointTracker
+    {
+        public int Created, Disposed;
+
+        public object New()
+        {
+            Created++;
+            return new Token(this);
+        }
+
+        private sealed class Token(CheckpointTracker owner) : IDisposable
+        {
+            private bool _done;
+
+            public void Dispose()
+            {
+                if (_done) return;
+                _done = true;
+                owner.Disposed++;
+            }
+        }
+    }
+
+    private sealed class Wrapped(IModel inner, bool recurrent = false, bool checkpoint = false, bool adapterVerify = false,
+        CheckpointTracker? tracker = null) : IModel
     {
         public ModelConfig Config => inner.Config;
         public long ComputeMemoryBytes => 0;
@@ -40,7 +65,7 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
         public bool SupportsRuntimeLora => true;   // it forwards to the real model, which applies adapters
         public bool SupportsSpeculativeVerifyWithAdapter => adapterVerify;
         public void ResetSequenceState() { }
-        public object CheckpointRecurrentState() => new();
+        public object CheckpointRecurrentState() => tracker?.New() ?? new object();
         public void RestoreRecurrentState(object? checkpoint) { }
         public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
             => inner.Forward(tokenIds, positions, deviceId);
@@ -127,6 +152,23 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
         Assert.Equal(0, Drafted(target, _tiny.Model, lookup, adapter: adapter));
         Assert.True(Drafted(new Wrapped(_tiny.Model, adapterVerify: true), _tiny.Model, lookup, adapter: adapter) > 0,
             "a target that claims adapter-carrying verify forwards speculates under an adapter (#2143)");
+    }
+
+    /// <summary>
+    /// Every recurrent checkpoint a draft-model or prompt-lookup round takes is disposed, rejected or not (#2143). The CUDA hybrid pools them and
+    /// an undisposed one held device memory until a finalizer freed it, possibly after its context was gone and the address reused by another
+    /// model: the CUDA runner saw the next test's model corrupted. The control requires that checkpoints were taken at all.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EveryRecurrentCheckpoint_IsDisposed(bool lookup)
+    {
+        var tracker = new CheckpointTracker();
+        int drafted = Drafted(new Wrapped(_tiny.Model, recurrent: true, checkpoint: true, tracker: tracker), _tiny.Model, lookup);
+        Assert.True(drafted > 0, "nothing was drafted");
+        Assert.True(tracker.Created > 0, "no checkpoint was taken: the check could not fail");
+        Assert.Equal(tracker.Created, tracker.Disposed);
     }
 
     [Fact]

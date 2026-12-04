@@ -325,123 +325,132 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
             ? targetModel.CheckpointRecurrentState()
             : null;
 
-        long verifyStart = Stopwatch.GetTimestamp();
-        using ITensor targetLogits = targetModel.Forward(
-            verifyTokens.Slice(0, actualVerifyLen),
-            verifyPositions.Slice(0, actualVerifyLen),
-            deviceId: -1, kvCacheTarget, adapter);
-        verifyTicks = Stopwatch.GetTimestamp() - verifyStart;
-
-        // A target can return fewer rows than it declares; reading them anyway runs past the tensor (#2030).
-        if (targetLogits.Shape.ElementCount < (long)actualVerifyLen * targetVocabSize)
-            throw OneRowTarget(targetModel, actualVerifyLen, $"returned logits of shape {targetLogits.Shape}");
-
-        // ── Accept/Reject Phase ──
-        int acceptedCount = 0;
-
-        unsafe
+        // The checkpoint is caller-disposed (the GPU hosts pool it, and an undisposed one holds device memory until a finalizer): release it however
+        // the round ends, after RollbackCaches has restored from it. #2143: the CUDA runner found it leaking; MtpSpeculativeDecoder already disposes its own.
+        try
         {
-            nint basePtr = targetLogits.DataPointer;
+            long verifyStart = Stopwatch.GetTimestamp();
+            using ITensor targetLogits = targetModel.Forward(
+                verifyTokens.Slice(0, actualVerifyLen),
+                verifyPositions.Slice(0, actualVerifyLen),
+                deviceId: -1, kvCacheTarget, adapter);
+            verifyTicks = Stopwatch.GetTimestamp() - verifyStart;
 
-            for (int i = 0; i < Math.Min(k, actualVerifyLen); i++)
+            // A target can return fewer rows than it declares; reading them anyway runs past the tensor (#2030).
+            if (targetLogits.Shape.ElementCount < (long)actualVerifyLen * targetVocabSize)
+                throw OneRowTarget(targetModel, actualVerifyLen, $"returned logits of shape {targetLogits.Shape}");
+
+            // ── Accept/Reject Phase ──
+            int acceptedCount = 0;
+
+            unsafe
             {
-                int draftTok = drafts[i];
-                var targetLogitSpan = new Span<float>(
-                    (void*)(basePtr + (long)i * targetVocabSize * sizeof(float)), targetVocabSize);
+                nint basePtr = targetLogits.DataPointer;
 
-                if (constraint != null)
-                    TokenMaskApplier.Apply(targetLogitSpan, constraint.GetAllowedTokens());
-
-                // If draft token is beyond shared range, auto-reject
-                if (draftTok >= sharedVocab)
+                for (int i = 0; i < Math.Min(k, actualVerifyLen); i++)
                 {
-                    int corrected = _greedy
-                        ? TensorPrimitives.IndexOfMax(targetLogitSpan)
-                        : SampleFromLogits(targetLogitSpan);
-                    outputBuffer[acceptedCount++] = corrected;
-                    constraint?.Advance(corrected);
-                    RollbackCaches(targetModel, kvCacheTarget, kvCacheDraft, lastToken, position, acceptedCount, k,
-                        outputBuffer, gdnCheckpoint, rejected: true, adapter);
-                    return new SpeculativeResult(acceptedCount, draftTicks, verifyTicks, k);
-                }
+                    int draftTok = drafts[i];
+                    var targetLogitSpan = new Span<float>(
+                        (void*)(basePtr + (long)i * targetVocabSize * sizeof(float)), targetVocabSize);
 
-                if (_greedy)
-                {
-                    int targetArgmax = TensorPrimitives.IndexOfMax(targetLogitSpan);
-                    if (draftTok == targetArgmax)
+                    if (constraint != null)
+                        TokenMaskApplier.Apply(targetLogitSpan, constraint.GetAllowedTokens());
+
+                    // If draft token is beyond shared range, auto-reject
+                    if (draftTok >= sharedVocab)
                     {
-                        outputBuffer[acceptedCount++] = draftTok;
-                        constraint?.Advance(draftTok);
-                    }
-                    else
-                    {
-                        outputBuffer[acceptedCount++] = targetArgmax;
-                        constraint?.Advance(targetArgmax);
+                        int corrected = _greedy
+                            ? TensorPrimitives.IndexOfMax(targetLogitSpan)
+                            : SampleFromLogits(targetLogitSpan);
+                        outputBuffer[acceptedCount++] = corrected;
+                        constraint?.Advance(corrected);
                         RollbackCaches(targetModel, kvCacheTarget, kvCacheDraft, lastToken, position, acceptedCount, k,
                             outputBuffer, gdnCheckpoint, rejected: true, adapter);
                         return new SpeculativeResult(acceptedCount, draftTicks, verifyTicks, k);
                     }
-                }
-                else
-                {
-                    var draftProbSlice = draftProbs.Slice(i * sharedVocab, sharedVocab);
-                    float[] targetProbs = ArrayPool<float>.Shared.Rent(targetVocabSize);
-                    try
+
+                    if (_greedy)
                     {
-                        TensorPrimitives.SoftMax(targetLogitSpan, targetProbs.AsSpan(0, targetVocabSize));
-
-                        float p = targetProbs[draftTok];
-                        float q = draftProbSlice[draftTok];
-                        float acceptanceProb = q > 0 ? Math.Min(1.0f, p / q) : 0f;
-
-                        if ((float)_rng.NextDouble() < acceptanceProb)
+                        int targetArgmax = TensorPrimitives.IndexOfMax(targetLogitSpan);
+                        if (draftTok == targetArgmax)
                         {
                             outputBuffer[acceptedCount++] = draftTok;
                             constraint?.Advance(draftTok);
                         }
                         else
                         {
-                            int corrected = SampleCorrected(
-                                targetProbs.AsSpan(0, targetVocabSize),
-                                draftProbSlice,
-                                targetVocabSize, sharedVocab);
-                            outputBuffer[acceptedCount++] = corrected;
-                            constraint?.Advance(corrected);
+                            outputBuffer[acceptedCount++] = targetArgmax;
+                            constraint?.Advance(targetArgmax);
                             RollbackCaches(targetModel, kvCacheTarget, kvCacheDraft, lastToken, position, acceptedCount, k,
                                 outputBuffer, gdnCheckpoint, rejected: true, adapter);
                             return new SpeculativeResult(acceptedCount, draftTicks, verifyTicks, k);
                         }
                     }
-                    finally
+                    else
                     {
-                        ArrayPool<float>.Shared.Return(targetProbs);
+                        var draftProbSlice = draftProbs.Slice(i * sharedVocab, sharedVocab);
+                        float[] targetProbs = ArrayPool<float>.Shared.Rent(targetVocabSize);
+                        try
+                        {
+                            TensorPrimitives.SoftMax(targetLogitSpan, targetProbs.AsSpan(0, targetVocabSize));
+
+                            float p = targetProbs[draftTok];
+                            float q = draftProbSlice[draftTok];
+                            float acceptanceProb = q > 0 ? Math.Min(1.0f, p / q) : 0f;
+
+                            if ((float)_rng.NextDouble() < acceptanceProb)
+                            {
+                                outputBuffer[acceptedCount++] = draftTok;
+                                constraint?.Advance(draftTok);
+                            }
+                            else
+                            {
+                                int corrected = SampleCorrected(
+                                    targetProbs.AsSpan(0, targetVocabSize),
+                                    draftProbSlice,
+                                    targetVocabSize, sharedVocab);
+                                outputBuffer[acceptedCount++] = corrected;
+                                constraint?.Advance(corrected);
+                                RollbackCaches(targetModel, kvCacheTarget, kvCacheDraft, lastToken, position, acceptedCount, k,
+                                    outputBuffer, gdnCheckpoint, rejected: true, adapter);
+                                return new SpeculativeResult(acceptedCount, draftTicks, verifyTicks, k);
+                            }
+                        }
+                        finally
+                        {
+                            ArrayPool<float>.Shared.Return(targetProbs);
+                        }
                     }
+                }
+
+                // All K accepted — sample bonus token from full target vocab
+                if (actualVerifyLen > k)
+                {
+                    var bonusLogitSpan = new Span<float>(
+                        (void*)(basePtr + (long)k * targetVocabSize * sizeof(float)), targetVocabSize);
+
+                    if (constraint != null)
+                        TokenMaskApplier.Apply(bonusLogitSpan, constraint.GetAllowedTokens());
+
+                    int bonusToken = _greedy
+                        ? TensorPrimitives.IndexOfMax(bonusLogitSpan)
+                        : SampleFromLogits(bonusLogitSpan);
+
+                    outputBuffer[acceptedCount++] = bonusToken;
                 }
             }
 
-            // All K accepted — sample bonus token from full target vocab
-            if (actualVerifyLen > k)
-            {
-                var bonusLogitSpan = new Span<float>(
-                    (void*)(basePtr + (long)k * targetVocabSize * sizeof(float)), targetVocabSize);
-
-                if (constraint != null)
-                    TokenMaskApplier.Apply(bonusLogitSpan, constraint.GetAllowedTokens());
-
-                int bonusToken = _greedy
-                    ? TensorPrimitives.IndexOfMax(bonusLogitSpan)
-                    : SampleFromLogits(bonusLogitSpan);
-
-                outputBuffer[acceptedCount++] = bonusToken;
-            }
+            // All K drafted tokens were accepted (plus, optionally, a sampled-only bonus token that
+            // was never forwarded through the trunk) — the target's recurrent state already
+            // reflects exactly the accepted history, so no GDN restore is needed here.
+            RollbackCaches(targetModel, kvCacheTarget, kvCacheDraft, lastToken, position, acceptedCount, k,
+                outputBuffer, gdnCheckpoint, rejected: false, adapter);
+            return new SpeculativeResult(acceptedCount, draftTicks, verifyTicks, k);
         }
-
-        // All K drafted tokens were accepted (plus, optionally, a sampled-only bonus token that
-        // was never forwarded through the trunk) — the target's recurrent state already
-        // reflects exactly the accepted history, so no GDN restore is needed here.
-        RollbackCaches(targetModel, kvCacheTarget, kvCacheDraft, lastToken, position, acceptedCount, k,
-            outputBuffer, gdnCheckpoint, rejected: false, adapter);
-        return new SpeculativeResult(acceptedCount, draftTicks, verifyTicks, k);
+        finally
+        {
+            (gdnCheckpoint as IDisposable)?.Dispose();
+        }
     }
 
     private static InvalidOperationException OneRowTarget(IModel targetModel, int rows, string why)
