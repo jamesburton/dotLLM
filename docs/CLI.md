@@ -69,8 +69,9 @@ adapters for Bonsai 2.5, `--variant abliterated:atomicchat-lora` / `abliterated:
 revision, sha256: the same `prism-ml` PQ2_0-mtp file as stock) and, in an `adapter` block, the adapter repo, file, revision, sha256, licence and a
 default scale; the index file is version 2 (a version-1 file with an `adapter` block is refused, so an older build can never read the entry and serve
 stock under the variant's name). `run`, `serve` and `model pull` resolve both files, verify both against their pins, and apply the adapter at
-runtime (the `--lora` machinery: a delta after the base GEMM, never merged; the base stays packed). With an adapter MTP and DFlash are off and the
-continuous-batch scheduler is not used (their forwards carry no adapter); combining `--variant` with `--lora` stacks the two adapters. Only
+runtime (the `--lora` machinery: a delta after the base GEMM, never merged; the base stays packed). With an adapter MTP and DFlash verify against the
+adapter-applied model where it claims `IModel.SupportsMtpWithAdapter` (#2143, the Qwen3.5 dense hybrid on every backend) and are off elsewhere, and the
+continuous-batch scheduler is not used (its batch forward carries no adapter); combining `--variant` with `--lora` stacks the two adapters. Only
 base files an adapter is verified on are listed (today `PQ2_0-mtp`). `serve` registers the model under its **own id**, the stock base's id plus
 `+<tag>+<source>`, e.g. `prism-ml/Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf+abliterated+atomicchat-lora`: a request for the plain
 base id is never answered with the adapter. `dotllm list` marks the adapter file `<spec> (adapter)` and lists each downloaded pair under *Variants =
