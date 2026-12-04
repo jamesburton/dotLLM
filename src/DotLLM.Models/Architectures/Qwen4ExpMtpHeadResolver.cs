@@ -11,7 +11,7 @@ public static class Qwen4ExpMtpHeadResolver
 {
     /// <summary>
     /// Looks for an <c>mtp-*.gguf</c> next to <paramref name="modelPath"/>: first in its directory, then in the directory above it
-    /// (the HF snapshot layout puts the head at the snapshot root and the shards in a quantisation sub-folder). With several
+    /// (the HF snapshot layout puts the head at the snapshot root, or in an <c>MTP/</c> sub-folder of it, and the shards in a quantisation sub-folder). With several
     /// candidates the largest file wins (the highest-precision head).
     /// </summary>
     /// <param name="modelPath">Path of the trunk GGUF (any shard) or its directory.</param>
@@ -25,10 +25,15 @@ public static class Qwen4ExpMtpHeadResolver
             if (!Directory.Exists(dir)) continue;
             string? best = null;
             long bestSize = -1;
-            foreach (string f in Directory.EnumerateFiles(dir, "mtp-*.gguf"))
+            // Also the upstream HF layout of Qwen4-35B-A3B: the head sits in an `MTP/` sub-folder of the snapshot root, beside the quantisation folders (#2229).
+            foreach (string where in new[] { dir, Path.Combine(dir, "MTP") })
             {
-                long size = new FileInfo(f).Length;
-                if (size > bestSize) { best = f; bestSize = size; }
+                if (!Directory.Exists(where)) continue;
+                foreach (string f in Directory.EnumerateFiles(where, "mtp-*.gguf"))
+                {
+                    long size = new FileInfo(f).Length;
+                    if (size > bestSize) { best = f; bestSize = size; }
+                }
             }
             if (best is not null) return best;
         }
