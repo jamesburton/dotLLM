@@ -1,0 +1,53 @@
+#version 450
+// Strided per-head low-rank GEMV used by the Vulkan MLA runtime-LoRA hooks (#2158).
+//
+//   out[t, h, i] (+)= mul * sum_j W[wBase + h*wHeadStride + i*wIStride + j*wJStride] * x[t*xTokStride + h*xHeadStride + j]
+//
+// One thread per output element (i fastest). Every stride is in floats, so one shader serves:
+//   - the absorbed-MLA kv_b delta (per-head slices of the adapter's kv_b factors, read transposed in place: the kv_b weight is never
+//     materialised or expanded, #2158),
+//   - the split latent / rope halves of the kv_a_proj_with_mqa delta on the expanded path (numHeads = 1, wBase = row offset of A).
+// W is an F32 adapter factor (B pre-scaled by alpha / rank at upload); `mul` is 1 in production (a test seam perturbs it).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 2, std430) buffer BufOut { float outv[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint m;            // outputs per head
+    uint k;            // contraction length
+    uint numHeads;
+    uint seqLen;
+    uint xTokStride;
+    uint xHeadStride;
+    uint oTokStride;
+    uint oHeadStride;
+    uint wBase;
+    uint wHeadStride;
+    uint wIStride;
+    uint wJStride;
+    uint accumulate;   // 1: out += ..., 0: out = ...
+    float mul;
+} pc;
+
+void main() {
+    // 2-D dispatch: x spans up to 32768 groups so a long prefill cannot exceed maxComputeWorkGroupCount.
+    uint idx = (gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
+    uint perTok = pc.numHeads * pc.m;
+    if (idx >= pc.seqLen * perTok) return;
+    uint t = idx / perTok;
+    uint rem = idx - t * perTok;
+    uint h = rem / pc.m;
+    uint i = rem - h * pc.m;
+
+    uint wRow = pc.wBase + h * pc.wHeadStride + i * pc.wIStride;
+    uint xRow = t * pc.xTokStride + h * pc.xHeadStride;
+    float acc = 0.0;
+    for (uint j = 0u; j < pc.k; ++j)
+        acc += w[wRow + j * pc.wJStride] * x[xRow + j];
+
+    uint o = t * pc.oTokStride + h * pc.oHeadStride + i;
+    outv[o] = (pc.accumulate != 0u ? outv[o] : 0.0) + pc.mul * acc;
+}

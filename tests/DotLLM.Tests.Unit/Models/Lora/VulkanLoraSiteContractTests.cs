@@ -26,6 +26,7 @@ public sealed class VulkanLoraSiteContractTests
         [typeof(VulkanTransformerModel)],
         [typeof(VulkanQwen3HybridDenseTransformerModel)],
         [typeof(VulkanQwen3MoeHybridTransformerModel)],
+        [typeof(VulkanInkling2TransformerModel)],   // its own uploader (VulkanInkling2LoraAdapter); see Inkling2VulkanLoraTests.Uploader_StagesEveryAdmittedSite_NoNameFilter
     ];
 
     /// <summary>Reads a host's declared site names, name predicate and uploader contract (internal statics).</summary>
@@ -176,6 +177,21 @@ public sealed class VulkanLoraSiteContractTests
         ok.AddLayerWeights(0, "in_proj_qkv", new LoraLayerWeights(LoraAdapter.AllocAligned(24L * 2), LoraAdapter.AllocAligned(2L * 8), 8, 24));
         ok.AddLayerWeights(1, "q_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(16L * 2), LoraAdapter.AllocAligned(2L * 8), 8, 16));
         VulkanQwen3HybridDenseTransformerModel.ValidateLoraSites(ok, kinds, Shape);
+    }
+
+    /// <summary>
+    /// A host whose forward reads routed experts only through the packed lookup (<c>VulkanLoraAdapter.GetExperts</c>) must ask for packing, or the uploader stages one pair per
+    /// expert where nothing reads it and every expert delta is dropped. <see cref="VulkanTransformerModel"/> moved to the packed expert kernel in #2131 while #2215 declared its
+    /// contract unpacked; the merge of the two is pinned here (the generic disposition check above accepts either value).
+    /// </summary>
+    [Theory]
+    [InlineData(typeof(VulkanTransformerModel))]
+    [InlineData(typeof(VulkanQwen3MoeHybridTransformerModel))]
+    public void HostsThatReadPackedExperts_AskTheUploaderToPackThem(Type host)
+    {
+        var (_, isName, contract) = Declared(host);
+        Assert.True(isName("mlp.experts.5.down_proj"));
+        Assert.Equal(VulkanLoraAdapter.SiteDisposition.PackedExperts, VulkanLoraAdapter.DispositionOf("mlp.experts.5.down_proj", LoraRegion.Any, contract));
     }
 
     [Fact]

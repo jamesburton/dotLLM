@@ -1026,9 +1026,14 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
         // #2121: every request carries its own adapter (this host loops the requests, there is no stacked batch): admit all of them before anything runs,
         // so a refusal never leaves earlier requests' recurrent state advanced.
+        bool anyAdapter = false;
         for (int i = 0; i < requests.Count; i++)
             if (requests[i].Adapter is { } requestAdapter)
+            {
                 RequireAdapterAcceptable(requestAdapter);
+                anyAdapter = true;
+            }
+        if (anyAdapter) AdmitBatchLoraUploads(requests);   // #2131 review: device memory too, before any request runs
 
         // Multi-seq dispatch without per-seq GDN state would silently corrupt the
         // model-owned recurrent state across sequences. Detect this misuse before
@@ -1965,9 +1970,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// pair — against the same raw-quant-view weight pointers — that the
     /// pure-CPU <c>Qwen3MoeHybridTransformerModel.ForwardMoeBody</c> uses, so
     /// output is bit-identical to running the whole model on CPU for this
-    /// layer. LoRA is not threaded through here — Vulkan-side LoRA is a
-    /// separate delta system; CPU-placed layers under an active LoRA
-    /// adapter are a known v1 gap (#370 ledger).
+    /// layer. With <paramref name="adapter"/> the routed experts, the shared
+    /// expert, the router and the shared-expert gate vector take the runtime
+    /// LoRA delta through the same CPU kernels (#2121, #2131); null = base.
     /// </summary>
     private static unsafe void RunMoeLayerOnCpu(MoeLayerWeights moe, int seqLen, int hiddenSize, Span<float> normOut, float blockCoresetTopP = 0f,
         ILoraAdapter? adapter = null, int adapterLayer = -1)
@@ -3141,7 +3146,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         if (moeW.SharedExpertGate is not null)
         {
             // #2131: the fused gate-logit + sigmoid + add cannot take a delta; while the adapter targets the gate vector of this layer the decomposed path runs (logit GEMV, delta, sigmoid-gated add).
-            bool gateVectorLora = _currentLora?.Has(LoraMut == LoraMutantVk.WrongLayer ? _loraLayer ^ 1 : _loraLayer, Qwen3MoeHybridLora.SharedGateVectorSite) == true;   // #2219: a non-counting probe; the apply below is the read   // honours the WrongLayer mutant like ApplyLoraVk, so it exercises the wrong layer's delta rather than a skip
+            bool gateVectorLora = _currentLora?.Has(LoraMut == LoraMutantVk.WrongLayer ? _loraLayer ^ 1 : _loraLayer, Qwen3MoeHybridLora.SharedGateVectorSite) == true && _currentLora.Scale != 0f;   // #2219: a non-counting probe (the apply below is the read); zero scale keeps the fused path; honours the WrongLayer mutant like ApplyLoraVk
             if (seqLen > 1 && (hidden & 3) == 0 && !gateVectorLora && _kernels.MoeSharedGateAdd is { } fusedGate)
             {
                 // Issue #693: gate logit (a 1 x hidden dot per token) + sigmoid + gated add in ONE pass. The M = 1 F32 GEMM below launched a

@@ -64,8 +64,11 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     private ILoraAdapter? _loraValidated;
     private ILoraAdapter? _loraCachesFor;   // the adapter whose descriptor sets the delta kernels' caches hold
 
-    /// <summary>The largest adapter rank the delta kernel handles (the kernel's own limit: the validator follows it, nothing here hard-codes it).</summary>
-    internal static int MaxLoraRank => LoraDeltaGemvFusedF32Kernel.MaxRank;
+    /// <summary>Descriptor sets cached by the LoRA delta kernels (test seam: after an adapter switch only the new adapter's sets remain).</summary>
+    internal int LoraCachedSets => _loraKernels.Sum(k => k?.CachedSets ?? 0);
+
+    /// <summary>Times the delta kernels' caches were reset because a different adapter became active (test seam).</summary>
+    internal int LoraCacheSwitchResets { get; private set; }
 
     /// <inheritdoc/>
     /// <remarks>Admission surface (server 400 / CLI one line): the same validation the forward runs, reported as a refusal.</remarks>
@@ -79,40 +82,40 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState, IGdnState? gdnState = null)
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: mtpState);
+        ValidateLoraAdapter(adapter);
+        // #2131: a zero scale makes every delta zero, but dispatching it still turns -0 into +0; the base forward is the bit-identical answer. Every per-request state goes through
+        // unchanged (a batch request's own GDN state, an MTP state's hidden-row capture): a zero-scale request is exactly a no-adapter request.
+        if (LoraScale.IsZero(adapter)) return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: mtpState);
         if (mtpState is not null)
             throw new LoraNotSupportedException("Vulkan Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
-        ValidateLoraAdapter(adapter);
         _loraCache ??= new VulkanLoraAdapterCache(_device);
-        int before = _loraCache.Count;
+        long before = _loraCache.Epoch;   // an eviction + upload keeps Count but frees buffers: compare the epoch
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), LoraSiteContract);
         LoraKernel(vk.Format);
         LastLoraDeviceBytes = vk.DeviceBytes;
-        if (vk.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
-            throw new LoraNotSupportedException($"Vulkan Qwen3.5 hybrid LoRA supports rank <= {LoraDeltaGemvFusedF32Kernel.MaxRank}; adapter '{adapter.Name}' has rank {vk.Rank}.");
         long needed = (long)tokenIds.Length * vk.Rank;
-        bool changed = _loraCache.Count != before;
+        bool changed = _loraCache.Epoch != before;
         long neededBytes = needed * LoraTmpElemBytes(vk.Format);
         if (_loraTmp is null || _loraTmpBytes < neededBytes)
         {
+            // Admitted and allocated before the old tmp is released: a refusal or a failed allocation leaves the old (smaller, still valid) tmp in place, never a disposed one.
+            VulkanLoraAdmission.EnsureFits(_device, $"LoRA rank-{vk.Rank} stage-1 scratch for {tokenIds.Length} tokens", neededBytes);
+            var grown = _device.AllocateDeviceLocal(neededBytes);
             _loraTmp?.Dispose();
-            _loraTmp = _device.AllocateDeviceLocal(neededBytes);
+            _loraTmp = grown;
             _loraTmpBytes = neededBytes;
             changed = true;
         }
+        bool switched = _loraCachesFor is not null && !ReferenceEquals(_loraCachesFor, adapter);
         if (changed) { InvalidateDescriptorCaches(); foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = null; }   // a recycled buffer handle must not bind a stale set
         // The delta kernels' caches hold 1024 sets and never evict: a different adapter's sites are dead weight, so a switch starts them empty (about 3-4 cached adapters used to overflow them, #2121 review).
         if (!ReferenceEquals(_loraCachesFor, adapter)) { foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = adapter; }
+        if (switched) LoraCacheSwitchResets++;
         _currentLora = vk;
         try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: null); }
         finally { _currentLora = null; }
     }
 
-    /// <summary>Every adapted site must be one the model has on that layer kind, with the base projection's shape (checked before any command buffer opens).</summary>
-    /// <remarks>
-    /// Every refusal that can occur for an adapter is made HERE, before any request of a batch runs and before any device upload: the rank limit the delta kernel reports
-    /// (<see cref="MaxLoraRank"/>), the shaders / factor-format needed, then region / layer / site / shape. A refusal in <c>ForwardWithAdapter</c> (after the upload) would leave
-    /// earlier requests of a batch advanced.
-    /// </remarks>
     /// <summary>
     /// The site names this host's LoRA admission can accept (#2215; routed experts as <c>mlp.experts.0.*</c> samples of the <c>mlp.experts.{j}.*</c> pattern). Admission
     /// asserts every site it accepts is in this set (<see cref="IsVulkanLoraSiteName"/>), and the uploader stages every entry under <see cref="LoraSiteContract"/>, so a
@@ -157,13 +160,17 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         }
     }
 
-    /// <summary>Whole-adapter admission; every refusal is a <see cref="LoraNotSupportedException"/> naming the site (#2219: was NotSupportedException / ArgumentException).</summary>
+    /// <summary>Every adapted site must be one the model has on that layer kind, with the base projection's shape (checked before any command buffer opens). Every refusal is a
+    /// <see cref="LoraNotSupportedException"/> naming the site (#2219: was NotSupportedException / ArgumentException).</summary>
+    /// <remarks>
+    /// Every refusal that can occur for an adapter is made HERE, before any request of a batch runs and before any device upload: the shaders / factor-format needed, then
+    /// region / layer / site / shape (there is no rank limit, #2143; device-memory admission of the upload happens in <c>VulkanLoraAdapter.UploadAs</c>, see <c>ForwardBatch</c>). A refusal in <c>ForwardWithAdapter</c> (after the upload) would leave
+    /// earlier requests of a batch advanced.
+    /// </remarks>
     internal void ValidateLoraAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanQwen3HybridDenseTransformerModel));   // #2171
-        if (adapter.Rank > MaxLoraRank)
-            throw new LoraNotSupportedException($"Vulkan Qwen3.5 hybrid LoRA supports rank <= {MaxLoraRank}; adapter '{adapter.Name}' has rank {adapter.Rank}.");
         LoraKernel(FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()));   // missing shaders / a bad DOTLLM_VK_LORA_FACTORS surface now, not mid-batch
         var kinds = _layout.LayerKind;
         ValidateLoraSites(adapter, kinds, (layer, proj, gdn) =>

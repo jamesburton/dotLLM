@@ -103,11 +103,13 @@ public sealed class VulkanLoraAdapterUploadTests
     }
 
     [SkippableFact]
-    public unsafe void Upload_IncludesMlaAndPerExpertProjections_ButStripsUnknownNames()
+    public unsafe void Upload_StagesEveryEnumeratedSite_IncludingNamesNoHostKnows()
     {
-        // MLA-specific and per-expert MoE projection names are runtime
-        // supported and must upload. Truly unknown target names should still
-        // be silently skipped at upload.
+        // #2215 / #2216: the uploader has no name allow-list. Every entry the adapter
+        // enumerates is staged (MLA names, per-expert names, and a name no host knows);
+        // refusing a site the model cannot apply is the HOST's admission
+        // (RequireAdapterAcceptable), never a silent skip here. This test asserted the
+        // old skip ("ButStripsUnknownNames") and failed on dev once #2216 landed.
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out _);
 
         const int rank = 4, inputDim = 8, outputDim = 12;
@@ -137,8 +139,7 @@ public sealed class VulkanLoraAdapterUploadTests
         adapter.AddLayerWeights(0, "mlp.experts.0.gate_proj",
             new LoraLayerWeights(AHandle: a3, BHandle: b3, InputDim: inputDim, OutputDim: outputDim));
 
-        // Unknown name: staged too since #2215 / #2216 (the uploader has no allow-list; the old one silently dropped admitted sites it did not list). Which sites run is the
-        // host's admission, which refuses a name it cannot apply.
+        // A name no host applies: staged under the default contract, like any other.
         nint b4 = LoraAdapter.AllocAligned((long)rank * inputDim);
         nint a4 = LoraAdapter.AllocAligned((long)outputDim * rank);
         new Span<float>((void*)b4, rank * inputDim).Clear();
@@ -153,6 +154,9 @@ public sealed class VulkanLoraAdapterUploadTests
         Assert.NotNull(vkLora.Get(0, "q_a_proj"));
         Assert.NotNull(vkLora.Get(0, "mlp.experts.0.gate_proj"));
         Assert.NotNull(vkLora.Get(0, "not_a_projection"));
+        Assert.Equal(4, vkLora.SiteCount);   // nothing dropped, nothing invented
+        Assert.Equal(VulkanLoraAdapter.SiteDisposition.Upload,
+            VulkanLoraAdapter.DispositionOf("not_a_projection", LoraRegion.Any, new VulkanLoraAdapter.SiteContract("test")));
     }
 
     /// <summary>
