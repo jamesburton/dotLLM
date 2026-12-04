@@ -106,10 +106,25 @@ public static class LoraEndpoints
     /// <see cref="DotLLM.Core.Lora.LoraNotSupportedException"/> when the loaded model cannot apply adapters (#2108); no lease is left held on a throw.
     /// </summary>
     public static LoraAdapterLease? Resolve(string? loraAdapterName, ServerState state)
+        => Resolve(loraAdapterName, state, null);
+
+    /// <summary>
+    /// As <see cref="Resolve(string?, ServerState)"/>, for a request admitted against <paramref name="view"/> (the model captured under the gate by the activation):
+    /// the adapter is admitted against THAT model, not whichever is live by now, and the base+adapter-variant rule applies only while the admitted model is the live one (#2135).
+    /// A swap between admission and scheduling is settled by <c>BindSchedulerAsync</c> / <c>ExecuteAsync</c> (which re-activate the admitted id) and, authoritatively, by the
+    /// scheduler's own admission at Submit against the model it runs.
+    /// </summary>
+    /// <param name="loraAdapterName">The request's <c>lora_adapter</c>.</param>
+    /// <param name="state">The server state.</param>
+    /// <param name="view">The admitted model's view, or null to use the live model.</param>
+    /// <returns>A lease on the adapter (the caller disposes it), or null.</returns>
+    public static LoraAdapterLease? Resolve(string? loraAdapterName, ServerState state, ServerState.ModelView? view)
     {
+        var admitted = view?.Model ?? state.Model;
+        bool admittedIsLive = view?.Model is null || ReferenceEquals(view.Model, state.Model);
         // A model served as "base + adapter" (#2111) applies its adapter to every request, and takes no other: stacking a request adapter on top
         // would be an undefined combination, and ignoring it would silently answer with something else than was asked for.
-        if (state.Generator?.DefaultAdapter is not null)
+        if (admittedIsLive && state.Generator?.DefaultAdapter is not null)
         {
             // Null: the adapter is NOT passed per request. The generator of this model applies its own DefaultAdapter on every path (chat, completions,
             // Messages, Ollama, ...), so a request that raced a model swap can never carry this model's adapter object onto another model.
@@ -129,7 +144,7 @@ public static class LoraEndpoints
             try
             {
                 // A model that does not apply adapters must refuse here (HTTP 400 lora_not_supported), never run the base model (#2108).
-                DotLLM.Core.Lora.LoraAdmission.EnsureSupported(state.Model, lease.Adapter);
+                DotLLM.Core.Lora.LoraAdmission.EnsureSupported(admitted, lease.Adapter);
                 return lease;
             }
             catch

@@ -220,6 +220,22 @@ public sealed class LoraEndpointsTests
         public void Dispose() { }
     }
 
+    /// <summary>
+    /// The adapter is admitted against the model the request was ADMITTED for (the view), not whichever is live by then (#2135): live state here has no model (it would accept
+    /// anything), the admitted view's model cannot apply adapters, so the request is refused with lora_not_supported, never run as that model's base.
+    /// </summary>
+    [Fact]
+    public void Resolve_WithAnAdmittedView_AdmitsAgainstTheAdmittedModel_NotTheLiveOne()
+    {
+        using var registry = new LoraAdapterRegistry((n, p) => NewSyntheticAdapter(n));
+        registry.Load("present", "p");
+        var state = NewState(registry);   // no live model
+        using (var live = LoraEndpoints.Resolve("present", state)) Assert.NotNull(live);
+        var view = new ServerState.ModelView("admitted", null, null, null, new NoLoraModel(), null, state.Options, null);
+        Assert.Throws<DotLLM.Core.Lora.LoraNotSupportedException>(() => LoraEndpoints.Resolve("present", state, view));
+        Assert.Equal(0, registry.LeaseCount("present"));   // the refusal left no lease held
+    }
+
     [Fact]
     public void Resolve_NoRegistry_ThrowsForNonNullName()
     {

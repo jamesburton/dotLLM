@@ -100,7 +100,7 @@ public static class ChatCompletionEndpoint
         DotLLM.Core.Lora.LoraAdapterLease? adapterLease;
         try
         {
-            adapterLease = LoraEndpoints.Resolve(request.LoraAdapter, state);
+            adapterLease = LoraEndpoints.Resolve(request.LoraAdapter, state, view);
         }
         catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException)
         {
@@ -327,11 +327,11 @@ public static class ChatCompletionEndpoint
         int choiceCount = request.ChoiceCount;
         var results = new InferenceResponse[choiceCount];
 
-        // Route through the continuous-batch scheduler when it's the right shape for it: no LoRA
-        // adapter, no logprobs capture. Multiple concurrent requests pipeline through one model
-        // dispatch per scheduler iteration.
+        // Route through the continuous-batch scheduler when it's the right shape for it: no logprobs capture. A LoRA adapter rides the scheduler
+        // (#2143): it is carried on every forward of the sequence, a mixed batch is grouped by adapter, and an adapter sequence never touches a prefix cache.
+        // Multiple concurrent requests pipeline through one model dispatch per scheduler iteration.
         // (#2116) The scheduler (and tokenizer) of the model this request was admitted for, captured together under the gate.
-        var binding = adapter is null && !options.Logprobs && options.Images is null
+        var binding = !options.Logprobs && options.Images is null
             ? await state.BindSchedulerAsync(modelId, ct)
             : null;
         if (binding is not null)
@@ -345,6 +345,7 @@ public static class ChatCompletionEndpoint
                 {
                     TokenIds = promptIds,
                     Options = SeedForChoice(options, i),
+                    Adapter = adapter,
                 }, ct, modelId);
             }
             // All n submitted before awaiting any: the scheduler batches concurrent sequences into
@@ -534,14 +535,14 @@ public static class ChatCompletionEndpoint
     {
         // (#1266) Same routing as the non-streaming path: on the scheduler, with no gate or model lease.
         // (#2116) Bound to the admitted model's scheduler under the gate (re-activating it if a swap replaced it).
-        var binding = adapter is null && !options.Logprobs && options.Images is null
+        var binding = !options.Logprobs && options.Images is null
             ? await state.BindSchedulerAsync(modelId, ct)
             : null;
         if (binding is not null)
         {
             await WriteChatStreamAsync(
                 request, httpContext,
-                ServerState.SchedulerStream(state, binding.Scheduler, httpContext, binding.Tokenizer.Encode(prompt), options, modelId),
+                ServerState.SchedulerStream(state, binding.Scheduler, httpContext, binding.Tokenizer.Encode(prompt), options, modelId, adapter),
                 ServerState.WithoutGate,
                 requestId, modelId, tools, toolParser, plan, ct, forcedToolCall,
                 keepAlive, state.DescribeWait, state.KeepAliveInterval, chunkCache);
@@ -742,7 +743,7 @@ public static class ChatCompletionEndpoint
         }, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not ModelUnavailableException
-                                   and not DotLLM.Core.Configuration.DeviceMemoryAdmissionException && !ct.IsCancellationRequested)
+                                   and not DotLLM.Core.Configuration.DeviceMemoryAdmissionException and not DotLLM.Core.Lora.LoraNotSupportedException && !ct.IsCancellationRequested)
         {
             // #1324: a fault after the SSE response has started (a model that cannot continue) used to escape as an unhandled Kestrel
             // exception and a truncated stream. A GPU-memory/context refusal still goes to UseModelUnavailableHandler (400
