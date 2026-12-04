@@ -63,6 +63,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         SkipRouting,
         /// <summary>Applies the router delta to the logits AFTER the top-k kernel consumed them (selection and weights ignore it).</summary>
         RouterAfterTopk,
+        /// <summary>Chooses the decomposed gate path for an adapted gate vector but drops its apply (#2219: the read-tracking check must catch it; the probe is non-counting).</summary>
+        SkipGateVectorApply,
     }
 
     internal LoraMutantVk LoraMut { get; set; }
@@ -188,7 +190,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>
     /// The site names this host's LoRA admission can accept (#2215; routed experts as <c>mlp.experts.0.*</c> samples of the <c>mlp.experts.{j}.*</c> pattern). Admission
     /// asserts every site it accepts is in this set (<see cref="IsVulkanLoraSiteName"/>), and the uploader stages every entry under <see cref="LoraSiteContract"/>, so a
-    /// device-free test can check that each admitted site is staged or declared handled elsewhere, never skipped.
+    /// device-free test can check that each admitted site is staged, never skipped.
     /// </summary>
     internal static readonly string[] VulkanLoraSiteNames =
         ["in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj",

@@ -3147,7 +3147,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         if (moeW.SharedExpertGate is not null)
         {
             // #2131: the fused gate-logit + sigmoid + add cannot take a delta; while the adapter targets the gate vector of this layer the decomposed path runs (logit GEMV, delta, sigmoid-gated add).
-            bool gateVectorLora = _currentLora?.Get(LoraMut == LoraMutantVk.WrongLayer ? _loraLayer ^ 1 : _loraLayer, Qwen3MoeHybridLora.SharedGateVectorSite) is not null && _currentLora.Scale != 0f;   // zero scale keeps the fused path (bit-identical to the base, like CUDA's Targets); honours the WrongLayer mutant like ApplyLoraVk, so it exercises the wrong layer's delta rather than a skip
+            bool gateVectorLora = _currentLora?.Has(LoraMut == LoraMutantVk.WrongLayer ? _loraLayer ^ 1 : _loraLayer, Qwen3MoeHybridLora.SharedGateVectorSite) == true && _currentLora.Scale != 0f;   // #2219: a non-counting probe (the apply below is the read); zero scale keeps the fused path; honours the WrongLayer mutant like ApplyLoraVk
             if (seqLen > 1 && (hidden & 3) == 0 && !gateVectorLora && _kernels.MoeSharedGateAdd is { } fusedGate)
             {
                 // Issue #693: gate logit (a 1 x hidden dot per token) + sigmoid + gated add in ONE pass. The M = 1 F32 GEMM below launched a
@@ -3163,7 +3163,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 _state.MoeSharedInput, _state.MoeSharedGateLogits,
                 outputDim: 1, inputDim: hidden, seqLen: seqLen);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
-            if (gateVectorLora)
+            if (gateVectorLora && LoraMut != LoraMutantVk.SkipGateVectorApply)
                 ApplyLoraVk(cmdBuf, _loraLayer, Qwen3MoeHybridLora.SharedGateVectorSite, _state.MoeSharedInput, _state.MoeSharedGateLogits, seqLen, hidden, 1);   // before the sigmoid
         MoeStage("shx_gatelogit");
 
