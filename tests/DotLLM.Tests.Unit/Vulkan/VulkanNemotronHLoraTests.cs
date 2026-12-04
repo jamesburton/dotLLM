@@ -351,5 +351,75 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
         ], -1));
     }
 
+
+    // ───────────────────────────── recurrent state / KV ownership (#2143 review HIGH 1) ─────────────────────────────
+
+    public static IEnumerable<object[]> OwnershipScenarios() => new[] { "kv", "kv-mutant", "state", "state-mutant", "model-owned", "model-owned-mutant", "batch" }.Select(s => new object[] { s });
+
+    /// <summary>
+    /// A continuation under another adapter (or the base model) is refused before any recording: each guard alone (the other holder fresh or absent), and with that guard
+    /// removed (mutant) the same scenario runs, proving the guard is what refuses. A refused batch runs no request.
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(OwnershipScenarios))]
+    public void Ownership_ForeignContinuationIsRefused_EachGuardAlone(string scenario)
+    {
+        var vk = Vk(NewFx());
+        using var a = Fx.RandomAdapter("A", Fx.NonExpertSites(), seed: 11);
+        using var b = Fx.RandomAdapter("B", Fx.NonExpertSites(), seed: 12);
+        int[] pos = Enumerable.Range(0, Fx.Prompt.Length).ToArray(), next = [4], nextPos = [Fx.Prompt.Length];
+        void Run(int[] t, int[] p, DotLLM.Core.Attention.IKvCache? kv, ISsmState? s, ILoraAdapter? ad)
+        {
+            var outs = ((IModel)vk).ForwardBatch([new SequenceForwardRequest { TokenIds = t, Positions = p, KvCache = kv!, SsmState = s, Adapter = ad }], -1);
+            foreach (var o in outs) o.Dispose();
+        }
+        bool mutant = scenario.EndsWith("-mutant", StringComparison.Ordinal);
+        Exception? ex;
+        switch (scenario)
+        {
+            case "kv" or "kv-mutant":
+                {
+                    using var kv = vk.CreateKvCache(32);
+                    using var s1 = vk.CreateSsmState();
+                    using var s2 = vk.CreateSsmState();
+                    Run(Fx.Prompt, pos, kv, s1, a);
+                    vk.LoraOwnerMutant = mutant ? NemotronHLora.OwnerMutant.SkipKv : NemotronHLora.OwnerMutant.None;
+                    ex = Record.Exception(() => Run(next, nextPos, kv, s2, b));
+                    break;
+                }
+            case "state" or "state-mutant":
+                {
+                    using var s = vk.CreateSsmState();
+                    Run(Fx.Prompt, pos, null, s, a);
+                    vk.LoraOwnerMutant = mutant ? NemotronHLora.OwnerMutant.SkipState : NemotronHLora.OwnerMutant.None;
+                    ex = Record.Exception(() => Run(next, nextPos, null, s, b));
+                    break;
+                }
+            case "model-owned" or "model-owned-mutant":
+                {
+                    using (var t = vk.Forward(Fx.Prompt, pos, -1, null, a)) { }
+                    vk.LoraOwnerMutant = mutant ? NemotronHLora.OwnerMutant.SkipState : NemotronHLora.OwnerMutant.None;
+                    ex = Record.Exception(() => { using var t = vk.Forward(next, nextPos, -1, null, (ILoraAdapter?)null); });
+                    break;
+                }
+            default:
+                {
+                    using var s0 = vk.CreateSsmState();
+                    using var s1 = vk.CreateSsmState();
+                    Run(Fx.Prompt, pos, null, s1, a);
+                    ex = Record.Exception(() => ((IModel)vk).ForwardBatch(
+                    [
+                        new SequenceForwardRequest { TokenIds = Fx.Prompt, Positions = pos, KvCache = null!, SsmState = s0, Adapter = b },
+                        new SequenceForwardRequest { TokenIds = next, Positions = nextPos, KvCache = null!, SsmState = s1, Adapter = b },
+                    ], -1));
+                    Assert.False(LoraOwnership.Get(s0).Bound, "request 0 ran although the batch was refused");
+                    break;
+                }
+        }
+        vk.LoraOwnerMutant = NemotronHLora.OwnerMutant.None;
+        _output.WriteLine($"{scenario}: {(ex is null ? "ran" : ex.GetType().Name + ": " + ex.Message)}");
+        if (mutant) Assert.Null(ex);
+        else Assert.IsType<LoraStateConflictException>(ex);
+    }
     private static unsafe float[] Last(ITensor t, int v) => new ReadOnlySpan<float>((float*)t.DataPointer + (long)(t.Shape[0] - 1) * v, v).ToArray();
 }
