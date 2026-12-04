@@ -484,18 +484,9 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
         Span<int> bucketSlots = _s.MoeBucketSlots.AsSpan(0, total);
         Span<int> unique = _s.MoeUniqueExperts.AsSpan(0, E);
 
-        // Router LoRA (#2210): delta = (alpha / rank) * (x B) A on the F32 router input, added to the raw logits inside Route (before the selection bias, sigmoid and top-k).
-        float[]? routerDelta = null;
-        if (_activeAdapter is { } ad && ad.GetLayerWeights(layer, Lfm2Lora.Router) is not null && LoraMut != LoraMutantCpu.SkipRouter)
-        {
-            routerDelta = System.Buffers.ArrayPool<float>.Shared.Rent(T * E);
-            Array.Clear(routerDelta, 0, T * E);
-            fixed (float* dp = routerDelta) LoraProjection.Apply(ad, layer, Lfm2Lora.Router, normOut, dp, T, H, E, _threadPool);
-        }
-        int uniqueCount;
-        try
-        {
-        uniqueCount = MoeSwiGluMlp.Route(
+        // Router LoRA (#2210): the shared MoE router hook (#2131) adds (alpha / rank) * (x B) A to the raw logits inside Route, before the selection bias, sigmoid and top-k.
+        ILoraAdapter? routerAdapter = _activeAdapter is { } ad && ad.GetLayerWeights(layer, Lfm2Lora.Router) is not null && LoraMut != LoraMutantCpu.SkipRouter ? ad : null;
+        int uniqueCount = MoeSwiGluMlp.Route(
             hidden: new ReadOnlySpan<float>(normOut, T * H), gateWeights: moe.Gate,
             assignExpert: assignExpert, assignWeight: assignWeight,
             bucketCursors: cursors, bucketTokens: bucketTokens, bucketSlots: bucketSlots, uniqueExperts: unique,
@@ -504,9 +495,7 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
             sigmoidGating: moe.SigmoidGating,
             selectionBias: moe.SelectionBias is null ? default : moe.SelectionBias.AsSpan(),
             weightsScale: moe.WeightsScale,
-            routerLogitsDelta: routerDelta is null ? default : routerDelta.AsSpan(0, T * E));
-        }
-        finally { if (routerDelta is not null) System.Buffers.ArrayPool<float>.Shared.Return(routerDelta); }
+            loraAdapter: routerAdapter, loraLayer: layer, routerLora: routerAdapter is not null);
 
         if (TensorDump.Enabled)
         {

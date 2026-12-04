@@ -430,6 +430,7 @@ public sealed class VulkanDevice : IDisposable
     /// </summary>
     public static bool IsAvailable()
     {
+        VulkanTestGate.Check(); // #2190: before the try, which would swallow the guard's exception
         try
         {
             string lib = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
@@ -633,6 +634,7 @@ public sealed class VulkanDevice : IDisposable
 
     private static VulkanDevice CreateCore(int? forcedIndex)
     {
+        VulkanTestGate.Check(); // #2190
         VulkanLibraryResolver.Register();
 
         // #369: the whole instance→device sequence runs under the
@@ -1820,6 +1822,9 @@ public sealed class VulkanDevice : IDisposable
         // AllocateInternal added to the per-heap accounting.
         private readonly uint _heapIndex;
         private readonly long _allocatedBytes;
+
+        /// <summary>Bytes this buffer added to the device's live-byte accounting (<c>VkMemoryRequirements.size</c>); 0 for a sub-buffer of a slab or an imported host range.</summary>
+        internal long AllocatedBytes => _allocatedBytes;
 
         // Sub-allocation (#1174): a buffer bound into another buffer's memory (a VulkanWeightArena slab)
         // releases its slab reference instead of freeing memory; a slab frees its memory when the last

@@ -1,3 +1,4 @@
+using DotLLM.Core.Configuration;
 using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
@@ -139,6 +140,41 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
         Assert.True(MaxDiff(expected, runtime) < Tol(expected));
     }
 
+    /// <summary>F16 factor bytes of <paramref name="ad"/>: <c>2 * rank * (in + out)</c> per adapted (layer, site).</summary>
+    private static long F16FactorBytes(LoraAdapter ad)
+        => SiteTable.Sum(s => s.Layers.Count(l => ad.GetLayerWeights(l, s.Proj) is not null) * 2L * ad.Rank * (s.In + s.Out));
+
+    /// <summary>
+    /// Footprint protocol on the Q8_0-base model (the #2198 fix: reading the model bytes before the first forward measured lazily grown scratch, not expansion): a base forward and a
+    /// warm-up adapter forward (same rank and rows, so the delta kernels and the stage-1 tmp exist), then the measured adapter forward. Asserts the model's weight and scratch bytes and
+    /// the resident projection types do not move and the factors are F16; returns the device live-byte growth over the measured forward and the factors' allocated bytes.
+    /// </summary>
+    private (float[] Base, float[] Adapted, long Growth, long FactorAllocated) Q8Footprint(VulkanLfm3TransformerModel vk, LoraAdapter ad, string label)
+    {
+        vk.ResetSequenceState();
+        float[] vkBase = Rows(((IModel)vk).Forward(Prompt, PromptPos, -1, null, null));
+        var warm = MakeAdapter(ad.Rank, 1f, OnlySite(Lfm3LoraSites.QProj), seed: 5);
+        Rows(((IModel)vk).Forward(Prompt, PromptPos, -1, null, warm));
+        long weights0 = vk.DeviceWeightBytes, model0 = vk.ComputeMemoryBytes, live0 = vk.DeviceForTest.TotalLiveBytes();
+        var types0 = vk.ProjectionStorageTypes;
+        float[] vkAd = Rows(((IModel)vk).Forward(Prompt, PromptPos, -1, null, ad));
+        long growth = vk.DeviceForTest.TotalLiveBytes() - live0;
+        output.WriteLine($"{label}: projection storage {string.Join(",", types0.SelectMany(t => t).Where(t => t is not null).Distinct())}; weight bytes {weights0} -> {vk.DeviceWeightBytes}; "
+            + $"model bytes {model0} -> {vk.ComputeMemoryBytes}; device live growth over the adapter forward {growth} B; adapter factors {vk.LastLoraDeviceBytes} B requested "
+            + $"(F16 expected {F16FactorBytes(ad)}), {vk.LastLoraAllocatedBytes} B allocated");
+        Assert.Equal(weights0, vk.DeviceWeightBytes);
+        Assert.Equal(model0, vk.ComputeMemoryBytes);
+        Assert.Equal(types0.SelectMany(t => t), vk.ProjectionStorageTypes.SelectMany(t => t));
+        Assert.All(types0.SelectMany(t => t).Where(t => t is not null), t => Assert.True(t == QuantizationType.Q8_0, $"a Q8_0 projection is resident as {t}"));
+        Assert.Equal(F16FactorBytes(ad), vk.LastLoraDeviceBytes);   // the factors themselves are F16, never widened
+        return (vkBase, vkAd, growth, vk.LastLoraAllocatedBytes);
+    }
+
+    /// <summary>
+    /// Q8_0 base projections plus a delta (no merged oracle for packed weights). Footprint: over the adapter forward the device gains exactly the adapter's own F16 factor buffers (no
+    /// widened copy of a packed projection, no new scratch); a second forward allocates nothing. Effect: adapted minus base per backend against the CPU model, bound twice the measured
+    /// base vulkan-vs-cpu distance + 1e-3 (the effect difference is the difference of two such distances), required below a tenth of the effect.
+    /// </summary>
     [SkippableFact]
     public void QuantizedBase_AdapterEffectMatchesTheCpuModel_WithoutExpandingWeights()
     {
@@ -149,20 +185,34 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
         var gguf = GgufFile.Open(path); _owned.Add(gguf);
         var cpu = Lfm3TransformerModel.LoadFromGguf(gguf, Lfm3LoraTests.Config); _owned.Add(cpu);
         var ad = MakeAdapter(4, 6f, (_, _) => true);
-        long before = vk.ComputeMemoryBytes;
-        vk.ResetSequenceState();
-        float[] vkBase = Rows(((IModel)vk).Forward(Prompt, PromptPos, -1, null, null));
-        vk.ResetSequenceState();
-        float[] vkAd = Rows(((IModel)vk).Forward(Prompt, PromptPos, -1, null, ad));
+        var (vkBase, vkAd, growth, factorAllocated) = Q8Footprint(vk, ad, "Q8_0 base");
+        Assert.Equal(factorAllocated, growth);
+
         float[] cpuBase = Rows(((IModel)cpu).Forward(Prompt, PromptPos, -1, null, null)); cpu.ResetSequenceState();
         float[] cpuAd = Rows(((IModel)cpu).Forward(Prompt, PromptPos, -1, null, ad));
         float[] vkEffect = vkAd.Zip(vkBase, (a, b) => a - b).ToArray(), cpuEffect = cpuAd.Zip(cpuBase, (a, b) => a - b).ToArray();
-        float err = MaxDiff(vkEffect, cpuEffect);
-        output.WriteLine($"Q8_0 base: effect scale {MaxAbs(cpuEffect):E3}, vulkan-vs-cpu effect error {err:E3}, base vulkan-vs-cpu {MaxDiff(vkBase, cpuBase):E3}; model bytes {before} -> {vk.ComputeMemoryBytes}");
-        Assert.True(MaxAbs(cpuEffect) > 1e-2f);
-        Assert.True(err < 0.03f * MaxAbs(cpuEffect) + 1e-3f, $"effect error {err:E3} vs scale {MaxAbs(cpuEffect):E3}");
-        // The adapter path never widens the packed weights: the model's own weight / scratch footprint does not move (factors and tmp are the host's, counted apart).
-        Assert.Equal(before, vk.ComputeMemoryBytes);
+        float err = MaxDiff(vkEffect, cpuEffect), effect = MaxAbs(cpuEffect);
+        float baseDist = MaxDiff(vkBase, cpuBase), bound = 2 * baseDist + 1e-3f;
+        output.WriteLine($"Q8_0 base: effect scale {effect:E3}, vulkan-vs-cpu effect error {err:E3}, bound {bound:E3} (= 2 x base vulkan-vs-cpu {baseDist:E3} + 1e-3); adapted vulkan-vs-cpu {MaxDiff(vkAd, cpuAd):E3}");
+        Assert.True(bound < 0.1f * effect, $"bound {bound:E3} is not below a tenth of the effect {effect:E3}: the arm could not see a dropped adapter");
+        Assert.True(err < bound, $"effect error {err:E3} vs bound {bound:E3}");
+
+        long live1 = vk.DeviceForTest.TotalLiveBytes();
+        Rows(((IModel)vk).Forward(Prompt, PromptPos, -1, null, ad));
+        Assert.Equal(live1, vk.DeviceForTest.TotalLiveBytes());   // steady state: a second adapter forward allocates nothing
+    }
+
+    /// <summary>The footprint check can fail: a mutant that keeps a widened F16 copy of each adapted base projection is caught.</summary>
+    [SkippableFact]
+    public void QuantizedBaseFootprint_ExpansionMutantIsDetected()
+    {
+        var vk = Load("q8-mut.gguf", q8: true);
+        var ad = MakeAdapter(4, 6f, (_, _) => true);
+        vk.LoraMut = VulkanLfm3TransformerModel.LoraMutantVk.ExpandBase;
+        var (_, _, growth, factorAllocated) = Q8Footprint(vk, ad, "Q8_0 ExpandBase mutant");
+        long widened = SiteTable.Sum(s => (long)s.Layers.Length * s.In * s.Out * sizeof(ushort));
+        output.WriteLine($"ExpandBase: growth {growth} B vs factors {factorAllocated} B (excess {growth - factorAllocated} B; F16 copies of the projections {widened} B)");
+        Assert.True(growth - factorAllocated >= widened, $"the expansion was not visible in the live bytes: excess {growth - factorAllocated} B");
     }
 
     [SkippableFact]

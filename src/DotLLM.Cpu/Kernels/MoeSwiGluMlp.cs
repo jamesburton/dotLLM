@@ -82,6 +82,7 @@ public static unsafe partial class MoeSwiGluMlp
     /// (SiLU). Gemma 4 MoE experts use GeGLU; Mixtral / Qwen-MoE / DeepSeek use
     /// SwiGLU (the default). Shape-identical — only the gate non-linearity differs.
     /// </param>
+    /// <param name="routerLora">Opt in to router LoRA (#2143): <c>mlp.gate</c> of <paramref name="loraLayer"/> joins the raw router logits before the bias, softmax and top-k, so it can change the selected experts.</param>
     [SkipLocalsInit]
     public static void Execute(
         ReadOnlySpan<float> hidden,
@@ -97,7 +98,8 @@ public static unsafe partial class MoeSwiGluMlp
         int seqLen,
         ILoraAdapter? loraAdapter = null,
         int loraLayer = -1,
-        bool useGeGLU = false)
+        bool useGeGLU = false,
+        bool routerLora = false)
     {
         // Default overload keeps the Mixtral contract: always renormalise top-k,
         // no shared expert. Qwen-MoE / DeepSeek callers go through
@@ -110,7 +112,7 @@ public static unsafe partial class MoeSwiGluMlp
             sharedUpProj: ReadOnlySpan<nint>.Empty,
             sharedDownProj: ReadOnlySpan<nint>.Empty,
             sharedIntermediateSize: 0, sharedExpertGate: default,
-            loraAdapter, loraLayer, useGeGLU);
+            loraAdapter, loraLayer, useGeGLU, routerLora, sharedLora: false);
     }
 
     /// <summary>
@@ -155,10 +157,12 @@ public static unsafe partial class MoeSwiGluMlp
     /// <param name="useGeGLU">
     /// When <c>true</c>, routed AND shared experts apply GeGLU
     /// (<see cref="FusedOps.GeGLUTanh"/>) instead of SwiGLU. See the
-    /// <see cref="Execute(ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{nint}, ReadOnlySpan{nint}, ReadOnlySpan{nint}, Span{float}, int, int, int, int, int, ILoraAdapter, int, bool)"/>
+    /// <see cref="Execute(ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{nint}, ReadOnlySpan{nint}, ReadOnlySpan{nint}, Span{float}, int, int, int, int, int, ILoraAdapter, int, bool, bool)"/>
     /// overload's remarks. Gemma 4 sets this true; all current shared-expert
     /// architectures (Qwen-MoE / DeepSeek) leave it false.
     /// </param>
+    /// <param name="routerLora">Opt in to router LoRA (#2143): <c>mlp.gate</c> of <paramref name="loraLayer"/> joins the raw router logits before the bias, softmax and top-k, so it can change the selected experts.</param>
+    /// <param name="sharedLora">Opt in to shared-expert LoRA (#2143): <c>mlp.shared_expert.{gate,up,down}_proj</c> and <c>mlp.shared_expert_gate</c> (before the sigmoid). Requires exactly one shared expert.</param>
     [SkipLocalsInit]
     public static void ExecuteWithSharedExpert(
         ReadOnlySpan<float> hidden,
@@ -180,7 +184,9 @@ public static unsafe partial class MoeSwiGluMlp
         ReadOnlySpan<float> sharedExpertGate,
         ILoraAdapter? loraAdapter = null,
         int loraLayer = -1,
-        bool useGeGLU = false)
+        bool useGeGLU = false,
+        bool routerLora = false,
+        bool sharedLora = false)
     {
         ExecuteCoreGrouped(
             hidden, gateWeights, expertsW1, expertsW2, expertsW3, output,
@@ -188,7 +194,7 @@ public static unsafe partial class MoeSwiGluMlp
             normTopKProb,
             sharedGateProj, sharedUpProj, sharedDownProj,
             sharedIntermediateSize, sharedExpertGate,
-            loraAdapter, loraLayer, useGeGLU);
+            loraAdapter, loraLayer, useGeGLU, routerLora, sharedLora);
     }
 
     /// <summary>
@@ -238,7 +244,9 @@ public static unsafe partial class MoeSwiGluMlp
     /// (no F32 copy of the router is made). When non-zero it replaces <paramref name="gateWeights"/>, which may then be empty; everything after the
     /// logits (softmax, top-k, buckets) is shared with the F32 path. 0 (the default) = use <paramref name="gateWeights"/>.
     /// </param>
-    /// <param name="routerLogitsDelta">Router LoRA (#2210): <c>[seqLen, numExperts]</c> logits delta added to the raw router logits before the bias, sigmoid / softmax and top-k (empty = none).</param>
+    /// <param name="loraAdapter">Optional active LoRA adapter; with <paramref name="routerLora"/> its <c>mlp.gate</c> entry of <paramref name="loraLayer"/> is added to the router logits (#2131).</param>
+    /// <param name="loraLayer">Layer index used to resolve the router adapter entry.</param>
+    /// <param name="routerLora">Opt in to router LoRA: the delta joins the raw logits before the router bias, softmax and top-k (llama.cpp <c>build_lora_mm</c> on <c>gate_inp</c>), so it can change the selected experts. Off by default: only hosts that validate the site opt in.</param>
     /// <returns>Number of unique experts actually used (the valid prefix length of <paramref name="uniqueExperts"/>).</returns>
     public static int Route(
         ReadOnlySpan<float> hidden,
@@ -259,11 +267,9 @@ public static unsafe partial class MoeSwiGluMlp
         ComputeThreadPool? pool = null,
         float blockCoresetTopP = 0f,
         nint gateWeightsBf16 = 0,
-        ReadOnlySpan<float> routerLogitsDelta = default)
+        ILoraAdapter? loraAdapter = null, int loraLayer = -1, bool routerLora = false)
     {
         if (numExperts <= 0) throw new ArgumentOutOfRangeException(nameof(numExperts));
-        if (!routerLogitsDelta.IsEmpty && routerLogitsDelta.Length < (long)seqLen * numExperts)
-            throw new ArgumentException("routerLogitsDelta too small", nameof(routerLogitsDelta));
         if (gateWeightsBf16 == 0 && gateWeights.Length < (long)numExperts * hiddenSize)
             throw new ArgumentException("gateWeights too small", nameof(gateWeights));
         if (numExpertsPerTok <= 0 || numExpertsPerTok > numExperts)
@@ -323,9 +329,12 @@ public static unsafe partial class MoeSwiGluMlp
                 }
             }
 
-            // ── 1a) Router LoRA (#2210): the adapter's logits delta joins the raw logits BEFORE the bias, the sigmoid / softmax and the top-k (llama.cpp order), so it can change the selection.
-            if (!routerLogitsDelta.IsEmpty)
-                System.Numerics.Tensors.TensorPrimitives.Add(gateLogitsBuf.AsSpan(0, seqLen * numExperts), routerLogitsDelta.Slice(0, seqLen * numExperts), gateLogitsBuf.AsSpan(0, seqLen * numExperts));
+            // ── 1a) Router LoRA (#2131): llama.cpp build_moe_ffn computes gate_inp with build_lora_mm, so the delta joins the raw logits BEFORE the router bias, the coreset, softmax and top-k
+            //        (an adapter can therefore change which experts are selected). Opt-in per host (routerLora), like sharedLora.
+            if (routerLora && loraAdapter is not null)
+                fixed (float* hiddenPtr = hidden)
+                fixed (float* logitsAllPtr = gateLogitsBuf)
+                    ApplyLoraDelta(loraAdapter, loraLayer, RouterSite, hiddenPtr, logitsAllPtr, seqLen, hiddenSize, numExperts);
 
             // ── 1b) Clover block expert coreset (preview forwards only, #1828) ──
             if (blockCoresetTopP > 0f)
@@ -346,6 +355,8 @@ public static unsafe partial class MoeSwiGluMlp
                     for (int e = 0; e < numExperts; e++)
                         logitsSpan[e] += gateBias[e];
                 }
+
+                MoeRoutingProbe.LogitsSink?.Record(MoeRoutingProbe.Layer, t, numExpertsPerTok, logitsSpan);   // test tap: the logits the selection is made on
 
                 if (sigmoidGating)
                 {
@@ -766,6 +777,15 @@ public static unsafe partial class MoeSwiGluMlp
                         }
                     }
 
+                    // #2131: the shared-expert gate vector's LoRA delta (hidden -> 1) joins the gate LOGIT, before the sigmoid.
+                    float[]? gateDeltaBuf = null;
+                    if (hasSharedGate && sharedLora && loraAdapter is not null && loraLayer >= 0 && loraAdapter.GetLayerWeights(loraLayer, SharedExpertGateVectorSite) is not null)
+                    {
+                        gateDeltaBuf = ArrayPool<float>.Shared.Rent(seqLen);
+                        Array.Clear(gateDeltaBuf, 0, seqLen);
+                        fixed (float* gd = gateDeltaBuf)
+                            ApplyLoraDelta(loraAdapter, loraLayer, SharedExpertGateVectorSite, hiddenPtr, gd, seqLen, hiddenSize, 1);
+                    }
                     for (int t = 0; t < seqLen; t++)
                     {
                         float scale = 1.0f;
@@ -775,10 +795,12 @@ public static unsafe partial class MoeSwiGluMlp
                             float logit = 0f;
                             for (int j = 0; j < hiddenSize; j++)
                                 logit += sharedGatePtr[j] * x[j];
+                            if (gateDeltaBuf is not null) logit += gateDeltaBuf[t];
                             scale = 1.0f / (1.0f + PortableMath.Exp(-logit));
                         }
                         sharedScaleBuf![t] = scale;
                     }
+                    if (gateDeltaBuf is not null) ArrayPool<float>.Shared.Return(gateDeltaBuf);
                 }
             }
 
@@ -1446,7 +1468,9 @@ public static unsafe partial class MoeSwiGluMlp
         ReadOnlySpan<float> sharedExpertGate,
         ILoraAdapter? loraAdapter,
         int loraLayer,
-        bool useGeGLU = false)
+        bool useGeGLU = false,
+        bool routerLora = false,
+        bool sharedLora = false)
     {
         if (numExperts <= 0) throw new ArgumentOutOfRangeException(nameof(numExperts));
         if (numExpertsPerTok <= 0 || numExpertsPerTok > numExperts)
@@ -1483,7 +1507,8 @@ public static unsafe partial class MoeSwiGluMlp
                 bucketSlotsBuf.AsSpan(0, totalAssignments),
                 uniqueExpertsBuf.AsSpan(),
                 numExperts, numExpertsPerTok, hiddenSize, seqLen,
-                normTopKProb);
+                normTopKProb,
+                loraAdapter: loraAdapter, loraLayer: loraLayer, routerLora: routerLora);
 
             // Phase 2: per-expert SwiGLU + accumulation. F32 per-expert pointer array
             // is passed via the F32 override params; the strided base is unused for F32.
@@ -1505,7 +1530,8 @@ public static unsafe partial class MoeSwiGluMlp
                 sharedIntermediateSize, sharedExpertGate,
                 loraAdapter, loraLayer,
                 threadPool: null,
-                useGeGLU);
+                useGeGLU,
+                sharedLora: sharedLora);
         }
         finally
         {
@@ -1519,12 +1545,14 @@ public static unsafe partial class MoeSwiGluMlp
     }
 
     /// <summary>Adapter site names of the single shared expert (HF module names), applied when <c>sharedLora</c> is set (#2121).</summary>
+    internal const string RouterSite = "mlp.gate", SharedExpertGateVectorSite = "mlp.shared_expert_gate";
+
     internal const string SharedGateSite = "mlp.shared_expert.gate_proj", SharedUpSite = "mlp.shared_expert.up_proj", SharedDownSite = "mlp.shared_expert.down_proj";
 
     private static string ExpertProjectionName(int expert, string projection)
         => $"mlp.experts.{expert}.{projection}";
 
-    private static void ApplyLoraDelta(
+    internal static void ApplyLoraDelta(
         ILoraAdapter? adapter,
         int layer,
         string projection,

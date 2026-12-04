@@ -466,10 +466,13 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
         _activeState = activeState;
         try
         {
-            return Run(tokenIds, positions, deviceId, kvCache);
+            var logits = Run(tokenIds, positions, deviceId, kvCache);
+            CollectProbes();
+            return logits;
         }
         finally
         {
+            DropProbes();
             _activeState = prev;
             _lora = prevLora;
         }
@@ -531,6 +534,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
 
             Fb(cmd);
             kern.Add.Record(cmd, st.Residual, st.NormOutput, st.HiddenState, T * H);
+            Probe(cmd, layer, "operator", st.HiddenState, (long)T * H);
             Fb(cmd);
             VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, st.HiddenState, st.Residual, 0, 0, hiddenBytes);
             Fb(cmd);
@@ -551,6 +555,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
 
             Fb(cmd);
             kern.Add.Record(cmd, st.Residual, st.NormOutput, st.HiddenState, T * H);
+            Probe(cmd, layer, "ffn", st.HiddenState, (long)T * H);
             cmd = Stage(cmd, "res_add");
 
             // Windows TDR: a single submission must finish within ~2 s. A 512-token prefill of the whole stack does not, so a multi-row
@@ -765,6 +770,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
             l.Moe?.Dispose();
         }
         _denseGate?.Dispose(); _denseUp?.Dispose(); _convProj?.Dispose(); _multiRowLogits?.Dispose();
+        DisposeLoraTestState();
         _host.Dispose();
         foreach (nint p in _ownedHost) NativeMemory.AlignedFree((void*)p);
         _ownedHost.Clear();

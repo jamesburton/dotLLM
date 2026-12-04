@@ -726,6 +726,7 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
             l.Gate?.Dispose(); l.Up?.Dispose(); l.Down?.Dispose();
         }
         _ffnGate?.Dispose(); _ffnUp?.Dispose(); _convProj?.Dispose(); _attnGate?.Dispose(); _multiRowLogits?.Dispose();
+        DisposeLoraTestState();
         _gateMul.Dispose();
         _gqaFlash?.Dispose();
         _host.Dispose();
