@@ -128,6 +128,8 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
     /// <summary>A derived bound is k times the measured base distance plus a floor; a bound this large or larger could not tell a mutant (~1.0) from the hook.</summary>
     private const double BoundK = 3.0, CpuFloor = 0.02, SameBackendFloor = 2e-3, MutantFloor = 0.6, BoundCeiling = 0.4;
     private const float EffectMin = 0.05f;
+    /// <summary>Base logits through two kernels over the same packed banks (MMVQ: Q8_1 activations; scalar: F32), relative to the logits' own magnitude: a wrong dequant is O(1).</summary>
+    private const double KernelAgree = 0.05;
 
     private double DerivedBound(string tag, double baseDistance, double floor)
     {
@@ -229,6 +231,9 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         if (routed is QuantizationType.Q4_0 or QuantizationType.Q4_1) Assert.Equal(LayerForwards * 3, vk.MoeIndexedLegacy4BitDispatchCount - q4S0);
 
         float[] deltaSlow = Sub(adaptedSlow, baseSlow);
+        // The scalar kernel itself (no adapter) must agree with the MMVQ kernel on the same packed banks: MMVQ's Q8_1 activations are the only difference.
+        double kernel = Rel($"{routed} base logits mmvq-vs-scalar (vs base magnitude)", baseFast, baseSlow, baseFast);
+        Assert.True(kernel < KernelAgree, $"the scalar indexed kernel's base logits differ from the MMVQ kernel's (median {kernel:E2})");
         Assert.True(Effect(deltaSlow) > EffectMin, $"the expert adapter barely moves the Vulkan logits ({Effect(deltaSlow):E2})");
         double sameBound = DerivedBound($"{routed} mmvq-vs-scalar", Rel($"{routed} base mmvq-vs-scalar", baseFast, baseSlow, deltaSlow), SameBackendFloor);
         double same = Rel($"{routed} delta mmvq-vs-scalar", Sub(adaptedFast, baseFast), deltaSlow, deltaSlow);
@@ -253,15 +258,20 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         int[] ids = FlintVulkanParityTests.Ids(Prefill + Decode);
         using var adapter = ExpertAdapter();
 
-        float[] refDelta;
+        float[] refDelta, refBase;
         using (var withMmvq = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv))
-            refDelta = Sub(VkRows(withMmvq, ids, adapter), VkRows(withMmvq, ids, null));
+        {
+            refBase = VkRows(withMmvq, ids, null);
+            refDelta = Sub(VkRows(withMmvq, ids, adapter), refBase);
+        }
 
         using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
         SkipUnlessPacked(vk, routed);
         vk.DropGenericMoeMmvqKernelsForTest();
         Assert.False(vk.GenericMoeMmvqAvailable);
         float[] baseRows = VkRows(vk, ids, null);   // no-adapter control: the bank runs without MMVQ (grouped or scalar prefill, scalar decode)
+        double kernel = Rel($"{routed} base logits no-mmvq-vs-mmvq model (vs base magnitude)", baseRows, refBase, refBase);
+        Assert.True(kernel < KernelAgree, $"without MMVQ the base logits differ from the MMVQ model's (median {kernel:E2})");
         long mmvq0 = vk.GenericMoeMmvqLayerCount, scalar0 = vk.GenericMoeScalarLayerCount, q40 = vk.MoeIndexedLegacy4BitDispatchCount;
         var hits = new Dictionary<string, int>();
         vk.LoraSiteHits = hits;
