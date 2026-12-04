@@ -25,7 +25,8 @@ namespace DotLLM.Tests.Unit.Vulkan;
 public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposable
 {
     private const float MergeTol = 1e-3f, EffectFrac = 0.01f, MutantFrac = 0.05f, EffectMin = 2e-3f, CpuAbs = 5e-3f, CpuRel = 1e-3f;
-    private const float RouterAmp = 0.6f, GateAmp = 0.6f;
+    private const float GateAmp = 0.6f;
+    internal static float RouterAmp => 0.6f * RouterScale;   // router logits scale with RouterScale, so the router adapter does too (the flip precondition keeps its meaning)
     private static readonly int[] Tok = [3, 1, 4, 2, 6, 9], Pos = [0, 1, 2, 3, 4, 5];
 
     private readonly string _scratch = Path.Combine(Path.GetTempPath(), $"dotllm-vkdensemoe-lora-{Guid.NewGuid():N}");
@@ -99,12 +100,66 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
         return all[^Fx.Vocab..];
     }
 
-    private Run Base(string spv, bool shared = true, bool norm = true, bool withKv = false, bool decode = false) => Gpu(Fx.Build(5, shared, norm), spv, null, withKv, decode);
-    private Run Merged(ILoraAdapter ad, string spv, bool shared = true, bool norm = true, bool withKv = false, bool decode = false) { var fx = Fx.Build(5, shared, norm); fx.Merge(ad); return Gpu(fx, spv, null, withKv, decode); }
+    private Run Base(string spv, bool shared = true, bool norm = true, bool withKv = false, bool decode = false) => Gpu(Mk(shared, norm), spv, null, withKv, decode);
+    private Run Merged(ILoraAdapter ad, string spv, bool shared = true, bool norm = true, bool withKv = false, bool decode = false) { var fx = Mk(shared, norm); fx.Merge(ad); return Gpu(fx, spv, null, withKv, decode); }
     private Run Adapted(ILoraAdapter ad, string spv, bool shared = true, bool norm = true, bool withKv = false, bool decode = false, Action<VulkanTransformerModel>? configure = null)
-        => Gpu(Fx.Build(5, shared, norm), spv, ad, withKv, decode, configure);
+        => Gpu(Mk(shared, norm), spv, ad, withKv, decode, configure);
 
-    private static float AmpOf(string site) => site == Fx.RouterSite ? RouterAmp : site == Fx.SharedGateVectorSite ? GateAmp : 0.3f;
+    /// <summary>Fixture seed and router scale, picked by the CPU scan in <c>VulkanDenseMoeFixtureMarginTests</c> (smallest router top-k gap over every scenario, base / adapter / merged, at least 0.1).</summary>
+    internal const int Seed = 5;
+    internal const float RouterScale = 2f;
+
+    /// <summary>The fixture every test of this class (and the CPU guard) uses.</summary>
+    internal static Fx Mk(bool shared = true, bool norm = true, int sharedExperts = 1) => Fx.Build(Seed, shared, norm, RouterScale, sharedExperts);
+
+    internal static float AmpOf(string site) => site == Fx.RouterSite ? RouterAmp : site == Fx.SharedGateVectorSite ? GateAmp : 0.3f;
+
+    /// <summary>The mutant cases: (mutant, site-or-prefix). A prefix ending in '.' adapts every site under it.</summary>
+    public static IEnumerable<object[]> MutantRows() =>
+    [
+        ["SkipRouting", "mlp.gate"], ["SkipRouting", "mlp.shared_expert_gate"], ["RouterAfterTopk", "mlp.gate"], ["SharedGateAfterSigmoid", "mlp.shared_expert_gate"],
+        ["WrongLayer", "mlp.gate"], ["WrongLayer", "mlp.shared_expert_gate"], ["WrongLayer", "mlp.shared_expert.up_proj"], ["SkipShared", "mlp.shared_expert.gate_proj"],
+        ["SharedDownAfterGate", "mlp.shared_expert.down_proj"], ["SwapSharedGateUp", "mlp.shared_expert.gate_proj"],
+        ["SkipExperts", "mlp.experts."], ["WrongExpert", "mlp.experts."], ["WrongLayer", "mlp.experts."],
+    ];
+
+    /// <summary>The adapter of a mutant case (rank 3, alpha 6, every layer).</summary>
+    internal static LoraAdapter MutantAdapter(string site)
+        => Fx.BuildAdapter("mut", Fx.AllSites(filter: p => p == site || (site.EndsWith('.') && p.StartsWith(site, StringComparison.Ordinal))), rank: 3, alpha: 6f, amplitude: site.EndsWith('.') ? 0.4f : AmpOf(site));
+
+    /// <summary>Every merged-oracle scenario of the router / shared / expert suites that the CPU guard measures: (name, adapter, shared, normTopK, decode, sharedExperts).</summary>
+    internal static IEnumerable<(string Name, Func<LoraAdapter> Make, bool Shared, bool Norm, bool Decode, int SharedExperts, bool CrossHost)> Scenarios()
+    {
+        foreach (var row in RoutingCases())
+        {
+            int l = (int)row[0]; string site = (string)row[1];
+            yield return ($"single {l} {site}", () => Fx.BuildAdapter($"r-{l}-{site}", [(l, site)], rank: 3, alpha: 6f, amplitude: AmpOf(site)), true, true, false, 1, false);
+        }
+        foreach (var (shared, norm) in new[] { (true, false), (false, true), (false, false) })
+            yield return ($"router shared={shared} norm={norm}", () => Fx.BuildAdapter("router", Fx.RouterSites(), rank: 2, alpha: 4f, amplitude: RouterAmp), shared, norm, false, 1, false);
+        yield return ("router flips", () => Fx.BuildAdapter("routers", Fx.RouterSites(), rank: 3, alpha: 6f, amplitude: RouterAmp), true, true, false, 1, false);
+        yield return ("sparse experts", () => Fx.BuildAdapter("experts", SparseExpertSites, rank: 3, alpha: 6f, amplitude: 0.4f), true, true, false, 1, false);
+        yield return ("all sites (also run CPU vs Vulkan)", () => Fx.BuildAdapter("all", Fx.AllSites(), rank: 2, alpha: 4f, amplitude: 0.12f), true, true, false, 1, true);
+        yield return ("all sites + kv decode", () => Fx.BuildAdapter("all", Fx.AllSites(), rank: 2, alpha: 4f, amplitude: 0.12f), true, true, true, 1, false);
+        foreach (string site in new[] { "mlp.gate", "mlp.shared_expert_gate", "mlp.shared_expert.down_proj" })
+            yield return ($"two layers {site}", () => Fx.BuildAdapter("a", [(0, site), (1, site)], 3, 6f, amplitude: 0.5f), true, true, false, 1, false);
+        foreach (bool indexed in new[] { false, true })
+            foreach (string site in new[] { Fx.FusedGate, Fx.FusedUp, Fx.FusedDown, "all" })
+            {
+                int n = indexed ? 2 : 1;
+                var sites = (site == "all" ? new[] { Fx.FusedGate, Fx.FusedUp, Fx.FusedDown } : [site]).SelectMany(p => Enumerable.Range(0, Fx.NumLayers).Where(l => site == "all" || l == 1).Select(l => (l, p))).ToList();
+                yield return ($"plural indexed={indexed} {site}", () => Fx.BuildAdapter("plural", sites, rank: 3, alpha: 6f, amplitude: 0.3f, sharedExperts: n), true, true, false, n, false);
+            }
+    }
+
+    /// <summary>Sparse, out-of-order expert sites; each named expert is routed to for >= 2 tokens of its layer at (<see cref="Seed"/>, <see cref="RouterScale"/>) (asserted by the CPU guard).</summary>
+    internal static readonly (int, string)[] SparseExpertSites =
+    [
+        (2, "mlp.experts.5.gate_proj"), (2, "mlp.experts.1.up_proj"), (2, "mlp.experts.4.down_proj"),
+        (0, "mlp.experts.5.down_proj"), (0, "mlp.experts.4.gate_proj"),
+        (3, "mlp.experts.0.up_proj"), (3, "mlp.experts.4.up_proj"), (3, "mlp.experts.4.down_proj"),
+        (1, "mlp.experts.1.gate_proj"),
+    ];
 
     public static IEnumerable<object[]> RoutingCases()
     {
@@ -148,7 +203,7 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
         using var adapter = Fx.BuildAdapter("router", Fx.RouterSites(), rank: 2, alpha: 4f, amplitude: RouterAmp);
         var merged = Merged(adapter, spv, shared, norm);
         float effect = MaxDiff(b.Logits, merged.Logits);
-        Assert.True(effect > EffectMin);
+        Assert.True(effect > EffectMin, $"the adapter barely moves the merged logits (effect {effect:E2} <= {EffectMin:E0}): the case is not live");
         var hooked = Adapted(adapter, spv, shared, norm);
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
         Assert.True(MaxDiff(merged.Logits, hooked.Logits) < MergeTol + EffectFrac * effect, $"shared={shared} norm={norm}: {MaxDiff(merged.Logits, hooked.Logits):E2}");
@@ -159,12 +214,7 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
     public void SparseOutOfOrderExpertSubsets_MatchMergedWeights()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
-        var sites = new List<(int, string)>
-        {
-            (2, "mlp.experts.4.gate_proj"), (2, "mlp.experts.1.up_proj"), (2, "mlp.experts.5.down_proj"),
-            (0, "mlp.experts.3.down_proj"), (0, "mlp.experts.0.gate_proj"),
-            (3, "mlp.experts.2.up_proj"), (3, "mlp.experts.4.up_proj"), (3, "mlp.experts.1.down_proj"),
-        };
+        var sites = SparseExpertSites;
         using var adapter = Fx.BuildAdapter("experts", sites, rank: 3, alpha: 6f, amplitude: 0.4f);
         var b = Base(spv); var merged = Merged(adapter, spv); var hooked = Adapted(adapter, spv);
         float effect = MaxDiff(b.Logits, merged.Logits);
@@ -204,7 +254,7 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
         using var adapter = Fx.BuildAdapter("all", Fx.AllSites(), rank: 2, alpha: 4f, amplitude: 0.12f);
         var b = Base(spv, withKv: withKv, decode: decode); var merged = Merged(adapter, spv, withKv: withKv, decode: decode); var hooked = Adapted(adapter, spv, withKv: withKv, decode: decode);
         float effect = MaxDiff(b.Logits, merged.Logits);
-        Assert.True(effect > EffectMin);
+        Assert.True(effect > EffectMin, $"the adapter barely moves the merged logits (effect {effect:E2} <= {EffectMin:E0}): the case is not live");
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
         Assert.True(MaxDiff(merged.Logits, hooked.Logits) < 3 * MergeTol + EffectFrac * effect, $"all-sites parity {MaxDiff(merged.Logits, hooked.Logits):E2} (effect {effect:E2})");
         foreach (string s in new[] { Fx.RouterSite, Fx.SharedGateVectorSite, "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj" })
@@ -217,8 +267,8 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var adapter = Fx.BuildAdapter("all", Fx.AllSites(), rank: 2, alpha: 4f, amplitude: 0.12f);
-        float[] cpu = Cpu(Fx.Build(5), adapter);
-        float[] cpuBase = Cpu(Fx.Build(5), null);
+        float[] cpu = Cpu(Mk(), adapter);
+        float[] cpuBase = Cpu(Mk(), null);
         Assert.True(MaxDiff(cpu, cpuBase) > EffectMin, "the adapter must visibly move the CPU result");
         float[] vk = Adapted(adapter, spv).Logits;
         float[] vkBase = Base(spv).Logits;
@@ -268,8 +318,8 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
         using var adapter = Fx.BuildAdapter("router", Fx.RouterSites(), rank: 3, alpha: 6f, amplitude: RouterAmp);
         var merged = Merged(adapter, spv);
         float effect = MaxDiff(merged.Logits, Base(spv).Logits);
-        Assert.True(effect > EffectMin);
-        var fx = Fx.Build(5);
+        Assert.True(effect > EffectMin, $"the adapter barely moves the merged logits (effect {effect:E2} <= {EffectMin:E0}): the case is not live");
+        var fx = Mk();
         string path = Path.Combine(_scratch, "batch.safetensors");
         fx.WriteTo(path);
         using var sf = SafetensorsFile.Open(path);
@@ -288,28 +338,16 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
 
     /// <summary>Each mutant must fail the merged oracle (so the tests above can fail), and the unmutated hook passes it first.</summary>
     [SkippableTheory]
-    [InlineData("SkipRouting", "mlp.gate")]
-    [InlineData("SkipRouting", "mlp.shared_expert_gate")]
-    [InlineData("RouterAfterTopk", "mlp.gate")]
-    [InlineData("SharedGateAfterSigmoid", "mlp.shared_expert_gate")]
-    [InlineData("WrongLayer", "mlp.gate")]
-    [InlineData("WrongLayer", "mlp.shared_expert_gate")]
-    [InlineData("WrongLayer", "mlp.shared_expert.up_proj")]
-    [InlineData("SkipShared", "mlp.shared_expert.gate_proj")]
-    [InlineData("SharedDownAfterGate", "mlp.shared_expert.down_proj")]
-    [InlineData("SwapSharedGateUp", "mlp.shared_expert.gate_proj")]
-    [InlineData("SkipExperts", "mlp.experts.")]
-    [InlineData("WrongExpert", "mlp.experts.")]
-    [InlineData("WrongLayer", "mlp.experts.")]
+    [MemberData(nameof(MutantRows))]
     public void Mutants_AreCaughtByTheMergedOracle(string mutantName, string site)
     {
         var mutant = Enum.Parse<VulkanTransformerModel.LoraMutantVk>(mutantName);
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
-        using var adapter = Fx.BuildAdapter("mut", Fx.AllSites(filter: p => p == site || (site.EndsWith('.') && p.StartsWith(site, StringComparison.Ordinal))), rank: 3, alpha: 6f, amplitude: site.EndsWith('.') ? 0.4f : AmpOf(site));
+        using var adapter = MutantAdapter(site);
         var b = Base(spv);
         var merged = Merged(adapter, spv);
         float effect = MaxDiff(b.Logits, merged.Logits);
-        Assert.True(effect > EffectMin);
+        Assert.True(effect > EffectMin, $"the adapter barely moves the merged logits (effect {effect:E2} <= {EffectMin:E0}): the case is not live");
         var good = Adapted(adapter, spv);
         Assert.True(MaxDiff(merged.Logits, good.Logits) < MergeTol + EffectFrac * effect, "the unmutated hook must pass first");
         var bad = Adapted(adapter, spv, configure: m => m.LoraMut = mutant);
@@ -336,13 +374,13 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
         string naming = indexed ? "indexed" : "fused";
         var sites = (site == "all" ? new[] { Fx.FusedGate, Fx.FusedUp, Fx.FusedDown } : [site]).SelectMany(p => Enumerable.Range(0, Fx.NumLayers).Where(l => site == "all" || l == 1).Select(l => (l, p))).ToList();
         using var adapter = Fx.BuildAdapter("plural", sites, rank: 3, alpha: 6f, amplitude: 0.3f, sharedExperts: n);
-        var b = Gpu(Fx.Build(5, sharedExperts: n), spv, null);
-        var fxm = Fx.Build(5, sharedExperts: n);
+        var b = Gpu(Mk(sharedExperts: n), spv, null);
+        var fxm = Mk(sharedExperts: n);
         fxm.Merge(adapter);
         var merged = Gpu(fxm, spv, null);
         float effect = MaxDiff(b.Logits, merged.Logits);
         Assert.True(effect > EffectMin, $"{naming} '{site}': the adapter barely moves the merged logits ({effect:E2})");
-        var hooked = Gpu(Fx.Build(5, sharedExperts: n), spv, adapter);
+        var hooked = Gpu(Mk(sharedExperts: n), spv, adapter);
         Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
         Assert.True(hooked.Hits.Keys.Any(k => k.StartsWith("mlp.shared_experts.", StringComparison.Ordinal)), "the plural hook never reached its site");
         float diff = MaxDiff(merged.Logits, hooked.Logits);
@@ -354,7 +392,7 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
     public void PluralAdmission_AcceptsTheFusedSites_AndRefusesWrongWidthOrNoSharedExpert()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
-        var fx = Fx.Build(5, sharedExperts: 2);
+        var fx = Mk(sharedExperts: 2);
         string path = Path.Combine(_scratch, "pl.safetensors");
         fx.WriteTo(path);
         using var sf = SafetensorsFile.Open(path);
@@ -366,7 +404,7 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
         var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(narrow));
         Assert.Contains("mlp.shared_experts.gate_proj", ex.Message, StringComparison.Ordinal);
 
-        var noShared = Fx.Build(5, shared: false);
+        var noShared = Mk(shared: false);
         string path2 = Path.Combine(_scratch, "pl2.safetensors");
         noShared.WriteTo(path2);
         using var sf2 = SafetensorsFile.Open(path2);
@@ -380,7 +418,7 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
     public void Admission_AcceptsTheSites_AndRefusesSitesTheModelDoesNotHave()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
-        var fx = Fx.Build(5);
+        var fx = Mk();
         string path = Path.Combine(_scratch, "adm.safetensors");
         fx.WriteTo(path);
         using var sf = SafetensorsFile.Open(path);
@@ -389,7 +427,7 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
         LoraAdmission.EnsureSupported(model, ok);
         model.RequireAdapterAcceptable(ok);
 
-        var noShared = Fx.Build(5, shared: false);
+        var noShared = Mk(shared: false);
         string path2 = Path.Combine(_scratch, "adm2.safetensors");
         noShared.WriteTo(path2);
         using var sf2 = SafetensorsFile.Open(path2);
