@@ -82,6 +82,13 @@ public interface ILoraAdapter : IDisposable
     /// </summary>
     /// <returns>The entries, or null.</returns>
     IReadOnlyList<(int Layer, string Proj, LoraRegion Region, LoraLayerWeights Weights)>? EnumerateWeights() => null;
+
+    /// <summary>
+    /// True when any site carries a DoRA magnitude vector (<see cref="LoraLayerWeights.MagnitudeHandle"/>). DoRA is not
+    /// additive: only a host that declares <c>IModel.SupportsDoraLora</c> may apply such an adapter; every other host,
+    /// uploader and composer refuses it by name (<see cref="LoraDora.RequireNone"/>).
+    /// </summary>
+    bool HasDora => false;
 }
 
 /// <summary>
@@ -126,6 +133,12 @@ public interface ILoraAdapter : IDisposable
 /// for both" — the legacy path. Set explicitly when storing A in a different
 /// dtype than B (e.g. Q8_0 B + F16 A).
 /// </param>
+/// <param name="MagnitudeHandle">
+/// DoRA (PEFT <c>use_dora=true</c>) learned magnitude vector <c>m</c>, <c>[OutputDim]</c> F32 in 64-byte-aligned native
+/// memory owned by the adapter (0 for plain LoRA). Read ONCE, when the adapter first meets a model, to form the
+/// per-output scale <c>g = m / ||W0 + s*B*A||</c>; no forward pass reads it. Load-time storage only
+/// (<c>OutputDim * 4</c> bytes per site), so the "no FP32 on hot paths" rule does not apply.
+/// </param>
 /// <param name="ATransposedHandle">
 /// Phase 4d.6 — optional cache of <see cref="AHandle"/> transposed to
 /// <c>[rank, OutputDim]</c> row-major F32 layout. When non-zero the
@@ -144,8 +157,15 @@ public readonly record struct LoraLayerWeights(
     int OutputDim,
     LoraWeightDType WeightDType = LoraWeightDType.F32,
     LoraWeightDType AWeightDType = LoraWeightDType.F32,
-    nint ATransposedHandle = 0)
+    nint ATransposedHandle = 0,
+    nint MagnitudeHandle = 0)
 {
+    /// <summary>
+    /// True when this site carries a DoRA magnitude vector (<see cref="MagnitudeHandle"/>). A host that does not apply
+    /// DoRA must refuse such an adapter, never run it as plain LoRA (see <see cref="LoraDora"/>).
+    /// </summary>
+    public bool HasMagnitude => MagnitudeHandle != 0;
+
     /// <summary>
     /// Effective A-buffer dtype. Encodes the "implicit symmetric" rule:
     /// when <see cref="AWeightDType"/> is F32 (the default) the actual
