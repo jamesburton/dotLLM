@@ -83,6 +83,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>Device bytes of the factors of the adapter last used (test / reporting seam).</summary>
     internal long LastLoraDeviceBytes { get; private set; }
 
+    /// <summary>Allocated device bytes of the factor buffers of the adapter last used (<see cref="VulkanLoraAdapter.DeviceAllocatedBytes"/>; test seam).</summary>
+    internal long LastLoraAllocatedBytes { get; private set; }
+
     /// <summary>Forwards (single-token decode) that would have been one fused command buffer but took the per-layer adapter-aware route instead (proof hook).</summary>
     internal long LoraFusedDecodeBypasses { get; private set; }
 
@@ -128,13 +131,31 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
             throw new LoraNotSupportedException("VulkanQwen3MoeHybridTransformerModel: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         if (tokenIds.Length == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
 
+        var vk = PrepareLoraAdapter(adapter, tokenIds.Length, LoraSiteContract);
+        _currentLora = vk;
+        _currentLoraSource = adapter;
+        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState: null); }
+        finally { _currentLora = null; _currentLoraSource = null; }
+    }
+
+    /// <summary>
+    /// Uploads (cached per adapter) the factors of <paramref name="adapter"/>, creates the delta kernel for their format, sizes the shared stage-1 tmp for <paramref name="rows"/> rows,
+    /// and drops every descriptor cache that could hold a stale set (a recycled buffer handle, or a different adapter). Shared by this model's own forward and by the layer-less host
+    /// users (<see cref="VulkanLfm2MoeTransformerModel"/>, #2167). Does not make the adapter active.
+    /// </summary>
+    /// <param name="adapter">The adapter to stage.</param>
+    /// <param name="rows">Rows of the forward about to run (sizes the stage-1 tmp).</param>
+    /// <param name="contract">The calling host's uploader site contract (#2215): this model's own <see cref="LoraSiteContract"/>, or the layer-less host user's.</param>
+    internal VulkanLoraAdapter PrepareLoraAdapter(ILoraAdapter adapter, int rows, VulkanLoraAdapter.SiteContract contract)
+    {
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
-        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), LoraSiteContract);
+        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), contract);
         LoraKernel(vk.Format);
         if (vk.PackedGroupCount > 0) _moeLoraPacked ??= MoeIndexedLoraDeltaW16Kernel.Create(_device, _kernels.SpvDir);
         LastLoraDeviceBytes = vk.DeviceBytes;
-        long neededBytes = (long)tokenIds.Length * vk.Rank * LoraTmpElemBytes(vk.Format);
+        LastLoraAllocatedBytes = vk.DeviceAllocatedBytes;
+        long neededBytes = (long)rows * vk.Rank * LoraTmpElemBytes(vk.Format);
         bool changed = _loraCache.Count != before;
         if (_loraTmp is null || _loraTmpBytes < neededBytes)
         {
@@ -149,10 +170,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         // checks it); the sets of a previous adapter are dead weight, so switching adapters starts from empty caches (~4 cached adapters used to overflow them).
         if (!ReferenceEquals(_loraCachesFor, adapter)) { InvalidateLoraCaches(); _loraCachesFor = adapter; }
         if (switched) LoraCacheSwitchResets++;
-        _currentLora = vk;
-        _currentLoraSource = adapter;
-        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState: null); }
-        finally { _currentLora = null; _currentLoraSource = null; }
+        return vk;
     }
 
     /// <summary>
