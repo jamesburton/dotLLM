@@ -235,7 +235,12 @@ public sealed class CudaLfm3ParityTests
         double worst = 0;
         for (int r = 0; r < T; r++) worst = Math.Max(worst, Lfm3CudaEnv.Compare(whole[r], split[r]).RelL2);
         _out.WriteLine($"chunk {chunkRows} cached={cached}: worst relL2 {worst:E3}");
-        Assert.True(worst < 1e-4, $"chunk {chunkRows} (cached {cached}) diverges from the single-chunk forward: {worst:E3}");
+        // Bound derived from the F16 K/V step, not from F32 rounding: the stored K/V rows are F16, so ULP-level drift between two row-count classes of a cuBLAS kernel (~1e-7 to 1e-6, measured on the
+        // RTX 3060: row 0 of every projection differs by 2e-8 .. 1.1e-7 across row counts) flips an F16 rounding in a few elements, and each flip moves an element by one F16 step, a relative
+        // 2^-11 .. 2^-10 (4.9e-4 .. 9.8e-4) of that element. Logits move by at most about one step of the attention output, so the bound is 2^-10 = 9.8e-4. Measured 3.284e-4 (RTX 3060, 25d4441b).
+        // A real chunk-boundary error is O(1e-2 .. 1) (ChunkedForward_BoundaryMutants_AreCaught). Provisional until the stored-F16 tap shows exact one-ulp flips.
+        const double F16StepBound = 1.0 / 1024;
+        Assert.True(worst < F16StepBound, $"chunk {chunkRows} (cached {cached}) diverges from the single-chunk forward: {worst:E3} (bound {F16StepBound:E2})");
     }
 
     /// <summary>
@@ -318,10 +323,56 @@ public sealed class CudaLfm3ParityTests
             if (firstBad is not null && printed++ < 14) _out.WriteLine($"  {c5[i].Stage}: row 0, chunk 5 vs chunk 30 max rel diff {d:E3}; chunk 5 vs 13 {Diff(c5[i].Row0, c13[i].Row0):E3}; chunk 30 vs 60 {Diff(c30[i].Row0, c60[i].Row0):E3}");
         }
         _out.WriteLine($"first stage where row 0 differs (> 1e-6) between chunk 5 and chunk 30: {firstBad ?? "none"}");
+        // Stored F16 K/V rows (raw bit patterns): do the two runs differ by exactly one F16 ulp in some elements, and in how many?
+        int f16Stages = 0, f16Differing = 0, maxUlp = 0, total = 0;
+        for (int i = 0; i < c5.Count; i++)
+        {
+            if (!c5[i].Stage.EndsWith("_f16", StringComparison.Ordinal)) continue;
+            f16Stages++;
+            int diff = 0, mx = 0;
+            for (int e = 0; e < c5[i].Row0.Length; e++)
+            {
+                int d = Math.Abs((int)c5[i].Row0[e] - (int)c30[i].Row0[e]);
+                if (d != 0) { diff++; mx = Math.Max(mx, d); }
+            }
+            total += c5[i].Row0.Length; f16Differing += diff; maxUlp = Math.Max(maxUlp, mx);
+            if (diff > 0) _out.WriteLine($"  {c5[i].Stage}: {diff} of {c5[i].Row0.Length} stored F16 elements of row 0 differ between chunk 5 and chunk 30 (max raw-bit distance {mx} ulp)");
+        }
+        _out.WriteLine($"stored F16 K/V, row 0, {f16Stages} stages: {f16Differing} of {total} elements differ, max distance {maxUlp} ulp (an F16 rounding flip is exactly 1)");
         for (int i = 0; i < c5.Count; i++)
         {
             Assert.True(Diff(c5[i].Row0, c13[i].Row0) < 1e-6, $"{c5[i].Stage}: chunk 5 and 13 differ");
             Assert.True(Diff(c30[i].Row0, c60[i].Row0) < 1e-6, $"{c30[i].Stage}: chunk 30 and 60 differ");
+        }
+    }
+
+    /// <summary>
+    /// A real chunk-boundary defect must fail the chunked comparison by a wide margin (so the F16-step bound above cannot hide one): a lost conv carry-over (the state zeroed at every chunk start after
+    /// the first) and a K/V append misindexed by one row. Passes only when each mutant is caught.
+    /// </summary>
+    [SkippableFact]
+    public void ChunkedForward_BoundaryMutants_AreCaught()
+    {
+        Lfm3CudaEnv.SkipUnlessReady(out string ptx);
+        foreach (var mutant in new[] { CudaLfm3TransformerModel.Lfm3Mutant.DropConvCarry, CudaLfm3TransformerModel.Lfm3Mutant.KvOffByOne })
+        {
+            using var rig = new Lfm3CudaRig(Fixture(), ptx);
+            int T = 60;
+            var ids = Lfm3CudaEnv.Ids(T, rig.Config.VocabSize, seed: 23);
+            var pos = Enumerable.Range(0, T).ToArray();
+            float[][] Run(int rows)
+            {
+                rig.Cuda.ChunkRows = rows;
+                using var t = rig.Cuda.Forward(ids, pos, -1, rig.Cuda.CreateKvCache(128), lastTokenLogitsOnly: false);
+                return Enumerable.Range(0, T).Select(r => Lfm3CudaRig.Row(t, r)).ToArray();
+            }
+            var whole = Run(512);
+            double control = Lfm3LoraFixture.Worst(whole, Run(7)).RelL2;
+            rig.Cuda.Mutation = mutant;
+            double deviation = Lfm3LoraFixture.Worst(whole, Run(7)).RelL2;
+            rig.Cuda.Mutation = CudaLfm3TransformerModel.Lfm3Mutant.None;
+            _out.WriteLine($"mutant {mutant}: chunk 7 vs single chunk relL2 {deviation:E3} (correct host {control:E3}, bound {1.0 / 1024:E2})");
+            Assert.True(deviation > 10.0 / 1024, $"mutant {mutant} was NOT caught: {deviation:E3}");
         }
     }
 

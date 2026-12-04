@@ -123,6 +123,10 @@ public sealed unsafe partial class CudaLfm3TransformerModel : IModel
         GlobalRopeAsLocal,
         /// <summary>The sandwich post-norms are skipped.</summary>
         NoPostNorms,
+        /// <summary>The conv state is zeroed at the start of every chunk after the first (a lost chunk-boundary carry-over).</summary>
+        DropConvCarry,
+        /// <summary>K/V rows of every chunk after the first are stored one row too late (a KV append misindexed by one).</summary>
+        KvOffByOne,
     }
 
     /// <summary>Test seam, see <see cref="Lfm3Mutant"/>.</summary>
@@ -484,6 +488,7 @@ public sealed unsafe partial class CudaLfm3TransformerModel : IModel
             _kvLength = positions[0];
         }
 
+        if (Mutation == Lfm3Mutant.KvOffByOne && cache is null) throw new InvalidOperationException("The KvOffByOne mutant needs a KV handle (it would write past the uncached window).");
         int totalRows = lastOnly ? 1 : T;
         var result = UnmanagedTensor.Allocate(new TensorShape(totalRows, V), DType.Float32, deviceId);
         _activeLora = adapter;
@@ -507,6 +512,8 @@ public sealed unsafe partial class CudaLfm3TransformerModel : IModel
                 int rows = Math.Min(chunk, T - c0);
                 bool last = c0 + rows == T;
                 int headRows = lastOnly ? (last ? 1 : 0) : rows;
+                if (Mutation == Lfm3Mutant.DropConvCarry && c0 > 0)
+                    { _stream.Synchronize(); foreach (var cl in _layers) if (cl.IsConv) CudaDriverApi.cuMemsetD8_v2(cl.ConvState, 0, (nuint)((long)(_lCache - 1) * Config.HiddenSize * sizeof(float))).ThrowOnError(); }
                 ForwardChunk(ids.Slice(c0, rows), positions.Slice(c0, rows), rows, headRows, lastOnly ? 0 : c0, result, ukc ?? _kc, uvc ?? _vc);
             }
             _stream.Synchronize();
@@ -589,6 +596,18 @@ public sealed unsafe partial class CudaLfm3TransformerModel : IModel
         StageTap(stage, firstPosition, host);
     }
 
+    /// <summary>As <see cref="Tap"/> for stored F16 K/V rows: the raw 16-bit patterns, widened to float (exact), so a test can count differing elements and the ulp distance between two runs.</summary>
+    private void TapF16(string stage, int firstPosition, nint device, int elements)
+    {
+        if (StageTap is null) return;
+        _stream.Synchronize();
+        var raw = new ushort[elements];
+        fixed (ushort* p = raw) CudaDriverApi.cuMemcpyDtoH_v2((nint)p, device, (nuint)((long)elements * sizeof(ushort))).ThrowOnError();
+        var host = new float[elements];
+        for (int i = 0; i < elements; i++) host[i] = raw[i];
+        StageTap(stage, firstPosition, host);
+    }
+
     private void EmbedRows(ReadOnlySpan<int> ids, nint idDev, nint hidden, int R)
     {
         nint streamH = _stream.Handle;
@@ -630,9 +649,12 @@ public sealed unsafe partial class CudaLfm3TransformerModel : IModel
         nint stage = Scratch("kv_stage16", (long)R * kvE * sizeof(ushort));
         long rowBytes = (long)kvE * sizeof(ushort);
         _kernels.LaunchConvertF32ToF16(k, stage, R * kvE, streamH);
-        Copy(kc[slot] + (nint)(positions[0] * rowBytes), stage, R * rowBytes);
+        long kvRow = positions[0] + (Mutation == Lfm3Mutant.KvOffByOne && positions[0] > 0 ? 1 : 0);
+        Copy(kc[slot] + (nint)(kvRow * rowBytes), stage, R * rowBytes);
         _kernels.LaunchConvertF32ToF16(v, stage, R * kvE, streamH);
-        Copy(vc[slot] + (nint)(positions[0] * rowBytes), stage, R * rowBytes);
+        Copy(vc[slot] + (nint)(kvRow * rowBytes), stage, R * rowBytes);
+        TapF16($"L{layerIndex}.k_f16", positions[0], kc[slot] + (nint)(positions[0] * rowBytes), R * kvE);
+        TapF16($"L{layerIndex}.v_f16", positions[0], vc[slot] + (nint)(positions[0] * rowBytes), R * kvE);
 
         _lfm3.Attention(q, kc[slot], vc[slot], gate, posDev, attnOut, R, nh, nkv, hd, Mutation == Lfm3Mutant.SlidingAsGlobal ? 0 : l.Window, 1.0f / MathF.Sqrt(hd), streamH);
         Tap($"L{layerIndex}.attn_out", positions[0], attnOut, R * qE);
