@@ -160,6 +160,12 @@ public sealed unsafe class CudaNemotronHLoraTests : IDisposable
         using var zero = Fx.GridAdapter("z0", [(layer, proj)]);
         using var zeroScale = new LoraAdapter("z", Fx.Rank, 0f, ["x"]);
         foreach (var (l, p, _, w) in zero.EnumerateWeights()!) zeroScale.AddLayerWeights(l, p, new LoraLayerWeights(Copy(w.AHandle, (long)w.OutputDim * Fx.Rank), Copy(w.BHandle, (long)Fx.Rank * w.InputDim), w.InputDim, w.OutputDim));
+        // Both MoE layers on the host path in EVERY run: a zero-factor entry on the other MoE layer (delta exactly 0) makes NemLoraTargetsExperts true there too.
+        // Otherwise the other layer runs the device expert kernels (F32 activations) while the CPU Q8_0 reference quantizes them to int8, which alone is ~0.10 on
+        // these logits (NemotronHLoraGpuFixtureTests.ActivationTwins_*): the first runner saw exactly that as a 0.100 "base floor" on every layer-7 case.
+        int other = layer == Fx.MoeLayers[0] ? Fx.MoeLayers[1] : Fx.MoeLayers[0];
+        PadHostPath(ad, other);
+        PadHostPath(zeroScale, other);
         var mfx = NewFx();
         mfx.MergeInto(ad);
         var mcuda = Cuda(mfx);
@@ -168,7 +174,7 @@ public sealed unsafe class CudaNemotronHLoraTests : IDisposable
         long hostBefore = cuda.LoraHostExpertLayers;
         var b = RunCuda(cuda, zeroScale);
         var a = RunCuda(cuda, ad);
-        Assert.True(cuda.LoraHostExpertLayers >= hostBefore + 2, "the adapted expert layer did not take the host path");
+        Assert.True(cuda.LoraHostExpertLayers >= hostBefore + 4, "both MoE layers must take the host path in the base and adapted runs");
         var m = RunCuda(mcuda, zeroScale);   // merged weights, same host path
         float effect = Fx.MaxDiff(a.Logits, b.Logits, "effect"), err = Fx.MaxDiff(a.Logits, m.Logits, "merged");
         float[] cb = Fx.Run(cpu, null), ca = Fx.Run(cpu, ad);
@@ -180,8 +186,19 @@ public sealed unsafe class CudaNemotronHLoraTests : IDisposable
         AssertSameRouting(a.Routing, Fx.MoeLayers.Select(l => cr.Selected[l]).ToArray(), $"layer {layer} {proj}: CUDA vs CPU");
         Assert.True(err < 0.01f + 0.6f * effect, $"layer {layer} {proj}: CUDA expert LoRA vs grid-merged {err} (effect {effect}): the delta did not apply");
         Assert.True(floor < BaseVsCpu, $"FIXTURE BROKEN: base CUDA-vs-CPU {floor}");
-        float tol = 3f * floor + 0.02f + 0.05f * effect;   // the host expert code IS the CPU's; only the device parts around it differ
+        float tol = 3f * floor + 0.02f + 0.05f * effect;   // the host expert code IS the CPU's (int8 activations on both sides); only the device parts around it differ
         Assert.True(cross < tol, $"layer {layer} {proj}: CUDA expert LoRA effect differs from the CPU's by {cross} (tolerance {tol})");
+    }
+
+    /// <summary>Adds an all-zero expert entry (exactly zero delta) on MoE layer <paramref name="layer"/>, so that layer's experts run on the host path (the CPU Q8_0 code).</summary>
+    private static void PadHostPath(LoraAdapter ad, int layer)
+    {
+        string site = "mlp.experts.0.up_proj";
+        var (i, o) = Fx.Dims(layer, site);
+        nint a = LoraAdapter.AllocAligned((long)o * Fx.Rank), b = LoraAdapter.AllocAligned((long)Fx.Rank * i);
+        new Span<float>((void*)a, o * Fx.Rank).Clear();
+        new Span<float>((void*)b, Fx.Rank * i).Clear();
+        ad.AddLayerWeights(layer, site, new LoraLayerWeights(a, b, i, o));
     }
 
     private static nint Copy(nint src, long floats)
