@@ -189,8 +189,8 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
     /// </remarks>
     public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
     {
-        if (LoraWindows.IsAdmitted(adapter)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(HybridQwen3HybridDenseTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
+        if (LoraWindows.IsAdmitted(adapter)) return;   // the decode hot path: one table lookup
         LoraWindows.Admit(adapter, w =>
         {
             _headModel.ValidateHeadAdapter(w[0]);

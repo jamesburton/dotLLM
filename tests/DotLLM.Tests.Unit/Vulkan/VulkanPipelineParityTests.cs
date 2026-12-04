@@ -612,6 +612,46 @@ public sealed unsafe class VulkanPipelineParityTests
     }
 
     // ── Synthetic 4-layer dense fixture (mirrors HybridVulkanCudaParityTests.DenseFixture) ──
+    /// <summary>
+    /// A refused adapter leaves BOTH stages' KV untouched (#2152 review item 3): an adapter whose only bad entry is on a stage-1 layer (a wrong shape) is refused before
+    /// stage 0 runs (stage 0's own window is fine), typed, and the next base decode equals the single-device model's. Uploads and scratch for both stages are also prepared
+    /// before stage 0 runs, so an upload failure is in the same position.
+    /// </summary>
+    [SkippableFact]
+    public void PipelineModel_RefusedAdapter_LeavesBothStagesKvUntouched()
+    {
+        Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan loader/driver available.");
+        string? spvDir = FindSpvDir();
+        Skip.If(spvDir is null, "SPIR-V shader files not found; build with Vulkan SDK.");
+        int[] preIds = [3, 1, 4, 2]; int[] prePos = [0, 1, 2, 3];
+        int[] decIds = [5]; int[] decPos = [4];
+        using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
+        using var device = VulkanDevice.Create();
+        float[] fullDec;
+        using (var full = VulkanTransformerModel.BuildFromPrebuiltWeights(device, fixture.Config, fixture.Weights, spvDir!))
+        {
+            using var fkv = full.CreateKvCache(MaxSeqLen);
+            using (var _ = full.Forward(preIds, prePos, 0, fkv)) { }
+            using (ITensor t = full.Forward(decIds, decPos, 0, fkv)) fullDec = LastRow(t);
+        }
+
+        using var pipe = VulkanPipelineTransformerModel.BuildFromPrebuiltWeights(device, device, fixture.Config, fixture.Weights, 2, spvDir!);
+        using var kv = pipe.CreateKvCache(MaxSeqLen);
+        using (var _ = pipe.Forward(preIds, prePos, 0, kv)) { }
+        var pkv = (VulkanPipelineKvCache)kv;
+        int len0 = pkv.Stage0.CurrentLength, len1 = pkv.Stage1.CurrentLength;
+
+        using var bad = new DotLLM.Core.Lora.LoraAdapter("bad-stage1", 2, 4f, ["q_proj"]);
+        bad.AddLayerWeights(NumLayers - 1, "q_proj", new DotLLM.Core.Lora.LoraLayerWeights(
+            DotLLM.Core.Lora.LoraAdapter.AllocAligned(2L * 64), DotLLM.Core.Lora.LoraAdapter.AllocAligned(2L * (HiddenSize + 1)), HiddenSize + 1, 64));
+        Assert.Throws<DotLLM.Core.Lora.LoraNotSupportedException>(() => pipe.Forward(decIds, decPos, 0, kv, bad));
+        Assert.Equal(len0, pkv.Stage0.CurrentLength);   // stage 0 did not run
+        Assert.Equal(len1, pkv.Stage1.CurrentLength);
+
+        float[] pDec;
+        using (ITensor t = pipe.Forward(decIds, decPos, 0, kv)) pDec = LastRow(t);
+        Assert.True(MaxAbsDiff(fullDec, pDec) < 5e-3f, $"base decode after the refusal must equal the single-device model (max|diff| {MaxAbsDiff(fullDec, pDec):E3})");
+    }
     private sealed unsafe class DenseFixture : IDisposable
     {
         private readonly List<nint> _allocs = new();

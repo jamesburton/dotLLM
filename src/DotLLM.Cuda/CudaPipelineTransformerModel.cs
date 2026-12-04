@@ -261,8 +261,8 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
     /// <remarks>Read-only and cached per adapter (a decode step pays one table lookup): sites, shapes, region and rank on both stages' windows.</remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        if (LoraWindows.IsAdmitted(adapter)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaPipelineTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
+        if (LoraWindows.IsAdmitted(adapter)) return;   // the decode hot path: one table lookup
         LoraWindows.Admit(adapter, w =>
         {
             _stage0.ValidateAdapter(w[0]);

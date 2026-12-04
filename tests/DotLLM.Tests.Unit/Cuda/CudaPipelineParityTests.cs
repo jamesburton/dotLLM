@@ -287,8 +287,99 @@ public sealed unsafe class CudaPipelineParityTests
             bad.AddLayerWeights(layer, proj, new DotLLM.Core.Lora.LoraLayerWeights(
                 DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)2 * o), DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)2 * i), i, o));
             Assert.Throws<DotLLM.Core.Lora.LoraNotSupportedException>(() => pipe.Forward([3, 1], [0, 1], 0, kv, bad));
-            Assert.Equal(0, kv.CurrentLength);   // stage 0 never ran
+            Assert.Equal(0, ((CudaPipelineKvCache)kv).Stage0.CurrentLength);   // stage 0 never ran
+            Assert.Equal(0, kv.CurrentLength);
         }
+    }
+
+    /// <summary>
+    /// A refusal that only STAGING can see (#2152 review item 3): a Q8_0 factor (admission checks sites and shapes; the CUDA stager has no Q8_0 path) on a STAGE-1 layer
+    /// only. Both stages' factors are staged before stage 0 runs, so the refusal is typed (<see cref="DotLLM.Core.Lora.LoraNotSupportedException"/>, not a 500) and
+    /// neither stage's KV advances; the next base decode equals the single-device model's.
+    /// </summary>
+    [SkippableFact]
+    public void PipelineModel_AdapterRefusedAtStaging_LeavesBothStagesKvUntouched()
+    {
+        Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available.");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir is null, "PTX kernel files not found; build the CUDA native kernels.");
+        int[] preIds = [3, 1, 4, 2]; int[] prePos = [0, 1, 2, 3];
+        int[] decIds = [5]; int[] decPos = [4];
+        using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
+        float[] fullDec;
+        using (var full = CudaTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, 0, ptxDir!))
+        {
+            using var fkv = full.CreateKvCache(MaxSeqLen);
+            using (var _ = full.Forward(preIds, prePos, 0, fkv)) { }
+            using (ITensor t = full.Forward(decIds, decPos, 0, fkv)) fullDec = LastTokenLogits(t);
+        }
+
+        using var pipe = CudaPipelineTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, 2, 0, 0, ptxDir!);
+        using var kv = pipe.CreateKvCache(MaxSeqLen);
+        using (var _ = pipe.Forward(preIds, prePos, 0, kv)) { }
+        var pkv = (CudaPipelineKvCache)kv;
+        int len0 = pkv.Stage0.CurrentLength, len1 = pkv.Stage1.CurrentLength;
+
+        using var bad = new DotLLM.Core.Lora.LoraAdapter("q8-b", 2, 4f, ["q_proj"]);
+        int qOut = NumAttentionHeads * HeadDim;
+        bad.AddLayerWeights(NumLayers - 1, "q_proj", new DotLLM.Core.Lora.LoraLayerWeights(
+            DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)2 * qOut), DotLLM.Core.Lora.LoraAdapter.AllocAligned(64), HiddenSize, qOut,
+            WeightDType: DotLLM.Core.Lora.LoraWeightDType.Q8_0));
+        pipe.RequireAdapterAcceptable(bad);   // admission passes: only staging can refuse it
+        var ex = Assert.Throws<DotLLM.Core.Lora.LoraNotSupportedException>(() => pipe.Forward(decIds, decPos, 0, kv, bad));
+        _out.WriteLine($"refusal: {ex.Message}");
+        Assert.Equal(len0, pkv.Stage0.CurrentLength);   // stage 0 did not run
+        Assert.Equal(len1, pkv.Stage1.CurrentLength);
+
+        float[] pDec;
+        using (ITensor t = pipe.Forward(decIds, decPos, 0, kv)) pDec = LastTokenLogits(t);
+        AssertLogitsMatch(fullDec, pDec, "base-decode-after-refusal/split=2");
+    }
+
+    /// <summary>
+    /// A DIRECT CPU oracle for the window delta (#2152 review item 10): the single-device CUDA oracle above shares <c>CudaWindowLora.Apply</c>'s FP16 delta math with
+    /// <c>CudaTransformerModel</c>, so a bug in that shared code would pass it. Here the adapter's DELTA over each model's own base (pipeline vs the CPU
+    /// <see cref="TransformerModel"/>, F32 throughout) must agree within <c>0.1 x effect + 2 x AbsTol</c>; the substitution (a zero delta, i.e. a pipeline that dropped
+    /// the adapter) must FAIL the same bound. Uncalibrated on a GPU (the authoring box has none).
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(SplitPoints))]
+    public void PipelineModel_UnderAnAdapter_DeltaMatchesTheCpuModel(int splitAt)
+    {
+        Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available.");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir is null, "PTX kernel files not found; build the CUDA native kernels.");
+        int[] ids = [3, 1, 4, 2]; int[] pos = [0, 1, 2, 3];
+        using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
+        using var adapter = PipelineAdapter("a", 7);
+
+        float[] cpuBase, cpuA;
+        using (var cpu = TransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config))
+        {
+            cpuBase = CpuLastRow(cpu.Forward(ids, pos, -1), ids.Length);
+            cpuA = CpuLastRow(cpu.Forward(ids, pos, -1, null, adapter), ids.Length);
+        }
+        float[] pBase, pA;
+        using (var pipe = CudaPipelineTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, splitAt, 0, 0, ptxDir!))
+        {
+            using (ITensor t = pipe.Forward(ids, pos, 0, null)) pBase = LastTokenLogits(t);
+            using (ITensor t = pipe.Forward(ids, pos, 0, null, adapter)) pA = LastTokenLogits(t);
+        }
+        var dCpu = new float[VocabSize];
+        var dPipe = new float[VocabSize];
+        for (int i = 0; i < VocabSize; i++) { dCpu[i] = cpuA[i] - cpuBase[i]; dPipe[i] = pA[i] - pBase[i]; }
+        float effect = DenseSyntheticLoraAdapter.MaxAbsDiff(dCpu, new float[VocabSize]);
+        float bound = 0.1f * effect + 2 * AbsTol;
+        float diff = DenseSyntheticLoraAdapter.MaxAbsDiff(dCpu, dPipe);
+        _out.WriteLine($"[cpu-oracle split={splitAt}] adapter effect (cpu) {effect:E3}, delta max|diff| {diff:E3}, bound {bound:E3}");
+        Assert.True(effect > bound, $"substitution: a dropped adapter (zero delta, off by {effect:E3}) must fail the bound {bound:E3}; raise the adapter amplitude");
+        Assert.True(diff <= bound, $"pipeline adapter delta differs from the CPU model's by {diff:E3} > {bound:E3}");
+    }
+
+    private static float[] CpuLastRow(ITensor logits, int rows)
+    {
+        using (logits)
+            return new ReadOnlySpan<float>((void*)logits.DataPointer, rows * VocabSize).Slice((rows - 1) * VocabSize, VocabSize).ToArray();
     }
 
     // ── Runners ──────────────────────────────────────────────────────────────

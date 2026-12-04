@@ -456,6 +456,53 @@ public sealed unsafe class HybridVulkanCudaParityTests
     /// Mirrors <see cref="HybridTransformerModelSplitParityTests.DenseFixture"/>
     /// with an independent seed to verify the handoff under different weight distributions.
     /// </summary>
+    /// <summary>
+    /// A refusal only CUDA staging can see (#2152 review item 3): a Q8_0 factor (the CUDA stager has no Q8_0 path) on a CUDA-half layer only. Both halves' factors are
+    /// prepared before the Vulkan half runs, so the refusal is typed and NEITHER half's KV advances (the Vulkan half used to have written its KV before the CUDA half
+    /// staged); the next base decode equals pure CUDA. Split 2 (the bad layer is the last, on the CUDA half).
+    /// </summary>
+    [SkippableFact]
+    public void HybridVulkanCuda_AdapterRefusedAtCudaStaging_LeavesBothHalvesKvUntouched()
+    {
+        Skip.IfNot(IsBothAvailable(), "Both Vulkan and CUDA GPU must be available.");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir is null, "PTX files not found; build with CUDA Toolkit.");
+        string? spvDir = FindSpvDir();
+        Skip.If(spvDir is null, "SPIR-V shader files not found; build with Vulkan SDK.");
+        int[] preIds = [3, 1, 4, 2]; int[] prePos = [0, 1, 2, 3];
+        int[] decIds = [5]; int[] decPos = [4];
+        using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
+        float[] cudaDec;
+        using (var cuda = CudaTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, deviceId: 0, ptxDir: ptxDir!))
+        {
+            using var ckv = cuda.CreateKvCache(MaxSeqLen);
+            using (var _ = cuda.Forward(preIds, prePos, 0, ckv)) { }
+            using (ITensor t = cuda.Forward(decIds, decPos, 0, ckv)) cudaDec = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+        }
+
+        using var device = VulkanDevice.Create();
+        using var model = HybridVulkanCudaTransformerModel.BuildFromPrebuiltWeights(
+            fixture.Weights, fixture.Config, numVulkanLayers: 2, vulkanDevice: device, cudaDeviceId: 0, spvDir: spvDir!, ptxDir: ptxDir!);
+        using var kv = model.CreateKvCache(MaxSeqLen);
+        using (var _ = model.Forward(preIds, prePos, 0, kv)) { }
+        var hkv = (HybridVulkanCudaKvCache)kv;
+        int lenV = hkv.VulkanCache.CurrentLength, lenC = hkv.CudaCache.CurrentLength;
+
+        using var bad = new DotLLM.Core.Lora.LoraAdapter("q8-b", 2, 4f, ["q_proj"]);
+        int qOut = NumAttentionHeads * HeadDim;
+        bad.AddLayerWeights(NumLayers - 1, "q_proj", new DotLLM.Core.Lora.LoraLayerWeights(
+            DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)2 * qOut), DotLLM.Core.Lora.LoraAdapter.AllocAligned(64), HiddenSize, qOut,
+            WeightDType: DotLLM.Core.Lora.LoraWeightDType.Q8_0));
+        model.RequireAdapterAcceptable(bad);   // admission passes: only CUDA staging can refuse it
+        var ex = Assert.Throws<DotLLM.Core.Lora.LoraNotSupportedException>(() => model.Forward(decIds, decPos, 0, kv, bad));
+        _out.WriteLine($"refusal: {ex.Message}");
+        Assert.Equal(lenV, hkv.VulkanCache.CurrentLength);   // the Vulkan half did not run
+        Assert.Equal(lenC, hkv.CudaCache.CurrentLength);
+
+        float[] hDec;
+        using (ITensor t = model.Forward(decIds, decPos, 0, kv)) hDec = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+        AssertLogitsMatch(cudaDec, hDec, "base-decode-after-refusal/split=2");
+    }
     private sealed unsafe class DenseFixture : IDisposable
     {
         private readonly List<nint> _allocs = new();
