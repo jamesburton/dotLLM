@@ -41,6 +41,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         "CudaTransformerModel",
         "HybridTransformerModel",
         "Lfm2MoeTransformerModel",
+        "VulkanLfm2MoeTransformerModel",
         "Qwen3HybridDenseTransformerModel",
         "Qwen3MoeHybridTransformerModel",
         "Qwen4ExpTransformerModel",
@@ -469,6 +470,8 @@ public sealed class LoraNeverSilentlyDroppedTests
         SetField(model, "_mlaAbsorbed", absorbed);
         var kType = typeof(DotLLM.Vulkan.VulkanTransformerModel).GetField("_moeIndexedLoraDelta", BindingFlags.Instance | BindingFlags.NonPublic)!.FieldType;
         SetField(model, "_moeIndexedLoraDelta", RuntimeHelpers.GetUninitializedObject(kType));
+        var headType = typeof(DotLLM.Vulkan.VulkanTransformerModel).GetField("_mlaLoraHead", BindingFlags.Instance | BindingFlags.NonPublic)!.FieldType;
+        SetField(model, "_mlaLoraHead", RuntimeHelpers.GetUninitializedObject(headType));
         SetField(model, "<Config>k__BackingField", new ModelConfig
         {
             Architecture = DotLLM.Core.Configuration.Architecture.Llama, VocabSize = 8, HiddenSize = VkH, NumLayers = layers.Length, IntermediateSize = VkH,
@@ -508,24 +511,30 @@ public sealed class LoraNeverSilentlyDroppedTests
     }
 
     /// <summary>
-    /// Vulkan MLA layers: q_a / q_b / o (and kv_b on the expanded path) are applied; <c>kv_a_proj_with_mqa</c> is uploaded but has no hook (the CPU applies it), so it is
-    /// refused by name; on the absorbed path kv_b is never materialised, so it is refused at ADMISSION (it used to throw mid-forward).
+    /// Vulkan MLA layers (#2158): q_a / q_b / o, <c>kv_a_proj_with_mqa</c> (expanded split path and absorbed fused path) and <c>kv_b_proj</c> (expanded, and absorbed through
+    /// the absorbed product's inputs / outputs) are applied; a name with no site (q_proj on a factorised-Q layer, k_proj) is still refused by name, and so is a factor shape
+    /// that differs from the base projection, all at ADMISSION.
     /// </summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void VulkanDenseHost_MlaLayer_RefusesKvAProjAndAbsorbedKvB_AtAdmission(bool absorbed)
+    public void VulkanDenseHost_MlaLayer_AppliesKvAAndKvB_RefusesSitelessNamesAndWrongShapes_AtAdmission(bool absorbed)
     {
         var m = VulkanWithLayers(absorbed, ("mla", 4));
-        m.RequireAdapterAcceptable(VkAdapter((0, "q_a_proj", VkH, 4), (0, "q_b_proj", 4, VkH), (0, "o_proj", VkH, VkH)));
-        if (!absorbed) m.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH)));
+        m.RequireAdapterAcceptable(VkAdapter((0, "q_a_proj", VkH, 4), (0, "q_b_proj", 4, VkH), (0, "o_proj", VkH, VkH),
+            (0, "kv_a_proj_with_mqa", VkH, 10), (0, "kv_b_proj", 6, VkH)));
         var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(VkAdapter(
-            (0, "kv_a_proj_with_mqa", VkH, 10), (0, "q_proj", VkH, VkH), (0, "k_proj", VkH, VkH), (0, "kv_b_proj", 6, VkH))));
+            (0, "kv_a_proj_with_mqa", VkH, 9), (0, "q_proj", VkH, VkH), (0, "k_proj", VkH, VkH), (0, "kv_b_proj", 5, VkH))));
         Assert.Contains("layer 0 'kv_a_proj_with_mqa'", ex.Message);
         Assert.Contains("layer 0 'q_proj'", ex.Message);
         Assert.Contains("layer 0 'k_proj'", ex.Message);
-        Assert.Equal(absorbed, ex.Message.Contains("layer 0 'kv_b_proj'"));
-        Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(m, VkAdapter((0, "kv_a_proj_with_mqa", VkH, 10))));
+        Assert.Contains("layer 0 'kv_b_proj'", ex.Message);   // a wrong kv_b shape is refused on the expanded and the absorbed path alike (#2158)
+        Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(m, VkAdapter((0, "kv_a_proj_with_mqa", VkH, 9))));
+        // A build without the head kernel refuses the sites that need it instead of dropping them.
+        SetField(m, "_mlaLoraHead", null);
+        if (absorbed) m.RequireAdapterAcceptable(VkAdapter((0, "kv_a_proj_with_mqa", VkH, 10)));   // the fused absorbed kv_a uses the generic delta kernel
+        else Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(VkAdapter((0, "kv_a_proj_with_mqa", VkH, 10))));
+        if (absorbed) Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH))));
     }
 
     /// <summary>An adapter that cannot list its sites cannot be checked against MLA / MoE layers, so it is refused rather than risk dropping entries.</summary>
