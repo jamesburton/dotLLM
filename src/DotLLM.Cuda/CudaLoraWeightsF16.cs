@@ -45,7 +45,9 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
     }
 
     /// <summary>Uploads every site of <paramref name="adapter"/> (enumerated, so any projection name) to the device as F16.</summary>
-    public static CudaLoraWeightsF16 Stage(ILoraAdapter adapter)
+    /// <param name="adapter">The adapter.</param>
+    /// <param name="include">Optional site-name filter: only matching entries are uploaded (a host that applies the other sites through another path avoids staging them twice).</param>
+    public static CudaLoraWeightsF16 Stage(ILoraAdapter adapter, Func<string, bool>? include = null)
     {
         ArgumentNullException.ThrowIfNull(adapter);
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaLoraWeightsF16));   // #2171: lora_delta_f16.cu has no per-output scale yet
@@ -59,6 +61,7 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
         {
             foreach (var (layer, proj, region, w) in entries)
             {
+                if (include is not null && !include(proj)) continue;
                 if (region != LoraRegion.Any) throw new NotSupportedException($"LoRA adapter '{adapter.Name}': region-scoped entry '{proj}' is not supported on CUDA.");
                 long bElems = (long)rank * w.InputDim, aElems = (long)w.OutputDim * rank;
                 nint bDev = UploadF16(w.BHandle, w.WeightDType, bElems, allocs);

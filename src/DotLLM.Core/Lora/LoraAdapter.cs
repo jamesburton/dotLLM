@@ -275,12 +275,41 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                         w.OutputDim != baseConfig.NumAttentionHeads * (kvBMla.QkNopeHeadDim + kvBMla.VHeadDim)) return false;
                     break;
                 default:
+                    if (TryValidateMoeRoutingSite(proj, w, baseConfig, out bool routingOk))
+                        return routingOk;
                     if (!TryValidatePerExpertMoeProjection(proj, w, baseConfig))
                         return false;
                     break;
             }
         }
         return true;
+    }
+
+    /// <summary>
+    /// The dense-MoE non-expert sites (#2143): the router <c>mlp.gate</c> (hidden -> numExperts), the shared-expert gate vector <c>mlp.shared_expert_gate</c> (hidden -> 1) and the single shared
+    /// expert's <c>mlp.shared_expert.{gate,up,down}_proj</c>. Returns false (not a routing site) for any other name; otherwise <paramref name="ok"/> says whether the factor shape fits the config.
+    /// Whether a given model APPLIES the site is that model's own admission decision (<c>RequireAdapterAcceptable</c>): this only checks the shape.
+    /// </summary>
+    private static bool TryValidateMoeRoutingSite(string proj, LoraLayerWeights w, ModelConfig cfg, out bool ok)
+    {
+        ok = false;
+        switch (proj)
+        {
+            case "mlp.gate":
+                ok = cfg.Moe is { } m && w.InputDim == cfg.HiddenSize && w.OutputDim == m.NumExperts;
+                return true;
+            case "mlp.shared_expert_gate":
+                ok = cfg.Moe is { HasSharedExpertGate: true } && w.InputDim == cfg.HiddenSize && w.OutputDim == 1;
+                return true;
+            case "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj":
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: 1 } sg && w.InputDim == cfg.HiddenSize && w.OutputDim == sg.SharedExpertIntermediateSize;
+                return true;
+            case "mlp.shared_expert.down_proj":
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: 1 } sd && w.InputDim == sd.SharedExpertIntermediateSize && w.OutputDim == cfg.HiddenSize;
+                return true;
+            default:
+                return false;
+        }
     }
 
     private static bool TryValidatePerExpertMoeProjection(
