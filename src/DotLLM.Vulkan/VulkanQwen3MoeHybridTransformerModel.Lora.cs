@@ -102,6 +102,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>Descriptor sets cached by the LoRA delta kernels (test seam: an adapter switch must leave only the new adapter's).</summary>
     internal int LoraCachedSets => _loraKernels.Sum(k => k?.CachedSets ?? 0) + (_moeLoraPacked?.CachedSets ?? 0);
 
+    /// <summary>Adapter uploads this model holds (test seam, #2143: a released adapter's go at the next forward or drain).</summary>
+    internal int LoraCachedUploads => _loraCache?.Count ?? 0;
+
     /// <summary>Times the delta kernels' caches were reset because a different adapter became active (test seam).</summary>
     internal int LoraCacheSwitchResets { get; private set; }
 

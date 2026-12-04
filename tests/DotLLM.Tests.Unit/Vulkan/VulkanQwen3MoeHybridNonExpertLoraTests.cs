@@ -122,6 +122,36 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
     }
 
     /// <summary>The Vulkan base model (no adapter) matches the CPU base model on this fixture, so the adapter parity below measures the delta and not routing noise.</summary>
+    /// <summary>
+    /// #2143: an adapter the registry released is freed by BASE-only traffic (no adapter forward follows) and by the server's idle drain
+    /// (<see cref="IModel.DrainReleasedLoraAdapters"/>), also when the model staged a VIEW of it (a scaled adapter: the registry releases the inner instance).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AReleasedAdapter_IsFreed_ByBaseOnlyTraffic_AndByAnIdleDrain(bool stagedThroughAView)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var fx = Fx.Build(5);
+        using var device = VulkanDevice.Create();
+        using var m = Build(fx, device, spv);
+        using var a = Fx.BuildAdapter("released-a", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f);
+        using var b = Fx.BuildAdapter("released-b", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f);
+        ILoraAdapter View(ILoraAdapter x) => stagedThroughAView ? new ScaledLoraAdapter(x, 1f) : x;
+
+        using (var kv = m.CreateKvCache(Fx.MaxSeqLen)) using (m.Forward(Tok, Pos, -1, kv, View(a))) { }
+        Assert.True(m.LoraCachedUploads > 0, "the adapter forward must have uploaded the factors");
+        LoraAdapterLifetime.NotifyReleased(a);                                   // the registry releases its own instance, never the view
+        using (var kv = m.CreateKvCache(Fx.MaxSeqLen)) using (m.Forward(Tok, Pos, -1, kv)) { }   // base-only traffic
+        Assert.Equal(0, m.LoraCachedUploads);
+
+        using (var kv = m.CreateKvCache(Fx.MaxSeqLen)) using (m.Forward(Tok, Pos, -1, kv, View(b))) { }
+        Assert.True(m.LoraCachedUploads > 0);
+        LoraAdapterLifetime.NotifyReleased(b);
+        m.DrainReleasedLoraAdapters();                                           // an idle model: the server's drain, under its gate
+        Assert.Equal(0, m.LoraCachedUploads);
+    }
+
     [SkippableFact]
     public void TheFixture_BaseVulkanMatchesCpu()
     {
