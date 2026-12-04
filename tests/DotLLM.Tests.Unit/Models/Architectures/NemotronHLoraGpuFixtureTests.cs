@@ -84,14 +84,17 @@ public sealed class NemotronHLoraGpuFixtureTests(ITestOutputHelper output)
     public void EverySite_HasItsOwnEffect_AndTheMergedOracleMatchesTheCpuHook(int layer, string proj, string storage)
     {
         var ssm = Enum.Parse<Fx.SsmStorage>(storage);
-        using var fx = new Fx(ssm: ssm);
-        using var cpu = fx.BuildCpu();
         bool expert = Fx.IsExpertSite(proj);
+        // Non-expert sites run on the F32-bank twin: with Q8_0 banks the CPU expert GEMMs quantize their activations to int8, which DIGITIZES the hook's ~1e-7
+        // reassociation drift upstream of a MoE layer into whole int8 steps. Measured: 0.0115 (k_proj, layer 1) and 8.6e-4 (in_proj, layer 4) on the scalar
+        // (no-AVX) CPU path, 1e-6 on AVX2: rounding luck, not a hook property. Without activation quantization the tight bound holds on every ISA.
+        using var fx = new Fx(f32Banks: !expert, ssm: ssm);
+        using var cpu = fx.BuildCpu();
         using var ad = expert ? Fx.GridAdapter("s", [(layer, proj)], scaleExp: layer == 7 ? 1 : 0) : Fx.RandomAdapter("s", [(layer, proj)]);
         float[] b = Fx.Run(cpu, null), a = Fx.Run(cpu, ad);
         float effect = Fx.MaxDiff(a, b, "effect");
 
-        using var mfx = new Fx(ssm: ssm);
+        using var mfx = new Fx(f32Banks: !expert, ssm: ssm);
         mfx.MergeInto(ad);
         using var mcpu = mfx.BuildCpu();
         float[] merged = Fx.Run(mcpu, null);
