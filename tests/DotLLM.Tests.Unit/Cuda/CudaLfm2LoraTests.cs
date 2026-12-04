@@ -122,6 +122,14 @@ public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDispos
     private static float MaxDiff(float[] a, float[] b) => a.Zip(b, (x, y) => MathF.Abs(x - y)).Max();
     private static float Tol(float[] reference) => 3e-5f + 5e-5f * MaxAbs(reference);
 
+    /// <summary>
+    /// Final logits through the Q4_0 routed-expert layers for an adapter that perturbs many sites at once. The packed Q4_0 expert path quantises its input activations,
+    /// so an accumulation-order difference between the hooked and the merged model upstream of a MoE layer can tip one int8 step and move the logits by ~1e-4 (shown on
+    /// Vulkan for this fixture in #2198: out_proj seed 23, 4.8e-4 at a logit scale of 1.08, exact at the hooked site and layer). Measured, as there: Tol + 2e-3 * max|logit|.
+    /// The single-site oracle keeps the tight <see cref="Tol"/>; the mutants here exceed this bound by 570-880x on the CPU model of the same fixture.
+    /// </summary>
+    private static float QuantTol(float[] reference) => Tol(reference) + 2e-3f * MaxAbs(reference);
+
     private static float[] Run(CudaLfm2MoeTransformerModel m, Func<int, IKvCache> newKv, ILoraAdapter? adapter)
     {
         m.ResetSequenceState();
@@ -185,7 +193,7 @@ public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDispos
         float[] cuda = CudaEffect(model, kv, ad), cpuEffect = CpuEffect(cpu, ad);
         float err = MaxDiff(cuda, cpuEffect), scale = MaxAbs(cpuEffect);
         output.WriteLine($"{label}: effect scale {scale:E3}, cuda-vs-cpu effect error {err:E3} ({err / scale:P2}), applied sites {model.StagedLoraHook?.AppliedSites}");
-        Assert.True(scale > 1e-2f);
+        Assert.True(scale > 1e-2f, $"cpu effect scale {scale:E3} is not > 1e-2");
         Assert.True(err < 0.03f * scale + 1e-3f, $"{label}: effect error {err:E3} vs scale {scale:E3}");
         Assert.True(model.StagedLoraHook!.AppliedSites > 0, "the hooks never ran");
     }
@@ -199,7 +207,7 @@ public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDispos
         Assert.Equal(baseline, Run(model, kv, MakeMoeAdapter(4, 0f, true, ["gate_proj", "up_proj", "down_proj"], [0, 1, 2, 3])));
         var a = MakeAdapter(4, 6f, (_, _) => true, seed: 1); var b = MakeAdapter(4, 6f, (_, _) => true, seed: 2);
         float[] ra = Run(model, kv, a), rb = Run(model, kv, b);
-        Assert.True(MaxDiff(ra, rb) > 1e-3f && MaxDiff(ra, baseline) > 1e-3f);
+        Assert.True(MaxDiff(ra, rb) > 1e-3f && MaxDiff(ra, baseline) > 1e-3f, $"adapters must differ from each other ({MaxDiff(ra, rb):E3}) and from base ({MaxDiff(ra, baseline):E3}) by > 1e-3");
         Assert.Equal(ra, Run(model, kv, a));
         Assert.Equal(baseline, Run(model, kv, null));
     }
@@ -254,7 +262,8 @@ public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDispos
         var ad = MakeMoeAdapter(4, 6f, true, ["gate_proj", "up_proj", "down_proj"], [0, 1, 2, 3]);
         float[] cpuEffect = CpuEffect(cpu, ad);
         float tol = 0.03f * MaxAbs(cpuEffect) + 1e-3f;
-        Assert.True(MaxDiff(CudaEffect(model, kv, ad), cpuEffect) < tol);   // control
+        float control = MaxDiff(CudaEffect(model, kv, ad), cpuEffect);
+        Assert.True(control < tol, $"control (real implementation) cuda-vs-cpu effect error {control:E3} >= tolerance {tol:E3}");
         if (mutantName == "SwapLayers") model.LoraSwapLayersMutant = true; else model.LoraMutation = Enum.Parse<CudaMoeLoraHook.Mutant>(mutantName);
         float err = MaxDiff(CudaEffect(model, kv, ad), cpuEffect);
         output.WriteLine($"{mutantName}: error {err:E3} vs tolerance {tol:E3}");
@@ -270,11 +279,14 @@ public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDispos
         var ad = MakeAdapter(5, 7.5f, (_, _) => true);
         var (merged, mkv, _) = Load("merged.gguf", MergeEdit(ad));
         float[] expected = Run(merged, mkv, null);
-        Assert.True(MaxDiff(expected, Run(model, kv, ad)) < Tol(expected));
+        float bound = QuantTol(expected);
+        float control = MaxDiff(expected, Run(model, kv, ad));
+        output.WriteLine($"control (real implementation): error {control:E3} vs bound {bound:E3} (exact tier {Tol(expected):E3}, logit scale {MaxAbs(expected):E3})");
+        Assert.True(control < bound, $"control (real implementation, every non-MoE site at once) runtime vs merged {control:E3} >= bound {bound:E3} (exact tier {Tol(expected):E3})");
         if (mutantName == "SwapLayers") model.LoraSwapLayersMutant = true; else model.LoraMutation = Enum.Parse<CudaMoeLoraHook.Mutant>(mutantName);
         float err = MaxDiff(expected, Run(model, kv, ad));
-        output.WriteLine($"{mutantName}: error {err:E3} vs tol {Tol(expected):E3}");
-        Assert.True(err > 10 * Tol(expected));
+        output.WriteLine($"{mutantName}: error {err:E3} vs bound {bound:E3} (control {control:E3})");
+        Assert.True(err > 10 * bound, $"mutant {mutantName} survived: runtime vs merged {err:E3} is not > 10 x bound {bound:E3} (control {control:E3})");
     }
 
     [SkippableFact]
@@ -317,6 +329,6 @@ public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDispos
         var (merged, mkv, _) = Load("merged.gguf", MergeEdit(MakeAdapter(40, 20f, OnlySite("q_proj"))));
         var ad = MakeAdapter(40, 20f, OnlySite("q_proj"));
         float[] expected = Run(merged, mkv, null), runtime = Run(model, kv, ad);
-        Assert.True(MaxDiff(expected, runtime) < Tol(expected));
+        Assert.True(MaxDiff(expected, runtime) < Tol(expected), $"runtime vs merged {MaxDiff(expected, runtime):E3} >= {Tol(expected):E3}");
     }
 }
