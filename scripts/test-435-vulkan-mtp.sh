@@ -31,6 +31,7 @@ if ! bash scripts/gpu-lock.sh acquire "$LOCK_NAME" "issue 435 Vulkan MTP correct
     echo "!! Could not acquire the GPU lock — skipping every GPU test."
     exit 1
 fi
+export DOTLLM_GPU_TESTS=1  # #2190: the suite skips every GPU test without this; set only while holding the GPU lock (acquired above)
 
 cleanup() { bash scripts/gpu-lock.sh release "$LOCK_NAME" >/dev/null 2>&1; }
 trap cleanup EXIT

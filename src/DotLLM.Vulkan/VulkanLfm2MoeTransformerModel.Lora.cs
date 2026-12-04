@@ -55,7 +55,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        Lfm2Lora.Validate(adapter, Config, allowRoutedExperts: false);
+        Lfm2Lora.Validate(adapter, Config, allowRoutedExperts: false, host: nameof(VulkanLfm2MoeTransformerModel));
         if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
             throw new LoraNotSupportedException(
                 $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan delta-kernel limit of {LoraDeltaGemvFusedF32Kernel.MaxRank} on VulkanLfm2MoeTransformerModel. Run it on CPU, or re-export at a lower rank.");

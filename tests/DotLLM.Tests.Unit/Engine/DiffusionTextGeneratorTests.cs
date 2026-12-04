@@ -121,11 +121,12 @@ public sealed class DiffusionTextGeneratorTests : IDisposable
     }
 
     /// <summary>
-    /// #2108 review B3: the prompt-KV fast path (<c>DiffusionPrefillPromptKv</c> / <c>DiffusionDecodeWithPromptKv</c>) never carries an adapter, so an adapter request must
-    /// take the unified forward, which does. The control run proves the stub model IS eligible for PKV (so a refusal-by-ineligibility cannot pass this test).
+    /// #2143 (was #2108 review B3): the prompt-KV fast path carries the adapter. Every PKV prefill and every PKV decode of an adapter request sees THE request's adapter
+    /// (never null, never another), the unified forward is not used, and a following adapter-less request carries none. The control run proves the stub model IS eligible
+    /// for PKV (so a refusal-by-ineligibility cannot pass this test).
     /// </summary>
     [Fact]
-    public void Generate_WithAdapter_NeverTakesThePromptKvPath()
+    public void Generate_WithAdapter_TakesThePromptKvPath_CarryingTheAdapterOnEveryCall()
     {
         using var model = new ScriptedModel(VocabSize, ConfidentLogitsFor(7)) { PkvSupported = true };
         var diffusion = new DiffusionConfig { CanvasLength = 4, MaxDenoisingSteps = 4, MaskTokenId = MaskTokenId };
@@ -134,13 +135,20 @@ public sealed class DiffusionTextGeneratorTests : IDisposable
         gen.Generate([5, 5]);
         Assert.True(model.PkvDecodeCalls > 0, "control: without an adapter this model must take the prompt-KV path");
 
+        Assert.All(model.PkvAdaptersSeen, a => Assert.Null(a));   // control: the plain run carried none
         int pkvBefore = model.PkvPrefillCalls + model.PkvDecodeCalls;
         model.ForwardCountReset();
+        model.PkvAdaptersSeen.Clear();
         using var adapter = new FakeLoraAdapter();
         gen.Generate([5, 5], adapter: adapter);
-        Assert.Equal(pkvBefore, model.PkvPrefillCalls + model.PkvDecodeCalls);   // not one more PKV call
-        Assert.True(model.ForwardCount > 0);
-        Assert.True(model.AllForwardsSawAdapter);                                  // every denoise step ran the unified forward WITH the adapter
+        Assert.True(model.PkvPrefillCalls + model.PkvDecodeCalls > pkvBefore, "an adapter request must still take the prompt-KV path");
+        Assert.NotEmpty(model.PkvAdaptersSeen);
+        Assert.All(model.PkvAdaptersSeen, a => Assert.Same(adapter, a));   // prefill AND every decode carried the adapter
+        Assert.True(model.AllForwardsSawAdapter);                          // any remaining unified forward (the final fill of a canvas) carried it too
+
+        model.PkvAdaptersSeen.Clear();
+        gen.Generate([5, 5]);
+        Assert.All(model.PkvAdaptersSeen, a => Assert.Null(a));            // the adapter does not stick to the next request
     }
 
     // ───────────────────────── Confidence early stop ─────────────────────────
@@ -409,12 +417,24 @@ public sealed class DiffusionTextGeneratorTests : IDisposable
 
         public bool SupportsDiffusionPromptKv => PkvSupported;
 
+        public List<ILoraAdapter?> PkvAdaptersSeen { get; } = [];
+
         public void DiffusionPrefillPromptKv(ReadOnlySpan<int> promptTokens, ReadOnlySpan<int> positions, DiffusionPromptKvStore store)
-            => PkvPrefillCalls++;
+            => DiffusionPrefillPromptKv(promptTokens, positions, store, null);
+
+        public void DiffusionPrefillPromptKv(ReadOnlySpan<int> promptTokens, ReadOnlySpan<int> positions, DiffusionPromptKvStore store, ILoraAdapter? adapter)
+        {
+            PkvPrefillCalls++;
+            PkvAdaptersSeen.Add(adapter);
+        }
 
         public ITensor DiffusionDecodeWithPromptKv(ReadOnlySpan<int> canvasTokens, ReadOnlySpan<int> positions, int deviceId, DiffusionPromptKvStore store)
+            => DiffusionDecodeWithPromptKv(canvasTokens, positions, deviceId, store, null);
+
+        public ITensor DiffusionDecodeWithPromptKv(ReadOnlySpan<int> canvasTokens, ReadOnlySpan<int> positions, int deviceId, DiffusionPromptKvStore store, ILoraAdapter? adapter)
         {
             PkvDecodeCalls++;
+            PkvAdaptersSeen.Add(adapter);
             return Build(canvasTokens.Length);
         }
 

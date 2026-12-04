@@ -1011,6 +1011,7 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _validatedAdapter)) return;
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(Qwen3MoeHybridTransformerModel));   // #2171
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(Qwen3MoeHybridTransformerModel));
         var moe = Config.Moe!;
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(Qwen3MoeHybridTransformerModel), Config.NumLayers, Config.HiddenSize,
@@ -1023,9 +1024,13 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
     private (int In, int Out)? NonExpertSiteShape(int layer, string proj)
     {
         var lw = _layers[layer];
-        if (Qwen3MoeHybridLora.Classify(proj) == Qwen3MoeHybridLora.SiteKind.Shared)
+        var kind = Qwen3MoeHybridLora.Classify(proj);
+        if (kind == Qwen3MoeHybridLora.SiteKind.Router) return lw.Moe.NumExperts > 0 ? (Config.HiddenSize, lw.Moe.NumExperts) : null;
+        if (kind == Qwen3MoeHybridLora.SiteKind.SharedGateVector)
+            return lw.Moe.HasSharedExpert && lw.Moe.SharedExpertGate is { Length: > 0 } ? (Config.HiddenSize, 1) : null;
+        if (kind == Qwen3MoeHybridLora.SiteKind.Shared)
         {
-            // One shared expert with its own weights (F32 or raw quant view); the sigmoid shared-expert gate vector is not a projection and is never adapted.
+            // One shared expert with its own weights (F32 or raw quant view).
             var m = lw.Moe;
             if (!m.HasSharedExpert || m.NumSharedExperts != 1) return null;
             int sI = m.SharedIntermediateSize;
@@ -1895,7 +1900,8 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
             hiddenSize: hiddenSize,
             seqLen: seqLen,
             normTopKProb: moe.NormTopKProb,
-            blockCoresetTopP: blockCoresetTopP);
+            blockCoresetTopP: blockCoresetTopP,
+            loraAdapter: _currentAdapter, loraLayer: layer, routerLora: true);
 
         // Phase 2: per-expert SwiGLU directly against the raw GGUF quant view (no per-call
         // dequant). When the load path didn't populate the raw view (synthetic F32 fixtures,
