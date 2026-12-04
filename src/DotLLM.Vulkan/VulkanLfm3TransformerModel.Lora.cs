@@ -13,7 +13,6 @@ namespace DotLLM.Vulkan;
 /// </summary>
 public sealed unsafe partial class VulkanLfm3TransformerModel
 {
-    private ILoraAdapter? _loraValidated;
     private VulkanLoraAdapter? _lora;   // the adapter active for the forward in flight (null = base)
 
     /// <inheritdoc/>
@@ -36,12 +35,11 @@ public sealed unsafe partial class VulkanLfm3TransformerModel
     /// <remarks>
     /// Whole-adapter admission before any device work or state change: <see cref="Lfm3LoraSites.Validate"/> (sites, layer kinds, shapes, regions), the declared site contract
     /// and the delta kernels' descriptor budget. Any rank (#2140: the delta kernels have no rank limit; the device memory of the factors and the stage-1 tmp is admitted when they
-    /// are staged, and for a batch before any of its requests runs). Cached per adapter instance and entry count.
+    /// are staged, and for a batch before any of its requests runs, before any state is touched). Admitted once per adapter instance; an adapter that changed after admission is refused (typed).
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        int entries = adapter.EnumerateWeights()?.Count() ?? -1;
-        if (ReferenceEquals(adapter, _loraValidated) && entries == _loraValidatedEntries) return;
+        if (AlreadyAdmitted(adapter, nameof(VulkanLfm3TransformerModel))) return;
         Lfm3LoraSites.Validate(adapter, nameof(VulkanLfm3TransformerModel), Config);
         foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it
             if (!IsVulkanLoraSiteName(proj))
@@ -51,11 +49,27 @@ public sealed unsafe partial class VulkanLfm3TransformerModel
         if (sites > DescriptorSetCache.Capacity)
             throw new LoraNotSupportedException(
                 $"LoRA '{adapter.Name}': {sites} sites exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; refused rather than failing mid-forward.");
-        _loraValidated = adapter;
-        _loraValidatedEntries = entries;
+        MarkAdmitted(adapter);
     }
 
-    private int _loraValidatedEntries = -1;
+    /// <summary>
+    /// Adapters this host has admitted, with their entry count at admission. The device upload is cached per adapter INSTANCE, so an adapter that gains entries after it was
+    /// admitted would run its stale upload: it is refused, typed, instead (load the changed adapter as a new adapter). Weakly keyed: a dropped adapter leaves no entry.
+    /// </summary>
+    private System.Runtime.CompilerServices.ConditionalWeakTable<ILoraAdapter, System.Runtime.CompilerServices.StrongBox<int>>? _admittedLora;   // created on first admission
+
+    /// <summary>True when <paramref name="adapter"/> was admitted before and is unchanged; throws when it changed after admission (its cached upload would be stale).</summary>
+    private bool AlreadyAdmitted(ILoraAdapter adapter, string host)
+    {
+        if (_admittedLora is null || !_admittedLora.TryGetValue(adapter, out var admitted)) return false;
+        int now = LoraAdapter.EntryCountOf(adapter);
+        if (now == admitted.Value) return true;
+        throw new LoraNotSupportedException(
+            $"LoRA '{adapter.Name}' changed after it was first admitted on {host} ({admitted.Value} -> {now} entries): its device upload is cached per adapter instance, "
+            + "so it would run the stale upload. Load the changed adapter as a new adapter.");
+    }
+
+    private void MarkAdmitted(ILoraAdapter adapter) => (_admittedLora ??= new()).AddOrUpdate(adapter, new System.Runtime.CompilerServices.StrongBox<int>(LoraAdapter.EntryCountOf(adapter)));
 
     /// <summary>
     /// The site names this host's LoRA admission accepts (#2215): the whole <see cref="Lfm3LoraSites"/> contract, including <c>attn_gate</c>, which the old uploader

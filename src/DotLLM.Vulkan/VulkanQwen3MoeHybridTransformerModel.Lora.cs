@@ -55,6 +55,10 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         FusedPathDrop,
         /// <summary>Applies the shared expert's delta nowhere (the shared hooks are dropped).</summary>
         SkipShared,
+        /// <summary>Drops the router delta (#2210).</summary>
+        SkipRouter,
+        /// <summary>Drops only the routed experts' down-projection delta (#2210).</summary>
+        SkipExpertDown,
         /// <summary>Drops the router and shared-gate-vector sites only (the pre-#2131 behaviour for them).</summary>
         SkipRouting,
         /// <summary>Applies the router delta to the logits AFTER the top-k kernel consumed them (selection and weights ignore it).</summary>
@@ -278,6 +282,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     private void ApplyLoraVk(nint cmdBuf, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int seqLen, int inputDim, int outputDim)
     {
         if (_currentLora is not { } lora) return;
+        if (LoraMut == LoraMutantVk.SkipRouter && proj == "mlp.gate") return;
         var kind = Qwen3MoeHybridLora.Classify(proj);
         if (LoraMut == LoraMutantVk.SkipNonExpert || (LoraMut == LoraMutantVk.SkipShared && kind == Qwen3MoeHybridLora.SiteKind.Shared)) return;
         if (LoraMut == LoraMutantVk.SkipRouting && kind is Qwen3MoeHybridLora.SiteKind.Router or Qwen3MoeHybridLora.SiteKind.SharedGateVector) return;
@@ -299,7 +304,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// </summary>
     private void ApplyExpertLoraVk(nint cmdBuf, int layer, string kind, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int rows, int inputDim, int outputDim)
     {
-        if (_currentLora is not { } lora || LoraMut == LoraMutantVk.SkipExperts) return;
+        if (_currentLora is not { } lora || LoraMut == LoraMutantVk.SkipExperts || (LoraMut == LoraMutantVk.SkipExpertDown && kind == "down_proj")) return;
         if (lora.GetExperts(layer, kind) is not { } chunks) return;
         // ONE dispatch for every adapted expert of this (layer, projection): the shader picks the expert per row from the routing indices. A group larger than maxStorageBufferRange is
         // split into several buffers (#2143), each slot table naming only its own experts, so every row is still touched by exactly one dispatch.

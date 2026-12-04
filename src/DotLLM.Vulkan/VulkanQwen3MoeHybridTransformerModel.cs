@@ -2544,6 +2544,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         OvPoint(cmdBuf);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         // #2131: router LoRA, llama.cpp placement: the delta joins the raw logits BEFORE the top-k (an adapter can change the selected experts).
+        // Also the LFM2-MoE router hook (#2210): the delta lands before the selection bias + sigmoid top-k as well (one hook for both hosts; it used to be applied twice).
         if (_currentLora is not null && LoraMut != LoraMutantVk.RouterAfterTopk)
             ApplyLoraVk(cmdBuf, _loraLayer, Qwen3MoeHybridLora.RouterSite, _state.NormOutput, _state.MoeRouterLogits, seqLen, hidden, numE);
         MoeStage("router");
