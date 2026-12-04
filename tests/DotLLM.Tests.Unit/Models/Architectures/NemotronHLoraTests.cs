@@ -488,7 +488,19 @@ public sealed unsafe class NemotronHLoraTests : IDisposable
         using var ad = GgufLoraAdapterLoader.Load("g", path, fx.Config);
         var e = Assert.Single(ad.EnumerateWeights()!);
         Assert.Equal((3, expected), (e.Layer, e.Proj));
-        // Without the Nemotron config the generic (Qwen) names apply, so ssm_in has no site there: no collision, the mapping is by family.
-        if (ggufSite == "ssm_in") Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("g2", path, baseConfig: null));
+        // The family comes from the adapter file's general.architecture (#2167: the server loads adapters with no base config), so no config maps the same.
+        using (var noCfg = GgufLoraAdapterLoader.Load("g1", path, baseConfig: null))
+            Assert.Equal((3, expected), (Assert.Single(noCfg.EnumerateWeights()!).Layer, Assert.Single(noCfg.EnumerateWeights()!).Proj));
+        // Under another family (and no Nemotron config) the generic names apply, where ssm_in has no site: the mapping is by family, never a collision.
+        if (ggufSite == "ssm_in")
+        {
+            var w2 = new GgufWriter();
+            w2.AddString("general.architecture", "qwen35moe"); w2.AddString("general.type", "adapter"); w2.AddString("adapter.type", "lora"); w2.AddFloat32("adapter.lora.alpha", Rank + 2);
+            w2.AddTensor(n + ".lora_a", [inDim, Rank], (uint)QuantizationType.F32, Bytes(inDim * Rank));
+            w2.AddTensor(n + ".lora_b", [Rank, outDim], (uint)QuantizationType.F32, Bytes(Rank * outDim));
+            string path2 = TempPath(".gguf");
+            File.WriteAllBytes(path2, w2.Build());
+            Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("g2", path2, baseConfig: null));
+        }
     }
 }

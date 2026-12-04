@@ -59,7 +59,7 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
         // The MoE expert kernel set (dp4a MMVQ vs F32 indexed) is chosen when the model is BUILT, from MoeMmvqEnabled: set it here, from the arm the test selected.
         // (At 3fb3912e the arm was switched after construction, so the "F32 arm" cases ran dp4a: 45 arm-precondition failures and 15 base floors of 0.043.)
         VulkanNemotronHTransformerModel.MoeMmvqEnabled = _mmvq;
-        var vk = VulkanNemotronHTransformerModel.BuildFromPrebuiltWeights(_dev, fx.Config, fx.Layers, fx.OutNorm, fx.Output, QuantizationType.F32, Fx.Vocab, Fx.Hidden, fx.Embed, QuantizationType.F32, _spv);
+        var vk = VulkanNemotronHTransformerModel.BuildFromPrebuiltWeights(_dev!, fx.Config, fx.Layers, fx.OutNorm, fx.Output, QuantizationType.F32, Fx.Vocab, Fx.Hidden, fx.Embed, QuantizationType.F32, _spv);
         _owned.Add(vk);
         Assert.True(vk.TrySetAllRowLogitsLimit(Fx.Prompt.Length), "FIXTURE BROKEN: the Vulkan model refused all-row logits");
         vk.CaptureRouting = true;

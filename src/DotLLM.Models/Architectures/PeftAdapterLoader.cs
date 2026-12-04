@@ -74,6 +74,23 @@ public static unsafe class PeftAdapterLoader
     };
 
     /// <summary>
+    /// Liquid LFM2 / LFM2-MoE / LFM3 module names (#2167), verified against the safetensors tensor index of <c>LiquidAI/LFM3-1.7B</c>
+    /// (<c>model.layers.N.conv.{in_proj,out_proj}</c>, <c>self_attn.{q,k,v,o}_proj</c> and the per-head gate <c>self_attn.gate_proj</c>, <c>feed_forward.{w1,w2,w3}</c>;
+    /// LFM2 writes the attention output as <c>self_attn.out_proj</c>). Mapped to the runtime site names: <c>conv.in_proj</c> / <c>conv.out_proj</c> to <c>in_proj</c> / <c>out_proj</c>
+    /// (the short-conv projections), <c>self_attn.out_proj</c> to <c>o_proj</c>, <c>self_attn.gate_proj</c> to <c>attn_gate</c> (NOT the FFN <c>gate_proj</c>), <c>feed_forward.w1</c> /
+    /// <c>w3</c> / <c>w2</c> to the dense FFN <c>gate_proj</c> / <c>up_proj</c> / <c>down_proj</c>. Matched BEFORE <see cref="ProjectionPathRegex"/>, which would read
+    /// <c>self_attn.gate_proj</c> as the FFN gate.
+    /// </summary>
+    private static readonly Regex LfmPathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?model\.layers\.(?<layer>\d+)\.(?:conv\.(?<cp>in_proj|out_proj)|self_attn\.(?<ap>out_proj|gate_proj)|feed_forward\.(?<fp>w1|w2|w3))\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static string MapLfmProjection(Match m)
+        => m.Groups["cp"].Success ? m.Groups["cp"].Value
+         : m.Groups["ap"].Success ? (m.Groups["ap"].Value == "out_proj" ? "o_proj" : "attn_gate")
+         : m.Groups["fp"].Value switch { "w1" => "gate_proj", "w3" => "up_proj", _ => "down_proj" };
+
+    /// <summary>
     /// DiffusionGemma's <c>decoder.self_conditioning.{gate,up,down}_proj</c> LoRA tensors —
     /// the model-level self-conditioning module (runs once per forward, not inside the
     /// per-layer loop, so it has no real transformer layer index). Matched separately from
@@ -144,7 +161,16 @@ public static unsafe class PeftAdapterLoader
     /// <summary>Resolves a per-site tensor name (dense projection, per-expert MoE projection or DiffusionGemma self-conditioning) to its storage key.</summary>
     private static bool TryResolveSite(string name, out int layer, out string proj, out LoraRegion region)
     {
-        var m = ProjectionPathRegex.Match(name);
+        // LFM first, as in LoadTensors: ProjectionPathRegex would read LFM3's self_attn.gate_proj (the attention gate) as the FFN gate_proj (#2167).
+        var m = LfmPathRegex.Match(name);
+        if (m.Success)
+        {
+            layer = int.Parse(m.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+            proj = MapLfmProjection(m);
+            region = LoraRegion.Any;
+            return true;
+        }
+        m = ProjectionPathRegex.Match(name);
         if (m.Success)
         {
             layer = int.Parse(m.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
@@ -273,8 +299,9 @@ public static unsafe class PeftAdapterLoader
         // decoder.* (canvas) vs encoder.language_model.* (prompt) — region keeps
         // those separate instead of colliding.
         var pending = new Dictionary<(int Layer, string Proj, LoraRegion Region), PendingPair>();
-        // Nemotron-H mixer sites (#2143): their out_proj is the Mamba2 output projection, not a Gated-DeltaNet one, so it takes no value-head permutation.
-        var nemotronSites = new HashSet<(int Layer, string Proj)>();
+        // Keys that came from linear_attn.* (the Gated-DeltaNet projections). Only these get the value-head permutation: the LFM short-conv conv.out_proj
+        // (#2167) shares the site name "out_proj" with the GDN out_proj but is a plain [hidden -> hidden] projection with no value heads.
+        var gdnKeys = new HashSet<(int Layer, string Proj, LoraRegion Region)>();
         // ParamWrapper fused-MoE pairs, keyed by (layer, region, nesting level).
         // Each pair holds STACKED factors for one fused expert parameter; they
         // are factorized into per-expert entries after the collection pass.
@@ -312,8 +339,16 @@ public static unsafe class PeftAdapterLoader
             string which; // "A" or "B"
             LoraRegion region;
 
+            var lfmMatch = LfmPathRegex.Match(tensor.Name);
             var match = ProjectionPathRegex.Match(tensor.Name);
-            if (match.Success)
+            if (lfmMatch.Success)
+            {
+                layer = int.Parse(lfmMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                proj = MapLfmProjection(lfmMatch);
+                which = lfmMatch.Groups["which"].Value;
+                region = LoraRegion.Any;
+            }
+            else if (match.Success)
             {
                 layer = int.Parse(match.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
                 proj = match.Groups["proj"].Value;
@@ -327,7 +362,6 @@ public static unsafe class PeftAdapterLoader
                 layer = int.Parse(nemMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
                 proj = NemotronHSiteName(nemMatch.Groups["mod"].Value);
                 which = nemMatch.Groups["which"].Value;
-                nemotronSites.Add((layer, proj));
                 region = LoraRegion.Any;
             }
             else if (FusedGdnPathRegex.IsMatch(tensor.Name))
@@ -342,6 +376,7 @@ public static unsafe class PeftAdapterLoader
                 proj = hybridMatch.Groups["gdn"].Success ? hybridMatch.Groups["gdn"].Value : hybridMatch.Groups["other"].Value;
                 which = hybridMatch.Groups["which"].Value;
                 region = LoraRegion.Any;
+                if (hybridMatch.Groups["gdn"].Success) gdnKeys.Add((layer, proj, region));
             }
             else if (ParamWrapperExpertPathRegex.Match(tensor.Name) is { Success: true } wrapperMatch)
             {
@@ -606,7 +641,7 @@ public static unsafe class PeftAdapterLoader
                 }
             }
 
-            if (GdnValueHeadLayout.IsGdnSite(proj) && !nemotronSites.Contains((layer, proj)))
+            if (gdnKeys.Contains((layer, proj, region)) && GdnValueHeadLayout.IsGdnSite(proj))
             {
                 // A DoRA magnitude vector m is per output row: for the value-head-permuted sites it would need the same permutation. Refused by name instead of loading it unpermuted.
                 if (useDora)
