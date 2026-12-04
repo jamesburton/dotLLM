@@ -241,6 +241,15 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         return _weights.Scale != 0f && _weights.TryGet(layer, proj, out _, out _, out _, out _);
     }
 
+    /// <summary>Stage-1 tmp bytes currently held (batch admission counts only its growth).</summary>
+    public long TmpBytes => _tmpBytes;
+
+    /// <summary>Pre-sizes the stage-1 tmp for <paramref name="rows"/> rows at the adapter's rank, so no admission or allocation happens mid-forward.</summary>
+    public void ReserveRows(long rows)
+    {
+        if (rows > 0) EnsureTmp(rows * _weights.Rank * (TmpBf16 ? sizeof(ushort) : sizeof(float)));
+    }
+
     private void EnsureTmp(long bytes)
     {
         if (_tmp != 0 && _tmpBytes >= bytes) return;

@@ -320,6 +320,82 @@ public sealed unsafe class CudaNemotronHLoraTests : IDisposable
         if (mutant) Assert.Null(ex);
         else Assert.IsType<LoraStateConflictException>(ex);
     }
+    public static IEnumerable<object[]> DeviceExpertMutants() => [["UpDeltaAfterRelu"], ["SkipInverseGather"]];
+
+    /// <summary>The device expert path's own mutants (#2143 review): an up delta after relu-squared, and slot order lost without the inverse gather, must each move the output.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(DeviceExpertMutants))]
+    public void DeviceExpertMutant_MovesTheOutput(string mutant)
+    {
+        var cuda = Cuda(NewFx());
+        using var ad = Fx.GridAdapter("e", Fx.ExpertSites());
+        float[] good = Fx.Run(cuda, ad);
+        cuda.LoraDeviceExpertMutant = Enum.Parse<CudaNemotronHTransformerModel.DeviceExpertMutant>(mutant);
+        float[] bad;
+        try { bad = Fx.Run(cuda, ad); }
+        finally { cuda.LoraDeviceExpertMutant = CudaNemotronHTransformerModel.DeviceExpertMutant.None; }
+        float moved = Fx.MaxDiff(good, bad, "mutant");
+        _output.WriteLine($"{mutant}: moves the logits by {moved:G4}");
+        Assert.True(moved > 0.05f, $"{mutant} survived (moved {moved})");
+    }
+
+    /// <summary>
+    /// #2143 review HIGH 2: a batch of two distinct adapters is admitted for its request-order staging PEAK (the second adapter is staged while the first is still resident),
+    /// not the largest single upload. With free memory between the largest upload and that peak the batch is refused before any request runs (no state bound, KV untouched);
+    /// with room it runs and each output equals its own per-request forward.
+    /// </summary>
+    [SkippableFact]
+    public void MultiAdapterBatch_IsAdmittedForItsStagingPeak_AndARefusalRunsNoRequest()
+    {
+        var cuda = Cuda(NewFx());
+        using var a = Fx.RandomAdapter("A", Fx.AllSites(), seed: 11);
+        using var b = Fx.RandomAdapter("B", Fx.AllSites(), seed: 12);
+        long x = Math.Max(CudaLoraWeightsF16.PlannedBytes(a), CudaLoraWeightsF16.PlannedBytes(b));
+        int[] pos = Enumerable.Range(0, Fx.Prompt.Length).ToArray();
+        using var s0 = (ISsmState)cuda.CreateSequenceState()!;
+        using var s1 = (ISsmState)cuda.CreateSequenceState()!;
+        using var kv1 = cuda.CreateKvCache(32);
+        SequenceForwardRequest[] Batch() =>
+        [
+            new SequenceForwardRequest { TokenIds = Fx.Prompt, Positions = pos, KvCache = null!, SsmState = s0, Adapter = a },
+            new SequenceForwardRequest { TokenIds = Fx.Prompt, Positions = pos, KvCache = kv1, SsmState = s1, Adapter = b },
+        ];
+        var before = CudaAdmission.FreeBytesOverride;
+        CudaAdmission.FreeBytesOverride = () => CudaAdmission.ReserveBytes + x + x / 2;   // more than either upload, less than both at once
+        Exception? ex;
+        try { ex = Record.Exception(() => ((IModel)cuda).ForwardBatch(Batch(), -1)); }
+        finally { CudaAdmission.FreeBytesOverride = before; }
+        _output.WriteLine($"upload {x} B each, free {x + x / 2} B above the reserve: {(ex is null ? "ran" : ex.GetType().Name + ": " + ex.Message)}");
+        Assert.NotNull(ex);
+        Assert.False(LoraOwnership.Get(s0).Bound, "request 0 ran although the batch was refused");
+        Assert.False(LoraOwnership.Get(s1).Bound);
+        Assert.Equal(0, kv1.CurrentLength);
+
+        var outs = ((IModel)cuda).ForwardBatch(Batch(), -1);
+        try
+        {
+            using var r0 = (ISsmState)cuda.CreateSequenceState()!;
+            using var r1 = (ISsmState)cuda.CreateSequenceState()!;
+            using var kv2 = cuda.CreateKvCache(32);
+            var refs = ((IModel)cuda).ForwardBatch([new SequenceForwardRequest { TokenIds = Fx.Prompt, Positions = pos, KvCache = null!, SsmState = r0, Adapter = a }], -1)
+                .Concat(((IModel)cuda).ForwardBatch([new SequenceForwardRequest { TokenIds = Fx.Prompt, Positions = pos, KvCache = kv2, SsmState = r1, Adapter = b }], -1)).ToArray();
+            try
+            {
+                for (int i = 0; i < 2; i++)
+                {
+                    float[] got = Flat(outs[i]), want = Flat(refs[i]);
+                    float d = Fx.MaxDiff(got, want, $"request {i}");
+                    _output.WriteLine($"request {i}: batch vs own forward {d:G3}");
+                    Assert.True(d < 1e-5f, $"request {i} of the batch differs from its own forward by {d}");
+                }
+                Assert.True(Fx.MaxDiff(Flat(outs[0]), Flat(outs[1]), "a vs b") > Fx.MinEffect, "the two requests must run their own adapters");
+            }
+            finally { foreach (var t in refs) t.Dispose(); }
+        }
+        finally { foreach (var t in outs) t.Dispose(); }
+    }
+
+    private static float[] Flat(ITensor t) => new ReadOnlySpan<float>((void*)t.DataPointer, checked((int)t.ElementCount)).ToArray();
     public static IEnumerable<object[]> Mutants() => [["SkipNonExpert"], ["SkipAll"], ["WrongLayer"], ["DropScale"]];
 
     [SkippableTheory]

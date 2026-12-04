@@ -33,6 +33,20 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
     /// <inheritdoc/>
     public bool SupportsRuntimeLora => true;
 
+    /// <summary>Test seam: deliberately wrong device expert paths (#2143 review: they must move the output).</summary>
+    internal enum DeviceExpertMutant
+    {
+        /// <summary>The real path.</summary>
+        None,
+        /// <summary>The up delta joins AFTER relu-squared (the base fuses relu-squared into the up GEMV; the delta must precede it).</summary>
+        UpDeltaAfterRelu,
+        /// <summary>The schedule-order rows are copied back without the inverse gather (slot order lost).</summary>
+        SkipInverseGather,
+    }
+
+    /// <summary>See <see cref="DeviceExpertMutant"/>.</summary>
+    internal DeviceExpertMutant LoraDeviceExpertMutant { get; set; }
+
     /// <summary>Test seam: drop one of the two state-ownership guards (#2143).</summary>
     internal NemotronHLora.OwnerMutant LoraOwnerMutant { get; set; }
 
@@ -54,6 +68,84 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
     private nint _loraXSched, _loraOSched, _loraIdx;
     private long _loraRowsCap, _loraIdxCap;
     private int[] _loraIdxHost = [];
+
+    /// <summary>
+    /// Sizes the device expert-path scratch for <paramref name="slots"/> routed rows of width <paramref name="expertDim"/>. #2140: admitted against free memory for the FULL
+    /// new size (the new buffers are allocated before the old ones are released), so a refusal or a failed allocation leaves the old buffers valid.
+    /// </summary>
+    private void EnsureLoraExpertScratch(long slots, int expertDim)
+    {
+        long rowsNeeded = slots * expertDim, idxNeeded = 3L * slots;
+        if (rowsNeeded > _loraRowsCap)
+        {
+            long bytes = 2 * rowsNeeded * sizeof(float);
+            CudaAdmission.EnsureFits("LoRA expert-path row scratch", bytes, remedies: "Use a shorter prompt or free GPU memory");
+            CudaDriverApi.cuMemAlloc_v2(out nint x, (nuint)(rowsNeeded * sizeof(float))).ThrowOnError();
+            nint o;
+            try { CudaDriverApi.cuMemAlloc_v2(out o, (nuint)(rowsNeeded * sizeof(float))).ThrowOnError(); }
+            catch { CudaDriverApi.cuMemFree_v2(x); throw; }
+            if (_loraXSched != 0) CudaDriverApi.cuMemFree_v2(_loraXSched);
+            if (_loraOSched != 0) CudaDriverApi.cuMemFree_v2(_loraOSched);
+            _loraXSched = x; _loraOSched = o;
+            _loraRowsCap = rowsNeeded;
+        }
+        if (idxNeeded > _loraIdxCap)
+        {
+            CudaAdmission.EnsureFits("LoRA expert-path index scratch", idxNeeded * sizeof(int));
+            CudaDriverApi.cuMemAlloc_v2(out nint idx, (nuint)(idxNeeded * sizeof(int))).ThrowOnError();
+            if (_loraIdx != 0) CudaDriverApi.cuMemFree_v2(_loraIdx);
+            _loraIdx = idx;
+            _loraIdxCap = idxNeeded;
+        }
+    }
+
+    /// <summary>Rows of one forward the delta scratch must hold: token-level sites see every token, expert sites one MoE block of routed rows.</summary>
+    private (long TokenRows, long ExpertSlots) LoraRows(int tokens)
+    {
+        long block = Math.Min(tokens, Math.Max(1, _moeScratchTokens));
+        return (tokens, block * Math.Max(1, _moeSpec.TopK));
+    }
+
+    /// <summary>True when <paramref name="adapter"/> targets an expert of a RESIDENT MoE layer (those run the device expert path and need its scratch).</summary>
+    private bool TargetsResidentExperts(ILoraAdapter adapter)
+    {
+        foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)
+            if (NemotronHLora.TryParseExpertSite(proj, out _, out _) && _layers[layer].Moe is { Offloaded: false }) return true;
+        return false;
+    }
+
+    private int LoraTmpElem => (LoraTmpBf16Override ?? (DotLLM.Cuda.Architectures.CudaQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")))) ? sizeof(ushort) : sizeof(float);
+
+    /// <summary>
+    /// Admits the device memory a batch's adapters need before any of its requests runs (#2140, the pattern of <c>CudaTransformerModel.AdmitBatchF32DenseLora</c>): the
+    /// requests run one at a time and <see cref="BeginNemLora"/> stages a new adapter's factors BEFORE releasing the previous one's, so the factor peak is walked in
+    /// request order; the stage-1 tmp and the device expert-path scratch are counted at their largest size when they have to grow. A refusal leaves every request un-run.
+    /// </summary>
+    private void AdmitBatchNemLora(IReadOnlyList<SequenceForwardRequest> requests)
+    {
+        ILoraAdapter? staged = _nemLoraStaged?.Source;
+        long stagedBytes = _nemLoraStaged?.DeviceBytes ?? 0, extra = 0, peak = 0, tmp = 0, rows = 0, idx = 0;
+        int adapters = 0;
+        foreach (var r in requests)
+        {
+            if (r.Adapter is not { } a || DotLLM.Core.Lora.LoraScale.IsZero(a)) continue;   // a zero-scale adapter runs the base forward: nothing is staged
+            adapters++;
+            var (tokenRows, slots) = LoraRows(r.TokenIds.Length);
+            tmp = Math.Max(tmp, Math.Max(tokenRows, slots) * a.Rank * LoraTmpElem);
+            if (TargetsResidentExperts(a)) { rows = Math.Max(rows, slots * _moeSpec.ExpertDim); idx = Math.Max(idx, 3 * slots); }
+            if (ReferenceEquals(staged, a)) continue;
+            long bytes = CudaLoraWeightsF16.PlannedBytes(a);
+            extra += bytes;                 // the new factors, while the previous adapter's are still resident
+            peak = Math.Max(peak, extra);
+            extra -= stagedBytes;           // then the previous adapter's are released
+            staged = a; stagedBytes = bytes;
+        }
+        if (adapters == 0) return;
+        long tmpGrowth = tmp > (_nemLoraStaged?.TmpBytes ?? 0) ? tmp : 0;
+        long scratchGrowth = (rows > _loraRowsCap ? 2 * rows * sizeof(float) : 0) + (idx > _loraIdxCap ? idx * sizeof(int) : 0);
+        CudaAdmission.EnsureFits($"LoRA staging of a {adapters}-request adapter batch (Nemotron-H)", peak + tmpGrowth + scratchGrowth,
+            remedies: "Use lower-rank adapters, fewer distinct adapters per batch, or free GPU memory");
+    }
 
     private void FreeLoraExpertScratch()
     {
@@ -87,30 +179,9 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
             _loraIdxHost[slots + p] = slotToken[s];
             _loraIdxHost[2 * slots + s] = p;
         }
-        long rowsNeeded = (long)slots * expertDim, idxNeeded = 3L * slots;
+        long idxNeeded = 3L * slots;
         CudaDriverApi.cuStreamSynchronize(streamH).ThrowOnError();   // the previous adapted layer's kernels may still read the index / scratch buffers
-        if (rowsNeeded > _loraRowsCap)
-        {
-            // #2140: admitted and allocated before the old buffers are released (released bytes count as freeable).
-            long bytes = 2 * rowsNeeded * sizeof(float);
-            CudaAdmission.EnsureFits("LoRA expert-path row scratch", bytes, releasedBytes: 2 * _loraRowsCap * sizeof(float), remedies: "Use a shorter prompt or free GPU memory");
-            CudaDriverApi.cuMemAlloc_v2(out nint x, (nuint)(rowsNeeded * sizeof(float))).ThrowOnError();
-            nint o;
-            try { CudaDriverApi.cuMemAlloc_v2(out o, (nuint)(rowsNeeded * sizeof(float))).ThrowOnError(); }
-            catch { CudaDriverApi.cuMemFree_v2(x); throw; }
-            if (_loraXSched != 0) CudaDriverApi.cuMemFree_v2(_loraXSched);
-            if (_loraOSched != 0) CudaDriverApi.cuMemFree_v2(_loraOSched);
-            _loraXSched = x; _loraOSched = o;
-            _loraRowsCap = rowsNeeded;
-        }
-        if (idxNeeded > _loraIdxCap)
-        {
-            CudaAdmission.EnsureFits("LoRA expert-path index scratch", idxNeeded * sizeof(int), releasedBytes: _loraIdxCap * sizeof(int));
-            CudaDriverApi.cuMemAlloc_v2(out nint idx, (nuint)(idxNeeded * sizeof(int))).ThrowOnError();
-            if (_loraIdx != 0) CudaDriverApi.cuMemFree_v2(_loraIdx);
-            _loraIdx = idx;
-            _loraIdxCap = idxNeeded;
-        }
+        EnsureLoraExpertScratch(slots, expertDim);   // normally pre-sized by BeginNemLora: a no-op here
         fixed (int* h = _loraIdxHost) CudaDriverApi.cuMemcpyHtoD_v2(_loraIdx, (nint)h, (nuint)(idxNeeded * sizeof(int))).ThrowOnError();
         nint ident = _loraIdx, tok = _loraIdx + (nint)((long)slots * sizeof(int)), inv = _loraIdx + (nint)(2L * slots * sizeof(int));
 
@@ -121,12 +192,14 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         _kernels.LaunchMoeExpertGroupedGemvF32(moe.UpQt, upPtrs, gs, ident, tok, expertIn, _moeMid, inter, expertDim, sched.Groups, relu2: false, streamH);
         MoePathCounters.CountLaunch(moe.UpQt, sched.Groups);
         _kernels.LaunchMoeGatherTokenRowsF32(expertIn, _loraXSched, tok, slots, expertDim, streamH);
+        bool upAfterRelu = LoraDeviceExpertMutant == DeviceExpertMutant.UpDeltaAfterRelu;
+        if (upAfterRelu) _kernels.LaunchReluSquaredInplaceF32(_moeMid, slots * inter, streamH);
         for (int g = 0; g < sched.Groups; g++)
         {
             int s0 = groupStart[g], cnt = groupStart[g + 1] - s0;
             hook.Apply(_kernels, streamH, _moeGroupExperts[g], "up_proj", _loraXSched + (nint)(s0 * expertDim * fl), _moeMid + (nint)(s0 * inter * fl), cnt);
         }
-        _kernels.LaunchReluSquaredInplaceF32(_moeMid, slots * inter, streamH);
+        if (!upAfterRelu) _kernels.LaunchReluSquaredInplaceF32(_moeMid, slots * inter, streamH);
         _kernels.LaunchMoeExpertGroupedGemvF32(moe.DownQt, downPtrs, gs, ident, xRow: 0, _moeMid, _loraOSched, expertDim, inter, sched.Groups, relu2: false, streamH);
         MoePathCounters.CountLaunch(moe.DownQt, sched.Groups);
         for (int g = 0; g < sched.Groups; g++)
@@ -134,7 +207,10 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
             int s0 = groupStart[g], cnt = groupStart[g + 1] - s0;
             hook.Apply(_kernels, streamH, _moeGroupExperts[g], "down_proj", _moeMid + (nint)(s0 * inter * fl), _loraOSched + (nint)(s0 * expertDim * fl), cnt);
         }
-        _kernels.LaunchMoeGatherTokenRowsF32(_loraOSched, _moeSlotOut, inv, slots, expertDim, streamH);
+        if (LoraDeviceExpertMutant == DeviceExpertMutant.SkipInverseGather)
+            CudaDriverApi.cuMemcpyDtoDAsync_v2(_moeSlotOut, _loraOSched, (nuint)((long)slots * expertDim * sizeof(float)), streamH).ThrowOnError();
+        else
+            _kernels.LaunchMoeGatherTokenRowsF32(_loraOSched, _moeSlotOut, inv, slots, expertDim, streamH);
         return _moeSlotOut;
     }
 
@@ -180,13 +256,13 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
-        var prev = BeginNemLora(adapter);
+        var prev = BeginNemLora(adapter, tokenIds.Length);
         try { return Forward(tokenIds, positions, deviceId, kvCache); }
         finally { _nemLora = prev; }
     }
 
     /// <summary>Admits and stages <paramref name="adapter"/> (before any state change) and returns the previously active hook to restore.</summary>
-    private CudaMoeLoraHook? BeginNemLora(ILoraAdapter adapter)
+    private CudaMoeLoraHook? BeginNemLora(ILoraAdapter adapter, int tokens)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         RequireAdapterAcceptable(adapter);
@@ -202,16 +278,18 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
             throw new NotSupportedException("CUDA Nemotron-H: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
         if (!ReferenceEquals(_nemLoraStaged?.Source, adapter))
         {
-            // #2140: admitted, then staged BEFORE the previous adapter is released (a refusal or a failed upload leaves the previous staging usable); the release is
-            // counted as freeable for the admission.
-            CudaAdmission.EnsureFits($"LoRA '{adapter.Name}' factor upload", CudaLoraWeightsF16.PlannedBytes(adapter), releasedBytes: _nemLoraStaged?.DeviceBytes ?? 0,
-                remedies: "Use a lower-rank adapter or free GPU memory");
+            // #2140: admitted for the FULL upload, then staged BEFORE the previous adapter is released (a refusal or a failed upload leaves the previous staging usable).
+            CudaAdmission.EnsureFits($"LoRA '{adapter.Name}' factor upload", CudaLoraWeightsF16.PlannedBytes(adapter), remedies: "Use a lower-rank adapter or free GPU memory");
             var staged = new CudaMoeLoraHook(adapter, _layers.Where(l => l.Moe is not null).Select(l => l.Moe!.NumExperts).DefaultIfEmpty(1).Max());
             _nemLoraStaged?.Dispose();
             _nemLoraStaged = staged;
         }
         _nemLoraStaged.TmpBf16Override = LoraTmpBf16Override;
         _nemLoraStaged.Mutation = LoraMutation;
+        // Pre-sized BEFORE the forward (#2140 review): nothing is admitted or allocated mid-forward, after earlier layers advanced the state.
+        var (tokenRows, slots) = LoraRows(tokens);
+        _nemLoraStaged.ReserveRows(Math.Max(tokenRows, slots));
+        if (TargetsResidentExperts(adapter)) EnsureLoraExpertScratch(slots, _moeSpec.ExpertDim);
         var prev = _nemLora;
         _nemLora = _nemLoraStaged;
         return prev;

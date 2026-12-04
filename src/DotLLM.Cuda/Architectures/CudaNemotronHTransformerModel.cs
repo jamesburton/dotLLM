@@ -1356,14 +1356,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
 
         _context.MakeCurrent();
 
-        // #2140: the requests are staged one adapter at a time (staged before the previous one is released), so the peak is the largest new upload next to
-        // the staged one; admitted before any request runs.
-        long largest = 0;
-        foreach (var r in requests)
-            if (r.Adapter is { } a && !DotLLM.Core.Lora.LoraScale.IsZero(a) && !ReferenceEquals(a, _nemLoraStaged?.Source))
-                largest = Math.Max(largest, CudaLoraWeightsF16.PlannedBytes(a));
-        if (largest > 0)
-            CudaAdmission.EnsureFits("LoRA factor uploads of the batch", largest, remedies: "Use lower-rank adapters, fewer distinct adapters per batch, or free GPU memory");
+        AdmitBatchNemLora(requests);   // #2140: the staging peak walked in request order, plus tmp and expert-path scratch growth, before any request runs
 
         if (requests.Count >= 2)
         {
@@ -1383,7 +1376,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
             var r = requests[i];
             if (r.Adapter is { } ra)
             {
-                var prevLora = BeginNemLora(ra);
+                var prevLora = BeginNemLora(ra, r.TokenIds.Length);
                 try { results[i] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.SsmState); }
                 finally { _nemLora = prevLora; }
             }
