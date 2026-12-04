@@ -171,6 +171,48 @@ public sealed unsafe class Mamba3LoraDeltaReferenceTests
         Assert.True(found.Length == 0, $"{stateType.Name} gained a copy path ({string.Join(", ", found)}): carry AdapterBinding in it (see CudaMamba3StateCache.CopyTo) and test it, then update this test.");
     }
 
+    /// <summary>
+    /// CPU prediction of the GPU suites' BF16 stage-1 tmp error (#2164): since #2142 the CUDA / Vulkan LoRA default stores <c>tmp = x B</c> as BF16. The CPU model's
+    /// <c>LoraEmulateBf16Tmp</c> seam rounds tmp exactly that way; the deviation from the F32-tmp CPU model, per GPU case, is the error a BF16-default GPU run carries on top of
+    /// its F32 noise. It explains the RTX 3060 run at 97b2d8ab to the printed digits (all-sites group 0.0104 SISO / 0.0045 MIMO, MIMO L0 in_proj 0.0024: over the F32-tmp
+    /// bounds once the default flipped), so the CUDA suite pins F32 tmp for its tight comparisons and checks BF16 against this prediction. Asserts the seam is not inert and the
+    /// prediction stays inside the BF16 bound <c>2e-3 + 2% effect</c>.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Bf16Tmp_CpuPrediction_PerGpuCase_IsInsideTheBf16Bound(bool mimo)
+    {
+        var s = F.S(mimo);
+        string path = Path.Combine(Path.GetTempPath(), $"dotllm-m3bf16-{Environment.ProcessId}-{Guid.NewGuid():N}.safetensors");
+        try
+        {
+            F.WriteFixture(s, path);
+            float[] Run(DotLLM.Core.Lora.ILoraAdapter? ad, bool bf16)
+            {
+                using var sf = DotLLM.Models.SafeTensors.SafetensorsFile.Open(path);
+                using var m = Mamba3TransformerModel.FromLoadedWeights(F.Config(s), F.LoadWeights(s, sf), sf);
+                m.LoraEmulateBf16Tmp = bf16;
+                using var r = ((DotLLM.Core.Models.IModel)m).Forward(F.Prompt, Enumerable.Range(0, F.Prompt.Length).ToArray(), -1, null, ad);
+                return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray()[^F.Vocab..];
+            }
+            static float Diff(float[] x, float[] y) { float e = 0; for (int i = 0; i < x.Length; i++) e = MathF.Max(e, MathF.Abs(x[i] - y[i])); return e; }
+            float[] b = Run(null, false);
+            var failures = new List<string>();
+            foreach (var (name, sites) in F.GpuCases())
+            {
+                using var ad = F.Adapter(s, "bf", sites, gpuAmp: true, narrowToF16: true);
+                float[] f32 = Run(ad, false), bf = Run(ad, true);
+                float effect = Diff(f32, b), pred = Diff(bf, f32), bound = 2e-3f + 0.02f * effect;
+                _out.WriteLine($"mimo={mimo} {name}: effect {effect:G4}, BF16-tmp CPU prediction {pred:G3} ({pred / effect:P2} of the effect); F32-tmp CUDA bound {2e-3f + 0.003f * effect:G3}, BF16 bound {bound:G3}");
+                if (!(pred > 0)) failures.Add($"{name}: the emulation changed nothing (inert seam)");
+                if (!(pred < bound)) failures.Add($"{name}: prediction {pred} outside the BF16 bound {bound}");
+            }
+            Assert.True(failures.Count == 0, string.Join("; ", failures));
+        }
+        finally { try { File.Delete(path); } catch (IOException) { } }
+    }
+
     /// <summary>The Vulkan host's default factor storage, emulated on the CPU: <c>B' = f16(scale * B)</c>, <c>A</c> as is, scale 1 (alpha = rank).</summary>
     private static DotLLM.Core.Lora.LoraAdapter FoldScaleIntoBAsF16(DotLLM.Core.Lora.ILoraAdapter ad)
     {

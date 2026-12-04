@@ -31,6 +31,46 @@ public sealed unsafe partial class Mamba3TransformerModel
     internal Mamba3LoraMutant LoraMutant { get; set; }
     internal string? LoraMutantSite { get; set; }
 
+    /// <summary>
+    /// Test seam (#2164): compute each site delta as the GPU fused kernels do with a BF16 stage-1 tmp (the CUDA / Vulkan product default since #2142): <c>tmp = x B</c> in
+    /// F32, rounded to BF16 (round to nearest even), then <c>y += scale * A tmp</c> in F32. A CPU prediction of the BF16-tmp error, so GPU bounds rest on a number. Needs F32 factors.
+    /// </summary>
+    internal bool LoraEmulateBf16Tmp { get; set; }
+
+    private static float Bf16Rne(float v)
+    {
+        if (float.IsNaN(v)) return v;
+        uint u = BitConverter.SingleToUInt32Bits(v);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return BitConverter.UInt32BitsToSingle(u & 0xFFFF0000u);
+    }
+
+    private static void ApplyBf16TmpDelta(ILoraAdapter ad, int layer, string site, float* x, float* y, int n, int inDim, int outDim)
+    {
+        if (ad.GetLayerWeights(layer, site) is not { } w) return;
+        if (w.WeightDType != LoraWeightDType.F32 || w.ResolvedAWeightDType != LoraWeightDType.F32)
+            throw new NotSupportedException("The BF16-tmp emulation reads F32 factors only.");
+        int rank = ad.Rank;
+        float scale = ad.Alpha / rank;
+        float* B = (float*)w.BHandle, A = (float*)w.AHandle;
+        var tmp = new float[rank];
+        for (int t = 0; t < n; t++)
+        {
+            for (int r = 0; r < rank; r++)
+            {
+                float s = 0;
+                for (int k = 0; k < inDim; k++) s += B[(long)r * inDim + k] * x[(long)t * inDim + k];
+                tmp[r] = Bf16Rne(s);
+            }
+            for (int m = 0; m < outDim; m++)
+            {
+                float d = 0;
+                for (int r = 0; r < rank; r++) d += A[(long)m * rank + r] * tmp[r];
+                y[(long)t * outDim + m] += scale * d;
+            }
+        }
+    }
+
     /// <inheritdoc/>
     public bool SupportsRuntimeLora => true;
 
@@ -79,7 +119,10 @@ public sealed unsafe partial class Mamba3TransformerModel
             }
             ILoraAdapter use = LoraMutant == Mamba3LoraMutant.UnscaledDelta ? new ScaledLoraAdapter(ad, ad.Rank / ad.Alpha) : ad;
             fixed (float* xp = x) fixed (float* yp = y)
-                LoraProjection.Apply(use, key, site, xp, yp, n, inDim, outDim, threadPool: null);
+            {
+                if (LoraEmulateBf16Tmp) ApplyBf16TmpDelta(use, key, site, xp, yp, n, inDim, outDim);
+                else LoraProjection.Apply(use, key, site, xp, yp, n, inDim, outDim, threadPool: null);
+            }
         };
     }
 }

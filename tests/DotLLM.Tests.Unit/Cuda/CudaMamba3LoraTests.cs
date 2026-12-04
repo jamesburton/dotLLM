@@ -62,10 +62,12 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
     private static float[] Copy(ITensor t) => new ReadOnlySpan<float>((void*)t.DataPointer, (int)(t.Shape[0] * t.Shape[1])).ToArray();
     private static int[] Pos => Enumerable.Range(0, F.Prompt.Length).ToArray();
 
-    private static float[] Cpu(F.Shape s, string path, ILoraAdapter? adapter)
+    /// <summary>The CPU oracle; <paramref name="bf16Tmp"/> rounds the stage-1 tmp to BF16 exactly as the GPU kernels' BF16 mode (the CPU prediction of that mode).</summary>
+    private static float[] Cpu(F.Shape s, string path, ILoraAdapter? adapter, bool bf16Tmp = false)
     {
         using var sf = SafetensorsFile.Open(path);
         using var m = Mamba3TransformerModel.FromLoadedWeights(F.Config(s), F.LoadWeights(s, sf), sf);
+        m.LoraEmulateBf16Tmp = bf16Tmp;
         using ITensor r = ((IModel)m).Forward(F.Prompt, Pos, -1, null, adapter);
         return Copy(r)[^F.Vocab..];
     }
@@ -78,12 +80,17 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
 
     private static IEnumerable<(int, string)> Sites(string group) => F.AllSites().Where(x => group == "*" || x.Item2 == group);
 
-    /// <summary>Runs the prompt on a fresh CUDA model; <paramref name="configure"/> runs first (mutants, tmp mode), <paramref name="inspect"/> after (applied-site counts).</summary>
+    /// <summary>
+    /// Runs the prompt on a fresh CUDA model; <paramref name="configure"/> runs first (mutants, tmp mode), <paramref name="inspect"/> after (applied-site counts). The stage-1 tmp is
+    /// pinned to F32 first: the product default became BF16 with #2142, which moved the all-sites group by the BF16 rounding (CPU-predicted 0.0104 SISO / 0.0045 MIMO, measured
+    /// on the RTX 3060 at 97b2d8ab to the same digits) past the F32-tmp bounds. BF16 is checked by <see cref="Bf16Tmp_MatchesTheCpuBf16Prediction_AndIsTheDefault"/>.
+    /// </summary>
     private static float[] Gpu(F.Shape s, string path, ILoraAdapter? adapter, Action<CudaMamba3TransformerModel>? configure = null, Action<CudaMamba3TransformerModel>? inspect = null)
     {
         using var model = Build(s, path, out var sf);
         using (sf)
         {
+            model.LoraTmpBf16Override = false;
             configure?.Invoke(model);
             using ITensor r = ((IModel)model).Forward(F.Prompt, Pos, -1, null, adapter);
             var o = Copy(r);
@@ -123,16 +130,23 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
 
     [SkippableTheory]
     [MemberData(nameof(Shapes))]
-    public void Bf16Tmp_StaysWithinItsBound(bool mimo)
+    public void Bf16Tmp_MatchesTheCpuBf16Prediction_AndIsTheDefault(bool mimo)
     {
         Skip.IfNot(Cuda() && Ptx() is not null, "no CUDA device / PTX");
         var s = F.S(mimo); string path = Fixture(s);
         float[] baseLogits = Gpu(s, path, null);
         using var ad = F.Adapter(s, "bf", F.AllSites(), gpuAmp: true, narrowToF16: true);
         float[] a = Gpu(s, path, ad, configure: m => m.LoraTmpBf16Override = true);
-        float effect = MaxDiff(Cpu(s, path, ad), baseLogits), err = MaxDiff(a, Cpu(s, path, ad));
-        _out.WriteLine($"mimo={mimo} BF16 tmp: effect {effect:G4}, CUDA-vs-CPU {err:G3}");
-        Assert.True(err < AbsTol + BfEffectFrac * effect);
+        float[] dflt = Gpu(s, path, ad, configure: m => m.LoraTmpBf16Override = null);   // the product default (DOTLLM_LORA_TMP unset)
+        float[] cpuF32 = Cpu(s, path, ad), cpuBf16 = Cpu(s, path, ad, bf16Tmp: true);
+        float effect = MaxDiff(cpuF32, baseLogits), pred = MaxDiff(cpuBf16, cpuF32);
+        float errPred = MaxDiff(a, cpuBf16), errF32 = MaxDiff(a, cpuF32);
+        // vs the CPU BF16 prediction: F32 accumulation-order noise plus the odd tmp element whose BF16 rounding flips on a different F32 sum (a fraction of the prediction).
+        float boundPred = AbsTol + EffectFrac * effect + 0.5f * pred, boundF32 = AbsTol + BfEffectFrac * effect;
+        _out.WriteLine($"mimo={mimo} BF16 tmp: effect {effect:G4}, CPU BF16 prediction {pred:G3}; CUDA-vs-CPU-BF16 {errPred:G3} (bound {boundPred:G3}); CUDA-vs-CPU-F32 {errF32:G3} (bound {boundF32:G3}); default == BF16: {a.AsSpan().SequenceEqual(dflt)}");
+        Assert.True(errPred < boundPred, $"CUDA BF16 tmp differs from the CPU BF16 prediction by {errPred}");
+        Assert.True(errF32 < boundF32, $"CUDA BF16 tmp differs from the F32 CPU model by {errF32}");
+        Assert.True(a.AsSpan().SequenceEqual(dflt), "the default tmp mode is not BF16 (DOTLLM_LORA_TMP unset)");
     }
 
     /// <summary>Mutants: skip in_proj only, skip out_proj only (host seam <c>LoraSkipSite</c>), wrong layer, unscaled delta (dropped <c>alpha / rank</c>), skip everything.</summary>
@@ -206,6 +220,7 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
         using var other = F.Adapter(s, "other", F.AllSites(), gpuAmp: true, seed: 99, narrowToF16: true);
         float[] cpuAd = Cpu(s, path, ad), cpuBase = Cpu(s, path, null);
         using var model = Build(s, path, out var sf);
+        model.LoraTmpBf16Override = false;   // F32 tmp for the tight CPU comparison (the BF16 default is checked by Bf16Tmp_...)
         using (sf)
         {
             var cfg = F.Config(s);
