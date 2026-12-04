@@ -133,8 +133,8 @@ naming the model; **None** = the model has no implementation on that backend):
 | Mamba-3 | **refuses** | **refuses** | **refuses** |
 | OVHcloud Olala | **refuses** | None | **refuses** |
 | Inkling 2 | **refuses** | None | **refuses** |
-| Qwen3.5 dense hybrid on a `--gpu-layers N` CUDA/CPU split (`HybridQwen3HybridDenseTransformerModel`) | None | **applies** on both halves (#2143): GPU head F16 factors on the device, CPU tail host factors, each through a `LayerWindowLoraAdapter` (CUDA-verified on the RTX 3060 at 0e359ad4: `HybridQwen3HybridDenseTransformerModelSplitParityTests.HybridForward_UnderAnAdapter_MatchesCpuOracleUnderTheSameAdapter`, max |diff| 1.4e-4) | None |
-| Multi-device pipeline (`CudaPipelineTransformerModel`, `VulkanPipelineTransformerModel`), `HybridVulkanCudaTransformerModel` | None | **applies** (#2143): each stage / half applies its window of the adapter (stage-local layer indices) on its own device, factors staged per device; dense layer sites only (q/k/v/o, gate/up/down); CUDA tests `CudaPipelineParityTests` and `HybridVulkanCudaParityTests` adapter cases written, awaiting a CUDA runner (per-site-class cases included); the inherited CUDA rank cap (256) applies until the rank-cap follow-up lands | **applies** (Vulkan pipeline: each stage is a `VulkanTransformerModel`; pipelined `ForwardBatch` carries each request's adapter) |
+| Qwen3.5 dense hybrid on a `--gpu-layers N` CUDA/CPU split (`HybridQwen3HybridDenseTransformerModel`) | None | **applies** on both halves (#2143): GPU head F16 factors on the device, CPU tail host factors, each through a `LayerWindowLoraAdapter` (CUDA-verified on the RTX 3060 at 0e359ad4, split 2: `HybridQwen3HybridDenseTransformerModelSplitParityTests.HybridForward_UnderAnAdapter_MatchesCpuOracleUnderTheSameAdapter`, split under the adapter vs the CPU under the adapter max |diff| 1.4e-4 against an adapter effect of 0.26; the no-adapter split and the base forward after the adapter 5.2e-8; splits 1 and 3 added since, awaiting a runner) | None |
+| Multi-device pipeline (`CudaPipelineTransformerModel`, `VulkanPipelineTransformerModel`), `HybridVulkanCudaTransformerModel` | None | **applies** (#2143): each stage / half applies its window of the adapter (stage-local layer indices) on its own device, factors staged per device; dense layer sites only (q/k/v/o, gate/up/down); GPU-verified on the RTX 3060 (`CudaPipelineParityTests` 19 passed + 6 cross-device skips, `HybridVulkanCudaParityTests` 17/17, at 2b3afc64; per-site-class cases included); the CUDA delta scratch of this build holds rank 256, so a wider adapter is refused at admission until #2140 sizes the scratch per adapter | **applies** (Vulkan pipeline: each stage is a `VulkanTransformerModel`; pipelined `ForwardBatch` carries each request's adapter) |
 | Encoders (BERT / nomic-bert / EmbeddingGemma) | **refuses** | None | **refuses** |
 
 The dense GPU hosts decide **per site**, not per model. `CudaTransformerModel` applies q/k/v/o and dense gate/up/down; `RequireAdapterAcceptable` refuses, naming them, only the
@@ -183,8 +183,18 @@ the adapter. Verified on the CPU by merging the adapter into the F32 weights of 
 A model whose layers run on more than one device never sees a global layer index on each device: the GPU/CPU split's CPU tail and every pipeline stage index their layers
 from 0. `LayerWindowLoraAdapter(adapter, first, count)` is a view of layers `[first, first + count)` re-indexed from 0 (factors shared, not copied, not owned), and each
 half receives the window it owns: the same adapter is applied on whichever device runs each layer, the factors are staged on that device only (F16 on CUDA, the Vulkan
-adapter cache on Vulkan, host memory on the CPU tail), and the adapter is validated against BOTH halves before the first one runs, so a refusal never leaves one half advanced.
-The CUDA dense-FP16 layer loops (pipeline stage, Vulkan+CUDA hybrid) share `CudaWindowLora`. Switching adapters on a CUDA stage restages its factors (one resident adapter per device).
+adapter cache on Vulkan, host memory on the CPU tail).
+
+- **Windows and admission are cached per adapter** (`LoraLayerWindows`, a `ConditionalWeakTable`): the windows of an adapter are created once, so admitting another adapter on
+  a request thread can neither hand a running forward another adapter's window nor make it re-stage its factors (nor, on the Qwen3.5 head, recapture its CUDA graph). Admission
+  is read-only and its pass is cached, so a decode step pays one table lookup.
+- **Refused before any device runs.** Admission checks every device's window (sites, shapes at each stage's GLOBAL layer for per-layer head widths, region, rank, DoRA, an
+  entry outside the model, the diffusion self-conditioning entry, which no split host has a site for). Then, still before the first device runs, every device's factors are
+  staged or uploaded (CUDA: admitted against free VRAM; a dtype or value the device cannot hold becomes `LoraNotSupportedException`) and the delta scratch sized; the pipelined
+  batches do this for every request's window before any request runs. A refusal at any of these steps leaves every device's KV untouched.
+- The CUDA dense-FP16 layer loops (pipeline stage, Vulkan+CUDA hybrid) share `CudaWindowLora`: staged copies are kept per window until the adapter is released (matched by
+  `LoraAdapterIdentity.Root`, through window and scaled views) or VRAM runs short, when copies the current forward does not use are evicted; the per-request selection in
+  a pipelined batch is a pointer flip, so the CUDA request in flight never loses its factors.
 
 ## Qwen4-Exp CPU path (#845)
 

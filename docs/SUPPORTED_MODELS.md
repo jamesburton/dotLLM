@@ -120,7 +120,7 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | `Gemma`, `Gemma2`, `Gemma3` | applies | refuses | applies |
 | `Gemma4`, `DiffusionGemma` | applies | refuses | refuses |
 | `Olmo2`, `SmolLM3`, Granite with non-foldable scalars | applies | refuses | applies |
-| `Qwen3HybridDense` (Bonsai 2 / 2.5) | applies | applies (refuses on a `--gpu-layers N` split) | applies |
+| `Qwen3HybridDense` (Bonsai 2 / 2.5) | applies | applies (also on a `--gpu-layers N` CUDA/CPU split, both halves, #2143) | applies |
 | `Qwen3MoeHybrid` | applies (experts, GDN, attention, shared expert, router `mlp.gate`, shared-expert gate vector; #2121, #2131) | applies (same sites; the router / gate-vector hooks are build-verified, RTX 3060 run pending) | applies (same sites; rank <= 32; #2121, #2131) |
 | `Qwen4Exp` | applies | None | refuses |
 | `Lfm2Moe` | applies | refuses | refuses |
