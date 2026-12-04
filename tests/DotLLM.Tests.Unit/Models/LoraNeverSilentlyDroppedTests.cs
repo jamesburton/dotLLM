@@ -417,6 +417,37 @@ public sealed class LoraNeverSilentlyDroppedTests
         if (absorbed) Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH))));
     }
 
+    /// <summary>
+    /// #2221: the absorbed MLA kv_b chains read <c>DOTLLM_LORA_TMP</c> (BF16 / F32 intermediate). An invalid value fails at ADMISSION with the shared parser's
+    /// <see cref="ArgumentException"/> (not mid-forward, not per layer), is parsed once, and a host that does not take the absorbed path is unaffected.
+    /// </summary>
+    [Fact]
+    public void VulkanDenseHost_AbsorbedMla_InvalidLoraTmpEnv_FailsAtAdmission()
+    {
+        const string Var = "DOTLLM_LORA_TMP";
+        string? prev = Environment.GetEnvironmentVariable(Var);
+        try
+        {
+            var absorbed = VulkanWithLayers(absorbed: true, ("mla", 4));
+            var expanded = VulkanWithLayers(absorbed: false, ("mla", 4));
+            Environment.SetEnvironmentVariable(Var, "fp32");
+            DotLLM.Vulkan.VulkanTransformerModel.ResetMlaLoraTmpEnvCache();
+            var ex = Assert.Throws<ArgumentException>(() => absorbed.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH))));
+            Assert.Contains(Var, ex.Message);
+            expanded.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH)));   // the expanded path never reads the variable
+            Environment.SetEnvironmentVariable(Var, "f32");
+            DotLLM.Vulkan.VulkanTransformerModel.ResetMlaLoraTmpEnvCache();
+            absorbed.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH)));
+            Environment.SetEnvironmentVariable(Var, "fp32");   // parsed once: the cached valid value stands until reset
+            absorbed.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH)));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(Var, prev);
+            DotLLM.Vulkan.VulkanTransformerModel.ResetMlaLoraTmpEnvCache();
+        }
+    }
+
     /// <summary>An adapter that cannot list its sites cannot be checked against MLA / MoE layers, so it is refused rather than risk dropping entries.</summary>
     [Fact]
     public void VulkanDenseHost_NonEnumerableAdapter_IsRefusedOnMoeLayers()

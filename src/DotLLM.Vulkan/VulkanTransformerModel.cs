@@ -79,6 +79,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanTransformerModel));   // #2171
+        if (_mlaAbsorbed && MlaLoraHeadTmpBf16Override is null) _ = MlaTmpEnvBf16;   // a bad DOTLLM_LORA_TMP fails here (ArgumentException), not mid-forward (#2221)
         if (IsGemma4Backbone)
             throw new LoraNotSupportedException(GetType(), "The Vulkan Gemma 4 attention / FFN recorders have no LoRA hook (CPU applies Gemma 4 adapters).");
         if (_weights is null) return;   // not constructed (reflection): class-level capability only
@@ -6990,8 +6991,14 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     internal static bool? MlaLoraHeadTmpBf16Override;
 
     /// <summary>BF16 intermediate for the absorbed kv_b chains: wanted by the mode and supported (the BF16 shaders need <c>storageBuffer16BitAccess</c>), else F32.</summary>
-    private bool MlaHeadTmpBf16 => _mlaLoraHeadBo is not null && _mlaLoraHeadBx is not null
-        && (MlaLoraHeadTmpBf16Override ?? VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")));
+    private bool MlaHeadTmpBf16 => _mlaLoraHeadBo is not null && _mlaLoraHeadBx is not null && (MlaLoraHeadTmpBf16Override ?? MlaTmpEnvBf16);
+
+    // DOTLLM_LORA_TMP parsed once with the shared strict parser (an unknown value throws ArgumentException; checked at admission, so never mid-forward).
+    private static bool? s_mlaTmpEnvBf16;
+    private static bool MlaTmpEnvBf16 => s_mlaTmpEnvBf16 ??= VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
+
+    /// <summary>Test seam: forget the parsed <c>DOTLLM_LORA_TMP</c> so the next admission re-reads the environment.</summary>
+    internal static void ResetMlaLoraTmpEnvCache() => s_mlaTmpEnvBf16 = null;
 
     private VulkanLoraAdapter.LayerBuffers? MlaLoraSite(int layer, string proj)
         => _currentLora?.Get(MlaLoraMutant == MlaLoraMutantKind.WrongLayer ? layer ^ 1 : layer, proj);
