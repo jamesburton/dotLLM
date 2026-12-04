@@ -90,6 +90,143 @@ public sealed class Gemma4LoraBf16PredictionCpuTests : IDisposable
         Assert.True(Kit.MaxDiff(f32, all) < 0.1f * effect, "the every-matrix prediction still tracks the adapter");
     }
 
+    /// <summary>
+    /// Which model does a device that stores EVERY weight as F16 (the CUDA loader narrows each F32 matrix on upload) actually run? Its hook arm is a NARROWED base plus the adapter; its merged arm is the narrowed merged
+    /// weights. Printing both against the F32 adapter shows whether "every matrix narrowed" describes the device for both arms (then the merged oracle is right to narrow everything) or only the merged one.
+    /// </summary>
+    [Fact]
+    public void NarrowedBase_Hook_VsNarrowedMerged_AttentionOnly()
+    {
+        var cfg = Kit.MoeCfg;
+        var spec = new Kit.Spec(Ffn: false);
+        string basePath = Write(SyntheticGemma4Gguf.BuildGemma4(cfg, Seed));
+        string narrowedBasePath = Write(SyntheticGemma4Gguf.BuildTransformed(cfg, false, Seed, (name, inK, outM, w) =>
+        {
+            var r = (float[])w.Clone();
+            for (int i = 0; i < r.Length; i++) r[i] = (float)(Half)r[i];
+            return r;
+        }));
+        using var adapter = Kit.BuildAdapter("narrowed-hook", cfg, spec);
+        float[] none = Kit.CpuRun(basePath, null, false, Tok, Pos), f32 = Kit.CpuRun(basePath, adapter, false, Tok, Pos);
+        float[] hookNarrowed = Kit.CpuRun(narrowedBasePath, adapter, false, Tok, Pos);
+        float[] mergedAll = Kit.CpuRun(Write(Kit.BuildMerged(cfg, false, Seed, spec, roundWeightsF16: true, scope: Kit.F16Scope.EveryMatrix)), null, false, Tok, Pos);
+        float[] mergedExact = Kit.CpuRun(Write(Kit.BuildMerged(cfg, false, Seed, spec)), null, false, Tok, Pos);
+        _out.WriteLine($"attention-only effect={Kit.MaxDiff(none, f32):E3}; F32 hook vs narrowed-base hook={Kit.MaxDiff(f32, hookNarrowed):E3}; F32 hook vs every-matrix-narrowed merged={Kit.MaxDiff(f32, mergedAll):E3}; "
+            + $"narrowed-base hook vs every-matrix-narrowed merged={Kit.MaxDiff(hookNarrowed, mergedAll):E3}; exact merged vs F32 hook={Kit.MaxDiff(mergedExact, f32):E3}");
+    }
+
+    /// <summary>
+    /// The noise floor of a device-vs-emulator BF16-tmp comparison. A GPU reduces the stage-1 dot product in a different order than the CPU, so its pre-rounding value differs by a few F32 ulps and a few near-tie
+    /// BF16 roundings flip; where the model amplifies rounding (attention, bidirectional diffusion) each flip is NOT small. Emulator vs the same emulator with a 1e-6 relative perturbation of the stage-1 sum measures how far
+    /// two correct implementations of "BF16 tmp" can be apart; a device-vs-emulator gate must be judged against it, not against a fixed bound. The runner measured (Vulkan vs emulator): diffusion 1.933e-1,
+    /// moe-all 2.012e-2, moe-attn 2.616e-2, dense-ple 3.499e-3, moe-ffn 3.310e-3.
+    /// </summary>
+    [Fact]
+    public void Bf16Tmp_NoiseFloor_OfTheEmulatorComparison()
+    {
+        var rows = new (SyntheticGemma4Config Cfg, Kit.Spec Spec, bool Diffusion, string Name, float Measured)[]
+        {
+            (Kit.MoeCfg, new Kit.Spec(), true, "diffusion-hybrid", 1.933e-1f),
+            (Kit.MoeCfg, new Kit.Spec(), false, "moe-all", 2.012e-2f),
+            (Kit.MoeCfg, new Kit.Spec(Ffn: false), false, "moe-attn", 2.616e-2f),
+            (Kit.DenseCfg, new Kit.Spec(), false, "dense-ple", 3.499e-3f),
+            (Kit.MoeCfg, new Kit.Spec(Attention: false), false, "moe-ffn", 3.310e-3f),
+        };
+        foreach (var r in rows)
+        {
+            string basePath = Write(r.Diffusion ? SyntheticGemma4Gguf.BuildDiffusionGemma(r.Cfg, Seed) : SyntheticGemma4Gguf.BuildGemma4(r.Cfg, Seed));
+            using var adapter = Kit.BuildAdapter("noise-" + r.Name, r.Cfg, r.Spec);
+            float[] f32 = Kit.CpuRun(basePath, adapter, r.Diffusion, Tok, Pos);
+            float[] emu = Kit.CpuRun(basePath, adapter, r.Diffusion, Tok, Pos, bf16Tmp: true);
+            float[] noisy = Kit.CpuRun(basePath, adapter, r.Diffusion, Tok, Pos, bf16Tmp: true, stage1Noise: 1e-6f);
+            float[] noisier = Kit.CpuRun(basePath, adapter, r.Diffusion, Tok, Pos, bf16Tmp: true, stage1Noise: 1e-5f);
+            float[] drifted = Kit.CpuRun(basePath, adapter, r.Diffusion, Tok, Pos, bf16Tmp: true, stage1Noise: 1e-3f);
+            _out.WriteLine($"{r.Name}: BF16-tmp shift vs F32={Kit.MaxDiff(f32, emu):E3}; emulator vs emulator+1e-6 noise={Kit.MaxDiff(emu, noisy):E3}; vs +1e-5 noise={Kit.MaxDiff(emu, noisier):E3}; vs +1e-3 noise (the Vulkan/CUDA base-vs-CPU activation drift is 4e-4..6e-3 relative)={Kit.MaxDiff(emu, drifted):E3}; runner-measured Vulkan vs emulator={r.Measured:E3}");
+        }
+    }
+
+    /// <summary>The emulator is only as good as its coverage: counts how many times the stage-1 seam fires in one forward against the number of hooked sites (a site the seam misses is rounded on the device but not predicted).</summary>
+    [Fact]
+    public void Bf16Tmp_EmulatorSeam_FiresOncePerSite()
+    {
+        foreach (var (cfg, spec, diffusion, name) in new (SyntheticGemma4Config, Kit.Spec, bool, string)[]
+        {
+            (Kit.MoeCfg, new Kit.Spec(), false, "moe-all"), (Kit.MoeCfg, new Kit.Spec(Ffn: false), false, "moe-attn"),
+            (Kit.DenseCfg, new Kit.Spec(), false, "dense-ple"), (Kit.MoeCfg, new Kit.Spec(), true, "diffusion-hybrid"),
+        })
+        {
+            string basePath = Write(diffusion ? SyntheticGemma4Gguf.BuildDiffusionGemma(cfg, Seed) : SyntheticGemma4Gguf.BuildGemma4(cfg, Seed));
+            using var adapter = Kit.BuildAdapter("count-" + name, cfg, spec);
+            int calls = 0;
+            var (model, gguf, _) = DotLLM.Models.ModelLoader.LoadFromGguf(basePath, DotLLM.Core.Configuration.ThreadingConfig.SingleThreaded);
+            using (gguf) using (model)
+            {
+                DotLLM.Cpu.Kernels.LoraDelta.TestStage1Hook = _ => calls++;
+                try
+                {
+                    if (diffusion) { model.SetDiffusionSelfCond(ReadOnlySpan<float>.Empty, 0, scUse: 0f); using var d = model.Forward(Tok, Pos, -1, null, adapter, DotLLM.Core.Attention.AttentionMaskSpec.Hybrid(5)); }
+                    else { using var t = model.Forward(Tok, Pos, -1, null, adapter, DotLLM.Core.Attention.AttentionMaskSpec.Causal); }
+                }
+                finally { DotLLM.Cpu.Kernels.LoraDelta.TestStage1Hook = null; }
+            }
+            int sites = Kit.Sites(cfg, spec).Count();
+            _out.WriteLine($"{name}: stage-1 seam fired {calls} times; hooked sites {sites}");
+        }
+    }
+
+    private static List<(string Name, DotLLM.Core.Configuration.QuantizationType Type, long Elements)> TensorTypes(string path)
+    {
+        using var g = DotLLM.Models.Gguf.GgufFile.Open(path);
+        return g.Tensors.Select(t => (t.Name, t.QuantizationType, t.Shape.ElementCount)).OrderBy(t => t.Name, StringComparer.Ordinal).ToList();
+    }
+
+    /// <summary>
+    /// The base and the merged fixture must be stored EXACTLY alike (same tensors, same per-tensor type, same shape): every fixture here is all-F32, which the CUDA loader narrows to F16 on upload for
+    /// BOTH, so a merged oracle that disagrees with the hook arm is a statement about F16 narrowing of the merged values, not about the fixture types (#2159).
+    /// </summary>
+    [Fact]
+    public void BaseAndMergedFixtures_CarryIdenticalPerTensorTypes()
+    {
+        foreach (var (cfg, spec, diffusion) in new (SyntheticGemma4Config, Kit.Spec, bool)[]
+        {
+            (Kit.MoeCfg, new Kit.Spec(Ffn: false), false), (Kit.MoeCfg, new Kit.Spec(), false), (Kit.DenseCfg, new Kit.Spec(), false), (Kit.MoeCfg, new Kit.Spec(Grid: true), false), (Kit.MoeCfg, new Kit.Spec(), true),
+        })
+        {
+            string b = Write(spec.Grid ? Kit.GridBase(cfg, diffusion, Seed) : (diffusion ? SyntheticGemma4Gguf.BuildDiffusionGemma(cfg, Seed) : SyntheticGemma4Gguf.BuildGemma4(cfg, Seed)));
+            string m = Write(Kit.BuildMerged(cfg, diffusion, Seed, spec));
+            string mF16 = Write(Kit.BuildMerged(cfg, diffusion, Seed, spec, roundWeightsF16: true, scope: Kit.F16Scope.EveryMatrix));
+            var tb = TensorTypes(b);
+            Assert.Equal(tb, TensorTypes(m));
+            Assert.Equal(tb, TensorTypes(mF16));   // even the "F16-narrowed" prediction stores F32 (values rounded, type unchanged)
+            Assert.All(tb.Where(t => t.Elements > 1), t => Assert.Equal(DotLLM.Core.Configuration.QuantizationType.F32, t.Type));
+        }
+    }
+
+    /// <summary>
+    /// The exact-merge grid: base weights on a 2^-9 grid, A on 2^-3, B on 2^-6, power-of-two scale. Every merged weight is then exactly F16-representable, so narrowing the merged (or the base) model to F16 is a
+    /// NO-OP (max logit difference exactly 0) and the hook model equals the merged model to F32 accumulation order (a device that narrows every weight to F16 holds the merged model exactly).
+    /// </summary>
+    [Fact]
+    public void ExactGrid_MergedModelIsF16Exact_AndHookEqualsMerged()
+    {
+        foreach (var (spec, name) in new[] { (new Kit.Spec(Ffn: false, Grid: true), "grid-attn"), (new Kit.Spec(Grid: true), "grid-all"), (new Kit.Spec(Attention: false, Grid: true), "grid-ffn") })
+        {
+            var cfg = Kit.MoeCfg;
+            string basePath = Write(Kit.GridBase(cfg, false, Seed));
+            using var adapter = Kit.BuildAdapter(name, cfg, spec);
+            float[] none = Kit.CpuRun(basePath, null, false, Tok, Pos), hook = Kit.CpuRun(basePath, adapter, false, Tok, Pos);
+            float[] merged = Kit.CpuRun(Write(Kit.BuildMerged(cfg, false, Seed, spec)), null, false, Tok, Pos);
+            float[] mergedF16 = Kit.CpuRun(Write(Kit.BuildMerged(cfg, false, Seed, spec, roundWeightsF16: true, scope: Kit.F16Scope.EveryMatrix)), null, false, Tok, Pos);
+            float[] baseF16 = Kit.CpuRun(Write(SyntheticGemma4Gguf.BuildTransformed(cfg, false, Seed, (n, k, m, w) => { var r = Kit.OnGrid(w); for (int i = 0; i < r.Length; i++) r[i] = (float)(Half)r[i]; return r; })), null, false, Tok, Pos);
+            float effect = Kit.MaxDiff(none, hook);
+            _out.WriteLine($"{name}: effect={effect:E3}  hook-vs-merged={Kit.MaxDiff(hook, merged):E3}  merged vs F16-narrowed merged={Kit.MaxDiff(merged, mergedF16):E3}  base vs F16-narrowed base={Kit.MaxDiff(none, baseF16):E3}");
+            Assert.True(effect > 0.1f, $"{name}: the grid adapter must visibly move the logits ({effect:E3})");
+            Assert.Equal(0f, Kit.MaxDiff(merged, mergedF16));   // narrowing is a no-op: the grid values are F16-exact
+            Assert.Equal(0f, Kit.MaxDiff(none, baseF16));
+            Assert.True(Kit.MaxDiff(hook, merged) <= 1e-4f + 1e-4f * effect, $"{name}: hook vs the exactly merged model {Kit.MaxDiff(hook, merged):E3}");
+        }
+    }
+
     [Fact]
     public void DensePleSharedKv_AllSites() => Predict(Kit.DenseCfg, new Kit.Spec(), "dense-ple", expectBigAttentionShift: true);
 }

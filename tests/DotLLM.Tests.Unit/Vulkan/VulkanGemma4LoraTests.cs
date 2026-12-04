@@ -115,8 +115,22 @@ public sealed class VulkanGemma4LoraTests : IDisposable
         Assert.Equal(expectFormat, fmt);
         Assert.True(effect > EffectMin, $"{what}: the adapter must visibly move the Vulkan logits (effect {effect:E3}), else the parity below cannot fail");
         AssertCpuClose(cpuBase, vkBase, 0f, what + " (base, no adapter)");   // the fixture is stable across backends, so the adapter parity measures the delta
-        Assert.True(vsMerged <= Bound(effect), $"{what}: Vulkan adapter vs the adapter merged into F32 weights differ by {vsMerged:E3} > {Bound(effect):E3} (effect {effect:E3})");
-        AssertCpuClose(cpuAd, vkAd, effect, what + " (adapter, vs CPU)");
+        // alpha / rank not a power of two: the host folds the scale into B BEFORE narrowing it to 16 bits, so the device holds B' = F16(scale * B) (a 2^-12 relative re-rounding the CPU adapter does not have).
+        // That is PREDICTED on the CPU (the device-held adapter) and asserted tightly against it; the plain CPU adapter / merged weights are allowed exactly that predicted shift (x1.5) on top.
+        float heldShift = 0f;
+        if (expectFormat == VulkanLoraAdapter.FactorFormat.F16 && !Kit.IsPowerOfTwoScale(spec.Alpha / spec.Rank))
+        {
+            using var held = Kit.BuildDeviceHeldAdapter("vk-g4-held-" + what, cfg, spec);
+            float[] cpuHeld = Cpu(basePath, held, diffusion);
+            heldShift = Kit.MaxDiff(cpuAd, cpuHeld);
+            float vsHeld = Kit.MaxDiff(vkAd, cpuHeld);
+            _out.WriteLine($"{what}: scale {spec.Alpha / spec.Rank} is not a power of two: device-held F16(scale*B) predicted shift vs the plain CPU adapter {heldShift:E3} ({heldShift / effect:P2} of effect); vulkan vs the device-held CPU adapter {vsHeld:E3} (bound {Bound(effect):E3})");
+            Assert.True(heldShift > 0f, $"{what}: the folded-scale re-rounding must be live on the CPU prediction");
+            Assert.True(vsHeld <= Bound(effect), $"{what}: Vulkan adapter vs the CPU adapter holding the factors as the device does (F16(scale*B)) {vsHeld:E3} > {Bound(effect):E3}");
+        }
+        float mergedBound = Bound(effect) + 1.5f * heldShift;
+        Assert.True(vsMerged <= mergedBound, $"{what}: Vulkan adapter vs the adapter merged into F32 weights differ by {vsMerged:E3} > {mergedBound:E3} (effect {effect:E3}, predicted folded-scale shift {heldShift:E3})");
+        AssertCpuClose(cpuAd, vkAd, effect + 1.5f * heldShift / EffectFrac, what + " (adapter, vs CPU)");
         if (expectFormat == VulkanLoraAdapter.FactorFormat.F16) AssertReducedPrecisionArms(basePath, spv, cfg, diffusion, spec, adapter, vkBase, vkAd, cpuBase, effect, what);
         return (vkBase, vkAd, vkMerged, effect);
     }
@@ -153,8 +167,14 @@ public sealed class VulkanGemma4LoraTests : IDisposable
         float[] vkTmp = Vk(basePath, spv, m => { m.LoraTmpBf16Override = true; return Forward(m, adapter, diffusion); });
         float tmpVsEmu = Kit.MaxDiff(vkTmp, cpuEmuTmp), tmpVsF32 = Kit.MaxDiff(vkTmp, vkAd);
         _out.WriteLine($"{what} BF16 tmp: predicted shift {pTmp:E3} ({pTmp / effect:P2} of effect)  vulkan-vs-cpu-emulated={tmpVsEmu:E3} (bound {tight:E3})  vulkan-vs-f32-tmp={tmpVsF32:E3} (margin 3x = {3 * pTmp + MergeFloor:E3})");
-        Assert.True(tmpVsEmu <= tight, $"{what}: BF16 tmp on Vulkan vs the CPU BF16-tmp emulation {tmpVsEmu:E3} > {tight:E3}");
+        // NOT a pointwise comparison: the stage-1 sum the device rounds is computed from ITS activations, which differ from the CPU's by the base drift (~1e-3 relative, printed as vulkan-base-vs-cpu-base), and a
+        // relative 1e-3 perturbation decides ~25% of the BF16 near-tie roundings, so the device and the emulator realise DIFFERENT roundings of the same distribution (CPU noise-floor test
+        // Bf16Tmp_NoiseFloor_OfTheEmulatorComparison: emulator vs emulator+1e-3 noise is 0.28 for the diffusion fixture, where the runner measured 0.19, and 1.8e-2 for moe-attn, runner 2.6e-2). A pointwise bound
+        // would therefore gate on the realisation, not on the kernel. The gate is the SIZE of the shift: it must be live (>= 0.3x the prediction: a dropped or F32 stage-1 store would give ~0), no larger than
+        // 3x the prediction (a doubled or mis-scaled delta moves it far more), and the device-vs-emulator distance no larger than 2.5x the prediction (two independent realisations differ by ~sqrt2 x the shift).
+        Assert.True(tmpVsEmu <= 2.5f * pTmp + tight, $"{what}: BF16 tmp on Vulkan vs the CPU BF16-tmp emulation {tmpVsEmu:E3} > 2.5 x predicted shift {pTmp:E3} + {tight:E3}");
         Assert.True(tmpVsF32 <= 3 * pTmp + MergeFloor, $"{what}: BF16 vs F32 tmp moved the logits by {tmpVsF32:E3} > 3 x predicted {pTmp:E3}");
+        Assert.True(tmpVsF32 >= 0.3f * pTmp, $"{what}: BF16 vs F32 tmp moved the logits by only {tmpVsF32:E3} < 0.3 x predicted {pTmp:E3}: the BF16 stage-1 store is not live");
         Assert.True(tmpVsF32 > 0f, $"{what}: the BF16-tmp arm must differ from the F32 arm");
     }
 

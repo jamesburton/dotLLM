@@ -110,8 +110,9 @@ public sealed class CudaGemma4LoraTests : IDisposable
             + $"| BF16 tmp: vs-cpu-emulated-bf16={bfVsEmu:E3} vs-cuda-f32={bfVsF32:E3} (predicted BF16-tmp shift {pTmp:E3} = {pTmp / effect:P2} of effect; margin 3x = {3 * pTmp + Floor:E3}) vs-cpu-f32={Kit.MaxDiff(cuAdBf16, cpuAd):E3}");
         Assert.True(effect > EffectMin, $"{what}: the adapter must visibly move the CUDA logits ({effect:E3})");
         Assert.True(vsCpu <= bound, $"{what}: CUDA adapter (F32 tmp) vs CPU adapter {vsCpu:E3} > {bound:E3}");
-        Assert.True(mergedOracle <= bound, $"{what}: the CUDA merged-weights MODEL differs from its own CPU prediction by {mergedOracle:E3} > {bound:E3}: the merged oracle, not the hook, is off (the hook already matched the CPU adapter within {vsCpu:E3})");
-        Assert.True(vsMerged <= bound + 2 * pW, $"{what}: CUDA adapter (F32 tmp) vs merged weights {vsMerged:E3} > {bound + 2 * pW:E3} (predicted F16 weight shift {pW:E3})");
+        // NOT asserted: on this F32 fixture the CUDA loader narrows every merged weight to F16 and the merged model is chaotic enough (attention-only: 4.3e-2 = 6% of the effect) that a merged-weights allowance
+        // wide enough to pass would hide a dropped site of that size. The merged-weights gate is Gemma4Moe_ExactGrid_HookEqualsMergedTightly (F16-exact merge grid, tight bound); the figures above stay printed.
+        Assert.True(float.IsFinite(mergedOracle) && float.IsFinite(vsMerged) && float.IsFinite(pW));
         Assert.True(bfVsEmu <= bound, $"{what}: CUDA BF16-tmp adapter vs the CPU BF16-tmp emulation {bfVsEmu:E3} > {bound:E3}: the shift is not the predicted rounding");
         Assert.True(bfVsF32 <= 3 * pTmp + Floor, $"{what}: BF16 vs F32 tmp on CUDA moved the logits by {bfVsF32:E3} > 3 x predicted {pTmp:E3}");
         Assert.True(bfVsF32 > 0f, $"{what}: the BF16 tmp arm must differ from the F32 arm, else the override is not live");
@@ -205,6 +206,37 @@ public sealed class CudaGemma4LoraTests : IDisposable
     {
         Skip.IfNot(Cuda(), "No CUDA GPU");
         Compare(Kit.MoeCfg, false, new Kit.Spec(Ffn: false), "cuda-gemma4-moe-attn");
+    }
+
+    /// <summary>
+    /// The TIGHT merged-weights gate (#2159): the exact-merge grid (<c>Spec.Grid</c>: base weights on a 2^-9 grid, factors on 2^-3 / 2^-6, scale 4) makes every merged weight exactly F16-representable, so the
+    /// CUDA loader's F32-to-F16 narrowing of EVERY weight (base and merged alike) is a no-op and the CUDA merged model IS the merged model. The hook arm, the merged arm and both CPU models then agree to
+    /// accumulation order (floor + 3x the CUDA-vs-CPU base drift, no effect fraction, no predicted narrowing shift), so a dropped site of a few percent of the effect cannot hide in the allowance. A subset
+    /// adapter (layers 0..3 only, merged into the full model) must fall OUTSIDE that bound.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("attn", false, true)]
+    [InlineData("all", true, true)]
+    [InlineData("ffn", true, false)]
+    public void Gemma4Moe_ExactGrid_HookEqualsMergedTightly(string name, bool ffn, bool attention)
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU");
+        var cfg = Kit.MoeCfg;
+        var spec = new Kit.Spec(Ffn: ffn, Attention: attention, Grid: true);
+        string basePath = Write(Kit.GridBase(cfg, false, Seed)), mergedPath = Write(Kit.BuildMerged(cfg, false, Seed, spec));
+        using var adapter = Kit.BuildAdapter("cu-g4-grid-" + name, cfg, spec);
+        using var partial = Kit.BuildAdapter("cu-g4-grid-part-" + name, cfg, spec with { Layers = [0, 1, 2, 3] });
+        float[] cuBase = CuRun(basePath, null), cuAd = CuRun(basePath, adapter), cuMerged = CuRun(mergedPath, null), cuPartial = CuRun(basePath, partial);
+        float[] cpuBase = Cpu(basePath, null, Tok, Pos), cpuAd = Cpu(basePath, adapter, Tok, Pos), cpuMerged = Cpu(mergedPath, null, Tok, Pos);
+        float effect = Kit.MaxDiff(cuBase, cuAd), drift = Kit.MaxDiff(cuBase, cpuBase);
+        float bound = Floor + DriftMult * drift;
+        float hookVsMerged = Kit.MaxDiff(cuAd, cuMerged), mergedVsCpu = Kit.MaxDiff(cuMerged, cpuMerged), hookVsCpu = Kit.MaxDiff(cuAd, cpuAd), partialVsMerged = Kit.MaxDiff(cuPartial, cuMerged);
+        _out.WriteLine($"[grid {name}] effect={effect:E3} base-drift={drift:E3} bound={bound:E3} | hook-vs-cuda-merged={hookVsMerged:E3} cuda-merged-vs-cpu-merged={mergedVsCpu:E3} hook-vs-cpu-hook={hookVsCpu:E3} | subset-adapter-vs-merged={partialVsMerged:E3} ({partialVsMerged / effect:P1} of effect)");
+        Assert.True(effect > EffectMin, $"grid {name}: the adapter must visibly move the CUDA logits ({effect:E3})");
+        Assert.True(hookVsMerged <= bound, $"grid {name}: CUDA hook vs CUDA merged weights {hookVsMerged:E3} > {bound:E3}: the merged weights are F16-exact, so this is a hook error");
+        Assert.True(mergedVsCpu <= bound, $"grid {name}: CUDA merged model vs the CPU merged model {mergedVsCpu:E3} > {bound:E3}");
+        Assert.True(hookVsCpu <= bound, $"grid {name}: CUDA hook vs CPU hook {hookVsCpu:E3} > {bound:E3}");
+        Assert.True(partialVsMerged > 3 * bound, $"grid {name}: an adapter missing layers 4..7 must fall outside the tight bound ({partialVsMerged:E3} vs {bound:E3})");
     }
 
     [SkippableFact]

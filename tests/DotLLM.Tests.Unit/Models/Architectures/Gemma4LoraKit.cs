@@ -28,8 +28,9 @@ public static class Gemma4LoraKit
     /// <param name="Attention">Include q/k/v/o.</param>
     /// <param name="Ffn">Include the dense gate/up/down.</param>
     /// <param name="Projs">Restrict to these projection names (null = every site the other flags allow): one site kind at a time for the per-site diagnostics.</param>
+    /// <param name="Grid">EXACT-MERGE GRID: A on a 2^-3 grid, B on a 2^-6 grid (so scale * A * B is a multiple of 2^-9 for a power-of-two scale), and the base weights rounded to a 2^-9 grid by <see cref="GridBase"/> / <see cref="BuildMerged"/>, so every merged weight is exactly representable in F16 and in F32: a device that narrows every weight to F16 then holds the merged model EXACTLY, and the merged-vs-hook comparison needs no widened prediction.</param>
     /// <param name="FactorsBf16">Round the (F16-exact) factors to BF16, round-to-nearest-even: the values a device that stores BF16 factors holds.</param>
-    public sealed record Spec(int Rank = 4, float Alpha = 16f, int Seed = 1, bool KOnVLessLayers = false, int[]? Layers = null, bool Attention = true, bool Ffn = true, bool FactorsBf16 = false, string[]? Projs = null);
+    public sealed record Spec(int Rank = 4, float Alpha = 16f, int Seed = 1, bool KOnVLessLayers = false, int[]? Layers = null, bool Attention = true, bool Ffn = true, bool FactorsBf16 = false, string[]? Projs = null, bool Grid = false);
 
     private static float F16(float v) => (float)(Half)v;
 
@@ -99,6 +100,11 @@ public static class Gemma4LoraKit
         var a = new float[outDim * spec.Rank];
         for (int i = 0; i < b.Length; i++) b[i] = F16((float)((rng.NextDouble() * 2 - 1) * 0.2));
         for (int i = 0; i < a.Length; i++) a[i] = F16((float)((rng.NextDouble() * 2 - 1) * 0.2));
+        if (spec.Grid)
+        {
+            for (int i = 0; i < b.Length; i++) b[i] = MathF.Round(b[i] * 64f) / 64f;
+            for (int i = 0; i < a.Length; i++) a[i] = MathF.Round(a[i] * 8f) / 8f;
+        }
         if (spec.FactorsBf16)
         {
             for (int i = 0; i < b.Length; i++) b[i] = Bf16(b[i]);
@@ -124,6 +130,32 @@ public static class Gemma4LoraKit
         return adapter;
     }
 
+    /// <summary>
+    /// The adapter AS A 16-BIT-FACTOR DEVICE HOLDS IT when alpha / rank is not a power of two: the host folds the scale into B BEFORE narrowing (<c>B' = F16(scale * B)</c>, scale 1 afterwards), and
+    /// scale * B needs more than 11 significant bits (3 * an F16 value needs up to 13), so B' differs from the F16-exact B by up to 2^-12 relative. For a power-of-two scale the fold is exact and this equals
+    /// <see cref="BuildAdapter"/>. The prediction of a Vulkan 16-bit-factor arm (#2159, the rank-1 / scale-3 case).
+    /// </summary>
+    public static unsafe LoraAdapter BuildDeviceHeldAdapter(string name, SyntheticGemma4Config cfg, Spec spec)
+    {
+        float scale = spec.Alpha / spec.Rank;
+        var adapter = new LoraAdapter(name, spec.Rank, spec.Rank, ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]);   // alpha == rank: scale 1, already folded into B
+        foreach (var (layer, proj) in Sites(cfg, spec))
+        {
+            var (a, b) = Factors(cfg, spec, layer, proj);
+            var (inDim, outDim) = Dims(cfg, layer, proj);
+            for (int i = 0; i < b.Length; i++) b[i] = F16(scale * b[i]);
+            nint bPtr = LoraAdapter.AllocAligned((long)spec.Rank * inDim);
+            nint aPtr = LoraAdapter.AllocAligned((long)outDim * spec.Rank);
+            b.CopyTo(new Span<float>((void*)bPtr, b.Length));
+            a.CopyTo(new Span<float>((void*)aPtr, a.Length));
+            adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(aPtr, bPtr, inDim, outDim));
+        }
+        return adapter;
+    }
+
+    /// <summary>True when <paramref name="scale"/> is a power of two (folding it into an F16 / BF16 factor is then exact).</summary>
+    public static bool IsPowerOfTwoScale(float scale) => scale > 0f && (BitConverter.SingleToInt32Bits(scale) & 0x007FFFFF) == 0;
+
     private static string? TensorSite(string tensor, out int layer, out string proj)
     {
         layer = -1; proj = "";
@@ -148,6 +180,21 @@ public static class Gemma4LoraKit
     /// <summary>Which tensors <see cref="BuildMerged"/> narrows to F16 when asked to: only the merged ones (the original prediction), every q/k/v/o/gate/up/down on every layer, or every 2-D matrix (what a device that stores all weights as F16 holds).</summary>
     public enum F16Scope { MergedOnly, AllProjections, EveryMatrix }
 
+    /// <summary>Rounds every weight to the 2^-9 grid (a multiple of 2^-9 below 4 is exactly an F16 value).</summary>
+    public static float[] OnGrid(float[] w)
+    {
+        var r = new float[w.Length];
+        for (int i = 0; i < w.Length; i++) r[i] = MathF.Round(w[i] * 512f) / 512f;
+        return r;
+    }
+
+    /// <summary>The BASE checkpoint of an exact-grid fixture (<see cref="Spec.Grid"/>): every 2-D matrix rounded to the 2^-9 grid, the same transform <see cref="BuildMerged"/> applies before merging.</summary>
+    public static byte[] GridBase(SyntheticGemma4Config cfg, bool diffusion, uint seed, bool diffusionAsGemma4Ar = false)
+    {
+        Func<string, int, int, float[], float[]> t = (name, inK, outM, w) => OnGrid(w);
+        return diffusionAsGemma4Ar ? SyntheticGemma4Gguf.BuildDiffusionTensorsAsGemma4(cfg, seed, t) : SyntheticGemma4Gguf.BuildTransformed(cfg, diffusion, seed, t);
+    }
+
     /// <summary>The checkpoint with <paramref name="spec"/>'s adapter merged into its F32 weights: <c>W[o, k] += alpha/rank * sum_r A[o, r] * B[r, k]</c>.</summary>
     public static byte[] BuildMerged(SyntheticGemma4Config cfg, bool diffusion, uint seed, Spec spec, bool roundWeightsF16 = false, bool diffusionAsGemma4Ar = false, F16Scope scope = F16Scope.MergedOnly)
     {
@@ -156,6 +203,7 @@ public static class Gemma4LoraKit
         Func<string, int, int, float[], float[]> transform = (name, inK, outM, w) =>
         {
             bool isSite = TensorSite(name, out int layer, out string proj) is not null;
+            if (spec.Grid) w = OnGrid(w);
             if (!isSite || !sites.Contains((layer, proj)))
             {
                 // A device that stores every weight as F16 narrows the UNMERGED tensors too (the seven projections on every layer, or every 2-D matrix): the faithful prediction of its merged model.
@@ -187,12 +235,27 @@ public static class Gemma4LoraKit
     /// <paramref name="bf16Tmp"/> rounds the LoRA stage-1 <c>tmp[rows, rank]</c> to BF16 (round-to-nearest-even) exactly where a GPU stores it, so the result PREDICTS the device's default
     /// (BF16-tmp) output from the F32 reference.
     /// </summary>
-    public static float[] CpuRun(string path, DotLLM.Core.Lora.ILoraAdapter? adapter, bool diffusion, int[] tok, int[] pos, bool bf16Tmp = false)
+    public static float[] CpuRun(string path, DotLLM.Core.Lora.ILoraAdapter? adapter, bool diffusion, int[] tok, int[] pos, bool bf16Tmp = false, float stage1Noise = 0f)
     {
         var (model, gguf, cfg) = DotLLM.Models.ModelLoader.LoadFromGguf(path, DotLLM.Core.Configuration.ThreadingConfig.SingleThreaded);
         using (gguf) using (model)
         {
-            DotLLM.Cpu.Kernels.LoraDelta.TestStage1Hook = bf16Tmp ? span => { for (int i = 0; i < span.Length; i++) span[i] = Bf16(span[i]); } : null;
+            uint noiseState = 0x9E3779B9u;
+            // stage1Noise: a deterministic relative perturbation of the F32 stage-1 sum BEFORE the BF16 rounding, standing in for the different accumulation order of a GPU reduction (relative error ~1e-6 on a
+            // cancelling dot product). It decides which near-tie roundings flip, so emulator-vs-noisy-emulator is the NOISE FLOOR any device-vs-emulator comparison has to be judged against.
+            DotLLM.Cpu.Kernels.LoraDelta.TestStage1Hook = bf16Tmp ? span =>
+            {
+                for (int i = 0; i < span.Length; i++)
+                {
+                    float v = span[i];
+                    if (stage1Noise != 0f)
+                    {
+                        noiseState = noiseState * 1664525u + 1013904223u;
+                        v *= 1f + stage1Noise * (((noiseState >> 8) / (float)(1 << 24)) * 2f - 1f);
+                    }
+                    span[i] = Bf16(v);
+                }
+            } : null;
             try
             {
                 if (!diffusion)
