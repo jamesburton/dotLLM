@@ -83,6 +83,9 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     /// <inheritdoc/>
     public IReadOnlyList<string> TargetModules { get; }
 
+    /// <inheritdoc/>
+    public bool HasDora { get; private set; }
+
     /// <summary>
     /// Per-projection layer weights. Exposes the underlying dictionary as a
     /// read-only view for diagnostics; runtime lookups should use
@@ -130,6 +133,7 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
 
         lock (_lock)
         {
+            if (weights.HasMagnitude) HasDora = true;
             if (region == LoraRegion.Any)
             {
                 if (!_layers.TryAdd((layerIndex, projName), weights))
@@ -455,6 +459,7 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                 if (w.AHandle != 0) NativeMemory.AlignedFree((void*)w.AHandle);
                 if (w.BHandle != 0) NativeMemory.AlignedFree((void*)w.BHandle);
                 if (w.ATransposedHandle != 0) NativeMemory.AlignedFree((void*)w.ATransposedHandle);
+                if (w.MagnitudeHandle != 0) NativeMemory.AlignedFree((void*)w.MagnitudeHandle);
             }
             _layers.Clear();
 
@@ -465,6 +470,7 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                     if (w.AHandle != 0) NativeMemory.AlignedFree((void*)w.AHandle);
                     if (w.BHandle != 0) NativeMemory.AlignedFree((void*)w.BHandle);
                     if (w.ATransposedHandle != 0) NativeMemory.AlignedFree((void*)w.ATransposedHandle);
+                    if (w.MagnitudeHandle != 0) NativeMemory.AlignedFree((void*)w.MagnitudeHandle);
                 }
                 _regionLayers.Clear();
             }
