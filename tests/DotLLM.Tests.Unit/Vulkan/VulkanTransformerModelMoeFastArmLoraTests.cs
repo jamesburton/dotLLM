@@ -16,9 +16,10 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// proven per arm by the expert-delta hit counters.
 /// <para>
 /// Oracles. Primary, same backend: the same adapter through a second Vulkan arm that reads the SAME packed weights (MMVQ vs the scalar indexed kernel by the MMVQ
-/// switch / with the MMVQ kernels dropped; the in-place F16 kernel vs the F32 kernel over the exact F16 values), bounded by k times the base runs' own distance
-/// between those arms. Secondary: the CPU model with the same adapter on the same GGUF, compared on the DELTA the adapter makes, bounded by k times the measured
-/// base CPU-vs-Vulkan distance (quantised activations make that distance a few percent; it is printed). Mutants must destroy both agreements.
+/// switch; the in-place F16 kernel vs the F32 kernel over the exact F16 values), with the grouped arms OFF in both so the base runs take the same arms as the adapted
+/// ones, bounded by k times the base runs' own distance between those arms. Secondary: the CPU model with the same adapter on the same GGUF, compared on the DELTA the
+/// adapter makes, bounded by k times the measured base CPU-vs-Vulkan distance. Prefill rows (20) and decode rows (3) are measured and bounded SEPARATELY, since an arm
+/// can run in one phase only (Q8_0: scalar prefill, MMVQ decode). Mutants must destroy both agreements.
 /// </para>
 /// </summary>
 [Trait("Category", "GPU")]
@@ -28,16 +29,16 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
     private readonly ITestOutputHelper _output;
     public VulkanTransformerModelMoeFastArmLoraTests(ITestOutputHelper output) => _output = output;
 
-    private const int Prefill = 20, Decode = 3, Rank = 4;
-    private static readonly int[] MoeLayers = [2, 3, 4, 5];
+    internal const int Prefill = 20, Decode = 3, Rank = 4;
+    internal static readonly int[] MoeLayers = [2, 3, 4, 5];
     private static readonly int[] AdaptedExperts = [5, 1, 6, 2];
     /// <summary>MoE layer-forwards of one <see cref="VkRows"/> pass: every MoE layer of the prefill and of each decode step.</summary>
     private static readonly int LayerForwards = MoeLayers.Length * (1 + Decode);
 
-    /// <summary>The Flint fixture with the routed banks in <paramref name="routed"/> (Q4_1: xDiv MMVQ arm; Q8_0: the non-xDiv arm that materialises the expanded input; F16: coopmat grouped arm / in-place F16 kernel).</summary>
-    private static SyntheticFlintGguf.Options Opts(QuantizationType routed) => FlintVulkanParityTests.Q41(window: 4) with { RoutedQuant = routed };
+    /// <summary>The Flint fixture with the routed banks in <paramref name="routed"/> (Q4_1 / Q4_0: xDiv MMVQ arm; Q8_0: the non-xDiv arm that materialises the expanded input; F16: coopmat grouped arm / in-place F16 kernel).</summary>
+    internal static SyntheticFlintGguf.Options Opts(QuantizationType routed) => FlintVulkanParityTests.Q41(window: 4) with { RoutedQuant = routed };
 
-    private static unsafe LoraAdapter Adapter(string name, bool router, int[]? experts, float amp, float alpha = 8f)
+    internal static unsafe LoraAdapter Adapter(string name, bool router, int[]? experts, float amp, float alpha = 8f)
     {
         var a = new LoraAdapter(name, Rank, alpha, ["fixture"]);
         int hidden = 256, ff = 256;
@@ -63,24 +64,24 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         return a;
     }
 
-    private static LoraAdapter ExpertAdapter() => Adapter("experts", router: false, experts: AdaptedExperts, amp: 0.35f);
+    internal static LoraAdapter ExpertAdapter() => Adapter("experts", router: false, experts: AdaptedExperts, amp: 0.35f);
 
-    private static float[] VkRows(VulkanTransformerModel vk, int[] ids, ILoraAdapter? adapter)
+    private static float[] VkRows(VulkanTransformerModel vk, int[] ids, ILoraAdapter? adapter, int prefill = Prefill)
     {
         int[] pos = Enumerable.Range(0, ids.Length).ToArray();
         using var cache = vk.CreateKvCache(128);
         var all = new List<float>();
-        vk.TrySetAllRowLogitsLimit(Prefill + 1);
-        using (ITensor t = vk.Forward(ids.AsSpan(0, Prefill), pos.AsSpan(0, Prefill), deviceId: 0, cache, adapter))
+        vk.TrySetAllRowLogitsLimit(prefill + 1);
+        using (ITensor t = vk.Forward(ids.AsSpan(0, prefill), pos.AsSpan(0, prefill), deviceId: 0, cache, adapter))
             all.AddRange(FlintVulkanParityTests.Copy(t));
-        for (int i = Prefill; i < ids.Length; i++)
+        for (int i = prefill; i < ids.Length; i++)
             using (ITensor t = vk.Forward(ids.AsSpan(i, 1), pos.AsSpan(i, 1), deviceId: 0, cache, adapter))
                 all.AddRange(FlintVulkanParityTests.Copy(t));
         Assert.Equal(ids.Length * SyntheticFlintGguf.Vocab, all.Count);
         return all.ToArray();
     }
 
-    private static float[] CpuRows(FlintVulkanParityTests.Fixture fx, int[] ids, ILoraAdapter? adapter)
+    internal static float[] CpuRows(FlintVulkanParityTests.Fixture fx, int[] ids, ILoraAdapter? adapter)
     {
         using var cpu = TransformerModel.LoadFromGguf(fx.Gguf, fx.Config, DotLLM.Core.Configuration.ThreadingConfig.SingleThreaded);
         using ITensor t = cpu.Forward(ids, Enumerable.Range(0, ids.Length).ToArray(), deviceId: -1, kvCache: null, adapter);
@@ -89,7 +90,7 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         return rows;
     }
 
-    private static float[] Sub(float[] a, float[] b)
+    internal static float[] Sub(float[] a, float[] b)
     {
         Assert.Equal(a.Length, b.Length);
         var d = new float[a.Length];
@@ -97,14 +98,24 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         return d;
     }
 
-    /// <summary>Median over rows of max|a - b| / max|scale| (the scale is the reference adapter delta of that row).</summary>
-    private double Rel(string tag, float[] a, float[] b, float[] scale)
+    private enum Phase { All, Prefill, Decode }
+
+    private static (int From, int To) RowsOf(Phase phase) => phase switch
     {
-        int vocab = SyntheticFlintGguf.Vocab, rows = scale.Length / vocab;
+        Phase.Prefill => (0, Prefill),
+        Phase.Decode => (Prefill, Prefill + Decode),
+        _ => (0, Prefill + Decode),
+    };
+
+    /// <summary>Median over the rows of <paramref name="phase"/> of max|a - b| / max|scale| (the scale is the reference adapter delta, or the reference logits, of that row).</summary>
+    private double Rel(string tag, float[] a, float[] b, float[] scale, Phase phase = Phase.All)
+    {
+        int vocab = SyntheticFlintGguf.Vocab;
         Assert.Equal(scale.Length, a.Length);
         Assert.Equal(scale.Length, b.Length);
-        var rel = new double[rows];
-        for (int r = 0; r < rows; r++)
+        var (from, to) = RowsOf(phase);
+        var rel = new double[to - from];
+        for (int r = from; r < to; r++)
         {
             float num = 0, den = 0;
             for (int c = 0; c < vocab; c++)
@@ -112,22 +123,22 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
                 num = MathF.Max(num, MathF.Abs(a[r * vocab + c] - b[r * vocab + c]));
                 den = MathF.Max(den, MathF.Abs(scale[r * vocab + c]));
             }
-            rel[r] = num / MathF.Max(den, 1e-9f);
+            rel[r - from] = num / MathF.Max(den, 1e-9f);
         }
-        double median = rel.OrderBy(x => x).ElementAt(rows / 2);
-        _output.WriteLine($"[{tag}] rows={rows} median rel={median:E2} max rel={rel.Max():E2}");
+        double median = rel.OrderBy(x => x).ElementAt(rel.Length / 2);
+        _output.WriteLine($"[{tag} {phase}] rows={rel.Length} median rel={median:E2} max rel={rel.Max():E2}");
         return median;
     }
 
-    /// <summary>The loader keeps Q4_1 banks packed only on an integer-dot device (else it widens them to F32 and the F32 scalar arm serves them): skip the packed-bank checks there.</summary>
+    /// <summary>The loader keeps Q4_x banks packed only on an integer-dot device (else it widens them to F32 and the F32 scalar arm serves them): skip the packed-bank checks there.</summary>
     private static void SkipUnlessPacked(VulkanTransformerModel vk, QuantizationType routed)
         => Skip.IfNot(vk.RoutedBankDeviceQuantTypeForTest(MoeLayers[0]) == routed, $"this device does not keep {routed} routed banks packed");
 
-    private static float Effect(float[] delta) => delta.Max(MathF.Abs);
+    internal static float Effect(float[] delta) => delta.Max(MathF.Abs);
 
     /// <summary>A derived bound is k times the measured base distance plus a floor; a bound this large or larger could not tell a mutant (~1.0) from the hook.</summary>
     private const double BoundK = 3.0, CpuFloor = 0.02, SameBackendFloor = 2e-3, MutantFloor = 0.6, BoundCeiling = 0.4;
-    private const float EffectMin = 0.05f;
+    internal const float EffectMin = 0.05f;
     /// <summary>Base logits through two kernels over the same packed banks (MMVQ: Q8_1 activations; scalar: F32), relative to the logits' own magnitude: a wrong dequant is O(1).</summary>
     private const double KernelAgree = 0.05;
 
@@ -139,13 +150,36 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         return bound;
     }
 
-    /// <summary>Secondary oracle: the CPU hook's delta, within k times the base CPU-vs-Vulkan distance.</summary>
-    private double CpuAgreement(string tag, FlintVulkanParityTests.Fixture fx, int[] ids, ILoraAdapter adapter, float[] vkBase, float[] vkAdapted, out double bound)
+    /// <summary>
+    /// Asserts, for prefill and decode rows separately, that the delta <paramref name="aAdapted"/> - <paramref name="aBase"/> matches the reference delta within k times the
+    /// base distance of that phase; returns the all-rows median (for mutant checks).
+    /// </summary>
+    private double AssertDeltaAgrees(string tag, float[] aBase, float[] aAdapted, float[] refBase, float[] refAdapted, double floor)
     {
-        float[] cpuBase = CpuRows(fx, ids, null), cpuDelta = Sub(CpuRows(fx, ids, adapter), cpuBase);
-        Assert.True(Effect(cpuDelta) > EffectMin, $"[{tag}] the adapter barely moves the CPU logits ({Effect(cpuDelta):E2})");
-        _output.WriteLine($"[{tag}] CPU effect {Effect(cpuDelta):E2}");
-        bound = DerivedBound($"{tag} cpu", Rel($"{tag} base cpu-vs-vk", vkBase, cpuBase, cpuDelta), CpuFloor);
+        float[] refDelta = Sub(refAdapted, refBase), delta = Sub(aAdapted, aBase);
+        foreach (var phase in new[] { Phase.Prefill, Phase.Decode })
+        {
+            double bound = DerivedBound($"{tag} {phase}", Rel($"{tag} base", aBase, refBase, refDelta, phase), floor);
+            double d = Rel($"{tag} delta", delta, refDelta, refDelta, phase);
+            Assert.True(d < bound, $"[{tag} {phase}] the adapter delta disagrees with the reference (median {d:E2}, bound {bound:E2})");
+        }
+        return Rel($"{tag} delta", delta, refDelta, refDelta);
+    }
+
+    /// <summary>Secondary oracle: the CPU hook's delta, per phase within k times that phase's base CPU-vs-Vulkan distance.</summary>
+    private double AssertCpuAgrees(string tag, FlintVulkanParityTests.Fixture fx, int[] ids, ILoraAdapter adapter, float[] vkBase, float[] vkAdapted)
+    {
+        float[] cpuBase = CpuRows(fx, ids, null), cpuAdapted = CpuRows(fx, ids, adapter);
+        float effect = Effect(Sub(cpuAdapted, cpuBase));
+        _output.WriteLine($"[{tag}] CPU effect {effect:E2}");
+        Assert.True(effect > EffectMin, $"[{tag}] the adapter barely moves the CPU logits ({effect:E2})");
+        return AssertDeltaAgrees($"{tag} cpu-vs-vk", vkBase, vkAdapted, cpuBase, cpuAdapted, CpuFloor);
+    }
+
+    /// <summary>The all-rows median CPU disagreement, unasserted (for the mutant side of a mutant test).</summary>
+    private double CpuDisagreement(string tag, FlintVulkanParityTests.Fixture fx, int[] ids, ILoraAdapter adapter, float[] vkBase, float[] vkAdapted)
+    {
+        float[] cpuDelta = Sub(CpuRows(fx, ids, adapter), CpuRows(fx, ids, null));
         return Rel($"{tag} delta cpu-vs-vk", Sub(vkAdapted, vkBase), cpuDelta, cpuDelta);
     }
 
@@ -155,6 +189,8 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
             Assert.True(hits.GetValueOrDefault($"experts.{p}@{arm}") == expected,
                 $"expert {p} deltas rode the {arm} arm {hits.GetValueOrDefault($"experts.{p}@{arm}")} times (expected {expected}); hits: {string.Join(", ", hits.Select(kv => $"{kv.Key}={kv.Value}"))}");
     }
+
+    private static bool IsQ4(QuantizationType qt) => qt is QuantizationType.Q4_0 or QuantizationType.Q4_1;
 
     /// <summary>A router-only adapter keeps the fast arms: the fused single-token layer at decode and (where the device has the grouped kernels) the grouped Q4_1 v2 prefill; the answer matches the CPU hook.</summary>
     [SkippableTheory]
@@ -182,15 +218,15 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         if (mmvqBase > 0) Assert.True(mmvq > 0, "the MMVQ arm was bypassed by a router-only adapter");
         Assert.True(fusedBase + groupedBase + mmvqBase > 0, "no fast arm ran in the base run: this test would be vacuous");
 
-        double d = CpuAgreement($"router-only {routed}", fx, ids, adapter, baseRows, adapted, out double bound);
-        Assert.True(d < bound, $"Vulkan router delta disagrees with the CPU hook (median {d:E2}, bound {bound:E2})");
+        // Per phase: the decode rows are where the fused single-token layer carries the router delta.
+        AssertCpuAgrees($"router-only {routed}", fx, ids, adapter, baseRows, adapted);
     }
 
     /// <summary>
-    /// An adapter with routed-expert sites, MMVQ switch ON. Q4_1 banks (no grouped arm can take the delta, MMVQ at any row count for MMVQ-family banks) run the MMVQ arm
-    /// for the 20-row prefill AND each decode step; Q8_0 banks (which have a scalar kernel) take MMVQ for the decode steps and the scalar indexed arm above 15 rows (the
-    /// prefill). Each arm that ran carried the deltas (per-arm hit counters). Primary oracle: the same adapter through the scalar indexed arm (MMVQ switch OFF) on the
-    /// same packed banks; secondary: the CPU hook.
+    /// An adapter with routed-expert sites, MMVQ switch ON. Q4_x banks (the MMVQ-family arm serves them at any row count) run the MMVQ arm for the 20-row prefill AND each
+    /// decode step; Q8_0 banks (which have a scalar kernel) take MMVQ for the decode steps and the scalar indexed arm above 15 rows (the prefill). The grouped arms stay at 0;
+    /// each arm that ran carried the deltas (per-arm hit counters). Then, with the grouped arms OFF so base and adapted runs take the same arms: primary oracle, the same adapter
+    /// through the scalar indexed arm (MMVQ switch OFF) on the same packed banks, per phase (Q8_0: the decode rows are the MMVQ-vs-scalar comparison); secondary, the CPU hook.
     /// </summary>
     [SkippableTheory]
     [InlineData(QuantizationType.Q4_1)]
@@ -205,47 +241,48 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
 
         using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
         Skip.IfNot(vk.GenericMoeMmvqAvailable, "no generic MoE MMVQ kernels on this device (no integer dot product): the MMVQ arm is not on its path");
-        float[] baseFast = VkRows(vk, ids, null);
+        SkipUnlessPacked(vk, routed);
         long grouped0 = vk.GroupedMoeDispatchCount, mmvq0 = vk.GenericMoeMmvqLayerCount, scalar0 = vk.GenericMoeScalarLayerCount;
         var hits = new Dictionary<string, int>();
         vk.LoraSiteHits = hits;
-        float[] adaptedFast = VkRows(vk, ids, adapter);
+        _ = VkRows(vk, ids, adapter);   // arm routing with every fast arm enabled
         vk.LoraSiteHits = null;
         long grouped = vk.GroupedMoeDispatchCount - grouped0, mmvq = vk.GenericMoeMmvqLayerCount - mmvq0, scalar = vk.GenericMoeScalarLayerCount - scalar0;
         _output.WriteLine($"expert adapter, {routed}: grouped={grouped} mmvq={mmvq} scalar={scalar}; hits: {string.Join(", ", hits.Select(kv => $"{kv.Key}={kv.Value}"))}");
         Assert.Equal(0, grouped);   // the grouped arms cannot take the indexed delta: bypassed for these layers
-        int mmvqForwards = routed is QuantizationType.Q4_0 or QuantizationType.Q4_1 ? LayerForwards : MoeLayers.Length * Decode;
+        int mmvqForwards = IsQ4(routed) ? LayerForwards : MoeLayers.Length * Decode;
         int scalarForwards = LayerForwards - mmvqForwards;
         Assert.Equal(mmvqForwards, mmvq);
         Assert.Equal(scalarForwards, scalar);
         AssertExpertArm(hits, "mmvq", mmvqForwards);
         AssertExpertArm(hits, "scalar", scalarForwards);
 
-        // Primary: the scalar indexed arm on the same packed banks (Q4_1: the in-place Q4_1 kernel; Q8_0: the Q8_0 kernel).
+        // Oracles with the grouped arms off: the base runs take the same expert arms as the adapted runs.
+        vk.GroupedMoeEnabled = false;
+        float[] baseFast = VkRows(vk, ids, null), adaptedFast = VkRows(vk, ids, adapter);
         vk.GenericMoeMmvqEnabled = false;
         float[] baseSlow = VkRows(vk, ids, null);
         long mmvqS0 = vk.GenericMoeMmvqLayerCount, scalarS0 = vk.GenericMoeScalarLayerCount, q4S0 = vk.MoeIndexedLegacy4BitDispatchCount;
         float[] adaptedSlow = VkRows(vk, ids, adapter);
         Assert.Equal(0, vk.GenericMoeMmvqLayerCount - mmvqS0);
         Assert.Equal(LayerForwards, vk.GenericMoeScalarLayerCount - scalarS0);
-        if (routed is QuantizationType.Q4_0 or QuantizationType.Q4_1) Assert.Equal(LayerForwards * 3, vk.MoeIndexedLegacy4BitDispatchCount - q4S0);
+        if (IsQ4(routed)) Assert.Equal(LayerForwards * 3, vk.MoeIndexedLegacy4BitDispatchCount - q4S0);
+        Assert.True(Effect(Sub(adaptedSlow, baseSlow)) > EffectMin, "the expert adapter barely moves the Vulkan logits");
 
-        float[] deltaSlow = Sub(adaptedSlow, baseSlow);
-        // The scalar kernel itself (no adapter) must agree with the MMVQ kernel on the same packed banks: MMVQ's Q8_1 activations are the only difference.
-        double kernel = Rel($"{routed} base logits mmvq-vs-scalar (vs base magnitude)", baseFast, baseSlow, baseFast);
+        // The scalar kernel itself (no adapter) agrees with the MMVQ kernel on the same packed banks, in the phase(s) where they differ (MMVQ's Q8_1 activations are the
+        // only difference). Q4_x: every row; Q8_0: the decode rows (its prefill is scalar on both sides).
+        Phase differing = IsQ4(routed) ? Phase.All : Phase.Decode;
+        double kernel = Rel($"{routed} base logits mmvq-vs-scalar (vs base magnitude)", baseFast, baseSlow, baseFast, differing);
         Assert.True(kernel < KernelAgree, $"the scalar indexed kernel's base logits differ from the MMVQ kernel's (median {kernel:E2})");
-        Assert.True(Effect(deltaSlow) > EffectMin, $"the expert adapter barely moves the Vulkan logits ({Effect(deltaSlow):E2})");
-        double sameBound = DerivedBound($"{routed} mmvq-vs-scalar", Rel($"{routed} base mmvq-vs-scalar", baseFast, baseSlow, deltaSlow), SameBackendFloor);
-        double same = Rel($"{routed} delta mmvq-vs-scalar", Sub(adaptedFast, baseFast), deltaSlow, deltaSlow);
-        Assert.True(same < sameBound, $"the MMVQ arm's expert delta disagrees with the scalar arm's on the same banks (median {same:E2}, bound {sameBound:E2})");
+        if (!IsQ4(routed)) Assert.True(Rel($"{routed} base logits, both scalar", baseFast, baseSlow, baseFast, Phase.Prefill) < 1e-6, "Q8_0 prefill rows run the scalar arm on both sides and must match");   // control rows
 
-        double cpu = CpuAgreement($"experts {routed}", fx, ids, adapter, baseFast, adaptedFast, out double cpuBound);
-        Assert.True(cpu < cpuBound, $"Vulkan expert delta disagrees with the CPU hook (median {cpu:E2}, bound {cpuBound:E2})");
+        AssertDeltaAgrees($"{routed} mmvq-vs-scalar", baseFast, adaptedFast, baseSlow, adaptedSlow, SameBackendFloor);
+        AssertCpuAgrees($"experts {routed}", fx, ids, adapter, baseFast, adaptedFast);
     }
 
     /// <summary>
-    /// MMVQ UNAVAILABLE (the kernels dropped, as with <c>DOTLLM_VK_MOE_MMVQ=0</c>; the banks stay packed): Q4_1 and Q8_0 banks run the in-place scalar indexed kernels
-    /// for every row, with the deltas, and agree with the same adapter on a model that has the MMVQ arm.
+    /// MMVQ UNAVAILABLE (the kernels dropped, as with <c>DOTLLM_VK_MOE_MMVQ=0</c>; the banks stay packed): Q4_x and Q8_0 banks run the in-place scalar indexed kernels for
+    /// every row, base and adapted, with the deltas, and agree with the same adapter on a model that has the MMVQ arm (grouped arms off in both).
     /// </summary>
     [SkippableTheory]
     [InlineData(QuantizationType.Q4_1)]
@@ -258,20 +295,27 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         int[] ids = FlintVulkanParityTests.Ids(Prefill + Decode);
         using var adapter = ExpertAdapter();
 
-        float[] refDelta, refBase;
+        float[] refBase, refAdapted;
         using (var withMmvq = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv))
         {
+            SkipUnlessPacked(withMmvq, routed);
+            Skip.IfNot(withMmvq.GenericMoeMmvqAvailable, "no generic MoE MMVQ kernels on this device: there is no MMVQ reference");
+            withMmvq.GroupedMoeEnabled = false;
             refBase = VkRows(withMmvq, ids, null);
-            refDelta = Sub(VkRows(withMmvq, ids, adapter), refBase);
+            refAdapted = VkRows(withMmvq, ids, adapter);
         }
 
         using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
-        SkipUnlessPacked(vk, routed);
         vk.DropGenericMoeMmvqKernelsForTest();
         Assert.False(vk.GenericMoeMmvqAvailable);
-        float[] baseRows = VkRows(vk, ids, null);   // no-adapter control: the bank runs without MMVQ (grouped or scalar prefill, scalar decode)
-        double kernel = Rel($"{routed} base logits no-mmvq-vs-mmvq model (vs base magnitude)", baseRows, refBase, refBase);
+        vk.GroupedMoeEnabled = false;
+        long scalarB0 = vk.GenericMoeScalarLayerCount;
+        float[] baseRows = VkRows(vk, ids, null);   // no-adapter control: the bank runs without MMVQ
+        Assert.Equal(LayerForwards, vk.GenericMoeScalarLayerCount - scalarB0);
+        Phase differing = IsQ4(routed) ? Phase.All : Phase.Decode;
+        double kernel = Rel($"{routed} base logits no-mmvq-vs-mmvq model (vs base magnitude)", baseRows, refBase, refBase, differing);
         Assert.True(kernel < KernelAgree, $"without MMVQ the base logits differ from the MMVQ model's (median {kernel:E2})");
+
         long mmvq0 = vk.GenericMoeMmvqLayerCount, scalar0 = vk.GenericMoeScalarLayerCount, q40 = vk.MoeIndexedLegacy4BitDispatchCount;
         var hits = new Dictionary<string, int>();
         vk.LoraSiteHits = hits;
@@ -279,54 +323,59 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         _output.WriteLine($"mmvq unavailable, {routed}: scalar layers={vk.GenericMoeScalarLayerCount - scalar0} q4 dispatches={vk.MoeIndexedLegacy4BitDispatchCount - q40}; hits: {string.Join(", ", hits.Select(kv => $"{kv.Key}={kv.Value}"))}");
         Assert.Equal(0, vk.GenericMoeMmvqLayerCount - mmvq0);
         Assert.Equal(LayerForwards, vk.GenericMoeScalarLayerCount - scalar0);
-        if (routed is QuantizationType.Q4_0 or QuantizationType.Q4_1) Assert.Equal(LayerForwards * 3, vk.MoeIndexedLegacy4BitDispatchCount - q40);
+        if (IsQ4(routed)) Assert.Equal(LayerForwards * 3, vk.MoeIndexedLegacy4BitDispatchCount - q40);
         AssertExpertArm(hits, "scalar", LayerForwards);
         AssertExpertArm(hits, "mmvq", 0);
 
-        float[] delta = Sub(adapted, baseRows);
-        Assert.True(Effect(delta) > EffectMin);
-        // Bounded by the reference model's own MMVQ-vs-scalar base distance is not available here (two models); the same-model test above holds that bound. Here the
-        // scalar arm's delta must agree with the MMVQ model's delta within the CPU-derived bound and far inside the mutant floor.
-        double same = Rel($"{routed} delta scalar(no mmvq)-vs-mmvq model", delta, refDelta, refDelta);
-        double cpu = CpuAgreement($"mmvq-unavailable {routed}", fx, ids, adapter, baseRows, adapted, out double cpuBound);
-        Assert.True(same < cpuBound, $"the scalar arm's delta disagrees with the MMVQ model's (median {same:E2}, bound {cpuBound:E2})");
-        Assert.True(cpu < cpuBound, $"median disagreement with the CPU hook {cpu:E2} (bound {cpuBound:E2})");
+        AssertDeltaAgrees($"{routed} scalar(no mmvq)-vs-mmvq model", baseRows, adapted, refBase, refAdapted, SameBackendFloor);
+        AssertCpuAgrees($"mmvq-unavailable {routed}", fx, ids, adapter, baseRows, adapted);
     }
 
     /// <summary>
-    /// The no-scalar-kernel case (the position of the codebook IQ formats, Q3_K and Q2_0 when their MMVQ kernel is unavailable), emulated on Q4_1 by also dropping its
-    /// scalar kernel: the NO-ADAPTER control fails too (at decode), with the same message, so this is a whole-model gap of that configuration, not a LoRA refusal.
-    /// The message names the condition (no MMVQ kernel), distinct from "MMVQ not selected".
+    /// The no-kernel case (the position of a codebook IQ / Q3_K / Q2_0 bank whose MMVQ kernel is unavailable), emulated on Q4_1 by also dropping its scalar kernel. Without an
+    /// adapter the model still PREFILLS on the grouped arm (where the device has it) but cannot DECODE (no MMVQ, no scalar kernel): a generation gap of that configuration with
+    /// or without LoRA. An expert adapter cannot ride the grouped arm, so it is REFUSED AT ADMISSION naming the bank type (a LoRA refusal for prefill-only use of this
+    /// configuration, reported as such), not left to fail mid-forward. Each message names its condition.
     /// </summary>
     [SkippableFact]
-    public void NoMmvqAndNoScalarKernel_FailsWithoutAnAdapterToo_NotALoraRefusal()
+    public void NoMmvqAndNoScalarKernel_DecodeFailsWithoutAnAdapter_AndAnExpertAdapterIsRefusedAtAdmission()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var fx = new FlintVulkanParityTests.Fixture(Opts(QuantizationType.Q4_1));
         int[] ids = FlintVulkanParityTests.Ids(Prefill + Decode);
+        int[] pos = Enumerable.Range(0, ids.Length).ToArray();
         using var adapter = ExpertAdapter();
+        using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
+        SkipUnlessPacked(vk, QuantizationType.Q4_1);
+        vk.DropGenericMoeMmvqKernelsForTest(alsoLegacy4BitScalar: true);
 
-        NotSupportedException Run(ILoraAdapter? a)
+        // Admission first: no device work is recorded for a refused adapter.
+        var refused = Assert.Throws<LoraNotSupportedException>(() => vk.RequireAdapterAcceptable(adapter));
+        _output.WriteLine($"expert adapter: {refused.Message}");
+        Assert.Contains("routed experts (Q4_1", refused.Message, StringComparison.Ordinal);
+        Assert.Contains("no indexed MMVQ kernel", refused.Message, StringComparison.Ordinal);
+        using var routerOnly = Adapter("router", router: true, experts: null, amp: 0.35f);
+        vk.RequireAdapterAcceptable(routerOnly);   // control: an adapter without expert sites is not refused
+
+        // No-adapter control, per phase.
+        using var cache = vk.CreateKvCache(128);
+        if (vk.GroupedMoeKernelsBuilt)
+            using (vk.Forward(ids.AsSpan(0, Prefill), pos.AsSpan(0, Prefill), deviceId: 0, cache)) { }   // the grouped arm serves the 20-row prefill
+        else
+            _output.WriteLine("no grouped MoE kernels on this device: the no-adapter prefill has no path either");
+        var decode = Assert.Throws<NotSupportedException>(() =>
         {
-            using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
-            SkipUnlessPacked(vk, QuantizationType.Q4_1);
-            vk.DropGenericMoeMmvqKernelsForTest(alsoLegacy4BitScalar: true);
-            return Assert.Throws<NotSupportedException>(() => VkRows(vk, ids, a));
-        }
-        var control = Run(null);
-        var withAdapter = Run(adapter);
-        _output.WriteLine($"no-adapter control: {control.Message}");
-        _output.WriteLine($"expert adapter:     {withAdapter.Message}");
-        foreach (var e in new[] { control, withAdapter })
-        {
-            Assert.Contains("Q4_1", e.Message);
-            Assert.Contains("no indexed MMVQ kernel", e.Message);
-        }
+            using var c = vk.CreateKvCache(128);
+            using (vk.Forward(ids.AsSpan(0, 1), pos.AsSpan(0, 1), deviceId: 0, c)) { }
+        });
+        _output.WriteLine($"no-adapter decode: {decode.Message}");
+        Assert.Contains("Q4_1", decode.Message, StringComparison.Ordinal);
+        Assert.Contains("no indexed MMVQ kernel", decode.Message, StringComparison.Ordinal);
     }
 
     /// <summary>
-    /// The MMVQ enable switch is a perf knob: OFF, Q8_0 and Q4_1 banks (both have a scalar kernel) take the scalar indexed arm for the base AND the adapter run (it
-    /// used to strand Q4_1 at decode even without an adapter), and the expert deltas ride that arm.
+    /// The MMVQ enable switch is a perf knob: OFF, Q8_0 and Q4_x banks (all have a scalar kernel) take the scalar indexed arm for the base AND the adapter run (it used to
+    /// strand Q4_1 at decode even without an adapter), and the expert deltas ride that arm.
     /// </summary>
     [SkippableTheory]
     [InlineData(QuantizationType.Q8_0)]
@@ -353,9 +402,12 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         Assert.Equal(0, vk.GenericMoeMmvqLayerCount - mmvq0);
         Assert.Equal(LayerForwards, vk.GenericMoeScalarLayerCount - scalar0);
         AssertExpertArm(hits, "scalar", LayerForwards);
-        double d = CpuAgreement($"mmvq-off {routed}", fx, ids, adapter, baseRows, adapted, out double bound);
-        Assert.True(d < bound, $"median disagreement {d:E2} (bound {bound:E2})");
+        // The base prefill may take a grouped arm while the adapted one cannot: compare with the grouped arms off so both take the scalar arm.
+        vk.GroupedMoeEnabled = false;
+        AssertCpuAgrees($"mmvq-off {routed}", fx, ids, adapter, VkRows(vk, ids, null), VkRows(vk, ids, adapter));
     }
+
+    private static SyntheticFlintGguf.Options F16Opts() => Opts(QuantizationType.F16) with { DenseQuant = QuantizationType.F32, SharedQuant = QuantizationType.F32 };
 
     /// <summary>
     /// F16 routed banks (kept raw only on a cooperative-matrix device): an expert adapter bypasses the grouped coopmat arm and runs the in-place F16 indexed kernel
@@ -367,24 +419,26 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
     public void F16Bank_ExpertAdapter_RunsTheIndexedF16Kernel_AndMatchesTheF32Kernel()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
-        var opts = Opts(QuantizationType.F16) with { DenseQuant = QuantizationType.F32, SharedQuant = QuantizationType.F32 };
+        var opts = F16Opts();
         using var fx = new FlintVulkanParityTests.Fixture(opts);
         using var fxF32 = new FlintVulkanParityTests.Fixture(opts with { F32Roundtrip = true });
         int[] ids = FlintVulkanParityTests.Ids(Prefill + Decode);
         using var adapter = ExpertAdapter();
 
+        using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
+        var bankQt = vk.RoutedBankDeviceQuantTypeForTest(MoeLayers[0]);
+        Skip.If(bankQt == QuantizationType.F32, "this device widens F16 routed banks to F32 (no cooperative matrix): the F16 indexed kernel is not on its path");
+        Assert.Equal(QuantizationType.F16, bankQt);
+
         float[] refBase, refAdapted;
         using (var vk32 = VulkanTransformerModel.LoadFromGguf(fxF32.Gguf, fxF32.Config, spv))
         {
+            Assert.Equal(QuantizationType.F32, vk32.RoutedBankDeviceQuantTypeForTest(MoeLayers[0]));
             refBase = VkRows(vk32, ids, null);
             refAdapted = VkRows(vk32, ids, adapter);
             Assert.Equal(0, vk32.MoeIndexedF16DispatchCount);
         }
 
-        using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
-        var bankQt = vk.RoutedBankDeviceQuantTypeForTest(MoeLayers[0]);
-        Skip.If(bankQt == QuantizationType.F32, "this device widens F16 routed banks to F32 (no cooperative matrix): the F16 indexed kernel is not on its path");
-        Assert.Equal(QuantizationType.F16, bankQt);
         float[] baseRows = VkRows(vk, ids, null);
         long f160 = vk.MoeIndexedF16DispatchCount;
         var hits = new Dictionary<string, int>();
@@ -397,11 +451,13 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
 
         float[] refDelta = Sub(refAdapted, refBase);
         Assert.True(Effect(refDelta) > EffectMin);
-        double same = Rel("f16 kernel vs f32 kernel, adapted logits", adapted, refAdapted, refDelta);
-        Assert.True(same < 1e-3, $"the in-place F16 kernel's adapted logits differ from the F32 kernel's over the same values (median {same:E2})");
+        foreach (var phase in new[] { Phase.Prefill, Phase.Decode })
+        {
+            double same = Rel("f16 kernel vs f32 kernel, adapted logits", adapted, refAdapted, refDelta, phase);
+            Assert.True(same < 1e-3, $"[{phase}] the in-place F16 kernel's adapted logits differ from the F32 kernel's over the same values (median {same:E2})");
+        }
 
-        double cpu = CpuAgreement("f16 experts", fx, ids, adapter, baseRows, adapted, out double cpuBound);
-        Assert.True(cpu < cpuBound, $"median disagreement with the CPU hook {cpu:E2} (bound {cpuBound:E2})");
+        AssertCpuAgrees("f16 experts", fx, ids, adapter, baseRows, adapted);
     }
 
     /// <summary>The CPU agreement must be destroyed by each mutant (so the tests above can fail).</summary>
@@ -420,11 +476,11 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         int[] ids = FlintVulkanParityTests.Ids(Prefill + Decode);
         using var adapter = routerAdapter ? Adapter("router", true, null, 0.35f) : ExpertAdapter();
         using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
+        if (!routerAdapter) vk.GroupedMoeEnabled = false;   // base and adapted runs on the same expert arm
         float[] baseRows = VkRows(vk, ids, null);
-        double good = CpuAgreement("unmutated", fx, ids, adapter, baseRows, VkRows(vk, ids, adapter), out double bound);
-        Assert.True(good < bound, $"the unmutated hook must agree first (median {good:E2}, bound {bound:E2})");
+        AssertCpuAgrees("unmutated", fx, ids, adapter, baseRows, VkRows(vk, ids, adapter));
         vk.LoraMut = mutant;
-        double bad = CpuAgreement($"mutant {mutantName}", fx, ids, adapter, baseRows, VkRows(vk, ids, adapter), out _);
+        double bad = CpuDisagreement($"mutant {mutantName}", fx, ids, adapter, baseRows, VkRows(vk, ids, adapter));
         Assert.True(bad > MutantFloor, $"mutant {mutantName} survived (median disagreement {bad:E2})");
     }
 
@@ -446,16 +502,17 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         double bad;
         if (routed == QuantizationType.F16)
         {
-            var opts = Opts(QuantizationType.F16) with { DenseQuant = QuantizationType.F32, SharedQuant = QuantizationType.F32 };
+            var opts = F16Opts();
             using var fx = new FlintVulkanParityTests.Fixture(opts);
             using var fxF32 = new FlintVulkanParityTests.Fixture(opts with { F32Roundtrip = true });
+            using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
+            Skip.IfNot(vk.RoutedBankDeviceQuantTypeForTest(MoeLayers[0]) == QuantizationType.F16, "this device widens F16 routed banks");
             float[] refBase, refAdapted;
             using (var vk32 = VulkanTransformerModel.LoadFromGguf(fxF32.Gguf, fxF32.Config, spv))
             {
                 refBase = VkRows(vk32, ids, null);
                 refAdapted = VkRows(vk32, ids, adapter);
             }
-            using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
             vk.LoraMut = mutant;
             bad = Rel($"mutant {mutantName} f16 vs f32", VkRows(vk, ids, adapter), refAdapted, Sub(refAdapted, refBase));
         }
@@ -464,12 +521,16 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
             using var fx = new FlintVulkanParityTests.Fixture(Opts(routed));
             using var vk = VulkanTransformerModel.LoadFromGguf(fx.Gguf, fx.Config, spv);
             Skip.IfNot(vk.GenericMoeMmvqAvailable, "no generic MoE MMVQ kernels on this device");
+            SkipUnlessPacked(vk, routed);
+            vk.GroupedMoeEnabled = false;
             float[] baseFast = VkRows(vk, ids, null), adaptedFast = VkRows(vk, ids, adapter);
             vk.GenericMoeMmvqEnabled = false;
             float[] baseSlow = VkRows(vk, ids, null);
             vk.LoraMut = mutant;
             float[] adaptedSlow = VkRows(vk, ids, adapter);
-            bad = Rel($"mutant {mutantName} {routed} mmvq vs scalar", Sub(adaptedSlow, baseSlow), Sub(adaptedFast, baseFast), Sub(adaptedFast, baseFast));
+            float[] fastDelta = Sub(adaptedFast, baseFast);
+            // Q8_0's prefill runs the scalar arm on both sides, so the mutant shows on every row; Q4_1's differs on every row too.
+            bad = Rel($"mutant {mutantName} {routed} mmvq vs scalar", Sub(adaptedSlow, baseSlow), fastDelta, fastDelta);
         }
         Assert.True(bad > MutantFloor, $"mutant {mutantName} ({routed}) survived the same-backend oracle (median disagreement {bad:E2})");
     }

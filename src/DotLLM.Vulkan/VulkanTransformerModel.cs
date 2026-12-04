@@ -97,6 +97,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         }
         List<string>? bad = null;
         HashSet<(int Layer, string Kind)>? singular = null, plural = null;
+        HashSet<int>? expertLayers = null;
         int tokenSites = 0;
         foreach (var (layer, proj, region, w) in entries)
         {
@@ -105,6 +106,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 : (uint)layer >= (uint)layers.Length ? $"the model has {layers.Length} layers"
                 : LoraSiteRefusal(in layers[layer], proj, w);
             if (why is not null) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");
+            if (why is null && proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) (expertLayers ??= []).Add(layer);
             if (proj.StartsWith("mlp.shared_expert.", StringComparison.Ordinal)) (singular ??= []).Add((layer, proj["mlp.shared_expert.".Length..]));
             else if (proj.StartsWith("mlp.shared_experts.", StringComparison.Ordinal)) (plural ??= []).Add((layer, proj["mlp.shared_experts.".Length..]));
         }
@@ -114,6 +116,15 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             foreach (var (layer, kind) in singular)
                 if (plural.Contains((layer, kind)))
                     (bad ??= []).Add($"layer {layer} 'mlp.shared_expert.{kind}' and 'mlp.shared_experts.{kind}' (both spellings target the same shared projection: use one)");
+        // A routed bank with neither a scalar indexed kernel nor an indexed MMVQ kernel on this model (a codebook IQ / Q3_K / Q2_0 bank on an integer-dot device with the MoE MMVQ
+        // kernels opted out or failed to build) cannot carry the indexed expert deltas on any arm: the grouped arm that serves its no-adapter prefill cannot take them, and its
+        // decode has no path even without an adapter. Refused here by bank type instead of failing mid-forward (#2143).
+        if (expertLayers is not null)
+            foreach (int layer in expertLayers.Order())
+                if (layers[layer].Moe is { } moe && LacksScalarIndexedKernel(moe) && !IndexedMmvqServes(moe))
+                    (bad ??= []).Add($"layer {layer} routed experts ({moe.W1DeviceQuantType} / {moe.W3DeviceQuantType} / {moe.W2DeviceQuantType} banks: "
+                        + "no indexed MMVQ kernel is available on this model and the bank type has no scalar indexed kernel, so no expert arm can apply the delta; "
+                        + "the same bank also has no decode path without an adapter)");
         if (bad is not null)
             throw new LoraNotSupportedException(
                 $"LoRA adapter '{adapter.Name}': {nameof(VulkanTransformerModel)} cannot apply these adapter sites: {string.Join("; ", bad.Take(8))}{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. "
@@ -8525,6 +8536,13 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         return true;
     }
 
+    /// <summary>Whether every routed bank of the layer has an indexed MMVQ kernel on this model (the switch aside: it never strands a bank without a scalar kernel).</summary>
+    private bool IndexedMmvqServes(in VulkanWeights.MoeLayerBuffers moeW)
+        => _quantizeQ8_1Rows is not null
+        && GenericMoeMmvqBankSupported(moeW.W1DeviceQuantType, moeW.HiddenSize, out _)
+        && GenericMoeMmvqBankSupported(moeW.W3DeviceQuantType, moeW.HiddenSize, out _)
+        && GenericMoeMmvqBankSupported(moeW.W2DeviceQuantType, moeW.IntermediateSize, out _);
+
     private bool LacksScalarIndexedKernel(in VulkanWeights.MoeLayerBuffers moeW)
         => !ScalarIndexedKernelExists(moeW.W1DeviceQuantType) || !ScalarIndexedKernelExists(moeW.W2DeviceQuantType) || !ScalarIndexedKernelExists(moeW.W3DeviceQuantType);
 
@@ -8562,6 +8580,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _gmMmvqQ4KMr?.Dispose(); _gmMmvqQ4KMr = null;
         foreach (var k in _gmMmvqIq.Values) k.Dispose();
         _gmMmvqIq.Clear();
+        _loraValidated = null;   // admission depends on which kernels exist
     }
 
     /// <summary>Test seam (#2143): the on-device type of layer <paramref name="layer"/>'s routed gate bank (null for a non-MoE layer), e.g. to tell a packed F16 bank from one the loader widened.</summary>
