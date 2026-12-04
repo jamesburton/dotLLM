@@ -145,14 +145,28 @@ public static class Gemma4LoraKit
         return proj.Length == 0 ? null : proj;
     }
 
+    /// <summary>Which tensors <see cref="BuildMerged"/> narrows to F16 when asked to: only the merged ones (the original prediction), every q/k/v/o/gate/up/down on every layer, or every 2-D matrix (what a device that stores all weights as F16 holds).</summary>
+    public enum F16Scope { MergedOnly, AllProjections, EveryMatrix }
+
     /// <summary>The checkpoint with <paramref name="spec"/>'s adapter merged into its F32 weights: <c>W[o, k] += alpha/rank * sum_r A[o, r] * B[r, k]</c>.</summary>
-    public static byte[] BuildMerged(SyntheticGemma4Config cfg, bool diffusion, uint seed, Spec spec, bool roundWeightsF16 = false, bool diffusionAsGemma4Ar = false)
+    public static byte[] BuildMerged(SyntheticGemma4Config cfg, bool diffusion, uint seed, Spec spec, bool roundWeightsF16 = false, bool diffusionAsGemma4Ar = false, F16Scope scope = F16Scope.MergedOnly)
     {
         var sites = new HashSet<(int, string)>(Sites(cfg, spec));
         float scale = spec.Alpha / spec.Rank;
         Func<string, int, int, float[], float[]> transform = (name, inK, outM, w) =>
         {
-            if (TensorSite(name, out int layer, out string proj) is null || !sites.Contains((layer, proj))) return w;
+            bool isSite = TensorSite(name, out int layer, out string proj) is not null;
+            if (!isSite || !sites.Contains((layer, proj)))
+            {
+                // A device that stores every weight as F16 narrows the UNMERGED tensors too (the seven projections on every layer, or every 2-D matrix): the faithful prediction of its merged model.
+                if (roundWeightsF16 && (scope == F16Scope.EveryMatrix || (scope == F16Scope.AllProjections && isSite)))
+                {
+                    var r = (float[])w.Clone();
+                    for (int i = 0; i < r.Length; i++) r[i] = F16(r[i]);
+                    return r;
+                }
+                return w;
+            }
             var (a, b) = Factors(cfg, spec, layer, proj);
             var m = (float[])w.Clone();
             for (int o = 0; o < outM; o++)

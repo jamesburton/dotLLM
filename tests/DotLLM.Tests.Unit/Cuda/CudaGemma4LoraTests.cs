@@ -86,6 +86,8 @@ public sealed class CudaGemma4LoraTests : IDisposable
         string basePath = Write(Build(cfg, diffusion)), mergedPath = Write(Kit.BuildMerged(cfg, diffusion, Seed, spec));
         string cpuBasePath = diffusion ? Write(SyntheticGemma4Gguf.BuildDiffusionTensorsAsGemma4(cfg, Seed)) : basePath;
         string mergedF16Path = Write(Kit.BuildMerged(cfg, diffusion, Seed, spec, roundWeightsF16: true, diffusionAsGemma4Ar: diffusion));
+        string mergedF16ProjPath = Write(Kit.BuildMerged(cfg, diffusion, Seed, spec, roundWeightsF16: true, diffusionAsGemma4Ar: diffusion, scope: Kit.F16Scope.AllProjections));
+        string mergedF16AllPath = Write(Kit.BuildMerged(cfg, diffusion, Seed, spec, roundWeightsF16: true, diffusionAsGemma4Ar: diffusion, scope: Kit.F16Scope.EveryMatrix));
         using var adapter = Kit.BuildAdapter("cu-g4-" + what, cfg, spec);
         float[] cuBase = CuRun(basePath, null), cuAd = CuRun(basePath, adapter); string variantF32 = s_lastVariant;
         float[] cuMerged = CuRun(mergedPath, null);
@@ -93,10 +95,14 @@ public sealed class CudaGemma4LoraTests : IDisposable
         float[] cpuBase = Cpu(cpuBasePath, null, Tok, Pos), cpuAd = Cpu(cpuBasePath, adapter, Tok, Pos);
         float[] cpuEmuBf16 = Kit.CpuRun(cpuBasePath, adapter, false, Tok, Pos, bf16Tmp: true);   // CPU with the stage-1 tmp rounded to BF16 (RNE): the prediction
         float[] cpuMergedF16 = Kit.CpuRun(mergedF16Path, null, false, Tok, Pos);                  // CPU with the merged weights narrowed to F16: the merged-oracle prediction
-        float mergedOracle = Kit.MaxDiff(cuMerged, cpuMergedF16);
+        // The device holds EVERY weight as F16: the faithful prediction narrows every matrix, not only the merged ones (the merged-only one is printed for comparison).
+        float[] cpuMergedF16Proj = Kit.CpuRun(mergedF16ProjPath, null, false, Tok, Pos), cpuMergedF16All = Kit.CpuRun(mergedF16AllPath, null, false, Tok, Pos);
+        float oracleMergedOnly = Kit.MaxDiff(cuMerged, cpuMergedF16), oracleProj = Kit.MaxDiff(cuMerged, cpuMergedF16Proj);
+        float mergedOracle = Kit.MaxDiff(cuMerged, cpuMergedF16All);
+        _out.WriteLine($"{what}: merged oracle vs CPU prediction narrowing: merged-only={oracleMergedOnly:E3} all-projections={oracleProj:E3} every-matrix={mergedOracle:E3} (cuda adapter vs cuda merged {Kit.MaxDiff(cuAd, cuMerged):E3}; cuda merged vs cuda base {Kit.MaxDiff(cuMerged, cuBase):E3})");
         float effect = Kit.MaxDiff(cuBase, cuAd), drift = Kit.MaxDiff(cuBase, cpuBase);
         float bound = Floor + DriftMult * drift + EffectFrac * effect;
-        float pTmp = Kit.MaxDiff(cpuAd, cpuEmuBf16), pW = Kit.MaxDiff(cpuAd, cpuMergedF16);
+        float pTmp = Kit.MaxDiff(cpuAd, cpuEmuBf16), pW = Kit.MaxDiff(cpuAd, cpuMergedF16All);
         float vsCpu = Kit.MaxDiff(cuAd, cpuAd), vsMerged = Kit.MaxDiff(cuAd, cuMerged);
         float bfVsEmu = Kit.MaxDiff(cuAdBf16, cpuEmuBf16), bfVsF32 = Kit.MaxDiff(cuAdBf16, cuAd);
         _out.WriteLine($"{what}: arms: F32 arm = [{variantF32}]; BF16 arm = [{variantBf16}]; merged-weights oracle: CUDA(merged) vs CPU(merged, F16-narrowed) = {mergedOracle:E3}");
@@ -173,11 +179,13 @@ public sealed class CudaGemma4LoraTests : IDisposable
             if (proj is "q_proj" or "o_proj") cases.Add(($"{proj} on global layers", new Kit.Spec(Ffn: false, Projs: [proj], Layers: global)));
         }
         for (int l = 0; l < cfg.BlockCount; l++) cases.Add(($"layer {l} ({(cfg.IsGlobalLayer(l) ? "global" : "sliding")}) all attention sites", new Kit.Spec(Ffn: false, Layers: [l])));
+        // Cumulative layers 0..k: the union fails while every single layer passes, so this prints where the merged-model deviation GROWS (linear accumulation vs a jump at one layer).
+        for (int k = 1; k < cfg.BlockCount; k++) cases.Add(($"layers 0..{k} all attention sites", new Kit.Spec(Ffn: false, Layers: Enumerable.Range(0, k + 1).ToArray())));
 
         var hookBad = new List<string>(); var oracleBad = new List<string>();
         foreach (var (name, spec) in cases)
         {
-            string mergedPath = Write(Kit.BuildMerged(cfg, false, Seed, spec)), mergedF16Path = Write(Kit.BuildMerged(cfg, false, Seed, spec, roundWeightsF16: true));
+            string mergedPath = Write(Kit.BuildMerged(cfg, false, Seed, spec)), mergedF16Path = Write(Kit.BuildMerged(cfg, false, Seed, spec, roundWeightsF16: true, scope: Kit.F16Scope.EveryMatrix));
             using var adapter = Kit.BuildAdapter("cu-g4-site", cfg, spec);
             float[] cuAd = CuRun(basePath, adapter); string variant = s_lastVariant;
             float[] cuMerged = CuRun(mergedPath, null), cpuAd = Cpu(basePath, adapter, Tok, Pos), cpuMergedF16 = Kit.CpuRun(mergedF16Path, null, false, Tok, Pos);

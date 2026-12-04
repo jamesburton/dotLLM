@@ -65,6 +65,31 @@ public sealed class Gemma4LoraBf16PredictionCpuTests : IDisposable
     [Fact]
     public void DiffusionTensorsAsGemma4Ar_AllSites() => Predict(Kit.MoeCfg, new Kit.Spec(), "diffusion-as-gemma4-ar", expectBigAttentionShift: true, arDiffusion: true);
 
+    /// <summary>
+    /// The F16-narrowed merged-weights prediction used by the CUDA oracle (#2159): a device stores EVERY weight as F16, so the faithful prediction narrows every matrix, not only the merged ones.
+    /// Pins that the three scopes (merged-only / all seven projections / every matrix) are each live and ordered by how much they narrow, and prints the shifts: the CUDA attention-only merged
+    /// oracle (4.3e-2 against the merged-only prediction) is re-checked against the every-matrix one. The attention-only spec leaves the FFN and the global-layer k_proj un-merged, which is
+    /// exactly what the merged-only prediction left in F32.
+    /// </summary>
+    [Fact]
+    public void MergedOracle_NarrowingScope_IsLive_AttentionOnly()
+    {
+        var cfg = Kit.MoeCfg;
+        var spec = new Kit.Spec(Ffn: false);
+        string basePath = Write(SyntheticGemma4Gguf.BuildGemma4(cfg, Seed));
+        using var adapter = Kit.BuildAdapter("scope", cfg, spec);
+        float[] none = Kit.CpuRun(basePath, null, false, Tok, Pos), f32 = Kit.CpuRun(basePath, adapter, false, Tok, Pos);
+        float[] only = Kit.CpuRun(Write(Kit.BuildMerged(cfg, false, Seed, spec, roundWeightsF16: true)), null, false, Tok, Pos);
+        float[] proj = Kit.CpuRun(Write(Kit.BuildMerged(cfg, false, Seed, spec, roundWeightsF16: true, scope: Kit.F16Scope.AllProjections)), null, false, Tok, Pos);
+        float[] all = Kit.CpuRun(Write(Kit.BuildMerged(cfg, false, Seed, spec, roundWeightsF16: true, scope: Kit.F16Scope.EveryMatrix)), null, false, Tok, Pos);
+        float effect = Kit.MaxDiff(none, f32);
+        _out.WriteLine($"attention-only: effect={effect:E3}  shift vs F32 adapter: merged-only={Kit.MaxDiff(f32, only):E3} all-projections={Kit.MaxDiff(f32, proj):E3} every-matrix={Kit.MaxDiff(f32, all):E3}; "
+            + $"merged-only vs every-matrix prediction={Kit.MaxDiff(only, all):E3}");
+        Assert.True(Kit.MaxDiff(only, all) > 0f, "narrowing the unmerged matrices must move the prediction, else the scope switch is not live");
+        Assert.True(Kit.MaxDiff(only, proj) > 0f);
+        Assert.True(Kit.MaxDiff(f32, all) < 0.1f * effect, "the every-matrix prediction still tracks the adapter");
+    }
+
     [Fact]
     public void DensePleSharedKv_AllSites() => Predict(Kit.DenseCfg, new Kit.Spec(), "dense-ple", expectBigAttentionShift: true);
 }
