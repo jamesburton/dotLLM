@@ -1,323 +1,229 @@
-using System.Runtime.InteropServices;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
-using DotLLM.Cpu.Kernels;
 using DotLLM.Models.Architectures;
 using DotLLM.Vulkan;
 using Xunit;
 using Xunit.Abstractions;
-using Architecture = DotLLM.Core.Configuration.Architecture;
+using Fx = DotLLM.Tests.Unit.Models.Architectures.NemotronHLoraGpuFixture;
 
 namespace DotLLM.Tests.Unit.Vulkan;
 
 /// <summary>
-/// Runtime LoRA on the Vulkan Nemotron-H / Nemotron-H MoE model (#2143). Oracles (the ones the other Vulkan LoRA suites use):
+/// Runtime LoRA on the Vulkan Nemotron-H / Nemotron-H MoE model (#2143), on <see cref="Fx"/> (validated on the CPU by <c>NemotronHLoraGpuFixtureTests</c>).
 /// <list type="bullet">
-/// <item><b>Same-backend merged oracle</b> for every site stored as F32 (Mamba2 in / out, attention, dense FFN, router, shared expert, latent projections): the adapter merged into the F32 weights of an
-/// identical model built on the SAME Vulkan device (same kernels, only the delta differs), the routed experts' selections asserted identical first.</item>
-/// <item>The routed experts' banks are Q8_0 on this backend (it has no F32 expert kernel), so a merged copy would re-quantize; those sites are checked against the CPU model running the same adapter
-/// on a fixture whose routing is separated by construction (a selection bias spaced wider than the sigmoid range, so the top-k is data independent and cannot flip), after the base parity of that fixture is
-/// shown to be tight. No cross-backend comparison is made on a random model.</item>
+/// <item><b>Precondition</b> (<see cref="Base_IsSane_MatchesTheCpu_AndRoutesLikeIt"/>; repeated inside every oracle): one logit row per token, finite and of order one,
+/// within a stated bound of the CPU, with the CPU's expert selections. A failure there says "FIXTURE BROKEN": it is not evidence about a hook.</item>
+/// <item><b>Same-backend merged oracle, per site</b>: the adapter merged into an identical Vulkan model (no hook code), F32 sites in F32, expert sites into the Q8_0 grid
+/// bank (re-quantized with zero rounding, checked on every merge). Selections of the two runs are asserted equal and the same MoE arm is asserted to have run.
+/// Tight on the F32-activation indexed MoE arm; the default dp4a arm quantizes activations (int8), which the merged bank sees on <c>W + dW</c> and the hook only on
+/// <c>W</c>, so there the expert check only proves the delta applied (a skipped delta gives err == effect).</item>
+/// <item><b>CPU cross-check of EFFECTS</b> (<c>adapted - base</c> per backend) per site group, with the CPU router gaps of both runs above <see cref="Fx.MinRouterGap"/>
+/// and the Vulkan selections equal to the CPU's first.</item>
+/// <item>Mutants per site class (SkipSite, WrongLayer) must move the output; ForwardBatch per request; null / zero-scale identity.</item>
 /// </list>
-/// Mutants (skipped site per class, wrong layer) must each move the output; admission and the interface surface are checked without a GPU.
+/// Every measured error and every site's own effect is printed. Tight tests pin the stage-1 tmp to F32; <see cref="DefaultArms_AllNonExpertSites_MatchTheMergedOracle"/>
+/// runs the defaults (BF16 tmp, dp4a MoE arm).
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection("VulkanKernels")]
-public sealed unsafe class VulkanNemotronHLoraTests : IDisposable
+public sealed class VulkanNemotronHLoraTests : IDisposable
 {
-    private const int Vocab = 16, Hidden = 64, Heads = 4, KvHeads = 2, HeadDim = 8, FfnInter = 96, Experts = 4, TopK = 2, MoeInter = 64, SharedInter = 48, Latent = 32;
-    private const int DConv = 4, DInner = 64, DState = 8, NGroup = 2, NHead = 8;   // head_dim 8, as the existing Vulkan Nemotron fixtures
-    private const int InProj = 2 * DInner + 2 * NGroup * DState + NHead, QOut = Heads * HeadDim, KvOut = KvHeads * HeadDim;
-    private const int Rank = 5;
-    private const float Alpha = 7f;
-    private static readonly HybridLayerKind[] Kinds =
-    [
-        HybridLayerKind.Ssm, HybridLayerKind.Attention, HybridLayerKind.Ffn, HybridLayerKind.Ffn,
-        HybridLayerKind.Ssm, HybridLayerKind.Attention, HybridLayerKind.Ffn, HybridLayerKind.Ffn,
-    ];
-    private static bool IsMoe(int l) => l == 3 || l == 7;
-    private static bool HasLatent(int l) => l == 3;
-    private static readonly int[] Prompt = [3, 5, 7, 2, 9, 1, 4];
-
     private readonly ITestOutputHelper _output;
     private readonly List<IDisposable> _owned = [];
     private VulkanDevice? _dev;
     private string _spv = "";
+    private readonly bool _savedMmvq = VulkanNemotronHTransformerModel.MoeMmvqEnabled;
+
     public VulkanNemotronHLoraTests(ITestOutputHelper output) => _output = output;
-    public void Dispose() { for (int i = _owned.Count - 1; i >= 0; i--) _owned[i].Dispose(); _dev?.Dispose(); }
 
-    private sealed class Fx : IDisposable
+    public void Dispose()
     {
-        private readonly List<nint> _allocs = [];
-        public readonly Dictionary<(int Layer, string Name), nint> Mats = new();
-        public ModelConfig Config = null!;
-        public NemotronHLayerWeights[] Layers = null!;
-        public float[] OutNorm = null!;
-        public nint Embed, Output;
-
-        public static uint Seed(int seed, string name, int salt = 0)
-        {
-            uint h = 2166136261u;
-            foreach (char c in name) h = (h ^ c) * 16777619u;
-            h = (h ^ (uint)seed) * 16777619u;
-            h = (h ^ (uint)salt) * 16777619u;
-            return h & 0x7FFFFFFF;
-        }
-
-        private float[] Rnd(string name, int layer, int n, float amp, float off, int seed)
-        {
-            var rng = new Random((int)Seed(seed, name, layer));
-            var a = new float[n];
-            for (int i = 0; i < n; i++) a[i] = off + ((float)rng.NextDouble() * 2f - 1f) * amp;
-            return a;
-        }
-
-        private nint Native(float[] data)
-        {
-            nint p = (nint)NativeMemory.AlignedAlloc((nuint)(data.Length * sizeof(float)), 64);
-            _allocs.Add(p);
-            data.CopyTo(new Span<float>((void*)p, data.Length));
-            return p;
-        }
-
-        private nint Mat(int layer, string name, int count, float amp, int seed)
-        {
-            nint p = Native(Rnd(name, layer, count, amp, 0f, seed));
-            Mats[(layer, name)] = p;
-            return p;
-        }
-
-        /// <summary>A Q8_0 expert bank [Experts, rows, k] (k a multiple of 32), returned with its per-expert byte stride.</summary>
-        private (nint Ptr, long PerExpert) Q8Bank(int layer, string name, int rows, int k, float amp, int seed)
-        {
-            long per = (long)rows * (k / 32) * 34;
-            nint p = (nint)NativeMemory.AlignedAlloc((nuint)(per * Experts), 64);
-            _allocs.Add(p);
-            for (int e = 0; e < Experts; e++)
-            {
-                byte[] q = Quantize.FromFloat32(Rnd(name + e, layer, rows * k, amp, 0f, seed), rows * k, QuantizationType.Q8_0);
-                q.CopyTo(new Span<byte>((byte*)p + e * per, (int)per));
-            }
-            return (p, per);
-        }
-
-        public Fx(int seed = 4)
-        {
-            Config = new ModelConfig
-            {
-                Architecture = Architecture.NemotronHMoe, VocabSize = Vocab, HiddenSize = Hidden, IntermediateSize = FfnInter, NumLayers = Kinds.Length,
-                NumAttentionHeads = Heads, NumKvHeads = KvHeads, HeadDim = HeadDim, MaxSequenceLength = 32, AttentionType = AttentionType.GQA,
-                PositionEncodingType = PositionEncodingType.None, ActivationFunction = ActivationFunction.ReluSquared, NormType = NormType.RMSNorm, NormEpsilon = 1e-5f,
-                TiedEmbeddings = false,
-                HybridLayout = new HybridLayerLayout
-                {
-                    LayerKind = Kinds,
-                    HeadCountKv = Kinds.Select(k => k == HybridLayerKind.Attention ? KvHeads : 0).ToArray(),
-                    FeedForwardLength = Kinds.Select((k, l) => k == HybridLayerKind.Ffn ? (IsMoe(l) ? MoeInter : FfnInter) : 0).ToArray(),
-                },
-                SsmConfig = new MambaSsmConfig(DConv: DConv, DInner: DInner, DState: DState, NGroup: NGroup, NHead: NHead), ChatTemplate = null,
-            };
-            Embed = Native(Rnd("embed", -1, Vocab * Hidden, 0.5f, 0f, seed));
-            Output = Native(Rnd("output", -1, Vocab * Hidden, 0.4f, 0f, seed));
-            OutNorm = Rnd("outnorm", -1, Hidden, 0.05f, 1f, seed);
-            Layers = new NemotronHLayerWeights[Kinds.Length];
-            for (int l = 0; l < Kinds.Length; l++)
-            {
-                float[] norm = Rnd("norm", l, Hidden, 0.05f, 1f, seed);
-                switch (Kinds[l])
-                {
-                    case HybridLayerKind.Ssm:
-                        {
-                            var a = new float[NHead];
-                            for (int i = 0; i < a.Length; i++) a[i] = -(0.05f + 0.1f * (float)new Random((int)Seed(seed, "a", l * 10 + i)).NextDouble());
-                            Layers[l] = new NemotronHLayerWeights
-                            {
-                                AttnNormWeight = norm,
-                                Ssm = new NemotronHSsmWeights
-                                {
-                                    InWeight = Mat(l, "in_proj", InProj * Hidden, 0.1f, seed), InQuantType = QuantizationType.F32, InInputDim = Hidden, InOutputDim = InProj,
-                                    Conv1dWeight = Rnd("conv", l, DConv * (DInner + 2 * NGroup * DState), 0.3f, 0f, seed), Conv1dBias = Rnd("convb", l, DInner + 2 * NGroup * DState, 0.1f, 0f, seed),
-                                    A = a, D = Rnd("d", l, NHead, 0.1f, 0f, seed), DtBias = Rnd("dtb", l, NHead, 0.1f, 0f, seed), NormWeight = Rnd("ssmnorm", l, DInner, 0.05f, 1f, seed),
-                                    OutWeight = Mat(l, "out_proj", Hidden * DInner, 0.1f, seed), OutQuantType = QuantizationType.F32, OutInputDim = DInner, OutOutputDim = Hidden,
-                                },
-                            };
-                            break;
-                        }
-                    case HybridLayerKind.Attention:
-                        Layers[l] = new NemotronHLayerWeights
-                        {
-                            AttnNormWeight = norm,
-                            Attention = new NemotronHAttentionWeights
-                            {
-                                QWeight = Mat(l, "q_proj", QOut * Hidden, 0.12f, seed), QQuantType = QuantizationType.F32, QInputDim = Hidden, QOutputDim = QOut,
-                                KWeight = Mat(l, "k_proj", KvOut * Hidden, 0.12f, seed), KQuantType = QuantizationType.F32, KInputDim = Hidden, KOutputDim = KvOut,
-                                VWeight = Mat(l, "v_proj", KvOut * Hidden, 0.12f, seed), VQuantType = QuantizationType.F32, VInputDim = Hidden, VOutputDim = KvOut,
-                                OWeight = Mat(l, "o_proj", Hidden * QOut, 0.12f, seed), OQuantType = QuantizationType.F32, OInputDim = QOut, OOutputDim = Hidden,
-                                NumKvHeads = KvHeads,
-                            },
-                        };
-                        break;
-                    case HybridLayerKind.Ffn when !IsMoe(l):
-                        Layers[l] = new NemotronHLayerWeights
-                        {
-                            AttnNormWeight = norm,
-                            Ffn = new NemotronHFfnWeights
-                            {
-                                UpWeight = Mat(l, "up_proj", FfnInter * Hidden, 0.12f, seed), UpQuantType = QuantizationType.F32, UpInputDim = Hidden, UpOutputDim = FfnInter,
-                                DownWeight = Mat(l, "down_proj", Hidden * FfnInter, 0.1f, seed), DownQuantType = QuantizationType.F32, DownInputDim = FfnInter, DownOutputDim = Hidden,
-                                IntermediateSize = FfnInter,
-                            },
-                        };
-                        break;
-                    default:
-                        {
-                            int ed = HasLatent(l) ? Latent : Hidden;
-                            var up = Q8Bank(l, "experts_up", MoeInter, ed, 0.15f, seed);
-                            var down = Q8Bank(l, "experts_down", ed, MoeInter, 0.12f, seed);
-                            Layers[l] = new NemotronHLayerWeights
-                            {
-                                AttnNormWeight = norm,
-                                Moe = new NemotronHMoeWeights
-                                {
-                                    GateInpWeight = Mat(l, "mlp.gate", Experts * Hidden, 0.4f, seed), GateInpQuantType = QuantizationType.F32,
-                                    // Spaced wider than the sigmoid's (0, 1) range: experts 3 and 2 win for every token whatever the router says, so the top-k cannot flip.
-                                    SelectionBias = [0f, 3f, 6f, 9f],
-                                    UpExpsWeight = up.Ptr, UpExpsQuantType = QuantizationType.Q8_0, UpPerExpertBytes = up.PerExpert,
-                                    DownExpsWeight = down.Ptr, DownExpsQuantType = QuantizationType.Q8_0, DownPerExpertBytes = down.PerExpert,
-                                    UpShexpWeight = Mat(l, "mlp.shared_expert.up_proj", SharedInter * Hidden, 0.12f, seed), UpShexpQuantType = QuantizationType.F32,
-                                    DownShexpWeight = Mat(l, "mlp.shared_expert.down_proj", Hidden * SharedInter, 0.12f, seed), DownShexpQuantType = QuantizationType.F32,
-                                    NumExperts = Experts, NumExpertsPerTok = TopK, MoeIntermediateSize = MoeInter, SharedIntermediateSize = SharedInter, NormalizeWeights = true, WeightsScale = 2.5f,
-                                    LatentSize = HasLatent(l) ? Latent : 0,
-                                    LatentDownWeight = HasLatent(l) ? Mat(l, "mlp.latent_down", Latent * Hidden, 0.15f, seed) : 0, LatentDownQuantType = QuantizationType.F32,
-                                    LatentUpWeight = HasLatent(l) ? Mat(l, "mlp.latent_up", Hidden * Latent, 0.15f, seed) : 0, LatentUpQuantType = QuantizationType.F32,
-                                },
-                            };
-                            break;
-                        }
-                }
-            }
-        }
-
-        public void Dispose() { foreach (nint p in _allocs) NativeMemory.AlignedFree((void*)p); _allocs.Clear(); }
+        VulkanNemotronHTransformerModel.MoeMmvqEnabled = _savedMmvq;
+        for (int i = _owned.Count - 1; i >= 0; i--) _owned[i].Dispose();
+        _dev?.Dispose();
     }
 
-    private static IEnumerable<(string Proj, int In, int Out)> SitesOf(int l)
-    {
-        switch (Kinds[l])
-        {
-            case HybridLayerKind.Ssm: yield return ("in_proj", Hidden, InProj); yield return ("out_proj", DInner, Hidden); break;
-            case HybridLayerKind.Attention:
-                yield return ("q_proj", Hidden, QOut); yield return ("k_proj", Hidden, KvOut); yield return ("v_proj", Hidden, KvOut); yield return ("o_proj", QOut, Hidden); break;
-            case HybridLayerKind.Ffn when !IsMoe(l): yield return ("up_proj", Hidden, FfnInter); yield return ("down_proj", FfnInter, Hidden); break;
-            default:
-                int ed = HasLatent(l) ? Latent : Hidden;
-                yield return ("mlp.gate", Hidden, Experts);
-                for (int e = 0; e < Experts; e++) { yield return ($"mlp.experts.{e}.up_proj", ed, MoeInter); yield return ($"mlp.experts.{e}.down_proj", MoeInter, ed); }
-                yield return ("mlp.shared_expert.up_proj", Hidden, SharedInter); yield return ("mlp.shared_expert.down_proj", SharedInter, Hidden);
-                if (HasLatent(l)) { yield return ("mlp.latent_down", Hidden, Latent); yield return ("mlp.latent_up", Latent, Hidden); }
-                break;
-        }
-    }
+    private Fx NewFx() { var fx = new Fx(); _owned.Add(fx); return fx; }
 
-    private static IEnumerable<(int Layer, string Proj)> AllSites() { for (int l = 0; l < Kinds.Length; l++) foreach (var s in SitesOf(l)) yield return (l, s.Proj); }
-    private static (int In, int Out) Dims(int l, string p) { foreach (var s in SitesOf(l)) if (s.Proj == p) return (s.In, s.Out); throw new ArgumentException($"{l} {p}"); }
-
-    private static LoraAdapter Adapter(string name, IEnumerable<(int Layer, string Proj)> sites, float alpha = Alpha, int seed = 11, float amp = 0.2f)
-    {
-        var ad = new LoraAdapter(name, Rank, alpha, ["x"]);
-        foreach (var (l, proj) in sites)
-        {
-            var (i, o) = Dims(l, proj);
-            var rng = new Random((int)Fx.Seed(seed, proj, l));
-            nint b = LoraAdapter.AllocAligned((long)Rank * i), a = LoraAdapter.AllocAligned((long)o * Rank);
-            for (long k = 0; k < (long)Rank * i; k++) ((float*)b)[k] = ((float)rng.NextDouble() * 2f - 1f) * amp;
-            for (long k = 0; k < (long)o * Rank; k++) ((float*)a)[k] = ((float)rng.NextDouble() * 2f - 1f) * amp;
-            ad.AddLayerWeights(l, proj, new LoraLayerWeights(a, b, i, o));
-        }
-        return ad;
-    }
-
-    private static void MergeF32(Fx fx, ILoraAdapter ad)
-    {
-        float s = ad.Alpha / ad.Rank;
-        foreach (var (l, proj, _, w) in ad.EnumerateWeights()!)
-        {
-            float* A = (float*)w.AHandle, B = (float*)w.BHandle, W = (float*)fx.Mats[(l, proj)];   // only F32-stored sites merge exactly
-            for (int o = 0; o < w.OutputDim; o++)
-                for (int i = 0; i < w.InputDim; i++)
-                {
-                    double d = 0;
-                    for (int r = 0; r < ad.Rank; r++) d += (double)A[o * ad.Rank + r] * B[r * w.InputDim + i];
-                    W[(long)o * w.InputDim + i] += (float)(s * d);
-                }
-        }
-    }
-
-
-    private (VulkanNemotronHTransformerModel Vk, NemotronHTransformerModel Cpu) Models(Fx fx)
+    /// <summary>A Vulkan model of <paramref name="fx"/>: all-row logits, routing capture on, stage-1 tmp pinned to F32 (the defaults are tested separately).</summary>
+    private VulkanNemotronHTransformerModel Vk(Fx fx)
     {
         Skip.If(Environment.GetEnvironmentVariable("DOTLLM_SKIP_VULKAN") == "1", "DOTLLM_SKIP_VULKAN=1");
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out _spv);
-        _owned.Add(fx);
         _dev ??= VulkanDevice.Create();
-        var vk = VulkanNemotronHTransformerModel.BuildFromPrebuiltWeights(_dev, fx.Config, fx.Layers, fx.OutNorm, fx.Output, QuantizationType.F32, Vocab, Hidden, fx.Embed, QuantizationType.F32, _spv);
+        var vk = VulkanNemotronHTransformerModel.BuildFromPrebuiltWeights(_dev, fx.Config, fx.Layers, fx.OutNorm, fx.Output, QuantizationType.F32, Fx.Vocab, Fx.Hidden, fx.Embed, QuantizationType.F32, _spv);
         _owned.Add(vk);
-        var cpu = NemotronHTransformerModel.BuildFromPrebuiltWeights(fx.Config, fx.Layers, fx.OutNorm, fx.Embed, QuantizationType.F32, fx.Output, QuantizationType.F32, Vocab, Hidden);
-        _owned.Add(cpu);
-        return (vk, cpu);
+        Assert.True(vk.TrySetAllRowLogitsLimit(Fx.Prompt.Length), "FIXTURE BROKEN: the Vulkan model refused all-row logits");
+        vk.CaptureRouting = true;
+        vk.LoraTmpBf16Override = false;
+        return vk;
     }
 
-    private static float[] Run(IModel m, ILoraAdapter? ad)
+    private NemotronHTransformerModel Cpu(Fx fx) { var cpu = fx.BuildCpu(); _owned.Add(cpu); return cpu; }
+
+    /// <summary>Selects the MoE expert arm for the rest of the test (restored at dispose): true = dp4a MMVQ (default), false = the F32-activation indexed kernels.</summary>
+    private void Arm(bool mmvq)
     {
-        m.ResetSequenceState();
-        using var r = m.Forward(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, null, ad);
-        return new ReadOnlySpan<float>((void*)r.DataPointer, Prompt.Length * r.Shape[1]).ToArray();
+        if (mmvq) Skip.If(_dev is { HasIntegerDotProduct: false }, "device lacks integer dot product");
+        VulkanNemotronHTransformerModel.MoeMmvqEnabled = mmvq;
     }
 
-    private static float MaxDiff(float[] a, float[] b)
+    private (float[] Logits, int[][] Routing, long Mmvq, long F32) RunVk(VulkanNemotronHTransformerModel vk, ILoraAdapter? ad)
     {
-        Assert.Equal(a.Length, b.Length);
-        float m = 0;
-        for (int i = 0; i < a.Length; i++) { Assert.True(float.IsFinite(a[i]) && float.IsFinite(b[i])); m = Math.Max(m, Math.Abs(a[i] - b[i])); }
-        return m;
+        VulkanNemotronHTransformerModel.MoePathCounters.Reset();
+        float[] l = Fx.Run(vk, ad);
+        long mmvq = Interlocked.Read(ref VulkanNemotronHTransformerModel.MoePathCounters.Mmvq), f32 = Interlocked.Read(ref VulkanNemotronHTransformerModel.MoePathCounters.F32Indexed);
+        return (l, Fx.MoeLayers.Select(vk.CapturedRouting).ToArray(), mmvq, f32);
     }
 
-    private const float MinEffect = 0.02f;
+    private static void AssertSameRouting(int[][] a, int[][] b, string what)
+    {
+        for (int i = 0; i < Fx.MoeLayers.Length; i++)
+            Assert.True(a[i].SequenceEqual(b[i]), $"{what}: MoE layer {Fx.MoeLayers[i]} selected [{string.Join(" ", a[i])}] vs [{string.Join(" ", b[i])}]");
+    }
 
-    public static IEnumerable<object[]> Groups() => new[] { "in_proj", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj", "mlp.gate",
-        "experts:up_proj", "experts:down_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj", "mlp.latent_down", "mlp.latent_up" }.Select(g => new object[] { g });
+    private static void AssertArm(bool mmvq, long viaMmvq, long viaF32, string what)
+        => Assert.True(mmvq ? viaMmvq > 0 && viaF32 == 0 : viaF32 > 0 && viaMmvq == 0, $"{what}: the {(mmvq ? "dp4a" : "F32 indexed")} MoE arm did not run (mmvq {viaMmvq}, f32 {viaF32})");
 
-    private static IEnumerable<(int, string)> Group(string g) => AllSites().Where(s => g.StartsWith("experts:", StringComparison.Ordinal)
-        ? s.Proj.StartsWith("mlp.experts.", StringComparison.Ordinal) && s.Proj.EndsWith(g["experts:".Length..], StringComparison.Ordinal) : s.Proj == g);
+    /// <summary>Vulkan-vs-CPU base logits bound: the CPU quantizes the expert activations (int8), the F32 arm does not, dp4a does differently.</summary>
+    private const float BaseVsCpu = 0.1f;
+
+    // ───────────────────────────── precondition ─────────────────────────────
+
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Base_IsSane_MatchesTheCpu_AndRoutesLikeIt(bool mmvq)
+    {
+        var fx = NewFx();
+        var vk = Vk(fx);
+        Arm(mmvq);
+        var cpu = Cpu(fx);
+        var (vb, vr, viaMmvq, viaF32) = RunVk(vk, null);
+        Fx.AssertBaseSane(vb, "Vulkan");
+        AssertArm(mmvq, viaMmvq, viaF32, "base");
+        float[] cb = Fx.Run(cpu, null);
+        var cr = Fx.CpuRouting(cpu, null);
+        float floor = Fx.MaxDiff(vb, cb, "base Vulkan vs CPU");
+        _output.WriteLine($"mmvq={mmvq}: base max |logit| {vb.Max(Math.Abs):G4}, Vulkan-vs-CPU {floor:G3}, CPU router gap {cr.MinGap:G3}");
+        Assert.True(cr.MinGap >= Fx.MinRouterGap, $"FIXTURE BROKEN: CPU router gap {cr.MinGap}");
+        AssertSameRouting(vr, Fx.MoeLayers.Select(l => cr.Selected[l]).ToArray(), "FIXTURE BROKEN: base Vulkan vs CPU routing");
+        Assert.True(floor < BaseVsCpu, $"FIXTURE BROKEN, not a LoRA result: base Vulkan-vs-CPU {floor} (bound {BaseVsCpu})");
+    }
+
+    // ───────────────────────────── same-backend merged oracle, per site ─────────────────────────────
+
+    public static IEnumerable<object[]> NonExpertSites() => Fx.NonExpertSites().Select(s => new object[] { s.Layer, s.Proj });
+
+    [SkippableTheory]
+    [MemberData(nameof(NonExpertSites))]
+    public void NonExpertSite_MatchesTheSameBackendMergedOracle(int layer, string proj)
+    {
+        var vk = Vk(NewFx());
+        Arm(false);
+        using var ad = Fx.RandomAdapter("s", [(layer, proj)]);
+        var mfx = NewFx();
+        mfx.MergeInto(ad);
+        var mvk = Vk(mfx);
+        var b = RunVk(vk, null);
+        Fx.AssertBaseSane(b.Logits, "Vulkan");
+        var a = RunVk(vk, ad);
+        var m = RunVk(mvk, null);
+        float effect = Fx.MaxDiff(a.Logits, b.Logits, "effect"), err = Fx.MaxDiff(a.Logits, m.Logits, "merged");
+        _output.WriteLine($"layer {layer} {proj}: effect {effect:G4}, Vulkan hook vs same-backend merged {err:G3}");
+        Assert.True(effect > Fx.MinEffect, $"layer {layer} {proj}: the site's own effect {effect} is below {Fx.MinEffect}; the delta never reached the logits (or the fixture cannot test it)");
+        AssertArm(false, a.Mmvq, a.F32, "hook"); AssertArm(false, m.Mmvq, m.F32, "merged");
+        AssertSameRouting(a.Routing, m.Routing, $"layer {layer} {proj}: hook vs merged");
+        float tol = 2e-3f + 2e-3f * effect;   // F16 factors (2^-11) and accumulation order
+        Assert.True(err < tol, $"layer {layer} {proj}: Vulkan runtime LoRA differs from the same-backend merged oracle by {err} (tolerance {tol}, effect {effect})");
+    }
+
+    public static IEnumerable<object[]> ExpertSiteArms() =>
+        Fx.ExpertSites().SelectMany(s => new[] { new object[] { s.Layer, s.Proj, false }, new object[] { s.Layer, s.Proj, true } });
+
+    [SkippableTheory]
+    [MemberData(nameof(ExpertSiteArms))]
+    public void ExpertSite_MatchesTheGridMergedOracle(int layer, string proj, bool mmvq)
+    {
+        var vk = Vk(NewFx());
+        Arm(mmvq);
+        using var ad = Fx.GridAdapter("g", [(layer, proj)], scaleExp: layer == 7 ? 1 : 0);   // layer 7: alpha / rank = 2 on the expert path
+        var mfx = NewFx();
+        mfx.MergeInto(ad);   // throws unless the merged bank re-quantizes with zero rounding
+        var mvk = Vk(mfx);
+        var b = RunVk(vk, null);
+        Fx.AssertBaseSane(b.Logits, "Vulkan");
+        var a = RunVk(vk, ad);
+        var m = RunVk(mvk, null);
+        float effect = Fx.MaxDiff(a.Logits, b.Logits, "effect"), err = Fx.MaxDiff(a.Logits, m.Logits, "merged");
+        _output.WriteLine($"mmvq={mmvq} layer {layer} {proj}: effect {effect:G4}, Vulkan hook vs grid-merged {err:G3}");
+        Assert.True(effect > Fx.MinEffect, $"layer {layer} {proj}: the expert's own effect {effect} is below {Fx.MinEffect}; the delta never reached the logits");
+        AssertArm(mmvq, a.Mmvq, a.F32, "hook"); AssertArm(mmvq, m.Mmvq, m.F32, "merged");
+        AssertSameRouting(a.Routing, m.Routing, $"layer {layer} {proj}: hook vs merged");
+        // F32 arm: grid factors are exact in F16, so only accumulation order differs. dp4a arm: dW (x - q(x)) (see the class remarks) reaches 25% of the effect on
+        // the CPU's int8 arm; a skipped or misplaced delta gives err ~ effect.
+        float tol = mmvq ? 0.01f + 0.6f * effect : 2e-3f + 2e-3f * effect;
+        Assert.True(err < tol, $"layer {layer} {proj} (mmvq={mmvq}): Vulkan runtime expert LoRA differs from the grid-merged oracle by {err} (tolerance {tol}, effect {effect})");
+    }
+
+    /// <summary>The defaults: BF16 stage-1 tmp (#2142) and the dp4a MoE arm, every non-expert site at once.</summary>
+    [SkippableFact]
+    public void DefaultArms_AllNonExpertSites_MatchTheMergedOracle()
+    {
+        var vk = Vk(NewFx());
+        Arm(true);
+        vk.LoraTmpBf16Override = null;
+        using var ad = Fx.RandomAdapter("all", Fx.NonExpertSites());
+        var mfx = NewFx();
+        mfx.MergeInto(ad);
+        var mvk = Vk(mfx);
+        var b = RunVk(vk, null);
+        var a = RunVk(vk, ad);
+        var m = RunVk(mvk, null);
+        float effect = Fx.MaxDiff(a.Logits, b.Logits, "effect"), err = Fx.MaxDiff(a.Logits, m.Logits, "merged");
+        _output.WriteLine($"defaults (BF16 tmp, dp4a): all non-expert sites: effect {effect:G4}, hook vs merged {err:G3}");
+        Assert.True(effect > Fx.MinEffect);
+        // BF16 tmp rounds B x to 2^-9 relative; the dp4a arm re-rounds the experts' int8 inputs, which digitizes any difference upstream of a MoE layer.
+        float tol = 0.02f + 0.02f * effect;
+        Assert.True(err < tol, $"defaults: Vulkan runtime LoRA vs same-backend merged {err} (tolerance {tol}, effect {effect})");
+    }
+
+    // ───────────────────────────── CPU cross-check of effects ─────────────────────────────
+
+    public static IEnumerable<object[]> Groups() => Fx.CrossCheckGroups().Select(g => new object[] { g });
 
     [SkippableTheory]
     [MemberData(nameof(Groups))]
-    public void SiteGroup_MatchesTheOracle(string group)
+    public void Group_EffectMatchesTheCpu_WithTheSameSelections(string group)
     {
-        var (vk, cpu) = Models(new Fx());
-        using var ad = Adapter("g", Group(group));
-        float[] vb = Run(vk, null), va = Run(vk, ad), cb = Run(cpu, null), ca = Run(cpu, ad);
-        float effect = MaxDiff(va, vb), floor = MaxDiff(vb, cb);
-        _output.WriteLine($"{group}: Vulkan effect {effect:G4}, CPU effect {MaxDiff(ca, cb):G4}, base Vulkan-vs-CPU floor {floor:G3}");
-        Assert.True(effect > MinEffect, $"{group}: the adapter must move the Vulkan logits (effect {effect})");
-        if (!group.StartsWith("experts:", StringComparison.Ordinal))
-        {
-            // Same-backend merged oracle: an identical Vulkan model whose F32 weights carry the adapter.
-            var mfx = new Fx();
-            MergeF32(mfx, ad);
-            var (mvk, _) = Models(mfx);
-            float[] oracle = Run(mvk, null);
-            float err = MaxDiff(va, oracle);
-            _output.WriteLine($"{group}: runtime-vs-merged (same backend) {err:G3}");
-            Assert.True(err < 2e-3f + 0.002f * effect, $"{group}: Vulkan runtime LoRA differs from the same-backend merged oracle by {err} (effect {effect})");
-        }
-        // CPU cross-check, valid because the routing is separated by construction: the base logits of the two backends must agree tightly first, then the adapted ones.
-        Assert.True(floor < 0.05f, $"fixture is not a valid cross-backend instrument: base Vulkan-vs-CPU floor {floor}");
-        float cross = MaxDiff(va, ca);
-        Assert.True(cross < 3f * floor + 0.02f + 0.02f * effect, $"{group}: Vulkan adapted logits differ from the CPU's by {cross} (base floor {floor}, effect {effect})");
+        var fx = NewFx();
+        var vk = Vk(fx);
+        Arm(false);
+        var cpu = Cpu(fx);
+        using var ad = Fx.GroupAdapter(group);
+        var vb = RunVk(vk, null);
+        var va = RunVk(vk, ad);
+        float[] cb = Fx.Run(cpu, null), ca = Fx.Run(cpu, ad);
+        var crb = Fx.CpuRouting(cpu, null);
+        var cra = Fx.CpuRouting(cpu, ad);
+        float floor = Fx.MaxDiff(vb.Logits, cb, "base Vulkan vs CPU");
+        float vEffect = Fx.MaxDiff(va.Logits, vb.Logits, "Vulkan effect"), cEffect = Fx.MaxDiff(ca, cb, "CPU effect");
+        float cross = Fx.MaxDiff(Fx.Sub(va.Logits, vb.Logits), Fx.Sub(ca, cb), "effect Vulkan vs CPU");
+        _output.WriteLine($"{group}: Vulkan effect {vEffect:G4}, CPU effect {cEffect:G4}, effect difference {cross:G3}, base floor {floor:G3}, CPU router gaps {crb.MinGap:G3} / {cra.MinGap:G3}");
+        Assert.True(floor < BaseVsCpu, $"FIXTURE BROKEN, not a LoRA result: base Vulkan-vs-CPU {floor}");
+        Assert.True(Math.Min(crb.MinGap, cra.MinGap) >= Fx.MinRouterGap, $"FIXTURE BROKEN: {group}: CPU router gap below {Fx.MinRouterGap}");
+        AssertSameRouting(vb.Routing, Fx.MoeLayers.Select(l => crb.Selected[l]).ToArray(), $"{group}: base Vulkan vs CPU");
+        AssertSameRouting(va.Routing, Fx.MoeLayers.Select(l => cra.Selected[l]).ToArray(), $"{group}: adapted Vulkan vs CPU");
+        Assert.True(vEffect > Fx.MinEffect, $"{group}: the adapter must move the Vulkan logits (effect {vEffect})");
+        // The CPU quantizes the expert activations (int8; the expert groups' CPU effect carries up to 25% of that rounding, see NemotronHLoraGpuFixtureTests).
+        bool expert = group.StartsWith("experts:", StringComparison.Ordinal);
+        float tol = 3f * floor + 0.02f + (expert ? 0.35f : 0.03f) * cEffect;
+        Assert.True(cross < tol, $"{group}: the Vulkan adapter effect differs from the CPU's by {cross} (tolerance {tol}; effects {vEffect} / {cEffect}, base floor {floor})");
     }
+
+    // ───────────────────────────── mutants, identity, batch ─────────────────────────────
 
     public static IEnumerable<object[]> Mutants() =>
     [
@@ -330,13 +236,14 @@ public sealed unsafe class VulkanNemotronHLoraTests : IDisposable
     [MemberData(nameof(Mutants))]
     public void Mutant_MovesTheOutput_SoTheOracleTestsCanFail(string mutantName, string? site)
     {
-        var (vk, _) = Models(new Fx());
-        using var ad = Adapter("m", AllSites());
-        float[] good = Run(vk, ad);
+        var vk = Vk(NewFx());
+        using var ad = Fx.RandomAdapter("m", Fx.AllSites());
+        float[] good = Fx.Run(vk, ad);
         vk.LoraMut = Enum.Parse<VulkanNemotronHTransformerModel.LoraMutantVk>(mutantName); vk.LoraMutSite = site;
-        float[] bad = Run(vk, ad);
-        vk.LoraMut = VulkanNemotronHTransformerModel.LoraMutantVk.None; vk.LoraMutSite = null;
-        float moved = MaxDiff(good, bad);
+        float[] bad;
+        try { bad = Fx.Run(vk, ad); }
+        finally { vk.LoraMut = VulkanNemotronHTransformerModel.LoraMutantVk.None; vk.LoraMutSite = null; }
+        float moved = Fx.MaxDiff(good, bad, "mutant");
         _output.WriteLine($"{mutantName} {site}: moves the logits by {moved:G4}");
         Assert.True(moved > 0.05f, $"{mutantName} {site} survived (moved {moved})");
     }
@@ -344,39 +251,77 @@ public sealed unsafe class VulkanNemotronHLoraTests : IDisposable
     [SkippableFact]
     public void NullAdapter_AndZeroScale_AreBitIdentical_AndDispatchesRan()
     {
-        var (vk, _) = Models(new Fx());
-        float[] b = Run(vk, null);
-        using var zero = Adapter("z", AllSites(), alpha: 0f);
-        float[] z = Run(vk, zero);
-        for (int i = 0; i < b.Length; i++) Assert.Equal(b[i], z[i]);
-        using var live = Adapter("l", AllSites());
-        Assert.True(MaxDiff(Run(vk, live), b) > MinEffect);
-        Assert.True(vk.LoraSiteDispatches > 0 && vk.LoraExpertDispatches > 0, "token-level and expert hooks must both have run");
-        float[] again = Run(vk, null);
-        for (int i = 0; i < b.Length; i++) Assert.Equal(b[i], again[i]);
+        var vk = Vk(NewFx());
+        float[] b = Fx.Run(vk, null);
+        using var zero = Fx.RandomAdapter("z", Fx.AllSites(), alpha: 0f);
+        float[] z = Fx.Run(vk, zero);
+        for (int i = 0; i < b.Length; i++) Assert.True(b[i] == z[i], $"zero-scale adapter changed logit {i}: {b[i]} vs {z[i]}");
+        using var live = Fx.RandomAdapter("l", Fx.AllSites());
+        long sites0 = vk.LoraSiteDispatches, experts0 = vk.LoraExpertDispatches;
+        float effect = Fx.MaxDiff(Fx.Run(vk, live), b, "live");
+        _output.WriteLine($"all sites: effect {effect:G4}, token-site dispatches {vk.LoraSiteDispatches - sites0}, expert dispatches {vk.LoraExpertDispatches - experts0}");
+        Assert.True(effect > Fx.MinEffect);
+        Assert.True(vk.LoraSiteDispatches > sites0 && vk.LoraExpertDispatches > experts0, "token-level and expert hooks must both have run");
+        float[] again = Fx.Run(vk, null);
+        for (int i = 0; i < b.Length; i++) Assert.True(b[i] == again[i], $"the base forward after an adapted one differs at {i}: {b[i]} vs {again[i]}");
     }
 
     [SkippableFact]
-    public void ForwardBatch_And_TheMtpOverload_CarryTheAdapter_AndAdmissionRefusesWhole()
+    public void ForwardBatch_AppliesEachRequestsOwnAdapter_LikeForward()
     {
-        var (vk, _) = Models(new Fx());
-        using var ad = Adapter("fb", AllSites());
-        Assert.True(((IModel)vk).SupportsRuntimeLora);
-        float[] direct = Run(vk, ad), baseLogits = Run(vk, null);
-        int v = Vocab;
+        var vk = Vk(NewFx());
+        using var ad = Fx.RandomAdapter("fb", Fx.AllSites());
+        int[] pos = Enumerable.Range(0, Fx.Prompt.Length).ToArray();
+        int v = Fx.Vocab;
+
+        // One request: the last row equals Forward's.
+        float[] direct = Fx.Run(vk, ad), baseLogits = Fx.Run(vk, null);
         vk.ResetSequenceState();
-        var req = new SequenceForwardRequest { TokenIds = Prompt, Positions = Enumerable.Range(0, Prompt.Length).ToArray(), KvCache = null!, Adapter = ad, LastTokenLogitsOnly = true };
-        var outs = ((IModel)vk).ForwardBatch([req], -1);
+        var outs = ((IModel)vk).ForwardBatch([new SequenceForwardRequest { TokenIds = Fx.Prompt, Positions = pos, KvCache = null!, Adapter = ad, LastTokenLogitsOnly = true }], -1);
         try
         {
-            float[] last = new ReadOnlySpan<float>((float*)outs[0].DataPointer + (long)(outs[0].Shape[0] - 1) * v, v).ToArray();
-            Assert.True(MaxDiff(last, direct[^v..]) < 1e-4f, "ForwardBatch did not apply the adapter like Forward");
-            Assert.True(MaxDiff(last, baseLogits[^v..]) > MinEffect);
+            float[] last = Last(outs[0], v);
+            float e1 = Fx.MaxDiff(last, direct[^v..], "single");
+            _output.WriteLine($"single request: |batch - Forward| {e1:G3}, effect {Fx.MaxDiff(last, baseLogits[^v..], "eff"):G4}");
+            Assert.True(e1 < 1e-5f, $"ForwardBatch did not apply the adapter like Forward ({e1})");
+            Assert.True(Fx.MaxDiff(last, baseLogits[^v..], "eff") > Fx.MinEffect);
         }
         finally { foreach (var t in outs) t.Dispose(); }
-        var bad = new LoraAdapter("bad", Rank, Alpha, ["x"]);
-        bad.AddLayerWeights(0, "norm", new LoraLayerWeights(LoraAdapter.AllocAligned(Hidden * Rank), LoraAdapter.AllocAligned(Rank * Hidden), Hidden, Hidden));
-        Assert.Contains("norm", Assert.Throws<LoraNotSupportedException>(() => ((IModel)vk).RequireAdapterAcceptable(bad)).Message);
-        bad.Dispose();
+
+        // Two requests, one adapted and one not, each with its own recurrent state: each equals its own per-request forward.
+        float[] refA, refB;
+        using (var s = vk.CreateSsmState()) using (var t = vk.ForwardAdapted(Fx.Prompt, pos, -1, null, s, ad)) refA = Last(t, v);
+        using (var s = vk.CreateSsmState()) using (var t = vk.ForwardAdapted(Fx.Prompt, pos, -1, null, s, null)) refB = Last(t, v);
+        using var sa = vk.CreateSsmState();
+        using var sb = vk.CreateSsmState();
+        var two = ((IModel)vk).ForwardBatch(
+        [
+            new SequenceForwardRequest { TokenIds = Fx.Prompt, Positions = pos, KvCache = null!, SsmState = sa, Adapter = ad, LastTokenLogitsOnly = true },
+            new SequenceForwardRequest { TokenIds = Fx.Prompt, Positions = pos, KvCache = null!, SsmState = sb, Adapter = null, LastTokenLogitsOnly = true },
+        ], -1);
+        try
+        {
+            float ea = Fx.MaxDiff(Last(two[0], v), refA, "adapted"), eb = Fx.MaxDiff(Last(two[1], v), refB, "plain");
+            _output.WriteLine($"two requests: adapted {ea:G3}, plain {eb:G3}, adapted-vs-plain {Fx.MaxDiff(refA, refB, "ab"):G4}");
+            Assert.True(ea < 1e-5f && eb < 1e-5f, $"ForwardBatch with mixed adapters: adapted {ea}, plain {eb}");
+            Assert.True(Fx.MaxDiff(refA, refB, "ab") > Fx.MinEffect, "the two requests must differ (each its own adapter)");
+        }
+        finally { foreach (var t in two) t.Dispose(); }
+
+        // Admission is whole and before any work; 2+ adapted requests still need per-sequence state.
+        using var bad = new LoraAdapter("bad", Fx.Rank, Fx.Alpha, ["x"]);
+        bad.AddLayerWeights(0, "norm", new LoraLayerWeights(LoraAdapter.AllocAligned(Fx.Hidden * Fx.Rank), LoraAdapter.AllocAligned(Fx.Rank * Fx.Hidden), Fx.Hidden, Fx.Hidden));
+        Assert.Contains("norm", Assert.Throws<LoraNotSupportedException>(() => ((IModel)vk).ForwardBatch(
+        [
+            new SequenceForwardRequest { TokenIds = Fx.Prompt, Positions = pos, KvCache = null!, SsmState = sa, Adapter = ad },
+            new SequenceForwardRequest { TokenIds = Fx.Prompt, Positions = pos, KvCache = null!, SsmState = sb, Adapter = bad },
+        ], -1)).Message);
+        Assert.Throws<ArgumentException>(() => ((IModel)vk).ForwardBatch(
+        [
+            new SequenceForwardRequest { TokenIds = Fx.Prompt, Positions = pos, KvCache = null!, Adapter = ad },
+            new SequenceForwardRequest { TokenIds = Fx.Prompt, Positions = pos, KvCache = null!, Adapter = ad },
+        ], -1));
     }
+
+    private static unsafe float[] Last(ITensor t, int v) => new ReadOnlySpan<float>((float*)t.DataPointer + (long)(t.Shape[0] - 1) * v, v).ToArray();
 }
