@@ -159,6 +159,13 @@ public interface IModel : IDisposable
     void RequireBatchedAdapterAcceptable(ILoraAdapter adapter) => RequireAdapterAcceptable(adapter);
 
     /// <summary>
+    /// Frees device state this model staged for LoRA adapters the registry has released since (#2143, <see cref="LoraAdapterLifetime"/>). A model also does
+    /// this at its next forward; the server calls it under the model's gate when an adapter goes, so an idle model does not keep a deleted adapter's memory.
+    /// Call it only where a forward could run (the model's own thread or gate), never concurrently with one. The default does nothing (nothing staged).
+    /// </summary>
+    void DrainReleasedLoraAdapters() { }
+
+    /// <summary>
     /// Runs a forward pass with an explicit attention-mask mode (causal / bidirectional / hybrid).
     /// </summary>
     /// <remarks>

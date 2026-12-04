@@ -41,10 +41,15 @@ public sealed class LoraNeverSilentlyDroppedTests
         "CudaQwen3MoeHybridTransformerModel",
         "CudaTransformerModel",
         "HybridTransformerModel",
+        "HybridQwen3HybridDenseTransformerModel",
+        "CudaPipelineTransformerModel",
+        "VulkanPipelineTransformerModel",
+        "HybridVulkanCudaTransformerModel",
         "Inkling2TransformerModel",
         "Lfm2MoeTransformerModel",
         "Mamba3TransformerModel",
         "Lfm3TransformerModel",
+        "VulkanLfm3TransformerModel",
         "VulkanLfm2MoeTransformerModel",
         "Qwen3HybridDenseTransformerModel",
         "Qwen3MoeHybridTransformerModel",
@@ -143,7 +148,11 @@ public sealed class LoraNeverSilentlyDroppedTests
     [Fact]
     public void EveryVulkanLoraHost_DeclaresItsSiteContract_AndNoAdmittedSiteIsSkipped()
     {
-        var hosts = ConcreteModels().Where(t => t.Assembly == typeof(VulkanLoraAdapter).Assembly && Uninitialized(t).SupportsRuntimeLora).ToList();
+        // Enumeration relies on SupportsRuntimeLora answering on an UNINITIALISED instance (RuntimeHelpers.GetUninitializedObject: no constructor ran, fields are default).
+        // Hosts answer the class-level capability there (VulkanTransformerModel: Config is null -> true). A getter that throws on default fields is treated as CLAIMING
+        // (#2219), so a host cannot fall out of this check by crashing in it.
+        static bool Claims(Type t) { try { return Uninitialized(t).SupportsRuntimeLora; } catch (Exception) { return true; } }
+        var hosts = ConcreteModels().Where(t => t.Assembly == typeof(VulkanLoraAdapter).Assembly && Claims(t)).ToList();
         Assert.True(hosts.Count >= 3, $"only {hosts.Count} Vulkan LoRA hosts enumerated");
         var failures = new List<string>();
         foreach (var t in hosts)
@@ -449,6 +458,37 @@ public sealed class LoraNeverSilentlyDroppedTests
         if (absorbed) m.RequireAdapterAcceptable(VkAdapter((0, "kv_a_proj_with_mqa", VkH, 10)));   // the fused absorbed kv_a uses the generic delta kernel
         else Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(VkAdapter((0, "kv_a_proj_with_mqa", VkH, 10))));
         if (absorbed) Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH))));
+    }
+
+    /// <summary>
+    /// #2221: the absorbed MLA kv_b chains read <c>DOTLLM_LORA_TMP</c> (BF16 / F32 intermediate). An invalid value fails at ADMISSION with the shared parser's
+    /// <see cref="ArgumentException"/> (not mid-forward, not per layer), is parsed once, and a host that does not take the absorbed path is unaffected.
+    /// </summary>
+    [Fact]
+    public void VulkanDenseHost_AbsorbedMla_InvalidLoraTmpEnv_FailsAtAdmission()
+    {
+        const string Var = "DOTLLM_LORA_TMP";
+        string? prev = Environment.GetEnvironmentVariable(Var);
+        try
+        {
+            var absorbed = VulkanWithLayers(absorbed: true, ("mla", 4));
+            var expanded = VulkanWithLayers(absorbed: false, ("mla", 4));
+            Environment.SetEnvironmentVariable(Var, "fp32");
+            DotLLM.Vulkan.VulkanTransformerModel.ResetMlaLoraTmpEnvCache();
+            var ex = Assert.Throws<ArgumentException>(() => absorbed.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH))));
+            Assert.Contains(Var, ex.Message);
+            expanded.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH)));   // the expanded path never reads the variable
+            Environment.SetEnvironmentVariable(Var, "f32");
+            DotLLM.Vulkan.VulkanTransformerModel.ResetMlaLoraTmpEnvCache();
+            absorbed.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH)));
+            Environment.SetEnvironmentVariable(Var, "fp32");   // parsed once: the cached valid value stands until reset
+            absorbed.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH)));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(Var, prev);
+            DotLLM.Vulkan.VulkanTransformerModel.ResetMlaLoraTmpEnvCache();
+        }
     }
 
     /// <summary>An adapter that cannot list its sites cannot be checked against MLA / MoE layers, so it is refused rather than risk dropping entries.</summary>
