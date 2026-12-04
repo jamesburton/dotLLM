@@ -95,6 +95,100 @@ public static class SyntheticQwen4ExpGguf
     /// <summary>Rows in the (padded) n-gram table: the head ranges end at row 60, padded to 64 like the real table is padded.</summary>
     public const int PleTableRows = 64;
 
+    /// <summary>
+    /// The 35B-shaped variant (#2229): the structural features of Qwen4-35B-A3B that differ from the default tiny model (and from Flash-Next) at a
+    /// test-sized hidden width: 16 query heads over 2 KV heads (GQA 8) of width 256, rope dim 64 with sections [11, 11, 10, 0], 16 GDN key heads of
+    /// width 128 over 32 value heads, a 16-head n-gram module (16 heads x row 4 = hidden, as heads x row = hidden in the real file), indexer 4 x 128, 8 of 64 experts, full attention every 4th of 8 blocks.
+    /// </summary>
+    /// <param name="seed">PRNG seed.</param>
+    public static byte[] Build35BShaped(uint seed = 0xC0FFEEu) => BuildShaped(Shape.Shaped35B, seed, includeMtp: false, Shape.Shaped35B.NumKvHeads);
+
+    /// <summary>Writes <see cref="Build35BShaped"/> to <paramref name="path"/>.</summary>
+    public static string Write35BShaped(string path, uint seed = 0xC0FFEEu)
+    {
+        File.WriteAllBytes(path, Build35BShaped(seed));
+        return path;
+    }
+
+    /// <summary>The per-fixture dimensions (the public constants are the default tiny instance).</summary>
+    private sealed record Shape
+    {
+        public required int HiddenSize { get; init; }
+        public required int VocabSize { get; init; }
+        public required int TrunkLayers { get; init; }
+        public required int HcCount { get; init; }
+        public required int HcLowRank { get; init; }
+        public required int NumHeads { get; init; }
+        public required int NumKvHeads { get; init; }
+        public required int HeadDim { get; init; }
+        public required int RopeDim { get; init; }
+        public required int[] RopeSections { get; init; }
+        public required int NumExperts { get; init; }
+        public required int NumExpertsUsed { get; init; }
+        public required int MoeIntermediate { get; init; }
+        public required int SharedIntermediate { get; init; }
+        public required int DState { get; init; }
+        public required int NKHead { get; init; }
+        public required int NVHead { get; init; }
+        public required int DConv { get; init; }
+        public required int FullAttnInterval { get; init; }
+        public required int IndexerHeads { get; init; }
+        public required int IndexerKeyLength { get; init; }
+        public required int IndexerTopK { get; init; }
+        public required int CompressRatio { get; init; }
+        public required int PleLayer { get; init; }
+        public required int PleNgram { get; init; }
+        public required int PleHeadsPerNgram { get; init; }
+        public required int PleConvKernel { get; init; }
+        public required int PleRowDim { get; init; }
+        public required int PleEosTokenId { get; init; }
+        public required int PleImageTokenId { get; init; }
+        public required int ContextLength { get; init; }
+        public required ulong[] PleMultipliers { get; init; }
+        public required ulong[] PleHeadVocabSizes { get; init; }
+        public required ulong[] PleHeadOffsets { get; init; }
+        public required int PleTableRows { get; init; }
+
+        public static Shape Tiny { get; } = new()
+        {
+            HiddenSize = SyntheticQwen4ExpGguf.HiddenSize, VocabSize = SyntheticQwen4ExpGguf.VocabSize, TrunkLayers = SyntheticQwen4ExpGguf.TrunkLayers,
+            HcCount = SyntheticQwen4ExpGguf.HcCount, HcLowRank = SyntheticQwen4ExpGguf.HcLowRank, NumHeads = SyntheticQwen4ExpGguf.NumHeads,
+            NumKvHeads = SyntheticQwen4ExpGguf.NumKvHeads, HeadDim = SyntheticQwen4ExpGguf.HeadDim, RopeDim = SyntheticQwen4ExpGguf.RopeDim,
+            RopeSections = [3, 3, 2, 0], NumExperts = SyntheticQwen4ExpGguf.NumExperts, NumExpertsUsed = SyntheticQwen4ExpGguf.NumExpertsUsed,
+            MoeIntermediate = SyntheticQwen4ExpGguf.MoeIntermediate, SharedIntermediate = SyntheticQwen4ExpGguf.SharedIntermediate,
+            DState = SyntheticQwen4ExpGguf.DState, NKHead = SyntheticQwen4ExpGguf.NKHead, NVHead = SyntheticQwen4ExpGguf.NVHead, DConv = SyntheticQwen4ExpGguf.DConv,
+            FullAttnInterval = SyntheticQwen4ExpGguf.FullAttnInterval, IndexerHeads = SyntheticQwen4ExpGguf.IndexerHeads,
+            IndexerKeyLength = SyntheticQwen4ExpGguf.IndexerKeyLength, IndexerTopK = SyntheticQwen4ExpGguf.IndexerTopK, CompressRatio = SyntheticQwen4ExpGguf.CompressRatio,
+            PleLayer = SyntheticQwen4ExpGguf.PleLayer, PleNgram = SyntheticQwen4ExpGguf.PleNgram, PleHeadsPerNgram = SyntheticQwen4ExpGguf.PleHeadsPerNgram,
+            PleConvKernel = SyntheticQwen4ExpGguf.PleConvKernel, PleRowDim = SyntheticQwen4ExpGguf.PleRowDim, PleEosTokenId = SyntheticQwen4ExpGguf.PleEosTokenId,
+            PleImageTokenId = SyntheticQwen4ExpGguf.PleImageTokenId, ContextLength = SyntheticQwen4ExpGguf.ContextLength,
+            PleMultipliers = SyntheticQwen4ExpGguf.PleMultipliers, PleHeadVocabSizes = SyntheticQwen4ExpGguf.PleHeadVocabSizes,
+            PleHeadOffsets = SyntheticQwen4ExpGguf.PleHeadOffsets, PleTableRows = SyntheticQwen4ExpGguf.PleTableRows,
+        };
+
+        // 16 n-gram heads (2 orders x 8), distinct primes per head, chained offsets, table padded to a multiple of 64 rows.
+        private static readonly ulong[] Primes16 = [101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179];
+
+        public static Shape Shaped35B { get; } = Tiny with
+        {
+            HiddenSize = 64, VocabSize = 64, TrunkLayers = 8, HcCount = 4, HcLowRank = 32,
+            NumHeads = 16, NumKvHeads = 2, HeadDim = 256, RopeDim = 64, RopeSections = [11, 11, 10, 0],
+            NumExperts = 64, NumExpertsUsed = 8, MoeIntermediate = 16, SharedIntermediate = 16,
+            DState = 128, NKHead = 16, NVHead = 32, DConv = 4, FullAttnInterval = 4,
+            IndexerHeads = 4, IndexerKeyLength = 128, IndexerTopK = 64, CompressRatio = 4,
+            PleLayer = 1, PleNgram = 3, PleHeadsPerNgram = 8, PleConvKernel = 4, PleRowDim = 4, // 16 heads x 4 = hidden (the real file pairs heads x row = hidden; row 128 at hidden 2048)
+            PleEosTokenId = 2, PleImageTokenId = 3, ContextLength = 256,
+            PleHeadVocabSizes = Primes16, PleHeadOffsets = Offsets(Primes16), PleTableRows = 2240,
+        };
+
+        private static ulong[] Offsets(ulong[] sizes)
+        {
+            var o = new ulong[sizes.Length];
+            for (int i = 1; i < o.Length; i++) o[i] = o[i - 1] + sizes[i - 1];
+            return o;
+        }
+    }
+
     private static int NumHeadsPle => (PleNgram - 1) * PleHeadsPerNgram;
 
     private sealed record Tensor(string Name, int[] Dims, byte[] Data);
@@ -106,9 +200,14 @@ public static class SyntheticQwen4ExpGguf
     /// a quantised KV cache needs, #841). Must divide <see cref="NumHeads"/>.</param>
     public static byte[] Build(uint seed = 0xC0FFEEu, bool includeMtp = false, int numKvHeads = NumKvHeads)
     {
+        return BuildShaped(Shape.Tiny, seed, includeMtp, numKvHeads);
+    }
+
+    private static byte[] BuildShaped(Shape s, uint seed, bool includeMtp, int numKvHeads)
+    {
         var w = new GgufWriter();
-        WriteMetadata(w, includeMtp, numKvHeads);
-        foreach (var t in BuildTensors(seed, includeMtp, numKvHeads))
+        WriteMetadata(s, w, includeMtp, numKvHeads);
+        foreach (var t in BuildTensors(s, seed, includeMtp, numKvHeads))
             w.AddTensor(t.Name, t.Dims, (uint)QuantizationType.F32, t.Data);
         return w.Build();
     }
@@ -133,14 +232,15 @@ public static class SyntheticQwen4ExpGguf
     public static string WriteSplit(string directory, string stem, int shardCount, uint seed = 0xC0FFEEu, bool includeMtp = false)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(shardCount, 2);
-        var tensors = BuildTensors(seed, includeMtp, NumKvHeads);
+        var shape = Shape.Tiny;
+        var tensors = BuildTensors(shape, seed, includeMtp, NumKvHeads);
         int dataShards = shardCount - 1;
 
         for (int s = 1; s <= shardCount; s++)
         {
             var w = new GgufWriter();
             if (s == 1)
-                WriteMetadata(w, includeMtp, NumKvHeads);
+                WriteMetadata(shape, w, includeMtp, NumKvHeads);
             w.AddUInt16("split.no", (ushort)(s - 1)).AddUInt16("split.count", (ushort)shardCount).AddInt32("split.tensors.count", tensors.Count);
             if (s > 1)
             {
@@ -157,71 +257,71 @@ public static class SyntheticQwen4ExpGguf
 
     // ───────────────────────────── metadata ─────────────────────────────
 
-    private static void WriteMetadata(GgufWriter w, bool includeMtp, int numKvHeads)
+    private static void WriteMetadata(Shape s, GgufWriter w, bool includeMtp, int numKvHeads)
     {
         const string arch = "qwen4exp";
-        int blocks = TrunkLayers + (includeMtp ? 1 : 0);
+        int blocks = s.TrunkLayers + (includeMtp ? 1 : 0);
 
         w.AddString("general.architecture", arch);
         w.AddString("general.name", "synthetic-qwen4exp-tiny");
         w.AddUInt32("general.alignment", 32);
 
         w.AddUInt32($"{arch}.block_count", (uint)blocks);
-        w.AddUInt32($"{arch}.context_length", ContextLength);
-        w.AddUInt32($"{arch}.embedding_length", HiddenSize);
-        w.AddUInt32($"{arch}.attention.head_count", NumHeads);
+        w.AddUInt32($"{arch}.context_length", (uint)(s.ContextLength));
+        w.AddUInt32($"{arch}.embedding_length", (uint)(s.HiddenSize));
+        w.AddUInt32($"{arch}.attention.head_count", (uint)(s.NumHeads));
         w.AddUInt32($"{arch}.attention.head_count_kv", (uint)numKvHeads);
-        w.AddInt32Array($"{arch}.rope.dimension_sections", [3, 3, 2, 0]);
+        w.AddInt32Array($"{arch}.rope.dimension_sections", s.RopeSections);
         w.AddFloat32($"{arch}.rope.freq_base", 10000000.0f);
         w.AddFloat32($"{arch}.attention.layer_norm_rms_epsilon", 1e-6f);
-        w.AddUInt32($"{arch}.expert_count", NumExperts);
-        w.AddUInt32($"{arch}.expert_used_count", NumExpertsUsed);
-        w.AddUInt32($"{arch}.attention.key_length", HeadDim);
-        w.AddUInt32($"{arch}.attention.value_length", HeadDim);
-        w.AddUInt32($"{arch}.expert_feed_forward_length", MoeIntermediate);
-        w.AddUInt32($"{arch}.expert_shared_feed_forward_length", SharedIntermediate);
+        w.AddUInt32($"{arch}.expert_count", (uint)(s.NumExperts));
+        w.AddUInt32($"{arch}.expert_used_count", (uint)(s.NumExpertsUsed));
+        w.AddUInt32($"{arch}.attention.key_length", (uint)(s.HeadDim));
+        w.AddUInt32($"{arch}.attention.value_length", (uint)(s.HeadDim));
+        w.AddUInt32($"{arch}.expert_feed_forward_length", (uint)(s.MoeIntermediate));
+        w.AddUInt32($"{arch}.expert_shared_feed_forward_length", (uint)(s.SharedIntermediate));
         if (includeMtp)
             w.AddUInt32($"{arch}.nextn_predict_layers", 1);
-        w.AddUInt32($"{arch}.ssm.conv_kernel", DConv);
-        w.AddUInt32($"{arch}.ssm.state_size", DState);
-        w.AddUInt32($"{arch}.ssm.group_count", NKHead);
-        w.AddUInt32($"{arch}.ssm.time_step_rank", NVHead);
-        w.AddUInt32($"{arch}.ssm.inner_size", DState * NVHead);
-        w.AddUInt32($"{arch}.full_attention_interval", FullAttnInterval);
-        w.AddUInt32($"{arch}.rope.dimension_count", RopeDim);
+        w.AddUInt32($"{arch}.ssm.conv_kernel", (uint)(s.DConv));
+        w.AddUInt32($"{arch}.ssm.state_size", (uint)(s.DState));
+        w.AddUInt32($"{arch}.ssm.group_count", (uint)(s.NKHead));
+        w.AddUInt32($"{arch}.ssm.time_step_rank", (uint)(s.NVHead));
+        w.AddUInt32($"{arch}.ssm.inner_size", (uint)(s.DState * s.NVHead));
+        w.AddUInt32($"{arch}.full_attention_interval", (uint)(s.FullAttnInterval));
+        w.AddUInt32($"{arch}.rope.dimension_count", (uint)(s.RopeDim));
 
-        w.AddUInt32($"{arch}.hyper_connection.count", HcCount);
-        w.AddUInt32($"{arch}.hyper_connection.low_rank", HcLowRank);
+        w.AddUInt32($"{arch}.hyper_connection.count", (uint)(s.HcCount));
+        w.AddUInt32($"{arch}.hyper_connection.low_rank", (uint)(s.HcLowRank));
 
-        w.AddUInt32($"{arch}.attention.indexer.head_count", IndexerHeads);
-        w.AddUInt32($"{arch}.attention.indexer.key_length", IndexerKeyLength);
-        w.AddUInt32($"{arch}.attention.indexer.top_k", IndexerTopK);
+        w.AddUInt32($"{arch}.attention.indexer.head_count", (uint)(s.IndexerHeads));
+        w.AddUInt32($"{arch}.attention.indexer.key_length", (uint)(s.IndexerKeyLength));
+        w.AddUInt32($"{arch}.attention.indexer.top_k", (uint)(s.IndexerTopK));
         var ratios = new int[blocks];
         for (int i = 0; i < blocks; i++)
-            ratios[i] = i >= TrunkLayers || (i + 1) % FullAttnInterval == 0 ? CompressRatio : 0;
+            ratios[i] = i >= s.TrunkLayers || (i + 1) % s.FullAttnInterval == 0 ? s.CompressRatio : 0;
         w.AddInt32Array($"{arch}.attention.compress_ratios", ratios);
 
-        w.AddInt32Array($"{arch}.ple.layers", [PleLayer]);
-        w.AddUInt32($"{arch}.ple.ngram_size", PleNgram);
-        w.AddUInt32($"{arch}.ple.heads_per_ngram", PleHeadsPerNgram);
-        w.AddUInt32($"{arch}.ple.conv_kernel", PleConvKernel);
-        w.AddUInt32($"{arch}.ple.eos_token_id", PleEosTokenId);
-        w.AddUInt32($"{arch}.embedding_length_per_layer_input", PleRowDim);
-        w.AddUInt64Array($"{arch}.ple.layer_multipliers", PleMultipliers);
-        w.AddUInt64Array($"{arch}.ple.head_offsets", PleHeadOffsets);
-        w.AddUInt64Array($"{arch}.ple.head_vocab_sizes", PleHeadVocabSizes);
-        w.AddUInt32($"{arch}.ple.image_token_id", PleImageTokenId);
+        w.AddInt32Array($"{arch}.ple.layers", [s.PleLayer]);
+        w.AddUInt32($"{arch}.ple.ngram_size", (uint)(s.PleNgram));
+        w.AddUInt32($"{arch}.ple.heads_per_ngram", (uint)(s.PleHeadsPerNgram));
+        w.AddUInt32($"{arch}.ple.conv_kernel", (uint)(s.PleConvKernel));
+        w.AddUInt32($"{arch}.ple.eos_token_id", (uint)(s.PleEosTokenId));
+        w.AddUInt32($"{arch}.embedding_length_per_layer_input", (uint)(s.PleRowDim));
+        w.AddUInt64Array($"{arch}.ple.layer_multipliers", s.PleMultipliers);
+        w.AddUInt64Array($"{arch}.ple.head_offsets", s.PleHeadOffsets);
+        w.AddUInt64Array($"{arch}.ple.head_vocab_sizes", s.PleHeadVocabSizes);
+        w.AddUInt32($"{arch}.ple.image_token_id", (uint)(s.PleImageTokenId));
 
-        AddTokenizer(w);
+        AddTokenizer(s, w);
     }
 
-    private static void AddTokenizer(GgufWriter w)
+    private static void AddTokenizer(Shape s, GgufWriter w)
     {
         w.AddString("tokenizer.ggml.model", "llama");
-        var tokens = new string[VocabSize];
-        var scores = new float[VocabSize];
-        var types = new int[VocabSize];
-        for (int i = 0; i < VocabSize; i++)
+        var tokens = new string[s.VocabSize];
+        var scores = new float[s.VocabSize];
+        var types = new int[s.VocabSize];
+        for (int i = 0; i < s.VocabSize; i++)
         {
             tokens[i] = i switch { 0 => "<unk>", 1 => "<bos>", 2 => "<eos>", 3 => "<image>", _ => $"tok{i}" };
             types[i] = i switch { 0 => 2, 1 or 2 => 3, _ => 1 };
@@ -236,42 +336,42 @@ public static class SyntheticQwen4ExpGguf
 
     // ───────────────────────────── tensors ─────────────────────────────
 
-    private static List<Tensor> BuildTensors(uint seed, bool includeMtp, int numKvHeads)
+    private static List<Tensor> BuildTensors(Shape s, uint seed, bool includeMtp, int numKvHeads)
     {
         var rng = new SyntheticGemma4Gguf.Xorshift(seed);
         var list = new List<Tensor>();
-        const int hcDim = HcCount * HiddenSize;
+        int hcDim = s.HcCount * s.HiddenSize;
 
-        Matrix(list, rng, Qwen4ExpTensors.TokenEmbd, HiddenSize, VocabSize);
-        Matrix(list, rng, Qwen4ExpTensors.Output, HiddenSize, VocabSize);
+        Matrix(list, rng, Qwen4ExpTensors.TokenEmbd, s.HiddenSize, s.VocabSize);
+        Matrix(list, rng, Qwen4ExpTensors.Output, s.HiddenSize, s.VocabSize);
         Norm(list, rng, Qwen4ExpTensors.OutputHcNorm, hcDim);
-        Matrix(list, rng, Qwen4ExpTensors.OutputHcDown, hcDim, HcLowRank);
-        Matrix(list, rng, Qwen4ExpTensors.OutputHcUp, HcLowRank, hcDim);
-        Matrix(list, rng, Qwen4ExpTensors.PerLayerTokenEmbd, PleRowDim, PleTableRows);
+        Matrix(list, rng, Qwen4ExpTensors.OutputHcDown, hcDim, s.HcLowRank);
+        Matrix(list, rng, Qwen4ExpTensors.OutputHcUp, s.HcLowRank, hcDim);
+        Matrix(list, rng, Qwen4ExpTensors.PerLayerTokenEmbd, s.PleRowDim, s.PleTableRows);
 
-        for (int il = 0; il < TrunkLayers; il++)
+        for (int il = 0; il < s.TrunkLayers; il++)
         {
-            bool attention = (il + 1) % FullAttnInterval == 0;
-            AddBlock(list, rng, il, attention, hasPle: il == PleLayer, numKvHeads);
+            bool attention = (il + 1) % s.FullAttnInterval == 0;
+            AddBlock(s, list, rng, il, attention, hasPle: il == s.PleLayer, numKvHeads);
         }
 
         if (includeMtp)
-            AddMtpBlock(list, rng, numKvHeads);
+            AddMtpBlock(s, list, rng, numKvHeads);
 
         return list;
     }
 
-    private static void AddMtpBlock(List<Tensor> list, SyntheticGemma4Gguf.Xorshift rng, int numKvHeads)
+    private static void AddMtpBlock(Shape s, List<Tensor> list, SyntheticGemma4Gguf.Xorshift rng, int numKvHeads)
     {
-        const int hcDim = HcCount * HiddenSize;
-        int il = TrunkLayers;
-        AddBlock(list, rng, il, attention: true, hasPle: false, numKvHeads);
-        Matrix(list, rng, Qwen4ExpTensors.Block(il, Qwen4ExpTensors.Suffix.NextnEhProj), 2 * HiddenSize, HiddenSize);
-        Norm(list, rng, Qwen4ExpTensors.Block(il, Qwen4ExpTensors.Suffix.NextnEnorm), HiddenSize);
+        int hcDim = s.HcCount * s.HiddenSize;
+        int il = s.TrunkLayers;
+        AddBlock(s, list, rng, il, attention: true, hasPle: false, numKvHeads);
+        Matrix(list, rng, Qwen4ExpTensors.Block(il, Qwen4ExpTensors.Suffix.NextnEhProj), 2 * s.HiddenSize, s.HiddenSize);
+        Norm(list, rng, Qwen4ExpTensors.Block(il, Qwen4ExpTensors.Suffix.NextnEnorm), s.HiddenSize);
         Norm(list, rng, Qwen4ExpTensors.Block(il, Qwen4ExpTensors.Suffix.NextnHnorm), hcDim);
         Norm(list, rng, Qwen4ExpTensors.Block(il, Qwen4ExpTensors.Suffix.NextnHcHeadNorm), hcDim);
-        Matrix(list, rng, Qwen4ExpTensors.Block(il, Qwen4ExpTensors.Suffix.NextnHcHeadDown), hcDim, HcLowRank);
-        Matrix(list, rng, Qwen4ExpTensors.Block(il, Qwen4ExpTensors.Suffix.NextnHcHeadUp), HcLowRank, hcDim);
+        Matrix(list, rng, Qwen4ExpTensors.Block(il, Qwen4ExpTensors.Suffix.NextnHcHeadDown), hcDim, s.HcLowRank);
+        Matrix(list, rng, Qwen4ExpTensors.Block(il, Qwen4ExpTensors.Suffix.NextnHcHeadUp), s.HcLowRank, hcDim);
     }
 
     /// <summary>
@@ -283,13 +383,14 @@ public static class SyntheticQwen4ExpGguf
     /// <param name="numKvHeads">KV heads of the head's attention layer.</param>
     public static byte[] BuildMtpOnly(uint seed = 0xBEEF01u, int numKvHeads = NumKvHeads)
     {
+        var s = Shape.Tiny;
         var w = new GgufWriter();
-        WriteMetadata(w, includeMtp: true, numKvHeads);
+        WriteMetadata(s, w, includeMtp: true, numKvHeads);
         var rng = new SyntheticGemma4Gguf.Xorshift(seed);
         var list = new List<Tensor>();
-        Matrix(list, rng, Qwen4ExpTensors.TokenEmbd, HiddenSize, VocabSize);
-        Matrix(list, rng, Qwen4ExpTensors.Output, HiddenSize, VocabSize);
-        AddMtpBlock(list, rng, numKvHeads);
+        Matrix(list, rng, Qwen4ExpTensors.TokenEmbd, s.HiddenSize, s.VocabSize);
+        Matrix(list, rng, Qwen4ExpTensors.Output, s.HiddenSize, s.VocabSize);
+        AddMtpBlock(s, list, rng, numKvHeads);
         foreach (var t in list)
             w.AddTensor(t.Name, t.Dims, (uint)QuantizationType.F32, t.Data);
         return w.Build();
@@ -302,9 +403,9 @@ public static class SyntheticQwen4ExpGguf
         return path;
     }
 
-    private static void AddBlock(List<Tensor> t, SyntheticGemma4Gguf.Xorshift rng, int il, bool attention, bool hasPle, int numKvHeads)
+    private static void AddBlock(Shape s, List<Tensor> t, SyntheticGemma4Gguf.Xorshift rng, int il, bool attention, bool hasPle, int numKvHeads)
     {
-        const int hcDim = HcCount * HiddenSize;
+        int hcDim = s.HcCount * s.HiddenSize;
         string B(string suffix) => Qwen4ExpTensors.Block(il, suffix);
 
         foreach (var (norm, down, up, inject) in new[]
@@ -314,64 +415,64 @@ public static class SyntheticQwen4ExpGguf
         })
         {
             Norm(t, rng, B(norm), hcDim);
-            Matrix(t, rng, B(down), hcDim, HcLowRank);
-            Matrix(t, rng, B(up), HcLowRank, hcDim);
-            Matrix(t, rng, B(inject), hcDim, HcCount);
+            Matrix(t, rng, B(down), hcDim, s.HcLowRank);
+            Matrix(t, rng, B(up), s.HcLowRank, hcDim);
+            Matrix(t, rng, B(inject), hcDim, s.HcCount);
         }
 
         if (attention)
         {
-            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.AttnQ), HiddenSize, NumHeads * HeadDim * 2);
-            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.AttnK), HiddenSize, numKvHeads * HeadDim);
-            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.AttnV), HiddenSize, numKvHeads * HeadDim);
-            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.AttnOutput), NumHeads * HeadDim, HiddenSize);
-            Norm(t, rng, B(Qwen4ExpTensors.Suffix.AttnQNorm), HeadDim);
-            Norm(t, rng, B(Qwen4ExpTensors.Suffix.AttnKNorm), HeadDim);
-            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.IndexerQProj), HiddenSize, IndexerHeads * IndexerKeyLength);
-            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.IndexerKProj), HiddenSize, IndexerKeyLength);
-            Norm(t, rng, B(Qwen4ExpTensors.Suffix.IndexerQNorm), IndexerKeyLength);
-            Norm(t, rng, B(Qwen4ExpTensors.Suffix.IndexerKNorm), IndexerKeyLength);
+            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.AttnQ), s.HiddenSize, s.NumHeads * s.HeadDim * 2);
+            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.AttnK), s.HiddenSize, numKvHeads * s.HeadDim);
+            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.AttnV), s.HiddenSize, numKvHeads * s.HeadDim);
+            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.AttnOutput), s.NumHeads * s.HeadDim, s.HiddenSize);
+            Norm(t, rng, B(Qwen4ExpTensors.Suffix.AttnQNorm), s.HeadDim);
+            Norm(t, rng, B(Qwen4ExpTensors.Suffix.AttnKNorm), s.HeadDim);
+            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.IndexerQProj), s.HiddenSize, s.IndexerHeads * s.IndexerKeyLength);
+            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.IndexerKProj), s.HiddenSize, s.IndexerKeyLength);
+            Norm(t, rng, B(Qwen4ExpTensors.Suffix.IndexerQNorm), s.IndexerKeyLength);
+            Norm(t, rng, B(Qwen4ExpTensors.Suffix.IndexerKNorm), s.IndexerKeyLength);
         }
         else
         {
-            int valueDim = DState * NVHead;
-            int convDim = 2 * DState * NKHead + valueDim;
-            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.AttnQkv), HiddenSize, convDim);
-            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.AttnGate), HiddenSize, valueDim);
-            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.SsmConv1d), DConv, convDim);
-            Vector(t, rng, B(Qwen4ExpTensors.Suffix.SsmDtBias), NVHead, 0.1f, offset: 0f);
-            Vector(t, rng, B(Qwen4ExpTensors.Suffix.SsmA), NVHead, 0.25f, offset: -0.5f); // decay base must be negative
-            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.SsmBeta), HiddenSize, NVHead);
-            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.SsmAlpha), HiddenSize, NVHead);
-            Norm(t, rng, B(Qwen4ExpTensors.Suffix.SsmNorm), DState);
-            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.SsmOut), valueDim, HiddenSize);
+            int valueDim = s.DState * s.NVHead;
+            int convDim = 2 * s.DState * s.NKHead + valueDim;
+            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.AttnQkv), s.HiddenSize, convDim);
+            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.AttnGate), s.HiddenSize, valueDim);
+            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.SsmConv1d), s.DConv, convDim);
+            Vector(t, rng, B(Qwen4ExpTensors.Suffix.SsmDtBias), s.NVHead, 0.1f, offset: 0f);
+            Vector(t, rng, B(Qwen4ExpTensors.Suffix.SsmA), s.NVHead, 0.25f, offset: -0.5f); // decay base must be negative
+            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.SsmBeta), s.HiddenSize, s.NVHead);
+            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.SsmAlpha), s.HiddenSize, s.NVHead);
+            Norm(t, rng, B(Qwen4ExpTensors.Suffix.SsmNorm), s.DState);
+            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.SsmOut), valueDim, s.HiddenSize);
         }
 
         if (hasPle)
         {
-            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.PleKey), HiddenSize, hcDim);
-            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.PleValue), HiddenSize, HiddenSize);
+            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.PleKey), s.HiddenSize, hcDim);
+            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.PleValue), s.HiddenSize, s.HiddenSize);
             Norm(t, rng, B(Qwen4ExpTensors.Suffix.PleNormKey), hcDim);
             Norm(t, rng, B(Qwen4ExpTensors.Suffix.PleNormQuery), hcDim);
             Norm(t, rng, B(Qwen4ExpTensors.Suffix.PleNormConv), hcDim);
-            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.PleConv1d), PleConvKernel, hcDim);
+            Matrix(t, rng, B(Qwen4ExpTensors.Suffix.PleConv1d), s.PleConvKernel, hcDim);
         }
 
-        Matrix(t, rng, B(Qwen4ExpTensors.Suffix.FfnGateInp), HiddenSize, NumExperts);
-        Bank(t, rng, B(Qwen4ExpTensors.Suffix.FfnDownExps), MoeIntermediate, HiddenSize);
-        Bank(t, rng, B(Qwen4ExpTensors.Suffix.FfnGateExps), HiddenSize, MoeIntermediate);
-        Bank(t, rng, B(Qwen4ExpTensors.Suffix.FfnUpExps), HiddenSize, MoeIntermediate);
-        Vector(t, rng, B(Qwen4ExpTensors.Suffix.FfnGateInpShexp), HiddenSize, 0.05f, offset: 0f);
-        Matrix(t, rng, B(Qwen4ExpTensors.Suffix.FfnGateShexp), HiddenSize, SharedIntermediate);
-        Matrix(t, rng, B(Qwen4ExpTensors.Suffix.FfnUpShexp), HiddenSize, SharedIntermediate);
-        Matrix(t, rng, B(Qwen4ExpTensors.Suffix.FfnDownShexp), SharedIntermediate, HiddenSize);
+        Matrix(t, rng, B(Qwen4ExpTensors.Suffix.FfnGateInp), s.HiddenSize, s.NumExperts);
+        Bank(s, t, rng, B(Qwen4ExpTensors.Suffix.FfnDownExps), s.MoeIntermediate, s.HiddenSize);
+        Bank(s, t, rng, B(Qwen4ExpTensors.Suffix.FfnGateExps), s.HiddenSize, s.MoeIntermediate);
+        Bank(s, t, rng, B(Qwen4ExpTensors.Suffix.FfnUpExps), s.HiddenSize, s.MoeIntermediate);
+        Vector(t, rng, B(Qwen4ExpTensors.Suffix.FfnGateInpShexp), s.HiddenSize, 0.05f, offset: 0f);
+        Matrix(t, rng, B(Qwen4ExpTensors.Suffix.FfnGateShexp), s.HiddenSize, s.SharedIntermediate);
+        Matrix(t, rng, B(Qwen4ExpTensors.Suffix.FfnUpShexp), s.HiddenSize, s.SharedIntermediate);
+        Matrix(t, rng, B(Qwen4ExpTensors.Suffix.FfnDownShexp), s.SharedIntermediate, s.HiddenSize);
     }
 
     private static void Matrix(List<Tensor> t, SyntheticGemma4Gguf.Xorshift rng, string name, int ne0, int ne1)
         => Add(t, name, [ne0, ne1], Fill(rng, (long)ne0 * ne1, 0.05f, 0f));
 
-    private static void Bank(List<Tensor> t, SyntheticGemma4Gguf.Xorshift rng, string name, int ne0, int ne1)
-        => Add(t, name, [ne0, ne1, NumExperts], Fill(rng, (long)ne0 * ne1 * NumExperts, 0.05f, 0f));
+    private static void Bank(Shape s, List<Tensor> t, SyntheticGemma4Gguf.Xorshift rng, string name, int ne0, int ne1)
+        => Add(t, name, [ne0, ne1, s.NumExperts], Fill(rng, (long)ne0 * ne1 * s.NumExperts, 0.05f, 0f));
 
     private static void Vector(List<Tensor> t, SyntheticGemma4Gguf.Xorshift rng, string name, int n, float scale, float offset)
         => Add(t, name, [n], Fill(rng, n, scale, offset));
