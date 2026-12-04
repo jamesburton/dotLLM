@@ -2526,6 +2526,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         RecordMatmul(cmdBuf, moeW.Gate, QuantizationType.F32,
             _state.NormOutput, _state.MoeRouterLogits,
             outputDim: numE, inputDim: hidden, seqLen: seqLen);
+        if (lora) ApplyLoraVk(cmdBuf, _loraLayer, "mlp.gate", _state.NormOutput, _state.MoeRouterLogits, seqLen, hidden, numE);   // #2210: the router delta joins the raw logits before the selection bias, sigmoid / softmax and top-k
         OvPoint(cmdBuf);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         MoeStage("router");

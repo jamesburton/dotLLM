@@ -14,7 +14,12 @@ namespace DotLLM.Vulkan;
 /// stage-1 tmp follows <c>DOTLLM_LORA_TMP</c>, via the layer-less host's fused delta kernels (<see cref="VulkanQwen3MoeHybridTransformerModel.LfmApplyLora"/>).
 /// <para>
 /// Recurrent state and KV are bound to the adapter that wrote them: a conv state or KV prefix is never continued under another adapter or under the base model (the history is
-/// adapter-projected); see <see cref="VulkanLfm2ConvStateCache.BindLoraOwner"/>. Routed-expert targets have no hook yet and are refused whole, naming them.
+/// adapter-projected); see <see cref="VulkanLfm2ConvStateCache.BindLoraOwner"/>.
+/// <para>
+/// Routed experts and the router (#2210): the router delta joins the raw logits BEFORE the selection bias, the sigmoid and the top-k (so it can change the selected experts, as llama.cpp's adapted router does); the experts'
+/// gate / up deltas join the rows before SwiGLU and the down delta before the router weight scales them, through the host's packed indexed delta kernel (one dispatch per (layer, projection)). A MoE layer whose adapter
+/// has no router / expert sites keeps its fast routes; one that has takes the adapter-aware routes (no grouped coopmat experts, no fused single-token layer).
+/// </para>
 /// </para>
 /// </summary>
 public sealed unsafe partial class VulkanLfm2MoeTransformerModel
@@ -40,12 +45,37 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
         WrongLayer,
         /// <summary>The adapter-ownership guard on conv state and KV is skipped (a state written under one adapter is continued under another).</summary>
         NoStateGuard,
+        /// <summary>The router delta is dropped (#2210).</summary>
+        SkipRouter,
+        /// <summary>Every routed-expert delta is dropped (#2210).</summary>
+        SkipExperts,
+        /// <summary>Only the routed experts' down-projection delta is dropped (#2210).</summary>
+        SkipExpertDown,
     }
 
-    internal LoraMutantVk LoraMut { get; set; }
+    private LoraMutantVk _loraMut;
+
+    internal LoraMutantVk LoraMut
+    {
+        get => _loraMut;
+        set
+        {
+            _loraMut = value;
+            _host.LfmHostMutant = value switch
+            {
+                LoraMutantVk.SkipRouter => VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.SkipRouter,
+                LoraMutantVk.SkipExperts => VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.SkipExperts,
+                LoraMutantVk.SkipExpertDown => VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.SkipExpertDown,
+                _ => VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.None,
+            };
+        }
+    }
 
     /// <summary>Delta dispatches recorded (proof hook: the hooks ran).</summary>
     internal long LoraSiteDispatches => _host.LfmLoraSiteDispatches;
+
+    /// <summary>Packed expert-delta dispatches recorded (proof hook).</summary>
+    internal long LoraExpertDispatches => _host.LfmLoraExpertDispatches;
 
     /// <inheritdoc/>
     /// <remarks>
@@ -55,15 +85,20 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        Lfm2Lora.Validate(adapter, Config, allowRoutedExperts: false);
+        Lfm2Lora.Validate(adapter, Config);
         if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
             throw new LoraNotSupportedException(
                 $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan delta-kernel limit of {LoraDeltaGemvFusedF32Kernel.MaxRank} on VulkanLfm2MoeTransformerModel. Run it on CPU, or re-export at a lower rank.");
-        int sites = 0;
-        foreach (var _ in adapter.EnumerateWeights()!) sites++;
-        if (sites > DescriptorSetCache.Capacity)
+        // Descriptor-set budget: every token-level site (router included) takes one set in each delta stage's cache, every (layer, projection) expert group one in the packed kernel's.
+        int tokenSites = 0;
+        var expertGroups = new HashSet<(int, string)>();
+        foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)
+        {
+            if (proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) expertGroups.Add((layer, proj[(proj.LastIndexOf('.') + 1)..])); else tokenSites++;
+        }
+        if (tokenSites > DescriptorSetCache.Capacity || expertGroups.Count > DescriptorSetCache.Capacity)
             throw new LoraNotSupportedException(
-                $"LoRA '{adapter.Name}': {sites} sites exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; refused rather than failing mid-forward.");
+                $"LoRA '{adapter.Name}': {tokenSites} token-level sites and {expertGroups.Count} expert groups exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; refused rather than failing mid-forward.");
         _loraValidated = adapter;
     }
 

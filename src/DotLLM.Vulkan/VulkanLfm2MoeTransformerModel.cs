@@ -461,7 +461,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
         var activeState = state ?? _defaultState;
         BindLoraOwners(adapter, activeState, kvCache, continuing: positions[0] > 0);
         var prevLora = _lora;
-        _lora = adapter is null ? null : _host.PrepareLoraAdapter(adapter, T, packExperts: false);
+        _lora = adapter is null ? null : _host.PrepareLoraAdapter(adapter, T, packExperts: true);
         var prev = _activeState;
         _activeState = activeState;
         try
@@ -540,7 +540,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
 
             if (ld.Moe is { } moe)
             {
-                _host.LfmRecordMoe(cmd, moe, ld.FfnNorm, T);
+                _host.LfmRecordMoe(cmd, moe, ld.FfnNorm, T, layer, _lora);
                 cmd = submit.CommandBuffer;   // the host's split-submit stage profile re-begins the buffer
                 cmd = Stage(cmd, "moe_total");
             }

@@ -238,6 +238,7 @@ public static unsafe partial class MoeSwiGluMlp
     /// (no F32 copy of the router is made). When non-zero it replaces <paramref name="gateWeights"/>, which may then be empty; everything after the
     /// logits (softmax, top-k, buckets) is shared with the F32 path. 0 (the default) = use <paramref name="gateWeights"/>.
     /// </param>
+    /// <param name="routerLogitsDelta">Router LoRA (#2210): <c>[seqLen, numExperts]</c> logits delta added to the raw router logits before the bias, sigmoid / softmax and top-k (empty = none).</param>
     /// <returns>Number of unique experts actually used (the valid prefix length of <paramref name="uniqueExperts"/>).</returns>
     public static int Route(
         ReadOnlySpan<float> hidden,
@@ -257,9 +258,12 @@ public static unsafe partial class MoeSwiGluMlp
         float weightsScale = 1.0f,
         ComputeThreadPool? pool = null,
         float blockCoresetTopP = 0f,
-        nint gateWeightsBf16 = 0)
+        nint gateWeightsBf16 = 0,
+        ReadOnlySpan<float> routerLogitsDelta = default)
     {
         if (numExperts <= 0) throw new ArgumentOutOfRangeException(nameof(numExperts));
+        if (!routerLogitsDelta.IsEmpty && routerLogitsDelta.Length < (long)seqLen * numExperts)
+            throw new ArgumentException("routerLogitsDelta too small", nameof(routerLogitsDelta));
         if (gateWeightsBf16 == 0 && gateWeights.Length < (long)numExperts * hiddenSize)
             throw new ArgumentException("gateWeights too small", nameof(gateWeights));
         if (numExpertsPerTok <= 0 || numExpertsPerTok > numExperts)
@@ -318,6 +322,10 @@ public static unsafe partial class MoeSwiGluMlp
                     }
                 }
             }
+
+            // ── 1a) Router LoRA (#2210): the adapter's logits delta joins the raw logits BEFORE the bias, the sigmoid / softmax and the top-k (llama.cpp order), so it can change the selection.
+            if (!routerLogitsDelta.IsEmpty)
+                System.Numerics.Tensors.TensorPrimitives.Add(gateLogitsBuf.AsSpan(0, seqLen * numExperts), routerLogitsDelta.Slice(0, seqLen * numExperts), gateLogitsBuf.AsSpan(0, seqLen * numExperts));
 
             // ── 1b) Clover block expert coreset (preview forwards only, #1828) ──
             if (blockCoresetTopP > 0f)

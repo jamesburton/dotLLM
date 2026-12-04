@@ -21,12 +21,13 @@ public sealed unsafe class Lfm2LoraTests : IDisposable
     };
     public Lfm2LoraTests() => Directory.CreateDirectory(_dir);
     public void Dispose() { foreach (var d in _owned) d.Dispose(); Directory.Delete(_dir, true); }
-    internal static readonly string[] Sites = ["in_proj", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj", "mlp.experts.1.gate_proj", "mlp.experts.1.up_proj", "mlp.experts.1.down_proj"];
+    internal static readonly string[] Sites = ["in_proj", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj", "mlp.experts.1.gate_proj", "mlp.experts.1.up_proj", "mlp.experts.1.down_proj", "mlp.gate"];
     private static (int Layer, int In, int Out, string Tensor, int Offset) Site(string site) => site switch
     {
         "in_proj" => (0, 32, 96, "shortconv.in_proj", 0), "out_proj" => (0, 32, 32, "shortconv.out_proj", 0),
         "q_proj" => (1, 32, 32, "attn_q", 0), "k_proj" => (1, 32, 16, "attn_k", 0), "v_proj" => (1, 32, 16, "attn_v", 0), "o_proj" => (1, 32, 32, "attn_output", 0),
         "gate_proj" => (0, 32, 64, "ffn_gate", 0), "up_proj" => (0, 32, 64, "ffn_up", 0), "down_proj" => (0, 64, 32, "ffn_down", 0),
+        "mlp.gate" => (2, 32, 2, "ffn_gate_inp", 0),
         _ when site.EndsWith("down_proj") => (2, 64, 32, "ffn_down_exps", 2048),
         _ => (2, 32, 64, site.EndsWith("gate_proj") ? "ffn_gate_exps" : "ffn_up_exps", 2048)
     };

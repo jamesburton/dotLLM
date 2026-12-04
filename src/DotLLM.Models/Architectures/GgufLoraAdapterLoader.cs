@@ -35,6 +35,7 @@ public static unsafe class GgufLoraAdapterLoader
     internal static string? MapSite(string site, string? adapterArchitecture = null) => site switch
     {
         // LFM2 / LFM2-MoE / LFM3 (#2167): the short-conv projections, and LFM3's per-head attention gate (distinct from the Qwen3.5 attn_gate = GDN in_proj_z).
+        "ffn_gate_inp" => "mlp.gate",   // LFM2-MoE router (#2210)
         "shortconv.in_proj" => "in_proj",
         "shortconv.out_proj" => "out_proj",
         "attn_gate" when adapterArchitecture == "lfm3" => "attn_gate",

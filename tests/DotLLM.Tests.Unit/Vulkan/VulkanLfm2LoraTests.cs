@@ -435,18 +435,14 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         var model = Load("base.gguf");
         float[] baseline = Run(model, null);
 
-        // Routed expert on a MoE layer: refused, naming the site.
-        var experts = new LoraAdapter("experts", 2, 2f, ["mlp.experts.1.gate_proj"]);
-        nint a = LoraAdapter.AllocAligned(64 * 2), b = LoraAdapter.AllocAligned(2 * 32);
-        experts.AddLayerWeights(2, "mlp.experts.1.gate_proj", new LoraLayerWeights(a, b, 32, 64)); _owned.Add(experts);
-        var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(experts));
-        Assert.Contains("mlp.experts.1.gate_proj", ex.Message);
-        Assert.Throws<LoraNotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, experts));
-
-        // The router has no hook: refused.
-        var router = new LoraAdapter("router", 2, 2f, ["ffn_gate_inp"]);
-        router.AddLayerWeights(2, "router", new LoraLayerWeights(LoraAdapter.AllocAligned(4 * 2), LoraAdapter.AllocAligned(2 * 32), 32, 4)); _owned.Add(router);
-        Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(router));
+        // Router and routed experts apply now (#2210); what stays refused is a site that does not exist: a router or an expert on a DENSE layer, an expert outside the model, a wrong shape.
+        var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(MakeAdapterAt(0, "mlp.gate", 32, 4)));
+        Assert.Contains("layer 0 projection 'mlp.gate'", ex.Message);
+        ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(MakeAdapterAt(2, "mlp.experts.9.gate_proj", 32, 64)));
+        Assert.Contains("mlp.experts.9.gate_proj", ex.Message);
+        Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(MakeAdapterAt(0, "mlp.experts.1.gate_proj", 32, 64)));   // layer 0 is dense
+        Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(MakeAdapterAt(2, "mlp.gate", 32, 3)));                       // 4 experts, not 3
+        Assert.Throws<LoraNotSupportedException>(() => ((IModel)model).Forward([1], [0], -1, null, MakeAdapterAt(2, "mlp.experts.1.down_proj", 64, 31)));
 
         // Wrong layer kind / wrong shape: ArgumentException from the shared validator.
         Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(MakeAdapterAt(0, "q_proj", 32, 32)));
@@ -459,6 +455,139 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         // Nothing above touched the state: the base run is bit-identical, and the model-owned state was never bound to an adapter.
         Assert.Equal(baseline, Run(model, null));
         Assert.Null(model.DefaultStateOwnerForTest.Owner);
+    }
+
+    // ── router and routed experts (#2210) ────────────────────────────────────────────────────────────
+
+    private static readonly int[] MoeLayers = [2, 3, 4];
+
+    /// <summary>An adapter on the MoE layers: the router (32 -> 4) and/or routed experts <paramref name="experts"/> (gate / up 32 -> 64, down 64 -> 32), seeded factors.</summary>
+    private LoraAdapter MakeMoeAdapter(int rank, float alpha, bool router, string[] expertKinds, int[] experts, int seed = 2210)
+    {
+        var ad = new LoraAdapter("vk-lfm2-moe", rank, alpha, ["mlp.gate", "mlp.experts"]);
+        foreach (int layer in MoeLayers)
+        {
+            void Add(string proj, int inDim, int outDim)
+            {
+                var rng = new Random(seed + layer * 101 + proj.Sum(c => (int)c) % 997);
+                nint af = LoraAdapter.AllocAligned((long)outDim * rank), bf = LoraAdapter.AllocAligned((long)rank * inDim);
+                for (int i = 0; i < outDim * rank; i++) ((float*)af)[i] = (float)(rng.NextDouble() * 2 - 1) * 0.35f;
+                for (int i = 0; i < rank * inDim; i++) ((float*)bf)[i] = (float)(rng.NextDouble() * 2 - 1) * 0.35f;
+                ad.AddLayerWeights(layer, proj, new LoraLayerWeights(af, bf, inDim, outDim));
+            }
+            if (router) Add("mlp.gate", 32, 4);
+            foreach (int e in experts)
+                foreach (string kind in expertKinds)
+                    Add($"mlp.experts.{e}.{kind}", kind == "down_proj" ? 64 : 32, kind == "down_proj" ? 32 : 64);
+        }
+        _owned.Add(ad);
+        return ad;
+    }
+
+    private sealed class RoutingTap : DotLLM.Cpu.MoeRoutingProbe.ISink
+    {
+        public readonly List<int[]> Calls = [];
+        public void Record(int layer, int seqLen, int topK, ReadOnlySpan<int> experts, ReadOnlySpan<float> weights) => Calls.Add(experts.ToArray());
+    }
+
+    /// <summary>CPU model effect (adapter minus base) and Vulkan model effect on the same GGUF and the same uncached prompt; Vulkan routes through the adapter-aware MoE path.</summary>
+    private (float[] Vk, float[] Cpu, float Base) Effects(VulkanLfm2MoeTransformerModel vk, Lfm2MoeTransformerModel cpu, ILoraAdapter ad)
+    {
+        vk.ResetSequenceState();
+        float[] vkBase = Rows(((IModel)vk).Forward([1, 4, 7], [0, 1, 2], -1, null, null));
+        vk.ResetSequenceState();
+        float[] vkAd = Rows(((IModel)vk).Forward([1, 4, 7], [0, 1, 2], -1, null, ad));
+        cpu.ResetSequenceState();
+        float[] cpuBase = Rows(((IModel)cpu).Forward([1, 4, 7], [0, 1, 2], -1, null, null));
+        cpu.ResetSequenceState();
+        float[] cpuAd = Rows(((IModel)cpu).Forward([1, 4, 7], [0, 1, 2], -1, null, ad));
+        return (vkAd.Zip(vkBase, (a, b) => a - b).ToArray(), cpuAd.Zip(cpuBase, (a, b) => a - b).ToArray(), MaxDiff(vkBase, cpuBase));
+    }
+
+    public static IEnumerable<object[]> MoeSiteClasses() =>
+    [
+        ["router", true, new[] { "gate_proj" }, Array.Empty<int>()],       // router only (expert list empty: no expert sites)
+        ["gate", false, new[] { "gate_proj" }, new[] { 1, 3 }],
+        ["up", false, new[] { "up_proj" }, new[] { 1, 3 }],
+        ["down", false, new[] { "down_proj" }, new[] { 1, 3 }],
+        ["all", true, new[] { "gate_proj", "up_proj", "down_proj" }, new[] { 0, 1, 2, 3 }],
+    ];
+
+    [SkippableTheory]
+    [MemberData(nameof(MoeSiteClasses))]
+    public void RouterAndRoutedExperts_EffectMatchesTheCpuModel(string label, bool router, string[] kinds, int[] experts)
+    {
+        var vk = Load("base.gguf");
+        var cpu = LoadCpu("cpu.gguf");
+        var ad = MakeMoeAdapter(4, 6f, router, kinds, experts);
+        var (vkEffect, cpuEffect, baseDiff) = Effects(vk, cpu, ad);
+        float err = MaxDiff(vkEffect, cpuEffect), scale = MaxAbs(cpuEffect);
+        output.WriteLine($"{label}: effect scale {scale:E3}, vulkan-vs-cpu effect error {err:E3} ({err / scale:P2}), base vulkan-vs-cpu {baseDiff:E3}, expert dispatches so far {vk.LoraExpertDispatches}");
+        Assert.True(scale > 1e-2f, $"{label}: the adapter has no measurable effect on the CPU reference");
+        Assert.True(err < 0.03f * scale + 1e-3f, $"{label}: effect error {err:E3} vs scale {scale:E3}");
+        if (experts.Length > 0) Assert.True(vk.LoraExpertDispatches > 0, "the expert hooks never ran");
+    }
+
+    [SkippableFact]
+    public void Router_ChangesTheSelectedExperts_AsOnTheCpuModel()
+    {
+        // The router delta joins the logits BEFORE the top-k: with 4 experts / top-2 it must be able to change the SELECTION, not only the weights.
+        var cpu = LoadCpu("cpu.gguf");
+        var ad = MakeMoeAdapter(4, 12f, router: true, [], []);
+        var baseTap = new RoutingTap(); var adTap = new RoutingTap();
+        try
+        {
+            DotLLM.Cpu.MoeRoutingProbe.Sink = baseTap; cpu.ResetSequenceState();
+            Rows(((IModel)cpu).Forward([1, 4, 7, 2, 9], [0, 1, 2, 3, 4], -1, null, null));
+            DotLLM.Cpu.MoeRoutingProbe.Sink = adTap; cpu.ResetSequenceState();
+            Rows(((IModel)cpu).Forward([1, 4, 7, 2, 9], [0, 1, 2, 3, 4], -1, null, ad));
+        }
+        finally { DotLLM.Cpu.MoeRoutingProbe.Sink = null; }
+        static HashSet<(int, int, int)> Sel(RoutingTap t) => t.Calls.SelectMany((c, call) => Enumerable.Range(0, c.Length / 2).SelectMany(tok => new[] { (call, tok, c[tok * 2]), (call, tok, c[tok * 2 + 1]) })).ToHashSet();
+        var changed = Sel(baseTap).Except(Sel(adTap)).Count();
+        output.WriteLine($"router adapter changed {changed} (layer, token, expert) selections of {Sel(baseTap).Count}");
+        Assert.True(changed > 0, "the router adapter did not move any selection: the test could not distinguish before-top-k from after-top-k");
+        // ... and the Vulkan model follows the CPU model's effect on exactly this adapter (the Vulkan top-k saw the delta too).
+        var vk = Load("base.gguf");
+        var (vkEffect, cpuEffect, _) = Effects(vk, cpu, ad);
+        float err = MaxDiff(vkEffect, cpuEffect), scale = MaxAbs(cpuEffect);
+        output.WriteLine($"selection-moving router: effect scale {scale:E3}, error {err:E3} ({err / scale:P2})");
+        Assert.True(err < 0.03f * scale + 1e-3f);
+    }
+
+    [SkippableTheory]
+    [InlineData("SkipRouter", true, "gate_proj,up_proj,down_proj")]
+    [InlineData("SkipExperts", false, "gate_proj,up_proj,down_proj")]
+    [InlineData("SkipExpertDown", false, "down_proj")]
+    public void MoeMutants_MustFailTheCpuEffectParity(string mutantName, bool router, string kindList)
+    {
+        var vk = Load("base.gguf");
+        var cpu = LoadCpu("cpu.gguf");
+        var ad = MakeMoeAdapter(4, 6f, router, kindList.Split(','), router ? [] : [1, 3]);
+        var (vkOk, cpuEffect, _) = Effects(vk, cpu, ad);
+        float tol = 0.03f * MaxAbs(cpuEffect) + 1e-3f;
+        Assert.True(MaxDiff(vkOk, cpuEffect) < tol);   // control
+        vk.LoraMut = Enum.Parse<VulkanLfm2MoeTransformerModel.LoraMutantVk>(mutantName);
+        var (vkMut, _, _) = Effects(vk, cpu, ad);
+        float err = MaxDiff(vkMut, cpuEffect);
+        output.WriteLine($"{mutantName}: error {err:E3} vs tolerance {tol:E3}");
+        Assert.True(err > 3 * tol, $"mutant {mutantName} survived: error {err:E3}");
+    }
+
+    [SkippableFact]
+    public void MoeAdapter_ZeroScale_StaysWithinNoiseOfBase_AndSwitchingBackIsExact()
+    {
+        var model = Load("base.gguf");
+        float[] baseline = Run(model, null);
+        var zero = MakeMoeAdapter(4, 0f, router: true, ["gate_proj", "up_proj", "down_proj"], [0, 1, 2, 3]);
+        float[] withZero = Run(model, zero);
+        // alpha 0 folds into B, so every delta is exactly +0; the adapter-aware MoE routes (indexed kernels instead of the grouped coopmat ones) may differ from the base routes by kernel noise only.
+        float d = MaxDiff(baseline, withZero);
+        output.WriteLine($"zero-scale MoE adapter vs base: max difference {d:E3} (scale {MaxAbs(baseline):E3})");
+        Assert.True(d < Tol(baseline));
+        var live = MakeMoeAdapter(4, 6f, router: true, ["gate_proj", "up_proj", "down_proj"], [1, 3]);
+        Assert.NotEqual(baseline, Run(model, live));
+        Assert.Equal(baseline, Run(model, null));   // nothing left behind: the base routes are bit-identical again
     }
 
     private LoraAdapter MakeAdapterAt(int layer, string proj, int inDim, int outDim)

@@ -231,10 +231,11 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                 return w.InputDim == baseConfig.HiddenSize && w.OutputDim == 2 * qOut;
 
             // Liquid LFM2 / LFM2-MoE / LFM3 (#2167): the gated short-conv in_proj (fused B/C/X) / out_proj and LFM3's per-head attention gate.
-            if (baseConfig.Architecture is Configuration.Architecture.Lfm2Moe or Configuration.Architecture.Lfm3 && proj is "in_proj" or "out_proj" or "attn_gate")
+            if (baseConfig.Architecture is Configuration.Architecture.Lfm2Moe or Configuration.Architecture.Lfm3 && proj is "in_proj" or "out_proj" or "attn_gate" or "mlp.gate")
             {
                 return proj switch
                 {
+                    "mlp.gate" => baseConfig.Architecture == Configuration.Architecture.Lfm2Moe && baseConfig.Moe is { } lm && w.InputDim == baseConfig.HiddenSize && w.OutputDim == lm.NumExperts,
                     "in_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == 3 * baseConfig.HiddenSize,
                     "out_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.HiddenSize,
                     _ => baseConfig.Architecture == Configuration.Architecture.Lfm3 && w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.NumAttentionHeads,

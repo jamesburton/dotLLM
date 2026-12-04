@@ -54,6 +54,10 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         FusedPathDrop,
         /// <summary>Applies the shared expert's delta nowhere (the shared hooks are dropped).</summary>
         SkipShared,
+        /// <summary>Drops the router delta (#2210).</summary>
+        SkipRouter,
+        /// <summary>Drops only the routed experts' down-projection delta (#2210).</summary>
+        SkipExpertDown,
     }
 
     internal LoraMutantVk LoraMut { get; set; }
@@ -234,6 +238,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     private void ApplyLoraVk(nint cmdBuf, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int seqLen, int inputDim, int outputDim)
     {
         if (_currentLora is not { } lora) return;
+        if (LoraMut == LoraMutantVk.SkipRouter && proj == "mlp.gate") return;
         var kind = Qwen3MoeHybridLora.Classify(proj);
         if (LoraMut == LoraMutantVk.SkipNonExpert || (LoraMut == LoraMutantVk.SkipShared && kind == Qwen3MoeHybridLora.SiteKind.Shared)) return;
         if (LoraMut == LoraMutantVk.WrongLayer) layer ^= 1;
@@ -254,7 +259,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// </summary>
     private void ApplyExpertLoraVk(nint cmdBuf, int layer, string kind, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int rows, int inputDim, int outputDim)
     {
-        if (_currentLora is not { } lora || LoraMut == LoraMutantVk.SkipExperts) return;
+        if (_currentLora is not { } lora || LoraMut == LoraMutantVk.SkipExperts || (LoraMut == LoraMutantVk.SkipExpertDown && kind == "down_proj")) return;
         if (lora.GetExperts(layer, kind) is not { } pe) return;
         if (pe.InputDim != inputDim || pe.OutputDim != outputDim)
             throw new InvalidOperationException($"LoRA layer {layer} expert '{kind}' is {pe.InputDim}x{pe.OutputDim}; the expert projection is {inputDim}x{outputDim}.");
