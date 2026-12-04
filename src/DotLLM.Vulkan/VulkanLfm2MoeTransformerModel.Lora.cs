@@ -89,6 +89,9 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
         Lfm2Lora.Validate(adapter, Config, host: nameof(VulkanLfm2MoeTransformerModel));
+        foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it
+            if (!IsVulkanLoraSiteName(proj))
+                throw new LoraNotSupportedException($"LoRA '{adapter.Name}': site '{proj}' passed LFM2 validation but is not a declared VulkanLfm2MoeTransformerModel site; refused rather than skipped.");
         if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
             throw new LoraNotSupportedException(
                 $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan delta-kernel limit of {LoraDeltaGemvFusedF32Kernel.MaxRank} on VulkanLfm2MoeTransformerModel. Run it on CPU, or re-export at a lower rank.");
@@ -104,6 +107,22 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
                 $"LoRA '{adapter.Name}': {tokenSites} token-level sites and {expertGroups.Count} expert groups exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; refused rather than failing mid-forward.");
         _loraValidated = adapter;
     }
+
+    /// <summary>
+    /// The site names this host's LoRA admission accepts (#2215): the short-conv, attention and dense-FFN sites, the router <c>mlp.gate</c> and the routed experts
+    /// (<c>mlp.experts.0.*</c> stand for the <c>mlp.experts.{j}.*</c> pattern). Admission asserts every accepted site is declared, and the uploader stages each under
+    /// <see cref="LoraSiteContract"/> (routed experts packed per (layer, projection)).
+    /// </summary>
+    internal static readonly string[] VulkanLoraSiteNames =
+        ["in_proj", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj", Lfm2Lora.Router,
+         "mlp.experts.0.gate_proj", "mlp.experts.0.up_proj", "mlp.experts.0.down_proj"];
+
+    /// <summary>True when <paramref name="proj"/> is a declared site: one of <see cref="VulkanLoraSiteNames"/> or a routed expert <c>mlp.experts.{j}.{gate,up,down}_proj</c>.</summary>
+    internal static bool IsVulkanLoraSiteName(string proj)
+        => Array.IndexOf(VulkanLoraSiteNames, proj) >= 0 || System.Text.RegularExpressions.Regex.IsMatch(proj, @"^mlp\.experts\.\d+\.(gate|up|down)_proj$");
+
+    /// <summary>This host's uploader contract (#2215): routed experts packed per (layer, projection), every other admitted site staged; nothing applied elsewhere.</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanLfm2MoeTransformerModel), PackExperts: true);
 
     /// <summary>Records the delta of (<paramref name="layer"/>, <paramref name="proj"/>) into <paramref name="y"/> when the active adapter targets the site.</summary>
     private void LoraSite(nint cmd, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int seqLen, int inputDim, int outputDim)

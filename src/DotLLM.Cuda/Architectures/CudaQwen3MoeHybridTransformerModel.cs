@@ -45,6 +45,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
     private readonly CudaQwen3MoeHybridForwardState _state;
     private readonly CudaGdnStateCache _gdnCache;
+    // The GDN state the running forward reads and advances: the model-owned cache, or the one a ForwardBatch request carries (#2143).
+    private CudaGdnStateCache _activeGdn = null!;
     private readonly CudaStream _stream;
     private readonly CudaCublasHandle _cublas;
     private readonly CudaContext _context;
@@ -338,6 +340,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         _ropeDim = ropeDim;
         _state = state;
         _gdnCache = gdnCache;
+        _activeGdn = gdnCache;
         _stream = stream;
         _cublas = cublas;
         _context = context;
@@ -1921,7 +1924,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // #1786: an uncached forward that starts at position 0 is a new sequence: drop the previous prompt's model-owned
         // GDN + conv state first (mirrors the CPU host).
         if (kvCache is null && positions[0] == 0)
-            ResetSequenceState();
+        {
+            _context.MakeCurrent();
+            _activeGdn.Reset();   // the state this forward reads: per-request (ForwardBatch, #2143) or the model-owned one
+        }
 
         int hiddenSize = Config.HiddenSize;
         int vocabSize = Config.VocabSize;
@@ -2224,7 +2230,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
         // ── 3. Conv1d on QKV concat ──
         // Fill ConvInput: [(DConv-1) conv-state rows | seqLen qkvBuf rows].
-        nint convStateDev = _gdnCache.GetConvStatePtr(gdnOrdinal);
+        nint convStateDev = _activeGdn.GetConvStatePtr(gdnOrdinal);
         long convStateBytes = (long)(dConv - 1) * convDim * sizeof(float);
         CudaDriverApi.cuMemcpyDtoDAsync_v2(convInput, convStateDev,
             (nuint)convStateBytes, streamH).ThrowOnError();
@@ -2272,7 +2278,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         _kernels.LaunchL2NormalizeHeadsF32(kBuf, seqLen * nKHead, dState, 1e-6f, streamH);
 
         // ── 5. GDN scan — single-token kernel driven by host loop ──
-        nint gdnStateDev = _gdnCache.GetGdnStatePtr(gdnOrdinal);
+        nint gdnStateDev = _activeGdn.GetGdnStatePtr(gdnOrdinal);
         long qStepBytes = (long)kDim * sizeof(float);
         long kStepBytes = qStepBytes;
         long vStepBytes = (long)vDim * sizeof(float);

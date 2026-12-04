@@ -41,6 +41,9 @@ public sealed unsafe partial class VulkanLfm3TransformerModel
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
         Lfm3LoraSites.Validate(adapter, nameof(VulkanLfm3TransformerModel), Config);
+        foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it
+            if (!IsVulkanLoraSiteName(proj))
+                throw new LoraNotSupportedException($"LoRA '{adapter.Name}': site '{proj}' passed LFM3 validation but is not a declared VulkanLfm3TransformerModel site; refused rather than skipped.");
         if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
             throw new LoraNotSupportedException(
                 $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan delta-kernel limit of {LoraDeltaGemvFusedF32Kernel.MaxRank} on VulkanLfm3TransformerModel. Run it on CPU, or re-export at a lower rank.");
@@ -52,26 +55,89 @@ public sealed unsafe partial class VulkanLfm3TransformerModel
         _loraValidated = adapter;
     }
 
+    /// <summary>
+    /// The site names this host's LoRA admission accepts (#2215): the whole <see cref="Lfm3LoraSites"/> contract, including <c>attn_gate</c>, which the old uploader
+    /// allow-list did not contain (the gate delta was silently never uploaded: runtime == base at that site on the first Radeon run). Admission asserts every
+    /// accepted site is declared, and the uploader stages each under <see cref="LoraSiteContract"/>.
+    /// </summary>
+    internal static readonly string[] VulkanLoraSiteNames = [.. Lfm3LoraSites.AllSites];
+
+    /// <summary>True when <paramref name="proj"/> is one of <see cref="VulkanLoraSiteNames"/>.</summary>
+    internal static bool IsVulkanLoraSiteName(string proj) => Lfm3LoraSites.IsSite(proj);
+
+    /// <summary>This host's uploader contract (#2215): every admitted site is staged as a factor pair; no packed experts, nothing applied elsewhere.</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanLfm3TransformerModel));
+
     private void LoraSite(nint cmd, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int seqLen, int inputDim, int outputDim)
     {
-        if (_lora is not { } lora) return;
-        switch (LoraMut)
+        if (_lora is { } lora)
         {
-            case LoraMutantVk.SkipConv when proj is Lfm3LoraSites.InProj or Lfm3LoraSites.OutProj: return;
-            case LoraMutantVk.SkipAttention when proj is Lfm3LoraSites.QProj or Lfm3LoraSites.KProj or Lfm3LoraSites.VProj or Lfm3LoraSites.OProj: return;
-            case LoraMutantVk.SkipAttnGate when proj is Lfm3LoraSites.AttnGate: return;
-            case LoraMutantVk.SkipDense when proj is Lfm3LoraSites.GateProj or Lfm3LoraSites.UpProj or Lfm3LoraSites.DownProj: return;
-            case LoraMutantVk.WrongLayer: layer = (layer + 2) % Config.NumLayers; break;
+            int at = layer;
+            bool skip = LoraMut switch
+            {
+                LoraMutantVk.SkipConv => proj is Lfm3LoraSites.InProj or Lfm3LoraSites.OutProj,
+                LoraMutantVk.SkipAttention => proj is Lfm3LoraSites.QProj or Lfm3LoraSites.KProj or Lfm3LoraSites.VProj or Lfm3LoraSites.OProj,
+                LoraMutantVk.SkipAttnGate => proj is Lfm3LoraSites.AttnGate,
+                LoraMutantVk.SkipDense => proj is Lfm3LoraSites.GateProj or Lfm3LoraSites.UpProj or Lfm3LoraSites.DownProj,
+                _ => false,
+            };
+            if (LoraMut == LoraMutantVk.WrongLayer) at = (layer + 2) % Config.NumLayers;
+            if (!skip && _host.LfmApplyLora(cmd, lora, at, proj, x, y, seqLen, inputDim, outputDim) && LoraMut == LoraMutantVk.ExpandBase
+                && _expandMutantBuffers.Count < Config.NumLayers * 10)
+                _expandMutantBuffers.Add(_device.AllocateDeviceLocal((long)inputDim * outputDim * sizeof(ushort)));
         }
-        if (_host.LfmApplyLora(cmd, lora, layer, proj, x, y, seqLen, inputDim, outputDim) && LoraMut == LoraMutantVk.ExpandBase
-            && _expandMutantBuffers.Count < Config.NumLayers * 10)
-            _expandMutantBuffers.Add(_device.AllocateDeviceLocal((long)inputDim * outputDim * sizeof(ushort)));
+        Probe(cmd, layer, proj, y, (long)seqLen * outputDim);   // the projection output with its delta, before anything downstream reads it
+    }
+
+    // ── Test probes: copy an intermediate buffer out of the forward, so an oracle can compare where it is exact ──────────
+
+    /// <summary>
+    /// Test seam: intermediate points to capture. A point is <c>(layer, name)</c>: a LoRA site (that projection's output right after its delta, before anything reads it),
+    /// <c>operator</c> (the hidden state after the conv / attention residual add) or <c>ffn</c> (after the FFN residual add). Each captured point is appended, per
+    /// submitted forward, to <see cref="ProbeRows"/>. Null (the default) records nothing.
+    /// </summary>
+    internal (int Layer, string Point)[]? ProbesForTest { get; set; }
+
+    /// <summary>Captured rows per probe point, one array per forward (or row slice) in call order (row-major <c>[T, width]</c>).</summary>
+    internal Dictionary<(int Layer, string Point), List<float[]>> ProbeRows { get; } = new();
+
+    private readonly List<((int, string) Key, VulkanDevice.Buffer Buf, long Floats)> _probeHits = [];
+
+    private void Probe(nint cmd, int layer, string point, VulkanDevice.Buffer src, long floats)
+    {
+        if (ProbesForTest is not { } probes || Array.IndexOf(probes, (layer, point)) < 0) return;
+        var buf = _device.AllocateDeviceLocal(floats * sizeof(float));
+        _probeHits.Add(((layer, point), buf, floats));
+        Fb(cmd);
+        VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, src, buf, 0, 0, (ulong)(floats * sizeof(float)));
+        Fb(cmd);
+    }
+
+    /// <summary>After a submission's final wait: downloads every probe hit into <see cref="ProbeRows"/> and frees its buffer.</summary>
+    private void CollectProbes()
+    {
+        foreach (var (key, buf, floats) in _probeHits)
+        {
+            var rows = new float[floats];
+            _device.Download(buf, rows.AsSpan());
+            buf.Dispose();
+            if (!ProbeRows.TryGetValue(key, out var list)) ProbeRows[key] = list = [];
+            list.Add(rows);
+        }
+        _probeHits.Clear();
+    }
+
+    private void DropProbes()
+    {
+        foreach (var (_, buf, _) in _probeHits) buf.Dispose();
+        _probeHits.Clear();
     }
 
     private readonly List<VulkanDevice.Buffer> _expandMutantBuffers = [];
 
     private void DisposeLoraTestState()
     {
+        DropProbes();
         foreach (var b in _expandMutantBuffers) b.Dispose();
         _expandMutantBuffers.Clear();
     }
