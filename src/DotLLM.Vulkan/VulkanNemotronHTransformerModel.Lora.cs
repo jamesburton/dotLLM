@@ -198,11 +198,13 @@ public sealed partial class VulkanNemotronHTransformerModel
     internal bool CaptureRouting { get; set; }
     private VulkanDevice.Buffer?[]? _routingCapture;
     private int _routingCaptureSeqLen;
+    private bool _routingCaptureIncomplete;
 
     /// <summary>Sizes the capture buffers before recording (an allocation can recycle a freed handle the kernels key descriptor sets on, so caches are invalidated).</summary>
     private void EnsureRoutingCapture(int seqLen)
     {
         _routingCaptureSeqLen = seqLen;
+        _routingCaptureIncomplete = false;
         if (!CaptureRouting) return;
         _routingCapture ??= new VulkanDevice.Buffer?[Config.NumLayers];
         bool allocated = false;
@@ -221,6 +223,8 @@ public sealed partial class VulkanNemotronHTransformerModel
     private void RecordRoutingCapture(nint cmdBuf, int layer, int seqLen, int topK)
     {
         if (!CaptureRouting || _routingCapture?[layer] is not { } dst) return;
+        long bytes = (long)seqLen * topK * sizeof(int);
+        if (seqLen != _routingCaptureSeqLen || dst.Size < bytes) { _routingCaptureIncomplete = true; return; }   // a recording outside RunForwardCore's sizing: never overrun
         KernelSupport.ComputeToTransferBarrier(cmdBuf);
         RecordCopyBufferRange(cmdBuf, _state.MoeTopkIndices!, dst, 0, 0, (ulong)((long)seqLen * topK * sizeof(int)));
         KernelSupport.TransferToComputeBarrier(cmdBuf);
@@ -230,6 +234,7 @@ public sealed partial class VulkanNemotronHTransformerModel
     internal int[] CapturedRouting(int layer)
     {
         var buf = _routingCapture?[layer] ?? throw new InvalidOperationException($"no routing captured for layer {layer} (set CaptureRouting before the forward).");
+        if (_routingCaptureIncomplete) throw new InvalidOperationException("the last forward recorded a MoE layer the capture was not sized for; its routing was not captured.");
         int n = _routingCaptureSeqLen * _weights.Layers[layer].Moe!.Value.NumExpertsPerTok;
         var raw = new float[n];
         _device.Download(buf, raw);

@@ -101,6 +101,63 @@ public sealed class NemotronHLoraGpuFixtureTests(ITestOutputHelper output)
         Assert.True(err < tol, $"layer {layer} {proj}: CPU hook vs merged oracle {err} (tolerance {tol}, effect {effect})");
     }
 
+    /// <summary>
+    /// The two CPU references of the GPU suites. The F32-bank twin runs the experts on F32 activations, as the Vulkan F32-indexed arm does; the Q8_0 fixture quantizes
+    /// them per 32-block, as the dp4a arm does (Q8_1, same blocks). Measured here: the two references differ by 0.10 on the base logits (heavy-tailed relu-squared
+    /// inputs of the down projections), so a GPU arm must be compared with ITS twin, never across. Both twins route identically and keep the router margin for the
+    /// base and every cross-check adapter, so either is a valid reference for selections.
+    /// </summary>
+    [Fact]
+    public void ActivationTwins_RouteIdentically_WithMargin_AndTheirGapIsMeasured()
+    {
+        using var fq = new Fx();
+        using var ff = new Fx(f32Banks: true);
+        using var cq = fq.BuildCpu();
+        using var cf = ff.BuildCpu();
+        float[] bq = Fx.Run(cq, null), bf = Fx.Run(cf, null);
+        float floor = Fx.MaxDiff(bq, bf, "base");
+        output.WriteLine($"base: int8-activation (Q8_0) vs F32-activation (F32 twin) experts {floor:G3}");
+        Assert.True(floor < 0.2f, $"the activation twins differ by {floor} on the base logits");
+        foreach (string g in new[] { "" }.Concat(Fx.CrossCheckGroups()))
+        {
+            using var ad = g.Length == 0 ? null : Fx.GroupAdapter(g);
+            var rq = Fx.CpuRouting(cq, ad);
+            var rf = Fx.CpuRouting(cf, ad);
+            float cross = g.Length == 0 ? 0 : Fx.MaxDiff(Fx.Sub(Fx.Run(cf, ad), bf), Fx.Sub(Fx.Run(cq, ad), bq), "cross");
+            output.WriteLine($"{(g.Length == 0 ? "base" : g)}: router gaps {rq.MinGap:G3} / {rf.MinGap:G3}, effect difference between the twins {cross:G3}");
+            Assert.True(Math.Min(rq.MinGap, rf.MinGap) >= Fx.MinRouterGap, $"{g}: router gap below {Fx.MinRouterGap} on a twin");
+            foreach (int l in Fx.MoeLayers) Assert.True(rq.Selected[l].SequenceEqual(rf.Selected[l]), $"{g}: the twins route layer {l} differently");
+        }
+    }
+
+    public static IEnumerable<object[]> GpuMutants() =>
+    [
+        ["SkipSite", "in_proj"], ["SkipSite", "out_proj"], ["SkipSite", "q_proj"], ["SkipSite", "k_proj"], ["SkipSite", "v_proj"], ["SkipSite", "o_proj"],
+        ["SkipSite", "up_proj"], ["SkipSite", "down_proj"], ["SkipSite", "mlp.gate"], ["SkipSite", "mlp.experts.*"], ["SkipSite", "mlp.shared_expert.*"], ["SkipSite", "mlp.latent_*"],
+        ["WrongLayer", null!],
+    ];
+
+    /// <summary>
+    /// The Vulkan suite's mutant list on the CPU host (same seam semantics: SkipSite by name / trailing-* prefix, WrongLayer = layer + 1), on the same fixture and
+    /// all-sites adapter: every mutant must move the logits, so a GPU mutant that does not is a GPU finding, not a weak fixture.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(GpuMutants))]
+    public void GpuMutantList_MovesTheCpuLogits(string mutant, string? site)
+    {
+        using var fx = new Fx();
+        using var cpu = fx.BuildCpu();
+        using var ad = Fx.RandomAdapter("m", Fx.AllSites());
+        float[] good = Fx.Run(cpu, ad);
+        cpu.LoraMutant = Enum.Parse<NemotronHLoraMutant>(mutant); cpu.LoraMutantSite = site;
+        float[] bad;
+        try { bad = Fx.Run(cpu, ad); }
+        finally { cpu.LoraMutant = NemotronHLoraMutant.None; cpu.LoraMutantSite = null; }
+        float moved = Fx.MaxDiff(good, bad, "mutant");
+        output.WriteLine($"{mutant} {site}: moves the CPU logits by {moved:G4}");
+        Assert.True(moved > 0.05f, $"{mutant} {site} survived on the CPU (moved {moved})");
+    }
+
     [Fact]
     public void GridMerge_IsExact_AndARandomAdapterOnAnExpertIsRefusedByTheMerge()
     {

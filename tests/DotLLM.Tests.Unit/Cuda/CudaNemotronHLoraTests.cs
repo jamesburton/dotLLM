@@ -100,7 +100,11 @@ public sealed unsafe class CudaNemotronHLoraTests : IDisposable
             Assert.True(a[i].SequenceEqual(b[i]), $"{what}: MoE layer {Fx.MoeLayers[i]} selected [{string.Join(" ", a[i])}] vs [{string.Join(" ", b[i])}]");
     }
 
-    private const float BaseVsCpu = 0.1f;
+    /// <summary>
+    /// CUDA-vs-CPU base bound. The CPU has two references that differ by 0.10 on these logits (int8 vs F32 expert activations, NemotronHLoraGpuFixtureTests.ActivationTwins_*);
+    /// the device expert kernels track one of them depending on their activation precision, so the base precondition takes the closer twin.
+    /// </summary>
+    private const float BaseVsCpu = 0.05f;
 
     [SkippableFact]
     public void Base_IsSane_MatchesTheCpu_AndRoutesLikeIt()
@@ -108,11 +112,14 @@ public sealed unsafe class CudaNemotronHLoraTests : IDisposable
         var fx = NewFx();
         var cuda = Cuda(fx);
         var cpu = Cpu(fx);
+        var twin = new Fx(f32Banks: true); _owned.Add(twin);
+        var cpuF32 = Cpu(twin);
         var (b, r) = RunCuda(cuda, null);
         Fx.AssertBaseSane(b, "CUDA");
         var cr = Fx.CpuRouting(cpu, null);
-        float floor = Fx.MaxDiff(b, Fx.Run(cpu, null), "base CUDA vs CPU");
-        _output.WriteLine($"base max |logit| {b.Max(Math.Abs):G4}, CUDA-vs-CPU {floor:G3}, CPU router gap {cr.MinGap:G3}");
+        float vsQ8 = Fx.MaxDiff(b, Fx.Run(cpu, null), "base CUDA vs CPU Q8_0"), vsF32 = Fx.MaxDiff(b, Fx.Run(cpuF32, null), "base CUDA vs CPU F32 twin");
+        float floor = Math.Min(vsQ8, vsF32);
+        _output.WriteLine($"base max |logit| {b.Max(Math.Abs):G4}, CUDA-vs-CPU Q8_0 {vsQ8:G3}, vs F32-bank twin {vsF32:G3}, CPU router gap {cr.MinGap:G3}");
         AssertSameRouting(r, Fx.MoeLayers.Select(l => cr.Selected[l]).ToArray(), "FIXTURE BROKEN: base CUDA vs CPU routing");
         Assert.True(floor < BaseVsCpu, $"FIXTURE BROKEN, not a LoRA result: base CUDA-vs-CPU {floor} (bound {BaseVsCpu})");
     }
@@ -156,15 +163,17 @@ public sealed unsafe class CudaNemotronHLoraTests : IDisposable
         var mfx = NewFx();
         mfx.MergeInto(ad);
         var mcuda = Cuda(mfx);
-        var b = RunCuda(cuda, null);
+        // Base = the same model with the zero-scale adapter: the layer's experts take the host path on BOTH sides, so the effect is the delta alone, not the
+        // host-vs-device arithmetic of the whole layer.
         long hostBefore = cuda.LoraHostExpertLayers;
+        var b = RunCuda(cuda, zeroScale);
         var a = RunCuda(cuda, ad);
-        Assert.True(cuda.LoraHostExpertLayers > hostBefore, "the adapted expert layer did not take the host path");
+        Assert.True(cuda.LoraHostExpertLayers >= hostBefore + 2, "the adapted expert layer did not take the host path");
         var m = RunCuda(mcuda, zeroScale);   // merged weights, same host path
         float effect = Fx.MaxDiff(a.Logits, b.Logits, "effect"), err = Fx.MaxDiff(a.Logits, m.Logits, "merged");
         float[] cb = Fx.Run(cpu, null), ca = Fx.Run(cpu, ad);
         var cr = Fx.CpuRouting(cpu, ad);
-        float cross = Fx.MaxDiff(Fx.Sub(a.Logits, b.Logits), Fx.Sub(ca, cb), "effect CUDA vs CPU"), floor = Fx.MaxDiff(b.Logits, cb, "base");
+        float cross = Fx.MaxDiff(Fx.Sub(a.Logits, b.Logits), Fx.Sub(ca, cb), "effect CUDA vs CPU"), floor = Fx.MaxDiff(b.Logits, cb, "base (host path) vs CPU");
         _output.WriteLine($"layer {layer} {proj}: effect {effect:G4}, hook vs grid-merged (host path) {err:G3}, effect CUDA vs CPU {cross:G3}, base floor {floor:G3}, CPU gap {cr.MinGap:G3}");
         Assert.True(effect > Fx.MinEffect, $"layer {layer} {proj}: the expert's own effect {effect} is below {Fx.MinEffect}");
         AssertSameRouting(a.Routing, m.Routing, $"layer {layer} {proj}: hook vs merged");

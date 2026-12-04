@@ -63,6 +63,16 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
 
     private NemotronHTransformerModel Cpu(Fx fx) { var cpu = fx.BuildCpu(); _owned.Add(cpu); return cpu; }
 
+    /// <summary>
+    /// The CPU reference of a MoE arm: the F32-indexed arm reads F32 activations, so its reference is the F32-bank twin (same grid values, no activation rounding);
+    /// the dp4a arm quantizes its activations per 32-block like the CPU Q8_0 GEMM, so its reference is the Q8_0 fixture. The twins differ by 0.10 on the base logits
+    /// (NemotronHLoraGpuFixtureTests.ActivationTwins_*), so an arm is never compared across.
+    /// </summary>
+    private NemotronHTransformerModel CpuTwin(bool mmvq) { var t = new Fx(f32Banks: !mmvq); _owned.Add(t); return Cpu(t); }
+
+    /// <summary>Vulkan-vs-CPU base bound per arm: F32 arm vs the F32 twin (accumulation order only), dp4a arm vs the Q8_0 CPU (Q8_1 vs Q8_0 activation rounding).</summary>
+    private static float BaseVsCpu(bool mmvq) => mmvq ? 0.25f : 0.02f;
+
     /// <summary>Selects the MoE expert arm for the rest of the test (restored at dispose): true = dp4a MMVQ (default), false = the F32-activation indexed kernels.</summary>
     private void Arm(bool mmvq)
     {
@@ -87,8 +97,6 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
     private static void AssertArm(bool mmvq, long viaMmvq, long viaF32, string what)
         => Assert.True(mmvq ? viaMmvq > 0 && viaF32 == 0 : viaF32 > 0 && viaMmvq == 0, $"{what}: the {(mmvq ? "dp4a" : "F32 indexed")} MoE arm did not run (mmvq {viaMmvq}, f32 {viaF32})");
 
-    /// <summary>Vulkan-vs-CPU base logits bound: the CPU quantizes the expert activations (int8), the F32 arm does not, dp4a does differently.</summary>
-    private const float BaseVsCpu = 0.1f;
 
     // ───────────────────────────── precondition ─────────────────────────────
 
@@ -97,20 +105,19 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
     [InlineData(false)]
     public void Base_IsSane_MatchesTheCpu_AndRoutesLikeIt(bool mmvq)
     {
-        var fx = NewFx();
-        var vk = Vk(fx);
+        var vk = Vk(NewFx());
         Arm(mmvq);
-        var cpu = Cpu(fx);
+        var cpu = CpuTwin(mmvq);
         var (vb, vr, viaMmvq, viaF32) = RunVk(vk, null);
         Fx.AssertBaseSane(vb, "Vulkan");
         AssertArm(mmvq, viaMmvq, viaF32, "base");
         float[] cb = Fx.Run(cpu, null);
         var cr = Fx.CpuRouting(cpu, null);
         float floor = Fx.MaxDiff(vb, cb, "base Vulkan vs CPU");
-        _output.WriteLine($"mmvq={mmvq}: base max |logit| {vb.Max(Math.Abs):G4}, Vulkan-vs-CPU {floor:G3}, CPU router gap {cr.MinGap:G3}");
+        _output.WriteLine($"mmvq={mmvq}: base max |logit| {vb.Max(Math.Abs):G4}, Vulkan-vs-CPU ({(mmvq ? "Q8_0" : "F32-bank twin")}) {floor:G3}, CPU router gap {cr.MinGap:G3}");
         Assert.True(cr.MinGap >= Fx.MinRouterGap, $"FIXTURE BROKEN: CPU router gap {cr.MinGap}");
         AssertSameRouting(vr, Fx.MoeLayers.Select(l => cr.Selected[l]).ToArray(), "FIXTURE BROKEN: base Vulkan vs CPU routing");
-        Assert.True(floor < BaseVsCpu, $"FIXTURE BROKEN, not a LoRA result: base Vulkan-vs-CPU {floor} (bound {BaseVsCpu})");
+        Assert.True(floor < BaseVsCpu(mmvq), $"FIXTURE BROKEN, not a LoRA result: base Vulkan-vs-CPU {floor} (bound {BaseVsCpu(mmvq)}, mmvq={mmvq})");
     }
 
     // ───────────────────────────── same-backend merged oracle, per site ─────────────────────────────
@@ -198,10 +205,9 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
     [MemberData(nameof(Groups))]
     public void Group_EffectMatchesTheCpu_WithTheSameSelections(string group)
     {
-        var fx = NewFx();
-        var vk = Vk(fx);
+        var vk = Vk(NewFx());
         Arm(false);
-        var cpu = Cpu(fx);
+        var cpu = CpuTwin(false);   // F32 activations on both sides
         using var ad = Fx.GroupAdapter(group);
         var vb = RunVk(vk, null);
         var va = RunVk(vk, ad);
@@ -212,14 +218,13 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
         float vEffect = Fx.MaxDiff(va.Logits, vb.Logits, "Vulkan effect"), cEffect = Fx.MaxDiff(ca, cb, "CPU effect");
         float cross = Fx.MaxDiff(Fx.Sub(va.Logits, vb.Logits), Fx.Sub(ca, cb), "effect Vulkan vs CPU");
         _output.WriteLine($"{group}: Vulkan effect {vEffect:G4}, CPU effect {cEffect:G4}, effect difference {cross:G3}, base floor {floor:G3}, CPU router gaps {crb.MinGap:G3} / {cra.MinGap:G3}");
-        Assert.True(floor < BaseVsCpu, $"FIXTURE BROKEN, not a LoRA result: base Vulkan-vs-CPU {floor}");
+        Assert.True(floor < BaseVsCpu(false), $"FIXTURE BROKEN, not a LoRA result: base Vulkan-vs-CPU {floor}");
         Assert.True(Math.Min(crb.MinGap, cra.MinGap) >= Fx.MinRouterGap, $"FIXTURE BROKEN: {group}: CPU router gap below {Fx.MinRouterGap}");
         AssertSameRouting(vb.Routing, Fx.MoeLayers.Select(l => crb.Selected[l]).ToArray(), $"{group}: base Vulkan vs CPU");
         AssertSameRouting(va.Routing, Fx.MoeLayers.Select(l => cra.Selected[l]).ToArray(), $"{group}: adapted Vulkan vs CPU");
         Assert.True(vEffect > Fx.MinEffect, $"{group}: the adapter must move the Vulkan logits (effect {vEffect})");
-        // The CPU quantizes the expert activations (int8; the expert groups' CPU effect carries up to 25% of that rounding, see NemotronHLoraGpuFixtureTests).
-        bool expert = group.StartsWith("experts:", StringComparison.Ordinal);
-        float tol = 3f * floor + 0.02f + (expert ? 0.35f : 0.03f) * cEffect;
+        // F32 activations on both sides (the F32 arm and the F32-bank twin): F16 factors on the Vulkan side, accumulation order, the base drift.
+        float tol = 3f * floor + 0.02f + 0.03f * cEffect;
         Assert.True(cross < tol, $"{group}: the Vulkan adapter effect differs from the CPU's by {cross} (tolerance {tol}; effects {vEffect} / {cEffect}, base floor {floor})");
     }
 
