@@ -157,7 +157,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
 
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
-        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), packExperts: true);
+        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), LoraSiteContract);
         _loraReleased?.Watch(adapter);   // #2143
         LoraKernel(vk.Format);
         if (vk.PackedGroupCount > 0) _moeLoraPacked ??= MoeIndexedLoraDeltaW16Kernel.Create(_device, _kernels.SpvDir);
@@ -182,6 +182,22 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState: null); }
         finally { _currentLora = null; _currentLoraSource = null; }
     }
+
+    /// <summary>
+    /// The site names this host's LoRA admission can accept (#2215; routed experts as <c>mlp.experts.0.*</c> samples of the <c>mlp.experts.{j}.*</c> pattern). Admission
+    /// asserts every site it accepts is in this set (<see cref="IsVulkanLoraSiteName"/>), and the uploader stages every entry under <see cref="LoraSiteContract"/>, so a
+    /// device-free test can check that each admitted site is staged or declared handled elsewhere, never skipped.
+    /// </summary>
+    internal static readonly string[] VulkanLoraSiteNames =
+        ["in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj",
+         Qwen3MoeHybridLora.SharedGateProj, Qwen3MoeHybridLora.SharedUpProj, Qwen3MoeHybridLora.SharedDownProj, Qwen3MoeHybridLora.RouterSite, Qwen3MoeHybridLora.SharedGateVectorSite,
+         "mlp.experts.0.gate_proj", "mlp.experts.0.up_proj", "mlp.experts.0.down_proj"];
+
+    /// <summary>True when <paramref name="proj"/> is a site this host admits: exactly <see cref="Qwen3MoeHybridLora.Classify"/> != None, which admission uses.</summary>
+    internal static bool IsVulkanLoraSiteName(string proj) => Qwen3MoeHybridLora.Classify(proj) != Qwen3MoeHybridLora.SiteKind.None;
+
+    /// <summary>This host's uploader contract (#2215): routed experts packed per (layer, projection), every other admitted site staged; nothing is applied elsewhere.</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanQwen3MoeHybridTransformerModel), PackExperts: true);
 
     /// <inheritdoc/>
     /// <remarks>

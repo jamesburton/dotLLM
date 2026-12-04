@@ -113,9 +113,49 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// </summary>
     public static VulkanLoraAdapter Upload(VulkanDevice device, ILoraAdapter adapter) => UploadAs(device, adapter, FactorFormat.F32);
 
-    /// <summary>Uploads with an explicit factor storage format.</summary>
-    public static unsafe VulkanLoraAdapter UploadAs(VulkanDevice device, ILoraAdapter adapter, FactorFormat format, bool packExperts = false)
+    /// <summary>What the uploader does with one adapter entry (#2215): never a silent skip.</summary>
+    public enum SiteDisposition
     {
+        /// <summary>Staged as its own device factor pair (looked up by <see cref="Get"/>).</summary>
+        Upload,
+        /// <summary>A routed-expert site staged into the packed per-(layer, projection) buffers (<see cref="GetExperts"/>); only when the host asks for packing.</summary>
+        PackedExperts,
+        /// <summary>Declared by the calling host as applied elsewhere (e.g. on a CPU-placed layer): deliberately not staged.</summary>
+        HandledElsewhere,
+    }
+
+    /// <summary>
+    /// The site contract a Vulkan LoRA host hands the uploader (#2215). Every entry the adapter enumerates is uploaded, packed (routed experts, when
+    /// <paramref name="PackExperts"/>), or declared by the host as handled elsewhere (<paramref name="HandledElsewhere"/>); a region-scoped entry throws
+    /// <see cref="LoraNotSupportedException"/> naming the site and <paramref name="Host"/>. There is no name allow-list: the host's admission decides which sites it
+    /// applies, and whatever it admitted is staged, so a site cannot be admitted and then dropped by the uploader.
+    /// </summary>
+    /// <param name="Host">The calling host, named in refusals.</param>
+    /// <param name="PackExperts">Stage routed-expert sites (<c>mlp.experts.{j}.*</c>) packed per (layer, projection) instead of one pair per expert.</param>
+    /// <param name="HandledElsewhere">Site names the host applies without device factors; null when there are none.</param>
+    public sealed record SiteContract(string Host, bool PackExperts = false, Func<string, bool>? HandledElsewhere = null);
+
+    /// <summary>The disposition of one adapter entry under <paramref name="contract"/> (pure: what <see cref="UploadAs(VulkanDevice, ILoraAdapter, FactorFormat, SiteContract)"/> does with it).</summary>
+    /// <exception cref="LoraNotSupportedException">A region-scoped entry (no Vulkan host applies one).</exception>
+    public static SiteDisposition DispositionOf(string proj, LoraRegion region, SiteContract contract)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        if (region != LoraRegion.Any)
+            throw new LoraNotSupportedException($"LoRA site '{proj}' is region-scoped ({region}); {contract.Host} on Vulkan has no region-scoped apply path, so the adapter is refused rather than the entry dropped.");
+        if (contract.PackExperts && proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) return SiteDisposition.PackedExperts;
+        if (contract.HandledElsewhere?.Invoke(proj) == true) return SiteDisposition.HandledElsewhere;
+        return SiteDisposition.Upload;
+    }
+
+    /// <summary>Uploads with an explicit factor storage format (contract: <paramref name="packExperts"/>, nothing handled elsewhere).</summary>
+    public static VulkanLoraAdapter UploadAs(VulkanDevice device, ILoraAdapter adapter, FactorFormat format, bool packExperts = false)
+        => UploadAs(device, adapter, format, new SiteContract(nameof(VulkanLoraAdapter), packExperts));
+
+    /// <summary>Uploads with an explicit factor storage format under the calling host's <paramref name="contract"/> (#2215).</summary>
+    public static unsafe VulkanLoraAdapter UploadAs(VulkanDevice device, ILoraAdapter adapter, FactorFormat format, SiteContract contract)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        bool packExperts = contract.PackExperts;
         ArgumentNullException.ThrowIfNull(adapter);
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanLoraAdapter));   // #2171: the lora_delta_*_w16 kernels have no per-output scale yet
         ArgumentNullException.ThrowIfNull(device);
@@ -148,8 +188,8 @@ internal sealed class VulkanLoraAdapter : IDisposable
             {
                 foreach (var (layer, proj, region, w) in entries)
                 {
-                    if (region != LoraRegion.Any || !IsStandardTransformerProj(proj)) continue;
-                    if (packExperts && proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) continue;   // packed below, one buffer pair per (layer, projection)
+                    // #2215: no name allow-list (it silently dropped every admitted site it did not know: Mamba-3 in_proj on #2182). Each entry is staged, packed or declared.
+                    if (DispositionOf(proj, region, contract) != SiteDisposition.Upload) continue;   // packed below, or applied elsewhere by the host's own declaration
 
                     var lb = UploadOne(device, w, rank, scale, format);
                     layers[(layer, proj)] = lb;
@@ -514,15 +554,6 @@ internal sealed class VulkanLoraAdapter : IDisposable
         device.UploadToDeviceLocal(srcBytes, staging, dst);
     }
 
-    private static bool IsStandardTransformerProj(string proj) =>
-        proj is "q_proj" or "k_proj" or "v_proj" or "o_proj"
-             or "gate_proj" or "up_proj" or "down_proj"
-             or "in_proj_qkv" or "in_proj_z" or "in_proj_a" or "in_proj_b" or "out_proj"   // Qwen3.5 hybrid Gated DeltaNet sites (#2097)
-             or "q_a_proj" or "q_b_proj" or "kv_a_proj_with_mqa" or "kv_b_proj"
-             or "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj" or "mlp.shared_expert.down_proj"   // Qwen3.5 MoE hybrid shared expert (#2121); a model with no hook refuses them at admission
-             or "mlp.gate" or "mlp.shared_expert_gate"   // Qwen3.5 MoE hybrid router and shared-expert gate vector (#2131); a model with no hook refuses them at admission (an un-uploaded site would be silently dropped)
-             || proj.StartsWith("mlp.experts.", StringComparison.Ordinal);
-
     /// <summary>
     /// Looks up the device buffers for <paramref name="layerIndex"/> /
     /// <paramref name="projName"/>. Returns <c>null</c> when the adapter
@@ -566,7 +597,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
 internal sealed class VulkanLoraAdapterCache : IDisposable
 {
     private readonly VulkanDevice _device;
-    private readonly ConcurrentDictionary<(ILoraAdapter, VulkanLoraAdapter.FactorFormat, bool), VulkanLoraAdapter> _entries = new();
+    private readonly ConcurrentDictionary<(ILoraAdapter, VulkanLoraAdapter.FactorFormat, VulkanLoraAdapter.SiteContract), VulkanLoraAdapter> _entries = new();
     private readonly object _uploadLock = new();
     private bool _disposed;
 
@@ -581,9 +612,13 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
 
     /// <summary>Resolves an upload of <paramref name="adapter"/> in <paramref name="format"/>, uploading on first use.</summary>
     public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, bool packExperts = false)
+        => GetOrAdd(adapter, format, new VulkanLoraAdapter.SiteContract(nameof(VulkanLoraAdapterCache), packExperts));
+
+    /// <summary>Resolves an upload of <paramref name="adapter"/> in <paramref name="format"/> under the host's site <paramref name="contract"/> (#2215), uploading on first use.</summary>
+    public VulkanLoraAdapter GetOrAdd(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, VulkanLoraAdapter.SiteContract contract)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var key = (adapter, format, packExperts);
+        var key = (adapter, format, contract);
         if (_entries.TryGetValue(key, out var existing)) return existing;
 
         // Serialise uploads — the upload path uses a transient ArrayPool
@@ -591,7 +626,7 @@ internal sealed class VulkanLoraAdapterCache : IDisposable
         lock (_uploadLock)
         {
             if (_entries.TryGetValue(key, out existing)) return existing;
-            var fresh = VulkanLoraAdapter.UploadAs(_device, adapter, format, packExperts);
+            var fresh = VulkanLoraAdapter.UploadAs(_device, adapter, format, contract);
             if (!_entries.TryAdd(key, fresh))
             {
                 fresh.Dispose();
