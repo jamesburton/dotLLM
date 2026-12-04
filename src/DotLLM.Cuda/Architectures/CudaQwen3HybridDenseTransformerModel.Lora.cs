@@ -28,12 +28,16 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
     {
         if (adapter is null) return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState);
+        ValidateLoraAdapter(adapter);
+        // #2131: a zero delta would still turn -0 into +0 at every site; the base forward is bit-identical. It is exactly a no-adapter request, so the MTP state goes through
+        // (its hidden-row capture must happen, or the next draft seeds from stale rows).
+        if (LoraScale.IsZero(adapter))
+            return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState);
         if (mtpState is not null)
             throw new NotSupportedException("CUDA Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         _context.MakeCurrent();
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA Qwen3.5 hybrid: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
-        ValidateLoraAdapter(adapter);
         if (!ReferenceEquals(_loraWeights?.Source, adapter))
         {
             // Stage first: if it throws (F16 range, dtype, OOM) the previous adapter's factors are still live and still the active ones.
@@ -47,6 +51,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         long needBytes = need * (LoraTmpBf16 ? sizeof(ushort) : sizeof(float));
         if (_loraTmp == 0 || _loraTmpBytes < needBytes)
         {
+            CudaAdmission.EnsureFits($"LoRA rank-{adapter.Rank} stage-1 scratch for {tokenIds.Length} tokens", needBytes,
+                remedies: "Use a lower-rank adapter, a shorter prompt, or free GPU memory");   // #2143: refused before the old tmp is touched
             if (_loraTmp != 0) CudaDriverApi.cuMemFree_v2(_loraTmp);
             _loraTmp = 0; _loraTmpBytes = 0;   // freed: nothing may use the old pointer even if the allocation below fails
             DeviceAllocEpoch++;                // a graph captured ahead baked the old tmp pointer

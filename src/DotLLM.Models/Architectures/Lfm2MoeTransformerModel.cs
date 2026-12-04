@@ -325,8 +325,6 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
                 throw new ArgumentOutOfRangeException(nameof(positions), $"Position {positions[i]} at index {i} exceeds max sequence length {Config.MaxSequenceLength}.");
 
         if (adapter is not null) Lfm2Lora.Validate(adapter, Config);
-        var prevAdapter = _activeAdapter;
-        _activeAdapter = adapter;
         // #1786: an uncached forward on the model-owned conv state that starts at position 0 is a new sequence: drop the
         // previous prompt's short-conv history first. A caller-threaded state is never touched.
         if (kvCache is null && state is null && positions[0] == 0)
@@ -339,6 +337,9 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
             if (LoraOwnership.Bind(boundState, adapter, continuing, hasHistory: true, "LFM2 conv state")) boundState.Reset();
             LoraOwnership.Bind(boundState, adapter, false, false, "LFM2 conv state");
         }
+        // The adapter becomes active only after the ownership binds succeeded: a refused bind leaves no stale active adapter behind.
+        var prevAdapter = _activeAdapter;
+        _activeAdapter = adapter;
         var prevState = _activeState;
         _activeState = boundState;
         try

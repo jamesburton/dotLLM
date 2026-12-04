@@ -53,7 +53,8 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
     /// <inheritdoc/>
     /// <remarks>
     /// Whole-adapter admission before any device work or state change: every entry must be a site this model applies (<see cref="Lfm2Lora.Validate"/>: layer kind, shape; routed experts
-    /// refused until their hook lands), the rank must fit the Vulkan delta kernel, and the sites must fit the delta kernels' descriptor caches. Cached per adapter instance.
+    /// refused until their hook lands), and the sites must fit the delta kernels' descriptor caches. Any rank (#2143: the delta kernel has no rank limit; the device memory of
+    /// the factors and the stage-1 tmp is admitted when they are staged). Cached per adapter instance.
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
@@ -62,9 +63,6 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
         foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it
             if (!IsVulkanLoraSiteName(proj))
                 throw new LoraNotSupportedException($"LoRA '{adapter.Name}': site '{proj}' passed LFM2 validation but is not a declared VulkanLfm2MoeTransformerModel site; refused rather than skipped.");
-        if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
-            throw new LoraNotSupportedException(
-                $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan delta-kernel limit of {LoraDeltaGemvFusedF32Kernel.MaxRank} on VulkanLfm2MoeTransformerModel. Run it on CPU, or re-export at a lower rank.");
         int sites = 0;
         foreach (var _ in adapter.EnumerateWeights()!) sites++;
         if (sites > DescriptorSetCache.Capacity)

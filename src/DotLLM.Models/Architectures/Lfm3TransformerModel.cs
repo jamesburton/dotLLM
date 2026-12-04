@@ -66,12 +66,20 @@ public sealed unsafe class Lfm3TransformerModel : IModel
     public bool SupportsRuntimeLora => true;
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// The result is cached per adapter instance AND its entry count, so an adapter that gained entries (<c>LoraAdapter.AddLayerWeights</c>) after it was admitted is
+    /// validated again instead of running its new, unchecked sites.
+    /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        if (ReferenceEquals(adapter, _loraValidated)) return;
+        int entries = adapter.EnumerateWeights()?.Count() ?? -1;
+        if (ReferenceEquals(adapter, _loraValidated) && entries == _loraValidatedEntries) return;
         Lfm3LoraSites.Validate(adapter, nameof(Lfm3TransformerModel), Config);
         _loraValidated = adapter;
+        _loraValidatedEntries = entries;
     }
+
+    private int _loraValidatedEntries = -1;
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)

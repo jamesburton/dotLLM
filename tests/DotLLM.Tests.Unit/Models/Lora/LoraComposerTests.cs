@@ -99,6 +99,17 @@ public sealed unsafe class LoraComposerTests
         finally { NativeMemory.AlignedFree(x); NativeMemory.AlignedFree(y1); NativeMemory.AlignedFree(yc); }
     }
 
+    /// <summary>#2143: no default composite-rank cap (it used to mirror the CUDA 256-column scratch, which now grows with the adapter): two rank-200 adapters compose to rank 400.</summary>
+    [Fact]
+    public void Default_Has_No_Rank_Cap_Above_256()
+    {
+        var cfg = Cfg(16, 1, 16);
+        using var a = MakeAdapter("a", 200, 200f, 16, 16, 1);
+        using var b = MakeAdapter("b", 200, 200f, 16, 16, 2);
+        using var comp = LoraComposer.Compose(new (ILoraAdapter, float)[] { (a, 1f), (b, 1f) }, cfg);
+        Assert.Equal(400, comp.Rank);
+    }
+
     [Fact]
     public void Rank_Cap_Exceeded_Throws()
     {

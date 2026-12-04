@@ -233,7 +233,7 @@ public sealed unsafe class CudaF32DenseLoraTests
         Parity(n, rank: 5, alpha: 12f);
     }
 
-    /// <summary>Any rank: 40 is above the Vulkan fused cap (32); 300 is above the CUDA F16-activation cap (256).</summary>
+    /// <summary>Any rank: 40 is above the former Vulkan fused cap (32); 300 is above the former CUDA F16-activation cap (256). Both caps are gone (#2143).</summary>
     [SkippableTheory]
     [InlineData("gemma2", 40)]
     [InlineData("olmo2", 300)]
