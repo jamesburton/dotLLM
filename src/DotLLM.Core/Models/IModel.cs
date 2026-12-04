@@ -584,6 +584,13 @@ public interface IModel : IDisposable
     bool SupportsMtp => false;
 
     /// <summary>
+    /// Why this model must not verify drafted tokens (draft models and prompt lookup), or <see langword="null"/> (the default)
+    /// when it may. A model that can return every verify row can still refuse, for example when those rows differ enough from
+    /// one-token decode that greedy output would change (#2085). The reason is shown to the user.
+    /// </summary>
+    string? SpeculationBlocker => null;
+
+    /// <summary>
     /// Longest <c>tokenIds</c> length for which <c>Forward</c> returns a logit row per input
     /// position rather than the last position's row alone. <see cref="int.MaxValue"/> (the default)
     /// means the documented <c>[seq, vocab]</c> contract always holds.
