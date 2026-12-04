@@ -34,6 +34,20 @@ internal static class IqLoraFixture
         return path;
     }
 
+    /// <summary>
+    /// Writes the F32 twin of <see cref="Write"/>'s model to <paramref name="path"/> (once): the same IQ4_NL weights dequantized exactly. The CPU model on it is the
+    /// oracle of the CUDA high-precision forward (F32 activations over dequantized IQ weights), free of the CPU IQ kernels' 8-bit activation quantization.
+    /// </summary>
+    public static string WriteF32Twin(string path)
+    {
+        if (!File.Exists(path))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllBytes(path, SyntheticDenseGguf.Build("llama", seed: 2143, projections: QuantizationType.IQ4_NL, dequantizeProjections: true));
+        }
+        return path;
+    }
+
     /// <summary>(input, output) dims of <paramref name="site"/> in the synthetic model.</summary>
     public static (int In, int Out) Dims(string site) => site switch
     {

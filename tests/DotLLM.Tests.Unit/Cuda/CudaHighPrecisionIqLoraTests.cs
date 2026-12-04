@@ -12,7 +12,7 @@ namespace DotLLM.Tests.Unit.Cuda;
 
 /// <summary>
 /// #2143: the CUDA uncached high-precision (IQ-quant) forward applies a runtime LoRA. Tiny dense IQ4_NL llama GGUF (<see cref="Fx"/>), no KV cache (the
-/// route the high-precision forward serves), an adapter on all seven sites of every layer. The CPU <see cref="TransformerModel"/> with the same adapter is the
+/// route the high-precision forward serves), an adapter on all seven sites of every layer. The CPU <see cref="TransformerModel"/> on the F32 twin of the GGUF (the same weights dequantized: F32 throughout, like the high-precision forward) with the same adapter is the
 /// oracle, within <see cref="Fx.ParityTolerance"/> (provisional: the CUDA factors are F16). A counter proves the high-precision path ran and applied the delta
 /// at every site; the mutants (skip o_proj, skip down_proj, scale dropped, applied twice) must each break the parity (the CPU suite's
 /// <c>IqLoraFixtureTests</c> shows the fixture can tell them apart); a weight-0 <see cref="ScaledLoraAdapter"/> is bit-identical to the base forward; adapter
@@ -67,7 +67,9 @@ public sealed unsafe class CudaHighPrecisionIqLoraTests : IDisposable
 
         var (gguf, config) = Fx.Open(Fx.Write(Path.Combine(_dir, "iq.gguf")));
         using var _g = gguf;
-        using var cpu = TransformerModel.LoadFromGguf(gguf, config, ThreadingConfig.SingleThreaded);
+        var (twin, twinConfig) = Fx.Open(Fx.WriteF32Twin(Path.Combine(_dir, "iq-f32.gguf")));   // the oracle: the same weights dequantized, F32 throughout
+        using var _t = twin;
+        using var cpu = TransformerModel.LoadFromGguf(twin, twinConfig, ThreadingConfig.SingleThreaded);
         CudaTransformerModel.EnableHighPrecisionIQuants = true;   // the env-gated IQ-quant route (DOTLLM_ENABLE_HIGH_PRECISION_IQUANTS=1)
         using var gpu = CudaTransformerModel.LoadFromGguf(gguf, config, 0, ptx);
 
@@ -114,7 +116,9 @@ public sealed unsafe class CudaHighPrecisionIqLoraTests : IDisposable
 
         var (gguf, config) = Fx.Open(Fx.Write(Path.Combine(_dir, "iq.gguf")));
         using var _g = gguf;
-        using var cpu = TransformerModel.LoadFromGguf(gguf, config, ThreadingConfig.SingleThreaded);
+        var (twin, twinConfig) = Fx.Open(Fx.WriteF32Twin(Path.Combine(_dir, "iq-f32.gguf")));   // the oracle: the same weights dequantized, F32 throughout
+        using var _t = twin;
+        using var cpu = TransformerModel.LoadFromGguf(twin, twinConfig, ThreadingConfig.SingleThreaded);
         CudaTransformerModel.EnableHighPrecisionIQuants = true;
         using var gpu = CudaTransformerModel.LoadFromGguf(gguf, config, 0, ptx);
         using var a = Fx.Adapter(seed: 7, name: "a");

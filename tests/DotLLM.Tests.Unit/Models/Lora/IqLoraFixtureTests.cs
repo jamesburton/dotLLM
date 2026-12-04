@@ -21,6 +21,9 @@ public sealed class IqLoraFixtureTests : IDisposable
         try { Directory.Delete(_dir, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 
+    private readonly Xunit.Abstractions.ITestOutputHelper _out;
+    public IqLoraFixtureTests(Xunit.Abstractions.ITestOutputHelper output) => _out = output;
+
     [Fact]
     public void TheIqFixture_IsIq4Nl_AndEveryCudaMutant_MovesTheCpuReference_BeyondTheParityTolerance()
     {
@@ -28,8 +31,17 @@ public sealed class IqLoraFixtureTests : IDisposable
         using var _g = gguf;
         foreach (string t in new[] { "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down" })
             Assert.Equal(QuantizationType.IQ4_NL, gguf.TensorsByName[$"blk.0.{t}.weight"].QuantizationType);
+        using var iqModel = TransformerModel.LoadFromGguf(gguf, config, ThreadingConfig.SingleThreaded);
 
-        using var model = TransformerModel.LoadFromGguf(gguf, config, ThreadingConfig.SingleThreaded);
+        // The oracle is the F32 twin (same weights, dequantized): the CUDA high-precision forward runs F32 activations, while the CPU IQ4_NL kernels may
+        // quantize activations to 8 bits. Measured here so the CUDA test's tolerance is not spent on the oracle's own error.
+        var (twin, twinConfig) = Fx.Open(Fx.WriteF32Twin(Path.Combine(_dir, "iq-f32.gguf")));
+        using var _t = twin;
+        Assert.Equal(QuantizationType.F32, twin.TensorsByName["blk.0.attn_q.weight"].QuantizationType);
+        using var model = TransformerModel.LoadFromGguf(twin, twinConfig, ThreadingConfig.SingleThreaded);
+        float twinGap = Fx.MaxDiff(Fx.Cpu(iqModel, null), Fx.Cpu(model, null));
+        _out.WriteLine($"CPU IQ4_NL kernels vs the F32 twin, base logits: max |diff| {twinGap:E3}");
+        Assert.True(twinGap < 0.5f, $"the twin must be the same model (an unrelated model differs by O(1)): {twinGap}");
         using var adapter = Fx.Adapter(seed: 7);
         float[] baseline = Fx.Cpu(model, null);
         float[] adapted = Fx.Cpu(model, adapter);

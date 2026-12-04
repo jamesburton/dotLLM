@@ -44,6 +44,8 @@ public sealed class LoraLeaseHttpTests : IAsyncLifetime
         public readonly ManualResetEventSlim Gate = new(false);
         public volatile bool FailWhenReleased;
         public int Disposals;
+        /// <summary>Reads of the factors after the adapter was disposed: a request whose lease was released before its last forward ran into one.</summary>
+        public int UsedAfterDisposal;
         public void Arm() { Entered.Reset(); Gate.Reset(); Volatile.Write(ref _armed, 1); }
         public string Name => _inner.Name;
         public int Rank => _inner.Rank;
@@ -59,7 +61,8 @@ public sealed class LoraLeaseHttpTests : IAsyncLifetime
                 if (!Gate.Wait(Wait)) throw new TimeoutException("the test never opened the gate");
                 if (FailWhenReleased) throw new InvalidOperationException("injected forward failure");
             }
-            return _inner.GetLayerWeights(layerIndex, projName, region);   // throws once disposed: the request must never get here after a disposal
+            try { return _inner.GetLayerWeights(layerIndex, projName, region); }   // throws once disposed: the request must never get here after a disposal
+            catch (ObjectDisposedException) { Interlocked.Increment(ref UsedAfterDisposal); throw; }
         }
         public void Dispose() { Interlocked.Increment(ref Disposals); _inner.Dispose(); }
     }
@@ -108,6 +111,7 @@ public sealed class LoraLeaseHttpTests : IAsyncLifetime
         var (status, text) = await inFlight;
         Assert.True(status == 200, $"the in-flight request must complete with its adapter, got {status}: {text}");
         Eventually(() => Volatile.Read(ref adapter.Disposals) == 1, "the adapter was not disposed after the last lease was released");
+        Assert.Equal(0, adapter.UsedAfterDisposal);                                  // a streamed 200 sends its headers early: this is what shows no forward lost it
         registry.Dispose();
         Assert.Equal(1, adapter.Disposals);                                          // exactly once
     }
@@ -127,6 +131,7 @@ public sealed class LoraLeaseHttpTests : IAsyncLifetime
         Eventually(() => registry.LeaseCount("a") == 0, "a failed request kept its lease");
         registry.Unload("a");
         Assert.Equal(1, adapter.Disposals);                                          // nothing held it any more: disposed at once
+        Assert.Equal(0, adapter.UsedAfterDisposal);
     }
 
     [Fact]
@@ -143,11 +148,12 @@ public sealed class LoraLeaseHttpTests : IAsyncLifetime
         Assert.True(adapter.Entered.Wait(Wait));
         Assert.Equal(1, registry.LeaseCount("a"));
 
-        cts.Cancel();                                                                // the client goes away mid-request
+        registry.Unload("a");                                                        // unloaded while the request is in its forward ...
+        cts.Cancel();                                                                // ... and then the client goes away
         try { using var _ = await send; } catch (OperationCanceledException) { } catch (HttpRequestException) { }
+        Assert.Equal(0, adapter.Disposals);                                          // the request is still in its forward: its lease holds
         adapter.Gate.Set();
-        Eventually(() => registry.LeaseCount("a") == 0, "a disconnected request kept its lease");
-        registry.Unload("a");
-        Assert.Equal(1, adapter.Disposals);
+        Eventually(() => Volatile.Read(ref adapter.Disposals) == 1, "a disconnected request never released its lease");
+        Assert.Equal(0, adapter.UsedAfterDisposal);                                  // released only after its last forward, not on the cancel
     }
 }
