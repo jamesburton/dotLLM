@@ -45,6 +45,9 @@ public sealed unsafe class CudaLoraWeights : IDisposable
     /// </summary>
     public float Scale { get; }
 
+    /// <summary>Number of (layer, projection) sites staged on the device.</summary>
+    public int SiteCount => _buffers.Count;
+
     private CudaLoraWeights(
         ILoraAdapter source,
         int rank,
@@ -99,12 +102,14 @@ public sealed unsafe class CudaLoraWeights : IDisposable
     /// <param name="cfg">Model configuration; used to iterate layer indices.</param>
     /// <param name="kernels">CUDA kernel launcher (provides F32→F16 conversion).</param>
     /// <param name="stream">CUDA stream on which all uploads and conversions are queued.</param>
+    /// <param name="include">Optional site filter: a projection name it rejects is not staged (an MLA model stages its attention sites once, in <see cref="CudaMlaLoraHook"/>).</param>
     /// <returns>A new <see cref="CudaLoraWeights"/> owning all device allocations.</returns>
     public static CudaLoraWeights Stage(
         ILoraAdapter adapter,
         ModelConfig cfg,
         CudaKernels kernels,
-        nint stream)
+        nint stream,
+        Func<string, bool>? include = null)
     {
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaLoraWeights));   // #2171
         int rank = adapter.Rank;
@@ -122,6 +127,7 @@ public sealed unsafe class CudaLoraWeights : IDisposable
             {
                 foreach (string proj in ProjNames)
                 {
+                    if (include is not null && !include(proj)) continue;
                     LoraLayerWeights? maybeW = adapter.GetLayerWeights(layer, proj);
                     if (maybeW is not { } w)
                         continue;

@@ -27,8 +27,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// False (an adapter is REFUSED, never silently dropped, #2108) only for the Gemma 4 / DiffusionGemma forward, which has no LoRA hook. The dedicated F32 dense
     /// forward (the Gemma family and the other models <see cref="UsesF32DenseForward"/> routes there: Granite with non-foldable scalars, OLMo 2, SmolLM3) applies the
     /// adapter after q/k/v/o and the dense gate/up/down GEMMs through the fused F16-factor kernel (#2160, <c>CudaTransformerModel.LoraF32.cs</c>). Everything else applies the adapter after
-    /// q/k/v/o and the dense gate/up/down GEMMs, and <see cref="RequireAdapterAcceptable"/> refuses, per site, the entries that have no hook (MLA attention, routed-expert
-    /// MoE FFN, any other projection name); an attention-only adapter on a MoE model is applied. A model that is not yet constructed (reflection) reports the class-level capability.
+    /// q/k/v/o and the dense gate/up/down GEMMs, and <see cref="RequireAdapterAcceptable"/> refuses, per site, the entries that have no hook (an MLA attention entry the layer lacks or whose shape mismatches, routed-expert
+    /// MoE FFN, any other projection name); MLA attention applies q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o (#2143); an attention-only adapter on a MoE model is applied. A model that is not yet constructed (reflection) reports the class-level capability.
     /// </summary>
     public bool SupportsRuntimeLora => _weights is null || !_isGemma4;
 
@@ -64,7 +64,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 else if (proj.StartsWith("mlp.shared_experts.", StringComparison.Ordinal)) spellings.Add((layer, proj[(proj.LastIndexOf('.') + 1)..], true));
                 string? why = proj switch
                 {
-                    "q_proj" or "k_proj" or "v_proj" or "o_proj" => mla ? "MLA attention has no LoRA hook on CUDA" : null,
+                    _ when mla && IsMlaAttentionProj(proj) => MlaSiteRefusal(layer, proj, w.InputDim, w.OutputDim),   // #2143: q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o are applied, per-site checked
+                    "q_proj" or "k_proj" or "v_proj" or "o_proj" => null,
                     "gate_proj" or "up_proj" or "down_proj" => moe is not null && (uint)layer < (uint)moe.Length && moe[layer] is not null
                         ? "this is a MoE layer: its dense FFN has no site, the routed experts are adapted as mlp.experts.{j}.*" : null,
                     _ => MoeSiteRefusal(layer, proj, w),
@@ -1670,6 +1671,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         }
 
         var residualModifier = ResidualModifier;
+        CudaMlaLoraHook? mlaLora = isMla && _currentAdapter is { } mlaAdapter ? GetMlaLoraHook(mlaAdapter) : null;   // #2143
         for (int layer = 0; layer < numLayers; layer++)
         {
             ref readonly var lw = ref _weights.Layers[layer];
@@ -1698,6 +1700,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 float scale = 1.0f / MathF.Sqrt(mlaLayer.QkNopeHeadDim + mlaLayer.QkRopeHeadDim);
                 scale *= Config.MlaConfig!.ComputeYarnSoftmaxScaleMultiplier();
                 _mlaScratchF16!.EnsureCapacity(seqLen, in mlaLayer);
+                if (mlaLora is not null) mlaLora.Layer = layer;
                 CudaMlaAttention.ForwardF16(
                     hiddenF16: _state.Residual,
                     outputF16: _state.NormOutput,
@@ -1713,7 +1716,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                     scratch: _mlaScratchF16,
                     cublasHandle: cublasH,
                     kernels: _kernels,
-                    stream: s);
+                    stream: s,
+                    lora: mlaLora);
                 _mlaKvCache!.Advance(layer, seqLen);
                 MarkProfile(ProfileCategory.QkvProj);
                 MarkProfile(ProfileCategory.RopeAndExtras);
@@ -2577,7 +2581,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 if (!ReferenceEquals(_cudaLora?.Source, r.Adapter))
                 {
                     _cudaLora?.Dispose();
-                    _cudaLora = CudaLoraWeights.Stage(r.Adapter!, Config, _kernels, _stream.Handle);
+                    _cudaLora = StageDenseLora(r.Adapter!);
                 }
                 _currentAdapter = r.Adapter;
                 _moeLora = StageMoeLora(r.Adapter!);
@@ -2626,7 +2630,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         else if (!ReferenceEquals(_cudaLora?.Source, adapter))
         {
             _cudaLora?.Dispose();
-            _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle);
+            _cudaLora = StageDenseLora(adapter);
         }
 
         _currentAdapter = adapter;
@@ -5574,6 +5578,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         DisposeStepGraph();          // the exec first: it was captured against the scratch below
         _denseDecodeV2.Dispose();
         _cudaLora?.Dispose();
+        DisposeMlaLora();
         DisposeF32DenseLora();
         foreach (var (_, h) in _moeLoraCache) h?.Dispose();
         _moeLoraCache.Clear();
