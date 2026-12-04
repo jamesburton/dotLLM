@@ -8538,8 +8538,13 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// Test seam (#2143): disposes and drops every generic-MoE MMVQ kernel, as on a model loaded with <c>DOTLLM_VK_MOE_MMVQ=0</c> or whose MMVQ blobs failed to build
     /// (the banks stay packed: the loader keeps IQ-family banks packed on any integer-dot device). Lets a test separate "MMVQ unavailable" from the perf switch.
     /// </summary>
-    internal void DropGenericMoeMmvqKernelsForTest()
+    internal void DropGenericMoeMmvqKernelsForTest(bool alsoLegacy4BitScalar = false)
     {
+        if (alsoLegacy4BitScalar)   // the position of a bank with no scalar kernel at all (codebook IQ, Q3_K, Q2_0), emulated on Q4_0 / Q4_1
+        {
+            _moeIndexedMatmulQ4_0?.Dispose(); _moeIndexedMatmulQ4_0 = null;
+            _moeIndexedMatmulQ4_1?.Dispose(); _moeIndexedMatmulQ4_1 = null;
+        }
         _gmMmvqQ4K?.Dispose(); _gmMmvqQ4K = null;
         _gmMmvqQ5K?.Dispose(); _gmMmvqQ5K = null;
         _gmMmvqQ6K?.Dispose(); _gmMmvqQ6K = null;
@@ -8549,6 +8554,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         foreach (var k in _gmMmvqIq.Values) k.Dispose();
         _gmMmvqIq.Clear();
     }
+
+    /// <summary>Test seam (#2143): the on-device type of layer <paramref name="layer"/>'s routed gate bank (null for a non-MoE layer), e.g. to tell a packed F16 bank from one the loader widened.</summary>
+    internal QuantizationType? RoutedBankDeviceQuantTypeForTest(int layer) => _weights.Layers[layer].Moe?.W1DeviceQuantType;
 
     /// <summary>Why <see cref="RecordMoeIndexedMatmul"/> has no kernel for a <paramref name="qt"/> bank with contraction <paramref name="k"/>: the two conditions differ (#2143).</summary>
     private string NoScalarIndexedKernelReason(QuantizationType qt, int k)
