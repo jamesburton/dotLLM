@@ -29,6 +29,15 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
     /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    /// <remarks>Every site and shape is validated up front (#2143), so a scheduler or server refuses an unappliable adapter at admission instead of failing the batch it joins.</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        try { Lfm2Lora.Validate(adapter, Config); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException and not LoraNotSupportedException)
+        { throw new LoraNotSupportedException(ex.Message); }
+    }
+
     private readonly GgufFile? _gguf;
     private readonly Lfm2Layer[] _layers;
     private readonly float[] _outputNormWeight;

@@ -732,6 +732,14 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         if (promptTokens.Length != positions.Length)
             throw new ArgumentException("promptTokens and positions length mismatch.", nameof(positions));
 
+        // Validate the adapter BEFORE touching the store: a refused adapter must leave the store exactly as it was
+        // (BeginPrefill resets it, so validating after would wipe a previously valid prompt KV on a refusal).
+        if (adapter is not null)
+        {
+            ValidateAdapterForModel(adapter);
+            LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(adapter));
+        }
+
         int p = promptTokens.Length;
         int numLayers = Config.NumLayers;
         // Per-layer KV block width (nKvHead*headDim) — differs for sliding vs global layers.
@@ -744,11 +752,6 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         // causal prefix, so the region-embed and region scalar deltas are inert exactly as the
         // unified path's prompt rows). RunGemma4Layer captures K/V per layer while _pkvPhase is
         // Prefill. No SC on the prompt (the generator clears SC before prefill). No KV-cache.
-        if (adapter is not null)
-        {
-            ValidateAdapterForModel(adapter);
-            LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(adapter));
-        }
         _pkvStore = store;
         _pkvPromptLen = p;
         _pkvPhase = DiffusionKvPhase.Prefill;
@@ -4300,6 +4303,11 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                     $"LoRA adapter '{adapter.Name}': {nameof(TransformerModel)} has no apply site for these adapter sites: {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")} "
                     + "(other targets are not adapted). The adapter is refused rather than partly applied.");
         }
+        // Shapes too: the server resolves the adapter before it binds the model, so a model swap in between can hand this model an adapter that was validated for another
+        // one. The scheduler admits at Submit through this hook, so such an adapter is refused there, not inside a batch it would fail together with its co-batched requests (#2135).
+        if (!adapter.IsCompatible(Config))
+            throw new LoraNotSupportedException(
+                $"LoRA adapter '{adapter.Name}' does not fit this model (layer count, hidden size or per-projection dimensions differ): it was loaded for another model.");
         EnsureDoraScales(adapter);   // #2171: the DoRA row-norm pass runs at ADMISSION (server startup, /v1/lora/load, CLI --lora), not in the first request
         _sitesValidated = adapter;
     }
