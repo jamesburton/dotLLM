@@ -194,9 +194,12 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         // the floor (asserted); the looped layer's single attention sites do not (measured), and run together in SixteenBitArms_OneLayerAllSites_BothTmpModes_MatchTheMergedWeights.
         foreach (var act in new[] { Inkling2ActFormat.F16, Inkling2ActFormat.Bf16 })
         {
+            // BF16 (floor 1e-2): the layer-0 sink and router and the layer-1 q / k / k_conv deltas move their layer by under 3x the floor (measured 0.009-0.024), and the layer-1 v
+            // delta sits on a top-k near tie that BF16 rounding flips (selections differ): those run on F16 only.
+            bool bf = act == Inkling2ActFormat.Bf16;
             foreach (var c in SiteLayerCases())
-                if ((int)c[0] == 0) yield return [c[0], c[1], act];
-            foreach (string s in new[] { "q_proj", "k_proj", "v_proj", "k_conv_proj", "v_conv_proj" }) yield return [1, s, act];
+                if ((int)c[0] == 0 && !(bf && (string)c[1] is "attn_sink_proj" or "mlp.gate")) yield return [c[0], c[1], act];
+            foreach (string s in bf ? new[] { "v_conv_proj" } : new[] { "q_proj", "k_proj", "v_proj", "k_conv_proj", "v_conv_proj" }) yield return [1, s, act];
             foreach (string s in new[] { "experts:gate_proj", "experts:up_proj", "experts:down_proj", "mlp.gate", "controllers:*" }) yield return [3, s, act];
         }
     }
@@ -256,7 +259,7 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     /// The last visit of a looped layer (pass 1) is downstream of the first: the hook-vs-merged drift of the first visit and the layers in between is carried into it, so its floor is
     /// a multiple of the first-visit floor (measured, see the PR body). Checking it catches a delta dropped on a later pass, which the first visit cannot see.
     /// </summary>
-    private const float LastVisitFloorFactor = 4f;
+    private const float LastVisitFloorFactor = 4f, LastVisitFrac = 0.005f;
 
     /// <summary>The trace of layer <paramref name="layer"/>'s last visit (pass 1 for the looped layers).</summary>
     private static string LastTraceOf(int layer) =>
@@ -287,11 +290,11 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         string lastName = LastTraceOf(layer);
         int last = Enumerable.Range(0, b.Traces.Count).Last(i => b.Traces[i].Name == lastName);
         double lastEffect = 0, lastErr = 0, lastBound = double.PositiveInfinity;
-        if (last > first)
+        if (last > first && act == Inkling2ActFormat.F32)   // the 16-bit arms flip top-k near ties by pass 1 (measured); the pass wiring is the same C# on every arm
         {
             lastEffect = RelL2(o.Traces[last].Data, b.Traces[last].Data);
             lastErr = RelL2(h.Traces[last].Data, o.Traces[last].Data);
-            lastBound = LastVisitFloorFactor * TraceFloor(act) + TraceFrac * lastEffect;
+            lastBound = LastVisitFloorFactor * TraceFloor(act) + LastVisitFrac * lastEffect;   // measured F32 last-visit errors: 1.8e-4 .. 2.4e-3, none proportional to the effect
         }
         return new TraceVerdict(name, FirstTraceOf(layer, controllers), early, same, slot, effect, err, TraceFloor(act) + TraceFrac * effect, lastName, lastEffect, lastErr, lastBound);
     }
@@ -335,7 +338,8 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         ["SkipSite", "attn_sink_proj", "attn_sink_proj"], ["SkipSite", "rel_proj", "rel_proj"], ["SkipSite", "k_conv_proj", "k_conv_proj"], ["SkipSite", "v_conv_proj", "v_conv_proj"],
         ["SkipSite", "mlp.gate", "mlp.gate"], ["SkipSite", "mlp.experts.*.gate_proj", "experts:gate_proj"], ["SkipSite", "mlp.experts.*.up_proj", "experts:up_proj"],
         ["SkipSite", "mlp.experts.*.down_proj", "experts:down_proj"], ["SkipSite", "controllers.*", "controllers:attn"],
-        ["WrongLayer", null!, "q_proj"], ["Pass0Only", null!, "controllers:mlp"], ["Pass0Only", null!, "q_proj"], ["Pass0Only", null!, "experts:down_proj"],
+        ["WrongLayer", null!, "q_proj"], ["Pass0Only", null!, "controllers:mlp"], ["Pass0Only", null!, "q_proj"], ["Pass0Only", null!, "v_proj"], ["Pass0Only", null!, "o_proj"],
+        ["Pass0Only", null!, "experts:down_proj"], ["Pass0Only", null!, "experts:gate_proj"],
         ["SwapGateUp", null!, "experts:gate_proj"],
         // shader placement (spec-constant mutants of the expert LoRA kernels): every expert scale is 0.5 or 1, so a delta on the wrong side of it, or outside the routing weight, moves
         ["DeltaBeforeExpertScale", null!, "experts:gate_proj"], ["DeltaBeforeExpertScale", null!, "experts:up_proj"], ["DeltaBeforeExpertScale", null!, "experts:down_proj"],
@@ -352,7 +356,7 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         var v = MeasureTrace(fx, adapter, layer, site.StartsWith("controllers:", StringComparison.Ordinal), Inkling2ActFormat.F32,
             configure: m => { m.LoraMut = Enum.Parse<VulkanInkling2TransformerModel.LoraMutantVk>(mutantName); m.LoraMutSite = mutSite; });
         string? why = v.Failure(margin: 4);
-        _output.WriteLine($"{mutantName} {mutSite} on layer {layer} {site}: {why ?? "SURVIVED"} (err {v.Err:E2}, bound {v.Bound:E2}, {v.Err / v.Bound:F1}x)");
+        _output.WriteLine($"{mutantName} {mutSite} on layer {layer} {site}: {why ?? "SURVIVED"} (first visit err {v.Err:E2}, bound {v.Bound:E2}, {v.Err / v.Bound:F1}x; last visit err {v.LastErr:E2}, bound {v.LastBound:E2}, {v.LastErr / v.LastBound:F1}x)");
         Assert.True(why is not null, $"{mutantName} {mutSite} survived the per-site oracle: err {v.Err:E2} under 4x the bound {v.Bound:E2}");
     }
 
