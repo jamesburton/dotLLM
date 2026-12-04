@@ -91,14 +91,17 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
     }
 
     /// <summary>Compares the adapter's EFFECT (hook - base) on CUDA with the same effect on the CPU, so the base CPU-vs-CUDA F32/F16 drift cancels instead of loosening a bound.</summary>
-    private void AssertEffectClose(float[] cpuBase, float[] cpuHook, float[] cudaBase, float[] cudaHook, string what, float effect)
+    private void AssertEffectClose(float[] cpuBase, float[] cpuHook, float[] cudaBase, float[] cudaHook, string what, float effect, float driftFactor = 0f)
     {
         Assert.Equal(cpuBase.Length, cudaBase.Length);
         float worst = 0;
         for (int i = 0; i < cpuBase.Length; i++)
             worst = MathF.Max(worst, MathF.Abs((cpuHook[i] - cpuBase[i]) - (cudaHook[i] - cudaBase[i])));
         _out.WriteLine($"{what}: base CPU-vs-CUDA drift {MaxDiff(cpuBase, cudaBase):E3}, effect {effect:E3}, worst effect mismatch {worst:E3}");
-        Assert.True(worst <= AbsTol + 0.05f * effect, $"{what}: the adapter's effect differs between CPU and CUDA by {worst:E3} (floor {AbsTol:E3} + 5% of the effect {effect:E3})");
+        // BitNet: the CPU runs the W2A8 tier (int8-quantised activations feed the ternary GEMMs) while CUDA runs F32 activations, so the base forwards differ by ~5e-2 (measured on the 3060) and the same
+        // activation quantisation re-digitises the adapter's delta on the CPU side: the effect mismatch scales with the measured base drift, hence the bound AbsTol + driftFactor x drift + 5% effect (as in the dense MoE suite).
+        float bound = AbsTol + driftFactor * MaxDiff(cpuBase, cudaBase) + 0.05f * effect;
+        Assert.True(worst <= bound, $"{what}: the adapter's effect differs between CPU and CUDA by {worst:E3} (bound {bound:E3} = {AbsTol:E3} + {driftFactor} x base drift + 5% of the effect {effect:E3})");
     }
 
     // ───────────────────────────── several shared experts (fused sites) ─────────────────────────────
@@ -246,6 +249,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
     {
         yield return [CudaMoeLoraHook.Mutant.WrongSharedSlice, Fx.FusedGate];
         yield return [CudaMoeLoraHook.Mutant.WrongSharedSlice, Fx.FusedUp];
+        yield return [CudaMoeLoraHook.Mutant.WrongSharedSlice, Fx.FusedDown];   // the DOWN input-column block of the wrong shared expert
         yield return [CudaMoeLoraHook.Mutant.WrongLayer, Fx.FusedGate];
         yield return [CudaMoeLoraHook.Mutant.WrongLayer, Fx.FusedDown];
         yield return [CudaMoeLoraHook.Mutant.SkipAll, Fx.FusedDown];
@@ -288,6 +292,10 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         Assert.Contains("mlp.shared_expert.up_proj", ex.Message);
         using var wrong = Fx.BuildAdapter("wrong", [(1, Fx.FusedGate)], 2, 4f, sharedExperts: 2);
         Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(wrong));
+        using var narrow = Fx.BuildAdapter("narrow", [(1, Fx.FusedDown)], 2, 4f, sharedExperts: 1);   // width sI on a 3 x sI layer
+        Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(narrow));
+        using var both = Fx.BuildAdapter("both", [(1, "mlp.shared_expert.up_proj"), (1, Fx.FusedUp)], 2, 4f, sharedExperts: 1);   // both spellings of one projection (also refused by the singular rule on a 3-expert layer)
+        Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(both));
     }
 
     // ───────────────────────────── BitNet I2_S MoE ─────────────────────────────
@@ -327,8 +335,6 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         finally { CudaMoeFfn.RoutingTap = null; }
     }
 
-    private const float BitNetTol = 8e-2f;   // the full-model I2_S parity tolerance of CudaTransformerModelBitNetMoeTests (reduction-order drift compounds)
-
     /// <summary>Router + experts on the BitNet MoE layer: the CUDA hook equals the CPU hook (validated against the independent reference by BitNetMoeLoraTests); the hook reached the layer.</summary>
     [SkippableTheory]
     [InlineData(true, false)]
@@ -338,7 +344,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         string path = BnPath(_scratch);
-        using var adapter = BN.MakeAdapter("bn", MultiSharedBitNetFixtureMarginTests.BitNetSites(router, experts), amp: 0.4f, routerAmp: MultiSharedBitNetFixtureMarginTests.BitNetRouterAmp, narrowToF16: true);
+        using var adapter = MultiSharedBitNetFixtureMarginTests.BitNetAdapter("bn", router, experts);
         var baseCpu = CpuBitNet(path, null);
         var cpu = CpuBitNet(path, adapter);
         long applied = 0;
@@ -349,7 +355,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         Assert.True(applied >= 1, "the CUDA hook never reached the BitNet MoE layer");
         Assert.Equal(0, SelectionDiffs(cpu.Sel, gpu.Sel, BN.MTopK));   // identical selections, asserted before the logits
         var gpuBase = GpuBitNet(path, ptx!, null);
-        AssertEffectClose(baseCpu.Logits, cpu.Logits, gpuBase.Logits, gpu.Logits, $"BitNet router={router} experts={experts}", effect);
+        AssertEffectClose(baseCpu.Logits, cpu.Logits, gpuBase.Logits, gpu.Logits, $"BitNet router={router} experts={experts}", effect, driftFactor: 1.5f);
         Assert.True(MaxDiff(gpuBase.Logits, gpu.Logits) > 0.25f * effect, "the CUDA adapter forward barely differs from the CUDA base forward");
     }
 
@@ -391,6 +397,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
         yield return [CudaMoeLoraHook.Mutant.WrongExpert, "experts"];
         yield return [CudaMoeLoraHook.Mutant.SkipAll, "experts"];
         yield return [CudaMoeLoraHook.Mutant.DropScale, "experts"];
+        yield return [CudaMoeLoraHook.Mutant.DeltaAfterActivation, "experts"];   // gate / up delta after relu²·GLU instead of on the projection outputs
         yield return [CudaMoeLoraHook.Mutant.RouterAfterTopk, "router"];
         yield return [CudaMoeLoraHook.Mutant.SkipRouting, "router"];
         yield return [CudaMoeLoraHook.Mutant.WrongLayer, "router"];
@@ -403,7 +410,7 @@ public sealed unsafe class CudaTransformerModelMoeMultiSharedBitNetLoraTests : I
     {
         Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
         string path = BnPath(_scratch);
-        using var adapter = BN.MakeAdapter("bn-mut", MultiSharedBitNetFixtureMarginTests.BitNetSites(what == "router", what == "experts"), amp: 0.5f, routerAmp: MultiSharedBitNetFixtureMarginTests.BitNetRouterAmp, narrowToF16: true);
+        using var adapter = MultiSharedBitNetFixtureMarginTests.BitNetAdapter("bn-mut", what == "router", what == "experts");
         var baseCpu = CpuBitNet(path, null);
         var cpu = CpuBitNet(path, adapter);
         var mutated = GpuBitNet(path, ptx!, adapter, mutant);

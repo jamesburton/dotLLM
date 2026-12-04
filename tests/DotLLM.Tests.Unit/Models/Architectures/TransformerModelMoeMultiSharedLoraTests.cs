@@ -239,10 +239,19 @@ public sealed unsafe class TransformerModelMoeMultiSharedLoraTests : IDisposable
             Assert.Contains(site, ex.Message);
         }
 
-        // a factor sized for 2 shared experts on a 3-expert layer fails the shape check before any compute
+        // a factor sized for 2 shared experts on a 3-expert layer is refused AT ADMISSION (a 400 lora_not_supported, never a mid-request failure)
         using var wrong = Adapter("wrong", [(1, Fx.FusedGate)], n: 2);
         Assert.False(wrong.IsCompatible(fx.Config));
-        Assert.ThrowsAny<Exception>(() => model.Forward(Tok, Pos, -1, null, wrong));
+        Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(wrong));
+        // a width-sI factor (the single fused expert's width) passes the config-level IsCompatible (the fused-total convention) but not the LOADED layer's 3 x sI: admission refuses it too
+        foreach (string site in new[] { Fx.FusedGate, Fx.FusedUp, Fx.FusedDown })
+        {
+            using var narrow = Adapter("narrow", [(1, site)], n: 1);
+            Assert.True(narrow.IsCompatible(fx.Config));
+            var nex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(narrow));
+            Assert.Contains(site, nex.Message);
+            Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(model, narrow));
+        }
 
         // and a model without any shared expert refuses the fused sites by name
         var none = Fx.Build(5, shared: false);
@@ -268,5 +277,29 @@ public sealed unsafe class TransformerModelMoeMultiSharedLoraTests : IDisposable
         Assert.True(fusedTotal.IsCompatible(cfg));
         using var wrong = Fx.BuildAdapter("wrong", [(1, Fx.FusedGate)], 2, 4f, sharedExperts: 3);
         Assert.False(wrong.IsCompatible(cfg));
+    }
+
+    /// <summary>On a one-shared-expert layer both spellings of the SAME projection (mlp.shared_expert.X and mlp.shared_experts.X) would stack two deltas on one weight: refused by name; either alone is admitted.</summary>
+    [Theory]
+    [InlineData("up_proj")]
+    [InlineData("gate_proj")]
+    [InlineData("down_proj")]
+    public void BothSpellingsOfTheSameSharedProjection_AreRefused(string kind)
+    {
+        var fx = Fx.Build(5, true, true, sharedExperts: 1);
+        string path = Path.Combine(_scratch, $"both-{kind}.safetensors"); fx.WriteTo(path);
+        using var sf = SafetensorsFile.Open(path);
+        using var model = TransformerModel.LoadFromSafetensors(sf, fx.Config);
+        string singular = $"mlp.shared_expert.{kind}", plural = $"mlp.shared_experts.{kind}";
+        using var one = Fx.BuildAdapter("one", [(1, singular)], 2, 4f);
+        model.RequireAdapterAcceptable(one);
+        using var other = Fx.BuildAdapter("other", [(1, plural)], 2, 4f, sharedExperts: 1);
+        model.RequireAdapterAcceptable(other);
+        using var both = Fx.BuildAdapter("both", [(1, singular), (1, plural)], 2, 4f, sharedExperts: 1);
+        var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(both));
+        Assert.Contains(singular, ex.Message); Assert.Contains(plural, ex.Message);
+        // different layers are different weights: both spellings on different layers are fine
+        using var apart = Fx.BuildAdapter("apart", [(1, singular), (2, plural)], 2, 4f, sharedExperts: 1);
+        model.RequireAdapterAcceptable(apart);
     }
 }

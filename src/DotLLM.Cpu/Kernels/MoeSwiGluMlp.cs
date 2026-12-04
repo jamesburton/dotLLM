@@ -717,10 +717,6 @@ public static unsafe partial class MoeSwiGluMlp
                 fixed (float* sdBatch = sharedDownBatchBuf)
                 fixed (float* sharedGatePtr = sharedExpertGate)
                 {
-                    float[]? sharedSiluAll = sharedLora && loraAdapter is not null && numSharedExperts > 1 && loraLayer >= 0
-                        && loraAdapter.GetLayerWeights(loraLayer, SharedExpertsDownSite) is not null
-                        ? ArrayPool<float>.Shared.Rent((int)((long)seqLen * numSharedExperts * sharedIntermediateSize)) : null;
-                    try {
                     for (int k = 0; k < numSharedExperts; k++)
                     {
                         SharedProjection(sharedGateProj[k], sharedGateRaw, sharedGateRawQt, k, hiddenPtr, sgBatch,
@@ -762,10 +758,6 @@ public static unsafe partial class MoeSwiGluMlp
                         }
 
                         if (ActivationRangeProbe.On) ActivationRangeProbe.Record(loraLayer, "shexp_down_in", ssBatch, (long)seqLen * sharedIntermediateSize);
-                        if (sharedSiluAll is not null)   // keep expert k's activation as the [k*sI,(k+1)*sI) slice of the fused down projection's input row
-                            for (int t = 0; t < seqLen; t++)
-                                new ReadOnlySpan<float>(ssBatch + (long)t * sharedIntermediateSize, sharedIntermediateSize)
-                                    .CopyTo(sharedSiluAll.AsSpan((int)((long)t * numSharedExperts * sharedIntermediateSize + (long)k * sharedIntermediateSize), sharedIntermediateSize));
                         if (k == 0)
                         {
                             SharedProjection(sharedDownProj[k], sharedDownRaw, sharedDownRawQt, k, ssBatch, sdBatch,
@@ -775,6 +767,8 @@ public static unsafe partial class MoeSwiGluMlp
                                 ApplyLoraDelta(loraAdapter, loraLayer, SharedDownSite, ssBatch, sdBatch, seqLen, sharedIntermediateSize, hiddenSize);
                                 ApplyLoraDelta(loraAdapter, loraLayer, SharedExpertsDownSite, ssBatch, sdBatch, seqLen, sharedIntermediateSize, hiddenSize);
                             }
+                            else if (sharedLora && loraAdapter is not null)   // #2143: expert 0's input-column block of the fused down factor
+                                ApplyLoraDeltaInputSlice(loraAdapter, loraLayer, SharedExpertsDownSite, ssBatch, sdBatch, seqLen, numSharedExperts * sharedIntermediateSize, k * sharedIntermediateSize, sharedIntermediateSize, hiddenSize);
                         }
                         else
                         {
@@ -785,6 +779,8 @@ public static unsafe partial class MoeSwiGluMlp
                                 {
                                     SharedProjection(sharedDownProj[k], sharedDownRaw, sharedDownRawQt, k, ssBatch, tmpPtr,
                                         hiddenSize, sharedIntermediateSize, seqLen, threadPool, packedLegacyExperts, sharedDownScale);
+                                    if (sharedLora && loraAdapter is not null)   // #2143: expert k's input-column block of the fused down factor, on its own down output
+                                        ApplyLoraDeltaInputSlice(loraAdapter, loraLayer, SharedExpertsDownSite, ssBatch, tmpPtr, seqLen, numSharedExperts * sharedIntermediateSize, k * sharedIntermediateSize, sharedIntermediateSize, hiddenSize);
                                 }
                                 TensorPrimitives.Add(
                                     new ReadOnlySpan<float>(sdBatch, seqLen * hiddenSize),
@@ -796,13 +792,6 @@ public static unsafe partial class MoeSwiGluMlp
                                 ArrayPool<float>.Shared.Return(tmp);
                             }
                         }
-                    }
-
-                    if (sharedSiluAll is not null)
-                    {
-                        // #2143: the fused shared-experts down_proj acts on the CONCATENATED activations [s_0 | s_1 | ...]; its delta joins the summed shared output, before the sigmoid gate.
-                        fixed (float* allPtr = sharedSiluAll)
-                            ApplyLoraDelta(loraAdapter, loraLayer, SharedExpertsDownSite, allPtr, sdBatch, seqLen, numSharedExperts * sharedIntermediateSize, hiddenSize);
                     }
 
                     // #2131: the shared-expert gate vector's LoRA delta (hidden -> 1) joins the gate LOGIT, before the sigmoid.
@@ -829,8 +818,7 @@ public static unsafe partial class MoeSwiGluMlp
                         sharedScaleBuf![t] = scale;
                     }
                     if (gateDeltaBuf is not null) ArrayPool<float>.Shared.Return(gateDeltaBuf);
-                    } finally { if (sharedSiluAll is not null) ArrayPool<float>.Shared.Return(sharedSiluAll); }
-                }
+                                    }
             }
 
             CpuStageProf.E(14, _ps);
@@ -1602,6 +1590,34 @@ public static unsafe partial class MoeSwiGluMlp
         byte* aSlice = (byte*)w.AHandle + (long)sliceOffset * adapter.Rank * aElemBytes;
         LoraDelta.Apply(input, (void*)w.BHandle, aSlice, output, seqLen, inputDim, sliceWidth, adapter.Rank, adapter.Alpha / adapter.Rank,
             w.WeightDType, aDType, 0);
+    }
+
+    /// <summary>
+    /// The delta of a FUSED projection restricted to INPUT columns [<paramref name="sliceOffset"/>, +<paramref name="sliceWidth"/>) (#2143, the down factor of several shared experts): y += scale * A (B[:, slice] x).
+    /// The B factor is <c>[rank, fusedInputDim]</c> row-major, so a column slice is not contiguous: the block is dequantised and copied into a transient <c>[rank, sliceWidth]</c> F32 buffer
+    /// (rank x sliceWidth floats, independent of the sequence length; no activation buffer is concatenated).
+    /// </summary>
+    internal static void ApplyLoraDeltaInputSlice(
+        ILoraAdapter? adapter, int layer, string projection,
+        float* input, float* output, int seqLen, int fusedInputDim, int sliceOffset, int sliceWidth, int outputDim)
+    {
+        if (adapter is null || layer < 0) return;
+        if (adapter.GetLayerWeights(layer, projection) is not { } w) return;
+        if (w.InputDim != fusedInputDim || w.OutputDim != outputDim)
+            throw new InvalidOperationException(
+                $"LoRA adapter '{adapter.Name}' layer={layer} proj='{projection}' shape ({w.InputDim}x{w.OutputDim}) does not match the fused shared-experts projection ({fusedInputDim}x{outputDim}).");
+        int rank = adapter.Rank;
+        float[] full = ArrayPool<float>.Shared.Rent(rank * fusedInputDim), block = ArrayPool<float>.Shared.Rent(rank * sliceWidth);
+        try
+        {
+            LoraDelta.DequantRowsToF32((void*)w.BHandle, w.WeightDType, full, rank, fusedInputDim);
+            for (int r = 0; r < rank; r++)
+                Array.Copy(full, (long)r * fusedInputDim + sliceOffset, block, (long)r * sliceWidth, sliceWidth);
+            fixed (float* bp = block)
+                LoraDelta.Apply(input, bp, (void*)w.AHandle, output, seqLen, sliceWidth, outputDim, rank, adapter.Alpha / adapter.Rank,
+                    LoraWeightDType.F32, w.ResolvedAWeightDType, 0);
+        }
+        finally { ArrayPool<float>.Shared.Return(full); ArrayPool<float>.Shared.Return(block); }
     }
 
     internal static void ApplyLoraDelta(
