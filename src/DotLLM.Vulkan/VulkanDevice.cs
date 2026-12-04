@@ -1898,6 +1898,15 @@ public sealed class VulkanDevice : IDisposable
         /// <inheritdoc/>
         public void Dispose()
         {
+            // #2143: a buffer disposed after its device (a pooled recurrent checkpoint or state cache released late) must not call vk* on the
+            // destroyed, zeroed device handle (undefined behaviour); vkDestroyDevice already released its memory. Drop the handles. A host import
+            // still goes through its own Dispose below (its host pages are ours to release).
+            if (_device._device == 0 && _hostImport is null)
+            {
+                _buffer = 0;
+                _memory = 0;
+                return;
+            }
             if (_slab is not null)
             {
                 if (_buffer == 0) return;

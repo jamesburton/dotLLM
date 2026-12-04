@@ -660,7 +660,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         {
             var s = Interlocked.Exchange(ref _snapshot, null);
             if (s is null) return;
-            if (owner._disposed || Interlocked.CompareExchange(ref owner._spareGdnCheckpoint, s, null) is not null)
+            // #2143: disposed after its model, the CUDA context that owned this memory is destroyed (which released it), and a cuMemFree now could
+            // release an address since handed to another model's allocation (the CUDA runner saw exactly that, through a finalizer). Drop it.
+            if (owner._disposed) return;
+            if (Interlocked.CompareExchange(ref owner._spareGdnCheckpoint, s, null) is not null)
                 s.Dispose();
         }
     }
