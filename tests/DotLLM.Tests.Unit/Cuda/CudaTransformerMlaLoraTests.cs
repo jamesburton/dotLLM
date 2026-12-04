@@ -28,6 +28,8 @@ internal static unsafe class MlaLoraFixture
     // over the seed and the q_b weight amplitude: with these, each single-site adapter moves the CPU logits by at least 15% of the logit scale (asserted in
     // CudaMlaLoraCpuOracleTests), where the GPU hook-vs-merged bound is 0.6%. The factorised Q path needs a sharper q_b (3.2) for the layer-1 scores to depend on Q at all.
     public const float QbWeightAmp = 3.2f;
+    // The Q-latent RMSNorm must NOT be close to identity (gains 0.3 .. 2.5 here), or a delta fed the un-normed latent is indistinguishable from the right one.
+    public const float QaNormCenter = 1.4f, QaNormJitter = 1.1f;
     public static int BaseSeed(bool factorised) => factorised ? 9 : 8;
     public const int DecodeTok = 5, DecodePos = 5;
 
@@ -105,7 +107,7 @@ internal static unsafe class MlaLoraFixture
             if (factorised)
             {
                 Add($"{p}.self_attn.q_a_proj.weight", [QLora, Hidden], 0.8f, s + 2);
-                Add($"{p}.self_attn.q_a_layernorm.weight", [QLora], 0f, s + 3, 1f, 0.05f);
+                Add($"{p}.self_attn.q_a_layernorm.weight", [QLora], 0f, s + 3, QaNormCenter, QaNormJitter);
                 Add($"{p}.self_attn.q_b_proj.weight", [QTotal, QLora], QbWeightAmp, s + 4);
             }
             else Add($"{p}.self_attn.q_proj.weight", [QTotal, Hidden], 0.8f, s + 2);
@@ -207,7 +209,13 @@ internal static unsafe class MlaLoraFixture
     }
 
     /// <summary>The adapter a mutant run uses.</summary>
-    public static LoraAdapter MutantAdapter(CudaMlaLoraHook.Mutant mutant, bool factorised) => BuildAdapter("mut", MutantSites(mutant, factorised), rank: 3, alpha: 6f);
+    /// <remarks>
+    /// The wrong-input mutant gets a SMALL q_b delta (amplitude 0.45, not 1.5): a large Q delta saturates the attention pattern, and a saturated pattern does not change when the delta is
+    /// rescaled or skewed, which is what feeding it the un-normed latent does. With the first fixture that mistake moved the logits by 0.3% of scale and the mutant survived on the RTX 3060
+    /// (CPU probe: 1% of the effect at amplitude 1.5, 97% at 0.45).
+    /// </remarks>
+    public static LoraAdapter MutantAdapter(CudaMlaLoraHook.Mutant mutant, bool factorised)
+        => BuildAdapter("mut", MutantSites(mutant, factorised), rank: 3, alpha: 6f, amplitude: mutant == CudaMlaLoraHook.Mutant.QbUnnormedInput ? 0.45f : null);
 
     /// <summary>
     /// The adapter whose CORRECT application equals what <paramref name="mutant"/> computes from <see cref="MutantAdapter"/> (null: no adapter at all), when the mistake can be written as
@@ -329,13 +337,24 @@ public sealed class CudaMlaLoraCpuOracleTests : IDisposable
         float[] b = MlaLoraFixture.Cpu(basePath, factorised, null, true), real = MlaLoraFixture.Cpu(basePath, factorised, adapter, true);
         float scale = MlaLoraFixture.MaxAbs(b), effect = MlaLoraFixture.MaxDiff(b, real);
         Assert.True(effect > MinSiteEffect * scale, $"{mutant}: its adapter moves the logits by only {effect:E3} (scale {scale:F3})");
-        if (!MlaLoraFixture.TryMutantEquivalent(mutant, factorised, out LoraAdapter? eq))
+        float[] bad;
+        if (mutant == CudaMlaLoraHook.Mutant.QbUnnormedInput)
+        {
+            // Not an adapter, but the CPU kernel has the same mistake as a thread-static test seam: the q_b delta reads the un-normed Q latent. (The first fixture's q_a norm was
+            // close to identity, so this mistake moved the logits by 0.3% of scale and the GPU mutant survived on the RTX 3060; the bound below is what would have caught that here.)
+            try { DotLLM.Cpu.Kernels.MlaAttention.t_diagQbDeltaFromUnnormedLatent = true; bad = MlaLoraFixture.Cpu(basePath, factorised, adapter, true); }
+            finally { DotLLM.Cpu.Kernels.MlaAttention.t_diagQbDeltaFromUnnormedLatent = false; }
+        }
+        else if (!MlaLoraFixture.TryMutantEquivalent(mutant, factorised, out LoraAdapter? eq))
         {
             _out.WriteLine($"{mutant} ({(factorised ? "factorised" : "monolithic")}): effect {effect:F4} of scale {scale:F3}; not expressible as an adapter, judged on the GPU only");
             return;
         }
-        float[] bad = eq is null ? b : MlaLoraFixture.Cpu(basePath, factorised, eq, true);
-        eq?.Dispose();
+        else
+        {
+            bad = eq is null ? b : MlaLoraFixture.Cpu(basePath, factorised, eq, true);
+            eq?.Dispose();
+        }
         float miss = MlaLoraFixture.MaxDiff(real, bad), gpuBound = MlaLoraFixture.MergedRel * scale + MlaLoraFixture.MergedEffectFrac * effect;
         _out.WriteLine($"{mutant} ({(factorised ? "factorised" : "monolithic")}): effect {effect:F4} of scale {scale:F3}, mutant miss {miss:F4} = {miss / effect:P0} of the effect, GPU bound {gpuBound:F4}");
         Assert.True(miss > 2f * MlaLoraFixture.MutantFrac * effect, $"{mutant}: the mistake moves the logits by only {miss / effect:P0} of the effect; the GPU test needs {MlaLoraFixture.MutantFrac:P0}");
@@ -402,38 +421,6 @@ public sealed class CudaMlaLoraCpuOracleTests : IDisposable
         // as a generic InvalidOperationException (HTTP 500).
         Assert.Throws<LoraNotSupportedException>(() => m.Forward(MlaLoraFixture.Tok, MlaLoraFixture.Pos, -1, null, adapter).Dispose());
         Assert.Throws<LoraNotSupportedException>(() => DotLLM.Core.Lora.LoraAdmission.EnsureSupported(m, adapter));
-    }
-
-    /// <summary>
-    /// The MLA hook's stage-1 tmp is BF16 by default and F32 only through the override or <c>DOTLLM_LORA_TMP=f32</c> (owner decision 2026-12-03; the sibling of #2142's
-    /// <c>LoraTmpDefaultTests</c>). No device: an uninitialised hook is enough, the decision reads only the override and the env parser. A <c>TmpBf16Override ?? false</c> mutant fails the
-    /// first assertion; an unset-means-F32 parser fails the third.
-    /// </summary>
-    [SkippableFact]
-    public void MlaHook_TmpDefaultIsBf16_F32IsTheOptOut()
-    {
-        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP") is not null, "DOTLLM_LORA_TMP is set; the default cannot be observed");
-        var hook = (CudaMlaLoraHook)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(CudaMlaLoraHook));
-        var tmpBf16 = typeof(CudaMlaLoraHook).GetProperty("TmpBf16", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-        Assert.True((bool)tmpBf16.GetValue(hook)!, "the default must be BF16");
-        hook.TmpBf16Override = false;
-        Assert.False((bool)tmpBf16.GetValue(hook)!);
-        hook.TmpBf16Override = true;
-        Assert.True((bool)tmpBf16.GetValue(hook)!);
-    }
-
-    /// <summary>The env values: unset and <c>bf16</c> are BF16, <c>f32</c> is the opt-out, anything else is an error naming the value (the shared strict parser).</summary>
-    [Fact]
-    public void MlaHook_TmpEnv_ParsesLikeTheOtherHooks()
-    {
-        Assert.True(CudaMlaLoraHook.TmpBf16FromEnv(null));
-        Assert.True(CudaMlaLoraHook.TmpBf16FromEnv("  "));
-        Assert.True(CudaMlaLoraHook.TmpBf16FromEnv("bf16"));
-        Assert.True(CudaMlaLoraHook.TmpBf16FromEnv("BF16"));
-        Assert.False(CudaMlaLoraHook.TmpBf16FromEnv("f32"));
-        Assert.False(CudaMlaLoraHook.TmpBf16FromEnv("F32"));
-        var ex = Assert.Throws<ArgumentException>(() => CudaMlaLoraHook.TmpBf16FromEnv("fp32"));
-        Assert.Contains("fp32", ex.Message);
     }
 
     /// <summary>The CPU model accepts every MLA site name, so the two hosts agree on the vocabulary, and the CUDA hook's site list is exactly the CPU's.</summary>

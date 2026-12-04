@@ -74,6 +74,14 @@ namespace DotLLM.Cpu.Kernels;
 public static class MlaAttention
 {
     /// <summary>
+    /// Test seam (#2143), false in production: the <c>q_b_proj</c> LoRA delta reads the Q latent BEFORE its RMSNorm, the same deliberate mistake as the CUDA hook's
+    /// <c>QbUnnormedInput</c> mutant, so a CPU test can measure how far that mistake moves the logits on a fixture before the GPU mutant is trusted to be observable.
+    /// Thread-static: only the calling thread's forwards are affected.
+    /// </summary>
+    [ThreadStatic]
+    internal static bool t_diagQbDeltaFromUnnormedLatent;
+
+    /// <summary>
     /// Full MLA forward pass from hidden states to post-<c>o_proj</c> output.
     /// Scalar reference implementation — optimise later.
     /// </summary>
@@ -227,7 +235,7 @@ public static class MlaAttention
             }
 
             ApplyLoraDelta(loraAdapter, loraLayer, "q_b_proj",
-                qLatentNormBuf, qBuf, seqLen, qLoraRank, qTotal);
+                t_diagQbDeltaFromUnnormedLatent ? qLatentBuf : qLatentNormBuf, qBuf, seqLen, qLoraRank, qTotal);
         }
         else
         {
@@ -631,7 +639,7 @@ public static class MlaAttention
             }
 
             ApplyLoraDelta(loraAdapter, loraLayer, "q_b_proj",
-                qLatentNormBuf, qBuf, seqLen, qLoraRank, qTotal);
+                t_diagQbDeltaFromUnnormedLatent ? qLatentBuf : qLatentNormBuf, qBuf, seqLen, qLoraRank, qTotal);
         }
         else
         {
@@ -1042,7 +1050,7 @@ public static class MlaAttention
             }
 
             ApplyLoraDelta(loraAdapter, loraLayer, "q_b_proj",
-                qLatentNormBuf, qBuf, seqLen, qLoraRank, qTotal);
+                t_diagQbDeltaFromUnnormedLatent ? qLatentBuf : qLatentNormBuf, qBuf, seqLen, qLoraRank, qTotal);
         }
         else
         {
