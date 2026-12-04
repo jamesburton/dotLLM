@@ -402,12 +402,31 @@ public sealed class Inkling2LoraTests : IDisposable
         model.ResetSequenceState();
         using (var r = ((IModel)model).Forward(Prompt, pos, -1, null, adapter))
             Assert.True(MaxDiff(new ReadOnlySpan<float>((void*)r.DataPointer, oracle.Length).ToArray(), oracle) < Tol);
-        // The DSpark verify entry points (6 / 7 arguments) with no drafter state: the same adapted forward, not a refusal.
+        // The 6 / 7-argument (MTP-state) overloads with no drafter state: the same adapted forward, not a refusal. (The engine does not speculate under an adapter, and the
+        // decoder's actual Inkling 2 verify, ForwardWithRecurrentSnapshots, has no adapter parameter: it refuses on an adapted sequence, see below.)
         model.ResetSequenceState();
         using (var r = ((IModel)model).Forward(Prompt, pos, -1, null, adapter, (IMtpState?)null))
             Assert.True(MaxDiff(new ReadOnlySpan<float>((void*)r.DataPointer, oracle.Length).ToArray(), oracle) < Tol);
         model.ResetSequenceState();
         using (var r = ((IModel)model).Forward(Prompt, pos, -1, null, adapter, (IMtpState?)null, false))
             Assert.True(MaxDiff(new ReadOnlySpan<float>((void*)r.DataPointer, oracle.Length).ToArray(), oracle) < Tol);
+    }
+
+    /// <summary>
+    /// The recurrent-snapshot verify (what the DSpark / MTP decoder calls on Inkling 2) carries no adapter: after an adapted prefill it refuses by name instead of verifying drafts
+    /// against the base model; on a base sequence, and after a restart at position 0 without the adapter, it runs.
+    /// </summary>
+    [Fact]
+    public void SnapshotVerify_RefusesOnAnAdaptedSequence_RunsOnABaseOne()
+    {
+        var (model, _) = Load();
+        using var adapter = Inkling2LoraFixture.BuildAdapter("v", Inkling2LoraFixture.AllSites(), Rank, Alpha);
+        int[] pos = Enumerable.Range(0, Prompt.Length).ToArray();
+        model.ResetSequenceState();
+        using (((IModel)model).Forward(Prompt, pos, -1, null, adapter, (IMtpState?)null)) { }
+        var ex = Assert.Throws<LoraNotSupportedException>(() => ((IModel)model).ForwardWithRecurrentSnapshots([4], [Prompt.Length], -1, null, null));
+        Assert.Contains("ForwardWithRecurrentSnapshots", ex.Message);
+        using (((IModel)model).Forward(Prompt, pos, -1, null, null, (IMtpState?)null)) { }   // a base restart at position 0 clears it
+        using (((IModel)model).ForwardWithRecurrentSnapshots([4], [Prompt.Length], -1, null, null)) { }
     }
 }

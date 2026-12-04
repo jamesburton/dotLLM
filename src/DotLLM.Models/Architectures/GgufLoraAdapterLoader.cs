@@ -100,7 +100,10 @@ public static unsafe class GgufLoraAdapterLoader
         bool hasAlpha = md.TryGetValue("adapter.lora.alpha", out _) || md.TryGetValue("adapter.lora_alpha", out _);
         float alpha = md.TryGetValue("adapter.lora.alpha", out _) ? md.GetFloat32("adapter.lora.alpha") : md.GetFloat32OrDefault("adapter.lora_alpha", 0f);
 
-        bool inkling2 = baseConfig?.Architecture == DotLLM.Core.Configuration.Architecture.Inkling2;
+        // The adapter file names the architecture it was trained for (llama.cpp writes general.architecture); the server loads adapters with no base config, so without one the
+        // adapter's own architecture decides (#2143, same shape as #2167's lfm3 rule). A supplied base config wins.
+        string adapterArch = md.GetStringOrDefault("general.architecture", "");
+        bool inkling2 = baseConfig is not null ? baseConfig.Architecture == DotLLM.Core.Configuration.Architecture.Inkling2 : adapterArch is "inkling2" or "inkling2_loop";
         var pairs = new Dictionary<(int Layer, string Proj), (GgufTensorDescriptor A, GgufTensorDescriptor? B)>();
         var vision = new List<string>();
         var unsupported = new List<string>();

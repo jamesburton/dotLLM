@@ -15,6 +15,7 @@ namespace DotLLM.Models.Architectures;
 public sealed unsafe partial class Inkling2TransformerModel : IInkling2DSparkHost, IInkling2DSparkTarget
 {
     private Inkling2DSparkDrafter? _dspark;
+    private bool _defaultSeqAdapted;   // the default sequence has rows that ran with a LoRA adapter (#2143)
     private int _recordedPos0;
 
     /// <inheritdoc/>
@@ -101,8 +102,12 @@ public sealed unsafe partial class Inkling2TransformerModel : IInkling2DSparkHos
     public bool SupportsRecurrentRowSnapshots => true;
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// This verify forward carries no LoRA adapter (the interface has no adapter parameter), so on a sequence whose earlier rows ran with an adapter it would verify drafts
+    /// against the BASE model. It refuses that by name (#2143) instead; the engine does not speculate under an adapter today, and lifting that gate needs an adapter-carrying verify.
+    /// </remarks>
     public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, IMtpState? mtpState)
-        => ForwardWithMtp(tokenIds, positions, deviceId, mtpState, lastTokenLogitsOnly: false, recordRows: true);
+        => _defaultSeqAdapted && positions.Length > 0 && positions[0] != 0 ? throw Inkling2Lora.SnapshotVerifyUnderAdapter(nameof(Inkling2TransformerModel)) : ForwardWithMtp(tokenIds, positions, deviceId, mtpState, lastTokenLogitsOnly: false, recordRows: true);
 
     /// <inheritdoc/>
     public void RestoreRecurrentStateToRow(int row)

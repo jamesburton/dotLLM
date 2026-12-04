@@ -801,6 +801,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         for (int i = 0; i < T; i++)
             if (positions[i] != _length + i)
                 throw new ArgumentException($"inkling2 keeps its own sequence state: positions[{i}] = {positions[i]} but the state is at {_length + i}.");
+        _seqAdapted = (positions[0] != 0 && _seqAdapted) || adapter is not null;   // see ForwardWithRecurrentSnapshots (#2143)
         if (_length + T > Config.MaxSequenceLength)
             throw new ArgumentOutOfRangeException(nameof(positions), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
         for (int i = 0; i < T; i++)

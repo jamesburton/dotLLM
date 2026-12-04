@@ -99,10 +99,10 @@ public sealed class Inkling2LoraLoaderTests : IDisposable
         Assert.Contains("w13_weight", ex.Message);
     }
 
-    private string WriteGgufAdapter(string site, int layer, int inDim, int outDim, int rank)
+    private string WriteGgufAdapter(string site, int layer, int inDim, int outDim, int rank, string arch = "inkling2_loop")
     {
         var w = new GgufWriter();
-        w.AddString("general.architecture", "inkling2_loop"); w.AddString("general.type", "adapter"); w.AddString("adapter.type", "lora"); w.AddFloat32("adapter.lora.alpha", rank + 2);
+        w.AddString("general.architecture", arch); w.AddString("general.type", "adapter"); w.AddString("adapter.type", "lora"); w.AddFloat32("adapter.lora.alpha", rank + 2);
         string n = $"blk.{layer}.{site}.weight";
         w.AddTensor(n + ".lora_a", [inDim, rank], (uint)QuantizationType.F32, ToBytes(Data(n + "a", inDim * rank)));
         w.AddTensor(n + ".lora_b", [rank, outDim], (uint)QuantizationType.F32, ToBytes(Data(n + "b", rank * outDim)));
@@ -135,10 +135,19 @@ public sealed class Inkling2LoraLoaderTests : IDisposable
     }
 
     [Fact]
-    public void Gguf_AttnGate_DoesNotCollideWithTheQwenGdnZ_ButStillMapsThereWithoutAnInklingConfig()
+    public void Gguf_AttnGate_IsTheInklingGate_WithoutABaseConfig_ByTheAdaptersOwnArchitecture_AndStaysTheQwenGdnZForOtherArchitectures()
     {
+        // The server loads adapters with no base config: the adapter GGUF's general.architecture (inkling2_loop) selects the Inkling map.
         string path = WriteGgufAdapter("attn_gate", 3, Inkling2LoraFixture.Hidden, Inkling2LoraFixture.QW, 4);
-        using var generic = GgufLoraAdapterLoader.Load("q", path, baseConfig: null);
+        using (var noConfig = GgufLoraAdapterLoader.Load("n", path, baseConfig: null))
+            Assert.Equal("gate_attn", Assert.Single(noConfig.EnumerateWeights()!).Proj);
+        foreach (string site in new[] { "attn_rel", "attn_sink_proj", "attn_k_conv_proj", "ffn_gate_inp", "loop_q_ctrl_down" })
+        {
+            using var a = GgufLoraAdapterLoader.Load("n", WriteGgufAdapter(site, 3, 8, 8, 2), baseConfig: null);   // the Inkling-only names load without a base config
+            Assert.Single(a.EnumerateWeights()!);
+        }
+        string qwen = WriteGgufAdapter("attn_gate", 3, Inkling2LoraFixture.Hidden, Inkling2LoraFixture.QW, 4, arch: "qwen35");
+        using var generic = GgufLoraAdapterLoader.Load("q", qwen, baseConfig: null);
         Assert.Equal("in_proj_z", Assert.Single(generic.EnumerateWeights()!).Proj);   // the Qwen3.5 mapping is unchanged
         using var fx = new Inkling2LoraFixture();
         var file = GgufFile.Open(fx.WriteGguf(q8: false));

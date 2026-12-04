@@ -499,6 +499,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
                 throw new ArgumentException($"inkling2 keeps its own sequence state: positions[{i}] = {positions[i]} but the state is at {state.Length + i}.");
         if (state.Length + T > Config.MaxSequenceLength)
             throw new ArgumentOutOfRangeException(nameof(positions), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
+        if (ReferenceEquals(state, _defaultState)) _defaultSeqAdapted = (positions[0] != 0 && _defaultSeqAdapted) || adapter is not null;   // see ForwardWithRecurrentSnapshots
 
         Inkling2Scratch sc = RentScratch();
         sc.Adapter = adapter;
