@@ -4292,6 +4292,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                              || Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _);
                 if (!known) { (bad ??= []).Add($"layer {layer} '{proj}'"); continue; }
                 if (MoeSiteRefusal(layer, proj, w) is { } why) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");
+                else if (MlaAttentionSiteRefusal(proj) is { } mlaWhy) (bad ??= []).Add($"layer {layer} '{proj}' ({mlaWhy})");
             }
             // both spellings of the SAME shared projection of one layer would stack two deltas on one weight: refused by name
             foreach (var (layer, kind, plural) in spellings)
@@ -4309,6 +4310,24 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                 $"LoRA adapter '{adapter.Name}' does not fit this model (layer count, hidden size or per-projection dimensions differ): it was loaded for another model.");
         EnsureDoraScales(adapter);   // #2171: the DoRA row-norm pass runs at ADMISSION (server startup, /v1/lora/load, CLI --lora), not in the first request
         _sitesValidated = adapter;
+    }
+
+    /// <summary>
+    /// Why an attention name has no apply site on this model (or null). On an MLA model: there is no separate k / v projection, and only the Q form the model has (monolithic
+    /// <c>q_proj</c>, or <c>q_a_proj</c> / <c>q_b_proj</c>) is applied (#2143; the CPU used to drop k / v / the wrong q_proj silently, and let a q_a / q_b entry on a monolithic-Q model
+    /// through admission to fail later as a generic error). On a model without MLA attention the MLA names have no site at all.
+    /// </summary>
+    private string? MlaAttentionSiteRefusal(string proj)
+    {
+        if (Config.MlaConfig is not { } mla)
+            return proj is "q_a_proj" or "q_b_proj" or "kv_a_proj_with_mqa" or "kv_b_proj" ? "this model has no MLA attention" : null;
+        return proj switch
+        {
+            "k_proj" or "v_proj" => "MLA attention has no separate k / v projection: adapt kv_a_proj_with_mqa / kv_b_proj",
+            "q_proj" when mla.QLoraRank > 0 => "this model has a factorised Q (q_a_proj / q_b_proj), not a monolithic one",
+            "q_a_proj" or "q_b_proj" when mla.QLoraRank <= 0 => "this model has a monolithic Q (q_proj), not a factorised one",
+            _ => null,
+        };
     }
 
     /// <summary>Why a MoE site (router, shared expert, shared gate vector, routed expert) has no apply site on <paramref name="layer"/> of THIS model (or null when it has one).</summary>

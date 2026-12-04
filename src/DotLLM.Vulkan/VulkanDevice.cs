@@ -2918,6 +2918,23 @@ public sealed class VulkanDevice : IDisposable
     }
 
     /// <summary>
+    /// Copies <paramref name="source"/> through <paramref name="staging"/> into <paramref name="dst"/> at byte offset <paramref name="dstOffset"/> and waits: lets a caller stream a large
+    /// device-local buffer through one bounded staging buffer, chunk by chunk (#2143).
+    /// </summary>
+    public unsafe void UploadToDeviceLocalAt(ReadOnlySpan<byte> source, Buffer staging, Buffer dst, ulong dstOffset)
+    {
+        if (source.Length > staging.Size)
+            throw new ArgumentException("Staging buffer too small.", nameof(staging));
+        if (dstOffset + (ulong)source.Length > (ulong)dst.Size)
+            throw new ArgumentException("Destination buffer too small.", nameof(dst));
+        if (source.Length == 0) return;
+        nint mapped = MapMemoryWithRetry(staging.Memory, 0, (ulong)source.Length, "vkMapMemory staging");
+        try { source.CopyTo(new Span<byte>((void*)mapped, source.Length)); }
+        finally { VulkanApi.vkUnmapMemory(_device, staging.Memory); }
+        CopyBufferRangeSynchronous(staging, dst, 0, dstOffset, (ulong)source.Length);
+    }
+
+    /// <summary>
     /// Copies <paramref name="source"/> bytes from host memory into
     /// <paramref name="dst"/> (which may be device-local, i.e. not
     /// host-mappable) via an intermediate <paramref name="staging"/> buffer.

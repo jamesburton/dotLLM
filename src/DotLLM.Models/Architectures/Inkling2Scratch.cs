@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using DotLLM.Core.Lora;
 
 namespace DotLLM.Models.Architectures;
 
@@ -79,6 +80,8 @@ internal sealed class Inkling2Scratch : IDisposable
     /// <summary>The previous pass' bank blocks.</summary>
     public readonly List<nint> Bank = new();
     public int Visit;
+    /// <summary>The runtime LoRA adapter of the call this scratch is rented for (#2143), or null. Carried here, not on the model, so concurrent calls on different sequence states cannot see each other's adapter.</summary>
+    public ILoraAdapter? Adapter;
 
     private const long KeepBytes = 512L << 20;
 
