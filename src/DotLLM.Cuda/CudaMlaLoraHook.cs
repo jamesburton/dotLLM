@@ -191,6 +191,24 @@ public sealed unsafe class CudaMlaLoraHook : IDisposable
         kernels.LaunchLoraDeltaF16ActApply(tmp, a, yLatentNormF16, rows, latentWidth, rank, _weights.Scale, stream, mode);   // A's first latentWidth rows are its latent rows
     }
 
+    /// <summary>True when the adapter has at least one MLA attention site staged here.</summary>
+    public bool HasSites => _weights.DeviceBytes > 0;
+
+    /// <summary>Capacity in bytes of the live stage-1 tmp (0 before the first use).</summary>
+    internal long TmpCapacityBytes => _tmpBytes;
+
+    /// <summary>
+    /// Sizes the stage-1 tmp for a forward of <paramref name="rows"/> rows BEFORE that forward runs (#2131 review): the growth is admitted here, so a refusal is raised at the
+    /// forward's entry and never from <see cref="Apply"/> between two MLA layers, where earlier layers' KV rows are already written. A no-op without sites or at scale 0.
+    /// </summary>
+    /// <param name="rows">Rows of the forward about to run.</param>
+    /// <exception cref="DotLLM.Core.Configuration.DeviceMemoryAdmissionException">The tmp does not fit in free VRAM.</exception>
+    public void ReserveTmp(int rows)
+    {
+        if (rows <= 0 || !HasSites || _weights.Scale == 0f) return;
+        EnsureTmp(rows, _weights.Rank, TmpBf16);
+    }
+
     /// <summary>The stage-1 tmp for <paramref name="rows"/> x <paramref name="rank"/>. Growth is by powers of two and admitted against free VRAM; the old buffer is retired, not freed (queued kernels may still read it).</summary>
     private nint EnsureTmp(int rows, int rank, bool bf16)
     {

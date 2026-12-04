@@ -303,11 +303,15 @@ internal static class AdapterSpeculationCases
 
         PrintCpuReference(dir, c, prompt, total, output);
         var spec = Speculative("dr-spec", dropAdapter: false, out int drafted, out int rejected);
-        var mutant = Speculative("dr-mutant", dropAdapter: true, out _, out _);
-        output.WriteLine($"{c.Name} lookup={lookup}\nplain  =[{string.Join(",", plain)}]\nspec   =[{string.Join(",", spec)}]\nmutant =[{string.Join(",", mutant)}]  drafted={drafted} rejectedRounds={rejected}");
+        // The mutant arm (adapter dropped from the verify) must be detected: it diverges, or the model refuses to continue an adapter's KV under the base model
+        // (LFM2-MoE binds a sequence to its adapter since #2167). Either way a base-model verify cannot pass for the adapter one.
+        List<int>? mutant;
+        try { mutant = Speculative("dr-mutant", dropAdapter: true, out _, out _); }
+        catch (LoraStateConflictException ex) { mutant = null; output.WriteLine($"mutant arm refused by the model: {ex.Message}"); }
+        output.WriteLine($"{c.Name} lookup={lookup}\nplain  =[{string.Join(",", plain)}]\nspec   =[{string.Join(",", spec)}]\nmutant =[{(mutant is null ? "refused" : string.Join(",", mutant))}]  drafted={drafted} rejectedRounds={rejected}");
         Assert.True(drafted > 0, $"{c.Name}: nothing was drafted");
         Assert.True(rejected > 0, $"{c.Name}: no round rejected a draft: the correction / replay under the adapter was not exercised");
         Assert.True(plain.SequenceEqual(spec), $"{c.Name} lookup={lookup}: {FirstDivergence(plain, spec)} (per-round lines and forward-entry probes in the output)");
-        Assert.NotEqual(plain, mutant);
+        if (mutant is not null) Assert.NotEqual(plain, mutant);
     }
 }

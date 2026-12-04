@@ -1400,6 +1400,15 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         // whose Forward applies that request's adapter. Adapter-free batches keep the stacked path.
         bool anyAdapter = false;
         for (int i = 0; i < requests.Count; i++) anyAdapter |= requests[i].Adapter is not null;
+        if (anyAdapter)
+        {
+            // #2131 review: the device memory of every upload the batch still needs (and the largest stage-1 scratch) is admitted before ANY request runs.
+            var fmt = FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment());
+            long tmp = 0;
+            foreach (var r in requests)
+                if (r.Adapter is { } a && !LoraScale.IsZero(a)) tmp = Math.Max(tmp, (long)r.TokenIds.Length * a.Rank * LoraTmpElemBytes(fmt));
+            VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), fmt, LoraSiteContract, scratchBytes: Math.Max(0, tmp - _loraTmpBytes));
+        }
         if (!anyAdapter && requests.Count >= 2 && BatchFuseEnabled && _prof is null && TotalRows(requests) >= BatchFuseMinRows)
         {
             // A hidden-state tap needs each sequence's own rows: the fused batched loop has no tap sites (#1920).
