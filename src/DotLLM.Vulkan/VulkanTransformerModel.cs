@@ -2000,7 +2000,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     private void DrainReleasedLora()
     {
         bool dropped = false;
-        while (_loraReleased.TryTake(out var released))
+        while (_loraReleased is not null && _loraReleased.TryTake(out var released))
         {
             if (ReferenceEquals(_loraValidated, released)) _loraValidated = null;
             dropped |= _loraCache.Remove(released) > 0;
@@ -4368,7 +4368,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
     {
-        if (!_loraReleased.IsEmpty) DrainReleasedLora();   // #2143: on this model's thread, before anything of this forward is recorded
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();   // #2143: on this model's thread, before anything of this forward is recorded
         if (adapter is null)
             return Forward(tokenIds, positions, deviceId, kvCache);
 
@@ -4377,7 +4377,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // Resolve / lazy-upload device-side LoRA buffers. Subsequent forwards
         // with the same adapter hit the cache and pay zero upload cost.
         var vkLora = _loraCache.GetOrAdd(adapter);
-        _loraReleased.Watch(adapter);   // #2143: dropped from the cache when the registry releases it
+        _loraReleased?.Watch(adapter);   // #2143: dropped from the cache when the registry releases it
 
         // Size LoRA scratch for this adapter's largest output dim. seqLen is
         // honoured via _state._capacitySeqLen (set in EnsureCapacity below

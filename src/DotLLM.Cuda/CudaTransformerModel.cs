@@ -144,7 +144,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
     private void DrainReleasedLora()
     {
-        while (_loraReleased.TryTake(out var released))
+        while (_loraReleased is not null && _loraReleased.TryTake(out var released))
         {
             if (ReferenceEquals(_loraValidated, released)) _loraValidated = null;
             if (_cudaLora is not null && ReferenceEquals(_cudaLora.Source, released))
@@ -163,7 +163,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// </summary>
     private void StageCudaLora(ILoraAdapter adapter)
     {
-        if (!_loraReleased.IsEmpty) DrainReleasedLora();
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();
         if (ReferenceEquals(_cudaLora?.Source, adapter)) return;
         long need = CudaLoraWeights.EstimatePeakStagingBytes(adapter, Config);
         CudaAdmission.EnsureFits($"LoRA adapter '{adapter.Name}' (F16 factors)", need, releasedBytes: _cudaLora?.DeviceBytes ?? 0,
@@ -171,7 +171,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         _cudaLora?.Dispose();
         _cudaLora = null;   // freed: a failed staging below must not leave a dangling copy behind
         _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle);
-        _loraReleased.Watch(adapter);
+        _loraReleased?.Watch(adapter);
     }
 
     /// <summary>Optional PostLayer residual modifier (#1919): called after every layer of the eager forward; a set modifier bypasses the decode graphs. Null costs one branch per layer.</summary>
@@ -1402,7 +1402,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     {
         // A released adapter's factors are freed here too, so base-only traffic after an unload does not keep them (#2143). An adapter forward staged its
         // own adapter just before (StageCudaLora), and a released adapter can never be the current one (its lease is gone), so this frees nothing in use.
-        if (!_loraReleased.IsEmpty && _currentAdapter is null) DrainReleasedLora();
+        if (_loraReleased is { IsEmpty: false } && _currentAdapter is null) DrainReleasedLora();
         var r = ForwardInternal(tokenIds, positions, deviceId, kvCache,
             suppressGraphCapture: false, deferredHostDest: 0)
             ?? throw new DotLLM.Core.Diagnostics.ForwardAbortedException(_tapAbort);

@@ -122,7 +122,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     private void DrainReleasedLora()
     {
         bool dropped = false;
-        while (_loraReleased.TryTake(out var released))
+        while (_loraReleased is not null && _loraReleased.TryTake(out var released))
         {
             if (ReferenceEquals(_loraValidated, released)) _loraValidated = null;
             dropped |= _loraCache is not null && _loraCache.Remove(released) > 0;
@@ -134,7 +134,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     internal ITensor ForwardAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, IGdnState? gdnState,
         ILoraAdapter? adapter, IMtpState? mtpState)
     {
-        if (!_loraReleased.IsEmpty) DrainReleasedLora();
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState);
         RequireAdapterAcceptable(adapter);
         if (mtpState is not null)
@@ -144,7 +144,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), packExperts: true);
-        _loraReleased.Watch(adapter);   // #2143
+        _loraReleased?.Watch(adapter);   // #2143
         LoraKernel(vk.Format);
         if (vk.PackedGroupCount > 0) _moeLoraPacked ??= MoeIndexedLoraDeltaW16Kernel.Create(_device, _kernels.SpvDir);
         LastLoraDeviceBytes = vk.DeviceBytes;

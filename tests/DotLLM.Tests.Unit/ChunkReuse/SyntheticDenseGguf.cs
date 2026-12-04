@@ -32,8 +32,10 @@ internal static class SyntheticDenseGguf
     /// <param name="specials">Control tokens (type 3) appended after the base vocabulary, e.g. <c>&lt;think&gt;</c> (chunk-cache server tests).</param>
     /// <param name="chatTemplate">Written as <c>tokenizer.chat_template</c> when given.</param>
     /// <param name="headDim">Overrides <see cref="HeadDim"/> (16), e.g. 32 for quantized-KV (32-wide block) tests.</param>
+    /// <param name="projections">Storage of the seven attention / FFN projections: F32 (default) or IQ4_NL (an IQ-quant model, #2143).</param>
     public static byte[] Build(string arch, int seed = 20261031, bool byteLevelVocab = false, int ropeDim = 0,
-        IReadOnlyList<string>? specials = null, string? chatTemplate = null, int? headDim = null)
+        IReadOnlyList<string>? specials = null, string? chatTemplate = null, int? headDim = null,
+        QuantizationType projections = QuantizationType.F32)
     {
         int hd = headDim ?? HeadDim;
         specials ??= [];
@@ -86,19 +88,19 @@ internal static class SyntheticDenseGguf
         {
             string p = $"blk.{i}";
             Norm(w, rng, $"{p}.attn_norm.weight", Hidden);
-            Matrix(w, rng, $"{p}.attn_q.weight", Hidden, Heads * hd, sh);
-            Matrix(w, rng, $"{p}.attn_k.weight", Hidden, Kv * hd, sh);
-            Matrix(w, rng, $"{p}.attn_v.weight", Hidden, Kv * hd, sh);
-            Matrix(w, rng, $"{p}.attn_output.weight", Heads * hd, Hidden, 1.4f / MathF.Sqrt(Heads * hd));
+            Proj(w, rng, projections, $"{p}.attn_q.weight", Hidden, Heads * hd, sh);
+            Proj(w, rng, projections, $"{p}.attn_k.weight", Hidden, Kv * hd, sh);
+            Proj(w, rng, projections, $"{p}.attn_v.weight", Hidden, Kv * hd, sh);
+            Proj(w, rng, projections, $"{p}.attn_output.weight", Heads * hd, Hidden, 1.4f / MathF.Sqrt(Heads * hd));
             if (qkNorm)
             {
                 Norm(w, rng, $"{p}.attn_q_norm.weight", hd);
                 Norm(w, rng, $"{p}.attn_k_norm.weight", hd);
             }
             Norm(w, rng, $"{p}.ffn_norm.weight", Hidden);
-            Matrix(w, rng, $"{p}.ffn_gate.weight", Hidden, Ff, sh);
-            Matrix(w, rng, $"{p}.ffn_up.weight", Hidden, Ff, sh);
-            Matrix(w, rng, $"{p}.ffn_down.weight", Ff, Hidden, 1.4f / MathF.Sqrt(Ff));
+            Proj(w, rng, projections, $"{p}.ffn_gate.weight", Hidden, Ff, sh);
+            Proj(w, rng, projections, $"{p}.ffn_up.weight", Hidden, Ff, sh);
+            Proj(w, rng, projections, $"{p}.ffn_down.weight", Ff, Hidden, 1.4f / MathF.Sqrt(Ff));
         }
         return w.Build();
     }
@@ -130,6 +132,25 @@ internal static class SyntheticDenseGguf
         var f = new float[inK * outM];
         for (int i = 0; i < f.Length; i++) f[i] = (float)(Gauss(rng) * std);
         w.AddTensor(name, [inK, outM], (uint)QuantizationType.F32, Bytes(f));
+    }
+
+    /// <summary>A projection matrix: F32 (the default, byte-identical to before) or IQ4_NL (#2143: the CUDA uncached high-precision IQ-quant forward).</summary>
+    private static void Proj(GgufWriter w, Random rng, QuantizationType type, string name, int inK, int outM, float std)
+    {
+        if (type == QuantizationType.F32) { Matrix(w, rng, name, inK, outM, std); return; }
+        if (type != QuantizationType.IQ4_NL) throw new ArgumentOutOfRangeException(nameof(type), type, "F32 or IQ4_NL");
+        // IQ4_NL: per 32-element block a Half scale d then 16 bytes of 4-bit codes (low nibbles = elements 0..15, high = 16..31); the value is
+        // d * kvalues_iq4nl[code]. Random codes and a per-block scale near std / 64 give weights of about std (the table spans -127..113).
+        const int Block = 32, BlockBytes = 18;
+        if (inK % Block != 0) throw new ArgumentException($"{name}: the row length {inK} is not a multiple of {Block}.");
+        var bytes = new byte[outM * (inK / Block) * BlockBytes];
+        for (int b = 0; b < bytes.Length; b += BlockBytes)
+        {
+            float d = std / 64f * (0.75f + 0.5f * (float)rng.NextDouble());
+            BitConverter.TryWriteBytes(bytes.AsSpan(b, 2), (Half)d);
+            for (int i = 0; i < 16; i++) bytes[b + 2 + i] = (byte)rng.Next(256);
+        }
+        w.AddTensor(name, [inK, outM], (uint)QuantizationType.IQ4_NL, bytes);
     }
 
     private static void Norm(GgufWriter w, Random rng, string name, int n)

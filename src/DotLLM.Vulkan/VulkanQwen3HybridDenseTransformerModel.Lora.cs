@@ -67,7 +67,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     private void DrainReleasedLora()
     {
         bool dropped = false;
-        while (_loraReleased.TryTake(out var released))
+        while (_loraReleased is not null && _loraReleased.TryTake(out var released))
         {
             if (ReferenceEquals(_loraValidated, released)) _loraValidated = null;
             dropped |= _loraCache is not null && _loraCache.Remove(released) > 0;
@@ -78,7 +78,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
 
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
     {
-        if (!_loraReleased.IsEmpty) DrainReleasedLora();
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState: mtpState);
         if (mtpState is not null)
             throw new NotSupportedException("Vulkan Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
@@ -86,7 +86,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()));
-        _loraReleased.Watch(adapter);   // #2143
+        _loraReleased?.Watch(adapter);   // #2143
         LoraKernel(vk.Format);
         LastLoraDeviceBytes = vk.DeviceBytes;
         if (vk.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
