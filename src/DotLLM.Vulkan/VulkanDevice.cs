@@ -126,6 +126,20 @@ public sealed class VulkanDevice : IDisposable
     /// <c>vkDestroyDevice</c>. An owner disposed after the device finds its pool gone and does not destroy it twice.
     /// </summary>
     private readonly System.Collections.Concurrent.ConcurrentDictionary<nint, byte> _privatePools = new();
+
+    /// <summary>
+    /// Descriptor pools a full <see cref="Kernels.DescriptorSetCache"/> chained beyond its kernel's own (#2143). A cache never frees a pool mid-recording, so these
+    /// live as long as the device (reset, not destroyed, by the cache's Reset) and are destroyed here before <c>vkDestroyDevice</c>.
+    /// </summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<nint, byte> _overflowDescriptorPools = new();
+
+    /// <summary>Creates a device-owned descriptor pool with the default set count for <paramref name="buffersPerSet"/> storage buffers per set (#2143).</summary>
+    internal nint CreateOverflowDescriptorPool(uint buffersPerSet)
+    {
+        nint pool = Kernels.KernelSupport.CreateDescriptorPool(this, buffersPerSet);
+        _overflowDescriptorPools[pool] = 0;
+        return pool;
+    }
     private nint _commandPool;
     private bool _disposed;
 
@@ -3481,6 +3495,8 @@ public sealed class VulkanDevice : IDisposable
             foreach (var pool in _privatePools.Keys)
                 if (_privatePools.TryRemove(pool, out _)) VulkanApi.vkDestroyCommandPool(_device, pool, 0);
             _transferPools.Clear();
+            foreach (var pool in _overflowDescriptorPools.Keys)   // #2143: descriptor pools chained by a full DescriptorSetCache
+                if (_overflowDescriptorPools.TryRemove(pool, out _)) VulkanApi.vkDestroyDescriptorPool(_device, pool, 0);
             if (_device != 0)
             {
                 VulkanApi.vkDestroyDevice(_device, 0);

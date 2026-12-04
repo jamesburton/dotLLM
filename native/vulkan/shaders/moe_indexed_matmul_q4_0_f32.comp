@@ -1,0 +1,64 @@
+#version 450
+// MoE indexed expert matmul over a packed Q4_0 expert bank, read IN PLACE (#2143). The scalar fallback arm for Q4_0 routed banks when the
+// indexed dp4a MMVQ kernel is unavailable (DOTLLM_VK_MOE_MMVQ=0 / the MMVQ build failed) or switched off, so a layer whose experts carry LoRA
+// (the grouped arms cannot take the indexed delta) and a decode step with no MMVQ kernel still have a path. Dequant in registers, F32
+// accumulate; the bank is never widened.
+//
+//   y[n, m] = sum_k dequant_q4_0(bank[indices[n], m, k]) * x[n, k]
+//
+// Weight layout is [numExperts, M, K] row-major, each row stored as Q4_0 blocks (ggml block_q4_0, 18 bytes, so blocks are 2-byte aligned
+// only): fp16 d, 16 nibble bytes; element j (0..15) is the low nibble of qs[j], element j + 16 the high nibble; value = d * (q - 8).
+// Dispatch: 2D grid, one thread per output cell (n, m). Workgroup (16, 16). Same contract as moe_indexed_matmul_q8_0_f32.comp.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufBank { uint bank[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer BufX    { float x[]; };
+layout(set = 0, binding = 2, std430) readonly  buffer BufIdx  { int indices[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufY    { float y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint K;
+    uint N;
+    uint numExperts;
+    uint blocksPerRow;
+} pc;
+
+const uint BLOCK_BYTES = 18u;
+
+uint readByte(uint absByteOff) {
+    return (bank[absByteOff >> 2u] >> ((absByteOff & 3u) * 8u)) & 0xFFu;
+}
+
+float readHalf(uint absByteOff) {
+    return unpackHalf2x16(readByte(absByteOff) | (readByte(absByteOff + 1u) << 8u)).x;
+}
+
+void main() {
+    uint m = gl_GlobalInvocationID.x;
+    uint n = gl_GlobalInvocationID.y;
+    if (m >= pc.M || n >= pc.N) return;
+
+    int rawIdx = indices[n];
+    uint expertIdx = uint(clamp(rawIdx, 0, int(pc.numExperts) - 1));
+
+    uint rowByteStride = pc.blocksPerRow * BLOCK_BYTES;
+    uint rowByteBase = expertIdx * pc.M * rowByteStride + m * rowByteStride;
+    uint xRowBase = n * pc.K;
+
+    float acc = 0.0;
+    for (uint b = 0u; b < pc.blocksPerRow; b++) {
+        uint blockByteBase = rowByteBase + b * BLOCK_BYTES;
+        float d = readHalf(blockByteBase);
+        uint xBase = xRowBase + b * 32u;
+        float blockSum = 0.0;
+        for (uint j = 0u; j < 16u; j++) {
+            uint q = readByte(blockByteBase + 2u + j);
+            blockSum += (float(q & 0xFu) - 8.0) * x[xBase + j] + (float(q >> 4u) - 8.0) * x[xBase + j + 16u];
+        }
+        acc += d * blockSum;
+    }
+
+    y[n * pc.M + m] = acc;
+}

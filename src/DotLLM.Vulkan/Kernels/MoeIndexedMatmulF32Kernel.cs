@@ -39,11 +39,14 @@ public sealed class MoeIndexedMatmulF32Kernel : IDisposable
     private readonly ComputePipeline _pipeline;
     private readonly nint _descriptorPool;
     private readonly DescriptorSetCache _descriptorCache;
+    /// <summary>Bytes per bank element: 4 for the F32 blob, 2 for the F16 twin (#2143: the size check must not demand an F32-sized bank of an F16 one).</summary>
+    private readonly int _bankElemBytes;
     private bool _disposed;
 
     private MoeIndexedMatmulF32Kernel(
-        VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool)
+        VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool, int bankElemBytes)
     {
+        _bankElemBytes = bankElemBytes;
         _device = device;
         _module = module;
         _pipeline = pipeline;
@@ -52,9 +55,17 @@ public sealed class MoeIndexedMatmulF32Kernel : IDisposable
     }
 
     /// <summary>Loads <c>moe_indexed_matmul_f32.spv</c> from <paramref name="spvDir"/>.</summary>
-    public static MoeIndexedMatmulF32Kernel Create(VulkanDevice device, string spvDir)
+    public static MoeIndexedMatmulF32Kernel Create(VulkanDevice device, string spvDir) => Create(device, spvDir, "moe_indexed_matmul_f32.spv", sizeof(float));
+
+    /// <summary>
+    /// The F16-bank twin (<c>moe_indexed_matmul_f16.spv</c>, #2143): same bindings and push constants, the bank is read in place as packed half words. Null when the blob is absent.
+    /// </summary>
+    internal static MoeIndexedMatmulF32Kernel? TryCreateF16(VulkanDevice device, string spvDir)
+        => File.Exists(Path.Combine(spvDir, "moe_indexed_matmul_f16.spv")) ? Create(device, spvDir, "moe_indexed_matmul_f16.spv", sizeof(ushort)) : null;
+
+    private static MoeIndexedMatmulF32Kernel Create(VulkanDevice device, string spvDir, string spvName, int bankElemBytes)
     {
-        string path = Path.Combine(spvDir, "moe_indexed_matmul_f32.spv");
+        string path = Path.Combine(spvDir, spvName);
         if (!File.Exists(path))
             throw new FileNotFoundException(
                 $"Vulkan SPIR-V not found: {path}. Run native/vulkan/build.sh (or build.ps1) after installing the Vulkan SDK.");
@@ -80,7 +91,7 @@ public sealed class MoeIndexedMatmulF32Kernel : IDisposable
         }
 
         nint pool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: 4);
-        return new MoeIndexedMatmulF32Kernel(device, module, pipeline, pool);
+        return new MoeIndexedMatmulF32Kernel(device, module, pipeline, pool, bankElemBytes);
     }
 
     /// <summary>Drops every cached descriptor set; call when scratch buffers have been re-allocated.</summary>
@@ -119,7 +130,7 @@ public sealed class MoeIndexedMatmulF32Kernel : IDisposable
         if (n <= 0) throw new ArgumentOutOfRangeException(nameof(n));
         if (numExperts <= 0) throw new ArgumentOutOfRangeException(nameof(numExperts));
 
-        long bankBytes = (long)numExperts * m * k * sizeof(float);
+        long bankBytes = (long)numExperts * m * k * _bankElemBytes;
         long xBytes = (long)n * k * sizeof(float);
         long idxBytes = (long)n * sizeof(int);
         long yBytes = (long)n * m * sizeof(float);
