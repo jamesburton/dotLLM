@@ -94,7 +94,7 @@ public sealed partial class TextGenerator
             // This path never grows a KV: it restores into a fresh one. When the device refuses that KV's storage
             // (DeviceMemoryAdmissionException) the restore rethrows rather than missing, because a cold prefill needs the same
             // storage; the request then fails with the context error (issue #1093), not a full re-prefill into the same refusal.
-            cached = _tieredSnapshots!.TryRestore(promptIds, kv, out tier, out milliseconds);
+            cached = _tieredSnapshots!.TryRestore(promptIds, kv, out tier, out milliseconds, ActiveTieredPartition);
         }
         catch
         {

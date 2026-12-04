@@ -6,6 +6,11 @@ using DotLLM.Core.Models;
 namespace DotLLM.Engine.PromptCache;
 
 /// <summary>Serialized, bounded retention of independent recurrent snapshots. Tokens always name an exact state boundary.</summary>
+/// <remarks>
+/// Entries are filed under a partition (#2143): the LoRA adapter the state was computed with, by reference, or null for the base model. A lookup or a
+/// capture only ever matches entries of its own partition (state computed under an adapter is not the base model's state for the same tokens), while
+/// the entry count, the host and disk budgets and the device headroom are shared by all partitions: one cache, one budget.
+/// </remarks>
 internal sealed class RecurrentPrefixSnapshotCache : IDisposable
 {
     private readonly IRecurrentPrefixSnapshotProvider _provider;
@@ -15,9 +20,11 @@ internal sealed class RecurrentPrefixSnapshotCache : IDisposable
     private readonly RecurrentPrefixDiskStore? _disk;
     private string _identity;
     private long _clock, _tokenClock, _hits, _vramHits, _hostHits, _diskHits, _misses, _evictions, _restoreFailures;
-    private sealed class Entry(int[] tokens, IRecurrentPrefixSnapshot snapshot, long use, long useClock)
+    private sealed class Entry(int[] tokens, IRecurrentPrefixSnapshot snapshot, long use, long useClock, object? partition)
     {
         public int[] Tokens = tokens;
+        /// <summary>The adapter (by reference) the state was computed with, or null for the base model (#2143).</summary>
+        public readonly object? Partition = partition;
         public IRecurrentPrefixSnapshot? Snapshot = snapshot;
         public RecurrentPrefixDiskStore.FileEntry? Disk;
         public long RawBytes => Snapshot?.ByteCount ?? Disk!.RawBytes;
@@ -75,13 +82,14 @@ internal sealed class RecurrentPrefixSnapshotCache : IDisposable
 
     private long HostBytes => _entries.Where(e => e.Snapshot?.Storage == RecurrentPrefixSnapshotStorage.Host).Sum(e => e.RawBytes);
 
-    public int TryRestore(int[] tokens, IKvCache kv, out string? tier, out double milliseconds)
+    /// <summary>Restores into <paramref name="kv"/> the deepest entry of <paramref name="partition"/> that <paramref name="tokens"/> extends; returns its length, 0 on a miss.</summary>
+    public int TryRestore(int[] tokens, IKvCache kv, out string? tier, out double milliseconds, object? partition = null)
     {
         lock (_gate)
         {
             CheckIdentity(); tier = null; milliseconds = 0;
             _tokenClock += tokens.Length;   // every prompt looked up advances the own-length clock, hit or miss (#1654)
-            var entry = _entries.Where(e => e.Tokens.Length < tokens.Length && tokens.AsSpan(0, e.Tokens.Length).SequenceEqual(e.Tokens))
+            var entry = _entries.Where(e => ReferenceEquals(e.Partition, partition) && e.Tokens.Length < tokens.Length && tokens.AsSpan(0, e.Tokens.Length).SequenceEqual(e.Tokens))
                 .OrderByDescending(e => e.Tokens.Length).FirstOrDefault();
             if (!PrepareRequest(kv, entry) || entry is null || !_entries.Contains(entry)) { _misses++; return 0; }
             long start = Stopwatch.GetTimestamp();
@@ -113,7 +121,8 @@ internal sealed class RecurrentPrefixSnapshotCache : IDisposable
         }
     }
 
-    public bool TryCapture(int[] tokens, IKvCache kv, int length)
+    /// <summary>Captures the first <paramref name="length"/> rows of <paramref name="kv"/> and the live recurrent state as an entry of <paramref name="partition"/>.</summary>
+    public bool TryCapture(int[] tokens, IKvCache kv, int length, object? partition = null)
     {
         lock (_gate)
         {
@@ -126,7 +135,7 @@ internal sealed class RecurrentPrefixSnapshotCache : IDisposable
                 if (!_provider.SupportsPrefixSnapshotStorage(RecurrentPrefixSnapshotStorage.Device)
                     && (!_provider.SupportsPrefixSnapshotStorage(RecurrentPrefixSnapshotStorage.Host) || bytes > _options.HostBudgetBytes)) return false;
                 // Advancing a conversation replaces its own boundary, rather than evicting another conversation.
-                var superseded = _entries.Where(e => e.Tokens.Length <= length
+                var superseded = _entries.Where(e => ReferenceEquals(e.Partition, partition) && e.Tokens.Length <= length
                     && tokens.AsSpan(0, e.Tokens.Length).SequenceEqual(e.Tokens)).MaxBy(e => e.Tokens.Length);
                 if (superseded is not null) Remove(superseded, eviction: false);
                 // Capacity is global across tiers. Reclaim the policy's victim before temporary transport allocations.
@@ -159,9 +168,9 @@ internal sealed class RecurrentPrefixSnapshotCache : IDisposable
                 if (snapshot.ByteCount != bytes || snapshot.PrefixLength != length || snapshot.Identity != _identity)
                     throw new InvalidOperationException("Provider returned an incompatible prefix snapshot.");
                 var prefix = tokens.AsSpan(0, length).ToArray();
-                foreach (var duplicate in _entries.Where(e => e.Tokens.AsSpan().SequenceEqual(prefix)).ToArray()) Remove(duplicate, eviction: false);
+                foreach (var duplicate in _entries.Where(e => ReferenceEquals(e.Partition, partition) && e.Tokens.AsSpan().SequenceEqual(prefix)).ToArray()) Remove(duplicate, eviction: false);
                 while (_entries.Count >= _options.MaxEntries) Remove(Victim(_entries)!, eviction: true);
-                _entries.Add(new Entry(prefix, snapshot, ++_clock, _tokenClock)); snapshot = null;
+                _entries.Add(new Entry(prefix, snapshot, ++_clock, _tokenClock, partition)); snapshot = null;
                 return true;
 
                 IRecurrentPrefixSnapshot? TryDeviceCapture()
@@ -321,6 +330,17 @@ internal sealed class RecurrentPrefixSnapshotCache : IDisposable
     }
     private void ClearCore() { foreach (var e in _entries) Release(e.Snapshot); _entries.Clear(); _disk?.Clear(); }
     public void Clear() { lock (_gate) ClearCore(); }
+
+    /// <summary>Drops every entry of <paramref name="partition"/> (in every tier, its disk files too); the other partitions' entries stay.</summary>
+    public void RemovePartition(object partition)
+    {
+        ArgumentNullException.ThrowIfNull(partition);
+        lock (_gate)
+            foreach (var e in _entries.Where(e => ReferenceEquals(e.Partition, partition)).ToArray()) Remove(e, eviction: false);
+    }
+
+    /// <summary>Entries filed under <paramref name="partition"/> (null = the base model's). Diagnostics and tests.</summary>
+    internal int CountPartition(object? partition) { lock (_gate) return _entries.Count(e => ReferenceEquals(e.Partition, partition)); }
     public void Dispose() { lock (_gate) { ClearCore(); _disk?.Dispose(); } }
 }
 
