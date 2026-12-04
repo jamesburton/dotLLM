@@ -135,6 +135,9 @@ public sealed class Qwen3HybridDenseSplitLoraTests : IDisposable
         using var global = Build(cfg, 0, Blocks, 0, seed: 3);
         using var local = Build(cfg, split, Blocks - split, split, seed: 3);   // the tail's layers, stored slice-local (shapes from the GLOBAL layer kinds)
 
+        // First, before any forward: the correct window is admitted at every split. A tail whose layer kinds are out of step with its layers refuses it here with the typed
+        // message (the assertion names it), where a forward would only fail later with whatever the mismatched layer block throws.
+        Assert.Null(Record.Exception(() => tail.ValidateTailAdapter(new LayerWindowLoraAdapter(global, split, Blocks - split))));
         float[] baseOut = TailLogits(tail, cfg, null);
         float[] viaWindow = TailLogits(tail, cfg, new LayerWindowLoraAdapter(global, split, Blocks - split));
         float[] viaLocal = TailLogits(tail, cfg, local);
@@ -146,8 +149,6 @@ public sealed class Qwen3HybridDenseSplitLoraTests : IDisposable
 
         // Mutant: a window at offset 0 reads the head's factors as the tail's. Where the head's layer kinds differ from the tail's (split 1, 3) the shapes do not
         // fit and the tail refuses it; where they agree (split 2) it runs and must differ.
-        // The correct window is admitted at every split (a tail that read its layer kinds out of step with its layers refuses it here, with the typed message).
-        Assert.Null(Record.Exception(() => tail.ValidateTailAdapter(new LayerWindowLoraAdapter(global, split, Blocks - split))));
         var misOffset = new LayerWindowLoraAdapter(global, 0, Blocks - split);
         if (split % Interval == 0)
             Assert.True(MaxDiff(TailLogits(tail, cfg, misOffset), viaLocal) > 1e-3f, "a window at the wrong offset must be detected");
