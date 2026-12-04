@@ -7,7 +7,8 @@ namespace DotLLM.Tests.Unit.Vulkan;
 
 /// <summary>
 /// Tiny two-layer deepseek2 (MLA) GGUF fixtures and adapters for the Vulkan <c>kv_a_proj_with_mqa</c> / <c>kv_b_proj</c> LoRA tests (#2158).
-/// Every dimension differs (hidden, kvLora + rope, heads * (nope + v), kvLora), so a transposed or mis-strided hook cannot pass, and each
+/// Hidden, heads, nope, rope, v and kvLora are pairwise distinct in both shapes (so nope * rank cannot be mistaken for v * rank, nor nope + v for 2 * nope, and a
+/// transposed or mis-strided hook cannot pass), and each
 /// layer has its own adapter factors, so a wrong-layer hook cannot pass either. The base projections are exact F32 or exactly
 /// Q8_0-representable values, so the "adapter merged into the weights" model is the same network as base + runtime adapter.
 /// </summary>
@@ -20,6 +21,11 @@ internal sealed class MlaKvLoraShape
     public int Rope { get; init; }
     public int VHead { get; init; }
     public int KvLora { get; init; }
+    /// <summary>Magnitude of the kv_a adapter factors: tuned per shape so the delta is comparable to the base row (the kv_a layernorm removes a swamping delta's magnitude, which would hide a scale error).</summary>
+    public float KvAMag { get; init; } = 0.3f;
+    public float KvBMag { get; init; } = 1.0f;
+    /// <summary>Scale of the base attn_q weights: larger makes the attention scores (and so the Q-side kv_b and rope-K deltas) observable in the output.</summary>
+    public float QScale { get; init; } = 0.1f;
     public int Inter { get; init; } = 24;
     public int Vocab { get; init; } = 8;
     public int Layers { get; init; } = 2;
@@ -30,17 +36,26 @@ internal sealed class MlaKvLoraShape
     public int KvBOut => Heads * (Nope + VHead);
 
     /// <summary>The expanded (pre-#913) path: every dimension tiny and non-square.</summary>
-    public static MlaKvLoraShape Expanded { get; } = new() { Name = "expanded", Hidden = 20, Heads = 3, Nope = 4, Rope = 4, VHead = 6, KvLora = 8 };
+    public static MlaKvLoraShape Expanded { get; } = new() { Name = "expanded", Hidden = 20, Heads = 3, Nope = 4, Rope = 6, VHead = 8, KvLora = 12 };
 
     /// <summary>The absorbed path needs kv_lora 512, rope 64, nope / v multiples of 32 and Q8_0 k_b / v_b.</summary>
-    public static MlaKvLoraShape Absorbed { get; } = new() { Name = "absorbed", Hidden = 32, Heads = 2, Nope = 32, Rope = 64, VHead = 32, KvLora = 512, Inter = 32, Q8KvB = true };
+    public static MlaKvLoraShape Absorbed { get; } = new() { Name = "absorbed", Hidden = 48, Heads = 2, Nope = 96, Rope = 64, VHead = 32, KvLora = 512, Inter = 32, Q8KvB = true, KvAMag = 0.2f, QScale = 0.5f };
 }
 
 internal static class MlaKvLoraFixture
 {
     public const float ControlFloor = 5e-3f;
 
-    private static float Gen(long i, int seed, float scale, float center = 0f) => center + scale * MathF.Cos(0.61803398875f * (i + 1) + seed * 0.37f);
+    /// <summary>
+    /// Deterministic pseudo-random value in [-scale, scale): a hash of (index, seed), NOT a cosine of the index. A cosine ramp over a row-major matrix is a rank-2 matrix, which
+    /// confines every activation to a 2-D subspace and makes attention nearly insensitive to the scores, hiding Q-side and rope-K errors.
+    /// </summary>
+    private static float Gen(long i, int seed, float scale, float center = 0f)
+    {
+        uint x = unchecked((uint)(i * 2654435761L + seed * 40503L + 12345L) ^ (uint)((i >> 32) * 97L));
+        x ^= x >> 15; x *= 0x2c1b3c6du; x ^= x >> 12; x *= 0x297a2d39u; x ^= x >> 15;
+        return center + scale * ((x / 4294967296.0f) * 2f - 1f);
+    }
 
     private static float[] Values(long n, int seed, float scale, float center = 0f)
     {
@@ -94,13 +109,14 @@ internal static class MlaKvLoraFixture
     /// <summary>Adapter factors of one site: B [rank, in] and A [out, rank].</summary>
     internal sealed record Site(int Layer, string Proj, int In, int Out, float[] B, float[] A);
 
-    public static List<Site> Sites(MlaKvLoraShape s, int rank, bool kvA, bool kvB, float mag = 1.0f)
+    public static List<Site> Sites(MlaKvLoraShape s, int rank, bool kvA, bool kvB)
     {
         var l = new List<Site>();
+        float magA = s.KvAMag, magB = s.KvBMag;
         for (int layer = 0; layer < s.Layers; layer++)
         {
-            if (kvA) l.Add(new Site(layer, "kv_a_proj_with_mqa", s.Hidden, s.KvAOut, Values((long)rank * s.Hidden, 7000 + layer * 13, mag), Values((long)s.KvAOut * rank, 7100 + layer * 13, mag)));
-            if (kvB) l.Add(new Site(layer, "kv_b_proj", s.KvLora, s.KvBOut, Values((long)rank * s.KvLora, 7200 + layer * 13, mag), Values((long)s.KvBOut * rank, 7300 + layer * 13, mag)));
+            if (kvA) l.Add(new Site(layer, "kv_a_proj_with_mqa", s.Hidden, s.KvAOut, Values((long)rank * s.Hidden, 7000 + layer * 13, magA), Values((long)s.KvAOut * rank, 7100 + layer * 13, magA)));
+            if (kvB) l.Add(new Site(layer, "kv_b_proj", s.KvLora, s.KvBOut, Values((long)rank * s.KvLora, 7200 + layer * 13, magB), Values((long)s.KvBOut * rank, 7300 + layer * 13, magB)));
         }
         return l;
     }
@@ -157,7 +173,7 @@ internal static class MlaKvLoraFixture
             int sd = 100 * (l + 1);
             AddF32(b, p + "attn_norm.weight", [s.Hidden], Values(s.Hidden, sd + 4, 0.1f, 1f));
             AddF32(b, p + "ffn_norm.weight", [s.Hidden], Values(s.Hidden, sd + 5, 0.1f, 1f));
-            AddF32(b, p + "attn_q.weight", [s.Hidden, s.Heads * (s.Nope + s.Rope)], Values((long)s.Hidden * s.Heads * (s.Nope + s.Rope), sd + 6, 0.1f));
+            AddF32(b, p + "attn_q.weight", [s.Hidden, s.Heads * (s.Nope + s.Rope)], Values((long)s.Hidden * s.Heads * (s.Nope + s.Rope), sd + 6, s.QScale));
             float[] kva = Values((long)s.Hidden * s.KvAOut, sd + 7, 0.1f);
             AddF32(b, p + "attn_kv_a_norm.weight", [s.KvLora], Values(s.KvLora, sd + 8, 0.1f, 1f));
             var (kb, vb, kq, vq) = KvB(s, l);
@@ -204,6 +220,25 @@ internal static class MlaKvLoraFixture
             AddF32(b, p + "ffn_down.weight", [s.Inter, s.Hidden], Values((long)s.Inter * s.Hidden, sd + 14, 0.1f));
         }
         return b.WriteToTempFile();
+    }
+
+    /// <summary>The CPU oracle for one token stream: a full recompute of the prefix (no cache) at the prefill and after each of <paramref name="decodeSteps"/> decode tokens, last row each time.</summary>
+    public static float[] CpuStream(string path, MlaKvLoraShape s, int[] prefill, int decodeSteps, DotLLM.Core.Lora.ILoraAdapter? adapter)
+    {
+        using var gguf = DotLLM.Models.Gguf.GgufFile.Open(path);
+        var config = DotLLM.Models.Gguf.GgufModelConfigExtractor.Extract(gguf.Metadata);
+        using var model = DotLLM.Models.Architectures.TransformerModel.LoadFromGguf(gguf, config);
+        var seq = new List<int>(prefill);
+        var rows = new List<float>();
+        for (int step = 0; step <= decodeSteps; step++)
+        {
+            if (step > 0) seq.Add(((step - 1) * 3 + 2) % s.Vocab);
+            int[] t = seq.ToArray();
+            using ITensor l = model.Forward(t, Enumerable.Range(0, t.Length).ToArray(), deviceId: -1, kvCache: null, adapter);
+            float[] all = Copy(l);
+            rows.AddRange(all[((t.Length - 1) * s.Vocab)..]);
+        }
+        return rows.ToArray();
     }
 
     public static unsafe float[] Copy(ITensor t)

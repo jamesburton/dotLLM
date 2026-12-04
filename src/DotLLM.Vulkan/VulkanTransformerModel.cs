@@ -127,9 +127,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 return mla is { QLoraRank: > 0 } ? null : "no factorised Q on this layer";
             case "kv_b_proj":
                 if (mla is null) return "not an MLA layer";
-                if (!_mlaAbsorbed) return null;
                 // Absorbed path (#2158): the delta is applied on the absorbed product's inputs / outputs, never by materialising kv_b.
-                if (_mlaLoraHead is null) return "the MLA LoRA head kernel (mla_lora_head_f32.spv) is not available in this build";
+                if (_mlaAbsorbed && _mlaLoraHead is null) return "the MLA LoRA head kernel (mla_lora_head_f32.spv) is not available in this build";
                 {
                     var c = Config.MlaConfig!;
                     int kvOut = Config.NumAttentionHeads * (c.QkNopeHeadDim + c.VHeadDim);
@@ -1080,6 +1079,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     private bool _mlaAbsorbed;
     private MlaKvPrepKernel? _mlaKvPrep;
     private MlaHeadGemmQ8Kernel? _mlaHeadGemm;
+    private MlaLoraHeadKernel? _mlaLoraHeadBo, _mlaLoraHeadBx;   // BF16-intermediate variants of the absorbed kv_b stages (#2158); null without storageBuffer16BitAccess
     private MlaLoraHeadKernel? _mlaLoraHead;   // #2158: strided per-head LoRA GEMV (kv_a split halves, absorbed kv_b); null when the SPIR-V is absent
     private MlaAbsorbedAttentionKernel? _mlaAbsAttn;
     /// <summary>True when this model runs MLA in the absorbed latent form (#913).</summary>
@@ -3160,7 +3160,15 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (hasMoe && config.Moe is { SigmoidGating: true })
             model._moeTopkSigmoid = MoeTopKSigmoidBiasF32Kernel.Create(device, spvDir);
         if (hasMla && File.Exists(Path.Combine(spvDir, "mla_lora_head_f32.spv")))
+        {
             model._mlaLoraHead = MlaLoraHeadKernel.Create(device, spvDir);
+            if (device.NumericFeatures.StorageBuffer16BitAccess
+                && File.Exists(Path.Combine(spvDir, "mla_lora_head_bo.spv")) && File.Exists(Path.Combine(spvDir, "mla_lora_head_bx.spv")))
+            {
+                model._mlaLoraHeadBo = MlaLoraHeadKernel.Create(device, spvDir, MlaLoraHeadKernel.Tmp.Bf16Out);
+                model._mlaLoraHeadBx = MlaLoraHeadKernel.Create(device, spvDir, MlaLoraHeadKernel.Tmp.Bf16In);
+            }
+        }
         if (mlaAbsorbed)
         {
             model._mlaAbsorbed = true;
@@ -4390,9 +4398,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
         bool resized = _state.EnsureCapacity(seqLen);
-        bool loraResized = _state.EnsureLoraScratch(vkLora.Rank, vkLora.MaxOutputDim);
+        // The absorbed kv_b chains use neither LoraDelta nor LoraDeltaSum, so their wide output (heads * (nope + v)) must not size those F32 scratches.
+        bool loraResized = _state.EnsureLoraScratch(vkLora.Rank, Math.Max(1, _mlaAbsorbed ? vkLora.MaxOutputDimExcept("kv_b_proj") : vkLora.MaxOutputDim));
         if (_mlaAbsorbed && vkLora.Has("kv_b_proj"))
-            loraResized |= _state.EnsureMlaLoraHeadTmp(Config.NumAttentionHeads * vkLora.Rank);   // [seqLen, heads * rank] stage-1 scratch of the absorbed kv_b delta (#2158)
+            loraResized |= _state.EnsureMlaLoraHeadTmp(Config.NumAttentionHeads * vkLora.Rank * (MlaHeadTmpBf16 ? sizeof(ushort) : sizeof(float)));   // [seqLen, heads * rank] stage-1 scratch of the absorbed kv_b delta (#2158)
         if (resized || loraResized)
             InvalidateKernelCaches();
 
@@ -6555,6 +6564,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _mlaHeadGemm?.InvalidateDescriptorCache();
         _mlaAbsAttn?.InvalidateDescriptorCache();
         _mlaLoraHead?.InvalidateDescriptorCache();
+        _mlaLoraHeadBo?.InvalidateDescriptorCache();
+        _mlaLoraHeadBx?.InvalidateDescriptorCache();
         _moeTopkSoftmax?.InvalidateDescriptorCache();
         _moeTopkSigmoid?.InvalidateDescriptorCache();
         _moeIndexedMatmul?.InvalidateDescriptorCache();
@@ -6867,8 +6878,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         BarrierComputeToCompute(cmdBuf);
         // kv_a_proj_with_mqa delta over the full fused [kvLora + rope] row (#2158); the latent norm / rope below read the adapted rows.
         if (MlaLoraMutant != MlaLoraMutantKind.SkipKvA)
-            MaybeApplyLoraDelta(cmdBuf, MlaLoraMutant == MlaLoraMutantKind.WrongLayer ? layer ^ 1 : layer, "kv_a_proj_with_mqa", _state.NormOutput, _state.MlaKvA!,
-                seqLen, hidden, cDim);
+        {
+            // The generic delta kernel has no scale input, so the ScaleX2 mutant doubles the delta by applying it twice.
+            for (int rep = MlaLoraMutant == MlaLoraMutantKind.ScaleX2 ? 2 : 1; rep > 0; rep--)
+                MaybeApplyLoraDelta(cmdBuf, MlaLoraMutant == MlaLoraMutantKind.WrongLayer ? layer ^ 1 : layer, "kv_a_proj_with_mqa", _state.NormOutput, _state.MlaKvA!,
+                    seqLen, hidden, cDim);
+        }
         DpStamp(cmdBuf, DpCatMlaProj);
 
         // latent cache row: rmsnorm(c_kv) | rope(k_pe), written in place
@@ -6946,12 +6961,19 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     }
 
     /// <summary>Test seam (#2158): a deliberately wrong MLA LoRA hook, so a test can prove it fails against a broken implementation. <c>None</c> in production.</summary>
-    internal enum MlaLoraMutantKind { None, SkipKvA, SkipKvBQ, SkipKvBV, WrongLayer, ScaleX2 }
+    internal enum MlaLoraMutantKind { None, SkipKvA, SkipKvARope, SkipKvBQ, SkipKvBV, WrongLayer, ScaleX2 }
 
     /// <summary>The active <see cref="MlaLoraMutantKind"/>; never set outside tests.</summary>
     internal static MlaLoraMutantKind MlaLoraMutant;
 
     private static float MlaMutMul => MlaLoraMutant == MlaLoraMutantKind.ScaleX2 ? 2f : 1f;
+
+    /// <summary>Test seam: stage-1 intermediate of the absorbed kv_b chains as BF16 (true) or F32 (false); null follows <c>DOTLLM_LORA_TMP</c> (BF16 by default, <c>f32</c> opts out; the shared strict parser).</summary>
+    internal static bool? MlaLoraHeadTmpBf16Override;
+
+    /// <summary>BF16 intermediate for the absorbed kv_b chains: wanted by the mode and supported (the BF16 shaders need <c>storageBuffer16BitAccess</c>), else F32.</summary>
+    private bool MlaHeadTmpBf16 => _mlaLoraHeadBo is not null && _mlaLoraHeadBx is not null
+        && (MlaLoraHeadTmpBf16Override ?? VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")));
 
     private VulkanLoraAdapter.LayerBuffers? MlaLoraSite(int layer, string proj)
         => _currentLora?.Get(MlaLoraMutant == MlaLoraMutantKind.WrongLayer ? layer ^ 1 : layer, proj);
@@ -6962,7 +6984,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// </summary>
     private void ApplyMlaKvASplitLora(nint cmdBuf, int layer, VulkanWeights.MlaLayerBuffers mlaW, int seqLen)
     {
-        if (MlaLoraMutant == MlaLoraMutantKind.SkipKvA || MlaLoraSite(layer, "kv_a_proj_with_mqa") is not { } w) return;
+        if (MlaLoraMutant == MlaLoraMutantKind.SkipKvA || MlaLoraSite(layer, "kv_a_proj_with_mqa") is not { } w) return;   // SkipKvARope drops only the rope half below
         int hidden = mlaW.HiddenSize, kvLora = mlaW.KvLoraRank, rope = mlaW.QkRopeHeadDim;
         if (w.InputDim != hidden || w.OutputDim != kvLora + rope)
             throw new InvalidOperationException($"LoRA kv_a_proj_with_mqa layer={layer} shape ({w.InputDim}x{w.OutputDim}) does not match the base projection ({hidden}x{kvLora + rope}).");
@@ -6975,8 +6997,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         BarrierComputeToCompute(cmdBuf);
         head.Record(cmdBuf, w.A, tmp, _state.MlaKvLatent!, m: kvLora, k: r, numHeads: 1, seqLen: seqLen,
             xTokStride: r, xHeadStride: 0, oTokStride: kvLora, oHeadStride: 0, wBase: 0, wHeadStride: 0, wIStride: r, wJStride: 1, accumulate: true, mul: mul);
-        head.Record(cmdBuf, w.A, tmp, _state.MlaKPe!, m: rope, k: r, numHeads: 1, seqLen: seqLen,
-            xTokStride: r, xHeadStride: 0, oTokStride: rope, oHeadStride: 0, wBase: (long)kvLora * r, wHeadStride: 0, wIStride: r, wJStride: 1, accumulate: true, mul: mul);
+        if (MlaLoraMutant != MlaLoraMutantKind.SkipKvARope)
+            head.Record(cmdBuf, w.A, tmp, _state.MlaKPe!, m: rope, k: r, numHeads: 1, seqLen: seqLen,
+                xTokStride: r, xHeadStride: 0, oTokStride: rope, oHeadStride: 0, wBase: (long)kvLora * r, wHeadStride: 0, wIStride: r, wJStride: 1, accumulate: true, mul: mul);
         BarrierComputeToCompute(cmdBuf);
     }
 
@@ -6990,16 +7013,16 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     private void ApplyAbsorbedKvBLoraQ(nint cmdBuf, int layer, VulkanWeights.MlaLayerBuffers mlaW, int seqLen)
     {
         if (MlaLoraMutant == MlaLoraMutantKind.SkipKvBQ || MlaLoraSite(layer, "kv_b_proj") is not { } w) return;
-        var (head, tmp) = AbsorbedKvBScratch(w, mlaW);
+        var (head1, head2, tmp) = AbsorbedKvBScratch(w, mlaW);
         int H = mlaW.NumHeads, nope = mlaW.QkNopeHeadDim, v = mlaW.VHeadDim, kvLora = mlaW.KvLoraRank, r = w.Rank;
         int cDim = kvLora + mlaW.QkRopeHeadDim, qkHead = mlaW.QkHeadDim;
         // u[t,h,r'] = sum_n A[h*(nope+v) + n, r'] * q_nope[t,h,n]
-        head.Record(cmdBuf, w.A, _state.MlaQ!, tmp, m: r, k: nope, numHeads: H, seqLen: seqLen,
+        head1.Record(cmdBuf, w.A, _state.MlaQ!, tmp, m: r, k: nope, numHeads: H, seqLen: seqLen,
             xTokStride: H * qkHead, xHeadStride: qkHead, oTokStride: H * r, oHeadStride: r,
             wBase: 0, wHeadStride: (nope + v) * r, wIStride: 1, wJStride: r, accumulate: false);
         BarrierComputeToCompute(cmdBuf);
         // q_abs[t,h,i<kvLora] += sum_r' B[r', i] * u[t,h,r']   (the rope slice [kvLora, cDim) is untouched)
-        head.Record(cmdBuf, w.B, tmp, _state.MlaQAbs!, m: kvLora, k: r, numHeads: H, seqLen: seqLen,
+        head2.Record(cmdBuf, w.B, tmp, _state.MlaQAbs!, m: kvLora, k: r, numHeads: H, seqLen: seqLen,
             xTokStride: H * r, xHeadStride: r, oTokStride: H * cDim, oHeadStride: cDim,
             wBase: 0, wHeadStride: 0, wIStride: 1, wJStride: kvLora, accumulate: true, mul: MlaMutMul);
         BarrierComputeToCompute(cmdBuf);
@@ -7008,28 +7031,28 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     private void ApplyAbsorbedKvBLoraV(nint cmdBuf, int layer, VulkanWeights.MlaLayerBuffers mlaW, int seqLen)
     {
         if (MlaLoraMutant == MlaLoraMutantKind.SkipKvBV || MlaLoraSite(layer, "kv_b_proj") is not { } w) return;
-        var (head, tmp) = AbsorbedKvBScratch(w, mlaW);
+        var (head1, head2, tmp) = AbsorbedKvBScratch(w, mlaW);
         int H = mlaW.NumHeads, nope = mlaW.QkNopeHeadDim, v = mlaW.VHeadDim, kvLora = mlaW.KvLoraRank, r = w.Rank;
         // w[t,h,r'] = sum_j B[r', j] * lat[t,h,j]
-        head.Record(cmdBuf, w.B, _state.MlaLatOut!, tmp, m: r, k: kvLora, numHeads: H, seqLen: seqLen,
+        head1.Record(cmdBuf, w.B, _state.MlaLatOut!, tmp, m: r, k: kvLora, numHeads: H, seqLen: seqLen,
             xTokStride: H * kvLora, xHeadStride: kvLora, oTokStride: H * r, oHeadStride: r,
             wBase: 0, wHeadStride: 0, wIStride: kvLora, wJStride: 1, accumulate: false);
         BarrierComputeToCompute(cmdBuf);
         // out[t,h,i<v] += sum_r' A[h*(nope+v) + nope + i, r'] * w[t,h,r']
-        head.Record(cmdBuf, w.A, tmp, _state.MlaAttnOutput!, m: v, k: r, numHeads: H, seqLen: seqLen,
+        head2.Record(cmdBuf, w.A, tmp, _state.MlaAttnOutput!, m: v, k: r, numHeads: H, seqLen: seqLen,
             xTokStride: H * r, xHeadStride: r, oTokStride: H * v, oHeadStride: v,
             wBase: (long)nope * r, wHeadStride: (nope + v) * r, wIStride: r, wJStride: 1, accumulate: true, mul: MlaMutMul);
         BarrierComputeToCompute(cmdBuf);
     }
 
-    private (MlaLoraHeadKernel Head, VulkanDevice.Buffer Tmp) AbsorbedKvBScratch(VulkanLoraAdapter.LayerBuffers w, VulkanWeights.MlaLayerBuffers mlaW)
+    private (MlaLoraHeadKernel Stage1, MlaLoraHeadKernel Stage2, VulkanDevice.Buffer Tmp) AbsorbedKvBScratch(VulkanLoraAdapter.LayerBuffers w, VulkanWeights.MlaLayerBuffers mlaW)
     {
         int kvOut = mlaW.NumHeads * (mlaW.QkNopeHeadDim + mlaW.VHeadDim);
         if (w.InputDim != mlaW.KvLoraRank || w.OutputDim != kvOut)
             throw new InvalidOperationException($"LoRA kv_b_proj shape ({w.InputDim}x{w.OutputDim}) does not match the base projection ({mlaW.KvLoraRank}x{kvOut}).");
-        var head = _mlaLoraHead ?? throw new InvalidOperationException("mla_lora_head_f32 kernel is not available.");
+        var f32 = _mlaLoraHead ?? throw new InvalidOperationException("mla_lora_head_f32 kernel is not available.");
         var tmp = _state.MlaLoraHeadTmp ?? throw new InvalidOperationException("MlaLoraHeadTmp scratch is null — EnsureMlaLoraHeadTmp was not called before a LoRA-active Forward.");
-        return (head, tmp);
+        return MlaHeadTmpBf16 ? (_mlaLoraHeadBo!, _mlaLoraHeadBx!, tmp) : (f32, f32, tmp);
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -11003,6 +11026,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _mlaHeadGemm?.Dispose();
         _mlaAbsAttn?.Dispose();
         _mlaLoraHead?.Dispose();
+        _mlaLoraHeadBo?.Dispose();
+        _mlaLoraHeadBx?.Dispose();
         _mlaRope?.Dispose();
         _mlaAttention?.Dispose();
         _biasAdd.Dispose();

@@ -385,7 +385,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         Assert.Contains("layer 0 'kv_a_proj_with_mqa'", ex.Message);
         Assert.Contains("layer 0 'q_proj'", ex.Message);
         Assert.Contains("layer 0 'k_proj'", ex.Message);
-        Assert.Equal(absorbed, ex.Message.Contains("layer 0 'kv_b_proj'"));   // the expanded path leaves the kv_b shape to the per-forward check
+        Assert.Contains("layer 0 'kv_b_proj'", ex.Message);   // a wrong kv_b shape is refused on the expanded and the absorbed path alike (#2158)
         Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(m, VkAdapter((0, "kv_a_proj_with_mqa", VkH, 9))));
         // A build without the head kernel refuses the sites that need it instead of dropping them.
         SetField(m, "_mlaLoraHead", null);
