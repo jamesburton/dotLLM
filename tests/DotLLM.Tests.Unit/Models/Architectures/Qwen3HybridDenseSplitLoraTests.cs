@@ -16,7 +16,9 @@ namespace DotLLM.Tests.Unit.Models.Architectures;
 /// </summary>
 public sealed class Qwen3HybridDenseSplitLoraTests : IDisposable
 {
-    private const int Blocks = 4, Interval = 2, Split = 2;   // [GDN, Attn, GDN, Attn], tail owns layers 2 and 3
+    // [GDN, Attn, GDN, Attn]. Split 2 keeps the tail in step with the layer pattern, so a tail that read the GLOBAL layer kinds from index 0 would pass there:
+    // splits 1 and 3 put the tail out of step (item 6 of the #2152 review; that mutant passed every case at split 2 alone).
+    private const int Blocks = 4, Interval = 2, Split = 2;
     private readonly string _scratch = Directory.CreateTempSubdirectory("dotllm-split-lora-").FullName;
 
     public void Dispose()
@@ -122,42 +124,56 @@ public sealed class Qwen3HybridDenseSplitLoraTests : IDisposable
     /// The CPU tail under the window of a GLOBAL adapter equals the tail under an adapter built directly with slice-local indices from the same factors; the adapter acts;
     /// and a mis-offset window (the mutant: first = 0, so the tail would read the head's factors) is detected.
     /// </summary>
-    [Fact]
-    public void Tail_UnderTheWindowOfAGlobalAdapter_EqualsTheSliceLocalReference_AndAMisOffsetWindowIsDetected()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void Tail_UnderTheWindowOfAGlobalAdapter_EqualsTheSliceLocalReference_AndAMisOffsetWindowIsDetected(int split)
     {
         var (gguf, cfg) = Open(); using var _ = gguf;
-        using var tail = Qwen3HybridDenseTransformerModel.LoadTailFromGguf(gguf, cfg, Split, ThreadingConfig.SingleThreaded);
+        using var tail = Qwen3HybridDenseTransformerModel.LoadTailFromGguf(gguf, cfg, split, ThreadingConfig.SingleThreaded);
         using var global = Build(cfg, 0, Blocks, 0, seed: 3);
-        using var local = Build(cfg, Split, Blocks - Split, Split, seed: 3);   // the tail's layers, stored slice-local
+        using var local = Build(cfg, split, Blocks - split, split, seed: 3);   // the tail's layers, stored slice-local (shapes from the GLOBAL layer kinds)
 
         float[] baseOut = TailLogits(tail, cfg, null);
-        float[] viaWindow = TailLogits(tail, cfg, new LayerWindowLoraAdapter(global, Split, Blocks - Split));
+        float[] viaWindow = TailLogits(tail, cfg, new LayerWindowLoraAdapter(global, split, Blocks - split));
         float[] viaLocal = TailLogits(tail, cfg, local);
-        float[] misOffset = TailLogits(tail, cfg, new LayerWindowLoraAdapter(global, 0, Blocks - Split));   // mutant: head factors read as the tail's
         float[] again = TailLogits(tail, cfg, null);
 
         Assert.True(MaxDiff(baseOut, viaLocal) > 1e-3f, "the tail adapter must act");
         Assert.True(MaxDiff(viaWindow, viaLocal) < 1e-6f, "the window of a global adapter must reproduce the slice-local adapter");
-        Assert.True(MaxDiff(misOffset, viaLocal) > 1e-3f, "a window at the wrong offset must be detected");
         Assert.True(MaxDiff(again, baseOut) < 1e-6f, "the adapter must not stick to the tail");
+
+        // Mutant: a window at offset 0 reads the head's factors as the tail's. Where the head's layer kinds differ from the tail's (split 1, 3) the shapes do not
+        // fit and the tail refuses it; where they agree (split 2) it runs and must differ.
+        var misOffset = new LayerWindowLoraAdapter(global, 0, Blocks - split);
+        if (split % Interval == 0)
+            Assert.True(MaxDiff(TailLogits(tail, cfg, misOffset), viaLocal) > 1e-3f, "a window at the wrong offset must be detected");
+        else
+            Assert.ThrowsAny<NotSupportedException>(() => tail.ValidateTailAdapter(misOffset));
     }
 
     /// <summary>An adapter site that does not exist on the tail's layer kind is refused by the tail's validator before any compute.</summary>
-    [Fact]
-    public void Tail_RefusesAnAdapterSiteOfTheWrongLayerKind()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void Tail_RefusesAnAdapterSiteOfTheWrongLayerKind(int split)
     {
         var (gguf, cfg) = Open(); using var _ = gguf;
-        using var tail = Qwen3HybridDenseTransformerModel.LoadTailFromGguf(gguf, cfg, Split, ThreadingConfig.SingleThreaded);
+        using var tail = Qwen3HybridDenseTransformerModel.LoadTailFromGguf(gguf, cfg, split, ThreadingConfig.SingleThreaded);
         using var good = Build(cfg, 0, Blocks, 0, seed: 3);
-        // global layer 2 is GDN: give it an attention-only site.
+        // The tail's first layer gets a site of the OTHER kind (by its GLOBAL kind): an attention-only k_proj on a GDN layer, a GDN-only in_proj_z on an attention layer.
+        bool gdn = cfg.HybridLayout!.LayerKind[split] == HybridLayerKind.GatedDeltaNet;
+        string wrongSite = gdn ? "k_proj" : "in_proj_z";
         using var bad = new LoraAdapter("bad", 1, 1f, ["q_proj"]);
         unsafe
         {
             nint b = LoraAdapter.AllocAligned(cfg.HiddenSize), a = LoraAdapter.AllocAligned(cfg.HiddenSize);
-            bad.AddLayerWeights(Split, "k_proj", new LoraLayerWeights(a, b, cfg.HiddenSize, cfg.HiddenSize));
+            bad.AddLayerWeights(split, wrongSite, new LoraLayerWeights(a, b, cfg.HiddenSize, cfg.HiddenSize));
         }
-        Assert.ThrowsAny<NotSupportedException>(() => tail.ValidateTailAdapter(new LayerWindowLoraAdapter(bad, Split, Blocks - Split)));
-        tail.ValidateTailAdapter(new LayerWindowLoraAdapter(good, Split, Blocks - Split));   // control: the good one passes
+        Assert.ThrowsAny<NotSupportedException>(() => tail.ValidateTailAdapter(new LayerWindowLoraAdapter(bad, split, Blocks - split)));
+        tail.ValidateTailAdapter(new LayerWindowLoraAdapter(good, split, Blocks - split));   // control: the good one passes
     }
 
     private static unsafe LoraAdapter OneSite(int layer, bool dora = false)
@@ -170,7 +186,8 @@ public sealed class Qwen3HybridDenseSplitLoraTests : IDisposable
 
     /// <summary>
     /// A window silently FILTERS an entry of a layer the model does not have (it belongs to no window), so a split host that validates only the windows would drop it. The
-    /// whole-model check refuses it; in-range layers and the self-conditioning sentinel pass. Found on the CUDA pipeline: an adapter with a layer-6 entry on a 4-layer model ran.
+    /// whole-model check refuses it; in-range layers pass. Found on the CUDA pipeline: an adapter with a layer-6 entry on a 4-layer model ran. The diffusion
+    /// self-conditioning entry belongs to no window either and has no site on a split host: refused by name (#2152 review item 8), not dropped.
     /// </summary>
     [Fact]
     public void RequireWithinModel_RefusesAnEntryOfALayerTheModelDoesNotHave_WhichAWindowWouldSilentlyDrop()
@@ -183,7 +200,9 @@ public sealed class Qwen3HybridDenseSplitLoraTests : IDisposable
         Assert.Contains("layer 6", ex.Message);
         LayerWindowLoraAdapter.RequireWithinModel(inRange, Blocks);
         using var sentinel = OneSite(LoraAdapter.SelfConditioningLayerIndex);
-        LayerWindowLoraAdapter.RequireWithinModel(sentinel, Blocks);
+        Assert.Empty(new LayerWindowLoraAdapter(sentinel, 0, Blocks).EnumerateWeights()!);   // the hazard: no window carries it
+        var sc = Assert.Throws<LoraNotSupportedException>(() => LayerWindowLoraAdapter.RequireWithinModel(sentinel, Blocks));
+        Assert.Contains("self-conditioning", sc.Message);
     }
 
     /// <summary>A window must report the wrapped adapter's DoRA, or a per-host DoRA refusal that sees only the window would run it as plain LoRA.</summary>
