@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Models;
@@ -95,28 +96,62 @@ public sealed class CudaQwen3HybridDenseAdapterSpeculationTests : IDisposable
 
     // ── Draft-model / prompt-lookup under an adapter (#2143): the hosts claim SupportsSpeculativeVerifyWithAdapter on these checks. ──
 
-    private SpecCase CudaCase(string name) => name switch
+    // Isolation arms for the draft-model cases (#2143 runner failures at d1e559d6): "+cpudraft" drafts with the CPU model of the same fixture (one model
+    // on the device), "+nograph" keeps both CUDA models on the eager path (dense UseGraphCapture off; hybrid DecodeGraphOverride = false for the test).
+    private SpecCase CudaCase(string name)
     {
-        "cuda-dense-qwen3" => new SpecCase(name, (dir, tag) =>
+        string baseName = name.Split('+')[0];
+        bool cpuDraft = name.Contains("+cpudraft", StringComparison.Ordinal);
+        bool noGraph = name.Contains("+nograph", StringComparison.Ordinal);
+        SpecCase c = baseName switch
         {
-            var gguf = GgufFile.Open(AdapterSpeculationCases.DenseFixture(dir, tag));
-            var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
-            var m = CudaTransformerModel.LoadFromGguf(gguf, config, deviceId: 0, _ptx);
-            return new LoadedSpecModel(m, n => m.CreateKvCache(n), gguf);
-        }, c => SyntheticLoraAdapters.Dense(c, "dense-style", seed: 11), 24),
-        "cuda-qwen35-hybrid" => new SpecCase(name, (dir, tag) =>
-        {
-            var gguf = GgufFile.Open(AdapterSpeculationCases.HybridFixture(dir, tag));
-            var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
-            var m = CudaQwen3HybridDenseTransformerModel.LoadFromGguf(gguf, config, deviceId: 0, _ptx);
-            return new LoadedSpecModel(m, n => m.CreateKvCache(n), gguf);
-        }, c => SyntheticLoraAdapters.Qwen35Hybrid(c, "hybrid-style", seed: 5), 30),
-        _ => throw new ArgumentException(name),
-    };
+            "cuda-dense-qwen3" => new SpecCase(name, (dir, tag) =>
+            {
+                var gguf = GgufFile.Open(AdapterSpeculationCases.DenseFixture(dir, tag));
+                var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+                var m = CudaTransformerModel.LoadFromGguf(gguf, config, deviceId: 0, _ptx);
+                if (noGraph) m.UseGraphCapture = false;
+                return new LoadedSpecModel(m, n => m.CreateKvCache(n), gguf);
+            }, c => SyntheticLoraAdapters.Dense(c, "dense-style", seed: 11), 24)
+            {
+                Probe = m => m is CudaTransformerModel d ? $"cuda-dense#{RuntimeHelpers.GetHashCode(d) % 1000} graphCapture={d.UseGraphCapture} eagerDecodes={d.EagerDecodeCount}" : m.GetType().Name,
+                CpuReference = AdapterSpeculationCases.CpuDense,
+            },
+            "cuda-qwen35-hybrid" => new SpecCase(name, (dir, tag) =>
+            {
+                var gguf = GgufFile.Open(AdapterSpeculationCases.HybridFixture(dir, tag));
+                var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+                var m = CudaQwen3HybridDenseTransformerModel.LoadFromGguf(gguf, config, deviceId: 0, _ptx);
+                return new LoadedSpecModel(m, n => m.CreateKvCache(n), gguf);
+            }, c => SyntheticLoraAdapters.Qwen35Hybrid(c, "hybrid-style", seed: 5), 30)
+            {
+                Probe = m => m is CudaQwen3HybridDenseTransformerModel h
+                    ? $"cuda-hybrid#{RuntimeHelpers.GetHashCode(h) % 1000} graph(launches,aheadHits,inst,eagerFallbacks)={h.DecodeGraphCounts} allocEpoch={CudaQwen3HybridDenseTransformerModel.DeviceAllocEpoch}"
+                    : m.GetType().Name,
+                CpuReference = AdapterSpeculationCases.CpuHybrid,
+            },
+            _ => throw new ArgumentException(name),
+        };
+        if (cpuDraft) c = c with { LoadDraft = baseName == "cuda-dense-qwen3" ? AdapterSpeculationCases.CpuDense.Load : AdapterSpeculationCases.CpuHybrid.Load };
+        return c;
+    }
+
+    // "+nograph" on the hybrid flips a process-wide switch: set for the duration of one test (the class runs in the CUDA collection, serially).
+    private static T WithGraphs<T>(string name, Func<T> run)
+    {
+        if (!name.Contains("+nograph", StringComparison.Ordinal)) return run();
+        var before = CudaQwen3HybridDenseTransformerModel.DecodeGraphOverride;
+        CudaQwen3HybridDenseTransformerModel.DecodeGraphOverride = false;
+        try { return run(); }
+        finally { CudaQwen3HybridDenseTransformerModel.DecodeGraphOverride = before; }
+    }
+
+    private static readonly string[] Models = ["cuda-dense-qwen3", "cuda-qwen35-hybrid"];
+    private static readonly string[] DraftIsolationArms = ["+cpudraft", "+nograph"];
 
     public static IEnumerable<object[]> EngineCases()
     {
-        foreach (string m in new[] { "cuda-dense-qwen3", "cuda-qwen35-hybrid" })
+        foreach (string m in Models)
             foreach (bool lookup in new[] { false, true })
                 foreach (bool streaming in new[] { false, true })
                     yield return [m, lookup, streaming];
@@ -124,9 +159,25 @@ public sealed class CudaQwen3HybridDenseAdapterSpeculationTests : IDisposable
 
     public static IEnumerable<object[]> DecoderCases()
     {
-        foreach (string m in new[] { "cuda-dense-qwen3", "cuda-qwen35-hybrid" })
+        foreach (string m in Models)
             foreach (bool lookup in new[] { false, true })
                 yield return [m, lookup];
+    }
+
+    /// <summary>Diagnostic arms of the draft-model cases only (lookup has no second model): the same checks with the drafter on the CPU, or with graphs off.</summary>
+    public static IEnumerable<object[]> DraftIsolationEngineCases()
+    {
+        foreach (string m in Models)
+            foreach (string arm in DraftIsolationArms)
+                foreach (bool streaming in new[] { false, true })
+                    yield return [m + arm, streaming];
+    }
+
+    public static IEnumerable<object[]> DraftIsolationDecoderCases()
+    {
+        foreach (string m in Models)
+            foreach (string arm in DraftIsolationArms)
+                yield return [m + arm];
     }
 
     [SkippableTheory]
@@ -143,5 +194,25 @@ public sealed class CudaQwen3HybridDenseAdapterSpeculationTests : IDisposable
     {
         RequireCuda();
         AdapterSpeculationCases.DecoderRounds_UnderAdapter_MatchPlain_AndDroppingTheAdapterDiverges(_dir, CudaCase(model), lookup, _out);
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(DraftIsolationEngineCases))]
+    public async Task DraftIsolation_TextGenerator_UnderAdapter_EqualsPlain(string model, bool streaming)
+    {
+        RequireCuda();
+        await WithGraphs(model, () => AdapterSpeculationCases.TextGenerator_UnderAdapter_EqualsPlain(_dir, CudaCase(model), lookup: false, streaming, _out));
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(DraftIsolationDecoderCases))]
+    public void DraftIsolation_DecoderRounds_UnderAdapter_MatchPlain(string model)
+    {
+        RequireCuda();
+        WithGraphs(model, () =>
+        {
+            AdapterSpeculationCases.DecoderRounds_UnderAdapter_MatchPlain_AndDroppingTheAdapterDiverges(_dir, CudaCase(model), lookup: false, _out);
+            return 0;
+        });
     }
 }

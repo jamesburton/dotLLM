@@ -94,7 +94,7 @@ public sealed class VulkanQwen3HybridDenseAdapterSpeculationTests : IDisposable
             var device = VulkanDevice.Create();
             var m = VulkanTransformerModel.LoadFromGguf(device, gguf, config, _spvDir);
             return new LoadedSpecModel(m, n => m.CreateKvCache(n), gguf, device);
-        }, c => SyntheticLoraAdapters.Dense(c, "dense-style", seed: 11), 24),
+        }, c => SyntheticLoraAdapters.Dense(c, "dense-style", seed: 11), 24) { CpuReference = AdapterSpeculationCases.CpuDense },
         "vulkan-qwen35-hybrid" => new SpecCase(name, (dir, tag) =>
         {
             var gguf = GgufFile.Open(AdapterSpeculationCases.HybridFixture(dir, tag));
@@ -102,7 +102,7 @@ public sealed class VulkanQwen3HybridDenseAdapterSpeculationTests : IDisposable
             var device = VulkanDevice.Create();
             var m = VulkanQwen3HybridDenseTransformerModel.BuildFromGguf(device, gguf, config, _spvDir);
             return new LoadedSpecModel(m, n => m.CreateKvCache(n), gguf, device);
-        }, c => SyntheticLoraAdapters.Qwen35Hybrid(c, "hybrid-style", seed: 5), 30),
+        }, c => SyntheticLoraAdapters.Qwen35Hybrid(c, "hybrid-style", seed: 5), 30) { CpuReference = AdapterSpeculationCases.CpuHybrid },
         _ => throw new ArgumentException(name),
     };
 

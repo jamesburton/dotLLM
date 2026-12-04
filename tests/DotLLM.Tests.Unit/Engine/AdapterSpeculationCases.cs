@@ -41,6 +41,17 @@ internal sealed class LoadedSpecModel(IModel model, Func<int, IKvCache> newKv, p
 internal sealed record SpecCase(string Name, Func<string, string, LoadedSpecModel> Load, Func<ModelConfig, ILoraAdapter> Adapter, int MaxTokens,
     Func<string, string, LoadedSpecModel>? LoadDraft = null)
 {
+    /// <summary>
+    /// Diagnostics only: a one-line description of which forward entries a model ran (graph launches, eager decodes...), printed after each arm so a
+    /// failing GPU run says which path produced the tokens. Null: nothing printed.
+    /// </summary>
+    public Func<IModel, string>? Probe { get; init; }
+
+    /// <summary>Diagnostics only: the CPU case on the same fixture and adapter, whose plain greedy ids are printed as an independent reference.</summary>
+    public SpecCase? CpuReference { get; init; }
+
+    public string Describe(IModel m) => Probe is null ? "" : $" [{Probe(m)}]";
+
     /// <summary>The base drafter: <see cref="LoadDraft"/>, else another instance of the target.</summary>
     public LoadedSpecModel Draft(string dir, string tag) => (LoadDraft ?? Load)(dir, tag);
 
@@ -125,6 +136,36 @@ internal static class AdapterSpeculationCases
 
     private static InferenceOptions Opts(int max) => new() { Temperature = 0f, RepetitionPenalty = 1f, MaxTokens = max };
 
+    /// <summary>"identical", or the first differing position with both ids (and the length difference).</summary>
+    internal static string FirstDivergence(IReadOnlyList<int> expected, IReadOnlyList<int> actual)
+    {
+        int n = Math.Min(expected.Count, actual.Count);
+        for (int i = 0; i < n; i++)
+            if (expected[i] != actual[i]) return $"first divergence at pos {i}: expected {expected[i]}, actual {actual[i]}";
+        return expected.Count == actual.Count ? "identical" : $"prefix identical, lengths {expected.Count} vs {actual.Count}";
+    }
+
+    /// <summary>Plain greedy decode under the adapter by direct forwards (prefill, then one token per step): the reference the CPU arm prints.</summary>
+    private static List<int> DirectGreedy(LoadedSpecModel m, ILoraAdapter? adapter, int[] prompt, int total)
+    {
+        int vocab = m.Config.VocabSize;
+        using var kv = m.NewKv(m.Config.MaxSequenceLength);
+        List<int> ids;
+        using (var l = m.Model.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, kv, adapter)) ids = [ArgMaxLastRow(l, vocab)];
+        while (ids.Count < total)
+            using (var l = m.Model.Forward([ids[^1]], [prompt.Length + ids.Count - 1], -1, kv, adapter)) ids.Add(ArgMaxLastRow(l, vocab));
+        return ids;
+    }
+
+    private static void PrintCpuReference(string dir, SpecCase c, int[] prompt, int total, ITestOutputHelper output)
+    {
+        if (c.CpuReference is not { } r) return;
+        using var m = r.Load(dir, "cpu-ref");
+        if (m.Model.RequiresPerSequenceState) m.Model.ResetSequenceState();
+        using var a = r.Adapter(m.Config);
+        output.WriteLine($"cpu reference ({r.Name}) adapter=[{string.Join(",", DirectGreedy(m, a, prompt, total))}]");
+    }
+
     private static int ArgMaxLastRow(ITensor t, int vocab)
     {
         unsafe
@@ -170,12 +211,24 @@ internal static class AdapterSpeculationCases
         var spec = lookup
             ? new TextGenerator(target.Model, tok, kv, mtpEnabled: false, promptLookup: new PromptLookupOptions(DraftTokens: 4, MaxNgram: 3, MinNgram: 1))
             : new TextGenerator(target.Model, tok, kv, mtpEnabled: false, draftModel: draft!.Model, draftKvCacheFactory: draftKv, speculativeCandidates: K);
+        string probeBefore = c.Describe(target.Model);
         var (specIds, timings) = await Run(spec, adapter);
         output.WriteLine($"{c.Name} lookup={lookup} streaming={streaming}\nbase   =[{string.Join(",", plainBase)}]\nadapter=[{string.Join(",", plainAdapter)}]\nspec   =[{string.Join(",", specIds)}]");
         output.WriteLine($"drafts={timings.SpeculativeDraftTokens} accepted={timings.SpeculativeAcceptedTokens} rounds={timings.SpeculativeSteps}");
+        output.WriteLine($"spec vs adapter: {FirstDivergence(plainAdapter, specIds)}; target probe before spec{probeBefore}, after{c.Describe(target.Model)}" +
+            (draft is null ? "" : $"; draft probe{c.Describe(draft.Model)}"));
+        if (!plainAdapter.SequenceEqual(specIds))
+        {
+            // Localise: is the TARGET itself now different (state left by the speculative request or by the drafter on the same device), or only
+            // the speculative path? A fresh direct greedy decode under the adapter on the same instance, then the CPU reference.
+            if (target.Model.RequiresPerSequenceState) target.Model.ResetSequenceState();
+            var again = DirectGreedy(target, adapter, lookup ? SpecCase.LookupPrompt(vocab) : SpecCase.Prompt(vocab), c.MaxTokens);
+            output.WriteLine($"direct adapter decode on the same target after spec=[{string.Join(",", again)}] ({FirstDivergence(plainAdapter, again)} vs the plain run){c.Describe(target.Model)}");
+            PrintCpuReference(dir, c, lookup ? SpecCase.LookupPrompt(vocab) : SpecCase.Prompt(vocab), c.MaxTokens, output);
+        }
 
         Assert.NotEqual(plainBase, plainAdapter);
-        Assert.Equal(plainAdapter, specIds);
+        Assert.True(plainAdapter.SequenceEqual(specIds), $"{c.Name} lookup={lookup} streaming={streaming}: {FirstDivergence(plainAdapter, specIds)} (see the output for the forward-entry probes and the CPU reference)");
         Assert.True(timings.SpeculativeDraftTokens > 0, $"{c.Name}: speculation must engage under the adapter");
         Assert.True(timings.SpeculativeDraftTokens - timings.SpeculativeAcceptedTokens > K,
             $"{c.Name}: fewer rejected drafts than one round: the correction / rollback path under the adapter was not exercised");
@@ -220,10 +273,13 @@ internal static class AdapterSpeculationCases
             ILoraAdapter? verifyWith = dropAdapter ? null : adapter;
             var buf = new int[K + 2];
             drafted = 0; rejectedRounds = 0;
-            int guard = 0;
+            int guard = 0, round = 0;
+            bool reported = false;
+            output.WriteLine($"{tag}: after prefill first={ids[0]} (plain {plain[0]}) target{c.Describe(m.Model)}" + (d is null ? "" : $" draft{c.Describe(d.Model)}"));
             while (ids.Count < total && guard++ < total * 4)
             {
                 int pos = prompt.Length + ids.Count - 1;
+                int before = ids.Count;
                 var r = drafter is not null
                     ? decoder.LookupAndVerify(m.Model, kv, drafter, ids[^1], null, pos, vocab, K, buf, verifyWith)
                     : decoder.DraftAndVerify(m.Model, d!.Model, kv, dkv!, pipeline, ids, null, pos, vocab, d.Config.VocabSize, K, buf, verifyWith);
@@ -231,16 +287,27 @@ internal static class AdapterSpeculationCases
                 drafted += r.DraftedCount;
                 if (r.AcceptedCount <= r.DraftedCount) rejectedRounds++;
                 for (int i = 0; i < r.AcceptedCount; i++) { ids.Add(buf[i]); drafter?.Append(buf[i]); }
+                round++;
+                // One line per round until the first round that leaves the plain sequence, then that round's detail and stop printing.
+                if (!reported && !dropAdapter)
+                {
+                    var want = plain.Skip(before).Take(ids.Count - before);
+                    bool ok = want.SequenceEqual(ids.Skip(before).Take(want.Count()));
+                    output.WriteLine($"{tag} round {round}: pos {pos} drafted {r.DraftedCount} accepted {r.AcceptedCount} emitted [{string.Join(",", ids.Skip(before))}] " +
+                        $"plain [{string.Join(",", want)}]{(ok ? "" : " <-- FIRST DIVERGENT ROUND")} target{c.Describe(m.Model)}" + (d is null ? "" : $" draft{c.Describe(d.Model)}"));
+                    reported = !ok;
+                }
             }
             return ids.Take(total).ToList();
         }
 
+        PrintCpuReference(dir, c, prompt, total, output);
         var spec = Speculative("dr-spec", dropAdapter: false, out int drafted, out int rejected);
         var mutant = Speculative("dr-mutant", dropAdapter: true, out _, out _);
         output.WriteLine($"{c.Name} lookup={lookup}\nplain  =[{string.Join(",", plain)}]\nspec   =[{string.Join(",", spec)}]\nmutant =[{string.Join(",", mutant)}]  drafted={drafted} rejectedRounds={rejected}");
         Assert.True(drafted > 0, $"{c.Name}: nothing was drafted");
         Assert.True(rejected > 0, $"{c.Name}: no round rejected a draft: the correction / replay under the adapter was not exercised");
-        Assert.Equal(plain, spec);
+        Assert.True(plain.SequenceEqual(spec), $"{c.Name} lookup={lookup}: {FirstDivergence(plain, spec)} (per-round lines and forward-entry probes in the output)");
         Assert.NotEqual(plain, mutant);
     }
 }
