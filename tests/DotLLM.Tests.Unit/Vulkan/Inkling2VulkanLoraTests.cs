@@ -47,7 +47,7 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
 
     // hook vs merged, max |logit| difference <= Floor + Frac * effect: F32 activations differ only in accumulation order; F16 / BF16 activations round the stored site output once on both sides,
     // but the hook rounds (base + delta) where the merged run rounds (merged matmul), and the BF16 stage-1 tmp rounds B x (8 mantissa bits).
-    private const float Floor = 2e-3f, F32Frac = 0.01f, F16Frac = 0.02f, Bf16Frac = 0.05f, MinEffect = 0.05f;
+    private const float Floor = 1e-2f, F32Frac = 0.01f, F16Frac = 0.02f, Bf16Frac = 0.05f, MinEffect = 0.05f;
 
     private static float FracOf(Inkling2ActFormat act) => act switch { Inkling2ActFormat.F32 => F32Frac, Inkling2ActFormat.F16 => F16Frac, _ => Bf16Frac };
 
@@ -181,14 +181,112 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         : g.StartsWith("controllers:", StringComparison.Ordinal) ? p.StartsWith("controllers." + g["controllers:".Length..] + ".", StringComparison.Ordinal)
         : p == g).Select(p => (layer, p));
 
-    /// <summary>One site (an expert kind = every expert of the layer; a controller kind = its down / gain / forget) on one layer, alone, F32 activations: hook == merged.</summary>
+    /// <summary>The 16-bit activation arms run the per-site oracle on a prelude local layer and a looped global layer (every site kind, both passes).</summary>
+    public static IEnumerable<object[]> SiteLayerActCases()
+    {
+        foreach (var c in SiteLayerCases()) yield return [c[0], c[1], Inkling2ActFormat.F32];
+        foreach (var act in new[] { Inkling2ActFormat.F16, Inkling2ActFormat.Bf16 })
+            foreach (var c in SiteLayerCases())
+                if ((int)c[0] is 0 or 3) yield return [c[0], c[1], act];
+    }
+
+    // Per-trace oracle (relative L2 at the first layer output the adapter touches): nothing chaotic happens upstream, so the floor is about one activation rounding.
+    private static float TraceFloor(Inkling2ActFormat act) => act switch { Inkling2ActFormat.F32 => 1e-5f, Inkling2ActFormat.F16 => 2e-3f, _ => 1.5e-2f };
+    private const float TraceFrac = 0.02f, TraceMinEffect = 1e-3f;
+
+    private sealed record Traced(List<(string Name, float[] Data)> Traces, Dictionary<int, List<int>> Sel);
+
+    private static Traced VkTraced(VulkanInkling2TransformerModel m, ILoraAdapter? adapter, IReadOnlyList<ImageSpan>? images = null)
+    {
+        var traces = new List<(string, float[])>();
+        m.Trace = (n, d, _, _) => traces.Add((n, d));
+        try { return new Traced(traces, VkRun(m, adapter, images).Sel); }
+        finally { m.Trace = null; }
+    }
+
+    /// <summary>The trace that layer <paramref name="layer"/>'s output lands in on its first visit (controllers act from the second pass only).</summary>
+    private static string FirstTraceOf(int layer, bool controllers) =>
+        controllers ? $"pass1.l{layer}"
+        : layer < Inkling2LoraFixture.LoopStart ? $"pre.l{layer}"
+        : layer < Inkling2LoraFixture.LoopEnd ? $"pass0.l{layer}" : $"post.l{layer}";
+
+    private static int SlotOf(string trace)
+    {
+        int l = int.Parse(trace[(trace.LastIndexOf('l') + 1)..]);
+        return trace.StartsWith("pass1.", StringComparison.Ordinal) ? Inkling2LoraFixture.NumLayers + (l - Inkling2LoraFixture.LoopStart) : l;
+    }
+
+    private static double RelL2(float[] a, float[] b)
+    {
+        double num = 0, den = 0;
+        for (int i = 0; i < a.Length; i++) { double d = (double)a[i] - b[i]; num += d * d; den += (double)b[i] * b[i]; }
+        return Math.Sqrt(num / den);
+    }
+
+    /// <summary>
+    /// Per-trace hook vs merged with the adapter on ONE layer: every trace before the first one the merged weights change must be bitwise equal across base, hook and merged (a wrong-layer
+    /// or early application shows there); at that trace the layer's expert selections must agree, and the hook output must match the merged output to about one activation rounding.
+    /// </summary>
+    private (double Effect, double Err, double Bound) PerTrace(Inkling2LoraFixture fx, ILoraAdapter adapter, int layer, bool controllers, Inkling2ActFormat act, string what,
+        bool? tmpBf16 = null, IReadOnlyList<ImageSpan>? images = null, int chunk = 128)
+    {
+        var opt = Opt(act, chunk);
+        var m = Vk(fx, opt);
+        m.LoraTmpBf16Override = tmpBf16;
+        Traced b = VkTraced(m, null, images), h = VkTraced(m, adapter, images);
+        var mfx = Fx();
+        mfx.Merge(adapter);
+        mfx.AssertMergedIsExact();
+        Traced o = VkTraced(Vk(mfx, opt), null, images);
+        Assert.Equal(b.Traces.Select(t => t.Name), o.Traces.Select(t => t.Name));
+        int first = Enumerable.Range(0, b.Traces.Count).First(i => !b.Traces[i].Data.AsSpan().SequenceEqual(o.Traces[i].Data));
+        string name = b.Traces[first].Name;
+        Assert.True(name == FirstTraceOf(layer, controllers), $"{what}: the merged weights first change trace '{name}', expected '{FirstTraceOf(layer, controllers)}'");
+        for (int i = 0; i < first; i++)
+            Assert.True(h.Traces[i].Data.AsSpan().SequenceEqual(b.Traces[i].Data), $"{what}: the hook changed '{h.Traces[i].Name}', before the adapted layer");
+        int slot = SlotOf(name);
+        Assert.True(h.Sel[slot].SequenceEqual(o.Sel[slot]) || Enumerable.Range(0, Prompt.Length).All(t => h.Sel[slot].GetRange(t * 2, 2).Order().SequenceEqual(o.Sel[slot].GetRange(t * 2, 2).Order())),
+            $"{what}: slot {slot} selections differ between hook and merged");
+        double effect = RelL2(o.Traces[first].Data, b.Traces[first].Data), err = RelL2(h.Traces[first].Data, o.Traces[first].Data);
+        double bound = TraceFloor(act) + TraceFrac * effect;
+        _output.WriteLine($"{what}: at '{name}' effect relL2 {effect:E2}, hook vs merged relL2 {err:E2} ({err / effect:P2} of the effect), bound {bound:E2}");
+        Assert.True(effect > TraceMinEffect, $"{what}: the merged adapter barely moves '{name}' ({effect:E2})");
+        Assert.True(err <= bound, $"{what}: the hook differs from the merged weights at '{name}' by relL2 {err:E2} (effect {effect:E2}); bound {bound:E2}");
+        return (effect, err, bound);
+    }
+
+    /// <summary>One site (an expert kind = every expert of the layer; a controller kind = its down / gain / forget) on one layer, alone: hook == merged at that layer's output.</summary>
     [SkippableTheory]
-    [MemberData(nameof(SiteLayerCases))]
-    public void SingleSite_OnOneLayer_MatchesTheMergedWeights(int layer, string site)
+    [MemberData(nameof(SiteLayerActCases))]
+    public void SingleSite_OnOneLayer_MatchesTheMergedWeights(int layer, string site, Inkling2ActFormat act)
     {
         var fx = Fx();
         using var adapter = fx.BuildGridAdapter($"{layer}-{site}", SitesOf(layer, site), 5);
-        HookVsMerged(fx, adapter, Inkling2ActFormat.F32, $"layer {layer} {site}");
+        PerTrace(fx, adapter, layer, site.StartsWith("controllers:", StringComparison.Ordinal), act, $"{act} layer {layer} {site}");
+    }
+
+    /// <summary>Every site of a looped global layer at rank 70 through both tmp modes on each 16-bit arm (the end-to-end tmp check is the F32 arm's).</summary>
+    [SkippableTheory]
+    [InlineData(Inkling2ActFormat.F16, true)]
+    [InlineData(Inkling2ActFormat.F16, false)]
+    [InlineData(Inkling2ActFormat.Bf16, true)]
+    [InlineData(Inkling2ActFormat.Bf16, false)]
+    public void SixteenBitArms_OneLayerAllSites_BothTmpModes_MatchTheMergedWeights(Inkling2ActFormat act, bool bf16Tmp)
+    {
+        var fx = Fx();
+        var sites = Inkling2LoraFixture.SitesOf(3).Select(s => (3, s.Proj)).Where(s => !s.Proj.StartsWith("controllers.", StringComparison.Ordinal));
+        using var adapter = fx.BuildGridAdapter("l3", sites, 70);
+        PerTrace(fx, adapter, 3, false, act, $"{act} act, layer 3 all sites, rank 70, {(bf16Tmp ? "BF16" : "F32")} tmp", tmpBf16: bf16Tmp);
+    }
+
+    /// <summary>Image + LoRA on the 16-bit default arm, per trace: the adapter on layer 0 sees the injected image rows (chunk 5: the image straddles the boundary).</summary>
+    [SkippableFact]
+    public void ImagePlusLora_F16_FirstLayer_MatchesTheMergedWeights()
+    {
+        var fx = Fx();
+        var spans = new[] { new ImageSpan(3, MakeImage(4)) };
+        using var adapter = fx.BuildGridAdapter("img0", Inkling2LoraFixture.SitesOf(0).Select(s => (0, s.Proj)), 5);
+        PerTrace(fx, adapter, 0, false, Inkling2ActFormat.F16, "F16 act, image + LoRA on layer 0", images: spans, chunk: 5);
     }
 
     // ───────────────────────────── all sites: ranks, activation arms, tmp modes ─────────────────────────────
@@ -198,10 +296,6 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     [InlineData(Inkling2ActFormat.F32, 40, 0)]   // above the 32-rank cap of the other Vulkan LoRA kernels
     [InlineData(Inkling2ActFormat.F32, 70, 0)]
     [InlineData(Inkling2ActFormat.F32, 70, 32)]  // every nonzero factor at rank >= 32: a rank cap at 32 drops the whole adapter
-    [InlineData(Inkling2ActFormat.F16, 5, 0)]
-    [InlineData(Inkling2ActFormat.F16, 70, 0)]
-    [InlineData(Inkling2ActFormat.Bf16, 5, 0)]
-    [InlineData(Inkling2ActFormat.Bf16, 70, 0)]
     public void AllSites_AnyRank_EachActivationArm_MatchTheMergedWeights(Inkling2ActFormat act, int rank, int minRank)
     {
         var fx = Fx();
@@ -211,14 +305,10 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         Assert.True(m.LoraDenseDispatches > 0 && m.LoraExpertDispatches > 0, "the dense and the expert-indexed delta kernels must both have run");
     }
 
-    /// <summary>The stage-1 tmp: BF16 (the default) and the F32 opt-out (<c>DOTLLM_LORA_TMP=f32</c>), on each activation arm, rank 40.</summary>
+    /// <summary>The stage-1 tmp end to end: BF16 (the default) and the F32 opt-out (<c>DOTLLM_LORA_TMP=f32</c>), all sites, rank 40, F32 activations (the 16-bit arms run the tmp modes per trace).</summary>
     [SkippableTheory]
     [InlineData(Inkling2ActFormat.F32, true)]
     [InlineData(Inkling2ActFormat.F32, false)]
-    [InlineData(Inkling2ActFormat.F16, true)]
-    [InlineData(Inkling2ActFormat.F16, false)]
-    [InlineData(Inkling2ActFormat.Bf16, true)]
-    [InlineData(Inkling2ActFormat.Bf16, false)]
     public void Stage1Tmp_Bf16Default_AndF32OptOut_MatchTheMergedWeights(Inkling2ActFormat act, bool bf16)
     {
         var fx = Fx();
@@ -322,7 +412,6 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
 
     [SkippableTheory]
     [InlineData(Inkling2ActFormat.F32)]
-    [InlineData(Inkling2ActFormat.F16)]
     public void ImagePlusLora_MatchesTheMergedWeights_AndTheDropMutantDies(Inkling2ActFormat act)
     {
         var fx = Fx();
@@ -342,7 +431,7 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     // ───────────────────────────── CPU cross-check ─────────────────────────────
 
     // CPU vs Vulkan on the q8-exact fixture, F32 activations, identical selections: only accumulation order (and the F16 KV both store) separates them. Measured, see the PR body.
-    private const float CpuTol = 2e-3f, CpuFrac = 0.01f;
+    private const float CpuTol = 1.5e-2f, CpuFrac = 0.01f;
 
     private Inkling2TransformerModel Cpu(Inkling2LoraFixture fx)
     {

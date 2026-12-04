@@ -50,9 +50,9 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
     /// <summary>
     /// Grid mode (#2143, the Vulkan merged-weights oracle). The Vulkan model reads only Q8_0 / NVFP4 matrices and BF16 controllers, so merging an adapter into F32 weights and
     /// re-quantizing would add a re-quantization error of the same order as the delta. In grid mode every Q8_0-destined tensor is <c>k * 2^-e</c> per 32-block with an anchor
-    /// <c>|k| = 127</c> at the block's first column and <c>|k| &lt;= 100</c> elsewhere, so the Q8_0 block scale is exactly <c>2^-e</c>; the controllers and the router are
+    /// <c>|k| = 127</c> at the block's first column and <c>|k| &lt;= 50</c> elsewhere, so the Q8_0 block scale is exactly <c>2^-e</c>; the controllers and the router are
     /// <c>k * 2^-e</c> with <c>|k| &lt;= 200</c> (exact in BF16); the per-expert scales are 0.5 or 1. A <see cref="BuildGridAdapter"/> delta is an integer multiple of the same
-    /// step, at most 6 steps per element, and never touches an anchor column, so <c>W + delta</c> (divided by an expert scale) stays exactly representable: the merged model
+    /// step, at most 18 steps per element (36 after an expert scale of 0.5, under the 77 of headroom), and never touches an anchor column, so <c>W + delta</c> (divided by an expert scale) stays exactly representable: the merged model
     /// stores the merged weights without rounding (<see cref="AssertMergedIsExact"/> proves it), and hook vs merged differ only in accumulation order and activation rounding.
     /// </summary>
     public bool Grid { get; }
@@ -70,7 +70,7 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
             if (!q8 && !bf) continue;
             var (dims, data) = Tensors[name];
             float max = data.Max(MathF.Abs);
-            int kMax = q8 ? 100 : 200;
+            int kMax = q8 ? 50 : 200;
             int e = (int)Math.Ceiling(-Math.Log2(max / kMax));   // step <= max / kMax: the snapped values use most of the range
             GridExp[name] = e;
             float step = MathF.ScaleB(1f, -e);
@@ -106,7 +106,7 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
     }
 
     /// <summary>
-    /// A grid-mode adapter (<c>alpha == rank</c>, so the scale is 1): each row of A has <paramref name="nnzPerRow"/> entries of <c>+-2^-pa</c> on ranks drawn from
+    /// A grid-mode adapter (<c>alpha == rank</c>, so the scale is 1): each row of A has <paramref name="nnzPerRow"/> entries of <c>+-{1, 2, 3} * 2^-pa</c> on ranks drawn from
     /// <c>[minRank, rank)</c>, B is <c>{-1, 0, 1} * 2^-pb</c> with zero anchor columns, and <c>pa + pb</c> is the target tensor's grid exponent. The factors are exact in F16 and
     /// BF16 (so this adapter cannot see factor narrowing: the random-factor tests cover that).
     /// </summary>
@@ -128,7 +128,7 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
             int span = rank - minRank, nnz = Math.Min(nnzPerRow, span);
             for (int o = 0; o < outDim; o++)
                 foreach (int r in Enumerable.Range(minRank, span).OrderBy(_ => rng.Next()).Take(nnz))
-                    ((float*)a)[o * rank + r] = (rng.Next(2) == 0 ? -1 : 1) * av;
+                    ((float*)a)[o * rank + r] = (rng.Next(2) == 0 ? -1 : 1) * rng.Next(1, 4) * av;
             adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inDim, outDim));
         }
         return adapter;
