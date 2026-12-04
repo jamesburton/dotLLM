@@ -8,10 +8,9 @@ namespace DotLLM.Cuda;
 /// delta <c>y += scale * A (B x)</c> (scale <c>alpha / rank</c>) is added to that expert's gate / up GEMM output before SwiGLU and to its down GEMM output (before the
 /// router weight scales the row). Factors are resident as F16 (<see cref="CudaLoraWeightsF16"/>) and read directly by the fused low-rank kernel
 /// (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110): widened in registers, F32 accumulate, two stream-ordered launches through a small stage-1 <c>tmp[rows, rank]</c>
-/// that is F32 by default (a measured precision exception, docs/PRECISION.md E22; <c>DOTLLM_LORA_TMP=bf16</c> opts in, any other value is an error), the same mode and parser as the
+/// that is BF16 by default (2026-12-03, docs/PRECISION.md E22; <c>DOTLLM_LORA_TMP=f32</c> opts out, any other value is an error), the same mode and parser as the
 /// Qwen3.5 hybrid. No F32 widen scratch, no allocation after the tmp is sized, no host sync.
-/// The packed expert weights are never touched or expanded. This model has no decode CUDA graph, so there is no capture to key on the adapter; the tmp buffer is
-/// re-sized only on growth.
+/// The packed expert weights are never touched or expanded. The tmp buffer is re-sized only on growth. An adapter forward never captures or replays a decode CUDA graph (the dense host bypasses every graph while an adapter is active), so no capture is keyed on the adapter; the CPU leg of a `--cpu-moe` layer receives the adapter per call and a replayed graph always computes with none.
 /// <b>Build-verified only on the dev host (no NVIDIA GPU); the CUDA tests listed in the PR must run on the RTX 3060.</b>
 /// </summary>
 public sealed unsafe class CudaMoeLoraHook : IDisposable
@@ -33,16 +32,19 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         SkipNonExpert,
         /// <summary>Drops the router and shared-gate-vector sites only (the pre-#2131 behaviour for them).</summary>
         SkipRouting,
+        /// <summary>Applies the router delta AFTER the top-k selection (to the logits nothing reads any more), so the selection and the routing weights are the base model's (#2143).</summary>
+        RouterAfterTopk,
+        /// <summary>Applies the shared-expert gate delta AFTER the sigmoid (added to the scale instead of the logit) (#2143).</summary>
+        GateAfterSigmoid,
         /// <summary>Applies a non-expert site's delta of the OTHER layer of the pair (<c>layer ^ 1</c>; test fixtures pair 0/1 and 2/3, so the kind matches) (#2121).</summary>
         WrongLayer,
     }
 
-    // Stage-1 tmp storage (#2110): F32 by default, DOTLLM_LORA_TMP=bf16 opts in; parsed with the Qwen3.5 hybrid's strict parser (an unknown value throws instead of silently defaulting).
+    // Stage-1 tmp storage (#2110): BF16 by default, DOTLLM_LORA_TMP=f32 opts out; parsed with the Qwen3.5 hybrid's strict parser (an unknown value throws instead of silently defaulting).
     private static bool? s_tmpBf16Env;
 
     private readonly CudaLoraWeightsF16 _weights;
-    private readonly int _numExperts;
-    private nint _tmp;                 // [rows, rank], F32 (default) or BF16
+    private nint _tmp;                 // [rows, rank], BF16 (default) or F32
     private long _tmpBytes;
     private bool _disposed;
 
@@ -55,7 +57,7 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     /// <summary>Mutation for the test suite; <see cref="Mutant.None"/> in production.</summary>
     public Mutant Mutation { get; set; }
 
-    /// <summary>Overrides the stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (F32 unless it is <c>bf16</c>).</summary>
+    /// <summary>Overrides the stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 unless it is <c>f32</c>).</summary>
     public bool? TmpBf16Override { get; set; }
 
     private bool TmpBf16 => TmpBf16Override ?? (s_tmpBf16Env ??= Architectures.CudaQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")));
@@ -69,11 +71,15 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     /// <summary>Stages <paramref name="adapter"/> on the device as F16 factors.</summary>
     /// <param name="adapter">The adapter (every site must already be validated as a routed-expert site).</param>
     /// <param name="numExperts">Routed experts per layer.</param>
-    public CudaMoeLoraHook(ILoraAdapter adapter, int numExperts)
+    /// <param name="include">Optional site-name filter (the dense host stages only the <c>mlp.*</c> sites here: attention and dense-FFN factors are staged by its own path).</param>
+    public CudaMoeLoraHook(ILoraAdapter adapter, int numExperts, Func<string, bool>? include = null)
     {
-        _weights = CudaLoraWeightsF16.Stage(adapter);
-        _numExperts = numExperts;
+        _weights = CudaLoraWeightsF16.Stage(adapter, include);
+        NumExperts = numExperts;
     }
+
+    /// <summary>Routed experts of the layer being run (the model sets it per layer; layers may differ). Only the wrong-expert mutant reads it.</summary>
+    public int NumExperts { get; set; }
 
     /// <summary>
     /// Adds the adapter's delta for expert <paramref name="expert"/>'s <paramref name="proj"/> (<c>gate_proj</c>, <c>up_proj</c> or <c>down_proj</c>) of
@@ -90,7 +96,7 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     public void Apply(CudaKernels kernels, nint stream, int expert, string proj, nint x, nint y, int rows)
     {
         if (Mutation == Mutant.SkipAll || rows <= 0) return;
-        int e = Mutation == Mutant.WrongExpert ? (expert + 1) % _numExperts : expert;
+        int e = Mutation == Mutant.WrongExpert ? (expert + 1) % Math.Max(NumExperts, 1) : expert;
         if (!_weights.TryGet(Layer, $"mlp.experts.{e}.{proj}", out nint a, out nint b, out int inDim, out int outDim)) return;
         float scale = _weights.Scale;
         if (scale == 0f) return;   // y + 0 would turn -0 into +0: leave y untouched

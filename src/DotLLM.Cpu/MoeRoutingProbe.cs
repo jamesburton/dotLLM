@@ -25,6 +25,20 @@ public static class MoeRoutingProbe
         void Record(int layer, int seqLen, int topK, ReadOnlySpan<int> experts, ReadOnlySpan<float> weights);
     }
 
+    /// <summary>Receives the router logits (after the router LoRA delta and bias, before softmax / top-k) of every token of a <c>MoeSwiGluMlp.Route</c> call; lets a test measure how close the top-k selection is to a near-tie.</summary>
+    public interface ILogitsSink
+    {
+        /// <summary>Called once per token of a layer invocation, in token order.</summary>
+        /// <param name="layer">Layer index published by the forward loop (-1 if the caller does not publish it).</param>
+        /// <param name="token">Token index within the call.</param>
+        /// <param name="topK">Experts per token.</param>
+        /// <param name="logits">The token's router logits <c>[numExperts]</c>. Valid only for the call.</param>
+        void Record(int layer, int token, int topK, ReadOnlySpan<float> logits);
+    }
+
+    /// <summary>The router-logit sink, or <see langword="null"/> (off: one static read per token).</summary>
+    public static volatile ILogitsSink? LogitsSink;
+
     /// <summary>The active sink, or <see langword="null"/> (off).</summary>
     public static volatile ISink? Sink;
 

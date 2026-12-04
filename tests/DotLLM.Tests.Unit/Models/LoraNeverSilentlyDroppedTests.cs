@@ -282,6 +282,20 @@ public sealed class LoraNeverSilentlyDroppedTests
         Assert.Contains("region-scoped", rex.Message);
     }
 
+    /// <summary>DoRA (#2171) on the CUDA Gemma 4 path: a DoRA adapter is refused by name before the per-site check, never run as plain LoRA.</summary>
+    [Fact]
+    public void CudaGemma4_RefusesADoraAdapter_ByName()
+    {
+        var m = UninitCudaGemma4();
+        var a = new DotLLM.Core.Lora.LoraAdapter("dora", rank: 1, alpha: 1f, targetModules: ["q_proj"]);
+        nint f = DotLLM.Core.Lora.LoraAdapter.AllocAligned(4);
+        a.AddLayerWeights(0, "q_proj", new LoraLayerWeights(f, f, 4, 4, MagnitudeHandle: f));
+        Assert.True(a.HasDora);
+        var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(a));
+        Assert.Contains("DoRA", ex.Message);
+        Assert.Contains("CudaTransformerModel", ex.Message);
+    }
+
     private static DotLLM.Core.Lora.LoraAdapter SiteAdapter(params (int Layer, string Proj)[] sites)
     {
         var a = new DotLLM.Core.Lora.LoraAdapter("sites", rank: 1, alpha: 1f, targetModules: ["x"]);

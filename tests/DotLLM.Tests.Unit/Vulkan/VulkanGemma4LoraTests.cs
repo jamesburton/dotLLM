@@ -382,6 +382,17 @@ public sealed class VulkanGemma4LoraTests : IDisposable
             Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(m, a));
             return 0;
         });
+        // DoRA (#2171): refused by name on the Gemma 4 backbone, never run as plain LoRA.
+        Vk(path, spv, m =>
+        {
+            var dora = new LoraAdapter("dora", rank: 1, alpha: 1f, targetModules: ["q_proj"]);
+            nint f = LoraAdapter.AllocAligned(4);
+            dora.AddLayerWeights(0, "q_proj", new LoraLayerWeights(f, f, 4, 4, MagnitudeHandle: f));
+            var ex = Assert.Throws<LoraNotSupportedException>(() => ((IModel)m).RequireAdapterAcceptable(dora));
+            Assert.Contains("DoRA", ex.Message);
+            Assert.Throws<LoraNotSupportedException>(() => m.Forward(Tok, Pos, -1, null, dora, AttentionMaskSpec.Hybrid(5)));
+            return 0;
+        });
         // A shared-KV layer has no k/v sites.
         string densePath = Write(Build(Kit.DenseCfg, false));
         Vk(densePath, spv, m =>
