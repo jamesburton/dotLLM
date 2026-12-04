@@ -2853,8 +2853,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
     public void Dispose()
     {
         _gumbelHostDrawer?.Dispose();
-        _loraCache?.Dispose(); _loraTmp?.Dispose(); _moeLoraPacked?.Dispose(); DisposeRoutingCapture();
-        foreach (var lk in _loraKernels) lk?.Dispose();
+        _loraCache?.Dispose(); _loraTmp?.Dispose(); DisposeLoraKernels(); DisposeRoutingCapture();
         DisposeDFlash();
         // Phase 5f mirror — ForwardBatch lm_head scratch (null when never invoked).
         _batchScratch?.Dispose();

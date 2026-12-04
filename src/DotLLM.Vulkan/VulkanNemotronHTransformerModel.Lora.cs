@@ -27,8 +27,13 @@ public sealed partial class VulkanNemotronHTransformerModel
     private VulkanLoraAdapter? _currentLora;
     private ILoraAdapter? _loraCachesFor;
     private ILoraAdapter? _loraValidated;
-    private readonly LoraDeltaGemvFusedF32Kernel?[] _loraKernels = new LoraDeltaGemvFusedF32Kernel?[6];
-    private MoeIndexedLoraDeltaW16Kernel? _moeLoraPacked;
+    // Delta kernels SHARDED by site ordinal (#2143 review): one kernel instance owns one descriptor pool of DescriptorSetCache.Capacity sets, and every
+    // (layer, site) takes one set per stage, so site s records through shard s / Capacity. No site count is refused (a real Bolt adapter has ~312 token-level
+    // sites; a large adapter can exceed one pool). [format variant][shard].
+    private readonly List<LoraDeltaGemvFusedF32Kernel?>[] _loraKernels = [[], [], [], [], [], []];
+    private readonly List<MoeIndexedLoraDeltaW16Kernel> _moeLoraPacked = [];
+    private Dictionary<(int Layer, string Proj), int> _loraSiteShard = new();
+    private Dictionary<(int Layer, string Kind, int Chunk), int> _loraPackedShard = new();
     private VulkanDevice.Buffer? _loraTmp;
     private long _loraTmpBytes;
 
@@ -55,19 +60,61 @@ public sealed partial class VulkanNemotronHTransformerModel
     private bool Bf16TmpUsable(VulkanLoraAdapter.FactorFormat f) => LoraTmpBf16 && f != VulkanLoraAdapter.FactorFormat.F32 && _device.NumericFeatures.StorageBuffer16BitAccess;
     private int LoraTmpElemBytes(VulkanLoraAdapter.FactorFormat f) => Bf16TmpUsable(f) ? sizeof(ushort) : sizeof(float);
 
-    private LoraDeltaGemvFusedF32Kernel LoraKernel(VulkanLoraAdapter.FactorFormat f)
+    private LoraDeltaGemvFusedF32Kernel LoraKernel(VulkanLoraAdapter.FactorFormat f, int shard = 0)
     {
         int i = f == VulkanLoraAdapter.FactorFormat.F32 ? 0 : (int)f + 1;
         bool tmp16 = Bf16TmpUsable(f);
         if (tmp16) i += 3;
-        return _loraKernels[i] ??= LoraDeltaGemvFusedF32Kernel.TryCreate(_device, _spvDir, (int)f, tmp16)
+        var shards = _loraKernels[i];
+        while (shards.Count <= shard) shards.Add(null);
+        return shards[shard] ??= LoraDeltaGemvFusedF32Kernel.TryCreate(_device, _spvDir, (int)f, tmp16)
             ?? throw new NotSupportedException($"Vulkan LoRA ({f} factors) needs the lora_delta_* shaders, which are missing from this build.");
     }
 
+    private MoeIndexedLoraDeltaW16Kernel PackedKernel(int shard)
+    {
+        while (_moeLoraPacked.Count <= shard) _moeLoraPacked.Add(MoeIndexedLoraDeltaW16Kernel.Create(_device, _spvDir));
+        return _moeLoraPacked[shard];
+    }
+
+    /// <summary>Assigns every token-level site and every packed expert chunk of <paramref name="vk"/> a descriptor shard (ordinal / Capacity) and creates the kernels it needs.</summary>
+    private void ShardLoraSites(ILoraAdapter adapter, VulkanLoraAdapter vk)
+    {
+        var sites = new Dictionary<(int, string), int>();
+        int n = 0;
+        foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)
+            if (!NemotronHLora.TryParseExpertSite(proj, out _, out _)) sites[(layer, proj)] = n++ / LoraSitesPerShard;
+        var packed = new Dictionary<(int, string, int), int>();
+        int m = 0;
+        for (int l = 0; l < Config.NumLayers; l++)
+            foreach (string kind in (ReadOnlySpan<string>)["up_proj", "down_proj"])
+                if (vk.GetExperts(l, kind) is { } chunks)
+                    for (int c = 0; c < chunks.Length; c++) packed[(l, kind, c)] = m++ / LoraSitesPerShard;
+        _loraSiteShard = sites;
+        _loraPackedShard = packed;
+        int siteShards = (n + LoraSitesPerShard - 1) / LoraSitesPerShard;
+        for (int s = 0; s < siteShards; s++) LoraKernel(vk.Format, s);
+        if (m > 0) PackedKernel((m - 1) / LoraSitesPerShard);
+        LoraSiteShards = Math.Max(1, siteShards);
+    }
+
+    /// <summary>Sites (and packed chunks) per descriptor shard: the pool capacity; tests lower it to force several shards.</summary>
+    internal static int LoraSitesPerShard { get; set; } = DescriptorSetCache.Capacity;
+
+    /// <summary>Delta-kernel shards the current adapter's token-level sites need (test hook).</summary>
+    internal int LoraSiteShards { get; private set; }
+
     private void InvalidateLoraCaches()
     {
-        foreach (var k in _loraKernels) k?.InvalidateDescriptorCache();
-        _moeLoraPacked?.InvalidateDescriptorCache();
+        foreach (var list in _loraKernels) foreach (var k in list) k?.InvalidateDescriptorCache();
+        foreach (var k in _moeLoraPacked) k.InvalidateDescriptorCache();
+    }
+
+    private void DisposeLoraKernels()
+    {
+        foreach (var list in _loraKernels) { foreach (var k in list) k?.Dispose(); list.Clear(); }
+        foreach (var k in _moeLoraPacked) k.Dispose();
+        _moeLoraPacked.Clear();
     }
 
     /// <summary>The site names this host's admission accepts (#2215; routed experts as <c>mlp.experts.0.*</c> samples of <c>mlp.experts.{j}.*</c>).</summary>
@@ -87,8 +134,6 @@ public sealed partial class VulkanNemotronHTransformerModel
         LoraDora.RequireNone(adapter, nameof(VulkanNemotronHTransformerModel));   // #2171: first, so even an unbuilt host refuses DoRA by name
         if (ReferenceEquals(adapter, _loraValidated)) return;
         NemotronHLora.Validate(adapter, nameof(VulkanNemotronHTransformerModel), Config.NumLayers, LoraSiteShape);
-        if (adapter.EnumerateWeights()!.Count(e => !NemotronHLora.TryParseExpertSite(e.Proj, out _, out _)) > DescriptorSetCache.Capacity)
-            throw new LoraNotSupportedException($"LoRA '{adapter.Name}': more token-level sites than the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel holds.");
         _loraValidated = adapter;
     }
 
@@ -136,7 +181,6 @@ public sealed partial class VulkanNemotronHTransformerModel
         long before = _loraCache.Epoch;   // an eviction + upload keeps Count but frees buffers: compare the epoch
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), LoraSiteContract);
         LoraKernel(vk.Format);
-        if (vk.PackedGroupCount > 0) _moeLoraPacked ??= MoeIndexedLoraDeltaW16Kernel.Create(_device, _spvDir);
         long needed = (long)maxRows * vk.Rank * LoraTmpElemBytes(vk.Format);
         bool changed = _loraCache.Epoch != before;
         if (_loraTmp is null || _loraTmpBytes < needed)
@@ -150,7 +194,11 @@ public sealed partial class VulkanNemotronHTransformerModel
             _loraTmpBytes = needed;
             changed = true;
         }
-        if (changed || !ReferenceEquals(_loraCachesFor, adapter)) { InvalidateKernelCaches(); InvalidateLoraCaches(); _loraCachesFor = adapter; }
+        if (changed || !ReferenceEquals(_loraCachesFor, adapter))
+        {
+            ShardLoraSites(adapter, vk);
+            InvalidateKernelCaches(); InvalidateLoraCaches(); _loraCachesFor = adapter;
+        }
         var prev = _currentLora;
         _currentLora = vk;
         return prev;
@@ -179,7 +227,7 @@ public sealed partial class VulkanNemotronHTransformerModel
         if (w.InputDim != inputDim || w.OutputDim != outputDim)
             throw new InvalidOperationException($"LoRA layer {key} '{proj}' is {w.InputDim}x{w.OutputDim}; the base projection is {inputDim}x{outputDim}.");
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
-        LoraKernel(lora.Format).Record(cmdBuf, x, w.B, w.A, y, _loraTmp!, seqLen: seqLen, inputDim: inputDim, outputDim: outputDim, rank: w.Rank);
+        LoraKernel(lora.Format, _loraSiteShard.GetValueOrDefault((key, proj))).Record(cmdBuf, x, w.B, w.A, y, _loraTmp!, seqLen: seqLen, inputDim: inputDim, outputDim: outputDim, rank: w.Rank);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         LoraSiteDispatches++;
     }
@@ -191,12 +239,13 @@ public sealed partial class VulkanNemotronHTransformerModel
         int key = LoraLayerKey(layer, "mlp.experts.*." + kind);
         if (key < 0 || lora.GetExperts(key, kind) is not { } chunks) return;
         // A group larger than maxStorageBufferRange is split into several buffers (#2140), each slot table naming only its own experts: every row is touched by exactly one dispatch.
-        foreach (var pe in chunks)
+        for (int ci = 0; ci < chunks.Length; ci++)
         {
+            var pe = chunks[ci];
             if (pe.InputDim != inputDim || pe.OutputDim != outputDim)
                 throw new InvalidOperationException($"LoRA layer {key} expert '{kind}' is {pe.InputDim}x{pe.OutputDim}; the expert projection is {inputDim}x{outputDim}.");
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
-            _moeLoraPacked!.Record(cmdBuf, x, _state.MoeTopkIndices!, pe.SlotOf, pe.B, pe.A, y, rows: rows, inputDim: inputDim, outputDim: outputDim, rank: pe.Rank, numExperts: pe.NumExperts,
+            PackedKernel(_loraPackedShard.GetValueOrDefault((key, kind, ci))).Record(cmdBuf, x, _state.MoeTopkIndices!, pe.SlotOf, pe.B, pe.A, y, rows: rows, inputDim: inputDim, outputDim: outputDim, rank: pe.Rank, numExperts: pe.NumExperts,
                 fmt: lora.Format == VulkanLoraAdapter.FactorFormat.F32 ? 2 : (int)lora.Format);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
             LoraExpertDispatches++;
@@ -279,7 +328,7 @@ public sealed partial class VulkanNemotronHTransformerModel
         long tmp = 0;
         foreach (var r in requests)
             if (r.Adapter is { } a && !LoraScale.IsZero(a)) tmp = Math.Max(tmp, (long)Math.Max(r.TokenIds.Length, 1) * Math.Max(1, MaxTopK()) * a.Rank * LoraTmpElemBytes(fmt));
-        VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), fmt, LoraSiteContract, scratchBytes: Math.Max(0, tmp - _loraTmpBytes));
+        VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), fmt, LoraSiteContract, scratchBytes: tmp > _loraTmpBytes ? tmp : 0);   // a grown tmp is allocated before the old one is released: its FULL size must fit
     }
 
     /// <summary>Test seam: drop one of the two state-ownership guards (#2143).</summary>

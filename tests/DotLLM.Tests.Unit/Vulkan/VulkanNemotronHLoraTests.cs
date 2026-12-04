@@ -421,5 +421,25 @@ public sealed class VulkanNemotronHLoraTests : IDisposable
         if (mutant) Assert.Null(ex);
         else Assert.IsType<LoraStateConflictException>(ex);
     }
+    /// <summary>
+    /// #2143 review MEDIUM 5: no token-level site count is refused. The delta kernels are sharded by site ordinal (one descriptor pool per shard); with the shard size
+    /// forced down to 5 sites the all-sites adapter runs on several shards and must give the single-shard logits bit for bit.
+    /// </summary>
+    [SkippableFact]
+    public void ManySites_AreShardedAcrossDescriptorPools_NotRefused()
+    {
+        var vk = Vk(NewFx());
+        using var ad = Fx.RandomAdapter("many", Fx.AllSites());
+        float[] one = Fx.Run(vk, ad);
+        int saved = VulkanNemotronHTransformerModel.LoraSitesPerShard;
+        var vk2 = Vk(NewFx());
+        VulkanNemotronHTransformerModel.LoraSitesPerShard = 5;
+        float[] many;
+        try { many = Fx.Run(vk2, ad); }
+        finally { VulkanNemotronHTransformerModel.LoraSitesPerShard = saved; }
+        _output.WriteLine($"shards: {vk2.LoraSiteShards}, |one shard - many| {Fx.MaxDiff(one, many, "shards"):G3}");
+        Assert.True(vk2.LoraSiteShards > 1, "the forced shard size did not produce several shards");
+        Assert.Equal(one, many);
+    }
     private static unsafe float[] Last(ITensor t, int v) => new ReadOnlySpan<float>((float*)t.DataPointer + (long)(t.Shape[0] - 1) * v, v).ToArray();
 }

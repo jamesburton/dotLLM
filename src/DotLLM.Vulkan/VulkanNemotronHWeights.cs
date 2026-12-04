@@ -342,7 +342,7 @@ internal sealed class VulkanNemotronHWeights : IDisposable
                 case HybridLayerKind.Ssm:
                     {
                         var ssmW = lw.Ssm!;
-                        var ssm = UploadSsmLayer(device, staging, arena, ssmW, out long ssmBytes);
+                        var ssm = UploadSsmLayer(device, staging, arena, ssmW, out long ssmBytes, layer: i);
                         totalBytes += ssmBytes;
                         layers[i] = new LayerBuffers(attnNorm, HybridLayerKind.Ssm, ssm, null, null);
                         break;
@@ -435,34 +435,36 @@ internal sealed class VulkanNemotronHWeights : IDisposable
     private static bool KeepQ6KOnDevice(QuantizationType qt, int inputDim)
         => qt == QuantizationType.Q6_K && (inputDim % 256) == 0;
 
-    /// <summary>True iff an IQ4_NL source projection can be kept on device as raw
-    /// 18-byte blocks — gated on the input dim being a multiple of 32.</summary>
     /// <summary>True iff an NVFP4 projection can stay packed on device (36-byte blocks of 64, #1038).</summary>
     private static bool KeepNvfp4OnDevice(QuantizationType qt, int inputDim)
         => qt == QuantizationType.NVFP4 && (inputDim % QuantFormat.Nvfp4GroupSize) == 0;
 
     /// <summary>
-    /// Refuses a per-tensor output scale on a projection whose device storage has no kernel that applies
-    /// it — only the NVFP4 matmul takes one (#1038).
-    /// </summary>
-    /// <summary>
     /// The load-time check of one Mamba2 layer's per-tensor scales (#1038): only the NVFP4 kernel multiplies by a per-tensor X.scale, so a scale on any other
     /// device storage would run unscaled. Checked before anything is allocated; internal so test fixtures run the loader's own predicate on the CPU.
     /// </summary>
-    internal static void ValidateSsmScales(NemotronHSsmWeights ssmW)
+    /// <param name="ssmW">The layer's SSM weights.</param>
+    /// <param name="layer">The layer index, named in the refusal (-1 when unknown).</param>
+    internal static void ValidateSsmScales(NemotronHSsmWeights ssmW, int layer = -1)
     {
-        ThrowIfScaleUnsupported("ssm_in", ssmW.InScale, DeviceQuantTypeFor(ssmW.InQuantType, ssmW.InInputDim));
-        ThrowIfScaleUnsupported("ssm_out", ssmW.OutScale, DeviceQuantTypeFor(ssmW.OutQuantType, ssmW.OutInputDim));
+        ThrowIfScaleUnsupported("ssm_in", ssmW.InScale, DeviceQuantTypeFor(ssmW.InQuantType, ssmW.InInputDim), layer);
+        ThrowIfScaleUnsupported("ssm_out", ssmW.OutScale, DeviceQuantTypeFor(ssmW.OutQuantType, ssmW.OutInputDim), layer);
     }
 
-    internal static void ThrowIfScaleUnsupported(string what, float scale, QuantizationType deviceQt)
+    /// <summary>
+    /// Refuses a per-tensor output scale on a projection whose device storage has no kernel that applies
+    /// it — only the NVFP4 matmul takes one (#1038).
+    /// </summary>
+    internal static void ThrowIfScaleUnsupported(string what, float scale, QuantizationType deviceQt, int layer = -1)
     {
         if (scale != 1.0f && deviceQt != QuantizationType.NVFP4)
             throw new NotSupportedException(
-                $"Nemotron-H {what} carries a per-tensor scale ({scale}) but is stored as {deviceQt} on Vulkan; " +
+                $"Nemotron-H {(layer >= 0 ? $"layer {layer} " : "")}{what} carries a per-tensor scale ({scale}) but is stored as {deviceQt} on Vulkan; " +
                 "only the NVFP4 matmul applies X.scale (#1038). Use --device cpu.");
     }
 
+    /// <summary>True iff an IQ4_NL source projection can be kept on device as raw
+    /// 18-byte blocks — gated on the input dim being a multiple of 32.</summary>
     private static bool KeepIq4NlOnDevice(QuantizationType qt, int inputDim)
         => qt == QuantizationType.IQ4_NL && (inputDim % 32) == 0;
 
@@ -663,9 +665,9 @@ internal sealed class VulkanNemotronHWeights : IDisposable
 
     private static SsmLayerBuffers UploadSsmLayer(
         VulkanDevice device, VulkanStagingBuffer staging, VulkanWeightArena arena,
-        NemotronHSsmWeights ssmW, out long uploadedBytes)
+        NemotronHSsmWeights ssmW, out long uploadedBytes, int layer = -1)
     {
-        ValidateSsmScales(ssmW);
+        ValidateSsmScales(ssmW, layer);
         uploadedBytes = 0;
         var inBuf = UploadProjectionMatrix(device, staging, arena,
             ssmW.InWeight, ssmW.InQuantType, ssmW.InOutputDim, ssmW.InInputDim,

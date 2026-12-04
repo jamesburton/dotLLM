@@ -248,6 +248,22 @@ public sealed unsafe class CudaNemotronHLoraTests : IDisposable
         Assert.True(effect > Fx.MinEffect);
         Assert.True(err < 0.05f, $"{mode}: adapted offloaded output differs from the CPU model's by {err}");
         Assert.True(drift == 0f, $"{mode}: the base forward changed after an adapted one ({drift}): the offload state was disturbed");
+
+        // #2227: attaching a ZERO-FACTOR expert adapter moves an offloaded layer to the host path. On --cpu-moe the base already computes there (no shift); on
+        // copy-mode offload the base runs the device kernels (F32 activations), so the shift is the int8-vs-F32 arithmetic gap, pinned here until #2227 is fixed.
+        using var zf = new LoraAdapter("zf", Fx.Rank, Fx.Alpha, ["x"]);
+        foreach (var (l, p) in Fx.ExpertSites())
+        {
+            var (i, o) = Fx.Dims(l, p);
+            nint za = LoraAdapter.AllocAligned((long)o * Fx.Rank), zb = LoraAdapter.AllocAligned((long)Fx.Rank * i);
+            new Span<float>((void*)za, o * Fx.Rank).Clear();
+            new Span<float>((void*)zb, Fx.Rank * i).Clear();
+            zf.AddLayerWeights(l, p, new LoraLayerWeights(za, zb, i, o));
+        }
+        float shift = Fx.MaxDiff(Fx.Run(off, zf), offBase1, "zero-factor shift");
+        _output.WriteLine($"{mode}: a zero-factor expert adapter moves the offloaded base by {shift:G3} (#2227)");
+        if (mode == "cpu-moe") Assert.True(shift < 1e-5f, $"cpu-moe: attaching a zero-delta adapter moved the base by {shift}; the base already runs the host path");
+        else Assert.True(shift > 1e-3f && shift < 0.25f, $"offload: the #2227 shift is {shift}; expected the int8-vs-F32 gap (~0.1). If it vanished, #2227 is fixed: tighten this to < 1e-5.");
     }
 
 

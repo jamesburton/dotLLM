@@ -125,7 +125,8 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | `Qwen4Exp` | applies | None | refuses |
 | `Lfm2Moe` | applies | refuses | applies conv / attention / dense-FFN; routed experts refused |
 | `Inkling2` | applies (every linear site incl. router, experts and loop controllers; image + LoRA; #2143) | None (no CUDA model) | applies (same sites, any rank, image + LoRA; #2143) |
-| `NemotronH`, `NemotronHMoe`, `Mamba3`, `Olala` | refuses | refuses (Mamba-3, Nemotron-H; others have no CUDA model) | refuses |
+| `NemotronH`, `NemotronHMoe` | applies (Mamba2 in/out, attention, dense FFN, router, routed and shared experts, LatentMoE; state and KV bound to their adapter; #2143) | applies (same sites; resident expert layers on the device path, offloaded / `--cpu-moe` layers on the host path, #2227; #2143) | applies (same sites, any rank; NVFP4-scaled or unscaled SSM projections, #1038; #2143) |
+| `Mamba3`, `Olala` | refuses | refuses (Mamba-3; Olala has no CUDA model) | refuses |
 | `Lfm3` | applies (#2199) | None (CUDA host in draft) | refuses |
 | Encoders (`Bert`, `NomicBert`, `NomicBertMoe`, `GemmaEmbedding`) | refuses | None | refuses |
 

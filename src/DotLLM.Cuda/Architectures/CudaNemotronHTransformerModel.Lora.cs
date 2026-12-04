@@ -283,6 +283,10 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
             var staged = new CudaMoeLoraHook(adapter, _layers.Where(l => l.Moe is not null).Select(l => l.Moe!.NumExperts).DefaultIfEmpty(1).Max());
             _nemLoraStaged?.Dispose();
             _nemLoraStaged = staged;
+            var expertLayers = new HashSet<int>();
+            foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)
+                if (NemotronHLora.TryParseExpertSite(proj, out _, out _)) expertLayers.Add(layer);
+            _nemExpertLayers = expertLayers;
         }
         _nemLoraStaged.TmpBf16Override = LoraTmpBf16Override;
         _nemLoraStaged.Mutation = LoraMutation;
@@ -314,11 +318,11 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
     {
         if (_nemLora is not { } hook || hook.Mutation == CudaMoeLoraHook.Mutant.SkipAll) return false;
         int layer = hook.Mutation == CudaMoeLoraHook.Mutant.WrongLayer ? hook.Layer ^ 1 : hook.Layer;
-        var ad = hook.Source;
-        for (int e = 0; e < moe.NumExperts; e++)
-            if (ad.GetLayerWeights(layer, $"mlp.experts.{e}.up_proj") is not null || ad.GetLayerWeights(layer, $"mlp.experts.{e}.down_proj") is not null) return true;
-        return false;
+        return _nemExpertLayers.Contains(layer);   // precomputed when the adapter is staged: no per-forward string building
     }
+
+    /// <summary>Layers on which the staged adapter targets a routed expert.</summary>
+    private HashSet<int> _nemExpertLayers = [];
 
     /// <summary>
     /// The routed experts of one block on the host with the adapter's expert deltas (the CPU model's expert computation), for a layer whose adapter targets an expert: reads the expert input back,
