@@ -1348,7 +1348,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// model — the GPU half of a CPU/GPU partial-offload split (issue #291). Pairs with a
     /// CPU-side tail instance (<c>DotLLM.Models.Architectures.Qwen3HybridDenseTransformerModel.LoadTailFromGguf</c>)
     /// covering the remaining layers; the composition model D2H-transfers this instance's boundary
-    /// hidden state (via <see cref="ForwardHead"/>) into the tail.
+    /// hidden state (via <c>ForwardHead</c>) into the tail.
     /// </summary>
     /// <remarks>
     /// <para>

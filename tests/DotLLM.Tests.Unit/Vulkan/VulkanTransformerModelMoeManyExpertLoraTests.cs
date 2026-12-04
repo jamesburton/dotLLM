@@ -31,7 +31,13 @@ public sealed class VulkanTransformerModelMoeManyExpertLoraTests : IDisposable
 
     private readonly string _scratch = Path.Combine(Path.GetTempPath(), $"dotllm-moe-many-lora-{Guid.NewGuid():N}");
 
-    public VulkanTransformerModelMoeManyExpertLoraTests() => Directory.CreateDirectory(_scratch);
+    private readonly Xunit.Abstractions.ITestOutputHelper _out;
+
+    public VulkanTransformerModelMoeManyExpertLoraTests(Xunit.Abstractions.ITestOutputHelper output)
+    {
+        _out = output;
+        Directory.CreateDirectory(_scratch);
+    }
 
     private readonly List<SafetensorsFile> _files = new();
 
@@ -232,6 +238,27 @@ public sealed class VulkanTransformerModelMoeManyExpertLoraTests : IDisposable
         var l0 = Shuffled(Enumerable.Range(0, Experts).Where(e => e % 3 == 0), 7);
         var l1 = Shuffled(Enumerable.Range(0, Experts).Where(e => e % 5 != 0 && e < 200), 9);
         AssertMatchesMerged(BuildSites([0, 1], l => l == 0 ? l0 : l1, seed: 23), "sparse");
+    }
+
+    /// <summary>
+    /// #2219 (with #2140's packed experts on the dense host): every packed expert group the dense host staged is read (<c>GetExperts</c>) by a 16-token forward AND, on its own,
+    /// by a one-token forward (red arm: <c>VulkanLoraReadTracking.AssertRedArm</c>).
+    /// </summary>
+    [SkippableFact]
+    public void EveryStagedPackedExpertGroup_IsReadByEachForward()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        string path = WriteFixture("reads.safetensors");
+        using var adapter = ToAdapter("reads", BuildSites([0, 1], _ => Shuffled(Enumerable.Range(0, Experts), 5), seed: 11));
+        using var tracker = new DotLLM.Tests.Unit.Vulkan.Lora.VulkanLoraReadTracking(_out.WriteLine);
+        {
+            using var m = Load(path, spv);
+            Run(m, adapter);
+            tracker.Check("16-token forward");
+            Run(m, adapter, n: 1);
+            tracker.Check("1-token forward");
+        }
+        tracker.AssertRedArm();
     }
 
     /// <summary>Seam test: one packed dispatch per (layer, projection) however many experts are adapted, and the descriptor caches stay bounded by the sites, not by the experts.</summary>

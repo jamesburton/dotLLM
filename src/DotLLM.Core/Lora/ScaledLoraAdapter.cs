@@ -6,7 +6,7 @@ namespace DotLLM.Core.Lora;
 /// A view of another adapter with its blend weight folded into <see cref="Alpha"/> (scale <c>weight * alpha / rank</c>), used for a single <c>--lora path=weight</c>.
 /// Shares the factors and does not own them: <see cref="Dispose"/> is a no-op (the wrapped adapter is disposed by its loader's owner).
 /// </summary>
-public sealed class ScaledLoraAdapter(ILoraAdapter inner, float weight) : ILoraAdapter
+public sealed class ScaledLoraAdapter(ILoraAdapter inner, float weight) : ILoraAdapterView
 {
     /// <summary>The wrapped adapter (its caches, e.g. the stage-2 transposed-A, are shared).</summary>
     public ILoraAdapter Inner => inner;
