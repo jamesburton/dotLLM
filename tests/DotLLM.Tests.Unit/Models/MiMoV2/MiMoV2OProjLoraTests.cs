@@ -65,8 +65,15 @@ internal static unsafe class MiMoV2OProjLoraFixture
     }
 
     /// <summary>The synthetic GGUF, with <paramref name="merge"/> folded into each targeted layer's <c>attn_output.weight</c> (<c>W[o, i] += (alpha / rank) sum_r A[o, r] B[r, i]</c>).</summary>
-    public static byte[] Gguf(LoraAdapter? merge = null) => SyntheticMiMoV2Gguf.Build(new SyntheticMiMoV2Gguf.Options
+    /// <remarks>
+    /// <paramref name="q8Banks"/>: the routed expert banks as Q8_0 with the router std the Vulkan MiMo-V2 suite uses (<c>MiMoV2VulkanParityTests.Q80</c>). The Vulkan model has no F32 routed
+    /// bank (it refuses one at load: "null host matrix"), so every Vulkan run of this fixture needs it; the CPU runs both.
+    /// </remarks>
+    public static byte[] Gguf(LoraAdapter? merge = null, bool q8Banks = false) => SyntheticMiMoV2Gguf.Build(new SyntheticMiMoV2Gguf.Options
     {
+        GateUpQuant = q8Banks ? QuantizationType.Q8_0 : QuantizationType.F32,
+        DownQuant = q8Banks ? QuantizationType.Q8_0 : QuantizationType.F32,
+        RouterStd = q8Banks ? 0.3f : 0.6f,
         PatchAttnOutput = merge is null ? null : (name, f) =>
         {
             int layer = int.Parse(name.Split('.')[1]);
@@ -111,6 +118,9 @@ internal static unsafe class MiMoV2OProjLoraFixture
             for (int c = 0; c < vocab; c++) d[r] = MathF.Max(d[r], MathF.Abs(a[r * vocab + c] - b[r * vocab + c]));
         return d;
     }
+
+    /// <summary>The Vulkan class's hook-vs-merged bound on the median row: 0.6% of the logit scale plus 2% of the effect.</summary>
+    public static float VulkanBound(float scale, float effect) => 0.006f * scale + 0.02f * effect;
 
     public static float Median(float[] v) { var s = v.OrderBy(x => x).ToArray(); return s[s.Length / 2]; }
 }
@@ -179,6 +189,36 @@ public sealed class MiMoV2OProjLoraTests : IDisposable
         Assert.True(wrongMiss > 0.2f * effect && wrongMiss > 100f * (2e-4f * scale + 1e-5f), $"a key-width read would be indistinguishable from the right one here ({wrongMiss:E3}, effect {effect:E3})");
     }
 
+    /// <summary>
+    /// The fixture the Vulkan class runs (Q8_0 routed banks; Vulkan has no F32 bank), on the CPU, with the Vulkan class's own statistics and bound: median row, hook vs merged within
+    /// 0.6% of scale + 2% of the effect, the key-width read far outside it. So the Vulkan comparison is known to be meaningful before a GPU sees it. (The first version of the Vulkan class
+    /// built F32 banks and failed at model construction on the Radeon 8060S.)
+    /// </summary>
+    [Theory]
+    [InlineData(new[] { 0 })]
+    [InlineData(new[] { 1 })]
+    [InlineData(new[] { 4 })]
+    [InlineData(new[] { 0, 1, 2, 3, 4, 5 })]
+    public void CpuOProjHook_OnTheVulkanFixture_MeetsTheVulkanBound(int[] layers)
+    {
+        string tag = string.Join("", layers);
+        using var adapter = MiMoV2OProjLoraFixture.Adapter(layers);
+        using var wrong = MiMoV2OProjLoraFixture.KeyWidthReadEquivalent(adapter, layers);
+        string basePath = Path.Combine(_scratch, "q8-base.gguf"), mergedPath = Path.Combine(_scratch, $"q8-merged-{tag}.gguf");
+        File.WriteAllBytes(basePath, MiMoV2OProjLoraFixture.Gguf(q8Banks: true));
+        File.WriteAllBytes(mergedPath, MiMoV2OProjLoraFixture.Gguf(adapter, q8Banks: true));
+        float[] b = MiMoV2OProjLoraFixture.Cpu(basePath, null), hook = MiMoV2OProjLoraFixture.Cpu(basePath, adapter), merged = MiMoV2OProjLoraFixture.Cpu(mergedPath, null);
+        float[] bad = MiMoV2OProjLoraFixture.Cpu(basePath, wrong);
+        float scale = MiMoV2OProjLoraFixture.MaxAbs(b), effect = MiMoV2OProjLoraFixture.Median(MiMoV2OProjLoraFixture.RowDiffs(b, hook));
+        float miss = MiMoV2OProjLoraFixture.Median(MiMoV2OProjLoraFixture.RowDiffs(hook, merged)), worst = MiMoV2OProjLoraFixture.RowDiffs(hook, merged).Max();
+        float wrongMiss = MiMoV2OProjLoraFixture.Median(MiMoV2OProjLoraFixture.RowDiffs(bad, merged));
+        float bound = MiMoV2OProjLoraFixture.VulkanBound(scale, effect);
+        _out.WriteLine($"Q8_0 banks, layers [{tag}]: logit scale {scale:F3}, median row effect {effect:F4}, hook-vs-merged median {miss:E2} worst {worst:E2} (bound {bound:E2}), key-width read vs merged median {wrongMiss:F4}");
+        Assert.True(effect > 0.05f * scale, $"the adapter barely moves the logits ({effect:E3} of {scale:F3})");
+        Assert.True(miss <= bound, $"CPU o_proj hook is {miss:E3} from the merged-weights oracle on the Q8_0-bank fixture (bound {bound:E3})");
+        Assert.True(wrongMiss > 0.2f * effect && wrongMiss > 5f * bound, $"a key-width read would be indistinguishable here ({wrongMiss:E3}, effect {effect:E3})");
+    }
+
     /// <summary>CUDA has no o_proj apply on a distinct-V model at all: the loader refuses the architecture (so an adapter can never reach a wrong-width read there).</summary>
     [Fact]
     public void Cuda_RefusesTheArchitectureAtLoad()
@@ -228,8 +268,8 @@ public sealed class MiMoV2OProjLoraVulkanTests
             using var adapter = MiMoV2OProjLoraFixture.Adapter(layers);
             using var wrong = MiMoV2OProjLoraFixture.KeyWidthReadEquivalent(adapter, layers);
             string basePath = Path.Combine(dir, "base.gguf"), mergedPath = Path.Combine(dir, "merged.gguf");
-            File.WriteAllBytes(basePath, MiMoV2OProjLoraFixture.Gguf());
-            File.WriteAllBytes(mergedPath, MiMoV2OProjLoraFixture.Gguf(adapter));
+            File.WriteAllBytes(basePath, MiMoV2OProjLoraFixture.Gguf(q8Banks: true));   // Vulkan has no F32 routed bank: the Q8_0 banks of MiMoV2VulkanParityTests
+            File.WriteAllBytes(mergedPath, MiMoV2OProjLoraFixture.Gguf(adapter, q8Banks: true));
             float[] vkBase = Vk(basePath, spvDir, null), vkHook = Vk(basePath, spvDir, adapter), vkMerged = Vk(mergedPath, spvDir, null), vkWrong = Vk(basePath, spvDir, wrong);
             float[] cpuBase = MiMoV2OProjLoraFixture.Cpu(basePath, null), cpuHook = MiMoV2OProjLoraFixture.Cpu(basePath, adapter);
             Assert.Equal(cpuBase.Length, vkBase.Length);
@@ -239,7 +279,7 @@ public sealed class MiMoV2OProjLoraVulkanTests
             float wrongMiss = MiMoV2OProjLoraFixture.Median(MiMoV2OProjLoraFixture.RowDiffs(vkWrong, vkMerged));
             float[] cpuEffect = cpuHook.Zip(cpuBase, (x, y) => x - y).ToArray(), vkEffect = vkHook.Zip(vkBase, (x, y) => x - y).ToArray();
             float effectMiss = MiMoV2OProjLoraFixture.Median(MiMoV2OProjLoraFixture.RowDiffs(cpuEffect, vkEffect));
-            float bound = 0.006f * scale + 0.02f * effect;
+            float bound = MiMoV2OProjLoraFixture.VulkanBound(scale, effect);
             _out.WriteLine($"layers [{string.Join("", layers)}]: scale {scale:F3}, median row effect {effect:F4}, hook-vs-merged {miss:E2} (bound {bound:E2}), effect vs CPU effect {effectMiss:E2}, key-width read vs merged {wrongMiss:F4}");
             Assert.True(effect > 0.05f * scale, $"the adapter barely moves the Vulkan logits ({effect:E3})");
             Assert.True(miss <= bound, $"Vulkan o_proj hook is {miss:E3} from the Vulkan model on merged weights (bound {bound:E3})");
