@@ -116,7 +116,7 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 |---|---|---|---|
 | Plain-GQA dense-host architectures (Llama, Mistral, Phi, Qwen, Granite with foldable scalars, BitNet, ...) | applies | applies | applies |
 | MLA (`DeepSeekV2`, `DeepSeekV3`) | applies | dense-FFN sites only; MLA attention entries refused | applies (`kv_a_proj_with_mqa` and, on the absorbed path, `kv_b_proj` entries refused) |
-| MoE on the dense host (`Mixtral`, `QwenMoe`, `GraniteMoe`, `GptOss`, `Glm4Moe`, `MiMoV2`, `Flint`) | applies | attention and dense-layer FFN only; routed-expert entries refused | applies |
+| MoE on the dense host (`Mixtral`, `QwenMoe`, `GraniteMoe`, `GptOss`, `Glm4Moe`, `MiMoV2`, `Flint`) | applies (routed experts, router, shared expert and shared gate; #2143) | applies attention, dense-layer FFN, routed experts, router and shared sites (#2143; RTX 3060 framework run: 78/78 at 84f7545d, the CPU-vs-CUDA bound reworked afterwards) | applies routed experts (router / shared sites: see LORA.md) |
 | `Gemma`, `Gemma2`, `Gemma3` | applies | applies (#2160) | applies |
 | `Gemma4`, `DiffusionGemma` | applies | refuses | refuses |
 | `Olmo2`, `SmolLM3`, Granite with non-foldable scalars | applies | applies (#2160) | applies |

@@ -142,7 +142,13 @@ public interface IModel : IDisposable
     /// skipping the unsupported entries or failing mid-generation. The default accepts every adapter. Implementations cache the result per adapter instance.
     /// </summary>
     /// <param name="adapter">The adapter requested for a forward.</param>
-    void RequireAdapterAcceptable(ILoraAdapter adapter) { }
+    void RequireAdapterAcceptable(ILoraAdapter adapter) => LoraDora.RequireSupported(this, adapter);
+
+    /// <summary>
+    /// True when this model applies DoRA adapters (<see cref="ILoraAdapter.HasDora"/>: a per-output magnitude scale on top of the LoRA delta, #2171).
+    /// The default is <see langword="false"/>: a DoRA adapter is refused by name rather than run as plain LoRA. Only the dense CPU <c>TransformerModel</c> declares it today.
+    /// </summary>
+    bool SupportsDoraLora => false;
 
     /// <summary>
     /// Runs a forward pass with an explicit attention-mask mode (causal / bidirectional / hybrid).
