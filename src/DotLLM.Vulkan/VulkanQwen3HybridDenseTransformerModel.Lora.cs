@@ -70,9 +70,11 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState: mtpState);
+        ValidateLoraAdapter(adapter);
+        // #2131: a zero scale makes every delta zero, but dispatching it still turns -0 into +0; the base forward is the bit-identical answer.
+        if (LoraScale.IsZero(adapter)) return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState: mtpState);
         if (mtpState is not null)
             throw new NotSupportedException("Vulkan Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
-        ValidateLoraAdapter(adapter);
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         int before = _loraCache.Count;
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()));
@@ -83,8 +85,11 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         long neededBytes = needed * LoraTmpElemBytes(vk.Format);
         if (_loraTmp is null || _loraTmpBytes < neededBytes)
         {
+            // Admitted and allocated before the old tmp is released: a refusal or a failed allocation leaves the old (smaller, still valid) tmp in place, never a disposed one.
+            VulkanLoraAdmission.EnsureFits(_device, $"LoRA rank-{vk.Rank} stage-1 scratch for {tokenIds.Length} tokens", neededBytes);
+            var grown = _device.AllocateDeviceLocal(neededBytes);
             _loraTmp?.Dispose();
-            _loraTmp = _device.AllocateDeviceLocal(neededBytes);
+            _loraTmp = grown;
             _loraTmpBytes = neededBytes;
             changed = true;
         }

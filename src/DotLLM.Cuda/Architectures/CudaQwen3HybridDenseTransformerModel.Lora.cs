@@ -49,6 +49,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         long needBytes = need * (LoraTmpBf16 ? sizeof(ushort) : sizeof(float));
         if (_loraTmp == 0 || _loraTmpBytes < needBytes)
         {
+            CudaAdmission.EnsureFits($"LoRA rank-{adapter.Rank} stage-1 scratch for {tokenIds.Length} tokens", needBytes,
+                remedies: "Use a lower-rank adapter, a shorter prompt, or free GPU memory");   // #2143: refused before the old tmp is touched
             if (_loraTmp != 0) CudaDriverApi.cuMemFree_v2(_loraTmp);
             _loraTmp = 0; _loraTmpBytes = 0;   // freed: nothing may use the old pointer even if the allocation below fails
             DeviceAllocEpoch++;                // a graph captured ahead baked the old tmp pointer

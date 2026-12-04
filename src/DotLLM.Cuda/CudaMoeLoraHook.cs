@@ -163,8 +163,11 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     private void EnsureTmp(long bytes)
     {
         if (_tmp != 0 && _tmpBytes >= bytes) return;
+        // #2143: admitted, and allocated before the old tmp is released, so a refusal or a failed allocation leaves the previous (valid) tmp in place, never a freed pointer.
+        CudaAdmission.EnsureFits($"LoRA stage-1 scratch ({bytes} bytes)", bytes, remedies: "Use a lower-rank adapter, a shorter prompt, or free GPU memory");
+        CudaDriverApi.cuMemAlloc_v2(out nint grown, (nuint)bytes).ThrowOnError();
         if (_tmp != 0) CudaDriverApi.cuMemFree_v2(_tmp);
-        CudaDriverApi.cuMemAlloc_v2(out _tmp, (nuint)bytes).ThrowOnError();
+        _tmp = grown;
         _tmpBytes = bytes;
     }
 
