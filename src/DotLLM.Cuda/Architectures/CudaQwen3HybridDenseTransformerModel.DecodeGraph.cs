@@ -124,7 +124,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         }
         else if (_aheadValid && _aheadPosition == positions[0] && ReferenceEquals(_aheadKvCache, kvCache)
             && ReferenceEquals(_lastForwardKvCache, kvCache) && _aheadLenBefore == _f16CacheCurrentLength
-            && (LoraMutCuda == LoraMutantCuda.StaleGraphKey || (ReferenceEquals(_aheadLora, _lora) && _aheadTmpBf16 == LoraTmpBf16))
+            && (LoraMutCuda == LoraMutantCuda.StaleGraphKey || (ReferenceEquals(_aheadLora, _lora) && _aheadTmpBf16 == GraphTmpBf16))
             && _aheadEpoch == DeviceAllocEpoch)
         {
             slot = 1 - _decodeGraphSlot;
@@ -181,7 +181,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         _aheadEpoch = epoch;
         _aheadKvCache = kvCache;
         _aheadLora = _lora;
-        _aheadTmpBf16 = LoraTmpBf16;
+        _aheadTmpBf16 = GraphTmpBf16;
         _aheadCounters = delta;
     }
 

@@ -65,10 +65,13 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
 
     /// <summary>Prefill (and optionally one decode token) on a fresh Vulkan model; <paramref name="configure"/> runs on the model before the forwards (mutants, formats, counters).</summary>
     private static float[] Gpu(Fx fx, string spv, ILoraAdapter? adapter, bool decode, int nCpuMoe = 0, Action<VulkanQwen3MoeHybridTransformerModel>? configure = null,
-        Action<VulkanQwen3MoeHybridTransformerModel>? inspect = null)
+        Action<VulkanQwen3MoeHybridTransformerModel>? inspect = null, bool pinF32Tmp = true)
     {
         using var device = VulkanDevice.Create();
         using var m = Build(fx, device, spv, nCpuMoe);
+        // The product default is BF16 tmp since 2026-12-03 (#2126); the 1% (EffectFrac) bounds in this file are F32-tmp bounds, so they run with F32 tmp pinned here and the BF16 default is
+        // covered by the 3% (Bf16EffectFrac) arms and DefaultTmp_IsBf16 below. A test that sets LoraTmpBf16Override in `configure` overrides this pin.
+        if (pinF32Tmp) m.LoraTmpBf16Override = false;
         configure?.Invoke(m);
         using var kv = m.CreateKvCache(Fx.MaxSeqLen);
         using ITensor p = m.Forward(Tok, Pos, -1, kv, adapter);
@@ -187,6 +190,22 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         Assert.True(MaxDiff(merged, adapted) < tol, $"{format} bf16tmp={bf16Tmp}: {MaxDiff(merged, adapted):E2} (effect {effect:E2})");
     }
 
+    /// <summary>With no override and no <c>DOTLLM_LORA_TMP</c> the delta stores tmp as BF16 (bit-identical to the explicit BF16 arm, different from F32): the product default is the 3% arm (#2126).</summary>
+    [SkippableFact]
+    public void DefaultTmp_IsBf16()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP") is not null, "DOTLLM_LORA_TMP is set");
+        using (var probe = VulkanDevice.Create()) Skip.IfNot(probe.NumericFeatures.StorageBuffer16BitAccess, "no storageBuffer16BitAccess: BF16 tmp is not available");
+        using var fx = Fx.Build(5);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f, narrowToF16: true);
+        float[] def = Gpu(fx, spv, adapter, true, pinF32Tmp: false);
+        float[] bf = Gpu(fx, spv, adapter, true, configure: m => m.LoraTmpBf16Override = true);
+        float[] f32 = Gpu(fx, spv, adapter, true, configure: m => m.LoraTmpBf16Override = false);
+        Assert.True(MaxDiff(bf, f32) > 0, "fixture control: BF16 and F32 tmp must differ for this test to tell the default apart");
+        Assert.Equal(bf, def);
+    }
+
     private readonly Xunit.Abstractions.ITestOutputHelper _out;
     public VulkanQwen3MoeHybridNonExpertLoraTests(Xunit.Abstractions.ITestOutputHelper output) => _out = output;
 
@@ -286,6 +305,7 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         Assert.NotEqual(freshA, freshB);   // the two adapters need different numbers of sets, so "only B's" is observable
         using var device = VulkanDevice.Create();
         using var model = Build(fx, device, spv);
+        model.LoraTmpBf16Override = false;   // same tmp mode as the Gpu(...) reference this is compared with at 1e-4 (Gpu pins F32 tmp; the product default is BF16)
         float[] Run(ILoraAdapter ad) { using ITensor t = model.Forward(Tok, Pos, -1, null, ad); return CopyAll(t); }
         float[] a1 = Run(a);
         Assert.Equal(freshA, model.LoraCachedSets);
@@ -350,6 +370,7 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         Assert.True(MaxDiff(withAdapter, without) > EffectMin);
         using var device = VulkanDevice.Create();
         using var model = Build(fx, device, spv);
+        model.LoraTmpBf16Override = false;   // same tmp mode as the Gpu(...) reference this is compared with at 1e-4 (Gpu pins F32 tmp; the product default is BF16)
         using var kv0 = model.CreateKvCache(Fx.MaxSeqLen);
         using var kv1 = model.CreateKvCache(Fx.MaxSeqLen);
         var reqs = new[]
@@ -482,6 +503,7 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         using var adapter = Fx.BuildAdapter("all", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.1f);
         using var device = VulkanDevice.Create();
         using var model = Build(fx, device, spv);
+        model.LoraTmpBf16Override = false;   // same tmp mode as the Gpu(...) reference this is compared with at 1e-4 (Gpu pins F32 tmp; the product default is BF16)
         using var kv = model.CreateKvCache(Fx.MaxSeqLen);
         var req = new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv, Adapter = adapter, GdnState = model.CreateGdnStateCache() };
         var results = model.ForwardBatch([req], -1);
