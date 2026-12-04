@@ -183,6 +183,26 @@ public sealed class Qwen4Exp35BRealModelTests
         Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
     }
 
+    /// <summary>
+    /// The merged tensors (<c>attn_qkv_gate</c> ~800 MB in total, <c>hc_*_down_inject</c>, <c>ssm_beta_alpha</c>) are aliased only in the by-name table: a load must not
+    /// upload them twice or host-stage them (CLAUDE.md rule 3). Reads the #2044 load-summary ledger.
+    /// </summary>
+    [SkippableFact]
+    [Trait("Category", "GPU")]
+    public void Vulkan_Load_ReportsTheDirectStorageLedger_AndNoDoubleUpload()
+    {
+        SkipUnlessReady("wiki-c256.kld", gpu: true);
+        using var ggufFile = GgufFile.Open(FindGguf()!);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        long modelBytes = ggufFile.Tensors.Sum(t => (long)DotLLM.Cpu.Kernels.Dequantize.RowByteSize(t.Shape[0], t.QuantizationType) * (t.Shape.Rank > 1 ? t.Shape.Dimensions.Skip(1).Aggregate(1L, (a, b) => a * b) : 1));
+        var (model, _) = VulkanModelLoader.CreateOnDeviceFromGguf(ggufFile, cfg, null);
+        using (model as IDisposable)
+        {
+            _output.WriteLine($"model tensors {modelBytes / 1048576.0:F0} MiB; DirectStorage declined {VulkanModelLoader.LastLoadDirectStorageDeclinedTensors} tensors; host-staged {VulkanModelLoader.LastLoadHostStagedBytes / 1048576.0:F0} MiB");
+            Assert.True(VulkanModelLoader.LastLoadHostStagedBytes < modelBytes, "a host-staged total at or above the model size means weights were uploaded twice");
+        }
+    }
+
     /// <summary>Vulkan against the dotLLM CPU forward on identical ids (2 chunks); self-contained: the CPU pass runs in this test, no file from another test.</summary>
     [SkippableFact]
     [Trait("Category", "GPU")]
