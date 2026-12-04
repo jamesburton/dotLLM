@@ -196,12 +196,13 @@ public static class ServerStartup
     /// uses <see cref="PeftAdapterLoader.LoadFromDirectory"/> so adapters can
     /// be loaded from disk via <c>POST /v1/lora/load</c>.
     /// </summary>
-    /// <param name="baseConfig">
-    /// The loaded model's config. A PEFT adapter with Gated-DeltaNet tensors needs it (the value-head permutation depends on the head counts, #2143) and is refused without it.
+    /// <param name="currentConfig">
+    /// Reads the CURRENT model's config at each adapter load (not one captured at construction, so a model swap is honoured). A PEFT adapter with Gated-DeltaNet tensors needs it (the value-head
+    /// permutation depends on the head counts, #2143) and is refused when it returns null.
     /// </param>
-    public static ILoraAdapterRegistry CreateLoraRegistry(ModelConfig? baseConfig = null)
+    public static ILoraAdapterRegistry CreateLoraRegistry(Func<ModelConfig?>? currentConfig = null)
         => new LoraAdapterRegistry(
-            (name, path) => GgufLoraAdapterLoader.LoadAny(name, path, baseConfig));
+            (name, path) => GgufLoraAdapterLoader.LoadAny(name, path, currentConfig?.Invoke()));
 
     /// <summary>
     /// Loads a model from the given GGUF path and returns a fully populated <see cref="ServerState"/>.
@@ -356,7 +357,7 @@ public static class ServerStartup
             Tokenizer = tokenizer,
             LoadedModelPath = resolvedPath,
             CurrentGguf = gguf,
-            LoraRegistry = CreateLoraRegistry(config),
+            LoraRegistry = CreateLoraRegistry(() => config),
             Residency = CreateResidencyManager(options),
             EstimatedBytes = SafeFileLength(resolvedPath),
             LastUsedUtc = DateTimeOffset.UtcNow,
@@ -1269,7 +1270,7 @@ public static class ServerStartup
             DraftGguf = draftGguf,
             MtpActive = mtpActive,
             MtpStatus = mtpDecision.Status,
-            LoraRegistry = CreateLoraRegistry(config),
+            LoraRegistry = CreateLoraRegistry(() => config),
             Residency = CreateResidencyManager(options),
             EstimatedBytes = estimatedBytes,
             LastUsedUtc = DateTimeOffset.UtcNow,

@@ -274,6 +274,32 @@ public sealed unsafe class PeftGdnSharedLoaderTests : IDisposable
         Assert.Single(a.EnumerateWeights()!);
     }
 
+    /// <summary>A DoRA adapter with a Gated-DeltaNet site is refused by name (its per-output-row magnitude vector would need the value-head permutation); DoRA on a non-GDN site still loads.</summary>
+    [Fact]
+    public void DoraWithGdnSite_IsRefusedByName_DoraOnOtherSitesLoads()
+    {
+        string Make(string hf, int inDim, int outDim)
+        {
+            string dir = Path.Combine(_scratch, $"dora-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "adapter_config.json"),
+                JsonSerializer.Serialize(new { r = Rank, lora_alpha = Alpha, target_modules = new[] { "q_proj" }, task_type = "CAUSAL_LM", use_rslora = false, use_dora = true }));
+            var h = Random(5, inDim, outDim);
+            string stem = $"base_model.model.model.language_model.layers.0.{hf}";
+            new SafetensorsFixtureBuilder()
+                .AddFloat32($"{stem}.lora_A.weight", [Rank, inDim], h.A)
+                .AddFloat32($"{stem}.lora_B.weight", [outDim, Rank], h.B)
+                .AddFloat32($"{stem}.lora_magnitude_vector", [outDim], Enumerable.Range(0, outDim).Select(i => 1f + i).ToArray())
+                .WriteTo(Path.Combine(dir, "adapter_model.safetensors"));
+            return dir;
+        }
+        var e = Assert.Throws<NotSupportedException>(() => PeftAdapterLoader.LoadFromDirectory("t", Make("linear_attn.in_proj_z", Hidden, VDim), Config()));
+        Assert.Contains("DoRA", e.Message, StringComparison.Ordinal);
+        Assert.Contains("in_proj_z", e.Message, StringComparison.Ordinal);
+        using var ok = PeftAdapterLoader.LoadFromDirectory("t", Make("mlp.shared_expert.up_proj", Hidden, SharedInter), Config());
+        Assert.Single(ok.EnumerateWeights()!);
+    }
+
     /// <summary>The prefix without <c>language_model.</c>, the <c>.default</c> adapter suffix and F16 tensors all load.</summary>
     [Fact]
     public void PrefixVariants_Load()
