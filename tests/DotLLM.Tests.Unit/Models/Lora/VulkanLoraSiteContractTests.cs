@@ -98,6 +98,21 @@ public sealed class VulkanLoraSiteContractTests
         Assert.Equal(VulkanLoraAdapter.SiteDisposition.Upload, VulkanLoraAdapter.DispositionOf("k_proj", LoraRegion.Any, elsewhere));
     }
 
+    /// <summary>
+    /// A host whose forward reads routed experts only through the packed lookup (<c>VulkanLoraAdapter.GetExperts</c>) must ask for packing, or the uploader stages one pair per
+    /// expert where nothing reads it and every expert delta is dropped. <see cref="VulkanTransformerModel"/> moved to the packed expert kernel in #2131 while #2215 declared its
+    /// contract unpacked; the merge of the two is pinned here (the generic disposition check above accepts either value).
+    /// </summary>
+    [Theory]
+    [InlineData(typeof(VulkanTransformerModel))]
+    [InlineData(typeof(VulkanQwen3MoeHybridTransformerModel))]
+    public void HostsThatReadPackedExperts_AskTheUploaderToPackThem(Type host)
+    {
+        var (_, isName, contract) = Declared(host);
+        Assert.True(isName("mlp.experts.5.down_proj"));
+        Assert.Equal(VulkanLoraAdapter.SiteDisposition.PackedExperts, VulkanLoraAdapter.DispositionOf("mlp.experts.5.down_proj", LoraRegion.Any, contract));
+    }
+
     [Fact]
     public void RegionScopedEntry_IsRefused_NamingTheSiteAndTheHost()
     {

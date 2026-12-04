@@ -288,6 +288,27 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         Assert.Equal(baseline, Run(model, null));   // the adapters left nothing behind
     }
 
+    /// <summary>
+    /// Any rank (#2143): ranks above the former fused-kernel limit of 32 run through the same merged-weights oracle as <see cref="RuntimeMatchesMergedWeights_PrefillAndDecode"/>
+    /// (this host refused them at admission until the #2140 merge removed the cap), one site of each kind.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("in_proj", 40)]
+    [InlineData("q_proj", 40)]
+    [InlineData("down_proj", 97)]
+    public void RankAboveTheFormerFusedLimit_MatchesMergedWeights(string proj, int rank)
+    {
+        var model = Load("base.gguf");
+        int layer = SiteTable.First(s => s.Proj == proj).Layers[0];
+        var c = CompareOneLayer(model, proj, layer, rank, rank * 0.5f, 2167);
+        output.WriteLine($"{proj} layer {layer} rank {rank}: site error {c.SiteErr:E3} (tol {c.SiteTolV:E3}, effect {c.SiteEffect:E3}); layer error {c.LayerErr:E3} (tol {c.LayerTolV:E3}); "
+            + $"logits error {c.LogitErr:E3} (quantised-downstream bound {c.LogitTolV:E3}, effect {c.LogitEffect:E3})");
+        Assert.True(c.SiteEffect > 100 * c.SiteTolV, $"{proj} layer {layer} has no measurable effect at the site ({c.SiteEffect:E3}); the oracle could not fail");
+        Assert.True(c.SiteErr < c.SiteTolV, $"{proj} layer {layer} rank {rank}: site output runtime vs merged {c.SiteErr:E3} >= {c.SiteTolV:E3}");
+        Assert.True(c.LayerErr < c.LayerTolV, $"{proj} layer {layer} rank {rank}: layer output runtime vs merged {c.LayerErr:E3} >= {c.LayerTolV:E3}");
+        Assert.True(c.LogitErr < c.LogitTolV, $"{proj} layer {layer} rank {rank}: final logits runtime vs merged {c.LogitErr:E3} >= {c.LogitTolV:E3}");
+    }
+
     /// <summary>The layer-2 operator output: every site kind is upstream of it (conv + dense layer 0, attention + dense layer 1, conv layer 2) and nothing quantised is.</summary>
     private static readonly (int Layer, string Point) AllKindsProbe = (2, "operator");
 
@@ -651,9 +672,8 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
         Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(MakeAdapterAt(0, "q_proj", 32, 32)));
         Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(MakeAdapterAt(0, "in_proj", 31, 96)));
 
-        // Rank above the Vulkan delta kernel limit: refused at admission, naming the limit (not mid-forward).
-        var big = MakeAdapter(Math.Max(33, DotLLM.Vulkan.Kernels.LoraDeltaGemvFusedF32Kernel.MaxRank + 1), 1f, OnlySite("q_proj"));
-        Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(big));
+        // No rank cap (#2143): a rank above the former fused-kernel limit (32) is admitted. RankAboveTheFormerFusedLimit_MatchesMergedWeights runs one.
+        model.RequireAdapterAcceptable(MakeAdapter(40, 1f, OnlySite("q_proj")));
 
         // Nothing above touched the state: the base run is bit-identical, and the model-owned state was never bound to an adapter.
         Assert.Equal(baseline, Run(model, null));

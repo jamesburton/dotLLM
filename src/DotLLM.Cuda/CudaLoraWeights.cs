@@ -115,6 +115,11 @@ public sealed unsafe class CudaLoraWeights : IDisposable
         int rank = adapter.Rank;
         float scale = adapter.Alpha / rank;
 
+        // #2143: no rank cap, so the whole staging is admitted against free VRAM before anything is allocated (PlannedBytes: the F16 factors plus the peak F32 upload scratch).
+        long planned = PlannedBytes(adapter, cfg, include);   // only the sites this call stages: an over-count would refuse an adapter that fits
+        CudaAdmission.EnsureFits($"LoRA adapter '{adapter.Name}' (rank {rank}) factors", planned,
+            remedies: "Use a lower-rank adapter, fewer stacked adapters, F16 adapter factors, or free GPU memory");
+
         var buffers = new Dictionary<(int, string), (nint, nint, int, int)>();
         // Temporary F32 device scratch pointers; freed after synchronization.
         var f32Scratch = new List<nint>();
@@ -132,8 +137,8 @@ public sealed unsafe class CudaLoraWeights : IDisposable
                     if (maybeW is not { } w)
                         continue;
 
-                    int aElems = w.OutputDim * rank;
-                    int bElems = rank * w.InputDim;
+                    long aElems = (long)w.OutputDim * rank;
+                    long bElems = (long)rank * w.InputDim;
                     long aF16Bytes = (long)aElems * sizeof(ushort);
                     long bF16Bytes = (long)bElems * sizeof(ushort);
 
@@ -181,6 +186,42 @@ public sealed unsafe class CudaLoraWeights : IDisposable
     }
 
     /// <summary>
+    /// Device bytes <see cref="Stage"/> needs at its peak for <paramref name="adapter"/>, without device work: every site's F16 factors plus the F32 upload scratch of every F32-sourced
+    /// factor (all of it is held until the one synchronize). A batch admits this for its adapters before any request runs (#2131 review).
+    /// </summary>
+    /// <param name="adapter">The adapter.</param>
+    /// <param name="cfg">Model configuration (layer count).</param>
+    /// <param name="include">Optional site filter, as for <see cref="Stage"/>: only the sites it accepts are counted.</param>
+    /// <returns>Bytes.</returns>
+    public static long PlannedBytes(ILoraAdapter adapter, ModelConfig cfg, Func<string, bool>? include = null)
+    {
+        int rank = adapter.Rank;
+        long f16Total = 0, f32Peak = 0;
+        for (int layer = 0; layer < cfg.NumLayers; layer++)
+            foreach (string proj in ProjNames)
+            {
+                if (include is not null && !include(proj)) continue;   // the same site filter as Stage
+                if (adapter.GetLayerWeights(layer, proj) is not { } w) continue;
+                long elems = (long)w.OutputDim * rank + (long)rank * w.InputDim;
+                f16Total += elems * sizeof(ushort);
+                if (w.ResolvedAWeightDType == LoraWeightDType.F32) f32Peak += (long)w.OutputDim * rank * sizeof(float);
+                if (w.WeightDType == LoraWeightDType.F32) f32Peak += (long)rank * w.InputDim * sizeof(float);
+            }
+        return f16Total + f32Peak;
+    }
+
+    /// <summary>Resident device bytes of the staged F16 factors.</summary>
+    public long DeviceBytes
+    {
+        get
+        {
+            long b = 0;
+            foreach (var (_, _, i, o) in _buffers.Values) b += ((long)o * Rank + (long)Rank * i) * sizeof(ushort);
+            return b;
+        }
+    }
+
+    /// <summary>
     /// Stages one A/B factor buffer from host into the pre-allocated F16 device
     /// target, branching on the factor's source dtype. Host reads are sized by
     /// the SOURCE dtype to avoid the F32-only over-read that triggered #89.
@@ -189,7 +230,7 @@ public sealed unsafe class CudaLoraWeights : IDisposable
         LoraWeightDType dtype,
         nint hostHandle,
         nint f16Dev,
-        int elements,
+        long elements,
         CudaKernels kernels,
         nint stream,
         List<nint> f32Scratch,
@@ -206,7 +247,7 @@ public sealed unsafe class CudaLoraWeights : IDisposable
                 CudaDriverApi.cuMemAlloc_v2(out nint f32Dev, (nuint)f32Bytes).ThrowOnError();
                 f32Scratch.Add(f32Dev);
                 CudaDriverApi.cuMemcpyHtoD_v2(f32Dev, hostHandle, (nuint)f32Bytes).ThrowOnError();
-                kernels.LaunchConvertF32ToF16(f32Dev, f16Dev, elements, stream);
+                kernels.LaunchConvertF32ToF16(f32Dev, f16Dev, checked((int)elements), stream);   // the conversion kernel indexes in 32-bit: a factor past 2^31 elements is refused, not wrapped
                 break;
             }
 
