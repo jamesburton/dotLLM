@@ -430,6 +430,7 @@ public sealed class VulkanDevice : IDisposable
     /// </summary>
     public static bool IsAvailable()
     {
+        VulkanTestGate.Check(); // #2190: before the try, which would swallow the guard's exception
         try
         {
             string lib = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
@@ -633,6 +634,7 @@ public sealed class VulkanDevice : IDisposable
 
     private static VulkanDevice CreateCore(int? forcedIndex)
     {
+        VulkanTestGate.Check(); // #2190
         VulkanLibraryResolver.Register();
 
         // #369: the whole instance→device sequence runs under the

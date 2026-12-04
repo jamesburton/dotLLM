@@ -121,7 +121,7 @@ naming the model; **None** = the model has no implementation on that backend):
 |---|---|---|---|
 | Dense host, plain GQA architectures (Llama, Mistral, Phi, Qwen, Granite with foldable scalars, BitNet, ...) on `TransformerModel`, `CudaTransformerModel`, `VulkanTransformerModel` | applies | applies | applies |
 | Dense host, MLA (DeepSeek-V2/V3, GLM-4.7-Flash) | applies q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o | applies the dense-FFN sites; any MLA attention entry is **refused** (no CUDA MLA hook) | applies q_a / q_b / q / kv_b / o; `kv_a_proj_with_mqa` is **refused** (no hook, the CPU applies it) and so is `kv_b_proj` on the absorbed path (kv_b is never materialised) |
-| Dense host, MoE FFN (Mixtral, QwenMoe, GraniteMoe, gpt-oss, GLM-4.5 MoE, MiMo, Flint, ...) | applies routed experts (a shared-expert target is **refused**) | applies q/k/v/o and the dense layers' gate/up/down; any routed-expert entry is **refused** (no CUDA expert hook) | applies routed experts (a shared-expert target or a dense gate/up/down on a MoE layer is **refused**); the grouped-MoE fast paths are bypassed while an adapter is active |
+| Dense host, MoE FFN (Mixtral, QwenMoe, GraniteMoe, gpt-oss, GLM-4.5 MoE, MiMo, Flint, ...) | applies routed experts, the router `mlp.gate`, and on a single-shared-expert layer `mlp.shared_expert.{gate,up,down}_proj` + `mlp.shared_expert_gate` (#2143; also through the stacked-bank `MoeQuantSwiGluMlp` path gpt-oss and GGUF MoE take); BitNet I2_S MoE layers refuse | applies q/k/v/o, the dense layers' gate/up/down and (#2143) routed experts, the router and the shared-expert sites through `CudaMoeLoraHook` (CPU-resident `--cpu-moe` experts run their deltas on the CPU leg; BitNet I2_S refuses); RTX 3060 framework run: 78/78 at 84f7545d, the CPU-vs-CUDA bound was reworked afterwards, rerun pending | applies routed experts (a shared-expert target or a dense gate/up/down on a MoE layer is **refused**; router / shared sites: see the Vulkan slice of #2143); the grouped-MoE fast paths are bypassed while an adapter is active |
 | Dense host, Gemma / Gemma 2 / 3 | applies | **refuses** | applies |
 | Dense host, Gemma 4 and DiffusionGemma | applies | **refuses** | **refuses** (`RecordGemma4Attention` / `RecordGemma4Ffn` have no hook) |
 | Dense host, OLMo 2, SmolLM3, Granite with non-foldable scalars | applies | **refuses** (they run the F32 dense forward, which has no hook) | applies |
@@ -140,7 +140,7 @@ naming the model; **None** = the model has no implementation on that backend):
 | Encoders (BERT / nomic-bert / EmbeddingGemma) | **refuses** | None | **refuses** |
 
 The dense GPU hosts decide **per site**, not per model. `CudaTransformerModel` applies q/k/v/o and dense gate/up/down; `RequireAdapterAcceptable` refuses, naming them, only the
-entries that have no hook (an MLA attention entry, a routed-expert or MoE-layer FFN entry, any other projection name), so an attention-only adapter still works on a Mixtral,
+entries that have no hook (an MLA attention entry, a dense FFN entry on a MoE layer, a MoE site the layer does not have or with a wrong shape, any other projection name; routed experts, router and shared sites apply since #2143), so an attention-only adapter still works on a Mixtral,
 QwenMoe, OLMoE or gpt-oss GGUF. Only the F32 dense forward (the Gemma family, OLMo 2, SmolLM3 and Granite with non-foldable scalars) has no hook at all, so it reports
 `SupportsRuntimeLora = false`; the uncached high-precision (IQ-quant) forward, which takes no KV cache, is refused per call (pass a cache). `VulkanTransformerModel` applies every
 layout except the Gemma 4 backbone (Gemma 4, DiffusionGemma). The server's diffusion route (chat completions, streaming and not) applies the request's adapter on every denoise forward (#2143: it answered 400 `lora_not_supported` under #2108 because it
@@ -178,7 +178,7 @@ the adapter. Verified on the CPU by merging the adapter into the F32 weights of 
 2. Vulkan Gemma 4 refuses (no hook in its recorders).
 3. Admission is per site on all three dense hosts: the CPU model refuses any projection name without an apply site (a shared-expert target, for one, which `MoeSwiGluMlp` used to skip silently),
    the Vulkan model also checks layer layout, expert index and expert shape, and the absorbed-MLA `kv_b_proj` refusal at admission, so a server request gets 400 and the CLI one line instead of a mid-forward failure.
-4. **Router / shared-gate LoRA on the dense MoE hosts is NOT implemented (#2131)**: `TransformerModel` / `VulkanTransformerModel` (Mixtral, Qwen-MoE, OLMoE, ...) still refuse `mlp.gate` / `block_sparse_moe.gate` (no apply site; llama.cpp adapts it for every MoE architecture) and the CUDA dense host has no routed-expert hook at all. Only the qwen35moe hosts apply the routing sites. The PEFT loader maps neither `mlp.gate` nor `mlp.shared_expert_gate`, so routing adapters are built programmatically today. The CUDA routing hooks are build-verified only (no `nvcc` here to add a fused logit+delta+sigmoid kernel, so the gate-vector delta uses GEMV + `ApplySite` + in-place sigmoid).
+4. **Router / shared-gate / shared-expert LoRA on the dense MoE hosts (#2143)**: llama.cpp placement: the router delta (`mlp.gate`, hidden -> experts) joins the raw logits BEFORE the router bias, softmax and top-k, so an adapter CAN change the selected experts; the shared-gate delta (`mlp.shared_expert_gate`, hidden -> 1) joins the gate logit BEFORE the sigmoid; shared-expert projections join after the projection (down before the sigmoid gate). CPU `TransformerModel` applies all of them on every MoE route (`Execute`, `ExecuteWithSharedExpert`, the grouped route, Gemma 4's own router, and `MoeQuantSwiGluMlp`, which had NO LoRA at all before: gpt-oss and GGUF MoE adapters were silently dropped there). CUDA `CudaTransformerModel` applies routed experts, router and shared sites (build-verified only; `--cpu-moe` experts on the CPU leg; the gate-vector delta uses GEMV + `ApplySite` + in-place sigmoid because there is no `nvcc` here for a fused kernel). Oracles: the adapter merged into the F32 tensors of an identical model with identical expert selections asserted first (`TransformerModelMoeRoutingLoraTests`, `MoeQuantSwiGluMlpLoraTests`, `CudaTransformerModelMoeLoraTests`). The PEFT loader maps neither `mlp.gate` nor `mlp.shared_expert_gate`, so routing adapters are built programmatically today. BitNet I2_S MoE layers have no hook and refuse by name.
 
 ## Qwen4-Exp CPU path (#845)
 
@@ -279,6 +279,108 @@ adapter is acting. Server startup log for each variant arm confirms "no schedule
 lone newline pair; 3 of 3 fresh Vulkan processes and on CPU; sampled output is off-format); the stock and AtomicChat arms answer it, and gyr0zepp answers every prompt of the server eval (chat template applied): the
 same class as the kelsey empty-greedy-reply finding, frequency unmeasured, so the entry carries the `empty-greedy-replies` flag. Not measured: thinking-on behaviour, refusal rates (out of scope), CUDA, other packings
 (PTQ1_0-mtp and Q2_0-mtp are in the local cache but not paired: an adapter is listed only where it was verified).
+
+## DoRA (weight-decomposed LoRA, PEFT `use_dora=true`) (#2171, part of #2143)
+
+**Math.** `W' = m (.) (W0 + s B A) / ||W0 + s B A||` with the norm over the INPUT features of each output row (one value per output feature). At inference
+`y = g (.) (W0 x + s B A x) + b`, `g = m / ||W0 + s B A||`: the existing LoRA delta plus ONE per-output scale, and the bias is NOT scaled
+(PEFT subtracts it before scaling: `result_dora = (g - 1) * (base - b) + g * s * lora`). Source (peft 0.22.0, `peft/tuners/lora/dora.py`): `get_weight_norm`
+lines 85-91 (`torch.linalg.norm(weight + scaling * lora_weight, dim=1)`, `weight` in `[out, in]`); `forward` lines 132-166 (`lora_weight.detach()` at 144 and
+`weight_norm.detach()` at 153: the norm is a constant of the frozen weights, so inference may precompute it; bias handling at 156-166). `fan_in_fan_out=true`
+(transposed Conv1D) flips the axis and is refused.
+
+**Status.** Applied on the dense CPU `TransformerModel` at q/k/v/o and dense gate/up/down (`TransformerModel.Dora.cs`); every other host, uploader and composer
+refuses a DoRA adapter by name (`LoraDora.RequireNone`, `IModel.SupportsDoraLora`, `LoraProjection` backstop, `LoraComposer`). **Any new LoRA host must call
+`LoraDora.RequireNone(adapter, ...)` in its validator or uploader**: `DoraLoraMergedOracleTests.EveryLoraHost_RefusesDoraInItsOwnValidatorOrUploader_NamingDora`
+enumerates the hosts by reflection, calls each host's own validator (not `LoraAdmission`) and fails for a host that claims `SupportsRuntimeLora` without one.
+`TransformerModel` accepts DoRA only over an allow-list of row-decodable base types (F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K, IQ4_NL, IQ4_XS); any other
+type (I2_S / NVFP4 with a per-tensor scale outside the row, factorized / LittleBit / ternary-packed layouts) is a `LoraNotSupportedException` at admission, not an exception inside
+the first forward. **Remaining (not in this PR):** CUDA (`lora_delta_f16.cu`), Vulkan (`lora_delta_*_w16`), packed experts, MoE-expert / GDN / MLA / shared-expert sites on CPU,
+Hadamard-folded bases. The GGUF route cannot carry DoRA: llama.cpp's `convert_lora_to_gguf.py` (master, read 2026-12-03, not run) has no `use_dora`/magnitude handling and a
+`lora_magnitude_vector` tensor falls into `logger.error("Unexpected name ... Not a lora_A or lora_B tensor")` then `sys.exit(1)` (line 483); `llama-adapter.cpp` has no DoRA.
+`GgufLoraAdapterLoader` refuses any tensor that is not an adaptable projection.
+**Known limitation (#2200):** PEFT q/k adapter rows vs the converter-permuted rows of Llama-family GGUF bases is a pre-existing problem for plain LoRA; a DoRA adapter on such a base
+inherits it (the norm pass would pair permuted `W0` rows with unpermuted `B` rows).
+
+**Loader.** `PeftAdapterLoader` parses `use_dora`; peft 0.22 saves `{module}.lora_magnitude_vector` (shape `[out]`, no `.weight`, no adapter name; `.default` / `.weight`
+spellings are also accepted). The flag and the tensors must agree (use_dora without magnitudes, or magnitudes without the flag, is an `InvalidDataException`: either
+would otherwise run as plain LoRA). `m` is kept F32 in `LoraLayerWeights.MagnitudeHandle` (load-time storage `4*out` B/site; no forward reads it). The magnitude is part of
+`ModifierSetDigest.OfLora`, so two adapters differing only in `m` never share a prefix chunk.
+
+**One scale, one rank.** `LoraAdapterMath.SiteScale / SiteRank / ScaleKey` is the only place `s` and the rank stride are derived; the delta (`LoraProjection`), the norm pass and the
+`g` cache all call it, so rsLoRA or per-site ranks change that file and `g` cannot normalise a different weight than the delta adds.
+
+**Norm pass (once per adapter x effective scale x model, at ADMISSION).** `TransformerModel.RequireAdapterAcceptable` runs it, and every load path (server variants at startup,
+`POST /v1/lora/load`, CLI `--lora`) calls `LoraAdmission.EnsureSupported` when the adapter is loaded, so the first request never pays it; the duration is logged once
+(`[dora] '<name>': row-norm pass N ms ...`). A `ScaledLoraAdapter` of a NEW weight is a new scale and pays the pass again (a weight already seen reuses it).
+`DoraScale.ComputeRowNorms`: each worker dequantizes ONE row of `W0` with the kernels' own dequantizers into a K-float scratch, adds `s * sum_r A[o,r] B[r,:]`, reduces the sum
+of squares (F32 accumulation), row-parallel on the model's pool. No weight copy; the only other transient is `B` widened to F32 once per site (`rank*K*4` B, freed on return).
+The norm is therefore of the weights the model really multiplies by (the dequantized quantized weights), which is what PEFT computes for a quantized base too
+(`dequantize_module_weight`). Expansion `||W0||^2 + 2s<W0,BA> + s^2||BA||^2` was not used: the cross term needs `<W0_o, B_r>` for every row, i.e. the same weight stream, so
+caching `||W0||^2` per model saves only the sum of squares, not the pass. `g = m / norm` is stored **F16** (`2*out` B/site) beside the adapter's cache entry
+(`ConditionalWeakTable` on the concrete adapter, keyed by `ScaleKey`; all reads under one lock) and freed with the model. A zero-norm row or a `g` beyond F16 range is an
+`InvalidDataException` naming layer / site / row.
+
+**Application.** `ApplyLoraDelta` adds the delta exactly as for LoRA, then `y = g * y + (1 - g) * b` per token (`ApplyDoraScale`; `b` = the site's bias, so the bias
+is added back unscaled; no extra activation buffer; `(1-g)*b` is formed per call from the F16 `g`). A site the adapter targets but whose `g` is missing throws, never skips.
+
+**ScaledLoraAdapter weight under DoRA.** `--lora path=w` multiplies `s` by `w` INSIDE the norm (`g = m / ||W0 + w s B A||`). Weight 0 therefore does NOT restore the base model:
+`y = (m / ||W0||) (.) W0 x`, which equals `W0 x` only while `m = ||W0||` row-wise. This matches PEFT (setting `scaling` to 0 on a DoRA layer behaves the same). Plain LoRA is unaffected.
+
+**Storage precision of g (precision rule 1; PEFT's own forward re-run with g rounded, `DoraData/eval_g_precision.py`, tiny-Llama fixture whose logits are ~10, g spread
+0.4-2.5x):**
+
+| g stored as | bytes / out feature | max rel err of g | max abs dlogit vs exact PEFT |
+|---|---|---|---|
+| F32 (control) | 4 | 0 | 0 |
+| **F16 (chosen)** | 2 | 4.8e-4 | 1.1e-2 |
+| BF16 | 2 | 3.8e-3 | 7.9e-2 |
+| Q8_0-style (int8 + F16 scale per 32) | 1.06 | 1.7e-2 | 3.5e-1 |
+| int8 linear, per-tensor scale | 1 | 1.6e-2 | 2.9e-1 |
+| int8 log (2^(k/16)) | 1 | 2.2e-2 | 7.0e-1 |
+
+8-bit would save about 1.4 MB over the 8B model's 2.75 MB of F16 `g` and costs 30-60x the logit error, BF16 7x: F16 is the format. (Real-adapter KL/PPL parity of the F16
+`g` against an F32 `g` is not measured here: no real DoRA adapter + base pair was available locally; the tiny fixture's F16 cost is the 1.1e-2 above.)
+
+**Evidence.** Oracle: real PEFT 0.22.0 / torch 2.15.0 (`DoraData/gen_dora_oracle.py`, uv venv): tiny HF Llama with attention biases, DoRA on all seven projections,
+`init_lora_weights=False`, `m` at U(0.4, 2.5) x row norm, `||s dW_row||` 30-100% of `||W0_row||`. The tensors are committed as `DoraData/fixture.json` (shortest-round-trip
+float32 text, ~260 KB; no weights file, nothing under a renamed extension) and rebuilt into safetensors / a PEFT adapter directory with `SafetensorsFixtureBuilder` at test
+time (temp dirs deleted on dispose). dotLLM vs PEFT with the same F16-rounded `g`: max |dlogit| 7.9e-6 (prefill and prefill + KV-cache decode); vs PEFT's exact F32 `g`: 1.1e-2 (the
+F16 cost above, identical to PEFT's own 1.094e-2); plain LoRA (magnitude ignored) is 11.9 away. `DoraLoraMergedOracleTests` adds, for each base type (F32, F16, Q8_0, Q5_0, Q4_K, GGUF
+bases with q/k/v/o AND FFN biases), two exact gates: (1) `g` from the quantized model equals `g` from an F32 GGUF holding exactly the decoded weights, bit for bit, on all 14 sites;
+(2) DoRA on that F32 copy matches an independent merged-weights oracle (`W' = g (.) (W0d + sBA)` in double, biases unscaled) to < 1e-3 (measured 3.0e-5 F32, 8.9e-5 F16, 4.6e-5 Q8_0,
+2.7e-4 Q5_0, 1.7e-4 Q4_K). The quantized runtime's own logits are reported for information only: they sit a model-level floor from the merged F32 model because the base GEMM quantizes
+ACTIVATIONS (Q8_0 1.07, Q5_0 1.08, Q4_K 2.54 vs the plain-LoRA floor 1.04 / 0.72 / 0.74 on this degraded random model, logits ~25), which says nothing about DoRA. Kernel: `DoraScale` norms vs a double
+oracle over 15 base types x 4 factor dtypes (rel. error < 2e-6). Mutants (committed first; each fails the oracle tests): magnitude ignored, norm of `W0` only (delta omitted), wrong
+norm axis (column norms on square sites), scale applied before the delta, bias scaled, `g` inverted, a host without its refusal, an undecodable type admitted, norm pass using a different scale than the delta.
+
+**Load-time cost (CPU, Strix Halo Ryzen AI Max+ 395, Llama-3.1-8B-Instruct Q4_K_M 4.92 GB, 32 layers, synthetic rank-16 DoRA on all 224 sites, `DoraLoraRealGgufNormPassTests`):**
+the pass streams 6.98 G weight elements: **6.2 s** on the 32-thread pool (two warm runs: 6.21 / 6.28 s; about 1.1 G elements/s), 17.8 s single-threaded, 21.6 s on the first (cold page
+cache) run; it stores **2,752,512 B** of F16 `g` (adapter factors + magnitudes: 173 MB). It is paid at admission (measured as part of the first forward before that move: 7.6 s, then 0.74 s for 4
+tokens). The cost is `rank` multiply-adds per weight element on top of the dequantize; a GEMM formulation of `W0 . B^T` (cross term) would cut it and is a follow-up. **Mixture-of-experts
+bases stream every expert bank**: at the measured rate a 30B-A3B (about 29 G expert weights) costs about 26-30 s per adapter at admission, not the 6 s of a dense 8B.
+
+**GPU design (not implemented here: ~15 open PRs change the delta kernels).** A DoRA site needs two per-output F16 device vectors, `g` and `cb = (1 - g) * b`
+(`cb` only on biased sites; `4*out` B biased, `2*out` unbiased; Llama-3.1-8B: 2.75 MB of `g`), uploaded beside the factors from the same CPU norm pass (the norm pass
+stays a CPU load-time step: it streams the mmap'd weights, which is exactly the disk/host-resident case; a device-resident pass is a later optimisation).
+**The `cb = (1-g)*b` epilogue is only correct when the bias is ALREADY in `y` when the delta stage runs** (it is on CPU: `AddBias` precedes the delta); a GPU path that fuses the bias
+into the base GEMM epilogue AFTER the delta stage, or applies it later, must instead scale `y` before the bias and drop `cb`.
+- **CUDA** `lora_delta_a_apply_f16` (stage 2) currently does `y[t*outDim+m] += scale * acc`. The epilogue becomes `y = g[m] * (y + scale * acc) + cb[m]` (two extra
+  pointer arguments, null = plain LoRA). Stage 1 (`lora_delta_b_reduce_f16`) is untouched.
+- **Vulkan** `lora_delta_gemv_fused_w16` / `lora_delta_a_apply` stage: the last line `y[t*outputDim+m] += delta` becomes the same epilogue; two more storage bindings (or one
+  interleaved `{g, cb}` buffer to keep the descriptor count) and a push-constant flag. `lora_delta_b_reduce_*` untouched.
+- **MoE routed experts** (per-expert `nn.Linear`, PEFT DoRA applies per expert): `g[e][o]` per expert (`E*out*2` B, e.g. 128 experts x 2048 x 2 = 0.5 MB per site), norm
+  pass streams every expert bank (about 26-30 s for a 30B-A3B, see above). The indexed kernels (`moe_indexed_lora_delta_*`) take the expert index already; the epilogue indexes `g[e]`
+  and is applied before SwiGLU (gate/up) / before the router weight (down), the same join points as the delta. Fused 3-D expert parameters (`target_parameters`/ParamWrapper)
+  have no DoRA in peft: refused permanently.
+- **GDN** (`in_proj_qkv/z/a/b`, `out_proj`) and the fused `[q | gate]` `q_proj`: plain Linears, the per-row epilogue on the full fused row count, before the conv / decay / split.
+  **The magnitude vectors of these sites must receive the same value-head row permutation as the corresponding `lora_B` rows** (the GGUF converter reorders value heads; `m` and `g` are
+  indexed by output row exactly like `B`'s rows), or `g` would scale the wrong head.
+- **MLA**: `q_a/q_b/q/kv_a_proj_with_mqa/o` are plain per-row epilogues (kv_a's `g` covers `kv_lora + rope` rows, before the split and norm). Absorbed `kv_b_proj` is NOT an
+  output multiply: its rows are `(head, nope|v)`; row scaling `D = diag(g)` commutes into the absorption: `q_nope . (D_k W_kb c) = (W_kb^T (D_k q_nope)) . c`, so `g_k`
+  scales `q_nope` per (head, dim) before the absorbed score, and `g_v` scales the value output per (head, v-dim) after `W_vb`. Both vectors are tiny.
+- **Hadamard-folded bases (Bonsai)**: the adapter lives in the unfolded basis, so the norm pass must rotate `B` by the same Hadamard before adding to the folded rows.
+- **NVFP4 / I2_S**: per-tensor scale lives outside the row; the norm pass must multiply it in (refused until then).
 
 ## Design Decisions
 

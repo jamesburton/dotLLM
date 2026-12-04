@@ -113,6 +113,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     internal void ValidateLoraAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanQwen3HybridDenseTransformerModel));   // #2171
         if (adapter.Rank > MaxLoraRank)
             throw new NotSupportedException($"Vulkan Qwen3.5 hybrid LoRA supports rank <= {MaxLoraRank}; adapter '{adapter.Name}' has rank {adapter.Rank}.");
         LoraKernel(FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()));   // missing shaders / a bad DOTLLM_VK_LORA_FACTORS surface now, not mid-batch
