@@ -29,7 +29,7 @@ internal sealed record Lfm3Geometry
 }
 
 /// <summary>Random-weight <c>lfm3</c> GGUF writer for CUDA-vs-CPU-oracle parity (issue #2169): the CPU model is the reference, so no llama.cpp dump is needed.</summary>
-internal static class SyntheticLfm3Gguf
+internal static unsafe class SyntheticLfm3Gguf
 {
     public static Lfm3Geometry Tiny => new();
 
@@ -99,6 +99,38 @@ internal static class SyntheticLfm3Gguf
         return w.Build();
     }
 
+    /// <summary>
+    /// Replaces each projection by its own <paramref name="qt"/> round trip (encode, then decode): an F32 file built with this holds exactly the weights the quantized file holds, so a model over it
+    /// is the "F32-decoded control" that separates weight-quantization error from activation-path error (#2169).
+    /// </summary>
+    public static Func<string, float[], float[]> RoundTripEdit(QuantizationType qt) => (_, data) =>
+    {
+        byte[] enc = Encode(data, qt);
+        var back = new float[data.Length];
+        fixed (byte* p = enc) Dequantize.ToFloat32((nint)p, data.Length, qt, back);
+        return back;
+    };
+
+    /// <summary>ggml block_q4_0: f16 d, 16 bytes of nibbles (element j low, j + 16 high); x = (q - 8) * d, d = max-magnitude element / -8 (the reference quantizer).</summary>
+    private static byte[] EncodeQ4_0(float[] data)
+    {
+        var bytes = new byte[data.Length / 32 * 18];
+        for (int b = 0; b < data.Length / 32; b++)
+        {
+            var x = data.AsSpan(b * 32, 32);
+            float amax = 0, max = 0;
+            foreach (float v in x) if (MathF.Abs(v) > amax) { amax = MathF.Abs(v); max = v; }
+            float d = max / -8f, id = d != 0 ? 1f / d : 0f;
+            BitConverter.TryWriteBytes(bytes.AsSpan(b * 18, 2), (Half)d);
+            for (int j = 0; j < 16; j++)
+            {
+                int lo = Math.Min(15, (int)(x[j] * id + 8.5f)), hi = Math.Min(15, (int)(x[j + 16] * id + 8.5f));
+                bytes[b * 18 + 2 + j] = (byte)(lo | (hi << 4));
+            }
+        }
+        return bytes;
+    }
+
     private static byte[] Encode(float[] data, QuantizationType qt)
     {
         switch (qt)
@@ -126,6 +158,8 @@ internal static class SyntheticLfm3Gguf
                 }
                 return b;
             }
+            case QuantizationType.Q4_0:
+                return EncodeQ4_0(data);
             default:
                 return Quantize.FromFloat32(data, data.Length, qt);
         }

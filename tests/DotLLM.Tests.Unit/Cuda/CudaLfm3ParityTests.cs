@@ -155,10 +155,21 @@ public sealed class CudaLfm3ParityTests
         int V = rig.Config.VocabSize, T = 37;
         var ids = Lfm3CudaEnv.Ids(T, V, seed: 11);
         int[] decode = [5, 17, 3, 29, 41, 7];
-        var cpu = rig.CpuRows(ids, decode);
+        var cpuRows = rig.CpuRows(ids, decode);
+        // The CPU oracle quantizes ACTIVATIONS to int8 for its Q8_0 / Q4_0 matmuls. The CUDA Q8_0 path does not (F16 activation staging), so it is compared with the F32-decoded control: an F32 CPU
+        // model over exactly the Q8_0 file's decoded weights (the CPU Q8_0 oracle itself sits 0.19 relL2 from that control on this fixture, Lfm3QuantReferenceTests). The CUDA Q4_0 path quantizes
+        // activations to Q8_1 like the CPU, so the CPU quantized model is its reference. The other reference is printed for both.
+        float[][]? control = null;
+        if (qt is QuantizationType.Q8_0 or QuantizationType.Q4_0)
+        {
+            using var c = new Lfm3CpuFixtureModel(SyntheticLfm3Gguf.RoundTripEdit(qt));
+            control = Lfm3LoraFixture.CpuRows(c.Model, null, ids, decode);
+        }
+        var cpu = qt == QuantizationType.Q8_0 ? control! : cpuRows;
         var kv = rig.Cuda.CreateKvCache(rig.Config.MaxSequenceLength);
         bool f32 = qt == QuantizationType.F32;
         double relBound = f32 ? F32RelL2 : QuantRelL2, klBound = f32 ? F32Kl : QuantKl;
+        var cudaRows = new List<float[]>();
 
         double worstRel = 0, worstKl = 0;
         using (var g = rig.Cuda.Forward(ids, Enumerable.Range(0, T).ToArray(), -1, kv, lastTokenLogitsOnly: false))
@@ -166,15 +177,24 @@ public sealed class CudaLfm3ParityTests
             Assert.Equal(T, g.Shape[0]);
             for (int r = 0; r < T; r++)
             {
-                var (rel, kl) = Lfm3CudaEnv.Compare(cpu[r], Lfm3CudaRig.Row(g, r));
+                cudaRows.Add(Lfm3CudaRig.Row(g, r));
+                var (rel, kl) = Lfm3CudaEnv.Compare(cpu[r], cudaRows[r]);
                 worstRel = Math.Max(worstRel, rel); worstKl = Math.Max(worstKl, kl);
             }
         }
         for (int i = 0; i < decode.Length; i++)
         {
             using var g = rig.Cuda.Forward([decode[i]], [T + i], -1, kv, lastTokenLogitsOnly: false);
-            var (rel, kl) = Lfm3CudaEnv.Compare(cpu[T + i], Lfm3CudaRig.Row(g, 0));
+            cudaRows.Add(Lfm3CudaRig.Row(g, 0));
+            var (rel, kl) = Lfm3CudaEnv.Compare(cpu[T + i], cudaRows[T + i]);
             worstRel = Math.Max(worstRel, rel); worstKl = Math.Max(worstKl, kl);
+        }
+        if (control is not null)
+        {
+            var vsQuantCpu = Lfm3LoraFixture.Worst(cpuRows, cudaRows.ToArray());
+            var vsControl = Lfm3LoraFixture.Worst(control, cudaRows.ToArray());
+            var cpuVsControl = Lfm3LoraFixture.Worst(control, cpuRows);
+            _out.WriteLine($"{name}: CUDA vs CPU {qt} oracle relL2 {vsQuantCpu.RelL2:E3} KL {vsQuantCpu.Kl:E3}; CUDA vs F32-decoded control relL2 {vsControl.RelL2:E3} KL {vsControl.Kl:E3}; CPU {qt} oracle vs control relL2 {cpuVsControl.RelL2:E3} KL {cpuVsControl.Kl:E3}");
         }
         _out.WriteLine($"{name}: worst relL2 {worstRel:E3} (bound {relBound:E1}), worst KL {worstKl:E3} (bound {klBound:E1}) over {T} prefill rows + {decode.Length} decode steps");
         Assert.True(worstRel < relBound && worstKl < klBound, $"{name}: relL2 {worstRel:E3}, KL {worstKl:E3}");
@@ -206,6 +226,50 @@ public sealed class CudaLfm3ParityTests
         for (int r = 0; r < T; r++) worst = Math.Max(worst, Lfm3CudaEnv.Compare(whole[r], split[r]).RelL2);
         _out.WriteLine($"chunk {chunkRows} cached={cached}: worst relL2 {worst:E3}");
         Assert.True(worst < 1e-4, $"chunk {chunkRows} (cached {cached}) diverges from the single-chunk forward: {worst:E3}");
+    }
+
+    /// <summary>
+    /// Localises the chunk-vs-single-chunk divergence (3.284e-4, identical in every ChunkedForward case on the RTX 3060, #2191) instead of asserting a bound: the single chunk twice (determinism),
+    /// every split against every other split (is chunking itself invariant?), per-row error against the single chunk (does it start at a row, a boundary or everywhere?), the same comparison with
+    /// last-row-only logits (is the hidden state fine and only the all-row head GEMM different?), and the CPU oracle for all of them. Asserts only what must hold regardless of the cause: the single
+    /// chunk is deterministic and the splits agree with each other to rounding.
+    /// </summary>
+    [SkippableFact]
+    public void ChunkedForward_Diagnosis()
+    {
+        Lfm3CudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Lfm3CudaRig(Fixture(), ptx);
+        int T = 60, V = rig.Config.VocabSize;
+        var ids = Lfm3CudaEnv.Ids(T, V, seed: 23);
+        var pos = Enumerable.Range(0, T).ToArray();
+        float[][] Run(int rows, bool lastOnly = false)
+        {
+            rig.Cuda.ChunkRows = rows;
+            using var t = rig.Cuda.Forward(ids, pos, -1, rig.Cuda.CreateKvCache(128), lastTokenLogitsOnly: lastOnly);
+            return Enumerable.Range(0, t.Shape[0]).Select(r => Lfm3CudaRig.Row(t, r)).ToArray();
+        }
+        var whole1 = Run(512); var whole2 = Run(512);
+        var cpu = rig.CpuRows(ids, []);
+        bool deterministic = Lfm3LoraFixture.BitEqual(whole1, whole2);
+        var splits = new[] { 5, 7, 13, 30 }.ToDictionary(n => n, n => Run(n));
+        _out.WriteLine($"single chunk run twice bit-identical: {deterministic}; single chunk vs CPU relL2 {Lfm3LoraFixture.Worst(cpu, whole1).RelL2:E3}");
+        foreach (var (n, rows) in splits)
+        {
+            var vsWhole = Lfm3LoraFixture.Worst(whole1, rows);
+            int firstBad = -1, worstRow = 0; double worst = 0;
+            for (int r = 0; r < T; r++)
+            {
+                double e = Lfm3LoraFixture.Compare(whole1[r], rows[r]).RelL2;
+                if (e > 1e-5 && firstBad < 0) firstBad = r;
+                if (e > worst) { worst = e; worstRow = r; }
+            }
+            _out.WriteLine($"chunk {n}: vs single chunk relL2 {vsWhole.RelL2:E3} (first row > 1e-5: {firstBad}, worst row {worstRow} = {worst:E3}); vs CPU {Lfm3LoraFixture.Worst(cpu, rows).RelL2:E3}; bit-identical to chunk 5: {Lfm3LoraFixture.BitEqual(splits[5], rows)}");
+        }
+        var wholeLast = Run(512, lastOnly: true); var splitLast = Run(5, lastOnly: true);
+        _out.WriteLine($"last-row-only logits, single chunk vs chunk 5: relL2 {Lfm3CudaEnv.Compare(wholeLast[0], splitLast[0]).RelL2:E3} (all-row run, last row: {Lfm3CudaEnv.Compare(whole1[T - 1], splits[5][T - 1]).RelL2:E3})");
+        Assert.True(deterministic, "the single-chunk forward is not deterministic: it differs from itself");
+        foreach (var (n, rows) in splits)
+            Assert.True(Lfm3LoraFixture.Worst(splits[5], rows).RelL2 < 1e-4, $"chunk {n} disagrees with chunk 5: chunking itself is not invariant");
     }
 
     /// <summary>A prompt split at a non-aligned point equals the single-shot prompt: the conv state and the F16 history carry across calls.</summary>

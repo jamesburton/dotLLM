@@ -144,11 +144,11 @@ internal sealed class Lfm3CpuFixtureModel : IDisposable
     public Lfm3TransformerModel Model { get; }
     public ModelConfig Config { get; }
 
-    public Lfm3CpuFixtureModel(Func<string, float[], float[]>? edit = null)
+    public Lfm3CpuFixtureModel(Func<string, float[], float[]>? edit = null, QuantizationType qt = QuantizationType.F32)
     {
         Directory.CreateDirectory(_dir);
         string path = Path.Combine(_dir, "m.gguf");
-        File.WriteAllBytes(path, SyntheticLfm3Gguf.Build(SyntheticLfm3Gguf.Tiny, QuantizationType.F32, edit: edit));
+        File.WriteAllBytes(path, SyntheticLfm3Gguf.Build(SyntheticLfm3Gguf.Tiny, qt, edit: edit));
         _gguf = GgufFile.Open(path);
         Config = GgufModelConfigExtractor.Extract(_gguf.Metadata);
         Model = Lfm3TransformerModel.LoadFromGguf(_gguf, Config);
