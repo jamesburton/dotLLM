@@ -590,7 +590,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         if (_tsCount > 1) CollectStageTimestamps();
         var d = new Dictionary<string, double>(_moeStageMs); _moeStageMs.Clear(); return d;
     }
-    internal void Q4Stage(string name) => MoeStage(name);
+    internal void Q4Stage(string name) => MoeStage(name == "moe_total" && Q4MoeClassLast is not null ? name + Q4MoeClassLast : name);
     /// <summary>Charges host-measured ms to a stage label (#885 diagnostic; only while stage profiling is on).</summary>
     internal void Q4AddStageMs(string name, double ms) { if (MoeStageProfileEnabled) _moeStageMs[name] = _moeStageMs.GetValueOrDefault(name) + ms; }
     internal bool Q4StageProfiling => MoeStageProfileEnabled;
@@ -674,6 +674,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             else if (Array.IndexOf(PerturbAfter, name) >= 0) VulkanApi.SkipDispatches = true;
         }
         if (!MoeStageProfileEnabled) return;
+        if (Q4MoeClass is not null) name += Q4MoeClass;   // #2239 S0: class-suffixed MoE rows (only set inside Q4RecordMoe)
         if (StageTimestamps) { TsStamp(name); return; }
         KernelSupport.ComputeToHostBarrier(_submit.CommandBuffer);
         _submit.SubmitAndWait();

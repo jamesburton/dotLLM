@@ -788,6 +788,30 @@ void Exec(string line, StringBuilder o)
             }
             break;
         }
+        case "census":
+        {
+            // census <rows> [ctx=0] [seed=2]: #2239 S0 per-layer MoE arm census of ONE forward (counter deltas per layer; no timing). Prints layer classes + paths.
+            int rows = int.Parse(a[1]), ctx = a.Length > 2 ? int.Parse(a[2]) : 0, seed = a.Length > 3 ? int.Parse(a[3]) : 2;
+            VulkanQwen4ExpTransformerModel.CensusEnabled = true;
+            TimeFwd(rows, ctx, seed);   // warm (also fills pipelines); discarded below
+            model.CensusLog.Clear();
+            long f0 = model.Q4MoeFusedLayersTotal, c0 = model.Q4CombineFusedLayersTotal;
+            var mp0 = Enum.GetValues<VulkanQwen3MoeHybridTransformerModel.MoePath>().Select(p => model.MoePathCount(p)).ToArray();
+            var sp0 = Enum.GetValues<VulkanQwen3MoeHybridTransformerModel.SmallRowPath>().Select(p => model.SmallRowPathCount(p)).ToArray();
+            TimeFwd(rows, ctx, seed + 1);
+            VulkanQwen4ExpTransformerModel.CensusEnabled = false;
+            var log = model.CensusLog.ToList();
+            int nl = model.ExpertBankDeviceTypes.Count;
+            var last = log.Skip(Math.Max(0, log.Count - nl)).ToList();
+            o.AppendLine($"census rows={rows} ctx={ctx}: MoE layers {nl}, Q4MoeFusedLayers delta {model.Q4MoeFusedLayersTotal - f0}, Q4CombineFusedLayers delta {model.Q4CombineFusedLayersTotal - c0} (both incl. any ctx forward)");
+            foreach (var g in last.GroupBy(x => (x.Class, x.Paths)))
+                o.AppendLine($"   layers {string.Join(",", g.Select(x => x.Layer))} (n={g.Count()}) {g.Key.Class}: {g.Key.Paths}");
+            int i = 0;
+            foreach (var p in Enum.GetValues<VulkanQwen3MoeHybridTransformerModel.MoePath>()) { o.AppendLine($"   total MoePath.{p} +{model.MoePathCount(p) - mp0[i]}"); i++; }
+            i = 0;
+            foreach (var p in Enum.GetValues<VulkanQwen3MoeHybridTransformerModel.SmallRowPath>()) { o.AppendLine($"   total SmallRowPath.{p} +{model.SmallRowPathCount(p) - sp0[i]}"); i++; }
+            break;
+        }
         case "stage":
         {
             int rows = int.Parse(a[1]), reps = int.Parse(a[2]), ctx = a.Length > 3 ? int.Parse(a[3]) : 16;
