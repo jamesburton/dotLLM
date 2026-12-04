@@ -178,6 +178,7 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
 
     private static IEnumerable<(int, string)> SitesOf(int layer, string g) => Inkling2LoraFixture.SitesOf(layer).Select(s => s.Proj).Where(p =>
         g.StartsWith("experts:", StringComparison.Ordinal) ? p.StartsWith("mlp.experts.", StringComparison.Ordinal) && p.EndsWith(g["experts:".Length..], StringComparison.Ordinal)
+        : g == "controllers:*" ? p.StartsWith("controllers.", StringComparison.Ordinal)
         : g.StartsWith("controllers:", StringComparison.Ordinal) ? p.StartsWith("controllers." + g["controllers:".Length..] + ".", StringComparison.Ordinal)
         : p == g).Select(p => (layer, p));
 
@@ -185,9 +186,15 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
     public static IEnumerable<object[]> SiteLayerActCases()
     {
         foreach (var c in SiteLayerCases()) yield return [c[0], c[1], Inkling2ActFormat.F32];
+        // 16-bit arms: only where the site's effect clears 3x the floor (measured; a single weak site on the looped layer moves its output by ~1x the BF16 floor, so the oracle could not
+        // fail there): every site of prelude layer 0, and on looped layer 3 the expert kinds, the router and the four controllers together. The looped layer's attention sites run
+        // together in SixteenBitArms_OneLayerAllSites_BothTmpModes_MatchTheMergedWeights.
         foreach (var act in new[] { Inkling2ActFormat.F16, Inkling2ActFormat.Bf16 })
+        {
             foreach (var c in SiteLayerCases())
-                if ((int)c[0] is 0 or 3) yield return [c[0], c[1], act];
+                if ((int)c[0] == 0) yield return [c[0], c[1], act];
+            foreach (string s in new[] { "experts:gate_proj", "experts:up_proj", "experts:down_proj", "mlp.gate", "controllers:*" }) yield return [3, s, act];
+        }
     }
 
     // Per-trace oracle (relative L2 at the first layer output the adapter touches): nothing chaotic happens upstream, so the floor is about one activation rounding.
