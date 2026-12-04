@@ -7,15 +7,14 @@ namespace DotLLM.Vulkan;
 /// 16-bit LoRA factor storage for the Gemma 4 backbone (Gemma 4, DiffusionGemma; #2159). The dense host's historical LoRA path keeps the factors as F32 and runs the
 /// F32 fused delta kernel; the Gemma 4 sites instead upload F16 factors (<c>DOTLLM_VK_LORA_FACTORS</c> = f32 | f16 | bf16, default f16, half the bytes) and run the same two-dispatch
 /// delta kernel built over the <c>lora_delta_*_w16</c> shaders (factors widened in registers, F32 accumulate; <c>DOTLLM_LORA_TMP=bf16</c> opts in to a BF16 stage-1 tmp behind
-/// <c>storageBuffer16BitAccess</c>, same parser as the Qwen3.5 hybrid). The fused kernels cap the rank at <see cref="LoraDeltaGemvFusedF32Kernel.MaxRank"/>; an adapter above it keeps
-/// F32 factors and the unfused matmul chain, which has no rank limit, so no adapter is refused for its rank.
+/// <c>storageBuffer16BitAccess</c>, same parser as the Qwen3.5 hybrid). The fused kernels take any rank (#2143), so every
+/// Gemma 4 adapter keeps 16-bit factors and no adapter is refused for its rank.
 /// </summary>
 public sealed partial class VulkanTransformerModel
 {
     private string? _loraSpvDir;   // set right after construction; the 16-bit delta kernels are created on first use
     private readonly LoraDeltaGemvFusedF32Kernel?[] _loraW16Kernels = new LoraDeltaGemvFusedF32Kernel?[4];   // F16, BF16 factors, then the same two with BF16 tmp
     private readonly bool[] _loraW16Tried = new bool[4];
-    private ILoraAdapter? _loraW16CachesFor;
 
     /// <summary>Factor format and device bytes of the adapter the last adapter-carrying forward used (test / reporting seam).</summary>
     internal VulkanLoraAdapter.FactorFormat? LastLoraFormat { get; private set; }
@@ -51,11 +50,11 @@ public sealed partial class VulkanTransformerModel
 
     /// <summary>
     /// The factor format to upload <paramref name="adapter"/> in: 16-bit on the Gemma 4 backbone when the fused 16-bit kernels exist and the rank fits them, F32 otherwise
-    /// (every other layout, rank above the fused cap, a build without the shaders).
+    /// (every other layout, a build without the shaders).
     /// </summary>
     private VulkanLoraAdapter.FactorFormat ChooseLoraFactorFormat(ILoraAdapter adapter)
     {
-        if (!IsGemma4Backbone || adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank) return VulkanLoraAdapter.FactorFormat.F32;
+        if (!IsGemma4Backbone) return VulkanLoraAdapter.FactorFormat.F32;
         var f = LoraFactorFormatOverride ?? VulkanLoraAdapter.FormatFromEnvironment();
         if (f == VulkanLoraAdapter.FactorFormat.F32 || LoraW16Kernel(f) is null) return VulkanLoraAdapter.FactorFormat.F32;
         return f;

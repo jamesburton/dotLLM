@@ -14,7 +14,7 @@ namespace DotLLM.Tests.Unit.Vulkan;
 
 /// <summary>
 /// Runtime LoRA on the Vulkan Gemma 4 backbone (Gemma 4 and DiffusionGemma, #2159): q/k/v/o in <c>RecordGemma4Attention</c> and the dense (shared) gate/up/down in
-/// <c>RecordGemma4Ffn</c> / the dense-only FFN, F16 factors through the <c>lora_delta_*_w16</c> two-dispatch kernel (rank above the fused cap keeps F32 factors and the unfused chain).
+/// <c>RecordGemma4Ffn</c> / the dense-only FFN, F16 factors through the <c>lora_delta_*_w16</c> two-dispatch kernel at any rank (#2143).
 /// Oracles: the adapter MERGED into the F32 weights of an identical Vulkan model (tight: same kernels, only the delta differs) and the CPU model under the same adapter (looser:
 /// accumulation order and routing). Fixtures are non-square and have two layers of each kind (<see cref="Kit"/>); every adapter factor is already F16-representable, so with a power-of-two
 /// alpha / rank the device holds exactly the oracle's values (otherwise the host folds the scale into B before narrowing and every oracle is built from the device-held factors, #2224). Since #2142 the stage-1 tmp is BF16 by default, and BF16 tmp / BF16 factors move the Gemma 4 logits by a few percent of the adapter's effect (the attention
@@ -266,12 +266,12 @@ public sealed class VulkanGemma4LoraTests : IDisposable
         Assert.True(vsMerge > MutantFrac * effect, "a merge into attn_k also changes V, so it must differ from the runtime adapter");
     }
 
-    /// <summary>Rank above the fused kernel's cap (32): F32 factors and the unfused matmul chain, no refusal and no cap.</summary>
+    /// <summary>Rank above the fused kernel's old cap (32, removed by #2143): still 16-bit factors through the fused kernel, no refusal and no cap.</summary>
     [SkippableFact]
     public void Gemma4Moe_RankAboveTheFusedCap_MatchesMergedAndCpu()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
-        Compare(Kit.MoeCfg, false, new Kit.Spec(Rank: 40, Alpha: 40f, Layers: [0, 1, 3, 7]), spv, "gemma4-moe-rank40", VulkanLoraAdapter.FactorFormat.F32);
+        Compare(Kit.MoeCfg, false, new Kit.Spec(Rank: 40, Alpha: 40f, Layers: [0, 1, 3, 7]), spv, "gemma4-moe-rank40");
     }
 
     /// <summary>
