@@ -40,6 +40,8 @@ internal static class AdapterSpeculationChecks
         var gguf = GgufFile.Open(SyntheticQwen35HybridDenseMtpGguf.Write(Path.Combine(dir, name), withMtp: true, contextLength: 256));
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
         var (model, kv) = backend(gguf, config);
+        // As TextGenerator does before a speculative verify: GPU hosts return only the last row past a small default bound.
+        model.TrySetAllRowLogitsLimit(8);
         return new Loaded { Gguf = gguf, Model = model, NewKv = kv };
     }
 
