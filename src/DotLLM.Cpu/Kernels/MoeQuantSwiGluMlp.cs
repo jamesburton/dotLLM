@@ -1,4 +1,5 @@
 using System.Buffers;
+using DotLLM.Core.Lora;
 using System.Numerics.Tensors;
 using System.Runtime.CompilerServices;
 using DotLLM.Core.Configuration;
@@ -105,6 +106,9 @@ public static unsafe class MoeQuantSwiGluMlp
     /// <param name="pool">Optional thread pool for row-parallel expert GEMVs.</param>
     /// <param name="normTopKProb">Mixtral gating only: renormalise the selected top-k probabilities to sum to 1 (default). False = keep the raw softmax-over-all-experts probabilities (OLMoE, Qwen1.5-MoE).</param>
     /// <param name="overlay">Optional per-(expert, projection) format side table (#1706). Null = every expert reads the stacked banks (the pre-overlay path, unchanged).</param>
+    /// <param name="loraAdapter">Optional active LoRA adapter (#2143): <c>mlp.gate</c> joins the raw router logits BEFORE the router bias and top-k (llama.cpp <c>build_lora_mm</c> on <c>gate_inp</c>, so it can change the selection);
+    /// <c>mlp.experts.{j}.{gate,up,down}_proj</c> join each expert's projection output BEFORE its bias (llama.cpp <c>build_lora_mm_id</c>) and, for down, before the routing weight.</param>
+    /// <param name="loraLayer">Layer index used to resolve adapter entries.</param>
     [SkipLocalsInit]
     public static void Execute(
         float* hidden, float* output, int seqLen,
@@ -117,7 +121,8 @@ public static unsafe class MoeQuantSwiGluMlp
         int hiddenSize, int intermediateSize,
         bool softmaxAfterTopK, bool useSwiGluOai,
         ComputeThreadPool? pool, bool normTopKProb = true,
-        ExpertOverlayTable? overlay = null)
+        ExpertOverlayTable? overlay = null,
+        ILoraAdapter? loraAdapter = null, int loraLayer = -1)
     {
         if (numExperts <= 0) throw new ArgumentOutOfRangeException(nameof(numExperts));
         if (numExpertsPerTok <= 0 || numExpertsPerTok > numExperts)
@@ -156,6 +161,8 @@ public static unsafe class MoeQuantSwiGluMlp
 
                     // ── 1) Router logits (+ bias) ─────────────────────────
                     MatMul.GemvF32(routerPtr, xPtr, logitsPtr, numExperts, hiddenSize);
+                    if (loraAdapter is not null)
+                        MoeSwiGluMlp.ApplyLoraDelta(loraAdapter, loraLayer, MoeSwiGluMlp.RouterSite, xPtr, logitsPtr, 1, hiddenSize, numExperts);
                     if (!routerBias.IsEmpty)
                     {
                         var l = logitsBuf.AsSpan(0, numExperts);
@@ -217,6 +224,11 @@ public static unsafe class MoeQuantSwiGluMlp
 
                         GemvQuant(gW, gQ, xPtr, gatePtr, intermediateSize, hiddenSize, pool);
                         GemvQuant(uW, uQ, xPtr, upPtr, intermediateSize, hiddenSize, pool);
+                        if (loraAdapter is not null)
+                        {
+                            MoeSwiGluMlp.ApplyLoraDelta(loraAdapter, loraLayer, $"mlp.experts.{e}.gate_proj", xPtr, gatePtr, 1, hiddenSize, intermediateSize);
+                            MoeSwiGluMlp.ApplyLoraDelta(loraAdapter, loraLayer, $"mlp.experts.{e}.up_proj", xPtr, upPtr, 1, hiddenSize, intermediateSize);
+                        }
 
                         var gateSpan = gateBuf.AsSpan(0, intermediateSize);
                         var upSpan = upBuf.AsSpan(0, intermediateSize);
@@ -233,6 +245,8 @@ public static unsafe class MoeQuantSwiGluMlp
                             FusedOps.SwiGLU(gateSpan, upSpan, gateSpan);
 
                         GemvQuant(dW, dQ, gatePtr, downPtr, hiddenSize, intermediateSize, pool);
+                        if (loraAdapter is not null)
+                            MoeSwiGluMlp.ApplyLoraDelta(loraAdapter, loraLayer, $"mlp.experts.{e}.down_proj", gatePtr, downPtr, 1, intermediateSize, hiddenSize);
 
                         var downSpan = downBuf.AsSpan(0, hiddenSize);
                         if (!downBias.IsEmpty)

@@ -26,5 +26,7 @@ public sealed class ScaledLoraAdapter(ILoraAdapter inner, float weight) : ILoraA
     /// <inheritdoc/>
     public IReadOnlyList<(int Layer, string Proj, LoraRegion Region, LoraLayerWeights Weights)>? EnumerateWeights() => inner.EnumerateWeights();
     /// <inheritdoc/>
+    public bool HasDora => inner.HasDora;
+    /// <inheritdoc/>
     public void Dispose() { }
 }

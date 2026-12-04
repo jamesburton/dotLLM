@@ -89,7 +89,7 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
     }
 
     private static float[] Gpu(Fixture fx, string ptx, int[] tok, int[] pos, ILoraAdapter? adapter, CudaMoeLoraHook.Mutant mutant = CudaMoeLoraHook.Mutant.None,
-        int[]? decodeTok = null, int[]? decodePos = null, Action<CudaQwen3MoeHybridTransformerModel>? inspect = null, bool? tmpBf16 = null)
+        int[]? decodeTok = null, int[]? decodePos = null, Action<CudaQwen3MoeHybridTransformerModel>? inspect = null, bool? tmpBf16 = false)   // F32 tmp pinned for the tight-bound and mutant tests (the product default is BF16 since 2026-12-03, #2126); null = the product default
     {
         using var m = CudaQwen3MoeHybridTransformerModel.BuildFromPrebuiltWeights(fx.Config, fx.Layers, fx.OutputNormWeight, fx.TokenEmbedPtr, QuantizationType.F32,
             fx.OutputWeightPtr, QuantizationType.F32, VocabSize, HiddenSize, deviceId: 0, ptxDir: ptx);
@@ -138,7 +138,7 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
         AssertClose(cpuLora, gpuLora, "adapted prefill");
     }
 
-    /// <summary>The default F32 tmp matches the CPU oracle within the tight bound and the opt-in BF16 tmp (<c>DOTLLM_LORA_TMP=bf16</c>) within its own looser one; the two differ only by the tmp rounding.</summary>
+    /// <summary>The F32 tmp (<c>DOTLLM_LORA_TMP=f32</c>) matches the CPU oracle within the tight bound and the BF16 tmp (the default since 2026-12-03) within its own looser one; the two differ only by the tmp rounding.</summary>
     [SkippableTheory]
     [InlineData(32)]
     [InlineData(48)]
@@ -150,9 +150,24 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
         float[] cpu = Cpu(fx, Tok, Pos, adapter);
         float[] bf = Gpu(fx, ptx!, Tok, Pos, adapter, tmpBf16: true);
         float[] f32 = Gpu(fx, ptx!, Tok, Pos, adapter, tmpBf16: false);
-        AssertClose(cpu, f32, "F32 tmp (the default)");
-        AssertClose(cpu, bf, "BF16 tmp (opt-in)", BfAbsTol, BfRelTol);
+        AssertClose(cpu, f32, "F32 tmp (the opt-out)");
+        AssertClose(cpu, bf, "BF16 tmp (the default)", BfAbsTol, BfRelTol);
         _out.WriteLine($"BF16 vs F32 tmp max |dlogit| {MaxDiff(bf, f32):E3}");
+    }
+
+    /// <summary>With no override and no <c>DOTLLM_LORA_TMP</c> the routed-expert delta stores tmp as BF16 (bit-identical to the explicit BF16 arm, and different from F32), so the product default is the loose-bound arm above (#2126).</summary>
+    [SkippableFact]
+    public void DefaultTmp_IsBf16()
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP") is not null, "DOTLLM_LORA_TMP is set");
+        using var fx = Fixture.Build(seed: 11, moeIntermediate: 32);
+        using var adapter = ExpertAdapter(fx.Config, alpha: 8f);
+        float[] def = Gpu(fx, ptx!, Tok, Pos, adapter, tmpBf16: null);
+        float[] bf = Gpu(fx, ptx!, Tok, Pos, adapter, tmpBf16: true);
+        float[] f32 = Gpu(fx, ptx!, Tok, Pos, adapter, tmpBf16: false);
+        Assert.True(MaxDiff(bf, f32) > 0, "fixture control: BF16 and F32 tmp must differ for this test to tell the default apart");
+        Assert.Equal(bf, def);
     }
 
     /// <summary>Decode (one token, the path that used to take the device-routed / grouped GEMV bodies) with the adapter, after an adapted prefill.</summary>
@@ -231,7 +246,7 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
         Assert.Contains("shape", ex.Message);
     }
 
-    /// <summary>An adapter with a target that has no hook (the router) is refused whole, naming the site, before anything runs (#2121 hooked the other non-expert targets).</summary>
+    /// <summary>An adapter with a target that has no hook (an unknown projection) is refused whole, naming the site, before anything runs (#2121 hooked the other non-expert targets, #2131 the router).</summary>
     [SkippableFact]
     public void AdapterWithAnUnhookedTarget_IsRefusedWhole()
     {
@@ -240,8 +255,8 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
         using var adapter = ExpertAdapter(fx.Config, alpha: 8f);
         nint b = LoraAdapter.AllocAligned((long)Rank * HiddenSize), a = LoraAdapter.AllocAligned((long)HiddenSize * Rank);
         Fill((float*)b, Rank * HiddenSize, new Random(1), 0.1f); Fill((float*)a, HiddenSize * Rank, new Random(2), 0.1f);
-        adapter.AddLayerWeights(0, "mlp.gate", new LoraLayerWeights(a, b, HiddenSize, HiddenSize));
+        adapter.AddLayerWeights(0, "ssm_alpha_proj", new LoraLayerWeights(a, b, HiddenSize, HiddenSize));
         var ex = Assert.Throws<LoraNotSupportedException>(() => Gpu(fx, ptx!, Tok, Pos, adapter));
-        Assert.Contains("mlp.gate", ex.Message);
+        Assert.Contains("ssm_alpha_proj", ex.Message);
     }
 }
