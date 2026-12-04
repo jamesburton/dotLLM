@@ -134,7 +134,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// <summary>
     /// The site names this host's LoRA admission can accept (#2215; routed experts as <c>mlp.experts.0.*</c> samples of the <c>mlp.experts.{j}.*</c> pattern). Admission
     /// asserts every site it accepts is in this set (<see cref="IsVulkanLoraSiteName"/>), and the uploader stages every entry under <see cref="LoraSiteContract"/>, so a
-    /// device-free test can check that each admitted site is staged or declared handled elsewhere, never skipped.
+    /// device-free test can check that each admitted site is staged, never skipped.
     /// </summary>
     internal static readonly string[] VulkanLoraSiteNames =
         ["q_proj", "k_proj", "v_proj", "o_proj", "q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "gate_proj", "up_proj", "down_proj",
