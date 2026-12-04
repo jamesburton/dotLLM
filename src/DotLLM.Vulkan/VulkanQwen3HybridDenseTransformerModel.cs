@@ -1400,7 +1400,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
             long tmp = 0;
             foreach (var r in requests)
                 if (r.Adapter is { } a && !LoraScale.IsZero(a)) tmp = Math.Max(tmp, (long)r.TokenIds.Length * a.Rank * LoraTmpElemBytes(fmt));
-            VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), fmt, packExperts: false, scratchBytes: Math.Max(0, tmp - _loraTmpBytes));
+            VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), fmt, LoraSiteContract, scratchBytes: Math.Max(0, tmp - _loraTmpBytes));
         }
         if (!anyAdapter && requests.Count >= 2 && BatchFuseEnabled && _prof is null && TotalRows(requests) >= BatchFuseMinRows)
         {

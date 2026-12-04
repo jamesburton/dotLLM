@@ -72,18 +72,19 @@ internal static class VulkanLoraAdmission
     /// <summary>
     /// Admits the uploads a batch still needs BEFORE any request of it runs (#2131 review): every distinct, non-zero-scale adapter of the batch not yet in
     /// <paramref name="cache"/>, less what evicting the cached uploads of other adapters would free, plus <paramref name="scratchBytes"/> of stage-1 scratch growth. A refusal
-    /// leaves every request of the batch un-run (no KV or recurrent state advanced).
+    /// leaves every request of the batch un-run (no KV or recurrent state advanced). <paramref name="contract"/> is the host's own site contract (#2215): the cache is keyed on
+    /// it, so the same instance the host uploads under must be passed here, or a cached upload would be planned (and admitted) a second time.
     /// </summary>
-    internal static void AdmitBatch(VulkanDevice device, VulkanLoraAdapterCache? cache, IEnumerable<ILoraAdapter?> adapters, VulkanLoraAdapter.FactorFormat format, bool packExperts,
-        long scratchBytes)
+    internal static void AdmitBatch(VulkanDevice device, VulkanLoraAdapterCache? cache, IEnumerable<ILoraAdapter?> adapters, VulkanLoraAdapter.FactorFormat format,
+        VulkanLoraAdapter.SiteContract contract, long scratchBytes)
     {
         var batch = new HashSet<ILoraAdapter>(ReferenceEqualityComparer.Instance);
         long need = Math.Max(0, scratchBytes);
         foreach (var a in adapters)
         {
             if (a is null || DotLLM.Core.Lora.LoraScale.IsZero(a) || !batch.Add(a)) continue;
-            if (cache?.Contains(a, format, packExperts) == true) continue;
-            need += VulkanLoraAdapter.PlannedDeviceBytes(a, format, packExperts, VulkanLoraAdapter.PackedRange(device));
+            if (cache?.Contains(a, format, contract) == true) continue;
+            need += VulkanLoraAdapter.PlannedDeviceBytes(a, format, contract, VulkanLoraAdapter.PackedRange(device));
         }
         if (need <= 0 || QueryFreeBytes(device) is not long free) return;
         long reserve = DeviceMemoryBudget.ResolveReserveBytes(Environment.GetEnvironmentVariable(DeviceMemoryBudget.ReserveEnvVar));

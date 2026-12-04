@@ -90,7 +90,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
             throw new NotSupportedException("Vulkan Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         long before = _loraCache.Epoch;   // an eviction + upload keeps Count but frees buffers: compare the epoch
-        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()));
+        var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), LoraSiteContract);
         LoraKernel(vk.Format);
         LastLoraDeviceBytes = vk.DeviceBytes;
         long needed = (long)tokenIds.Length * vk.Rank;
@@ -115,6 +115,20 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: null); }
         finally { _currentLora = null; }
     }
+
+    /// <summary>
+    /// The site names this host's LoRA admission can accept (#2215; routed experts as <c>mlp.experts.0.*</c> samples of the <c>mlp.experts.{j}.*</c> pattern). Admission
+    /// asserts every site it accepts is in this set (<see cref="IsVulkanLoraSiteName"/>), and the uploader stages every entry under <see cref="LoraSiteContract"/>, so a
+    /// device-free test can check that each admitted site is staged or declared handled elsewhere, never skipped.
+    /// </summary>
+    internal static readonly string[] VulkanLoraSiteNames =
+        ["in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"];
+
+    /// <summary>True when <paramref name="proj"/> is one of <see cref="VulkanLoraSiteNames"/>.</summary>
+    internal static bool IsVulkanLoraSiteName(string proj) => Array.IndexOf(VulkanLoraSiteNames, proj) >= 0;
+
+    /// <summary>This host's uploader contract (#2215): every admitted site is staged; nothing is applied elsewhere.</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanQwen3HybridDenseTransformerModel));
 
     /// <summary>Every adapted site must be one the model has on that layer kind, with the base projection's shape (checked before any command buffer opens).</summary>
     /// <remarks>
@@ -158,6 +172,8 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
             if (w.InputDim != inDim || w.OutputDim != outDim)
                 throw new ArgumentException(
                     $"LoRA adapter '{adapter.Name}' layer {layer} '{proj}' is {w.InputDim}x{w.OutputDim}; the base projection is {inDim}x{outDim}.");
+            if (!IsVulkanLoraSiteName(proj))   // #2215: an admitted site must be a declared site name (the uploader contract test relies on it)
+                throw new InvalidOperationException($"{nameof(VulkanQwen3HybridDenseTransformerModel)} admitted LoRA site '{proj}', which is missing from {nameof(VulkanLoraSiteNames)}.");
         }
         _loraValidated = adapter;
     }
