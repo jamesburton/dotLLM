@@ -509,8 +509,8 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
 
     // ── q8_0 stage-1 tmp (#2228) ──
 
-    // Provisional until measured on the RTX 3060 (see the per-site table test): q8_0 rounds each tmp element to d/2 = amax/254 of its 32-rank block, a larger step than BF16's 2^-9 relative.
-    private const double Q8EffectRelL2 = 0.10;
+    // RTX 3060 (2026-12-05, 73d9ad6c1), per-site effect relL2 vs the CPU oracle: F32 tmp 6e-5..3.1e-3, BF16 1.2e-3..3.4e-3, q8_0 3.0e-3..6.2e-3 (max at in_proj_qkv layer 1). Bound = 3x the worst healthy q8_0.
+    private const double Q8EffectRelL2 = 0.02;
 
     private static double EffectRelL2(float[] cpuBase, float[] cpuAd, float[] gpuBase, float[] gpuAd)
     {
