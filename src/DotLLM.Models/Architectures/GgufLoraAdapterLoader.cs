@@ -32,6 +32,22 @@ public static unsafe class GgufLoraAdapterLoader
         => IsGgufAdapterPath(path) ? Load(name, path, baseConfig) : PeftAdapterLoader.LoadFromDirectory(name, path, baseConfig);
 
     /// <summary>
+    /// <see cref="MapSite(string, string?)"/> with the Nemotron-H family (#2143): <c>ssm_in</c> / <c>ssm_out</c> are the Mamba2 projections (<c>in_proj</c> / <c>out_proj</c>, not the Qwen3.5 GDN names),
+    /// the router is <c>ffn_gate_inp</c>, the shared expert <c>ffn_{up,down}_shexp</c> and the LatentMoE projections <c>ffn_latent_{down,up}</c>.
+    /// </summary>
+    internal static string? MapSiteNemotronH(string site) => site switch
+    {
+        "ssm_in" => "in_proj", "ssm_out" => "out_proj",
+        "attn_q" => "q_proj", "attn_k" => "k_proj", "attn_v" => "v_proj", "attn_output" => "o_proj",
+        "ffn_up" => "up_proj", "ffn_down" => "down_proj",
+        "ffn_gate_inp" => NemotronHLora.Router,
+        "ffn_up_shexp" => NemotronHLora.SharedUp, "ffn_down_shexp" => NemotronHLora.SharedDown,
+        "ffn_latent_down" => NemotronHLora.LatentDown, "ffn_latent_up" => NemotronHLora.LatentUp,
+        _ => null,
+    };
+
+
+    /// <summary>
     /// Maps a llama.cpp LoRA site name to the runtime site, by model family: Inkling 2 (#2143) has its own site names, and <c>attn_gate</c> there is the attention OUTPUT gate (<c>gate_attn</c>), not the Qwen3.5 GDN
     /// <c>in_proj_z</c> the generic map assigns it. llama.cpp names (<c>inkling2.cpp</c>): attn_q/k/v/output, attn_gate, attn_sink_proj, attn_rel, attn_k_conv_proj / attn_v_conv_proj, ffn_gate_inp,
     /// loop_{q,k,v,ffn}_ctrl_{down,gain,forget}.
@@ -119,6 +135,7 @@ public static unsafe class GgufLoraAdapterLoader
         // Inkling 2 (#2143): a supplied base config wins over the adapter file's own architecture.
         if (baseConfig is not null)
             adapterArch = baseConfig.Architecture == DotLLM.Core.Configuration.Architecture.Inkling2 ? "inkling2" : adapterArch is "inkling2" or "inkling2_loop" ? "" : adapterArch;
+        bool nemotronH = baseConfig?.Architecture is DotLLM.Core.Configuration.Architecture.NemotronH or DotLLM.Core.Configuration.Architecture.NemotronHMoe || adapterArch is "nemotron_h" or "nemotron_h_moe";   // #2143: ssm_in / ssm_out are the Mamba2 projections here
         var pairs = new Dictionary<(int Layer, string Proj), (GgufTensorDescriptor A, GgufTensorDescriptor? B)>();
         var vision = new List<string>();
         var unsupported = new List<string>();
@@ -140,7 +157,7 @@ public static unsafe class GgufLoraAdapterLoader
             if (!stem.StartsWith("blk.", StringComparison.Ordinal)) { unsupported.Add(n); continue; }
             int dot = stem.IndexOf('.', 4);
             if (dot < 0 || !int.TryParse(stem.AsSpan(4, dot - 4), out int layer)) { unsupported.Add(n); continue; }
-            string? proj = MapSite(stem[(dot + 1)..], adapterArch);
+            string? proj = nemotronH ? MapSiteNemotronH(stem[(dot + 1)..]) : MapSite(stem[(dot + 1)..], adapterArch);
             if (proj is null) { unsupported.Add(n); continue; }
             var key = (layer, proj);
             pairs.TryGetValue(key, out var cur);

@@ -93,4 +93,16 @@ public sealed class Qwen4ExpMergedTensorTests : IDisposable
         Assert.Equal(Hc, merged.TensorsByName["blk.0.hc_attn_inject.weight"].Shape[1]);
         Assert.Equal(Inner, merged.TensorsByName["blk.0.attn_gate.weight"].Shape[1]);
     }
+
+    [Fact]
+    public void BetaAlpha_WithRowsThatAreNotTwiceTheTimeStepRank_IsNotSplit()
+    {
+        // 7 rows with ssm.time_step_rank 3: the old rows/2 code would have invented beta 3 / alpha 4 rows; the rank guard refuses the split.
+        var w = new GgufWriter(); Meta(w);
+        w.AddTensor("blk.0.ssm_beta_alpha.weight", [NIn, 7], (uint)QuantizationType.F32, Bytes(9, 7 * NIn * 4));
+        string p = Path.Combine(_dir, "odd.gguf"); File.WriteAllBytes(p, w.Build());
+        using var f = GgufFile.Open(p);
+        Assert.False(f.TensorsByName.ContainsKey("blk.0.ssm_beta.weight"));
+        Assert.False(f.TensorsByName.ContainsKey("blk.0.ssm_alpha.weight"));
+    }
 }
