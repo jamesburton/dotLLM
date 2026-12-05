@@ -1,0 +1,182 @@
+using DotLLM.Core.Moe;
+using DotLLM.Cuda.Architectures;
+using DotLLM.Tests.Unit.Models.Qwen4Exp;
+using DotLLM.Tests.Unit.Vulkan;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace DotLLM.Tests.Unit.Cuda;
+
+/// <summary>
+/// #2184: routed experts on the CPU leg for the CUDA Qwen4-Exp host (<c>--cpu-moe</c> / <c>--n-cpu-moe</c>). A CPU-expert layer reads its banks from the
+/// mmap'd GGUF with the CPU model's own expert kernels; the router, shared expert and everything else stay on the device. Checked against the CPU oracle
+/// and against the same model with every expert resident, with the multi-token GPU streaming leg (#1202) on and off, on the released UD-Q4_K_M weight
+/// mix (IQ4_XS / Q5_K experts) and an F32 fixture.
+/// </summary>
+[Trait("Category", "GPU")]
+[Collection(CudaCollection.Name)]
+public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
+{
+    // Against the CPU oracle the bounds are the parity suite's (the CPU leg adds the base paths' activation-quantization difference). Against the same
+    // model with every expert resident only the expert arithmetic differs. Measured on the RTX 3060 (2026-12-05, edcd4e440): kq256 (Q4_K banks) relL2 3.6e-3 .. 4.2e-3 (bound 1e-2);
+    // the released UD-Q4_K_M mix (IQ4_XS gate+up) 4.1e-2 .. 4.2e-2, because the CPU IQ4_XS kernel and the device one round differently (bound 8e-2).
+    // Quantized fixtures only: the CPU leg refuses F32 banks by name (F32Banks_OnTheCpuLeg_AreRefusedByName), so there is no F32 arm to bound.
+    private const double QuantRelL2 = 8e-2, QuantKl = 1e-2, ResidentRelL2 = 1e-2, ResidentRelL2Mix = 8e-2;
+
+    public static IEnumerable<object[]> Cases()
+    {
+        foreach (int variant in new[] { 4, CudaQwen4ExpParityTests.RealMixVariant })   // kq256-kquant (Q4_K banks) and the UD-Q4_K_M mix
+            foreach (int cpuLayers in new[] { 2, MoeOffloadOptions.AllLayers })
+                foreach (bool stream in new[] { true, false })
+                    yield return [variant, cpuLayers, stream];
+    }
+
+    /// <summary>Prefill then 4 decode steps with the first <paramref name="cpuLayers"/> layers' experts on the CPU: matches the CPU oracle and the all-resident CUDA model.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(Cases))]
+    public void CpuExpertLayers_MatchCpuOracle_AndResident(int variant, int cpuLayers, bool stream)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        bool saved = CudaTransformerModelStreamSwitch.Get();
+        CudaTransformerModelStreamSwitch.Set(stream);
+        if (stream)
+        {
+            // Force both legs: on a fixture this small the cost model keeps every expert on the CPU, which would leave the streaming leg unexercised.
+            DotLLM.Cuda.CudaMoeExpertStream.TestWaveExperts = 2;
+            DotLLM.Cuda.CudaMoeExpertStream.TestSplit = experts => experts / 2;
+        }
+        try
+        {
+            using var rig = new Q4eCudaRig(CudaQwen4ExpParityTests.Build(variant));
+            int V = rig.Config.VocabSize, T = 37;
+            var ids = VulkanQwen4ExpParityTests.Ids(T, V, seed: 11);
+            var pos = Enumerable.Range(0, T).ToArray();
+            var cpuRows = new List<float[]>();
+            using (var c = rig.Cpu.Forward(ids, pos, -1)) for (int r = 0; r < T; r++) cpuRows.Add(Q4eCudaRig.Row(c, r));
+            for (int s = 0; s < 4; s++) using (var c = rig.Cpu.Forward([(s * 5 + 1) % V], [T + s], -1)) cpuRows.Add(Q4eCudaRig.Row(c, 0));
+
+            List<float[]> Run(MoeOffloadOptions? offload, out CudaQwen3MoeHybridTransformerModel? keep, out long computed, out long streamed)
+            {
+                var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Compact, out var cg, offload);
+                try
+                {
+                    var kv = cuda.CreateKvCache(rig.Config.MaxSequenceLength);
+                    var rows = new List<float[]>();
+                    using (var g = cuda.Forward(ids, pos, -1, kv)) for (int r = 0; r < T; r++) rows.Add(Q4eCudaRig.Row(g, r));
+                    for (int s = 0; s < 4; s++) using (var g = cuda.Forward([(s * 5 + 1) % V], [T + s], -1, kv)) rows.Add(Q4eCudaRig.Row(g, 0));
+                    computed = cuda.CpuMoeExpertsComputed; streamed = cuda.CpuMoeExpertsStreamed;
+                    output.WriteLine($"  layers on CPU {cuda.CpuMoeLayers}; {cuda.MoeOffloadSummary}");
+                    keep = null;
+                    return rows;
+                }
+                finally { cuda.Dispose(); cg.Dispose(); }
+            }
+
+            var resident = Run(null, out _, out _, out _);
+            var offloaded = Run(new MoeOffloadOptions { CpuMoeLayers = cpuLayers, CpuThreads = 4 }, out _, out long computed, out long streamed);
+            double relCpu = 0, klCpu = 0, relRes = 0;
+            for (int r = 0; r < cpuRows.Count; r++)
+            {
+                var (a, b, _) = VulkanQwen4ExpParityTests.Compare(cpuRows[r], offloaded[r]);
+                relCpu = Math.Max(relCpu, a); klCpu = Math.Max(klCpu, b);
+                relRes = Math.Max(relRes, VulkanQwen4ExpParityTests.Compare(resident[r], offloaded[r]).RelL2);
+            }
+            output.WriteLine($"variant {variant}, CPU layers {(cpuLayers == MoeOffloadOptions.AllLayers ? "all" : cpuLayers.ToString())}, stream {stream}: " +
+                             $"vs CPU oracle worst relL2 {relCpu:E3} KL {klCpu:E3}; vs resident CUDA relL2 {relRes:E3}; CPU-leg experts {computed}, streamed {streamed}");
+            Assert.True(computed > 0, "the CPU leg computed no experts: the layers were not offloaded");
+            // stream=true must really have streamed experts to the GPU (the forced split sends half of each layer's experts there); stream=false must not.
+            if (stream) Assert.True(streamed > 0, "the GPU streaming leg moved no experts with streaming on");
+            else Assert.Equal(0, streamed);
+            Assert.True(relCpu < QuantRelL2 && klCpu < QuantKl, $"CPU-expert layers diverge from the CPU oracle: relL2 {relCpu:E3}, KL {klCpu:E3}");
+            Assert.True(relRes < (variant == CudaQwen4ExpParityTests.RealMixVariant ? ResidentRelL2Mix : ResidentRelL2), $"CPU-expert layers diverge from the resident CUDA model: relL2 {relRes:E3}");
+        }
+        finally
+        {
+            CudaTransformerModelStreamSwitch.Set(saved);
+            DotLLM.Cuda.CudaMoeExpertStream.TestWaveExperts = null;
+            DotLLM.Cuda.CudaMoeExpertStream.TestSplit = null;
+        }
+    }
+
+    /// <summary>Per-stage decode time on a K-quant fixture, all experts resident and on the CPU leg (split-submit; for the perf campaign, no gate).</summary>
+    [SkippableFact]
+    public void StageProfile_Synthetic_IsReported()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var geo = Qwen4ExpRandomGguf.KQuant256 with { Budget = 16, Context = 512, Layers = 8 };
+        using var rig = new Q4eCudaRig(Qwen4ExpRandomGguf.Build(geo, Q4eQuant.KQuant));
+        foreach (var offload in new MoeOffloadOptions?[] { null, new MoeOffloadOptions { CpuMoeLayers = MoeOffloadOptions.AllLayers, CpuThreads = 4 } })
+        {
+            var model = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Compact, out var gf, offload);
+            using var cg = new CudaWithGguf(model, gf);
+            var cuda = cg.Model;
+            var kv = cuda.CreateKvCache(rig.Config.MaxSequenceLength);
+            int T = 160, V = rig.Config.VocabSize;
+            using (cuda.Forward(VulkanQwen4ExpParityTests.Ids(T, V, seed: 5), Enumerable.Range(0, T).ToArray(), -1, kv)) { }
+            for (int w = 0; w < 4; w++) using (cuda.Forward([w % V], [T + w], -1, kv)) { }
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int s = 0; s < 16; s++) using (cuda.Forward([(s * 3) % V], [T + 4 + s], -1, kv)) { }
+            double plain = sw.Elapsed.TotalMilliseconds / 16;
+            var prof = new Dictionary<string, double>();
+            cuda.Q4StageProfile = prof;
+            for (int s = 0; s < 8; s++) using (cuda.Forward([(s * 7) % V], [T + 20 + s], -1, kv)) { }
+            cuda.Q4StageProfile = null;
+            output.WriteLine($"[{(offload is null ? "resident" : "CPU leg, all layers")}] plain decode {plain:F2} ms/token; split-submit stages (ms/token):");
+            foreach (var (k, v) in prof.OrderByDescending(p => p.Value)) output.WriteLine($"  {k,-12} {v / 8,8:F3}");
+            Assert.NotEmpty(prof);
+        }
+    }
+
+    /// <summary>F32 routed banks (synthetic checkpoints only) cannot go to the CPU leg: refused by name before any upload.</summary>
+    [SkippableFact]
+    public void F32Banks_OnTheCpuLeg_AreRefusedByName()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Q4eCudaRig(CudaQwen4ExpParityTests.Build(0));
+        var ex = Assert.Throws<NotSupportedException>(() =>
+        {
+            DotLLM.Models.Gguf.GgufFile? g = null;
+            try
+            {
+                using var m = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Compact, out g, new MoeOffloadOptions { CpuMoeLayers = 1 });
+            }
+            finally { g?.Dispose(); }   // after the model (or its failed load)
+        });
+        output.WriteLine(ex.Message);
+        Assert.Contains("ffn_", ex.Message);
+    }
+
+    /// <summary>The planner keeps every expert resident when the model fits (auto), and an explicit layer count is honoured.</summary>
+    [SkippableFact]
+    public void Auto_KeepsASmallModelResident_ExplicitCountIsHonoured()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Q4eCudaRig(CudaQwen4ExpParityTests.Build(CudaQwen4ExpParityTests.RealMixVariant));
+        using (var g1 = new CudaWithGguf(Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Compact, out var f1, MoeOffloadOptions.Default), f1))
+        {
+            var auto = g1.Model;
+            output.WriteLine($"auto: {auto.MoeOffloadSummary}");
+            Assert.Equal(0, auto.CpuMoeLayers);
+        }
+        using (var g2 = new CudaWithGguf(Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Compact, out var f2, new MoeOffloadOptions { CpuMoeLayers = 2 }), f2))
+        {
+            var two = g2.Model;
+            output.WriteLine($"explicit 2: {two.MoeOffloadSummary}");
+            Assert.Equal(2, two.CpuMoeLayers);
+        }
+    }
+}
+
+/// <summary>A CUDA model with the GgufFile it reads: disposes the model first, then the file.</summary>
+internal sealed class CudaWithGguf(DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel model, DotLLM.Models.Gguf.GgufFile gguf) : IDisposable
+{
+    public DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel Model => model;
+    public void Dispose() { model.Dispose(); gguf.Dispose(); }
+}
+
+/// <summary>Reads and sets the internal GPU-streaming switch of the CPU expert leg (<c>DOTLLM_CUDA_MOE_STREAM</c>) for a test arm.</summary>
+internal static class CudaTransformerModelStreamSwitch
+{
+    public static bool Get() => DotLLM.Cuda.CudaTransformerModel.StreamCpuExperts;
+    public static void Set(bool on) => DotLLM.Cuda.CudaTransformerModel.StreamCpuExperts = on;
+}

@@ -15,7 +15,6 @@ namespace DotLLM.Cuda.Architectures;
 /// (<see cref="Qwen3MoeHybridLora.RequireKnownSites"/>). Factors are resident as F16 (<see cref="CudaLoraWeightsF16"/>, the #2101 approach) and the
 /// delta is the fused low-rank kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110) per expert site with an F32 stage-1 tmp by default, BF16 opt-in (<see cref="CudaMoeLoraHook"/>); no F32 widen scratch.
 /// While an adapter is active the MoE layer takes the per-expert loop (no device-routed decode, no bucketed prefill, no grouped GEMV). There is no decode graph.
-/// <b>Build-verified only on the dev host (no NVIDIA GPU).</b>
 /// </summary>
 public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
 {
@@ -44,7 +43,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);
         ObjectDisposedException.ThrowIf(_disposed, this);
         RequireAdapterAcceptable(adapter);   // before any device work or state change (cached per adapter)
-        if (LoraScale.IsZero(adapter))   // #2131: the hook already skips a zero delta, but the fused routes would still be bypassed; the base forward is bit-identical
+        // #2131 / #2168: a zero-scale adapter adds exactly nothing, so it takes the un-adapted path (for qwen4exp: the MoE grouped / bucketed kernels, whose summation order
+        // differs from the per-expert loop an active adapter forces): logits are bit-identical to no adapter. It is still validated above, so a bad zero-scale adapter is refused.
+        if (LoraScale.IsZero(adapter))
             return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);
         _context.MakeCurrent();
         if (!_kernels.HasLoraDeltaF16)
@@ -55,7 +56,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             _moeLoraStaged = null;
             _moeLoraStaged = new CudaMoeLoraHook(adapter, MoeNumExperts());
         }
-        _moeLoraStaged.TmpBf16Override = LoraTmpBf16Override;
+        // #2168: the Qwen4-Exp host defaults the stage-1 tmp to BF16 (owner decision 2026-12-03; DOTLLM_LORA_TMP=f32 opts out, any value in the env wins).
+        _moeLoraStaged.TmpBf16Override = LoraTmpBf16Override ?? (_q4 is not null && Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP") is null ? true : null);
         _moeLora = _moeLoraStaged;
         try { return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly); }
         finally { _moeLora = null; }
@@ -79,6 +81,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     {
         if (ReferenceEquals(adapter, _validatedAdapter)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaQwen3MoeHybridTransformerModel));   // #2171
+        if (_q4 is not null) Qwen4ExpLoraContext.Validate(adapter, Config);   // #2168: the CPU model's site contract (no shared expert / router / indexer / HC sites)
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(CudaQwen3MoeHybridTransformerModel));
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(CudaQwen3MoeHybridTransformerModel), _layers.Length, Config.HiddenSize,
             layer => (_layers[layer].Moe.NumExperts, _layers[layer].Moe.IntermediateSize), NonExpertSiteShape);
