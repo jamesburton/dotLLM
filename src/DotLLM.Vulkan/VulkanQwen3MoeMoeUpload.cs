@@ -349,25 +349,13 @@ internal static class VulkanQwen3MoeMoeUpload
     }
 
     /// <summary>
-    /// Device format of a host-F32 router (<c>ffn_gate_inp</c>), #2239 / #1107 rule 1. <c>DOTLLM_VK_MOE_ROUTER</c> = <c>q8_0</c> (default), <c>f16</c>, <c>bf16</c> or <c>f32</c> (opt-out).
+    /// Device format of a host-F32 router (<c>ffn_gate_inp</c>), #2239 / #1107 rule 1. <c>DOTLLM_MOE_ROUTER</c> (legacy <c>DOTLLM_VK_MOE_ROUTER</c>) = <c>q8_0</c> (default), <c>f16</c>, <c>bf16</c> or <c>f32</c> (opt-out), shared with CPU and CUDA (<see cref="DotLLM.Cpu.Kernels.MoeRouterNarrowing"/>).
     /// Q8_0 needs a hidden size that is a multiple of 32; anything else keeps F32. Accumulation is F32 in every kernel.
     /// </summary>
-    internal static QuantizationType ResolveRouterQuantType(int hiddenSize)
-    {
-        var qt = RouterFormatOverride ?? Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER")?.ToLowerInvariant() switch
-        {
-            "f32" => QuantizationType.F32,
-            "f16" => QuantizationType.F16,
-            "bf16" => QuantizationType.BF16,
-            _ => QuantizationType.Q8_0,
-        };
-        if (qt == QuantizationType.Q8_0 && (hiddenSize & 31) != 0) return QuantizationType.F32;
-        if (qt == QuantizationType.F16 && (hiddenSize & 1) != 0) return QuantizationType.F32;
-        return qt;
-    }
+    internal static QuantizationType ResolveRouterQuantType(int hiddenSize) => DotLLM.Cpu.Kernels.MoeRouterNarrowing.Resolve(hiddenSize);   // one decision for CPU, CUDA and Vulkan
 
     /// <summary>Test / probe override of <see cref="ResolveRouterQuantType"/> (null = environment).</summary>
-    internal static QuantizationType? RouterFormatOverride { get; set; }
+    internal static QuantizationType? RouterFormatOverride { get => DotLLM.Cpu.Kernels.MoeRouterNarrowing.FormatOverride; set => DotLLM.Cpu.Kernels.MoeRouterNarrowing.FormatOverride = value; }
 
     /// <summary>Host-quantises the F32 router <c>[experts, hidden]</c> to <paramref name="qt"/> and uploads it.</summary>
     internal static unsafe VulkanDevice.Buffer UploadRouter(VulkanDevice device, VulkanStagingBuffer staging, ReadOnlySpan<float> gate, int numE, int hidden, QuantizationType qt)

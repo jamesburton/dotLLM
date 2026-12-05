@@ -244,6 +244,10 @@ public static unsafe partial class MoeSwiGluMlp
     /// (no F32 copy of the router is made). When non-zero it replaces <paramref name="gateWeights"/>, which may then be empty; everything after the
     /// logits (softmax, top-k, buckets) is shared with the F32 path. 0 (the default) = use <paramref name="gateWeights"/>.
     /// </param>
+    /// <param name="gateWeightsQ8">
+    /// Optional Q8_0 router (<see cref="MoeRouterNarrowing.GetQ8"/>), read in place by <c>MatMul.GemmQ8_0</c> (#2239). When non-zero it replaces <paramref name="gateWeights"/>
+    /// (which may then be empty). 0 = F32 router.
+    /// </param>
     /// <param name="loraAdapter">Optional active LoRA adapter; with <paramref name="routerLora"/> its <c>mlp.gate</c> entry of <paramref name="loraLayer"/> is added to the router logits (#2131).</param>
     /// <param name="loraLayer">Layer index used to resolve the router adapter entry.</param>
     /// <param name="routerLora">Opt in to router LoRA: the delta joins the raw logits before the router bias, softmax and top-k (llama.cpp <c>build_lora_mm</c> on <c>gate_inp</c>), so it can change the selected experts. Off by default: only hosts that validate the site opt in.</param>
@@ -267,10 +271,11 @@ public static unsafe partial class MoeSwiGluMlp
         ComputeThreadPool? pool = null,
         float blockCoresetTopP = 0f,
         nint gateWeightsBf16 = 0,
-        ILoraAdapter? loraAdapter = null, int loraLayer = -1, bool routerLora = false)
+        ILoraAdapter? loraAdapter = null, int loraLayer = -1, bool routerLora = false,
+        nint gateWeightsQ8 = 0)
     {
         if (numExperts <= 0) throw new ArgumentOutOfRangeException(nameof(numExperts));
-        if (gateWeightsBf16 == 0 && gateWeights.Length < (long)numExperts * hiddenSize)
+        if (gateWeightsBf16 == 0 && gateWeightsQ8 == 0 && gateWeights.Length < (long)numExperts * hiddenSize)
             throw new ArgumentException("gateWeights too small", nameof(gateWeights));
         if (numExpertsPerTok <= 0 || numExpertsPerTok > numExperts)
             throw new ArgumentOutOfRangeException(nameof(numExpertsPerTok));
@@ -302,7 +307,12 @@ public static unsafe partial class MoeSwiGluMlp
             fixed (float* gateWPtr = gateWeights)
             fixed (float* logitsAllPtr = gateLogitsBuf)
             {
-                if (gateWeightsBf16 != 0)
+                if (gateWeightsQ8 != 0)
+                {
+                    // #2239: Q8_0 router read in place (MoeRouterNarrowing); activations quantized to Q8_0 per token, int8 dot, F32 accumulate. C[t][e] layout as above.
+                    MatMul.GemmQ8_0((byte*)gateWeightsQ8, hiddenPtr, logitsAllPtr, numExperts, hiddenSize, seqLen, pool);
+                }
+                else if (gateWeightsBf16 != 0)
                 {
                     // BF16 router read in place; C[t][e] = hidden[t] . gate[e], the same [token][expert] layout as the F32 branches.
                     MatMul.GemmBf16(gateWeightsBf16, hiddenPtr, logitsAllPtr, numExperts, hiddenSize, seqLen, pool);

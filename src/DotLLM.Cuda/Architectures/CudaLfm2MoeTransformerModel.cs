@@ -166,10 +166,14 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel : IModel
                     return Enumerable.Range(0, e).Select(j => bank.Ptr + (nint)(j * stride)).ToArray();
                 }
                 bool allF32 = moe.GateExpsRawQt == QuantizationType.F32 && moe.UpExpsRawQt == QuantizationType.F32 && moe.DownExpsRawQt == QuantizationType.F32;
-                dst.Moe = new(e, moe.NumExpertsPerTok, h, f, true, UploadFloats(moe.Gate),
+                // #2239: Q8_0 router by default (the same host bytes the CPU and Vulkan read); DOTLLM_MOE_ROUTER=f32 keeps F32.
+                nint routerQ8 = moe.GateQ8(e, h);
+                nint router = routerQ8 != 0 ? UploadBytes(routerQ8, Dequantize.RowByteSize((long)e * h, QuantizationType.Q8_0)) : UploadFloats(moe.Gate);
+                dst.Moe = new(e, moe.NumExpertsPerTok, h, f, true, router,
                     Bank(moe.GateExpsRaw, moe.GateExpsRawQt, h, f), Bank(moe.UpExpsRaw, moe.UpExpsRawQt, h, f), Bank(moe.DownExpsRaw, moe.DownExpsRawQt, f, h),
                     0, 0, null, null, null, 0, allF32 ? MoePrecision.F32 : MoePrecision.Quantized,
-                    moe.GateExpsRawQt, moe.UpExpsRawQt, moe.DownExpsRawQt, QuantizationType.F32, QuantizationType.F32, QuantizationType.F32);
+                    moe.GateExpsRawQt, moe.UpExpsRawQt, moe.DownExpsRawQt, QuantizationType.F32, QuantizationType.F32, QuantizationType.F32,
+                    routerQuantType: routerQ8 != 0 ? QuantizationType.Q8_0 : QuantizationType.F32);
                 if (moe.SelectionBias is not null) dst.SelectionBias = UploadFloats(moe.SelectionBias);
             }
             else { dst.Gate = UploadProj(src.DenseGate); dst.Up = UploadProj(src.DenseUp); dst.Down = UploadProj(src.DenseDown); }
@@ -277,7 +281,7 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel : IModel
             if (l.Moe is { } moe)
             {
                 _moeScratch.EnsureCapacity(t, moe);
-                CudaGemm.LinearF32(_cublas.Handle, norm, moe.Router, _moeScratch.Logits, t, h, moe.NumExperts, _stream.Handle);
+                CudaMoeFfn.RouterLogits(_cublas.Handle, _kernels, norm, moe, _moeScratch.Logits, t, _stream.Handle);   // #2239: Q8_0 router read in place by default
                 LoraSite(i, "mlp.gate", norm, _moeScratch.Logits, t);   // router delta on the raw logits, before the sigmoid / selection bias / top-k
                 if (_lora is { } expertLora) expertLora.Layer = LoraSwapLayersMutant ? NextLayerWithSite(i, "mlp.gate") : i;
                 _lfm.Route(_moeScratch.Logits, l.SelectionBias, _moeScratch.TopkIdx, _moeScratch.TopkWeight, moe.NumExperts, moe.NumExpertsPerTok, t, _stream.Handle);
