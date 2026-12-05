@@ -484,6 +484,10 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, VulkanQwen4ExpSequenceState state)
         => ForwardCore(tokenIds, positions, deviceId, state, null, lastTokenLogitsOnly: false);
 
+    /// <summary>Forward over a caller-owned sequence state with the explicit last-row-logits request (what a serving prefill chunk passes): the last layer runs on one row (#2239 P6).</summary>
+    public ITensor ForwardLastRowLogits(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, VulkanQwen4ExpSequenceState state, bool lastTokenLogitsOnly = true)
+        => ForwardCore(tokenIds, positions, deviceId, state, null, lastTokenLogitsOnly);
+
     /// <summary>
     /// Largest number of rows one device forward processes (<c>DOTLLM_VK_PLANNED_ROWS</c>; default 2048 when free device memory admits it, else 1024, #1791): the per-forward scratch is planned and allocated for this
     /// many rows at load. A longer call (a whole perplexity window, an unchunked prompt) is split into chunks of this size, which equals a chunked prefill
@@ -527,7 +531,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             {
                 int n = Math.Min(cap, total - a);
                 var part = ForwardCore(tokenIds.Slice(a, n), positions.Slice(a, n), deviceId, state, kvCache, lastTokenLogitsOnly: !wantAll,
-                    mtp: mtp, snapRows: 0, allRows: wantAll);   // each chunk absorbs into the MTP head as its own batch (carry/seed chain across calls, #2011)
+                    mtp: mtp, snapRows: 0, allRows: wantAll,
+                    explicitLastRow: lastTokenLogitsOnly);   // the row count is forced to one by an over-limit call, but the prune follows the CALLER's request only   // each chunk absorbs into the MTP head as its own batch (carry/seed chain across calls, #2011)
                 if (wantAll)
                 {
                     using (part)
@@ -551,7 +556,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, VulkanQwen4ExpSequenceState state,
                                 IKvCache? kvCache, bool lastTokenLogitsOnly, VulkanQwen4ExpMtpState? mtp = null, int snapRows = 0, bool allRows = false,
-                                Span<int> argMaxOut = default)
+                                Span<int> argMaxOut = default, bool explicitLastRow = true)
     {
         ArgumentNullException.ThrowIfNull(state);
         // A previous forward that threw mid-recording may have split submissions still in flight: finish them BEFORE state.Reset() / any
@@ -668,6 +673,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             => RecordGrRead(cmd, w, src, st.NormOutput, tokens, inject);
 
         _core.Q4DecodeMr = DecodeMoeMr;
+        // #2239 P6: prune the last layer to the one row the head reads. Only on the EXPLICIT last-row-logits request, and never when anything
+        // downstream reads another row's final hidden state: the MTP absorb, row snapshots, the per-layer trace, the all-rows logits arms.
+        bool pruneLast = LastLayerPrune && lastTokenLogitsOnly && explicitLastRow && !allRows && T > 1 && mtp is null && recorded == 0 && Trace is null && _tier is null;
         Begin();
         if (state.PendingRestoreRow >= 0) RecordPendingRestore(cmd, state);   // #2239 V3b: the previous round's rollback, in this submission
         if (_tier is { } tier)
@@ -758,17 +766,30 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             else
                 _core.Q4RecordAttention(cmd, il, T, positions, kv);
             Barrier();
-            _gr.RecordWrite(cmd, _res, st.NormOutput, _gains, T, S, H);
+            // #2239 P6: the token mixer above has written this layer's KV / recurrent / indexer state for every row. Everything after it in the LAST
+            // layer only feeds the head, which reads one row: compact that row (residual, block output, inject gains) to row 0 and run the rest at 1 row.
+            bool lastRowHere = pruneLast && il == Config.NumLayers - 1;
+            int Tl = T;
+            if (lastRowHere)
+            {
+                ulong gb = (ulong)((long)S * 4);
+                VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, _res, _res, (ulong)((T - 1) * rowBytes), 0, (ulong)rowBytes);
+                VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, st.NormOutput, st.NormOutput, (ulong)((long)(T - 1) * H * 4), 0, (ulong)((long)H * 4));   // block output is [T, H] (stream mean), not [T, S*H]
+                VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, _gains, _gains, (ulong)(T - 1) * gb, 0, gb);
+                Barrier();
+                Tl = 1; LastLayerPrunedForwards++;
+            }
+            _gr.RecordWrite(cmd, _res, st.NormOutput, _gains, Tl, S, H);
             Barrier();
             _core.Q4Stage("gr_write_x");
             if (splitHalves) SplitHalf();
 
             // ── MoE ──
-            GrRead(_ffnGr[il], _res, T, inject: true);
-            _core.Q4RecordMoe(cmd, _moe[il], T, il);
+            GrRead(_ffnGr[il], _res, Tl, inject: true);
+            _core.Q4RecordMoe(cmd, _moe[il], Tl, il);
             Barrier();
             _core.Q4Stage("moe_total");
-            _gr.RecordWrite(cmd, _res, st.NormOutput, _gains, T, S, H);
+            _gr.RecordWrite(cmd, _res, st.NormOutput, _gains, Tl, S, H);
             Barrier();
             _core.Q4Stage("gr_write_x");
             if (splitHalves) SplitHalf();
@@ -789,7 +810,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         var w0 = _core.Q4Weights;
         if (rows == 1)
         {
-            VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, _res, _headRes, (ulong)((T - 1) * rowBytes), 0, (ulong)rowBytes);
+            VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, _res, _headRes, pruneLast ? 0UL : (ulong)((T - 1) * rowBytes), 0, (ulong)rowBytes);   // pruned: the last layer left its row at row 0
             Barrier();
             GrRead(_headGr, _headRes, 1, inject: false);
             _core.Q4Stage("head_gr");
@@ -1114,6 +1135,16 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     /// <summary>Test hook (#2239 V4): half-layer boundaries recorded as pipelined (no-wait) splits.</summary>
     public long PipelinedHalfSplits { get; private set; }
+
+    /// <summary>
+    /// #2239 P6: when the caller asked for last-row logits only, the last layer's post-token-mixer half (gated-residual write, FFN read, MoE, write)
+    /// runs on that one row instead of all T (llama.cpp's <c>inp_out_ids</c> pruning). On by default; <c>DOTLLM_VK_Q4E_LASTROW=0</c> at startup or
+    /// setting this per call (A/B) restores the full-row path. Read at the top of every forward.
+    /// </summary>
+    public static bool LastLayerPrune { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_LASTROW") != "0";
+
+    /// <summary>Test hook (#2239 P6): forwards whose last layer ran on one row.</summary>
+    public long LastLayerPrunedForwards { get; private set; }
 
     private static int SplitHalvesAbove =
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_SPLIT_ABOVE"), out int sa) && sa >= 1 ? sa : 16;
