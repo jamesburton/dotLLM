@@ -234,7 +234,9 @@ public sealed class CudaQwen4ExpParityTests
             if (r >= 30) denseRel = Math.Max(denseRel, VulkanQwen4ExpParityTests.Compare(Q4eCudaRig.Row(denseCpu, r), Q4eCudaRig.Row(g, r)).RelL2);
         }
         _out.WriteLine($"[{precision}] CUDA vs CPU sparse worst relL2 {sparseRel:E3}; CUDA vs CPU dense (rows >= 30) {denseRel:E3}");
-        double bound = precision == CudaQwen4ExpPrecision.Reference ? RefRelL2 : CompactRelL2;
+        // Compact on this 8-layer sparse fixture, RTX 3060 2026-12-05: healthy 4.28e-2, the q4e_idx_qprep_f16 drop-gamma mutant 9.65e-2, dense 0.22, so
+        // the compact bound sits between them (7e-2) rather than at the generic 5e-2, which left 1.17x headroom.
+        double bound = precision == CudaQwen4ExpPrecision.Reference ? RefRelL2 : 7e-2;
         Assert.True(sparseRel < bound, $"[{precision}] CUDA sparse QSA diverges from the CPU sparse forward: {sparseRel:E3} (bound {bound:E1})");
         Assert.True(denseRel > 2 * bound && denseRel > 2 * sparseRel, $"[{precision}] CUDA is as close to the DENSE forward ({denseRel:E3}) as to the sparse one: selection is not active on CUDA");
     }
