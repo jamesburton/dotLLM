@@ -214,6 +214,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     /// <summary>Test hook (#849): how many times each routed-MoE fast path was recorded (see <c>MoePath</c>).</summary>
     internal void RouterShadowReset() => _core.RouterShadowReset();
+    internal (float[] Input, float[] Logits, int Slots, int Rows, int Experts, int Hidden) RouterCaptureTake() => _core.RouterCaptureTake();
     internal (float[] Main, float[] Shadow, int Slots, int Rows, int Experts) RouterShadowTake() => _core.RouterShadowTake();
     internal long MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath p) => _core.MoePathCounts[(int)p];
 

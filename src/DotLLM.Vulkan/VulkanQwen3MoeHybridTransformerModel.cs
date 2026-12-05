@@ -3718,6 +3718,17 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             _kernels.MatMulQ8.Record(cmdBuf, moeW.Gate, _state.NormOutput, _state.MoeRouterLogits, m: numE, k: hidden);
         else
             RecordMatmul(cmdBuf, moeW.Gate, moeW.GateQuantType, _state.NormOutput, _state.MoeRouterLogits, outputDim: numE, inputDim: hidden, seqLen: seqLen, xqReady: xqReady);
+        if (RouterCapture && RouterShadow == 0 && seqLen <= RsMaxRows && _rsSlot < RsMaxSlots)
+        {
+            // Default-path capture (no side-by-side copies needed): the router input row(s) and the logits the MAIN router produced, per layer.
+            _rsCap ??= _device.AllocateDeviceLocal((long)RsMaxSlots * 2 * RsMaxRows * numE * sizeof(float));
+            _rsIn ??= _device.AllocateDeviceLocal((long)RsMaxSlots * RsMaxRows * hidden * sizeof(float));
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+            RecordCopyBufferRange(cmdBuf, _state.MoeRouterLogits, _rsCap, 0, (ulong)((long)_rsSlot * 2 * RsMaxRows * numE * sizeof(float)), (ulong)((long)seqLen * numE * sizeof(float)));
+            RecordCopyBufferRange(cmdBuf, _state.NormOutput, _rsIn, 0, (ulong)((long)_rsSlot * RsMaxRows * hidden * sizeof(float)), (ulong)((long)seqLen * hidden * sizeof(float)));
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+            _rsSlot++; _rsRows = seqLen; _rsE = numE; _rsH = hidden;
+        }
         if (RouterShadow != 0 && moeW.GateAlt is { } alt && alt.TryGetValue(RouterShadow == 5 ? 2 : RouterShadow, out var shadowBuf) && seqLen <= RsMaxRows)
         {
             var qt = RouterShadow switch { 1 => QuantizationType.F32, 2 or 5 => QuantizationType.Q8_0, 3 => QuantizationType.F16, _ => QuantizationType.BF16 };
@@ -3738,6 +3749,21 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
     /// <summary>Diagnostic (probe/tests only): selector code of a candidate router to run beside the main one on identical inputs; 0 = off. Needs <c>DOTLLM_VK_MOE_ROUTER_ALL=1</c>.</summary>
     internal static int RouterShadow { get; set; }
+    /// <summary>Diagnostic (tests only): capture the router input and the MAIN router's logits at every router site of the next forwards (see <see cref="RouterCaptureTake"/>); works on the default Q8_0 path.</summary>
+    internal static bool RouterCapture { get; set; }
+    private VulkanDevice.Buffer? _rsIn;
+    private int _rsH;
+    /// <summary>The captured router inputs <c>[slot][row][hidden]</c> and logits <c>[slot][row][expert]</c> of the last forward (after <see cref="RouterShadowReset"/>).</summary>
+    internal (float[] Input, float[] Logits, int Slots, int Rows, int Experts, int Hidden) RouterCaptureTake()
+    {
+        if (_rsCap is null || _rsIn is null || _rsSlot == 0) return (Array.Empty<float>(), Array.Empty<float>(), 0, 0, 0, 0);
+        var cap = new float[(long)RsMaxSlots * 2 * RsMaxRows * _rsE]; _device.Download(_rsCap, cap);
+        var inp = new float[(long)RsMaxSlots * RsMaxRows * _rsH]; _device.Download(_rsIn, inp);
+        long perL = (long)RsMaxRows * _rsE, nL = (long)_rsRows * _rsE, perI = (long)RsMaxRows * _rsH, nI = (long)_rsRows * _rsH;
+        var lg = new float[_rsSlot * nL]; var ip = new float[_rsSlot * nI];
+        for (int s = 0; s < _rsSlot; s++) { Array.Copy(cap, s * 2 * perL, lg, s * nL, nL); Array.Copy(inp, s * perI, ip, s * nI, nI); }
+        return (ip, lg, _rsSlot, _rsRows, _rsE, _rsH);
+    }
     private const int RsMaxRows = 64, RsMaxSlots = 48;
     private VulkanDevice.Buffer? _rsLogits, _rsCap;
     private int _rsSlot, _rsRows, _rsE;
@@ -3806,7 +3832,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// <inheritdoc/>
     public void Dispose()
     {
-        _rsLogits?.Dispose(); _rsCap?.Dispose();
+        _rsLogits?.Dispose(); _rsCap?.Dispose(); _rsIn?.Dispose();
         _gumbelHostDrawer?.Dispose();
         _tapState?.Dispose();
         Interlocked.Exchange(ref _tapSpareClone, null)?.Dispose();
