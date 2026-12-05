@@ -1043,6 +1043,13 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     Console.Error.WriteLine("WARNING: Paged KV-cache not supported for CUDA LFM2; using the model's own sparse cache.");
                 kvFactory = (cfg, size) => lfmGpu.CreateKvCache(size);
             }
+            else if (model is DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel qwen3MoeHybridGpu)
+            {
+                // #2185: the Qwen3.5 MoE / Qwen4Exp CUDA host owns its K/V (F16 slots behind a length-only handle), as the server path already does (#274); the generic caches are refused by the model.
+                if (settings.Paged)
+                    Console.Error.WriteLine("WARNING: Paged KV-cache not supported for the CUDA Qwen3.5-MoE-hybrid model, using its own KV cache.");
+                kvFactory = (cfg, size) => qwen3MoeHybridGpu.CreateKvCache(size);
+            }
             else if (model is DotLLM.Cuda.Architectures.CudaNemotronHTransformerModel nemotronHGpu)
             {
                 // #729: all-GPU fallback for a partial request on Nemotron-H (sparse attention-only KV).
