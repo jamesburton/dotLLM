@@ -375,6 +375,261 @@ public sealed class VulkanQwen4ExpMtpTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => rig.Vk.RestoreRecurrentStateToRow(1));   // a later forward invalidated the snapshots
     }
 
+    /// <summary>
+    /// #2239 V3b: a rollback to verify row r is now LAZY (the snapshot-to-live copies are recorded at the head of the next forward instead of their own
+    /// submission). Mid-sequence rollback; per r: the lazy arm must equal the immediate (old) arm bit for bit, must not depend on WHICH tokens the
+    /// rejected rows carried (two different rejected suffixes give bit-identical continuations: an un-restored state carries them), and must match an
+    /// un-speculated reference that never ran the rejected rows. Mutants recorded in the PR (pending copy dropped; copy from row r+1) fail here.
+    /// </summary>
+    [SkippableFact]
+    public void LazyRestore_RollbackMidSequence_EqualsImmediateRestore_AndTheUnspeculatedReference()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var rig = Rig(spvDir, Q4eQuant.Q8Q51);
+        Skip.IfNot(rig.Vk.SupportsRecurrentRowSnapshots, "snapshot scan kernel not built");
+        int V = rig.Config.VocabSize;
+        int[] ids = Prompt(30, 23, V);
+        const int Pre = 12;
+        bool old = VulkanQwen4ExpTransformerModel.LazyRestore;
+        try
+        {
+            // the sequence continues for 3 tokens after the rollback, so a wrong state shows in later rows too
+            float[] Arm(int r, bool? lazy, int junkSeed = 99)
+            {
+                rig.Vk.ResetSequenceState();
+                using var kv = rig.Vk.CreateKvCache(64);
+                using var st = (VulkanQwen4ExpMtpState)rig.Vk.CreateMtpState(64)!;
+                rig.Vk.Forward(ids.AsSpan(0, Pre), Pos(Pre), -1, kv, null, st).Dispose();
+                if (lazy is { } lz)
+                {
+                    VulkanQwen4ExpTransformerModel.LazyRestore = lz;
+                    // a speculative verify of 5 rows whose rows r+1.. are rejected (junk tokens the reference never sees)
+                    int[] verify = [ids[Pre], .. ids.AsSpan(Pre + 1, r), .. Prompt(4 - r, junkSeed + r, V)];
+                    rig.Vk.ForwardWithRecurrentSnapshots(verify, Pos(5, Pre), -1, kv, st).Dispose();
+                    long deferred0 = rig.Vk.DeferredRestores;
+                    rig.Vk.RestoreRecurrentStateToRow(r);
+                    kv.Rollback(Pre + r + 1);
+                    st.Rollback(Pre + r + 1);
+                    if (lz) Assert.Equal(deferred0, rig.Vk.DeferredRestores);   // marked, not yet applied
+                    float[] next = Rows(rig.Vk.Forward(ids.AsSpan(Pre + r + 1, 3), Pos(3, Pre + r + 1), -1, kv, null, st));
+                    if (lz) Assert.Equal(deferred0 + 1, rig.Vk.DeferredRestores);   // recorded into that forward
+                    return next;
+                }
+                // reference: the accepted rows only, no speculation, then the same continuation
+                rig.Vk.Forward(ids.AsSpan(Pre, r + 1), Pos(r + 1, Pre), -1, kv, null, st).Dispose();
+                return Rows(rig.Vk.Forward(ids.AsSpan(Pre + r + 1, 3), Pos(3, Pre + r + 1), -1, kv, null, st));
+            }
+
+            foreach (int r in new[] { 0, 1, 2, 3 })
+            {
+                float[] lazyRows = Arm(r, true), immRows = Arm(r, false), refRows = Arm(r, null), otherJunk = Arm(r, true, junkSeed: 555);
+                Assert.True(lazyRows.AsSpan().SequenceEqual(immRows), $"row {r}: the lazy restore is not bit-identical to the immediate one");
+                Assert.True(lazyRows.AsSpan().SequenceEqual(otherJunk), $"row {r}: the restored state depends on the rejected rows' tokens");
+                float rel = RelL2(refRows, lazyRows);
+                _out.WriteLine($"rollback to row {r}: continuation logits relL2 vs the un-speculated reference {rel:E3}");
+                Assert.True(rel < 1e-2f, $"rollback to row {r} does not reproduce the un-speculated continuation: relL2 {rel:E3}");
+            }
+        }
+        finally { VulkanQwen4ExpTransformerModel.LazyRestore = old; }
+    }
+
+    /// <summary>
+    /// #2239 V3b: with d_state 128 the decode scan is the row-split arm; the verify's snapshot scan must mirror it, so a 5-row verify rolled back to row 3
+    /// leaves EXACTLY the GDN state of a 4-row forward over the same tokens (both row-split scans over the same inputs; the 4- and 5-row projection kernels
+    /// agree bit for bit on this fixture). The old LDS-fused twin re-associates the 128-row sums, so the same comparison fails with it (substitution control,
+    /// asserted below). Rows 1 and 2 are reported only: a 2- or 3-row forward runs other row-count-specialised projection kernels, so their inputs differ.
+    /// </summary>
+    [SkippableFact]
+    public void RestoredGdnState_IsBitIdenticalToTheShorterForward_WhenTheSnapshotScanMirrorsDecode()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var rig = Rig(spvDir, Q4eQuant.Q8Q51, geo: Geo with { DState = 128 });
+        Skip.IfNot(rig.Vk.SupportsRecurrentRowSnapshots, "snapshot scan kernel not built");
+        int V = rig.Config.VocabSize;
+        int[] ids = Prompt(24, 13, V);
+        const int Pre = 12;
+        int layers = rig.Config.HybridLayout!.LayerKind.Count(k => k == HybridLayerKind.GatedDeltaNet);
+        bool old = VulkanQwen4ExpTransformerModel.SnapMirrorDecode;
+        try
+        {
+            float[][] States() => Enumerable.Range(0, layers).Select(l => rig.Vk.DownloadGdnStateForTests(l)).ToArray();
+            int Mismatching(float[][] a, float[][] b) => Enumerable.Range(0, layers).Count(l => !a[l].AsSpan().SequenceEqual(b[l]));
+            int[] mismatches = new int[2];   // row 3 only
+            foreach (bool mirror in new[] { true, false })
+            {
+                VulkanQwen4ExpTransformerModel.SnapMirrorDecode = mirror;
+                foreach (int r in new[] { 1, 2, 3 })
+                {
+                    rig.Vk.ResetSequenceState();
+                    using (var kv = rig.Vk.CreateKvCache(64))
+                    {
+                        rig.Vk.Forward(ids.AsSpan(0, Pre), Pos(Pre), -1, kv).Dispose();
+                        rig.Vk.ForwardWithRecurrentSnapshots(ids.AsSpan(Pre, 5), Pos(5, Pre), -1, kv, null).Dispose();
+                        rig.Vk.RestoreRecurrentStateToRow(r);
+                    }
+                    var restored = States();
+                    rig.Vk.ResetSequenceState();
+                    using (var kv = rig.Vk.CreateKvCache(64))
+                    {
+                        rig.Vk.Forward(ids.AsSpan(0, Pre), Pos(Pre), -1, kv).Dispose();
+                        rig.Vk.Forward(ids.AsSpan(Pre, r + 1), Pos(r + 1, Pre), -1, kv).Dispose();
+                    }
+                    int bad = Mismatching(restored, States());
+                    _out.WriteLine($"mirror={mirror} row {r}: {bad}/{layers} GDN layers differ from the shorter forward");
+                    if (r == 3) mismatches[mirror ? 0 : 1] += bad;
+                }
+            }
+            Assert.True(mismatches[0] == 0, $"with the mirrored snapshot scan {mismatches[0]} layer states (row 3) differ from the 4-row forward");
+            Assert.True(mismatches[1] > 0, "the LDS-fused twin also matched bit for bit: the comparison cannot tell the arms apart (fixture not on the row-split decode arm?)");
+        }
+        finally { VulkanQwen4ExpTransformerModel.SnapMirrorDecode = old; }
+    }
+
+    /// <summary>
+    /// #2239 V3b: the MTP absorb of a short forward is recorded into the forward's own last submission. It must leave the head's K/V cells, captured rows
+    /// and the next draft step bit-identical to the separate submission, over a prefill, a verify window and a rollback.
+    /// </summary>
+    [SkippableFact]
+    public void FoldedAbsorb_IsBitIdenticalToTheSeparateSubmission()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var rig = Rig(spvDir, Q4eQuant.Q8Q51);
+        int V = rig.Config.VocabSize;
+        int[] ids = Prompt(24, 31, V);
+        int kvStride = Geo.KvHeads * Geo.HeadDim;
+        bool old = VulkanQwen4ExpTransformerModel.FoldAbsorb;
+        try
+        {
+            (float[] Draft, float[] Keys, float[] Values, long Folded) Arm(bool fold)
+            {
+                VulkanQwen4ExpTransformerModel.FoldAbsorb = fold;
+                long folded0 = rig.Vk.FoldedAbsorbs;
+                rig.Vk.ResetSequenceState();
+                using var kv = rig.Vk.CreateKvCache(64);
+                using var st = (VulkanQwen4ExpMtpState)rig.Vk.CreateMtpState(64)!;
+                rig.Vk.Forward(ids.AsSpan(0, 10), Pos(10), -1, kv, null, st).Dispose();                  // prefill (absorb skips token 0)
+                rig.Vk.ForwardWithRecurrentSnapshots(ids.AsSpan(10, 4), Pos(4, 10), -1, kv, st).Dispose();   // a 4-row verify window
+                rig.Vk.RestoreRecurrentStateToRow(1);
+                kv.Rollback(12); st.Rollback(12);                                                        // two rows rejected
+                st.SeedFromCapturedRow(1);
+                rig.Vk.Forward(ids.AsSpan(12, 3), Pos(3, 12), -1, kv, null, st).Dispose();               // the next window over the rolled-back cells
+                float[] draft = Rows(rig.Vk.ForwardMtp(st, ids[15], 15));
+                int cells = st.CellCount;
+                var k = new float[cells * kvStride]; var v = new float[cells * kvStride];
+                rig.Device.Download(st.Kv.GetKeysBuffer(0), k);
+                rig.Device.Download(st.Kv.GetValuesBuffer(0), v);
+                return (draft, k, v, rig.Vk.FoldedAbsorbs - folded0);
+            }
+            var sep = Arm(false);
+            var fol = Arm(true);
+            Assert.Equal(0, sep.Folded);
+            Assert.True(fol.Folded >= 3, $"the folded path ran {fol.Folded} times (expected one per forward)");
+            Assert.True(sep.Keys.AsSpan().SequenceEqual(fol.Keys), "head K cells differ between the folded and the separate absorb");
+            Assert.True(sep.Values.AsSpan().SequenceEqual(fol.Values), "head V cells differ between the folded and the separate absorb");
+            Assert.True(sep.Draft.AsSpan().SequenceEqual(fol.Draft), "the next draft step differs between the folded and the separate absorb");
+        }
+        finally { VulkanQwen4ExpTransformerModel.FoldAbsorb = old; }
+    }
+
+    /// <summary>
+    /// #2239 V3b: device argmax for greedy verify rows (decoder <c>UseDeviceGreedyVerify</c>) and for draft steps (<c>DeviceArgMax</c>) must emit exactly the
+    /// tokens of the host-argmax round, round for round (same drafts, same accepted counts), and the counters prove the device paths ran.
+    /// </summary>
+    [SkippableFact]
+    public void DeviceArgMax_VerifyAndDraft_EmitTheHostArgmaxRounds()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var rig = Rig(spvDir, Q4eQuant.Q8Q51);
+        Skip.IfNot(rig.Vk.SupportsRecurrentRowSnapshots, "snapshot scan kernel not built");
+        int V = rig.Config.VocabSize;
+        int[] prompt = Prompt(11, 41, V);
+        bool old = VulkanQwen4ExpTransformerModel.DeviceArgMax;
+        try
+        {
+            (List<int> Tokens, List<int> PerRound, int DeviceRounds) Run(bool device)
+            {
+                VulkanQwen4ExpTransformerModel.DeviceArgMax = device;
+                using var kv = rig.Vk.CreateKvCache(96);
+                rig.Vk.ResetSequenceState();
+                using var st = rig.Vk.CreateMtpState(kv.MaxLength)!;
+                var dec = new MtpSpeculativeDecoder(greedy: true) { UseDeviceGreedyVerify = device };
+                var pipeline = new SamplerPipeline(new InferenceOptions { Temperature = 0f });
+                var gen = new List<int>();
+                float[] first = Rows(rig.Vk.Forward(prompt, Pos(prompt.Length), -1, kv, null, st, true));
+                gen.Add(Argmax(first.AsSpan(first.Length - V, V)));
+                var buf = new int[4]; var perRound = new List<int>();
+                // two zero-draft rounds first (the #906 calibration shape: a 1-row verify), then K = 3 rounds
+                for (int z = 0; z < 2; z++)
+                {
+                    var r0 = dec.DraftAndVerify(rig.Vk, kv, st, pipeline, gen, null, prompt.Length + gen.Count - 1, V, 0, buf, allowZeroDraft: true);
+                    Assert.Equal(1, r0.AcceptedCount);
+                    perRound.Add(1); gen.Add(buf[0]);
+                }
+                while (gen.Count < 28)
+                {
+                    var r = dec.DraftAndVerify(rig.Vk, kv, st, pipeline, gen, null, prompt.Length + gen.Count - 1, V, Math.Min(3, 28 - gen.Count), buf);
+                    perRound.Add(r.AcceptedCount);
+                    for (int i = 0; i < r.AcceptedCount && gen.Count < 28; i++) gen.Add(buf[i]);
+                }
+                return (gen, perRound, dec.DeviceGreedyRounds);
+            }
+            long am0 = rig.Vk.DeviceArgMaxDispatches;
+            var host = Run(false);
+            Assert.Equal(am0, rig.Vk.DeviceArgMaxDispatches);
+            Assert.Equal(0, host.DeviceRounds);
+            var dev = Run(true);
+            Assert.True(dev.DeviceRounds == dev.PerRound.Count, $"device greedy verify ran in {dev.DeviceRounds} of {dev.PerRound.Count} rounds");
+            Assert.True(rig.Vk.DeviceArgMaxDispatches - am0 > dev.PerRound.Count, "the draft steps did not use the device argmax");
+            Assert.Equal(host.Tokens, dev.Tokens);
+            Assert.Equal(host.PerRound, dev.PerRound);
+        }
+        finally { VulkanQwen4ExpTransformerModel.DeviceArgMax = old; }
+    }
+
+    /// <summary>
+    /// #2239 V3b: <see cref="VulkanQwen4ExpTransformerModel.ForwardGreedyArgMax"/> must return, for EVERY row of a verify window (1 and 5 rows, with and
+    /// without row snapshots), the host argmax of the logits the plain verify forward returns on the same state. A random-head speculation rejects at row 0
+    /// almost always, so the round-level test above cannot see rows >= 1; this one compares every row directly.
+    /// </summary>
+    [SkippableFact]
+    public void ForwardGreedyArgMax_EveryRow_EqualsTheHostArgmaxOfThePlainVerify()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var rig = Rig(spvDir, Q4eQuant.Q8Q51);
+        Skip.IfNot(rig.Vk.SupportsDeviceGreedyVerify, "device argmax unavailable");
+        int V = rig.Config.VocabSize;
+        int[] ids = Prompt(20, 17, V);
+        const int Pre = 12;
+        foreach (int rows in new[] { 1, 5 })
+        foreach (bool snaps in new[] { false, true })
+        {
+            int[] Host()
+            {
+                rig.Vk.ResetSequenceState();
+                using var kv = rig.Vk.CreateKvCache(64);
+                using var st = rig.Vk.CreateMtpState(64)!;
+                rig.Vk.Forward(ids.AsSpan(0, Pre), Pos(Pre), -1, kv, null, st).Dispose();
+                float[] l = Rows(snaps ? rig.Vk.ForwardWithRecurrentSnapshots(ids.AsSpan(Pre, rows), Pos(rows, Pre), -1, kv, st)
+                                       : rig.Vk.Forward(ids.AsSpan(Pre, rows), Pos(rows, Pre), -1, kv, null, st));
+                return Enumerable.Range(0, rows).Select(r => Argmax(l.AsSpan(r * V, V))).ToArray();
+            }
+            int[] Device()
+            {
+                rig.Vk.ResetSequenceState();
+                using var kv = rig.Vk.CreateKvCache(64);
+                using var st = rig.Vk.CreateMtpState(64)!;
+                rig.Vk.Forward(ids.AsSpan(0, Pre), Pos(Pre), -1, kv, null, st).Dispose();
+                var got = new int[rows];
+                rig.Vk.ForwardGreedyArgMax(ids.AsSpan(Pre, rows), Pos(rows, Pre), -1, kv, st, snaps, got);
+                return got;
+            }
+            int[] h = Host(), d = Device();
+            _out.WriteLine($"rows {rows} snapshots {snaps}: host [{string.Join(",", h)}] device [{string.Join(",", d)}]");
+            Assert.Equal(h, d);
+            if (rows > 1) Assert.True(h.Distinct().Count() > 1, "every row has the same argmax: the comparison cannot see a row mix-up");
+        }
+    }
+
     private (List<int> Tokens, List<int> PerRound) Speculate(IModel model, IKvCache kv, int[] prompt, int n, int k, int vocab)
     {
         model.ResetSequenceState();
