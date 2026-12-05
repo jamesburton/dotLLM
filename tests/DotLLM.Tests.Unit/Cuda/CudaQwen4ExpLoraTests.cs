@@ -298,7 +298,9 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         _out.WriteLine($"all sites on CPU-expert layers, decode={decode}: CPU effect {effect:E3}, |effect_cuda - effect_cpu| {effectErr:E3}, base |cuda - cpu| {MaxDiff(cpuBase, gpuBase):E3}, CPU-leg experts {gpu.CpuMoeExpertsComputed - before}");
         Assert.True(gpu.CpuMoeExpertsComputed > before, "the CPU leg computed no experts");
         Assert.True(effect > EffectMin);
-        Assert.True(effectErr < 0.15f * effect, $"the adapter's effect on CUDA (CPU-expert layers) differs from the CPU oracle's by {effectErr:E3} of {effect:E3}");
+        // RTX 3060, 2026-12-05 (d2c651d3): expert-only effect 9.6e-2; healthy |effect_cuda - effect_cpu| 4.3e-2 (45%: the base paths' quantization noise,
+        // 5.5e-2, is of the same order as this small effect); mutant "the CPU leg drops the adapter" 9.9e-2 (103%). The bound sits between them.
+        Assert.True(effectErr < 0.7f * effect, $"the adapter's effect on CUDA (CPU-expert layers) differs from the CPU oracle's by {effectErr:E3} of {effect:E3}");
     }
 
     /// <summary>CUDA runtime LoRA equals the same CUDA model loaded from the adapter MERGED into the weights (the exact statement about the projection wiring), and differs from the base.</summary>
