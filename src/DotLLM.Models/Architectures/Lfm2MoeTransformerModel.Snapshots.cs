@@ -1,3 +1,4 @@
+using DotLLM.Core.Lora;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
@@ -95,6 +96,8 @@ public sealed unsafe partial class Lfm2MoeTransformerModel
                 new ReadOnlySpan<float>((void*)kvCache.GetKeysRef(i).DataPointer, count).CopyTo(snapshot.Keys[i].Slice(0, count));
                 new ReadOnlySpan<float>((void*)kvCache.GetValuesRef(i).DataPointer, count).CopyTo(snapshot.Values[i].Slice(0, count));
             }
+            // The copied rows carry the adapter owner of the cache they came from (#2199): the restore hands it on, as the conv state's Clone / CopyFrom do.
+            LoraOwnership.Copy(kvCache, snapshot);
             return snapshot;
         }
         catch { snapshot.Dispose(); throw; }
@@ -115,6 +118,9 @@ public sealed unsafe partial class Lfm2MoeTransformerModel
         for (int i = 0; i < _attentionLayerCount; i++)
             kvCache.Update(new TensorRef(snap.Length, stride, DType.Float32, -1, (nint)snap.Keys[i].Pointer),
                 new TensorRef(snap.Length, stride, DType.Float32, -1, (nint)snap.Values[i].Pointer), positions, i);
+        // The destination now holds the snapshot's history, so it takes the snapshot's owner: a pooled cache last used under an adapter must not keep that owner
+        // over restored base rows (the scheduler restores base snapshots only; the base continuation was refused as a cross-adapter continue, #2153 / #2199).
+        LoraOwnership.Copy(snap, kvCache);
         conv.CopyFrom(snap.State);
     }
 }

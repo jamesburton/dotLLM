@@ -45,7 +45,7 @@ function Assert-PtxVersion {
 # across time steps, so the two kernels backing it disable FMA fusion AND
 # precise math (no --use_fast_math). The bit-perfect set is small; everything
 # else stays on the legacy fast-math path that this build script ships with.
-$bitPerfect = @('conv1d_causal', 'gated_delta_net_scan', 'hadamard_fwht', 'turboquant', 'turboquant_rotate')
+$bitPerfect = @('conv1d_causal', 'gated_delta_net_scan', 'hadamard_fwht', 'turboquant', 'turboquant_rotate', 'lora_delta_f16act')
 
 # Kernels built with neither --use_fast_math nor -fmad=false (default FMA contraction, precise math): build_ptx.bat's behaviour for any
 # kernel in neither its FAST_MATH nor its NO_FMA list, and what the committed PTX of these files was built with.

@@ -64,7 +64,10 @@ public sealed class VulkanLfm2ConvStateCache : ISsmState
         if (!ReferenceEquals(_device, source._device) || NumSsmLayers != source.NumSsmLayers ||
             StateSlots != source.StateSlots || HiddenSize != source.HiddenSize)
             throw new ArgumentException("State device or geometry mismatch.", nameof(source));
-        if (ReferenceEquals(source, this) || AllocatedBytes == 0) return;
+        if (ReferenceEquals(source, this)) return;
+        _loraOwner = source._loraOwner;
+        _loraOwnerSet = source._loraOwnerSet;
+        if (AllocatedBytes == 0) return;
         using var submit = _device.CreateSubmitContext();
         submit.Begin();
         nint cmd = submit.CommandBuffer;
@@ -82,10 +85,40 @@ public sealed class VulkanLfm2ConvStateCache : ISsmState
         return _buffers[convOrdinal];
     }
 
+    // Adapter that produced this state (#2167): the short-conv history is the adapter-projected B*X of the preceding tokens, so it is only
+    // valid for the same adapter (or none) that wrote it. Tracked by reference; copied with the state; cleared by Reset.
+    private object? _loraOwner;
+    private bool _loraOwnerSet;
+
+    /// <summary>
+    /// Binds this state to the adapter (null = the base model) of the forward that is about to run. A state that already holds another owner's
+    /// history and is being CONTINUED (<paramref name="continuing"/>, position &gt; 0) is refused: reusing it would feed one adapter's conv history
+    /// into another adapter's (or the base model's) forward. A forward that restarts at position 0 drops the stale history instead.
+    /// </summary>
+    internal void BindLoraOwner(object? adapter, bool continuing)
+    {
+        if (_loraOwnerSet && !ReferenceEquals(_loraOwner, adapter))
+        {
+            if (continuing)
+                throw new DotLLM.Core.Lora.LoraStateConflictException(
+                    "LFM2 conv state belongs to " + (_loraOwner is null ? "the base model" : "another LoRA adapter")
+                    + " and cannot be continued under " + (adapter is null ? "the base model" : "this LoRA adapter")
+                    + ": a recurrent state is never shared across adapters. Start a new sequence (position 0) or use a fresh state.");
+            Reset();
+        }
+        _loraOwner = adapter;
+        _loraOwnerSet = true;
+    }
+
+    /// <summary>Test seam: whether the state is bound, and to what.</summary>
+    internal (bool Set, object? Owner) LoraOwnerForTest => (_loraOwnerSet, _loraOwner);
+
     /// <inheritdoc/>
     public void Reset()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        _loraOwner = null;
+        _loraOwnerSet = false;
         if (NumSsmLayers == 0 || _bytesPerLayer == 0) return;
         byte[] zeros = new byte[_bytesPerLayer];
         using var staging = _device.Allocate(_bytesPerLayer);

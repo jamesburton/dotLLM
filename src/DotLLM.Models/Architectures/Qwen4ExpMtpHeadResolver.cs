@@ -11,7 +11,7 @@ public static class Qwen4ExpMtpHeadResolver
 {
     /// <summary>
     /// Looks for an <c>mtp-*.gguf</c> next to <paramref name="modelPath"/>: first in its directory, then in the directory above it
-    /// (the HF snapshot layout puts the head at the snapshot root and the shards in a quantisation sub-folder). With several
+    /// (the HF snapshot layout puts the head at the snapshot root, or in an <c>MTP/</c> sub-folder of it, and the shards in a quantisation sub-folder). With several
     /// candidates the largest file wins (the highest-precision head).
     /// </summary>
     /// <param name="modelPath">Path of the trunk GGUF (any shard) or its directory.</param>
@@ -25,14 +25,28 @@ public static class Qwen4ExpMtpHeadResolver
             if (!Directory.Exists(dir)) continue;
             string? best = null;
             long bestSize = -1;
-            foreach (string f in Directory.EnumerateFiles(dir, "mtp-*.gguf"))
+            // Also the upstream HF layout of Qwen4-35B-A3B: the head sits in an `MTP/` sub-folder of the snapshot root, beside the quantisation folders (#2229).
+            foreach (string where in new[] { dir, Path.Combine(dir, "MTP") })
             {
-                long size = new FileInfo(f).Length;
-                if (size > bestSize) { best = f; bestSize = size; }
+                if (!Directory.Exists(where)) continue;
+                foreach (string f in Directory.EnumerateFiles(where, "mtp-*.gguf"))
+                {
+                    var fi = new FileInfo(f);
+                    // HF-hub snapshot entries are symlinks into blobs/: a link reports its own (zero) length, so measure the target.
+                    long size = LinkedLength(fi);
+                    if (size > bestSize) { best = f; bestSize = size; }
+                }
             }
             if (best is not null) return best;
         }
         return null;
+    }
+
+    /// <summary>Length of the file behind <paramref name="fi"/>: HF-hub snapshot entries are symlinks into <c>blobs/</c> and a link reports its own (zero) length. A broken or unreadable link falls back to the link's own length (0) instead of failing MTP discovery.</summary>
+    private static long LinkedLength(FileInfo fi)
+    {
+        try { return (fi.ResolveLinkTarget(returnFinalTarget: true) as FileInfo)?.Length ?? fi.Length; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 0; }
     }
 
     /// <summary>Env var that turns the Edge0 <c>mtp/</c> folder auto-attach off (<c>DOTLLM_EDGE0_MTP=0</c>, #2014). An explicit <c>--mtp-head</c> still attaches.</summary>

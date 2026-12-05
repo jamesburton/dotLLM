@@ -71,7 +71,7 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
         return r.Concat(Rows(d, 1)).ToArray();
     }
 
-    private static float[] Gpu(Fx fx, string ptx, ILoraAdapter? adapter, bool decode, CudaMoeLoraHook.Mutant mutant = CudaMoeLoraHook.Mutant.None, bool? tmpBf16 = null,
+    private static float[] Gpu(Fx fx, string ptx, ILoraAdapter? adapter, bool decode, CudaMoeLoraHook.Mutant mutant = CudaMoeLoraHook.Mutant.None, bool? tmpBf16 = false,   // F32 tmp pinned for the tight-bound and mutant tests (the product default is BF16 since 2026-12-03, #2126); null = the product default
         Action<CudaQwen3MoeHybridTransformerModel>? inspect = null)
     {
         using var m = CudaQwen3MoeHybridTransformerModel.BuildFromPrebuiltWeights(fx.Config, fx.Layers, fx.OutputNormWeight, fx.TokenEmbedPtr, QuantizationType.F32,
@@ -131,10 +131,24 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
         AssertClose(cpu, gpu, $"layer {layer} '{site}'", effect);
     }
 
+    /// <summary>With no override and no <c>DOTLLM_LORA_TMP</c> every site stores tmp as BF16 (bit-identical to the explicit BF16 arm, different from F32), so the product default is covered by the BF16 bound in <see cref="AllSites_MatchCpu"/> (#2126).</summary>
+    [SkippableFact]
+    public void DefaultTmp_IsBf16()
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP") is not null, "DOTLLM_LORA_TMP is set");
+        using var fx = Fx.Build(5);
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true), rank: 2, alpha: 4f, amplitude: 0.1f, narrowToF16: true);
+        float[] def = Gpu(fx, ptx!, adapter, true, tmpBf16: null);
+        float[] bf = Gpu(fx, ptx!, adapter, true, tmpBf16: true);
+        Assert.True(MaxDiff(bf, Gpu(fx, ptx!, adapter, true, tmpBf16: false)) > 0, "fixture control: BF16 and F32 tmp must differ for this test to tell the default apart");
+        Assert.Equal(bf, def);
+    }
+
     /// <summary>Every site (experts included) in one adapter: prefill, and prefill + a decode step through the KV cache, in both stage-1 tmp modes (BF16 against its looser bound).</summary>
     [SkippableTheory]
-    [InlineData(false, null)]
-    [InlineData(true, null)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
     [InlineData(true, true)]
     public void AllSites_MatchCpu(bool decode, bool? tmpBf16)
     {
@@ -238,8 +252,8 @@ public sealed unsafe class CudaQwen3MoeHybridNonExpertLoraTests
 
     /// <summary>Hooks without a site, a site on the wrong layer kind and a misfit shape are refused before any device work, as on the CPU.</summary>
     [SkippableTheory]
-    [InlineData("mlp.gate", 0, 32, 4)]
-    [InlineData("mlp.shared_expert_gate", 0, 32, 1)]
+    [InlineData("mlp.gate", 0, 32, 5)]   // wrong width (#2131: the router is hooked, shape-checked)
+    [InlineData("mlp.shared_expert_gate", 0, 32, 2)]   // wrong width (#2131)
     [InlineData("q_proj", 0, 32, 96)]            // an attention site on a GDN layer
     [InlineData("in_proj_qkv", 2, 32, 40)]       // a GDN site on an attention layer
     [InlineData("q_proj", 2, 96, 32)]            // swapped in/out dims

@@ -76,6 +76,8 @@ public sealed unsafe partial class CudaKernels : IDisposable
     private readonly CudaModule? _copyRmsNormF32Module;
     private readonly CudaModule? _loraDeltaF16Module;
     private readonly nint _loraBReduceF16Func, _loraAApplyF16Func;
+    private readonly CudaModule? _loraDeltaF16ActModule;
+    private readonly nint _loraBReduceF16ActFunc, _loraAApplyF16ActFunc;
     private readonly CudaModule _quantizedGemvF32InModule;
     private readonly CudaModule? _quantizedGemvMmqModule;
     private readonly nint _quantizedGemvQ2_KMmqFunc;
@@ -816,6 +818,14 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _loraDeltaF16Module = CudaModule.LoadFromFile(loraDeltaPath);
             _loraBReduceF16Func = _loraDeltaF16Module.TryGetFunction("lora_delta_b_reduce_f16");
             _loraAApplyF16Func = _loraDeltaF16Module.TryGetFunction("lora_delta_a_apply_f16");
+        }
+        // Optional (#2143): the F16-activation sibling (F16 x / y in place, no F32 shadow); HasLoraDeltaF16Act is false on a stale PTX directory.
+        string loraDeltaActPath = Path.Combine(ptxDir, "lora_delta_f16act.ptx");
+        if (File.Exists(loraDeltaActPath))
+        {
+            _loraDeltaF16ActModule = CudaModule.LoadFromFile(loraDeltaActPath);
+            _loraBReduceF16ActFunc = _loraDeltaF16ActModule.TryGetFunction("lora_delta_b_reduce_f16act");
+            _loraAApplyF16ActFunc = _loraDeltaF16ActModule.TryGetFunction("lora_delta_a_apply_f16act");
         }
         _quantizedGemvF32InModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "quantized_gemv_f32in.ptx"));
         _i2sGemvModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "i2_s_gemv.ptx"));
@@ -2359,6 +2369,54 @@ public sealed unsafe partial class CudaKernels : IDisposable
         int outArg = outDim, rankArgA = rankA; float scaleArg = scale;
         void** a2 = stackalloc void*[] { &t2, &aArg, &yArg, &outArg, &rankArgA, &rowsArg, &scaleArg, &bf };
         CudaDriverApi.cuLaunchKernel(_loraAApplyF16Func, (uint)((outDim + 127) / 128), rowTiles, 1, 128, 1, 1, 0, stream, (nint)a2, 0).ThrowOnError();
+    }
+
+    /// <summary>True when the F16-activation LoRA delta kernels (<see cref="LaunchLoraDeltaF16Act"/>, lora_delta_f16act.ptx) are loaded.</summary>
+    public bool HasLoraDeltaF16Act => _loraBReduceF16ActFunc != 0 && _loraAApplyF16ActFunc != 0;
+
+    /// <summary>Stage-1 tmp storage of <see cref="LaunchLoraDeltaF16Act"/>.</summary>
+    public enum LoraTmpMode
+    {
+        /// <summary>F32 partials (4 bytes per element).</summary>
+        F32 = 0,
+        /// <summary>BF16 partials, round to nearest even (2 bytes per element).</summary>
+        Bf16 = 1,
+        /// <summary>Test mutant: BF16 by truncation.</summary>
+        Bf16TruncateMutant = 2,
+    }
+
+    /// <summary>
+    /// Fused low-rank LoRA delta over F16 activations (#2143): <c>y[t,:] = rn_f16(y[t,:] + scale * A (B x[t,:]))</c> with F16 <paramref name="xF16"/> <c>[rows, inDim]</c> and
+    /// <paramref name="yF16"/> <c>[rows, outDim]</c> read and written in place (no F32 copy of either), factors <paramref name="b"/> <c>[rank, inDim]</c> and <paramref name="a"/>
+    /// <c>[outDim, rank]</c> as F16 (or BF16 bits when <paramref name="factorsBf16"/>) widened in registers, F32 accumulation. Two stream-ordered launches through
+    /// <paramref name="tmp"/> <c>[rows, rank]</c> (<c>rows * rank * 4</c> bytes as F32, <c>* 2</c> as BF16); no allocation, no host sync. Any rank. The kernels are built
+    /// without FMA contraction and reduce in a fixed order, so the result is bit-identical to the scalar reference the tests carry.
+    /// </summary>
+    public void LaunchLoraDeltaF16Act(nint xF16, nint b, nint a, nint tmp, nint yF16, int rows, int inDim, int outDim, int rank, float scale, nint stream,
+        LoraTmpMode tmpMode = LoraTmpMode.Bf16, bool factorsBf16 = false)
+    {
+        LaunchLoraDeltaF16ActReduce(xF16, b, tmp, rows, inDim, rank, stream, tmpMode, factorsBf16);
+        LaunchLoraDeltaF16ActApply(tmp, a, yF16, rows, outDim, rank, scale, stream, tmpMode, factorsBf16);
+    }
+
+    /// <summary>Stage 1 of <see cref="LaunchLoraDeltaF16Act"/>: <c>tmp[t, r] = sum_k B[r, k] * x[t, k]</c>.</summary>
+    public void LaunchLoraDeltaF16ActReduce(nint xF16, nint b, nint tmp, int rows, int inDim, int rank, nint stream, LoraTmpMode tmpMode = LoraTmpMode.Bf16, bool factorsBf16 = false)
+    {
+        uint rowTiles = (uint)((rows + LoraRowsPerBlock - 1) / LoraRowsPerBlock);
+        nint xArg = xF16, bArg = b, tmpArg = tmp;
+        int inArg = inDim, rankArg = rank, rowsArg = rows, tm = (int)tmpMode, fb = factorsBf16 ? 1 : 0;
+        void** args = stackalloc void*[] { &xArg, &bArg, &tmpArg, &inArg, &rankArg, &rowsArg, &tm, &fb };
+        CudaDriverApi.cuLaunchKernel(_loraBReduceF16ActFunc, (uint)rank, rowTiles, 1, 128, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>Stage 2 of <see cref="LaunchLoraDeltaF16Act"/>: <c>y[t, m] = rn_f16(y[t, m] + scale * sum_r A[m, r] * tmp[t, r])</c>, in place on the F16 rows.</summary>
+    public void LaunchLoraDeltaF16ActApply(nint tmp, nint a, nint yF16, int rows, int outDim, int rank, float scale, nint stream, LoraTmpMode tmpMode = LoraTmpMode.Bf16, bool factorsBf16 = false)
+    {
+        uint rowTiles = (uint)((rows + LoraRowsPerBlock - 1) / LoraRowsPerBlock);
+        nint tmpArg = tmp, aArg = a, yArg = yF16;
+        int outArg = outDim, rankArg = rank, rowsArg = rows, tm = (int)tmpMode, fb = factorsBf16 ? 1 : 0; float scaleArg = scale;
+        void** args = stackalloc void*[] { &tmpArg, &aArg, &yArg, &outArg, &rankArg, &rowsArg, &scaleArg, &tm, &fb };
+        CudaDriverApi.cuLaunchKernel(_loraAApplyF16ActFunc, (uint)((outDim + 127) / 128), rowTiles, 1, 128, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
     /// <summary>Quantized GEMV with FP32 input: y_f32[n] = W_q8_0[n,k] @ x_f32[k].</summary>
@@ -9203,6 +9261,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
         _rmsnormF32Module.Dispose();
         _copyRmsNormF32Module?.Dispose();
         _loraDeltaF16Module?.Dispose();
+        _loraDeltaF16ActModule?.Dispose();
         _quantizedGemvF32InModule.Dispose();
         _quantizedGemvMmqModule?.Dispose();
         _i2sGemvModule.Dispose();

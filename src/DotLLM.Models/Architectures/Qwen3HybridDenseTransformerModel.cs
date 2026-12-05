@@ -354,7 +354,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
     /// Pairs with a GPU-side head instance
     /// (<c>DotLLM.Cuda.Architectures.CudaQwen3HybridDenseTransformerModel.LoadHeadFromGguf</c>)
     /// covering layers <c>[0, startLayer)</c>; the composition model D2H-transfers the GPU head's
-    /// boundary hidden state and feeds it into this tail via <see cref="ForwardFromHiddenState"/>.
+    /// boundary hidden state and feeds it into this tail via <c>ForwardFromHiddenState</c>.
     /// </summary>
     /// <remarks>
     /// Reuses <see cref="LoadLayer"/> — the SAME per-layer tensor-name resolution the full
@@ -508,6 +508,29 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
     /// model-owned default state (see <see cref="ResetSequenceState"/>).
     /// </param>
     internal ITensor ForwardFromHiddenState(ReadOnlySpan<float> initialHidden, ReadOnlySpan<int> positions,
+                           int deviceId, IKvCache? kvCache, IGdnState? gdnState)
+        => ForwardFromHiddenState(initialHidden, positions, deviceId, kvCache, gdnState, adapter: null);
+
+    /// <summary>
+    /// <see cref="ForwardFromHiddenState(ReadOnlySpan{float}, ReadOnlySpan{int}, int, IKvCache?, IGdnState?)"/> with a LoRA adapter whose layer indices are
+    /// SLICE-LOCAL (a <see cref="DotLLM.Core.Lora.LayerWindowLoraAdapter"/> over this tail's layers, #2143). The caller (the split host) must have admitted it through
+    /// <see cref="ValidateTailAdapter"/>, before any device ran; it is not re-validated here.
+    /// </summary>
+    internal ITensor ForwardFromHiddenState(ReadOnlySpan<float> initialHidden, ReadOnlySpan<int> positions,
+                           int deviceId, IKvCache? kvCache, IGdnState? gdnState, ILoraAdapter? adapter)
+    {
+        if (adapter is null) return ForwardFromHiddenStateCore(initialHidden, positions, deviceId, kvCache, gdnState);
+        // No ValidateLoraAdapter here, like the CUDA head: the split host's admission is cached per adapter (LoraLayerWindows), while this model's single-slot
+        // memo would re-walk the window (and allocate its entry list) on every step of interleaved requests with different adapters (#2152 delta review).
+        _lora = adapter;
+        try { return ForwardFromHiddenStateCore(initialHidden, positions, deviceId, kvCache, gdnState); }
+        finally { _lora = null; }
+    }
+
+    /// <summary>Validates a slice-local adapter against this tail's layers (before any compute).</summary>
+    internal void ValidateTailAdapter(ILoraAdapter adapter) => ValidateLoraAdapter(adapter);
+
+    private ITensor ForwardFromHiddenStateCore(ReadOnlySpan<float> initialHidden, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, IGdnState? gdnState)
     {
         int hiddenSize = Config.HiddenSize;
@@ -1790,6 +1813,10 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
     {
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
+
+        // Every request's adapter is validated before any request runs: a refusal must not leave earlier requests' KV / GDN state advanced (#2143).
+        for (int i = 0; i < requests.Count; i++)
+            if (requests[i].Adapter is { } requestAdapter) RequireAdapterAcceptable(requestAdapter);
 
         DotLLM.Core.Diagnostics.AbortableTapKvGuard.RefuseAbortableBatch(_taps.Current);
         var results = new ITensor[requests.Count];

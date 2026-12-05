@@ -100,11 +100,11 @@ public static class ChatCompletionEndpoint
         DotLLM.Core.Lora.ILoraAdapter? adapter;
         try
         {
-            adapter = LoraEndpoints.Resolve(request.LoraAdapter, state);
+            adapter = LoraEndpoints.Resolve(request.LoraAdapter, state, view);
         }
-        catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException)
+        catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException or DotLLM.Core.Lora.LoraStateConflictException)
         {
-            await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter", code: ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : null), keepAlive);
+            await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter", code: ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : ex is DotLLM.Core.Lora.LoraStateConflictException ? DotLLM.Core.Lora.LoraStateConflictException.ErrorCode : null), keepAlive);
             return;
         }
 
@@ -209,14 +209,8 @@ public static class ChatCompletionEndpoint
         if (state.DiffusionGenerator is { } diffusionGenerator)
         {
             if (keepAlive is not null) await keepAlive.StopAsync();
-            // #2108: the diffusion route never hands the adapter to the generator, so admitting it would answer from the base model.
-            if (adapter is not null)
-            {
-                await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(
-                    "Diffusion models do not apply LoRA adapters; remove lora_adapter (the request would otherwise silently run the base model).",
-                    param: "lora_adapter", code: DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode), keepAlive);
-                return;
-            }
+            // #2143: the adapter rides every denoise forward (and the prompt-KV prefill / decode when enabled). A model that cannot
+            // apply it was already refused at admission above (LoraEndpoints.Resolve: 400 lora_not_supported), never run as the base model.
             // Per-request diffusion overrides (canvas length / steps / temperature schedule) build a
             // fresh generator over the same model with a tweaked DiffusionConfig; absent overrides reuse
             // the load-time generator (verified DiffusionConfig defaults). max_tokens → target length.
@@ -231,10 +225,10 @@ public static class ChatCompletionEndpoint
 
             if (request.Stream)
                 await HandleDiffusionStreamingAsync(request, effective, state, httpContext,
-                    prompt, effectiveMaxTokens, requestId, modelId, ct);
+                    prompt, effectiveMaxTokens, requestId, modelId, ct, adapter);
             else
                 await HandleDiffusionNonStreamingAsync(request, effective, state, httpContext,
-                    prompt, effectiveMaxTokens, requestId, modelId, ct);
+                    prompt, effectiveMaxTokens, requestId, modelId, ct, adapter);
             return;
         }
 
@@ -329,11 +323,11 @@ public static class ChatCompletionEndpoint
         int choiceCount = request.ChoiceCount;
         var results = new InferenceResponse[choiceCount];
 
-        // Route through the continuous-batch scheduler when it's the right shape for it: no LoRA
-        // adapter, no logprobs capture. Multiple concurrent requests pipeline through one model
-        // dispatch per scheduler iteration.
+        // Route through the continuous-batch scheduler when it's the right shape for it: no logprobs capture. A LoRA adapter rides the scheduler
+        // (#2143): it is carried on every forward of the sequence, a mixed batch is grouped by adapter, and an adapter sequence never touches a prefix cache.
+        // Multiple concurrent requests pipeline through one model dispatch per scheduler iteration.
         // (#2116) The scheduler (and tokenizer) of the model this request was admitted for, captured together under the gate.
-        var binding = adapter is null && !options.Logprobs && options.Images is null
+        var binding = !options.Logprobs && options.Images is null
             ? await state.BindSchedulerAsync(modelId, ct)
             : null;
         if (binding is not null)
@@ -347,6 +341,7 @@ public static class ChatCompletionEndpoint
                 {
                     TokenIds = promptIds,
                     Options = SeedForChoice(options, i),
+                    Adapter = adapter,
                 }, ct, modelId);
             }
             // All n submitted before awaiting any: the scheduler batches concurrent sequences into
@@ -536,14 +531,14 @@ public static class ChatCompletionEndpoint
     {
         // (#1266) Same routing as the non-streaming path: on the scheduler, with no gate or model lease.
         // (#2116) Bound to the admitted model's scheduler under the gate (re-activating it if a swap replaced it).
-        var binding = adapter is null && !options.Logprobs && options.Images is null
+        var binding = !options.Logprobs && options.Images is null
             ? await state.BindSchedulerAsync(modelId, ct)
             : null;
         if (binding is not null)
         {
             await WriteChatStreamAsync(
                 request, httpContext,
-                ServerState.SchedulerStream(state, binding.Scheduler, httpContext, binding.Tokenizer.Encode(prompt), options, modelId),
+                ServerState.SchedulerStream(state, binding.Scheduler, httpContext, binding.Tokenizer.Encode(prompt), options, modelId, adapter),
                 ServerState.WithoutGate,
                 requestId, modelId, tools, toolParser, plan, ct, forcedToolCall,
                 keepAlive, state.DescribeWait, state.KeepAliveInterval, chunkCache);
@@ -744,7 +739,7 @@ public static class ChatCompletionEndpoint
         }, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not ModelUnavailableException
-                                   and not DotLLM.Core.Configuration.DeviceMemoryAdmissionException && !ct.IsCancellationRequested)
+                                   and not DotLLM.Core.Configuration.DeviceMemoryAdmissionException and not DotLLM.Core.Lora.LoraNotSupportedException && !ct.IsCancellationRequested)
         {
             // #1324: a fault after the SSE response has started (a model that cannot continue) used to escape as an unhandled Kestrel
             // exception and a truncated stream. A GPU-memory/context refusal still goes to UseModelUnavailableHandler (400
@@ -916,12 +911,13 @@ public static class ChatCompletionEndpoint
     /// </summary>
     /// <returns>The completed diffusion result.</returns>
     internal static DiffusionResult RunDiffusionStreaming(
-        DiffusionTextGenerator generator, string prompt, int targetLength, List<string> deltas)
+        DiffusionTextGenerator generator, string prompt, int targetLength, List<string> deltas,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         string emittedForCanvas = string.Empty;
         int lastCanvasIndex = -1;
 
-        return generator.Generate(prompt, targetLength: targetLength, onCanvasStep: snapshot =>
+        return generator.Generate(prompt, targetLength: targetLength, adapter: adapter, onCanvasStep: snapshot =>
         {
             if (snapshot.CanvasIndex != lastCanvasIndex)
             {
@@ -954,12 +950,13 @@ public static class ChatCompletionEndpoint
         string prompt,
         int targetLength,
         string requestId, string modelId,
-        CancellationToken ct)
+        CancellationToken ct,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         DiffusionResult? result = null;
         await state.ExecuteAsync(() =>
         {
-            result = generator.Generate(prompt, targetLength: targetLength);
+            result = generator.Generate(prompt, targetLength: targetLength, adapter: adapter);
             return Task.CompletedTask;
         }, ct);
 
@@ -1005,7 +1002,8 @@ public static class ChatCompletionEndpoint
         string prompt,
         int targetLength,
         string requestId, string modelId,
-        CancellationToken ct)
+        CancellationToken ct,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         httpContext.Response.ContentType = "text/event-stream";
         httpContext.Response.Headers.CacheControl = "no-cache";
@@ -1027,7 +1025,7 @@ public static class ChatCompletionEndpoint
         DiffusionResult? result = null;
         await state.ExecuteAsync(() =>
         {
-            result = RunDiffusionStreaming(generator, prompt, targetLength, deltas);
+            result = RunDiffusionStreaming(generator, prompt, targetLength, deltas, adapter);
             return Task.CompletedTask;
         }, ct);
 

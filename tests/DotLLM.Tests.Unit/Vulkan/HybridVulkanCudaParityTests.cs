@@ -205,6 +205,148 @@ public sealed unsafe class HybridVulkanCudaParityTests
         AssertLogitsMatch(cudaLast, hybridLast, $"NeoX-decode/split={numVulkanLayers}");
     }
 
+    /// <summary>
+    /// LoRA across the Vulkan + CUDA hybrid (#2143): the Vulkan half applies its window of the adapter (F32 factors on the iGPU), the CUDA half its window (F16 factors on the
+    /// CUDA device), each with local layer indices. Prefill and decode (KV across both halves) under an adapter equal the pure-CUDA model under the same adapter within the
+    /// established hybrid band (the halves differ only in factor precision and kernels); the adapter measurably acts; a base request afterwards equals base.
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(SplitPoints))]
+    public void HybridVulkanCuda_UnderAnAdapter_MatchesPureCudaUnderTheSameAdapter(int numVulkanLayers)
+    {
+        Skip.IfNot(IsBothAvailable(), "Both Vulkan and CUDA GPU must be available.");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir is null, "PTX files not found; build with CUDA Toolkit.");
+        string? spvDir = FindSpvDir();
+        Skip.If(spvDir is null, "SPIR-V shader files not found; build with Vulkan SDK.");
+
+        int[] preIds = [3, 1, 4, 2]; int[] prePos = [0, 1, 2, 3];
+        int[] decIds = [5]; int[] decPos = [4];
+        using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
+        using var adapter = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.Build("a", 7, NumLayers, HiddenSize, NumAttentionHeads * HeadDim, NumKvHeads * HeadDim, IntermediateSize);
+        using var other = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.Build("b", 19, NumLayers, HiddenSize, NumAttentionHeads * HeadDim, NumKvHeads * HeadDim, IntermediateSize);
+
+        float[] cudaBase, cudaA, cudaB, cudaDecA;
+        using (var cuda = CudaTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, deviceId: 0, ptxDir: ptxDir!))
+        {
+            using (ITensor t = cuda.Forward(preIds, prePos, deviceId: 0)) cudaBase = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+            using (ITensor t = cuda.Forward(preIds, prePos, 0, null, adapter)) cudaA = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+            using (ITensor t = cuda.Forward(preIds, prePos, 0, null, other)) cudaB = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+            using var kv = cuda.CreateKvCache(MaxSeqLen);
+            using (var _ = cuda.Forward(preIds, prePos, 0, kv, adapter)) { }
+            using (ITensor t = cuda.Forward(decIds, decPos, 0, kv, adapter)) cudaDecA = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+        }
+        Assert.True(DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.MaxAbsDiff(cudaBase, cudaA) > 1e-2f, "adapter A must visibly act");
+        // Substitution: the base output stands in for a hybrid that dropped the adapter; the SAME (wide) hybrid band must reject it, or the matches below prove nothing.
+        Assert.ThrowsAny<Exception>(() => AssertLogitsMatch(cudaA, cudaBase, "substitution: base vs adapter"));
+
+        using var device = VulkanDevice.Create();
+        using var model = HybridVulkanCudaTransformerModel.BuildFromPrebuiltWeights(
+            fixture.Weights, fixture.Config, numVulkanLayers: numVulkanLayers, vulkanDevice: device, cudaDeviceId: 0, spvDir: spvDir!, ptxDir: ptxDir!);
+        Assert.True(((IModel)model).SupportsRuntimeLora);
+        float[] hA, hBase, hB, hBase2, hDecA;
+        using (ITensor t = model.Forward(preIds, prePos, 0, null, adapter)) hA = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+        using (ITensor t = model.Forward(preIds, prePos, deviceId: -1)) hBase = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+        using (ITensor t = model.Forward(preIds, prePos, 0, null, other)) hB = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+        using (ITensor t = model.Forward(preIds, prePos, deviceId: -1)) hBase2 = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+        using var hkv = model.CreateKvCache(MaxSeqLen);
+        using (var _ = model.Forward(preIds, prePos, 0, hkv, adapter)) { }
+        using (ITensor t = model.Forward(decIds, decPos, 0, hkv, adapter)) hDecA = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+
+        AssertLogitsMatch(cudaA, hA, $"lora-A-prefill/split={numVulkanLayers}");
+        AssertLogitsMatch(cudaBase, hBase, $"lora-base-after-A/split={numVulkanLayers}");
+        AssertLogitsMatch(cudaB, hB, $"lora-B-prefill/split={numVulkanLayers}");
+        AssertLogitsMatch(cudaBase, hBase2, $"lora-base-after-B/split={numVulkanLayers}");
+        AssertLogitsMatch(cudaDecA, hDecA, $"lora-A-decode/split={numVulkanLayers}");
+    }
+
+    /// <summary>
+    /// One adapter per site class, hybrid split 2 vs pure CUDA under the same adapter. The hybrid band (AbsTol 5e-2) is wide, so an every-site adapter can hide a dropped
+    /// site; each class alone, at an amplitude that moves the logits by far more than the band, cannot. Because that band is too wide to be failed by a base output (seen on a runner for k_proj), each case also compares the adapter's DELTA over each model's own base, with a substitution (a zero delta) that must fail the same bound.
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.SiteClasses), MemberType = typeof(DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter))]
+    public void HybridVulkanCuda_SingleSiteAdapter_MatchesPureCuda(string site)
+    {
+        Skip.IfNot(IsBothAvailable(), "Both Vulkan and CUDA GPU must be available.");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir is null, "PTX files not found; build with CUDA Toolkit.");
+        string? spvDir = FindSpvDir();
+        Skip.If(spvDir is null, "SPIR-V shader files not found; build with Vulkan SDK.");
+        int[] ids = [3, 1, 4, 2]; int[] pos = [0, 1, 2, 3];
+        using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
+        using var adapter = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.Build("one-" + site, 11, NumLayers, HiddenSize, NumAttentionHeads * HeadDim, NumKvHeads * HeadDim, IntermediateSize, amp: 1.0f, only: [site]);
+
+        float[] cudaBase, cudaA;
+        using (var cuda = CudaTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, deviceId: 0, ptxDir: ptxDir!))
+        {
+            using (ITensor t = cuda.Forward(ids, pos, deviceId: 0)) cudaBase = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+            using (ITensor t = cuda.Forward(ids, pos, 0, null, adapter)) cudaA = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+        }
+        float effect = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.MaxAbsDiff(cudaBase, cudaA);
+        _out.WriteLine($"[{site}] pure-CUDA adapter effect max|dlogit|={effect:E3}");
+        using var device = VulkanDevice.Create();
+        using var model = HybridVulkanCudaTransformerModel.BuildFromPrebuiltWeights(
+            fixture.Weights, fixture.Config, numVulkanLayers: 2, vulkanDevice: device, cudaDeviceId: 0, spvDir: spvDir!, ptxDir: ptxDir!);
+        float[] hA;
+        using (ITensor t = model.Forward(ids, pos, 0, null, adapter)) hA = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+        AssertLogitsMatch(cudaA, hA, $"lora-{site}/split=2");
+
+        // The element-wise band above (AbsTol 5e-2 + RelTol 0.1 x |ref|) is too wide to see a dropped k_proj: on the RTX 3060 the base output sat INSIDE it although the adapter moved
+        // the logits by 0.46, so a "base must fail the band" substitution cannot discriminate here. The discriminator is the adapter's own DELTA: what the hybrid's adapter adds over
+        // the hybrid's own base must match what pure CUDA's adapter adds over its base, to a fraction of the effect. A half that drops the site loses its share of the delta.
+        float[] hBase;
+        using (ITensor t = model.Forward(ids, pos, deviceId: -1)) hBase = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+        var cudaDelta = new float[VocabSize]; var hybridDelta = new float[VocabSize]; var zero = new float[VocabSize];
+        for (int c = 0; c < VocabSize; c++) { cudaDelta[c] = cudaA[c] - cudaBase[c]; hybridDelta[c] = hA[c] - hBase[c]; }
+        float deltaBound = 0.2f * effect + 0.5f * AbsTol;
+        float deltaErr = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.MaxAbsDiff(cudaDelta, hybridDelta);
+        float droppedErr = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.MaxAbsDiff(cudaDelta, zero);   // substitution: a hybrid that applied no adapter has a zero delta
+        _out.WriteLine($"[{site}] delta error hybrid-vs-cuda={deltaErr:E3}  dropped-adapter delta error={droppedErr:E3}  bound={deltaBound:E3}");
+        Assert.True(droppedErr > deltaBound, $"{site}: the delta check cannot tell a dropped adapter (error {droppedErr:E3}) from a match (bound {deltaBound:E3}); raise amp");
+        Assert.True(deltaErr <= deltaBound, $"{site}: the hybrid's adapter delta differs from pure CUDA's by {deltaErr:E3} (bound {deltaBound:E3}): a half does not apply this site");
+    }
+
+    /// <summary>The pipelined batch carries each request's own adapter through both halves: A, none and B in one <c>ForwardBatchedPipelined</c> equal the per-request forwards.</summary>
+    [SkippableFact]
+    public void HybridVulkanCuda_PipelinedBatch_MixedAdapters_EachRequestGetsItsOwn()
+    {
+        Skip.IfNot(IsBothAvailable(), "Both Vulkan and CUDA GPU must be available.");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir is null, "PTX files not found; build with CUDA Toolkit.");
+        string? spvDir = FindSpvDir();
+        Skip.If(spvDir is null, "SPIR-V shader files not found; build with Vulkan SDK.");
+        int[] ids = [3, 1, 4, 2]; int[] pos = [0, 1, 2, 3];
+        using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
+        using var a = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.Build("a", 7, NumLayers, HiddenSize, NumAttentionHeads * HeadDim, NumKvHeads * HeadDim, IntermediateSize);
+        using var b = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.Build("b", 19, NumLayers, HiddenSize, NumAttentionHeads * HeadDim, NumKvHeads * HeadDim, IntermediateSize);
+        DotLLM.Core.Lora.ILoraAdapter?[] adapters = [a, null, b];
+
+        using var device = VulkanDevice.Create();
+        using var model = HybridVulkanCudaTransformerModel.BuildFromPrebuiltWeights(
+            fixture.Weights, fixture.Config, numVulkanLayers: 2, vulkanDevice: device, cudaDeviceId: 0, spvDir: spvDir!, ptxDir: ptxDir!);
+        var expected = new List<float[]>();
+        foreach (var ad in adapters)
+            using (ITensor t = ad is null ? model.Forward(ids, pos, deviceId: -1) : model.Forward(ids, pos, 0, null, ad))
+                expected.Add(new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray());
+        Assert.True(DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.MaxAbsDiff(expected[0], expected[1]) > 1e-2f
+                    && DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.MaxAbsDiff(expected[0], expected[2]) > 1e-2f, "A, base and B must be distinguishable");
+
+        var kvs = adapters.Select(_ => model.CreateKvCache(MaxSeqLen)).ToArray();
+        try
+        {
+            var reqs = adapters.Select((ad, i) => new PipelinedRequest { TokenIds = ids, Positions = pos, KvCache = kvs[i], Adapter = ad }).ToList();
+            var res = model.ForwardBatchedPipelined(reqs);
+            try
+            {
+                for (int i = 0; i < res.Length; i++)
+                    AssertLogitsMatch(expected[i], new ReadOnlySpan<float>((void*)res[i].DataPointer, VocabSize).ToArray(), $"pipelined-request-{i}");
+            }
+            finally { foreach (var r in res) r.Dispose(); }
+        }
+        finally { foreach (var k in kvs) k.Dispose(); }
+    }
+
     // ── Runner helpers ──────────────────────────────────────────────────────
 
     private static float[] RunCudaLastRow(
@@ -314,6 +456,92 @@ public sealed unsafe class HybridVulkanCudaParityTests
     /// Mirrors <see cref="HybridTransformerModelSplitParityTests.DenseFixture"/>
     /// with an independent seed to verify the handoff under different weight distributions.
     /// </summary>
+    /// <summary>
+    /// A refusal only CUDA staging can see (#2152 review item 3): a Q8_0 factor (the CUDA stager has no Q8_0 path) on a CUDA-half layer only. Both halves' factors are
+    /// prepared before the Vulkan half runs, so the refusal is typed and NEITHER half's KV advances (the Vulkan half used to have written its KV before the CUDA half
+    /// staged); the next base decode equals pure CUDA. Split 2 (the bad layer is the last, on the CUDA half).
+    /// </summary>
+    [SkippableFact]
+    public void HybridVulkanCuda_AdapterRefusedAtCudaStaging_LeavesBothHalvesKvUntouched()
+    {
+        Skip.IfNot(IsBothAvailable(), "Both Vulkan and CUDA GPU must be available.");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir is null, "PTX files not found; build with CUDA Toolkit.");
+        string? spvDir = FindSpvDir();
+        Skip.If(spvDir is null, "SPIR-V shader files not found; build with Vulkan SDK.");
+        int[] preIds = [3, 1, 4, 2]; int[] prePos = [0, 1, 2, 3];
+        int[] decIds = [5]; int[] decPos = [4];
+        using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
+        float[] cudaDec;
+        using (var cuda = CudaTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, deviceId: 0, ptxDir: ptxDir!))
+        {
+            using var ckv = cuda.CreateKvCache(MaxSeqLen);
+            using (var _ = cuda.Forward(preIds, prePos, 0, ckv)) { }
+            using (ITensor t = cuda.Forward(decIds, decPos, 0, ckv)) cudaDec = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+        }
+
+        using var device = VulkanDevice.Create();
+        using var model = HybridVulkanCudaTransformerModel.BuildFromPrebuiltWeights(
+            fixture.Weights, fixture.Config, numVulkanLayers: 2, vulkanDevice: device, cudaDeviceId: 0, spvDir: spvDir!, ptxDir: ptxDir!);
+        using var kv = model.CreateKvCache(MaxSeqLen);
+        using (var _ = model.Forward(preIds, prePos, 0, kv)) { }
+        var hkv = (HybridVulkanCudaKvCache)kv;
+        int lenV = hkv.VulkanCache.CurrentLength, lenC = hkv.CudaCache.CurrentLength;
+
+        using var bad = new DotLLM.Core.Lora.LoraAdapter("q8-b", 2, 4f, ["q_proj"]);
+        int qOut = NumAttentionHeads * HeadDim;
+        bad.AddLayerWeights(NumLayers - 1, "q_proj", new DotLLM.Core.Lora.LoraLayerWeights(
+            DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)2 * qOut), DotLLM.Core.Lora.LoraAdapter.AllocAligned(64), HiddenSize, qOut,
+            WeightDType: DotLLM.Core.Lora.LoraWeightDType.Q8_0));
+        model.RequireAdapterAcceptable(bad);   // admission passes: only CUDA staging can refuse it
+        var ex = Assert.Throws<DotLLM.Core.Lora.LoraNotSupportedException>(() => model.Forward(decIds, decPos, 0, kv, bad));
+        _out.WriteLine($"refusal: {ex.Message}");
+        Assert.Equal(lenV, hkv.VulkanCache.CurrentLength);   // the Vulkan half did not run
+        Assert.Equal(lenC, hkv.CudaCache.CurrentLength);
+
+        float[] hDec;
+        using (ITensor t = model.Forward(decIds, decPos, 0, kv)) hDec = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+        AssertLogitsMatch(cudaDec, hDec, "base-decode-after-refusal/split=2");
+    }
+    /// <summary>
+    /// An adapter on ONE layer (#2152 review): layer 0 leaves the CUDA half's window empty, the last layer the Vulkan half's (an empty Vulkan window used to size the
+    /// LoRA scratch for zero-width sites and fail untyped). That half runs its base path. Split 2, vs pure CUDA by the adapter DELTA (the hybrid band is too wide for
+    /// the outputs themselves), with the zero-delta substitution failing the same bound.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(0)]
+    [InlineData(NumLayers - 1)]
+    public void HybridVulkanCuda_AdapterOnOneLayer_OtherHalfRunsBase_MatchesPureCuda(int layer)
+    {
+        Skip.IfNot(IsBothAvailable(), "Both Vulkan and CUDA GPU must be available.");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir is null, "PTX files not found; build with CUDA Toolkit.");
+        string? spvDir = FindSpvDir();
+        Skip.If(spvDir is null, "SPIR-V shader files not found; build with Vulkan SDK.");
+        int[] ids = [3, 1, 4, 2]; int[] pos = [0, 1, 2, 3];
+        using var fixture = DenseFixture.Build(seed: 42, ropeType: RoPEType.NeoX);
+        using var adapter = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.Build("one-layer", 13, NumLayers, HiddenSize, NumAttentionHeads * HeadDim, NumKvHeads * HeadDim, IntermediateSize, amp: 1.0f, onlyLayer: layer);
+        float[] cBase, cA;
+        using (var cuda = CudaTransformerModel.BuildFromPrebuiltWeights(fixture.Weights, fixture.Config, deviceId: 0, ptxDir: ptxDir!))
+        {
+            using (ITensor t = cuda.Forward(ids, pos, deviceId: 0)) cBase = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+            using (ITensor t = cuda.Forward(ids, pos, 0, null, adapter)) cA = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+        }
+        using var device = VulkanDevice.Create();
+        using var model = HybridVulkanCudaTransformerModel.BuildFromPrebuiltWeights(
+            fixture.Weights, fixture.Config, numVulkanLayers: 2, vulkanDevice: device, cudaDeviceId: 0, spvDir: spvDir!, ptxDir: ptxDir!);
+        float[] hBase, hA;
+        using (ITensor t = model.Forward(ids, pos, deviceId: -1)) hBase = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+        using (ITensor t = model.Forward(ids, pos, 0, null, adapter)) hA = new ReadOnlySpan<float>((void*)t.DataPointer, VocabSize).ToArray();
+        var dC = new float[VocabSize]; var dH = new float[VocabSize];
+        for (int i = 0; i < VocabSize; i++) { dC[i] = cA[i] - cBase[i]; dH[i] = hA[i] - hBase[i]; }
+        float effect = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.MaxAbsDiff(dC, new float[VocabSize]);
+        float bound = 0.2f * effect + 0.5f * AbsTol;
+        float diff = DotLLM.Tests.Unit.Cuda.DenseSyntheticLoraAdapter.MaxAbsDiff(dC, dH);
+        _out.WriteLine($"[layer {layer}] effect {effect:E3}, delta max|diff| {diff:E3}, bound {bound:E3}");
+        Assert.True(effect > bound, $"substitution: a zero delta (off by {effect:E3}) must fail the bound {bound:E3}; raise the amplitude");
+        Assert.True(diff <= bound, $"hybrid adapter delta differs from pure CUDA by {diff:E3} > {bound:E3}");
+    }
     private sealed unsafe class DenseFixture : IDisposable
     {
         private readonly List<nint> _allocs = new();

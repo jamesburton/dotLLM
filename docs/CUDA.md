@@ -773,12 +773,19 @@ All kernels compiled to PTX, loaded via `cuModuleLoadData`, launched via `cuLaun
 | Embedding (F16) | `embedding.cu` | `embedding_lookup_f16` | 256 | seqLen | None |
 | Embedding (Q8_0) | `embedding.cu` | `embedding_lookup_q8_0` | 256 | seqLen | None |
 
-**LoRA delta (#2110, F32-activation hybrid; F16 factors read directly, F32 accumulate, F32 `tmp` by default, BF16 opt-in via `DOTLLM_LORA_TMP=bf16`):**
+**LoRA delta (#2110, F32-activation hybrid; F16 factors read directly, F32 accumulate, BF16 `tmp` by default since 2026-12-03, F32 opt-out via `DOTLLM_LORA_TMP=f32`):**
 
 | Kernel | File | Function Name | Block Size | Grid Size | Shared Mem |
 |---|---|---|---|---|---|
 | LoRA B-reduce `tmp = x.B^T` | `lora_delta_f16.cu` | `lora_delta_b_reduce_f16` | 128 | rank × ceil(rows/4) | 4 warps × 4 rows of partials |
 | LoRA A-apply `y += scale * tmp.A^T` | `lora_delta_f16.cu` | `lora_delta_a_apply_f16` | 128 | ceil(out/128) × ceil(rows/4) | None |
+
+**LoRA delta over F16 activations (#2143, the CUDA MLA attention; x and y are F16 and are read / updated in place, so there is no F32 copy of either; F16 or BF16 factor bits, F32 accumulate, BF16 `tmp` by default with `DOTLLM_LORA_TMP=f32` as the opt-out; built with `-fmad=false` and a fixed reduction order, so the result is bit-identical to the scalar model in `LoraDeltaF16ActReferenceTests`):**
+
+| Kernel | File | Function Name | Block Size | Grid Size | Shared Mem |
+|---|---|---|---|---|---|
+| LoRA B-reduce `tmp = x.B^T`, F16 x | `lora_delta_f16act.cu` | `lora_delta_b_reduce_f16act` | 128 | rank × ceil(rows/4) | 4 warps × 4 rows of partials |
+| LoRA A-apply `y = rn_f16(y + scale * tmp.A^T)`, F16 y in place | `lora_delta_f16act.cu` | `lora_delta_a_apply_f16act` | 128 | ceil(out/128) × ceil(rows/4) | None |
 
 **Dequantization (quantized weights → FP16 scratch):**
 

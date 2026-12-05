@@ -36,15 +36,25 @@ public sealed class LoraNeverSilentlyDroppedTests
     /// <summary>The audit result: every concrete model that APPLIES a runtime adapter. Everything else must refuse.</summary>
     private static readonly string[] Appliers =
     [
+        "CudaLfm2MoeTransformerModel",
         "CudaQwen3HybridDenseTransformerModel",
         "CudaQwen3MoeHybridTransformerModel",
         "CudaTransformerModel",
         "HybridTransformerModel",
+        "HybridQwen3HybridDenseTransformerModel",
+        "CudaPipelineTransformerModel",
+        "VulkanPipelineTransformerModel",
+        "HybridVulkanCudaTransformerModel",
+        "Inkling2TransformerModel",
         "Lfm2MoeTransformerModel",
+        "Lfm3TransformerModel",
+        "VulkanLfm3TransformerModel",
+        "VulkanLfm2MoeTransformerModel",
         "Qwen3HybridDenseTransformerModel",
         "Qwen3MoeHybridTransformerModel",
         "Qwen4ExpTransformerModel",
         "TransformerModel",
+        "VulkanInkling2TransformerModel",
         "VulkanQwen3HybridDenseTransformerModel",
         "VulkanQwen3MoeHybridTransformerModel",
         "VulkanTransformerModel",
@@ -129,6 +139,33 @@ public sealed class LoraNeverSilentlyDroppedTests
         _output.WriteLine($"{names.Count} concrete IModel types in {string.Join(", ", ShippedAssemblies().Select(a => a.GetName().Name))}");
     }
 
+    /// <summary>
+    /// #2215: every Vulkan LoRA host (a <c>DotLLM.Vulkan</c> model that claims <see cref="IModel.SupportsRuntimeLora"/>) declares its admitted site names and its uploader
+    /// contract, and every admitted name is staged or declared handled elsewhere, never skipped by the uploader. A new Vulkan host without the declaration fails here.
+    /// </summary>
+    [Fact]
+    public void EveryVulkanLoraHost_DeclaresItsSiteContract_AndNoAdmittedSiteIsSkipped()
+    {
+        // Enumeration relies on SupportsRuntimeLora answering on an UNINITIALISED instance (RuntimeHelpers.GetUninitializedObject: no constructor ran, fields are default).
+        // Hosts answer the class-level capability there (VulkanTransformerModel: Config is null -> true). A getter that throws on default fields is treated as CLAIMING
+        // (#2219), so a host cannot fall out of this check by crashing in it.
+        static bool Claims(Type t) { try { return Uninitialized(t).SupportsRuntimeLora; } catch (Exception) { return true; } }
+        var hosts = ConcreteModels().Where(t => t.Assembly == typeof(VulkanLoraAdapter).Assembly && Claims(t)).ToList();
+        Assert.True(hosts.Count >= 3, $"only {hosts.Count} Vulkan LoRA hosts enumerated");
+        var failures = new List<string>();
+        foreach (var t in hosts)
+        {
+            try
+            {
+                var bad = DotLLM.Tests.Unit.Models.Lora.VulkanLoraSiteContractTests.Violations(t);
+                if (bad.Count > 0) failures.Add($"{t.Name}: {string.Join(", ", bad)}");
+                _output.WriteLine($"{t.Name}: site contract OK");
+            }
+            catch (Exception ex) when (ex is Xunit.Sdk.XunitException) { failures.Add(ex.Message); }
+        }
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+    }
+
     [Fact]
     public void TheApplierSet_IsExactlyTheDocumentedOne()
     {
@@ -163,8 +200,8 @@ public sealed class LoraNeverSilentlyDroppedTests
     }
 
     /// <summary>
-    /// The qwen35moe models (CPU and CUDA) apply routed-expert, GDN, attention and shared-expert LoRA (#2121); an adapter with any target that has no hook (the router, the
-    /// shared-expert gate vector, a bare dense FFN name) is refused WHOLE before any compute, naming every such site, through every adapter-carrying overload.
+    /// The qwen35moe models (CPU and CUDA) apply routed-expert, GDN, attention and shared-expert LoRA (#2121); an adapter with any target that has no hook (a bare dense FFN name,
+    /// an unknown projection; the router and shared-expert gate vector have hooks since #2131) is refused WHOLE before any compute, naming every such site, through every adapter-carrying overload.
     /// </summary>
     [Theory]
     [InlineData(typeof(Qwen3MoeHybridTransformerModel))]
@@ -177,8 +214,9 @@ public sealed class LoraNeverSilentlyDroppedTests
         nint a = DotLLM.Core.Lora.LoraAdapter.AllocAligned(4), b = DotLLM.Core.Lora.LoraAdapter.AllocAligned(4);
         adapter.AddLayerWeights(0, "mlp.experts.0.gate_proj", new LoraLayerWeights(a, b, 4, 4));
         adapter.AddLayerWeights(0, "q_proj", new LoraLayerWeights(a, b, 4, 4));   // hooked: not blamed
-        adapter.AddLayerWeights(1, "mlp.gate", new LoraLayerWeights(a, b, 4, 4));
-        adapter.AddLayerWeights(2, "mlp.shared_expert_gate", new LoraLayerWeights(a, b, 4, 4));
+        adapter.AddLayerWeights(1, "mlp.gate", new LoraLayerWeights(a, b, 4, 4));   // hooked (#2131): not blamed
+        adapter.AddLayerWeights(2, "mlp.shared_expert_gate", new LoraLayerWeights(a, b, 4, 4));   // hooked (#2131): not blamed
+        adapter.AddLayerWeights(2, "ssm_alpha_proj", new LoraLayerWeights(a, b, 4, 4));
         adapter.AddLayerWeights(3, "gate_proj", new LoraLayerWeights(a, b, 4, 4));
         foreach (var call in new Func<ITensor>[]
         {
@@ -187,9 +225,10 @@ public sealed class LoraNeverSilentlyDroppedTests
         })
         {
             var ex = Assert.Throws<LoraNotSupportedException>(() => call());
-            Assert.Contains("layer 1 'mlp.gate'", ex.Message);
-            Assert.Contains("layer 2 'mlp.shared_expert_gate'", ex.Message);
+            Assert.Contains("layer 2 'ssm_alpha_proj'", ex.Message);
             Assert.Contains("layer 3 'gate_proj'", ex.Message);
+            Assert.DoesNotContain("'mlp.gate'", ex.Message);   // the routing sites have a hook
+            Assert.DoesNotContain("'mlp.shared_expert_gate'", ex.Message);
             Assert.DoesNotContain("mlp.experts.0.gate_proj'", ex.Message);   // the supported sites are not blamed
             Assert.DoesNotContain("layer 0 'q_proj'", ex.Message);
         }
@@ -223,6 +262,19 @@ public sealed class LoraNeverSilentlyDroppedTests
             arr.SetValue(RuntimeHelpers.GetUninitializedObject(elem), ml);
             SetField(w, "<MoeLayers>k__BackingField", arr);
         }
+        if (f32DenseForward)
+        {
+            // Two layers whose seven projections are all 4 (input) x 4 (output), so SiteAdapter's 4x4 factors match; Layers is a struct array.
+            var lType = wType.GetProperty("Layers")!.PropertyType.GetElementType()!;
+            var arr = Array.CreateInstance(lType, 2);
+            for (int i = 0; i < 2; i++)
+            {
+                object l = Activator.CreateInstance(lType)!;
+                foreach (var f in lType.GetFields().Where(f => f.FieldType == typeof(int))) f.SetValue(l, 4);
+                arr.SetValue(l, i);
+            }
+            SetField(w, "<Layers>k__BackingField", arr);
+        }
         SetField(model, "_weights", w);
         SetField(model, "_isGemmaFamily", f32DenseForward);
         return model;
@@ -254,21 +306,35 @@ public sealed class LoraNeverSilentlyDroppedTests
 
         var mla = UninitCuda(mla: true);
         mla.RequireAdapterAcceptable(SiteAdapter((0, "gate_proj")));   // MLA models' dense FFN is adapted
-        var mlaEx = Assert.Throws<LoraNotSupportedException>(() => mla.RequireAdapterAcceptable(SiteAdapter((0, "q_proj"), (0, "gate_proj"))));
-        Assert.Contains("layer 0 'q_proj'", mlaEx.Message);
+        var mlaEx = Assert.Throws<LoraNotSupportedException>(() => mla.RequireAdapterAcceptable(SiteAdapter((0, "k_proj"), (0, "gate_proj"))));   // MLA has no separate k / v projection (#2143: q / o / kv_a / kv_b are applied, per-site shape-checked in CudaTransformerMlaLoraTests)
+        Assert.Contains("layer 0 'k_proj'", mlaEx.Message);
         Assert.DoesNotContain("layer 0 'gate_proj'", mlaEx.Message);
     }
 
-    /// <summary>The F32 dense forward (Gemma family, non-foldable Granite, OLMo 2, SmolLM3) has no LoRA hook at all: the model reports no support and refuses any adapter.</summary>
+    /// <summary>
+    /// The F32 dense forward (Gemma family, non-foldable Granite, OLMo 2, SmolLM3) applies q/k/v/o and gate/up/down (#2160): the model reports support and accepts those sites on every layer;
+    /// a projection with no hook, a layer outside the model, a region-scoped entry and a factor of the wrong shape are each refused by name.
+    /// </summary>
     [Fact]
-    public void CudaDenseHost_F32DenseForward_RefusesEveryAdapter()
+    public void CudaDenseHost_F32DenseForward_AppliesTheSevenSites_AndRefusesTheRest()
     {
         var m = UninitCuda(f32DenseForward: true);
-        Assert.False(m.SupportsRuntimeLora);
-        var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(SiteAdapter((0, "q_proj"))));
-        Assert.Contains("Gemma family", ex.Message);
-        Assert.Contains("OLMo 2", ex.Message);
-        Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(m, SiteAdapter((0, "q_proj"))));
+        Assert.True(m.SupportsRuntimeLora);
+        m.RequireAdapterAcceptable(SiteAdapter((0, "q_proj"), (1, "k_proj"), (0, "v_proj"), (1, "o_proj"), (0, "gate_proj"), (1, "up_proj"), (0, "down_proj")));
+        LoraAdmission.EnsureSupported(m, SiteAdapter((1, "down_proj")));
+
+        var ex = Assert.Throws<LoraNotSupportedException>(() => UninitCuda(f32DenseForward: true)
+            .RequireAdapterAcceptable(SiteAdapter((0, "q_proj"), (2, "k_proj"), (1, "mlp.experts.0.gate_proj"))));
+        Assert.Contains("layer 2 'k_proj'", ex.Message);
+        Assert.Contains("layer 1 'mlp.experts.0.gate_proj'", ex.Message);
+        Assert.DoesNotContain("layer 0 'q_proj'", ex.Message);
+
+        var wrongShape = new DotLLM.Core.Lora.LoraAdapter("shape", rank: 1, alpha: 1f, targetModules: ["x"]);
+        nint f = DotLLM.Core.Lora.LoraAdapter.AllocAligned(8);
+        wrongShape.AddLayerWeights(0, "q_proj", new LoraLayerWeights(f, f, 4, 8));
+        var shapeEx = Assert.Throws<LoraNotSupportedException>(() => UninitCuda(f32DenseForward: true).RequireAdapterAcceptable(wrongShape));
+        Assert.Contains("layer 0 'q_proj'", shapeEx.Message);
+        Assert.Contains("differs from the base projection", shapeEx.Message);
     }
 
     /// <summary>Vulkan dense host (#2108 review B2): Gemma 4 / DiffusionGemma recorders have no LoRA hook, so they refuse; Gemma 1-3 and every other layout apply.</summary>
@@ -325,6 +391,8 @@ public sealed class LoraNeverSilentlyDroppedTests
         SetField(model, "_mlaAbsorbed", absorbed);
         var kType = typeof(DotLLM.Vulkan.VulkanTransformerModel).GetField("_moeIndexedLoraDelta", BindingFlags.Instance | BindingFlags.NonPublic)!.FieldType;
         SetField(model, "_moeIndexedLoraDelta", RuntimeHelpers.GetUninitializedObject(kType));
+        var headType = typeof(DotLLM.Vulkan.VulkanTransformerModel).GetField("_mlaLoraHead", BindingFlags.Instance | BindingFlags.NonPublic)!.FieldType;
+        SetField(model, "_mlaLoraHead", RuntimeHelpers.GetUninitializedObject(headType));
         SetField(model, "<Config>k__BackingField", new ModelConfig
         {
             Architecture = DotLLM.Core.Configuration.Architecture.Llama, VocabSize = 8, HiddenSize = VkH, NumLayers = layers.Length, IntermediateSize = VkH,
@@ -348,7 +416,7 @@ public sealed class LoraNeverSilentlyDroppedTests
     public void VulkanDenseHost_MoeLayer_AcceptsExpertsOnly_AndRefusesSharedExpertAndDenseFfnNames()
     {
         var m = VulkanWithLayers(absorbed: false, ("dense", 0), ("moe", 2));
-        m.RequireAdapterAcceptable(VkAdapter((0, "q_proj", VkH, VkH), (0, "gate_proj", VkH, VkH), (1, "o_proj", VkH, VkH),
+        m.RequireAdapterAcceptable(VkAdapter((0, "q_proj", VkH, VkH), (0, "gate_proj", VkH, VkH), (1, "o_proj", 4, VkH),
             (1, "mlp.experts.1.gate_proj", VkH, VkI), (1, "mlp.experts.0.down_proj", VkI, VkH)));
         var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(VkAdapter(
             (0, "q_proj", VkH, VkH),
@@ -364,24 +432,61 @@ public sealed class LoraNeverSilentlyDroppedTests
     }
 
     /// <summary>
-    /// Vulkan MLA layers: q_a / q_b / o (and kv_b on the expanded path) are applied; <c>kv_a_proj_with_mqa</c> is uploaded but has no hook (the CPU applies it), so it is
-    /// refused by name; on the absorbed path kv_b is never materialised, so it is refused at ADMISSION (it used to throw mid-forward).
+    /// Vulkan MLA layers (#2158): q_a / q_b / o, <c>kv_a_proj_with_mqa</c> (expanded split path and absorbed fused path) and <c>kv_b_proj</c> (expanded, and absorbed through
+    /// the absorbed product's inputs / outputs) are applied; a name with no site (q_proj on a factorised-Q layer, k_proj) is still refused by name, and so is a factor shape
+    /// that differs from the base projection, all at ADMISSION.
     /// </summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void VulkanDenseHost_MlaLayer_RefusesKvAProjAndAbsorbedKvB_AtAdmission(bool absorbed)
+    public void VulkanDenseHost_MlaLayer_AppliesKvAAndKvB_RefusesSitelessNamesAndWrongShapes_AtAdmission(bool absorbed)
     {
         var m = VulkanWithLayers(absorbed, ("mla", 4));
-        m.RequireAdapterAcceptable(VkAdapter((0, "q_a_proj", VkH, 4), (0, "q_b_proj", 4, VkH), (0, "o_proj", VkH, VkH)));
-        if (!absorbed) m.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH)));
+        m.RequireAdapterAcceptable(VkAdapter((0, "q_a_proj", VkH, 4), (0, "q_b_proj", 4, VkH), (0, "o_proj", 4, VkH),
+            (0, "kv_a_proj_with_mqa", VkH, 10), (0, "kv_b_proj", 6, VkH)));
         var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(VkAdapter(
-            (0, "kv_a_proj_with_mqa", VkH, 10), (0, "q_proj", VkH, VkH), (0, "k_proj", VkH, VkH), (0, "kv_b_proj", 6, VkH))));
+            (0, "kv_a_proj_with_mqa", VkH, 9), (0, "q_proj", VkH, VkH), (0, "k_proj", VkH, VkH), (0, "kv_b_proj", 5, VkH))));
         Assert.Contains("layer 0 'kv_a_proj_with_mqa'", ex.Message);
         Assert.Contains("layer 0 'q_proj'", ex.Message);
         Assert.Contains("layer 0 'k_proj'", ex.Message);
-        Assert.Equal(absorbed, ex.Message.Contains("layer 0 'kv_b_proj'"));
-        Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(m, VkAdapter((0, "kv_a_proj_with_mqa", VkH, 10))));
+        Assert.Contains("layer 0 'kv_b_proj'", ex.Message);   // a wrong kv_b shape is refused on the expanded and the absorbed path alike (#2158)
+        Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(m, VkAdapter((0, "kv_a_proj_with_mqa", VkH, 9))));
+        // A build without the head kernel refuses the sites that need it instead of dropping them.
+        SetField(m, "_mlaLoraHead", null);
+        if (absorbed) m.RequireAdapterAcceptable(VkAdapter((0, "kv_a_proj_with_mqa", VkH, 10)));   // the fused absorbed kv_a uses the generic delta kernel
+        else Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(VkAdapter((0, "kv_a_proj_with_mqa", VkH, 10))));
+        if (absorbed) Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH))));
+    }
+
+    /// <summary>
+    /// #2221: the absorbed MLA kv_b chains read <c>DOTLLM_LORA_TMP</c> (BF16 / F32 intermediate). An invalid value fails at ADMISSION with the shared parser's
+    /// <see cref="ArgumentException"/> (not mid-forward, not per layer), is parsed once, and a host that does not take the absorbed path is unaffected.
+    /// </summary>
+    [Fact]
+    public void VulkanDenseHost_AbsorbedMla_InvalidLoraTmpEnv_FailsAtAdmission()
+    {
+        const string Var = "DOTLLM_LORA_TMP";
+        string? prev = Environment.GetEnvironmentVariable(Var);
+        try
+        {
+            var absorbed = VulkanWithLayers(absorbed: true, ("mla", 4));
+            var expanded = VulkanWithLayers(absorbed: false, ("mla", 4));
+            Environment.SetEnvironmentVariable(Var, "fp32");
+            DotLLM.Vulkan.VulkanTransformerModel.ResetMlaLoraTmpEnvCache();
+            var ex = Assert.Throws<ArgumentException>(() => absorbed.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH))));
+            Assert.Contains(Var, ex.Message);
+            expanded.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH)));   // the expanded path never reads the variable
+            Environment.SetEnvironmentVariable(Var, "f32");
+            DotLLM.Vulkan.VulkanTransformerModel.ResetMlaLoraTmpEnvCache();
+            absorbed.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH)));
+            Environment.SetEnvironmentVariable(Var, "fp32");   // parsed once: the cached valid value stands until reset
+            absorbed.RequireAdapterAcceptable(VkAdapter((0, "kv_b_proj", 6, VkH)));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(Var, prev);
+            DotLLM.Vulkan.VulkanTransformerModel.ResetMlaLoraTmpEnvCache();
+        }
     }
 
     /// <summary>An adapter that cannot list its sites cannot be checked against MLA / MoE layers, so it is refused rather than risk dropping entries.</summary>

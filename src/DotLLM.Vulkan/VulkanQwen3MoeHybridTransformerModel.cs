@@ -1026,9 +1026,14 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
         // #2121: every request carries its own adapter (this host loops the requests, there is no stacked batch): admit all of them before anything runs,
         // so a refusal never leaves earlier requests' recurrent state advanced.
+        bool anyAdapter = false;
         for (int i = 0; i < requests.Count; i++)
             if (requests[i].Adapter is { } requestAdapter)
+            {
                 RequireAdapterAcceptable(requestAdapter);
+                anyAdapter = true;
+            }
+        if (anyAdapter) AdmitBatchLoraUploads(requests);   // #2131 review: device memory too, before any request runs
 
         // Multi-seq dispatch without per-seq GDN state would silently corrupt the
         // model-owned recurrent state across sequences. Detect this misuse before
@@ -1625,6 +1630,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             seqLen * hiddenSize);
     }
 
+    /// <summary>Test seam (#2131): called after each GPU-placed MoE layer's submission (not the fused single-token layer) with the layer and the selected expert ids <c>[seqLen * topK]</c>; null (default) = off.</summary>
+    internal Action<int, int[]>? RoutingTap { get; set; }
+
     /// <summary>
     /// Runs one GPU-placed layer's MoE FFN: the existing resident/streaming
     /// indexed-matmul path, unchanged from pre-#370 behaviour.
@@ -1692,6 +1700,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             seqLen * hiddenSize);
         KernelSupport.ComputeToHostBarrier(cmdBuf);
         _submit.SubmitAndWait();
+        if (RoutingTap is { } tap)   // test seam (#2131): the experts this layer selected, per (token, slot); one null check when off
+        {
+            var picked = new int[seqLen * moeBuf.NumExpertsPerTok];
+            _device.Download(_state.MoeTopkIndices!, System.Runtime.InteropServices.MemoryMarshal.Cast<int, float>(picked.AsSpan()));
+            tap(layer, picked);
+        }
 
         // In streaming mode, free this layer's transient banks before
         // moving to the next layer. In resident mode the bundle is kept
@@ -1956,9 +1970,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// pair — against the same raw-quant-view weight pointers — that the
     /// pure-CPU <c>Qwen3MoeHybridTransformerModel.ForwardMoeBody</c> uses, so
     /// output is bit-identical to running the whole model on CPU for this
-    /// layer. LoRA is not threaded through here — Vulkan-side LoRA is a
-    /// separate delta system; CPU-placed layers under an active LoRA
-    /// adapter are a known v1 gap (#370 ledger).
+    /// layer. With <paramref name="adapter"/> the routed experts, the shared
+    /// expert, the router and the shared-expert gate vector take the runtime
+    /// LoRA delta through the same CPU kernels (#2121, #2131); null = base.
     /// </summary>
     private static unsafe void RunMoeLayerOnCpu(MoeLayerWeights moe, int seqLen, int hiddenSize, Span<float> normOut, float blockCoresetTopP = 0f,
         ILoraAdapter? adapter = null, int adapterLayer = -1)
@@ -1990,7 +2004,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 hiddenSize: hiddenSize,
                 seqLen: seqLen,
                 normTopKProb: moe.NormTopKProb,
-                blockCoresetTopP: blockCoresetTopP);
+                blockCoresetTopP: blockCoresetTopP,
+                loraAdapter: adapter, loraLayer: adapterLayer, routerLora: adapter is not null);   // #2131: router LoRA on a CPU-placed layer
 
             ReadOnlySpan<float> sharedGateSpan = moe.SharedExpertGate is not null
                 ? moe.SharedExpertGate.AsSpan()
@@ -2528,6 +2543,10 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             outputDim: numE, inputDim: hidden, seqLen: seqLen);
         OvPoint(cmdBuf);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        // #2131: router LoRA, llama.cpp placement: the delta joins the raw logits BEFORE the top-k (an adapter can change the selected experts).
+        // Also the LFM2-MoE router hook (#2210): the delta lands before the selection bias + sigmoid top-k as well (one hook for both hosts; it used to be applied twice).
+        if (_currentLora is not null && LoraMut != LoraMutantVk.RouterAfterTopk)
+            ApplyLoraVk(cmdBuf, _loraLayer, Qwen3MoeHybridLora.RouterSite, _state.NormOutput, _state.MoeRouterLogits, seqLen, hidden, numE);
         MoeStage("router");
 
         // 1b. Clover block expert coreset (preview forwards only, #1828): mask the router logits before the top-k.
@@ -2551,6 +2570,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             seqLen: seqLen, numExperts: numE, k: topK, normTopKProb: moeW.NormTopKProb);
         OvPoint(cmdBuf);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        if (_currentLora is not null && LoraMut == LoraMutantVk.RouterAfterTopk)   // mutant: the delta lands after the selection was made
+            ApplyLoraVk(cmdBuf, _loraLayer, Qwen3MoeHybridLora.RouterSite, _state.NormOutput, _state.MoeRouterLogits, seqLen, hidden, numE);
         MoeStage("topk");
         // #939 expert tiering: the host makes the selected experts resident (ends this command buffer, loads misses, reopens one) and rewrites the ids
         // as slot numbers; the expert kernels below then bound-check against the SLOT count. Null tier (resident, the default) records nothing extra.
@@ -3125,7 +3146,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
         if (moeW.SharedExpertGate is not null)
         {
-            if (seqLen > 1 && (hidden & 3) == 0 && _kernels.MoeSharedGateAdd is { } fusedGate)
+            // #2131: the fused gate-logit + sigmoid + add cannot take a delta; while the adapter targets the gate vector of this layer the decomposed path runs (logit GEMV, delta, sigmoid-gated add).
+            bool gateVectorLora = _currentLora?.Has(LoraMut == LoraMutantVk.WrongLayer ? _loraLayer ^ 1 : _loraLayer, Qwen3MoeHybridLora.SharedGateVectorSite) == true && _currentLora.Scale != 0f;   // #2219: a non-counting probe (the apply below is the read); zero scale keeps the fused path; honours the WrongLayer mutant like ApplyLoraVk
+            if (seqLen > 1 && (hidden & 3) == 0 && !gateVectorLora && _kernels.MoeSharedGateAdd is { } fusedGate)
             {
                 // Issue #693: gate logit (a 1 x hidden dot per token) + sigmoid + gated add in ONE pass. The M = 1 F32 GEMM below launched a
                 // 64-workgroup grid (~0.5 ms/layer at 2048 tokens) and the scalar gated add another ~1 ms/layer.
@@ -3140,6 +3163,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 _state.MoeSharedInput, _state.MoeSharedGateLogits,
                 outputDim: 1, inputDim: hidden, seqLen: seqLen);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            if (gateVectorLora && LoraMut != LoraMutantVk.SkipGateVectorApply)
+                ApplyLoraVk(cmdBuf, _loraLayer, Qwen3MoeHybridLora.SharedGateVectorSite, _state.MoeSharedInput, _state.MoeSharedGateLogits, seqLen, hidden, 1);   // before the sigmoid
         MoeStage("shx_gatelogit");
 
             _kernels.MoeSigmoidGatedAdd.Record(cmdBuf,

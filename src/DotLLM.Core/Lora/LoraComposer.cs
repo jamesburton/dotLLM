@@ -36,8 +36,8 @@ public static unsafe class LoraComposer
     /// is consumed; all adapters are expected to be compatible with this config.
     /// </param>
     /// <param name="maxRank">
-    /// Maximum allowed composite rank. Mirrors <c>CudaForwardState.MaxLoraRank</c> (default 256).
-    /// Throws <see cref="NotSupportedException"/> if the sum exceeds this cap.
+    /// Optional upper bound on the composite rank; default none (#2143: no device has a rank cap any more).
+    /// Throws <see cref="NotSupportedException"/> if the sum exceeds it.
     /// </param>
     /// <returns>
     /// A new <see cref="LoraAdapter"/> that is owned by the caller and must be disposed.
@@ -54,7 +54,7 @@ public static unsafe class LoraComposer
     public static LoraAdapter Compose(
         IReadOnlyList<(ILoraAdapter adapter, float weight)> stack,
         ModelConfig cfg,
-        int maxRank = 256)
+        int maxRank = int.MaxValue)
     {
         ArgumentNullException.ThrowIfNull(stack);
         ArgumentNullException.ThrowIfNull(cfg);
@@ -63,7 +63,11 @@ public static unsafe class LoraComposer
 
         int totalRank = 0;
         foreach (var (a, _) in stack)
+        {
+            // DoRA is not additive (g = m / ||W0 + sBA|| depends on the adapter's own delta), so rank-concatenation would drop the magnitude.
+            LoraDora.RequireNone(a, "adapter stacking (LoraComposer rank-concatenation)");
             totalRank += a.Rank;
+        }
 
         if (totalRank > maxRank)
             throw new NotSupportedException(

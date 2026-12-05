@@ -31,9 +31,41 @@ public static unsafe class GgufLoraAdapterLoader
     public static LoraAdapter LoadAny(string name, string path, ModelConfig? baseConfig)
         => IsGgufAdapterPath(path) ? Load(name, path, baseConfig) : PeftAdapterLoader.LoadFromDirectory(name, path, baseConfig);
 
-    /// <summary>GGUF site name (<c>attn_output</c>) to the projection name the runtime models use (<c>o_proj</c>); null when not a projection site.</summary>
-    internal static string? MapSite(string site) => site switch
+    /// <summary>
+    /// Maps a llama.cpp LoRA site name to the runtime site, by model family: Inkling 2 (#2143) has its own site names, and <c>attn_gate</c> there is the attention OUTPUT gate (<c>gate_attn</c>), not the Qwen3.5 GDN
+    /// <c>in_proj_z</c> the generic map assigns it. llama.cpp names (<c>inkling2.cpp</c>): attn_q/k/v/output, attn_gate, attn_sink_proj, attn_rel, attn_k_conv_proj / attn_v_conv_proj, ffn_gate_inp,
+    /// loop_{q,k,v,ffn}_ctrl_{down,gain,forget}.
+    /// </summary>
+    internal static string? MapSite(string site, string? adapterArchitecture = null)
     {
+        if (adapterArchitecture is "inkling2" or "inkling2_loop")
+        {
+            switch (site)
+            {
+                case "attn_q": return "q_proj";
+                case "attn_k": return "k_proj";
+                case "attn_v": return "v_proj";
+                case "attn_output": return "o_proj";
+                case "attn_gate": return "gate_attn";
+                case "attn_sink_proj": return "attn_sink_proj";
+                case "attn_rel": return "rel_proj";
+                case "attn_k_conv_proj": return "k_conv_proj";
+                case "attn_v_conv_proj": return "v_conv_proj";
+                case "ffn_gate_inp": return "mlp.gate";
+            }
+            if (site.Split('_') is ["loop", var kind and ("q" or "k" or "v" or "ffn"), "ctrl", var mat and ("down" or "gain" or "forget")])
+                return $"controllers.{kind switch { "q" => "attn", "ffn" => "mlp", _ => kind }}.{mat}_weight";
+            return null;
+        }
+        return MapGeneric(site, adapterArchitecture);
+    }
+
+    private static string? MapGeneric(string site, string? adapterArchitecture) => site switch
+    {
+        // LFM2 / LFM2-MoE / LFM3 (#2167): the short-conv projections, and LFM3's per-head attention gate (distinct from the Qwen3.5 attn_gate = GDN in_proj_z).
+        "shortconv.in_proj" => "in_proj",
+        "shortconv.out_proj" => "out_proj",
+        "attn_gate" when adapterArchitecture == "lfm3" => "attn_gate",
         "attn_q" => "q_proj",
         "attn_k" => "k_proj",
         "attn_v" => "v_proj",
@@ -46,8 +78,20 @@ public static unsafe class GgufLoraAdapterLoader
         "ffn_gate" => "gate_proj",
         "ffn_up" => "up_proj",
         "ffn_down" => "down_proj",
+        // MoE (llama-arch.cpp tensor names; the LFM2-MoE router and routed experts use the same names, #2210): router, shared-expert gate vector, shared expert, and the STACKED routed experts (expanded per expert at load).
+        "ffn_gate_inp" => Qwen3MoeHybridLora.RouterSite,
+        "ffn_gate_inp_shexp" => Qwen3MoeHybridLora.SharedGateVectorSite,
+        "ffn_gate_shexp" => Qwen3MoeHybridLora.SharedGateProj,
+        "ffn_up_shexp" => Qwen3MoeHybridLora.SharedUpProj,
+        "ffn_down_shexp" => Qwen3MoeHybridLora.SharedDownProj,
+        "ffn_gate_exps" => StackedExperts + "gate_proj",
+        "ffn_up_exps" => StackedExperts + "up_proj",
+        "ffn_down_exps" => StackedExperts + "down_proj",
         _ => null,
     };
+
+    /// <summary>Prefix of the pseudo site a stacked <c>ffn_{gate,up,down}_exps</c> tensor is keyed under before it is expanded into <c>mlp.experts.{j}.{kind}</c> entries.</summary>
+    private const string StackedExperts = "mlp.experts.*.";
 
     /// <summary>Loads the adapter GGUF at <paramref name="path"/>.</summary>
     /// <exception cref="NotSupportedException">The file is not a LoRA adapter, targets the vision tower or an unsupported tensor, or mixes ranks.</exception>
@@ -69,6 +113,12 @@ public static unsafe class GgufLoraAdapterLoader
         bool hasAlpha = md.TryGetValue("adapter.lora.alpha", out _) || md.TryGetValue("adapter.lora_alpha", out _);
         float alpha = md.TryGetValue("adapter.lora.alpha", out _) ? md.GetFloat32("adapter.lora.alpha") : md.GetFloat32OrDefault("adapter.lora_alpha", 0f);
 
+        // The adapter file names the architecture it was trained for (llama.cpp writes general.architecture); the server loads adapters with no base config, so this must not depend on one (#2167).
+        string adapterArch = md.GetStringOrDefault("general.architecture", "");
+        if (adapterArch.Length == 0 && baseConfig is not null) adapterArch = baseConfig.Architecture == DotLLM.Core.Configuration.Architecture.Lfm3 ? "lfm3" : "";
+        // Inkling 2 (#2143): a supplied base config wins over the adapter file's own architecture.
+        if (baseConfig is not null)
+            adapterArch = baseConfig.Architecture == DotLLM.Core.Configuration.Architecture.Inkling2 ? "inkling2" : adapterArch is "inkling2" or "inkling2_loop" ? "" : adapterArch;
         var pairs = new Dictionary<(int Layer, string Proj), (GgufTensorDescriptor A, GgufTensorDescriptor? B)>();
         var vision = new List<string>();
         var unsupported = new List<string>();
@@ -90,7 +140,7 @@ public static unsafe class GgufLoraAdapterLoader
             if (!stem.StartsWith("blk.", StringComparison.Ordinal)) { unsupported.Add(n); continue; }
             int dot = stem.IndexOf('.', 4);
             if (dot < 0 || !int.TryParse(stem.AsSpan(4, dot - 4), out int layer)) { unsupported.Add(n); continue; }
-            string? proj = MapSite(stem[(dot + 1)..]);
+            string? proj = MapSite(stem[(dot + 1)..], adapterArch);
             if (proj is null) { unsupported.Add(n); continue; }
             var key = (layer, proj);
             pairs.TryGetValue(key, out var cur);
@@ -110,6 +160,12 @@ public static unsafe class GgufLoraAdapterLoader
         {
             if (p.A.Name is null || p.B is null)
                 throw new InvalidDataException($"LoRA adapter '{path}': layer {key.Layer} '{key.Proj}' has only one of lora_a / lora_b.");
+            bool stacked = key.Proj.StartsWith(StackedExperts, StringComparison.Ordinal);
+            // A stacked expert tensor is torch.stack of the per-expert PEFT factors (convert_lora_to_gguf.py, dim 0): torch lora_a [E, r, in] / lora_b [E, out, r], i.e. ggml [in, r, E] / [r, out, E].
+            if (stacked && (p.A.Shape.Rank != 3 || p.B.Value.Shape.Rank != 3 || p.A.Shape[2] != p.B.Value.Shape[2]))
+                throw new InvalidDataException($"LoRA adapter '{path}': layer {key.Layer} '{key.Proj}' is a stacked expert tensor and needs 3-D lora_a [in, rank, experts] / lora_b [rank, out, experts] (got {p.A.Shape} / {p.B.Value.Shape}).");
+            if (!stacked && (p.A.Shape.Rank != 2 || p.B.Value.Shape.Rank != 2))
+                throw new InvalidDataException($"LoRA adapter '{path}': layer {key.Layer} '{key.Proj}' expects 2-D factors (got {p.A.Shape} / {p.B.Value.Shape}).");
             int r = p.A.Shape[1];
             if (p.B.Value.Shape[0] != r)
                 throw new InvalidDataException($"LoRA adapter '{path}': layer {key.Layer} '{key.Proj}' rank mismatch (lora_a {p.A.Shape}, lora_b {p.B.Value.Shape}).");
@@ -118,7 +174,7 @@ public static unsafe class GgufLoraAdapterLoader
         }
         if (!hasAlpha || alpha == 0f) alpha = rank;   // no alpha key, or alpha 0 -> scale 1 (as llama.cpp)
 
-        var targets = pairs.Keys.Select(k => k.Proj).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
+        var targets = pairs.Keys.Select(k => k.Proj.StartsWith(StackedExperts, StringComparison.Ordinal) ? "mlp.experts." + k.Proj[StackedExperts.Length..] : k.Proj).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
         var adapter = new LoraAdapter(name, rank, alpha, targets);
         try
         {
@@ -138,29 +194,42 @@ public static unsafe class GgufLoraAdapterLoader
                 if (narrow) dt = LoraWeightDType.F16;
                 int esz = dt == LoraWeightDType.F32 ? 4 : 2;
                 int inDim = aDesc.Shape[0], outDim = bDesc.Shape[1];
-                long aBytes = (long)inDim * rank * esz;      // dotLLM B [rank, in]
-                long bBytes = (long)outDim * rank * esz;     // dotLLM A [out, rank]
-                nint bH = (nint)NativeMemory.AlignedAlloc((nuint)aBytes, 64);
-                nint aH = (nint)NativeMemory.AlignedAlloc((nuint)bBytes, 64);
-                try
+                bool stacked = key.Proj.StartsWith(StackedExperts, StringComparison.Ordinal);
+                int count = stacked ? aDesc.Shape[2] : 1;
+                int siteRank = aDesc.Shape[1];   // the tensor's own rank (one rank per adapter today; sized per site so a per-site rank needs no change here)
+                long aElemsOne = (long)inDim * siteRank, bElemsOne = (long)outDim * siteRank;
+                for (int e = 0; e < count; e++)
                 {
-                    if (narrow)
+                    string proj = stacked ? $"mlp.experts.{e}.{key.Proj[StackedExperts.Length..]}" : key.Proj;
+                    long aBytes = aElemsOne * esz;      // dotLLM B [rank, in]
+                    long bBytes = bElemsOne * esz;      // dotLLM A [out, rank]
+                    nint bH = (nint)NativeMemory.AlignedAlloc((nuint)aBytes, 64);
+                    nint aH = (nint)NativeMemory.AlignedAlloc((nuint)bBytes, 64);
+                    try
                     {
-                        NarrowToF16((float*)file.TensorDataPointer(aDesc), (Half*)bH, (long)inDim * rank, path, key);
-                        NarrowToF16((float*)file.TensorDataPointer(bDesc), (Half*)aH, (long)outDim * rank, path, key);
+                        nint srcA = file.TensorDataPointer(aDesc), srcB = file.TensorDataPointer(bDesc);
+                        // expert e is the e-th contiguous slab of the stacked tensor (the source element size is that of the file, F32 unless it was F16/BF16).
+                        int srcEsz = dt == LoraWeightDType.F32 || narrow ? 4 : 2;
+                        srcA += (nint)(e * aElemsOne * srcEsz);
+                        srcB += (nint)(e * bElemsOne * srcEsz);
+                        if (narrow)
+                        {
+                            NarrowToF16((float*)srcA, (Half*)bH, aElemsOne, path, (key.Layer, proj));
+                            NarrowToF16((float*)srcB, (Half*)aH, bElemsOne, path, (key.Layer, proj));
+                        }
+                        else
+                        {
+                            Buffer.MemoryCopy((void*)srcA, (void*)bH, aBytes, aBytes);
+                            Buffer.MemoryCopy((void*)srcB, (void*)aH, bBytes, bBytes);
+                        }
+                        adapter.AddLayerWeights(key.Layer, proj, new LoraLayerWeights(aH, bH, inDim, outDim, dt));
                     }
-                    else
+                    catch
                     {
-                        Buffer.MemoryCopy((void*)file.TensorDataPointer(aDesc), (void*)bH, aBytes, aBytes);
-                        Buffer.MemoryCopy((void*)file.TensorDataPointer(bDesc), (void*)aH, bBytes, bBytes);
+                        NativeMemory.AlignedFree((void*)aH);
+                        NativeMemory.AlignedFree((void*)bH);
+                        throw;
                     }
-                    adapter.AddLayerWeights(key.Layer, key.Proj, new LoraLayerWeights(aH, bH, inDim, outDim, dt));
-                }
-                catch
-                {
-                    NativeMemory.AlignedFree((void*)aH);
-                    NativeMemory.AlignedFree((void*)bH);
-                    throw;
                 }
             }
         }

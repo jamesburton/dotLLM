@@ -67,6 +67,9 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     /// <inheritdoc/>
     public IReadOnlyList<string> TargetModules { get; }
 
+    /// <inheritdoc/>
+    public bool HasDora { get; private set; }
+
     /// <summary>
     /// Per-projection layer weights. Exposes the underlying dictionary as a
     /// read-only view for diagnostics; runtime lookups should use
@@ -114,6 +117,7 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
 
         lock (_lock)
         {
+            if (weights.HasMagnitude) HasDora = true;
             if (region == LoraRegion.Any)
             {
                 if (!_layers.TryAdd((layerIndex, projName), weights))
@@ -164,6 +168,16 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
         }
     }
 
+    /// <summary>Number of (layer, projection[, region]) entries; O(1), no allocation (hosts read it per forward to detect an adapter changed after admission).</summary>
+    public int EntryCount { get { lock (_lock) return _layers.Count + (_regionLayers?.Count ?? 0); } }
+
+    /// <summary>
+    /// Entry count of <paramref name="adapter"/>: O(1) for a <see cref="LoraAdapter"/> (or a <see cref="ScaledLoraAdapter"/> view of one), else the length of
+    /// <see cref="ILoraAdapter.EnumerateWeights"/> (-1 when it cannot be enumerated).
+    /// </summary>
+    public static int EntryCountOf(ILoraAdapter adapter)
+        => AsConcrete(adapter) is { } concrete ? concrete.EntryCount : adapter.EnumerateWeights()?.Count ?? -1;
+
     /// <summary>The concrete <see cref="LoraAdapter"/> behind <paramref name="adapter"/> (looking through <see cref="ScaledLoraAdapter"/> views), or null.</summary>
     public static LoraAdapter? AsConcrete(ILoraAdapter? adapter)
     {
@@ -192,13 +206,13 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
         return true;
     }
 
-    private static bool IsCompatibleEntry(int layer, string proj, LoraLayerWeights w, ModelConfig baseConfig)
+    internal static bool IsCompatibleEntry(int layer, string proj, LoraLayerWeights w, ModelConfig baseConfig, bool checkLayerBound = true)
     {
         {
             // The self-conditioning sentinel is not a real transformer layer index —
             // skip the layer-count bound check for it. Every other entry validates
             // against the real per-layer bound as before.
-            if (layer != SelfConditioningLayerIndex && (uint)layer >= (uint)baseConfig.NumLayers)
+            if (checkLayerBound && layer != SelfConditioningLayerIndex && (uint)layer >= (uint)baseConfig.NumLayers)
                 return false;
 
             // Gemma-4-family models have a PER-LAYER head dim / kv-head count: global
@@ -230,6 +244,36 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
             if (hybrid && !gdnLayer && proj == "q_proj")
                 return w.InputDim == baseConfig.HiddenSize && w.OutputDim == 2 * qOut;
 
+            // Liquid LFM2 / LFM2-MoE / LFM3 (#2167): the gated short-conv in_proj (fused B/C/X) / out_proj and LFM3's per-head attention gate.
+            if (baseConfig.Architecture is Configuration.Architecture.Lfm2Moe or Configuration.Architecture.Lfm3 && proj is "in_proj" or "out_proj" or "attn_gate" or "mlp.gate")
+            {
+                return proj switch
+                {
+                    "mlp.gate" => baseConfig.Architecture == Configuration.Architecture.Lfm2Moe && baseConfig.Moe is { } lm && w.InputDim == baseConfig.HiddenSize && w.OutputDim == lm.NumExperts,
+                    "in_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == 3 * baseConfig.HiddenSize,
+                    "out_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.HiddenSize,
+                    _ => baseConfig.Architecture == Configuration.Architecture.Lfm3 && w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.NumAttentionHeads,
+                };
+            }
+
+            // Qwen3.5 / 3.6 MoE hybrid FFN sites (#2143): shared expert, router, shared-expert gate vector.
+            if (baseConfig.Moe is { } moe)
+            {
+                int sharedInter = moe.SharedExpertIntermediateSize ?? 0;
+                switch (proj)
+                {
+                    case "mlp.shared_expert.gate_proj":
+                    case "mlp.shared_expert.up_proj":
+                        return sharedInter > 0 && w.InputDim == baseConfig.HiddenSize && w.OutputDim == sharedInter;
+                    case "mlp.shared_expert.down_proj":
+                        return sharedInter > 0 && w.InputDim == sharedInter && w.OutputDim == baseConfig.HiddenSize;
+                    case "mlp.gate":
+                        return w.InputDim == baseConfig.HiddenSize && w.OutputDim == moe.NumExperts;
+                    case "mlp.shared_expert_gate":
+                        return moe.HasSharedExpertGate && w.InputDim == baseConfig.HiddenSize && w.OutputDim == 1;
+                }
+            }
+
             // Validate the projection's input/output dimensions match the
             // base model's per-projection shape.
             switch (proj)
@@ -242,7 +286,11 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                     if (w.InputDim != baseConfig.HiddenSize || w.OutputDim != kvOut) return false;
                     break;
                 case "o_proj":
-                    if (w.InputDim != qOut || w.OutputDim != baseConfig.HiddenSize) return false;
+                    // The attention output feeding o_proj is heads * V head dim: an MLA model's v_head_dim (DeepSeek: 128 against a 192 Q/K head) and a distinct-value-head-dim model's V dim
+                    // (MiMo-V2: 128 against 192), not heads * the Q/K head dim. Checking qOut here refused every real MLA o_proj adapter (#2143).
+                    int attnOut = baseConfig.MlaConfig is { } oMla ? baseConfig.NumAttentionHeads * oMla.VHeadDim
+                        : baseConfig.HasDistinctValueHeadDim ? baseConfig.NumAttentionHeads * baseConfig.GetValueHeadDim() : qOut;
+                    if (w.InputDim != attnOut || w.OutputDim != baseConfig.HiddenSize) return false;
                     break;
                 case "gate_proj":
                 case "up_proj":
@@ -271,12 +319,47 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                         w.OutputDim != baseConfig.NumAttentionHeads * (kvBMla.QkNopeHeadDim + kvBMla.VHeadDim)) return false;
                     break;
                 default:
+                    if (TryValidateMoeRoutingSite(proj, w, baseConfig, out bool routingOk))
+                        return routingOk;
                     if (!TryValidatePerExpertMoeProjection(proj, w, baseConfig))
                         return false;
                     break;
             }
         }
         return true;
+    }
+
+    /// <summary>
+    /// The dense-MoE non-expert sites (#2143): the router <c>mlp.gate</c> (hidden -> numExperts), the shared-expert gate vector <c>mlp.shared_expert_gate</c> (hidden -> 1) and the single shared
+    /// expert's <c>mlp.shared_expert.{gate,up,down}_proj</c>. Returns false (not a routing site) for any other name; otherwise <paramref name="ok"/> says whether the factor shape fits the config.
+    /// Whether a given model APPLIES the site is that model's own admission decision (<c>RequireAdapterAcceptable</c>): this only checks the shape.
+    /// </summary>
+    private static bool TryValidateMoeRoutingSite(string proj, LoraLayerWeights w, ModelConfig cfg, out bool ok)
+    {
+        ok = false;
+        switch (proj)
+        {
+            case "mlp.gate":
+                ok = cfg.Moe is { } m && w.InputDim == cfg.HiddenSize && w.OutputDim == m.NumExperts;
+                return true;
+            case "mlp.shared_expert_gate":
+                ok = cfg.Moe is { HasSharedExpertGate: true } && w.InputDim == cfg.HiddenSize && w.OutputDim == 1;
+                return true;
+            case "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj":
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: > 0 } sg && w.InputDim == cfg.HiddenSize && w.OutputDim == sg.SharedExpertIntermediateSize;
+                return true;
+            case "mlp.shared_expert.down_proj":
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: > 0 } sd && w.InputDim == sd.SharedExpertIntermediateSize && w.OutputDim == cfg.HiddenSize;
+                return true;
+            case "mlp.shared_experts.gate_proj" or "mlp.shared_experts.up_proj":   // #2143: ONE fused site. Width = the config's SharedExpertIntermediateSize when that is already the fused TOTAL (HF / GGUF DeepSeek: one fused MLP) or n * sI when it is per expert (indexed shared experts); the LOADED layer decides which, in each model's admission / kernel shape check
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: > 0 } fg && w.InputDim == cfg.HiddenSize && (w.OutputDim == fg.SharedExpertIntermediateSize || w.OutputDim == fg.NumSharedExperts * fg.SharedExpertIntermediateSize);
+                return true;
+            case "mlp.shared_experts.down_proj":
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: > 0 } fd && (w.InputDim == fd.SharedExpertIntermediateSize || w.InputDim == fd.NumSharedExperts * fd.SharedExpertIntermediateSize) && w.OutputDim == cfg.HiddenSize;
+                return true;
+            default:
+                return false;
+        }
     }
 
     private static bool TryValidatePerExpertMoeProjection(
@@ -432,6 +515,7 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                 if (w.AHandle != 0) NativeMemory.AlignedFree((void*)w.AHandle);
                 if (w.BHandle != 0) NativeMemory.AlignedFree((void*)w.BHandle);
                 if (w.ATransposedHandle != 0) NativeMemory.AlignedFree((void*)w.ATransposedHandle);
+                if (w.MagnitudeHandle != 0) NativeMemory.AlignedFree((void*)w.MagnitudeHandle);
             }
             _layers.Clear();
 
@@ -442,6 +526,7 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                     if (w.AHandle != 0) NativeMemory.AlignedFree((void*)w.AHandle);
                     if (w.BHandle != 0) NativeMemory.AlignedFree((void*)w.BHandle);
                     if (w.ATransposedHandle != 0) NativeMemory.AlignedFree((void*)w.ATransposedHandle);
+                    if (w.MagnitudeHandle != 0) NativeMemory.AlignedFree((void*)w.MagnitudeHandle);
                 }
                 _regionLayers.Clear();
             }

@@ -1,5 +1,6 @@
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Engine.KvCache;
 using DotLLM.Models.Architectures;
@@ -221,8 +222,8 @@ public sealed unsafe class Qwen3MoeHybridNonExpertLoraTests
     }
 
     [Theory]
-    [InlineData("mlp.gate", 0, 32, 4)]                       // the router: no hook
-    [InlineData("mlp.shared_expert_gate", 0, 32, 1)]         // the sigmoid shared-expert gate vector: no hook
+    [InlineData("mlp.gate", 0, 32, 5)]                       // the router with a wrong width (#2131: hooked, shape-checked)
+    [InlineData("mlp.shared_expert_gate", 0, 32, 2)]         // the shared gate vector with a wrong width (#2131)
     [InlineData("gate_proj", 0, 32, 48)]                     // a bare dense FFN name: this architecture has no dense FFN
     [InlineData("ssm_alpha_proj", 0, 32, 3)]                 // an unknown name
     [InlineData("q_proj", 0, 32, 96)]                        // an attention site on a GDN layer
@@ -253,10 +254,10 @@ public sealed unsafe class Qwen3MoeHybridNonExpertLoraTests
         using var fx = Fx.Build(5);
         using var model = NewModel(fx);
         using var adapter = Fx.BuildAdapter("mixed", [(0, "in_proj_qkv"), (2, "q_proj")], 2, 4f);
-        var (i, o) = (Fx.Hidden, 4);
-        adapter.AddLayerWeights(1, "mlp.gate", new LoraLayerWeights(LoraAdapter.AllocAligned(o * 2L), LoraAdapter.AllocAligned(2L * i), i, o));
+        var (i, o) = (Fx.Hidden, 48);
+        adapter.AddLayerWeights(1, "gate_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(o * 2L), LoraAdapter.AllocAligned(2L * i), i, o));
         var ex = Assert.Throws<LoraNotSupportedException>(() => model.Forward(Tok, Pos, -1, null, adapter));
-        Assert.Contains("layer 1 'mlp.gate'", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("layer 1 'gate_proj'", ex.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("layer 0 'in_proj_qkv'", ex.Message, StringComparison.Ordinal);   // the supported sites are not blamed
     }
 
@@ -269,6 +270,68 @@ public sealed unsafe class Qwen3MoeHybridNonExpertLoraTests
         using var adapter = Fx.BuildAdapter("ok", Fx.AllSites(true), 2, 4f);
         LoraAdmission.EnsureSupported(model, adapter);
         model.RequireAdapterAcceptable(adapter);
+    }
+
+    /// <summary>
+    /// #2143: the packed <c>ForwardBatch</c> applies each request's OWN adapter. One batch of adapter A, adapter B, none, A again (each with its own KV cache and GDN state) on ONE model:
+    /// every row equals the single-request forward of that request on a fresh model, so no adapter leaks across requests and a base request in the middle of adapter requests is the base.
+    /// The adapters target different layers and kinds, so crossing A and B (or applying one to the base request) is visible in the logits.
+    /// </summary>
+    [Fact]
+    public void ForwardBatch_MixedAdapterAdapterNone_EachRequestGetsItsOwn_AndMatchesSingleRequestForward()
+    {
+        using var adapterA = Fx.BuildAdapter("a", Fx.AllSites(withExperts: true).Where(s => s.Layer < 2), rank: 2, alpha: 4f, seed: 11, amplitude: 0.1f);
+        using var adapterB = Fx.BuildAdapter("b", Fx.AllSites(withExperts: false).Where(s => s.Layer >= 2), rank: 3, alpha: 6f, seed: 23, amplitude: 0.1f);
+        float[] refA = Adapted(adapterA, withKv: true), refB = Adapted(adapterB, withKv: true), refNone = Base(withKv: true);
+        Assert.True(MaxDiff(refA, refNone) > EffectMin, "adapter A must act");
+        Assert.True(MaxDiff(refB, refNone) > EffectMin, "adapter B must act");
+        Assert.True(MaxDiff(refA, refB) > EffectMin, "A and B must be distinguishable");
+
+        using var fx = Fx.Build(5);
+        using var model = NewModel(fx);
+        ILoraAdapter?[] adapters = [adapterA, adapterB, null, adapterA];
+        float[][] expected = [refA, refB, refNone, refA];
+        var kvs = adapters.Select(_ => new SimpleKvCache(model.AttentionLayerCount, Fx.NumKvHeads, Fx.HeadDim, Fx.MaxSeqLen)).ToArray();
+        try
+        {
+            var reqs = adapters.Select((a, i) => new SequenceForwardRequest
+            {
+                TokenIds = Tok, Positions = Pos, KvCache = kvs[i], Adapter = a, GdnState = (IGdnState)model.CreateSequenceState()!,
+            }).ToArray();
+            var results = model.ForwardBatch(reqs, -1);
+            try
+            {
+                for (int i = 0; i < results.Count; i++)
+                    Assert.True(MaxDiff(Copy(results[i]), expected[i]) < ParityTol, $"request {i} did not get exactly its own adapter (maxDiff {MaxDiff(Copy(results[i]), expected[i])})");
+            }
+            finally { foreach (var r in results) r.Dispose(); }
+
+            // The adapter did not stick to the model: a plain Forward afterwards is the base run.
+            using var after = model.Forward(Tok, Pos, -1, null, (ILoraAdapter?)null);
+            Assert.True(MaxDiff(Copy(after), Base()) < ParityTol, "a request after the batch ran with a stale adapter");
+        }
+        finally { foreach (var k in kvs) k.Dispose(); }
+    }
+
+    /// <summary>An adapter the model cannot apply whole is refused before ANY request of the batch runs (no half-advanced state), and a base-only batch is unaffected.</summary>
+    [Fact]
+    public void ForwardBatch_RefusesAnUnappliableAdapter_BeforeAnyRequestRuns()
+    {
+        using var fx = Fx.Build(5);
+        using var model = NewModel(fx);
+        using var bad = Fx.BuildAdapter("bad", [(0, "in_proj_qkv")], 2, 4f);
+        // Refused by construction, not merely unimplemented today: q_proj is an attention-layer site and layer 0 is a Gated DeltaNet layer.
+        var (i, o) = (Fx.Hidden, 4);
+        bad.AddLayerWeights(0, "q_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(o * 2L), LoraAdapter.AllocAligned(2L * i), i, o));
+        using var kv0 = new SimpleKvCache(model.AttentionLayerCount, Fx.NumKvHeads, Fx.HeadDim, Fx.MaxSeqLen);
+        using var kv1 = new SimpleKvCache(model.AttentionLayerCount, Fx.NumKvHeads, Fx.HeadDim, Fx.MaxSeqLen);
+        var reqs = new[]
+        {
+            new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv0, GdnState = (IGdnState)model.CreateSequenceState()! },
+            new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv1, Adapter = bad, GdnState = (IGdnState)model.CreateSequenceState()! },
+        };
+        Assert.Throws<LoraNotSupportedException>(() => model.ForwardBatch(reqs, -1));
+        Assert.Equal(0, kv0.CurrentLength);   // the base request in front of the refused one never ran
     }
 
     /// <summary>The fixture is non-square at every site, so a swapped in/out dim is detectable (the check the shape refusals above rely on).</summary>

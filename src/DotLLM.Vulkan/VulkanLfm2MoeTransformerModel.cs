@@ -310,11 +310,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
                            IKvCache? kvCache, ILoraAdapter? adapter)
-    {
-        if (adapter is not null)
-            throw new NotSupportedException("VulkanLfm2MoeTransformerModel does not support LoRA adapters.");
-        return ForwardCore(tokenIds, positions, deviceId, kvCache, null);
-    }
+        => ForwardCore(tokenIds, positions, deviceId, kvCache, null, adapter);
 
     private VulkanLfm2ConvStateCache? ResolveState(ISsmState? s)
     {
@@ -352,15 +348,19 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
     public IReadOnlyList<ITensor> ForwardBatch(IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
     {
         ArgumentNullException.ThrowIfNull(requests);
+        // #2131 review: every adapter of the batch is admitted (sites, then the device memory its upload and the stage-1 tmp need) before ANY request runs, so a refusal never
+        // leaves earlier requests' conv state and KV advanced.
+        bool anyAdapter = false;
+        for (int i = 0; i < requests.Count; i++)
+            if (requests[i].Adapter is { } a) { RequireAdapterAcceptable(a); anyAdapter = true; }
+        if (anyAdapter) _host.AdmitBatchLoraUploads(requests, LoraSiteContract);
         var results = new ITensor[requests.Count];
         for (int i = 0; i < requests.Count; i++)
         {
             var r = requests[i];
-            if (r.Adapter is not null)
-                throw new NotSupportedException("VulkanLfm2MoeTransformerModel does not support LoRA adapters.");
             if (requests.Count > 1 && r.SsmState is null)
                 throw new ArgumentException($"ForwardBatch with {requests.Count} requests requires a per-seq SsmState; request[{i}] has none.");
-            results[i] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.SsmState);
+            results[i] = ForwardCore(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, ResolveState(r.SsmState), r.Adapter);
         }
         return results;
     }
@@ -447,7 +447,8 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
 
     // ── Forward ──────────────────────────────────────────────────────────────
 
-    private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, VulkanLfm2ConvStateCache? state)
+    private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, VulkanLfm2ConvStateCache? state,
+        ILoraAdapter? adapter = null)
     {
         int T = tokenIds.Length;
         if (T == 0 || T != positions.Length)
@@ -456,19 +457,35 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
             if ((uint)positions[i] >= (uint)Config.MaxSequenceLength)
                 throw new ArgumentOutOfRangeException(nameof(positions), $"Position {positions[i]} at index {i} exceeds max sequence length {Config.MaxSequenceLength}.");
 
+        // Whole-adapter admission before any state is touched (#2167): server 400 / CLI one line, never a half-applied forward.
+        if (adapter is not null) RequireAdapterAcceptable(adapter);
+        // #2131: a zero-scale adapter is exactly a no-adapter request (validated above, so one this model cannot run is still refused): nothing is uploaded or dispatched, and
+        // the conv state and KV it writes are the base model's, so they are bound to the base.
+        if (adapter is not null && LoraScale.IsZero(adapter)) adapter = null;
+        // The upload (and its device-memory admission) runs BEFORE the conv state is reset or bound: a refused upload leaves the state, its history and its owner as they were.
+        var prepared = adapter is null ? null : _host.PrepareLoraAdapter(adapter, T, LoraSiteContract);
+
         // #1786: an uncached forward on the model-owned conv state that starts at position 0 is a new sequence: drop the
         // previous prompt's short-conv history first (mirrors the CPU host). A caller-threaded state is never touched.
         if (kvCache is null && state is null && positions[0] == 0)
             ResetSequenceState();
+        var activeState = state ?? _defaultState;
+        BindLoraOwners(adapter, activeState, kvCache, continuing: positions[0] > 0);
+        var prevLora = _lora;
+        _lora = prepared;
         var prev = _activeState;
-        _activeState = state ?? _defaultState;
+        _activeState = activeState;
         try
         {
-            return Run(tokenIds, positions, deviceId, kvCache);
+            var logits = Run(tokenIds, positions, deviceId, kvCache);
+            CollectProbes();
+            return logits;
         }
         finally
         {
+            DropProbes();
             _activeState = prev;
+            _lora = prevLora;
         }
     }
 
@@ -494,7 +511,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
             resized = true;
         }
 
-        if (resized) _host.Q4InvalidateCaches();
+        if (resized) { _host.Q4InvalidateCaches(); _host.LfmInvalidateLoraCaches(); }   // a recycled scratch handle must not bind a stale delta descriptor set
         _host.Q4UploadPositions(positions);
 
         long hp0 = HostProfile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
@@ -523,11 +540,12 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
             Fb(cmd);
             cmd = Stage(cmd, "norm_in");
 
-            if (isConv) cmd = RecordConv(cmd, ld, _convOrdinal[layer], T);
+            if (isConv) cmd = RecordConv(cmd, ld, layer, _convOrdinal[layer], T);
             else cmd = RecordAttention(cmd, ld, layer, T, positions, kvCache);
 
             Fb(cmd);
             kern.Add.Record(cmd, st.Residual, st.NormOutput, st.HiddenState, T * H);
+            Probe(cmd, layer, "operator", st.HiddenState, (long)T * H);
             Fb(cmd);
             VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, st.HiddenState, st.Residual, 0, 0, hiddenBytes);
             Fb(cmd);
@@ -537,17 +555,18 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
 
             if (ld.Moe is { } moe)
             {
-                _host.LfmRecordMoe(cmd, moe, ld.FfnNorm, T);
+                _host.LfmRecordMoe(cmd, moe, ld.FfnNorm, T, layer, _lora);
                 cmd = submit.CommandBuffer;   // the host's split-submit stage profile re-begins the buffer
                 cmd = Stage(cmd, "moe_total");
             }
             else
             {
-                cmd = RecordDense(cmd, ld, T);
+                cmd = RecordDense(cmd, ld, layer, T);
             }
 
             Fb(cmd);
             kern.Add.Record(cmd, st.Residual, st.NormOutput, st.HiddenState, T * H);
+            Probe(cmd, layer, "ffn", st.HiddenState, (long)T * H);
             cmd = Stage(cmd, "res_add");
 
             // Windows TDR: a single submission must finish within ~2 s. A 512-token prefill of the whole stack does not, so a multi-row
@@ -647,7 +666,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
         return true;
     }
 
-    private nint RecordConv(nint cmd, LayerDev ld, int ordinal, int T)
+    private nint RecordConv(nint cmd, LayerDev ld, int layer, int ordinal, int T)
     {
         int H = Config.HiddenSize;
         var st = _host.Q4State;
@@ -656,6 +675,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
         var proj = _convProj!;            // [T, 3*H], independent of routing top-k
         var y = st.AttnOutput;            // [T, H]
         _host.Q4RecordMatmul(cmd, ld.InProj!, ld.InProjQt, st.NormOutput, proj, 3 * H, H, T);
+        LoraSite(cmd, layer, "in_proj", st.NormOutput, proj, T, H, 3 * H);   // the fused [B | C | X] output, before the gate / conv
         cmd = Stage(cmd, "conv_inproj");
         Fb(cmd);
         conv.Record(cmd, state, proj, ld.ConvW!, y, _lCache, H, T);
@@ -664,6 +684,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
         Fb(cmd);
         cmd = Stage(cmd, "conv_core");
         _host.Q4RecordMatmul(cmd, ld.OutProj!, ld.OutProjQt, y, st.NormOutput, H, H, T);
+        LoraSite(cmd, layer, "out_proj", y, st.NormOutput, T, H, H);   // takes the gated conv output as its input
         cmd = Stage(cmd, "conv_outproj");
         return cmd;
     }
@@ -679,6 +700,10 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
         _host.Q4RecordMatmul(cmd, ld.Q!, ld.QQt, st.NormOutput, st.Q, nh * hd, H, T);
         _host.Q4RecordMatmul(cmd, ld.K!, ld.KQt, st.NormOutput, st.K, nkv * hd, H, T);
         _host.Q4RecordMatmul(cmd, ld.V!, ld.VQt, st.NormOutput, st.V, nkv * hd, H, T);
+        // q / k / v deltas join before QK-norm and RoPE (the llama.cpp order: lora_mm on the projection output).
+        LoraSite(cmd, layer, "q_proj", st.NormOutput, st.Q, T, H, nh * hd);
+        LoraSite(cmd, layer, "k_proj", st.NormOutput, st.K, T, H, nkv * hd);
+        LoraSite(cmd, layer, "v_proj", st.NormOutput, st.V, T, H, nkv * hd);
         Fb(cmd);
         cmd = Stage(cmd, "attn_qkv");
         kern.RmsNorm.Record(cmd, st.Q, ld.QNorm!, st.Q, rowCount: T * nh, n: hd, eps: eps);
@@ -722,20 +747,24 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
         Fb(cmd);
         cmd = Stage(cmd, "attn_core");
         _host.Q4RecordMatmul(cmd, ld.O!, ld.OQt, st.AttnOutput, st.NormOutput, H, nh * hd, T);
+        LoraSite(cmd, layer, "o_proj", st.AttnOutput, st.NormOutput, T, nh * hd, H);
         cmd = Stage(cmd, "attn_oproj");
         return cmd;
     }
 
-    private nint RecordDense(nint cmd, LayerDev ld, int T)
+    private nint RecordDense(nint cmd, LayerDev ld, int layer, int T)
     {
         var st = _host.Q4State;
         int H = Config.HiddenSize, F = ld.GateOut;
         _host.Q4RecordMatmul(cmd, ld.Gate!, ld.GateQt, st.NormOutput, _denseGate!, F, H, T);
         _host.Q4RecordMatmul(cmd, ld.Up!, ld.UpQt, st.NormOutput, _denseUp!, F, H, T);
+        LoraSite(cmd, layer, "gate_proj", st.NormOutput, _denseGate!, T, H, F);   // gate / up deltas join before SwiGLU
+        LoraSite(cmd, layer, "up_proj", st.NormOutput, _denseUp!, T, H, F);
         Fb(cmd);
         _host.Q4Kernels.SwiGlu.Record(cmd, _denseGate!, _denseUp!, _denseGate!, n: T * F);
         Fb(cmd);
         _host.Q4RecordMatmul(cmd, ld.Down!, ld.DownQt, _denseGate!, st.NormOutput, H, F, T);
+        LoraSite(cmd, layer, "down_proj", _denseGate!, st.NormOutput, T, F, H);   // takes the SwiGLU output
         return Stage(cmd, "ffn_dense");
     }
 
@@ -752,6 +781,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
             l.Moe?.Dispose();
         }
         _denseGate?.Dispose(); _denseUp?.Dispose(); _convProj?.Dispose(); _multiRowLogits?.Dispose();
+        DisposeLoraTestState();
         _host.Dispose();
         foreach (nint p in _ownedHost) NativeMemory.AlignedFree((void*)p);
         _ownedHost.Clear();
