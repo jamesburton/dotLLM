@@ -742,6 +742,53 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
         Barrier();
     }
 
+    /// <summary>
+    /// #2239 V3b: the draft steps' LM head (the trunk's Q8_0 output matrix, 515 MiB on Qwen4-35B-A3B, ~2.45 ms of a ~3.3 ms draft step, bandwidth bound) can
+    /// read a re-quantised copy instead: <c>q4_k</c> / <c>q5_k</c> / <c>q6_k</c>. Drafts only: the verify rows keep the original matrix, so emitted tokens
+    /// are unchanged (greedy) or exactly distributed (sampled); only acceptance can move. Costs the copy's device bytes. Empty / <c>off</c> (default) = the
+    /// trunk's matrix. Env <c>DOTLLM_VK_Q4E_MTP_DRAFT_LMHEAD</c>.
+    /// </summary>
+    public static string DraftLmHeadMode { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_MTP_DRAFT_LMHEAD") ?? "";
+
+    private readonly Dictionary<QuantizationType, (VulkanDevice.Buffer W, QuantizationType Qt, long Bytes)> _draftLm = new();
+
+    /// <summary>Device bytes of the draft LM-head copies built so far (0 when none).</summary>
+    public long DraftLmHeadBytes => _draftLm.Values.Sum(v => v.Bytes);
+
+    /// <summary>The draft LM head for the current <see cref="DraftLmHeadMode"/> (built on first use), or null to use the trunk's.</summary>
+    private (VulkanDevice.Buffer W, QuantizationType Qt)? DraftLmHead()
+    {
+        string mode = DraftLmHeadMode.Trim().ToLowerInvariant();
+        QuantizationType? want = mode switch { "q4_k" => QuantizationType.Q4_K, "q5_k" => QuantizationType.Q5_K, "q6_k" => QuantizationType.Q6_K, _ => null };
+        if (want is null) return null;
+        if (_draftLm.TryGetValue(want.Value, out var have)) return (have.W, have.Qt);
+        var desc = _gguf.TensorsByName[Qwen4ExpTensors.Output];
+        int k = desc.Shape[0], m = desc.Shape[1];
+        if (k % 256 != 0) return null;
+        nint src = _gguf.TensorDataPointer(desc);
+        QuantizationType sq = desc.QuantizationType, dq = want.Value;
+        long srcRow = Dequantize.RowByteSize(k, sq), dstRow = Dequantize.RowByteSize(k, dq);
+        nint mem = (nint)NativeMemory.AlignedAlloc((nuint)(dstRow * m), 64);
+        try
+        {
+            const int Chunk = 1024;
+            Parallel.For(0, (m + Chunk - 1) / Chunk, () => new float[k], (c, _, buf) =>
+            {
+                for (int r = c * Chunk, end = Math.Min(m, r + Chunk); r < end; r++)
+                {
+                    Dequantize.ToFloat32(src + (nint)(r * srcRow), k, sq, buf);
+                    Quantize.FromFloat32(buf, k, dq, new Span<byte>((void*)(mem + (nint)(r * dstRow)), (int)dstRow));
+                }
+                return buf;
+            }, _ => { });
+            using var staging = VulkanStagingBuffer.Create(_device, 64L << 20);
+            var w = VulkanQwen3MoeHybridWeights.UploadProjectionMatrix(_device, staging, mem, dq, m, k, false, out var qt, out long bytes);
+            _draftLm[dq] = (w, qt, bytes);
+            return (w, qt);
+        }
+        finally { NativeMemory.AlignedFree((void*)mem); }
+    }
+
     /// <summary>One head draft step at <paramref name="position"/>; returns the argmax token, and the logits when <paramref name="logits"/> is given.</summary>
     private int RunDraftStep(VulkanQwen4ExpMtpState st, int tokenId, int position, Span<float> logits)
     {
@@ -801,7 +848,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
             if (!subset || DraftVocabAudit)
             {
                 if (subset) KernelSupport.ComputeToComputeBarrier(cmd);
-                _core.Q4RecordMatmul(cmd, w0.OutputWeight, w0.OutputDeviceQuantType, tst.NormOutput, tst.Logits,
+                var dl = DraftLmHead();
+                _core.Q4RecordMatmul(cmd, dl?.W ?? w0.OutputWeight, dl?.Qt ?? w0.OutputDeviceQuantType, tst.NormOutput, tst.Logits,
                     outputDim: w0.OutputOutputDim, inputDim: w0.OutputInputDim, seqLen: 1);
                 // #2239 V3b: an arg-max draft step reads back one id, not the vocabulary row.
                 if (!subset && logits.IsEmpty && DeviceArgMax && EnsureArgMax() is { } am)

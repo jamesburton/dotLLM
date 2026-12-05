@@ -1088,6 +1088,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _embStageAbsorb?.Dispose();
         _argMax?.Dispose();
         _argIds?.Dispose();
+        foreach (var d in _draftLm.Values) d.W.Dispose();
         foreach (var b in _retiredStages) b.Dispose();
         _core.Dispose();
         foreach (nint p in _owned) NativeMemory.AlignedFree((void*)p);
