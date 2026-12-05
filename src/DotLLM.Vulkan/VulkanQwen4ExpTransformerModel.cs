@@ -607,7 +607,16 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         long rowBytes = (long)row * 4;
         nint cmd = 0;
 
-        var trace = SplitTraceEnabled && _tier is null && Trace is null ? (_splitTrace ??= new Qwen4ExpSplitTrace(_device)) : null;
+        Qwen4ExpSplitTrace? trace = null;
+        if (SplitTraceEnabled && _tier is null && Trace is null)
+        {
+            if (_splitTrace is null && !_splitTraceRefused)
+            {
+                if (Qwen4ExpSplitTrace.IsSupported(_device, out string refusal)) _splitTrace = new Qwen4ExpSplitTrace(_device, SplitTraceMaxSubmissions);
+                else { _splitTraceRefused = true; Console.Error.WriteLine(refusal); }
+            }
+            trace = _splitTrace;
+        }
         _traceActive = trace;
         string openLabel = "first";
         void Begin()
@@ -643,9 +652,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                 SplitFaultHook?.Invoke(PipelinedHalfSplits);
             }
             else { End(); Begin(); }
-            // Profile-only row. #2239 split-gap: it OVERSTATES idle. At pp512 it reads ~48 ms, but the split trace (SplitTraceEnabled) measures
-            // ~2-3.5 ms of real GPU idle over all 80 boundaries, and one unsplit buffer is not faster (0.99-1.01x). Without the splits the same
-            // ~48 ms lands in gr.grouprms, and suppressing that kernel does not shorten the wall, so it is misattributed GPU time, not a host gap.
+            // Profile-only row. #2239 split-gap: it OVERSTATES idle. The split trace (SplitTraceEnabled) measures far less real GPU idle over all
+            // the boundaries, and one unsplit buffer is not faster. Without the splits the same time lands in gr.grouprms, and suppressing that
+            // kernel does not shorten the wall, so it is misattributed GPU time, not a host gap. Measurements: see #2257.
             _core.Q4Stage("~split_gap");
         }
 
@@ -714,7 +723,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                     double f = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                     _core.Q4AddStageMs("host.ple_download", (pt1 - pt0) * f);
                     _core.Q4AddStageMs("host.ple_apply", (pt2 - pt1) * f);
-                    _core.Q4AddStageMs("host.ple_upload", (pt3 - pt2) * f);                    trace?.Note("ple.download", (pt1 - pt0) * f);
+                    _core.Q4AddStageMs("host.ple_upload", (pt3 - pt2) * f);
+                    trace?.Note("ple.download", (pt1 - pt0) * f);
                     trace?.Note("ple.apply", (pt2 - pt1) * f);
                     trace?.Note("ple.upload", (pt3 - pt2) * f);
                 }
@@ -746,7 +756,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                     double f = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                     _core.Q4AddStageMs("host.ple_download", (pt1 - pt0) * f);
                     _core.Q4AddStageMs("host.ple_apply", (pt2 - pt1) * f);
-                    _core.Q4AddStageMs("host.ple_upload", (pt3 - pt2) * f);                    trace?.Note("ple.download", (pt1 - pt0) * f);
+                    _core.Q4AddStageMs("host.ple_upload", (pt3 - pt2) * f);
+                    trace?.Note("ple.download", (pt1 - pt0) * f);
                     trace?.Note("ple.apply", (pt2 - pt1) * f);
                     trace?.Note("ple.upload", (pt3 - pt2) * f);
                 }
@@ -872,12 +883,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// #2239 split-gap: on forwards that split per half layer (more than <see cref="SplitAbove"/> rows, pipelined), gather the n-gram rows and
     /// record the PLE projections at the PLE layer, while the GPU runs the layers before it, instead of before the first submit. Bit-identical.
     /// OFF by default: in-model A/B was neutral to +1% (pp512 0.978-1.025, pp2048 0.992-1.012 over two windows; on top of the row-parallel PLE
-    /// host step of #2248 the gather is ~3.5 ms). <c>DOTLLM_VK_Q4E_PLE_DEFER=1</c> at startup (or setting this) turns it on. Read at the top of every forward.
+    /// host step of #2248 the gather is ~3.5 ms). <c>DOTLLM_VK_Q4E_PLE_DEFER=1</c> at startup (or setting this) turns it on. Read once per forward, when the PLE step is planned (a change takes effect on the next forward).
     /// </summary>
     public static bool PleDeferGather { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_DEFER") == "1";
 
     /// <summary>Test hook (#2239 split-gap): forwards whose PLE gather + projections were deferred to the PLE layer.</summary>
-    public long PleDeferredGathers { get; private set; }
+    internal long PleDeferredGathers { get; private set; }
 
     /// <summary>Test hook (#885): Q8_0 GEMVs recorded through the wide MMVQ twins.</summary>
     internal long WideQ8Dispatches => _core.Q4WideDispatches;
@@ -1069,7 +1080,20 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// Diagnostic (#2239 split-gap): trace every submission of each forward (host record / submit / ring-wait times against GPU start/end
     /// timestamps on a calibrated clock). Off by default; read the result with <see cref="TakeSplitTraceReport"/>.
     /// </summary>
-    public static bool SplitTraceEnabled { get; set; }
+    public static bool SplitTraceEnabled
+    {
+        get => _splitTraceEnabled;
+        set { _splitTraceEnabled = value; VulkanDevice.SubmitContext.DiagTiming = value; }   // the submit path reads the host clock only while tracing
+    }
+    private static bool _splitTraceEnabled;
+
+    /// <summary>Test hook (#2257): per-forward submission cap of the split trace; a forward with more submissions reports an OVERFLOW line. Read when the trace is created.</summary>
+    internal static int SplitTraceMaxSubmissions { get; set; } = Qwen4ExpSplitTrace.DefaultMaxSubmissions;
+
+    private bool _splitTraceRefused;
+
+    /// <summary>Test hook (#2257): the trace object, or null when tracing never ran on this model (no object, no query pool).</summary>
+    internal Qwen4ExpSplitTrace? SplitTraceForTest => _splitTrace;
 
     private Qwen4ExpSplitTrace? _splitTrace;
     private Qwen4ExpSplitTrace? _traceActive;
