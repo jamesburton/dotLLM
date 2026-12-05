@@ -63,6 +63,18 @@ public static unsafe class CudaMoeFfn
     }
 
     /// <summary>
+    /// Router logits <c>[seqLen, numExperts] = hidden @ router^T</c>. An F32 router goes through cuBLAS (unchanged); a Q8_0 router (#2239, opt-in per host) is read in place by
+    /// <see cref="CudaKernels.LaunchMoeRouterQ8"/>, F32 activations and accumulation.
+    /// </summary>
+    internal static void RouterLogits(nint cublasHandle, CudaKernels kernels, nint hiddenF32, CudaMoeLayerWeights weights, nint logitsF32, int seqLen, nint stream)
+    {
+        if (weights.RouterQuantType == QuantizationType.Q8_0)
+            kernels.LaunchMoeRouterQ8(weights.Router, hiddenF32, logitsF32, weights.NumExperts, weights.HiddenSize, seqLen, stream);
+        else
+            CudaGemm.LinearF32(cublasHandle, hiddenF32, weights.Router, logitsF32, seqLen, weights.HiddenSize, weights.NumExperts, stream);
+    }
+
+    /// <summary>
     /// Runs one MoE SwiGLU FFN layer's forward pass on the GPU.
     /// </summary>
     /// <param name="hiddenF32">Device pointer to F32 input <c>[seqLen, hiddenSize]</c>.</param>
@@ -173,9 +185,7 @@ public static unsafe class CudaMoeFfn
         if (!routingAlreadyComputed)
         {
             // ── Step 2: routing GEMV — logits[seqLen, numExperts] = hidden @ router^T ──
-            CudaGemm.LinearF32(
-                cublasHandle, hiddenF32, weights.Router, scratch.Logits,
-                seqLen, hidden, E, stream);
+            RouterLogits(cublasHandle, kernels, hiddenF32, weights, scratch.Logits, seqLen, stream);
 
             // ── Step 2a: router LoRA (#2131): llama.cpp adapts gate_inp, so the delta joins the raw logits BEFORE the router bias, softmax and top-k ──
             if (lora?.Mutation != CudaMoeLoraHook.Mutant.RouterAfterTopk)

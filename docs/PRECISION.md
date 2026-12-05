@@ -921,7 +921,7 @@ PRs #1103, #1122, #1125, #1126.
 | VX5 | Vulkan | shared-expert / expert-bank F32 fallbacks; legacy MLA F32 | up to ≈265 GB if they fall through | open | #1140 |
 | F374 | Vulkan | 16-bit storage / `shaderFloat16` / `shaderInt8` never enabled | — | **fixed on dev** (972d5c53, PR #1122) | #374 |
 | Q1 | Vulkan qwen4exp | shared experts widened to F16 | +0.34 GiB | open | #1145 |
-| Q2 | Vulkan qwen4exp | router BF16 → F32 | +0.117 GiB | open | #1145 |
+| Q2 | Vulkan qwen4exp | router BF16 → F32 | +0.117 GiB | **opt-in** (#2239): Q8_0 router on every device behind `DOTLLM_MOE_ROUTER=q8_0`; the default stays F32 (quality, see section 7a) | #1145, #2239 |
 | Q3 | Vulkan qwen4exp | PLE BF16 → F32 device + host copy | +0.061 GiB device, +0.122 GiB host | open | #1145 |
 | Q4 | Vulkan qwen4exp | `hc_*_inject` BF16 → F32 | +7.5 MiB | open | #1145 |
 | Q5 | Vulkan qwen4exp | QSA KV F32 default; indexer keys F32 | 48 vs 24 KiB/token (12 → 6 GiB @262k) | open | #1145 |
@@ -944,6 +944,27 @@ New issues filed by this study: #1134–#1146 (inventory), #1148–#1151 (Vulkan
 | #1151 | F16 KV for the dense Vulkan host (F32 today) |
 
 ---
+
+
+### 7a. MoE router (`ffn_gate_inp`), #2239
+
+The router is a small matrix (Qwen4-35B: 256 x 2048, 2 MiB F32 per layer) that sits on the critical path of every MoE layer. It is stored **F32 by default on every device** (James, 2026-12-05); **Q8_0 is opt-in** with `DOTLLM_MOE_ROUTER=q8_0` (read in place on CPU, CUDA and Vulkan; accumulation F32). The default stays F32 because the real-model CPU KL rose from 0.0222 to 0.0273 with the Q8_0 router and only 76.6% of top-8 expert sets stayed identical (Vulkan data: see the #2239 PR comment). `f16` / `bf16` are Vulkan diagnostics; `DOTLLM_VK_MOE_ROUTER` is the old Vulkan spelling and opts in the same way. One resolver (`MoeRouterNarrowing.Resolve`) decides, and one quantiser
+(`Quantize.FromFloat32`) produces the bytes, so the three devices read identical weights. Q8_0 needs `hidden % 32 == 0`, else F32.
+
+**One activation contract: F32 activations at every row count, on every device.** An earlier draft read Q8_1 activations at 1 to 8 rows (reusing the fused norm's quantized row) and F32 or F16 above; one token then saw different router arithmetic depending on batch shape
+(MTP draft step vs absorb, chunked vs one-shot prefill) and the Vulkan MTP parity tests regressed. It is not allowed to depend on the row count.
+
+Vulkan, real Qwen4-35B-A3B (Strix, 2026-12-05, F32 vs `q8_0` opt-in): KL vs llama.cpp CPU on wiki-c256 0.0252 vs 0.0270, 8K chunk 0.0196 vs 0.0197, pp512 geometry 0.0188 vs 0.0206, decode / verify rows 1 / 3 / 5: 0.0184 / 0.0190 / 0.0182 vs 0.0168 / 0.0190 / 0.0211 (noise floor 0.0216); top-8 set identical on the same router input 96.1-96.6% (every change sits at a k/(k+1) logit gap below 0.032); speed: 1 / 3 / 5 rows within about 3% either way, 512-row prefill 10% slower with Q8_0. Nothing in the data favours the flip.
+
+The table below describes the Q8_0 opt-in path. With the default, no Q8_0 copy is built or uploaded.
+
+| device | storage | kernel (activations F32, F32 accumulate) | hosts opted in | not narrowed |
+|---|---|---|---|---|
+| CPU | Q8_0, 64-byte aligned host copy built once per layer (`MoeLayerWeights.GateQ8`) | `MoeRouterNarrowing.GemmF32Act` (int8 widened in registers, FMA) | Qwen3.5/3.6 MoE hybrid, LFM2-MoE, qwen4exp (+ MTP heads), Vulkan hybrid layers placed on the CPU (`RunMoeLayerOnCpu`) | generic MoE (Mixtral, Qwen3-MoE, gpt-oss, OLMoE, DeepSeek); Edge0 stays BF16 |
+| CUDA | Q8_0 device buffer (`CudaMoeLayerWeights.RouterQuantType`) | `moe_router_q8_0_f32in`, one launch for all tokens (`blockIdx.y` = token) | Qwen3.5/3.6 MoE hybrid, LFM2-MoE (qwen4exp CUDA host is in #2180: it shares `CudaQwen3MoeHybridTransformerModel.UploadMoeLayer`, so it inherits this) | generic CUDA MoE hosts, BitNet MoE |
+| Vulkan | Q8_0 device buffer (`UploadRouter`), 2.0 MiB -> 0.53 MiB per layer | 1 row `MatMulQ8`, 2..16 rows `MatMulQ8Multi`, above that the tiled `MatMulQ8Gemm` (never coopmat, which stages F16) | same hosts as the CPU row, resident layers; streaming mode keeps F32 | Edge0 (BF16 already) |
+
+Measured agreement between devices on the same data (synthetic, relL2 to a double-precision reference): Vulkan default path 1 / 8 / 12 / 64 rows 9e-8 .. 1.5e-7; CUDA kernel 1.2e-7 .. 1.3e-7; CPU kernel < 2e-5 (test bound). Controls: Q8_1 activations 7e-3 .. 8e-3, wrong block scale (x1.05) 4.8e-2, F32 router 4e-3 .. 5e-3.
 
 ## 8. Not measured
 

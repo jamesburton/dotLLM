@@ -1,0 +1,160 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using DotLLM.Core.Configuration;
+
+namespace DotLLM.Cpu.Kernels;
+
+/// <summary>
+/// #2239 / #1107 rule 1: the MoE router (<c>ffn_gate_inp</c>) CAN be stored as Q8_0 instead of F32 on every device (CPU, CUDA, Vulkan), read in place by the
+/// Q8_0 GEMV/GEMM kernels, F32 accumulation. The default is F32 (James, 2026-12-05: Q8_0 raised the real-model CPU KL 0.0222 -> 0.0273 and only 76.6% of top-8 sets
+/// were identical); Q8_0 is opt-in. This is the ONE place that decides the format, so the three devices cannot disagree.
+/// </summary>
+/// <remarks>
+/// <b>Toggle.</b> <c>DOTLLM_MOE_ROUTER=q8_0</c> opts in to the narrow router on all three devices; unset or <c>f32</c> (default) keeps F32. Vulkan additionally accepts
+/// <c>f16</c> / <c>bf16</c> (diagnostic formats; <c>DOTLLM_VK_MOE_ROUTER</c> is the legacy spelling). Q8_0 needs a hidden size that is a multiple of 32, else F32.
+/// <para/>
+/// <b>Opt-in per host.</b> Only the hosts that were validated (Qwen3.5/3.6 MoE hybrid, LFM2-MoE, qwen4exp and their MTP heads, on every device, including layers the Vulkan
+/// hybrid places on the CPU) ask for the narrow router; the generic MoE hosts (Mixtral, Qwen3-MoE, gpt-oss, OLMoE) keep F32.
+/// <para/>
+/// <b>Activation contract.</b> The weight bytes are the same on every device (<see cref="Quantize.FromFloat32(ReadOnlySpan{float}, long, QuantizationType)"/>).
+/// CPU: the F32 activation row is quantized to Q8_0 per 32-block and dotted in integers (<c>MatMul.GemmQ8_0</c>), the same arithmetic as the Vulkan Q8_1 decode path.
+/// Vulkan: 1-row decode and 2..8-row verify read the Q8_1 row the fused norm already produced; wider prefill reads F32 or F16 activations.
+/// CUDA: F32 activations x Q8_0 weights (the F32-in kernel), the most accurate of the three; that is the only difference between devices.
+/// </remarks>
+public static unsafe class MoeRouterNarrowing
+{
+    /// <summary>Env var that selects the router format on every device.</summary>
+    public const string EnvVar = "DOTLLM_MOE_ROUTER";
+
+    /// <summary>Test / probe override of the environment (null = read the environment).</summary>
+    public static QuantizationType? FormatOverride { get; set; }
+
+    /// <summary>Router storage format for a layer of hidden size <paramref name="hiddenSize"/>: F32 by default; Q8_0 only on opt-in (and F32 again when <c>hidden % 32 != 0</c>).</summary>
+    public static QuantizationType Resolve(int hiddenSize)
+    {
+        var qt = FormatOverride ?? ParseEnv();
+        if (qt == QuantizationType.Q8_0 && (hiddenSize & 31) != 0) return QuantizationType.F32;
+        if (qt == QuantizationType.F16 && (hiddenSize & 1) != 0) return QuantizationType.F32;
+        return qt;
+    }
+
+    private static QuantizationType ParseEnv()
+    {
+        string? v = Environment.GetEnvironmentVariable(EnvVar) ?? Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER");
+        return v?.ToLowerInvariant() switch
+        {
+            "f16" => QuantizationType.F16,
+            "bf16" => QuantizationType.BF16,
+            "q8_0" or "q8" => QuantizationType.Q8_0,
+            _ => QuantizationType.F32,   // default (James, 2026-12-05): F32 router; Q8_0 is opt-in
+        };
+    }
+
+    /// <summary>Host Q8_0 copy of an F32 router, in 64-byte aligned native memory; freed by its finalizer.</summary>
+    public sealed class Q8Router
+    {
+        /// <summary>Pointer to <c>[experts, hidden/32]</c> Q8_0 blocks (34 bytes each).</summary>
+        public nint Pointer { get; private set; }
+        /// <summary>Bytes held.</summary>
+        public long Bytes { get; }
+
+        internal Q8Router(ReadOnlySpan<float> gate, int numExperts, int hidden)
+        {
+            long elems = (long)numExperts * hidden;
+            byte[] packed = Quantize.FromFloat32(gate, elems, QuantizationType.Q8_0);
+            Bytes = packed.Length;
+            Pointer = (nint)NativeMemory.AlignedAlloc((nuint)packed.Length, 64);
+            packed.AsSpan().CopyTo(new Span<byte>((void*)Pointer, packed.Length));
+        }
+
+        /// <summary>Releases the native copy.</summary>
+        ~Q8Router()
+        {
+            if (Pointer != 0) { NativeMemory.AlignedFree((void*)Pointer); Pointer = 0; }
+        }
+    }
+
+    /// <summary>
+    /// <c>logits[t, e] = W_q8_0[e, :] . x_f32[t, :]</c> for <paramref name="tokens"/> rows: F32 activations, int8 weights widened in registers, F32 accumulate (the same contract as the
+    /// CUDA and Vulkan kernels, so a token gets the same router arithmetic at every row count). Split over expert rows when a pool is given; every (token, expert) dot is independent,
+    /// so the result does not depend on the split.
+    /// </summary>
+    public static void GemmF32Act(nint routerQ8, float* x, float* logits, int numExperts, int hidden, int tokens, DotLLM.Cpu.Threading.ComputeThreadPool? pool)
+    {
+        if (pool is null || numExperts < 64) { Rows(routerQ8, x, logits, numExperts, hidden, tokens, 0, numExperts); return; }
+        var ctx = new Ctx { W = routerQ8, X = x, Y = logits, E = numExperts, H = hidden, T = tokens };
+        pool.Dispatch((nint)(&ctx), &Worker);
+    }
+
+    private struct Ctx { public nint W; public float* X; public float* Y; public int E, H, T; }
+
+    private static void Worker(nint p, int threadIdx, int threadCount)
+    {
+        ref var c = ref System.Runtime.CompilerServices.Unsafe.AsRef<Ctx>((void*)p);
+        DotLLM.Cpu.Threading.ComputeThreadPool.PartitionRange(c.E, threadIdx, threadCount, out int s, out int e);
+        Rows(c.W, c.X, c.Y, c.E, c.H, c.T, s, e);
+    }
+
+    private static void Rows(nint w, float* x, float* y, int numExperts, int hidden, int tokens, int e0, int e1)
+    {
+        int nb = hidden / 32;
+        for (int e = e0; e < e1; e++)
+        {
+            byte* row = (byte*)w + (long)e * nb * 34;
+            for (int t = 0; t < tokens; t++)
+            {
+                float* xt = x + (long)t * hidden;
+                float acc = 0f;
+                if (Vector256.IsHardwareAccelerated)
+                {
+                    var accV = Vector256<float>.Zero;
+                    for (int b = 0; b < nb; b++)
+                    {
+                        byte* blk = row + b * 34;
+                        var dv = Vector256.Create((float)Unsafe.ReadUnaligned<Half>(blk));
+                        var q = Vector256.Load((sbyte*)(blk + 2));
+                        var (sl, sh) = Vector256.Widen(q);                 // 2 x Vector256<short>
+                        var (i0, i1) = Vector256.Widen(sl); var (i2, i3) = Vector256.Widen(sh);
+                        float* xb = xt + b * 32;
+                        var p = Vector256.ConvertToSingle(i0) * Vector256.Load(xb);
+                        p = Vector256.FusedMultiplyAdd(Vector256.ConvertToSingle(i1), Vector256.Load(xb + 8), p);
+                        p = Vector256.FusedMultiplyAdd(Vector256.ConvertToSingle(i2), Vector256.Load(xb + 16), p);
+                        p = Vector256.FusedMultiplyAdd(Vector256.ConvertToSingle(i3), Vector256.Load(xb + 24), p);
+                        accV = Vector256.FusedMultiplyAdd(dv, p, accV);
+                    }
+                    acc = Vector256.Sum(accV);
+                }
+                else
+                {
+                    for (int b = 0; b < nb; b++)
+                    {
+                        byte* blk = row + b * 34;
+                        float d = (float)Unsafe.ReadUnaligned<Half>(blk);
+                        sbyte* q = (sbyte*)(blk + 2);
+                        float s = 0f;
+                        for (int j = 0; j < 32; j++) s += q[j] * xt[b * 32 + j];
+                        acc += d * s;
+                    }
+                }
+                y[(long)t * numExperts + e] = acc;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The Q8_0 host router for the F32 router <paramref name="gate"/> (built once into <paramref name="slot"/>, owned by the layer's weights), or 0 when the F32 router
+    /// is selected (<see cref="Resolve"/>) or the router is absent. Pass the result as <c>gateWeightsQ8</c> to <see cref="MoeSwiGluMlp.Route"/>.
+    /// </summary>
+    public static nint GetQ8(ReadOnlySpan<float> gate, int numExperts, int hidden, ref Q8Router? slot)
+    {
+        if (gate.Length < (long)numExperts * hidden || Resolve(hidden) != QuantizationType.Q8_0) return 0;
+        var r = Volatile.Read(ref slot);
+        if (r is null)
+        {
+            var built = new Q8Router(gate, numExperts, hidden);
+            r = Interlocked.CompareExchange(ref slot, built, null) ?? built;   // a losing racer's copy is freed by its finalizer
+        }
+        return r.Pointer;
+    }
+}

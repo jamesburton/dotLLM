@@ -222,6 +222,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         => _moe.Select(m => (m.W1QuantType, m.W2QuantType, m.W3QuantType)).ToArray();
 
     /// <summary>Test hook (#849): how many times each routed-MoE fast path was recorded (see <c>MoePath</c>).</summary>
+    internal void RouterShadowReset() => _core.RouterShadowReset();
+    internal (float[] Input, float[] Logits, int Slots, int Rows, int Experts, int Hidden) RouterCaptureTake() => _core.RouterCaptureTake();
+    internal (float[] Main, float[] Shadow, int Slots, int Rows, int Experts) RouterShadowTake() => _core.RouterShadowTake();
     internal long MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath p) => _core.MoePathCounts[(int)p];
 
     /// <summary>Diagnostic (#2239): top-k ids captured per MoE layer while <c>VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug</c> = 1.</summary>
