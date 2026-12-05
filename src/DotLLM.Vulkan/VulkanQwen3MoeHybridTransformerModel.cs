@@ -2074,7 +2074,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         }
     }
 
-    /// <summary>#2239 V1: how a layer with an IQ gate/up bank and a K-quant down bank is served at prefill (<c>DOTLLM_VK_Q4E_CLASSA_ACT</c>, read per layer call so one process can A/B it).</summary>
+    /// <summary>#2239 V1: how a layer with an IQ gate/up bank and a K-quant down bank is served at prefill (<c>DOTLLM_VK_Q4E_CLASSA_ACT</c> at startup, or <see cref="ClassAModeSetting"/> per call to A/B).</summary>
     internal enum ClassAActivation
     {
         /// <summary>Exactly the pre-#2239 selection: IQ4_XS gate/up on the indexed MMVQ, the Q5_K down on the indexed MMQ (the wave64 32-row Q5_K down kernel never fits the 16-row IQ tile list).</summary>
@@ -2085,13 +2085,17 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         F16,
     }
 
-    internal static ClassAActivation ClassAMode()
-        => Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_CLASSA_ACT")?.ToLowerInvariant() switch
-        {
-            "off" or "0" => ClassAActivation.Off,
-            "f16" => ClassAActivation.F16,
-            _ => ClassAActivation.Q8,
-        };
+    internal static ClassAActivation ParseClassA(string? v) => v?.ToLowerInvariant() switch
+    {
+        "off" or "0" => ClassAActivation.Off,
+        "f16" => ClassAActivation.F16,
+        _ => ClassAActivation.Q8,
+    };
+
+    /// <summary>#2239 V1: the class-A prefill activation (<c>DOTLLM_VK_Q4E_CLASSA_ACT</c>). Read ONCE at startup (it is consulted per IQ4_XS layer call); set it per call to A/B.</summary>
+    internal static ClassAActivation ClassAModeSetting { get; set; } = ParseClassA(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_CLASSA_ACT"));
+
+    internal static ClassAActivation ClassAMode() => ClassAModeSetting;
 
     private MoeGroupedMatmulKQuantMmqKernel? GroupedGateUpMmqKernel(QuantizationType qt) => qt switch
     {

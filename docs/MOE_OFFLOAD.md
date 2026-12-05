@@ -37,7 +37,10 @@ Library callers pass `MoeOffloadOptions` to `CudaModelLoader.CreateFromGguf` / `
   - Every other allocation is made first: weights, forward state, the MoE scratch and the F16 GEMM scratch. Each is sized for one 512-token MoE block.
   - Free VRAM is then measured with `cuMemGetInfo`. The budget is that figure minus the reserve, minus the KV cache at the maximum context, minus a two-wave staging arena.
   - The cache is allocated **once** within that budget and never grows.
-  - After allocation, free memory must still cover the reserve plus the KV cache. A spill probe then compares sampled reads of the pool with reads of a small buffer and fails on a 5× slowdown.
+  - After allocation, free memory must still cover the reserve plus the KV cache. A spill probe then compares sampled reads of the pool with reads of a small buffer and fails on a 5× slowdown (#2235):
+    - It is **skipped** when the cache and arena are at most a quarter of the free VRAM left after allocating them (free ≥ 4× probed), because WDDM then has no reason to spill; the log says so.
+    - Otherwise it runs 4 untimed warm-up passes over both buffers, then 5 timed rounds, cache and reference interleaved.
+    - It compares the **fastest cache round with the fastest reference round**. Stalls only lengthen a time, so minima ignore cold-clock and preemption outliers, while a real spill stays slow on its best round. A fastest cache round under 0.5 ms is too short to judge and passes.
   - With an automatic size, a failed check shrinks the cache by 10 % and retries, up to 3 times. An explicit size fails.
 - **Slot pools.** There is one pool per expert layout (up + down bytes), shared by every layer with that layout. Each pool gets the same fraction of its experts.
 - **Copy-on-miss.** After host routing, every missed expert of the layer is copied on a dedicated copy stream. The compute stream waits on an event before running the expert kernels.

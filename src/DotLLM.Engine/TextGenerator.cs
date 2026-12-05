@@ -497,7 +497,7 @@ public sealed partial class TextGenerator
         // MTP needs the whole sequence absorbed into its head from position 0 (issue #469). A
         // prefix-cache hit skips the cached prefix's forward, so it decodes with MTP only when the
         // snapshot kept the head state that absorbed that prefix (issue #1088).
-        var mtpGate = GateFor(pipeline.IsStochastic)?.ForContext(promptLen);
+        var mtpGate = GateFor(pipeline.IsStochastic, adapter)?.ForContext(promptLen);
         var resumedMtp = TakeResumedMtpState();
         // The prefix-hit condition goes first: a context-gated drafter (IContextGatedMtp) attaches inside ShouldUseMtp, and a hit without a resumed head cannot speculate anyway.
         bool useMtp = (cachedTokenCount == 0 || resumedMtp is not null) && ShouldUseMtp(captureLogprobs, (int)Math.Min((long)promptLen + maxTokens, int.MaxValue), adapter)
@@ -795,11 +795,11 @@ public sealed partial class TextGenerator
                         int k = Math.Min(specK, remaining);
 
                         var result = lookup is not null
-                            ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, k, specBuffer)
+                            ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, k, specBuffer, adapter)
                             : specDecoder.DraftAndVerify(
                                 _model, _draftModel!, kvCache, draftKvCache!,
                                 pipeline, generatedIds, constraint,
-                                pos, vocabSize, _draftModel!.Config.VocabSize, k, specBuffer);
+                                pos, vocabSize, _draftModel!.Config.VocabSize, k, specBuffer, adapter);
 
                         if (result.AcceptedCount == 0) break;
 
@@ -884,7 +884,7 @@ public sealed partial class TextGenerator
                         var result = mtpDecoder.DraftAndVerify(
                             _model, kvCache, mtpState!,
                             pipeline, generatedIds, constraint,
-                            pos, vocabSize, k, specBuffer, allowZeroDraft: true);
+                            pos, vocabSize, k, specBuffer, allowZeroDraft: true, adapter: adapter);
 
                         if (result.AcceptedCount == 0) break;
 
@@ -1130,7 +1130,7 @@ public sealed partial class TextGenerator
         long kvBytes = GetKvCacheBytes(kvCache);
 
         // Hybrid mode: same gating as the non-streaming path, MTP on a prefix hit included (issue #1088).
-        var mtpGate = GateFor(pipeline.IsStochastic)?.ForContext(promptLen);
+        var mtpGate = GateFor(pipeline.IsStochastic, adapter)?.ForContext(promptLen);
         var resumedMtp = TakeResumedMtpState();
         // The prefix-hit condition goes first: a context-gated drafter (IContextGatedMtp) attaches inside ShouldUseMtp, and a hit without a resumed head cannot speculate anyway.
         bool useMtp = (cachedTokenCount == 0 || resumedMtp is not null) && ShouldUseMtp(captureLogprobs, (int)Math.Min((long)promptLen + maxTokens, int.MaxValue), adapter)
@@ -1352,11 +1352,11 @@ public sealed partial class TextGenerator
                         int kk = Math.Min(specK, remaining);
 
                         var result = lookup is not null
-                            ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, kk, specBuffer)
+                            ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, kk, specBuffer, adapter)
                             : specDecoder.DraftAndVerify(
                                 _model, _draftModel!, kvCache, draftKvCache!,
                                 pipeline, generatedIds, constraint,
-                                pos, vocabSize, _draftModel!.Config.VocabSize, kk, specBuffer);
+                                pos, vocabSize, _draftModel!.Config.VocabSize, kk, specBuffer, adapter);
 
                         if (result.AcceptedCount == 0) break;
 
@@ -1453,7 +1453,7 @@ public sealed partial class TextGenerator
                         var result = mtpDecoder.DraftAndVerify(
                             _model, kvCache, mtpState!,
                             pipeline, generatedIds, constraint,
-                            pos, vocabSize, kk, specBuffer, allowZeroDraft: true);
+                            pos, vocabSize, kk, specBuffer, allowZeroDraft: true, adapter: adapter);
 
                         if (result.AcceptedCount == 0) break;
 
@@ -1959,7 +1959,16 @@ public sealed partial class TextGenerator
         => options.Temperature <= 0f && options.RepetitionPenalty == 1.0f
            && !options.IgnoreEos && options.MinTokens <= 0;   // #1345: the mask changes the argmax; a raw-argmax verify would not see it
 
-    // Where rollback or the adapter cannot be honoured, decode plain: said once per distinct reason (#2030).
+    // An adapter request on a model whose MTP/DFlash verify forwards do not claim the adapter decodes plain (#2143): said once, only when MTP would otherwise run.
+    private bool MtpBlockedByAdapter()
+    {
+        if (SpeculationSupport.MtpAdapterBlocker(_model) is not { } reason) return false;
+        if ((_model.SupportsMtp || _model is IContextGatedMtp { HasMtpDrafter: true }) && _reportedSpeculationBlockers.TryAdd($"mtp: {reason}", true))
+            Console.Error.WriteLine($"[spec] MTP ignored under a LoRA adapter: {reason}; decoding without speculation.");
+        return true;
+    }
+
+    // Where rollback or an adapter-carrying verify cannot be honoured (SpeculationSupport.RequestBlocker), decode plain: said once per distinct reason (#2030, #2143).
     private bool SpeculationBlocked(string source, Core.Attention.IKvCache kvCache, ILoraAdapter? adapter)
     {
         if (SpeculationSupport.RequestBlocker(_model, kvCache, adapter is not null) is not { } reason)
@@ -2511,6 +2520,8 @@ public sealed partial class TextGenerator
     {
         _mtpGate?.Reset();
         _mtpGateSampled?.Reset();
+        foreach (var entry in _adapterMtpGates)
+            foreach (var gate in entry.Value) gate.Reset();
     }
 
     private void TraceGate(MtpAdaptiveGate? gate, bool sampled, bool useMtp, bool captureLogprobs, int cachedTokenCount)
@@ -2520,6 +2531,23 @@ public sealed partial class TextGenerator
     }
 
     private MtpAdaptiveGate? GateFor(bool sampled) => sampled ? _mtpGateSampled : _mtpGate;
+
+    // #2143: an adapter changes acceptance (the MTP head drafts for the base model), so each adapter has its own greedy / sampled gates: a low-acceptance
+    // adapter must not turn MTP off for base requests, nor a base verdict for the adapter. Keyed on the adapter instance (the server and the CLI build
+    // one per loaded adapter / variant, never per request) and held weakly, so an unloaded adapter's gates go with it.
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<ILoraAdapter, MtpAdaptiveGate[]> _adapterMtpGates = new();
+
+    private MtpAdaptiveGate? GateFor(bool sampled, ILoraAdapter? adapter)
+    {
+        if (adapter is null || _mtpGate is null) return GateFor(sampled);
+        long prior = _model.MtpGatePriorBytes;
+        var gates = _adapterMtpGates.GetValue(adapter, _ => [new MtpAdaptiveGate(prior), new MtpAdaptiveGate(prior)]);
+        return gates[sampled ? 1 : 0];
+    }
+
+    /// <summary>The adaptive MTP gate that owns <paramref name="adapter"/>'s greedy measurements (the base gate for null), or null without a gate (#2143).</summary>
+    /// <param name="adapter">The request's LoRA adapter, or null for the base model.</param>
+    public MtpAdaptiveGate? MtpGateFor(ILoraAdapter? adapter) => GateFor(sampled: false, adapter);
 
     /// <summary>
     /// Feeds one finished request to the adaptive gate. A plain request contributes one plain sample (forward + sampler); an MTP request contributes
@@ -2548,7 +2576,7 @@ public sealed partial class TextGenerator
     // opts out (no per-position logits to read back).
     private bool ShouldUseMtp(bool captureLogprobs, int contextTokens, ILoraAdapter? adapter = null)
         => _mtpEnabled && _draftModel is null && !captureLogprobs
-           && adapter is null   // the MTP/DFlash verify forwards carry no adapter (#2097): a speculated step would verify against the BASE model
+           && (adapter is null || !MtpBlockedByAdapter())   // under an adapter the verify forwards must carry it (#2143), else a speculated step verifies against the BASE model
            && _requestImages is null   // the image prefill carries no MTP state (IImageInputModel.ForwardWithImages), so MTP would draft from a stale head
            && (_model is IContextGatedMtp gated ? gated.PrepareMtpFor(contextTokens) : _model.SupportsMtp);   // last: a context-gated drafter (Vulkan DSpark) attaches here, above its threshold only
 

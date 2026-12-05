@@ -75,7 +75,12 @@ public sealed unsafe partial class NemotronHTransformerModel : IDFlashDraftAttac
                            IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
     {
         if (adapter is not null)
-            throw new NotSupportedException($"{nameof(NemotronHTransformerModel)} does not support LoRA adapters.");
+        {
+            // The adapter applies to this TARGET forward (a DFlash verify is a target forward; a base-model drafter only costs acceptance).
+            var prevLora = BeginLora(adapter);
+            try { return Forward(tokenIds, positions, deviceId, kvCache, adapter: null, mtpState); }
+            finally { _lora = prevLora; }
+        }
         var taps = _dflash is not null ? mtpState as DFlashMtpState : null;
         if (taps is null) return Forward(tokenIds, positions, deviceId, kvCache);
         taps.EnsureTapRows(tokenIds.Length);
