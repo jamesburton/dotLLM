@@ -280,7 +280,7 @@ public sealed class VulkanQwen3MoeHybridCpuMoeOffloadTests
     /// The F32 arm proves the tap can tell the two apart (<c>DOTLLM_MOE_ROUTER=f32</c> semantics through the override).
     /// </summary>
     [SkippableFact]
-    public void CpuPlacedLayers_ReadTheQ8Router_UnlessOptedOut()
+    public void CpuPlacedLayers_ReadTheQ8Router_OnlyWhenOptedIn()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var fixture = MoeOffloadFixtureBuilder.Build(seed: 77);
@@ -294,14 +294,14 @@ public sealed class VulkanQwen3MoeHybridCpuMoeOffloadTests
         try
         {
             MoeSwiGluMlp.RouterFormatTap = qt => seen.Add(qt);
-            foreach (var arm in new QuantizationType?[] { null, QuantizationType.F32 })
+            foreach (var arm in new QuantizationType?[] { null, QuantizationType.Q8_0 })
             {
                 MoeRouterNarrowing.FormatOverride = arm;
                 seen.Clear();
                 using var kv = model.CreateKvCache(MaxSeqLen);
                 using ITensor logits = model.Forward([0, 3, 1, 5], [0, 1, 2, 3], deviceId: -1, kv);
                 Assert.Equal(2, seen.Count);   // both layers are CPU-placed: one Route each
-                Assert.All(seen, qt => Assert.Equal(arm is null ? QuantizationType.Q8_0 : QuantizationType.F32, qt));
+                Assert.All(seen, qt => Assert.Equal(arm ?? QuantizationType.F32, qt));
             }
         }
         finally { MoeSwiGluMlp.RouterFormatTap = null; MoeRouterNarrowing.FormatOverride = null; }

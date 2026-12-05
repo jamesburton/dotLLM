@@ -8,7 +8,7 @@ using Xunit.Abstractions;
 namespace DotLLM.Tests.Unit.Vulkan;
 
 /// <summary>
-/// #2239: the DEFAULT router path (Q8_0 weights, no side-by-side copies, <c>RouterSelect == 0</c>) on Vulkan, against an independent double-precision reference built from the
+/// #2239: the opt-in (<c>DOTLLM_MOE_ROUTER=q8_0</c>) router path (Q8_0 weights, no side-by-side copies, <c>RouterSelect == 0</c>) on Vulkan, against an independent double-precision reference built from the
 /// checkpoint's own F32 <c>ffn_gate_inp</c> tensors, quantized here with <c>Quantize.FromFloat32</c>. The contract is F32 activations at EVERY row count: 1 row (the fused decode
 /// chain, <c>xqReady: true</c>, which must NOT read the Q8_1 row), 8 rows (verify), 12 rows (the 9..16 multi-row GEMV) and 64 rows (the tiled GEMM, not coopmat). The control arm reads
 /// the same weights with Q8_1 activations (selector 2, the pre-contract path) and MUST fall outside the bound, otherwise the bound could not see an activation-format bug.
@@ -37,6 +37,7 @@ public sealed unsafe class VulkanMoeRouterQ8DefaultPathTests
         if (select != 0) Environment.SetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER_ALL", "1");
         try
         {
+            VulkanQwen3MoeMoeUpload.RouterFormatOverride = QuantizationType.Q8_0;   // Q8_0 is opt-in (default F32)
             using var rig = new Q4eRig(VulkanQwen4ExpParityTests.Build(21), spvDir);   // q35b-shaped, resident
             VulkanQwen3MoeMoeUpload.LayerBundle.RouterSelect = select;
             VulkanQwen3MoeHybridTransformerModel.RouterCapture = true;
@@ -78,6 +79,7 @@ public sealed unsafe class VulkanMoeRouterQ8DefaultPathTests
         {
             VulkanQwen3MoeHybridTransformerModel.RouterCapture = false;
             VulkanQwen3MoeMoeUpload.LayerBundle.RouterSelect = 0;
+            VulkanQwen3MoeMoeUpload.RouterFormatOverride = null;
             Environment.SetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER_ALL", prior);
         }
     }

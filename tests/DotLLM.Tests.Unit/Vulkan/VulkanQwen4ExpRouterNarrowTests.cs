@@ -80,10 +80,18 @@ public sealed class VulkanQwen4ExpRouterNarrowTests
     }
 
     [Fact]
-    public void ResolveRouterQuantType_DefaultsToQ8_0_AndFallsBackToF32_ForOddWidths()
+    public void ResolveRouterQuantType_DefaultsToF32_Q8_0IsOptIn_AndOddWidthsStayF32()
     {
         Environment.SetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER", null);
-        Assert.Equal(QuantizationType.Q8_0, VulkanQwen3MoeMoeUpload.ResolveRouterQuantType(2048));
+        Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", null);
+        Assert.Equal(QuantizationType.F32, VulkanQwen3MoeMoeUpload.ResolveRouterQuantType(2048));
+        try
+        {
+            VulkanQwen3MoeMoeUpload.RouterFormatOverride = QuantizationType.Q8_0;
+            Assert.Equal(QuantizationType.Q8_0, VulkanQwen3MoeMoeUpload.ResolveRouterQuantType(2048));
+            Assert.Equal(QuantizationType.F32, VulkanQwen3MoeMoeUpload.ResolveRouterQuantType(48));
+        }
+        finally { VulkanQwen3MoeMoeUpload.RouterFormatOverride = null; }
         Assert.Equal(QuantizationType.F32, VulkanQwen3MoeMoeUpload.ResolveRouterQuantType(48));   // not a multiple of 32
     }
 }

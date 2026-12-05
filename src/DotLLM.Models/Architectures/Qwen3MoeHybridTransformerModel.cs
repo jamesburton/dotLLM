@@ -1906,7 +1906,7 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
             normTopKProb: moe.NormTopKProb,
             blockCoresetTopP: blockCoresetTopP,
             loraAdapter: _currentAdapter, loraLayer: layer, routerLora: true,
-            gateWeightsQ8: moe.GateQ8(numExperts, hiddenSize));   // #2239: Q8_0 router (DOTLLM_MOE_ROUTER=f32 opts out)
+            gateWeightsQ8: moe.GateQ8(numExperts, hiddenSize));   // #2239: Q8_0 router only when DOTLLM_MOE_ROUTER=q8_0 (default F32)
 
         // Phase 2: per-expert SwiGLU directly against the raw GGUF quant view (no per-call
         // dequant). When the load path didn't populate the raw view (synthetic F32 fixtures,

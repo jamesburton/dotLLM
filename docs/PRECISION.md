@@ -921,7 +921,7 @@ PRs #1103, #1122, #1125, #1126.
 | VX5 | Vulkan | shared-expert / expert-bank F32 fallbacks; legacy MLA F32 | up to ≈265 GB if they fall through | open | #1140 |
 | F374 | Vulkan | 16-bit storage / `shaderFloat16` / `shaderInt8` never enabled | — | **fixed on dev** (972d5c53, PR #1122) | #374 |
 | Q1 | Vulkan qwen4exp | shared experts widened to F16 | +0.34 GiB | open | #1145 |
-| Q2 | Vulkan qwen4exp | router BF16 → F32 | +0.117 GiB | **fixed** (#2239): Q8_0 router on every device, see section 7a | #1145, #2239 |
+| Q2 | Vulkan qwen4exp | router BF16 → F32 | +0.117 GiB | **opt-in** (#2239): Q8_0 router on every device behind `DOTLLM_MOE_ROUTER=q8_0`; the default stays F32 (quality, see section 7a) | #1145, #2239 |
 | Q3 | Vulkan qwen4exp | PLE BF16 → F32 device + host copy | +0.061 GiB device, +0.122 GiB host | open | #1145 |
 | Q4 | Vulkan qwen4exp | `hc_*_inject` BF16 → F32 | +7.5 MiB | open | #1145 |
 | Q5 | Vulkan qwen4exp | QSA KV F32 default; indexer keys F32 | 48 vs 24 KiB/token (12 → 6 GiB @262k) | open | #1145 |
@@ -947,12 +947,13 @@ New issues filed by this study: #1134–#1146 (inventory), #1148–#1151 (Vulkan
 
 ### 7a. MoE router (`ffn_gate_inp`), #2239
 
-The router is a small matrix (Qwen4-35B: 256 x 2048, 2 MiB F32 per layer) that sits on the critical path of every MoE layer. It is stored **Q8_0 on every device by default** and read in place; accumulation is F32.
-`DOTLLM_MOE_ROUTER=f32` keeps the F32 router on CPU, CUDA and Vulkan (A/B and fallback; `f16` / `bf16` are Vulkan diagnostics; `DOTLLM_VK_MOE_ROUTER` is the old Vulkan spelling). One resolver (`MoeRouterNarrowing.Resolve`) decides, and one quantiser
+The router is a small matrix (Qwen4-35B: 256 x 2048, 2 MiB F32 per layer) that sits on the critical path of every MoE layer. It is stored **F32 by default on every device** (James, 2026-12-05); **Q8_0 is opt-in** with `DOTLLM_MOE_ROUTER=q8_0` (read in place on CPU, CUDA and Vulkan; accumulation F32). The default stays F32 because the real-model CPU KL rose from 0.0222 to 0.0273 with the Q8_0 router and only 76.6% of top-8 expert sets stayed identical (Vulkan data: see the #2239 PR comment). `f16` / `bf16` are Vulkan diagnostics; `DOTLLM_VK_MOE_ROUTER` is the old Vulkan spelling and opts in the same way. One resolver (`MoeRouterNarrowing.Resolve`) decides, and one quantiser
 (`Quantize.FromFloat32`) produces the bytes, so the three devices read identical weights. Q8_0 needs `hidden % 32 == 0`, else F32.
 
 **One activation contract: F32 activations at every row count, on every device.** An earlier draft read Q8_1 activations at 1 to 8 rows (reusing the fused norm's quantized row) and F32 or F16 above; one token then saw different router arithmetic depending on batch shape
 (MTP draft step vs absorb, chunked vs one-shot prefill) and the Vulkan MTP parity tests regressed. It is not allowed to depend on the row count.
+
+The table below describes the Q8_0 opt-in path. With the default, no Q8_0 copy is built or uploaded.
 
 | device | storage | kernel (activations F32, F32 accumulate) | hosts opted in | not narrowed |
 |---|---|---|---|---|

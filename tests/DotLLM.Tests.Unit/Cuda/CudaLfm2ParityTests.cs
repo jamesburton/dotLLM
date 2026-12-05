@@ -82,7 +82,7 @@ public sealed unsafe class CudaLfm2ParityTests(Xunit.Abstractions.ITestOutputHel
                 }
                 finally { MoeRouterNarrowing.FormatOverride = null; }
             }
-            var f32 = Run(QuantizationType.F32); var q8 = Run(null);
+            var f32 = Run(QuantizationType.F32); var q8 = Run(QuantizationType.Q8_0);
             double diff = 0; for (int i = 0; i < q8.Length; i++) diff = Math.Max(diff, Math.Abs(q8[i] - f32[i]));
             output.WriteLine($"max |CUDA LFM2 default - f32 router| = {diff:E3}");
             Assert.True(diff > 0, "default and F32 router gave bit-identical logits: the CUDA LFM2 host is not reading the Q8_0 router");

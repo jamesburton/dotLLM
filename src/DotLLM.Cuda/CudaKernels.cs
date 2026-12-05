@@ -2436,7 +2436,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
     /// </summary>
     public void LaunchMoeRouterQ8(nint routerQ8, nint xF32, nint logitsF32, int experts, int hidden, int tokens, nint stream)
     {
-        if (_moeRouterQ8Func == 0) throw new NotSupportedException("moe_router_q8_0.ptx is missing from the PTX directory (stale build); rebuild native/ptx or set DOTLLM_MOE_ROUTER=f32.");
+        if (_moeRouterQ8Func == 0) throw new NotSupportedException("moe_router_q8_0.ptx is missing from the PTX directory (stale build); rebuild native/ptx or leave DOTLLM_MOE_ROUTER unset (F32 router).");
         nint wArg = routerQ8, xArg = xF32, yArg = logitsF32;
         int nArg = experts, kArg = hidden;
         void** args = stackalloc void*[] { &wArg, &xArg, &yArg, &nArg, &kArg };

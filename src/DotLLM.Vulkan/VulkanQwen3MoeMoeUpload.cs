@@ -122,7 +122,7 @@ internal static class VulkanQwen3MoeMoeUpload
         private readonly VulkanDevice.Buffer _gate;
         /// <summary>Router weights <c>[experts, hidden]</c>; the type is <see cref="GateQuantType"/>. A diagnostic runtime selector (<see cref="RouterSelect"/>) can swap in a side-by-side candidate.</summary>
         public VulkanDevice.Buffer Gate => RouterSelect != 0 && GateAlt is { } alt && alt.TryGetValue(RouterSelect == 5 ? 2 : RouterSelect, out var b) ? b : _gate;
-        /// <summary>Device storage type of <see cref="Gate"/> (#2239 / #1107 rule 1): Q8_0 by default for a resident host-F32 router, F16 / BF16 / F32 via <c>DOTLLM_VK_MOE_ROUTER</c>; BF16 for an Edge0 router.</summary>
+        /// <summary>Device storage type of <see cref="Gate"/> (#2239 / #1107 rule 1): F32 by default for a resident host-F32 router, Q8_0 / F16 / BF16 / F32 via <c>DOTLLM_VK_MOE_ROUTER</c>; BF16 for an Edge0 router.</summary>
         public QuantizationType GateQuantType
         {
             get
@@ -135,7 +135,7 @@ internal static class VulkanQwen3MoeMoeUpload
         internal QuantizationType DefaultGateQt { get; init; } = QuantizationType.F32;
         /// <summary>Diagnostic side-by-side router copies keyed by selector code (1 F32, 2 Q8_0, 3 F16, 4 BF16); only with <c>DOTLLM_VK_MOE_ROUTER_ALL=1</c>.</summary>
         public Dictionary<int, VulkanDevice.Buffer>? GateAlt { get; init; }
-        /// <summary>Diagnostic runtime selector: 0 = the uploaded default, 1 F32, 2 Q8_0 (Q8_1 activations: the pre-contract path, kept as a control), 3 F16, 4 BF16, 5 Q8_0 with F32 activations (what the default does). Needs <c>DOTLLM_VK_MOE_ROUTER_ALL=1</c> at load for non-zero.</summary>
+        /// <summary>Diagnostic runtime selector: 0 = the uploaded default, 1 F32, 2 Q8_0 (Q8_1 activations: the pre-contract path, kept as a control), 3 F16, 4 BF16, 5 Q8_0 with F32 activations (what the q8_0 opt-in does). Needs <c>DOTLLM_VK_MOE_ROUTER_ALL=1</c> at load for non-zero.</summary>
         internal static int RouterSelect { get; set; }
         /// <summary>
         /// Routed-expert W1 (gate) bank. Layout depends on <see cref="W1QuantType"/>:
@@ -349,7 +349,7 @@ internal static class VulkanQwen3MoeMoeUpload
     }
 
     /// <summary>
-    /// Device format of a host-F32 router (<c>ffn_gate_inp</c>), #2239 / #1107 rule 1. <c>DOTLLM_MOE_ROUTER</c> (legacy <c>DOTLLM_VK_MOE_ROUTER</c>) = <c>q8_0</c> (default), <c>f16</c>, <c>bf16</c> or <c>f32</c> (opt-out), shared with CPU and CUDA (<see cref="DotLLM.Cpu.Kernels.MoeRouterNarrowing"/>).
+    /// Device format of a host-F32 router (<c>ffn_gate_inp</c>), #2239 / #1107 rule 1. <c>DOTLLM_MOE_ROUTER</c> (legacy <c>DOTLLM_VK_MOE_ROUTER</c>) = <c>f32</c> (default), <c>q8_0</c> (opt-in), <c>f16</c> or <c>bf16</c>, shared with CPU and CUDA (<see cref="DotLLM.Cpu.Kernels.MoeRouterNarrowing"/>).
     /// Q8_0 needs a hidden size that is a multiple of 32; anything else keeps F32. Accumulation is F32 in every kernel.
     /// </summary>
     internal static QuantizationType ResolveRouterQuantType(int hiddenSize) => DotLLM.Cpu.Kernels.MoeRouterNarrowing.Resolve(hiddenSize);   // one decision for CPU, CUDA and Vulkan

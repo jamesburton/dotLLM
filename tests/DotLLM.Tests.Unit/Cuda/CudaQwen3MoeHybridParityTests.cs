@@ -126,8 +126,8 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
     }
 
     /// <summary>
-    /// #2239 perturbation proof that the CUDA hybrid host really reads the Q8_0 router: the same fixture and tokens under the F32 router (<c>DOTLLM_MOE_ROUTER=f32</c> semantics via the
-    /// override) and the default must give DIFFERENT logits (a host that silently stayed on F32 would pass every parity test and fail only this), while each still matches the CPU model
+    /// #2239 perturbation proof that the CUDA hybrid host really reads the Q8_0 router: the same fixture and tokens under the F32 router (the default) and the opt-in Q8_0 router (<c>DOTLLM_MOE_ROUTER=q8_0</c> semantics via the
+    /// override) must give DIFFERENT logits (a host that silently stayed on F32 would pass every parity test and fail only this), while each still matches the CPU model
     /// that took the same router format.
     /// </summary>
     [SkippableFact]
@@ -144,7 +144,7 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
         {
             MoeRouterNarrowing.FormatOverride = QuantizationType.F32;
             cudaF32 = RunCudaPrefillLastRow(fixture, tokenIds, positions, ptxDir!, useKvCache: true);
-            MoeRouterNarrowing.FormatOverride = null;
+            MoeRouterNarrowing.FormatOverride = QuantizationType.Q8_0;
             cudaQ8 = RunCudaPrefillLastRow(fixture, tokenIds, positions, ptxDir!, useKvCache: true);
             cpuQ8 = RunCpuPrefillLastRow(fixture, tokenIds, positions, useKvCache: true);
         }

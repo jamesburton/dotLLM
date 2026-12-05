@@ -166,7 +166,7 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel : IModel
                     return Enumerable.Range(0, e).Select(j => bank.Ptr + (nint)(j * stride)).ToArray();
                 }
                 bool allF32 = moe.GateExpsRawQt == QuantizationType.F32 && moe.UpExpsRawQt == QuantizationType.F32 && moe.DownExpsRawQt == QuantizationType.F32;
-                // #2239: Q8_0 router by default (the same host bytes the CPU and Vulkan read); DOTLLM_MOE_ROUTER=f32 keeps F32.
+                // #2239: Q8_0 router only on DOTLLM_MOE_ROUTER=q8_0 (the same host bytes the CPU and Vulkan read); F32 by default.
                 nint routerQ8 = moe.GateQ8(e, h);
                 nint router = routerQ8 != 0 ? UploadBytes(routerQ8, Dequantize.RowByteSize((long)e * h, QuantizationType.Q8_0)) : UploadFloats(moe.Gate);
                 dst.Moe = new(e, moe.NumExpertsPerTok, h, f, true, router,

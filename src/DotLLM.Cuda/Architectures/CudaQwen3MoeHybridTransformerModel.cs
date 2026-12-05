@@ -1447,7 +1447,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         MoeLayerWeights.ValidateF32ExpertSource(moe.W3, E, "ffn_up_exps.weight");
         MoeLayerWeights.ValidateF32ExpertSource(moe.W2, E, "ffn_down_exps.weight");
 
-        // Router gate [E, hidden]: Q8_0 by default (#2239, DOTLLM_MOE_ROUTER=f32 keeps F32), F32 otherwise.
+        // Router gate [E, hidden]: F32 by default; Q8_0 on DOTLLM_MOE_ROUTER=q8_0 (#2239).
         nint gateRouterDevice = UploadRouter(moe, hiddenSize, allocs, out var gateRouterQt);
 
         // Routed experts — concatenate W1/W3 ([I, hidden]) and W2 ([hidden, I]) into fused
@@ -1816,7 +1816,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// </summary>
     private static DeviceMoe UploadMoeLayer(MoeLayerWeights moe, int hiddenSize, List<nint> allocs)
     {
-        // Router gate weight [numExperts, hiddenSize]: Q8_0 by default (#2239), F32 with DOTLLM_MOE_ROUTER=f32.
+        // Router gate weight [numExperts, hiddenSize]: F32 by default; Q8_0 with DOTLLM_MOE_ROUTER=q8_0 (#2239).
         nint gateDevice = UploadRouter(moe, hiddenSize, allocs, out var gateRouterQt);
 
         // Routed expert raw quant views — single contiguous H2D per fused-experts tensor.

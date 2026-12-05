@@ -3762,7 +3762,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             _kernels.MatMulQ8Gemm.Record(cmdBuf, weights, _state.NormOutput, output, m: numE, k: hidden, n: seqLen);
     }
 
-    /// <summary>Diagnostic (probe/tests only): selector code of a candidate router to run beside the main one on identical inputs; 0 = off (2 = Q8_0 read with Q8_1 activations, 5 = Q8_0 with F32 activations = the default path). Needs <c>DOTLLM_VK_MOE_ROUTER_ALL=1</c>.</summary>
+    /// <summary>Diagnostic (probe/tests only): selector code of a candidate router to run beside the main one on identical inputs; 0 = off (2 = Q8_0 read with Q8_1 activations, 5 = Q8_0 with F32 activations = the DOTLLM_MOE_ROUTER=q8_0 path). Needs <c>DOTLLM_VK_MOE_ROUTER_ALL=1</c>.</summary>
     internal static int RouterShadow { get; set; }
     /// <summary>Diagnostic (tests only): capture the router input and the MAIN router's logits at every router site of the next forwards (see <see cref="RouterCaptureTake"/>); works on the default Q8_0 path.</summary>
     internal static bool RouterCapture { get; set; }

@@ -6,11 +6,12 @@ using DotLLM.Core.Configuration;
 namespace DotLLM.Cpu.Kernels;
 
 /// <summary>
-/// #2239 / #1107 rule 1: the MoE router (<c>ffn_gate_inp</c>) is stored as Q8_0 instead of F32 on every device (CPU, CUDA, Vulkan), read in place by the
-/// Q8_0 GEMV/GEMM kernels, F32 accumulation. This is the ONE place that decides the format, so the three devices cannot disagree.
+/// #2239 / #1107 rule 1: the MoE router (<c>ffn_gate_inp</c>) CAN be stored as Q8_0 instead of F32 on every device (CPU, CUDA, Vulkan), read in place by the
+/// Q8_0 GEMV/GEMM kernels, F32 accumulation. The default is F32 (James, 2026-12-05: Q8_0 raised the real-model CPU KL 0.0222 -> 0.0273 and only 76.6% of top-8 sets
+/// were identical); Q8_0 is opt-in. This is the ONE place that decides the format, so the three devices cannot disagree.
 /// </summary>
 /// <remarks>
-/// <b>Toggle.</b> <c>DOTLLM_MOE_ROUTER=f32</c> keeps the F32 router on all three devices (A/B and fallback). <c>q8_0</c> (default) narrows. Vulkan additionally accepts
+/// <b>Toggle.</b> <c>DOTLLM_MOE_ROUTER=q8_0</c> opts in to the narrow router on all three devices; unset or <c>f32</c> (default) keeps F32. Vulkan additionally accepts
 /// <c>f16</c> / <c>bf16</c> (diagnostic formats; <c>DOTLLM_VK_MOE_ROUTER</c> is the legacy spelling). Q8_0 needs a hidden size that is a multiple of 32, else F32.
 /// <para/>
 /// <b>Opt-in per host.</b> Only the hosts that were validated (Qwen3.5/3.6 MoE hybrid, LFM2-MoE, qwen4exp and their MTP heads, on every device, including layers the Vulkan
@@ -29,7 +30,7 @@ public static unsafe class MoeRouterNarrowing
     /// <summary>Test / probe override of the environment (null = read the environment).</summary>
     public static QuantizationType? FormatOverride { get; set; }
 
-    /// <summary>Router storage format for a layer of hidden size <paramref name="hiddenSize"/>: Q8_0 by default, F32 on opt-out or when <c>hidden % 32 != 0</c>.</summary>
+    /// <summary>Router storage format for a layer of hidden size <paramref name="hiddenSize"/>: F32 by default; Q8_0 only on opt-in (and F32 again when <c>hidden % 32 != 0</c>).</summary>
     public static QuantizationType Resolve(int hiddenSize)
     {
         var qt = FormatOverride ?? ParseEnv();
@@ -43,10 +44,10 @@ public static unsafe class MoeRouterNarrowing
         string? v = Environment.GetEnvironmentVariable(EnvVar) ?? Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER");
         return v?.ToLowerInvariant() switch
         {
-            "f32" => QuantizationType.F32,
             "f16" => QuantizationType.F16,
             "bf16" => QuantizationType.BF16,
-            _ => QuantizationType.Q8_0,
+            "q8_0" or "q8" => QuantizationType.Q8_0,
+            _ => QuantizationType.F32,   // default (James, 2026-12-05): F32 router; Q8_0 is opt-in
         };
     }
 
