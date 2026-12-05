@@ -24,6 +24,10 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
     /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    /// <remarks>Covered by <c>AdapterSpeculationIdentityTests</c> (draft model and prompt lookup, streaming and not, with rejections).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
     /// <summary>Q8_0 block: 2 bytes (Half scale) + 32 bytes (sbyte values).</summary>
     private const int Q8_0BlockBytes = QuantFormat.Q8_0BlockBytes;
 

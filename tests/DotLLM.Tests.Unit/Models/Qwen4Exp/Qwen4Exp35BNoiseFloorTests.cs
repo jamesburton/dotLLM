@@ -87,11 +87,11 @@ public sealed class Qwen4Exp35BNoiseFloorTests
             float savedNoise = Qwen4ExpTransformerModel.DiagMoeInputNoise;
             try
             {
-                foreach (float eps in new[] { 1e-3f, 4e-3f, 5e-2f })
+                foreach (float eps in new[] { 0f, 1e-5f, 1e-4f, 1e-3f, 4e-3f, 5e-2f })
                 {
                     Qwen4ExpTransformerModel.DiagMoeInputNoise = eps;
                     var noisy = Run(q, r, chunks, V);
-                    _output.WriteLine($"MoE-input noise {eps:E1}: self-KL vs base {MeanSelf(baseLogits, noisy):E3}, KL vs llama.cpp {OracleKl(noisy):E3}");
+                    _output.WriteLine($"MoE-input noise {eps:E1} (0 = run-to-run repeat): self-KL vs base {MeanSelf(baseLogits, noisy):E3}, KL vs llama.cpp {OracleKl(noisy):E3}");
                 }
             }
             finally { Qwen4ExpTransformerModel.DiagMoeInputNoise = savedNoise; }

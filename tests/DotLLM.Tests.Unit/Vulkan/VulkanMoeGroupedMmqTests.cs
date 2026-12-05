@@ -1,3 +1,5 @@
+using DotLLM.Core.Configuration;
+using DotLLM.Cpu.Kernels;
 using DotLLM.Vulkan;
 using DotLLM.Vulkan.Kernels;
 using Xunit;
@@ -95,5 +97,99 @@ public sealed class VulkanMoeGroupedMmqTests
         for (int i = 0; i < actual.Length; i++) { double d = actual[i] - expected[i]; num += d * d; den += (double)expected[i] * expected[i]; }
         double rel = Math.Sqrt(num / Math.Max(den, 1e-30));
         Assert.True(rel < 0.02, $"{quant} tile {tileN} counts={counts} indirect={indirect}: relL2 {rel:E3} vs unquantized-activation CPU GEMM");
+    }
+
+    /// <summary>
+    /// #2239 V1: the grouped IQ4_XS dp4a MMQ kernel (qwen4exp layers 0-7 gate/up) over RANDOM IQ4_XS blocks (every byte feeds the result: a swapped nibble half,
+    /// a wrong sub-block scale bit or a misplaced qs offset is O(1) wrong) against the production CPU dequant dotted in double with UNQUANTIZED activations.
+    /// The only expected gap is the Q8_1 activation rounding. Expert row counts straddle the 32-row tile edge (0, 1, 15, 16, 17, 31, 32, 33, 40), m is not a
+    /// multiple of the 64-row weight tile, and K covers one and several super-blocks (the kernel folds its partial sums every 4 super-blocks).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(100, 256, "3,0,17,40,1,16,15,31,32,33", false)]
+    [InlineData(100, 256, "3,0,17,40,1,16,15,31,32,33", true)]
+    [InlineData(130, 2048, "5,7,1,0,20,32,33,64", false)]
+    [InlineData(130, 2048, "5,7,1,0,20,32,33,64", true)]
+    [InlineData(64, 1280, "16,15,17,1", true)]            // 5 super-blocks: crosses the flush interval
+    public void Iq4Xs_MatchesCpuDequantOracle(int m, int k, string counts, bool indirect)
+    {
+        const int tileN = 32;
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var device = VulkanDevice.Create();
+        Skip.IfNot(MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Iq4Xs), "IQ4_XS MMQ SPIR-V unavailable.");
+        using var quantRows = QuantizeQ8_1RowsKernel.TryCreate(device, spvDir);
+        Skip.If(quantRows is null, "quantize_q8_1_rows.spv unavailable.");
+        using var kernel = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Iq4Xs);
+        Assert.Equal(tileN, kernel.SelectRowTile(1));
+
+        int[] expertRows = Array.ConvertAll(counts.Split(','), int.Parse);
+        int numExperts = expertRows.Length;
+        uint[] offsets = new uint[numExperts + 1];
+        int rows = 0;
+        for (int e = 0; e < numExperts; e++) { offsets[e] = (uint)rows; rows += expertRows[e]; }
+        offsets[numExperts] = (uint)rows;
+
+        const int blockBytes = 136;
+        int rowBytes = k / 256 * blockBytes;
+        var rng = new Random(0x2239 + m * 31 + k + rows);
+        byte[] bank = new byte[(long)numExperts * m * rowBytes];
+        rng.NextBytes(bank);
+        for (long off = 0; off + blockBytes <= bank.Length; off += blockBytes)
+            IqBlockScale.Set(bank, off, blockBytes, (Half)(0.002f + (float)rng.NextDouble() * 0.02f));
+        float[] x = new float[(long)rows * k];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
+
+        float[] expected = new float[(long)rows * m];
+        var w = new float[k];
+        unsafe
+        {
+            fixed (byte* bankPtr = bank)
+                for (int e = 0; e < numExperts; e++)
+                    for (int mm = 0; mm < m && expertRows[e] > 0; mm++)
+                    {
+                        Dequantize.ToFloat32((nint)(bankPtr + ((long)e * m + mm) * rowBytes), k, QuantizationType.IQ4_XS, w);
+                        for (int r = (int)offsets[e]; r < offsets[e + 1]; r++)
+                        {
+                            double acc = 0;
+                            for (int i = 0; i < k; i++) acc += (double)w[i] * x[(long)r * k + i];
+                            expected[(long)r * m + mm] = (float)acc;
+                        }
+                    }
+        }
+
+        using var bufW = device.Allocate(bank.Length);
+        using var bufX = device.Allocate((long)rows * k * sizeof(float));
+        using var bufXq = device.Allocate(QuantizeQ8_1RowsKernel.PackedBytes(rows, k));
+        using var bufXds = device.Allocate(QuantizeQ8_1RowsKernel.ScaleBytes(rows, k));
+        using var bufOff = device.Allocate(Math.Max(offsets.Length, MoeBuildTileListKernel.OffsetsBufferUints(numExperts, rows)) * sizeof(uint));
+        using var bufArgs = device.Allocate(64);
+        using var bufY = device.Allocate((long)rows * m * sizeof(float));
+        device.Upload(bank, bufW);
+        device.Upload(x, bufX);
+        device.Upload(System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(offsets), bufOff);
+        using (var ctx = device.CreateSubmitContext())
+        {
+            ctx.Begin();
+            quantRows!.Record(ctx.CommandBuffer, bufX, bufXq, bufXds, rows, k);
+            KernelSupport.ComputeToComputeBarrier(ctx.CommandBuffer);
+            if (indirect)
+            {
+                using var build = MoeBuildTileListKernel.Create(device, spvDir);
+                build.Record(ctx.CommandBuffer, bufOff, bufArgs, numExperts, kernel.MTiles(m), kernel.MTiles(m), tileRows: tileN);
+                KernelSupport.ComputeToIndirectAndComputeBarrier(ctx.CommandBuffer);
+                kernel.RecordIndirect(ctx.CommandBuffer, bufW, bufXq, bufXds, bufOff, bufY, bufArgs, 0, m, k, rows, numExperts, tileN);
+            }
+            else
+                kernel.Record(ctx.CommandBuffer, bufW, bufXq, bufXds, bufOff, bufY, m, k, rows, numExperts, tileN, maxRowsPerExpert: expertRows.Max());
+            ctx.SubmitAndWait();
+        }
+
+        float[] actual = new float[(long)rows * m];
+        device.Download(bufY, actual);
+        double num = 0, den = 0;
+        for (int i = 0; i < actual.Length; i++) { double d = actual[i] - expected[i]; num += d * d; den += (double)expected[i] * expected[i]; }
+        Assert.True(den > 1e-6, "reference output is degenerate: the comparison would be vacuous.");
+        double rel = Math.Sqrt(num / den);
+        Assert.True(rel < 0.02, $"IQ4_XS MMQ m={m} k={k} counts={counts} indirect={indirect}: relL2 {rel:E3} vs unquantized-activation CPU dequant GEMM");
     }
 }
