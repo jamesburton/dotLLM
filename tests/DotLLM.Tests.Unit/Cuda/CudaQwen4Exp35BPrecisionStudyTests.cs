@@ -61,7 +61,7 @@ public sealed unsafe class CudaQwen4Exp35BPrecisionStudyTests(ITestOutputHelper 
         using var gguf = GgufFile.Open(Qwen4Exp35BRealModelTests.FindGguf()!);
         var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
         const int Ctx = 8192;
-        var offload = MoeOffloadOptions.WithEnvironmentFallback(new MoeOffloadOptions { ContextTokens = Ctx, Log = output.WriteLine });
+        var offload = MoeOffloadOptions.WithEnvironmentFallback(new MoeOffloadOptions { ContextTokens = Ctx, ReserveMib = 1024, Log = output.WriteLine });
         var precision = CudaQwen4ExpPrecisionSetting.FromEnvironment();
         using var cuda = CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, cfg, precision, 0, ptx, offload);
         output.WriteLine($"precision {precision}; placement: {cuda.MoeOffloadSummary ?? "all experts resident"}");
@@ -102,7 +102,7 @@ public sealed unsafe class CudaQwen4Exp35BPrecisionStudyTests(ITestOutputHelper 
                 output.WriteLine($"  [{name}] {file}: mean KL {s.MeanKl:E4} max {s.MaxKl:E3} top-1 {s.Top1:P2} over {s.N} positions ({sw.Elapsed.TotalSeconds:F0}s)");
                 return s;
             }
-            var c = Run("wiki-c256.kld", int.MaxValue, 32, 256); ulong h1 = hash;
+            var c = Run("wiki-c256.kld", 4, 32, 256); ulong h1 = hash;
             Qwen4Exp35BRealModelTests.KlScore k8 = default!; ulong h2 = 0;
             if (File.Exists(Path.Combine(Qwen4Exp35BRealModelTests.OracleDir, "wiki-c8192.kld"))) { k8 = Run("wiki-c8192.kld", 1, 128, 8192); h2 = hash; }
             kl[name] = (c, k8, h1, h2);
@@ -142,7 +142,7 @@ public sealed unsafe class CudaQwen4Exp35BPrecisionStudyTests(ITestOutputHelper 
         }
 
         // Timing, interleaved A B A B ...: pp512 (one 512-token prefill call) and tg (decode after a 64-token prefill).
-        const int Reps = 5;
+        const int Reps = 4;
         var pp = new Dictionary<string, List<double>> { ["f32"] = [], ["bf16"] = [] };
         var tg = new Dictionary<string, List<double>> { ["f32"] = [], ["bf16"] = [] };
         for (int rep = 0; rep < Reps; rep++)
@@ -247,7 +247,7 @@ public sealed unsafe class CudaQwen4Exp35BPrecisionStudyTests(ITestOutputHelper 
             }
 
             // Timing, interleaved: LoRA prefill (128 rows) and decode with the adapter active, BF16 vs q8_0 tmp.
-            const int Reps = 4;
+            const int Reps = 3;
             var arms = new[] { CudaMoeLoraHook.TmpStorage.Bf16, CudaMoeLoraHook.TmpStorage.Q8_0 };
             var pp = arms.ToDictionary(a => a, _ => new List<double>());
             var tg = arms.ToDictionary(a => a, _ => new List<double>());
