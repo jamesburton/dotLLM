@@ -29,7 +29,9 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
     private const float AbsTol = 2e-3f, RelTol = 5e-3f, EffectFrac = 0.01f, BfEffectFrac = 0.03f, MutantFrac = 0.10f, EffectMin = 2e-3f;
     // The compact arm (BF16 residual, F16 mixer scratch, F16-activation delta, BF16 stage-1 tmp: the production default) compared on the adapter EFFECT. #2252 review: the old 25% let
     // DropScale (0.087 of 0.351 = 25%) survive; the bound now sits between the healthy compact maximum and the mutants, which must clear CompactMutantFrac.
-    private const float CompactEffectFrac = 0.10f, CompactMutantFrac = 0.15f;
+    // RTX 3060 (framework, 2026-12-05, 17cfd1854): healthy compact max |effect diff| / effect 0.0071..0.171 over the 13 kinds (worst: mlp_hyper_connection block_inject 0.171 and
+    // input_mix_weight_up 0.170, small effects near the ~1.5e-2 absolute compact floor), 0.008..0.129 in the mutant runs; the compact mutants: DropScale 0.59, every other 1.0..1.17.
+    private const float CompactEffectFrac = 0.20f, CompactMutantFrac = 0.40f;
     private static readonly Qwen4ExpReferenceFixture Fx = Qwen4ExpReferenceFixture.Load("tiny_model.json");
 
     private readonly ITestOutputHelper _out;
