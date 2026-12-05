@@ -405,7 +405,7 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         var gpu = Gpu(ptx, "base.gguf", precision: compact ? CudaQwen4ExpPrecision.Compact : CudaQwen4ExpPrecision.Reference);
         int T = 24; int[] ids = Ids.AsSpan(0, T).ToArray();
         float[] cpuBase = CpuRun(cpu, ids, null);
-        var adapter = Adapter($"new-{kind}", NewSites(cpu.Config, seed: 21, kind, gain: kind == "mlp.gate" ? 3f : 1f));
+        var adapter = Adapter($"new-{kind}", NewSites(cpu.Config, seed: 21, kind, gain: kind == "mlp.gate" ? 3f : (compact ? 6f : 1f)));   // the compact arm has a ~1e-2 absolute noise floor (BF16 residual, F16 scratch): a larger adapter keeps the effect above it
         float[] cpuAd = CpuRun(cpu, ids, adapter);
         float effect = MaxDiff(cpuBase, cpuAd);
         float[] gpuBase = GpuRun(gpu, ids, null), gpuAd = GpuRun(gpu, ids, adapter);

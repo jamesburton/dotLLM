@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Cpu.Kernels;
@@ -407,6 +408,65 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly)
         => ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly);
 
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
+        => ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, adapter: adapter);
+
+    /// <summary>
+    /// Applies a runtime LoRA adapter (#2161), never merged: the QSA <c>q_proj</c> (fused q-and-gate), <c>k_proj</c>, <c>v_proj</c>, <c>o_proj</c>, the Gated-DeltaNet
+    /// projections and the routed experts, the same sites and the same names as the CPU model, through the Qwen3.5 MoE hybrid's delta kernels (F16 factors, fused two-dispatch delta, indexed
+    /// per-expert kernel). The sparse QSA attention core sits between the adapted projections and needs no hook of its own. The MTP head, the n-gram branch, the
+    /// hyper-connection mixers, the QSA indexer, the shared expert, the router, the embeddings and the LM head are not adaptable (refused).
+    /// </summary>
+    public bool SupportsRuntimeLora => true;
+
+    private ILoraAdapter? _loraAdmitted;
+
+    /// <summary>
+    /// The site names this host's LoRA admission can accept (#2215, #2252; routed experts as <c>mlp.experts.0.*</c> samples of the <c>mlp.experts.{j}.*</c> pattern): the CPU model's contract
+    /// (<c>Qwen4ExpLoraContext</c>) plus the shared expert, router, shared-expert gate and gated-residual mixers. Each is staged by the uploader under <see cref="LoraSiteContract"/>.
+    /// </summary>
+    internal static readonly string[] VulkanLoraSiteNames =
+    [
+        "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj",
+        "mlp.experts.0.gate_proj", "mlp.experts.0.up_proj", "mlp.experts.0.down_proj",
+        "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj", "mlp.gate", "mlp.shared_expert_gate",
+        "attn_hyper_connection.input_mix_weight_down", "attn_hyper_connection.input_mix_weight_up", "attn_hyper_connection.block_inject_weight",
+        "mlp_hyper_connection.input_mix_weight_down", "mlp_hyper_connection.input_mix_weight_up", "mlp_hyper_connection.block_inject_weight",
+        "hyper_connection_mixer.input_mix_weight_down", "hyper_connection_mixer.input_mix_weight_up",
+    ];
+
+    /// <summary>True when <paramref name="proj"/> is a site name this host's admission can accept (shape and layer fit are admission's own checks).</summary>
+    internal static bool IsVulkanLoraSiteName(string proj)
+        => Array.IndexOf(VulkanLoraSiteNames, proj) >= 0 || proj.StartsWith("mlp.experts.", StringComparison.Ordinal);
+
+    /// <summary>This host's uploader contract (#2215): routed experts packed per (layer, projection), every other admitted site staged (the driven Qwen3.5 core applies them).</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanQwen4ExpTransformerModel), PackExperts: true);
+
+    /// <summary>Test seam (mutants, proof counters): the shared Qwen3.5 MoE hybrid core's LoRA hooks drive this model's layers.</summary>
+    internal VulkanQwen3MoeHybridTransformerModel.LoraMutantVk LoraMut { get => _core.LoraMut; set => _core.LoraMut = value; }
+
+    /// <summary>Test seam: the factor storage format for the next adapter upload (null = <c>DOTLLM_VK_LORA_FACTORS</c>, F16 by default).</summary>
+    internal VulkanLoraAdapter.FactorFormat? LoraFactorFormat { get => _core.FactorFormatOverride; set => _core.FactorFormatOverride = value; }
+
+    /// <summary>Test seam: store the stage-1 scratch as BF16 (null = <c>DOTLLM_LORA_TMP</c>).</summary>
+    internal bool? LoraTmpBf16 { get => _core.LoraTmpBf16Override; set => _core.LoraTmpBf16Override = value; }
+
+    /// <summary>Proof counters: token-level delta dispatches, expert delta dispatches, decode forwards that took the adapter-aware route instead of the fused single-token MoE chain.</summary>
+    internal long LoraSiteDispatches => _core.LoraSiteDispatches;
+    internal long LoraExpertDispatches => _core.LoraExpertDispatches;
+    internal long LoraSingleTokenMoeBypasses => _core.LoraSingleTokenMoeBypasses;
+
+    /// <inheritdoc/>
+    /// <remarks>Whole-adapter admission before any device work: site names, layer kinds and shapes (the CPU model's checks) and the device's rank, descriptor and expert-layout limits.</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _loraAdmitted)) return;
+        Qwen4ExpLoraContext.RequireAcceptable(adapter, Config);
+        _core.Q4RequireLoraDeviceFit(adapter, "qwen4exp", _moe);
+        _loraAdmitted = adapter;
+    }
+
     /// <summary>
     /// Per-sequence loop over the forward: each request's <see cref="SequenceForwardRequest.GdnState"/> (a
     /// <see cref="VulkanQwen4ExpSequenceState"/>) is threaded through, with the QSA K/V rows in the request's KV cache. Returns the LAST
@@ -425,8 +485,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             if (requests[i].GdnState is not null and not VulkanQwen4ExpSequenceState)
                 throw new ArgumentException(
                     $"Request {i} carries a {requests[i].GdnState!.GetType().Name}; qwen4exp on Vulkan needs a VulkanQwen4ExpSequenceState.", nameof(requests));
-            if (requests[i].Adapter is not null)
-                throw new NotSupportedException("LoRA adapters are not supported by the Vulkan qwen4exp model (CPU only, #845).");
+            if (requests[i].Adapter is { } ra) RequireAdapterAcceptable(ra);   // every request admitted before the first one runs
         }
         var results = new List<ITensor>(requests.Count);
         try
@@ -434,7 +493,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             foreach (var r in requests)
             {
                 var st = (VulkanQwen4ExpSequenceState?)r.GdnState ?? _defaultState;
-                results.Add(ForwardCore(r.TokenIds.Span, r.Positions.Span, deviceId, st, r.KvCache, lastTokenLogitsOnly: true));
+                results.Add(ForwardCore(r.TokenIds.Span, r.Positions.Span, deviceId, st, r.KvCache, lastTokenLogitsOnly: true, adapter: r.Adapter));
             }
         }
         catch
@@ -483,7 +542,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     }
 
     private ITensor ForwardChunked(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, VulkanQwen4ExpSequenceState state,
-                                   IKvCache? kvCache, bool lastTokenLogitsOnly, bool allRows, int cap, VulkanQwen4ExpMtpState? mtp = null)
+                                   IKvCache? kvCache, bool lastTokenLogitsOnly, bool allRows, int cap, VulkanQwen4ExpMtpState? mtp = null, ILoraAdapter? adapter = null)
     {
         int total = tokenIds.Length;
         bool wantAll = allRows || (!lastTokenLogitsOnly && total <= _allRowLogitsLimit);
@@ -495,7 +554,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             {
                 int n = Math.Min(cap, total - a);
                 var part = ForwardCore(tokenIds.Slice(a, n), positions.Slice(a, n), deviceId, state, kvCache, lastTokenLogitsOnly: !wantAll,
-                    mtp: mtp, snapRows: 0, allRows: wantAll);   // each chunk absorbs into the MTP head as its own batch (carry/seed chain across calls, #2011)
+                    mtp: mtp, snapRows: 0, allRows: wantAll, adapter: adapter);   // each chunk absorbs into the MTP head as its own batch (carry/seed chain across calls, #2011)
                 if (wantAll)
                 {
                     using (part)
@@ -518,11 +577,20 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     }
 
     private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, VulkanQwen4ExpSequenceState state,
-                                IKvCache? kvCache, bool lastTokenLogitsOnly, VulkanQwen4ExpMtpState? mtp = null, int snapRows = 0, bool allRows = false)
+                                IKvCache? kvCache, bool lastTokenLogitsOnly, VulkanQwen4ExpMtpState? mtp = null, int snapRows = 0, bool allRows = false,
+                                ILoraAdapter? adapter = null)
+    {
+        try { return ForwardCoreBody(tokenIds, positions, deviceId, state, kvCache, lastTokenLogitsOnly, mtp, snapRows, allRows, adapter); }
+        finally { if (adapter is not null) _core.LoraEnd(); }   // the body ends the scope after the layer loop; this covers a throw inside it
+    }
+
+    private ITensor ForwardCoreBody(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, VulkanQwen4ExpSequenceState state,
+                                IKvCache? kvCache, bool lastTokenLogitsOnly, VulkanQwen4ExpMtpState? mtp, int snapRows, bool allRows, ILoraAdapter? adapter)
     {
         ArgumentNullException.ThrowIfNull(state);
+        if (adapter is not null) RequireAdapterAcceptable(adapter);   // whole-adapter admission before any device work (cached per adapter instance)
         if (snapRows == 0 && tokenIds.Length > MaxRowsPerForward && tokenIds.Length == positions.Length)
-            return ForwardChunked(tokenIds, positions, deviceId, state, kvCache, lastTokenLogitsOnly, allRows, MaxRowsPerForward, mtp);
+            return ForwardChunked(tokenIds, positions, deviceId, state, kvCache, lastTokenLogitsOnly, allRows, MaxRowsPerForward, mtp, adapter);
         if (snapRows > 0 && !ReferenceEquals(state, _defaultState))
             throw new InvalidOperationException("Row snapshots are only recorded on the model-owned state.");
         VulkanNemotronHKvCache kv;
@@ -565,6 +633,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                                             $"{_qsa.DenseLimit} tokens, this call would reach {state.Length + T}.");
         _qsa.EnsureRows(T);                    // QSA scratch + the sequence's indexer cache (#819); allocated before any recording starts
         _qsa.Begin(state.Indexer);
+        if (adapter is not null) _core.LoraBegin(adapter, T);   // #2161: stage the factors, size the stage-1 scratch; every layer recorder below consults it
 
         // Speculative verify (#820): record the recurrent state after each of the first T-1 rows (GDN scan twin + conv windows + n-gram state).
         _snapValid = false;
@@ -606,8 +675,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         int splitAt = !splitHalves && _tier is null && DecodeSplitLayers > 0 && Trace is null && (!_core.Q4StageProfiling || StageTimestamps)
             ? (_ple is not null ? _pleLayer : 0) + DecodeSplitLayers : -1;
 
-        void GrRead(VulkanQwen4ExpGrWeights w, VulkanDevice.Buffer src, int tokens, bool inject)
-            => RecordGrRead(cmd, w, src, st.NormOutput, tokens, inject);
+        void GrRead(VulkanQwen4ExpGrWeights w, VulkanDevice.Buffer src, int tokens, bool inject, string? loraStem = null, int loraLayer = -1)
+            => RecordGrRead(cmd, w, src, st.NormOutput, tokens, inject, loraStem, loraLayer);
 
         _core.Q4DecodeMr = DecodeMoeMr;
         Begin();
@@ -693,7 +762,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             }
 
             // ── token mixer ──
-            GrRead(_attnGr[il], _res, T, inject: true);
+            GrRead(_attnGr[il], _res, T, inject: true, Qwen4ExpLoraSites.AttnHc, il);
             if (Config.HybridLayout!.LayerKind[il] == HybridLayerKind.GatedDeltaNet)
                 _core.Q4RecordGdn(cmd, il, T, _eps, state.Gdn, _sigmoidGate, snap);
             else
@@ -705,8 +774,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             if (splitHalves) { End(); Begin(); }
 
             // ── MoE ──
-            GrRead(_ffnGr[il], _res, T, inject: true);
-            _core.Q4RecordMoe(cmd, _moe[il], T);
+            GrRead(_ffnGr[il], _res, T, inject: true, Qwen4ExpLoraSites.MlpHc, il);
+            _core.Q4RecordMoe(cmd, _moe[il], T, il);
             Barrier();
             _core.Q4Stage("moe_total");
             _gr.RecordWrite(cmd, _res, st.NormOutput, _gains, T, S, H);
@@ -725,6 +794,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             }
         }
 
+        // The head mixer is adapted (#2252, model-level sites); the LM head and the MTP absorb are the base model's (as on the CPU): the adapter scope ends after the head mixer is recorded.
+
         // ── head mixer (replaces the final norm) + LM head: the LAST row, or every row when the caller opted in (perplexity) ──
         int rows = allRows || (!lastTokenLogitsOnly && T <= _allRowLogitsLimit) ? T : 1;
         var w0 = _core.Q4Weights;
@@ -732,7 +803,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         {
             VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, _res, _headRes, (ulong)((T - 1) * rowBytes), 0, (ulong)rowBytes);
             Barrier();
-            GrRead(_headGr, _headRes, 1, inject: false);
+            GrRead(_headGr, _headRes, 1, inject: false, Qwen4ExpLoraSites.HeadHc, Qwen4ExpLoraSites.HeadLayer);
+            if (adapter is not null) _core.LoraEnd();
             _core.Q4Stage("head_gr");
             _core.Q4RecordMatmul(cmd, w0.OutputWeight, w0.OutputDeviceQuantType, st.NormOutput, st.Logits,
                 outputDim: w0.OutputOutputDim, inputDim: w0.OutputInputDim, seqLen: 1);
@@ -746,7 +818,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
         // All rows: head mixer over all T rows, then the LM head in chunks so the device logits scratch stays small
         // (a 2K window x 248K vocab is 2 GB; the host result tensor is the only full-size allocation).
-        GrRead(_headGr, _res, T, inject: false);
+        GrRead(_headGr, _res, T, inject: false, Qwen4ExpLoraSites.HeadHc, Qwen4ExpLoraSites.HeadLayer);
+        if (adapter is not null) _core.LoraEnd();
         _core.Q4Stage("head_gr");
         const int Chunk = 32;
         EnsureHeadChunk(Chunk);
@@ -865,7 +938,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     }
 
     /// <summary>GR read: group-RMS(src) -> low-rank mix -> block input written to <paramref name="dst"/>; inject gains when requested.</summary>
-    private void RecordGrRead(nint cmd, VulkanQwen4ExpGrWeights w, VulkanDevice.Buffer src, VulkanDevice.Buffer dst, int tokens, bool inject)
+    private void RecordGrRead(nint cmd, VulkanQwen4ExpGrWeights w, VulkanDevice.Buffer src, VulkanDevice.Buffer dst, int tokens, bool inject,
+                              string? loraStem = null, int loraLayer = -1)
     {
         int S = _streams, H = _hidden, row = S * H;
         long rowBytes = (long)row * 4;
@@ -896,6 +970,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         if (fast && inject) _core.Q4RecordMatmul(cmd, w.Inject!, w.InjectQt, _xn, _gains, outputDim: S, inputDim: row, seqLen: tokens);
         KernelSupport.ComputeTransferFullBarrier(cmd);
         _core.Q4Stage("gr.down");
+        // #2252: the adapter's deltas join the projection outputs where the CPU host's do. down: before the low-rank activation; inject (fast path: its GEMV ran with the down one): before the inject-gain activation.
+        if (loraStem is not null)
+        {
+            _core.Q4RecordLora(cmd, loraLayer, loraStem + Qwen4ExpLoraSites.Down, _xn, _low, tokens, row, _lowRank);
+            if (fast && inject) _core.Q4RecordLora(cmd, loraLayer, loraStem + Qwen4ExpLoraSites.Inject, _xn, _gains, tokens, row, S);
+        }
         _gr.RecordActivateLowRank(cmd, _low, tokens * _lowRank, S);
         KernelSupport.ComputeTransferFullBarrier(cmd);
         _core.Q4Stage("gr.act");
@@ -903,6 +983,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _core.Q4RecordMatmul(cmd, w.Up, w.UpQt, _low, _mix, outputDim: row, inputDim: _lowRank, seqLen: tokens);
         KernelSupport.ComputeTransferFullBarrier(cmd);
         _core.Q4Stage("gr.up");
+        if (loraStem is not null) _core.Q4RecordLora(cmd, loraLayer, loraStem + Qwen4ExpLoraSites.Up, _low, _mix, tokens, _lowRank, row);   // before the mix-and-mean
         _gr.RecordMixMean(cmd, dst, _mix, _xn, tokens, S, H);
         if (inject && fast) _gr.RecordInjectGains(cmd, _gains, tokens, S);   // independent of the mix-mean: same barrier slot
         KernelSupport.ComputeTransferFullBarrier(cmd);
@@ -912,6 +993,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _core.Q4RecordMatmul(cmd, w.Inject!, w.InjectQt, _xn, _gains, outputDim: S, inputDim: row, seqLen: tokens);
             KernelSupport.ComputeTransferFullBarrier(cmd);
             _core.Q4Stage("gr.inject_mm");
+            if (loraStem is not null) _core.Q4RecordLora(cmd, loraLayer, loraStem + Qwen4ExpLoraSites.Inject, _xn, _gains, tokens, row, S);
             _gr.RecordInjectGains(cmd, _gains, tokens, S);
             KernelSupport.ComputeTransferFullBarrier(cmd);
             _core.Q4Stage("gr.inject_gains");

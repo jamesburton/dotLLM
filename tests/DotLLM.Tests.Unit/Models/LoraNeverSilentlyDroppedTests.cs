@@ -57,6 +57,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         "VulkanInkling2TransformerModel",
         "VulkanQwen3HybridDenseTransformerModel",
         "VulkanQwen3MoeHybridTransformerModel",
+        "VulkanQwen4ExpTransformerModel",
         "VulkanTransformerModel",
     ];
 
@@ -232,6 +233,53 @@ public sealed class LoraNeverSilentlyDroppedTests
             Assert.DoesNotContain("mlp.experts.0.gate_proj'", ex.Message);   // the supported sites are not blamed
             Assert.DoesNotContain("layer 0 'q_proj'", ex.Message);
         }
+    }
+
+    /// <summary>
+    /// qwen4exp (#2252): the shared expert, router, shared-expert gate and gated-residual mixer sites are ADMITTED by the one contract all three hosts run (the CPU model's validator, called first
+    /// by the CUDA host's <c>RequireAdapterAcceptable</c> and by the Vulkan host's), so they are applied, not refused; every other target is still refused WHOLE, naming it, and the model-level head
+    /// mixer is admitted at its sentinel layer only. The per-site apply evidence (the hook ran, the result equals the merged-weights model) is in <c>Qwen4ExpLoraTests</c> (CPU),
+    /// <c>CudaQwen4ExpLoraTests</c> and <c>VulkanQwen4ExpLoraTests</c>, each with a drop mutant per site; this pins the admission side so a site cannot be admitted without a test row.
+    /// </summary>
+    [Fact]
+    public void Qwen4Exp_AdmitsEveryNewSite_OnTheSharedContract_AndStillRefusesTheRest()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "dotllm-q4e-drop-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var fx = DotLLM.Tests.Unit.Models.Qwen4Exp.Qwen4ExpReferenceFixture.Load("tiny_model.json");
+            string path = Path.Combine(dir, "m.gguf");
+            File.WriteAllBytes(path, DotLLM.Tests.Unit.Models.Qwen4Exp.Qwen4ExpTinyGguf.Build(fx));
+            var (m, g, cfg) = DotLLM.Models.ModelLoader.LoadFromGguf(path);
+            try
+            {
+                DotLLM.Core.Lora.LoraAdapter One(int layer, string proj, int i, int o)
+                {
+                    var ad = new DotLLM.Core.Lora.LoraAdapter("t", rank: 2, alpha: 2f, targetModules: [proj]);
+                    nint a = DotLLM.Core.Lora.LoraAdapter.AllocAligned(o * 2), b = DotLLM.Core.Lora.LoraAdapter.AllocAligned(2 * i);
+                    ad.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, i, o));
+                    return ad;
+                }
+                foreach (string kind in DotLLM.Tests.Unit.Models.Qwen4Exp.Qwen4ExpLoraTests.NewKinds)
+                {
+                    var (i, o) = Qwen4ExpLoraSites.Shape(cfg, kind)!.Value;
+                    int layer = kind.StartsWith("hyper_connection_mixer.", StringComparison.Ordinal) ? Qwen4ExpLoraSites.HeadLayer : 1;
+                    Qwen4ExpLoraContext.RequireAcceptable(One(layer, kind, i, o), cfg);   // admitted: a refusal here would be a fault
+                }
+                // still refused whole, naming the site
+                foreach (string bad in new[] { "indexer.q_proj", "lm_head", "gate_proj", "hyper_connection_mixer.block_inject_weight", "attn_hyper_connection.input_mix_weight_gate" })
+                {
+                    var ex = Assert.Throws<LoraNotSupportedException>(() => Qwen4ExpLoraContext.RequireAcceptable(One(1, bad, cfg.HiddenSize, 8), cfg));
+                    Assert.Contains(bad, ex.Message);
+                }
+                // the head mixer exists only at the model-level layer
+                var (hi, ho) = Qwen4ExpLoraSites.Shape(cfg, "hyper_connection_mixer.input_mix_weight_up")!.Value;
+                Assert.Throws<LoraNotSupportedException>(() => Qwen4ExpLoraContext.RequireAcceptable(One(1, "hyper_connection_mixer.input_mix_weight_up", hi, ho), cfg));
+            }
+            finally { g.Dispose(); m.Dispose(); }
+        }
+        finally { try { Directory.Delete(dir, true); } catch (IOException) { } }
     }
 
     // ───────── per-site / per-config refusals of the shared GPU dense hosts (no GPU: uninitialised instances with the few fields the decision reads) ─────────

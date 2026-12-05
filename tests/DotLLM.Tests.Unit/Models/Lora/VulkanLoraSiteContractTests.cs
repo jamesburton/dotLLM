@@ -27,6 +27,7 @@ public sealed class VulkanLoraSiteContractTests
         [typeof(VulkanQwen3HybridDenseTransformerModel)],
         [typeof(VulkanQwen3MoeHybridTransformerModel)],
         [typeof(VulkanPipelineTransformerModel)],   // #2143: its stages are VulkanTransformerModels; it declares their set and contract
+        [typeof(VulkanQwen4ExpTransformerModel)],   // #2252: drives the Qwen3.5 core's delta kernels; admits the CPU model's contract plus the shared expert, router, gate and gated-residual sites
         [typeof(VulkanInkling2TransformerModel)],   // its own uploader (VulkanInkling2LoraAdapter); see Inkling2VulkanLoraTests.Uploader_StagesEveryAdmittedSite_NoNameFilter
     ];
 
