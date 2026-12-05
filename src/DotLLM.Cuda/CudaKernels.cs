@@ -1477,6 +1477,8 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _mropeF32Func = _mropeF32Module.TryGetFunction("rope_mrope_f32");
         }
 
+        LoadQwen4ExpModule(ptxDir);   // issue #2168: optional, absent on a stale PTX directory
+
         string mamba3DataRopeF32Path = Path.Combine(ptxDir, "mamba3_data_rope_f32.ptx");
         if (File.Exists(mamba3DataRopeF32Path))
         {
@@ -9324,6 +9326,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
         _gdnScanF32Module?.Dispose();
         _mamba3DataRopeF32Module?.Dispose();
         _mropeF32Module?.Dispose();
+        DisposeQwen4ExpModule();
         _mamba3ChunkBoundaryF32Module?.Dispose();
         _mamba3SsdScanSisoF32Module?.Dispose();
         _mamba3SsdScanMimoF32Module?.Dispose();
