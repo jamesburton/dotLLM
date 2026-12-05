@@ -483,11 +483,13 @@ public sealed class VulkanQwen4ExpParityTests
             using var rig = new Q4eRig(Build(22), spvDir);
             int T = 160, T2 = 192;
             var ids = Ids(T2, rig.Config.VocabSize, seed: 41);
-            float[] Fwd(int t, int depth)
+            float[] Fwd(int t, int depth, VulkanQwen4ExpSequenceState? st = null)
             {
                 VulkanQwen4ExpTransformerModel.PipelinedSplitDepth = depth;
                 VulkanQwen4ExpTransformerModel.SplitAbove = 16;
-                return Q4eRig.Row(rig.Vk.Forward(ids.AsSpan(0, t).ToArray(), Enumerable.Range(0, t).ToArray(), -1), 0);
+                var tok = ids.AsSpan(0, t).ToArray();
+                var pp = Enumerable.Range(0, t).ToArray();
+                return Q4eRig.Row(st is null ? rig.Vk.Forward(tok, pp, -1) : rig.Vk.Forward(tok, pp, -1, st), 0);
             }
             var refShort = Fwd(T, 0);
             var refLong = Fwd(T2, 0);
@@ -505,15 +507,20 @@ public sealed class VulkanQwen4ExpParityTests
                     Assert.True(BitConverter.SingleToInt32Bits(a[i]) == BitConverter.SingleToInt32Bits(b[i]), $"{what}: logit {i} {a[i]:G9} vs {b[i]:G9}");
             }
             Abort(T, 5);
+            // Recovery 1: the model-owned state advanced during the aborted forward but its length did not, so the caller resets it. The reset runs
+            // host-side against state the leftover submissions still write: it must drain them first.
             long drains = rig.Vk.OrphanDrains;
-            Same(refShort, Fwd(T, 3), "same-length forward after an aborted pipelined forward");
-            Assert.True(rig.Vk.OrphanDrains > drains, "the forward after the abort did not drain the leftover submissions");
+            rig.Vk.ResetSequenceState();
+            Assert.True(rig.Vk.OrphanDrains > drains, "ResetSequenceState did not drain the leftover submissions");
             Assert.Equal(0, rig.Vk.InFlightSplits);
+            Same(refShort, Fwd(T, 3), "same-length forward after an aborted pipelined forward");
 
-            Abort(T, 7);                                    // abort again, then GROW the row count
+            // Recovery 2: abort again, then run a LONGER forward on a fresh state: the entry drain must run before the scratch grows.
+            Abort(T, 7);
             drains = rig.Vk.OrphanDrains;
-            Same(refLong, Fwd(T2, 3), "longer forward (capacity growth) after an aborted pipelined forward");
-            Assert.True(rig.Vk.OrphanDrains > drains, "the capacity-growth forward did not drain the leftover submissions");
+            using var fresh = rig.Vk.CreateState();
+            Same(refLong, Fwd(T2, 3, fresh), "longer forward (capacity growth) after an aborted pipelined forward");
+            Assert.True(rig.Vk.OrphanDrains > drains, "the forward after the abort did not drain the leftover submissions");
             Assert.Equal(0, rig.Vk.InFlightSplits);
         }
         finally

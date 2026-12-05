@@ -353,7 +353,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     }
 
     /// <inheritdoc/>
-    public void ResetSequenceState() => _defaultState.Reset();
+    public void ResetSequenceState() { _core.Q4Submit.DrainPipelined(); _defaultState.Reset(); }   // drain first: an aborted pipelined forward may still be writing the state (#2239 V4)
 
     private void EnsureScratch(int seqLen)
     {
@@ -527,6 +527,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                                 IKvCache? kvCache, bool lastTokenLogitsOnly, VulkanQwen4ExpMtpState? mtp = null, int snapRows = 0, bool allRows = false)
     {
         ArgumentNullException.ThrowIfNull(state);
+        // A previous forward that threw mid-recording may have split submissions still in flight: finish them BEFORE state.Reset() / any
+        // buffer is re-created or overwritten, or they would race the new forward's host writes (#2239 V4).
+        _core.Q4Submit.DrainPipelined();
         if (snapRows == 0 && tokenIds.Length > MaxRowsPerForward && tokenIds.Length == positions.Length)
             return ForwardChunked(tokenIds, positions, deviceId, state, kvCache, lastTokenLogitsOnly, allRows, MaxRowsPerForward, mtp);
         if (snapRows > 0 && !ReferenceEquals(state, _defaultState))
@@ -560,7 +563,6 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
         if (kv.Storage == VulkanKvStorage.F16 && !VulkanQwen4ExpQsa.Enabled)
             throw new NotSupportedException("An F16 KV cache is read only by the QSA gather kernel; DOTLLM_VK_QWEN4EXP_QSA=0 cannot be combined with DOTLLM_VK_QWEN4EXP_KV=f16.");
-        _core.Q4Submit.DrainPipelined();   // a previous forward that threw mid-recording may have split submissions in flight: finish them before anything they read is re-created (#2239 V4)
         EnsureContext(kv, state, state.Length + T, T);   // lazy K/V + indexer growth (#437)
 
         bool resized = _core.Q4EnsureCapacity(T);
