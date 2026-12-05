@@ -3,7 +3,7 @@ using DotLLM.Vulkan.Interop;
 namespace DotLLM.Vulkan.Kernels;
 
 /// <summary>
-/// Grouped MoE expert projection over packed Q4_K / Q5_K expert banks using dp4a integer dot products on Q8_1-quantized
+/// Grouped MoE expert projection over packed Q4_K / Q5_K / IQ4_XS expert banks using dp4a integer dot products on Q8_1-quantized
 /// activations (issue #986). Two tile variants: 64×64 (best when avg rows/expert ≥ ~48, i.e. seqLen &gt; 1024) and 64×32
 /// (better at moderate prompt lengths where most experts get &lt; 32 routed rows). When both SPIR-V variants are present,
 /// <see cref="SelectRowTile"/> picks at dispatch time based on sequence length.
@@ -74,10 +74,12 @@ public sealed class MoeGroupedMatmulKQuantMmqKernel : IDisposable
         (MoeGroupedKQuant.Q4_K, _)  => "moe_grouped_matmul_q4_k_mmq.spv",
         (MoeGroupedKQuant.Q5_K, 32) => "moe_grouped_matmul_q5_k_mmq_n32.spv",
         (MoeGroupedKQuant.Q5_K, _)  => "moe_grouped_matmul_q5_k_mmq.spv",
-        _ => throw new ArgumentOutOfRangeException(nameof(q), q, "Only Q4_K and Q5_K have MMQ grouped kernels."),
+        (MoeGroupedKQuant.Iq4Xs, 32) => "moe_grouped_matmul_iq4_xs_mmq_n32.spv",
+        (MoeGroupedKQuant.Iq4Xs, _)  => "moe_grouped_matmul_iq4_xs_mmq.spv",
+        _ => throw new ArgumentOutOfRangeException(nameof(q), q, "Only Q4_K, Q5_K and IQ4_XS have MMQ grouped kernels."),
     };
 
-    private static int BlockBytesOf(MoeGroupedKQuant q) => q switch { MoeGroupedKQuant.Q4_K => 144, MoeGroupedKQuant.Q5_K => 176, _ => throw new ArgumentOutOfRangeException(nameof(q)) };
+    private static int BlockBytesOf(MoeGroupedKQuant q) => q switch { MoeGroupedKQuant.Q4_K => 144, MoeGroupedKQuant.Q5_K => 176, MoeGroupedKQuant.Iq4Xs => 136, _ => throw new ArgumentOutOfRangeException(nameof(q)) };
 
     private static Variant? TryCreateVariant(VulkanDevice device, string spvDir, MoeGroupedKQuant q, int tileN)
     {
