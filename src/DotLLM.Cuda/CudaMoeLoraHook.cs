@@ -30,6 +30,8 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         SwapDims,
         /// <summary>Skips every non-expert site (GDN, attention, shared expert) and applies the routed experts only: the pre-#2121 behaviour (#2121).</summary>
         SkipNonExpert,
+        /// <summary>Drops the router site's delta (<c>mlp.gate</c>) only (#2210).</summary>
+        SkipRouter,
         /// <summary>Drops the router and shared-gate-vector sites only (the pre-#2131 behaviour for them).</summary>
         SkipRouting,
         /// <summary>Applies the router delta AFTER the top-k selection (to the logits nothing reads any more), so the selection and the routing weights are the base model's (#2143).</summary>
@@ -148,7 +150,7 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     /// <param name="rows">Row count.</param>
     public void ApplySite(CudaKernels kernels, nint stream, string proj, nint x, nint y, int rows)
     {
-        if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || rows <= 0) return;
+        if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || (Mutation == Mutant.SkipRouter && proj == "mlp.gate") || rows <= 0) return;
         if (Mutation == Mutant.SkipRouting && proj is "mlp.gate" or "mlp.shared_expert_gate") return;
         int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
         if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
@@ -254,7 +256,11 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     /// Sizes (and admits) the stage-1 tmp for a forward of <paramref name="rows"/> rows BEFORE any compute of that forward is enqueued (#2143 review), so a long prefill after a
     /// short one is admitted or refused up front and <see cref="ApplySite"/> never grows it mid-forward. A refusal leaves the previous tmp in place.
     /// </summary>
-    public void ReserveTmp(int rows) => EnsureTmp(TmpBytesFor(rows, _weights.Rank, TmpBf16));
+    /// <param name="rows">The forward's token count (no site of it runs more rows).</param>
+    public void ReserveTmp(int rows)
+    {
+        if (rows > 0) EnsureTmp(TmpBytesFor(rows, _weights.Rank, TmpBf16));
+    }
 
     private void EnsureTmp(long bytes)
     {

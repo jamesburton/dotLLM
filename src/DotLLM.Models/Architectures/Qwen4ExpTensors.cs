@@ -92,6 +92,19 @@ public static class Qwen4ExpTensors
             NextnHcHeadUp = "nextn.hc_head_up.weight";
     }
 
+    /// <summary>
+    /// llama.cpp master files carry <c>hc_*_down_inject</c>, <c>attn_qkv_gate</c> and <c>ssm_beta_alpha</c> as one tensor each (<see cref="Gguf.Qwen4ExpMergedTensors"/>
+    /// aliases the halves under the separate names the loaders use). The merged name is not "unexpected" when the separate names it stands for are expected.
+    /// </summary>
+    private static bool IsMergedAlias(string name, HashSet<string> known)
+    {
+        foreach (var (merged, a) in new[] { ("hc_attn_down_inject.weight", "hc_attn_down.weight"), ("hc_ffn_down_inject.weight", "hc_ffn_down.weight"),
+                     ("attn_qkv_gate.weight", "attn_qkv.weight"), ("ssm_beta_alpha.weight", "ssm_beta.weight") })
+            if (name.EndsWith(merged, StringComparison.Ordinal) && known.Contains(name[..^merged.Length] + a))
+                return true;
+        return false;
+    }
+
     // ───────────────────────────── expected set ─────────────────────────────
 
     /// <summary>
@@ -296,7 +309,7 @@ public static class Qwen4ExpTensors
         }
 
         foreach (string name in tensors.Keys)
-            if (!known.Contains(name))
+            if (!known.Contains(name) && !IsMergedAlias(name, known))
                 problems.Add($"unexpected tensor '{name}'");
 
         return problems;
