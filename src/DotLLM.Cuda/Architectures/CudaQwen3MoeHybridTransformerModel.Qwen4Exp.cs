@@ -370,13 +370,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             if (q4.Ple[il] is { } ple && Q4Mutation != Q4Mutant.SkipPle) Q4ApplyPle(il, ple, tokens, tc);
 
             // ── token mixer: GR read -> block -> GR write ──
-            Q4GrRead(q4.AttnGr[il], tc, wantInject: true);
+            Q4GrRead(q4.AttnGr[il], tc, wantInject: true, Qwen4ExpLoraSites.AttnHc);
             if (lw.Gdn is { } gdnW) ForwardGdnBody(gdnW, il, tc, H, eps);
             else ForwardQsaBody(lw.FullAttn!.Value, q4.Indexers[il]!, il, tc, positions, kvCache);
             _kernels.LaunchQ4eWrite(reference, q4.Residual, _state.NormOutput, q4.Gains, tc, S, H, streamH);
 
             // ── MoE ──
-            Q4GrRead(q4.FfnGr[il], tc, wantInject: true);
+            Q4GrRead(q4.FfnGr[il], tc, wantInject: true, Qwen4ExpLoraSites.MlpHc);
             if (lw.Moe.SharedGateDevice is { Length: > 0 })
                 CudaDriverApi.cuMemcpyDtoDAsync_v2(_state.GateScratch, _state.NormOutput, (nuint)((long)tc * H * sizeof(float)), streamH).ThrowOnError();
             ForwardMoeBody(lw, tc, H);
@@ -388,7 +388,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         // ── head mixer (replaces the final norm) + LM head, on the last `headRows` rows ──
         int firstRow = tc - headRows;
         nint resRows = q4.Residual + (nint)((long)firstRow * S * H * q4.ResidualBytesPerElement);
-        Q4GrReadFrom(q4.Head, resRows, headRows, wantInject: false);
+        if (_moeLora is { } headLora) headLora.Layer = Qwen4ExpLoraSites.HeadLayer;   // the head mixer's sites are model level (#2252)
+        Q4GrReadFrom(q4.Head, resRows, headRows, wantInject: false, Qwen4ExpLoraSites.HeadHc);
         _state.EnsureLogitsCapacity(headRows);
         GemmLmHead(_outputDevice, _outputQt, _state.NormOutput, _state.Logits, _outputOutputDim, _outputInputDim, headRows);
         _stream.Synchronize();
@@ -397,9 +398,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     }
 
     /// <summary>Gated-residual read over the whole chunk residual: leaves the block input in NormOutput and (optionally) the write gains in <c>Gains</c>.</summary>
-    private void Q4GrRead(Q4GrWeights gr, int rows, bool wantInject) => Q4GrReadFrom(gr, _q4!.Residual, rows, wantInject);
+    private void Q4GrRead(Q4GrWeights gr, int rows, bool wantInject, string? loraStem = null) => Q4GrReadFrom(gr, _q4!.Residual, rows, wantInject, loraStem);
 
-    private void Q4GrReadFrom(Q4GrWeights gr, nint residual, int rows, bool wantInject)
+    /// <summary>
+    /// <paramref name="loraStem"/> is the adapter module of this mixer (<see cref="Qwen4ExpLoraSites"/>) of <see cref="CudaMoeLoraHook.Layer"/>; its three deltas join the projection outputs where the CPU host's do (#2252):
+    /// down before the low-rank activation, up before the mix-and-mean, inject before the inject-gain activation. The compact arm's scratch is F16 (F16-activation kernels, in place), the reference arm's F32.
+    /// </summary>
+    private void Q4GrReadFrom(Q4GrWeights gr, nint residual, int rows, bool wantInject, string? loraStem = null)
     {
         var q4 = _q4!;
         nint streamH = _stream.Handle;
@@ -408,17 +413,28 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         _kernels.LaunchQ4eGroupRmsNorm(reference, residual, gr.Norm, q4.Xn, rows * S, S, H, Config.NormEpsilon, streamH);
         Q4FakeQ8(q4.Xn, rows * S, H);
         Q4Gemm(gr.Down, gr.DownQt, q4.Xn, h, q4.Low, h, gr.DownOut, gr.DownIn, rows);
+        Q4GrLora(loraStem, Qwen4ExpLoraSites.Down, q4.Xn, q4.Low, rows, h);
         _kernels.LaunchQ4eActivateLowRank(reference, q4.Low, (long)rows * gr.DownOut, S, streamH);
         Q4FakeQ8(q4.Low, rows, gr.DownOut);
         Q4Gemm(gr.Up, gr.UpQt, q4.Low, h, q4.Mix, h, gr.UpOut, gr.UpIn, rows);
+        Q4GrLora(loraStem, Qwen4ExpLoraSites.Up, q4.Low, q4.Mix, rows, h);
         Q4FakeQ8(q4.Mix, rows * S, H);
         _kernels.LaunchQ4eMixAndMean(reference, q4.Mix, q4.Xn, _state.NormOutput, rows, S, H, streamH);
         if (wantInject && gr.Inject != 0)
         {
             Q4Gemm(gr.Inject, gr.InjectQt, q4.Xn, h, q4.Gains, h, gr.InjectOut, gr.InjectIn, rows);
+            Q4GrLora(loraStem, Qwen4ExpLoraSites.Inject, q4.Xn, q4.Gains, rows, h);
             _kernels.LaunchQ4eInjectGains(reference, q4.Gains, (long)rows * S, S, streamH);
             Q4FakeQ8(q4.Gains, rows, S);
         }
+    }
+
+    /// <summary>One gated-residual mixer delta (#2252) over <paramref name="rows"/> token rows: the input and output scratch are <c>[rows, inDim]</c> / <c>[rows, outDim]</c> views, F16 on the compact arm, F32 on the reference arm.</summary>
+    private void Q4GrLora(string? stem, string part, nint x, nint y, int rows, bool f16)
+    {
+        if (stem is null || _moeLora is not { } lora) return;
+        if (f16) lora.ApplySiteF16(_kernels, _stream.Handle, stem + part, x, y, rows);
+        else lora.ApplySite(_kernels, _stream.Handle, stem + part, x, y, rows);
     }
 
     private void Q4EmbedRows(ReadOnlySpan<int> tokens, int tc)

@@ -138,8 +138,8 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
                 expert = int.Parse(parts[2]);
                 tensor = parts[3] switch { "gate_proj" => "ffn_gate_exps.weight", "up_proj" => "ffn_up_exps.weight", _ => "ffn_down_exps.weight" };
             }
-            else tensor = TensorOf[s.Proj];
-            string key = $"blk.{s.Layer}.{tensor}";
+            else tensor = TensorOf.TryGetValue(s.Proj, out var known) ? known : Qwen4ExpLoraTests.ExtraTensorOf(s.Proj);
+            string key = s.Layer == Qwen4ExpLoraSites.HeadLayer ? tensor : $"blk.{s.Layer}.{tensor}";
             if (!byTensor.TryGetValue(key, out var list)) byTensor[key] = list = [];
             list.Add((s, expert));
         }
@@ -317,7 +317,7 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
     /// <summary>Targets outside the CPU model's contract are refused before any device work, with the same exception types and the site named; the model is unharmed.</summary>
     [SkippableTheory]
     [InlineData("shared_expert.gate_proj")]
-    [InlineData("mlp.shared_expert.up_proj")]
+    [InlineData("attn_hyper_connection.input_mix_weight_gate")]   // not a mixer projection
     [InlineData("indexer.q_proj")]
     [InlineData("gate_proj")]
     [InlineData("mlp.experts.99.gate_proj")]
@@ -371,6 +371,132 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         ], -1);
         Assert.Equal(want1, Rows(res[0])); Assert.Equal(want2, Rows(res[1])); Assert.Equal(want3, Rows(res[2]));
         Assert.NotEqual(want1, want3);
+    }
+
+    // ── #2252: shared expert, router, shared-expert gate and gated-residual mixers ──
+
+    /// <summary>The #2252 sites of kind <paramref name="kind"/> on every layer (the head mixer once, at the model-level layer), factors pre-rounded to F16.</summary>
+    private static List<Site> NewSites(ModelConfig cfg, int seed, string kind, float gain = 1f)
+    {
+        var rng = new Random(seed);
+        float[] R(int n, float sc) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = F16((float)(rng.NextDouble() * 2 - 1) * sc); return a; }
+        var (inDim, outDim) = Qwen4ExpLoraSites.Shape(cfg, kind)!.Value;
+        var layers = kind.StartsWith("hyper_connection_mixer.", StringComparison.Ordinal) ? [Qwen4ExpLoraSites.HeadLayer] : Enumerable.Range(0, cfg.NumLayers).ToArray();
+        return layers.Select(l => new Site(l, kind, inDim, outDim, R(outDim * Rank, 0.5f * gain), R(Rank * inDim, 0.5f * gain / MathF.Sqrt(inDim)))).ToList();
+    }
+
+    public static IEnumerable<object[]> NewKindsByPrecision()
+    {
+        foreach (var kind in Qwen4ExpLoraTests.NewKinds)
+            foreach (bool compact in new[] { false, true })
+                yield return [kind, compact];
+    }
+
+    /// <summary>
+    /// Each new site kind alone (every layer): CUDA matches the CPU oracle's ADAPTER EFFECT (logits with the adapter minus logits without), with the hook having reached the site. The reference arm (F32 scratch,
+    /// F32-activation delta kernel) is held to the usual bound; the compact arm (F16 mixer scratch, F16-activation kernel) compares effects with a looser fraction, because its base path already differs from the CPU's.
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(NewKindsByPrecision))]
+    public void NewSite_MatchesCpu_AndTheHookReachedIt(string kind, bool compact)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var cpu = Cpu("base.gguf");
+        var gpu = Gpu(ptx, "base.gguf", precision: compact ? CudaQwen4ExpPrecision.Compact : CudaQwen4ExpPrecision.Reference);
+        int T = 24; int[] ids = Ids.AsSpan(0, T).ToArray();
+        float[] cpuBase = CpuRun(cpu, ids, null);
+        var adapter = Adapter($"new-{kind}", NewSites(cpu.Config, seed: 21, kind, gain: kind == "mlp.gate" ? 3f : 1f));
+        float[] cpuAd = CpuRun(cpu, ids, adapter);
+        float effect = MaxDiff(cpuBase, cpuAd);
+        float[] gpuBase = GpuRun(gpu, ids, null), gpuAd = GpuRun(gpu, ids, adapter);
+        long applied = gpu.StagedLoraHook!.AppliedSites;
+        _out.WriteLine($"{kind} compact={compact}: CPU effect {effect:E3}, CUDA hook applications {applied}");
+        Assert.True(effect > EffectMin, $"'{kind}': the adapter barely moves the CPU logits ({effect:E3}); parity would be vacuous");
+        Assert.True(applied >= 1, $"'{kind}': the CUDA hook never reached the site");
+        var cpuDelta = cpuAd.Zip(cpuBase, (a, b) => a - b).ToArray();
+        var gpuDelta = gpuAd.Zip(gpuBase, (a, b) => a - b).ToArray();
+        AssertClose(cpuDelta, gpuDelta, $"'{kind}' effect", effect, compact ? 0.25f : BfEffectFrac);
+    }
+
+    /// <summary>Every site (old and new) in one adapter, both arms, prefill and decode: CUDA matches the CPU oracle's adapter effect.</summary>
+    [SkippableTheory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void EveryNewSite_WithTheOldOnes_MatchesCpuEffect(bool decode, bool compact)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var cpu = Cpu("base.gguf");
+        var gpu = Gpu(ptx, "base.gguf", precision: compact ? CudaQwen4ExpPrecision.Compact : CudaQwen4ExpPrecision.Reference);
+        var sites = Sites(cpu.Config, seed: 31);
+        int k = 0;
+        foreach (var kind in Qwen4ExpLoraTests.NewKinds) sites.AddRange(NewSites(cpu.Config, seed: 40 + k++, kind, gain: 0.4f));
+        var adapter = Adapter("everything", sites);
+        int T = 24; int[] ids = Ids.AsSpan(0, T).ToArray();
+        float[] CpuSeq(ILoraAdapter? ad)
+        {
+            cpu.ResetSequenceState();
+            float[] r = Rows(cpu.Forward(ids, Pos(T), -1, kvCache: null, ad));
+            return decode ? r.Concat(Rows(cpu.Forward([3], [T], -1, kvCache: null, ad))).ToArray() : r;
+        }
+        float[] cpuBase = CpuSeq(null), cpuAd = CpuSeq(adapter);
+        float[] gpuBase = GpuRun(gpu, ids, null, decode), gpuAd = GpuRun(gpu, ids, adapter, decode);
+        float effect = MaxDiff(cpuBase, cpuAd);
+        _out.WriteLine($"everything decode={decode} compact={compact}: CPU effect {effect:E3}, hook applications {gpu.StagedLoraHook!.AppliedSites}");
+        Assert.True(effect > EffectMin);
+        AssertClose(cpuAd.Zip(cpuBase, (a, b) => a - b).ToArray(), gpuAd.Zip(gpuBase, (a, b) => a - b).ToArray(), "everything effect", effect, compact ? 0.25f : BfEffectFrac);
+    }
+
+    /// <summary>
+    /// The CUDA hook mutants of the new sites: each one drops (or mis-scales) exactly its sites, and must break CPU parity on an adapter that carries them. The adapter holds only the sites the mutant
+    /// touches, so the effect compared against is theirs.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(CudaMoeLoraHook.Mutant.SkipShared, new[] { "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj" })]
+    [InlineData(CudaMoeLoraHook.Mutant.SkipSharedGateVector, new[] { "mlp.shared_expert_gate" })]
+    [InlineData(CudaMoeLoraHook.Mutant.SkipRouter, new[] { "mlp.gate" })]
+    [InlineData(CudaMoeLoraHook.Mutant.SkipHcDown, new[] { "attn_hyper_connection.input_mix_weight_down", "mlp_hyper_connection.input_mix_weight_down", "hyper_connection_mixer.input_mix_weight_down" })]
+    [InlineData(CudaMoeLoraHook.Mutant.SkipHcUp, new[] { "attn_hyper_connection.input_mix_weight_up", "mlp_hyper_connection.input_mix_weight_up", "hyper_connection_mixer.input_mix_weight_up" })]
+    [InlineData(CudaMoeLoraHook.Mutant.SkipHcInject, new[] { "attn_hyper_connection.block_inject_weight", "mlp_hyper_connection.block_inject_weight" })]
+    [InlineData(CudaMoeLoraHook.Mutant.SkipHeadMixer, new[] { "hyper_connection_mixer.input_mix_weight_down", "hyper_connection_mixer.input_mix_weight_up" })]
+    [InlineData(CudaMoeLoraHook.Mutant.SkipAttnHc, new[] { "attn_hyper_connection.input_mix_weight_down", "attn_hyper_connection.input_mix_weight_up", "attn_hyper_connection.block_inject_weight" })]
+    [InlineData(CudaMoeLoraHook.Mutant.SkipMlpHc, new[] { "mlp_hyper_connection.input_mix_weight_down", "mlp_hyper_connection.input_mix_weight_up", "mlp_hyper_connection.block_inject_weight" })]
+    [InlineData(CudaMoeLoraHook.Mutant.DropScale, new[] { "mlp.shared_expert.down_proj", "mlp.gate", "attn_hyper_connection.input_mix_weight_up", "hyper_connection_mixer.input_mix_weight_down" })]
+    [InlineData(CudaMoeLoraHook.Mutant.WrongLayer, new[] { "mlp.shared_expert.up_proj", "mlp.gate", "mlp_hyper_connection.input_mix_weight_up" })]
+    public void NewSiteHookMutants_BreakParity(CudaMoeLoraHook.Mutant mutant, string[] kinds)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var cpu = Cpu("base.gguf"); var gpu = Gpu(ptx, "base.gguf");
+        gpu.LoraMutation = mutant;
+        gpu.LoraTmpBf16Override = false;
+        var sites = new List<Site>();
+        int k = 0;
+        foreach (var kind in kinds) sites.AddRange(NewSites(cpu.Config, seed: 60 + k++, kind, gain: kind == "mlp.gate" ? 3f : 1f));
+        var adapter = Adapter("mut-new", sites);
+        int T = 24; int[] ids = Ids.AsSpan(0, T).ToArray();
+        float[] cpuBase = CpuRun(cpu, ids, null), cpuAd = CpuRun(cpu, ids, adapter), gpuAd = GpuRun(gpu, ids, adapter);
+        float effect = MaxDiff(cpuBase, cpuAd), diff = MaxDiff(cpuAd, gpuAd);
+        _out.WriteLine($"mutant {mutant} on [{string.Join(", ", kinds)}]: |cuda - cpu| {diff:E3} vs effect {effect:E3}");
+        Assert.True(effect > EffectMin, $"mutant {mutant}: the adapter barely moves the CPU logits ({effect:E3})");
+        Assert.True(diff > MutantFrac * effect, $"mutant {mutant} survived: |cuda - cpu| {diff:E3} <= {MutantFrac:P0} of the effect {effect:E3}");
+    }
+
+    /// <summary>The router and gated-residual shape / layer refusals match the CPU contract on CUDA, with the site named.</summary>
+    [SkippableFact]
+    public void NewSites_WrongShape_AreRefusedWithTheSite()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var gpu = Gpu(ptx, "base.gguf");
+        var cfg = gpu.Config;
+        Site S(int layer, string proj, int inDim, int outDim) => new(layer, proj, inDim, outDim, new float[outDim * Rank], new float[Rank * inDim]);
+        var (dIn, dOut) = Qwen4ExpLoraSites.Shape(cfg, "attn_hyper_connection.input_mix_weight_down")!.Value;
+        Assert.Contains("'attn_hyper_connection.input_mix_weight_down'", Assert.Throws<ArgumentException>(() =>
+            gpu.RequireAdapterAcceptable(Adapter("hc-shape", [S(0, "attn_hyper_connection.input_mix_weight_down", dIn, dOut + 1)]))).Message);
+        Assert.Contains("'mlp.gate'", Assert.Throws<ArgumentException>(() =>
+            gpu.RequireAdapterAcceptable(Adapter("router-shape", [S(1, "mlp.gate", cfg.HiddenSize, cfg.Moe!.NumExperts + 1)]))).Message);
+        Assert.Contains("model-level", Assert.Throws<ArgumentException>(() =>
+            gpu.RequireAdapterAcceptable(Adapter("head-layer", [S(0, "hyper_connection_mixer.input_mix_weight_up", dOut, dIn)]))).Message);
     }
 
     /// <summary>Hook mutants (skip non-expert sites, wrong layer, dropped scale, skip everything) must each break CPU parity.</summary>
