@@ -332,10 +332,10 @@ public sealed class VulkanQwen4ExpParityTests
     public void ClassA_IqGateUpQ5KDown_TakesTheGroupedPrefillPath(string act)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
-        string? prior = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_CLASSA_ACT");
+        var prior = VulkanQwen3MoeHybridTransformerModel.ClassAModeSetting;
         try
         {
-            Environment.SetEnvironmentVariable("DOTLLM_VK_Q4E_CLASSA_ACT", act);
+            VulkanQwen3MoeHybridTransformerModel.ClassAModeSetting = VulkanQwen3MoeHybridTransformerModel.ParseClassA(act);
             using var rig = new Q4eRig(Build(22), spvDir);
             Skip.IfNot(rig.Device.HasCooperativeMatrix && rig.Device.SubgroupSize == 64, "the grouped coopmat arm needs VK_KHR_cooperative_matrix and wave64");
             Assert.All(rig.Vk.ExpertBankDeviceTypes, t =>
@@ -394,7 +394,7 @@ public sealed class VulkanQwen4ExpParityTests
             _out.WriteLine($"class A [{act}]: logits relL2 {rel:E3} KL {kl:E3} vs the CPU oracle");
             Assert.True(rel < 0.08 && kl < 0.02, $"class A [{act}] off the oracle: relL2 {rel:E3}, KL {kl:E3}");
         }
-        finally { Environment.SetEnvironmentVariable("DOTLLM_VK_Q4E_CLASSA_ACT", prior); }
+        finally { VulkanQwen3MoeHybridTransformerModel.ClassAModeSetting = prior; }
     }
 
     /// <summary>
@@ -402,6 +402,12 @@ public sealed class VulkanQwen4ExpParityTests
     /// barriers, so the logits must be BIT-IDENTICAL to the old submit-and-wait split (depth 0) and to one unsplit command buffer, at every ring
     /// depth, including depth 1 (the ring is full after every split, so every boundary retires the previous half). The counter proves the
     /// pipelined split actually ran (2 boundaries per layer). Variant 22 (grouped MMQ MoE, 160 rows) and 4 (K-quant banks) cover both MoE arms.
+    /// <para>
+    /// The LAST command buffer of a forward holds only the head, which reads <c>_res</c>; every arm uses the same ids on the same rig, so without
+    /// a reset a mutant that drops the earlier submissions still reads the PREVIOUS arm's residual and passes. Each arm therefore runs after a
+    /// forward on DIFFERENT ids (the poison) that overwrites <c>_res</c> and the logits scratch; a control asserts that poison forward really
+    /// produces different logits, so the poison cannot be inert.
+    /// </para>
     /// </summary>
     [SkippableTheory]
     [InlineData(22, 160)]
@@ -414,16 +420,23 @@ public sealed class VulkanQwen4ExpParityTests
         {
             using var rig = new Q4eRig(Build(variant), spvDir);
             var ids = Ids(T, rig.Config.VocabSize, seed: 41);
+            var other = Ids(T, rig.Config.VocabSize, seed: 977);
             var pos = Enumerable.Range(0, T).ToArray();
-            float[] Run(int depth, int splitAbove, out long splits)
+            float[] Forward(int[] tokens, int depth, int splitAbove, out long splits)
             {
                 VulkanQwen4ExpTransformerModel.PipelinedSplitDepth = depth;
                 VulkanQwen4ExpTransformerModel.SplitAbove = splitAbove;
                 long s0 = rig.Vk.PipelinedHalfSplits;
-                var r = Q4eRig.Row(rig.Vk.Forward(ids, pos, -1), 0);
+                var r = Q4eRig.Row(rig.Vk.Forward(tokens, pos, -1), 0);
                 splits = rig.Vk.PipelinedHalfSplits - s0;
                 return r;
             }
+            float[] Run(int depth, int splitAbove, out long splits)
+            {
+                Forward(other, 0, 1000000, out _);   // poison: overwrites _res and the logits scratch with a different sequence's values
+                return Forward(ids, depth, splitAbove, out splits);
+            }
+            var poison = Forward(other, 0, 1000000, out _);
             var waited = Run(0, 16, out long w0);
             var one = Run(3, 1000000, out long w1);
             var d3 = Run(3, 16, out long s3);
@@ -438,6 +451,9 @@ public sealed class VulkanQwen4ExpParityTests
                 for (int i = 0; i < a.Length; i++)
                     Assert.True(BitConverter.SingleToInt32Bits(a[i]) == BitConverter.SingleToInt32Bits(b[i]), $"{what}: logit {i} {a[i]:G9} vs {b[i]:G9}");
             }
+            // Control: the poison forward must disagree with the arms, else a dropped submission could still pass.
+            Assert.True(Enumerable.Range(0, waited.Length).Any(i => BitConverter.SingleToInt32Bits(poison[i]) != BitConverter.SingleToInt32Bits(waited[i])),
+                "the poison forward produced the same logits as the measured ids: it cannot expose a dropped submission");
             Same(waited, one, "submit-and-wait split vs one command buffer");
             Same(waited, d3, "pipelined depth 3");
             Same(waited, d1, "pipelined depth 1");
@@ -446,6 +462,63 @@ public sealed class VulkanQwen4ExpParityTests
         }
         finally
         {
+            VulkanQwen4ExpTransformerModel.PipelinedSplitDepth = priorDepth;
+            VulkanQwen4ExpTransformerModel.SplitAbove = priorSplit;
+        }
+    }
+
+    /// <summary>
+    /// #2239 V4: a forward that throws between pipelined splits leaves up to <c>depth</c> submissions in flight. The NEXT forward must drain them
+    /// (before <c>Q4EnsureCapacity</c> / descriptor-pool resets / buffer re-creation, which would free resources they still read) and then produce the
+    /// exact logits of a clean run, with no fence left tracked. <c>OrphanDrains</c> proves the drain found leftovers (a build without the drain leaves it 0);
+    /// the second forward is LONGER so the capacity-growth path runs against the aborted ring.
+    /// </summary>
+    [SkippableFact]
+    public void AbortedPipelinedForward_IsDrained_AndTheNextForwardIsBitExact()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        int priorDepth = VulkanQwen4ExpTransformerModel.PipelinedSplitDepth, priorSplit = VulkanQwen4ExpTransformerModel.SplitAbove;
+        try
+        {
+            using var rig = new Q4eRig(Build(22), spvDir);
+            int T = 160, T2 = 192;
+            var ids = Ids(T2, rig.Config.VocabSize, seed: 41);
+            float[] Fwd(int t, int depth)
+            {
+                VulkanQwen4ExpTransformerModel.PipelinedSplitDepth = depth;
+                VulkanQwen4ExpTransformerModel.SplitAbove = 16;
+                return Q4eRig.Row(rig.Vk.Forward(ids.AsSpan(0, t).ToArray(), Enumerable.Range(0, t).ToArray(), -1), 0);
+            }
+            var refShort = Fwd(T, 0);
+            var refLong = Fwd(T2, 0);
+            void Abort(int t, long afterSplit)
+            {
+                long s0 = rig.Vk.PipelinedHalfSplits;
+                VulkanQwen4ExpTransformerModel.SplitFaultHook = n => { if (n == s0 + afterSplit) throw new InvalidOperationException("injected"); };
+                try { Assert.Throws<InvalidOperationException>(() => Fwd(t, 3)); }
+                finally { VulkanQwen4ExpTransformerModel.SplitFaultHook = null; }
+                Assert.True(rig.Vk.InFlightSplits > 0, "the injected abort must leave pipelined submissions in flight, else this test checks nothing");
+            }
+            void Same(float[] a, float[] b, string what)
+            {
+                for (int i = 0; i < a.Length; i++)
+                    Assert.True(BitConverter.SingleToInt32Bits(a[i]) == BitConverter.SingleToInt32Bits(b[i]), $"{what}: logit {i} {a[i]:G9} vs {b[i]:G9}");
+            }
+            Abort(T, 5);
+            long drains = rig.Vk.OrphanDrains;
+            Same(refShort, Fwd(T, 3), "same-length forward after an aborted pipelined forward");
+            Assert.True(rig.Vk.OrphanDrains > drains, "the forward after the abort did not drain the leftover submissions");
+            Assert.Equal(0, rig.Vk.InFlightSplits);
+
+            Abort(T, 7);                                    // abort again, then GROW the row count
+            drains = rig.Vk.OrphanDrains;
+            Same(refLong, Fwd(T2, 3), "longer forward (capacity growth) after an aborted pipelined forward");
+            Assert.True(rig.Vk.OrphanDrains > drains, "the capacity-growth forward did not drain the leftover submissions");
+            Assert.Equal(0, rig.Vk.InFlightSplits);
+        }
+        finally
+        {
+            VulkanQwen4ExpTransformerModel.SplitFaultHook = null;
             VulkanQwen4ExpTransformerModel.PipelinedSplitDepth = priorDepth;
             VulkanQwen4ExpTransformerModel.SplitAbove = priorSplit;
         }
