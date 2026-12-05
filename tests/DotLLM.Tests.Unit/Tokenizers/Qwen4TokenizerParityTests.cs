@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Text.Json;
 using DotLLM.Models.Gguf;
 using DotLLM.Tokenizers.Bpe;
@@ -20,20 +21,7 @@ public sealed class Qwen4TokenizerParityTests
     public Qwen4TokenizerParityTests(ITestOutputHelper output) => _output = output;
 
     internal static string? FindShard()
-    {
-        string? env = Environment.GetEnvironmentVariable("DOTLLM_QWEN4_35B_VOCAB_GGUF");
-        if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
-        string hub = Environment.GetEnvironmentVariable("HF_HUB_CACHE")
-            ?? Path.Combine(Environment.GetEnvironmentVariable("HF_HOME") is { Length: > 0 } h ? h : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache", "huggingface"), "hub");
-        string snaps = Path.Combine(hub, "models--ggml-org--Qwen4-35B-A3B-GGUF", "snapshots");
-        if (!Directory.Exists(snaps)) return null;
-        foreach (var d in Directory.GetDirectories(snaps))
-        {
-            string p = Path.Combine(d, "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf");
-            if (File.Exists(p)) return p;
-        }
-        return null;
-    }
+        => TestFixtureResolver.ResolveFile("DOTLLM_QWEN4_35B_VOCAB_GGUF", "ggml-org", "Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf").Path;
 
     private static List<(string Name, string Text, int[] Ids)> LoadCases()
     {
