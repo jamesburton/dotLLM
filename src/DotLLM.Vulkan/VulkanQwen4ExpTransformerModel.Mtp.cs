@@ -337,6 +337,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
             _mtp = head;
             // Allocate the verify snapshots NOW: an out-of-memory belongs at attach time (where the caller declines speculation), not mid-decode.
             if (SupportsRecurrentRowSnapshots) EnsureRowSnapshots(DefaultSnapshotRows);
+            DraftLmHead();   // an opted-in draft LM-head copy is quantised and uploaded here, not inside the first draft step's recording
             if (Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_VERBOSE") == "1")
                 Console.Error.WriteLine($"[dotLLM] qwen4exp MTP head attached: {weightBytes / (1024.0 * 1024.0):F0} MiB of dense head weights");
         }
