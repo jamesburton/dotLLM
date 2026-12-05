@@ -68,13 +68,21 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
     /// </summary>
     public static VulkanKvStorage KvStorage { get; set; } = ParseKvStorage(Environment.GetEnvironmentVariable("DOTLLM_VK_QWEN4EXP_KV"));
 
-    /// <summary>Parses a <c>DOTLLM_VK_QWEN4EXP_KV</c> value: <c>f32</c>, <c>f16</c>, <c>q8_0</c> (or <c>q8</c>); unset or anything else = F16.</summary>
-    internal static VulkanKvStorage ParseKvStorage(string? value) => value?.Trim().ToLowerInvariant() switch
+    /// <summary>
+    /// Parses a <c>DOTLLM_VK_QWEN4EXP_KV</c> value: <c>f32</c> (or <c>fp32</c> / <c>float32</c>), <c>f16</c>, <c>q8_0</c> (or <c>q8</c>); null or blank = F16 (the default).
+    /// Anything else throws <see cref="ArgumentException"/> rather than silently selecting F16 (a typo such as <c>fp32</c> used to run F16 with no notice).
+    /// </summary>
+    internal static VulkanKvStorage ParseKvStorage(string? value)
     {
-        "f32" => VulkanKvStorage.F32,
-        "q8_0" or "q8" => VulkanKvStorage.Q8_0,
-        _ => VulkanKvStorage.F16,
-    };
+        string? v = value?.Trim().ToLowerInvariant();
+        return v switch
+        {
+            null or "" or "f16" => VulkanKvStorage.F16,
+            "f32" or "fp32" or "float32" => VulkanKvStorage.F32,
+            "q8_0" or "q8" => VulkanKvStorage.Q8_0,
+            _ => throw new ArgumentException($"DOTLLM_VK_QWEN4EXP_KV='{value}' is not a K/V cache format; use f32 (alias fp32, float32), f16 (default) or q8_0 (alias q8).", nameof(value)),
+        };
+    }
 
     /// <summary>The K/V format a new state gets: <see cref="KvStorage"/>, or F32 when the QSA indexer is disabled (only the QSA kernels read the narrow formats).</summary>
     public static VulkanKvStorage EffectiveKvStorage => VulkanQwen4ExpQsa.Enabled ? KvStorage : VulkanKvStorage.F32;

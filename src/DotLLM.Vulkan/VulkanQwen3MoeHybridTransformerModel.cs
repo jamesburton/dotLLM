@@ -1403,7 +1403,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             && hook.RecordAttention(cmdBuf, absoluteLayerIdx, seqLen, positions, kSrc, vSrc, ((VulkanNemotronHKvCache)kvCache).Storage);
 
         if (!hookHandled && kvCache is VulkanNemotronHKvCache { Storage: not VulkanKvStorage.F32 })
-            throw new InvalidOperationException("An F16 KV cache can only be attended by the QSA gather kernel (the dense kernels read F32); " +
+            throw new InvalidOperationException("A non-F32 (F16 or Q8_0) KV cache can only be attended by the QSA kernels (the dense kernels read F32); " +
                                                 "the QSA hook is missing or disabled for this forward.");
 
         if (hookHandled)

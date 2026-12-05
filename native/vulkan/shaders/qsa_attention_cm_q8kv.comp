@@ -1,6 +1,6 @@
 #version 450
 // Q8_0-KV twin of qsa_attention_cm_f16kv.comp (#2254): the K / V words are dequantised into the F16 LDS tile in the gather (no wider copy,
-// rule 2); everything else is identical.
+// rule 2), the dequantised value q*d rounded once to F16 with an explicit RNE (#2246); everything else is identical.
 #extension GL_KHR_cooperative_matrix          : require
 #extension GL_KHR_memory_scope_semantics      : require
 #extension GL_KHR_shader_subgroup_basic       : require
@@ -10,7 +10,7 @@
 
 // Cooperative-matrix QSA gather attention (issues #1356, #1496): one workgroup per (KV head, KV split, query); the GQA group's heads are the rows of
 // one 16-row Q tile, the query's virtual key list (selected blocks ascending, then the incomplete tail block) is consumed in 32-key tiles gathered from the
-// F16 cache: S = Q.K^T on the matrix cores (hi/lo f16 split of Q, K exact), F32 online softmax, P rounded to f16, O += P.V in F32.
+// F16 cache: S = Q.K^T on the matrix cores (hi/lo f16 split of Q; K is the Q8_0 value q*d rounded once to F16, RNE, not the original K), F32 online softmax, P rounded to f16, O += P.V in F32.
 // Same bindings, push constants and partial (m, l, acc) layout as qsa_attention_f16kv.comp, so qsa_merge_f32.comp is reused.
 //
 // #1496 (vs the first version): LDS tiles are vec4 arrays with an 8-half row pad (kills the bank conflicts of the 128/512-byte strides: the single biggest
@@ -72,6 +72,14 @@ shared float16_t pTile  [BR * P_STRIDE];
 shared float     oStage [NUM_SLICES * 16 * 16];
 shared float     runningMax[BR];
 shared float     runningSum[BR];
+// A plain f16vec4(x) converts toward zero on gfx1151 (#2246). Round the mantissa to 10 bits in the integer domain (RNE, clamped to the F16 range) so the
+// convert that follows is exact and driver independent.
+vec4 roundToHalfRne(vec4 x) {
+    uvec4 b = floatBitsToUint(clamp(x, vec4(-65504.0), vec4(65504.0)));
+    b += uvec4(0xFFFu) + ((b >> 13u) & uvec4(1u));
+    return uintBitsToFloat(b & uvec4(0xFFFFE000u));
+}
+
 shared float     corrShared[BR];
 shared uint      posT[BC];
 
@@ -88,7 +96,7 @@ void stageKV(bool isK, uint tileLen, uint dBase, uint kvStride, uint hkv, uint t
             val = vec4(float(bitfieldExtract(int(word), 0, 8)), float(bitfieldExtract(int(word), 8, 8)),
                        float(bitfieldExtract(int(word), 16, 8)), float(bitfieldExtract(int(word), 24, 8))) * sc;
         }
-        kvTile4[c * uint(KV4) + w] = f16vec4(val);
+        kvTile4[c * uint(KV4) + w] = f16vec4(roundToHalfRne(val));
     }
 }
 
@@ -122,7 +130,7 @@ void main() {
                                  q[tq * pc.numHeads * pc.headDim + (hkv * groupSize + r) * pc.headDim + d4 * 4u + 1u],
                                  q[tq * pc.numHeads * pc.headDim + (hkv * groupSize + r) * pc.headDim + d4 * 4u + 2u],
                                  q[tq * pc.numHeads * pc.headDim + (hkv * groupSize + r) * pc.headDim + d4 * 4u + 3u]);
-        f16vec4 hi = f16vec4(val);
+        f16vec4 hi = f16vec4(roundToHalfRne(val));
         qTile4[r * uint(Q4) + d4]   = hi;
         qTileLo4[r * uint(Q4) + d4] = f16vec4(val - vec4(hi));
     }

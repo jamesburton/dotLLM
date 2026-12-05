@@ -70,6 +70,14 @@ layout(push_constant) uniform PushConstants {
     float scale;       // 1 / sqrt(256)
 } pc;
 
+// A plain f16vec4(x) converts toward zero on gfx1151 (#2246). Round the mantissa to 10 bits in the integer domain (RNE, clamped to the F16 range) so the
+// convert that follows is exact and driver independent.
+vec4 roundToHalfRne(vec4 x) {
+    uvec4 b = floatBitsToUint(clamp(x, vec4(-65504.0), vec4(65504.0)));
+    b += uvec4(0xFFFu) + ((b >> 13u) & uvec4(1u));
+    return uintBitsToFloat(b & uvec4(0xFFFFE000u));
+}
+
 shared f16vec4 kTile[BC * KS4];
 shared f16vec4 vTile[BC * KS4];
 shared float   sSlab[BR * S_STRIDE];
@@ -85,7 +93,7 @@ uvec4 q8Half(uint w0, uint w1, uint w2, uint w3, float d, uint sel) {
     uint w = sel == 0u ? w0 : sel == 1u ? w1 : sel == 2u ? w2 : w3;
     vec4 f = vec4(float(bitfieldExtract(int(w), 0, 8)), float(bitfieldExtract(int(w), 8, 8)),
                   float(bitfieldExtract(int(w), 16, 8)), float(bitfieldExtract(int(w), 24, 8))) * d;
-    f16vec4 h = f16vec4(f);
+    f16vec4 h = f16vec4(roundToHalfRne(f));
     return uvec4(packFloat2x16(h.xy), packFloat2x16(h.zw), 0u, 0u);
 }
 void loadQ8(bool isK, uint elem, out uvec4 lo, out uvec4 hi) {
@@ -177,7 +185,7 @@ void main() {
                 uint qi = (pc.qBase + row) * qStride + h * uint(HD) + dc * uint(QC) + d4 * 4u;
                 v = vec4(q[qi], q[qi + 1u], q[qi + 2u], q[qi + 3u]) * pc.scale;
             }
-            f16vec4 hi = f16vec4(v);
+            f16vec4 hi = f16vec4(roundToHalfRne(v));
             kTile[r * uint(QS4) + d4] = hi;
             vTile[r * uint(QS4) + d4] = f16vec4(v - vec4(hi));
         }

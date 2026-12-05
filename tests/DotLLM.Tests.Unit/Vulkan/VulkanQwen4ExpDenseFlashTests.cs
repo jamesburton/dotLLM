@@ -164,6 +164,53 @@ public sealed class VulkanQwen4ExpDenseFlashTests
         Assert.True(ratio < allowed, $"dense flash diverges from the double reference: worst relL2 {worst:E2} ({ratio:F2} x the bound, allowed {allowed})");
     }
 
+    /// <summary>
+    /// #2246 / #2254: the Q8_0 read path rounds <c>q * d</c> to F16 to nearest-even (a plain <c>f16vec4()</c> truncates toward zero on gfx1151). The F16 and Q8_0 variants
+    /// share one kernel body, so feeding the F16 variant the host-rounded <c>(Half)(q * d)</c> values must give a BIT-IDENTICAL output. Control: on this data truncation and RNE
+    /// differ for a large share of the values, so a truncating dequantise cannot pass.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(0, 200, 1)]
+    [InlineData(300, 130, 1)]
+    [InlineData(0, 128, 2)]
+    public void DenseFlash_Q8ReadPathIsBitIdenticalToHostRoundedF16(int first, int T, int variant)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var device = VulkanDevice.Create();
+        using var k = Qwen4ExpQsaKernels.Create(device, spvDir);
+        Skip.IfNot(k.DenseFlashSupported(VulkanKvStorage.Q8_0) && k.DenseFlashSupported(VulkanKvStorage.F16), "dense flash kernel not available");
+        var (q, kDeq, vDeq, kQ8, vQ8) = MakeInputs(first, T, Shape.Plain, VulkanKvStorage.Q8_0, 2246 + first + T);
+        int truncDiffers = 0;
+        foreach (float x in kDeq)
+            if (BitConverter.HalfToUInt16Bits((Half)x) != BitConverter.HalfToUInt16Bits(TruncateToHalf(x))) truncDiffers++;
+        _out.WriteLine($"control: truncation differs from RNE on {truncDiffers} of {kDeq.Length} dequantised K values");
+        Assert.True(truncDiffers > kDeq.Length / 4, "control: truncation and RNE barely differ on this data, so the test could not tell them apart");
+        var kF16 = PackHalves(kDeq); var vF16 = PackHalves(vDeq);   // (Half)(q * d): host RNE
+        using var bQ = device.AllocateDeviceLocal(q.Length * 4L);
+        using var bK8 = device.AllocateDeviceLocal(kQ8.Length * 4L); using var bV8 = device.AllocateDeviceLocal(vQ8.Length * 4L);
+        using var bK16 = device.AllocateDeviceLocal(kF16.Length * 4L); using var bV16 = device.AllocateDeviceLocal(vF16.Length * 4L);
+        using var bO8 = device.AllocateDeviceLocal((long)T * Heads * HeadDim * 4); using var bO16 = device.AllocateDeviceLocal((long)T * Heads * HeadDim * 4);
+        device.Upload(q, bQ);
+        device.Upload(MemoryMarshal.AsBytes<uint>(kQ8), bK8); device.Upload(MemoryMarshal.AsBytes<uint>(vQ8), bV8);
+        device.Upload(MemoryMarshal.AsBytes<uint>(kF16), bK16); device.Upload(MemoryMarshal.AsBytes<uint>(vF16), bV16);
+        Run(device, cmd => k.RecordDenseFlash(cmd, bQ, bK8, bV8, bO8, 0, T, first, Heads, KvHeads, HeadDim, VulkanKvStorage.Q8_0, variant));
+        Run(device, cmd => k.RecordDenseFlash(cmd, bQ, bK16, bV16, bO16, 0, T, first, Heads, KvHeads, HeadDim, VulkanKvStorage.F16, variant));
+        var o8 = new float[T * Heads * HeadDim]; var o16 = new float[o8.Length];
+        device.Download(bO8, o8); device.Download(bO16, o16);
+        int mismatches = 0;
+        for (int i = 0; i < o8.Length; i++) if (BitConverter.SingleToUInt32Bits(o8[i]) != BitConverter.SingleToUInt32Bits(o16[i])) mismatches++;
+        Assert.True(o8.Any(x => Math.Abs(x) > 1e-3), "control: the output is all ~0");
+        Assert.True(mismatches == 0, $"Q8_0 variant differs from the host-rounded F16 variant in {mismatches} of {o8.Length} outputs (the dequantise does not round to nearest even)");
+    }
+
+    /// <summary>F32 -> F16 rounding toward zero (what a plain GLSL <c>float16_t()</c> does on gfx1151): the F16 neighbour on the zero side.</summary>
+    private static Half TruncateToHalf(float x)
+    {
+        Half h = (Half)x;
+        if (Math.Abs((float)h) > Math.Abs(x)) h = x > 0 ? Half.BitDecrement(h) : Half.BitIncrement(h);
+        return h;
+    }
+
     /// <summary>The dense kernel against the existing F16 gather kernel (the path it replaces below the budget), on identical device inputs.</summary>
     [SkippableTheory]
     [InlineData(0, 300)]

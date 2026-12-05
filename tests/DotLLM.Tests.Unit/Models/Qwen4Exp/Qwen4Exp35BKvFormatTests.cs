@@ -127,10 +127,14 @@ public sealed class Qwen4Exp35BKvFormatTests
     /// The CONTROL is the F16 default against its own 32-key-tile twin (a tiling / summation-order change only): on this chaotic model (#909, #2229) such a
     /// change already flips near-tie tokens within a few steps, so greedy identity cannot be required. The assertion is relative: no narrow arm may diverge
     /// from F32 on average more than twice as early as the control pair diverges from itself.
+    /// DIAGNOSTIC, not a gate (no pass/fail claim): the relative rule it used to assert (<c>d * 2 &gt;= control</c>) was never shown to fail against a wrong
+    /// implementation, and on a chaotic model a rounding bias (e.g. truncating F16 converts, #2246) moves the divergence by less than its spread. The correctness
+    /// gates are the KL tests above (<c>&lt; 0.0389</c>); this one reports divergence points for a human to read.
     /// </summary>
     [SkippableFact]
     [Trait("Category", "GPU")]
-    public void Vulkan_GreedyText_PerKvFormat_SameProcess_VsTilingControl()
+    [Trait("Kind", "Diagnostic")]
+    public void Vulkan_GreedyText_PerKvFormat_SameProcess_Diagnostic()
     {
         Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_GPU_TESTS") == "1", "GPU tests need DOTLLM_GPU_TESTS=1 (hold the GPU lock)");
         string? gguf = Qwen4Exp35BRealModelTests.FindGguf();
@@ -191,7 +195,7 @@ public sealed class Qwen4Exp35BKvFormatTests
         foreach (string arm in new[] { "f16g", "f16", "q8_0" })
         {
             double d = MeanDivergence(arm, "f32");
-            Assert.True(d * 2 >= control, $"{arm} diverges from F32 after {d:F1} tokens on average, more than twice as early as the tiling control ({control:F1})");
+            _output.WriteLine($"{arm}: diverges from F32 after {d:F1} tokens on average; tiling control {control:F1} (diagnostic: ratio {d / Math.Max(control, 1e-9):F2}, no pass/fail claim)");
         }
         MeanDivergence("q8_0", "f16");
     }
