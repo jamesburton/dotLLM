@@ -242,6 +242,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// <inheritdoc/>
     public void RestoreRecurrentState(object? checkpoint)
     {
+        if (MtpSkipRestore) return;   // test mutant (#2185)
         if (checkpoint is Q4Checkpoint q4c)
         {
             RestoreGdnState(q4c.Gdn);

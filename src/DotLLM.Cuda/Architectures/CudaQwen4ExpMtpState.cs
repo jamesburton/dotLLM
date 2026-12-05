@@ -110,6 +110,9 @@ public sealed class CudaQwen4ExpMtpState : IMtpState
         return _owner.MtpDownloadRow(Captured + (nint)((long)(rowIndex - CapturedFirst) * RowBytes));
     }
 
+    /// <summary>Test / diagnostic: the head's K row of cell <paramref name="cell"/> (all KV heads), widened from F16.</summary>
+    public float[] DownloadKCell(int cell) => _owner.MtpDownloadCell(K, cell, _kvElems);
+
     /// <summary>Test / diagnostic: the pending row (the next draft step's input residual), widened to F32.</summary>
     public float[] DownloadPending() => _owner.MtpDownloadRow(Pending);
 

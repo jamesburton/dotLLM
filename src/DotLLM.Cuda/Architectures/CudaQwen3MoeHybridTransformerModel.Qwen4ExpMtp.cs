@@ -46,6 +46,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// <summary>Test seam (mutant): the chunk's last row is not handed on as the next chunk's carry (the first cell of every later chunk pairs with a stale row).</summary>
     internal bool MtpSkipChunkCarry { get; set; }
 
+    /// <summary>Test seam (mutant): <see cref="RestoreRecurrentState"/> restores nothing, so a rejected verify leaves the recurrent state advanced past the committed text.</summary>
+    internal bool MtpSkipRestore { get; set; }
+
+    /// <summary>Test seam (mutant): every <see cref="CudaQwen4ExpMtpState.SeedFromCapturedRow"/> picks the row this many rows off (clamped to the captured rows).</summary>
+    internal int MtpSeedRowShift { get; set; }
+
     /// <summary>Path-proof counters (tests): draft steps, absorbed cells, verify forwards that carried a head state.</summary>
     internal long MtpDraftSteps, MtpAbsorbedCells, MtpAbsorbedChunks;
 
@@ -332,6 +338,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     internal void MtpSeed(CudaQwen4ExpMtpState st, int slot)
     {
         _context.MakeCurrent();
+        slot = Math.Clamp(slot + MtpSeedRowShift, 0, st.CapturedTotal - st.CapturedFirst - 1);
         nint src = st.Captured + (nint)((long)slot * st.RowBytes);
         MtpCopy(st.Pending, src, st.RowBytes);
         MtpCopy(st.Carry, src, st.RowBytes);
@@ -356,6 +363,15 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             for (int i = 0; i < elems; i++) result[i] = BitConverter.Int32BitsToSingle(raw[i] << 16);
         }
         return result;
+    }
+
+    internal float[] MtpDownloadCell(nint cells, int cell, int kvElems)
+    {
+        _context.MakeCurrent();
+        _stream.Synchronize();
+        var raw = new Half[kvElems];
+        fixed (Half* p = raw) CudaDriverApi.cuMemcpyDtoH_v2((nint)p, cells + (nint)((long)cell * kvElems * sizeof(ushort)), (nuint)((long)kvElems * sizeof(ushort))).ThrowOnError();
+        return raw.Select(h => (float)h).ToArray();
     }
 
     private void EnsureMtpScratch(int rows)
