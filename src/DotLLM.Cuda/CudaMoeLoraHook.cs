@@ -30,6 +30,8 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         SwapDims,
         /// <summary>Skips every non-expert site (GDN, attention, shared expert) and applies the routed experts only: the pre-#2121 behaviour (#2121).</summary>
         SkipNonExpert,
+        /// <summary>Drops the router site's delta (<c>mlp.gate</c>) only (#2210).</summary>
+        SkipRouter,
         /// <summary>Drops the router and shared-gate-vector sites only (the pre-#2131 behaviour for them).</summary>
         SkipRouting,
         /// <summary>Applies the router delta AFTER the top-k selection (to the logits nothing reads any more), so the selection and the routing weights are the base model's (#2143).</summary>
@@ -148,7 +150,7 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     /// <param name="rows">Row count.</param>
     public void ApplySite(CudaKernels kernels, nint stream, string proj, nint x, nint y, int rows)
     {
-        if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || rows <= 0) return;
+        if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || (Mutation == Mutant.SkipRouter && proj == "mlp.gate") || rows <= 0) return;
         if (Mutation == Mutant.SkipRouting && proj is "mlp.gate" or "mlp.shared_expert_gate") return;
         int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
         if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
@@ -241,13 +243,23 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         return _weights.Scale != 0f && _weights.TryGet(layer, proj, out _, out _, out _, out _);
     }
 
-    /// <summary>Stage-1 tmp bytes currently held (batch admission counts only its growth).</summary>
-    public long TmpBytes => _tmpBytes;
+    /// <summary>Stage-1 tmp format this hook runs with right now (true = BF16): <see cref="TmpBf16Override"/>, else the environment.</summary>
+    public bool TmpBf16Effective => TmpBf16;
 
-    /// <summary>Pre-sizes the stage-1 tmp for <paramref name="rows"/> rows at the adapter's rank, so no admission or allocation happens mid-forward.</summary>
-    public void ReserveRows(long rows)
+    /// <summary>Bytes of the stage-1 tmp currently allocated (0 before the first reservation).</summary>
+    public long TmpCapacityBytes => _tmpBytes;
+
+    /// <summary>Stage-1 tmp bytes for <paramref name="rows"/> rows of rank <paramref name="rank"/>.</summary>
+    public static long TmpBytesFor(int rows, int rank, bool bf16) => (long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float));
+
+    /// <summary>
+    /// Sizes (and admits) the stage-1 tmp for a forward of <paramref name="rows"/> rows BEFORE any compute of that forward is enqueued (#2143 review), so a long prefill after a
+    /// short one is admitted or refused up front and <see cref="ApplySite"/> never grows it mid-forward. A refusal leaves the previous tmp in place.
+    /// </summary>
+    /// <param name="rows">The forward's token count (no site of it runs more rows).</param>
+    public void ReserveTmp(int rows)
     {
-        if (rows > 0) EnsureTmp(rows * _weights.Rank * (TmpBf16 ? sizeof(ushort) : sizeof(float)));
+        if (rows > 0) EnsureTmp(TmpBytesFor(rows, _weights.Rank, TmpBf16));
     }
 
     private void EnsureTmp(long bytes)

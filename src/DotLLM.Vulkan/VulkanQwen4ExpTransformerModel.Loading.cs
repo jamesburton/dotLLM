@@ -136,7 +136,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         }
         try
         {
-        var problems = Qwen4ExpTensors.FindProblems(tensors, config, includeTrunk: true, includeMtp: false, skeleton: edge0Pack is not null);
+        // An embedded MTP block (qwen4exp.nextn_predict_layers > 0: the Qwen4-35B-A3B trunk file carries blk.{n_layer}.*) is validated by name and then left alone;
+        // the head runs through the separate-file attach path (#2229).
+        var problems = Qwen4ExpTensors.FindProblems(tensors, config, includeTrunk: true, includeMtp: config.NextnPredictLayers > 0 && edge0Pack is null, skeleton: edge0Pack is not null);
         if (problems.Count > 0)
             throw new InvalidDataException("qwen4exp tensor table does not match the model contract: " +
                                            string.Join("; ", problems.Take(8)) + (problems.Count > 8 ? $"; (+{problems.Count - 8} more)" : ""));

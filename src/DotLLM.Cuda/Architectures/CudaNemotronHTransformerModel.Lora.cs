@@ -141,7 +141,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
             staged = a; stagedBytes = bytes;
         }
         if (adapters == 0) return;
-        long tmpGrowth = tmp > (_nemLoraStaged?.TmpBytes ?? 0) ? tmp : 0;
+        long tmpGrowth = tmp > (_nemLoraStaged?.TmpCapacityBytes ?? 0) ? tmp : 0;
         long scratchGrowth = (rows > _loraRowsCap ? 2 * rows * sizeof(float) : 0) + (idx > _loraIdxCap ? idx * sizeof(int) : 0);
         CudaAdmission.EnsureFits($"LoRA staging of a {adapters}-request adapter batch (Nemotron-H)", peak + tmpGrowth + scratchGrowth,
             remedies: "Use lower-rank adapters, fewer distinct adapters per batch, or free GPU memory");
@@ -292,7 +292,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         _nemLoraStaged.Mutation = LoraMutation;
         // Pre-sized BEFORE the forward (#2140 review): nothing is admitted or allocated mid-forward, after earlier layers advanced the state.
         var (tokenRows, slots) = LoraRows(tokens);
-        _nemLoraStaged.ReserveRows(Math.Max(tokenRows, slots));
+        _nemLoraStaged.ReserveTmp((int)Math.Max(tokenRows, slots));
         if (TargetsResidentExperts(adapter)) EnsureLoraExpertScratch(slots, _moeSpec.ExpertDim);
         var prev = _nemLora;
         _nemLora = _nemLoraStaged;

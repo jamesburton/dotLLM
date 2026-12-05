@@ -108,13 +108,17 @@ public static unsafe class PeftAdapterLoader
     /// <c>self_attn.gate_proj</c> as the FFN gate.
     /// </summary>
     private static readonly Regex LfmPathRegex = new(
-        @"^(?:base_model\.(?:model\.)?)?model\.layers\.(?<layer>\d+)\.(?:conv\.(?<cp>in_proj|out_proj)|self_attn\.(?<ap>out_proj|gate_proj)|feed_forward\.(?<fp>w1|w2|w3))\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        @"^(?:base_model\.(?:model\.)?)?model\.layers\.(?<layer>\d+)\.(?:conv\.(?<cp>in_proj|out_proj)|self_attn\.(?<ap>out_proj|gate_proj)|feed_forward\.(?:(?<fp>w1|w2|w3)|(?<rt>gate)|experts\.(?<ex>\d+)\.(?<ep>w1|w2|w3)))\.lora_(?<which>A|B)(?:\.default)?\.weight$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static string MapLfmFfn(string w) => w switch { "w1" => "gate_proj", "w3" => "up_proj", _ => "down_proj" };
 
     private static string MapLfmProjection(Match m)
         => m.Groups["cp"].Success ? m.Groups["cp"].Value
          : m.Groups["ap"].Success ? (m.Groups["ap"].Value == "out_proj" ? "o_proj" : "attn_gate")
-         : m.Groups["fp"].Value switch { "w1" => "gate_proj", "w3" => "up_proj", _ => "down_proj" };
+         : m.Groups["rt"].Success ? "mlp.gate"                                                                       // LFM2-MoE router (feed_forward.gate)
+         : m.Groups["ex"].Success ? $"mlp.experts.{m.Groups["ex"].Value}.{MapLfmFfn(m.Groups["ep"].Value)}"        // feed_forward.experts.E.w1/w2/w3
+         : MapLfmFfn(m.Groups["fp"].Value);
 
     /// <summary>
     /// DiffusionGemma's <c>decoder.self_conditioning.{gate,up,down}_proj</c> LoRA tensors —

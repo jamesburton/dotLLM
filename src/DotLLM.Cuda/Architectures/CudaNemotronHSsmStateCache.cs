@@ -162,10 +162,9 @@ internal sealed unsafe class CudaNemotronHSsmStateCache : ISsmState
         if (_disposed) throw new ObjectDisposedException(nameof(CudaNemotronHSsmStateCache));
     }
 
-    ~CudaNemotronHSsmStateCache()
-    {
-        if (_disposed) return;
-        if (_convState != 0) CudaDriverApi.cuMemFree_v2(_convState);
-        if (_ssmState != 0) CudaDriverApi.cuMemFree_v2(_ssmState);
-    }
+
+    // No finalizer (#2143): one would run on the finalizer thread at an arbitrary time, possibly after the owning model destroyed its CUDA
+    // context (which released this memory) and the address was handed to another model's allocation; its cuMemFree would then release
+    // that model's live buffer (found by the CUDA runner: a leaked recurrent checkpoint corrupted the next test's model). An undisposed
+    // instance now holds its memory until its context is destroyed.
 }

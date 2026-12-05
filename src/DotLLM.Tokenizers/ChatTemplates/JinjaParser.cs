@@ -75,6 +75,15 @@ internal sealed class JinjaParser
         Expect(JinjaTokenType.StmtStart);
         var keyword = Current();
 
+        // HF's `{% generation %}` / `{% endgeneration %}` mark the assistant span for return_assistant_tokens_mask (training-side only); rendering is unaffected,
+        // so they are no-op statements. Qwen4-35B-A3B's chat template wraps every assistant turn in them (#2229).
+        if (keyword.Type == JinjaTokenType.Identifier && keyword.Value is "generation" or "endgeneration")
+        {
+            Advance();
+            Expect(JinjaTokenType.StmtEnd);
+            return new TextNode("");
+        }
+
         return keyword.Type switch
         {
             JinjaTokenType.If => ParseIf(),

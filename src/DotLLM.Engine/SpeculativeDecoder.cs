@@ -77,7 +77,44 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
         int draftVocabSize,
         int numCandidates,
         Span<int> outputBuffer)
+        => DraftAndVerify(targetModel, draftModel, kvCacheTarget, kvCacheDraft, pipeline, generatedIds, constraint, position,
+            targetVocabSize, draftVocabSize, numCandidates, outputBuffer, adapter: null);
+
+    /// <summary>
+    /// <see cref="DraftAndVerify(IModel, IModel, IKvCache, IKvCache, SamplerPipeline, List{int}, IDecodingConstraint?, int, int, int, int, Span{int})"/>
+    /// with a LoRA adapter on the TARGET (#2143): the verify forward and the recurrent replay run the adapter-applied target, so accepted tokens are
+    /// exactly what plain decode of that target would produce. The draft model stays the base model; a worse draft costs acceptance, never correctness.
+    /// </summary>
+    /// <param name="targetModel">The model that verifies the drafts.</param>
+    /// <param name="draftModel">The model that proposes the drafts.</param>
+    /// <param name="kvCacheTarget">KV-cache for the target.</param>
+    /// <param name="kvCacheDraft">KV-cache for the draft model.</param>
+    /// <param name="pipeline">Sampling pipeline.</param>
+    /// <param name="generatedIds">Previously generated tokens.</param>
+    /// <param name="constraint">Optional decoding constraint.</param>
+    /// <param name="position">Current sequence position.</param>
+    /// <param name="targetVocabSize">Target vocabulary size.</param>
+    /// <param name="draftVocabSize">Draft vocabulary size.</param>
+    /// <param name="numCandidates">Number of drafts (K).</param>
+    /// <param name="outputBuffer">Caller-owned buffer for the accepted tokens.</param>
+    /// <param name="adapter">The request's LoRA adapter for the target, or null.</param>
+    /// <returns>The round's result.</returns>
+    public SpeculativeResult DraftAndVerify(
+        IModel targetModel,
+        IModel draftModel,
+        IKvCache kvCacheTarget,
+        IKvCache kvCacheDraft,
+        SamplerPipeline pipeline,
+        List<int> generatedIds,
+        IDecodingConstraint? constraint,
+        int position,
+        int targetVocabSize,
+        int draftVocabSize,
+        int numCandidates,
+        Span<int> outputBuffer,
+        DotLLM.Core.Lora.ILoraAdapter? adapter)
     {
+        RequireAdapterVerify(targetModel, adapter);
         // Clamp K to remaining cache capacity
         int maxPos = Math.Min(kvCacheTarget.MaxLength, kvCacheDraft.MaxLength);
         int k = Math.Min(numCandidates, maxPos - position - 1);
@@ -143,7 +180,7 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
             }
 
             SpeculativeResult result = Verify(targetModel, kvCacheTarget, kvCacheDraft, constraint, lastToken, position,
-                maxPos, targetVocabSize, sharedVocab, draftTokens.AsSpan(0, k), draftProbsFlat, draftTicks, outputBuffer);
+                maxPos, targetVocabSize, sharedVocab, draftTokens.AsSpan(0, k), draftProbsFlat, draftTicks, outputBuffer, adapter);
 
             // The draft phase forwards each token to predict the next one, so the last draft is never forwarded. When all K
             // are accepted and a bonus token follows, that draft is part of the history: forward it now, or the next round
@@ -164,10 +201,17 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
         }
     }
 
+    // #2143: a target that does not claim adapter-carrying verify forwards would verify against the BASE model; refuse instead of running it.
+    private static void RequireAdapterVerify(IModel targetModel, DotLLM.Core.Lora.ILoraAdapter? adapter)
+    {
+        if (adapter is not null && SpeculationSupport.AdapterBlocker(targetModel) is { } blocker)
+            throw new DotLLM.Core.Lora.LoraNotSupportedException($"Speculative decoding under LoRA adapter '{adapter.Name}': {blocker}. Decode without speculation.");
+    }
+
     /// <summary>
     /// Prompt-lookup speculation (issue #1293): drafts up to <paramref name="numCandidates"/> tokens with
     /// <paramref name="drafter"/> (no draft model) and verifies them with the target exactly as
-    /// <see cref="DraftAndVerify"/> does. A lookup miss drafts nothing and degenerates to one plain decode step.
+    /// the draft-model round does. A lookup miss drafts nothing and degenerates to one plain decode step.
     /// </summary>
     /// <param name="targetModel">The model that verifies the drafts.</param>
     /// <param name="kvCacheTarget">KV-cache for the target model.</param>
@@ -178,6 +222,7 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
     /// <param name="targetVocabSize">Vocabulary size of the target model.</param>
     /// <param name="numCandidates">Maximum drafts (K).</param>
     /// <param name="outputBuffer">Caller-owned buffer for the accepted tokens (at least K+1 elements).</param>
+    /// <param name="adapter">The request's LoRA adapter for the target (#2143), or null.</param>
     /// <returns>Accepted count and timings; accepted tokens are in <paramref name="outputBuffer"/>.</returns>
     public SpeculativeResult LookupAndVerify(
         IModel targetModel,
@@ -188,8 +233,10 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
         int position,
         int targetVocabSize,
         int numCandidates,
-        Span<int> outputBuffer)
+        Span<int> outputBuffer,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
+        RequireAdapterVerify(targetModel, adapter);
         int maxPos = kvCacheTarget.MaxLength;
         if (maxPos - position < 1)
             return default;
@@ -202,7 +249,7 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
 
         // No draft model: drafts carry no probabilities, which only greedy acceptance (the only mode) needs anyway.
         return Verify(targetModel, kvCacheTarget, kvCacheDraft: null, constraint, lastToken, position, maxPos,
-            targetVocabSize, targetVocabSize, drafts.Slice(0, k), draftProbs: default, draftTicks, outputBuffer);
+            targetVocabSize, targetVocabSize, drafts.Slice(0, k), draftProbs: default, draftTicks, outputBuffer, adapter);
     }
 
     /// <summary>
@@ -222,6 +269,7 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
     /// <param name="draftProbs">Draft probabilities (rows of <paramref name="sharedVocab"/>); read only by non-greedy acceptance.</param>
     /// <param name="draftTicks">Ticks spent drafting, reported in the result.</param>
     /// <param name="outputBuffer">Caller-owned buffer for the accepted tokens.</param>
+    /// <param name="adapter">The request's LoRA adapter for the target (#2143), or null.</param>
     /// <returns>The round's result.</returns>
     private SpeculativeResult Verify(
         IModel targetModel,
@@ -236,7 +284,8 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
         ReadOnlySpan<int> drafts,
         ReadOnlySpan<float> draftProbs,
         long draftTicks,
-        Span<int> outputBuffer)
+        Span<int> outputBuffer,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         int k = drafts.Length;
         long verifyTicks;
@@ -276,123 +325,132 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
             ? targetModel.CheckpointRecurrentState()
             : null;
 
-        long verifyStart = Stopwatch.GetTimestamp();
-        using ITensor targetLogits = targetModel.Forward(
-            verifyTokens.Slice(0, actualVerifyLen),
-            verifyPositions.Slice(0, actualVerifyLen),
-            deviceId: -1, kvCacheTarget);
-        verifyTicks = Stopwatch.GetTimestamp() - verifyStart;
-
-        // A target can return fewer rows than it declares; reading them anyway runs past the tensor (#2030).
-        if (targetLogits.Shape.ElementCount < (long)actualVerifyLen * targetVocabSize)
-            throw OneRowTarget(targetModel, actualVerifyLen, $"returned logits of shape {targetLogits.Shape}");
-
-        // ── Accept/Reject Phase ──
-        int acceptedCount = 0;
-
-        unsafe
+        // The checkpoint is caller-disposed (the GPU hosts pool it, and an undisposed one holds device memory until a finalizer): release it however
+        // the round ends, after RollbackCaches has restored from it. #2143: the CUDA runner found it leaking; MtpSpeculativeDecoder already disposes its own.
+        try
         {
-            nint basePtr = targetLogits.DataPointer;
+            long verifyStart = Stopwatch.GetTimestamp();
+            using ITensor targetLogits = targetModel.Forward(
+                verifyTokens.Slice(0, actualVerifyLen),
+                verifyPositions.Slice(0, actualVerifyLen),
+                deviceId: -1, kvCacheTarget, adapter);
+            verifyTicks = Stopwatch.GetTimestamp() - verifyStart;
 
-            for (int i = 0; i < Math.Min(k, actualVerifyLen); i++)
+            // A target can return fewer rows than it declares; reading them anyway runs past the tensor (#2030).
+            if (targetLogits.Shape.ElementCount < (long)actualVerifyLen * targetVocabSize)
+                throw OneRowTarget(targetModel, actualVerifyLen, $"returned logits of shape {targetLogits.Shape}");
+
+            // ── Accept/Reject Phase ──
+            int acceptedCount = 0;
+
+            unsafe
             {
-                int draftTok = drafts[i];
-                var targetLogitSpan = new Span<float>(
-                    (void*)(basePtr + (long)i * targetVocabSize * sizeof(float)), targetVocabSize);
+                nint basePtr = targetLogits.DataPointer;
 
-                if (constraint != null)
-                    TokenMaskApplier.Apply(targetLogitSpan, constraint.GetAllowedTokens());
-
-                // If draft token is beyond shared range, auto-reject
-                if (draftTok >= sharedVocab)
+                for (int i = 0; i < Math.Min(k, actualVerifyLen); i++)
                 {
-                    int corrected = _greedy
-                        ? TensorPrimitives.IndexOfMax(targetLogitSpan)
-                        : SampleFromLogits(targetLogitSpan);
-                    outputBuffer[acceptedCount++] = corrected;
-                    constraint?.Advance(corrected);
-                    RollbackCaches(targetModel, kvCacheTarget, kvCacheDraft, lastToken, position, acceptedCount, k,
-                        outputBuffer, gdnCheckpoint, rejected: true);
-                    return new SpeculativeResult(acceptedCount, draftTicks, verifyTicks, k);
-                }
+                    int draftTok = drafts[i];
+                    var targetLogitSpan = new Span<float>(
+                        (void*)(basePtr + (long)i * targetVocabSize * sizeof(float)), targetVocabSize);
 
-                if (_greedy)
-                {
-                    int targetArgmax = TensorPrimitives.IndexOfMax(targetLogitSpan);
-                    if (draftTok == targetArgmax)
+                    if (constraint != null)
+                        TokenMaskApplier.Apply(targetLogitSpan, constraint.GetAllowedTokens());
+
+                    // If draft token is beyond shared range, auto-reject
+                    if (draftTok >= sharedVocab)
                     {
-                        outputBuffer[acceptedCount++] = draftTok;
-                        constraint?.Advance(draftTok);
-                    }
-                    else
-                    {
-                        outputBuffer[acceptedCount++] = targetArgmax;
-                        constraint?.Advance(targetArgmax);
+                        int corrected = _greedy
+                            ? TensorPrimitives.IndexOfMax(targetLogitSpan)
+                            : SampleFromLogits(targetLogitSpan);
+                        outputBuffer[acceptedCount++] = corrected;
+                        constraint?.Advance(corrected);
                         RollbackCaches(targetModel, kvCacheTarget, kvCacheDraft, lastToken, position, acceptedCount, k,
-                            outputBuffer, gdnCheckpoint, rejected: true);
+                            outputBuffer, gdnCheckpoint, rejected: true, adapter);
                         return new SpeculativeResult(acceptedCount, draftTicks, verifyTicks, k);
                     }
-                }
-                else
-                {
-                    var draftProbSlice = draftProbs.Slice(i * sharedVocab, sharedVocab);
-                    float[] targetProbs = ArrayPool<float>.Shared.Rent(targetVocabSize);
-                    try
+
+                    if (_greedy)
                     {
-                        TensorPrimitives.SoftMax(targetLogitSpan, targetProbs.AsSpan(0, targetVocabSize));
-
-                        float p = targetProbs[draftTok];
-                        float q = draftProbSlice[draftTok];
-                        float acceptanceProb = q > 0 ? Math.Min(1.0f, p / q) : 0f;
-
-                        if ((float)_rng.NextDouble() < acceptanceProb)
+                        int targetArgmax = TensorPrimitives.IndexOfMax(targetLogitSpan);
+                        if (draftTok == targetArgmax)
                         {
                             outputBuffer[acceptedCount++] = draftTok;
                             constraint?.Advance(draftTok);
                         }
                         else
                         {
-                            int corrected = SampleCorrected(
-                                targetProbs.AsSpan(0, targetVocabSize),
-                                draftProbSlice,
-                                targetVocabSize, sharedVocab);
-                            outputBuffer[acceptedCount++] = corrected;
-                            constraint?.Advance(corrected);
+                            outputBuffer[acceptedCount++] = targetArgmax;
+                            constraint?.Advance(targetArgmax);
                             RollbackCaches(targetModel, kvCacheTarget, kvCacheDraft, lastToken, position, acceptedCount, k,
-                                outputBuffer, gdnCheckpoint, rejected: true);
+                                outputBuffer, gdnCheckpoint, rejected: true, adapter);
                             return new SpeculativeResult(acceptedCount, draftTicks, verifyTicks, k);
                         }
                     }
-                    finally
+                    else
                     {
-                        ArrayPool<float>.Shared.Return(targetProbs);
+                        var draftProbSlice = draftProbs.Slice(i * sharedVocab, sharedVocab);
+                        float[] targetProbs = ArrayPool<float>.Shared.Rent(targetVocabSize);
+                        try
+                        {
+                            TensorPrimitives.SoftMax(targetLogitSpan, targetProbs.AsSpan(0, targetVocabSize));
+
+                            float p = targetProbs[draftTok];
+                            float q = draftProbSlice[draftTok];
+                            float acceptanceProb = q > 0 ? Math.Min(1.0f, p / q) : 0f;
+
+                            if ((float)_rng.NextDouble() < acceptanceProb)
+                            {
+                                outputBuffer[acceptedCount++] = draftTok;
+                                constraint?.Advance(draftTok);
+                            }
+                            else
+                            {
+                                int corrected = SampleCorrected(
+                                    targetProbs.AsSpan(0, targetVocabSize),
+                                    draftProbSlice,
+                                    targetVocabSize, sharedVocab);
+                                outputBuffer[acceptedCount++] = corrected;
+                                constraint?.Advance(corrected);
+                                RollbackCaches(targetModel, kvCacheTarget, kvCacheDraft, lastToken, position, acceptedCount, k,
+                                    outputBuffer, gdnCheckpoint, rejected: true, adapter);
+                                return new SpeculativeResult(acceptedCount, draftTicks, verifyTicks, k);
+                            }
+                        }
+                        finally
+                        {
+                            ArrayPool<float>.Shared.Return(targetProbs);
+                        }
                     }
+                }
+
+                // All K accepted — sample bonus token from full target vocab
+                if (actualVerifyLen > k)
+                {
+                    var bonusLogitSpan = new Span<float>(
+                        (void*)(basePtr + (long)k * targetVocabSize * sizeof(float)), targetVocabSize);
+
+                    if (constraint != null)
+                        TokenMaskApplier.Apply(bonusLogitSpan, constraint.GetAllowedTokens());
+
+                    int bonusToken = _greedy
+                        ? TensorPrimitives.IndexOfMax(bonusLogitSpan)
+                        : SampleFromLogits(bonusLogitSpan);
+
+                    outputBuffer[acceptedCount++] = bonusToken;
                 }
             }
 
-            // All K accepted — sample bonus token from full target vocab
-            if (actualVerifyLen > k)
-            {
-                var bonusLogitSpan = new Span<float>(
-                    (void*)(basePtr + (long)k * targetVocabSize * sizeof(float)), targetVocabSize);
-
-                if (constraint != null)
-                    TokenMaskApplier.Apply(bonusLogitSpan, constraint.GetAllowedTokens());
-
-                int bonusToken = _greedy
-                    ? TensorPrimitives.IndexOfMax(bonusLogitSpan)
-                    : SampleFromLogits(bonusLogitSpan);
-
-                outputBuffer[acceptedCount++] = bonusToken;
-            }
+            // All K drafted tokens were accepted (plus, optionally, a sampled-only bonus token that
+            // was never forwarded through the trunk) — the target's recurrent state already
+            // reflects exactly the accepted history, so no GDN restore is needed here.
+            RollbackCaches(targetModel, kvCacheTarget, kvCacheDraft, lastToken, position, acceptedCount, k,
+                outputBuffer, gdnCheckpoint, rejected: false, adapter);
+            return new SpeculativeResult(acceptedCount, draftTicks, verifyTicks, k);
         }
-
-        // All K drafted tokens were accepted (plus, optionally, a sampled-only bonus token that
-        // was never forwarded through the trunk) — the target's recurrent state already
-        // reflects exactly the accepted history, so no GDN restore is needed here.
-        RollbackCaches(targetModel, kvCacheTarget, kvCacheDraft, lastToken, position, acceptedCount, k,
-            outputBuffer, gdnCheckpoint, rejected: false);
-        return new SpeculativeResult(acceptedCount, draftTicks, verifyTicks, k);
+        finally
+        {
+            (gdnCheckpoint as IDisposable)?.Dispose();
+        }
     }
 
     private static InvalidOperationException OneRowTarget(IModel targetModel, int rows, string why)
@@ -533,9 +591,10 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
     /// doesn't support checkpointing.
     /// </param>
     /// <param name="rejected">True when this round ended in a rejection (vs. all K accepted).</param>
+    /// <param name="adapter">The request's LoRA adapter for the target (#2143); the recurrent replay runs it.</param>
     private static void RollbackCaches(
         IModel targetModel, IKvCache target, IKvCache? draft, int lastToken, int position, int acceptedCount, int k,
-        ReadOnlySpan<int> outputBuffer, object? gdnCheckpoint, bool rejected)
+        ReadOnlySpan<int> outputBuffer, object? gdnCheckpoint, bool rejected, DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         int acceptedEnd = position + acceptedCount;
         if (acceptedEnd <= target.CurrentLength)
@@ -568,6 +627,6 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
             replayPositions[i + 1] = position + i + 1;
         }
 
-        using ITensor _ = targetModel.Forward(replayTokens, replayPositions, deviceId: -1, target);
+        using ITensor _ = targetModel.Forward(replayTokens, replayPositions, deviceId: -1, target, adapter);
     }
 }
