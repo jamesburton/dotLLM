@@ -139,42 +139,41 @@ public static class MoeOffloadPlanner
         => referenceBytesPerSecond > 0 && poolBytesPerSecond * maxSlowdown < referenceBytesPerSecond;
 
     /// <summary>
-    /// Decision over interleaved spill-probe rounds (#2235). A spill is slow on EVERY round: one cold round (clocks and the PCIe
-    /// link still ramping, a timer-noise-sized read) cannot refuse a placement, because a real spill (the pool living in shared
-    /// system memory) reads slowly however warm the GPU is. A round whose pool read took under
-    /// <paramref name="minJudgedSeconds"/> is too short to tell spill from noise and counts as not spilled.
+    /// Decision over interleaved spill-probe rounds (#2235): the FASTEST cache round against the FASTEST reference round. Stalls
+    /// (a WDDM preemption, a cold clock or PCIe ramp) only lengthen a timing, so minima shed them on both sides: a slow reference
+    /// round cannot hide a spill and a cold cache round cannot cause one, while a real spill (the pool living in shared system
+    /// memory) keeps even its fastest round slow. A fastest cache round under <paramref name="minJudgedSeconds"/> is too short to
+    /// tell spill from timer noise and counts as not spilled.
     /// </summary>
     /// <param name="rounds">Per round: seconds to read the sampled pool bytes, and seconds to read the same volume from the reference.</param>
     /// <param name="bytes">Bytes read per timed pass.</param>
     /// <param name="maxSlowdown">Tolerated slowdown (<see cref="LooksSpilled"/>).</param>
-    /// <param name="minJudgedSeconds">Shortest pool read that is judged.</param>
-    /// <returns>True when every round looks spilled (and there is at least one round).</returns>
+    /// <param name="minJudgedSeconds">Shortest fastest-cache-round that is judged.</param>
+    /// <returns>True when the best cache round is spilled-slow against the best reference round (and there is at least one round).</returns>
     public static bool IsSpilled(IReadOnlyList<(double PoolSeconds, double RefSeconds)> rounds, long bytes,
         double maxSlowdown = 5.0, double minJudgedSeconds = 0.5e-3)
     {
         if (rounds.Count == 0 || bytes <= 0) return false;
+        double bestPool = double.MaxValue, bestRef = double.MaxValue;
         foreach (var (poolSeconds, refSeconds) in rounds)
         {
-            if (poolSeconds < minJudgedSeconds) return false;
-            double poolBw = bytes / Math.Max(poolSeconds, 1e-9), refBw = bytes / Math.Max(refSeconds, 1e-9);
-            if (!LooksSpilled(poolBw, refBw, maxSlowdown)) return false;
+            bestPool = Math.Min(bestPool, poolSeconds);
+            bestRef = Math.Min(bestRef, refSeconds);
         }
-        return true;
+        if (bestPool < minJudgedSeconds) return false;
+        double poolBw = bytes / Math.Max(bestPool, 1e-9), refBw = bytes / Math.Max(bestRef, 1e-9);
+        return LooksSpilled(poolBw, refBw, maxSlowdown);
     }
 
-    /// <summary>Reference bandwidth (bytes/s) substituted for the measured one when a test overrides the cache bandwidth (#2235).</summary>
-    public const double OverrideReferenceBandwidth = 100e9;
-
     /// <summary>
-    /// One spill-probe round with the cache bandwidth overridden (test hook). BOTH timings are synthesised from bandwidths, so the
-    /// decision is a pure function of <paramref name="cacheBytesPerSecond"/>: a measured reference hiccup (a WDDM preemption
-    /// making the small resident read slow on a round) can no longer flip it (#2235 run 9).
+    /// Cache read time of a spill-probe round with the cache bandwidth overridden (test hook, #2235). Only the CACHE timing is
+    /// substituted; the reference is still measured, and its minimum over rounds is robust to a stray slow round.
     /// </summary>
     /// <param name="bytes">Bytes read per timed pass.</param>
     /// <param name="cacheBytesPerSecond">Substituted cache bandwidth.</param>
-    /// <returns>Pool and reference seconds for the round.</returns>
-    public static (double PoolSeconds, double RefSeconds) OverriddenRound(long bytes, double cacheBytesPerSecond)
-        => (bytes / Math.Max(cacheBytesPerSecond, 1.0), bytes / OverrideReferenceBandwidth);
+    /// <returns>Seconds the cache read takes at that bandwidth.</returns>
+    public static double OverriddenCacheSeconds(long bytes, double cacheBytesPerSecond)
+        => bytes / Math.Max(cacheBytesPerSecond, 1.0);
 
     /// <summary>
     /// Whether the spill probe can be skipped (#2235): the probed allocations are a small fraction of the VRAM still free after

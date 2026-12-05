@@ -91,8 +91,10 @@ public sealed class MoeOffloadPlannerTests
         // #2235 evidence: cold rounds read 3.2 vs 17.2, 0.6 vs 8.3, 0.8 vs 6.2 GB/s on an idle card; later rounds ramp up.
         Assert.False(MoeOffloadPlanner.IsSpilled([Round(3.2, 17.2), Round(0.6, 8.3), Round(20, 17), Round(21, 18), Round(20, 19)], ProbeBytes));
         Assert.False(MoeOffloadPlanner.IsSpilled([Round(0.8, 6.2), Round(15, 17), Round(1.0, 8.0)], ProbeBytes));   // one healthy round is enough
-        Assert.True(MoeOffloadPlanner.IsSpilled([Round(3.2, 17.2)], ProbeBytes));   // a single cold round alone would refuse; hence the rounds
-        Assert.True(MoeOffloadPlanner.IsSpilled([Round(3.0, 17.2), Round(2.5, 16.0), Round(3.1, 18.0)], ProbeBytes));   // ...but consistently slow does
+        Assert.True(MoeOffloadPlanner.IsSpilled([Round(3.2, 17.2)], ProbeBytes));   // a single slow round alone refuses
+        Assert.True(MoeOffloadPlanner.IsSpilled([Round(3.0, 17.2), Round(2.5, 16.0), Round(3.1, 18.0)], ProbeBytes));   // ...and so does consistently slow
+        // First round slow, later rounds healthy: judging only the first round would refuse.
+        Assert.False(MoeOffloadPlanner.IsSpilled([Round(1.0, 17.0), Round(16, 17), Round(17, 17)], ProbeBytes));
         Assert.False(MoeOffloadPlanner.IsSpilled([], ProbeBytes));
     }
 
@@ -104,6 +106,9 @@ public sealed class MoeOffloadPlannerTests
     [InlineData(1L << 20, 11L << 30, true)]      // 1 MiB cache, 11 GiB free: cannot spill
     [InlineData(4L << 30, 8L << 30, false)]      // 4 GiB cache, 8 GiB free: only 2x headroom, probe it
     [InlineData(1L << 20, 0L, false)]            // unknown free memory: probe
+    [InlineData(1000L, 3999L, false)]            // just below 4x: probe
+    [InlineData(1000L, 4000L, true)]             // exactly 4x: skip (>=)
+    [InlineData(1000L, 4001L, true)]             // just above 4x: skip
     public void SpillProbeCanBeSkipped_OnlyWhenFarBelowFreeVram(long probed, long free, bool expect)
         => Assert.Equal(expect, MoeOffloadPlanner.SpillProbeCanBeSkipped(probed, free));
 
@@ -181,21 +186,26 @@ public sealed class MoeOffloadPlannerTests
     }
 
     [Fact]
-    public void OverriddenRound_IsDeterministic_AndImmuneToSlowMeasuredReference()
+    public void IsSpilled_OneSlowReferenceRound_CannotHideARealSpill()
     {
-        // Run 9 of #2237: the override replaced only the pool timing, so a slow MEASURED reference round (here 20 ms for 4 MiB,
-        // 0.2 GB/s) made pool 0.1 GB/s look no slower than the reference and the spilled override was not refused.
+        // Run 9 of #2237: a real spill (cache 0.1 GB/s every round) with ONE slow reference round (20 ms for 4 MiB).
+        // Requiring every round to look slow let this pass; fastest-vs-fastest must refuse it.
         const long Bytes = 4L << 20;
-        var legacy = new List<(double, double)>();
-        for (int i = 0; i < 5; i++) legacy.Add((Bytes / 0.1e9, i == 2 ? 20e-3 : 1e-5));
-        Assert.False(MoeOffloadPlanner.IsSpilled(legacy, Bytes));   // old pool-only substitution: fails to refuse (the bug)
-
         var rounds = new List<(double, double)>();
-        for (int i = 0; i < 5; i++) rounds.Add(MoeOffloadPlanner.OverriddenRound(Bytes, 0.1e9));
-        Assert.True(MoeOffloadPlanner.IsSpilled(rounds, Bytes));    // new: refused on every round, whatever was measured
+        for (int i = 0; i < 5; i++) rounds.Add((Bytes / 0.1e9, i == 2 ? 20e-3 : 1e-5));
+        Assert.True(MoeOffloadPlanner.IsSpilled(rounds, Bytes));
+    }
+
+    [Fact]
+    public void OverriddenCacheSeconds_IsDeterministic_AndOnlyReplacesTheCacheTiming()
+    {
+        const long Bytes = 4L << 20;
+        var spilled = new List<(double, double)>();
+        for (int i = 0; i < 5; i++) spilled.Add((MoeOffloadPlanner.OverriddenCacheSeconds(Bytes, 0.1e9), i == 2 ? 20e-3 : 1e-5));
+        Assert.True(MoeOffloadPlanner.IsSpilled(spilled, Bytes));
 
         var resident = new List<(double, double)>();
-        for (int i = 0; i < 5; i++) resident.Add(MoeOffloadPlanner.OverriddenRound(Bytes, 1e12));
+        for (int i = 0; i < 5; i++) resident.Add((MoeOffloadPlanner.OverriddenCacheSeconds(Bytes, 1e12), 1e-5));
         Assert.False(MoeOffloadPlanner.IsSpilled(resident, Bytes));
     }
 }

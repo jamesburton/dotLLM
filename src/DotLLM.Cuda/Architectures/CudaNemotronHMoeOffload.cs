@@ -65,10 +65,17 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
     internal static long MoeCopyStreamDelayBytesForTests { get; set; }
 
     /// <summary>
-    /// Test hook (#2235): replaces the measured cache bandwidth (bytes/s) of every spill-probe round, e.g. a spilled value to prove
-    /// the refusal still fires. While set, the probe also runs even when the cache is far below free VRAM.
+    /// Test hook (#2235): replaces the measured CACHE read time of every spill-probe round with one synthesised from this bandwidth
+    /// (bytes/s), e.g. a spilled value to prove the refusal still fires; the reference is still measured. While set, the probe also
+    /// runs even when the cache is far below free VRAM.
     /// </summary>
     internal static Func<double>? MoeSpillProbeCacheBandwidthOverride { get; set; }
+
+    /// <summary>
+    /// Test hook (#2235): run the spill probe even when the skip rule would skip it, keeping REAL timings (no bandwidth override),
+    /// so a test can prove a healthy small cache is not refused by the real measurement.
+    /// </summary>
+    internal static bool MoeSpillProbeForceRun { get; set; }
 
     /// <summary>Number of spill-probe passes that were timed and judged (tests only; skipped probes do not count).</summary>
     internal static int MoeSpillProbeRunCount;
@@ -536,10 +543,10 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
             if (regions.Count == 0) return null;
             var bwOverride = MoeSpillProbeCacheBandwidthOverride;
             long probedBytes = regions.Sum(r => r.Bytes);
-            if (bwOverride is null && MoeOffloadPlanner.SpillProbeCanBeSkipped(probedBytes, freeAfterBytes))
+            if (bwOverride is null && !MoeSpillProbeForceRun && MoeOffloadPlanner.SpillProbeCanBeSkipped(probedBytes, freeAfterBytes))
             {
                 log($"MoE offload: spill probe skipped: the {probedBytes / (double)MoeOffloadPlanner.MiB:F1} MiB cache and arena leave " +
-                    $"{freeAfterBytes / MoeOffloadPlanner.MiB} MiB of VRAM free, so nothing can have spilled.");
+                    $"{freeAfterBytes / MoeOffloadPlanner.MiB} MiB of VRAM free, so nothing has spilled at load.");
                 return null;
             }
             Interlocked.Increment(ref MoeSpillProbeRunCount);
@@ -573,7 +580,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
                 // The reference issues the same copies (count and sizes) from the small buffer, so per-copy overhead cancels out.
                 long total = samples.Sum(s => s.Bytes);
                 // Warm up with several untimed passes over BOTH buffers (clocks and the PCIe link ramp, first-touch paging), then
-                // time cache and reference interleaved so a ramp affects both. The refusal needs every round to be slow (#2235).
+                // time cache and reference interleaved so a ramp affects both. The decision compares the fastest cache round with the fastest reference round (#2235).
                 const int WarmupPasses = 4, Rounds = 5;
                 for (int i = 0; i < WarmupPasses; i++)
                 {
@@ -585,12 +592,12 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
                 {
                     double poolSeconds = Time(() => { foreach (var (ptr, len) in samples) CopyDtoD(dst, ptr, len); });
                     double refSeconds = Time(() => { foreach (var (_, len) in samples) CopyDtoD(dst, probe, len); });
-                    rounds.Add(bwOverride is not null ? MoeOffloadPlanner.OverriddenRound(total, bwOverride()) : (poolSeconds, refSeconds));
+                    rounds.Add((bwOverride is not null ? MoeOffloadPlanner.OverriddenCacheSeconds(total, bwOverride()) : poolSeconds, refSeconds));
                 }
                 if (!MoeOffloadPlanner.IsSpilled(rounds, total)) return null;
                 double bestPool = rounds.Min(x => x.PoolSeconds), bestRef = rounds.Min(x => x.RefSeconds);
                 return $"the spill probe read the cache at {total / bestPool / 1e9:F1} GB/s against {total / bestRef / 1e9:F1} GB/s for a small resident buffer " +
-                       $"on each of {Rounds} rounds after warm-up";
+                       $"at best over {Rounds} rounds after warm-up";
             }
             finally
             {

@@ -198,7 +198,8 @@ public sealed class CudaNemotronHMoeOffloadTests : IDisposable
         var (ok, _) = CudaModelLoader.CreateFromGguf(gguf, config, deviceId: 0, ptxDir,
             new MoeOffloadOptions { Mode = MoeOffloadMode.On, Cold = MoeColdMode.Copy, CacheMib = 1, Log = log.Add });
         ok.Dispose();
-        Assert.Contains(log, l => l.Contains("spill probe skipped", StringComparison.Ordinal));
+        Skip.IfNot(log.Any(l => l.Contains("spill probe skipped", StringComparison.Ordinal)),
+            "Not enough free VRAM on this card for the skip rule (needs 4x the cache and arena free)");
         Assert.Equal(runsBefore, Volatile.Read(ref CudaNemotronHTransformerModel.MoeSpillProbeRunCount));
 
         // Real-spill case: a spilled cache bandwidth (0.1 GB/s on every round) is still refused, with the probe actually run.
@@ -216,6 +217,28 @@ public sealed class CudaNemotronHMoeOffloadTests : IDisposable
             resident.Dispose();
         }
         finally { CudaNemotronHTransformerModel.MoeSpillProbeCacheBandwidthOverride = null; }
+    }
+
+    [SkippableFact]
+    public void SpillProbe_ForcedWithRealTimings_DoesNotRefuseASmallResidentCache()
+    {
+        Skip.IfNot(CudaNemotronMoeTestSupport.IsCudaAvailable(), "No CUDA GPU available");
+        string? ptxDir = CudaNemotronMoeTestSupport.FindPtxDir();
+        Skip.If(ptxDir is null, "PTX files not found");
+        string path = CudaNemotronHMoeParityTests.WriteFixture(_scratch, latent: true, zeroBias: false, f32Banks: false);
+        using var gguf = GgufFile.Open(path);
+        var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        int runsBefore = Volatile.Read(ref CudaNemotronHTransformerModel.MoeSpillProbeRunCount);
+        CudaNemotronHTransformerModel.MoeSpillProbeForceRun = true;
+        try
+        {
+            // Real timings, no bandwidth override: a healthy 1 MiB cache must pass the measured probe (it must not refuse).
+            var (model, _) = CudaModelLoader.CreateFromGguf(gguf, config, deviceId: 0, ptxDir,
+                new MoeOffloadOptions { Mode = MoeOffloadMode.On, Cold = MoeColdMode.Copy, CacheMib = 1, Log = _output.WriteLine });
+            model.Dispose();
+            Assert.True(Volatile.Read(ref CudaNemotronHTransformerModel.MoeSpillProbeRunCount) > runsBefore, "the probe did not run");
+        }
+        finally { CudaNemotronHTransformerModel.MoeSpillProbeForceRun = false; }
     }
 
     /// <summary>The cache counters and shape after a run (read before the model is disposed).</summary>
