@@ -64,6 +64,22 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
     /// </summary>
     internal static long MoeCopyStreamDelayBytesForTests { get; set; }
 
+    /// <summary>
+    /// Test hook (#2235): replaces the measured CACHE read time of every spill-probe round with one synthesised from this bandwidth
+    /// (bytes/s), e.g. a spilled value to prove the refusal still fires; the reference is still measured. While set, the probe also
+    /// runs even when the cache is far below free VRAM.
+    /// </summary>
+    internal static Func<double>? MoeSpillProbeCacheBandwidthOverride { get; set; }
+
+    /// <summary>
+    /// Test hook (#2235): run the spill probe even when the skip rule would skip it, keeping REAL timings (no bandwidth override),
+    /// so a test can prove a healthy small cache is not refused by the real measurement.
+    /// </summary>
+    internal static bool MoeSpillProbeForceRun { get; set; }
+
+    /// <summary>Number of spill-probe passes that were timed and judged (tests only; skipped probes do not count).</summary>
+    internal static int MoeSpillProbeRunCount;
+
     private MoeOffloadState? _offload;
 
     /// <summary>The offload decision, or null when every expert is resident.</summary>
@@ -467,7 +483,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
                 string? problem = (long)freeAfter < reserve + kv
                     ? $"free VRAM after allocating the cache is {(long)freeAfter / MoeOffloadPlanner.MiB} MiB, below the reserve " +
                       $"{reserve / MoeOffloadPlanner.MiB} MiB + KV {kv / MoeOffloadPlanner.MiB} MiB"
-                    : ProbeForSpill(slots, layouts);
+                    : ProbeForSpill(slots, layouts, (long)freeAfter, log);
                 if (problem is null)
                 {
                     long allocated = 0;
@@ -516,7 +532,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         /// times sampled device-to-device reads over them against the same volume read from a small fresh buffer. A 5×
         /// bandwidth drop means part of the pool lives in shared system memory. Returns a description, or null when it passes.
         /// </summary>
-        private string? ProbeForSpill(int[] slots, ExpertLayout[] layouts)
+        private string? ProbeForSpill(int[] slots, ExpertLayout[] layouts, long freeAfterBytes, Action<string> log)
         {
             const long Chunk = 4 * MoeOffloadPlanner.MiB;
             const int Samples = 16;
@@ -525,6 +541,15 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
                 if (_poolBase[p] != 0) regions.Add((_poolBase[p], (long)slots[p] * layouts[p].SlotBytes));
             if (_arena != 0) regions.Add((_arena, 2L * WaveExperts * _arenaSlotBytes));
             if (regions.Count == 0) return null;
+            var bwOverride = MoeSpillProbeCacheBandwidthOverride;
+            long probedBytes = regions.Sum(r => r.Bytes);
+            if (bwOverride is null && !MoeSpillProbeForceRun && MoeOffloadPlanner.SpillProbeCanBeSkipped(probedBytes, freeAfterBytes))
+            {
+                log($"MoE offload: spill probe skipped: the {probedBytes / (double)MoeOffloadPlanner.MiB:F1} MiB cache and arena leave " +
+                    $"{freeAfterBytes / MoeOffloadPlanner.MiB} MiB of VRAM free, so nothing has spilled at load.");
+                return null;
+            }
+            Interlocked.Increment(ref MoeSpillProbeRunCount);
             foreach (var (ptr, bytes) in regions) CudaDriverApi.cuMemsetD8_v2(ptr, 0, (nuint)bytes).ThrowOnError();
             // The memsets run on the legacy NULL stream, which the non-blocking copy stream does not wait for: finish them first
             // so they cannot overlap (and slow) the timed reads.
@@ -554,16 +579,25 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
                 }
                 // The reference issues the same copies (count and sizes) from the small buffer, so per-copy overhead cancels out.
                 long total = samples.Sum(s => s.Bytes);
-                double poolSeconds = Time(() => { foreach (var (ptr, len) in samples) CopyDtoD(dst, ptr, len); });
-                double refSeconds = Time(() => { foreach (var (_, len) in samples) CopyDtoD(dst, probe, len); });
-                double poolBw = total / Math.Max(poolSeconds, 1e-9), refBw = total / Math.Max(refSeconds, 1e-9);
-
-                // Below half a millisecond the read is too small to tell spill from timer noise (a spilled multi-MiB sample alone
-                // takes milliseconds over PCIe).
-                const double MinJudgedSeconds = 0.5e-3;
-                return poolSeconds >= MinJudgedSeconds && MoeOffloadPlanner.LooksSpilled(poolBw, refBw)
-                    ? $"the spill probe read the cache at {poolBw / 1e9:F1} GB/s against {refBw / 1e9:F1} GB/s for a small resident buffer"
-                    : null;
+                // Warm up with several untimed passes over BOTH buffers (clocks and the PCIe link ramp, first-touch paging), then
+                // time cache and reference interleaved so a ramp affects both. The decision compares the fastest cache round with the fastest reference round (#2235).
+                const int WarmupPasses = 4, Rounds = 5;
+                for (int i = 0; i < WarmupPasses; i++)
+                {
+                    Time(() => { foreach (var (ptr, len) in samples) CopyDtoD(dst, ptr, len); });
+                    Time(() => { foreach (var (_, len) in samples) CopyDtoD(dst, probe, len); });
+                }
+                var rounds = new List<(double PoolSeconds, double RefSeconds)>(Rounds);
+                for (int r = 0; r < Rounds; r++)
+                {
+                    double poolSeconds = Time(() => { foreach (var (ptr, len) in samples) CopyDtoD(dst, ptr, len); });
+                    double refSeconds = Time(() => { foreach (var (_, len) in samples) CopyDtoD(dst, probe, len); });
+                    rounds.Add((bwOverride is not null ? MoeOffloadPlanner.OverriddenCacheSeconds(total, bwOverride()) : poolSeconds, refSeconds));
+                }
+                if (!MoeOffloadPlanner.IsSpilled(rounds, total)) return null;
+                double bestPool = rounds.Min(x => x.PoolSeconds), bestRef = rounds.Min(x => x.RefSeconds);
+                return $"the spill probe read the cache at {total / bestPool / 1e9:F1} GB/s against {total / bestRef / 1e9:F1} GB/s for a small resident buffer " +
+                       $"at best over {Rounds} rounds after warm-up";
             }
             finally
             {
@@ -577,7 +611,6 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
 
             double Time(Action work)
             {
-                work(); // warm-up pass (first-touch paging, clocks)
                 CudaDriverApi.cuEventRecord(start, _copyStream).ThrowOnError();
                 work();
                 CudaDriverApi.cuEventRecord(end, _copyStream).ThrowOnError();

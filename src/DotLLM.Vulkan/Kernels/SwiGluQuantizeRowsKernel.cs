@@ -80,8 +80,9 @@ public sealed class SwiGluQuantizeRowsKernel : IDisposable
         VulkanModule? coalModule = null;
         ComputePipeline? coalPipeline = null;
         string coalPath = Path.Combine(spvDir, "swiglu_quantize_q8_1_rows_coal.spv");
-        // The coalesced twin needs 8-lane clustered subgroup ops inside one subgroup: any subgroup of >= 8 lanes.
-        if (File.Exists(coalPath) && device.SubgroupSize >= 8)
+        // The coalesced twin needs 8-lane clustered subgroup ops inside one subgroup: a subgroup of >= 8 lanes AND the CLUSTERED operation bit
+        // (the size alone does not imply it: that bit is optional per vendor).
+        if (File.Exists(coalPath) && device.SubgroupSize >= 8 && device.HasClusteredSubgroupOps)
         {
             coalModule = VulkanModule.LoadFromFile(device, coalPath);
             try
@@ -131,7 +132,7 @@ public sealed class SwiGluQuantizeRowsKernel : IDisposable
         if (xq.Size < QuantizeQ8_1RowsKernel.PackedBytes(1, n)) throw new ArgumentException("Packed output buffer too small.", nameof(xq));
         if (xds.Size < QuantizeQ8_1RowsKernel.ScaleBytes(1, n)) throw new ArgumentException("Scale output buffer too small.", nameof(xds));
 
-        bool coal = coalesced && _coalPipeline is not null;
+        bool coal = coalesced && _coalPipeline is not null && CoalescedFits(n, _device.MaxComputeWorkGroupCountX);
         var pipe = coal ? _coalPipeline! : _pipeline;
         Span<nint> buffers = stackalloc nint[BuffersPerSet] { gate.Handle, up.Handle, xq.Handle, xds.Handle };
         nint descriptorSet = coal ? _coalCache!.GetOrCreate(buffers) : _descriptorCache.GetOrCreate(buffers);
@@ -148,9 +149,24 @@ public sealed class SwiGluQuantizeRowsKernel : IDisposable
         {
             VulkanApi.vkCmdPushConstants(cmdBuf, pipe.Layout, VkShaderStageFlags.Compute, 0, PushConstantBytes, (nint)pcPtr);
         }
-        long threads = coal ? (long)blocks * 8 : blocks;
-        VulkanApi.vkCmdDispatch(cmdBuf, (uint)((threads + ThreadsPerGroup - 1) / ThreadsPerGroup), 1, 1);
+        long groups = Workgroups(n, coal);
+        if (groups > _device.MaxComputeWorkGroupCountX)
+            throw new NotSupportedException($"swiglu_quantize_q8_1_rows over {n} elements needs {groups} workgroups; the device allows {_device.MaxComputeWorkGroupCountX} per dispatch.");
+        VulkanApi.vkCmdDispatch(cmdBuf, (uint)groups, 1, 1);
     }
+
+    /// <summary>Workgroups (X) of one dispatch over <paramref name="n"/> elements: the coalesced twin runs 8 lanes per 32-block (n/256), the one-thread kernel one lane per block (n/2048).</summary>
+    internal static long Workgroups(long n, bool coalesced)
+    {
+        long threads = n / GroupSize * (coalesced ? 8 : 1);
+        return (threads + ThreadsPerGroup - 1) / ThreadsPerGroup;
+    }
+
+    /// <summary>
+    /// Whether the coalesced twin's dispatch over <paramref name="n"/> elements fits <paramref name="maxGroupsX"/> (<c>maxComputeWorkGroupCount[0]</c>,
+    /// spec minimum 65535: ~16.7M elements, e.g. 4096 rows of the 512 x top-8 grouped-prefill caller). Above it the one-thread kernel (8x fewer groups) is recorded.
+    /// </summary>
+    internal static bool CoalescedFits(long n, uint maxGroupsX) => Workgroups(n, coalesced: true) <= maxGroupsX;
 
     /// <inheritdoc/>
     public void Dispose()
