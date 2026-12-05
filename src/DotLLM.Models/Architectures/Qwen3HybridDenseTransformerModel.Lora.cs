@@ -143,8 +143,6 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
         // #2131: a zero-scale adapter is exactly a no-adapter request on every host (bit-identical base forward, every state passed through: the request's GDN state, the MTP state's
         // hidden-row capture), so the GPU hosts' zero-scale shortcut and this reference agree, MTP included.
         if (LoraScale.IsZero(adapter)) return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState, lastTokenLogitsOnly);
-        if (mtpState is not null)
-            throw new NotSupportedException("Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         _lora = adapter;   // consulted by the projections for the duration of this call only (not reentrant, like every forward state here)
         try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState, lastTokenLogitsOnly); }
         finally { _lora = null; }

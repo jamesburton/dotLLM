@@ -591,6 +591,22 @@ public interface IModel : IDisposable
     bool SupportsMtp => false;
 
     /// <summary>
+    /// True when this model's <c>Forward(..., adapter, mtpState)</c> applies the adapter AND captures the MTP / DFlash hidden rows in the same
+    /// pass (#2143), so a speculated step verifies against the adapter-applied target and the greedy output equals plain decode under that adapter.
+    /// The drafter (MTP head or DFlash) is not adapted: it consumes the adapter-applied trunk's hidden state and may mis-predict more, which costs
+    /// acceptance, never correctness. Default <see langword="false"/>: a model that does not claim it decodes plain under an adapter.
+    /// </summary>
+    bool SupportsMtpWithAdapter => false;
+
+    /// <summary>
+    /// True when this model's multi-row <c>Forward(..., adapter)</c> applies the adapter to every returned logit row and to the recurrent replay
+    /// after a rejection, so draft-model and prompt-lookup speculation verify against the adapter-applied target (#2143) and greedy output equals plain
+    /// decode under that adapter. Set only where a greedy-identity test under an adapter that changes the output covers it. Default
+    /// <see langword="false"/>: the engine decodes such a request plain and logs why (never verifying against the base model).
+    /// </summary>
+    bool SupportsSpeculativeVerifyWithAdapter => false;
+
+    /// <summary>
     /// Longest <c>tokenIds</c> length for which <c>Forward</c> returns a logit row per input
     /// position rather than the last position's row alone. <see cref="int.MaxValue"/> (the default)
     /// means the documented <c>[seq, vocab]</c> contract always holds.
@@ -800,6 +816,31 @@ public interface IModel : IDisposable
     int ForwardMtpArgMax(IMtpState state, int tokenId, int position)
         => throw new NotSupportedException(
             $"{GetType().Name} has no native MTP draft argmax (SupportsMtpArgMax=false); use ForwardMtp.");
+
+    /// <summary>
+    /// True when <see cref="ForwardGreedyArgMax"/> is implemented: a verify forward that reduces every row's logits to its argmax on the device and
+    /// returns only the ids (#2239 V3b). Default <see langword="false"/>.
+    /// </summary>
+    bool SupportsDeviceGreedyVerify => false;
+
+    /// <summary>
+    /// A verify forward (<see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, ILoraAdapter?, IMtpState?)"/>, or
+    /// <see cref="ForwardWithRecurrentSnapshots"/> when <paramref name="recurrentRowSnapshots"/>) whose per-row logits are not returned: row <c>r</c>'s
+    /// argmax is written to <paramref name="argMaxIds"/>[r] under the <c>TensorPrimitives.IndexOfMax</c> contract (lowest index on a tie, the first NaN,
+    /// +0 above -0) over the row the plain forward would have returned. Every side effect of the plain forward is identical. Only for an unconstrained
+    /// greedy pipeline with no logit processors.
+    /// </summary>
+    /// <param name="tokenIds">Verify tokens, one per row.</param>
+    /// <param name="positions">Their positions.</param>
+    /// <param name="deviceId">As for <c>Forward</c>.</param>
+    /// <param name="kvCache">As for <c>Forward</c>.</param>
+    /// <param name="mtpState">As for <c>Forward</c>.</param>
+    /// <param name="recurrentRowSnapshots">Run as <see cref="ForwardWithRecurrentSnapshots"/>.</param>
+    /// <param name="argMaxIds">Receives one token id per row.</param>
+    /// <exception cref="NotSupportedException"><see cref="SupportsDeviceGreedyVerify"/> is false.</exception>
+    void ForwardGreedyArgMax(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
+                             IMtpState? mtpState, bool recurrentRowSnapshots, Span<int> argMaxIds)
+        => throw new NotSupportedException($"{GetType().Name} has no device greedy verify (SupportsDeviceGreedyVerify=false).");
 
     /// <summary>
     /// True when <c>ForwardGumbelSampled</c> is implemented: the model draws the position-seeded Gumbel-max sample
