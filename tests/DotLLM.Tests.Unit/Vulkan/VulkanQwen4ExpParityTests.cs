@@ -341,9 +341,13 @@ public sealed class VulkanQwen4ExpParityTests
                 Assert.Equal(QuantizationType.IQ4_XS, t.Gate);
                 Assert.Equal(QuantizationType.Q5_K, t.Down);
             });
-            int T = 40;
+            int T = 160;   // 16 experts x top-4: ~40 rows per expert, so every expert straddles the 16/32-row tile edge (a wrong row tile would drop rows)
             var ids = Ids(T, rig.Config.VocabSize, seed: 31);
             var pos = Enumerable.Range(0, T).ToArray();
+            var cpuTrace = new Dictionary<string, float[]>();
+            rig.Cpu.Trace = (n, d, r, c) => cpuTrace[n] = d.ToArray();
+            var vkTrace = new Dictionary<string, float[]>();
+            rig.Vk.Trace = (n, d, r, c) => vkTrace[n] = d;
             var cpu = Q4eRig.Row(rig.Cpu.Forward(ids, pos, -1), T - 1);
             var before = Enum.GetValues<VulkanQwen3MoeHybridTransformerModel.MoePath>().ToDictionary(p => p, p => rig.Vk.MoePathCount(p));
             var vk = Q4eRig.Row(rig.Vk.Forward(ids, pos, -1), 0);
@@ -374,6 +378,15 @@ public sealed class VulkanQwen4ExpParityTests
                     Assert.Equal(0, D(VulkanQwen3MoeHybridTransformerModel.MoePath.GroupedIqMmq));
                     Assert.Equal(0, D(VulkanQwen3MoeHybridTransformerModel.MoePath.GroupedMmqPrefill));
                 }
+            }
+            for (int il = 0; il < rig.Config.NumLayers; il++)
+            {
+                var a = cpuTrace[$"blk.{il}.l_out"]; var b = vkTrace[$"blk.{il}.l_out"];
+                double num = 0, den = 0;
+                for (int i = 0; i < a.Length; i++) { double d = a[i] - b[i]; num += d * d; den += (double)a[i] * a[i]; }
+                double lrel = Math.Sqrt(num / den);
+                _out.WriteLine($"class A [{act}] layer {il}: relL2 = {lrel:E3} over all {T} rows");
+                Assert.True(lrel < 0.02, $"class A [{act}] layer {il} residual relL2 {lrel:E3} >= 0.02");
             }
             var (rel, kl, _) = Compare(cpu, vk);
             _out.WriteLine($"class A [{act}]: logits relL2 {rel:E3} KL {kl:E3} vs the CPU oracle");
