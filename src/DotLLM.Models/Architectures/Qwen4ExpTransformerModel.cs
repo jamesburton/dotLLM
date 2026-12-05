@@ -592,7 +592,26 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
         if (ReferenceEquals(adapter, _validatedAdapter)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(Qwen4ExpTransformerModel));   // #2171
         Qwen4ExpLoraContext.Validate(adapter, Config);
+        RequireNoEdge0MoeSites(adapter);
         _validatedAdapter = adapter;
+    }
+
+    /// <summary>
+    /// An Edge0 latent-MoE layer runs its router, shared expert and routed experts through the Edge0 pack, which has no adapter hook (#2162 tracks it): an adapter that targets any MoE site
+    /// (routed experts, shared expert, router, shared-expert gate) of such a layer is refused naming the sites, never silently dropped.
+    /// </summary>
+    private void RequireNoEdge0MoeSites(ILoraAdapter adapter)
+    {
+        if (adapter.EnumerateWeights() is not { } entries) return;
+        List<string>? bad = null;
+        foreach (var (layer, proj, _, _) in entries)
+            if ((uint)layer < (uint)_blocks.Length && _blocks[layer].Edge0 is not null
+                && (proj.StartsWith("mlp.experts.", StringComparison.Ordinal) || Qwen4ExpLoraSites.IsMoeNonExpert(proj)))
+                (bad ??= []).Add($"layer {layer} '{proj}'");
+        if (bad is not null)
+            throw new LoraNotSupportedException(
+                $"LoRA adapter '{adapter.Name}': {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")} target an Edge0 latent-MoE layer, whose experts, router and shared expert " +
+                "run through the Edge0 pack and have no LoRA hook; the adapter is refused rather than half applied.");
     }
 
     /// <summary>
@@ -748,7 +767,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
                     ple.Apply(pleIds, state.Ple[il]!, res.AsSpan(0, T * row));
 
                 // ── token mixer ──
-                GrRead(blk.AttnGr, res, xn, low, mix, h, gains, T, wantInject: true);
+                GrRead(blk.AttnGr, res, xn, low, mix, h, gains, T, wantInject: true, Qwen4ExpLoraSites.AttnHc, il);
                 if (blk.Gdn is { } g)
                     ForwardGdn(g, blk.GdnOrdinal, il, h, y, T, state.Gdn, snapRows);
                 else
@@ -756,7 +775,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
                 Qwen4ExpGatedResidual.Write(res.AsSpan(0, T * row), y, gains, S, H, T);
 
                 // ── MoE ──
-                GrRead(blk.FfnGr, res, xn, low, mix, h, gains, T, wantInject: true);
+                GrRead(blk.FfnGr, res, xn, low, mix, h, gains, T, wantInject: true, Qwen4ExpLoraSites.MlpHc, il);
                 if (blk.Edge0 is { } e0)
                     Edge0LatentMoe.ForwardBf16Router(_edge0Pack!, il, e0.RouterBf16, Config.Moe!.NumExpertsPerTok, Config.Moe.NormTopKProb, e0.Shared,
                         h.AsSpan(0, T * H), y.AsSpan(0, T * H), T, _threadPool);
@@ -772,7 +791,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
             if (mtp is not null) mtp.SetCapturedRows(res.AsSpan(0, T * row), T);
 
             // ── head mixer (replaces the final norm) + LM head ──
-            GrRead(_head, res, xn, low, mix, h, gains, T, wantInject: false);
+            GrRead(_head, res, xn, low, mix, h, gains, T, wantInject: false, Qwen4ExpLoraSites.HeadHc, Qwen4ExpLoraSites.HeadLayer);
             if (Trace is { } trh) trh("hidden_final", h.AsSpan(0, T * H), T, H);
 
             int rows = lastTokenLogitsOnly ? 1 : T;
@@ -800,17 +819,23 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
     }
 
     /// <summary>GR read: group-RMS → low-rank mix → block input <paramref name="h"/>; and the write gains when requested.</summary>
-    private void GrRead(GrWeights gr, float[] res, float[] xn, float[] low, float[] mix, float[] h, float[] gains, int T, bool wantInject)
+    // loraStem: the adapter module stem of this mixer (Qwen4ExpLoraSites), or null when it takes no adapter (the MTP head's mixers); loraLayer is its layer.
+    private void GrRead(GrWeights gr, float[] res, float[] xn, float[] low, float[] mix, float[] h, float[] gains, int T, bool wantInject,
+                        string? loraStem = null, int loraLayer = -1)
     {
         int H = _hidden, S = _hc, row = S * H;
+        bool lora = loraStem is not null && _lora.Adapter is not null;
         Qwen4ExpGatedResidual.GroupRmsNorm(res, gr.Norm, S, H, _eps, xn, T);
         GemmSpan(gr.Down, xn, low, T, _threadPool);
+        if (lora) _lora.Apply(loraLayer, loraStem + Qwen4ExpLoraSites.Down, xn.AsSpan(0, T * row), low.AsSpan(0, T * _lowRank), T, row, _lowRank);   // before the low-rank activation
         Qwen4ExpGatedResidual.ActivateLowRank(low.AsSpan(0, T * _lowRank), S);
         GemmSpan(gr.Up, low, mix, T, _threadPool);
+        if (lora) _lora.Apply(loraLayer, loraStem + Qwen4ExpLoraSites.Up, low.AsSpan(0, T * _lowRank), mix.AsSpan(0, T * row), T, _lowRank, row);   // before the mix-and-mean
         Qwen4ExpGatedResidual.MixAndMean(mix.AsSpan(0, T * row), xn, S, H, h, T);
         if (wantInject && gr.Inject is { } inj)
         {
             GemmSpan(inj, xn, gains, T, _threadPool);
+            if (lora) _lora.Apply(loraLayer, loraStem + Qwen4ExpLoraSites.Inject, xn.AsSpan(0, T * row), gains.AsSpan(0, T * S), T, row, S);   // before the inject-gain activation
             Qwen4ExpGatedResidual.InjectGains(gains.AsSpan(0, T * S), S);
         }
     }
@@ -933,7 +958,8 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
         {
             int uniqueCount = MoeSwiGluMlp.Route(
                 x.AsSpan(0, T * H), moe.Gate, assignExpert, assignWeight, cursors, bucketTokens, bucketSlots, unique,
-                ne, k, H, T, moe.NormTopKProb);
+                ne, k, H, T, moe.NormTopKProb,
+                loraAdapter: layer >= 0 ? _lora.Adapter : null, loraLayer: layer, routerLora: true);   // #2252: the router delta joins the logits before softmax / top-k
             RoutingTrace?.Invoke(layer, T, k, assignExpert.AsSpan(0, total));
 
             long gateRow = Dequantize.RowByteSize((long)inter * H, moe.GateExpsRawQt);
@@ -949,7 +975,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
                 ne, k, H, inter, T,
                 moe.SharedGateProj, moe.SharedUpProj, moe.SharedDownProj, moe.SharedIntermediateSize,
                 moe.SharedExpertGate is null ? ReadOnlySpan<float>.Empty : moe.SharedExpertGate,
-                loraAdapter: _lora.Adapter, loraLayer: layer, threadPool: _threadPool);
+                loraAdapter: layer >= 0 ? _lora.Adapter : null, loraLayer: layer, threadPool: _threadPool, sharedLora: true);   // #2252: shared expert + shared-expert gate
         }
         finally
         {
