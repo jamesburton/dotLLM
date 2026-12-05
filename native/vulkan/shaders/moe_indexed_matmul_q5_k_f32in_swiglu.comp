@@ -21,7 +21,7 @@ layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint NR = 4u;
 
-layout(set = 0, binding = 0, std430) readonly  buffer BufBank { uint  bank[]; };       // Q5_K blob
+layout(set = 0, binding = 0, std430) readonly  buffer BufBank { uvec4 bank[]; };       // Q5_K blob, 16-byte indexable (176 = 11 x 16)
 layout(set = 0, binding = 1, std430) readonly  buffer BufGate { vec4  gate[]; };       // [N * K / 4]
 layout(set = 0, binding = 2, std430) readonly  buffer BufUp   { vec4  up[]; };         // [N * K / 4]
 layout(set = 0, binding = 3, std430) readonly  buffer BufIdx  { int   indices[]; };    // [N]
@@ -36,7 +36,7 @@ layout(push_constant) uniform PushConstants {
     uint blocksPerRow;  // = K / 256
 } pc;
 
-const uint BLOCK_WORDS = 44u;   // 176 bytes
+const uint BLOCK_V4 = 11u;   // 176 bytes = 11 uvec4: [0] d, dmin, scales[0..11]; [1,2] qh; [3..10] qs
 
 vec4 swiglu(vec4 g, vec4 u) {
     // the exact expression order of swiglu_f32.comp: g * sig * u
@@ -68,7 +68,7 @@ void main() {
     uint j0 = p * 2u;
     uint j1 = j0 + 1u;
 
-    uint rowWords = pc.blocksPerRow * BLOCK_WORDS;
+    uint rowWords = pc.blocksPerRow * BLOCK_V4;
     uint rowBase0 = (expert * pc.M + m0) * rowWords;
     uint xBase = n * (pc.K >> 2u) + g;
     uvec4 sh = uvec4(0u, 8u, 16u, 24u);
@@ -84,11 +84,12 @@ void main() {
         float sx1 = a1.x + a1.y + a1.z + a1.w;
 
         for (uint r = 0u; r < NR; ++r) {
-            uint wb = rowBase0 + r * rowWords + b * BLOCK_WORDS;
-            vec2 dm = unpackHalf2x16(bank[wb]);
-            uvec3 sw = uvec3(bank[wb + 1u], bank[wb + 2u], bank[wb + 3u]);
-            uint qh4 = bank[wb + 4u + g];
-            uint qs4 = bank[wb + 12u + lane];
+            uint wb = rowBase0 + r * rowWords + b * BLOCK_V4;
+            uvec4 hd = bank[wb];
+            vec2 dm = unpackHalf2x16(hd.x);
+            uvec3 sw = hd.yzw;
+            uint qh4 = bank[wb + 1u + (g >> 2u)][g & 3u];
+            uint qs4 = bank[wb + 3u + (lane >> 2u)][lane & 3u];
             uvec2 sm0 = scaleMin(sw, j0);
             uvec2 sm1 = scaleMin(sw, j1);
 
