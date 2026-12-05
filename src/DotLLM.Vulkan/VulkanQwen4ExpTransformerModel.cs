@@ -854,9 +854,10 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>
     /// #2239 split-gap: on forwards that split per half layer (more than <see cref="SplitAbove"/> rows, pipelined), gather the n-gram rows and
     /// record the PLE projections at the PLE layer, while the GPU runs the layers before it, instead of before the first submit. Bit-identical.
-    /// On by default; <c>DOTLLM_VK_Q4E_PLE_DEFER=0</c> at startup (or setting this) restores the gather-first order. Read at the top of every forward.
+    /// OFF by default: in-model A/B was neutral to +1% (pp512 0.978-1.025, pp2048 0.992-1.012 over two windows; on top of the row-parallel PLE
+    /// host step of #2248 the gather is ~3.5 ms). <c>DOTLLM_VK_Q4E_PLE_DEFER=1</c> at startup (or setting this) turns it on. Read at the top of every forward.
     /// </summary>
-    public static bool PleDeferGather { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_DEFER") != "0";
+    public static bool PleDeferGather { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_DEFER") == "1";
 
     /// <summary>Test hook (#2239 split-gap): forwards whose PLE gather + projections were deferred to the PLE layer.</summary>
     public long PleDeferredGathers { get; private set; }
