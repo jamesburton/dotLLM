@@ -1,0 +1,59 @@
+#version 450
+// Greedy argmax of logit rows on the device (#2239 V3b): ids[idOffset + row] = argmax_i logits[row * rowStride + i] over i < vocab.
+// Same answer as TensorPrimitives.IndexOfMax on the host row: the FIRST index of the maximum, and when the row holds a NaN, the first NaN
+// (IndexOfMax returns a NaN's index as soon as it sees one). One 512-thread workgroup per row; the MTP draft step and the greedy verify
+// rows read back one uint per row instead of a full vocabulary row of floats.
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Ids { uint ids[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint vocab;
+    uint rowStride;   // elements between rows
+    uint idOffset;    // first output slot
+} pc;
+
+shared float sv[512];
+shared uint si[512];
+shared uint sNan;
+
+// (v, i) beats (bv, bi): larger value; on equal values +0 ranks above -0 (IndexOfMax), otherwise the lower index. Values here are never NaN.
+bool beats(float v, uint i, float bv, uint bi) {
+    if (v != bv) return v > bv;
+    bool negV = (floatBitsToUint(v) >> 31) != 0u, negB = (floatBitsToUint(bv) >> 31) != 0u;
+    if (negV != negB) return !negV;   // only reachable for +0 / -0
+    return i < bi;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint base = row * pc.rowStride;
+    if (t == 0u) sNan = 0xFFFFFFFFu;
+    barrier();
+
+    float bv = uintBitsToFloat(0xFF800000u);   // -inf
+    uint bi = 0xFFFFFFFFu;
+    uint firstNan = 0xFFFFFFFFu;
+    for (uint i = t; i < pc.vocab; i += 512u) {
+        float v = logits[base + i];
+        if (isnan(v)) { firstNan = min(firstNan, i); continue; }
+        if (beats(v, i, bv, bi)) { bv = v; bi = i; }
+    }
+    if (firstNan != 0xFFFFFFFFu) atomicMin(sNan, firstNan);
+    sv[t] = bv; si[t] = bi;
+    barrier();
+    for (uint s = 256u; s >= 1u; s >>= 1u) {
+        if (t < s) {
+            float ov = sv[t + s]; uint oi = si[t + s];
+            if (beats(ov, oi, sv[t], si[t])) { sv[t] = ov; si[t] = oi; }
+        }
+        barrier();
+    }
+    if (t == 0u) {
+        uint r = sNan != 0xFFFFFFFFu ? sNan : si[0];
+        ids[pc.idOffset + row] = r == 0xFFFFFFFFu ? 0u : r;   // an all -inf row: index 0 (IndexOfMax's answer)
+    }
+}
