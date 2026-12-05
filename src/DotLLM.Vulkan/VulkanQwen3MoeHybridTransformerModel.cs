@@ -2849,6 +2849,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// qwen4exp single-token MoE decode on the fused chain (#885), the no-post-attention-norm twin of <see cref="RecordMoeDecodeFast"/>.
     /// On by default; <c>DOTLLM_VK_Q4E_MOE_FUSED=0</c> (or setting this) restores the general serial path.
     /// </summary>
+    /// <summary>#2239 V7 diagnostic: with timestamp stage profiling on, serialise the fused decode MoE router phase into router_gemv / shared_gate_up_gemv / topk_only / shared_swiglu rows (adds barriers; timing attribution only).</summary>
+    internal static bool Q4SplitRouterStages { get; set; }
+
     internal static bool Q4MoeDecodeFused { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_MOE_FUSED") != "0";
 
     /// <summary>Single-token fused scatter + shared-gate add in the qwen4exp decode chain (#885). <c>DOTLLM_VK_Q4E_COMBINE_FUSED=0</c> (or setting this) restores the two dispatches.</summary>
@@ -2902,6 +2905,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
         // Phase 1: router + the shared-expert gate/up (Q8_0 raw copies read the quantized row; otherwise the F32/F16 matmul reads NormOutput) + gate logit.
         RecordMatmul(cmdBuf, moeW.Gate, QuantizationType.F32, _state.NormOutput, _state.MoeRouterLogits, outputDim: numE, inputDim: hidden, seqLen: 1);
+        // #2239 V7 diagnostic: serialise the phase so the router GEMV, shared gate/up and (below) top-k / shared SwiGLU each get their own stage row.
+        bool splitRouterStages = Q4SplitRouterStages && MoeStageProfileEnabled && StageTimestamps;
+        if (splitRouterStages) { KernelSupport.ComputeToComputeBarrier(cmdBuf); MoeStage("router_gemv"); }
         if (moeW.SharedGateQ8 is not null && moeW.SharedUpQ8 is not null && _kernels.MatMulQ8Mmvq is not null)
         {
             RecordMatmul(cmdBuf, moeW.SharedGateQ8, QuantizationType.Q8_0, _state.NormOutput, _state.MoeSharedGate,
@@ -2916,14 +2922,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         }
         RecordMatmul(cmdBuf, moeW.SharedExpertGate!, QuantizationType.F32, _state.NormOutput, _state.MoeSharedGateLogits, outputDim: 1, inputDim: hidden, seqLen: 1);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
-        MoeStage("router");
+        MoeStage(splitRouterStages ? "shared_gate_up_gemv" : "router");
 
         // Phase 2: top-k routing + shared SwiGLU.
         _kernels.MoeTopkSoftmax.Record(cmdBuf, _state.MoeRouterLogits, _state.MoeTopkIndices, _state.MoeTopkWeights,
             seqLen: 1, numExperts: numE, k: topK, normTopKProb: moeW.NormTopKProb);
+        if (splitRouterStages) { KernelSupport.ComputeToComputeBarrier(cmdBuf); MoeStage("topk_only"); }
         _kernels.SwiGlu.Record(cmdBuf, _state.MoeSharedGate, _state.MoeSharedUp, _state.MoeSharedSilu, n: sharedI);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
-        MoeStage("topk");
+        MoeStage(splitRouterStages ? "shared_swiglu" : "topk");
         // #939 expert tiering: the host makes the selected experts resident (ends this command buffer, loads misses, reopens one) and rewrites the ids
         // as slot numbers; the expert kernels below then bound-check against the SLOT count. Null tier (resident, the default) records nothing extra.
         if (moeW.Tier is { } tier)
