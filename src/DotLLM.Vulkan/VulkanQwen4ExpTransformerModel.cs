@@ -160,6 +160,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     // Own scratch (the block input / output and every MoE / GDN / attention scratch buffer is the core's).
     private VulkanDevice.Buffer _res = null!, _xn = null!, _low = null!, _mix = null!, _gains = null!;
+    private VulkanDevice.Buffer? _xnH;   // #2239 V4: F16 copy of _xn for the F16-activation GR down / inject GEMMs (prefill only)
     private VulkanDevice.Buffer _headRes = null!;
     private int _scratchCapacity;
     private bool _disposed;
@@ -358,11 +359,13 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     private void EnsureScratch(int seqLen)
     {
         if (seqLen <= _scratchCapacity) return;
-        _res?.Dispose(); _xn?.Dispose(); _low?.Dispose(); _mix?.Dispose(); _gains?.Dispose(); _headRes?.Dispose();
+        _res?.Dispose(); _xn?.Dispose(); _low?.Dispose(); _mix?.Dispose(); _gains?.Dispose(); _headRes?.Dispose(); _xnH?.Dispose(); _xnH = null;
         _core.Q4InvalidateCaches();   // freed handles can be recycled into the new buffers: no cached descriptor may name an old one
         long row = (long)_streams * _hidden;
         _res = _device.AllocateDeviceLocal(seqLen * row * 4);
         _xn = _device.AllocateDeviceLocal(seqLen * row * 4);
+        if (seqLen >= GrF16MinRows && _groupRmsOop is { HasF16Output: true } && _core.Q4Q8F16Gemm is not null)
+            _xnH = _device.AllocateDeviceLocal(seqLen * row * 2);
         _low = _device.AllocateDeviceLocal((long)seqLen * _lowRank * 4);
         _mix = _device.AllocateDeviceLocal(seqLen * row * 4);
         _gains = _device.AllocateDeviceLocal((long)seqLen * _streams * 4);
@@ -604,8 +607,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         void Barrier() => KernelSupport.ComputeTransferFullBarrier(cmd);
         // #2239 V4: a half-layer boundary submits WITHOUT waiting (pipelined ring, PipelinedSplitDepth in flight) so the GPU does not idle
         // through fence wait + host recording + submit 80 times per prefill. PipelinedSplitDepth = 0 restores the submit-and-wait split.
+        int halvesPerSubmit = PipelinedSplitDepth > 0 && PipelinedSplitRows > 0 ? Math.Max(1, PipelinedSplitRows / T) : 1;
+        int halvesSinceSplit = 0;
         void SplitHalf()
         {
+            if (++halvesSinceSplit < halvesPerSubmit) return;
+            halvesSinceSplit = 0;
             if (PipelinedSplitDepth > 0) { submit.SplitSubmitPipelined(PipelinedSplitDepth); cmd = submit.CommandBuffer; PipelinedHalfSplits++; }
             else { End(); Begin(); }
             _core.Q4Stage("~split_gap");   // profile-only: the boundary's idle time gets its own row instead of landing in the next half's first stage
@@ -887,9 +894,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // low-rank chain, M = 4 rows so latency-bound) runs concurrently with the down projection instead of after the mix-mean.
         bool fast = _groupRmsOop is not null && GrFused;
         if (fast) GrFusedReads++;
+        // #2239 V4: prefill reads of a Q8_0 down/inject pair go through the F16-activation GEMM on an F16 copy the norm writes alongside xn. The
+        // F32 GEMM rounds B to F16 while staging it, so the products are bit-identical; the K = S*H = 8192 activation read halves.
+        var f16Gemm = fast && GrF16Act && tokens >= GrF16MinRows && _xnH is not null && w.DownQt == QuantizationType.Q8_0
+                      && (!inject || w.InjectQt == QuantizationType.Q8_0) ? _core.Q4Q8F16Gemm : null;
         if (fast)
         {
-            _groupRmsOop!.Record(cmd, src, w.Norm, _xn, tokens, S, H, _eps);
+            if (f16Gemm is not null) _groupRmsOop!.RecordWithF16(cmd, src, w.Norm, _xn, _xnH!, tokens, S, H, _eps);
+            else _groupRmsOop!.Record(cmd, src, w.Norm, _xn, tokens, S, H, _eps);
             KernelSupport.ComputeTransferFullBarrier(cmd);
             _core.Q4Stage("gr.grouprms");
         }
@@ -905,9 +917,18 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // fast path + inject: quantize xn once, then record the down GEMV and the (latency-bound, 4-row) inject GEMV with no barrier between them
         bool q8 = fast && tokens == 1 && w.DownQt == QuantizationType.Q8_0 && w.UpQt == QuantizationType.Q8_0;
         bool xqReady = q8 && _core.Q4PrepareQ8Row(cmd, _xn, row);
-        if (!(xqReady && _core.Q4RecordQ8Wide(cmd, kSplit: true, w.Down, _low, _lowRank, row)))
-            _core.Q4RecordMatmul(cmd, w.Down, w.DownQt, _xn, _low, outputDim: _lowRank, inputDim: row, seqLen: tokens, xqReady: xqReady);
-        if (fast && inject) _core.Q4RecordMatmul(cmd, w.Inject!, w.InjectQt, _xn, _gains, outputDim: S, inputDim: row, seqLen: tokens);
+        if (f16Gemm is not null)
+        {
+            GrF16Reads++;
+            f16Gemm.Record(cmd, w.Down, _xnH!, _low, m: _lowRank, k: row, n: tokens);
+            if (inject && !PerturbSkipInject) f16Gemm.Record(cmd, w.Inject!, _xnH!, _gains, m: S, k: row, n: tokens);
+        }
+        else
+        {
+            if (!(xqReady && _core.Q4RecordQ8Wide(cmd, kSplit: true, w.Down, _low, _lowRank, row)))
+                _core.Q4RecordMatmul(cmd, w.Down, w.DownQt, _xn, _low, outputDim: _lowRank, inputDim: row, seqLen: tokens, xqReady: xqReady);
+            if (fast && inject && !PerturbSkipInject) _core.Q4RecordMatmul(cmd, w.Inject!, w.InjectQt, _xn, _gains, outputDim: S, inputDim: row, seqLen: tokens);
+        }
         KernelSupport.ComputeTransferFullBarrier(cmd);
         _core.Q4Stage("gr.down");
         _gr.RecordActivateLowRank(cmd, _low, tokens * _lowRank, S);
@@ -950,6 +971,29 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// </summary>
     public static int PipelinedSplitDepth { get; set; } =
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_SPLIT_DEPTH"), out int sd) && sd >= 0 ? sd : 3;
+
+    /// <summary>
+    /// #2239 V4: with pipelined splits, how many row-halves one submission may carry: a forward of T rows submits every
+    /// <c>max(1, PipelinedSplitRows / T)</c> half layers (0 = every half layer). Bounds the per-submission GPU time (watchdog) by work, not by layer count.
+    /// <c>DOTLLM_VK_Q4E_SPLIT_ROWS</c> at startup or setting this per call (A/B).
+    /// </summary>
+    public static int PipelinedSplitRows { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_SPLIT_ROWS"), out int sr) && sr >= 0 ? sr : 0;
+
+    /// <summary>
+    /// #2239 V4: prefill gated-residual reads (Q8_0 down + inject, K = streams x hidden) take the F16-activation coopmat GEMM on an F16 copy of the normed
+    /// residual. Bit-identical to the F32-activation GEMM (it rounds B to F16 when staging). On by default; <c>DOTLLM_VK_Q4E_GR_F16=0</c> (or setting this) restores it.
+    /// </summary>
+    public static bool GrF16Act { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_GR_F16") != "0";
+
+    /// <summary>Smallest row count that takes <see cref="GrF16Act"/>: below it the Q8_0 GEMMs are the small-row GEMV kernels, not the coopmat GEMM.</summary>
+    internal const int GrF16MinRows = 32;
+
+    /// <summary>Test hook (#2239 V4): gated-residual reads recorded through the F16-activation GEMMs.</summary>
+    public long GrF16Reads { get; private set; }
+
+    /// <summary>Perturbation (#2239 V4, timing attribution only - outputs are garbage): skip the 4-row inject GEMM of every gated-residual read.</summary>
+    internal static bool PerturbSkipInject { get; set; }
 
     /// <summary>Test hook (#2239 V4): half-layer boundaries recorded as pipelined (no-wait) splits.</summary>
     public long PipelinedHalfSplits { get; private set; }

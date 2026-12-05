@@ -1,0 +1,63 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// Twin of group_rmsnorm_oop_f32.comp (#2239 V4) that ALSO writes the normalised row as F16 (outh = float16_t(outp), same value).
+// The Qwen4-Exp gated-residual down projection (K = streams x hidden = 8192) reads that F16 copy through the F16-activation coopmat GEMM:
+// the F32 GEMM rounds B to F16 while staging it anyway, so the GEMM output is unchanged bit for bit, while the activation read halves and
+// the K = 8192 working set (16 MB F32 at 512 rows) stops thrashing the 32 MB Infinity Cache. The F32 output is still written for the
+// other readers (inject GEMM, mix-mean). Same reduction and expression order as the F32-only twin, so outp is bit-identical to it.
+//
+// Dispatch: groupCount = (nGroup, seqLen, 1), local_size_x = 256.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufData   { float data[]; };      // [seqLen * nGroup * groupDim]
+layout(set = 0, binding = 1, std430) readonly buffer BufWeight { float weight[]; };    // [nGroup * groupDim]
+layout(set = 0, binding = 2, std430) writeonly buffer BufOut   { float outp[]; };      // [seqLen * nGroup * groupDim]
+layout(set = 0, binding = 3, std430) writeonly buffer BufOutH  { float16_t outh[]; };  // [seqLen * nGroup * groupDim]
+
+layout(push_constant) uniform PushConstants {
+    uint  seqLen;
+    uint  nGroup;
+    uint  groupDim;
+    float eps;
+} pc;
+
+shared float partials[256];
+
+void main() {
+    uint g       = gl_WorkGroupID.x;
+    uint t       = gl_WorkGroupID.y;
+    uint tid     = gl_LocalInvocationID.x;
+    uint threads = gl_WorkGroupSize.x;
+
+    uint dInner    = pc.nGroup * pc.groupDim;
+    uint groupBase = t * dInner + g * pc.groupDim;
+    uint weightBase = g * pc.groupDim;
+
+    float sumSq = 0.0;
+    for (uint i = tid; i < pc.groupDim; i += threads) {
+        float v = data[groupBase + i];
+        sumSq += v * v;
+    }
+
+    partials[tid] = sumSq;
+    barrier();
+    for (uint stride = threads / 2u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) partials[tid] = partials[tid] + partials[tid + stride];
+        barrier();
+    }
+
+    if (tid == 0) {
+        float meanSq = partials[0] / float(pc.groupDim);
+        partials[0] = inversesqrt(meanSq + pc.eps);
+    }
+    barrier();
+    float rinv = partials[0];
+
+    for (uint i = tid; i < pc.groupDim; i += threads) {
+        float v = data[groupBase + i] * rinv * weight[weightBase + i];
+        outp[groupBase + i] = v;
+        outh[groupBase + i] = float16_t(v);
+    }
+}

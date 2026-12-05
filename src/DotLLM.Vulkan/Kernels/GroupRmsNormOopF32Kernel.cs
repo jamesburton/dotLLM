@@ -43,6 +43,10 @@ public sealed class GroupRmsNormOopF32Kernel : IDisposable
     private readonly ComputePipeline _pipeline;
     private readonly nint _descriptorPool;
     private readonly DescriptorSetCache _descriptorCache;
+    private VulkanModule? _hModule;
+    private ComputePipeline? _hPipeline;
+    private nint _hPool;
+    private DescriptorSetCache? _hCache;
     private bool _disposed;
 
     private GroupRmsNormOopF32Kernel(
@@ -53,6 +57,57 @@ public sealed class GroupRmsNormOopF32Kernel : IDisposable
         _pipeline = pipeline;
         _descriptorPool = pool;
         _descriptorCache = new DescriptorSetCache(device, pool, pipeline, buffersPerSet: BufferCount);
+    }
+
+    /// <summary>Whether the F16 side-output twin (<c>group_rmsnorm_oop_f32_h.spv</c>, #2239 V4) is loaded.</summary>
+    public bool HasF16Output => _hPipeline is not null;
+
+    private void TryLoadF16Twin(string spvDir)
+    {
+        string path = Path.Combine(spvDir, "group_rmsnorm_oop_f32_h.spv");
+        if (!File.Exists(path) || !(_device.NumericFeatures.StorageBuffer16BitAccess && _device.NumericFeatures.ShaderFloat16)) return;
+        var module = VulkanModule.LoadFromFile(_device, path);
+        try
+        {
+            Span<VkDescriptorBinding> b = stackalloc VkDescriptorBinding[4];
+            for (int i = 0; i < 4; i++) b[i] = new VkDescriptorBinding((uint)i);
+            _hPipeline = module.CreateComputePipeline(entryPoint: "main", bindings: b, pushConstantBytes: PushConstantBytes);
+            _hModule = module;
+            _hPool = KernelSupport.CreateDescriptorPool(_device, buffersPerSet: 4);
+            _hCache = new DescriptorSetCache(_device, _hPool, _hPipeline, buffersPerSet: 4);
+        }
+        catch
+        {
+            module.Dispose();
+            _hPipeline = null;
+        }
+    }
+
+    /// <summary>
+    /// #2239 V4: <see cref="Record"/> plus an F16 copy of the output (<paramref name="outputH"/>[i] = (half)<paramref name="output"/>[i], round to nearest even),
+    /// for a consumer that rounds its input to F16 anyway (the F16-activation coopmat GEMM). <paramref name="output"/> is bit-identical to <see cref="Record"/>'s.
+    /// </summary>
+    public unsafe void RecordWithF16(
+        nint cmdBuf,
+        VulkanDevice.Buffer data, VulkanDevice.Buffer weight, VulkanDevice.Buffer output, VulkanDevice.Buffer outputH,
+        int seqLen, int nGroup, int groupDim, float eps)
+    {
+        if (_hPipeline is null) throw new InvalidOperationException("group_rmsnorm_oop_f32_h.spv is not loaded.");
+        if (seqLen <= 0 || nGroup <= 0 || groupDim <= 0) throw new ArgumentOutOfRangeException(nameof(seqLen));
+        long dInner = (long)nGroup * groupDim;
+        long dataBytes = (long)seqLen * dInner * sizeof(float);
+        if (data.Size < dataBytes) throw new ArgumentException("data buffer too small.", nameof(data));
+        if (weight.Size < dInner * sizeof(float)) throw new ArgumentException("weight buffer too small.", nameof(weight));
+        if (output.Size < dataBytes) throw new ArgumentException("output buffer too small.", nameof(output));
+        if (outputH.Size < dataBytes / 2) throw new ArgumentException("F16 output buffer too small.", nameof(outputH));
+        Span<nint> buffers = stackalloc nint[4] { data.Handle, weight.Handle, output.Handle, outputH.Handle };
+        nint set = _hCache!.GetOrCreate(buffers);
+        VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _hPipeline.Pipeline);
+        VulkanApi.vkCmdBindDescriptorSets(cmdBuf, VkPipelineBindPoint.Compute, _hPipeline.Layout, 0, 1, set, 0, 0);
+        Span<uint> pc = stackalloc uint[4] { (uint)seqLen, (uint)nGroup, (uint)groupDim, BitConverter.SingleToUInt32Bits(eps) };
+        fixed (uint* p = pc)
+            VulkanApi.vkCmdPushConstants(cmdBuf, _hPipeline.Layout, VkShaderStageFlags.Compute, 0, PushConstantBytes, (nint)p);
+        VulkanApi.vkCmdDispatch(cmdBuf, (uint)nGroup, (uint)seqLen, 1);
     }
 
     /// <summary>Loads <c>group_rmsnorm_oop_f32.spv</c> from <paramref name="spvDir"/>.</summary>
@@ -83,11 +138,17 @@ public sealed class GroupRmsNormOopF32Kernel : IDisposable
         }
 
         nint pool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: BufferCount);
-        return new GroupRmsNormOopF32Kernel(device, module, pipeline, pool);
+        var kernel = new GroupRmsNormOopF32Kernel(device, module, pipeline, pool);
+        kernel.TryLoadF16Twin(spvDir);
+        return kernel;
     }
 
     /// <summary>Drops every cached descriptor set; call when scratch buffers have been re-allocated.</summary>
-    internal void InvalidateDescriptorCache() => _descriptorCache.Reset();
+    internal void InvalidateDescriptorCache()
+    {
+        _descriptorCache.Reset();
+        _hCache?.Reset();
+    }
 
     /// <summary>Synchronous launch — wraps <see cref="Record"/>; used by unit tests.</summary>
     public void Launch(
@@ -167,7 +228,11 @@ public sealed class GroupRmsNormOopF32Kernel : IDisposable
 
         if (_descriptorPool != 0)
             VulkanApi.vkDestroyDescriptorPool(_device.Handle, _descriptorPool, 0);
+        if (_hPool != 0)
+            VulkanApi.vkDestroyDescriptorPool(_device.Handle, _hPool, 0);
         _pipeline.Dispose();
         _module.Dispose();
+        _hPipeline?.Dispose();
+        _hModule?.Dispose();
     }
 }
