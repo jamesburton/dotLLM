@@ -452,41 +452,6 @@ public sealed class VulkanQwen4ExpParityTests
     }
 
     /// <summary>
-    /// #2239 V4: prefill gated-residual reads with Q8_0 down + inject (the real 35B file's types) run the F16-activation coopmat GEMM on an F16 copy written by
-    /// the group norm. The F32-activation GEMM rounds B to F16 while staging, so the logits must be BIT-IDENTICAL with the switch off; the counter proves the
-    /// F16 arm ran (two reads per layer; the head read is one row). Also oracle-close.
-    /// </summary>
-    [SkippableFact]
-    public void GrF16Activations_AreBitIdenticalToF32Activations()
-    {
-        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
-        bool prior = VulkanQwen4ExpTransformerModel.GrF16Act;
-        try
-        {
-            using var rig = new Q4eRig(Build(23), spvDir);
-            Skip.IfNot(rig.Device.HasCooperativeMatrix && rig.Device.SubgroupSize == 64, "the F16-activation GEMM needs VK_KHR_cooperative_matrix and wave64");
-            int T = 160;
-            var ids = Ids(T, rig.Config.VocabSize, seed: 43);
-            var pos = Enumerable.Range(0, T).ToArray();
-            VulkanQwen4ExpTransformerModel.GrF16Act = false;
-            long r0 = rig.Vk.GrF16Reads;
-            var f32 = Q4eRig.Row(rig.Vk.Forward(ids, pos, -1), 0);
-            Assert.Equal(0, rig.Vk.GrF16Reads - r0);
-            VulkanQwen4ExpTransformerModel.GrF16Act = true;
-            long r1 = rig.Vk.GrF16Reads;
-            var f16 = Q4eRig.Row(rig.Vk.Forward(ids, pos, -1), 0);
-            Assert.Equal(2L * rig.Config.NumLayers, rig.Vk.GrF16Reads - r1);
-            for (int i = 0; i < f32.Length; i++)
-                Assert.True(BitConverter.SingleToInt32Bits(f32[i]) == BitConverter.SingleToInt32Bits(f16[i]), $"logit {i}: F32-act {f32[i]:G9} vs F16-act {f16[i]:G9}");
-            var cpu = Q4eRig.Row(rig.Cpu.Forward(ids, pos, -1), T - 1);
-            var (rel, kl, _) = Compare(cpu, f16);
-            _out.WriteLine($"GR F16-act: relL2 {rel:E3} KL {kl:E3} vs the CPU oracle");
-            Assert.True(rel < 0.08 && kl < 0.02, $"off the oracle: relL2 {rel:E3}, KL {kl:E3}");
-        }
-        finally { VulkanQwen4ExpTransformerModel.GrF16Act = prior; }
-    }
-
-    /// <summary>
     /// #823: IQ3_S / IQ4_XS gate+up and IQ4_NL down banks stay PACKED on the device and take the indexed IQ MMVQ arms. Same proof style as the
     /// legacy-quant test: record-time branch counters plus a perturbation (DOTLLM_VK_IQ_RESIDENT=0 widens the banks to F32 and routes the scalar
     /// kernels; the logits must move, and both must stay oracle-close). Both gate/up and down are checked on 640-wide experts with 256 hidden.

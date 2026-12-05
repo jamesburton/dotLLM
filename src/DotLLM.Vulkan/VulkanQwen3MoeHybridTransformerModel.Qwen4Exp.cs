@@ -124,9 +124,6 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// </summary>
     internal bool Q4PrepareQ8Row(nint cmdBuf, VulkanDevice.Buffer input, int k) => TryPrepareQ8Activations(cmdBuf, input, k);
 
-    /// <summary>#2239 V4: the F16-activation twin of the Q8_0 128x128 coopmat GEMM (null when the device or SPIR-V lacks it, or DOTLLM_VK_F16_ACT=0).</summary>
-    internal Kernels.CoopmatF16Gemm? Q4Q8F16Gemm => _kernels.MatMulQ8GemmCoopmat?.F16Activation;
-
     internal static void Q4Copy(nint cmdBuf, VulkanDevice.Buffer src, VulkanDevice.Buffer dst, ulong srcOffset, ulong dstOffset, ulong size)
         => RecordCopyBufferRange(cmdBuf, src, dst, srcOffset, dstOffset, size);
 
