@@ -61,7 +61,7 @@ public sealed unsafe class CudaQwen4Exp35BPrecisionStudyTests(ITestOutputHelper 
         using var gguf = GgufFile.Open(Qwen4Exp35BRealModelTests.FindGguf()!);
         var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
         const int Ctx = 8192;
-        var offload = MoeOffloadOptions.WithEnvironmentFallback(new MoeOffloadOptions { ContextTokens = Ctx, ReserveMib = 1024, Log = output.WriteLine });
+        var offload = MoeOffloadOptions.WithEnvironmentFallback(new MoeOffloadOptions { ContextTokens = Ctx, ReserveMib = 2048, Log = output.WriteLine });
         var precision = CudaQwen4ExpPrecisionSetting.FromEnvironment();
         using var cuda = CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, cfg, precision, 0, ptx, offload);
         output.WriteLine($"precision {precision}; placement: {cuda.MoeOffloadSummary ?? "all experts resident"}");
