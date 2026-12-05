@@ -136,7 +136,7 @@ public sealed class VulkanQwen4ExpKvStorageTests
         UploadWords(device, PackHalves(kv32), bK16); UploadWords(device, PackHalves(vv32), bV16);
         device.Upload(MemoryMarshal.AsBytes<int>(sel), bSel);
         void Attn(VulkanDevice.Buffer kb, VulkanDevice.Buffer vb, VulkanDevice.Buffer o, bool f16)
-            => Run(device, cmd => k.RecordAttention(cmd, bQ, kb, vb, bSel, bPart, bMs, o, 0, Q, first, heads, kvHeads, headDim, blockSize, budget, splits, f16));
+            => Run(device, cmd => k.RecordAttention(cmd, bQ, kb, vb, bSel, bPart, bMs, o, 0, Q, first, heads, kvHeads, headDim, blockSize, budget, splits, f16 ? VulkanKvStorage.F16 : VulkanKvStorage.F32));
         long before = k.F16AttentionDispatches;
         Attn(bK32, bV32, bOut32, false);
         Attn(bK16, bV16, bOut16, true);

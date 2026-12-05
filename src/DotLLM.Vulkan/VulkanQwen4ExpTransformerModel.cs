@@ -295,6 +295,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         var s = EffectiveKvStorage;
         if (s == VulkanKvStorage.F16 && !_qsa.F16Supported)
             throw new NotSupportedException("DOTLLM_VK_QWEN4EXP_KV=f16 needs qsa_attention_f16kv.spv / convert_f32_to_f16_range.spv next to the other SPIR-V blobs.");
+        if (s == VulkanKvStorage.Q8_0 && !_qsa.Q8Supported)
+            throw new NotSupportedException("DOTLLM_VK_QWEN4EXP_KV=q8_0 needs qsa_attention_q8kv.spv / convert_f32_to_q8_0_kv_range.spv next to the other SPIR-V blobs.");
         return s;
     }
 
@@ -591,8 +593,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             if ((uint)tokenIds[i] >= (uint)_vocab)
                 throw new ArgumentOutOfRangeException(nameof(tokenIds), $"Token ID {tokenIds[i]} at position {i} is out of range [0, {_vocab}).");
 
-        if (kv.Storage == VulkanKvStorage.F16 && !VulkanQwen4ExpQsa.Enabled)
-            throw new NotSupportedException("An F16 KV cache is read only by the QSA gather kernel; DOTLLM_VK_QWEN4EXP_QSA=0 cannot be combined with DOTLLM_VK_QWEN4EXP_KV=f16.");
+        if (kv.Storage != VulkanKvStorage.F32 && !VulkanQwen4ExpQsa.Enabled)
+            throw new NotSupportedException($"A {kv.Storage} KV cache is read only by the QSA kernels; DOTLLM_VK_QWEN4EXP_QSA=0 needs DOTLLM_VK_QWEN4EXP_KV=f32.");
         EnsureContext(kv, state, state.Length + T, T);   // lazy K/V + indexer growth (#437)
 
         bool resized = _core.Q4EnsureCapacity(T);

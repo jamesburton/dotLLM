@@ -1380,7 +1380,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         {
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
             vkCache.RecordUpdate(cmdBuf, _state.K, _state.V, positions, seqLen, absoluteLayerIdx, Q4AttentionHook?.F16Writer);
-            if (vkCache.Storage == VulkanKvStorage.F16) KernelSupport.ComputeToComputeBarrier(cmdBuf);   // the convert kernel is a compute writer
+            if (vkCache.Storage != VulkanKvStorage.F32) KernelSupport.ComputeToComputeBarrier(cmdBuf);   // the F16 / Q8_0 convert kernels are compute writers
             else KernelSupport.TransferToComputeBarrier(cmdBuf);
             TmStage("ar_kvwrite", seqLen);
             kSrc = vkCache.GetKeysBuffer(absoluteLayerIdx);
