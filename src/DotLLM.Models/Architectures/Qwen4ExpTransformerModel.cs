@@ -724,7 +724,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
             if (!externalEmbeddings.IsEmpty && Config.Qwen4Exp!.Ple is { } pleCfg)
             {
                 pleIdBuf = ArrayPool<int>.Shared.Rent(T);
-                int stand = pleCfg.ImageTokenId ?? pleCfg.EosTokenId;
+                int stand = pleCfg.PadTokenId;
                 for (int t = 0; t < T; t++) pleIdBuf[t] = tokenIds[t] == ExternalEmbeddingToken ? stand : tokenIds[t];
                 pleIds = pleIdBuf.AsSpan(0, T);
             }
