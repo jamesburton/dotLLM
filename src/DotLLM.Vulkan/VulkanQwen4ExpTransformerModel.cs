@@ -760,12 +760,19 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _core.Q4RecordMatmul(cmd, w0.OutputWeight, w0.OutputDeviceQuantType, st.NormOutput, st.Logits,
                 outputDim: w0.OutputOutputDim, inputDim: w0.OutputInputDim, seqLen: 1);
             _core.Q4Stage("lm_head");
+            bool argMax1 = !argMaxOut.IsEmpty;   // a 1-row verify (k = 0 calibration round, or k clamped to 0 at the end of the context)
+            if (argMax1)
+            {
+                KernelSupport.ComputeToComputeBarrier(cmd);
+                _argMax!.Record(cmd, st.Logits, _argIds!, 1, _vocab, _vocab);
+            }
             int folded1 = mtp is not null && CanFoldAbsorb(T) ? RecordFoldedAbsorb(cmd, mtp, tokenIds, positions[0]) : -1;
             End();
             state.Length += T;
-            var one = UnmanagedTensor.Allocate(new TensorShape(1, _vocab), DType.Float32, deviceId: -1);
+            var one = UnmanagedTensor.Allocate(argMax1 ? new TensorShape(1, 1) : new TensorShape(1, _vocab), DType.Float32, deviceId: -1);
             long td1 = System.Diagnostics.Stopwatch.GetTimestamp();
-            _device.Download(st.Logits, new Span<float>((void*)one.DataPointer, _vocab));
+            if (argMax1) DownloadIds(argMaxOut);
+            else _device.Download(st.Logits, new Span<float>((void*)one.DataPointer, _vocab));
             _fwdDownloadTicks += System.Diagnostics.Stopwatch.GetTimestamp() - td1;
             _fwdTotalTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tFwd0; _fwdCount++;
             return FinishForward(one, tokenIds, positions, state, mtp, recorded, folded1);

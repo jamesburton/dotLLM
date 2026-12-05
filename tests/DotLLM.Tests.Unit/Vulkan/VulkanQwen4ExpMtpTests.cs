@@ -505,6 +505,13 @@ public sealed class VulkanQwen4ExpMtpTests : IDisposable
                 float[] first = Rows(rig.Vk.Forward(prompt, Pos(prompt.Length), -1, kv, null, st, true));
                 gen.Add(Argmax(first.AsSpan(first.Length - V, V)));
                 var buf = new int[4]; var perRound = new List<int>();
+                // two zero-draft rounds first (the #906 calibration shape: a 1-row verify), then K = 3 rounds
+                for (int z = 0; z < 2; z++)
+                {
+                    var r0 = dec.DraftAndVerify(rig.Vk, kv, st, pipeline, gen, null, prompt.Length + gen.Count - 1, V, 0, buf, allowZeroDraft: true);
+                    Assert.Equal(1, r0.AcceptedCount);
+                    perRound.Add(1); gen.Add(buf[0]);
+                }
                 while (gen.Count < 28)
                 {
                     var r = dec.DraftAndVerify(rig.Vk, kv, st, pipeline, gen, null, prompt.Length + gen.Count - 1, V, Math.Min(3, 28 - gen.Count), buf);

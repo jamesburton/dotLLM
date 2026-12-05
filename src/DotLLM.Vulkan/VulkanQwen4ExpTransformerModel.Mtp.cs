@@ -950,7 +950,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     internal long FoldedAbsorbs { get; private set; }
 
     /// <summary>Whether the absorb of a <paramref name="T"/>-row forward can be folded into that forward's last command buffer.</summary>
-    private bool CanFoldAbsorb(int T) => FoldAbsorb && _hostEmbedding && _mtp is not null && T <= AbsorbChunk;
+    /// <remarks>Not for the stand-in head: its core is the trunk's, so the head positions upload would overwrite the trunk's before the trunk ran.</remarks>
+    private bool CanFoldAbsorb(int T) => FoldAbsorb && _hostEmbedding && _mtp is { SharedWithTrunk: false } && T <= AbsorbChunk;
 
     /// <summary>
     /// Records <see cref="AbsorbBatch"/>'s commands (one chunk) into <paramref name="cmd"/>, which must come after every command of the trunk forward that
