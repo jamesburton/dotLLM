@@ -77,17 +77,15 @@ public class VulkanMoeTopKSoftmaxF32KernelTests
 
     /// <summary>
     /// #2239 V7: logits quantised to a handful of values make most experts tie exactly, so the selection is decided by the
-    /// lower-index-wins rule alone. Runs both the tree-argmax kernel and the rank kernel (the latter is the default).
-    /// A wrong tie rule (higher index wins, or <c>&gt;=</c> in the rank count) changes the picked set on these rows.
+    /// lower-index-wins rule alone (the random-logit cases above never tie). A wrong tie rule changes the picked set on these rows.
     /// </summary>
     [SkippableTheory]
-    [InlineData(1, 256, 8, true, false)]
-    [InlineData(1, 256, 8, true, true)]
-    [InlineData(3, 256, 8, true, true)]
-    [InlineData(2, 300, 10, false, true)]
-    [InlineData(2, 512, 10, true, true)]
-    [InlineData(1, 64, 4, true, true)]
-    public void Launch_TieHeavyRows_LowerIndexWins(int seqLen, int numExperts, int k, bool normTopKProb, bool useRank)
+    [InlineData(1, 256, 8, true)]
+    [InlineData(3, 256, 8, true)]
+    [InlineData(2, 300, 10, false)]
+    [InlineData(2, 512, 10, true)]
+    [InlineData(1, 64, 4, true)]
+    public void Launch_TieHeavyRows_LowerIndexWins(int seqLen, int numExperts, int k, bool normTopKProb)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         var rng = new Random(0x7131 + numExperts + k);
@@ -97,24 +95,18 @@ public class VulkanMoeTopKSoftmaxF32KernelTests
 
         using var device = VulkanDevice.Create();
         using var kernel = MoeTopKSoftmaxF32Kernel.Create(device, spvDir);
-        bool saved = MoeTopKSoftmaxF32Kernel.UseRank;
-        MoeTopKSoftmaxF32Kernel.UseRank = useRank;
-        try
-        {
-            using var bufLogits = device.Allocate((long)logits.Length * sizeof(float));
-            using var bufIdx = device.Allocate((long)seqLen * k * sizeof(int));
-            using var bufWeights = device.Allocate((long)seqLen * k * sizeof(float));
-            device.Upload(logits, bufLogits);
-            kernel.Launch(bufLogits, bufIdx, bufWeights, seqLen, numExperts, k, normTopKProb);
-            var actualIdx = new int[seqLen * k];
-            var actualWt = new float[seqLen * k];
-            device.Download(bufIdx, MemoryMarshal.Cast<int, float>(actualIdx.AsSpan()));
-            device.Download(bufWeights, actualWt);
-            for (int i = 0; i < expectedIdx.Length; i++)
-                Assert.True(expectedIdx[i] == actualIdx[i], $"Index mismatch (rank={useRank}) at token {i / k} slot {i % k}: cpu={expectedIdx[i]}, gpu={actualIdx[i]}");
-            AssertClose(expectedWt, actualWt, "weights");
-        }
-        finally { MoeTopKSoftmaxF32Kernel.UseRank = saved; }
+        using var bufLogits = device.Allocate((long)logits.Length * sizeof(float));
+        using var bufIdx = device.Allocate((long)seqLen * k * sizeof(int));
+        using var bufWeights = device.Allocate((long)seqLen * k * sizeof(float));
+        device.Upload(logits, bufLogits);
+        kernel.Launch(bufLogits, bufIdx, bufWeights, seqLen, numExperts, k, normTopKProb);
+        var actualIdx = new int[seqLen * k];
+        var actualWt = new float[seqLen * k];
+        device.Download(bufIdx, MemoryMarshal.Cast<int, float>(actualIdx.AsSpan()));
+        device.Download(bufWeights, actualWt);
+        for (int i = 0; i < expectedIdx.Length; i++)
+            Assert.True(expectedIdx[i] == actualIdx[i], $"Index mismatch at token {i / k} slot {i % k}: cpu={expectedIdx[i]}, gpu={actualIdx[i]}");
+        AssertClose(expectedWt, actualWt, "weights");
     }
 
     /// <summary>CPU reference: softmax over experts, then sequential argmax with stable tie-break.</summary>

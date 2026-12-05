@@ -39,18 +39,13 @@ public sealed class MoeTopKSoftmaxF32Kernel : IDisposable
     private readonly VulkanDevice _device;
     private readonly VulkanModule _module;
     private readonly ComputePipeline _pipeline;
-    private readonly VulkanModule? _rankModule;
-    private readonly ComputePipeline? _rankPipeline;
     private readonly nint _descriptorPool;
     private readonly DescriptorSetCache _descriptorCache;
     private bool _disposed;
 
     private MoeTopKSoftmaxF32Kernel(
-        VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool,
-        VulkanModule? rankModule = null, ComputePipeline? rankPipeline = null)
+        VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool)
     {
-        _rankModule = rankModule;
-        _rankPipeline = rankPipeline;
         _device = device;
         _module = module;
         _pipeline = pipeline;
@@ -85,26 +80,9 @@ public sealed class MoeTopKSoftmaxF32Kernel : IDisposable
             throw;
         }
 
-        // #2239 V7: the barrier-light rank formulation (same selection semantics, ~4 barriers instead of ~k * 8); absent spv = the old kernel only.
-        VulkanModule? rankModule = null; ComputePipeline? rankPipeline = null;
-        string rankPath = Path.Combine(spvDir, "moe_topk_softmax_rank_f32.spv");
-        if (File.Exists(rankPath))
-        {
-            rankModule = VulkanModule.LoadFromFile(device, rankPath);
-            Span<VkDescriptorBinding> rb = stackalloc VkDescriptorBinding[3];
-            rb[0] = new VkDescriptorBinding(0); rb[1] = new VkDescriptorBinding(1); rb[2] = new VkDescriptorBinding(2);
-            rankPipeline = rankModule.CreateComputePipeline(entryPoint: "main", bindings: rb, pushConstantBytes: PushConstantBytes);
-        }
-
         nint pool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: 3);
-        return new MoeTopKSoftmaxF32Kernel(device, module, pipeline, pool, rankModule, rankPipeline);
+        return new MoeTopKSoftmaxF32Kernel(device, module, pipeline, pool);
     }
-
-    /// <summary>
-    /// Use the rank-formulation kernel (<c>moe_topk_softmax_rank_f32.comp</c>) when it was loaded (#2239 V7). Identical selection semantics (lower index
-    /// wins ties) and weights within F32 noise of the tree-argmax kernel. On by default; <c>DOTLLM_VK_TOPK_RANK=0</c> at startup (or setting this) restores the old kernel.
-    /// </summary>
-    public static bool UseRank { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_TOPK_RANK") != "0";
 
     /// <summary>Drops every cached descriptor set; call when scratch buffers have been re-allocated.</summary>
     internal void InvalidateDescriptorCache() => _descriptorCache.Reset();
@@ -154,10 +132,9 @@ public sealed class MoeTopKSoftmaxF32Kernel : IDisposable
         Span<nint> buffers = stackalloc nint[3] { logits.Handle, indices.Handle, weights.Handle };
         nint descriptorSet = _descriptorCache.GetOrCreate(buffers);
 
-        var pipe = UseRank && _rankPipeline is not null ? _rankPipeline : _pipeline;
-        VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, pipe.Pipeline);
+        VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Pipeline);
         VulkanApi.vkCmdBindDescriptorSets(
-            cmdBuf, VkPipelineBindPoint.Compute, pipe.Layout,
+            cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Layout,
             0, 1, descriptorSet, 0, 0);
 
         Span<byte> pcBytes = stackalloc byte[PushConstantBytes];
@@ -168,7 +145,7 @@ public sealed class MoeTopKSoftmaxF32Kernel : IDisposable
         fixed (byte* pcPtr = pcBytes)
         {
             VulkanApi.vkCmdPushConstants(
-                cmdBuf, pipe.Layout, VkShaderStageFlags.Compute,
+                cmdBuf, _pipeline.Layout, VkShaderStageFlags.Compute,
                 0, PushConstantBytes, (nint)pcPtr);
         }
 
@@ -184,8 +161,6 @@ public sealed class MoeTopKSoftmaxF32Kernel : IDisposable
 
         if (_descriptorPool != 0)
             VulkanApi.vkDestroyDescriptorPool(_device.Handle, _descriptorPool, 0);
-        _rankPipeline?.Dispose();
-        _rankModule?.Dispose();
         _pipeline.Dispose();
         _module.Dispose();
     }

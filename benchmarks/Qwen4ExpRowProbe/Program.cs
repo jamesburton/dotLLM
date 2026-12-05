@@ -269,9 +269,10 @@ void SpecRun(int[] ids, int n, int k, StringBuilder o, string label)
 
 void Setp(string name, string val)
 {
-    var parts = name.Split('.');
-    var t = typeof(VulkanQwen4ExpTransformerModel).Assembly.GetType("DotLLM.Vulkan." + parts[0]) ?? throw new Exception("no type " + parts[0]);
-    var pi = t.GetProperty(parts[1], System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic) ?? throw new Exception("no prop");
+    int dot = name.LastIndexOf('.');
+    string typeName = name[..dot], propName = name[(dot + 1)..];   // "Kernels.Foo.Prop" reaches DotLLM.Vulkan.Kernels.Foo
+    var t = typeof(VulkanQwen4ExpTransformerModel).Assembly.GetType("DotLLM.Vulkan." + typeName) ?? throw new Exception("no type " + typeName);
+    var pi = t.GetProperty(propName, System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic) ?? throw new Exception("no prop");
     object v = pi.PropertyType == typeof(bool) ? (val == "1" || val == "true") : Convert.ChangeType(val, pi.PropertyType);
     pi.SetValue(null, v);
 }
