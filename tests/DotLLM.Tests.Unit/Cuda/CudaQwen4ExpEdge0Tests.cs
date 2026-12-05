@@ -116,6 +116,7 @@ public sealed class CudaQwen4ExpEdge0Tests
             using (var g = cuda.Forward(ids, pos, -1, kv))
             {
                 var (rel, kl) = Worst(c, g, T);
+                _out.WriteLine($"{name} [{precision}] per-row relL2: " + string.Join(" ", Enumerable.Range(0, T).Select(r => VulkanQwen4ExpParityTests.Compare(Row(c, r), Row(g, r)).RelL2.ToString("E1", System.Globalization.CultureInfo.InvariantCulture))));
                 _out.WriteLine($"{name} [{precision}] prefill T={T}: worst relL2 {rel:E3}, KL {kl:E3}");
                 Assert.True(rel < relBound && kl < klBound, $"{name} [{precision}] prefill: relL2 {rel:E3} (bound {relBound:E1}), KL {kl:E3} (bound {klBound:E1})");
             }
@@ -210,12 +211,12 @@ public sealed class CudaQwen4ExpEdge0Tests
             }
 
             var withExpert = Make("with-expert", (1, "mlp.experts.3.gate_proj", hidden, inter), (0, "in_proj_z", hidden, vDim));
-            var ex = Assert.Throws<NotSupportedException>(() => cuda.RequireAdapterAcceptable(withExpert));
+            var ex = Assert.Throws<LoraNotSupportedException>(() => cuda.RequireAdapterAcceptable(withExpert));
             Assert.Contains("mlp.experts.3.gate_proj", ex.Message);
             Assert.Contains("2260", ex.Message);
             var ids = VulkanQwen4ExpParityTests.Ids(8, cfg.VocabSize, seed: 3);
             var pos = Enumerable.Range(0, 8).ToArray();
-            Assert.Throws<NotSupportedException>(() => cuda.Forward(ids, pos, -1, null, withExpert));
+            Assert.Throws<LoraNotSupportedException>(() => cuda.Forward(ids, pos, -1, null, withExpert));
 
             var gdnOnly = Make("gdn-only", (0, "in_proj_z", hidden, vDim), (1, "in_proj_z", hidden, vDim));
             cuda.RequireAdapterAcceptable(gdnOnly);

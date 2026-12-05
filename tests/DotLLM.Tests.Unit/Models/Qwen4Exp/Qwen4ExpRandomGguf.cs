@@ -332,7 +332,7 @@ internal static class Qwen4ExpRandomGguf
 
             // Router weights scaled up so the top-k boundary has margin (discrete routing flips are the usual parity-noise source).
             // An Edge0 skeleton (#2183) has a BF16 router, no routed banks (they are the strata pack) and the sigmoid gate shaped [embd, 1].
-            Mat(b + "ffn_gate_inp.weight", H, g.Experts, edge0Skeleton ? QuantizationType.BF16 : QuantizationType.F32, gain: 4f);
+            Mat(b + "ffn_gate_inp.weight", H, g.Experts, edge0Skeleton ? QuantizationType.BF16 : QuantizationType.F32, gain: edge0Skeleton ? 16f : 4f);   // Edge0: a wider top-k margin (the routed output is large, so one flipped expert dominates a logit row)
             if (!edge0Skeleton)
             {
                 Add(b + "ffn_down_exps.weight", [g.MoeInter, H, g.Experts], Randn((long)g.MoeInter * H * g.Experts, 1f / MathF.Sqrt(g.MoeInter)), q.ExpertDown);

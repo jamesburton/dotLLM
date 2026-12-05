@@ -37,7 +37,7 @@ internal sealed class Edge0ModelRig : IDisposable
 
     /// <param name="seed">Pack and skeleton seed.</param>
     /// <param name="dScale">Scale of the quantization deltas of the pack (keeps the routed output O(1) next to the trunk).</param>
-    public Edge0ModelRig(int seed = 5, float dScale = 0.5f)
+    public Edge0ModelRig(int seed = 5, float dScale = 0.25f)
     {
         _pack = new SyntheticEdge0Pack(seed: seed, withScales: true, layerCount: Geometry.Layers, dScale: dScale);
         SkeletonPath = Path.Combine(_pack.Dir, "model-skeleton.gguf");
