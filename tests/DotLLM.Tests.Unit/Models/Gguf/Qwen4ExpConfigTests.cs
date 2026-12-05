@@ -427,16 +427,17 @@ public sealed class Qwen4ExpConfigTests : IDisposable
     }
 
     [Fact]
-    public void CudaLoader_RefusesQwen4Exp_BeforeTouchingTheDevice()
+    public void CudaDenseGuard_RefusesQwen4Exp_TheHybridHostOwnsIt()
     {
         var (file, c) = Open();
         using (file)
         {
-            // The refusal precedes context creation, so this runs (and must throw) on a machine with no NVIDIA GPU.
-            var ex = Assert.Throws<NotSupportedException>(() => CudaModelLoader.CreateFromGguf(file, c));
-            Assert.Contains("CUDA", ex.Message);
+            // #2168: CudaModelLoader routes Qwen4Exp to CudaQwen3MoeHybridTransformerModel (Qwen4Exp mode); the plain dense CUDA
+            // model must still refuse it by name so nothing reaches the generic path. (The loader's own routing needs a device and
+            // is covered by the GPU-gated CudaQwen4Exp* tests.)
+            var ex = Assert.Throws<NotSupportedException>(() => CudaTransformerModel.RejectUnsupportedArchitecture(c));
             Assert.Contains("Qwen4Exp", ex.Message);
-            Assert.Throws<NotSupportedException>(() => CudaTransformerModel.RejectUnsupportedArchitecture(c));
+            Assert.Contains("CudaModelLoader", ex.Message);
         }
     }
 
