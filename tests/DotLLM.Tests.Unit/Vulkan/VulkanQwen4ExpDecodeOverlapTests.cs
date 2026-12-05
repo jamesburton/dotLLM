@@ -41,8 +41,10 @@ public sealed class VulkanQwen4ExpDecodeOverlapTests
         var ids = VulkanQwen4ExpParityTests.Ids(T, 128, seed: 57);
         using var rig = new Q4eRig(VulkanQwen4ExpParityTests.Build(11), spvDir);
         bool prior = VulkanQwen4ExpTransformerModel.GrFused;
+        bool priorPair = VulkanQwen4ExpTransformerModel.GrDownInjectPairEnabled;
         try
         {
+            VulkanQwen4ExpTransformerModel.GrDownInjectPairEnabled = false;   // #2239 D2 (F32-activation pair) is not bit-identical to the unfused Q8_1 sequence by design
             VulkanQwen4ExpTransformerModel.GrFused = true;
             long gr0 = rig.Vk.GrFusedReads;
             var fast = Chunked(rig, ids, rows);
@@ -59,7 +61,7 @@ public sealed class VulkanQwen4ExpDecodeOverlapTests
             for (int i = 0; i < slow.Length; i++) if (BitConverter.SingleToInt32Bits(slow[i]) != BitConverter.SingleToInt32Bits(fast[i])) differing++;
             Assert.True(differing == 0, $"{differing} of {slow.Length} logits differ between the fused and the unfused read (must be bit-identical)");
         }
-        finally { VulkanQwen4ExpTransformerModel.GrFused = prior; }
+        finally { VulkanQwen4ExpTransformerModel.GrFused = prior; VulkanQwen4ExpTransformerModel.GrDownInjectPairEnabled = priorPair; }
     }
 
     /// <summary>
@@ -79,8 +81,10 @@ public sealed class VulkanQwen4ExpDecodeOverlapTests
         var quant = Q4eQuant.RealMixQ51 with { HcDown = DotLLM.Core.Configuration.QuantizationType.Q8_0, HcUp = DotLLM.Core.Configuration.QuantizationType.Q8_0, HcInject = DotLLM.Core.Configuration.QuantizationType.Q8_0 };
         using var rig = new Q4eRig(Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Real512x640, quant), spvDir);
         bool prior = VulkanQwen4ExpTransformerModel.GrShareQuant;
+        bool priorPair = VulkanQwen4ExpTransformerModel.GrDownInjectPairEnabled;
         try
         {
+            VulkanQwen4ExpTransformerModel.GrDownInjectPairEnabled = false;   // #2239 D2 replaces the one-row shared quantize with one F32-activation GEMV; this test pins the quantize route
             VulkanQwen4ExpTransformerModel.GrShareQuant = true;
             long s0 = rig.Vk.GrSharedQuantReads;
             var shared = Chunked(rig, ids, rows);
@@ -97,9 +101,38 @@ public sealed class VulkanQwen4ExpDecodeOverlapTests
             for (int i = 0; i < separate.Length; i++) if (BitConverter.SingleToInt32Bits(separate[i]) != BitConverter.SingleToInt32Bits(shared[i])) differing++;
             Assert.True(differing == 0, $"{differing} of {separate.Length} logits differ between the shared and the per-GEMV quantize (must be bit-identical)");
         }
-        finally { VulkanQwen4ExpTransformerModel.GrShareQuant = prior; }
+        finally { VulkanQwen4ExpTransformerModel.GrShareQuant = prior; VulkanQwen4ExpTransformerModel.GrDownInjectPairEnabled = priorPair; }
     }
 
+    /// <summary>
+    /// #2239 D2: a one-row forward on a Q8_0 down / up / inject fixture records every gated-residual read on the paired F32-activation down + inject GEMV
+    /// (and none at 3 rows, which keep the shared-quantize route); switched off, nothing is recorded.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(1, true)]
+    [InlineData(3, false)]
+    public void GatedResidualDownInjectPair_RunsAtOneRowOnly(int rows, bool expectPair)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var ids = VulkanQwen4ExpParityTests.Ids(rows, 128, seed: 63);
+        var quant = Q4eQuant.RealMixQ51 with { HcDown = DotLLM.Core.Configuration.QuantizationType.Q8_0, HcUp = DotLLM.Core.Configuration.QuantizationType.Q8_0, HcInject = DotLLM.Core.Configuration.QuantizationType.Q8_0 };
+        using var rig = new Q4eRig(Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Real512x640, quant), spvDir);
+        bool prior = VulkanQwen4ExpTransformerModel.GrDownInjectPairEnabled;
+        try
+        {
+            VulkanQwen4ExpTransformerModel.GrDownInjectPairEnabled = true;
+            long p0 = rig.Vk.GrDownInjectPairReads;
+            Chunked(rig, ids, rows);
+            long on = rig.Vk.GrDownInjectPairReads - p0;
+            Assert.Equal(expectPair, on > 0);
+            VulkanQwen4ExpTransformerModel.GrDownInjectPairEnabled = false;
+            long p1 = rig.Vk.GrDownInjectPairReads;
+            Chunked(rig, ids, rows);
+            Assert.Equal(p1, rig.Vk.GrDownInjectPairReads);
+        }
+        finally { VulkanQwen4ExpTransformerModel.GrDownInjectPairEnabled = prior; }
+    }
+
     /// <summary>
     /// #2239: the two gated-residual inject optimisations cover disjoint row ranges and must stay that way: 2..8 rows share one Q8_1 quantize between
     /// the down and inject GEMVs (#2251), &gt;= <see cref="VulkanQwen4ExpTransformerModel.GrNormInjectMinRows"/> (17) fold the inject into the norm
