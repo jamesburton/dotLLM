@@ -31,6 +31,8 @@ public sealed class Edge0MtpAutoAttachTests : IDisposable
         public bool HasMtpHead { get; private set; }
         public string? AttachedDir, AttachedFile;
         public bool ThrowOnAttach;
+        public bool ClaimsMtpWithAdapter;
+        public bool SupportsMtpWithAdapter => ClaimsMtpWithAdapter;
         public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId) => throw new NotSupportedException();
         public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache) => throw new NotSupportedException();
         public void AttachEdge0MtpHead(string mtpDir) { if (ThrowOnAttach) throw new InvalidOperationException("no device room"); AttachedDir = mtpDir; HasMtpHead = true; }
@@ -129,6 +131,40 @@ public sealed class Edge0MtpAutoAttachTests : IDisposable
         Assert.False(auto.HasMtpHead);
         // explicit head on a model that cannot take a folder: 'this model cannot take one' stays non-fatal, as in run/chat
         ServerStartup.TryAttachSeparateMtpHead(new PlainHeadModel(), skel, new ServerOptions { Model = "x", MtpHeadPath = Path.Combine(dir, "mtp") });
+    }
+
+    /// <summary>
+    /// #2143 review L4: a LoRA variant on a model whose verify forwards do not claim the adapter never uses a head, so serve must not load one (and says so by
+    /// name). Controls: the same model without a variant attaches; a variant on a model that claims the flag attaches.
+    /// </summary>
+    [Fact]
+    public void Serve_VariantOnAModelThatCannotVerifyUnderTheAdapter_DoesNotAttachAHead()
+    {
+        Environment.SetEnvironmentVariable(Qwen4ExpMtpHeadResolver.Edge0EnvVar, null);
+        string dir = Folder("variant");
+        string skel = Path.Combine(dir, "model-skeleton.gguf");
+        var variantOptions = new ServerOptions { Model = "x", VariantAdapterPath = "adapter.gguf", VariantSpec = "m:v" };
+        var log = new StringWriter();
+        var oldOut = Console.Out;
+        Console.SetOut(log);
+        try
+        {
+            var blocked = new StubEdge0Model();
+            ServerStartup.TryAttachSeparateMtpHead(blocked, skel, variantOptions);
+            Assert.False(blocked.HasMtpHead);
+            Assert.Contains("StubEdge0Model", log.ToString());
+            Assert.Contains("m:v", log.ToString());
+            Assert.Contains("SupportsMtpWithAdapter", log.ToString());
+
+            var control = new StubEdge0Model();
+            ServerStartup.TryAttachSeparateMtpHead(control, skel, new ServerOptions { Model = "x" });
+            Assert.True(control.HasMtpHead, "control: without a variant the head attaches");
+
+            var claims = new StubEdge0Model { ClaimsMtpWithAdapter = true };
+            ServerStartup.TryAttachSeparateMtpHead(claims, skel, variantOptions);
+            Assert.True(claims.HasMtpHead, "control: a model that claims adapter verify keeps its head under a variant");
+        }
+        finally { Console.SetOut(oldOut); }
     }
 
     private sealed class PlainHeadModel : IModel, IMtpHeadAttachable

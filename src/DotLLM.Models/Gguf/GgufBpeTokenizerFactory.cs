@@ -66,6 +66,8 @@ public static class GgufBpeTokenizerFactory
 
         // Ripple (ricursive, #1643): HF eos_token_id = [<|im_end|> 100265, <|endoftext|> 100257]. The GGUFs declare eos = <|im_end|> (and
         // AtomicChat eot = the same id), so <|endoftext|> would never stop generation; llama.cpp's vocab loader marks both texts EOG.
+        // (EndOfGenerationTokens.Resolve now adds <|endoftext|> for every vocabulary too, #2229; this explicit list stays so the file-declared ids are
+        // complete without a vocabulary scan.)
         string archName = metadata.GetStringOrDefault("general.architecture", "");
         if (archName == "ricursive")
         {
