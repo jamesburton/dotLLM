@@ -694,7 +694,7 @@ void Exec(string line, StringBuilder o)
                 foreach (var kv2 in model.TakeStageTimes()) sums[kv2.Key] = sums.GetValueOrDefault(kv2.Key) + kv2.Value;
             }
             o.AppendLine($"vstage ctx={ctx} rows={rows}: forward {tot / reps:F1} ms (absorb {absorb / reps:F1} ms inside), stages sum {sums.Values.Sum() / reps:F1} ms");
-            foreach (var kv3 in sums.OrderByDescending(k => k.Value).Take(14)) o.AppendLine($"   {kv3.Key,-22} {kv3.Value / reps,8:F2} ms");
+            foreach (var kv3 in sums.OrderByDescending(k => k.Value)) o.AppendLine($"   {kv3.Key,-22} {kv3.Value / reps,8:F2} ms");
             break;
         }
         case "curve":   // curve <ids.i32> <prefix> <n> <rows> <stride> : Vulkan position curve (raises the all-row logits limit to <rows>)

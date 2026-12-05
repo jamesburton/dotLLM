@@ -434,9 +434,10 @@ public sealed class VulkanQwen4ExpMtpTests : IDisposable
     }
 
     /// <summary>
-    /// #2239 V3b: with d_state 128 the decode scan is the row-split arm; the verify's snapshot scan must mirror it, so a verify rolled back to row r
-    /// leaves EXACTLY the GDN state of a forward over the r + 1 accepted rows (both are row-split scans over the same inputs). The old LDS-fused twin
-    /// re-associates the 128-row sums, so the same comparison fails with it (substitution control, asserted below).
+    /// #2239 V3b: with d_state 128 the decode scan is the row-split arm; the verify's snapshot scan must mirror it, so a 5-row verify rolled back to row 3
+    /// leaves EXACTLY the GDN state of a 4-row forward over the same tokens (both row-split scans over the same inputs; the 4- and 5-row projection kernels
+    /// agree bit for bit on this fixture). The old LDS-fused twin re-associates the 128-row sums, so the same comparison fails with it (substitution control,
+    /// asserted below). Rows 1 and 2 are reported only: a 2- or 3-row forward runs other row-count-specialised projection kernels, so their inputs differ.
     /// </summary>
     [SkippableFact]
     public void RestoredGdnState_IsBitIdenticalToTheShorterForward_WhenTheSnapshotScanMirrorsDecode()
@@ -453,7 +454,7 @@ public sealed class VulkanQwen4ExpMtpTests : IDisposable
         {
             float[][] States() => Enumerable.Range(0, layers).Select(l => rig.Vk.DownloadGdnStateForTests(l)).ToArray();
             int Mismatching(float[][] a, float[][] b) => Enumerable.Range(0, layers).Count(l => !a[l].AsSpan().SequenceEqual(b[l]));
-            int[] mismatches = new int[2];
+            int[] mismatches = new int[2];   // row 3 only
             foreach (bool mirror in new[] { true, false })
             {
                 VulkanQwen4ExpTransformerModel.SnapMirrorDecode = mirror;
@@ -475,10 +476,10 @@ public sealed class VulkanQwen4ExpMtpTests : IDisposable
                     }
                     int bad = Mismatching(restored, States());
                     _out.WriteLine($"mirror={mirror} row {r}: {bad}/{layers} GDN layers differ from the shorter forward");
-                    mismatches[mirror ? 0 : 1] += bad;
+                    if (r == 3) mismatches[mirror ? 0 : 1] += bad;
                 }
             }
-            Assert.True(mismatches[0] == 0, $"with the mirrored snapshot scan {mismatches[0]} layer states differ from the shorter forward");
+            Assert.True(mismatches[0] == 0, $"with the mirrored snapshot scan {mismatches[0]} layer states (row 3) differ from the 4-row forward");
             Assert.True(mismatches[1] > 0, "the LDS-fused twin also matched bit for bit: the comparison cannot tell the arms apart (fixture not on the row-split decode arm?)");
         }
         finally { VulkanQwen4ExpTransformerModel.SnapMirrorDecode = old; }
