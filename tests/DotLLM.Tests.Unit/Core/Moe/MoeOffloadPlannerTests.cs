@@ -179,4 +179,23 @@ public sealed class MoeOffloadPlannerTests
         Assert.Equal(6, d.Tokens);
         Assert.Equal(812, d.CacheSlots);
     }
+
+    [Fact]
+    public void OverriddenRound_IsDeterministic_AndImmuneToSlowMeasuredReference()
+    {
+        // Run 9 of #2237: the override replaced only the pool timing, so a slow MEASURED reference round (here 20 ms for 4 MiB,
+        // 0.2 GB/s) made pool 0.1 GB/s look no slower than the reference and the spilled override was not refused.
+        const long Bytes = 4L << 20;
+        var legacy = new List<(double, double)>();
+        for (int i = 0; i < 5; i++) legacy.Add((Bytes / 0.1e9, i == 2 ? 20e-3 : 1e-5));
+        Assert.False(MoeOffloadPlanner.IsSpilled(legacy, Bytes));   // old pool-only substitution: fails to refuse (the bug)
+
+        var rounds = new List<(double, double)>();
+        for (int i = 0; i < 5; i++) rounds.Add(MoeOffloadPlanner.OverriddenRound(Bytes, 0.1e9));
+        Assert.True(MoeOffloadPlanner.IsSpilled(rounds, Bytes));    // new: refused on every round, whatever was measured
+
+        var resident = new List<(double, double)>();
+        for (int i = 0; i < 5; i++) resident.Add(MoeOffloadPlanner.OverriddenRound(Bytes, 1e12));
+        Assert.False(MoeOffloadPlanner.IsSpilled(resident, Bytes));
+    }
 }

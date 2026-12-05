@@ -585,8 +585,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
                 {
                     double poolSeconds = Time(() => { foreach (var (ptr, len) in samples) CopyDtoD(dst, ptr, len); });
                     double refSeconds = Time(() => { foreach (var (_, len) in samples) CopyDtoD(dst, probe, len); });
-                    if (bwOverride is not null) poolSeconds = total / Math.Max(bwOverride(), 1.0);
-                    rounds.Add((poolSeconds, refSeconds));
+                    rounds.Add(bwOverride is not null ? MoeOffloadPlanner.OverriddenRound(total, bwOverride()) : (poolSeconds, refSeconds));
                 }
                 if (!MoeOffloadPlanner.IsSpilled(rounds, total)) return null;
                 double bestPool = rounds.Min(x => x.PoolSeconds), bestRef = rounds.Min(x => x.RefSeconds);

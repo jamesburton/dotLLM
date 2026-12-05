@@ -162,6 +162,20 @@ public static class MoeOffloadPlanner
         return true;
     }
 
+    /// <summary>Reference bandwidth (bytes/s) substituted for the measured one when a test overrides the cache bandwidth (#2235).</summary>
+    public const double OverrideReferenceBandwidth = 100e9;
+
+    /// <summary>
+    /// One spill-probe round with the cache bandwidth overridden (test hook). BOTH timings are synthesised from bandwidths, so the
+    /// decision is a pure function of <paramref name="cacheBytesPerSecond"/>: a measured reference hiccup (a WDDM preemption
+    /// making the small resident read slow on a round) can no longer flip it (#2235 run 9).
+    /// </summary>
+    /// <param name="bytes">Bytes read per timed pass.</param>
+    /// <param name="cacheBytesPerSecond">Substituted cache bandwidth.</param>
+    /// <returns>Pool and reference seconds for the round.</returns>
+    public static (double PoolSeconds, double RefSeconds) OverriddenRound(long bytes, double cacheBytesPerSecond)
+        => (bytes / Math.Max(cacheBytesPerSecond, 1.0), bytes / OverrideReferenceBandwidth);
+
     /// <summary>
     /// Whether the spill probe can be skipped (#2235): the probed allocations are a small fraction of the VRAM still free after
     /// they were made, so WDDM had no reason to put any of them in shared memory.
