@@ -939,6 +939,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>Test hook (#885): decode MoE layers that used the fused scatter + shared-gate add kernel.</summary>
     internal long CombineFusedLayers => _core.Q4CombineFusedLayers;
 
+    /// <summary>Test hook (#2239 D1): decode MoE layers whose routed Q5_K down ran on the F32-activation kernel (router weight folded in).</summary>
+    internal long Q5KDownF32InLayers => _core.Q5KDownF32InLayers;
+
     /// <summary>Diagnostic (#885): fused weighted scatter + shared-expert gated add on decode.</summary>
     public static bool CombineFused
     {
@@ -1038,27 +1041,35 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         }
         // fast path + inject: quantize xn once, then record the down GEMV and the (latency-bound, 4-row) inject GEMV with no barrier between them
         bool q8 = fast && tokens == 1 && w.DownQt == QuantizationType.Q8_0 && w.UpQt == QuantizationType.Q8_0;
-        bool xqReady = q8 && _core.Q4PrepareQ8Row(cmd, _xn, row);
-        // #2239: 2..8 rows quantize xn ONCE for both the down and the inject GEMV (each used to quantize the same rows again behind
-        // two extra barriers); 1 row: the inject reuses the row the down's wide GEMV reads. Same Q8_1 bytes and kernels, so bit-identical.
-        bool injectQ8 = fast && inject && w.InjectQt == QuantizationType.Q8_0;
-        // Disjoint from normInject: the shared quantize serves 2..8 rows (SmallRowQ8), the fused norm+inject >= GrNormInjectMinRows (17); !normInject
-        // keeps them disjoint even if DOTLLM_VK_Q4E_GR_NORM_INJECT_MIN is lowered into the small-row range. 9..16 rows take neither.
-        bool xqMulti = !q8 && fast && GrShareQuant && !normInject && tokens >= 2 && w.DownQt == QuantizationType.Q8_0 && (!inject || injectQ8)
-            && _core.Q4PrepareQ8Rows(cmd, _xn, row, tokens);
-        if (xqMulti || (injectQ8 && xqReady && GrShareQuant)) GrSharedQuantReads++;
-        if (GrSplitStages && (xqReady || xqMulti)) _core.Q4Stage("gr.down_quant");   // diagnostics only (#2239): attribute the quantize phase
-        if (!(xqReady && _core.Q4RecordQ8Wide(cmd, kSplit: true, w.Down, _low, _lowRank, row)))
-            _core.Q4RecordMatmul(cmd, w.Down, w.DownQt, _xn, _low, outputDim: _lowRank, inputDim: row, seqLen: tokens, xqReady: xqReady || xqMulti);
-        if (GrSplitStages && fast && inject && !normInject)
+        // #2239 D2: at one row the down and the inject are ONE F32-activation GEMV over both Q8_0 tensors (llama.cpp's m = 260 on the merged
+        // hc_*_down_inject), with no Q8_1 quantise of xn; the up below quantizes its own input.
+        bool pair = q8 && inject && !PerturbSkipInject && !normInject && GrDownInjectPairEnabled && w.Inject is not null && w.InjectQt == QuantizationType.Q8_0
+                    && (row % 32) == 0 && _core.Q4RecordGrDownInjectPair(cmd, w.Down, w.Inject, _xn, _low, _gains, _lowRank, S, row);
+        if (pair) GrDownInjectPairReads++;
+        else
         {
-            // diagnostics only (#2239): the inject GEMV behind its own barrier, so the stage profile separates it from the down GEMV
-            KernelSupport.ComputeTransferFullBarrier(cmd);
-            _core.Q4Stage("gr.down_main");
+            bool xqReady = q8 && _core.Q4PrepareQ8Row(cmd, _xn, row);
+            // #2239: 2..8 rows quantize xn ONCE for both the down and the inject GEMV (each used to quantize the same rows again behind
+            // two extra barriers); 1 row: the inject reuses the row the down's wide GEMV reads. Same Q8_1 bytes and kernels, so bit-identical.
+            bool injectQ8 = fast && inject && w.InjectQt == QuantizationType.Q8_0;
+            // Disjoint from normInject: the shared quantize serves 2..8 rows (SmallRowQ8), the fused norm+inject >= GrNormInjectMinRows (17); !normInject
+            // keeps them disjoint even if DOTLLM_VK_Q4E_GR_NORM_INJECT_MIN is lowered into the small-row range. 9..16 rows take neither.
+            bool xqMulti = !q8 && fast && GrShareQuant && !normInject && tokens >= 2 && w.DownQt == QuantizationType.Q8_0 && (!inject || injectQ8)
+                && _core.Q4PrepareQ8Rows(cmd, _xn, row, tokens);
+            if (xqMulti || (injectQ8 && xqReady && GrShareQuant)) GrSharedQuantReads++;
+            if (GrSplitStages && (xqReady || xqMulti)) _core.Q4Stage("gr.down_quant");   // diagnostics only (#2239): attribute the quantize phase
+            if (!(xqReady && _core.Q4RecordQ8Wide(cmd, kSplit: true, w.Down, _low, _lowRank, row)))
+                _core.Q4RecordMatmul(cmd, w.Down, w.DownQt, _xn, _low, outputDim: _lowRank, inputDim: row, seqLen: tokens, xqReady: xqReady || xqMulti);
+            if (GrSplitStages && fast && inject && !normInject)
+            {
+                // diagnostics only (#2239): the inject GEMV behind its own barrier, so the stage profile separates it from the down GEMV
+                KernelSupport.ComputeTransferFullBarrier(cmd);
+                _core.Q4Stage("gr.down_main");
+            }
+            // Inject GEMV: skipped when the fused norm already applied it (>= GrNormInjectMinRows, prefill-B); otherwise it reads the shared Q8_1 rows when xqMulti / xqReady quantized them.
+            if (fast && inject && !PerturbSkipInject && !normInject) _core.Q4RecordMatmul(cmd, w.Inject!, w.InjectQt, _xn, _gains, outputDim: S, inputDim: row, seqLen: tokens,
+                xqReady: injectQ8 && (xqMulti || (xqReady && GrShareQuant)));
         }
-        // Inject GEMV: skipped when the fused norm already applied it (>= GrNormInjectMinRows, prefill-B); otherwise it reads the shared Q8_1 rows when xqMulti / xqReady quantized them.
-        if (fast && inject && !PerturbSkipInject && !normInject) _core.Q4RecordMatmul(cmd, w.Inject!, w.InjectQt, _xn, _gains, outputDim: S, inputDim: row, seqLen: tokens,
-            xqReady: injectQ8 && (xqMulti || (xqReady && GrShareQuant)));
         KernelSupport.ComputeTransferFullBarrier(cmd);
         _core.Q4Stage("gr.down");
         _gr.RecordActivateLowRank(cmd, _low, tokens * _lowRank, S);
@@ -1082,6 +1093,15 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _core.Q4Stage("gr.inject_gains");
         }
     }
+
+    /// <summary>
+    /// #2239 D2: one-row gated-residual reads run the low-rank down and the inject projection as ONE F32-activation Q8_0 GEMV (no Q8_1 quantise of xn).
+    /// On by default; <c>DOTLLM_VK_Q4E_GR_DOWN_INJECT_PAIR=0</c> at startup or setting this per call (A/B) restores the quantise + two GEMVs.
+    /// </summary>
+    public static bool GrDownInjectPairEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_GR_DOWN_INJECT_PAIR") != "0";
+
+    /// <summary>Test hook (#2239 D2): gated-residual reads recorded on the paired down + inject GEMV.</summary>
+    internal long GrDownInjectPairReads { get; private set; }
 
     /// <summary>
     /// Gated-residual reads fold the residual copy into an out-of-place group norm and overlap the inject projection with the low-rank
