@@ -172,6 +172,42 @@ public sealed class CudaQwen35MoeOffloadTests : IDisposable
         }
     }
 
+    /// <summary>Isolation of a streaming divergence: bank layout x CPU layer count, streaming forced on; prefill and decode rows reported apart.</summary>
+    [SkippableTheory]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllQ8, 1)]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllQ8, int.MaxValue)]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllKQuant, 1)]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllKQuant, int.MaxValue)]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.Mixed, 1)]
+    public void Streaming_Isolation_ByLayoutAndLayerCount(Qwen35MoeOffloadGguf.BankLayout layout, int cpuLayers)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        bool saved = CudaTransformerModelStreamSwitch.Get();
+        CudaTransformerModelStreamSwitch.Set(true);
+        CudaMoeExpertStream.TestWaveExperts = 2;
+        CudaMoeExpertStream.TestSplit = experts => experts / 2;
+        try
+        {
+            string path = Fixture($"iso-{layout}.gguf", () => Qwen35MoeOffloadGguf.Build(bankLayout: layout));
+            var cpu = LoadCpu(path, out var cfg);
+            int V = cfg.VocabSize, T = 37;
+            var ids = Ids(T, V, seed: 11);
+            var resident = RunCuda(LoadCuda(path, ptx, null), ids, 4, V);
+            var leg = LoadCuda(path, ptx, new MoeOffloadOptions { CpuMoeLayers = cpuLayers, CpuThreads = 4 });
+            var off = RunCuda(leg, ids, 4, V);
+            double pre = 0, dec = 0;
+            for (int r = 0; r < off.Count; r++) { double e = RelL2(resident[r], off[r]); if (r < T) pre = Math.Max(pre, e); else dec = Math.Max(dec, e); }
+            _out.WriteLine($"{layout}, CPU layers {cpuLayers}: prefill rows vs resident relL2 {pre:E3}, decode rows {dec:E3}; streamed {leg.CpuMoeExpertsStreamed}, computed {leg.CpuMoeExpertsComputed}");
+            Assert.True(pre < VsResidentRelL2 && dec < VsResidentRelL2, $"{layout}/{cpuLayers}: prefill {pre:E3}, decode {dec:E3}");
+        }
+        finally
+        {
+            CudaTransformerModelStreamSwitch.Set(saved);
+            CudaMoeExpertStream.TestWaveExperts = null;
+            CudaMoeExpertStream.TestSplit = null;
+        }
+    }
+
     /// <summary>
     /// Streaming counts experts of EVERY bank layout (#2244 review S7): with all four layers on the CPU there are two layouts (Q8_0 on layer 0, Q4_K / Q5_K on 1-3), and the
     /// forced half split sends E/2 experts of each layer to the GPU. Counting only the last-selected ring would report 3 layers' worth instead of 4.
@@ -192,8 +228,8 @@ public sealed class CudaQwen35MoeOffloadTests : IDisposable
             int V = cuda.Config.VocabSize, T = 48;
             using (cuda.Forward(Ids(T, V, seed: 5), Enumerable.Range(0, T).ToArray(), -1, kv)) { }
             _out.WriteLine($"streamed {cuda.CpuMoeExpertsStreamed}, computed {cuda.CpuMoeExpertsComputed}");
-            // 4 CPU layers x (8 experts / 2 sent to the GPU); every expert is active at 48 tokens x top-2 of 8 on these weights.
-            Assert.Equal(4 * (Qwen35MoeOffloadGguf.Experts / 2), cuda.CpuMoeExpertsStreamed);
+            // 4 CPU layers x (8 experts / 2 sent to the GPU) x 3 banks (the counter counts bank copies: gate, up, down); the last-ring-only count would be 36. Every expert is active at 48 tokens x top-2 of 8 on these weights.
+            Assert.Equal(4 * (Qwen35MoeOffloadGguf.Experts / 2) * 3, cuda.CpuMoeExpertsStreamed);
         }
         finally
         {
