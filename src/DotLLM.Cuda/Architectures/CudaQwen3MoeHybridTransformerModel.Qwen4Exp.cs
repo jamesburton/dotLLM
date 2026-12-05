@@ -54,6 +54,18 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// <summary>Test seam, see <see cref="Q4Mutant"/>.</summary>
     internal Q4Mutant Q4Mutation { get; set; }
 
+    /// <summary>
+    /// Evaluation seam (precision rule 1: "evaluate formats below FP16"): in the compact arm, round-trips every per-chunk projection scratch buffer through
+    /// q8_0 (32-element blocks along each row, F16 absmax scale, int8 values) right after it is written, so a test can measure what 8-bit storage of that
+    /// scratch would cost in accuracy before anything is built for it. Off in production.
+    /// </summary>
+    internal bool Q4FakeQ8Scratch { get; set; }
+
+    private void Q4FakeQ8(nint buf, int rows, int rowLen)
+    {
+        if (Q4FakeQ8Scratch && !_q4!.Reference) _kernels.LaunchQ4eFakeQ8F16(buf, rows, rowLen, _stream.Handle);
+    }
+
     /// <summary>True when this instance is a <c>qwen4exp</c> trunk.</summary>
     internal bool IsQwen4Exp => _q4 is not null;
 
@@ -394,14 +406,18 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         int S = q4.Streams, H = Config.HiddenSize;
         bool reference = q4.Reference, h = !reference;   // compact: the scratch is F16 and the GEMMs read / write it in place
         _kernels.LaunchQ4eGroupRmsNorm(reference, residual, gr.Norm, q4.Xn, rows * S, S, H, Config.NormEpsilon, streamH);
+        Q4FakeQ8(q4.Xn, rows * S, H);
         Q4Gemm(gr.Down, gr.DownQt, q4.Xn, h, q4.Low, h, gr.DownOut, gr.DownIn, rows);
         _kernels.LaunchQ4eActivateLowRank(reference, q4.Low, (long)rows * gr.DownOut, S, streamH);
+        Q4FakeQ8(q4.Low, rows, gr.DownOut);
         Q4Gemm(gr.Up, gr.UpQt, q4.Low, h, q4.Mix, h, gr.UpOut, gr.UpIn, rows);
+        Q4FakeQ8(q4.Mix, rows * S, H);
         _kernels.LaunchQ4eMixAndMean(reference, q4.Mix, q4.Xn, _state.NormOutput, rows, S, H, streamH);
         if (wantInject && gr.Inject != 0)
         {
             Q4Gemm(gr.Inject, gr.InjectQt, q4.Xn, h, q4.Gains, h, gr.InjectOut, gr.InjectIn, rows);
             _kernels.LaunchQ4eInjectGains(reference, q4.Gains, (long)rows * S, S, streamH);
+            Q4FakeQ8(q4.Gains, rows, S);
         }
     }
 
@@ -538,11 +554,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         bool compact = !q4.Reference;   // compact: the indexer q / k rows are F16 (the projection writes them in place)
         Q4Gemm(ix.QProj, ix.QQt, normOut, false, q4.Iq, compact, ix.QOut, ix.QIn, tc);
         Q4Gemm(ix.KProj, ix.KQt, normOut, false, q4.Ik, compact, ix.KOut, ix.KIn, tc);
+        Q4FakeQ8(q4.Ik, tc, idxDim);
 
         _kernels.LaunchRmsNormF32(q, attn.QNormDevice, q, d, eps, tc * nH, streamH);
         _kernels.LaunchRmsNormF32(k, attn.KNormDevice, k, d, eps, tc * nKv, streamH);
         _kernels.LaunchRoPEF32(q, k, _state.PositionsDevice, tc, nH, nKv, d, _ropeDim, _ropeTheta, 1, streamH);
-        if (compact) _kernels.LaunchQ4eIdxQPrepF16(q4.Iq, ix.QNorm, _state.PositionsDevice, tc, idxHeads, idxDim, eps, _ropeDim, _ropeTheta, streamH);
+        if (compact)
+        {
+            _kernels.LaunchQ4eIdxQPrepF16(q4.Iq, ix.QNorm, _state.PositionsDevice, tc, idxHeads, idxDim, eps, _ropeDim, _ropeTheta, streamH);
+            Q4FakeQ8(q4.Iq, tc * idxHeads, idxDim);
+        }
         else
         {
             _kernels.LaunchRmsNormF32(q4.Iq, ix.QNorm, q4.Iq, idxDim, eps, tc * idxHeads, streamH);

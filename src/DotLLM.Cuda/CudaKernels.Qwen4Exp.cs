@@ -16,7 +16,7 @@ public sealed unsafe partial class CudaKernels
     private CudaModule? _q4eModule;
     private nint _q4eBroadcastF32, _q4eBroadcastBf16, _q4eGroupNormF32, _q4eGroupNormBf16, _q4eWriteF32, _q4eWriteBf16;
     private nint _q4eResToF32F32, _q4eResToF32Bf16, _q4eResFromF32F32, _q4eResFromF32Bf16;
-    private nint _q4eActivateF32, _q4eActivateF16, _q4eMixAndMeanF32, _q4eMixAndMeanF16, _q4eInjectF32, _q4eInjectF16, _q4eIdxQPrepF16;
+    private nint _q4eActivateF32, _q4eActivateF16, _q4eMixAndMeanF32, _q4eMixAndMeanF16, _q4eInjectF32, _q4eInjectF16, _q4eIdxQPrepF16, _q4eFakeQ8F16;
     private nint _q4eIdxPoolF32, _q4eIdxPoolF16, _q4eIdxTailF32, _q4eIdxTailF16, _q4eIdxScoreF32, _q4eIdxScoreF16, _q4eSelectF32, _q4eSelectF16;
     private nint _q4eQsaAttention, _q4eSplitQGate;
 
@@ -48,6 +48,7 @@ public sealed unsafe partial class CudaKernels
         _q4eInjectF32 = m.GetFunction("q4e_inject_gains_f32");
         _q4eInjectF16 = m.GetFunction("q4e_inject_gains_f16");
         _q4eIdxQPrepF16 = m.GetFunction("q4e_idx_qprep_f16");
+        _q4eFakeQ8F16 = m.GetFunction("q4e_fake_q8_f16");
         _q4eIdxPoolF32 = m.GetFunction("q4e_idx_pool_f32");
         _q4eIdxPoolF16 = m.GetFunction("q4e_idx_pool_f16");
         _q4eIdxTailF32 = m.GetFunction("q4e_idx_tail_f32");
@@ -129,6 +130,15 @@ public sealed unsafe partial class CudaKernels
         nint a0 = iq, a1 = gamma, a2 = positions; int a3 = heads, a4 = dim; float a5 = eps; int a6 = ropeDim; float a7 = theta;
         void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7 };
         CudaDriverApi.cuLaunchKernel(_q4eIdxQPrepF16, (uint)(tokens * heads), 1, 1, BlockSize, 1, 1, (uint)((dim + 32) * sizeof(float)), stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>Evaluation arm only: round-trips the F16 rows <c>[rows, rowLen]</c> through q8_0 in place (32-element blocks along each row, F16 scale).</summary>
+    public void LaunchQ4eFakeQ8F16(nint x, int rows, int rowLen, nint stream)
+    {
+        long blocks = (long)rows * ((rowLen + 31) / 32);
+        nint a0 = x; int a1 = rows, a2 = rowLen;
+        void** args = stackalloc void*[] { &a0, &a1, &a2 };
+        CudaDriverApi.cuLaunchKernel(_q4eFakeQ8F16, (uint)((blocks + 7) / 8), 1, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
     /// <summary>Widens <paramref name="n"/> residual elements to F32 (the PLE layer's host round trip, test readback).</summary>

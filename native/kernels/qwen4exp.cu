@@ -203,6 +203,26 @@ Q4E_SCRATCH_KERNELS(f16, __half)
 extern "C" __global__ void __launch_bounds__(256) q4e_idx_qprep_f16(__half* iq, const float* gamma, const int* positions, int heads, int d, float eps, int ropeDim, float theta)
 { q4e_idx_qprep_impl<__half>(iq, gamma, positions, heads, d, eps, ropeDim, theta); }
 
+// Evaluation arm only (CudaQwen3MoeHybridTransformerModel.Q4FakeQ8Scratch): round-trips [rows, rowLen] F16 values through q8_0 in place. One warp per
+// 32-element block along a row (the last block of a row may be short): F16 absmax / 127 scale, int8 round to nearest, dequantized back to F16.
+extern "C" __global__ void __launch_bounds__(256) q4e_fake_q8_f16(__half* x, int rows, int rowLen)
+{
+    const int lane = threadIdx.x & 31;
+    const int blocksPerRow = (rowLen + 31) / 32;
+    const long long blk = (long long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (blk >= (long long)rows * blocksPerRow) return;
+    const long long r = blk / blocksPerRow;
+    const int c = (int)(blk - r * blocksPerRow) * 32 + lane;
+    const bool on = c < rowLen;
+    const size_t i = (size_t)r * rowLen + c;
+    const float v = on ? __half2float(x[i]) : 0.0f;
+    float amax = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = __half2float(__float2half_rn(amax / 127.0f));
+    const float q = d > 0.0f ? fminf(fmaxf(rintf(v / d), -127.0f), 127.0f) : 0.0f;
+    if (on) x[i] = __float2half_rn(q * d);
+}
+
 // ───────────────────────────── QSA indexer ─────────────────────────────
 
 // Pools every block that completes inside this chunk. Token p of the sequence is read from `tail` (positions [b0*bs, first), b0 = first / bs)

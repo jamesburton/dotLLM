@@ -95,10 +95,17 @@ internal static class Q4eCudaEnv
 [Collection(CudaCollection.Name)]
 public sealed class CudaQwen4ExpParityTests
 {
-    // Provisional (unmeasured): Reference differs from the CPU oracle by F16 K/V storage, F16 GEMM staging of quantized weights and summation order only.
+    // Reference differs from the CPU oracle by F16 K/V storage, F16 GEMM staging and summation order only. RTX 3060 (2026-12-05, f406f268e): F32 fixtures
+    // relL2 <= 3.3e-5, KL <= 1e-9 (prefill and decode).
     private const double RefRelL2 = 5e-3, RefKl = 5e-4;
-    // Compact adds BF16 residual rounding (2^-9 per layer write) and F16 indexer scores.
+    // Quantized weights add the activation quantization of the CUDA paths (Q8_1 MMQ input at T == 1, F16 dequant + HGEMM above), which the CPU oracle's
+    // own activation quantization does not reproduce. Measured (same run): relL2 1.19e-2 .. 1.89e-2, KL 1.8e-4 .. 3.0e-4 over four quantized fixtures
+    // (the 5e-3 provisional bound failed them all). Bounds: ~2.5x relL2 and ~7x KL headroom; the Vulkan suite's quantized bounds are 0.08 / 0.02.
+    private const double RefQuantRelL2 = 5e-2, RefQuantKl = 2e-3;
+    // Compact adds BF16 residual rounding (2^-9 per layer write), F16 indexer state and F16 projection scratch. Measured on F32 fixtures (same run):
+    // relL2 <= 2.0e-2, KL <= 3.7e-4.
     private const double CompactRelL2 = 5e-2, CompactKl = 5e-3;
+    private const double CompactQuantRelL2 = 8e-2, CompactQuantKl = 1e-2;
     private readonly ITestOutputHelper _out;
     public CudaQwen4ExpParityTests(ITestOutputHelper output) => _out = output;
 
@@ -111,7 +118,27 @@ public sealed class CudaQwen4ExpParityTests
         ["kq256-kquant", 4],
         ["inter640-q4k-q51", 8],
         ["inter640-hc-bf16", 20],
+        // #2229: the Qwen4-35B-A3B structure at test width (16 heads over 2 KV heads of 256, 16 GDN key heads over 32 value heads, rope 64, indexer 4 x 128).
+        ["q35b-shaped-f32", 21],
+        // The released UD-Q4_K_M mix (#2184 prep): Q8_0 gated-residual down / up / inject and projections, IQ4_XS gate+up and Q5_K down experts, Q5_K
+        // embedding (the row-dequant lookup path), BF16 indexer. Q8_0 HC weights run the Q8_0 decode path on F16 scratch.
+        ["ud-q4km-mix", RealMixVariant],
     ];
+
+    /// <summary>Fixture id (outside the Vulkan suite's table) of the released UD-Q4_K_M weight mix.</summary>
+    internal const int RealMixVariant = 100;
+
+    /// <summary>The Vulkan suite's fixtures plus <see cref="RealMixVariant"/>.</summary>
+    internal static byte[] Build(int variant) => variant == RealMixVariant
+        ? Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.KQuant256 with { MoeInter = 512 }, new Q4eQuant
+        {
+            ExpertGateUp = QuantizationType.IQ4_XS, ExpertDown = QuantizationType.Q5_K, Proj = QuantizationType.Q8_0,
+            HcDown = QuantizationType.Q8_0, HcUp = QuantizationType.Q8_0, Embed = QuantizationType.Q5_K,
+            Table = QuantizationType.F16, Indexer = QuantizationType.BF16,
+        })
+        : VulkanQwen4ExpParityTests.Build(variant);
+
+    private static bool IsQuantised(int variant) => variant == RealMixVariant || VulkanQwen4ExpParityTests.IsQuantised(variant);
 
     private static (double RelL2, double Kl) Worst(Q4eCudaRig rig, ITensor cpu, ITensor cuda, int rows)
     {
@@ -133,15 +160,16 @@ public sealed class CudaQwen4ExpParityTests
         Q4eCudaEnv.SkipUnlessReady(out string ptx);
         foreach (var precision in new[] { CudaQwen4ExpPrecision.Reference, CudaQwen4ExpPrecision.Compact })
         {
-            using var rig = new Q4eCudaRig(VulkanQwen4ExpParityTests.Build(variant));
+            using var rig = new Q4eCudaRig(Build(variant));
             using var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, precision, out var cg);
             using var _ = cg;
             var kv = cuda.CreateKvCache(rig.Config.MaxSequenceLength);
             int V = rig.Config.VocabSize, T = 37;
             var ids = VulkanQwen4ExpParityTests.Ids(T, V, seed: 11);
             var pos = Enumerable.Range(0, T).ToArray();
-            double relBound = precision == CudaQwen4ExpPrecision.Reference ? RefRelL2 : CompactRelL2;
-            double klBound = precision == CudaQwen4ExpPrecision.Reference ? RefKl : CompactKl;
+            bool quant = IsQuantised(variant), reference = precision == CudaQwen4ExpPrecision.Reference;
+            double relBound = reference ? (quant ? RefQuantRelL2 : RefRelL2) : (quant ? CompactQuantRelL2 : CompactRelL2);
+            double klBound = reference ? (quant ? RefQuantKl : RefKl) : (quant ? CompactQuantKl : CompactKl);
 
             using (var c = rig.Cpu.Forward(ids, pos, -1))
             using (var g = cuda.Forward(ids, pos, -1, kv))
@@ -167,14 +195,19 @@ public sealed class CudaQwen4ExpParityTests
     // attention layers is observable (one QSA layer, the default 4-layer fixture, hides all of them).
     private static Q4eGeometry SparseGeometry => Qwen4ExpRandomGguf.Tiny with { Budget = 16, Context = 256, Layers = 8 };
 
-    /// <summary>Beyond the budget the indexer selects blocks: CUDA follows the CPU's SPARSE forward, which differs from the dense forward (the control that proves selection is active).</summary>
-    [SkippableFact]
-    public void SparseQsa_MatchesCpuSparse_AndNotDense()
+    /// <summary>
+    /// Beyond the budget the indexer selects blocks: CUDA follows the CPU's SPARSE forward, which differs from the dense forward (the control that proves selection
+    /// is active). Both arms: the compact one is the only coverage of its F16 indexer query prep (<c>q4e_idx_qprep_f16</c>) and F16 key rows.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(CudaQwen4ExpPrecision.Reference)]
+    [InlineData(CudaQwen4ExpPrecision.Compact)]
+    public void SparseQsa_MatchesCpuSparse_AndNotDense(CudaQwen4ExpPrecision precision)
     {
         Q4eCudaEnv.SkipUnlessReady(out string ptx);
         byte[] gguf = Qwen4ExpRandomGguf.Build(SparseGeometry, Q4eQuant.F32);
         using var rig = new Q4eCudaRig(gguf);
-        using var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Reference, out var cg);
+        using var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, precision, out var cg);
         using var _ = cg;
         int V = rig.Config.VocabSize, T = 90;
         var ids = VulkanQwen4ExpParityTests.Ids(T, V, seed: 5);
@@ -200,9 +233,10 @@ public sealed class CudaQwen4ExpParityTests
             sparseRel = Math.Max(sparseRel, VulkanQwen4ExpParityTests.Compare(Q4eCudaRig.Row(sparseCpu, r), Q4eCudaRig.Row(g, r)).RelL2);
             if (r >= 30) denseRel = Math.Max(denseRel, VulkanQwen4ExpParityTests.Compare(Q4eCudaRig.Row(denseCpu, r), Q4eCudaRig.Row(g, r)).RelL2);
         }
-        _out.WriteLine($"CUDA vs CPU sparse worst relL2 {sparseRel:E3}; CUDA vs CPU dense (rows >= 30) {denseRel:E3}");
-        Assert.True(sparseRel < RefRelL2, $"CUDA sparse QSA diverges from the CPU sparse forward: {sparseRel:E3}");
-        Assert.True(denseRel > 10 * RefRelL2, "CUDA agrees with the DENSE forward: selection is not active on CUDA");
+        _out.WriteLine($"[{precision}] CUDA vs CPU sparse worst relL2 {sparseRel:E3}; CUDA vs CPU dense (rows >= 30) {denseRel:E3}");
+        double bound = precision == CudaQwen4ExpPrecision.Reference ? RefRelL2 : CompactRelL2;
+        Assert.True(sparseRel < bound, $"[{precision}] CUDA sparse QSA diverges from the CPU sparse forward: {sparseRel:E3} (bound {bound:E1})");
+        Assert.True(denseRel > 2 * bound && denseRel > 2 * sparseRel, $"[{precision}] CUDA is as close to the DENSE forward ({denseRel:E3}) as to the sparse one: selection is not active on CUDA");
     }
 
     /// <summary>Below the budget the selection set is every block: sparse == dense (CPU dense with a huge budget vs CUDA with the default).</summary>
@@ -411,6 +445,54 @@ public sealed class CudaQwen4ExpParityTests
         var q4 = cuda.Q4!;
         _out.WriteLine($"compute (scratch+state+GDN) {cuda.ComputeMemoryBytes:N0} B; q4 scratch {q4.ScratchBytes:N0} B; indexer state {q4.IndexerStateBytes:N0} B; checkpoint {cuda.RecurrentStateCheckpointBytes:N0} B");
         Assert.True(q4.ScratchBytes > 0 && q4.IndexerStateBytes > 0);
+    }
+
+    /// <summary>
+    /// Precision rule 1 "evaluate formats below FP16": the compact arm with its per-chunk projection scratch round-tripped through q8_0
+    /// (<c>Q4FakeQ8Scratch</c>) against the plain F16 scratch, both measured against the CPU oracle (prefill rows and 4 decode steps; the sparse geometry so
+    /// the indexer q rows reach the scores). Reported for the PR's precision table; the only assertion is that the seam is live (the q8 arm differs).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("tiny-f32", 0)]
+    [InlineData("kq256-kquant", 4)]
+    [InlineData("inter640-q4k-q51", 8)]
+    [InlineData("ud-q4km-mix", RealMixVariant)]
+    [InlineData("sparse-f32", -1)]
+    public void FakeQ8Scratch_AccuracyIsReported(string name, int variant)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Q4eCudaRig(variant < 0 ? Qwen4ExpRandomGguf.Build(SparseGeometry, Q4eQuant.F32) : Build(variant));
+        int V = rig.Config.VocabSize, T = variant < 0 ? 48 : 37;
+        var ids = VulkanQwen4ExpParityTests.Ids(T, V, seed: 11);
+        var pos = Enumerable.Range(0, T).ToArray();
+        using var cpuPrefill = rig.Cpu.Forward(ids, pos, -1);
+        var cpuDecode = new List<float[]>();
+        for (int step = 0; step < 4; step++)
+            using (var c = rig.Cpu.Forward([(step * 5 + 1) % V], [T + step], -1)) cpuDecode.Add(Q4eCudaRig.Row(c, 0));
+        float[]? f16Last = null;
+        double maxArmDiff = 0;
+        foreach (bool q8 in new[] { false, true })
+        {
+            using var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Compact, out var cg);
+            using var _ = cg;
+            cuda.Q4FakeQ8Scratch = q8;
+            var kv = cuda.CreateKvCache(rig.Config.MaxSequenceLength);
+            double rel, kl;
+            float[] last;
+            using (var g = cuda.Forward(ids, pos, -1, kv)) { (rel, kl) = Worst(rig, cpuPrefill, g, T); last = Q4eCudaRig.Row(g, T - 1); }
+            double dRel = 0, dKl = 0;
+            for (int step = 0; step < 4; step++)
+            {
+                using var g = cuda.Forward([(step * 5 + 1) % V], [T + step], -1, kv);
+                var (r1, k1, _) = VulkanQwen4ExpParityTests.Compare(cpuDecode[step], Q4eCudaRig.Row(g, 0));
+                dRel = Math.Max(dRel, r1); dKl = Math.Max(dKl, k1);
+            }
+            _out.WriteLine($"{name} [compact, scratch {(q8 ? "q8_0 round-trip" : "F16")}] prefill worst relL2 {rel:E3} KL {kl:E3}; decode worst relL2 {dRel:E3} KL {dKl:E3}");
+            if (f16Last is null) f16Last = last;
+            else for (int i = 0; i < last.Length; i++) maxArmDiff = Math.Max(maxArmDiff, Math.Abs(last[i] - f16Last[i]));
+        }
+        _out.WriteLine($"{name}: max |q8 - f16| on the last prefill row {maxArmDiff:E3}");
+        Assert.True(maxArmDiff > 0, "the q8_0 round-trip changed nothing: the evaluation seam is not live");
     }
 
     /// <summary>

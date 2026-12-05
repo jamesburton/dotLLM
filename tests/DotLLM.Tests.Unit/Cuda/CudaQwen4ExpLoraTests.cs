@@ -386,7 +386,11 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         var cpu = Cpu("base.gguf"); var gpu = Gpu(ptx, "base.gguf");
         gpu.LoraMutation = mutant;
         gpu.LoraTmpBf16Override = false;
-        var adapter = Adapter("mut", Sites(cpu.Config, seed: 3));
+        // WrongExpert only moves the expert deltas, which are a few percent of the all-site effect (RTX 3060, 2026-12-05: 3.95e-2 of 2.05, so the
+        // mutant survived the 10% bar): its adapter carries the expert sites alone, so the effect being compared against is the expert effect.
+        var adapter = mutant == CudaMoeLoraHook.Mutant.WrongExpert
+            ? Adapter("mut-experts", Sites(cpu.Config, seed: 3, keep: (_, proj) => proj.StartsWith("mlp.experts.", StringComparison.Ordinal)))
+            : Adapter("mut", Sites(cpu.Config, seed: 3));
         int T = 24; int[] ids = Ids.AsSpan(0, T).ToArray();
         float[] cpuBase = CpuRun(cpu, ids, null), cpuAd = CpuRun(cpu, ids, adapter), gpuAd = GpuRun(gpu, ids, adapter);
         float effect = MaxDiff(cpuBase, cpuAd), diff = MaxDiff(cpuAd, gpuAd);
