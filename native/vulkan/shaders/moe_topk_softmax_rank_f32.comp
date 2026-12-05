@@ -1,0 +1,77 @@
+#version 450
+// MoE router top-k softmax, barrier-light "rank" formulation (#2239 V7). Same contract and same selection semantics as
+// moe_topk_softmax_f32.comp (full softmax over all experts, top-k, lower index wins ties, optional renormalisation of the k weights),
+// but without the k rounds of tree argmax (~k * 8 workgroup barriers):
+//   * every thread reads the whole row from shared memory (a broadcast read, conflict free) to get the max and the sum,
+//   * expert e's rank = #{j : p[j] > p[e] || (p[j] == p[e] && j < e)}; rank < k selects it and rank IS its slot (descending order,
+//     identical to the sequential argmax order),
+//   * thread 0 renormalises the k picked weights in slot order (the same summation order as the old kernel).
+// Dispatch: local_size_x = 256, groupCount.x = seqLen. numExperts <= 512 (two experts per thread above 256).
+
+#define MAX_EXPERTS 512u
+#define WG_SIZE     256u
+#define MAX_K       16u
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufLogits  { float logits[];  };
+layout(set = 0, binding = 1, std430) writeonly buffer BufIdx     { int   indices[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufWeights { float weights[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint seqLen;
+    uint numExperts;
+    uint k;
+    uint normTopKProb;
+} pc;
+
+shared float sv[MAX_EXPERTS];   // logits, then probabilities
+shared float slotW[MAX_K];
+shared int   slotI[MAX_K];
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    if (t >= pc.seqLen) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint E = pc.numExperts;
+    uint base = t * E;
+
+    for (uint e = tid; e < E; e += WG_SIZE) sv[e] = logits[base + e];
+    barrier();
+
+    float mx = sv[0];
+    for (uint e = 1u; e < E; e++) mx = max(mx, sv[e]);
+    barrier();   // everyone has read the logits before they are overwritten
+
+    for (uint e = tid; e < E; e += WG_SIZE) sv[e] = exp(sv[e] - mx);
+    barrier();
+    float sum = 0.0;
+    for (uint e = 0u; e < E; e++) sum += sv[e];
+    float invSum = (sum > 1e-30) ? (1.0 / sum) : 0.0;
+    barrier();   // all reads of the unnormalised values are done
+    for (uint e = tid; e < E; e += WG_SIZE) sv[e] = sv[e] * invSum;
+    barrier();
+
+    for (uint e = tid; e < E; e += WG_SIZE) {
+        float pe = sv[e];
+        uint rank = 0u;
+        for (uint j = 0u; j < E; j++) {
+            float pj = sv[j];
+            rank += (pj > pe || (pj == pe && j < e)) ? 1u : 0u;
+        }
+        if (rank < pc.k) { slotI[rank] = int(e); slotW[rank] = pe; }
+    }
+    barrier();
+
+    if (tid == 0u && pc.normTopKProb != 0u) {
+        float sw = 0.0;
+        for (uint s = 0u; s < pc.k; s++) sw += slotW[s];
+        float invSw = (sw > 1e-30) ? (1.0 / sw) : 0.0;
+        for (uint s = 0u; s < pc.k; s++) slotW[s] *= invSw;
+    }
+    barrier();
+    if (tid < pc.k) {
+        indices[t * pc.k + tid] = slotI[tid];
+        weights[t * pc.k + tid] = slotW[tid];
+    }
+}
