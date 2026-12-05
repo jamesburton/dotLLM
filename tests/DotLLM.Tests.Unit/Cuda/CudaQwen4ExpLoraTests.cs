@@ -257,8 +257,10 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
     }
 
     /// <summary>
-    /// #2184: with every layer's routed experts on the CPU leg (<c>--cpu-moe</c>), an adapter with every site still matches the CPU oracle (the expert
-    /// deltas run on the CPU leg from the adapter itself, the other sites on the device), and the CPU leg really computed the experts.
+    /// #2184: with every layer's routed experts on the CPU leg (<c>--cpu-moe</c>), an adapter with every site still matches the CPU oracle: the expert
+    /// deltas run on the CPU leg from the adapter itself, the other sites on the device. The CPU leg needs quantized banks (the tiny fixture's are F32),
+    /// so this runs on the K-quant fixture (Q4_K banks) and compares the adapter's EFFECT (adapted minus base on each side), which removes the base
+    /// paths' quantization difference; it also asserts the CPU leg really computed the experts.
     /// </summary>
     [SkippableTheory]
     [InlineData(false)]
@@ -266,12 +268,18 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
     public void AllSites_WithCpuExpertLayers_MatchCpu(bool decode)
     {
         Q4eCudaEnv.SkipUnlessReady(out string ptx);
-        var cpu = Cpu("base.gguf");
-        var gpu = Gpu(ptx, "base.gguf", moeOffload: new DotLLM.Core.Moe.MoeOffloadOptions { CpuMoeLayers = DotLLM.Core.Moe.MoeOffloadOptions.AllLayers, CpuThreads = 2 });
+        string path = Path.Combine(_dir, "kq256.gguf");
+        if (!File.Exists(path)) File.WriteAllBytes(path, CudaQwen4ExpParityTests.Build(4));
+        var (cm, cg, _) = DotLLM.Models.ModelLoader.LoadFromGguf(path);
+        _d.Add(cg); _d.Add(cm);
+        var cpu = (Qwen4ExpTransformerModel)cm;
+        var gpu = Q4eCudaRig.LoadCuda(path, ptx, CudaQwen4ExpPrecision.Reference, out var gg,
+            new DotLLM.Core.Moe.MoeOffloadOptions { CpuMoeLayers = DotLLM.Core.Moe.MoeOffloadOptions.AllLayers, CpuThreads = 2 });
+        _d.Add(gg); _d.Add(gpu);
         gpu.LoraTmpBf16Override = false;
         Assert.True(gpu.CpuMoeLayers > 0);
         var adapter = Adapter("all-cpu-moe", Sites(cpu.Config, seed: 3));
-        int T = 24; int[] ids = Ids.AsSpan(0, T).ToArray();
+        int T = 24; int[] ids = DotLLM.Tests.Unit.Vulkan.VulkanQwen4ExpParityTests.Ids(T, cpu.Config.VocabSize, seed: 9);
         float[] CpuSeq(ILoraAdapter? ad)
         {
             cpu.ResetSequenceState();
@@ -280,12 +288,15 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         }
         float[] cpuBase = CpuSeq(null), cpuAd = CpuSeq(adapter);
         long before = gpu.CpuMoeExpertsComputed;
-        float[] gpuAd = GpuRun(gpu, ids, adapter, decode);
+        float[] gpuBase = GpuRun(gpu, ids, null, decode), gpuAd = GpuRun(gpu, ids, adapter, decode);
         float effect = MaxDiff(cpuBase, cpuAd);
-        _out.WriteLine($"all sites on CPU-expert layers, decode={decode}: CPU effect {effect:E3}, CPU-leg experts {gpu.CpuMoeExpertsComputed - before}");
+        var dCpu = cpuAd.Zip(cpuBase, (x, y) => x - y).ToArray();
+        var dGpu = gpuAd.Zip(gpuBase, (x, y) => x - y).ToArray();
+        float effectErr = MaxDiff(dCpu, dGpu);
+        _out.WriteLine($"all sites on CPU-expert layers, decode={decode}: CPU effect {effect:E3}, |effect_cuda - effect_cpu| {effectErr:E3}, base |cuda - cpu| {MaxDiff(cpuBase, gpuBase):E3}, CPU-leg experts {gpu.CpuMoeExpertsComputed - before}");
         Assert.True(gpu.CpuMoeExpertsComputed > before, "the CPU leg computed no experts");
         Assert.True(effect > EffectMin);
-        AssertClose(cpuAd, gpuAd, "all sites, CPU experts", effect, EffectFrac);
+        Assert.True(effectErr < 0.15f * effect, $"the adapter's effect on CUDA (CPU-expert layers) differs from the CPU oracle's by {effectErr:E3} of {effect:E3}");
     }
 
     /// <summary>CUDA runtime LoRA equals the same CUDA model loaded from the adapter MERGED into the weights (the exact statement about the projection wiring), and differs from the base.</summary>
