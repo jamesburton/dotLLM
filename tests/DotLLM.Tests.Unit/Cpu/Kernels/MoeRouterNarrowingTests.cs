@@ -129,8 +129,8 @@ public sealed unsafe class MoeRouterNarrowingTests
         Assert.True(minGapF32Act > 20 * 2e-5, $"precondition: quantising the activation (the Q8-activation variant) must matter on this data (gap {minGapF32Act:E2}), else an F32-input mutant survives");
         Assert.True(minGapF32 > 20 * 2e-5, $"precondition: Q8 vs F32 router must differ (gap {minGapF32:E2}), else a skipped router survives");
         }
-    }
         finally { MoeRouterNarrowing.FormatOverride = null; }
+    }
 
     [Fact]
     public void Resolve_DefaultsToF32_Q8IsOptIn_OddWidthsKeepF32()
