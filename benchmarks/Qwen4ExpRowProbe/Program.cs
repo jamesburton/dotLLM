@@ -319,6 +319,7 @@ List<double> PfRun(int total, int hist, int reps, int prof, int chunk, StringBui
 
 void Setp(string name, string val)
 {
+    if (name == "PleHost") { DotLLM.Cpu.Kernels.Qwen4ExpPleBranch.ParallelHost = val == "1" || val == "true"; return; }   // #2239 PLE host A/B arm (serial = 0)
     var parts = name.Split('.');
     var asm = typeof(VulkanQwen4ExpTransformerModel).Assembly;
     var t = asm.GetType("DotLLM.Vulkan." + parts[0]) ?? asm.GetType("DotLLM.Vulkan.Kernels." + parts[0]) ?? throw new Exception("no type " + parts[0]);
