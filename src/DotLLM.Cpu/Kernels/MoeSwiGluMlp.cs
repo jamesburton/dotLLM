@@ -303,6 +303,7 @@ public static unsafe partial class MoeSwiGluMlp
             // ── 1) Gate-logit GEMV per token ──────────────────────────────────
             // Keep per-token GEMV (not batched) to preserve scalar reduction order
             // of the historical kernel — softmax/top-k decisions then bit-match.
+            RouterFormatTap?.Invoke(gateWeightsQ8 != 0 ? QuantizationType.Q8_0 : gateWeightsBf16 != 0 ? QuantizationType.BF16 : QuantizationType.F32);
             fixed (float* hiddenPtr = hidden)
             fixed (float* gateWPtr = gateWeights)
             fixed (float* logitsAllPtr = gateLogitsBuf)
@@ -868,6 +869,9 @@ public static unsafe partial class MoeSwiGluMlp
             ArrayPool<float>.Shared.Return(accBuf);
         }
     }
+
+    /// <summary>Test seam (null in production): called once per <see cref="Route"/> with the router format actually read (F32, Q8_0 or BF16), so a test can prove a host or a CPU-placed layer takes the narrow router (#2239).</summary>
+    public static Action<QuantizationType>? RouterFormatTap { get; set; }
 
     private struct RouterLogitsCtx
     {
