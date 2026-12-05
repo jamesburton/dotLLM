@@ -31,7 +31,9 @@ public static class Qwen4ExpMtpHeadResolver
                 if (!Directory.Exists(where)) continue;
                 foreach (string f in Directory.EnumerateFiles(where, "mtp-*.gguf"))
                 {
-                    long size = new FileInfo(f).Length;
+                    var fi = new FileInfo(f);
+                    // HF-hub snapshot entries are symlinks into blobs/: a link reports its own (zero) length, so measure the target.
+                    long size = (fi.ResolveLinkTarget(returnFinalTarget: true) as FileInfo)?.Length ?? fi.Length;
                     if (size > bestSize) { best = f; bestSize = size; }
                 }
             }

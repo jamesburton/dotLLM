@@ -19,11 +19,11 @@ internal static class Qwen4ExpMergedTensors
         int hc = metadata.TryGetValue($"{arch}.hyper_connection.count", out var h) ? Convert.ToInt32(h.Value, System.Globalization.CultureInfo.InvariantCulture) : 0;
         int inner = metadata.TryGetValue($"{arch}.ssm.inner_size", out var i) ? Convert.ToInt32(i.Value, System.Globalization.CultureInfo.InvariantCulture) : 0;
 
+        int rank = metadata.TryGetValue($"{arch}.ssm.time_step_rank", out var r0) ? Convert.ToInt32(r0.Value, System.Globalization.CultureInfo.InvariantCulture) : 0;
+
         foreach (var merged in byName.Values.ToArray())
         {
             string n = merged.Name;
-            int slash = n.LastIndexOf('.');
-            // block prefix = everything before the merged suffix
             (string a, string b, int rowsB)? rule = null;
             if (n.EndsWith("hc_attn_down_inject.weight", StringComparison.Ordinal))
                 rule = ("hc_attn_down.weight", "hc_attn_inject.weight", hc);
@@ -32,9 +32,8 @@ internal static class Qwen4ExpMergedTensors
             else if (n.EndsWith("attn_qkv_gate.weight", StringComparison.Ordinal))
                 rule = ("attn_qkv.weight", "attn_gate.weight", inner);
             else if (n.EndsWith("ssm_beta_alpha.weight", StringComparison.Ordinal))
-                rule = ("ssm_beta.weight", "ssm_alpha.weight", merged.Shape.Dimensions.Length == 2 ? merged.Shape[1] / 2 : 0);
+                rule = ("ssm_beta.weight", "ssm_alpha.weight", merged.Shape.Rank == 2 && merged.Shape[1] == 2 * rank ? rank : 0);   // beta | alpha, ssm.time_step_rank rows each
             if (rule is not { } r || r.rowsB <= 0 || merged.Shape.Rank != 2) continue;
-            _ = slash;
 
             string suffix = n.EndsWith("hc_attn_down_inject.weight", StringComparison.Ordinal) ? "hc_attn_down_inject.weight"
                 : n.EndsWith("hc_ffn_down_inject.weight", StringComparison.Ordinal) ? "hc_ffn_down_inject.weight"

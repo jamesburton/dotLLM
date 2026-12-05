@@ -20,7 +20,7 @@ public class JinjaSortFilterTests
     [InlineData("{{ [3,1,2] | sort | join(',') }}", "1,2,3")]
     [InlineData("{{ [3,1,2] | sort(reverse=true) | join(',') }}", "3,2,1")]
     [InlineData("{{ ['b','A','c'] | sort | join(',') }}", "A,b,c")]
-    [InlineData("{{ ['b','A','c'] | sort(case_sensitive=true) | join(',') }}", "A,b,c")]
+    [InlineData("{{ ['b','B','a'] | sort(case_sensitive=true) | join(',') }}", "B,a,b")]
     [InlineData("{{ ['b','B','a'] | sort | join(',') }}", "a,b,B")]   // case-insensitive, stable: b before B
     [InlineData("{% for x in [{'position': 2, 'm': 'c'}, {'position': 0, 'm': 'a'}, {'position': 1, 'm': 'b'}] | sort(attribute='position') %}{{ x.m }}{% endfor %}", "abc")]
     [InlineData("{% for x in [{'position': 1, 'm': 'first'}, {'position': 1, 'm': 'second'}, {'position': 0, 'm': 'zero'}] | sort(attribute='position') %}{{ x.m }} {% endfor %}", "zero first second ")]
