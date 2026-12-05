@@ -72,6 +72,8 @@ internal sealed record Q4eQuant
     /// <summary>The real UD-IQ4_XS mix (#823): IQ3_S gate/up experts, IQ4_NL down experts (Q8_0 projections). Expert bytes are random IQ blocks.</summary>
     public static Q4eQuant RealMixIq4Xs => RealMixQ51 with { ExpertGateUp = QuantizationType.IQ3_S, ExpertDown = QuantizationType.IQ4_NL };
     /// <summary>The UD-IQ4_XS layer whose gate/up is IQ4_XS (#823), IQ4_NL down.</summary>
+    /// <summary>The real Qwen4-35B-A3B UD-Q4_K_M layers 0-7 (#2239 V1, "class A"): IQ4_XS gate/up experts (random IQ blocks) with a Q5_K down.</summary>
+    public static Q4eQuant ClassA => RealMixQ51 with { ExpertGateUp = QuantizationType.IQ4_XS, ExpertDown = QuantizationType.Q5_K };
     /// <summary>ISTA-style BF16 gated-residual projections with the UD-Q4_K_XL mix otherwise (#823).</summary>
     public static Q4eQuant HcBf16 => RealMixQ51 with { HcDown = QuantizationType.BF16, HcUp = QuantizationType.BF16 };
     public static Q4eQuant RealMixIq4XsGate => RealMixIq4Xs with { ExpertGateUp = QuantizationType.IQ4_XS };
@@ -420,6 +422,9 @@ internal static class Qwen4ExpRandomGguf
 
     /// <summary>The real file's expert count with 640-wide experts (#849): 512 experts, top-10, K-quant-legal hidden.</summary>
     public static Q4eGeometry Real512x640 => KQuant256 with { MoeInter = 640, Experts = 512, TopK = 10 };
+
+    /// <summary>#2239: 512-wide experts (two Q5_K super-blocks per down row) on the K-quant-legal 256 hidden; the 4/16-expert router leaves ~2-10 rows per expert at 40 tokens.</summary>
+    public static Q4eGeometry Inter512 => KQuant256 with { MoeInter = 512 };
 
     public static Q4eGeometry KQuant256 => new()
     {
