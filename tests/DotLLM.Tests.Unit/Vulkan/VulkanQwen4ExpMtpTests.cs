@@ -586,6 +586,50 @@ public sealed class VulkanQwen4ExpMtpTests : IDisposable
         finally { VulkanQwen4ExpTransformerModel.DeviceArgMax = old; }
     }
 
+    /// <summary>
+    /// #2239 V3b: <see cref="VulkanQwen4ExpTransformerModel.ForwardGreedyArgMax"/> must return, for EVERY row of a verify window (1 and 5 rows, with and
+    /// without row snapshots), the host argmax of the logits the plain verify forward returns on the same state. A random-head speculation rejects at row 0
+    /// almost always, so the round-level test above cannot see rows >= 1; this one compares every row directly.
+    /// </summary>
+    [SkippableFact]
+    public void ForwardGreedyArgMax_EveryRow_EqualsTheHostArgmaxOfThePlainVerify()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var rig = Rig(spvDir, Q4eQuant.Q8Q51);
+        Skip.IfNot(rig.Vk.SupportsDeviceGreedyVerify, "device argmax unavailable");
+        int V = rig.Config.VocabSize;
+        int[] ids = Prompt(20, 17, V);
+        const int Pre = 12;
+        foreach (int rows in new[] { 1, 5 })
+        foreach (bool snaps in new[] { false, true })
+        {
+            int[] Host()
+            {
+                rig.Vk.ResetSequenceState();
+                using var kv = rig.Vk.CreateKvCache(64);
+                using var st = rig.Vk.CreateMtpState(64)!;
+                rig.Vk.Forward(ids.AsSpan(0, Pre), Pos(Pre), -1, kv, null, st).Dispose();
+                float[] l = Rows(snaps ? rig.Vk.ForwardWithRecurrentSnapshots(ids.AsSpan(Pre, rows), Pos(rows, Pre), -1, kv, st)
+                                       : rig.Vk.Forward(ids.AsSpan(Pre, rows), Pos(rows, Pre), -1, kv, null, st));
+                return Enumerable.Range(0, rows).Select(r => Argmax(l.AsSpan(r * V, V))).ToArray();
+            }
+            int[] Device()
+            {
+                rig.Vk.ResetSequenceState();
+                using var kv = rig.Vk.CreateKvCache(64);
+                using var st = rig.Vk.CreateMtpState(64)!;
+                rig.Vk.Forward(ids.AsSpan(0, Pre), Pos(Pre), -1, kv, null, st).Dispose();
+                var got = new int[rows];
+                rig.Vk.ForwardGreedyArgMax(ids.AsSpan(Pre, rows), Pos(rows, Pre), -1, kv, st, snaps, got);
+                return got;
+            }
+            int[] h = Host(), d = Device();
+            _out.WriteLine($"rows {rows} snapshots {snaps}: host [{string.Join(",", h)}] device [{string.Join(",", d)}]");
+            Assert.Equal(h, d);
+            if (rows > 1) Assert.True(h.Distinct().Count() > 1, "every row has the same argmax: the comparison cannot see a row mix-up");
+        }
+    }
+
     private (List<int> Tokens, List<int> PerRound) Speculate(IModel model, IKvCache kv, int[] prompt, int n, int k, int vocab)
     {
         model.ResetSequenceState();
