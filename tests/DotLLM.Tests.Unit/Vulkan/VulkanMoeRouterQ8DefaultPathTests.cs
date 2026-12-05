@@ -21,7 +21,7 @@ public sealed unsafe class VulkanMoeRouterQ8DefaultPathTests
     public VulkanMoeRouterQ8DefaultPathTests(ITestOutputHelper output) => _out = output;
 
     /// <summary>Max relative L2 of the default Vulkan router logits against the CPU Q8 reference (measured worst ~ see test output; F16 activation scale + FMA order only).</summary>
-    private const double Tol = 2e-3;
+    private const double Tol = 1e-3;
 
     private static double RelL2(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
     {
