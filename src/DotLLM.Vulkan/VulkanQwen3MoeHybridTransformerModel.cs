@@ -3037,6 +3037,18 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// <summary>Test hook (#885): decode MoE layers that used the fused combine kernel.</summary>
     internal long Q4CombineFusedLayers { get; private set; }
 
+    /// <summary>
+    /// #2239 D1: a Q5_K routed down at one decode row runs on the F32 activation (SwiGLU fused into the read, router weight folded in), the way llama.cpp does
+    /// below K = 2048 on AMD, instead of quantize-to-Q8_1 + dp4a MMVQ. On by default; <c>DOTLLM_VK_Q4E_DOWN_F32IN=0</c> at startup or setting this (A/B) restores the MMVQ.
+    /// </summary>
+    internal static bool Q5KDownF32In { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_DOWN_F32IN") != "0";
+
+    /// <summary>Largest expert intermediate (the K of the down) taken by the F32-activation Q5_K down (#2239 D1); llama.cpp's K &lt; 2048 rule, bounded by the 4 KiB-per-slot activation read.</summary>
+    internal static int Q5KDownF32InMaxK { get; set; } = 1024;
+
+    /// <summary>Test hook (#2239 D1): decode MoE layers whose routed down ran on the F32-activation Q5_K kernel.</summary>
+    internal long Q5KDownF32InLayers { get; private set; }
+
     /// <summary>Test hook (#885): MoE layers recorded on the fused qwen4exp decode chain.</summary>
     internal long Q4MoeFusedLayers { get; private set; }
 
@@ -3158,25 +3170,43 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         if (sharedDownLate)
             RecordMatmul(cmdBuf, moeW.SharedDown!, moeW.SharedQuantType, _state.MoeSharedSilu, _state.MoeSharedSumA, outputDim: hidden, inputDim: sharedI, seqLen: 1);
 
-        // Phase 4: routed SwiGLU fused with the Q8_1 quantize feeding the down projection.
-        _kernels.SwiGluQuantizeFused!.Record(cmdBuf, _state.MoeGateInter, _state.MoeUpInter, _state.MoeSiluInter,
-            _state.MoeSiluInterXq, _state.MoeSiluInterXds, n: topK * interm);
-        KernelSupport.ComputeToComputeBarrier(cmdBuf);
-        MoeStage("swiglu");
+        // #2239 D1: a Q5_K down at a small intermediate reads the gate/up rows as F32, SwiGLU in the load, router weight in the epilogue (llama.cpp's
+        // K < 2048 rule: no Q8_1 quantise, no SwiGLU dispatch). Anything else keeps the quantize + dp4a MMVQ below.
+        bool f32Down = Q5KDownF32In && _currentLora is null && moeW.W2QuantType == QuantizationType.Q5_K && interm <= Q5KDownF32InMaxK && (interm % 256) == 0
+            && _kernels.MoeQ5KDownF32In is { } f32Kernel && (hidden % f32Kernel.RowsPerGroup) == 0
+            && Q4CombineFused && _kernels.MoeScatterGatedAddDecode is not null;   // the folded router weight needs the combine that adds the slot rows unweighted
+        if (f32Down)
+        {
+            // Phase 4+5: SwiGLU + routed down in one dispatch (no Q8_1 scratch, no extra barrier).
+            CountMoePath(MoePath.MmvqDown);
+            Q5KDownF32InLayers++;
+            _kernels.MoeQ5KDownF32In!.Record(cmdBuf, moeW.W2Bank, _state.MoeGateInter, _state.MoeUpInter, _state.MoeTopkIndices, _state.MoeTopkWeights,
+                _state.MoeDownRows, m: hidden, k: interm, n: topK, numExperts: numE);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            MoeStage("down");
+        }
+        else
+        {
+            // Phase 4: routed SwiGLU fused with the Q8_1 quantize feeding the down projection.
+            _kernels.SwiGluQuantizeFused!.Record(cmdBuf, _state.MoeGateInter, _state.MoeUpInter, _state.MoeSiluInter,
+                _state.MoeSiluInterXq, _state.MoeSiluInterXds, n: topK * interm);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            MoeStage("swiglu");
 
-        // Phase 5: routed down.
-        CountMoePath(MoePath.MmvqDown);
-        if (IsLegacyQuant(moeW.W2QuantType)) CountMoePath(MoePath.MmvqLegacyDown);
-        if (IsIqBankQuant(moeW.W2QuantType)) CountMoePath(MoePath.IqMmvqDown);
-        RecordDownMmvq(cmdBuf, moeW.W2QuantType, moeW, hidden, interm, topK, numE, multiRow: mr);
-        KernelSupport.ComputeToComputeBarrier(cmdBuf);
-        MoeStage("down");
+            // Phase 5: routed down.
+            CountMoePath(MoePath.MmvqDown);
+            if (IsLegacyQuant(moeW.W2QuantType)) CountMoePath(MoePath.MmvqLegacyDown);
+            if (IsIqBankQuant(moeW.W2QuantType)) CountMoePath(MoePath.IqMmvqDown);
+            RecordDownMmvq(cmdBuf, moeW.W2QuantType, moeW, hidden, interm, topK, numE, multiRow: mr);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            MoeStage("down");
+        }
 
         // Phase 6: combine into NormOutput (every NormOutput reader finished in phase 1): weighted scatter of the topK rows + the shared sigmoid-gated add.
         if (_kernels.MoeScatterGatedAddDecode is { } fusedCombine && Q4CombineFused)
         {
             fusedCombine.Record(cmdBuf, _state.MoeDownRows, _state.MoeTopkWeights, _state.MoeSharedSumA, _state.MoeSharedGateLogits, _state.NormOutput,
-                topK: topK, hiddenSize: hidden);
+                topK: topK, hiddenSize: hidden, weightsFolded: f32Down);
             Q4CombineFusedLayers++;
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
             MoeStage("weighted_scatter");

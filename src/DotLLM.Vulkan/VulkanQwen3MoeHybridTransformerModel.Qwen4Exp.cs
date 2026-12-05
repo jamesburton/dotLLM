@@ -151,6 +151,19 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         return true;
     }
 
+    /// <summary>
+    /// #2239 D2: records the gated-residual low-rank down (<paramref name="m0"/> rows of <paramref name="down"/> into <paramref name="yDown"/>) and the inject
+    /// projection (<paramref name="m1"/> rows of <paramref name="inject"/> into <paramref name="yInject"/>) as one F32-activation Q8_0 GEMV over
+    /// <paramref name="x"/>. False when the paired kernel is unavailable (the caller records the two projections itself).
+    /// </summary>
+    internal bool Q4RecordGrDownInjectPair(nint cmdBuf, VulkanDevice.Buffer down, VulkanDevice.Buffer inject, VulkanDevice.Buffer x,
+        VulkanDevice.Buffer yDown, VulkanDevice.Buffer yInject, int m0, int m1, int k)
+    {
+        if (_kernels.GrDownInjectPair is not { } pair) return false;
+        pair.Record(cmdBuf, down, inject, x, yDown, yInject, m0, m1, k);
+        return true;
+    }
+
     /// <summary>Test hook (#885): GEMVs recorded through the wide Q8_0 MMVQ twins.</summary>
     internal long Q4WideDispatches { get; private set; }
 
