@@ -96,6 +96,11 @@ internal sealed class Qwen4ExpDevice : IDisposable
     public bool Reference => Precision == CudaQwen4ExpPrecision.Reference;
     public int ResidualBytesPerElement => Reference ? sizeof(float) : sizeof(ushort);
     public int IndexerBytesPerElement => Reference ? sizeof(float) : sizeof(ushort);
+    /// <summary>
+    /// Element size of the per-chunk scratch exchanged with the projections (group-norm output, low-rank buffer, mix, write gains, indexer q / k rows):
+    /// F16 by default, so the GEMMs read and write it in place (CLAUDE.md precision rule 1), F32 only in the reference arm.
+    /// </summary>
+    public int ScratchBytesPerElement => Reference ? sizeof(float) : sizeof(ushort);
 
     // Grow-only scratch (device), see Qwen4ExpDevice.Ensure.
     public nint Residual, Xn, Low, Mix, Gains, Iq, Ik, Scores, Sel, UncachedK, UncachedV, HostRound;
@@ -103,6 +108,8 @@ internal sealed class Qwen4ExpDevice : IDisposable
 
     /// <summary>Host staging for the PLE layer's residual round trip.</summary>
     public float[]? PleHost;
+    /// <summary>Compact arm: host copy of the BF16 residual rows for the n-gram layer's host round trip (no device F32 staging).</summary>
+    public ushort[]? PleHostBf16;
 
     /// <summary>Live device bytes of the scratch buffers.</summary>
     public long ScratchBytes => ResidualBytes + XnBytes + LowBytes + MixBytes + GainsBytes + IqBytes + IkBytes + ScoresBytes + SelBytes + UncachedKBytes + UncachedVBytes + HostRoundBytes;

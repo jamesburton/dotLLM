@@ -5,6 +5,8 @@
 // scores are the only tensors this file stores, and each is templated on its element type. The default ("compact") instantiations are
 // BF16 residual and F16 indexer state; the _f32 instantiations exist as the reference arm for parity tests (reference/baseline
 // comparisons are the rule's standing exception). Every reduction accumulates in F32 registers.
+// The per-chunk scratch these kernels exchange with the projections (group-norm output xn, low-rank buffer, mix, write gains, indexer q / k
+// rows; type XT) is F16 in the compact arm, so the GEMMs read and write it directly (no F32 staging), and F32 only in the reference arm.
 // Indexing is size_t / int64_t throughout (CUDA `long` is 32-bit on Windows).
 
 #include <cuda_fp16.h>
@@ -75,8 +77,8 @@ __device__ void q4e_broadcast_impl(const float* __restrict__ emb, RT* __restrict
 }
 
 // xn[t, s, :] = rmsnorm(res[t, s, :]) * gamma[s, :]   grid = T * S blocks   (Qwen4ExpGatedResidual.GroupRmsNorm)
-template <typename RT>
-__device__ void q4e_group_rmsnorm_impl(const RT* __restrict__ res, const float* __restrict__ gamma, float* __restrict__ xn, int S, int H, float eps)
+template <typename RT, typename XT>
+__device__ void q4e_group_rmsnorm_impl(const RT* __restrict__ res, const float* __restrict__ gamma, XT* __restrict__ xn, int S, int H, float eps)
 {
     __shared__ float red[32];
     const size_t base = (size_t)blockIdx.x * H;
@@ -86,18 +88,18 @@ __device__ void q4e_group_rmsnorm_impl(const RT* __restrict__ res, const float* 
     ss = q4e_block_sum(ss, red);
     const float scale = 1.0f / sqrtf(ss / (float)H + eps);
     for (int i = threadIdx.x; i < H; i += blockDim.x)
-        xn[base + i] = Q4eCvt<RT>::ld(res, base + i) * scale * gamma[(size_t)s * H + i];
+        Q4eCvt<XT>::st(xn, base + i, Q4eCvt<RT>::ld(res, base + i) * scale * gamma[(size_t)s * H + i]);
 }
 
 // res[t, s, :] += gains[t, s] * y[t, :]   (Qwen4ExpGatedResidual.Write)
-template <typename RT>
-__device__ void q4e_write_impl(RT* __restrict__ res, const float* __restrict__ y, const float* __restrict__ gains, int T, int S, int H)
+template <typename RT, typename XT>
+__device__ void q4e_write_impl(RT* __restrict__ res, const float* __restrict__ y, const XT* __restrict__ gains, int T, int S, int H)
 {
     const size_t row = (size_t)S * H, total = (size_t)T * row;
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x)
     {
         const size_t t = i / row, rem = i - t * row, s = rem / (size_t)H, h = rem - s * (size_t)H;
-        Q4eCvt<RT>::st(res, i, Q4eCvt<RT>::ld(res, i) + gains[t * S + s] * y[t * H + h]);
+        Q4eCvt<RT>::st(res, i, Q4eCvt<RT>::ld(res, i) + Q4eCvt<XT>::ld(gains, t * S + s) * y[t * H + h]);
     }
 }
 
@@ -113,44 +115,93 @@ __device__ void q4e_from_f32_impl(const float* __restrict__ src, RT* __restrict_
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) Q4eCvt<RT>::st(dst, i, src[i]);
 }
 
-#define Q4E_RES_KERNELS(SUF, RT) \
+#define Q4E_RES_KERNELS(SUF, RT, XT) \
 extern "C" __global__ void __launch_bounds__(256) q4e_broadcast_##SUF(const float* emb, RT* res, int T, int S, int H) { q4e_broadcast_impl<RT>(emb, res, T, S, H); } \
-extern "C" __global__ void __launch_bounds__(256) q4e_group_rmsnorm_##SUF(const RT* res, const float* gamma, float* xn, int S, int H, float eps) { q4e_group_rmsnorm_impl<RT>(res, gamma, xn, S, H, eps); } \
-extern "C" __global__ void __launch_bounds__(256) q4e_write_##SUF(RT* res, const float* y, const float* gains, int T, int S, int H) { q4e_write_impl<RT>(res, y, gains, T, S, H); } \
+extern "C" __global__ void __launch_bounds__(256) q4e_group_rmsnorm_##SUF(const RT* res, const float* gamma, XT* xn, int S, int H, float eps) { q4e_group_rmsnorm_impl<RT, XT>(res, gamma, xn, S, H, eps); } \
+extern "C" __global__ void __launch_bounds__(256) q4e_write_##SUF(RT* res, const float* y, const XT* gains, int T, int S, int H) { q4e_write_impl<RT, XT>(res, y, gains, T, S, H); } \
 extern "C" __global__ void __launch_bounds__(256) q4e_res_to_f32_##SUF(const RT* src, float* dst, size_t n) { q4e_to_f32_impl<RT>(src, dst, n); } \
 extern "C" __global__ void __launch_bounds__(256) q4e_res_from_f32_##SUF(const float* src, RT* dst, size_t n) { q4e_from_f32_impl<RT>(src, dst, n); }
 
-Q4E_RES_KERNELS(f32, float)
-Q4E_RES_KERNELS(bf16, __nv_bfloat16)
+Q4E_RES_KERNELS(f32, float, float)
+Q4E_RES_KERNELS(bf16, __nv_bfloat16, __half)
 
 // v = silu(v / S)   (Qwen4ExpGatedResidual.ActivateLowRank)
-extern "C" __global__ void __launch_bounds__(256) q4e_activate_low_rank(float* v, size_t n, int S)
+template <typename XT>
+__device__ void q4e_activate_low_rank_impl(XT* v, size_t n, int S)
 {
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
     {
-        const float a = v[i] / (float)S;
-        v[i] = a / (1.0f + expf(-a));
+        const float a = Q4eCvt<XT>::ld(v, i) / (float)S;
+        Q4eCvt<XT>::st(v, i, a / (1.0f + expf(-a)));
     }
 }
 
-// h[t, :] = mean_s( sigmoid(up[t, s, :]) * xn[t, s, :] )   grid = T blocks   (Qwen4ExpGatedResidual.MixAndMean)
-extern "C" __global__ void __launch_bounds__(256) q4e_mix_and_mean(const float* __restrict__ up, const float* __restrict__ xn, float* __restrict__ h, int S, int H)
+// h[t, :] = mean_s( sigmoid(up[t, s, :]) * xn[t, s, :] )   grid = T blocks   (Qwen4ExpGatedResidual.MixAndMean). h is the host's F32 block input.
+template <typename XT>
+__device__ void q4e_mix_and_mean_impl(const XT* __restrict__ up, const XT* __restrict__ xn, float* __restrict__ h, int S, int H)
 {
     const size_t t = blockIdx.x, row = (size_t)S * H;
     for (int i = threadIdx.x; i < H; i += blockDim.x)
     {
-        float acc = q4e_sigmoid(up[t * row + i]) * xn[t * row + i];
-        for (int s = 1; s < S; s++) acc += q4e_sigmoid(up[t * row + (size_t)s * H + i]) * xn[t * row + (size_t)s * H + i];
+        float acc = q4e_sigmoid(Q4eCvt<XT>::ld(up, t * row + i)) * Q4eCvt<XT>::ld(xn, t * row + i);
+        for (int s = 1; s < S; s++) acc += q4e_sigmoid(Q4eCvt<XT>::ld(up, t * row + (size_t)s * H + i)) * Q4eCvt<XT>::ld(xn, t * row + (size_t)s * H + i);
         h[t * H + i] = acc * (1.0f / (float)S);
     }
 }
 
 // g = 2 * sigmoid(g / S)   (Qwen4ExpGatedResidual.InjectGains)
-extern "C" __global__ void __launch_bounds__(256) q4e_inject_gains(float* g, size_t n, int S)
+template <typename XT>
+__device__ void q4e_inject_gains_impl(XT* g, size_t n, int S)
 {
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
-        g[i] = 2.0f * q4e_sigmoid(g[i] * (1.0f / (float)S));
+        Q4eCvt<XT>::st(g, i, 2.0f * q4e_sigmoid(Q4eCvt<XT>::ld(g, i) * (1.0f / (float)S)));
 }
+
+// Indexer query prep in place on [T, heads, d] (compact arm only; the reference arm runs the host's F32 RMS norm + rope kernels): RMS norm with an F32
+// gamma, then NeoX rope at positions[t] over the first ropeDim channels (rope_f32 with rope_type 1). grid = T * heads blocks, dyn smem = (d + 32) floats.
+template <typename XT>
+__device__ void q4e_idx_qprep_impl(XT* __restrict__ iq, const float* __restrict__ gamma, const int* __restrict__ positions, int heads, int d, float eps, int ropeDim, float theta)
+{
+    float* sm = q4e_smem();
+    float* x = sm;
+    float* red = sm + d;
+    const size_t base = (size_t)blockIdx.x * d;
+    const int tok = blockIdx.x / heads;
+    float ss = 0.0f;
+    for (int c = threadIdx.x; c < d; c += blockDim.x) { const float v = Q4eCvt<XT>::ld(iq, base + c); x[c] = v; ss += v * v; }
+    ss = q4e_block_sum(ss, red);
+    const float scale = 1.0f / sqrtf(ss / (float)d + eps);
+    __syncthreads();
+    for (int c = threadIdx.x; c < d; c += blockDim.x) x[c] = x[c] * scale * gamma[c];
+    __syncthreads();
+    const int half = ropeDim / 2;
+    const float pos = (float)positions[tok];
+    for (int c = threadIdx.x; c < d; c += blockDim.x)
+    {
+        float v = x[c];
+        if (c < ropeDim)
+        {
+            const int i = c < half ? c : c - half;
+            const float freq = 1.0f / powf(theta, (float)(2 * i) / (float)ropeDim);
+            const float angle = pos * freq;
+            const float cs = cosf(angle), sn = sinf(angle);
+            const float x0 = x[i], x1 = x[i + half];
+            v = (c < half) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
+        }
+        Q4eCvt<XT>::st(iq, base + c, v);
+    }
+}
+
+#define Q4E_SCRATCH_KERNELS(SUF, XT) \
+extern "C" __global__ void __launch_bounds__(256) q4e_activate_low_rank_##SUF(XT* v, size_t n, int S) { q4e_activate_low_rank_impl<XT>(v, n, S); } \
+extern "C" __global__ void __launch_bounds__(256) q4e_mix_and_mean_##SUF(const XT* up, const XT* xn, float* h, int S, int H) { q4e_mix_and_mean_impl<XT>(up, xn, h, S, H); } \
+extern "C" __global__ void __launch_bounds__(256) q4e_inject_gains_##SUF(XT* g, size_t n, int S) { q4e_inject_gains_impl<XT>(g, n, S); }
+
+Q4E_SCRATCH_KERNELS(f32, float)
+Q4E_SCRATCH_KERNELS(f16, __half)
+
+extern "C" __global__ void __launch_bounds__(256) q4e_idx_qprep_f16(__half* iq, const float* gamma, const int* positions, int heads, int d, float eps, int ropeDim, float theta)
+{ q4e_idx_qprep_impl<__half>(iq, gamma, positions, heads, d, eps, ropeDim, theta); }
 
 // ───────────────────────────── QSA indexer ─────────────────────────────
 
@@ -158,7 +209,7 @@ extern "C" __global__ void __launch_bounds__(256) q4e_inject_gains(float* g, siz
 // or from `chunk` (positions [first, first + T)). Mean (F32, summed in token order, then * 1/bs), RMS norm with gamma, NeoX rope at the block's
 // first position over the first ropeDim channels (Qwen4ExpIndexerCache.Append). grid = number of completed blocks, dyn smem = (d + 32) floats.
 template <typename IT>
-__device__ void q4e_idx_pool_impl(const float* __restrict__ chunk, const IT* __restrict__ tail, IT* __restrict__ pooled, const float* __restrict__ gamma,
+__device__ void q4e_idx_pool_impl(const IT* __restrict__ chunk, const IT* __restrict__ tail, IT* __restrict__ pooled, const float* __restrict__ gamma,
                                   int first, int bs, int d, float eps, int ropeDim, float theta)
 {
     float* sm = q4e_smem();
@@ -173,7 +224,7 @@ __device__ void q4e_idx_pool_impl(const float* __restrict__ chunk, const IT* __r
         for (int j = 0; j < bs; j++)
         {
             const int p = b * bs + j;
-            acc += (p < first) ? Q4eCvt<IT>::ld(tail, (size_t)(p - b0 * bs) * d + c) : chunk[(size_t)(p - first) * d + c];
+            acc += (p < first) ? Q4eCvt<IT>::ld(tail, (size_t)(p - b0 * bs) * d + c) : Q4eCvt<IT>::ld(chunk, (size_t)(p - first) * d + c);
         }
         const float m = acc * (1.0f / (float)bs);
         mean[c] = m;
@@ -205,7 +256,7 @@ __device__ void q4e_idx_pool_impl(const float* __restrict__ chunk, const IT* __r
 // New partial-block tail after the chunk: tokens [newTotal - newTotal % bs, newTotal). One block; dyn smem = bs * d floats (staged so the
 // in-place overlap with the old tail cannot race).
 template <typename IT>
-__device__ void q4e_idx_tail_impl(const float* __restrict__ chunk, IT* __restrict__ tail, int first, int T, int bs, int d)
+__device__ void q4e_idx_tail_impl(const IT* __restrict__ chunk, IT* __restrict__ tail, int first, int T, int bs, int d)
 {
     float* sm = q4e_smem();
     const int newTotal = first + T, tailNew = newTotal % bs, b0 = first / bs;
@@ -213,7 +264,7 @@ __device__ void q4e_idx_tail_impl(const float* __restrict__ chunk, IT* __restric
     {
         const int j = e / d, c = e - j * d;
         const int p = newTotal - tailNew + j;
-        sm[e] = (p < first) ? Q4eCvt<IT>::ld(tail, (size_t)(p - b0 * bs) * d + c) : chunk[(size_t)(p - first) * d + c];
+        sm[e] = (p < first) ? Q4eCvt<IT>::ld(tail, (size_t)(p - b0 * bs) * d + c) : Q4eCvt<IT>::ld(chunk, (size_t)(p - first) * d + c);
     }
     __syncthreads();
     for (int e = threadIdx.x; e < tailNew * d; e += blockDim.x) Q4eCvt<IT>::st(tail, (size_t)e, sm[e]);
@@ -222,14 +273,14 @@ __device__ void q4e_idx_tail_impl(const float* __restrict__ chunk, IT* __restric
 // scores[r, b] = (sum_h max(0, dot(iq[tok, h, :], pooled[b, :]))) / sqrt(d) for every complete block visible to row r's position, rows whose
 // visible block count fits the budget are dense and skipped. grid = (ceil(maxBlocks / 8), rows), 256 threads (8 warps, one block per warp).
 template <typename IT>
-__device__ void q4e_idx_score_impl(const float* __restrict__ iq, const IT* __restrict__ pooled, IT* __restrict__ scores, const int* __restrict__ positions,
+__device__ void q4e_idx_score_impl(const IT* __restrict__ iq, const IT* __restrict__ pooled, IT* __restrict__ scores, const int* __restrict__ positions,
                                    int row0, int heads, int d, int bs, int budgetBlocks, size_t scoreStride)
 {
     float* qs = q4e_smem();
     const int r = blockIdx.y, tok = row0 + r;
     const int nb = (positions[tok] + 1) / bs;
     if (nb <= budgetBlocks) return;
-    for (int e = threadIdx.x; e < heads * d; e += blockDim.x) qs[e] = iq[(size_t)tok * heads * d + e];
+    for (int e = threadIdx.x; e < heads * d; e += blockDim.x) qs[e] = Q4eCvt<IT>::ld(iq, (size_t)tok * heads * d + e);
     __syncthreads();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int b = blockIdx.x * 8 + warp;
@@ -320,9 +371,9 @@ __device__ void q4e_qsa_select_impl(const IT* __restrict__ scores, int* __restri
 }
 
 #define Q4E_IDX_KERNELS(SUF, IT) \
-extern "C" __global__ void __launch_bounds__(256) q4e_idx_pool_##SUF(const float* chunk, const IT* tail, IT* pooled, const float* gamma, int first, int bs, int d, float eps, int ropeDim, float theta) { q4e_idx_pool_impl<IT>(chunk, tail, pooled, gamma, first, bs, d, eps, ropeDim, theta); } \
-extern "C" __global__ void __launch_bounds__(256) q4e_idx_tail_##SUF(const float* chunk, IT* tail, int first, int T, int bs, int d) { q4e_idx_tail_impl<IT>(chunk, tail, first, T, bs, d); } \
-extern "C" __global__ void __launch_bounds__(256) q4e_idx_score_##SUF(const float* iq, const IT* pooled, IT* scores, const int* positions, int row0, int heads, int d, int bs, int budgetBlocks, size_t scoreStride) { q4e_idx_score_impl<IT>(iq, pooled, scores, positions, row0, heads, d, bs, budgetBlocks, scoreStride); } \
+extern "C" __global__ void __launch_bounds__(256) q4e_idx_pool_##SUF(const IT* chunk, const IT* tail, IT* pooled, const float* gamma, int first, int bs, int d, float eps, int ropeDim, float theta) { q4e_idx_pool_impl<IT>(chunk, tail, pooled, gamma, first, bs, d, eps, ropeDim, theta); } \
+extern "C" __global__ void __launch_bounds__(256) q4e_idx_tail_##SUF(const IT* chunk, IT* tail, int first, int T, int bs, int d) { q4e_idx_tail_impl<IT>(chunk, tail, first, T, bs, d); } \
+extern "C" __global__ void __launch_bounds__(256) q4e_idx_score_##SUF(const IT* iq, const IT* pooled, IT* scores, const int* positions, int row0, int heads, int d, int bs, int budgetBlocks, size_t scoreStride) { q4e_idx_score_impl<IT>(iq, pooled, scores, positions, row0, heads, d, bs, budgetBlocks, scoreStride); } \
 extern "C" __global__ void __launch_bounds__(1024) q4e_qsa_select_##SUF(const IT* scores, int* sel, const int* positions, int row0, int bs, int budgetBlocks, size_t scoreStride) { q4e_qsa_select_impl<IT>(scores, sel, positions, row0, bs, budgetBlocks, scoreStride); }
 
 Q4E_IDX_KERNELS(f32, float)

@@ -412,4 +412,47 @@ public sealed class CudaQwen4ExpParityTests
         _out.WriteLine($"compute (scratch+state+GDN) {cuda.ComputeMemoryBytes:N0} B; q4 scratch {q4.ScratchBytes:N0} B; indexer state {q4.IndexerStateBytes:N0} B; checkpoint {cuda.RecurrentStateCheckpointBytes:N0} B");
         Assert.True(q4.ScratchBytes > 0 && q4.IndexerStateBytes > 0);
     }
+
+    /// <summary>
+    /// Precision rule 1 guard: the compact (shipping) arm keeps its per-chunk projection scratch (group-norm output, low-rank buffer, mix, write gains,
+    /// indexer q / k rows) in F16, exactly half the reference arm's F32 bytes for the same forward. Also reports prefill / decode wall time of both arms on
+    /// a K-quant fixture (Q4_K / Q8_0 projections: the MMQ decode and dequant + HGEMM prefill paths); the timing is informational, not a gate.
+    /// </summary>
+    [SkippableFact]
+    public void CompactScratch_IsF16_HalfTheReferenceBytes_AndTimingIsReported()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var geo = Qwen4ExpRandomGguf.KQuant256 with { Budget = 16, Context = 512, Layers = 8 };
+        using var rig = new Q4eCudaRig(Qwen4ExpRandomGguf.Build(geo, Q4eQuant.KQuant));
+        int T = 160, steps = 32, V = rig.Config.VocabSize;
+        var ids = VulkanQwen4ExpParityTests.Ids(T, V, seed: 5);
+        var pos = Enumerable.Range(0, T).ToArray();
+        var bytes = new Dictionary<CudaQwen4ExpPrecision, long[]>();
+        foreach (var precision in new[] { CudaQwen4ExpPrecision.Reference, CudaQwen4ExpPrecision.Compact })
+        {
+            using var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, precision, out var cg);
+            using var _ = cg;
+            double prefillMs = 0, decodeMs = 0;
+            for (int rep = 0; rep < 3; rep++)   // rep 0 warms up (module load, cuBLAS handles, scratch growth); the last rep is reported
+            {
+                var kv = cuda.CreateKvCache(rig.Config.MaxSequenceLength);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                using (cuda.Forward(ids, pos, -1, kv)) { }
+                prefillMs = sw.Elapsed.TotalMilliseconds;
+                sw.Restart();
+                for (int s = 0; s < steps; s++) using (cuda.Forward([(s * 7 + 3) % V], [T + s], -1, kv)) { }
+                decodeMs = sw.Elapsed.TotalMilliseconds / steps;
+            }
+            var q4 = cuda.Q4!;
+            bytes[precision] = [q4.XnBytes, q4.MixBytes, q4.LowBytes, q4.GainsBytes, q4.IqBytes, q4.IkBytes];
+            _out.WriteLine($"[{precision}] prefill T={T}: {prefillMs:F2} ms ({T / prefillMs * 1000:F0} tok/s); decode: {decodeMs:F3} ms/token ({1000 / decodeMs:F0} tok/s); " +
+                           $"scratch Xn {q4.XnBytes:N0} Mix {q4.MixBytes:N0} Low {q4.LowBytes:N0} Gains {q4.GainsBytes:N0} Iq {q4.IqBytes:N0} Ik {q4.IkBytes:N0} B");
+        }
+        string[] names = ["Xn", "Mix", "Low", "Gains", "Iq", "Ik"];
+        for (int i = 0; i < names.Length; i++)
+        {
+            Assert.True(bytes[CudaQwen4ExpPrecision.Reference][i] > 0, $"{names[i]} was never allocated");
+            Assert.Equal(bytes[CudaQwen4ExpPrecision.Reference][i], 2 * bytes[CudaQwen4ExpPrecision.Compact][i]);
+        }
+    }
 }

@@ -8,7 +8,7 @@ namespace DotLLM.Cuda;
 /// </summary>
 /// <remarks>
 /// Every storage-bearing kernel has two instantiations selected by the <c>reference</c> flag: the default ("compact": BF16 residual streams,
-/// F16 indexer state and scores) and an F32 reference arm that exists for parity tests (CLAUDE.md "Precision &amp; Expansion Rules": reference
+/// F16 indexer state and scores, F16 per-chunk scratch: group-norm output, low-rank buffer, mix, write gains, indexer q / k rows) and an F32 reference arm that exists for parity tests (CLAUDE.md "Precision &amp; Expansion Rules": reference
 /// comparisons are the standing exception). The module is optional at load: <see cref="HasQwen4Exp"/> is false on a stale PTX directory.
 /// </remarks>
 public sealed unsafe partial class CudaKernels
@@ -16,7 +16,7 @@ public sealed unsafe partial class CudaKernels
     private CudaModule? _q4eModule;
     private nint _q4eBroadcastF32, _q4eBroadcastBf16, _q4eGroupNormF32, _q4eGroupNormBf16, _q4eWriteF32, _q4eWriteBf16;
     private nint _q4eResToF32F32, _q4eResToF32Bf16, _q4eResFromF32F32, _q4eResFromF32Bf16;
-    private nint _q4eActivate, _q4eMixAndMean, _q4eInject;
+    private nint _q4eActivateF32, _q4eActivateF16, _q4eMixAndMeanF32, _q4eMixAndMeanF16, _q4eInjectF32, _q4eInjectF16, _q4eIdxQPrepF16;
     private nint _q4eIdxPoolF32, _q4eIdxPoolF16, _q4eIdxTailF32, _q4eIdxTailF16, _q4eIdxScoreF32, _q4eIdxScoreF16, _q4eSelectF32, _q4eSelectF16;
     private nint _q4eQsaAttention, _q4eSplitQGate;
 
@@ -41,9 +41,13 @@ public sealed unsafe partial class CudaKernels
         _q4eResToF32Bf16 = m.GetFunction("q4e_res_to_f32_bf16");
         _q4eResFromF32F32 = m.GetFunction("q4e_res_from_f32_f32");
         _q4eResFromF32Bf16 = m.GetFunction("q4e_res_from_f32_bf16");
-        _q4eActivate = m.GetFunction("q4e_activate_low_rank");
-        _q4eMixAndMean = m.GetFunction("q4e_mix_and_mean");
-        _q4eInject = m.GetFunction("q4e_inject_gains");
+        _q4eActivateF32 = m.GetFunction("q4e_activate_low_rank_f32");
+        _q4eActivateF16 = m.GetFunction("q4e_activate_low_rank_f16");
+        _q4eMixAndMeanF32 = m.GetFunction("q4e_mix_and_mean_f32");
+        _q4eMixAndMeanF16 = m.GetFunction("q4e_mix_and_mean_f16");
+        _q4eInjectF32 = m.GetFunction("q4e_inject_gains_f32");
+        _q4eInjectF16 = m.GetFunction("q4e_inject_gains_f16");
+        _q4eIdxQPrepF16 = m.GetFunction("q4e_idx_qprep_f16");
         _q4eIdxPoolF32 = m.GetFunction("q4e_idx_pool_f32");
         _q4eIdxPoolF16 = m.GetFunction("q4e_idx_pool_f16");
         _q4eIdxTailF32 = m.GetFunction("q4e_idx_tail_f32");
@@ -76,7 +80,7 @@ public sealed unsafe partial class CudaKernels
         CudaDriverApi.cuLaunchKernel(reference ? _q4eBroadcastF32 : _q4eBroadcastBf16, Grid1D((long)tokens * streams * hidden), 1, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
-    /// <summary>Per-stream RMS norm of <paramref name="rows"/> = tokens * streams rows of <paramref name="hidden"/> channels (Qwen4ExpGatedResidual.GroupRmsNorm); gamma is <c>[streams * hidden]</c> F32.</summary>
+    /// <summary>Per-stream RMS norm of <paramref name="rows"/> = tokens * streams rows of <paramref name="hidden"/> channels (Qwen4ExpGatedResidual.GroupRmsNorm); gamma is <c>[streams * hidden]</c> F32, <paramref name="xn"/> is F16 (F32 for the reference arm).</summary>
     public void LaunchQ4eGroupRmsNorm(bool reference, nint res, nint gamma, nint xn, int rows, int streams, int hidden, float eps, nint stream)
     {
         nint a0 = res, a1 = gamma, a2 = xn; int a3 = streams, a4 = hidden; float a5 = eps;
@@ -85,27 +89,27 @@ public sealed unsafe partial class CudaKernels
     }
 
     /// <summary>In place <c>v = silu(v / streams)</c> (Qwen4ExpGatedResidual.ActivateLowRank).</summary>
-    public void LaunchQ4eActivateLowRank(nint v, long n, int streams, nint stream)
+    public void LaunchQ4eActivateLowRank(bool reference, nint v, long n, int streams, nint stream)
     {
         nint a0 = v; nuint a1 = (nuint)n; int a2 = streams;
         void** args = stackalloc void*[] { &a0, &a1, &a2 };
-        CudaDriverApi.cuLaunchKernel(_q4eActivate, Grid1D(n), 1, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+        CudaDriverApi.cuLaunchKernel(reference ? _q4eActivateF32 : _q4eActivateF16, Grid1D(n), 1, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
     /// <summary><c>h[t, :] = mean_s(sigmoid(up[t, s, :]) * xn[t, s, :])</c> (Qwen4ExpGatedResidual.MixAndMean).</summary>
-    public void LaunchQ4eMixAndMean(nint up, nint xn, nint h, int tokens, int streams, int hidden, nint stream)
+    public void LaunchQ4eMixAndMean(bool reference, nint up, nint xn, nint h, int tokens, int streams, int hidden, nint stream)
     {
         nint a0 = up, a1 = xn, a2 = h; int a3 = streams, a4 = hidden;
         void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4 };
-        CudaDriverApi.cuLaunchKernel(_q4eMixAndMean, (uint)tokens, 1, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+        CudaDriverApi.cuLaunchKernel(reference ? _q4eMixAndMeanF32 : _q4eMixAndMeanF16, (uint)tokens, 1, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
     /// <summary>In place <c>g = 2 * sigmoid(g / streams)</c> (Qwen4ExpGatedResidual.InjectGains).</summary>
-    public void LaunchQ4eInjectGains(nint g, long n, int streams, nint stream)
+    public void LaunchQ4eInjectGains(bool reference, nint g, long n, int streams, nint stream)
     {
         nint a0 = g; nuint a1 = (nuint)n; int a2 = streams;
         void** args = stackalloc void*[] { &a0, &a1, &a2 };
-        CudaDriverApi.cuLaunchKernel(_q4eInject, Grid1D(n), 1, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+        CudaDriverApi.cuLaunchKernel(reference ? _q4eInjectF32 : _q4eInjectF16, Grid1D(n), 1, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
     /// <summary><c>res[t, s, :] += gains[t, s] * y[t, :]</c> (Qwen4ExpGatedResidual.Write).</summary>
@@ -114,6 +118,17 @@ public sealed unsafe partial class CudaKernels
         nint a0 = res, a1 = y, a2 = gains; int a3 = tokens, a4 = streams, a5 = hidden;
         void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5 };
         CudaDriverApi.cuLaunchKernel(reference ? _q4eWriteF32 : _q4eWriteBf16, Grid1D((long)tokens * streams * hidden), 1, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>
+    /// Compact arm: indexer query prep in place on the F16 rows <c>[tokens, heads, dim]</c> (RMS norm with the F32 <paramref name="gamma"/>, then NeoX rope at each
+    /// row's position over the first <paramref name="ropeDim"/> channels). The reference arm runs the host's F32 RMS norm and rope kernels instead.
+    /// </summary>
+    public void LaunchQ4eIdxQPrepF16(nint iq, nint gamma, nint positions, int tokens, int heads, int dim, float eps, int ropeDim, float theta, nint stream)
+    {
+        nint a0 = iq, a1 = gamma, a2 = positions; int a3 = heads, a4 = dim; float a5 = eps; int a6 = ropeDim; float a7 = theta;
+        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7 };
+        CudaDriverApi.cuLaunchKernel(_q4eIdxQPrepF16, (uint)(tokens * heads), 1, 1, BlockSize, 1, 1, (uint)((dim + 32) * sizeof(float)), stream, (nint)args, 0).ThrowOnError();
     }
 
     /// <summary>Widens <paramref name="n"/> residual elements to F32 (the PLE layer's host round trip, test readback).</summary>
@@ -134,24 +149,24 @@ public sealed unsafe partial class CudaKernels
 
     /// <summary>
     /// Pools every indexer block that completes inside this chunk (mean of the raw keys, RMS norm, NeoX rope at the block's first position).
-    /// <paramref name="completedBlocks"/> = <c>(first + tokens) / bs - first / bs</c>; no-op when 0.
+    /// <paramref name="completedBlocks"/> = <c>(first + tokens) / bs - first / bs</c>; no-op when 0. <paramref name="chunkKeys"/> (the chunk's raw keys) is in the indexer element type.
     /// </summary>
-    public void LaunchQ4eIdxPool(bool reference, nint chunkKeysF32, nint tail, nint pooled, nint gamma, int first, int completedBlocks, int blockSize, int dim,
+    public void LaunchQ4eIdxPool(bool reference, nint chunkKeys, nint tail, nint pooled, nint gamma, int first, int completedBlocks, int blockSize, int dim,
                                  float eps, int ropeDim, float theta, nint stream)
     {
         if (completedBlocks <= 0) return;
-        nint a0 = chunkKeysF32, a1 = tail, a2 = pooled, a3 = gamma; int a4 = first, a5 = blockSize, a6 = dim; float a7 = eps; int a8 = ropeDim; float a9 = theta;
+        nint a0 = chunkKeys, a1 = tail, a2 = pooled, a3 = gamma; int a4 = first, a5 = blockSize, a6 = dim; float a7 = eps; int a8 = ropeDim; float a9 = theta;
         void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9 };
         CudaDriverApi.cuLaunchKernel(reference ? _q4eIdxPoolF32 : _q4eIdxPoolF16, (uint)completedBlocks, 1, 1, BlockSize, 1, 1, (uint)((dim + 32) * sizeof(float)), stream, (nint)args, 0).ThrowOnError();
     }
 
     /// <summary>Rewrites the partial-block tail after the chunk (one block, <c>blockSize * dim</c> floats of shared memory).</summary>
-    public void LaunchQ4eIdxTail(bool reference, nint chunkKeysF32, nint tail, int first, int tokens, int blockSize, int dim, nint stream)
+    public void LaunchQ4eIdxTail(bool reference, nint chunkKeys, nint tail, int first, int tokens, int blockSize, int dim, nint stream)
     {
         long shared = (long)blockSize * dim * sizeof(float);
         if (shared > Qwen4ExpMaxDynamicSharedBytes)
             throw new NotSupportedException($"Qwen4Exp CUDA: the indexer tail ({blockSize} x {dim} floats = {shared} bytes) exceeds the {Qwen4ExpMaxDynamicSharedBytes}-byte shared-memory window of q4e_idx_tail.");
-        nint a0 = chunkKeysF32, a1 = tail; int a2 = first, a3 = tokens, a4 = blockSize, a5 = dim;
+        nint a0 = chunkKeys, a1 = tail; int a2 = first, a3 = tokens, a4 = blockSize, a5 = dim;
         void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5 };
         CudaDriverApi.cuLaunchKernel(reference ? _q4eIdxTailF32 : _q4eIdxTailF16, 1, 1, 1, BlockSize, 1, 1, (uint)shared, stream, (nint)args, 0).ThrowOnError();
     }

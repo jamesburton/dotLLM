@@ -228,13 +228,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         var q4 = _q4!;
         int S = q4.Streams, H = Config.HiddenSize;
         Q4Ensure(ref q4.Residual, ref q4.ResidualBytes, (long)rows * S * H * q4.ResidualBytesPerElement, "Qwen4Exp residual streams");
-        Q4Ensure(ref q4.Xn, ref q4.XnBytes, (long)rows * S * H * sizeof(float), "Qwen4Exp group-norm scratch");
-        Q4Ensure(ref q4.Mix, ref q4.MixBytes, (long)rows * S * H * sizeof(float), "Qwen4Exp mix scratch");
-        Q4Ensure(ref q4.Low, ref q4.LowBytes, (long)rows * q4.LowRank * sizeof(float), "Qwen4Exp low-rank scratch");
-        Q4Ensure(ref q4.Gains, ref q4.GainsBytes, (long)rows * S * sizeof(float), "Qwen4Exp write-gain scratch");
+        int e = q4.ScratchBytesPerElement;   // F16 (compact) or F32 (reference arm only)
+        Q4Ensure(ref q4.Xn, ref q4.XnBytes, (long)rows * S * H * e, "Qwen4Exp group-norm scratch");
+        Q4Ensure(ref q4.Mix, ref q4.MixBytes, (long)rows * S * H * e, "Qwen4Exp mix scratch");
+        Q4Ensure(ref q4.Low, ref q4.LowBytes, (long)rows * q4.LowRank * e, "Qwen4Exp low-rank scratch");
+        Q4Ensure(ref q4.Gains, ref q4.GainsBytes, (long)rows * S * e, "Qwen4Exp write-gain scratch");
         var cfg = q4.Q4;
-        Q4Ensure(ref q4.Iq, ref q4.IqBytes, (long)rows * cfg.IndexerHeadCount * cfg.IndexerKeyLength * sizeof(float), "Qwen4Exp indexer query scratch");
-        Q4Ensure(ref q4.Ik, ref q4.IkBytes, (long)rows * cfg.IndexerKeyLength * sizeof(float), "Qwen4Exp indexer key scratch");
+        Q4Ensure(ref q4.Iq, ref q4.IqBytes, (long)rows * cfg.IndexerHeadCount * cfg.IndexerKeyLength * e, "Qwen4Exp indexer query scratch");
+        Q4Ensure(ref q4.Ik, ref q4.IkBytes, (long)rows * cfg.IndexerKeyLength * e, "Qwen4Exp indexer key scratch");
     }
 
     private void Q4EnsureIndexerCapacity(Q4Indexer ix, int blocks)
@@ -391,15 +392,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         var q4 = _q4!;
         nint streamH = _stream.Handle;
         int S = q4.Streams, H = Config.HiddenSize;
-        _kernels.LaunchQ4eGroupRmsNorm(q4.Reference, residual, gr.Norm, q4.Xn, rows * S, S, H, Config.NormEpsilon, streamH);
-        Gemm(gr.Down, gr.DownQt, q4.Xn, q4.Low, gr.DownOut, gr.DownIn, rows);
-        _kernels.LaunchQ4eActivateLowRank(q4.Low, (long)rows * gr.DownOut, S, streamH);
-        Gemm(gr.Up, gr.UpQt, q4.Low, q4.Mix, gr.UpOut, gr.UpIn, rows);
-        _kernels.LaunchQ4eMixAndMean(q4.Mix, q4.Xn, _state.NormOutput, rows, S, H, streamH);
+        bool reference = q4.Reference, h = !reference;   // compact: the scratch is F16 and the GEMMs read / write it in place
+        _kernels.LaunchQ4eGroupRmsNorm(reference, residual, gr.Norm, q4.Xn, rows * S, S, H, Config.NormEpsilon, streamH);
+        Q4Gemm(gr.Down, gr.DownQt, q4.Xn, h, q4.Low, h, gr.DownOut, gr.DownIn, rows);
+        _kernels.LaunchQ4eActivateLowRank(reference, q4.Low, (long)rows * gr.DownOut, S, streamH);
+        Q4Gemm(gr.Up, gr.UpQt, q4.Low, h, q4.Mix, h, gr.UpOut, gr.UpIn, rows);
+        _kernels.LaunchQ4eMixAndMean(reference, q4.Mix, q4.Xn, _state.NormOutput, rows, S, H, streamH);
         if (wantInject && gr.Inject != 0)
         {
-            Gemm(gr.Inject, gr.InjectQt, q4.Xn, q4.Gains, gr.InjectOut, gr.InjectIn, rows);
-            _kernels.LaunchQ4eInjectGains(q4.Gains, (long)rows * S, S, streamH);
+            Q4Gemm(gr.Inject, gr.InjectQt, q4.Xn, h, q4.Gains, h, gr.InjectOut, gr.InjectIn, rows);
+            _kernels.LaunchQ4eInjectGains(reference, q4.Gains, (long)rows * S, S, streamH);
         }
     }
 
@@ -429,6 +431,24 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         var q4 = _q4!;
         nint streamH = _stream.Handle;
         long n = (long)tc * q4.Streams * Config.HiddenSize;
+        if (!q4.Reference)
+        {
+            // Compact: the BF16 residual goes to the host as is and is widened / narrowed there with exactly the device conversions (BF16 -> F32 is exact,
+            // F32 -> BF16 rounds to nearest even), so no F32 device staging is needed.
+            _stream.Synchronize();
+            if (q4.PleHost is null || q4.PleHost.Length < n) q4.PleHost = new float[n];
+            if (q4.PleHostBf16 is null || q4.PleHostBf16.Length < n) q4.PleHostBf16 = new ushort[n];
+            fixed (ushort* bp = q4.PleHostBf16)
+            fixed (float* hp = q4.PleHost)
+            {
+                CudaDriverApi.cuMemcpyDtoH_v2((nint)bp, q4.Residual, (nuint)(n * sizeof(ushort))).ThrowOnError();
+                for (long i = 0; i < n; i++) hp[i] = BitConverter.Int32BitsToSingle(bp[i] << 16);
+                ple.Apply(tokens, q4.PleState[layer]!, new Span<float>(hp, checked((int)n)));
+                for (long i = 0; i < n; i++) bp[i] = Q4Bf16RoundNearestEven(hp[i]);
+                CudaDriverApi.cuMemcpyHtoD_v2(q4.Residual, (nint)bp, (nuint)(n * sizeof(ushort))).ThrowOnError();
+            }
+            return;
+        }
         _kernels.LaunchQ4eResidualToF32(q4.Reference, q4.Residual, q4.Xn, n, streamH);
         _stream.Synchronize();
         if (q4.PleHost is null || q4.PleHost.Length < n) q4.PleHost = new float[n];
@@ -439,6 +459,53 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             CudaDriverApi.cuMemcpyHtoD_v2(q4.Xn, (nint)hp, (nuint)(n * sizeof(float))).ThrowOnError();
         }
         _kernels.LaunchQ4eResidualFromF32(q4.Reference, q4.Xn, q4.Residual, n, streamH);
+    }
+
+    /// <summary>F32 -> BF16 round to nearest even, as <c>__float2bfloat16_rn</c> (NaN -> the canonical quiet NaN 0x7FFF).</summary>
+    internal static ushort Q4Bf16RoundNearestEven(float f)
+    {
+        uint u = BitConverter.SingleToUInt32Bits(f);
+        if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FFF;
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return (ushort)(u >> 16);
+    }
+
+    /// <summary>
+    /// A projection whose input and / or output is F16 scratch (<paramref name="xF16"/> / <paramref name="yF16"/>). The compact arm's per-chunk scratch is F16,
+    /// and the projections consume and produce F16 anyway (the F32 entry <see cref="Gemm"/> only converts at its edges), so this skips those conversions and
+    /// stores nothing wider (CLAUDE.md precision rule 1). With both flags false it is <see cref="Gemm"/>. F32 weights (synthetic fixtures) go through the
+    /// bounded F16 weight-dequant scratch like any prefill projection.
+    /// </summary>
+    private void Q4Gemm(nint weight, QuantizationType qt, nint x, bool xF16, nint y, bool yF16, int m, int k, int rows)
+    {
+        if (!xF16 && !yF16) { Gemm(weight, qt, x, y, m, k, rows); return; }
+        nint streamH = _stream.Handle;
+        nint xin = x, yout = y;
+        if (!xF16)
+        {
+            EnsureActivF16InScratch((long)rows * k);
+            _kernels.LaunchConvertF32ToF16(x, _activF16InScratch, checked(rows * k), streamH);
+            xin = _activF16InScratch;
+        }
+        if (!yF16)
+        {
+            EnsureActivF16OutScratch((long)rows * m);
+            yout = _activF16OutScratch;
+        }
+        if (rows == 1 && qt != QuantizationType.F32 && (qt == QuantizationType.F16 || _kernels.HasMmq(qt) || _kernels.HasQuantizedGemvKernel(qt)))
+        {
+            if (qt == QuantizationType.F16) CudaGemm.GemvF16(_cublas.Handle, weight, xin, yout, m, k, streamH);
+            else if (_kernels.HasMmq(qt) && !CudaKernels.ForceDirectGemv) _kernels.LaunchQuantizedGemvMmq(weight, qt, xin, yout, m, k, preqScratch: 0, streamH);
+            else _kernels.LaunchQuantizedGemv(weight, qt, xin, yout, m, k, streamH);
+        }
+        else
+        {
+            long totalElems = (long)m * k;
+            EnsureDequantScratchF16Weight(totalElems);   // #495: demand-sized, grow-only, admitted against free VRAM
+            _kernels.LaunchDequantToF16(weight, qt, _dequantScratchF16Weight, checked((int)totalElems), streamH);
+            CudaGemm.LinearF16(_cublas.Handle, xin, _dequantScratchF16Weight, yout, rows, k, m, streamH);
+        }
+        if (!yF16) _kernels.LaunchConvertF16ToF32(yout, y, checked(rows * m), streamH);
     }
 
     // ───────────────────────────────── QSA layer ─────────────────────────────────
@@ -468,14 +535,19 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         ApplyLoraSite("k_proj", normOut, k, tc);
         ApplyLoraSite("v_proj", normOut, v, tc);
         // The indexer reads the same block input (no LoRA site: it cannot be adapted).
-        Gemm(ix.QProj, ix.QQt, normOut, q4.Iq, ix.QOut, ix.QIn, tc);
-        Gemm(ix.KProj, ix.KQt, normOut, q4.Ik, ix.KOut, ix.KIn, tc);
+        bool compact = !q4.Reference;   // compact: the indexer q / k rows are F16 (the projection writes them in place)
+        Q4Gemm(ix.QProj, ix.QQt, normOut, false, q4.Iq, compact, ix.QOut, ix.QIn, tc);
+        Q4Gemm(ix.KProj, ix.KQt, normOut, false, q4.Ik, compact, ix.KOut, ix.KIn, tc);
 
         _kernels.LaunchRmsNormF32(q, attn.QNormDevice, q, d, eps, tc * nH, streamH);
         _kernels.LaunchRmsNormF32(k, attn.KNormDevice, k, d, eps, tc * nKv, streamH);
-        _kernels.LaunchRmsNormF32(q4.Iq, ix.QNorm, q4.Iq, idxDim, eps, tc * idxHeads, streamH);
         _kernels.LaunchRoPEF32(q, k, _state.PositionsDevice, tc, nH, nKv, d, _ropeDim, _ropeTheta, 1, streamH);
-        _kernels.LaunchRoPEF32(q4.Iq, q4.Iq, _state.PositionsDevice, tc, idxHeads, 0, idxDim, _ropeDim, _ropeTheta, 1, streamH);
+        if (compact) _kernels.LaunchQ4eIdxQPrepF16(q4.Iq, ix.QNorm, _state.PositionsDevice, tc, idxHeads, idxDim, eps, _ropeDim, _ropeTheta, streamH);
+        else
+        {
+            _kernels.LaunchRmsNormF32(q4.Iq, ix.QNorm, q4.Iq, idxDim, eps, tc * idxHeads, streamH);
+            _kernels.LaunchRoPEF32(q4.Iq, q4.Iq, _state.PositionsDevice, tc, idxHeads, 0, idxDim, _ropeDim, _ropeTheta, 1, streamH);
+        }
 
         // ── K/V -> F16 cache (cached) or per-call F16 scratch (uncached window) ──
         nint kc, vc;
