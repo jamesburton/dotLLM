@@ -1318,8 +1318,8 @@ Measured on Qwen4-35B-A3B UD-Q4_K_M + the Q8_0 head (`Qwen4ExpRowProbe specp`, w
 - *Device greedy argmax.* `IModel.ForwardGreedyArgMax` / `SupportsDeviceGreedyVerify`: a plain greedy round (no processors, no constraint) reads back K+1 ids
   instead of K+1 vocabulary rows (`argmax_rows_f32.comp`, the `IndexOfMax` contract incl. first NaN and +0 over -0); draft steps do the same
   (-0.9 ms per round). `DOTLLM_VK_Q4E_DEVICE_ARGMAX=0`, decoder `DOTLLM_DEVICE_GREEDY_VERIFY=0`.
-- *Packed Q8_0 shared experts* (`DOTLLM_VK_MOE_SHARED_PACKED=1`; still off by default on qwen4exp, which widens them to F16, a rule-2 expansion): the
-  2..8-row shared chain then rides the routed epochs (#1452), 3-row forward -1.5..1.8 ms, pp512 unchanged or better. Proposed as the default.
+- *Packed Q8_0 shared experts* (default ON on qwen4exp since #2239; `DOTLLM_VK_MOE_SHARED_PACKED=0` restores the F16 widening, a rule-2 expansion): the
+  2..8-row shared chain then rides the routed epochs (#1452), 3-row forward -1.5..1.8 ms, pp512 unchanged or better.
 - *Draft LM head copy* (`DOTLLM_VK_Q4E_MTP_DRAFT_LMHEAD=q4_k|q5_0|q5_1`, off): q4_k saves 2 ms per round but costs 2-6 % tokens/round; a wash.
 
 Result (same session, clean block): K=2 1.21 / 1.38 / 1.30 / 1.22x over plain (before 1.06-1.17x), 51.1-57.6 tok/s against llama.cpp `--spec-type draft-mtp`
