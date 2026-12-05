@@ -63,7 +63,13 @@ public sealed class VulkanQwen4ExpSmallRowTests
             }
             else if (rows <= 8)
             {
-                Assert.True(f32 > 0 && f16 > 0 && q8 > 0 && q4 > 0 && q51 > 0, "a 2..8-row fast path never ran");
+                Assert.True(f32 > 0 && q8 > 0 && q4 > 0 && q51 > 0, "a 2..8-row fast path never ran");
+                // #2239: the Q8_0 shared experts stay packed by default (rule 2), so their multi-row chain is Q8Multi and F16Multi must NOT run;
+                // DOTLLM_VK_MOE_SHARED_PACKED=0 restores the F16 widening and with it the F16 multi GEMVs.
+                if (VulkanQwen3MoeMoeUpload.SharedPackedEnabled(VulkanQwen4ExpTransformerModel.SharedPackedDefault))
+                    Assert.True(f16 == 0, $"packed shared experts must not take the F16 multi GEMV (ran {f16}x)");
+                else
+                    Assert.True(f16 > 0, "the widened shared experts never took the F16 multi GEMV");
             }
             else
             {
