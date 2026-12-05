@@ -116,6 +116,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     private readonly Qwen4ExpGatedResidualKernel _gr;
     private readonly GroupRmsNormF32Kernel _groupRms;
     internal GroupRmsNormOopF32Kernel? _groupRmsOop;
+    internal Qwen4ExpGrNormInjectKernel? _grNormInject;   // #2239 prefill-B: group norm + inject GEMV + gains in one dispatch (prefill rows)
     private readonly GdnPostScanGateF32Kernel _sigmoidGate;
     private readonly int _hidden, _streams, _lowRank, _vocab, _kvCapacity;
     private readonly float _eps;
@@ -355,7 +356,20 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     }
 
     /// <inheritdoc/>
-    public void ResetSequenceState() => _defaultState.Reset();
+    public void ResetSequenceState() { _core.Q4Submit.DrainPipelined(); _defaultState.Reset(); }   // drain first: an aborted pipelined forward may still be writing the state (#2239 V4)
+
+    /// <summary>Test hook (#2239 prefill-B): fill every forward scratch buffer (residual, group-norm output, low-rank, mix, gains, head residual) with NaN, so a
+    /// stage that is skipped cannot pass on the previous forward's leftovers.</summary>
+    internal void PoisonScratchForTest()
+    {
+        foreach (var b in new[] { _res, _xn, _low, _mix, _gains, _headRes })
+        {
+            if (b is null) continue;
+            var nan = new float[b.Size / 4];
+            Array.Fill(nan, float.NaN);
+            _device.Upload(nan, b);
+        }
+    }
 
     private void EnsureScratch(int seqLen)
     {
@@ -529,6 +543,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                                 IKvCache? kvCache, bool lastTokenLogitsOnly, VulkanQwen4ExpMtpState? mtp = null, int snapRows = 0, bool allRows = false)
     {
         ArgumentNullException.ThrowIfNull(state);
+        // A previous forward that threw mid-recording may have split submissions still in flight: finish them BEFORE state.Reset() / any
+        // buffer is re-created or overwritten, or they would race the new forward's host writes (#2239 V4).
+        _core.Q4Submit.DrainPipelined();
         if (snapRows == 0 && tokenIds.Length > MaxRowsPerForward && tokenIds.Length == positions.Length)
             return ForwardChunked(tokenIds, positions, deviceId, state, kvCache, lastTokenLogitsOnly, allRows, MaxRowsPerForward, mtp);
         if (snapRows > 0 && !ReferenceEquals(state, _defaultState))
@@ -566,7 +583,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
         bool resized = _core.Q4EnsureCapacity(T);
         EnsureScratch(T);
-        if (resized) { _gr.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _groupRmsOop?.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
+        if (resized) { _gr.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _groupRmsOop?.InvalidateDescriptorCache(); _grNormInject?.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
         _core.Q4UploadPositions(positions);
         if (!VulkanQwen4ExpQsa.Enabled && state.Length + T > _qsa.DenseLimit)
             throw new NotSupportedException("The QSA indexer is disabled (DOTLLM_VK_QWEN4EXP_QSA=0): attention is dense and only exact up to " +
@@ -604,6 +621,22 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             submit.SubmitAndWait();
         }
         void Barrier() => KernelSupport.ComputeTransferFullBarrier(cmd);
+        // #2239 V4: a half-layer boundary submits WITHOUT waiting (pipelined ring, PipelinedSplitDepth in flight) so the GPU does not idle
+        // through fence wait + host recording + submit 80 times per prefill. PipelinedSplitDepth = 0 restores the submit-and-wait split.
+        int halvesPerSubmit = PipelinedSplitDepth > 0 && PipelinedSplitRows > 0 ? Math.Max(1, PipelinedSplitRows / T) : 1;
+        int halvesSinceSplit = 0;
+        void SplitHalf()
+        {
+            if (++halvesSinceSplit < halvesPerSubmit) return;
+            halvesSinceSplit = 0;
+            if (PipelinedSplitDepth > 0)
+            {
+                submit.SplitSubmitPipelined(PipelinedSplitDepth); cmd = submit.CommandBuffer; PipelinedHalfSplits++;
+                SplitFaultHook?.Invoke(PipelinedHalfSplits);
+            }
+            else { End(); Begin(); }
+            _core.Q4Stage("~split_gap");   // profile-only: the boundary's idle time gets its own row instead of landing in the next half's first stage
+        }
 
         // Splitting a long prefill into per-half-layer submissions keeps each under the driver watchdog (the hybrid model does the same);
         // single-token decode runs as one command buffer except at the host PLE step.
@@ -710,7 +743,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _gr.RecordWrite(cmd, _res, st.NormOutput, _gains, T, S, H);
             Barrier();
             _core.Q4Stage("gr_write_x");
-            if (splitHalves) { End(); Begin(); }
+            if (splitHalves) SplitHalf();
 
             // ── MoE ──
             GrRead(_ffnGr[il], _res, T, inject: true);
@@ -720,7 +753,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _gr.RecordWrite(cmd, _res, st.NormOutput, _gains, T, S, H);
             Barrier();
             _core.Q4Stage("gr_write_x");
-            if (splitHalves) { End(); Begin(); }
+            if (splitHalves) SplitHalf();
             if (il == splitAt) { submit.SplitSubmit(); cmd = submit.CommandBuffer; DecodeSplits++; }
 
             if (Trace is { } tr)
@@ -863,8 +896,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         float[] emb = System.Buffers.ArrayPool<float>.Shared.Rent(embLen);
         try
         {
+            long g0 = System.Diagnostics.Stopwatch.GetTimestamp();
             _ple.GatherEmbeddings(tokenIds, pleState, emb.AsSpan(0, embLen));
+            long g1 = System.Diagnostics.Stopwatch.GetTimestamp();
             _device.Upload(emb.AsSpan(0, embLen), pg.Emb);
+            long g2 = System.Diagnostics.Stopwatch.GetTimestamp();
+            double gf = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            _core.Q4AddStageMs("host.ple_gather", (g1 - g0) * gf);   // profile-only rows (no-op when the stage profile is off)
+            _core.Q4AddStageMs("host.ple_emb_upload", (g2 - g1) * gf);
         }
         finally { System.Buffers.ArrayPool<float>.Shared.Return(emb); }
         pg.Record(_core, cmd, T);
@@ -881,7 +920,18 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // low-rank chain, M = 4 rows so latency-bound) runs concurrently with the down projection instead of after the mix-mean.
         bool fast = _groupRmsOop is not null && GrFused;
         if (fast) GrFusedReads++;
-        if (fast)
+        // #2239 prefill-B: at prefill rows the inject GEMM (M = S = 4 live rows of a 128-row coopmat tile, split-K + its own reduce) and the gains
+        // pass fold into the norm, which reads every element of xn anyway. Decode / verify rows keep the path below byte for byte.
+        bool normInject = fast && inject && !PerturbSkipInject && tokens >= GrNormInjectMinRows && GrNormInjectMinRows > 0 && _grNormInject is not null
+                          && w.InjectQt == QuantizationType.Q8_0;
+        if (normInject)
+        {
+            GrNormInjectReads++;
+            _grNormInject!.Record(cmd, src, w.Norm, _xn, w.Inject!, _gains, tokens, S, H, _eps);
+            KernelSupport.ComputeTransferFullBarrier(cmd);
+            _core.Q4Stage("gr.grouprms");
+        }
+        else if (fast)
         {
             _groupRmsOop!.Record(cmd, src, w.Norm, _xn, tokens, S, H, _eps);
             KernelSupport.ComputeTransferFullBarrier(cmd);
@@ -901,7 +951,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         bool xqReady = q8 && _core.Q4PrepareQ8Row(cmd, _xn, row);
         if (!(xqReady && _core.Q4RecordQ8Wide(cmd, kSplit: true, w.Down, _low, _lowRank, row)))
             _core.Q4RecordMatmul(cmd, w.Down, w.DownQt, _xn, _low, outputDim: _lowRank, inputDim: row, seqLen: tokens, xqReady: xqReady);
-        if (fast && inject) _core.Q4RecordMatmul(cmd, w.Inject!, w.InjectQt, _xn, _gains, outputDim: S, inputDim: row, seqLen: tokens);
+        if (fast && inject && !PerturbSkipInject && !normInject) _core.Q4RecordMatmul(cmd, w.Inject!, w.InjectQt, _xn, _gains, outputDim: S, inputDim: row, seqLen: tokens);
         KernelSupport.ComputeTransferFullBarrier(cmd);
         _core.Q4Stage("gr.down");
         _gr.RecordActivateLowRank(cmd, _low, tokens * _lowRank, S);
@@ -912,7 +962,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         KernelSupport.ComputeTransferFullBarrier(cmd);
         _core.Q4Stage("gr.up");
         _gr.RecordMixMean(cmd, dst, _mix, _xn, tokens, S, H);
-        if (inject && fast) _gr.RecordInjectGains(cmd, _gains, tokens, S);   // independent of the mix-mean: same barrier slot
+        if (inject && fast && !normInject) _gr.RecordInjectGains(cmd, _gains, tokens, S);   // independent of the mix-mean: same barrier slot
         KernelSupport.ComputeTransferFullBarrier(cmd);
         _core.Q4Stage("gr.mixmean");
         if (inject && !fast)
@@ -937,6 +987,47 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <c>DOTLLM_VK_Q4E_PREFETCH=0</c> turns it off at startup (A/B diagnostic - it never changes a result, only when the table pages become resident).
     /// </summary>
     public static bool NgramPrefetch { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PREFETCH") != "0";
+
+    /// <summary>
+    /// #2239 V4: split submissions a long prefill keeps in flight at a half-layer boundary (0 = the old submit-and-wait split). Default 3;
+    /// <c>DOTLLM_VK_Q4E_SPLIT_DEPTH</c> at startup or setting this per call (A/B). Bit-identical either way: same queue, same barriers.
+    /// </summary>
+    public static int PipelinedSplitDepth { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_SPLIT_DEPTH"), out int sd) && sd >= 0 ? sd : 3;
+
+    /// <summary>
+    /// #2239 V4: with pipelined splits, how many row-halves one submission may carry: a forward of T rows submits every
+    /// <c>max(1, PipelinedSplitRows / T)</c> half layers (0 = every half layer). Bounds the per-submission GPU time (watchdog) by work, not by layer count.
+    /// <c>DOTLLM_VK_Q4E_SPLIT_ROWS</c> at startup or setting this per call (A/B).
+    /// </summary>
+    public static int PipelinedSplitRows { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_SPLIT_ROWS"), out int sr) && sr >= 0 ? sr : 0;
+
+    /// <summary>
+    /// #2239 prefill-B: smallest row count whose gated-residual reads fold the inject projection and its gains into the group norm
+    /// (<see cref="Qwen4ExpGrNormInjectKernel"/>; F32 inject in place of the F16-staged coopmat GEMM, so not bit-identical). Default 17 (the forwards
+    /// that also split per half layer); 0 = never. <c>DOTLLM_VK_Q4E_GR_NORM_INJECT_MIN</c> at startup or setting this per call (A/B).
+    /// </summary>
+    public static int GrNormInjectMinRows { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_GR_NORM_INJECT_MIN"), out int nim) && nim >= 0 ? nim : 17;
+
+    /// <summary>Test hook (#2239 prefill-B): gated-residual reads recorded on the fused norm + inject kernel.</summary>
+    internal long GrNormInjectReads { get; private set; }
+
+    /// <summary>Perturbation (#2239 V4, timing attribution only - outputs are garbage): skip the 4-row inject GEMM of every gated-residual read.</summary>
+    internal static bool PerturbSkipInject { get; set; }
+
+    /// <summary>Test hook (#2239 V4): called after every pipelined split with the running split count; a test throws from it to abort a forward mid-recording with submissions in flight.</summary>
+    internal static Action<long>? SplitFaultHook { get; set; }
+
+    /// <summary>Test hook (#2239 V4): pipelined split submissions not yet retired.</summary>
+    internal int InFlightSplits => _core.Q4Submit.InFlightSplits;
+
+    /// <summary>Test hook (#2239 V4): times a forward found submissions left in flight by an aborted one and drained them.</summary>
+    internal long OrphanDrains => _core.Q4Submit.OrphanDrains;
+
+    /// <summary>Test hook (#2239 V4): half-layer boundaries recorded as pipelined (no-wait) splits.</summary>
+    public long PipelinedHalfSplits { get; private set; }
 
     private static int SplitHalvesAbove =
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_SPLIT_ABOVE"), out int sa) && sa >= 1 ? sa : 16;
@@ -985,6 +1076,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _disposed = true;
         _mtp?.Dispose();
         _ple?.Prefetcher?.Dispose();
+        _ple?.Dispose();   // the branch's private PLE host pool (#2239)
         _pleGpu?.Dispose();
         _defaultState.Dispose();
         foreach (var m in _moe) m.Dispose();
@@ -997,7 +1089,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _res?.Dispose(); _xn?.Dispose(); _low?.Dispose(); _mix?.Dispose(); _gains?.Dispose(); _headRes?.Dispose();
         _headIn?.Dispose(); _headLogits?.Dispose();
         _snapGdn?.Dispose(); _snapKernel?.Dispose();
-        _gr.Dispose(); _groupRms.Dispose(); _groupRmsOop?.Dispose(); _sigmoidGate.Dispose();
+        _gr.Dispose(); _groupRms.Dispose(); _groupRmsOop?.Dispose(); _grNormInject?.Dispose(); _sigmoidGate.Dispose();
         _core.Q4AttentionHook = null;
         _qsa.Dispose();
         _embStage?.Dispose();

@@ -11,6 +11,8 @@ public enum MoeGroupedKQuant
     Q5_K,
     /// <summary>Q6_K, 210-byte super-blocks.</summary>
     Q6_K,
+    /// <summary>IQ4_XS, 136-byte super-blocks. Only <see cref="MoeGroupedMatmulKQuantMmqKernel"/> serves it (#2239 V1); the coopmat IQ4_XS kernels are <see cref="MoeGroupedMatmulIqCoopmatKernel"/>.</summary>
+    Iq4Xs,
 }
 
 /// <summary>

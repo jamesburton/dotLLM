@@ -1,4 +1,4 @@
-﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using Architecture = DotLLM.Core.Configuration.Architecture;
@@ -849,6 +849,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         // previous prompt's conv history and SSM state before recording (mirrors the CPU host). Threaded state is untouched.
         if (kvCache is null && _activeSsm is null && positions[0] == 0)
             ResetSequenceState();
+        BindLoraOwners(kvCache, positions[0] > 0);   // #2143: before any recording; refuses a foreign continuation
 
         int hiddenSize = Config.HiddenSize;
         int numHeads = Config.NumAttentionHeads;
@@ -859,6 +860,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         bool scratchResized = _state.EnsureCapacity(seqLen);
         if (scratchResized)
             InvalidateKernelCaches();
+        EnsureRoutingCapture(seqLen);   // test seam (#2143); a bool check when off
 
         ValidateTokenIds(tokenIds);
         UploadPositions(positions);
@@ -898,10 +900,10 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
                         numHeads, numKvHeads, headDim, kvCache);
                     break;
                 case HybridLayerKind.Ffn when lw.Moe is { } moeLayer:
-                    RecordMoeFfnLayer(cmdBuf, moeLayer, seqLen);
+                    RecordMoeFfnLayer(cmdBuf, layer, moeLayer, seqLen);
                     break;
                 case HybridLayerKind.Ffn:
-                    RecordFfnLayer(cmdBuf, lw.Ffn!.Value, seqLen);
+                    RecordFfnLayer(cmdBuf, layer, lw.Ffn!.Value, seqLen);
                     break;
                 default:
                     throw new InvalidOperationException(
@@ -1014,34 +1016,59 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
 
-        // NemotronH does not currently expose a LoRA-aware Forward overload — the
-        // IModel default 5-arg Forward simply forwards to the 4-arg version, ignoring
-        // any adapter. Reject adapter-bearing requests up front so callers don't get
-        // silently un-adapted logits.
+        // Runtime LoRA (#2143): every request's adapter is admitted before any device work (#2108), so a refusal leaves no request half run.
+        bool anyAdapter = false;
+        for (int i = 0; i < requests.Count; i++)
+            if (requests[i].Adapter is { } ra) { RequireAdapterAcceptable(ra); anyAdapter = true; }
+
+        // 2+ requests need per-seq SSM state — a null would silently share the model-owned _ssmCache and
+        // corrupt concurrent decode (mirrors the Mamba-3 / Qwen3-MoE multi-seq contract). Checked before
+        // the adapter branch: adapted sequences share the same recurrent-state hazard.
+        if (requests.Count >= 2)
+        {
+            for (int i = 0; i < requests.Count; i++)
+            {
+                if (requests[i].SsmState is null)
+                    throw new ArgumentException(
+                        $"VulkanNemotronHTransformerModel.ForwardBatch with {requests.Count} requests requires " +
+                        $"every request to supply a per-seq SsmState; request[{i}] has none.",
+                        nameof(requests));
+            }
+        }
+
+        // A batch with an adapter runs per sequence through the adapter-aware forward, each request with its OWN adapter (or none):
+        // no cross-sequence fusion, because the stacked LM-head fan below has no delta hook.
+        // ... and every request's state ownership (#2143): a foreign continuation is refused before the first request runs.
         for (int i = 0; i < requests.Count; i++)
         {
-            if (requests[i].Adapter is not null)
-                throw new NotSupportedException(
-                    "VulkanNemotronHTransformerModel.ForwardBatch does not support LoRA adapters " +
-                    "(no NemotronH LoRA path today). Re-issue the request without an adapter or via " +
-                    "a host that supports LoRA (VulkanTransformerModel).");
+            var r = requests[i];
+            CheckLoraOwners(r.KvCache, ResolveSsm(r.SsmState) ?? _ssmCache, NemotronHLora.Applied(r.Adapter), r.Positions.Span[0] > 0);
+        }
+
+        if (anyAdapter)
+        {
+            AdmitBatchLoraUploads(requests);   // every upload of the batch admitted before any request runs (#2140)
+            var adapted = new ITensor[requests.Count];
+            try
+            {
+                for (int i = 0; i < requests.Count; i++)
+                {
+                    var r = requests[i];
+                    adapted[i] = ForwardAdapted(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.SsmState, r.Adapter);
+                }
+            }
+            catch
+            {
+                foreach (var t in adapted) t?.Dispose();
+                throw;
+            }
+            return adapted;
         }
 
         if (requests.Count == 1)
         {
             var r0 = requests[0];
             return new[] { Forward(r0.TokenIds.Span, r0.Positions.Span, deviceId, r0.KvCache, r0.SsmState) };
-        }
-
-        // 2+ requests need per-seq SSM state — a null would silently share the model-owned _ssmCache and
-        // corrupt concurrent decode (mirrors the Mamba-3 / Qwen3-MoE multi-seq contract).
-        for (int i = 0; i < requests.Count; i++)
-        {
-            if (requests[i].SsmState is null)
-                throw new ArgumentException(
-                    $"VulkanNemotronHTransformerModel.ForwardBatch with {requests.Count} requests requires " +
-                    $"every request to supply a per-seq SsmState; request[{i}] has none.",
-                    nameof(requests));
         }
 
         // Partition simple / complex. Simple = KvCache is a VulkanNemotronHKvCache
@@ -1180,6 +1207,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         // 1. ssm_in matmul: NormOutput[seqLen, hidden] @ InWeight^T → Zxbcdt[seqLen, inProjDim]
         RecordMatmul(cmdBuf, ssmW.InWeight, ssmW.InDeviceQuantType, _state.NormOutput, _state.Zxbcdt,
             outputDim: ssmW.InOutputDim, inputDim: ssmW.InInputDim, seqLen: seqLen, scale: ssmW.InScale);
+        ApplyLoraVk(cmdBuf, absoluteLayerIndex, "in_proj", _state.NormOutput, _state.Zxbcdt, seqLen, ssmW.InInputDim, ssmW.InOutputDim);   // after the per-tensor scale (#2143)
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         ProfMark(cmdBuf, VulkanOpProfiler.Cat.ProjGdn);
 
@@ -1309,6 +1337,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         // 12. ssm_out matmul: SsmY @ OutWeight^T → NormOutput.
         RecordMatmul(cmdBuf, ssmW.OutWeight, ssmW.OutDeviceQuantType, _state.SsmY, _state.NormOutput,
             outputDim: ssmW.OutOutputDim, inputDim: ssmW.OutInputDim, seqLen: seqLen, scale: ssmW.OutScale);
+        ApplyLoraVk(cmdBuf, absoluteLayerIndex, "out_proj", _state.SsmY, _state.NormOutput, seqLen, ssmW.OutInputDim, ssmW.OutOutputDim);
         ProfMark(cmdBuf, VulkanOpProfiler.Cat.ProjGdn);
     }
 
@@ -1353,6 +1382,9 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
             outputDim: attnW.KOutputDim, inputDim: attnW.KInputDim, seqLen: seqLen);
         RecordMatmul(cmdBuf, attnW.V, attnW.VDeviceQuantType, _state.NormOutput, _state.V,
             outputDim: attnW.VOutputDim, inputDim: attnW.VInputDim, seqLen: seqLen);
+        ApplyLoraVk(cmdBuf, absoluteLayerIndex, "q_proj", _state.NormOutput, _state.Q, seqLen, attnW.QInputDim, attnW.QOutputDim);
+        ApplyLoraVk(cmdBuf, absoluteLayerIndex, "k_proj", _state.NormOutput, _state.K, seqLen, attnW.KInputDim, attnW.KOutputDim);
+        ApplyLoraVk(cmdBuf, absoluteLayerIndex, "v_proj", _state.NormOutput, _state.V, seqLen, attnW.VInputDim, attnW.VOutputDim);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         ProfMark(cmdBuf, VulkanOpProfiler.Cat.ProjAttn);
 
@@ -1438,6 +1470,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         // Output projection → NormOutput (mirrors the GQA contract for the residual add).
         RecordMatmul(cmdBuf, attnW.O, attnW.ODeviceQuantType, _state.AttnOutput, _state.NormOutput,
             outputDim: attnW.OOutputDim, inputDim: attnW.OInputDim, seqLen: seqLen);
+        ApplyLoraVk(cmdBuf, absoluteLayerIndex, "o_proj", _state.AttnOutput, _state.NormOutput, seqLen, attnW.OInputDim, attnW.OOutputDim);
         ProfMark(cmdBuf, VulkanOpProfiler.Cat.ProjAttn);
     }
 
@@ -1446,12 +1479,13 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
     /// → Down matmul into NormOutput.
     /// </summary>
     private void RecordFfnLayer(
-        nint cmdBuf, VulkanNemotronHWeights.FfnLayerBuffers ffnW, int seqLen)
+        nint cmdBuf, int layer, VulkanNemotronHWeights.FfnLayerBuffers ffnW, int seqLen)
     {
         int intermediateSize = ffnW.UpOutputDim;
 
         RecordMatmul(cmdBuf, ffnW.Up, ffnW.UpDeviceQuantType, _state.NormOutput, _state.FfnIntermediate,
             outputDim: ffnW.UpOutputDim, inputDim: ffnW.UpInputDim, seqLen: seqLen);
+        ApplyLoraVk(cmdBuf, layer, "up_proj", _state.NormOutput, _state.FfnIntermediate, seqLen, ffnW.UpInputDim, ffnW.UpOutputDim);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
 
         _reluSquared.Record(cmdBuf, _state.FfnIntermediate, n: seqLen * intermediateSize);
@@ -1459,6 +1493,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
 
         RecordMatmul(cmdBuf, ffnW.Down, ffnW.DownDeviceQuantType, _state.FfnIntermediate, _state.NormOutput,
             outputDim: ffnW.DownOutputDim, inputDim: ffnW.DownInputDim, seqLen: seqLen);
+        ApplyLoraVk(cmdBuf, layer, "down_proj", _state.FfnIntermediate, _state.NormOutput, seqLen, ffnW.DownInputDim, ffnW.DownOutputDim);
         ProfMark(cmdBuf, VulkanOpProfiler.Cat.ProjFfn);
     }
 
@@ -1889,7 +1924,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
     /// this layer's own. Reads the pre-normed activations from <c>NormOutput</c>, leaves the result there. The shared expert and
     /// <c>latent_down</c> run first: they read <c>NormOutput</c>, which the routed output overwrites.
     /// </summary>
-    private void RecordMoeFfnLayer(nint cmdBuf, VulkanNemotronHWeights.MoeLayerBuffers m, int seqLen)
+    private void RecordMoeFfnLayer(nint cmdBuf, int layer, VulkanNemotronHWeights.MoeLayerBuffers m, int seqLen)
     {
         var k = _moe ?? throw new InvalidOperationException("MoE kernels were not created for a model with a routed layer.");
         int hidden = Config.HiddenSize;
@@ -1909,18 +1944,25 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         if (latent)
             RecordMatmul(cmdBuf, m.LatentDown!, m.LatentDownDeviceQuantType, _state.NormOutput, _state.MoeLatentIn!,
                 outputDim: m.LatentSize, inputDim: hidden, seqLen: seqLen);
+        // Runtime LoRA (#2143): the deltas of the dense MoE sites join their outputs BEFORE relu-squared / the router top-k / the expert broadcast read them.
+        ApplyLoraVk(cmdBuf, layer, NemotronHLora.SharedUp, _state.NormOutput, _state.FfnIntermediate, seqLen, hidden, sharedInter);
+        ApplyLoraVk(cmdBuf, layer, NemotronHLora.Router, _state.NormOutput, _state.MoeRouterLogits!, seqLen, hidden, numE);
+        if (latent) ApplyLoraVk(cmdBuf, layer, NemotronHLora.LatentDown, _state.NormOutput, _state.MoeLatentIn!, seqLen, hidden, m.LatentSize);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         ProfMark(cmdBuf, VulkanOpProfiler.Cat.MoeDense);
 
         _reluSquared.Record(cmdBuf, _state.FfnIntermediate, n: seqLen * sharedInter);
         k.Router.Record(cmdBuf, _state.MoeRouterLogits!, m.SelectionBias, _state.MoeTopkIndices!, _state.MoeTopkWeights!,
             seqLen: seqLen, numExperts: numE, k: topK, normTopKProb: m.NormalizeWeights, weightsScale: m.WeightsScale);
+        RecordRoutingCapture(cmdBuf, layer, seqLen, topK);
         // A small batch keeps the per-(token, slot) indexed kernels, so each row matches its decode step bit for bit (#1237).
-        var grouped = seqLen >= MoeGroupedMinTokens && (seqLen > RowExactMaxTokens || !RowExactEnabled) ? SelectGroupedPath(k, m, expertDim) : GroupedPath.None;
+        // An active adapter takes the indexed (non-grouped, no xDiv) expert path: its expanded rows are where the per-expert delta hooks in (the grouped coopmat / MMQ prefill has none).
+        bool loraActive = _currentLora is not null;
+        var grouped = !loraActive && seqLen >= MoeGroupedMinTokens && (seqLen > RowExactMaxTokens || !RowExactEnabled) ? SelectGroupedPath(k, m, expertDim) : GroupedPath.None;
         // #1049: a K-quant up bank on the MMVQ arm reads the per-token rows directly (xDiv = topK), so neither the topK-fold broadcast
         // nor the topK-fold quantize is needed.
         // #1057: so does an IQ-family up bank (its MMVQ kernel takes the same xDiv).
-        bool xdivUp = grouped == GroupedPath.None && MoeXDivEnabled && k.CanMmvq(m.UpBankQuantType)
+        bool xdivUp = grouped == GroupedPath.None && !loraActive && MoeXDivEnabled && k.CanMmvq(m.UpBankQuantType)
             && (m.UpBankQuantType is QuantizationType.Q4_K or QuantizationType.Q5_K or QuantizationType.Q6_K || k.IqMmvq(m.UpBankQuantType) is not null);
         if (grouped == GroupedPath.None && !xdivUp)
             k.Broadcast.Record(cmdBuf, expertIn, _state.MoeExpandedInput!, seqLen: seqLen, topK: topK, hidden: expertDim);
@@ -1934,6 +1976,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         }
         RecordMatmul(cmdBuf, m.SharedDown, m.SharedDownDeviceQuantType, _state.FfnIntermediate, _state.MoeSharedOut!,
             outputDim: hidden, inputDim: sharedInter, seqLen: seqLen);
+        ApplyLoraVk(cmdBuf, layer, NemotronHLora.SharedDown, _state.FfnIntermediate, _state.MoeSharedOut!, seqLen, sharedInter, hidden);
         if (_prof is not null)
         {
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
@@ -1951,6 +1994,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
             RecordExpertMatmul(cmdBuf, k, m.UpBankQuantType, m.UpBank, _state.MoeExpandedInput!, _state.MoeExpandedInputXq!, _state.MoeExpandedInputXds!,
                 _state.MoeUpInter!, mDim: inter, kDim: expertDim, rows: rows, numExperts: numE);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        ApplyExpertLoraVk(cmdBuf, layer, "up_proj", _state.MoeExpandedInput!, _state.MoeUpInter!, rows, expertDim, inter);
 
         _reluSquared.Record(cmdBuf, _state.MoeUpInter!, n: rows * inter);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
@@ -1958,6 +2002,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         RecordExpertMatmul(cmdBuf, k, m.DownBankQuantType, m.DownBank, _state.MoeUpInter!, _state.MoeUpInterXq!, _state.MoeUpInterXds!,
             _state.MoeDownRows!, mDim: expertDim, kDim: inter, rows: rows, numExperts: numE);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        ApplyExpertLoraVk(cmdBuf, layer, "down_proj", _state.MoeUpInter!, _state.MoeDownRows!, rows, inter, expertDim);
 
         k.Scatter.Record(cmdBuf, _state.MoeDownRows!, _state.MoeTopkWeights!, routedOut, seqLen: seqLen, topK: topK, hiddenSize: expertDim);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
@@ -1970,6 +2015,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
             // are behind the barriers above.
             RecordMatmul(cmdBuf, m.LatentUp!, m.LatentUpDeviceQuantType, _state.MoeLatentOut!, _state.NormOutput,
                 outputDim: hidden, inputDim: m.LatentSize, seqLen: seqLen);
+            ApplyLoraVk(cmdBuf, layer, NemotronHLora.LatentUp, _state.MoeLatentOut!, _state.NormOutput, seqLen, m.LatentSize, hidden);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
         }
 
@@ -2332,6 +2378,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
 
     private void InvalidateKernelCaches()
     {
+        InvalidateLoraCaches();
         _matmul.InvalidateDescriptorCache();
         _embedGather?.InvalidateDescriptorCache();
         _matmulQ8.InvalidateDescriptorCache();
@@ -2806,6 +2853,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
     public void Dispose()
     {
         _gumbelHostDrawer?.Dispose();
+        _loraCache?.Dispose(); _loraTmp?.Dispose(); DisposeLoraKernels(); DisposeRoutingCapture();
         DisposeDFlash();
         // Phase 5f mirror — ForwardBatch lm_head scratch (null when never invoked).
         _batchScratch?.Dispose();
