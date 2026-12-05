@@ -3714,6 +3714,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         _mtpPlanar?.Dispose();
         _draftRows?.Dispose();
         _moeUnitScale?.Dispose();
+        _q4RouteCapture?.Dispose();
         _state.Dispose();
         _weights.Dispose();
         _gdnCache.Dispose();
