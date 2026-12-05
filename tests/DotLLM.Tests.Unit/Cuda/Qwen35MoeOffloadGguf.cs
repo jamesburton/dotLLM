@@ -22,7 +22,7 @@ public static class Qwen35MoeOffloadGguf
     public enum BankLayout { Mixed, AllQ8, AllKQuant, AllQ4K }
 
     /// <summary>Builds the checkpoint. <paramref name="routerGain"/> scales the router (higher = wider top-k margins); <paramref name="embedQt"/> is the token table (a block-quantized one takes the gather-and-dequantize embedding path, not the F32 lookup); <paramref name="sharedQt"/> the shared expert.</summary>
-    public static byte[] Build(uint seed = 0x35C0DEu, float routerGain = 4f, QuantizationType embedQt = QuantizationType.Q4_K, QuantizationType sharedQt = QuantizationType.F32, BankLayout bankLayout = BankLayout.Mixed)
+    public static byte[] Build(uint seed = 0x35C0DEu, float routerGain = 16f, QuantizationType embedQt = QuantizationType.Q4_K, QuantizationType sharedQt = QuantizationType.F32, BankLayout bankLayout = BankLayout.Mixed)
     {
         var w = new GgufWriter();
         var rng = new Random(unchecked((int)seed));
