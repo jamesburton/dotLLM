@@ -74,6 +74,7 @@ internal sealed unsafe class CudaNemotronHSsmStateCache : ISsmState
             throw new ArgumentException(
                 "Destination CudaNemotronHSsmStateCache shape does not match this cache's shape.", nameof(destination));
         }
+        DotLLM.Core.Lora.LoraOwnership.Copy(this, destination);   // the copy carries the adapter that wrote the history (#2143)
 
         if (_numSsmLayers == 0) return;
 
@@ -138,6 +139,7 @@ internal sealed unsafe class CudaNemotronHSsmStateCache : ISsmState
     public void Reset()
     {
         ThrowIfDisposed();
+        DotLLM.Core.Lora.LoraOwnership.Clear(this);   // a reset state has no adapter history (#2143)
         if (_numSsmLayers == 0) return;
         long convBytes = (long)_numSsmLayers * _convStateElements * sizeof(float);
         long stateBytes = (long)_numSsmLayers * _ssmStateElements * sizeof(float);
