@@ -931,7 +931,8 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
             kernels.MoeExpertOffsets = MoeExpertOffsetsKernel.Create(device, spvDir);
             if (Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_INDIRECT_TILES") != "0" && MoeBuildTileListKernel.IsSupportedOn(spvDir))
                 kernels.MoeBuildTileList = MoeBuildTileListKernel.Create(device, spvDir);
-                kernels.MoeBuildTileListSplit = MoeBuildTileListSplitKernel.TryCreate(device, spvDir);   // #2239 prefill-B
+                if (VulkanQwen3MoeHybridTransformerModel.MoeTileSplit)   // #2239 prefill-B: only when the (measured-neutral) A/B switch is on at load
+                    kernels.MoeBuildTileListSplit = MoeBuildTileListSplitKernel.TryCreate(device, spvDir);
             if (Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_FUSED_GLUE") != "0"
                 && MoeExpandGatherGroupF32Kernel.IsSupportedOn(spvDir) && MoeWeightedScatterGroupedF32Kernel.IsSupportedOn(spvDir))
             {
@@ -996,10 +997,10 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         {
             if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q4_K))
                 kernels.MoeGroupedQ4KMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Q4_K);
-            kernels.MoeGroupedQ4KMmq?.EnsureSixteenRow(spvDir);   // #2239 prefill-B
+            if (VulkanQwen3MoeHybridTransformerModel.MoeTileSplit) kernels.MoeGroupedQ4KMmq?.EnsureSixteenRow(spvDir);   // #2239 prefill-B (A/B switch on at load)
             if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q5_K))
                 kernels.MoeGroupedQ5KMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Q5_K);
-            kernels.MoeGroupedQ5KMmq?.EnsureSixteenRow(spvDir);   // #2239 prefill-B
+            if (VulkanQwen3MoeHybridTransformerModel.MoeTileSplit) kernels.MoeGroupedQ5KMmq?.EnsureSixteenRow(spvDir);   // #2239 prefill-B (A/B switch on at load)
             if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Iq4Xs))
                 kernels.MoeGroupedIq4XsMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Iq4Xs);
             kernels.SwiGluQuantizeRows = SwiGluQuantizeRowsKernel.TryCreate(device, spvDir);

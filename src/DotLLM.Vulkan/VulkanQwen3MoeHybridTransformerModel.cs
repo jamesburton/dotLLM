@@ -2220,7 +2220,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// <summary>
     /// #2239 prefill-B: grouped dp4a MMQ layers at the 32-row tile give experts owning &lt;= 16 rows the 16-row kernels (two work lists; bit-identical).
     /// Measured NEUTRAL in the model (pp512 0.994-1.028, pp2048 0.965-1.010 block ratios) although 7% faster kernel-only; off by default,
-    /// <c>DOTLLM_VK_MOE_TILE_SPLIT=1</c> at startup (or setting this per call) turns it on (A/B).
+    /// <c>DOTLLM_VK_MOE_TILE_SPLIT=1</c> at startup turns it on (the 16-row kernels and the split builder are only created then; setting this per call afterwards A/Bs).
     /// </summary>
     internal static bool MoeTileSplit { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TILE_SPLIT") == "1";
 
