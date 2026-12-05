@@ -163,8 +163,9 @@ public sealed class VulkanQwen4ExpLastRowPruneTests : IDisposable
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var rig = new Q4eRig(VulkanQwen4ExpParityTests.Build(0), spvDir);
+        rig.Vk.SetPlannedRows(16, "test: a small per-forward cap so a short call is chunked");   // shrinking only lowers the cap; the scratch stays larger
         int cap = rig.Vk.MaxRowsPerForward, T = cap + 3;
-        Skip.If(T > rig.Config.MaxSequenceLength, "rig sequence length below one chunk boundary");
+        Assert.Equal(16, cap);
         var ids = VulkanQwen4ExpParityTests.Ids(T, rig.Config.VocabSize, seed: 12);
         VulkanQwen4ExpTransformerModel.LastLayerPrune = true;
 
