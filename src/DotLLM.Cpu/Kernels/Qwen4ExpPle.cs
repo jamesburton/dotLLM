@@ -512,6 +512,100 @@ public sealed class Qwen4ExpPleBranch
         }
     }
 
+    /// <summary>
+    /// <see cref="Apply"/> over a BF16 residual (<paramref name="residualBf16"/> <c>[tokens, hc*hidden]</c>, raw BF16 bits), read and written in place (#2228). The CUDA host keeps
+    /// its residual in BF16, so this stages 2 bytes per element instead of widening the whole residual into an F32 buffer. The arithmetic is the F32 one:
+    /// every element is widened (exact), the gate / conv terms are added in F32 in registers and the sum is rounded to BF16 (nearest even) once, so the result is
+    /// bit-identical to widen -> <see cref="Apply"/> -> round; there is no BF16 add anywhere.
+    /// </summary>
+    /// <param name="tokens">Raw token ids of this chunk.</param>
+    /// <param name="state">Per-sequence state.</param>
+    /// <param name="residualBf16">BF16 residual bits <c>[tokens, hc*hidden]</c>, updated in place.</param>
+    public void ApplyBf16(ReadOnlySpan<int> tokens, Qwen4ExpPleState state, Span<ushort> residualBf16)
+    {
+        int T = tokens.Length, row = _hc * _hidden, numHeads = NumHeads;
+        if (residualBf16.Length < (long)T * row) throw new ArgumentException("residual too small.", nameof(residualBf16));
+
+        float[] emb = ArrayPool<float>.Shared.Rent(T * numHeads * _rowDim);
+        float[] key = ArrayPool<float>.Shared.Rent(T * row);
+        float[] value = ArrayPool<float>.Shared.Rent(T * _hidden);
+        try
+        {
+            GatherEmbeddings(tokens, state, emb);
+            var embSpan = emb.AsSpan(0, T * numHeads * _rowDim);
+            _keyProj(embSpan, key.AsSpan(0, T * row), T);
+            _valueProj(embSpan, value.AsSpan(0, T * _hidden), T);
+            ApplyProjectedBf16(tokens, state, residualBf16, key, value);
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(emb); ArrayPool<float>.Shared.Return(key); ArrayPool<float>.Shared.Return(value);
+        }
+    }
+
+    /// <summary>The BF16-residual twin of <see cref="ApplyProjected"/> (see <see cref="ApplyBf16"/>): only the residual read (query norm) and the final add differ.</summary>
+    public void ApplyProjectedBf16(ReadOnlySpan<int> tokens, Qwen4ExpPleState state, Span<ushort> residualBf16, Span<float> key, ReadOnlySpan<float> value)
+    {
+        int T = tokens.Length, row = _hc * _hidden;
+        if (residualBf16.Length < (long)T * row) throw new ArgumentException("residual too small.", nameof(residualBf16));
+        float[] query = ArrayPool<float>.Shared.Rent(T * row);
+        float[] gate = ArrayPool<float>.Shared.Rent(T * _hc);
+        float[] gated = ArrayPool<float>.Shared.Rent(T * row);
+        float[] normed = ArrayPool<float>.Shared.Rent(T * row);
+        float[] conv = ArrayPool<float>.Shared.Rent(T * row);
+        float[] rowBuf = ArrayPool<float>.Shared.Rent(row);   // one widened residual row at a time: no [T, row] F32 copy of the residual
+        try
+        {
+            Qwen4ExpGatedResidual.GroupRmsNorm(key, _normKey, _hc, _hidden, _eps, key, T);
+            for (int t = 0; t < T; t++)
+            {
+                WidenBf16(residualBf16.Slice(t * row, row), rowBuf);
+                Qwen4ExpGatedResidual.GroupRmsNorm(rowBuf, _normQuery, _hc, _hidden, _eps, query.AsSpan(t * row, row), 1);
+            }
+
+            Qwen4ExpPle.ComputeGate(key, query, _hc, _hidden, gate, T);
+            Qwen4ExpPle.ApplyGate(gate, value, _hc, _hidden, gated, T);
+            Qwen4ExpGatedResidual.GroupRmsNorm(gated, _normConv, _hc, _hidden, _eps, normed, T);
+            if (state.RecordRowCount > 0)
+                state.RecordRows(tokens, normed.AsSpan(0, T * row), Math.Min(state.RecordRowCount, T - 1));
+            Qwen4ExpPle.DilatedConvSilu(normed.AsSpan(0, T * row), state.ConvHistory, _convTap, _convKernel, _ngram,
+                                        row, conv.AsSpan(0, T * row), T);
+
+            // R' = rn_bf16((R + gated) + conv), the F32 order of ApplyProjected, rounded once.
+            for (int t = 0; t < T; t++)
+            {
+                var rb = residualBf16.Slice(t * row, row);
+                WidenBf16(rb, rowBuf);
+                var rf = rowBuf.AsSpan(0, row);
+                TensorPrimitives.Add(rf, gated.AsSpan(t * row, row), rf);
+                TensorPrimitives.Add(rf, conv.AsSpan(t * row, row), rf);
+                for (int i = 0; i < row; i++) rb[i] = RoundBf16(rf[i]);
+            }
+
+            Qwen4ExpPle.AdvanceHistory(state.TokenHistory, tokens);
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(query); ArrayPool<float>.Shared.Return(gate); ArrayPool<float>.Shared.Return(gated);
+            ArrayPool<float>.Shared.Return(normed); ArrayPool<float>.Shared.Return(conv); ArrayPool<float>.Shared.Return(rowBuf);
+        }
+    }
+
+    private static void WidenBf16(ReadOnlySpan<ushort> src, Span<float> dst)
+    {
+        for (int i = 0; i < src.Length; i++) dst[i] = BitConverter.Int32BitsToSingle(src[i] << 16);
+    }
+
+    /// <summary>F32 -> BF16 round to nearest even (NaN -> the canonical quiet NaN 0x7FFF), the device's <c>__float2bfloat16_rn</c>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static ushort RoundBf16(float f)
+    {
+        uint u = BitConverter.SingleToUInt32Bits(f);
+        if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FFF;
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return (ushort)(u >> 16);
+    }
+
     /// <summary>Elements of the gathered embedding of <paramref name="tokens"/> tokens (<c>tokens * NumHeads * rowDim</c>).</summary>
     public int EmbeddingLength(int tokens) => tokens * NumHeads * _rowDim;
 

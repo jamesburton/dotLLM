@@ -47,7 +47,6 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     }
 
     // Stage-1 tmp storage (#2110): BF16 by default, DOTLLM_LORA_TMP=f32 opts out; parsed with the Qwen3.5 hybrid's strict parser (an unknown value throws instead of silently defaulting).
-    private static bool? s_tmpBf16Env;
 
     private readonly CudaLoraWeightsF16 _weights;
     private nint _tmp;                 // [rows, rank], BF16 (default) or F32
@@ -66,7 +65,60 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     /// <summary>Overrides the stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 unless it is <c>f32</c>).</summary>
     public bool? TmpBf16Override { get; set; }
 
-    private bool TmpBf16 => TmpBf16Override ?? (s_tmpBf16Env ??= Architectures.CudaQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")));
+    /// <summary>Stage-1 tmp storage of the fused delta (#2228).</summary>
+    public enum TmpStorage
+    {
+        /// <summary>F32, 4 bytes per element.</summary>
+        F32,
+        /// <summary>BF16, 2 bytes per element (the Qwen4-Exp host's default).</summary>
+        Bf16,
+        /// <summary>q8_0: int8 plus an F16 scale per 32 ranks.</summary>
+        Q8_0,
+    }
+
+    /// <summary>Test seam (#2228): stage-1 tmp storage; wins over <see cref="TmpBf16Override"/> and <c>DOTLLM_LORA_TMP</c> (which also accepts <c>q8_0</c> here).</summary>
+    public TmpStorage? TmpStorageOverride { get; set; }
+
+    /// <summary>Test seam: kernel mutant of the q8_0 stage 1 (0 = none, 1 = scale stored as 1, 2 = truncate instead of round).</summary>
+    internal int Q8Mutant { get; set; }
+
+    private static string? s_tmpEnvText;
+    private static TmpStorage? s_tmpStorageEnv;
+
+    private TmpStorage Storage
+    {
+        get
+        {
+            if (TmpStorageOverride is { } o) return o;
+            if (TmpBf16Override is { } b) return b ? TmpStorage.Bf16 : TmpStorage.F32;
+            string? env = Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP");
+            if (s_tmpStorageEnv is null || !string.Equals(s_tmpEnvText, env, StringComparison.Ordinal))
+            {
+                s_tmpStorageEnv = env is not null && env.Equals("q8_0", StringComparison.OrdinalIgnoreCase) ? TmpStorage.Q8_0
+                    : Architectures.CudaQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(env) ? TmpStorage.Bf16 : TmpStorage.F32;
+                s_tmpEnvText = env;
+            }
+            return s_tmpStorageEnv.Value;
+        }
+    }
+
+    private long TmpBytes(int rows) => Storage switch
+    {
+        TmpStorage.Q8_0 => CudaKernels.LoraQ8TmpBytes(rows, _weights.Rank),
+        TmpStorage.Bf16 => (long)rows * _weights.Rank * sizeof(ushort),
+        _ => (long)rows * _weights.Rank * sizeof(float),
+    };
+
+    private void LaunchDelta(CudaKernels kernels, nint x, nint b, nint a, nint y, int rows, int inDim, int outDim, int rank, float scale, nint stream)
+    {
+        var st = Storage;
+        if (st == TmpStorage.Q8_0)
+        {
+            if (!kernels.HasLoraDeltaQ8) throw new NotSupportedException("LoRA q8_0 stage-1 tmp: lora_delta_f16_q8.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
+            kernels.LaunchLoraDeltaQ8(x, b, a, _tmp, y, rows, inDim, outDim, rank, scale, stream, Q8Mutant);
+        }
+        else kernels.LaunchLoraDeltaF16(x, b, a, _tmp, y, rows, inDim, outDim, rank, scale, stream, rank, st == TmpStorage.Bf16);
+    }
 
     /// <summary>Number of <see cref="Apply"/> calls that found a site and ran the delta (lets a test prove the hook was reached).</summary>
     public long AppliedSites { get; private set; }
@@ -108,8 +160,7 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         if (scale == 0f) return;   // y + 0 would turn -0 into +0: leave y untouched
         if (Mutation == Mutant.DropScale) scale = 1f;
         int rank = _weights.Rank;
-        bool bf16 = TmpBf16;
-        EnsureTmp((long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
+        EnsureTmp(TmpBytes(rows));
 
         if (Mutation == Mutant.SwapDims)
         {
@@ -125,14 +176,14 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
                 CudaDriverApi.cuMemsetD8_v2(aPad, 0, (nuint)(aBytes + Pad)).ThrowOnError();
                 CudaDriverApi.cuMemcpyDtoDAsync_v2(bPad, b, (nuint)bBytes, stream).ThrowOnError();
                 CudaDriverApi.cuMemcpyDtoDAsync_v2(aPad, a, (nuint)aBytes, stream).ThrowOnError();
-                kernels.LaunchLoraDeltaF16(x, bPad, aPad, _tmp, y, rows, outDim, inDim, rank, scale, stream, rank, bf16);
+                LaunchDelta(kernels, x, bPad, aPad, y, rows, outDim, inDim, rank, scale, stream);
                 CudaDriverApi.cuStreamSynchronize(stream).ThrowOnError();
             }
             finally { CudaDriverApi.cuMemFree_v2(bPad); CudaDriverApi.cuMemFree_v2(aPad); }
         }
         else
         {
-            kernels.LaunchLoraDeltaF16(x, b, a, _tmp, y, rows, inDim, outDim, rank, scale, stream, rank, bf16);   // y += scale * A (B x), F32 accumulate
+            LaunchDelta(kernels, x, b, a, y, rows, inDim, outDim, rank, scale, stream);   // y += scale * A (B x), F32 accumulate
         }
         AppliedSites++;
     }
@@ -158,9 +209,8 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         if (scale == 0f) return;   // y + 0 would turn -0 into +0: leave y untouched
         if (Mutation == Mutant.DropScale) scale = 1f;
         int rank = _weights.Rank;
-        bool bf16 = TmpBf16;
-        EnsureTmp((long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
-        kernels.LaunchLoraDeltaF16(x, b, a, _tmp, y, rows, inDim, outDim, rank, scale, stream, rank, bf16);   // y += scale * A (B x), F32 accumulate
+        EnsureTmp(TmpBytes(rows));
+        LaunchDelta(kernels, x, b, a, y, rows, inDim, outDim, rank, scale, stream);   // y += scale * A (B x), F32 accumulate
         AppliedSites++;
     }
 
@@ -181,10 +231,9 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         if (Mutation == Mutant.DropScale) scale = 1f;
         int k = Mutation == Mutant.WrongSharedSlice ? (sliceIndex + 1) % sliceCount : sliceIndex;
         int rank = _weights.Rank;
-        bool bf16 = TmpBf16;
-        EnsureTmp((long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
+        EnsureTmp(TmpBytes(rows));
         nint aSlice = a + (nint)((long)k * sliceWidth * rank * sizeof(ushort));
-        kernels.LaunchLoraDeltaF16(x, b, aSlice, _tmp, y, rows, inDim, sliceWidth, rank, scale, stream, rank, bf16);
+        LaunchDelta(kernels, x, b, aSlice, y, rows, inDim, sliceWidth, rank, scale, stream);
         AppliedSites++;
     }
 
@@ -228,10 +277,9 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
             _blockBytes += bytes;
         }
         int e = Mutation == Mutant.WrongSharedSlice ? (sliceIndex + 1) % sliceCount : sliceIndex;
-        bool bf16 = TmpBf16;
-        EnsureTmp((long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
+        EnsureTmp(TmpBytes(rows));
         nint block = blocks + (nint)((long)e * rank * sliceWidth * sizeof(ushort));
-        kernels.LaunchLoraDeltaF16(x, block, a, _tmp, y, rows, sliceWidth, outDim, rank, scale, stream, rank, bf16);
+        LaunchDelta(kernels, x, block, a, y, rows, sliceWidth, outDim, rank, scale, stream);
         AppliedSites++;
     }
 
@@ -247,7 +295,7 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     /// <param name="rows">The forward's token count (no site of it runs more rows).</param>
     public void ReserveTmp(int rows)
     {
-        if (rows > 0) EnsureTmp((long)rows * _weights.Rank * (TmpBf16 ? sizeof(ushort) : sizeof(float)));
+        if (rows > 0) EnsureTmp(TmpBytes(rows));
     }
 
     private void EnsureTmp(long bytes)

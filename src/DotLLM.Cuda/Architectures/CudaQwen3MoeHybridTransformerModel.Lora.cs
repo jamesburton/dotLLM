@@ -30,6 +30,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 by default, <c>f32</c> opts out; as the Qwen3.5 hybrid).</summary>
     internal bool? LoraTmpBf16Override { get; set; }
 
+    /// <summary>Test seam (#2228): stage-1 tmp storage including q8_0 (wins over <see cref="LoraTmpBf16Override"/> and the env); null = unchanged.</summary>
+    internal CudaMoeLoraHook.TmpStorage? LoraTmpStorageOverride { get; set; }
+
     /// <summary>The staged hook of the last adapter, for tests (mutants, applied-site counts); null before the first adapter forward.</summary>
     internal CudaMoeLoraHook? StagedLoraHook => _moeLoraStaged;
 
@@ -58,6 +61,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         }
         // #2168: the Qwen4-Exp host defaults the stage-1 tmp to BF16 (owner decision 2026-12-03; DOTLLM_LORA_TMP=f32 opts out, any value in the env wins).
         _moeLoraStaged.TmpBf16Override = LoraTmpBf16Override ?? (_q4 is not null && Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP") is null ? true : null);
+        _moeLoraStaged.TmpStorageOverride = LoraTmpStorageOverride;
         _moeLora = _moeLoraStaged;
         try { return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly); }
         finally { _moeLora = null; }
