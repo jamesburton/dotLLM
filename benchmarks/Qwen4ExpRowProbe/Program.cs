@@ -32,6 +32,8 @@ if (args[0] == "ovident") { Environment.Exit(SharedOverlapIdent.Run(args)); retu
 if (args[0] == "tier") { TierRun.Run(args); return; }
 if (args[0] == "kbench") { KBench.Run(args); return; }
 if (args[0] == "grbench") { GrBench.Run(args); return; }
+if (args[0] == "grdbench") { GrdBench.Run(args); return; }
+if (args[0] == "moetile") { MoeTileBench.Run(args); return; }
 if (args[0] == "qsabench") { QsaBench.Run(args); return; }
 if (args[0] == "iqbench") { IqKBench.Run(args); return; }
 if (args[0] == "mimobench") { MimoIqBench.Run(args); return; }
@@ -334,10 +336,13 @@ List<double> PfRun(int total, int hist, int reps, int prof, int chunk, StringBui
 void Setp(string name, string val)
 {
     if (name == "PleHost") { DotLLM.Cpu.Kernels.Qwen4ExpPleBranch.ParallelHost = val == "1" || val == "true"; return; }   // #2239 PLE host A/B arm (serial = 0)
-    var parts = name.Split('.');
+    // Union of both sides (#2239): split at the LAST dot so "Kernels.Foo.Prop" reaches DotLLM.Vulkan.Kernels.Foo, and fall back to the
+    // Kernels namespace so a bare "Foo.Prop" also resolves a kernel type.
+    int dot = name.LastIndexOf('.');
+    string typeName = name[..dot], propName = name[(dot + 1)..];
     var asm = typeof(VulkanQwen4ExpTransformerModel).Assembly;
-    var t = asm.GetType("DotLLM.Vulkan." + parts[0]) ?? asm.GetType("DotLLM.Vulkan.Kernels." + parts[0]) ?? throw new Exception("no type " + parts[0]);
-    var pi = t.GetProperty(parts[1], System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic) ?? throw new Exception("no prop");
+    var t = asm.GetType("DotLLM.Vulkan." + typeName) ?? asm.GetType("DotLLM.Vulkan.Kernels." + typeName) ?? throw new Exception("no type " + typeName);
+    var pi = t.GetProperty(propName, System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic) ?? throw new Exception("no prop");
     object v = pi.PropertyType == typeof(bool) ? (val == "1" || val == "true") : Convert.ChangeType(val, pi.PropertyType);
     pi.SetValue(null, v);
 }
@@ -840,6 +845,29 @@ void Exec(string line, StringBuilder o)
             var ratios = meds[va].Zip(meds[vb], (x, y) => y / x).OrderBy(x => x).ToList();
             o.AppendLine($"abpf total={total} {name}: A={va} med-of-blocks {meds[va].OrderBy(x => x).ElementAt(meds[va].Count / 2):F1} range {all[va].Min():F1}-{all[va].Max():F1} | " +
                          $"B={vb} med-of-blocks {meds[vb].OrderBy(x => x).ElementAt(meds[vb].Count / 2):F1} range {all[vb].Min():F1}-{all[vb].Max():F1} | B/A block ratios {string.Join(" ", ratios.Select(x => x.ToString("F3")))}");
+            break;
+        }
+        case "dumpcounts":
+        {
+            // dumpcounts <rows> <file>: #2239 prefill-B: per-expert routed-row counts of the LAST MoE layer of one <rows>-row forward (real text when `ids` is loaded), for `moetile`.
+            int rows = int.Parse(a[1]);
+            using (var st = model.CreateState())
+            {
+                var ids = pfIds is not null ? pfIds.AsSpan(0, rows).ToArray() : Ids(rows, 3);
+                using var lg = model.Forward(ids, Enumerable.Range(0, rows).ToArray(), -1, st);
+            }
+            const System.Reflection.BindingFlags bfi = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+            var core = typeof(VulkanQwen4ExpTransformerModel).GetField("_core", bfi)!.GetValue(model)!;
+            var stt = core.GetType().GetField("_state", bfi)!.GetValue(core)!;
+            var offBuf = (VulkanDevice.Buffer)stt.GetType().GetProperty("MoeGroupOffsets")!.GetValue(stt)!;
+            int ne = cfg.Moe!.NumExperts;
+            var raw = new float[ne + 1];
+            device.Download(offBuf, raw.AsSpan());
+            var offs = raw.Select(BitConverter.SingleToUInt32Bits).ToArray();
+            var cnt = Enumerable.Range(0, ne).Select(e => (int)(offs[e + 1] - offs[e])).ToArray();
+            File.WriteAllText(a[2], string.Join(" ", cnt));
+            o.AppendLine($"dumpcounts rows={rows}: total {cnt.Sum()} max {cnt.Max()} zero {cnt.Count(c => c == 0)} -> {a[2]}");
+            o.AppendLine($"   MoeTileSplitLayers={core.GetType().GetProperty("MoeTileSplitLayers", bfi)!.GetValue(core)} GrNormInjectReads={typeof(VulkanQwen4ExpTransformerModel).GetProperty("GrNormInjectReads", bfi)!.GetValue(model)}");
             break;
         }
         case "census":

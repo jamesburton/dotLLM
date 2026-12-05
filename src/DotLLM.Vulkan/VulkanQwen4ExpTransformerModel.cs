@@ -123,6 +123,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     private readonly Qwen4ExpGatedResidualKernel _gr;
     private readonly GroupRmsNormF32Kernel _groupRms;
     internal GroupRmsNormOopF32Kernel? _groupRmsOop;
+    internal Qwen4ExpGrNormInjectKernel? _grNormInject;   // #2239 prefill-B: group norm + inject GEMV + gains in one dispatch (prefill rows)
     private readonly GdnPostScanGateF32Kernel _sigmoidGate;
     private readonly int _hidden, _streams, _lowRank, _vocab, _kvCapacity;
     private readonly float _eps;
@@ -364,6 +365,19 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <inheritdoc/>
     public void ResetSequenceState() { _core.Q4Submit.DrainPipelined(); _defaultState.Reset(); }   // drain first: an aborted pipelined forward may still be writing the state (#2239 V4)
 
+    /// <summary>Test hook (#2239 prefill-B): fill every forward scratch buffer (residual, group-norm output, low-rank, mix, gains, head residual) with NaN, so a
+    /// stage that is skipped cannot pass on the previous forward's leftovers.</summary>
+    internal void PoisonScratchForTest()
+    {
+        foreach (var b in new[] { _res, _xn, _low, _mix, _gains, _headRes })
+        {
+            if (b is null) continue;
+            var nan = new float[b.Size / 4];
+            Array.Fill(nan, float.NaN);
+            _device.Upload(nan, b);
+        }
+    }
+
     private void EnsureScratch(int seqLen)
     {
         if (seqLen <= _scratchCapacity) return;
@@ -579,7 +593,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
         bool resized = _core.Q4EnsureCapacity(T);
         EnsureScratch(T);
-        if (resized) { _gr.InvalidateDescriptorCache(); _argMax?.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _groupRmsOop?.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
+        if (resized) { _gr.InvalidateDescriptorCache(); _argMax?.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _groupRmsOop?.InvalidateDescriptorCache(); _grNormInject?.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
         _core.Q4UploadPositions(positions);
         if (!VulkanQwen4ExpQsa.Enabled && state.Length + T > _qsa.DenseLimit)
             throw new NotSupportedException("The QSA indexer is disabled (DOTLLM_VK_QWEN4EXP_QSA=0): attention is dense and only exact up to " +
@@ -963,7 +977,18 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // low-rank chain, M = 4 rows so latency-bound) runs concurrently with the down projection instead of after the mix-mean.
         bool fast = _groupRmsOop is not null && GrFused;
         if (fast) GrFusedReads++;
-        if (fast)
+        // #2239 prefill-B: at prefill rows the inject GEMM (M = S = 4 live rows of a 128-row coopmat tile, split-K + its own reduce) and the gains
+        // pass fold into the norm, which reads every element of xn anyway. Decode / verify rows keep the path below byte for byte.
+        bool normInject = fast && inject && !PerturbSkipInject && tokens >= GrNormInjectMinRows && GrNormInjectMinRows > 0 && _grNormInject is not null
+                          && w.InjectQt == QuantizationType.Q8_0;
+        if (normInject)
+        {
+            GrNormInjectReads++;
+            _grNormInject!.Record(cmd, src, w.Norm, _xn, w.Inject!, _gains, tokens, S, H, _eps);
+            KernelSupport.ComputeTransferFullBarrier(cmd);
+            _core.Q4Stage("gr.grouprms");
+        }
+        else if (fast)
         {
             _groupRmsOop!.Record(cmd, src, w.Norm, _xn, tokens, S, H, _eps);
             KernelSupport.ComputeTransferFullBarrier(cmd);
@@ -983,7 +1008,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         bool xqReady = q8 && _core.Q4PrepareQ8Row(cmd, _xn, row);
         if (!(xqReady && _core.Q4RecordQ8Wide(cmd, kSplit: true, w.Down, _low, _lowRank, row)))
             _core.Q4RecordMatmul(cmd, w.Down, w.DownQt, _xn, _low, outputDim: _lowRank, inputDim: row, seqLen: tokens, xqReady: xqReady);
-        if (fast && inject && !PerturbSkipInject) _core.Q4RecordMatmul(cmd, w.Inject!, w.InjectQt, _xn, _gains, outputDim: S, inputDim: row, seqLen: tokens);
+        if (fast && inject && !PerturbSkipInject && !normInject) _core.Q4RecordMatmul(cmd, w.Inject!, w.InjectQt, _xn, _gains, outputDim: S, inputDim: row, seqLen: tokens);
         KernelSupport.ComputeTransferFullBarrier(cmd);
         _core.Q4Stage("gr.down");
         _gr.RecordActivateLowRank(cmd, _low, tokens * _lowRank, S);
@@ -994,7 +1019,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         KernelSupport.ComputeTransferFullBarrier(cmd);
         _core.Q4Stage("gr.up");
         _gr.RecordMixMean(cmd, dst, _mix, _xn, tokens, S, H);
-        if (inject && fast) _gr.RecordInjectGains(cmd, _gains, tokens, S);   // independent of the mix-mean: same barrier slot
+        if (inject && fast && !normInject) _gr.RecordInjectGains(cmd, _gains, tokens, S);   // independent of the mix-mean: same barrier slot
         KernelSupport.ComputeTransferFullBarrier(cmd);
         _core.Q4Stage("gr.mixmean");
         if (inject && !fast)
@@ -1034,6 +1059,17 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// </summary>
     public static int PipelinedSplitRows { get; set; } =
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_SPLIT_ROWS"), out int sr) && sr >= 0 ? sr : 0;
+
+    /// <summary>
+    /// #2239 prefill-B: smallest row count whose gated-residual reads fold the inject projection and its gains into the group norm
+    /// (<see cref="Qwen4ExpGrNormInjectKernel"/>; F32 inject in place of the F16-staged coopmat GEMM, so not bit-identical). Default 17 (the forwards
+    /// that also split per half layer); 0 = never. <c>DOTLLM_VK_Q4E_GR_NORM_INJECT_MIN</c> at startup or setting this per call (A/B).
+    /// </summary>
+    public static int GrNormInjectMinRows { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_GR_NORM_INJECT_MIN"), out int nim) && nim >= 0 ? nim : 17;
+
+    /// <summary>Test hook (#2239 prefill-B): gated-residual reads recorded on the fused norm + inject kernel.</summary>
+    internal long GrNormInjectReads { get; private set; }
 
     /// <summary>Perturbation (#2239 V4, timing attribution only - outputs are garbage): skip the 4-row inject GEMM of every gated-residual read.</summary>
     internal static bool PerturbSkipInject { get; set; }
@@ -1137,7 +1173,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _res?.Dispose(); _xn?.Dispose(); _low?.Dispose(); _mix?.Dispose(); _gains?.Dispose(); _headRes?.Dispose();
         _headIn?.Dispose(); _headLogits?.Dispose();
         _snapGdn?.Dispose(); _snapKernel?.Dispose();
-        _gr.Dispose(); _groupRms.Dispose(); _groupRmsOop?.Dispose(); _sigmoidGate.Dispose();
+        _gr.Dispose(); _groupRms.Dispose(); _groupRmsOop?.Dispose(); _grNormInject?.Dispose(); _sigmoidGate.Dispose();
         _core.Q4AttentionHook = null;
         _qsa.Dispose();
         _embStage?.Dispose();
