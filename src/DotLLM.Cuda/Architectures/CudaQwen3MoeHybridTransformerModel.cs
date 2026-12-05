@@ -313,7 +313,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     internal bool CanGrowKvStorageTo(int maxLength)
     {
         if (maxLength <= _f16CacheMaxSeqLen) return true;
-        long newBytes = (long)maxLength * Config.NumKvHeads * Config.HeadDim * sizeof(ushort) * 2L * _attentionLayerCount;
+        long newBytes = (long)maxLength * KvRowBytes(Config.NumKvHeads * Config.HeadDim) * 2L * _attentionLayerCount;
         return DeviceMemoryBudget.Fits(QueryFreeDeviceBytes(), newBytes, VramReserveBytes);
     }
 
@@ -2642,7 +2642,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // capacity (CudaHybridKvCacheHandle.TryGrowTo) and the rows already written live in this storage. A new handle has
         // already reset the live length to 0 (see _lastForwardKvCache), so nothing is copied for an unrelated sequence.
         int keepRows = _f16KCache is null ? 0 : Math.Min(_f16CacheCurrentLength, _f16CacheMaxSeqLen);
-        long bytesPerLayer = (long)maxSeqLen * numKvHeads * headDim * sizeof(ushort);
+        long rowBytes = KvRowBytes(numKvHeads * headDim);   // F16 rows, or Q8_0 blocks for the Qwen4Exp Q8_0 K/V cache (#2254)
+        long bytesPerLayer = (long)maxSeqLen * rowBytes;
         if (keepRows == 0)
         {
             FreeF16KvStorage(_f16KCache, _f16VCache);
@@ -2666,7 +2667,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             }
             if (keepRows > 0)
             {
-                long keepBytes = (long)keepRows * numKvHeads * headDim * sizeof(ushort);
+                long keepBytes = (long)keepRows * rowBytes;
                 nint streamH = _stream.Handle;
                 for (int i = 0; i < _attentionLayerCount; i++)
                 {
@@ -2766,6 +2767,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         int kvElems = numKvHeads * headDim;
         long rowBytes = (long)kvElems * sizeof(ushort);
         int totalElems = seqLen * kvElems;
+
+        if (_q4eKvQ8)
+        {
+            WriteQ8KvRows(layerSlot, kSrcF32, vSrcF32, positions, kvElems);
+            return;
+        }
 
         bool contiguous = seqLen > 0;
         int maxPos = positions[0];
