@@ -82,8 +82,17 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     /// <summary>Test seam: kernel mutant of the q8_0 stage 1 (0 = none, 1 = scale stored as 1, 2 = truncate instead of round).</summary>
     internal int Q8Mutant { get; set; }
 
-    private static string? s_tmpEnvText;
-    private static TmpStorage? s_tmpStorageEnv;
+    private TmpStorage? _envStorage;   // null = not resolved (BF16, the default)
+    private readonly bool _allowQ8Tmp;
+
+    /// <summary>
+    /// Whether this hook's host may run the q8_0 stage-1 tmp (#2228): only the Qwen4-Exp host (<c>allowQ8Tmp</c> at construction). On every other host a
+    /// <c>DOTLLM_LORA_TMP=q8_0</c> is ignored (BF16, the default) with a one-time warning, so the env means the same thing at load on every host and never throws mid-forward.
+    /// </summary>
+    public bool AllowQ8Tmp => _allowQ8Tmp;
+
+    /// <summary>Stage-1 tmp storage this hook runs with right now: <see cref="TmpStorageOverride"/>, else <see cref="TmpBf16Override"/>, else the environment as read at construction (never re-read per site: reading it allocates).</summary>
+    public TmpStorage StorageEffective => Storage;
 
     private TmpStorage Storage
     {
@@ -91,23 +100,34 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         {
             if (TmpStorageOverride is { } o) return o;
             if (TmpBf16Override is { } b) return b ? TmpStorage.Bf16 : TmpStorage.F32;
-            string? env = Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP");
-            if (s_tmpStorageEnv is null || !string.Equals(s_tmpEnvText, env, StringComparison.Ordinal))
-            {
-                s_tmpStorageEnv = env is not null && env.Equals("q8_0", StringComparison.OrdinalIgnoreCase) ? TmpStorage.Q8_0
-                    : Architectures.CudaQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(env) ? TmpStorage.Bf16 : TmpStorage.F32;
-                s_tmpEnvText = env;
-            }
-            return s_tmpStorageEnv.Value;
+            return _envStorage ?? TmpStorage.Bf16;
         }
     }
 
-    private long TmpBytes(int rows) => Storage switch
+    private static int s_q8IgnoredWarned;
+
+    /// <summary>Number of times the "q8_0 ignored on this host" warning was written (once per process); for tests.</summary>
+    internal static int Q8IgnoredWarnings => Volatile.Read(ref s_q8IgnoredWarned);
+
+    /// <summary>
+    /// Parses <c>DOTLLM_LORA_TMP</c>: unset / blank / <c>bf16</c> is BF16, <c>f32</c> is F32, <c>q8_0</c> is q8_0 when <paramref name="allowQ8"/> and otherwise ignored (BF16) with a
+    /// one-time warning; anything else throws <see cref="ArgumentException"/> (a typo is never a silent default). Called at load / staging, never per site.
+    /// </summary>
+    internal static TmpStorage ParseTmpEnv(string? v, bool allowQ8)
     {
-        TmpStorage.Q8_0 => CudaKernels.LoraQ8TmpBytes(rows, _weights.Rank),
-        TmpStorage.Bf16 => (long)rows * _weights.Rank * sizeof(ushort),
-        _ => (long)rows * _weights.Rank * sizeof(float),
-    };
+        if (string.IsNullOrWhiteSpace(v) || v.Equals("bf16", StringComparison.OrdinalIgnoreCase)) return TmpStorage.Bf16;
+        if (v.Equals("f32", StringComparison.OrdinalIgnoreCase)) return TmpStorage.F32;
+        if (v.Equals("q8_0", StringComparison.OrdinalIgnoreCase))
+        {
+            if (allowQ8) return TmpStorage.Q8_0;
+            if (Interlocked.Exchange(ref s_q8IgnoredWarned, 1) == 0)
+                Console.Error.WriteLine("[dotllm] warning: DOTLLM_LORA_TMP=q8_0 is only supported by the Qwen4-Exp CUDA host; ignored here (BF16 stage-1 tmp).");
+            return TmpStorage.Bf16;
+        }
+        throw new ArgumentException($"DOTLLM_LORA_TMP='{v}' is not one of f32, bf16 (q8_0 is also accepted by the Qwen4-Exp CUDA host).");
+    }
+
+    private long TmpBytes(int rows) => TmpBytesFor(rows, _weights.Rank, Storage);
 
     private void LaunchDelta(CudaKernels kernels, nint x, nint b, nint a, nint y, int rows, int inDim, int outDim, int rank, float scale, nint stream)
     {
@@ -130,8 +150,11 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     /// <param name="adapter">The adapter (every site must already be validated as a routed-expert site).</param>
     /// <param name="numExperts">Routed experts per layer.</param>
     /// <param name="include">Optional site-name filter (the dense host stages only the <c>mlp.*</c> sites here: attention and dense-FFN factors are staged by its own path).</param>
-    public CudaMoeLoraHook(ILoraAdapter adapter, int numExperts, Func<string, bool>? include = null)
+    /// <param name="allowQ8Tmp">True only on the Qwen4-Exp host: <c>DOTLLM_LORA_TMP=q8_0</c> selects the q8_0 stage-1 tmp there and is ignored (warned once) elsewhere.</param>
+    public CudaMoeLoraHook(ILoraAdapter adapter, int numExperts, Func<string, bool>? include = null, bool allowQ8Tmp = false)
     {
+        _allowQ8Tmp = allowQ8Tmp;
+        _envStorage = ParseTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"), allowQ8Tmp);   // once, at staging: an invalid value fails here, not mid-forward
         _weights = CudaLoraWeightsF16.Stage(adapter, include);
         NumExperts = numExperts;
     }
@@ -291,7 +314,27 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         return _weights.Scale != 0f && _weights.TryGet(layer, proj, out _, out _, out _, out _);
     }
 
-    /// <summary>Admits and sizes the stage-1 tmp for sites of up to <paramref name="rows"/> rows before a forward starts, so no admission or allocation happens between launches.</summary>
+    /// <summary>Stage-1 tmp format this hook runs with right now (true = BF16): <see cref="TmpBf16Override"/>, else the environment.</summary>
+    public bool TmpBf16Effective => Storage == TmpStorage.Bf16;
+
+    /// <summary>Bytes of the stage-1 tmp currently allocated (0 before the first reservation).</summary>
+    public long TmpCapacityBytes => _tmpBytes;
+
+    /// <summary>Stage-1 tmp bytes for <paramref name="rows"/> rows of rank <paramref name="rank"/>.</summary>
+    public static long TmpBytesFor(int rows, int rank, bool bf16) => TmpBytesFor(rows, rank, bf16 ? TmpStorage.Bf16 : TmpStorage.F32);
+
+    /// <summary>Stage-1 tmp bytes for <paramref name="rows"/> rows of rank <paramref name="rank"/> in <paramref name="storage"/>: F32 4 B, BF16 2 B per element; q8_0 one int8 per rank plus one F16 scale per 32 ranks (16-byte aligned scale block, <see cref="CudaKernels.LoraQ8TmpBytes"/>).</summary>
+    public static long TmpBytesFor(int rows, int rank, TmpStorage storage) => storage switch
+    {
+        TmpStorage.Q8_0 => CudaKernels.LoraQ8TmpBytes(rows, rank),
+        TmpStorage.Bf16 => (long)rows * rank * sizeof(ushort),
+        _ => (long)rows * rank * sizeof(float),
+    };
+
+    /// <summary>
+    /// Sizes (and admits) the stage-1 tmp for a forward of <paramref name="rows"/> rows BEFORE any compute of that forward is enqueued (#2143 review), so a long prefill after a
+    /// short one is admitted or refused up front and <see cref="ApplySite"/> never grows it mid-forward. A refusal leaves the previous tmp in place.
+    /// </summary>
     /// <param name="rows">The forward's token count (no site of it runs more rows).</param>
     public void ReserveTmp(int rows)
     {

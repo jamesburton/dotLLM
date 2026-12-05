@@ -489,7 +489,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         {
             // Compact: the BF16 residual goes to the host as is. Default (f32) widens / narrows there with exactly the device conversions (BF16 -> F32 is exact, F32 -> BF16 rounds
             // to nearest even), so no F32 device staging is needed. DOTLLM_CUDA_Q4E_PLE_STAGE=bf16 (#2228) skips the F32 host copy too: the branch reads the BF16 bits and rounds once
-            // after its F32 adds (Qwen4ExpPleBranch.ApplyBf16, bit-identical to the f32 path), staging 2 bytes per element instead of 6.
+            // after its F32 adds (Qwen4ExpPleBranch.ApplyBf16), staging 2 bytes per element instead of 6. Proven: the branch's output is bit-identical to the f32 path per op (unit tests on the branch, same inputs).
+            // NOT proven: end-to-end greedy text on the real model. The f32-vs-bf16 greedy text differed there, but that run is confounded by #2270 (the CPU expert leg's timing-chosen GPU/CPU split makes logits
+            // non-deterministic run to run) and had no same-arm control, so it neither confirms nor refutes the per-op identity at model level.
             _stream.Synchronize();
             if (q4.PleHostBf16 is null || q4.PleHostBf16.Length < n) q4.PleHostBf16 = new ushort[n];
             if (PleStageBf16)

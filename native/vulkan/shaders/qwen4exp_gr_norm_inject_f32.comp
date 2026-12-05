@@ -1,0 +1,119 @@
+#version 450
+// Qwen4-Exp gated-residual read, prefill (#2239 prefill-B): the out-of-place per-stream group RMSNorm of
+// group_rmsnorm_oop_f32.comp FUSED with the 4-row inject projection and its write gain:
+//
+//   xn[t, s, i]  = x[t, s, i] * rinv[t, s] * gamma[s * H + i]                (bit-identical to group_rmsnorm_oop_f32)
+//   raw[t, r]    = sum_{e < S*H} xn[t, e] * Winj[r, e]                       (Winj Q8_0 read in place, F32 accumulate)
+//   gains[t, r]  = 2 * sigmoid(raw[t, r] / S)                                 (qwen4exp_gated_residual op 3)
+//
+// The norm reads every element of the row anyway; the inject is 4 more FMAs per element against a ~34 KB weight that stays
+// cache-resident, so this replaces the M = 4 coopmat GEMM (a 128-row tile with 4 live rows, split-K, its own reduce) and the
+// gains dispatch. One workgroup per TOKEN (all S groups), so the inject dot needs no cross-workgroup reduction (deterministic).
+//
+// The sum of squares uses exactly the reference kernel's per-group order (thread tid strides i = tid, tid + 256, ... over the
+// group's H elements, then the same shared-memory tree), so rinv and xn are bit-identical to group_rmsnorm_oop_f32.comp.
+// The inject is F32 throughout (the GEMM it replaces staged xn and the weight through F16): numerically closer, not identical.
+//
+// Dispatch: groupCount = (seqLen, 1, 1); local_size_x = 256. S <= MAX_S.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint MAX_S = 4u;
+const uint THREADS = 256u;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufData   { float data[]; };   // [seqLen, S, H]
+layout(set = 0, binding = 1, std430) readonly  buffer BufWeight { float weight[]; }; // gamma [S * H]
+layout(set = 0, binding = 2, std430) writeonly buffer BufOut    { float outp[]; };   // xn [seqLen, S, H]
+layout(set = 0, binding = 3, std430) readonly  buffer BufInj    { uint  winj[]; };   // Q8_0 [S rows, S*H], raw GGUF blocks (34 B / 32)
+layout(set = 0, binding = 4, std430) writeonly buffer BufGains  { float gains[]; };  // [seqLen, S]
+
+layout(push_constant) uniform PushConstants {
+    uint  seqLen;
+    uint  S;          // streams = groups = inject rows (<= MAX_S)
+    uint  H;          // group size
+    float eps;
+    uint  rowBytes;   // bytes of one inject row = (S*H / 32) * 34 (a multiple of 4 when S*H % 64 == 0; see the host check)
+    float invS;
+} pc;
+
+shared float partials[MAX_S * THREADS];
+
+int injQ(uint byteOff) {
+    uint wv = winj[byteOff >> 2u];
+    uint b = (wv >> ((byteOff & 3u) * 8u)) & 0xFFu;
+    return int(b << 24) >> 24;
+}
+
+float injD(uint byteOff) {   // byteOff is 2-aligned (34-byte blocks in 4-aligned rows)
+    uint wv = winj[byteOff >> 2u];
+    uint h = ((byteOff & 2u) != 0u) ? (wv >> 16u) : (wv & 0xFFFFu);
+    return unpackHalf2x16(h).x;
+}
+
+float sigmoidf(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+void main() {
+    uint t   = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint S = pc.S, H = pc.H;
+    uint row = S * H;
+    uint rowBase = t * row;
+
+    // 1. Per-group sums of squares, reference order.
+    for (uint s = 0u; s < MAX_S; s++) {
+        float sumSq = 0.0;
+        if (s < S) {
+            uint gb = rowBase + s * H;
+            for (uint i = tid; i < H; i += THREADS) {
+                float v = data[gb + i];
+                sumSq += v * v;
+            }
+        }
+        partials[s * THREADS + tid] = sumSq;
+    }
+    barrier();
+    for (uint stride = THREADS / 2u; stride > 0u; stride >>= 1u) {
+        if (tid < stride)
+            for (uint s = 0u; s < MAX_S; s++)
+                partials[s * THREADS + tid] = partials[s * THREADS + tid] + partials[s * THREADS + tid + stride];
+        barrier();
+    }
+    float rinv[MAX_S];
+    for (uint s = 0u; s < MAX_S; s++) {
+        float meanSq = partials[s * THREADS] / float(H);
+        rinv[s] = inversesqrt(meanSq + pc.eps);
+    }
+    barrier();   // everyone has read the sums before the slots are reused
+
+    // 2. Scale + store xn, accumulating the inject dots (all S rows) on the fly.
+    float acc[MAX_S];
+    for (uint r = 0u; r < MAX_S; r++) acc[r] = 0.0;
+    for (uint s = 0u; s < S; s++) {
+        uint gb = rowBase + s * H;
+        for (uint i = tid; i < H; i += THREADS) {
+            float xv = data[gb + i] * rinv[s] * weight[s * H + i];
+            outp[gb + i] = xv;
+            uint e = s * H + i;
+            uint blk = (e >> 5u) * 34u;
+            uint q = blk + 2u + (e & 31u);
+            for (uint r = 0u; r < MAX_S; r++) {
+                if (r < S) {
+                    uint ro = r * pc.rowBytes;
+                    acc[r] += xv * (injD(ro + blk) * float(injQ(ro + q)));
+                }
+            }
+        }
+    }
+    for (uint r = 0u; r < MAX_S; r++) partials[r * THREADS + tid] = acc[r];
+    barrier();
+    for (uint stride = THREADS / 2u; stride > 0u; stride >>= 1u) {
+        if (tid < stride)
+            for (uint r = 0u; r < MAX_S; r++)
+                partials[r * THREADS + tid] = partials[r * THREADS + tid] + partials[r * THREADS + tid + stride];
+        barrier();
+    }
+    if (tid < S) {
+        float v = partials[tid * THREADS] * pc.invS;
+        gains[t * S + tid] = 2.0 * sigmoidf(v);
+    }
+}

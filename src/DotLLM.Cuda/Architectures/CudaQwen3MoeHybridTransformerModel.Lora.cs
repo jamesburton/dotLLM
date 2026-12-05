@@ -57,10 +57,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         {
             _moeLoraStaged?.Dispose();
             _moeLoraStaged = null;
-            _moeLoraStaged = new CudaMoeLoraHook(adapter, MoeNumExperts());
+            _moeLoraStaged = new CudaMoeLoraHook(adapter, MoeNumExperts(), allowQ8Tmp: _q4 is not null);   // #2228: q8_0 stage-1 tmp is Qwen4-Exp only; other hosts ignore DOTLLM_LORA_TMP=q8_0 with a one-time warning
         }
-        // #2168: the Qwen4-Exp host defaults the stage-1 tmp to BF16 (owner decision 2026-12-03; DOTLLM_LORA_TMP=f32 opts out, any value in the env wins).
-        _moeLoraStaged.TmpBf16Override = LoraTmpBf16Override ?? (_q4 is not null && Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP") is null ? true : null);
+        // #2168: the stage-1 tmp defaults to BF16 (owner decision 2026-12-03; DOTLLM_LORA_TMP=f32 opts out), resolved once by the hook at staging (no per-forward environment read).
+        _moeLoraStaged.TmpBf16Override = LoraTmpBf16Override;
         _moeLoraStaged.TmpStorageOverride = LoraTmpStorageOverride;
         _moeLora = _moeLoraStaged;
         try { return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly); }
