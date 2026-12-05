@@ -103,7 +103,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     private readonly VulkanDevice.Buffer? _moeUnitScale;
 
     /// <summary>Which routed-MoE fast paths were RECORDED (test hook: proves a branch was taken, not merely that a kernel exists).</summary>
-    internal enum MoePath { GroupedPrefill, GroupedGateUpNotQ4K, GroupedLegacyDown, GroupedMmqPrefill, MmvqDown, MmvqLegacyDown, FusedDecode, IqMmvqGateUp, IqMmvqDown, GroupedIqGateUp, GroupedIqDown, SharedOverlap, KQuantMmvqGateUp, TokenGroupedGateUp, TokenGroupedDown }
+    internal enum MoePath { GroupedPrefill, GroupedGateUpNotQ4K, GroupedLegacyDown, GroupedMmqPrefill, MmvqDown, MmvqLegacyDown, FusedDecode, IqMmvqGateUp, IqMmvqDown, GroupedIqGateUp, GroupedIqDown, SharedOverlap, KQuantMmvqGateUp, TokenGroupedGateUp, TokenGroupedDown, TokenGroupedSwiGluQuant }
     internal readonly long[] MoePathCounts = new long[Enum.GetValues<MoePath>().Length];
 
     /// <summary>Record-time counters for the 2..8-row fast paths (#876): prove a fast path ran by counting, not by IsSupported.</summary>
@@ -1794,7 +1794,6 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         return (q5 ? _kernels.MoeMmvqQ5K : _kernels.MoeMmvqQ6K)!;
     }
 
-    /// <summary>True when gate AND up are one K-quant type with a dp4a MMVQ kernel (Q5_K / Q6_K, #2239 V2) and K = hidden fits the super-block.</summary>
     /// <summary>
     /// #2239 multi-row experts: the token-grouped expert kernels serve 2..<see cref="TokenGroupedMaxRows"/>-row steps (MTP verify) of resident banks
     /// without LoRA or tiering. <c>DOTLLM_VK_MOE_TG=0</c> (or setting this false) keeps the per-row kernels.
@@ -1816,14 +1815,18 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// <summary>Output rows per workgroup of the token-grouped down kernels (0 = the default instance). Runtime A/B knob.</summary>
     internal static int TokenGroupedDownRows { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_DN_NR"), out int dnr) ? dnr : 0;
 
-    /// <summary>Token-grouped steps fuse SwiGLU with the down projection's Q8_1 quantize (bit-identical). <c>DOTLLM_VK_MOE_TG_SWIGLUQ=0</c> keeps the pair.</summary>
-    internal static bool TokenGroupedFusedSwiGlu { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_SWIGLUQ") != "0";
+    /// <summary>
+    /// Token-grouped steps fuse SwiGLU with the down projection's Q8_1 quantize (bit-identical, <c>VulkanMoeTokenGroupedMmvqTests</c>). Off by default: it measured
+    /// perf-neutral on Qwen4-35B-A3B, so it is not worth a second code path in every build. <c>DOTLLM_VK_MOE_TG_SWIGLUQ=1</c> opts in.
+    /// </summary>
+    internal static bool TokenGroupedFusedSwiGlu { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_SWIGLUQ") == "1";
 
     private bool TokenGroupedRows(int seqLen, int topK, bool lora, VulkanQwen3MoeMoeUpload.LayerBundle moeW)
         => TokenGroupedEnabled && seqLen >= 2 && seqLen <= TokenGroupedMaxRows && seqLen < GroupedMinTokens
            && seqLen * topK <= MoeIndexedMatmulTokenGroupedKernel.MaxRows
            && !lora && moeW.Tier is null && _kernels.QuantizeQ8_1RowsActivations is not null;
 
+    /// <summary>True when gate AND up are one K-quant type with a dp4a MMVQ kernel (Q5_K / Q6_K, #2239 V2) and K = hidden fits the super-block.</summary>
     private bool GateUpKQuantMmvqOk(VulkanQwen3MoeMoeUpload.LayerBundle moeW, int hidden)
         => moeW.W1QuantType == moeW.W3QuantType && (hidden % 256) == 0 && KQuantGateUpMmvqEnabled
             && moeW.W1QuantType switch
@@ -2815,7 +2818,10 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
         // 5. SwiGLU: silu(gate) * up
         if (tgSwiGluQuant)
+        {
+            CountMoePath(MoePath.TokenGroupedSwiGluQuant);
             _kernels.SwiGluQuantizeRows!.Record(cmdBuf, _state.MoeGateInter, _state.MoeUpInter, _state.MoeSiluInterXq, _state.MoeSiluInterXds, n: expandedRows * interm, oai: false);
+        }
         else
         _kernels.SwiGlu.Record(cmdBuf, _state.MoeGateInter, _state.MoeUpInter, _state.MoeSiluInter,
             n: expandedRows * interm);
