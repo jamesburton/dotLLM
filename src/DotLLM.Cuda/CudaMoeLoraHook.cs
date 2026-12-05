@@ -30,6 +30,8 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         SwapDims,
         /// <summary>Skips every non-expert site (GDN, attention, shared expert) and applies the routed experts only: the pre-#2121 behaviour (#2121).</summary>
         SkipNonExpert,
+        /// <summary>Drops the router site's delta (<c>mlp.gate</c>) only (#2210).</summary>
+        SkipRouter,
         /// <summary>Drops the router and shared-gate-vector sites only (the pre-#2131 behaviour for them).</summary>
         SkipRouting,
         /// <summary>Applies the router delta AFTER the top-k selection (to the logits nothing reads any more), so the selection and the routing weights are the base model's (#2143).</summary>
@@ -148,7 +150,7 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     /// <param name="rows">Row count.</param>
     public void ApplySite(CudaKernels kernels, nint stream, string proj, nint x, nint y, int rows)
     {
-        if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || rows <= 0) return;
+        if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || (Mutation == Mutant.SkipRouter && proj == "mlp.gate") || rows <= 0) return;
         if (Mutation == Mutant.SkipRouting && proj is "mlp.gate" or "mlp.shared_expert_gate") return;
         int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
         if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
@@ -239,6 +241,13 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || (Mutation == Mutant.SkipRouting && proj is "mlp.gate" or "mlp.shared_expert_gate")) return false;
         int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
         return _weights.Scale != 0f && _weights.TryGet(layer, proj, out _, out _, out _, out _);
+    }
+
+    /// <summary>Admits and sizes the stage-1 tmp for sites of up to <paramref name="rows"/> rows before a forward starts, so no admission or allocation happens between launches.</summary>
+    /// <param name="rows">The forward's token count (no site of it runs more rows).</param>
+    public void ReserveTmp(int rows)
+    {
+        if (rows > 0) EnsureTmp((long)rows * _weights.Rank * (TmpBf16 ? sizeof(ushort) : sizeof(float)));
     }
 
     private void EnsureTmp(long bytes)

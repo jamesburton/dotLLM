@@ -86,8 +86,13 @@ internal sealed class Gpt2TiktokenEncoding : IBpeEncoding
     /// </summary>
     private readonly Regex[]? _preRegexes;
 
-    internal Gpt2TiktokenEncoding(string[] tokens, string[] merges, int[]? tokenTypes, Regex[]? preRegexes = null)
+    /// <summary>llama.cpp <c>ignore_merges</c>: a pre-token that is a whole vocab entry is emitted directly.</summary>
+    private readonly bool _ignoreMerges;
+
+    internal Gpt2TiktokenEncoding(string[] tokens, string[] merges, int[]? tokenTypes, Regex[]? preRegexes = null,
+        bool ignoreMerges = false)
     {
+        _ignoreMerges = ignoreMerges;
         _idToToken = tokens;
         _byteToTokenId = BpeCore.BuildByteToTokenId(tokens);
 
@@ -263,6 +268,8 @@ internal sealed class Gpt2TiktokenEncoding : IBpeEncoding
     /// </param>
     private int[] EncodeSegment(ReadOnlySpan<char> segment, PriorityQueue<BgramEntry, (int, int)> queue)
     {
+        if (_ignoreMerges && TryWholeWord(segment, out int wholeId))
+            return [wholeId];
         Symbol[] symbols = ArrayPool<Symbol>.Shared.Rent(segment.Length * 2);
         int symbolCount;
         try
@@ -288,6 +295,11 @@ internal sealed class Gpt2TiktokenEncoding : IBpeEncoding
     private void EncodeSegmentInto(
         ReadOnlySpan<char> segment, List<int> dest, PriorityQueue<BgramEntry, (int, int)> queue)
     {
+        if (_ignoreMerges && TryWholeWord(segment, out int wholeId))
+        {
+            dest.Add(wholeId);
+            return;
+        }
         Symbol[] symbols = ArrayPool<Symbol>.Shared.Rent(segment.Length * 2);
         try
         {
@@ -300,6 +312,14 @@ internal sealed class Gpt2TiktokenEncoding : IBpeEncoding
         {
             ArrayPool<Symbol>.Shared.Return(symbols, clearArray: false);
         }
+    }
+
+    private bool TryWholeWord(ReadOnlySpan<char> segment, out int tokenId)
+    {
+        if (!segment.IsEmpty && _vocabTrie.TryMatchLongest(segment, out tokenId, out _, out int ml) && ml == segment.Length)
+            return true;
+        tokenId = 0;
+        return false;
     }
 
     /// <summary>

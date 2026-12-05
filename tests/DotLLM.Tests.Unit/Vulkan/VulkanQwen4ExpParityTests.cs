@@ -89,6 +89,8 @@ public sealed class VulkanQwen4ExpParityTests
         ["inter640-iq3xxs-q20", 18],
         ["inter640-iq1m-q20", 19],
         ["inter640-hc-bf16", 20],
+        // #2229: Qwen4-35B-A3B structure at test width (16 heads over 2 KV heads of 256, 16 GDN key heads x 128 over 32 value heads, rope 64 [11,11,10,0], 16-head PLE row 128, indexer 4x128).
+        ["q35b-shaped-f32", 21],
     ];
 
     internal static byte[] Build(int variant) => variant switch
@@ -114,6 +116,7 @@ public sealed class VulkanQwen4ExpParityTests
         18 => Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Inter640, Q4eQuant.IstaMix(QuantizationType.IQ3_XXS, QuantizationType.Q2_0)),
         19 => Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Inter640, Q4eQuant.IstaMix(QuantizationType.IQ1_M, QuantizationType.Q2_0)),
         20 => Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Inter640, Q4eQuant.HcBf16),
+        21 => SyntheticQwen4ExpGguf.Build35BShaped(),
         _ => throw new ArgumentOutOfRangeException(nameof(variant)),
     };
 

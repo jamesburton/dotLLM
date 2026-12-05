@@ -1,0 +1,259 @@
+using DotLLM.Core.Configuration;
+using DotLLM.Core.Models;
+using DotLLM.Tests.Integration.Fixtures;
+using DotLLM.Core.Tensors;
+using DotLLM.Models;
+using DotLLM.Models.Architectures;
+using DotLLM.Models.Gguf;
+using DotLLM.Tests.Unit.Models.Architectures;
+using DotLLM.Vulkan;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace DotLLM.Tests.Unit.Models.Qwen4Exp;
+
+/// <summary>
+/// Qwen4-35B-A3B (unsloth UD-Q4_K_M, two shards) against llama.cpp master's CPU (<c>-dev none -fa off</c>) on identical token ids (#2229): KL and top-1 on
+/// <c>llama-perplexity --kl-divergence-base</c> files (the format the Inkling-2 tests read). Heavy: maps a 35 GB model; skipped when the model or the oracle is missing.
+/// Oracle files: <c>~/.dotllm/test-cache/token-oracles/qwen4-35b/</c> (<c>wiki-c256.kld</c>: 8 chunks x 256; <c>wiki-c8192.kld</c>: 1 chunk x 8192 so the QSA
+/// indexer actually selects - at 256 tokens every pool is taken and the oracle reduces to dense attention).
+/// </summary>
+/// <remarks>
+/// <para><b>Where the bounds come from.</b> <see cref="NoiseFloorKl"/> is what ANY arithmetic change costs on this model and quant: the dotLLM CPU forward against
+/// ITSELF with a 1e-3 relative perturbation of every MoE input scores 0.0216 (2 chunks; <see cref="Qwen4Exp35BNoiseFloorTests"/>), and 4e-3 only 0.0233, so the floor is
+/// near-flat and discrete (routing near-ties and Q8 rounding flips), not a smooth function of the perturbation. The gates allow <see cref="CpuGateFactor"/> /
+/// <see cref="VulkanGateFactor"/> x that. The mutants they must kill: <c>DOTLLM_Q4E_DIAG_NOISE=0.05</c> (a 5% wrong MoE input) on the CPU gate, and a wrong n-gram hash
+/// multiplier (<c>Mutant_WrongNgramHash_*</c>) on both the CPU and the Vulkan gate; see the PR for the measured scores.</para>
+/// </remarks>
+public sealed class Qwen4Exp35BRealModelTests
+{
+    private readonly ITestOutputHelper _output;
+    public Qwen4Exp35BRealModelTests(ITestOutputHelper output) => _output = output;
+
+    /// <summary>KL of the CPU forward against itself under a 1e-3 MoE-input perturbation (measured, 2 chunks of wiki-c256).</summary>
+    internal const double NoiseFloorKl = 0.0216;
+    internal const double CpuGateFactor = 1.5, VulkanGateFactor = 1.8;
+
+    internal static string? FindGguf()
+        => TestFixtureResolver.ResolveFile("DOTLLM_QWEN4_35B_GGUF", "unsloth", "Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf").Path;
+
+    internal static string OracleDir => Environment.GetEnvironmentVariable("DOTLLM_QWEN4_35B_ORACLE_DIR")
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache", "token-oracles", "qwen4-35b");
+
+    private static unsafe float[] Rows(ITensor t, int rows, int vocab)
+    {
+        var a = new float[rows * vocab];
+        new ReadOnlySpan<float>((void*)t.DataPointer, a.Length).CopyTo(a);
+        return a;
+    }
+
+    /// <summary>One oracle row (log-probabilities of scored position <paramref name="i"/> of <paramref name="chunk"/>), read on demand: an 8K chunk is 4 GB if buffered.</summary>
+    internal static float[] ReadRow(Inkling2RealModelTests.KlRef r, int chunk, int i)
+    {
+        int first = r.NCtx / 2, nScored = r.NCtx - 1 - first;
+        int nv = 2 * ((r.NVocab + 1) / 2) + 4;
+        long rowBytes = (long)nv * 2;
+        using var f = File.OpenRead(r.Path);
+        f.Seek(r.RowsOffset + ((long)chunk * nScored + i) * rowBytes, SeekOrigin.Begin);
+        var buf = new byte[rowBytes];
+        f.ReadExactly(buf);
+        float scale = BitConverter.ToSingle(buf, 0), min = BitConverter.ToSingle(buf, 4);
+        var lp = new float[r.NVocab];
+        for (int v = 0; v < r.NVocab; v++) lp[v] = scale * BitConverter.ToUInt16(buf, 8 + 2 * v) + min;
+        return lp;
+    }
+
+    internal sealed record KlScore(double MeanKl, double MaxKl, double Top1, int N, int[] Argmax);
+
+    /// <summary>
+    /// Streams the oracle chunks through <paramref name="forward"/> (token ids, first position -> logits of every row) in <paramref name="sub"/>-token calls and scores
+    /// the second half of every chunk; nothing larger than one sub-chunk of logits is held.
+    /// </summary>
+    internal static KlScore Score(Func<int[], int, float[]> forward, int vocab, string file, int maxChunks, int sub)
+    {
+        var r = Inkling2RealModelTests.LoadKlRef(Path.Combine(OracleDir, file))!;
+        int first = r.NCtx / 2;
+        double sum = 0, max = 0; int top = 0, n = 0;
+        var argmax = new List<int>();
+        for (int chunk = 0; chunk < Math.Min(r.NChunk, maxChunks); chunk++)
+        {
+            var ids = r.Tokens.AsSpan(chunk * r.NCtx, r.NCtx).ToArray();
+            for (int at = 0; at < r.NCtx; at += sub)
+            {
+                int len = Math.Min(sub, r.NCtx - at);
+                float[] rows = forward(ids.AsSpan(at, len).ToArray(), at);   // every sub-chunk runs: positions before the scored half still advance the state
+                for (int j = 0; j < len; j++)
+                {
+                    int pos = at + j;
+                    if (pos < first || pos >= r.NCtx - 1) continue;
+                    var row = rows.AsSpan(j * vocab, vocab);
+                    var (kl, same) = Inkling2RealModelTests.Kl(ReadRow(r, chunk, pos - first), row);
+                    sum += kl; max = Math.Max(max, kl); if (same) top++; n++;
+                    int a = 0; for (int v = 1; v < vocab; v++) if (row[v] > row[a]) a = v;
+                    argmax.Add(a);
+                }
+            }
+        }
+        return new KlScore(sum / n, max, (double)top / n, n, argmax.ToArray());
+    }
+
+    private static bool OraclePresent(string file) => File.Exists(Path.Combine(OracleDir, file));
+
+    /// <summary>A realistic PLE bug that still loads: one n-gram hash multiplier off by two (wrong hash rows gathered for every token).</summary>
+    internal static ModelConfig WrongNgramHash(ModelConfig cfg)
+    {
+        var ple = cfg.Qwen4Exp!.Ple!;
+        var m = ple.LayerMultipliers.ToArray(); m[0] += 2;
+        return cfg with { Qwen4Exp = cfg.Qwen4Exp with { Ple = ple with { LayerMultipliers = m } } };
+    }
+
+    private KlScore ScoreCpu(string file, int maxChunks, int sub, Func<ModelConfig, ModelConfig>? mutate = null)
+    {
+        string gguf = FindGguf()!;
+        using var ggufFile = GgufFile.Open(gguf);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        if (mutate is not null) cfg = mutate(cfg);
+        using (var model = Qwen4ExpTransformerModel.LoadFromGguf(ggufFile, cfg, ThreadingConfig.Auto))
+        {
+            var q = model;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var s = Score((ids, at) =>
+            {
+                if (at == 0) q.ResetSequenceState();
+                using var t = q.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
+                return Rows(t, ids.Length, cfg.VocabSize);
+            }, cfg.VocabSize, file, maxChunks, sub);
+            _output.WriteLine($"CPU vs llama.cpp CPU [{file}]: mean KL {s.MeanKl:E3} max {s.MaxKl:E3} top-1 {s.Top1:P1} over {s.N} positions ({sw.Elapsed.TotalSeconds:F0}s)");
+            return s;
+        }
+    }
+
+    private KlScore ScoreVulkan(string file, int maxChunks, int sub, Func<ModelConfig, ModelConfig>? mutate = null)
+    {
+        string gguf = FindGguf()!;
+        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
+        using var ggufFile = GgufFile.Open(gguf);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        if (mutate is not null) cfg = mutate(cfg);
+        using var device = VulkanDevice.Create();
+        using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
+        Assert.True(vk.TrySetAllRowLogitsLimit(sub), "all-row logits of a sub-chunk");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var s = Score((ids, at) =>
+        {
+            if (at == 0) vk.ResetSequenceState();
+            using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
+            return Rows(t, ids.Length, cfg.VocabSize);
+        }, cfg.VocabSize, file, maxChunks, sub);
+        _output.WriteLine($"Vulkan vs llama.cpp CPU [{file}]: mean KL {s.MeanKl:E3} max {s.MaxKl:E3} top-1 {s.Top1:P1} over {s.N} positions ({sw.Elapsed.TotalSeconds:F0}s)");
+        return s;
+    }
+
+    private static void SkipUnlessReady(string file, bool gpu)
+    {
+        if (gpu) Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_GPU_TESTS") == "1", "GPU tests need DOTLLM_GPU_TESTS=1; set it only while holding the GPU lock (see AGENTS.md)");
+        Skip.If(FindGguf() is null, "Qwen4-35B-A3B UD-Q4_K_M not in the HF cache");
+        Skip.IfNot(OraclePresent(file), $"oracle {file} missing");
+        if (gpu) Skip.IfNot(VulkanDevice.IsAvailable(), "no Vulkan device");
+    }
+
+    /// <summary>Killed by: a MoE input wrong by 5% (KL ~3x the floor), a missing PLE branch or a wrong merged-tensor split (both far above it).</summary>
+    [SkippableFact]
+    public void Cpu_Kl_VsLlamaCppCpu_IsWithinTheModelsNoiseFloor()
+    {
+        SkipUnlessReady("wiki-c256.kld", gpu: false);
+        var s = ScoreCpu("wiki-c256.kld", int.MaxValue, 32);
+        Assert.True(s.MeanKl < CpuGateFactor * NoiseFloorKl, $"mean KL {s.MeanKl:E3} above {CpuGateFactor} x the noise floor {NoiseFloorKl}");
+        Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
+    }
+
+    /// <summary>The gate has to be able to fail: a wrong n-gram hash (loads fine, wrong PLE rows) must score above the CPU gate. Also runs with <c>DOTLLM_Q4E_DIAG_NOISE=0.05</c> on the gate test above.</summary>
+    [SkippableFact]
+    public void Mutant_WrongNgramHash_Cpu_ScoresAboveTheGate()
+    {
+        SkipUnlessReady("wiki-c256.kld", gpu: false);
+        var s = ScoreCpu("wiki-c256.kld", 2, 32, WrongNgramHash);
+        _output.WriteLine($"MUTANT wrong n-gram hash (CPU, 2 chunks): mean KL {s.MeanKl:E3} vs gate {CpuGateFactor * NoiseFloorKl:E3}");
+        Assert.True(s.MeanKl > CpuGateFactor * NoiseFloorKl, "the mutant did not trip the gate: the gate cannot see a PLE hash error");
+    }
+
+    [SkippableFact]
+    [Trait("Category", "GPU")]
+    public void Mutant_WrongNgramHash_Vulkan_ScoresAboveTheGate()
+    {
+        SkipUnlessReady("wiki-c256.kld", gpu: true);
+        var s = ScoreVulkan("wiki-c256.kld", 2, 32, WrongNgramHash);
+        _output.WriteLine($"MUTANT wrong n-gram hash (Vulkan, 2 chunks): mean KL {s.MeanKl:E3} vs gate {VulkanGateFactor * NoiseFloorKl:E3}");
+        Assert.True(s.MeanKl > VulkanGateFactor * NoiseFloorKl, "the mutant did not trip the gate: the gate cannot see a PLE hash error");
+    }
+
+    /// <summary>The QSA indexer only selects once there are more than top_k tokens (2048): one 8192-token chunk, scored over its second half (4095 positions).</summary>
+    [SkippableFact]
+    public void Cpu_Kl_OnA8KChunk_WhereTheQsaIndexerSelects()
+    {
+        SkipUnlessReady("wiki-c8192.kld", gpu: false);
+        var s = ScoreCpu("wiki-c8192.kld", 1, 128);
+        Assert.True(s.MeanKl < CpuGateFactor * NoiseFloorKl, $"mean KL {s.MeanKl:E3} above {CpuGateFactor} x the noise floor {NoiseFloorKl}");
+        Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
+    }
+
+    [SkippableFact]
+    [Trait("Category", "GPU")]
+    public void Vulkan_Kl_VsLlamaCppCpu_IsWithinTheModelsNoiseFloor()
+    {
+        SkipUnlessReady("wiki-c256.kld", gpu: true);
+        var s = ScoreVulkan("wiki-c256.kld", int.MaxValue, 32);
+        Assert.True(s.MeanKl < VulkanGateFactor * NoiseFloorKl, $"mean KL {s.MeanKl:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
+        Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
+    }
+
+    [SkippableFact]
+    [Trait("Category", "GPU")]
+    public void Vulkan_Kl_OnA8KChunk_WhereTheQsaIndexerSelects()
+    {
+        SkipUnlessReady("wiki-c8192.kld", gpu: true);
+        var s = ScoreVulkan("wiki-c8192.kld", 1, 128);
+        Assert.True(s.MeanKl < VulkanGateFactor * NoiseFloorKl, $"mean KL {s.MeanKl:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
+        Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
+    }
+
+    /// <summary>
+    /// The merged tensors (<c>attn_qkv_gate</c> ~800 MB in total, <c>hc_*_down_inject</c>, <c>ssm_beta_alpha</c>) are aliased only in the by-name table: a load must not
+    /// upload them twice or host-stage weights (CLAUDE.md rule 3). Reads the #2044 load-summary ledger. Registering the aliases as list tensors is killed by
+    /// <c>Qwen4ExpMergedTensorTests</c> (the <c>Tensors.Count</c> assertion), host-staging by the bound here (shown with DOTLLM_VULKAN_DISABLE_HOST_IMPORT=1).
+    /// </summary>
+    [SkippableFact]
+    [Trait("Category", "GPU")]
+    public void Vulkan_Load_ReportsTheDirectStorageLedger_AndNoDoubleUpload()
+    {
+        SkipUnlessReady("wiki-c256.kld", gpu: true);
+        using var ggufFile = GgufFile.Open(FindGguf()!);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        long modelBytes = ggufFile.Tensors.Sum(t => (long)DotLLM.Cpu.Kernels.Dequantize.RowByteSize(t.Shape[0], t.QuantizationType) * (t.Shape.Rank > 1 ? t.Shape.Dimensions.Skip(1).Aggregate(1L, (a, b) => a * b) : 1));
+        var (model, _) = VulkanModelLoader.CreateOnDeviceFromGguf(ggufFile, cfg, null);
+        using (model as IDisposable)
+        {
+            long staged = VulkanModelLoader.LastLoadHostStagedBytes, live = VulkanModelLoader.SharedDevice.TotalLiveBytes();
+            int declined = VulkanModelLoader.LastLoadDirectStorageDeclinedTensors;
+            _output.WriteLine($"model tensors {modelBytes / 1048576.0:F0} MiB; DirectStorage declined {declined} tensors; host-staged {staged / 1048576.0:F1} MiB; live device buffers {live / 1048576.0:F0} MiB");
+            // Measured 0 declined / 43 MiB host-staged. A load that routes weights through host memory (DOTLLM_VULKAN_DISABLE_HOST_IMPORT=1) stages ~the whole model and fails both.
+            Assert.Equal(0, declined);
+            Assert.True(staged < 64L << 20, $"{staged / 1048576.0:F0} MiB of weights were host-staged (rule 3: weights go to the device directly)");
+            // Resident buffers = the weights once (+ scratch / KV / the MTP-free trunk): a second upload of the 0.8 GiB aliased projections would not fit this bound, a whole second model certainly not.
+            Assert.True(live < modelBytes + (6L << 30), $"live device buffers {live / 1048576.0:F0} MiB exceed the tensor-list sum plus scratch");
+        }
+    }
+
+    /// <summary>Vulkan against the dotLLM CPU forward on identical ids (2 chunks); self-contained: the CPU pass runs in this test, no file from another test.</summary>
+    [SkippableFact]
+    [Trait("Category", "GPU")]
+    public void Vulkan_Top1_VsDotLlmCpu_OnIdenticalIds()
+    {
+        SkipUnlessReady("wiki-c256.kld", gpu: true);
+        var cpu = ScoreCpu("wiki-c256.kld", 2, 32);
+        var vk = ScoreVulkan("wiki-c256.kld", 2, 32);
+        int agree = 0; for (int i = 0; i < Math.Min(cpu.Argmax.Length, vk.Argmax.Length); i++) if (cpu.Argmax[i] == vk.Argmax[i]) agree++;
+        _output.WriteLine($"Vulkan vs dotLLM CPU top-1 agreement: {agree}/{cpu.Argmax.Length} = {(double)agree / cpu.Argmax.Length:P1}");
+        Assert.True((double)agree / cpu.Argmax.Length > 0.9);
+    }
+}

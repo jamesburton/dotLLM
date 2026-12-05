@@ -54,6 +54,25 @@ public class EndOfGenerationRealTokenizerTests
     }
 
     [SkippableFact]
+    public void Qwen4_35B_StopsOnImEnd_AndEndOfText()
+    {
+        // #2229: eos is <|im_end|> (248046) but a raw completion ends with <|endoftext|> (248044), which llama.cpp's name-based EOG set contains.
+        var loc = TestFixtureResolver.ResolveFile(
+            "DOTLLM_QWEN4_35B_VOCAB_GGUF", "ggml-org", "Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf");
+        Skip.If(!loc.Found, loc.SkipMessage("Qwen4-35B-A3B first shard (metadata only)"));
+
+        var (metadata, _) = GgufHeaderOnly.Read(loc.Path!);
+        var tokenizer = GgufTokenizerFactory.Load(metadata);
+
+        int[] ids = EndOfGenerationTokens.Resolve(tokenizer);
+
+        Assert.Equal("<|im_end|>", tokenizer.DecodeToken(tokenizer.EosTokenId));
+        Assert.Equal(tokenizer.EosTokenId, ids[0]);
+        Assert.Contains(248044, ids);
+        Assert.Equal("<|endoftext|>", tokenizer.DecodeToken(248044));
+    }
+
+    [SkippableFact]
     public void Llama32_1B_StopsOnEotAndEom()
     {
         var loc = TestFixtureResolver.ResolveFile(
