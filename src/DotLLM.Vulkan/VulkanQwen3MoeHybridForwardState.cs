@@ -235,7 +235,7 @@ internal sealed class VulkanQwen3MoeHybridForwardState : IDisposable
         MoeGroupCounts = _device.AllocateDeviceLocal((long)_moeNumExperts * sizeof(uint));
         // Group offsets [E+1] followed by the grouped-GEMM tile work list (see MoeBuildTileListKernel.OffsetsBufferUints).
         MoeGroupOffsets = _device.AllocateDeviceLocal(MoeBuildTileListKernel.OffsetsBufferUints(_moeNumExperts, (int)expandedRows) * sizeof(uint));
-        MoeGroupDispatchArgs = _device.AllocateDeviceLocal(2 * MoeBuildTileListKernel.ArgsStrideBytes);
+        MoeGroupDispatchArgs = _device.AllocateDeviceLocal(MoeBuildTileListSplitKernel.ArgsBytes);   // #2239 prefill-B: room for the two-list build (4 triples)
         MoeGroupCounters = _device.AllocateDeviceLocal((long)_moeNumExperts * sizeof(uint));
         MoeGroupPerm = _device.AllocateDeviceLocal(Math.Max(4L, expandedRows * sizeof(uint)));
         MoeGroupInvPerm = _device.AllocateDeviceLocal(Math.Max(4L, expandedRows * sizeof(uint)));
