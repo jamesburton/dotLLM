@@ -126,7 +126,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             if (!model._kernels.HasQwen4Exp)
                 throw new NotSupportedException("Qwen4Exp CUDA: qwen4exp.ptx is missing from the PTX directory (stale build); rebuild native/ptx with native/build.ps1.");
             model._context.MakeCurrent();
-            model._q4 = BuildQwen4ExpDevice(gguf, config, q4, precision);
+            model._q4 = BuildQwen4ExpDevice(gguf, config, q4, precision, model._moeHostLeg?.Pool);
             return model;
         }
         catch
@@ -136,7 +136,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         }
     }
 
-    private static Qwen4ExpDevice BuildQwen4ExpDevice(GgufFile gguf, ModelConfig config, Qwen4ExpConfig q4, CudaQwen4ExpPrecision precision)
+    private static Qwen4ExpDevice BuildQwen4ExpDevice(GgufFile gguf, ModelConfig config, Qwen4ExpConfig q4, CudaQwen4ExpPrecision precision,
+        DotLLM.Cpu.Threading.ComputeThreadPool? sharedPool = null)
     {
         var dataBase = new GgufDataBase(gguf);
         var tensors = gguf.TensorsByName;
@@ -147,7 +148,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         var ple = new Qwen4ExpPleBranch?[config.NumLayers];
         var pleState = new Qwen4ExpPleState?[config.NumLayers];
         // #2184: the n-gram layer's key / value projections run on the host (BF16 [2048 x 8192] + [2048 x 2048] on Qwen4-35B-A3B); threaded like the CPU model.
-        DotLLM.Cpu.Threading.ComputeThreadPool? plePool = q4.Ple is not null ? new DotLLM.Cpu.Threading.ComputeThreadPool(Math.Max(1, CudaTransformerModel.DefaultCpuLegThreads())) : null;
+        // With a CPU expert leg its pool is borrowed (measured on the RTX 3060 box: a second 15-thread pool beside the leg's made the n-gram layer 4x
+        // SLOWER than single-threaded, 224 vs 53 ms per token, the two sets of spinning workers oversubscribing 16 cores); otherwise an owned pool.
+        DotLLM.Cpu.Threading.ComputeThreadPool? ownedPlePool = q4.Ple is not null && sharedPool is null
+            ? new DotLLM.Cpu.Threading.ComputeThreadPool(Math.Max(1, CudaTransformerModel.DefaultCpuLegThreads())) : null;
+        DotLLM.Cpu.Threading.ComputeThreadPool? plePool = sharedPool ?? ownedPlePool;
         try
         {
             Q4GrWeights Gr(string prefix, string norm, string down, string up, string? inject)
@@ -234,7 +239,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             {
                 Q4 = q4, Precision = precision, Streams = streams, LowRank = lowRank,
                 IndexerBlockSize = q4.IndexerBlockSize, BudgetBlocks = q4.IndexerTopK / q4.IndexerBlockSize,
-                AttnGr = attnGr, FfnGr = ffnGr, Head = head, Indexers = indexers, Ple = ple, PleState = pleState, Allocs = allocs, PlePool = plePool,
+                AttnGr = attnGr, FfnGr = ffnGr, Head = head, Indexers = indexers, Ple = ple, PleState = pleState, Allocs = allocs, PlePool = ownedPlePool,
             };
         }
         catch
@@ -242,7 +247,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             foreach (nint p in allocs) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
             foreach (var ix in indexers) if (ix is not null && ix.Tail != 0) CudaDriverApi.cuMemFree_v2(ix.Tail);
             foreach (var s in pleState) s?.Dispose();
-            plePool?.Dispose();
+            ownedPlePool?.Dispose();
             throw;
         }
     }

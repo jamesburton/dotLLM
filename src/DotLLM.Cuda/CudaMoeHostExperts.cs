@@ -19,6 +19,10 @@ namespace DotLLM.Cuda;
 internal sealed unsafe class CudaMoeHostExperts : IDisposable
 {
     private readonly ComputeThreadPool? _pool;
+
+    /// <summary>The leg's compute pool (null with one thread). A host op that runs between legs (the Qwen4-Exp n-gram layer, #2184) borrows it instead of
+    /// starting a second set of spinning workers that would oversubscribe the cores.</summary>
+    internal ComputeThreadPool? Pool => _pool;
     private readonly bool _packedLegacyExperts;
     private float* _host;          // [hidden rows | routed rows | top-k weights], F32
     private long _hostFloats;
