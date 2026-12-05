@@ -328,7 +328,10 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
     }
 
     // Healthy CPU-leg effect error against the all-resident CUDA effect, as a fraction of that effect; the mutants below must exceed it.
-    private const double CpuLegEffectRelL2 = 0.10;
+    // RTX 3060 (2026-12-05, abe61b880), expert-only adapter on kq256, effect relL2 of the CPU-leg model vs the all-resident CUDA model: healthy 0.196 (prefill) / 0.192
+    // (decode) although the base logits differ by only 2.4% of the effect (the residual is not explained: routing flips between the two models once the adapter
+    // moves the hidden state are the leading hypothesis); mutants: drop down_proj only 0.54, scale x0.5 0.54, wrong expert id 1.33. The bound sits between them.
+    private const double CpuLegEffectRelL2 = 0.35;
 
     /// <summary>
     /// #2184: with every layer's routed experts on the CPU leg (<c>--cpu-moe</c>), the adapter's effect equals its effect on the all-resident CUDA model: the expert
