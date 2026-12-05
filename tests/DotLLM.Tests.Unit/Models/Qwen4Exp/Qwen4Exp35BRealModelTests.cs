@@ -301,6 +301,40 @@ public sealed class Qwen4Exp35BRealModelTests
     }
 
     /// <summary>
+    /// #2239 P2: the same 8K chunk prefilled in 2048-row forwards (the engine's default rows per forward on this box). Row-blocked gated-residual
+    /// reads (default 256-row blocks) are bit-identical to the unblocked read only up to 512 rows; above that, the gr.down split-K count follows the
+    /// block's rows. So this geometry is the one where blocking changes the arithmetic, and no other gate runs it. The test asserts that the blocked
+    /// reads actually ran, with 8 blocks per read.
+    /// </summary>
+    [SkippableFact]
+    [Trait("Category", "GPU")]
+    public void Vulkan_Kl_OnA8KChunk_In2048RowForwards_RowBlockedGrReads()
+    {
+        SkipUnlessReady("wiki-c8192.kld", gpu: true);
+        Skip.If(VulkanQwen4ExpTransformerModel.GrRowBlock != 256, "expects the default 256-row GR blocks");
+        string gguf = FindGguf()!;
+        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
+        using var ggufFile = GgufFile.Open(gguf);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        using var device = VulkanDevice.Create();
+        using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
+        Skip.IfNot(vk.TrySetAllRowLogitsLimit(2048), "2048 all-row logits do not fit on this device");
+        long r0 = vk.GrBlockedReads, b0 = vk.GrRowBlocks;
+        var s = Score((ids, at) =>
+        {
+            if (at == 0) vk.ResetSequenceState();
+            using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
+            return Rows(t, ids.Length, cfg.VocabSize);
+        }, cfg.VocabSize, "wiki-c8192.kld", 1, 2048);
+        long reads = vk.GrBlockedReads - r0, blocks = vk.GrRowBlocks - b0;
+        _output.WriteLine($"Vulkan 2048-row forwards, GR blocks 256: mean KL {s.MeanKl:E3} max {s.MaxKl:E3} top-1 {s.Top1:P1} over {s.N} positions; blocked reads {reads}, blocks {blocks}");
+        Assert.Equal(4L * 2 * cfg.NumLayers, reads);   // 4 forwards x (token mixer + MoE) per layer
+        Assert.Equal(8 * reads, blocks);
+        Assert.True(s.MeanKl < VulkanGateFactor * NoiseFloorKl, $"mean KL {s.MeanKl:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
+        Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
+    }
+
+    /// <summary>
     /// The merged tensors (<c>attn_qkv_gate</c> ~800 MB in total, <c>hc_*_down_inject</c>, <c>ssm_beta_alpha</c>) are aliased only in the by-name table: a load must not
     /// upload them twice or host-stage weights (CLAUDE.md rule 3). Reads the #2044 load-summary ledger. Registering the aliases as list tensors is killed by
     /// <c>Qwen4ExpMergedTensorTests</c> (the <c>Tensors.Count</c> assertion), host-staging by the bound here (shown with DOTLLM_VULKAN_DISABLE_HOST_IMPORT=1).
