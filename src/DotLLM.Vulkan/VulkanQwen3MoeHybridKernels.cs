@@ -931,8 +931,10 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
             kernels.MoeExpertOffsets = MoeExpertOffsetsKernel.Create(device, spvDir);
             if (Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_INDIRECT_TILES") != "0" && MoeBuildTileListKernel.IsSupportedOn(spvDir))
                 kernels.MoeBuildTileList = MoeBuildTileListKernel.Create(device, spvDir);
-                if (VulkanQwen3MoeHybridTransformerModel.MoeTileSplit)   // #2239 prefill-B: only when the (measured-neutral) A/B switch is on at load
-                    kernels.MoeBuildTileListSplit = MoeBuildTileListSplitKernel.TryCreate(device, spvDir);
+            if (VulkanQwen3MoeHybridTransformerModel.MoeTileSplit)   // #2239 prefill-B: only when the (measured-neutral) A/B switch is on at load
+            {
+                kernels.MoeBuildTileListSplit = MoeBuildTileListSplitKernel.TryCreate(device, spvDir);
+            }
             if (Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_FUSED_GLUE") != "0"
                 && MoeExpandGatherGroupF32Kernel.IsSupportedOn(spvDir) && MoeWeightedScatterGroupedF32Kernel.IsSupportedOn(spvDir))
             {
