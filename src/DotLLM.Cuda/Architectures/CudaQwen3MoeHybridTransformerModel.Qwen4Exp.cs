@@ -2,6 +2,7 @@ using System.Buffers;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
+using DotLLM.Core.Moe;
 using DotLLM.Core.Tensors;
 using DotLLM.Cpu.Kernels;
 using DotLLM.Cuda.Interop;
@@ -83,7 +84,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// <see cref="CudaModelLoader"/>).
     /// </summary>
     internal static CudaQwen3MoeHybridTransformerModel LoadQwen4ExpFromGguf(
-        GgufFile gguf, ModelConfig config, CudaQwen4ExpPrecision precision, int deviceId = 0, string? ptxDir = null)
+        GgufFile gguf, ModelConfig config, CudaQwen4ExpPrecision precision, int deviceId = 0, string? ptxDir = null,
+        MoeOffloadOptions? moeOffload = null)
     {
         ArgumentNullException.ThrowIfNull(gguf);
         ArgumentNullException.ThrowIfNull(config);
@@ -100,7 +102,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         if (q4.IndexerBlockSize <= 1 || q4.IndexerTopK % q4.IndexerBlockSize != 0)
             throw new InvalidDataException($"Qwen4Exp indexer geometry is invalid (block {q4.IndexerBlockSize}, budget {q4.IndexerTopK}).");
 
-        var model = LoadFromGgufCore(gguf, config, deviceId, ptxDir, qwen4Exp: true);
+        var model = LoadFromGgufCore(gguf, config, deviceId, ptxDir, qwen4Exp: true, moeOffload);   // #2184: null = every expert resident
         try
         {
             if (!model._kernels.HasQwen4Exp)

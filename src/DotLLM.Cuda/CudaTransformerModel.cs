@@ -909,7 +909,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// thread joins the workers). <see cref="MoeOffloadOptions.DefaultCpuThreads"/> halves the logical count, which assumes
     /// SMT on every core and gave 7 threads on a 16-core Core Ultra 7 155H (no SMT); 12-15 decode 20-40 % faster there (#1202).
     /// </summary>
-    private static int DefaultCpuLegThreads()
+    internal static int DefaultCpuLegThreads()
     {
         try
         {

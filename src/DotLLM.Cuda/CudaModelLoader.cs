@@ -136,7 +136,8 @@ public static class CudaModelLoader
                         "needs per-expert streaming from the pack, which does not fit the resident-bank design of this host. Tracked in #2183 (Edge0 epic #1966); " +
                         "use the Vulkan or CPU backend.");
                 var q4e = Architectures.CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(
-                    gguf, config, Architectures.CudaQwen4ExpPrecisionSetting.FromEnvironment(), deviceId, ptxDir);
+                    gguf, config, Architectures.CudaQwen4ExpPrecisionSetting.FromEnvironment(), deviceId, ptxDir,
+                    MoeOffloadOptions.WithEnvironmentFallback(moeOffload));   // #2184: --cpu-moe / --n-cpu-moe / auto when the experts do not fit
                 return (q4e, size => q4e.CreateKvCache(size));
             }
 

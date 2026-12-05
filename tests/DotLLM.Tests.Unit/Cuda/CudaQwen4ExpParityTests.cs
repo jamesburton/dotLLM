@@ -35,10 +35,11 @@ internal sealed unsafe class Q4eCudaRig : IDisposable
     }
 
     /// <summary>The same checkpoint on CUDA at an explicit precision (the loader reads <c>DOTLLM_Q4E_CUDA_PRECISION</c>; tests need both arms in one process).</summary>
-    public static CudaQwen3MoeHybridTransformerModel LoadCuda(string path, string ptx, CudaQwen4ExpPrecision precision, out GgufFile gguf)
+    public static CudaQwen3MoeHybridTransformerModel LoadCuda(string path, string ptx, CudaQwen4ExpPrecision precision, out GgufFile gguf,
+        DotLLM.Core.Moe.MoeOffloadOptions? moeOffload = null)
     {
         gguf = GgufFile.Open(path);
-        return CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, GgufModelConfigExtractor.Extract(gguf.Metadata), precision, 0, ptx);
+        return CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, GgufModelConfigExtractor.Extract(gguf.Metadata), precision, 0, ptx, moeOffload);
     }
 
     public static float[] Row(ITensor t, int row)

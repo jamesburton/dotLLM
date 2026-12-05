@@ -58,9 +58,9 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
     }
 
     private CudaQwen3MoeHybridTransformerModel Gpu(string ptx, string file, Func<string, float[], float[]>? edit = null,
-        CudaQwen4ExpPrecision precision = CudaQwen4ExpPrecision.Reference)
+        CudaQwen4ExpPrecision precision = CudaQwen4ExpPrecision.Reference, DotLLM.Core.Moe.MoeOffloadOptions? moeOffload = null)
     {
-        var m = Q4eCudaRig.LoadCuda(Gguf(file, edit), ptx, precision, out var g);
+        var m = Q4eCudaRig.LoadCuda(Gguf(file, edit), ptx, precision, out var g, moeOffload);
         _d.Add(g); _d.Add(m);
         return m;
     }
@@ -254,6 +254,38 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         _out.WriteLine($"all sites, decode={decode}, tmpBf16={tmpBf16?.ToString() ?? "default"}: CPU effect {effect:E3}, hook applications {gpu.StagedLoraHook!.AppliedSites}");
         Assert.True(effect > EffectMin);
         AssertClose(cpuAd, gpuAd, "all sites", effect, tmpBf16 != false ? BfEffectFrac : EffectFrac);
+    }
+
+    /// <summary>
+    /// #2184: with every layer's routed experts on the CPU leg (<c>--cpu-moe</c>), an adapter with every site still matches the CPU oracle (the expert
+    /// deltas run on the CPU leg from the adapter itself, the other sites on the device), and the CPU leg really computed the experts.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AllSites_WithCpuExpertLayers_MatchCpu(bool decode)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var cpu = Cpu("base.gguf");
+        var gpu = Gpu(ptx, "base.gguf", moeOffload: new DotLLM.Core.Moe.MoeOffloadOptions { CpuMoeLayers = DotLLM.Core.Moe.MoeOffloadOptions.AllLayers, CpuThreads = 2 });
+        gpu.LoraTmpBf16Override = false;
+        Assert.True(gpu.CpuMoeLayers > 0);
+        var adapter = Adapter("all-cpu-moe", Sites(cpu.Config, seed: 3));
+        int T = 24; int[] ids = Ids.AsSpan(0, T).ToArray();
+        float[] CpuSeq(ILoraAdapter? ad)
+        {
+            cpu.ResetSequenceState();
+            float[] r = Rows(cpu.Forward(ids, Pos(T), -1, kvCache: null, ad));
+            return decode ? r.Concat(Rows(cpu.Forward([3], [T], -1, kvCache: null, ad))).ToArray() : r;
+        }
+        float[] cpuBase = CpuSeq(null), cpuAd = CpuSeq(adapter);
+        long before = gpu.CpuMoeExpertsComputed;
+        float[] gpuAd = GpuRun(gpu, ids, adapter, decode);
+        float effect = MaxDiff(cpuBase, cpuAd);
+        _out.WriteLine($"all sites on CPU-expert layers, decode={decode}: CPU effect {effect:E3}, CPU-leg experts {gpu.CpuMoeExpertsComputed - before}");
+        Assert.True(gpu.CpuMoeExpertsComputed > before, "the CPU leg computed no experts");
+        Assert.True(effect > EffectMin);
+        AssertClose(cpuAd, gpuAd, "all sites, CPU experts", effect, EffectFrac);
     }
 
     /// <summary>CUDA runtime LoRA equals the same CUDA model loaded from the adapter MERGED into the weights (the exact statement about the projection wiring), and differs from the base.</summary>
