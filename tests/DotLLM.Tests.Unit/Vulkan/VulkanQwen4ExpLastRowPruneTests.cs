@@ -12,7 +12,8 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// to the full-row path, and every caller that needs another row's final hidden state (MTP absorb, all-row logits) must still get the full path.
 /// </summary>
 [Trait("Category", "GPU")]
-[Collection("VulkanKernels")]
+// LastLayerPrune is a process-wide static the tests below flip: the non-parallel switch collection keeps a concurrent test from seeing a mid-run flip.
+[Collection(QwenMoeVulkanSwitchCollection.Name)]
 public sealed class VulkanQwen4ExpLastRowPruneTests : IDisposable
 {
     private readonly ITestOutputHelper _out;
@@ -150,6 +151,73 @@ public sealed class VulkanQwen4ExpLastRowPruneTests : IDisposable
         var full = PrefillThenDecode(false);
         var pruned = PrefillThenDecode(true);
         Same(full, pruned, "decode logits after the prefill");
+    }
+
+    /// <summary>
+    /// The prune follows the CALLER's explicit last-row request only. A plain <c>Forward(ids, pos, dev)</c> longer than <c>MaxRowsPerForward</c> (and than the all-row
+    /// limit) is split into chunks that each return one row, but nobody asked for last-row logits, so no chunk may prune (review of #2263). The explicit request on
+    /// the same call prunes every chunk.
+    /// </summary>
+    [SkippableFact]
+    public void PlainOverLimitForward_NeverPrunes_ButTheExplicitRequestPrunesEveryChunk()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var rig = new Q4eRig(VulkanQwen4ExpParityTests.Build(0), spvDir);
+        int cap = rig.Vk.MaxRowsPerForward, T = cap + 3;
+        Skip.If(T > rig.Config.MaxSequenceLength, "rig sequence length below one chunk boundary");
+        var ids = VulkanQwen4ExpParityTests.Ids(T, rig.Config.VocabSize, seed: 12);
+        VulkanQwen4ExpTransformerModel.LastLayerPrune = true;
+
+        rig.Vk.ResetSequenceState();
+        long p0 = rig.Vk.LastLayerPrunedForwards;
+        using (var plain = rig.Vk.Forward(ids, Pos(T), -1))
+        {
+            Assert.Equal(1, plain.Shape[0]);   // over the all-row limit: one row, as before
+            Assert.Equal(0, rig.Vk.LastLayerPrunedForwards - p0);   // chunking alone is not a request: no prune
+        }
+
+        rig.Vk.ResetSequenceState();
+        p0 = rig.Vk.LastLayerPrunedForwards;
+        using (var explicitRow = rig.Vk.Forward(ids, Pos(T), -1, null, lastTokenLogitsOnly: true))
+        {
+            Assert.Equal(1, explicitRow.Shape[0]);
+            Assert.Equal(2, rig.Vk.LastLayerPrunedForwards - p0);   // the full chunk and the 3-row tail both prune
+        }
+    }
+
+    /// <summary>
+    /// The routes production reaches the model through must hit the prune: the <c>IModel</c> 7-argument overload with no adapter and no MTP state (what
+    /// <c>TextGenerator.ForwardPrefill</c> and the scheduler's prefill call) and <c>ForwardBatch</c> with <c>LastTokenLogitsOnly</c> (the scheduler's batched
+    /// prefill). A call with no request keeps the full path.
+    /// </summary>
+    [SkippableFact]
+    public void ProductionEntryPoints_RequestTheLastRowAndPrune()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var rig = new Q4eRig(VulkanQwen4ExpParityTests.Build(0), spvDir);
+        int T = 40;
+        var ids = VulkanQwen4ExpParityTests.Ids(T, rig.Config.VocabSize, seed: 21);
+        VulkanQwen4ExpTransformerModel.LastLayerPrune = true;
+        IModel model = rig.Vk;
+
+        rig.Vk.ResetSequenceState();
+        long p0 = rig.Vk.LastLayerPrunedForwards;
+        using (var t = model.Forward(ids, Pos(T), -1, null, null, null, true)) Assert.Equal(1, t.Shape[0]);
+        Assert.Equal(1, rig.Vk.LastLayerPrunedForwards - p0);
+
+        rig.Vk.ResetSequenceState();
+        p0 = rig.Vk.LastLayerPrunedForwards;
+        using (var kv = rig.Vk.CreateKvCache(128))
+        {
+            var res = model.ForwardBatch([new SequenceForwardRequest { TokenIds = ids, Positions = Pos(T), KvCache = kv, LastTokenLogitsOnly = true }], -1);
+            foreach (var r in res) r.Dispose();
+        }
+        Assert.Equal(1, rig.Vk.LastLayerPrunedForwards - p0);
+
+        rig.Vk.ResetSequenceState();
+        p0 = rig.Vk.LastLayerPrunedForwards;
+        using (var t = model.Forward(ids, Pos(T), -1, null)) { }   // no request: the full path
+        Assert.Equal(0, rig.Vk.LastLayerPrunedForwards - p0);
     }
 
     [SkippableFact]

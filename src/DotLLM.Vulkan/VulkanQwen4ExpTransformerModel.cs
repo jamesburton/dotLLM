@@ -531,7 +531,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             {
                 int n = Math.Min(cap, total - a);
                 var part = ForwardCore(tokenIds.Slice(a, n), positions.Slice(a, n), deviceId, state, kvCache, lastTokenLogitsOnly: !wantAll,
-                    mtp: mtp, snapRows: 0, allRows: wantAll);   // each chunk absorbs into the MTP head as its own batch (carry/seed chain across calls, #2011)
+                    mtp: mtp, snapRows: 0, allRows: wantAll,
+                    explicitLastRow: lastTokenLogitsOnly);   // the row count is forced to one by an over-limit call, but the prune follows the CALLER's request only   // each chunk absorbs into the MTP head as its own batch (carry/seed chain across calls, #2011)
                 if (wantAll)
                 {
                     using (part)
@@ -555,7 +556,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, VulkanQwen4ExpSequenceState state,
                                 IKvCache? kvCache, bool lastTokenLogitsOnly, VulkanQwen4ExpMtpState? mtp = null, int snapRows = 0, bool allRows = false,
-                                Span<int> argMaxOut = default)
+                                Span<int> argMaxOut = default, bool explicitLastRow = true)
     {
         ArgumentNullException.ThrowIfNull(state);
         // A previous forward that threw mid-recording may have split submissions still in flight: finish them BEFORE state.Reset() / any
@@ -674,7 +675,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _core.Q4DecodeMr = DecodeMoeMr;
         // #2239 P6: prune the last layer to the one row the head reads. Only on the EXPLICIT last-row-logits request, and never when anything
         // downstream reads another row's final hidden state: the MTP absorb, row snapshots, the per-layer trace, the all-rows logits arms.
-        bool pruneLast = LastLayerPrune && lastTokenLogitsOnly && !allRows && T > 1 && mtp is null && recorded == 0 && Trace is null && _tier is null;
+        bool pruneLast = LastLayerPrune && lastTokenLogitsOnly && explicitLastRow && !allRows && T > 1 && mtp is null && recorded == 0 && Trace is null && _tier is null;
         Begin();
         if (state.PendingRestoreRow >= 0) RecordPendingRestore(cmd, state);   // #2239 V3b: the previous round's rollback, in this submission
         if (_tier is { } tier)

@@ -301,6 +301,84 @@ public sealed class Qwen4Exp35BRealModelTests
     }
 
     /// <summary>
+    /// #2239 P6 (review of #2263): the other KL gates read every row (<c>Forward</c>, no last-row request), so none of them runs the pruned last layer. This one prefills
+    /// the 8K oracle chunk in 512-row forwards through <c>ForwardLastRowLogits</c> (the explicit request the last-layer prune keys on) and scores the LAST row of every
+    /// forward that falls in the oracle's scored half against llama.cpp CPU, then runs the same forwards with the prune off and scores the pruned rows against those.
+    /// Gate: vs the oracle under the Vulkan bound (0.0389), pruned vs unpruned KL under 1e-4 (measured 4.5e-8 mean / 1.8e-7 max on 4 vectors).
+    /// Killed by: the prune reading the wrong row, a stale or uncompacted residual, gains, or inject rows (logits of another position: KL far above both bounds).
+    /// </summary>
+    [SkippableFact]
+    [Trait("Category", "GPU")]
+    public void Vulkan_Kl_PrunedLastRow_In512RowForwards_VsLlamaCppCpu_AndVsTheUnprunedRow()
+    {
+        SkipUnlessReady("wiki-c8192.kld", gpu: true);
+        const int Sub = 512;
+        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
+        using var ggufFile = GgufFile.Open(FindGguf()!);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        int V = cfg.VocabSize;
+        using var device = VulkanDevice.Create();
+        using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
+        var r = Inkling2RealModelTests.LoadKlRef(Path.Combine(OracleDir, "wiki-c8192.kld"))!;
+        int first = r.NCtx / 2;
+        var ids = r.Tokens.AsSpan(0, r.NCtx).ToArray();
+        bool prior = VulkanQwen4ExpTransformerModel.LastLayerPrune;
+        try
+        {
+            // (position, last-row logits) of every 512-row forward whose last position the oracle scores
+            List<(int Pos, float[] Row)> Pass(bool prune)
+            {
+                VulkanQwen4ExpTransformerModel.LastLayerPrune = prune;
+                var rows = new List<(int, float[])>();
+                using var state = (VulkanQwen4ExpSequenceState)vk.CreateSequenceState()!;
+                long p0 = vk.LastLayerPrunedForwards;
+                int forwards = 0;
+                for (int at = 0; at < r.NCtx; at += Sub, forwards++)
+                {
+                    int len = Math.Min(Sub, r.NCtx - at);
+                    using var t = vk.ForwardLastRowLogits(ids.AsSpan(at, len), Enumerable.Range(at, len).ToArray(), -1, state);
+                    Assert.Equal(1, t.Shape[0]);
+                    int pos = at + len - 1;
+                    if (pos >= first && pos < r.NCtx - 1) rows.Add((pos, Rows(t, 1, V)));
+                }
+                Assert.Equal(prune ? forwards : 0, vk.LastLayerPrunedForwards - p0);   // path counter: every forward of the pruned arm really pruned, the other none
+                return rows;
+            }
+            var pruned = Pass(true);
+            var full = Pass(false);
+            Assert.Equal(full.Count, pruned.Count);
+            Assert.True(pruned.Count >= 6, $"only {pruned.Count} scored last rows");
+
+            double sumO = 0, maxO = 0, sumU = 0, maxU = 0; int top = 0;
+            for (int i = 0; i < pruned.Count; i++)
+            {
+                Assert.Equal(full[i].Pos, pruned[i].Pos);
+                var (klO, sameTop) = Inkling2RealModelTests.Kl(ReadRow(r, 0, pruned[i].Pos - first), pruned[i].Row);
+                sumO += klO; maxO = Math.Max(maxO, klO); if (sameTop) top++;
+                var lp = LogSoftmax(full[i].Row);
+                var (klU, _) = Inkling2RealModelTests.Kl(lp, pruned[i].Row);
+                sumU += klU; maxU = Math.Max(maxU, klU);
+            }
+            double meanO = sumO / pruned.Count, meanU = sumU / pruned.Count;
+            _output.WriteLine($"pruned last rows vs llama.cpp CPU: mean KL {meanO:E3} max {maxO:E3} top-1 {top}/{pruned.Count}; pruned vs unpruned last row: mean KL {meanU:E3} max {maxU:E3} over {pruned.Count} vectors");
+            Assert.True(meanO < VulkanGateFactor * NoiseFloorKl, $"pruned last rows: mean KL {meanO:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
+            Assert.True(maxU < 1e-4, $"pruned vs unpruned last row: max KL {maxU:E3} (bound 1e-4)");
+        }
+        finally { VulkanQwen4ExpTransformerModel.LastLayerPrune = prior; }
+    }
+
+    private static float[] LogSoftmax(float[] logits)
+    {
+        float max = logits.Max();
+        double sum = 0;
+        foreach (float x in logits) sum += Math.Exp(x - max);
+        float lse = (float)(max + Math.Log(sum));
+        var lp = new float[logits.Length];
+        for (int i = 0; i < lp.Length; i++) lp[i] = logits[i] - lse;
+        return lp;
+    }
+
+    /// <summary>
     /// The merged tensors (<c>attn_qkv_gate</c> ~800 MB in total, <c>hc_*_down_inject</c>, <c>ssm_beta_alpha</c>) are aliased only in the by-name table: a load must not
     /// upload them twice or host-stage weights (CLAUDE.md rule 3). Reads the #2044 load-summary ledger. Registering the aliases as list tensors is killed by
     /// <c>Qwen4ExpMergedTensorTests</c> (the <c>Tensors.Count</c> assertion), host-staging by the bound here (shown with DOTLLM_VULKAN_DISABLE_HOST_IMPORT=1).
