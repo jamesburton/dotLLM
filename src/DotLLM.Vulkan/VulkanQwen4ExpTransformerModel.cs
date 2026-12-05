@@ -918,6 +918,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>Test hook (#885): decode MoE layers that used the fused scatter + shared-gate add kernel.</summary>
     internal long CombineFusedLayers => _core.Q4CombineFusedLayers;
 
+    /// <summary>Test hook (#2239 D1): decode MoE layers whose routed Q5_K down ran on the F32-activation kernel (router weight folded in).</summary>
+    internal long Q5KDownF32InLayers => _core.Q5KDownF32InLayers;
+
     /// <summary>Diagnostic (#885): fused weighted scatter + shared-expert gated add on decode.</summary>
     public static bool CombineFused
     {

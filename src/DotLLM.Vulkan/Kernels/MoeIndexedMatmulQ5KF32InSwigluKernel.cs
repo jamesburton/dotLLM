@@ -46,7 +46,7 @@ public sealed class MoeIndexedMatmulQ5KF32InSwigluKernel : IDisposable
     }
 
     /// <summary>
-    /// Loads <c>moe_indexed_matmul_q5_k_f32in_swiglu.spv</c> with <paramref name="rowsPerGroup"/> rows per workgroup. Null when the SPV is missing.
+    /// Loads <c>moe_indexed_matmul_q5_k_f32in_swiglu.spv</c> with <paramref name="rowsPerGroup"/> rows per workgroup. Null when the SPV is missing or the device's subgroups hold fewer than 32 lanes.
     /// The shader reduces with subgroup ops over a 32-thread workgroup, so it takes the wave32 pin where the device offers it.
     /// </summary>
     public static MoeIndexedMatmulQ5KF32InSwigluKernel? TryCreate(VulkanDevice device, string spvDir, int rowsPerGroup = 4)
@@ -56,6 +56,9 @@ public sealed class MoeIndexedMatmulQ5KF32InSwigluKernel : IDisposable
         if (!File.Exists(path)) return null;
 
         uint requiredSubgroupSize = Wave32SubgroupControl.RequiredSubgroupSizeFor(device);
+        // The 32-thread workgroup reduces with one subgroupAdd, so the subgroup must hold all 32 lanes: pinned to wave32, or a device default of >= 32
+        // (a wave64 default still reduces the 32 live lanes). Below that the sum would be partial: return null and the caller keeps the quantize + MMVQ path.
+        if (requiredSubgroupSize != 32 && device.SubgroupSize < 32) return null;
         var module = VulkanModule.LoadFromFile(device, path);
         ComputePipeline pipeline;
         try

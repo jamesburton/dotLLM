@@ -132,7 +132,7 @@ public sealed class VulkanQwen4ExpDecodeOverlapTests
         }
         finally { VulkanQwen4ExpTransformerModel.GrDownInjectPairEnabled = prior; }
     }
-
+
     /// <summary>
     /// #2239: the two gated-residual inject optimisations cover disjoint row ranges and must stay that way: 2..8 rows share one Q8_1 quantize between
     /// the down and inject GEMVs (#2251), &gt;= <see cref="VulkanQwen4ExpTransformerModel.GrNormInjectMinRows"/> (17) fold the inject into the norm
@@ -203,6 +203,50 @@ public sealed class VulkanQwen4ExpDecodeOverlapTests
         _out.WriteLine($"rows {rows}: fused vs CPU relL2 {fRel:E3} KL {fKl:E3}; general vs CPU relL2 {sRel:E3} KL {sKl:E3}; fused vs general relL2 {aRel:E3} KL {aKl:E3}");
         Assert.True(fRel < 0.08 && fKl < 0.02, $"fused MoE chain off the oracle: relL2 {fRel:E3}, KL {fKl:E3}");
         Assert.True(aRel < 0.05 && aKl < 0.01, $"fused MoE chain diverges from the general path: relL2 {aRel:E3}, KL {aKl:E3}");
+    }
+
+    /// <summary>
+    /// #2239 D1 at model level: on a Q5_K-down fixture with K = 512 (&lt;= 1024) a decode forward runs the routed down on the F32-activation kernel with the
+    /// router weight folded in (the combine then adds the slot rows unweighted: <c>weightsFolded</c>). The counter proves the route ran and that switching
+    /// it off records nothing; the logits must match the Q8_1 quantise + MMVQ route. They are NOT bit-identical by design (the old route rounds the SwiGLU
+    /// row to Q8_1, the new one reads it as F32), so the bound is the activation-quantisation noise of the old route, pinned from the measured arm: both
+    /// arms stay oracle-close to the CPU reference and the F32-in arm is no further from it than the Q8_1 arm. A combine that weighted the already
+    /// weighted rows again (the top-k weights sum to 1, so each row would be scaled by about 1/topK) moves relL2 to O(1) and fails every bound here.
+    /// </summary>
+    [SkippableFact]
+    public void Q5KDownF32In_RunsAtDecode_WeightFoldedOnce_AndMatchesTheQ8_1Route()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        const int T = 24;
+        var ids = VulkanQwen4ExpParityTests.Ids(T, 128, seed: 83);
+        var quant = Q4eQuant.RealMixQ51 with { ExpertDown = DotLLM.Core.Configuration.QuantizationType.Q5_K };
+        using var rig = new Q4eRig(Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Inter512, quant), spvDir);
+        var cpu = Q4eRig.Row(rig.Cpu.Forward(ids, Enumerable.Range(0, T).ToArray(), -1), T - 1);
+        bool prior = VulkanQwen3MoeHybridTransformerModel.Q5KDownF32In;
+        float[] f32In, q8;
+        try
+        {
+            VulkanQwen3MoeHybridTransformerModel.Q5KDownF32In = true;
+            long l0 = rig.Vk.Q5KDownF32InLayers;
+            f32In = Chunked(rig, ids, 1);
+            long used = rig.Vk.Q5KDownF32InLayers - l0;
+            _out.WriteLine($"decode: {used} MoE layers on the F32-activation Q5_K down");
+            Assert.True(used > 0, "the F32-activation Q5_K down never ran on decode");
+
+            VulkanQwen3MoeHybridTransformerModel.Q5KDownF32In = false;
+            long l1 = rig.Vk.Q5KDownF32InLayers;
+            q8 = Chunked(rig, ids, 1);
+            Assert.Equal(l1, rig.Vk.Q5KDownF32InLayers);   // switched off: nothing recorded
+        }
+        finally { VulkanQwen3MoeHybridTransformerModel.Q5KDownF32In = prior; }
+
+        var (fRel, fKl, _) = VulkanQwen4ExpParityTests.Compare(cpu, f32In);
+        var (qRel, qKl, _) = VulkanQwen4ExpParityTests.Compare(cpu, q8);
+        var (aRel, aKl, _) = VulkanQwen4ExpParityTests.Compare(q8, f32In);
+        _out.WriteLine($"F32-in vs CPU relL2 {fRel:E3} KL {fKl:E3}; Q8_1 route vs CPU relL2 {qRel:E3} KL {qKl:E3}; F32-in vs Q8_1 route relL2 {aRel:E3} KL {aKl:E3}");
+        Assert.True(fRel < 0.08 && fKl < 0.02, $"F32-activation down off the oracle: relL2 {fRel:E3}, KL {fKl:E3}");
+        Assert.True(fRel <= qRel * 1.25 + 1e-3, $"F32-activation down further from the oracle ({fRel:E3}) than the Q8_1 route it replaces ({qRel:E3})");
+        Assert.True(aRel < 0.03 && aKl < 0.005, $"F32-activation down diverges from the Q8_1 route: relL2 {aRel:E3}, KL {aKl:E3}");
     }
 
     [SkippableFact]
