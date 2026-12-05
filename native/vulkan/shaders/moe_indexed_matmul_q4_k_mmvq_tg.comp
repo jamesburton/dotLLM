@@ -1,0 +1,149 @@
+#version 450
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+// MoE INDEXED Q4_K MMVQ, TOKEN-GROUPED variant (#2239 multi-row experts) for 2..8-row (MTP verify) steps.
+//
+//   y[n, m] = sum_k dequant(bank[indices[n], m, k]) * x[n / xDiv, k]
+//
+// moe_indexed_matmul_q4_k_mmvq_xdiv_mr.comp reads an expert's weights once per expanded row n, so two tokens that route to the same expert
+// stream its weights twice. Here the workgroup of the FIRST expanded row that selects an expert (the "leader") produces the output of EVERY
+// expanded row that selects that expert: it decodes each weight block once and dots it with up to MAXT activation rows. Workgroups of the
+// other rows exit after the leader test. The leader test is a 2x32-lane ballot over the <= 64 expert ids (no extra pass, no extra barrier).
+// Every row's arithmetic and accumulation order are the same as the multi-row kernel's (same lane layout, same per-block expression, same
+// subgroupAdd), so a row's value does not depend on which other rows share its expert.
+// Rows sharing an expert beyond MAXT are served by further passes over the weights (never happens for top-k ids of <= MAXT tokens).
+// Requires M % NR == 0, N <= 64, and the workgroup to be ONE subgroup (wave32, or wave64 with the upper half inactive).
+// Dispatch: gl_WorkGroupID.x = m0 / NR, gl_WorkGroupID.y = n (same grid as the multi-row kernel).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint NR = 2u;
+layout(constant_id = 1) const uint MAXT = 8u;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufBank { uint  bank[]; }; // Q4_K blob
+layout(set = 0, binding = 1, std430) readonly  buffer BufXq  { uint  xq[]; };      // [xRows * K/4] packed int8 activations
+layout(set = 0, binding = 2, std430) readonly  buffer BufXds { vec2  xds[]; };     // [xRows * K/32] (d_x, s)
+layout(set = 0, binding = 3, std430) readonly  buffer BufIdx  { int   indices[]; };// [N]
+layout(set = 0, binding = 4, std430) writeonly buffer BufY    { float y[]; };      // [N * M]
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint K;             // multiple of 256
+    uint N;             // expanded rows (seqLen * topK), <= 64
+    uint numExperts;
+    uint blocksPerRow;  // K / 256
+    uint xDiv;          // activation row = n / xDiv
+} pc;
+
+const uint Q4K_BLOCK_BYTES = 144u;
+
+uint scaleByte(uvec3 sw, uint i) {
+    uint w = i < 4u ? sw.x : (i < 8u ? sw.y : sw.z);
+    return (w >> ((i & 3u) * 8u)) & 0xFFu;
+}
+
+uvec2 unpackScaleMinW(uvec3 sw, uint j) {
+    if (j < 4u)
+        return uvec2(scaleByte(sw, j) & 63u, scaleByte(sw, j + 4u) & 63u);
+    uint hiSrc = scaleByte(sw, j + 4u);
+    uint sc = (hiSrc & 0xFu) | (((scaleByte(sw, j - 4u) >> 6u) & 0x3u) << 4u);
+    uint mn = ((hiSrc >> 4u) & 0xFu) | (((scaleByte(sw, j) >> 6u) & 0x3u) << 4u);
+    return uvec2(sc, mn);
+}
+
+void main() {
+    uint m0 = gl_WorkGroupID.x * NR;
+    uint n = gl_WorkGroupID.y;
+    if (m0 >= pc.M || n >= pc.N) return;
+    int expertI = indices[n];
+    uint expert = uint(expertI);
+    if (expert >= pc.numExperts) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    // Leader test + member list: lane l looks at rows l and 32 + l.
+    uint s0 = lane, s1 = lane + 32u;
+    bool hit0 = s0 < pc.N && indices[s0] == expertI;
+    bool hit1 = s1 < pc.N && indices[s1] == expertI;
+    uint mask0 = subgroupBallot(hit0).x;
+    uint mask1 = subgroupBallot(hit1).x;
+    // Not the leader if an earlier row selected the same expert.
+    uint below0 = n >= 32u ? mask0 : (mask0 & ((1u << n) - 1u));
+    uint below1 = n >= 32u ? (mask1 & ((1u << (n - 32u)) - 1u)) : 0u;
+    if ((below0 | below1) != 0u) return;
+
+    uint p = lane >> 3u;
+    uint g = lane & 7u;
+    uint j0 = p * 2u;
+    uint j1 = j0 + 1u;
+    uint rowBytes = pc.blocksPerRow * Q4K_BLOCK_BYTES;
+    uint rowByteBase0 = (expert * pc.M + m0) * rowBytes;
+
+    // Remaining member rows (the leader is the lowest set bit).
+    uint rem0 = mask0, rem1 = mask1;
+    while ((rem0 | rem1) != 0u) {
+        uint rows[MAXT];
+        uint cnt = 0u;
+        [[unroll]] for (uint t = 0u; t < MAXT; ++t) {
+            rows[t] = 0u;
+            if (rem0 != 0u) { uint b = uint(findLSB(rem0)); rows[t] = b; rem0 &= rem0 - 1u; cnt = t + 1u; }
+            else if (rem1 != 0u) { uint b = uint(findLSB(rem1)); rows[t] = 32u + b; rem1 &= rem1 - 1u; cnt = t + 1u; }
+        }
+
+        float acc[MAXT][NR];
+        [[unroll]] for (uint t = 0u; t < MAXT; ++t)
+            [[unroll]] for (uint r = 0u; r < NR; ++r) acc[t][r] = 0.0;
+
+        for (uint b = 0u; b < pc.blocksPerRow; b++) {
+            uint lo[NR], hi[NR];
+            float c0[NR], c1[NR], n0[NR], n1[NR];
+            [[unroll]] for (uint r = 0u; r < NR; ++r) {
+                uint blockByteBase = rowByteBase0 + r * rowBytes + b * Q4K_BLOCK_BYTES;
+                uint wb = blockByteBase >> 2u;
+                vec2 dd = unpackHalf2x16(bank[wb]);
+                uvec3 sw = uvec3(bank[wb + 1u], bank[wb + 2u], bank[wb + 3u]);
+                uvec2 sm0 = unpackScaleMinW(sw, j0);
+                uvec2 sm1 = unpackScaleMinW(sw, j1);
+                c0[r] = dd.x * float(sm0.x); n0[r] = dd.y * float(sm0.y);
+                c1[r] = dd.x * float(sm1.x); n1[r] = dd.y * float(sm1.y);
+                uint cur = bank[((blockByteBase + 16u) >> 2u) + lane];
+                lo[r] = ( cur        & 0x0Fu)
+                      | ((cur >>  8u) & 0x0Fu) << 8u
+                      | ((cur >> 16u) & 0x0Fu) << 16u
+                      | ((cur >> 24u) & 0x0Fu) << 24u;
+                hi[r] = ((cur >>  4u) & 0x0Fu)
+                      | ((cur >> 12u) & 0x0Fu) << 8u
+                      | ((cur >> 20u) & 0x0Fu) << 16u
+                      | ((cur >> 28u) & 0x0Fu) << 24u;
+            }
+            [[unroll]] for (uint t = 0u; t < MAXT; ++t) {
+                if (t < cnt) {
+                    uint xRow = rows[t] / pc.xDiv;
+                    uint xqBlockBase = xRow * (pc.K >> 2u) + b * 64u;
+                    uint xdsBase     = xRow * (pc.K >> 5u) + b * 8u;
+                    vec2 ds0 = xds[xdsBase + j0];
+                    vec2 ds1 = xds[xdsBase + j1];
+                    int x0 = int(xq[xqBlockBase + j0 * 8u + g]);
+                    int x1 = int(xq[xqBlockBase + j1 * 8u + g]);
+                    [[unroll]] for (uint r = 0u; r < NR; ++r) {
+                        int dot0 = dotPacked4x8AccSatEXT(int(lo[r]), x0, 0);
+                        int dot1 = dotPacked4x8AccSatEXT(int(hi[r]), x1, 0);
+                        acc[t][r] += c0[r] * (ds0.x * float(dot0)) - n0[r] * ds0.y * 0.125;
+                        acc[t][r] += c1[r] * (ds1.x * float(dot1)) - n1[r] * ds1.y * 0.125;
+                    }
+                }
+            }
+        }
+
+        [[unroll]] for (uint t = 0u; t < MAXT; ++t) {
+            if (t < cnt) {
+                [[unroll]] for (uint r = 0u; r < NR; ++r) {
+                    float total = subgroupAdd(acc[t][r]);
+                    if (subgroupElect())
+                        y[rows[t] * pc.M + m0 + r] = total;
+                }
+            }
+        }
+    }
+}

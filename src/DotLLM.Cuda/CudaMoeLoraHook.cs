@@ -243,11 +243,23 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         return _weights.Scale != 0f && _weights.TryGet(layer, proj, out _, out _, out _, out _);
     }
 
-    /// <summary>Admits and sizes the stage-1 tmp for sites of up to <paramref name="rows"/> rows before a forward starts, so no admission or allocation happens between launches.</summary>
+    /// <summary>Stage-1 tmp format this hook runs with right now (true = BF16): <see cref="TmpBf16Override"/>, else the environment.</summary>
+    public bool TmpBf16Effective => TmpBf16;
+
+    /// <summary>Bytes of the stage-1 tmp currently allocated (0 before the first reservation).</summary>
+    public long TmpCapacityBytes => _tmpBytes;
+
+    /// <summary>Stage-1 tmp bytes for <paramref name="rows"/> rows of rank <paramref name="rank"/>.</summary>
+    public static long TmpBytesFor(int rows, int rank, bool bf16) => (long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float));
+
+    /// <summary>
+    /// Sizes (and admits) the stage-1 tmp for a forward of <paramref name="rows"/> rows BEFORE any compute of that forward is enqueued (#2143 review), so a long prefill after a
+    /// short one is admitted or refused up front and <see cref="ApplySite"/> never grows it mid-forward. A refusal leaves the previous tmp in place.
+    /// </summary>
     /// <param name="rows">The forward's token count (no site of it runs more rows).</param>
     public void ReserveTmp(int rows)
     {
-        if (rows > 0) EnsureTmp((long)rows * _weights.Rank * (TmpBf16 ? sizeof(ushort) : sizeof(float)));
+        if (rows > 0) EnsureTmp(TmpBytesFor(rows, _weights.Rank, TmpBf16));
     }
 
     private void EnsureTmp(long bytes)

@@ -32,7 +32,7 @@ public sealed class MoeIndexedMatmulKQuantMmvqKernel : IDisposable
     private bool _disposed;
     private readonly int _rowsPerGroup;
 
-    /// <summary>Output rows each workgroup produces (1 = one cell per workgroup; &gt; 1 = the multi-row variant, #876 Q4_K / #1049 Q5_K).</summary>
+    /// <summary>Output rows each workgroup produces (1 = one cell per workgroup; &gt; 1 = the multi-row variant, #876 Q4_K / #1049 Q5_K / #2239 Q6_K).</summary>
     public int RowsPerGroup => _rowsPerGroup;
 
     private MoeIndexedMatmulKQuantMmvqKernel(VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool, int blockBytes, int rowsPerGroup)
@@ -59,11 +59,9 @@ public sealed class MoeIndexedMatmulKQuantMmvqKernel : IDisposable
         {
             MoeGroupedKQuant.Q4_K => (rowsPerGroup > 1 ? "moe_indexed_matmul_q4_k_mmvq_xdiv_mr.spv" : "moe_indexed_matmul_q4_k_mmvq_xdiv.spv", QuantFormat.Q4_KBlockBytes),
             MoeGroupedKQuant.Q5_K => (rowsPerGroup > 1 ? "moe_indexed_matmul_q5_k_mmvq_mr.spv" : "moe_indexed_matmul_q5_k_mmvq.spv", 176),
-            _ => ("moe_indexed_matmul_q6_k_mmvq.spv", 210),
+            _ => (rowsPerGroup > 1 ? "moe_indexed_matmul_q6_k_mmvq_mr.spv" : "moe_indexed_matmul_q6_k_mmvq.spv", 210),
         };
-        // Multi-row variants exist for Q4_K (#876) and Q5_K (#1049) only.
-        if (rowsPerGroup > 1 && quant == MoeGroupedKQuant.Q6_K)
-            return null;
+        // Multi-row variants exist for Q4_K (#876), Q5_K (#1049) and Q6_K (#2239 V2).
         string path = Path.Combine(spvDir, name);
         if (!File.Exists(path))
             return null;

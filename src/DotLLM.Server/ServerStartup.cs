@@ -718,13 +718,8 @@ public static class ServerStartup
     private static ServerState LoadModelCore(string resolvedPath, ServerOptions options)
     {
         Console.WriteLine($"[dotllm] Loading model from {resolvedPath}...");
-        if (options.VariantAdapterPath is not null)
-        {
-            // MTP / DFlash verify forwards carry no adapter: a speculated step would verify against the BASE model. Off for this model, said once.
-            if (options.MtpEnabled || options.DFlashPath is not null)
-                Console.WriteLine("[dotllm] LoRA adapter variant: MTP and DFlash speculation are off for this model (their verify forwards do not apply the adapter); decoding plain.");
-            options = options with { MtpEnabled = false, DFlashPath = null };
-        }
+        // MTP / DFlash stay on for an adapter variant (#2143): the verify forwards carry the adapter; a model that does not claim
+        // IModel.SupportsMtpWithAdapter decodes plain (TextGenerator logs why).
         var gguf = GgufFile.Open(resolvedPath);
         string? overlayDigest = null;
         if (options.TensorOverlayPath is { } overlayPath)
@@ -1133,7 +1128,9 @@ public static class ServerStartup
                 throw;
             }
             generator.DefaultAdapter = variantAdapter;
-            Console.WriteLine($"[dotllm] LoRA adapter variant '{options.VariantSpec}': {Path.GetFileName(variantAdapterPath)} x{(options.VariantAdapterScale ?? 1f).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} applied to every request of this model (runtime delta, no merge); no scheduler, no speculation.");
+            Console.WriteLine($"[dotllm] LoRA adapter variant '{options.VariantSpec}': {Path.GetFileName(variantAdapterPath)} x{(options.VariantAdapterScale ?? 1f).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} applied to every request of this model (runtime delta, no merge); no scheduler; " +
+                $"MTP/DFlash {(!model.SupportsMtp ? "n/a (no head)" : model.SupportsMtpWithAdapter ? "verify under the adapter" : "off (verify forwards do not claim the adapter)")}, " +
+                $"draft-model / prompt-lookup speculation {(model.SupportsSpeculativeVerifyWithAdapter ? "verify under the adapter" : "off (verify forwards do not claim the adapter)")}.");
         }
         if (prefillChunk > 0)
             Console.WriteLine($"[dotllm] Prefill chunk size: {prefillChunk} tokens per forward pass" +
@@ -1329,6 +1326,14 @@ public static class ServerStartup
     /// </summary>
     internal static void TryAttachSeparateMtpHead(IModel model, string resolvedPath, ServerOptions options)
     {
+        // An adapter variant applies its adapter to every request of this model (#2143). A model whose MTP / DFlash / DSpark verify forwards do not
+        // claim the adapter would decode plain on every request, so attaching a head would only burn device memory: skip it, by name.
+        if (options.VariantAdapterPath is not null && !model.SupportsMtpWithAdapter)
+        {
+            Console.WriteLine($"[dotllm] MTP/DFlash/DSpark head not attached for LoRA variant '{options.VariantSpec}': {model.GetType().Name} does not claim " +
+                              "IModel.SupportsMtpWithAdapter (its verify forwards do not apply the adapter), so the head could never be used; decoding without it.");
+            return;
+        }
         if (model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost || options.DSparkPath is not null)
         {
             // Inkling 2 DSpark drafter (#2039): an explicit --dspark that cannot attach refuses to start; an auto-detected sibling is logged and ignored.

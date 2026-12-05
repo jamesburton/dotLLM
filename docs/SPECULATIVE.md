@@ -294,7 +294,7 @@ configuration. Vocabulary compatibility (above) is validated at startup with a c
 on all three surfaces.
 
 **When speculation is refused** (`SpeculationSupport`, draft models and prompt lookup; #2030): a recurrent target with no
-state checkpoint, a request with a LoRA adapter (the speculative forwards do not apply it), and a quantized KV-cache with
+state checkpoint, a request with a LoRA adapter on a target that does not claim `IModel.SupportsSpeculativeVerifyWithAdapter` (#2143; claimed by `TransformerModel` and the Qwen3.5 dense hybrid on CPU, Vulkan and CUDA, and by the CPU qwen35moe, LFM2-MoE and Qwen4Exp hosts: their verify and replay forwards run the adapter and the base draft only costs acceptance), and a quantized KV-cache with
 an FP16 window (`--cache-window`; rows that left the window cannot be restored). Each decodes plain and says why.
 
 **Where the draft runs** (`DraftModelLoader`, shared by `run`, `chat` and `serve`; #2064): on the target's device (CPU, the
@@ -1300,6 +1300,32 @@ the default stays at 65536 (CJK-heavy text is untested; if it ever loses accepta
 
 **Not yet.** Tree (DDTree) verification (gated on the verify-row cost curve, measured: "Verify-row cost curve (issue #1359, stage 1)" below); reduced-vocab (`d2t`) and DSpark drafters (LiLiCorr: #1237 below);
 sampled-selector proposals (llama.cpp's DFlash2 sampled mode).
+
+### Vulkan qwen4exp MTP round overhead (issue #2239 V3b)
+
+Measured on Qwen4-35B-A3B UD-Q4_K_M + the Q8_0 head (`Qwen4ExpRowProbe specp`, which now prints a per-round wall split: draft, verify forward
+[GPU wait, logits readback, PLE host, recording], absorb, accept, restore). At K=2 a round was 48-49.5 ms against a 35 ms plain 3-row forward plus a
+6.9 ms two-step draft; it is now 42.5-43 ms:
+
+- *Verify snapshot scan mirrors decode.* The qwen4exp verify recorded its GDN row snapshots with the LDS-fused scan twin while decode runs the row-split arm
+  (the hybrid host mirrors since #1220). That cost ~3 ms per 3-row verify and left every verify's GDN state a few ULP off plain decode. Now
+  `GdnScanMultiTokenSnapshotF32Kernel.Create(..., ActiveVariant, DState)`; a row-3 rollback of a 5-row verify equals a 4-row forward bit for bit
+  (`RestoredGdnState_IsBitIdenticalToTheShorterForward_...`). `DOTLLM_VK_Q4E_SNAP_MIRROR=0` restores the old twin (A/B only).
+- *Folded absorb.* The head absorb of a <= 64-row forward is recorded into the forward's last submission (own host embedding stage) instead of a submission of
+  its own (-0.85 ms). `DOTLLM_VK_Q4E_MTP_FOLD_ABSORB=0`.
+- *Lazy restore.* `RestoreRecurrentStateToRow` marks the row; the snapshot-to-live copies are recorded at the head of the next forward (-1.2..1.6 ms of
+  submit + wait). `Reset` discards a pending mark; `EnsureRowSnapshots` flushes it before replacing the buffers. `DOTLLM_VK_Q4E_MTP_LAZY_RESTORE=0`.
+- *Device greedy argmax.* `IModel.ForwardGreedyArgMax` / `SupportsDeviceGreedyVerify`: a plain greedy round (no processors, no constraint) reads back K+1 ids
+  instead of K+1 vocabulary rows (`argmax_rows_f32.comp`, the `IndexOfMax` contract incl. first NaN and +0 over -0); draft steps do the same
+  (-0.9 ms per round). `DOTLLM_VK_Q4E_DEVICE_ARGMAX=0`, decoder `DOTLLM_DEVICE_GREEDY_VERIFY=0`.
+- *Packed Q8_0 shared experts* (default ON on qwen4exp since #2239; `DOTLLM_VK_MOE_SHARED_PACKED=0` restores the F16 widening, a rule-2 expansion): the
+  2..8-row shared chain then rides the routed epochs (#1452), 3-row forward -1.5..1.8 ms, pp512 unchanged or better.
+- *Draft LM head copy* (`DOTLLM_VK_Q4E_MTP_DRAFT_LMHEAD=q4_k|q5_0|q5_1`, off): q4_k saves 2 ms per round but costs 2-6 % tokens/round; a wash.
+
+Result (same session, clean block): K=2 1.21 / 1.38 / 1.30 / 1.22x over plain (before 1.06-1.17x), 51.1-57.6 tok/s against llama.cpp `--spec-type draft-mtp`
+K=2 51.6-58.8 (its best K; K=3 45.9-53.8). K=3 is worse here. Greedy MTP text equals plain 1-row text on 0/4 prompts at 128 tokens: the verify rows still
+differ from 1-row rows in the row-count-specialised projection / MoE / attention kernels (`rowident`: argmax equal 100 / 94 / 100 % for rows 0-2, every row
+diverges at layer 0); see #909. Sampled MTP stays exact speculative sampling.
 
 ### LiLiCorr drafter for Nemotron-3.5 Bolt (issue #1237)
 

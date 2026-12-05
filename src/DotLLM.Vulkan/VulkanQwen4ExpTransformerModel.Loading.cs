@@ -317,7 +317,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
             }
             else
             VulkanQwen3MoeMoeUpload.UploadResidentLayers(device, layers.Select(l => (MoeLayerWeights?)l.Moe).ToArray(), config.HiddenSize,
-                (_, b) => moeBundles.Add(b), expertSlots: slots, sharedPackedDefault: false);
+                (_, b) => moeBundles.Add(b), expertSlots: slots, sharedPackedDefault: SharedPackedDefault);
 
             // #890: the shared-expert gate/up/down F32 host copies (LoadMoe.SharedF32) existed only to be uploaded as F16; every copy is drained
             // above. They are ~3.3 GiB of private memory on the real UD-Q4_K_XL file, and the OS caps a process's total residency (~82 GiB on
@@ -377,6 +377,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
                                         $"the rest read from the GGUF on demand ({(model._tier.Unbuffered ? "unbuffered overlapped reads" : "buffered reads")}); greedy output is identical to the resident run. MTP is off.");
             }
             model._groupRmsOop = GroupRmsNormOopF32Kernel.Create(device, spvDir);
+            if (Qwen4ExpGrNormInjectKernel.Accepts(model._streams, model._hidden)) model._grNormInject = Qwen4ExpGrNormInjectKernel.TryCreate(device, spvDir);   // #2239 prefill-B
             try
             {
                 model.EnsureScratch(plannedRows);   // the model's own (small) scratch too, so no forward up to plannedRows allocates anything
@@ -580,7 +581,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
 
         // #987: when the shared gate/up/down upload packed Q8_0 the host F32 dequant (3.3 GiB on the real file) is never read - skip it.
         bool sharedPacked = VulkanQwen3MoeMoeUpload.SharedPackedPlan(t[p + "ffn_gate_shexp.weight"].QuantizationType,
-            t[p + "ffn_up_shexp.weight"].QuantizationType, t[p + "ffn_down_shexp.weight"].QuantizationType, hidden, shared, defaultOn: false);
+            t[p + "ffn_up_shexp.weight"].QuantizationType, t[p + "ffn_down_shexp.weight"].QuantizationType, hidden, shared, defaultOn: SharedPackedDefault);
         nint SharedF32(string name, long count)
         {
             if (sharedPacked) return 0;
@@ -623,6 +624,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
             sharedUpRaw: [gguf.TensorDataPointer(su)], sharedUpRawQt: su.QuantizationType,
             sharedDownRaw: [gguf.TensorDataPointer(sd)], sharedDownRawQt: sd.QuantizationType);
     }
+
+    /// <summary>
+    /// Default for the packed Q8_0 shared-expert upload on qwen4exp (#987, #1145, #2239; <c>DOTLLM_VK_MOE_SHARED_PACKED=0</c> restores the F16 widening for A/B).
+    /// ON: widening the Q8_0 shared experts to F16 is a precision rule 2 expansion (a defect). #2239 V3b measured packed on Qwen4-35B-A3B UD-Q4_K_M (Strix Halo):
+    /// 3-row verify forward 34.9-35.3 -> 33.2-33.7 ms (the 2..8-row shared chain rides the routed epochs, #1452), pp512 986 -> 957-976 ms,
+    /// 1-row decode within noise, half the shared bytes. Layers whose shared tensors are not all Q8_0 keep the existing non-packed path.
+    /// </summary>
+    internal const bool SharedPackedDefault = true;
 
     /// <summary>
     /// Re-quantises a packed routed-expert bank <c>[experts, m, k]</c> row by row (dequantise to F32, quantise to <paramref name="dst"/>) into a new

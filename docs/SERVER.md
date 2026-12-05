@@ -607,7 +607,7 @@ are verified, and the adapter is applied at runtime by the model's own generator
   its sha256 fails the request with `model_not_found` / `variant_checksum_mismatch` instead of loading without it. `POST /v1/models/load` with an explicit `path` for a variant id (or a variant profile) is 400 `variant_path_conflict`: the path names one file, and the id would otherwise register the stock file under the variant's id.
 - **Every path applies it.** The adapter is the *default adapter of that model's `TextGenerator`*, so chat, completions, the Anthropic Messages route,
   the Ollama routes and tool calling all run it with no per-endpoint wiring. The continuous-batch scheduler is not built for such a model (its batch
-  forward carries no adapter), MTP and DFlash are off (their verify forwards would check against the base model), recurrent prefix checkpoints taken
+  forward carries no adapter), MTP and DFlash stay on where the model claims `IModel.SupportsMtpWithAdapter` (#2143: the verify forwards carry the adapter, so greedy text equals `--no-mtp`; the Qwen3.5 dense hybrid on CPU, Vulkan and CUDA) and are off elsewhere, recurrent prefix checkpoints taken
   under an adapter are never left for a base request to restore, `/v1/chunk-cache` annotations are ignored, and a generation session is refused.
   A request-level `lora_adapter` on a variant model is a 400 (it would stack on, or be ignored by, the variant's own adapter).
 - **Where it is chosen.** `dotllm serve <base> --variant abliterated:atomicchat-lora`, a request/`/v1/models/load` naming the variant id, or a model
