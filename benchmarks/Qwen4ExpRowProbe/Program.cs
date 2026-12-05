@@ -894,6 +894,39 @@ void Exec(string line, StringBuilder o)
             foreach (var p in Enum.GetValues<VulkanQwen3MoeHybridTransformerModel.SmallRowPath>()) { o.AppendLine($"   total SmallRowPath.{p} +{model.SmallRowPathCount(p) - sp0[i]}"); i++; }
             break;
         }
+        case "route":
+        {
+            // route <rows> <reps> [ctx=16]: #2239 routing-overlap census of real-text <rows>-row forwards: distinct (layer, expert) pairs / (rows * topK),
+            // per layer class, and the histogram of tokens-per-selected-expert (1 = no reuse possible).
+            int rows = int.Parse(a[1]), reps = int.Parse(a[2]), ctx = a.Length > 3 ? int.Parse(a[3]) : 16;
+            int topK = 8, nl = model.ExpertBankDeviceTypes.Count;
+            var cls = new[] { (0, 8, "L0-7"), (8, 32, "L8-31"), (32, nl, "L32-39") };
+            var distinct = new double[3]; var total = new double[3];
+            var hist = new long[rows + 1];
+            VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug = 1;
+            try
+            {
+                for (int i = 0; i < reps; i++)
+                {
+                    var ctxIds = Ids(ctx, 11);
+                    using var st = model.CreateState();
+                    if (ctx > 0) { using var w = model.Forward(ctxIds, Enumerable.Range(0, ctx).ToArray(), -1, st); }
+                    using var lg = model.Forward(Ids(rows, 2 + i), Enumerable.Range(ctx, rows).ToArray(), -1, st);
+                    var cap = model.TakeRouteCapture();
+                    for (int l = 0; l < nl; l++)
+                    {
+                        var ids = cap.AsSpan(l * 64, rows * topK).ToArray();
+                        int c = Array.FindIndex(cls, x => l >= x.Item1 && l < x.Item2);
+                        foreach (var grp in ids.GroupBy(x => x)) hist[Math.Min(rows, grp.Count())]++;
+                        distinct[c] += ids.Distinct().Count(); total[c] += ids.Length;
+                    }
+                }
+            }
+            finally { VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug = 0; }
+            o.AppendLine($"route rows={rows} reps={reps} ctx={ctx} text={(realText ? "real" : "random")}: distinct/total " + string.Join(", ", cls.Select((x, j) => $"{x.Item3} {distinct[j] / Math.Max(1, total[j]):F3}"))
+                + $" | all {distinct.Sum() / total.Sum():F3}; tokens-per-expert histogram {string.Join(" ", hist.Select((h, k) => $"{k}:{h}").Skip(1))}");
+            break;
+        }
         case "stage":
         {
             int rows = int.Parse(a[1]), reps = int.Parse(a[2]), ctx = a.Length > 3 ? int.Parse(a[3]) : 16;

@@ -1,4 +1,4 @@
-﻿﻿using DotLLM.Core.Configuration;
+﻿using DotLLM.Core.Configuration;
 using DotLLM.Vulkan.Kernels;
 
 namespace DotLLM.Vulkan;
@@ -234,6 +234,37 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
 
     /// <summary>Multi-row (NR output rows per workgroup) Q5_K indexed MMVQ for 2..8-row verify forwards (#2239 V2). Null = off or SPV missing.</summary>
     public MoeIndexedMatmulKQuantMmvqKernel? MoeMmvqQ5KMr { get; private set; }
+
+    /// <summary>Token-grouped indexed MMVQ (#2239 multi-row experts): 2..8-row steps read each selected expert's weights once for all tokens selecting it.</summary>
+    public MoeIndexedMatmulTokenGroupedKernel? MoeTgQ4K { get; private set; }
+    /// <inheritdoc cref="MoeTgQ4K"/>
+    public MoeIndexedMatmulTokenGroupedKernel? MoeTgQ5K { get; private set; }
+    /// <inheritdoc cref="MoeTgQ4K"/>
+    public MoeIndexedMatmulTokenGroupedKernel? MoeTgQ6K { get; private set; }
+    /// <inheritdoc cref="MoeTgQ4K"/>
+    public MoeIndexedMatmulTokenGroupedKernel? MoeTgIq4Xs { get; private set; }
+
+    private readonly Dictionary<(DotLLM.Core.Configuration.QuantizationType, int), MoeIndexedMatmulTokenGroupedKernel?> _moeTgByRows = new();
+
+    /// <summary>
+    /// The token-grouped kernel for a routed bank type with <paramref name="rowsPerGroup"/> output rows per workgroup (0 = the default instance), or null.
+    /// Non-default row counts are built on first use (A/B of the output-rows-per-workgroup choice).
+    /// </summary>
+    public MoeIndexedMatmulTokenGroupedKernel? MoeTg(DotLLM.Core.Configuration.QuantizationType qt, int rowsPerGroup = 0)
+    {
+        var dflt = qt switch
+        {
+            DotLLM.Core.Configuration.QuantizationType.Q4_K => MoeTgQ4K,
+            DotLLM.Core.Configuration.QuantizationType.Q5_K => MoeTgQ5K,
+            DotLLM.Core.Configuration.QuantizationType.Q6_K => MoeTgQ6K,
+            DotLLM.Core.Configuration.QuantizationType.IQ4_XS => MoeTgIq4Xs,
+            _ => null,
+        };
+        if (dflt is null || rowsPerGroup <= 0 || rowsPerGroup == dflt.RowsPerGroup) return dflt;
+        if (!_moeTgByRows.TryGetValue((qt, rowsPerGroup), out var k))
+            _moeTgByRows[(qt, rowsPerGroup)] = k = MoeIndexedMatmulTokenGroupedKernel.TryCreate(_device!, _spvDir!, dflt.Quant, rowsPerGroup);
+        return k;
+    }
 
     /// <summary>Multi-row Q6_K indexed MMVQ (#2239 V2), same contract as <see cref="MoeMmvqQ5KMr"/>.</summary>
     public MoeIndexedMatmulKQuantMmvqKernel? MoeMmvqQ6KMr { get; private set; }
@@ -1070,6 +1101,14 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
                     kernels.MatMulQ4_0GemmCoopmat = MatMulQ4_0GemmCoopmatKernel.Create(device, spvDir);
             }
             kernels.MoeMmvqQ6K = MoeIndexedMatmulKQuantMmvqKernel.TryCreate(device, spvDir, MoeGroupedKQuant.Q6_K);
+            // #2239 multi-row experts: token-grouped 2..8-row expert GEMVs. DOTLLM_VK_MOE_TG=0 does not load them (the per-row kernels run).
+            if (Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG") != "0")
+            {
+                kernels.MoeTgQ4K = MoeIndexedMatmulTokenGroupedKernel.TryCreate(device, spvDir, MoeTokenGroupedQuant.Q4_K, 2);
+                kernels.MoeTgQ5K = MoeIndexedMatmulTokenGroupedKernel.TryCreate(device, spvDir, MoeTokenGroupedQuant.Q5_K, 2);
+                kernels.MoeTgQ6K = MoeIndexedMatmulTokenGroupedKernel.TryCreate(device, spvDir, MoeTokenGroupedQuant.Q6_K, 2);
+                kernels.MoeTgIq4Xs = MoeIndexedMatmulTokenGroupedKernel.TryCreate(device, spvDir, MoeTokenGroupedQuant.IQ4_XS, 1);
+            }
             foreach (var f in Enum.GetValues<MoeIqQuant>())
                 if (MoeIndexedMatmulIqMmvqKernel.TryCreate(device, spvDir, f, iq3Codebooks, iq2Codebooks, kernels.Iq1CodebooksOwned) is { } mk)
                     kernels._iqMmvq[f] = mk;
@@ -1253,6 +1292,8 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         MoeMmvqQ5K?.InvalidateDescriptorCache();
         MoeMmvqQ5KMr?.InvalidateDescriptorCache();
         MoeMmvqQ6KMr?.InvalidateDescriptorCache();
+        MoeTgQ4K?.InvalidateDescriptorCache(); MoeTgQ5K?.InvalidateDescriptorCache(); MoeTgQ6K?.InvalidateDescriptorCache(); MoeTgIq4Xs?.InvalidateDescriptorCache();
+        foreach (var k in _moeTgByRows.Values) k?.InvalidateDescriptorCache();
         MoeMmvqQ6K?.InvalidateDescriptorCache();
         MoeIndexedMatmulQ5_1?.InvalidateDescriptorCache();
         MoeIndexedMatmulQ8_0?.InvalidateDescriptorCache();
@@ -1292,6 +1333,8 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         MoeIndexedMatmulQ5_1?.Dispose(); MoeIndexedMatmulQ8_0?.Dispose(); MoeMmvqQ5_1?.Dispose(); MoeMmvqQ8_0?.Dispose(); MatMulQ4_0Mmvq?.Dispose(); MatMulQ4_0GemmCoopmat?.Dispose(); MoeMmvqQ4KMr?.Dispose(); MoeMmvqQ5_1Mr?.Dispose();
         MoeGroupedQ5_1?.Dispose(); MoeGroupedQ8_0?.Dispose(); MoeGroupedQ4K16?.Dispose(); MoeGroupedQ5K16?.Dispose();
         QGateDeinterleave?.Dispose(); GdnQkvSplit?.Dispose(); SwiGluQuantizeFused?.Dispose(); RmsNormQuantizeFused?.Dispose(); MatMulQ8Mmvq?.Dispose(); MatMulQ8MmvqWideRows?.Dispose(); MatMulQ8MmvqWideKSplit?.Dispose(); MoeMmvqQ6K?.Dispose(); MoeMmvqQ5K?.Dispose(); MoeMmvqQ5KMr?.Dispose(); MoeMmvqQ6KMr?.Dispose(); MoeMmvqQ4K?.Dispose();
+        MoeTgQ4K?.Dispose(); MoeTgQ5K?.Dispose(); MoeTgQ6K?.Dispose(); MoeTgIq4Xs?.Dispose();
+        foreach (var k in _moeTgByRows.Values) k?.Dispose();
         MoeGroupedQ4KMmq?.Dispose(); MoeGroupedQ4KCm1N32?.Dispose(); MoeGroupedQ4KCm1N64?.Dispose(); MoeGroupedQ5KMmq?.Dispose(); MoeGroupedIq4XsMmq?.Dispose(); SwiGluQuantizeRows?.Dispose(); MoeExpandGatherGroupQ8_1?.Dispose();
         MoeGroupedQ6K?.Dispose(); MoeGroupedQ5K?.Dispose(); MoeGroupedQ4K?.Dispose(); MoeUngroupScatter?.Dispose();
         MoeExpandGroupByExpert?.Dispose(); MoeExpertOffsets?.Dispose(); MoeBuildTileList?.Dispose(); MoeBuildTileListSplit?.Dispose(); MoeExpandGatherGroup?.Dispose(); MoeWeightedScatterGrouped?.Dispose(); MoeScatterGatedAddDecode?.Dispose();
