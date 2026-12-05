@@ -19,6 +19,7 @@ public sealed unsafe partial class CudaKernels
     private nint _q4eActivateF32, _q4eActivateF16, _q4eMixAndMeanF32, _q4eMixAndMeanF16, _q4eInjectF32, _q4eInjectF16, _q4eIdxQPrepF16, _q4eFakeQ8F16;
     private nint _q4eIdxPoolF32, _q4eIdxPoolF16, _q4eIdxTailF32, _q4eIdxTailF16, _q4eIdxScoreF32, _q4eIdxScoreF16, _q4eSelectF32, _q4eSelectF16;
     private nint _q4eQsaAttention, _q4eSplitQGate;
+    private nint _q4eMtpCatF32, _q4eMtpCatBf16, _q4eMtpToResF32, _q4eMtpToResBf16, _q4eDenseWindowAttention;
 
     /// <summary>Largest dynamic shared memory the Qwen4-Exp kernels request without the opt-in attribute.</summary>
     internal const int Qwen4ExpMaxDynamicSharedBytes = 48 * 1024;
@@ -59,6 +60,15 @@ public sealed unsafe partial class CudaKernels
         _q4eSelectF16 = m.GetFunction("q4e_qsa_select_f16");
         _q4eQsaAttention = m.GetFunction("q4e_qsa_attention");
         _q4eSplitQGate = m.GetFunction("q4e_split_qgate");
+        // #2185 (MTP head); a PTX directory older than that lacks them: HasQwen4ExpMtp is then false and the head is refused by name.
+        _q4eDenseWindowAttention = m.TryGetFunction("q4e_dense_window_attention");
+        if (_q4eDenseWindowAttention != 0)
+        {
+            _q4eMtpCatF32 = m.GetFunction("q4e_mtp_cat_f32");
+            _q4eMtpCatBf16 = m.GetFunction("q4e_mtp_cat_bf16");
+            _q4eMtpToResF32 = m.GetFunction("q4e_mtp_to_res_f32");
+            _q4eMtpToResBf16 = m.GetFunction("q4e_mtp_to_res_bf16");
+        }
     }
 
     /// <summary>De-interleaves the fused <c>[q | gate]</c> projection <c>[tokens, heads, 2 * headDim]</c> into <paramref name="q"/> and <paramref name="gate"/> (<c>[tokens, heads, headDim]</c>).</summary>
@@ -220,5 +230,48 @@ public sealed unsafe partial class CudaKernels
         nint a0 = q, a1 = kCache, a2 = vCache, a3 = sel, a4 = positions, a5 = output; int a6 = row0, a7 = numHeads, a8 = numKvHeads, a9 = headDim, a10 = blockSize, a11 = budgetBlocks; float a12 = scale;
         void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12 };
         CudaDriverApi.cuLaunchKernel(_q4eQsaAttention, (uint)rows, (uint)numHeads, 1, 128, 1, 1, (uint)shared, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>True when the MTP-head kernels (#2185) are in the loaded <c>qwen4exp.ptx</c>.</summary>
+    public bool HasQwen4ExpMtp => _q4eDenseWindowAttention != 0 && _q4eMtpCatF32 != 0;
+
+    /// <summary>
+    /// MTP head front (#2185): <c>cat[(t * S + s), 0:H) = e[t, :]</c> and <c>cat[(t * S + s), H:2H) = hn[(t * S + s), :]</c> over <paramref name="rows"/> = tokens * streams rows
+    /// (<paramref name="e"/> is the F32 normed token embedding, <paramref name="hn"/> and <paramref name="cat"/> the per-chunk scratch: F16, F32 in the reference arm).
+    /// </summary>
+    public void LaunchQ4eMtpCat(bool reference, nint e, nint hn, nint cat, long rows, int streams, int hidden, nint stream)
+    {
+        nint a0 = e, a1 = hn, a2 = cat; nuint a3 = (nuint)rows; int a4 = streams, a5 = hidden;
+        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5 };
+        CudaDriverApi.cuLaunchKernel(reference ? _q4eMtpCatF32 : _q4eMtpCatBf16, Grid1D(rows * hidden), 1, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>MTP head front (#2185): converts the <c>eh_proj</c> output scratch (F16 / F32) into residual storage (BF16 / F32), <c>dst[i] = (RT) src[i]</c>.</summary>
+    public void LaunchQ4eMtpToResidual(bool reference, nint src, nint dst, long n, nint stream)
+    {
+        nint a0 = src, a1 = dst; nuint a2 = (nuint)n;
+        void** args = stackalloc void*[] { &a0, &a1, &a2 };
+        CudaDriverApi.cuLaunchKernel(reference ? _q4eMtpToResF32 : _q4eMtpToResBf16, Grid1D(n), 1, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>Bytes of dynamic shared memory <see cref="LaunchQ4eDenseWindowAttention"/> needs.</summary>
+    public static int Qwen4ExpDenseWindowSharedBytes(int headDim, int window) => (window + headDim) * sizeof(float);
+
+    /// <summary>The widest window <see cref="LaunchQ4eDenseWindowAttention"/> takes in the default shared-memory window.</summary>
+    public static int Qwen4ExpMaxDenseWindow(int headDim) => Qwen4ExpMaxDynamicSharedBytes / sizeof(float) - headDim;
+
+    /// <summary>
+    /// MTP head attention (#2185): dense over the head's own F16 K/V cells (<c>[cells, numKvHeads * headDim]</c>), reading the trailing <paramref name="window"/> cells up to each row's
+    /// cell position (<paramref name="positions"/>). Exact while <c>position + 1 &lt;= window</c>.
+    /// </summary>
+    public void LaunchQ4eDenseWindowAttention(nint q, nint kCells, nint vCells, nint positions, nint output, int row0, int rows, int numHeads, int numKvHeads,
+                                              int headDim, int window, float scale, nint stream)
+    {
+        long shared = Qwen4ExpDenseWindowSharedBytes(headDim, window);
+        if (shared > Qwen4ExpMaxDynamicSharedBytes)
+            throw new NotSupportedException($"Qwen4Exp CUDA MTP head: the attention window of {window} cells needs {shared} bytes of shared memory (limit {Qwen4ExpMaxDynamicSharedBytes}).");
+        nint a0 = q, a1 = kCells, a2 = vCells, a3 = positions, a4 = output; int a5 = row0, a6 = numHeads, a7 = numKvHeads, a8 = headDim, a9 = window; float a10 = scale;
+        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10 };
+        CudaDriverApi.cuLaunchKernel(_q4eDenseWindowAttention, (uint)rows, (uint)numHeads, 1, 128, 1, 1, (uint)shared, stream, (nint)args, 0).ThrowOnError();
     }
 }
