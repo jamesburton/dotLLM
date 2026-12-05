@@ -2856,13 +2856,13 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             RecordIndexedMoeMatmul(cmdBuf, qt, bank, _state.MoeExpandedInput, _state.MoeTopkIndices, y, m: interm, k: hidden, n: rows, numExperts: numE);
     }
 
+    /// <summary>#2239 V7 diagnostic: with timestamp stage profiling on, serialise the fused decode MoE router phase into router_gemv / shared_gate_up_gemv / topk_only / shared_swiglu rows (adds barriers; timing attribution only).</summary>
+    internal static bool Q4SplitRouterStages { get; set; }
+
     /// <summary>
     /// qwen4exp single-token MoE decode on the fused chain (#885), the no-post-attention-norm twin of <see cref="RecordMoeDecodeFast"/>.
     /// On by default; <c>DOTLLM_VK_Q4E_MOE_FUSED=0</c> (or setting this) restores the general serial path.
     /// </summary>
-    /// <summary>#2239 V7 diagnostic: with timestamp stage profiling on, serialise the fused decode MoE router phase into router_gemv / shared_gate_up_gemv / topk_only / shared_swiglu rows (adds barriers; timing attribution only).</summary>
-    internal static bool Q4SplitRouterStages { get; set; }
-
     internal static bool Q4MoeDecodeFused { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_MOE_FUSED") != "0";
 
     /// <summary>Single-token fused scatter + shared-gate add in the qwen4exp decode chain (#885). <c>DOTLLM_VK_Q4E_COMBINE_FUSED=0</c> (or setting this) restores the two dispatches.</summary>
