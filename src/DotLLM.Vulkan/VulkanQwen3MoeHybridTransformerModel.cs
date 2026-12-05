@@ -1,4 +1,4 @@
-﻿using DotLLM.Core.Diagnostics;
+using DotLLM.Core.Diagnostics;
 using System.Buffers;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
@@ -103,11 +103,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     private readonly VulkanDevice.Buffer? _moeUnitScale;
 
     /// <summary>Which routed-MoE fast paths were RECORDED (test hook: proves a branch was taken, not merely that a kernel exists).</summary>
-    internal enum MoePath { GroupedPrefill, GroupedGateUpNotQ4K, GroupedLegacyDown, GroupedMmqPrefill, MmvqDown, MmvqLegacyDown, FusedDecode, IqMmvqGateUp, IqMmvqDown, GroupedIqGateUp, GroupedIqDown, SharedOverlap, GroupedIqMmq, IndexedMmqDown, GroupedCm1GateUp }
+    internal enum MoePath { GroupedPrefill, GroupedGateUpNotQ4K, GroupedLegacyDown, GroupedMmqPrefill, MmvqDown, MmvqLegacyDown, FusedDecode, IqMmvqGateUp, IqMmvqDown, GroupedIqGateUp, GroupedIqDown, SharedOverlap, GroupedIqMmq, IndexedMmqDown, GroupedCm1GateUp, KQuantMmvqGateUp, TokenGroupedGateUp, TokenGroupedDown, TokenGroupedSwiGluQuant }
     internal readonly long[] MoePathCounts = new long[Enum.GetValues<MoePath>().Length];
 
     /// <summary>Record-time counters for the 2..8-row fast paths (#876): prove a fast path ran by counting, not by IsSupported.</summary>
-    internal enum SmallRowPath { F32Multi, F16Multi, Q8Multi, MoeQ4KMr, MoeQ5_1Mr, QuantMulti, Ptq1Multi }
+    internal enum SmallRowPath { F32Multi, F16Multi, Q8Multi, MoeQ4KMr, MoeQ5_1Mr, QuantMulti, Ptq1Multi, MoeQ5KMr, MoeQ6KMr }
     internal readonly long[] SmallRowPathCounts = new long[Enum.GetValues<SmallRowPath>().Length];
     private void CountSmallRow(SmallRowPath p) => SmallRowPathCounts[(int)p]++;
     private void CountMoePath(MoePath p) => MoePathCounts[(int)p]++;
@@ -1779,6 +1779,78 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         _ => false,
     };
 
+    /// <summary>
+    /// The Q5_K / Q6_K indexed MMVQ for <paramref name="qt"/>: the multi-row variant (NR output rows per workgroup, #2239 V2) when
+    /// <paramref name="multiRow"/> and it exists and divides <paramref name="m"/>, else the one-row kernel. Counts the multi-row pick.
+    /// </summary>
+    private MoeIndexedMatmulKQuantMmvqKernel PickKQuantMmvq(QuantizationType qt, bool multiRow, int m)
+    {
+        bool q5 = qt == QuantizationType.Q5_K;
+        if (multiRow && KQuantMrEnabled && (q5 ? _kernels.MoeMmvqQ5KMr : _kernels.MoeMmvqQ6KMr) is { } mr && (m % mr.RowsPerGroup) == 0)
+        {
+            CountSmallRow(q5 ? SmallRowPath.MoeQ5KMr : SmallRowPath.MoeQ6KMr);
+            return mr;
+        }
+        return (q5 ? _kernels.MoeMmvqQ5K : _kernels.MoeMmvqQ6K)!;
+    }
+
+    /// <summary>
+    /// #2239 multi-row experts: the token-grouped expert kernels serve 2..<see cref="TokenGroupedMaxRows"/>-row steps (MTP verify) of resident banks
+    /// without LoRA or tiering. <c>DOTLLM_VK_MOE_TG=0</c> (or setting this false) keeps the per-row kernels.
+    /// </summary>
+    internal static bool TokenGroupedEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG") != "0";
+
+    /// <summary>
+    /// Token grouping on every hybrid-MoE host (Qwen3.5/3.6, LFM2-MoE, ...), not only qwen4exp. Off by default until those hosts have a non-LoRA
+    /// 2..8-row test that asserts the path (their current suites run it only under LoRA, which disables it). <c>DOTLLM_VK_MOE_TG_ALL=1</c> opts in.
+    /// </summary>
+    internal static bool TokenGroupedAllHosts { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_ALL") == "1";
+
+    /// <summary>Largest row count the token-grouped kernels take.</summary>
+    internal static int TokenGroupedMaxRows { get; set; } = 8;
+
+    /// <summary>Output rows per workgroup of the token-grouped gate/up kernels (0 = the default instance). Runtime A/B knob.</summary>
+    internal static int TokenGroupedGateUpRows { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_GU_NR"), out int gnr) ? gnr : 0;
+
+    /// <summary>Output rows per workgroup of the token-grouped down kernels (0 = the default instance). Runtime A/B knob.</summary>
+    internal static int TokenGroupedDownRows { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_DN_NR"), out int dnr) ? dnr : 0;
+
+    /// <summary>
+    /// Token-grouped steps fuse SwiGLU with the down projection's Q8_1 quantize (bit-identical, <c>VulkanMoeTokenGroupedMmvqTests</c>). Off by default: it measured
+    /// perf-neutral on Qwen4-35B-A3B, so it is not worth a second code path in every build. <c>DOTLLM_VK_MOE_TG_SWIGLUQ=1</c> opts in.
+    /// </summary>
+    internal static bool TokenGroupedFusedSwiGlu { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_SWIGLUQ") == "1";
+
+    private bool TokenGroupedRows(int seqLen, int topK, bool lora, VulkanQwen3MoeMoeUpload.LayerBundle moeW)
+        => TokenGroupedEnabled && seqLen >= 2 && seqLen <= TokenGroupedMaxRows && seqLen < GroupedMinTokens
+           && seqLen * topK <= MoeIndexedMatmulTokenGroupedKernel.MaxRows
+           && !lora && moeW.Tier is null && _kernels.QuantizeQ8_1RowsActivations is not null;
+
+    /// <summary>True when gate AND up are one K-quant type with a dp4a MMVQ kernel (Q5_K / Q6_K, #2239 V2) and K = hidden fits the super-block.</summary>
+    private bool GateUpKQuantMmvqOk(VulkanQwen3MoeMoeUpload.LayerBundle moeW, int hidden)
+        => moeW.W1QuantType == moeW.W3QuantType && (hidden % 256) == 0 && KQuantGateUpMmvqEnabled
+            && moeW.W1QuantType switch
+            {
+                QuantizationType.Q5_K => _kernels.MoeMmvqQ5K is not null,
+                QuantizationType.Q6_K => _kernels.MoeMmvqQ6K is not null,
+                _ => false,
+            };
+
+    /// <summary>#2239 V2: Q5_K / Q6_K multi-row MMVQ picks (down and gate/up). Off = one-row kernels (in-process A/B). <c>DOTLLM_VK_MOE_KMR=0</c> removes the kernels instead.</summary>
+    internal static bool KQuantMrEnabled { get; set; } = true;
+
+    /// <summary>A/B convenience for the probe (#2239 V2): sets <see cref="KQuantGateUpMmvqEnabled"/> and <see cref="KQuantMrEnabled"/> together; false = the pre-V2 behaviour.</summary>
+    internal static bool KQuantV2 { get => KQuantGateUpMmvqEnabled && KQuantMrEnabled; set { KQuantGateUpMmvqEnabled = value; KQuantMrEnabled = value; } }
+
+    /// <summary>
+    /// #2255: opt the non-qwen4exp hosts (Qwen3.5/3.6 MoE, LFM2-MoE: those with a post-attention norm) into the V2 Q5_K/Q6_K gate/up MMVQ and multi-row down.
+    /// Default off until they have per-model tests (<c>DOTLLM_VK_MOE_KQUANT_ALL_HOSTS=1</c>).
+    /// </summary>
+    internal static bool KQuantAllHosts { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_KQUANT_ALL_HOSTS") == "1";
+
+    /// <summary>#2239 V2: Q5_K / Q6_K routed gate/up on the dp4a MMVQ at decode / verify rows. <c>DOTLLM_VK_MOE_KQUANT_GATEUP_MMVQ=0</c> restores the scalar F32-in kernels (A/B).</summary>
+    internal static bool KQuantGateUpMmvqEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_KQUANT_GATEUP_MMVQ") != "0";
+
     /// <summary>Records the down-projection MMVQ for <paramref name="qt"/> (Q5_1 passes the identity expert scale).</summary>
     private void RecordDownMmvq(nint cmdBuf, QuantizationType qt, VulkanQwen3MoeMoeUpload.LayerBundle moeW, int hidden, int interm, int n, int numE, bool multiRow = false)
     {
@@ -1789,11 +1861,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                     _state.MoeTopkIndices, _state.MoeDownRows, m: hidden, k: interm, n: n, numExperts: numE);
                 break;
             case QuantizationType.Q5_K:
-                _kernels.MoeMmvqQ5K!.Record(cmdBuf, moeW.W2Bank, _state.MoeSiluInterXq, _state.MoeSiluInterXds,
-                    _state.MoeTopkIndices, _state.MoeDownRows, m: hidden, k: interm, n: n, numExperts: numE);
-                break;
             case QuantizationType.Q6_K:
-                _kernels.MoeMmvqQ6K!.Record(cmdBuf, moeW.W2Bank, _state.MoeSiluInterXq, _state.MoeSiluInterXds,
+                PickKQuantMmvq(qt, multiRow, hidden).Record(cmdBuf, moeW.W2Bank, _state.MoeSiluInterXq, _state.MoeSiluInterXds,
                     _state.MoeTopkIndices, _state.MoeDownRows, m: hidden, k: interm, n: n, numExperts: numE);
                 break;
             case QuantizationType.Q5_1:
@@ -2615,6 +2684,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         bool lora = _currentLora is not null;
         if (lora && moeW.Tier is not null)
             throw new LoraNotSupportedException("A LoRA adapter cannot run on tiered routed experts (no delta hook); load the model without expert tiering.");
+        // #2255: the Q5_K/Q6_K gate/up MMVQ and the multi-row Q5_K/Q6_K down (#2239 V2) are tested on qwen4exp only (no post-attention norm), so
+        // Qwen3.5/3.6 and LFM2-MoE keep the pre-V2 kernels until they get per-model tests. DOTLLM_VK_MOE_KQUANT_ALL_HOSTS=1 opts them in.
+        bool kqHost = postAttnNormWeight is null || KQuantAllHosts;
         bool loraRoutes = LoraBypassesFusedRoutes;   // #2121: the grouped coopmat experts and the overlapped shared chain have no delta hooks
         MoeStageBegin();
 
@@ -2669,6 +2741,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         if (_currentLora is not null && LoraMut == LoraMutantVk.RouterAfterTopk)   // mutant: the delta lands after the selection was made
             ApplyLoraVk(cmdBuf, _loraLayer, Qwen3MoeHybridLora.RouterSite, _state.NormOutput, _state.MoeRouterLogits, seqLen, hidden, numE);
         MoeStage("topk");
+        if (Q4RouteDebug != 0 && seqLen >= 2 && postAttnNormWeight is null) RecordRouteDebug(cmdBuf, seqLen, topK);   // #2239 diagnostics, off by default
         // #939 expert tiering: the host makes the selected experts resident (ends this command buffer, loads misses, reopens one) and rewrites the ids
         // as slot numbers; the expert kernels below then bound-check against the SLOT count. Null tier (resident, the default) records nothing extra.
         if (moeW.Tier is { } tier)
@@ -2688,7 +2761,16 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // output (no ungroup pass). DOTLLM_VK_MOE_FUSED_GLUE=0 restores broadcast + expand + ungroup + scatter.
         bool fusedGlue = grouped && _kernels.MoeExpandGatherGroup is not null && _kernels.MoeWeightedScatterGrouped is not null
             && (hidden & 3) == 0;
-        if (!fusedGlue)
+        // #2239 multi-row experts: 2..8-row steps read each selected expert's weights once for all the tokens that selected it.
+        // qwen4exp (no post-attention norm) by default: the other hybrid-MoE hosts have no non-LoRA 2..8-row test asserting this path yet (DOTLLM_VK_MOE_TG_ALL=1 opts them in).
+        bool tgHost = postAttnNormWeight is null || TokenGroupedAllHosts;
+        var tgGateUp = !grouped && tgHost && TokenGroupedRows(seqLen, topK, lora, moeW) && moeW.W1QuantType == moeW.W3QuantType
+            && _kernels.MoeTg(moeW.W1QuantType, TokenGroupedGateUpRows) is { } tgu && (interm % tgu.RowsPerGroup) == 0 && (hidden % 256) == 0 ? tgu : null;
+        var tgDown = !grouped && tgHost && TokenGroupedRows(seqLen, topK, lora, moeW)
+            && _kernels.MoeTg(moeW.W2QuantType, TokenGroupedDownRows) is { } tgd && (hidden % tgd.RowsPerGroup) == 0 && (interm % 256) == 0 ? tgd : null;
+        // ... and SwiGLU + the down projection's Q8_1 quantize in one dispatch (bit-identical to the pair; the F32 activation is only read by LoRA).
+        bool tgSwiGluQuant = tgDown is not null && TokenGroupedFusedSwiGlu && _kernels.SwiGluQuantizeRows is not null && (interm % 32) == 0;
+        if (!fusedGlue && tgGateUp is null)   // the token-grouped gate/up reads the per-token rows (xDiv = topK): no broadcast
         {
             // 3. Broadcast NormOutput[seqLen, hidden] → MoeExpandedInput[seqLen*topK, hidden].
             _kernels.MoeBroadcast.Record(cmdBuf,
@@ -2720,12 +2802,23 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // — it stays on its own resolved-bank kernel (Q5_K for the cached
         // UD-Q4_K_XL checkpoint, no MMQ variant wired for that bank yet).
         bool decodeMmvq = seqLen < GroupedMinTokens;
-        bool useGateUpMmq = _moeIndexedMmqEnabled
+        bool useGateUpMmq = tgGateUp is null && _moeIndexedMmqEnabled
             && _kernels.MoeIndexedMatmulQ4KMmq is not null
             && moeW.W1QuantType == QuantizationType.Q4_K
             && moeW.W3QuantType == QuantizationType.Q4_K
             && (hidden % MoeIndexedMatmulQ4KMmqKernel.Q4_KGroupSize) == 0;
-        if (useGateUpMmq)
+        if (tgGateUp is not null)
+        {
+            _kernels.QuantizeQ8_1RowsActivations!.Record(cmdBuf, _state.NormOutput, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, n: seqLen, k: hidden);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            CountMoePath(MoePath.TokenGroupedGateUp);
+            int tpp = Math.Min(seqLen, MoeIndexedMatmulTokenGroupedKernel.MaxTokensPerPass);
+            tgGateUp.Record(cmdBuf, moeW.W1Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeTopkIndices, _state.MoeGateInter,
+                m: interm, k: hidden, n: expandedRows, numExperts: numE, tokensPerPass: tpp, xDiv: topK);
+            tgGateUp.Record(cmdBuf, moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeTopkIndices, _state.MoeUpInter,
+                m: interm, k: hidden, n: expandedRows, numExperts: numE, tokensPerPass: tpp, xDiv: topK);
+        }
+        else if (useGateUpMmq)
         {
             _kernels.QuantizeQ8_1RowsActivations!.Record(cmdBuf,
                 _state.MoeExpandedInput, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds,
@@ -2773,6 +2866,21 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             _kernels.MoeMmvqQ8_0.Record(cmdBuf, moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds,
                 _state.MoeTopkIndices, _state.MoeUpInter, m: interm, k: hidden, n: expandedRows, numExperts: numE);
         }
+        else if (decodeMmvq && kqHost && GateUpKQuantMmvqOk(moeW, hidden) && _kernels.QuantizeQ8_1RowsActivations is not null)
+        {
+            // #2239 V2: decode / verify-sized Q5_K / Q6_K gate/up (UD-Q4_K_M layers 32-39) read the Q8_1-quantized activation through the dp4a
+            // MMVQ (one quantize shared by gate and up) instead of the one-thread-per-cell F32-in kernel (3.3-3.55 ms vs 0.55 ms in llama.cpp at 1 row).
+            _kernels.QuantizeQ8_1RowsActivations.Record(cmdBuf,
+                _state.MoeExpandedInput, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds,
+                n: expandedRows, k: hidden);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            CountMoePath(MoePath.KQuantMmvqGateUp);
+            var kGu = PickKQuantMmvq(moeW.W1QuantType, EffMoeMrMinRows > 0 && seqLen >= EffMoeMrMinRows && SmallRowGemvEnabled, interm);
+            kGu.Record(cmdBuf, moeW.W1Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds,
+                _state.MoeTopkIndices, _state.MoeGateInter, m: interm, k: hidden, n: expandedRows, numExperts: numE);
+            kGu.Record(cmdBuf, moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds,
+                _state.MoeTopkIndices, _state.MoeUpInter, m: interm, k: hidden, n: expandedRows, numExperts: numE);
+        }
         else if (IsIqBankQuant(moeW.W1QuantType) || IsIqBankQuant(moeW.W3QuantType))
         {
             // #823: IQ-family gate/up banks have only a dp4a MMVQ kernel (no scalar F32-in one), so any row count that is not served by
@@ -2804,6 +2912,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         }
 
         // 5. SwiGLU: silu(gate) * up
+        if (tgSwiGluQuant)
+        {
+            CountMoePath(MoePath.TokenGroupedSwiGluQuant);
+            _kernels.SwiGluQuantizeRows!.Record(cmdBuf, _state.MoeGateInter, _state.MoeUpInter, _state.MoeSiluInterXq, _state.MoeSiluInterXds, n: expandedRows * interm, oai: false);
+        }
+        else
         _kernels.SwiGlu.Record(cmdBuf, _state.MoeGateInter, _state.MoeUpInter, _state.MoeSiluInter,
             n: expandedRows * interm);
         OvPoint(cmdBuf);
@@ -2813,12 +2927,23 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // 6. Indexed down matmul. #383 follow-up: same dp4a swap as gate/up, for the
         // Q5_K-resident down bank (K=intermediate, MoeSiluInter as input — a
         // different activation buffer than gate/up's, so its own quantize pass).
-        bool downMmvq = (decodeMmvq || IsIqBankQuant(moeW.W2QuantType)) && _kernels.QuantizeQ8_1RowsActivations is not null && DownMmvqFits(moeW.W2QuantType, interm);
+        bool downMmvq = tgDown is null && (decodeMmvq || IsIqBankQuant(moeW.W2QuantType)) && _kernels.QuantizeQ8_1RowsActivations is not null && DownMmvqFits(moeW.W2QuantType, interm);
         bool useDownMmq = _moeIndexedMmqEnabled
             && _kernels.MoeIndexedMatmulQ5KMmq is not null
             && moeW.W2QuantType == QuantizationType.Q5_K
             && (interm % MoeIndexedMatmulQ5KMmqKernel.Q5_KGroupSize) == 0;
-        if (downMmvq)
+        if (tgDown is not null)
+        {
+            if (!tgSwiGluQuant)
+            {
+                _kernels.QuantizeQ8_1RowsActivations!.Record(cmdBuf, _state.MoeSiluInter, _state.MoeSiluInterXq, _state.MoeSiluInterXds, n: expandedRows, k: interm);
+                KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            }
+            CountMoePath(MoePath.TokenGroupedDown);
+            tgDown.Record(cmdBuf, moeW.W2Bank, _state.MoeSiluInterXq, _state.MoeSiluInterXds, _state.MoeTopkIndices, _state.MoeDownRows,
+                m: hidden, k: interm, n: expandedRows, numExperts: numE, tokensPerPass: Math.Min(seqLen, MoeIndexedMatmulTokenGroupedKernel.MaxTokensPerPass));
+        }
+        else if (downMmvq)
         {
             _kernels.QuantizeQ8_1RowsActivations!.Record(cmdBuf,
                 _state.MoeSiluInter, _state.MoeSiluInterXq, _state.MoeSiluInterXds,
@@ -2827,7 +2952,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             CountMoePath(MoePath.MmvqDown);
             if (IsLegacyQuant(moeW.W2QuantType)) CountMoePath(MoePath.MmvqLegacyDown);
             if (IsIqBankQuant(moeW.W2QuantType)) CountMoePath(MoePath.IqMmvqDown);
-            RecordDownMmvq(cmdBuf, moeW.W2QuantType, moeW, hidden, interm, expandedRows, numE, multiRow: EffMoeMrMinRows > 0 && seqLen >= EffMoeMrMinRows && SmallRowGemvEnabled);
+            RecordDownMmvq(cmdBuf, moeW.W2QuantType, moeW, hidden, interm, expandedRows, numE,
+                multiRow: EffMoeMrMinRows > 0 && seqLen >= EffMoeMrMinRows && SmallRowGemvEnabled
+                    && (kqHost || moeW.W2QuantType is not (QuantizationType.Q5_K or QuantizationType.Q6_K)));   // K-quant multi-row down: qwen4exp only (#2255)
         }
         else if (useDownMmq)
         {
@@ -2895,6 +3022,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             RecordIndexedMoeMatmul(cmdBuf, qt, bank, _state.MoeExpandedInput, _state.MoeTopkIndices, y, m: interm, k: hidden, n: rows, numExperts: numE);
     }
 
+    /// <summary>#2239 V7 diagnostic: with timestamp stage profiling on, serialise the fused decode MoE router phase into router_gemv / shared_gate_up_gemv / topk_only / shared_swiglu rows (adds barriers; timing attribution only).</summary>
+    internal static bool Q4SplitRouterStages { get; set; }
+
     /// <summary>
     /// qwen4exp single-token MoE decode on the fused chain (#885), the no-post-attention-norm twin of <see cref="RecordMoeDecodeFast"/>.
     /// On by default; <c>DOTLLM_VK_Q4E_MOE_FUSED=0</c> (or setting this) restores the general serial path.
@@ -2921,6 +3051,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     private bool FusedDecodeGateUpOk(VulkanQwen3MoeMoeUpload.LayerBundle moeW, int hidden)
     {
         if (moeW.W1QuantType == QuantizationType.Q4_K && moeW.W3QuantType == QuantizationType.Q4_K) return _kernels.MoeMmvqQ4K is not null;
+        if (GateUpKQuantMmvqOk(moeW, hidden)) return true;   // #2239 V2: Q5_K / Q6_K gate/up (UD-Q4_K_M layers 32-39) join the fused chain
         return IsIqBankQuant(moeW.W1QuantType) && moeW.W1QuantType == moeW.W3QuantType
             && _kernels.MoeMmvqIq(moeW.W1QuantType) is { } iq && (hidden % iq.GroupSize) == 0;
     }
@@ -2951,6 +3082,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
         // Phase 1: router + the shared-expert gate/up (Q8_0 raw copies read the quantized row; otherwise the F32/F16 matmul reads NormOutput) + gate logit.
         RecordMatmul(cmdBuf, moeW.Gate, QuantizationType.F32, _state.NormOutput, _state.MoeRouterLogits, outputDim: numE, inputDim: hidden, seqLen: 1);
+        // #2239 V7 diagnostic: serialise the phase so the router GEMV, shared gate/up and (below) top-k / shared SwiGLU each get their own stage row.
+        bool splitRouterStages = Q4SplitRouterStages && MoeStageProfileEnabled && StageTimestamps;
+        if (splitRouterStages) { KernelSupport.ComputeToComputeBarrier(cmdBuf); MoeStage("router_gemv"); }
         if (moeW.SharedGateQ8 is not null && moeW.SharedUpQ8 is not null && _kernels.MatMulQ8Mmvq is not null)
         {
             RecordMatmul(cmdBuf, moeW.SharedGateQ8, QuantizationType.Q8_0, _state.NormOutput, _state.MoeSharedGate,
@@ -2965,14 +3099,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         }
         RecordMatmul(cmdBuf, moeW.SharedExpertGate!, QuantizationType.F32, _state.NormOutput, _state.MoeSharedGateLogits, outputDim: 1, inputDim: hidden, seqLen: 1);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
-        MoeStage("router");
+        MoeStage(splitRouterStages ? "shared_gate_up_gemv" : "router");
 
         // Phase 2: top-k routing + shared SwiGLU.
         _kernels.MoeTopkSoftmax.Record(cmdBuf, _state.MoeRouterLogits, _state.MoeTopkIndices, _state.MoeTopkWeights,
             seqLen: 1, numExperts: numE, k: topK, normTopKProb: moeW.NormTopKProb);
+        if (splitRouterStages) { KernelSupport.ComputeToComputeBarrier(cmdBuf); MoeStage("topk_only"); }
         _kernels.SwiGlu.Record(cmdBuf, _state.MoeSharedGate, _state.MoeSharedUp, _state.MoeSharedSilu, n: sharedI);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
-        MoeStage("topk");
+        MoeStage(splitRouterStages ? "shared_swiglu" : "topk");
         // #939 expert tiering: the host makes the selected experts resident (ends this command buffer, loads misses, reopens one) and rewrites the ids
         // as slot numbers; the expert kernels below then bound-check against the SLOT count. Null tier (resident, the default) records nothing extra.
         if (moeW.Tier is { } tier)
@@ -2992,6 +3127,16 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             iqGu.Record(cmdBuf, moeW.W1Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds,
                 _state.MoeTopkIndices, _state.MoeGateInter, m: interm, k: hidden, n: topK, numExperts: numE, xDiv: topK);
             iqGu.Record(cmdBuf, moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds,
+                _state.MoeTopkIndices, _state.MoeUpInter, m: interm, k: hidden, n: topK, numExperts: numE, xDiv: topK);
+        }
+        else if (moeW.W1QuantType is QuantizationType.Q5_K or QuantizationType.Q6_K)
+        {
+            // #2239 V2: K-quant (Q5_K / Q6_K) gate/up on the same chain; the MMVQ kernels take the xDiv broadcast.
+            var kGu = PickKQuantMmvq(moeW.W1QuantType, mr, interm);
+            CountMoePath(MoePath.KQuantMmvqGateUp);
+            kGu.Record(cmdBuf, moeW.W1Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds,
+                _state.MoeTopkIndices, _state.MoeGateInter, m: interm, k: hidden, n: topK, numExperts: numE, xDiv: topK);
+            kGu.Record(cmdBuf, moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds,
                 _state.MoeTopkIndices, _state.MoeUpInter, m: interm, k: hidden, n: topK, numExperts: numE, xDiv: topK);
         }
         else
@@ -3697,6 +3842,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         _mtpPlanar?.Dispose();
         _draftRows?.Dispose();
         _moeUnitScale?.Dispose();
+        _q4RouteCapture?.Dispose();
         _state.Dispose();
         _weights.Dispose();
         _gdnCache.Dispose();

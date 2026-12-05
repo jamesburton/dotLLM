@@ -206,6 +206,9 @@ void SpecRun(int[] ids, int n, int k, StringBuilder o, string label)
     int cap = Math.Min(ids.Length + n + 16, model.DenseContextLimit);
     var plainTok = new List<int>(); var plainLogits = new List<float[]>();
     double plainMs;
+    (double TotalMs, double WaitMs, double DownloadMs, long Forwards, long Submits) plainSplit, specSplit;
+    double plainPle, specPle;
+    (double PreMs, double AcceptMs, double PostMs) rs;
     {
         model.ResetSequenceState();
         using var kv = model.CreateKvCache(cap);
@@ -216,6 +219,7 @@ void SpecRun(int[] ids, int n, int k, StringBuilder o, string label)
             last = LastRow(model.Forward(ids.AsSpan(p, m), Enumerable.Range(p, m).ToArray(), -1, kv, true));
         }
         plainTok.Add(ArgMaxOf(last)); plainLogits.Add(last);
+        model.ResetForwardSplit();
         var t0 = Stopwatch.GetTimestamp();
         while (plainTok.Count < n)
         {
@@ -223,6 +227,7 @@ void SpecRun(int[] ids, int n, int k, StringBuilder o, string label)
             plainTok.Add(ArgMaxOf(last)); plainLogits.Add(last);
         }
         plainMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+        plainSplit = model.ForwardSplit; plainPle = model.ForwardPleMs;
     }
     var gen = new List<int>(); var rounds = new List<int>(); double draftMs = 0, verifyMs = 0; double specMs;
     {
@@ -240,6 +245,7 @@ void SpecRun(int[] ids, int n, int k, StringBuilder o, string label)
         }
         gen.Add(ArgMaxOf(last));
         var buf = new int[k + 1];
+        model.ResetForwardSplit(); model.ResetMtpTimings();
         var t0 = Stopwatch.GetTimestamp();
         while (gen.Count < n)
         {
@@ -250,6 +256,7 @@ void SpecRun(int[] ids, int n, int k, StringBuilder o, string label)
             for (int i = 0; i < r.AcceptedCount && gen.Count < n; i++) gen.Add(buf[i]);
         }
         specMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+        specSplit = model.ForwardSplit; specPle = model.ForwardPleMs; rs = dec.RoundSplitMs;
     }
     var mt = model.MtpTimings;
     int div = -1;
@@ -266,6 +273,13 @@ void SpecRun(int[] ids, int n, int k, StringBuilder o, string label)
     o.AppendLine($"   in-process: absorb {mt.AbsorbMs / rounds.Count:F1} ms/round (incl. prefill absorbs), restore {mt.RestoreMs / rounds.Count:F1} ms/round, draft steps {mt.DraftMs / Math.Max(mt.DraftSteps, 1):F1} ms each");
     var ds = model.DraftSplitMs; long dn = Math.Max(mt.DraftSteps, 1);
     o.AppendLine($"   draft step split (ms each): record {ds.RecordMs / dn:F2}, submit+wait {ds.SubmitMs / dn:F2}, download+argmax {ds.DownloadMs / dn:F2}, prefetch {ds.PrefetchMs / dn:F2}");
+    {
+        int R = rounds.Count; double pn = Math.Max(plainSplit.Forwards, 1), vn = Math.Max(specSplit.Forwards, 1);
+        o.AppendLine($"   plain fwd (ms each): total {plainSplit.TotalMs / pn:F2} = wait {plainSplit.WaitMs / pn:F2} + logits dl {plainSplit.DownloadMs / pn:F2} + ple host {plainPle / pn:F2} + record/other {(plainSplit.TotalMs - plainSplit.WaitMs - plainSplit.DownloadMs - plainPle) / pn:F2}; submits/fwd {plainSplit.Submits / pn:F1}");
+        o.AppendLine($"   verify fwd (ms each): total {specSplit.TotalMs / vn:F2} = wait {specSplit.WaitMs / vn:F2} + logits dl {specSplit.DownloadMs / vn:F2} + ple host {specPle / vn:F2} + record/other {(specSplit.TotalMs - specSplit.WaitMs - specSplit.DownloadMs - specPle) / vn:F2}; submits/fwd {specSplit.Submits / vn:F1}; fwds/round {vn / R:F2}");
+        o.AppendLine($"   round (ms each): draft {draftMs / R:F2} | verify {verifyMs / R:F2} (fwd {specSplit.TotalMs / R:F2}, separate absorb {mt.AbsorbMs / R:F2}) | pre {rs.PreMs / R:F2} | accept {rs.AcceptMs / R:F2} | post {rs.PostMs / R:F2} (restore {mt.RestoreMs / R:F2}) | " +
+                     $"unaccounted {(specMs - draftMs - verifyMs - rs.PreMs - rs.AcceptMs - rs.PostMs) / R:F2} | total {specMs / R:F2}");
+    }
     o.AppendLine($"   accepted-per-round histogram: {string.Join(" ", rounds.GroupBy(x => x).OrderBy(g => g.Key).Select(g => $"{g.Key}:{g.Count()}"))}");
 }
 
@@ -322,10 +336,13 @@ List<double> PfRun(int total, int hist, int reps, int prof, int chunk, StringBui
 void Setp(string name, string val)
 {
     if (name == "PleHost") { DotLLM.Cpu.Kernels.Qwen4ExpPleBranch.ParallelHost = val == "1" || val == "true"; return; }   // #2239 PLE host A/B arm (serial = 0)
-    var parts = name.Split('.');
+    // Union of both sides (#2239): split at the LAST dot so "Kernels.Foo.Prop" reaches DotLLM.Vulkan.Kernels.Foo, and fall back to the
+    // Kernels namespace so a bare "Foo.Prop" also resolves a kernel type.
+    int dot = name.LastIndexOf('.');
+    string typeName = name[..dot], propName = name[(dot + 1)..];
     var asm = typeof(VulkanQwen4ExpTransformerModel).Assembly;
-    var t = asm.GetType("DotLLM.Vulkan." + parts[0]) ?? asm.GetType("DotLLM.Vulkan.Kernels." + parts[0]) ?? throw new Exception("no type " + parts[0]);
-    var pi = t.GetProperty(parts[1], System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic) ?? throw new Exception("no prop");
+    var t = asm.GetType("DotLLM.Vulkan." + typeName) ?? asm.GetType("DotLLM.Vulkan.Kernels." + typeName) ?? throw new Exception("no type " + typeName);
+    var pi = t.GetProperty(propName, System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic) ?? throw new Exception("no prop");
     object v = pi.PropertyType == typeof(bool) ? (val == "1" || val == "true") : Convert.ChangeType(val, pi.PropertyType);
     pi.SetValue(null, v);
 }
@@ -734,7 +751,7 @@ void Exec(string line, StringBuilder o)
                 foreach (var kv2 in model.TakeStageTimes()) sums[kv2.Key] = sums.GetValueOrDefault(kv2.Key) + kv2.Value;
             }
             o.AppendLine($"vstage ctx={ctx} rows={rows}: forward {tot / reps:F1} ms (absorb {absorb / reps:F1} ms inside), stages sum {sums.Values.Sum() / reps:F1} ms");
-            foreach (var kv3 in sums.OrderByDescending(k => k.Value).Take(14)) o.AppendLine($"   {kv3.Key,-22} {kv3.Value / reps,8:F2} ms");
+            foreach (var kv3 in sums.OrderByDescending(k => k.Value)) o.AppendLine($"   {kv3.Key,-22} {kv3.Value / reps,8:F2} ms");
             break;
         }
         case "curve":   // curve <ids.i32> <prefix> <n> <rows> <stride> : Vulkan position curve (raises the all-row logits limit to <rows>)
@@ -897,6 +914,39 @@ void Exec(string line, StringBuilder o)
             foreach (var p in Enum.GetValues<VulkanQwen3MoeHybridTransformerModel.MoePath>()) { o.AppendLine($"   total MoePath.{p} +{model.MoePathCount(p) - mp0[i]}"); i++; }
             i = 0;
             foreach (var p in Enum.GetValues<VulkanQwen3MoeHybridTransformerModel.SmallRowPath>()) { o.AppendLine($"   total SmallRowPath.{p} +{model.SmallRowPathCount(p) - sp0[i]}"); i++; }
+            break;
+        }
+        case "route":
+        {
+            // route <rows> <reps> [ctx=16]: #2239 routing-overlap census of real-text <rows>-row forwards: distinct (layer, expert) pairs / (rows * topK),
+            // per layer class, and the histogram of tokens-per-selected-expert (1 = no reuse possible).
+            int rows = int.Parse(a[1]), reps = int.Parse(a[2]), ctx = a.Length > 3 ? int.Parse(a[3]) : 16;
+            int topK = 8, nl = model.ExpertBankDeviceTypes.Count;
+            var cls = new[] { (0, 8, "L0-7"), (8, 32, "L8-31"), (32, nl, "L32-39") };
+            var distinct = new double[3]; var total = new double[3];
+            var hist = new long[rows + 1];
+            VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug = 1;
+            try
+            {
+                for (int i = 0; i < reps; i++)
+                {
+                    var ctxIds = Ids(ctx, 11);
+                    using var st = model.CreateState();
+                    if (ctx > 0) { using var w = model.Forward(ctxIds, Enumerable.Range(0, ctx).ToArray(), -1, st); }
+                    using var lg = model.Forward(Ids(rows, 2 + i), Enumerable.Range(ctx, rows).ToArray(), -1, st);
+                    var cap = model.TakeRouteCapture();
+                    for (int l = 0; l < nl; l++)
+                    {
+                        var ids = cap.AsSpan(l * 64, rows * topK).ToArray();
+                        int c = Array.FindIndex(cls, x => l >= x.Item1 && l < x.Item2);
+                        foreach (var grp in ids.GroupBy(x => x)) hist[Math.Min(rows, grp.Count())]++;
+                        distinct[c] += ids.Distinct().Count(); total[c] += ids.Length;
+                    }
+                }
+            }
+            finally { VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug = 0; }
+            o.AppendLine($"route rows={rows} reps={reps} ctx={ctx} text={(realText ? "real" : "random")}: distinct/total " + string.Join(", ", cls.Select((x, j) => $"{x.Item3} {distinct[j] / Math.Max(1, total[j]):F3}"))
+                + $" | all {distinct.Sum() / total.Sum():F3}; tokens-per-expert histogram {string.Join(" ", hist.Select((h, k) => $"{k}:{h}").Skip(1))}");
             break;
         }
         case "stage":
