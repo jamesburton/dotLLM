@@ -306,7 +306,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
                 using var expStaging = VulkanStagingBuffer.Create(_device, 64L << 20);
                 mtpExperts = Edge0MtpExperts.Upload(_device, expStaging, edge0Head);
             }
-            moe = VulkanQwen3MoeMoeUpload.UploadLayer(_device, layers[0].Moe, H, residentQuant: true, sharedPackedDefault: false, mtpExperts: mtpExperts);
+            moe = VulkanQwen3MoeMoeUpload.UploadLayer(_device, layers[0].Moe, H, residentQuant: true, sharedPackedDefault: SharedPackedDefault, mtpExperts: mtpExperts);
 
             long rowBytes = (long)hcDim * 4;
             VulkanDevice.Buffer Scratch(long bytes) { var x = _device.AllocateDeviceLocal(bytes); bufs.Add(x); return x; }

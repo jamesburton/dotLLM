@@ -317,7 +317,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
             }
             else
             VulkanQwen3MoeMoeUpload.UploadResidentLayers(device, layers.Select(l => (MoeLayerWeights?)l.Moe).ToArray(), config.HiddenSize,
-                (_, b) => moeBundles.Add(b), expertSlots: slots, sharedPackedDefault: false);
+                (_, b) => moeBundles.Add(b), expertSlots: slots, sharedPackedDefault: SharedPackedDefault);
 
             // #890: the shared-expert gate/up/down F32 host copies (LoadMoe.SharedF32) existed only to be uploaded as F16; every copy is drained
             // above. They are ~3.3 GiB of private memory on the real UD-Q4_K_XL file, and the OS caps a process's total residency (~82 GiB on
@@ -580,7 +580,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
 
         // #987: when the shared gate/up/down upload packed Q8_0 the host F32 dequant (3.3 GiB on the real file) is never read - skip it.
         bool sharedPacked = VulkanQwen3MoeMoeUpload.SharedPackedPlan(t[p + "ffn_gate_shexp.weight"].QuantizationType,
-            t[p + "ffn_up_shexp.weight"].QuantizationType, t[p + "ffn_down_shexp.weight"].QuantizationType, hidden, shared, defaultOn: false);
+            t[p + "ffn_up_shexp.weight"].QuantizationType, t[p + "ffn_down_shexp.weight"].QuantizationType, hidden, shared, defaultOn: SharedPackedDefault);
         nint SharedF32(string name, long count)
         {
             if (sharedPacked) return 0;
@@ -623,6 +623,15 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
             sharedUpRaw: [gguf.TensorDataPointer(su)], sharedUpRawQt: su.QuantizationType,
             sharedDownRaw: [gguf.TensorDataPointer(sd)], sharedDownRawQt: sd.QuantizationType);
     }
+
+    /// <summary>
+    /// #2239 V3b: qwen4exp uploads Q8_0 shared experts packed (read in place by the Q8_0 MMVQ / multi-column GEMVs, #987) instead of widening them to F16
+    /// (a precision rule 2 expansion: 2x the bytes). Measured on Qwen4-35B-A3B UD-Q4_K_M (Strix Halo, same session, separate processes): 3-row verify forward
+    /// 34.9-35.3 -> 33.2-33.7 ms (the 2..8-row shared chain now rides the routed epochs, #1452), pp512 986 -> 957-976 ms, 1-row decode 23.6-23.9 -> 23.7-24.3 ms
+    /// (within the box's drift), shared-expert bytes halved. The old "prefill -4..5 %" reason for keeping F16 did not reproduce. <c>DOTLLM_VK_MOE_SHARED_PACKED=0</c>
+    /// restores the F16 upload.
+    /// </summary>
+    internal const bool SharedPackedDefault = true;
 
     /// <summary>
     /// Re-quantises a packed routed-expert bank <c>[experts, m, k]</c> row by row (dequantise to F32, quantise to <paramref name="dst"/>) into a new
