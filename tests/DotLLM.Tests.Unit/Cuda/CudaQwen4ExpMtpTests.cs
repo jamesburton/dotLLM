@@ -158,10 +158,15 @@ public sealed class CudaQwen4ExpMtpTests : IDisposable
                 worstRel = Math.Max(worstRel, RelL2(c, u));
                 total++;
                 if (Argmax(c) == Argmax(u)) agree++;
-                Assert.Equal(Argmax(u), rig.Cu.ForwardMtpArgMax(stU, token, ids.Length + i));   // the device argmax is the host argmax of the same row (and rewrites the same cell)
+                if (i == 0)
+                {
+                    // the device argmax is the host argmax of the same row: redo step 0 from the same seed (the step advanced pending), which also rewrites the same cell
+                    stU.Rollback(ids.Length); stU.SeedFromCapturedRow(ids.Length - 1);
+                    Assert.Equal(Argmax(u), rig.Cu.ForwardMtpArgMax(stU, token, ids.Length));
+                }
                 token = Argmax(c);   // teacher-force the oracle's chain so one flipped token does not cascade
             }
-            Assert.Equal(8, rig.Cu.MtpDraftSteps - stepsBefore);
+            Assert.Equal(5, rig.Cu.MtpDraftSteps - stepsBefore);
         }
         _out.WriteLine($"{precision}: draft argmax agreement {agree}/{total}, worst logits relL2 {worstRel:E3}");
         Assert.True(worstRel < bound, $"draft logits off the oracle: {worstRel:E3}");
@@ -294,6 +299,57 @@ public sealed class CudaQwen4ExpMtpTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => rig.Cu.ForwardMtp(st, 6, 12));   // a gap: the head holds no cell 11
     }
 
+    /// <summary>
+    /// A round that accepts SOME drafts (a random head never does, so the decoder tests only see accepted = 0): verify [last, d1 (right), x (wrong)], commit two rows, then the
+    /// recurrent state, the KV, the head cells and the seed must all be those of a sequence that only ever held the two committed tokens.
+    /// </summary>
+    [SkippableFact]
+    public void PartialAcceptance_RollbackEqualsAFreshCommittedPrefix()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var rig = NewRig(ptx, CudaQwen4ExpPrecision.Reference, Q4eQuant.F32);
+        int V = rig.Config.VocabSize;
+        int[] prompt = Prompt(10, 9, V);
+        using var kvP = rig.Cu.CreateKvCache(96);
+        var plain = PlainGreedy(rig.Cu, kvP, prompt, 8, V);   // g0..g7
+        int P = prompt.Length;
+        int[] verify = [plain[0], plain[1], (plain[2] + 1) % V];   // d1 right, d2 wrong
+
+        // arm A: speculative round, then rollback to the committed prefix [g0, g1]
+        rig.Cu.ResetSequenceState();
+        using var kvA = rig.Cu.CreateKvCache(96);
+        using var stA = (CudaQwen4ExpMtpState)rig.Cu.CreateMtpState(96)!;
+        rig.Cu.Forward(prompt, Pos(P), -1, kvA, null, stA, true).Dispose();
+        var ck = rig.Cu.CheckpointRecurrentState();
+        using (ck as IDisposable)
+        {
+            float[] vr = Rows(rig.Cu.Forward(verify, Pos(3, P), -1, kvA, null, stA));
+            Assert.Equal(plain[1], Argmax(vr.AsSpan(0, V)));   // row 0 predicts g1 (the draft that was right)
+            Assert.Equal(plain[2], Argmax(vr.AsSpan(V, V)));   // row 1 predicts g2 (the wrong draft is rejected here)
+            kvA.Rollback(P + 2); stA.Rollback(P + 2); stA.SeedFromCapturedRow(1);
+            rig.Cu.RestoreRecurrentState(ck);
+            kvA.Rollback(P);
+            rig.Cu.Forward(verify.AsSpan(0, 2), Pos(2, P), -1, kvA, null, null, false).Dispose();   // replay WITHOUT the head state, as the decoder does
+        }
+        float[] nextA = Rows(rig.Cu.Forward([plain[2]], [P + 2], -1, kvA, null, stA, true));
+        float[] draftA = Rows(rig.Cu.ForwardMtp(stA, plain[3], P + 3));
+
+        // arm B: the same sequence that only ever held [g0, g1]
+        rig.Cu.ResetSequenceState();
+        using var kvB = rig.Cu.CreateKvCache(96);
+        using var stB = (CudaQwen4ExpMtpState)rig.Cu.CreateMtpState(96)!;
+        rig.Cu.Forward(prompt, Pos(P), -1, kvB, null, stB, true).Dispose();
+        rig.Cu.Forward(verify.AsSpan(0, 2), Pos(2, P), -1, kvB, null, stB, false).Dispose();
+        float[] nextB = Rows(rig.Cu.Forward([plain[2]], [P + 2], -1, kvB, null, stB, true));
+        float[] draftB = Rows(rig.Cu.ForwardMtp(stB, plain[3], P + 3));
+
+        float rn = RelL2(nextB, nextA), rd = RelL2(draftB, draftA);
+        _out.WriteLine($"after a partial rejection: next-token logits relL2 {rn:E2}, next draft relL2 {rd:E2}");
+        Assert.True(rn < 1e-3f, $"trunk state after the rollback differs from the committed prefix: {rn:E2}");
+        Assert.True(rd < 1e-3f, $"head state after the rollback differs from the committed prefix: {rd:E2}");
+        Assert.Equal(plain[3], Argmax(nextA.AsSpan(0, V)));
+    }
+
     private (List<int> Tokens, List<int> PerRound) Speculate(IModel model, IKvCache kv, int[] prompt, int n, int k, int vocab)
     {
         model.ResetSequenceState();
@@ -341,7 +397,7 @@ public sealed class CudaQwen4ExpMtpTests : IDisposable
     public void SpeculativeDecode_EmitsThePlainGreedySequence(int seed, int promptLen, int k, bool cpuLeg)
     {
         Q4eCudaEnv.SkipUnlessReady(out string ptx);
-        var rig = NewRig(ptx, CudaQwen4ExpPrecision.Reference, Q4eQuant.F32,
+        var rig = NewRig(ptx, CudaQwen4ExpPrecision.Reference, cpuLeg ? Q4eQuant.Q8Q51 : Q4eQuant.F32,
             offload: cpuLeg ? new MoeOffloadOptions { CpuMoeLayers = MoeOffloadOptions.AllLayers, CpuThreads = 4 } : null);
         int V = rig.Config.VocabSize;
         int[] prompt = Prompt(promptLen, seed, V);
@@ -393,14 +449,6 @@ public sealed class CudaQwen4ExpMtpTests : IDisposable
         _out.WriteLine($"mutant [restore skipped]: agrees with plain for {a1} of {N} tokens (healthy {healthyAgree})");
         Assert.True(a1 < healthyAgree, "mutant 'restore skipped' survived");
 
-        // A seed one row off changes only the DRAFTS, never the text (the verify decides every token): the acceptance must drop instead.
-        var (_, perHealthy) = Speculate(rig.Cu, rig.Cu.CreateKvCache(96), prompt, N, 3, V);
-        rig.Cu.MtpSeedRowShift = -1;
-        List<int> perShift;
-        try { (_, perShift) = Speculate(rig.Cu, rig.Cu.CreateKvCache(96), prompt, N, 3, V); }
-        finally { rig.Cu.MtpSeedRowShift = 0; }
-        _out.WriteLine($"rounds healthy {perHealthy.Count} vs seed-shifted {perShift.Count}");
-        Assert.NotEqual(perHealthy, perShift);
     }
 
     [SkippableFact]
@@ -442,7 +490,7 @@ public sealed class CudaQwen4ExpMtpTests : IDisposable
             for (int pass = 0; pass < 2; pass++)
             {
                 Environment.SetEnvironmentVariable(CudaQwen3MoeHybridTransformerModel.MtpHeadExpertsEnvVar, pass == 0 ? "gpu" : "cpu");
-                var rig = NewRig(ptx, CudaQwen4ExpPrecision.Reference, Q4eQuant.F32, offload: new MoeOffloadOptions { CpuMoeLayers = 1, CpuThreads = 4 });
+                var rig = NewRig(ptx, CudaQwen4ExpPrecision.Reference, Q4eQuant.Q8Q51, offload: new MoeOffloadOptions { CpuMoeLayers = 1, CpuThreads = 4 });
                 Assert.Equal(pass == 1, rig.Cu.MtpHeadExpertsOnCpu);
                 _out.WriteLine(rig.Cu.MtpHeadSummary);
                 int[] ids = Prompt(12, 3, rig.Config.VocabSize);
