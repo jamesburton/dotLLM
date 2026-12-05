@@ -587,23 +587,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
 
         long tr0 = System.Diagnostics.Stopwatch.GetTimestamp();
         var st = _defaultState;
-        var snap = _snapGdn!;
-        long stateBytes = (long)st.Gdn.GdnStateElements * sizeof(float), convBytes = (long)st.Gdn.ConvStateElements * sizeof(float);
-        using (var ctx = _device.CreateSubmitContext())
-        {
-            ctx.Begin();
-            nint cmd = ctx.CommandBuffer;
-            KernelSupport.ComputeTransferFullBarrier(cmd);
-            for (int l = 0; l < st.Gdn.NumGdnLayers; l++)
-            {
-                if (stateBytes > 0)
-                    VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, snap.Gdn[l], st.Gdn.GetGdnStateBuffer(l), (ulong)(row * stateBytes), 0, (ulong)stateBytes);
-                if (convBytes > 0)
-                    VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, snap.Conv[l], st.Gdn.GetConvStateBuffer(l), (ulong)(row * convBytes), 0, (ulong)convBytes);
-            }
-            KernelSupport.ComputeTransferFullBarrier(cmd);
-            ctx.SubmitAndWait();
-        }
+        st.PendingRestoreRow = row;
+        if (!LazyRestore) FlushPendingRestore();
         st.Ple?.RestoreRow(row);
         st.Length = _snapBase + row + 1;
         _snapValid = false;
@@ -611,10 +596,54 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
         _restoreTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tr0;
     }
 
+    /// <summary>
+    /// #2239 V3b: a rollback to a verify row only marks the row (<see cref="VulkanQwen4ExpSequenceState.PendingRestoreRow"/>); the snapshot-to-live copies are
+    /// recorded at the head of the next forward's first command buffer, saving a submission + fence wait and the host gap per rejected round. The
+    /// copies and their order are unchanged, so the state is the same bits. On by default; <c>DOTLLM_VK_Q4E_MTP_LAZY_RESTORE=0</c> (or setting this)
+    /// restores the immediate submission.
+    /// </summary>
+    public static bool LazyRestore { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_MTP_LAZY_RESTORE") != "0";
+
+    /// <summary>Records the pending snapshot-to-live copies of <paramref name="st"/> into <paramref name="cmd"/> and clears the mark.</summary>
+    private void RecordPendingRestore(nint cmd, VulkanQwen4ExpSequenceState st)
+    {
+        int row = st.PendingRestoreRow;
+        if (row < 0) return;
+        var snap = _snapGdn ?? throw new InvalidOperationException("A recurrent restore is pending but the row snapshots are gone.");
+        long stateBytes = (long)st.Gdn.GdnStateElements * sizeof(float), convBytes = (long)st.Gdn.ConvStateElements * sizeof(float);
+        KernelSupport.ComputeTransferFullBarrier(cmd);
+        for (int l = 0; l < st.Gdn.NumGdnLayers; l++)
+        {
+            if (stateBytes > 0)
+                VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, snap.Gdn[l], st.Gdn.GetGdnStateBuffer(l), (ulong)(row * stateBytes), 0, (ulong)stateBytes);
+            if (convBytes > 0)
+                VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, snap.Conv[l], st.Gdn.GetConvStateBuffer(l), (ulong)(row * convBytes), 0, (ulong)convBytes);
+        }
+        KernelSupport.ComputeTransferFullBarrier(cmd);
+        st.PendingRestoreRow = -1;
+        DeferredRestores++;
+    }
+
+    /// <summary>Test hook: restores whose copies were recorded into a later forward (or flushed) rather than submitted on their own.</summary>
+    internal long DeferredRestores { get; private set; }
+
+    /// <summary>Applies a pending lazy restore of the model-owned state now (its own submission). Needed before anything reads the GDN state outside a forward.</summary>
+    internal void FlushPendingRestore()
+    {
+        var st = _defaultState;
+        if (st.PendingRestoreRow < 0) return;
+        using var ctx = _device.CreateSubmitContext();
+        ctx.Begin();
+        RecordPendingRestore(ctx.CommandBuffer, st);
+        ctx.SubmitAndWait();
+        DeferredRestores--;   // counted as an immediate restore
+    }
+
     private Q4GdnRowSnapshots EnsureRowSnapshots(int rows)
     {
         if (_snapGdn is { } cur && _snapCapacity >= rows) return cur;
         if (_spvDir is null) throw new NotSupportedException("No SPIR-V directory: row snapshots are unavailable.");
+        FlushPendingRestore();   // the pending copies read the buffers about to be replaced
         _snapGdn?.Dispose();
         _snapGdn = null;
         _snapKernel ??= GdnScanMultiTokenSnapshotF32Kernel.Create(_device, _spvDir);
@@ -642,14 +671,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     /// <c>EhEmb x e</c> broadcast over the streams plus <c>EhHid x hnorm(R_in[s])</c>. <paramref name="rIn"/> and <paramref name="rOut"/> are
     /// <c>[n, hc * hidden]</c> device rows and must be distinct.
     /// </summary>
-    private void RecordMtpFront(nint cmd, MtpHead h, ReadOnlySpan<int> tokens, VulkanDevice.Buffer rIn, VulkanDevice.Buffer rOut, int n)
+    private void RecordMtpFront(nint cmd, MtpHead h, ReadOnlySpan<int> tokens, VulkanDevice.Buffer rIn, VulkanDevice.Buffer rOut, int n, bool absorbStage = false)
     {
         int S = _streams, H = _hidden, row = S * H;
         var st = _core.Q4State;
         var k = _core.Q4Kernels;
         void Barrier() => KernelSupport.ComputeTransferFullBarrier(cmd);
 
-        RecordEmbedding(cmd, tokens);
+        RecordEmbedding(cmd, tokens, absorbStage);
         Barrier();
         k.RmsNorm.Record(cmd, st.HiddenState, h.Enorm, h.E, rowCount: n, n: H, eps: _eps);
         VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, rIn, h.HN, 0, 0, (ulong)((long)n * row * 4));
@@ -869,6 +898,68 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
             KernelSupport.ComputeToHostBarrier(cmd);
             submit.SubmitAndWait();
         }
+        mtp.SetCovered(firstPosition + T);
+        mtp.SeedFromCapturedRow(T - 1);
+    }
+
+    /// <summary>
+    /// #2239 V3b: record the MTP absorb of a short forward (decode, verify) INTO the forward's last command buffer instead of a submission of its own after
+    /// it: the same commands in the same queue order (so the same bits), one submit + fence wait and the host idle gap between the two fewer per round.
+    /// On by default; <c>DOTLLM_VK_Q4E_MTP_FOLD_ABSORB=0</c> (or setting this) restores the separate submission.
+    /// </summary>
+    public static bool FoldAbsorb { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_MTP_FOLD_ABSORB") != "0";
+
+    /// <summary>Test hook: absorbs recorded into the forward's own command buffer.</summary>
+    internal long FoldedAbsorbs { get; private set; }
+
+    /// <summary>Whether the absorb of a <paramref name="T"/>-row forward can be folded into that forward's last command buffer.</summary>
+    private bool CanFoldAbsorb(int T) => FoldAbsorb && _hostEmbedding && _mtp is not null && T <= AbsorbChunk;
+
+    /// <summary>
+    /// Records <see cref="AbsorbBatch"/>'s commands (one chunk) into <paramref name="cmd"/>, which must come after every command of the trunk forward that
+    /// writes <c>_res</c>. Returns the cell count to pass to <see cref="FinishFoldedAbsorb"/> once the buffer has been submitted and waited for.
+    /// </summary>
+    private int RecordFoldedAbsorb(nint cmd, VulkanQwen4ExpMtpState mtp, ReadOnlySpan<int> tokenIds, int firstPosition)
+    {
+        var h = _mtp!;
+        int T = tokenIds.Length, S = _streams, H = _hidden;
+        mtp.BeginAbsorb(firstPosition, T);
+        ulong rowBytes = (ulong)((long)S * H * 4);
+        int skip = firstPosition == 0 ? 1 : 0;
+        int cap = Math.Min(T, VulkanQwen4ExpMtpState.CaptureRows);
+        KernelSupport.ComputeTransferFullBarrier(cmd);
+        mtp.RecordSeed(cmd);
+        VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, _res, mtp.Captured, (ulong)(T - cap) * rowBytes, 0, (ulong)cap * rowBytes);
+        KernelSupport.ComputeTransferFullBarrier(cmd);
+        mtp.CapturedFirst = T - cap;
+        mtp.CapturedTotal = T;
+        int m = T - skip;
+        if (m > 0)
+        {
+            Span<int> cpos = stackalloc int[m];
+            for (int i = 0; i < m; i++) cpos[i] = firstPosition + skip - 1 + i;
+            h.Core.Q4UploadPositions(cpos);
+            var hst = h.Core.Q4State;
+            if (skip == 0)
+            {
+                VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, mtp.Carry, h.Pair, 0, 0, rowBytes);
+                if (m > 1) VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, _res, h.Pair, 0, rowBytes, (ulong)(m - 1) * rowBytes);
+            }
+            else
+                VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, _res, h.Pair, 0, 0, (ulong)m * rowBytes);
+            KernelSupport.ComputeTransferFullBarrier(cmd);
+            RecordMtpFront(cmd, h, tokenIds.Slice(skip, m), h.Pair, h.RFront, m, absorbStage: true);
+            RecordGrRead(cmd, h.AttnGr, h.RFront, hst.NormOutput, m, inject: false);
+            h.Core.Q4RecordAttention(cmd, h.AttnLayer, m, cpos, mtp.Kv);
+        }
+        FoldedAbsorbs++;
+        return m;
+    }
+
+    /// <summary>Host-side tail of a folded absorb (after the submission ran): coverage, counters and the lazy seed from the batch's last row.</summary>
+    private void FinishFoldedAbsorb(VulkanQwen4ExpMtpState mtp, int T, int firstPosition, int cells)
+    {
+        AbsorbedCells += cells;
         mtp.SetCovered(firstPosition + T);
         mtp.SeedFromCapturedRow(T - 1);
     }

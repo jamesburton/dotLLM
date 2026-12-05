@@ -111,6 +111,17 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
     /// <summary>Replay forwards issued after a rejection (checkpoint path).</summary>
     internal int Replays { get; private set; }
 
+    private long _splitPre, _splitAccept, _splitPost;
+
+    /// <summary>
+    /// Diagnostic (#2239 V3b): cumulative wall ms of the round phases outside draft and verify: <c>Pre</c> = head rollback + recurrent checkpoint before the
+    /// verify, <c>Accept</c> = the host accept/reject loop over the verify rows, <c>Post</c> = KV/head rollbacks, seed and the recurrent restore or replay.
+    /// </summary>
+    public (double PreMs, double AcceptMs, double PostMs) RoundSplitMs
+    {
+        get { double f = 1000.0 / Stopwatch.Frequency; return (_splitPre * f, _splitAccept * f, _splitPost * f); }
+    }
+
     private int _traceRounds, _traceTokens;
     private long _traceDraft, _traceVerify, _traceRound;
 
@@ -240,6 +251,7 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
 
             // The draft steps wrote speculative rows into the head's KV-cache from `position`
             // onward; the verify forward below absorbs the real ones in their place.
+            long tPre = Stopwatch.GetTimestamp();   // diagnostic split: wall clock, not EngineClock (tests drive that one)
             mtpState.Rollback(position);
 
             // Issue #287: the verify forward advances a recurrent (GDN) trunk for every row before
@@ -280,6 +292,8 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
                 && targetModel.SupportsDeviceGumbelSampling && verifyLen <= targetModel.DeviceGumbelMaxRows;
 
             long verifyStart = EngineClock.GetTimestamp();
+            long verifyStartW = Stopwatch.GetTimestamp();
+            _splitPre += verifyStartW - tPre;
             using ITensor? targetLogits = deviceGumbel
                 ? null
                 : rowSnapshots
@@ -294,6 +308,7 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
                 DeviceGumbelRounds++;
             }
             verifyTicks += EngineClock.GetTimestamp() - verifyStart;
+            long verifyEnd = Stopwatch.GetTimestamp();
 
             int accepted = 0;       // drafts accepted
             int acceptedCount = 0;  // tokens written to outputBuffer (accepted drafts + correction/bonus)
@@ -362,6 +377,8 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
                 }
             }
 
+            long tPost = Stopwatch.GetTimestamp();
+            _splitAccept += tPost - verifyEnd;
             // Tokens [lastToken, d1..d_accepted] at position..position+accepted are now committed.
             int committedEnd = position + accepted + 1;
             if (committedEnd <= kvCacheTarget.CurrentLength)
@@ -391,6 +408,7 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
                     deviceId: -1, kvCacheTarget, adapter: null, mtpState: null);
             }
 
+            _splitPost += Stopwatch.GetTimestamp() - tPost;
             long roundTicks = EngineClock.GetTimestamp() - roundStart;
             if (MtpAdaptiveGate.TraceEnabled)
                 TraceRound(draftTicks, verifyTicks, roundTicks, acceptedCount);
