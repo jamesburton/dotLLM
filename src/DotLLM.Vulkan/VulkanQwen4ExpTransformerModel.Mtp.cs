@@ -1112,7 +1112,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
             if (Config.HybridLayout!.LayerKind[il] != HybridLayerKind.GatedDeltaNet) { fq = il; break; }
         if (fq < 0) throw new InvalidOperationException("No QSA layer.");
         var kv = state.OwnKv;
-        if (kv.Storage != VulkanKvStorage.F32) throw new NotSupportedException("The draft-step probe attends densely and needs an F32 KV cache.");
+        if (kv.Storage != VulkanKvStorage.F32) throw new NotSupportedException("The draft-step probe attends densely and needs an F32 KV cache: set DOTLLM_VK_QWEN4EXP_KV=f32 (F16 is the default since #2239 P1).");
         var st = _core.Q4State;
         int S = _streams, H = _hidden;
         int pos = state.Length;
