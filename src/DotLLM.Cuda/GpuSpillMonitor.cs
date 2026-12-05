@@ -48,6 +48,23 @@ public sealed partial class GpuSpillMonitor : IDisposable
         _warn = warn;
     }
 
+    private long _expectedShared;
+
+    /// <summary>
+    /// Declares <paramref name="bytes"/> of shared GPU usage that is not a spill: host memory the process page-locked on purpose (e.g. the mapped expert
+    /// banks <c>CudaMoeExpertStream</c> registers for DMA, #2184), which WDDM reports as shared usage as the pages get locked. Raises the baseline.
+    /// </summary>
+    /// <param name="bytes">Bytes registered (cuMemHostRegister / pinned allocations).</param>
+    public void ExcludeExpectedSharedBytes(long bytes)
+    {
+        if (bytes <= 0) return;
+        lock (_gate)
+        {
+            _expectedShared += bytes;
+            if (_baseline is long b) _baseline = b + bytes;
+        }
+    }
+
     /// <summary>Shared usage above the baseline at the last read, in bytes (0 before two reads).</summary>
     public long SpilledBytes { get; private set; }
 
@@ -67,7 +84,7 @@ public sealed partial class GpuSpillMonitor : IDisposable
         if (shared is not long now) return;
         if (_baseline is not long baseline)
         {
-            _baseline = now;
+            _baseline = now + _expectedShared;
             return;
         }
 

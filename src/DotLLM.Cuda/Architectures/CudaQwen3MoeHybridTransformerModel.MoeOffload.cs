@@ -146,10 +146,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         {
             leg.Stream = CudaMoeExpertStream.TryCreate(hostLayers, log);
             _moeStreams[groups[0].Key] = leg.Stream;
+            _spillMonitor.ExcludeExpectedSharedBytes(leg.Stream?.RegisteredBytes ?? 0);   // page-locked on purpose: not a spill
             return;
         }
-        _moeStreamSpan = CudaMoeExpertStream.RegisterSpan(hostLayers, log);
+        _moeStreamSpan = CudaMoeExpertStream.RegisterSpan(hostLayers, log, out long locked);
         if (_moeStreamSpan == 0) return;
+        // WDDM reports page-locked host memory as the process's shared GPU usage as the pages get locked; measured on the RTX 3060 box, the spill monitor
+        // warned "16670 MiB above its post-load level" for exactly the 16656 MiB span. It is not a spill.
+        _spillMonitor.ExcludeExpectedSharedBytes(locked);
         foreach (var g in groups) _moeStreams[g.Key] = CudaMoeExpertStream.TryCreate(g.ToList(), log, _moeStreamSpan);
         log($"MoE expert streaming: {groups.Count} bank layouts among the CPU-expert layers, one streaming ring each (allocated on first prefill).");
     }

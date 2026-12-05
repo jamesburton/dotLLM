@@ -106,6 +106,9 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     /// <summary>Down weights by expert id for the bound wave.</summary>
     internal ReadOnlySpan<nint> Down => _downPtr;
 
+    /// <summary>Bytes of mapped file this stream page-locked itself (0 when it borrows a span).</summary>
+    internal long RegisteredBytes { get; private set; }
+
     /// <summary>Experts streamed to the GPU so far.</summary>
     internal long ExpertsStreamed { get; private set; }
 
@@ -123,8 +126,15 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     /// streams created with <c>preRegistered</c> (#2184: a model whose CPU-expert layers use more than one bank layout gets one stream per layout, and
     /// overlapping spans could not each be registered). Returns the span base to pass to <see cref="UnregisterSpan"/>, or 0 (logged) on failure.
     /// </summary>
-    internal static nint RegisterSpan(IEnumerable<MoeLayerWeights> layers, Action<string> log)
+    internal static nint RegisterSpan(IEnumerable<MoeLayerWeights> layers, Action<string> log) => RegisterSpan(layers, log, out _);
+
+    /// <inheritdoc cref="RegisterSpan(IEnumerable{MoeLayerWeights}, Action{string})"/>
+    /// <param name="layers">The CPU bundles of the layers whose banks the span must cover.</param>
+    /// <param name="log">Load log.</param>
+    /// <param name="bytes">Bytes page-locked (0 on failure).</param>
+    internal static nint RegisterSpan(IEnumerable<MoeLayerWeights> layers, Action<string> log, out long bytes)
     {
+        bytes = 0;
         long lo = long.MaxValue, hi = 0;
         foreach (var l in layers)
         {
@@ -148,16 +158,17 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
             return 0;
         }
         log($"MoE expert streaming: {(end - start) >> 20} MiB of mapped experts page-locked in place for GPU prefill.");
+        bytes = end - start;
         return (nint)start;
     }
 
-    /// <summary>Releases a span from <see cref="RegisterSpan"/> (after every stream that borrows it is disposed).</summary>
+    /// <summary>Releases a span from <see cref="RegisterSpan(IEnumerable{MoeLayerWeights}, Action{string})"/> (after every stream that borrows it is disposed).</summary>
     internal static void UnregisterSpan(nint start)
     {
         if (start != 0) CudaDriverApi.cuMemHostUnregister(start);
     }
 
-    /// <summary>As <see cref="TryCreate(IReadOnlyList{MoeLayerWeights}, Action{string})"/>; a non-zero <paramref name="preRegistered"/> (from <see cref="RegisterSpan"/>) skips this stream's own registration.</summary>
+    /// <summary>As <see cref="TryCreate(IReadOnlyList{MoeLayerWeights}, Action{string})"/>; a non-zero <paramref name="preRegistered"/> (from <see cref="RegisterSpan(IEnumerable{MoeLayerWeights}, Action{string})"/>) skips this stream's own registration.</summary>
     internal static CudaMoeExpertStream? TryCreate(IReadOnlyList<MoeLayerWeights> layers, Action<string> log, nint preRegistered)
     {
         if (layers.Count == 0) return null;
@@ -222,6 +233,7 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
                 return null;
             }
             s._registered.Add((nint)start);
+            s.RegisteredBytes = end - start;
             CudaDriverApi.cuStreamCreate(out s._copyStream, CudaDriverApi.CU_STREAM_NON_BLOCKING).ThrowOnError();
             for (int i = 0; i < Slots; i++)
             {
