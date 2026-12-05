@@ -410,8 +410,10 @@ public sealed class VulkanQwen4ExpParityTests
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         int priorDepth = VulkanQwen4ExpTransformerModel.PipelinedSplitDepth, priorSplit = VulkanQwen4ExpTransformerModel.SplitAbove;
+        bool priorDefer = VulkanQwen4ExpTransformerModel.PleDeferGather;
         try
         {
+            VulkanQwen4ExpTransformerModel.PleDeferGather = false;
             using var rig = new Q4eRig(Build(variant), spvDir);
             var ids = Ids(T, rig.Config.VocabSize, seed: 41);
             var pos = Enumerable.Range(0, T).ToArray();
@@ -443,11 +445,36 @@ public sealed class VulkanQwen4ExpParityTests
             Same(waited, d1, "pipelined depth 1");
             Same(waited, d3b, "pipelined depth 3, repeat");
             Assert.Contains(waited, x => x != 0f);
+
+            // #2239 split-gap: the PLE gather + projections deferred to the PLE layer (the GPU runs the layers before it meanwhile) must be
+            // bit-identical to the gather-first order, at depth 3 and depth 1, and must have actually run (the fixture's PLE is on layer 1).
+            Assert.Equal(0, rig.Vk.PleDeferredGathers);
+            VulkanQwen4ExpTransformerModel.PleDeferGather = true;
+            long g0 = rig.Vk.PleDeferredGathers;
+            // Every deferred forward follows a forward over DIFFERENT ids, so projections left over in the PLE scratch (a deferred projection
+            // that was skipped, recorded after the host step, or fed a stale gather) cannot reproduce the reference by accident.
+            var other = Ids(T, rig.Config.VocabSize, seed: 43);
+            float[] AfterOther(int depth)
+            {
+                VulkanQwen4ExpTransformerModel.PleDeferGather = false;
+                VulkanQwen4ExpTransformerModel.PipelinedSplitDepth = 0;
+                Q4eRig.Row(rig.Vk.Forward(other, pos, -1), 0);
+                VulkanQwen4ExpTransformerModel.PleDeferGather = true;
+                return Run(depth, 16, out _);
+            }
+            var deferred3 = AfterOther(3);
+            var deferred1 = AfterOther(1);
+            var deferredWaited = AfterOther(0);   // depth 0 (submit-and-wait splits) keeps the gather-first order
+            Assert.Equal(2, rig.Vk.PleDeferredGathers - g0);
+            Same(waited, deferred3, "deferred PLE gather, depth 3");
+            Same(waited, deferred1, "deferred PLE gather, depth 1");
+            Same(waited, deferredWaited, "deferred PLE gather switch with depth 0");
         }
         finally
         {
             VulkanQwen4ExpTransformerModel.PipelinedSplitDepth = priorDepth;
             VulkanQwen4ExpTransformerModel.SplitAbove = priorSplit;
+            VulkanQwen4ExpTransformerModel.PleDeferGather = priorDefer;
         }
     }
 

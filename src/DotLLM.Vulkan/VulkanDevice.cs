@@ -3910,6 +3910,7 @@ public sealed class VulkanDevice : IDisposable
                 pCommandBuffers = (nint)(&cmdBufLocal),
             };
             _device.QueueSubmit(submit, _fence, "vkQueueSubmit SubmitContext");
+            DiagLastSubmitTicks = System.Diagnostics.Stopwatch.GetTimestamp();
 
             nint fenceLocal = _fence;
             WaitForFenceAdaptive(fenceLocal);
@@ -4002,6 +4003,7 @@ public sealed class VulkanDevice : IDisposable
                 pCommandBuffers = (nint)(&cmdBufLocal),
             };
             _device.QueueSubmit(submit, 0, "vkQueueSubmit SplitSubmit");
+            DiagLastSubmitTicks = System.Diagnostics.Stopwatch.GetTimestamp();
 
             if (_cmdBufAlt == 0)
             {
@@ -4046,6 +4048,43 @@ public sealed class VulkanDevice : IDisposable
         /// <summary>Diagnostic (#2239 V4): pipelined split submissions since construction.</summary>
         public long PipelinedSplits { get; private set; }
 
+        /// <summary>Diagnostic (#2239 split-gap): <see cref="System.Diagnostics.Stopwatch"/> ticks right after the most recent <c>vkQueueSubmit</c> returned.</summary>
+        internal long DiagLastSubmitTicks;
+
+        /// <summary>Diagnostic (#2239 split-gap): host ticks spent blocked in <see cref="SplitSubmitPipelined"/> on a full ring, accumulated.</summary>
+        internal long DiagRingWaitTicks;
+
+        /// <summary>
+        /// Diagnostic (#2239 split-gap): GPU-clock / host-clock correlation. Submits one buffer that writes a timestamp into
+        /// <paramref name="queryPool"/>[<paramref name="query"/>] and spins on its fence. Returns the host ticks before the submit and after
+        /// the spin: the GPU stamp lies between them. Must be called outside an open recording (between forwards). Leaves the
+        /// adaptive-wait history untouched.
+        /// </summary>
+        internal unsafe (long Before, long After) SyncTimestamp(nint queryPool, uint query)
+        {
+            _device.ActiveHazards = null;
+            VulkanApi.vkResetCommandBuffer(_cmdBuf, 0).ThrowOnError("vkResetCommandBuffer SyncTimestamp");
+            var begin = new VkCommandBufferBeginInfo { sType = VkStructureType.CommandBufferBeginInfo, flags = VkCommandBufferUsageFlags.OneTimeSubmit };
+            VulkanApi.vkBeginCommandBuffer(_cmdBuf, begin).ThrowOnError("vkBeginCommandBuffer SyncTimestamp");
+            VulkanApi.vkCmdResetQueryPool(_cmdBuf, queryPool, query, 1);
+            VulkanApi.vkCmdWriteTimestamp(_cmdBuf, VkPipelineStageFlags.BottomOfPipe, queryPool, query);
+            VulkanApi.vkEndCommandBuffer(_cmdBuf).ThrowOnError("vkEndCommandBuffer SyncTimestamp");
+            nint cmdBufLocal = _cmdBuf;
+            var submit = new VkSubmitInfo { sType = VkStructureType.SubmitInfo, commandBufferCount = 1, pCommandBuffers = (nint)(&cmdBufLocal) };
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            _device.QueueSubmit(submit, _fence, "vkQueueSubmit SyncTimestamp");
+            while (true)
+            {
+                int s = VulkanApi.vkGetFenceStatus(_device._device, _fence);
+                if (s == 0) break;
+                if (s != 1) s.ThrowOnError("vkGetFenceStatus SyncTimestamp");
+            }
+            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+            nint fenceLocal = _fence;
+            VulkanApi.vkResetFences(_device._device, 1, fenceLocal).ThrowOnError("vkResetFences SyncTimestamp");
+            return (t0, t1);
+        }
+
         /// <summary>
         /// Mid-forward split with no host wait and no per-forward limit (#2239 V4): ends and submits everything recorded so far with a
         /// private fence, then re-opens recording on a free command buffer. At most <paramref name="depth"/> split submissions are in
@@ -4067,14 +4106,19 @@ public sealed class VulkanDevice : IDisposable
                 pCommandBuffers = (nint)(&cmdBufLocal),
             };
             _device.QueueSubmit(submit, fence, "vkQueueSubmit SplitSubmitPipelined");
+            long tSub = System.Diagnostics.Stopwatch.GetTimestamp();
+            DiagLastSubmitTicks = tSub;
             _inflight.Enqueue((_cmdBuf, fence));
             PipelinedSplits++;
 
+            bool waited = false;
             while (_inflight.Count > depth || (_freeCmd.Count == 0 && _inflight.Count >= depth))
             {
                 PipelinedRingWaits++;
+                waited = true;
                 RetireOldest(wait: true);
             }
+            if (waited) DiagRingWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tSub;
             nint next;
             if (_freeCmd.Count > 0) next = _freeCmd.Pop();
             else
