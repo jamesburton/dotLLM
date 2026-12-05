@@ -44,6 +44,17 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
         a = b = 0; inputDim = outputDim = 0; return false;
     }
 
+    private HashSet<int>? _routedExpertLayers;
+
+    /// <summary>True when the adapter has a routed-expert site (<c>mlp.experts.{j}.*</c>) on <paramref name="layer"/> (#2239: such a layer keeps the
+    /// per-expert MoE loop, where each expert's delta is applied; any other layer can take the device-routed decode body).</summary>
+    public bool HasRoutedExpertSites(int layer)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _routedExpertLayers ??= _sites.Keys.Where(k => k.Proj.StartsWith("mlp.experts.", StringComparison.Ordinal)).Select(k => k.Layer).ToHashSet();
+        return _routedExpertLayers.Contains(layer);
+    }
+
     /// <summary>Device bytes <see cref="Stage"/> allocates for <paramref name="adapter"/> (the F16 factors of the included sites), without device work.</summary>
     /// <param name="adapter">The adapter.</param>
     /// <param name="include">Optional site-name filter, as for <see cref="Stage"/>.</param>

@@ -226,15 +226,16 @@ public static unsafe class CudaMoeFfn
             }
         }
 
-        // Device-routed decode (#1182): a resident layer on the fully grouped Q4_1 body builds its pointer arrays from the
-        // device top-k ids, so the host neither waits for the routing nor reads it back.
-        if (lora is null && seqLen == 1 && weights.HostExperts is null && CanRouteOnDevice(weights, kernels, packedQ4Projection))
+        // Device-routed decode (#1182; K-quant / IQ4_XS / Q8_0 down banks since #2239): a resident layer on the fully grouped body builds its pointer
+        // arrays from the device top-k ids, so the host neither waits for the routing nor reads it back.
+        // An adapter with no routed-expert delta on this layer keeps the body (its router delta was applied above, its shared-expert deltas below).
+        if ((lora is null || !lora.TargetsRoutedExperts) && seqLen == 1 && weights.HostExperts is null && CanRouteOnDevice(weights, kernels, packedQ4Projection))
         {
             kernels.LaunchMoeBuildGroupedPtrs(scratch.TopkIdx, scratch.ExpertTable(weights), scratch.GroupedPtrArrays,
                 E, K, scratch.GroupedGateF16, scratch.GroupedUpF16, (long)I * sizeof(ushort), stream);
             LaunchGroupedGateUp(hiddenF32, weights, scratch, kernels, stream, K, hidden, I);
-            LaunchGroupedDownQ4_1(outputF32, scratch, kernels, stream, K, hidden, I);
-            RunSharedExperts(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, packedQ4Projection);
+            LaunchGroupedDown(outputF32, weights, scratch, kernels, stream, K, hidden, I);
+            RunSharedExperts(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, packedQ4Projection, lora);
             Interlocked.Increment(ref s_deviceRoutedCalls);
             return;
         }
@@ -389,9 +390,7 @@ public static unsafe class CudaMoeFfn
         // Fully grouped Q4_1 decode body (#1172): one SwiGLU, one grouped down GEMV and one weighted combine over all
         // K_active experts instead of the per-expert upload / SwiGLU / down / axpy loop (~4 launches + a sync copy per
         // expert). Same math; the combine runs in the loop's expert order.
-        bool groupedDown = useGrouped && weights.DownProjQuantType == QuantizationType.Q4_1
-            && kernels.HasQ4_1Gemm && kernels.HasMoeGroupedDownQ4_1 && (I & 31) == 0
-            && weights.DownExpsBiasF32 == 0 && !weights.UseSwiGluOai && packedQ4Projection is null;
+        bool groupedDown = useGrouped && CanRunGroupedDown(weights, kernels, packedQ4Projection);
 
         if (useGrouped && kActive > 0)
         {
@@ -404,7 +403,7 @@ public static unsafe class CudaMoeFfn
         }
 
         if (groupedDown && kActive > 0)
-            LaunchGroupedDownQ4_1(outputF32, scratch, kernels, stream, kActive, hidden, I);
+            LaunchGroupedDown(outputF32, weights, scratch, kernels, stream, kActive, hidden, I);
 
         for (int e = 0; e < E && !groupedDown; e++)
         {
@@ -621,17 +620,21 @@ public static unsafe class CudaMoeFfn
     }
 
     /// <summary>
-    /// The fully grouped Q4_1 decode tail (#1172): one SwiGLU over the <paramref name="kActive"/> expert rows, one grouped
-    /// down GEMV (pointer slice 4) and one weighted combine (slot slice 5) into <paramref name="outputF32"/>.
+    /// The fully grouped decode tail (#1172; K-quant / IQ4_XS / Q8_0 down banks since #2239): one SwiGLU over the <paramref name="kActive"/> expert
+    /// rows, one grouped down GEMV with one input row per expert (pointer slice 4) and one weighted combine (slot slice 5) into
+    /// <paramref name="outputF32"/>.
     /// </summary>
-    private static void LaunchGroupedDownQ4_1(nint outputF32, CudaMoeScratch scratch, CudaKernels kernels, nint stream,
+    private static void LaunchGroupedDown(nint outputF32, CudaMoeLayerWeights weights, CudaMoeScratch scratch, CudaKernels kernels, nint stream,
         int kActive, int hidden, int I)
     {
         long perArrayBytes = (long)kActive * sizeof(long);
         kernels.LaunchSwiGLUF32(scratch.GateBatch, scratch.UpBatch, scratch.SiluBatch, I, kActive, stream);
-        kernels.LaunchMoeGroupedGemvQ4_1F32PerExpertInput(
-            scratch.SiluBatch, scratch.GroupedPtrArrays + (nint)(4 * perArrayBytes), scratch.DownBatch,
-            hidden, I, kActive, stream);
+        nint downPtrs = scratch.GroupedPtrArrays + (nint)(4 * perArrayBytes);
+        if (weights.DownProjQuantType == QuantizationType.Q4_1)
+            kernels.LaunchMoeGroupedGemvQ4_1F32PerExpertInput(scratch.SiluBatch, downPtrs, scratch.DownBatch, hidden, I, kActive, stream);
+        else
+            kernels.LaunchMoeGroupedGemvWarp(scratch.SiluBatch, xStride: I, downPtrs, scratch.DownBatch, weights.DownProjQuantType,
+                M: hidden, K: I, kActive, stream);
         kernels.LaunchMoeWeightedRowsSum(
             outputF32, scratch.DownBatch, scratch.TopkWeight, scratch.GroupedPtrArrays + (nint)(5 * perArrayBytes),
             kActive, hidden, stream);
@@ -646,7 +649,7 @@ public static unsafe class CudaMoeFfn
     internal static bool DeviceRoutingEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_DEVICE_ROUTING") != "0";
 
     /// <summary>
-    /// True when a decode call can run the fully grouped Q4_1 body with device-built pointer arrays (#1182): the same
+    /// True when a decode call can run the fully grouped body with device-built pointer arrays (#1182): the same
     /// conditions as the host-routed grouped body, plus the pointer-build kernel.
     /// </summary>
     private static bool CanRouteOnDevice(CudaMoeLayerWeights weights, CudaKernels kernels,
@@ -658,9 +661,30 @@ public static unsafe class CudaMoeFfn
             && kernels.HasMoeGroupedGemv(weights.GateProjQuantType) && kernels.HasMoeGroupedGemv(weights.UpProjQuantType)
             && weights.GateProjQuantType == weights.UpProjQuantType
             && weights.GateExpsBiasF32 == 0 && weights.UpExpsBiasF32 == 0
-            && weights.DownProjQuantType == QuantizationType.Q4_1 && kernels.HasQ4_1Gemm && kernels.HasMoeGroupedDownQ4_1
-            && (weights.MoeIntermediateSize & 31) == 0 && weights.DownExpsBiasF32 == 0 && !weights.UseSwiGluOai
-            && packedQ4Projection is null;
+            && CanRunGroupedDown(weights, kernels, packedQ4Projection);
+
+    /// <summary>
+    /// True when the grouped decode tail (<see cref="LaunchGroupedDown"/>) serves this layer's down banks: Q4_1 (#1172), or a type the warp grouped
+    /// GEMV reads (Q4_K / Q5_K / Q6_K / IQ4_XS / Q8_0, #2239) with every expert bank 16-byte aligned (the kernel's vector loads).
+    /// </summary>
+    private static bool CanRunGroupedDown(CudaMoeLayerWeights weights, CudaKernels kernels,
+        Action<nint, nint, nint, int, int, int, nint>? packedQ4Projection)
+    {
+        if (weights.DownExpsBiasF32 != 0 || weights.UseSwiGluOai || packedQ4Projection is not null) return false;
+        int I = weights.MoeIntermediateSize;
+        if (weights.DownProjQuantType == QuantizationType.Q4_1)
+            return kernels.HasQ4_1Gemm && kernels.HasMoeGroupedDownQ4_1 && (I & 31) == 0;
+        return (I & 255) == 0 && kernels.HasMoeGroupedGemvWarp(weights.DownProjQuantType)
+            && kernels.HasMoeWeightedRowsSum && WarpAligned(weights.DownProj);
+    }
+
+    /// <summary>The warp grouped GEMV loads 8 bytes at a time from Q4_K / Q5_K / IQ4_XS blocks, so every expert's bank must start 16-byte aligned.</summary>
+    private static bool WarpAligned(ReadOnlySpan<nint> experts)
+    {
+        foreach (nint p in experts)
+            if ((p & 15) != 0) return false;
+        return true;
+    }
 
     /// <summary>
     /// Whether a single-token call of this layer can be captured into a CUDA graph (#1210): a resident layer must take the
@@ -1382,6 +1406,12 @@ public static unsafe class CudaMoeFfn
         LaunchGroupedGateUp(hiddenF32, weights, scratch, kernels, stream, kActive, hidden, I);
     }
 
+    /// <summary>True when the grouped gate / up projections take the warp-per-row F32 kernels (#2239) instead of the F16 grouped kernels.</summary>
+    private static bool UseWarpGateUp(CudaMoeLayerWeights weights, CudaKernels kernels)
+        => (weights.HiddenSize & 255) == 0
+            && kernels.HasMoeGroupedGemvWarp(weights.GateProjQuantType) && kernels.HasMoeGroupedGemvWarp(weights.UpProjQuantType)
+            && WarpAligned(weights.GateProj) && WarpAligned(weights.UpProj);
+
     /// <summary>
     /// The launches of the grouped decode gate / up projections over the pointer arrays in
     /// <see cref="CudaMoeScratch.GroupedPtrArrays"/> (built on the host by <see cref="DispatchGroupedGateUp"/>, or on the
@@ -1391,6 +1421,18 @@ public static unsafe class CudaMoeFfn
     private static void LaunchGroupedGateUp(nint hiddenF32, CudaMoeLayerWeights weights, CudaMoeScratch scratch,
         CudaKernels kernels, nint stream, int kActive, int hidden, int I)
     {
+        // Warp-per-row body (#2239): reads the F32 hidden row and writes the F32 [kActive, I] batches directly (no F16 round trip of the input or
+        // the outputs, no conversion launches).
+        if (UseWarpGateUp(weights, kernels))
+        {
+            long slice = (long)kActive * sizeof(long);
+            kernels.LaunchMoeGroupedGemvWarp(hiddenF32, 0, scratch.GroupedPtrArrays, scratch.GateBatch, weights.GateProjQuantType,
+                M: I, K: hidden, kActive, stream);
+            kernels.LaunchMoeGroupedGemvWarp(hiddenF32, 0, scratch.GroupedPtrArrays + (nint)(2 * slice), scratch.UpBatch, weights.UpProjQuantType,
+                M: I, K: hidden, kActive, stream);
+            return;
+        }
+
         // Convert the shared input hidden vector F32→F16 once.
         kernels.LaunchConvertF32ToF16(hiddenF32, scratch.GemvInputF16, hidden, stream);
 

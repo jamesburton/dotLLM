@@ -149,6 +149,53 @@ internal static class Qwen4ExpRandomGguf
     }
 
     /// <summary>
+    /// Q6_K (ggml block_q6_K: ql[128], qh[64], int8 scales[16], fp16 d) of <paramref name="x"/>: one int8 scale per 16 elements against one fp16 d per
+    /// super-block, 6-bit values q - 32. Element <c>half * 128 + quarter * 32 + l</c> lives in ql[half * 64 + (quarter &amp; 1) * 32 + l] (nibble quarter &gt;&gt; 1),
+    /// qh[half * 32 + l] bits 2 * quarter, scale scales[half * 8 + l / 16 + 2 * quarter] (dequantize_row_q6_K). Not ggml's rounding search: the fixtures only
+    /// need valid blocks that both the CPU oracle and the device decode (#2239).
+    /// </summary>
+    internal static byte[] EncodeQ6K(float[] x)
+    {
+        const int BlockBytes = 210;
+        int nb = x.Length / 256;
+        var outp = new byte[nb * BlockBytes];
+        var groupScale = new float[16];
+        for (int b = 0; b < nb; b++)
+        {
+            var blk = x.AsSpan(b * 256, 256);
+            Array.Clear(groupScale);
+            for (int e = 0; e < 256; e++)
+            {
+                int half = e >> 7, quarter = (e >> 5) & 3, l = e & 31;
+                int g = half * 8 + (l >> 4) + 2 * quarter;
+                groupScale[g] = MathF.Max(groupScale[g], MathF.Abs(blk[e]) / 31f);
+            }
+            float maxScale = 0;
+            foreach (float v in groupScale) maxScale = MathF.Max(maxScale, v);
+            Half dh = (Half)(maxScale / 127f);
+            float d = (float)dh;
+            var o = outp.AsSpan(b * BlockBytes, BlockBytes);
+            var sc = new sbyte[16];
+            for (int g = 0; g < 16; g++)
+            {
+                sc[g] = (sbyte)(d > 0 ? Math.Clamp((int)MathF.Round(groupScale[g] / d), -128, 127) : 0);
+                o[192 + g] = (byte)sc[g];
+            }
+            BitConverter.TryWriteBytes(o[208..210], dh);
+            for (int e = 0; e < 256; e++)
+            {
+                int half = e >> 7, quarter = (e >> 5) & 3, l = e & 31;
+                float step = d * sc[half * 8 + (l >> 4) + 2 * quarter];
+                int q = (step != 0 ? Math.Clamp((int)MathF.Round(blk[e] / step), -32, 31) : 0) + 32;
+                int qlIdx = half * 64 + (quarter & 1) * 32 + l, qhIdx = 128 + half * 32 + l;
+                if ((quarter >> 1) == 0) o[qlIdx] = (byte)((o[qlIdx] & 0xF0) | (q & 0xF)); else o[qlIdx] = (byte)((o[qlIdx] & 0x0F) | ((q & 0xF) << 4));
+                o[qhIdx] |= (byte)(((q >> 4) & 3) << (2 * quarter));
+            }
+        }
+        return outp;
+    }
+
+    /// <summary>
     /// A STANDALONE MTP-head file (#820) for the same geometry: only <c>blk.{Layers}.*</c> (a QSA + MoE block with its gated-residual modules)
     /// and the <c>nextn.*</c> tensors, like the released <c>mtp-*.gguf</c>. Pair it with <see cref="Build"/> of the same geometry as the trunk.
     /// </summary>
@@ -254,6 +301,7 @@ internal static class Qwen4ExpRandomGguf
                     BitConverter.TryWriteBytes(bytes.AsSpan(2 * i), (Half)data[i]);
             }
             else if (qt == QuantizationType.Q5_K) bytes = EncodeQ5K(data);
+            else if (qt == QuantizationType.Q6_K) bytes = EncodeQ6K(data);
             else if (IsRandomIq(qt))
                 bytes = EncodeRandomIq(data, dims[0], qt);
             else bytes = Quantize.FromFloat32(data, data.Length, qt);

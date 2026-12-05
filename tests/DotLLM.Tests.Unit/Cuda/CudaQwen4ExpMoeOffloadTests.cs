@@ -22,7 +22,8 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
 
     public static IEnumerable<object[]> Cases()
     {
-        foreach (int variant in new[] { 4, CudaQwen4ExpParityTests.RealMixVariant })   // kq256-kquant (Q4_K banks) and the UD-Q4_K_M mix
+        // kq256-kquant (Q4_K banks), the UD-Q4_K_M mix, and its Q5_K / Q6_K expert layout (#2239: 2 CPU layers + 2 resident layers on the device-routed decode body)
+        foreach (int variant in new[] { 4, CudaQwen4ExpParityTests.RealMixVariant, CudaQwen4ExpParityTests.RealMixQ5KQ6KVariant })
             foreach (int cpuLayers in new[] { 2, MoeOffloadOptions.AllLayers })
                 foreach (bool stream in new[] { true, false })
                     yield return [variant, cpuLayers, stream];

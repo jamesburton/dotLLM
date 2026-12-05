@@ -243,6 +243,10 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         return _weights.Scale != 0f && _weights.TryGet(layer, proj, out _, out _, out _, out _);
     }
 
+    /// <summary>True when the adapter adds a routed-expert delta (<c>mlp.experts.{j}.*</c>, non-zero scale) on <see cref="Layer"/>: that layer's MoE must run the
+    /// per-expert loop (#2239). Other layers keep the device-routed decode body; their router / shared-expert sites are applied there as well.</summary>
+    public bool TargetsRoutedExperts => _weights.Scale != 0f && _weights.HasRoutedExpertSites(Layer);
+
     /// <summary>Admits and sizes the stage-1 tmp for sites of up to <paramref name="rows"/> rows before a forward starts, so no admission or allocation happens between launches.</summary>
     /// <param name="rows">The forward's token count (no site of it runs more rows).</param>
     public void ReserveTmp(int rows)

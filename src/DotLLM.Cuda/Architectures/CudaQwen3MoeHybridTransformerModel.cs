@@ -2858,7 +2858,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         long hiddenBytes = (long)seqLen * hiddenSize * sizeof(float);
 
         bool cpuExperts = IsCpuMoeLayer(lw);
-        var weights = BuildRoutedMoeLayerWeights(lw.Moe, hiddenSize, cpuExperts ? lw.MoeHost : null);
+        // One bundle per layer for the model's lifetime (#2239): the device-routed decode body keys its device expert-pointer table on the bundle, so a
+        // fresh one per call would upload (and leak) a new table every layer of every token.
+        if (!_routedMoeWeights.TryGetValue(lw.Moe.GateRouterDevice, out var weights))
+            _routedMoeWeights[lw.Moe.GateRouterDevice] = weights = BuildRoutedMoeLayerWeights(lw.Moe, hiddenSize, cpuExperts ? lw.MoeHost : null);
         if (cpuExperts)
         {
             // #2184: the routed experts of this layer live in the mmap'd GGUF and run on the CPU leg (the router stays on the device).
@@ -2904,6 +2907,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// Shared experts are intentionally omitted (NumSharedExperts=0); the caller runs
     /// them via the F32 helper below.
     /// </summary>
+    private readonly Dictionary<nint, CudaMoeLayerWeights> _routedMoeWeights = [];
+
     private CudaMoeLayerWeights BuildRoutedMoeLayerWeights(in DeviceMoe moe, int hiddenSize, MoeLayerWeights? hostExperts = null)
     {
         int E = moe.NumExperts;

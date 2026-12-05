@@ -497,6 +497,15 @@ public sealed unsafe partial class CudaKernels : IDisposable
     private readonly nint _moeGroupedGemvIQ4_NLFunc;
     private readonly nint _moeGroupedGemvIQ4_XSFunc;
 
+    // Warp-per-row MoE grouped decode GEMV on F32 activations (moe_grouped_gemv_warp.cu, #2239): the K-quant / IQ4_XS / Q8_0
+    // routed gate / up (shared input) and down (per-expert input) projections of the device-routed decode body. Optional module.
+    private readonly CudaModule? _moeGroupedGemvWarpModule;
+    private readonly nint _moeGroupedGemvWarpQ4_KFunc;
+    private readonly nint _moeGroupedGemvWarpQ5_KFunc;
+    private readonly nint _moeGroupedGemvWarpQ6_KFunc;
+    private readonly nint _moeGroupedGemvWarpIQ4_XSFunc;
+    private readonly nint _moeGroupedGemvWarpQ8_0Func;
+
     // ── Qwen3MoeHybrid recurrence-path kernels (F32) ─────────────────────────
     // Optional kernels backing the Gated DeltaNet (GDN) recurrence and the post-
     // attention sigmoid-gate used by Qwen3MoeHybrid models. Each is a numerically
@@ -1412,6 +1421,17 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _moeGroupedGemvQ8_0Func = _moeGroupedGemvModule.TryGetFunction("moe_grouped_gemv_q8_0_f16");
             _moeGroupedGemvIQ4_NLFunc = _moeGroupedGemvModule.TryGetFunction("moe_grouped_gemv_iq4_nl_f16");
             _moeGroupedGemvIQ4_XSFunc = _moeGroupedGemvModule.TryGetFunction("moe_grouped_gemv_iq4_xs_f16");
+        }
+
+        string moeGroupedGemvWarpPath = Path.Combine(ptxDir, "moe_grouped_gemv_warp.ptx");
+        if (File.Exists(moeGroupedGemvWarpPath))
+        {
+            _moeGroupedGemvWarpModule = CudaModule.LoadFromFile(moeGroupedGemvWarpPath);
+            _moeGroupedGemvWarpQ4_KFunc = _moeGroupedGemvWarpModule.TryGetFunction("moe_grouped_gemv_q4_k_f32w");
+            _moeGroupedGemvWarpQ5_KFunc = _moeGroupedGemvWarpModule.TryGetFunction("moe_grouped_gemv_q5_k_f32w");
+            _moeGroupedGemvWarpQ6_KFunc = _moeGroupedGemvWarpModule.TryGetFunction("moe_grouped_gemv_q6_k_f32w");
+            _moeGroupedGemvWarpIQ4_XSFunc = _moeGroupedGemvWarpModule.TryGetFunction("moe_grouped_gemv_iq4_xs_f32w");
+            _moeGroupedGemvWarpQ8_0Func = _moeGroupedGemvWarpModule.TryGetFunction("moe_grouped_gemv_q8_0_f32w");
         }
 
         string q4_1Path = Path.Combine(ptxDir, "q4_1_gemv.ptx");
@@ -6456,6 +6476,59 @@ public sealed unsafe partial class CudaKernels : IDisposable
             BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
+    /// <summary>Off switch of the warp-per-row grouped decode GEMV (<c>DOTLLM_CUDA_MOE_WARP_GEMV=0</c>, #2239): restores the F16 grouped kernels,
+    /// the per-expert down loop for non-Q4_1 banks and the Q4_1-only device-routed body (the A/B reference).</summary>
+    public static bool DisableMoeGroupedGemvWarp { get; set; } =
+        Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_WARP_GEMV") == "0";
+
+    private nint MoeGroupedGemvWarpFunc(QuantizationType qt) => qt switch
+    {
+        QuantizationType.Q4_K => _moeGroupedGemvWarpQ4_KFunc,
+        QuantizationType.Q5_K => _moeGroupedGemvWarpQ5_KFunc,
+        QuantizationType.Q6_K => _moeGroupedGemvWarpQ6_KFunc,
+        QuantizationType.IQ4_XS => _moeGroupedGemvWarpIQ4_XSFunc,
+        QuantizationType.Q8_0 => _moeGroupedGemvWarpQ8_0Func,
+        _ => 0,
+    };
+
+    /// <summary>True when the warp-per-row F32 grouped decode GEMV (<see cref="LaunchMoeGroupedGemvWarp"/>, #2239) is loaded and enabled for
+    /// <paramref name="qt"/> (Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0).</summary>
+    public bool HasMoeGroupedGemvWarp(QuantizationType qt)
+        => !DisableMoeGroupedGemvWarp && !DisableMoeGroupedGemv && !DisableQuantizedGemv && MoeGroupedGemvWarpFunc(qt) != 0;
+
+    /// <summary>
+    /// MoE grouped decode GEMV, one warp per output row, F32 in / out (#2239): <c>y[e, m] = W_e[m, :] @ x[e * xStride .. + K]</c> for the
+    /// <paramref name="kActive"/> experts in one launch. <paramref name="xStride"/> 0 = one shared input row (gate / up), <paramref name="K"/> = one
+    /// row per expert (down). The weights are read in place (no dequant scratch).
+    /// </summary>
+    /// <param name="xF32">F32 input row(s).</param>
+    /// <param name="xStride">Elements between expert input rows (0 or <paramref name="K"/>).</param>
+    /// <param name="weightPtrsDevice">Device array of <paramref name="kActive"/> int64 weight pointers (<c>[M, K]</c> raw blocks each, 16-byte aligned).</param>
+    /// <param name="yF32">Contiguous F32 outputs <c>[kActive, M]</c>.</param>
+    /// <param name="qt">Weight type (see <see cref="HasMoeGroupedGemvWarp"/>).</param>
+    /// <param name="M">Output rows per expert.</param>
+    /// <param name="K">Input width, a multiple of 256.</param>
+    /// <param name="kActive">Active experts.</param>
+    /// <param name="stream">CUDA stream.</param>
+    public void LaunchMoeGroupedGemvWarp(nint xF32, long xStride, nint weightPtrsDevice, nint yF32, QuantizationType qt,
+        int M, int K, int kActive, nint stream)
+    {
+        if (kActive <= 0 || M <= 0) return;
+        if (K <= 0 || (K & 255) != 0)
+            throw new ArgumentException($"K must be a positive multiple of 256 (got {K}).", nameof(K));
+        nint func = MoeGroupedGemvWarpFunc(qt);
+        if (func == 0)
+            throw new NotSupportedException($"Warp grouped MoE GEMV not available for {qt}. Compile native/kernels/moe_grouped_gemv_warp.cu to PTX.");
+        nint xArg = xF32, wArg = weightPtrsDevice, yArg = yF32;
+        long sArg = xStride;
+        int mArg = M, kArg = K, kaArg = kActive;
+        void** args = stackalloc void*[] { &xArg, &sArg, &wArg, &yArg, &mArg, &kArg, &kaArg };
+        CudaDriverApi.cuLaunchKernel(func, (uint)((M + 7) / 8), (uint)kActive, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>True when <see cref="LaunchMoeWeightedRowsSum"/> (the grouped decode combine) is loaded.</summary>
+    public bool HasMoeWeightedRowsSum => _moeWeightedRowsSumF32Func != 0;
+
     /// <summary>True when <see cref="LaunchMoeCombineBucketedF32"/> is loaded (the multi-token bucketed expert body, #1202).</summary>
     public bool HasMoeCombineBucketed => _moeCombineBucketedF32Func != 0 && _moeGatherTokenRowsF32Func != 0;
 
@@ -9291,6 +9364,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
         _mlaHelpersModule?.Dispose();
         _moeFfnModule?.Dispose();
         _moeGroupedGemvModule?.Dispose();
+        _moeGroupedGemvWarpModule?.Dispose();
         _q4_1Module?.Dispose();
         _attentionMlaLatentModule?.Dispose();
         // GDN/conv1d modules: _l2NormHeadsF32Module aliases _gdnScanF32Module

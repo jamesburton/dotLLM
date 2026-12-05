@@ -124,22 +124,39 @@ public sealed class CudaQwen4ExpParityTests
         // The released UD-Q4_K_M mix (#2184 prep): Q8_0 gated-residual down / up / inject and projections, IQ4_XS gate+up and Q5_K down experts, Q5_K
         // embedding (the row-dequant lookup path), BF16 indexer. Q8_0 HC weights run the Q8_0 decode path on F16 scratch.
         ["ud-q4km-mix", RealMixVariant],
+        // The 35B's GPU-resident layers under auto placement (#2239): Q4_K gate+up / Q5_K down (layers 27-31) and Q5_K gate+up / Q6_K down (32-39).
+        ["ud-q4k-q5k-experts", RealMixQ4KQ5KVariant],
+        ["ud-q5k-q6k-experts", RealMixQ5KQ6KVariant],
     ];
 
     /// <summary>Fixture id (outside the Vulkan suite's table) of the released UD-Q4_K_M weight mix.</summary>
     internal const int RealMixVariant = 100;
 
+    /// <summary>The UD-Q4_K_M mix with Q4_K gate+up and Q5_K down experts (the 35B's layers 27-31).</summary>
+    internal const int RealMixQ4KQ5KVariant = 101;
+
+    /// <summary>The UD-Q4_K_M mix with Q5_K gate+up and Q6_K down experts (the 35B's layers 32-39).</summary>
+    internal const int RealMixQ5KQ6KVariant = 102;
+
     /// <summary>The Vulkan suite's fixtures plus <see cref="RealMixVariant"/>.</summary>
-    internal static byte[] Build(int variant) => variant == RealMixVariant
-        ? Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.KQuant256 with { MoeInter = 512 }, new Q4eQuant
+    internal static byte[] Build(int variant) => variant switch
+    {
+        RealMixVariant => RealMix(QuantizationType.IQ4_XS, QuantizationType.Q5_K),
+        RealMixQ4KQ5KVariant => RealMix(QuantizationType.Q4_K, QuantizationType.Q5_K),
+        RealMixQ5KQ6KVariant => RealMix(QuantizationType.Q5_K, QuantizationType.Q6_K),
+        _ => VulkanQwen4ExpParityTests.Build(variant),
+    };
+
+    private static byte[] RealMix(QuantizationType gateUp, QuantizationType down)
+        => Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.KQuant256 with { MoeInter = 512 }, new Q4eQuant
         {
-            ExpertGateUp = QuantizationType.IQ4_XS, ExpertDown = QuantizationType.Q5_K, Proj = QuantizationType.Q8_0,
+            ExpertGateUp = gateUp, ExpertDown = down, Proj = QuantizationType.Q8_0,
             HcDown = QuantizationType.Q8_0, HcUp = QuantizationType.Q8_0, Embed = QuantizationType.Q5_K,
             Table = QuantizationType.F16, Indexer = QuantizationType.BF16,
-        })
-        : VulkanQwen4ExpParityTests.Build(variant);
+        });
 
-    private static bool IsQuantised(int variant) => variant == RealMixVariant || VulkanQwen4ExpParityTests.IsQuantised(variant);
+    internal static bool IsQuantised(int variant) => variant is RealMixVariant or RealMixQ4KQ5KVariant or RealMixQ5KQ6KVariant
+        || VulkanQwen4ExpParityTests.IsQuantised(variant);
 
     private static (double RelL2, double Kl) Worst(Q4eCudaRig rig, ITensor cpu, ITensor cuda, int rows)
     {
