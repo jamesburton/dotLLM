@@ -625,13 +625,13 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
     }
 
     /// <summary>
-    /// #2239 V3b: qwen4exp uploads Q8_0 shared experts packed (read in place by the Q8_0 MMVQ / multi-column GEMVs, #987) instead of widening them to F16
-    /// (a precision rule 2 expansion: 2x the bytes). Measured on Qwen4-35B-A3B UD-Q4_K_M (Strix Halo, same session, separate processes): 3-row verify forward
-    /// 34.9-35.3 -> 33.2-33.7 ms (the 2..8-row shared chain now rides the routed epochs, #1452), pp512 986 -> 957-976 ms, 1-row decode 23.6-23.9 -> 23.7-24.3 ms
-    /// (within the box's drift), shared-expert bytes halved. The old "prefill -4..5 %" reason for keeping F16 did not reproduce. <c>DOTLLM_VK_MOE_SHARED_PACKED=0</c>
-    /// restores the F16 upload.
+    /// Default for the packed Q8_0 shared-expert upload on qwen4exp (#987; <c>DOTLLM_VK_MOE_SHARED_PACKED</c> overrides). Still false: the shared experts
+    /// are widened to F16 (a precision rule 2 expansion). #2239 V3b measured packed on Qwen4-35B-A3B UD-Q4_K_M (Strix Halo, same session, separate
+    /// processes): 3-row verify forward 34.9-35.3 -> 33.2-33.7 ms (the 2..8-row shared chain rides the routed epochs, #1452), pp512 986 -> 957-976 ms,
+    /// 1-row decode 23.6-23.9 -> 23.7-24.3 ms (drift band), half the shared bytes; the old "prefill -4..5 %" did not reproduce. Flipping it needs the
+    /// qwen4exp GPU suite run against packed fixtures and sign-off (proposed in the V3b PR).
     /// </summary>
-    internal const bool SharedPackedDefault = true;
+    internal const bool SharedPackedDefault = false;
 
     /// <summary>
     /// Re-quantises a packed routed-expert bank <c>[experts, m, k]</c> row by row (dequantise to F32, quantise to <paramref name="dst"/>) into a new
