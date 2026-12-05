@@ -51,9 +51,15 @@ public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
     /// <summary>KL against the llama.cpp CPU oracle with <paramref name="nCpuMoe"/> layers' experts on the CPU (-1 = auto).</summary>
     [SkippableTheory]
     [InlineData(-1)]
+    public void Cuda_Kl_VsLlamaCppCpu(int nCpuMoe) => KlVsOracle(nCpuMoe);
+
+    /// <summary>The same KL with a forced split: 24 layers (the plan's auto choice is 23) and every layer on the CPU (<c>--cpu-moe</c>).</summary>
+    [SkippableTheory]
     [InlineData(24)]
     [InlineData(40)]
-    public void Cuda_Kl_VsLlamaCppCpu(int nCpuMoe)
+    public void Cuda_Kl_VsLlamaCppCpu_ForcedSplit(int nCpuMoe) => KlVsOracle(nCpuMoe);
+
+    private void KlVsOracle(int nCpuMoe)
     {
         SkipUnlessReady("wiki-c256.kld", out string ptx);
         using var gguf = GgufFile.Open(FindGguf()!);
