@@ -181,6 +181,66 @@ public sealed class CudaNemotronHMoeOffloadTests : IDisposable
         }
     }
 
+    [SkippableFact]
+    public void SpillProbe_SpilledCacheBandwidth_IsStillRefused_AndFarBelowFreeVramIsSkipped()
+    {
+        Skip.IfNot(CudaNemotronMoeTestSupport.IsCudaAvailable(), "No CUDA GPU available");
+        string? ptxDir = CudaNemotronMoeTestSupport.FindPtxDir();
+        Skip.If(ptxDir is null, "PTX files not found");
+        string path = CudaNemotronHMoeParityTests.WriteFixture(_scratch, latent: true, zeroBias: false, f32Banks: false);
+        using var gguf = GgufFile.Open(path);
+        var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        var options = new MoeOffloadOptions { Mode = MoeOffloadMode.On, Cold = MoeColdMode.Copy, CacheMib = 1, Log = _output.WriteLine };
+
+        // Cold-GPU case (#2235): a 1 MiB cache on a near-empty card is not probed at all, and says so.
+        var log = new List<string>();
+        int runsBefore = Volatile.Read(ref CudaNemotronHTransformerModel.MoeSpillProbeRunCount);
+        var (ok, _) = CudaModelLoader.CreateFromGguf(gguf, config, deviceId: 0, ptxDir,
+            new MoeOffloadOptions { Mode = MoeOffloadMode.On, Cold = MoeColdMode.Copy, CacheMib = 1, Log = log.Add });
+        ok.Dispose();
+        Skip.IfNot(log.Any(l => l.Contains("spill probe skipped", StringComparison.Ordinal)),
+            "Not enough free VRAM on this card for the skip rule (needs 4x the cache and arena free)");
+        Assert.Equal(runsBefore, Volatile.Read(ref CudaNemotronHTransformerModel.MoeSpillProbeRunCount));
+
+        // Real-spill case: a spilled cache bandwidth (0.1 GB/s on every round) is still refused, with the probe actually run.
+        CudaNemotronHTransformerModel.MoeSpillProbeCacheBandwidthOverride = static () => 0.1e9;
+        try
+        {
+            var ex = Assert.Throws<InvalidOperationException>(() =>
+                CudaModelLoader.CreateFromGguf(gguf, config, deviceId: 0, ptxDir, options));
+            Assert.Contains("spill probe", ex.Message, StringComparison.Ordinal);
+            Assert.True(Volatile.Read(ref CudaNemotronHTransformerModel.MoeSpillProbeRunCount) > runsBefore);
+
+            // A resident-looking value (far above the reference) loads.
+            CudaNemotronHTransformerModel.MoeSpillProbeCacheBandwidthOverride = static () => 1e12;
+            var (resident, _) = CudaModelLoader.CreateFromGguf(gguf, config, deviceId: 0, ptxDir, options);
+            resident.Dispose();
+        }
+        finally { CudaNemotronHTransformerModel.MoeSpillProbeCacheBandwidthOverride = null; }
+    }
+
+    [SkippableFact]
+    public void SpillProbe_ForcedWithRealTimings_DoesNotRefuseASmallResidentCache()
+    {
+        Skip.IfNot(CudaNemotronMoeTestSupport.IsCudaAvailable(), "No CUDA GPU available");
+        string? ptxDir = CudaNemotronMoeTestSupport.FindPtxDir();
+        Skip.If(ptxDir is null, "PTX files not found");
+        string path = CudaNemotronHMoeParityTests.WriteFixture(_scratch, latent: true, zeroBias: false, f32Banks: false);
+        using var gguf = GgufFile.Open(path);
+        var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        int runsBefore = Volatile.Read(ref CudaNemotronHTransformerModel.MoeSpillProbeRunCount);
+        CudaNemotronHTransformerModel.MoeSpillProbeForceRun = true;
+        try
+        {
+            // Real timings, no bandwidth override: a healthy 1 MiB cache must pass the measured probe (it must not refuse).
+            var (model, _) = CudaModelLoader.CreateFromGguf(gguf, config, deviceId: 0, ptxDir,
+                new MoeOffloadOptions { Mode = MoeOffloadMode.On, Cold = MoeColdMode.Copy, CacheMib = 1, Log = _output.WriteLine });
+            model.Dispose();
+            Assert.True(Volatile.Read(ref CudaNemotronHTransformerModel.MoeSpillProbeRunCount) > runsBefore, "the probe did not run");
+        }
+        finally { CudaNemotronHTransformerModel.MoeSpillProbeForceRun = false; }
+    }
+
     /// <summary>The cache counters and shape after a run (read before the model is disposed).</summary>
     private sealed record CacheCounters(long Hits, long Misses, long Evictions, long Insertions, long Bypasses,
         int[] ExpertsPerLayer, int[] PoolOfLayer, int[] SlotsPerPool);

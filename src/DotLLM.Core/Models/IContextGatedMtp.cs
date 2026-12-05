@@ -13,4 +13,10 @@ public interface IContextGatedMtp
     /// </summary>
     /// <param name="contextTokens">Prompt tokens plus the generation budget.</param>
     bool PrepareMtpFor(int contextTokens);
+
+    /// <summary>
+    /// True when a drafter is attached or configured to attach on demand. <see cref="IModel.SupportsMtp"/> is false until <see cref="PrepareMtpFor"/> attaches it, so the engine
+    /// uses this to name speculation it is about to skip (an adapter request on a model whose verify forwards do not claim the adapter, #2143) instead of skipping it silently.
+    /// </summary>
+    bool HasMtpDrafter => false;
 }

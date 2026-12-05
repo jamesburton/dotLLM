@@ -251,14 +251,14 @@ public sealed unsafe class PleRowPrefetcher : IDisposable
     /// Collects <paramref name="req"/> (if any), then gathers and dequantises <paramref name="rows"/> into <paramref name="dest"/>.
     /// Bit-identical to <see cref="Qwen4ExpPle.GatherRows"/> over the same table.
     /// </summary>
-    public void Gather(Request? req, ReadOnlySpan<long> rows, Span<float> dest)
+    public void Gather(Request? req, ReadOnlySpan<long> rows, Span<float> dest, DotLLM.Cpu.Threading.ComputeThreadPool? pool = null)
     {
         Collect(req);
         long t0 = Stopwatch.GetTimestamp();
         long f0 = _opt.CollectFaults ? ProcessFaults.Current() : 0;
         if (_cache is null)
         {
-            Qwen4ExpPle.GatherRows((nint)_table, _qt, _tableRows, _rowDim, rows, dest, _fp8Scale);
+            Qwen4ExpPle.GatherRowsParallel(pool, (nint)_table, _qt, _tableRows, _rowDim, rows, dest, _fp8Scale);
             Interlocked.Add(ref _misses, rows.Length);
             Interlocked.Add(ref PleTelemetry.CacheMisses, rows.Length);
         }

@@ -671,6 +671,9 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
     private object? _loraOwner;
     private bool _loraOwnerSet;
 
+    /// <summary>The owner this cache records (for a check that must not bind, e.g. a batch admitted before any request runs).</summary>
+    internal (bool Bound, object? Owner) LoraOwnerState => (_loraOwnerSet, _loraOwner);
+
     /// <summary>
     /// Binds this cache to the adapter (null = base) of the forward that is about to run. Continuing (<paramref name="continuing"/>: position &gt; 0) a non-empty cache that
     /// another owner wrote is refused; a forward at position 0 rebinds.

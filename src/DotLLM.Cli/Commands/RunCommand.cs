@@ -1122,9 +1122,10 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 if (draft is not null && !settings.Json)
                     AnsiConsole.MarkupLine($"[dim]Speculative decoding: K={settings.SpeculativeK}, draft={System.IO.Path.GetFileName(draftPath)} on {draft.Device}[/]");
 
-                if (loraSpecs.Length > 0)
+                // #2143: the verify forwards carry the adapter on a model that claims it; elsewhere the draft is ignored for an adapter request.
+                if (loraSpecs.Length > 0 && draft is not null && DotLLM.Engine.SpeculationSupport.AdapterBlocker(model) is { } specLoraBlocker)
                 {
-                    const string specLoraWarning = "WARNING: --lora turns draft-model speculation off: the speculative forwards do not apply the adapter.";
+                    string specLoraWarning = $"WARNING: --lora turns draft-model speculation off on this model: {specLoraBlocker}.";
                     if (settings.Json) Console.Error.WriteLine(specLoraWarning);
                     else AnsiConsole.MarkupLine($"[yellow]{Markup.Escape(specLoraWarning)}[/]");
                 }

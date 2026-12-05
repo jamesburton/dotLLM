@@ -3,6 +3,7 @@ using System.Numerics.Tensors;
 using System.Runtime.CompilerServices;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Cpu.Kernels;
@@ -629,6 +630,15 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         // previous prompt's conv history and SSM state first. A caller-threaded state (_activeSsm) is never touched.
         if (kvCache is null && _activeSsm is null && positions[0] == 0)
             ResetSequenceState();
+        // #2143: the SSM / conv state and the cached K/V are functions of the adapter that wrote them; never continue them under another (or the base model).
+        {
+            var bound = _activeSsm ?? _ssmCache;
+            if (NemotronHLora.BindOwners(kvCache is null ? null : new NemotronHLora.KvOwnerView(kvCache, kvCache.CurrentLength), bound, _lora, positions[0] > 0, LoraOwnerMutant))
+            {
+                bound.Reset();   // another owner's stale history at position 0: a new sequence
+                NemotronHLora.RebindState(bound, _lora);
+            }
+        }
         int vocabSize = Config.VocabSize;
         bool lastOnly = lastTokenLogitsOnly && seqLen > 1;
         var result = UnmanagedTensor.Allocate(new TensorShape(lastOnly ? 1 : seqLen, vocabSize), DType.Float32, deviceId);
@@ -700,6 +710,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         for (int layer = 0; layer < _layers.Length; layer++)
         {
             var lw = _layers[layer];
+            _loraLayer = layer;
             if (taps is not null) CaptureDFlashTaps(taps, layer, hidden, seqLen, tapRow0);
 
             // Save residual snapshot and pre-norm into normOut (shared by all three sub-layers).
@@ -783,12 +794,14 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         => ForwardWithSsm(tokenIds, positions, deviceId, kvCache, ssmState, lastTokenLogitsOnly: false);
 
     private ITensor ForwardWithSsm(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
-                                   int deviceId, IKvCache? kvCache, ISsmState? ssmState, bool lastTokenLogitsOnly)
+                                   int deviceId, IKvCache? kvCache, ISsmState? ssmState, bool lastTokenLogitsOnly, ILoraAdapter? adapter = null)
     {
         SsmStateCache? prev = _activeSsm;
         _activeSsm = ResolveSsm(ssmState);
+        ILoraAdapter? prevLora = _lora;
+        if (adapter is not null) BeginLora(adapter);
         try { return ForwardWithTaps(tokenIds, positions, deviceId, kvCache, taps: null, lastTokenLogitsOnly); }
-        finally { _activeSsm = prev; }
+        finally { _activeSsm = prev; _lora = prevLora; }
     }
 
     private SsmStateCache? ResolveSsm(ISsmState? ssmState)
@@ -829,18 +842,23 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
     /// each request's per-seq <see cref="SequenceForwardRequest.SsmState"/> through a per-sequence
     /// <c>Forward</c> (no cross-sequence fusion — same as Mamba-3). For 2+ requests every entry must
     /// supply a per-seq <c>SsmState</c> (a null would silently share the model-owned default and corrupt
-    /// concurrent decode). LoRA adapters are not supported.
+    /// concurrent decode). A request's LoRA adapter is applied (#2143).
     /// </summary>
     public IReadOnlyList<ITensor> ForwardBatch(IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
     {
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
 
+        // Admit every request's adapter before any forward (#2108): a refusal leaves no request half run.
+        for (int i = 0; i < requests.Count; i++)
+            if (requests[i].Adapter is { } ra) RequireAdapterAcceptable(ra);
+        // ... and every request's state ownership (#2143): a foreign continuation is refused before the first request runs.
         for (int i = 0; i < requests.Count; i++)
         {
-            if (requests[i].Adapter is not null)
-                throw new NotSupportedException(
-                    "NemotronHTransformerModel.ForwardBatch does not support LoRA adapters.");
+            var r = requests[i];
+            var st = ResolveSsm(r.SsmState) ?? _ssmCache;
+            NemotronHLora.CheckOwners(r.KvCache is null ? null : new NemotronHLora.KvOwnerView(r.KvCache, r.KvCache.CurrentLength), null, st,
+                NemotronHLora.Applied(r.Adapter), r.Positions.Span[0] > 0, LoraOwnerMutant);
         }
 
         if (requests.Count >= 2)
@@ -859,7 +877,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         for (int i = 0; i < requests.Count; i++)
         {
             var r = requests[i];
-            results[i] = ForwardWithSsm(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.SsmState, r.LastTokenLogitsOnly);
+            results[i] = ForwardWithSsm(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.SsmState, r.LastTokenLogitsOnly, r.Adapter);
         }
         return results;
     }
@@ -873,6 +891,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         byte* preQuantUp = QuantizeInput(normOut, inputQ8Scratch, hiddenSize, seqLen, ffn.UpQuantType);
         Gemm(ffn.UpWeight, ffn.UpQuantType, normOut, ffnMid,
              ffn.UpOutputDim, ffn.UpInputDim, seqLen, preQuantUp);
+        Lora("up_proj", normOut, ffnMid, seqLen, ffn.UpInputDim, ffn.UpOutputDim);
 
         for (int t = 0; t < seqLen; t++)
         {
@@ -884,6 +903,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         byte* preQuantDown = QuantizeInput(ffnMid, inputQ8Scratch, intermediateSize, seqLen, ffn.DownQuantType);
         Gemm(ffn.DownWeight, ffn.DownQuantType, ffnMid, normOut,
              ffn.DownOutputDim, ffn.DownInputDim, seqLen, preQuantDown);
+        Lora("down_proj", ffnMid, normOut, seqLen, ffn.DownInputDim, ffn.DownOutputDim);
     }
 
     /// <summary>
@@ -933,10 +953,15 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
 
                     // Router logits on the FULL hidden input, then routing.
                     Gemm(moe.GateInpWeight, moe.GateInpQuantType, h, logits, nExpert, hiddenSize, 1, null);
+                    Lora(NemotronHLora.Router, h, logits, 1, hiddenSize, nExpert);
                     RouteToken(moe, logitsBuf.AsSpan(0, nExpert), selBuf.AsSpan(0, nExpert), topIdx, w);
+                    RoutingTap?.Invoke(_loraLayer, t, logitsBuf.AsSpan(0, nExpert), moe.SelectionBias, topIdx);
 
                     if (latent > 0)
+                    {
                         Gemm(moe.LatentDownWeight, moe.LatentDownQuantType, h, xLatent, latent, hiddenSize, 1, null);
+                        Lora(NemotronHLora.LatentDown, h, xLatent, 1, hiddenSize, latent);
+                    }
 
                     accBuf.AsSpan(0, expertDim).Clear();
 
@@ -945,7 +970,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
                     for (int k2 = 0; k2 < topK; k2++)
                     {
                         int e = topIdx[k2];
-                        NemotronHMoeExpertCompute.Compute(moe, e, expertDim, expertIn, 1, mid, expOut, _threadPool);
+                        NemotronHMoeExpertCompute.Compute(moe, e, expertDim, expertIn, 1, mid, expOut, _threadPool, MoeLora(e));
 
                         float wk = w[k2];
                         for (int i = 0; i < expertDim; i++) accBuf[i] += wk * expOut[i];
@@ -955,13 +980,16 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
                     {
                         // Back to the hidden size: acc[0..latent) -> expOut[0..hidden) -> acc.
                         Gemm(moe.LatentUpWeight, moe.LatentUpQuantType, acc, expOut, hiddenSize, latent, 1, null);
+                        Lora(NemotronHLora.LatentUp, acc, expOut, 1, latent, hiddenSize);
                         new ReadOnlySpan<float>(expOut, hiddenSize).CopyTo(accBuf.AsSpan(0, hiddenSize));
                     }
 
                     // Shared expert (same ungated relu-squared, on the full input), added unweighted.
                     Gemm(moe.UpShexpWeight, moe.UpShexpQuantType, h, mid, sharedInter, hiddenSize, 1, null);
+                    Lora(NemotronHLora.SharedUp, h, mid, 1, hiddenSize, sharedInter);
                     ReluSquared.Execute(midBuf.AsSpan(0, sharedInter), midBuf.AsSpan(0, sharedInter));
                     Gemm(moe.DownShexpWeight, moe.DownShexpQuantType, mid, expOut, hiddenSize, sharedInter, 1, null);
+                    Lora(NemotronHLora.SharedDown, mid, expOut, 1, sharedInter, hiddenSize);
                     for (int i = 0; i < hiddenSize; i++) accBuf[i] += expOut[i];
 
                     accBuf.AsSpan(0, hiddenSize).CopyTo(new Span<float>(normOut + t * hiddenSize, hiddenSize));
@@ -1094,11 +1122,17 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
 
             // Batched dense parts: router, latent_down, shared expert.
             Gemm(moe.GateInpWeight, moe.GateInpQuantType, x, logits, nExpert, hiddenSize, n, null);
+            Lora(NemotronHLora.Router, x, logits, n, hiddenSize, nExpert);
             if (latent > 0)
+            {
                 Gemm(moe.LatentDownWeight, moe.LatentDownQuantType, x, xl, latent, hiddenSize, n, null);
+                Lora(NemotronHLora.LatentDown, x, xl, n, hiddenSize, latent);
+            }
             Gemm(moe.UpShexpWeight, moe.UpShexpQuantType, x, shMid, sharedInter, hiddenSize, n, null);
+            Lora(NemotronHLora.SharedUp, x, shMid, n, hiddenSize, sharedInter);
             ReluSquared.Execute(new Span<float>(shMid, n * sharedInter), new Span<float>(shMid, n * sharedInter));
             Gemm(moe.DownShexpWeight, moe.DownShexpQuantType, shMid, shOut, hiddenSize, sharedInter, n, null);
+            Lora(NemotronHLora.SharedDown, shMid, shOut, n, sharedInter, hiddenSize);
             float* expertIn = latent > 0 ? xl : x;
 
             // Per-token routing, then a counting sort of the (token, slot) pairs by expert.
@@ -1108,6 +1142,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
             {
                 RouteToken(moe, new Span<float>(logits + (long)t * nExpert, nExpert), selSpan,
                     topIdx.AsSpan(t * topK, topK), new Span<float>(w + (long)t * topK, topK));
+                RoutingTap?.Invoke(_loraLayer, t, new ReadOnlySpan<float>(logits + (long)t * nExpert, nExpert), moe.SelectionBias, topIdx.AsSpan(t * topK, topK));
                 for (int k2 = 0; k2 < topK; k2++) counts[topIdx[t * topK + k2] + 1]++;
             }
             for (int e = 0; e < nExpert; e++) counts[e + 1] += counts[e];   // counts[e] = first slot of expert e
@@ -1125,7 +1160,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
                     new ReadOnlySpan<float>(expertIn + (long)t * expertDim, expertDim)
                         .CopyTo(new Span<float>(gIn + (long)j * expertDim, expertDim));
                 }
-                NemotronHMoeExpertCompute.Compute(moe, e, expertDim, gIn, cnt, gMid, gOut, _threadPool);
+                NemotronHMoeExpertCompute.Compute(moe, e, expertDim, gIn, cnt, gMid, gOut, _threadPool, MoeLora(e));
                 for (int j = 0; j < cnt; j++)
                 {
                     int s = order[begin + j];
@@ -1149,7 +1184,10 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
 
             // Back to the hidden size (latent_up) straight into the output, then add the shared expert.
             if (latent > 0)
+            {
                 Gemm(moe.LatentUpWeight, moe.LatentUpQuantType, acc, normOut, hiddenSize, latent, n, null);
+                Lora(NemotronHLora.LatentUp, acc, normOut, n, latent, hiddenSize);
+            }
             else
                 new ReadOnlySpan<float>(acc, (int)inF).CopyTo(new Span<float>(normOut, (int)inF));
             System.Numerics.Tensors.TensorPrimitives.Add(
@@ -1177,6 +1215,9 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         Gemm(attn.QWeight, attn.QQuantType, normOut, q, attn.QOutputDim, attn.QInputDim, seqLen, preQuantizedInput: null);
         Gemm(attn.KWeight, attn.KQuantType, normOut, k, attn.KOutputDim, attn.KInputDim, seqLen, preQuantizedInput: null);
         Gemm(attn.VWeight, attn.VQuantType, normOut, v, attn.VOutputDim, attn.VInputDim, seqLen, preQuantizedInput: null);
+        Lora("q_proj", normOut, q, seqLen, attn.QInputDim, attn.QOutputDim);
+        Lora("k_proj", normOut, k, seqLen, attn.KInputDim, attn.KOutputDim);
+        Lora("v_proj", normOut, v, seqLen, attn.VInputDim, attn.VOutputDim);
 
         // NO position encoding (issue #372). Both references apply nothing here:
         // llama.cpp src/models/nemotron-h.cpp goes straight from build_qkv to
@@ -1212,6 +1253,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         }
 
         Gemm(attn.OWeight, attn.OQuantType, attnOut, normOut, attn.OOutputDim, attn.OInputDim, seqLen, preQuantizedInput: null);
+        Lora("o_proj", attnOut, normOut, seqLen, attn.OInputDim, attn.OOutputDim);
     }
 
     /// <summary>
@@ -1253,7 +1295,16 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         // 1. ssm_in GEMM
         Gemm(ssmW.InWeight, ssmW.InQuantType, normOut, zxbcdt,
              inProjDim, hiddenSize, seqLen, preQuantizedInput: null);
-        ScaleInPlace(zxbcdt, (long)seqLen * inProjDim, ssmW.InScale);
+        if (LoraMutant == NemotronHLoraMutant.SsmDeltaBeforeScale)
+        {
+            Lora("in_proj", normOut, zxbcdt, seqLen, hiddenSize, inProjDim);
+            ScaleInPlace(zxbcdt, (long)seqLen * inProjDim, ssmW.InScale);
+        }
+        else
+        {
+            ScaleInPlace(zxbcdt, (long)seqLen * inProjDim, ssmW.InScale);
+            Lora("in_proj", normOut, zxbcdt, seqLen, hiddenSize, inProjDim);
+        }
 
         if (traceSsm)
         {
@@ -1401,7 +1452,16 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         // 10. ssm_out projection into normOut
         Gemm(ssmW.OutWeight, ssmW.OutQuantType, yBuf, normOut,
              hiddenSize, dInner, seqLen, preQuantizedInput: null);
-        ScaleInPlace(normOut, (long)seqLen * hiddenSize, ssmW.OutScale);
+        if (LoraMutant == NemotronHLoraMutant.SsmDeltaBeforeScale)
+        {
+            Lora("out_proj", yBuf, normOut, seqLen, dInner, hiddenSize);
+            ScaleInPlace(normOut, (long)seqLen * hiddenSize, ssmW.OutScale);
+        }
+        else
+        {
+            ScaleInPlace(normOut, (long)seqLen * hiddenSize, ssmW.OutScale);
+            Lora("out_proj", yBuf, normOut, seqLen, dInner, hiddenSize);
+        }
 
         if (traceSsm)
             NemotronHDiagnostics.DumpStats($"L{absoluteLayerIndex:D2}S ssm.out[last]",

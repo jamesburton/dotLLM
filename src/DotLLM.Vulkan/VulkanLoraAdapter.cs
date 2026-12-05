@@ -67,6 +67,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
         };
     }
 
+    /// <summary>Test seam (mutant): upload with the <c>alpha / rank</c> scale dropped (applied as 1). Production never sets it.</summary>
+    internal static bool TestDropScale { get; set; }
+
     /// <summary>Storage format of this adapter's device factors.</summary>
     public FactorFormat Format { get; private set; }
 
@@ -172,7 +175,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
             throw new ArgumentException("LoRA adapter rank must be positive.", nameof(adapter));
 
         int rank = adapter.Rank;
-        float scale = adapter.Alpha / adapter.Rank;
+        float scale = TestDropScale ? 1f : adapter.Alpha / adapter.Rank;   // TestDropScale: test seam (mutant), never set in production
         ulong maxRange = PackedRange(device);
 
         // Sites first (no device work), so the whole upload can be admitted before any allocation.
@@ -512,6 +515,15 @@ internal sealed class VulkanLoraAdapter : IDisposable
         finally { ArrayPool<float>.Shared.Return(row); }
     }
 
+    /// <summary>Test seam: the bytes <see cref="NarrowInto"/> stages for <paramref name="src"/> in the 16-bit format <paramref name="f"/>, padded to whole 32-bit words (#2159: host bytes vs the held emulator).</summary>
+    internal static unsafe byte[] Narrow(ReadOnlySpan<float> src, FactorFormat f)
+    {
+        if (f == FactorFormat.F32) throw new ArgumentException("Narrow is for the 16-bit formats.", nameof(f));
+        var bytes = new byte[((src.Length + 1) / 2) * 4];
+        fixed (byte* p = bytes) NarrowInto(src, f, p);
+        return bytes;
+    }
+
     /// <summary>Writes <paramref name="src"/> in <paramref name="f"/> (F32 copy, F16 with a range check, BF16 round-to-nearest-even) at <paramref name="dst"/>.</summary>
     private static unsafe void NarrowInto(ReadOnlySpan<float> src, FactorFormat f, byte* dst)
     {
@@ -572,7 +584,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// non-F32 adapter. This method makes those paths correct as well.
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void DequantAndScale(
+    internal static unsafe void DequantAndScale(
         void* src, LoraWeightDType dtype, int elementsPerRow, int rows, float scale, Span<float> dst)
     {
         long count = (long)rows * elementsPerRow;

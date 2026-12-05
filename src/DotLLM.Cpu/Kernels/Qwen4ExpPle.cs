@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Numerics.Tensors;
 using System.Runtime.CompilerServices;
 using DotLLM.Core.Configuration;
+using DotLLM.Cpu.Threading;
 
 namespace DotLLM.Cpu.Kernels;
 
@@ -358,6 +359,90 @@ public static unsafe class Qwen4ExpPle
         }
     }
 
+    /// <summary>
+    /// The rows <c>[t0, t1)</c> of <see cref="DilatedConvSilu"/>, reading the carried history and the chunk input directly (no combined
+    /// copy) and leaving <paramref name="history"/> untouched, so disjoint row ranges can run on different threads. Per-row arithmetic is
+    /// exactly <see cref="DilatedConvSilu"/>'s (tap 0 multiply, taps 1.. fused multiply-add, in-place SiLU), so the result is bit-identical.
+    /// Follow with <see cref="AdvanceConvHistory"/> once every range has finished.
+    /// </summary>
+    internal static unsafe void DilatedConvSiluRows(float* x, float* history, float* weightTapMajor,
+                                                    int kernel, int dilation, int channels, float* y, int t0, int t1)
+    {
+        int hist = (kernel - 1) * dilation;
+        for (int t = t0; t < t1; t++)
+        {
+            var row = new Span<float>(y + (long)t * channels, channels);
+            for (int k = 0; k < kernel; k++)
+            {
+                int src = t + k * dilation;   // row of [history ; x]
+                float* sp = src < hist ? history + (long)src * channels : x + (long)(src - hist) * channels;
+                var s = new ReadOnlySpan<float>(sp, channels);
+                var w = new ReadOnlySpan<float>(weightTapMajor + (long)k * channels, channels);
+                if (k == 0) TensorPrimitives.Multiply(s, w, row);
+                else TensorPrimitives.FusedMultiplyAdd(s, w, row, row);
+            }
+            SiLu.Execute(row, row);
+        }
+    }
+
+    /// <summary>New conv history after a chunk: the last <c>(K-1)*dilation</c> rows of <c>[history ; x]</c> (<see cref="DilatedConvSilu"/>'s tail).</summary>
+    internal static void AdvanceConvHistory(Span<float> history, ReadOnlySpan<float> x, int kernel, int dilation, int channels, int seqLen)
+    {
+        int hist = (kernel - 1) * dilation;
+        for (int j = 0; j < hist; j++)
+        {
+            int src = seqLen + j;   // row of [history ; x]; always >= j, so a forward copy never reads a row it already overwrote
+            var from = src < hist ? history.Slice(src * channels, channels) : x.Slice((src - hist) * channels, channels);
+            from.CopyTo(history.Slice(j * channels, channels));
+        }
+    }
+
+    /// <summary>Row threshold below which the host PLE steps stay serial (decode / MTP verify; dispatch overhead would dominate).</summary>
+    internal const int ParallelMinRows = 32;
+
+    /// <summary>
+    /// <see cref="GatherRows"/> with the row loop split over <paramref name="pool"/> (rows are independent; same bounds check, same decode,
+    /// bit-identical output). Falls back to the serial loop for a null pool or few rows.
+    /// </summary>
+    public static unsafe void GatherRowsParallel(ComputeThreadPool? pool, nint table, QuantizationType quantType, long tableRows, int rowDim,
+                                         ReadOnlySpan<long> rows, Span<float> dest, float fp8Scale = 0f)
+    {
+        if (pool is null || rows.Length < ParallelMinRows * 8 || !Monitor.TryEnter(pool))
+        {
+            GatherRows(table, quantType, tableRows, rowDim, rows, dest, fp8Scale);
+            return;
+        }
+        try
+        {
+            if (dest.Length < (long)rows.Length * rowDim) throw new ArgumentException("dest too small.", nameof(dest));
+            PleRowCodec.Validate(quantType, fp8Scale);
+            for (int i = 0; i < rows.Length; i++)   // bounds check up front: a worker must not throw
+                if ((ulong)rows[i] >= (ulong)tableRows)
+                    throw new ArgumentOutOfRangeException(nameof(rows), $"PLE row {rows[i]} outside table of {tableRows} rows.");
+            fixed (long* pr = rows)
+            fixed (float* pd = dest)
+            {
+                var ctx = new GatherCtx { Table = table, Qt = quantType, RowDim = rowDim, RowBytes = Dequantize.RowByteSize(rowDim, quantType),
+                                          Rows = pr, Dest = pd, Count = rows.Length, Fp8Scale = fp8Scale };
+                pool.Dispatch((nint)(&ctx), &GatherWorker);
+            }
+        }
+        finally { Monitor.Exit(pool); }
+    }
+
+    private unsafe struct GatherCtx
+    {
+        public nint Table; public QuantizationType Qt; public int RowDim; public long RowBytes; public long* Rows; public float* Dest; public int Count; public float Fp8Scale;
+    }
+
+    private static unsafe void GatherWorker(nint c, int tid, int n)
+    {
+        ref var ctx = ref *(GatherCtx*)c;
+        ComputeThreadPool.PartitionRange(ctx.Count, tid, n, out int a, out int b);
+        for (int i = a; i < b; i++)
+            PleRowCodec.Decode(ctx.Table + (nint)(ctx.Rows[i] * ctx.RowBytes), ctx.RowDim, ctx.Qt, ctx.Fp8Scale, new Span<float>(ctx.Dest + (long)i * ctx.RowDim, ctx.RowDim));
+    }
+
     /// <summary>Scalar reference for <see cref="DilatedConvSilu"/> (double accumulation; does not touch <paramref name="history"/>).</summary>
     internal static void DilatedConvSiluScalar(ReadOnlySpan<float> x, ReadOnlySpan<float> history,
                                                ReadOnlySpan<float> weightTapMajor, int kernel, int dilation,
@@ -386,10 +471,66 @@ public static unsafe class Qwen4ExpPle
 public delegate void Qwen4ExpProjection(ReadOnlySpan<float> input, Span<float> output, int tokens);
 
 /// <summary>
+/// The worker pool of the parallel PLE host step (#2239), shared by every <see cref="Qwen4ExpPleBranch"/> of ONE model and owned by that model
+/// (disposed with it). Resolved lazily and thread-safely on first use: <c>DOTLLM_PLE_HOST_THREADS</c> &gt;= 2 forces a private pool of that size;
+/// otherwise a pool handed in by the model (its compute pool, like every other CPU kernel) is borrowed; otherwise a private pool of
+/// <c>min(16, max(2, cores / 2))</c> threads is created. A private pool is disposed here; a borrowed one never is. Resolves to <c>null</c> (serial)
+/// when the thread count is below 2 or after disposal.
+/// </summary>
+public sealed class Qwen4ExpPleHostPool : IDisposable
+{
+    private readonly ComputeThreadPool? _borrowed;
+    private readonly object _gate = new();
+    private ComputeThreadPool? _own, _resolvedPool;
+    private bool _resolved, _disposed;
+    /// <summary>Creates the holder; <paramref name="borrowed"/> is the model's own compute pool (never disposed by this holder), or null.</summary>
+    public Qwen4ExpPleHostPool(ComputeThreadPool? borrowed = null) { _borrowed = borrowed; }
+
+    /// <summary>The pool (null = serial). Thread-safe: concurrent first calls create at most one pool.</summary>
+    public ComputeThreadPool? Pool
+    {
+        get
+        {
+            lock (_gate)
+            {
+                if (_disposed) return null;
+                if (!_resolved)
+                {
+                    _resolved = true;
+                    int th = Qwen4ExpPleBranch.HostThreadsFromEnv();
+                    if (th < 0 && _borrowed is not null) _resolvedPool = _borrowed;
+                    else
+                    {
+                        if (th < 0) th = Math.Min(16, Math.Max(2, Environment.ProcessorCount / 2));
+                        if (th >= 2) _resolvedPool = _own = new ComputeThreadPool(th);
+                    }
+                }
+                return _resolvedPool;
+            }
+        }
+    }
+
+    /// <summary>True when this holder created (and will dispose) its own pool.</summary>
+    public bool OwnsPool { get { lock (_gate) return _own is not null; } }
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _own?.Dispose();
+            _own = null; _resolvedPool = null;
+        }
+    }
+}
+
+/// <summary>
 /// One Qwen4-Exp PLE module (the n-gram branch on layer index 1 of the released model): static hash parameters, the lazy
 /// table view, norms/conv weights and the two projections. <see cref="Apply"/> adds the branch output to the residual.
 /// </summary>
-public sealed class Qwen4ExpPleBranch
+public sealed class Qwen4ExpPleBranch : IDisposable
 {
     private readonly nint _table;
     private readonly QuantizationType _tableQt;
@@ -403,6 +544,40 @@ public sealed class Qwen4ExpPleBranch
     private readonly int _hc, _hidden;
     private readonly float _eps;
     private readonly PleRowPrefetcher? _prefetcher;
+    private readonly Qwen4ExpPleHostPool _hostPool;
+    private readonly bool _ownsHostPool;
+    private readonly bool _rowWidthParallelSafe;
+
+    /// <summary>
+    /// Host-step parallelism (#2239 PLE): the gather/dequant and the residual-dependent remainder of prefill-sized chunks run per row on a
+    /// <see cref="ComputeThreadPool"/>; every row is computed by the same calls as the serial path, so the output is bit-identical.
+    /// Default on; <c>DOTLLM_PLE_HOST_THREADS=1</c> (or 0) or setting this to false restores the serial path (the A/B arm and the test oracle).
+    /// </summary>
+    public static bool ParallelHost { get; set; } = HostThreadsFromEnv() != 1;
+
+    internal static int HostThreadsFromEnv()
+        => int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_PLE_HOST_THREADS"), out int n) && n >= 0 ? (n == 0 ? 1 : n) : -1;
+
+    /// <summary>Pool for the parallel host step (null = serial): the model-owned shared <see cref="Qwen4ExpPleHostPool"/>, resolved lazily and thread-safely.</summary>
+    internal ComputeThreadPool? HostPool => ParallelHost ? _hostPool.Pool : null;
+
+    /// <summary>
+    /// Whether the row-parallel <see cref="ApplyProjected"/> may run for this geometry. The per-row split is bit-identical to the whole-array passes
+    /// only when the row width <c>hc * hidden</c> is a multiple of 256 (<c>SiLu</c>'s tile; the other kernels are per-element or per-row). That is a
+    /// conservative precondition, not a measured failure: at width 288 the unguarded split matched serial bit for bit on this machine (see
+    /// <c>RowWidthNotAMultipleOf256_StaysSerial_AndIsBitIdentical</c>), but a different vector width or tile could tail differently, so any other
+    /// width stays on the serial path. Released-model widths (<c>hc * hidden</c>) are multiples of 256.
+    /// </summary>
+    internal bool ParallelApplySafe => _rowWidthParallelSafe;
+
+    /// <summary>The (possibly shared) host-pool holder this branch resolves its pool from.</summary>
+    internal Qwen4ExpPleHostPool HostPoolHolder => _hostPool;
+
+    /// <summary>Test hook: row-parallel <see cref="ApplyProjected"/> calls taken (not the serial fallback).</summary>
+    internal long ParallelApplies { get; private set; }
+
+    /// <summary>Releases the host pool when this branch created it (a pool injected by the model stays the model's).</summary>
+    public void Dispose() { if (_ownsHostPool) _hostPool.Dispose(); }
 
     /// <summary>The n-gram table service (null = plain demand-faulting gather).</summary>
     public PleRowPrefetcher? Prefetcher => _prefetcher;
@@ -436,15 +611,19 @@ public sealed class Qwen4ExpPleBranch
     /// <param name="valueProj">Value projection (<c>numHeads*rowDim -&gt; hidden</c>).</param>
     /// <param name="tableOptions">Table prefetch / cache options (<c>null</c> = <see cref="PleTableOptions.FromEnvironment"/>).</param>
     /// <param name="tableScale">Table scale of an FP8 (<see cref="QuantizationType.I8"/>) table (<c>strata.ple.scale</c>); ignored for every other type.</param>
+    /// <param name="hostPool">Host-step pool shared by every branch of the model (the model owns and disposes it); null = this branch owns a private one (<see cref="Dispose"/>).</param>
     public Qwen4ExpPleBranch(nint table, QuantizationType tableQt, long tableRows, int rowDim,
                              int ngramSize, int headsPerNgram, int eosTokenId, int convKernel,
                              long[] multipliers, long[] headOffsets, long[] headVocabSizes,
                              int hcCount, int hiddenSize, float eps,
                              float[] normKey, float[] normQuery, float[] normConv, float[] convWeightTapMajor,
                              Qwen4ExpProjection keyProj, Qwen4ExpProjection valueProj,
-                             PleTableOptions? tableOptions = null, float tableScale = 0f)
+                             PleTableOptions? tableOptions = null, float tableScale = 0f, Qwen4ExpPleHostPool? hostPool = null)
     {
         PleRowCodec.Validate(tableQt, tableScale);
+        _ownsHostPool = hostPool is null;
+        _hostPool = hostPool ?? new Qwen4ExpPleHostPool();
+        _rowWidthParallelSafe = ((long)hcCount * hiddenSize) % 256 == 0;
         _table = table; _tableQt = tableQt; _tableRows = tableRows; _rowDim = rowDim; _tableScale = tableScale;
         _ngram = ngramSize; _headsPerNgram = headsPerNgram; _eos = eosTokenId; _convKernel = convKernel;
         _multipliers = multipliers; _offsets = headOffsets; _vocab = headVocabSizes;
@@ -532,9 +711,9 @@ public sealed class Qwen4ExpPleBranch
             var pending = state.PendingPrefetch;
             state.PendingPrefetch = null;
             if (_prefetcher is { } pf)
-                pf.Gather(pending, rows.AsSpan(0, T * numHeads), emb);
+                pf.Gather(pending, rows.AsSpan(0, T * numHeads), emb, HostPool);
             else
-                Qwen4ExpPle.GatherRows(_table, _tableQt, _tableRows, _rowDim, rows.AsSpan(0, T * numHeads), emb, _tableScale);
+                Qwen4ExpPle.GatherRowsParallel(HostPool, _table, _tableQt, _tableRows, _rowDim, rows.AsSpan(0, T * numHeads), emb, _tableScale);
         }
         finally { ArrayPool<long>.Shared.Return(rows); }
     }
@@ -545,6 +724,19 @@ public sealed class Qwen4ExpPleBranch
     /// <c>[tokens, hidden]</c>. Adds the branch output to <paramref name="residual"/> and advances <paramref name="state"/>.
     /// </summary>
     public void ApplyProjected(ReadOnlySpan<int> tokens, Qwen4ExpPleState state, Span<float> residual, Span<float> key, ReadOnlySpan<float> value)
+    {
+        if (_rowWidthParallelSafe && tokens.Length >= Qwen4ExpPle.ParallelMinRows && HostPool is { } pool && Monitor.TryEnter(pool))
+        {
+            ParallelApplies++;
+            try { ApplyProjectedParallel(pool, tokens, state, residual, key, value); }
+            finally { Monitor.Exit(pool); }
+            return;
+        }
+        ApplyProjectedSerial(tokens, state, residual, key, value);
+    }
+
+    /// <summary>The single-threaded <see cref="ApplyProjected"/> (reference for the parallel path; whole-array passes).</summary>
+    internal void ApplyProjectedSerial(ReadOnlySpan<int> tokens, Qwen4ExpPleState state, Span<float> residual, Span<float> key, ReadOnlySpan<float> value)
     {
         int T = tokens.Length, row = _hc * _hidden;
         if (residual.Length < (long)T * row) throw new ArgumentException("residual too small.", nameof(residual));
@@ -576,6 +768,95 @@ public sealed class Qwen4ExpPleBranch
         {
             ArrayPool<float>.Shared.Return(query); ArrayPool<float>.Shared.Return(gate); ArrayPool<float>.Shared.Return(gated);
             ArrayPool<float>.Shared.Return(normed); ArrayPool<float>.Shared.Return(conv);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="ApplyProjectedSerial"/> with the per-token work split over <paramref name="pool"/>: phase A (key norm, query norm, gate,
+    /// gated value, conv-input norm) is row-local; phase B (dilated conv + SiLU + residual adds) reads earlier rows of phase A, so it is a
+    /// second dispatch. Every row runs the same kernels on the same operands as the serial path (single-row slices of the same functions),
+    /// so the residual is bit-identical for any thread count.
+    /// </summary>
+    internal void ApplyProjectedParallelForTest(ComputeThreadPool pool, ReadOnlySpan<int> tokens, Qwen4ExpPleState state, Span<float> residual, Span<float> key, ReadOnlySpan<float> value)
+        => ApplyProjectedParallel(pool, tokens, state, residual, key, value);
+
+    private unsafe void ApplyProjectedParallel(ComputeThreadPool pool, ReadOnlySpan<int> tokens, Qwen4ExpPleState state, Span<float> residual,
+                                               Span<float> key, ReadOnlySpan<float> value)
+    {
+        int T = tokens.Length, row = _hc * _hidden;
+        if (residual.Length < (long)T * row) throw new ArgumentException("residual too small.", nameof(residual));
+        if (key.Length < (long)T * row || value.Length < (long)T * _hidden) throw new ArgumentException("key / value too small.");
+        float[] query = ArrayPool<float>.Shared.Rent(T * row);
+        float[] gate = ArrayPool<float>.Shared.Rent(T * _hc);
+        float[] gated = ArrayPool<float>.Shared.Rent(T * row);
+        float[] normed = ArrayPool<float>.Shared.Rent(T * row);
+        float[] conv = ArrayPool<float>.Shared.Rent(T * row);
+        try
+        {
+            fixed (float* pKey = key) fixed (float* pVal = value) fixed (float* pRes = residual)
+            fixed (float* pQ = query) fixed (float* pGate = gate) fixed (float* pGated = gated) fixed (float* pNormed = normed) fixed (float* pConv = conv)
+            fixed (float* pNk = _normKey) fixed (float* pNq = _normQuery) fixed (float* pNc = _normConv) fixed (float* pTap = _convTap)
+            fixed (float* pHist = state.ConvHistory)
+            {
+                var ctx = new ApplyCtx
+                {
+                    Key = pKey, Value = pVal, Res = pRes, Query = pQ, Gate = pGate, Gated = pGated, Normed = pNormed, Conv = pConv,
+                    NormKey = pNk, NormQuery = pNq, NormConv = pNc, Tap = pTap, Hist = pHist,
+                    Hc = _hc, Hidden = _hidden, Row = row, Eps = _eps, T = T, Kernel = _convKernel, Dilation = _ngram,
+                };
+                pool.Dispatch((nint)(&ctx), &PhaseA);
+                if (state.RecordRowCount > 0)
+                    state.RecordRows(tokens, normed.AsSpan(0, T * row), Math.Min(state.RecordRowCount, T - 1));
+                pool.Dispatch((nint)(&ctx), &PhaseB);
+            }
+            Qwen4ExpPle.AdvanceConvHistory(state.ConvHistory, normed.AsSpan(0, T * row), _convKernel, _ngram, row, T);
+            Qwen4ExpPle.AdvanceHistory(state.TokenHistory, tokens);
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(query); ArrayPool<float>.Shared.Return(gate); ArrayPool<float>.Shared.Return(gated);
+            ArrayPool<float>.Shared.Return(normed); ArrayPool<float>.Shared.Return(conv);
+        }
+    }
+
+    private unsafe struct ApplyCtx
+    {
+        public float* Key, Value, Res, Query, Gate, Gated, Normed, Conv, NormKey, NormQuery, NormConv, Tap, Hist;
+        public int Hc, Hidden, Row, T, Kernel, Dilation;
+        public float Eps;
+    }
+
+    private static unsafe void PhaseA(nint c, int tid, int n)
+    {
+        ref var x = ref *(ApplyCtx*)c;
+        ComputeThreadPool.PartitionRange(x.T, tid, n, out int a, out int b);
+        int row = x.Row, hc = x.Hc, hid = x.Hidden;
+        var nk = new ReadOnlySpan<float>(x.NormKey, row); var nq = new ReadOnlySpan<float>(x.NormQuery, row); var nc = new ReadOnlySpan<float>(x.NormConv, row);
+        for (int t = a; t < b; t++)
+        {
+            var key = new Span<float>(x.Key + (long)t * row, row);
+            var res = new ReadOnlySpan<float>(x.Res + (long)t * row, row);
+            var query = new Span<float>(x.Query + (long)t * row, row);
+            var gate = new Span<float>(x.Gate + (long)t * hc, hc);
+            var gated = new Span<float>(x.Gated + (long)t * row, row);
+            Qwen4ExpGatedResidual.GroupRmsNorm(key, nk, hc, hid, x.Eps, key, 1);
+            Qwen4ExpGatedResidual.GroupRmsNorm(res, nq, hc, hid, x.Eps, query, 1);
+            Qwen4ExpPle.ComputeGate(key, query, hc, hid, gate, 1);
+            Qwen4ExpPle.ApplyGate(gate, new ReadOnlySpan<float>(x.Value + (long)t * hid, hid), hc, hid, gated, 1);
+            Qwen4ExpGatedResidual.GroupRmsNorm(gated, nc, hc, hid, x.Eps, new Span<float>(x.Normed + (long)t * row, row), 1);
+        }
+    }
+
+    private static unsafe void PhaseB(nint c, int tid, int n)
+    {
+        ref var x = ref *(ApplyCtx*)c;
+        ComputeThreadPool.PartitionRange(x.T, tid, n, out int a, out int b);
+        Qwen4ExpPle.DilatedConvSiluRows(x.Normed, x.Hist, x.Tap, x.Kernel, x.Dilation, x.Row, x.Conv, a, b);
+        for (int t = a; t < b; t++)
+        {
+            var res = new Span<float>(x.Res + (long)t * x.Row, x.Row);
+            TensorPrimitives.Add(res, new ReadOnlySpan<float>(x.Gated + (long)t * x.Row, x.Row), res);
+            TensorPrimitives.Add(res, new ReadOnlySpan<float>(x.Conv + (long)t * x.Row, x.Row), res);
         }
     }
 }

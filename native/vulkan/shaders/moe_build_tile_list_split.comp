@@ -1,0 +1,79 @@
+#version 450
+// #2239 prefill-B: two-list twin of moe_build_tile_list.comp. Experts owning <= smallMax rows get ONE small tile (smallRows >= smallMax rows)
+// in list A; the others get bigRows-row tiles in list B, so a grouped GEMM can run each expert on the tile height that wastes the fewest lanes:
+//
+//   data[0 .. numExperts]                              group offsets (read)
+//   data[numExperts + 1 + 2t (+1)]                     list A tile t = (expert, 0)
+//   data[3 * numExperts + 1 + 2t (+1)]                 list B tile t = (expert, first local row)   (list A has at most numExperts tiles)
+//   args[0..2] (mTiles0, countA, 1)   args[3..5] (mTiles1, countA, 1)   args[6..8] (mTiles0, countB, 1)   args[9..11] (mTiles1, countB, 1)
+//
+// Capacity: list B holds sum over experts with c > smallMax of ceil(c / bigRows) <= rows / smallMax tiles, so with smallMax = 16 the buffer of
+// MoeBuildTileListKernel.OffsetsBufferUints (numExperts + 1 + 2 * (numExperts + rows / 16)) is exactly enough.
+// One workgroup; both lists in expert order (chunked scan as in the single-list builder).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) coherent buffer BufData { uint data[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufArgs { uint args[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint numExperts;
+    uint mTiles0;
+    uint mTiles1;
+    uint smallMax;   // experts with 1..smallMax rows go to list A
+    uint bigRows;    // tile height of list B
+} pc;
+
+shared uint partA[256];
+shared uint partB[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint E = pc.numExperts;
+    uint chunk = (E + 255u) / 256u;
+    uint e0 = min(tid * chunk, E);
+    uint e1 = min(e0 + chunk, E);
+
+    uint la = 0u, lb = 0u;
+    for (uint e = e0; e < e1; e++) {
+        uint cnt = data[e + 1u] - data[e];
+        if (cnt == 0u) continue;
+        if (cnt <= pc.smallMax) la++;
+        else lb += (cnt + pc.bigRows - 1u) / pc.bigRows;
+    }
+    partA[tid] = la;
+    partB[tid] = lb;
+    barrier();
+    for (uint off = 1u; off < 256u; off <<= 1u) {
+        uint va = tid >= off ? partA[tid - off] : 0u;
+        uint vb = tid >= off ? partB[tid - off] : 0u;
+        barrier();
+        partA[tid] += va;
+        partB[tid] += vb;
+        barrier();
+    }
+    uint totalA = partA[255], totalB = partB[255];
+    uint ta = partA[tid] - la, tb = partB[tid] - lb;
+    uint baseA = E + 1u, baseB = 3u * E + 1u;
+    for (uint e = e0; e < e1; e++) {
+        uint cnt = data[e + 1u] - data[e];
+        if (cnt == 0u) continue;
+        if (cnt <= pc.smallMax) {
+            data[baseA + 2u * ta] = e;
+            data[baseA + 2u * ta + 1u] = 0u;
+            ta++;
+        } else {
+            for (uint r = 0u; r < cnt; r += pc.bigRows) {
+                data[baseB + 2u * tb] = e;
+                data[baseB + 2u * tb + 1u] = r;
+                tb++;
+            }
+        }
+    }
+    if (tid == 0u) {
+        args[0] = pc.mTiles0; args[1] = totalA; args[2] = 1u;
+        args[3] = pc.mTiles1; args[4] = totalA; args[5] = 1u;
+        args[6] = pc.mTiles0; args[7] = totalB; args[8] = 1u;
+        args[9] = pc.mTiles1; args[10] = totalB; args[11] = 1u;
+    }
+}
