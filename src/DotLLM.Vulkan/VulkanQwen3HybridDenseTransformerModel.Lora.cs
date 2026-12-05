@@ -86,8 +86,6 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         // #2131: a zero scale makes every delta zero, but dispatching it still turns -0 into +0; the base forward is the bit-identical answer. Every per-request state goes through
         // unchanged (a batch request's own GDN state, an MTP state's hidden-row capture): a zero-scale request is exactly a no-adapter request.
         if (LoraScale.IsZero(adapter)) return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: mtpState);
-        if (mtpState is not null)
-            throw new LoraNotSupportedException("Vulkan Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         long before = _loraCache.Epoch;   // an eviction + upload keeps Count but frees buffers: compare the epoch
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), LoraSiteContract);
@@ -112,7 +110,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         if (!ReferenceEquals(_loraCachesFor, adapter)) { foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = adapter; }
         if (switched) LoraCacheSwitchResets++;
         _currentLora = vk;
-        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: null); }
+        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState: gdnState, mtpState: mtpState); }
         finally { _currentLora = null; }
     }
 

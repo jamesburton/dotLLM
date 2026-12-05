@@ -271,12 +271,23 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
     }
 
     /// <summary>One run of the CPU-leg LoRA comparison on the K-quant fixture (Q4_K banks; the CPU leg needs quantized banks).</summary>
-    private sealed record CpuLegResult(float EffectResident, float ErrVsResident, float EffectCpu, float ErrVsCpu, long Computed, float BaseDiff, double RelL2VsResident);
+    private sealed record CpuLegResult(float EffectResident, float ErrVsResident, float EffectCpu, float ErrVsCpu, long Computed, float BaseDiff, double RelL2VsResident,
+        long Streamed, double BaseFloorL2);
+
+    // The CPU-leg comparison's adapter scale: 3x the class default. The CPU leg's Q4_K expert kernels quantize their activations to Q8_K and the device's expert
+    // GEMMs round differently, so the CPU-leg model and the resident model differ by an ADDITIVE floor that does not shrink with the adapter (RTX 3060, 2026-12-05: |base_leg - base_resident|_2 =
+    // 0.18 with every expert on the CPU leg, and |effect_leg - effect_resident|_2 = 0.11-0.28 for every alpha from x0.1 to x3, i.e. effect relL2 1.23 / 0.42 / 0.195 /
+    // 0.031). It is not routing: the top-k ids of the two CUDA models agree in 95 of 96 (row, layer) pairs at x1 and in all of them at x3. It is not the LoRA math: the
+    // CPU leg's kernel matches a double-precision merged reference with fixed routing (MoeRoutedLoraDoubleReferenceTests, effect relL2 1.5e-2). At x3 the adapter's
+    // effect (L2 ~6) dominates the floor, so the bound can be tight while a scale-proportional defect still moves the effect by ~70%.
+    private const float CpuLegAlpha = 3 * Alpha;
 
     /// <summary>
     /// Adapter's EFFECT (adapted minus base logits) on the CPU-leg model against the effect on the same checkpoint with every expert resident on the device:
     /// both sides share every device path except the expert arithmetic, so the base quantization noise between the CPU kernels and the device kernels
-    /// (the 5.5e-2 that made the old CPU-oracle comparison blind) mostly cancels.
+    /// (the 5.5e-2 that made the old CPU-oracle comparison blind) mostly cancels. Both CPU-leg runs keep every routed expert on the CPU (the expert stream's
+    /// split forced to 0): without that, the no-adapter run streamed part of the experts to the device (an adapted run never does), so its base logits looked
+    /// closer to the resident model's than the CPU leg really is.
     /// </summary>
     private CpuLegResult CpuLegEffect(string ptx, bool decode, CudaMoeHostExperts.LoraMutant mutant)
     {
@@ -293,7 +304,7 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         resident.LoraTmpBf16Override = false; leg.LoraTmpBf16Override = false;
         Assert.Equal(0, resident.CpuMoeLayers);
         Assert.True(leg.CpuMoeLayers > 0);
-        var adapter = Adapter("experts-cpu-moe", ExpertOnlySites(cpu.Config, seed: 3));
+        var adapter = Adapter("experts-cpu-moe", ExpertOnlySites(cpu.Config, seed: 3), CpuLegAlpha);
         int T = 24; int[] ids = DotLLM.Tests.Unit.Vulkan.VulkanQwen4ExpParityTests.Ids(T, cpu.Config.VocabSize, seed: 9);
         float[] CpuSeq(ILoraAdapter? ad)
         {
@@ -303,23 +314,29 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         }
         float[] cpuBase = CpuSeq(null), cpuAd = CpuSeq(adapter);
         float[] resBase = GpuRun(resident, ids, null, decode), resAd = GpuRun(resident, ids, adapter, decode);
-        long before = leg.CpuMoeExpertsComputed;
-        float[] legBase = GpuRun(leg, ids, null, decode);
-        CudaMoeHostExperts.TestLoraMutant = mutant;
-        float[] legAd;
-        try { legAd = GpuRun(leg, ids, adapter, decode); }
-        finally { CudaMoeHostExperts.TestLoraMutant = CudaMoeHostExperts.LoraMutant.None; }
+        long before = leg.CpuMoeExpertsComputed, streamedBefore = leg.CpuMoeExpertsStreamed;
+        float[] legBase, legAd;
+        CudaMoeExpertStream.TestSplit = _ => 0;   // every expert on the CPU leg, with and without the adapter
+        try
+        {
+            legBase = GpuRun(leg, ids, null, decode);
+            CudaMoeHostExperts.TestLoraMutant = mutant;
+            legAd = GpuRun(leg, ids, adapter, decode);
+        }
+        finally { CudaMoeHostExperts.TestLoraMutant = CudaMoeHostExperts.LoraMutant.None; CudaMoeExpertStream.TestSplit = null; }
         float[] D(float[] x, float[] y) => x.Zip(y, (p, q) => p - q).ToArray();
         float effectRes = MaxDiff(resBase, resAd), effectCpu = MaxDiff(cpuBase, cpuAd);
         var r2 = new CpuLegResult(effectRes, MaxDiff(D(resAd, resBase), D(legAd, legBase)), effectCpu, MaxDiff(D(cpuAd, cpuBase), D(legAd, legBase)),
-            leg.CpuMoeExpertsComputed - before, MaxDiff(resBase, legBase), RelL2(D(resAd, resBase), D(legAd, legBase)));
+            leg.CpuMoeExpertsComputed - before, MaxDiff(resBase, legBase), RelL2(D(resAd, resBase), D(legAd, legBase)),
+            leg.CpuMoeExpertsStreamed - streamedBefore, L2(D(resBase, legBase)) / L2(D(resAd, resBase)));
         _out.WriteLine($"[{mutant}] decode={decode}: effect resident {r2.EffectResident:E3}, CPU {r2.EffectCpu:E3}; |effect_leg - effect_resident| {r2.ErrVsResident:E3} "
-            + $"({r2.ErrVsResident / r2.EffectResident:P1}); |effect_leg - effect_cpu| {r2.ErrVsCpu:E3} ({r2.ErrVsCpu / r2.EffectCpu:P1}); base |leg - resident| {r2.BaseDiff:E3}; effect relL2 vs resident {r2.RelL2VsResident:E3}; CPU-leg experts {r2.Computed}");
+            + $"({r2.ErrVsResident / r2.EffectResident:P1}); |effect_leg - effect_cpu| {r2.ErrVsCpu:E3} ({r2.ErrVsCpu / r2.EffectCpu:P1}); base |leg - resident| {r2.BaseDiff:E3}; effect relL2 vs resident {r2.RelL2VsResident:E3}; base |leg - resident|_2 / |effect|_2 {r2.BaseFloorL2:E3}; CPU-leg experts {r2.Computed}, streamed {r2.Streamed}");
         return r2;
     }
 
-    // relL2 of the effect difference: a few logits whose top-k routing flips between the two CUDA models dominate the max-abs error (healthy 35% of the effect
-    // at the max, though the effect error is small in the L2 sense), while a partial failure of the adapter moves every row.
+    private static double L2(float[] a) { double s = 0; foreach (float v in a) s += (double)v * v; return Math.Sqrt(s); }
+
+    // relL2 of the effect difference: max-abs is dominated by single logits, while a partial failure of the adapter moves every row.
     private static double RelL2(float[] want, float[] got)
     {
         double num = 0, den = 0;
@@ -328,10 +345,11 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
     }
 
     // Healthy CPU-leg effect error against the all-resident CUDA effect, as a fraction of that effect; the mutants below must exceed it.
-    // RTX 3060 (2026-12-05, abe61b880), expert-only adapter on kq256, effect relL2 of the CPU-leg model vs the all-resident CUDA model: healthy 0.196 (prefill) / 0.192
-    // (decode) although the base logits differ by only 2.4% of the effect (the residual is not explained: routing flips between the two models once the adapter
-    // moves the hidden state are the leading hypothesis); mutants: drop down_proj only 0.54, scale x0.5 0.54, wrong expert id 1.33. The bound sits between them.
-    private const double CpuLegEffectRelL2 = 0.35;
+    // RTX 3060 (2026-12-05, 0f67917a4 + this change), expert-only adapter at CpuLegAlpha on kq256, every expert on the CPU leg: healthy 0.0284 (prefill) / 0.0281
+    // (decode), equal to the CPU leg's own base floor |base_leg - base_resident|_2 / |effect|_2 = 0.029; mutants: scale x0.5 0.683, drop down_proj 0.707, wrong
+    // expert id 1.296. The previous 0.35 bound (alpha 9, healthy 0.195) was set over that additive floor (0.18 L2 against an effect of 1.45 L2), hidden because the
+    // no-adapter run streamed experts to the device (base floor 0.034 there, 0.179 with the CPU leg doing all of them).
+    private const double CpuLegEffectRelL2 = 0.10;
 
     /// <summary>
     /// #2184: with every layer's routed experts on the CPU leg (<c>--cpu-moe</c>), the adapter's effect equals its effect on the all-resident CUDA model: the expert
@@ -346,6 +364,7 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         Q4eCudaEnv.SkipUnlessReady(out string ptx);
         var r = CpuLegEffect(ptx, decode, CudaMoeHostExperts.LoraMutant.None);
         Assert.True(r.Computed > 0, "the CPU leg computed no experts");
+        Assert.Equal(0, r.Streamed);   // the forced split kept every expert on the CPU leg
         Assert.True(r.EffectResident > EffectMin && r.EffectCpu > EffectMin);
         Assert.True(r.RelL2VsResident < CpuLegEffectRelL2,
             $"the adapter's effect on the CPU-expert layers differs from the resident CUDA effect by relL2 {r.RelL2VsResident:E3} (max-abs {r.ErrVsResident:E3} of {r.EffectResident:E3})");
@@ -361,6 +380,7 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         Q4eCudaEnv.SkipUnlessReady(out string ptx);
         var mutant = Enum.Parse<CudaMoeHostExperts.LoraMutant>(mutantName);
         var r = CpuLegEffect(ptx, decode: false, mutant);
+        Assert.Equal(0, r.Streamed);
         Assert.True(r.RelL2VsResident > CpuLegEffectRelL2,
             $"mutant {mutant} survived: effect relL2 vs resident {r.RelL2VsResident:E3} <= {CpuLegEffectRelL2:E1}");
     }
