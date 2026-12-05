@@ -319,6 +319,7 @@ List<double> PfRun(int total, int hist, int reps, int prof, int chunk, StringBui
 
 void Setp(string name, string val)
 {
+    if (name == "PleHost") { DotLLM.Cpu.Kernels.Qwen4ExpPleBranch.ParallelHost = val == "1" || val == "true"; return; }   // #2239 PLE host A/B arm (serial = 0)
     // Union of both sides (#2239): split at the LAST dot so "Kernels.Foo.Prop" reaches DotLLM.Vulkan.Kernels.Foo, and fall back to the
     // Kernels namespace so a bare "Foo.Prop" also resolves a kernel type.
     int dot = name.LastIndexOf('.');
