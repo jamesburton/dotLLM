@@ -607,16 +607,31 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         long rowBytes = (long)row * 4;
         nint cmd = 0;
 
+        Qwen4ExpSplitTrace? trace = null;
+        if (SplitTraceEnabled && _tier is null && Trace is null)
+        {
+            if (_splitTrace is null && !_splitTraceRefused)
+            {
+                if (Qwen4ExpSplitTrace.IsSupported(_device, out string refusal)) _splitTrace = new Qwen4ExpSplitTrace(_device, SplitTraceMaxSubmissions);
+                else { _splitTraceRefused = true; Console.Error.WriteLine(refusal); }
+            }
+            trace = _splitTrace;
+        }
+        _traceActive = trace;
+        string openLabel = "first";
         void Begin()
         {
             submit.Begin();
             cmd = submit.CommandBuffer;
             KernelSupport.HostToComputeBarrier(cmd);
+            trace?.Open(cmd, submit, openLabel);
         }
         void End()
         {
             KernelSupport.ComputeToHostBarrier(cmd);
+            trace?.Close(cmd);
             submit.SubmitAndWait();
+            trace?.Submitted(submit);
         }
         void Barrier() => KernelSupport.ComputeTransferFullBarrier(cmd);
         // #2239 V4: a half-layer boundary submits WITHOUT waiting (pipelined ring, PipelinedSplitDepth in flight) so the GPU does not idle
@@ -627,13 +642,20 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         {
             if (++halvesSinceSplit < halvesPerSubmit) return;
             halvesSinceSplit = 0;
+            openLabel = "half";
             if (PipelinedSplitDepth > 0)
             {
+                trace?.Close(cmd);
                 submit.SplitSubmitPipelined(PipelinedSplitDepth); cmd = submit.CommandBuffer; PipelinedHalfSplits++;
+                trace?.Submitted(submit);
+                trace?.Open(cmd, submit, openLabel);
                 SplitFaultHook?.Invoke(PipelinedHalfSplits);
             }
             else { End(); Begin(); }
-            _core.Q4Stage("~split_gap");   // profile-only: the boundary's idle time gets its own row instead of landing in the next half's first stage
+            // Profile-only row. #2239 split-gap: it OVERSTATES idle. The split trace (SplitTraceEnabled) measures far less real GPU idle over all
+            // the boundaries, and one unsplit buffer is not faster. Without the splits the same time lands in gr.grouprms, and suppressing that
+            // kernel does not shorten the wall, so it is misattributed GPU time, not a host gap. Measurements: see #2257.
+            _core.Q4Stage("~split_gap");
         }
 
         // Splitting a long prefill into per-half-layer submissions keeps each under the driver watchdog (the hybrid model does the same);
@@ -649,6 +671,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             => RecordGrRead(cmd, w, src, st.NormOutput, tokens, inject);
 
         _core.Q4DecodeMr = DecodeMoeMr;
+        trace?.BeginForward(submit);
         Begin();
         if (_tier is { } tier)
         {
@@ -661,7 +684,11 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // #885: the PLE key/value projections need only the token ids: run them on the GPU ahead of layer 0 (short forwards), so the host step
         // between layer 0 and layer 1 is just the residual-dependent remainder (no 131 MB F32 CPU GEMM).
         bool pleOnGpu = _ple is not null && _pleGpu is not null && PleOnGpu && T <= _pleGpu.MaxRows;
-        if (pleOnGpu) { RecordPleProjections(cmd, tokenIds, state.Ple!, T); PleGpuForwards++; }
+        // #2239 split-gap: on a per-half-layer split forward the host gather (8 ms at 512 rows, 26 ms at 2048) ran before the first submit, with
+        // the GPU idle. Deferred, it runs at the PLE layer while the GPU executes the layers before it (already submitted), and the projections
+        // are recorded right before the host step. Same kernels on the same inputs: bit-identical.
+        bool pleDefer = pleOnGpu && splitHalves && PleDeferGather && _pleLayer > 0 && PipelinedSplitDepth > 0;
+        if (pleOnGpu && !pleDefer) { RecordPleProjections(cmd, tokenIds, state.Ple!, T); PleGpuForwards++; }
         RecordEmbedding(cmd, tokenIds);
         Barrier();
         _core.Q4Stage("embed");
@@ -673,6 +700,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             // ── n-gram branch (host): R += PLE(R, token history) ──
             if (pleOnGpu && il == _pleLayer)
             {
+                if (pleDefer) { RecordPleProjections(cmd, tokenIds, state.Ple!, T); PleGpuForwards++; PleDeferredGathers++; }
                 var pg = _pleGpu!;
                 int n = T * row, emb = T * pg.KeyDim, vlen = T * pg.ValueDim;
                 VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, _res, pg.ResidualOut, 0, 0, (ulong)((long)n * 4));
@@ -696,12 +724,16 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                     _core.Q4AddStageMs("host.ple_download", (pt1 - pt0) * f);
                     _core.Q4AddStageMs("host.ple_apply", (pt2 - pt1) * f);
                     _core.Q4AddStageMs("host.ple_upload", (pt3 - pt2) * f);
+                    trace?.Note("ple.download", (pt1 - pt0) * f);
+                    trace?.Note("ple.apply", (pt2 - pt1) * f);
+                    trace?.Note("ple.upload", (pt3 - pt2) * f);
                 }
                 finally
                 {
                     System.Buffers.ArrayPool<float>.Shared.Return(hostR); System.Buffers.ArrayPool<float>.Shared.Return(hostK);
                     System.Buffers.ArrayPool<float>.Shared.Return(hostV);
                 }
+                openLabel = "post-ple";
                 Begin();
                 VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, pg.ResidualIn, _res, 0, 0, (ulong)((long)n * 4));
                 Barrier();
@@ -725,8 +757,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                     _core.Q4AddStageMs("host.ple_download", (pt1 - pt0) * f);
                     _core.Q4AddStageMs("host.ple_apply", (pt2 - pt1) * f);
                     _core.Q4AddStageMs("host.ple_upload", (pt3 - pt2) * f);
+                    trace?.Note("ple.download", (pt1 - pt0) * f);
+                    trace?.Note("ple.apply", (pt2 - pt1) * f);
+                    trace?.Note("ple.upload", (pt3 - pt2) * f);
                 }
                 finally { System.Buffers.ArrayPool<float>.Shared.Return(host); }
+                openLabel = "post-ple";
                 Begin();
                 _core.Q4Stage("~ple");
             }
@@ -752,7 +788,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             Barrier();
             _core.Q4Stage("gr_write_x");
             if (splitHalves) SplitHalf();
-            if (il == splitAt) { submit.SplitSubmit(); cmd = submit.CommandBuffer; DecodeSplits++; }
+            if (il == splitAt)
+            {
+                trace?.Close(cmd);
+                submit.SplitSubmit(); cmd = submit.CommandBuffer; DecodeSplits++;
+                trace?.Submitted(submit);
+                openLabel = "decode-split";
+                trace?.Open(cmd, submit, openLabel);
+            }
 
             if (Trace is { } tr)
             {
@@ -777,6 +820,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                 outputDim: w0.OutputOutputDim, inputDim: w0.OutputInputDim, seqLen: 1);
             _core.Q4Stage("lm_head");
             End();
+            trace?.EndForward();
             state.Length += T;
             var one = UnmanagedTensor.Allocate(new TensorShape(1, _vocab), DType.Float32, deviceId: -1);
             _device.Download(st.Logits, new Span<float>((void*)one.DataPointer, _vocab));
@@ -795,7 +839,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             for (int c0 = 0; c0 < T; c0 += Chunk)
             {
                 int n = Math.Min(Chunk, T - c0);
-                if (c0 > 0) Begin();
+                if (c0 > 0) { openLabel = "head"; Begin(); }
                 VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, st.NormOutput, _headIn!, (ulong)((long)c0 * H * 4), 0, (ulong)((long)n * H * 4));
                 Barrier();
                 _core.Q4RecordMatmul(cmd, w0.OutputWeight, w0.OutputDeviceQuantType, _headIn!, _headLogits!,
@@ -806,6 +850,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             }
         }
         catch { result.Dispose(); throw; }
+        trace?.EndForward();
         state.Length += T;
         return FinishForward(result, tokenIds, positions, state, mtp, recorded);
     }
@@ -833,6 +878,17 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// branch. Read at the top of every forward.
     /// </summary>
     public static bool PleOnGpu { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_GPU") != "0";
+
+    /// <summary>
+    /// #2239 split-gap: on forwards that split per half layer (more than <see cref="SplitAbove"/> rows, pipelined), gather the n-gram rows and
+    /// record the PLE projections at the PLE layer, while the GPU runs the layers before it, instead of before the first submit. Bit-identical.
+    /// OFF by default: in-model A/B was neutral to +1% (pp512 0.978-1.025, pp2048 0.992-1.012 over two windows; on top of the row-parallel PLE
+    /// host step of #2248 the gather is ~3.5 ms). <c>DOTLLM_VK_Q4E_PLE_DEFER=1</c> at startup (or setting this) turns it on. Read once per forward, when the PLE step is planned (a change takes effect on the next forward).
+    /// </summary>
+    public static bool PleDeferGather { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_DEFER") == "1";
+
+    /// <summary>Test hook (#2239 split-gap): forwards whose PLE gather + projections were deferred to the PLE layer.</summary>
+    internal long PleDeferredGathers { get; private set; }
 
     /// <summary>Test hook (#885): Q8_0 GEMVs recorded through the wide MMVQ twins.</summary>
     internal long WideQ8Dispatches => _core.Q4WideDispatches;
@@ -902,6 +958,11 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             double gf = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             _core.Q4AddStageMs("host.ple_gather", (g1 - g0) * gf);   // profile-only rows (no-op when the stage profile is off)
             _core.Q4AddStageMs("host.ple_emb_upload", (g2 - g1) * gf);
+            if (_traceActive is { } tr)
+            {
+                tr.Note("ple.gather", (g1 - g0) * gf);
+                tr.Note("ple.emb_upload", (g2 - g1) * gf);
+            }
         }
         finally { System.Buffers.ArrayPool<float>.Shared.Return(emb); }
         pg.Record(_core, cmd, T);
@@ -1015,6 +1076,31 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>Perturbation (#2239 V4, timing attribution only - outputs are garbage): skip the 4-row inject GEMM of every gated-residual read.</summary>
     internal static bool PerturbSkipInject { get; set; }
 
+    /// <summary>
+    /// Diagnostic (#2239 split-gap): trace every submission of each forward (host record / submit / ring-wait times against GPU start/end
+    /// timestamps on a calibrated clock). Off by default; read the result with <see cref="TakeSplitTraceReport"/>.
+    /// </summary>
+    public static bool SplitTraceEnabled
+    {
+        get => _splitTraceEnabled;
+        set { _splitTraceEnabled = value; VulkanDevice.SubmitContext.DiagTiming = value; }   // the submit path reads the host clock only while tracing
+    }
+    private static bool _splitTraceEnabled;
+
+    /// <summary>Test hook (#2257): per-forward submission cap of the split trace; a forward with more submissions reports an OVERFLOW line. Read when the trace is created.</summary>
+    internal static int SplitTraceMaxSubmissions { get; set; } = Qwen4ExpSplitTrace.DefaultMaxSubmissions;
+
+    private bool _splitTraceRefused;
+
+    /// <summary>Test hook (#2257): the trace object, or null when tracing never ran on this model (no object, no query pool).</summary>
+    internal Qwen4ExpSplitTrace? SplitTraceForTest => _splitTrace;
+
+    private Qwen4ExpSplitTrace? _splitTrace;
+    private Qwen4ExpSplitTrace? _traceActive;
+
+    /// <summary>Formats and clears the split-trace rows accumulated while <see cref="SplitTraceEnabled"/> was on.</summary>
+    public string TakeSplitTraceReport() => _splitTrace?.TakeReport() ?? "split trace: not enabled";
+
     /// <summary>Test hook (#2239 V4): called after every pipelined split with the running split count; a test throws from it to abort a forward mid-recording with submissions in flight.</summary>
     internal static Action<long>? SplitFaultHook { get; set; }
 
@@ -1076,6 +1162,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _ple?.Prefetcher?.Dispose();
         _ple?.Dispose();   // the branch's private PLE host pool (#2239)
         _pleGpu?.Dispose();
+        _splitTrace?.Dispose();
         _defaultState.Dispose();
         foreach (var m in _moe) m.Dispose();
         _tier?.Dispose();
