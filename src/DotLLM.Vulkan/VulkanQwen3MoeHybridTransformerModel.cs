@@ -1786,7 +1786,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     private MoeIndexedMatmulKQuantMmvqKernel PickKQuantMmvq(QuantizationType qt, bool multiRow, int m)
     {
         bool q5 = qt == QuantizationType.Q5_K;
-        if (multiRow && (q5 ? _kernels.MoeMmvqQ5KMr : _kernels.MoeMmvqQ6KMr) is { } mr && (m % mr.RowsPerGroup) == 0)
+        if (multiRow && KQuantMrEnabled && (q5 ? _kernels.MoeMmvqQ5KMr : _kernels.MoeMmvqQ6KMr) is { } mr && (m % mr.RowsPerGroup) == 0)
         {
             CountSmallRow(q5 ? SmallRowPath.MoeQ5KMr : SmallRowPath.MoeQ6KMr);
             return mr;
@@ -1803,6 +1803,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 QuantizationType.Q6_K => _kernels.MoeMmvqQ6K is not null,
                 _ => false,
             };
+
+    /// <summary>#2239 V2: Q5_K / Q6_K multi-row MMVQ picks (down and gate/up). Off = one-row kernels (in-process A/B). <c>DOTLLM_VK_MOE_KMR=0</c> removes the kernels instead.</summary>
+    internal static bool KQuantMrEnabled { get; set; } = true;
+
+    /// <summary>A/B convenience for the probe (#2239 V2): sets <see cref="KQuantGateUpMmvqEnabled"/> and <see cref="KQuantMrEnabled"/> together; false = the pre-V2 behaviour.</summary>
+    internal static bool KQuantV2 { get => KQuantGateUpMmvqEnabled && KQuantMrEnabled; set { KQuantGateUpMmvqEnabled = value; KQuantMrEnabled = value; } }
 
     /// <summary>#2239 V2: Q5_K / Q6_K routed gate/up on the dp4a MMVQ at decode / verify rows. <c>DOTLLM_VK_MOE_KQUANT_GATEUP_MMVQ=0</c> restores the scalar F32-in kernels (A/B).</summary>
     internal static bool KQuantGateUpMmvqEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_KQUANT_GATEUP_MMVQ") != "0";

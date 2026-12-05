@@ -184,6 +184,55 @@ public sealed class Qwen4Exp35BRealModelTests
     }
 
     /// <summary>
+    /// #2239 V2: the decode (1 row) and MTP-verify (2..5 rows) paths against llama.cpp CPU. The prefill gates above run 32/128-row sub-chunks and never touch
+    /// the single-row fused chain or the small-row MoE kernels, so a wrong Q5_K / Q6_K gate/up or multi-row down kernel is invisible to them. Also asserts the
+    /// fused chain covers all 40 layers (Q4MoeFusedLayers = 40 per decode forward) and that the K-quant multi-row picks ran; scores the pre-V2 route as a control.
+    /// </summary>
+    [SkippableTheory]
+    [Trait("Category", "GPU")]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(5)]
+    public void Vulkan_Kl_DecodeAndVerifyRows_VsLlamaCppCpu_IsWithinTheModelsNoiseFloor(int rows)
+    {
+        SkipUnlessReady("wiki-c256.kld", gpu: true);
+        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
+        using var ggufFile = GgufFile.Open(FindGguf()!);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        using var device = VulkanDevice.Create();
+        using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
+        Assert.True(vk.TrySetAllRowLogitsLimit(rows), "all-row logits of a sub-chunk");
+        KlScore Run(bool v2)
+        {
+            VulkanQwen3MoeHybridTransformerModel.KQuantV2 = v2;
+            return Score((ids, at) =>
+            {
+                if (at == 0) vk.ResetSequenceState();
+                using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
+                return Rows(t, ids.Length, cfg.VocabSize);
+            }, cfg.VocabSize, "wiki-c256.kld", 3, rows);
+        }
+        try
+        {
+            long fused0 = vk.Q4MoeFusedLayersTotal;
+            long q5mr0 = vk.SmallRowPathCount(VulkanQwen3MoeHybridTransformerModel.SmallRowPath.MoeQ5KMr);
+            long kgu0 = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.KQuantMmvqGateUp);
+            var on = Run(true);
+            long forwards = (256 / rows) * 3 + (256 % rows == 0 ? 0 : 3);
+            if (rows == 1)
+                Assert.Equal(40 * forwards, vk.Q4MoeFusedLayersTotal - fused0);   // every decode forward records all 40 layers on the fused chain
+            else
+                Assert.Equal(8 * forwards, vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.KQuantMmvqGateUp) - kgu0);   // layers 32-39 take the K-quant gate/up MMVQ
+            Assert.True(vk.SmallRowPathCount(VulkanQwen3MoeHybridTransformerModel.SmallRowPath.MoeQ5KMr) > q5mr0, "the Q5_K multi-row pick never ran");
+            var off = Run(false);
+            _output.WriteLine($"rows={rows}: V2 on mean KL {on.MeanKl:E3} top-1 {on.Top1:P1} | pre-V2 control {off.MeanKl:E3} top-1 {off.Top1:P1} over {on.N} positions (floor {NoiseFloorKl})");
+            Assert.True(on.MeanKl < VulkanGateFactor * NoiseFloorKl, $"mean KL {on.MeanKl:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
+            Assert.True(on.Top1 > 0.9, $"top-1 {on.Top1:P1} too low");
+        }
+        finally { VulkanQwen3MoeHybridTransformerModel.KQuantV2 = true; }
+    }
+
+    /// <summary>
     /// The merged tensors (<c>attn_qkv_gate</c> ~800 MB in total, <c>hc_*_down_inject</c>, <c>ssm_beta_alpha</c>) are aliased only in the by-name table: a load must not
     /// upload them twice or host-stage them (CLAUDE.md rule 3). Reads the #2044 load-summary ledger.
     /// </summary>
