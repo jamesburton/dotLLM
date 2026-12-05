@@ -602,7 +602,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     // fence round trip each and distorts a 2000-dispatch decode), each stage writes a BOTTOM_OF_PIPE timestamp into the one command buffer
     // and the delta to the previous stamp is charged to the stage label. The run keeps its real submission structure.
     internal static bool StageTimestamps { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_STAGE_TS") == "1";
-    private const int TsMax = 8192;
+    private const int TsMax = 32768;   // #2239 P2: row-blocked GR reads stamp per block (pp2048 at 64-row blocks needs ~11K)
     private nint _tsPool;
     private int _tsCount;
     private readonly string[] _tsLabels = new string[TsMax];
@@ -1478,6 +1478,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             _state.AttnOutput, _state.NormOutput,
             outputDim: attnW.OOutputDim, inputDim: attnW.OInputDim, seqLen: seqLen);
         if (_currentLora is not null) ApplyLoraVk(cmdBuf, absoluteLayerIdx, "o_proj", _state.AttnOutput, _state.NormOutput, seqLen, attnW.OInputDim, attnW.OOutputDim);   // #2121: input is the sigmoid-gated attention output
+        TmStage("attn_oproj", seqLen);   // #2239 P0: profile-only stamp, no barrier (the unprofiled command stream is unchanged); was charged to the caller's next stamp
     }
 
     // ── MoE FFN ──────────────────────────────────────────────────────────────
@@ -2288,6 +2289,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     internal bool Q8GateUpMmvq { get; set; }
 
     /// <summary>
+    /// Profile-only (#2239 P0): the grouped-MoE tile and rows-per-expert COUNT rows (<c>tiles(count,not ms)</c>, <c>tilesT*</c>, <c>activeExperts</c>,
+    /// <c>expertsWithRows[*]</c>). Each one is a synchronous device download in the middle of the forward: in GPU-timestamp mode it drains the queue
+    /// while the host is still recording, which fabricated ~60 ms of <c>~split_gap</c> per pp512 forward and made the profiled wall ~60 ms longer than
+    /// the plain one. Off by default, also while stage profiling; <c>DOTLLM_VK_MOE_PROFILE_COUNTS=1</c> at startup or setting this turns it on (counts only,
+    /// never read the stage milliseconds of such a run).
+    /// </summary>
+    internal static bool MoeProfileCounts { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_PROFILE_COUNTS") == "1";
+
+    /// <summary>
     /// Profile-only (#1334/#1349): reads the per-expert group offsets back and accumulates how many tiles each candidate token-tile width
     /// would need (sum of ceil(rows/T) over experts), the active-expert count and a rows-per-expert histogram, so the token-tile roofline
     /// uses the real routing distribution. Keys are counts, not milliseconds. Never runs outside <c>MoeStageProfileEnabled</c>.
@@ -2449,10 +2459,13 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 if (MoeStageProfileEnabled)
                 {
                     MoeStage("tile_list_build");
-                    Span<float> raw = stackalloc float[6];
-                    _device.Download(_state.MoeGroupDispatchArgs, raw);
-                    _moeStageMs["tiles(count,not ms)"] = _moeStageMs.GetValueOrDefault("tiles(count,not ms)") + BitConverter.SingleToUInt32Bits(raw[1]);
-                    _moeStageLast = System.Diagnostics.Stopwatch.GetTimestamp();
+                    if (MoeProfileCounts)
+                    {
+                        Span<float> raw = stackalloc float[6];
+                        _device.Download(_state.MoeGroupDispatchArgs, raw);
+                        _moeStageMs["tiles(count,not ms)"] = _moeStageMs.GetValueOrDefault("tiles(count,not ms)") + BitConverter.SingleToUInt32Bits(raw[1]);
+                        _moeStageLast = System.Diagnostics.Stopwatch.GetTimestamp();
+                    }
                 }
                 // #2239 V4: Q4_K gate/up on the int8 cooperative-matrix grouped GEMM (same Q8_1 activations, same tile list) when switched on.
                 var cm1 = Cm1GateUp && moeW.W1QuantType == QuantizationType.Q4_K
@@ -2533,11 +2546,14 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             if (MoeStageProfileEnabled)
             {
                 MoeStage("tile_list_build");
-                Span<float> raw = stackalloc float[6];
-                _device.Download(_state.MoeGroupDispatchArgs, raw);   // uint triples reinterpreted as float bits
-                _moeStageMs["tiles(count,not ms)"] = _moeStageMs.GetValueOrDefault("tiles(count,not ms)") + BitConverter.SingleToUInt32Bits(raw[1]);
-                ProfileRoutingDistribution(numE);
-                _moeStageLast = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (MoeProfileCounts)
+                {
+                    Span<float> raw = stackalloc float[6];
+                    _device.Download(_state.MoeGroupDispatchArgs, raw);   // uint triples reinterpreted as float bits
+                    _moeStageMs["tiles(count,not ms)"] = _moeStageMs.GetValueOrDefault("tiles(count,not ms)") + BitConverter.SingleToUInt32Bits(raw[1]);
+                    ProfileRoutingDistribution(numE);
+                    _moeStageLast = System.Diagnostics.Stopwatch.GetTimestamp();
+                }
             }
             if (iqGateUp is not null)
             {
