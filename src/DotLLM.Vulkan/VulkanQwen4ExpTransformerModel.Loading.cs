@@ -29,7 +29,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
 
     /// <summary>Bytes per token of the K/V + indexer caches in the current K/V format (what the load log and the server's context line report).</summary>
     public static long KvBytesPerToken(ModelConfig config)
-        => Qwen4ExpResidencyPlan.ContextBytes(config, 4096, KvStorage == VulkanKvStorage.F16 ? 2 : 4, IndexerRawF16) / 4096;   // 4096: amortises the pooled keys' +1 block
+        => Qwen4ExpResidencyPlan.ContextBytes(config, 4096, KvElementBytes(EffectiveKvStorage), IndexerRawF16) / 4096;   // 4096: amortises the pooled keys' +1 block
 
     /// <summary>The capacity granule: the fit search rounds to multiples of this many tokens.</summary>
     internal const int CapacityGranule = 256;
@@ -60,12 +60,33 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
     public static bool HostEmbedding { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_QWEN4EXP_HOST_EMBED") != "0";
 
     /// <summary>
-    /// Element format of the QSA layers' K/V rows (issue #437), read when a cache is created. <c>DOTLLM_VK_QWEN4EXP_KV=f16</c> halves the K/V footprint
-    /// (24 instead of 48 KiB per token at the released geometry); F32 is the default until the accuracy delta is accepted. F16 caches are read only by the
-    /// QSA gather kernel (exact dense attention below the budget runs through it too), so they need the QSA indexer on.
+    /// Element format of the QSA layers' K/V rows (issue #437), read when a sequence state or cache is created. F16 is the default since #2239 P1
+    /// (KL-gated against the llama.cpp CPU oracle, whose own cache is F16): half the F32 K/V bytes per token, and the attention reads half the bytes.
+    /// <c>DOTLLM_VK_QWEN4EXP_KV=f32</c> restores F32 (opt-out / A/B control); <c>q8_0</c> selects 36-byte Q8_0 blocks (#2254). Non-F32 caches are read
+    /// only by the QSA kernels (the gather kernel and the dense flash kernel below the QSA budget), so with the QSA indexer off
+    /// (<c>DOTLLM_VK_QWEN4EXP_QSA=0</c>) <see cref="EffectiveKvStorage"/> falls back to F32.
     /// </summary>
-    public static VulkanKvStorage KvStorage { get; set; } =
-        string.Equals(Environment.GetEnvironmentVariable("DOTLLM_VK_QWEN4EXP_KV"), "f16", StringComparison.OrdinalIgnoreCase) ? VulkanKvStorage.F16 : VulkanKvStorage.F32;
+    public static VulkanKvStorage KvStorage { get; set; } = ParseKvStorage(Environment.GetEnvironmentVariable("DOTLLM_VK_QWEN4EXP_KV"));
+
+    /// <summary>Parses a <c>DOTLLM_VK_QWEN4EXP_KV</c> value: <c>f32</c>, <c>f16</c>, <c>q8_0</c> (or <c>q8</c>); unset or anything else = F16.</summary>
+    internal static VulkanKvStorage ParseKvStorage(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        "f32" => VulkanKvStorage.F32,
+        "q8_0" or "q8" => VulkanKvStorage.Q8_0,
+        _ => VulkanKvStorage.F16,
+    };
+
+    /// <summary>The K/V format a new state gets: <see cref="KvStorage"/>, or F32 when the QSA indexer is disabled (only the QSA kernels read the narrow formats).</summary>
+    public static VulkanKvStorage EffectiveKvStorage => VulkanQwen4ExpQsa.Enabled ? KvStorage : VulkanKvStorage.F32;
+
+    /// <summary>Bytes per cached K or V element of <paramref name="storage"/> (4, 2, or 36/32 for Q8_0 blocks).</summary>
+    internal static double KvElementBytes(VulkanKvStorage storage) => storage switch
+    {
+        VulkanKvStorage.F32 => 4,
+        VulkanKvStorage.F16 => 2,
+        VulkanKvStorage.Q8_0 => (double)VulkanKvStorageExtensions.Q8BlockBytes / VulkanKvStorageExtensions.Q8BlockElements,
+        _ => throw new NotSupportedException($"qwen4exp K/V format {storage}"),
+    };
 
     /// <summary>
     /// Store the indexer's raw (pre-pooling) keys as F16 (<c>DOTLLM_VK_QWEN4EXP_IDX_F16=1</c>): 2 of the ~6 KiB per token the indexer holds. The pooled
@@ -155,7 +176,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         // to the model's context and then halved until the plan fits the device - never below the dense limit.
         int denseLimit = q4.IndexerBlockSize > 0 ? q4.IndexerTopK + q4.IndexerBlockSize - 1 : config.MaxSequenceLength;
         int floorCapacity = Math.Min(config.MaxSequenceLength, denseLimit);
-        bool f16Kv = KvStorage == VulkanKvStorage.F16;
+        var kvFormat = EffectiveKvStorage;
+        bool f16Kv = kvFormat != VulkanKvStorage.F32;
         int? explicitCtx = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_QWEN4EXP_CONTEXT"), out int envCtx) && envCtx > 0 ? envCtx
             : RequestedContextTokens is > 0 ? RequestedContextTokens : null;
         int requested = explicitCtx ?? (f16Kv ? DefaultContextCapacityF16 : DefaultContextCapacity);
@@ -168,7 +190,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         Qwen4ExpResidencyPlan MakePlan(int capacity)
         {
             var p = Qwen4ExpResidencyPlan.Create(tensors, config, residentCapacity, capacity, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes,
-                integerDot: device.HasIntegerDotProduct, kvElementBytes: KvStorage == VulkanKvStorage.F16 ? 2 : 4, rawKeysF16: IndexerRawF16, expertSlots: slots);
+                integerDot: device.HasIntegerDotProduct, kvElementBytes: KvElementBytes(kvFormat), rawKeysF16: IndexerRawF16, expertSlots: slots);
             if (edge0Pack is not null)
             {
                 // The skeleton table has no experts, D/U or n-gram table: add what the pack uploads (banks, BF16 router, D, U) and the host-only FP8 table.
@@ -188,10 +210,10 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
             plan = MakePlan(kvCapacity);
             Console.Error.WriteLine($"[dotLLM] qwen4exp context capacity reduced from {requestedCapacity} to {kvCapacity} tokens to fit the device " +
                                     $"(K/V + indexer caches cost {perTokenBytes / 1024.0:F1} KiB per token)." +
-                                    (f16Kv ? "" : " DOTLLM_VK_QWEN4EXP_KV=f16 halves the K/V part."));
+                                    (f16Kv ? "" : " Leaving DOTLLM_VK_QWEN4EXP_KV unset (F16) halves the K/V part."));
         }
         Console.Error.WriteLine($"[dotLLM] qwen4exp context capacity: {kvCapacity} tokens ({(explicitCtx is null ? "default" : "requested " + explicitCtx)}; " +
-                                $"{(f16Kv ? "F16" : "F32")} K/V + indexer keys {perTokenBytes / 1024.0:F1} KiB per token = {perTokenBytes * (double)kvCapacity / (1 << 30):F2} GiB " +
+                                $"{kvFormat.ToString().ToUpperInvariant()} K/V + indexer keys {perTokenBytes / 1024.0:F1} KiB per token = {perTokenBytes * (double)kvCapacity / (1 << 30):F2} GiB " +
                                 "reserved at the full window, allocated lazily). Raise it with --ctx-size or DOTLLM_VK_QWEN4EXP_CONTEXT.");
         if (!plan.Fits)
         {

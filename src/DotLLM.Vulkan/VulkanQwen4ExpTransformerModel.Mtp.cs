@@ -458,7 +458,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
         // #820: only what is NOT resident yet counts. The per-forward scratch (DOTLLM_VK_PLANNED_ROWS) is allocated at load and is already in
         // `live`; the old estimate added a flat 1 GiB for it again (and KV at full capacity without the indexer), which alone made the 79 GiB
         // UD-Q4_K_XL decline a head that measured +2.08 GiB in total.
-        int kvBytesPerElement = KvStorage == VulkanKvStorage.F16 ? 2 : 4;
+        double kvBytesPerElement = KvElementBytes(EffectiveKvStorage);
         long context = Qwen4ExpResidencyPlan.ContextBytes(Config, _kvCapacity, kvBytesPerElement, IndexerRawF16);
         long headKv = 2L * _kvCapacity * Config.NumKvHeads * Config.HeadDim * sizeof(float);   // the head's own one-layer F32 K/V (CreateMtpState)
         long absorb = (long)AbsorbChunk * _streams * _hidden * 4 * 8;

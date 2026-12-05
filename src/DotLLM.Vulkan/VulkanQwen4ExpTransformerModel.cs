@@ -120,7 +120,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     private readonly GdnPostScanGateF32Kernel _sigmoidGate;
     private readonly int _hidden, _streams, _lowRank, _vocab, _kvCapacity;
     private readonly float _eps;
-    private readonly VulkanQwen4ExpSequenceState _defaultState;
+    private VulkanQwen4ExpSequenceState _defaultState;
     private readonly long _weightBytes;
     private readonly VulkanQwen4ExpQsa _qsa;
     private readonly bool _hostEmbedding;
@@ -288,11 +288,11 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     internal DeviceMemoryAdmissionException ContextOverflow(int reach)
         => new($"qwen4exp on Vulkan serves a {Config.MaxSequenceLength}-token context window (K/V and indexer caches sized for {_kvCapacity}); " +
                $"this call would reach {reach}. Shorten the prompt or max_tokens, or restart with a larger --ctx-size (DOTLLM_VK_QWEN4EXP_CONTEXT) if the device has the memory " +
-               "(K/V + indexer cost 55.5 KiB per token with F32 K/V, 31.5 with DOTLLM_VK_QWEN4EXP_KV=f16).");
+               $"(K/V + indexer cost {KvBytesPerToken(Config) / 1024.0:F1} KiB per token in the current {EffectiveKvStorage} K/V format).");
 
     private VulkanKvStorage ResolveKvStorage()
     {
-        var s = KvStorage;
+        var s = EffectiveKvStorage;
         if (s == VulkanKvStorage.F16 && !_qsa.F16Supported)
             throw new NotSupportedException("DOTLLM_VK_QWEN4EXP_KV=f16 needs qsa_attention_f16kv.spv / convert_f32_to_f16_range.spv next to the other SPIR-V blobs.");
         return s;
@@ -319,7 +319,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         catch (Interop.VulkanException e) when (e.ErrorCode is -2 or -1)   // out of device / host memory
         {
             throw new InvalidOperationException(
-                $"Out of device memory growing the K/V + indexer caches to {positions} positions ({e.Message}). Use DOTLLM_VK_QWEN4EXP_KV=f16 or a shorter context.", e);
+                $"Out of device memory growing the K/V + indexer caches to {positions} positions ({e.Message}). Use DOTLLM_VK_QWEN4EXP_KV=q8_0 or a shorter context.", e);
         }
         if (grew)
         {
@@ -328,6 +328,22 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         }
         return grew;
     }
+
+    /// <summary>
+    /// Test / probe hook (#2239 P1): re-creates the default sequence state in the CURRENT <see cref="KvStorage"/>, so one loaded model can score or time
+    /// several K/V formats in the same process (the format is otherwise fixed when the state is created at load).
+    /// </summary>
+    internal void RebuildDefaultStateForTest()
+    {
+        _core.Q4Submit.DrainPipelined();
+        var old = _defaultState;
+        _defaultState = CreateState();
+        old.Dispose();
+        _core.Q4InvalidateCaches(); _qsa.InvalidateDescriptorCaches();
+    }
+
+    /// <summary>Test hook: the K/V format of the default sequence state's cache (creates the cache if needed).</summary>
+    internal VulkanKvStorage DefaultStateKvStorage => _defaultState.OwnKv.Storage;
 
     /// <summary>Test hook: how many forwards re-created a K/V or indexer buffer.</summary>
     internal long CacheGrowths { get; private set; }
