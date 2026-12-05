@@ -107,7 +107,7 @@ public sealed class Qwen4Exp35BRouterIdentityTests
             var ids = OracleTokens(256);
             VulkanQwen3MoeMoeUpload.LayerBundle.RouterSelect = 1;   // main flow = F32 router
             VulkanQwen3MoeHybridTransformerModel.RouterShadow = 5;  // candidate = the Q8_0 router, read as the default path reads it for the row count
-            foreach (var (rows, label) in new[] { (1, "decode 1 row (fused chain, Q8_1 activations)"), (8, "8-row verify (Q8_1)"), (64, "64-row prefill") })
+            foreach (var (rows, label) in new[] { (1, "decode 1 row (fused chain, F32 activations)"), (8, "8-row verify (F32 activations)"), (64, "64-row prefill") })
             {
                 var a = new List<int[]>(); var b = new List<int[]>();
                 vk.ResetSequenceState();

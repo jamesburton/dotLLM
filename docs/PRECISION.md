@@ -954,6 +954,8 @@ The router is a small matrix (Qwen4-35B: 256 x 2048, 2 MiB F32 per layer) that s
 **One activation contract: F32 activations at every row count, on every device.** An earlier draft read Q8_1 activations at 1 to 8 rows (reusing the fused norm's quantized row) and F32 or F16 above; one token then saw different router arithmetic depending on batch shape
 (MTP draft step vs absorb, chunked vs one-shot prefill) and the Vulkan MTP parity tests regressed. It is not allowed to depend on the row count.
 
+Vulkan, real Qwen4-35B-A3B (Strix, 2026-12-05, F32 vs `q8_0` opt-in): KL vs llama.cpp CPU on wiki-c256 0.0252 vs 0.0270, 8K chunk 0.0196 vs 0.0197, pp512 geometry 0.0188 vs 0.0206, decode / verify rows 1 / 3 / 5: 0.0184 / 0.0190 / 0.0182 vs 0.0168 / 0.0190 / 0.0211 (noise floor 0.0216); top-8 set identical on the same router input 96.1-96.6% (every change sits at a k/(k+1) logit gap below 0.032); speed: 1 / 3 / 5 rows within about 3% either way, 512-row prefill 10% slower with Q8_0. Nothing in the data favours the flip.
+
 The table below describes the Q8_0 opt-in path. With the default, no Q8_0 copy is built or uploaded.
 
 | device | storage | kernel (activations F32, F32 accumulate) | hosts opted in | not narrowed |
