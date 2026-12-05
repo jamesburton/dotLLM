@@ -184,6 +184,21 @@ public sealed class Qwen4Exp35BRealModelTests
     }
 
     /// <summary>
+    /// #2239 V4: the other gates run 32- and 128-row forwards (~1-4 rows per expert); the pp512 benchmark geometry (512 rows, ~16 rows per expert, the
+    /// grouped MoE tiles, split-K choices and the pipelined half-layer submits that only engage there) is otherwise never scored. Same 8K oracle chunk
+    /// as <see cref="Vulkan_Kl_OnA8KChunk_WhereTheQsaIndexerSelects"/>, prefilled in 512-row forwards, so the scored half covers 8 full pp512 chunks.
+    /// </summary>
+    [SkippableFact]
+    [Trait("Category", "GPU")]
+    public void Vulkan_Kl_OnA8KChunk_In512RowForwards_ThePp512Geometry()
+    {
+        SkipUnlessReady("wiki-c8192.kld", gpu: true);
+        var s = ScoreVulkan("wiki-c8192.kld", 1, 512);
+        Assert.True(s.MeanKl < VulkanGateFactor * NoiseFloorKl, $"mean KL {s.MeanKl:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
+        Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
+    }
+
+    /// <summary>
     /// The merged tensors (<c>attn_qkv_gate</c> ~800 MB in total, <c>hc_*_down_inject</c>, <c>ssm_beta_alpha</c>) are aliased only in the by-name table: a load must not
     /// upload them twice or host-stage them (CLAUDE.md rule 3). Reads the #2044 load-summary ledger.
     /// </summary>

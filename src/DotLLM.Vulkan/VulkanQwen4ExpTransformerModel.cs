@@ -608,6 +608,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         {
             if (PipelinedSplitDepth > 0) { submit.SplitSubmitPipelined(PipelinedSplitDepth); cmd = submit.CommandBuffer; PipelinedHalfSplits++; }
             else { End(); Begin(); }
+            _core.Q4Stage("~split_gap");   // profile-only: the boundary's idle time gets its own row instead of landing in the next half's first stage
         }
 
         // Splitting a long prefill into per-half-layer submissions keeps each under the driver watchdog (the hybrid model does the same);

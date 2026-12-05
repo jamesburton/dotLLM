@@ -320,7 +320,8 @@ List<double> PfRun(int total, int hist, int reps, int prof, int chunk, StringBui
 void Setp(string name, string val)
 {
     var parts = name.Split('.');
-    var t = typeof(VulkanQwen4ExpTransformerModel).Assembly.GetType("DotLLM.Vulkan." + parts[0]) ?? throw new Exception("no type " + parts[0]);
+    var asm = typeof(VulkanQwen4ExpTransformerModel).Assembly;
+    var t = asm.GetType("DotLLM.Vulkan." + parts[0]) ?? asm.GetType("DotLLM.Vulkan.Kernels." + parts[0]) ?? throw new Exception("no type " + parts[0]);
     var pi = t.GetProperty(parts[1], System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic) ?? throw new Exception("no prop");
     object v = pi.PropertyType == typeof(bool) ? (val == "1" || val == "true") : Convert.ChangeType(val, pi.PropertyType);
     pi.SetValue(null, v);

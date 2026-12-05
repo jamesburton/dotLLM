@@ -396,6 +396,60 @@ public sealed class VulkanQwen4ExpParityTests
     }
 
     /// <summary>
+    /// #2239 V4: a long prefill's half-layer boundaries submit WITHOUT a host wait (pipelined ring of fenced command buffers). Same queue, same
+    /// barriers, so the logits must be BIT-IDENTICAL to the old submit-and-wait split (depth 0) and to one unsplit command buffer, at every ring
+    /// depth, including depth 1 (the ring is full after every split, so every boundary retires the previous half). The counter proves the
+    /// pipelined split actually ran (2 boundaries per layer). Variant 22 (grouped MMQ MoE, 160 rows) and 4 (K-quant banks) cover both MoE arms.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(22, 160)]
+    [InlineData(4, 96)]
+    public void PipelinedHalfLayerSplits_AreBitIdenticalToSubmitAndWait(int variant, int T)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        int priorDepth = VulkanQwen4ExpTransformerModel.PipelinedSplitDepth, priorSplit = VulkanQwen4ExpTransformerModel.SplitAbove;
+        try
+        {
+            using var rig = new Q4eRig(Build(variant), spvDir);
+            var ids = Ids(T, rig.Config.VocabSize, seed: 41);
+            var pos = Enumerable.Range(0, T).ToArray();
+            float[] Run(int depth, int splitAbove, out long splits)
+            {
+                VulkanQwen4ExpTransformerModel.PipelinedSplitDepth = depth;
+                VulkanQwen4ExpTransformerModel.SplitAbove = splitAbove;
+                long s0 = rig.Vk.PipelinedHalfSplits;
+                var r = Q4eRig.Row(rig.Vk.Forward(ids, pos, -1), 0);
+                splits = rig.Vk.PipelinedHalfSplits - s0;
+                return r;
+            }
+            var waited = Run(0, 16, out long w0);
+            var one = Run(3, 1000000, out long w1);
+            var d3 = Run(3, 16, out long s3);
+            var d1 = Run(1, 16, out long s1);
+            var d3b = Run(3, 16, out _);
+            Assert.Equal(0, w0);
+            Assert.Equal(0, w1);
+            Assert.Equal(2L * rig.Config.NumLayers, s3);
+            Assert.Equal(2L * rig.Config.NumLayers, s1);
+            void Same(float[] a, float[] b, string what)
+            {
+                for (int i = 0; i < a.Length; i++)
+                    Assert.True(BitConverter.SingleToInt32Bits(a[i]) == BitConverter.SingleToInt32Bits(b[i]), $"{what}: logit {i} {a[i]:G9} vs {b[i]:G9}");
+            }
+            Same(waited, one, "submit-and-wait split vs one command buffer");
+            Same(waited, d3, "pipelined depth 3");
+            Same(waited, d1, "pipelined depth 1");
+            Same(waited, d3b, "pipelined depth 3, repeat");
+            Assert.Contains(waited, x => x != 0f);
+        }
+        finally
+        {
+            VulkanQwen4ExpTransformerModel.PipelinedSplitDepth = priorDepth;
+            VulkanQwen4ExpTransformerModel.SplitAbove = priorSplit;
+        }
+    }
+
+    /// <summary>
     /// #823: IQ3_S / IQ4_XS gate+up and IQ4_NL down banks stay PACKED on the device and take the indexed IQ MMVQ arms. Same proof style as the
     /// legacy-quant test: record-time branch counters plus a perturbation (DOTLLM_VK_IQ_RESIDENT=0 widens the banks to F32 and routes the scalar
     /// kernels; the logits must move, and both must stay oracle-close). Both gate/up and down are checked on 640-wide experts with 256 hidden.
