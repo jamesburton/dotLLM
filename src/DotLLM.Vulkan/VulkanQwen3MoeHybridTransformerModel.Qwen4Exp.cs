@@ -72,6 +72,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     {
         // Diagnostics only (#2239 S0), both off by default: the class suffix labels the MoE stage rows, the census logs per-layer counter deltas.
         if (MoeStageProfileEnabled) Q4MoeClass = Q4MoeClassLast = MoeClassLabel(bundle);
+        _q4RouteLayer = layer;
         if (!Q4CensusEnabled) { RecordMoeLayer(cmdBuf, bundle, postAttnNormWeight: null, seqLen, Config.HiddenSize, Config.NormEpsilon); Q4MoeClass = null; return; }
         var moe0 = (long[])MoePathCounts.Clone(); var sr0 = (long[])SmallRowPathCounts.Clone(); long f0 = Q4MoeFusedLayers, c0 = Q4CombineFusedLayers;
         RecordMoeLayer(cmdBuf, bundle, postAttnNormWeight: null, seqLen, Config.HiddenSize, Config.NormEpsilon);
@@ -82,6 +83,44 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         if (Q4CombineFusedLayers != c0) parts.Add("Q4CombineFused");
         Q4MoeClass = null;
         Q4CensusLog.Add((layer, seqLen, MoeClassLabel(bundle), string.Join(" ", parts)));
+    }
+
+    /// <summary>
+    /// Diagnostic (#2239 multi-row experts), timing/analysis only, off by default: 1 = capture the 2..8-row top-k expert ids of every layer
+    /// (read with <see cref="Q4TakeRouteCapture"/>); 2 = overwrite rows 1..N-1 of the ids with row 0's (perfect expert reuse ceiling arm: OUTPUTS ARE GARBAGE).
+    /// </summary>
+    internal static int Q4RouteDebug { get; set; }
+    private int _q4RouteLayer = -1;
+    private VulkanDevice.Buffer? _q4RouteCapture;
+    private const int RouteCaptureSlots = 64;
+
+    private void RecordRouteDebug(nint cmdBuf, int seqLen, int topK)
+    {
+        int bytes = seqLen * topK * sizeof(int);
+        if (Q4RouteDebug == 1 && _q4RouteLayer >= 0 && seqLen * topK <= RouteCaptureSlots)
+        {
+            _q4RouteCapture ??= _device.AllocateDeviceLocal(256L * RouteCaptureSlots * sizeof(int));
+            if (_q4RouteLayer >= 256) return;
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+            RecordCopyBufferRange(cmdBuf, _state.MoeTopkIndices, _q4RouteCapture, 0, (ulong)(_q4RouteLayer * RouteCaptureSlots * sizeof(int)), (ulong)bytes);
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+        }
+        else if (Q4RouteDebug == 2)
+        {
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+            for (int r = 1; r < seqLen; r++)
+                RecordCopyBufferRange(cmdBuf, _state.MoeTopkIndices, _state.MoeTopkIndices, 0, (ulong)(r * topK * sizeof(int)), (ulong)(topK * sizeof(int)));
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+        }
+    }
+
+    /// <summary>Reads back the ids captured by <see cref="Q4RouteDebug"/> = 1: <c>[layers][RouteCaptureSlots]</c>, valid slots = rows * topK.</summary>
+    internal int[] Q4TakeRouteCapture(int layers)
+    {
+        var raw = new float[layers * RouteCaptureSlots];
+        if (_q4RouteCapture is null) return new int[raw.Length];
+        _device.Download(_q4RouteCapture, raw);
+        return System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(raw.AsSpan()).ToArray();
     }
 
     /// <summary>Diagnostic (#2239 S0): per-layer record of which MoE arms ran (counter deltas around one <see cref="Q4RecordMoe"/>). Off unless <see cref="Q4CensusEnabled"/>.</summary>
