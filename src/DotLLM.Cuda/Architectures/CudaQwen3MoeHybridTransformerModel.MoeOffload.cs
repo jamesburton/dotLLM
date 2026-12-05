@@ -40,6 +40,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>The load-time placement decision (for logs and tests), or null when no offload was considered.</summary>
     public string? MoeOffloadSummary { get; private set; }
 
+    /// <summary>The placement plan's measured free device bytes (at planning, after the PTX modules loaded) and its estimate of the device weights it then uploaded, for checking the estimate against the real upload; null without a plan.</summary>
+    internal (long FreeBytes, long DeviceBytes)? PlannedDeviceBytes { get; private set; }
+
     /// <summary>Bytes of each layer's routed expert banks (gate + up + down) as stored in the file.</summary>
     internal static long[] RoutedBytesPerLayer(IReadOnlyDictionary<string, GgufTensorDescriptor> tensors, int numLayers)
     {
@@ -87,7 +90,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// layers' experts on the CPU that bring the device weights plus the reserve (default 512 MiB) plus an F16 KV cache for the served context (default
     /// 4096 tokens, attention layers only) under the free device memory, and leaves room for the GPU leg's expert ring once any layer is on the CPU.
     /// </summary>
-    private static (int CpuLayers, string Summary) PlanHybridCpuMoe(MoeOffloadOptions options, GgufFile gguf, ModelConfig config, int attentionLayers, bool qwen4Exp = true)
+    private static (int CpuLayers, string Summary, long FreeBytes, long DeviceBytes) PlanHybridCpuMoe(MoeOffloadOptions options, GgufFile gguf, ModelConfig config, int attentionLayers, bool qwen4Exp = true)
     {
         long[] routed = RoutedBytesPerLayer(gguf.TensorsByName, config.NumLayers);
         long weightBytes = EstimateDeviceWeightBytes(gguf, config, qwen4Exp);
@@ -113,7 +116,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         string summary = $"MoE experts on CPU: {n} of {config.NumLayers} layer(s) (--n-cpu-moe {(cpu == MoeOffloadOptions.AllLayers ? "all" : cpu.ToString())}), "
             + $"{kept / 1048576} MiB read from the mmap'd GGUF; {(weightBytes - kept) / 1048576} MiB device weights, {(long)free / 1048576} MiB free, "
             + $"{reserve / 1048576} MiB reserved (KV for {ctx} tokens included).";
-        return (cpu, summary);
+        return (cpu, summary, (long)free, weightBytes - kept);
     }
 
     /// <summary>

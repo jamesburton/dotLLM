@@ -444,13 +444,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // ── Routed experts on the CPU (#2184): planned before any upload, from the measured free memory ──
         int cpuMoeLayers = 0;
         string? moeSummary = null;
+        (long FreeBytes, long DeviceBytes)? plannedBytes = null;
         Action<string> moeLog = moeOffload?.Log ?? Console.Error.WriteLine;
         {
             int attnLayers = 0;
             for (int i = 0; i < config.NumLayers; i++) if (config.HybridLayout!.LayerKind[i] == HybridLayerKind.Attention) attnLayers++;
             // No options = every expert resident, admitted like --moe-offload off: the fit check runs in every mode, before the first allocation (#2184 review B1).
             var planned = PlanHybridCpuMoe(moeOffload ?? new MoeOffloadOptions { Mode = MoeOffloadMode.Off }, gguf, config, attnLayers, qwen4Exp);
-            if (moeOffload is not null) (cpuMoeLayers, moeSummary) = planned;
+            if (moeOffload is not null) { (cpuMoeLayers, moeSummary, _, _) = planned; plannedBytes = (planned.FreeBytes, planned.DeviceBytes); }
             if (cpuMoeLayers > 0)
             {
                 int threads = moeOffload!.CpuThreads ?? CudaTransformerModel.DefaultCpuLegThreads();
@@ -604,6 +605,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             }
         }
         else built.MoeOffloadSummary = moeSummary;
+        built.PlannedDeviceBytes = plannedBytes;
         return built;
         }
         catch
