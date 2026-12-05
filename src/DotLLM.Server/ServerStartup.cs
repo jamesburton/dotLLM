@@ -542,7 +542,7 @@ public static class ServerStartup
     /// <summary>
     /// Issue #1324: qwen4exp on Vulkan sizes its K/V + indexer caches at load, so the serve options that decide the window are handed to it first:
     /// <c>--ctx-size</c> becomes the requested capacity (reduced to what fits the device) and the K/V is stored as F16 unless
-    /// <c>DOTLLM_VK_QWEN4EXP_KV</c> says otherwise (24 instead of 48 KiB per token; measured against F32 in docs/ATTENTION.md).
+    /// <c>DOTLLM_VK_QWEN4EXP_KV</c> says otherwise (half the F32 bytes; the library default too since #2239 P1, measured in docs/ATTENTION.md).
     /// </summary>
     /// <param name="config">The checkpoint's configuration.</param>
     /// <param name="options">Server options.</param>
