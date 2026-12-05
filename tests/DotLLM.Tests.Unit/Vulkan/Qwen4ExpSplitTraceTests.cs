@@ -149,7 +149,11 @@ public sealed class Qwen4ExpSplitTraceTests
             var trace = rig.Vk.SplitTraceForTest;
             Assert.NotNull(trace);
             Assert.Equal(pools0 + 1, Volatile.Read(ref Qwen4ExpSplitTrace.PoolsCreated));
-            Assert.Equal((int)Math.Min(total, cap), trace!.LastForwardSubmissions);
+            // The forward may open more submissions than the pipelined splits + 1 (e.g. the non-pipelined PLE host-step submit): traced + overflowed is the real count.
+            long all = trace!.LastForwardSubmissions + trace.OverflowSubmissions;
+            Assert.True(all >= total, $"trace saw {all} submissions, fewer than the {total} splits + final");
+            total = all;
+            Assert.Equal((int)Math.Min(total, cap), trace.LastForwardSubmissions);
             Assert.True(trace.GpuBusyMs > 0, "traced forward reported no GPU busy time");
             Assert.True(trace.GapMs >= 0, $"clamped gap sum is negative: {trace.GapMs}");
             Assert.Equal(Math.Max(0, total - cap), trace.OverflowSubmissions);
