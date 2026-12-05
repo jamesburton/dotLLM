@@ -122,7 +122,7 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | `Olmo2`, `SmolLM3`, Granite with non-foldable scalars | applies | applies (#2160) | applies |
 | `Qwen3HybridDense` (Bonsai 2 / 2.5) | applies | applies (also on a `--gpu-layers N` CUDA/CPU split, both halves, #2143) | applies |
 | `Qwen3MoeHybrid` | applies (experts, GDN, attention, shared expert, router `mlp.gate`, shared-expert gate vector; #2121, #2131) | applies (same sites incl. the router / gate-vector hooks; RTX 3060: 91/91 at `1f99a40a`) | applies (same sites; any rank; #2121, #2131, #2143) |
-| `Qwen4Exp` | applies | applies (#2168; RTX 3060: `CudaQwen4ExpLoraTests` 32/32) | refuses |
+| `Qwen4Exp` | applies (QSA, GDN, routed experts, shared expert, router, shared-expert gate, gated-residual mixers; #2252) | applies (same sites; #2168, #2252) | applies (same sites; any rank; #2161, #2252) |
 | `Lfm2Moe` | applies (router + experts included, #2210) | applies (#2210; RTX 3060 36/36 at 4e9c9366) | applies conv / attention / dense-FFN / router / routed experts (#2210; any rank) |
 | `Inkling2` | applies (every linear site incl. router, experts and loop controllers; image + LoRA; #2143) | None (no CUDA model) | applies (same sites, any rank, image + LoRA; #2143) |
 | `NemotronH`, `NemotronHMoe`, `Mamba3`, `Olala` | refuses | refuses (Mamba-3, Nemotron-H; others have no CUDA model) | refuses |
