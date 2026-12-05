@@ -1,4 +1,5 @@
 using DotLLM.Vulkan;
+using DotLLM.Tests.Unit.Models.Qwen4Exp;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -74,7 +75,9 @@ public sealed class VulkanQwen4ExpDecodeOverlapTests
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         const int T = 24;
         var ids = VulkanQwen4ExpParityTests.Ids(T, 128, seed: 59);
-        using var rig = new Q4eRig(VulkanQwen4ExpParityTests.Build(11), spvDir);
+        // Q8_0 gated-residual down / up / inject, as in the real UD-Q4_K_M file (the default fixtures keep Q4_K down and an F32 inject, which never take the shared quantize)
+        var quant = Q4eQuant.RealMixQ51 with { HcDown = DotLLM.Core.Configuration.QuantizationType.Q8_0, HcUp = DotLLM.Core.Configuration.QuantizationType.Q8_0, Inject = DotLLM.Core.Configuration.QuantizationType.Q8_0 };
+        using var rig = new Q4eRig(Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Real512x640, quant), spvDir);
         bool prior = VulkanQwen4ExpTransformerModel.GrShareQuant;
         try
         {

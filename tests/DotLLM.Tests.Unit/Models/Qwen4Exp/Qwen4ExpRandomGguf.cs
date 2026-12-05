@@ -47,6 +47,8 @@ internal sealed record Q4eQuant
     public QuantizationType HcDown { get; init; } = QuantizationType.F32;
     /// <summary>Gated-residual up projections (F32 unless a fixture mirrors the ISTA files' BF16 ones, #823).</summary>
     public QuantizationType HcUp { get; init; } = QuantizationType.F32;
+    /// <summary>Gated-residual inject projections (F32 by default; Q8_0 mirrors the real UD-Q4_K_M file's merged <c>hc_*_down_inject</c>, #2239).</summary>
+    public QuantizationType Inject { get; init; } = QuantizationType.F32;
     public QuantizationType Embed { get; init; } = QuantizationType.F32;
     public QuantizationType Table { get; init; } = QuantizationType.F32;
     public QuantizationType Indexer { get; init; } = QuantizationType.F32;
@@ -289,7 +291,10 @@ internal static class Qwen4ExpRandomGguf
                 Norm(b + m + "norm.weight", hcDim);
                 Mat(b + m + "down.weight", hcDim, g.HcLowRank, q.HcDown);
                 Mat(b + m + "up.weight", g.HcLowRank, hcDim, q.HcUp, gain: 2f);
-                Add(b + m + "inject.weight", [hcDim, S], Randn((long)hcDim * S, 1f / MathF.Sqrt(hcDim)), QuantizationType.F32);
+                if (q.Inject == QuantizationType.F32)
+                    Add(b + m + "inject.weight", [hcDim, S], Randn((long)hcDim * S, 1f / MathF.Sqrt(hcDim)), QuantizationType.F32);
+                else
+                    Mat(b + m + "inject.weight", hcDim, S, q.Inject);
             }
 
             if (attention)
