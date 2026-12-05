@@ -1801,6 +1801,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// </summary>
     internal static bool TokenGroupedEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG") != "0";
 
+    /// <summary>
+    /// Token grouping on every hybrid-MoE host (Qwen3.5/3.6, LFM2-MoE, ...), not only qwen4exp. Off by default until those hosts have a non-LoRA
+    /// 2..8-row test that asserts the path (their current suites run it only under LoRA, which disables it). <c>DOTLLM_VK_MOE_TG_ALL=1</c> opts in.
+    /// </summary>
+    internal static bool TokenGroupedAllHosts { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_ALL") == "1";
+
     /// <summary>Largest row count the token-grouped kernels take.</summary>
     internal static int TokenGroupedMaxRows { get; set; } = 8;
 
@@ -2649,9 +2655,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         bool fusedGlue = grouped && _kernels.MoeExpandGatherGroup is not null && _kernels.MoeWeightedScatterGrouped is not null
             && (hidden & 3) == 0;
         // #2239 multi-row experts: 2..8-row steps read each selected expert's weights once for all the tokens that selected it.
-        var tgGateUp = !grouped && TokenGroupedRows(seqLen, topK, lora, moeW) && moeW.W1QuantType == moeW.W3QuantType
+        // qwen4exp (no post-attention norm) by default: the other hybrid-MoE hosts have no non-LoRA 2..8-row test asserting this path yet (DOTLLM_VK_MOE_TG_ALL=1 opts them in).
+        bool tgHost = postAttnNormWeight is null || TokenGroupedAllHosts;
+        var tgGateUp = !grouped && tgHost && TokenGroupedRows(seqLen, topK, lora, moeW) && moeW.W1QuantType == moeW.W3QuantType
             && _kernels.MoeTg(moeW.W1QuantType, TokenGroupedGateUpRows) is { } tgu && (interm % tgu.RowsPerGroup) == 0 && (hidden % 256) == 0 ? tgu : null;
-        var tgDown = !grouped && TokenGroupedRows(seqLen, topK, lora, moeW)
+        var tgDown = !grouped && tgHost && TokenGroupedRows(seqLen, topK, lora, moeW)
             && _kernels.MoeTg(moeW.W2QuantType, TokenGroupedDownRows) is { } tgd && (hidden % tgd.RowsPerGroup) == 0 && (interm % 256) == 0 ? tgd : null;
         // ... and SwiGLU + the down projection's Q8_1 quantize in one dispatch (bit-identical to the pair; the F32 activation is only read by LoRA).
         bool tgSwiGluQuant = tgDown is not null && TokenGroupedFusedSwiGlu && _kernels.SwiGluQuantizeRows is not null && (interm % 32) == 0;
