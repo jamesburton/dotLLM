@@ -662,14 +662,38 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
         DeferredRestores--;   // counted as an immediate restore
     }
 
+    /// <summary>
+    /// #2239 V3b: the verify's snapshot scan mirrors the decode scan's arm (row-split at d_state 128). <c>DOTLLM_VK_Q4E_SNAP_MIRROR=0</c> (or setting this)
+    /// restores the old LDS-fused twin (A/B and identity diagnostics only: its state differs from 1-row decode by re-association ULPs).
+    /// </summary>
+    internal static bool SnapMirrorDecode { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_SNAP_MIRROR") != "0";
+
+    private bool _snapKernelMirrors;
+
+    private GdnScanMultiTokenSnapshotF32Kernel CreateSnapKernel()
+    {
+        _snapKernelMirrors = SnapMirrorDecode;
+        return _snapKernelMirrors
+            ? GdnScanMultiTokenSnapshotF32Kernel.Create(_device, _spvDir!, _core.Q4Kernels.GdnScanMultiToken.ActiveVariant, Config.GdnConfig!.Value.DState)
+            : GdnScanMultiTokenSnapshotF32Kernel.Create(_device, _spvDir!);
+    }
+
     private Q4GdnRowSnapshots EnsureRowSnapshots(int rows)
     {
+        if (_snapKernel is not null && _snapKernelMirrors != SnapMirrorDecode)
+        {
+            _snapKernel.Dispose();
+            _snapKernel = CreateSnapKernel();
+            if (_snapGdn is { } old) _snapGdn = new Q4GdnRowSnapshots { Kernel = _snapKernel, Gdn = old.Gdn, Conv = old.Conv };
+        }
         if (_snapGdn is { } cur && _snapCapacity >= rows) return cur;
         if (_spvDir is null) throw new NotSupportedException("No SPIR-V directory: row snapshots are unavailable.");
         FlushPendingRestore();   // the pending copies read the buffers about to be replaced
         _snapGdn?.Dispose();
         _snapGdn = null;
-        _snapKernel ??= GdnScanMultiTokenSnapshotF32Kernel.Create(_device, _spvDir);
+        // #2239 V3b: mirror the arm the decode scan runs (row-split at d_state 128), as the hybrid host does since #1220. The default LDS-fused twin
+        // differs from the row-split decode scan by re-association ULPs, so every verify left a GDN state that 1-row decode would not have produced.
+        _snapKernel ??= CreateSnapKernel();
         var gdn = _defaultState.Gdn;
         int layers = gdn.NumGdnLayers;
         long sb = (long)gdn.GdnStateElements * sizeof(float), cb = (long)gdn.ConvStateElements * sizeof(float);
