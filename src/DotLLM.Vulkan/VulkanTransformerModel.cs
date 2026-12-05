@@ -65,6 +65,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// </summary>
     public bool SupportsRuntimeLora => Config is null || !IsGemma4Backbone;
 
+    /// <inheritdoc/>
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => SupportsRuntimeLora;
+
     private bool IsGemma4Backbone => Config.Architecture is DotLLM.Core.Configuration.Architecture.Gemma4 or DotLLM.Core.Configuration.Architecture.DiffusionGemma;
 
     private ILoraAdapter? _loraValidated;   // last adapter that passed RequireAdapterAcceptable: the per-forward check is one reference compare

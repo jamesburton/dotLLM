@@ -1,4 +1,4 @@
-﻿using System.Runtime.CompilerServices;
+using System.Runtime.CompilerServices;
 using System.Buffers;
 using System.Numerics.Tensors;
 using DotLLM.Core.Attention;
@@ -31,6 +31,10 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// MoE FFN, any other projection name); MLA attention applies q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o (#2143); an attention-only adapter on a MoE model is applied. A model that is not yet constructed (reflection) reports the class-level capability.
     /// </summary>
     public bool SupportsRuntimeLora => _weights is null || !_isGemma4;
+
+    /// <inheritdoc/>
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => SupportsRuntimeLora;
 
     private ILoraAdapter? _loraValidated;   // last adapter that passed RequireAdapterAcceptable: the per-forward check is one reference compare
 
