@@ -599,36 +599,18 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
         => ForwardCore(tokenIds, positions, deviceId, state, kvCache, lastTokenLogitsOnly, snapRows: 0, adapter: adapter);
 
     /// <inheritdoc/>
-    public void RequireAdapterAcceptable(ILoraAdapter adapter) => Qwen4ExpLoraContext.RequireAcceptable(adapter, Config);
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+        => Qwen4ExpLoraContext.RequireAcceptable(adapter, Config, l => (uint)l < (uint)_blocks.Length && _blocks[l].Edge0 is not null, nameof(Qwen4ExpTransformerModel));
 
     private ILoraAdapter? _validatedAdapter;
     private readonly Qwen4ExpLoraContext _lora;
 
+    /// <summary>Whole-adapter admission (<see cref="RequireAdapterAcceptable"/>: DoRA, sites, shapes, Edge0 MoE sites), cached per adapter instance; runs before any state is touched.</summary>
     private void ValidateAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _validatedAdapter)) return;
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(Qwen4ExpTransformerModel));   // #2171
-        Qwen4ExpLoraContext.Validate(adapter, Config);
-        RequireNoEdge0MoeSites(adapter);
+        RequireAdapterAcceptable(adapter);
         _validatedAdapter = adapter;
-    }
-
-    /// <summary>
-    /// An Edge0 latent-MoE layer runs its router, shared expert and routed experts through the Edge0 pack, which has no adapter hook (#2162 tracks it): an adapter that targets any MoE site
-    /// (routed experts, shared expert, router, shared-expert gate) of such a layer is refused naming the sites, never silently dropped.
-    /// </summary>
-    private void RequireNoEdge0MoeSites(ILoraAdapter adapter)
-    {
-        if (adapter.EnumerateWeights() is not { } entries) return;
-        List<string>? bad = null;
-        foreach (var (layer, proj, _, _) in entries)
-            if ((uint)layer < (uint)_blocks.Length && _blocks[layer].Edge0 is not null
-                && (proj.StartsWith("mlp.experts.", StringComparison.Ordinal) || Qwen4ExpLoraSites.IsMoeNonExpert(proj)))
-                (bad ??= []).Add($"layer {layer} '{proj}'");
-        if (bad is not null)
-            throw new LoraNotSupportedException(
-                $"LoRA adapter '{adapter.Name}': {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")} target an Edge0 latent-MoE layer, whose experts, router and shared expert " +
-                "run through the Edge0 pack and have no LoRA hook; the adapter is refused rather than half applied.");
     }
 
     /// <summary>
@@ -694,6 +676,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
                                 Qwen4ExpMtpState? mtp = null)
     {
         ArgumentNullException.ThrowIfNull(state);
+        if (adapter is not null) ValidateAdapter(adapter);   // #2252 review: whole-adapter admission before the state reset / any row invalidation below
         int T = tokenIds.Length;
         if (T == 0 || T != positions.Length) throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
         if (ReferenceEquals(state, _defaultState) && positions[0] == 0 && state.Length != 0) state.Reset();
@@ -712,7 +695,6 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
         _snapValid = false;   // any forward moves the live state on: earlier row snapshots no longer describe it
         foreach (var p in state.Ple) p?.InvalidateRows();
         foreach (var q in state.Qsa) q?.Indexer.InvalidateRows();
-        if (adapter is not null) ValidateAdapter(adapter);
         if (snapRows > 0) BeginRowRecording(state, snapRows, T);
         _lora.Adapter = adapter;   // consulted by the projections for the duration of this call only (not reentrant, like TransformerModel)
         try

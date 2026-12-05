@@ -102,7 +102,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         => ApplyLoraVk(cmdBuf, layer, proj, x, y, rows, inputDim, outputDim);
 
     /// <summary>True while a LoRA adapter is active and targets <paramref name="proj"/> of <paramref name="layer"/> (lets a host skip a fused path that has no delta hook).</summary>
-    internal bool Q4LoraTargets(int layer, string proj) => _currentLora is { } l && l.Get(layer, proj) is not null;
+    /// <remarks>A non-counting probe (<see cref="VulkanLoraAdapter.Has(int, string)"/>, #2219): the delta's own apply is the read. Honours the wrong-layer mutants like the apply.</remarks>
+    internal bool Q4LoraTargets(int layer, string proj) => _currentLora is { } l && l.Scale != 0f && l.Has(LoraLayerOf(layer), proj);
+
+    /// <summary>Test seam (#2252): the active LoRA mutant, for the host-side mutants (<see cref="LoraMutantVk.InjectAfterActivation"/>).</summary>
+    internal LoraMutantVk Q4LoraMut => LoraMut;
 
     internal void Q4RecordMatmul(nint cmdBuf, VulkanDevice.Buffer weights, QuantizationType qt, VulkanDevice.Buffer input,
         VulkanDevice.Buffer output, int outputDim, int inputDim, int seqLen, bool xqReady = false)

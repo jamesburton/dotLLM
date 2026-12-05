@@ -81,13 +81,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _validatedAdapter)) return;
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaQwen3MoeHybridTransformerModel));   // #2171
         if (_q4 is not null)
         {
-            // #2168 / #2252: the CPU model's site contract (names, layer kinds, shapes, the model-level head mixer). The Qwen3.5 name check below does not know the
-            // gated-residual mixers (they are not Qwen3.5 sites: adding them there would let the Qwen3.5 hosts admit a site they have no hook for), so a qwen4exp trunk stops here
-            // after confirming the device layers really hold the MoE sites it admitted.
-            Qwen4ExpLoraContext.Validate(adapter, Config);
+            // #2168 / #2252: the CPU model's admission (DoRA, names, layer kinds, shapes, the model-level head mixer), every refusal a LoraNotSupportedException naming the site
+            // (server 400 lora_not_supported). The Qwen3.5 name check below does not know the gated-residual mixers (they are not Qwen3.5 sites: adding them there would let the
+            // Qwen3.5 hosts admit a site they have no hook for), so a qwen4exp trunk stops here after confirming the device layers really hold the MoE sites it admitted.
+            // This host loads no Edge0 skeleton (CudaModelLoader refuses it), so there is no Edge0 MoE layer to exclude.
+            Qwen4ExpLoraContext.RequireAcceptable(adapter, Config, isEdge0MoeLayer: null, nameof(CudaQwen3MoeHybridTransformerModel));
             if (adapter.EnumerateWeights() is { } entries)
                 foreach (var (layer, proj, _, _) in entries)
                     if (Qwen4ExpLoraSites.IsMoeNonExpert(proj) && NonExpertSiteShape(layer, proj) is null)
@@ -96,6 +96,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             _validatedAdapter = adapter;
             return;
         }
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaQwen3MoeHybridTransformerModel));   // #2171
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(CudaQwen3MoeHybridTransformerModel));
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(CudaQwen3MoeHybridTransformerModel), _layers.Length, Config.HiddenSize,
             layer => (_layers[layer].Moe.NumExperts, _layers[layer].Moe.IntermediateSize), NonExpertSiteShape);

@@ -457,19 +457,19 @@ public sealed unsafe class Qwen4ExpLoraTests : IDisposable
         int T = 6;
         int[] ids = Ids.AsSpan(0, T).ToArray();
         var (sIn, sOut) = Qwen4ExpLoraSites.Shape(cfg, "mlp.shared_expert.up_proj")!.Value;
-        Assert.Contains("layer 1 projection 'mlp.shared_expert.up_proj'", Assert.Throws<ArgumentException>(() =>
+        Assert.Contains("layer 1 projection 'mlp.shared_expert.up_proj'", Assert.Throws<LoraNotSupportedException>(() =>
             model.Forward(ids, Pos(T), -1, null, OneSite(cfg, 1, "mlp.shared_expert.up_proj", sIn, sOut + 1))).Message);
-        Assert.Contains("'mlp.gate'", Assert.Throws<ArgumentException>(() =>
+        Assert.Contains("'mlp.gate'", Assert.Throws<LoraNotSupportedException>(() =>
             model.Forward(ids, Pos(T), -1, null, OneSite(cfg, 2, "mlp.gate", cfg.HiddenSize, cfg.Moe!.NumExperts + 1))).Message);
         var (dIn, dOut) = Qwen4ExpLoraSites.Shape(cfg, "attn_hyper_connection.input_mix_weight_down")!.Value;
-        Assert.Contains("'attn_hyper_connection.input_mix_weight_down'", Assert.Throws<ArgumentException>(() =>
+        Assert.Contains("'attn_hyper_connection.input_mix_weight_down'", Assert.Throws<LoraNotSupportedException>(() =>
             model.Forward(ids, Pos(T), -1, null, OneSite(cfg, 0, "attn_hyper_connection.input_mix_weight_down", dIn, dOut + 1))).Message);
         // the head mixer is model level: a transformer layer does not own it, and the sentinel layer owns nothing else
-        Assert.Contains("model-level", Assert.Throws<ArgumentException>(() =>
+        Assert.Contains("model-level", Assert.Throws<LoraNotSupportedException>(() =>
             model.Forward(ids, Pos(T), -1, null, OneSite(cfg, 0, "hyper_connection_mixer.input_mix_weight_up", dOut, dIn))).Message);
-        Assert.Throws<ArgumentException>(() => model.Forward(ids, Pos(T), -1, null, OneSite(cfg, -1, "mlp.gate", cfg.HiddenSize, cfg.Moe!.NumExperts)));
+        Assert.Throws<LoraNotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, OneSite(cfg, -1, "mlp.gate", cfg.HiddenSize, cfg.Moe!.NumExperts)));
         // the head mixer has no block-inject projection
-        Assert.Throws<NotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, OneSite(cfg, -1, "hyper_connection_mixer.block_inject_weight", dIn, cfg.Qwen4Exp!.HyperConnectionCount)));
+        Assert.Throws<LoraNotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, OneSite(cfg, -1, "hyper_connection_mixer.block_inject_weight", dIn, cfg.Qwen4Exp!.HyperConnectionCount)));
     }
 
     [Fact]
@@ -511,7 +511,7 @@ public sealed unsafe class Qwen4ExpLoraTests : IDisposable
         var (model, cfg) = Load("base.gguf");
         var bad = OneSite(cfg, 0, proj, cfg.HiddenSize, 32);
         int T = 8;
-        var ex = Assert.Throws<NotSupportedException>(() => model.Forward(Ids.AsSpan(0, T), Pos(T), -1, null, bad));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => model.Forward(Ids.AsSpan(0, T), Pos(T), -1, null, bad));
         Assert.Contains("not supported on qwen4exp", ex.Message);
         Assert.Contains(proj, ex.Message);
         // the rejected call advanced nothing: the model still computes the same thing as a fresh one
@@ -530,19 +530,71 @@ public sealed unsafe class Qwen4ExpLoraTests : IDisposable
         int[] ids = Ids.AsSpan(0, T).ToArray();
 
         var qsaOnGdn = OneSite(cfg, 0, "q_proj", hidden, 2 * cfg.NumAttentionHeads * cfg.HeadDim);
-        Assert.Contains("Gated-DeltaNet layer", Assert.Throws<ArgumentException>(() => model.Forward(ids, Pos(T), -1, null, qsaOnGdn)).Message);
+        Assert.Contains("Gated-DeltaNet layer", Assert.Throws<LoraNotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, qsaOnGdn)).Message);
 
         var gdnOnQsa = OneSite(cfg, 3, "in_proj_qkv", hidden, convDim);
-        Assert.Contains("QSA attention layer", Assert.Throws<ArgumentException>(() => model.Forward(ids, Pos(T), -1, null, gdnOnQsa)).Message);
+        Assert.Contains("QSA attention layer", Assert.Throws<LoraNotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, gdnOnQsa)).Message);
 
         // the QSA q_proj is the FUSED q|gate projection: a plain nH*d-wide factor (what a generic adapter would carry) must not pass
         var unfused = OneSite(cfg, 3, "q_proj", hidden, cfg.NumAttentionHeads * cfg.HeadDim);
-        Assert.Contains("does not match", Assert.Throws<ArgumentException>(() => model.Forward(ids, Pos(T), -1, null, unfused)).Message);
+        Assert.Contains("does not match", Assert.Throws<LoraNotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, unfused)).Message);
 
         var wrongIn = OneSite(cfg, 1, "out_proj", hidden, 5);
-        Assert.Contains("layer 1 projection 'out_proj'", Assert.Throws<ArgumentException>(() => model.Forward(ids, Pos(T), -1, null, wrongIn)).Message);
+        Assert.Contains("layer 1 projection 'out_proj'", Assert.Throws<LoraNotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, wrongIn)).Message);
 
         var oob = OneSite(cfg, cfg.NumLayers, "o_proj", cfg.NumAttentionHeads * cfg.HeadDim, hidden);
-        Assert.Contains("layers", Assert.Throws<ArgumentException>(() => model.Forward(ids, Pos(T), -1, null, oob)).Message);
+        Assert.Contains("layers", Assert.Throws<LoraNotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, oob)).Message);
+    }
+
+    // ── shared admission (#2252 review): DoRA and Edge0 MoE sites in Qwen4ExpLoraContext.RequireAcceptable, before any state is touched ──
+
+    /// <summary>
+    /// The shared admission every qwen4exp host calls refuses DoRA and, on an Edge0 latent-MoE layer, ONLY the MoE sites (routed experts, shared expert, router, shared-expert gate),
+    /// naming them; the same layer's gated-residual / attention sites and another layer's MoE sites stay admissible. Every refusal is the typed <see cref="LoraNotSupportedException"/>.
+    /// </summary>
+    [Fact]
+    public void SharedAdmission_RefusesDora_AndOnlyTheMoeSitesOfAnEdge0Layer()
+    {
+        var (_, cfg) = Load("base.gguf");
+        static bool Edge0(int l) => l == 1;
+        var (gIn, gOut) = Qwen4ExpLoraSites.Shape(cfg, "mlp.gate")!.Value;
+        var (dIn, dOut) = Qwen4ExpLoraSites.Shape(cfg, "mlp_hyper_connection.input_mix_weight_down")!.Value;
+        var router1 = OneSite(cfg, 1, "mlp.gate", gIn, gOut);
+        var ex = Assert.Throws<LoraNotSupportedException>(() => Qwen4ExpLoraContext.RequireAcceptable(router1, cfg, Edge0));
+        Assert.Contains("layer 1 'mlp.gate'", ex.Message);
+        Assert.Contains("Edge0", ex.Message);
+        int inter = cfg.Moe!.MoeIntermediateSize;
+        Assert.Contains("layer 1 'mlp.experts.2.down_proj'", Assert.Throws<LoraNotSupportedException>(() =>
+            Qwen4ExpLoraContext.RequireAcceptable(OneSite(cfg, 1, "mlp.experts.2.down_proj", inter, cfg.HiddenSize), cfg, Edge0)).Message);
+        // not over-refused: the Edge0 layer's mixer site, and the router of a non-Edge0 layer, are admitted; without a predicate the router on layer 1 is admitted too
+        Qwen4ExpLoraContext.RequireAcceptable(Adapter("ok", [new Site(1, "mlp_hyper_connection.input_mix_weight_down", dIn, dOut, new float[dOut * Rank], new float[Rank * dIn]),
+                                                             new Site(2, "mlp.gate", gIn, gOut, new float[gOut * Rank], new float[Rank * gIn])]), cfg, Edge0);
+        Qwen4ExpLoraContext.RequireAcceptable(router1, cfg);
+        // DoRA is refused by the shared admission (before any site check)
+        var dora = new LoraAdapter("dora", Rank, Alpha, ["mlp.gate"]);
+        nint a = LoraAdapter.AllocAligned(gOut * Rank), b = LoraAdapter.AllocAligned(Rank * gIn), m = LoraAdapter.AllocAligned(gOut);
+        dora.AddLayerWeights(2, "mlp.gate", new LoraLayerWeights(a, b, gIn, gOut, MagnitudeHandle: m));
+        _d.Add(dora);
+        Assert.Contains("DoRA", Assert.Throws<LoraNotSupportedException>(() => Qwen4ExpLoraContext.RequireAcceptable(dora, cfg)).Message);
+    }
+
+    /// <summary>
+    /// A refused adapter on an uncached position-0 forward leaves the model-owned sequence as it was (#2252 review: admission runs before the state reset): the base sequence it
+    /// interrupted continues and equals the uninterrupted run.
+    /// </summary>
+    [Fact]
+    public void RefusedAdapter_AtPositionZero_LeavesTheSequenceStateUntouched()
+    {
+        var (model, cfg) = Load("base.gguf");
+        int T = 8;
+        int[] ids = Ids.AsSpan(0, T).ToArray();
+        model.ResetSequenceState();
+        model.Forward(ids, Pos(T), -1).Dispose();
+        var want = Rows(model.Forward([3], [T], -1));                 // the uninterrupted decode
+        model.ResetSequenceState();
+        model.Forward(ids, Pos(T), -1).Dispose();
+        var bad = OneSite(cfg, 0, "lm_head", cfg.HiddenSize, 32);
+        Assert.Throws<LoraNotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, bad));   // a new sequence from position 0: would reset the state if it got that far
+        Assert.Equal(want, Rows(model.Forward([3], [T], -1)));       // the base sequence continues
     }
 }

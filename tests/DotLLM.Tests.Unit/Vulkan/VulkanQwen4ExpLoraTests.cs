@@ -398,21 +398,155 @@ public sealed class VulkanQwen4ExpLoraTests : IDisposable
 
     // ─────────────────────────────── identity ───────────────────────────────
 
-    [SkippableFact]
-    public void NullAdapter_AndZeroScaleAdapter_AreBitIdenticalToTheBase()
+    /// <summary>The K-quant 256-wide fixture with Q8_0 gated-residual inject weights: every fused route an active adapter bypasses exists here (fused single-token MoE decode, grouped coopmat prefill experts, fused norm + inject read).</summary>
+    private Q4eRig FusedRoutesRig(string spvDir)
+        => Rig(spvDir, geo: Qwen4ExpRandomGguf.KQuant256 with { Layers = 8 }, quant: Q4eQuant.KQuant with { HcInject = QuantizationType.Q8_0 });
+
+    /// <summary>Counters of the routes a forward took (fused / grouped / bypass / delta dispatch).</summary>
+    private static long[] Routes(Q4eRig r)
+        => [r.Vk.MoeFusedLayers, r.Vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.GroupedPrefill), r.Vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.SharedOverlap),
+            r.Vk.GrNormInjectReads, r.Vk.GrNormInjectLoraBypasses, r.Vk.LoraSingleTokenMoeBypasses, r.Vk.LoraSiteDispatches, r.Vk.LoraExpertDispatches];
+
+    private static readonly string[] RouteNames = ["fusedMoeDecode", "groupedPrefill", "sharedOverlap", "normInject", "normInjectLoraBypass", "loraMoeBypass", "loraSiteDispatch", "loraExpertDispatch"];
+
+    /// <summary>
+    /// Prefill of <paramref name="prefillRows"/> rows then two single-row decodes with <paramref name="ad"/>, from position 0: the logits rows and the per-route counter deltas.
+    /// </summary>
+    private static (List<float[]> Rows, long[] Routes) RunWithRoutes(Q4eRig r, int prefillRows, ILoraAdapter? ad)
+    {
+        var ids = Ids(prefillRows, r.Config.VocabSize, seed: 17);
+        var before = Routes(r);
+        var rows = Trajectory(r, ids, 2, ad, [12, 19]);
+        var after = Routes(r);
+        return (rows, after.Zip(before, (a, b) => a - b).ToArray());
+    }
+
+    /// <summary>
+    /// The zero-scale identity check on the fused-routes fixture: bit-identical logits AND the same routes as no adapter (the fused MoE decode chain, the grouped coopmat experts,
+    /// the overlapped shared chain and the fused norm + inject read all run; no delta is dispatched, nothing is bypassed). Returns why it failed, or null.
+    /// </summary>
+    private string? ZeroScaleMismatch(Q4eRig r, int prefillRows, ILoraAdapter zero)
+    {
+        var (plain, baseRoutes) = RunWithRoutes(r, prefillRows, null);
+        var (z, zeroRoutes) = RunWithRoutes(r, prefillRows, zero);
+        _out.WriteLine($"T={prefillRows}: base routes [{string.Join(", ", RouteNames.Zip(baseRoutes, (n, v) => $"{n} {v}"))}]");
+        _out.WriteLine($"T={prefillRows}: zero routes [{string.Join(", ", RouteNames.Zip(zeroRoutes, (n, v) => $"{n} {v}"))}]");
+        Assert.True(baseRoutes[0] > 0 && baseRoutes[1] > 0 && baseRoutes[3] > 0,
+            $"the base run did not take the fused routes this test guards (fused decode {baseRoutes[0]}, grouped prefill {baseRoutes[1]}, norm + inject {baseRoutes[3]}): the zero-scale check would be vacuous");
+        var bad = new List<string>();
+        for (int i = 0; i < plain.Count; i++)
+        {
+            int diffs = plain[i].Zip(z[i], (a, b) => BitConverter.SingleToInt32Bits(a) != BitConverter.SingleToInt32Bits(b)).Count(d => d);
+            if (diffs > 0) bad.Add($"step {i}: {diffs} logits differ bitwise (relL2 {RelL2(plain[i], z[i]):E3})");
+        }
+        for (int i = 0; i < RouteNames.Length; i++)
+            if (baseRoutes[i] != zeroRoutes[i]) bad.Add($"route {RouteNames[i]}: base {baseRoutes[i]} vs zero-scale {zeroRoutes[i]}");
+        return bad.Count == 0 ? null : string.Join("; ", bad);
+    }
+
+    private LoraAdapter ZeroScaleAdapter(Q4eLoraKit kit, ModelConfig cfg)
+    {
+        var sites = Q4eLoraKit.Sites(cfg, seed: 6, ExpertLayers);
+        int k = 0;
+        foreach (var kind in Qwen4ExpLoraTests.NewKinds) sites.AddRange(Q4eLoraKit.NewSites(cfg, seed: 80 + k++, kind));
+        return kit.Adapter("zero", sites, alpha: 0f);
+    }
+
+    /// <summary>
+    /// #2252 review: a zero-scale adapter is a no-adapter request on Vulkan qwen4exp too (as on CUDA and CPU): bit-identical logits and the base model's routes, at prefill rows (grouped
+    /// experts, fused norm + inject, 24 and 40 rows) and at the single-row decodes (fused MoE chain). A null adapter is the base path, and nothing leaks into the model afterwards.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(24)]
+    [InlineData(40)]
+    public void NullAdapter_AndZeroScaleAdapter_AreBitIdenticalToTheBase(int prefillRows)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         var kit = Kit();
-        using var rig = Rig(spvDir);
-        var ids = Ids(32, rig.Config.VocabSize);
-        var zero = kit.Adapter("zero", Q4eLoraKit.Sites(rig.Config, seed: 6, ExpertLayers), alpha: 0f);
-        var live = kit.Adapter("live", Q4eLoraKit.Sites(rig.Config, seed: 6, ExpertLayers));
-
+        using var rig = FusedRoutesRig(spvDir);
+        var ids = Ids(prefillRows, rig.Config.VocabSize);
         var plain = Vk(rig, ids, 0, null);
         Assert.Equal(plain, LastRow(rig.Vk.Forward(ids, Pos(ids.Length), -1, (IKvCache?)null, (ILoraAdapter?)null)));   // null adapter: the base path
-        Assert.Equal(plain, Vk(rig, ids, 0, zero));                                                                      // alpha 0: every delta is exactly 0
+        var zero = ZeroScaleAdapter(kit, rig.Config);
+        Assert.Null(ZeroScaleMismatch(rig, prefillRows, zero));
+        var live = kit.Adapter("live", Q4eLoraKit.Sites(rig.Config, seed: 6, ExpertLayers));
         Assert.NotEqual(plain, Vk(rig, ids, 0, live));
         Assert.Equal(plain, Vk(rig, ids, 0, null));                                                                      // nothing leaked into the model afterwards
+    }
+
+    /// <summary>Mutant (<c>ZeroScaleRunsBase = false</c>: the zero-scale adapter is staged and dispatched like a live one): the zero-scale identity check above must fail.</summary>
+    [SkippableTheory]
+    [InlineData(24)]
+    [InlineData(40)]
+    public void ZeroScaleShortCircuitMutant_IsCaught(int prefillRows)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var kit = Kit();
+        using var rig = FusedRoutesRig(spvDir);
+        var zero = ZeroScaleAdapter(kit, rig.Config);
+        rig.Vk.ZeroScaleRunsBase = false;
+        string? why;
+        try { why = ZeroScaleMismatch(rig, prefillRows, zero); }
+        finally { rig.Vk.ZeroScaleRunsBase = true; }
+        _out.WriteLine($"mutant (no zero-scale short-circuit), T={prefillRows}: {why ?? "NOT CAUGHT"}");
+        Assert.NotNull(why);
+    }
+
+    // ─────────────────────────────── #2250 fused norm + inject read (dev merge hazard) ───────────────────────────────
+
+    /// <summary>
+    /// The fused norm + inject read (#2250: Q8_0 inject, &gt;= <c>GrNormInjectMinRows</c> rows) applies the inject-gain activation inside the kernel, so an adapted
+    /// <c>block_inject_weight</c> (whose delta joins BEFORE that activation) must take the unfused read on that layer. Q8_0 gated-residual inject on an otherwise F32 checkpoint, an
+    /// inject-site adapter on every layer, 24 and 40 prefill rows: the Vulkan adapter effect matches the CPU's, the base run took the fused kernel and the adapter run bypassed it on
+    /// every targeted read. Mutant <c>InjectAfterActivation</c> (keep the fused kernel: the delta lands after the activation) must break CPU parity.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(24)]
+    [InlineData(40)]
+    public void InjectDelta_OnTheFusedNormInjectRoute_JoinsBeforeTheActivation(int T)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        Skip.If(VulkanQwen4ExpTransformerModel.GrNormInjectMinRows is 0 or > 24, $"GrNormInjectMinRows = {VulkanQwen4ExpTransformerModel.GrNormInjectMinRows}: the fused norm + inject read is off at {T} rows");
+        var kit = Kit();
+        using var rig = Rig(spvDir, quant: Q4eQuant.F32 with { HcInject = QuantizationType.Q8_0 });
+        var sites = Q4eLoraKit.NewSites(rig.Config, seed: 91, "attn_hyper_connection.block_inject_weight", gain: 2f)
+            .Concat(Q4eLoraKit.NewSites(rig.Config, seed: 92, "mlp_hyper_connection.block_inject_weight", gain: 2f)).ToList();
+        var ad = kit.Adapter("inject", sites);
+        var ids = Ids(T, rig.Config.VocabSize);
+        var cpuBase = LastRow(rig.Cpu.Forward(ids, Pos(T), -1));
+        var cpu = LastRow(rig.Cpu.Forward(ids, Pos(T), -1, (IKvCache?)null, ad));
+
+        long r0 = rig.Vk.GrNormInjectReads;
+        var vkBase = Vk(rig, ids, 0, null);
+        long baseFused = rig.Vk.GrNormInjectReads - r0;
+        int prior = VulkanQwen4ExpTransformerModel.GrNormInjectMinRows;
+        float[] vkBaseUnfused;
+        try { VulkanQwen4ExpTransformerModel.GrNormInjectMinRows = 0; vkBaseUnfused = Vk(rig, ids, 0, null); }
+        finally { VulkanQwen4ExpTransformerModel.GrNormInjectMinRows = prior; }
+
+        long f0 = rig.Vk.GrNormInjectReads, b0 = rig.Vk.GrNormInjectLoraBypasses;
+        var vk = Vk(rig, ids, 0, ad);
+        long adFused = rig.Vk.GrNormInjectReads - f0, adBypassed = rig.Vk.GrNormInjectLoraBypasses - b0;
+
+        rig.Vk.LoraMut = VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.InjectAfterActivation;
+        float[] vkMut;
+        long mutFused;
+        try { long m0 = rig.Vk.GrNormInjectReads; vkMut = Vk(rig, ids, 0, ad); mutFused = rig.Vk.GrNormInjectReads - m0; }
+        finally { rig.Vk.LoraMut = VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.None; }
+
+        float effect = RelL2(cpu, cpuBase);
+        float pathGap = RelL2(vkBase, vkBaseUnfused);                                   // fused (F32 inject) vs unfused (F16-staged GEMM) base reads
+        float baseGap = MathF.Max(RelL2(cpuBase, vkBase), RelL2(cpuBase, vkBaseUnfused));
+        float bound = 0.05f * effect + 2 * baseGap;
+        float err = RelL2(cpu, vk), errMut = RelL2(cpu, vkMut);
+        _out.WriteLine($"T={T}: fused reads base {baseFused}, adapter {adFused} (bypassed {adBypassed}), mutant {mutFused}; layers {rig.Config.NumLayers}");
+        _out.WriteLine($"T={T}: effect {effect:E3}; base gap {baseGap:E3} (fused-vs-unfused path gap {pathGap:E3}); vk-vs-cpu healthy {err:E3}, mutant {errMut:E3}; bound {bound:E3} (mutant at {errMut / bound:F1}x)");
+        Assert.True(baseFused >= 2 * rig.Config.NumLayers, $"the base run did not take the fused norm + inject read on every layer ({baseFused}): the hazard is not exercised");
+        Assert.True(adFused == 0 && adBypassed == 2 * rig.Config.NumLayers, $"the adapter run should bypass every targeted fused read: fused {adFused}, bypassed {adBypassed}");
+        Assert.True(mutFused == baseFused, $"the mutant must keep the fused read ({mutFused} of {baseFused})");
+        Assert.True(effect > 0.02f, $"the inject adapter barely moves the CPU logits ({effect:E3})");
+        Assert.True(err < bound, $"vulkan vs cpu with the inject adapter: {err:E3} >= bound {bound:E3}");
+        Assert.True(errMut > 2 * bound, $"InjectAfterActivation was not caught: {errMut:E3} vs bound {bound:E3}");
     }
 
     [SkippableFact]
@@ -473,6 +607,43 @@ public sealed class VulkanQwen4ExpLoraTests : IDisposable
         ], -1);
         Assert.Equal(want1, LastRow(res[0])); Assert.Equal(want2, LastRow(res[1]));
         Assert.NotEqual(want1, plain1);
+    }
+
+    /// <summary>
+    /// #2252 review: a batch whose request 1 carries an adapter the device cannot admit is refused BEFORE request 0 runs: neither sequence state advances, no delta is dispatched, and
+    /// the same batch then runs normally and equals the solo runs. Request 0's adapter is already cached and its scratch sized, so without the batch-level admission request 0 would run
+    /// (and advance its state) before request 1's upload was refused.
+    /// </summary>
+    [SkippableFact]
+    public void ForwardBatch_RefusedAdapterInALaterRequest_RunsNoRequest()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var kit = Kit();
+        using var rig = Rig(spvDir);
+        var a1 = kit.Adapter("ok", Q4eLoraKit.Sites(rig.Config, seed: 23, ExpertLayers));
+        var a2 = kit.Adapter("too-big", Q4eLoraKit.Sites(rig.Config, seed: 24, ExpertLayers));
+        var ids1 = Ids(14, rig.Config.VocabSize, 1); var ids2 = Ids(14, rig.Config.VocabSize, 2);
+        var want1 = Vk(rig, ids1, 0, a1);   // caches a1's upload and sizes the stage-1 scratch for 14 rows
+        using var s1 = (VulkanQwen4ExpSequenceState)rig.Vk.CreateSequenceState()!;
+        using var s2 = (VulkanQwen4ExpSequenceState)rig.Vk.CreateSequenceState()!;
+        SequenceForwardRequest[] batch =
+        [
+            new SequenceForwardRequest { TokenIds = ids1, Positions = Pos(ids1.Length), KvCache = null!, GdnState = s1, Adapter = a1 },
+            new SequenceForwardRequest { TokenIds = ids2, Positions = Pos(ids2.Length), KvCache = null!, GdnState = s2, Adapter = a2 },
+        ];
+        long d0 = rig.Vk.LoraSiteDispatches, e0 = rig.Vk.LoraExpertDispatches;
+        Exception? refused;
+        VulkanLoraAdmission.FreeBytesOverride = () => 0;
+        try { refused = Record.Exception(() => { foreach (var t in rig.Vk.ForwardBatch(batch, -1)) t.Dispose(); }); }
+        finally { VulkanLoraAdmission.FreeBytesOverride = null; }
+        _out.WriteLine($"refused: {refused?.GetType().Name}: {refused?.Message}");
+        Assert.NotNull(refused);
+        Assert.True(s1.Length == 0 && s2.Length == 0, $"a request ran before the batch was refused: state lengths {s1.Length}, {s2.Length}");
+        Assert.Equal(d0, rig.Vk.LoraSiteDispatches);
+        Assert.Equal(e0, rig.Vk.LoraExpertDispatches);
+        var res = rig.Vk.ForwardBatch(batch, -1);   // the states were left untouched: the batch now runs from position 0
+        Assert.Equal(want1, LastRow(res[0]));
+        Assert.Equal(Vk(rig, ids2, 0, a2), LastRow(res[1]));
     }
 
     /// <summary>The Q4_K 256-wide geometry takes the fused single-token MoE decode chain, which has no delta hooks: with an adapter it must take the indexed chain instead.</summary>

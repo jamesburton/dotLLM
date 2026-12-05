@@ -85,7 +85,18 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         RouterAfterTopk,
         /// <summary>Chooses the decomposed gate path for an adapted gate vector but drops its apply (#2219: the read-tracking check must catch it; the probe is non-counting).</summary>
         SkipGateVectorApply,
+        /// <summary>qwen4exp (#2252): keeps the fused norm + inject kernel (#2250, Q8_0 inject, prefill rows) on while the adapter targets that read's <c>block_inject_weight</c>, so the
+        /// inject delta lands AFTER the inject-gain activation the fused kernel already applied (the merge hazard the host's bypass removes).</summary>
+        InjectAfterActivation,
     }
+
+    /// <summary>The layer whose factors a token-level site of <paramref name="layer"/> reads: the layer itself, or the wrong-layer mutants' substitute (shared by the apply and the non-counting probes).</summary>
+    private int LoraLayerOf(int layer) => LoraMut switch
+    {
+        LoraMutantVk.WrongLayer => layer ^ 1,
+        LoraMutantVk.WrongLayerStride4 => (layer + 4) % Config.NumLayers,
+        _ => layer,
+    };
 
     internal LoraMutantVk LoraMut { get; set; }
 
@@ -175,9 +186,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// next recordings applies, until <see cref="LoraEnd"/>. The caller has admitted the adapter whole (<see cref="RequireAdapterAcceptable"/> or <see cref="Q4RequireLoraDeviceFit"/>). Shared by
     /// <see cref="ForwardAdapter"/> and the qwen4exp host (#2161), which drives this model's layer recorders from its own forward.
     /// </summary>
-    internal void LoraBegin(ILoraAdapter adapter, int rows)
+    /// <param name="adapter">The admitted adapter.</param>
+    /// <param name="rows">Rows of the forward the stage-1 scratch is sized for.</param>
+    /// <param name="contract">The calling host's uploader site contract (#2215): this model's own <see cref="LoraSiteContract"/>, or the qwen4exp host's (null = this model's).</param>
+    internal void LoraBegin(ILoraAdapter adapter, int rows, VulkanLoraAdapter.SiteContract? contract = null)
     {
-        var vk = PrepareLoraAdapter(adapter, rows, LoraSiteContract);
+        var vk = PrepareLoraAdapter(adapter, rows, contract ?? LoraSiteContract);
         _currentLora = vk;
         _currentLoraSource = adapter;
     }
@@ -279,10 +293,29 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         for (int l = 0; l < bundles.Count; l++)
         {
             var b = bundles[l];
-            if (b is not null && (b.Tier is not null || b.Edge0 is not null || b.Edge0Mtp is not null))
+            if (b is not null && b.Tier is not null)
                 throw new LoraNotSupportedException(
-                    $"LoRA '{adapter.Name}': layer {l} uses tiered or Edge0 latent experts, which have no LoRA hook on the Vulkan {host}; the adapter is refused rather than half applied.");
+                    $"LoRA '{adapter.Name}': layer {l} uses tiered routed experts, which have no LoRA hook on the Vulkan {host}; the adapter is refused rather than half applied.");
         }
+        // Edge0 latent-MoE layers (#2252 review): only the MoE sites there (routed experts, shared expert, router, shared-expert gate) lack a hook, so only an adapter that targets
+        // one of them is refused, naming the sites, as the CPU model does. The layer's attention / GDN / gated-residual sites are recorded by the ordinary hooks.
+        List<string>? bad = null;
+        foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)
+            if ((uint)layer < (uint)bundles.Count && bundles[layer] is { } eb && (eb.Edge0 is not null || eb.Edge0Mtp is not null) && Qwen4ExpLoraSites.IsMoeSite(proj))
+                (bad ??= []).Add($"layer {layer} '{proj}'");
+        if (bad is not null)
+            throw new LoraNotSupportedException(
+                $"LoRA '{adapter.Name}': {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")} target an Edge0 latent-MoE layer, whose experts, router and shared expert " +
+                $"have no LoRA hook on the Vulkan {host}; the adapter is refused rather than half applied.");
+    }
+
+    /// <summary>True while the active adapter targets a MoE site (routed experts, shared expert, router, shared-expert gate) of <paramref name="layer"/> (the Edge0 record's safety net).</summary>
+    private bool LoraTargetsMoeSiteOf(int layer)
+    {
+        if (_currentLoraSource?.EnumerateWeights() is not { } entries) return _currentLora is not null;   // cannot enumerate: assume it does (refuse, never drop)
+        foreach (var (l, proj, _, _) in entries)
+            if (l == layer && Qwen4ExpLoraSites.IsMoeSite(proj)) return true;
+        return false;
     }
 
     /// <summary>Base-projection (input, output) dims of a non-expert LoRA site, or null when the layer has no such projection (the CPU / CUDA models' twin).</summary>
@@ -334,8 +367,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         var kind = Qwen3MoeHybridLora.Classify(proj);
         if (LoraMut == LoraMutantVk.SkipNonExpert || (LoraMut == LoraMutantVk.SkipShared && kind == Qwen3MoeHybridLora.SiteKind.Shared)) return;
         if (LoraMut == LoraMutantVk.SkipRouting && kind is Qwen3MoeHybridLora.SiteKind.Router or Qwen3MoeHybridLora.SiteKind.SharedGateVector) return;
-        if (LoraMut == LoraMutantVk.WrongLayer) layer ^= 1;
-        if (LoraMut == LoraMutantVk.WrongLayerStride4) layer = (layer + 4) % Config.NumLayers;
+        layer = LoraLayerOf(layer);
         if (LoraMut switch
             {
                 LoraMutantVk.SkipSharedGateVector => proj == Qwen3MoeHybridLora.SharedGateVectorSite,

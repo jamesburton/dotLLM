@@ -433,10 +433,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         => ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, adapter: adapter);
 
     /// <summary>
-    /// Applies a runtime LoRA adapter (#2161), never merged: the QSA <c>q_proj</c> (fused q-and-gate), <c>k_proj</c>, <c>v_proj</c>, <c>o_proj</c>, the Gated-DeltaNet
-    /// projections and the routed experts, the same sites and the same names as the CPU model, through the Qwen3.5 MoE hybrid's delta kernels (F16 factors, fused two-dispatch delta, indexed
-    /// per-expert kernel). The sparse QSA attention core sits between the adapted projections and needs no hook of its own. The MTP head, the n-gram branch, the
-    /// hyper-connection mixers, the QSA indexer, the shared expert, the router, the embeddings and the LM head are not adaptable (refused).
+    /// Applies a runtime LoRA adapter (#2161, #2252), never merged, at the same sites with the same names as the CPU model: the QSA <c>q_proj</c> (fused q-and-gate), <c>k_proj</c>,
+    /// <c>v_proj</c>, <c>o_proj</c>, the Gated-DeltaNet projections, the routed experts, the shared expert, the router <c>mlp.gate</c>, the shared-expert gate <c>mlp.shared_expert_gate</c>, the
+    /// per-layer gated-residual mixers (<c>attn_hyper_connection</c> / <c>mlp_hyper_connection</c>: down, up, block inject) and the model-level head mixer, through the Qwen3.5 MoE hybrid's
+    /// delta kernels (F16 factors, fused two-dispatch delta, indexed per-expert kernel; any rank). The sparse QSA attention core sits between the adapted projections and needs no hook of
+    /// its own. The MTP head, the n-gram branch, the QSA indexer, the embeddings and the LM head are not adaptable, nor are the MoE sites of an Edge0 latent-MoE layer or tiered
+    /// experts: an adapter targeting any of them is refused by name (<see cref="LoraNotSupportedException"/>) before any device work.
     /// </summary>
     public bool SupportsRuntimeLora => true;
 
@@ -482,7 +484,15 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraAdmitted)) return;
-        Qwen4ExpLoraContext.RequireAcceptable(adapter, Config);
+        Qwen4ExpLoraContext.RequireAcceptable(adapter, Config,
+            l => (uint)l < (uint)_moe.Length && _moe[l] is { } b && (b.Edge0 is not null || b.Edge0Mtp is not null), nameof(VulkanQwen4ExpTransformerModel));
+        // #2215: every admitted name must be one this host declares (VulkanLoraSiteNames, staged under LoraSiteContract), so a site the CPU contract grows without a Vulkan hook is
+        // refused here instead of being uploaded and never read.
+        if (adapter.EnumerateWeights() is { } entries)
+            foreach (var (layer, proj, _, _) in entries)
+                if (!IsVulkanLoraSiteName(proj))
+                    throw new LoraNotSupportedException(
+                        $"LoRA adapter '{adapter.Name}' layer {layer} projection '{proj}': admitted by the qwen4exp site contract but not a Vulkan qwen4exp LoRA site; the adapter is refused rather than half applied.");
         _core.Q4RequireLoraDeviceFit(adapter, "qwen4exp", _moe);
         _loraAdmitted = adapter;
     }
@@ -507,6 +517,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                     $"Request {i} carries a {requests[i].GdnState!.GetType().Name}; qwen4exp on Vulkan needs a VulkanQwen4ExpSequenceState.", nameof(requests));
             if (requests[i].Adapter is { } ra) RequireAdapterAcceptable(ra);   // every request admitted before the first one runs
         }
+        // #2252 review: the device half too (factor uploads + stage-1 scratch of every live adapter, against free device memory) before any request runs or advances its state.
+        // AdmitBatch skips zero-scale adapters (they run the base forward, nothing is uploaded) and plans under this host's own contract, the one LoraBegin uploads under.
+        if (requests.Any(r => r.Adapter is not null)) _core.AdmitBatchLoraUploads(requests, LoraSiteContract);
         var results = new List<ITensor>(requests.Count);
         try
         {
@@ -600,9 +613,21 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                                 IKvCache? kvCache, bool lastTokenLogitsOnly, VulkanQwen4ExpMtpState? mtp = null, int snapRows = 0, bool allRows = false,
                                 ILoraAdapter? adapter = null)
     {
+        if (adapter is not null)
+        {
+            // A previous forward that threw mid-recording may have split submissions still in flight: finish them before anything below (#2239 V4).
+            _core.Q4Submit.DrainPipelined();
+            RequireAdapterAcceptable(adapter);   // whole-adapter admission before any state or device work (cached per adapter instance); a bad zero-scale adapter is still refused
+            // #2252 review: a zero-scale adapter adds exactly nothing, so it runs the base forward (the fused MoE decode chain, the grouped coopmat experts, the overlapped shared
+            // chain and the fused norm + inject read that an active adapter bypasses): bit-identical to no adapter, as on CUDA. ZeroScaleRunsBase = false is the test mutant.
+            if (_core.ZeroScaleRunsBase && LoraScale.IsZero(adapter)) adapter = null;
+        }
         try { return ForwardCoreBody(tokenIds, positions, deviceId, state, kvCache, lastTokenLogitsOnly, mtp, snapRows, allRows, adapter); }
-        finally { if (adapter is not null) _core.LoraEnd(); }   // the body ends the scope after the layer loop; this covers a throw inside it
+        finally { if (adapter is not null) _core.LoraEnd(); }   // the body ends the scope after the head mixer; this covers a throw inside it
     }
+
+    /// <summary>Test seam (mutant): false dispatches a zero-scale adapter's deltas like any other (the pre-fix behaviour); true (production) runs the base forward.</summary>
+    internal bool ZeroScaleRunsBase { get => _core.ZeroScaleRunsBase; set => _core.ZeroScaleRunsBase = value; }
 
     private ITensor ForwardCoreBody(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, VulkanQwen4ExpSequenceState state,
                                 IKvCache? kvCache, bool lastTokenLogitsOnly, VulkanQwen4ExpMtpState? mtp, int snapRows, bool allRows, ILoraAdapter? adapter)
@@ -611,11 +636,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // A previous forward that threw mid-recording may have split submissions still in flight: finish them BEFORE state.Reset() / any
         // buffer is re-created or overwritten, or they would race the new forward's host writes (#2239 V4).
         _core.Q4Submit.DrainPipelined();
-        if (adapter is not null) RequireAdapterAcceptable(adapter);   // whole-adapter admission before any device work (cached per adapter instance)
+        if (adapter is not null) RequireAdapterAcceptable(adapter);   // whole-adapter admission before any device work (cached per adapter instance; ForwardCore admitted it already)
         if (snapRows == 0 && tokenIds.Length > MaxRowsPerForward && tokenIds.Length == positions.Length)
             return ForwardChunked(tokenIds, positions, deviceId, state, kvCache, lastTokenLogitsOnly, allRows, MaxRowsPerForward, mtp, adapter);
         if (snapRows > 0 && !ReferenceEquals(state, _defaultState))
             throw new InvalidOperationException("Row snapshots are only recorded on the model-owned state.");
+        // #2161 / #2252 review: stage the factors (upload + device-memory admission) and size the stage-1 scratch BEFORE the state reset, the KV rollback and the context growth
+        // below, so a refused upload leaves the sequence exactly as it was; every layer recorder below consults it. Uses this host's own uploader contract (#2215).
+        if (adapter is not null) _core.LoraBegin(adapter, tokenIds.Length, LoraSiteContract);
         VulkanNemotronHKvCache kv;
         if (kvCache is null) kv = state.OwnKv;
         else if (kvCache is VulkanNemotronHKvCache vk) kv = vk;
@@ -656,7 +684,6 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                                             $"{_qsa.DenseLimit} tokens, this call would reach {state.Length + T}.");
         _qsa.EnsureRows(T);                    // QSA scratch + the sequence's indexer cache (#819); allocated before any recording starts
         _qsa.Begin(state.Indexer);
-        if (adapter is not null) _core.LoraBegin(adapter, T);   // #2161: stage the factors, size the stage-1 scratch; every layer recorder below consults it
 
         // Speculative verify (#820): record the recurrent state after each of the first T-1 rows (GDN scan twin + conv windows + n-gram state).
         _snapValid = false;
@@ -995,7 +1022,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // #2239 prefill-B: at prefill rows the inject GEMM (M = S = 4 live rows of a 128-row coopmat tile, split-K + its own reduce) and the gains
         // pass fold into the norm, which reads every element of xn anyway. Decode / verify rows keep the path below byte for byte.
         bool normInject = fast && inject && !PerturbSkipInject && tokens >= GrNormInjectMinRows && GrNormInjectMinRows > 0 && _grNormInject is not null
-                          && w.InjectQt == QuantizationType.Q8_0;
+                          && w.InjectQt == QuantizationType.Q8_0
+                          // #2252: the fused kernel applies the inject-gain activation itself, so an adapted block_inject_weight (whose delta joins BEFORE that activation)
+                          // takes the unfused read for this layer. InjectAfterActivation is the test mutant that keeps the fused kernel (delta after the activation).
+                          && !(loraStem is not null && _core.Q4LoraMut != VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.InjectAfterActivation
+                               && _core.Q4LoraTargets(loraLayer, loraStem + Qwen4ExpLoraSites.Inject));
+        if (!normInject && fast && inject && loraStem is not null && tokens >= GrNormInjectMinRows && GrNormInjectMinRows > 0 && _grNormInject is not null
+            && w.InjectQt == QuantizationType.Q8_0 && !PerturbSkipInject)
+            GrNormInjectLoraBypasses++;
         if (normInject)
         {
             GrNormInjectReads++;
@@ -1093,6 +1127,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     /// <summary>Test hook (#2239 prefill-B): gated-residual reads recorded on the fused norm + inject kernel.</summary>
     internal long GrNormInjectReads { get; private set; }
+
+    /// <summary>Test hook (#2252): gated-residual reads that would have taken the fused norm + inject kernel but took the unfused read because the adapter targets their inject site.</summary>
+    internal long GrNormInjectLoraBypasses { get; private set; }
 
     /// <summary>Perturbation (#2239 V4, timing attribution only - outputs are garbage): skip the 4-row inject GEMM of every gated-residual read.</summary>
     internal static bool PerturbSkipInject { get; set; }

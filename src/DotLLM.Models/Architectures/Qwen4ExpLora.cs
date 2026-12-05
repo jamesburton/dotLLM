@@ -44,6 +44,9 @@ public static class Qwen4ExpLoraSites
         => proj is Qwen3MoeHybridLora.SharedGateProj or Qwen3MoeHybridLora.SharedUpProj or Qwen3MoeHybridLora.SharedDownProj
             or Qwen3MoeHybridLora.RouterSite or Qwen3MoeHybridLora.SharedGateVectorSite;
 
+    /// <summary>True for any site of the MoE FFN: a routed expert <c>mlp.experts.{j}.*</c> or <see cref="IsMoeNonExpert"/>.</summary>
+    public static bool IsMoeSite(string proj) => proj.StartsWith("mlp.experts.", StringComparison.Ordinal) || IsMoeNonExpert(proj);
+
     /// <summary>
     /// The (input, output) dims of a site of this module that is NOT an attention / GDN / routed-expert projection, or null when <paramref name="proj"/> is none of them. Layer and layer-kind
     /// admission is the caller's.
@@ -162,11 +165,39 @@ internal sealed unsafe class Qwen4ExpLoraContext(ComputeThreadPool? pool)
     /// <see cref="Validate"/> for admission (<see cref="IModel.RequireAdapterAcceptable"/>, #2161): the same checks, but every refusal is a
     /// <see cref="LoraNotSupportedException"/> naming the site, so the server answers 400 <c>lora_not_supported</c> and the CLI prints one line before any prefill.
     /// </summary>
-    public static void RequireAcceptable(ILoraAdapter adapter, ModelConfig config)
+    /// <param name="adapter">The adapter.</param>
+    /// <param name="config">The model's configuration.</param>
+    /// <param name="isEdge0MoeLayer">True for a layer whose MoE runs through an Edge0 latent-MoE pack (no delta hook for its routed experts, shared expert, router or shared-expert
+    /// gate); null when the host has no such layer. An adapter targeting a MoE site of such a layer is refused naming the sites; its other sites on that layer stay admissible.</param>
+    /// <param name="host">The host named in the DoRA refusal.</param>
+    /// <remarks>
+    /// The whole admission of every qwen4exp host (CPU, CUDA, Vulkan; #2252 review): DoRA, site names, layer kinds, shapes and the Edge0 MoE sites, all before the host touches its
+    /// sequence state or KV cache.
+    /// </remarks>
+    public static void RequireAcceptable(ILoraAdapter adapter, ModelConfig config, Func<int, bool>? isEdge0MoeLayer = null, string host = "qwen4exp")
     {
+        LoraDora.RequireNone(adapter, host);   // #2171
         try { Validate(adapter, config); }
         catch (LoraNotSupportedException) { throw; }
         catch (Exception e) when (e is NotSupportedException or ArgumentException) { throw new LoraNotSupportedException(e.Message); }
+        if (isEdge0MoeLayer is not null) RequireNoEdge0MoeSites(adapter, config, isEdge0MoeLayer);
+    }
+
+    /// <summary>
+    /// An Edge0 latent-MoE layer runs its router, shared expert and routed experts through the Edge0 pack, which has no adapter hook (#2162 tracks it): an adapter that targets any MoE site
+    /// (routed experts, shared expert, router, shared-expert gate) of such a layer is refused naming the sites, never silently dropped.
+    /// </summary>
+    private static void RequireNoEdge0MoeSites(ILoraAdapter adapter, ModelConfig config, Func<int, bool> isEdge0MoeLayer)
+    {
+        if (adapter.EnumerateWeights() is not { } entries) return;
+        List<string>? bad = null;
+        foreach (var (layer, proj, _, _) in entries)
+            if ((uint)layer < (uint)config.NumLayers && Qwen4ExpLoraSites.IsMoeSite(proj) && isEdge0MoeLayer(layer))
+                (bad ??= []).Add($"layer {layer} '{proj}'");
+        if (bad is not null)
+            throw new LoraNotSupportedException(
+                $"LoRA adapter '{adapter.Name}': {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")} target an Edge0 latent-MoE layer, whose experts, router and shared expert " +
+                "run through the Edge0 pack and have no LoRA hook; the adapter is refused rather than half applied.");
     }
 
     private static bool TryExpert(string proj, MoeConfig moe, int hidden, out (int In, int Out) shape)
