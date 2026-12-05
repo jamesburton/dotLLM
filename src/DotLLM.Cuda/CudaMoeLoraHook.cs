@@ -44,6 +44,22 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         WrongSharedSlice,
         /// <summary>BitNet I2_S layers: adds the gate / up delta to the relu²·GLU OUTPUT (after the activation, before the Sub-LN) instead of to the projection outputs (#2143).</summary>
         DeltaAfterActivation,
+        /// <summary>Drops the shared expert's <c>mlp.shared_expert.{gate,up,down}_proj</c> deltas only (#2252).</summary>
+        SkipShared,
+        /// <summary>Drops the shared-expert gate vector's delta (<c>mlp.shared_expert_gate</c>) only (#2252).</summary>
+        SkipSharedGateVector,
+        /// <summary>Drops every gated-residual mixer <c>input_mix_weight_down</c> delta (#2252).</summary>
+        SkipHcDown,
+        /// <summary>Drops every gated-residual mixer <c>input_mix_weight_up</c> delta (#2252).</summary>
+        SkipHcUp,
+        /// <summary>Drops every gated-residual <c>block_inject_weight</c> delta (#2252).</summary>
+        SkipHcInject,
+        /// <summary>Drops the model-level head mixer's deltas only (#2252).</summary>
+        SkipHeadMixer,
+        /// <summary>Drops the per-layer token-mixer-side gated-residual mixer (<c>attn_hyper_connection.*</c>) only (#2252).</summary>
+        SkipAttnHc,
+        /// <summary>Drops the per-layer MoE-side gated-residual mixer (<c>mlp_hyper_connection.*</c>) only (#2252).</summary>
+        SkipMlpHc,
     }
 
     // Stage-1 tmp storage (#2110): BF16 by default, DOTLLM_LORA_TMP=f32 opts out; parsed with the Qwen3.5 hybrid's strict parser (an unknown value throws instead of silently defaulting).
@@ -152,6 +168,7 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     {
         if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || (Mutation == Mutant.SkipRouter && proj == "mlp.gate") || rows <= 0) return;
         if (Mutation == Mutant.SkipRouting && proj is "mlp.gate" or "mlp.shared_expert_gate") return;
+        if (SiteMutantSkips(proj)) return;
         int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
         if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
         float scale = _weights.Scale;
@@ -161,6 +178,49 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         bool bf16 = TmpBf16;
         EnsureTmp((long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
         kernels.LaunchLoraDeltaF16(x, b, a, _tmp, y, rows, inDim, outDim, rank, scale, stream, rank, bf16);   // y += scale * A (B x), F32 accumulate
+        AppliedSites++;
+    }
+
+    /// <summary>The #2252 site-drop mutants: true when the active mutant removes <paramref name="proj"/>'s delta.</summary>
+    private bool SiteMutantSkips(string proj) => Mutation switch
+    {
+        Mutant.SkipShared => proj is "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj" or "mlp.shared_expert.down_proj",
+        Mutant.SkipSharedGateVector => proj == "mlp.shared_expert_gate",
+        Mutant.SkipHcDown => proj.EndsWith(".input_mix_weight_down", StringComparison.Ordinal),
+        Mutant.SkipHcUp => proj.EndsWith(".input_mix_weight_up", StringComparison.Ordinal),
+        Mutant.SkipHcInject => proj.EndsWith(".block_inject_weight", StringComparison.Ordinal),
+        Mutant.SkipHeadMixer => proj.StartsWith("hyper_connection_mixer.", StringComparison.Ordinal),
+        Mutant.SkipAttnHc => proj.StartsWith("attn_hyper_connection.", StringComparison.Ordinal),
+        Mutant.SkipMlpHc => proj.StartsWith("mlp_hyper_connection.", StringComparison.Ordinal),
+        _ => false,
+    };
+
+    /// <summary>
+    /// The delta of a gated-residual (hyper-connection) mixer site (#2252) over F16 scratch, in place: <c>y = rn_f16(y + scale * A (B x))</c> for <paramref name="proj"/> of <see cref="Layer"/>
+    /// (the head mixer lives at layer -1). The compact arm of the qwen4exp host keeps the mixer's activations in F16, so the delta runs through the F16-activation kernels
+    /// (<see cref="CudaKernels.LaunchLoraDeltaF16Act"/>, as the MLA hook) and nothing is widened to F32. No-op when the adapter does not target the site or the scale is 0.
+    /// </summary>
+    /// <param name="kernels">Kernel launcher.</param>
+    /// <param name="stream">Stream the base projection ran on.</param>
+    /// <param name="proj">Site name.</param>
+    /// <param name="xF16">Device F16 input rows <c>[rows, inDim]</c>.</param>
+    /// <param name="yF16">Device F16 output rows <c>[rows, outDim]</c>, updated in place.</param>
+    /// <param name="rows">Row count.</param>
+    public void ApplySiteF16(CudaKernels kernels, nint stream, string proj, nint xF16, nint yF16, int rows)
+    {
+        if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || rows <= 0 || SiteMutantSkips(proj)) return;
+        int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
+        if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
+        float scale = _weights.Scale;
+        if (scale == 0f) return;   // y + 0 would turn -0 into +0: leave y untouched
+        if (!kernels.HasLoraDeltaF16Act)
+            throw new NotSupportedException("CUDA qwen4exp LoRA: lora_delta_f16act.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
+        if (Mutation == Mutant.DropScale) scale = 1f;
+        int rank = _weights.Rank;
+        bool bf16 = TmpBf16;
+        EnsureTmp((long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
+        var mode = bf16 ? CudaKernels.LoraTmpMode.Bf16 : CudaKernels.LoraTmpMode.F32;
+        kernels.LaunchLoraDeltaF16Act(xF16, b, a, _tmp, yF16, rows, inDim, outDim, rank, scale, stream, mode);
         AppliedSites++;
     }
 
@@ -238,7 +298,7 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     /// <summary>True when the adapter targets <paramref name="proj"/> of <see cref="Layer"/> with a non-zero scale (so <see cref="ApplySite"/> would change <c>y</c>): a host that must restructure its compute for the delta (the shared-expert gate logit) asks first and keeps its fused path otherwise.</summary>
     public bool Targets(string proj)
     {
-        if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || (Mutation == Mutant.SkipRouting && proj is "mlp.gate" or "mlp.shared_expert_gate")) return false;
+        if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || (Mutation == Mutant.SkipRouting && proj is "mlp.gate" or "mlp.shared_expert_gate") || SiteMutantSkips(proj)) return false;
         int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
         return _weights.Scale != 0f && _weights.TryGet(layer, proj, out _, out _, out _, out _);
     }

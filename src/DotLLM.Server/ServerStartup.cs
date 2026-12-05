@@ -1359,6 +1359,13 @@ public static class ServerStartup
             Console.WriteLine($"[dotllm] DFlash: attached drafter {Path.GetFileName(dflashPath)}.");
             return;
         }
+        if (model is IMtpHeadUnavailable { MtpHeadUnavailableReason: { } mtpWhy })
+        {
+            // Named refusal (#2185): an explicit --mtp-head or an mtp-*.gguf sibling is reported, never silently ignored.
+            if (options.MtpHeadPath is not null || Qwen4ExpMtpHeadResolver.Find(resolvedPath) is not null)
+                Console.WriteLine($"[dotllm] MTP: head not attached ({mtpWhy}); decoding without speculation.");
+            return;
+        }
         if (model is not IMtpHeadAttachable) return;
         try
         {

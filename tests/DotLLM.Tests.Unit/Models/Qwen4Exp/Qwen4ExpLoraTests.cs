@@ -48,6 +48,44 @@ public sealed unsafe class Qwen4ExpLoraTests : IDisposable
         ["in_proj_b"] = "ssm_beta.weight", ["out_proj"] = "ssm_out.weight",
     };
 
+    /// <summary>GGUF tensor of the #2252 sites: the shared expert, router, shared-expert gate and the gated-residual mixers (the head mixer has no <c>blk.</c> prefix).</summary>
+    internal static string ExtraTensorOf(string proj) => proj switch
+    {
+        "mlp.shared_expert.gate_proj" => "ffn_gate_shexp.weight",
+        "mlp.shared_expert.up_proj" => "ffn_up_shexp.weight",
+        "mlp.shared_expert.down_proj" => "ffn_down_shexp.weight",
+        "mlp.gate" => "ffn_gate_inp.weight",
+        "mlp.shared_expert_gate" => "ffn_gate_inp_shexp.weight",
+        _ when proj.StartsWith("hyper_connection_mixer.", StringComparison.Ordinal) => "output_hc_" + HcPart(proj),
+        _ when proj.StartsWith("attn_hyper_connection.", StringComparison.Ordinal) => "hc_attn_" + HcPart(proj),
+        _ when proj.StartsWith("mlp_hyper_connection.", StringComparison.Ordinal) => "hc_ffn_" + HcPart(proj),
+        _ => throw new ArgumentException(proj),
+    };
+
+    private static string HcPart(string proj) => proj[(proj.IndexOf('.') + 1)..] switch
+    {
+        "input_mix_weight_down" => "down.weight", "input_mix_weight_up" => "up.weight", "block_inject_weight" => "inject.weight", _ => throw new ArgumentException(proj),
+    };
+
+    /// <summary>Every #2252 site kind: shared-expert gate / up / down, router, shared-expert gate vector, and each gated-residual mixer projection (attention-side, MoE-side, head).</summary>
+    internal static readonly string[] NewKinds =
+    [
+        "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj", "mlp.gate", "mlp.shared_expert_gate",
+        "attn_hyper_connection.input_mix_weight_down", "attn_hyper_connection.input_mix_weight_up", "attn_hyper_connection.block_inject_weight",
+        "mlp_hyper_connection.input_mix_weight_down", "mlp_hyper_connection.input_mix_weight_up", "mlp_hyper_connection.block_inject_weight",
+        "hyper_connection_mixer.input_mix_weight_down", "hyper_connection_mixer.input_mix_weight_up",
+    ];
+
+    /// <summary>The #2252 sites of kind <paramref name="kind"/> on every layer (the head mixer once, at the model-level layer), factors scaled by <paramref name="gain"/>.</summary>
+    private List<Site> NewSites(ModelConfig cfg, int seed, string kind, float gain = 1f)
+    {
+        var rng = new Random(seed);
+        float[] R(int n, float sc) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1) * sc; return a; }
+        var (inDim, outDim) = Qwen4ExpLoraSites.Shape(cfg, kind)!.Value;
+        var layers = kind.StartsWith("hyper_connection_mixer.", StringComparison.Ordinal) ? [Qwen4ExpLoraSites.HeadLayer] : Enumerable.Range(0, cfg.NumLayers).ToArray();
+        return layers.Select(l => new Site(l, kind, inDim, outDim, R(outDim * Rank, 0.5f * gain), R(Rank * inDim, 0.5f * gain / MathF.Sqrt(inDim)))).ToList();
+    }
+
     private sealed record Site(int Layer, string Proj, int In, int Out, float[] A, float[] B);   // A [out, rank], B [rank, in]
 
     private List<Site> Sites(ModelConfig cfg, int seed, bool experts = true)
@@ -108,8 +146,8 @@ public sealed unsafe class Qwen4ExpLoraTests : IDisposable
                 expert = int.Parse(parts[2]);
                 tensor = parts[3] switch { "gate_proj" => "ffn_gate_exps.weight", "up_proj" => "ffn_up_exps.weight", _ => "ffn_down_exps.weight" };
             }
-            else tensor = TensorOf[s.Proj];
-            string key = $"blk.{s.Layer}.{tensor}";
+            else tensor = TensorOf.TryGetValue(s.Proj, out var known) ? known : ExtraTensorOf(s.Proj);
+            string key = s.Layer == Qwen4ExpLoraSites.HeadLayer ? tensor : $"blk.{s.Layer}.{tensor}";
             if (!byTensor.TryGetValue(key, out var list)) byTensor[key] = list = [];
             list.Add((s, expert));
         }
@@ -336,16 +374,134 @@ public sealed unsafe class Qwen4ExpLoraTests : IDisposable
         static float[] Rows2(ITensor t) => new ReadOnlySpan<float>((void*)t.DataPointer, t.Shape[0] * t.Shape[1]).ToArray();
     }
 
+    // ── #2252: shared expert, router, shared-expert gate and gated-residual mixers ──
+
+    public static IEnumerable<object[]> NewKindData() => NewKinds.Select(k => new object[] { k });
+
+    /// <summary>One new site kind at a time (every layer): the runtime adapter equals the same checkpoint with that kind's delta merged into its tensor, and differs from the base.</summary>
+    [Theory]
+    [MemberData(nameof(NewKindData))]
+    public void NewSite_RuntimeEqualsMergedWeights_AndDiffersFromTheBase(string kind)
+    {
+        var (model, cfg) = Load("base.gguf");
+        var sites = NewSites(cfg, seed: 21, kind);
+        var (merged, _) = Load($"merged-{kind}.gguf", Merge(sites));
+        int T = 24;
+        var ids = Ids.AsSpan(0, T).ToArray();
+        var baseline = Rows(model.Forward(ids, Pos(T), -1));
+        var want = Rows(merged.Forward(ids, Pos(T), -1));
+        var got = Rows(model.Forward(ids, Pos(T), -1, kvCache: null, Adapter($"one-{kind}", sites)));
+        float effect = MaxRel(want, baseline), rel = MaxRel(want, got);
+        Assert.True(effect > 1e-3f, $"{kind}: merged equals base ({effect:E3}); the site is not exercised by this input");
+        Assert.True(rel < 2e-3f * effect + 1e-5f, $"{kind}: runtime vs merged {rel:E3} (adapter effect {effect:E3})");
+    }
+
+    [Fact]
+    public void EveryNewSite_TogetherWithTheOldOnes_EqualsMergedWeights()
+    {
+        var (model, cfg) = Load("base.gguf");
+        var sites = Sites(cfg, seed: 31);
+        int k = 0;
+        foreach (var kind in NewKinds) sites.AddRange(NewSites(cfg, seed: 40 + k++, kind, gain: 0.4f));
+        var (merged, _) = Load("merged-everything.gguf", Merge(sites));
+        int T = Fx.Int("seq_len");
+        var baseline = Rows(model.Forward(Ids, Pos(T), -1));
+        var want = Rows(merged.Forward(Ids, Pos(T), -1));
+        var got = Rows(model.Forward(Ids, Pos(T), -1, kvCache: null, Adapter("everything", sites)));
+        float effect = MaxRel(want, baseline), rel = MaxRel(want, got);
+        Assert.True(effect > 0.05f, $"the adapter barely changes the logits ({effect:E3})");
+        Assert.True(rel < 2e-3f * effect + 1e-4f, $"runtime vs merged: {rel:E3} (adapter effect {effect:E3})");
+    }
+
+    /// <summary>
+    /// The router delta joins the logits BEFORE softmax / top-k, so it must be able to change which experts run: a delta applied after the selection (or dropped) would keep the base routing.
+    /// This pins that the fixture adapter really flips a selection (otherwise the merged-weights equality could not tell a late delta from a right one), and that the merged model picks the same experts.
+    /// </summary>
+    [Fact]
+    public void RouterDelta_ChangesTheSelectedExperts_LikeTheMergedRouter()
+    {
+        var (model, cfg) = Load("base.gguf");
+        var sites = NewSites(cfg, seed: 22, "mlp.gate", gain: 3f);
+        var (merged, _) = Load("merged-router-sel.gguf", Merge(sites));
+        int T = 24;
+        var ids = Ids.AsSpan(0, T).ToArray();
+        int topK = cfg.Moe!.NumExpertsPerTok;
+
+        int me = Environment.CurrentManagedThreadId;
+        var picks = new List<int[]>();
+        Qwen4ExpTransformerModel.RoutingTraceCallback cb = (layer, rows, k, assign) => { if (Environment.CurrentManagedThreadId == me) picks.Add(assign.ToArray()); };
+        int[][] Run(Qwen4ExpTransformerModel m, ILoraAdapter? ad)
+        {
+            picks.Clear();
+            var prev = Qwen4ExpTransformerModel.RoutingTrace;
+            Qwen4ExpTransformerModel.RoutingTrace = cb;
+            try { Rows(m.Forward(ids, Pos(T), -1, kvCache: null, ad)); } finally { Qwen4ExpTransformerModel.RoutingTrace = prev; }
+            return picks.ToArray();
+        }
+        var baseSel = Run(model, null);
+        var runSel = Run(model, Adapter("router", sites));
+        var mergedSel = Run(merged, null);
+        Assert.Equal(cfg.NumLayers, baseSel.Length);
+        int flipped = 0;
+        for (int l = 0; l < baseSel.Length; l++)
+            for (int i = 0; i + topK <= baseSel[l].Length; i += topK)
+                if (!baseSel[l].Skip(i).Take(topK).Order().SequenceEqual(runSel[l].Skip(i).Take(topK).Order())) flipped++;
+        Assert.True(flipped > 0, "the router adapter changed no top-k set: the oracle could not tell a post-top-k delta from the right one");
+        for (int l = 0; l < runSel.Length; l++) Assert.Equal(mergedSel[l], runSel[l]);   // the runtime router picks exactly the merged router's experts
+    }
+
+    [Fact]
+    public void NewSites_WrongShape_WrongLayer_AreRejectedWithTheSite()
+    {
+        var (model, cfg) = Load("base.gguf");
+        int T = 6;
+        int[] ids = Ids.AsSpan(0, T).ToArray();
+        var (sIn, sOut) = Qwen4ExpLoraSites.Shape(cfg, "mlp.shared_expert.up_proj")!.Value;
+        Assert.Contains("layer 1 projection 'mlp.shared_expert.up_proj'", Assert.Throws<LoraNotSupportedException>(() =>
+            model.Forward(ids, Pos(T), -1, null, OneSite(cfg, 1, "mlp.shared_expert.up_proj", sIn, sOut + 1))).Message);
+        Assert.Contains("'mlp.gate'", Assert.Throws<LoraNotSupportedException>(() =>
+            model.Forward(ids, Pos(T), -1, null, OneSite(cfg, 2, "mlp.gate", cfg.HiddenSize, cfg.Moe!.NumExperts + 1))).Message);
+        var (dIn, dOut) = Qwen4ExpLoraSites.Shape(cfg, "attn_hyper_connection.input_mix_weight_down")!.Value;
+        Assert.Contains("'attn_hyper_connection.input_mix_weight_down'", Assert.Throws<LoraNotSupportedException>(() =>
+            model.Forward(ids, Pos(T), -1, null, OneSite(cfg, 0, "attn_hyper_connection.input_mix_weight_down", dIn, dOut + 1))).Message);
+        // the head mixer is model level: a transformer layer does not own it, and the sentinel layer owns nothing else
+        Assert.Contains("model-level", Assert.Throws<LoraNotSupportedException>(() =>
+            model.Forward(ids, Pos(T), -1, null, OneSite(cfg, 0, "hyper_connection_mixer.input_mix_weight_up", dOut, dIn))).Message);
+        Assert.Throws<LoraNotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, OneSite(cfg, -1, "mlp.gate", cfg.HiddenSize, cfg.Moe!.NumExperts)));
+        // the head mixer has no block-inject projection
+        Assert.Throws<LoraNotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, OneSite(cfg, -1, "hyper_connection_mixer.block_inject_weight", dIn, cfg.Qwen4Exp!.HyperConnectionCount)));
+    }
+
+    [Fact]
+    public void ZeroScaleAdapter_OnTheNewSites_IsBitIdenticalToTheBase()
+    {
+        var (model, cfg) = Load("base.gguf");
+        var sites = new List<Site>();
+        int k = 0;
+        foreach (var kind in NewKinds) sites.AddRange(NewSites(cfg, seed: 70 + k++, kind));
+        var ad = new LoraAdapter("zero", Rank, 0f, sites.Select(x => x.Proj).Distinct().ToList());
+        foreach (var x in sites)
+        {
+            nint a = LoraAdapter.AllocAligned(x.A.Length), b = LoraAdapter.AllocAligned(x.B.Length);
+            x.A.AsSpan().CopyTo(new Span<float>((void*)a, x.A.Length)); x.B.AsSpan().CopyTo(new Span<float>((void*)b, x.B.Length));
+            ad.AddLayerWeights(x.Layer, x.Proj, new LoraLayerWeights(a, b, x.In, x.Out));
+        }
+        _d.Add(ad);
+        int T = 12;
+        var ids = Ids.AsSpan(0, T).ToArray();
+        var want = Rows(model.Forward(ids, Pos(T), -1));
+        Assert.Equal(want, Rows(model.Forward(ids, Pos(T), -1, kvCache: null, ad)));
+    }
+
     // ── rejection ──
 
     private LoraAdapter OneSite(ModelConfig cfg, int layer, string proj, int inDim, int outDim)
         => Adapter("bad", [new Site(layer, proj, inDim, outDim, new float[outDim * Rank], new float[Rank * inDim])]);
 
     [Theory]
-    [InlineData("shared_expert.gate_proj")]
-    [InlineData("mlp.shared_expert.up_proj")]
+    [InlineData("shared_expert.gate_proj")]                 // not the HF module name (mlp.shared_expert.gate_proj)
     [InlineData("indexer.q_proj")]
-    [InlineData("attn_hyper_connection.input_mix_weight_down")]
+    [InlineData("attn_hyper_connection.input_mix_weight_gate")]   // not a mixer projection
     [InlineData("gate_proj")]                       // dense-FFN name: qwen4exp has no dense FFN
     [InlineData("mlp.experts.99.gate_proj")]        // expert index out of range
     [InlineData("mlp.experts.1.foo_proj")]
@@ -355,7 +511,7 @@ public sealed unsafe class Qwen4ExpLoraTests : IDisposable
         var (model, cfg) = Load("base.gguf");
         var bad = OneSite(cfg, 0, proj, cfg.HiddenSize, 32);
         int T = 8;
-        var ex = Assert.Throws<NotSupportedException>(() => model.Forward(Ids.AsSpan(0, T), Pos(T), -1, null, bad));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => model.Forward(Ids.AsSpan(0, T), Pos(T), -1, null, bad));
         Assert.Contains("not supported on qwen4exp", ex.Message);
         Assert.Contains(proj, ex.Message);
         // the rejected call advanced nothing: the model still computes the same thing as a fresh one
@@ -374,19 +530,71 @@ public sealed unsafe class Qwen4ExpLoraTests : IDisposable
         int[] ids = Ids.AsSpan(0, T).ToArray();
 
         var qsaOnGdn = OneSite(cfg, 0, "q_proj", hidden, 2 * cfg.NumAttentionHeads * cfg.HeadDim);
-        Assert.Contains("Gated-DeltaNet layer", Assert.Throws<ArgumentException>(() => model.Forward(ids, Pos(T), -1, null, qsaOnGdn)).Message);
+        Assert.Contains("Gated-DeltaNet layer", Assert.Throws<LoraNotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, qsaOnGdn)).Message);
 
         var gdnOnQsa = OneSite(cfg, 3, "in_proj_qkv", hidden, convDim);
-        Assert.Contains("QSA attention layer", Assert.Throws<ArgumentException>(() => model.Forward(ids, Pos(T), -1, null, gdnOnQsa)).Message);
+        Assert.Contains("QSA attention layer", Assert.Throws<LoraNotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, gdnOnQsa)).Message);
 
         // the QSA q_proj is the FUSED q|gate projection: a plain nH*d-wide factor (what a generic adapter would carry) must not pass
         var unfused = OneSite(cfg, 3, "q_proj", hidden, cfg.NumAttentionHeads * cfg.HeadDim);
-        Assert.Contains("does not match", Assert.Throws<ArgumentException>(() => model.Forward(ids, Pos(T), -1, null, unfused)).Message);
+        Assert.Contains("does not match", Assert.Throws<LoraNotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, unfused)).Message);
 
         var wrongIn = OneSite(cfg, 1, "out_proj", hidden, 5);
-        Assert.Contains("layer 1 projection 'out_proj'", Assert.Throws<ArgumentException>(() => model.Forward(ids, Pos(T), -1, null, wrongIn)).Message);
+        Assert.Contains("layer 1 projection 'out_proj'", Assert.Throws<LoraNotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, wrongIn)).Message);
 
         var oob = OneSite(cfg, cfg.NumLayers, "o_proj", cfg.NumAttentionHeads * cfg.HeadDim, hidden);
-        Assert.Contains("layers", Assert.Throws<ArgumentException>(() => model.Forward(ids, Pos(T), -1, null, oob)).Message);
+        Assert.Contains("layers", Assert.Throws<LoraNotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, oob)).Message);
+    }
+
+    // ── shared admission (#2252 review): DoRA and Edge0 MoE sites in Qwen4ExpLoraContext.RequireAcceptable, before any state is touched ──
+
+    /// <summary>
+    /// The shared admission every qwen4exp host calls refuses DoRA and, on an Edge0 latent-MoE layer, ONLY the MoE sites (routed experts, shared expert, router, shared-expert gate),
+    /// naming them; the same layer's gated-residual / attention sites and another layer's MoE sites stay admissible. Every refusal is the typed <see cref="LoraNotSupportedException"/>.
+    /// </summary>
+    [Fact]
+    public void SharedAdmission_RefusesDora_AndOnlyTheMoeSitesOfAnEdge0Layer()
+    {
+        var (_, cfg) = Load("base.gguf");
+        static bool Edge0(int l) => l == 1;
+        var (gIn, gOut) = Qwen4ExpLoraSites.Shape(cfg, "mlp.gate")!.Value;
+        var (dIn, dOut) = Qwen4ExpLoraSites.Shape(cfg, "mlp_hyper_connection.input_mix_weight_down")!.Value;
+        var router1 = OneSite(cfg, 1, "mlp.gate", gIn, gOut);
+        var ex = Assert.Throws<LoraNotSupportedException>(() => Qwen4ExpLoraContext.RequireAcceptable(router1, cfg, Edge0));
+        Assert.Contains("layer 1 'mlp.gate'", ex.Message);
+        Assert.Contains("Edge0", ex.Message);
+        int inter = cfg.Moe!.MoeIntermediateSize;
+        Assert.Contains("layer 1 'mlp.experts.2.down_proj'", Assert.Throws<LoraNotSupportedException>(() =>
+            Qwen4ExpLoraContext.RequireAcceptable(OneSite(cfg, 1, "mlp.experts.2.down_proj", inter, cfg.HiddenSize), cfg, Edge0)).Message);
+        // not over-refused: the Edge0 layer's mixer site, and the router of a non-Edge0 layer, are admitted; without a predicate the router on layer 1 is admitted too
+        Qwen4ExpLoraContext.RequireAcceptable(Adapter("ok", [new Site(1, "mlp_hyper_connection.input_mix_weight_down", dIn, dOut, new float[dOut * Rank], new float[Rank * dIn]),
+                                                             new Site(2, "mlp.gate", gIn, gOut, new float[gOut * Rank], new float[Rank * gIn])]), cfg, Edge0);
+        Qwen4ExpLoraContext.RequireAcceptable(router1, cfg);
+        // DoRA is refused by the shared admission (before any site check)
+        var dora = new LoraAdapter("dora", Rank, Alpha, ["mlp.gate"]);
+        nint a = LoraAdapter.AllocAligned(gOut * Rank), b = LoraAdapter.AllocAligned(Rank * gIn), m = LoraAdapter.AllocAligned(gOut);
+        dora.AddLayerWeights(2, "mlp.gate", new LoraLayerWeights(a, b, gIn, gOut, MagnitudeHandle: m));
+        _d.Add(dora);
+        Assert.Contains("DoRA", Assert.Throws<LoraNotSupportedException>(() => Qwen4ExpLoraContext.RequireAcceptable(dora, cfg)).Message);
+    }
+
+    /// <summary>
+    /// A refused adapter on an uncached position-0 forward leaves the model-owned sequence as it was (#2252 review: admission runs before the state reset): the base sequence it
+    /// interrupted continues and equals the uninterrupted run.
+    /// </summary>
+    [Fact]
+    public void RefusedAdapter_AtPositionZero_LeavesTheSequenceStateUntouched()
+    {
+        var (model, cfg) = Load("base.gguf");
+        int T = 8;
+        int[] ids = Ids.AsSpan(0, T).ToArray();
+        model.ResetSequenceState();
+        model.Forward(ids, Pos(T), -1).Dispose();
+        var want = Rows(model.Forward([3], [T], -1));                 // the uninterrupted decode
+        model.ResetSequenceState();
+        model.Forward(ids, Pos(T), -1).Dispose();
+        var bad = OneSite(cfg, 0, "lm_head", cfg.HiddenSize, 32);
+        Assert.Throws<LoraNotSupportedException>(() => model.Forward(ids, Pos(T), -1, null, bad));   // a new sequence from position 0: would reset the state if it got that far
+        Assert.Equal(want, Rows(model.Forward([3], [T], -1)));       // the base sequence continues
     }
 }
