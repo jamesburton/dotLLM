@@ -65,7 +65,7 @@ public sealed class GroupRmsNormOopF32Kernel : IDisposable
     private void TryLoadF16Twin(string spvDir)
     {
         string path = Path.Combine(spvDir, "group_rmsnorm_oop_f32_h.spv");
-        if (!File.Exists(path) || !(_device.NumericFeatures.StorageBuffer16BitAccess && _device.NumericFeatures.ShaderFloat16)) return;
+        if (!File.Exists(path)) return;
         var module = VulkanModule.LoadFromFile(_device, path);
         try
         {
@@ -94,6 +94,7 @@ public sealed class GroupRmsNormOopF32Kernel : IDisposable
     {
         if (_hPipeline is null) throw new InvalidOperationException("group_rmsnorm_oop_f32_h.spv is not loaded.");
         if (seqLen <= 0 || nGroup <= 0 || groupDim <= 0) throw new ArgumentOutOfRangeException(nameof(seqLen));
+        if ((groupDim & 1) != 0) throw new ArgumentException("groupDim must be even (two F16 outputs per 32-bit word).", nameof(groupDim));
         long dInner = (long)nGroup * groupDim;
         long dataBytes = (long)seqLen * dInner * sizeof(float);
         if (data.Size < dataBytes) throw new ArgumentException("data buffer too small.", nameof(data));

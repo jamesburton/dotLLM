@@ -1,11 +1,13 @@
 #version 450
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#extension GL_EXT_shader_16bit_storage : require
-// Twin of group_rmsnorm_oop_f32.comp (#2239 V4) that ALSO writes the normalised row as F16 (outh = float16_t(outp), same value).
+// Twin of group_rmsnorm_oop_f32.comp (#2239 V4) that ALSO writes the normalised row as F16 (round to nearest even of the same F32 value).
 // The Qwen4-Exp gated-residual down projection (K = streams x hidden = 8192) reads that F16 copy through the F16-activation coopmat GEMM:
 // the F32 GEMM rounds B to F16 while staging it anyway, so the GEMM output is unchanged bit for bit, while the activation read halves and
 // the K = 8192 working set (16 MB F32 at 512 rows) stops thrashing the 32 MB Infinity Cache. The F32 output is still written for the
 // other readers (inject GEMM, mix-mean). Same reduction and expression order as the F32-only twin, so outp is bit-identical to it.
+//
+// The F16 rounding is done in integer arithmetic (round to nearest even, F16 subnormals kept, overflow to inf): a plain float16_t(v) store
+// compiled here to a round-toward-zero conversion on gfx1151 (measured: 1 ULP off on ~half the ties), while the GEMM's staging cast rounds to
+// nearest even. Two consecutive elements per thread, packed into one 32-bit word, so groupDim must be even.
 //
 // Dispatch: groupCount = (nGroup, seqLen, 1), local_size_x = 256.
 
@@ -14,7 +16,7 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer BufData   { float data[]; };      // [seqLen * nGroup * groupDim]
 layout(set = 0, binding = 1, std430) readonly buffer BufWeight { float weight[]; };    // [nGroup * groupDim]
 layout(set = 0, binding = 2, std430) writeonly buffer BufOut   { float outp[]; };      // [seqLen * nGroup * groupDim]
-layout(set = 0, binding = 3, std430) writeonly buffer BufOutH  { float16_t outh[]; };  // [seqLen * nGroup * groupDim]
+layout(set = 0, binding = 3, std430) writeonly buffer BufOutH  { uint outh2[]; };      // [seqLen * nGroup * groupDim / 2] packed halves
 
 layout(push_constant) uniform PushConstants {
     uint  seqLen;
@@ -24,6 +26,29 @@ layout(push_constant) uniform PushConstants {
 } pc;
 
 shared float partials[256];
+
+uint f32ToF16Rte(float f) {
+    uint x = floatBitsToUint(f);
+    uint sign = (x >> 16) & 0x8000u;
+    uint ax = x & 0x7FFFFFFFu;
+    if (ax >= 0x7F800000u) return sign | (ax > 0x7F800000u ? 0x7E00u : 0x7C00u);   // NaN / inf
+    if (ax >= 0x47800000u) return sign | 0x7C00u;                                    // >= 65536: inf
+    if (ax < 0x38800000u) {                                                           // F16 subnormal or zero
+        uint s = 126u - (ax >> 23);
+        if (s > 24u) return sign;
+        uint m = (ax & 0x7FFFFFu) | 0x800000u;
+        uint r = m >> s;
+        uint rem = m & ((1u << s) - 1u);
+        uint halfway = 1u << (s - 1u);
+        if (rem > halfway || (rem == halfway && (r & 1u) != 0u)) r++;
+        return sign | r;
+    }
+    uint rb = ax - 0x38000000u;                                                       // rebias 127 -> 15
+    uint q = rb >> 13;
+    uint rem = rb & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (q & 1u) != 0u)) q++;                     // a carry into the exponent is the correct result (incl. 65520 -> inf)
+    return sign | q;
+}
 
 void main() {
     uint g       = gl_WorkGroupID.x;
@@ -55,9 +80,13 @@ void main() {
     barrier();
     float rinv = partials[0];
 
-    for (uint i = tid; i < pc.groupDim; i += threads) {
-        float v = data[groupBase + i] * rinv * weight[weightBase + i];
-        outp[groupBase + i] = v;
-        outh[groupBase + i] = float16_t(v);
+    uint pairs = pc.groupDim >> 1u;
+    for (uint j = tid; j < pairs; j += threads) {
+        uint i = j << 1u;
+        float v0 = data[groupBase + i] * rinv * weight[weightBase + i];
+        float v1 = data[groupBase + i + 1u] * rinv * weight[weightBase + i + 1u];
+        outp[groupBase + i] = v0;
+        outp[groupBase + i + 1u] = v1;
+        outh2[(groupBase >> 1u) + j] = f32ToF16Rte(v0) | (f32ToF16Rte(v1) << 16u);
     }
 }
