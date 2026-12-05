@@ -206,6 +206,9 @@ void SpecRun(int[] ids, int n, int k, StringBuilder o, string label)
     int cap = Math.Min(ids.Length + n + 16, model.DenseContextLimit);
     var plainTok = new List<int>(); var plainLogits = new List<float[]>();
     double plainMs;
+    (double TotalMs, double WaitMs, double DownloadMs, long Forwards, long Submits) plainSplit, specSplit;
+    double plainPle, specPle;
+    (double PreMs, double AcceptMs, double PostMs) rs;
     {
         model.ResetSequenceState();
         using var kv = model.CreateKvCache(cap);
@@ -216,6 +219,7 @@ void SpecRun(int[] ids, int n, int k, StringBuilder o, string label)
             last = LastRow(model.Forward(ids.AsSpan(p, m), Enumerable.Range(p, m).ToArray(), -1, kv, true));
         }
         plainTok.Add(ArgMaxOf(last)); plainLogits.Add(last);
+        model.ResetForwardSplit();
         var t0 = Stopwatch.GetTimestamp();
         while (plainTok.Count < n)
         {
@@ -223,6 +227,7 @@ void SpecRun(int[] ids, int n, int k, StringBuilder o, string label)
             plainTok.Add(ArgMaxOf(last)); plainLogits.Add(last);
         }
         plainMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+        plainSplit = model.ForwardSplit; plainPle = model.ForwardPleMs;
     }
     var gen = new List<int>(); var rounds = new List<int>(); double draftMs = 0, verifyMs = 0; double specMs;
     {
@@ -240,6 +245,7 @@ void SpecRun(int[] ids, int n, int k, StringBuilder o, string label)
         }
         gen.Add(ArgMaxOf(last));
         var buf = new int[k + 1];
+        model.ResetForwardSplit(); model.ResetMtpTimings();
         var t0 = Stopwatch.GetTimestamp();
         while (gen.Count < n)
         {
@@ -250,6 +256,7 @@ void SpecRun(int[] ids, int n, int k, StringBuilder o, string label)
             for (int i = 0; i < r.AcceptedCount && gen.Count < n; i++) gen.Add(buf[i]);
         }
         specMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+        specSplit = model.ForwardSplit; specPle = model.ForwardPleMs; rs = dec.RoundSplitMs;
     }
     var mt = model.MtpTimings;
     int div = -1;
@@ -266,6 +273,13 @@ void SpecRun(int[] ids, int n, int k, StringBuilder o, string label)
     o.AppendLine($"   in-process: absorb {mt.AbsorbMs / rounds.Count:F1} ms/round (incl. prefill absorbs), restore {mt.RestoreMs / rounds.Count:F1} ms/round, draft steps {mt.DraftMs / Math.Max(mt.DraftSteps, 1):F1} ms each");
     var ds = model.DraftSplitMs; long dn = Math.Max(mt.DraftSteps, 1);
     o.AppendLine($"   draft step split (ms each): record {ds.RecordMs / dn:F2}, submit+wait {ds.SubmitMs / dn:F2}, download+argmax {ds.DownloadMs / dn:F2}, prefetch {ds.PrefetchMs / dn:F2}");
+    {
+        int R = rounds.Count; double pn = Math.Max(plainSplit.Forwards, 1), vn = Math.Max(specSplit.Forwards, 1);
+        o.AppendLine($"   plain fwd (ms each): total {plainSplit.TotalMs / pn:F2} = wait {plainSplit.WaitMs / pn:F2} + logits dl {plainSplit.DownloadMs / pn:F2} + ple host {plainPle / pn:F2} + record/other {(plainSplit.TotalMs - plainSplit.WaitMs - plainSplit.DownloadMs - plainPle) / pn:F2}; submits/fwd {plainSplit.Submits / pn:F1}");
+        o.AppendLine($"   verify fwd (ms each): total {specSplit.TotalMs / vn:F2} = wait {specSplit.WaitMs / vn:F2} + logits dl {specSplit.DownloadMs / vn:F2} + ple host {specPle / vn:F2} + record/other {(specSplit.TotalMs - specSplit.WaitMs - specSplit.DownloadMs - specPle) / vn:F2}; submits/fwd {specSplit.Submits / vn:F1}; fwds/round {vn / R:F2}");
+        o.AppendLine($"   round (ms each): draft {draftMs / R:F2} | verify {verifyMs / R:F2} (fwd {specSplit.TotalMs / R:F2}, separate absorb {mt.AbsorbMs / R:F2}) | pre {rs.PreMs / R:F2} | accept {rs.AcceptMs / R:F2} | post {rs.PostMs / R:F2} (restore {mt.RestoreMs / R:F2}) | " +
+                     $"unaccounted {(specMs - draftMs - verifyMs - rs.PreMs - rs.AcceptMs - rs.PostMs) / R:F2} | total {specMs / R:F2}");
+    }
     o.AppendLine($"   accepted-per-round histogram: {string.Join(" ", rounds.GroupBy(x => x).OrderBy(g => g.Key).Select(g => $"{g.Key}:{g.Count()}"))}");
 }
 
@@ -737,7 +751,7 @@ void Exec(string line, StringBuilder o)
                 foreach (var kv2 in model.TakeStageTimes()) sums[kv2.Key] = sums.GetValueOrDefault(kv2.Key) + kv2.Value;
             }
             o.AppendLine($"vstage ctx={ctx} rows={rows}: forward {tot / reps:F1} ms (absorb {absorb / reps:F1} ms inside), stages sum {sums.Values.Sum() / reps:F1} ms");
-            foreach (var kv3 in sums.OrderByDescending(k => k.Value).Take(14)) o.AppendLine($"   {kv3.Key,-22} {kv3.Value / reps,8:F2} ms");
+            foreach (var kv3 in sums.OrderByDescending(k => k.Value)) o.AppendLine($"   {kv3.Key,-22} {kv3.Value / reps,8:F2} ms");
             break;
         }
         case "curve":   // curve <ids.i32> <prefix> <n> <rows> <stride> : Vulkan position curve (raises the all-row logits limit to <rows>)
