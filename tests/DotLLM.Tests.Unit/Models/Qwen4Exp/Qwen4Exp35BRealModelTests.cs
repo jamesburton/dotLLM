@@ -222,6 +222,8 @@ public sealed class Qwen4Exp35BRealModelTests
     /// #2239 V2: the decode (1 row) and MTP-verify (2..5 rows) paths against llama.cpp CPU. The prefill gates above run 32/128-row sub-chunks and never touch
     /// the single-row fused chain or the small-row MoE kernels, so a wrong Q5_K / Q6_K gate/up or multi-row down kernel is invisible to them. Also asserts the
     /// fused chain covers all 40 layers (Q4MoeFusedLayers = 40 per decode forward) and that the K-quant multi-row picks ran; scores the pre-V2 route as a control.
+    /// #2239 multi-row experts: verify rows (2..8) take the token-grouped expert kernels on all 40 layers (gate/up and down); the per-row kernels (token
+    /// grouping off) are scored as a second control.
     /// </summary>
     [SkippableTheory]
     [Trait("Category", "GPU")]
@@ -237,9 +239,10 @@ public sealed class Qwen4Exp35BRealModelTests
         using var device = VulkanDevice.Create();
         using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
         Assert.True(vk.TrySetAllRowLogitsLimit(rows), "all-row logits of a sub-chunk");
-        KlScore Run(bool v2)
+        KlScore Run(bool v2, bool tg = true)
         {
             VulkanQwen3MoeHybridTransformerModel.KQuantV2 = v2;
+            VulkanQwen3MoeHybridTransformerModel.TokenGroupedEnabled = tg;
             return Score((ids, at) =>
             {
                 if (at == 0) vk.ResetSequenceState();
@@ -252,19 +255,34 @@ public sealed class Qwen4Exp35BRealModelTests
             long fused0 = vk.Q4MoeFusedLayersTotal;
             long q5mr0 = vk.SmallRowPathCount(VulkanQwen3MoeHybridTransformerModel.SmallRowPath.MoeQ5KMr);
             long kgu0 = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.KQuantMmvqGateUp);
+            long tgu0 = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.TokenGroupedGateUp);
+            long tgd0 = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.TokenGroupedDown);
             var on = Run(true);
             long forwards = (256 / rows) * 3 + (256 % rows == 0 ? 0 : 3);
+            long tail = 256 % rows == 1 ? 3 : 0;   // a 1-row tail forward per chunk takes the fused decode chain, not the token-grouped kernels
             if (rows == 1)
+            {
                 Assert.Equal(40 * forwards, vk.Q4MoeFusedLayersTotal - fused0);   // every decode forward records all 40 layers on the fused chain
+                Assert.True(vk.SmallRowPathCount(VulkanQwen3MoeHybridTransformerModel.SmallRowPath.MoeQ5KMr) > q5mr0, "the Q5_K multi-row pick never ran");
+            }
             else
-                Assert.Equal(8 * forwards, vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.KQuantMmvqGateUp) - kgu0);   // layers 32-39 take the K-quant gate/up MMVQ
-            Assert.True(vk.SmallRowPathCount(VulkanQwen3MoeHybridTransformerModel.SmallRowPath.MoeQ5KMr) > q5mr0, "the Q5_K multi-row pick never ran");
-            var off = Run(false);
-            _output.WriteLine($"rows={rows}: V2 on mean KL {on.MeanKl:E3} top-1 {on.Top1:P1} | pre-V2 control {off.MeanKl:E3} top-1 {off.Top1:P1} over {on.N} positions (floor {NoiseFloorKl})");
+            {
+                Assert.Equal(40 * (forwards - tail), vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.TokenGroupedGateUp) - tgu0);   // every layer, gate/up
+                Assert.Equal(40 * (forwards - tail), vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.TokenGroupedDown) - tgd0);     // and down
+            }
+            long kgu1 = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.KQuantMmvqGateUp);
+            var tgOff = rows == 1 ? on : Run(true, tg: false);
+            // The token-grouping-OFF arm is the host-level coverage of #2240's K-quant gate/up MMVQ at 2..8 rows (token grouping takes those layers otherwise).
+            if (rows > 1)
+                Assert.True(vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.KQuantMmvqGateUp) - kgu1 > 0, "token grouping off: the K-quant gate/up MMVQ never ran");
+            var off = Run(false, tg: false);
+            _output.WriteLine($"rows={rows}: default mean KL {on.MeanKl:E3} top-1 {on.Top1:P1} | token-grouping off {tgOff.MeanKl:E3} top-1 {tgOff.Top1:P1} | pre-V2 control {off.MeanKl:E3} top-1 {off.Top1:P1} over {on.N} positions (floor {NoiseFloorKl})");
             Assert.True(on.MeanKl < VulkanGateFactor * NoiseFloorKl, $"mean KL {on.MeanKl:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
             Assert.True(on.Top1 > 0.9, $"top-1 {on.Top1:P1} too low");
+            Assert.True(tgOff.MeanKl < VulkanGateFactor * NoiseFloorKl, $"token grouping off: mean KL {tgOff.MeanKl:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
+            Assert.True(tgOff.Top1 > 0.9, $"token grouping off: top-1 {tgOff.Top1:P1} too low");
         }
-        finally { VulkanQwen3MoeHybridTransformerModel.KQuantV2 = true; }
+        finally { VulkanQwen3MoeHybridTransformerModel.KQuantV2 = true; VulkanQwen3MoeHybridTransformerModel.TokenGroupedEnabled = true; }
     }
 
     /// <summary>

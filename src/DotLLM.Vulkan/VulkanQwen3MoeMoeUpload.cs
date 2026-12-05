@@ -415,7 +415,7 @@ internal static class VulkanQwen3MoeMoeUpload
     /// <param name="sharedStaging">Optional caller-owned (typically multi-threaded) staging buffer reused across layers; null = a per-layer one (#874).</param>
     /// <param name="prealloc">Optional pool of bank buffers allocated ahead on background threads; null = allocate inline (#874).</param>
     /// <param name="expertSlots">Expert tiering (#939): when &gt; 0 the three routed banks are allocated for this many experts and left EMPTY (filled on demand by the tier); 0 = full resident banks.</param>
-    /// <param name="sharedPackedDefault">Default for the packed Q8_0 shared-expert upload (#987) when <c>DOTLLM_VK_MOE_SHARED_PACKED</c> is unset: true for the Qwen3.6 hybrid loader, false for qwen4exp (prefill -4..5%).</param>
+    /// <param name="sharedPackedDefault">Default for the packed Q8_0 shared-expert upload (#987) when <c>DOTLLM_VK_MOE_SHARED_PACKED</c> is unset: true for the Qwen3.6 hybrid loader and qwen4exp (#2239); the Edge0 path passes false.</param>
     /// <param name="edge0">Edge0 latent-MoE buffers (G3, #1981): the router and the three expert banks come from them instead of <paramref name="moe"/>.</param>
     /// <param name="mtpExperts">Edge0 MTP head experts (G6, #1990): the routed banks are this planar blob buffer (Q2_0); the router and shared expert still come from <paramref name="moe"/>.</param>
     public static unsafe LayerBundle UploadLayer(
@@ -781,7 +781,7 @@ internal static class VulkanQwen3MoeMoeUpload
 
     /// <summary>
     /// #987: keep the shared-expert gate/up/down packed Q8_0 on the device (no F16 copies) when all three source tensors are Q8_0.
-    /// <c>DOTLLM_VK_MOE_SHARED_PACKED=0</c> restores the pre-#987 layout (F16 gate/up/down + decode-only Q8_0 gate/up): same-binary control arm. Default ON for the Qwen3.6/3.5 hybrid loader (decode/prefill neutral, -197 MiB); default OFF for qwen4exp (prefill -4..5%, saves 470 MiB device + 3.3 GiB host peak: <c>=1</c> opts in).
+    /// <c>DOTLLM_VK_MOE_SHARED_PACKED=0</c> restores the pre-#987 layout (F16 gate/up/down + decode-only Q8_0 gate/up): same-binary control arm. Default ON for the Qwen3.6/3.5 hybrid loader (decode/prefill neutral, -197 MiB); default ON for qwen4exp too (#2239: rule 2, 3-row verify -1.5 ms, pp512 neutral; saves 470 MiB device + 3.3 GiB host peak; <c>=0</c> opts out).
     /// </summary>
     internal static bool SharedPackedEnabled(bool defaultOn)
     {
