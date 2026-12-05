@@ -15,7 +15,7 @@ namespace DotLLM.Vulkan.Kernels;
 public sealed class Qwen4ExpGatedResidualKernel : IDisposable
 {
     private const int WorkgroupSize = 256;
-    private const int PushConstantBytes = 5 * sizeof(uint);   // op, n, S, H, invS
+    private const int PushConstantBytes = 6 * sizeof(uint);   // op, n, S, H, invS, aOff
 
     private enum Op : uint { Broadcast = 0, Activate = 1, MixMean = 2, InjectGains = 3, Write = 4 }
 
@@ -72,11 +72,14 @@ public sealed class Qwen4ExpGatedResidualKernel : IDisposable
     public void RecordActivateLowRank(nint cmdBuf, VulkanDevice.Buffer v, int count, int streams)
         => Record(cmdBuf, Op.Activate, v, v, v, count, streams, 1, count, count);
 
-    /// <summary>Block input <c>h[t,:] = mean_s(sigmoid(mix[t,s,:]) * xn[t,s,:])</c>.</summary>
+    /// <summary>
+    /// Block input <c>h[t,:] = mean_s(sigmoid(mix[t,s,:]) * xn[t,s,:])</c>. <paramref name="rowOffset"/> (#2239 P2 row blocks): <paramref name="mix"/> and
+    /// <paramref name="normed"/> hold the block's rows from row 0 and the result lands in rows <c>[rowOffset, rowOffset + seqLen)</c> of <paramref name="blockInput"/>.
+    /// </summary>
     public void RecordMixMean(nint cmdBuf, VulkanDevice.Buffer blockInput, VulkanDevice.Buffer mix, VulkanDevice.Buffer normed,
-                              int seqLen, int streams, int hidden)
+                              int seqLen, int streams, int hidden, int rowOffset = 0)
         => Record(cmdBuf, Op.MixMean, blockInput, mix, normed, (long)seqLen * hidden, streams, hidden,
-                  (long)seqLen * hidden, (long)seqLen * streams * hidden);
+                  ((long)rowOffset + seqLen) * hidden, (long)seqLen * streams * hidden, aOff: (long)rowOffset * hidden);
 
     /// <summary>In place write gains <c>g = 2 * sigmoid(g / S)</c> over <c>seqLen * S</c> inject-projection outputs.</summary>
     public void RecordInjectGains(nint cmdBuf, VulkanDevice.Buffer gains, int seqLen, int streams)
@@ -90,8 +93,9 @@ public sealed class Qwen4ExpGatedResidualKernel : IDisposable
                   (long)seqLen * streams * hidden, (long)seqLen * streams);
 
     private unsafe void Record(nint cmdBuf, Op op, VulkanDevice.Buffer a, VulkanDevice.Buffer b, VulkanDevice.Buffer c,
-                               long n, int streams, int hidden, long aElems, long bcElems)
+                               long n, int streams, int hidden, long aElems, long bcElems, long aOff = 0)
     {
+        if (aOff < 0 || aOff > uint.MaxValue) throw new ArgumentOutOfRangeException(nameof(aOff));
         if (n <= 0 || n > uint.MaxValue) throw new ArgumentOutOfRangeException(nameof(n));
         if (streams <= 0 || hidden <= 0) throw new ArgumentOutOfRangeException(nameof(streams));
         if (a.Size < aElems * sizeof(float)) throw new ArgumentException("buffer A too small.", nameof(a));
@@ -109,6 +113,7 @@ public sealed class Qwen4ExpGatedResidualKernel : IDisposable
         BinaryPrimitives.WriteUInt32LittleEndian(pc[8..], (uint)streams);
         BinaryPrimitives.WriteUInt32LittleEndian(pc[12..], (uint)hidden);
         BinaryPrimitives.WriteSingleLittleEndian(pc[16..], 1.0f / streams);
+        BinaryPrimitives.WriteUInt32LittleEndian(pc[20..], (uint)aOff);
         fixed (byte* p = pc)
             VulkanApi.vkCmdPushConstants(cmdBuf, _pipeline.Layout, VkShaderStageFlags.Compute, 0, PushConstantBytes, (nint)p);
         VulkanApi.vkCmdDispatch(cmdBuf, (uint)((n + WorkgroupSize - 1) / WorkgroupSize), 1, 1);

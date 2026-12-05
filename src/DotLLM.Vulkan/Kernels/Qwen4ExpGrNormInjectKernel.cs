@@ -17,7 +17,7 @@ public sealed class Qwen4ExpGrNormInjectKernel : IDisposable
     public const int MaxStreams = 4;
 
     private const int BufferCount = 5;
-    private const int PushConstantBytes = 6 * sizeof(uint);   // seqLen, S, H, eps, rowBytes, invS
+    private const int PushConstantBytes = 7 * sizeof(uint);   // seqLen, S, H, eps, rowBytes, invS, row0
 
     private readonly VulkanDevice _device;
     private readonly VulkanModule _module;
@@ -78,17 +78,23 @@ public sealed class Qwen4ExpGrNormInjectKernel : IDisposable
     /// <param name="streams">Streams S (= groups = inject rows).</param>
     /// <param name="hidden">Group width H.</param>
     /// <param name="eps">RMS epsilon.</param>
+    /// <param name="rowOffset">
+    /// Row block (#2239 P2): the dispatch covers rows <c>[rowOffset, rowOffset + seqLen)</c> of <paramref name="x"/> and <paramref name="gains"/>, while
+    /// <paramref name="xn"/> is written block-local (from row 0). 0 = the whole-forward dispatch.
+    /// </param>
     public unsafe void Record(nint cmdBuf, VulkanDevice.Buffer x, VulkanDevice.Buffer gamma, VulkanDevice.Buffer xn,
-        VulkanDevice.Buffer injectQ8, VulkanDevice.Buffer gains, int seqLen, int streams, int hidden, float eps)
+        VulkanDevice.Buffer injectQ8, VulkanDevice.Buffer gains, int seqLen, int streams, int hidden, float eps, int rowOffset = 0)
     {
         if (!Accepts(streams, hidden)) throw new ArgumentException($"Unsupported row {streams} x {hidden}.");
         if (seqLen <= 0) return;
         long row = (long)streams * hidden;
         long rowBytes = row / 32 * 34;
-        if (x.Size < seqLen * row * 4 || xn.Size < seqLen * row * 4) throw new ArgumentException("x / xn buffer too small.");
+        if (rowOffset < 0) throw new ArgumentOutOfRangeException(nameof(rowOffset));
+        long rowsEnd = (long)rowOffset + seqLen;
+        if (x.Size < rowsEnd * row * 4 || xn.Size < seqLen * row * 4) throw new ArgumentException("x / xn buffer too small.");
         if (gamma.Size < row * 4) throw new ArgumentException("gamma buffer too small.", nameof(gamma));
         if (injectQ8.Size < rowBytes * streams) throw new ArgumentException("inject buffer too small.", nameof(injectQ8));
-        if (gains.Size < (long)seqLen * streams * 4) throw new ArgumentException("gains buffer too small.", nameof(gains));
+        if (gains.Size < rowsEnd * streams * 4) throw new ArgumentException("gains buffer too small.", nameof(gains));
 
         Span<nint> buffers = stackalloc nint[BufferCount] { x.Handle, gamma.Handle, xn.Handle, injectQ8.Handle, gains.Handle };
         nint descriptorSet = _descriptorCache.GetOrCreate(buffers);
@@ -101,6 +107,7 @@ public sealed class Qwen4ExpGrNormInjectKernel : IDisposable
         System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(pc[12..], eps);
         System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pc[16..], (uint)rowBytes);
         System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(pc[20..], 1f / streams);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pc[24..], (uint)rowOffset);
         fixed (byte* p = pc)
             VulkanApi.vkCmdPushConstants(cmdBuf, _pipeline.Layout, VkShaderStageFlags.Compute, 0, PushConstantBytes, (nint)p);
         VulkanApi.vkCmdDispatch(cmdBuf, (uint)seqLen, 1, 1);

@@ -633,7 +633,10 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                 SplitFaultHook?.Invoke(PipelinedHalfSplits);
             }
             else { End(); Begin(); }
-            _core.Q4Stage("~split_gap");   // profile-only: the boundary's idle time gets its own row instead of landing in the next half's first stage
+            // Profile-only row for the boundary. With the pipelined split it reads ~1-2 ms per pp512 forward (submission latency). The 50-85 ms it
+            // used to show was NOT boundary idle or norm time: the grouped-MoE count downloads drained the queue mid-recording (#2239 P0, now behind
+            // MoeProfileCounts, off by default). Read real idle from the split trace, not from this row.
+            _core.Q4Stage("~split_gap");
         }
 
         // Splitting a long prefill into per-half-layer submissions keeps each under the driver watchdog (the hybrid model does the same);
@@ -922,6 +925,11 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // pass fold into the norm, which reads every element of xn anyway. Decode / verify rows keep the path below byte for byte.
         bool normInject = fast && inject && !PerturbSkipInject && tokens >= GrNormInjectMinRows && GrNormInjectMinRows > 0 && _grNormInject is not null
                           && w.InjectQt == QuantizationType.Q8_0;
+        if (normInject && GrRowBlock > 0 && tokens >= 2 * Math.Max(GrRowBlock, GrRowBlockMinRows))
+        {
+            RecordGrReadBlocked(cmd, w, src, dst, tokens, Math.Max(GrRowBlock, GrRowBlockMinRows));
+            return;
+        }
         if (normInject)
         {
             GrNormInjectReads++;
@@ -973,6 +981,60 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _core.Q4Stage("gr.inject_gains");
         }
     }
+
+    /// <summary>
+    /// #2239 P2: the prefill GR read (fused norm + inject -> down -> act -> up -> mix-mean) run in row blocks. Every stage is per-row independent, so
+    /// each block's chain runs to completion on the FRONT rows of <c>_xn</c> / <c>_low</c> / <c>_mix</c> (block-local scratch that stays cache-resident
+    /// between the stages; the same buffer handles as the unblocked read, so no new descriptor sets) while the norm reads <paramref name="src"/> and
+    /// writes the gains at the block's rows and the mix-mean writes <paramref name="dst"/> at them. The MoE, scan and attention stay at full rows.
+    /// Only reached when the whole read takes the fused norm + inject arm; a short tail folds into the previous block, so every block keeps the
+    /// unblocked read's GEMM family (no block drops to the small-row GEMVs). Per row the arithmetic is the unblocked read's, except the gr.down split-K
+    /// count, which <see cref="Kernels.CoopmatSplitK.ChooseSplits"/> takes from the rows of the call: equal at <c>tokens</c> &lt;= 512, different above.
+    /// </summary>
+    private void RecordGrReadBlocked(nint cmd, VulkanQwen4ExpGrWeights w, VulkanDevice.Buffer src, VulkanDevice.Buffer dst, int tokens, int block)
+    {
+        int S = _streams, H = _hidden, row = S * H;
+        GrNormInjectReads++;
+        GrBlockedReads++;
+        for (int r0 = 0; r0 < tokens;)
+        {
+            int n = Math.Min(block, tokens - r0);
+            if (tokens - r0 - n < GrRowBlockMinRows) n = tokens - r0;   // fold a short tail into this block
+            _grNormInject!.Record(cmd, src, w.Norm, _xn, w.Inject!, _gains, n, S, H, _eps, rowOffset: r0);
+            KernelSupport.ComputeTransferFullBarrier(cmd);
+            _core.Q4Stage("gr.grouprms");
+            _core.Q4RecordMatmul(cmd, w.Down, w.DownQt, _xn, _low, outputDim: _lowRank, inputDim: row, seqLen: n);
+            KernelSupport.ComputeTransferFullBarrier(cmd);
+            _core.Q4Stage("gr.down");
+            _gr.RecordActivateLowRank(cmd, _low, n * _lowRank, S);
+            KernelSupport.ComputeTransferFullBarrier(cmd);
+            _core.Q4Stage("gr.act");
+            _core.Q4RecordMatmul(cmd, w.Up, w.UpQt, _low, _mix, outputDim: row, inputDim: _lowRank, seqLen: n);
+            KernelSupport.ComputeTransferFullBarrier(cmd);
+            _core.Q4Stage("gr.up");
+            _gr.RecordMixMean(cmd, dst, _mix, _xn, n, S, H, rowOffset: r0);
+            KernelSupport.ComputeTransferFullBarrier(cmd);   // also orders this block's reads of _xn / _mix before the next block's writes
+            _core.Q4Stage("gr.mixmean");
+            GrRowBlocks++;
+            r0 += n;
+        }
+    }
+
+    /// <summary>
+    /// #2239 P2: rows per block of a prefill gated-residual read (<see cref="RecordGrReadBlocked"/>); 0 = unblocked. Blocking starts at forwards of
+    /// two blocks; values below <see cref="GrRowBlockMinRows"/> are raised to it. <c>DOTLLM_VK_Q4E_GR_BLOCK</c> at startup or setting this per call (A/B).
+    /// </summary>
+    public static int GrRowBlock { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_GR_BLOCK"), out int grb) && grb >= 0 ? grb : 0;
+
+    /// <summary>Smallest GR row block (and smallest folded tail): keeps every block's GEMMs on the coopmat family the unblocked read uses.</summary>
+    internal const int GrRowBlockMinRows = 32;
+
+    /// <summary>Test hook (#2239 P2): gated-residual reads recorded in row blocks.</summary>
+    internal long GrBlockedReads { get; private set; }
+
+    /// <summary>Test hook (#2239 P2): row blocks recorded by the blocked gated-residual reads.</summary>
+    internal long GrRowBlocks { get; private set; }
 
     /// <summary>
     /// Gated-residual reads fold the residual copy into an out-of-place group norm and overlap the inject projection with the low-rank
