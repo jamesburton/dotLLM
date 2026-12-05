@@ -35,6 +35,10 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
     /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
     private readonly record struct MatRef(nint Ptr, QuantizationType Qt, int In, int Out);
 
     private sealed class GrWeights

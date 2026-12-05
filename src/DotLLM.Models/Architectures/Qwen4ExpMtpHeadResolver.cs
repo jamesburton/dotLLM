@@ -33,13 +33,20 @@ public static class Qwen4ExpMtpHeadResolver
                 {
                     var fi = new FileInfo(f);
                     // HF-hub snapshot entries are symlinks into blobs/: a link reports its own (zero) length, so measure the target.
-                    long size = (fi.ResolveLinkTarget(returnFinalTarget: true) as FileInfo)?.Length ?? fi.Length;
+                    long size = LinkedLength(fi);
                     if (size > bestSize) { best = f; bestSize = size; }
                 }
             }
             if (best is not null) return best;
         }
         return null;
+    }
+
+    /// <summary>Length of the file behind <paramref name="fi"/>: HF-hub snapshot entries are symlinks into <c>blobs/</c> and a link reports its own (zero) length. A broken or unreadable link falls back to the link's own length (0) instead of failing MTP discovery.</summary>
+    private static long LinkedLength(FileInfo fi)
+    {
+        try { return (fi.ResolveLinkTarget(returnFinalTarget: true) as FileInfo)?.Length ?? fi.Length; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 0; }
     }
 
     /// <summary>Env var that turns the Edge0 <c>mtp/</c> folder auto-attach off (<c>DOTLLM_EDGE0_MTP=0</c>, #2014). An explicit <c>--mtp-head</c> still attaches.</summary>

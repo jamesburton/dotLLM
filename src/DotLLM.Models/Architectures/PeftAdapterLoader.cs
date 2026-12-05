@@ -50,6 +50,30 @@ public static unsafe class PeftAdapterLoader
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <summary>
+    /// Nemotron-H / Nemotron-H MoE (<c>nvidia/NVIDIA-Nemotron-*</c>, #2143) LoRA tensors: modules live under <c>backbone.layers.N.mixer</c> (verified against the Nemotron-3-Nano index: <c>mixer.experts.{j}.up_proj</c>,
+    /// <c>mixer.gate</c>); the Mamba2 / attention / dense FFN projections keep their names, the router <c>gate</c> is the site <c>mlp.gate</c>, <c>shared_experts.*</c> the shared expert and
+    /// <c>fc1_latent_proj</c> / <c>fc2_latent_proj</c> the LatentMoE down / up projections. Every name was verified against the HF modeling code (<c>modeling_nemotron_h.py</c> of
+    /// <c>nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB</c>: <c>NemotronHMoE.{experts, gate, shared_experts, fc1_latent_proj, fc2_latent_proj}</c>). The router <c>gate</c> is a
+    /// <c>NemotronHTopkRouter</c> holding a raw <c>[experts, hidden]</c> parameter, not an <c>nn.Linear</c>: PEFT adapts it through <c>target_parameters</c>
+    /// (<c>backbone.layers.N.mixer.gate.weight</c>), and for a 2-D parameter a ParamWrapper's factors are the ordinary <c>lora_A [r, hidden]</c> / <c>lora_B [experts, r]</c> pair under
+    /// <c>mixer.gate.lora_{A,B}.weight</c>, so the same path matches (covered by a test whose adapter_config lists the parameter).
+    /// </summary>
+    private static readonly Regex NemotronHPathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?(?:model\.)?backbone\.layers\.(?<layer>\d+)\.mixer\.(?<mod>in_proj|out_proj|q_proj|k_proj|v_proj|o_proj|up_proj|down_proj|gate|experts\.\d+\.(?:up|down)_proj|shared_experts\.(?:up|down)_proj|fc1_latent_proj|fc2_latent_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>The runtime site name of a Nemotron-H PEFT module path (the <c>mod</c> group of <see cref="NemotronHPathRegex"/>).</summary>
+    internal static string NemotronHSiteName(string mod) => mod switch
+    {
+        "gate" => NemotronHLora.Router,
+        "fc1_latent_proj" => NemotronHLora.LatentDown,
+        "fc2_latent_proj" => NemotronHLora.LatentUp,
+        "shared_experts.up_proj" => NemotronHLora.SharedUp,
+        "shared_experts.down_proj" => NemotronHLora.SharedDown,
+        _ => mod.StartsWith("experts.", StringComparison.Ordinal) ? "mlp." + mod : mod,   // in_proj, out_proj, q/k/v/o, up/down, experts.j.* -> mlp.experts.j.*
+    };
+
+    /// <summary>
     /// Inkling 2 (<c>thinkingmachines/Inkling-2-Mini</c>) LoRA tensors (#2143): the text model lives under <c>model.llm</c> with its own module names. Dense modules map to the runtime site names of
     /// <see cref="Inkling2Lora"/> (<c>wq_du</c> to <c>q_proj</c>, <c>wk_dv</c> to <c>k_proj</c>, <c>wv_dv</c> to <c>v_proj</c>, <c>wo_ud</c> to <c>o_proj</c>, <c>wr_du</c> to <c>rel_proj</c>,
     /// <c>k_sconv.weight_proj</c> / <c>v_sconv.weight_proj</c> to <c>k_conv_proj</c> / <c>v_conv_proj</c>); <c>gate_attn</c>, <c>attn_sink_proj</c> and the router <c>mlp.gate</c> keep their names;
@@ -362,6 +386,13 @@ public static unsafe class PeftAdapterLoader
                 region = match.Groups["enc"].Success ? LoraRegion.Encoder
                     : match.Groups["dec"].Success ? LoraRegion.Decoder
                     : LoraRegion.Any;
+            }
+            else if (NemotronHPathRegex.Match(tensor.Name) is { Success: true } nemMatch)
+            {
+                layer = int.Parse(nemMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                proj = NemotronHSiteName(nemMatch.Groups["mod"].Value);
+                which = nemMatch.Groups["which"].Value;
+                region = LoraRegion.Any;
             }
             else if (Inkling2PathRegex.Match(tensor.Name) is { Success: true } inkMatch)
             {
