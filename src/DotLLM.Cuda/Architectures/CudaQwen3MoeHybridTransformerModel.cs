@@ -179,7 +179,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     public ModelConfig Config { get; }
 
     /// <inheritdoc/>
-    public long ComputeMemoryBytes => _state.AllocatedBytes + _gdnCache.AllocatedBytes;
+    public long ComputeMemoryBytes => _state.AllocatedBytes + _gdnCache.AllocatedBytes + (_q4 is null ? 0 : _q4.ScratchBytes + _q4.IndexerStateBytes);
 
     /// <inheritdoc/>
     /// <remarks>
@@ -192,6 +192,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     {
         _context.MakeCurrent();
         _gdnCache.Reset();
+        _q4?.ResetSequence();   // #2168: indexer token counts + n-gram history
     }
 
     /// <inheritdoc/>
@@ -219,6 +220,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// </remarks>
     public object? CheckpointRecurrentState()
     {
+        object? gdn = CheckpointGdnState();
+        return _q4 is null ? gdn : CheckpointQwen4Exp(gdn);   // #2168: + indexer tails and n-gram state
+    }
+
+    private object? CheckpointGdnState()
+    {
         _stream.Synchronize();
         _context.MakeCurrent();
         CudaGdnStateCache? snapshot = Interlocked.Exchange(ref _spareGdnCheckpoint, null);
@@ -233,6 +240,17 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
     /// <inheritdoc/>
     public void RestoreRecurrentState(object? checkpoint)
+    {
+        if (checkpoint is Q4Checkpoint q4c)
+        {
+            RestoreGdnState(q4c.Gdn);
+            RestoreQwen4Exp(q4c);
+            return;
+        }
+        RestoreGdnState(checkpoint);
+    }
+
+    private void RestoreGdnState(object? checkpoint)
     {
         CudaGdnStateCache? snapshot = checkpoint switch
         {
@@ -251,7 +269,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     }
 
     /// <inheritdoc/>
-    public long RecurrentStateCheckpointBytes => _gdnCache.AllocatedBytes;
+    public long RecurrentStateCheckpointBytes => _gdnCache.AllocatedBytes + (_q4 is null ? 0 : Q4CheckpointExtraBytes());
 
     private CudaGdnStateCache? _spareGdnCheckpoint;
 
@@ -370,12 +388,20 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// <param name="ptxDir">Directory containing compiled PTX. Null auto-detects.</param>
     public static CudaQwen3MoeHybridTransformerModel LoadFromGguf(
         GgufFile gguf, ModelConfig config, int deviceId = 0, string? ptxDir = null)
+        => LoadFromGgufCore(gguf, config, deviceId, ptxDir, qwen4Exp: false);
+
+    /// <summary>
+    /// The shared GGUF loader. <paramref name="qwen4Exp"/> (#2168) loads a <c>qwen4exp</c> trunk as this class's building-block set: the layer norms and the
+    /// final <c>output_norm</c> do not exist there (the 4-stream gated residual replaces them), so those device pointers stay 0.
+    /// </summary>
+    private static CudaQwen3MoeHybridTransformerModel LoadFromGgufCore(
+        GgufFile gguf, ModelConfig config, int deviceId, string? ptxDir, bool qwen4Exp)
     {
         ArgumentNullException.ThrowIfNull(gguf);
         ArgumentNullException.ThrowIfNull(config);
-        if (config.Architecture != Architecture.Qwen3MoeHybrid)
+        if (config.Architecture != (qwen4Exp ? Architecture.Qwen4Exp : Architecture.Qwen3MoeHybrid))
             throw new ArgumentException(
-                $"CudaQwen3MoeHybridTransformerModel requires Architecture.Qwen3MoeHybrid, got {config.Architecture}.",
+                $"CudaQwen3MoeHybridTransformerModel requires Architecture.{(qwen4Exp ? "Qwen4Exp" : "Qwen3MoeHybrid")}, got {config.Architecture}.",
                 nameof(config));
         if (config.HybridLayout is null)
             throw new ArgumentException("Qwen3MoeHybrid config must have HybridLayout populated.", nameof(config));
@@ -428,7 +454,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // the target checkpoint.
         nint embedF32Device = 0;
         bool ownsEmbedF32 = false;
-        bool needsEmbedF32 =
+        bool needsEmbedF32 = !qwen4Exp &&   // qwen4exp gathers and dequantizes only the looked-up rows (no F32 copy of the vocab table, #2168)
             embDesc.QuantizationType != QuantizationType.F32 &&
             embDesc.QuantizationType != QuantizationType.F16 &&
             embDesc.QuantizationType != QuantizationType.Q8_0;
@@ -457,14 +483,18 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         }
 
         // ── Output norm (always F32 [hiddenSize], dequant on host then H2D) ──
+        nint outputNormDevice = 0;   // qwen4exp: the head mixer (output_hc_*) replaces the final norm (#2168)
+        if (!qwen4Exp)
+        {
         var outNormDesc = tensors["output_norm.weight"];
         float[] outputNormHost = new float[hiddenSize];
         Dequantize.ToFloat32(dataBase.Of(outNormDesc), hiddenSize,
             outNormDesc.QuantizationType, outputNormHost);
-        nint outputNormDevice = AllocDevice((long)hiddenSize * sizeof(float), allocs);
+        outputNormDevice = AllocDevice((long)hiddenSize * sizeof(float), allocs);
         fixed (float* p = outputNormHost)
         {
             CopyHtoD(outputNormDevice, (nint)p, (long)hiddenSize * sizeof(float));
+        }
         }
 
         // ── lm_head ──
@@ -515,7 +545,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
         for (int i = 0; i < config.NumLayers; i++)
         {
-            layers[i] = LoadLayerDevice(i, dataBase, tensors, config, owned, allocs);
+            layers[i] = LoadLayerDevice(i, dataBase, tensors, config, owned, allocs, qwen4Exp);
             kvSlotForLayer[i] = layout.LayerKind[i] == HybridLayerKind.Attention
                 ? attentionLayerCount++
                 : -1;
@@ -542,7 +572,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         state = new CudaQwen3MoeHybridForwardState(
             hiddenSize: hiddenSize,
             vocabSize: config.VocabSize,
-            qElems: config.NumAttentionHeads * config.HeadDim,
+            // qwen4exp: GateScratch doubles as the shared expert's input row (hidden wide), so it must hold at least `hidden` per token (#2168).
+            qElems: qwen4Exp ? Math.Max(config.NumAttentionHeads * config.HeadDim, hiddenSize) : config.NumAttentionHeads * config.HeadDim,
             kvElems: config.NumKvHeads * config.HeadDim,
             convDim: (2 * gdn.NKHead + gdn.NVHead) * gdn.DState,
             dConv: gdn.DConv,
@@ -1621,17 +1652,21 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     private static DeviceLayer LoadLayerDevice(
         int layerIdx, GgufDataBase dataBase,
         IReadOnlyDictionary<string, GgufTensorDescriptor> tensors,
-        ModelConfig config, List<nint> owned, List<nint> allocs)
+        ModelConfig config, List<nint> owned, List<nint> allocs, bool qwen4Exp = false)
     {
         string prefix = $"blk.{layerIdx}";
         int hiddenSize = config.HiddenSize;
         var layout = config.HybridLayout!;
 
-        // Norms — F32 [hiddenSize].
-        var attnNormDesc = tensors[$"{prefix}.attn_norm.weight"];
-        nint attnNormDevice = UploadF32Tensor(dataBase, attnNormDesc, hiddenSize, allocs);
-        var postNormDesc = tensors[$"{prefix}.post_attention_norm.weight"];
-        nint postAttnNormDevice = UploadF32Tensor(dataBase, postNormDesc, hiddenSize, allocs);
+        // Norms — F32 [hiddenSize]. qwen4exp has none: the gated residual's group norm replaces both (#2168).
+        nint attnNormDevice = 0, postAttnNormDevice = 0;
+        if (!qwen4Exp)
+        {
+            var attnNormDesc = tensors[$"{prefix}.attn_norm.weight"];
+            attnNormDevice = UploadF32Tensor(dataBase, attnNormDesc, hiddenSize, allocs);
+            var postNormDesc = tensors[$"{prefix}.post_attention_norm.weight"];
+            postAttnNormDevice = UploadF32Tensor(dataBase, postNormDesc, hiddenSize, allocs);
+        }
 
         DeviceGdn? gdnDev = null;
         DeviceFullAttn? attnDev = null;
@@ -1919,6 +1954,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
                            DotLLM.Core.Diagnostics.HiddenStateTapRegistry.Snapshot? taps)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (_q4 is not null)
+        {
+            if (taps is not null)
+                throw new NotSupportedException("Qwen4Exp CUDA does not implement hidden-state taps (the 4-stream residual has no single hidden state to tap).");
+            return ForwardQwen4Exp(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);   // #2168
+        }
 
         int seqLen = tokenIds.Length;
         if (seqLen == 0 || seqLen != positions.Length)
@@ -2318,6 +2360,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         _kernels.LaunchRmsNormF32(gdnOut, gdnW.SsmNormDevice, gdnOut,
             dState, eps, seqLen * nVHead, streamH);
         // gdnOut *= silu(z). silu(z) = z * sigmoid(z); SwiGLU(gate=z, up=gdnOut) = silu(z)*up.
+        if (_q4 is not null && Q4Mutation != Q4Mutant.GdnSiluGate)
+        {
+            // qwen4exp: norm(core) * SIGMOID(z), not silu (llama.cpp qwen4exp.cpp build_norm_gated; CPU Qwen4ExpTransformerModel.ForwardGdn).
+            if (_kernels.HasElementwiseF32) _kernels.LaunchSigmoidMulF32(gdnOut, zBuf, (long)seqLen * vDim, streamH);
+            else LaunchSigmoidMulHostFallback(gdnOut, zBuf, (long)seqLen * vDim);
+        }
+        else
         _kernels.LaunchSwiGLUF32(zBuf, gdnOut, gdnOut, vDim, seqLen, streamH);
 
         // ── 7. ssm_out projection into NormOutput ──
@@ -3352,6 +3401,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         _context.MakeCurrent();
         _tapState?.Dispose();
         DisposeLora();
+        _q4?.Dispose();
+        _q4 = null;
 
         // Per-layer weight free.
         for (int i = 0; i < _layers.Length; i++)
