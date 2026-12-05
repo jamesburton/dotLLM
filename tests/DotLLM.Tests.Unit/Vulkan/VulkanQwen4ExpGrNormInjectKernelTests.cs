@@ -203,5 +203,5 @@ public sealed class VulkanQwen4ExpGrNormInjectModelTests
         finally { VulkanQwen4ExpTransformerModel.GrNormInjectMinRows = prior; }
     }
 
-    private const double RelBound = 0.02, KlBound = 1e-3;
+    private const double RelBound = 0.01, KlBound = 1e-3;
 }
