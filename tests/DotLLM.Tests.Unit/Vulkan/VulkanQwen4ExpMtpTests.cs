@@ -434,6 +434,57 @@ public sealed class VulkanQwen4ExpMtpTests : IDisposable
     }
 
     /// <summary>
+    /// #2239 V3b: with d_state 128 the decode scan is the row-split arm; the verify's snapshot scan must mirror it, so a verify rolled back to row r
+    /// leaves EXACTLY the GDN state of a forward over the r + 1 accepted rows (both are row-split scans over the same inputs). The old LDS-fused twin
+    /// re-associates the 128-row sums, so the same comparison fails with it (substitution control, asserted below).
+    /// </summary>
+    [SkippableFact]
+    public void RestoredGdnState_IsBitIdenticalToTheShorterForward_WhenTheSnapshotScanMirrorsDecode()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var rig = Rig(spvDir, Q4eQuant.Q8Q51, geo: Geo with { DState = 128 });
+        Skip.IfNot(rig.Vk.SupportsRecurrentRowSnapshots, "snapshot scan kernel not built");
+        int V = rig.Config.VocabSize;
+        int[] ids = Prompt(24, 13, V);
+        const int Pre = 12;
+        int layers = rig.Config.HybridLayout!.LayerKind.Count(k => k == HybridLayerKind.GatedDeltaNet);
+        bool old = VulkanQwen4ExpTransformerModel.SnapMirrorDecode;
+        try
+        {
+            float[][] States() => Enumerable.Range(0, layers).Select(l => rig.Vk.DownloadGdnStateForTests(l)).ToArray();
+            int Mismatching(float[][] a, float[][] b) => Enumerable.Range(0, layers).Count(l => !a[l].AsSpan().SequenceEqual(b[l]));
+            int[] mismatches = new int[2];
+            foreach (bool mirror in new[] { true, false })
+            {
+                VulkanQwen4ExpTransformerModel.SnapMirrorDecode = mirror;
+                foreach (int r in new[] { 1, 2, 3 })
+                {
+                    rig.Vk.ResetSequenceState();
+                    using (var kv = rig.Vk.CreateKvCache(64))
+                    {
+                        rig.Vk.Forward(ids.AsSpan(0, Pre), Pos(Pre), -1, kv).Dispose();
+                        rig.Vk.ForwardWithRecurrentSnapshots(ids.AsSpan(Pre, 5), Pos(5, Pre), -1, kv, null).Dispose();
+                        rig.Vk.RestoreRecurrentStateToRow(r);
+                    }
+                    var restored = States();
+                    rig.Vk.ResetSequenceState();
+                    using (var kv = rig.Vk.CreateKvCache(64))
+                    {
+                        rig.Vk.Forward(ids.AsSpan(0, Pre), Pos(Pre), -1, kv).Dispose();
+                        rig.Vk.Forward(ids.AsSpan(Pre, r + 1), Pos(r + 1, Pre), -1, kv).Dispose();
+                    }
+                    int bad = Mismatching(restored, States());
+                    _out.WriteLine($"mirror={mirror} row {r}: {bad}/{layers} GDN layers differ from the shorter forward");
+                    mismatches[mirror ? 0 : 1] += bad;
+                }
+            }
+            Assert.True(mismatches[0] == 0, $"with the mirrored snapshot scan {mismatches[0]} layer states differ from the shorter forward");
+            Assert.True(mismatches[1] > 0, "the LDS-fused twin also matched bit for bit: the comparison cannot tell the arms apart (fixture not on the row-split decode arm?)");
+        }
+        finally { VulkanQwen4ExpTransformerModel.SnapMirrorDecode = old; }
+    }
+
+    /// <summary>
     /// #2239 V3b: the MTP absorb of a short forward is recorded into the forward's own last submission. It must leave the head's K/V cells, captured rows
     /// and the next draft step bit-identical to the separate submission, over a prefill, a verify window and a rollback.
     /// </summary>

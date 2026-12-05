@@ -647,6 +647,16 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
         DeferredRestores++;
     }
 
+    /// <summary>Test hook: the model-owned state's GDN recurrent state of GDN ordinal <paramref name="ordinal"/> (a pending lazy restore is applied first).</summary>
+    internal float[] DownloadGdnStateForTests(int ordinal)
+    {
+        FlushPendingRestore();
+        var g = _defaultState.Gdn;
+        var host = new float[g.GdnStateElements];
+        _device.Download(g.GetGdnStateBuffer(ordinal), host);
+        return host;
+    }
+
     /// <summary>Test hook: restores whose copies were recorded into a later forward (or flushed) rather than submitted on their own.</summary>
     internal long DeferredRestores { get; private set; }
 
@@ -744,7 +754,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
 
     /// <summary>
     /// #2239 V3b: the draft steps' LM head (the trunk's Q8_0 output matrix, 515 MiB on Qwen4-35B-A3B, ~2.45 ms of a ~3.3 ms draft step, bandwidth bound) can
-    /// read a re-quantised copy instead: <c>q4_k</c> / <c>q5_k</c> / <c>q6_k</c>. Drafts only: the verify rows keep the original matrix, so emitted tokens
+    /// read a re-quantised copy instead: <c>q4_k</c> / <c>q5_0</c> / <c>q5_1</c>. Drafts only: the verify rows keep the original matrix, so emitted tokens
     /// are unchanged (greedy) or exactly distributed (sampled); only acceptance can move. Costs the copy's device bytes. Empty / <c>off</c> (default) = the
     /// trunk's matrix. Env <c>DOTLLM_VK_Q4E_MTP_DRAFT_LMHEAD</c>.
     /// </summary>
@@ -759,12 +769,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     private (VulkanDevice.Buffer W, QuantizationType Qt)? DraftLmHead()
     {
         string mode = DraftLmHeadMode.Trim().ToLowerInvariant();
-        QuantizationType? want = mode switch { "q4_k" => QuantizationType.Q4_K, "q5_k" => QuantizationType.Q5_K, "q6_k" => QuantizationType.Q6_K, _ => null };
+        QuantizationType? want = mode switch { "q4_k" => QuantizationType.Q4_K, "q5_0" => QuantizationType.Q5_0, "q5_1" => QuantizationType.Q5_1, _ => null };   // the host quantiser's targets
         if (want is null) return null;
         if (_draftLm.TryGetValue(want.Value, out var have)) return (have.W, have.Qt);
         var desc = _gguf.TensorsByName[Qwen4ExpTensors.Output];
         int k = desc.Shape[0], m = desc.Shape[1];
-        if (k % 256 != 0) return null;
+        if (k % (want == QuantizationType.Q4_K ? 256 : 32) != 0) return null;
         nint src = _gguf.TensorDataPointer(desc);
         QuantizationType sq = desc.QuantizationType, dq = want.Value;
         long srcRow = Dequantize.RowByteSize(k, sq), dstRow = Dequantize.RowByteSize(k, dq);
