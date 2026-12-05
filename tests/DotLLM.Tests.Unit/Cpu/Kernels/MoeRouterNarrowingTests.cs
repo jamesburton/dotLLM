@@ -41,7 +41,7 @@ public sealed unsafe class MoeRouterNarrowingTests
         return (q, d);
     }
 
-    /// <summary>Reference logits of a Q8_0 weight matrix (read from its raw blocks) against one activation row. <paramref name="actQ8"/> false = F32 activations (the "F32 input fed to the Q8 path" variant).</summary>
+    /// <summary>Reference logits of a Q8_0 weight matrix (read from its raw blocks) against one activation row. <paramref name="actQ8"/> false = F32 activations (the contract), true = Q8-quantised activations (the variant a mutant would use).</summary>
     private static double[] RefLogits(byte[] w, float[] x, bool actQ8)
     {
         int nb = H / 32; var (xq, xd) = QuantizeAct(x); var r = new double[E];
@@ -115,16 +115,16 @@ public sealed unsafe class MoeRouterNarrowingTests
         for (int t = 0; t < seqLen; t++)
         {
             var x = hidden.AsSpan(t * H, H).ToArray();
-            double[] refQ8 = RefLogits(wq, x, actQ8: true), refF32Act = RefLogits(wq, x, actQ8: false), refF32 = RefLogitsF32(gate, x);
+            double[] refQ8 = RefLogits(wq, x, actQ8: false), refF32Act = RefLogits(wq, x, actQ8: true), refF32 = RefLogitsF32(gate, x);   // contract: Q8_0 weights, F32 activations (refF32Act here = the Q8-activation variant)
             worstRef = Math.Max(worstRef, MaxAbsDiff(got[t], refQ8));
             minGapF32Act = Math.Min(minGapF32Act, MaxAbsDiff(refQ8, refF32Act));
             minGapF32 = Math.Min(minGapF32, MaxAbsDiff(refQ8, refF32));
             Assert.True(MaxAbsDiff(f32Router[t], refF32) < 1e-4, "the F32 router path matches the F32 reference (control)");
         }
-        _out.WriteLine($"T={seqLen} pool={usePool}: |route - Q8ref| {worstRef:E2}; gaps: Q8ref vs F32-activation {minGapF32Act:E2}, vs F32 router {minGapF32:E2}");
-        Assert.True(worstRef < 2e-4, $"Q8 router logits deviate from the scalar Q8 reference by {worstRef:E2}");
-        Assert.True(minGapF32Act > 20 * 2e-4, $"precondition: quantising the activation must matter on this data (gap {minGapF32Act:E2}), else an F32-input mutant survives");
-        Assert.True(minGapF32 > 20 * 2e-4, $"precondition: Q8 vs F32 router must differ (gap {minGapF32:E2}), else a skipped router survives");
+        _out.WriteLine($"T={seqLen} pool={usePool}: |route - Q8ref| {worstRef:E2}; gaps: contract vs Q8-activation {minGapF32Act:E2}, vs F32 router {minGapF32:E2}");
+        Assert.True(worstRef < 2e-5, $"Q8 router logits (F32 activations) deviate from the scalar reference by {worstRef:E2}");
+        Assert.True(minGapF32Act > 20 * 2e-5, $"precondition: quantising the activation (the Q8-activation variant) must matter on this data (gap {minGapF32Act:E2}), else an F32-input mutant survives");
+        Assert.True(minGapF32 > 20 * 2e-5, $"precondition: Q8 vs F32 router must differ (gap {minGapF32:E2}), else a skipped router survives");
     }
 
     [Fact]

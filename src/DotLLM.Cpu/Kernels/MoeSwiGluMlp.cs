@@ -310,8 +310,8 @@ public static unsafe partial class MoeSwiGluMlp
             {
                 if (gateWeightsQ8 != 0)
                 {
-                    // #2239: Q8_0 router read in place (MoeRouterNarrowing); activations quantized to Q8_0 per token, int8 dot, F32 accumulate. C[t][e] layout as above.
-                    MatMul.GemmQ8_0((byte*)gateWeightsQ8, hiddenPtr, logitsAllPtr, numExperts, hiddenSize, seqLen, pool);
+                    // #2239: Q8_0 router read in place (MoeRouterNarrowing); F32 activations x int8 weights widened in registers, F32 accumulate. C[t][e] layout as above.
+                    MoeRouterNarrowing.GemmF32Act(gateWeightsQ8, hiddenPtr, logitsAllPtr, numExperts, hiddenSize, seqLen, pool);
                 }
                 else if (gateWeightsBf16 != 0)
                 {

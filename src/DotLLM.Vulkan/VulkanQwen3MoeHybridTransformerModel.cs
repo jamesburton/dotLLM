@@ -3714,8 +3714,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// </summary>
     private void RecordRouterMatmul(nint cmdBuf, VulkanQwen3MoeMoeUpload.LayerBundle moeW, int numE, int hidden, int seqLen, bool xqReady = false)
     {
-        if (VulkanQwen3MoeMoeUpload.LayerBundle.RouterSelect == 5 && moeW.GateQuantType == QuantizationType.Q8_0 && seqLen == 1)
-            _kernels.MatMulQ8.Record(cmdBuf, moeW.Gate, _state.NormOutput, _state.MoeRouterLogits, m: numE, k: hidden);
+        if (moeW.GateQuantType == QuantizationType.Q8_0 && VulkanQwen3MoeMoeUpload.LayerBundle.RouterSelect != 2)
+            RecordRouterQ8F32(cmdBuf, moeW.Gate, _state.MoeRouterLogits, numE, hidden, seqLen);   // the default: F32 activations at EVERY row count (one contract across rows and devices)
         else
             RecordMatmul(cmdBuf, moeW.Gate, moeW.GateQuantType, _state.NormOutput, _state.MoeRouterLogits, outputDim: numE, inputDim: hidden, seqLen: seqLen, xqReady: xqReady);
         if (RouterCapture && RouterShadow == 0 && seqLen <= RsMaxRows && _rsSlot < RsMaxSlots)
@@ -3738,7 +3738,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             KernelSupport.ComputeTransferFullBarrier(cmdBuf);
             long span = (long)seqLen * numE * sizeof(float), slotBase = (long)_rsSlot * 2 * RsMaxRows * numE * sizeof(float);
             RecordCopyBufferRange(cmdBuf, _state.MoeRouterLogits, _rsCap, 0, (ulong)slotBase, (ulong)span);
-            if (RouterShadow == 5 && seqLen == 1) _kernels.MatMulQ8.Record(cmdBuf, shadowBuf, _state.NormOutput, _rsLogits, m: numE, k: hidden);
+            if (RouterShadow == 5) RecordRouterQ8F32(cmdBuf, shadowBuf, _rsLogits, numE, hidden, seqLen);
             else RecordMatmul(cmdBuf, shadowBuf, qt, _state.NormOutput, _rsLogits, outputDim: numE, inputDim: hidden, seqLen: seqLen, xqReady: false);
             KernelSupport.ComputeTransferFullBarrier(cmdBuf);
             RecordCopyBufferRange(cmdBuf, _rsLogits, _rsCap, 0, (ulong)(slotBase + (long)RsMaxRows * numE * sizeof(float)), (ulong)span);
@@ -3747,7 +3747,22 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         }
     }
 
-    /// <summary>Diagnostic (probe/tests only): selector code of a candidate router to run beside the main one on identical inputs; 0 = off. Needs <c>DOTLLM_VK_MOE_ROUTER_ALL=1</c>.</summary>
+    /// <summary>
+    /// Q8_0 router GEMV/GEMM with F32 activations at every row count (#2239): 1 row = the F32-in GEMV, 2..16 rows = the multi-row F32-in GEMV, above that the tiled F32-in GEMM
+    /// (never the coopmat GEMM, which stages F16 activations). Weights are read in place; accumulation is F32. This is the contract CUDA and the CPU follow too, so one token
+    /// gets the same router arithmetic whatever the batch shape (a draft step, a verify batch and a one-shot prefill agree).
+    /// </summary>
+    private void RecordRouterQ8F32(nint cmdBuf, VulkanDevice.Buffer weights, VulkanDevice.Buffer output, int numE, int hidden, int seqLen)
+    {
+        if (seqLen == 1)
+            _kernels.MatMulQ8.Record(cmdBuf, weights, _state.NormOutput, output, m: numE, k: hidden);
+        else if (SmallRowGemvEnabled && seqLen <= SmallRowMaxRows && _kernels.MatMulQ8Multi is not null && MatMulQ8_0GemvMultiKernel.AcceptsWide(seqLen, hidden))
+            _kernels.MatMulQ8Multi.Record(cmdBuf, weights, _state.NormOutput, output, m: numE, k: hidden, n: seqLen);
+        else
+            _kernels.MatMulQ8Gemm.Record(cmdBuf, weights, _state.NormOutput, output, m: numE, k: hidden, n: seqLen);
+    }
+
+    /// <summary>Diagnostic (probe/tests only): selector code of a candidate router to run beside the main one on identical inputs; 0 = off (2 = Q8_0 read with Q8_1 activations, 5 = Q8_0 with F32 activations = the default path). Needs <c>DOTLLM_VK_MOE_ROUTER_ALL=1</c>.</summary>
     internal static int RouterShadow { get; set; }
     /// <summary>Diagnostic (tests only): capture the router input and the MAIN router's logits at every router site of the next forwards (see <see cref="RouterCaptureTake"/>); works on the default Q8_0 path.</summary>
     internal static bool RouterCapture { get; set; }

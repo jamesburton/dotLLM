@@ -1,4 +1,6 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using DotLLM.Core.Configuration;
 
 namespace DotLLM.Cpu.Kernels;
@@ -69,6 +71,73 @@ public static unsafe class MoeRouterNarrowing
         ~Q8Router()
         {
             if (Pointer != 0) { NativeMemory.AlignedFree((void*)Pointer); Pointer = 0; }
+        }
+    }
+
+    /// <summary>
+    /// <c>logits[t, e] = W_q8_0[e, :] . x_f32[t, :]</c> for <paramref name="tokens"/> rows: F32 activations, int8 weights widened in registers, F32 accumulate (the same contract as the
+    /// CUDA and Vulkan kernels, so a token gets the same router arithmetic at every row count). Split over expert rows when a pool is given; every (token, expert) dot is independent,
+    /// so the result does not depend on the split.
+    /// </summary>
+    public static void GemmF32Act(nint routerQ8, float* x, float* logits, int numExperts, int hidden, int tokens, DotLLM.Cpu.Threading.ComputeThreadPool? pool)
+    {
+        if (pool is null || numExperts < 64) { Rows(routerQ8, x, logits, numExperts, hidden, tokens, 0, numExperts); return; }
+        var ctx = new Ctx { W = routerQ8, X = x, Y = logits, E = numExperts, H = hidden, T = tokens };
+        pool.Dispatch((nint)(&ctx), &Worker);
+    }
+
+    private struct Ctx { public nint W; public float* X; public float* Y; public int E, H, T; }
+
+    private static void Worker(nint p, int threadIdx, int threadCount)
+    {
+        ref var c = ref System.Runtime.CompilerServices.Unsafe.AsRef<Ctx>((void*)p);
+        DotLLM.Cpu.Threading.ComputeThreadPool.PartitionRange(c.E, threadIdx, threadCount, out int s, out int e);
+        Rows(c.W, c.X, c.Y, c.E, c.H, c.T, s, e);
+    }
+
+    private static void Rows(nint w, float* x, float* y, int numExperts, int hidden, int tokens, int e0, int e1)
+    {
+        int nb = hidden / 32;
+        for (int e = e0; e < e1; e++)
+        {
+            byte* row = (byte*)w + (long)e * nb * 34;
+            for (int t = 0; t < tokens; t++)
+            {
+                float* xt = x + (long)t * hidden;
+                float acc = 0f;
+                if (Vector256.IsHardwareAccelerated)
+                {
+                    var accV = Vector256<float>.Zero;
+                    for (int b = 0; b < nb; b++)
+                    {
+                        byte* blk = row + b * 34;
+                        var dv = Vector256.Create((float)Unsafe.ReadUnaligned<Half>(blk));
+                        var q = Vector256.Load((sbyte*)(blk + 2));
+                        var (sl, sh) = Vector256.Widen(q);                 // 2 x Vector256<short>
+                        var (i0, i1) = Vector256.Widen(sl); var (i2, i3) = Vector256.Widen(sh);
+                        float* xb = xt + b * 32;
+                        var p = Vector256.ConvertToSingle(i0) * Vector256.Load(xb);
+                        p = Vector256.FusedMultiplyAdd(Vector256.ConvertToSingle(i1), Vector256.Load(xb + 8), p);
+                        p = Vector256.FusedMultiplyAdd(Vector256.ConvertToSingle(i2), Vector256.Load(xb + 16), p);
+                        p = Vector256.FusedMultiplyAdd(Vector256.ConvertToSingle(i3), Vector256.Load(xb + 24), p);
+                        accV = Vector256.FusedMultiplyAdd(dv, p, accV);
+                    }
+                    acc = Vector256.Sum(accV);
+                }
+                else
+                {
+                    for (int b = 0; b < nb; b++)
+                    {
+                        byte* blk = row + b * 34;
+                        float d = (float)Unsafe.ReadUnaligned<Half>(blk);
+                        sbyte* q = (sbyte*)(blk + 2);
+                        float s = 0f;
+                        for (int j = 0; j < 32; j++) s += q[j] * xt[b * 32 + j];
+                        acc += d * s;
+                    }
+                }
+                y[(long)t * numExperts + e] = acc;
+            }
         }
     }
 

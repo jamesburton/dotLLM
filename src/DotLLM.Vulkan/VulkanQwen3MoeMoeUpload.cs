@@ -135,7 +135,7 @@ internal static class VulkanQwen3MoeMoeUpload
         internal QuantizationType DefaultGateQt { get; init; } = QuantizationType.F32;
         /// <summary>Diagnostic side-by-side router copies keyed by selector code (1 F32, 2 Q8_0, 3 F16, 4 BF16); only with <c>DOTLLM_VK_MOE_ROUTER_ALL=1</c>.</summary>
         public Dictionary<int, VulkanDevice.Buffer>? GateAlt { get; init; }
-        /// <summary>Diagnostic runtime selector: 0 = the uploaded default, 1 F32, 2 Q8_0 (Q8_1 activations), 3 F16, 4 BF16, 5 Q8_0 with F32 activations. Needs <c>DOTLLM_VK_MOE_ROUTER_ALL=1</c> at load for non-zero.</summary>
+        /// <summary>Diagnostic runtime selector: 0 = the uploaded default, 1 F32, 2 Q8_0 (Q8_1 activations: the pre-contract path, kept as a control), 3 F16, 4 BF16, 5 Q8_0 with F32 activations (what the default does). Needs <c>DOTLLM_VK_MOE_ROUTER_ALL=1</c> at load for non-zero.</summary>
         internal static int RouterSelect { get; set; }
         /// <summary>
         /// Routed-expert W1 (gate) bank. Layout depends on <see cref="W1QuantType"/>:
