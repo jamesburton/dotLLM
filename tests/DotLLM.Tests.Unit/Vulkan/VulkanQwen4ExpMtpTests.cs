@@ -456,7 +456,8 @@ public sealed class VulkanQwen4ExpMtpTests : IDisposable
                 using var kv = rig.Vk.CreateKvCache(64);
                 using var st = (VulkanQwen4ExpMtpState)rig.Vk.CreateMtpState(64)!;
                 rig.Vk.Forward(ids.AsSpan(0, 10), Pos(10), -1, kv, null, st).Dispose();                  // prefill (absorb skips token 0)
-                rig.Vk.Forward(ids.AsSpan(10, 4), Pos(4, 10), -1, kv, null, st).Dispose();               // a 4-row verify window
+                rig.Vk.ForwardWithRecurrentSnapshots(ids.AsSpan(10, 4), Pos(4, 10), -1, kv, st).Dispose();   // a 4-row verify window
+                rig.Vk.RestoreRecurrentStateToRow(1);
                 kv.Rollback(12); st.Rollback(12);                                                        // two rows rejected
                 st.SeedFromCapturedRow(1);
                 rig.Vk.Forward(ids.AsSpan(12, 3), Pos(3, 12), -1, kv, null, st).Dispose();               // the next window over the rolled-back cells
