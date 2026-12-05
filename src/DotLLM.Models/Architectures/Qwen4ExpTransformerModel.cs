@@ -81,6 +81,13 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
     private readonly int _hidden, _hc, _lowRank, _numGdn, _numQsa;
     private readonly float _eps;
     private readonly ComputeThreadPool? _threadPool;
+    private Qwen4ExpPleHostPool? _pleHostPool;   // shared by every PLE branch; disposed with the model (#2239)
+
+    /// <summary>Test hook (#2239): the host-step pool holder shared by every PLE branch of this model.</summary>
+    internal Qwen4ExpPleHostPool? PleHostPool => _pleHostPool;
+
+    /// <summary>Test hook (#2239): this model's PLE branches.</summary>
+    internal IEnumerable<Qwen4ExpPleBranch> PleBranches => _blocks.Where(b => b.Ple is not null).Select(b => b.Ple!);
     private readonly bool _ownsPool;
     private readonly List<nint> _owned;
     private readonly Qwen4ExpSequenceState _defaultState;
@@ -276,6 +283,8 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
 
         var blocks = new Block[config.NumLayers];
         int gdnOrd = 0, qsaOrd = 0, pleOrd = 0;
+        // ONE host-step pool for every PLE layer of this model (the model disposes it; a branch must not create its own).
+        var pleHostPool = new Qwen4ExpPleHostPool(pool);
         for (int il = 0; il < config.NumLayers; il++)
         {
             string b = $"blk.{il}.";
@@ -326,7 +335,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
                     F32(b + "ple_norm_key.weight", hcDim), F32(b + "ple_norm_query.weight", hcDim), F32(b + "ple_norm_conv.weight", hcDim),
                     Qwen4ExpPle.TransposeConvWeight(convRaw, hcDim, ple.ConvKernel),
                     Projection(Mat(b + "ple_key.weight"), pool), Projection(Mat(b + "ple_value.weight"), pool),
-                    tableOptions: null, tableScale: tableScale);
+                    tableOptions: null, tableScale: tableScale, hostPool: pleHostPool);
                 block.PleOrdinal = pleOrd++;
             }
             blocks[il] = block;
@@ -334,6 +343,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
 
         var model = new Qwen4ExpTransformerModel(config, gguf, blocks, head, embPtr, embDesc.QuantizationType, output,
                                                  pool, ownsPool: pool is not null, owned, lora);
+        model._pleHostPool = pleHostPool;
         model._ropeCos = ropeCos; model._ropeSin = ropeSin;   // shared with the MTP head's QSA layer (AttachMtpHead)
         return model;
     }
@@ -1310,6 +1320,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
         // #1927: free this thread's CPU kernel scratch (attention tiles, split-KV partials, Q4_K row-lane tile); an owned pool trims its
         // workers when it is disposed.
         DotLLM.Cpu.Kernels.CpuKernelScratch.Trim(null);
+        _pleHostPool?.Dispose();
         if (_ownsPool) _threadPool?.Dispose();
         _defaultState.Dispose();
         foreach (var b in _blocks) b.Ple?.Prefetcher?.Dispose();
