@@ -1985,14 +1985,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
     /// <inheritdoc/>
     /// <remarks>
-    /// Issue #493: this model has no MTP support, so the MTP state is ignored (per the
-    /// <see cref="IModel"/> contract) and the hint is honoured. A non-null adapter is applied as routed-expert LoRA (#2108, see the
-    /// <c>.Lora.cs</c> partial); this method used to discard it silently.
+    /// Issue #493: a Qwen3.5 MoE trunk has no MTP support, so the MTP state is ignored (per the <see cref="IModel"/> contract) and the hint is
+    /// honoured; a qwen4exp trunk with an attached head absorbs the batch into it (#2185, see the <c>.Qwen4ExpMtp.cs</c> partial). A non-null
+    /// adapter is applied as routed-expert LoRA (#2108, see the <c>.Lora.cs</c> partial); this method used to discard it silently.
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter,
                            IMtpState? mtpState, bool lastTokenLogitsOnly)
-        => ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, lastTokenLogitsOnly);
+        => ForwardWithMtp(tokenIds, positions, deviceId, kvCache, adapter, mtpState, lastTokenLogitsOnly);
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
@@ -3476,6 +3476,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         _context.MakeCurrent();
         _tapState?.Dispose();
         DisposeLora();
+        DisposeMtp();   // #2185: the MTP head (device layer, scratch, draft argmax)
         _q4?.Dispose();
         _q4 = null;
 
