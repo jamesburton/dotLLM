@@ -381,6 +381,26 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         }
     }
 
+    private VulkanDevice.Buffer? _placementPadForTest;
+
+    /// <summary>
+    /// Diagnostic (#2239 P2 two-state investigation): frees and re-allocates the gated-residual scratch at the same capacity, after first allocating
+    /// (and keeping) a <paramref name="padBytes"/> pad so the new buffers land elsewhere. Returns the new buffers' memory type and size. Not for production use.
+    /// </summary>
+    internal string ReallocateGrScratchForTest(long padBytes)
+    {
+        int cap = _scratchCapacity;
+        _placementPadForTest?.Dispose();
+        _placementPadForTest = padBytes > 0 ? _device.AllocateDeviceLocal(padBytes) : null;
+        _scratchCapacity = 0;
+        EnsureScratch(cap);
+        _groupRmsOop?.InvalidateDescriptorCache(); _grNormInject?.InvalidateDescriptorCache();
+        string D(string n, VulkanDevice.Buffer b) => $"{n} type {b.TypeIndex} size {b.Size} handle 0x{b.Handle:X}";
+        string W(string n, VulkanDevice.Buffer b) => $"{n} type {b.TypeIndex} import {b.IsHostImported} sub {b.IsSubAllocated} off 0x{b.MemoryOffset:X} mem 0x{b.Memory:X}";
+        return $"pad {padBytes} | {D("xn", _xn)} | {D("low", _low)} | {D("mix", _mix)} | {D("gains", _gains)} | {D("res", _res)} || "
+               + $"{W("ffnGr0.down", _ffnGr[0].Down)} | {W("ffnGr0.up", _ffnGr[0].Up)} | {W("ffnGr0.inject", _ffnGr[0].Inject!)} | {W("attnGr5.down", _attnGr[5].Down)}";
+    }
+
     private void EnsureScratch(int seqLen)
     {
         if (seqLen <= _scratchCapacity) return;
