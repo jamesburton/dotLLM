@@ -492,6 +492,13 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
 
     // ───────────────────────────── projections ─────────────────────────────
 
+    /// <summary>
+    /// A host GEMM projection over a mapped weight, for GPU hosts that run the n-gram (PLE) branch on the host (CUDA, #2168): the same
+    /// <see cref="GemmSpan"/> the CPU model uses, single-threaded when <paramref name="pool"/> is null.
+    /// </summary>
+    internal static Qwen4ExpProjection HostProjection(nint weights, QuantizationType qt, int inDim, int outDim, ComputeThreadPool? pool = null)
+        => Projection(new MatRef(weights, qt, inDim, outDim), pool);
+
     private static Qwen4ExpProjection Projection(MatRef w, ComputeThreadPool? pool, Qwen4ExpLoraContext? lora = null, int layer = -1, string? loraName = null)
     {
         if (lora is null || loraName is null)
@@ -546,7 +553,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
             case QuantizationType.IQ4_NL:
                 MatMul.GemmLegacyQuantOrDequant((byte*)weights, qt, b, c, m, k, n, pool, null); return;
             default:
-                MatMul.GemmDequantRows((byte*)weights, qt, b, c, m, k, n, pool: null); return;
+                MatMul.GemmDequantRows((byte*)weights, qt, b, c, m, k, n, pool); return;   // row-parallel: every row is one thread's, so threading is bit-identical (#2184)
         }
     }
 
