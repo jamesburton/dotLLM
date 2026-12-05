@@ -1579,6 +1579,24 @@ Upstream `Q2_0` (GGUF type 42, 64 elements / 18 bytes: fp16 `d` + 16 code bytes,
 - Tests: `CudaQ2_0Tests.Mmq_MatchesReferences` (random blocks with all four codes; ragged n/S, odd and even block counts; exact-integer reference over the GPU's own int8 activations, the CPU Q8_0 quantizer + `VecDotQ2_0Q8_0Scalar`, bit-identity between tiles). Mutants shown to die on an RTX 3060 (8 of 8): dropped `- sum q`, wrong half-block, code 3 clamped to +1, column-tail store mask, dropped last block (dp4a); dropped `-1` bias, wrong activation word, wrong row scale (mma).
 - Measured on framework's RTX 3060 (Bonsai 2.5 27B Q2_0-mtp, same session, ABBA, `bench -n 4 -r 2`, two repeats each; framework is a contended laptop eGPU box, so read ratios, not absolutes): prefill 514 / 517-527 / 516-519 tok/s at 512 / 1K / 3K tokens against 293 / 342-344 / 342 for the dequant + cuBLAS arm (`DOTLLM_CUDA_Q2_0_MMQ=0`), 1.75x / 1.5x / 1.5x; decode unchanged (6.8-6.9). nvidia-smi sampled peak VRAM is 198-220 MiB lower (the F16 weight scratch is gone; the sampler misses short peaks, so this is a lower bound). Perplexity, first 1024 tokens, ctx 512: CUDA MMQ 11.3120, CUDA dequant arm 11.3134, CPU 11.3144. Greedy text (275-token code prompt, 128 tokens, `--no-mtp`) is identical between the MMQ and dequant arms.
 
+## Qwen3.5 / 3.6 MoE hybrid: routed experts on the CPU leg (#2261)
+
+The Qwen3.5 / 3.6 MoE hybrid (`qwen35moe`, Clover causal path; `CudaQwen3MoeHybridTransformerModel`) shares the Qwen4-Exp host's CPU expert leg (#2184, #1187): `--cpu-moe` / `--n-cpu-moe N` / `--moe-offload auto` keep the routed
+expert banks of the leading layers in the mmap'd GGUF (no device copy, no pinned or host second copy) and run them with the CPU model's expert kernels; the router, the shared expert, attention / GDN and the
+LM head stay on the device. Multi-token calls stream part of the experts of each CPU layer to the device (`CudaMoeExpertStream`, one ring per bank layout, one shared page-locked span) and run the rest on the CPU leg.
+`LoadFromGguf(..., MoeOffloadOptions)` takes the options; `CudaModelLoader` passes them (and `ptxDir`, which the Qwen3MoeHybrid case dropped); `DeviceResolution.ExpertOffloadPossible` lets a checkpoint
+larger than free VRAM reach the loader instead of the weights-vs-free preflight.
+
+- **Planned before any upload, fit check in every mode.** `PlanHybridCpuMoe` measures free memory, estimates the device weights (`EstimateDeviceWeightBytes`; this host widens the shared expert to F32, which the estimate counts at
+  4 bytes, the qwen4exp host keeps it quantized) and admits what stays on the device against it plus the reserve (512 MiB default), an F16 KV cache for `--ctx-size` and the streaming rings. `off` and "no options" are admitted too:
+  a model that does not fit is refused with a `DeviceMemoryAdmissionException` naming the host, never spilled by WDDM.
+- **No F32 copy of the token table.** A block-quantized (Q4_K / Q6_K ...) token embedding dequantizes only the looked-up rows (`Q4EmbedRows`, as Qwen4-Exp). The old whole-table expansion cost 2 GiB at a 248k vocabulary and was
+  refused by default (`EnsureQuantExpansionAllowed`), so a Q4_K-embedding checkpoint did not load on CUDA at all.
+- **Runtime LoRA** with experts on the CPU leg: the leg adds the expert deltas from the adapter (`CudaMoeHostExperts`, mutants `DropDown` / `HalfScale` / `WrongExpert`); the other sites stay on the device.
+- **Banks must be quantized** (F32 banks, synthetic checkpoints only, are refused by name). Streaming adds the F16 narrowing of the CPU part of a split layer (`AddCpuPart`, the design of #1202).
+- **Tests** (`[Trait("Category", "GPU")]`): `CudaQwen35MoeOffloadTests` (quantized `qwen35moe` fixture, `Qwen35MoeOffloadGguf`: Q8_0 layer 0, Q4_K / Q5_K elsewhere, so two bank layouts; offload vs resident vs the CPU oracle, stream on / off,
+  streamed counters, the all-GPU split is bit-identical to resident, LoRA on the CPU leg + 3 mutants), `Qwen35MoeOffloadPlanningTests` and `MoePartialAssignmentTests` (no GPU), `CudaQwen35MoeRealModelTests` (Hcompany Holo4-35B-A3B Q4_K_M, `DOTLLM_HOLO4_35B_GGUF`, oracle in `DOTLLM_QWEN4_35B_ORACLE_DIR`).
+
 ## Qwen4-Exp (Qwen3.8-Flash-Next) CUDA host (#2168)
 
 **Status: verified on an RTX 3060 (framework, 2026-12-05).** `CudaQwen4ExpParityTests` (34/34, incl. both precision arms of every fixture, the released UD-Q4_K_M weight mix and the 35B-shaped fixture), `CudaQwen4ExpLoraTests`, `CudaQwen4ExpSelectKernelTests`, the host mutants and the GPU-only kernel mutants below. Measured bounds are in the test sources; the PR (#2180) carries the tables.
