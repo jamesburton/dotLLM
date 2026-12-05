@@ -44,7 +44,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
 
     /// <summary>
     /// Device bytes of the trunk with every expert resident: the file's tensors of the <paramref name="config"/> layers and the globals, without the
-    /// n-gram table (host) and the MTP block, plus the shared expert's F32 widening (inherited from the hybrid host).
+    /// n-gram table (host) and the MTP block; the shared expert stays in its file quantization (#2184), the router is F32.
     /// </summary>
     internal static long EstimateDeviceWeightBytes(GgufFile gguf, ModelConfig config)
     {
@@ -57,9 +57,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             {
                 int dot = n.IndexOf('.', 4);
                 if (dot < 0 || !int.TryParse(n.AsSpan(4, dot - 4), out int layer) || layer >= config.NumLayers) continue;
-                if (n.Contains("_shexp.", StringComparison.Ordinal) && !n.Contains("gate_inp", StringComparison.Ordinal))
+                if (n.Contains("ffn_gate_inp.", StringComparison.Ordinal))
                 {
-                    total += t.Shape.ElementCount * sizeof(float);   // widened to F32 at load
+                    total += t.Shape.ElementCount * sizeof(float);   // the router is F32 on the device
                     continue;
                 }
             }

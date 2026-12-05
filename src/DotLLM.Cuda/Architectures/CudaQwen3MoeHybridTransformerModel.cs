@@ -1709,7 +1709,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // Routed-expert raw-quant view + shared expert F32 weights (small).
         MoeLayerWeights moeHost = TransformerWeights.LoadDeepSeekMoeLayer(
             layerIdx, dataBase, tensors, config, owned, skipRoutedF32Only: true);
-        DeviceMoe moeDev = UploadMoeLayer(moeHost, hiddenSize, allocs, uploadRouted: !hostExperts);   // #2184: CPU-expert layers keep their banks in the mmap
+        DeviceMoe moeDev = UploadMoeLayer(moeHost, hiddenSize, allocs, uploadRouted: !hostExperts, sharedRaw: qwen4Exp);   // #2184: CPU-expert layers keep their banks in the mmap
 
         return new DeviceLayer
         {
@@ -1849,7 +1849,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// quant bytes (host mmap → device). Shared expert F32 dequants are uploaded as F32.
     /// The router gate.weight is F32 (already produced by the CPU loader).
     /// </summary>
-    private static DeviceMoe UploadMoeLayer(MoeLayerWeights moe, int hiddenSize, List<nint> allocs, bool uploadRouted = true)
+    private static DeviceMoe UploadMoeLayer(MoeLayerWeights moe, int hiddenSize, List<nint> allocs, bool uploadRouted = true, bool sharedRaw = false)
     {
         // Router gate weight [numExperts, hiddenSize] F32 — small, upload directly.
         long routerFloats = (long)moe.NumExperts * hiddenSize;
@@ -1897,7 +1897,19 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         nint[] sharedUpDevice = new nint[numShared];
         nint[] sharedDownDevice = new nint[numShared];
         long sharedHiddenIntFloats = (long)moe.SharedIntermediateSize * hiddenSize;
-        for (int s = 0; s < numShared; s++)
+        // #2184: qwen4exp keeps the shared expert in the file's quantization (raw blocks; the GEMMs dequantize in registers / per tile).
+        bool raw = sharedRaw && numShared == 1 && moe.SharedGateRaw is { Length: 1 } && moe.SharedGateRaw[0] != 0
+            && moe.SharedUpRaw is { Length: 1 } && moe.SharedUpRaw[0] != 0 && moe.SharedDownRaw is { Length: 1 } && moe.SharedDownRaw[0] != 0;
+        for (int s = 0; s < numShared && raw; s++)
+        {
+            long gb = Dequantize.RowByteSize(hiddenSize, moe.SharedGateRawQt) * moe.SharedIntermediateSize;
+            long ub = Dequantize.RowByteSize(hiddenSize, moe.SharedUpRawQt) * moe.SharedIntermediateSize;
+            long db = Dequantize.RowByteSize(moe.SharedIntermediateSize, moe.SharedDownRawQt) * hiddenSize;
+            sharedGateDevice[s] = AllocDevice(gb, allocs); CopyHtoD(sharedGateDevice[s], moe.SharedGateRaw[s], gb);
+            sharedUpDevice[s] = AllocDevice(ub, allocs); CopyHtoD(sharedUpDevice[s], moe.SharedUpRaw[s], ub);
+            sharedDownDevice[s] = AllocDevice(db, allocs); CopyHtoD(sharedDownDevice[s], moe.SharedDownRaw[s], db);
+        }
+        for (int s = 0; s < numShared && !raw; s++)
         {
             sharedGateDevice[s] = AllocDevice(sharedHiddenIntFloats * sizeof(float), allocs);
             CopyHtoD(sharedGateDevice[s], moe.SharedGateProj[s], sharedHiddenIntFloats * sizeof(float));
@@ -1940,6 +1952,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             SharedDownDevice = sharedDownDevice,
             SharedIntermediateSize = moe.SharedIntermediateSize,
             SharedExpertGateDevice = sharedExpertGateDevice,
+            SharedRaw = raw, SharedGateQt = moe.SharedGateRawQt, SharedUpQt = moe.SharedUpRawQt, SharedDownQt = moe.SharedDownRawQt,
         };
     }
 
@@ -2991,10 +3004,18 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         bool hasGate = moe.SharedExpertGateDevice != 0;
 
         // 2. gate proj + up proj (F32 GEMMs).
+        if (moe.SharedRaw)
+        {
+            Gemm(moe.SharedGateDevice[0], moe.SharedGateQt, sharedInput, _sharedGateBuf, sI, hiddenSize, seqLen);   // #2184: raw blocks, read in place
+            Gemm(moe.SharedUpDevice[0], moe.SharedUpQt, sharedInput, _sharedUpBuf, sI, hiddenSize, seqLen);
+        }
+        else
+        {
         CudaGemm.LinearF32(_cublas.Handle, sharedInput, moe.SharedGateDevice[0],
             _sharedGateBuf, seqLen, hiddenSize, sI, streamH);
         CudaGemm.LinearF32(_cublas.Handle, sharedInput, moe.SharedUpDevice[0],
             _sharedUpBuf, seqLen, hiddenSize, sI, streamH);
+        }
         ApplyLoraSite(Qwen3MoeHybridLora.SharedGateProj, sharedInput, _sharedGateBuf, seqLen);   // #2121: before SwiGLU
         ApplyLoraSite(Qwen3MoeHybridLora.SharedUpProj, sharedInput, _sharedUpBuf, seqLen);
 
@@ -3003,6 +3024,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             sI, seqLen, streamH);
 
         // 4. down proj into a dedicated buffer, then sum into outF32.
+        if (moe.SharedRaw) Gemm(moe.SharedDownDevice[0], moe.SharedDownQt, _sharedSiluBuf, _sharedDownBuf, hiddenSize, sI, seqLen);
+        else
         CudaGemm.LinearF32(_cublas.Handle, _sharedSiluBuf, moe.SharedDownDevice[0],
             _sharedDownBuf, seqLen, sI, hiddenSize, streamH);
         ApplyLoraSite(Qwen3MoeHybridLora.SharedDownProj, _sharedSiluBuf, _sharedDownBuf, seqLen);   // before the sigmoid shared-expert gate scales the row
@@ -3738,5 +3761,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         public nint[] SharedDownDevice;
         public int SharedIntermediateSize;
         public nint SharedExpertGateDevice; // Qwen1.5-MoE sigmoid gate; 0 when absent.
+        // #2184 (qwen4exp): the shared expert's weights are the file's raw quantized blocks, read in place by the quantized GEMMs (no F32 widening,
+        // CLAUDE.md rule 2); SharedGateDevice / SharedUpDevice / SharedDownDevice then hold the raw device copies.
+        public bool SharedRaw;
+        public QuantizationType SharedGateQt, SharedUpQt, SharedDownQt;
     }
 }
