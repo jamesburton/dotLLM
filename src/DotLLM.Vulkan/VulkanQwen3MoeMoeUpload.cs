@@ -119,7 +119,24 @@ internal static class VulkanQwen3MoeMoeUpload
     /// </summary>
     public sealed class LayerBundle : IDisposable
     {
-        public VulkanDevice.Buffer Gate { get; }
+        private readonly VulkanDevice.Buffer _gate;
+        /// <summary>Router weights <c>[experts, hidden]</c>; the type is <see cref="GateQuantType"/>. A diagnostic runtime selector (<see cref="RouterSelect"/>) can swap in a side-by-side candidate.</summary>
+        public VulkanDevice.Buffer Gate => RouterSelect != 0 && GateAlt is { } alt && alt.TryGetValue(RouterSelect == 5 ? 2 : RouterSelect, out var b) ? b : _gate;
+        /// <summary>Device storage type of <see cref="Gate"/> (#2239 / #1107 rule 1): Q8_0 by default for a resident host-F32 router, F16 / BF16 / F32 via <c>DOTLLM_VK_MOE_ROUTER</c>; BF16 for an Edge0 router.</summary>
+        public QuantizationType GateQuantType
+        {
+            get
+            {
+                if (RouterSelect != 0 && GateAlt is not null)
+                    return RouterSelect switch { 1 => QuantizationType.F32, 2 or 5 => QuantizationType.Q8_0, 3 => QuantizationType.F16, 4 => QuantizationType.BF16, _ => DefaultGateQt };
+                return DefaultGateQt;
+            }
+        }
+        internal QuantizationType DefaultGateQt { get; init; } = QuantizationType.F32;
+        /// <summary>Diagnostic side-by-side router copies keyed by selector code (1 F32, 2 Q8_0, 3 F16, 4 BF16); only with <c>DOTLLM_VK_MOE_ROUTER_ALL=1</c>.</summary>
+        public Dictionary<int, VulkanDevice.Buffer>? GateAlt { get; init; }
+        /// <summary>Diagnostic runtime selector: 0 = the uploaded default, 1 F32, 2 Q8_0 (Q8_1 activations), 3 F16, 4 BF16, 5 Q8_0 with F32 activations. Needs <c>DOTLLM_VK_MOE_ROUTER_ALL=1</c> at load for non-zero.</summary>
+        internal static int RouterSelect { get; set; }
         /// <summary>
         /// Routed-expert W1 (gate) bank. Layout depends on <see cref="W1QuantType"/>:
         /// <list type="bullet">
@@ -218,7 +235,7 @@ internal static class VulkanQwen3MoeMoeUpload
             QuantizationType sharedQuantType = QuantizationType.F32)
         {
             SharedQuantType = sharedQuantType;
-            Gate = gate; W1Bank = w1Bank; W2Bank = w2Bank; W3Bank = w3Bank;
+            _gate = gate; W1Bank = w1Bank; W2Bank = w2Bank; W3Bank = w3Bank;
             W1QuantType = w1QuantType; W2QuantType = w2QuantType; W3QuantType = w3QuantType;
             NumExperts = numExperts; NumExpertsPerTok = numExpertsPerTok;
             IntermediateSize = intermediate; NormTopKProb = normTopKProb;
@@ -230,7 +247,8 @@ internal static class VulkanQwen3MoeMoeUpload
 
         public void Dispose()
         {
-            Gate.Dispose();
+            _gate.Dispose();
+            if (GateAlt is not null) foreach (var b in GateAlt.Values) b.Dispose();
             W1Bank.Dispose();
             if (Edge0 is null && Edge0Mtp is null) { W2Bank.Dispose(); W3Bank.Dispose(); }   // an Edge0 layer's three banks are ONE record / blob buffer
             SharedGate?.Dispose(); SharedUp?.Dispose(); SharedDown?.Dispose();
@@ -331,6 +349,57 @@ internal static class VulkanQwen3MoeMoeUpload
     }
 
     /// <summary>
+    /// Device format of a host-F32 router (<c>ffn_gate_inp</c>), #2239 / #1107 rule 1. <c>DOTLLM_VK_MOE_ROUTER</c> = <c>q8_0</c> (default), <c>f16</c>, <c>bf16</c> or <c>f32</c> (opt-out).
+    /// Q8_0 needs a hidden size that is a multiple of 32; anything else keeps F32. Accumulation is F32 in every kernel.
+    /// </summary>
+    internal static QuantizationType ResolveRouterQuantType(int hiddenSize)
+    {
+        var qt = RouterFormatOverride ?? Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER")?.ToLowerInvariant() switch
+        {
+            "f32" => QuantizationType.F32,
+            "f16" => QuantizationType.F16,
+            "bf16" => QuantizationType.BF16,
+            _ => QuantizationType.Q8_0,
+        };
+        if (qt == QuantizationType.Q8_0 && (hiddenSize & 31) != 0) return QuantizationType.F32;
+        if (qt == QuantizationType.F16 && (hiddenSize & 1) != 0) return QuantizationType.F32;
+        return qt;
+    }
+
+    /// <summary>Test / probe override of <see cref="ResolveRouterQuantType"/> (null = environment).</summary>
+    internal static QuantizationType? RouterFormatOverride { get; set; }
+
+    /// <summary>Host-quantises the F32 router <c>[experts, hidden]</c> to <paramref name="qt"/> and uploads it.</summary>
+    internal static unsafe VulkanDevice.Buffer UploadRouter(VulkanDevice device, VulkanStagingBuffer staging, ReadOnlySpan<float> gate, int numE, int hidden, QuantizationType qt)
+    {
+        long elems = (long)numE * hidden;
+        if (qt == QuantizationType.F32)
+        {
+            var f32 = device.AllocateDeviceLocal(elems * sizeof(float));
+            staging.UploadFloats(gate, f32);
+            return f32;
+        }
+        byte[] packed = qt == QuantizationType.BF16 ? ToBf16(gate, elems) : DotLLM.Cpu.Kernels.Quantize.FromFloat32(gate, elems, qt);
+        int pad = (-packed.Length) & 3;
+        var buf = device.AllocateDeviceLocal(packed.Length + pad);
+        fixed (byte* p = packed) staging.UploadBytes((nint)p, packed.Length, buf, 0, zeroTailBytes: pad);
+        return buf;
+    }
+
+    /// <summary>Round-to-nearest-even F32 -> BF16 (little-endian words).</summary>
+    internal static byte[] ToBf16(ReadOnlySpan<float> src, long n)
+    {
+        var dst = new byte[n * 2];
+        for (long i = 0; i < n; i++)
+        {
+            uint b = BitConverter.SingleToUInt32Bits(src[(int)i]);
+            ushort h = float.IsNaN(src[(int)i]) ? (ushort)0x7FC0 : (ushort)((b + 0x7FFF + ((b >> 16) & 1)) >> 16);
+            dst[2 * i] = (byte)h; dst[2 * i + 1] = (byte)(h >> 8);
+        }
+        return dst;
+    }
+
+    /// <summary>
     /// Uploads one MoE layer's routed banks plus shared-expert weights.
     /// </summary>
     /// <param name="device">Vulkan device.</param>
@@ -393,11 +462,20 @@ internal static class VulkanQwen3MoeMoeUpload
 
         // ── Router gate ──────────────────────────────────────────────────────
         VulkanDevice.Buffer gate;
-        if (edge0 is not null) gate = edge0.Router;   // BF16 router, uploaded by the Edge0 loader (read in place, never widened)
+        QuantizationType gateQt;
+        Dictionary<int, VulkanDevice.Buffer>? gateAlt = null;
+        if (edge0 is not null) { gate = edge0.Router; gateQt = QuantizationType.BF16; }   // BF16 router, uploaded by the Edge0 loader (read in place, never widened)
         else
         {
-            gate = device.AllocateDeviceLocal(gateBytes);
-            staging.UploadFloats(moe.Gate, gate);
+            // Streaming mode (residentQuant false) re-uploads every layer per forward: keep it F32 rather than host-quantise on that path.
+            gateQt = residentQuant ? ResolveRouterQuantType(hiddenSize) : QuantizationType.F32;
+            gate = UploadRouter(device, staging, moe.Gate, numE, hiddenSize, gateQt);
+            if (residentQuant && Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER_ALL") == "1" && (hiddenSize & 31) == 0)
+            {
+                gateAlt = new();
+                foreach (var (code, qt) in new[] { (1, QuantizationType.F32), (2, QuantizationType.Q8_0), (3, QuantizationType.F16), (4, QuantizationType.BF16) })
+                    gateAlt[code] = UploadRouter(device, staging, moe.Gate, numE, hiddenSize, qt);
+            }
         }
 
         // ── Routed expert banks. Each bank independently takes one of two
@@ -513,6 +591,7 @@ internal static class VulkanQwen3MoeMoeUpload
             sharedGate: sharedGate, sharedUp: sharedUp, sharedDown: sharedDown,
             sharedExpertGate: sharedExpertGate, sharedQuantType: sharedQt)
         {
+            DefaultGateQt = gateQt, GateAlt = gateAlt,
             SlotCount = expertSlots,
             SharedGateQ8 = sharedGateQ8,
             SharedUpQ8 = sharedUpQ8,
