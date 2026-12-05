@@ -211,7 +211,7 @@ public sealed class VulkanQwen4ExpDecodeOverlapTests
     /// it off records nothing; the logits must match the Q8_1 quantise + MMVQ route. They are NOT bit-identical by design (the old route rounds the SwiGLU
     /// row to Q8_1, the new one reads it as F32), so the bound is the activation-quantisation noise of the old route, pinned from the measured arm: both
     /// arms stay oracle-close to the CPU reference and the F32-in arm is no further from it than the Q8_1 arm. A combine that weighted the already
-    /// weighted rows again (the top-k weights sum to 1, so each row would be scaled by about 1/topK) moves relL2 to O(1) and fails every bound here.
+    /// weighted rows again (the top-k weights sum to 1, so each row would be scaled by about 1/topK) measured (double-weighting mutant): F32-in vs CPU relL2 7.2e-2 (KL 3.7e-3) against 1.0e-2 (KL 1.1e-4) shipped, F32-in vs Q8_1 7.1e-2 against 1.1e-2, so the mutant fails the oracle-relative and the Q8_1-agreement bounds.
     /// </summary>
     [SkippableFact]
     public void Q5KDownF32In_RunsAtDecode_WeightFoldedOnce_AndMatchesTheQ8_1Route()
