@@ -169,7 +169,7 @@ unsafe float[] Run(int rows, int tokens, out List<double> perChunkMs)
         int n = Math.Min(rows, tokens - p);
         var pos = Enumerable.Range(p, n).ToArray();
         var t0 = Stopwatch.GetTimestamp();
-        using var lg = model.Forward(ids.AsSpan(p, n), pos, -1, st);
+        using var lg = model.ForwardLastRowLogits(ids.AsSpan(p, n), pos, -1, st);   // #2239 P6: explicit last-row request
         perChunkMs.Add(Stopwatch.GetElapsedTime(t0).TotalMilliseconds);
         outv.AddRange(new ReadOnlySpan<float>((void*)lg.DataPointer, vocab).ToArray());
     }
@@ -294,7 +294,7 @@ List<double> PfRun(int total, int hist, int reps, int prof, int chunk, StringBui
         for (int p = 0; p < total; p += chunk)
         {
             int n = Math.Min(chunk, total - p);
-            using var lg = model.Forward(ids.AsSpan(hist + p, n), Enumerable.Range(hist + p, n).ToArray(), -1, st);
+            using var lg = model.ForwardLastRowLogits(ids.AsSpan(hist + p, n), Enumerable.Range(hist + p, n).ToArray(), -1, st);   // the serving prefill's explicit request (#2239 P6)
         }
         double ms = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
         if (prof > 0 && r >= 0)
