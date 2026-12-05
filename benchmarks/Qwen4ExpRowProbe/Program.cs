@@ -847,6 +847,28 @@ void Exec(string line, StringBuilder o)
                          $"B={vb} med-of-blocks {meds[vb].OrderBy(x => x).ElementAt(meds[vb].Count / 2):F1} range {all[vb].Min():F1}-{all[vb].Max():F1} | B/A block ratios {string.Join(" ", ratios.Select(x => x.ToString("F3")))}");
             break;
         }
+        case "strace":
+        {
+            // strace <total> <reps> [ctx=0]: #2239 split-gap per-submission host/GPU attribution of a <total>-row forward (wiki ids when loaded).
+            // One untimed warm-up forward, then <reps> traced forwards (fresh state each). Also prints descriptor writes / dispatches per forward.
+            int total = int.Parse(a[1]), reps = int.Parse(a[2]), ctx = a.Length > 3 ? int.Parse(a[3]) : 0;
+            int[] TIds(int n, int r) => pfIds is not null ? pfIds.AsSpan((r * 20011) % Math.Max(1, pfIds.Length - n - ctx), n + ctx).ToArray() : Ids(n + ctx, 2 + r);
+            double wall = 0;
+            for (int r = -1; r < reps; r++)
+            {
+                var ids = TIds(total, Math.Max(r, 0));
+                using var st = model.CreateState();
+                if (ctx > 0) { using var w = model.Forward(ids.AsSpan(0, ctx), Enumerable.Range(0, ctx).ToArray(), -1, st); }
+                VulkanQwen4ExpTransformerModel.SplitTraceEnabled = r >= 0;
+                var t0 = Stopwatch.GetTimestamp();
+                using var lg = model.Forward(ids.AsSpan(ctx, total), Enumerable.Range(ctx, total).ToArray(), -1, st);
+                if (r >= 0) wall += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                VulkanQwen4ExpTransformerModel.SplitTraceEnabled = false;
+            }
+            o.AppendLine($"strace total={total} ctx={ctx} reps={reps}: caller wall {wall / reps:F1} ms ({total * 1000.0 * reps / wall:F1} tok/s incl. trace overhead)");
+            o.Append(model.TakeSplitTraceReport());
+            break;
+        }
         case "dumpcounts":
         {
             // dumpcounts <rows> <file>: #2239 prefill-B: per-expert routed-row counts of the LAST MoE layer of one <rows>-row forward (real text when `ids` is loaded), for `moetile`.
