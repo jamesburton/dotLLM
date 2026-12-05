@@ -299,6 +299,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     public int AttentionLayerCount => _attentionLayerCount;
 
     /// <summary>
+    /// Rejects KV storage settings this model cannot honor: it owns its K/V as F16 slots, so quantized storage
+    /// (<c>--cache-type-k/v q8_0/q4_0/turbo</c>) and mixed-precision cache windows are refused by name rather than ignored (#2185).
+    /// </summary>
+    public static void ValidateKvStorage(KvCacheDType key, KvCacheDType value, int cacheWindow = 0)
+    {
+        if (key != KvCacheDType.F32 || value != KvCacheDType.F32 || cacheWindow != 0)
+            throw new NotSupportedException("CUDA Qwen3.5-MoE-hybrid / Qwen4Exp stores its own F16 K/V only; quantized KV (--cache-type-k/--cache-type-v) and mixed-precision cache windows are not supported.");
+    }
+
+    /// <summary>
     /// Creates a length-only <see cref="IKvCache"/> handle sized to <paramref name="maxSeqLen"/>.
     /// K/V storage is owned internally by this model (a per-attention-layer F16 device
     /// cache) — the returned handle only communicates the capacity to <see cref="Forward(System.ReadOnlySpan{int}, System.ReadOnlySpan{int}, int, IKvCache?)"/>.

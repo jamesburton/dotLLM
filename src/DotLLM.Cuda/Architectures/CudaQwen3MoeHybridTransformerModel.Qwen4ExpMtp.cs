@@ -98,6 +98,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// <inheritdoc/>
     public bool HasMtpHead => _mtp is not null;
 
+    private int _mtpWindowTruncationLogged;
+
     /// <inheritdoc/>
     public bool CanAttachMtpHead => _q4 is not null && _kernels.HasQwen4ExpMtp;
 
@@ -514,7 +516,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         // K / V first (norm + rope + cell write), then rope the query at the same cell position.
         MtpProjectKv(attn, st, 1, cell);
         _kernels.LaunchRoPEF32(q, q, _state.PositionsDevice, 1, nH, 0, d, _ropeDim, _ropeTheta, 1, streamH);
-        int window = Math.Min(CudaKernels.Qwen4ExpMaxDenseWindow(d), cell + 1);
+        int maxWindow = CudaKernels.Qwen4ExpMaxDenseWindow(d);
+        int window = Math.Min(maxWindow, cell + 1);
+        if (cell + 1 > maxWindow && Interlocked.Exchange(ref _mtpWindowTruncationLogged, 1) == 0)
+            Console.Error.WriteLine($"[dotllm] WARNING: Qwen4Exp CUDA MTP head attention covers only the trailing {maxWindow} of {cell + 1} cells " +
+                "(shared-memory window limit); drafts past this context are approximate (draft-only: the verify forward decides every emitted token), so acceptance may drop.");
         _kernels.LaunchQ4eDenseWindowAttention(q, st.K, st.V, _state.PositionsDevice, attnOut, 0, 1, nH, nKv, d, window, 1.0f / MathF.Sqrt(d), streamH);
         if (_kernels.HasElementwiseF32) _kernels.LaunchSigmoidMulF32(attnOut, gate, (long)nH * d, streamH);
         else LaunchSigmoidMulHostFallback(attnOut, gate, (long)nH * d);

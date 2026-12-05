@@ -782,6 +782,7 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         }
         else if (model is DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel qwen3MoeHybridGpu)
         {
+            DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel.ValidateKvStorage(kvConfig.KeyDType, kvConfig.ValueDType, settings.CacheWindow);
             // #2185: owns its K/V (F16 slots behind a length-only handle), as the server path does (#274).
             if (settings.Paged)
                 Console.Error.WriteLine("WARNING: Paged KV-cache not supported for the CUDA Qwen3.5-MoE-hybrid model, using its own KV cache.");
