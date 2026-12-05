@@ -117,9 +117,6 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     private readonly GroupRmsNormF32Kernel _groupRms;
     internal GroupRmsNormOopF32Kernel? _groupRmsOop;
     internal Qwen4ExpGrNormInjectKernel? _grNormInject;   // #2239 prefill-B: group norm + inject GEMV + gains in one dispatch (prefill rows)
-    internal Qwen4ExpGrNormInjectKernel? _grNormInjectQ8; // ... its twin that also writes xn as Q8_1 rows
-    internal MatMulMmqCm1Kernel? _grDownCm1;              // ... and the int8 coopmat GEMM that reads them for the down projection
-    private VulkanDevice.Buffer? _xnq, _xnds;             // Q8_1 xn rows (int8 x4 + (d, d*sum) per 32), prefill only
     private readonly GdnPostScanGateF32Kernel _sigmoidGate;
     private readonly int _hidden, _streams, _lowRank, _vocab, _kvCapacity;
     private readonly float _eps;
@@ -370,16 +367,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _low = _device.AllocateDeviceLocal((long)seqLen * _lowRank * 4);
         _mix = _device.AllocateDeviceLocal(seqLen * row * 4);
         _gains = _device.AllocateDeviceLocal((long)seqLen * _streams * 4);
-        _xnq?.Dispose(); _xnds?.Dispose(); _xnq = _xnds = null;
-        if (_grNormInjectQ8 is not null && _grDownCm1 is not null)
-        {
-            _xnq = _device.AllocateDeviceLocal(QuantizeQ8_1RowsKernel.PackedBytes(seqLen, (int)row));
-            _xnds = _device.AllocateDeviceLocal(QuantizeQ8_1RowsKernel.ScaleBytes(seqLen, (int)row));
-        }
         _headRes = _device.AllocateDeviceLocal(row * 4);
         _scratchCapacity = seqLen;
         _gr?.InvalidateDescriptorCache(); _groupRms?.InvalidateDescriptorCache(); _sigmoidGate?.InvalidateDescriptorCache();
-        _groupRmsOop?.InvalidateDescriptorCache(); _grNormInject?.InvalidateDescriptorCache(); _grNormInjectQ8?.InvalidateDescriptorCache(); _grDownCm1?.InvalidateDescriptorCache();
     }
 
     /// <summary>
@@ -575,7 +565,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
         bool resized = _core.Q4EnsureCapacity(T);
         EnsureScratch(T);
-        if (resized) { _gr.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _groupRmsOop?.InvalidateDescriptorCache(); _grNormInject?.InvalidateDescriptorCache(); _grNormInjectQ8?.InvalidateDescriptorCache(); _grDownCm1?.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
+        if (resized) { _gr.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _groupRmsOop?.InvalidateDescriptorCache(); _grNormInject?.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
         _core.Q4UploadPositions(positions);
         if (!VulkanQwen4ExpQsa.Enabled && state.Length + T > _qsa.DenseLimit)
             throw new NotSupportedException("The QSA indexer is disabled (DOTLLM_VK_QWEN4EXP_QSA=0): attention is dense and only exact up to " +
@@ -906,19 +896,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // pass fold into the norm, which reads every element of xn anyway. Decode / verify rows keep the path below byte for byte.
         bool normInject = fast && inject && !PerturbSkipInject && tokens >= GrNormInjectMinRows && GrNormInjectMinRows > 0 && _grNormInject is not null
                           && w.InjectQt == QuantizationType.Q8_0;
-        // ... and with the int8 down arm the same pass writes xn as Q8_1 rows, so the down GEMM reads ~4.5 MB of int8 per 512 rows instead of 16 MB of
-        // F32 (measured: that F32 read misses the MALL in a real forward, 0.50 ms per call cold vs 0.26 ms for the int8 GEMM on cold Q8_1 rows).
-        bool downInt8 = normInject && GrDownInt8 && _grNormInjectQ8 is not null && _grDownCm1 is not null && _xnq is not null
-                        && w.DownQt == QuantizationType.Q8_0 && _grDownCm1.SupportsK(row);
-        if (downInt8)
-        {
-            GrNormInjectReads++;
-            GrDownInt8Reads++;
-            _grNormInjectQ8!.RecordQ8(cmd, src, w.Norm, _xn, w.Inject!, _gains, _xnq!, _xnds!, tokens, S, H, _eps);
-            KernelSupport.ComputeTransferFullBarrier(cmd);
-            _core.Q4Stage("gr.grouprms");
-        }
-        else if (normInject)
+        if (normInject)
         {
             GrNormInjectReads++;
             _grNormInject!.Record(cmd, src, w.Norm, _xn, w.Inject!, _gains, tokens, S, H, _eps);
@@ -943,9 +921,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // fast path + inject: quantize xn once, then record the down GEMV and the (latency-bound, 4-row) inject GEMV with no barrier between them
         bool q8 = fast && tokens == 1 && w.DownQt == QuantizationType.Q8_0 && w.UpQt == QuantizationType.Q8_0;
         bool xqReady = q8 && _core.Q4PrepareQ8Row(cmd, _xn, row);
-        if (downInt8)
-            _grDownCm1!.Record(cmd, w.Down, _xnq!, _xnds!, _low, m: _lowRank, k: row, n: tokens);
-        else if (!(xqReady && _core.Q4RecordQ8Wide(cmd, kSplit: true, w.Down, _low, _lowRank, row)))
+        if (!(xqReady && _core.Q4RecordQ8Wide(cmd, kSplit: true, w.Down, _low, _lowRank, row)))
             _core.Q4RecordMatmul(cmd, w.Down, w.DownQt, _xn, _low, outputDim: _lowRank, inputDim: row, seqLen: tokens, xqReady: xqReady);
         if (fast && inject && !PerturbSkipInject && !normInject) _core.Q4RecordMatmul(cmd, w.Inject!, w.InjectQt, _xn, _gains, outputDim: S, inputDim: row, seqLen: tokens);
         KernelSupport.ComputeTransferFullBarrier(cmd);
@@ -1006,16 +982,6 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// </summary>
     public static int GrNormInjectMinRows { get; set; } =
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_GR_NORM_INJECT_MIN"), out int nim) && nim >= 0 ? nim : 17;
-
-    /// <summary>
-    /// #2239 prefill-B: with the fused norm + inject arm, the gated-residual down projection runs on the int8 cooperative-matrix GEMM over Q8_1 xn rows
-    /// written by the norm (llama.cpp's Q8_0 x Q8_1 MMQ) instead of the F16-staged coopmat GEMM over F32 xn. Activations are rounded to int8 per
-    /// 32-block, so not bit-identical. On by default; <c>DOTLLM_VK_Q4E_GR_DOWN_INT8=0</c> at startup (or setting this) restores the F32 GEMM.
-    /// </summary>
-    public static bool GrDownInt8 { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_GR_DOWN_INT8") != "0";
-
-    /// <summary>Test hook (#2239 prefill-B): gated-residual reads whose down projection ran on the int8 GEMM.</summary>
-    internal long GrDownInt8Reads { get; private set; }
 
     /// <summary>Test hook (#2239 prefill-B): gated-residual reads recorded on the fused norm + inject kernel.</summary>
     internal long GrNormInjectReads { get; private set; }
@@ -1085,7 +1051,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _res?.Dispose(); _xn?.Dispose(); _low?.Dispose(); _mix?.Dispose(); _gains?.Dispose(); _headRes?.Dispose();
         _headIn?.Dispose(); _headLogits?.Dispose();
         _snapGdn?.Dispose(); _snapKernel?.Dispose();
-        _gr.Dispose(); _groupRms.Dispose(); _groupRmsOop?.Dispose(); _grNormInject?.Dispose(); _grNormInjectQ8?.Dispose(); _grDownCm1?.Dispose(); _xnq?.Dispose(); _xnds?.Dispose(); _sigmoidGate.Dispose();
+        _gr.Dispose(); _groupRms.Dispose(); _groupRmsOop?.Dispose(); _grNormInject?.Dispose(); _sigmoidGate.Dispose();
         _core.Q4AttentionHook = null;
         _qsa.Dispose();
         _embStage?.Dispose();
