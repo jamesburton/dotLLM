@@ -179,6 +179,32 @@ public sealed class CudaQwen4ExpEdge0Tests
     }
 
     /// <summary>
+    /// #2183 / #2185 / #2274: an Edge0 model takes no MTP head on CUDA (the head's latent MoE has no routed path on this host) and says so by name, whatever the PTX has; and the routed layer of
+    /// every Edge0 MoE forward is the layer the caller passed (the trunk layers 0..N-1 in order), never ambient state.
+    /// </summary>
+    [SkippableFact]
+    public void Edge0_RefusesMtpHeadByName_AndRoutedLayerIsTheLayerPassed()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Edge0ModelRig();
+        using var cuda = LoadCuda(rig, ptx, CudaQwen4ExpPrecision.Reference, null, out var cg);
+        using var _cg = cg;
+        Assert.False(cuda.CanAttachMtpHead);
+        Assert.Contains("Edge0", cuda.MtpHeadUnavailableReason, StringComparison.Ordinal);
+        using var headFile = GgufFile.Open(rig.SkeletonPath);
+        var ex = Assert.Throws<NotSupportedException>(() => cuda.AttachMtpHead(headFile));
+        Assert.Contains("Edge0", ex.Message, StringComparison.Ordinal);
+        Assert.False(cuda.HasMtpHead);
+
+        var layers = new List<int>();
+        cuda.Edge0RoutedLayerProbe = layers.Add;
+        int T = 8;
+        var ids = VulkanQwen4ExpParityTests.Ids(T, cuda.Config.VocabSize, seed: 3);
+        using var _ = cuda.Forward(ids, Enumerable.Range(0, T).ToArray(), -1, cuda.CreateKvCache(cuda.Config.MaxSequenceLength));
+        Assert.Equal(Enumerable.Range(0, cuda.Config.NumLayers), layers);
+    }
+
+    /// <summary>
     /// #2260: an adapter with a routed-expert target is refused whole, by name, before any device work; one with only Gated-DeltaNet targets is accepted and changes the logits (nothing dropped).
     /// </summary>
     [SkippableFact]

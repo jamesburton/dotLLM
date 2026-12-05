@@ -2284,7 +2284,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
                 (nuint)hiddenBytes, streamH).ThrowOnError();
         }
 
-        ForwardMoeBody(lw, seqLen, hiddenSize);
+        ForwardMoeBody(lw, layerIdx, seqLen, hiddenSize);
 
         // 4. Second residual add: hidden = residual + normOut.
         _kernels.LaunchAddF32(_state.Residual, _state.NormOutput, _state.HiddenState,
@@ -2899,7 +2899,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// <c>K_active</c> gate / up projections into two single-launch kernels each.
     /// </para>
     /// </remarks>
-    private void ForwardMoeBody(in DeviceLayer lw, int seqLen, int hiddenSize)
+    private void ForwardMoeBody(in DeviceLayer lw, int layerIndex, int seqLen, int hiddenSize)
     {
         // CudaMoeFfn zero-clears outputF32 BEFORE it reads hiddenF32 (line ~80 of
         // CudaMoeFfn.cs), so we cannot pass the same pointer for both. The normed input
@@ -2915,7 +2915,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         if (_edge0 is not null)
         {
             // #2183: Edge0 latent MoE (router + experts on the host reading the pack in place, D / U on the device for device-tier layers).
-            ForwardEdge0Routed(_edge0CurrentLayer, seqLen, moeInput, moeOutput);
+            // The layer is the caller's, never ambient state: a head layer (index >= NumLayers) has no pack record and must not alias a trunk layer.
+            if ((uint)layerIndex >= (uint)Config.NumLayers)
+                throw new NotSupportedException($"Edge0 CUDA: routed MoE requested for layer {layerIndex}, outside the {Config.NumLayers} trunk layers (the Edge0 MTP head is not supported on CUDA, #2274).");
+            ForwardEdge0Routed(layerIndex, seqLen, moeInput, moeOutput);
             if (lw.Moe.SharedGateDevice is { Length: > 0 })
                 ForwardSharedExpertF32(lw.Moe, seqLen, hiddenSize, moeOutput);
             CudaDriverApi.cuMemcpyDtoDAsync_v2(_state.NormOutput, moeOutput, (nuint)hiddenBytes, streamH).ThrowOnError();

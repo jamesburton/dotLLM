@@ -29,7 +29,12 @@ namespace DotLLM.Cuda.Architectures;
 public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
 {
     private Edge0Host? _edge0;
-    private int _edge0CurrentLayer;
+
+    /// <summary>Why an Edge0 model takes no MTP head on CUDA: the head's latent MoE has no routed path on this host (#2274).</summary>
+    internal const string Edge0MtpRefusal = "the Edge0 MTP head is not supported on the CUDA qwen4exp host (the head's latent MoE has no routed path here, #2274); run without --mtp-head / the mtp/ folder, or use the Vulkan or CPU backend";
+
+    /// <summary>Test seam: called with the layer index of every Edge0 routed-MoE forward (null in production).</summary>
+    internal Action<int>? Edge0RoutedLayerProbe { get; set; }
 
     /// <summary>The Edge0 state (pack, placement, counters) of an Edge0 model; null for every other checkpoint.</summary>
     internal Edge0Host? Edge0 => _edge0;
@@ -203,35 +208,57 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     }
 
     /// <summary>
-    /// The routed half of one Edge0 layer for <paramref name="T"/> rows: reads the block input from <paramref name="x"/> (device, F32) and leaves the routed result in
-    /// <paramref name="y"/> (device, F32, fully overwritten). Semantics are those of <see cref="Edge0LatentMoe"/> (docs/EDGE0_PACK_FORMAT.md section 1).
+    /// The routed half of one Edge0 layer (<paramref name="il"/>, passed by the caller) for <paramref name="T"/> rows: reads the block input from <paramref name="x"/> (device, F32) and leaves the
+    /// routed result in <paramref name="y"/> (device, F32, fully overwritten). Semantics are those of <see cref="Edge0LatentMoe"/> (docs/EDGE0_PACK_FORMAT.md section 1).
     /// </summary>
+    /// <remarks>
+    /// Precision rule 1 (#1107): the block input crosses the link as F16 (narrowed on the device, <c>2 T H</c> bytes) and the host-tier result comes back as F16 (<c>2 T H</c> bytes), widened
+    /// in registers by <c>moe_add_f16_f32</c>; neither side stores an F32 copy of the whole tensor. The host widens one <see cref="Edge0LatentMoe.MaxHostChunkTokens"/> chunk at a time into a bounded F32
+    /// scratch for the CPU kernels (that scratch is the CPU model's own working format, not a staging copy). Before: <c>8 T H</c> bytes per layer over the link; now <c>4 T H</c>.
+    /// F16 rather than BF16: the existing device convert kernels are F16, and F16 has 3 more mantissa bits (the block input is a normed activation); a value past the F16 range is refused by name.
+    /// </remarks>
     private void ForwardEdge0Routed(int il, int T, nint x, nint y)
     {
         var e0 = _edge0!;
+        Edge0RoutedLayerProbe?.Invoke(il);
         var pack = e0.Pack;
         var moeCfg = Config.Moe!;
         int H = Config.HiddenSize, k = moeCfg.NumExpertsPerTok;
         bool norm = moeCfg.NormTopKProb;
-        long xBytes = (long)T * H * sizeof(float);
-        float[] hx = ArrayPool<float>.Shared.Rent(T * H);
+        nint streamH = _stream.Handle;
+        long f16Bytes = (long)T * H * sizeof(ushort);
+        Q4Ensure(ref e0.XF16, ref e0.XF16Bytes, f16Bytes, "Edge0 block input (F16)");
+        Q4Ensure(ref e0.Uo, ref e0.UoBytes, f16Bytes, "Edge0 U / host-tier output (F16)");
+        _kernels.LaunchConvertF32ToF16(x, e0.XF16, checked(T * H), streamH);
+        Half[] hx = ArrayPool<Half>.Shared.Rent(T * H);
         try
         {
             _stream.Synchronize();
-            fixed (float* p = hx) CudaDriverApi.cuMemcpyDtoH_v2((nint)p, x, (nuint)xBytes).ThrowOnError();
+            fixed (Half* p = hx) CudaDriverApi.cuMemcpyDtoH_v2((nint)p, e0.XF16, (nuint)f16Bytes).ThrowOnError();
 
             bool hostTier = il < e0.CpuLayers || Edge0Mutation == Edge0Mutant.ForceHostTier;
             if (hostTier)
             {
                 e0.HostTierRuns[il]++;
-                float[] hy = ArrayPool<float>.Shared.Rent(T * H);
+                Half[] hy = ArrayPool<Half>.Shared.Rent(T * H);
+                float[] cx = ArrayPool<float>.Shared.Rent(Edge0LatentMoe.MaxHostChunkTokens * H);
+                float[] cy = ArrayPool<float>.Shared.Rent(Edge0LatentMoe.MaxHostChunkTokens * H);
                 try
                 {
                     Edge0LatentMoe.SharedExpert? none = null;
-                    Edge0LatentMoe.ForwardBf16Router(pack, il, e0.Router[il], k, norm, in none, hx.AsSpan(0, T * H), hy.AsSpan(0, T * H), T, e0.Pool);
-                    fixed (float* p = hy) CudaDriverApi.cuMemcpyHtoD_v2(y, (nint)p, (nuint)xBytes).ThrowOnError();
+                    for (int t0 = 0; t0 < T; t0 += Edge0LatentMoe.MaxHostChunkTokens)
+                    {
+                        int tc = Math.Min(Edge0LatentMoe.MaxHostChunkTokens, T - t0);
+                        WidenChunk(hx, t0, tc, H, cx, il);
+                        Edge0LatentMoe.ForwardBf16Router(pack, il, e0.Router[il], k, norm, in none, cx.AsSpan(0, tc * H), cy.AsSpan(0, tc * H), tc, e0.Pool);
+                        NarrowToF16(cy.AsSpan(0, tc * H), hy.AsSpan(t0 * H, tc * H), il, "host-tier routed output");
+                    }
+                    fixed (Half* p = hy) CudaDriverApi.cuMemcpyHtoDAsync_v2(e0.Uo, (nint)p, (nuint)f16Bytes, streamH).ThrowOnError();
+                    _kernels.LaunchMoeZeroF32(y, T * H, streamH);
+                    _kernels.LaunchMoeAddF16F32(y, e0.Uo, T * H, 1f, streamH);   // y = 0 + h: the F16 -> F32 widen happens in registers
+                    _stream.Synchronize();   // the pooled F16 staging is returned below
                 }
-                finally { ArrayPool<float>.Shared.Return(hy); }
+                finally { ArrayPool<Half>.Shared.Return(hy); ArrayPool<float>.Shared.Return(cx); ArrayPool<float>.Shared.Return(cy); }
                 return;
             }
 
@@ -240,10 +267,28 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             e0.DeviceTierRuns[il]++;
             ForwardEdge0DeviceTier(il, T, hx, y);
         }
-        finally { ArrayPool<float>.Shared.Return(hx); }
+        finally { ArrayPool<Half>.Shared.Return(hx); }
     }
 
-    private void ForwardEdge0DeviceTier(int il, int T, float[] hx, nint y)
+    /// <summary>Widens rows <c>[t0, t0 + tc)</c> of the F16 block input into <paramref name="dst"/> (F32, <c>tc * H</c>), refusing a non-finite value (an F16 overflow of the block input) by name.</summary>
+    internal static void WidenChunk(Half[] src, int t0, int tc, int H, float[] dst, int layer)
+    {
+        TensorPrimitives.ConvertToSingle(src.AsSpan(t0 * H, tc * H), dst.AsSpan(0, tc * H));
+        for (int i = 0; i < tc * H; i++)
+            if (!float.IsFinite(dst[i]))
+                throw new InvalidOperationException($"Edge0 layer {layer}: the block input has a non-finite value after the F16 narrowing (row {t0 + i / H}, column {i % H}; the F16 range is +-65504); refusing rather than routing on infinity.");
+    }
+
+    /// <summary>Narrows F32 to F16 for the link, refusing a value F16 cannot hold (|v| &gt; 65000 or NaN) by name instead of letting it become infinity.</summary>
+    internal static void NarrowToF16(ReadOnlySpan<float> src, Span<Half> dst, int layer, string what)
+    {
+        for (int i = 0; i < src.Length; i++)
+            if (!(MathF.Abs(src[i]) <= 65000f))
+                throw new InvalidOperationException($"Edge0 layer {layer}: the {what} has |value| {src[i]} outside the F16 range of the device link (limit 65000); refusing rather than overflowing to infinity.");
+        TensorPrimitives.ConvertToHalf(src, dst);
+    }
+
+    private void ForwardEdge0DeviceTier(int il, int T, Half[] hx, nint y)
     {
         var e0 = _edge0!;
         var pack = e0.Pack;
@@ -253,13 +298,15 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         nint streamH = _stream.Handle;
         int[] assignE = ArrayPool<int>.Shared.Rent(V);
         float[] assignW = ArrayPool<float>.Shared.Rent(V);
+        float[] routeX = ArrayPool<float>.Shared.Rent(Edge0LatentMoe.MaxHostChunkTokens * H);   // one chunk of the widened block input (the CPU kernels' working format)
         try
         {
             // 1. routing on the host (BF16 router in place), in the CPU model's own chunks
             for (int t0 = 0; t0 < T; t0 += Edge0LatentMoe.MaxHostChunkTokens)
             {
                 int tc = Math.Min(Edge0LatentMoe.MaxHostChunkTokens, T - t0);
-                Edge0LatentMoe.RouteTokens(pack, e0.Router[il], k, norm, hx.AsSpan(t0 * H, tc * H),
+                WidenChunk(hx, t0, tc, H, routeX, il);
+                Edge0LatentMoe.RouteTokens(pack, e0.Router[il], k, norm, routeX.AsSpan(0, tc * H),
                     assignE.AsSpan(t0 * k, tc * k), assignW.AsSpan(t0 * k, tc * k), tc, e0.Pool);
             }
             ReadOnlySpan<int> labels = pack.Labels(il);
@@ -272,11 +319,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             for (int g = 0; g < G; g++) if (used[g]) { slotOf[g] = nUsed; usedGroups[nUsed++] = g; }
 
             // 2. D for the used groups on the device (F16 out): xl_g = D_g x
-            Q4Ensure(ref e0.XF16, ref e0.XF16Bytes, (long)T * H * sizeof(ushort), "Edge0 block input (F16)");
             Q4Ensure(ref e0.Xl, ref e0.XlBytes, (long)nUsed * T * L * sizeof(ushort), "Edge0 D output (F16, used groups)");
             Q4Ensure(ref e0.Z, ref e0.ZBytes, (long)T * L * sizeof(ushort), "Edge0 group sum z (F16)");
             Q4Ensure(ref e0.Uo, ref e0.UoBytes, (long)T * H * sizeof(ushort), "Edge0 U output (F16)");
-            _kernels.LaunchConvertF32ToF16(_state.NormOutput, e0.XF16, checked(T * H), streamH);
+            // e0.XF16 already holds the F16 block input (ForwardEdge0Routed narrowed it on the device and shared it with the router).
             for (int u = 0; u < nUsed; u++)
             {
                 int g = usedGroups[u];
@@ -343,17 +389,17 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
                 ArrayPool<float>.Shared.Return(lat); ArrayPool<float>.Shared.Return(yv);
             }
         }
-        finally { ArrayPool<int>.Shared.Return(assignE); ArrayPool<float>.Shared.Return(assignW); }
+        finally { ArrayPool<int>.Shared.Return(assignE); ArrayPool<float>.Shared.Return(assignW); ArrayPool<float>.Shared.Return(routeX); }
     }
 
     /// <summary>Rounds the group sum to F16 for the U GEMM (the Vulkan host rounds the same value); refuses a value F16 cannot hold instead of letting it become infinity.</summary>
-    private static void ConvertZToF16(ReadOnlySpan<float> z, Half[] dst, int layer, int group)
+    internal static void ConvertZToF16(ReadOnlySpan<float> z, Half[] dst, int layer, int group)
     {
         for (int i = 0; i < z.Length; i++)
         {
             float v = z[i];
             if (!(MathF.Abs(v) <= 65000f))
-                throw new InvalidOperationException($"Edge0 layer {layer} group {group}: the group sum z has |value| {v} outside the F16 range the U GEMM reads; refusing rather than overflowing to infinity.");
+                throw new InvalidOperationException($"Edge0 layer {layer} group {group}: the latent group sum z has |z| = {v} (limit 65000; NaN counts), outside the F16 range the U GEMM reads (element {i} of the group's {z.Length} values); refusing rather than overflowing to infinity.");
             dst[i] = (Half)v;
         }
     }

@@ -24,7 +24,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
 
     /// <inheritdoc/>
     /// <remarks>Only a stale PTX directory (no MTP kernels, #2185) makes a qwen4exp trunk refuse a head by name; otherwise it attaches one (<see cref="AttachMtpHead(string)"/>).</remarks>
-    public string? MtpHeadUnavailableReason => _q4 is null || _kernels.HasQwen4ExpMtp ? null
+    public string? MtpHeadUnavailableReason => _edge0 is not null ? Edge0MtpRefusal
+        : _q4 is null || _kernels.HasQwen4ExpMtp ? null
         : "qwen4exp.ptx in this build has no MTP head kernels (#2185); rebuild native/ptx with native/build.ps1, or run with --no-mtp";
 
     /// <summary>Rows per internal chunk of a forward (bounds the 4-stream scratch: 2 x rows x streams x hidden x 4 B). <c>DOTLLM_Q4E_CUDA_CHUNK</c> overrides.</summary>
@@ -458,8 +459,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             Q4Stage("gr_read");
             if (lw.Moe.SharedGateDevice is { Length: > 0 })
                 CudaDriverApi.cuMemcpyDtoDAsync_v2(_state.GateScratch, _state.NormOutput, (nuint)((long)tc * H * sizeof(float)), streamH).ThrowOnError();
-            _edge0CurrentLayer = il;
-            ForwardMoeBody(lw, tc, H);
+            ForwardMoeBody(lw, il, tc, H);
             Q4Stage(IsCpuMoeLayer(lw) ? "moe_cpu_leg" : "moe");
             _kernels.LaunchQ4eWrite(reference, q4.Residual, _state.NormOutput, q4.Gains, tc, S, H, streamH);
             Q4Stage("gr_write");
