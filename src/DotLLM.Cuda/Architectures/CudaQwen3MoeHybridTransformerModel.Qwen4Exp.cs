@@ -146,6 +146,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         var indexers = new Q4Indexer?[config.NumLayers];
         var ple = new Qwen4ExpPleBranch?[config.NumLayers];
         var pleState = new Qwen4ExpPleState?[config.NumLayers];
+        // #2184: the n-gram layer's key / value projections run on the host (BF16 [2048 x 8192] + [2048 x 2048] on Qwen4-35B-A3B); threaded like the CPU model.
+        DotLLM.Cpu.Threading.ComputeThreadPool? plePool = q4.Ple is not null ? new DotLLM.Cpu.Threading.ComputeThreadPool(Math.Max(1, CudaTransformerModel.DefaultCpuLegThreads())) : null;
         try
         {
             Q4GrWeights Gr(string prefix, string norm, string down, string up, string? inject)
@@ -220,8 +222,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                         streams, hidden, config.NormEpsilon,
                         F32(b + "ple_norm_key.weight", hcDim), F32(b + "ple_norm_query.weight", hcDim), F32(b + "ple_norm_conv.weight", hcDim),
                         Qwen4ExpPle.TransposeConvWeight(convRaw, hcDim, pleCfg.ConvKernel),
-                        Qwen4ExpTransformerModel.HostProjection(dataBase.Of(keyD), keyD.QuantizationType, keyD.Shape[0], keyD.Shape[1]),
-                        Qwen4ExpTransformerModel.HostProjection(dataBase.Of(valD), valD.QuantizationType, valD.Shape[0], valD.Shape[1]),
+                        Qwen4ExpTransformerModel.HostProjection(dataBase.Of(keyD), keyD.QuantizationType, keyD.Shape[0], keyD.Shape[1], plePool),
+                        Qwen4ExpTransformerModel.HostProjection(dataBase.Of(valD), valD.QuantizationType, valD.Shape[0], valD.Shape[1], plePool),
                         tableOptions: null, tableScale: 0f);
                     pleState[il] = ple[il]!.CreateState();
                 }
@@ -232,7 +234,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             {
                 Q4 = q4, Precision = precision, Streams = streams, LowRank = lowRank,
                 IndexerBlockSize = q4.IndexerBlockSize, BudgetBlocks = q4.IndexerTopK / q4.IndexerBlockSize,
-                AttnGr = attnGr, FfnGr = ffnGr, Head = head, Indexers = indexers, Ple = ple, PleState = pleState, Allocs = allocs,
+                AttnGr = attnGr, FfnGr = ffnGr, Head = head, Indexers = indexers, Ple = ple, PleState = pleState, Allocs = allocs, PlePool = plePool,
             };
         }
         catch
@@ -240,6 +242,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             foreach (nint p in allocs) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
             foreach (var ix in indexers) if (ix is not null && ix.Tail != 0) CudaDriverApi.cuMemFree_v2(ix.Tail);
             foreach (var s in pleState) s?.Dispose();
+            plePool?.Dispose();
             throw;
         }
     }
