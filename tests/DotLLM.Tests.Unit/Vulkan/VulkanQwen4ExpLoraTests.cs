@@ -497,9 +497,15 @@ public sealed class VulkanQwen4ExpLoraTests : IDisposable
     /// <summary>
     /// The fused norm + inject read (#2250: Q8_0 inject, &gt;= <c>GrNormInjectMinRows</c> rows) applies the inject-gain activation inside the kernel, so an adapted
     /// <c>block_inject_weight</c> (whose delta joins BEFORE that activation) must take the unfused read on that layer. Q8_0 gated-residual inject on an otherwise F32 checkpoint, an
-    /// inject-site adapter on every layer, 24 and 40 prefill rows: the Vulkan adapter effect matches the CPU's, the base run took the fused kernel and the adapter run bypassed it on
-    /// every targeted read. Mutant <c>InjectAfterActivation</c> (keep the fused kernel: the delta lands after the activation) must break CPU parity.
+    /// inject-site adapter on every layer, 24 and 40 prefill rows: the base run took the fused kernel on every read, the adapter run bypassed it on every targeted read, and the Vulkan
+    /// adapted logits of EVERY row match the CPU's relative to that row's adapter effect. Mutant <c>InjectAfterActivation</c> (keep the fused kernel: the delta lands after the
+    /// activation) must break CPU parity on every row.
     /// </summary>
+    /// <remarks>
+    /// Per-row, not last-row: on this fixture rows 20-24 carry a discrete CPU/Vulkan excursion (row 20 at 15% of its effect, decaying to 3% by row 24 and 0.6% by row 25; identical
+    /// in a 24-row and a 28-row forward, so it depends on the token, not on the row count or the route: a near-tie the adapted model resolves differently on the two devices, the
+    /// signature of a routing top-k flip). The median row bounds the wiring; the excursion is bounded by its maximum, and the mutant sits far above both.
+    /// </remarks>
     [SkippableTheory]
     [InlineData(24)]
     [InlineData(40)]
@@ -509,44 +515,52 @@ public sealed class VulkanQwen4ExpLoraTests : IDisposable
         Skip.If(VulkanQwen4ExpTransformerModel.GrNormInjectMinRows is 0 or > 24, $"GrNormInjectMinRows = {VulkanQwen4ExpTransformerModel.GrNormInjectMinRows}: the fused norm + inject read is off at {T} rows");
         var kit = Kit();
         using var rig = Rig(spvDir, quant: Q4eQuant.F32 with { HcInject = QuantizationType.Q8_0 });
+        Assert.True(rig.Vk.TrySetAllRowLogitsLimit(T), "all-row logits are needed for the per-row comparison");
         var sites = Q4eLoraKit.NewSites(rig.Config, seed: 91, "attn_hyper_connection.block_inject_weight", gain: 2f)
             .Concat(Q4eLoraKit.NewSites(rig.Config, seed: 92, "mlp_hyper_connection.block_inject_weight", gain: 2f)).ToList();
         var ad = kit.Adapter("inject", sites);
         var ids = Ids(T, rig.Config.VocabSize);
-        var cpuBase = LastRow(rig.Cpu.Forward(ids, Pos(T), -1));
-        var cpu = LastRow(rig.Cpu.Forward(ids, Pos(T), -1, (IKvCache?)null, ad));
+        List<float[]> AllRows(ITensor t) { using (t) { Assert.Equal(T, t.Shape[0]); return Enumerable.Range(0, T).Select(r => Q4eRig.Row(t, r)).ToList(); } }
+        List<float[]> VkRows(ILoraAdapter? a) => AllRows(rig.Vk.Forward(ids, Pos(T), -1, (IKvCache?)null, a));
+        var cpuBase = AllRows(rig.Cpu.Forward(ids, Pos(T), -1));
+        var cpu = AllRows(rig.Cpu.Forward(ids, Pos(T), -1, (IKvCache?)null, ad));
 
         long r0 = rig.Vk.GrNormInjectReads;
-        var vkBase = Vk(rig, ids, 0, null);
+        var vkBase = VkRows(null);
         long baseFused = rig.Vk.GrNormInjectReads - r0;
         int prior = VulkanQwen4ExpTransformerModel.GrNormInjectMinRows;
-        float[] vkBaseUnfused;
-        try { VulkanQwen4ExpTransformerModel.GrNormInjectMinRows = 0; vkBaseUnfused = Vk(rig, ids, 0, null); }
+        List<float[]> vkBaseUnfused;
+        try { VulkanQwen4ExpTransformerModel.GrNormInjectMinRows = 0; vkBaseUnfused = VkRows(null); }
         finally { VulkanQwen4ExpTransformerModel.GrNormInjectMinRows = prior; }
 
         long f0 = rig.Vk.GrNormInjectReads, b0 = rig.Vk.GrNormInjectLoraBypasses;
-        var vk = Vk(rig, ids, 0, ad);
+        var vk = VkRows(ad);
         long adFused = rig.Vk.GrNormInjectReads - f0, adBypassed = rig.Vk.GrNormInjectLoraBypasses - b0;
 
         rig.Vk.LoraMut = VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.InjectAfterActivation;
-        float[] vkMut;
+        List<float[]> vkMut;
         long mutFused;
-        try { long m0 = rig.Vk.GrNormInjectReads; vkMut = Vk(rig, ids, 0, ad); mutFused = rig.Vk.GrNormInjectReads - m0; }
+        try { long m0 = rig.Vk.GrNormInjectReads; vkMut = VkRows(ad); mutFused = rig.Vk.GrNormInjectReads - m0; }
         finally { rig.Vk.LoraMut = VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.None; }
 
-        float effect = RelL2(cpu, cpuBase);
-        float pathGap = RelL2(vkBase, vkBaseUnfused);                                   // fused (F32 inject) vs unfused (F16-staged GEMM) base reads
-        float baseGap = MathF.Max(RelL2(cpuBase, vkBase), RelL2(cpuBase, vkBaseUnfused));
-        float bound = 0.05f * effect + 2 * baseGap;
-        float err = RelL2(cpu, vk), errMut = RelL2(cpu, vkMut);
+        // per row: error relative to that row's CPU adapter effect (the base gap of either base route is subtracted out of nothing: it is printed and must be small)
+        var effect = Enumerable.Range(0, T).Select(r => RelL2(cpu[r], cpuBase[r])).ToArray();
+        var healthy = Enumerable.Range(0, T).Select(r => RelL2(cpu[r], vk[r]) / effect[r]).ToArray();
+        var mutant = Enumerable.Range(0, T).Select(r => RelL2(cpu[r], vkMut[r]) / effect[r]).ToArray();
+        float baseGap = Enumerable.Range(0, T).Max(r => MathF.Max(RelL2(cpuBase[r], vkBase[r]), RelL2(cpuBase[r], vkBaseUnfused[r])));
+        float pathGap = Enumerable.Range(0, T).Max(r => RelL2(vkBase[r], vkBaseUnfused[r]));
+        static float Median(float[] v) { var c = (float[])v.Clone(); Array.Sort(c); return c[c.Length / 2]; }
+        float hMed = Median(healthy), hMax = healthy.Max(), mMin = mutant.Min(), mMed = Median(mutant);
         _out.WriteLine($"T={T}: fused reads base {baseFused}, adapter {adFused} (bypassed {adBypassed}), mutant {mutFused}; layers {rig.Config.NumLayers}");
-        _out.WriteLine($"T={T}: effect {effect:E3}; base gap {baseGap:E3} (fused-vs-unfused path gap {pathGap:E3}); vk-vs-cpu healthy {err:E3}, mutant {errMut:E3}; bound {bound:E3} (mutant at {errMut / bound:F1}x)");
+        _out.WriteLine($"T={T}: effect per row {effect.Min():E3}..{effect.Max():E3}; base gap max {baseGap:E3} (fused-vs-unfused path gap max {pathGap:E3})");
+        _out.WriteLine($"T={T}: vk-vs-cpu / effect: healthy median {hMed:F4} max {hMax:F4} (row {Array.IndexOf(healthy, hMax)}); mutant median {mMed:F4} min {mMin:F4} (min mutant / max healthy {mMin / hMax:F1}x)");
         Assert.True(baseFused >= 2 * rig.Config.NumLayers, $"the base run did not take the fused norm + inject read on every layer ({baseFused}): the hazard is not exercised");
         Assert.True(adFused == 0 && adBypassed == 2 * rig.Config.NumLayers, $"the adapter run should bypass every targeted fused read: fused {adFused}, bypassed {adBypassed}");
         Assert.True(mutFused == baseFused, $"the mutant must keep the fused read ({mutFused} of {baseFused})");
-        Assert.True(effect > 0.02f, $"the inject adapter barely moves the CPU logits ({effect:E3})");
-        Assert.True(err < bound, $"vulkan vs cpu with the inject adapter: {err:E3} >= bound {bound:E3}");
-        Assert.True(errMut > 2 * bound, $"InjectAfterActivation was not caught: {errMut:E3} vs bound {bound:E3}");
+        Assert.True(effect.Min() > 0.02f, $"the inject adapter barely moves the CPU logits of some row ({effect.Min():E3})");
+        Assert.True(baseGap < 2e-3f, $"the base routes already differ from the CPU by {baseGap:E3}: the comparison has no resolution");
+        Assert.True(hMed < 0.02f && hMax < 0.25f, $"vulkan vs cpu with the inject adapter: median {hMed:F4} (bar 0.02), max {hMax:F4} (bar 0.25) of the effect");
+        Assert.True(mMin > 1.0f && mMin > 4 * hMax, $"InjectAfterActivation was not caught on every row: min {mMin:F4} of the effect vs healthy max {hMax:F4}");
     }
 
     [SkippableFact]
