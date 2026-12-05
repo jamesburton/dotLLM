@@ -82,6 +82,34 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
         finally { CudaTransformerModelStreamSwitch.Set(saved); }
     }
 
+    /// <summary>Per-stage decode time on a K-quant fixture, all experts resident and on the CPU leg (split-submit; for the perf campaign, no gate).</summary>
+    [SkippableFact]
+    public void StageProfile_Synthetic_IsReported()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var geo = Qwen4ExpRandomGguf.KQuant256 with { Budget = 16, Context = 512, Layers = 8 };
+        using var rig = new Q4eCudaRig(Qwen4ExpRandomGguf.Build(geo, Q4eQuant.KQuant));
+        foreach (var offload in new MoeOffloadOptions?[] { null, new MoeOffloadOptions { CpuMoeLayers = MoeOffloadOptions.AllLayers, CpuThreads = 4 } })
+        {
+            using var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Compact, out var cg, offload);
+            using var _ = cg;
+            var kv = cuda.CreateKvCache(rig.Config.MaxSequenceLength);
+            int T = 160, V = rig.Config.VocabSize;
+            using (cuda.Forward(VulkanQwen4ExpParityTests.Ids(T, V, seed: 5), Enumerable.Range(0, T).ToArray(), -1, kv)) { }
+            for (int w = 0; w < 4; w++) using (cuda.Forward([w % V], [T + w], -1, kv)) { }
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int s = 0; s < 16; s++) using (cuda.Forward([(s * 3) % V], [T + 4 + s], -1, kv)) { }
+            double plain = sw.Elapsed.TotalMilliseconds / 16;
+            var prof = new Dictionary<string, double>();
+            cuda.Q4StageProfile = prof;
+            for (int s = 0; s < 8; s++) using (cuda.Forward([(s * 7) % V], [T + 20 + s], -1, kv)) { }
+            cuda.Q4StageProfile = null;
+            output.WriteLine($"[{(offload is null ? "resident" : "CPU leg, all layers")}] plain decode {plain:F2} ms/token; split-submit stages (ms/token):");
+            foreach (var (k, v) in prof.OrderByDescending(p => p.Value)) output.WriteLine($"  {k,-12} {v / 8,8:F3}");
+            Assert.NotEmpty(prof);
+        }
+    }
+
     /// <summary>F32 routed banks (synthetic checkpoints only) cannot go to the CPU leg: refused by name before any upload.</summary>
     [SkippableFact]
     public void F32Banks_OnTheCpuLeg_AreRefusedByName()

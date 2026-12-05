@@ -76,6 +76,38 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         Assert.True(s.MeanKl > CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl, "the mutant did not trip the gate");
     }
 
+    /// <summary>
+    /// Where a decode token's time goes on the real model (split-submit: every stage synchronises, so the total is above the plain decode time). Reported
+    /// for the perf campaign (#2239), no assertion beyond "it ran".
+    /// </summary>
+    [SkippableFact]
+    public void Cuda_DecodeStageProfile_IsReported()
+    {
+        SkipUnlessReady("wiki-c256.kld", out string ptx);
+        using var gguf = GgufFile.Open(Qwen4Exp35BRealModelTests.FindGguf()!);
+        var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        var offload = MoeOffloadOptions.WithEnvironmentFallback(new MoeOffloadOptions { ContextTokens = 512, Log = output.WriteLine });
+        using var cuda = CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, cfg, CudaQwen4ExpPrecisionSetting.FromEnvironment(), 0, ptx, offload);
+        var kv = cuda.CreateKvCache(512);
+        var ids = Enumerable.Range(0, 64).Select(i => 1000 + 37 * i).ToArray();
+        using (cuda.Forward(ids, Enumerable.Range(0, ids.Length).ToArray(), -1, kv)) { }
+        for (int w = 0; w < 4; w++) using (cuda.Forward([500 + w], [64 + w], -1, kv)) { }   // warm-up decode
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        const int Plain = 16;
+        for (int s = 0; s < Plain; s++) using (cuda.Forward([600 + s], [68 + s], -1, kv)) { }
+        double plainMs = sw.Elapsed.TotalMilliseconds / Plain;
+        var prof = new Dictionary<string, double>();
+        cuda.Q4StageProfile = prof;
+        const int Profiled = 8;
+        for (int s = 0; s < Profiled; s++) using (cuda.Forward([700 + s], [68 + Plain + s], -1, kv)) { }
+        cuda.Q4StageProfile = null;
+        output.WriteLine($"placement: {cuda.MoeOffloadSummary ?? "all experts resident"}");
+        output.WriteLine($"plain decode {plainMs:F1} ms/token ({1000 / plainMs:F1} tok/s; framework eGPU, functional host)");
+        foreach (var (k, v) in prof.OrderByDescending(p => p.Value))
+            output.WriteLine($"  stage {k,-12} {v / Profiled,8:F2} ms/token");
+        Assert.NotEmpty(prof);
+    }
+
     /// <summary>One 8192-token chunk, so the QSA indexer selects blocks (past the 2048-token budget) on the real model.</summary>
     [SkippableFact]
     public void Cuda_Kl_OnA8KChunk_WhereTheQsaIndexerSelects()

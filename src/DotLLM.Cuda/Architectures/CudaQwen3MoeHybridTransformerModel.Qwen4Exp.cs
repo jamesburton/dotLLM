@@ -56,6 +56,24 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     internal Q4Mutant Q4Mutation { get; set; }
 
     /// <summary>
+    /// Diagnostics seam (null in production, so the forward pays one null check per stage): when set, every stage of a Qwen4-Exp chunk synchronises
+    /// the stream and adds its wall time in milliseconds under its name (embed, ple, gr_read, gdn, qsa, gr_write, moe, head). Split-submit timing:
+    /// the syncs add their own latency, so read it for where the time goes, not as throughput.
+    /// </summary>
+    internal Dictionary<string, double>? Q4StageProfile { get; set; }
+    private long _q4StageT0;
+
+    private void Q4Stage(string name)
+    {
+        if (Q4StageProfile is not { } prof) return;
+        _stream.Synchronize();
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (_q4StageT0 != 0)
+            prof[name] = prof.GetValueOrDefault(name) + System.Diagnostics.Stopwatch.GetElapsedTime(_q4StageT0, now).TotalMilliseconds;
+        _q4StageT0 = now;
+    }
+
+    /// <summary>
     /// Evaluation seam (precision rule 1: "evaluate formats below FP16"): in the compact arm, round-trips every per-chunk projection scratch buffer through
     /// q8_0 (32-element blocks along each row, F16 absmax scale, int8 values) right after it is written, so a test can measure what 8-bit storage of that
     /// scratch would cost in accuracy before anything is built for it. Off in production.
@@ -361,28 +379,35 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         fixed (int* pp = positions) CudaDriverApi.cuMemcpyHtoDAsync_v2(_state.PositionsDevice, (nint)pp, (nuint)(tc * sizeof(int)), streamH).ThrowOnError();
 
         // ── embedding -> HiddenState (F32) -> 4 residual streams ──
+        if (Q4StageProfile is not null) { _stream.Synchronize(); _q4StageT0 = System.Diagnostics.Stopwatch.GetTimestamp(); }
         Q4EmbedRows(tokens, tc);
         _kernels.LaunchQ4eBroadcast(reference, _state.HiddenState, q4.Residual, tc, S, H, streamH);
+        Q4Stage("embed");
 
         for (int il = 0; il < _layers.Length; il++)
         {
             ref readonly DeviceLayer lw = ref _layers[il];
             if (_moeLora is { } layerLora) { layerLora.Layer = il; layerLora.Mutation = LoraMutation; }
 
-            if (q4.Ple[il] is { } ple && Q4Mutation != Q4Mutant.SkipPle) Q4ApplyPle(il, ple, tokens, tc);
+            if (q4.Ple[il] is { } ple && Q4Mutation != Q4Mutant.SkipPle) { Q4ApplyPle(il, ple, tokens, tc); Q4Stage("ple"); }
 
             // ── token mixer: GR read -> block -> GR write ──
             Q4GrRead(q4.AttnGr[il], tc, wantInject: true);
-            if (lw.Gdn is { } gdnW) ForwardGdnBody(gdnW, il, tc, H, eps);
-            else ForwardQsaBody(lw.FullAttn!.Value, q4.Indexers[il]!, il, tc, positions, kvCache);
+            Q4Stage("gr_read");
+            if (lw.Gdn is { } gdnW) { ForwardGdnBody(gdnW, il, tc, H, eps); Q4Stage("gdn"); }
+            else { ForwardQsaBody(lw.FullAttn!.Value, q4.Indexers[il]!, il, tc, positions, kvCache); Q4Stage("qsa"); }
             _kernels.LaunchQ4eWrite(reference, q4.Residual, _state.NormOutput, q4.Gains, tc, S, H, streamH);
+            Q4Stage("gr_write");
 
             // ── MoE ──
             Q4GrRead(q4.FfnGr[il], tc, wantInject: true);
+            Q4Stage("gr_read");
             if (lw.Moe.SharedGateDevice is { Length: > 0 })
                 CudaDriverApi.cuMemcpyDtoDAsync_v2(_state.GateScratch, _state.NormOutput, (nuint)((long)tc * H * sizeof(float)), streamH).ThrowOnError();
             ForwardMoeBody(lw, tc, H);
+            Q4Stage(IsCpuMoeLayer(lw) ? "moe_cpu_leg" : "moe");
             _kernels.LaunchQ4eWrite(reference, q4.Residual, _state.NormOutput, q4.Gains, tc, S, H, streamH);
+            Q4Stage("gr_write");
         }
 
         if (headRows <= 0) return;
@@ -393,6 +418,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         Q4GrReadFrom(q4.Head, resRows, headRows, wantInject: false);
         _state.EnsureLogitsCapacity(headRows);
         GemmLmHead(_outputDevice, _outputQt, _state.NormOutput, _state.Logits, _outputOutputDim, _outputInputDim, headRows);
+        Q4Stage("head");
         _stream.Synchronize();
         long bytes = (long)headRows * Config.VocabSize * sizeof(float);
         CudaDriverApi.cuMemcpyDtoH_v2(result.DataPointer + (nint)((long)resultRow * Config.VocabSize * sizeof(float)), _state.Logits, (nuint)bytes).ThrowOnError();
