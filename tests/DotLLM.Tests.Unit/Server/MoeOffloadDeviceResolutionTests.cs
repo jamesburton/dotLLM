@@ -56,13 +56,19 @@ public sealed class MoeOffloadDeviceResolutionTests
     };
 
     [Fact]
-    public void ExpertOffloadPossible_OnlyForNemotronHMoe_AndNotWhenOff()
+    public void ExpertOffloadPossible_ForTheOffloadableMoeHosts_AndNotWhenOff()
     {
         var auto = new MoeOffloadOptions();
         Assert.True(DeviceModelLoader.ExpertOffloadPossible(Config(Architecture.NemotronHMoe), auto));
         Assert.True(DeviceModelLoader.ExpertOffloadPossible(Config(Architecture.NemotronHMoe), auto with { Mode = MoeOffloadMode.On }));
         Assert.False(DeviceModelLoader.ExpertOffloadPossible(Config(Architecture.NemotronHMoe), auto with { Mode = MoeOffloadMode.Off }));
         Assert.False(DeviceModelLoader.ExpertOffloadPossible(Config(Architecture.NemotronH), auto));
+        // #2261 / #2184: the Qwen3.5 / 3.6 MoE hybrid and qwen4exp hosts have the CPU expert leg too; a 21 GB checkpoint must reach the loader on a 12 GB card, not stop at the weights-vs-free preflight.
+        foreach (var arch in new[] { Architecture.Qwen3MoeHybrid, Architecture.Qwen4Exp })
+        {
+            Assert.True(DeviceModelLoader.ExpertOffloadPossible(Config(arch), auto));
+            Assert.False(DeviceModelLoader.ExpertOffloadPossible(Config(arch), auto with { Mode = MoeOffloadMode.Off }));
+        }
         Assert.False(DeviceModelLoader.ExpertOffloadPossible(null, auto));
     }
 

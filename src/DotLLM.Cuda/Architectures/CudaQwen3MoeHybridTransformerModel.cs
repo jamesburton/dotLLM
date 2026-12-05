@@ -384,9 +384,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// <param name="config">Model configuration extracted from GGUF metadata.</param>
     /// <param name="deviceId">GPU device ordinal (0-based).</param>
     /// <param name="ptxDir">Directory containing compiled PTX. Null auto-detects.</param>
+    /// <param name="moeOffload">
+    /// Routed-expert offload (#2261): <c>--cpu-moe</c> / <c>--n-cpu-moe</c> / auto keep the routed experts of the leading layers in the mmap'd GGUF and run
+    /// them on the CPU leg, planned before any upload. Null = every expert resident; the fit check still runs (as <c>--moe-offload off</c>) and refuses
+    /// a model that does not fit rather than letting WDDM spill it.
+    /// </param>
     public static CudaQwen3MoeHybridTransformerModel LoadFromGguf(
-        GgufFile gguf, ModelConfig config, int deviceId = 0, string? ptxDir = null)
-        => LoadFromGgufCore(gguf, config, deviceId, ptxDir, qwen4Exp: false);
+        GgufFile gguf, ModelConfig config, int deviceId = 0, string? ptxDir = null, MoeOffloadOptions? moeOffload = null)
+        => LoadFromGgufCore(gguf, config, deviceId, ptxDir, qwen4Exp: false, moeOffload);
 
     /// <summary>
     /// The shared GGUF loader. <paramref name="qwen4Exp"/> (#2168) loads a <c>qwen4exp</c> trunk as this class's building-block set: the layer norms and the
@@ -444,7 +449,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             int attnLayers = 0;
             for (int i = 0; i < config.NumLayers; i++) if (config.HybridLayout!.LayerKind[i] == HybridLayerKind.Attention) attnLayers++;
             // No options = every expert resident, admitted like --moe-offload off: the fit check runs in every mode, before the first allocation (#2184 review B1).
-            var planned = PlanHybridCpuMoe(moeOffload ?? new MoeOffloadOptions { Mode = MoeOffloadMode.Off }, gguf, config, attnLayers);
+            var planned = PlanHybridCpuMoe(moeOffload ?? new MoeOffloadOptions { Mode = MoeOffloadMode.Off }, gguf, config, attnLayers, qwen4Exp);
             if (moeOffload is not null) (cpuMoeLayers, moeSummary) = planned;
             if (cpuMoeLayers > 0)
             {
@@ -467,39 +472,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         nint tokenEmbedDevice = AllocDevice(embTotalBytes, allocs);
         CopyHtoD(tokenEmbedDevice, dataBase.Of(embDesc), embTotalBytes);
 
-        // If the embed quant type is not directly supported by LaunchEmbeddingLookupF32
-        // (F32 / F16 / Q8_0 only), pre-dequant the whole table to a model-owned F32 buffer.
-        // The Q6_K_XL variant ships the embed at Q6_K, so this path is the common one for
-        // the target checkpoint.
+        // #2261: no F32 copy of the vocab table (the Forward gather dequantizes only the looked-up rows of a block-quantized table, Q4EmbedRows; qwen4exp did already, #2168).
+        // The old expansion cost 2 GiB at a 248k vocabulary and hidden 2048 and was refused by default (EnsureQuantExpansionAllowed), so a Q4_K / Q6_K-embedding checkpoint did not load.
         nint embedF32Device = 0;
         bool ownsEmbedF32 = false;
-        bool needsEmbedF32 = !qwen4Exp &&   // qwen4exp gathers and dequantizes only the looked-up rows (no F32 copy of the vocab table, #2168)
-            embDesc.QuantizationType != QuantizationType.F32 &&
-            embDesc.QuantizationType != QuantizationType.F16 &&
-            embDesc.QuantizationType != QuantizationType.Q8_0;
-        if (needsEmbedF32)
-        {
-            long totalElems = (long)config.VocabSize * hiddenSize;
-            long embedF32Bytes = totalElems * sizeof(float);
-            // No native F32-hidden-state embedding-lookup kernel for this quant type
-            // (LaunchEmbeddingLookupF32 only covers F32/F16/Q8_0) — about to keep BOTH the
-            // raw quant bytes (tokenEmbedDevice, retained for the tied LM head's native GEMV)
-            // and a full F32 expansion of the whole vocab table resident for the model's
-            // lifetime. Gated: see CudaKernels.EnsureQuantExpansionAllowed.
-            CudaKernels.EnsureQuantExpansionAllowed(
-                embDesc.QuantizationType, "token embedding table", embTotalBytes, embedF32Bytes);
-
-            embedF32Device = AllocDevice(embedF32Bytes, allocs);
-            ownsEmbedF32 = true;
-            // Host-side full-table dequant then H2D — once per load.
-            float[] embedF32Host = new float[totalElems];
-            Dequantize.ToFloat32(dataBase.Of(embDesc), totalElems,
-                embDesc.QuantizationType, embedF32Host);
-            fixed (float* pHost = embedF32Host)
-            {
-                CopyHtoD(embedF32Device, (nint)pHost, totalElems * sizeof(float));
-            }
-        }
 
         // ── Output norm (always F32 [hiddenSize], dequant on host then H2D) ──
         nint outputNormDevice = 0;   // qwen4exp: the head mixer (output_hc_*) replaces the final norm (#2168)
@@ -1127,8 +1103,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         }
         else
         {
-            _kernels.LaunchEmbeddingLookupF32(_tokenEmbedDevice, _tokenEmbedQt,
-                _state.TokenIdsDevice, _state.HiddenState, seqLen, hiddenSize, streamH);
+            Q4EmbedRows(tokenIds, seqLen);   // #2261
         }
 
         _stream.Synchronize();
@@ -2092,8 +2067,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         }
         else
         {
-            _kernels.LaunchEmbeddingLookupF32(_tokenEmbedDevice, _tokenEmbedQt,
-                _state.TokenIdsDevice, _state.HiddenState, seqLen, hiddenSize, streamH);
+            Q4EmbedRows(tokenIds, seqLen);   // #2261: F32 / F16 / Q8_0 gather directly; a block-quantized table dequantizes only the looked-up rows (no F32 copy of the vocab table)
         }
 
         if (ts is not null && !ts.TapSite(DotLLM.Core.Diagnostics.HookPoint.PostEmbedding, -1, true, seqLen,
