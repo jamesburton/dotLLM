@@ -356,6 +356,19 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <inheritdoc/>
     public void ResetSequenceState() => _defaultState.Reset();
 
+    /// <summary>Test hook (#2239 prefill-B): fill every forward scratch buffer (residual, group-norm output, low-rank, mix, gains, head residual) with NaN, so a
+    /// stage that is skipped cannot pass on the previous forward's leftovers.</summary>
+    internal void PoisonScratchForTest()
+    {
+        foreach (var b in new[] { _res, _xn, _low, _mix, _gains, _headRes })
+        {
+            if (b is null) continue;
+            var nan = new float[b.Size / 4];
+            Array.Fill(nan, float.NaN);
+            _device.Upload(nan, b);
+        }
+    }
+
     private void EnsureScratch(int seqLen)
     {
         if (seqLen <= _scratchCapacity) return;
