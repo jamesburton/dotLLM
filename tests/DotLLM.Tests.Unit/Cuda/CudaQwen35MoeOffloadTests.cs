@@ -179,7 +179,11 @@ public sealed class CudaQwen35MoeOffloadTests : IDisposable
     [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllKQuant, 1, 2)]
     [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllQ4K, 1, 0)]
     [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllQ8, 1, 0)]
-    public void Streaming_Isolation_ByLayoutAndLayerCount(Qwen35MoeOffloadGguf.BankLayout layout, int cpuLayers, int splitMode)
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllKQuant, 1, 0, 16.0)]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllKQuant, int.MaxValue, 0, 16.0)]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllKQuant, int.MaxValue, 0, 64.0)]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.Mixed, int.MaxValue, 0, 16.0)]
+    public void Streaming_Isolation_ByLayoutAndLayerCount(Qwen35MoeOffloadGguf.BankLayout layout, int cpuLayers, int splitMode, double gain = 4)
     {
         Q4eCudaEnv.SkipUnlessReady(out string ptx);
         bool saved = CudaTransformerModelStreamSwitch.Get();
@@ -189,7 +193,7 @@ public sealed class CudaQwen35MoeOffloadTests : IDisposable
         CudaMoeExpertStream.TestSplit = experts => splitMode == 1 ? experts : splitMode == 2 ? 1 : experts / 2;
         try
         {
-            string path = Fixture($"iso-{layout}.gguf", () => Qwen35MoeOffloadGguf.Build(bankLayout: layout));
+            string path = Fixture($"iso-{layout}-{gain}.gguf", () => Qwen35MoeOffloadGguf.Build(routerGain: (float)gain, bankLayout: layout));
             var cpu = LoadCpu(path, out var cfg);
             int V = cfg.VocabSize, T = 37;
             var ids = Ids(T, V, seed: 11);
@@ -198,7 +202,7 @@ public sealed class CudaQwen35MoeOffloadTests : IDisposable
             var off = RunCuda(leg, ids, 4, V);
             double pre = 0, dec = 0;
             for (int r = 0; r < off.Count; r++) { double e = RelL2(resident[r], off[r]); if (r < T) pre = Math.Max(pre, e); else dec = Math.Max(dec, e); }
-            _out.WriteLine($"{layout}, CPU layers {cpuLayers}, split mode {splitMode}: prefill rows vs resident relL2 {pre:E3}, decode rows {dec:E3}; streamed {leg.CpuMoeExpertsStreamed}, computed {leg.CpuMoeExpertsComputed}");
+            _out.WriteLine($"{layout}, CPU layers {cpuLayers}, split mode {splitMode}, router gain {gain}: prefill rows vs resident relL2 {pre:E3}, decode rows {dec:E3}; streamed {leg.CpuMoeExpertsStreamed}, computed {leg.CpuMoeExpertsComputed}");
             Assert.True(pre < VsResidentRelL2 && dec < VsResidentRelL2, $"{layout}/{cpuLayers}: prefill {pre:E3}, decode {dec:E3}");
         }
         finally
