@@ -129,6 +129,34 @@ public static class SyntheticGemma4Gguf
     public static byte[] BuildDiffusionGemma(SyntheticGemma4Config? config = null, uint seed = 0xC0FFEEu)
         => Build(config ?? Tiny, diffusion: true, seed);
 
+    [ThreadStatic] private static Func<string, int, int, float[], float[]>? t_matrixTransform;
+    [ThreadStatic] private static bool t_diffusionTensorsAsGemma4;
+
+    /// <summary>
+    /// The DiffusionGemma checkpoint's tensors (same per-layer random stream, the enc_layer_output_scale and self-conditioning tensors included) labelled <c>gemma4</c> with no diffusion
+    /// metadata: the model a backend that only has the autoregressive Gemma 4 forward (CUDA) actually computes for a DiffusionGemma file, so an oracle can run the CPU autoregressive Gemma 4
+    /// forward on exactly those weights. <paramref name="transform"/> merges an adapter as in <see cref="BuildTransformed"/> (null = none).
+    /// </summary>
+    public static byte[] BuildDiffusionTensorsAsGemma4(SyntheticGemma4Config config, uint seed, Func<string, int, int, float[], float[]>? transform = null)
+    {
+        t_diffusionTensorsAsGemma4 = true;
+        t_matrixTransform = transform;
+        try { return Build(config, diffusion: true, seed); }
+        finally { t_diffusionTensorsAsGemma4 = false; t_matrixTransform = null; }
+    }
+
+    /// <summary>
+    /// Builds the fixture with every 2-D weight matrix passed through <paramref name="transform"/> (tensor name, inK, outM, row-major <c>[outM, inK]</c> values) BEFORE it is
+    /// quantized, so a test can merge a LoRA adapter into the F32 weights of an otherwise identical model (use an all-F32 config to keep the merge exact). The random stream is
+    /// unaffected, so the result differs from the plain build only by the transform.
+    /// </summary>
+    public static byte[] BuildTransformed(SyntheticGemma4Config config, bool diffusion, uint seed, Func<string, int, int, float[], float[]> transform)
+    {
+        t_matrixTransform = transform;
+        try { return Build(config, diffusion, seed); }
+        finally { t_matrixTransform = null; }
+    }
+
     /// <summary>Writes the autoregressive <c>gemma4</c> fixture to <paramref name="path"/>.</summary>
     public static string WriteGemma4(string path, SyntheticGemma4Config? config = null, uint seed = 0xC0FFEEu)
     {
@@ -146,7 +174,7 @@ public static class SyntheticGemma4Gguf
     private static byte[] Build(SyntheticGemma4Config cfg, bool diffusion, uint seed)
     {
         cfg.Validate();
-        string arch = diffusion ? "diffusion-gemma" : "gemma4";
+        string arch = diffusion && !t_diffusionTensorsAsGemma4 ? "diffusion-gemma" : "gemma4";
         var w = new GgufWriter();
         var rng = new Xorshift(seed);
 
@@ -214,7 +242,7 @@ public static class SyntheticGemma4Gguf
             w.AddUInt32($"{arch}.attention.shared_kv_layers", (uint)cfg.SharedKvLayers);
 
         // Diffusion-only metadata.
-        if (diffusion)
+        if (diffusion && !t_diffusionTensorsAsGemma4)
         {
             w.AddUInt32("diffusion.canvas_length", (uint)cfg.CanvasLength);
             w.AddBool($"{arch}.attention.causal", false);
@@ -356,6 +384,7 @@ public static class SyntheticGemma4Gguf
         long count = (long)inK * outM;
         var f = new float[count];
         for (long i = 0; i < count; i++) f[i] = rng.NextSigned(scale);
+        if (t_matrixTransform is { } transform) f = transform(name, inK, outM, f);
         byte[] data = QuantizeRowMajor(f, rowLen: inK, rows: outM, qt);
         w.AddTensor(name, new[] { inK, outM }, (uint)qt, data);
     }

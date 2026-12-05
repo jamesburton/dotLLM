@@ -27,6 +27,10 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
     /// <summary>Applies a runtime LoRA adapter (#2108, #2121): routed experts, GDN, attention and the shared expert (<see cref="Qwen3MoeHybridLora"/>); an entry with no hook is refused whole (<see cref="RequireAdapterAcceptable"/>).</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
     private const int Q8_0BlockBytes = QuantFormat.Q8_0BlockBytes;
     private const int Q8_0GroupSize = QuantFormat.LegacyGroupSize;
 

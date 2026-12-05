@@ -74,6 +74,7 @@ internal sealed unsafe class CudaNemotronHSsmStateCache : ISsmState
             throw new ArgumentException(
                 "Destination CudaNemotronHSsmStateCache shape does not match this cache's shape.", nameof(destination));
         }
+        DotLLM.Core.Lora.LoraOwnership.Copy(this, destination);   // the copy carries the adapter that wrote the history (#2143)
 
         if (_numSsmLayers == 0) return;
 
@@ -138,6 +139,7 @@ internal sealed unsafe class CudaNemotronHSsmStateCache : ISsmState
     public void Reset()
     {
         ThrowIfDisposed();
+        DotLLM.Core.Lora.LoraOwnership.Clear(this);   // a reset state has no adapter history (#2143)
         if (_numSsmLayers == 0) return;
         long convBytes = (long)_numSsmLayers * _convStateElements * sizeof(float);
         long stateBytes = (long)_numSsmLayers * _ssmStateElements * sizeof(float);
@@ -160,10 +162,9 @@ internal sealed unsafe class CudaNemotronHSsmStateCache : ISsmState
         if (_disposed) throw new ObjectDisposedException(nameof(CudaNemotronHSsmStateCache));
     }
 
-    ~CudaNemotronHSsmStateCache()
-    {
-        if (_disposed) return;
-        if (_convState != 0) CudaDriverApi.cuMemFree_v2(_convState);
-        if (_ssmState != 0) CudaDriverApi.cuMemFree_v2(_ssmState);
-    }
+
+    // No finalizer (#2143): one would run on the finalizer thread at an arbitrary time, possibly after the owning model destroyed its CUDA
+    // context (which released this memory) and the address was handed to another model's allocation; its cuMemFree would then release
+    // that model's live buffer (found by the CUDA runner: a leaked recurrent checkpoint corrupted the next test's model). An undisposed
+    // instance now holds its memory until its context is destroyed.
 }

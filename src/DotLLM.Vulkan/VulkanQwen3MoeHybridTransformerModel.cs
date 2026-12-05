@@ -1,4 +1,4 @@
-﻿using DotLLM.Core.Diagnostics;
+using DotLLM.Core.Diagnostics;
 using System.Buffers;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
@@ -103,7 +103,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     private readonly VulkanDevice.Buffer? _moeUnitScale;
 
     /// <summary>Which routed-MoE fast paths were RECORDED (test hook: proves a branch was taken, not merely that a kernel exists).</summary>
-    internal enum MoePath { GroupedPrefill, GroupedGateUpNotQ4K, GroupedLegacyDown, GroupedMmqPrefill, MmvqDown, MmvqLegacyDown, FusedDecode, IqMmvqGateUp, IqMmvqDown, GroupedIqGateUp, GroupedIqDown, SharedOverlap, KQuantMmvqGateUp, TokenGroupedGateUp, TokenGroupedDown, TokenGroupedSwiGluQuant }
+    internal enum MoePath { GroupedPrefill, GroupedGateUpNotQ4K, GroupedLegacyDown, GroupedMmqPrefill, MmvqDown, MmvqLegacyDown, FusedDecode, IqMmvqGateUp, IqMmvqDown, GroupedIqGateUp, GroupedIqDown, SharedOverlap, GroupedIqMmq, IndexedMmqDown, GroupedCm1GateUp, KQuantMmvqGateUp, TokenGroupedGateUp, TokenGroupedDown, TokenGroupedSwiGluQuant }
     internal readonly long[] MoePathCounts = new long[Enum.GetValues<MoePath>().Length];
 
     /// <summary>Record-time counters for the 2..8-row fast paths (#876): prove a fast path ran by counting, not by IsSupported.</summary>
@@ -2143,10 +2143,34 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         }
     }
 
+    /// <summary>#2239 V1: how a layer with an IQ gate/up bank and a K-quant down bank is served at prefill (<c>DOTLLM_VK_Q4E_CLASSA_ACT</c> at startup, or <see cref="ClassAModeSetting"/> per call to A/B).</summary>
+    internal enum ClassAActivation
+    {
+        /// <summary>Exactly the pre-#2239 selection: IQ4_XS gate/up on the indexed MMVQ, the Q5_K down on the indexed MMQ (the wave64 32-row Q5_K down kernel never fits the 16-row IQ tile list).</summary>
+        Off,
+        /// <summary>Default: dp4a grouped MMQ on Q8_1 activations (IQ4_XS gate/up + Q4_K/Q5_K down): the cluster these layers ran in before, and the one llama.cpp uses.</summary>
+        Q8,
+        /// <summary>f16 cooperative-matrix grouped kernels (IQ coopmat gate/up + the 16-row K-quant twin down): F32 activations rounded to f16 in the tile load.</summary>
+        F16,
+    }
+
+    internal static ClassAActivation ParseClassA(string? v) => v?.ToLowerInvariant() switch
+    {
+        "off" or "0" => ClassAActivation.Off,
+        "f16" => ClassAActivation.F16,
+        _ => ClassAActivation.Q8,
+    };
+
+    /// <summary>#2239 V1: the class-A prefill activation (<c>DOTLLM_VK_Q4E_CLASSA_ACT</c>). Read ONCE at startup (it is consulted per IQ4_XS layer call); set it per call to A/B.</summary>
+    internal static ClassAActivation ClassAModeSetting { get; set; } = ParseClassA(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_CLASSA_ACT"));
+
+    internal static ClassAActivation ClassAMode() => ClassAModeSetting;
+
     private MoeGroupedMatmulKQuantMmqKernel? GroupedGateUpMmqKernel(QuantizationType qt) => qt switch
     {
         QuantizationType.Q4_K => _kernels.MoeGroupedQ4KMmq,
         QuantizationType.Q5_K => _kernels.MoeGroupedQ5KMmq,
+        QuantizationType.IQ4_XS when ClassAMode() == ClassAActivation.Q8 => _kernels.MoeGroupedIq4XsMmq,
         _ => null,
     };
 
@@ -2157,9 +2181,14 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         _ => null,
     };
 
-    private MoeGroupedMatmulKQuantCoopmatKernel? GroupedDownKernel(QuantizationType qt) => qt switch
+    /// <summary>
+    /// Grouped coopmat K-quant down kernel. <paramref name="sixteenRow"/> asks for the 16-row twin (#2239 V1): a layer whose gate/up kernel is 16-row only
+    /// (IQ / legacy quants) shares its tile list with the down projection, but on wave64 <c>MoeGroupedQ5K</c> is the 32-row <c>m64r2</c> form.
+    /// Only consulted in the <see cref="ClassAActivation.F16"/> mode (the default Q8 mode serves the layer through the MMQ branch); falls back to the default kernel when no twin exists (Q6_K has none).
+    /// </summary>
+    private MoeGroupedMatmulKQuantCoopmatKernel? GroupedDownKernel(QuantizationType qt, bool sixteenRow = false) => qt switch
     {
-        QuantizationType.Q5_K => _kernels.MoeGroupedQ5K,
+        QuantizationType.Q5_K => sixteenRow && ClassAMode() == ClassAActivation.F16 && _kernels.MoeGroupedQ5K16 is not null ? _kernels.MoeGroupedQ5K16 : _kernels.MoeGroupedQ5K,
         QuantizationType.Q6_K => _kernels.MoeGroupedQ6K,
         _ => null,
     };
@@ -2245,7 +2274,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             if (GroupedIqKernel(moeW.W1QuantType) is not { } iqGu || (hidden % iqGu.KGroup) != 0) return false;
             if (GroupedIqKernel(moeW.W2QuantType) is { } iqd) return (interm % iqd.KGroup) == 0;
             if (GroupedLegacyDownKernel(moeW.W2QuantType) is not null) return GroupedDownFits(moeW.W2QuantType, interm);
-            return GroupedDownKernel(moeW.W2QuantType) is { RowTile: 16 } && GroupedDownFits(moeW.W2QuantType, interm);
+            return GroupedDownKernel(moeW.W2QuantType, sixteenRow: true) is { RowTile: 16 } && GroupedDownFits(moeW.W2QuantType, interm);   // #2239: the 16-row Q5_K twin, not the wave64 32-row form
         }
         // Legacy-quant (Q8_0 / Q5_1) gate/up banks (#1015): the same 16-row packed-bank grouped kernel serves them (K = hidden, % 64 == 0).
         if (LegacyGateUpKernel(moeW.W1QuantType) is not null)
@@ -2254,6 +2283,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         if (GroupedIqKernel(moeW.W2QuantType) is { } iqDown) return (interm % iqDown.KGroup) == 0;
         return GroupedDownFits(moeW.W2QuantType, interm);
     }
+
+    /// <summary>
+    /// #2239 V4 (A/B switch): Q4_K gate/up banks on the grouped MMQ path run the int8 cooperative-matrix GEMM instead of dp4a. Off by default;
+    /// <c>DOTLLM_VK_MOE_CM1_GATEUP=1</c> at startup or setting this per call.
+    /// </summary>
+    internal static bool Cm1GateUp { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_CM1_GATEUP") == "1";
 
     private static readonly int GroupedMinTokensDefault =
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_GROUPED_MIN_TOKENS"), out int g) && g > 0 ? g : 16;
@@ -2332,6 +2367,14 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         {
             iqGateUp = varGuQ8;
             legacyDown = q8Wide;
+        }
+        // #2239 V1 (default): an IQ4_XS gate/up bank with a K-quant down rides the dp4a grouped MMQ path on Q8_1 activations like the Q4_K layers.
+        if (iqGateUp is not null && iqDown is null && legacyDown is null && IsIqBankQuant(moeW.W1QuantType)
+            && GroupedGateUpMmqKernel(moeW.W1QuantType) is not null && GroupedDownMmqKernel(moeW.W2QuantType) is not null
+            && _kernels.QuantizeQ8_1RowsActivations is not null && (interm % 256) == 0)
+        {
+            iqGateUp = null;
+            CountMoePath(MoePath.GroupedIqMmq);
         }
         var gateUpMmq = (iqGateUp is null && legacyDown is null && iqDown is null) ? GroupedGateUpMmqKernel(moeW.W1QuantType) : null;
         var downMmq = (gateUpMmq is not null) ? GroupedDownMmqKernel(moeW.W2QuantType) : null;
@@ -2413,10 +2456,24 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                     _moeStageMs["tiles(count,not ms)"] = _moeStageMs.GetValueOrDefault("tiles(count,not ms)") + BitConverter.SingleToUInt32Bits(raw[1]);
                     _moeStageLast = System.Diagnostics.Stopwatch.GetTimestamp();
                 }
+                // #2239 V4: Q4_K gate/up on the int8 cooperative-matrix grouped GEMM (same Q8_1 activations, same tile list) when switched on.
+                var cm1 = Cm1GateUp && moeW.W1QuantType == QuantizationType.Q4_K
+                    ? (mmqTileN == 32 ? _kernels.MoeGroupedQ4KCm1N32 : _kernels.MoeGroupedQ4KCm1N64) : null;
+                if (cm1 is not null && cm1.MTiles(interm) == gateUpMmq.MTiles(interm) && cm1.SupportsK(hidden))
+                {
+                    CountMoePath(MoePath.GroupedCm1GateUp);
+                    cm1.RecordGroupedIndirect(cmdBuf, moeW.W1Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeGroupOffsets,
+                        _state.MoeGateInter, _state.MoeGroupDispatchArgs, 0, m: interm, k: hidden, rows: expandedRows, numExperts: numE);
+                    cm1.RecordGroupedIndirect(cmdBuf, moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeGroupOffsets,
+                        _state.MoeUpInter, _state.MoeGroupDispatchArgs, 0, m: interm, k: hidden, rows: expandedRows, numExperts: numE);
+                }
+                else
+                {
                 gateUpMmq.RecordIndirect(cmdBuf, moeW.W1Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeGroupOffsets,
                     _state.MoeGateInter, _state.MoeGroupDispatchArgs, 0, m: interm, k: hidden, rows: expandedRows, numExperts: numE, tileN: mmqTileN);
                 gateUpMmq.RecordIndirect(cmdBuf, moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeGroupOffsets,
                     _state.MoeUpInter, _state.MoeGroupDispatchArgs, 0, m: interm, k: hidden, rows: expandedRows, numExperts: numE, tileN: mmqTileN);
+                }
             }
             else
             {
@@ -2458,7 +2515,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         {
         var legacyGateUp = iqGateUp is null ? LegacyGateUpKernel(moeW.W1QuantType) : null;   // #1015: Q8_0 gate/up banks
         var gateUpKernel = iqGateUp is null && legacyGateUp is null ? GroupedGateUpKernel(moeW.W1QuantType, sixteenRow: legacyDown is not null || iqDown is not null)! : null;
-        var downKernel = GroupedDownKernel(moeW.W2QuantType);
+        var downKernel = GroupedDownKernel(moeW.W2QuantType, sixteenRow: iqGateUp is not null || legacyGateUp is not null);
         int downMTiles = downKernel?.MTiles(hidden) ?? legacyDown?.MTiles(hidden) ?? iqDown!.MTiles(hidden);
         int gateUpMTiles = iqGateUp?.MTiles(interm) ?? legacyGateUp?.MTiles(interm) ?? gateUpKernel!.MTiles(interm);
         var tileBuild = _kernels.MoeBuildTileList;
@@ -2863,6 +2920,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         }
         else if (useDownMmq)
         {
+            CountMoePath(MoePath.IndexedMmqDown);   // #2239: the uncounted arm S0 found serving class A's down projection
             _kernels.QuantizeQ8_1RowsActivations!.Record(cmdBuf,
                 _state.MoeSiluInter, _state.MoeSiluInterXq, _state.MoeSiluInterXds,
                 n: expandedRows, k: interm);

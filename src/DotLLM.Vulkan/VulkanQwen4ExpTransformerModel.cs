@@ -365,7 +365,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     }
 
     /// <inheritdoc/>
-    public void ResetSequenceState() => _defaultState.Reset();
+    public void ResetSequenceState() { _core.Q4Submit.DrainPipelined(); _defaultState.Reset(); }   // drain first: an aborted pipelined forward may still be writing the state (#2239 V4)
 
     private void EnsureScratch(int seqLen)
     {
@@ -540,6 +540,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                                 Span<int> argMaxOut = default)
     {
         ArgumentNullException.ThrowIfNull(state);
+        // A previous forward that threw mid-recording may have split submissions still in flight: finish them BEFORE state.Reset() / any
+        // buffer is re-created or overwritten, or they would race the new forward's host writes (#2239 V4).
+        _core.Q4Submit.DrainPipelined();
         if (!argMaxOut.IsEmpty && (argMaxOut.Length != tokenIds.Length || !allRows || tokenIds.Length > 32 || EnsureArgMax() is null))
             throw new NotSupportedException("A device greedy argmax covers an all-rows forward of at most 32 rows and needs argmax_rows_f32.spv.");
         if (snapRows == 0 && tokenIds.Length > MaxRowsPerForward && tokenIds.Length == positions.Length)
@@ -621,6 +624,22 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         }
         void Barrier() => KernelSupport.ComputeTransferFullBarrier(cmd);
         long tFwd0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        // #2239 V4: a half-layer boundary submits WITHOUT waiting (pipelined ring, PipelinedSplitDepth in flight) so the GPU does not idle
+        // through fence wait + host recording + submit 80 times per prefill. PipelinedSplitDepth = 0 restores the submit-and-wait split.
+        int halvesPerSubmit = PipelinedSplitDepth > 0 && PipelinedSplitRows > 0 ? Math.Max(1, PipelinedSplitRows / T) : 1;
+        int halvesSinceSplit = 0;
+        void SplitHalf()
+        {
+            if (++halvesSinceSplit < halvesPerSubmit) return;
+            halvesSinceSplit = 0;
+            if (PipelinedSplitDepth > 0)
+            {
+                submit.SplitSubmitPipelined(PipelinedSplitDepth); cmd = submit.CommandBuffer; PipelinedHalfSplits++;
+                SplitFaultHook?.Invoke(PipelinedHalfSplits);
+            }
+            else { End(); Begin(); }
+            _core.Q4Stage("~split_gap");   // profile-only: the boundary's idle time gets its own row instead of landing in the next half's first stage
+        }
 
         // Splitting a long prefill into per-half-layer submissions keeps each under the driver watchdog (the hybrid model does the same);
         // single-token decode runs as one command buffer except at the host PLE step.
@@ -728,7 +747,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _gr.RecordWrite(cmd, _res, st.NormOutput, _gains, T, S, H);
             Barrier();
             _core.Q4Stage("gr_write_x");
-            if (splitHalves) { End(); Begin(); }
+            if (splitHalves) SplitHalf();
 
             // ── MoE ──
             GrRead(_ffnGr[il], _res, T, inject: true);
@@ -738,7 +757,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _gr.RecordWrite(cmd, _res, st.NormOutput, _gains, T, S, H);
             Barrier();
             _core.Q4Stage("gr_write_x");
-            if (splitHalves) { End(); Begin(); }
+            if (splitHalves) SplitHalf();
             if (il == splitAt) { submit.SplitSubmit(); cmd = submit.CommandBuffer; DecodeSplits++; }
 
             if (Trace is { } tr)
@@ -983,7 +1002,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             KernelSupport.ComputeTransferFullBarrier(cmd);
             _core.Q4Stage("gr.down_main");
         }
-        if (fast && inject) _core.Q4RecordMatmul(cmd, w.Inject!, w.InjectQt, _xn, _gains, outputDim: S, inputDim: row, seqLen: tokens,
+        if (fast && inject && !PerturbSkipInject) _core.Q4RecordMatmul(cmd, w.Inject!, w.InjectQt, _xn, _gains, outputDim: S, inputDim: row, seqLen: tokens,
             xqReady: injectQ8 && (xqMulti || (xqReady && GrShareQuant)));
         KernelSupport.ComputeTransferFullBarrier(cmd);
         _core.Q4Stage("gr.down");
@@ -1020,6 +1039,36 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <c>DOTLLM_VK_Q4E_PREFETCH=0</c> turns it off at startup (A/B diagnostic - it never changes a result, only when the table pages become resident).
     /// </summary>
     public static bool NgramPrefetch { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PREFETCH") != "0";
+
+    /// <summary>
+    /// #2239 V4: split submissions a long prefill keeps in flight at a half-layer boundary (0 = the old submit-and-wait split). Default 3;
+    /// <c>DOTLLM_VK_Q4E_SPLIT_DEPTH</c> at startup or setting this per call (A/B). Bit-identical either way: same queue, same barriers.
+    /// </summary>
+    public static int PipelinedSplitDepth { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_SPLIT_DEPTH"), out int sd) && sd >= 0 ? sd : 3;
+
+    /// <summary>
+    /// #2239 V4: with pipelined splits, how many row-halves one submission may carry: a forward of T rows submits every
+    /// <c>max(1, PipelinedSplitRows / T)</c> half layers (0 = every half layer). Bounds the per-submission GPU time (watchdog) by work, not by layer count.
+    /// <c>DOTLLM_VK_Q4E_SPLIT_ROWS</c> at startup or setting this per call (A/B).
+    /// </summary>
+    public static int PipelinedSplitRows { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_SPLIT_ROWS"), out int sr) && sr >= 0 ? sr : 0;
+
+    /// <summary>Perturbation (#2239 V4, timing attribution only - outputs are garbage): skip the 4-row inject GEMM of every gated-residual read.</summary>
+    internal static bool PerturbSkipInject { get; set; }
+
+    /// <summary>Test hook (#2239 V4): called after every pipelined split with the running split count; a test throws from it to abort a forward mid-recording with submissions in flight.</summary>
+    internal static Action<long>? SplitFaultHook { get; set; }
+
+    /// <summary>Test hook (#2239 V4): pipelined split submissions not yet retired.</summary>
+    internal int InFlightSplits => _core.Q4Submit.InFlightSplits;
+
+    /// <summary>Test hook (#2239 V4): times a forward found submissions left in flight by an aborted one and drained them.</summary>
+    internal long OrphanDrains => _core.Q4Submit.OrphanDrains;
+
+    /// <summary>Test hook (#2239 V4): half-layer boundaries recorded as pipelined (no-wait) splits.</summary>
+    public long PipelinedHalfSplits { get; private set; }
 
     private static int SplitHalvesAbove =
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_SPLIT_ABOVE"), out int sa) && sa >= 1 ? sa : 16;

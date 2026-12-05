@@ -21,6 +21,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>Grows the per-forward scratch to <paramref name="seqLen"/> rows; true when buffers were re-created (descriptor caches were dropped).</summary>
     internal bool Q4EnsureCapacity(int seqLen)
     {
+        _submit.DrainPipelined();   // never re-create scratch / reset descriptor pools under submissions an aborted forward left in flight (#2239 V4)
         bool resized;
         try { resized = _state.EnsureCapacity(seqLen); }
         catch (Interop.VulkanException e) when (e.ErrorCode is -2 or -1)   // out of device / host memory (#880)
