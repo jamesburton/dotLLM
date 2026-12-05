@@ -91,4 +91,64 @@ public sealed class VulkanQwen4ExpGrNormInjectKernelTests
             }
         Assert.True(spread > 0.05, $"gains too close to 1 ({spread:G3}): the fixture cannot discriminate a wrong dot");
     }
+
+    /// <summary>
+    /// The Q8_1 twin: xn and gains identical to the plain fused kernel, and xq / xds BIT-IDENTICAL to <see cref="QuantizeQ8_1RowsKernel"/> run on xn
+    /// (the int8 down GEMM's input). Per-stream magnitudes differ, so a block assembled from the wrong lanes changes its scale.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(4, 2048, 5)]
+    [InlineData(4, 2560, 3)]
+    [InlineData(2, 256, 9)]
+    public void Q8Twin_XqXdsBitIdenticalToStandaloneQuantize(int S, int H, int T)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var device = VulkanDevice.Create();
+        Skip.IfNot(Qwen4ExpGrNormInjectKernel.AcceptsQ8(device, S, H), "Q8_1 twin needs a subgroup of >= 32 lanes.");
+        using var plain = Qwen4ExpGrNormInjectKernel.TryCreate(device, spvDir) ?? throw new Xunit.Sdk.XunitException("plain spv missing.");
+        using var q8 = Qwen4ExpGrNormInjectKernel.TryCreate(device, spvDir, q8: true) ?? throw new Xunit.Sdk.XunitException("qwen4exp_gr_norm_inject_q8_f32.spv missing.");
+        using var quant = QuantizeQ8_1RowsKernel.TryCreate(device, spvDir) ?? throw new Xunit.Sdk.XunitException("quantize_q8_1_rows.spv missing.");
+        int row = S * H;
+        var rng = new Random(0x2239 * 3 + S + H + T);
+        var x = new float[T * row];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)((rng.NextDouble() * 2 - 1) * (0.2 + 1.7 * ((i / H) % S)) * (i % 97 == 0 ? 9 : 1));
+        var gamma = new float[row];
+        for (int e = 0; e < row; e++) gamma[e] = 0.5f + (float)rng.NextDouble();
+        var inj = new byte[S * (row / 32) * 34];
+        for (int b = 0; b < inj.Length / 34; b++)
+        {
+            BitConverter.TryWriteBytes(inj.AsSpan(b * 34, 2), (Half)(0.05 / Math.Sqrt(row) * (1 + b % 3)));
+            for (int j = 0; j < 32; j++) inj[b * 34 + 2 + j] = (byte)(sbyte)rng.Next(-127, 128);
+        }
+        using var xB = device.Allocate((long)x.Length * 4);
+        using var gB = device.Allocate((long)row * 4);
+        using var iB = device.Allocate(inj.Length);
+        using var xn1 = device.Allocate((long)x.Length * 4);
+        using var xn2 = device.Allocate((long)x.Length * 4);
+        using var g1 = device.Allocate((long)T * S * 4);
+        using var g2 = device.Allocate((long)T * S * 4);
+        using var xqF = device.Allocate(QuantizeQ8_1RowsKernel.PackedBytes(T, row));
+        using var xdsF = device.Allocate(QuantizeQ8_1RowsKernel.ScaleBytes(T, row));
+        using var xqR = device.Allocate(QuantizeQ8_1RowsKernel.PackedBytes(T, row));
+        using var xdsR = device.Allocate(QuantizeQ8_1RowsKernel.ScaleBytes(T, row));
+        device.Upload(x, xB); device.Upload(gamma, gB); device.Upload(inj, iB);
+        plain.Launch(xB, gB, xn1, iB, g1, T, S, H, 1e-6f);
+        q8.LaunchQ8(xB, gB, xn2, iB, g2, xqF, xdsF, T, S, H, 1e-6f);
+        using (var ctx = device.CreateSubmitContext())
+        {
+            ctx.Begin();
+            quant.Record(ctx.CommandBuffer, xn1, xqR, xdsR, T, row);
+            ctx.SubmitAndWait();
+        }
+        static uint[] U(VulkanDevice d, VulkanDevice.Buffer b, long n) { var f = new float[n]; d.Download(b, f); return f.Select(BitConverter.SingleToUInt32Bits).ToArray(); }
+        uint[] a1 = U(device, xn1, x.Length), a2 = U(device, xn2, x.Length);
+        for (int i = 0; i < a1.Length; i++) Assert.True(a1[i] == a2[i], $"xn[{i}] differs between the plain and Q8_1 twin");
+        uint[] ga = U(device, g1, T * S), gb = U(device, g2, T * S);
+        for (int i = 0; i < ga.Length; i++) Assert.True(ga[i] == gb[i], $"gain[{i}] differs between the plain and Q8_1 twin");
+        uint[] qa = U(device, xqR, (long)T * row / 4), qb = U(device, xqF, (long)T * row / 4);
+        for (int i = 0; i < qa.Length; i++) Assert.True(qa[i] == qb[i], $"xq[{i}] (S={S} H={H}): standalone 0x{qa[i]:X8} fused 0x{qb[i]:X8}");
+        uint[] da = U(device, xdsR, (long)T * row / 16), db = U(device, xdsF, (long)T * row / 16);
+        for (int i = 0; i < da.Length; i++) Assert.True(da[i] == db[i], $"xds[{i}] (S={S} H={H}): standalone {BitConverter.UInt32BitsToSingle(da[i]):G9} fused {BitConverter.UInt32BitsToSingle(db[i]):G9}");
+        Assert.Contains(qa, w => w != 0u);
+    }
 }

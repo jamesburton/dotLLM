@@ -849,6 +849,7 @@ void Exec(string line, StringBuilder o)
             var cnt = Enumerable.Range(0, ne).Select(e => (int)(offs[e + 1] - offs[e])).ToArray();
             File.WriteAllText(a[2], string.Join(" ", cnt));
             o.AppendLine($"dumpcounts rows={rows}: total {cnt.Sum()} max {cnt.Max()} zero {cnt.Count(c => c == 0)} -> {a[2]}");
+            o.AppendLine($"   MoeTileSplitLayers={core.GetType().GetProperty("MoeTileSplitLayers", bfi)!.GetValue(core)} GrNormInjectReads={typeof(VulkanQwen4ExpTransformerModel).GetProperty("GrNormInjectReads", bfi)!.GetValue(model)}");
             break;
         }
         case "census":

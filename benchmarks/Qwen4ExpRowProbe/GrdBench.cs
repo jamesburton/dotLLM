@@ -43,6 +43,11 @@ internal static class GrdBench
         using var xq = device.AllocateDeviceLocal(QuantizeQ8_1RowsKernel.PackedBytes(rows, K));
         using var xds = device.AllocateDeviceLocal(QuantizeQ8_1RowsKernel.ScaleBytes(rows, K));
 
+        // cold-activation arms: rotate over 6 activation buffers (96 MB of F32 rows, > the 32 MB MALL), like a forward that wrote other data in between
+        var xs = Enumerable.Range(0, 6).Select(_ => { var b = device.AllocateDeviceLocal(n * 4); device.Upload(xHost, b); return b; }).ToArray();
+        var xqs = Enumerable.Range(0, 6).Select(_ => device.AllocateDeviceLocal(QuantizeQ8_1RowsKernel.PackedBytes(rows, K))).ToArray();
+        var xdss = Enumerable.Range(0, 6).Select(_ => device.AllocateDeviceLocal(QuantizeQ8_1RowsKernel.ScaleBytes(rows, K))).ToArray();
+        int rot = 0;
         using var cm = MatMulQ8_0GemmCoopmatKernel.Create(device, spv);
         using var cmInj = MatMulQ8_0GemmCoopmatKernel.Create(device, spv);
         using var quant = QuantizeQ8_1RowsKernel.TryCreate(device, spv);
@@ -67,6 +72,11 @@ internal static class GrdBench
         if (quant is not null)
         {
             arms.Add(("quantize q8_1", c => quant.Record(c, x, xq, xds, rows, K)));
+            using (var qc = device.CreateSubmitContext()) { qc.Begin(); for (int i = 0; i < 6; i++) quant.Record(qc.CommandBuffer, xs[i], xqs[i], xdss[i], rows, K); qc.SubmitAndWait(); }
+            arms.Add(("COLD coopmat down 256", c => { cm.Record(c, w, xs[rot % 6], y, lowRank, K, rows); rot++; }));
+            if (cm1 is not null) arms.Add(("COLD cm1 256 (pre-quantized)", c => { cm1.Record(c, w, xqs[rot % 6], xdss[rot % 6], y, lowRank, K, rows); rot++; }));
+            if (mmq is not null) arms.Add(("COLD mmq 256 (pre-quantized)", c => { mmq.Record(c, w, xqs[rot % 6], xdss[rot % 6], y, lowRank, K, rows); rot++; }));
+            arms.Add(("COLD norm+inject fused", c => { fused!.Record(c, xs[rot % 6], gamma, xn, wInj, yInj, rows, S, H, 1e-6f); rot++; }));
             if (mmq is not null)
             {
                 arms.Add(("mmq 256 (pre-quantized)", c => mmq.Record(c, w, xq, xds, y, lowRank, K, rows)));

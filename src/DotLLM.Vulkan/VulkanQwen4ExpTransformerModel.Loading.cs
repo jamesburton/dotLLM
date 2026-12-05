@@ -378,6 +378,11 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
             }
             model._groupRmsOop = GroupRmsNormOopF32Kernel.Create(device, spvDir);
             if (Qwen4ExpGrNormInjectKernel.Accepts(model._streams, model._hidden)) model._grNormInject = Qwen4ExpGrNormInjectKernel.TryCreate(device, spvDir);   // #2239 prefill-B
+            if (Qwen4ExpGrNormInjectKernel.AcceptsQ8(device, model._streams, model._hidden) && MatMulMmqCm1Kernel.TryCreate(device, spvDir, QuantizationType.Q8_0) is { } grCm1)
+            {
+                model._grDownCm1 = grCm1;   // #2239 prefill-B: gated-residual down projection on the int8 coopmat GEMM over Q8_1 rows written by the norm
+                model._grNormInjectQ8 = Qwen4ExpGrNormInjectKernel.TryCreate(device, spvDir, q8: true);
+            }
             try
             {
                 model.EnsureScratch(plannedRows);   // the model's own (small) scratch too, so no forward up to plannedRows allocates anything
