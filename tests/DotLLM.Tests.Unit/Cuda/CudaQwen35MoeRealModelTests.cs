@@ -105,11 +105,11 @@ public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
         int T = 512;
         var ids = Enumerable.Range(0, T).Select(i => 1000 + 37 * i % 20000).ToArray();
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        using (cuda.Forward(ids, Enumerable.Range(0, T).ToArray(), -1, kv)) { }
+        using (cuda.Forward(ids, Enumerable.Range(0, T).ToArray(), -1, kv, lastTokenLogitsOnly: true)) { }   // as the CLI / server prefill: all-row logits for 512 tokens at a 248k vocabulary are 508 MiB, which the plan does not reserve
         double prefillMs = sw.Elapsed.TotalMilliseconds;
         long afterPrefill = FreeBytes();
         sw.Restart();
-        for (int s = 0; s < 8; s++) using (cuda.Forward([500 + s], [T + s], -1, kv)) { }
+        for (int s = 0; s < 8; s++) using (cuda.Forward([500 + s], [T + s], -1, kv, lastTokenLogitsOnly: true)) { }
         double decodeMs = sw.Elapsed.TotalMilliseconds / 8;
         long afterDecode = FreeBytes();
         output.WriteLine($"free MiB: after load {freeAfter >> 20}, after KV {afterKv >> 20}, after 512-token prefill {afterPrefill >> 20} ({prefillMs:F0} ms), after decode {afterDecode >> 20} ({decodeMs:F1} ms/token); " +
