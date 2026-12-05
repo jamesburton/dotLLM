@@ -943,11 +943,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _ple.GatherEmbeddings(tokenIds, pleState, emb.AsSpan(0, embLen));
             long g1 = System.Diagnostics.Stopwatch.GetTimestamp();
             _device.Upload(emb.AsSpan(0, embLen), pg.Emb);
+            long g2 = System.Diagnostics.Stopwatch.GetTimestamp();
+            double gf = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            _core.Q4AddStageMs("host.ple_gather", (g1 - g0) * gf);   // profile-only rows (no-op when the stage profile is off)
+            _core.Q4AddStageMs("host.ple_emb_upload", (g2 - g1) * gf);
             if (_traceActive is { } tr)
             {
-                double f = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                tr.Note("ple.gather", (g1 - g0) * f);
-                tr.Note("ple.emb_upload", (System.Diagnostics.Stopwatch.GetTimestamp() - g1) * f);
+                tr.Note("ple.gather", (g1 - g0) * gf);
+                tr.Note("ple.emb_upload", (g2 - g1) * gf);
             }
         }
         finally { System.Buffers.ArrayPool<float>.Shared.Return(emb); }
@@ -1133,6 +1136,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _disposed = true;
         _mtp?.Dispose();
         _ple?.Prefetcher?.Dispose();
+        _ple?.Dispose();   // the branch's private PLE host pool (#2239)
         _pleGpu?.Dispose();
         _splitTrace?.Dispose();
         _defaultState.Dispose();
