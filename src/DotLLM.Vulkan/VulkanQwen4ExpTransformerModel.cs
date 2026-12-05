@@ -40,6 +40,12 @@ public sealed class VulkanQwen4ExpSequenceState : IGdnState
     /// <summary>Tokens consumed so far (the next position).</summary>
     public int Length { get; internal set; }
 
+    /// <summary>
+    /// #2239 V3b: verify row whose recorded GDN/conv snapshot still has to be copied into the live state (-1 = none). A lazy restore is recorded at the
+    /// head of the next forward's first command buffer instead of a submission of its own; <see cref="Reset"/> discards it.
+    /// </summary>
+    internal int PendingRestoreRow { get; set; } = -1;
+
     internal VulkanQwen4ExpSequenceState(VulkanGdnStateCache gdn, Func<VulkanNemotronHKvCache> kvFactory, Qwen4ExpPleState? ple,
         Func<VulkanQwen4ExpIndexerState> indexerFactory)
     {
@@ -49,6 +55,7 @@ public sealed class VulkanQwen4ExpSequenceState : IGdnState
     /// <inheritdoc/>
     public void Reset()
     {
+        PendingRestoreRow = -1;
         Gdn.Reset();
         _kv?.Rollback(0);
         Ple?.Reset();
@@ -127,22 +134,24 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     private readonly nint _embPtr;
     private readonly QuantizationType _embQt;
     private readonly long _embRowBytes;
-    private VulkanDevice.Buffer? _embStage;
+    private VulkanDevice.Buffer? _embStage, _embStageAbsorb;
     private readonly List<VulkanDevice.Buffer> _retiredStages = [];
 
     /// <summary>
     /// Token embedding for a batch: rows dequantised from the mmap'd table on the host (no device-resident F32 table, #819), written to a host-visible
     /// stage and copied into <c>HiddenState</c> inside the command buffer. One call per submission: the stage is rewritten by the next call.
     /// </summary>
-    private void RecordEmbedding(nint cmd, ReadOnlySpan<int> tokenIds)
+    private void RecordEmbedding(nint cmd, ReadOnlySpan<int> tokenIds, bool absorbStage = false)
     {
         if (!_hostEmbedding) { _core.Q4RecordEmbedding(cmd, tokenIds); return; }
         int T = tokenIds.Length, H = _hidden;
         long bytes = (long)T * H * 4;
-        if (_embStage is null || _embStage.Size < bytes)
+        // #2239 V3b: an MTP absorb recorded into the SAME submission as the forward it follows needs its own stage (the forward's copy may not have run yet).
+        ref VulkanDevice.Buffer? stage = ref absorbStage ? ref _embStageAbsorb : ref _embStage;
+        if (stage is null || stage.Size < bytes)
         {
-            if (_embStage is not null) _retiredStages.Add(_embStage);   // a recorded-but-unsubmitted copy may still name it
-            _embStage = _device.Allocate(Math.Max(bytes, 1L << 20));
+            if (stage is not null) _retiredStages.Add(stage);   // a recorded-but-unsubmitted copy may still name it
+            stage = _device.Allocate(Math.Max(bytes, 1L << 20));
         }
         float[] host = System.Buffers.ArrayPool<float>.Shared.Rent(T * H);
         try
@@ -153,10 +162,10 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                 if ((uint)id >= (uint)_vocab) throw new ArgumentOutOfRangeException(nameof(tokenIds), $"Token id {id} is out of range");
                 Dequantize.ToFloat32(_embPtr + (nint)(id * _embRowBytes), H, _embQt, host.AsSpan(t * H, H));
             }
-            _device.Upload(host.AsSpan(0, T * H), _embStage);
+            _device.Upload(host.AsSpan(0, T * H), stage);
         }
         finally { System.Buffers.ArrayPool<float>.Shared.Return(host); }
-        VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, _embStage, _core.Q4State.HiddenState, 0, 0, (ulong)bytes);
+        VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, stage, _core.Q4State.HiddenState, 0, 0, (ulong)bytes);
     }
 
     // Own scratch (the block input / output and every MoE / GDN / attention scratch buffer is the core's).
@@ -214,6 +223,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     /// <summary>Test hook (#849): how many times each routed-MoE fast path was recorded (see <c>MoePath</c>).</summary>
     internal long MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath p) => _core.MoePathCounts[(int)p];
+
+    /// <summary>Diagnostic (#2239): top-k ids captured per MoE layer while <c>VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug</c> = 1.</summary>
+    internal int[] TakeRouteCapture() => _core.Q4TakeRouteCapture(_moe.Length);
 
     /// <summary>Test hook (#876): how many times each 2..8-row fast path was recorded.</summary>
     internal long SmallRowPathCount(VulkanQwen3MoeHybridTransformerModel.SmallRowPath p) => _core.SmallRowPathCounts[(int)p];
@@ -556,12 +568,15 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     }
 
     private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, VulkanQwen4ExpSequenceState state,
-                                IKvCache? kvCache, bool lastTokenLogitsOnly, VulkanQwen4ExpMtpState? mtp = null, int snapRows = 0, bool allRows = false)
+                                IKvCache? kvCache, bool lastTokenLogitsOnly, VulkanQwen4ExpMtpState? mtp = null, int snapRows = 0, bool allRows = false,
+                                Span<int> argMaxOut = default)
     {
         ArgumentNullException.ThrowIfNull(state);
         // A previous forward that threw mid-recording may have split submissions still in flight: finish them BEFORE state.Reset() / any
         // buffer is re-created or overwritten, or they would race the new forward's host writes (#2239 V4).
         _core.Q4Submit.DrainPipelined();
+        if (!argMaxOut.IsEmpty && (argMaxOut.Length != tokenIds.Length || !allRows || tokenIds.Length > 32 || EnsureArgMax() is null))
+            throw new NotSupportedException("A device greedy argmax covers an all-rows forward of at most 32 rows and needs argmax_rows_f32.spv.");
         if (snapRows == 0 && tokenIds.Length > MaxRowsPerForward && tokenIds.Length == positions.Length)
             return ForwardChunked(tokenIds, positions, deviceId, state, kvCache, lastTokenLogitsOnly, allRows, MaxRowsPerForward, mtp);
         if (snapRows > 0 && !ReferenceEquals(state, _defaultState))
@@ -599,7 +614,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
         bool resized = _core.Q4EnsureCapacity(T);
         EnsureScratch(T);
-        if (resized) { _gr.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _groupRmsOop?.InvalidateDescriptorCache(); _grNormInject?.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
+        if (resized) { _gr.InvalidateDescriptorCache(); _argMax?.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _groupRmsOop?.InvalidateDescriptorCache(); _grNormInject?.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
         _core.Q4UploadPositions(positions);
         if (!VulkanQwen4ExpQsa.Enabled && state.Length + T > _qsa.DenseLimit)
             throw new NotSupportedException("The QSA indexer is disabled (DOTLLM_VK_QWEN4EXP_QSA=0): attention is dense and only exact up to " +
@@ -634,9 +649,13 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         void End()
         {
             KernelSupport.ComputeToHostBarrier(cmd);
+            long tw = System.Diagnostics.Stopwatch.GetTimestamp();
             submit.SubmitAndWait();
+            _fwdWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tw;
+            _fwdSubmits++;
         }
         void Barrier() => KernelSupport.ComputeTransferFullBarrier(cmd);
+        long tFwd0 = System.Diagnostics.Stopwatch.GetTimestamp();
         // #2239 V4: a half-layer boundary submits WITHOUT waiting (pipelined ring, PipelinedSplitDepth in flight) so the GPU does not idle
         // through fence wait + host recording + submit 80 times per prefill. PipelinedSplitDepth = 0 restores the submit-and-wait split.
         int halvesPerSubmit = PipelinedSplitDepth > 0 && PipelinedSplitRows > 0 ? Math.Max(1, PipelinedSplitRows / T) : 1;
@@ -668,6 +687,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
         _core.Q4DecodeMr = DecodeMoeMr;
         Begin();
+        if (state.PendingRestoreRow >= 0) RecordPendingRestore(cmd, state);   // #2239 V3b: the previous round's rollback, in this submission
         if (_tier is { } tier)
         {
             if (T != 1) throw new NotSupportedException("Tiered routed experts support single-row forwards only (MTP verify / batched rows need the resident bank).");
@@ -710,7 +730,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                     long pt2 = System.Diagnostics.Stopwatch.GetTimestamp();
                     _device.Upload(hostR.AsSpan(0, n), pg.ResidualIn);
                     long pt3 = System.Diagnostics.Stopwatch.GetTimestamp();
-                    double f = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    double f = 1000.0 / System.Diagnostics.Stopwatch.Frequency; _fwdPleTicks += pt3 - pt0;
                     _core.Q4AddStageMs("host.ple_download", (pt1 - pt0) * f);
                     _core.Q4AddStageMs("host.ple_apply", (pt2 - pt1) * f);
                     _core.Q4AddStageMs("host.ple_upload", (pt3 - pt2) * f);
@@ -739,7 +759,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                     long pt2 = System.Diagnostics.Stopwatch.GetTimestamp();
                     _device.Upload(host.AsSpan(0, n), _res);
                     long pt3 = System.Diagnostics.Stopwatch.GetTimestamp();
-                    double f = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    double f = 1000.0 / System.Diagnostics.Stopwatch.Frequency; _fwdPleTicks += pt3 - pt0;
                     _core.Q4AddStageMs("host.ple_download", (pt1 - pt0) * f);
                     _core.Q4AddStageMs("host.ple_apply", (pt2 - pt1) * f);
                     _core.Q4AddStageMs("host.ple_upload", (pt3 - pt2) * f);
@@ -794,11 +814,22 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _core.Q4RecordMatmul(cmd, w0.OutputWeight, w0.OutputDeviceQuantType, st.NormOutput, st.Logits,
                 outputDim: w0.OutputOutputDim, inputDim: w0.OutputInputDim, seqLen: 1);
             _core.Q4Stage("lm_head");
+            bool argMax1 = !argMaxOut.IsEmpty;   // a 1-row verify (k = 0 calibration round, or k clamped to 0 at the end of the context)
+            if (argMax1)
+            {
+                KernelSupport.ComputeToComputeBarrier(cmd);
+                _argMax!.Record(cmd, st.Logits, _argIds!, 1, _vocab, _vocab);
+            }
+            int folded1 = mtp is not null && CanFoldAbsorb(T) ? RecordFoldedAbsorb(cmd, mtp, tokenIds, positions[0]) : -1;
             End();
             state.Length += T;
-            var one = UnmanagedTensor.Allocate(new TensorShape(1, _vocab), DType.Float32, deviceId: -1);
-            _device.Download(st.Logits, new Span<float>((void*)one.DataPointer, _vocab));
-            return FinishForward(one, tokenIds, positions, state, mtp, recorded);
+            var one = UnmanagedTensor.Allocate(argMax1 ? new TensorShape(1, 1) : new TensorShape(1, _vocab), DType.Float32, deviceId: -1);
+            long td1 = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (argMax1) DownloadIds(argMaxOut);
+            else _device.Download(st.Logits, new Span<float>((void*)one.DataPointer, _vocab));
+            _fwdDownloadTicks += System.Diagnostics.Stopwatch.GetTimestamp() - td1;
+            _fwdTotalTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tFwd0; _fwdCount++;
+            return FinishForward(one, tokenIds, positions, state, mtp, recorded, folded1);
         }
 
         // All rows: head mixer over all T rows, then the LM head in chunks so the device logits scratch stays small
@@ -807,7 +838,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _core.Q4Stage("head_gr");
         const int Chunk = 32;
         EnsureHeadChunk(Chunk);
-        var result = UnmanagedTensor.Allocate(new TensorShape(T, _vocab), DType.Float32, deviceId: -1);
+        bool argMax = !argMaxOut.IsEmpty;
+        var result = UnmanagedTensor.Allocate(argMax ? new TensorShape(1, 1) : new TensorShape(T, _vocab), DType.Float32, deviceId: -1);
+        int folded = -1;
         try
         {
             for (int c0 = 0; c0 < T; c0 += Chunk)
@@ -819,23 +852,52 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                 _core.Q4RecordMatmul(cmd, w0.OutputWeight, w0.OutputDeviceQuantType, _headIn!, _headLogits!,
                     outputDim: w0.OutputOutputDim, inputDim: w0.OutputInputDim, seqLen: n);
                 _core.Q4Stage("lm_head");
+                if (argMax)
+                {
+                    KernelSupport.ComputeToComputeBarrier(cmd);
+                    _argMax!.Record(cmd, _headLogits!, _argIds!, n, _vocab, _vocab);
+                }
+                if (T <= Chunk && mtp is not null && CanFoldAbsorb(T)) folded = RecordFoldedAbsorb(cmd, mtp, tokenIds, positions[0]);
                 End();
-                _device.Download(_headLogits!, new Span<float>((void*)(result.DataPointer + (nint)((long)c0 * _vocab * 4)), n * _vocab));
+                long td = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (argMax) DownloadIds(argMaxOut);
+                else _device.Download(_headLogits!, new Span<float>((void*)(result.DataPointer + (nint)((long)c0 * _vocab * 4)), n * _vocab));
+                _fwdDownloadTicks += System.Diagnostics.Stopwatch.GetTimestamp() - td;
             }
         }
         catch { result.Dispose(); throw; }
+        _fwdTotalTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tFwd0; _fwdCount++;
         state.Length += T;
-        return FinishForward(result, tokenIds, positions, state, mtp, recorded);
+        return FinishForward(result, tokenIds, positions, state, mtp, recorded, folded);
     }
+
+    private long _fwdWaitTicks, _fwdDownloadTicks, _fwdTotalTicks, _fwdCount, _fwdSubmits, _fwdPleTicks;
+
+    /// <summary>Diagnostic: cumulative wall ms of the host PLE step (download, apply, upload) inside forwards; reset with <see cref="ResetForwardSplit"/>.</summary>
+    public double ForwardPleMs => _fwdPleTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+    /// <summary>
+    /// Diagnostic (#2239 V3b): cumulative wall split of <c>ForwardCore</c> (to the end of the logits download, before any separate MTP absorb): total, time
+    /// blocked in submit + fence waits, logits download, forwards, submissions. Recording + host work = total - wait - download. Reset with <see cref="ResetForwardSplit"/>.
+    /// </summary>
+    public (double TotalMs, double WaitMs, double DownloadMs, long Forwards, long Submits) ForwardSplit
+    {
+        get { double f = 1000.0 / System.Diagnostics.Stopwatch.Frequency; return (_fwdTotalTicks * f, _fwdWaitTicks * f, _fwdDownloadTicks * f, _fwdCount, _fwdSubmits); }
+    }
+
+    /// <summary>Zeroes <see cref="ForwardSplit"/>.</summary>
+    public void ResetForwardSplit() { _fwdWaitTicks = _fwdDownloadTicks = _fwdTotalTicks = _fwdCount = _fwdSubmits = _fwdPleTicks = 0; }
 
     /// <summary>Common tail of a forward: closes the row recording and, when an MTP state rides along, feeds the batch to the head.</summary>
     private ITensor FinishForward(ITensor logits, ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, VulkanQwen4ExpSequenceState state,
-                                  VulkanQwen4ExpMtpState? mtp, int recorded)
+                                  VulkanQwen4ExpMtpState? mtp, int recorded, int foldedCells = -1)
     {
         _qsa.Begin(null);
         if (state.Ple is { } ps) ps.RecordRowCount = 0;
         if (recorded > 0) { _snapBase = positions[0]; _snapRowsRecorded = recorded; _snapValid = true; }
-        if (mtp is not null)
+        if (mtp is not null && foldedCells >= 0)
+            FinishFoldedAbsorb(mtp, tokenIds.Length, positions[0], foldedCells);   // recorded into the forward's own submission
+        else if (mtp is not null)
         {
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             try { AbsorbBatch(mtp, tokenIds, positions[0]); }
@@ -927,6 +989,15 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _core.Q4Stage("ple_proj");
     }
 
+    /// <summary>#2239: the gated-residual down and inject GEMVs share one Q8_1 quantize of xn (bit-identical). <c>DOTLLM_VK_Q4E_GR_SHAREQ=0</c> restores the per-GEMV quantize.</summary>
+    internal static bool GrShareQuant { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_GR_SHAREQ") != "0";
+
+    /// <summary>Test hook (#2239): gated-residual reads whose down and inject GEMVs shared one quantize.</summary>
+    internal long GrSharedQuantReads { get; private set; }
+
+    /// <summary>Diagnostic (#2239): split the gated-residual down stage into quantize / down / inject stage rows (adds a barrier; timing attribution only).</summary>
+    internal static bool GrSplitStages { get; set; }
+
     /// <summary>GR read: group-RMS(src) -> low-rank mix -> block input written to <paramref name="dst"/>; inject gains when requested.</summary>
     private void RecordGrRead(nint cmd, VulkanQwen4ExpGrWeights w, VulkanDevice.Buffer src, VulkanDevice.Buffer dst, int tokens, bool inject)
     {
@@ -965,9 +1036,26 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // fast path + inject: quantize xn once, then record the down GEMV and the (latency-bound, 4-row) inject GEMV with no barrier between them
         bool q8 = fast && tokens == 1 && w.DownQt == QuantizationType.Q8_0 && w.UpQt == QuantizationType.Q8_0;
         bool xqReady = q8 && _core.Q4PrepareQ8Row(cmd, _xn, row);
+        // #2239: 2..8 rows quantize xn ONCE for both the down and the inject GEMV (each used to quantize the same rows again behind
+        // two extra barriers); 1 row: the inject reuses the row the down's wide GEMV reads. Same Q8_1 bytes and kernels, so bit-identical.
+        bool injectQ8 = fast && inject && w.InjectQt == QuantizationType.Q8_0;
+        // Disjoint from normInject: the shared quantize serves 2..8 rows (SmallRowQ8), the fused norm+inject >= GrNormInjectMinRows (17); !normInject
+        // keeps them disjoint even if DOTLLM_VK_Q4E_GR_NORM_INJECT_MIN is lowered into the small-row range. 9..16 rows take neither.
+        bool xqMulti = !q8 && fast && GrShareQuant && !normInject && tokens >= 2 && w.DownQt == QuantizationType.Q8_0 && (!inject || injectQ8)
+            && _core.Q4PrepareQ8Rows(cmd, _xn, row, tokens);
+        if (xqMulti || (injectQ8 && xqReady && GrShareQuant)) GrSharedQuantReads++;
+        if (GrSplitStages && (xqReady || xqMulti)) _core.Q4Stage("gr.down_quant");   // diagnostics only (#2239): attribute the quantize phase
         if (!(xqReady && _core.Q4RecordQ8Wide(cmd, kSplit: true, w.Down, _low, _lowRank, row)))
-            _core.Q4RecordMatmul(cmd, w.Down, w.DownQt, _xn, _low, outputDim: _lowRank, inputDim: row, seqLen: tokens, xqReady: xqReady);
-        if (fast && inject && !PerturbSkipInject && !normInject) _core.Q4RecordMatmul(cmd, w.Inject!, w.InjectQt, _xn, _gains, outputDim: S, inputDim: row, seqLen: tokens);
+            _core.Q4RecordMatmul(cmd, w.Down, w.DownQt, _xn, _low, outputDim: _lowRank, inputDim: row, seqLen: tokens, xqReady: xqReady || xqMulti);
+        if (GrSplitStages && fast && inject && !normInject)
+        {
+            // diagnostics only (#2239): the inject GEMV behind its own barrier, so the stage profile separates it from the down GEMV
+            KernelSupport.ComputeTransferFullBarrier(cmd);
+            _core.Q4Stage("gr.down_main");
+        }
+        // Inject GEMV: skipped when the fused norm already applied it (>= GrNormInjectMinRows, prefill-B); otherwise it reads the shared Q8_1 rows when xqMulti / xqReady quantized them.
+        if (fast && inject && !PerturbSkipInject && !normInject) _core.Q4RecordMatmul(cmd, w.Inject!, w.InjectQt, _xn, _gains, outputDim: S, inputDim: row, seqLen: tokens,
+            xqReady: injectQ8 && (xqMulti || (xqReady && GrShareQuant)));
         KernelSupport.ComputeTransferFullBarrier(cmd);
         _core.Q4Stage("gr.down");
         _gr.RecordActivateLowRank(cmd, _low, tokens * _lowRank, S);
@@ -1073,6 +1161,33 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     private VulkanDevice.Buffer? _headIn, _headLogits;
 
+    private ArgMaxRowsF32Kernel? _argMax;
+    private VulkanDevice.Buffer? _argIds;
+    private bool _argMaxProbed;
+
+    /// <summary>The device argmax kernel and its 32-slot host-readback id buffer, created on first use; null when the SPIR-V is missing.</summary>
+    private ArgMaxRowsF32Kernel? EnsureArgMax()
+    {
+        if (!_argMaxProbed)
+        {
+            _argMaxProbed = true;
+            _argMax = _spvDir is null ? null : ArgMaxRowsF32Kernel.TryCreate(_device, _spvDir);
+            if (_argMax is not null) _argIds = _device.AllocateHostReadback(32 * sizeof(uint));
+        }
+        return _argMax;
+    }
+
+    /// <summary>Copies the first <c>ids.Length</c> device argmax results to <paramref name="ids"/>.</summary>
+    private void DownloadIds(Span<int> ids)
+    {
+        Span<float> raw = stackalloc float[ids.Length];
+        _device.Download(_argIds!, raw);
+        System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(raw).CopyTo(ids);
+    }
+
+    /// <summary>Test hook: device argmax dispatches.</summary>
+    internal long DeviceArgMaxDispatches => _argMax?.RecordCount ?? 0;
+
     private void EnsureHeadChunk(int rows)
     {
         if (_headIn is not null) return;
@@ -1109,6 +1224,10 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _core.Q4AttentionHook = null;
         _qsa.Dispose();
         _embStage?.Dispose();
+        _embStageAbsorb?.Dispose();
+        _argMax?.Dispose();
+        _argIds?.Dispose();
+        foreach (var d in _draftLm.Values) d.W.Dispose();
         foreach (var b in _retiredStages) b.Dispose();
         _core.Dispose();
         foreach (nint p in _owned) NativeMemory.AlignedFree((void*)p);
