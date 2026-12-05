@@ -13,12 +13,25 @@ namespace DotLLM.Tests.Unit.Models.Qwen4Exp;
 /// one model load, so every arm sees the same weights, kernels and per-process speed state. Arms: F32 (the pre-P1 default, control), F16 (the default since
 /// P1), F16 with one gather KV split (a pure summation-order change: the noise band the F16-vs-F32 delta must be compared with, #898) and Q8_0.
 /// Datasets: wiki-c256 (8 x 256, 32-row forwards), the 8K chunk in 128-row forwards (QSA selects past 2051 tokens) and the same chunk in 512-row
-/// forwards (the pp512 geometry). Heavy: a 35 GB model, ~1 h for every arm; <c>DOTLLM_Q4E_KV_ARMS</c> (comma list of f32, f16, f16s1, q8_0) and
+/// forwards (the pp512 geometry). Heavy: a 35 GB model, ~1 h for every arm; <c>DOTLLM_Q4E_KV_ARMS</c> (comma list of the arms in <see cref="Arm"/>) and
 /// <c>DOTLLM_Q4E_KV_SETS</c> (c256, 8k, 8k512) narrow it.
 /// </summary>
 [Collection(QwenMoeVulkanSwitchCollection.Name)]
 public sealed class Qwen4Exp35BKvFormatTests
 {
+    /// <summary>
+    /// Sets the switches of one arm: <c>f32</c> (dense F32 kernels), <c>f16g</c> (F16 cache, gather kernel for every dense query: the pre-P1 F16 path),
+    /// <c>f16s1</c> (as f16g with one KV split: inert at 32-row forwards, kept for the sparse half), <c>f16</c> (F16 cache, dense flash kernel default: plain
+    /// f16 QK^T, 32-key tiles), <c>f16t16</c> (as f16 with 16-key tiles: a tiling / summation-order change, the dense kernel's noise band), <c>f16sp</c> (dense
+    /// flash with the hd256 hi/lo Q split, 16-key tiles: the precision probe arm), <c>q8_0</c> (Q8_0 cache, dense flash default), <c>q8sp</c> (Q8_0, split).
+    /// </summary>
+    internal static void Arm(string arm)
+    {
+        VulkanQwen4ExpTransformerModel.KvStorage = VulkanQwen4ExpTransformerModel.ParseKvStorage(arm.StartsWith("f16") ? "f16" : arm.StartsWith("q8") ? "q8_0" : arm);
+        VulkanQwen4ExpQsa.SplitsOverride = arm == "f16s1" ? 1 : 0;
+        DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlash = arm switch { "f16g" or "f16s1" => 0, "f16sp" => 2, "f16t16" => 4, "q8sp" => 2, _ => 1 };
+    }
+
     private readonly ITestOutputHelper _output;
     public Qwen4Exp35BKvFormatTests(ITestOutputHelper output) => _output = output;
 
@@ -42,13 +55,13 @@ public sealed class Qwen4Exp35BKvFormatTests
         Skip.IfNot(File.Exists(Path.Combine(Qwen4Exp35BRealModelTests.OracleDir, "wiki-c256.kld")), "oracle missing");
         Skip.IfNot(VulkanDevice.IsAvailable(), "no Vulkan device");
 
-        var arms = List("DOTLLM_Q4E_KV_ARMS", "f32,f16,f16s1,q8_0");
+        var arms = List("DOTLLM_Q4E_KV_ARMS", "f32,f16g,f16,f16t16,f16sp,q8_0");
         var sets = List("DOTLLM_Q4E_KV_SETS", "c256,8k,8k512");
         string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
         using var ggufFile = GgufFile.Open(gguf!);
         var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
         var oldKv = VulkanQwen4ExpTransformerModel.KvStorage;
-        int oldSplits = VulkanQwen4ExpQsa.SplitsOverride;
+        int oldSplits = VulkanQwen4ExpQsa.SplitsOverride, oldDense = DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlash;
         using var device = VulkanDevice.Create();
         using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
         Assert.True(vk.TrySetAllRowLogitsLimit(512), "all-row logits of a 512-row sub-chunk");
@@ -59,8 +72,7 @@ public sealed class Qwen4Exp35BKvFormatTests
         {
             foreach (string arm in arms)
             {
-                VulkanQwen4ExpTransformerModel.KvStorage = VulkanQwen4ExpTransformerModel.ParseKvStorage(arm == "f16s1" ? "f16" : arm);
-                VulkanQwen4ExpQsa.SplitsOverride = arm == "f16s1" ? 1 : 0;
+                Arm(arm);
                 vk.RebuildDefaultStateForTest();
                 Assert.Equal(VulkanQwen4ExpTransformerModel.KvStorage, vk.DefaultStateKvStorage);
                 long perToken = VulkanQwen4ExpTransformerModel.KvBytesPerToken(cfg);
@@ -94,6 +106,7 @@ public sealed class Qwen4Exp35BKvFormatTests
         {
             VulkanQwen4ExpTransformerModel.KvStorage = oldKv;
             VulkanQwen4ExpQsa.SplitsOverride = oldSplits;
+            DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlash = oldDense;
         }
         _output.WriteLine("| arm | set | mean KL | max KL | top-1 | n | K/V B/token | K/V+indexer B/token | time |");
         foreach (var l in table) _output.WriteLine(l);
@@ -116,6 +129,7 @@ public sealed class Qwen4Exp35BKvFormatTests
         Skip.IfNot(File.Exists(kld), "oracle missing");
         Skip.IfNot(VulkanDevice.IsAvailable(), "no Vulkan device");
         var arms = List("DOTLLM_Q4E_KV_ARMS", "f32,f16,q8_0").Where(a => a != "f16s1").ToArray();
+        int oldDense = DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlash;
         var r = Inkling2RealModelTests.LoadKlRef(kld)!;
         string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
         using var ggufFile = GgufFile.Open(gguf!);
@@ -129,7 +143,7 @@ public sealed class Qwen4Exp35BKvFormatTests
         {
             foreach (string arm in arms)
             {
-                VulkanQwen4ExpTransformerModel.KvStorage = VulkanQwen4ExpTransformerModel.ParseKvStorage(arm);
+                Arm(arm);
                 vk.RebuildDefaultStateForTest();
                 var gens = new int[Prompts][];
                 for (int p = 0; p < Prompts; p++)
@@ -150,7 +164,7 @@ public sealed class Qwen4Exp35BKvFormatTests
                 outputs[arm] = gens;
             }
         }
-        finally { VulkanQwen4ExpTransformerModel.KvStorage = oldKv; }
+        finally { VulkanQwen4ExpTransformerModel.KvStorage = oldKv; DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlash = oldDense; }
         var reference = outputs[arms[0]];
         foreach (string arm in arms.Skip(1))
         {

@@ -294,7 +294,7 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
             return false;
         }
         if (!sparse && Qwen4ExpQsaKernels.DenseFlash > 0 && seqLen >= Qwen4ExpQsaKernels.DenseFlashMinQueries && _headDim == 256
-            && _k.DenseFlashSupported(kvStorage))
+            && _k.DenseFlashSupported(kvStorage, Qwen4ExpQsaKernels.DenseFlash))
         {
             KernelSupport.ComputeToComputeBarrier(cmd);
             _k.RecordDenseFlash(cmd, st.Q, kSrc, vSrc, st.AttnOutput, 0, seqLen, first, _attnHeads, _kvHeads, _headDim, kvStorage, Qwen4ExpQsaKernels.DenseFlash);

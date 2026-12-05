@@ -82,11 +82,14 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
 
     private Stage? Opt(string name) => _opt.TryGetValue(name, out var st) ? st : null;
 
+    /// <summary>Diagnostics only: the raw pipeline of an optional stage (e.g. for <c>VulkanDevice.GetShaderStatisticsAmd</c>); 0 when absent.</summary>
+    internal nint OptionalPipelineHandle(string name) => Opt(name)?.Pipeline.Pipeline ?? 0;
+
     /// <summary>
     /// Dense causal flash attention below the QSA budget for narrow (F16 / Q8_0) caches (#2239 P1, <c>qsa_dense_flash_*</c>): 64 query rows per workgroup,
     /// K/V tiles staged once per workgroup, output written normalised (no split partials or merge pass). On by default; <c>DOTLLM_VK_QWEN4EXP_DENSE_FLASH=0</c>
-    /// at startup (or setting this to 0) restores the gather kernel for every dense query (A/B and fallback). Probe-only variants: 2 = no hi/lo Q split
-    /// (llama.cpp's plain f16 QK^T), 3 = 32-key tiles.
+    /// at startup (or setting this to 0) restores the gather kernel for every dense query (A/B and fallback). Other values pick a kernel variant
+    /// (<see cref="DenseFlashShader"/>; 2 = the hi/lo Q split, the KL probe arm).
     /// </summary>
     public static int DenseFlash { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_QWEN4EXP_DENSE_FLASH"), out int df) ? df : 1;
 
@@ -96,13 +99,31 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
     /// <summary>Test hook: dispatches of the dense flash kernel.</summary>
     public long DenseFlashDispatches { get; private set; }
 
-    /// <summary>True when the dense flash kernel exists for <paramref name="storage"/> on this device (subgroup size 64, cooperative matrices).</summary>
-    public bool DenseFlashSupported(VulkanKvStorage storage) => storage switch
+    /// <summary>True when the dense flash kernel exists for <paramref name="storage"/> (and <paramref name="variant"/>) on this device (subgroup size 64, cooperative matrices).</summary>
+    public bool DenseFlashSupported(VulkanKvStorage storage, int variant = 1)
+        => storage is VulkanKvStorage.F16 or VulkanKvStorage.Q8_0 && Opt(DenseFlashShader(storage, variant)) is not null;
+
+    internal static readonly string[] DenseFlashShaders =
+    [
+        "qsa_dense_flash_f16kv", "qsa_dense_flash_f16kv_bc32", "qsa_dense_flash_f16kv_nosplit", "qsa_dense_flash_f16kv_nosplit_bc32",
+        "qsa_dense_flash_q8kv", "qsa_dense_flash_q8kv_nosplit", "qsa_dense_flash_q8kv_nosplit_bc32",
+    ];
+
+    /// <summary>
+    /// The SPIR-V of dense flash <paramref name="variant"/>: 1 = the default (plain f16 QK^T, 32-key tiles), 2 = hi/lo Q split with 16-key tiles (the first
+    /// version; KL-equivalent on this model, 3x slower), 3 = split with 32-key tiles, 4 = plain with 16-key tiles. Q8_0 has the default, 2 and 4.
+    /// </summary>
+    internal static string DenseFlashShader(VulkanKvStorage storage, int variant)
     {
-        VulkanKvStorage.F16 => Opt("qsa_dense_flash_f16kv") is not null,
-        VulkanKvStorage.Q8_0 => Opt("qsa_dense_flash_q8kv") is not null,
-        _ => false,
-    };
+        string kv = storage == VulkanKvStorage.Q8_0 ? "q8kv" : "f16kv";
+        return variant switch
+        {
+            2 => $"qsa_dense_flash_{kv}",
+            3 => $"qsa_dense_flash_{kv}_bc32",
+            4 => $"qsa_dense_flash_{kv}_nosplit",
+            _ => $"qsa_dense_flash_{kv}_nosplit_bc32",
+        };
+    }
 
     /// <summary>True when the Q8_0 K/V gather kernels and the Q8_0 convert kernel were all found (#2254).</summary>
     public bool Q8Supported => Opt("qsa_attention_q8kv") is not null && Opt("convert_f32_to_q8_0_kv_range") is not null;
@@ -164,7 +185,7 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
                 MakeOpt("qsa_attention_cm_q8kv", 6, AttnPcBytes);
                 // The dense flash kernels bake a 64-lane subgroup into their row / lane mapping.
                 if (device.SubgroupSize == 64)
-                    foreach (var n in new[] { "qsa_dense_flash_f16kv", "qsa_dense_flash_q8kv", "qsa_dense_flash_f16kv_nosplit", "qsa_dense_flash_f16kv_bc32" })
+                    foreach (var n in DenseFlashShaders)
                         MakeOpt(n, 4, DensePcBytes);
             }
             return new Qwen4ExpQsaKernels(pool, score, select, attn, merge, attn16, pool16, convert, attnCm, opt);
@@ -267,12 +288,7 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
     {
         if (headDim != 256) throw new ArgumentOutOfRangeException(nameof(headDim), "the dense flash kernel is head_dim 256 only.");
         if (numKvHeads <= 0 || numHeads % numKvHeads != 0) throw new ArgumentException("numHeads must be a multiple of numKvHeads.");
-        string name = storage switch
-        {
-            VulkanKvStorage.F16 => variant switch { 2 => "qsa_dense_flash_f16kv_nosplit", 3 => "qsa_dense_flash_f16kv_bc32", _ => "qsa_dense_flash_f16kv" },
-            VulkanKvStorage.Q8_0 => "qsa_dense_flash_q8kv",
-            _ => throw new NotSupportedException($"dense flash over a {storage} cache"),
-        };
+        string name = DenseFlashShader(storage, variant);
         var st = Opt(name) ?? throw new InvalidOperationException($"{name}.spv is not available on this device.");
         if (qCount <= 0) return;
         Span<byte> pc = stackalloc byte[DensePcBytes];

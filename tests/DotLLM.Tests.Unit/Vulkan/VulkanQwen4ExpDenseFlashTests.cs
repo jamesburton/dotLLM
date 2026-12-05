@@ -122,13 +122,16 @@ public sealed class VulkanQwen4ExpDenseFlashTests
     [SkippableTheory]
     [InlineData("f16", 0, 200, Shape.Plain, 1)]
     [InlineData("f16", 300, 130, Shape.Plain, 1)]            // second chunk: causal offset
-    [InlineData("f16", 0, 512, Shape.LargeAmplitude, 1)]     // hd256 score magnitudes: the hi/lo split
     [InlineData("f16", 0, 256, Shape.LateDominantKey, 1)]    // O rescale across tiles
     [InlineData("f16", 1500, 548, Shape.Plain, 1)]           // up to the dense limit (2048 keys)
     [InlineData("q8_0", 0, 200, Shape.Plain, 1)]
     [InlineData("q8_0", 300, 130, Shape.Plain, 1)]
     [InlineData("q8_0", 0, 256, Shape.LateDominantKey, 1)]
-    [InlineData("f16", 300, 130, Shape.Plain, 3)]            // probe variant: 32-key tiles
+    [InlineData("f16", 0, 512, Shape.LargeAmplitude, 1)]     // hd256 score magnitudes, plain f16 QK^T
+    [InlineData("f16", 0, 512, Shape.LargeAmplitude, 2)]     // hi/lo split variant at hd256 score magnitudes
+    [InlineData("f16", 300, 130, Shape.Plain, 2)]
+    [InlineData("f16", 0, 256, Shape.LateDominantKey, 4)]    // 16-key tiles
+    [InlineData("q8_0", 300, 130, Shape.Plain, 2)]
     public void DenseFlash_MatchesTheDoubleReference(string format, int first, int T, Shape shape, int variant)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
@@ -154,7 +157,11 @@ public sealed class VulkanQwen4ExpDenseFlashTests
         var (ratio, worst) = Compare(reference, got, T, first);
         _out.WriteLine($"{format} variant {variant} first {first} T {T} {shape}: worst relL2 {worst:E2}, worst relL2 / bound {ratio:F3} (bound {Tolerance(first + 1):E1}..{Tolerance(tokens):E1})");
         Assert.True(reference.Any(x => Math.Abs(x) > 1e-3), "control: the reference is all ~0, the comparison proves nothing");
-        Assert.True(ratio < 1.0, $"dense flash diverges from the double reference: worst relL2 {worst:E2} ({ratio:F2} x the bound)");
+        // The default variant feeds Q to the matrix cores as plain f16 (llama.cpp's form; KL-equivalent on the real model, see the PR): its QK^T input error
+        // is relative to |q||k|, 64x larger in the x16 / x4 amplitude case, so that case gets sqrt(64) = 8x the bound. The hi/lo split variant (2) must
+        // meet the unscaled bound there: the two together show what the split buys.
+        double allowed = shape == Shape.LargeAmplitude && variant != 2 ? 8.0 : 1.0;
+        Assert.True(ratio < allowed, $"dense flash diverges from the double reference: worst relL2 {worst:E2} ({ratio:F2} x the bound, allowed {allowed})");
     }
 
     /// <summary>The dense kernel against the existing F16 gather kernel (the path it replaces below the budget), on identical device inputs.</summary>
@@ -189,6 +196,23 @@ public sealed class VulkanQwen4ExpDenseFlashTests
         _out.WriteLine($"dense flash vs F16 gather, first {first} T {T}: worst relL2 {worst:E2} ({ratio:F3} x the bound)");
         Assert.True(ratio < 1.0, $"dense flash diverges from the gather kernel: {worst:E2}");
         Assert.True(kStored.Length > 0);
+    }
+
+    /// <summary>Diagnostic: driver-reported VGPR / LDS / scratch of each dense flash variant (VK_AMD_shader_info).</summary>
+    [SkippableFact]
+    public void DenseFlash_ShaderStatistics()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var device = VulkanDevice.Create();
+        Skip.IfNot(device.HasShaderInfoAmd, "VK_AMD_shader_info not available");
+        using var k = Qwen4ExpQsaKernels.Create(device, spvDir);
+        foreach (var n in Qwen4ExpQsaKernels.DenseFlashShaders)
+        {
+            nint p = k.OptionalPipelineHandle(n);
+            if (p == 0) { _out.WriteLine($"| {n} | absent |"); continue; }
+            var s = device.GetShaderStatisticsAmd(p);
+            _out.WriteLine($"| {n} | VGPR {s.resourceUsage.numUsedVgprs} | SGPR {s.resourceUsage.numUsedSgprs} | LDS {s.resourceUsage.ldsUsageSizeInBytes} | scratch {s.resourceUsage.scratchMemUsageInBytes} |");
+        }
     }
 
     private static (float[] q, float[] kStored, float[] vStored, uint[] kBytes, uint[] vBytes) MakeInputs(int first, int T, Shape shape, VulkanKvStorage storage, int seed)

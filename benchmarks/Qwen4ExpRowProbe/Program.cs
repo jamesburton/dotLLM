@@ -329,7 +329,7 @@ void Setp(string name, string val)
     var asm = typeof(VulkanQwen4ExpTransformerModel).Assembly;
     var t = asm.GetType("DotLLM.Vulkan." + typeName) ?? asm.GetType("DotLLM.Vulkan.Kernels." + typeName) ?? throw new Exception("no type " + typeName);
     var pi = t.GetProperty(propName, System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic) ?? throw new Exception("no prop");
-    object v = pi.PropertyType == typeof(bool) ? (val == "1" || val == "true") : Convert.ChangeType(val, pi.PropertyType);
+    object v = pi.PropertyType == typeof(bool) ? (val == "1" || val == "true") : pi.PropertyType.IsEnum ? Enum.Parse(pi.PropertyType, val, true) : Convert.ChangeType(val, pi.PropertyType);   // enums: e.g. KvStorage F16 (#2239 P1)
     pi.SetValue(null, v);
 }
 
