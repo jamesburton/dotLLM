@@ -61,6 +61,42 @@ public sealed class VulkanQwen4ExpDecodeOverlapTests
         finally { VulkanQwen4ExpTransformerModel.GrFused = prior; }
     }
 
+    /// <summary>
+    /// #2239: the gated-residual down and inject GEMVs read ONE Q8_1 quantize of xn (1 row: the inject reuses the wide down's row; 2..8 rows: one
+    /// multi-row quantize for both) instead of each quantizing behind two extra barriers. Same bytes, same kernels: logits must be bit-identical.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(8)]
+    public void SharedGatedResidualQuantize_IsBitIdenticalToPerGemvQuantize(int rows)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        const int T = 24;
+        var ids = VulkanQwen4ExpParityTests.Ids(T, 128, seed: 59);
+        using var rig = new Q4eRig(VulkanQwen4ExpParityTests.Build(11), spvDir);
+        bool prior = VulkanQwen4ExpTransformerModel.GrShareQuant;
+        try
+        {
+            VulkanQwen4ExpTransformerModel.GrShareQuant = true;
+            long s0 = rig.Vk.GrSharedQuantReads;
+            var shared = Chunked(rig, ids, rows);
+            long s = rig.Vk.GrSharedQuantReads - s0;
+            _out.WriteLine($"rows {rows}: shared-quantize GR reads {s}");
+            Assert.True(s > 0, "the shared gated-residual quantize never ran");
+
+            VulkanQwen4ExpTransformerModel.GrShareQuant = false;
+            long s1 = rig.Vk.GrSharedQuantReads;
+            var separate = Chunked(rig, ids, rows);
+            Assert.Equal(s1, rig.Vk.GrSharedQuantReads);   // switched off: nothing recorded
+
+            int differing = 0;
+            for (int i = 0; i < separate.Length; i++) if (BitConverter.SingleToInt32Bits(separate[i]) != BitConverter.SingleToInt32Bits(shared[i])) differing++;
+            Assert.True(differing == 0, $"{differing} of {separate.Length} logits differ between the shared and the per-GEMV quantize (must be bit-identical)");
+        }
+        finally { VulkanQwen4ExpTransformerModel.GrShareQuant = prior; }
+    }
+
     [SkippableTheory]
     [InlineData(1)]
     [InlineData(3)]

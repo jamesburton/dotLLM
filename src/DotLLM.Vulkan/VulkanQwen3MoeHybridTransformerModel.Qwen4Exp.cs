@@ -163,6 +163,13 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// </summary>
     internal bool Q4PrepareQ8Row(nint cmdBuf, VulkanDevice.Buffer input, int k) => TryPrepareQ8Activations(cmdBuf, input, k);
 
+    /// <summary>
+    /// 2..8 rows (#2239): quantizes <paramref name="n"/> rows of <paramref name="input"/> into the shared activation scratch, behind a barrier, so several
+    /// Q8_0 multi-column GEMVs over the same rows can then be recorded with <c>xqReady: true</c>. False when the small-row Q8 path does not apply.
+    /// </summary>
+    internal bool Q4PrepareQ8Rows(nint cmdBuf, VulkanDevice.Buffer input, int k, int n)
+        => SmallRowQ8(n) && (k & 31) == 0 && SmallRowQ8Prepare(cmdBuf, input, k, n, xqReady: false);
+
     internal static void Q4Copy(nint cmdBuf, VulkanDevice.Buffer src, VulkanDevice.Buffer dst, ulong srcOffset, ulong dstOffset, ulong size)
         => RecordCopyBufferRange(cmdBuf, src, dst, srcOffset, dstOffset, size);
 
