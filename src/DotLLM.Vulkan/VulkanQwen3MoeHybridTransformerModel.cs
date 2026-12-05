@@ -1804,6 +1804,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// <summary>Largest row count the token-grouped kernels take.</summary>
     internal static int TokenGroupedMaxRows { get; set; } = 8;
 
+    /// <summary>Output rows per workgroup of the token-grouped gate/up kernels (0 = the default instance). Runtime A/B knob.</summary>
+    internal static int TokenGroupedGateUpRows { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_GU_NR"), out int gnr) ? gnr : 0;
+
+    /// <summary>Output rows per workgroup of the token-grouped down kernels (0 = the default instance). Runtime A/B knob.</summary>
+    internal static int TokenGroupedDownRows { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_DN_NR"), out int dnr) ? dnr : 0;
+
+    /// <summary>Token-grouped steps fuse SwiGLU with the down projection's Q8_1 quantize (bit-identical). <c>DOTLLM_VK_MOE_TG_SWIGLUQ=0</c> keeps the pair.</summary>
+    internal static bool TokenGroupedFusedSwiGlu { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_SWIGLUQ") != "0";
+
     private bool TokenGroupedRows(int seqLen, int topK, bool lora, VulkanQwen3MoeMoeUpload.LayerBundle moeW)
         => TokenGroupedEnabled && seqLen >= 2 && seqLen <= TokenGroupedMaxRows && seqLen < GroupedMinTokens
            && seqLen * topK <= MoeIndexedMatmulTokenGroupedKernel.MaxRows
@@ -2641,9 +2650,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             && (hidden & 3) == 0;
         // #2239 multi-row experts: 2..8-row steps read each selected expert's weights once for all the tokens that selected it.
         var tgGateUp = !grouped && TokenGroupedRows(seqLen, topK, lora, moeW) && moeW.W1QuantType == moeW.W3QuantType
-            && _kernels.MoeTg(moeW.W1QuantType) is { } tgu && (interm % tgu.RowsPerGroup) == 0 && (hidden % 256) == 0 ? tgu : null;
+            && _kernels.MoeTg(moeW.W1QuantType, TokenGroupedGateUpRows) is { } tgu && (interm % tgu.RowsPerGroup) == 0 && (hidden % 256) == 0 ? tgu : null;
         var tgDown = !grouped && TokenGroupedRows(seqLen, topK, lora, moeW)
-            && _kernels.MoeTg(moeW.W2QuantType) is { } tgd && (hidden % tgd.RowsPerGroup) == 0 && (interm % 256) == 0 ? tgd : null;
+            && _kernels.MoeTg(moeW.W2QuantType, TokenGroupedDownRows) is { } tgd && (hidden % tgd.RowsPerGroup) == 0 && (interm % 256) == 0 ? tgd : null;
+        // ... and SwiGLU + the down projection's Q8_1 quantize in one dispatch (bit-identical to the pair; the F32 activation is only read by LoRA).
+        bool tgSwiGluQuant = tgDown is not null && TokenGroupedFusedSwiGlu && _kernels.SwiGluQuantizeRows is not null && (interm % 32) == 0;
         if (!fusedGlue && tgGateUp is null)   // the token-grouped gate/up reads the per-token rows (xDiv = topK): no broadcast
         {
             // 3. Broadcast NormOutput[seqLen, hidden] → MoeExpandedInput[seqLen*topK, hidden].
@@ -2786,6 +2797,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         }
 
         // 5. SwiGLU: silu(gate) * up
+        if (tgSwiGluQuant)
+            _kernels.SwiGluQuantizeRows!.Record(cmdBuf, _state.MoeGateInter, _state.MoeUpInter, _state.MoeSiluInterXq, _state.MoeSiluInterXds, n: expandedRows * interm, oai: false);
+        else
         _kernels.SwiGlu.Record(cmdBuf, _state.MoeGateInter, _state.MoeUpInter, _state.MoeSiluInter,
             n: expandedRows * interm);
         OvPoint(cmdBuf);
@@ -2802,8 +2816,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             && (interm % MoeIndexedMatmulQ5KMmqKernel.Q5_KGroupSize) == 0;
         if (tgDown is not null)
         {
-            _kernels.QuantizeQ8_1RowsActivations!.Record(cmdBuf, _state.MoeSiluInter, _state.MoeSiluInterXq, _state.MoeSiluInterXds, n: expandedRows, k: interm);
-            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            if (!tgSwiGluQuant)
+            {
+                _kernels.QuantizeQ8_1RowsActivations!.Record(cmdBuf, _state.MoeSiluInter, _state.MoeSiluInterXq, _state.MoeSiluInterXds, n: expandedRows, k: interm);
+                KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            }
             CountMoePath(MoePath.TokenGroupedDown);
             tgDown.Record(cmdBuf, moeW.W2Bank, _state.MoeSiluInterXq, _state.MoeSiluInterXds, _state.MoeTopkIndices, _state.MoeDownRows,
                 m: hidden, k: interm, n: expandedRows, numExperts: numE, tokensPerPass: Math.Min(seqLen, MoeIndexedMatmulTokenGroupedKernel.MaxTokensPerPass));
