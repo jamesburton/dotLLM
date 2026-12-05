@@ -6,9 +6,8 @@ using Xunit;
 namespace DotLLM.Tests.Unit.Vulkan;
 
 /// <summary>
-/// #2239 prefill-B: the 16-row grouped MMQ twins (Q4_K / Q5_K) and the Q4_K gate+up dispatch must be BIT-IDENTICAL to the shipped 32-row
-/// single-projection kernel (each output cell runs the same operations in the same order; only the tiling of token rows or the number of
-/// projections per workgroup changes), and the reference itself is held to the CPU GEMM. Expert row counts straddle every tile edge
+/// #2239 prefill-B: the 16-row grouped MMQ twins (Q4_K / Q5_K) and the two-list (16 / 32-row) split must be BIT-IDENTICAL to the shipped 32-row
+/// single-projection kernel (each output cell runs the same operations in the same order; only the tiling of token rows changes), and the reference itself is held to the CPU GEMM. Expert row counts straddle every tile edge
 /// (0, 1, 15, 16, 17, 31, 32, 33) so a dropped or duplicated row in a partial tile is visible.
 /// </summary>
 [Trait("Category", "GPU")]
@@ -21,7 +20,7 @@ public sealed class VulkanMoeGroupedMmqTileTwinTests
     [InlineData(MoeGroupedKQuant.Q4_K, 128, 512)]
     [InlineData(MoeGroupedKQuant.Q5_K, 96, 256)]
     [InlineData(MoeGroupedKQuant.Q4_K, 64, 2048)]   // the class-B gate/up K
-    public void SixteenRowAndGateUpTwins_BitIdenticalToN32(MoeGroupedKQuant quant, int m, int k)
+    public void SixteenRowTwinAndSplitLists_BitIdenticalToN32(MoeGroupedKQuant quant, int m, int k)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var device = VulkanDevice.Create();
@@ -29,8 +28,6 @@ public sealed class VulkanMoeGroupedMmqTileTwinTests
         using var quantRows = QuantizeQ8_1RowsKernel.TryCreate(device, spvDir) ?? throw new Xunit.Sdk.XunitException("quantize_q8_1_rows.spv missing.");
         using var kernel = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, quant);
         Assert.True(kernel.EnsureSixteenRow(spvDir), "16-row twin SPIR-V missing.");
-        bool gateUp = quant == MoeGroupedKQuant.Q4_K;
-        if (gateUp) Assert.True(kernel.EnsureGateUp(spvDir, 32) && kernel.EnsureGateUp(spvDir, 16), "gate+up SPIR-V missing.");
         using var build = MoeBuildTileListKernel.Create(device, spvDir);
 
         int[] expertRows = Array.ConvertAll(Counts.Split(','), int.Parse);
@@ -69,7 +66,7 @@ public sealed class VulkanMoeGroupedMmqTileTwinTests
         using var split = MoeBuildTileListSplitKernel.TryCreate(device, spvDir) ?? throw new Xunit.Sdk.XunitException("moe_build_tile_list_split.spv missing.");
         int baseB = MoeBuildTileListSplitKernel.ListBBase(numExperts);
         const int argB = 2 * MoeBuildTileListKernel.ArgsStrideBytes;
-        var outs = Enumerable.Range(0, 10).Select(_ => device.Allocate((long)rows * m * 4)).ToArray();
+        var outs = Enumerable.Range(0, 8).Select(_ => device.Allocate((long)rows * m * 4)).ToArray();
         try
         {
             device.Upload(bankA, bufA);
@@ -93,14 +90,6 @@ public sealed class VulkanMoeGroupedMmqTileTwinTests
                 // split lists: <= 16-row experts on the 16-row kernel, the rest on the 32-row kernel (disjoint rows, no barrier between)
                 kernel.RecordIndirect(c, bufA, bufXq, bufXds, offSp, outs[7], argsSp, 0, m, k, rows, numExperts, 16);
                 kernel.RecordIndirect(c, bufA, bufXq, bufXds, offSp, outs[7], argsSp, argB, m, k, rows, numExperts, 32, tileListBase: baseB);
-                if (gateUp)
-                {
-                    kernel.RecordGateUpIndirect(c, bufA, bufB, bufXq, bufXds, offSp, outs[8], outs[9], argsSp, 0, m, k, rows, numExperts, 16);
-                    kernel.RecordGateUpIndirect(c, bufA, bufB, bufXq, bufXds, offSp, outs[8], outs[9], argsSp, argB, m, k, rows, numExperts, 32, tileListBase: baseB);
-                    kernel.RecordGateUpIndirect(c, bufA, bufB, bufXq, bufXds, off32, outs[3], outs[4], args32, 0, m, k, rows, numExperts, 32);
-                    KernelSupport.ComputeToComputeBarrier(c);
-                    kernel.RecordGateUpIndirect(c, bufA, bufB, bufXq, bufXds, off16, outs[5], outs[6], args16, 0, m, k, rows, numExperts, 16);
-                }
                 ctx.SubmitAndWait();
             }
             float[] Get(int i) { var a = new float[(long)rows * m]; device.Download(outs[i], a); return a; }
@@ -122,15 +111,6 @@ public sealed class VulkanMoeGroupedMmqTileTwinTests
 
             AssertBits(refA, Get(2), "16-row twin vs n32", m);
             AssertBits(refA, Get(7), "split lists (n16 + n32) vs n32", m);
-            if (gateUp)
-            {
-                AssertBits(refA, Get(3), "gate+up n32 (gate) vs n32", m);
-                AssertBits(refB, Get(4), "gate+up n32 (up) vs n32", m);
-                AssertBits(refA, Get(5), "gate+up n16 (gate) vs n32", m);
-                AssertBits(refB, Get(6), "gate+up n16 (up) vs n32", m);
-                AssertBits(refA, Get(8), "gate+up split (gate) vs n32", m);
-                AssertBits(refB, Get(9), "gate+up split (up) vs n32", m);
-            }
         }
         finally { foreach (var b in outs) b.Dispose(); }
     }

@@ -30,8 +30,7 @@ public sealed class MoeGroupedMatmulKQuantMmqKernel : IDisposable
     private readonly MoeGroupedKQuant _quant;
     private readonly Variant? _v32;
     private readonly Variant? _v64;
-    private Variant? _v16;
-    private Variant? _gu16, _gu32;   // #2239 prefill-B: gate+up in one dispatch (Q4_K), created on demand by EnsureGateUp   // #2239 prefill-B: 64x16 twin (Q4_K / Q5_K), created on demand by EnsureSixteenRow
+    private Variant? _v16;   // #2239 prefill-B: 64x16 twin (Q4_K / Q5_K), created on demand by EnsureSixteenRow
     private bool _disposed;
 
     private sealed class Variant : IDisposable
@@ -43,14 +42,14 @@ public sealed class MoeGroupedMatmulKQuantMmqKernel : IDisposable
         public readonly int TileN;
         private readonly nint _deviceHandle;
 
-        public Variant(VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool, int tileN, int buffers = 5)
+        public Variant(VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool, int tileN)
         {
             _deviceHandle = device.Handle;
             Module = module;
             Pipeline = pipeline;
             DescriptorPool = pool;
             TileN = tileN;
-            Cache = new DescriptorSetCache(device, pool, pipeline, buffersPerSet: buffers);
+            Cache = new DescriptorSetCache(device, pool, pipeline, buffersPerSet: 5);
         }
 
         public void InvalidateCache() => Cache.Reset();
@@ -87,16 +86,15 @@ public sealed class MoeGroupedMatmulKQuantMmqKernel : IDisposable
 
     private static int BlockBytesOf(MoeGroupedKQuant q) => q switch { MoeGroupedKQuant.Q4_K => 144, MoeGroupedKQuant.Q5_K => 176, MoeGroupedKQuant.Iq4Xs => 136, _ => throw new ArgumentOutOfRangeException(nameof(q)) };
 
-    private static Variant? TryCreateVariant(VulkanDevice device, string spvDir, MoeGroupedKQuant q, int tileN, bool gateUp = false)
+    private static Variant? TryCreateVariant(VulkanDevice device, string spvDir, MoeGroupedKQuant q, int tileN)
     {
-        int nbuf = gateUp ? 7 : 5;
-        string path = Path.Combine(spvDir, gateUp ? GateUpSpvName(q, tileN) : SpvName(q, tileN));
+        string path = Path.Combine(spvDir, SpvName(q, tileN));
         if (!File.Exists(path)) return null;
         var module = VulkanModule.LoadFromFile(device, path);
         ComputePipeline pipeline;
         try
         {
-            Span<VkDescriptorBinding> bindings = stackalloc VkDescriptorBinding[nbuf];
+            Span<VkDescriptorBinding> bindings = stackalloc VkDescriptorBinding[5];
             for (int i = 0; i < bindings.Length; i++) bindings[i] = new VkDescriptorBinding((uint)i);
             pipeline = module.CreateComputePipeline("main", bindings, PushConstantBytes, requiredSubgroupSize: 0);
         }
@@ -105,8 +103,8 @@ public sealed class MoeGroupedMatmulKQuantMmqKernel : IDisposable
             module.Dispose();
             throw;
         }
-        nint pool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: (uint)nbuf);
-        return new Variant(device, module, pipeline, pool, tileN, nbuf);
+        nint pool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: 5);
+        return new Variant(device, module, pipeline, pool, tileN);
     }
 
     /// <summary>Whether <paramref name="device"/> has integer dot product and at least one SPIR-V variant is present.</summary>
@@ -131,8 +129,6 @@ public sealed class MoeGroupedMatmulKQuantMmqKernel : IDisposable
         _v32?.InvalidateCache();
         _v64?.InvalidateCache();
         _v16?.InvalidateCache();
-        _gu16?.InvalidateCache();
-        _gu32?.InvalidateCache();
     }
 
     /// <summary>Whether both 32-row and 64-row variants are loaded (adaptive mode).</summary>
@@ -144,44 +140,6 @@ public sealed class MoeGroupedMatmulKQuantMmqKernel : IDisposable
         if (_v32 is null) return 64;
         if (_v64 is null) return 32;
         return seqLen <= SeqLenCrossover ? 32 : 64;
-    }
-
-    private static string GateUpSpvName(MoeGroupedKQuant q, int tileN) => q == MoeGroupedKQuant.Q4_K ? $"moe_grouped_matmul_q4_k_mmq_n{tileN}_gu.spv" : "";
-
-    /// <summary>Whether the gate+up twin for <paramref name="tileN"/> rows is loaded.</summary>
-    public bool HasGateUp(int tileN) => (tileN == 16 ? _gu16 : tileN == 32 ? _gu32 : null) is not null;
-
-    /// <summary>Loads the gate+up twins (#2239 prefill-B, Q4_K only) whose SPIR-V exists; returns whether the <paramref name="tileN"/> one is available.</summary>
-    public bool EnsureGateUp(string spvDir, int tileN)
-    {
-        if (_quant != MoeGroupedKQuant.Q4_K || tileN is not (16 or 32)) return false;
-        if (tileN == 16) return (_gu16 ??= TryCreateVariant(_device, spvDir, _quant, 16, gateUp: true)) is not null;
-        return (_gu32 ??= TryCreateVariant(_device, spvDir, _quant, 32, gateUp: true)) is not null;
-    }
-
-    /// <summary>
-    /// #2239 prefill-B: gate AND up projections of the same tiles in one indirect dispatch (activation tile staged once); each output is
-    /// bit-identical to <see cref="RecordIndirect"/> on that bank. <see cref="EnsureGateUp"/> must have returned true for <paramref name="tileN"/>.
-    /// </summary>
-    public unsafe void RecordGateUpIndirect(nint cmdBuf, VulkanDevice.Buffer gateBank, VulkanDevice.Buffer upBank, VulkanDevice.Buffer xq, VulkanDevice.Buffer xds,
-        VulkanDevice.Buffer offsetsAndTiles, VulkanDevice.Buffer gateOut, VulkanDevice.Buffer upOut,
-        VulkanDevice.Buffer dispatchArgs, int dispatchArgsOffset, int m, int k, int rows, int numExperts, int tileN, int tileListBase = -1)
-    {
-        var v = (tileN == 16 ? _gu16 : tileN == 32 ? _gu32 : null) ?? throw new InvalidOperationException($"gate+up {tileN}-row variant not loaded.");
-        if (k <= 0 || (k % KGroup) != 0) throw new ArgumentException($"k must be a positive multiple of {KGroup}, got {k}", nameof(k));
-        int blocksPerRow = k / KGroup;
-        long rowBytes = (long)blocksPerRow * _blockBytes;
-        if (gateBank.Size < (long)numExperts * m * rowBytes || upBank.Size < (long)numExperts * m * rowBytes) throw new ArgumentException("bank buffer too small.");
-        if (gateOut.Size < (long)rows * m * sizeof(float) || upOut.Size < (long)rows * m * sizeof(float)) throw new ArgumentException("output buffer too small.");
-        Span<nint> buffers = stackalloc nint[7] { gateBank.Handle, xq.Handle, xds.Handle, offsetsAndTiles.Handle, gateOut.Handle, upBank.Handle, upOut.Handle };
-        nint descriptorSet = v.Cache.GetOrCreate(buffers);
-        VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, v.Pipeline.Pipeline);
-        VulkanApi.vkCmdBindDescriptorSets(cmdBuf, VkPipelineBindPoint.Compute, v.Pipeline.Layout, 0, 1, descriptorSet, 0, 0);
-        Span<uint> pc = stackalloc uint[7] { (uint)m, (uint)k, (uint)rows, (uint)numExperts, (uint)blocksPerRow, (uint)(rowBytes / 4),
-            (uint)(tileListBase >= 0 ? tileListBase : numExperts + 1) };
-        fixed (uint* pcPtr = pc)
-            VulkanApi.vkCmdPushConstants(cmdBuf, v.Pipeline.Layout, VkShaderStageFlags.Compute, 0, PushConstantBytes, (nint)pcPtr);
-        VulkanApi.vkCmdDispatchIndirect(cmdBuf, dispatchArgs.Handle, (ulong)dispatchArgsOffset);
     }
 
     /// <summary>Whether the 16-row twin is loaded.</summary>
@@ -280,7 +238,5 @@ public sealed class MoeGroupedMatmulKQuantMmqKernel : IDisposable
         _v32?.Dispose();
         _v64?.Dispose();
         _v16?.Dispose();
-        _gu16?.Dispose();
-        _gu32?.Dispose();
     }
 }

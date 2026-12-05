@@ -996,7 +996,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         {
             if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q4_K))
                 kernels.MoeGroupedQ4KMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Q4_K);
-            if (kernels.MoeGroupedQ4KMmq is not null) { kernels.MoeGroupedQ4KMmq.EnsureGateUp(spvDir, 32); kernels.MoeGroupedQ4KMmq.EnsureGateUp(spvDir, 16); kernels.MoeGroupedQ4KMmq.EnsureSixteenRow(spvDir); }   // #2239 prefill-B
+            kernels.MoeGroupedQ4KMmq?.EnsureSixteenRow(spvDir);   // #2239 prefill-B
             if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q5_K))
                 kernels.MoeGroupedQ5KMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Q5_K);
             kernels.MoeGroupedQ5KMmq?.EnsureSixteenRow(spvDir);   // #2239 prefill-B

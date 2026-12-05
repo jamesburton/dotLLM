@@ -70,7 +70,6 @@ internal static class MoeTileBench
         using var q4 = MoeGroupedMatmulKQuantMmqKernel.Create(device, spv, MoeGroupedKQuant.Q4_K);
         using var q5 = MoeGroupedMatmulKQuantMmqKernel.Create(device, spv, MoeGroupedKQuant.Q5_K);
         bool has16 = q4.EnsureSixteenRow(spv) & q5.EnsureSixteenRow(spv);
-        bool gu32 = q4.EnsureGateUp(spv, 32), gu16 = q4.EnsureGateUp(spv, 16);
 
         var lists = new List<VulkanDevice.Buffer>();
         (VulkanDevice.Buffer Tiles, VulkanDevice.Buffer Args, int Count) List(int tileRows, Func<int, bool> take)
@@ -96,11 +95,6 @@ internal static class MoeTileBench
             q4.RecordIndirect(c, gate, xq, xds, l.T, yG, l.A, 0, Interm, Hidden, rows, E, tn);
             q4.RecordIndirect(c, up, xq, xds, l.T, yU, l.A, 0, Interm, Hidden, rows, E, tn);
         }
-        void GateUpFused(nint c, (VulkanDevice.Buffer T, VulkanDevice.Buffer A, int N) l, int tn)
-        {
-            if (l.N == 0) return;
-            q4.RecordGateUpIndirect(c, gate, up, xq, xds, l.T, yG, yU, l.A, 0, Interm, Hidden, rows, E, tn);
-        }
         void Down(nint c, (VulkanDevice.Buffer T, VulkanDevice.Buffer A, int N) l, int tn)
         {
             if (l.N == 0) return;
@@ -111,18 +105,13 @@ internal static class MoeTileBench
         var arms = new List<(string, Action<nint>)>
         {
             ($"gate+up n32 ({l32.Count} tiles)", c => GateUp(c, l32, 32)),
-            ($"gate+up n64 ({l64.Count} tiles)", c => GateUp(c, l64, 64)),
             ($"down n32", c => Down(c, l32, 32)),
-            ($"down n64", c => Down(c, l64, 64)),
         };
         if (has16)
         {
             var l16 = List(16, _ => true); var s16 = List(16, c => c <= 16); var s32 = List(32, c => c > 16);
             arms.Add(($"gate+up n16 ({l16.Count} tiles)", c => GateUp(c, l16, 16)));
             arms.Add(($"gate+up split <=16:n16 ({s16.Count}) + n32 ({s32.Count})", c => { GateUp(c, s16, 16); GateUp(c, s32, 32); }));
-            if (gu32) arms.Add(($"gate+up FUSED n32", c => GateUpFused(c, l32, 32)));
-            if (gu16) arms.Add(($"gate+up FUSED n16", c => GateUpFused(c, l16, 16)));
-            if (gu16 && gu32) arms.Add(($"gate+up FUSED split", c => { GateUpFused(c, s16, 16); GateUpFused(c, s32, 32); }));
             arms.Add(($"down n16", c => Down(c, l16, 16)));
             arms.Add(($"down split", c => { Down(c, s16, 16); Down(c, s32, 32); }));
         }
