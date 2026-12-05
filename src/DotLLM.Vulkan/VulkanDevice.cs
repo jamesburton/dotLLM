@@ -3914,6 +3914,7 @@ public sealed class VulkanDevice : IDisposable
             nint fenceLocal = _fence;
             WaitForFenceAdaptive(fenceLocal);
             VulkanApi.vkResetFences(_device._device, 1, fenceLocal).ThrowOnError("vkResetFences SubmitContext");
+            if (_inflight.Count > 0) RetireAllPipelined();
         }
 
         // Fence wait policy. A blocking vkWaitForFences sleeps the host thread, and on this class of machine (Strix Halo UMA, Windows/WDDM) the
@@ -4030,6 +4031,92 @@ public sealed class VulkanDevice : IDisposable
             _device.ActiveHazards?.OnCommandBufferSwitch(_cmdBuf);
         }
 
+        // #2239 V4: pipelined splits. Every split submission carries its own fence and goes into _inflight; the host only waits when it
+        // needs a buffer and `depth` submissions are already queued (it then retires the OLDEST, which is normally long done). Unlike
+        // SplitSubmit there is no once-per-forward limit, so a long prefill can split per half layer (watchdog budget per submission is
+        // unchanged) without the GPU idling through fence wait + host recording + submit at every boundary.
+        private readonly Queue<(nint Cmd, nint Fence)> _inflight = new();
+        private readonly Stack<nint> _freeCmd = new();
+        private readonly Stack<nint> _freeFence = new();
+        private readonly List<nint> _ownedFences = new();
+
+        /// <summary>Diagnostic (#2239 V4): host waits taken by <see cref="SplitSubmitPipelined"/> because the ring was full.</summary>
+        public long PipelinedRingWaits { get; private set; }
+
+        /// <summary>Diagnostic (#2239 V4): pipelined split submissions since construction.</summary>
+        public long PipelinedSplits { get; private set; }
+
+        /// <summary>
+        /// Mid-forward split with no host wait and no per-forward limit (#2239 V4): ends and submits everything recorded so far with a
+        /// private fence, then re-opens recording on a free command buffer. At most <paramref name="depth"/> split submissions are in
+        /// flight; beyond that the host waits for the oldest. Same-queue submission order plus the barriers already recorded keep the
+        /// dependency chain unchanged (bit-identical results), and the final <see cref="SubmitAndWait"/> fence covers every earlier split.
+        /// </summary>
+        public unsafe void SplitSubmitPipelined(int depth = 3)
+        {
+            if (depth < 1) throw new ArgumentOutOfRangeException(nameof(depth));
+            VulkanApi.vkEndCommandBuffer(_cmdBuf).ThrowOnError("vkEndCommandBuffer SplitSubmitPipelined");
+            nint fence;
+            if (_freeFence.Count > 0) fence = _freeFence.Pop();
+            else { fence = _device.CreateUnsignalledFence(); _ownedFences.Add(fence); }
+            nint cmdBufLocal = _cmdBuf;
+            var submit = new VkSubmitInfo
+            {
+                sType = VkStructureType.SubmitInfo,
+                commandBufferCount = 1,
+                pCommandBuffers = (nint)(&cmdBufLocal),
+            };
+            _device.QueueSubmit(submit, fence, "vkQueueSubmit SplitSubmitPipelined");
+            _inflight.Enqueue((_cmdBuf, fence));
+            PipelinedSplits++;
+
+            while (_inflight.Count > depth || (_freeCmd.Count == 0 && _inflight.Count >= depth))
+            {
+                PipelinedRingWaits++;
+                RetireOldest(wait: true);
+            }
+            nint next;
+            if (_freeCmd.Count > 0) next = _freeCmd.Pop();
+            else
+            {
+                var cbai = new VkCommandBufferAllocateInfo
+                {
+                    sType = VkStructureType.CommandBufferAllocateInfo,
+                    commandPool = _pool,
+                    level = VkCommandBufferLevel.Primary,
+                    commandBufferCount = 1,
+                };
+                VulkanApi.vkAllocateCommandBuffers(_device._device, cbai, out next).ThrowOnError("vkAllocateCommandBuffers SplitSubmitPipelined");
+            }
+            _cmdBuf = next;
+            VulkanApi.vkResetCommandBuffer(_cmdBuf, 0).ThrowOnError("vkResetCommandBuffer SplitSubmitPipelined");
+            var begin = new VkCommandBufferBeginInfo
+            {
+                sType = VkStructureType.CommandBufferBeginInfo,
+                flags = VkCommandBufferUsageFlags.OneTimeSubmit,
+            };
+            VulkanApi.vkBeginCommandBuffer(_cmdBuf, begin).ThrowOnError("vkBeginCommandBuffer SplitSubmitPipelined");
+            _device.ActiveHazards?.OnCommandBufferSwitch(_cmdBuf);
+        }
+
+        private void RetireOldest(bool wait)
+        {
+            var (cmd, fence) = _inflight.Dequeue();
+            nint f = fence;
+            if (wait)
+                VulkanApi.vkWaitForFences(_device._device, 1, f, waitAll: 1, ulong.MaxValue).ThrowOnError("vkWaitForFences SplitSubmitPipelined");
+            VulkanApi.vkResetFences(_device._device, 1, f).ThrowOnError("vkResetFences SplitSubmitPipelined");
+            _freeFence.Push(fence);
+            _freeCmd.Push(cmd);
+        }
+
+        /// <summary>After the final fence of a forward: every earlier pipelined split is complete (same queue), so recycle them all.</summary>
+        private void RetireAllPipelined()
+        {
+            // Waiting is free here (the later submission's fence already signalled) and guards against a caller that skipped the final wait.
+            while (_inflight.Count > 0) RetireOldest(wait: true);
+        }
+
         /// <summary>
         /// Ends the command buffer and submits it on the queue with
         /// <paramref name="signalSemaphore"/> in <c>pSignalSemaphores</c>, so the
@@ -4136,8 +4223,11 @@ public sealed class VulkanDevice : IDisposable
                 VulkanApi.vkDestroyFence(_device._device, _fence, 0);
                 _fence = 0;
             }
+            if (_inflight.Count > 0) { try { RetireAllPipelined(); } catch { } }
+            foreach (var f in _ownedFences) VulkanApi.vkDestroyFence(_device._device, f, 0);
+            _ownedFences.Clear();
             _cmdBuf = 0; _cmdBufAlt = 0;
-            _device.DestroyPrivateCommandPool(_pool);   // frees both command buffers
+            _device.DestroyPrivateCommandPool(_pool);   // frees every command buffer allocated from it (incl. the pipelined ring)
         }
     }
 

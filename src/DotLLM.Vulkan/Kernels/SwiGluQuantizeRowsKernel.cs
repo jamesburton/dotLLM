@@ -24,15 +24,36 @@ public sealed class SwiGluQuantizeRowsKernel : IDisposable
     private readonly ComputePipeline _pipeline;
     private readonly nint _descriptorPool;
     private readonly DescriptorSetCache _descriptorCache;
+    private readonly VulkanModule? _coalModule;
+    private readonly ComputePipeline? _coalPipeline;
+    private readonly nint _coalPool;
+    private readonly DescriptorSetCache? _coalCache;
     private bool _disposed;
 
-    private SwiGluQuantizeRowsKernel(VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool)
+    /// <summary>
+    /// #2239 V4: record the coalesced twin (<c>swiglu_quantize_q8_1_rows_coal.spv</c>, eight lanes per 32-block, vec4 loads) instead of the
+    /// one-thread-per-block kernel. Bit-identical output. On by default; <c>DOTLLM_VK_SWIGLU_Q8_COAL=0</c> (or setting this) restores the original.
+    /// </summary>
+    public static bool Coalesced { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_SWIGLU_Q8_COAL") != "0";
+
+    /// <summary>Whether the coalesced twin was loaded (its SPIR-V present and the device has clustered subgroup ops).</summary>
+    public bool HasCoalesced => _coalPipeline is not null;
+
+    private SwiGluQuantizeRowsKernel(VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool,
+        VulkanModule? coalModule, ComputePipeline? coalPipeline)
     {
         _device = device;
         _module = module;
         _pipeline = pipeline;
         _descriptorPool = pool;
         _descriptorCache = new DescriptorSetCache(device, pool, pipeline, buffersPerSet: BuffersPerSet);
+        _coalModule = coalModule;
+        _coalPipeline = coalPipeline;
+        if (coalPipeline is not null)
+        {
+            _coalPool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: (uint)BuffersPerSet);
+            _coalCache = new DescriptorSetCache(device, _coalPool, coalPipeline, buffersPerSet: BuffersPerSet);
+        }
     }
 
     /// <summary>Loads <c>swiglu_quantize_q8_1_rows.spv</c>; <c>null</c> when the SPIR-V is missing.</summary>
@@ -56,11 +77,35 @@ public sealed class SwiGluQuantizeRowsKernel : IDisposable
             throw;
         }
         nint pool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: (uint)BuffersPerSet);
-        return new SwiGluQuantizeRowsKernel(device, module, pipeline, pool);
+        VulkanModule? coalModule = null;
+        ComputePipeline? coalPipeline = null;
+        string coalPath = Path.Combine(spvDir, "swiglu_quantize_q8_1_rows_coal.spv");
+        // The coalesced twin needs 8-lane clustered subgroup ops inside one subgroup: any subgroup of >= 8 lanes.
+        if (File.Exists(coalPath) && device.SubgroupSize >= 8)
+        {
+            coalModule = VulkanModule.LoadFromFile(device, coalPath);
+            try
+            {
+                Span<VkDescriptorBinding> b = stackalloc VkDescriptorBinding[BuffersPerSet];
+                for (int i = 0; i < BuffersPerSet; i++) b[i] = new VkDescriptorBinding((uint)i);
+                coalPipeline = coalModule.CreateComputePipeline(entryPoint: "main", bindings: b, pushConstantBytes: PushConstantBytes);
+            }
+            catch
+            {
+                coalModule.Dispose();
+                coalModule = null;
+                coalPipeline = null;
+            }
+        }
+        return new SwiGluQuantizeRowsKernel(device, module, pipeline, pool, coalModule, coalPipeline);
     }
 
     /// <summary>Drops every cached descriptor set; call when scratch buffers have been re-allocated.</summary>
-    internal void InvalidateDescriptorCache() => _descriptorCache.Reset();
+    internal void InvalidateDescriptorCache()
+    {
+        _descriptorCache.Reset();
+        _coalCache?.Reset();
+    }
 
     /// <summary>
     /// Records <c>Q8_1(act(gate, up))</c> over <paramref name="n"/> elements (<paramref name="n"/> a multiple of 32; the quantization rows are the
@@ -73,7 +118,11 @@ public sealed class SwiGluQuantizeRowsKernel : IDisposable
     /// <param name="xds">(scale, sum) out, <c>n/32</c> vec2.</param>
     /// <param name="n">Element count.</param>
     /// <param name="oai"><c>true</c> = gpt-oss clamped SwiGLU (alpha 1.702, limit 7), <c>false</c> = plain SwiGLU.</param>
-    public unsafe void Record(nint cmdBuf, VulkanDevice.Buffer gate, VulkanDevice.Buffer up, VulkanDevice.Buffer xq, VulkanDevice.Buffer xds, int n, bool oai)
+    public void Record(nint cmdBuf, VulkanDevice.Buffer gate, VulkanDevice.Buffer up, VulkanDevice.Buffer xq, VulkanDevice.Buffer xds, int n, bool oai)
+        => Record(cmdBuf, gate, up, xq, xds, n, oai, Coalesced);
+
+    /// <summary>Same as <see cref="Record(nint, VulkanDevice.Buffer, VulkanDevice.Buffer, VulkanDevice.Buffer, VulkanDevice.Buffer, int, bool)"/> with the variant chosen explicitly (tests / A/B).</summary>
+    public unsafe void Record(nint cmdBuf, VulkanDevice.Buffer gate, VulkanDevice.Buffer up, VulkanDevice.Buffer xq, VulkanDevice.Buffer xds, int n, bool oai, bool coalesced)
     {
         if (n <= 0 || (n % GroupSize) != 0) throw new ArgumentException($"n must be a positive multiple of {GroupSize}, got {n}", nameof(n));
         long bytes = (long)n * sizeof(float);
@@ -82,10 +131,12 @@ public sealed class SwiGluQuantizeRowsKernel : IDisposable
         if (xq.Size < QuantizeQ8_1RowsKernel.PackedBytes(1, n)) throw new ArgumentException("Packed output buffer too small.", nameof(xq));
         if (xds.Size < QuantizeQ8_1RowsKernel.ScaleBytes(1, n)) throw new ArgumentException("Scale output buffer too small.", nameof(xds));
 
+        bool coal = coalesced && _coalPipeline is not null;
+        var pipe = coal ? _coalPipeline! : _pipeline;
         Span<nint> buffers = stackalloc nint[BuffersPerSet] { gate.Handle, up.Handle, xq.Handle, xds.Handle };
-        nint descriptorSet = _descriptorCache.GetOrCreate(buffers);
-        VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Pipeline);
-        VulkanApi.vkCmdBindDescriptorSets(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Layout, 0, 1, descriptorSet, 0, 0);
+        nint descriptorSet = coal ? _coalCache!.GetOrCreate(buffers) : _descriptorCache.GetOrCreate(buffers);
+        VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, pipe.Pipeline);
+        VulkanApi.vkCmdBindDescriptorSets(cmdBuf, VkPipelineBindPoint.Compute, pipe.Layout, 0, 1, descriptorSet, 0, 0);
 
         int blocks = n / GroupSize;
         Span<uint> pc = stackalloc uint[4]
@@ -95,9 +146,10 @@ public sealed class SwiGluQuantizeRowsKernel : IDisposable
         };
         fixed (uint* pcPtr = pc)
         {
-            VulkanApi.vkCmdPushConstants(cmdBuf, _pipeline.Layout, VkShaderStageFlags.Compute, 0, PushConstantBytes, (nint)pcPtr);
+            VulkanApi.vkCmdPushConstants(cmdBuf, pipe.Layout, VkShaderStageFlags.Compute, 0, PushConstantBytes, (nint)pcPtr);
         }
-        VulkanApi.vkCmdDispatch(cmdBuf, (uint)((blocks + ThreadsPerGroup - 1) / ThreadsPerGroup), 1, 1);
+        long threads = coal ? (long)blocks * 8 : blocks;
+        VulkanApi.vkCmdDispatch(cmdBuf, (uint)((threads + ThreadsPerGroup - 1) / ThreadsPerGroup), 1, 1);
     }
 
     /// <inheritdoc/>
@@ -107,7 +159,11 @@ public sealed class SwiGluQuantizeRowsKernel : IDisposable
         _disposed = true;
         if (_descriptorPool != 0)
             VulkanApi.vkDestroyDescriptorPool(_device.Handle, _descriptorPool, 0);
+        if (_coalPool != 0)
+            VulkanApi.vkDestroyDescriptorPool(_device.Handle, _coalPool, 0);
         _pipeline.Dispose();
         _module.Dispose();
+        _coalPipeline?.Dispose();
+        _coalModule?.Dispose();
     }
 }

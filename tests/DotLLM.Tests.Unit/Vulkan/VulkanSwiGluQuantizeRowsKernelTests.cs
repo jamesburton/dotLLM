@@ -14,19 +14,30 @@ namespace DotLLM.Tests.Unit.Vulkan;
 public sealed class VulkanSwiGluQuantizeRowsKernelTests
 {
     [SkippableTheory]
-    [InlineData(1536, 4, false)]    // GLM-4.7-Flash: top-4 rows of the 1536-wide expert intermediate
-    [InlineData(2880, 4, true)]     // gpt-oss: clamped SwiGLU, 90 blocks per row
-    [InlineData(2880, 1, true)]
-    [InlineData(256, 15, false)]    // the arm's row ceiling x topK 1
-    [InlineData(2880, 15, true)]
-    [InlineData(32, 1, false)]      // single block
-    public void BitIdenticalToStandalonePair(int k, int rows, bool oai)
+    [InlineData(1536, 4, false, false)]    // GLM-4.7-Flash: top-4 rows of the 1536-wide expert intermediate
+    [InlineData(2880, 4, true, false)]     // gpt-oss: clamped SwiGLU, 90 blocks per row
+    [InlineData(2880, 1, true, false)]
+    [InlineData(256, 15, false, false)]    // the arm's row ceiling x topK 1
+    [InlineData(2880, 15, true, false)]
+    [InlineData(32, 1, false, false)]      // single block
+    // #2239 V4: the coalesced twin (8 lanes per block) over the same shapes plus the Qwen4-35B prefill shape (512 tokens x top-8, interm 512)
+    [InlineData(1536, 4, false, true)]
+    [InlineData(2880, 4, true, true)]
+    [InlineData(2880, 1, true, true)]
+    [InlineData(256, 15, false, true)]
+    [InlineData(2880, 15, true, true)]
+    [InlineData(32, 1, false, true)]
+    [InlineData(512, 4096, false, true)]
+    [InlineData(512, 4096, false, false)]
+    [InlineData(32, 3, false, true)]       // 24 lanes: a workgroup that is not a whole number of clusters' worth of 64
+    public void BitIdenticalToStandalonePair(int k, int rows, bool oai, bool coalesced)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var device = VulkanDevice.Create();
         using var fused = SwiGluQuantizeRowsKernel.TryCreate(device, spvDir) ?? throw new Xunit.Sdk.XunitException("swiglu_quantize_q8_1_rows.spv missing.");
         using var quant = QuantizeQ8_1RowsKernel.TryCreate(device, spvDir) ?? throw new Xunit.Sdk.XunitException("quantize_q8_1_rows.spv missing.");
         using var swiglu = SwiGluF32Kernel.Create(device, spvDir);
+        if (coalesced) Assert.True(fused.HasCoalesced, "swiglu_quantize_q8_1_rows_coal.spv did not load: the coalesced arm would silently test the original kernel.");
         using var gpt = VulkanGptOssKernels.Create(device, spvDir);
 
         int n = k * rows;
@@ -54,7 +65,7 @@ public sealed class VulkanSwiGluQuantizeRowsKernelTests
             else swiglu.Record(ctx.CommandBuffer, gBuf, uBuf, actBuf, n);
             KernelSupport.ComputeToComputeBarrier(ctx.CommandBuffer);
             quant.Record(ctx.CommandBuffer, actBuf, xqRef, xdsRef, rows, k);
-            fused.Record(ctx.CommandBuffer, gBuf, uBuf, xqF, xdsF, n, oai);
+            fused.Record(ctx.CommandBuffer, gBuf, uBuf, xqF, xdsF, n, oai, coalesced);
             ctx.SubmitAndWait();
         }
         uint[] a = Bits(device, xqRef, n / 4), b = Bits(device, xqF, n / 4);

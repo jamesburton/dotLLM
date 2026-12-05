@@ -602,6 +602,13 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             submit.SubmitAndWait();
         }
         void Barrier() => KernelSupport.ComputeTransferFullBarrier(cmd);
+        // #2239 V4: a half-layer boundary submits WITHOUT waiting (pipelined ring, PipelinedSplitDepth in flight) so the GPU does not idle
+        // through fence wait + host recording + submit 80 times per prefill. PipelinedSplitDepth = 0 restores the submit-and-wait split.
+        void SplitHalf()
+        {
+            if (PipelinedSplitDepth > 0) { submit.SplitSubmitPipelined(PipelinedSplitDepth); cmd = submit.CommandBuffer; PipelinedHalfSplits++; }
+            else { End(); Begin(); }
+        }
 
         // Splitting a long prefill into per-half-layer submissions keeps each under the driver watchdog (the hybrid model does the same);
         // single-token decode runs as one command buffer except at the host PLE step.
@@ -708,7 +715,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _gr.RecordWrite(cmd, _res, st.NormOutput, _gains, T, S, H);
             Barrier();
             _core.Q4Stage("gr_write_x");
-            if (splitHalves) { End(); Begin(); }
+            if (splitHalves) SplitHalf();
 
             // ── MoE ──
             GrRead(_ffnGr[il], _res, T, inject: true);
@@ -718,7 +725,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _gr.RecordWrite(cmd, _res, st.NormOutput, _gains, T, S, H);
             Barrier();
             _core.Q4Stage("gr_write_x");
-            if (splitHalves) { End(); Begin(); }
+            if (splitHalves) SplitHalf();
             if (il == splitAt) { submit.SplitSubmit(); cmd = submit.CommandBuffer; DecodeSplits++; }
 
             if (Trace is { } tr)
@@ -935,6 +942,16 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <c>DOTLLM_VK_Q4E_PREFETCH=0</c> turns it off at startup (A/B diagnostic - it never changes a result, only when the table pages become resident).
     /// </summary>
     public static bool NgramPrefetch { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PREFETCH") != "0";
+
+    /// <summary>
+    /// #2239 V4: split submissions a long prefill keeps in flight at a half-layer boundary (0 = the old submit-and-wait split). Default 3;
+    /// <c>DOTLLM_VK_Q4E_SPLIT_DEPTH</c> at startup or setting this per call (A/B). Bit-identical either way: same queue, same barriers.
+    /// </summary>
+    public static int PipelinedSplitDepth { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_SPLIT_DEPTH"), out int sd) && sd >= 0 ? sd : 3;
+
+    /// <summary>Test hook (#2239 V4): half-layer boundaries recorded as pipelined (no-wait) splits.</summary>
+    public long PipelinedHalfSplits { get; private set; }
 
     private static int SplitHalvesAbove =
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_SPLIT_ABOVE"), out int sa) && sa >= 1 ? sa : 16;
