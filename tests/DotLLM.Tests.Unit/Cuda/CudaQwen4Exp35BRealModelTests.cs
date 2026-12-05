@@ -29,6 +29,10 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
     }
 
     private Qwen4Exp35BRealModelTests.KlScore ScoreCuda(string ptx, string file, int maxChunks, int sub, int ctx, Func<ModelConfig, ModelConfig>? mutate = null)
+        => ScoreCuda(ptx, file, maxChunks, sub, ctx, out _, out _, mutate);
+
+    private Qwen4Exp35BRealModelTests.KlScore ScoreCuda(string ptx, string file, int maxChunks, int sub, int ctx, out int cpuLayers, out long streamed,
+        Func<ModelConfig, ModelConfig>? mutate = null)
     {
         using var gguf = GgufFile.Open(Qwen4Exp35BRealModelTests.FindGguf()!);
         var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
@@ -48,6 +52,7 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         }, cfg.VocabSize, file, maxChunks, sub);
         output.WriteLine($"CUDA vs llama.cpp CPU [{file}]: mean KL {s.MeanKl:E3} max {s.MaxKl:E3} top-1 {s.Top1:P1} over {s.N} positions ({sw.Elapsed.TotalSeconds:F0}s); " +
                          $"CPU-leg experts {cuda.CpuMoeExpertsComputed}, streamed {cuda.CpuMoeExpertsStreamed}");
+        cpuLayers = cuda.CpuMoeLayers; streamed = cuda.CpuMoeExpertsStreamed;
         return s;
     }
 
@@ -76,8 +81,11 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
     public void Cuda_Kl_OnA8KChunk_WhereTheQsaIndexerSelects()
     {
         SkipUnlessReady("wiki-c8192.kld", out string ptx);
-        var s = ScoreCuda(ptx, "wiki-c8192.kld", 1, 128, 8192);
+        var s = ScoreCuda(ptx, "wiki-c8192.kld", 1, 128, 8192, out int cpuLayers, out long streamed);
         Assert.True(s.MeanKl < CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl, $"mean KL {s.MeanKl:E3} above {CudaGateFactor} x the noise floor");
         Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
+        // 128-token sub-chunks over CPU-expert layers with mixed bank layouts: the per-layout GPU streaming legs must have taken part of the prefill.
+        if (cpuLayers > 0 && DotLLM.Cuda.CudaTransformerModel.StreamCpuExperts)
+            Assert.True(streamed > 0, "no expert of a CPU layer was streamed to the GPU on 128-token calls: the streaming legs did not engage");
     }
 }

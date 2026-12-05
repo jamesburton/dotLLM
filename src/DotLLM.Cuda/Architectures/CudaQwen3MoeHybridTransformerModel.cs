@@ -1708,7 +1708,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
         // Routed-expert raw-quant view + shared expert F32 weights (small).
         MoeLayerWeights moeHost = TransformerWeights.LoadDeepSeekMoeLayer(
-            layerIdx, dataBase, tensors, config, owned, skipRoutedF32Only: true);
+            layerIdx, dataBase, tensors, config, owned, skipRoutedF32Only: true,
+            skipSharedDequant: qwen4Exp ? true : null);   // #2184: qwen4exp reads the raw shared-expert blocks; no host F32 copy
         DeviceMoe moeDev = UploadMoeLayer(moeHost, hiddenSize, allocs, uploadRouted: !hostExperts, sharedRaw: qwen4Exp);   // #2184: CPU-expert layers keep their banks in the mmap
 
         return new DeviceLayer
@@ -1900,6 +1901,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // #2184: qwen4exp keeps the shared expert in the file's quantization (raw blocks; the GEMMs dequantize in registers / per tile).
         bool raw = sharedRaw && numShared == 1 && moe.SharedGateRaw is { Length: 1 } && moe.SharedGateRaw[0] != 0
             && moe.SharedUpRaw is { Length: 1 } && moe.SharedUpRaw[0] != 0 && moe.SharedDownRaw is { Length: 1 } && moe.SharedDownRaw[0] != 0;
+        if (sharedRaw && numShared > 0 && !raw)
+            throw new InvalidDataException("Qwen4Exp CUDA: the shared expert has no raw tensor views (the loader skipped its F32 copy); cannot upload it.");
         for (int s = 0; s < numShared && raw; s++)
         {
             long gb = Dequantize.RowByteSize(hiddenSize, moe.SharedGateRawQt) * moe.SharedIntermediateSize;

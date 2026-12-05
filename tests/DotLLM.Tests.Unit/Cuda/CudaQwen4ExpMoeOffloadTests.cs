@@ -22,7 +22,7 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
 
     public static IEnumerable<object[]> Cases()
     {
-        foreach (int variant in new[] { 0, CudaQwen4ExpParityTests.RealMixVariant })
+        foreach (int variant in new[] { 4, CudaQwen4ExpParityTests.RealMixVariant })   // kq256-kquant (Q4_K banks) and the UD-Q4_K_M mix
             foreach (int cpuLayers in new[] { 2, MoeOffloadOptions.AllLayers })
                 foreach (bool stream in new[] { true, false })
                     yield return [variant, cpuLayers, stream];
@@ -39,7 +39,7 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
         try
         {
             using var rig = new Q4eCudaRig(CudaQwen4ExpParityTests.Build(variant));
-            bool quant = variant != 0;
+            bool quant = true;
             int V = rig.Config.VocabSize, T = 37;
             var ids = VulkanQwen4ExpParityTests.Ids(T, V, seed: 11);
             var pos = Enumerable.Range(0, T).ToArray();
@@ -80,6 +80,21 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
             Assert.True(relRes < (quant ? QuantRelL2 : F32RelL2), $"CPU-expert layers diverge from the resident CUDA model: relL2 {relRes:E3}");
         }
         finally { CudaTransformerModelStreamSwitch.Set(saved); }
+    }
+
+    /// <summary>F32 routed banks (synthetic checkpoints only) cannot go to the CPU leg: refused by name before any upload.</summary>
+    [SkippableFact]
+    public void F32Banks_OnTheCpuLeg_AreRefusedByName()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Q4eCudaRig(CudaQwen4ExpParityTests.Build(0));
+        var ex = Assert.Throws<NotSupportedException>(() =>
+        {
+            using var m = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Compact, out var g, new MoeOffloadOptions { CpuMoeLayers = 1 });
+            g.Dispose();
+        });
+        output.WriteLine(ex.Message);
+        Assert.Contains("ffn_", ex.Message);
     }
 
     /// <summary>The planner keeps every expert resident when the model fits (auto), and an explicit layer count is honoured.</summary>

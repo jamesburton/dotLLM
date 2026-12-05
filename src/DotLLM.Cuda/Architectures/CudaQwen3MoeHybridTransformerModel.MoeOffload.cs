@@ -90,7 +90,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         long kept = 0;
         int n = 0;
         for (int l = 0; l < routed.Length; l++)
-            if (l < cpu && routed[l] > 0) { kept += routed[l]; n++; }
+            if (l < cpu && routed[l] > 0)
+            {
+                kept += routed[l]; n++;
+                // The CPU leg reads quantized banks from the mapping; this host skips the F32 copies of F32 banks (synthetic checkpoints only), so it refuses them by name.
+                foreach (string p in new[] { "gate", "up", "down" })
+                    if (gguf.TensorsByName.TryGetValue($"blk.{l}.ffn_{p}_exps.weight", out var t) && t.QuantizationType is QuantizationType.F32)
+                        throw new NotSupportedException($"Qwen4Exp CUDA: routed experts on the CPU leg (--cpu-moe / --n-cpu-moe / auto) need quantized banks; blk.{l}.ffn_{p}_exps.weight is F32.");
+            }
         string summary = $"MoE experts on CPU: {n} of {config.NumLayers} layer(s) (--n-cpu-moe {(cpu == MoeOffloadOptions.AllLayers ? "all" : cpu.ToString())}), "
             + $"{kept / 1048576} MiB read from the mmap'd GGUF; {(weightBytes - kept) / 1048576} MiB device weights, {(long)free / 1048576} MiB free, "
             + $"{reserve / 1048576} MiB reserved (KV for {ctx} tokens included).";
