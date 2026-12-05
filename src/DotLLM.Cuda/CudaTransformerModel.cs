@@ -1242,6 +1242,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             kernels, gguf, cpuWeights, deviceId, ropeTheta, ropeDim, ropeType, vramWarning);
         model._moeHost = moeHost;
         model.CpuMoeLayers = cpuMoeLayers;
+        // Page-locked on purpose: WDDM reports the locked expert span as shared GPU usage, which is not a spill (#2184 review S8).
+        model._spillMonitor.ExcludeExpectedSharedBytes(moeHost?.Stream?.RegisteredBytes ?? 0);
         return model;
         }
         catch

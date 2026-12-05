@@ -17,7 +17,6 @@ namespace DotLLM.Cuda.Architectures;
 /// indexer (block-pooled sparse attention) and the n-gram (PLE) branch. It therefore composes this class (the way the Vulkan host does) instead of forking its
 /// ~1500 lines of GDN / MoE / quantized-GEMM machinery: <see cref="LoadQwen4ExpFromGguf"/> loads a trunk in "Q4 mode" and <see cref="ForwardQwen4Exp"/> is the layer
 /// loop. Runtime LoRA, recurrent checkpointing, KV bookkeeping and the MoE expert LoRA hooks are this class's own.
-/// <b>Build-verified only on the dev host (no NVIDIA GPU).</b>
 /// </summary>
 public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHeadUnavailable
 {

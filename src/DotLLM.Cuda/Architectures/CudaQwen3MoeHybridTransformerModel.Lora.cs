@@ -15,7 +15,6 @@ namespace DotLLM.Cuda.Architectures;
 /// (<see cref="Qwen3MoeHybridLora.RequireKnownSites"/>). Factors are resident as F16 (<see cref="CudaLoraWeightsF16"/>, the #2101 approach) and the
 /// delta is the fused low-rank kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110) per expert site with an F32 stage-1 tmp by default, BF16 opt-in (<see cref="CudaMoeLoraHook"/>); no F32 widen scratch.
 /// While an adapter is active the MoE layer takes the per-expert loop (no device-routed decode, no bucketed prefill, no grouped GEMV). There is no decode graph.
-/// <b>Build-verified only on the dev host (no NVIDIA GPU).</b>
 /// </summary>
 public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
 {

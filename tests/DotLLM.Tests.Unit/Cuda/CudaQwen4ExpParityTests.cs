@@ -90,15 +90,17 @@ internal static class Q4eCudaEnv
 /// heads). Two precision arms: <see cref="CudaQwen4ExpPrecision.Reference"/> (F32 residual / indexer state, isolates logic errors) and the shipping
 /// <see cref="CudaQwen4ExpPrecision.Compact"/> (BF16 residual, F16 indexer; looser bound, reports the measured error). The sparse-QSA tests use a 4-block budget so
 /// selection is active at a few dozen tokens, and carry a sensitivity control (the dense CPU forward must differ from the sparse one).
-/// <b>Not run on the dev host (no NVIDIA GPU): the RTX 3060 run is the evidence. All bounds are provisional until measured.</b>
+/// Run on the RTX 3060 box (framework); each bound's comment records the measurement it was set from.
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection(CudaCollection.Name)]
 public sealed class CudaQwen4ExpParityTests
 {
     // Reference differs from the CPU oracle by F16 K/V storage, F16 GEMM staging and summation order only. RTX 3060 (2026-12-05, f406f268e): F32 fixtures
-    // relL2 <= 3.3e-5, KL <= 1e-9 (prefill and decode).
-    private const double RefRelL2 = 5e-3, RefKl = 5e-4;
+    // relL2 <= 3.3e-5, KL <= 1e-9 (prefill and decode). Bounds: ~3x relL2 and 100x KL headroom (#2184 review S5: 5e-3 / 5e-4 could not see a 100x regression).
+    private const double RefRelL2 = 1e-4, RefKl = 1e-7;
+    // Mutant / sensitivity floor: the old generic parity bound x 10 (a mutant must move the logits by 5e-2, whatever the healthy bound is).
+    private const double MutantRelL2 = 5e-2;
     // Quantized weights add the activation quantization of the CUDA paths (Q8_1 MMQ input at T == 1, F16 dequant + HGEMM above), which the CPU oracle's
     // own activation quantization does not reproduce. Measured (same run): relL2 1.19e-2 .. 1.89e-2, KL 1.8e-4 .. 3.0e-4 over four quantized fixtures
     // (the 5e-3 provisional bound failed them all). Bounds: ~2.5x relL2 and ~7x KL headroom; the Vulkan suite's quantized bounds are 0.08 / 0.02.
@@ -224,7 +226,7 @@ public sealed class CudaQwen4ExpParityTests
         double denseVsSparse = 0;
         for (int r = 30; r < T; r++) denseVsSparse = Math.Max(denseVsSparse, VulkanQwen4ExpParityTests.Compare(Q4eCudaRig.Row(sparseCpu, r), Q4eCudaRig.Row(denseCpu, r)).RelL2);
         _out.WriteLine($"control: CPU dense vs sparse worst relL2 {denseVsSparse:E3}");
-        Assert.True(denseVsSparse > 10 * RefRelL2, $"the sparse fixture is insensitive to selection ({denseVsSparse:E3}); the test could not fail");
+        Assert.True(denseVsSparse > MutantRelL2, $"the sparse fixture is insensitive to selection ({denseVsSparse:E3}); the test could not fail");
 
         var kv = cuda.CreateKvCache(rig.Config.MaxSequenceLength);
         using var g = cuda.Forward(ids, pos, -1, kv);
@@ -431,7 +433,7 @@ public sealed class CudaQwen4ExpParityTests
         using (var b = cuda.Forward(ids.AsSpan(45), pos.AsSpan(45), -1, kv))
             for (int r = 0; r < b.Shape[0]; r++) worst = Math.Max(worst, VulkanQwen4ExpParityTests.Compare(Q4eCudaRig.Row(cpu, 45 + r), Q4eCudaRig.Row(b, r)).RelL2);
         _out.WriteLine($"mutant {mutant}: worst relL2 {worst:E3}");
-        Assert.True(worst > 10 * RefRelL2, $"mutant {mutant} survived: relL2 {worst:E3} is within 10x the parity bound");
+        Assert.True(worst > MutantRelL2, $"mutant {mutant} survived: relL2 {worst:E3} is within the mutant floor {MutantRelL2:E1}");
     }
 
     /// <summary>Reports the per-component device bytes of the loaded model for the PR table (no assertion beyond sanity).</summary>

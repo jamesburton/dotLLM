@@ -26,7 +26,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     public long CpuMoeExpertsComputed => _moeHostLeg?.ExpertsComputed ?? 0;
 
     /// <summary>Routed experts of CPU layers streamed to the device for multi-token calls so far.</summary>
-    public long CpuMoeExpertsStreamed => _moeHostLeg?.Stream?.ExpertsStreamed ?? 0;
+    public long CpuMoeExpertsStreamed
+    {
+        get
+        {
+            // One stream per bank layout; the leg's current stream is only the last layout selected (#2184 review S7), so sum over all of them.
+            long total = 0;
+            foreach (var s in _moeStreams.Values) total += s?.ExpertsStreamed ?? 0;
+            return _moeStreams.Count > 0 ? total : _moeHostLeg?.Stream?.ExpertsStreamed ?? 0;
+        }
+    }
 
     /// <summary>The load-time placement decision (for logs and tests), or null when no offload was considered.</summary>
     public string? MoeOffloadSummary { get; private set; }
@@ -81,18 +90,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         int ctx = Math.Min(options.ContextTokens ?? 4096, config.MaxSequenceLength);
         long kvBytes = (long)ctx * attentionLayers * 2 * config.NumKvHeads * config.HeadDim * sizeof(ushort);
         long reserve = (options.ReserveMib ?? 512) * 1048576L + kvBytes;
-        int cpu = CudaTransformerModel.PlanCpuMoeLayers(options, routed, autoEligible: true, weightBytes, (long)free, reserve);
-        if (cpu > 0 && CudaTransformerModel.StreamCpuExperts && config.Moe is { NumExperts: > 0 } moe)
-        {
-            long ring = CudaMoeExpertStream.RingBytes(routed.Max() / moe.NumExperts) * DistinctMoeLayouts(gguf.TensorsByName, config.NumLayers);
-            cpu = CudaTransformerModel.PlanCpuMoeLayers(options, routed, autoEligible: true, weightBytes, (long)free, reserve + ring + CudaMoeExpertStream.RingMarginBytes);
-        }
-        long kept = 0;
+        long ringBytes = CudaTransformerModel.StreamCpuExperts && config.Moe is { NumExperts: > 0 } moe
+            ? CudaMoeExpertStream.RingBytes(routed.Max() / moe.NumExperts) * DistinctMoeLayouts(gguf.TensorsByName, config.NumLayers)
+            : 0;
+        // Plan and admission in one pure step (every mode is admitted, off included; see PlanAndAdmit).
+        int cpu = PlanAndAdmit(options, routed, weightBytes, (long)free, reserve, ringBytes, out long kept);
         int n = 0;
         for (int l = 0; l < routed.Length; l++)
             if (l < cpu && routed[l] > 0)
             {
-                kept += routed[l]; n++;
+                n++;
                 // The CPU leg reads quantized banks from the mapping; this host skips the F32 copies of F32 banks (synthetic checkpoints only), so it refuses them by name.
                 foreach (string p in new[] { "gate", "up", "down" })
                     if (gguf.TensorsByName.TryGetValue($"blk.{l}.ffn_{p}_exps.weight", out var t) && t.QuantizationType is QuantizationType.F32)
@@ -101,11 +108,48 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         string summary = $"MoE experts on CPU: {n} of {config.NumLayers} layer(s) (--n-cpu-moe {(cpu == MoeOffloadOptions.AllLayers ? "all" : cpu.ToString())}), "
             + $"{kept / 1048576} MiB read from the mmap'd GGUF; {(weightBytes - kept) / 1048576} MiB device weights, {(long)free / 1048576} MiB free, "
             + $"{reserve / 1048576} MiB reserved (KV for {ctx} tokens included).";
-        // #1848: weights that still do not fit are refused before the upload, never spilled by WDDM into shared memory.
-        if (options.Mode != MoeOffloadMode.Off && !DeviceMemoryBudget.Fits((long)free, weightBytes - kept, reserve))
-            throw new DeviceMemoryAdmissionException(DeviceMemoryBudget.DescribeRefusal("Qwen4Exp device weights (routed experts on the CPU where planned)",
-                weightBytes - kept, (long)free, reserve, "pass a smaller --ctx-size, put every expert on the CPU with --cpu-moe, or free GPU memory"));
         return (cpu, summary);
+    }
+
+    /// <summary>
+    /// The pure core of the hybrid host's placement (#2184): the CPU-expert layer count for the given budget (leaving room for the streaming ring of
+    /// <paramref name="ringBytes"/> once any layer is on the CPU), then the admission of the device weights that remain. #1848: weights that still do not
+    /// fit are refused before the first allocation, never spilled by WDDM into shared memory; every offload mode is admitted, <c>off</c> included (it keeps
+    /// every expert resident, so the full model has to fit).
+    /// </summary>
+    /// <param name="options">Resolved offload options.</param>
+    /// <param name="routed">Bytes of each layer's routed banks.</param>
+    /// <param name="weightBytes">Device bytes of the trunk with every expert resident.</param>
+    /// <param name="free">Measured free device memory.</param>
+    /// <param name="reserve">Bytes to leave free (reserve + KV cache).</param>
+    /// <param name="ringBytes">Streaming ring bytes (0 when the GPU leg is off).</param>
+    /// <param name="kept">Bytes of routed banks left on the CPU.</param>
+    /// <returns>Layers whose index is below the result keep their experts on the CPU.</returns>
+    /// <exception cref="DeviceMemoryAdmissionException">The device weights plus the reserve do not fit the free memory.</exception>
+    internal static int PlanAndAdmit(MoeOffloadOptions options, long[] routed, long weightBytes, long free, long reserve, long ringBytes, out long kept)
+    {
+        int cpu = CudaTransformerModel.PlanCpuMoeLayers(options, routed, autoEligible: true, weightBytes, free, reserve);
+        if (cpu > 0 && ringBytes > 0)
+            cpu = CudaTransformerModel.PlanCpuMoeLayers(options, routed, autoEligible: true, weightBytes, free, reserve + ringBytes + CudaMoeExpertStream.RingMarginBytes);
+        kept = 0;
+        for (int l = 0; l < routed.Length; l++)
+            if (l < cpu && routed[l] > 0) kept += routed[l];
+        AdmitDeviceWeights(free, weightBytes - kept, reserve, options.Mode);
+        return cpu;
+    }
+
+    /// <summary>
+    /// Admission before allocation (#2184): throws <see cref="DeviceMemoryAdmissionException"/> when <paramref name="deviceBytes"/> plus
+    /// <paramref name="reserve"/> do not fit <paramref name="free"/>. Runs in every offload mode, <c>off</c> included.
+    /// </summary>
+    internal static void AdmitDeviceWeights(long free, long deviceBytes, long reserve, MoeOffloadMode mode)
+    {
+        if (DeviceMemoryBudget.Fits(free, deviceBytes, reserve)) return;
+        string hint = mode == MoeOffloadMode.Off
+            ? "--moe-offload off keeps every expert on the device: use --cpu-moe (all experts) or --n-cpu-moe N, or --moe-offload auto, or pass a smaller --ctx-size, or free GPU memory"
+            : "pass a smaller --ctx-size, put every expert on the CPU with --cpu-moe, or free GPU memory";
+        throw new DeviceMemoryAdmissionException(DeviceMemoryBudget.DescribeRefusal("Qwen4Exp device weights (routed experts on the CPU where planned)",
+            deviceBytes, free, reserve, hint));
     }
 
     /// <summary>True when <paramref name="layer"/> runs its routed experts on the CPU leg.</summary>
@@ -114,7 +158,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     // GPU streaming legs of the CPU-expert layers, one per bank layout (the released UD-Q4_K_M mixes IQ4_XS / Q4_K / Q5_K gate+up and Q5_K / Q6_K
     // down across layers; one stream serves one layout), all reading one shared page-locked span of the mapped file.
     private readonly Dictionary<(QuantizationType, QuantizationType, QuantizationType, int, int, int), CudaMoeExpertStream?> _moeStreams = [];
-    private nint _moeStreamSpan;
+    private CudaMoeExpertStream.RegisteredSpan? _moeStreamSpan;
 
     private static (QuantizationType, QuantizationType, QuantizationType, int, int, int) MoeLayout(DotLLM.Models.Architectures.MoeLayerWeights m)
         => (m.GateExpsRawQt, m.UpExpsRawQt, m.DownExpsRawQt, m.HiddenSize, m.IntermediateSize, m.NumExperts);
@@ -150,9 +194,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             return;
         }
         _moeStreamSpan = CudaMoeExpertStream.RegisterSpan(hostLayers, log, out long locked);
-        if (_moeStreamSpan == 0) return;
+        if (_moeStreamSpan is null) return;
         // WDDM reports page-locked host memory as the process's shared GPU usage as the pages get locked; measured on the RTX 3060 box, the spill monitor
         // warned "16670 MiB above its post-load level" for exactly the 16656 MiB span. It is not a spill.
+        // Limitation: the baseline is raised by the whole span at once, not as the pages are locked, so a real spill that happens during the
+        // registration window of this one call is masked by the allowance. Acceptable: the span is registered in a single call at load.
         _spillMonitor.ExcludeExpectedSharedBytes(locked);
         foreach (var g in groups) _moeStreams[g.Key] = CudaMoeExpertStream.TryCreate(g.ToList(), log, _moeStreamSpan);
         log($"MoE expert streaming: {groups.Count} bank layouts among the CPU-expert layers, one streaming ring each (allocated on first prefill).");
@@ -168,11 +214,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>Disposes every streaming ring and the shared page-locked span (the leg itself is disposed by the caller).</summary>
     private void DisposeMoeStreams()
     {
-        if (_moeHostLeg is { } leg && _moeStreams.Count > 1) leg.Stream = null;   // the leg disposes only its current stream; these are ours
-        if (_moeStreams.Count > 1)
+        bool shared = _moeStreamSpan is not null || _moeStreams.Count > 1;   // several layouts: the streams borrow our span and the leg does not own them
+        if (_moeHostLeg is { } leg && shared) leg.Stream = null;   // the leg disposes only its current stream; these are ours
+        if (shared)
             foreach (var s in _moeStreams.Values) s?.Dispose();
         _moeStreams.Clear();
         CudaMoeExpertStream.UnregisterSpan(_moeStreamSpan);
-        _moeStreamSpan = 0;
+        _moeStreamSpan = null;
     }
 }

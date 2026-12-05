@@ -440,14 +440,15 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         int cpuMoeLayers = 0;
         string? moeSummary = null;
         Action<string> moeLog = moeOffload?.Log ?? Console.Error.WriteLine;
-        if (moeOffload is not null)
         {
             int attnLayers = 0;
             for (int i = 0; i < config.NumLayers; i++) if (config.HybridLayout!.LayerKind[i] == HybridLayerKind.Attention) attnLayers++;
-            (cpuMoeLayers, moeSummary) = PlanHybridCpuMoe(moeOffload, gguf, config, attnLayers);
+            // No options = every expert resident, admitted like --moe-offload off: the fit check runs in every mode, before the first allocation (#2184 review B1).
+            var planned = PlanHybridCpuMoe(moeOffload ?? new MoeOffloadOptions { Mode = MoeOffloadMode.Off }, gguf, config, attnLayers);
+            if (moeOffload is not null) (cpuMoeLayers, moeSummary) = planned;
             if (cpuMoeLayers > 0)
             {
-                int threads = moeOffload.CpuThreads ?? CudaTransformerModel.DefaultCpuLegThreads();
+                int threads = moeOffload!.CpuThreads ?? CudaTransformerModel.DefaultCpuLegThreads();
                 moeSummary += $" CPU leg: {threads} thread(s).";
                 moeLog(moeSummary);
                 moeHostLeg = new CudaMoeHostExperts(threads, packedLegacyExperts: false);
@@ -614,7 +615,18 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             ropeTheta, ropeDim,
             state, gdnCache, stream, cublas, context, kernels, deviceId,
             moeScratch);
-        if (moeHostLeg is not null) built.AttachCpuMoeLeg(moeHostLeg, cpuMoeLayers, moeSummary!, moeLog);
+        if (moeHostLeg is not null)
+        {
+            try { built.AttachCpuMoeLeg(moeHostLeg, cpuMoeLayers, moeSummary!, moeLog); }
+            catch
+            {
+                // The catch below frees every other part by hand (built.Dispose would free them twice); what only `built` owns is the page-locked
+                // expert span (~16 GiB on the 35B) and the streaming rings' events (#2184 review S1).
+                built.DisposeMoeStreams();
+                built._spillMonitor.Dispose();
+                throw;
+            }
+        }
         else built.MoeOffloadSummary = moeSummary;
         return built;
         }
@@ -1630,7 +1642,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// #2089 (#2082): runs a narrowed (BF16-on-device) GDN gate. The gate is tiny (NVHead x hidden), so it is widened into a bounded, admitted, grow-only
     /// F32 scratch (BF16 to F32 is an exact shift) and run through the same cuBLAS LinearF32 as an F32-declared gate, so the result is bit-identical to
     /// the F32 route (the F16 dequant route a BF16 tensor takes through <see cref="Gemm"/> would also round the activations to F16).
-    /// Build-verified only: no CUDA GPU was reachable when this was written.
     /// </summary>
     private void GemmGdnGateBf16(nint weightBf16, nint x, nint y, int m, int k, int seqLen)
     {
