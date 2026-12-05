@@ -274,8 +274,8 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
     private sealed record CpuLegResult(float EffectResident, float ErrVsResident, float EffectCpu, float ErrVsCpu, long Computed, float BaseDiff, double RelL2VsResident,
         long Streamed, double BaseFloorL2);
 
-    // The CPU-leg comparison's adapter scale: 3x the class default. The CPU leg's expert kernels quantize their activations (Q8_K) and the device's do not, so the
-    // CPU-leg model and the resident model differ by an ADDITIVE floor that does not shrink with the adapter (RTX 3060, 2026-12-05: |base_leg - base_resident|_2 =
+    // The CPU-leg comparison's adapter scale: 3x the class default. The CPU leg's Q4_K expert kernels quantize their activations to Q8_K and the device's expert
+    // GEMMs round differently, so the CPU-leg model and the resident model differ by an ADDITIVE floor that does not shrink with the adapter (RTX 3060, 2026-12-05: |base_leg - base_resident|_2 =
     // 0.18 with every expert on the CPU leg, and |effect_leg - effect_resident|_2 = 0.11-0.28 for every alpha from x0.1 to x3, i.e. effect relL2 1.23 / 0.42 / 0.195 /
     // 0.031). It is not routing: the top-k ids of the two CUDA models agree in 95 of 96 (row, layer) pairs at x1 and in all of them at x3. It is not the LoRA math: the
     // CPU leg's kernel matches a double-precision merged reference with fixed routing (MoeRoutedLoraDoubleReferenceTests, effect relL2 1.5e-2). At x3 the adapter's
