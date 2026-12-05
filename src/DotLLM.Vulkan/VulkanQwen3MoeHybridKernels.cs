@@ -998,7 +998,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
             if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Iq4Xs))
                 kernels.MoeGroupedIq4XsMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Iq4Xs);
             kernels.SwiGluQuantizeRows = SwiGluQuantizeRowsKernel.TryCreate(device, spvDir);
-            if (kernels.MoeGroupedQ4KMmq is not null)
+            if (kernels.MoeGroupedQ4KMmq is not null && VulkanQwen3MoeHybridTransformerModel.Cm1GateUp)   // #2239 V4: only when the (measured-neutral) A/B switch is on at load
             {
                 kernels.MoeGroupedQ4KCm1N32 = MatMulMmqCm1Kernel.TryCreate(device, spvDir, QuantizationType.Q4_K, grouped: true, rowTile: 32);
                 kernels.MoeGroupedQ4KCm1N64 = MatMulMmqCm1Kernel.TryCreate(device, spvDir, QuantizationType.Q4_K, grouped: true, rowTile: 64);
