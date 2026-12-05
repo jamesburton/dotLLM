@@ -354,7 +354,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     }
 
     /// <inheritdoc/>
-    public void ResetSequenceState() => _defaultState.Reset();
+    public void ResetSequenceState() { _core.Q4Submit.DrainPipelined(); _defaultState.Reset(); }   // drain first: an aborted pipelined forward may still be writing the state (#2239 V4)
 
     /// <summary>Test hook (#2239 prefill-B): fill every forward scratch buffer (residual, group-norm output, low-rank, mix, gains, head residual) with NaN, so a
     /// stage that is skipped cannot pass on the previous forward's leftovers.</summary>
@@ -541,6 +541,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                                 IKvCache? kvCache, bool lastTokenLogitsOnly, VulkanQwen4ExpMtpState? mtp = null, int snapRows = 0, bool allRows = false)
     {
         ArgumentNullException.ThrowIfNull(state);
+        // A previous forward that threw mid-recording may have split submissions still in flight: finish them BEFORE state.Reset() / any
+        // buffer is re-created or overwritten, or they would race the new forward's host writes (#2239 V4).
+        _core.Q4Submit.DrainPipelined();
         if (snapRows == 0 && tokenIds.Length > MaxRowsPerForward && tokenIds.Length == positions.Length)
             return ForwardChunked(tokenIds, positions, deviceId, state, kvCache, lastTokenLogitsOnly, allRows, MaxRowsPerForward, mtp);
         if (snapRows > 0 && !ReferenceEquals(state, _defaultState))
@@ -624,7 +627,11 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         {
             if (++halvesSinceSplit < halvesPerSubmit) return;
             halvesSinceSplit = 0;
-            if (PipelinedSplitDepth > 0) { submit.SplitSubmitPipelined(PipelinedSplitDepth); cmd = submit.CommandBuffer; PipelinedHalfSplits++; }
+            if (PipelinedSplitDepth > 0)
+            {
+                submit.SplitSubmitPipelined(PipelinedSplitDepth); cmd = submit.CommandBuffer; PipelinedHalfSplits++;
+                SplitFaultHook?.Invoke(PipelinedHalfSplits);
+            }
             else { End(); Begin(); }
             _core.Q4Stage("~split_gap");   // profile-only: the boundary's idle time gets its own row instead of landing in the next half's first stage
         }
@@ -1001,6 +1008,15 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     /// <summary>Perturbation (#2239 V4, timing attribution only - outputs are garbage): skip the 4-row inject GEMM of every gated-residual read.</summary>
     internal static bool PerturbSkipInject { get; set; }
+
+    /// <summary>Test hook (#2239 V4): called after every pipelined split with the running split count; a test throws from it to abort a forward mid-recording with submissions in flight.</summary>
+    internal static Action<long>? SplitFaultHook { get; set; }
+
+    /// <summary>Test hook (#2239 V4): pipelined split submissions not yet retired.</summary>
+    internal int InFlightSplits => _core.Q4Submit.InFlightSplits;
+
+    /// <summary>Test hook (#2239 V4): times a forward found submissions left in flight by an aborted one and drained them.</summary>
+    internal long OrphanDrains => _core.Q4Submit.OrphanDrains;
 
     /// <summary>Test hook (#2239 V4): half-layer boundaries recorded as pipelined (no-wait) splits.</summary>
     public long PipelinedHalfSplits { get; private set; }

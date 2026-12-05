@@ -32,4 +32,17 @@ public sealed class Qwen4ExpMtpHeadFindTests : IDisposable
         File.WriteAllBytes(shard, [0]);
         Assert.Null(Qwen4ExpMtpHeadResolver.Find(shard));
     }
+
+    [Fact]
+    public void Find_BrokenSymlink_IsSkippedNotThrown()
+    {
+        string quant = Path.Combine(_root, "UD-Q4_K_M"), mtp = Path.Combine(_root, "MTP");
+        Directory.CreateDirectory(quant); Directory.CreateDirectory(mtp);
+        string shard = Path.Combine(quant, "m-00001-of-00002.gguf");
+        File.WriteAllBytes(shard, [0]);
+        string good = Path.Combine(mtp, "mtp-good.gguf"); File.WriteAllBytes(good, [0, 0]);
+        try { File.CreateSymbolicLink(Path.Combine(mtp, "mtp-broken.gguf"), Path.Combine(_root, "does-not-exist.gguf")); }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException) { return; }   // no symlink privilege here
+        Assert.Equal(good, Qwen4ExpMtpHeadResolver.Find(shard));
+    }
 }

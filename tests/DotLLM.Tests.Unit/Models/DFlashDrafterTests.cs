@@ -458,6 +458,21 @@ public sealed unsafe class DFlashDrafterTests : IDisposable
         => AssertTokenIdentical(_dir, Cpu, snapshots, _out);
 
     /// <summary>
+    /// DFlash under a LoRA adapter (#2143): the verify and replay forwards carry the adapter, so MTP-decoder rounds drafted by the (base) DFlash drafter
+    /// emit exactly plain greedy decode of the adapter-applied trunk, across accepted and rejected rounds; the adapter changes that output. Under an
+    /// adapter the row-snapshot verify is skipped, so both arms take checkpoint + replay. Vulkan / CUDA: <c>VulkanDFlashTests</c> / <c>CudaDFlashTests</c>.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WithAdapter_SpeculativeDecode_WithDFlash_IsTokenIdenticalToAdapterGreedy(bool snapshots)
+        => AssertTokenIdentical(_dir, Cpu, snapshots, _out, AdapterForDFlash);
+
+    /// <summary>The adapter the DFlash-under-adapter gates use on every backend.</summary>
+    internal static DotLLM.Core.Lora.ILoraAdapter AdapterForDFlash(ModelConfig config)
+        => DotLLM.Tests.Unit.Engine.SyntheticLoraAdapters.Qwen35Hybrid(config, "dflash-style", seed: 5);
+
+    /// <summary>
     /// #1360: a draft-vocabulary limit only restricts which tokens are PROPOSED. The MTP decoder's verify still uses the full head,
     /// so the emitted sequence stays the plain greedy one, and the drafter never proposes a token id at or above the limit.
     /// </summary>
@@ -536,24 +551,38 @@ public sealed unsafe class DFlashDrafterTests : IDisposable
     }
 
     /// <summary>The gate on any backend: the greedy reference is the same backend's plain decode.</summary>
-    internal static void AssertTokenIdentical(string dir, BackendFactory backend, bool snapshots, ITestOutputHelper output)
+    internal static void AssertTokenIdentical(string dir, BackendFactory backend, bool snapshots, ITestOutputHelper output,
+        Func<ModelConfig, DotLLM.Core.Lora.ILoraAdapter>? adapterFactory = null)
     {
         string trunk = SyntheticQwen35HybridDenseMtpGguf.Write(Path.Combine(dir, "trunk.gguf"), withMtp: false, contextLength: 96);
         int[] prompt = [1, 5, 3, 7, 2, 9];
         const int NewTokens = 40;
 
-        List<int> greedy;
-        using (var g = GgufFile.Open(trunk))
+        // #2143: under an adapter the reference is plain greedy decode of the ADAPTER-applied trunk, and it must differ from the base model's.
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null;
+        List<int> Greedy(DotLLM.Core.Lora.ILoraAdapter? a)
         {
+            using var g = GgufFile.Open(trunk);
             var cfg = GgufModelConfigExtractor.Extract(g.Metadata);
             var (plain, kv) = backend(g, cfg);
             using (plain as IDisposable) using (kv)
             {
-                greedy = [.. prompt];
-                using (var l = plain.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, kv)) greedy.Add(ArgMaxLast(l, cfg.VocabSize));
-                while (greedy.Count < prompt.Length + NewTokens + Block)
-                    using (var l = plain.Forward([greedy[^1]], [greedy.Count - 1], -1, kv)) greedy.Add(ArgMaxLast(l, cfg.VocabSize));
+                List<int> ids = [.. prompt];
+                using (var l = plain.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, kv, a)) ids.Add(ArgMaxLast(l, cfg.VocabSize));
+                while (ids.Count < prompt.Length + NewTokens + Block)
+                    using (var l = plain.Forward([ids[^1]], [ids.Count - 1], -1, kv, a)) ids.Add(ArgMaxLast(l, cfg.VocabSize));
+                return ids;
             }
+        }
+        if (adapterFactory is not null)
+            using (var g = GgufFile.Open(trunk)) adapter = adapterFactory(GgufModelConfigExtractor.Extract(g.Metadata));
+        using var _adapter = adapter;
+        List<int> greedy = Greedy(adapter);
+        if (adapter is not null)
+        {
+            List<int> baseGreedy = Greedy(null);
+            output.WriteLine($"base    [{string.Join(",", baseGreedy)}]\nadapter [{string.Join(",", greedy)}]");
+            Assert.NotEqual(baseGreedy, greedy);   // the adapter acts, so the identity below is not base == base
         }
 
         // A random drafter rarely agrees with the trunk; sweep seeds (each one must stay token-identical) until one also
@@ -564,7 +593,7 @@ public sealed unsafe class DFlashDrafterTests : IDisposable
             var (bytes, _) = BuildDrafter(seed, dflash2: true);
             string drafterPath = Path.Combine(dir, $"drafter-{seed}.gguf");
             File.WriteAllBytes(drafterPath, bytes);
-            var perRound = RunDFlash(trunk, drafterPath, backend, prompt, NewTokens, snapshots, greedy);
+            var perRound = RunDFlash(trunk, drafterPath, backend, prompt, NewTokens, snapshots, greedy, adapter: adapter);
             accepted |= perRound.Any(n => n > 1);
             rejected |= perRound.Any(n => n < Block);
             output.WriteLine($"seed {seed:X}: emitted/round [{string.Join(",", perRound)}]");
@@ -574,7 +603,8 @@ public sealed unsafe class DFlashDrafterTests : IDisposable
     }
 
     private static List<int> RunDFlash(string trunk, string drafterPath, BackendFactory backend, int[] prompt, int newTokens,
-        bool snapshots, List<int> greedy, int width = Block - 1, int numCandidates = Block - 1, bool applyCap = true)
+        bool snapshots, List<int> greedy, int width = Block - 1, int numCandidates = Block - 1, bool applyCap = true,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         using var gguf = GgufFile.Open(trunk);
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
@@ -590,7 +620,7 @@ public sealed unsafe class DFlashDrafterTests : IDisposable
         using var mtp = model.CreateMtpState()!;
         Assert.IsType<DFlashMtpState>(mtp);
         var ids = new List<int>(prompt);
-        using (var l = model.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, kvCache, adapter: null, mtp))
+        using (var l = model.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, kvCache, adapter, mtp))
             ids.Add(ArgMaxLast(l, config.VocabSize));
         Assert.Equal(prompt.Length, mtp.CurrentLength);
 
@@ -601,7 +631,8 @@ public sealed unsafe class DFlashDrafterTests : IDisposable
         while (ids.Count < prompt.Length + newTokens)
         {
             int position = ids.Count - 1;
-            var r = decoder.DraftAndVerify(model, kvCache, mtp, pipeline, ids, null, position, config.VocabSize, numCandidates, outBuf);
+            var r = decoder.DraftAndVerify(model, kvCache, mtp, pipeline, ids, null, position, config.VocabSize, numCandidates, outBuf,
+                allowZeroDraft: false, adapter);
             Assert.True(r.AcceptedCount >= 1);
             for (int i = 0; i < r.AcceptedCount; i++) ids.Add(outBuf[i]);
             perRound.Add(r.AcceptedCount);

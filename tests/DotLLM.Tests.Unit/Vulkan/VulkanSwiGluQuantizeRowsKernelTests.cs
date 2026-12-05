@@ -84,3 +84,33 @@ public sealed class VulkanSwiGluQuantizeRowsKernelTests
         return Array.ConvertAll(f, BitConverter.SingleToUInt32Bits);
     }
 }
+
+/// <summary>
+/// #2239 V4: the coalesced SwiGLU-Q8_1 twin dispatches n/256 workgroups, 8x the one-thread kernel's n/2048. Above the device's
+/// <c>maxComputeWorkGroupCount[0]</c> (spec minimum 65535) it must fall back; pure logic, no device needed.
+/// </summary>
+public sealed class SwiGluQuantizeRowsDispatchLimitTests
+{
+    [Fact]
+    public void WorkgroupCounts_AreNOver256Coalesced_AndNOver2048OneThread()
+    {
+        Assert.Equal(8192, SwiGluQuantizeRowsKernel.Workgroups(512L * 4096, coalesced: true));
+        Assert.Equal(1024, SwiGluQuantizeRowsKernel.Workgroups(512L * 4096, coalesced: false));
+        Assert.Equal(1, SwiGluQuantizeRowsKernel.Workgroups(32, coalesced: true));    // 8 lanes round up to one group
+        Assert.Equal(1, SwiGluQuantizeRowsKernel.Workgroups(32, coalesced: false));
+    }
+
+    [Theory]
+    [InlineData(4095, true)]     // 4095 rows x (512 interm x top-8): 65520 groups
+    [InlineData(4096, false)]    // 65536 groups: one over the spec-minimum limit
+    [InlineData(8192, false)]
+    public void CoalescedFits_FlipsAtTheSpecMinimumLimit(int rows, bool fits)
+    {
+        long n = (long)rows * 512 * 8;
+        Assert.Equal(fits, SwiGluQuantizeRowsKernel.CoalescedFits(n, 65535));
+        // The fallback kernel needs 8x fewer groups, so it still fits where the twin does not.
+        Assert.True(SwiGluQuantizeRowsKernel.Workgroups(n, coalesced: false) <= 65535);
+        // A device with a larger limit (NVIDIA/AMD report 2^31-1 or 2^32-1) keeps the twin.
+        Assert.True(SwiGluQuantizeRowsKernel.CoalescedFits(n, uint.MaxValue));
+    }
+}
