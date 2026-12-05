@@ -158,13 +158,64 @@ public sealed class VulkanMoeIndexedMatmulKQuantMmvqKernelTests
         }
     }
 
-    [SkippableFact]
-    public void Q6_KMultiRow_IsNotOffered()
+    /// <summary>
+    /// #2239 V2: the multi-row Q6_K kernel (NR output rows per workgroup) against the one-row kernel and the CPU dequant reference, at the real
+    /// Qwen4-35B-A3B shapes (gate/up M = 512, K = hidden 2048; down M = 2048, K = 512), with the xDiv broadcast and per-row inputs.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(2, 8, 16, 512, 2048, 8)]    // layer 32-39 gate/up at decode (xDiv = topK)
+    [InlineData(2, 8, 16, 2048, 512, 1)]    // layer 39 Q6_K down at decode
+    [InlineData(2, 40, 16, 2048, 512, 1)]   // 5 verify rows x topK 8 down
+    [InlineData(4, 24, 16, 512, 2048, 8)]   // NR 4, 3 verify rows
+    public void Q6_KMultiRow_MatchesOneRowKernelAndCpu(int nr, int n, int numExperts, int m, int k, int xDiv)
+        => MultiRowParity(MoeGroupedKQuant.Q6_K, nr, n, numExperts, m, k, xDiv);
+
+    /// <summary>#2239 V2: Q5_K multi-row at the real shapes (the existing Q5_K case only covered the Bolt shapes).</summary>
+    [SkippableTheory]
+    [InlineData(2, 8, 16, 512, 2048, 8)]
+    [InlineData(2, 40, 16, 2048, 512, 1)]
+    [InlineData(4, 24, 16, 512, 2048, 8)]
+    public void Q5_KMultiRow_RealShapes(int nr, int n, int numExperts, int m, int k, int xDiv)
+        => MultiRowParity(MoeGroupedKQuant.Q5_K, nr, n, numExperts, m, k, xDiv);
+
+    private static void MultiRowParity(MoeGroupedKQuant quantType, int nr, int n, int numExperts, int m, int k, int xDiv)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var device = VulkanDevice.Create();
         Skip.IfNot(device.HasIntegerDotProduct, "integer-dot-product unavailable.");
-        Assert.Null(MoeIndexedMatmulKQuantMmvqKernel.TryCreate(device, spvDir, MoeGroupedKQuant.Q6_K, rowsPerGroup: 2));
+        using var quant = QuantizeQ8_1RowsKernel.TryCreate(device, spvDir) ?? throw new Xunit.Sdk.XunitException("quantize_q8_1_rows.spv missing.");
+        using var one = MoeIndexedMatmulKQuantMmvqKernel.TryCreate(device, spvDir, quantType) ?? throw new Xunit.Sdk.XunitException("spv missing.");
+        using var mr = MoeIndexedMatmulKQuantMmvqKernel.TryCreate(device, spvDir, quantType, rowsPerGroup: nr)
+            ?? throw new Xunit.Sdk.XunitException("multi-row spv missing.");
+        Assert.Equal(nr, mr.RowsPerGroup);
+
+        var rng = new Random(0x2239 + nr * 7 + m + (int)quantType);
+        var experts = Enumerable.Range(0, numExperts).Select(_ =>
+        {
+            float[] w = Q4KFixture.RandomFloats(rng, m * k, 0.1f);
+            return quantType == MoeGroupedKQuant.Q6_K ? Q6KFixture.QuantizeRows(w, m, k) : Q5KFixture.QuantizeRows(w, m, k);
+        }).ToArray();
+        byte[] bank = experts.SelectMany(b => b).ToArray();
+        int xRows = (n + xDiv - 1) / xDiv;
+        float[] x = Q4KFixture.RandomFloats(rng, xRows * k, 1f);
+        int[] indices = Enumerable.Range(0, n).Select(i => (i * 3 + 1) % numExperts).ToArray();
+
+        float[] viaOne = Launch(device, quant, one, bank, x, indices, m, k, n, numExperts, xDiv);
+        float[] viaMr = Launch(device, quant, mr, bank, x, indices, m, k, n, numExperts, xDiv);
+        float scale = viaOne.Max(MathF.Abs);
+        for (int i = 0; i < viaOne.Length; i++)
+            Assert.True(MathF.Abs(viaOne[i] - viaMr[i]) <= 1e-5f * scale + 1e-6f,
+                $"cell {i}: one-row {viaOne[i]:G9} vs multi-row {viaMr[i]:G9} (same accumulation order; only FMA contraction may differ)");
+
+        for (int r = 0; r < n; r++)
+        {
+            float[] xr = x.AsSpan((r / xDiv) * k, k).ToArray();
+            float[] cpu = quantType == MoeGroupedKQuant.Q6_K
+                ? Q6KFixture.CpuGemmQ6K(experts[indices[r]], xr, m, k, 1)
+                : Q5KFixture.CpuGemmQ5K(experts[indices[r]], xr, m, k, 1);
+            for (int c = 0; c < m; c++)
+                Assert.True(MathF.Abs(cpu[c] - viaMr[r * m + c]) <= 0.02f * scale + 1e-3f, $"row {r} col {c}: cpu {cpu[c]:G6} vs multi-row {viaMr[r * m + c]:G6}");
+        }
     }
 
     private static float[] Launch(VulkanDevice device, QuantizeQ8_1RowsKernel quant, MoeIndexedMatmulKQuantMmvqKernel kernel,
