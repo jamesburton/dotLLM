@@ -1110,10 +1110,13 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     /// <summary>
     /// #2239 P2: rows per block of a prefill gated-residual read (<see cref="RecordGrReadBlocked"/>); 0 = unblocked. Blocking starts at forwards of
-    /// two blocks; values below <see cref="GrRowBlockMinRows"/> are raised to it. <c>DOTLLM_VK_Q4E_GR_BLOCK</c> at startup or setting this per call (A/B).
+    /// two blocks; values below <see cref="GrRowBlockMinRows"/> are raised to it. Default 256: the in-process sweep over 7 processes put 256 ahead
+    /// of 64 (-8%), 128 (noisy, ~0 to +4%) and 512 (+0..2% at pp2048); smaller blocks underfill the M = 256 gr.down GEMM. Bit-identical to the
+    /// unblocked read up to 512 rows (measured on the real file); above, the gr.down split-K count follows the block's rows. <c>DOTLLM_VK_Q4E_GR_BLOCK</c> at startup (0 = off)
+    /// or setting this per call (A/B).
     /// </summary>
     public static int GrRowBlock { get; set; } =
-        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_GR_BLOCK"), out int grb) && grb >= 0 ? grb : 0;
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_GR_BLOCK"), out int grb) && grb >= 0 ? grb : 256;
 
     /// <summary>Smallest GR row block (and smallest folded tail): keeps every block's GEMMs on the coopmat family the unblocked read uses.</summary>
     internal const int GrRowBlockMinRows = 32;
