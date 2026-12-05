@@ -1,10 +1,10 @@
 #version 450
 #extension GL_EXT_integer_dot_product : require
-// Grouped Q4_K MoE expert matmul: dp4a register-tiled MMQ, 64×32 output tile (issue #986).
+// Grouped IQ4_XS MoE expert matmul: dp4a register-tiled MMQ, 64×32 output tile (issue #986).
 //
-//   Y[packedRow, m] = Xq8[packedRow, :] @ W_q4k[expert, m, :]^T
+//   Y[packedRow, m] = Xq8[packedRow, :] @ W_iq4xs[expert, m, :]^T
 //
-// 32-row tile variant of moe_grouped_matmul_q4_k_mmq.comp: each workgroup covers
+// 32-row tile IQ4_XS twin of moe_grouped_matmul_q4_k_mmq_n32.comp (IQ4_XS super-blocks, codebook-decoded in the tile load): each workgroup covers
 // 64 weight rows × 32 activation rows (vs 64×64). Halves the activation-row
 // padding waste at moderate prompt lengths (avg 16 rows/expert at pp512 → 50% util
 // vs 25% for the 64-row tile). Register tile per thread: 4×2 = 8 output cells.

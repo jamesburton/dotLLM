@@ -101,9 +101,17 @@ internal sealed class CoopmatSplitK : IDisposable
     {
         long tiles = (long)((m + Tile - 1) / Tile) * ((n + Tile - 1) / Tile);
         int splits = tiles <= 8 ? 8 : tiles <= 20 ? 4 : tiles <= 40 ? 2 : 1;
+        if (ForceSplits >= 1)
+        {
+            splits = ForceSplits;
+            while (splits > 1 && (long)splits * m * n > ScratchFloats) splits >>= 1;
+        }
         while (splits > 1 && chunks / splits < MinChunksPerSplit) splits >>= 1;
         return splits;
     }
+
+    /// <summary>Diagnostic (#2239 V4 A/B only): &gt;= 1 overrides the split policy for every split-K GEMM (1 = never split), capped by the scratch; -1 = the policy.</summary>
+    internal static int ForceSplits { get; set; } = -1;
 
     internal void InvalidateDescriptorCache()
     {
