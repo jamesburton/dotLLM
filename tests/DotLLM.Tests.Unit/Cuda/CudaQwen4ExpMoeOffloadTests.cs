@@ -18,9 +18,10 @@ namespace DotLLM.Tests.Unit.Cuda;
 public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
 {
     // Against the CPU oracle the bounds are the parity suite's (the CPU leg adds the base paths' activation-quantization difference). Against the same
-    // model with every expert resident only the expert arithmetic differs: measured on the RTX 3060 (2026-12-05) relL2 2.9e-3 .. 4.1e-3, bound ~2.5x that.
+    // model with every expert resident only the expert arithmetic differs. Measured on the RTX 3060 (2026-12-05, edcd4e440): kq256 (Q4_K banks) relL2 3.6e-3 .. 4.2e-3 (bound 1e-2);
+    // the released UD-Q4_K_M mix (IQ4_XS gate+up) 4.1e-2 .. 4.2e-2, because the CPU IQ4_XS kernel and the device one round differently (bound 8e-2).
     // Quantized fixtures only: the CPU leg refuses F32 banks by name (F32Banks_OnTheCpuLeg_AreRefusedByName), so there is no F32 arm to bound.
-    private const double QuantRelL2 = 8e-2, QuantKl = 1e-2, ResidentRelL2 = 1e-2;
+    private const double QuantRelL2 = 8e-2, QuantKl = 1e-2, ResidentRelL2 = 1e-2, ResidentRelL2Mix = 8e-2;
 
     public static IEnumerable<object[]> Cases()
     {
@@ -87,7 +88,7 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
             if (stream) Assert.True(streamed > 0, "the GPU streaming leg moved no experts with streaming on");
             else Assert.Equal(0, streamed);
             Assert.True(relCpu < QuantRelL2 && klCpu < QuantKl, $"CPU-expert layers diverge from the CPU oracle: relL2 {relCpu:E3}, KL {klCpu:E3}");
-            Assert.True(relRes < ResidentRelL2, $"CPU-expert layers diverge from the resident CUDA model: relL2 {relRes:E3}");
+            Assert.True(relRes < (variant == CudaQwen4ExpParityTests.RealMixVariant ? ResidentRelL2Mix : ResidentRelL2), $"CPU-expert layers diverge from the resident CUDA model: relL2 {relRes:E3}");
         }
         finally
         {

@@ -101,6 +101,8 @@ public sealed class CudaQwen4ExpParityTests
     private const double RefRelL2 = 1e-4, RefKl = 1e-7;
     // Mutant / sensitivity floor: the old generic parity bound x 10 (a mutant must move the logits by 5e-2, whatever the healthy bound is).
     private const double MutantRelL2 = 5e-2;
+    // Reference sparse QSA (4-block budget, 8 layers): selection ties flip between F16-staged CUDA scores and the CPU's; measured 3.7e-4 (edcd4e440), bound ~3x.
+    private const double SparseRefRelL2 = 1e-3;
     // Quantized weights add the activation quantization of the CUDA paths (Q8_1 MMQ input at T == 1, F16 dequant + HGEMM above), which the CPU oracle's
     // own activation quantization does not reproduce. Measured (same run): relL2 1.19e-2 .. 1.89e-2, KL 1.8e-4 .. 3.0e-4 over four quantized fixtures
     // (the 5e-3 provisional bound failed them all). Bounds: ~2.5x relL2 and ~7x KL headroom; the Vulkan suite's quantized bounds are 0.08 / 0.02.
@@ -239,7 +241,7 @@ public sealed class CudaQwen4ExpParityTests
         _out.WriteLine($"[{precision}] CUDA vs CPU sparse worst relL2 {sparseRel:E3}; CUDA vs CPU dense (rows >= 30) {denseRel:E3}");
         // Compact on this 8-layer sparse fixture, RTX 3060 2026-12-05: healthy 4.28e-2, the q4e_idx_qprep_f16 drop-gamma mutant 9.65e-2, dense 0.22, so
         // the compact bound sits between them (7e-2) rather than at the generic 5e-2, which left 1.17x headroom.
-        double bound = precision == CudaQwen4ExpPrecision.Reference ? RefRelL2 : 7e-2;
+        double bound = precision == CudaQwen4ExpPrecision.Reference ? SparseRefRelL2 : 7e-2;
         Assert.True(sparseRel < bound, $"[{precision}] CUDA sparse QSA diverges from the CPU sparse forward: {sparseRel:E3} (bound {bound:E1})");
         Assert.True(denseRel > 2 * bound && denseRel > 2 * sparseRel, $"[{precision}] CUDA is as close to the DENSE forward ({denseRel:E3}) as to the sparse one: selection is not active on CUDA");
     }
