@@ -278,7 +278,9 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         _d.Add(gg); _d.Add(gpu);
         gpu.LoraTmpBf16Override = false;
         Assert.True(gpu.CpuMoeLayers > 0);
-        var adapter = Adapter("all-cpu-moe", Sites(cpu.Config, seed: 3));
+        // Expert sites only: they are the part the CPU leg applies (the device applies the rest), and on an all-site adapter they are a few percent of the effect
+        // (the WrongExpert lesson), so a CPU leg that dropped them would still pass an all-site bound.
+        var adapter = Adapter("experts-cpu-moe", Sites(cpu.Config, seed: 3, keep: (_, proj) => proj.StartsWith("mlp.experts.", StringComparison.Ordinal)));
         int T = 24; int[] ids = DotLLM.Tests.Unit.Vulkan.VulkanQwen4ExpParityTests.Ids(T, cpu.Config.VocabSize, seed: 9);
         float[] CpuSeq(ILoraAdapter? ad)
         {

@@ -150,7 +150,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         // #2184: the n-gram layer's key / value projections run on the host (BF16 [2048 x 8192] + [2048 x 2048] on Qwen4-35B-A3B); threaded like the CPU model.
         // With a CPU expert leg its pool is borrowed (measured on the RTX 3060 box: a second 15-thread pool beside the leg's made the n-gram layer 4x
         // SLOWER than single-threaded, 224 vs 53 ms per token, the two sets of spinning workers oversubscribing 16 cores); otherwise an owned pool.
-        DotLLM.Cpu.Threading.ComputeThreadPool? ownedPlePool = q4.Ple is not null && sharedPool is null
+        // An owned pool only pays off for large projections (a synthetic checkpoint's tiny ones run serially, below the row-parallel threshold, and an
+        // idle pool's workers only cost); the released file's key projection is 2048 x 8192.
+        bool plePoolWorthIt = gguf.TensorsByName.Values.Any(t => t.Name.EndsWith("ple_key.weight", StringComparison.Ordinal) && t.Shape.ElementCount >= (1L << 20));
+        DotLLM.Cpu.Threading.ComputeThreadPool? ownedPlePool = q4.Ple is not null && sharedPool is null && plePoolWorthIt
             ? new DotLLM.Cpu.Threading.ComputeThreadPool(Math.Max(1, CudaTransformerModel.DefaultCpuLegThreads())) : null;
         DotLLM.Cpu.Threading.ComputeThreadPool? plePool = sharedPool ?? ownedPlePool;
         try
