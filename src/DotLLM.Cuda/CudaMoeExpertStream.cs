@@ -54,6 +54,8 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     private readonly int _wave;
     private readonly long _gateBytes, _upBytes, _downBytes;
     private readonly List<nint> _registered = [];
+    // A page-locked span this stream reads but does not own (one registration shared by several streams, #2184).
+    private nint _borrowedRegistration;
     private readonly nint[] _gatePtr, _upPtr, _downPtr;
     private readonly nint[] _copyDone = new nint[Slots], _computeDone = new nint[Slots];
     private readonly Action<string> _log;
@@ -114,6 +116,49 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     /// <param name="layers">The CPU bundles of every CPU-expert layer.</param>
     /// <param name="log">Load log.</param>
     internal static CudaMoeExpertStream? TryCreate(IReadOnlyList<MoeLayerWeights> layers, Action<string> log)
+        => TryCreate(layers, log, preRegistered: 0);
+
+    /// <summary>
+    /// Page-locks, read-only and in place, the span covering every expert bank of <paramref name="layers"/> (any mix of layouts) once, for several
+    /// streams created with <c>preRegistered</c> (#2184: a model whose CPU-expert layers use more than one bank layout gets one stream per layout, and
+    /// overlapping spans could not each be registered). Returns the span base to pass to <see cref="UnregisterSpan"/>, or 0 (logged) on failure.
+    /// </summary>
+    internal static nint RegisterSpan(IEnumerable<MoeLayerWeights> layers, Action<string> log)
+    {
+        long lo = long.MaxValue, hi = 0;
+        foreach (var l in layers)
+        {
+            if (l.GateExpsRaw == 0 || l.UpExpsRaw == 0 || l.DownExpsRaw == 0) return 0;
+            long gate = Dequantize.RowByteSize((long)l.IntermediateSize * l.HiddenSize, l.GateExpsRawQt);
+            long up = Dequantize.RowByteSize((long)l.IntermediateSize * l.HiddenSize, l.UpExpsRawQt);
+            long down = Dequantize.RowByteSize((long)l.HiddenSize * l.IntermediateSize, l.DownExpsRawQt);
+            foreach (var (b, n) in new[] { (l.GateExpsRaw, gate), (l.UpExpsRaw, up), (l.DownExpsRaw, down) })
+            {
+                lo = Math.Min(lo, b);
+                hi = Math.Max(hi, b + n * l.NumExperts);
+            }
+        }
+        if (hi <= lo) return 0;
+        const long Page = 4096;
+        long start = lo & ~(Page - 1), end = (hi + Page - 1) & ~(Page - 1);
+        int rc = CudaDriverApi.cuMemHostRegister_v2((nint)start, (nuint)(end - start), CudaDriverApi.CU_MEMHOSTREGISTER_READ_ONLY);
+        if (rc != 0)
+        {
+            log($"MoE expert streaming off: page-locking the mapped experts failed (CUDA error {rc}); prefill keeps them on the CPU.");
+            return 0;
+        }
+        log($"MoE expert streaming: {(end - start) >> 20} MiB of mapped experts page-locked in place for GPU prefill.");
+        return (nint)start;
+    }
+
+    /// <summary>Releases a span from <see cref="RegisterSpan"/> (after every stream that borrows it is disposed).</summary>
+    internal static void UnregisterSpan(nint start)
+    {
+        if (start != 0) CudaDriverApi.cuMemHostUnregister(start);
+    }
+
+    /// <summary>As <see cref="TryCreate(IReadOnlyList{MoeLayerWeights}, Action{string})"/>; a non-zero <paramref name="preRegistered"/> (from <see cref="RegisterSpan"/>) skips this stream's own registration.</summary>
+    internal static CudaMoeExpertStream? TryCreate(IReadOnlyList<MoeLayerWeights> layers, Action<string> log, nint preRegistered)
     {
         if (layers.Count == 0) return null;
         var first = layers[0];
@@ -144,6 +189,25 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
         }
 
         var s = new CudaMoeExpertStream(experts, gate, up, down, log);
+        if (preRegistered != 0)
+        {
+            s._borrowedRegistration = preRegistered;
+            try
+            {
+                CudaDriverApi.cuStreamCreate(out s._copyStream, CudaDriverApi.CU_STREAM_NON_BLOCKING).ThrowOnError();
+                for (int i = 0; i < Slots; i++)
+                {
+                    CudaDriverApi.cuEventCreate(out s._copyDone[i], CudaDriverApi.CU_EVENT_DISABLE_TIMING).ThrowOnError();
+                    CudaDriverApi.cuEventCreate(out s._computeDone[i], CudaDriverApi.CU_EVENT_DISABLE_TIMING).ThrowOnError();
+                }
+                return s;
+            }
+            catch
+            {
+                s.Dispose();
+                throw;
+            }
+        }
         try
         {
             // One read-only registration over the span of every CPU layer's expert banks (they share pages with the
@@ -195,7 +259,7 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
 
         // Link rate from a ring-sized copy of the first registered pages. The first DMA of a page pays for locking it
         // (registration is lazy), so the rate comes from a second pass over the same pages.
-        nint src = _registered.Count > 0 ? _registered[0] : 0;
+        nint src = _registered.Count > 0 ? _registered[0] : _borrowedRegistration;
         for (int pass = 0; pass < 2; pass++)
         {
             var sw = Stopwatch.StartNew();

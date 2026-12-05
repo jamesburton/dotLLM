@@ -84,7 +84,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         int cpu = CudaTransformerModel.PlanCpuMoeLayers(options, routed, autoEligible: true, weightBytes, (long)free, reserve);
         if (cpu > 0 && CudaTransformerModel.StreamCpuExperts && config.Moe is { NumExperts: > 0 } moe)
         {
-            long ring = CudaMoeExpertStream.RingBytes(routed.Max() / moe.NumExperts);
+            long ring = CudaMoeExpertStream.RingBytes(routed.Max() / moe.NumExperts) * DistinctMoeLayouts(gguf.TensorsByName, config.NumLayers);
             cpu = CudaTransformerModel.PlanCpuMoeLayers(options, routed, autoEligible: true, weightBytes, (long)free, reserve + ring + CudaMoeExpertStream.RingMarginBytes);
         }
         long kept = 0;
@@ -104,7 +104,26 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>True when <paramref name="layer"/> runs its routed experts on the CPU leg.</summary>
     private bool IsCpuMoeLayer(in DeviceLayer layer) => _moeHostLeg is not null && layer.Moe.GateExpsDevice == 0 && layer.MoeHost is not null;
 
-    /// <summary>Attaches the CPU leg (and, when possible, its GPU streaming leg) to a freshly built model.</summary>
+    // GPU streaming legs of the CPU-expert layers, one per bank layout (the released UD-Q4_K_M mixes IQ4_XS / Q4_K / Q5_K gate+up and Q5_K / Q6_K
+    // down across layers; one stream serves one layout), all reading one shared page-locked span of the mapped file.
+    private readonly Dictionary<(QuantizationType, QuantizationType, QuantizationType, int, int, int), CudaMoeExpertStream?> _moeStreams = [];
+    private nint _moeStreamSpan;
+
+    private static (QuantizationType, QuantizationType, QuantizationType, int, int, int) MoeLayout(DotLLM.Models.Architectures.MoeLayerWeights m)
+        => (m.GateExpsRawQt, m.UpExpsRawQt, m.DownExpsRawQt, m.HiddenSize, m.IntermediateSize, m.NumExperts);
+
+    /// <summary>Distinct routed-bank layouts among the first <paramref name="layers"/> layers (each needs its own streaming ring).</summary>
+    internal static int DistinctMoeLayouts(IReadOnlyDictionary<string, GgufTensorDescriptor> tensors, int layers)
+    {
+        var set = new HashSet<(QuantizationType, QuantizationType, QuantizationType)>();
+        for (int l = 0; l < layers; l++)
+            if (tensors.TryGetValue($"blk.{l}.ffn_gate_exps.weight", out var g) && tensors.TryGetValue($"blk.{l}.ffn_up_exps.weight", out var u)
+                && tensors.TryGetValue($"blk.{l}.ffn_down_exps.weight", out var dn))
+                set.Add((g.QuantizationType, u.QuantizationType, dn.QuantizationType));
+        return Math.Max(1, set.Count);
+    }
+
+    /// <summary>Attaches the CPU leg (and, when possible, one GPU streaming leg per bank layout) to a freshly built model.</summary>
     private void AttachCpuMoeLeg(CudaMoeHostExperts leg, int cpuLayers, string summary, Action<string> log)
     {
         _moeHostLeg = leg;
@@ -114,6 +133,35 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         var hostLayers = new List<DotLLM.Models.Architectures.MoeLayerWeights>();
         foreach (var l in _layers)
             if (IsCpuMoeLayer(l)) hostLayers.Add(l.MoeHost);
-        if (hostLayers.Count > 0) leg.Stream = CudaMoeExpertStream.TryCreate(hostLayers, log);
+        if (hostLayers.Count == 0) return;
+        var groups = hostLayers.GroupBy(MoeLayout).ToList();
+        if (groups.Count == 1)
+        {
+            leg.Stream = CudaMoeExpertStream.TryCreate(hostLayers, log);
+            _moeStreams[groups[0].Key] = leg.Stream;
+            return;
+        }
+        _moeStreamSpan = CudaMoeExpertStream.RegisterSpan(hostLayers, log);
+        if (_moeStreamSpan == 0) return;
+        foreach (var g in groups) _moeStreams[g.Key] = CudaMoeExpertStream.TryCreate(g.ToList(), log, _moeStreamSpan);
+        log($"MoE expert streaming: {groups.Count} bank layouts among the CPU-expert layers, one streaming ring each (allocated on first prefill).");
+    }
+
+    /// <summary>Points the CPU leg at the streaming ring of <paramref name="layer"/>'s bank layout (null = that layer's prefill stays on the CPU).</summary>
+    private void SelectMoeStream(in DeviceLayer layer)
+    {
+        if (_moeHostLeg is { } leg && _moeStreams.Count > 1)
+            leg.Stream = _moeStreams.TryGetValue(MoeLayout(layer.MoeHost), out var s) ? s : null;
+    }
+
+    /// <summary>Disposes every streaming ring and the shared page-locked span (the leg itself is disposed by the caller).</summary>
+    private void DisposeMoeStreams()
+    {
+        if (_moeHostLeg is { } leg && _moeStreams.Count > 1) leg.Stream = null;   // the leg disposes only its current stream; these are ours
+        if (_moeStreams.Count > 1)
+            foreach (var s in _moeStreams.Values) s?.Dispose();
+        _moeStreams.Clear();
+        CudaMoeExpertStream.UnregisterSpan(_moeStreamSpan);
+        _moeStreamSpan = 0;
     }
 }

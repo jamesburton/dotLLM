@@ -2846,6 +2846,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         if (cpuExperts)
         {
             // #2184: the routed experts of this layer live in the mmap'd GGUF and run on the CPU leg (the router stays on the device).
+            SelectMoeStream(lw);
             CudaMoeFfn.ForwardWithHostExperts(moeInput, moeOutput, seqLen, weights, _moeScratch, _cublas.Handle, _kernels, streamH,
                 _moeHostLeg, lora: _moeLora);
         }
@@ -3494,7 +3495,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         FreeIfNonZero(ref _f32KvReadStagingV);
 
         _moeScratch.Dispose();
-        _moeHostLeg?.Dispose();   // #2184: CPU leg (and its GPU streaming ring)
+        DisposeMoeStreams();      // #2184: per-layout streaming rings + their shared page-locked span
+        _moeHostLeg?.Dispose();   // #2184: CPU leg
         _state.Dispose();
         Interlocked.Exchange(ref _spareGdnCheckpoint, null)?.Dispose();
         _gdnCache.Dispose();
