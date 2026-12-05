@@ -917,7 +917,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// thread joins the workers). <see cref="MoeOffloadOptions.DefaultCpuThreads"/> halves the logical count, which assumes
     /// SMT on every core and gave 7 threads on a 16-core Core Ultra 7 155H (no SMT); 12-15 decode 20-40 % faster there (#1202).
     /// </summary>
-    private static int DefaultCpuLegThreads()
+    internal static int DefaultCpuLegThreads()
     {
         try
         {
@@ -1250,6 +1250,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             kernels, gguf, cpuWeights, deviceId, ropeTheta, ropeDim, ropeType, vramWarning);
         model._moeHost = moeHost;
         model.CpuMoeLayers = cpuMoeLayers;
+        // Page-locked on purpose: WDDM reports the locked expert span as shared GPU usage, which is not a spill (#2184 review S8).
+        model._spillMonitor.ExcludeExpectedSharedBytes(moeHost?.Stream?.RegisteredBytes ?? 0);
         return model;
         }
         catch

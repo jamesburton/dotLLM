@@ -2,6 +2,7 @@ using System.Buffers;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
+using DotLLM.Core.Moe;
 using DotLLM.Core.Tensors;
 using DotLLM.Cpu.Kernels;
 using DotLLM.Cuda.Interop;
@@ -16,7 +17,6 @@ namespace DotLLM.Cuda.Architectures;
 /// indexer (block-pooled sparse attention) and the n-gram (PLE) branch. It therefore composes this class (the way the Vulkan host does) instead of forking its
 /// ~1500 lines of GDN / MoE / quantized-GEMM machinery: <see cref="LoadQwen4ExpFromGguf"/> loads a trunk in "Q4 mode" and <see cref="ForwardQwen4Exp"/> is the layer
 /// loop. Runtime LoRA, recurrent checkpointing, KV bookkeeping and the MoE expert LoRA hooks are this class's own.
-/// <b>Build-verified only on the dev host (no NVIDIA GPU).</b>
 /// </summary>
 public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHeadUnavailable
 {
@@ -55,6 +55,24 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     internal Q4Mutant Q4Mutation { get; set; }
 
     /// <summary>
+    /// Diagnostics seam (null in production, so the forward pays one null check per stage): when set, every stage of a Qwen4-Exp chunk synchronises
+    /// the stream and adds its wall time in milliseconds under its name (embed, ple, gr_read, gdn, qsa, gr_write, moe, head). Split-submit timing:
+    /// the syncs add their own latency, so read it for where the time goes, not as throughput.
+    /// </summary>
+    internal Dictionary<string, double>? Q4StageProfile { get; set; }
+    private long _q4StageT0;
+
+    private void Q4Stage(string name)
+    {
+        if (Q4StageProfile is not { } prof) return;
+        _stream.Synchronize();
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (_q4StageT0 != 0)
+            prof[name] = prof.GetValueOrDefault(name) + System.Diagnostics.Stopwatch.GetElapsedTime(_q4StageT0, now).TotalMilliseconds;
+        _q4StageT0 = now;
+    }
+
+    /// <summary>
     /// Evaluation seam (precision rule 1: "evaluate formats below FP16"): in the compact arm, round-trips every per-chunk projection scratch buffer through
     /// q8_0 (32-element blocks along each row, F16 absmax scale, int8 values) right after it is written, so a test can measure what 8-bit storage of that
     /// scratch would cost in accuracy before anything is built for it. Off in production.
@@ -83,7 +101,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// <see cref="CudaModelLoader"/>).
     /// </summary>
     internal static CudaQwen3MoeHybridTransformerModel LoadQwen4ExpFromGguf(
-        GgufFile gguf, ModelConfig config, CudaQwen4ExpPrecision precision, int deviceId = 0, string? ptxDir = null)
+        GgufFile gguf, ModelConfig config, CudaQwen4ExpPrecision precision, int deviceId = 0, string? ptxDir = null,
+        MoeOffloadOptions? moeOffload = null)
     {
         ArgumentNullException.ThrowIfNull(gguf);
         ArgumentNullException.ThrowIfNull(config);
@@ -100,13 +119,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         if (q4.IndexerBlockSize <= 1 || q4.IndexerTopK % q4.IndexerBlockSize != 0)
             throw new InvalidDataException($"Qwen4Exp indexer geometry is invalid (block {q4.IndexerBlockSize}, budget {q4.IndexerTopK}).");
 
-        var model = LoadFromGgufCore(gguf, config, deviceId, ptxDir, qwen4Exp: true);
+        var model = LoadFromGgufCore(gguf, config, deviceId, ptxDir, qwen4Exp: true, moeOffload);   // #2184: null = every expert resident
         try
         {
             if (!model._kernels.HasQwen4Exp)
                 throw new NotSupportedException("Qwen4Exp CUDA: qwen4exp.ptx is missing from the PTX directory (stale build); rebuild native/ptx with native/build.ps1.");
             model._context.MakeCurrent();
-            model._q4 = BuildQwen4ExpDevice(gguf, config, q4, precision);
+            model._q4 = BuildQwen4ExpDevice(gguf, config, q4, precision, model._moeHostLeg?.Pool);
             return model;
         }
         catch
@@ -116,7 +135,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         }
     }
 
-    private static Qwen4ExpDevice BuildQwen4ExpDevice(GgufFile gguf, ModelConfig config, Qwen4ExpConfig q4, CudaQwen4ExpPrecision precision)
+    private static Qwen4ExpDevice BuildQwen4ExpDevice(GgufFile gguf, ModelConfig config, Qwen4ExpConfig q4, CudaQwen4ExpPrecision precision,
+        DotLLM.Cpu.Threading.ComputeThreadPool? sharedPool = null)
     {
         var dataBase = new GgufDataBase(gguf);
         var tensors = gguf.TensorsByName;
@@ -126,6 +146,15 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         var indexers = new Q4Indexer?[config.NumLayers];
         var ple = new Qwen4ExpPleBranch?[config.NumLayers];
         var pleState = new Qwen4ExpPleState?[config.NumLayers];
+        // #2184: the n-gram layer's key / value projections run on the host (BF16 [2048 x 8192] + [2048 x 2048] on Qwen4-35B-A3B); threaded like the CPU model.
+        // With a CPU expert leg its pool is borrowed (measured on the RTX 3060 box: a second 15-thread pool beside the leg's made the n-gram layer 4x
+        // SLOWER than single-threaded, 224 vs 53 ms per token, the two sets of spinning workers oversubscribing 16 cores); otherwise an owned pool.
+        // An owned pool only pays off for large projections (a synthetic checkpoint's tiny ones run serially, below the row-parallel threshold, and an
+        // idle pool's workers only cost); the released file's key projection is 2048 x 8192.
+        bool plePoolWorthIt = gguf.TensorsByName.Values.Any(t => t.Name.EndsWith("ple_key.weight", StringComparison.Ordinal) && t.Shape.ElementCount >= (1L << 20));
+        DotLLM.Cpu.Threading.ComputeThreadPool? ownedPlePool = q4.Ple is not null && sharedPool is null && plePoolWorthIt
+            ? new DotLLM.Cpu.Threading.ComputeThreadPool(Math.Max(1, CudaTransformerModel.DefaultCpuLegThreads())) : null;
+        DotLLM.Cpu.Threading.ComputeThreadPool? plePool = sharedPool ?? ownedPlePool;
         try
         {
             Q4GrWeights Gr(string prefix, string norm, string down, string up, string? inject)
@@ -200,8 +229,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                         streams, hidden, config.NormEpsilon,
                         F32(b + "ple_norm_key.weight", hcDim), F32(b + "ple_norm_query.weight", hcDim), F32(b + "ple_norm_conv.weight", hcDim),
                         Qwen4ExpPle.TransposeConvWeight(convRaw, hcDim, pleCfg.ConvKernel),
-                        Qwen4ExpTransformerModel.HostProjection(dataBase.Of(keyD), keyD.QuantizationType, keyD.Shape[0], keyD.Shape[1]),
-                        Qwen4ExpTransformerModel.HostProjection(dataBase.Of(valD), valD.QuantizationType, valD.Shape[0], valD.Shape[1]),
+                        Qwen4ExpTransformerModel.HostProjection(dataBase.Of(keyD), keyD.QuantizationType, keyD.Shape[0], keyD.Shape[1], plePool),
+                        Qwen4ExpTransformerModel.HostProjection(dataBase.Of(valD), valD.QuantizationType, valD.Shape[0], valD.Shape[1], plePool),
                         tableOptions: null, tableScale: 0f);
                     pleState[il] = ple[il]!.CreateState();
                 }
@@ -212,7 +241,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             {
                 Q4 = q4, Precision = precision, Streams = streams, LowRank = lowRank,
                 IndexerBlockSize = q4.IndexerBlockSize, BudgetBlocks = q4.IndexerTopK / q4.IndexerBlockSize,
-                AttnGr = attnGr, FfnGr = ffnGr, Head = head, Indexers = indexers, Ple = ple, PleState = pleState, Allocs = allocs,
+                AttnGr = attnGr, FfnGr = ffnGr, Head = head, Indexers = indexers, Ple = ple, PleState = pleState, Allocs = allocs, PlePool = ownedPlePool,
             };
         }
         catch
@@ -220,6 +249,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             foreach (nint p in allocs) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
             foreach (var ix in indexers) if (ix is not null && ix.Tail != 0) CudaDriverApi.cuMemFree_v2(ix.Tail);
             foreach (var s in pleState) s?.Dispose();
+            ownedPlePool?.Dispose();
             throw;
         }
     }
@@ -359,28 +389,35 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         fixed (int* pp = positions) CudaDriverApi.cuMemcpyHtoDAsync_v2(_state.PositionsDevice, (nint)pp, (nuint)(tc * sizeof(int)), streamH).ThrowOnError();
 
         // ── embedding -> HiddenState (F32) -> 4 residual streams ──
+        if (Q4StageProfile is not null) { _stream.Synchronize(); _q4StageT0 = System.Diagnostics.Stopwatch.GetTimestamp(); }
         Q4EmbedRows(tokens, tc);
         _kernels.LaunchQ4eBroadcast(reference, _state.HiddenState, q4.Residual, tc, S, H, streamH);
+        Q4Stage("embed");
 
         for (int il = 0; il < _layers.Length; il++)
         {
             ref readonly DeviceLayer lw = ref _layers[il];
             if (_moeLora is { } layerLora) { layerLora.Layer = il; layerLora.Mutation = LoraMutation; }
 
-            if (q4.Ple[il] is { } ple && Q4Mutation != Q4Mutant.SkipPle) Q4ApplyPle(il, ple, tokens, tc);
+            if (q4.Ple[il] is { } ple && Q4Mutation != Q4Mutant.SkipPle) { Q4ApplyPle(il, ple, tokens, tc); Q4Stage("ple"); }
 
             // ── token mixer: GR read -> block -> GR write ──
             Q4GrRead(q4.AttnGr[il], tc, wantInject: true, Qwen4ExpLoraSites.AttnHc);
-            if (lw.Gdn is { } gdnW) ForwardGdnBody(gdnW, il, tc, H, eps);
-            else ForwardQsaBody(lw.FullAttn!.Value, q4.Indexers[il]!, il, tc, positions, kvCache);
+            Q4Stage("gr_read");
+            if (lw.Gdn is { } gdnW) { ForwardGdnBody(gdnW, il, tc, H, eps); Q4Stage("gdn"); }
+            else { ForwardQsaBody(lw.FullAttn!.Value, q4.Indexers[il]!, il, tc, positions, kvCache); Q4Stage("qsa"); }
             _kernels.LaunchQ4eWrite(reference, q4.Residual, _state.NormOutput, q4.Gains, tc, S, H, streamH);
+            Q4Stage("gr_write");
 
             // ── MoE ──
             Q4GrRead(q4.FfnGr[il], tc, wantInject: true, Qwen4ExpLoraSites.MlpHc);
+            Q4Stage("gr_read");
             if (lw.Moe.SharedGateDevice is { Length: > 0 })
                 CudaDriverApi.cuMemcpyDtoDAsync_v2(_state.GateScratch, _state.NormOutput, (nuint)((long)tc * H * sizeof(float)), streamH).ThrowOnError();
             ForwardMoeBody(lw, tc, H);
+            Q4Stage(IsCpuMoeLayer(lw) ? "moe_cpu_leg" : "moe");
             _kernels.LaunchQ4eWrite(reference, q4.Residual, _state.NormOutput, q4.Gains, tc, S, H, streamH);
+            Q4Stage("gr_write");
         }
 
         if (headRows <= 0) return;
@@ -392,6 +429,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         Q4GrReadFrom(q4.Head, resRows, headRows, wantInject: false, Qwen4ExpLoraSites.HeadHc);
         _state.EnsureLogitsCapacity(headRows);
         GemmLmHead(_outputDevice, _outputQt, _state.NormOutput, _state.Logits, _outputOutputDim, _outputInputDim, headRows);
+        Q4Stage("head");
         _stream.Synchronize();
         long bytes = (long)headRows * Config.VocabSize * sizeof(float);
         CudaDriverApi.cuMemcpyDtoH_v2(result.DataPointer + (nint)((long)resultRow * Config.VocabSize * sizeof(float)), _state.Logits, (nuint)bytes).ThrowOnError();

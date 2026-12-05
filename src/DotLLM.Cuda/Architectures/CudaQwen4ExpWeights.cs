@@ -103,16 +103,18 @@ internal sealed class Qwen4ExpDevice : IDisposable
     public int ScratchBytesPerElement => Reference ? sizeof(float) : sizeof(ushort);
 
     // Grow-only scratch (device), see Qwen4ExpDevice.Ensure.
-    public nint Residual, Xn, Low, Mix, Gains, Iq, Ik, Scores, Sel, UncachedK, UncachedV, HostRound;
-    public long ResidualBytes, XnBytes, LowBytes, MixBytes, GainsBytes, IqBytes, IkBytes, ScoresBytes, SelBytes, UncachedKBytes, UncachedVBytes, HostRoundBytes;
+    public nint Residual, Xn, Low, Mix, Gains, Iq, Ik, Scores, Sel, UncachedK, UncachedV;
+    public long ResidualBytes, XnBytes, LowBytes, MixBytes, GainsBytes, IqBytes, IkBytes, ScoresBytes, SelBytes, UncachedKBytes, UncachedVBytes;
 
     /// <summary>Host staging for the PLE layer's residual round trip.</summary>
     public float[]? PleHost;
     /// <summary>Compact arm: host copy of the BF16 residual rows for the n-gram layer's host round trip (no device F32 staging).</summary>
     public ushort[]? PleHostBf16;
+    /// <summary>Host threads of the n-gram layer's projections (#2184: single-threaded they cost ~50 ms per token on Qwen4-35B-A3B), or null.</summary>
+    public DotLLM.Cpu.Threading.ComputeThreadPool? PlePool;
 
     /// <summary>Live device bytes of the scratch buffers.</summary>
-    public long ScratchBytes => ResidualBytes + XnBytes + LowBytes + MixBytes + GainsBytes + IqBytes + IkBytes + ScoresBytes + SelBytes + UncachedKBytes + UncachedVBytes + HostRoundBytes;
+    public long ScratchBytes => ResidualBytes + XnBytes + LowBytes + MixBytes + GainsBytes + IqBytes + IkBytes + ScoresBytes + SelBytes + UncachedKBytes + UncachedVBytes;
 
     /// <summary>Bytes of indexer state (pooled keys + tails) currently allocated.</summary>
     public long IndexerStateBytes
@@ -148,9 +150,11 @@ internal sealed class Qwen4ExpDevice : IDisposable
             if (ix.Tail != 0) CudaDriverApi.cuMemFree_v2(ix.Tail);
             ix.Pooled = ix.Tail = 0;
         }
-        nint[] scratch = [Residual, Xn, Low, Mix, Gains, Iq, Ik, Scores, Sel, UncachedK, UncachedV, HostRound];
+        nint[] scratch = [Residual, Xn, Low, Mix, Gains, Iq, Ik, Scores, Sel, UncachedK, UncachedV];
         foreach (nint p in scratch) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
-        Residual = Xn = Low = Mix = Gains = Iq = Ik = Scores = Sel = UncachedK = UncachedV = HostRound = 0;
+        Residual = Xn = Low = Mix = Gains = Iq = Ik = Scores = Sel = UncachedK = UncachedV = 0;
         foreach (var s in PleState) s?.Dispose();
+        PlePool?.Dispose();
+        PlePool = null;
     }
 }

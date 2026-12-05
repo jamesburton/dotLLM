@@ -563,7 +563,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
             case QuantizationType.IQ4_NL:
                 MatMul.GemmLegacyQuantOrDequant((byte*)weights, qt, b, c, m, k, n, pool, null); return;
             default:
-                MatMul.GemmDequantRows((byte*)weights, qt, b, c, m, k, n, pool: null); return;
+                MatMul.GemmDequantRows((byte*)weights, qt, b, c, m, k, n, pool); return;   // row-parallel: every row is one thread's, so threading is bit-identical (#2184)
         }
     }
 
