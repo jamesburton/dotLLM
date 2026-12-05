@@ -174,18 +174,19 @@ public sealed class CudaQwen35MoeOffloadTests : IDisposable
 
     /// <summary>Isolation of a streaming divergence: bank layout x CPU layer count, streaming forced on; prefill and decode rows reported apart.</summary>
     [SkippableTheory]
-    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllQ8, 1)]
-    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllQ8, int.MaxValue)]
-    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllKQuant, 1)]
-    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllKQuant, int.MaxValue)]
-    [InlineData(Qwen35MoeOffloadGguf.BankLayout.Mixed, 1)]
-    public void Streaming_Isolation_ByLayoutAndLayerCount(Qwen35MoeOffloadGguf.BankLayout layout, int cpuLayers)
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllKQuant, 1, 0)]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllKQuant, 1, 1)]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllKQuant, 1, 2)]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllQ4K, 1, 0)]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllQ8, 1, 0)]
+    public void Streaming_Isolation_ByLayoutAndLayerCount(Qwen35MoeOffloadGguf.BankLayout layout, int cpuLayers, int splitMode)
     {
         Q4eCudaEnv.SkipUnlessReady(out string ptx);
         bool saved = CudaTransformerModelStreamSwitch.Get();
         CudaTransformerModelStreamSwitch.Set(true);
         CudaMoeExpertStream.TestWaveExperts = 2;
-        CudaMoeExpertStream.TestSplit = experts => experts / 2;
+        // splitMode 0: half the experts on the GPU, 1: all of them (no CPU part), 2: one (nearly all on the CPU part).
+        CudaMoeExpertStream.TestSplit = experts => splitMode == 1 ? experts : splitMode == 2 ? 1 : experts / 2;
         try
         {
             string path = Fixture($"iso-{layout}.gguf", () => Qwen35MoeOffloadGguf.Build(bankLayout: layout));
@@ -197,7 +198,7 @@ public sealed class CudaQwen35MoeOffloadTests : IDisposable
             var off = RunCuda(leg, ids, 4, V);
             double pre = 0, dec = 0;
             for (int r = 0; r < off.Count; r++) { double e = RelL2(resident[r], off[r]); if (r < T) pre = Math.Max(pre, e); else dec = Math.Max(dec, e); }
-            _out.WriteLine($"{layout}, CPU layers {cpuLayers}: prefill rows vs resident relL2 {pre:E3}, decode rows {dec:E3}; streamed {leg.CpuMoeExpertsStreamed}, computed {leg.CpuMoeExpertsComputed}");
+            _out.WriteLine($"{layout}, CPU layers {cpuLayers}, split mode {splitMode}: prefill rows vs resident relL2 {pre:E3}, decode rows {dec:E3}; streamed {leg.CpuMoeExpertsStreamed}, computed {leg.CpuMoeExpertsComputed}");
             Assert.True(pre < VsResidentRelL2 && dec < VsResidentRelL2, $"{layout}/{cpuLayers}: prefill {pre:E3}, decode {dec:E3}");
         }
         finally

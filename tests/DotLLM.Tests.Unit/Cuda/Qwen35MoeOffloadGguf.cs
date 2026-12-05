@@ -19,7 +19,7 @@ public static class Qwen35MoeOffloadGguf
         Experts = 8, TopK = 2, Layers = 4, NvHead = 2, NkHead = 1, DState = 128, DConv = 4, Context = 64;
 
     /// <summary>Routed-bank quantization per layer: layer 0 Q8_0 and the rest Q4_K / Q5_K (the default), every layer Q8_0, or every layer Q4_K / Q5_K.</summary>
-    public enum BankLayout { Mixed, AllQ8, AllKQuant }
+    public enum BankLayout { Mixed, AllQ8, AllKQuant, AllQ4K }
 
     /// <summary>Builds the checkpoint. <paramref name="routerGain"/> scales the router (higher = wider top-k margins); <paramref name="embedQt"/> is the token table (a block-quantized one takes the gather-and-dequantize embedding path, not the F32 lookup); <paramref name="sharedQt"/> the shared expert.</summary>
     public static byte[] Build(uint seed = 0x35C0DEu, float routerGain = 4f, QuantizationType embedQt = QuantizationType.Q4_K, QuantizationType sharedQt = QuantizationType.F32, BankLayout bankLayout = BankLayout.Mixed)
@@ -123,7 +123,7 @@ public static class Qwen35MoeOffloadGguf
             }
             Mat($"{p}.ffn_gate_inp.weight", Hidden, Experts, routerGain);
             bool q8 = bankLayout == BankLayout.AllQ8 || (bankLayout == BankLayout.Mixed && i == 0);
-            QuantizationType gu = q8 ? QuantizationType.Q8_0 : QuantizationType.Q4_K, dn = q8 ? QuantizationType.Q8_0 : QuantizationType.Q5_K;
+            QuantizationType gu = q8 ? QuantizationType.Q8_0 : QuantizationType.Q4_K, dn = q8 ? QuantizationType.Q8_0 : bankLayout == BankLayout.AllQ4K ? QuantizationType.Q4_K : QuantizationType.Q5_K;
             Bank($"{p}.ffn_gate_exps.weight", Hidden, Inter, gu);
             Bank($"{p}.ffn_up_exps.weight", Hidden, Inter, gu);
             Bank($"{p}.ffn_down_exps.weight", Inter, Hidden, dn);
