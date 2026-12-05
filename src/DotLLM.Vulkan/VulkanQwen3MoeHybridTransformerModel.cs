@@ -1839,6 +1839,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// <summary>A/B convenience for the probe (#2239 V2): sets <see cref="KQuantGateUpMmvqEnabled"/> and <see cref="KQuantMrEnabled"/> together; false = the pre-V2 behaviour.</summary>
     internal static bool KQuantV2 { get => KQuantGateUpMmvqEnabled && KQuantMrEnabled; set { KQuantGateUpMmvqEnabled = value; KQuantMrEnabled = value; } }
 
+    /// <summary>
+    /// #2255: opt the non-qwen4exp hosts (Qwen3.5/3.6 MoE, LFM2-MoE: those with a post-attention norm) into the V2 Q5_K/Q6_K gate/up MMVQ and multi-row down.
+    /// Default off until they have per-model tests (<c>DOTLLM_VK_MOE_KQUANT_ALL_HOSTS=1</c>).
+    /// </summary>
+    internal static bool KQuantAllHosts { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_KQUANT_ALL_HOSTS") == "1";
+
     /// <summary>#2239 V2: Q5_K / Q6_K routed gate/up on the dp4a MMVQ at decode / verify rows. <c>DOTLLM_VK_MOE_KQUANT_GATEUP_MMVQ=0</c> restores the scalar F32-in kernels (A/B).</summary>
     internal static bool KQuantGateUpMmvqEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_KQUANT_GATEUP_MMVQ") != "0";
 
@@ -2580,6 +2586,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         bool lora = _currentLora is not null;
         if (lora && moeW.Tier is not null)
             throw new LoraNotSupportedException("A LoRA adapter cannot run on tiered routed experts (no delta hook); load the model without expert tiering.");
+        // #2255: the Q5_K/Q6_K gate/up MMVQ and the multi-row Q5_K/Q6_K down (#2239 V2) are tested on qwen4exp only (no post-attention norm), so
+        // Qwen3.5/3.6 and LFM2-MoE keep the pre-V2 kernels until they get per-model tests. DOTLLM_VK_MOE_KQUANT_ALL_HOSTS=1 opts them in.
+        bool kqHost = postAttnNormWeight is null || KQuantAllHosts;
         bool loraRoutes = LoraBypassesFusedRoutes;   // #2121: the grouped coopmat experts and the overlapped shared chain have no delta hooks
         MoeStageBegin();
 
@@ -2759,7 +2768,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             _kernels.MoeMmvqQ8_0.Record(cmdBuf, moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds,
                 _state.MoeTopkIndices, _state.MoeUpInter, m: interm, k: hidden, n: expandedRows, numExperts: numE);
         }
-        else if (decodeMmvq && GateUpKQuantMmvqOk(moeW, hidden) && _kernels.QuantizeQ8_1RowsActivations is not null)
+        else if (decodeMmvq && kqHost && GateUpKQuantMmvqOk(moeW, hidden) && _kernels.QuantizeQ8_1RowsActivations is not null)
         {
             // #2239 V2: decode / verify-sized Q5_K / Q6_K gate/up (UD-Q4_K_M layers 32-39) read the Q8_1-quantized activation through the dp4a
             // MMVQ (one quantize shared by gate and up) instead of the one-thread-per-cell F32-in kernel (3.3-3.55 ms vs 0.55 ms in llama.cpp at 1 row).
@@ -2842,7 +2851,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             CountMoePath(MoePath.MmvqDown);
             if (IsLegacyQuant(moeW.W2QuantType)) CountMoePath(MoePath.MmvqLegacyDown);
             if (IsIqBankQuant(moeW.W2QuantType)) CountMoePath(MoePath.IqMmvqDown);
-            RecordDownMmvq(cmdBuf, moeW.W2QuantType, moeW, hidden, interm, expandedRows, numE, multiRow: EffMoeMrMinRows > 0 && seqLen >= EffMoeMrMinRows && SmallRowGemvEnabled);
+            RecordDownMmvq(cmdBuf, moeW.W2QuantType, moeW, hidden, interm, expandedRows, numE,
+                multiRow: EffMoeMrMinRows > 0 && seqLen >= EffMoeMrMinRows && SmallRowGemvEnabled
+                    && (kqHost || moeW.W2QuantType is not (QuantizationType.Q5_K or QuantizationType.Q6_K)));   // K-quant multi-row down: qwen4exp only (#2255)
         }
         else if (useDownMmq)
         {

@@ -762,6 +762,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     public static string DraftLmHeadMode { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_MTP_DRAFT_LMHEAD") ?? "";
 
     private readonly Dictionary<QuantizationType, (VulkanDevice.Buffer W, QuantizationType Qt, long Bytes)> _draftLm = new();
+    private string? _draftModeRaw;   // the DraftLmHeadMode string _draftModeWant was parsed from
+    private QuantizationType? _draftModeWant;
 
     /// <summary>Device bytes of the draft LM-head copies built so far (0 when none).</summary>
     public long DraftLmHeadBytes => _draftLm.Values.Sum(v => v.Bytes);
@@ -769,8 +771,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     /// <summary>The draft LM head for the current <see cref="DraftLmHeadMode"/> (built on first use), or null to use the trunk's.</summary>
     private (VulkanDevice.Buffer W, QuantizationType Qt)? DraftLmHead()
     {
-        string mode = DraftLmHeadMode.Trim().ToLowerInvariant();
-        QuantizationType? want = mode switch { "q4_k" => QuantizationType.Q4_K, "q5_0" => QuantizationType.Q5_0, "q5_1" => QuantizationType.Q5_1, _ => null };   // the host quantiser's targets
+        string raw = DraftLmHeadMode;
+        if (!ReferenceEquals(raw, _draftModeRaw))   // parse once per assigned mode string, not per draft step
+        {
+            string mode = raw.Trim().ToLowerInvariant();
+            _draftModeWant = mode switch { "q4_k" => QuantizationType.Q4_K, "q5_0" => QuantizationType.Q5_0, "q5_1" => QuantizationType.Q5_1, _ => null };   // the host quantiser's targets
+            _draftModeRaw = raw;
+        }
+        QuantizationType? want = _draftModeWant;
         if (want is null) return null;
         if (_draftLm.TryGetValue(want.Value, out var have)) return (have.W, have.Qt);
         var desc = _gguf.TensorsByName[Qwen4ExpTensors.Output];
