@@ -322,10 +322,13 @@ List<double> PfRun(int total, int hist, int reps, int prof, int chunk, StringBui
 void Setp(string name, string val)
 {
     if (name == "PleHost") { DotLLM.Cpu.Kernels.Qwen4ExpPleBranch.ParallelHost = val == "1" || val == "true"; return; }   // #2239 PLE host A/B arm (serial = 0)
-    var parts = name.Split('.');
+    // Union of both sides (#2239): split at the LAST dot so "Kernels.Foo.Prop" reaches DotLLM.Vulkan.Kernels.Foo, and fall back to the
+    // Kernels namespace so a bare "Foo.Prop" also resolves a kernel type.
+    int dot = name.LastIndexOf('.');
+    string typeName = name[..dot], propName = name[(dot + 1)..];
     var asm = typeof(VulkanQwen4ExpTransformerModel).Assembly;
-    var t = asm.GetType("DotLLM.Vulkan." + parts[0]) ?? asm.GetType("DotLLM.Vulkan.Kernels." + parts[0]) ?? throw new Exception("no type " + parts[0]);
-    var pi = t.GetProperty(parts[1], System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic) ?? throw new Exception("no prop");
+    var t = asm.GetType("DotLLM.Vulkan." + typeName) ?? asm.GetType("DotLLM.Vulkan.Kernels." + typeName) ?? throw new Exception("no type " + typeName);
+    var pi = t.GetProperty(propName, System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic) ?? throw new Exception("no prop");
     object v = pi.PropertyType == typeof(bool) ? (val == "1" || val == "true") : Convert.ChangeType(val, pi.PropertyType);
     pi.SetValue(null, v);
 }
