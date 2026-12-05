@@ -99,6 +99,20 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
     internal bool UseDeviceGumbel { get; set; } =
         Environment.GetEnvironmentVariable(DisableDeviceGumbelEnvVar) != "0";
 
+    /// <summary>Env switch: <c>DOTLLM_DEVICE_GREEDY_VERIFY=0</c> reads every greedy verify row's logits back and takes the argmax on the host.</summary>
+    internal const string DisableDeviceGreedyEnvVar = "DOTLLM_DEVICE_GREEDY_VERIFY";
+
+    /// <summary>
+    /// Take a plain-greedy round's verify tokens from <see cref="IModel.ForwardGreedyArgMax"/> (#2239 V3b): the device reduces each row to its argmax
+    /// (the <c>IndexOfMax</c> contract) and only K+1 ids come back instead of K+1 vocabulary rows. Only when the pipeline is greedy with no processors and
+    /// there is no constraint, so the emitted tokens are the ones the host argmax would pick. Defaults to on unless <c>DOTLLM_DEVICE_GREEDY_VERIFY=0</c>.
+    /// </summary>
+    internal bool UseDeviceGreedyVerify { get; set; } =
+        Environment.GetEnvironmentVariable(DisableDeviceGreedyEnvVar) != "0";
+
+    /// <summary>Verify forwards whose greedy rows were reduced on the device.</summary>
+    internal int DeviceGreedyRounds { get; private set; }
+
     /// <summary>Verify forwards whose rows were drawn on the device.</summary>
     internal int DeviceGumbelRounds { get; private set; }
 
@@ -285,16 +299,20 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
             // #1382: a Gumbel pipeline whose prepared distribution is just the temperature scale lets the device draw every row's sample
             // from the LM-head logits in place; only the ids come back. Row r's token index is generatedIds.Count + r (each emitted token joins
             // the history before the next row, and a row is only reached when the drafts before it held).
-            Span<int> deviceSamples = stackalloc int[verifyLen <= 32 ? verifyLen : 0];
+            Span<int> deviceSamples = stackalloc int[verifyLen <= 32 ? verifyLen : 0];   // device Gumbel draws or device greedy argmaxes
             bool deviceGumbel = UseDeviceGumbel && constraint is null && verifyLen <= 32
                 && pipeline.DeviceGumbelSpec is { } gumbelSpec
                 && (gumbelSpec.Filter.IsNone || targetModel.SupportsDeviceGumbelFilter)
                 && targetModel.SupportsDeviceGumbelSampling && verifyLen <= targetModel.DeviceGumbelMaxRows;
 
+            // #2239 V3b: a plain greedy round needs only each row's argmax; a model that reduces on the device returns K+1 ids instead of K+1 vocabulary rows.
+            bool deviceGreedy = !deviceGumbel && UseDeviceGreedyVerify && constraint is null && !pipeline.IsStochastic && !pipeline.HasProcessors
+                && verifyLen <= 32 && targetModel.SupportsDeviceGreedyVerify;
+
             long verifyStart = EngineClock.GetTimestamp();
             long verifyStartW = Stopwatch.GetTimestamp();
             _splitPre += verifyStartW - tPre;
-            using ITensor? targetLogits = deviceGumbel
+            using ITensor? targetLogits = deviceGumbel || deviceGreedy
                 ? null
                 : rowSnapshots
                     ? targetModel.ForwardWithRecurrentSnapshots(
@@ -306,6 +324,11 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
                 targetModel.ForwardGumbelSampled(verifyTokens, verifyPositions, deviceId: -1, kvCacheTarget, mtpState, rowSnapshots,
                     pipeline.GumbelSeed, generatedIds.Count, pipeline.DeviceGumbelSpec!.Value.InvTemperature, pipeline.DeviceGumbelSpec.Value.Filter, deviceSamples);
                 DeviceGumbelRounds++;
+            }
+            else if (deviceGreedy)
+            {
+                targetModel.ForwardGreedyArgMax(verifyTokens, verifyPositions, deviceId: -1, kvCacheTarget, mtpState, rowSnapshots, deviceSamples);
+                DeviceGreedyRounds++;
             }
             verifyTicks += EngineClock.GetTimestamp() - verifyStart;
             long verifyEnd = Stopwatch.GetTimestamp();
@@ -325,7 +348,7 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
                     {
                         int emitted;
                         bool draftHeld;
-                        if (deviceGumbel)
+                        if (deviceGumbel || deviceGreedy)
                         {
                             emitted = deviceSamples[row];
                             draftHeld = row < k && draftTokens[row] == emitted;

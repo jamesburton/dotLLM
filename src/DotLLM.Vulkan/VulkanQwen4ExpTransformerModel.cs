@@ -533,9 +533,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     }
 
     private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, VulkanQwen4ExpSequenceState state,
-                                IKvCache? kvCache, bool lastTokenLogitsOnly, VulkanQwen4ExpMtpState? mtp = null, int snapRows = 0, bool allRows = false)
+                                IKvCache? kvCache, bool lastTokenLogitsOnly, VulkanQwen4ExpMtpState? mtp = null, int snapRows = 0, bool allRows = false,
+                                Span<int> argMaxOut = default)
     {
         ArgumentNullException.ThrowIfNull(state);
+        if (!argMaxOut.IsEmpty && (argMaxOut.Length != tokenIds.Length || !allRows || tokenIds.Length > 32 || EnsureArgMax() is null))
+            throw new NotSupportedException("A device greedy argmax covers an all-rows forward of at most 32 rows and needs argmax_rows_f32.spv.");
         if (snapRows == 0 && tokenIds.Length > MaxRowsPerForward && tokenIds.Length == positions.Length)
             return ForwardChunked(tokenIds, positions, deviceId, state, kvCache, lastTokenLogitsOnly, allRows, MaxRowsPerForward, mtp);
         if (snapRows > 0 && !ReferenceEquals(state, _defaultState))
@@ -573,7 +576,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
         bool resized = _core.Q4EnsureCapacity(T);
         EnsureScratch(T);
-        if (resized) { _gr.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _groupRmsOop?.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
+        if (resized) { _gr.InvalidateDescriptorCache(); _argMax?.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _groupRmsOop?.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
         _core.Q4UploadPositions(positions);
         if (!VulkanQwen4ExpQsa.Enabled && state.Length + T > _qsa.DenseLimit)
             throw new NotSupportedException("The QSA indexer is disabled (DOTLLM_VK_QWEN4EXP_QSA=0): attention is dense and only exact up to " +
@@ -774,7 +777,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _core.Q4Stage("head_gr");
         const int Chunk = 32;
         EnsureHeadChunk(Chunk);
-        var result = UnmanagedTensor.Allocate(new TensorShape(T, _vocab), DType.Float32, deviceId: -1);
+        bool argMax = !argMaxOut.IsEmpty;
+        var result = UnmanagedTensor.Allocate(argMax ? new TensorShape(1, 1) : new TensorShape(T, _vocab), DType.Float32, deviceId: -1);
         int folded = -1;
         try
         {
@@ -787,10 +791,16 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                 _core.Q4RecordMatmul(cmd, w0.OutputWeight, w0.OutputDeviceQuantType, _headIn!, _headLogits!,
                     outputDim: w0.OutputOutputDim, inputDim: w0.OutputInputDim, seqLen: n);
                 _core.Q4Stage("lm_head");
+                if (argMax)
+                {
+                    KernelSupport.ComputeToComputeBarrier(cmd);
+                    _argMax!.Record(cmd, _headLogits!, _argIds!, n, _vocab, _vocab);
+                }
                 if (T <= Chunk && mtp is not null && CanFoldAbsorb(T)) folded = RecordFoldedAbsorb(cmd, mtp, tokenIds, positions[0]);
                 End();
                 long td = System.Diagnostics.Stopwatch.GetTimestamp();
-                _device.Download(_headLogits!, new Span<float>((void*)(result.DataPointer + (nint)((long)c0 * _vocab * 4)), n * _vocab));
+                if (argMax) DownloadIds(argMaxOut);
+                else _device.Download(_headLogits!, new Span<float>((void*)(result.DataPointer + (nint)((long)c0 * _vocab * 4)), n * _vocab));
                 _fwdDownloadTicks += System.Diagnostics.Stopwatch.GetTimestamp() - td;
             }
         }
@@ -1006,6 +1016,33 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     private VulkanDevice.Buffer? _headIn, _headLogits;
 
+    private ArgMaxRowsF32Kernel? _argMax;
+    private VulkanDevice.Buffer? _argIds;
+    private bool _argMaxProbed;
+
+    /// <summary>The device argmax kernel and its 32-slot host-readback id buffer, created on first use; null when the SPIR-V is missing.</summary>
+    private ArgMaxRowsF32Kernel? EnsureArgMax()
+    {
+        if (!_argMaxProbed)
+        {
+            _argMaxProbed = true;
+            _argMax = _spvDir is null ? null : ArgMaxRowsF32Kernel.TryCreate(_device, _spvDir);
+            if (_argMax is not null) _argIds = _device.AllocateHostReadback(32 * sizeof(uint));
+        }
+        return _argMax;
+    }
+
+    /// <summary>Copies the first <c>ids.Length</c> device argmax results to <paramref name="ids"/>.</summary>
+    private void DownloadIds(Span<int> ids)
+    {
+        Span<float> raw = stackalloc float[ids.Length];
+        _device.Download(_argIds!, raw);
+        System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(raw).CopyTo(ids);
+    }
+
+    /// <summary>Test hook: device argmax dispatches.</summary>
+    internal long DeviceArgMaxDispatches => _argMax?.RecordCount ?? 0;
+
     private void EnsureHeadChunk(int rows)
     {
         if (_headIn is not null) return;
@@ -1042,6 +1079,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _qsa.Dispose();
         _embStage?.Dispose();
         _embStageAbsorb?.Dispose();
+        _argMax?.Dispose();
+        _argIds?.Dispose();
         foreach (var b in _retiredStages) b.Dispose();
         _core.Dispose();
         foreach (nint p in _owned) NativeMemory.AlignedFree((void*)p);

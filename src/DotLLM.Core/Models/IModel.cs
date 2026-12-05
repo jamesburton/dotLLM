@@ -802,6 +802,31 @@ public interface IModel : IDisposable
             $"{GetType().Name} has no native MTP draft argmax (SupportsMtpArgMax=false); use ForwardMtp.");
 
     /// <summary>
+    /// True when <see cref="ForwardGreedyArgMax"/> is implemented: a verify forward that reduces every row's logits to its argmax on the device and
+    /// returns only the ids (#2239 V3b). Default <see langword="false"/>.
+    /// </summary>
+    bool SupportsDeviceGreedyVerify => false;
+
+    /// <summary>
+    /// A verify forward (<see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, ILoraAdapter?, IMtpState?)"/>, or
+    /// <see cref="ForwardWithRecurrentSnapshots"/> when <paramref name="recurrentRowSnapshots"/>) whose per-row logits are not returned: row <c>r</c>'s
+    /// argmax is written to <paramref name="argMaxIds"/>[r] under the <c>TensorPrimitives.IndexOfMax</c> contract (lowest index on a tie, the first NaN,
+    /// +0 above -0) over the row the plain forward would have returned. Every side effect of the plain forward is identical. Only for an unconstrained
+    /// greedy pipeline with no logit processors.
+    /// </summary>
+    /// <param name="tokenIds">Verify tokens, one per row.</param>
+    /// <param name="positions">Their positions.</param>
+    /// <param name="deviceId">As for <c>Forward</c>.</param>
+    /// <param name="kvCache">As for <c>Forward</c>.</param>
+    /// <param name="mtpState">As for <c>Forward</c>.</param>
+    /// <param name="recurrentRowSnapshots">Run as <see cref="ForwardWithRecurrentSnapshots"/>.</param>
+    /// <param name="argMaxIds">Receives one token id per row.</param>
+    /// <exception cref="NotSupportedException"><see cref="SupportsDeviceGreedyVerify"/> is false.</exception>
+    void ForwardGreedyArgMax(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
+                             IMtpState? mtpState, bool recurrentRowSnapshots, Span<int> argMaxIds)
+        => throw new NotSupportedException($"{GetType().Name} has no device greedy verify (SupportsDeviceGreedyVerify=false).");
+
+    /// <summary>
     /// True when <c>ForwardGumbelSampled</c> is implemented: the model draws the position-seeded Gumbel-max sample
     /// (<c>argmax(logits * invTemperature + Gumbel(seed, n, i))</c>, see <c>GumbelNoise</c>) of every verify row on the device, reading the
     /// LM-head logits in place, and returns only the sampled token ids (#1382). Default <see langword="false"/>.

@@ -333,7 +333,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
             }
             // The head's absorb chunk and the trunk's embedding gather / GR plumbing both run AbsorbChunk rows: size the trunk scratch up front.
             EnsureScratch(AbsorbChunk);
-            if (_core.Q4EnsureCapacity(AbsorbChunk)) { _gr.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
+            if (_core.Q4EnsureCapacity(AbsorbChunk)) { _gr.InvalidateDescriptorCache(); _argMax?.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
             _mtp = head;
             // Allocate the verify snapshots NOW: an out-of-memory belongs at attach time (where the caller declines speculation), not mid-decode.
             if (SupportsRecurrentRowSnapshots) EnsureRowSnapshots(DefaultSnapshotRows);
@@ -401,7 +401,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
                 Owned = owned, AttnLayer = trunkLayer, SharedWithTrunk = true,
             };
             EnsureScratch(AbsorbChunk);
-            if (_core.Q4EnsureCapacity(AbsorbChunk)) { _gr.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
+            if (_core.Q4EnsureCapacity(AbsorbChunk)) { _gr.InvalidateDescriptorCache(); _argMax?.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
             if (SupportsRecurrentRowSnapshots) EnsureRowSnapshots(DefaultSnapshotRows);
         }
         catch
@@ -555,6 +555,29 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     }
 
     // ───────────────────────────── recurrent row snapshots ─────────────────────────────
+
+    /// <inheritdoc/>
+    public bool SupportsDeviceGreedyVerify => _mtp is not null && DeviceArgMax && EnsureArgMax() is not null;
+
+    /// <summary>
+    /// #2239 V3b: greedy verify rows and MTP draft steps reduce the logits to their argmax on the device (<c>argmax_rows_f32</c>) and read back one id per
+    /// row. On by default; <c>DOTLLM_VK_Q4E_DEVICE_ARGMAX=0</c> (or setting this) reads the logits back and takes the argmax on the host.
+    /// </summary>
+    public static bool DeviceArgMax { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_DEVICE_ARGMAX") != "0";
+
+    /// <inheritdoc/>
+    public void ForwardGreedyArgMax(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
+                                    IMtpState? mtpState, bool recurrentRowSnapshots, Span<int> argMaxIds)
+    {
+        if (!SupportsDeviceGreedyVerify) throw new NotSupportedException("Device greedy verify is unavailable (no head, switched off, or argmax_rows_f32.spv missing).");
+        if (argMaxIds.Length < tokenIds.Length) throw new ArgumentException("One id slot per row is needed.", nameof(argMaxIds));
+        if (recurrentRowSnapshots && !SupportsRecurrentRowSnapshots)
+            throw new NotSupportedException("The GDN snapshot scan kernel is unavailable (SupportsRecurrentRowSnapshots=false).");
+        if (recurrentRowSnapshots) SnapshotForwards++;
+        using var _ = ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, mtp: RequireMtpState(mtpState),
+                                  snapRows: recurrentRowSnapshots ? Math.Max(tokenIds.Length - 1, 0) : 0, allRows: true,
+                                  argMaxOut: argMaxIds.Slice(0, tokenIds.Length));
+    }
 
     /// <inheritdoc/>
     public bool SupportsRecurrentRowSnapshots =>
@@ -745,6 +768,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
         var w0 = _core.Q4Weights;
         var sub = logits.IsEmpty && Edge0DraftVocabEnabled ? h.DraftVocab : null;   // the full row is wanted (ForwardMtp) -> no subset
         bool subset = false;
+        bool devArg = false;
         if ((skip & 2) == 0)
         {
             if (sub is not null)
@@ -755,6 +779,13 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
                 if (subset) KernelSupport.ComputeToComputeBarrier(cmd);
                 _core.Q4RecordMatmul(cmd, w0.OutputWeight, w0.OutputDeviceQuantType, tst.NormOutput, tst.Logits,
                     outputDim: w0.OutputOutputDim, inputDim: w0.OutputInputDim, seqLen: 1);
+                // #2239 V3b: an arg-max draft step reads back one id, not the vocabulary row.
+                if (!subset && logits.IsEmpty && DeviceArgMax && EnsureArgMax() is { } am)
+                {
+                    KernelSupport.ComputeToComputeBarrier(cmd);
+                    am.Record(cmd, tst.Logits, _argIds!, 1, _vocab, _vocab);
+                    devArg = true;
+                }
             }
         }
         KernelSupport.ComputeToHostBarrier(cmd);
@@ -780,6 +811,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
                 else if (Array.IndexOf(sub.Ids, fullTop) < 0) AuditFullTopOutsideSubset++;
                 else AuditDisagreeInside++;   // the full argmax IS in the subset yet the subset argmax differs: a bug (or an exact tie)
             }
+        }
+        else if (devArg)
+        {
+            Span<int> one = stackalloc int[1];
+            DownloadIds(one);
+            top = one[0];
         }
         else
         {
