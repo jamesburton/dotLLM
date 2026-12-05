@@ -122,6 +122,7 @@ public sealed partial class TextGenerator
         ];
         // HF stops on generation_config eos_token_id = [<|im_end|>, <|endoftext|>]; the GGUF's EOS is only <|im_end|>, and block
         // diffusion fills block tails with <|endoftext|> (the pad id), which would otherwise be returned (and committed) as text.
+        // (The shared EndOfGenerationTokens list now carries <|endoftext|> as well, #2229; this explicit pad stop is the one that applies when StopConditions is null.)
         if (options.StopConditions is null && _model.Config.Clover is { PadTokenId: >= 0 } cc)
             stopConditions.Insert(1, new EosStopCondition(cc.PadTokenId));
         int stopTailSize = ComputeStopTailSize(stopConditions);

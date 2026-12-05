@@ -453,6 +453,45 @@ public sealed unsafe class VulkanLfm3LoraTests(ITestOutputHelper output) : IDisp
     }
 
     /// <summary>
+    /// The upload (and its device-memory admission) runs before the conv state is reset or bound (#2212): a refused upload leaves the state, its history and its owner as they
+    /// were, so the base sequence it interrupted continues and equals the uninterrupted run. The refused call is an uncached position-0 forward, which resets the model-owned state
+    /// when it gets that far, so the history check discriminates the old order as well as the owner check.
+    /// </summary>
+    [SkippableFact]
+    public void RefusedUpload_LeavesStateAndOwnerUnchanged_AndBaseContinues()
+    {
+        var model = Load("base.gguf");
+        float[] oneShot = Run(model, null);
+        var ad = MakeAdapter(4, 6f, (_, _) => true, seed: 7);
+        model.ResetSequenceState();
+        using var kv = model.CreateKvCache(16);
+        Rows(((IModel)model).Forward(Prompt, PromptPos, -1, kv, null));
+        var ownerBefore = model.DefaultStateOwnerForTest;
+        Exception? refused;
+        VulkanLoraAdmission.FreeBytesOverride = () => 0;
+        try { refused = Record.Exception(() => ((IModel)model).Forward(Prompt, PromptPos, -1, null, ad)); }   // a new uncached sequence on the model-owned state, refused at upload
+        finally { VulkanLoraAdmission.FreeBytesOverride = null; }
+        output.WriteLine($"refused: {refused?.GetType().Name}: {refused?.Message}");
+        Assert.True(refused is not null, "the upload was not refused with no free device memory");
+        Assert.True(model.DefaultStateOwnerForTest == ownerBefore, $"the state owner moved from {ownerBefore} to {model.DefaultStateOwnerForTest} on a refused upload");
+        float[] next = Rows(((IModel)model).Forward([3], [5], -1, kv, null));
+        float diff = MaxDiff(oneShot.Skip(Prompt.Length * 48).ToArray(), next);
+        Assert.True(diff == 0f, $"the base sequence did not continue after the refused upload: decode row differs from the uninterrupted run by {diff:E3}");
+    }
+
+    /// <summary>An adapter that gains an entry after it was admitted (and uploaded) is refused, typed, instead of running its stale cached upload.</summary>
+    [SkippableFact]
+    public void AnAdapterChangedAfterAdmission_IsRefused()
+    {
+        var model = Load("base.gguf");
+        var ad = MakeAdapter(4, 6f, OnlySite("q_proj"));
+        Run(model, ad);
+        ad.AddLayerWeights(1, "k_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(16 * 4), LoraAdapter.AllocAligned(4 * 32), 32, 16));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => Run(model, ad));
+        Assert.Contains("changed after it was first admitted", ex.Message);
+    }
+
+    /// <summary>
     /// Batch admission (#2140): an unappliable adapter anywhere in a batch is refused before ANY request of it runs, so a request ahead of it in the batch has not advanced
     /// its KV cache or conv state.
     /// </summary>

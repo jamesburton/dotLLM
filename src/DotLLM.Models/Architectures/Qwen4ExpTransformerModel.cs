@@ -35,6 +35,10 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
     /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
     private readonly record struct MatRef(nint Ptr, QuantizationType Qt, int In, int Out);
 
     private sealed class GrWeights
@@ -724,7 +728,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
             if (!externalEmbeddings.IsEmpty && Config.Qwen4Exp!.Ple is { } pleCfg)
             {
                 pleIdBuf = ArrayPool<int>.Shared.Rent(T);
-                int stand = pleCfg.ImageTokenId ?? pleCfg.EosTokenId;
+                int stand = pleCfg.PadTokenId;
                 for (int t = 0; t < T; t++) pleIdBuf[t] = tokenIds[t] == ExternalEmbeddingToken ? stand : tokenIds[t];
                 pleIds = pleIdBuf.AsSpan(0, T);
             }

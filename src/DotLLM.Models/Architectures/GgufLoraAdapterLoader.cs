@@ -78,7 +78,7 @@ public static unsafe class GgufLoraAdapterLoader
         "ffn_gate" => "gate_proj",
         "ffn_up" => "up_proj",
         "ffn_down" => "down_proj",
-        // MoE (llama-arch.cpp tensor names): router, shared-expert gate vector, shared expert, and the STACKED routed experts (expanded per expert at load).
+        // MoE (llama-arch.cpp tensor names; the LFM2-MoE router and routed experts use the same names, #2210): router, shared-expert gate vector, shared expert, and the STACKED routed experts (expanded per expert at load).
         "ffn_gate_inp" => Qwen3MoeHybridLora.RouterSite,
         "ffn_gate_inp_shexp" => Qwen3MoeHybridLora.SharedGateVectorSite,
         "ffn_gate_shexp" => Qwen3MoeHybridLora.SharedGateProj,

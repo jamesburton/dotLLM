@@ -92,6 +92,23 @@ public sealed unsafe class Lfm2LoraLoaderTests : IDisposable
         Assert.Throws<InvalidDataException>(() => PeftAdapterLoader.LoadFromDirectory("bad", Peft(("1.self_attn.gate_proj", H, Heads)), Config(Architecture.Lfm2Moe)));
     }
 
+    [Fact]
+    public void Lfm2MoePeftRouterAndExpertNamesMapWithTheirOwnFactors()
+    {
+        // Names from the safetensors index of LiquidAI/LFM2.5-24B-A2B: feed_forward.gate (router), feed_forward.experts.E.w1/w2/w3 (w1 = gate, w3 = up, w2 = down).
+        (string Module, int Layer, string Proj, int In, int Out)[] map =
+        [
+            ("2.feed_forward.gate", 2, "mlp.gate", H, 2),
+            ("2.feed_forward.experts.1.w1", 2, "mlp.experts.1.gate_proj", H, F), ("2.feed_forward.experts.1.w3", 2, "mlp.experts.1.up_proj", H, F), ("2.feed_forward.experts.1.w2", 2, "mlp.experts.1.down_proj", F, H),
+            ("2.feed_forward.experts.0.w1", 2, "mlp.experts.0.gate_proj", H, F),
+        ];
+        using var a = PeftAdapterLoader.LoadFromDirectory("moe", Peft(map.Select(m => (m.Module, m.In, m.Out)).ToArray()), Config(Architecture.Lfm2Moe));
+        foreach (var m in map) AssertSiteHolds(a, m.Layer, m.Proj, m.Module, m.In, m.Out);
+        Assert.Equal(map.Length, a.EnumerateWeights()!.Count);
+        // The router of a dense (non-MoE) layer shape-checks against the config only; the model's admission refuses the layer kind.
+        Assert.Throws<InvalidDataException>(() => PeftAdapterLoader.LoadFromDirectory("bad", Peft(("2.feed_forward.gate", H, 3)), Config(Architecture.Lfm2Moe)));   // 2 experts, not 3
+    }
+
     private string Gguf(string architecture, params (string Tensor, int In, int Out)[] sites)
     {
         var w = new GgufWriter();
@@ -116,7 +133,7 @@ public sealed unsafe class Lfm2LoraLoaderTests : IDisposable
             ("blk.0.shortconv.in_proj.weight", 0, "in_proj", H, 3 * H), ("blk.0.shortconv.out_proj.weight", 0, "out_proj", H, H),
             ("blk.1.attn_q.weight", 1, "q_proj", H, Heads * HeadDim), ("blk.1.attn_k.weight", 1, "k_proj", H, KvHeads * HeadDim), ("blk.1.attn_v.weight", 1, "v_proj", H, KvHeads * HeadDim),
             ("blk.1.attn_output.weight", 1, "o_proj", Heads * HeadDim, H), ("blk.1.attn_gate.weight", 1, "attn_gate", H, Heads),
-            ("blk.0.ffn_gate.weight", 0, "gate_proj", H, F), ("blk.0.ffn_up.weight", 0, "up_proj", H, F), ("blk.0.ffn_down.weight", 0, "down_proj", F, H),
+            ("blk.2.ffn_gate_inp.weight", 2, "mlp.gate", H, 2), ("blk.0.ffn_gate.weight", 0, "gate_proj", H, F), ("blk.0.ffn_up.weight", 0, "up_proj", H, F), ("blk.0.ffn_down.weight", 0, "down_proj", F, H),
         ];
         string path = Gguf("lfm3", map.Select(m => (m.Tensor, m.In, m.Out)).ToArray());
         // The server loads adapters with a null base config: the file's own general.architecture decides what attn_gate means.

@@ -339,12 +339,14 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
         // #2140: a zero-scale adapter is exactly a no-adapter request (validated above, so one this model cannot run is still refused): nothing is uploaded or dispatched,
         // and the conv state and KV it writes are the base model's, so they are bound to the base.
         if (adapter is not null && LoraScale.IsZero(adapter)) adapter = null;
+        // The upload (and its device-memory admission) runs BEFORE the conv state is reset or bound: a refused upload leaves the state, its history and its owner as they were.
+        var prepared = adapter is null ? null : _host.PrepareLoraAdapter(adapter, T, LoraSiteContract);
         if (kvCache is null && state is null && positions[0] == 0)
             ResetSequenceState();
         var activeState = state ?? _defaultState;
         BindLoraOwners(adapter, activeState, kvCache, continuing: positions[0] > 0);
         var prevLora = _lora;
-        _lora = adapter is null ? null : _host.PrepareLoraAdapter(adapter, T, LoraSiteContract);
+        _lora = prepared;
         var prev = _activeState;
         _activeState = activeState;
         try

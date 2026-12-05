@@ -30,6 +30,10 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
     public bool SupportsRuntimeLora => true;
 
     /// <inheritdoc/>
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
+    /// <inheritdoc/>
     /// <remarks>Whole-adapter admission before any prefill (#2167, #2143): every entry must be a site this model applies, on the right layer kind, with the base projection's shape, so a scheduler or server refuses an unappliable adapter at admission instead of failing the batch it joins.</remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
@@ -62,6 +66,11 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
     private readonly Lfm2Scratch _s = new();
     private Lfm2ConvStateCache? _activeState;
     private ILoraAdapter? _activeAdapter;
+
+    /// <summary>Test seam (mutants, #2210): <c>SkipRouter</c> drops the router delta.</summary>
+    internal enum LoraMutantCpu { None, SkipRouter }
+
+    internal LoraMutantCpu LoraMut { get; set; }
 
     /// <inheritdoc/>
     public ModelConfig Config { get; }
@@ -485,6 +494,9 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
         Span<int> bucketSlots = _s.MoeBucketSlots.AsSpan(0, total);
         Span<int> unique = _s.MoeUniqueExperts.AsSpan(0, E);
 
+        // Router LoRA (#2210): the shared MoE router hook (#2131) adds (alpha / rank) * (x B) A to the raw logits inside Route, before the selection bias, sigmoid and top-k.
+        if (DotLLM.Cpu.MoeRoutingProbe.Sink is not null) DotLLM.Cpu.MoeRoutingProbe.Layer = layer;   // routing tap: which layer the next Route call is (as TransformerModel, #1706)
+        ILoraAdapter? routerAdapter = _activeAdapter is { } ad && ad.GetLayerWeights(layer, Lfm2Lora.Router) is not null && LoraMut != LoraMutantCpu.SkipRouter ? ad : null;
         int uniqueCount = MoeSwiGluMlp.Route(
             hidden: new ReadOnlySpan<float>(normOut, T * H), gateWeights: moe.Gate,
             assignExpert: assignExpert, assignWeight: assignWeight,
@@ -493,7 +505,8 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
             normTopKProb: moe.NormTopKProb,
             sigmoidGating: moe.SigmoidGating,
             selectionBias: moe.SelectionBias is null ? default : moe.SelectionBias.AsSpan(),
-            weightsScale: moe.WeightsScale);
+            weightsScale: moe.WeightsScale,
+            loraAdapter: routerAdapter, loraLayer: layer, routerLora: routerAdapter is not null);
 
         if (TensorDump.Enabled)
         {

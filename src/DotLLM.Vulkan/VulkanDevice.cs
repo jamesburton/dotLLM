@@ -1898,14 +1898,29 @@ public sealed class VulkanDevice : IDisposable
         /// <inheritdoc/>
         public void Dispose()
         {
+            // #2143: a buffer disposed after its device (a pooled recurrent checkpoint or state cache released late) must not call vk* on the
+            // destroyed, zeroed device handle (undefined behaviour); vkDestroyDevice already released its memory. Drop the handles. This covers a
+            // host import too (its VkBuffer / VkDeviceMemory are device objects; the host pages belong to the caller's mapping, not to us).
+            // The check is repeated under the read lock around each vk* call (TOCTOU against a concurrent VulkanDevice.Dispose, which zeroes the
+            // handle under the write lock).
+            if (_device._device == 0)
+            {
+                _hostImport?.Dispose();   // guarded the same way: marks it disposed, no vk* call
+                _buffer = 0;
+                _memory = 0;
+                return;
+            }
             if (_slab is not null)
             {
                 if (_buffer == 0) return;
                 s_lifecycleLock.EnterReadLock();
                 try
                 {
-                    _device.RecordBufferDestroyed(_buffer);
-                    VulkanApi.vkDestroyBuffer(_device._device, _buffer, 0);
+                    if (_device._device != 0)
+                    {
+                        _device.RecordBufferDestroyed(_buffer);
+                        VulkanApi.vkDestroyBuffer(_device._device, _buffer, 0);
+                    }
                     _buffer = 0;
                     _memory = 0;
                 }
@@ -1940,15 +1955,19 @@ public sealed class VulkanDevice : IDisposable
             s_lifecycleLock.EnterReadLock();
             try
             {
+                bool alive = _device._device != 0;   // re-checked under the lock: VulkanDevice.Dispose zeroes it under the write lock
                 if (_buffer != 0)
                 {
-                    _device.RecordBufferDestroyed(_buffer);
-                    VulkanApi.vkDestroyBuffer(_device._device, _buffer, 0);
+                    if (alive)
+                    {
+                        _device.RecordBufferDestroyed(_buffer);
+                        VulkanApi.vkDestroyBuffer(_device._device, _buffer, 0);
+                    }
                     _buffer = 0;
                 }
                 if (_memory != 0)
                 {
-                    VulkanApi.vkFreeMemory(_device._device, _memory, 0);
+                    if (alive) VulkanApi.vkFreeMemory(_device._device, _memory, 0);
                     _memory = 0;
                     if (_allocatedBytes != 0)
                     {

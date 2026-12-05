@@ -83,6 +83,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
     public (string Path, int MinContext)? DeferredDrafter => _deferredPath is { } p && _dsd is null ? (p, DSparkMinContext) : null;
 
     /// <inheritdoc/>
+    public bool HasMtpDrafter => _dsd is not null || _deferredPath is not null;
+
+    /// <inheritdoc/>
     public bool PrepareMtpFor(int contextTokens)
     {
         lock (_attachLock)

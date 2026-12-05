@@ -15,7 +15,7 @@ namespace DotLLM.Cuda.Architectures;
 /// leading dense SwiGLU FFNs, and sigmoid-with-selection-bias routed experts.
 /// Routed weights stay packed on device; existing CUDA MoE kernels dequantize selected experts only.
 /// </summary>
-public sealed unsafe class CudaLfm2MoeTransformerModel : IModel
+public sealed unsafe partial class CudaLfm2MoeTransformerModel : IModel
 {
     // #1848 / #1834: WDDM sysmem-fallback detector for this CUDA host. Created with the model object (baseline: this process's shared usage then,
     // so later growth past dedicated VRAM warns); polls in the background, never on the inference thread. No-op off Windows.
@@ -209,6 +209,7 @@ public sealed unsafe class CudaLfm2MoeTransformerModel : IModel
     public void ResetSequenceState()
     {
         ObjectDisposedException.ThrowIf(_disposed, this); _context.MakeCurrent(); _stream.Synchronize();
+        LoraOwnership.Clear(_stateOwnerToken);   // a reset conv state has no adapter history (#2210)
         foreach (var l in _layers) if (l!.ConvState != 0)
             CudaDriverApi.cuMemsetD8_v2(l.ConvState, 0, (nuint)((long)(Config.ShortConvCacheLength - 1) * Config.HiddenSize * 4)).ThrowOnError();
     }
@@ -225,12 +226,6 @@ public sealed unsafe class CudaLfm2MoeTransformerModel : IModel
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly)
         => ForwardCore(tokenIds, positions, kvCache, lastTokenLogitsOnly);
-    /// <inheritdoc/>
-    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
-    {
-        if (adapter is not null) throw new NotSupportedException("CUDA LFM2 LoRA is not supported.");
-        return Forward(tokenIds, positions, deviceId, kvCache);
-    }
     /// <inheritdoc/>
     public IReadOnlyList<ITensor> ForwardBatch(IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
     {
@@ -254,6 +249,7 @@ public sealed unsafe class CudaLfm2MoeTransformerModel : IModel
         // #1786: an uncached forward that starts at position 0 is a new sequence: drop the previous prompt's model-owned
         // short-conv state first (mirrors the CPU host).
         if (cache is null && positions[0] == 0) ResetSequenceState();
+        BindLoraOwners(cache, positions[0]);   // #2210: conv state and KV never continue under another adapter (or base)
         if (!ReferenceEquals(cache, _cacheOwner) && cache is { CurrentLength: > 0 }) throw new NotSupportedException("CUDA LFM2 cannot resume another handle's overwritten KV storage.");
         _context.MakeCurrent(); _cacheOwner = cache;
         nint hidden = Scratch("hidden", (long)t * h * 4), residual = Scratch("residual", (long)t * h * 4), norm = Scratch("norm", (long)t * h * 4);
@@ -271,7 +267,9 @@ public sealed unsafe class CudaLfm2MoeTransformerModel : IModel
             _kernels.LaunchRmsNormF32(hidden, l.OperatorNorm, norm, h, eps, t, _stream.Handle);
             if (l.ConvState != 0)
             {
-                Project(l.In, norm, proj, t); _lfm.Conv(l.ConvState, proj, l.ConvWeight, mix, Config.ShortConvCacheLength, h, t, _stream.Handle); Project(l.Out, mix, norm, t);
+                Project(l.In, norm, proj, t); LoraSite(i, "in_proj", norm, proj, t);
+                _lfm.Conv(l.ConvState, proj, l.ConvWeight, mix, Config.ShortConvCacheLength, h, t, _stream.Handle);
+                Project(l.Out, mix, norm, t); LoraSite(i, "out_proj", mix, norm, t);
             }
             else Attention(l, i, t, positions, posDev, norm, mix, cache);
             _kernels.LaunchAddF32(residual, norm, hidden, t * h, _stream.Handle);
@@ -280,13 +278,18 @@ public sealed unsafe class CudaLfm2MoeTransformerModel : IModel
             {
                 _moeScratch.EnsureCapacity(t, moe);
                 CudaGemm.LinearF32(_cublas.Handle, norm, moe.Router, _moeScratch.Logits, t, h, moe.NumExperts, _stream.Handle);
+                LoraSite(i, "mlp.gate", norm, _moeScratch.Logits, t);   // router delta on the raw logits, before the sigmoid / selection bias / top-k
+                if (_lora is { } expertLora) expertLora.Layer = LoraSwapLayersMutant ? NextLayerWithSite(i, "mlp.gate") : i;
                 _lfm.Route(_moeScratch.Logits, l.SelectionBias, _moeScratch.TopkIdx, _moeScratch.TopkWeight, moe.NumExperts, moe.NumExpertsPerTok, t, _stream.Handle);
-                CudaMoeFfn.ForwardWithPrecomputedRouting(norm, mix, t, moe, _moeScratch, _cublas.Handle, _kernels, _stream.Handle, _projectQ4);
+                CudaMoeFfn.ForwardWithPrecomputedRouting(norm, mix, t, moe, _moeScratch, _cublas.Handle, _kernels, _stream.Handle, _projectQ4, _loraExpertLayers is { } el && el[i] ? _lora : null);
                 Copy(norm, mix, hb);
             }
             else
             {
-                Project(l.Gate, norm, gate, t); Project(l.Up, norm, up, t); _kernels.LaunchSwiGLUF32(gate, up, gate, l.Gate.Out, t, _stream.Handle); Project(l.Down, gate, norm, t);
+                Project(l.Gate, norm, gate, t); LoraSite(i, "gate_proj", norm, gate, t);
+                Project(l.Up, norm, up, t); LoraSite(i, "up_proj", norm, up, t);
+                _kernels.LaunchSwiGLUF32(gate, up, gate, l.Gate.Out, t, _stream.Handle);
+                Project(l.Down, gate, norm, t); LoraSite(i, "down_proj", gate, norm, t);
             }
             _kernels.LaunchAddF32(residual, norm, hidden, t * h, _stream.Handle);
         }
@@ -303,7 +306,9 @@ public sealed unsafe class CudaLfm2MoeTransformerModel : IModel
     {
         int hd = Config.HeadDim, nh = Config.NumAttentionHeads, nk = l.KvHeads, qElems = nh * hd, kvElems = nk * hd;
         nint q = Scratch("q", (long)tokens * qElems * 4), k = Scratch("k", (long)tokens * kvElems * 4), v = Scratch("v", (long)tokens * kvElems * 4);
-        Project(l.Q, norm, q, tokens); Project(l.K, norm, k, tokens); Project(l.V, norm, v, tokens);
+        Project(l.Q, norm, q, tokens); LoraSite(index, "q_proj", norm, q, tokens);
+        Project(l.K, norm, k, tokens); LoraSite(index, "k_proj", norm, k, tokens);
+        Project(l.V, norm, v, tokens); LoraSite(index, "v_proj", norm, v, tokens);
         _kernels.LaunchRmsNormF32(q, l.QNorm, q, hd, Config.NormEpsilon, tokens * nh, _stream.Handle);
         _kernels.LaunchRmsNormF32(k, l.KNorm, k, hd, Config.NormEpsilon, tokens * nk, _stream.Handle);
         _kernels.LaunchRoPEF32(q, k, posDev, tokens, nh, nk, hd, Config.RoPEConfig?.DimensionCount ?? hd, Config.RoPEConfig?.Theta ?? 10000f, 1, _stream.Handle);
@@ -317,6 +322,7 @@ public sealed unsafe class CudaLfm2MoeTransformerModel : IModel
         }
         _kernels.LaunchAttentionF32(q, k, v, output, tokens, seqKv, nh, nk, hd, offset, 0, _stream.Handle);
         Project(l.O, output, norm, tokens);
+        LoraSite(index, "o_proj", output, norm, tokens);
     }
     /// <inheritdoc/>
     public void Dispose()
@@ -326,6 +332,7 @@ public sealed unsafe class CudaLfm2MoeTransformerModel : IModel
         // Cleanup must still release the context after an asynchronous kernel error.
         CudaDriverApi.cuCtxSetCurrent(_context.Handle);
         CudaDriverApi.cuStreamSynchronize(_stream.Handle);
+        DisposeLora();
         _moeScratch.Dispose();
         foreach (var buffer in _scratch.Values) CudaDriverApi.cuMemFree_v2(buffer.Ptr);
         foreach (nint ptr in _weights) CudaDriverApi.cuMemFree_v2(ptr);
