@@ -217,6 +217,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>Test hook (#876): how many times each 2..8-row fast path was recorded.</summary>
     internal long SmallRowPathCount(VulkanQwen3MoeHybridTransformerModel.SmallRowPath p) => _core.SmallRowPathCounts[(int)p];
 
+    /// <summary>Diagnostic (#2239 S0): per-layer MoE arm census, filled while <c>DOTLLM_VK_Q4E_CENSUS=1</c> (empty otherwise).</summary>
+    internal List<(int Layer, int Rows, string Class, string Paths)> CensusLog => _core.Q4CensusLog;
+    internal static bool CensusEnabled { get => VulkanQwen3MoeHybridTransformerModel.Q4CensusEnabled; set => VulkanQwen3MoeHybridTransformerModel.Q4CensusEnabled = value; }
+    internal long Q4MoeFusedLayersTotal => _core.Q4MoeFusedLayers;
+    internal long Q4CombineFusedLayersTotal => _core.Q4CombineFusedLayers;
+
     /// <summary>Test hook: per-row split-KV attention dispatches (the 2..8-row verify forwards' dense full-attention layers).</summary>
     internal long SplitKvRowsDispatches => _core.Q4SplitKvRowsDispatches;
 
@@ -706,7 +712,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
             // ── MoE ──
             GrRead(_ffnGr[il], _res, T, inject: true);
-            _core.Q4RecordMoe(cmd, _moe[il], T);
+            _core.Q4RecordMoe(cmd, _moe[il], T, il);
             Barrier();
             _core.Q4Stage("moe_total");
             _gr.RecordWrite(cmd, _res, st.NormOutput, _gains, T, S, H);

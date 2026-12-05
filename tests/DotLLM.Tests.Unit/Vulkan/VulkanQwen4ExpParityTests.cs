@@ -91,6 +91,8 @@ public sealed class VulkanQwen4ExpParityTests
         ["inter640-hc-bf16", 20],
         // #2229: Qwen4-35B-A3B structure at test width (16 heads over 2 KV heads of 256, 16 GDN key heads x 128 over 32 value heads, rope 64 [11,11,10,0], 16-head PLE row 128, indexer 4x128).
         ["q35b-shaped-f32", 21],
+        // #2239 V1: the 35B file's layers 0-7 (IQ4_XS gate/up + Q5_K down), 512-wide experts so the down bank has two super-blocks per row.
+        ["inter512-iq4xs-q5k", 22],
     ];
 
     internal static byte[] Build(int variant) => variant switch
@@ -117,10 +119,11 @@ public sealed class VulkanQwen4ExpParityTests
         19 => Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Inter640, Q4eQuant.IstaMix(QuantizationType.IQ1_M, QuantizationType.Q2_0)),
         20 => Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Inter640, Q4eQuant.HcBf16),
         21 => SyntheticQwen4ExpGguf.Build35BShaped(),
+        22 => Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Inter512, Q4eQuant.ClassA),
         _ => throw new ArgumentOutOfRangeException(nameof(variant)),
     };
 
-    internal static bool IsQuantised(int variant) => variant is 1 or 3 or 4 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 18 or 19 or 20;
+    internal static bool IsQuantised(int variant) => variant is 1 or 3 or 4 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 18 or 19 or 20 or 22;
 
     internal static int[] Ids(int count, int vocab, int seed = 7)
     {
@@ -175,7 +178,7 @@ public sealed class VulkanQwen4ExpParityTests
         bool quant = IsQuantised(variant);
         // #1351: kq256-kquant is the only variant whose geometry (Q4_K gate/up/down, interm % 256 == 0) takes the grouped dp4a MMQ prefill arm. A missing barrier after the MMQ
         // down (merge slip bcfb6804) put its layers at 5.8e-2 / 9.4e-2 - inside the loose 0.08 quantised bound at layer 0 - while the healthy arm sits at <= 1e-2.
-        double layerTol = variant == 4 ? 0.02 : quant ? 0.08 : 3e-3;
+        double layerTol = variant is 4 or 22 ? 0.02 : quant ? 0.08 : 3e-3;   // 22 (#2239): a wrong tile-list row tile / dropped barrier hides under 0.08
         for (int il = 0; il < rig.Config.NumLayers; il++)
         {
             var a = cpuTrace[$"blk.{il}.l_out"]; var b = vkTrace[$"blk.{il}.l_out"];
@@ -312,6 +315,84 @@ public sealed class VulkanQwen4ExpParityTests
         Assert.True(fastRel < 0.08 && fastKl < 0.02, $"fast arms off the oracle: relL2 {fastRel:E3}, KL {fastKl:E3}");
         Assert.True(slowRel < 0.08 && slowKl < 0.02, $"scalar arms off the oracle: relL2 {slowRel:E3}, KL {slowKl:E3}");
         Assert.True(armPre > 0 || armRel > 0, "perturbation inert: the fast arms produced bit-identical logits to the scalar kernels, so they did not run");
+    }
+
+    /// <summary>
+    /// #2239 V1: layers 0-7 of the 35B file (IQ4_XS gate/up + Q5_K down) take the GROUPED prefill path in BOTH activation variants. Before this change the layer
+    /// fell off it (<c>GroupedKernelsFit</c> wanted a 16-row Q5_K down and got the wave64 32-row <c>m64r2</c> kernel): gate/up ran <c>IqMmvqGateUp</c> and the down
+    /// bank the indexed Q5_K MMQ over every expanded row. Proven by the record-time counters (the old selection fails the counter asserts) and by an oracle compare.
+    /// <c>q8</c> = dp4a grouped MMQ on Q8_1 activations (default); <c>f16</c> = the f16 cooperative-matrix IQ4_XS kernel + the 16-row Q5_K twin.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("q8")]
+    [InlineData("f16")]
+    [InlineData("off")]
+    public void ClassA_IqGateUpQ5KDown_TakesTheGroupedPrefillPath(string act)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        string? prior = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_CLASSA_ACT");
+        try
+        {
+            Environment.SetEnvironmentVariable("DOTLLM_VK_Q4E_CLASSA_ACT", act);
+            using var rig = new Q4eRig(Build(22), spvDir);
+            Skip.IfNot(rig.Device.HasCooperativeMatrix && rig.Device.SubgroupSize == 64, "the grouped coopmat arm needs VK_KHR_cooperative_matrix and wave64");
+            Assert.All(rig.Vk.ExpertBankDeviceTypes, t =>
+            {
+                Assert.Equal(QuantizationType.IQ4_XS, t.Gate);
+                Assert.Equal(QuantizationType.Q5_K, t.Down);
+            });
+            int T = 160;   // 16 experts x top-4: ~40 rows per expert, so every expert straddles the 16/32-row tile edge (a wrong row tile would drop rows)
+            var ids = Ids(T, rig.Config.VocabSize, seed: 31);
+            var pos = Enumerable.Range(0, T).ToArray();
+            var cpuTrace = new Dictionary<string, float[]>();
+            rig.Cpu.Trace = (n, d, r, c) => cpuTrace[n] = d.ToArray();
+            var vkTrace = new Dictionary<string, float[]>();
+            rig.Vk.Trace = (n, d, r, c) => vkTrace[n] = d;
+            var cpu = Q4eRig.Row(rig.Cpu.Forward(ids, pos, -1), T - 1);
+            var before = Enum.GetValues<VulkanQwen3MoeHybridTransformerModel.MoePath>().ToDictionary(p => p, p => rig.Vk.MoePathCount(p));
+            var vk = Q4eRig.Row(rig.Vk.Forward(ids, pos, -1), 0);
+            long D(VulkanQwen3MoeHybridTransformerModel.MoePath p) => rig.Vk.MoePathCount(p) - before[p];
+            int layers = rig.Vk.ExpertBankDeviceTypes.Count;
+            var P = VulkanQwen3MoeHybridTransformerModel.MoePath.GroupedPrefill;
+            if (act == "off")
+            {
+                // The old selection (the mutant the other arms must fail against): nothing grouped, IQ gate/up on MMVQ, down on the indexed Q5_K MMQ.
+                Assert.Equal(0, D(P));
+                Assert.Equal(layers, D(VulkanQwen3MoeHybridTransformerModel.MoePath.IqMmvqGateUp));
+                Assert.Equal(layers, D(VulkanQwen3MoeHybridTransformerModel.MoePath.IndexedMmqDown));
+            }
+            else
+            {
+                Assert.Equal(layers, D(P));   // every MoE layer grouped
+                Assert.Equal(0, D(VulkanQwen3MoeHybridTransformerModel.MoePath.IqMmvqGateUp));
+                Assert.Equal(0, D(VulkanQwen3MoeHybridTransformerModel.MoePath.IndexedMmqDown));
+                if (act == "q8")
+                {
+                    Assert.Equal(layers, D(VulkanQwen3MoeHybridTransformerModel.MoePath.GroupedIqMmq));
+                    Assert.Equal(layers, D(VulkanQwen3MoeHybridTransformerModel.MoePath.GroupedMmqPrefill));
+                    Assert.Equal(0, D(VulkanQwen3MoeHybridTransformerModel.MoePath.GroupedIqGateUp));
+                }
+                else
+                {
+                    Assert.Equal(layers, D(VulkanQwen3MoeHybridTransformerModel.MoePath.GroupedIqGateUp));
+                    Assert.Equal(0, D(VulkanQwen3MoeHybridTransformerModel.MoePath.GroupedIqMmq));
+                    Assert.Equal(0, D(VulkanQwen3MoeHybridTransformerModel.MoePath.GroupedMmqPrefill));
+                }
+            }
+            for (int il = 0; il < rig.Config.NumLayers; il++)
+            {
+                var a = cpuTrace[$"blk.{il}.l_out"]; var b = vkTrace[$"blk.{il}.l_out"];
+                double num = 0, den = 0;
+                for (int i = 0; i < a.Length; i++) { double d = a[i] - b[i]; num += d * d; den += (double)a[i] * a[i]; }
+                double lrel = Math.Sqrt(num / den);
+                _out.WriteLine($"class A [{act}] layer {il}: relL2 = {lrel:E3} over all {T} rows");
+                Assert.True(lrel < 0.02, $"class A [{act}] layer {il} residual relL2 {lrel:E3} >= 0.02");
+            }
+            var (rel, kl, _) = Compare(cpu, vk);
+            _out.WriteLine($"class A [{act}]: logits relL2 {rel:E3} KL {kl:E3} vs the CPU oracle");
+            Assert.True(rel < 0.08 && kl < 0.02, $"class A [{act}] off the oracle: relL2 {rel:E3}, KL {kl:E3}");
+        }
+        finally { Environment.SetEnvironmentVariable("DOTLLM_VK_Q4E_CLASSA_ACT", prior); }
     }
 
     /// <summary>
