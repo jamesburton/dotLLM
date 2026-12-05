@@ -588,7 +588,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
     /// LoRA (#845): the adapter's delta <c>y += (alpha / rank) (x B) A</c> is added after the base GEMM of every adapted projection - QSA
     /// q/k/v/o, Gated-DeltaNet in_proj_qkv/z/a/b + out_proj, routed-expert gate/up/down - and never merged into the weights, so adapters switch
     /// per call. An adapter targeting anything else, a name on the wrong layer kind or a mis-shaped factor is rejected before any compute
-    /// (<see cref="NotSupportedException"/> / <see cref="ArgumentException"/>), see <c>Qwen4ExpLoraContext.Validate</c>. Model-owned state.
+    /// (<see cref="LoraNotSupportedException"/> naming the site, before any state is touched), see <c>Qwen4ExpLoraContext.RequireAcceptable</c>. Model-owned state.
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
         => ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, snapRows: 0, adapter: adapter);
