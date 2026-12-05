@@ -22,6 +22,7 @@ namespace DotLLM.Tests.Unit.Models.Qwen4Exp;
 /// implementation within 1e-3 of the reference scores. The gates allow <see cref="CpuGateFactor"/> x that floor. A gross error is far above it:
 /// <see cref="Qwen4Exp35BNoiseFloorTests"/> shows a 5e-2 perturbation (a wrong-by-5% MoE input) scoring well over the CPU gate, which is the mutant these gates kill.</para>
 /// </remarks>
+[Collection(QwenMoeVulkanSwitchCollection.Name)]
 public sealed class Qwen4Exp35BRealModelTests
 {
     private readonly ITestOutputHelper _output;
