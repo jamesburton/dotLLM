@@ -112,7 +112,25 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
         /// <b>Default</b> since 2026-10-02: Tev1-4B pp512 1443 -> 1818 tok/s, 35B-A3B p512 833 -> 948, scan kernel 3.1-3.7x. <c>DOTLLM_VK_GDN_SCAN_VARIANT=ldsfused</c> opts out.
         /// </summary>
         RowSplit,
+
+        /// <summary>
+        /// Subgroup-reduce (#2239 P5, llama.cpp <c>gated_delta_net.comp</c> mapping): 8 lanes per state column, 16 state rows per lane in
+        /// registers, xor-shuffle reductions, no LDS and no workgroup barrier. d_state == 128 only.
+        /// </summary>
+        Sg8,
+
+        /// <summary>Sg with 4 lanes per column (32 rows per lane).</summary>
+        Sg4,
+
+        /// <summary>Sg with 16 lanes per column (8 rows per lane).</summary>
+        Sg16,
     }
+
+    /// <summary>True for the subgroup-reduce arms.</summary>
+    internal static bool IsSg(Variant v) => v is Variant.Sg8 or Variant.Sg4 or Variant.Sg16;
+
+    /// <summary>Lanes per state column of a subgroup-reduce arm.</summary>
+    internal static int SgLanes(Variant v) => v switch { Variant.Sg4 => 4, Variant.Sg16 => 16, _ => 8 };
 
     /// <summary>Lanes per workgroup, and therefore state columns per workgroup, in the LDS arms.</summary>
     private const int LdsColsPerGroup = 32;
@@ -130,7 +148,7 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
     /// state in registers or LDS (<see cref="Variant.RowSplit"/>, and <see cref="Variant.LdsFused"/>, its fallback for other head sizes).
     /// The global-state arms update the state in place and cannot run read-only.
     /// </summary>
-    public bool SupportsReadOnly => _variant is Variant.RowSplit or Variant.LdsFused;
+    public bool SupportsReadOnly => _variant is Variant.RowSplit or Variant.LdsFused || IsSg(_variant);
 
     /// <summary>
     /// Raw <c>VkPipeline</c> handle — diagnostics only, so
@@ -147,6 +165,9 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
             "lds64" => Variant.Lds64,
             "lds64fused" => Variant.Lds64Fused,
             "rs" or "rowsplit" => Variant.RowSplit,
+            "sg" or "sg8" or "llama" => Variant.Sg8,
+            "sg4" => Variant.Sg4,
+            "sg16" => Variant.Sg16,
             // Explicit opt-OUT now that LdsFused is the default (see the enum's doc comment).
             "base" or "baseline" => Variant.Baseline,
             "ldsfused" => Variant.LdsFused,
@@ -161,6 +182,9 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
         Variant.Lds64 => "gdn_scan_multi_token_lds64_f32.spv",
         Variant.Lds64Fused => "gdn_scan_multi_token_lds64_fused_f32.spv",
         Variant.RowSplit => "gdn_scan_multi_token_rs_f32.spv",
+        Variant.Sg8 => "gdn_scan_multi_token_sg8_f32.spv",
+        Variant.Sg4 => "gdn_scan_multi_token_sg4_f32.spv",
+        Variant.Sg16 => "gdn_scan_multi_token_sg16_f32.spv",
         _ => "gdn_scan_multi_token_f32.spv",
     };
 
@@ -242,7 +266,7 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
             throw new ArgumentException(
                 $"nVHead ({nVHead}) must be a multiple of nKHead ({nKHead}).");
 
-        if (_variant == Variant.RowSplit && dState != 128)
+        if ((_variant == Variant.RowSplit || IsSg(_variant)) && dState != 128)
         {
             (_fallback ??= Create(_device, _spvDir, Variant.LdsFused))
                 .Record(cmdBuf, state, q, k, v, g, beta, output, seqLen, nVHead, nKHead, dState, writeState);
@@ -285,6 +309,9 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
             Variant.Lds or Variant.LdsFused => LdsColsPerGroup,
             Variant.Lds64 or Variant.Lds64Fused => LdsColsPerGroupWave64,
             Variant.RowSplit => 16,
+            Variant.Sg8 => 8,
+            Variant.Sg4 => 16,
+            Variant.Sg16 => 4,
             _ => 0,
         };
         uint groupsY = cols == 0 ? 1u : (uint)((dState + cols - 1) / cols);

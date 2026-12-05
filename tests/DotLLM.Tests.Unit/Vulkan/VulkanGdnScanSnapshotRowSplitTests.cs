@@ -18,6 +18,9 @@ public class VulkanGdnScanSnapshotRowSplitTests
     [InlineData(GdnScanMultiTokenF32Kernel.Variant.RowSplit, 4, 3)]
     [InlineData(GdnScanMultiTokenF32Kernel.Variant.RowSplit, 5, 4)]
     [InlineData(GdnScanMultiTokenF32Kernel.Variant.LdsFused, 4, 3)]
+    [InlineData(GdnScanMultiTokenF32Kernel.Variant.Sg8, 5, 4)]
+    [InlineData(GdnScanMultiTokenF32Kernel.Variant.Sg4, 4, 3)]
+    [InlineData(GdnScanMultiTokenF32Kernel.Variant.Sg16, 4, 3)]
     public void SnapshotsAndOutputs_BitIdenticalToTokenByTokenDecodeScan(GdnScanMultiTokenF32Kernel.Variant variant, int seqLen, int snapRows)
     {
         const int NVHead = 4, NKHead = 2, DState = 128;
@@ -25,7 +28,7 @@ public class VulkanGdnScanSnapshotRowSplitTests
         using var device = VulkanDevice.Create();
         using var decode = GdnScanMultiTokenF32Kernel.Create(device, spvDir, variant);
         using var snap = GdnScanMultiTokenSnapshotF32Kernel.Create(device, spvDir, variant, DState);
-        Assert.Equal(variant == GdnScanMultiTokenF32Kernel.Variant.RowSplit, snap.IsRowSplit);
+        Assert.Equal(variant != GdnScanMultiTokenF32Kernel.Variant.LdsFused, snap.IsRowSplit);
 
         var rng = new Random(1220 + seqLen * 17 + (int)variant);
         int stateElems = NVHead * DState * DState;

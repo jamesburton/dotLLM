@@ -33,14 +33,16 @@ public sealed class GdnScanMultiTokenSnapshotF32Kernel : IDisposable
     private readonly DescriptorSetCache _descriptorCache;
     private readonly VulkanDevice _device;
     private readonly bool _rowSplit;
+    private readonly int _colsPerGroup;
     private bool _disposed;
 
     /// <summary>True when this is the row-split arm (d_state 128 only).</summary>
     public bool IsRowSplit => _rowSplit;
 
     private GdnScanMultiTokenSnapshotF32Kernel(
-        VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool, bool rowSplit)
+        VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool, bool rowSplit, int colsPerGroup)
     {
+        _colsPerGroup = colsPerGroup;
         _device = device;
         _rowSplit = rowSplit;
         _module = module;
@@ -64,7 +66,11 @@ public sealed class GdnScanMultiTokenSnapshotF32Kernel : IDisposable
     {
         bool rowSplit = decodeVariant == GdnScanMultiTokenF32Kernel.Variant.RowSplit && dState == 128
                         && File.Exists(Path.Combine(spvDir, RowSplitSpvName));
-        string path = Path.Combine(spvDir, rowSplit ? RowSplitSpvName : SpvName);
+        bool sg = GdnScanMultiTokenF32Kernel.IsSg(decodeVariant) && dState == 128;
+        int lanes = GdnScanMultiTokenF32Kernel.SgLanes(decodeVariant);
+        string path = Path.Combine(spvDir, sg ? $"gdn_scan_multi_token_sg{lanes}_snap_f32.spv" : rowSplit ? RowSplitSpvName : SpvName);
+        rowSplit |= sg;
+        int colsPerGroup = sg ? 64 / lanes : rowSplit ? RowSplitColsPerGroup : ColsPerGroup;
         if (!File.Exists(path))
             throw new FileNotFoundException(
                 $"Vulkan SPIR-V not found: {path}. Run native/vulkan/build.sh (or build.ps1) after installing the Vulkan SDK.");
@@ -87,7 +93,7 @@ public sealed class GdnScanMultiTokenSnapshotF32Kernel : IDisposable
         }
 
         nint pool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: Bindings);
-        return new GdnScanMultiTokenSnapshotF32Kernel(device, module, pipeline, pool, rowSplit);
+        return new GdnScanMultiTokenSnapshotF32Kernel(device, module, pipeline, pool, rowSplit, colsPerGroup);
     }
 
     /// <summary>Drops every cached descriptor set; call when bound buffers have been re-allocated.</summary>
@@ -142,7 +148,7 @@ public sealed class GdnScanMultiTokenSnapshotF32Kernel : IDisposable
                 0, PushConstantBytes, (nint)pcPtr);
         }
 
-        int cols = _rowSplit ? RowSplitColsPerGroup : ColsPerGroup;
+        int cols = _colsPerGroup;
         uint groupsY = (uint)((dState + cols - 1) / cols);
         VulkanApi.vkCmdDispatch(cmdBuf, (uint)nVHead, groupsY, 1);
     }
