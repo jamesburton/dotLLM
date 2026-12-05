@@ -37,6 +37,7 @@ public sealed class LoraNeverSilentlyDroppedTests
     private static readonly string[] Appliers =
     [
         "CudaLfm2MoeTransformerModel",
+        "CudaNemotronHTransformerModel",
         "CudaQwen3HybridDenseTransformerModel",
         "CudaQwen3MoeHybridTransformerModel",
         "CudaTransformerModel",
@@ -47,6 +48,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         "HybridVulkanCudaTransformerModel",
         "Inkling2TransformerModel",
         "Lfm2MoeTransformerModel",
+        "NemotronHTransformerModel",
         "Lfm3TransformerModel",
         "VulkanLfm3TransformerModel",
         "VulkanLfm2MoeTransformerModel",
@@ -54,6 +56,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         "Qwen3MoeHybridTransformerModel",
         "Qwen4ExpTransformerModel",
         "TransformerModel",
+        "VulkanNemotronHTransformerModel",
         "VulkanInkling2TransformerModel",
         "VulkanQwen3HybridDenseTransformerModel",
         "VulkanQwen3MoeHybridTransformerModel",
@@ -328,6 +331,98 @@ public sealed class LoraNeverSilentlyDroppedTests
         return model;
     }
 
+    /// <summary>A CUDA Gemma 4 forward (no GPU): layer 0 sliding, layer 1 global V-less, layer 2 a shared-KV layer; the per-site admission reads only <c>_weights.Gemma4Layers</c> and the config.</summary>
+    private static DotLLM.Cuda.CudaTransformerModel UninitCudaGemma4()
+    {
+        var model = (DotLLM.Cuda.CudaTransformerModel)Uninitialized(typeof(DotLLM.Cuda.CudaTransformerModel));
+        var wType = typeof(DotLLM.Cuda.CudaTransformerModel).GetField("_weights", BindingFlags.Instance | BindingFlags.NonPublic)!.FieldType;
+        object w = RuntimeHelpers.GetUninitializedObject(wType);
+        GC.SuppressFinalize(w);
+        var p = wType.GetProperty("Gemma4Layers")!;
+        var elem = p.PropertyType.GetElementType()!;
+        var arr = Array.CreateInstance(elem, 3);
+        for (int i = 0; i < 3; i++)
+        {
+            object l = RuntimeHelpers.GetUninitializedObject(elem);
+            elem.GetField("VFromK")!.SetValue(l, i == 1);
+            arr.SetValue(l, i);
+        }
+        SetField(w, "<Gemma4Layers>k__BackingField", arr);
+        SetField(model, "_weights", w);
+        SetField(model, "_isGemma4", true);
+        SetField(model, "<Config>k__BackingField", new ModelConfig
+        {
+            Architecture = DotLLM.Core.Configuration.Architecture.Gemma4, VocabSize = 8, HiddenSize = 8, NumLayers = 3, IntermediateSize = 8, NumAttentionHeads = 1, NumKvHeads = 1,
+            HeadDim = 8, MaxSequenceLength = 8, NumSharedKvLayers = 1,
+        });
+        return model;
+    }
+
+    /// <summary>CUDA Gemma 4 / DiffusionGemma (#2159): q/k/v/o and the dense gate/up/down are hooked; an expert, a region-scoped or self-conditioning entry, a v_proj on a V-less layer and k/v on a shared-KV layer are refused by name.</summary>
+    [Fact]
+    public void CudaGemma4_AppliesTheHookedSites_AndRefusesTheRestByName()
+    {
+        var m = UninitCudaGemma4();
+        Assert.True(m.SupportsRuntimeLora);
+        var bad = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(SiteAdapter(
+            (0, "q_proj"), (0, "v_proj"), (1, "k_proj"), (1, "v_proj"), (2, "k_proj"), (2, "v_proj"), (0, "mlp.experts.3.gate_proj"), (1, "mlp.gate"))));
+        Assert.Contains("layer 1 'v_proj'", bad.Message);
+        Assert.Contains("layer 2 'k_proj'", bad.Message);
+        Assert.Contains("layer 2 'v_proj'", bad.Message);
+        Assert.Contains("layer 0 'mlp.experts.3.gate_proj'", bad.Message);
+        Assert.Contains("layer 1 'mlp.gate'", bad.Message);
+        Assert.DoesNotContain("layer 0 'q_proj'", bad.Message);
+        Assert.DoesNotContain("layer 0 'v_proj'", bad.Message);
+        Assert.DoesNotContain("layer 1 'k_proj'", bad.Message);
+        var sc = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(SiteAdapter((DotLLM.Core.Lora.LoraAdapter.SelfConditioningLayerIndex, "gate_proj"))));
+        Assert.Contains("self-conditioning", sc.Message);
+        var region = new DotLLM.Core.Lora.LoraAdapter("region", rank: 1, alpha: 1f, targetModules: ["q_proj"]);
+        nint f = DotLLM.Core.Lora.LoraAdapter.AllocAligned(4);
+        region.AddLayerWeights(0, "q_proj", new LoraLayerWeights(f, f, 4, 4), LoraRegion.Encoder);
+        var rex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(region));
+        Assert.Contains("region-scoped", rex.Message);
+    }
+
+    /// <summary>DoRA (#2171) on the CUDA Gemma 4 path: a DoRA adapter is refused by name before the per-site check, never run as plain LoRA.</summary>
+    [Fact]
+    public void CudaGemma4_RefusesADoraAdapter_ByName()
+    {
+        var m = UninitCudaGemma4();
+        var a = new DotLLM.Core.Lora.LoraAdapter("dora", rank: 1, alpha: 1f, targetModules: ["q_proj"]);
+        nint f = DotLLM.Core.Lora.LoraAdapter.AllocAligned(4);
+        a.AddLayerWeights(0, "q_proj", new LoraLayerWeights(f, f, 4, 4, MagnitudeHandle: f));
+        Assert.True(a.HasDora);
+        var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(a));
+        Assert.Contains("DoRA", ex.Message);
+        Assert.Contains("CudaTransformerModel", ex.Message);
+    }
+
+    private static SequenceForwardRequest[] TwoRequests(ILoraAdapter? second)
+        => [new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = null!, Adapter = null },
+            new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = null!, Adapter = second }];
+
+    private static DotLLM.Core.Lora.LoraAdapter DoraAdapter()
+    {
+        var a = new DotLLM.Core.Lora.LoraAdapter("dora", rank: 1, alpha: 1f, targetModules: ["q_proj"]);
+        nint f = DotLLM.Core.Lora.LoraAdapter.AllocAligned(4);
+        a.AddLayerWeights(0, "q_proj", new LoraLayerWeights(f, f, 4, 4, MagnitudeHandle: f));
+        return a;
+    }
+
+    /// <summary>
+    /// A refused adapter on request 1 must be refused BEFORE request 0 runs (it would advance request 0's KV cache first otherwise). The uninitialised models cannot run a forward at all, so
+    /// the refusal surfacing as <see cref="LoraNotSupportedException"/> (not a null dereference from starting to run request 0) shows the admission precedes any work; CUDA Gemma 4 and the Vulkan dense host (#2159).
+    /// </summary>
+    [Fact]
+    public void ForwardBatch_AdmitsEveryRequestsAdapter_BeforeAnyRequestRuns()
+    {
+        var cuda = UninitCudaGemma4();
+        Assert.Throws<LoraNotSupportedException>(() => cuda.ForwardBatch(TwoRequests(SiteAdapter((0, "mlp.experts.1.down_proj"))), 0));
+        Assert.Throws<LoraNotSupportedException>(() => cuda.ForwardBatch(TwoRequests(DoraAdapter()), 0));
+        var vk = (DotLLM.Vulkan.VulkanTransformerModel)Uninitialized(typeof(DotLLM.Vulkan.VulkanTransformerModel));
+        Assert.Throws<LoraNotSupportedException>(() => vk.ForwardBatch(TwoRequests(DoraAdapter()), 0));
+    }
+
     private static DotLLM.Core.Lora.LoraAdapter SiteAdapter(params (int Layer, string Proj)[] sites)
     {
         var a = new DotLLM.Core.Lora.LoraAdapter("sites", rank: 1, alpha: 1f, targetModules: ["x"]);
@@ -385,13 +480,13 @@ public sealed class LoraNeverSilentlyDroppedTests
         Assert.Contains("differs from the base projection", shapeEx.Message);
     }
 
-    /// <summary>Vulkan dense host (#2108 review B2): Gemma 4 / DiffusionGemma recorders have no LoRA hook, so they refuse; Gemma 1-3 and every other layout apply.</summary>
+    /// <summary>Vulkan dense host: every layout applies, the Gemma 4 backbone (Gemma 4, DiffusionGemma) included since #2159 (its recorders carry q/k/v/o and dense gate/up/down hooks; routed experts, region-scoped entries and the self-conditioning module are refused per site, see <c>VulkanGemma4LoraTests</c>).</summary>
     [Theory]
-    [InlineData(DotLLM.Core.Configuration.Architecture.Gemma4, false)]
-    [InlineData(DotLLM.Core.Configuration.Architecture.DiffusionGemma, false)]
+    [InlineData(DotLLM.Core.Configuration.Architecture.Gemma4, true)]
+    [InlineData(DotLLM.Core.Configuration.Architecture.DiffusionGemma, true)]
     [InlineData(DotLLM.Core.Configuration.Architecture.Gemma3, true)]
     [InlineData(DotLLM.Core.Configuration.Architecture.Llama, true)]
-    public void VulkanDenseHost_RefusesGemma4Only(DotLLM.Core.Configuration.Architecture arch, bool applies)
+    public void VulkanDenseHost_AppliesEveryLayout(DotLLM.Core.Configuration.Architecture arch, bool applies)
     {
         var m = (DotLLM.Vulkan.VulkanTransformerModel)Uninitialized(typeof(DotLLM.Vulkan.VulkanTransformerModel));
         SetField(m, "<Config>k__BackingField", new ModelConfig { Architecture = arch, VocabSize = 8, HiddenSize = 8, NumLayers = 1, IntermediateSize = 8, NumAttentionHeads = 1, NumKvHeads = 1, HeadDim = 8, MaxSequenceLength = 8 });

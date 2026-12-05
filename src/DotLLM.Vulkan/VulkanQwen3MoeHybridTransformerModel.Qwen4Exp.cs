@@ -21,6 +21,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>Grows the per-forward scratch to <paramref name="seqLen"/> rows; true when buffers were re-created (descriptor caches were dropped).</summary>
     internal bool Q4EnsureCapacity(int seqLen)
     {
+        _submit.DrainPipelined();   // never re-create scratch / reset descriptor pools under submissions an aborted forward left in flight (#2239 V4)
         bool resized;
         try { resized = _state.EnsureCapacity(seqLen); }
         catch (Interop.VulkanException e) when (e.ErrorCode is -2 or -1)   // out of device / host memory (#880)
@@ -69,11 +70,32 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
 
     /// <summary>MoE on the block input already in <c>NormOutput</c>; the caller staged a copy of it in <c>MoeSharedInput</c> (no post-attention norm exists). Result lands in <c>NormOutput</c>.</summary>
     internal void Q4RecordMoe(nint cmdBuf, VulkanQwen3MoeMoeUpload.LayerBundle bundle, int seqLen, int layer = -1)
-        {
-            if (_currentLora is not null && layer < 0) throw new InvalidOperationException("A LoRA adapter is active but the MoE record was not told its layer.");
-            _loraLayer = layer;
-            RecordMoeLayer(cmdBuf, bundle, postAttnNormWeight: null, seqLen, Config.HiddenSize, Config.NormEpsilon);
-        }
+    {
+        if (_currentLora is not null && layer < 0) throw new InvalidOperationException("A LoRA adapter is active but the MoE record was not told its layer.");
+        _loraLayer = layer;   // both branches below record the MoE with this layer's LoRA sites
+        // Diagnostics only (#2239 S0), both off by default: the class suffix labels the MoE stage rows, the census logs per-layer counter deltas.
+        if (MoeStageProfileEnabled) Q4MoeClass = Q4MoeClassLast = MoeClassLabel(bundle);
+        if (!Q4CensusEnabled) { RecordMoeLayer(cmdBuf, bundle, postAttnNormWeight: null, seqLen, Config.HiddenSize, Config.NormEpsilon); Q4MoeClass = null; return; }
+        var moe0 = (long[])MoePathCounts.Clone(); var sr0 = (long[])SmallRowPathCounts.Clone(); long f0 = Q4MoeFusedLayers, c0 = Q4CombineFusedLayers;
+        RecordMoeLayer(cmdBuf, bundle, postAttnNormWeight: null, seqLen, Config.HiddenSize, Config.NormEpsilon);
+        var parts = new List<string>();
+        foreach (var p in Enum.GetValues<MoePath>()) if (MoePathCounts[(int)p] != moe0[(int)p]) parts.Add($"{p}+{MoePathCounts[(int)p] - moe0[(int)p]}");
+        foreach (var p in Enum.GetValues<SmallRowPath>()) if (SmallRowPathCounts[(int)p] != sr0[(int)p]) parts.Add($"{p}+{SmallRowPathCounts[(int)p] - sr0[(int)p]}");
+        if (Q4MoeFusedLayers != f0) parts.Add("Q4MoeFused");
+        if (Q4CombineFusedLayers != c0) parts.Add("Q4CombineFused");
+        Q4MoeClass = null;
+        Q4CensusLog.Add((layer, seqLen, MoeClassLabel(bundle), string.Join(" ", parts)));
+    }
+
+    /// <summary>Diagnostic (#2239 S0): per-layer record of which MoE arms ran (counter deltas around one <see cref="Q4RecordMoe"/>). Off unless <see cref="Q4CensusEnabled"/>.</summary>
+    internal static bool Q4CensusEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_CENSUS") == "1";
+    internal readonly List<(int Layer, int Rows, string Class, string Paths)> Q4CensusLog = new();
+
+    /// <summary>Layer-class suffix appended to MoE stage labels while stage profiling is on, e.g. <c>[IQ4_XS/Q5_K]</c> = gate+up type / down type.</summary>
+    internal string? Q4MoeClass;
+    internal string? Q4MoeClassLast;
+    private static string MoeClassLabel(VulkanQwen3MoeMoeUpload.LayerBundle b)
+        => $"[{b.W1QuantType}{(b.W3QuantType == b.W1QuantType ? "" : "+" + b.W3QuantType)}/{b.W2QuantType}]";
 
     /// <summary>The delta of a qwen4exp site the host records itself (the gated-residual mixers, #2252): <paramref name="proj"/> of <paramref name="layer"/> (-1 = the head mixer), a no-op without an active adapter or a staged entry.</summary>
     internal void Q4RecordLora(nint cmdBuf, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int rows, int inputDim, int outputDim)

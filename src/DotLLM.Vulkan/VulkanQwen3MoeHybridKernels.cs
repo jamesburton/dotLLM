@@ -101,6 +101,8 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
     // Grouped-by-expert prefill path for resident Q4_K gate/up + Q5_K down banks (issue #637). All null/absent together unless every piece loads.
     public MoeExpertOffsetsKernel? MoeExpertOffsets { get; private set; }
     public MoeBuildTileListKernel? MoeBuildTileList { get; private set; }
+    /// <summary>#2239 prefill-B: two-list (16-row / 32-row) grouped work-list builder; null when the SPIR-V is absent.</summary>
+    public MoeBuildTileListSplitKernel? MoeBuildTileListSplit { get; private set; }
     public MoeExpandGatherGroupF32Kernel? MoeExpandGatherGroup { get; private set; }
     public MoeWeightedScatterGroupedF32Kernel? MoeWeightedScatterGrouped { get; private set; }
     /// <summary>Single-token fused weighted scatter + shared-expert sigmoid-gated add (#885); null when the SPIR-V is missing.</summary>
@@ -120,8 +122,16 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
     public MoeGroupedMatmulKQuantCoopmatKernel? MoeGroupedQ6K { get; private set; }
     /// <summary>dp4a register-tiled grouped Q4_K MMQ (issue #986); preferred over coopmat when available.</summary>
     public MoeGroupedMatmulKQuantMmqKernel? MoeGroupedQ4KMmq { get; private set; }
+
+    /// <summary>#2239 V4: int8 cooperative-matrix grouped Q4_K GEMM (llama.cpp's <c>mul_mmq_cm1</c> MUL_MAT_ID form), 32-row tiles; null when unsupported.</summary>
+    public MatMulMmqCm1Kernel? MoeGroupedQ4KCm1N32 { get; private set; }
+
+    /// <summary>#2239 V4: the 64-row-tile twin of <see cref="MoeGroupedQ4KCm1N32"/>.</summary>
+    public MatMulMmqCm1Kernel? MoeGroupedQ4KCm1N64 { get; private set; }
     /// <summary>dp4a register-tiled grouped Q5_K MMQ (issue #986).</summary>
     public MoeGroupedMatmulKQuantMmqKernel? MoeGroupedQ5KMmq { get; private set; }
+    /// <summary>#2239 V1: dp4a grouped IQ4_XS gate/up MMQ on Q8_1 activations (class A of qwen4exp: IQ4_XS gate/up + Q5_K down), or null.</summary>
+    public MoeGroupedMatmulKQuantMmqKernel? MoeGroupedIq4XsMmq { get; private set; }
     /// <summary>Fused SwiGLU + Q8_1 row quantize for the grouped MMQ prefill path (#986); eliminates a barrier + BW pass.</summary>
     public SwiGluQuantizeRowsKernel? SwiGluQuantizeRows { get; private set; }
     /// <summary>Q8_1 broadcast+gather for the quantize-once MMQ path (#986); replaces F32 gather + quantize.</summary>
@@ -221,6 +231,12 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
     public RmsNormQuantizeQ8_1FusedKernel? RmsNormQuantizeFused { get; private set; }
     public SwiGluQuantizeQ8_1FusedKernel? SwiGluQuantizeFused { get; private set; }
     public MoeIndexedMatmulKQuantMmvqKernel? MoeMmvqQ5K { get; private set; }
+
+    /// <summary>Multi-row (NR output rows per workgroup) Q5_K indexed MMVQ for 2..8-row verify forwards (#2239 V2). Null = off or SPV missing.</summary>
+    public MoeIndexedMatmulKQuantMmvqKernel? MoeMmvqQ5KMr { get; private set; }
+
+    /// <summary>Multi-row Q6_K indexed MMVQ (#2239 V2), same contract as <see cref="MoeMmvqQ5KMr"/>.</summary>
+    public MoeIndexedMatmulKQuantMmvqKernel? MoeMmvqQ6KMr { get; private set; }
     // #849: legacy 32-element-block expert banks (Q5_1 / Q8_0 down projections of UD-Q4_K_XL files). Scalar F32-in indexed kernels are the
     // always-available correctness path; MMVQ (dp4a) serves decode, the legacy coopmat grouped kernels serve prefill (always 16-row tiles).
     /// <summary>Scalar F32-in indexed Q5_1 matmul (applies a per-expert output scale; the MoE path passes a unit-scale buffer).</summary>
@@ -921,6 +937,10 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
             kernels.MoeExpertOffsets = MoeExpertOffsetsKernel.Create(device, spvDir);
             if (Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_INDIRECT_TILES") != "0" && MoeBuildTileListKernel.IsSupportedOn(spvDir))
                 kernels.MoeBuildTileList = MoeBuildTileListKernel.Create(device, spvDir);
+            if (VulkanQwen3MoeHybridTransformerModel.MoeTileSplit)   // #2239 prefill-B: only when the (measured-neutral) A/B switch is on at load
+            {
+                kernels.MoeBuildTileListSplit = MoeBuildTileListSplitKernel.TryCreate(device, spvDir);
+            }
             if (Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_FUSED_GLUE") != "0"
                 && MoeExpandGatherGroupF32Kernel.IsSupportedOn(spvDir) && MoeWeightedScatterGroupedF32Kernel.IsSupportedOn(spvDir))
             {
@@ -985,9 +1005,18 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         {
             if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q4_K))
                 kernels.MoeGroupedQ4KMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Q4_K);
+            if (VulkanQwen3MoeHybridTransformerModel.MoeTileSplit) kernels.MoeGroupedQ4KMmq?.EnsureSixteenRow(spvDir);   // #2239 prefill-B (A/B switch on at load)
             if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q5_K))
                 kernels.MoeGroupedQ5KMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Q5_K);
+            if (VulkanQwen3MoeHybridTransformerModel.MoeTileSplit) kernels.MoeGroupedQ5KMmq?.EnsureSixteenRow(spvDir);   // #2239 prefill-B (A/B switch on at load)
+            if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Iq4Xs))
+                kernels.MoeGroupedIq4XsMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Iq4Xs);
             kernels.SwiGluQuantizeRows = SwiGluQuantizeRowsKernel.TryCreate(device, spvDir);
+            if (kernels.MoeGroupedQ4KMmq is not null && VulkanQwen3MoeHybridTransformerModel.Cm1GateUp)   // #2239 V4: only when the (measured-neutral) A/B switch is on at load
+            {
+                kernels.MoeGroupedQ4KCm1N32 = MatMulMmqCm1Kernel.TryCreate(device, spvDir, QuantizationType.Q4_K, grouped: true, rowTile: 32);
+                kernels.MoeGroupedQ4KCm1N64 = MatMulMmqCm1Kernel.TryCreate(device, spvDir, QuantizationType.Q4_K, grouped: true, rowTile: 64);
+            }
             if (MoeExpandGatherGroupQ8_1Kernel.IsSupportedOn(spvDir))
                 kernels.MoeExpandGatherGroupQ8_1 = MoeExpandGatherGroupQ8_1Kernel.Create(device, spvDir);
         }
@@ -1023,6 +1052,13 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
                 kernels.SwiGluQuantizeFused = SwiGluQuantizeQ8_1FusedKernel.TryCreate(device, spvDir);
             }
             kernels.MoeMmvqQ5K = MoeIndexedMatmulKQuantMmvqKernel.TryCreate(device, spvDir, MoeGroupedKQuant.Q5_K);
+            // #2239 V2: Q5_K / Q6_K multi-row variants. DOTLLM_VK_MOE_KMR=<n> forces NR (default 2), =0/1 disables.
+            int kMrEnv = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_KMR"), out int kmv) ? kmv : -1;
+            if (kMrEnv != 0 && kMrEnv != 1)
+            {
+                kernels.MoeMmvqQ5KMr = MoeIndexedMatmulKQuantMmvqKernel.TryCreate(device, spvDir, MoeGroupedKQuant.Q5_K, kMrEnv > 1 ? kMrEnv : 2);
+                kernels.MoeMmvqQ6KMr = MoeIndexedMatmulKQuantMmvqKernel.TryCreate(device, spvDir, MoeGroupedKQuant.Q6_K, kMrEnv > 1 ? kMrEnv : 2);
+            }
             kernels.MoeMmvqQ5_1 = MoeIndexedMatmulQ5_1MmvqKernel.TryCreate(device, spvDir);
             kernels.MoeMmvqQ8_0 = MoeIndexedMatmulQ8_0MmvqKernel.TryCreate(device, spvDir);
             if (VulkanQwen3MoeMoeUpload.Q4_0NativeEnabled)
@@ -1177,6 +1213,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         MoeTopkSigmoid?.InvalidateDescriptorCache();
         MoeExpertOffsets?.InvalidateDescriptorCache();
         MoeBuildTileList?.InvalidateDescriptorCache();
+        MoeBuildTileListSplit?.InvalidateDescriptorCache();
         MoeExpandGatherGroup?.InvalidateDescriptorCache();
         MoeWeightedScatterGrouped?.InvalidateDescriptorCache();
         MoeScatterGatedAddDecode?.InvalidateDescriptorCache();
@@ -1186,7 +1223,10 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         MoeGroupedQ5K?.InvalidateDescriptorCache();
         MoeGroupedQ6K?.InvalidateDescriptorCache();
         MoeGroupedQ4KMmq?.InvalidateDescriptorCache();
+        MoeGroupedQ4KCm1N32?.InvalidateDescriptorCache();
+        MoeGroupedQ4KCm1N64?.InvalidateDescriptorCache();
         MoeGroupedQ5KMmq?.InvalidateDescriptorCache();
+        MoeGroupedIq4XsMmq?.InvalidateDescriptorCache();
         SwiGluQuantizeRows?.InvalidateDescriptorCache();
         MoeExpandGatherGroupQ8_1?.InvalidateDescriptorCache();
         MoeMmvqQ4K?.InvalidateDescriptorCache();
@@ -1211,6 +1251,8 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         RmsNormQuantizeFused?.InvalidateDescriptorCache();
         SwiGluQuantizeFused?.InvalidateDescriptorCache();
         MoeMmvqQ5K?.InvalidateDescriptorCache();
+        MoeMmvqQ5KMr?.InvalidateDescriptorCache();
+        MoeMmvqQ6KMr?.InvalidateDescriptorCache();
         MoeMmvqQ6K?.InvalidateDescriptorCache();
         MoeIndexedMatmulQ5_1?.InvalidateDescriptorCache();
         MoeIndexedMatmulQ8_0?.InvalidateDescriptorCache();
@@ -1249,10 +1291,10 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         foreach (var mk in _iqMmvq.Values) mk.Dispose();
         MoeIndexedMatmulQ5_1?.Dispose(); MoeIndexedMatmulQ8_0?.Dispose(); MoeMmvqQ5_1?.Dispose(); MoeMmvqQ8_0?.Dispose(); MatMulQ4_0Mmvq?.Dispose(); MatMulQ4_0GemmCoopmat?.Dispose(); MoeMmvqQ4KMr?.Dispose(); MoeMmvqQ5_1Mr?.Dispose();
         MoeGroupedQ5_1?.Dispose(); MoeGroupedQ8_0?.Dispose(); MoeGroupedQ4K16?.Dispose(); MoeGroupedQ5K16?.Dispose();
-        QGateDeinterleave?.Dispose(); GdnQkvSplit?.Dispose(); SwiGluQuantizeFused?.Dispose(); RmsNormQuantizeFused?.Dispose(); MatMulQ8Mmvq?.Dispose(); MatMulQ8MmvqWideRows?.Dispose(); MatMulQ8MmvqWideKSplit?.Dispose(); MoeMmvqQ6K?.Dispose(); MoeMmvqQ5K?.Dispose(); MoeMmvqQ4K?.Dispose();
-        MoeGroupedQ4KMmq?.Dispose(); MoeGroupedQ5KMmq?.Dispose(); SwiGluQuantizeRows?.Dispose(); MoeExpandGatherGroupQ8_1?.Dispose();
+        QGateDeinterleave?.Dispose(); GdnQkvSplit?.Dispose(); SwiGluQuantizeFused?.Dispose(); RmsNormQuantizeFused?.Dispose(); MatMulQ8Mmvq?.Dispose(); MatMulQ8MmvqWideRows?.Dispose(); MatMulQ8MmvqWideKSplit?.Dispose(); MoeMmvqQ6K?.Dispose(); MoeMmvqQ5K?.Dispose(); MoeMmvqQ5KMr?.Dispose(); MoeMmvqQ6KMr?.Dispose(); MoeMmvqQ4K?.Dispose();
+        MoeGroupedQ4KMmq?.Dispose(); MoeGroupedQ4KCm1N32?.Dispose(); MoeGroupedQ4KCm1N64?.Dispose(); MoeGroupedQ5KMmq?.Dispose(); MoeGroupedIq4XsMmq?.Dispose(); SwiGluQuantizeRows?.Dispose(); MoeExpandGatherGroupQ8_1?.Dispose();
         MoeGroupedQ6K?.Dispose(); MoeGroupedQ5K?.Dispose(); MoeGroupedQ4K?.Dispose(); MoeUngroupScatter?.Dispose();
-        MoeExpandGroupByExpert?.Dispose(); MoeExpertOffsets?.Dispose(); MoeBuildTileList?.Dispose(); MoeExpandGatherGroup?.Dispose(); MoeWeightedScatterGrouped?.Dispose(); MoeScatterGatedAddDecode?.Dispose();
+        MoeExpandGroupByExpert?.Dispose(); MoeExpertOffsets?.Dispose(); MoeBuildTileList?.Dispose(); MoeBuildTileListSplit?.Dispose(); MoeExpandGatherGroup?.Dispose(); MoeWeightedScatterGrouped?.Dispose(); MoeScatterGatedAddDecode?.Dispose();
         MoeSigmoidGatedAdd.Dispose();
         MoeSharedGateAdd?.Dispose();
         GdnConvSilu?.Dispose();

@@ -377,6 +377,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
                                         $"the rest read from the GGUF on demand ({(model._tier.Unbuffered ? "unbuffered overlapped reads" : "buffered reads")}); greedy output is identical to the resident run. MTP is off.");
             }
             model._groupRmsOop = GroupRmsNormOopF32Kernel.Create(device, spvDir);
+            if (Qwen4ExpGrNormInjectKernel.Accepts(model._streams, model._hidden)) model._grNormInject = Qwen4ExpGrNormInjectKernel.TryCreate(device, spvDir);   // #2239 prefill-B
             try
             {
                 model.EnsureScratch(plannedRows);   // the model's own (small) scratch too, so no forward up to plannedRows allocates anything

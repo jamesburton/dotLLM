@@ -591,6 +591,22 @@ public interface IModel : IDisposable
     bool SupportsMtp => false;
 
     /// <summary>
+    /// True when this model's <c>Forward(..., adapter, mtpState)</c> applies the adapter AND captures the MTP / DFlash hidden rows in the same
+    /// pass (#2143), so a speculated step verifies against the adapter-applied target and the greedy output equals plain decode under that adapter.
+    /// The drafter (MTP head or DFlash) is not adapted: it consumes the adapter-applied trunk's hidden state and may mis-predict more, which costs
+    /// acceptance, never correctness. Default <see langword="false"/>: a model that does not claim it decodes plain under an adapter.
+    /// </summary>
+    bool SupportsMtpWithAdapter => false;
+
+    /// <summary>
+    /// True when this model's multi-row <c>Forward(..., adapter)</c> applies the adapter to every returned logit row and to the recurrent replay
+    /// after a rejection, so draft-model and prompt-lookup speculation verify against the adapter-applied target (#2143) and greedy output equals plain
+    /// decode under that adapter. Set only where a greedy-identity test under an adapter that changes the output covers it. Default
+    /// <see langword="false"/>: the engine decodes such a request plain and logs why (never verifying against the base model).
+    /// </summary>
+    bool SupportsSpeculativeVerifyWithAdapter => false;
+
+    /// <summary>
     /// Longest <c>tokenIds</c> length for which <c>Forward</c> returns a logit row per input
     /// position rather than the last position's row alone. <see cref="int.MaxValue"/> (the default)
     /// means the documented <c>[seq, vocab]</c> contract always holds.

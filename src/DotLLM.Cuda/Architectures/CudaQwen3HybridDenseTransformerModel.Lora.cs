@@ -34,11 +34,9 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         // (its hidden-row capture must happen, or the next draft seeds from stale rows).
         if (LoraScale.IsZero(adapter))
             return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState);
-        if (mtpState is not null)
-            throw new NotSupportedException("CUDA Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         StageLora(adapter, tokenIds.Length);
         _lora = adapter;
-        try { return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState: null); }
+        try { return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState); }
         finally { _lora = null; }
     }
 
