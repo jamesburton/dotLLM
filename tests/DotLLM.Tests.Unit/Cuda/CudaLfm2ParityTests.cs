@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
+using DotLLM.Cpu.Kernels;
 using DotLLM.Cuda;
 using DotLLM.Cuda.Architectures;
 using DotLLM.Engine.KvCache;
@@ -56,6 +57,35 @@ public sealed unsafe class CudaLfm2ParityTests(Xunit.Abstractions.ITestOutputHel
             using var fresh = gpu.Forward([1, 4, 7], [0, 1, 2], -1, freshCache);
             Assert.Equal(All(g), All(fresh));
             Assert.Throws<NotSupportedException>(() => gpu.Forward([3], [4], -1, gpuKv));
+        }
+        finally { File.Delete(path); }
+    }
+    [SkippableFact]
+    public void Q8Router_IsActive_AndDiffersFromTheF32Router()
+    {
+        Skip.IfNot(CudaDevice.IsAvailable(), "CUDA device unavailable");
+        string ptx = Path.Combine(AppContext.BaseDirectory, "ptx");
+        string path = Path.Combine(Path.GetTempPath(), "dotllm-cuda-lfm-" + Guid.NewGuid().ToString("N") + ".gguf");
+        File.WriteAllBytes(path, Build(false, false));
+        try
+        {
+            using var gguf = GgufFile.Open(path);
+            float[] Run(QuantizationType? router)
+            {
+                MoeRouterNarrowing.FormatOverride = router;
+                try
+                {
+                    var (loaded, _) = CudaModelLoader.CreateFromGguf(gguf, Config, 0, ptx);
+                    using var gpu = loaded;
+                    using var g = gpu.Forward([1, 4, 7], [0, 1, 2], -1);
+                    return All(g);
+                }
+                finally { MoeRouterNarrowing.FormatOverride = null; }
+            }
+            var f32 = Run(QuantizationType.F32); var q8 = Run(null);
+            double diff = 0; for (int i = 0; i < q8.Length; i++) diff = Math.Max(diff, Math.Abs(q8[i] - f32[i]));
+            output.WriteLine($"max |CUDA LFM2 default - f32 router| = {diff:E3}");
+            Assert.True(diff > 0, "default and F32 router gave bit-identical logits: the CUDA LFM2 host is not reading the Q8_0 router");
         }
         finally { File.Delete(path); }
     }

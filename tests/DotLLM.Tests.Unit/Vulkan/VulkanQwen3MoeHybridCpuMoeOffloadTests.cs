@@ -3,6 +3,7 @@ using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
 using DotLLM.Core.PositionEncoding;
 using DotLLM.Core.Tensors;
+using DotLLM.Cpu.Kernels;
 using DotLLM.Models.Architectures;
 using DotLLM.Vulkan;
 using Xunit;
@@ -271,6 +272,39 @@ public sealed class VulkanQwen3MoeHybridCpuMoeOffloadTests
         {
             Environment.SetEnvironmentVariable("DOTLLM_N_CPU_MOE", previous);
         }
+    }
+
+    /// <summary>
+    /// #2239: a CPU-placed MoE layer of the Vulkan hybrid routes through <c>RunMoeLayerOnCpu</c>, which must read the same Q8_0 router as the device layers (one decision for CPU,
+    /// CUDA and Vulkan). The route-format tap sees every CPU <c>Route</c> call. Killed by: dropping <c>gateWeightsQ8</c> from <c>RunMoeLayerOnCpu</c> (the tap then reports F32).
+    /// The F32 arm proves the tap can tell the two apart (<c>DOTLLM_MOE_ROUTER=f32</c> semantics through the override).
+    /// </summary>
+    [SkippableFact]
+    public void CpuPlacedLayers_ReadTheQ8Router_UnlessOptedOut()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var fixture = MoeOffloadFixtureBuilder.Build(seed: 77);
+        var config = fixture.Config;
+        using var device = VulkanDevice.Create();
+        using var model = VulkanQwen3MoeHybridTransformerModel.BuildFromPrebuiltWeights(
+            device, config, fixture.Layers, fixture.OutputNormWeight, fixture.OutputWeightPtr, QuantizationType.F32,
+            config.VocabSize, config.HiddenSize, fixture.TokenEmbedPtr, QuantizationType.F32, spvDir, nCpuMoeLayers: 2);
+        Assert.Equal(2, model.NCpuMoeLayers);
+        var seen = new List<QuantizationType>();
+        try
+        {
+            MoeSwiGluMlp.RouterFormatTap = qt => seen.Add(qt);
+            foreach (var arm in new QuantizationType?[] { null, QuantizationType.F32 })
+            {
+                MoeRouterNarrowing.FormatOverride = arm;
+                seen.Clear();
+                using var kv = model.CreateKvCache(MaxSeqLen);
+                using ITensor logits = model.Forward([0, 3, 1, 5], [0, 1, 2, 3], deviceId: -1, kv);
+                Assert.Equal(2, seen.Count);   // both layers are CPU-placed: one Route each
+                Assert.All(seen, qt => Assert.Equal(arm is null ? QuantizationType.Q8_0 : QuantizationType.F32, qt));
+            }
+        }
+        finally { MoeSwiGluMlp.RouterFormatTap = null; MoeRouterNarrowing.FormatOverride = null; }
     }
 
     private static unsafe float[] CopyLogits(ITensor logits)

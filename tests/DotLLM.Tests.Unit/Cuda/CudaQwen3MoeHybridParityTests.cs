@@ -4,6 +4,7 @@ using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
 using DotLLM.Core.PositionEncoding;
 using DotLLM.Core.Tensors;
+using DotLLM.Cpu.Kernels;
 using DotLLM.Cuda;
 using DotLLM.Cuda.Architectures;
 using DotLLM.Cuda.Interop;
@@ -122,6 +123,36 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
         float[] cudaLast = RunCudaPrefillLastRow(fixture, tokenIds, positions, ptxDir!, useKvCache: false);
 
         AssertLogitsMatch(cpuLast, cudaLast);
+    }
+
+    /// <summary>
+    /// #2239 perturbation proof that the CUDA hybrid host really reads the Q8_0 router: the same fixture and tokens under the F32 router (<c>DOTLLM_MOE_ROUTER=f32</c> semantics via the
+    /// override) and the default must give DIFFERENT logits (a host that silently stayed on F32 would pass every parity test and fail only this), while each still matches the CPU model
+    /// that took the same router format.
+    /// </summary>
+    [SkippableFact]
+    public void CudaForward_Q8Router_IsActive_AndDiffersFromTheF32Router()
+    {
+        Skip.IfNot(IsCudaDriverPresent(), "No CUDA GPU available");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir == null, "PTX files not found");
+        int[] tokenIds = [5, 0, 3, 7];
+        int[] positions = [0, 1, 2, 3];
+        using var fixture = CudaQwen3MoeHybridFixture.Build(seed: 23);
+        float[] cudaF32, cudaQ8, cpuQ8;
+        try
+        {
+            MoeRouterNarrowing.FormatOverride = QuantizationType.F32;
+            cudaF32 = RunCudaPrefillLastRow(fixture, tokenIds, positions, ptxDir!, useKvCache: true);
+            MoeRouterNarrowing.FormatOverride = null;
+            cudaQ8 = RunCudaPrefillLastRow(fixture, tokenIds, positions, ptxDir!, useKvCache: true);
+            cpuQ8 = RunCpuPrefillLastRow(fixture, tokenIds, positions, useKvCache: true);
+        }
+        finally { MoeRouterNarrowing.FormatOverride = null; }
+        double diff = 0; for (int i = 0; i < cudaQ8.Length; i++) diff = Math.Max(diff, Math.Abs(cudaQ8[i] - cudaF32[i]));
+        _out.WriteLine($"max |CUDA default - CUDA f32 router| = {diff:E3}");
+        Assert.True(diff > 0, "default and F32 router gave bit-identical logits: the CUDA hybrid host is not reading the Q8_0 router");
+        AssertLogitsMatch(cpuQ8, cudaQ8);
     }
 
     // ─── Test 2: Mixed (GDN + full-attn) prefill ────────────────────────────────
