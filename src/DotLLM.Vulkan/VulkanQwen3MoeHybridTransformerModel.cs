@@ -2290,6 +2290,16 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// </summary>
     internal static bool Cm1GateUp { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_CM1_GATEUP") == "1";
 
+    /// <summary>
+    /// #2239 prefill-B: grouped dp4a MMQ layers at the 32-row tile give experts owning &lt;= 16 rows the 16-row kernels (two work lists; bit-identical).
+    /// Measured NEUTRAL in the model (pp512 0.994-1.028, pp2048 0.965-1.010 block ratios) although 7% faster kernel-only; off by default,
+    /// <c>DOTLLM_VK_MOE_TILE_SPLIT=1</c> at startup turns it on (the 16-row kernels and the split builder are only created then; setting this per call afterwards A/Bs).
+    /// </summary>
+    internal static bool MoeTileSplit { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TILE_SPLIT") == "1";
+
+    /// <summary>Test hook (#2239 prefill-B): grouped MMQ layers recorded on the two-list (16 / 32-row) split.</summary>
+    internal long MoeTileSplitLayers { get; private set; }
+
     private static readonly int GroupedMinTokensDefault =
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_GROUPED_MIN_TOKENS"), out int g) && g > 0 ? g : 16;
 
@@ -2443,7 +2453,27 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             }
 
             var tileBuildMmq = _kernels.MoeBuildTileList;
-            if (tileBuildMmq is not null)
+            // #2239 prefill-B: per-expert tile height. Experts with <= 16 rows (most of them at pp512) run the 16-row kernels, the rest the 32-row
+            // kernels, from two work lists built in one pass; both read the same expert-sorted rows and write disjoint ones (bit-identical outputs).
+            var splitBuild = tileBuildMmq is not null && MoeTileSplit && mmqTileN == 32 && !Cm1GateUp && gateUpMmq.HasSixteenRow && downMmq!.HasSixteenRow
+                ? _kernels.MoeBuildTileListSplit : null;
+            int splitBaseB = MoeBuildTileListSplitKernel.ListBBase(numE);
+            const int splitArgsB = 2 * MoeBuildTileListKernel.ArgsStrideBytes;
+            if (splitBuild is not null)
+            {
+                MoeTileSplitLayers++;
+                splitBuild.Record(cmdBuf, _state.MoeGroupOffsets, _state.MoeGroupDispatchArgs, numE, gateUpMmq.MTiles(interm), downMmq!.MTiles(hidden));
+                KernelSupport.ComputeToIndirectAndComputeBarrier(cmdBuf);
+                MoeStage("tile_list_build");
+                foreach (var (tn, argOff, listBase) in new[] { (16, 0, -1), (32, splitArgsB, splitBaseB) })
+                {
+                    gateUpMmq.RecordIndirect(cmdBuf, moeW.W1Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeGroupOffsets,
+                        _state.MoeGateInter, _state.MoeGroupDispatchArgs, argOff, m: interm, k: hidden, rows: expandedRows, numExperts: numE, tileN: tn, tileListBase: listBase);
+                    gateUpMmq.RecordIndirect(cmdBuf, moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeGroupOffsets,
+                        _state.MoeUpInter, _state.MoeGroupDispatchArgs, argOff, m: interm, k: hidden, rows: expandedRows, numExperts: numE, tileN: tn, tileListBase: listBase);
+                }
+            }
+            else if (tileBuildMmq is not null)
             {
                 tileBuildMmq.Record(cmdBuf, _state.MoeGroupOffsets, _state.MoeGroupDispatchArgs, numE,
                     gateUpMmq.MTiles(interm), downMmq!.MTiles(hidden), tileRows: mmqTileN);
@@ -2504,7 +2534,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 MoeStage("quantize_q8_down");
             }
 
-            if (tileBuildMmq is not null)
+            if (splitBuild is not null)
+            {
+                downMmq!.RecordIndirect(cmdBuf, moeW.W2Bank, _state.MoeSiluInterXq, _state.MoeSiluInterXds, _state.MoeGroupOffsets,
+                    _state.MoeExpandedInput, _state.MoeGroupDispatchArgs, MoeBuildTileListKernel.ArgsStrideBytes, m: hidden, k: interm, rows: expandedRows, numExperts: numE, tileN: 16);
+                downMmq.RecordIndirect(cmdBuf, moeW.W2Bank, _state.MoeSiluInterXq, _state.MoeSiluInterXds, _state.MoeGroupOffsets,
+                    _state.MoeExpandedInput, _state.MoeGroupDispatchArgs, 3 * MoeBuildTileListKernel.ArgsStrideBytes, m: hidden, k: interm, rows: expandedRows, numExperts: numE, tileN: 32,
+                    tileListBase: splitBaseB);
+            }
+            else if (tileBuildMmq is not null)
                 downMmq!.RecordIndirect(cmdBuf, moeW.W2Bank, _state.MoeSiluInterXq, _state.MoeSiluInterXds, _state.MoeGroupOffsets,
                     _state.MoeExpandedInput, _state.MoeGroupDispatchArgs, MoeBuildTileListKernel.ArgsStrideBytes, m: hidden, k: interm, rows: expandedRows, numExperts: numE, tileN: mmqTileN);
             else
@@ -2984,6 +3022,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             RecordIndexedMoeMatmul(cmdBuf, qt, bank, _state.MoeExpandedInput, _state.MoeTopkIndices, y, m: interm, k: hidden, n: rows, numExperts: numE);
     }
 
+    /// <summary>#2239 V7 diagnostic: with timestamp stage profiling on, serialise the fused decode MoE router phase into router_gemv / shared_gate_up_gemv / topk_only / shared_swiglu rows (adds barriers; timing attribution only).</summary>
+    internal static bool Q4SplitRouterStages { get; set; }
+
     /// <summary>
     /// qwen4exp single-token MoE decode on the fused chain (#885), the no-post-attention-norm twin of <see cref="RecordMoeDecodeFast"/>.
     /// On by default; <c>DOTLLM_VK_Q4E_MOE_FUSED=0</c> (or setting this) restores the general serial path.
@@ -3041,6 +3082,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
         // Phase 1: router + the shared-expert gate/up (Q8_0 raw copies read the quantized row; otherwise the F32/F16 matmul reads NormOutput) + gate logit.
         RecordMatmul(cmdBuf, moeW.Gate, QuantizationType.F32, _state.NormOutput, _state.MoeRouterLogits, outputDim: numE, inputDim: hidden, seqLen: 1);
+        // #2239 V7 diagnostic: serialise the phase so the router GEMV, shared gate/up and (below) top-k / shared SwiGLU each get their own stage row.
+        bool splitRouterStages = Q4SplitRouterStages && MoeStageProfileEnabled && StageTimestamps;
+        if (splitRouterStages) { KernelSupport.ComputeToComputeBarrier(cmdBuf); MoeStage("router_gemv"); }
         if (moeW.SharedGateQ8 is not null && moeW.SharedUpQ8 is not null && _kernels.MatMulQ8Mmvq is not null)
         {
             RecordMatmul(cmdBuf, moeW.SharedGateQ8, QuantizationType.Q8_0, _state.NormOutput, _state.MoeSharedGate,
@@ -3055,14 +3099,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         }
         RecordMatmul(cmdBuf, moeW.SharedExpertGate!, QuantizationType.F32, _state.NormOutput, _state.MoeSharedGateLogits, outputDim: 1, inputDim: hidden, seqLen: 1);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
-        MoeStage("router");
+        MoeStage(splitRouterStages ? "shared_gate_up_gemv" : "router");
 
         // Phase 2: top-k routing + shared SwiGLU.
         _kernels.MoeTopkSoftmax.Record(cmdBuf, _state.MoeRouterLogits, _state.MoeTopkIndices, _state.MoeTopkWeights,
             seqLen: 1, numExperts: numE, k: topK, normTopKProb: moeW.NormTopKProb);
+        if (splitRouterStages) { KernelSupport.ComputeToComputeBarrier(cmdBuf); MoeStage("topk_only"); }
         _kernels.SwiGlu.Record(cmdBuf, _state.MoeSharedGate, _state.MoeSharedUp, _state.MoeSharedSilu, n: sharedI);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
-        MoeStage("topk");
+        MoeStage(splitRouterStages ? "shared_swiglu" : "topk");
         // #939 expert tiering: the host makes the selected experts resident (ends this command buffer, loads misses, reopens one) and rewrites the ids
         // as slot numbers; the expert kernels below then bound-check against the SLOT count. Null tier (resident, the default) records nothing extra.
         if (moeW.Tier is { } tier)
