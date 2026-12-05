@@ -471,10 +471,66 @@ public static unsafe class Qwen4ExpPle
 public delegate void Qwen4ExpProjection(ReadOnlySpan<float> input, Span<float> output, int tokens);
 
 /// <summary>
+/// The worker pool of the parallel PLE host step (#2239), shared by every <see cref="Qwen4ExpPleBranch"/> of ONE model and owned by that model
+/// (disposed with it). Resolved lazily and thread-safely on first use: <c>DOTLLM_PLE_HOST_THREADS</c> &gt;= 2 forces a private pool of that size;
+/// otherwise a pool handed in by the model (its compute pool, like every other CPU kernel) is borrowed; otherwise a private pool of
+/// <c>min(16, max(2, cores / 2))</c> threads is created. A private pool is disposed here; a borrowed one never is. Resolves to <c>null</c> (serial)
+/// when the thread count is below 2 or after disposal.
+/// </summary>
+public sealed class Qwen4ExpPleHostPool : IDisposable
+{
+    private readonly ComputeThreadPool? _borrowed;
+    private readonly object _gate = new();
+    private ComputeThreadPool? _own, _resolvedPool;
+    private bool _resolved, _disposed;
+    /// <summary>Creates the holder; <paramref name="borrowed"/> is the model's own compute pool (never disposed by this holder), or null.</summary>
+    public Qwen4ExpPleHostPool(ComputeThreadPool? borrowed = null) { _borrowed = borrowed; }
+
+    /// <summary>The pool (null = serial). Thread-safe: concurrent first calls create at most one pool.</summary>
+    public ComputeThreadPool? Pool
+    {
+        get
+        {
+            lock (_gate)
+            {
+                if (_disposed) return null;
+                if (!_resolved)
+                {
+                    _resolved = true;
+                    int th = Qwen4ExpPleBranch.HostThreadsFromEnv();
+                    if (th < 0 && _borrowed is not null) _resolvedPool = _borrowed;
+                    else
+                    {
+                        if (th < 0) th = Math.Min(16, Math.Max(2, Environment.ProcessorCount / 2));
+                        if (th >= 2) _resolvedPool = _own = new ComputeThreadPool(th);
+                    }
+                }
+                return _resolvedPool;
+            }
+        }
+    }
+
+    /// <summary>True when this holder created (and will dispose) its own pool.</summary>
+    public bool OwnsPool { get { lock (_gate) return _own is not null; } }
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _own?.Dispose();
+            _own = null; _resolvedPool = null;
+        }
+    }
+}
+
+/// <summary>
 /// One Qwen4-Exp PLE module (the n-gram branch on layer index 1 of the released model): static hash parameters, the lazy
 /// table view, norms/conv weights and the two projections. <see cref="Apply"/> adds the branch output to the residual.
 /// </summary>
-public sealed class Qwen4ExpPleBranch
+public sealed class Qwen4ExpPleBranch : IDisposable
 {
     private readonly nint _table;
     private readonly QuantizationType _tableQt;
@@ -488,8 +544,9 @@ public sealed class Qwen4ExpPleBranch
     private readonly int _hc, _hidden;
     private readonly float _eps;
     private readonly PleRowPrefetcher? _prefetcher;
-    private ComputeThreadPool? _pool;
-    private bool _poolTried;
+    private readonly Qwen4ExpPleHostPool _hostPool;
+    private readonly bool _ownsHostPool;
+    private readonly bool _rowWidthParallelSafe;
 
     /// <summary>
     /// Host-step parallelism (#2239 PLE): the gather/dequant and the residual-dependent remainder of prefill-sized chunks run per row on a
@@ -498,25 +555,29 @@ public sealed class Qwen4ExpPleBranch
     /// </summary>
     public static bool ParallelHost { get; set; } = HostThreadsFromEnv() != 1;
 
-    private static int HostThreadsFromEnv()
+    internal static int HostThreadsFromEnv()
         => int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_PLE_HOST_THREADS"), out int n) && n >= 0 ? (n == 0 ? 1 : n) : -1;
 
-    /// <summary>Pool for the parallel host step (null = serial). Created lazily on first use; its workers are background threads.</summary>
-    internal ComputeThreadPool? HostPool
-    {
-        get
-        {
-            if (!ParallelHost) return null;
-            if (!_poolTried)
-            {
-                _poolTried = true;
-                int th = HostThreadsFromEnv();
-                if (th < 0) th = Math.Min(16, Math.Max(2, Environment.ProcessorCount / 2));
-                if (th >= 2) _pool = new ComputeThreadPool(th);
-            }
-            return _pool;
-        }
-    }
+    /// <summary>Pool for the parallel host step (null = serial): the model-owned shared <see cref="Qwen4ExpPleHostPool"/>, resolved lazily and thread-safely.</summary>
+    internal ComputeThreadPool? HostPool => ParallelHost ? _hostPool.Pool : null;
+
+    /// <summary>
+    /// Whether the row-parallel <see cref="ApplyProjected"/> may run for this geometry. The per-row split is bit-identical to the whole-array passes
+    /// only when the row width <c>hc * hidden</c> is a multiple of 256 (<c>SiLu</c>'s tile; the other kernels are per-element or per-row). That is a
+    /// conservative precondition, not a measured failure: at width 288 the unguarded split matched serial bit for bit on this machine (see
+    /// <c>RowWidthNotAMultipleOf256_StaysSerial_AndIsBitIdentical</c>), but a different vector width or tile could tail differently, so any other
+    /// width stays on the serial path. Released-model widths (<c>hc * hidden</c>) are multiples of 256.
+    /// </summary>
+    internal bool ParallelApplySafe => _rowWidthParallelSafe;
+
+    /// <summary>The (possibly shared) host-pool holder this branch resolves its pool from.</summary>
+    internal Qwen4ExpPleHostPool HostPoolHolder => _hostPool;
+
+    /// <summary>Test hook: row-parallel <see cref="ApplyProjected"/> calls taken (not the serial fallback).</summary>
+    internal long ParallelApplies { get; private set; }
+
+    /// <summary>Releases the host pool when this branch created it (a pool injected by the model stays the model's).</summary>
+    public void Dispose() { if (_ownsHostPool) _hostPool.Dispose(); }
 
     /// <summary>The n-gram table service (null = plain demand-faulting gather).</summary>
     public PleRowPrefetcher? Prefetcher => _prefetcher;
@@ -550,15 +611,19 @@ public sealed class Qwen4ExpPleBranch
     /// <param name="valueProj">Value projection (<c>numHeads*rowDim -&gt; hidden</c>).</param>
     /// <param name="tableOptions">Table prefetch / cache options (<c>null</c> = <see cref="PleTableOptions.FromEnvironment"/>).</param>
     /// <param name="tableScale">Table scale of an FP8 (<see cref="QuantizationType.I8"/>) table (<c>strata.ple.scale</c>); ignored for every other type.</param>
+    /// <param name="hostPool">Host-step pool shared by every branch of the model (the model owns and disposes it); null = this branch owns a private one (<see cref="Dispose"/>).</param>
     public Qwen4ExpPleBranch(nint table, QuantizationType tableQt, long tableRows, int rowDim,
                              int ngramSize, int headsPerNgram, int eosTokenId, int convKernel,
                              long[] multipliers, long[] headOffsets, long[] headVocabSizes,
                              int hcCount, int hiddenSize, float eps,
                              float[] normKey, float[] normQuery, float[] normConv, float[] convWeightTapMajor,
                              Qwen4ExpProjection keyProj, Qwen4ExpProjection valueProj,
-                             PleTableOptions? tableOptions = null, float tableScale = 0f)
+                             PleTableOptions? tableOptions = null, float tableScale = 0f, Qwen4ExpPleHostPool? hostPool = null)
     {
         PleRowCodec.Validate(tableQt, tableScale);
+        _ownsHostPool = hostPool is null;
+        _hostPool = hostPool ?? new Qwen4ExpPleHostPool();
+        _rowWidthParallelSafe = ((long)hcCount * hiddenSize) % 256 == 0;
         _table = table; _tableQt = tableQt; _tableRows = tableRows; _rowDim = rowDim; _tableScale = tableScale;
         _ngram = ngramSize; _headsPerNgram = headsPerNgram; _eos = eosTokenId; _convKernel = convKernel;
         _multipliers = multipliers; _offsets = headOffsets; _vocab = headVocabSizes;
@@ -660,8 +725,9 @@ public sealed class Qwen4ExpPleBranch
     /// </summary>
     public void ApplyProjected(ReadOnlySpan<int> tokens, Qwen4ExpPleState state, Span<float> residual, Span<float> key, ReadOnlySpan<float> value)
     {
-        if (tokens.Length >= Qwen4ExpPle.ParallelMinRows && HostPool is { } pool && Monitor.TryEnter(pool))
+        if (_rowWidthParallelSafe && tokens.Length >= Qwen4ExpPle.ParallelMinRows && HostPool is { } pool && Monitor.TryEnter(pool))
         {
+            ParallelApplies++;
             try { ApplyProjectedParallel(pool, tokens, state, residual, key, value); }
             finally { Monitor.Exit(pool); }
             return;

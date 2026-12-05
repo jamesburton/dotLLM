@@ -1038,6 +1038,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _disposed = true;
         _mtp?.Dispose();
         _ple?.Prefetcher?.Dispose();
+        _ple?.Dispose();   // the branch's private PLE host pool (#2239)
         _pleGpu?.Dispose();
         _defaultState.Dispose();
         foreach (var m in _moe) m.Dispose();
