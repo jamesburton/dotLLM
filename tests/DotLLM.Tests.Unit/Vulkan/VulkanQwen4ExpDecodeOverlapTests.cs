@@ -1,4 +1,5 @@
 using DotLLM.Vulkan;
+using DotLLM.Tests.Unit.Models.Qwen4Exp;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -59,6 +60,79 @@ public sealed class VulkanQwen4ExpDecodeOverlapTests
             Assert.True(differing == 0, $"{differing} of {slow.Length} logits differ between the fused and the unfused read (must be bit-identical)");
         }
         finally { VulkanQwen4ExpTransformerModel.GrFused = prior; }
+    }
+
+    /// <summary>
+    /// #2239: the gated-residual down and inject GEMVs read ONE Q8_1 quantize of xn (1 row: the inject reuses the wide down's row; 2..8 rows: one
+    /// multi-row quantize for both) instead of each quantizing behind two extra barriers. Same bytes, same kernels: logits must be bit-identical.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(8)]
+    public void SharedGatedResidualQuantize_IsBitIdenticalToPerGemvQuantize(int rows)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        const int T = 24;
+        var ids = VulkanQwen4ExpParityTests.Ids(T, 128, seed: 59);
+        // Q8_0 gated-residual down / up / inject, as in the real UD-Q4_K_M file (the default fixtures keep Q4_K down and an F32 inject, which never take the shared quantize)
+        var quant = Q4eQuant.RealMixQ51 with { HcDown = DotLLM.Core.Configuration.QuantizationType.Q8_0, HcUp = DotLLM.Core.Configuration.QuantizationType.Q8_0, HcInject = DotLLM.Core.Configuration.QuantizationType.Q8_0 };
+        using var rig = new Q4eRig(Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Real512x640, quant), spvDir);
+        bool prior = VulkanQwen4ExpTransformerModel.GrShareQuant;
+        try
+        {
+            VulkanQwen4ExpTransformerModel.GrShareQuant = true;
+            long s0 = rig.Vk.GrSharedQuantReads;
+            var shared = Chunked(rig, ids, rows);
+            long s = rig.Vk.GrSharedQuantReads - s0;
+            _out.WriteLine($"rows {rows}: shared-quantize GR reads {s}");
+            Assert.True(s > 0, "the shared gated-residual quantize never ran");
+
+            VulkanQwen4ExpTransformerModel.GrShareQuant = false;
+            long s1 = rig.Vk.GrSharedQuantReads;
+            var separate = Chunked(rig, ids, rows);
+            Assert.Equal(s1, rig.Vk.GrSharedQuantReads);   // switched off: nothing recorded
+
+            int differing = 0;
+            for (int i = 0; i < separate.Length; i++) if (BitConverter.SingleToInt32Bits(separate[i]) != BitConverter.SingleToInt32Bits(shared[i])) differing++;
+            Assert.True(differing == 0, $"{differing} of {separate.Length} logits differ between the shared and the per-GEMV quantize (must be bit-identical)");
+        }
+        finally { VulkanQwen4ExpTransformerModel.GrShareQuant = prior; }
+    }
+
+    /// <summary>
+    /// #2239: the two gated-residual inject optimisations cover disjoint row ranges and must stay that way: 2..8 rows share one Q8_1 quantize between
+    /// the down and inject GEMVs (#2251), &gt;= <see cref="VulkanQwen4ExpTransformerModel.GrNormInjectMinRows"/> (17) fold the inject into the norm
+    /// (#2250), and 9..16 rows take neither (the original per-GEMV path). Counts each arm per forward size on a Q8_0 down + inject fixture (both eligible).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(3, true, false)]
+    [InlineData(12, false, false)]
+    [InlineData(24, false, true)]
+    public void GatedResidualInjectRoute_DependsOnRowCount(int rows, bool expectShared, bool expectNormInject)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var ids = VulkanQwen4ExpParityTests.Ids(rows, 128, seed: 61);
+        var quant = Q4eQuant.RealMixQ51 with { HcDown = DotLLM.Core.Configuration.QuantizationType.Q8_0, HcUp = DotLLM.Core.Configuration.QuantizationType.Q8_0, HcInject = DotLLM.Core.Configuration.QuantizationType.Q8_0 };
+        using var rig = new Q4eRig(Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Real512x640, quant), spvDir);
+        bool priorShare = VulkanQwen4ExpTransformerModel.GrShareQuant;
+        int priorMin = VulkanQwen4ExpTransformerModel.GrNormInjectMinRows;
+        try
+        {
+            VulkanQwen4ExpTransformerModel.GrShareQuant = true;
+            VulkanQwen4ExpTransformerModel.GrNormInjectMinRows = 17;   // the shipped default, pinned against an env override
+            long s0 = rig.Vk.GrSharedQuantReads, n0 = rig.Vk.GrNormInjectReads;
+            Chunked(rig, ids, rows);   // one forward of `rows` rows
+            long shared = rig.Vk.GrSharedQuantReads - s0, normInject = rig.Vk.GrNormInjectReads - n0;
+            _out.WriteLine($"rows {rows}: shared-quantize GR reads {shared}, fused norm+inject GR reads {normInject}");
+            Assert.Equal(expectShared, shared > 0);
+            Assert.Equal(expectNormInject, normInject > 0);
+        }
+        finally
+        {
+            VulkanQwen4ExpTransformerModel.GrShareQuant = priorShare;
+            VulkanQwen4ExpTransformerModel.GrNormInjectMinRows = priorMin;
+        }
     }
 
     [SkippableTheory]
