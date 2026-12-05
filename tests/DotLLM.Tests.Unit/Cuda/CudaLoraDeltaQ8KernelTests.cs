@@ -137,7 +137,7 @@ public sealed unsafe class CudaLoraDeltaQ8KernelTests
     {
         int nb = (rank + 31) / 32;
         var scales = new Half[rows * nb];
-        Buffer.BlockCopy(tmp, 0, scales, 0, scales.Length * 2);
+        tmp.AsSpan(0, scales.Length * 2).CopyTo(System.Runtime.InteropServices.MemoryMarshal.AsBytes(scales.AsSpan()));
         var q = new sbyte[rows * rank];
         int qbase = (int)((((long)rows * nb * 2) + 15) & ~15L);
         for (int i = 0; i < q.Length; i++) q[i] = (sbyte)tmp[qbase + i];
