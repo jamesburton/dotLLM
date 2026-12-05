@@ -2217,6 +2217,25 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// </summary>
     internal static bool Cm1GateUp { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_CM1_GATEUP") == "1";
 
+    /// <summary>
+    /// #2239 prefill-B: Q4_K gate+up banks on the grouped dp4a MMQ path run as ONE dispatch (each workgroup computes both projections of its tile,
+    /// staging the activation tile once). Bit-identical to the two dispatches. <c>DOTLLM_VK_MOE_GATEUP_ONE=0</c> at startup (or setting this) restores them.
+    /// </summary>
+    internal static bool GroupedGateUpOneDispatch { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_GATEUP_ONE") != "0";
+
+    /// <summary>
+    /// #2239 prefill-B: grouped dp4a MMQ layers at the 32-row tile give experts owning &lt;= 16 rows the 16-row kernels (two work lists; bit-identical).
+    /// <c>DOTLLM_VK_MOE_TILE_SPLIT</c> at startup (1 = on) or setting this per call (A/B).
+    /// </summary>
+    internal static bool MoeTileSplit { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TILE_SPLIT") is string ts ? ts != "0" : MoeTileSplitDefault;
+    private const bool MoeTileSplitDefault = false;
+
+    /// <summary>Test hook (#2239 prefill-B): grouped MMQ layers recorded on the two-list (16 / 32-row) split.</summary>
+    internal long MoeTileSplitLayers { get; private set; }
+
+    /// <summary>Test hook (#2239 prefill-B): grouped gate+up projections recorded as one dispatch.</summary>
+    internal long GroupedGateUpOneDispatchCount { get; private set; }
+
     private static readonly int GroupedMinTokensDefault =
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_GROUPED_MIN_TOKENS"), out int g) && g > 0 ? g : 16;
 
@@ -2370,7 +2389,38 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             }
 
             var tileBuildMmq = _kernels.MoeBuildTileList;
-            if (tileBuildMmq is not null)
+            // #2239 prefill-B: per-expert tile height. Experts with <= 16 rows (most of them at pp512) run the 16-row kernels, the rest the 32-row
+            // kernels, from two work lists built in one pass; both read the same expert-sorted rows and write disjoint ones (bit-identical outputs).
+            var splitBuild = tileBuildMmq is not null && MoeTileSplit && mmqTileN == 32 && !Cm1GateUp && gateUpMmq.HasSixteenRow && downMmq!.HasSixteenRow
+                ? _kernels.MoeBuildTileListSplit : null;
+            int splitBaseB = MoeBuildTileListSplitKernel.ListBBase(numE);
+            const int splitArgsB = 2 * MoeBuildTileListKernel.ArgsStrideBytes;
+            if (splitBuild is not null)
+            {
+                MoeTileSplitLayers++;
+                splitBuild.Record(cmdBuf, _state.MoeGroupOffsets, _state.MoeGroupDispatchArgs, numE, gateUpMmq.MTiles(interm), downMmq!.MTiles(hidden));
+                KernelSupport.ComputeToIndirectAndComputeBarrier(cmdBuf);
+                MoeStage("tile_list_build");
+                bool one = GroupedGateUpOneDispatch && moeW.W1QuantType == QuantizationType.Q4_K && moeW.W3QuantType == QuantizationType.Q4_K
+                           && gateUpMmq.HasGateUp(16) && gateUpMmq.HasGateUp(32);
+                foreach (var (tn, argOff, listBase) in new[] { (16, 0, -1), (32, splitArgsB, splitBaseB) })
+                {
+                    if (one)
+                    {
+                        GroupedGateUpOneDispatchCount++;
+                        gateUpMmq.RecordGateUpIndirect(cmdBuf, moeW.W1Bank, moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeGroupOffsets,
+                            _state.MoeGateInter, _state.MoeUpInter, _state.MoeGroupDispatchArgs, argOff, m: interm, k: hidden, rows: expandedRows, numExperts: numE, tileN: tn, tileListBase: listBase);
+                    }
+                    else
+                    {
+                        gateUpMmq.RecordIndirect(cmdBuf, moeW.W1Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeGroupOffsets,
+                            _state.MoeGateInter, _state.MoeGroupDispatchArgs, argOff, m: interm, k: hidden, rows: expandedRows, numExperts: numE, tileN: tn, tileListBase: listBase);
+                        gateUpMmq.RecordIndirect(cmdBuf, moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeGroupOffsets,
+                            _state.MoeUpInter, _state.MoeGroupDispatchArgs, argOff, m: interm, k: hidden, rows: expandedRows, numExperts: numE, tileN: tn, tileListBase: listBase);
+                    }
+                }
+            }
+            else if (tileBuildMmq is not null)
             {
                 tileBuildMmq.Record(cmdBuf, _state.MoeGroupOffsets, _state.MoeGroupDispatchArgs, numE,
                     gateUpMmq.MTiles(interm), downMmq!.MTiles(hidden), tileRows: mmqTileN);
@@ -2393,6 +2443,14 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                         _state.MoeGateInter, _state.MoeGroupDispatchArgs, 0, m: interm, k: hidden, rows: expandedRows, numExperts: numE);
                     cm1.RecordGroupedIndirect(cmdBuf, moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeGroupOffsets,
                         _state.MoeUpInter, _state.MoeGroupDispatchArgs, 0, m: interm, k: hidden, rows: expandedRows, numExperts: numE);
+                }
+                else if (GroupedGateUpOneDispatch && moeW.W1QuantType == QuantizationType.Q4_K && moeW.W3QuantType == QuantizationType.Q4_K
+                         && gateUpMmq.HasGateUp(mmqTileN))
+                {
+                    // #2239 prefill-B: gate and up of each tile in one workgroup (activation tile staged once, one dispatch); bit-identical outputs.
+                    GroupedGateUpOneDispatchCount++;
+                    gateUpMmq.RecordGateUpIndirect(cmdBuf, moeW.W1Bank, moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeGroupOffsets,
+                        _state.MoeGateInter, _state.MoeUpInter, _state.MoeGroupDispatchArgs, 0, m: interm, k: hidden, rows: expandedRows, numExperts: numE, tileN: mmqTileN);
                 }
                 else
                 {
@@ -2431,7 +2489,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 MoeStage("quantize_q8_down");
             }
 
-            if (tileBuildMmq is not null)
+            if (splitBuild is not null)
+            {
+                downMmq!.RecordIndirect(cmdBuf, moeW.W2Bank, _state.MoeSiluInterXq, _state.MoeSiluInterXds, _state.MoeGroupOffsets,
+                    _state.MoeExpandedInput, _state.MoeGroupDispatchArgs, MoeBuildTileListKernel.ArgsStrideBytes, m: hidden, k: interm, rows: expandedRows, numExperts: numE, tileN: 16);
+                downMmq.RecordIndirect(cmdBuf, moeW.W2Bank, _state.MoeSiluInterXq, _state.MoeSiluInterXds, _state.MoeGroupOffsets,
+                    _state.MoeExpandedInput, _state.MoeGroupDispatchArgs, 3 * MoeBuildTileListKernel.ArgsStrideBytes, m: hidden, k: interm, rows: expandedRows, numExperts: numE, tileN: 32,
+                    tileListBase: splitBaseB);
+            }
+            else if (tileBuildMmq is not null)
                 downMmq!.RecordIndirect(cmdBuf, moeW.W2Bank, _state.MoeSiluInterXq, _state.MoeSiluInterXds, _state.MoeGroupOffsets,
                     _state.MoeExpandedInput, _state.MoeGroupDispatchArgs, MoeBuildTileListKernel.ArgsStrideBytes, m: hidden, k: interm, rows: expandedRows, numExperts: numE, tileN: mmqTileN);
             else

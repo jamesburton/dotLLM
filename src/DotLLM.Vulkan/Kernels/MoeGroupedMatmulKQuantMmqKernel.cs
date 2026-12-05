@@ -148,6 +148,9 @@ public sealed class MoeGroupedMatmulKQuantMmqKernel : IDisposable
 
     private static string GateUpSpvName(MoeGroupedKQuant q, int tileN) => q == MoeGroupedKQuant.Q4_K ? $"moe_grouped_matmul_q4_k_mmq_n{tileN}_gu.spv" : "";
 
+    /// <summary>Whether the gate+up twin for <paramref name="tileN"/> rows is loaded.</summary>
+    public bool HasGateUp(int tileN) => (tileN == 16 ? _gu16 : tileN == 32 ? _gu32 : null) is not null;
+
     /// <summary>Loads the gate+up twins (#2239 prefill-B, Q4_K only) whose SPIR-V exists; returns whether the <paramref name="tileN"/> one is available.</summary>
     public bool EnsureGateUp(string spvDir, int tileN)
     {

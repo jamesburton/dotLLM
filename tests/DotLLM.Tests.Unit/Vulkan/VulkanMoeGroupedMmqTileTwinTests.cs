@@ -64,7 +64,12 @@ public sealed class VulkanMoeGroupedMmqTileTwinTests
         using var off16 = device.Allocate(offUints * 4);
         using var args32 = device.Allocate(64);
         using var args16 = device.Allocate(64);
-        var outs = Enumerable.Range(0, 7).Select(_ => device.Allocate((long)rows * m * 4)).ToArray();
+        using var offSp = device.Allocate(offUints * 4);
+        using var argsSp = device.Allocate(MoeBuildTileListSplitKernel.ArgsBytes);
+        using var split = MoeBuildTileListSplitKernel.TryCreate(device, spvDir) ?? throw new Xunit.Sdk.XunitException("moe_build_tile_list_split.spv missing.");
+        int baseB = MoeBuildTileListSplitKernel.ListBBase(numExperts);
+        const int argB = 2 * MoeBuildTileListKernel.ArgsStrideBytes;
+        var outs = Enumerable.Range(0, 10).Select(_ => device.Allocate((long)rows * m * 4)).ToArray();
         try
         {
             device.Upload(bankA, bufA);
@@ -72,6 +77,7 @@ public sealed class VulkanMoeGroupedMmqTileTwinTests
             device.Upload(x, bufX);
             device.Upload(MemoryMarshal.AsBytes<uint>(offsets), off32);
             device.Upload(MemoryMarshal.AsBytes<uint>(offsets), off16);
+            device.Upload(MemoryMarshal.AsBytes<uint>(offsets), offSp);
             using (var ctx = device.CreateSubmitContext())
             {
                 ctx.Begin();
@@ -79,12 +85,18 @@ public sealed class VulkanMoeGroupedMmqTileTwinTests
                 quantRows.Record(c, bufX, bufXq, bufXds, rows, k);
                 build.Record(c, off32, args32, numExperts, kernel.MTiles(m), kernel.MTiles(m), tileRows: 32);
                 build.Record(c, off16, args16, numExperts, kernel.MTiles(m), kernel.MTiles(m), tileRows: 16);
+                split.Record(c, offSp, argsSp, numExperts, kernel.MTiles(m), kernel.MTiles(m));
                 KernelSupport.ComputeToIndirectAndComputeBarrier(c);
                 kernel.RecordIndirect(c, bufA, bufXq, bufXds, off32, outs[0], args32, 0, m, k, rows, numExperts, 32);   // reference A
                 kernel.RecordIndirect(c, bufB, bufXq, bufXds, off32, outs[1], args32, 0, m, k, rows, numExperts, 32);   // reference B
                 kernel.RecordIndirect(c, bufA, bufXq, bufXds, off16, outs[2], args16, 0, m, k, rows, numExperts, 16);   // 16-row twin
+                // split lists: <= 16-row experts on the 16-row kernel, the rest on the 32-row kernel (disjoint rows, no barrier between)
+                kernel.RecordIndirect(c, bufA, bufXq, bufXds, offSp, outs[7], argsSp, 0, m, k, rows, numExperts, 16);
+                kernel.RecordIndirect(c, bufA, bufXq, bufXds, offSp, outs[7], argsSp, argB, m, k, rows, numExperts, 32, tileListBase: baseB);
                 if (gateUp)
                 {
+                    kernel.RecordGateUpIndirect(c, bufA, bufB, bufXq, bufXds, offSp, outs[8], outs[9], argsSp, 0, m, k, rows, numExperts, 16);
+                    kernel.RecordGateUpIndirect(c, bufA, bufB, bufXq, bufXds, offSp, outs[8], outs[9], argsSp, argB, m, k, rows, numExperts, 32, tileListBase: baseB);
                     kernel.RecordGateUpIndirect(c, bufA, bufB, bufXq, bufXds, off32, outs[3], outs[4], args32, 0, m, k, rows, numExperts, 32);
                     KernelSupport.ComputeToComputeBarrier(c);
                     kernel.RecordGateUpIndirect(c, bufA, bufB, bufXq, bufXds, off16, outs[5], outs[6], args16, 0, m, k, rows, numExperts, 16);
@@ -109,12 +121,15 @@ public sealed class VulkanMoeGroupedMmqTileTwinTests
             Assert.True(Math.Sqrt(num / den) < 0.02, $"n32 reference relL2 {Math.Sqrt(num / den):E3}");
 
             AssertBits(refA, Get(2), "16-row twin vs n32", m);
+            AssertBits(refA, Get(7), "split lists (n16 + n32) vs n32", m);
             if (gateUp)
             {
                 AssertBits(refA, Get(3), "gate+up n32 (gate) vs n32", m);
                 AssertBits(refB, Get(4), "gate+up n32 (up) vs n32", m);
                 AssertBits(refA, Get(5), "gate+up n16 (gate) vs n32", m);
                 AssertBits(refB, Get(6), "gate+up n16 (up) vs n32", m);
+                AssertBits(refA, Get(8), "gate+up split (gate) vs n32", m);
+                AssertBits(refB, Get(9), "gate+up split (up) vs n32", m);
             }
         }
         finally { foreach (var b in outs) b.Dispose(); }
