@@ -22,14 +22,14 @@ public sealed class Qwen4Exp35BKvFormatTests
     /// <summary>
     /// Sets the switches of one arm: <c>f32</c> (dense F32 kernels), <c>f16g</c> (F16 cache, gather kernel for every dense query: the pre-P1 F16 path),
     /// <c>f16s1</c> (as f16g with one KV split: inert at 32-row forwards, kept for the sparse half), <c>f16</c> (F16 cache, dense flash kernel default: plain
-    /// f16 QK^T, 32-key tiles), <c>f16t16</c> (as f16 with 16-key tiles: a tiling / summation-order change, the dense kernel's noise band), <c>f16sp</c> (dense
+    /// f16 QK^T, 16-key tiles), <c>f16t32</c> (as f16 with 32-key tiles: a tiling / summation-order change, the dense kernel's noise band), <c>f16sp</c> (dense
     /// flash with the hd256 hi/lo Q split, 16-key tiles: the precision probe arm), <c>q8_0</c> (Q8_0 cache, dense flash default), <c>q8sp</c> (Q8_0, split).
     /// </summary>
     internal static void Arm(string arm)
     {
         VulkanQwen4ExpTransformerModel.KvStorage = VulkanQwen4ExpTransformerModel.ParseKvStorage(arm.StartsWith("f16") ? "f16" : arm.StartsWith("q8") ? "q8_0" : arm);
         VulkanQwen4ExpQsa.SplitsOverride = arm == "f16s1" ? 1 : 0;
-        DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlash = arm switch { "f16g" or "f16s1" => 0, "f16sp" => 2, "f16t16" => 4, "q8sp" => 2, _ => 1 };
+        DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlash = arm switch { "f16g" or "f16s1" => 0, "f16sp" => 2, "f16t32" => 4, "q8sp" => 2, _ => 1 };
     }
 
     private readonly ITestOutputHelper _output;
@@ -55,7 +55,7 @@ public sealed class Qwen4Exp35BKvFormatTests
         Skip.IfNot(File.Exists(Path.Combine(Qwen4Exp35BRealModelTests.OracleDir, "wiki-c256.kld")), "oracle missing");
         Skip.IfNot(VulkanDevice.IsAvailable(), "no Vulkan device");
 
-        var arms = List("DOTLLM_Q4E_KV_ARMS", "f32,f16g,f16,f16t16,f16sp,q8_0");
+        var arms = List("DOTLLM_Q4E_KV_ARMS", "f32,f16g,f16,f16t32,f16sp,q8_0");
         var sets = List("DOTLLM_Q4E_KV_SETS", "c256,8k,8k512");
         string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
         using var ggufFile = GgufFile.Open(gguf!);
@@ -88,12 +88,20 @@ public sealed class Qwen4Exp35BKvFormatTests
                     };
                     if (!File.Exists(Path.Combine(Qwen4Exp35BRealModelTests.OracleDir, file))) { _output.WriteLine($"{arm}/{set}: oracle {file} missing, skipped"); continue; }
                     var sw = System.Diagnostics.Stopwatch.StartNew();
+                    // Routing guard (the "QSA mask ignored" mutant): the dense flash kernel may serve exactly the QSA-layer recordings of forwards that end
+                    // at or below the dense limit; a forward that reaches the sparse regime must keep the indexer's selection (gather kernel).
+                    long dense0 = vk.Qsa.QsaKernels.DenseFlashDispatches, expectDense = 0;
+                    int qsaLayers = vk.Qsa.Ordinal.Count(o => o >= 0);
+                    bool denseOn = VulkanQwen4ExpTransformerModel.KvStorage != VulkanKvStorage.F32 && DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlash > 0;
                     var s = Qwen4Exp35BRealModelTests.Score((ids, at) =>
                     {
                         if (at == 0) vk.ResetSequenceState();
+                        if (denseOn && ids.Length >= DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlashMinQueries && at + ids.Length <= vk.Qsa.DenseLimit) expectDense += qsaLayers;
                         using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
                         return Rows(t, ids.Length, cfg.VocabSize);
                     }, cfg.VocabSize, file, chunks, sub);
+                    long denseRan = vk.Qsa.QsaKernels.DenseFlashDispatches - dense0;
+                    if (denseRan != expectDense) failures.Add($"{arm}/{set}: dense flash ran {denseRan} times, expected {expectDense} (routing past the QSA dense limit?)");
                     string line = $"| {arm} | {set} | {s.MeanKl:F5} | {s.MaxKl:F3} | {s.Top1:P2} | {s.N} | {kvOnly} | {perToken} | {sw.Elapsed.TotalSeconds:F0}s |";
                     table.Add(line);
                     _output.WriteLine(line);
@@ -114,13 +122,15 @@ public sealed class Qwen4Exp35BKvFormatTests
     }
 
     /// <summary>
-    /// Greedy identity (G3) per K/V format: the first 96 tokens of each wiki-c256 chunk as the prompt (one prefill forward), then 48 greedy single-row decode
-    /// steps (the decode path: gather kernel on a narrow cache, dense split-KV on F32). Reports the first divergence from the F32 arm; asserts only that every
-    /// arm agrees with F32 on the first 8 generated tokens of a majority of prompts (the model is chaotic: a ULP-level change can flip a near-tie later).
+    /// Greedy text (G3) per K/V format: the first 96 tokens of each of 8 wiki-c256 chunks as the prompt (one prefill forward), then 32 greedy single-row decode
+    /// steps (the decode path: gather kernel on a narrow cache, dense split-KV on F32). Reports each arm's first divergence from F32 and from the F16 default.
+    /// The CONTROL is the F16 default against its own 32-key-tile twin (a tiling / summation-order change only): on this chaotic model (#909, #2229) such a
+    /// change already flips near-tie tokens within a few steps, so greedy identity cannot be required. The assertion is relative: no narrow arm may diverge
+    /// from F32 on average more than twice as early as the control pair diverges from itself.
     /// </summary>
     [SkippableFact]
     [Trait("Category", "GPU")]
-    public void Vulkan_GreedyIdentity_PerKvFormat_SameProcess()
+    public void Vulkan_GreedyText_PerKvFormat_SameProcess_VsTilingControl()
     {
         Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_GPU_TESTS") == "1", "GPU tests need DOTLLM_GPU_TESTS=1 (hold the GPU lock)");
         string? gguf = Qwen4Exp35BRealModelTests.FindGguf();
@@ -128,7 +138,7 @@ public sealed class Qwen4Exp35BKvFormatTests
         string kld = Path.Combine(Qwen4Exp35BRealModelTests.OracleDir, "wiki-c256.kld");
         Skip.IfNot(File.Exists(kld), "oracle missing");
         Skip.IfNot(VulkanDevice.IsAvailable(), "no Vulkan device");
-        var arms = List("DOTLLM_Q4E_KV_ARMS", "f32,f16,q8_0").Where(a => a != "f16s1").ToArray();
+        var arms = new[] { "f32", "f16g", "f16", "f16t32", "q8_0" };
         int oldDense = DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlash;
         var r = Inkling2RealModelTests.LoadKlRef(kld)!;
         string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
@@ -137,7 +147,7 @@ public sealed class Qwen4Exp35BKvFormatTests
         var oldKv = VulkanQwen4ExpTransformerModel.KvStorage;
         using var device = VulkanDevice.Create();
         using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
-        const int Prompt = 96, Gen = 48, Prompts = 4;
+        const int Prompt = 96, Gen = 32, Prompts = 8;
         var outputs = new Dictionary<string, int[][]>();
         try
         {
@@ -165,18 +175,25 @@ public sealed class Qwen4Exp35BKvFormatTests
             }
         }
         finally { VulkanQwen4ExpTransformerModel.KvStorage = oldKv; DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlash = oldDense; }
-        var reference = outputs[arms[0]];
-        foreach (string arm in arms.Skip(1))
+        double MeanDivergence(string x, string y)
         {
-            int agreeEarly = 0;
+            double sum = 0;
             for (int p = 0; p < Prompts; p++)
             {
-                int d = 0; while (d < Gen && outputs[arm][p][d] == reference[p][d]) d++;
-                _output.WriteLine($"{arm} vs {arms[0]}, prompt {p}: {(d == Gen ? "identical over " + Gen : "first divergence at generated token " + d)}");
-                if (d >= 8) agreeEarly++;
+                int d = 0; while (d < Gen && outputs[x][p][d] == outputs[y][p][d]) d++;
+                sum += d;
+                _output.WriteLine($"{x} vs {y}, prompt {p}: {(d == Gen ? "identical over " + Gen : "first divergence at generated token " + d)}");
             }
-            Assert.True(agreeEarly * 2 > Prompts, $"{arm}: only {agreeEarly}/{Prompts} prompts agree with {arms[0]} on the first 8 tokens");
+            _output.WriteLine($"{x} vs {y}: mean first divergence {sum / Prompts:F1} of {Gen}");
+            return sum / Prompts;
         }
+        double control = MeanDivergence("f16", "f16t32");
+        foreach (string arm in new[] { "f16g", "f16", "q8_0" })
+        {
+            double d = MeanDivergence(arm, "f32");
+            Assert.True(d * 2 >= control, $"{arm} diverges from F32 after {d:F1} tokens on average, more than twice as early as the tiling control ({control:F1})");
+        }
+        MeanDivergence("q8_0", "f16");
     }
 
     private static unsafe int ArgmaxLast(ITensor t, int rows, int vocab)

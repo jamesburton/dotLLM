@@ -6,8 +6,10 @@
 //     no wider copy exists anywhere else), with the next tile prefetched into registers while the current one is consumed;
 //   - online softmax per row in F32 registers (4 lanes per row), lazy O rescale (only when a row max rises by more than TAU), P rounded to F16.
 // Differences from llama.cpp, deliberately:
-//   - QK^T keeps the hd256 hi/lo split of Q (S = Qh.K + Ql.K; K is exactly F16 so K_lo = 0): plain f16 QK^T broke the QK-normed hd256 Qwen3.5 / 3.6
-//     hybrids (#685). NO_QK_SPLIT compiles the llama.cpp form for the KL probe arm.
+//   - QK^T can keep the hd256 hi/lo split of Q (S = Qh.K + Ql.K; K is exactly F16 so K_lo = 0), which #685 needed when plain f16 QK^T rounded BOTH
+//     operands of the QK-normed Qwen3.5 / 3.6 hybrids. Here K is stored F16 anyway and only Q's rounding is at stake: on Qwen4-35B the plain form
+//     (NO_QK_SPLIT, llama.cpp's) scores the same KL against the llama.cpp CPU oracle as the split (#2239 P1, in the PR), and the split spills
+//     (256 VGPRs + scratch) and runs ~3x slower, so the shipped variants define NO_QK_SPLIT; the split twins stay for the probe arm.
 //   - P carries the #1953 shift (here 2^14, so 2^14 * e^TAU stays inside F16 with TAU = 1): keys ~26 nats below the row max still contribute.
 //   - The causal mask is computed (key position <= query position), tiles past the workgroup's last query are never loaded, and a subgroup whose
 //     16 rows are all before a tile skips its MMAs for that tile.

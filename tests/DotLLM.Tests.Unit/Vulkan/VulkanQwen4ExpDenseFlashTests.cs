@@ -130,7 +130,7 @@ public sealed class VulkanQwen4ExpDenseFlashTests
     [InlineData("f16", 0, 512, Shape.LargeAmplitude, 1)]     // hd256 score magnitudes, plain f16 QK^T
     [InlineData("f16", 0, 512, Shape.LargeAmplitude, 2)]     // hi/lo split variant at hd256 score magnitudes
     [InlineData("f16", 300, 130, Shape.Plain, 2)]
-    [InlineData("f16", 0, 256, Shape.LateDominantKey, 4)]    // 16-key tiles
+    [InlineData("f16", 0, 256, Shape.LateDominantKey, 4)]    // 32-key tiles
     [InlineData("q8_0", 300, 130, Shape.Plain, 2)]
     public void DenseFlash_MatchesTheDoubleReference(string format, int first, int T, Shape shape, int variant)
     {

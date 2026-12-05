@@ -924,7 +924,7 @@ PRs #1103, #1122, #1125, #1126.
 | Q2 | Vulkan qwen4exp | router BF16 → F32 | +0.117 GiB | open | #1145 |
 | Q3 | Vulkan qwen4exp | PLE BF16 → F32 device + host copy | +0.061 GiB device, +0.122 GiB host | open | #1145 |
 | Q4 | Vulkan qwen4exp | `hc_*_inject` BF16 → F32 | +7.5 MiB | open | #1145 |
-| Q5 | Vulkan qwen4exp | QSA KV F32 default; indexer keys F32 | 48 vs 24 KiB/token (12 → 6 GiB @262k) | open | #1145 |
+| Q5 | Vulkan qwen4exp | QSA KV F32 default; indexer keys F32 | K/V: **fixed by #2239 P1** (F16 default, Qwen4-35B 40 → 20 KiB/token; `q8_0` opt-in 11.25 KiB, #2254); indexer keys still F32 | K/V done, indexer open | #1145, #2239, #2254 |
 | Q6 | Vulkan qwen4exp | activation scratch F32 @1024 planned rows | 3,753 MiB | open | #1138 |
 | Q7 | Vulkan qwen4exp | MTP head routed bank re-quantised Q8_0 → Q4_K/Q5_1 | smaller than file (lossy, not an expansion) | noted only | — |
 | H1 | Vulkan hybrid | IQ4_NL / K-quant prefill on scalar F32 GEMMs (not an expansion; the missing MMQ/coopmat path) | Tev1 63 tok/s Strix, 3.7 tok/s Arc | hybrid-dense host now selects from the dense host's table (`VulkanDensePrefillGemmPolicy`): dp4a MMQ on Q8_1 rows for IQ4_NL and for K-quants below the coopmat crossover / without coopmat; weights stay packed | #1149 |

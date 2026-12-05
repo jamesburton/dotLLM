@@ -110,8 +110,9 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
     ];
 
     /// <summary>
-    /// The SPIR-V of dense flash <paramref name="variant"/>: 1 = the default (plain f16 QK^T, 32-key tiles), 2 = hi/lo Q split with 16-key tiles (the first
-    /// version; KL-equivalent on this model, 3x slower), 3 = split with 32-key tiles, 4 = plain with 16-key tiles. Q8_0 has the default, 2 and 4.
+    /// The SPIR-V of dense flash <paramref name="variant"/>: 1 = the default (plain f16 QK^T, 16-key tiles: llama.cpp's UMA hd256 shape, 242 VGPRs, no
+    /// spill), 2 = the hd256 hi/lo Q split (KL-equivalent on this model but 256 VGPRs + scratch spill, ~3x slower), 3 = split with 32-key tiles, 4 = plain with
+    /// 32-key tiles (the tiling control: 1.4x slower). Q8_0 has 1, 2 and 4.
     /// </summary>
     internal static string DenseFlashShader(VulkanKvStorage storage, int variant)
     {
@@ -120,8 +121,8 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
         {
             2 => $"qsa_dense_flash_{kv}",
             3 => $"qsa_dense_flash_{kv}_bc32",
-            4 => $"qsa_dense_flash_{kv}_nosplit",
-            _ => $"qsa_dense_flash_{kv}_nosplit_bc32",
+            4 => $"qsa_dense_flash_{kv}_nosplit_bc32",
+            _ => $"qsa_dense_flash_{kv}_nosplit",
         };
     }
 
