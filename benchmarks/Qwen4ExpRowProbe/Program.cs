@@ -1025,6 +1025,55 @@ void Exec(string line, StringBuilder o)
                 + $" | all {distinct.Sum() / total.Sum():F3}; tokens-per-expert histogram {string.Join(" ", hist.Select((h, k) => $"{k}:{h}").Skip(1))}");
             break;
         }
+        case "rcap":
+        {
+            // rcap <rows> <off> <file>: #2239 P8: one <rows>-row forward over the loaded ids at offset <off>; capture every layer's top-k ids
+            // (Q4RouteDebug 3), save them (replay format) and print per-class routing histograms + tile counts per row-tile height.
+            int rows = int.Parse(a[1]), off = int.Parse(a[2]);
+            var core = typeof(VulkanQwen3MoeHybridTransformerModel);
+            VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug = 3;
+            try
+            {
+                using var st = model.CreateState();
+                var ids = pfIds!.AsSpan(off, rows).ToArray();
+                using var lg = model.Forward(ids, Enumerable.Range(0, rows).ToArray(), -1, st);
+            }
+            finally { VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug = 0; }
+            var cap = model.TakeRouteFull();
+            File.WriteAllBytes(a[3], MemoryMarshal.AsBytes(cap.AsSpan()).ToArray());
+            int ne = cfg.Moe!.NumExperts, topK = cfg.Moe.NumExpertsPerTok, slots = VulkanQwen3MoeHybridTransformerModel.RouteFullSlots;
+            var types = model.ExpertBankDeviceTypes;
+            var byClass = new SortedDictionary<string, List<int[]>>();
+            for (int l = 0; l < types.Count; l++)
+            {
+                var c = new int[ne];
+                for (int i = 0; i < rows * topK; i++) { int e = cap[l * slots + i]; if ((uint)e < (uint)ne) c[e]++; }
+                string key = $"{types[l].Gate}/{types[l].Down}";
+                if (!byClass.TryGetValue(key, out var lst)) byClass[key] = lst = new();
+                lst.Add(c);
+            }
+            o.AppendLine($"rcap rows={rows} off={off} -> {a[3]}");
+            foreach (var (key, lst) in byClass)
+            {
+                double Avg(Func<int[], double> f) => lst.Average(f);
+                int Tiles(int[] c, int t) => c.Sum(x => (x + t - 1) / t);
+                o.AppendLine($"   {key} (n={lst.Count}): active {Avg(c => c.Count(x => x > 0)):F1} max {Avg(c => c.Max()):F1} sum(rows^2)/rows {Avg(c => c.Sum(x => (double)x * x) / c.Sum()):F1} | " +
+                             $"tiles n16 {Avg(c => Tiles(c, 16)):F1} n32 {Avg(c => Tiles(c, 32)):F1} n64 {Avg(c => Tiles(c, 64)):F1} | rows in tiles>=50%-full n32 {Avg(c => c.Sum(x => x - (x % 32 is > 0 and < 16 ? x % 32 : 0)) / (double)c.Sum()):F3}");
+                string Bin(int x) => x == 0 ? "0" : x <= 8 ? "1-8" : x <= 16 ? "9-16" : x <= 32 ? "17-32" : x <= 64 ? "33-64" : x <= 128 ? "65-128" : "129+";
+                var bins = new[] { "0", "1-8", "9-16", "17-32", "33-64", "65-128", "129+" };
+                o.AppendLine("      experts per bin (avg/layer): " + string.Join(" ", bins.Select(b => $"{b}:{lst.Average(c => c.Count(x => Bin(x) == b)):F1}")));
+            }
+            break;
+        }
+        case "rrep":
+        {
+            // rrep <file>|off: #2239 P8: replay a routing captured by rcap in every following forward (Q4RouteDebug 4; OUTPUTS ARE GARBAGE).
+            if (a[1] == "off") { VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug = 0; o.AppendLine("rrep off"); break; }
+            VulkanQwen3MoeHybridTransformerModel.Q4RouteReplay = MemoryMarshal.Cast<byte, int>(File.ReadAllBytes(a[1]).AsSpan()).ToArray();
+            VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug = 4;
+            o.AppendLine($"rrep {a[1]}");
+            break;
+        }
         case "stage":
         {
             int rows = int.Parse(a[1]), reps = int.Parse(a[2]), ctx = a.Length > 3 ? int.Parse(a[3]) : 16;
