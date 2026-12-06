@@ -160,7 +160,8 @@ internal static class Qwen4ExpRandomGguf
     /// </summary>
     public static byte[] BuildMtpOnly(Q4eGeometry g, Q4eQuant q, uint seed = 0xBEEF01u) => Build(g, q, seed, mtpHeadOnly: true);
 
-    public static byte[] Build(Q4eGeometry g, Q4eQuant q, uint seed = 0xA11CEu, bool mtpHeadOnly = false, bool edge0Skeleton = false)
+    /// <param name="editTensor">Optional rewrite of one tensor's F32 values by name before it is encoded (the merged-weights oracle of the LoRA tests, #2161: use it with <see cref="Q4eQuant.F32"/>, where encoding is lossless).</param>
+    public static byte[] Build(Q4eGeometry g, Q4eQuant q, uint seed = 0xA11CEu, bool mtpHeadOnly = false, bool edge0Skeleton = false, Func<string, float[], float[]>? editTensor = null)
     {
         const string arch = "qwen4exp";
         var rng = new Random(unchecked((int)seed));
@@ -237,6 +238,7 @@ internal static class Qwen4ExpRandomGguf
             int block = qt switch { QuantizationType.Q4_K or QuantizationType.Q5_K or QuantizationType.Q6_K or QuantizationType.IQ3_S or QuantizationType.IQ4_XS
                 or QuantizationType.IQ2_XXS or QuantizationType.IQ2_XS or QuantizationType.IQ2_S or QuantizationType.IQ3_XXS or QuantizationType.IQ1_M => 256, QuantizationType.Q2_0 => 64, QuantizationType.F32 or QuantizationType.F16 or QuantizationType.BF16 => 1, _ => 32 };
             if (dims[0] % block != 0) qt = QuantizationType.F32;
+            if (editTensor is not null) data = editTensor(name, data);
             byte[] bytes;
             if (qt == QuantizationType.F32)
             {

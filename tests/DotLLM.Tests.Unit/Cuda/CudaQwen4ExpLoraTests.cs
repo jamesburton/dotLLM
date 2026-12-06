@@ -27,6 +27,11 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
     private const float Alpha = 9f;                       // scale 1.5
     // CUDA vs CPU runtime LoRA: the base paths already differ by F16 K/V + staging noise, so the bound is a floor plus a small fraction of the adapter's effect; BF16 tmp rounds the stage-1 sum to 2^-9.
     private const float AbsTol = 2e-3f, RelTol = 5e-3f, EffectFrac = 0.01f, BfEffectFrac = 0.03f, MutantFrac = 0.10f, EffectMin = 2e-3f;
+    // The compact arm (BF16 residual, F16 mixer scratch, F16-activation delta, BF16 stage-1 tmp: the production default) compared on the adapter EFFECT. #2252 review: the old 25% let
+    // DropScale (0.087 of 0.351 = 25%) survive; the bound now sits between the healthy compact maximum and the mutants, which must clear CompactMutantFrac.
+    // RTX 3060 (framework, 2026-12-05, 17cfd1854): healthy compact max |effect diff| / effect 0.0071..0.171 over the 13 kinds (worst: mlp_hyper_connection block_inject 0.171 and
+    // input_mix_weight_up 0.170, small effects near the ~1.5e-2 absolute compact floor), 0.008..0.129 in the mutant runs; the compact mutants: DropScale 0.59, every other 1.0..1.17.
+    private const float CompactEffectFrac = 0.20f, CompactMutantFrac = 0.40f;
     private static readonly Qwen4ExpReferenceFixture Fx = Qwen4ExpReferenceFixture.Load("tiny_model.json");
 
     private readonly ITestOutputHelper _out;
@@ -138,8 +143,8 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
                 expert = int.Parse(parts[2]);
                 tensor = parts[3] switch { "gate_proj" => "ffn_gate_exps.weight", "up_proj" => "ffn_up_exps.weight", _ => "ffn_down_exps.weight" };
             }
-            else tensor = TensorOf[s.Proj];
-            string key = $"blk.{s.Layer}.{tensor}";
+            else tensor = TensorOf.TryGetValue(s.Proj, out var known) ? known : Qwen4ExpLoraTests.ExtraTensorOf(s.Proj);
+            string key = s.Layer == Qwen4ExpLoraSites.HeadLayer ? tensor : $"blk.{s.Layer}.{tensor}";
             if (!byTensor.TryGetValue(key, out var list)) byTensor[key] = list = [];
             list.Add((s, expert));
         }
@@ -418,7 +423,7 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         var zeroScale = Adapter("zero-scale", sites, alpha: 0f);
         // A bad zero-scale adapter is still refused: validation runs before the short-circuit.
         var badZero = Adapter("bad-zero", [new Site(0, "shared_expert.gate_proj", gpu.Config.HiddenSize, 8, new float[8 * Rank], new float[Rank * gpu.Config.HiddenSize])], alpha: 0f);
-        Assert.Throws<NotSupportedException>(() => gpu.Forward(ids, Pos(ids.Length), -1, null, badZero));
+        Assert.Throws<LoraNotSupportedException>(() => gpu.Forward(ids, Pos(ids.Length), -1, null, badZero));
         var zeroFactors = Adapter("zero-factors", sites.Select(s => s with { A = new float[s.A.Length], B = new float[s.B.Length] }));
         Assert.Equal(none, GpuRun(gpu, ids, zeroScale));
         float[] zf = GpuRun(gpu, ids, zeroFactors);
@@ -463,10 +468,10 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         Assert.True(hook.TmpCapacityBytes >= q8 && hook.TmpCapacityBytes < bf, $"tmp capacity {hook.TmpCapacityBytes} B is not the q8_0 size ({q8} B; BF16 would be {bf} B)");
     }
 
-    /// <summary>Targets outside the CPU model's contract are refused before any device work, with the same exception types and the site named; the model is unharmed.</summary>
+    /// <summary>Targets outside the CPU model's contract are refused before any device work through the shared admission (LoraNotSupportedException: server 400 lora_not_supported), with the site named; the model is unharmed.</summary>
     [SkippableTheory]
     [InlineData("shared_expert.gate_proj")]
-    [InlineData("mlp.shared_expert.up_proj")]
+    [InlineData("attn_hyper_connection.input_mix_weight_gate")]   // not a mixer projection
     [InlineData("indexer.q_proj")]
     [InlineData("gate_proj")]
     [InlineData("mlp.experts.99.gate_proj")]
@@ -478,9 +483,9 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         int hidden = gpu.Config.HiddenSize;
         var bad = Adapter("bad", [new Site(0, proj, hidden, 32, new float[32 * Rank], new float[Rank * hidden])]);
         int[] ids = Ids.AsSpan(0, 8).ToArray();
-        var ex = Assert.Throws<NotSupportedException>(() => gpu.RequireAdapterAcceptable(bad));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => gpu.RequireAdapterAcceptable(bad));
         Assert.Contains(proj, ex.Message);
-        Assert.Throws<NotSupportedException>(() => gpu.Forward(ids, Pos(ids.Length), -1, null, bad));
+        Assert.Throws<LoraNotSupportedException>(() => gpu.Forward(ids, Pos(ids.Length), -1, null, bad));
         float[] a = GpuRun(gpu, ids, null);
         Assert.Equal(a, GpuRun(Gpu(ptx, "base.gguf"), ids, null));     // the refused call changed nothing
     }
@@ -495,11 +500,11 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         int hidden = cfg.HiddenSize;
         Site S(int layer, string proj, int inDim, int outDim) => new(layer, proj, inDim, outDim, new float[outDim * Rank], new float[Rank * inDim]);
         var qsaOnGdn = Adapter("qsa-on-gdn", [S(0, "q_proj", hidden, 2 * cfg.NumAttentionHeads * cfg.HeadDim)]);
-        Assert.Contains("Gated-DeltaNet layer", Assert.Throws<ArgumentException>(() => gpu.RequireAdapterAcceptable(qsaOnGdn)).Message);
+        Assert.Contains("Gated-DeltaNet layer", Assert.Throws<LoraNotSupportedException>(() => gpu.RequireAdapterAcceptable(qsaOnGdn)).Message);
         var wrongShape = Adapter("wrong-shape", [S(0, "out_proj", hidden + 1, hidden)]);
-        Assert.Throws<ArgumentException>(() => gpu.RequireAdapterAcceptable(wrongShape));
+        Assert.Throws<LoraNotSupportedException>(() => gpu.RequireAdapterAcceptable(wrongShape));
         var outOfRange = Adapter("out-of-range", [S(cfg.NumLayers + 3, "q_proj", hidden, 2 * cfg.NumAttentionHeads * cfg.HeadDim)]);
-        Assert.Throws<ArgumentException>(() => gpu.RequireAdapterAcceptable(outOfRange));
+        Assert.Throws<LoraNotSupportedException>(() => gpu.RequireAdapterAcceptable(outOfRange));
     }
 
     /// <summary>Each request of a ForwardBatch carries its own adapter (or none); each result equals that request run alone.</summary>
@@ -520,6 +525,159 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         ], -1);
         Assert.Equal(want1, Rows(res[0])); Assert.Equal(want2, Rows(res[1])); Assert.Equal(want3, Rows(res[2]));
         Assert.NotEqual(want1, want3);
+    }
+
+    // ── #2252: shared expert, router, shared-expert gate and gated-residual mixers ──
+
+    /// <summary>The #2252 sites of kind <paramref name="kind"/> on every layer (the head mixer once, at the model-level layer), factors pre-rounded to F16.</summary>
+    private static List<Site> NewSites(ModelConfig cfg, int seed, string kind, float gain = 1f)
+    {
+        var rng = new Random(seed);
+        float[] R(int n, float sc) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = F16((float)(rng.NextDouble() * 2 - 1) * sc); return a; }
+        var (inDim, outDim) = Qwen4ExpLoraSites.Shape(cfg, kind)!.Value;
+        var layers = kind.StartsWith("hyper_connection_mixer.", StringComparison.Ordinal) ? [Qwen4ExpLoraSites.HeadLayer] : Enumerable.Range(0, cfg.NumLayers).ToArray();
+        return layers.Select(l => new Site(l, kind, inDim, outDim, R(outDim * Rank, 0.5f * gain), R(Rank * inDim, 0.5f * gain / MathF.Sqrt(inDim)))).ToList();
+    }
+
+    public static IEnumerable<object[]> NewKindsByPrecision()
+    {
+        foreach (var kind in Qwen4ExpLoraTests.NewKinds)
+            foreach (bool compact in new[] { false, true })
+                yield return [kind, compact];
+    }
+
+    /// <summary>
+    /// Each new site kind alone (every layer): CUDA matches the CPU oracle's ADAPTER EFFECT (logits with the adapter minus logits without), with the hook having reached the site. The reference arm (F32 scratch,
+    /// F32-activation delta kernel) is held to the usual bound; the compact arm (F16 mixer scratch, F16-activation kernel) compares effects with a looser fraction, because its base path already differs from the CPU's.
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(NewKindsByPrecision))]
+    public void NewSite_MatchesCpu_AndTheHookReachedIt(string kind, bool compact)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var cpu = Cpu("base.gguf");
+        var gpu = Gpu(ptx, "base.gguf", precision: compact ? CudaQwen4ExpPrecision.Compact : CudaQwen4ExpPrecision.Reference);
+        int T = 24; int[] ids = Ids.AsSpan(0, T).ToArray();
+        float[] cpuBase = CpuRun(cpu, ids, null);
+        var adapter = Adapter($"new-{kind}", NewSites(cpu.Config, seed: 21, kind, gain: kind == "mlp.gate" ? 3f : (compact ? 6f : 1f)));   // the compact arm has a ~1e-2 absolute noise floor (BF16 residual, F16 scratch): a larger adapter keeps the effect above it
+        float[] cpuAd = CpuRun(cpu, ids, adapter);
+        float effect = MaxDiff(cpuBase, cpuAd);
+        float[] gpuBase = GpuRun(gpu, ids, null), gpuAd = GpuRun(gpu, ids, adapter);
+        long applied = gpu.StagedLoraHook!.AppliedSites;
+        _out.WriteLine($"{kind} compact={compact}: CPU effect {effect:E3}, CUDA hook applications {applied}");
+        Assert.True(effect > EffectMin, $"'{kind}': the adapter barely moves the CPU logits ({effect:E3}); parity would be vacuous");
+        Assert.True(applied >= 1, $"'{kind}': the CUDA hook never reached the site");
+        var cpuDelta = cpuAd.Zip(cpuBase, (a, b) => a - b).ToArray();
+        var gpuDelta = gpuAd.Zip(gpuBase, (a, b) => a - b).ToArray();
+        _out.WriteLine($"{kind} compact={compact}: max |effect diff| / effect = {MaxDiff(cpuDelta, gpuDelta) / effect:F4}");
+        AssertClose(cpuDelta, gpuDelta, $"'{kind}' effect", effect, compact ? CompactEffectFrac : BfEffectFrac);
+    }
+
+    /// <summary>Every site (old and new) in one adapter, both arms, prefill and decode: CUDA matches the CPU oracle's adapter effect.</summary>
+    [SkippableTheory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void EveryNewSite_WithTheOldOnes_MatchesCpuEffect(bool decode, bool compact)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var cpu = Cpu("base.gguf");
+        var gpu = Gpu(ptx, "base.gguf", precision: compact ? CudaQwen4ExpPrecision.Compact : CudaQwen4ExpPrecision.Reference);
+        var sites = Sites(cpu.Config, seed: 31);
+        int k = 0;
+        foreach (var kind in Qwen4ExpLoraTests.NewKinds) sites.AddRange(NewSites(cpu.Config, seed: 40 + k++, kind, gain: 0.4f));
+        var adapter = Adapter("everything", sites);
+        int T = 24; int[] ids = Ids.AsSpan(0, T).ToArray();
+        float[] CpuSeq(ILoraAdapter? ad)
+        {
+            cpu.ResetSequenceState();
+            float[] r = Rows(cpu.Forward(ids, Pos(T), -1, kvCache: null, ad));
+            return decode ? r.Concat(Rows(cpu.Forward([3], [T], -1, kvCache: null, ad))).ToArray() : r;
+        }
+        float[] cpuBase = CpuSeq(null), cpuAd = CpuSeq(adapter);
+        float[] gpuBase = GpuRun(gpu, ids, null, decode), gpuAd = GpuRun(gpu, ids, adapter, decode);
+        float effect = MaxDiff(cpuBase, cpuAd);
+        var cpuDelta = cpuAd.Zip(cpuBase, (a, b) => a - b).ToArray(); var gpuDelta = gpuAd.Zip(gpuBase, (a, b) => a - b).ToArray();
+        _out.WriteLine($"everything decode={decode} compact={compact}: CPU effect {effect:E3}, hook applications {gpu.StagedLoraHook!.AppliedSites}, max |effect diff| / effect = {MaxDiff(cpuDelta, gpuDelta) / effect:F4}");
+        Assert.True(effect > EffectMin);
+        AssertClose(cpuDelta, gpuDelta, "everything effect", effect, compact ? CompactEffectFrac : BfEffectFrac);
+    }
+
+    private static readonly (CudaMoeLoraHook.Mutant Mutant, string[] Kinds)[] NewSiteMutants =
+    [
+        (CudaMoeLoraHook.Mutant.SkipShared, new[] { "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj" }),
+        (CudaMoeLoraHook.Mutant.SkipSharedGateVector, new[] { "mlp.shared_expert_gate" }),
+        (CudaMoeLoraHook.Mutant.SkipRouter, new[] { "mlp.gate" }),
+        (CudaMoeLoraHook.Mutant.SkipHcDown, new[] { "attn_hyper_connection.input_mix_weight_down", "mlp_hyper_connection.input_mix_weight_down", "hyper_connection_mixer.input_mix_weight_down" }),
+        (CudaMoeLoraHook.Mutant.SkipHcUp, new[] { "attn_hyper_connection.input_mix_weight_up", "mlp_hyper_connection.input_mix_weight_up", "hyper_connection_mixer.input_mix_weight_up" }),
+        (CudaMoeLoraHook.Mutant.SkipHcInject, new[] { "attn_hyper_connection.block_inject_weight", "mlp_hyper_connection.block_inject_weight" }),
+        (CudaMoeLoraHook.Mutant.SkipHeadMixer, new[] { "hyper_connection_mixer.input_mix_weight_down", "hyper_connection_mixer.input_mix_weight_up" }),
+        (CudaMoeLoraHook.Mutant.SkipAttnHc, new[] { "attn_hyper_connection.input_mix_weight_down", "attn_hyper_connection.input_mix_weight_up", "attn_hyper_connection.block_inject_weight" }),
+        (CudaMoeLoraHook.Mutant.SkipMlpHc, new[] { "mlp_hyper_connection.input_mix_weight_down", "mlp_hyper_connection.input_mix_weight_up", "mlp_hyper_connection.block_inject_weight" }),
+        (CudaMoeLoraHook.Mutant.DropScale, new[] { "mlp.shared_expert.down_proj", "mlp.gate", "attn_hyper_connection.input_mix_weight_up", "hyper_connection_mixer.input_mix_weight_down" }),
+        (CudaMoeLoraHook.Mutant.WrongLayer, new[] { "mlp.shared_expert.up_proj", "mlp.gate", "mlp_hyper_connection.input_mix_weight_up" }),
+    ];
+
+    public static IEnumerable<object[]> NewSiteMutantsByPrecision()
+    {
+        for (int i = 0; i < NewSiteMutants.Length; i++)
+            foreach (bool compact in new[] { false, true })
+                yield return [i, compact];
+    }
+
+    /// <summary>
+    /// The CUDA hook mutants of the new sites: each one drops (or mis-scales) exactly its sites, and must break CPU parity of the adapter EFFECT on an adapter that carries them (the adapter
+    /// holds only the sites the mutant touches, so the effect compared against is theirs). Both arms: the reference arm (F32 tmp) against <see cref="MutantFrac"/>, and the COMPACT arm with the
+    /// production-default BF16 stage-1 tmp against <see cref="CompactMutantFrac"/>, above the compact parity bound <see cref="CompactEffectFrac"/> the healthy runs must meet (#2252 review).
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(NewSiteMutantsByPrecision))]
+    public void NewSiteHookMutants_BreakParity(int mutantIndex, bool compact)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var (mutant, kinds) = NewSiteMutants[mutantIndex];
+        var cpu = Cpu("base.gguf"); var gpu = Gpu(ptx, "base.gguf", precision: compact ? CudaQwen4ExpPrecision.Compact : CudaQwen4ExpPrecision.Reference);
+        if (compact) Skip.If(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP") is not null, "DOTLLM_LORA_TMP is set: the compact arm must run the production-default BF16 tmp");
+        gpu.LoraTmpBf16Override = compact ? null : false;
+        var sites = new List<Site>();
+        int k = 0;
+        foreach (var kind in kinds) sites.AddRange(NewSites(cpu.Config, seed: 60 + k++, kind, gain: kind == "mlp.gate" ? 3f : (compact ? 6f : 1f)));   // compact: the same gain as its parity test
+        var adapter = Adapter("mut-new", sites);
+        int T = 24; int[] ids = Ids.AsSpan(0, T).ToArray();
+        float[] cpuBase = CpuRun(cpu, ids, null), cpuAd = CpuRun(cpu, ids, adapter);
+        float[] gpuBase = GpuRun(gpu, ids, null);
+        float effect = MaxDiff(cpuBase, cpuAd);
+        var cpuDelta = cpuAd.Zip(cpuBase, (a, b) => a - b).ToArray();
+        float[] Delta(float[] ad) => ad.Zip(gpuBase, (a, b) => a - b).ToArray();
+        float healthy = MaxDiff(cpuDelta, Delta(GpuRun(gpu, ids, adapter)));
+        if (compact) Assert.True(gpu.StagedLoraHook!.TmpBf16Effective, "the compact arm did not run the BF16 stage-1 tmp");
+        gpu.LoraMutation = mutant;
+        float diff;
+        try { diff = MaxDiff(cpuDelta, Delta(GpuRun(gpu, ids, adapter))); }
+        finally { gpu.LoraMutation = CudaMoeLoraHook.Mutant.None; }
+        float frac = compact ? CompactMutantFrac : MutantFrac;
+        _out.WriteLine($"mutant {mutant} compact={compact} on [{string.Join(", ", kinds)}]: effect {effect:E3}; |effect diff| healthy {healthy:E3} ({healthy / effect:F4}), mutant {diff:E3} ({diff / effect:F4}); bar {frac:F2}");
+        Assert.True(effect > EffectMin, $"mutant {mutant}: the adapter barely moves the CPU logits ({effect:E3})");
+        if (compact) Assert.True(healthy <= CompactEffectFrac * effect + AbsTol, $"healthy compact run is outside its own parity bound: {healthy:E3} vs {CompactEffectFrac:P0} of {effect:E3}");
+        Assert.True(diff > frac * effect, $"mutant {mutant} survived: |effect diff| {diff:E3} <= {frac:P0} of the effect {effect:E3}");
+    }
+
+    /// <summary>The router and gated-residual shape / layer refusals match the CPU contract on CUDA, with the site named.</summary>
+    [SkippableFact]
+    public void NewSites_WrongShape_AreRefusedWithTheSite()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var gpu = Gpu(ptx, "base.gguf");
+        var cfg = gpu.Config;
+        Site S(int layer, string proj, int inDim, int outDim) => new(layer, proj, inDim, outDim, new float[outDim * Rank], new float[Rank * inDim]);
+        var (dIn, dOut) = Qwen4ExpLoraSites.Shape(cfg, "attn_hyper_connection.input_mix_weight_down")!.Value;
+        Assert.Contains("'attn_hyper_connection.input_mix_weight_down'", Assert.Throws<LoraNotSupportedException>(() =>
+            gpu.RequireAdapterAcceptable(Adapter("hc-shape", [S(0, "attn_hyper_connection.input_mix_weight_down", dIn, dOut + 1)]))).Message);
+        Assert.Contains("'mlp.gate'", Assert.Throws<LoraNotSupportedException>(() =>
+            gpu.RequireAdapterAcceptable(Adapter("router-shape", [S(1, "mlp.gate", cfg.HiddenSize, cfg.Moe!.NumExperts + 1)]))).Message);
+        Assert.Contains("model-level", Assert.Throws<LoraNotSupportedException>(() =>
+            gpu.RequireAdapterAcceptable(Adapter("head-layer", [S(0, "hyper_connection_mixer.input_mix_weight_up", dOut, dIn)]))).Message);
     }
 
     /// <summary>Hook mutants (skip non-expert sites, wrong layer, dropped scale, skip everything) must each break CPU parity.</summary>
