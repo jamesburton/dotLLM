@@ -428,7 +428,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
 
         var state = new VulkanQwen3HybridDenseForwardState(device, config, gdn, initialSeqLen: 1);
         var gdnCache = new VulkanGdnStateCache(device, gdn, gdnOrdinal);
-        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim);
+        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim, config.Architecture);
         // #1226: Q8_1 activation scratch for the int8-coopmat prefill GEMMs (RDNA3/3.5 only).
         state.Cm1ScratchEnabled = kernels.QuantizeQ8_1RowsCm1 is not null || kernels.QuantizeQ8_1RowsMmq is not null;   // #1226 / #1149 share the Q8_1 rows scratch
         // Issue #1101: --rope-scaling yarn. Every RoPE call site goes through kernels.RecordRopeNeoX, which uses this when attached.
