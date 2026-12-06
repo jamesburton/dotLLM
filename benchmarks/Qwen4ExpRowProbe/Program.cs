@@ -382,6 +382,10 @@ void Exec(string line, StringBuilder o)
             o.AppendLine($"abfwd rows={rows} ctx={ctx} {a[4]}: A={a[5]} min {ta[0]:F1} med {ta[ta.Count / 2]:F1} | B={a[6]} min {tb[0]:F1} med {tb[tb.Count / 2]:F1} ms");
             break;
         }
+        case "sleep":   // sleep <seconds> : idle gap between blocks (the box throttles under minutes of sustained GPU load)
+            Thread.Sleep(int.Parse(a[1]) * 1000);
+            o.AppendLine($"slept {a[1]} s");
+            break;
         case "decab":
         case "decstage":
         {

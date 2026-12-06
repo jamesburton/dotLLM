@@ -242,6 +242,13 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
         _qc = qc;
     }
 
+    /// <summary>Length of the virtual key list of the query at absolute position <paramref name="pos"/> (selected or all blocks, plus the tail).</summary>
+    private int MaxKeysFor(int pos)
+    {
+        int nb = (pos + 1) / _blockSize;
+        return Math.Min(nb, _budgetBlocks) * _blockSize + (pos + 1 - nb * _blockSize);
+    }
+
     private int MaxSplitsFor(int queries) => Math.Clamp((256 + queries * _attnHeads - 1) / (queries * _attnHeads), 1, 16);
 
     /// <summary>
@@ -332,7 +339,7 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
                 _core.Q4Stage("ar_ix_select");
             }
             int splits = _k.UsesGqaGather(kvStorage, n, _attnHeads, _kvHeads, _headDim)
-                ? (SplitsOverride > 0 ? Math.Min(SplitsOverride, Qwen4ExpQsaKernels.GqaMaxSplits) : Qwen4ExpQsaKernels.GqaSplitsFor(n, _kvHeads))
+                ? (SplitsOverride > 0 ? Math.Min(SplitsOverride, Qwen4ExpQsaKernels.GqaMaxSplits) : Qwen4ExpQsaKernels.GqaSplitsFor(n, _kvHeads, MaxKeysFor(first + q0 + n - 1)))
                 : SplitsFor(n);
             _k.RecordAttention(cmd, st.Q, kSrc, vSrc, _sel!, _partOut!, _partMs!, st.AttnOutput, q0, n, first, _attnHeads, _kvHeads,
                 _headDim, _blockSize, _budgetBlocks, splits, kvStorage, _core.Q4StageProfiling ? _core.Q4Stage : null);

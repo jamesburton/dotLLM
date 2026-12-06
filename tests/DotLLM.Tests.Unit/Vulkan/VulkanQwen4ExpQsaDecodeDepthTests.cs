@@ -186,4 +186,57 @@ public sealed class VulkanQwen4ExpQsaDecodeDepthTests
         Assert.Equal(want, Select(true));
         _out.WriteLine($"{kind} nb={nb} budget={budget}: v1 == v2 == oracle (exact set, ascending)");
     }
+
+    [SkippableTheory]
+    [InlineData(4, 128, 2048, 1)]     // Qwen4-35B decode at depth 8K
+    [InlineData(4, 128, 4097, 3)]     // depth 16K, ragged last tile, MTP verify rows
+    [InlineData(4, 128, 600, 2)]      // just above the budget
+    [InlineData(3, 64, 1000, 2)]      // narrower key (unused lane slots)
+    public void ScoreV2_MatchesV1(int heads, int dim, int nb, int Q)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var device = VulkanDevice.Create();
+        using var k = Qwen4ExpQsaKernels.Create(device, spvDir);
+        const int Block = 4, Budget = 512;
+        var rng = new Random(nb + Q);
+        int nbCap = nb + 5, firstPos = nb * Block - Q;   // the last query sees nb complete blocks
+        var iq = Rand(rng, (long)Q * heads * dim, 1f);
+        var pooled = Rand(rng, (long)nbCap * dim, 1f);
+        using var bIq = device.AllocateDeviceLocal(iq.Length * 4L);
+        using var bPooled = device.AllocateDeviceLocal(pooled.Length * 4L);
+        using var bScores = device.AllocateDeviceLocal((long)Q * nbCap * 4);
+        device.Upload(iq, bIq);
+        device.Upload(pooled, bPooled);
+        float[] Score(bool v2)
+        {
+            bool saved = Qwen4ExpQsaKernels.ScoreV2;
+            Qwen4ExpQsaKernels.ScoreV2 = v2;
+            try
+            {
+                device.Upload(new float[Q * nbCap], bScores);
+                Run(device, cmd => k.RecordScore(cmd, bIq, bPooled, bScores, 0, Q, firstPos, heads, dim, Block, Math.Min(Budget, nb - 1), nbCap, nb));
+                var r = new float[Q * nbCap];
+                device.Download(bScores, r);
+                return r;
+            }
+            finally { Qwen4ExpQsaKernels.ScoreV2 = saved; }
+        }
+        var a = Score(false); var b = Score(true);
+        int same = 0, total = 0; double worst = 0;
+        for (int q = 0; q < Q; q++)
+        {
+            int nbq = (firstPos + q + 1) / Block;
+            for (int i = 0; i < nbq; i++)
+            {
+                float x = a[q * nbCap + i], y = b[q * nbCap + i];
+                total++;
+                if (BitConverter.SingleToInt32Bits(x) == BitConverter.SingleToInt32Bits(y)) same++;
+                worst = Math.Max(worst, Math.Abs(x - y) / Math.Max(Math.Abs(x), 1e-6));
+            }
+        }
+        _out.WriteLine($"heads {heads} dim {dim} nb {nb} rows {Q}: {same}/{total} scores bit-identical, worst relative diff {worst:E2}");
+        Assert.True(total > 0 && a.Any(v => v > 0), "control: no scores were written");
+        // Same per-lane products in the same order: measured bit-identical on gfx1151, so selection cannot move.
+        Assert.True(same == total, $"score v2 is not bit-identical to v1: {total - same} of {total} differ, worst relative {worst:E2}");
+    }
 }
