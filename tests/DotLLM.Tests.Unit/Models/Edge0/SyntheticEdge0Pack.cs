@@ -18,11 +18,15 @@ internal sealed class SyntheticEdge0Pack : IDisposable
     public int[] Labels { get; }
     public float[][] Scales { get; }
     public bool Q4Latent { get; }
+    /// <summary>Layers of this instance (the const is the default).</summary>
+    public int LayerCount { get; }
 
     /// <param name="colscaleHeader">Whether the manifest header names the column scale; defaults to <paramref name="withScales"/> (a real pack names it exactly when it ships scales/).</param>
-    public SyntheticEdge0Pack(int seed = 7, bool withScales = true, bool q4Latent = false, bool skewedLabels = true, bool? colscaleHeader = null)
+    public SyntheticEdge0Pack(int seed = 7, bool withScales = true, bool q4Latent = false, bool skewedLabels = true, bool? colscaleHeader = null, int? layerCount = null, float dScale = 1f)
     {
         Q4Latent = q4Latent;
+        int layers = layerCount ?? Layers;   // every loop below sizes itself from the instance
+        LayerCount = layers;
         Dir = Path.Combine(Path.GetTempPath(), "dotllm-edge0-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Dir);
         var rng = new Random(seed);
@@ -37,27 +41,27 @@ internal sealed class SyntheticEdge0Pack : IDisposable
                 ? "# strata native experts v6: latent A-only, Q3_K gu + shared colscale (synthetic)"
                 : "# strata native experts v6: latent A-only, Q3_K gu (synthetic, unscaled)",
         };
-        for (int l = 0; l < Layers; l++)
+        for (int l = 0; l < layers; l++)
             manifest.Add(string.Create(CultureInfo.InvariantCulture, $"{l} 11 20 {(long)l * Experts * record} {record}"));
         File.WriteAllLines(Path.Combine(Dir, "native_experts.txt"), manifest);
 
         // experts.bin: gate | up | down per record, valid fp16 scales, random payload
         using (var f = File.Create(Path.Combine(Dir, "experts.bin")))
         {
-            for (int l = 0; l < Layers; l++)
+            for (int l = 0; l < layers; l++)
                 for (int e = 0; e < Experts; e++)
                 {
                     var rec = new byte[record];
                     long o = 0;
                     for (int part = 0; part < 2; part++)       // gate, up: Ff rows of Q3_K
-                        for (int r = 0; r < Ff; r++, o += guRow) FillQ3K(rec, o, Latent / 256, rng);
-                    for (int r = 0; r < Latent; r++, o += dnRow) FillIq4Nl(rec, o, Ff / 32, rng);
+                        for (int r = 0; r < Ff; r++, o += guRow) FillQ3K(rec, o, Latent / 256, rng, dScale);
+                    for (int r = 0; r < Latent; r++, o += dnRow) FillIq4Nl(rec, o, Ff / 32, rng, dScale);
                     f.Write(rec);
                 }
         }
 
         // labels.bin: int32 [layers][experts]; skewed so one group is empty-ish and the groups are uneven
-        Labels = new int[Layers * Experts];
+        Labels = new int[layers * Experts];
         for (int i = 0; i < Labels.Length; i++)
             Labels[i] = skewedLabels ? (rng.Next(10) < 6 ? 0 : 1 + rng.Next(Groups - 1)) : i % Groups;
         var lb = new byte[Labels.Length * 4];
@@ -65,11 +69,11 @@ internal sealed class SyntheticEdge0Pack : IDisposable
         File.WriteAllBytes(Path.Combine(Dir, "labels.bin"), lb);
 
         // scales/lN.f32: s in [0.4, 2.5] (inverse differs materially from s and from 1)
-        Scales = new float[Layers][];
+        Scales = new float[layers][];
         if (withScales)
         {
             Directory.CreateDirectory(Path.Combine(Dir, "scales"));
-            for (int l = 0; l < Layers; l++)
+            for (int l = 0; l < layers; l++)
             {
                 Scales[l] = new float[Latent];
                 for (int i = 0; i < Latent; i++) Scales[l][i] = 0.4f + 2.1f * (float)rng.NextDouble();
@@ -84,13 +88,13 @@ internal sealed class SyntheticEdge0Pack : IDisposable
         long dRow = Dequantize.RowByteSize(Hidden, lt), uRow = Dequantize.RowByteSize(Latent, lt);
         using (var f = File.Create(Path.Combine(Dir, q4Latent ? "latent_dense_q4.bin" : "latent_dense_q8.bin")))
         {
-            for (int l = 0; l < Layers; l++)
+            for (int l = 0; l < layers; l++)
             {
                 var d = new byte[Groups * Latent * dRow];
-                for (long r = 0; r < (long)Groups * Latent; r++) FillLegacy(d, r * dRow, Hidden / 32, q4Latent, rng);
+                for (long r = 0; r < (long)Groups * Latent; r++) FillLegacy(d, r * dRow, Hidden / 32, q4Latent, rng, dScale);
                 f.Write(d);
                 var u = new byte[Groups * Hidden * uRow];
-                for (long r = 0; r < (long)Groups * Hidden; r++) FillLegacy(u, r * uRow, Latent / 32, q4Latent, rng);
+                for (long r = 0; r < (long)Groups * Hidden; r++) FillLegacy(u, r * uRow, Latent / 32, q4Latent, rng, dScale);
                 f.Write(u);
             }
         }
@@ -98,33 +102,33 @@ internal sealed class SyntheticEdge0Pack : IDisposable
 
     private static void PutHalf(byte[] b, long at, float v) => BinaryPrimitives.WriteHalfLittleEndian(b.AsSpan((int)at), (Half)v);
 
-    private static void FillQ3K(byte[] b, long at, int blocks, Random rng)
+    private static void FillQ3K(byte[] b, long at, int blocks, Random rng, float dScale = 1f)
     {
         for (int i = 0; i < blocks; i++)
         {
             long o = at + i * 110L;
             rng.NextBytes(b.AsSpan((int)o, 108));
-            PutHalf(b, o + 108, 0.004f + 0.004f * (float)rng.NextDouble());   // d at the end of block_q3_K
+            PutHalf(b, o + 108, dScale * (0.004f + 0.004f * (float)rng.NextDouble()));   // d at the end of block_q3_K
         }
     }
 
-    private static void FillIq4Nl(byte[] b, long at, int blocks, Random rng)
+    private static void FillIq4Nl(byte[] b, long at, int blocks, Random rng, float dScale = 1f)
     {
         for (int i = 0; i < blocks; i++)
         {
             long o = at + i * 18L;
-            PutHalf(b, o, 0.01f + 0.01f * (float)rng.NextDouble());           // d first
+            PutHalf(b, o, dScale * (0.01f + 0.01f * (float)rng.NextDouble()));           // d first
             rng.NextBytes(b.AsSpan((int)o + 2, 16));
         }
     }
 
-    private static void FillLegacy(byte[] b, long at, int blocks, bool q4, Random rng)
+    private static void FillLegacy(byte[] b, long at, int blocks, bool q4, Random rng, float dScale = 1f)
     {
         int bytes = q4 ? 18 : 34;
         for (int i = 0; i < blocks; i++)
         {
             long o = at + i * (long)bytes;
-            PutHalf(b, o, 0.01f + 0.02f * (float)rng.NextDouble());
+            PutHalf(b, o, dScale * (0.01f + 0.02f * (float)rng.NextDouble()));
             if (q4) rng.NextBytes(b.AsSpan((int)o + 2, 16));
             else for (int j = 0; j < 32; j++) b[o + 2 + j] = (byte)(sbyte)rng.Next(-40, 41);
         }

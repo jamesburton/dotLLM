@@ -55,7 +55,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// Device bytes of the trunk with every expert resident: the file's tensors of the <paramref name="config"/> layers and the globals, without the
     /// n-gram table (host) and the MTP block; the shared expert stays in its file quantization (#2184), the router is F32.
     /// </summary>
-    internal static long EstimateDeviceWeightBytes(GgufFile gguf, ModelConfig config)
+    internal static long EstimateDeviceWeightBytes(GgufFile gguf, ModelConfig config, bool routerOnHost = false)
     {
         long total = 0;
         foreach (var t in gguf.Tensors)
@@ -68,6 +68,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
                 if (dot < 0 || !int.TryParse(n.AsSpan(4, dot - 4), out int layer) || layer >= config.NumLayers) continue;
                 if (n.Contains("ffn_gate_inp.", StringComparison.Ordinal))
                 {
+                    if (routerOnHost) continue;   // #2183: the Edge0 BF16 router is read in place on the host, never uploaded
                     total += t.Shape.ElementCount * sizeof(float);   // the router is F32 on the device
                     continue;
                 }

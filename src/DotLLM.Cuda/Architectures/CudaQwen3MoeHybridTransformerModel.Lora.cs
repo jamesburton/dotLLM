@@ -30,6 +30,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 by default, <c>f32</c> opts out; as the Qwen3.5 hybrid).</summary>
     internal bool? LoraTmpBf16Override { get; set; }
 
+    /// <summary>Test seam (#2228): stage-1 tmp storage including q8_0 (wins over <see cref="LoraTmpBf16Override"/> and the env); null = unchanged.</summary>
+    internal CudaMoeLoraHook.TmpStorage? LoraTmpStorageOverride { get; set; }
+
     /// <summary>The staged hook of the last adapter, for tests (mutants, applied-site counts); null before the first adapter forward.</summary>
     internal CudaMoeLoraHook? StagedLoraHook => _moeLoraStaged;
 
@@ -54,10 +57,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         {
             _moeLoraStaged?.Dispose();
             _moeLoraStaged = null;
-            _moeLoraStaged = new CudaMoeLoraHook(adapter, MoeNumExperts());
+            _moeLoraStaged = new CudaMoeLoraHook(adapter, MoeNumExperts(), allowQ8Tmp: _q4 is not null);   // #2228: q8_0 stage-1 tmp is Qwen4-Exp only; other hosts ignore DOTLLM_LORA_TMP=q8_0 with a one-time warning
         }
-        // #2168: the Qwen4-Exp host defaults the stage-1 tmp to BF16 (owner decision 2026-12-03; DOTLLM_LORA_TMP=f32 opts out, any value in the env wins).
-        _moeLoraStaged.TmpBf16Override = LoraTmpBf16Override ?? (_q4 is not null && Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP") is null ? true : null);
+        // #2168: the stage-1 tmp defaults to BF16 (owner decision 2026-12-03; DOTLLM_LORA_TMP=f32 opts out), resolved once by the hook at staging (no per-forward environment read).
+        _moeLoraStaged.TmpBf16Override = LoraTmpBf16Override;
+        _moeLoraStaged.TmpStorageOverride = LoraTmpStorageOverride;
         _moeLora = _moeLoraStaged;
         try { return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly); }
         finally { _moeLora = null; }
@@ -83,6 +87,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaQwen3MoeHybridTransformerModel));   // #2171
         if (_q4 is not null) Qwen4ExpLoraContext.Validate(adapter, Config);   // #2168: the CPU model's site contract (no shared expert / router / indexer / HC sites)
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(CudaQwen3MoeHybridTransformerModel));
+        if (_edge0 is not null) RequireNoEdge0MoeSites(adapter);   // #2183 / #2260: routed-expert and router sites have no hook on an Edge0 layer
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(CudaQwen3MoeHybridTransformerModel), _layers.Length, Config.HiddenSize,
             layer => (_layers[layer].Moe.NumExperts, _layers[layer].Moe.IntermediateSize), NonExpertSiteShape);
         _validatedAdapter = adapter;

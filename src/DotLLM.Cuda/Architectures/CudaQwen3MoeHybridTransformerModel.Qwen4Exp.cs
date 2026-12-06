@@ -23,8 +23,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     private Qwen4ExpDevice? _q4;
 
     /// <inheritdoc/>
-    public string? MtpHeadUnavailableReason => _q4 is null ? null
-        : "the CUDA Qwen4Exp host has no MTP head yet (#2185); run on the CPU or Vulkan backend for MTP speculation";
+    /// <remarks>Only a stale PTX directory (no MTP kernels, #2185) makes a qwen4exp trunk refuse a head by name; otherwise it attaches one (<see cref="AttachMtpHead(string)"/>).</remarks>
+    public string? MtpHeadUnavailableReason => _edge0 is not null ? Edge0MtpRefusal
+        : _q4 is null || _kernels.HasQwen4ExpMtp ? null
+        : "qwen4exp.ptx in this build has no MTP head kernels (#2185); rebuild native/ptx with native/build.ps1, or run with --no-mtp";
 
     /// <summary>Rows per internal chunk of a forward (bounds the 4-stream scratch: 2 x rows x streams x hidden x 4 B). <c>DOTLLM_Q4E_CUDA_CHUNK</c> overrides.</summary>
     private static readonly int s_q4ChunkRows = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_Q4E_CUDA_CHUNK"), out int c) && c > 0 ? c : 512;
@@ -102,7 +104,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// </summary>
     internal static CudaQwen3MoeHybridTransformerModel LoadQwen4ExpFromGguf(
         GgufFile gguf, ModelConfig config, CudaQwen4ExpPrecision precision, int deviceId = 0, string? ptxDir = null,
-        MoeOffloadOptions? moeOffload = null)
+        MoeOffloadOptions? moeOffload = null, DotLLM.Models.Edge0.Edge0Pack? edge0Pack = null, GgufFile? edge0Ple = null)
     {
         ArgumentNullException.ThrowIfNull(gguf);
         ArgumentNullException.ThrowIfNull(config);
@@ -119,13 +121,30 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         if (q4.IndexerBlockSize <= 1 || q4.IndexerTopK % q4.IndexerBlockSize != 0)
             throw new InvalidDataException($"Qwen4Exp indexer geometry is invalid (block {q4.IndexerBlockSize}, budget {q4.IndexerTopK}).");
 
-        var model = LoadFromGgufCore(gguf, config, deviceId, ptxDir, qwen4Exp: true, moeOffload);   // #2184: null = every expert resident
+        if (edge0Pack is not null)
+        {
+            // #2183: the same contract checks as the CPU LoadEdge0, before any device resource exists.
+            if (edge0Ple is null || q4.Ple is null)
+                throw new ArgumentException("An Edge0 model needs the opened FP8 n-gram file and a configuration with a PLE module.", nameof(edge0Ple));
+            var moeCfg = config.Moe ?? throw new InvalidDataException("Edge0 skeleton has no MoE configuration.");
+            if (edge0Pack.Layers != config.NumLayers || edge0Pack.Experts != moeCfg.NumExperts || edge0Pack.Hidden != config.HiddenSize || edge0Pack.ExpertFf != moeCfg.MoeIntermediateSize)
+                throw new InvalidDataException(
+                    $"Edge0 pack ({edge0Pack.Layers} layers, {edge0Pack.Experts} experts, hidden {edge0Pack.Hidden}, ff {edge0Pack.ExpertFf}) does not match the skeleton " +
+                    $"({config.NumLayers} layers, {moeCfg.NumExperts} experts, hidden {config.HiddenSize}, ff {moeCfg.MoeIntermediateSize}).");
+            if (edge0Pack.LatentDenseType != QuantizationType.Q8_0)
+                throw new NotSupportedException($"Edge0 CUDA: D / U are {edge0Pack.LatentDenseType}; only the Q8_0 latent file is supported (DOTLLM_EDGE0_LATENT=q4 packs run on the CPU).");
+            var problems = Qwen4ExpTensors.FindProblems(gguf.TensorsByName, config, includeTrunk: true, includeMtp: false, skeleton: true);
+            if (problems.Count > 0)
+                throw new InvalidDataException("Edge0 skeleton tensor table does not match the qwen4exp contract: " + string.Join("; ", problems.Take(8)) + (problems.Count > 8 ? $"; (+{problems.Count - 8} more)" : ""));
+        }
+
+        var model = LoadFromGgufCore(gguf, config, deviceId, ptxDir, qwen4Exp: true, moeOffload, edge0Pack, edge0Ple);   // #2184: null = every expert resident
         try
         {
             if (!model._kernels.HasQwen4Exp)
                 throw new NotSupportedException("Qwen4Exp CUDA: qwen4exp.ptx is missing from the PTX directory (stale build); rebuild native/ptx with native/build.ps1.");
             model._context.MakeCurrent();
-            model._q4 = BuildQwen4ExpDevice(gguf, config, q4, precision, model._moeHostLeg?.Pool);
+            model._q4 = BuildQwen4ExpDevice(gguf, config, q4, precision, model._moeHostLeg?.Pool ?? model._edge0?.Pool, model._edge0?.Ple);
             return model;
         }
         catch
@@ -136,7 +155,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     }
 
     private static Qwen4ExpDevice BuildQwen4ExpDevice(GgufFile gguf, ModelConfig config, Qwen4ExpConfig q4, CudaQwen4ExpPrecision precision,
-        DotLLM.Cpu.Threading.ComputeThreadPool? sharedPool = null)
+        DotLLM.Cpu.Threading.ComputeThreadPool? sharedPool = null, GgufFile? pleFile = null)
     {
         var dataBase = new GgufDataBase(gguf);
         var tensors = gguf.TensorsByName;
@@ -216,12 +235,22 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 if (q4.Ple is { } pleCfg && pleCfg.Layers.Contains(il))
                 {
                     int module = pleCfg.Layers.ToList().IndexOf(il);
-                    var tdesc = tensors[Qwen4ExpTensors.PerLayerTokenEmbd];
-                    nint tablePtr = dataBase.Of(tdesc);    // host mapping: the table never enters device memory
+                    // Stock file: the table is a tensor of the GGUF (host mapping; it never enters device memory). Edge0 (#2183): the FP8 file, I8 bytes with one table-wide scale, read in place.
+                    nint tablePtr; QuantizationType tableQt; long tableRows; float tableScale = 0f;
+                    if (pleFile is not null)
+                    {
+                        (tablePtr, tableRows, tableScale) = DotLLM.Models.Gguf.Fp8PleTable.Open(pleFile, pleCfg.RowDim);
+                        tableQt = QuantizationType.I8;
+                    }
+                    else
+                    {
+                        var tdesc = tensors[Qwen4ExpTensors.PerLayerTokenEmbd];
+                        tablePtr = dataBase.Of(tdesc); tableQt = tdesc.QuantizationType; tableRows = tdesc.Shape[1];
+                    }
                     var convRaw = F32(b + "ple_conv1d.weight", (long)pleCfg.ConvKernel * hcDim);
                     var keyD = tensors[b + "ple_key.weight"]; var valD = tensors[b + "ple_value.weight"];
                     ple[il] = new Qwen4ExpPleBranch(
-                        tablePtr, tdesc.QuantizationType, tdesc.Shape[1], pleCfg.RowDim,
+                        tablePtr, tableQt, tableRows, pleCfg.RowDim,
                         pleCfg.NgramSize, pleCfg.HeadsPerNgram, pleCfg.EosTokenId, pleCfg.ConvKernel,
                         pleCfg.MultipliersOf(module).Select(v => unchecked((long)v)).ToArray(),
                         pleCfg.HeadOffsetsOf(module).Select(v => checked((long)v)).ToArray(),
@@ -231,7 +260,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                         Qwen4ExpPle.TransposeConvWeight(convRaw, hcDim, pleCfg.ConvKernel),
                         Qwen4ExpTransformerModel.HostProjection(dataBase.Of(keyD), keyD.QuantizationType, keyD.Shape[0], keyD.Shape[1], plePool),
                         Qwen4ExpTransformerModel.HostProjection(dataBase.Of(valD), valD.QuantizationType, valD.Shape[0], valD.Shape[1], plePool),
-                        tableOptions: null, tableScale: 0f);
+                        tableOptions: null, tableScale: tableScale);
                     pleState[il] = ple[il]!.CreateState();
                 }
             }
@@ -354,6 +383,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         int chunk = Math.Min(T, Math.Max(1, Q4ChunkRows));
         Q4EnsureChunkScratch(chunk);
         _state.EnsureCapacity(chunk);
+        // #2185: a forward that carries an MTP state absorbs every chunk into the head as it goes (the chunk's residual rows are overwritten by the next chunk).
+        var mtp = _fwdMtp;
+        int capFirst = 0;
+        if (mtp is not null)
+        {
+            mtp.BeginAbsorb(positions[0], T);
+            capFirst = T - Math.Min(T, CudaQwen4ExpMtpState.CaptureRows);
+            mtp.CapturedFirst = capFirst;
+            mtp.CapturedTotal = T;
+        }
         int vocab = Config.VocabSize;
         int totalRows = lastTokenLogitsOnly ? 1 : T;
         var result = UnmanagedTensor.Allocate(new TensorShape(totalRows, vocab), DType.Float32, deviceId);
@@ -366,6 +405,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 int headRows = lastTokenLogitsOnly ? (lastChunk ? 1 : 0) : tc;
                 int resultRow = lastTokenLogitsOnly ? 0 : c0;
                 ForwardQwen4ExpChunk(tokenIds.Slice(c0, tc), positions.Slice(c0, tc), kvCache, tc, headRows, result, resultRow);
+                if (mtp is not null) AbsorbMtpChunk(mtp, tokenIds.Slice(c0, tc), positions[0], c0, tc, capFirst);
+            }
+            if (mtp is not null)
+            {
+                mtp.SetCovered(positions[0] + T);
+                mtp.SeedFromCapturedRow(T - 1);   // the next draft step pairs the last token with the batch's last residual row (the decoder re-seeds after a verify)
             }
             _stream.Synchronize();
         }
@@ -414,7 +459,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             Q4Stage("gr_read");
             if (lw.Moe.SharedGateDevice is { Length: > 0 })
                 CudaDriverApi.cuMemcpyDtoDAsync_v2(_state.GateScratch, _state.NormOutput, (nuint)((long)tc * H * sizeof(float)), streamH).ThrowOnError();
-            ForwardMoeBody(lw, tc, H);
+            ForwardMoeBody(lw, il, tc, H);
             Q4Stage(IsCpuMoeLayer(lw) ? "moe_cpu_leg" : "moe");
             _kernels.LaunchQ4eWrite(reference, q4.Residual, _state.NormOutput, q4.Gains, tc, S, H, streamH);
             Q4Stage("gr_write");
@@ -487,11 +532,24 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         long n = (long)tc * q4.Streams * Config.HiddenSize;
         if (!q4.Reference)
         {
-            // Compact: the BF16 residual goes to the host as is and is widened / narrowed there with exactly the device conversions (BF16 -> F32 is exact,
-            // F32 -> BF16 rounds to nearest even), so no F32 device staging is needed.
+            // Compact: the BF16 residual goes to the host as is. Default (f32) widens / narrows there with exactly the device conversions (BF16 -> F32 is exact, F32 -> BF16 rounds
+            // to nearest even), so no F32 device staging is needed. DOTLLM_CUDA_Q4E_PLE_STAGE=bf16 (#2228) skips the F32 host copy too: the branch reads the BF16 bits and rounds once
+            // after its F32 adds (Qwen4ExpPleBranch.ApplyBf16), staging 2 bytes per element instead of 6. Proven: the branch's output is bit-identical to the f32 path per op (unit tests on the branch, same inputs).
+            // NOT proven: end-to-end greedy text on the real model. The f32-vs-bf16 greedy text differed there, but that run is confounded by #2270 (the CPU expert leg's timing-chosen GPU/CPU split makes logits
+            // non-deterministic run to run) and had no same-arm control, so it neither confirms nor refutes the per-op identity at model level.
             _stream.Synchronize();
-            if (q4.PleHost is null || q4.PleHost.Length < n) q4.PleHost = new float[n];
             if (q4.PleHostBf16 is null || q4.PleHostBf16.Length < n) q4.PleHostBf16 = new ushort[n];
+            if (PleStageBf16)
+            {
+                fixed (ushort* bp = q4.PleHostBf16)
+                {
+                    CudaDriverApi.cuMemcpyDtoH_v2((nint)bp, q4.Residual, (nuint)(n * sizeof(ushort))).ThrowOnError();
+                    ple.ApplyBf16(tokens, q4.PleState[layer]!, new Span<ushort>(bp, checked((int)n)));
+                    CudaDriverApi.cuMemcpyHtoD_v2(q4.Residual, (nint)bp, (nuint)(n * sizeof(ushort))).ThrowOnError();
+                }
+                return;
+            }
+            if (q4.PleHost is null || q4.PleHost.Length < n) q4.PleHost = new float[n];
             fixed (ushort* bp = q4.PleHostBf16)
             fixed (float* hp = q4.PleHost)
             {
@@ -514,6 +572,21 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         }
         _kernels.LaunchQ4eResidualFromF32(q4.Reference, q4.Xn, q4.Residual, n, streamH);
     }
+
+    /// <summary>Test seam (#2228): host staging of the n-gram layer's residual, true = BF16 bits, false = F32; null follows <c>DOTLLM_CUDA_Q4E_PLE_STAGE</c> (<c>f32</c> by default).</summary>
+    internal bool? PleStageBf16Override { get; set; }
+
+    /// <summary>Host bytes currently held for the n-gram layer's residual staging (F32 copy + BF16 bounce, or BF16 alone); for the #2228 byte accounting.</summary>
+    internal long PleStagingBytes => (_q4?.PleHost?.Length ?? 0) * 4L + (_q4?.PleHostBf16?.Length ?? 0) * 2L;
+
+    private static bool? s_pleStageBf16Env;
+
+    private bool PleStageBf16 => PleStageBf16Override ?? (s_pleStageBf16Env ??= ParsePleStageEnv(Environment.GetEnvironmentVariable("DOTLLM_CUDA_Q4E_PLE_STAGE")));
+
+    /// <summary>Unset or <c>f32</c> = F32 host staging (default until decided), <c>bf16</c> = BF16 staging; any other value is an error rather than a silent default.</summary>
+    internal static bool ParsePleStageEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? false
+        : v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
+        : throw new ArgumentException($"DOTLLM_CUDA_Q4E_PLE_STAGE='{v}' is not one of f32, bf16.");
 
     /// <summary>F32 -> BF16 round to nearest even, as <c>__float2bfloat16_rn</c> (NaN -> the canonical quiet NaN 0x7FFF).</summary>
     internal static ushort Q4Bf16RoundNearestEven(float f)
