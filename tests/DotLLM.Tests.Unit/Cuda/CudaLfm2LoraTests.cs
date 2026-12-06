@@ -196,6 +196,27 @@ public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDispos
         return a.Zip(b, (x, y) => x - y).ToArray();
     }
 
+    /// <summary>#2228: <c>DOTLLM_LORA_TMP=q8_0</c> is Qwen4-Exp only; on LFM2-MoE it is ignored (BF16, one-time warning): no throw, no q8_0, same logits as the default.</summary>
+    [SkippableFact]
+    public void Env_Q8_0_IsIgnored_OnLfm2Moe()
+    {
+        var (model, kv, gguf) = Load("base.gguf");
+        model.LoraTmpBf16Override = null;   // follow the environment (Load pins F32 for the merged oracle)
+        var cpu = LoadCpu(gguf);
+        var ad = SafeMoeAdapter(cpu, 6f, true, ["gate_proj", "up_proj", "down_proj"], [0, 1, 2, 3]);
+        float[] defaultRun = CudaEffect(model, kv, ad);
+        var ad2 = SafeMoeAdapter(cpu, 6f, true, ["gate_proj", "up_proj", "down_proj"], [0, 1, 2, 3]);   // a new adapter object: a new hook, which reads the environment
+        float[] q8Run;
+        using (new LoraTmpEnvScope("q8_0")) q8Run = CudaEffect(model, kv, ad2);
+        var hook = model.StagedLoraHook!;
+        Assert.False(hook.AllowQ8Tmp);
+        Assert.Equal(CudaMoeLoraHook.TmpStorage.Bf16, hook.StorageEffective);
+        Assert.True(hook.AppliedSites > 0);
+        Assert.Equal(1, CudaMoeLoraHook.Q8IgnoredWarnings);
+        Assert.True(q8Run.All(float.IsFinite));
+        Assert.Equal(defaultRun, q8Run);
+    }
+
     [SkippableTheory]
     [MemberData(nameof(MoeSiteClasses))]
     public void RouterAndRoutedExperts_EffectMatchesTheCpuModel(string label, bool router, string[] kinds, int[] experts)

@@ -283,7 +283,7 @@ public static class DeviceModelLoader
     /// <param name="moeOffload">Offload options, or null for the defaults plus environment.</param>
     /// <returns>True when expert offload can apply.</returns>
     public static bool ExpertOffloadPossible(ModelConfig? config, MoeOffloadOptions? moeOffload)
-        => config?.Architecture is Architecture.NemotronHMoe or Architecture.Qwen3MoeHybrid or Architecture.Qwen4Exp
+        => config?.Architecture is Architecture.NemotronHMoe or Architecture.Qwen3MoeHybrid or Architecture.Qwen4Exp   // Qwen4Exp: CUDA CPU-expert leg (#2184), so a 12 GB card is not refused up front; Qwen3MoeHybrid: #2261
            && (moeOffload ?? MoeOffloadOptions.WithEnvironmentFallback(null)).Mode != MoeOffloadMode.Off;
 
     /// <summary>Same, with the device inventory and the per-device loader injected (testable without hardware).</summary>
