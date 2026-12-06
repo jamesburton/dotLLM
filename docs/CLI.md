@@ -505,7 +505,7 @@ Option groups: sampling (`--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-*`
 | `--rope-scaling` `<text>` | unset |  | RoPE scaling override: 'none', 'linear', 'yarn', 'ntk', 'dynamic'. Overrides the GGUF-derived value. |
 | `--schema` `<text>` | unset |  | JSON Schema string or file path (prefixed with @) for json_schema response format. |
 | `--seed`, `-s` `<int>` | unset |  | Random seed for reproducible sampling. Omit for non-deterministic. |
-| `--speculative-k`, `--draft-tokens` `<int>` | 3 |  | Number of draft tokens per speculative step (K). Default 3. Also used as K for --no-mtp/MTP self-speculative decoding. |
+| `--speculative-k`, `--draft-tokens` `<int>` | unset |  | Number of draft tokens per speculative step (K). Default 3. Also used as K for --no-mtp/MTP self-speculative decoding. |
 | `--speculative-model`, `--draft-model` `<text>` | unset |  | Path or HuggingFace repo ID for a draft model. Enables speculative decoding for faster generation. Must share vocabulary with the main model. |
 | `--temp`, `-t` `<number>` | 0 |  | Sampling temperature. 0 = greedy (default). |
 | `--tensor-overlay` `<text>` | unset |  | Overlay GGUF replacing named FFN tensors (blk.L.ffn_{gate,up,down}.weight, or blk.L.ffn_{gate,up,down}.E.weight for expert E), e.g. with TERN_B64_F16 ternary experts. Unknown names, shape mismatches and a base-hash mismatch are errors. CPU backend, plain transformer / MoE-GGUF models only. |
@@ -593,7 +593,7 @@ dotllm chat Qwen/Qwen3-0.6B-GGUF --tools @tools.json --tool-choice auto
 | `--response-format` `<text>` | `text` |  | Constrain model output format: 'text' (default), 'json_object', 'json_schema', 'regex', or 'grammar'. |
 | `--schema` `<text>` | unset |  | JSON Schema string or file path (prefixed with @) for json_schema response format. |
 | `--seed` `<int>` | unset |  | Random seed for reproducible sampling. Omit for non-deterministic. |
-| `--speculative-k`, `--draft-tokens` `<int>` | 3 |  | Number of draft tokens per speculative step (K). Default 3. |
+| `--speculative-k`, `--draft-tokens` `<int>` | unset |  | Number of draft tokens per speculative step (K). Default 3. |
 | `--speculative-model`, `--draft-model` `<text>` | unset |  | Path or HuggingFace repo ID for a draft model. Enables speculative decoding for faster generation. Must share vocabulary with the main model. |
 | `--system`, `-s` `<text>` | unset |  | System prompt for the conversation. |
 | `--system-file` `<text>` | unset |  | Read the system prompt from a file instead of --system. A single trailing newline is stripped. Mutually exclusive with --system. |
@@ -715,7 +715,7 @@ Notes on interplay:
 | `--rope-freq-base` `<number>` | unset |  | RoPE base frequency (theta) override. Overrides the GGUF-derived value. |
 | `--rope-scale` `<number>` | unset |  | RoPE scaling factor override (linear/YaRN/NTK). Overrides the GGUF-derived value. |
 | `--rope-scaling` `<text>` | unset |  | RoPE scaling override: 'none', 'linear', 'yarn', 'ntk', 'dynamic'. Overrides the GGUF-derived value. |
-| `--speculative-k`, `--draft-tokens` `<int>` | 3 |  | Number of draft tokens per speculative step (K). Default 3. Also used as K for MTP. |
+| `--speculative-k`, `--draft-tokens` `<int>` | unset |  | Number of draft tokens per speculative step (K). Default 3. Also used as K for MTP. |
 | `--speculative-model`, `--draft-model` `<text>` | unset |  | Path or HuggingFace repo ID for a draft model. Enables speculative decoding for faster generation. Must share vocabulary with the main model. |
 | `--tensor-overlay` `<text>` | unset |  | Overlay GGUF replacing named FFN tensors (blk.L.ffn_{gate,up,down}.weight, or blk.L.ffn_{gate,up,down}.E.weight for expert E), e.g. with TERN_B64_F16 ternary experts. Unknown names, shape mismatches and a base-hash mismatch are errors. CPU backend, plain transformer / MoE-GGUF models only. |
 | `--ternary-adapter` `<text>` | unset |  | Ternary residual adapter (.nsadapter or adapter GGUF, docs/TERNARY_ADAPTER.md) applied to every request; CPU and Vulkan models with a residual hook (see docs/TERNARY_ADAPTER.md), any other model fails the load; repeatable to compose. |
