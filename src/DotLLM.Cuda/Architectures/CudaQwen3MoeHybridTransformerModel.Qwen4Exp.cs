@@ -24,7 +24,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
 
     /// <inheritdoc/>
     /// <remarks>Only a stale PTX directory (no MTP kernels, #2185) makes a qwen4exp trunk refuse a head by name; otherwise it attaches one (<see cref="AttachMtpHead(string)"/>).</remarks>
-    public string? MtpHeadUnavailableReason => _q4 is null || _kernels.HasQwen4ExpMtp ? null
+    public string? MtpHeadUnavailableReason => _edge0 is not null ? Edge0MtpRefusal
+        : _q4 is null || _kernels.HasQwen4ExpMtp ? null
         : "qwen4exp.ptx in this build has no MTP head kernels (#2185); rebuild native/ptx with native/build.ps1, or run with --no-mtp";
 
     /// <summary>Rows per internal chunk of a forward (bounds the 4-stream scratch: 2 x rows x streams x hidden x 4 B). <c>DOTLLM_Q4E_CUDA_CHUNK</c> overrides.</summary>
@@ -103,7 +104,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// </summary>
     internal static CudaQwen3MoeHybridTransformerModel LoadQwen4ExpFromGguf(
         GgufFile gguf, ModelConfig config, CudaQwen4ExpPrecision precision, int deviceId = 0, string? ptxDir = null,
-        MoeOffloadOptions? moeOffload = null)
+        MoeOffloadOptions? moeOffload = null, DotLLM.Models.Edge0.Edge0Pack? edge0Pack = null, GgufFile? edge0Ple = null)
     {
         ArgumentNullException.ThrowIfNull(gguf);
         ArgumentNullException.ThrowIfNull(config);
@@ -120,13 +121,30 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         if (q4.IndexerBlockSize <= 1 || q4.IndexerTopK % q4.IndexerBlockSize != 0)
             throw new InvalidDataException($"Qwen4Exp indexer geometry is invalid (block {q4.IndexerBlockSize}, budget {q4.IndexerTopK}).");
 
-        var model = LoadFromGgufCore(gguf, config, deviceId, ptxDir, qwen4Exp: true, moeOffload);   // #2184: null = every expert resident
+        if (edge0Pack is not null)
+        {
+            // #2183: the same contract checks as the CPU LoadEdge0, before any device resource exists.
+            if (edge0Ple is null || q4.Ple is null)
+                throw new ArgumentException("An Edge0 model needs the opened FP8 n-gram file and a configuration with a PLE module.", nameof(edge0Ple));
+            var moeCfg = config.Moe ?? throw new InvalidDataException("Edge0 skeleton has no MoE configuration.");
+            if (edge0Pack.Layers != config.NumLayers || edge0Pack.Experts != moeCfg.NumExperts || edge0Pack.Hidden != config.HiddenSize || edge0Pack.ExpertFf != moeCfg.MoeIntermediateSize)
+                throw new InvalidDataException(
+                    $"Edge0 pack ({edge0Pack.Layers} layers, {edge0Pack.Experts} experts, hidden {edge0Pack.Hidden}, ff {edge0Pack.ExpertFf}) does not match the skeleton " +
+                    $"({config.NumLayers} layers, {moeCfg.NumExperts} experts, hidden {config.HiddenSize}, ff {moeCfg.MoeIntermediateSize}).");
+            if (edge0Pack.LatentDenseType != QuantizationType.Q8_0)
+                throw new NotSupportedException($"Edge0 CUDA: D / U are {edge0Pack.LatentDenseType}; only the Q8_0 latent file is supported (DOTLLM_EDGE0_LATENT=q4 packs run on the CPU).");
+            var problems = Qwen4ExpTensors.FindProblems(gguf.TensorsByName, config, includeTrunk: true, includeMtp: false, skeleton: true);
+            if (problems.Count > 0)
+                throw new InvalidDataException("Edge0 skeleton tensor table does not match the qwen4exp contract: " + string.Join("; ", problems.Take(8)) + (problems.Count > 8 ? $"; (+{problems.Count - 8} more)" : ""));
+        }
+
+        var model = LoadFromGgufCore(gguf, config, deviceId, ptxDir, qwen4Exp: true, moeOffload, edge0Pack, edge0Ple);   // #2184: null = every expert resident
         try
         {
             if (!model._kernels.HasQwen4Exp)
                 throw new NotSupportedException("Qwen4Exp CUDA: qwen4exp.ptx is missing from the PTX directory (stale build); rebuild native/ptx with native/build.ps1.");
             model._context.MakeCurrent();
-            model._q4 = BuildQwen4ExpDevice(gguf, config, q4, precision, model._moeHostLeg?.Pool);
+            model._q4 = BuildQwen4ExpDevice(gguf, config, q4, precision, model._moeHostLeg?.Pool ?? model._edge0?.Pool, model._edge0?.Ple);
             return model;
         }
         catch
@@ -137,7 +155,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     }
 
     private static Qwen4ExpDevice BuildQwen4ExpDevice(GgufFile gguf, ModelConfig config, Qwen4ExpConfig q4, CudaQwen4ExpPrecision precision,
-        DotLLM.Cpu.Threading.ComputeThreadPool? sharedPool = null)
+        DotLLM.Cpu.Threading.ComputeThreadPool? sharedPool = null, GgufFile? pleFile = null)
     {
         var dataBase = new GgufDataBase(gguf);
         var tensors = gguf.TensorsByName;
@@ -217,12 +235,22 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 if (q4.Ple is { } pleCfg && pleCfg.Layers.Contains(il))
                 {
                     int module = pleCfg.Layers.ToList().IndexOf(il);
-                    var tdesc = tensors[Qwen4ExpTensors.PerLayerTokenEmbd];
-                    nint tablePtr = dataBase.Of(tdesc);    // host mapping: the table never enters device memory
+                    // Stock file: the table is a tensor of the GGUF (host mapping; it never enters device memory). Edge0 (#2183): the FP8 file, I8 bytes with one table-wide scale, read in place.
+                    nint tablePtr; QuantizationType tableQt; long tableRows; float tableScale = 0f;
+                    if (pleFile is not null)
+                    {
+                        (tablePtr, tableRows, tableScale) = DotLLM.Models.Gguf.Fp8PleTable.Open(pleFile, pleCfg.RowDim);
+                        tableQt = QuantizationType.I8;
+                    }
+                    else
+                    {
+                        var tdesc = tensors[Qwen4ExpTensors.PerLayerTokenEmbd];
+                        tablePtr = dataBase.Of(tdesc); tableQt = tdesc.QuantizationType; tableRows = tdesc.Shape[1];
+                    }
                     var convRaw = F32(b + "ple_conv1d.weight", (long)pleCfg.ConvKernel * hcDim);
                     var keyD = tensors[b + "ple_key.weight"]; var valD = tensors[b + "ple_value.weight"];
                     ple[il] = new Qwen4ExpPleBranch(
-                        tablePtr, tdesc.QuantizationType, tdesc.Shape[1], pleCfg.RowDim,
+                        tablePtr, tableQt, tableRows, pleCfg.RowDim,
                         pleCfg.NgramSize, pleCfg.HeadsPerNgram, pleCfg.EosTokenId, pleCfg.ConvKernel,
                         pleCfg.MultipliersOf(module).Select(v => unchecked((long)v)).ToArray(),
                         pleCfg.HeadOffsetsOf(module).Select(v => checked((long)v)).ToArray(),
@@ -232,7 +260,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                         Qwen4ExpPle.TransposeConvWeight(convRaw, hcDim, pleCfg.ConvKernel),
                         Qwen4ExpTransformerModel.HostProjection(dataBase.Of(keyD), keyD.QuantizationType, keyD.Shape[0], keyD.Shape[1], plePool),
                         Qwen4ExpTransformerModel.HostProjection(dataBase.Of(valD), valD.QuantizationType, valD.Shape[0], valD.Shape[1], plePool),
-                        tableOptions: null, tableScale: 0f);
+                        tableOptions: null, tableScale: tableScale);
                     pleState[il] = ple[il]!.CreateState();
                 }
             }
@@ -431,7 +459,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             Q4Stage("gr_read");
             if (lw.Moe.SharedGateDevice is { Length: > 0 })
                 CudaDriverApi.cuMemcpyDtoDAsync_v2(_state.GateScratch, _state.NormOutput, (nuint)((long)tc * H * sizeof(float)), streamH).ThrowOnError();
-            ForwardMoeBody(lw, tc, H);
+            ForwardMoeBody(lw, il, tc, H);
             Q4Stage(IsCpuMoeLayer(lw) ? "moe_cpu_leg" : "moe");
             _kernels.LaunchQ4eWrite(reference, q4.Residual, _state.NormOutput, q4.Gains, tc, S, H, streamH);
             Q4Stage("gr_write");

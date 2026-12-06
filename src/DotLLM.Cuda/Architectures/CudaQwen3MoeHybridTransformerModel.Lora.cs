@@ -83,6 +83,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaQwen3MoeHybridTransformerModel));   // #2171
         if (_q4 is not null) Qwen4ExpLoraContext.Validate(adapter, Config);   // #2168: the CPU model's site contract (no shared expert / router / indexer / HC sites)
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(CudaQwen3MoeHybridTransformerModel));
+        if (_edge0 is not null) RequireNoEdge0MoeSites(adapter);   // #2183 / #2260: routed-expert and router sites have no hook on an Edge0 layer
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(CudaQwen3MoeHybridTransformerModel), _layers.Length, Config.HiddenSize,
             layer => (_layers[layer].Moe.NumExperts, _layers[layer].Moe.IntermediateSize), NonExpertSiteShape);
         _validatedAdapter = adapter;

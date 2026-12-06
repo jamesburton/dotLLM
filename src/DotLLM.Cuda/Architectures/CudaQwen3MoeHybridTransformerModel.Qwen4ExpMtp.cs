@@ -101,7 +101,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     private int _mtpWindowTruncationLogged;
 
     /// <inheritdoc/>
-    public bool CanAttachMtpHead => _q4 is not null && _kernels.HasQwen4ExpMtp;
+    public bool CanAttachMtpHead => _edge0 is null && _q4 is not null && _kernels.HasQwen4ExpMtp;
 
     /// <inheritdoc/>
     public void AttachMtpHead(string path)
@@ -122,6 +122,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     {
         ArgumentNullException.ThrowIfNull(headFile);
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_edge0 is not null) throw new NotSupportedException(Edge0MtpRefusal);
         if (_q4 is null) throw new NotSupportedException("An MTP head attaches to a qwen4exp trunk only.");
         if (!_kernels.HasQwen4ExpMtp)
             throw new NotSupportedException("Qwen4Exp CUDA MTP: qwen4exp.ptx lacks the MTP head kernels (stale build); rebuild native/ptx with native/build.ps1.");
@@ -531,7 +532,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         Q4GrReadFrom(head.FfnGr, head.Res, 1, wantInject: true);
         if (lw.Moe.SharedGateDevice is { Length: > 0 })
             CudaDriverApi.cuMemcpyDtoDAsync_v2(_state.GateScratch, _state.NormOutput, (nuint)((long)H * sizeof(float)), streamH).ThrowOnError();
-        ForwardMoeBody(head.Layer, 1, H);
+        ForwardMoeBody(head.Layer, Config.NumLayers, 1, H);
         _kernels.LaunchQ4eWrite(q4.Reference, head.Res, _state.NormOutput, q4.Gains, 1, S, H, streamH);
 
         MtpCopy(st.Pending, head.Res, rowBytes);   // the next draft step's input residual (before the head mixer)
