@@ -51,10 +51,132 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         SkipPle,
         /// <summary>The indexer's partial-block tail is never rewritten after a chunk.</summary>
         SkipIndexerTail,
+        /// <summary>Q8_0 K/V (#2254): the quantiser truncates toward zero instead of rounding.</summary>
+        Q8Truncate,
+        /// <summary>Q8_0 K/V (#2254): the attention kernel reads the NEIGHBOUR block's scale (wrong scale index).</summary>
+        Q8WrongScaleIndex,
+        /// <summary>Q8_0 K/V (#2254): the attention kernel dequantises a V block with K's scale.</summary>
+        Q8VReadsKScale,
     }
 
     /// <summary>Test seam, see <see cref="Q4Mutant"/>.</summary>
     internal Q4Mutant Q4Mutation { get; set; }
+
+    // ── Q8_0 K/V cache for the QSA layers (#2254) ──
+
+    /// <summary>
+    /// K/V element format of the QSA layers (precision rule 1 evaluation, #2254): F16 (default) or Q8_0, selected by <c>DOTLLM_CUDA_QWEN4EXP_KV=q8_0</c> at load (or
+    /// <see cref="Q4eKvQ8"/> before the first cached forward). Q8_0 rows are ggml blocks (34 bytes: F16 scale + 32 int8), quantised on the device from the F32
+    /// projections (round half away from zero) and read in place by <c>q4e_qsa_attention_q8</c>: no widened copy exists (rule 2).
+    /// </summary>
+    private bool _q4eKvQ8;
+
+    /// <summary>
+    /// True when <c>DOTLLM_CUDA_QWEN4EXP_KV</c> selects Q8_0 K/V; <c>f16</c> / unset is the default; anything else is refused by name.
+    /// </summary>
+    internal static bool Q4eKvQ8FromEnvironment()
+    {
+        string? v = Environment.GetEnvironmentVariable("DOTLLM_CUDA_QWEN4EXP_KV");
+        if (string.IsNullOrWhiteSpace(v) || v.Equals("f16", StringComparison.OrdinalIgnoreCase)) return false;
+        if (v.Equals("q8_0", StringComparison.OrdinalIgnoreCase) || v.Equals("q8", StringComparison.OrdinalIgnoreCase)) return true;
+        throw new NotSupportedException($"DOTLLM_CUDA_QWEN4EXP_KV='{v}' is not supported on the Qwen4-Exp CUDA host (f16 | q8_0).");
+    }
+
+    /// <summary>
+    /// Selects the QSA K/V format (<see langword="true"/> = Q8_0). Frees any allocated K/V storage (the next cached forward re-allocates it in the new format),
+    /// so call it between sequences; tests use it to score both formats in one process.
+    /// </summary>
+    internal bool Q4eKvQ8
+    {
+        get => _q4eKvQ8;
+        set
+        {
+            if (value == _q4eKvQ8) return;
+            if (value && (_q4 is null || !_kernels.HasQwen4ExpQ8Kv)) throw new NotSupportedException("Q8_0 K/V needs qwen4exp.ptx with q4e_qsa_attention_q8 / q4e_quant_q8_kv (rebuild native/ptx).");
+            _context.MakeCurrent();
+            _stream.Synchronize();
+            FreeF16KvStorage(_f16KCache, _f16VCache);
+            _f16KCache = null; _f16VCache = null;
+            _f16CacheMaxSeqLen = 0; _f16CacheCurrentLength = 0;
+            _lastForwardKvCache = null;
+            _q4eKvQ8 = value;
+        }
+    }
+
+    internal bool Q8KvAvailableForTest => _kernels.HasQwen4ExpQ8Kv;
+
+    /// <summary>Bytes of one K or V row of <paramref name="kvElems"/> elements in the current K/V format.</summary>
+    private long KvRowBytes(int kvElems) => _q4eKvQ8 ? CudaKernels.Q8KvRowBytes(kvElems) : (long)kvElems * sizeof(ushort);
+
+    /// <summary>Device bytes of one position of K plus V across every QSA layer in the current format (the PR table's "K/V bytes per token").</summary>
+    internal long KvBytesPerToken => 2L * _attentionLayerCount * KvRowBytes(Config.NumKvHeads * Config.HeadDim);
+
+    /// <summary>Test hook: K/V rows quantised so far by the Q8_0 write kernel (launches).</summary>
+    internal long Q8KvQuantLaunches { get; private set; }
+
+    /// <summary>
+    /// Quantises the F32 K / V rows of one QSA layer into the cached Q8_0 slot (the uncached window quantises into its scratch slab in ForwardQsaBody; the
+    /// same kernel). Contiguous positions are one launch; scattered positions one per row.
+    /// </summary>
+    private void WriteQ8KvRows(int layerSlot, nint kSrcF32, nint vSrcF32, ReadOnlySpan<int> positions, int kvElems)
+    {
+        nint streamH = _stream.Handle;
+        int seqLen = positions.Length;
+        long rowBytes = CudaKernels.Q8KvRowBytes(kvElems);
+        long rowBlocks = kvElems / 32;
+        bool contiguous = seqLen > 0;
+        int maxPos = positions[0];
+        for (int i = 0; i < seqLen; i++)
+        {
+            int p = positions[i];
+            if ((uint)p >= (uint)_f16CacheMaxSeqLen)
+                throw new ArgumentOutOfRangeException(nameof(positions), $"Position {p} at index {i} exceeds Q8_0 KV cache capacity {_f16CacheMaxSeqLen}.");
+            if (p > maxPos) maxPos = p;
+            if (i > 0 && positions[i] != positions[i - 1] + 1) contiguous = false;
+        }
+        int mutant = Q4Mutation == Q4Mutant.Q8Truncate ? 2 : 0;
+        nint kBase = _f16KCache![layerSlot], vBase = _f16VCache![layerSlot];
+        if (contiguous)
+        {
+            _kernels.LaunchQ4eQuantQ8Kv(kSrcF32, kBase + (nint)((long)positions[0] * rowBytes), seqLen * rowBlocks, mutant, streamH);
+            _kernels.LaunchQ4eQuantQ8Kv(vSrcF32, vBase + (nint)((long)positions[0] * rowBytes), seqLen * rowBlocks, mutant, streamH);
+            Q8KvQuantLaunches += 2;
+        }
+        else
+        {
+            for (int i = 0; i < seqLen; i++)
+            {
+                _kernels.LaunchQ4eQuantQ8Kv(kSrcF32 + (nint)((long)i * kvElems * sizeof(float)), kBase + (nint)((long)positions[i] * rowBytes), rowBlocks, mutant, streamH);
+                _kernels.LaunchQ4eQuantQ8Kv(vSrcF32 + (nint)((long)i * kvElems * sizeof(float)), vBase + (nint)((long)positions[i] * rowBytes), rowBlocks, mutant, streamH);
+                Q8KvQuantLaunches += 2;
+            }
+        }
+        int newLength = maxPos + 1;
+        if (newLength > _f16CacheCurrentLength) _f16CacheCurrentLength = newLength;
+    }
+
+    /// <summary>Test hook: the cached Q8_0 K / V rows <c>[0, rows)</c> of attention slot <paramref name="slot"/>, dequantised to F32 on the host (K then V).</summary>
+    internal float[] DebugReadQ8KvRowsForTest(int slot, int rows)
+    {
+        if (!_q4eKvQ8 || _f16KCache is null || rows <= 0) return [];
+        _context.MakeCurrent();
+        _stream.Synchronize();
+        int kvElems = Config.NumKvHeads * Config.HeadDim;
+        long rowBytes = CudaKernels.Q8KvRowBytes(kvElems);
+        var all = new float[2 * rows * kvElems];
+        var host = new byte[rows * rowBytes];
+        int o = 0;
+        foreach (nint dev in new[] { _f16KCache[slot], _f16VCache![slot] })
+        {
+            fixed (byte* p = host) CudaDriverApi.cuMemcpyDtoH_v2((nint)p, dev, (nuint)host.Length).ThrowOnError();
+            for (long b = 0; b < (long)rows * kvElems / 32; b++)
+            {
+                float scale = (float)BitConverter.ToHalf(host, (int)(b * 34));
+                for (int i = 0; i < 32; i++) all[o++] = (sbyte)host[b * 34 + 2 + i] * scale;
+            }
+        }
+        return all;
+    }
 
     /// <summary>
     /// Diagnostics seam (null in production, so the forward pays one null check per stage): when set, every stage of a Qwen4-Exp chunk synchronises
@@ -145,6 +267,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 throw new NotSupportedException("Qwen4Exp CUDA: qwen4exp.ptx is missing from the PTX directory (stale build); rebuild native/ptx with native/build.ps1.");
             model._context.MakeCurrent();
             model._q4 = BuildQwen4ExpDevice(gguf, config, q4, precision, model._moeHostLeg?.Pool ?? model._edge0?.Pool, model._edge0?.Ple);
+            if (Q4eKvQ8FromEnvironment())
+            {
+                if (!model._kernels.HasQwen4ExpQ8Kv)
+                    throw new NotSupportedException("DOTLLM_CUDA_QWEN4EXP_KV=q8_0: qwen4exp.ptx has no Q8_0 K/V kernels (stale build); rebuild native/ptx with native/build.ps1.");
+                model._q4eKvQ8 = true;
+            }
             return model;
         }
         catch
@@ -374,7 +502,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             // Uncached window: this call's K/V for EVERY QSA layer live in per-call F16 scratch, one [T, kvElems] slab per attention layer (a later chunk reads
             // its own layer's earlier rows, so the layers cannot share a slab), indexed by absolute position.
             int kvElems = Config.NumKvHeads * Config.HeadDim;
-            long slabBytes = (long)T * kvElems * sizeof(ushort) * _attentionLayerCount;
+            long slabBytes = (long)T * KvRowBytes(kvElems) * _attentionLayerCount;
             Q4Ensure(ref q4.UncachedK, ref q4.UncachedKBytes, slabBytes, "Qwen4Exp uncached K scratch (per attention layer)");
             Q4Ensure(ref q4.UncachedV, ref q4.UncachedVBytes, slabBytes, "Qwen4Exp uncached V scratch (per attention layer)");
             _q4UncachedRows = T;
@@ -707,9 +835,20 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         }
         else
         {
-            long slab = (long)_kvSlotForLayer[layer] * _q4UncachedRows * kvElems * sizeof(ushort);
-            _kernels.LaunchConvertF32ToF16(k, q4.UncachedK + (nint)(slab + (long)positions[0] * kvElems * sizeof(ushort)), tc * kvElems, streamH);
-            _kernels.LaunchConvertF32ToF16(v, q4.UncachedV + (nint)(slab + (long)positions[0] * kvElems * sizeof(ushort)), tc * kvElems, streamH);
+            long rowBytes = KvRowBytes(kvElems);
+            long slab = (long)_kvSlotForLayer[layer] * _q4UncachedRows * rowBytes;
+            if (_q4eKvQ8)
+            {
+                int mut = Q4Mutation == Q4Mutant.Q8Truncate ? 2 : 0;
+                long rowBlocks = kvElems / 32;
+                _kernels.LaunchQ4eQuantQ8Kv(k, q4.UncachedK + (nint)(slab + (long)positions[0] * rowBytes), tc * rowBlocks, mut, streamH);
+                _kernels.LaunchQ4eQuantQ8Kv(v, q4.UncachedV + (nint)(slab + (long)positions[0] * rowBytes), tc * rowBlocks, mut, streamH);
+            }
+            else
+            {
+                _kernels.LaunchConvertF32ToF16(k, q4.UncachedK + (nint)(slab + (long)positions[0] * rowBytes), tc * kvElems, streamH);
+                _kernels.LaunchConvertF32ToF16(v, q4.UncachedV + (nint)(slab + (long)positions[0] * rowBytes), tc * kvElems, streamH);
+            }
             kc = q4.UncachedK + (nint)slab; vc = q4.UncachedV + (nint)slab;
         }
 
@@ -727,7 +866,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         int maxVisible = (positions[tc - 1] + 1) / bs;
         if (maxVisible <= budget)
         {
-            _kernels.LaunchQ4eQsaAttention(q, kc, vc, 0, _state.PositionsDevice, attnOut, 0, tc, nH, nKv, d, bs, budget, scale, streamH);
+            LaunchQsaAttention(q, kc, vc, 0, attnOut, 0, tc, nH, nKv, d, bs, budget, scale, streamH);
         }
         else
         {
@@ -741,7 +880,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 int rows = Math.Min(rowsPerStep, tc - r0);
                 _kernels.LaunchQ4eIdxScore(q4.Reference, q4.Iq, ix.Pooled, q4.Scores, _state.PositionsDevice, r0, rows, idxHeads, idxDim, bs, budget, maxVisible, stride, streamH);
                 _kernels.LaunchQ4eQsaSelect(q4.Reference, q4.Scores, q4.Sel, _state.PositionsDevice, r0, rows, bs, budget, stride, streamH);
-                _kernels.LaunchQ4eQsaAttention(q, kc, vc, q4.Sel, _state.PositionsDevice, attnOut, r0, rows, nH, nKv, d, bs, budget, scale, streamH);
+                LaunchQsaAttention(q, kc, vc, q4.Sel, attnOut, r0, rows, nH, nKv, d, bs, budget, scale, streamH);
             }
         }
 
@@ -749,6 +888,18 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         else LaunchSigmoidMulHostFallback(attnOut, gate, (long)tc * qElems);
         Gemm(attn.ODevice, attn.OQt, attnOut, _state.NormOutput, attn.OOutputDim, attn.OInputDim, tc);
         ApplyLoraSite("o_proj", attnOut, _state.NormOutput, tc);
+    }
+
+    /// <summary>The QSA gather attention over the F16 or Q8_0 K/V slot (dense and sparse rows share the kernel).</summary>
+    private void LaunchQsaAttention(nint q, nint kc, nint vc, nint sel, nint attnOut, int row0, int rows, int nH, int nKv, int d, int bs, int budget, float scale, nint streamH)
+    {
+        if (!_q4eKvQ8)
+        {
+            _kernels.LaunchQ4eQsaAttention(q, kc, vc, sel, _state.PositionsDevice, attnOut, row0, rows, nH, nKv, d, bs, budget, scale, streamH);
+            return;
+        }
+        int mutant = Q4Mutation switch { Q4Mutant.Q8WrongScaleIndex => 1, Q4Mutant.Q8VReadsKScale => 3, _ => 0 };
+        _kernels.LaunchQ4eQsaAttentionQ8(q, kc, vc, sel, _state.PositionsDevice, attnOut, row0, rows, nH, nKv, d, bs, budget, scale, mutant, streamH);
     }
 
     // ───────────────────────────────── checkpoint ─────────────────────────────────

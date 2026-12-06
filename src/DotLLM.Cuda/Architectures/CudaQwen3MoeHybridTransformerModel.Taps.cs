@@ -185,6 +185,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     internal float[] DebugReadKvRowsForTest(int rows)
     {
         if (_f16KCache is null || rows <= 0) return [];
+        if (_q4eKvQ8) throw new NotSupportedException("DebugReadKvRowsForTest reads F16 K/V rows; this model holds a Q8_0 cache (use DebugReadQ8KvRowsForTest).");
         _context.MakeCurrent();
         _stream.Synchronize();
         int elems = rows * Config.NumKvHeads * Config.HeadDim;

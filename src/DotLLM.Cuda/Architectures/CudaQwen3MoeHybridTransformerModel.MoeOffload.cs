@@ -97,7 +97,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         long weightBytes = EstimateDeviceWeightBytes(gguf, config, qwen4Exp);
         CudaDriverApi.cuMemGetInfo_v2(out nuint free, out _).ThrowOnError();
         int ctx = Math.Min(options.ContextTokens ?? 4096, config.MaxSequenceLength);
-        long kvBytes = (long)ctx * attentionLayers * 2 * config.NumKvHeads * config.HeadDim * sizeof(ushort);
+        long kvRow = config.Architecture == Architecture.Qwen4Exp && Q4eKvQ8FromEnvironment()
+            ? CudaKernels.Q8KvRowBytes(config.NumKvHeads * config.HeadDim) : (long)config.NumKvHeads * config.HeadDim * sizeof(ushort);
+        long kvBytes = (long)ctx * attentionLayers * 2 * kvRow;
         long reserve = (options.ReserveMib ?? 512) * 1048576L + kvBytes;
         long ringBytes = CudaTransformerModel.StreamCpuExperts && config.Moe is { NumExperts: > 0 } moe
             ? CudaMoeExpertStream.RingBytes(routed.Max() / moe.NumExperts) * DistinctMoeLayouts(gguf.TensorsByName, config.NumLayers)
