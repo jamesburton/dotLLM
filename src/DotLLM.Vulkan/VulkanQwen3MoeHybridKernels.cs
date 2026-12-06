@@ -254,6 +254,17 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
     /// <inheritdoc cref="MoeTgQ4K"/>
     public MoeIndexedMatmulTokenGroupedKernel? MoeTgIq4Xs { get; private set; }
 
+    /// <summary>Token-grouped Q5_K down on the F32 gate/up rows with SwiGLU fused into the read (#2239 D4), keyed by output rows per workgroup (0 = default). Null = SPV missing.</summary>
+    public MoeIndexedMatmulQ5KF32InSwigluTokenGroupedKernel? MoeTgQ5KDownF32In(int rowsPerGroup = 0)
+    {
+        if (rowsPerGroup <= 0) rowsPerGroup = 2;
+        if (!_moeTgF32InByRows.TryGetValue(rowsPerGroup, out var k))
+            _moeTgF32InByRows[rowsPerGroup] = k = MoeIndexedMatmulQ5KF32InSwigluTokenGroupedKernel.TryCreate(_device!, _spvDir!, rowsPerGroup);
+        return k;
+    }
+
+    private readonly Dictionary<int, MoeIndexedMatmulQ5KF32InSwigluTokenGroupedKernel?> _moeTgF32InByRows = new();
+
     private readonly Dictionary<(DotLLM.Core.Configuration.QuantizationType, int), MoeIndexedMatmulTokenGroupedKernel?> _moeTgByRows = new();
 
     /// <summary>
@@ -1308,6 +1319,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         MoeExpandGatherGroupQ8_1?.InvalidateDescriptorCache();
         MoeMmvqQ4K?.InvalidateDescriptorCache();
         MoeQ5KDownF32In?.InvalidateDescriptorCache();
+        foreach (var tk in _moeTgF32InByRows.Values) tk?.InvalidateDescriptorCache();
         GrDownInjectPair?.InvalidateDescriptorCache();
         MoeMmvqQ4KMr?.InvalidateDescriptorCache();
         MoeMmvqQ5_1Mr?.InvalidateDescriptorCache();
@@ -1376,6 +1388,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         QGateDeinterleave?.Dispose(); GdnQkvSplit?.Dispose(); SwiGluQuantizeFused?.Dispose(); RmsNormQuantizeFused?.Dispose(); MatMulQ8Mmvq?.Dispose(); MatMulQ8MmvqWideRows?.Dispose(); MatMulQ8MmvqWideKSplit?.Dispose(); MoeMmvqQ6K?.Dispose(); MoeMmvqQ5K?.Dispose(); MoeMmvqQ5KMr?.Dispose(); MoeMmvqQ6KMr?.Dispose(); MoeMmvqQ4K?.Dispose();
         MoeTgQ4K?.Dispose(); MoeTgQ5K?.Dispose(); MoeTgQ6K?.Dispose(); MoeTgIq4Xs?.Dispose();
         foreach (var k in _moeTgByRows.Values) k?.Dispose();
+        foreach (var k in _moeTgF32InByRows.Values) k?.Dispose();
         MoeGroupedQ4KMmq?.Dispose(); MoeGroupedQ4KCm1N32?.Dispose(); MoeGroupedQ4KCm1N64?.Dispose(); MoeGroupedQ5KMmq?.Dispose(); MoeGroupedIq4XsMmq?.Dispose(); SwiGluQuantizeRows?.Dispose(); MoeExpandGatherGroupQ8_1?.Dispose();
         MoeGroupedQ6K?.Dispose(); MoeGroupedQ5K?.Dispose(); MoeGroupedQ4K?.Dispose(); MoeUngroupScatter?.Dispose();
         MoeExpandGroupByExpert?.Dispose(); MoeExpertOffsets?.Dispose(); MoeBuildTileList?.Dispose(); MoeBuildTileListSplit?.Dispose(); MoeExpandGatherGroup?.Dispose(); MoeWeightedScatterGrouped?.Dispose(); MoeScatterGatedAddDecode?.Dispose();
