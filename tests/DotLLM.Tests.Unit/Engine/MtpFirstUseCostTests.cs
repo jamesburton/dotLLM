@@ -142,4 +142,29 @@ public sealed class MtpFirstUseCostTests
         }
         Assert.Contains(ks, k => k != 4);
     }
+
+    [Fact]
+    public void FallBack_WindowOpinion_ExcludesAFirstUseRound_WhenTheModelAlreadyThinksMtpLoses()
+    {
+        // The model carries 40 bad rounds from an earlier request (K=4, every draft rejected): its point estimate says "loss".
+        var model = new MtpCostModel();
+        for (int i = 0; i < 40; i++) model.RecordRound(4, 0, 52);
+        var ctl = new MtpRoundController(model, 4);
+        for (int i = 0; i < 5; i++) ctl.Record(4, 4, 50);   // this request is winning: 12.5 ms/token against plain 23.4
+        ctl.Record(2, 1, 299);                               // first use of K=2 (far above the prediction): not what the next rounds cost
+        // With the one-off in the window it reads 26 ms/token and agrees with the stale model; without it, 12.5.
+        Assert.False(ctl.ShouldFallBack(PlainMs));
+    }
+
+    [Fact]
+    public void ShortRequest_StaysOnTheKThatRan_WhenTheModelPrefersAnUnseenShorterOne()
+    {
+        var model = new MtpCostModel();
+        var ctl = new MtpRoundController(model, 4);
+        for (int i = 0; i < 6; i++) ctl.Record(4, 1, 52);   // every draft rejected: the model's best K is now the unseen K=1
+        Assert.Equal(1, model.BestK(4).K);
+        Assert.False(model.HasRun(1));
+        Assert.Equal(4, ctl.NextK(MtpRoundController.ExploreUnseenMinRemaining - 1));
+        Assert.Equal(1, ctl.NextK(10_000));   // plenty of tokens left: the first-use round is worth paying
+    }
 }
