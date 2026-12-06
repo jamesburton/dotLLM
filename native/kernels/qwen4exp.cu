@@ -458,6 +458,240 @@ extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention(
     }
 }
 
+// ───────────── GQA-grouped QSA gather (#2239 decode depth; CUDA twin of the Vulkan qsa_attention_gqa_f16kv + qsa_merge_f32) ─────────────
+// q4e_qsa_attention above runs one block per (row, query head), so each of a KV head's G query heads re-reads the same K / V rows: at the 2051-key
+// budget that is G x 2 x 4 MiB per layer per decoded token on Qwen4-35B (16 heads over 2 KV heads, head_dim 256). The grouped kernel runs one block per
+// (KV head, split, row) and reads every listed K / V row ONCE for all G heads; a second kernel merges the per-split online-softmax states. Serves 1..15
+// rows (decode and MTP verify); head_dim == 256 and G <= 8 are host-gated.
+//   scores : a warp owns a key at a time, lane l holds columns 8l..8l+7 (one 16-byte F16 load); each lane forms G partial dots, a reduce-scatter over the
+//            32 lanes (4+2+1 halving shuffles, then 2 xor adds = 9 shuffles for 8 heads, not 5 per head) leaves head (lane >> 2) & 7 in lanes with
+//            (lane & 3) == 0. Softmax inside a split is exact (max, expf, sum in F32), merged across splits by q4e_qsa_merge.
+//   P . V  : thread t owns 4 columns (8-byte load, 64 threads cover a row) of key slot t >> 6 (4 slots); G x 4 F32 accumulators; the 4 slots are
+//            summed through shared memory once per head at the end.
+// Every accumulation (dots, softmax sum, P.V, merge) is F32 in registers / shared memory. The per-split partials q4e_qsa_merge consumes follow the
+// signed-off split-KV pattern (docs/PRECISION.md E18 / E21, CUDA dense decode #1922): the split's O is stored NORMALISED (o / l, bounded by max|v|) in F16,
+// m and l stay F32; the merge weights each split by exp(m_s - M) * l_s in F32. rows x nH x splits x (512 + 8) bytes <= 0.5 MiB (host-sized).
+#define Q4E_GQA_THREADS 256
+#define Q4E_GQA_HD 256
+#define Q4E_NEG_INF (-3.0e38f)
+
+// Dyn smem (floats): scores [chunkMax][8] | keypos [chunkMax] (int) | red [3][256] | m,l [16]. chunkMax MUST be a multiple of 4: red is read / written as float4.
+extern "C" __global__ void __launch_bounds__(Q4E_GQA_THREADS) q4e_qsa_attention_gqa(
+    const float* __restrict__ q,          // [T, nH, 256] F32 (normed, roped)
+    const __half* __restrict__ kc,        // [maxLen, nKV * 256] F16
+    const __half* __restrict__ vc,
+    const int* __restrict__ sel,          // [rows, budgetBlocks]
+    const int* __restrict__ positions,
+    __half* __restrict__ partO,           // [rows, nH, numSplits, 256]  o / l, F16
+    float* __restrict__ partMS,           // [rows, nH, numSplits, 2]  (m, l), F32
+    int row0, int nH, int nKV, int bs, int budgetBlocks, int numSplits, int chunkMax, float scale)
+{
+    float* sm = q4e_smem();
+    float* scoreS = sm;                                   // [chunkMax][8]
+    int* keyPos = (int*)(sm + (size_t)chunkMax * 8);      // [chunkMax]
+    float* red = sm + (size_t)chunkMax * 9;               // [3][256]
+    float* ml = red + 3 * Q4E_GQA_HD;                     // m[8], l[8]
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int r = blockIdx.y, tok = row0 + r, kvh = blockIdx.x % nKV, split = blockIdx.x / nKV;
+    const int G = nH / nKV, hq0 = kvh * G;
+    const int pos = positions[tok];
+    const int nb = (pos + 1) / bs;
+    const bool dense = nb <= budgetBlocks;
+    const int n = dense ? pos + 1 : budgetBlocks * bs + (pos + 1 - nb * bs);
+    const int splitLen = (n + numSplits - 1) / numSplits;
+    const int cs = min(split * splitLen, n), ce = min(cs + splitLen, n), len = ce - cs;
+    const size_t kvElems = (size_t)nKV * Q4E_GQA_HD;
+
+    for (int i = tid; i < len; i += Q4E_GQA_THREADS)
+    {
+        const int gi = cs + i;
+        keyPos[i] = dense ? gi : (gi < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + gi / bs] * bs + (gi % bs) : nb * bs + (gi - budgetBlocks * bs));
+    }
+    // This lane's 8 columns of every query head in the group (heads >= G read as zero: their scores are never used).
+    float qr[8][8];
+#pragma unroll
+    for (int g = 0; g < 8; g++)
+    {
+        if (g < G)
+        {
+            const float4* qp = (const float4*)(q + ((size_t)tok * nH + hq0 + g) * Q4E_GQA_HD + lane * 8);
+            const float4 a = qp[0], b = qp[1];
+            qr[g][0] = a.x; qr[g][1] = a.y; qr[g][2] = a.z; qr[g][3] = a.w; qr[g][4] = b.x; qr[g][5] = b.y; qr[g][6] = b.z; qr[g][7] = b.w;
+        }
+        else
+        {
+#pragma unroll
+            for (int c = 0; c < 8; c++) qr[g][c] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    // 1. scores (2 keys in flight per warp)
+    for (int i0 = warp; i0 < len; i0 += 16)
+    {
+        uint4 kr[2];
+#pragma unroll
+        for (int u = 0; u < 2; u++)
+        {
+            const int i = i0 + 8 * u;
+            kr[u] = i < len ? *(const uint4*)(kc + (size_t)keyPos[i] * kvElems + (size_t)kvh * Q4E_GQA_HD + lane * 8) : make_uint4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int u = 0; u < 2; u++)
+        {
+            const int i = i0 + 8 * u;
+            if (i < len)   // warp-uniform
+            {
+                float kf[8];
+                const __half2* kh = (const __half2*)&kr[u];
+#pragma unroll
+                for (int c = 0; c < 4; c++) { const float2 f = __half22float2(kh[c]); kf[2 * c] = f.x; kf[2 * c + 1] = f.y; }
+                float part[8];
+#pragma unroll
+                for (int g = 0; g < 8; g++)
+                {
+                    float a = 0.0f;
+#pragma unroll
+                    for (int c = 0; c < 8; c++) a += qr[g][c] * kf[c];
+                    part[g] = a;
+                }
+                // reduce-scatter: halve the head set at xor 16, 8, 4, then add across the remaining xor 2, 1
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+                {
+                    const bool hi = (lane & 16) != 0;
+                    const float send = hi ? part[j] : part[j + 4], keep = hi ? part[j + 4] : part[j];
+                    part[j] = keep + __shfl_xor_sync(0xffffffffu, send, 16);
+                }
+#pragma unroll
+                for (int j = 0; j < 2; j++)
+                {
+                    const bool hi = (lane & 8) != 0;
+                    const float send = hi ? part[j] : part[j + 2], keep = hi ? part[j + 2] : part[j];
+                    part[j] = keep + __shfl_xor_sync(0xffffffffu, send, 8);
+                }
+                {
+                    const bool hi = (lane & 4) != 0;
+                    const float send = hi ? part[0] : part[1], keep = hi ? part[1] : part[0];
+                    part[0] = keep + __shfl_xor_sync(0xffffffffu, send, 4);
+                }
+                part[0] += __shfl_xor_sync(0xffffffffu, part[0], 2);
+                part[0] += __shfl_xor_sync(0xffffffffu, part[0], 1);
+                if ((lane & 3) == 0) scoreS[(size_t)i * 8 + (lane >> 2)] = part[0] * scale;
+            }
+        }
+    }
+    __syncthreads();
+
+    // 2. softmax of this split's keys, one warp per query head
+    if (warp < G)
+    {
+        float m = Q4E_NEG_INF;
+        for (int i = lane; i < len; i += 32) m = fmaxf(m, scoreS[(size_t)i * 8 + warp]);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        float s = 0.0f;
+        for (int i = lane; i < len; i += 32) { const float e = expf(scoreS[(size_t)i * 8 + warp] - m); scoreS[(size_t)i * 8 + warp] = e; s += e; }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        if (lane == 0) { ml[warp] = m; ml[8 + warp] = s; }
+    }
+    __syncthreads();
+
+    // 3. P . V
+    const int c4 = tid & 63, slot = tid >> 6;
+    float acc[8][4];
+#pragma unroll
+    for (int g = 0; g < 8; g++) { acc[g][0] = 0.0f; acc[g][1] = 0.0f; acc[g][2] = 0.0f; acc[g][3] = 0.0f; }
+    for (int i0 = slot; i0 < len; i0 += 16)
+    {
+        uint2 vr[4];
+#pragma unroll
+        for (int u = 0; u < 4; u++)
+        {
+            const int i = i0 + 4 * u;
+            vr[u] = i < len ? *(const uint2*)(vc + (size_t)keyPos[i] * kvElems + (size_t)kvh * Q4E_GQA_HD + c4 * 4) : make_uint2(0, 0);
+        }
+#pragma unroll
+        for (int u = 0; u < 4; u++)
+        {
+            const int i = i0 + 4 * u;
+            if (i < len)
+            {
+                const __half2* vh = (const __half2*)&vr[u];
+                const float2 v01 = __half22float2(vh[0]), v23 = __half22float2(vh[1]);
+                const float4 p0 = *(const float4*)(scoreS + (size_t)i * 8), p1 = *(const float4*)(scoreS + (size_t)i * 8 + 4);
+                const float p[8] = { p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w };
+#pragma unroll
+                for (int g = 0; g < 8; g++)
+                {
+                    acc[g][0] += p[g] * v01.x; acc[g][1] += p[g] * v01.y; acc[g][2] += p[g] * v23.x; acc[g][3] += p[g] * v23.y;
+                }
+            }
+        }
+    }
+
+    // 4. sum the 4 key slots per head through shared memory and store the split's partial
+#pragma unroll
+    for (int g = 0; g < 8; g++)
+    {
+        if (g < G)   // block-uniform
+        {
+            __syncthreads();
+            if (slot > 0) *(float4*)(red + (size_t)(slot - 1) * Q4E_GQA_HD + c4 * 4) = make_float4(acc[g][0], acc[g][1], acc[g][2], acc[g][3]);
+            __syncthreads();
+            if (slot == 0)
+            {
+                const float4 a = *(const float4*)(red + c4 * 4), b = *(const float4*)(red + Q4E_GQA_HD + c4 * 4), c = *(const float4*)(red + 2 * Q4E_GQA_HD + c4 * 4);
+                const size_t row = ((size_t)r * nH + hq0 + g) * numSplits + split;
+                const float l = ml[8 + g], il = l > 0.0f ? 1.0f / l : 0.0f;   // an empty split (l == 0) stores zeros
+                uint2 packed;
+                *(__half2*)&packed.x = __floats2half2_rn((acc[g][0] + a.x + b.x + c.x) * il, (acc[g][1] + a.y + b.y + c.y) * il);
+                *(__half2*)&packed.y = __floats2half2_rn((acc[g][2] + a.z + b.z + c.z) * il, (acc[g][3] + a.w + b.w + c.w) * il);
+                *(uint2*)(partO + row * Q4E_GQA_HD + c4 * 4) = packed;
+            }
+        }
+    }
+    if (tid < G)
+    {
+        const size_t row = ((size_t)r * nH + hq0 + tid) * numSplits + split;
+        partMS[row * 2] = len > 0 ? ml[tid] : Q4E_NEG_INF;
+        partMS[row * 2 + 1] = len > 0 ? ml[8 + tid] : 0.0f;
+    }
+}
+
+// Merge of the numSplits partial online-softmax states of every (row, head) into the normalised output row out[tok, h, :] (<= 64 splits).
+extern "C" __global__ void __launch_bounds__(256) q4e_qsa_merge(
+    const __half* __restrict__ partO, const float* __restrict__ partMS, float* __restrict__ out, int row0, int nH, int d, int numSplits)
+{
+    __shared__ float w[64];
+    __shared__ float invL;
+    const int h = blockIdx.x, r = blockIdx.y, tok = row0 + r, tid = threadIdx.x;
+    const size_t base = ((size_t)r * nH + h) * numSplits;
+    if (tid < numSplits)
+    {
+        float M = Q4E_NEG_INF;
+        for (int s = 0; s < numSplits; s++) M = fmaxf(M, partMS[(base + s) * 2]);
+        const float ms = partMS[(base + tid) * 2];
+        w[tid] = ms > Q4E_NEG_INF * 0.5f ? expf(ms - M) * partMS[(base + tid) * 2 + 1] : 0.0f;   // exp(m_s - M) * l_s
+    }
+    __syncthreads();
+    if (tid == 0)
+    {
+        float L = 0.0f;
+        for (int s = 0; s < numSplits; s++) L += w[s];
+        invL = L > 1e-20f ? 1.0f / L : 0.0f;
+    }
+    __syncthreads();
+    const float il = invL;
+    for (int c = tid; c < d; c += blockDim.x)
+    {
+        float a = 0.0f;
+        for (int s = 0; s < numSplits; s++) a += w[s] * __half2float(partO[(base + s) * d + c]);
+        out[((size_t)tok * nH + h) * d + c] = a * il;
+    }
+}
+
 // De-interleaves the fused [q | gate] projection: qg[t, h, 0:d] -> q, qg[t, h, d:2d] -> gate (one launch instead of 2 * T * numHeads memcpys).
 extern "C" __global__ void __launch_bounds__(256) q4e_split_qgate(const float* __restrict__ qg, float* __restrict__ q, float* __restrict__ gate, int T, int nH, int d)
 {

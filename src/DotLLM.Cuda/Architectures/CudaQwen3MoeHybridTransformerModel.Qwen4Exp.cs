@@ -727,7 +727,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         int maxVisible = (positions[tc - 1] + 1) / bs;
         if (maxVisible <= budget)
         {
-            _kernels.LaunchQ4eQsaAttention(q, kc, vc, 0, _state.PositionsDevice, attnOut, 0, tc, nH, nKv, d, bs, budget, scale, streamH);
+            Q4QsaAttend(q4, q, kc, vc, 0, positions, attnOut, 0, tc, nH, nKv, d, bs, budget, scale, streamH);
         }
         else
         {
@@ -741,7 +741,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 int rows = Math.Min(rowsPerStep, tc - r0);
                 _kernels.LaunchQ4eIdxScore(q4.Reference, q4.Iq, ix.Pooled, q4.Scores, _state.PositionsDevice, r0, rows, idxHeads, idxDim, bs, budget, maxVisible, stride, streamH);
                 _kernels.LaunchQ4eQsaSelect(q4.Reference, q4.Scores, q4.Sel, _state.PositionsDevice, r0, rows, bs, budget, stride, streamH);
-                _kernels.LaunchQ4eQsaAttention(q, kc, vc, q4.Sel, _state.PositionsDevice, attnOut, r0, rows, nH, nKv, d, bs, budget, scale, streamH);
+                Q4QsaAttend(q4, q, kc, vc, q4.Sel, positions, attnOut, r0, rows, nH, nKv, d, bs, budget, scale, streamH);
             }
         }
 
@@ -749,6 +749,39 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         else LaunchSigmoidMulHostFallback(attnOut, gate, (long)tc * qElems);
         Gemm(attn.ODevice, attn.OQt, attnOut, _state.NormOutput, attn.OOutputDim, attn.OInputDim, tc);
         ApplyLoraSite("o_proj", attnOut, _state.NormOutput, tc);
+    }
+
+    private static bool? s_q4QsaGqaEnv;
+
+    /// <summary>
+    /// Whether the GQA-grouped QSA gather (#2239) serves decode / verify rows (1..15) on F16 K/V. <c>DOTLLM_CUDA_QSA_GQA=0</c> keeps the per-head gather; unset or
+    /// <c>1</c> uses the grouped one where its shape gate passes. <see cref="Q4QsaGqaOverride"/> wins for in-process A/B.
+    /// </summary>
+    internal bool Q4QsaGqa => Q4QsaGqaOverride ?? (s_q4QsaGqaEnv ??= Environment.GetEnvironmentVariable("DOTLLM_CUDA_QSA_GQA") != "0");
+
+    /// <summary>Test / bench seam over <see cref="Q4QsaGqa"/> (null = environment).</summary>
+    internal bool? Q4QsaGqaOverride { get; set; }
+
+    /// <summary>Keys the QSA gather attends for the token at <paramref name="position"/> (<c>Qwen4ExpQsa.BuildKeyList</c>'s count).</summary>
+    internal static int Q4QsaKeyCount(int position, int bs, int budget)
+    {
+        int nb = (position + 1) / bs;
+        return nb <= budget ? position + 1 : budget * bs + (position + 1 - nb * bs);
+    }
+
+    /// <summary>One QSA gather launch over <paramref name="rows"/> rows from <paramref name="row0"/>: the grouped kernel when it applies, else the per-head kernel.</summary>
+    private void Q4QsaAttend(Qwen4ExpDevice q4, nint q, nint kc, nint vc, nint sel, ReadOnlySpan<int> positions, nint attnOut, int row0, int rows, int nH, int nKv, int d,
+                             int bs, int budget, float scale, nint streamH)
+    {
+        if (Q4QsaGqa && _kernels.HasQwen4ExpQsaGqa && CudaKernels.Qwen4ExpGqaSupports(rows, nH, nKv, d))
+        {
+            int maxKeys = 0;
+            for (int r = 0; r < rows; r++) maxKeys = Math.Max(maxKeys, Q4QsaKeyCount(positions[row0 + r], bs, budget));
+            Q4Ensure(ref q4.GqaPartial, ref q4.GqaPartialBytes, CudaKernels.Qwen4ExpGqaPartialBytes(rows, nH, CudaKernels.Qwen4ExpGqaSplits(rows, nKv, maxKeys)), "Qwen4Exp grouped QSA gather partials");
+            _kernels.LaunchQ4eQsaAttentionGqa(q, kc, vc, sel, _state.PositionsDevice, attnOut, q4.GqaPartial, row0, rows, nH, nKv, d, bs, budget, scale, maxKeys, streamH);
+            return;
+        }
+        _kernels.LaunchQ4eQsaAttention(q, kc, vc, sel, _state.PositionsDevice, attnOut, row0, rows, nH, nKv, d, bs, budget, scale, streamH);
     }
 
     // ───────────────────────────────── checkpoint ─────────────────────────────────
