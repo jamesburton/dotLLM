@@ -1327,6 +1327,26 @@ K=2 51.6-58.8 (its best K; K=3 45.9-53.8). K=3 is worse here. Greedy MTP text eq
 differ from 1-row rows in the row-count-specialised projection / MoE / attention kernels (`rowident`: argmax equal 100 / 94 / 100 % for rows 0-2, every row
 diverges at layer 0); see #909. Sampled MTP stays exact speculative sampling.
 
+### Vulkan qwen4exp default K and first-use rounds (issue #2239)
+
+Strix Halo, Vulkan, Qwen4-35B-A3B UD-Q4_K_M + `mtp-Qwen4-35B-A3B-Q8_0.gguf`, shipped CLI (`dotllm run --device vulkan --mtp-head ...`), one process per run, 4 prompts, greedy, plain 44.5-45.8 tok/s.
+`DOTLLM_MTP_TRACE_ROUNDS=1` prints one line per round (K, tokens, draft / verify / round ms, acceptance per position and cost per K as the model sees them). `DOTLLM_MTP_K=n` forces K (the CLI cannot express K=3: it equals the library default, which a model's preferred K replaces).
+
+| fixed K, 128 tokens, warm, 3 runs | p0 | p1 | p2 | p3 | mean vs plain |
+|---|---|---|---|---|---|
+| K=1 | 57.6 | 58.5 | 61.1 | 58.2 | 1.30 |
+| K=2 | 53.4 | 59.5 | 62.2 | 60.6 | 1.30 |
+| K=3 | 40.6 | 53.9 | 50.2 | 51.1 | 1.08 |
+| K=4 | 36.6 | 47.9 | 45.5 | 49.2 | 0.99 |
+
+Round cost (median ms): 1 row (plain) 23.1; K=1 (2 rows) 31.4 = draft 3.4 + verify 27.9; K=2 37.9 = 6.7 + 31.1; K=3 47.4 = 9.9 + 37.5; K=4 53.9 = 13.5 + 40.3. Conditional acceptance by draft position 0.86 / 0.60 / 0.28 / ~0.1:
+the third position adds about 9.5 ms to a round for 0.1 expected tokens, so K=3 and K=4 lose. Hence `MtpPreferredDraftTokens` = 2 on the Vulkan qwen4exp model (the CPU model keeps 4: no data).
+
+**Why the old default lost on a fresh process.** The first round at each verify row count costs 250-330 ms (a 2-row, 3-row, 5-row first use; against 31-54 ms warm) on a cold pipeline cache (first run from a new install path). `MtpCostModel` recorded
+those as costs, so K=1 and K=2 looked 5-8x too slow and were never chosen again (cost[2] = 299 ms from one sample), and the fall-back window (12 tokens) read 76 ms/token against a real 33 and dropped MTP after 8 rounds. Fix: the first round at a draft
+length that takes more than `FirstUseFactor` (2x) its predicted time is not a cost sample (one drop per K), is kept out of the fall-back window, and an unseen K is only explored with at least `ExploreUnseenMinRemaining` (192) tokens left.
+Fresh-path default vs plain, 128 tokens, 3 runs per prompt: old 0.84x (min 0.80), new 1.11x (min 1.07). Warm: old 1.25x, new 1.21-1.24x (K=2 cap; 512 tokens 1.26x against old 1.18x and fixed K=2 1.27x).
+
 ### LiLiCorr drafter for Nemotron-3.5 Bolt (issue #1237)
 
 NVIDIA's `*-LiLiCorr` GGUFs (e.g. `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr-GGUF`, arXiv 2608.20530) are llama.cpp
