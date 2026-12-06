@@ -53,7 +53,7 @@ $bitPerfect = @('conv1d_causal', 'gated_delta_net_scan', 'hadamard_fwht', 'turbo
 # Known, pre-existing difference NOT changed here: this script builds attention_flash_mma_prefill_kvq (which holds the _tqtq entries)
 # with --use_fast_math, while build_ptx.bat builds it without. The committed PTX follows the bat.
 # attention_mma_decode_v2_dense: dense split-KV decode (#1922); precise expf like the #988 v2 body.
-$noFastMath = @('attention_kvtq', 'attention_mma_decode_v2_dense')
+$noFastMath = @('attention_kvtq', 'attention_mma_decode_v2_dense', 'qwen4exp')   # qwen4exp: expf/powf/sincosf feed softmax, norms and top-k keys (#2168)
 
 # Kernels that emit Ampere-only PTX (mma.sync / cp.async) and so MUST be built at
 # compute_86 instead of the global default (dispatch-gated to Ampere+ in C#).

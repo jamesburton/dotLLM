@@ -566,10 +566,43 @@ sized for `min(context_length, 8192)` tokens by default (`DOTLLM_VK_QWEN4EXP_CON
 128 GiB Strix Halo box the OS keeps ~82 GiB resident per process and the UD-Q4_K_XL trunk is ~79 GiB, which is why the token-embedding table is gathered on the
 HOST for qwen4exp (`DOTLLM_VK_QWEN4EXP_HOST_EMBED`, default on): the device-resident F32 copy was 2.4 GiB.
 
-**Defaults (#1324):** `dotllm serve` now selects F16 K/V (unless `DOTLLM_VK_QWEN4EXP_KV` is set) and sizes the capacity at 32768 tokens (`--ctx-size` /
-`DOTLLM_VK_QWEN4EXP_CONTEXT` override, then reduced by a binary search to the largest window the residency plan fits). The evidence for F16 is the table
-below (KL vs F32 0.006, held-out PPL 9.356 vs 9.337, needles 6/6 to 31K, never slower). The model's `Config.MaxSequenceLength` is the capacity, so the server
-clamps `max_tokens` and rejects over-long prompts up front. Library/CLI users who do not go through `serve` keep the F32 / 8192 defaults.
+**Defaults (#1324, #2239 P1):** F16 K/V is the default everywhere since #2239 P1 (library, CLI and `serve`; `DOTLLM_VK_QWEN4EXP_KV=f32` opts out, `q8_0`
+selects Q8_0 blocks) and the capacity defaults to 32768 tokens (`--ctx-size` / `DOTLLM_VK_QWEN4EXP_CONTEXT` override, then reduced by a binary search to the
+largest window the residency plan fits). The evidence for F16 is the table below (KL vs F32 0.006, held-out PPL 9.356 vs 9.337, needles 6/6 to 31K, never
+slower) and the #2239 P1 section. The model's `Config.MaxSequenceLength` is the capacity, so the server clamps `max_tokens` and rejects over-long prompts up
+front. With the QSA indexer off (`DOTLLM_VK_QWEN4EXP_QSA=0`, a diagnostic) the K/V falls back to F32: only the QSA kernels read the narrow formats.
+
+### Dense F16 / Q8_0 flash attention below the QSA budget (#2239 P1, #2254)
+
+Below the QSA dense limit (top_k + block - 1 = 2051 tokens) every query attends all keys. With a narrow cache, prefill-sized forwards (>= 16 rows) whose last
+position is below the limit run `qsa_dense_flash_{f16kv,q8kv}_nosplit` (`qsa_dense_flash.glsl`), a mirror of llama.cpp's `flash_attn_cm1_flip.comp` UMA /
+hd256 tuning: one workgroup per (query head, 64 query rows), four wave64 subgroups of 16 rows, Q and O in coopmat registers (242 VGPRs, no spill), K and V
+tiles of 16 keys staged once per workgroup in separate LDS buffers with the next tile prefetched into registers, Q8_0 dequantised into the F16 tile in the
+load (no wider copy anywhere, rule 2), F32 online softmax with llama.cpp's lazy O rescale (TAU = 1 nat, P shifted by 2^14 so 2^14 e^TAU stays in F16),
+causal mask computed, fully masked subgroups skip their MMAs, output written normalised (no split partials or merge pass). Decode and verify rows (< 16)
+and every forward that reaches the sparse regime keep the gather kernel (`qsa_attention_{f16kv,q8kv,cm_f16kv,cm_q8kv}`). `DOTLLM_VK_QWEN4EXP_DENSE_FLASH=0`
+restores the gather kernel for A/B; other values pick a variant (2 = the hd256 hi/lo Q split).
+
+**Plain f16 QK^T, not the hi/lo split.** #685 needed the split when the coopmat kernels rounded BOTH Q and K of F32 caches. With an F16 cache K is rounded
+anyway (as in llama.cpp and in the llama.cpp CPU oracle, whose cache is F16) and only Q's rounding is at stake. On Qwen4-35B the plain form scores the same KL
+as the split (table below, inside the tiling-control band), while the split needs 256 VGPRs plus a scratch spill and runs 3x slower (74 vs 24 ms at pp2048).
+The x16-amplitude unit case shows the cost the split avoids (relL2 8.7e-3 vs 4.0e-4), so the split twins stay as the probe arm for a model where it matters.
+
+Measured on Strix Halo (Qwen4-35B-A3B UD-Q4_K_M, real wiki ids, one model-resident process, palindromic blocks):
+
+| attention core, ms per forward (10 layers) | F32 K/V, dense coopmat (old default) | F16, gather kernel (old opt-in) | F16, dense flash (default) | Q8_0, dense flash | llama.cpp FLASH |
+|---|---:|---:|---:|---:|---:|
+| pp512 | 18.7-19.2 | 7.8-8.5 | 2.7 | 2.9 | 3.7 |
+| pp2048 | 269.5-270.1 | 135.3-138 | 24.3 | 29.3 | ~45 |
+
+| K/V per token (10 QSA layers, 2 x 256 x K,V) | F32 | F16 | Q8_0 |
+|---|---:|---:|---:|
+| K/V | 40 KiB | 20 KiB | 11.25 KiB |
+| + indexer keys (6.3 KiB) | 46.3 KiB | 26.3 KiB | 17.5 KiB |
+
+KL vs the llama.cpp CPU oracle (gate 0.0389 = 1.8 x the 0.0216 noise floor), all arms in one process (`Qwen4Exp35BKvFormatTests`): see the #2239 P1 PR for
+the table. Every arm is inside the gate and inside the band of the tiling control. Q8_0 is KL-equivalent and 44 % smaller but measured 0.5-2 % slower in
+decode (gather reads with per-element dequant) and ~0.5 % slower in prefill, so F16 stays the default; use `q8_0` for long contexts.
 
 ### Lazy growth and F16 K/V (issue #898, lifts the ~16K ceiling)
 
@@ -578,10 +611,10 @@ clamps `max_tokens` and rejects over-long prompts up front. Library/CLI users wh
   layer (one layer's K+V transient), copies the live prefix, and drops every descriptor cache that could name the freed handles (the aliasing trap of #437: a stale
   cached set silently reads zeros). `MaxLength` stays the logical limit. Output is **bit-identical** to eager (KL 0, 72 of 72 logit rows on the real file; synthetic
   test across 5 growths); a growth step stalls ~0.3 s (21 growths = 6.2 s over two 16K prefills, ~4 % each).
-* **F16 K/V (opt-in: `DOTLLM_VK_QWEN4EXP_KV=f16`).** K/V rows are converted by `convert_f32_to_f16_range.comp` (round-to-nearest-even in the shader: AMD's `packHalf2x16`
+* **F16 K/V (default since #2239 P1; opt-in before it).** K/V rows are converted by `convert_f32_to_f16_range.comp` (round-to-nearest-even in the shader: AMD's `packHalf2x16`
   truncates) and read DIRECTLY by `qsa_attention_f16kv.comp`, a byte-for-byte twin of `qsa_attention_f32.comp` with only the K/V loads changed (no dequant pass; the
   gather touches ~2K keys per query, a full-history dequant would move ~190 MiB per layer per step at 32K). The gather kernel attends every block while a query's block count
-  fits the budget, so below the dense limit an F16 cache is served by it too instead of the dense kernels (which cannot read F16). The hook therefore MUST handle every layer:
+  fits the budget, so below the dense limit an F16 cache is served by it too instead of the F32 dense kernels (since #2239 P1 prefill chunks there take the dense flash kernel above). The hook therefore MUST handle every layer:
   `RecordFullAttnLayer` throws if an F16 cache reaches the dense path, and F16 with `DOTLLM_VK_QWEN4EXP_QSA=0` is refused. The MTP draft head keeps an F32 cache.
   `DOTLLM_VK_QWEN4EXP_IDX_F16=1` additionally stores the indexer's RAW keys as F16 (`qsa_pool_f16raw.comp`; pooled keys stay F32): -3 KiB/token, slightly noisier selection.
 

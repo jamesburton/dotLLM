@@ -105,11 +105,14 @@ public static class Qwen4ExpMtpHeadResolver
     /// <exception cref="FileNotFoundException"><paramref name="explicitPath"/> does not exist.</exception>
     public static string? TryAttach(IModel model, string modelPath, string? explicitPath = null, long trunkBytes = -1)
     {
+        // A model that names why it cannot take a head (the CUDA Qwen4Exp host, #2185) refuses by name: an explicit path or a sibling the caller would have attached is never dropped silently.
+        if (model is IMtpHeadUnavailable { MtpHeadUnavailableReason: { } why } && (explicitPath is not null || Find(modelPath) is not null))
+            throw new NotSupportedException(why);
         if (model is not IMtpHeadAttachable q4 || q4.HasMtpHead) return null;
         if (!q4.CanAttachMtpHead)
         {
             if (explicitPath is not null)
-                throw new NotSupportedException("An MTP head cannot be attached while the routed experts are tiered (DOTLLM_VK_EXPERT_SLOTS): a verify window of 5 rows touches 31-33 experts per layer.");
+                throw new NotSupportedException("An MTP head cannot be attached to this model in its current configuration (for example while the routed experts are tiered, DOTLLM_VK_EXPERT_SLOTS: a verify window of 5 rows touches 31-33 experts per layer, or on a non-qwen4exp CUDA host).");
             return null;
         }
         string? path = explicitPath;
