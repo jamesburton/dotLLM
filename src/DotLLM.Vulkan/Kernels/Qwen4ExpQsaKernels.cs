@@ -191,7 +191,7 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
     public bool UsesGqaGather(VulkanKvStorage kvStorage, int qCount, int numHeads, int numKvHeads, int headDim)
         => GqaGather && kvStorage == VulkanKvStorage.F16 && headDim == 256 && Opt("qsa_attention_gqa_f16kv") is not null
            && numKvHeads > 0 && numHeads % numKvHeads == 0 && numHeads / numKvHeads <= 8
-           && !(CoopmatGather && _attnCm is not null && qCount >= CoopmatMinQueries);
+           && qCount < CoopmatMinQueries;   // decode / verify rows only (tested to 15); larger sub-chunks keep the coopmat or per-head gather
 
     /// <summary>Fewest keys a split of the grouped gather gets (one 64-key tile): more splits only add merge work.</summary>
     public static int GqaMinKeysPerSplit { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_QSA_GQA_MIN_KEYS"), out int mk) && mk > 0 ? mk : 64;
