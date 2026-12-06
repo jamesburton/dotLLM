@@ -445,6 +445,13 @@ void Exec(string line, StringBuilder o)
                          $"B={a[5]} min {tb[0]:F2} q1 {q1(tb):F2} med {tb[tb.Count / 2]:F2} q3 {q3(tb):F2} ms | med B/A {tb[tb.Count / 2] / ta[ta.Count / 2]:F3}");
             break;
         }
+        case "realloc":
+        {
+            // realloc <padMiB>: #2239 P2 two-state: free + re-allocate the GR scratch at the same capacity after a kept pad allocation (placement probe).
+            var mi = typeof(VulkanQwen4ExpTransformerModel).GetMethod("ReallocateGrScratchForTest", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            o.AppendLine("realloc " + (string)mi.Invoke(model, new object[] { long.Parse(a[1]) << 20 })!);
+            break;
+        }
         case "smallrow":
             VulkanQwen4ExpTransformerModel.SmallRowGemv = a[1] == "1";
             o.AppendLine("smallrow " + a[1]);

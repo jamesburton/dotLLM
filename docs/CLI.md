@@ -505,7 +505,7 @@ Option groups: sampling (`--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-*`
 | `--rope-scaling` `<text>` | unset |  | RoPE scaling override: 'none', 'linear', 'yarn', 'ntk', 'dynamic'. Overrides the GGUF-derived value. |
 | `--schema` `<text>` | unset |  | JSON Schema string or file path (prefixed with @) for json_schema response format. |
 | `--seed`, `-s` `<int>` | unset |  | Random seed for reproducible sampling. Omit for non-deterministic. |
-| `--speculative-k`, `--draft-tokens` `<int>` | 3 |  | Number of draft tokens per speculative step (K). Default 3. Also used as K for --no-mtp/MTP self-speculative decoding. |
+| `--speculative-k`, `--draft-tokens` `<int>` | unset |  | Number of draft tokens per speculative step (K). Default 3. Also used as K for --no-mtp/MTP self-speculative decoding. |
 | `--speculative-model`, `--draft-model` `<text>` | unset |  | Path or HuggingFace repo ID for a draft model. Enables speculative decoding for faster generation. Must share vocabulary with the main model. |
 | `--temp`, `-t` `<number>` | 0 |  | Sampling temperature. 0 = greedy (default). |
 | `--tensor-overlay` `<text>` | unset |  | Overlay GGUF replacing named FFN tensors (blk.L.ffn_{gate,up,down}.weight, or blk.L.ffn_{gate,up,down}.E.weight for expert E), e.g. with TERN_B64_F16 ternary experts. Unknown names, shape mismatches and a base-hash mismatch are errors. CPU backend, plain transformer / MoE-GGUF models only. |
@@ -593,7 +593,7 @@ dotllm chat Qwen/Qwen3-0.6B-GGUF --tools @tools.json --tool-choice auto
 | `--response-format` `<text>` | `text` |  | Constrain model output format: 'text' (default), 'json_object', 'json_schema', 'regex', or 'grammar'. |
 | `--schema` `<text>` | unset |  | JSON Schema string or file path (prefixed with @) for json_schema response format. |
 | `--seed` `<int>` | unset |  | Random seed for reproducible sampling. Omit for non-deterministic. |
-| `--speculative-k`, `--draft-tokens` `<int>` | 3 |  | Number of draft tokens per speculative step (K). Default 3. |
+| `--speculative-k`, `--draft-tokens` `<int>` | unset |  | Number of draft tokens per speculative step (K). Default 3. |
 | `--speculative-model`, `--draft-model` `<text>` | unset |  | Path or HuggingFace repo ID for a draft model. Enables speculative decoding for faster generation. Must share vocabulary with the main model. |
 | `--system`, `-s` `<text>` | unset |  | System prompt for the conversation. |
 | `--system-file` `<text>` | unset |  | Read the system prompt from a file instead of --system. A single trailing newline is stripped. Mutually exclusive with --system. |
@@ -715,7 +715,7 @@ Notes on interplay:
 | `--rope-freq-base` `<number>` | unset |  | RoPE base frequency (theta) override. Overrides the GGUF-derived value. |
 | `--rope-scale` `<number>` | unset |  | RoPE scaling factor override (linear/YaRN/NTK). Overrides the GGUF-derived value. |
 | `--rope-scaling` `<text>` | unset |  | RoPE scaling override: 'none', 'linear', 'yarn', 'ntk', 'dynamic'. Overrides the GGUF-derived value. |
-| `--speculative-k`, `--draft-tokens` `<int>` | 3 |  | Number of draft tokens per speculative step (K). Default 3. Also used as K for MTP. |
+| `--speculative-k`, `--draft-tokens` `<int>` | unset |  | Number of draft tokens per speculative step (K). Default 3. Also used as K for MTP. |
 | `--speculative-model`, `--draft-model` `<text>` | unset |  | Path or HuggingFace repo ID for a draft model. Enables speculative decoding for faster generation. Must share vocabulary with the main model. |
 | `--tensor-overlay` `<text>` | unset |  | Overlay GGUF replacing named FFN tensors (blk.L.ffn_{gate,up,down}.weight, or blk.L.ffn_{gate,up,down}.E.weight for expert E), e.g. with TERN_B64_F16 ternary experts. Unknown names, shape mismatches and a base-hash mismatch are errors. CPU backend, plain transformer / MoE-GGUF models only. |
 | `--ternary-adapter` `<text>` | unset |  | Ternary residual adapter (.nsadapter or adapter GGUF, docs/TERNARY_ADAPTER.md) applied to every request; CPU and Vulkan models with a residual hook (see docs/TERNARY_ADAPTER.md), any other model fails the load; repeatable to compose. |
@@ -1182,7 +1182,9 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_MTP_DRAFT_ARGMAX` | Env switch that forces full-logits draft steps even on models with a native draft argmax. | `MtpSpeculativeDecoder.cs` |
 | `DOTLLM_MTP_FALLBACK_Z` | Diagnostic override of FallbackConfidenceZ (DOTLLM_MTP_FALLBACK_Z): 0 reproduces the pre-#2095 point-estimate fall-back, so a same-session A/B of old against new gate needs no second build. Not a tuning knob. | `MtpCostModel.cs` |
 | `DOTLLM_MTP_GDN_SNAPSHOTS` | Env switch that forces checkpoint + replay even on snapshot-capable models. | `MtpSpeculativeDecoder.cs` |
+| `DOTLLM_MTP_K` | Diagnostic (#2239): forces the MTP K regardless of flags. | `TextGenerator.cs` |
 | `DOTLLM_MTP_TRACE` | #820: only what is NOT resident yet counts. The per-forward scratch (DOTLLM_VK_PLANNED_ROWS) is allocated at load and is already in `live`; the old estimate added a flat 1 GiB for it again (and KV at full capacity without the i... | `MtpAdaptiveGate.cs`, `VulkanQwen4ExpTransformerModel.Mtp.cs` |
+| `DOTLLM_MTP_TRACE_ROUNDS` | Trace switch: DOTLLM_MTP_TRACE_ROUNDS=1 prints one line per MTP round (K, tokens emitted, draft / verify / round ms, cost-model state) to stderr (#2239). | `MtpAdaptiveGate.cs` |
 | `DOTLLM_PPL_LOGITS_DUMP` | Debug aid (#862): DOTLLM_PPL_LOGITS_DUMP= appends every window's raw float32 logits (all rows, [context][vocab], row i predicts token i+1) so a cross-engine KL can be computed offline over the FULL vocabulary (not a top-k trunc... | `PerplexityEvaluator.cs` |
 | `DOTLLM_PPL_NLL_DUMP` | Debug aid (#737): DOTLLM_PPL_NLL_DUMP= writes one "window pos token nll" line per scored token, for per-token diffing against llama.cpp's --kl-divergence-base log-probs. | `PerplexityEvaluator.cs` |
 
@@ -1319,6 +1321,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_VK_MOE_MMVQ_MAX_ROWS` | Largest row count the MMVQ arm is PREFERRED over the expert-grouped coopmat GEMM (default 4, measured crossover; DOTLLM_VK_MOE_MMVQ_MAX_ROWS overrides). Above it, layers whose banks the grouped path supports go grouped (EffGrou... | `VulkanTransformerModel.cs` |
 | `DOTLLM_VK_MOE_MR` | #912: indexed dp4a MMVQ twins of the scalar decode kernels. K-quant ones take the xDiv broadcast (no expanded-input copy); they bypass UseKQuantMmvq on purpose - that gate is the DENSE-GEMV finding (#801); Qwen3.6-35B-A3B / Gem... | `VulkanQwen3MoeHybridKernels.cs`, `VulkanTransformerModel.cs` |
 | `DOTLLM_VK_MOE_MR_MIN_ROWS` | Smallest token count that takes the multi-row routed-MoE MMVQ variants (#876); 0 = never (A/B). Default 2 leaves single-token decode on the proven kernels (DOTLLM_VK_MOE_MR_MIN_ROWS=1 opts decode in: -9% 1-row forward on the re... | `VulkanQwen3MoeHybridTransformerModel.cs` |
+| `DOTLLM_VK_MOE_PROFILE_COUNTS` | Profile-only (#2239 P0): the grouped-MoE tile and rows-per-expert COUNT rows (tiles(count,not ms), tilesT*, activeExperts, expertsWithRows[*]). Each one is a synchronous device download in the middle of the forward: in GPU-time... | `VulkanQwen3MoeHybridTransformerModel.cs` |
 | `DOTLLM_VK_MOE_Q4K_DOWN_MMVQ` | Q4_K routed down banks take the dp4a MMVQ decode kernel (#1794). Before, no Qwen3MoeHybrid file in use had a Q4_K down bank, so the type was missing and decode fell to the one-thread-per-cell F32-in indexed kernel. DOTLLM_VK_MO... | `VulkanQwen3MoeHybridTransformerModel.cs` |
 | `DOTLLM_VK_MOE_Q4_1_V2` | DOTLLM_VK_MOE_Q4_1_V2=0 keeps the v1 grouped path (A/B). | `MoeGroupedQ4_1V2Kernel.cs` |
 | `DOTLLM_VK_MOE_Q5K_F32IN_NR` | (not described in source) | `VulkanQwen3MoeHybridKernels.cs` |
@@ -1381,6 +1384,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_VK_Q4E_DECODE_MR` | Single-token decode uses the multi-row routed-MoE MMVQs (#885; 56.7 -> 52.5 ms per 1-row forward on UD-Q4_K_XL). On by default; DOTLLM_VK_Q4E_DECODE_MR=0 at startup (or setting this) restores the one-row kernels. Read at the to... | `VulkanQwen4ExpTransformerModel.cs` |
 | `DOTLLM_VK_Q4E_DEVICE_ARGMAX` | #2239 V3b: greedy verify rows and MTP draft steps reduce the logits to their argmax on the device (argmax_rows_f32) and read back one id per row. On by default; DOTLLM_VK_Q4E_DEVICE_ARGMAX=0 (or setting this) reads the logits b... | `VulkanQwen4ExpTransformerModel.Mtp.cs` |
 | `DOTLLM_VK_Q4E_DOWN_F32IN` | #2239 D1: a Q5_K routed down at one decode row runs on the F32 activation (SwiGLU fused into the read, router weight folded in), the way llama.cpp does below K = 2048 on AMD, instead of quantize-to-Q8_1 + dp4a MMVQ. On by defau... | `VulkanQwen3MoeHybridTransformerModel.cs` |
+| `DOTLLM_VK_Q4E_GR_BLOCK` | #2239 P2: rows per block of a prefill gated-residual read (RecordGrReadBlocked); 0 = unblocked. Blocking starts at forwards of two blocks; values below GrRowBlockMinRows are raised to it. Default 256: the in-process sweep over... | `VulkanQwen4ExpTransformerModel.cs` |
 | `DOTLLM_VK_Q4E_GR_DOWN_INJECT_PAIR` | #2239 D2: one-row gated-residual reads run the low-rank down and the inject projection as ONE F32-activation Q8_0 GEMV (no Q8_1 quantise of xn). On by default; DOTLLM_VK_Q4E_GR_DOWN_INJECT_PAIR=0 at startup or setting this per... | `VulkanQwen4ExpTransformerModel.cs` |
 | `DOTLLM_VK_Q4E_GR_FUSED` | Gated-residual reads fold the residual copy into an out-of-place group norm and overlap the inject projection with the low-rank chain (#885). Bit-identical to the unfused sequence. On by default; DOTLLM_VK_Q4E_GR_FUSED=0 (or se... | `VulkanQwen4ExpTransformerModel.cs` |
 | `DOTLLM_VK_Q4E_GR_NORM_INJECT_MIN` | #2239 prefill-B: smallest row count whose gated-residual reads fold the inject projection and its gains into the group norm (Qwen4ExpGrNormInjectKernel; F32 inject in place of the F16-staged coopmat GEMM, so not bit-identical).... | `VulkanQwen4ExpTransformerModel.cs` |

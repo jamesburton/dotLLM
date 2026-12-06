@@ -563,6 +563,64 @@ public sealed class VulkanQwen4ExpLoraTests : IDisposable
         Assert.True(mMin > 1.0f && mMin > 4 * hMax, $"InjectAfterActivation was not caught on every row: min {mMin:F4} of the effect vs healthy max {hMax:F4}");
     }
 
+    /// <summary>
+    /// #2239 P2 x #2258: the row-blocked gated-residual read does not hook the down / up / inject LoRA sites, so a read whose site an adapter targets must fall back to the
+    /// unblocked read that does. Blocks are forced small (32 rows) so a 64-row forward blocks every read. Per GR kind: with the adapter the blocked-config forward takes
+    /// no blocked read at the targeted sites (fallbacks counted on every layer x 2 reads), matches the unblocked-config forward with the same adapter exactly, and differs
+    /// from the no-adapter forward (the delta lands). Mutant: with the guard removed the blocked read drops the down / up delta and the output departs from the unblocked one.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("input_mix_weight_down", true)]
+    [InlineData("input_mix_weight_up", true)]
+    [InlineData("block_inject_weight", false)]
+    public void BlockedGrRead_WithAGrSiteAdapter_FallsBackAndTheDeltaLands(string weight, bool blockedWouldDropIt)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        const int T = 64;
+        Skip.If(VulkanQwen4ExpTransformerModel.GrNormInjectMinRows is 0 or > T, "the fused norm + inject read (the blocked read's precondition) is off");
+        var kit = Kit();
+        using var rig = Rig(spvDir, quant: Q4eQuant.F32 with { HcInject = QuantizationType.Q8_0 });
+        var sites = Q4eLoraKit.NewSites(rig.Config, seed: 93, "attn_hyper_connection." + weight, gain: 2f)
+            .Concat(Q4eLoraKit.NewSites(rig.Config, seed: 94, "mlp_hyper_connection." + weight, gain: 2f)).ToList();
+        var ad = kit.Adapter("gr-" + weight, sites);
+        var ids = Ids(T, rig.Config.VocabSize);
+        int priorBlock = VulkanQwen4ExpTransformerModel.GrRowBlock;
+        bool priorGuard = VulkanQwen4ExpTransformerModel.GrBlockedLoraGuard;
+        try
+        {
+            VulkanQwen4ExpTransformerModel.GrRowBlock = 0;
+            var unblockedAd = Vk(rig, ids, 0, ad);
+            var unblockedBase = Vk(rig, ids, 0, null);
+            VulkanQwen4ExpTransformerModel.GrRowBlock = 32;
+            long b0 = rig.Vk.GrBlockedReads;
+            var blockedBase = Vk(rig, ids, 0, null);
+            long baseBlocked = rig.Vk.GrBlockedReads - b0;
+            long r0 = rig.Vk.GrBlockedReads, f0 = rig.Vk.GrBlockedLoraFallbacks;
+            var blockedAd = Vk(rig, ids, 0, ad);
+            long adBlocked = rig.Vk.GrBlockedReads - r0, adFallbacks = rig.Vk.GrBlockedLoraFallbacks - f0;
+
+            // mutant: no guard
+            VulkanQwen4ExpTransformerModel.GrBlockedLoraGuard = false;
+            long m0 = rig.Vk.GrBlockedReads;
+            var blockedMut = Vk(rig, ids, 0, ad);
+            long mutBlocked = rig.Vk.GrBlockedReads - m0;
+            VulkanQwen4ExpTransformerModel.GrBlockedLoraGuard = true;
+
+            float effect = RelL2(unblockedAd, unblockedBase), guarded = RelL2(blockedAd, unblockedAd), mutant = RelL2(blockedMut, unblockedAd);
+            _out.WriteLine($"{weight}: effect {effect:E3}; guarded blocked-vs-unblocked {guarded:E3} (blocked reads {adBlocked}, fallbacks {adFallbacks}); mutant {mutant:E3} (blocked reads {mutBlocked}); base blocked reads {baseBlocked}; base blocked-vs-unblocked {RelL2(blockedBase, unblockedBase):E3}");
+            Assert.True(baseBlocked >= 2 * rig.Config.NumLayers, $"the no-adapter forward did not row-block every read ({baseBlocked}): the guard is not exercised");
+            Assert.True(effect > 1e-3f, $"{weight}: the adapter does not move the unblocked logits ({effect:E3})");
+            Assert.True(RelL2(blockedAd, blockedBase) > 1e-3f, $"{weight}: the blocked-config adapter run equals the no-adapter run: the delta was dropped");
+            Assert.Equal(0L, adBlocked);
+            // inject: #2252's fused-kernel bypass already removes the blocked precondition (normInject false), so the guard is never consulted
+            Assert.Equal(blockedWouldDropIt ? 2L * rig.Config.NumLayers : 0L, adFallbacks);
+            Assert.True(guarded < 1e-6f, $"{weight}: guarded blocked-config run departs from the unblocked run by {guarded:E3}");
+            Assert.Equal(blockedWouldDropIt ? baseBlocked : 0L, mutBlocked);
+            if (blockedWouldDropIt) Assert.True(mutant > 1e-3f, $"{weight}: the unguarded blocked read was not caught ({mutant:E3})");
+        }
+        finally { VulkanQwen4ExpTransformerModel.GrRowBlock = priorBlock; VulkanQwen4ExpTransformerModel.GrBlockedLoraGuard = priorGuard; }
+    }
+
     [SkippableFact]
     public void AdapterSwitch_A_B_A_LeavesNoTrace()
     {

@@ -129,6 +129,9 @@ public sealed class MtpAdaptiveGate
     /// <summary>Trace switch: <c>DOTLLM_MTP_TRACE=1</c> prints every gate decision and sample to stderr (diagnosis of "why did request N run plain?").</summary>
     public static bool TraceEnabled { get; } = Environment.GetEnvironmentVariable("DOTLLM_MTP_TRACE") == "1";
 
+    /// <summary>Trace switch: <c>DOTLLM_MTP_TRACE_ROUNDS=1</c> prints one line per MTP round (K, tokens emitted, draft / verify / round ms, cost-model state) to stderr (#2239).</summary>
+    public static bool RoundTraceEnabled { get; } = Environment.GetEnvironmentVariable("DOTLLM_MTP_TRACE_ROUNDS") == "1";
+
     /// <summary>One-line state of both arms, for the trace.</summary>
     public string Describe()
     {

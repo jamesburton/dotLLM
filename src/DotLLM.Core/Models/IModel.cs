@@ -25,8 +25,9 @@ public interface IModel : IDisposable
 
     /// <summary>
     /// The MTP draft depth K this model runs best at, or 0 for "no preference". <c>TextGenerator</c> uses it instead of its library default
-    /// (<c>DefaultSpeculativeCandidates</c> = 3) when the caller did not pick a different K. qwen4exp returns 4: its verify rows cost ~11 ms each
-    /// against a ~4 ms draft step, so a 5-row verify still beats three shorter rounds at the measured 3-4 tokens committed per round (#900).
+    /// (<c>DefaultSpeculativeCandidates</c> = 3) when the caller did not pick a different K. The CPU qwen4exp returns 4 (verify rows cost ~11 ms each
+    /// against a ~4 ms draft step, #900); the Vulkan one returns 2: with the small-row verify kernels a 3-row verify is ~31 ms and a 5-row ~38 ms, and draft
+    /// positions 3-4 accept only 0.3 / 0.15, so fixed K=2 ran at 1.30x plain and K=4 at 0.99x (#2239).
     /// </summary>
     int MtpPreferredDraftTokens => 0;
 
