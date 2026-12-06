@@ -67,6 +67,9 @@ internal static class Q4eCudaEnv
 
     public static string? Ptx()
     {
+        // DOTLLM_Q4E_PTX_DIR: a directory holding a (mutated) qwen4exp.ptx, for the kernel-mutant runs of "Prove the Test Can Fail" (no rebuild of the managed side).
+        string? over = Environment.GetEnvironmentVariable("DOTLLM_Q4E_PTX_DIR");
+        if (!string.IsNullOrEmpty(over)) return File.Exists(Path.Combine(over, "qwen4exp.ptx")) ? over : null;
         foreach (var d in new[] { Path.Combine(AppContext.BaseDirectory, "ptx"), Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "native", "ptx") })
         {
             string full = Path.GetFullPath(d);
