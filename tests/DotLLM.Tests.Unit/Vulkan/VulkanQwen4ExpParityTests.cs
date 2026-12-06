@@ -486,6 +486,79 @@ public sealed class VulkanQwen4ExpParityTests
     }
 
     /// <summary>
+    /// #2239 P3/D3: the host PLE step overlapped with the recording of the layers after it (<c>PleOverlap</c>) gives the inline step's logits bit for bit, on a
+    /// short prefill, a run of consecutive 1-row decode steps with DIFFERENT tokens (a stale previous-token PLE or a wrong-row PLE changes the state the next
+    /// step reads), a 3-row verify forward and a per-half-layer split prefill. Every arm runs after a poison forward on different ids; a control asserts the
+    /// poison really changes the logits; the counter proves the overlapped path ran (and only in the overlap arm).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(22)]
+    [InlineData(4)]
+    public void PleOverlap_IsBitIdenticalToInlineStep(int variant)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        bool prior = VulkanQwen4ExpTransformerModel.PleOverlap;
+        int priorSplit = VulkanQwen4ExpTransformerModel.SplitAbove;
+        try
+        {
+            using var rig = new Q4eRig(Build(variant), spvDir);
+            int V = rig.Config.VocabSize;
+            var poisonIds = Ids(40, V, seed: 977);
+            var ids = Ids(40, V, seed: 41);
+            List<float[]> Run(bool overlap, int splitAbove, out long overlapped)
+            {
+                VulkanQwen4ExpTransformerModel.PleOverlap = false;
+                VulkanQwen4ExpTransformerModel.SplitAbove = 1000000;
+                rig.Vk.Forward(poisonIds, Enumerable.Range(0, 40).ToArray(), -1);   // poison: different sequence, resets the state
+                VulkanQwen4ExpTransformerModel.PleOverlap = overlap;
+                VulkanQwen4ExpTransformerModel.SplitAbove = splitAbove;
+                long o0 = rig.Vk.PleOverlapped;
+                var outs = new List<float[]>();
+                int pos = 0;
+                void Step(int n)
+                {
+                    outs.Add(Q4eRig.Row(rig.Vk.Forward(ids.AsSpan(pos, n), Enumerable.Range(pos, n).ToArray(), -1), 0));
+                    pos += n;
+                }
+                Step(17);                                   // prefill (split per half layer when splitAbove < 17)
+                for (int i = 0; i < 4; i++) Step(1);        // consecutive decode steps, distinct tokens
+                Step(3);                                    // MTP-style verify rows
+                Step(1);
+                overlapped = rig.Vk.PleOverlapped - o0;
+                return outs;
+            }
+            foreach (int splitAbove in new[] { 1000000, 8 })
+            {
+                var inline = Run(false, splitAbove, out long n0);
+                var over = Run(true, splitAbove, out long n1);
+                var over2 = Run(true, splitAbove, out _);
+                Assert.Equal(0, n0);
+                Assert.Equal(7, n1);   // every forward (prefill, 4 decode, verify, decode) overlapped
+                Assert.Equal(inline.Count, over.Count);
+                for (int k = 0; k < inline.Count; k++)
+                    for (int i = 0; i < inline[k].Length; i++)
+                    {
+                        Assert.True(BitConverter.SingleToInt32Bits(inline[k][i]) == BitConverter.SingleToInt32Bits(over[k][i]), $"splitAbove {splitAbove} step {k}: logit {i} {inline[k][i]:G9} vs {over[k][i]:G9}");
+                        Assert.True(BitConverter.SingleToInt32Bits(inline[k][i]) == BitConverter.SingleToInt32Bits(over2[k][i]), $"splitAbove {splitAbove} repeat step {k}: logit {i}");
+                    }
+                Assert.Contains(inline[0], x => x != 0f);
+                // Control: the decode steps really carry state (consecutive steps differ).
+                Assert.NotEqual(inline[1], inline[2]);
+            }
+            VulkanQwen4ExpTransformerModel.PleOverlap = false;
+            VulkanQwen4ExpTransformerModel.SplitAbove = 1000000;
+            var poisonOnly = Q4eRig.Row(rig.Vk.Forward(poisonIds.AsSpan(0, 17), Enumerable.Range(0, 17).ToArray(), -1), 0);
+            var idsOnly = Q4eRig.Row(rig.Vk.Forward(ids.AsSpan(0, 17), Enumerable.Range(0, 17).ToArray(), -1), 0);
+            Assert.NotEqual(poisonOnly, idsOnly);
+        }
+        finally
+        {
+            VulkanQwen4ExpTransformerModel.PleOverlap = prior;
+            VulkanQwen4ExpTransformerModel.SplitAbove = priorSplit;
+        }
+    }
+
+    /// <summary>
     /// #2239 P2: row-blocked gated-residual reads (<c>GrRowBlock</c>) give the unblocked forward's logits bit for bit. Variant 23 carries the released
     /// file's Q8_0 GR down + inject, so the reads take the fused norm + inject arm (the only one that blocks); the counters prove the blocked path ran
     /// with the expected block count. The cases cover an exact split (256 / 128), a trailing partial block (160 / 64: 64 + 64 + 32) and a short tail
