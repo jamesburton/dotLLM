@@ -651,7 +651,7 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         var cpuDelta = cpuAd.Zip(cpuBase, (a, b) => a - b).ToArray();
         float[] Delta(float[] ad) => ad.Zip(gpuBase, (a, b) => a - b).ToArray();
         float healthy = MaxDiff(cpuDelta, Delta(GpuRun(gpu, ids, adapter)));
-        if (compact) Assert.True(gpu.StagedLoraHook!.TmpBf16Override, "the compact arm did not run the BF16 stage-1 tmp");
+        if (compact) Assert.True(gpu.StagedLoraHook!.TmpBf16Effective, "the compact arm did not run the BF16 stage-1 tmp");
         gpu.LoraMutation = mutant;
         float diff;
         try { diff = MaxDiff(cpuDelta, Delta(GpuRun(gpu, ids, adapter))); }
