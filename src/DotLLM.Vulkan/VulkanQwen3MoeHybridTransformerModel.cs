@@ -103,7 +103,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     private readonly VulkanDevice.Buffer? _moeUnitScale;
 
     /// <summary>Which routed-MoE fast paths were RECORDED (test hook: proves a branch was taken, not merely that a kernel exists).</summary>
-    internal enum MoePath { GroupedPrefill, GroupedGateUpNotQ4K, GroupedLegacyDown, GroupedMmqPrefill, MmvqDown, MmvqLegacyDown, FusedDecode, IqMmvqGateUp, IqMmvqDown, GroupedIqGateUp, GroupedIqDown, SharedOverlap, GroupedIqMmq, IndexedMmqDown, GroupedCm1GateUp, KQuantMmvqGateUp, TokenGroupedGateUp, TokenGroupedDown, TokenGroupedSwiGluQuant }
+    internal enum MoePath { GroupedPrefill, GroupedGateUpNotQ4K, GroupedLegacyDown, GroupedMmqPrefill, MmvqDown, MmvqLegacyDown, FusedDecode, IqMmvqGateUp, IqMmvqDown, GroupedIqGateUp, GroupedIqDown, SharedOverlap, GroupedIqMmq, IndexedMmqDown, GroupedCm1GateUp, KQuantMmvqGateUp, TokenGroupedGateUp, TokenGroupedDown, TokenGroupedSwiGluQuant, TokenGroupedDownF32In }
     internal readonly long[] MoePathCounts = new long[Enum.GetValues<MoePath>().Length];
 
     /// <summary>Record-time counters for the 2..8-row fast paths (#876): prove a fast path ran by counting, not by IsSupported.</summary>
@@ -1821,6 +1821,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// </summary>
     internal static bool TokenGroupedFusedSwiGlu { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_SWIGLUQ") == "1";
 
+    /// <summary>
+    /// #2239 D4: a token-grouped Q5_K routed down (2..8-row verify steps) reads the F32 gate/up rows with the SwiGLU fused into the load, the way the one-row D1 does
+    /// (llama.cpp's K &lt; 2048 rule on AMD): no SwiGLU dispatch, no Q8_1 quantize. On by default; <c>DOTLLM_VK_MOE_TG_DOWN_F32IN=0</c> at startup or setting this (A/B) keeps the quantize + dp4a token-grouped down.
+    /// </summary>
+    internal static bool TokenGroupedDownF32In { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_DOWN_F32IN") != "0";
+
+    /// <summary>Output rows per workgroup of the F32-activation token-grouped down (0 = 2). Runtime A/B knob (<c>DOTLLM_VK_MOE_TG_DOWN_F32IN_NR</c>).</summary>
+    internal static int TokenGroupedDownF32InRows { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_DOWN_F32IN_NR"), out int fnr) ? fnr : 0;
+
     private bool TokenGroupedRows(int seqLen, int topK, bool lora, VulkanQwen3MoeMoeUpload.LayerBundle moeW)
         => TokenGroupedEnabled && seqLen >= 2 && seqLen <= TokenGroupedMaxRows && seqLen < GroupedMinTokens
            && seqLen * topK <= MoeIndexedMatmulTokenGroupedKernel.MaxRows
@@ -2769,7 +2778,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         var tgDown = !grouped && tgHost && TokenGroupedRows(seqLen, topK, lora, moeW)
             && _kernels.MoeTg(moeW.W2QuantType, TokenGroupedDownRows) is { } tgd && (hidden % tgd.RowsPerGroup) == 0 && (interm % 256) == 0 ? tgd : null;
         // ... and SwiGLU + the down projection's Q8_1 quantize in one dispatch (bit-identical to the pair; the F32 activation is only read by LoRA).
-        bool tgSwiGluQuant = tgDown is not null && TokenGroupedFusedSwiGlu && _kernels.SwiGluQuantizeRows is not null && (interm % 32) == 0;
+        // #2239 D4: Q5_K down at a small intermediate: SwiGLU fused into an F32-activation token-grouped down (supersedes the Q8_1 variants below).
+        MoeIndexedMatmulQ5KF32InSwigluTokenGroupedKernel? tgDownF32 = null;
+        if (tgDown is not null && TokenGroupedDownF32In && _currentLora is null && moeW.W2QuantType == QuantizationType.Q5_K && interm <= Q5KDownF32InMaxK
+            && _kernels.MoeTgQ5KDownF32In(TokenGroupedDownF32InRows) is { } tgf && (hidden % tgf.RowsPerGroup) == 0)
+            tgDownF32 = tgf;
+        bool tgSwiGluQuant = tgDown is not null && tgDownF32 is null && TokenGroupedFusedSwiGlu && _kernels.SwiGluQuantizeRows is not null && (interm % 32) == 0;
         if (!fusedGlue && tgGateUp is null)   // the token-grouped gate/up reads the per-token rows (xDiv = topK): no broadcast
         {
             // 3. Broadcast NormOutput[seqLen, hidden] → MoeExpandedInput[seqLen*topK, hidden].
@@ -2912,7 +2926,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         }
 
         // 5. SwiGLU: silu(gate) * up
-        if (tgSwiGluQuant)
+        if (tgDownF32 is not null) { }   // fused into the F32-activation down below
+        else if (tgSwiGluQuant)
         {
             CountMoePath(MoePath.TokenGroupedSwiGluQuant);
             _kernels.SwiGluQuantizeRows!.Record(cmdBuf, _state.MoeGateInter, _state.MoeUpInter, _state.MoeSiluInterXq, _state.MoeSiluInterXds, n: expandedRows * interm, oai: false);
@@ -2932,7 +2947,14 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             && _kernels.MoeIndexedMatmulQ5KMmq is not null
             && moeW.W2QuantType == QuantizationType.Q5_K
             && (interm % MoeIndexedMatmulQ5KMmqKernel.Q5_KGroupSize) == 0;
-        if (tgDown is not null)
+        if (tgDownF32 is not null)
+        {
+            CountMoePath(MoePath.TokenGroupedDown);
+            CountMoePath(MoePath.TokenGroupedDownF32In);
+            tgDownF32.Record(cmdBuf, moeW.W2Bank, _state.MoeGateInter, _state.MoeUpInter, _state.MoeTopkIndices, _state.MoeDownRows,
+                m: hidden, k: interm, n: expandedRows, numExperts: numE, tokensPerPass: Math.Min(seqLen, MoeIndexedMatmulTokenGroupedKernel.MaxTokensPerPass));
+        }
+        else if (tgDown is not null)
         {
             if (!tgSwiGluQuant)
             {
