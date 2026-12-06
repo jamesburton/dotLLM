@@ -89,8 +89,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             // #2168 / #2252: the CPU model's admission (DoRA, names, layer kinds, shapes, the model-level head mixer), every refusal a LoraNotSupportedException naming the site
             // (server 400 lora_not_supported). The Qwen3.5 name check below does not know the gated-residual mixers (they are not Qwen3.5 sites: adding them there would let the
             // Qwen3.5 hosts admit a site they have no hook for), so a qwen4exp trunk stops here after confirming the device layers really hold the MoE sites it admitted.
-            // This host loads no Edge0 skeleton (CudaModelLoader refuses it), so there is no Edge0 MoE layer to exclude.
-            Qwen4ExpLoraContext.RequireAcceptable(adapter, Config, isEdge0MoeLayer: null, nameof(CudaQwen3MoeHybridTransformerModel));
+            // An Edge0 skeleton loads on this host (#2183): its routed-expert / router sites are refused by name (#2260), and every MoE layer runs through the Edge0 pack, which has no hook for the shared expert either.
+            if (_edge0 is not null) RequireNoEdge0MoeSites(adapter);
+            Qwen4ExpLoraContext.RequireAcceptable(adapter, Config, _edge0 is null ? null : static _ => true, nameof(CudaQwen3MoeHybridTransformerModel));
             if (adapter.EnumerateWeights() is { } entries)
                 foreach (var (layer, proj, _, _) in entries)
                     if (Qwen4ExpLoraSites.IsMoeNonExpert(proj) && NonExpertSiteShape(layer, proj) is null)
