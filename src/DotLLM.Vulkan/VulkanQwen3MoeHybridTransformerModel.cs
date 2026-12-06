@@ -1380,7 +1380,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         {
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
             vkCache.RecordUpdate(cmdBuf, _state.K, _state.V, positions, seqLen, absoluteLayerIdx, Q4AttentionHook?.F16Writer);
-            if (vkCache.Storage == VulkanKvStorage.F16) KernelSupport.ComputeToComputeBarrier(cmdBuf);   // the convert kernel is a compute writer
+            if (vkCache.Storage != VulkanKvStorage.F32) KernelSupport.ComputeToComputeBarrier(cmdBuf);   // the F16 / Q8_0 convert kernels are compute writers
             else KernelSupport.TransferToComputeBarrier(cmdBuf);
             TmStage("ar_kvwrite", seqLen);
             kSrc = vkCache.GetKeysBuffer(absoluteLayerIdx);
@@ -1403,7 +1403,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             && hook.RecordAttention(cmdBuf, absoluteLayerIdx, seqLen, positions, kSrc, vSrc, ((VulkanNemotronHKvCache)kvCache).Storage);
 
         if (!hookHandled && kvCache is VulkanNemotronHKvCache { Storage: not VulkanKvStorage.F32 })
-            throw new InvalidOperationException("An F16 KV cache can only be attended by the QSA gather kernel (the dense kernels read F32); " +
+            throw new InvalidOperationException("A non-F32 (F16 or Q8_0) KV cache can only be attended by the QSA kernels (the dense kernels read F32); " +
                                                 "the QSA hook is missing or disabled for this forward.");
 
         if (hookHandled)

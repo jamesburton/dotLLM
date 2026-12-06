@@ -201,7 +201,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
 /// </summary>
 internal interface IQ4AttentionHook
 {
-    /// <remarks><paramref name="kvStorage"/> is the element format of <paramref name="kSrc"/> / <paramref name="vSrc"/>; an F16 cache MUST be handled (true), the dense kernels cannot read it.</remarks>
+    /// <remarks><paramref name="kvStorage"/> is the element format of <paramref name="kSrc"/> / <paramref name="vSrc"/>; a non-F32 cache (F16 or Q8_0) MUST be handled (true), the dense kernels cannot read it.</remarks>
     bool RecordAttention(nint cmd, int layer, int seqLen, ReadOnlySpan<int> positions, VulkanDevice.Buffer kSrc, VulkanDevice.Buffer vSrc,
         VulkanKvStorage kvStorage = VulkanKvStorage.F32);
 

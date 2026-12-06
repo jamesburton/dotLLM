@@ -55,7 +55,7 @@ internal static class QsaBench
         device.Upload(MemoryMarshal.AsBytes<uint>(Pack(rng, (long)tokens * kvStride, 2f)), bV);
         device.Upload(MemoryMarshal.AsBytes<int>(sel), bSel);
 
-        void Rec(nint cmd) => k.RecordAttention(cmd, bQ, bK, bV, bSel, bPart, bMs, bOut, 0, Q, first, heads, kvHeads, headDim, block, budget, splits, true);
+        void Rec(nint cmd) => k.RecordAttention(cmd, bQ, bK, bV, bSel, bPart, bMs, bOut, 0, Q, first, heads, kvHeads, headDim, block, budget, splits, VulkanKvStorage.F16);
         float[] Download(int variant)
         {
             Qwen4ExpQsaKernels.CoopmatGather = variant != 0;
