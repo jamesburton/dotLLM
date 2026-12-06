@@ -612,9 +612,10 @@ public sealed class VulkanQwen4ExpLoraTests : IDisposable
             Assert.True(effect > 1e-3f, $"{weight}: the adapter does not move the unblocked logits ({effect:E3})");
             Assert.True(RelL2(blockedAd, blockedBase) > 1e-3f, $"{weight}: the blocked-config adapter run equals the no-adapter run: the delta was dropped");
             Assert.Equal(0L, adBlocked);
-            Assert.Equal(2L * rig.Config.NumLayers, adFallbacks);
+            // inject: #2252's fused-kernel bypass already removes the blocked precondition (normInject false), so the guard is never consulted
+            Assert.Equal(blockedWouldDropIt ? 2L * rig.Config.NumLayers : 0L, adFallbacks);
             Assert.True(guarded < 1e-6f, $"{weight}: guarded blocked-config run departs from the unblocked run by {guarded:E3}");
-            Assert.Equal(baseBlocked, mutBlocked);
+            Assert.Equal(blockedWouldDropIt ? baseBlocked : 0L, mutBlocked);
             if (blockedWouldDropIt) Assert.True(mutant > 1e-3f, $"{weight}: the unguarded blocked read was not caught ({mutant:E3})");
         }
         finally { VulkanQwen4ExpTransformerModel.GrRowBlock = priorBlock; VulkanQwen4ExpTransformerModel.GrBlockedLoraGuard = priorGuard; }
