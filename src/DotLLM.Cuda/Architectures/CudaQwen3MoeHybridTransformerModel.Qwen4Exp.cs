@@ -532,11 +532,24 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         long n = (long)tc * q4.Streams * Config.HiddenSize;
         if (!q4.Reference)
         {
-            // Compact: the BF16 residual goes to the host as is and is widened / narrowed there with exactly the device conversions (BF16 -> F32 is exact,
-            // F32 -> BF16 rounds to nearest even), so no F32 device staging is needed.
+            // Compact: the BF16 residual goes to the host as is. Default (f32) widens / narrows there with exactly the device conversions (BF16 -> F32 is exact, F32 -> BF16 rounds
+            // to nearest even), so no F32 device staging is needed. DOTLLM_CUDA_Q4E_PLE_STAGE=bf16 (#2228) skips the F32 host copy too: the branch reads the BF16 bits and rounds once
+            // after its F32 adds (Qwen4ExpPleBranch.ApplyBf16), staging 2 bytes per element instead of 6. Proven: the branch's output is bit-identical to the f32 path per op (unit tests on the branch, same inputs).
+            // NOT proven: end-to-end greedy text on the real model. The f32-vs-bf16 greedy text differed there, but that run is confounded by #2270 (the CPU expert leg's timing-chosen GPU/CPU split makes logits
+            // non-deterministic run to run) and had no same-arm control, so it neither confirms nor refutes the per-op identity at model level.
             _stream.Synchronize();
-            if (q4.PleHost is null || q4.PleHost.Length < n) q4.PleHost = new float[n];
             if (q4.PleHostBf16 is null || q4.PleHostBf16.Length < n) q4.PleHostBf16 = new ushort[n];
+            if (PleStageBf16)
+            {
+                fixed (ushort* bp = q4.PleHostBf16)
+                {
+                    CudaDriverApi.cuMemcpyDtoH_v2((nint)bp, q4.Residual, (nuint)(n * sizeof(ushort))).ThrowOnError();
+                    ple.ApplyBf16(tokens, q4.PleState[layer]!, new Span<ushort>(bp, checked((int)n)));
+                    CudaDriverApi.cuMemcpyHtoD_v2(q4.Residual, (nint)bp, (nuint)(n * sizeof(ushort))).ThrowOnError();
+                }
+                return;
+            }
+            if (q4.PleHost is null || q4.PleHost.Length < n) q4.PleHost = new float[n];
             fixed (ushort* bp = q4.PleHostBf16)
             fixed (float* hp = q4.PleHost)
             {
@@ -559,6 +572,21 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         }
         _kernels.LaunchQ4eResidualFromF32(q4.Reference, q4.Xn, q4.Residual, n, streamH);
     }
+
+    /// <summary>Test seam (#2228): host staging of the n-gram layer's residual, true = BF16 bits, false = F32; null follows <c>DOTLLM_CUDA_Q4E_PLE_STAGE</c> (<c>f32</c> by default).</summary>
+    internal bool? PleStageBf16Override { get; set; }
+
+    /// <summary>Host bytes currently held for the n-gram layer's residual staging (F32 copy + BF16 bounce, or BF16 alone); for the #2228 byte accounting.</summary>
+    internal long PleStagingBytes => (_q4?.PleHost?.Length ?? 0) * 4L + (_q4?.PleHostBf16?.Length ?? 0) * 2L;
+
+    private static bool? s_pleStageBf16Env;
+
+    private bool PleStageBf16 => PleStageBf16Override ?? (s_pleStageBf16Env ??= ParsePleStageEnv(Environment.GetEnvironmentVariable("DOTLLM_CUDA_Q4E_PLE_STAGE")));
+
+    /// <summary>Unset or <c>f32</c> = F32 host staging (default until decided), <c>bf16</c> = BF16 staging; any other value is an error rather than a silent default.</summary>
+    internal static bool ParsePleStageEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? false
+        : v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
+        : throw new ArgumentException($"DOTLLM_CUDA_Q4E_PLE_STAGE='{v}' is not one of f32, bf16.");
 
     /// <summary>F32 -> BF16 round to nearest even, as <c>__float2bfloat16_rn</c> (NaN -> the canonical quiet NaN 0x7FFF).</summary>
     internal static ushort Q4Bf16RoundNearestEven(float f)
