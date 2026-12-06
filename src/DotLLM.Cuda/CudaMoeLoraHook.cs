@@ -290,7 +290,8 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
             throw new NotSupportedException("CUDA qwen4exp LoRA: lora_delta_f16act.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
         if (Mutation == Mutant.DropScale) scale = 1f;
         int rank = _weights.Rank;
-        bool bf16 = TmpBf16;
+        // The F16-activation kernels have F32 and BF16 stage-1 tmp only (no q8_0 variant): a q8_0 hook runs these few small mixer sites with BF16 tmp (wider than q8_0, so never less accurate).
+        bool bf16 = Storage != TmpStorage.F32;
         EnsureTmp((long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
         var mode = bf16 ? CudaKernels.LoraTmpMode.Bf16 : CudaKernels.LoraTmpMode.F32;
         kernels.LaunchLoraDeltaF16Act(xF16, b, a, _tmp, yF16, rows, inDim, outDim, rank, scale, stream, mode);
