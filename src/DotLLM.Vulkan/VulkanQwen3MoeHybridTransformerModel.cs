@@ -3307,10 +3307,10 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
            && _state.SharedXq is not null && _state.SharedXds is not null && _state.SharedSiluXq is not null && _state.SharedSiluXds is not null;
 
     /// <summary>
-    /// #2239 P4 A/B switch (<c>DOTLLM_VK_SHARED_CM1=1</c> to default on): the prefill shared-expert gate/up run as int8-coopmat GEMMs on Q8_1 rows.
-    /// Off by default until measured.
+    /// #2239 P4 switch (<c>DOTLLM_VK_SHARED_CM1</c>, default 2): the prefill shared-expert gate/up run as int8-coopmat GEMMs on Q8_1 rows
+    /// (1 = two GEMMs + SwiGLU pass, 2 = one fused gate+up+SwiGLU dispatch, 0 = the F16-coopmat GEMMs of before).
     /// </summary>
-    internal static int SharedCm1 { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_SHARED_CM1"), out int sc1) ? sc1 : 0;   // 0 off, 1 two int8-coopmat GEMMs, 2 one fused gate+up+SwiGLU dispatch
+    internal static int SharedCm1 { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_SHARED_CM1"), out int sc1) ? sc1 : 2;   // 0 off, 1 two int8-coopmat GEMMs, 2 one fused gate+up+SwiGLU dispatch
 
     /// <summary>Record-time count of shared-expert gate/up pairs that took the int8-coopmat path (proof hook).</summary>
     internal long SharedCm1Dispatches { get; private set; }
