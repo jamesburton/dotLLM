@@ -96,8 +96,9 @@ public static class CudaModelLoader
 
             case Architecture.Qwen3MoeHybrid:
             {
+                // #2261: --cpu-moe / --n-cpu-moe / auto keep the routed experts of the leading layers on the CPU when they do not fit.
                 var moe = Architectures.CudaQwen3MoeHybridTransformerModel
-                    .LoadFromGguf(gguf, config, deviceId);
+                    .LoadFromGguf(gguf, config, deviceId, ptxDir, MoeOffloadOptions.WithEnvironmentFallback(moeOffload));
                 return (moe, size => moe.CreateKvCache(size));
             }
 

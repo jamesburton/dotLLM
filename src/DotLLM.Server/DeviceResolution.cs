@@ -276,14 +276,14 @@ public static class DeviceModelLoader
             c => DotLLM.Cuda.CudaAutoSplit.Blocker(gguf, c));
 
     /// <summary>
-    /// True when a CUDA load of this model may keep its routed experts on the host (#1070: <c>nemotron_h_moe</c> with
+    /// True when a CUDA load of this model may keep its routed experts on the host (#1070: <c>nemotron_h_moe</c>; #2184 / #2261: the Qwen3.5 / 3.6 MoE hybrid and <c>qwen4exp</c> CPU leg; with
     /// <c>--moe-offload</c> not <c>off</c>), so weights larger than free VRAM are not by themselves a reason to refuse it.
     /// </summary>
     /// <param name="config">Model configuration (null = unknown, false).</param>
     /// <param name="moeOffload">Offload options, or null for the defaults plus environment.</param>
     /// <returns>True when expert offload can apply.</returns>
     public static bool ExpertOffloadPossible(ModelConfig? config, MoeOffloadOptions? moeOffload)
-        => config?.Architecture is Architecture.NemotronHMoe or Architecture.Qwen4Exp   // Qwen4Exp: CUDA CPU-expert leg (#2184), so a 12 GB card is not refused up front
+        => config?.Architecture is Architecture.NemotronHMoe or Architecture.Qwen3MoeHybrid or Architecture.Qwen4Exp   // Qwen4Exp: CUDA CPU-expert leg (#2184), so a 12 GB card is not refused up front; Qwen3MoeHybrid: #2261
            && (moeOffload ?? MoeOffloadOptions.WithEnvironmentFallback(null)).Mode != MoeOffloadMode.Off;
 
     /// <summary>Same, with the device inventory and the per-device loader injected (testable without hardware).</summary>

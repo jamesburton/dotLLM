@@ -8,7 +8,7 @@ using DotLLM.Models.Gguf;
 namespace DotLLM.Cuda.Architectures;
 
 /// <summary>
-/// Routed experts on the CPU for the hybrid host (#2184, Qwen4Exp): <c>--cpu-moe</c> / <c>--n-cpu-moe</c>, or <c>auto</c> when the expert banks do not
+/// Routed experts on the CPU for the hybrid host (#2184 Qwen4Exp, #2261 Qwen3.5 / 3.6 MoE hybrid): <c>--cpu-moe</c> / <c>--n-cpu-moe</c>, or <c>auto</c> when the expert banks do not
 /// fit the device. A CPU-expert layer keeps its banks in the mmap'd GGUF (no device copy, no pinned or host second copy of the weights) and runs them
 /// through the generic CUDA MoE host's CPU leg (<see cref="CudaMoeHostExperts"/>, #1187): only activations cross the link. The router, the shared
 /// expert, attention / GDN and everything else stay on the device. Multi-token calls stream part of the experts to the device through
@@ -40,6 +40,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>The load-time placement decision (for logs and tests), or null when no offload was considered.</summary>
     public string? MoeOffloadSummary { get; private set; }
 
+    /// <summary>The placement plan's measured free device bytes (at planning, after the PTX modules loaded) and its estimate of the device weights it then uploaded, for checking the estimate against the real upload; null without a plan.</summary>
+    internal (long FreeBytes, long DeviceBytes)? PlannedDeviceBytes { get; private set; }
+
     /// <summary>Bytes of each layer's routed expert banks (gate + up + down) as stored in the file.</summary>
     internal static long[] RoutedBytesPerLayer(IReadOnlyDictionary<string, GgufTensorDescriptor> tensors, int numLayers)
     {
@@ -53,9 +56,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
 
     /// <summary>
     /// Device bytes of the trunk with every expert resident: the file's tensors of the <paramref name="config"/> layers and the globals, without the
-    /// n-gram table (host) and the MTP block; the shared expert stays in its file quantization (#2184), the router is F32.
+    /// n-gram table (host) and the MTP block; the router is F32. The shared expert stays in its file quantization on the Qwen4Exp host (#2184) but is uploaded as F32 on the Qwen3.5 / 3.6 host (#2261), which the estimate counts at 4 bytes per element.
     /// </summary>
-    internal static long EstimateDeviceWeightBytes(GgufFile gguf, ModelConfig config, bool routerOnHost = false)
+    internal static long EstimateDeviceWeightBytes(GgufFile gguf, ModelConfig config, bool qwen4Exp = true, bool routerOnHost = false)
     {
         long total = 0;
         foreach (var t in gguf.Tensors)
@@ -72,6 +75,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
                     total += t.Shape.ElementCount * sizeof(float);   // the router is F32 on the device
                     continue;
                 }
+                if (!qwen4Exp && n.Contains("_shexp.weight", StringComparison.Ordinal))
+                {
+                    total += t.Shape.ElementCount * sizeof(float);   // #2261: the Qwen3.5 / 3.6 host widens the shared expert to F32 (UploadMoeLayer sharedRaw: false)
+                    continue;
+                }
             }
             total += Dequantize.RowByteSize(t.Shape[0], t.QuantizationType) * (t.Shape.ElementCount / t.Shape[0]);
         }
@@ -83,10 +91,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// layers' experts on the CPU that bring the device weights plus the reserve (default 512 MiB) plus an F16 KV cache for the served context (default
     /// 4096 tokens, attention layers only) under the free device memory, and leaves room for the GPU leg's expert ring once any layer is on the CPU.
     /// </summary>
-    private static (int CpuLayers, string Summary) PlanHybridCpuMoe(MoeOffloadOptions options, GgufFile gguf, ModelConfig config, int attentionLayers)
+    private static (int CpuLayers, string Summary, long FreeBytes, long DeviceBytes) PlanHybridCpuMoe(MoeOffloadOptions options, GgufFile gguf, ModelConfig config, int attentionLayers, bool qwen4Exp = true)
     {
         long[] routed = RoutedBytesPerLayer(gguf.TensorsByName, config.NumLayers);
-        long weightBytes = EstimateDeviceWeightBytes(gguf, config);
+        long weightBytes = EstimateDeviceWeightBytes(gguf, config, qwen4Exp);
         CudaDriverApi.cuMemGetInfo_v2(out nuint free, out _).ThrowOnError();
         int ctx = Math.Min(options.ContextTokens ?? 4096, config.MaxSequenceLength);
         long kvBytes = (long)ctx * attentionLayers * 2 * config.NumKvHeads * config.HeadDim * sizeof(ushort);
@@ -95,7 +103,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             ? CudaMoeExpertStream.RingBytes(routed.Max() / moe.NumExperts) * DistinctMoeLayouts(gguf.TensorsByName, config.NumLayers)
             : 0;
         // Plan and admission in one pure step (every mode is admitted, off included; see PlanAndAdmit).
-        int cpu = PlanAndAdmit(options, routed, weightBytes, (long)free, reserve, ringBytes, out long kept);
+        int cpu = PlanAndAdmit(options, routed, weightBytes, (long)free, reserve, ringBytes, out long kept, HostLabel(qwen4Exp));
         int n = 0;
         for (int l = 0; l < routed.Length; l++)
             if (l < cpu && routed[l] > 0)
@@ -104,12 +112,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
                 // The CPU leg reads quantized banks from the mapping; this host skips the F32 copies of F32 banks (synthetic checkpoints only), so it refuses them by name.
                 foreach (string p in new[] { "gate", "up", "down" })
                     if (gguf.TensorsByName.TryGetValue($"blk.{l}.ffn_{p}_exps.weight", out var t) && t.QuantizationType is QuantizationType.F32)
-                        throw new NotSupportedException($"Qwen4Exp CUDA: routed experts on the CPU leg (--cpu-moe / --n-cpu-moe / auto) need quantized banks; blk.{l}.ffn_{p}_exps.weight is F32.");
+                        throw new NotSupportedException($"{HostLabel(qwen4Exp)} CUDA: routed experts on the CPU leg (--cpu-moe / --n-cpu-moe / auto) need quantized banks; blk.{l}.ffn_{p}_exps.weight is F32.");
             }
         string summary = $"MoE experts on CPU: {n} of {config.NumLayers} layer(s) (--n-cpu-moe {(cpu == MoeOffloadOptions.AllLayers ? "all" : cpu.ToString())}), "
             + $"{kept / 1048576} MiB read from the mmap'd GGUF; {(weightBytes - kept) / 1048576} MiB device weights, {(long)free / 1048576} MiB free, "
             + $"{reserve / 1048576} MiB reserved (KV for {ctx} tokens included).";
-        return (cpu, summary);
+        return (cpu, summary, (long)free, weightBytes - kept);
     }
 
     /// <summary>
@@ -125,9 +133,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <param name="reserve">Bytes to leave free (reserve + KV cache).</param>
     /// <param name="ringBytes">Streaming ring bytes (0 when the GPU leg is off).</param>
     /// <param name="kept">Bytes of routed banks left on the CPU.</param>
+    /// <param name="hostLabel">Host name for the refusal message.</param>
     /// <returns>Layers whose index is below the result keep their experts on the CPU.</returns>
     /// <exception cref="DeviceMemoryAdmissionException">The device weights plus the reserve do not fit the free memory.</exception>
-    internal static int PlanAndAdmit(MoeOffloadOptions options, long[] routed, long weightBytes, long free, long reserve, long ringBytes, out long kept)
+    internal static int PlanAndAdmit(MoeOffloadOptions options, long[] routed, long weightBytes, long free, long reserve, long ringBytes, out long kept, string hostLabel = "Qwen4Exp")
     {
         int cpu = CudaTransformerModel.PlanCpuMoeLayers(options, routed, autoEligible: true, weightBytes, free, reserve);
         if (cpu > 0 && ringBytes > 0)
@@ -135,7 +144,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         kept = 0;
         for (int l = 0; l < routed.Length; l++)
             if (l < cpu && routed[l] > 0) kept += routed[l];
-        AdmitDeviceWeights(free, weightBytes - kept, reserve, options.Mode);
+        AdmitDeviceWeights(free, weightBytes - kept, reserve, options.Mode, hostLabel);
         return cpu;
     }
 
@@ -143,15 +152,18 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// Admission before allocation (#2184): throws <see cref="DeviceMemoryAdmissionException"/> when <paramref name="deviceBytes"/> plus
     /// <paramref name="reserve"/> do not fit <paramref name="free"/>. Runs in every offload mode, <c>off</c> included.
     /// </summary>
-    internal static void AdmitDeviceWeights(long free, long deviceBytes, long reserve, MoeOffloadMode mode)
+    internal static void AdmitDeviceWeights(long free, long deviceBytes, long reserve, MoeOffloadMode mode, string hostLabel = "Qwen4Exp")
     {
         if (DeviceMemoryBudget.Fits(free, deviceBytes, reserve)) return;
         string hint = mode == MoeOffloadMode.Off
             ? "--moe-offload off keeps every expert on the device: use --cpu-moe (all experts) or --n-cpu-moe N, or --moe-offload auto, or pass a smaller --ctx-size, or free GPU memory"
             : "pass a smaller --ctx-size, put every expert on the CPU with --cpu-moe, or free GPU memory";
-        throw new DeviceMemoryAdmissionException(DeviceMemoryBudget.DescribeRefusal("Qwen4Exp device weights (routed experts on the CPU where planned)",
+        throw new DeviceMemoryAdmissionException(DeviceMemoryBudget.DescribeRefusal($"{hostLabel} device weights (routed experts on the CPU where planned)",
             deviceBytes, free, reserve, hint));
     }
+
+    /// <summary>Host name for refusal messages.</summary>
+    private static string HostLabel(bool qwen4Exp) => qwen4Exp ? "Qwen4Exp" : "Qwen3.5/3.6 MoE hybrid";
 
     /// <summary>True when <paramref name="layer"/> runs its routed experts on the CPU leg.</summary>
     private bool IsCpuMoeLayer(in DeviceLayer layer) => _moeHostLeg is not null && layer.Moe.GateExpsDevice == 0 && layer.MoeHost is not null;
