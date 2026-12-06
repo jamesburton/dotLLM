@@ -17,7 +17,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         var gdn = new GatedDeltaNetConfig(FullAttnInterval: 4, NVHead: 1, NKHead: 1, DState: 1, DInner: 1, DConv: 2);
         var state = new VulkanQwen3MoeHybridForwardState(device, config, gdn, initialSeqLen: 1);
         var gdnCache = new VulkanGdnStateCache(device, gdn, 0);
-        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim);
+        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim, config.Architecture);
         return new VulkanQwen3MoeHybridTransformerModel(
             device, ownsDevice: false, config, gguf: null, cpuModel: null,
             Array.Empty<DotLLM.Models.Architectures.Qwen3MoeLayerWeights>(), headWeights, state, gdnCache, kernels,
