@@ -172,7 +172,7 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
             while (at < target)
             {
                 int n = Math.Min(512, target - at);
-                using var t = cuda.Forward(Enumerable.Range(at, n).Select(Tok).ToArray(), Enumerable.Range(at, n).ToArray(), -1, kv);
+                using var t = cuda.Forward(Enumerable.Range(at, n).Select(Tok).ToArray(), Enumerable.Range(at, n).ToArray(), -1, kv, lastTokenLogitsOnly: true);
                 at += n;
             }
         }
