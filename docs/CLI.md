@@ -1122,6 +1122,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_CUDA_PQ2_0_MMQ_BN` | Environment variable forcing the PQ2_0 MMQ column tile (16, 32, or 64 for the int8 tensor-core tile); unset picks MmqTileColumns(int, bool)'s width for the token count. | `CudaSmallSGemvDispatch.cs` |
 | `DOTLLM_CUDA_PQ2_0_S1_MULTI` | Environment variable that, when 0, sends seqLen == 1 PQ2_0 decode back to the single-column kernel (default: multi-column S=1). | `CudaSmallSGemvDispatch.cs` |
 | `DOTLLM_CUDA_Q2_0_MMQ` | Environment variable for the in-place upstream-ggml Q2_0 prefill GEMM (issue #2079). On by default (rule 2: the alternative widens every wide Q2_0 projection to an F16 scratch copy for cuBLAS); 0 restores that #2074 dequant + c... | `CudaSmallSGemvDispatch.cs` |
+| `DOTLLM_CUDA_Q4E_PLE_STAGE` | Host bytes currently held for the n-gram layer's residual staging (F32 copy + BF16 bounce, or BF16 alone); for the #2228 byte accounting. | `CudaQwen3MoeHybridTransformerModel.Qwen4Exp.cs` |
 | `DOTLLM_CUDA_Q8_RB_GEMV` | Env switch: DOTLLM_CUDA_Q8_RB_GEMV=0 disables this kernel. | `CudaQ8_0RbGemv.cs` |
 | `DOTLLM_CUDA_Q8_RB_MULTI_SPECIALIZED` | Env switch (issue #492): DOTLLM_CUDA_Q8_RB_MULTI_SPECIALIZED=0 keeps LaunchMulti on the generic _rb_multi kernel, so the specialised entry points can be A/B'd against the exact code that shipped with #486. | `CudaQ8_0RbGemv.cs` |
 | `DOTLLM_CUDA_Q8_STAGED_GEMV` | when DOTLLM_CUDA_Q8_STAGED_GEMV=0 disables the staged kernel. | `CudaQ8_0StagedGemv.cs` |
@@ -1163,12 +1164,14 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_HYBRID_VRAM_LEDGER` | DOTLLM_HYBRID_VRAM_LEDGER=1: log the model-owned KV/staging bytes once (issue #956 Phase 0). | `CudaQwen3HybridDenseTransformerModel.cs` |
 | `DOTLLM_I2S_MOE_BATCHED_GEMM` | Runtime gate for the batched I2_S GEMM kernel (issue #250) in ForwardBitNetI2S's per-expert gate/up/down projections. Mirrors MatMul.I2S.I2SGemmTile's DOTLLM_I2S_TILE convention on the CPU side: defaults to on (when the kernel... | `CudaMoeFfn.cs` |
 | `DOTLLM_KQUANT_GEMV` | K-quant decode GEMV selector (#1298), DOTLLM_KQUANT_GEMV: auto (default, per-shape rule in UseKQuantRows4), rows4 (force the warp-per-row kernel wherever it exists) or large (force the legacy one-row-per-block MMVQ-large kernel... | `CudaKernels.cs` |
-| `DOTLLM_LORA_TMP` | Admits the device memory a batch's adapters need before any of its requests runs (#2131 review): the adapters are staged one at a time (the previous one released first), so the peak is the largest adapter's staging, plus the st... | `CudaMlaLoraHook.cs`, `CudaMoeLoraHook.cs`, `CudaTransformerModel.cs` +11 more |
+| `DOTLLM_LORA_TMP` | Admits the device memory a batch's adapters need before any of its requests runs (#2131 review): the adapters are staged one at a time (the previous one released first), so the peak is the largest adapter's staging, plus the st... | `CudaMlaLoraHook.cs`, `CudaMoeLoraHook.cs`, `CudaTransformerModel.cs` +10 more |
 | `DOTLLM_MMQ_BATCHED_MIN_SEQLEN` | Minimum prefill seqLen (inclusive) at which the batched-MMQ Q4_K kernel is preferred over the dequant->cuBLAS HGEMM fallback - mirrors llama.cpp's MMVQ_MAX_BATCH_SIZE / MMQ_DP4A_MAX_BATCH_SIZE crossover gating (docs/perf/MMA_BA... | `CudaKernels.cs` |
+| `DOTLLM_MTP_HEAD_EXPERTS` | Env var placing the head's routed experts: auto (default: the device when they fit next to the trunk, else the CPU leg), gpu or cpu. | `CudaQwen3MoeHybridTransformerModel.Qwen4ExpMtp.cs` |
 | `DOTLLM_NVFP4_DECODE_GEMV` | Which NVFP4 decode GEMV UseNvfp4Dp4a picks (#1061). Environment variable DOTLLM_NVFP4_DECODE_GEMV=auto\|dp4a\|f32; anything else is Nvfp4DecodeGemv.Auto. | `CudaKernels.cs` |
 | `DOTLLM_PROFILE_LAUNCH` | Launch-ceiling profiling (env DOTLLM_PROFILE_LAUNCH=1). Measures CPU-side kernel-dispatch time (queue all launches, no GPU wait) vs the full forward including the single _stream.Synchronize(). Zero-cost when the env var is unset. | `CudaTransformerModel.cs` |
 | `DOTLLM_Q4E_CUDA_CHUNK` | Rows per internal chunk of a forward (bounds the 4-stream scratch: 2 x rows x streams x hidden x 4 B). DOTLLM_Q4E_CUDA_CHUNK overrides. | `CudaQwen3MoeHybridTransformerModel.Qwen4Exp.cs` |
 | `DOTLLM_Q4E_CUDA_PRECISION` | The environment variable. | `CudaQwen4ExpWeights.cs` |
+| `DOTLLM_Q4E_CUDA_VERBOSE` | (not described in source) | `CudaQwen3MoeHybridTransformerModel.Qwen4ExpMtp.cs` |
 
 #### Engine
 
@@ -1273,7 +1276,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_VK_FUSE_MIXED_MOE` | #1814, on by default (DOTLLM_VK_FUSE_MIXED_MOE=0 restores the per-layer path): single-token decode stays one command buffer when some layers' resident banks miss RecordMoeDecodeFast (Clover's Q8_0 layer 0), recording the genera... | `VulkanQwen3MoeHybridTransformerModel.cs` |
 | `DOTLLM_VK_GDN_CONV_FUSED` | (not described in source) | `VulkanQwen3MoeHybridKernels.cs` |
 | `DOTLLM_VK_GDN_GATE_BF16_NARROW` | #2082: GDN gate BF16 narrowing. Unset: a gate DirectStorage takes is narrowed on the device (no host copy), an aliased gate is kept, a staged gate is narrowed on the host; 1: force host narrowing; 0: off. | `VulkanQwen3MoeHybridWeights.cs` |
-| `DOTLLM_VK_GDN_SCAN_VARIANT` | Raw VkPipeline handle - diagnostics only, so VulkanDevice.GetShaderStatisticsAmd can report this kernel's post-compile VGPR/SGPR/LDS/scratch allocation. No codepath's correctness or performance depends on it. | `GdnScanMultiTokenF32Kernel.cs` |
+| `DOTLLM_VK_GDN_SCAN_VARIANT` | The sg arm reduces across 8 consecutive lanes with subgroupShuffleXor: it needs the shuffle op and a subgroup of >= 8 lanes (wave32 and wave64 both qualify). Anything else, or a missing .spv, stays on RowSplit. Built eagerly so... | `GdnScanMultiTokenF32Kernel.cs` |
 | `DOTLLM_VK_GEMMA4_PLE_GPU` | Creates the Gemma-4 dense-PLE GPU input pipeline (#916): the F32 per_layer_model_proj device copy (mirrors the qwen4exp VulkanQwen4ExpPleGpu approach), its norm weight and the combine kernel. DOTLLM_VK_GEMMA4_PLE_GPU=0 keeps th... | `VulkanTransformerModel.cs` |
 | `DOTLLM_VK_GEMM_SPLITK` | Env var that disables split-K (0) for A/B runs. | `CoopmatSplitK.cs` |
 | `DOTLLM_VK_GMOE_FUSE` | Runtime A/B switch: fuse the routed-expert activation with the Q8_1 quantize of the down input (default on). | `VulkanTransformerModel.cs` |

@@ -198,9 +198,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     private static bool LoraTmpBf16FromEnv() => s_loraTmpBf16Env ??= ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
 
     /// <summary>Unset or <c>bf16</c> means BF16 (the default since 2026-12-03, docs/PRECISION.md E22), <c>f32</c> means F32 (the opt-out); any other value (for example <c>fp32</c>) is an error rather than a silent default.</summary>
-    internal static bool ParseLoraTmpEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
-        : v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? false
-        : throw new ArgumentException($"DOTLLM_LORA_TMP='{v}' is not one of f32, bf16.");
+    internal static bool ParseLoraTmpEnv(string? v) => CudaMoeLoraHook.ParseTmpEnv(v, allowQ8: false) == CudaMoeLoraHook.TmpStorage.Bf16;   // q8_0 (Qwen4-Exp only, #2228) is ignored with a one-time warning here, never an error mid-forward
 
     /// <summary>
     /// Store the stage-1 <c>tmp[rows, rank]</c> as BF16 (2 bytes, widened on read, F32 accumulate) instead of F32 (#2110). Default on (BF16);

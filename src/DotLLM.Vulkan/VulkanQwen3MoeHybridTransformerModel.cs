@@ -2673,8 +2673,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         nint cmdBuf, VulkanQwen3MoeMoeUpload.LayerBundle moeW,
         VulkanDevice.Buffer? postAttnNormWeight, int seqLen, int hidden, float eps, float blockCoresetTopP = 0f)
     {
-        if (_currentLora is not null && (moeW.Edge0 is not null || moeW.Edge0Mtp is not null))
-            throw new LoraNotSupportedException("A LoRA adapter cannot run on Edge0 latent experts (no delta hook).");
+        if (_currentLora is not null && (moeW.Edge0 is not null || moeW.Edge0Mtp is not null) && LoraTargetsMoeSiteOf(_loraLayer))
+            throw new LoraNotSupportedException("A LoRA adapter cannot run on the MoE sites of an Edge0 latent-MoE layer (no delta hook).");   // admission refuses these up front; this is the safety net
         if (moeW.Edge0 is not null) { RecordEdge0MoeLayer(cmdBuf, moeW, seqLen); return; }   // Edge0 latent MoE (G3, #1981)
         if (moeW.Edge0Mtp is not null) { RecordEdge0MtpMoeLayer(cmdBuf, moeW, seqLen); return; }   // Edge0 MTP head experts (G6, #1990)
         int interm = moeW.IntermediateSize;
@@ -2694,7 +2694,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // everything else stages a copy for the serial shared expert (the routed scatter overwrites NormOutput).
         if (postAttnNormWeight is null)
         {
-            if (CanRecordMoeDecodeQ4E(moeW, seqLen, hidden)) { RecordMoeDecodeQ4E(cmdBuf, moeW, hidden); return; }
+            if (CanRecordMoeDecodeQ4E(moeW, seqLen, hidden))
+            {
+                if (LoraRoutes.FusedSingleToken(loraRoutes)) { RecordMoeDecodeQ4E(cmdBuf, moeW, hidden); return; }
+                LoraSingleTokenMoeBypasses++;   // #2161: the fused decode chain has no delta hooks; the indexed chain below applies them
+            }
             RecordCopyBufferRange(cmdBuf, _state.NormOutput, _state.MoeSharedInput, 0, 0, (ulong)((long)seqLen * hidden * sizeof(float)));
             KernelSupport.ComputeTransferFullBarrier(cmdBuf);
         }
@@ -3492,7 +3496,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         if (moeW.SharedExpertGate is not null)
         {
             // #2131: the fused gate-logit + sigmoid + add cannot take a delta; while the adapter targets the gate vector of this layer the decomposed path runs (logit GEMV, delta, sigmoid-gated add).
-            bool gateVectorLora = _currentLora?.Has(LoraMut == LoraMutantVk.WrongLayer ? _loraLayer ^ 1 : _loraLayer, Qwen3MoeHybridLora.SharedGateVectorSite) == true && _currentLora.Scale != 0f;   // #2219: a non-counting probe (the apply below is the read); zero scale keeps the fused path; honours the WrongLayer mutant like ApplyLoraVk
+            bool gateVectorLora = _currentLora?.Has(LoraLayerOf(_loraLayer), Qwen3MoeHybridLora.SharedGateVectorSite) == true && _currentLora.Scale != 0f;   // #2219: a non-counting probe (the apply below is the read); zero scale keeps the fused path; honours the wrong-layer mutants like ApplyLoraVk
             if (seqLen > 1 && (hidden & 3) == 0 && !gateVectorLora && _kernels.MoeSharedGateAdd is { } fusedGate)
             {
                 // Issue #693: gate logit (a 1 x hidden dot per token) + sigmoid + gated add in ONE pass. The M = 1 F32 GEMM below launched a

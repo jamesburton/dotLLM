@@ -126,6 +126,26 @@ public sealed unsafe class CudaNemotronHLoraTests : IDisposable
 
     public static IEnumerable<object[]> NonExpertSites() => Fx.NonExpertSites().Select(s => new object[] { s.Layer, s.Proj });
 
+    /// <summary>#2228: <c>DOTLLM_LORA_TMP=q8_0</c> is Qwen4-Exp only; on Nemotron-H it is ignored (BF16, one-time warning): no throw, no q8_0, same logits as the default.</summary>
+    [SkippableFact]
+    public void Env_Q8_0_IsIgnored_OnNemotronH()
+    {
+        var cuda = Cuda(NewFx());
+        cuda.LoraTmpBf16Override = null;   // follow the environment (Cuda() pins F32 for the merged oracles)
+        var (layer, proj) = Fx.ExpertSites().First();
+        using var ad = Fx.GridAdapter("g", [(layer, proj)], scaleExp: layer == 7 ? 1 : 0);
+        using var ad2 = Fx.GridAdapter("g", [(layer, proj)], scaleExp: layer == 7 ? 1 : 0);   // equal factors, a new object: a new hook, which reads the environment
+        float[] defaultRun = RunCuda(cuda, ad).Logits;
+        float[] q8Run;
+        using (new LoraTmpEnvScope("q8_0")) q8Run = RunCuda(cuda, ad2).Logits;
+        var hook = cuda.StagedLoraHook!;
+        Assert.False(hook.AllowQ8Tmp);
+        Assert.Equal(CudaMoeLoraHook.TmpStorage.Bf16, hook.StorageEffective);
+        Assert.True(hook.AppliedSites > 0);
+        Assert.Equal(1, CudaMoeLoraHook.Q8IgnoredWarnings);
+        Assert.Equal(defaultRun, q8Run);
+    }
+
     [SkippableTheory]
     [MemberData(nameof(NonExpertSites))]
     public void NonExpertSite_MatchesTheSameBackendMergedOracle(int layer, string proj)

@@ -68,13 +68,17 @@ public sealed class Qwen4ExpCudaLoaderContractTests : IDisposable
     /// built uninitialized and only its Qwen4Exp marker is set.
     /// </summary>
     [Fact]
-    public void CudaQwen4ExpHost_RefusesAnMtpHeadByName_ButOnlyWhenOneWasGiven()
+    public void CudaQwen4ExpHost_WithStalePtx_RefusesAnMtpHeadByName_ButOnlyWhenOneWasGiven()
     {
         var host = (CudaQwen3MoeHybridTransformerModel)RuntimeHelpers.GetUninitializedObject(typeof(CudaQwen3MoeHybridTransformerModel));
         // Qwen3.5 mode (no _q4): the question does not arise, behaviour unchanged.
         Assert.Null(host.MtpHeadUnavailableReason);
         typeof(CudaQwen3MoeHybridTransformerModel).GetField("_q4", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(host, RuntimeHelpers.GetUninitializedObject(typeof(CudaQwen3MoeHybridTransformerModel).Assembly.GetType("DotLLM.Cuda.Architectures.Qwen4ExpDevice")!));
+        // #2185 shipped CUDA MTP: a qwen4exp trunk refuses a head only when its PTX lacks the MTP kernels (stale build). An uninitialized
+        // kernel table has no function handles, i.e. exactly that stale-PTX state.
+        typeof(CudaQwen3MoeHybridTransformerModel).GetField("_kernels", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(host, RuntimeHelpers.GetUninitializedObject(typeof(CudaQwen3MoeHybridTransformerModel).Assembly.GetType("DotLLM.Cuda.CudaKernels")!));
         Assert.Contains("#2185", host.MtpHeadUnavailableReason!);
 
         string model = Path.Combine(_dir, "model.gguf");
