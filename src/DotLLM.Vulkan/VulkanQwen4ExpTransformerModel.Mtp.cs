@@ -459,7 +459,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
         // #820: only what is NOT resident yet counts. The per-forward scratch (DOTLLM_VK_PLANNED_ROWS) is allocated at load and is already in
         // `live`; the old estimate added a flat 1 GiB for it again (and KV at full capacity without the indexer), which alone made the 79 GiB
         // UD-Q4_K_XL decline a head that measured +2.08 GiB in total.
-        int kvBytesPerElement = KvStorage == VulkanKvStorage.F16 ? 2 : 4;
+        double kvBytesPerElement = KvElementBytes(EffectiveKvStorage);
         long context = Qwen4ExpResidencyPlan.ContextBytes(Config, _kvCapacity, kvBytesPerElement, IndexerRawF16);
         long headKv = 2L * _kvCapacity * Config.NumKvHeads * Config.HeadDim * sizeof(float);   // the head's own one-layer F32 K/V (CreateMtpState)
         long absorb = (long)AbsorbChunk * _streams * _hidden * 4 * 8;
@@ -1112,7 +1112,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
             if (Config.HybridLayout!.LayerKind[il] != HybridLayerKind.GatedDeltaNet) { fq = il; break; }
         if (fq < 0) throw new InvalidOperationException("No QSA layer.");
         var kv = state.OwnKv;
-        if (kv.Storage != VulkanKvStorage.F32) throw new NotSupportedException("The draft-step probe attends densely and needs an F32 KV cache.");
+        if (kv.Storage != VulkanKvStorage.F32) throw new NotSupportedException("The draft-step probe attends densely and needs an F32 KV cache: set DOTLLM_VK_QWEN4EXP_KV=f32 (F16 is the default since #2239 P1).");
         var st = _core.Q4State;
         int S = _streams, H = _hidden;
         int pos = state.Length;

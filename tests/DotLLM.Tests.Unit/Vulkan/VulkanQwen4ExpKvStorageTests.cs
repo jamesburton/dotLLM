@@ -136,7 +136,7 @@ public sealed class VulkanQwen4ExpKvStorageTests
         UploadWords(device, PackHalves(kv32), bK16); UploadWords(device, PackHalves(vv32), bV16);
         device.Upload(MemoryMarshal.AsBytes<int>(sel), bSel);
         void Attn(VulkanDevice.Buffer kb, VulkanDevice.Buffer vb, VulkanDevice.Buffer o, bool f16)
-            => Run(device, cmd => k.RecordAttention(cmd, bQ, kb, vb, bSel, bPart, bMs, o, 0, Q, first, heads, kvHeads, headDim, blockSize, budget, splits, f16));
+            => Run(device, cmd => k.RecordAttention(cmd, bQ, kb, vb, bSel, bPart, bMs, o, 0, Q, first, heads, kvHeads, headDim, blockSize, budget, splits, f16 ? VulkanKvStorage.F16 : VulkanKvStorage.F32));
         long before = k.F16AttentionDispatches;
         Attn(bK32, bV32, bOut32, false);
         Attn(bK16, bV16, bOut16, true);
@@ -490,5 +490,50 @@ public sealed class VulkanQwen4ExpKvStorageTests
         VulkanQwen4ExpQsa.Enabled = false;
         try { Assert.Throws<NotSupportedException>(() => rig.Vk.Forward([5, 6, 7], [0, 1, 2], -1, st)); }
         finally { VulkanQwen4ExpQsa.Enabled = true; }
+    }
+
+    /// <summary>
+    /// #2239 P1 routing, fast (synthetic head_dim-256 model, 4-token blocks, 32-token budget so the dense limit is 35 tokens): a 16+ row forward below the dense limit
+    /// runs the dense flash kernel exactly once per QSA layer; a decode row below the limit, and any forward that crosses the limit (QSA selection applies), run it zero times.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(VulkanKvStorage.F16)]
+    [InlineData(VulkanKvStorage.Q8_0)]
+    public void DenseFlash_RunsOncePerQsaLayerBelowTheDenseLimit_AndNeverOnceTheQsaMaskApplies(VulkanKvStorage storage)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var rig = new Q4eRig(SmallBudgetModel(32, Qwen4ExpRandomGguf.Hd256), spvDir);
+        var k = rig.Vk.Qsa.QsaKernels;
+        Skip.IfNot(k.DenseFlashSupported(storage), "dense flash kernel not available (needs cooperative matrices and subgroup size 64)");
+        int qsaLayers = rig.Vk.Qsa.Ordinal.Count(o => o >= 0);
+        Assert.True(qsaLayers > 0);
+        Assert.Equal(35, rig.Vk.DenseContextLimit);
+        var ids = VulkanQwen4ExpParityTests.Ids(60, rig.Config.VocabSize, seed: 9);
+        int oldDense = Qwen4ExpQsaKernels.DenseFlash;
+        Qwen4ExpQsaKernels.DenseFlash = 1;
+        try
+        {
+            using var flags = new Flags(storage, lazy: true);
+            long Run(VulkanQwen4ExpSequenceState st, int at, int n)
+            {
+                long before = k.DenseFlashDispatches;
+                using var t = rig.Vk.Forward(ids.AsSpan(at, n), Enumerable.Range(at, n).ToArray(), -1, st);
+                return k.DenseFlashDispatches - before;
+            }
+            using (var st = rig.Vk.CreateState())
+            {
+                Assert.Equal(qsaLayers, Run(st, 0, 20));    // 20 rows, reaches 20 <= 35: dense, once per QSA layer
+                Assert.Equal(0, Run(st, 20, 1));            // decode row below the limit: gather kernel
+                Assert.Equal(0, Run(st, 21, 19));           // 19 rows reaching 40 > 35: QSA selection, never the dense kernel
+            }
+            using (var st = rig.Vk.CreateState())
+                Assert.Equal(0, Run(st, 0, 40));            // a prefill that starts below the limit but ends beyond it
+            using (var st = rig.Vk.CreateState())
+            {
+                Assert.Equal(qsaLayers, Run(st, 0, 16));    // the 16-row minimum
+                Assert.Equal(0, Run(st, 16, 15 - 0));       // 15 rows < 16: gather kernel
+            }
+        }
+        finally { Qwen4ExpQsaKernels.DenseFlash = oldDense; }
     }
 }
