@@ -44,6 +44,10 @@ public sealed class MoeIndexedMatmulTokenGroupedKernel : IDisposable
     private readonly int _blockBytes;
     private readonly uint _requiredSubgroupSize;
     private readonly Variant?[] _variants = new Variant?[MaxTokensPerPass + 1];
+    private readonly Variant?[] _vecVariants = new Variant?[MaxTokensPerPass + 1];
+    private VulkanModule? _vecModule;
+    private bool _vecProbed;
+    private readonly string _spvDir;
     private bool _disposed;
 
     private sealed class Variant(ComputePipeline pipeline, nint pool, DescriptorSetCache cache)
@@ -62,9 +66,9 @@ public sealed class MoeIndexedMatmulTokenGroupedKernel : IDisposable
     /// <summary>Dispatches recorded (test hook: proves the path ran).</summary>
     public long RecordCount { get; private set; }
 
-    private MoeIndexedMatmulTokenGroupedKernel(VulkanDevice device, VulkanModule module, MoeTokenGroupedQuant quant, int blockBytes, int rowsPerGroup, uint subgroup)
+    private MoeIndexedMatmulTokenGroupedKernel(VulkanDevice device, VulkanModule module, string spvDir, MoeTokenGroupedQuant quant, int blockBytes, int rowsPerGroup, uint subgroup)
     {
-        _device = device; _module = module; Quant = quant; _blockBytes = blockBytes; RowsPerGroup = rowsPerGroup; _requiredSubgroupSize = subgroup;
+        _device = device; _module = module; _spvDir = spvDir; Quant = quant; _blockBytes = blockBytes; RowsPerGroup = rowsPerGroup; _requiredSubgroupSize = subgroup;
     }
 
     /// <summary>SPIR-V file name of <paramref name="quant"/>.</summary>
@@ -97,20 +101,39 @@ public sealed class MoeIndexedMatmulTokenGroupedKernel : IDisposable
         uint subgroup = Wave32SubgroupControl.RequiredSubgroupSizeFor(device);
         if (subgroup == 0 && device.SubgroupSize < 32) return null;
         var module = VulkanModule.LoadFromFile(device, path);
-        return new MoeIndexedMatmulTokenGroupedKernel(device, module, quant, BlockBytes(quant), rowsPerGroup, subgroup);
+        return new MoeIndexedMatmulTokenGroupedKernel(device, module, spvDir, quant, BlockBytes(quant), rowsPerGroup, subgroup);
     }
 
-    private Variant GetVariant(int maxT)
+    /// <summary>
+    /// The vectorised-read module of the Q5_K shader (#2239 D5; bit-identical arithmetic: uvec4 block loads and word-parallel unpack in place of per-byte scalar reads),
+    /// or null for other formats / when the SPIR-V is missing.
+    /// </summary>
+    private VulkanModule? VecModule()
     {
-        if (_variants[maxT] is { } v) return v;
+        if (_vecProbed) return _vecModule;
+        _vecProbed = true;
+        if (Quant != MoeTokenGroupedQuant.Q5_K) return null;
+        string path = Path.Combine(_spvDir, "moe_indexed_matmul_q5_k_mmvq_tg_v.spv");
+        if (File.Exists(path)) _vecModule = VulkanModule.LoadFromFile(_device, path);
+        return _vecModule;
+    }
+
+    /// <summary>True when the vectorised-read (#2239 D5) SPIR-V is present (test hook: a bit-identity test must not compare the scalar shader with itself).</summary>
+    internal bool HasVectorisedVariant => VecModule() is not null;
+
+    private Variant GetVariant(int maxT, bool vectorized)
+    {
+        var table = vectorized ? _vecVariants : _variants;
+        var module = vectorized ? VecModule()! : _module;
+        if (table[maxT] is { } v) return v;
         Span<VkDescriptorBinding> bindings = stackalloc VkDescriptorBinding[BuffersPerSet];
         for (int i = 0; i < BuffersPerSet; i++) bindings[i] = new VkDescriptorBinding((uint)i);
-        var pipeline = _module.CreateComputePipeline(
+        var pipeline = module.CreateComputePipeline(
             entryPoint: "main", bindings: bindings, pushConstantBytes: PushConstantBytes,
             requiredSubgroupSize: _requiredSubgroupSize, specConstants: new[] { (uint)RowsPerGroup, (uint)maxT });
         nint pool = KernelSupport.CreateDescriptorPool(_device, buffersPerSet: (uint)BuffersPerSet);
         v = new Variant(pipeline, pool, new DescriptorSetCache(_device, pool, pipeline, buffersPerSet: BuffersPerSet));
-        _variants[maxT] = v;
+        table[maxT] = v;
         return v;
     }
 
@@ -118,6 +141,7 @@ public sealed class MoeIndexedMatmulTokenGroupedKernel : IDisposable
     internal void InvalidateDescriptorCache()
     {
         foreach (var v in _variants) v?.Cache.Reset();
+        foreach (var v in _vecVariants) v?.Cache.Reset();
     }
 
     /// <summary>Records the token-grouped expert matmul.</summary>
@@ -133,9 +157,11 @@ public sealed class MoeIndexedMatmulTokenGroupedKernel : IDisposable
     /// <param name="numExperts">Bank expert count (bounds check).</param>
     /// <param name="tokensPerPass">Rows one weight pass serves (2..8; normally the token count, the most rows that can share an expert).</param>
     /// <param name="xDiv">Activation row of expanded row r = <c>r / xDiv</c>.</param>
+    /// <param name="vectorized">Q5_K only (#2239 D5): the uvec4-read shader variant (bit-identical); ignored for other formats or when its SPIR-V is missing.</param>
     public unsafe void Record(nint cmdBuf, VulkanDevice.Buffer bank, VulkanDevice.Buffer xq, VulkanDevice.Buffer xds,
-        VulkanDevice.Buffer indices, VulkanDevice.Buffer y, int m, int k, int n, int numExperts, int tokensPerPass, int xDiv = 1)
+        VulkanDevice.Buffer indices, VulkanDevice.Buffer y, int m, int k, int n, int numExperts, int tokensPerPass, int xDiv = 1, bool vectorized = false)
     {
+        vectorized = vectorized && VecModule() is not null;
         if (m <= 0 || (m % RowsPerGroup) != 0) throw new ArgumentOutOfRangeException(nameof(m));
         if (k <= 0 || (k % GroupSize) != 0) throw new ArgumentOutOfRangeException(nameof(k));
         if (n <= 0 || n > MaxRows) throw new ArgumentOutOfRangeException(nameof(n));
@@ -150,7 +176,7 @@ public sealed class MoeIndexedMatmulTokenGroupedKernel : IDisposable
         if (indices.Size < (long)n * sizeof(int)) throw new ArgumentException("indices buffer too small.", nameof(indices));
         if (y.Size < (long)n * m * sizeof(float)) throw new ArgumentException("y buffer too small.", nameof(y));
 
-        var v = GetVariant(tokensPerPass);
+        var v = GetVariant(tokensPerPass, vectorized);
         Span<nint> buffers = stackalloc nint[BuffersPerSet] { bank.Handle, xq.Handle, xds.Handle, indices.Handle, y.Handle };
         nint set = v.Cache.GetOrCreate(buffers);
         VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, v.Pipeline.Pipeline);
@@ -167,12 +193,13 @@ public sealed class MoeIndexedMatmulTokenGroupedKernel : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        foreach (var v in _variants)
+        foreach (var v in _variants.Concat(_vecVariants))
         {
             if (v is null) continue;
             if (v.Pool != 0) VulkanApi.vkDestroyDescriptorPool(_device.Handle, v.Pool, 0);
             v.Pipeline.Dispose();
         }
+        _vecModule?.Dispose();
         _module.Dispose();
     }
 }
