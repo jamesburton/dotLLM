@@ -652,6 +652,18 @@ table's error from 8K positions: max |error| of (cos, sin) vs double truth at 32
 table's error (1.07x at worst; identical for |angle| < pi, so short contexts are unchanged). The remaining loss is the fp32 product `pos * freq` itself, shared by the CPU table, HF and
 llama.cpp (CUDA and the CPU use libm sin/cos, which reduce exactly). It did not move the Vulkan-vs-oracle KL at 4096 (0.0542 -> 0.0549): not a cause of #873.
 
+### Grouped-GQA QSA gather on CUDA and CPU (#2239)
+
+The per-head QSA gather re-reads the K/V rows of the 2051-key budget once per query head (8x per KV head on Qwen4-35B-A3B, 16 heads over 2 KV heads). The
+Vulkan fix (`qsa_attention_gqa_f16kv`) has twins on the other two backends:
+- **CUDA** `q4e_qsa_attention_gqa` + `q4e_qsa_merge` (`native/kernels/qwen4exp.cu`): one block per (KV head, split, row), each K/V row read once for all G heads;
+  1-15 rows, head_dim 256, 2..8 heads per KV head, F16 K/V (other shapes, 16+ rows and q8_0 keep `q4e_qsa_attention`). Softmax, dots and P.V are F32; the split
+  partials are F16 normalised O with F32 m, l (the signed-off pattern of docs/PRECISION.md E21). `DOTLLM_CUDA_QSA_GQA=0` keeps the per-head kernel.
+- **CPU** `Qwen4ExpQsa.AttendKeys`: KV head -> key -> query head loop, bit-identical to `AttendKeysPerHead`. `DOTLLM_QSA_GROUPED_GATHER=0` keeps the old loop.
+
+Measured (RTX 3060, framework, 2026-12-06; PR #2283): isolated gather, 1 row, 2048 keys: 2.41-2.46 ms per-head vs 0.09-0.11 ms grouped at 4K-16K depth; KL vs the
+llama.cpp CPU oracle on the 8K chunk with 1 / 8-row calls past position 2048: 0.0195 / 0.0198 (per-head 0.0190), gate 0.0389. 1-row decode, same process, ABBA, 27 of 40 layers on the CPU expert leg: the split-submit `qsa` stage drops 18.4 -> 15.0 ms (512), 38.2 -> 13.8 (4K), 39.7 -> 15.6 (8K), 35.4 -> 14.9 (16K) per token; the wall step (293-399 ms, CPU-leg bound) moves 1.017x / 0.912x / 0.949x / 0.892x. CPU: 2.46 -> 1.90 ms per token per layer.
+
 ## IAttentionStrategy — Kernel Selection
 
 ```
