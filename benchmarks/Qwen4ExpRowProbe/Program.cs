@@ -335,6 +335,12 @@ List<double> PfRun(int total, int hist, int reps, int prof, int chunk, StringBui
 
 void Setp(string name, string val)
 {
+    if (name.Contains(','))   // "P1,P2" "v1,v2": several switches flipped together (#2239 decode depth all-old vs all-new arm)
+    {
+        var ns = name.Split(','); var vs = val.Split(',');
+        for (int i = 0; i < ns.Length; i++) Setp(ns[i], vs[Math.Min(i, vs.Length - 1)]);
+        return;
+    }
     if (name == "PleHost") { DotLLM.Cpu.Kernels.Qwen4ExpPleBranch.ParallelHost = val == "1" || val == "true"; return; }   // #2239 PLE host A/B arm (serial = 0)
     // Union of both sides (#2239): split at the LAST dot so "Kernels.Foo.Prop" reaches DotLLM.Vulkan.Kernels.Foo, and fall back to the
     // Kernels namespace so a bare "Foo.Prop" also resolves a kernel type.
