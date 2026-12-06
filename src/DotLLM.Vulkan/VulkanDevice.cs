@@ -369,32 +369,38 @@ public sealed class VulkanDevice : IDisposable
     }
 
     private int _clusteredOps = -1;
+    private int _shuffleOps = -1;
 
     /// <summary>
     /// Whether compute shaders may use the CLUSTERED subgroup operations (<c>VkPhysicalDeviceSubgroupProperties.supportedOperations</c> has
     /// <c>VK_SUBGROUP_FEATURE_CLUSTERED_BIT</c> and <c>supportedStages</c> has compute). The coalesced SwiGLU-Q8_1 kernel needs it (#2239 V4).
     /// </summary>
-    internal unsafe bool HasClusteredSubgroupOps
+    internal bool HasClusteredSubgroupOps => QuerySubgroupOps(ref _clusteredOps, VkSubgroupFeatureFlags.Clustered);
+
+    /// <summary>
+    /// Whether compute shaders may use the SHUFFLE subgroup operations (<c>subgroupShuffleXor</c>: <c>VK_SUBGROUP_FEATURE_SHUFFLE_BIT</c> in
+    /// <c>supportedOperations</c> and compute in <c>supportedStages</c>). The subgroup-reduce GDN scan needs it (#2239 P5).
+    /// </summary>
+    internal bool HasShuffleSubgroupOps => QuerySubgroupOps(ref _shuffleOps, VkSubgroupFeatureFlags.Shuffle);
+
+    private unsafe bool QuerySubgroupOps(ref int cache, VkSubgroupFeatureFlags required)
     {
-        get
+        if (cache >= 0) return cache == 1;
+        bool ok = false;
+        try
         {
-            if (_clusteredOps >= 0) return _clusteredOps == 1;
-            bool ok = false;
-            try
-            {
-                VkPhysicalDeviceSubgroupProperties sub = default;
-                sub.sType = VkStructureType.PhysicalDeviceSubgroupProperties;
-                VkPhysicalDeviceProperties2 props2 = default;
-                props2.sType = VkStructureType.PhysicalDeviceProperties2;
-                props2.pNext = (nint)(&sub);
-                VulkanApi.vkGetPhysicalDeviceProperties2(_physicalDevice, ref props2);
-                ok = (sub.supportedStages & VkShaderStageFlags.Compute) != 0
-                     && ((VkSubgroupFeatureFlags)sub.supportedOperations & VkSubgroupFeatureFlags.Clustered) != 0;
-            }
-            catch { ok = false; }
-            _clusteredOps = ok ? 1 : 0;
-            return ok;
+            VkPhysicalDeviceSubgroupProperties sub = default;
+            sub.sType = VkStructureType.PhysicalDeviceSubgroupProperties;
+            VkPhysicalDeviceProperties2 props2 = default;
+            props2.sType = VkStructureType.PhysicalDeviceProperties2;
+            props2.pNext = (nint)(&sub);
+            VulkanApi.vkGetPhysicalDeviceProperties2(_physicalDevice, ref props2);
+            ok = (sub.supportedStages & VkShaderStageFlags.Compute) != 0
+                 && ((VkSubgroupFeatureFlags)sub.supportedOperations & required) != 0;
         }
+        catch { ok = false; }
+        cache = ok ? 1 : 0;
+        return ok;
     }
 
     /// <summary>
