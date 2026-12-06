@@ -150,10 +150,10 @@ public sealed class MtpFirstUseCostTests
         var model = new MtpCostModel();
         for (int i = 0; i < 40; i++) model.RecordRound(4, 0, 52);
         var ctl = new MtpRoundController(model, 4);
-        for (int i = 0; i < 5; i++) ctl.Record(4, 4, 50);   // this request is winning: 12.5 ms/token against plain 23.4
+        for (int i = 0; i < 5; i++) ctl.Record(4, 4, 50);   // this request is winning: 12.5 ms/token
         ctl.Record(2, 1, 299);                               // first use of K=2 (far above the prediction): not what the next rounds cost
-        // With the one-off in the window it reads 26 ms/token and agrees with the stale model; without it, 12.5.
-        Assert.False(ctl.ShouldFallBack(PlainMs));
+        // Against a 14 ms plain step: with the one-off in the window it reads 26 ms/token and agrees with the stale model; without it, 12.5.
+        Assert.False(ctl.ShouldFallBack(14.0));
     }
 
     [Fact]
