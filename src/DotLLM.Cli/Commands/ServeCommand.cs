@@ -181,8 +181,7 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
         /// <summary>Number of draft candidates per speculative step.</summary>
         [CommandOption("--speculative-k|--draft-tokens")]
         [Description("Number of draft tokens per speculative step (K). Default 3. Also used as K for MTP.")]
-        [DefaultValue(DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates)]
-        public int SpeculativeK { get; set; } = DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates;
+        public int? SpeculativeK { get; set; }
 
         /// <summary>Prompt-lookup (n-gram) speculative decoding (issue #1293).</summary>
         [CommandOption("--prompt-lookup|--lookup")]
