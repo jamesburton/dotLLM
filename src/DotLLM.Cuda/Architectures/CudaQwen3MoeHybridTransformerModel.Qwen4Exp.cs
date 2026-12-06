@@ -23,8 +23,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     private Qwen4ExpDevice? _q4;
 
     /// <inheritdoc/>
-    public string? MtpHeadUnavailableReason => _q4 is null ? null
-        : "the CUDA Qwen4Exp host has no MTP head yet (#2185); run on the CPU or Vulkan backend for MTP speculation";
+    /// <remarks>Only a stale PTX directory (no MTP kernels, #2185) makes a qwen4exp trunk refuse a head by name; otherwise it attaches one (<see cref="AttachMtpHead(string)"/>).</remarks>
+    public string? MtpHeadUnavailableReason => _q4 is null || _kernels.HasQwen4ExpMtp ? null
+        : "qwen4exp.ptx in this build has no MTP head kernels (#2185); rebuild native/ptx with native/build.ps1, or run with --no-mtp";
 
     /// <summary>Rows per internal chunk of a forward (bounds the 4-stream scratch: 2 x rows x streams x hidden x 4 B). <c>DOTLLM_Q4E_CUDA_CHUNK</c> overrides.</summary>
     private static readonly int s_q4ChunkRows = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_Q4E_CUDA_CHUNK"), out int c) && c > 0 ? c : 512;
@@ -354,6 +355,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         int chunk = Math.Min(T, Math.Max(1, Q4ChunkRows));
         Q4EnsureChunkScratch(chunk);
         _state.EnsureCapacity(chunk);
+        // #2185: a forward that carries an MTP state absorbs every chunk into the head as it goes (the chunk's residual rows are overwritten by the next chunk).
+        var mtp = _fwdMtp;
+        int capFirst = 0;
+        if (mtp is not null)
+        {
+            mtp.BeginAbsorb(positions[0], T);
+            capFirst = T - Math.Min(T, CudaQwen4ExpMtpState.CaptureRows);
+            mtp.CapturedFirst = capFirst;
+            mtp.CapturedTotal = T;
+        }
         int vocab = Config.VocabSize;
         int totalRows = lastTokenLogitsOnly ? 1 : T;
         var result = UnmanagedTensor.Allocate(new TensorShape(totalRows, vocab), DType.Float32, deviceId);
@@ -366,6 +377,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 int headRows = lastTokenLogitsOnly ? (lastChunk ? 1 : 0) : tc;
                 int resultRow = lastTokenLogitsOnly ? 0 : c0;
                 ForwardQwen4ExpChunk(tokenIds.Slice(c0, tc), positions.Slice(c0, tc), kvCache, tc, headRows, result, resultRow);
+                if (mtp is not null) AbsorbMtpChunk(mtp, tokenIds.Slice(c0, tc), positions[0], c0, tc, capFirst);
+            }
+            if (mtp is not null)
+            {
+                mtp.SetCovered(positions[0] + T);
+                mtp.SeedFromCapturedRow(T - 1);   // the next draft step pairs the last token with the batch's last residual row (the decoder re-seeds after a verify)
             }
             _stream.Synchronize();
         }

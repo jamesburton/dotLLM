@@ -242,6 +242,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// <inheritdoc/>
     public void RestoreRecurrentState(object? checkpoint)
     {
+        if (MtpSkipRestore) return;   // test mutant (#2185)
         if (checkpoint is Q4Checkpoint q4c)
         {
             RestoreGdnState(q4c.Gdn);
@@ -296,6 +297,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
     /// <summary>Number of full-attention layers — matches the sparse KV-cache slot count.</summary>
     public int AttentionLayerCount => _attentionLayerCount;
+
+    /// <summary>
+    /// Rejects KV storage settings this model cannot honor: it owns its K/V as F16 slots, so quantized storage
+    /// (<c>--cache-type-k/v q8_0/q4_0/turbo</c>) and mixed-precision cache windows are refused by name rather than ignored (#2185).
+    /// </summary>
+    public static void ValidateKvStorage(KvCacheDType key, KvCacheDType value, int cacheWindow = 0)
+    {
+        if (key != KvCacheDType.F32 || value != KvCacheDType.F32 || cacheWindow != 0)
+            throw new NotSupportedException("CUDA Qwen3.5-MoE-hybrid / Qwen4Exp stores its own F16 K/V only; quantized KV (--cache-type-k/--cache-type-v) and mixed-precision cache windows are not supported.");
+    }
 
     /// <summary>
     /// Creates a length-only <see cref="IKvCache"/> handle sized to <paramref name="maxSeqLen"/>.
@@ -1988,14 +1999,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
     /// <inheritdoc/>
     /// <remarks>
-    /// Issue #493: this model has no MTP support, so the MTP state is ignored (per the
-    /// <see cref="IModel"/> contract) and the hint is honoured. A non-null adapter is applied as routed-expert LoRA (#2108, see the
-    /// <c>.Lora.cs</c> partial); this method used to discard it silently.
+    /// Issue #493: a Qwen3.5 MoE trunk has no MTP support, so the MTP state is ignored (per the <see cref="IModel"/> contract) and the hint is
+    /// honoured; a qwen4exp trunk with an attached head absorbs the batch into it (#2185, see the <c>.Qwen4ExpMtp.cs</c> partial). A non-null
+    /// adapter is applied as routed-expert LoRA (#2108, see the <c>.Lora.cs</c> partial); this method used to discard it silently.
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter,
                            IMtpState? mtpState, bool lastTokenLogitsOnly)
-        => ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, lastTokenLogitsOnly);
+        => ForwardWithMtp(tokenIds, positions, deviceId, kvCache, adapter, mtpState, lastTokenLogitsOnly);
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
@@ -3479,6 +3490,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         _context.MakeCurrent();
         _tapState?.Dispose();
         DisposeLora();
+        DisposeMtp();   // #2185: the MTP head (device layer, scratch, draft argmax)
         _q4?.Dispose();
         _q4 = null;
 

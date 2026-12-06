@@ -62,6 +62,7 @@ public sealed class MoeOffloadDeviceResolutionTests
         Assert.True(DeviceModelLoader.ExpertOffloadPossible(Config(Architecture.NemotronHMoe), auto));
         Assert.True(DeviceModelLoader.ExpertOffloadPossible(Config(Architecture.NemotronHMoe), auto with { Mode = MoeOffloadMode.On }));
         Assert.False(DeviceModelLoader.ExpertOffloadPossible(Config(Architecture.NemotronHMoe), auto with { Mode = MoeOffloadMode.Off }));
+        Assert.True(DeviceModelLoader.ExpertOffloadPossible(Config(Architecture.Qwen4Exp), auto));   // #2185: the CUDA CPU-expert leg (#2184) must not be refused by the free-memory pre-check
         Assert.False(DeviceModelLoader.ExpertOffloadPossible(Config(Architecture.NemotronH), auto));
         Assert.False(DeviceModelLoader.ExpertOffloadPossible(null, auto));
     }

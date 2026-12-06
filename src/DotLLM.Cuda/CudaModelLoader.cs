@@ -129,7 +129,7 @@ public static class CudaModelLoader
             case Architecture.Qwen4Exp:
             {
                 // #2168: Qwen4Exp runs on the Qwen3.5 hybrid's building blocks (GDN / MoE / quantized GEMM) in "Q4 mode"; see
-                // CudaQwen3MoeHybridTransformerModel.Qwen4Exp.cs. The Edge0 skeleton (experts in a strata pack, 145B) and the MTP head have no CUDA path yet.
+                // CudaQwen3MoeHybridTransformerModel.Qwen4Exp.cs. The Edge0 skeleton (experts in a strata pack, 145B) has no CUDA path yet; the MTP head attaches after load (#2185).
                 if (DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf))
                     throw new NotSupportedException(
                         "Qwen4Exp CUDA: this GGUF is an Edge0 skeleton (routed experts live in a strata pack beside it). CUDA does not read strata packs yet - the 145B latent-MoE " +
