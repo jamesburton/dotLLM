@@ -1162,9 +1162,10 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// #2239 P3/D3: run the residual-dependent host PLE step (download, apply, upload) on a worker while the forward thread records the layers after it,
     /// joining before the next submission. The step is data-bound to the residual, so the GPU still waits for it; what moves off the critical path is the
     /// host recording of the layers that follow (and the fence/Begin round trip of the old inline form). Bit-identical (same calls, same operands).
-    /// Default on; <c>DOTLLM_VK_Q4E_PLE_OVERLAP=0</c> at startup (or setting this) restores the inline step. Read at each PLE layer.
+    /// OFF by default: measured neutral (pp512 block ratios 1.003-1.015, pp2048 0.996-1.004, 1/3-row decode and the MTP K=2 round within +-0.2 ms noise; the in-model
+    /// host step is only 0.07-0.19 ms at 1-3 rows). <c>DOTLLM_VK_Q4E_PLE_OVERLAP=1</c> at startup (or setting this) turns it on. Read at each PLE layer.
     /// </summary>
-    public static bool PleOverlap { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_OVERLAP") != "0";
+    public static bool PleOverlap { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_OVERLAP") == "1";
 
     /// <summary>Test hook (#2239 P3/D3): forwards whose host PLE step ran overlapped with recording.</summary>
     internal long PleOverlapped { get; private set; }
