@@ -486,6 +486,66 @@ public sealed class VulkanQwen4ExpParityTests
     }
 
     /// <summary>
+    /// #2239 P2: row-blocked gated-residual reads (<c>GrRowBlock</c>) give the unblocked forward's logits bit for bit. Variant 23 carries the released
+    /// file's Q8_0 GR down + inject, so the reads take the fused norm + inject arm (the only one that blocks); the counters prove the blocked path ran
+    /// with the expected block count. The cases cover an exact split (256 / 128), a trailing partial block (160 / 64: 64 + 64 + 32) and a short tail
+    /// folded into the last block (200 / 64: 64 + 64 + 72). Each arm runs after a forward over DIFFERENT ids with the GR scratch poisoned (NaN), so a
+    /// block that is skipped or written at the wrong rows cannot pass on stale values (the #2245 lesson). At this geometry the gr.down split-K count is
+    /// the same for every block size (so bit identity holds); on the real file it differs above 512 rows, which the KL gates cover.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(160, 64, 3)]
+    [InlineData(200, 64, 3)]
+    [InlineData(256, 128, 2)]
+    public void RowBlockedGrReads_AreBitIdenticalToUnblocked(int T, int block, int blocksPerRead)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        int prior = VulkanQwen4ExpTransformerModel.GrRowBlock;
+        try
+        {
+            using var rig = new Q4eRig(Build(23), spvDir);
+            var ids = Ids(T, rig.Config.VocabSize, seed: 2239);
+            var other = Ids(T, rig.Config.VocabSize, seed: 977);
+            var pos = Enumerable.Range(0, T).ToArray();
+            float[] Forward(int[] tokens, int rowBlock, out long blockedReads, out long blocks)
+            {
+                VulkanQwen4ExpTransformerModel.GrRowBlock = rowBlock;
+                long r0 = rig.Vk.GrBlockedReads, b0 = rig.Vk.GrRowBlocks;
+                var r = Q4eRig.Row(rig.Vk.Forward(tokens, pos, -1), 0);
+                blockedReads = rig.Vk.GrBlockedReads - r0;
+                blocks = rig.Vk.GrRowBlocks - b0;
+                return r;
+            }
+            float[] Run(int rowBlock, out long blockedReads, out long blocks)
+            {
+                Forward(other, 0, out _, out _);   // poison 1: a different sequence's values in _res, NormOutput, the gains and the logits
+                rig.Vk.PoisonScratchForTest();      // poison 2: NaN in the GR scratch, so a skipped or misplaced block surfaces
+                return Forward(ids, rowBlock, out blockedReads, out blocks);
+            }
+            var poison = Forward(other, 0, out _, out _);
+            var plain = Run(0, out long plainBlocked, out _);
+            var blocked = Run(block, out long reads, out long blocks);
+            var plain2 = Run(0, out _, out _);
+            var blocked2 = Run(block, out _, out _);
+            Assert.Equal(0, plainBlocked);
+            Assert.Equal(2L * rig.Config.NumLayers, reads);   // every token-mixer and MoE read of the prefill blocked (the 1-row head read does not)
+            Assert.Equal(2L * rig.Config.NumLayers * blocksPerRead, blocks);
+            void Same(float[] a, float[] b, string what)
+            {
+                for (int i = 0; i < a.Length; i++)
+                    Assert.True(BitConverter.SingleToInt32Bits(a[i]) == BitConverter.SingleToInt32Bits(b[i]), $"{what}: logit {i} {a[i]:G9} vs {b[i]:G9}");
+            }
+            Assert.True(Enumerable.Range(0, plain.Length).Any(i => BitConverter.SingleToInt32Bits(poison[i]) != BitConverter.SingleToInt32Bits(plain[i])),
+                "the poison forward produced the same logits as the measured ids: it cannot expose a skipped block");
+            Assert.All(plain, x => Assert.True(float.IsFinite(x)));
+            Same(plain, plain2, "unblocked, repeat");
+            Same(plain, blocked, $"row blocks of {block}");
+            Same(plain, blocked2, $"row blocks of {block}, repeat");
+        }
+        finally { VulkanQwen4ExpTransformerModel.GrRowBlock = prior; }
+    }
+
+    /// <summary>
     /// #2239 V4: a forward that throws between pipelined splits leaves up to <c>depth</c> submissions in flight. The NEXT forward must drain them
     /// (before <c>Q4EnsureCapacity</c> / descriptor-pool resets / buffer re-creation, which would free resources they still read) and then produce the
     /// exact logits of a clean run, with no fence left tracked. <c>OrphanDrains</c> proves the drain found leftovers (a build without the drain leaves it 0);

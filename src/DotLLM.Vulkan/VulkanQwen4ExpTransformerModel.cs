@@ -400,6 +400,26 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         }
     }
 
+    private VulkanDevice.Buffer? _placementPadForTest;
+
+    /// <summary>
+    /// Diagnostic (#2239 P2 two-state investigation): frees and re-allocates the gated-residual scratch at the same capacity, after first allocating
+    /// (and keeping) a <paramref name="padBytes"/> pad so the new buffers land elsewhere. Returns the new buffers' memory type and size. Not for production use.
+    /// </summary>
+    internal string ReallocateGrScratchForTest(long padBytes)
+    {
+        int cap = _scratchCapacity;
+        _placementPadForTest?.Dispose();
+        _placementPadForTest = padBytes > 0 ? _device.AllocateDeviceLocal(padBytes) : null;
+        _scratchCapacity = 0;
+        EnsureScratch(cap);
+        _groupRmsOop?.InvalidateDescriptorCache(); _grNormInject?.InvalidateDescriptorCache();
+        string D(string n, VulkanDevice.Buffer b) => $"{n} type {b.TypeIndex} size {b.Size} handle 0x{b.Handle:X}";
+        string W(string n, VulkanDevice.Buffer b) => $"{n} type {b.TypeIndex} import {b.IsHostImported} sub {b.IsSubAllocated} off 0x{b.MemoryOffset:X} mem 0x{b.Memory:X}";
+        return $"pad {padBytes} | {D("xn", _xn)} | {D("low", _low)} | {D("mix", _mix)} | {D("gains", _gains)} | {D("res", _res)} || "
+               + $"{W("ffnGr0.down", _ffnGr[0].Down)} | {W("ffnGr0.up", _ffnGr[0].Up)} | {W("ffnGr0.inject", _ffnGr[0].Inject!)} | {W("attnGr5.down", _attnGr[5].Down)}";
+    }
+
     private void EnsureScratch(int seqLen)
     {
         if (seqLen <= _scratchCapacity) return;
@@ -1204,6 +1224,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         if (!normInject && fast && inject && loraStem is not null && tokens >= GrNormInjectMinRows && GrNormInjectMinRows > 0 && _grNormInject is not null
             && w.InjectQt == QuantizationType.Q8_0 && !PerturbSkipInject)
             GrNormInjectLoraBypasses++;
+        if (normInject && GrRowBlock > 0 && tokens >= 2 * Math.Max(GrRowBlock, GrRowBlockMinRows)
+            && (!GrBlockedLoraGuard || !GrSiteLoraTargeted(loraStem, loraLayer)))
+        {
+            RecordGrReadBlocked(cmd, w, src, dst, tokens, Math.Max(GrRowBlock, GrRowBlockMinRows));
+            return;
+        }
         if (normInject)
         {
             GrNormInjectReads++;
@@ -1288,6 +1314,83 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _core.Q4Stage("gr.inject_gains");
         }
     }
+
+    /// <summary>
+    /// #2239 P2: the prefill GR read (fused norm + inject -> down -> act -> up -> mix-mean) run in row blocks. Every stage is per-row independent, so
+    /// each block's chain runs to completion on the FRONT rows of <c>_xn</c> / <c>_low</c> / <c>_mix</c> (block-local scratch that stays cache-resident
+    /// between the stages; the same buffer handles as the unblocked read, so no new descriptor sets) while the norm reads <paramref name="src"/> and
+    /// writes the gains at the block's rows and the mix-mean writes <paramref name="dst"/> at them. The MoE, scan and attention stay at full rows.
+    /// Only reached when the whole read takes the fused norm + inject arm; a short tail folds into the previous block, so every block keeps the
+    /// unblocked read's GEMM family (no block drops to the small-row GEMVs). Per row the arithmetic is the unblocked read's, except the gr.down split-K
+    /// count, which <see cref="Kernels.CoopmatSplitK.ChooseSplits"/> takes from the rows of the call: equal at <c>tokens</c> &lt;= 512, different above.
+    /// </summary>
+    private void RecordGrReadBlocked(nint cmd, VulkanQwen4ExpGrWeights w, VulkanDevice.Buffer src, VulkanDevice.Buffer dst, int tokens, int block)
+    {
+        int S = _streams, H = _hidden, row = S * H;
+        GrNormInjectReads++;
+        GrBlockedReads++;
+        for (int r0 = 0; r0 < tokens;)
+        {
+            int n = Math.Min(block, tokens - r0);
+            if (tokens - r0 - n < GrRowBlockMinRows) n = tokens - r0;   // fold a short tail into this block
+            _grNormInject!.Record(cmd, src, w.Norm, _xn, w.Inject!, _gains, n, S, H, _eps, rowOffset: r0);
+            KernelSupport.ComputeTransferFullBarrier(cmd);
+            _core.Q4Stage("gr.grouprms");
+            _core.Q4RecordMatmul(cmd, w.Down, w.DownQt, _xn, _low, outputDim: _lowRank, inputDim: row, seqLen: n);
+            KernelSupport.ComputeTransferFullBarrier(cmd);
+            _core.Q4Stage("gr.down");
+            _gr.RecordActivateLowRank(cmd, _low, n * _lowRank, S);
+            KernelSupport.ComputeTransferFullBarrier(cmd);
+            _core.Q4Stage("gr.act");
+            _core.Q4RecordMatmul(cmd, w.Up, w.UpQt, _low, _mix, outputDim: row, inputDim: _lowRank, seqLen: n);
+            KernelSupport.ComputeTransferFullBarrier(cmd);
+            _core.Q4Stage("gr.up");
+            _gr.RecordMixMean(cmd, dst, _mix, _xn, n, S, H, rowOffset: r0);
+            KernelSupport.ComputeTransferFullBarrier(cmd);   // also orders this block's reads of _xn / _mix before the next block's writes
+            _core.Q4Stage("gr.mixmean");
+            GrRowBlocks++;
+            r0 += n;
+        }
+    }
+
+    /// <summary>
+    /// #2239 P2: rows per block of a prefill gated-residual read (<see cref="RecordGrReadBlocked"/>); 0 = unblocked. Blocking starts at forwards of
+    /// two blocks; values below <see cref="GrRowBlockMinRows"/> are raised to it. Default 256: the in-process sweep over 7 processes put 256 ahead
+    /// of 64 (-8%), 128 (noisy, ~0 to +4%) and 512 (+0..2% at pp2048); smaller blocks underfill the M = 256 gr.down GEMM. Bit-identical to the
+    /// unblocked read up to 512 rows (measured on the real file); above, the gr.down split-K count follows the block's rows. <c>DOTLLM_VK_Q4E_GR_BLOCK</c> at startup (0 = off)
+    /// or setting this per call (A/B).
+    /// </summary>
+    public static int GrRowBlock { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_GR_BLOCK"), out int grb) && grb >= 0 ? grb : 256;
+
+    /// <summary>Smallest GR row block (and smallest folded tail): keeps every block's GEMMs on the coopmat family the unblocked read uses.</summary>
+    internal const int GrRowBlockMinRows = 32;
+
+    /// <summary>
+    /// #2239 P2 x #2258: true when a LoRA adapter targets the down, up or inject projection of this gated-residual site. The row-blocked read does
+    /// not hook those sites (the unblocked read does, via <c>Q4RecordLora</c>), so such a read falls back to the unblocked path rather than dropping the delta.
+    /// </summary>
+    private bool GrSiteLoraTargeted(string? loraStem, int loraLayer)
+    {
+        if (loraStem is null) return false;
+        bool t = _core.Q4LoraTargets(loraLayer, loraStem + Qwen4ExpLoraSites.Down)
+              || _core.Q4LoraTargets(loraLayer, loraStem + Qwen4ExpLoraSites.Up)
+              || _core.Q4LoraTargets(loraLayer, loraStem + Qwen4ExpLoraSites.Inject);
+        if (t) GrBlockedLoraFallbacks++;
+        return t;
+    }
+
+    /// <summary>Test mutant switch (#2239 P2): false removes the LoRA fallback so the blocked read silently drops adapter deltas. Always true in production.</summary>
+    internal static bool GrBlockedLoraGuard { get; set; } = true;
+
+    /// <summary>Test hook (#2239 P2): gated-residual reads that would have been row-blocked but fell back to the unblocked read because a LoRA targets the site.</summary>
+    internal long GrBlockedLoraFallbacks { get; private set; }
+
+    /// <summary>Test hook (#2239 P2): gated-residual reads recorded in row blocks.</summary>
+    internal long GrBlockedReads { get; private set; }
+
+    /// <summary>Test hook (#2239 P2): row blocks recorded by the blocked gated-residual reads.</summary>
+    internal long GrRowBlocks { get; private set; }
 
     /// <summary>
     /// #2239 D2: one-row gated-residual reads run the low-rank down and the inject projection as ONE F32-activation Q8_0 GEMV (no Q8_1 quantise of xn).
