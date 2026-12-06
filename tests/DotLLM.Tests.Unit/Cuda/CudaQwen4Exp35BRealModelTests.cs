@@ -133,11 +133,13 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
     /// One 8192-token chunk fed in calls of <paramref name="rows"/> rows once past the dense limit (position 2048), so the QSA indexer selects blocks AND the gather runs as decode (1 row) or
     /// MTP-verify (8 rows) calls: the shapes of the GQA-grouped gather (#2239). <paramref name="grouped"/> picks the gather; the per-head arm is the baseline of the same shapes.
     /// </summary>
-    [SkippableTheory]
-    [InlineData(1, true)]
-    [InlineData(8, true)]
-    [InlineData(8, false)]
-    public void Cuda_Kl_OnA8KChunk_DecodeRowsThroughTheGatherArm(int rows, bool grouped)
+    [SkippableFact] public void Cuda_KlGather_Rows1_Grouped() => KlOnA8KChunkThroughTheGatherArm(1, true);
+    /// <summary>See <see cref="Cuda_KlGather_Rows1_Grouped"/>.</summary>
+    [SkippableFact] public void Cuda_KlGather_Rows8_Grouped() => KlOnA8KChunkThroughTheGatherArm(8, true);
+    /// <summary>See <see cref="Cuda_KlGather_Rows1_Grouped"/>; the per-head baseline of the same call shapes.</summary>
+    [SkippableFact] public void Cuda_KlGather_Rows8_PerHead() => KlOnA8KChunkThroughTheGatherArm(8, false);
+
+    private void KlOnA8KChunkThroughTheGatherArm(int rows, bool grouped)
     {
         SkipUnlessReady("wiki-c8192.kld", out string ptx);
         var s = ScoreCuda(ptx, "wiki-c8192.kld", 1, 128, 8192, out _, out _, null, grouped, 2048, rows);
