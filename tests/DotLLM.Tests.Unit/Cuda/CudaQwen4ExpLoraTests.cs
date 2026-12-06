@@ -437,10 +437,30 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         var adapter = Adapter("tmp", Sites(gpu.Config, seed: 3));
         int[] ids = Ids.AsSpan(0, 12).ToArray();
         GpuRun(gpu, ids, adapter);
-        Assert.True(gpu.StagedLoraHook!.TmpBf16Override);
+        Assert.Equal(CudaMoeLoraHook.TmpStorage.Bf16, gpu.StagedLoraHook!.StorageEffective);
         gpu.LoraTmpBf16Override = false;
         GpuRun(gpu, ids, adapter);
-        Assert.False(gpu.StagedLoraHook!.TmpBf16Override);
+        Assert.Equal(CudaMoeLoraHook.TmpStorage.F32, gpu.StagedLoraHook!.StorageEffective);
+    }
+
+    /// <summary>#2228: <c>DOTLLM_LORA_TMP=q8_0</c> selects the q8_0 stage-1 tmp on this host (the only one that honours it), sized by the q8_0 byte accounting (int8 per rank + an F16 scale per 32 ranks).</summary>
+    [SkippableFact]
+    public void Env_Q8_0_SelectsTheQ8Tmp_OnThisHost()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        using var env = new LoraTmpEnvScope("q8_0");
+        var gpu = Gpu(ptx, "base.gguf");
+        var adapter = Adapter("env-q8", Sites(gpu.Config, seed: 3));
+        int[] ids = Ids.AsSpan(0, 12).ToArray();
+        float[] logits = GpuRun(gpu, ids, adapter);
+        var hook = gpu.StagedLoraHook!;
+        long q8 = CudaMoeLoraHook.TmpBytesFor(ids.Length, Rank, CudaMoeLoraHook.TmpStorage.Q8_0), bf = CudaMoeLoraHook.TmpBytesFor(ids.Length, Rank, CudaMoeLoraHook.TmpStorage.Bf16);
+        _out.WriteLine($"env q8_0: storage {hook.StorageEffective}, tmp capacity {hook.TmpCapacityBytes} B (q8_0 {q8}, BF16 {bf} for {ids.Length} rows), applied {hook.AppliedSites}");
+        Assert.True(hook.AllowQ8Tmp);
+        Assert.Equal(CudaMoeLoraHook.TmpStorage.Q8_0, hook.StorageEffective);
+        Assert.False(hook.TmpBf16Effective);
+        Assert.True(hook.AppliedSites > 0 && logits.All(float.IsFinite));
+        Assert.True(hook.TmpCapacityBytes >= q8 && hook.TmpCapacityBytes < bf, $"tmp capacity {hook.TmpCapacityBytes} B is not the q8_0 size ({q8} B; BF16 would be {bf} B)");
     }
 
     /// <summary>Targets outside the CPU model's contract are refused before any device work, with the same exception types and the site named; the model is unharmed.</summary>
@@ -525,5 +545,114 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         float effect = MaxDiff(cpuBase, cpuAd), diff = MaxDiff(cpuAd, gpuAd);
         _out.WriteLine($"mutant {mutant}: |cuda - cpu| {diff:E3} vs effect {effect:E3}");
         Assert.True(diff > MutantFrac * effect, $"mutant {mutant} survived: |cuda - cpu| {diff:E3} <= {MutantFrac:P0} of the effect {effect:E3}");
+    }
+
+    // ── q8_0 stage-1 tmp (#2228) ──
+
+    // RTX 3060 (2026-12-05, 73d9ad6c1), per-site effect relL2 vs the CPU oracle: F32 tmp 6e-5..3.1e-3, BF16 1.2e-3..3.4e-3, q8_0 3.0e-3..6.2e-3 (max at in_proj_qkv layer 1). Bound = 3x the worst healthy q8_0.
+    private const double Q8EffectRelL2 = 0.02;
+
+    private static double EffectRelL2(float[] cpuBase, float[] cpuAd, float[] gpuBase, float[] gpuAd)
+    {
+        var want = new float[cpuBase.Length]; var got = new float[cpuBase.Length];
+        for (int i = 0; i < want.Length; i++) { want[i] = cpuAd[i] - cpuBase[i]; got[i] = gpuAd[i] - gpuBase[i]; }
+        return RelL2(want, got);
+    }
+
+    /// <summary>
+    /// Per-site table (#2228): the adapter's EFFECT (adapted minus base logits) on CUDA against the same effect on the CPU oracle, relL2, for each stage-1 tmp storage
+    /// (F32, BF16, q8_0), one site at a time. The q8_0 column is bounded; all three are printed for the decision. The q8_0 run must also differ from BF16 (the option is not inert).
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(SiteCases))]
+    public void Stage1Tmp_PerSiteEffectRelL2_VsCpu_F32_Bf16_Q8(string site, bool gdn)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var cpu = Cpu("base.gguf"); var gpu = Gpu(ptx, "base.gguf");
+        var cfg = cpu.Config;
+        int T = 24; int[] ids = Ids.AsSpan(0, T).ToArray();
+        float[] cpuBase = CpuRun(cpu, ids, null), gpuBase = GpuRun(gpu, ids, null);
+        bool expert = site.StartsWith("mlp.experts.", StringComparison.Ordinal);
+        for (int layer = 0; layer < cfg.NumLayers; layer++)
+        {
+            bool layerIsGdn = cfg.HybridLayout!.LayerKind[layer] == HybridLayerKind.GatedDeltaNet;
+            if (!expert && layerIsGdn != gdn) continue;
+            if (expert && !(site.Contains(".3.") ? layer == 1 : layer == 2)) continue;
+            var adapter = Adapter($"tmp-{layer}-{site}", Sites(cfg, seed: 40 + layer, experts: expert, keep: (l, p) => l == layer && p == site));
+            float[] cpuAd = CpuRun(cpu, ids, adapter);
+            double[] rel = new double[3]; float[][] outs = new float[3][];
+            var modes = new[] { CudaMoeLoraHook.TmpStorage.F32, CudaMoeLoraHook.TmpStorage.Bf16, CudaMoeLoraHook.TmpStorage.Q8_0 };
+            for (int m = 0; m < 3; m++)
+            {
+                gpu.LoraTmpStorageOverride = modes[m];
+                outs[m] = GpuRun(gpu, ids, adapter);
+                rel[m] = EffectRelL2(cpuBase, cpuAd, gpuBase, outs[m]);
+            }
+            gpu.LoraTmpStorageOverride = null;
+            _out.WriteLine($"TABLE layer {layer} '{site}': effect relL2 vs CPU  F32 {rel[0]:E3}  BF16 {rel[1]:E3}  q8_0 {rel[2]:E3}  (CPU effect max {MaxDiff(cpuBase, cpuAd):E3})");
+            Assert.True(rel[2] <= Q8EffectRelL2, $"layer {layer} '{site}': q8_0 tmp effect relL2 {rel[2]:E3} over {Q8EffectRelL2}");
+            Assert.NotEqual(outs[1], outs[2]);
+        }
+    }
+
+    /// <summary>All sites, prefill and prefill + decode, with the q8_0 stage-1 tmp: the logits stay within the same CPU-oracle bound as the BF16 default.</summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AllSites_Q8Tmp_MatchCpu(bool decode)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var cpu = Cpu("base.gguf"); var gpu = Gpu(ptx, "base.gguf");
+        gpu.LoraTmpStorageOverride = CudaMoeLoraHook.TmpStorage.Q8_0;
+        var adapter = Adapter("all-q8", Sites(cpu.Config, seed: 3));
+        int T = 24; int[] ids = Ids.AsSpan(0, T).ToArray();
+        float[] CpuSeq(ILoraAdapter? ad)
+        {
+            cpu.ResetSequenceState();
+            float[] r = Rows(cpu.Forward(ids, Pos(T), -1, kvCache: null, ad));
+            return decode ? r.Concat(Rows(cpu.Forward([3], [T], -1, kvCache: null, ad))).ToArray() : r;
+        }
+        float[] cpuBase = CpuSeq(null), cpuAd = CpuSeq(adapter);
+        float[] gpuAd = GpuRun(gpu, ids, adapter, decode);
+        float effect = MaxDiff(cpuBase, cpuAd);
+        _out.WriteLine($"all sites q8_0 tmp, decode={decode}: CPU effect {effect:E3}, hook applications {gpu.StagedLoraHook!.AppliedSites}");
+        Assert.True(effect > EffectMin);
+        AssertClose(cpuAd, gpuAd, "all sites, q8_0 tmp", effect, BfEffectFrac);
+    }
+
+    /// <summary>Kernel mutants of the q8_0 stage 1 (stored scale 1; truncation) must break the all-sites parity the healthy q8_0 run keeps.</summary>
+    [SkippableTheory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void Q8Mutants_BreakParity(int mutant)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var cpu = Cpu("base.gguf"); var gpu = Gpu(ptx, "base.gguf");
+        gpu.LoraTmpStorageOverride = CudaMoeLoraHook.TmpStorage.Q8_0;
+        var adapter = Adapter("q8-mut", Sites(cpu.Config, seed: 3));
+        int T = 24; int[] ids = Ids.AsSpan(0, T).ToArray();
+        float[] healthy = GpuRun(gpu, ids, adapter);
+        gpu.StagedLoraHook!.Q8Mutant = mutant;
+        float[] mutated = GpuRun(gpu, ids, adapter);
+        float[] cpuBase = CpuRun(cpu, ids, null), cpuAd = CpuRun(cpu, ids, adapter);
+        float effect = MaxDiff(cpuBase, cpuAd);
+        float dHealthy = MaxDiff(cpuAd, healthy), dMutant = MaxDiff(cpuAd, mutated);
+        _out.WriteLine($"q8 mutant {mutant}: |cuda - cpu| healthy {dHealthy:E3}, mutant {dMutant:E3}, effect {effect:E3}");
+        Assert.NotEqual(healthy, mutated);
+        Assert.True(dMutant > dHealthy, $"q8 mutant {mutant} did not move the logits away from the CPU oracle");
+        if (mutant == 1) Assert.True(dMutant > MutantFrac * effect, $"scale mutant survived: {dMutant:E3} <= {MutantFrac:P0} of the effect {effect:E3}");
+    }
+
+    /// <summary>The q8_0 option is selectable by <c>DOTLLM_LORA_TMP=q8_0</c> (and by the seam), and its tmp is smaller than BF16's: the byte accounting of the hook.</summary>
+    [Fact]
+    public void Q8TmpBytes_AreSmallerThanBf16_ForEveryRank()
+    {
+        foreach (int rank in new[] { 1, 6, 16, 32, 33, 64, 128 })
+        {
+            long q8 = CudaKernels.LoraQ8TmpBytes(512, rank), bf = 512L * rank * 2;
+            _out.WriteLine($"rank {rank}: 512 rows q8_0 {q8} B, BF16 {bf} B, F32 {2 * bf} B");
+            Assert.True(q8 < bf || rank == 1, $"rank {rank}: q8_0 tmp {q8} B is not smaller than BF16 {bf} B");
+        }
+        Assert.Equal(512L * 6 + 512L * 2, CudaKernels.LoraQ8TmpBytes(512, 6));   // one scale per row-block plus the int8 quants, 16-byte aligned (512 * 2 is)
     }
 }
