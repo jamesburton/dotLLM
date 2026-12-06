@@ -126,6 +126,37 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
         };
     }
 
+    /// <summary>
+    /// #2239 decode depth: the top-k select with its bin search and output prefix as workgroup prefix sums (<c>qsa_select_f32_v2</c>) instead of
+    /// thread-0 loops. Same algorithm and integer sums, so the selected set is bit-identical. <c>DOTLLM_VK_QSA_SELECT_V2=0</c> restores v1.
+    /// </summary>
+    public static bool SelectV2 { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_QSA_SELECT_V2") != "0";
+
+    /// <summary>
+    /// #2239 decode depth: decode / verify rows (fewer than <see cref="CoopmatMinQueries"/>) over an F16 cache read every listed K / V row once per
+    /// KV head (<c>qsa_attention_gqa_f16kv</c>) instead of once per query head. <c>DOTLLM_VK_QSA_GQA=0</c> restores the per-head gather.
+    /// </summary>
+    public static bool GqaGather { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_QSA_GQA") != "0";
+
+    /// <summary>Largest KV split count of the grouped gather (sizes the partial scratch).</summary>
+    public const int GqaMaxSplits = 64;
+
+    /// <summary>Workgroups the grouped gather aims for per sub-chunk (splits = target / (queries x KV heads), clamped to 1..<see cref="GqaMaxSplits"/>).</summary>
+    public static int GqaTargetWorkgroups { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_QSA_GQA_TARGET_WG"), out int gw) && gw > 0 ? gw : 128;
+
+    /// <summary>Dispatches of the grouped gather (test hook).</summary>
+    public long GqaAttentionDispatches { get; private set; }
+
+    /// <summary>True when <see cref="RecordAttention"/> takes the grouped gather for this shape.</summary>
+    public bool UsesGqaGather(VulkanKvStorage kvStorage, int qCount, int numHeads, int numKvHeads, int headDim)
+        => GqaGather && kvStorage == VulkanKvStorage.F16 && headDim == 256 && Opt("qsa_attention_gqa_f16kv") is not null
+           && numKvHeads > 0 && numHeads % numKvHeads == 0 && numHeads / numKvHeads <= 8
+           && !(CoopmatGather && _attnCm is not null && qCount >= CoopmatMinQueries);
+
+    /// <summary>KV splits of the grouped gather for a sub-chunk of <paramref name="qCount"/> queries.</summary>
+    public static int GqaSplitsFor(int qCount, int numKvHeads)
+        => Math.Clamp((GqaTargetWorkgroups + qCount * numKvHeads - 1) / (qCount * numKvHeads), 1, GqaMaxSplits);
+
     /// <summary>True when the Q8_0 K/V gather kernels and the Q8_0 convert kernel were all found (#2254).</summary>
     public bool Q8Supported => Opt("qsa_attention_q8kv") is not null && Opt("convert_f32_to_q8_0_kv_range") is not null;
 
@@ -180,6 +211,9 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
             var opt = new Dictionary<string, Stage>();
             void MakeOpt(string n, int b, int pc) { if (File.Exists(Path.Combine(spvDir, n + ".spv"))) opt[n] = Make(n, b, pc); }
             MakeOpt("qsa_attention_q8kv", 6, AttnPcBytes);
+            MakeOpt("qsa_select_f32_v2", 2, SelectPcBytes);
+            // The grouped gather bakes 32 lanes per key into a 64-lane subgroup (two key slots per wave).
+            if (device.SubgroupSize == 64) MakeOpt("qsa_attention_gqa_f16kv", 6, AttnPcBytes);
             MakeOpt("convert_f32_to_q8_0_kv_range", 2, Q8ConvertPcBytes);
             if (VulkanFlashAttentionCoopmatKernel.SupportsDevice(device))
             {
@@ -240,7 +274,7 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
         Span<byte> pc = stackalloc byte[SelectPcBytes];
         U(pc, 0, (uint)qBase); U(pc, 1, (uint)qCount); U(pc, 2, (uint)firstPos); U(pc, 3, (uint)blockSize);
         U(pc, 4, (uint)budgetBlocks); U(pc, 5, (uint)nbCap);
-        _select.Dispatch(cmd, [scores.Handle, sel.Handle], pc, (uint)qCount, 1);
+        (SelectV2 && Opt("qsa_select_f32_v2") is { } v2 ? v2 : _select).Dispatch(cmd, [scores.Handle, sel.Handle], pc, (uint)qCount, 1);
     }
 
     /// <summary>
@@ -265,7 +299,13 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
         U(pc, 9, (uint)budgetBlocks); F(pc, 10, 1.0f / MathF.Sqrt(headDim));
         if (kvF16) F16AttentionDispatches++;
         Stage? cm = kvF16 ? _attnCm : kvQ8 ? Opt("qsa_attention_cm_q8kv") : null;
-        if (cm is not null && CoopmatGather && headDim == 256 && qCount >= CoopmatMinQueries
+        if (UsesGqaGather(kvStorage, qCount, numHeads, numKvHeads, headDim))
+        {
+            if (numSplits > GqaMaxSplits) throw new ArgumentOutOfRangeException(nameof(numSplits));
+            GqaAttentionDispatches++;
+            Opt("qsa_attention_gqa_f16kv")!.Dispatch(cmd, [q.Handle, k.Handle, v.Handle, sel.Handle, partOut.Handle, partMs.Handle], pc, (uint)(numKvHeads * numSplits), (uint)qCount);
+        }
+        else if (cm is not null && CoopmatGather && headDim == 256 && qCount >= CoopmatMinQueries
             && numKvHeads > 0 && numHeads % numKvHeads == 0 && numHeads / numKvHeads <= 16)
         {
             CoopmatAttentionDispatches++;

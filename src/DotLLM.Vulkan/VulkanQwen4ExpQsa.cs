@@ -227,6 +227,8 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
         }
         long partRows = 1;
         for (int n = 1; n <= qc; n++) partRows = Math.Max(partRows, (long)n * MaxSplitsFor(n));
+        // The grouped decode gather (#2239) serves fewer than CoopmatMinQueries rows with up to GqaMaxSplits splits.
+        partRows = Math.Max(partRows, (long)Math.Min(qc, Qwen4ExpQsaKernels.CoopmatMinQueries - 1) * Qwen4ExpQsaKernels.GqaMaxSplits);
         partRows *= _attnHeads;
         if (_partOut is null || partRows > _partFloats)
         {
@@ -329,7 +331,9 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
                 KernelSupport.ComputeToComputeBarrier(cmd);
                 _core.Q4Stage("ar_ix_select");
             }
-            int splits = SplitsFor(n);
+            int splits = _k.UsesGqaGather(kvStorage, n, _attnHeads, _kvHeads, _headDim)
+                ? (SplitsOverride > 0 ? Math.Min(SplitsOverride, Qwen4ExpQsaKernels.GqaMaxSplits) : Qwen4ExpQsaKernels.GqaSplitsFor(n, _kvHeads))
+                : SplitsFor(n);
             _k.RecordAttention(cmd, st.Q, kSrc, vSrc, _sel!, _partOut!, _partMs!, st.AttnOutput, q0, n, first, _attnHeads, _kvHeads,
                 _headDim, _blockSize, _budgetBlocks, splits, kvStorage, _core.Q4StageProfiling ? _core.Q4Stage : null);
             KernelSupport.ComputeToComputeBarrier(cmd);

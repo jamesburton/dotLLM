@@ -376,6 +376,65 @@ void Exec(string line, StringBuilder o)
             o.AppendLine($"abfwd rows={rows} ctx={ctx} {a[4]}: A={a[5]} min {ta[0]:F1} med {ta[ta.Count / 2]:F1} | B={a[6]} min {tb[0]:F1} med {tb[tb.Count / 2]:F1} ms");
             break;
         }
+        case "decab":
+        case "decstage":
+        {
+            // decab <ctx> <steps> <Prop> <valA> <valB> : prefill ONCE to ctx (2048-row chunks), then <steps> sequential 1-row decode steps,
+            //   arms in A B B A order per 4 steps (the context grows by one token per step, as in llama-bench tg at depth).
+            // decstage <ctx> <steps> : same prefill, then GPU-timestamp stage profile (PROBE_TS=1) of <steps> decode steps (#2239 decode depth).
+            int ctx = int.Parse(a[1]), steps = int.Parse(a[2]);
+            bool ab = a[0] == "decab";
+            var ctxIds = Ids(ctx, 11);
+            var stepIds = Ids(steps + 8, 3);
+            using var st = model.CreateState();
+            for (int p = 0; p < ctx; p += 2048)
+            {
+                int n = Math.Min(2048, ctx - p);
+                using var w = model.ForwardLastRowLogits(ctxIds.AsSpan(p, n), Enumerable.Range(p, n).ToArray(), -1, st);
+            }
+            int pos = ctx;
+            double Step(int i)
+            {
+                var t0 = Stopwatch.GetTimestamp();
+                using var lg = model.Forward(stepIds.AsSpan(i % stepIds.Length, 1), [pos], -1, st);
+                pos++;
+                return Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            }
+            if (ab) { Setp(a[3], a[4]); Step(0); Step(1); Setp(a[3], a[5]); Step(2); Step(3); }
+            else for (int i = 0; i < 4; i++) Step(i);
+            if (!ab)
+            {
+                VulkanQwen4ExpTransformerModel.StageProfile = true;
+                VulkanQwen4ExpTransformerModel.StageTimestamps = true;
+                model.TakeStageTimes();
+                double tot = 0;
+                var sums = new Dictionary<string, double>();
+                for (int i = 0; i < steps; i++)
+                {
+                    tot += Step(4 + i);
+                    foreach (var kv in model.TakeStageTimes()) sums[kv.Key] = sums.GetValueOrDefault(kv.Key) + kv.Value;
+                }
+                VulkanQwen4ExpTransformerModel.StageProfile = false;
+                VulkanQwen4ExpTransformerModel.StageTimestamps = false;
+                o.AppendLine($"decstage ctx={ctx} steps={steps}: forward {tot / steps:F2} ms, stages sum {sums.Values.Sum() / steps:F2} ms");
+                foreach (var kv in sums.OrderByDescending(k => k.Value)) o.AppendLine($"   {kv.Key,-22} {kv.Value / steps,8:F3} ms");
+                break;
+            }
+            var ta = new List<double>(); var tb = new List<double>();
+            for (int i = 0; i < steps; i++)
+            {
+                bool isA = (i & 3) is 0 or 3;
+                Setp(a[3], isA ? a[4] : a[5]);
+                (isA ? ta : tb).Add(Step(4 + i));
+            }
+            Setp(a[3], a[4]);
+            ta.Sort(); tb.Sort();
+            static double q1(List<double> l) => l[l.Count / 4];
+            static double q3(List<double> l) => l[3 * l.Count / 4];
+            o.AppendLine($"decab ctx={ctx} steps={steps} {a[3]}: A={a[4]} min {ta[0]:F2} q1 {q1(ta):F2} med {ta[ta.Count / 2]:F2} q3 {q3(ta):F2} | " +
+                         $"B={a[5]} min {tb[0]:F2} q1 {q1(tb):F2} med {tb[tb.Count / 2]:F2} q3 {q3(tb):F2} ms | med B/A {tb[tb.Count / 2] / ta[ta.Count / 2]:F3}");
+            break;
+        }
         case "smallrow":
             VulkanQwen4ExpTransformerModel.SmallRowGemv = a[1] == "1";
             o.AppendLine("smallrow " + a[1]);
