@@ -285,4 +285,76 @@ public sealed class VulkanQwen4ExpQsaDecodeDepthTests
         if (withQ) Assert.True(Worst(wq, yq, mq) < 1e-6, "q projection wrong");
         else Assert.All(yq, v => Assert.Equal(-777f, v));   // a dense forward must not touch the q output
     }
+
+    /// <summary>
+    /// The merge rewrite (weights exp(m_s - M) once per workgroup in LDS) claims a BIT-identical output. Runs the same attention partials through the
+    /// current <c>qsa_merge_f32</c> and through the pre-#2239 SPIR-V (fixture) and compares every output float's bits, across split counts that
+    /// include empty splits (NEG_INF max), the per-head gather and the grouped gather.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false, 16, 8192, 1)]
+    [InlineData(true, 64, 8192, 1)]
+    [InlineData(true, 64, 37, 2)]      // far more splits than keys: most splits empty
+    [InlineData(true, 7, 4099, 5)]
+    [InlineData(true, 1, 515, 3)]
+    public void MergeRewrite_IsBitIdenticalToThePre2239Merge(bool gqa, int splits, int tokens, int Q)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        string oldSpv = Path.Combine(AppContext.BaseDirectory, "Vulkan", "Fixtures", "qsa_merge_f32_pre2239.spv");
+        Skip.IfNot(File.Exists(oldSpv), "pre-2239 merge fixture missing");
+        string tmp = Path.Combine(Path.GetTempPath(), "dotllm-merge-old-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            foreach (var f in Directory.EnumerateFiles(spvDir, "*.spv")) File.Copy(f, Path.Combine(tmp, Path.GetFileName(f)));
+            File.Copy(oldSpv, Path.Combine(tmp, "qsa_merge_f32.spv"), overwrite: true);
+            using var device = VulkanDevice.Create();
+            using var kNew = Qwen4ExpQsaKernels.Create(device, spvDir);
+            using var kOld = Qwen4ExpQsaKernels.Create(device, tmp);
+            Skip.IfNot(kNew.F16Supported, "F16 SPIR-V twins not built");
+            const int heads = 16, kvHeads = 2, headDim = 256, blockSize = 4, budget = 512;
+            Skip.If(gqa && !kNew.UsesGqaGather(VulkanKvStorage.F16, Q, heads, kvHeads, headDim), "grouped gather not available on this device");
+            var rng = new Random(22390 + tokens + Q + splits);
+            int kvStride = kvHeads * headDim, first = tokens - Q;
+            var q = Rand(rng, (long)Q * heads * headDim, 1f);
+            var kk = Rand(rng, (long)tokens * kvStride, 1f);
+            var vv = Rand(rng, (long)tokens * kvStride, 2f);
+            var sel = new int[Q * budget];
+            for (int tq = 0; tq < Q; tq++)
+            {
+                int nb = (first + tq + 1) / blockSize;
+                var ids = Enumerable.Range(0, nb).OrderBy(_ => rng.Next()).Take(budget).OrderBy(x => x).ToArray();
+                for (int i = 0; i < budget; i++) sel[tq * budget + i] = i < ids.Length ? ids[i] : 0;
+            }
+            long partRows = (long)Q * heads * Math.Max(splits, 1);
+            using var bQ = device.AllocateDeviceLocal(q.Length * 4L);
+            using var bK = device.AllocateDeviceLocal(kk.Length * 2L);
+            using var bV = device.AllocateDeviceLocal(vv.Length * 2L);
+            using var bSel = device.AllocateDeviceLocal(sel.Length * 4L);
+            using var bPart = device.AllocateDeviceLocal(partRows * headDim * 4);
+            using var bMs = device.AllocateDeviceLocal(partRows * 2 * 4);
+            using var bA = device.AllocateDeviceLocal((long)Q * heads * headDim * 4);
+            using var bB = device.AllocateDeviceLocal((long)Q * heads * headDim * 4);
+            device.Upload(q, bQ);
+            device.Upload(MemoryMarshal.AsBytes<uint>(PackHalves(kk)), bK);
+            device.Upload(MemoryMarshal.AsBytes<uint>(PackHalves(vv)), bV);
+            device.Upload(MemoryMarshal.AsBytes<int>(sel), bSel);
+            bool saved = Qwen4ExpQsaKernels.GqaGather;
+            Qwen4ExpQsaKernels.GqaGather = gqa;
+            try
+            {
+                Run(device, cmd => kOld.RecordAttention(cmd, bQ, bK, bV, bSel, bPart, bMs, bA, 0, Q, first, heads, kvHeads, headDim, blockSize, budget, splits, VulkanKvStorage.F16));
+                Run(device, cmd => kNew.RecordAttention(cmd, bQ, bK, bV, bSel, bPart, bMs, bB, 0, Q, first, heads, kvHeads, headDim, blockSize, budget, splits, VulkanKvStorage.F16));
+            }
+            finally { Qwen4ExpQsaKernels.GqaGather = saved; }
+            var a = new float[Q * heads * headDim]; var b = new float[a.Length];
+            device.Download(bA, a); device.Download(bB, b);
+            int diff = 0;
+            for (int i = 0; i < a.Length; i++) if (BitConverter.SingleToUInt32Bits(a[i]) != BitConverter.SingleToUInt32Bits(b[i])) diff++;
+            _out.WriteLine($"gqa {gqa} splits {splits} tokens {tokens} rows {Q}: {diff} of {a.Length} floats differ in bits");
+            Assert.Equal(0, diff);
+            Assert.True(a.Any(v => Math.Abs(v) > 1e-3), "control: output is all ~0");
+        }
+        finally { try { Directory.Delete(tmp, true); } catch { } }
+    }
 }
