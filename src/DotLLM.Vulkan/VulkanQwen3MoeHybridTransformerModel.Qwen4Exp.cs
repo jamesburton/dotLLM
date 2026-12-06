@@ -71,6 +71,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>MoE on the block input already in <c>NormOutput</c>; the caller staged a copy of it in <c>MoeSharedInput</c> (no post-attention norm exists). Result lands in <c>NormOutput</c>.</summary>
     internal void Q4RecordMoe(nint cmdBuf, VulkanQwen3MoeMoeUpload.LayerBundle bundle, int seqLen, int layer = -1)
     {
+        if (_currentLora is not null && layer < 0) throw new InvalidOperationException("A LoRA adapter is active but the MoE record was not told its layer.");
+        _loraLayer = layer;   // both branches below record the MoE with this layer's LoRA sites
         // Diagnostics only (#2239 S0), both off by default: the class suffix labels the MoE stage rows, the census logs per-layer counter deltas.
         if (MoeStageProfileEnabled) Q4MoeClass = Q4MoeClassLast = MoeClassLabel(bundle);
         _q4RouteLayer = layer;
@@ -133,6 +135,17 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     internal string? Q4MoeClassLast;
     private static string MoeClassLabel(VulkanQwen3MoeMoeUpload.LayerBundle b)
         => $"[{b.W1QuantType}{(b.W3QuantType == b.W1QuantType ? "" : "+" + b.W3QuantType)}/{b.W2QuantType}]";
+
+    /// <summary>The delta of a qwen4exp site the host records itself (the gated-residual mixers, #2252): <paramref name="proj"/> of <paramref name="layer"/> (-1 = the head mixer), a no-op without an active adapter or a staged entry.</summary>
+    internal void Q4RecordLora(nint cmdBuf, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int rows, int inputDim, int outputDim)
+        => ApplyLoraVk(cmdBuf, layer, proj, x, y, rows, inputDim, outputDim);
+
+    /// <summary>True while a LoRA adapter is active and targets <paramref name="proj"/> of <paramref name="layer"/> (lets a host skip a fused path that has no delta hook).</summary>
+    /// <remarks>A non-counting probe (<see cref="VulkanLoraAdapter.Has(int, string)"/>, #2219): the delta's own apply is the read. Honours the wrong-layer mutants like the apply.</remarks>
+    internal bool Q4LoraTargets(int layer, string proj) => _currentLora is { } l && l.Scale != 0f && l.Has(LoraLayerOf(layer), proj);
+
+    /// <summary>Test seam (#2252): the active LoRA mutant, for the host-side mutants (<see cref="LoraMutantVk.InjectAfterActivation"/>).</summary>
+    internal LoraMutantVk Q4LoraMut => LoraMut;
 
     internal void Q4RecordMatmul(nint cmdBuf, VulkanDevice.Buffer weights, QuantizationType qt, VulkanDevice.Buffer input,
         VulkanDevice.Buffer output, int outputDim, int inputDim, int seqLen, bool xqReady = false)
@@ -201,7 +214,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
 /// </summary>
 internal interface IQ4AttentionHook
 {
-    /// <remarks><paramref name="kvStorage"/> is the element format of <paramref name="kSrc"/> / <paramref name="vSrc"/>; an F16 cache MUST be handled (true), the dense kernels cannot read it.</remarks>
+    /// <remarks><paramref name="kvStorage"/> is the element format of <paramref name="kSrc"/> / <paramref name="vSrc"/>; a non-F32 cache (F16 or Q8_0) MUST be handled (true), the dense kernels cannot read it.</remarks>
     bool RecordAttention(nint cmd, int layer, int seqLen, ReadOnlySpan<int> positions, VulkanDevice.Buffer kSrc, VulkanDevice.Buffer vSrc,
         VulkanKvStorage kvStorage = VulkanKvStorage.F32);
 

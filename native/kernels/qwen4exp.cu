@@ -535,3 +535,84 @@ extern "C" __global__ void __launch_bounds__(256) q4e_split_qgate(const float* _
         gate[i] = qg[src + d];
     }
 }
+
+// ───────────────────────────── MTP draft head (issue #2185) ─────────────────────────────
+// The head's front is eh_proj([enorm(embed(token)) ; hnorm(R_in[s])]) per stream (CPU reference: Qwen4ExpTransformerModel.MtpFront). eh_proj is
+// one [2H -> H] projection over the [rows * S, 2H] concatenation: the first half of every row is the token's normed embedding (the same for every
+// stream of a row), the second half is that stream's group-normed trunk residual.
+
+// cat[(t * S + s), 0:H) = e[t, :]; cat[(t * S + s), H:2H) = hn[(t * S + s), :]   (rows = T * S; e is the F32 normed embedding, hn / cat are XT scratch).
+template <typename XT>
+__device__ void q4e_mtp_cat_impl(const float* __restrict__ e, const XT* __restrict__ hn, XT* __restrict__ cat, size_t rows, int S, int H)
+{
+    const size_t total = rows * (size_t)H;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x)
+    {
+        const size_t row = i / (size_t)H, h = i - row * (size_t)H, t = row / (size_t)S;
+        Q4eCvt<XT>::st(cat, row * 2 * (size_t)H + h, e[t * (size_t)H + h]);
+        Q4eCvt<XT>::st(cat, row * 2 * (size_t)H + (size_t)H + h, Q4eCvt<XT>::ld(hn, i));
+    }
+}
+
+// dst[i] = (RT) src[i]: the eh_proj output (XT scratch) becomes the head's residual rows (RT storage: BF16 compact, F32 reference).
+template <typename XT, typename RT>
+__device__ void q4e_mtp_to_res_impl(const XT* __restrict__ src, RT* __restrict__ dst, size_t n)
+{
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
+        Q4eCvt<RT>::st(dst, i, Q4eCvt<XT>::ld(src, i));
+}
+
+#define Q4E_MTP_KERNELS(SUF, RT, XT) \
+extern "C" __global__ void __launch_bounds__(256) q4e_mtp_cat_##SUF(const float* e, const XT* hn, XT* cat, size_t rows, int S, int H) { q4e_mtp_cat_impl<XT>(e, hn, cat, rows, S, H); } \
+extern "C" __global__ void __launch_bounds__(256) q4e_mtp_to_res_##SUF(const XT* src, RT* dst, size_t n) { q4e_mtp_to_res_impl<XT, RT>(src, dst, n); }
+
+Q4E_MTP_KERNELS(f32, float, float)
+Q4E_MTP_KERNELS(bf16, __nv_bfloat16, __half)
+
+// Dense attention over the head's own F16 K/V cells for the last `window` cells up to each row's cell position (the head has no indexer: it is dense
+// over every cell, exact while pos + 1 <= window; beyond that only the trailing `window` cells are read, a draft-only approximation since the verify
+// forward decides every emitted token). One (row, head) per block, 128 threads, F32 softmax. dyn smem = (window + d) floats.
+extern "C" __global__ void __launch_bounds__(128) q4e_dense_window_attention(
+    const float* __restrict__ q,          // [T, nH, d] F32 (normed, roped)
+    const __half* __restrict__ kc,        // [cells, nKV * d] F16
+    const __half* __restrict__ vc,
+    const int* __restrict__ positions,    // cell position of each row
+    float* __restrict__ out,              // [T, nH, d]
+    int row0, int nH, int nKV, int d, int window, float scale)
+{
+    float* sm = q4e_smem();
+    const int tok = row0 + blockIdx.x, h = blockIdx.y;
+    const int pos = positions[tok];
+    const int n = (pos + 1 < window) ? pos + 1 : window;
+    const int start = pos + 1 - n;
+    float* scores = sm;
+    float* qs = sm + window;
+    __shared__ float red[32];
+    const int kvh = h / (nH / nKV);
+    const size_t kvElems = (size_t)nKV * d;
+    for (int c = threadIdx.x; c < d; c += blockDim.x) qs[c] = q[((size_t)tok * nH + h) * d + c];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float localMax = -3.0e38f;
+    for (int i = warp; i < n; i += 4)
+    {
+        const __half* kp = kc + (size_t)(start + i) * kvElems + (size_t)kvh * d;
+        float dot = 0.0f;
+        for (int c = lane; c < d; c += 32) dot += qs[c] * __half2float(kp[c]);
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        dot *= scale;
+        if (lane == 0) scores[i] = dot;
+        localMax = fmaxf(localMax, dot);
+    }
+    const float mx = q4e_block_max(localMax, red);
+    float localSum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { const float e = expf(scores[i] - mx); scores[i] = e; localSum += e; }
+    const float sum = q4e_block_sum(localSum, red);
+    __syncthreads();
+    for (int c = threadIdx.x; c < d; c += blockDim.x)
+    {
+        float acc = 0.0f;
+        for (int i = 0; i < n; i++) acc += scores[i] * __half2float(vc[(size_t)(start + i) * kvElems + (size_t)kvh * d + c]);
+        out[((size_t)tok * nH + h) * d + c] = acc / sum;
+    }
+}

@@ -1100,7 +1100,7 @@ The model sizes its K/V + indexer caches at load, so the window it serves (`/pro
 `context_length_exceeded` check) is that capacity, not the checkpoint's 262,144. Before #1324 the server advertised the checkpoint
 window while the caches held 8192 tokens, so a long reply threw an unhandled `NotSupportedException` mid-stream.
 
-* `serve` stores K/V as **F16** (24 KiB/token; 31.5 KiB with the indexer keys) unless `DOTLLM_VK_QWEN4EXP_KV` is set; the default
+* K/V is stored as **F16** (the default everywhere since #2239 P1; `DOTLLM_VK_QWEN4EXP_KV=f32|q8_0` overrides); the default
   window is **32768** (8192 with F32 K/V). `--ctx-size N` (or `DOTLLM_VK_QWEN4EXP_CONTEXT`, which wins) requests another window,
   capped at the checkpoint's and reduced to the largest that the device residency plan fits (the load log says so).
 * Growth is lazy: the capacity is only *reserved* in the plan; a sequence allocates what it uses.

@@ -242,6 +242,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// <inheritdoc/>
     public void RestoreRecurrentState(object? checkpoint)
     {
+        if (MtpSkipRestore) return;   // test mutant (#2185)
         if (checkpoint is Q4Checkpoint q4c)
         {
             RestoreGdnState(q4c.Gdn);
@@ -296,6 +297,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
     /// <summary>Number of full-attention layers — matches the sparse KV-cache slot count.</summary>
     public int AttentionLayerCount => _attentionLayerCount;
+
+    /// <summary>
+    /// Rejects KV storage settings this model cannot honor: it owns its K/V as F16 slots, so quantized storage
+    /// (<c>--cache-type-k/v q8_0/q4_0/turbo</c>) and mixed-precision cache windows are refused by name rather than ignored (#2185).
+    /// </summary>
+    public static void ValidateKvStorage(KvCacheDType key, KvCacheDType value, int cacheWindow = 0)
+    {
+        if (key != KvCacheDType.F32 || value != KvCacheDType.F32 || cacheWindow != 0)
+            throw new NotSupportedException("CUDA Qwen3.5-MoE-hybrid / Qwen4Exp stores its own F16 K/V only; quantized KV (--cache-type-k/--cache-type-v) and mixed-precision cache windows are not supported.");
+    }
 
     /// <summary>
     /// Creates a length-only <see cref="IKvCache"/> handle sized to <paramref name="maxSeqLen"/>.
@@ -387,9 +398,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// <param name="config">Model configuration extracted from GGUF metadata.</param>
     /// <param name="deviceId">GPU device ordinal (0-based).</param>
     /// <param name="ptxDir">Directory containing compiled PTX. Null auto-detects.</param>
+    /// <param name="moeOffload">
+    /// Routed-expert offload (#2261): <c>--cpu-moe</c> / <c>--n-cpu-moe</c> / auto keep the routed experts of the leading layers in the mmap'd GGUF and run
+    /// them on the CPU leg, planned before any upload. Null = every expert resident; the fit check still runs (as <c>--moe-offload off</c>) and refuses
+    /// a model that does not fit rather than letting WDDM spill it.
+    /// </param>
     public static CudaQwen3MoeHybridTransformerModel LoadFromGguf(
-        GgufFile gguf, ModelConfig config, int deviceId = 0, string? ptxDir = null)
-        => LoadFromGgufCore(gguf, config, deviceId, ptxDir, qwen4Exp: false);
+        GgufFile gguf, ModelConfig config, int deviceId = 0, string? ptxDir = null, MoeOffloadOptions? moeOffload = null)
+        => LoadFromGgufCore(gguf, config, deviceId, ptxDir, qwen4Exp: false, moeOffload);
 
     /// <summary>
     /// The shared GGUF loader. <paramref name="qwen4Exp"/> (#2168) loads a <c>qwen4exp</c> trunk as this class's building-block set: the layer norms and the
@@ -397,7 +413,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// <paramref name="moeOffload"/> (#2184): non-null plans CPU-expert layers (<c>--cpu-moe</c> / <c>--n-cpu-moe</c> / auto) before any upload.
     /// </summary>
     private static CudaQwen3MoeHybridTransformerModel LoadFromGgufCore(
-        GgufFile gguf, ModelConfig config, int deviceId, string? ptxDir, bool qwen4Exp, MoeOffloadOptions? moeOffload = null)
+        GgufFile gguf, ModelConfig config, int deviceId, string? ptxDir, bool qwen4Exp, MoeOffloadOptions? moeOffload = null,
+        DotLLM.Models.Edge0.Edge0Pack? edge0Pack = null, GgufFile? edge0Ple = null)
     {
         ArgumentNullException.ThrowIfNull(gguf);
         ArgumentNullException.ThrowIfNull(config);
@@ -430,6 +447,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         CudaGdnStateCache? gdnCache = null;
         CudaMoeScratch? moeScratch = null;
         CudaMoeHostExperts? moeHostLeg = null;
+        Edge0Host? edge0Host = null;
         var allocs = new List<nint>();
         try
         {
@@ -442,13 +460,26 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // ── Routed experts on the CPU (#2184): planned before any upload, from the measured free memory ──
         int cpuMoeLayers = 0;
         string? moeSummary = null;
+        (long FreeBytes, long DeviceBytes)? plannedBytes = null;
         Action<string> moeLog = moeOffload?.Log ?? Console.Error.WriteLine;
+        if (edge0Pack is not null)
+        {
+            // #2183: an Edge0 skeleton has no routed banks. The pack's D / U join the device plan; whole layers whose D / U do not fit run on the host.
+            int attnLayers = 0;
+            for (int i = 0; i < config.NumLayers; i++) if (config.HybridLayout!.LayerKind[i] == HybridLayerKind.Attention) attnLayers++;
+            var (cpuLayers, summary) = PlanEdge0(moeOffload ?? new MoeOffloadOptions(), gguf, config, edge0Pack, attnLayers);
+            moeLog(summary);
+            moeSummary = summary;
+            edge0Host = new Edge0Host(edge0Pack, edge0Ple ?? throw new ArgumentNullException(nameof(edge0Ple)), cpuLayers,
+                new DotLLM.Cpu.Threading.ComputeThreadPool(Math.Max(1, moeOffload?.CpuThreads ?? CudaTransformerModel.DefaultCpuLegThreads())), config.NumLayers);
+        }
+        else
         {
             int attnLayers = 0;
             for (int i = 0; i < config.NumLayers; i++) if (config.HybridLayout!.LayerKind[i] == HybridLayerKind.Attention) attnLayers++;
             // No options = every expert resident, admitted like --moe-offload off: the fit check runs in every mode, before the first allocation (#2184 review B1).
-            var planned = PlanHybridCpuMoe(moeOffload ?? new MoeOffloadOptions { Mode = MoeOffloadMode.Off }, gguf, config, attnLayers);
-            if (moeOffload is not null) (cpuMoeLayers, moeSummary) = planned;
+            var planned = PlanHybridCpuMoe(moeOffload ?? new MoeOffloadOptions { Mode = MoeOffloadMode.Off }, gguf, config, attnLayers, qwen4Exp);
+            if (moeOffload is not null) { (cpuMoeLayers, moeSummary, _, _) = planned; plannedBytes = (planned.FreeBytes, planned.DeviceBytes); }
             if (cpuMoeLayers > 0)
             {
                 int threads = moeOffload!.CpuThreads ?? CudaTransformerModel.DefaultCpuLegThreads();
@@ -470,39 +501,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         nint tokenEmbedDevice = AllocDevice(embTotalBytes, allocs);
         CopyHtoD(tokenEmbedDevice, dataBase.Of(embDesc), embTotalBytes);
 
-        // If the embed quant type is not directly supported by LaunchEmbeddingLookupF32
-        // (F32 / F16 / Q8_0 only), pre-dequant the whole table to a model-owned F32 buffer.
-        // The Q6_K_XL variant ships the embed at Q6_K, so this path is the common one for
-        // the target checkpoint.
+        // #2261: no F32 copy of the vocab table (the Forward gather dequantizes only the looked-up rows of a block-quantized table, Q4EmbedRows; qwen4exp did already, #2168).
+        // The old expansion cost 2 GiB at a 248k vocabulary and hidden 2048 and was refused by default (EnsureQuantExpansionAllowed), so a Q4_K / Q6_K-embedding checkpoint did not load.
         nint embedF32Device = 0;
         bool ownsEmbedF32 = false;
-        bool needsEmbedF32 = !qwen4Exp &&   // qwen4exp gathers and dequantizes only the looked-up rows (no F32 copy of the vocab table, #2168)
-            embDesc.QuantizationType != QuantizationType.F32 &&
-            embDesc.QuantizationType != QuantizationType.F16 &&
-            embDesc.QuantizationType != QuantizationType.Q8_0;
-        if (needsEmbedF32)
-        {
-            long totalElems = (long)config.VocabSize * hiddenSize;
-            long embedF32Bytes = totalElems * sizeof(float);
-            // No native F32-hidden-state embedding-lookup kernel for this quant type
-            // (LaunchEmbeddingLookupF32 only covers F32/F16/Q8_0) — about to keep BOTH the
-            // raw quant bytes (tokenEmbedDevice, retained for the tied LM head's native GEMV)
-            // and a full F32 expansion of the whole vocab table resident for the model's
-            // lifetime. Gated: see CudaKernels.EnsureQuantExpansionAllowed.
-            CudaKernels.EnsureQuantExpansionAllowed(
-                embDesc.QuantizationType, "token embedding table", embTotalBytes, embedF32Bytes);
-
-            embedF32Device = AllocDevice(embedF32Bytes, allocs);
-            ownsEmbedF32 = true;
-            // Host-side full-table dequant then H2D — once per load.
-            float[] embedF32Host = new float[totalElems];
-            Dequantize.ToFloat32(dataBase.Of(embDesc), totalElems,
-                embDesc.QuantizationType, embedF32Host);
-            fixed (float* pHost = embedF32Host)
-            {
-                CopyHtoD(embedF32Device, (nint)pHost, totalElems * sizeof(float));
-            }
-        }
 
         // ── Output norm (always F32 [hiddenSize], dequant on host then H2D) ──
         nint outputNormDevice = 0;   // qwen4exp: the head mixer (output_hc_*) replaces the final norm (#2168)
@@ -567,10 +569,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
         for (int i = 0; i < config.NumLayers; i++)
         {
-            layers[i] = LoadLayerDevice(i, dataBase, tensors, config, owned, allocs, qwen4Exp, hostExperts: i < cpuMoeLayers);
+            layers[i] = LoadLayerDevice(i, dataBase, tensors, config, owned, allocs, qwen4Exp, hostExperts: i < cpuMoeLayers, edge0: edge0Host is not null);
             kvSlotForLayer[i] = layout.LayerKind[i] == HybridLayerKind.Attention
                 ? attentionLayerCount++
                 : -1;
+            edge0Host?.UploadLayer(i, tensors, dataBase, allocs);   // #2183: BF16 router pointer (host) and, for a device-tier layer, D / U
         }
 
         // Largest weight tile we ever GEMM with. Used as the F16 weight dequant scratch
@@ -631,10 +634,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             }
         }
         else built.MoeOffloadSummary = moeSummary;
+        built.PlannedDeviceBytes = plannedBytes;
+        built._edge0 = edge0Host;   // #2183: from here the model owns the pack, the n-gram file, the pool and the D / U uploads
         return built;
         }
         catch
         {
+            edge0Host?.DisposeScratchAndPool();   // the pack and the n-gram file stay with the caller on a failed load; D / U are in `allocs`
             moeHostLeg?.Dispose();
             moeScratch?.Dispose();
             gdnCache?.Dispose();
@@ -1130,8 +1136,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         }
         else
         {
-            _kernels.LaunchEmbeddingLookupF32(_tokenEmbedDevice, _tokenEmbedQt,
-                _state.TokenIdsDevice, _state.HiddenState, seqLen, hiddenSize, streamH);
+            Q4EmbedRows(tokenIds, seqLen);   // #2261
         }
 
         _stream.Synchronize();
@@ -1688,7 +1693,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     private static DeviceLayer LoadLayerDevice(
         int layerIdx, GgufDataBase dataBase,
         IReadOnlyDictionary<string, GgufTensorDescriptor> tensors,
-        ModelConfig config, List<nint> owned, List<nint> allocs, bool qwen4Exp = false, bool hostExperts = false)
+        ModelConfig config, List<nint> owned, List<nint> allocs, bool qwen4Exp = false, bool hostExperts = false, bool edge0 = false)
     {
         string prefix = $"blk.{layerIdx}";
         int hiddenSize = config.HiddenSize;
@@ -1718,6 +1723,19 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             default:
                 throw new InvalidOperationException(
                     $"Unexpected HybridLayerKind {layout.LayerKind[layerIdx]} at layer {layerIdx} in Qwen3MoeHybrid.");
+        }
+
+        if (edge0)
+        {
+            // #2183: no routed banks, no F32 router: the BF16 router is read in place by the host and D / U / the experts come from the pack; only the shared expert is uploaded.
+            return new DeviceLayer
+            {
+                AttnNormWeightDevice = attnNormDevice,
+                PostAttnNormWeightDevice = postAttnNormDevice,
+                Gdn = gdnDev,
+                FullAttn = attnDev,
+                Moe = UploadEdge0SharedMoe(layerIdx, dataBase, tensors, config, allocs),
+            };
         }
 
         // Routed-expert raw-quant view + shared expert F32 weights (small).
@@ -1988,14 +2006,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
     /// <inheritdoc/>
     /// <remarks>
-    /// Issue #493: this model has no MTP support, so the MTP state is ignored (per the
-    /// <see cref="IModel"/> contract) and the hint is honoured. A non-null adapter is applied as routed-expert LoRA (#2108, see the
-    /// <c>.Lora.cs</c> partial); this method used to discard it silently.
+    /// Issue #493: a Qwen3.5 MoE trunk has no MTP support, so the MTP state is ignored (per the <see cref="IModel"/> contract) and the hint is
+    /// honoured; a qwen4exp trunk with an attached head absorbs the batch into it (#2185, see the <c>.Qwen4ExpMtp.cs</c> partial). A non-null
+    /// adapter is applied as routed-expert LoRA (#2108, see the <c>.Lora.cs</c> partial); this method used to discard it silently.
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter,
                            IMtpState? mtpState, bool lastTokenLogitsOnly)
-        => ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, lastTokenLogitsOnly);
+        => ForwardWithMtp(tokenIds, positions, deviceId, kvCache, adapter, mtpState, lastTokenLogitsOnly);
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
@@ -2095,8 +2113,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         }
         else
         {
-            _kernels.LaunchEmbeddingLookupF32(_tokenEmbedDevice, _tokenEmbedQt,
-                _state.TokenIdsDevice, _state.HiddenState, seqLen, hiddenSize, streamH);
+            Q4EmbedRows(tokenIds, seqLen);   // #2261: F32 / F16 / Q8_0 gather directly; a block-quantized table dequantizes only the looked-up rows (no F32 copy of the vocab table)
         }
 
         if (ts is not null && !ts.TapSite(DotLLM.Core.Diagnostics.HookPoint.PostEmbedding, -1, true, seqLen,
@@ -2243,7 +2260,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
                 (nuint)hiddenBytes, streamH).ThrowOnError();
         }
 
-        ForwardMoeBody(lw, seqLen, hiddenSize);
+        ForwardMoeBody(lw, layerIdx, seqLen, hiddenSize);
 
         // 4. Second residual add: hidden = residual + normOut.
         _kernels.LaunchAddF32(_state.Residual, _state.NormOutput, _state.HiddenState,
@@ -2865,7 +2882,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// <c>K_active</c> gate / up projections into two single-launch kernels each.
     /// </para>
     /// </remarks>
-    private void ForwardMoeBody(in DeviceLayer lw, int seqLen, int hiddenSize)
+    private void ForwardMoeBody(in DeviceLayer lw, int layerIndex, int seqLen, int hiddenSize)
     {
         // CudaMoeFfn zero-clears outputF32 BEFORE it reads hiddenF32 (line ~80 of
         // CudaMoeFfn.cs), so we cannot pass the same pointer for both. The normed input
@@ -2877,6 +2894,19 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         nint moeInput = _state.NormOutput;
         nint moeOutput = _state.HiddenState;
         long hiddenBytes = (long)seqLen * hiddenSize * sizeof(float);
+
+        if (_edge0 is not null)
+        {
+            // #2183: Edge0 latent MoE (router + experts on the host reading the pack in place, D / U on the device for device-tier layers).
+            // The layer is the caller's, never ambient state: a head layer (index >= NumLayers) has no pack record and must not alias a trunk layer.
+            if ((uint)layerIndex >= (uint)Config.NumLayers)
+                throw new NotSupportedException($"Edge0 CUDA: routed MoE requested for layer {layerIndex}, outside the {Config.NumLayers} trunk layers (the Edge0 MTP head is not supported on CUDA, #2274).");
+            ForwardEdge0Routed(layerIndex, seqLen, moeInput, moeOutput);
+            if (lw.Moe.SharedGateDevice is { Length: > 0 })
+                ForwardSharedExpertF32(lw.Moe, seqLen, hiddenSize, moeOutput);
+            CudaDriverApi.cuMemcpyDtoDAsync_v2(_state.NormOutput, moeOutput, (nuint)hiddenBytes, streamH).ThrowOnError();
+            return;
+        }
 
         bool cpuExperts = IsCpuMoeLayer(lw);
         var weights = BuildRoutedMoeLayerWeights(lw.Moe, hiddenSize, cpuExperts ? lw.MoeHost : null);
@@ -3486,8 +3516,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         _context.MakeCurrent();
         _tapState?.Dispose();
         DisposeLora();
+        DisposeMtp();   // #2185: the MTP head (device layer, scratch, draft argmax)
         _q4?.Dispose();
         _q4 = null;
+        _edge0?.Dispose();   // #2183: after _q4 (the n-gram branch reads the FP8 table and shares the pool)
+        _edge0 = null;
 
         // Per-layer weight free.
         for (int i = 0; i < _layers.Length; i++)

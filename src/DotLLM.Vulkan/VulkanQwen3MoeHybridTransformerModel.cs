@@ -103,7 +103,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     private readonly VulkanDevice.Buffer? _moeUnitScale;
 
     /// <summary>Which routed-MoE fast paths were RECORDED (test hook: proves a branch was taken, not merely that a kernel exists).</summary>
-    internal enum MoePath { GroupedPrefill, GroupedGateUpNotQ4K, GroupedLegacyDown, GroupedMmqPrefill, MmvqDown, MmvqLegacyDown, FusedDecode, IqMmvqGateUp, IqMmvqDown, GroupedIqGateUp, GroupedIqDown, SharedOverlap, GroupedIqMmq, IndexedMmqDown, GroupedCm1GateUp, KQuantMmvqGateUp, TokenGroupedGateUp, TokenGroupedDown, TokenGroupedSwiGluQuant }
+    internal enum MoePath { GroupedPrefill, GroupedGateUpNotQ4K, GroupedLegacyDown, GroupedMmqPrefill, MmvqDown, MmvqLegacyDown, FusedDecode, IqMmvqGateUp, IqMmvqDown, GroupedIqGateUp, GroupedIqDown, SharedOverlap, GroupedIqMmq, IndexedMmqDown, GroupedCm1GateUp, KQuantMmvqGateUp, TokenGroupedGateUp, TokenGroupedDown, TokenGroupedSwiGluQuant, TokenGroupedDownF32In }
     internal readonly long[] MoePathCounts = new long[Enum.GetValues<MoePath>().Length];
 
     /// <summary>Record-time counters for the 2..8-row fast paths (#876): prove a fast path ran by counting, not by IsSupported.</summary>
@@ -408,7 +408,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         var state = new VulkanQwen3MoeHybridForwardState(device, config, gdn, initialSeqLen: 1);
         var gdnCache = new VulkanGdnStateCache(device, gdn, gdnOrdinal);
 
-        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim);
+        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim, config.Architecture);
 
         var model = new VulkanQwen3MoeHybridTransformerModel(
             device, ownsDevice: false,
@@ -521,7 +521,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         var state = new VulkanQwen3MoeHybridForwardState(device, config, gdn, initialSeqLen: 1);
         var gdnCache = new VulkanGdnStateCache(device, gdn, gdnOrdinal);
 
-        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim);
+        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim, config.Architecture);
 
         var model = new VulkanQwen3MoeHybridTransformerModel(
             device, ownsDevice: false,
@@ -602,7 +602,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     // fence round trip each and distorts a 2000-dispatch decode), each stage writes a BOTTOM_OF_PIPE timestamp into the one command buffer
     // and the delta to the previous stamp is charged to the stage label. The run keeps its real submission structure.
     internal static bool StageTimestamps { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_STAGE_TS") == "1";
-    private const int TsMax = 8192;
+    private const int TsMax = 32768;   // #2239 P2: row-blocked GR reads stamp per block (pp2048 at 64-row blocks needs ~11K)
     private nint _tsPool;
     private int _tsCount;
     private readonly string[] _tsLabels = new string[TsMax];
@@ -1380,7 +1380,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         {
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
             vkCache.RecordUpdate(cmdBuf, _state.K, _state.V, positions, seqLen, absoluteLayerIdx, Q4AttentionHook?.F16Writer);
-            if (vkCache.Storage == VulkanKvStorage.F16) KernelSupport.ComputeToComputeBarrier(cmdBuf);   // the convert kernel is a compute writer
+            if (vkCache.Storage != VulkanKvStorage.F32) KernelSupport.ComputeToComputeBarrier(cmdBuf);   // the F16 / Q8_0 convert kernels are compute writers
             else KernelSupport.TransferToComputeBarrier(cmdBuf);
             TmStage("ar_kvwrite", seqLen);
             kSrc = vkCache.GetKeysBuffer(absoluteLayerIdx);
@@ -1403,7 +1403,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             && hook.RecordAttention(cmdBuf, absoluteLayerIdx, seqLen, positions, kSrc, vSrc, ((VulkanNemotronHKvCache)kvCache).Storage);
 
         if (!hookHandled && kvCache is VulkanNemotronHKvCache { Storage: not VulkanKvStorage.F32 })
-            throw new InvalidOperationException("An F16 KV cache can only be attended by the QSA gather kernel (the dense kernels read F32); " +
+            throw new InvalidOperationException("A non-F32 (F16 or Q8_0) KV cache can only be attended by the QSA kernels (the dense kernels read F32); " +
                                                 "the QSA hook is missing or disabled for this forward.");
 
         if (hookHandled)
@@ -1478,6 +1478,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             _state.AttnOutput, _state.NormOutput,
             outputDim: attnW.OOutputDim, inputDim: attnW.OInputDim, seqLen: seqLen);
         if (_currentLora is not null) ApplyLoraVk(cmdBuf, absoluteLayerIdx, "o_proj", _state.AttnOutput, _state.NormOutput, seqLen, attnW.OInputDim, attnW.OOutputDim);   // #2121: input is the sigmoid-gated attention output
+        TmStage("attn_oproj", seqLen);   // #2239 P0: profile-only stamp, no barrier (the unprofiled command stream is unchanged); was charged to the caller's next stamp
     }
 
     // ── MoE FFN ──────────────────────────────────────────────────────────────
@@ -1820,6 +1821,21 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// perf-neutral on Qwen4-35B-A3B, so it is not worth a second code path in every build. <c>DOTLLM_VK_MOE_TG_SWIGLUQ=1</c> opts in.
     /// </summary>
     internal static bool TokenGroupedFusedSwiGlu { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_SWIGLUQ") == "1";
+
+    /// <summary>
+    /// #2239 D4: a token-grouped Q5_K routed down (2..8-row verify steps) reads the F32 gate/up rows with the SwiGLU fused into the load, the way the one-row D1 does
+    /// (llama.cpp's K &lt; 2048 rule on AMD): no SwiGLU dispatch, no Q8_1 quantize. OFF by default: measured perf-neutral to slightly negative at 2/3/5 rows on Qwen4-35B-A3B (the dp4a token-grouped down is already near its weight-read floor); <c>DOTLLM_VK_MOE_TG_DOWN_F32IN=1</c> or setting this opts in.
+    /// </summary>
+    internal static bool TokenGroupedDownF32In { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_DOWN_F32IN") == "1";
+
+    /// <summary>
+    /// #2239 D5: the Q5_K token-grouped MMVQ (class C gate/up, the Q8_1 down) reads each super-block as uvec4s and unpacks nibbles / high bits word-parallel
+    /// (<c>moe_indexed_matmul_q5_k_mmvq_tg_v.comp</c>, bit-identical to the scalar-read shader). On by default; <c>DOTLLM_VK_MOE_TG_Q5K_VEC=0</c> or setting this (A/B) restores the scalar reads.
+    /// </summary>
+    internal static bool TokenGroupedQ5KVec { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_Q5K_VEC") != "0";
+
+    /// <summary>Output rows per workgroup of the F32-activation token-grouped down (0 = 2). Runtime A/B knob (<c>DOTLLM_VK_MOE_TG_DOWN_F32IN_NR</c>).</summary>
+    internal static int TokenGroupedDownF32InRows { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_DOWN_F32IN_NR"), out int fnr) ? fnr : 0;
 
     private bool TokenGroupedRows(int seqLen, int topK, bool lora, VulkanQwen3MoeMoeUpload.LayerBundle moeW)
         => TokenGroupedEnabled && seqLen >= 2 && seqLen <= TokenGroupedMaxRows && seqLen < GroupedMinTokens
@@ -2320,6 +2336,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     internal bool Q8GateUpMmvq { get; set; }
 
     /// <summary>
+    /// Profile-only (#2239 P0): the grouped-MoE tile and rows-per-expert COUNT rows (<c>tiles(count,not ms)</c>, <c>tilesT*</c>, <c>activeExperts</c>,
+    /// <c>expertsWithRows[*]</c>). Each one is a synchronous device download in the middle of the forward: in GPU-timestamp mode it drains the queue
+    /// while the host is still recording, which fabricated ~60 ms of <c>~split_gap</c> per pp512 forward and made the profiled wall ~60 ms longer than
+    /// the plain one. Off by default, also while stage profiling; <c>DOTLLM_VK_MOE_PROFILE_COUNTS=1</c> at startup or setting this turns it on (counts only,
+    /// never read the stage milliseconds of such a run).
+    /// </summary>
+    internal static bool MoeProfileCounts { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_PROFILE_COUNTS") == "1";
+
+    /// <summary>
     /// Profile-only (#1334/#1349): reads the per-expert group offsets back and accumulates how many tiles each candidate token-tile width
     /// would need (sum of ceil(rows/T) over experts), the active-expert count and a rows-per-expert histogram, so the token-tile roofline
     /// uses the real routing distribution. Keys are counts, not milliseconds. Never runs outside <c>MoeStageProfileEnabled</c>.
@@ -2481,10 +2506,13 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 if (MoeStageProfileEnabled)
                 {
                     MoeStage("tile_list_build");
-                    Span<float> raw = stackalloc float[6];
-                    _device.Download(_state.MoeGroupDispatchArgs, raw);
-                    _moeStageMs["tiles(count,not ms)"] = _moeStageMs.GetValueOrDefault("tiles(count,not ms)") + BitConverter.SingleToUInt32Bits(raw[1]);
-                    _moeStageLast = System.Diagnostics.Stopwatch.GetTimestamp();
+                    if (MoeProfileCounts)
+                    {
+                        Span<float> raw = stackalloc float[6];
+                        _device.Download(_state.MoeGroupDispatchArgs, raw);
+                        _moeStageMs["tiles(count,not ms)"] = _moeStageMs.GetValueOrDefault("tiles(count,not ms)") + BitConverter.SingleToUInt32Bits(raw[1]);
+                        _moeStageLast = System.Diagnostics.Stopwatch.GetTimestamp();
+                    }
                 }
                 // #2239 V4: Q4_K gate/up on the int8 cooperative-matrix grouped GEMM (same Q8_1 activations, same tile list) when switched on.
                 var cm1 = Cm1GateUp && moeW.W1QuantType == QuantizationType.Q4_K
@@ -2565,11 +2593,14 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             if (MoeStageProfileEnabled)
             {
                 MoeStage("tile_list_build");
-                Span<float> raw = stackalloc float[6];
-                _device.Download(_state.MoeGroupDispatchArgs, raw);   // uint triples reinterpreted as float bits
-                _moeStageMs["tiles(count,not ms)"] = _moeStageMs.GetValueOrDefault("tiles(count,not ms)") + BitConverter.SingleToUInt32Bits(raw[1]);
-                ProfileRoutingDistribution(numE);
-                _moeStageLast = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (MoeProfileCounts)
+                {
+                    Span<float> raw = stackalloc float[6];
+                    _device.Download(_state.MoeGroupDispatchArgs, raw);   // uint triples reinterpreted as float bits
+                    _moeStageMs["tiles(count,not ms)"] = _moeStageMs.GetValueOrDefault("tiles(count,not ms)") + BitConverter.SingleToUInt32Bits(raw[1]);
+                    ProfileRoutingDistribution(numE);
+                    _moeStageLast = System.Diagnostics.Stopwatch.GetTimestamp();
+                }
             }
             if (iqGateUp is not null)
             {
@@ -2673,8 +2704,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         nint cmdBuf, VulkanQwen3MoeMoeUpload.LayerBundle moeW,
         VulkanDevice.Buffer? postAttnNormWeight, int seqLen, int hidden, float eps, float blockCoresetTopP = 0f)
     {
-        if (_currentLora is not null && (moeW.Edge0 is not null || moeW.Edge0Mtp is not null))
-            throw new LoraNotSupportedException("A LoRA adapter cannot run on Edge0 latent experts (no delta hook).");
+        if (_currentLora is not null && (moeW.Edge0 is not null || moeW.Edge0Mtp is not null) && LoraTargetsMoeSiteOf(_loraLayer))
+            throw new LoraNotSupportedException("A LoRA adapter cannot run on the MoE sites of an Edge0 latent-MoE layer (no delta hook).");   // admission refuses these up front; this is the safety net
         if (moeW.Edge0 is not null) { RecordEdge0MoeLayer(cmdBuf, moeW, seqLen); return; }   // Edge0 latent MoE (G3, #1981)
         if (moeW.Edge0Mtp is not null) { RecordEdge0MtpMoeLayer(cmdBuf, moeW, seqLen); return; }   // Edge0 MTP head experts (G6, #1990)
         int interm = moeW.IntermediateSize;
@@ -2694,7 +2725,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // everything else stages a copy for the serial shared expert (the routed scatter overwrites NormOutput).
         if (postAttnNormWeight is null)
         {
-            if (CanRecordMoeDecodeQ4E(moeW, seqLen, hidden)) { RecordMoeDecodeQ4E(cmdBuf, moeW, hidden); return; }
+            if (CanRecordMoeDecodeQ4E(moeW, seqLen, hidden))
+            {
+                if (LoraRoutes.FusedSingleToken(loraRoutes)) { RecordMoeDecodeQ4E(cmdBuf, moeW, hidden); return; }
+                LoraSingleTokenMoeBypasses++;   // #2161: the fused decode chain has no delta hooks; the indexed chain below applies them
+            }
             RecordCopyBufferRange(cmdBuf, _state.NormOutput, _state.MoeSharedInput, 0, 0, (ulong)((long)seqLen * hidden * sizeof(float)));
             KernelSupport.ComputeTransferFullBarrier(cmdBuf);
         }
@@ -2769,7 +2804,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         var tgDown = !grouped && tgHost && TokenGroupedRows(seqLen, topK, lora, moeW)
             && _kernels.MoeTg(moeW.W2QuantType, TokenGroupedDownRows) is { } tgd && (hidden % tgd.RowsPerGroup) == 0 && (interm % 256) == 0 ? tgd : null;
         // ... and SwiGLU + the down projection's Q8_1 quantize in one dispatch (bit-identical to the pair; the F32 activation is only read by LoRA).
-        bool tgSwiGluQuant = tgDown is not null && TokenGroupedFusedSwiGlu && _kernels.SwiGluQuantizeRows is not null && (interm % 32) == 0;
+        // #2239 D4: Q5_K down at a small intermediate: SwiGLU fused into an F32-activation token-grouped down (supersedes the Q8_1 variants below).
+        MoeIndexedMatmulQ5KF32InSwigluTokenGroupedKernel? tgDownF32 = null;
+        if (tgDown is not null && TokenGroupedDownF32In && _currentLora is null && moeW.W2QuantType == QuantizationType.Q5_K && interm <= Q5KDownF32InMaxK
+            && _kernels.MoeTgQ5KDownF32In(TokenGroupedDownF32InRows) is { } tgf && (hidden % tgf.RowsPerGroup) == 0)
+            tgDownF32 = tgf;
+        bool tgSwiGluQuant = tgDown is not null && tgDownF32 is null && TokenGroupedFusedSwiGlu && _kernels.SwiGluQuantizeRows is not null && (interm % 32) == 0;
         if (!fusedGlue && tgGateUp is null)   // the token-grouped gate/up reads the per-token rows (xDiv = topK): no broadcast
         {
             // 3. Broadcast NormOutput[seqLen, hidden] → MoeExpandedInput[seqLen*topK, hidden].
@@ -2814,9 +2854,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             CountMoePath(MoePath.TokenGroupedGateUp);
             int tpp = Math.Min(seqLen, MoeIndexedMatmulTokenGroupedKernel.MaxTokensPerPass);
             tgGateUp.Record(cmdBuf, moeW.W1Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeTopkIndices, _state.MoeGateInter,
-                m: interm, k: hidden, n: expandedRows, numExperts: numE, tokensPerPass: tpp, xDiv: topK);
+                m: interm, k: hidden, n: expandedRows, numExperts: numE, tokensPerPass: tpp, xDiv: topK, vectorized: TokenGroupedQ5KVec);
             tgGateUp.Record(cmdBuf, moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeTopkIndices, _state.MoeUpInter,
-                m: interm, k: hidden, n: expandedRows, numExperts: numE, tokensPerPass: tpp, xDiv: topK);
+                m: interm, k: hidden, n: expandedRows, numExperts: numE, tokensPerPass: tpp, xDiv: topK, vectorized: TokenGroupedQ5KVec);
         }
         else if (useGateUpMmq)
         {
@@ -2912,7 +2952,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         }
 
         // 5. SwiGLU: silu(gate) * up
-        if (tgSwiGluQuant)
+        if (tgDownF32 is not null) { }   // fused into the F32-activation down below
+        else if (tgSwiGluQuant)
         {
             CountMoePath(MoePath.TokenGroupedSwiGluQuant);
             _kernels.SwiGluQuantizeRows!.Record(cmdBuf, _state.MoeGateInter, _state.MoeUpInter, _state.MoeSiluInterXq, _state.MoeSiluInterXds, n: expandedRows * interm, oai: false);
@@ -2932,7 +2973,14 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             && _kernels.MoeIndexedMatmulQ5KMmq is not null
             && moeW.W2QuantType == QuantizationType.Q5_K
             && (interm % MoeIndexedMatmulQ5KMmqKernel.Q5_KGroupSize) == 0;
-        if (tgDown is not null)
+        if (tgDownF32 is not null)
+        {
+            CountMoePath(MoePath.TokenGroupedDown);
+            CountMoePath(MoePath.TokenGroupedDownF32In);
+            tgDownF32.Record(cmdBuf, moeW.W2Bank, _state.MoeGateInter, _state.MoeUpInter, _state.MoeTopkIndices, _state.MoeDownRows,
+                m: hidden, k: interm, n: expandedRows, numExperts: numE, tokensPerPass: Math.Min(seqLen, MoeIndexedMatmulTokenGroupedKernel.MaxTokensPerPass));
+        }
+        else if (tgDown is not null)
         {
             if (!tgSwiGluQuant)
             {
@@ -2941,7 +2989,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             }
             CountMoePath(MoePath.TokenGroupedDown);
             tgDown.Record(cmdBuf, moeW.W2Bank, _state.MoeSiluInterXq, _state.MoeSiluInterXds, _state.MoeTopkIndices, _state.MoeDownRows,
-                m: hidden, k: interm, n: expandedRows, numExperts: numE, tokensPerPass: Math.Min(seqLen, MoeIndexedMatmulTokenGroupedKernel.MaxTokensPerPass));
+                m: hidden, k: interm, n: expandedRows, numExperts: numE, tokensPerPass: Math.Min(seqLen, MoeIndexedMatmulTokenGroupedKernel.MaxTokensPerPass), vectorized: TokenGroupedQ5KVec);
         }
         else if (downMmvq)
         {
@@ -3306,6 +3354,48 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
            && _kernels.MoeSharedGateAdd is not null && (hidden & 31) == 0 && (moeW.SharedIntermediateSize & 31) == 0
            && _state.SharedXq is not null && _state.SharedXds is not null && _state.SharedSiluXq is not null && _state.SharedSiluXds is not null;
 
+    private static readonly (int Mode, bool Explicit) s_sharedCm1Env = VulkanQwen3MoeHybridKernels.ParseSharedCm1(Environment.GetEnvironmentVariable("DOTLLM_VK_SHARED_CM1"));
+
+    /// <summary>
+    /// #2239 P4 switch (<c>DOTLLM_VK_SHARED_CM1</c>, strict 0 / 1 / 2): the prefill shared-expert gate/up run as int8-coopmat GEMMs on Q8_1 rows
+    /// (1 = two GEMMs + SwiGLU pass, 2 = one fused gate+up+SwiGLU dispatch, 0 = the F16-coopmat GEMMs of before). Unset, mode 2 applies on the qwen4exp host only
+    /// (the one host it was measured on, Qwen4-35B-A3B; Qwen3.5/3.6 follow the measurement issue); an explicit 0/1/2 applies to every host. See <see cref="SharedCm1Explicit"/>.
+    /// </summary>
+    internal static int SharedCm1 { get; set; } = s_sharedCm1Env.Mode;
+
+    /// <summary>True when <c>DOTLLM_VK_SHARED_CM1</c> was set to a valid mode: the mode then applies to every host, not only qwen4exp.</summary>
+    internal static bool SharedCm1Explicit { get; set; } = s_sharedCm1Env.Explicit;
+
+    /// <summary>The mode in force for a host: qwen4exp (no post-attention norm, same predicate as <c>kqHost</c> / <c>tgHost</c>) gets <see cref="SharedCm1"/>; others only when explicit.</summary>
+    private static int SharedCm1For(bool qwen4Host) => qwen4Host || SharedCm1Explicit ? SharedCm1 : 0;
+
+    /// <summary>Record-time count of shared-expert gate/up pairs that took any int8-coopmat path (fused or two GEMMs) (proof hook).</summary>
+    internal long SharedCm1Dispatches { get; private set; }
+
+    /// <summary>Record-time count of shared-expert gate/up/SwiGLU triples that took the FUSED single-dispatch path (proof hook).</summary>
+    internal long SharedFusedDispatches { get; private set; }
+
+    private bool CanSharedCm1(VulkanQwen3MoeMoeUpload.LayerBundle moeW, int seqLen, int hidden, bool qwen4Host)
+    {
+        var k = _kernels.SharedQ8MmqCm1 ?? _kernels.MatMulQ8MmqCm1;
+        return SharedCm1For(qwen4Host) >= 1 && k is not null && moeW.SharedQuantType == QuantizationType.Q8_0 && seqLen > SmallRowMaxRows
+               && _kernels.QuantizeQ8_1RowsActivations is not null && k.SupportsK(hidden)
+               && _state.MoeExpandedInputXq.Size >= QuantizeQ8_1RowsKernel.PackedBytes(seqLen, hidden)
+               && _state.MoeExpandedInputXds.Size >= QuantizeQ8_1RowsKernel.ScaleBytes(seqLen, hidden);
+    }
+
+    /// <summary>
+    /// True when the fused gate+up+SwiGLU dispatch can run for this layer. It cannot take a LoRA delta between the projections and the SwiGLU, so an adapter
+    /// that targets the shared gate or up projection anywhere (conservative: any layer) forces the unfused path, where <c>ApplyLoraVk</c> adds the deltas
+    /// to the F32 gate/up outputs as before. #2258 extends the shared sites; it keys the same way on <c>Has(SharedGateProj / SharedUpProj)</c>.
+    /// </summary>
+    private bool CanSharedFused(VulkanQwen3MoeMoeUpload.LayerBundle moeW, int seqLen, int hidden, bool qwen4Host)
+    {
+        if (SharedCm1For(qwen4Host) < 2 || _kernels.SharedGateUpSwiGluCm1 is not { } fused || !CanSharedCm1(moeW, seqLen, hidden, qwen4Host)) return false;
+        if (_currentLora is { } lora && (lora.Has(Qwen3MoeHybridLora.SharedGateProj) || lora.Has(Qwen3MoeHybridLora.SharedUpProj))) return false;
+        return moeW.SharedGate is not null && moeW.SharedUp is not null && moeW.SharedIntermediateSize > 0;
+    }
+
     private void OvBegin(VulkanQwen3MoeMoeUpload.LayerBundle moeW, VulkanDevice.Buffer? norm, int seqLen, int hidden, float eps)
     {
         _ovMoe = moeW; _ovNorm = norm; _ovSeqLen = seqLen; _ovHidden = hidden; _ovEps = eps;
@@ -3388,6 +3478,33 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         MoeStage("shx_norm");
 
         // Shared expert gate/up matmuls share the input.
+        bool fusedSwiGlu = false;
+        bool qwen4Host = postAttnNormWeight is null;   // same host predicate as kqHost / tgHost (#2240, #2251)
+        if (CanSharedFused(moeW, seqLen, hidden, qwen4Host))
+        {
+            // #2239 P4: gate, up and SwiGLU in ONE int8-coopmat dispatch; MoeSharedSilu is written directly (no F32 gate/up round trip, no SwiGLU pass).
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            _kernels.QuantizeQ8_1RowsActivations!.Record(cmdBuf, _state.MoeSharedInput, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, n: seqLen, k: hidden);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            SharedCm1Dispatches++; SharedFusedDispatches++;
+            _kernels.SharedGateUpSwiGluCm1!.RecordGateUpSwiGlu(cmdBuf, moeW.SharedGate!, moeW.SharedUp!, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds,
+                _state.MoeSharedSilu, m: sharedI, k: hidden, n: seqLen);
+            fusedSwiGlu = true;
+        }
+        else if (CanSharedCm1(moeW, seqLen, hidden, qwen4Host))
+        {
+            // #2239 P4: one Q8_1 quantise of the shared input, then gate and up as int8-coopmat GEMMs reading the packed Q8_0 weights in place,
+            // concurrent (no barrier between: they read the same Xq/Xds and write different outputs).
+            var cm1 = _kernels.SharedQ8MmqCm1 ?? _kernels.MatMulQ8MmqCm1!;
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            _kernels.QuantizeQ8_1RowsActivations!.Record(cmdBuf, _state.MoeSharedInput, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, n: seqLen, k: hidden);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            SharedCm1Dispatches++;
+            cm1.Record(cmdBuf, moeW.SharedGate!, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeSharedGate, m: sharedI, k: hidden, n: seqLen);
+            cm1.Record(cmdBuf, moeW.SharedUp!, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeSharedUp, m: sharedI, k: hidden, n: seqLen);
+        }
+        else
+        {
         RecordMatmul(cmdBuf, moeW.SharedGate!, moeW.SharedQuantType,
             _state.MoeSharedInput, _state.MoeSharedGate,
             outputDim: sharedI, inputDim: hidden, seqLen: seqLen);
@@ -3396,17 +3513,21 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         RecordMatmul(cmdBuf, moeW.SharedUp!, moeW.SharedQuantType,
             _state.MoeSharedInput, _state.MoeSharedUp,
             outputDim: sharedI, inputDim: hidden, seqLen: seqLen);
+        }
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
-        if (_currentLora is not null)   // #2121: after the base projections, before SwiGLU
+        if (_currentLora is not null && !fusedSwiGlu)   // #2121: after the base projections, before SwiGLU
         {
             ApplyLoraVk(cmdBuf, _loraLayer, Qwen3MoeHybridLora.SharedGateProj, _state.MoeSharedInput, _state.MoeSharedGate, seqLen, hidden, sharedI);
             ApplyLoraVk(cmdBuf, _loraLayer, Qwen3MoeHybridLora.SharedUpProj, _state.MoeSharedInput, _state.MoeSharedUp, seqLen, hidden, sharedI);
         }
         MoeStage("shx_gateup");
 
-        _kernels.SwiGlu.Record(cmdBuf, _state.MoeSharedGate, _state.MoeSharedUp, _state.MoeSharedSilu,
-            n: sharedInterElems);
-        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        if (!fusedSwiGlu)
+        {
+            _kernels.SwiGlu.Record(cmdBuf, _state.MoeSharedGate, _state.MoeSharedUp, _state.MoeSharedSilu,
+                n: sharedInterElems);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        }
         MoeStage("shx_swiglu");
 
         RecordMatmul(cmdBuf, moeW.SharedDown!, moeW.SharedQuantType,
@@ -3419,7 +3540,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         if (moeW.SharedExpertGate is not null)
         {
             // #2131: the fused gate-logit + sigmoid + add cannot take a delta; while the adapter targets the gate vector of this layer the decomposed path runs (logit GEMV, delta, sigmoid-gated add).
-            bool gateVectorLora = _currentLora?.Has(LoraMut == LoraMutantVk.WrongLayer ? _loraLayer ^ 1 : _loraLayer, Qwen3MoeHybridLora.SharedGateVectorSite) == true && _currentLora.Scale != 0f;   // #2219: a non-counting probe (the apply below is the read); zero scale keeps the fused path; honours the WrongLayer mutant like ApplyLoraVk
+            bool gateVectorLora = _currentLora?.Has(LoraLayerOf(_loraLayer), Qwen3MoeHybridLora.SharedGateVectorSite) == true && _currentLora.Scale != 0f;   // #2219: a non-counting probe (the apply below is the read); zero scale keeps the fused path; honours the wrong-layer mutants like ApplyLoraVk
             if (seqLen > 1 && (hidden & 3) == 0 && !gateVectorLora && _kernels.MoeSharedGateAdd is { } fusedGate)
             {
                 // Issue #693: gate logit (a 1 x hidden dot per token) + sigmoid + gated add in ONE pass. The M = 1 F32 GEMM below launched a

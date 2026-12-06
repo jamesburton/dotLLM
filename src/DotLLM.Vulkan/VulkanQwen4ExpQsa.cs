@@ -227,6 +227,8 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
         }
         long partRows = 1;
         for (int n = 1; n <= qc; n++) partRows = Math.Max(partRows, (long)n * MaxSplitsFor(n));
+        // The grouped decode gather (#2239) serves fewer than CoopmatMinQueries rows with up to GqaMaxSplits splits.
+        partRows = Math.Max(partRows, (long)Math.Min(qc, Qwen4ExpQsaKernels.CoopmatMinQueries - 1) * Qwen4ExpQsaKernels.GqaMaxSplits);
         partRows *= _attnHeads;
         if (_partOut is null || partRows > _partFloats)
         {
@@ -238,6 +240,13 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
         }
         if (changed) _k.InvalidateDescriptorCache();
         _qc = qc;
+    }
+
+    /// <summary>Length of the virtual key list of the query at absolute position <paramref name="pos"/> (selected or all blocks, plus the tail).</summary>
+    private int MaxKeysFor(int pos)
+    {
+        int nb = (pos + 1) / _blockSize;
+        return Math.Min(nb, _budgetBlocks) * _blockSize + (pos + 1 - nb * _blockSize);
     }
 
     private int MaxSplitsFor(int queries) => Math.Clamp((256 + queries * _attnHeads - 1) / (queries * _attnHeads), 1, 16);
@@ -255,9 +264,9 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
         VulkanDevice.Buffer kSrc, VulkanDevice.Buffer vSrc, VulkanKvStorage kvStorage = VulkanKvStorage.F32)
     {
         var ist = _cur;
-        bool kvF16 = kvStorage == VulkanKvStorage.F16;
-        if (kvF16 && (!Enabled || ist is null))
-            throw new InvalidOperationException("An F16 KV cache needs the QSA indexer state of the sequence (QSA disabled or no sequence begun).");
+        bool kvNarrow = kvStorage != VulkanKvStorage.F32;
+        if (kvNarrow && (!Enabled || ist is null))
+            throw new InvalidOperationException($"A {kvStorage} KV cache needs the QSA indexer state of the sequence (QSA disabled or no sequence begun).");
         if (!Enabled || ist is null || _ordinal[layer] < 0) return false;
         int ord = _ordinal[layer];
         var w = _w[ord];
@@ -270,9 +279,14 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
 
         // Raw key of every row -> the position-indexed store; the (cheap) key projection runs on every forward so history exists
         // when a later forward crosses the dense limit.
-        _core.Q4RecordMatmul(cmd, w.KProj, w.KQt, st.NormOutput, _ik!, outputDim: _dim, inputDim: _hidden, seqLen: seqLen);
-        if (sparse)
-            _core.Q4RecordMatmul(cmd, w.QProj, w.QQt, st.NormOutput, _iq!, outputDim: _heads * _dim, inputDim: _hidden, seqLen: seqLen);
+        if (seqLen == 1 && w.KQt == QuantizationType.BF16 && (!sparse || w.QQt == QuantizationType.BF16) && _k.IndexerGemv2Supported(_hidden))
+            _k.RecordIndexerProjections(cmd, w.KProj, st.NormOutput, _ik!, _dim, sparse ? w.QProj : null, sparse ? _iq! : null, _heads * _dim, _hidden);   // #2239
+        else
+        {
+            _core.Q4RecordMatmul(cmd, w.KProj, w.KQt, st.NormOutput, _ik!, outputDim: _dim, inputDim: _hidden, seqLen: seqLen);
+            if (sparse)
+                _core.Q4RecordMatmul(cmd, w.QProj, w.QQt, st.NormOutput, _iq!, outputDim: _heads * _dim, inputDim: _hidden, seqLen: seqLen);
+        }
         KernelSupport.ComputeTransferFullBarrier(cmd);
         if (ist.RawF16)
             _k.RecordF32ToF16(cmd, _ik!, ist.Raw[ord], (long)first * _dim, (long)seqLen * _dim);
@@ -285,12 +299,22 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
         _k.RecordPool(cmd, ist.Raw[ord], w.KGamma, ist.Pooled[ord], firstBlock, endBlock - firstBlock, _dim, _ropeDim, _blockSize, _eps, _theta,
             rawF16: ist.RawF16);
         _core.Q4Stage("ar_ix_pool");
-        // An F32 cache keeps the exact dense kernels below the budget; an F16 cache can only be read by the gather kernel, which attends every
-        // block while a query's block count fits the budget (the scoring below is skipped for those queries).
-        if (!sparse && !kvF16)
+        // An F32 cache keeps the exact dense kernels below the budget. A narrow (F16 / Q8_0) cache below the budget takes the dense flash kernel
+        // (#2239 P1) for prefill-sized chunks, else the gather kernel, which attends every block while a query's block count fits the budget (the
+        // scoring below is skipped for those queries).
+        if (!sparse && !kvNarrow)
         {
             KernelSupport.ComputeToComputeBarrier(cmd);
             return false;
+        }
+        if (!sparse && Qwen4ExpQsaKernels.DenseFlash > 0 && seqLen >= Qwen4ExpQsaKernels.DenseFlashMinQueries && _headDim == 256
+            && _k.DenseFlashSupported(kvStorage, Qwen4ExpQsaKernels.DenseFlash))
+        {
+            KernelSupport.ComputeToComputeBarrier(cmd);
+            _k.RecordDenseFlash(cmd, st.Q, kSrc, vSrc, st.AttnOutput, 0, seqLen, first, _attnHeads, _kvHeads, _headDim, kvStorage, Qwen4ExpQsaKernels.DenseFlash);
+            KernelSupport.ComputeToComputeBarrier(cmd);
+            _core.Q4Stage("ar_dense_flash");
+            return true;
         }
 
         if (sparse)
@@ -319,9 +343,11 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
                 KernelSupport.ComputeToComputeBarrier(cmd);
                 _core.Q4Stage("ar_ix_select");
             }
-            int splits = SplitsFor(n);
+            int splits = _k.UsesGqaGather(kvStorage, n, _attnHeads, _kvHeads, _headDim)
+                ? (SplitsOverride > 0 ? Math.Min(SplitsOverride, Qwen4ExpQsaKernels.GqaMaxSplits) : Qwen4ExpQsaKernels.GqaSplitsFor(n, _kvHeads, MaxKeysFor(first + q0 + n - 1)))
+                : SplitsFor(n);
             _k.RecordAttention(cmd, st.Q, kSrc, vSrc, _sel!, _partOut!, _partMs!, st.AttnOutput, q0, n, first, _attnHeads, _kvHeads,
-                _headDim, _blockSize, _budgetBlocks, splits, kvF16, _core.Q4StageProfiling ? _core.Q4Stage : null);
+                _headDim, _blockSize, _budgetBlocks, splits, kvStorage, _core.Q4StageProfiling ? _core.Q4Stage : null);
             KernelSupport.ComputeToComputeBarrier(cmd);
             _core.Q4Stage("ar_gather_merge");
         }
@@ -330,10 +356,13 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
     }
 
     /// <inheritdoc/>
-    public Qwen4ExpQsaKernels? F16Writer => _k.F16Supported ? _k : null;
+    public Qwen4ExpQsaKernels? F16Writer => _k.F16Supported || _k.Q8Supported ? _k : null;   // also the Q8_0 writer (#2254)
 
     /// <summary>True when the F16 KV / F16 raw-key kernels are available.</summary>
     internal bool F16Supported => _k.F16Supported;
+
+    /// <summary>True when the Q8_0 KV kernels are available (#2254).</summary>
+    internal bool Q8Supported => _k.Q8Supported;
 
     /// <summary>Test hook: the kernel set (dispatch counters).</summary>
     internal Qwen4ExpQsaKernels QsaKernels => _k;

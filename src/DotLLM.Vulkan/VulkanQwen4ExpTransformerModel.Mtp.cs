@@ -459,7 +459,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
         // #820: only what is NOT resident yet counts. The per-forward scratch (DOTLLM_VK_PLANNED_ROWS) is allocated at load and is already in
         // `live`; the old estimate added a flat 1 GiB for it again (and KV at full capacity without the indexer), which alone made the 79 GiB
         // UD-Q4_K_XL decline a head that measured +2.08 GiB in total.
-        int kvBytesPerElement = KvStorage == VulkanKvStorage.F16 ? 2 : 4;
+        double kvBytesPerElement = KvElementBytes(EffectiveKvStorage);
         long context = Qwen4ExpResidencyPlan.ContextBytes(Config, _kvCapacity, kvBytesPerElement, IndexerRawF16);
         long headKv = 2L * _kvCapacity * Config.NumKvHeads * Config.HeadDim * sizeof(float);   // the head's own one-layer F32 K/V (CreateMtpState)
         long absorb = (long)AbsorbChunk * _streams * _hidden * 4 * 8;
@@ -511,7 +511,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     public long MtpGatePriorBytes => long.MaxValue;
 
     /// <inheritdoc/>
-    public int MtpPreferredDraftTokens => 4;
+    /// <remarks>
+    /// 2, measured on Strix Halo Vulkan with Qwen4-35B-A3B UD-Q4_K_M + the Q8_0 head, 4 prompts x 128 tokens x 3 runs (#2239): fixed K=1 / 2 / 3 / 4 ran at
+    /// 1.30 / 1.30 / 1.08 / 0.99 times plain decode. Draft positions 3 and 4 accept 0.3 and 0.15, and a 4-row verify plus the extra head step costs about 13 ms
+    /// more than K=2's 3-row round, so a third draft position does not pay. The adaptive controller still moves K below this cap.
+    /// </remarks>
+    public int MtpPreferredDraftTokens => 2;
 
     /// <inheritdoc/>
     public IMtpState? CreateMtpState() => CreateMtpState(Config.MaxSequenceLength);
@@ -536,23 +541,16 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
                            IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
     {
-        RejectAdapter(adapter);
         return ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, mtp: RequireMtpState(mtpState),
-                           allRows: tokenIds.Length <= VulkanQwen4ExpMtpState.CaptureRows);
+                           allRows: tokenIds.Length <= VulkanQwen4ExpMtpState.CaptureRows, adapter: adapter);
     }
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
                            IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
     {
-        RejectAdapter(adapter);
         return ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly, mtp: RequireMtpState(mtpState),
-                           allRows: !lastTokenLogitsOnly && tokenIds.Length <= VulkanQwen4ExpMtpState.CaptureRows);
-    }
-
-    private static void RejectAdapter(ILoraAdapter? adapter)
-    {
-        if (adapter is not null) throw new NotSupportedException("LoRA adapters are not supported by the Vulkan qwen4exp model (CPU only, #845).");
+                           allRows: !lastTokenLogitsOnly && tokenIds.Length <= VulkanQwen4ExpMtpState.CaptureRows, adapter: adapter);
     }
 
     // ───────────────────────────── recurrent row snapshots ─────────────────────────────
@@ -1112,7 +1110,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
             if (Config.HybridLayout!.LayerKind[il] != HybridLayerKind.GatedDeltaNet) { fq = il; break; }
         if (fq < 0) throw new InvalidOperationException("No QSA layer.");
         var kv = state.OwnKv;
-        if (kv.Storage != VulkanKvStorage.F32) throw new NotSupportedException("The draft-step probe attends densely and needs an F32 KV cache.");
+        if (kv.Storage != VulkanKvStorage.F32) throw new NotSupportedException("The draft-step probe attends densely and needs an F32 KV cache: set DOTLLM_VK_QWEN4EXP_KV=f32 (F16 is the default since #2239 P1).");
         var st = _core.Q4State;
         int S = _streams, H = _hidden;
         int pos = state.Length;

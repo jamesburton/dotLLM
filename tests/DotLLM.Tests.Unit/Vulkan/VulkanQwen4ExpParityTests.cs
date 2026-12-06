@@ -416,8 +416,10 @@ public sealed class VulkanQwen4ExpParityTests
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         int priorDepth = VulkanQwen4ExpTransformerModel.PipelinedSplitDepth, priorSplit = VulkanQwen4ExpTransformerModel.SplitAbove;
+        bool priorDefer = VulkanQwen4ExpTransformerModel.PleDeferGather;
         try
         {
+            VulkanQwen4ExpTransformerModel.PleDeferGather = false;
             using var rig = new Q4eRig(Build(variant), spvDir);
             var ids = Ids(T, rig.Config.VocabSize, seed: 41);
             var other = Ids(T, rig.Config.VocabSize, seed: 977);
@@ -459,12 +461,88 @@ public sealed class VulkanQwen4ExpParityTests
             Same(waited, d1, "pipelined depth 1");
             Same(waited, d3b, "pipelined depth 3, repeat");
             Assert.Contains(waited, x => x != 0f);
+
+            // #2239 split-gap: the PLE gather + projections deferred to the PLE layer (the GPU runs the layers before it meanwhile) must be
+            // bit-identical to the gather-first order, at depth 3 and depth 1, and must have actually run (the fixture's PLE is on layer 1).
+            Assert.Equal(0, rig.Vk.PleDeferredGathers);
+            VulkanQwen4ExpTransformerModel.PleDeferGather = true;
+            long g0 = rig.Vk.PleDeferredGathers;
+            // Run() poisons first (one unsplit forward over DIFFERENT ids, so never deferred), so projections left over in the PLE scratch (a
+            // deferred projection that was skipped, recorded after the host step, or fed a stale gather) cannot reproduce the reference by accident.
+            var deferred3 = Run(3, 16, out _);
+            var deferred1 = Run(1, 16, out _);
+            var deferredWaited = Run(0, 16, out _);   // depth 0 (submit-and-wait splits) keeps the gather-first order
+            Assert.Equal(2, rig.Vk.PleDeferredGathers - g0);
+            Same(waited, deferred3, "deferred PLE gather, depth 3");
+            Same(waited, deferred1, "deferred PLE gather, depth 1");
+            Same(waited, deferredWaited, "deferred PLE gather switch with depth 0");
         }
         finally
         {
             VulkanQwen4ExpTransformerModel.PipelinedSplitDepth = priorDepth;
             VulkanQwen4ExpTransformerModel.SplitAbove = priorSplit;
+            VulkanQwen4ExpTransformerModel.PleDeferGather = priorDefer;
         }
+    }
+
+    /// <summary>
+    /// #2239 P2: row-blocked gated-residual reads (<c>GrRowBlock</c>) give the unblocked forward's logits bit for bit. Variant 23 carries the released
+    /// file's Q8_0 GR down + inject, so the reads take the fused norm + inject arm (the only one that blocks); the counters prove the blocked path ran
+    /// with the expected block count. The cases cover an exact split (256 / 128), a trailing partial block (160 / 64: 64 + 64 + 32) and a short tail
+    /// folded into the last block (200 / 64: 64 + 64 + 72). Each arm runs after a forward over DIFFERENT ids with the GR scratch poisoned (NaN), so a
+    /// block that is skipped or written at the wrong rows cannot pass on stale values (the #2245 lesson). At this geometry the gr.down split-K count is
+    /// the same for every block size (so bit identity holds); on the real file it differs above 512 rows, which the KL gates cover.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(160, 64, 3)]
+    [InlineData(200, 64, 3)]
+    [InlineData(256, 128, 2)]
+    public void RowBlockedGrReads_AreBitIdenticalToUnblocked(int T, int block, int blocksPerRead)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        int prior = VulkanQwen4ExpTransformerModel.GrRowBlock;
+        try
+        {
+            using var rig = new Q4eRig(Build(23), spvDir);
+            var ids = Ids(T, rig.Config.VocabSize, seed: 2239);
+            var other = Ids(T, rig.Config.VocabSize, seed: 977);
+            var pos = Enumerable.Range(0, T).ToArray();
+            float[] Forward(int[] tokens, int rowBlock, out long blockedReads, out long blocks)
+            {
+                VulkanQwen4ExpTransformerModel.GrRowBlock = rowBlock;
+                long r0 = rig.Vk.GrBlockedReads, b0 = rig.Vk.GrRowBlocks;
+                var r = Q4eRig.Row(rig.Vk.Forward(tokens, pos, -1), 0);
+                blockedReads = rig.Vk.GrBlockedReads - r0;
+                blocks = rig.Vk.GrRowBlocks - b0;
+                return r;
+            }
+            float[] Run(int rowBlock, out long blockedReads, out long blocks)
+            {
+                Forward(other, 0, out _, out _);   // poison 1: a different sequence's values in _res, NormOutput, the gains and the logits
+                rig.Vk.PoisonScratchForTest();      // poison 2: NaN in the GR scratch, so a skipped or misplaced block surfaces
+                return Forward(ids, rowBlock, out blockedReads, out blocks);
+            }
+            var poison = Forward(other, 0, out _, out _);
+            var plain = Run(0, out long plainBlocked, out _);
+            var blocked = Run(block, out long reads, out long blocks);
+            var plain2 = Run(0, out _, out _);
+            var blocked2 = Run(block, out _, out _);
+            Assert.Equal(0, plainBlocked);
+            Assert.Equal(2L * rig.Config.NumLayers, reads);   // every token-mixer and MoE read of the prefill blocked (the 1-row head read does not)
+            Assert.Equal(2L * rig.Config.NumLayers * blocksPerRead, blocks);
+            void Same(float[] a, float[] b, string what)
+            {
+                for (int i = 0; i < a.Length; i++)
+                    Assert.True(BitConverter.SingleToInt32Bits(a[i]) == BitConverter.SingleToInt32Bits(b[i]), $"{what}: logit {i} {a[i]:G9} vs {b[i]:G9}");
+            }
+            Assert.True(Enumerable.Range(0, plain.Length).Any(i => BitConverter.SingleToInt32Bits(poison[i]) != BitConverter.SingleToInt32Bits(plain[i])),
+                "the poison forward produced the same logits as the measured ids: it cannot expose a skipped block");
+            Assert.All(plain, x => Assert.True(float.IsFinite(x)));
+            Same(plain, plain2, "unblocked, repeat");
+            Same(plain, blocked, $"row blocks of {block}");
+            Same(plain, blocked2, $"row blocks of {block}, repeat");
+        }
+        finally { VulkanQwen4ExpTransformerModel.GrRowBlock = prior; }
     }
 
     /// <summary>
