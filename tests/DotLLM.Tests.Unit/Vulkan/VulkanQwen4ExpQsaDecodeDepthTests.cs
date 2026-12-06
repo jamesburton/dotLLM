@@ -239,4 +239,50 @@ public sealed class VulkanQwen4ExpQsaDecodeDepthTests
         // Same per-lane products in the same order: measured bit-identical on gfx1151, so selection cannot move.
         Assert.True(same == total, $"score v2 is not bit-identical to v1: {total - same} of {total} differ, worst relative {worst:E2}");
     }
+    [SkippableTheory]
+    [InlineData(128, 512, 2048, true)]    // Qwen4-35B: k_proj 128 rows + q_proj 4 x 128 rows, hidden 2048 (sparse forward)
+    [InlineData(128, 512, 2048, false)]   // dense forward: k projection only
+    [InlineData(40, 24, 72, true)]        // ragged: rows not a multiple of the rows per workgroup, K = 9 x 8
+    public void IndexerGemv2_MatchesDoubleReference(int mk, int mq, int k, bool withQ)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var device = VulkanDevice.Create();
+        using var kern = Qwen4ExpQsaKernels.Create(device, spvDir);
+        Skip.IfNot(kern.IndexerGemv2Supported(k), "fused indexer GEMV not available");
+        var rng = new Random(mk * 31 + mq + k);
+        static ushort Bf(float v) => (ushort)(BitConverter.SingleToUInt32Bits(v) >> 16);   // truncation: the reference reads the same bits
+        static float FromBf(ushort b) => BitConverter.UInt32BitsToSingle((uint)b << 16);
+        ushort[] Mat(int rows) { var m = new ushort[rows * k]; for (int i = 0; i < m.Length; i++) m[i] = Bf(0.1f * (float)(rng.NextDouble() * 2 - 1)); return m; }
+        var wk = Mat(mk); var wq = Mat(mq);
+        var x = Rand(rng, k, 1f);
+        using var bWk = device.AllocateDeviceLocal(wk.Length * 2L);
+        using var bWq = device.AllocateDeviceLocal(wq.Length * 2L);
+        using var bX = device.AllocateDeviceLocal(k * 4L);
+        using var bYk = device.AllocateDeviceLocal(mk * 4L);
+        using var bYq = device.AllocateDeviceLocal(mq * 4L);
+        device.Upload(MemoryMarshal.AsBytes<ushort>(wk), bWk);
+        device.Upload(MemoryMarshal.AsBytes<ushort>(wq), bWq);
+        device.Upload(x, bX);
+        var poison = Enumerable.Repeat(-777f, mq).ToArray();
+        device.Upload(poison, bYq);
+        Run(device, cmd => kern.RecordIndexerProjections(cmd, bWk, bX, bYk, mk, withQ ? bWq : null, withQ ? bYq : null, mq, k));
+        var yk = new float[mk]; var yq = new float[mq];
+        device.Download(bYk, yk); device.Download(bYq, yq);
+        double Worst(ushort[] w, float[] y, int rows)
+        {
+            double worst = 0;
+            for (int r = 0; r < rows; r++)
+            {
+                double refv = 0, mag = 0;
+                for (int i = 0; i < k; i++) { double p = (double)FromBf(w[r * k + i]) * x[i]; refv += p; mag += Math.Abs(p); }
+                worst = Math.Max(worst, Math.Abs(y[r] - refv) / Math.Max(mag, 1e-30));
+            }
+            return worst;
+        }
+        double ek = Worst(wk, yk, mk);
+        _out.WriteLine($"k rows {mk} q rows {mq} K {k} withQ {withQ}: worst |err| / sum|terms| k {ek:E2}" + (withQ ? $", q {Worst(wq, yq, mq):E2}" : ""));
+        Assert.True(ek < 1e-6, $"k projection wrong: {ek:E2}");
+        if (withQ) Assert.True(Worst(wq, yq, mq) < 1e-6, "q projection wrong");
+        else Assert.All(yq, v => Assert.Equal(-777f, v));   // a dense forward must not touch the q output
+    }
 }

@@ -126,6 +126,37 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
         };
     }
 
+    private int _ixRowsPerWg = 1;
+
+    /// <summary>
+    /// #2239 decode depth: at one row the BF16 indexer k / q projections run as one dispatch of <c>qsa_bf16_gemv2_f32</c> (subgroup per row,
+    /// 16-byte loads) instead of two generic BF16 GEMVs. <c>DOTLLM_VK_QSA_IXGEMV2=0</c> restores the generic path.
+    /// </summary>
+    public static bool IndexerGemv2 { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_QSA_IXGEMV2") != "0";
+
+    /// <summary>Dispatches of the fused indexer projection (test hook).</summary>
+    public long IndexerGemv2Dispatches { get; private set; }
+
+    /// <summary>True when <see cref="RecordIndexerProjections"/> serves BF16 weights of this width.</summary>
+    public bool IndexerGemv2Supported(int inputDim) => IndexerGemv2 && (inputDim & 7) == 0 && Opt("qsa_bf16_gemv2_f32") is not null;
+
+    /// <summary>
+    /// One-row BF16 projections <c>yk = Wk x</c> (<paramref name="mk"/> rows) and, when <paramref name="wq"/> is given, <c>yq = Wq x</c>
+    /// (<paramref name="mq"/> rows), both over row 0 of <paramref name="x"/>, in one dispatch.
+    /// </summary>
+    public void RecordIndexerProjections(nint cmd, VulkanDevice.Buffer wk, VulkanDevice.Buffer x, VulkanDevice.Buffer yk, int mk,
+        VulkanDevice.Buffer? wq, VulkanDevice.Buffer? yq, int mq, int inputDim)
+    {
+        var st = Opt("qsa_bf16_gemv2_f32") ?? throw new InvalidOperationException("qsa_bf16_gemv2_f32.spv is not available.");
+        if ((inputDim & 7) != 0) throw new ArgumentOutOfRangeException(nameof(inputDim), "the fused indexer GEMV needs K % 8 == 0.");
+        int mb = wq is null ? 0 : mq;
+        Span<byte> pc = stackalloc byte[12];
+        U(pc, 0, (uint)mk); U(pc, 1, (uint)mb); U(pc, 2, (uint)inputDim);
+        IndexerGemv2Dispatches++;
+        st.Dispatch(cmd, [wk.Handle, (wq ?? wk).Handle, x.Handle, yk.Handle, (yq ?? yk).Handle], pc,
+            (uint)((mk + mb + _ixRowsPerWg - 1) / _ixRowsPerWg), 1);
+    }
+
     /// <summary>
     /// #2239 decode depth: block scoring with 32-block tiles and the pooled key loaded once per lane for all heads (<c>qsa_score_f32_v2</c>).
     /// <c>DOTLLM_VK_QSA_SCORE_V2=0</c> restores v1.
@@ -210,6 +241,7 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
     public static Qwen4ExpQsaKernels Create(VulkanDevice device, string spvDir)
     {
         var made = new List<Stage>();
+        int ixRowsPerWg = 1;
         try
         {
             Stage Make(string n, int b, int pc) { var s = new Stage(device, spvDir, n, b, pc); made.Add(s); return s; }
@@ -232,6 +264,8 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
             MakeOpt("qsa_attention_q8kv", 6, AttnPcBytes);
             MakeOpt("qsa_select_f32_v2", 2, SelectPcBytes);
             MakeOpt("qsa_score_f32_v2", 3, ScorePcBytes);
+            MakeOpt("qsa_bf16_gemv2_f32", 5, 3 * 4);
+            ixRowsPerWg = Math.Max(1, 256 / Math.Max(1, (int)device.SubgroupSize));
             // The grouped gather bakes 32 lanes per key into a 64-lane subgroup (two key slots per wave).
             if (device.SubgroupSize == 64) MakeOpt("qsa_attention_gqa_f16kv", 6, AttnPcBytes);
             MakeOpt("convert_f32_to_q8_0_kv_range", 2, Q8ConvertPcBytes);
@@ -243,7 +277,7 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
                     foreach (var n in DenseFlashShaders)
                         MakeOpt(n, 4, DensePcBytes);
             }
-            return new Qwen4ExpQsaKernels(pool, score, select, attn, merge, attn16, pool16, convert, attnCm, opt);
+            return new Qwen4ExpQsaKernels(pool, score, select, attn, merge, attn16, pool16, convert, attnCm, opt) { _ixRowsPerWg = ixRowsPerWg };
         }
         catch { foreach (var s in made) s.Dispose(); throw; }
     }
