@@ -16,8 +16,8 @@ namespace DotLLM.Tests.Unit.Cuda;
 public sealed unsafe class CudaQwen4ExpQsaGqaKernelTests(ITestOutputHelper output)
 {
     private const int D = 256;
-    /// <summary>The two kernels differ only in F32 summation order (dots, softmax sums, P.V, split merge): ~4e-7 measured on Vulkan's twin. Mutants land at 1e-2 and above.</summary>
-    private const double RelL2Bound = 2e-5;
+    /// <summary>The grouped kernel stores each split's normalised O in F16 (the signed-off split-KV pattern) and sums in a different F32 order; the per-head kernel is all F32. Worst measured value and the mutants' values: see the PR.</summary>
+    private const double RelL2Bound = 2e-3;
 
     public sealed record Case(string Name, int NH, int NKv, int Bs, int Budget, int[] Positions, int Row0, bool Sharp, int Seed);
 
@@ -35,7 +35,7 @@ public sealed unsafe class CudaQwen4ExpQsaGqaKernelTests(ITestOutputHelper outpu
         yield return [new Case("g8-sharp-softmax", 16, 2, 16, 8, Run(280, 4), 0, true, 7)];
         yield return [new Case("g4-4rows", 8, 2, 16, 8, Run(150, 4), 0, false, 8)];
         yield return [new Case("g3-3rows", 6, 2, 16, 8, Run(95, 3), 0, true, 9)];                              // G = 3: the 8-wide head slots are padded
-        yield return [new Case("g8-qsa-budget-1row", 16, 2, 64, 32, [8191], 0, false, 10)];                    // the shipping budget: 2051 + 63 keys
+        yield return [new Case("g8-qsa-budget-1row", 16, 2, 64, 32, [8200], 0, false, 10)];                    // the shipping budget, 2057 keys: 32 splits of 65 (not a multiple of 4)
         yield return [new Case("g8-qsa-budget-ragged-3rows", 16, 2, 64, 32, [2000, 2175, 9000], 0, false, 11)];
         yield return [new Case("g8-qsa-budget-15rows", 16, 2, 64, 32, Run(6000, 15), 0, true, 12)];
     }

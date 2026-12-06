@@ -197,6 +197,20 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
                 }
             double Med(List<double> x) { x.Sort(); return x[x.Count / 2]; }
             output.WriteLine($"DECODE-AB depth {depth}: per-head {Med(a):F2} ms/token, grouped {Med(b):F2} ms/token, ratio {Med(b) / Med(a):F3} (n={a.Count}+{b.Count}, positions {at - 4 * 6 * 8 - 8}..{at})");
+            // The same A/B on the split-submit "qsa" stage alone (every stage synchronises, so absolute values include the sync latency; the arm difference is the gather): a less noisy
+            // instrument than the wall step when 27 of 40 layers' experts run on the CPU leg.
+            var qa = new List<double>(); var qb = new List<double>();
+            for (int round = 0; round < 4; round++)
+                foreach (bool grouped in round % 2 == 0 ? new[] { false, true, true, false } : new[] { true, false, false, true })
+                {
+                    cuda.Q4QsaGqaOverride = grouped;
+                    var prof = new Dictionary<string, double>();
+                    cuda.Q4StageProfile = prof;
+                    for (int i = 0; i < 8; i++) Step();
+                    cuda.Q4StageProfile = null;
+                    (grouped ? qb : qa).Add(prof["qsa"] / 8);
+                }
+            output.WriteLine($"DECODE-AB-QSA-STAGE depth {depth}: per-head {Med(qa):F3} ms/token, grouped {Med(qb):F3} ms/token, delta {Med(qb) - Med(qa):F3} ms/token (10 QSA layers, split-submit)");
         }
         cuda.Q4QsaGqaOverride = null;
     }

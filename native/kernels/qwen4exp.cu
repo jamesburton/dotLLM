@@ -468,21 +468,22 @@ extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention(
 //            (lane & 3) == 0. Softmax inside a split is exact (max, expf, sum in F32), merged across splits by q4e_qsa_merge.
 //   P . V  : thread t owns 4 columns (8-byte load, 64 threads cover a row) of key slot t >> 6 (4 slots); G x 4 F32 accumulators; the 4 slots are
 //            summed through shared memory once per head at the end.
-// Every accumulation (dots, softmax sum, P.V, merge) is F32 in registers / shared memory. The only stored F32 are the per-split partials
-// (m, l, o[256]) that q4e_qsa_merge consumes, rows x nH x splits x 258 floats <= 1 MiB (host-sized).
+// Every accumulation (dots, softmax sum, P.V, merge) is F32 in registers / shared memory. The per-split partials q4e_qsa_merge consumes follow the
+// signed-off split-KV pattern (docs/PRECISION.md E18 / E21, CUDA dense decode #1922): the split's O is stored NORMALISED (o / l, bounded by max|v|) in F16,
+// m and l stay F32; the merge weights each split by exp(m_s - M) * l_s in F32. rows x nH x splits x (512 + 8) bytes <= 0.5 MiB (host-sized).
 #define Q4E_GQA_THREADS 256
 #define Q4E_GQA_HD 256
 #define Q4E_NEG_INF (-3.0e38f)
 
-// Dyn smem (floats): scores [chunkMax][8] | keypos [chunkMax] (int) | red [3][256] | m,l [16].
+// Dyn smem (floats): scores [chunkMax][8] | keypos [chunkMax] (int) | red [3][256] | m,l [16]. chunkMax MUST be a multiple of 4: red is read / written as float4.
 extern "C" __global__ void __launch_bounds__(Q4E_GQA_THREADS) q4e_qsa_attention_gqa(
     const float* __restrict__ q,          // [T, nH, 256] F32 (normed, roped)
     const __half* __restrict__ kc,        // [maxLen, nKV * 256] F16
     const __half* __restrict__ vc,
     const int* __restrict__ sel,          // [rows, budgetBlocks]
     const int* __restrict__ positions,
-    float* __restrict__ partO,            // [rows, nH, numSplits, 256]
-    float* __restrict__ partMS,           // [rows, nH, numSplits, 2]  (m, l)
+    __half* __restrict__ partO,           // [rows, nH, numSplits, 256]  o / l, F16
+    float* __restrict__ partMS,           // [rows, nH, numSplits, 2]  (m, l), F32
     int row0, int nH, int nKV, int bs, int budgetBlocks, int numSplits, int chunkMax, float scale)
 {
     float* sm = q4e_smem();
@@ -643,8 +644,11 @@ extern "C" __global__ void __launch_bounds__(Q4E_GQA_THREADS) q4e_qsa_attention_
             {
                 const float4 a = *(const float4*)(red + c4 * 4), b = *(const float4*)(red + Q4E_GQA_HD + c4 * 4), c = *(const float4*)(red + 2 * Q4E_GQA_HD + c4 * 4);
                 const size_t row = ((size_t)r * nH + hq0 + g) * numSplits + split;
-                *(float4*)(partO + row * Q4E_GQA_HD + c4 * 4) = make_float4(acc[g][0] + a.x + b.x + c.x, acc[g][1] + a.y + b.y + c.y,
-                                                                              acc[g][2] + a.z + b.z + c.z, acc[g][3] + a.w + b.w + c.w);
+                const float l = ml[8 + g], il = l > 0.0f ? 1.0f / l : 0.0f;   // an empty split (l == 0) stores zeros
+                uint2 packed;
+                *(__half2*)&packed.x = __floats2half2_rn((acc[g][0] + a.x + b.x + c.x) * il, (acc[g][1] + a.y + b.y + c.y) * il);
+                *(__half2*)&packed.y = __floats2half2_rn((acc[g][2] + a.z + b.z + c.z) * il, (acc[g][3] + a.w + b.w + c.w) * il);
+                *(uint2*)(partO + row * Q4E_GQA_HD + c4 * 4) = packed;
             }
         }
     }
@@ -658,7 +662,7 @@ extern "C" __global__ void __launch_bounds__(Q4E_GQA_THREADS) q4e_qsa_attention_
 
 // Merge of the numSplits partial online-softmax states of every (row, head) into the normalised output row out[tok, h, :] (<= 64 splits).
 extern "C" __global__ void __launch_bounds__(256) q4e_qsa_merge(
-    const float* __restrict__ partO, const float* __restrict__ partMS, float* __restrict__ out, int row0, int nH, int d, int numSplits)
+    const __half* __restrict__ partO, const float* __restrict__ partMS, float* __restrict__ out, int row0, int nH, int d, int numSplits)
 {
     __shared__ float w[64];
     __shared__ float invL;
@@ -669,13 +673,13 @@ extern "C" __global__ void __launch_bounds__(256) q4e_qsa_merge(
         float M = Q4E_NEG_INF;
         for (int s = 0; s < numSplits; s++) M = fmaxf(M, partMS[(base + s) * 2]);
         const float ms = partMS[(base + tid) * 2];
-        w[tid] = ms > Q4E_NEG_INF * 0.5f ? expf(ms - M) : 0.0f;
+        w[tid] = ms > Q4E_NEG_INF * 0.5f ? expf(ms - M) * partMS[(base + tid) * 2 + 1] : 0.0f;   // exp(m_s - M) * l_s
     }
     __syncthreads();
     if (tid == 0)
     {
         float L = 0.0f;
-        for (int s = 0; s < numSplits; s++) if (partMS[(base + s) * 2] > Q4E_NEG_INF * 0.5f) L += w[s] * partMS[(base + s) * 2 + 1];
+        for (int s = 0; s < numSplits; s++) L += w[s];
         invL = L > 1e-20f ? 1.0f / L : 0.0f;
     }
     __syncthreads();
@@ -683,7 +687,7 @@ extern "C" __global__ void __launch_bounds__(256) q4e_qsa_merge(
     for (int c = tid; c < d; c += blockDim.x)
     {
         float a = 0.0f;
-        for (int s = 0; s < numSplits; s++) a += w[s] * partO[(base + s) * d + c];
+        for (int s = 0; s < numSplits; s++) a += w[s] * __half2float(partO[(base + s) * d + c]);
         out[((size_t)tok * nH + h) * d + c] = a * il;
     }
 }

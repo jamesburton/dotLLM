@@ -255,24 +255,24 @@ public sealed unsafe partial class CudaKernels
     /// <summary>Dynamic shared bytes of the grouped gather: per-key scores for 8 heads and the cache position, plus the slot-reduction buffer and (m, l).</summary>
     public static int Qwen4ExpGqaSharedBytes(int chunkMax) => (chunkMax * 9 + 3 * GqaHeadDim + 16) * sizeof(float);
 
-    /// <summary>Bytes of the F32 per-split partial states (<c>o[256]</c>, <c>m</c>, <c>l</c>) the grouped gather hands its merge.</summary>
-    public static long Qwen4ExpGqaPartialBytes(int rows, int numHeads, int splits) => (long)rows * numHeads * splits * (GqaHeadDim + 2) * sizeof(float);
+    /// <summary>Bytes of the per-split partial states the grouped gather hands its merge: the normalised O in F16 (<c>256</c> halves) then <c>m</c>, <c>l</c> in F32 (the signed-off split-KV pattern, docs/PRECISION.md E21).</summary>
+    public static long Qwen4ExpGqaPartialBytes(int rows, int numHeads, int splits) => (long)rows * numHeads * splits * (GqaHeadDim * sizeof(ushort) + 2 * sizeof(float));
 
     /// <summary>
     /// GQA-grouped QSA gather (#2239): the same attention as <see cref="LaunchQ4eQsaAttention"/> for 1..15 rows on the F16 K/V cache, but each K / V row is read once per
     /// KV head instead of once per query head. <paramref name="maxKeys"/> is the longest key list among the rows (it sizes the splits and the shared memory);
-    /// <paramref name="partial"/> holds <see cref="Qwen4ExpGqaPartialBytes"/> bytes (o partials first, then the m / l pairs).
+    /// <paramref name="partial"/> holds <see cref="Qwen4ExpGqaPartialBytes"/> bytes (the F16 O partials first, then the F32 m / l pairs).
     /// </summary>
     public void LaunchQ4eQsaAttentionGqa(nint q, nint kCache, nint vCache, nint sel, nint positions, nint output, nint partial, int row0, int rows, int numHeads, int numKvHeads,
                                          int headDim, int blockSize, int budgetBlocks, float scale, int maxKeys, nint stream)
     {
         if (!Qwen4ExpGqaSupports(rows, numHeads, numKvHeads, headDim)) throw new NotSupportedException($"Qwen4Exp CUDA: the grouped QSA gather does not serve {rows} rows, {numHeads}/{numKvHeads} heads, head_dim {headDim}.");
         int splits = Qwen4ExpGqaSplits(rows, numKvHeads, maxKeys);
-        int chunkMax = Math.Max(1, (maxKeys + splits - 1) / splits);
+        int chunkMax = (Math.Max(1, (maxKeys + splits - 1) / splits) + 3) & ~3;   // x4: the kernel's slot-reduction buffer after the per-key rows is read as float4
         long shared = Qwen4ExpGqaSharedBytes(chunkMax);
         if (shared > Qwen4ExpMaxDynamicSharedBytes)
             throw new NotSupportedException($"Qwen4Exp CUDA: the grouped QSA gather working set ({shared} bytes: {chunkMax} keys per split) exceeds the {Qwen4ExpMaxDynamicSharedBytes}-byte shared-memory window.");
-        nint partO = partial, partMs = partial + (nint)((long)rows * numHeads * splits * GqaHeadDim * sizeof(float));
+        nint partO = partial, partMs = partial + (nint)((long)rows * numHeads * splits * GqaHeadDim * sizeof(ushort));
         nint a0 = q, a1 = kCache, a2 = vCache, a3 = sel, a4 = positions, a5 = partO, a6 = partMs; int a7 = row0, a8 = numHeads, a9 = numKvHeads, a10 = blockSize, a11 = budgetBlocks, a12 = splits, a13 = chunkMax; float a14 = scale;
         void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14 };
         CudaDriverApi.cuLaunchKernel(_q4eQsaAttentionGqa, (uint)(numKvHeads * splits), (uint)rows, 1, 256, 1, 1, (uint)shared, stream, (nint)args, 0).ThrowOnError();
