@@ -228,6 +228,23 @@ public sealed unsafe class CudaTransformerModelMoeLoraTests : IDisposable
         AssertEffectClose(cpuB.Logits, cpuH.Logits, baseRun.Logits, hooked.Logits, $"layer {layer} '{site}' vs CPU", effect, cpuH.Sel, hooked.Sel);
     }
 
+    /// <summary>#2228: <c>DOTLLM_LORA_TMP=q8_0</c> is Qwen4-Exp only; the MoE path of the generic CUDA host ignores it (BF16, one-time warning) instead of silently running q8_0.</summary>
+    [SkippableFact]
+    public void Env_Q8_0_IsIgnored_OnTheGenericMoeHost()
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
+        using var adapter = MoeOnlyAdapter();
+        var defaultRun = Gpu(Mk(), ptx!, adapter, false);
+        CudaMoeLoraHook.TmpStorage storage = default; bool allow = true; long applied = 0;
+        (float[] Logits, List<int[]> Sel) q8Run;
+        using (new LoraTmpEnvScope("q8_0"))
+            q8Run = Gpu(Mk(), ptx!, adapter, false, inspect: m => { storage = m.StagedMoeLoraHook!.StorageEffective; allow = m.StagedMoeLoraHook.AllowQ8Tmp; applied = m.StagedMoeLoraHook.AppliedSites; });
+        Assert.False(allow);
+        Assert.Equal(CudaMoeLoraHook.TmpStorage.Bf16, storage);
+        Assert.True(applied > 0);
+        Assert.Equal(defaultRun.Logits, q8Run.Logits);
+    }
+
     /// <summary>Sparse, out-of-order routed-expert subsets (slot != index) on several layers.</summary>
     [SkippableFact]
     public void SparseOutOfOrderExpertSubsets_MatchMergedWeightsAndCpu()

@@ -854,6 +854,30 @@ copying it to the host-cached logits buffer (neutral), and NR = 8 (no better tha
 - What is left: the 4-row verify is still ~1.3x a decode (Q4_K FFN at 4 columns is the largest share, then the Q8_0 GDN projections), and
   the 5-row verify jumps to 156 ms, which caps K at 3.
 
+### qwen4exp MTP head on CUDA (issue #2185)
+
+The CUDA Qwen4Exp host (`CudaQwen3MoeHybridTransformerModel`, #2168) takes the separate `mtp-*.gguf` head (`Qwen4ExpMtpHeadResolver`, `--mtp-head`, the server). The head is an extra
+`DeviceLayer` of the same instance (one context / stream / cuBLAS handle): `Q4GrReadFrom`, `LaunchQ4eWrite`, `ForwardMoeBody` and `GemmLmHead` run it unchanged. New: `q4e_mtp_cat_*`,
+`q4e_mtp_to_res_*` (the `eh_proj` front) and `q4e_dense_window_attention` (dense attention over the head's own F16 K/V cells; exact below 12 000 cells, a trailing window beyond, draft-only
+since verify decides every token) in `native/kernels/qwen4exp.cu`.
+
+- **Absorb** runs per trunk chunk inside `ForwardQwen4Exp` (the chunk's residual rows are overwritten by the next chunk): K/V cells of the pairs `(R_{p-1}, token_p)` only, the chunk's last row carried to the next chunk.
+- **Rollback** is checkpoint + replay: `CheckpointRecurrentState` already covers the GDN state, each indexer's partial block and count, and the n-gram state; the replay forward carries no head state (the head already absorbed those rows). No per-row snapshot scan for qwen4exp on CUDA yet (follow-up: it would also need per-row n-gram state).
+- **Precision**: the head's pending / carry / captured / working residual rows are BF16 (F32 only in the reference arm), its K/V cells F16 (2 KiB per position on Qwen4-35B-A3B; q8_0 would save 8 MiB at an 8192-token context, not worth a kernel), scratch is the trunk's F16 scratch.
+- **Placement** of the head's ~0.8 GiB of Q8_0 routed experts: device when admitted against free memory, else the CPU leg of the trunk (`DOTLLM_MTP_HEAD_EXPERTS=auto|gpu|cpu`; a trunk without a leg that does not fit refuses by name). Draft steps are 1 row, so only the attach cost matters.
+- **LoRA**: speculation under an adapter is refused by name (the engine blocks it; the head is not adapted).
+
+**Measured (RTX 3060 12 GB, Qwen4-35B-A3B UD-Q4_K_M + Q8_0 head, `--n-cpu-moe 27`, code prompt, 64 tokens, greedy, framework 2026-12-05, one run per arm, box shared):**
+
+| arm | decode tok/s | drafted / accepted | note |
+|---|---|---|---|
+| plain (two runs) | 2.6, 3.4 (calibration rounds 217-293 ms/token) | | |
+| MTP K=2 | 3.2 | 22 / 19 (86%) | adaptive gate settled on K=1 |
+| MTP K=3 | 2.5 | 11 / 6 | rounds of 2.1-4.6 s |
+| MTP K=4 | 3.7 | 21 / 13 (62%) | |
+
+A 2-row verify (K=1) costs 380-480 ms for ~2 tokens, i.e. ~200-250 ms/token, break-even with plain decode; K >= 3 rounds cost 1.1-4.6 s because every extra row touches new CPU-leg experts. Draft steps themselves are cheap (21-29 ms). On this split MTP is therefore not a win; it is expected to pay on a card that holds all experts. llama.cpp `--spec-type draft-mtp` on the same split could not be measured reliably (llama-cli runs of 500-700 s wall reported 0.1-0.3 t/s, dominated by cold mmap paging with the head added); plain llama-bench tg128 on this split is 2.6 tok/s (`docs/COMPARISONS.md` needs-re-measure).
+
 ### qwen4exp MTP head (issue #820, CPU oracle)
 
 Qwen3.8-Flash-Next (`qwen4exp`) ships its MTP head as a **separate 49-block GGUF** (`mtp-Qwen3.8-Flash-Next-Q8_0.gguf`, 4.1 GB: `blk.48.*`
