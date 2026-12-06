@@ -118,6 +118,9 @@ public sealed class MoeIndexedMatmulTokenGroupedKernel : IDisposable
         return _vecModule;
     }
 
+    /// <summary>True when the vectorised-read (#2239 D5) SPIR-V is present (test hook: a bit-identity test must not compare the scalar shader with itself).</summary>
+    internal bool HasVectorisedVariant => VecModule() is not null;
+
     private Variant GetVariant(int maxT, bool vectorized)
     {
         var table = vectorized ? _vecVariants : _variants;

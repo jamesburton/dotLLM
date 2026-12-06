@@ -67,6 +67,7 @@ public sealed class VulkanMoeTokenGroupedMmvqTests
         using var quant = QuantizeQ8_1RowsKernel.TryCreate(device, spvDir) ?? throw new Xunit.Sdk.XunitException("quantize_q8_1_rows.spv missing.");
         using var tg = MoeIndexedMatmulTokenGroupedKernel.TryCreate(device, spvDir, MoeTokenGroupedQuant.Q5_K, 2);
         Skip.If(tg is null, "token-grouped kernel unavailable");
+        Assert.True(tg!.HasVectorisedVariant, "moe_indexed_matmul_q5_k_mmvq_tg_v.spv missing: vectorized:true would silently run the scalar shader and the comparison would be vacuous");
         var rng = new Random(0x2239D5 + tokens * 13 + m);
         byte[] bank = Enumerable.Range(0, NumExperts).SelectMany(_ => Q5KFixture.QuantizeRows(Q4KFixture.RandomFloats(rng, m * k, 0.1f), m, k)).ToArray();
         int[] indices = Route(rng, tokens, routing);
