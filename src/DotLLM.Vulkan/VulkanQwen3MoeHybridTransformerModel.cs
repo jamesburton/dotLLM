@@ -408,7 +408,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         var state = new VulkanQwen3MoeHybridForwardState(device, config, gdn, initialSeqLen: 1);
         var gdnCache = new VulkanGdnStateCache(device, gdn, gdnOrdinal);
 
-        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim);
+        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim, config.Architecture);
 
         var model = new VulkanQwen3MoeHybridTransformerModel(
             device, ownsDevice: false,
@@ -521,7 +521,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         var state = new VulkanQwen3MoeHybridForwardState(device, config, gdn, initialSeqLen: 1);
         var gdnCache = new VulkanGdnStateCache(device, gdn, gdnOrdinal);
 
-        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim);
+        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim, config.Architecture);
 
         var model = new VulkanQwen3MoeHybridTransformerModel(
             device, ownsDevice: false,
@@ -3306,19 +3306,31 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
            && _kernels.MoeSharedGateAdd is not null && (hidden & 31) == 0 && (moeW.SharedIntermediateSize & 31) == 0
            && _state.SharedXq is not null && _state.SharedXds is not null && _state.SharedSiluXq is not null && _state.SharedSiluXds is not null;
 
-    /// <summary>
-    /// #2239 P4 switch (<c>DOTLLM_VK_SHARED_CM1</c>, default 2): the prefill shared-expert gate/up run as int8-coopmat GEMMs on Q8_1 rows
-    /// (1 = two GEMMs + SwiGLU pass, 2 = one fused gate+up+SwiGLU dispatch, 0 = the F16-coopmat GEMMs of before).
-    /// </summary>
-    internal static int SharedCm1 { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_SHARED_CM1"), out int sc1) ? sc1 : 2;   // 0 off, 1 two int8-coopmat GEMMs, 2 one fused gate+up+SwiGLU dispatch
+    private static readonly (int Mode, bool Explicit) s_sharedCm1Env = VulkanQwen3MoeHybridKernels.ParseSharedCm1(Environment.GetEnvironmentVariable("DOTLLM_VK_SHARED_CM1"));
 
-    /// <summary>Record-time count of shared-expert gate/up pairs that took the int8-coopmat path (proof hook).</summary>
+    /// <summary>
+    /// #2239 P4 switch (<c>DOTLLM_VK_SHARED_CM1</c>, strict 0 / 1 / 2): the prefill shared-expert gate/up run as int8-coopmat GEMMs on Q8_1 rows
+    /// (1 = two GEMMs + SwiGLU pass, 2 = one fused gate+up+SwiGLU dispatch, 0 = the F16-coopmat GEMMs of before). Unset, mode 2 applies on the qwen4exp host only
+    /// (the one host it was measured on, Qwen4-35B-A3B; Qwen3.5/3.6 follow the measurement issue); an explicit 0/1/2 applies to every host. See <see cref="SharedCm1Explicit"/>.
+    /// </summary>
+    internal static int SharedCm1 { get; set; } = s_sharedCm1Env.Mode;
+
+    /// <summary>True when <c>DOTLLM_VK_SHARED_CM1</c> was set to a valid mode: the mode then applies to every host, not only qwen4exp.</summary>
+    internal static bool SharedCm1Explicit { get; set; } = s_sharedCm1Env.Explicit;
+
+    /// <summary>The mode in force for a host: qwen4exp (no post-attention norm, same predicate as <c>kqHost</c> / <c>tgHost</c>) gets <see cref="SharedCm1"/>; others only when explicit.</summary>
+    private static int SharedCm1For(bool qwen4Host) => qwen4Host || SharedCm1Explicit ? SharedCm1 : 0;
+
+    /// <summary>Record-time count of shared-expert gate/up pairs that took any int8-coopmat path (fused or two GEMMs) (proof hook).</summary>
     internal long SharedCm1Dispatches { get; private set; }
 
-    private bool CanSharedCm1(VulkanQwen3MoeMoeUpload.LayerBundle moeW, int seqLen, int hidden)
+    /// <summary>Record-time count of shared-expert gate/up/SwiGLU triples that took the FUSED single-dispatch path (proof hook).</summary>
+    internal long SharedFusedDispatches { get; private set; }
+
+    private bool CanSharedCm1(VulkanQwen3MoeMoeUpload.LayerBundle moeW, int seqLen, int hidden, bool qwen4Host)
     {
         var k = _kernels.SharedQ8MmqCm1 ?? _kernels.MatMulQ8MmqCm1;
-        return SharedCm1 >= 1 && k is not null && moeW.SharedQuantType == QuantizationType.Q8_0 && seqLen > SmallRowMaxRows
+        return SharedCm1For(qwen4Host) >= 1 && k is not null && moeW.SharedQuantType == QuantizationType.Q8_0 && seqLen > SmallRowMaxRows
                && _kernels.QuantizeQ8_1RowsActivations is not null && k.SupportsK(hidden)
                && _state.MoeExpandedInputXq.Size >= QuantizeQ8_1RowsKernel.PackedBytes(seqLen, hidden)
                && _state.MoeExpandedInputXds.Size >= QuantizeQ8_1RowsKernel.ScaleBytes(seqLen, hidden);
@@ -3329,9 +3341,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// that targets the shared gate or up projection anywhere (conservative: any layer) forces the unfused path, where <c>ApplyLoraVk</c> adds the deltas
     /// to the F32 gate/up outputs as before. #2258 extends the shared sites; it keys the same way on <c>Has(SharedGateProj / SharedUpProj)</c>.
     /// </summary>
-    private bool CanSharedFused(VulkanQwen3MoeMoeUpload.LayerBundle moeW, int seqLen, int hidden)
+    private bool CanSharedFused(VulkanQwen3MoeMoeUpload.LayerBundle moeW, int seqLen, int hidden, bool qwen4Host)
     {
-        if (SharedCm1 < 2 || _kernels.SharedGateUpSwiGluCm1 is not { } fused || !CanSharedCm1(moeW, seqLen, hidden)) return false;
+        if (SharedCm1For(qwen4Host) < 2 || _kernels.SharedGateUpSwiGluCm1 is not { } fused || !CanSharedCm1(moeW, seqLen, hidden, qwen4Host)) return false;
         if (_currentLora is { } lora && (lora.Has(Qwen3MoeHybridLora.SharedGateProj) || lora.Has(Qwen3MoeHybridLora.SharedUpProj))) return false;
         return moeW.SharedGate is not null && moeW.SharedUp is not null && moeW.SharedIntermediateSize > 0;
     }
@@ -3419,18 +3431,19 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
         // Shared expert gate/up matmuls share the input.
         bool fusedSwiGlu = false;
-        if (CanSharedFused(moeW, seqLen, hidden))
+        bool qwen4Host = postAttnNormWeight is null;   // same host predicate as kqHost / tgHost (#2240, #2251)
+        if (CanSharedFused(moeW, seqLen, hidden, qwen4Host))
         {
             // #2239 P4: gate, up and SwiGLU in ONE int8-coopmat dispatch; MoeSharedSilu is written directly (no F32 gate/up round trip, no SwiGLU pass).
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
             _kernels.QuantizeQ8_1RowsActivations!.Record(cmdBuf, _state.MoeSharedInput, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, n: seqLen, k: hidden);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
-            SharedCm1Dispatches++;
+            SharedCm1Dispatches++; SharedFusedDispatches++;
             _kernels.SharedGateUpSwiGluCm1!.RecordGateUpSwiGlu(cmdBuf, moeW.SharedGate!, moeW.SharedUp!, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds,
                 _state.MoeSharedSilu, m: sharedI, k: hidden, n: seqLen);
             fusedSwiGlu = true;
         }
-        else if (CanSharedCm1(moeW, seqLen, hidden))
+        else if (CanSharedCm1(moeW, seqLen, hidden, qwen4Host))
         {
             // #2239 P4: one Q8_1 quantise of the shared input, then gate and up as int8-coopmat GEMMs reading the packed Q8_0 weights in place,
             // concurrent (no barrier between: they read the same Xq/Xds and write different outputs).
