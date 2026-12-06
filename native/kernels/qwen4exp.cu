@@ -401,17 +401,47 @@ Q4E_IDX_KERNELS(f16, __half)
 
 // ───────────────────────────── QSA gather attention ─────────────────────────────
 
+// ---- K/V element access: F16 rows or Q8_0 rows (#2254) ----
+// Q8_0 rows are ggml blocks of 34 bytes (an F16 scale, then 32 int8) over the flat [maxLen, nKV * d] row-major element index, so one block never crosses a
+// head (d is a multiple of 32) and a row of nKV * d elements is nKV * d / 32 * 34 bytes. mutant (test seam, 0 in production): 1 = the scale of the NEIGHBOUR
+// block (wrong scale index), 3 = V is dequantised with K's scale (the "V block read with K's scale" mutant).
+#define Q4E_Q8_BLOCK_BYTES 34
+
+__device__ __forceinline__ float q4e_q8_elem(const unsigned char* __restrict__ qBase, const unsigned char* __restrict__ scaleBase, size_t e, int mutant)
+{
+    size_t blk = e >> 5;
+    const size_t sblk = mutant == 1 ? (blk ^ 1) : blk;
+    const float s = __half2float(*reinterpret_cast<const __half*>(scaleBase + sblk * Q4E_Q8_BLOCK_BYTES));
+    const int q = *reinterpret_cast<const signed char*>(qBase + blk * Q4E_Q8_BLOCK_BYTES + 2 + (e & 31));
+    return (float)q * s;
+}
+
+template <bool Q8>
+__device__ __forceinline__ float q4e_k_elem(const unsigned char* __restrict__ kc, size_t e, int mutant)
+{
+    if constexpr (Q8) return q4e_q8_elem(kc, kc, e, mutant);
+    else return __half2float(reinterpret_cast<const __half*>(kc)[e]);
+}
+
+template <bool Q8>
+__device__ __forceinline__ float q4e_v_elem(const unsigned char* __restrict__ vc, const unsigned char* __restrict__ kc, size_t e, int mutant)
+{
+    if constexpr (Q8) return q4e_q8_elem(vc, mutant == 3 ? kc : vc, e, mutant);
+    else return __half2float(reinterpret_cast<const __half*>(vc)[e]);
+}
+
 // One (row, head) per block, 128 threads. Keys: dense rows (visible complete blocks fit the budget) attend positions [0, pos]; sparse rows attend the
-// selected blocks (ascending) then the partial tail block (Qwen4ExpQsa.BuildKeyList). K / V are read straight from the F16 cache (no widened copy).
+// selected blocks (ascending) then the partial tail block (Qwen4ExpQsa.BuildKeyList). K / V are read straight from the F16 / Q8_0 cache (no widened copy).
 // Softmax in F32 registers / shared memory. dyn smem = (maxKeys + d) floats, maxKeys = budgetBlocks * bs + bs - 1.
-extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention(
+template <bool Q8>
+__device__ void q4e_qsa_attention_impl(
     const float* __restrict__ q,          // [T, nH, d] F32 (normed, roped)
-    const __half* __restrict__ kc,        // [maxLen, nKV * d] F16
-    const __half* __restrict__ vc,
+    const unsigned char* __restrict__ kc, // [maxLen, nKV * d] F16, or Q8_0 blocks
+    const unsigned char* __restrict__ vc,
     const int* __restrict__ sel,          // [rows, budgetBlocks]
     const int* __restrict__ positions,
     float* __restrict__ out,              // [T, nH, d]
-    int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale)
+    int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale, int mutant)
 {
     float* sm = q4e_smem();
     const int r = blockIdx.x, tok = row0 + r, h = blockIdx.y;
@@ -433,9 +463,9 @@ extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention(
     for (int i = warp; i < n; i += 4)
     {
         const int key = dense ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs));
-        const __half* kp = kc + (size_t)key * kvElems + (size_t)kvh * d;
+        const size_t base = (size_t)key * kvElems + (size_t)kvh * d;
         float dot = 0.0f;
-        for (int c = lane; c < d; c += 32) dot += qs[c] * __half2float(kp[c]);
+        for (int c = lane; c < d; c += 32) dot += qs[c] * q4e_k_elem<Q8>(kc, base + c, mutant);
         for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
         dot *= scale;
         if (lane == 0) scores[i] = dot;
@@ -452,17 +482,52 @@ extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention(
         for (int i = 0; i < n; i++)
         {
             const int key = dense ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs));
-            acc += scores[i] * __half2float(vc[(size_t)key * kvElems + (size_t)kvh * d + c]);
+            acc += scores[i] * q4e_v_elem<Q8>(vc, kc, (size_t)key * kvElems + (size_t)kvh * d + c, mutant);
         }
         out[((size_t)tok * nH + h) * d + c] = acc / sum;
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention(
+    const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc, const int* __restrict__ sel, const int* __restrict__ positions,
+    float* __restrict__ out, int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale)
+{
+    q4e_qsa_attention_impl<false>(q, reinterpret_cast<const unsigned char*>(kc), reinterpret_cast<const unsigned char*>(vc), sel, positions, out, row0, nH, nKV, d, bs, budgetBlocks, scale, 0);
+}
+
+// Q8_0 K/V twin (#2254): same algorithm, K / V dequantised in registers inside the loads.
+extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention_q8(
+    const float* __restrict__ q, const unsigned char* __restrict__ kc, const unsigned char* __restrict__ vc, const int* __restrict__ sel, const int* __restrict__ positions,
+    float* __restrict__ out, int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale, int mutant)
+{
+    q4e_qsa_attention_impl<true>(q, kc, vc, sel, positions, out, row0, nH, nKV, d, bs, budgetBlocks, scale, mutant);
+}
+
+// F32 -> Q8_0 K/V rows (#2254), one warp per 32-element block, ggml quantize_row_q8_0: d = amax / 127 (stored as F16), q = round-half-away(x / d) (x * (1 / d), as ggml
+// and the CPU host do), clamped to +-127. Reads the F32 projections directly (no F16 intermediate). mutant (test seam): 2 = truncate instead of round.
+extern "C" __global__ void __launch_bounds__(256) q4e_quant_q8_kv(const float* __restrict__ src, unsigned char* __restrict__ dst, long long nBlocks, int mutant)
+{
+    const long long b = (long long)blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (b >= nBlocks) return;
+    const int lane = threadIdx.x & 31;
+    const float x = src[b * 32 + lane];
+    float amax = fabsf(x);
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float dsc = amax / 127.0f;
+    const float id = dsc != 0.0f ? 1.0f / dsc : 0.0f;
+    unsigned char* blk = dst + (size_t)b * Q4E_Q8_BLOCK_BYTES;
+    const float v = x * id;
+    int qi = (int)(mutant == 2 ? truncf(v) : roundf(v));
+    qi = max(-127, min(127, qi));
+    reinterpret_cast<signed char*>(blk + 2)[lane] = (signed char)qi;
+    if (lane == 0) *reinterpret_cast<__half*>(blk) = __float2half(dsc);
 }
 
 // ───────────── GQA-grouped QSA gather (#2239 decode depth; CUDA twin of the Vulkan qsa_attention_gqa_f16kv + qsa_merge_f32) ─────────────
 // q4e_qsa_attention above runs one block per (row, query head), so each of a KV head's G query heads re-reads the same K / V rows: at the 2051-key
 // budget that is G x 2 x 4 MiB per layer per decoded token on Qwen4-35B (16 heads over 2 KV heads, head_dim 256). The grouped kernel runs one block per
 // (KV head, split, row) and reads every listed K / V row ONCE for all G heads; a second kernel merges the per-split online-softmax states. Serves 1..15
-// rows (decode and MTP verify); head_dim == 256 and G <= 8 are host-gated.
+// rows (decode and MTP verify); head_dim == 256, G <= 8 and an F16 K/V cache are host-gated (a Q8_0 cache keeps q4e_qsa_attention_q8, #2254).
 //   scores : a warp owns a key at a time, lane l holds columns 8l..8l+7 (one 16-byte F16 load); each lane forms G partial dots, a reduce-scatter over the
 //            32 lanes (4+2+1 halving shuffles, then 2 xor adds = 9 shuffles for 8 heads, not 5 per head) leaves head (lane >> 2) & 7 in lanes with
 //            (lane & 3) == 0. Softmax inside a split is exact (max, expf, sum in F32), merged across splits by q4e_qsa_merge.

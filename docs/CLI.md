@@ -175,7 +175,7 @@ and for recurrent/hybrid models `--prefix-snapshots`, `--prefix-snapshot-host-bu
 (sizes such as `8GiB`). Deep reference: [KV_CACHE.md](KV_CACHE.md) (formats, windows, hybrid geometry, Vulkan/CUDA specifics) and [SCHEDULING.md](SCHEDULING.md).
 
 Environment equivalents of the format flags (an explicit flag wins): `DOTLLM_HYBRID_KV` (CUDA hybrid-dense: `f16|q8_0|q4_0|k8v4|k4v8`), `DOTLLM_VK_KV` (Vulkan: `f16`, `f32` for A/B),
-`DOTLLM_CUDA_KV_VMM=0` (CUDA hybrid: disable in-place KV growth), `DOTLLM_VK_QWEN4EXP_CONTEXT` and `DOTLLM_VK_QWEN4EXP_KV` (qwen4exp on Vulkan).
+`DOTLLM_CUDA_KV_VMM=0` (CUDA hybrid: disable in-place KV growth), `DOTLLM_VK_QWEN4EXP_CONTEXT` and `DOTLLM_VK_QWEN4EXP_KV` (qwen4exp on Vulkan), `DOTLLM_CUDA_QWEN4EXP_KV` (qwen4exp on CUDA: `f16` default, `q8_0` opt-in, #2254).
 
 ## Auto-tuned settings (`--auto`)
 
@@ -996,6 +996,7 @@ Some variables are read at process start, others per model load - set them befor
 | `DOTLLM_VK_KV` | `f16` | KV format of Vulkan caches that honour it (`f16`, `f32`; `q8_0` for Flint). |
 | `DOTLLM_CUDA_KV_VMM` | on | `0` disables in-place growth of the CUDA hybrid KV (falls back to copying growth). |
 | `DOTLLM_VK_QWEN4EXP_CONTEXT`, `DOTLLM_VK_QWEN4EXP_KV` | auto | Context window / KV storage for qwen4exp on Vulkan (`serve --ctx-size` sets the former). |
+| `DOTLLM_CUDA_QWEN4EXP_KV` | `f16` | QSA K/V format of the qwen4exp CUDA host: `f16`, or `q8_0` (ggml Q8_0 blocks, 34 B per 32 elements, read in place; #2254). Other values are refused by name. |
 | `DOTLLM_VK_ALLOW_OVERCOMMIT` | off | `1` turns the pre-load refusal for a qwen4exp model that does not fit resident into a warning. |
 | `DOTLLM_VK_UMA_USABLE_FRACTION` | 0.64 | Fraction of system RAM treated as usable device memory on unified-memory Vulkan GPUs. |
 | `DOTLLM_VULKAN_STRICT_DEVICE_LOCAL` | by device | Whether an exhausted device-local heap is an error or falls back to host-visible memory. Unset: discrete GPUs error (#1849), integrated/UMA GPUs fall back. `1` errors on every device; `0` falls back on every device, discrete included. |

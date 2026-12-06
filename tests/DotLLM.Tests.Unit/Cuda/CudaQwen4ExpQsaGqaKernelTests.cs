@@ -224,3 +224,25 @@ public sealed unsafe class CudaQwen4ExpQsaGqaKernelTests(ITestOutputHelper outpu
         return d;
     }
 }
+
+/// <summary>Host-only dispatch guards of the grouped QSA gather (no CUDA device needed, so not in the GPU category: CI runs them).</summary>
+public sealed class CudaQwen4ExpQsaGqaDispatchTests
+{
+    private const int D = 256;
+
+    /// <summary>
+    /// The grouped kernel reads F16 K/V only: on a Q8_0 cache (#2254) the dispatch must keep the per-head Q8_0 gather for every shape the grouped gate would
+    /// otherwise take, or Q8_0 blocks are read as F16. The F16 arm is the control: the same shapes DO take the grouped kernel there.
+    /// </summary>
+    [Fact]
+    public void Dispatch_Q8KvNeverTakesTheGroupedKernel()
+    {
+        foreach (var (rows, nH, nKv) in new[] { (1, 16, 2), (5, 16, 2), (15, 16, 2), (3, 8, 2), (2, 6, 2) })
+        {
+            Assert.True(DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel.Q4QsaUsesGrouped(kvQ8: false, enabled: true, hasKernels: true, rows, nH, nKv, D));
+            Assert.False(DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel.Q4QsaUsesGrouped(kvQ8: true, enabled: true, hasKernels: true, rows, nH, nKv, D));
+        }
+        Assert.False(DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel.Q4QsaUsesGrouped(kvQ8: false, enabled: false, hasKernels: true, 1, 16, 2, D));
+        Assert.False(DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel.Q4QsaUsesGrouped(kvQ8: false, enabled: true, hasKernels: false, 1, 16, 2, D));
+    }
+}
