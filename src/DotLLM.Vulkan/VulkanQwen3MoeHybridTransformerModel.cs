@@ -1097,8 +1097,6 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// + silu(z) gate via the fused post-scan kernel; (7) ssm_out projection
     /// back into NormOutput.
     /// </summary>
-    internal static int GdnProjProbe { get; set; }   // PROBE ONLY (not committed)
-
     private unsafe void RecordGdnLayer(
         nint cmdBuf, int absoluteLayerIdx, VulkanQwen3MoeHybridWeights.GdnLayerBuffers gdnW,
         int seqLen, float eps, VulkanGdnStateCache gdnCache, GdnPostScanGateF32Kernel? postScanGateOverride = null,
@@ -1125,15 +1123,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         RecordMatmul(cmdBuf, gdnW.GateWeight, gdnW.GateDeviceQuantType,
             _state.NormOutput, _state.GdnZBuf,
             outputDim: gdnW.GateOutputDim, inputDim: gdnW.GateInputDim, seqLen: seqLen, xqReady: gdnXq);
-        if (GdnProjProbe != 1)
-        {
         RecordMatmul(cmdBuf, gdnW.AlphaWeight, gdnW.AlphaDeviceQuantType,
             _state.NormOutput, _state.GdnAlphaBuf,
             outputDim: gdnW.AlphaOutputDim, inputDim: gdnW.AlphaInputDim, seqLen: seqLen);
         RecordMatmul(cmdBuf, gdnW.BetaWeight, gdnW.BetaDeviceQuantType,
             _state.NormOutput, _state.GdnBetaBuf,
             outputDim: gdnW.BetaOutputDim, inputDim: gdnW.BetaInputDim, seqLen: seqLen);
-        }
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         if (_currentLora is not null)   // #2121: the adapter's input is the post-attn-norm activation; the deltas land before the decay / sigmoid / conv
         {
