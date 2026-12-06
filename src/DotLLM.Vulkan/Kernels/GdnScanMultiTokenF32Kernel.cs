@@ -128,6 +128,9 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
     /// <summary>Token count from which the default (RowSplit) kernel hands a launch to the subgroup-reduce arm. Decode and MTP verify rows stay below it.</summary>
     internal const int SgMinRows = 64;
 
+    /// <summary>Lanes per state column in the subgroup-reduce arm (shader <c>LPC</c>); the device subgroup must be at least this wide.</summary>
+    internal const int SgLanesPerColumn = 8;
+
     /// <summary>Lanes per workgroup, and therefore state columns per workgroup, in the LDS arms.</summary>
     private const int LdsColsPerGroup = 32;
 
@@ -186,8 +189,15 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
         // Env path = the model's kernel: the default arm (RowSplit) routes long launches to the subgroup-reduce arm (#2239 P5).
         var v = VariantFromEnv();
         var k = Create(device, spvDir, v);
-        k._autoSg = Environment.GetEnvironmentVariable("DOTLLM_VK_GDN_SCAN_VARIANT") is null && v == Variant.RowSplit
-                    && File.Exists(Path.Combine(spvDir, SpvFor(Variant.Sg8)));
+        // The sg arm reduces across 8 consecutive lanes with subgroupShuffleXor: it needs the shuffle op and a subgroup of >= 8 lanes (wave32 and
+        // wave64 both qualify). Anything else, or a missing .spv, stays on RowSplit. Built eagerly so a pipeline failure surfaces at load, not mid-record.
+        if (Environment.GetEnvironmentVariable("DOTLLM_VK_GDN_SCAN_VARIANT") is null && v == Variant.RowSplit
+            && device.HasShuffleSubgroupOps && device.SubgroupSize >= SgLanesPerColumn
+            && File.Exists(Path.Combine(spvDir, SpvFor(Variant.Sg8))))
+        {
+            k._sgTwin = Create(device, spvDir, Variant.Sg8);
+            k._autoSg = true;
+        }
         return k;
     }
 
@@ -258,7 +268,7 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
     {
         if (_autoSg && seqLen >= SgMinRows && dState == 128)
         {
-            (_sgTwin ??= Create(_device, _spvDir, Variant.Sg8))
+            _sgTwin!
                 .Record(cmdBuf, state, q, k, v, g, beta, output, seqLen, nVHead, nKHead, dState, writeState);
             return;
         }
