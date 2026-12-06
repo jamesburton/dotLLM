@@ -3306,6 +3306,36 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
            && _kernels.MoeSharedGateAdd is not null && (hidden & 31) == 0 && (moeW.SharedIntermediateSize & 31) == 0
            && _state.SharedXq is not null && _state.SharedXds is not null && _state.SharedSiluXq is not null && _state.SharedSiluXds is not null;
 
+    /// <summary>
+    /// #2239 P4 A/B switch (<c>DOTLLM_VK_SHARED_CM1=1</c> to default on): the prefill shared-expert gate/up run as int8-coopmat GEMMs on Q8_1 rows.
+    /// Off by default until measured.
+    /// </summary>
+    internal static int SharedCm1 { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_SHARED_CM1"), out int sc1) ? sc1 : 0;   // 0 off, 1 two int8-coopmat GEMMs, 2 one fused gate+up+SwiGLU dispatch
+
+    /// <summary>Record-time count of shared-expert gate/up pairs that took the int8-coopmat path (proof hook).</summary>
+    internal long SharedCm1Dispatches { get; private set; }
+
+    private bool CanSharedCm1(VulkanQwen3MoeMoeUpload.LayerBundle moeW, int seqLen, int hidden)
+    {
+        var k = _kernels.SharedQ8MmqCm1 ?? _kernels.MatMulQ8MmqCm1;
+        return SharedCm1 >= 1 && k is not null && moeW.SharedQuantType == QuantizationType.Q8_0 && seqLen > SmallRowMaxRows
+               && _kernels.QuantizeQ8_1RowsActivations is not null && k.SupportsK(hidden)
+               && _state.MoeExpandedInputXq.Size >= QuantizeQ8_1RowsKernel.PackedBytes(seqLen, hidden)
+               && _state.MoeExpandedInputXds.Size >= QuantizeQ8_1RowsKernel.ScaleBytes(seqLen, hidden);
+    }
+
+    /// <summary>
+    /// True when the fused gate+up+SwiGLU dispatch can run for this layer. It cannot take a LoRA delta between the projections and the SwiGLU, so an adapter
+    /// that targets the shared gate or up projection anywhere (conservative: any layer) forces the unfused path, where <c>ApplyLoraVk</c> adds the deltas
+    /// to the F32 gate/up outputs as before. #2258 extends the shared sites; it keys the same way on <c>Has(SharedGateProj / SharedUpProj)</c>.
+    /// </summary>
+    private bool CanSharedFused(VulkanQwen3MoeMoeUpload.LayerBundle moeW, int seqLen, int hidden)
+    {
+        if (SharedCm1 < 2 || _kernels.SharedGateUpSwiGluCm1 is not { } fused || !CanSharedCm1(moeW, seqLen, hidden)) return false;
+        if (_currentLora is { } lora && (lora.Has(Qwen3MoeHybridLora.SharedGateProj) || lora.Has(Qwen3MoeHybridLora.SharedUpProj))) return false;
+        return moeW.SharedGate is not null && moeW.SharedUp is not null && moeW.SharedIntermediateSize > 0;
+    }
+
     private void OvBegin(VulkanQwen3MoeMoeUpload.LayerBundle moeW, VulkanDevice.Buffer? norm, int seqLen, int hidden, float eps)
     {
         _ovMoe = moeW; _ovNorm = norm; _ovSeqLen = seqLen; _ovHidden = hidden; _ovEps = eps;
@@ -3388,6 +3418,32 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         MoeStage("shx_norm");
 
         // Shared expert gate/up matmuls share the input.
+        bool fusedSwiGlu = false;
+        if (CanSharedFused(moeW, seqLen, hidden))
+        {
+            // #2239 P4: gate, up and SwiGLU in ONE int8-coopmat dispatch; MoeSharedSilu is written directly (no F32 gate/up round trip, no SwiGLU pass).
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            _kernels.QuantizeQ8_1RowsActivations!.Record(cmdBuf, _state.MoeSharedInput, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, n: seqLen, k: hidden);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            SharedCm1Dispatches++;
+            _kernels.SharedGateUpSwiGluCm1!.RecordGateUpSwiGlu(cmdBuf, moeW.SharedGate!, moeW.SharedUp!, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds,
+                _state.MoeSharedSilu, m: sharedI, k: hidden, n: seqLen);
+            fusedSwiGlu = true;
+        }
+        else if (CanSharedCm1(moeW, seqLen, hidden))
+        {
+            // #2239 P4: one Q8_1 quantise of the shared input, then gate and up as int8-coopmat GEMMs reading the packed Q8_0 weights in place,
+            // concurrent (no barrier between: they read the same Xq/Xds and write different outputs).
+            var cm1 = _kernels.SharedQ8MmqCm1 ?? _kernels.MatMulQ8MmqCm1!;
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            _kernels.QuantizeQ8_1RowsActivations!.Record(cmdBuf, _state.MoeSharedInput, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, n: seqLen, k: hidden);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            SharedCm1Dispatches++;
+            cm1.Record(cmdBuf, moeW.SharedGate!, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeSharedGate, m: sharedI, k: hidden, n: seqLen);
+            cm1.Record(cmdBuf, moeW.SharedUp!, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeSharedUp, m: sharedI, k: hidden, n: seqLen);
+        }
+        else
+        {
         RecordMatmul(cmdBuf, moeW.SharedGate!, moeW.SharedQuantType,
             _state.MoeSharedInput, _state.MoeSharedGate,
             outputDim: sharedI, inputDim: hidden, seqLen: seqLen);
@@ -3396,17 +3452,21 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         RecordMatmul(cmdBuf, moeW.SharedUp!, moeW.SharedQuantType,
             _state.MoeSharedInput, _state.MoeSharedUp,
             outputDim: sharedI, inputDim: hidden, seqLen: seqLen);
+        }
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
-        if (_currentLora is not null)   // #2121: after the base projections, before SwiGLU
+        if (_currentLora is not null && !fusedSwiGlu)   // #2121: after the base projections, before SwiGLU
         {
             ApplyLoraVk(cmdBuf, _loraLayer, Qwen3MoeHybridLora.SharedGateProj, _state.MoeSharedInput, _state.MoeSharedGate, seqLen, hidden, sharedI);
             ApplyLoraVk(cmdBuf, _loraLayer, Qwen3MoeHybridLora.SharedUpProj, _state.MoeSharedInput, _state.MoeSharedUp, seqLen, hidden, sharedI);
         }
         MoeStage("shx_gateup");
 
-        _kernels.SwiGlu.Record(cmdBuf, _state.MoeSharedGate, _state.MoeSharedUp, _state.MoeSharedSilu,
-            n: sharedInterElems);
-        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        if (!fusedSwiGlu)
+        {
+            _kernels.SwiGlu.Record(cmdBuf, _state.MoeSharedGate, _state.MoeSharedUp, _state.MoeSharedSilu,
+                n: sharedInterElems);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        }
         MoeStage("shx_swiglu");
 
         RecordMatmul(cmdBuf, moeW.SharedDown!, moeW.SharedQuantType,

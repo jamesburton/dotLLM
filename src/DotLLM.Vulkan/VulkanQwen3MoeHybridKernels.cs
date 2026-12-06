@@ -27,6 +27,10 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
     public MatMulMmqCm1Kernel? MatMulQ8MmqCm1 { get; private set; }
     /// <summary>Int8-coopmat MMQ prefill GEMM for Q4_K weights (#1226).</summary>
     public MatMulMmqCm1Kernel? MatMulQ4KMmqCm1 { get; private set; }
+    /// <summary>Int8-coopmat Q8_0 GEMM for the shared expert's gate/up at prefill (#2239 P4); independent of the opt-in dense switch. Null when unsupported.</summary>
+    public MatMulMmqCm1Kernel? SharedQ8MmqCm1 { get; private set; }
+    /// <summary>The fused shared-expert gate + up + SwiGLU int8-coopmat kernel (#2239 P4).</summary>
+    public MatMulMmqCm1Kernel? SharedGateUpSwiGluCm1 { get; private set; }
     /// <summary>Row-wise Q8_1 activation quantizer feeding the int8-coopmat GEMMs; non-null exactly when one of them is.</summary>
     public QuantizeQ8_1RowsKernel? QuantizeQ8_1RowsCm1 { get; private set; }
     public MatMulQ5KGemmCoopmatKernel? MatMulQ5KGemmCoopmat { get; private set; }
@@ -937,6 +941,11 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
             kernels.MatMulQ8MmqCm1 = MatMulMmqCm1Kernel.TryCreate(device, spvDir, DotLLM.Core.Configuration.QuantizationType.Q8_0);
             kernels.MatMulQ4KMmqCm1 = MatMulMmqCm1Kernel.TryCreate(device, spvDir, DotLLM.Core.Configuration.QuantizationType.Q4_K);
         }
+        if (kernels.MatMulQ8MmqCm1 is null && Environment.GetEnvironmentVariable("DOTLLM_VK_SHARED_CM1") != "0")
+        {
+            kernels.SharedQ8MmqCm1 = MatMulMmqCm1Kernel.TryCreate(device, spvDir, DotLLM.Core.Configuration.QuantizationType.Q8_0);   // #2239 P4
+            kernels.SharedGateUpSwiGluCm1 = MatMulMmqCm1Kernel.TryCreateGateUpSwiGlu(device, spvDir);
+        }
         if (kernels.MatMulQ8MmqCm1 is not null || kernels.MatMulQ4KMmqCm1 is not null)
         {
             kernels.QuantizeQ8_1RowsCm1 = QuantizeQ8_1RowsKernel.TryCreate(device, spvDir);
@@ -1179,7 +1188,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         MatMulQ2KGemmCoopmat?.InvalidateDescriptorCache();
         MatMulQ3KGemmCoopmat?.InvalidateDescriptorCache();
         MatMulQ4KGemmCoopmat?.InvalidateDescriptorCache();
-        MatMulQ8MmqCm1?.InvalidateDescriptorCache(); MatMulQ4KMmqCm1?.InvalidateDescriptorCache(); QuantizeQ8_1RowsCm1?.InvalidateDescriptorCache();
+        MatMulQ8MmqCm1?.InvalidateDescriptorCache(); SharedQ8MmqCm1?.InvalidateDescriptorCache(); SharedGateUpSwiGluCm1?.InvalidateDescriptorCache(); MatMulQ4KMmqCm1?.InvalidateDescriptorCache(); QuantizeQ8_1RowsCm1?.InvalidateDescriptorCache();
         QuantizeQ8_1RowsMmq?.InvalidateDescriptorCache(); MatMulQ8Mmq?.InvalidateDescriptorCache(); MatMulQ2KMmq?.InvalidateDescriptorCache();
         MatMulQ3KMmq?.InvalidateDescriptorCache(); MatMulQ4KMmq?.InvalidateDescriptorCache(); MatMulQ5KMmq?.InvalidateDescriptorCache();
         MatMulQ6KMmq?.InvalidateDescriptorCache(); MatMulIq4XsMmq?.InvalidateDescriptorCache(); MatMulIq4NlMmq?.InvalidateDescriptorCache();
@@ -1441,7 +1450,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         MatMulQ2KGemmCoopmat?.Dispose();
         MatMulQ3KGemmCoopmat?.Dispose();
         MatMulQ4KGemmCoopmat?.Dispose();
-        MatMulQ8MmqCm1?.Dispose(); MatMulQ4KMmqCm1?.Dispose(); QuantizeQ8_1RowsCm1?.Dispose();
+        MatMulQ8MmqCm1?.Dispose(); SharedQ8MmqCm1?.Dispose(); SharedGateUpSwiGluCm1?.Dispose(); MatMulQ4KMmqCm1?.Dispose(); QuantizeQ8_1RowsCm1?.Dispose();
         QuantizeQ8_1RowsMmq?.Dispose(); MatMulQ8Mmq?.Dispose(); MatMulQ2KMmq?.Dispose(); MatMulQ3KMmq?.Dispose(); MatMulQ4KMmq?.Dispose();
         MatMulQ5KMmq?.Dispose(); MatMulQ6KMmq?.Dispose(); MatMulIq4XsMmq?.Dispose(); MatMulIq4NlMmq?.Dispose();
         MatMulQ5KGemmCoopmat?.Dispose();
