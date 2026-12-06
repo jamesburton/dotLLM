@@ -511,7 +511,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     public long MtpGatePriorBytes => long.MaxValue;
 
     /// <inheritdoc/>
-    public int MtpPreferredDraftTokens => 4;
+    /// <remarks>
+    /// 2, measured on Strix Halo Vulkan with Qwen4-35B-A3B UD-Q4_K_M + the Q8_0 head, 4 prompts x 128 tokens x 3 runs (#2239): fixed K=1 / 2 / 3 / 4 ran at
+    /// 1.30 / 1.30 / 1.08 / 0.99 times plain decode. Draft positions 3 and 4 accept 0.3 and 0.15, and a 4-row verify plus the extra head step costs about 13 ms
+    /// more than K=2's 3-row round, so a third draft position does not pay. The adaptive controller still moves K below this cap.
+    /// </remarks>
+    public int MtpPreferredDraftTokens => 2;
 
     /// <inheritdoc/>
     public IMtpState? CreateMtpState() => CreateMtpState(Config.MaxSequenceLength);

@@ -305,6 +305,9 @@ public sealed partial class TextGenerator
         _speculativeCandidates = speculativeCandidates;
         _mtpCandidates = speculativeCandidates == DefaultSpeculativeCandidates && model.MtpPreferredDraftTokens > 0
             ? Math.Min(model.MtpPreferredDraftTokens, MtpCostModel.MaxK) : speculativeCandidates;
+        // Diagnostic (#2239): the CLI cannot say "K=3" (it equals the library default, which a model's preferred K replaces).
+        if (int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_MTP_K"), out int envK) && envK >= 1)
+            _mtpCandidates = Math.Min(envK, MtpCostModel.MaxK);
         if (model.SupportsMtp && _mtpCandidates > model.MtpMaxDraftTokens)
         {
             Console.Error.WriteLine($"[mtp] K={_mtpCandidates} exceeds the {model.MtpMaxDraftTokens} drafts this model's drafter produces per round; using K={model.MtpMaxDraftTokens}.");
@@ -897,7 +900,7 @@ public sealed partial class TextGenerator
                             mtpTicks += result.RoundTicks;
                             mtpTokens += result.AcceptedCount;
                         }
-                        mtpCtl?.Record(result.DraftedCount, result.AcceptedCount, result.RoundTicks * 1000.0 / Stopwatch.Frequency);
+                        mtpCtl?.Record(result.DraftedCount, result.AcceptedCount, result.RoundTicks * 1000.0 / Stopwatch.Frequency, result.DraftTicks * 1000.0 / Stopwatch.Frequency, result.VerifyTicks * 1000.0 / Stopwatch.Frequency);
                         specDrafted += result.DraftedCount;
                         specSteps++;
 
@@ -1465,7 +1468,7 @@ public sealed partial class TextGenerator
                             mtpTicks += result.RoundTicks;
                             mtpTokens += result.AcceptedCount;
                         }
-                        mtpCtl?.Record(result.DraftedCount, result.AcceptedCount, result.RoundTicks * 1000.0 / Stopwatch.Frequency);
+                        mtpCtl?.Record(result.DraftedCount, result.AcceptedCount, result.RoundTicks * 1000.0 / Stopwatch.Frequency, result.DraftTicks * 1000.0 / Stopwatch.Frequency, result.VerifyTicks * 1000.0 / Stopwatch.Frequency);
                         specDrafted += result.DraftedCount;
                         specSteps++;
 
