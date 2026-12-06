@@ -258,6 +258,7 @@ public sealed class Qwen4Exp35BRealModelTests
             long tgu0 = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.TokenGroupedGateUp);
             long tgd0 = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.TokenGroupedDown);
             long tgf0 = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.TokenGroupedDownF32In);
+            VulkanQwen3MoeHybridTransformerModel.TokenGroupedDownF32In = true;   // #2239 D4 is opt-in: score and count it explicitly
             var on = Run(true);
             long forwards = (256 / rows) * 3 + (256 % rows == 0 ? 0 : 3);
             long tail = 256 % rows == 1 ? 3 : 0;   // a 1-row tail forward per chunk takes the fused decode chain, not the token-grouped kernels
@@ -277,9 +278,8 @@ public sealed class Qwen4Exp35BRealModelTests
             // The token-grouping-OFF arm is the host-level coverage of #2240's K-quant gate/up MMVQ at 2..8 rows (token grouping takes those layers otherwise).
             if (rows > 1)
                 Assert.True(vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.KQuantMmvqGateUp) - kgu1 > 0, "token grouping off: the K-quant gate/up MMVQ never ran");
-            VulkanQwen3MoeHybridTransformerModel.TokenGroupedDownF32In = false;   // #2239 D4 control: the Q8_1 token-grouped down
+            VulkanQwen3MoeHybridTransformerModel.TokenGroupedDownF32In = false;   // #2239 D4 control (and the default): the Q8_1 token-grouped down
             var tgQ8 = rows == 1 ? on : Run(true);
-            VulkanQwen3MoeHybridTransformerModel.TokenGroupedDownF32In = true;
             var off = Run(false, tg: false);
             _output.WriteLine($"rows={rows}: default mean KL {on.MeanKl:E3} top-1 {on.Top1:P1} | token-grouping off {tgOff.MeanKl:E3} top-1 {tgOff.Top1:P1} | Q8_1 token-grouped down {tgQ8.MeanKl:E3} | pre-V2 control {off.MeanKl:E3} top-1 {off.Top1:P1} over {on.N} positions (floor {NoiseFloorKl})");
             Assert.True(on.MeanKl < VulkanGateFactor * NoiseFloorKl, $"mean KL {on.MeanKl:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
@@ -287,7 +287,7 @@ public sealed class Qwen4Exp35BRealModelTests
             Assert.True(tgOff.MeanKl < VulkanGateFactor * NoiseFloorKl, $"token grouping off: mean KL {tgOff.MeanKl:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
             Assert.True(tgOff.Top1 > 0.9, $"token grouping off: top-1 {tgOff.Top1:P1} too low");
         }
-        finally { VulkanQwen3MoeHybridTransformerModel.KQuantV2 = true; VulkanQwen3MoeHybridTransformerModel.TokenGroupedEnabled = true; VulkanQwen3MoeHybridTransformerModel.TokenGroupedDownF32In = true; }
+        finally { VulkanQwen3MoeHybridTransformerModel.KQuantV2 = true; VulkanQwen3MoeHybridTransformerModel.TokenGroupedEnabled = true; VulkanQwen3MoeHybridTransformerModel.TokenGroupedDownF32In = false; }
     }
 
     /// <summary>

@@ -1823,9 +1823,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
     /// <summary>
     /// #2239 D4: a token-grouped Q5_K routed down (2..8-row verify steps) reads the F32 gate/up rows with the SwiGLU fused into the load, the way the one-row D1 does
-    /// (llama.cpp's K &lt; 2048 rule on AMD): no SwiGLU dispatch, no Q8_1 quantize. On by default; <c>DOTLLM_VK_MOE_TG_DOWN_F32IN=0</c> at startup or setting this (A/B) keeps the quantize + dp4a token-grouped down.
+    /// (llama.cpp's K &lt; 2048 rule on AMD): no SwiGLU dispatch, no Q8_1 quantize. OFF by default: measured perf-neutral to slightly negative at 2/3/5 rows on Qwen4-35B-A3B (the dp4a token-grouped down is already near its weight-read floor); <c>DOTLLM_VK_MOE_TG_DOWN_F32IN=1</c> or setting this opts in.
     /// </summary>
-    internal static bool TokenGroupedDownF32In { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_DOWN_F32IN") != "0";
+    internal static bool TokenGroupedDownF32In { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_DOWN_F32IN") == "1";
 
     /// <summary>
     /// #2239 D5: the Q5_K token-grouped MMVQ (class C gate/up, the Q8_1 down) reads each super-block as uvec4s and unpacks nibbles / high bits word-parallel
