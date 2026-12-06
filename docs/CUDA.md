@@ -1610,7 +1610,7 @@ larger than free VRAM reach the loader instead of the weights-vs-free preflight.
 | Gated-residual write | `q4e_write_{bf16,f32}` | `Write` |
 | Indexer append | `q4e_idx_pool_{f16,f32}` (blocks completed in the chunk), `q4e_idx_tail_{f16,f32}` (new partial block) | `Qwen4ExpIndexerCache.Append` |
 | Block selection | `q4e_idx_score_*` then `q4e_qsa_select_*` (32-step bitwise k-th-largest search, ties to the lowest index, ascending output) | `Qwen4ExpQsa.SelectBlocks` |
-| Attention | `q4e_qsa_attention` (`q4e_qsa_attention_q8` on the opt-in Q8_0 cache, #2254): dense while the visible block count fits the budget, else selected blocks plus the partial tail; K/V read straight from the F16 (or Q8_0) cache | `Qwen4ExpQsa.BuildKeyList` + `AttendKeys` |
+| Attention | `q4e_qsa_attention` (`q4e_qsa_attention_q8` on the opt-in Q8_0 cache, #2254): dense while the visible block count fits the budget, else selected blocks plus the partial tail; K/V read straight from the F16 (or Q8_0) cache; on the F16 cache, 1-15 rows on head_dim 256 use the GQA-grouped `q4e_qsa_attention_gqa` + `q4e_qsa_merge` (#2239, `DOTLLM_CUDA_QSA_GQA=0` opts out; a Q8_0 cache always keeps the per-head Q8_0 gather) | `Qwen4ExpQsa.BuildKeyList` + `AttendKeys` |
 | n-gram (PLE) layer | host: the residual round-trips through `Qwen4ExpPleBranch.Apply` (bit-identical to the CPU host); the table stays in the host mapping and never enters device memory | `Qwen4ExpPleBranch` |
 | Q/gate split | `q4e_split_qgate` | the per-head copies of `Qwen4ExpQsaLayer.Forward` |
 

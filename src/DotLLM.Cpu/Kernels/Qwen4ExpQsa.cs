@@ -460,11 +460,71 @@ public static class Qwen4ExpQsa
     /// <param name="headDim">Head width.</param>
     /// <param name="scale">Softmax scale (<c>1/sqrt(headDim)</c>).</param>
     /// <param name="output">Destination <c>[numHeads, headDim]</c>.</param>
-    /// <param name="scores">Scratch <c>[keyIdx.Length]</c>.</param>
+    /// <param name="scores">Scratch <c>[keyIdx.Length * (numHeads / numKvHeads)]</c> for the KV-head-grouped loop (#2239); a shorter span, or one query head per KV head, runs <see cref="AttendKeysPerHead"/>.</param>
     [SkipLocalsInit]
     public static void AttendKeys(ReadOnlySpan<float> q, ReadOnlySpan<float> keys, ReadOnlySpan<float> values,
                                   ReadOnlySpan<int> keyIdx, int numHeads, int numKvHeads, int headDim, float scale,
                                   Span<float> output, Span<float> scores)
+    {
+        int group = numHeads / numKvHeads;
+        int n = keyIdx.Length;
+        if (group <= 1 || group > 64 || scores.Length < (long)group * n || !GroupedGather)
+        {
+            AttendKeysPerHead(q, keys, values, keyIdx, numHeads, numKvHeads, headDim, scale, output, scores);
+            return;
+        }
+        // KV-head-grouped loop (#2239, the CPU twin of the grouped GPU gather): every cached K / V row of a KV head is read once for all of its query heads
+        // instead of once per head. Each (head, key) dot product, each head's softmax and each head's value accumulation (ascending key order) are the same
+        // operations as in AttendKeysPerHead, so the result is bit-identical; only the loop nest changes.
+        int kvStride = numKvHeads * headDim;
+        Span<float> max = stackalloc float[group], sum = stackalloc float[group];
+        for (int kvh = 0; kvh < numKvHeads; kvh++)
+        {
+            int h0 = kvh * group;
+            max.Fill(float.NegativeInfinity);
+            for (int i = 0; i < n; i++)
+            {
+                ReadOnlySpan<float> kRow = keys.Slice(keyIdx[i] * kvStride + kvh * headDim, headDim);
+                for (int g = 0; g < group; g++)
+                {
+                    float s = TensorPrimitives.Dot(q.Slice((h0 + g) * headDim, headDim), kRow) * scale;
+                    scores[g * n + i] = s;
+                    if (s > max[g]) max[g] = s;
+                }
+            }
+            for (int g = 0; g < group; g++)
+            {
+                float sm = 0, mg = max[g];
+                Span<float> sg = scores.Slice(g * n, n);
+                for (int i = 0; i < n; i++)
+                {
+                    float e = MathF.Exp(sg[i] - mg);
+                    sg[i] = e;
+                    sm += e;
+                }
+                sum[g] = sm;
+                output.Slice((h0 + g) * headDim, headDim).Clear();
+            }
+            for (int i = 0; i < n; i++)
+            {
+                ReadOnlySpan<float> vRow = values.Slice(keyIdx[i] * kvStride + kvh * headDim, headDim);
+                for (int g = 0; g < group; g++)
+                {
+                    Span<float> o = output.Slice((h0 + g) * headDim, headDim);
+                    TensorPrimitives.MultiplyAdd(vRow, scores[g * n + i] / sum[g], o, o);
+                }
+            }
+        }
+    }
+
+    /// <summary>Whether <see cref="AttendKeys"/> uses the KV-head-grouped loop (default; <c>DOTLLM_QSA_GROUPED_GATHER=0</c> keeps the per-head loop, for A/B).</summary>
+    internal static bool GroupedGather { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_QSA_GROUPED_GATHER") != "0";
+
+    /// <summary>The per-head loop (the original form, and the reference the grouped loop is checked bit-for-bit against): scratch <c>[keyIdx.Length]</c>.</summary>
+    [SkipLocalsInit]
+    internal static void AttendKeysPerHead(ReadOnlySpan<float> q, ReadOnlySpan<float> keys, ReadOnlySpan<float> values,
+                                           ReadOnlySpan<int> keyIdx, int numHeads, int numKvHeads, int headDim, float scale,
+                                           Span<float> output, Span<float> scores)
     {
         int group = numHeads / numKvHeads;
         int kvStride = numKvHeads * headDim;
@@ -669,7 +729,7 @@ public sealed class Qwen4ExpQsaLayer
             int maxKeys = first + tokens;
             int[] keyIdx = ArrayPool<int>.Shared.Rent(maxKeys);
             int[] sel = ArrayPool<int>.Shared.Rent(_budgetBlocks);
-            float[] scores = ArrayPool<float>.Shared.Rent(maxKeys + 1);
+            float[] scores = ArrayPool<float>.Shared.Rent((maxKeys + 1) * Math.Max(1, nH / nKv));
             float[] blockScores = ArrayPool<float>.Shared.Rent(maxKeys / _blockSize + 1);
             float[]? gK = null, gV = null;      // quantised path: gathered + dequantised selected rows
             int[]? ramp = null;
@@ -811,7 +871,7 @@ public sealed class Qwen4ExpQsaLayer
             float scale = 1.0f / MathF.Sqrt(d);
             int maxKeys = first + tokens;
             int[] keyIdx = ArrayPool<int>.Shared.Rent(maxKeys);
-            float[] scores = ArrayPool<float>.Shared.Rent(maxKeys + 1);
+            float[] scores = ArrayPool<float>.Shared.Rent((maxKeys + 1) * Math.Max(1, nH / nKv));
             try
             {
                 for (int i = 0; i < maxKeys; i++) keyIdx[i] = i;
