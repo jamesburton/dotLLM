@@ -779,8 +779,18 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             KernelSupport.HostToComputeBarrier(cmd);
             trace?.Open(cmd, submit, openLabel);
         }
+        // #2239 P3/D3: the host PLE step may run on a worker while this thread records the layers after it (see PleOverlap). Every submission joins it first.
+        System.Threading.Tasks.Task? pleTask = null;
+        void JoinPle()
+        {
+            var t = pleTask;
+            if (t is null) return;
+            pleTask = null;
+            t.GetAwaiter().GetResult();   // rethrows a worker failure on the forward's thread
+        }
         void End()
         {
+            JoinPle();
             KernelSupport.ComputeToHostBarrier(cmd);
             trace?.Close(cmd);
             long tw = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -799,6 +809,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         {
             if (++halvesSinceSplit < halvesPerSubmit) return;
             halvesSinceSplit = 0;
+            JoinPle();
             openLabel = "half";
             if (PipelinedSplitDepth > 0)
             {
@@ -868,6 +879,43 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                 VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, _res, pg.ResidualOut, 0, 0, (ulong)((long)n * 4));
                 KernelSupport.TransferToHostBarrier(cmd);
                 End();
+                // #2239 P3/D3: overlap. The residual-dependent host step (download, apply, upload) is the only thing the next layers wait on, but
+                // the HOST work of recording those layers does not depend on its result. Run the step on a worker, record on this thread, and join
+                // before the next submission (End / SplitHalf / the mid-forward split): the GPU still sees the corrected residual, since the copy
+                // that reads ResidualIn only executes after that submit. The ids are copied (a span cannot cross threads). Off under tracing / stage profiling (their rows are written from this thread).
+                if (PleOverlap && trace is null && Trace is null && _tier is null && !_core.Q4StageProfiling)
+                {
+                    int[] idsArr = tokenIds.ToArray();
+                    var pleState = state.Ple!;
+                    pleTask = System.Threading.Tasks.Task.Run(() =>
+                    {
+                        float[] wR = System.Buffers.ArrayPool<float>.Shared.Rent(n);
+                        float[] wK = System.Buffers.ArrayPool<float>.Shared.Rent(emb);
+                        float[] wV = System.Buffers.ArrayPool<float>.Shared.Rent(vlen);
+                        try
+                        {
+                            long q0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                            _device.Download(pg.ResidualOut, wR.AsSpan(0, n));
+                            _device.Download(pg.KeyOut, wK.AsSpan(0, emb));
+                            _device.Download(pg.ValueOut, wV.AsSpan(0, vlen));
+                            _ple!.ApplyProjected(idsArr, pleState, wR.AsSpan(0, n), wK.AsSpan(0, emb), wV.AsSpan(0, vlen));
+                            _device.Upload(wR.AsSpan(0, n), pg.ResidualIn);
+                            System.Threading.Interlocked.Add(ref _fwdPleTicks, System.Diagnostics.Stopwatch.GetTimestamp() - q0);
+                        }
+                        finally
+                        {
+                            System.Buffers.ArrayPool<float>.Shared.Return(wR); System.Buffers.ArrayPool<float>.Shared.Return(wK);
+                            System.Buffers.ArrayPool<float>.Shared.Return(wV);
+                        }
+                    });
+                    PleOverlapped++;
+                    openLabel = "post-ple";
+                    Begin();
+                    VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, pg.ResidualIn, _res, 0, 0, (ulong)((long)n * 4));
+                    Barrier();
+                }
+                else
+                {
                 float[] hostR = System.Buffers.ArrayPool<float>.Shared.Rent(n);
                 float[] hostK = System.Buffers.ArrayPool<float>.Shared.Rent(emb);
                 float[] hostV = System.Buffers.ArrayPool<float>.Shared.Rent(vlen);
@@ -900,6 +948,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                 VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, pg.ResidualIn, _res, 0, 0, (ulong)((long)n * 4));
                 Barrier();
                 _core.Q4Stage("~ple");
+                }
             }
             else if (_ple is not null && il == _pleLayer)
             {
@@ -965,6 +1014,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             if (splitHalves) SplitHalf();
             if (il == splitAt)
             {
+                JoinPle();
                 trace?.Close(cmd);
                 submit.SplitSubmit(); cmd = submit.CommandBuffer; DecodeSplits++;
                 trace?.Submitted(submit);
@@ -1107,6 +1157,17 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// host step of #2248 the gather is ~3.5 ms). <c>DOTLLM_VK_Q4E_PLE_DEFER=1</c> at startup (or setting this) turns it on. Read once per forward, when the PLE step is planned (a change takes effect on the next forward).
     /// </summary>
     public static bool PleDeferGather { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_DEFER") == "1";
+
+    /// <summary>
+    /// #2239 P3/D3: run the residual-dependent host PLE step (download, apply, upload) on a worker while the forward thread records the layers after it,
+    /// joining before the next submission. The step is data-bound to the residual, so the GPU still waits for it; what moves off the critical path is the
+    /// host recording of the layers that follow (and the fence/Begin round trip of the old inline form). Bit-identical (same calls, same operands).
+    /// Default on; <c>DOTLLM_VK_Q4E_PLE_OVERLAP=0</c> at startup (or setting this) restores the inline step. Read at each PLE layer.
+    /// </summary>
+    public static bool PleOverlap { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_OVERLAP") != "0";
+
+    /// <summary>Test hook (#2239 P3/D3): forwards whose host PLE step ran overlapped with recording.</summary>
+    internal long PleOverlapped { get; private set; }
 
     /// <summary>Test hook (#2239 split-gap): forwards whose PLE gather + projections were deferred to the PLE layer.</summary>
     internal long PleDeferredGathers { get; private set; }
