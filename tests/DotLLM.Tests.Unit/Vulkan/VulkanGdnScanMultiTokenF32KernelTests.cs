@@ -168,8 +168,6 @@ public class VulkanGdnScanMultiTokenF32KernelTests
     [InlineData(GdnScanMultiTokenF32Kernel.Variant.RowSplit, 256)]
     [InlineData(GdnScanMultiTokenF32Kernel.Variant.Sg8, 12)]
     [InlineData(GdnScanMultiTokenF32Kernel.Variant.Sg8, 256)]
-    [InlineData(GdnScanMultiTokenF32Kernel.Variant.Sg4, 256)]
-    [InlineData(GdnScanMultiTokenF32Kernel.Variant.Sg16, 256)]
     public void RowSplit_StaysCloseToShippingKernel(GdnScanMultiTokenF32Kernel.Variant arm, int seqLen)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
@@ -214,8 +212,7 @@ public class VulkanGdnScanMultiTokenF32KernelTests
     [InlineData(GdnScanMultiTokenF32Kernel.Variant.LdsFused, 3)]
     [InlineData(GdnScanMultiTokenF32Kernel.Variant.Sg8, 0)]
     [InlineData(GdnScanMultiTokenF32Kernel.Variant.Sg8, 3)]
-    [InlineData(GdnScanMultiTokenF32Kernel.Variant.Sg4, 7)]
-    [InlineData(GdnScanMultiTokenF32Kernel.Variant.Sg16, 3)]
+    [InlineData(GdnScanMultiTokenF32Kernel.Variant.Sg8, 7)]
     public void ReadOnlyScan_ThenInPlaceCommit_MatchesTheWritingScan(GdnScanMultiTokenF32Kernel.Variant variant, int lastRow)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
@@ -286,11 +283,93 @@ public class VulkanGdnScanMultiTokenF32KernelTests
         AssertBitIdentical(eo, dO, "fallback output");
     }
 
-    /// <summary>Opt-in (<c>DOTLLM_GDN_SCAN_BENCH=1</c>): kernel-only time of the shipping RowSplit arm vs the subgroup-reduce arms, interleaved, at realistic prefill shapes.</summary>
+    /// <summary>Opt-in (<c>DOTLLM_GDN_SCAN_BENCH=1</c>): kernel-only time, LdsFused (default) vs RowSplit, interleaved, at realistic prefill shapes.</summary>
+    [SkippableTheory]
+    [InlineData(48, 16, 128)]
+    [InlineData(48, 16, 512)]
+    [InlineData(32, 16, 512)]
+    public void Bench_LdsFusedVsRowSplit(int nVHead, int nKHead, int seqLen)
+    {
+        Skip.IfNot(string.Equals(Environment.GetEnvironmentVariable("DOTLLM_GDN_SCAN_BENCH"), "1", StringComparison.Ordinal), "DOTLLM_GDN_SCAN_BENCH=1");
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        const int dState = 128;
+        var rng = new Random(9);
+        using var device = VulkanDevice.Create();
+        using var stateBuf = device.Allocate((long)nVHead * dState * dState * 4);
+        using var qBuf = device.Allocate((long)seqLen * nKHead * dState * 4);
+        using var kBuf = device.Allocate((long)seqLen * nKHead * dState * 4);
+        using var vBuf = device.Allocate((long)seqLen * nVHead * dState * 4);
+        using var gBuf = device.Allocate((long)seqLen * nVHead * 4);
+        using var betaBuf = device.Allocate((long)seqLen * nVHead * 4);
+        using var outBuf = device.Allocate((long)seqLen * nVHead * dState * 4);
+        device.Upload(RandomFloats(rng, nVHead * dState * dState, 0.1f).AsSpan(), stateBuf);
+        device.Upload(RandomFloats(rng, seqLen * nKHead * dState, 1f).AsSpan(), qBuf);
+        device.Upload(RandomFloats(rng, seqLen * nKHead * dState, 1f).AsSpan(), kBuf);
+        device.Upload(RandomFloats(rng, seqLen * nVHead * dState, 1f).AsSpan(), vBuf);
+        var gb = new float[seqLen * nVHead]; Array.Fill(gb, 0.9f);
+        device.Upload(gb.AsSpan(), gBuf); device.Upload(gb.AsSpan(), betaBuf);
+        using var kA = GdnScanMultiTokenF32Kernel.Create(device, spvDir, GdnScanMultiTokenF32Kernel.Variant.LdsFused);
+        using var kB = GdnScanMultiTokenF32Kernel.Create(device, spvDir, GdnScanMultiTokenF32Kernel.Variant.RowSplit);
+        double Time(GdnScanMultiTokenF32Kernel kern)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < 5; i++) kern.Launch(stateBuf, qBuf, kBuf, vBuf, gBuf, betaBuf, outBuf, seqLen, nVHead, nKHead, dState);
+            return sw.Elapsed.TotalMilliseconds / 5;
+        }
+        for (int i = 0; i < 2; i++) { Time(kA); Time(kB); }
+        double bestA = double.MaxValue, bestB = double.MaxValue;
+        for (int i = 0; i < 7; i++) { bestA = Math.Min(bestA, Time(kA)); bestB = Math.Min(bestB, Time(kB)); }
+        Console.WriteLine($"GDN scan nV={nVHead} nK={nKHead} seq={seqLen}: LdsFused {bestA:F3} ms, RowSplit {bestB:F3} ms, {bestA / bestB:F2}x");
+        System.Diagnostics.Debug.WriteLine("");
+    }
+
+    /// <summary>
+    /// #2239 P5: the model's kernel (env-selected default) hands launches of >= SgMinRows tokens to the subgroup-reduce arm and keeps shorter ones
+    /// (decode, MTP verify) on RowSplit: below the threshold it must equal RowSplit bit for bit, at/above it Sg8 bit for bit, and the two arms
+    /// must differ (so the routing is observable). Skipped when DOTLLM_VK_GDN_SCAN_VARIANT is set (explicit arm = no routing).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(GdnScanMultiTokenF32Kernel.SgMinRows - 1, GdnScanMultiTokenF32Kernel.Variant.RowSplit)]
+    [InlineData(GdnScanMultiTokenF32Kernel.SgMinRows, GdnScanMultiTokenF32Kernel.Variant.Sg8)]
+    [InlineData(300, GdnScanMultiTokenF32Kernel.Variant.Sg8)]
+    public void DefaultKernel_RoutesLongLaunchesToSubgroupArm(int seqLen, GdnScanMultiTokenF32Kernel.Variant expected)
+    {
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_VK_GDN_SCAN_VARIANT") is not null, "explicit arm selected");
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        Skip.IfNot(File.Exists(Path.Combine(spvDir, VariantSpv(GdnScanMultiTokenF32Kernel.Variant.Sg8))), "sg shader not compiled.");
+        const int nVHead = 32, nKHead = 16, dState = 128;
+        var rng = new Random(2239 + seqLen);
+        float[] state0 = RandomFloats(rng, nVHead * dState * dState, 0.1f);
+        float[] q = RandomFloats(rng, seqLen * nKHead * dState, 1.0f), k = RandomFloats(rng, seqLen * nKHead * dState, 1.0f);
+        float[] v = RandomFloats(rng, seqLen * nVHead * dState, 1.0f);
+        float[] g = new float[seqLen * nVHead], beta = new float[seqLen * nVHead];
+        for (int i = 0; i < g.Length; i++) { g[i] = 0.5f + 0.5f * (float)rng.NextDouble(); beta[i] = (float)rng.NextDouble(); }
+        using var device = VulkanDevice.Create();
+        var (rs, ro) = RunArm(device, spvDir, GdnScanMultiTokenF32Kernel.Variant.RowSplit, state0, q, k, v, g, beta, seqLen, nVHead, nKHead, dState);
+        var (ss, so) = RunArm(device, spvDir, GdnScanMultiTokenF32Kernel.Variant.Sg8, state0, q, k, v, g, beta, seqLen, nVHead, nKHead, dState);
+        Assert.False(ro.AsSpan().SequenceEqual(so), "RowSplit and Sg8 outputs are bit-identical: the routing would be unobservable");
+        using var def = GdnScanMultiTokenF32Kernel.Create(device, spvDir);
+        Assert.Equal(GdnScanMultiTokenF32Kernel.Variant.RowSplit, def.ActiveVariant);
+        using var stateBuf = device.Allocate((long)state0.Length * 4);
+        using var qBuf = device.Allocate((long)q.Length * 4); using var kBuf = device.Allocate((long)k.Length * 4);
+        using var vBuf = device.Allocate((long)v.Length * 4); using var gBuf = device.Allocate((long)g.Length * 4);
+        using var bBuf = device.Allocate((long)beta.Length * 4); using var oBuf = device.Allocate((long)ro.Length * 4);
+        device.Upload(state0.AsSpan(), stateBuf); device.Upload(q.AsSpan(), qBuf); device.Upload(k.AsSpan(), kBuf);
+        device.Upload(v.AsSpan(), vBuf); device.Upload(g.AsSpan(), gBuf); device.Upload(beta.AsSpan(), bBuf);
+        def.Launch(stateBuf, qBuf, kBuf, vBuf, gBuf, bBuf, oBuf, seqLen, nVHead, nKHead, dState);
+        float[] gotState = new float[state0.Length], gotOut = new float[ro.Length];
+        device.Download(stateBuf, gotState); device.Download(oBuf, gotOut);
+        bool sg = expected == GdnScanMultiTokenF32Kernel.Variant.Sg8;
+        AssertBitIdentical(sg ? so : ro, gotOut, "routed output");
+        AssertBitIdentical(sg ? ss : rs, gotState, "routed state");
+    }
+
+    /// <summary>Opt-in (<c>DOTLLM_GDN_SCAN_BENCH=1</c>): kernel-only time, RowSplit vs Sg8, interleaved, 30 back-to-back dispatches per submit.</summary>
     [SkippableTheory]
     [InlineData(32, 16, 512)]
     [InlineData(32, 16, 2048)]
     [InlineData(48, 16, 512)]
+    [InlineData(32, 16, 8)]
     [InlineData(32, 16, 1)]
     public void Bench_RowSplitVsSubgroup(int nVHead, int nKHead, int seqLen)
     {
@@ -312,12 +391,10 @@ public class VulkanGdnScanMultiTokenF32KernelTests
         device.Upload(RandomFloats(rng, seqLen * nVHead * dState, 1f).AsSpan(), vBuf);
         var gb = new float[seqLen * nVHead]; Array.Fill(gb, 0.9f);
         device.Upload(gb.AsSpan(), gBuf); device.Upload(gb.AsSpan(), betaBuf);
-        var arms = new[] { GdnScanMultiTokenF32Kernel.Variant.RowSplit, GdnScanMultiTokenF32Kernel.Variant.Sg8,
-                           GdnScanMultiTokenF32Kernel.Variant.Sg4, GdnScanMultiTokenF32Kernel.Variant.Sg16 };
+        var arms = new[] { GdnScanMultiTokenF32Kernel.Variant.RowSplit, GdnScanMultiTokenF32Kernel.Variant.Sg8 };
         var kernels = arms.Select(a => GdnScanMultiTokenF32Kernel.Create(device, spvDir, a)).ToArray();
         try
         {
-            // Layers run back to back in a real forward: 30 dispatches in one submit, wall time per dispatch.
             double Time(GdnScanMultiTokenF32Kernel kern)
             {
                 using var ctx = device.CreateSubmitContext();
@@ -353,9 +430,7 @@ public class VulkanGdnScanMultiTokenF32KernelTests
         GdnScanMultiTokenF32Kernel.Variant.Lds64 => "gdn_scan_multi_token_lds64_f32.spv",
         GdnScanMultiTokenF32Kernel.Variant.Lds64Fused => "gdn_scan_multi_token_lds64_fused_f32.spv",
         GdnScanMultiTokenF32Kernel.Variant.RowSplit => "gdn_scan_multi_token_rs_f32.spv",
-        GdnScanMultiTokenF32Kernel.Variant.Sg8 => "gdn_scan_multi_token_sg8_f32.spv",
-        GdnScanMultiTokenF32Kernel.Variant.Sg4 => "gdn_scan_multi_token_sg4_f32.spv",
-        GdnScanMultiTokenF32Kernel.Variant.Sg16 => "gdn_scan_multi_token_sg16_f32.spv",
+        GdnScanMultiTokenF32Kernel.Variant.Sg8 => "gdn_scan_multi_token_sg_f32.spv",
         _ => "gdn_scan_multi_token_f32.spv",
     };
 

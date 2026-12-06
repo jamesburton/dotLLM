@@ -13,11 +13,8 @@
 // State storage format is UNCHANGED (st[row * d_state + col], F32); accumulation F32. NOT bit-exact vs the sequential oracle (re-associated
 // sums). The butterfly leaves every lane of a column with the identical reduction result (addition is commutative bit-for-bit).
 // Requires d_state == 128. Dispatch: groupCount = (n_v_head, d_state / COLS, 1), local_size_x = 64, COLS = 64 / LPC.
-// -DSNAP builds the per-row-snapshot twin (#1220, binding 7, push-constant snap_rows instead of write_state); arithmetic identical.
 
-#ifndef LPC
 #define LPC 8
-#endif
 #define COLS (64 / LPC)
 #define RPL (128 / LPC)
 
@@ -30,9 +27,6 @@ layout(set = 0, binding = 3, std430) readonly  buffer BufV      { float v_buf[];
 layout(set = 0, binding = 4, std430) readonly  buffer BufG      { float g_buf[];  };
 layout(set = 0, binding = 5, std430) readonly  buffer BufBeta   { float beta_buf[]; };
 layout(set = 0, binding = 6, std430) writeonly buffer BufOut    { float out_buf[]; };
-#ifdef SNAP
-layout(set = 0, binding = 7, std430) writeonly buffer BufSnap   { float snap[];    };
-#endif
 
 layout(push_constant) uniform PushConstants {
     int n_v_head;
@@ -40,11 +34,7 @@ layout(push_constant) uniform PushConstants {
     int d_state;
     int v_heads_per_k_head;
     int seq_len;
-#ifdef SNAP
-    int snap_rows;     // tokens 0..snap_rows-1 write a snapshot; 0 = none
-#else
     int write_state;   // 0: emit the outputs, leave the state untouched (#1194 read-only speculative verify)
-#endif
 } pc;
 
 float lane_sum(float x) {
@@ -103,23 +93,11 @@ void main() {
             s[r] = updated;
             pa = fma(updated, qr[r], pa);
         }
-#ifdef SNAP
-        if (t < pc.snap_rows) {
-            uint snapBase = uint(t) * uint(pc.n_v_head) * dState * dState + stateBase;
-            for (uint r = 0u; r < uint(RPL); r++)
-                snap[snapBase + (r * uint(LPC) + lane) * dState + col] = s[r];
-        }
-#endif
         float acc = lane_sum(pa);
         if (lane == 0u)
             out_buf[uint(t) * vPerToken + vh * dState + col] = acc * invSqrtD;
     }
 
-#ifdef SNAP
-    bool wr = true;
-#else
-    bool wr = pc.write_state != 0;
-#endif
-    if (wr) for (uint r = 0u; r < uint(RPL); r++)
+    if (pc.write_state != 0) for (uint r = 0u; r < uint(RPL); r++)
         st[stateBase + (r * uint(LPC) + lane) * dState + col] = s[r];
 }

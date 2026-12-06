@@ -36,6 +36,8 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
     // RowSplit handles d_state == 128 only; any other head size is routed to this lazily-built LdsFused kernel.
     private string _spvDir = string.Empty;
     private GdnScanMultiTokenF32Kernel? _fallback;
+    private GdnScanMultiTokenF32Kernel? _sgTwin;
+    private bool _autoSg;
 
     private GdnScanMultiTokenF32Kernel(
         VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool, Variant variant)
@@ -115,22 +117,16 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
 
         /// <summary>
         /// Subgroup-reduce (#2239 P5, llama.cpp <c>gated_delta_net.comp</c> mapping): 8 lanes per state column, 16 state rows per lane in
-        /// registers, xor-shuffle reductions, no LDS and no workgroup barrier. d_state == 128 only.
+        /// registers, xor-shuffle reductions, no LDS and no workgroup barrier. NOT bit-exact (re-associated sums). d_state == 128 only.
+        /// Measured in-model (Qwen4-35B-A3B, gfx1151): kernel 0.69 -> 0.46 ms/layer at 512 rows, 2.80 -> 2.29 at 2048; neutral to slightly
+        /// slower below ~8 rows. So the default kernel (<see cref="RowSplit"/>) routes launches of <see cref="SgMinRows"/> or more tokens
+        /// here (<c>DOTLLM_VK_GDN_SCAN_VARIANT=rs</c> opts out); <c>sg</c> forces it for every length.
         /// </summary>
         Sg8,
-
-        /// <summary>Sg with 4 lanes per column (32 rows per lane).</summary>
-        Sg4,
-
-        /// <summary>Sg with 16 lanes per column (8 rows per lane).</summary>
-        Sg16,
     }
 
-    /// <summary>True for the subgroup-reduce arms.</summary>
-    internal static bool IsSg(Variant v) => v is Variant.Sg8 or Variant.Sg4 or Variant.Sg16;
-
-    /// <summary>Lanes per state column of a subgroup-reduce arm.</summary>
-    internal static int SgLanes(Variant v) => v switch { Variant.Sg4 => 4, Variant.Sg16 => 16, _ => 8 };
+    /// <summary>Token count from which the default (RowSplit) kernel hands a launch to the subgroup-reduce arm. Decode and MTP verify rows stay below it.</summary>
+    internal const int SgMinRows = 64;
 
     /// <summary>Lanes per workgroup, and therefore state columns per workgroup, in the LDS arms.</summary>
     private const int LdsColsPerGroup = 32;
@@ -148,7 +144,7 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
     /// state in registers or LDS (<see cref="Variant.RowSplit"/>, and <see cref="Variant.LdsFused"/>, its fallback for other head sizes).
     /// The global-state arms update the state in place and cannot run read-only.
     /// </summary>
-    public bool SupportsReadOnly => _variant is Variant.RowSplit or Variant.LdsFused || IsSg(_variant);
+    public bool SupportsReadOnly => _variant is Variant.RowSplit or Variant.LdsFused or Variant.Sg8;
 
     /// <summary>
     /// Raw <c>VkPipeline</c> handle — diagnostics only, so
@@ -165,9 +161,7 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
             "lds64" => Variant.Lds64,
             "lds64fused" => Variant.Lds64Fused,
             "rs" or "rowsplit" => Variant.RowSplit,
-            "sg" or "sg8" or "llama" => Variant.Sg8,
-            "sg4" => Variant.Sg4,
-            "sg16" => Variant.Sg16,
+            "sg" or "sg8" => Variant.Sg8,
             // Explicit opt-OUT now that LdsFused is the default (see the enum's doc comment).
             "base" or "baseline" => Variant.Baseline,
             "ldsfused" => Variant.LdsFused,
@@ -182,15 +176,20 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
         Variant.Lds64 => "gdn_scan_multi_token_lds64_f32.spv",
         Variant.Lds64Fused => "gdn_scan_multi_token_lds64_fused_f32.spv",
         Variant.RowSplit => "gdn_scan_multi_token_rs_f32.spv",
-        Variant.Sg8 => "gdn_scan_multi_token_sg8_f32.spv",
-        Variant.Sg4 => "gdn_scan_multi_token_sg4_f32.spv",
-        Variant.Sg16 => "gdn_scan_multi_token_sg16_f32.spv",
+        Variant.Sg8 => "gdn_scan_multi_token_sg_f32.spv",
         _ => "gdn_scan_multi_token_f32.spv",
     };
 
     /// <summary>Loads the selected variant's SPIR-V from <paramref name="spvDir"/>.</summary>
     public static GdnScanMultiTokenF32Kernel Create(VulkanDevice device, string spvDir)
-        => Create(device, spvDir, VariantFromEnv());
+    {
+        // Env path = the model's kernel: the default arm (RowSplit) routes long launches to the subgroup-reduce arm (#2239 P5).
+        var v = VariantFromEnv();
+        var k = Create(device, spvDir, v);
+        k._autoSg = Environment.GetEnvironmentVariable("DOTLLM_VK_GDN_SCAN_VARIANT") is null && v == Variant.RowSplit
+                    && File.Exists(Path.Combine(spvDir, SpvFor(Variant.Sg8)));
+        return k;
+    }
 
     /// <summary>Loads a specific #445 factorial arm — used by the A/B harness and the parity tests.</summary>
     /// <param name="device">Device to create the pipeline on.</param>
@@ -229,6 +228,7 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
     {
         _descriptorCache.Reset();
         _fallback?.InvalidateDescriptorCache();
+        _sgTwin?.InvalidateDescriptorCache();
     }
 
     /// <summary>Synchronous launch — wraps <see cref="Record"/>; used by unit tests.</summary>
@@ -256,6 +256,12 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
         VulkanDevice.Buffer g, VulkanDevice.Buffer beta, VulkanDevice.Buffer output,
         int seqLen, int nVHead, int nKHead, int dState, bool writeState = true)
     {
+        if (_autoSg && seqLen >= SgMinRows && dState == 128)
+        {
+            (_sgTwin ??= Create(_device, _spvDir, Variant.Sg8))
+                .Record(cmdBuf, state, q, k, v, g, beta, output, seqLen, nVHead, nKHead, dState, writeState);
+            return;
+        }
         if (!writeState && !SupportsReadOnly)
             throw new NotSupportedException($"GDN scan arm {_variant} updates the state in place and cannot run read-only.");
         if (seqLen <= 0) throw new ArgumentOutOfRangeException(nameof(seqLen));
@@ -266,7 +272,7 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
             throw new ArgumentException(
                 $"nVHead ({nVHead}) must be a multiple of nKHead ({nKHead}).");
 
-        if ((_variant == Variant.RowSplit || IsSg(_variant)) && dState != 128)
+        if ((_variant == Variant.RowSplit || _variant == Variant.Sg8) && dState != 128)
         {
             (_fallback ??= Create(_device, _spvDir, Variant.LdsFused))
                 .Record(cmdBuf, state, q, k, v, g, beta, output, seqLen, nVHead, nKHead, dState, writeState);
@@ -310,8 +316,6 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
             Variant.Lds64 or Variant.Lds64Fused => LdsColsPerGroupWave64,
             Variant.RowSplit => 16,
             Variant.Sg8 => 8,
-            Variant.Sg4 => 16,
-            Variant.Sg16 => 4,
             _ => 0,
         };
         uint groupsY = cols == 0 ? 1u : (uint)((dState + cols - 1) / cols);
@@ -324,6 +328,7 @@ public sealed class GdnScanMultiTokenF32Kernel : IDisposable
         if (_disposed) return;
         _disposed = true;
         _fallback?.Dispose();
+        _sgTwin?.Dispose();
         if (_descriptorPool != 0)
             VulkanApi.vkDestroyDescriptorPool(_device.Handle, _descriptorPool, 0);
         _pipeline.Dispose();
