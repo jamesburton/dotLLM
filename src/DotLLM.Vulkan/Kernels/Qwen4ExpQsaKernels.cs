@@ -126,6 +126,87 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
         };
     }
 
+    private int _ixRowsPerWg = 1;
+
+    /// <summary>
+    /// #2239 decode depth: at one row the BF16 indexer k / q projections run as one dispatch of <c>qsa_bf16_gemv2_f32</c> (subgroup per row,
+    /// 16-byte loads) instead of two generic BF16 GEMVs. <c>DOTLLM_VK_QSA_IXGEMV2=0</c> restores the generic path.
+    /// </summary>
+    public static bool IndexerGemv2 { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_QSA_IXGEMV2") != "0";
+
+    /// <summary>Dispatches of the fused indexer projection (test hook).</summary>
+    public long IndexerGemv2Dispatches { get; private set; }
+
+    /// <summary>True when <see cref="RecordIndexerProjections"/> serves BF16 weights of this width.</summary>
+    public bool IndexerGemv2Supported(int inputDim) => IndexerGemv2 && (inputDim & 7) == 0 && Opt("qsa_bf16_gemv2_f32") is not null;
+
+    /// <summary>
+    /// One-row BF16 projections <c>yk = Wk x</c> (<paramref name="mk"/> rows) and, when <paramref name="wq"/> is given, <c>yq = Wq x</c>
+    /// (<paramref name="mq"/> rows), both over row 0 of <paramref name="x"/>, in one dispatch.
+    /// </summary>
+    public void RecordIndexerProjections(nint cmd, VulkanDevice.Buffer wk, VulkanDevice.Buffer x, VulkanDevice.Buffer yk, int mk,
+        VulkanDevice.Buffer? wq, VulkanDevice.Buffer? yq, int mq, int inputDim)
+    {
+        var st = Opt("qsa_bf16_gemv2_f32") ?? throw new InvalidOperationException("qsa_bf16_gemv2_f32.spv is not available.");
+        if ((inputDim & 7) != 0) throw new ArgumentOutOfRangeException(nameof(inputDim), "the fused indexer GEMV needs K % 8 == 0.");
+        int mb = wq is null ? 0 : mq;
+        Span<byte> pc = stackalloc byte[12];
+        U(pc, 0, (uint)mk); U(pc, 1, (uint)mb); U(pc, 2, (uint)inputDim);
+        IndexerGemv2Dispatches++;
+        st.Dispatch(cmd, [wk.Handle, (wq ?? wk).Handle, x.Handle, yk.Handle, (yq ?? yk).Handle], pc,
+            (uint)((mk + mb + _ixRowsPerWg - 1) / _ixRowsPerWg), 1);
+    }
+
+    /// <summary>
+    /// #2239 decode depth: block scoring with 32-block tiles and the pooled key loaded once per lane for all heads (<c>qsa_score_f32_v2</c>).
+    /// <c>DOTLLM_VK_QSA_SCORE_V2=0</c> restores v1.
+    /// </summary>
+    public static bool ScoreV2 { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_QSA_SCORE_V2") != "0";
+
+    /// <summary>Blocks per workgroup of <c>qsa_score_f32_v2</c> (must match its TILE_BLOCKS).</summary>
+    public const int ScoreV2TileBlocks = 32;
+
+    /// <summary>
+    /// #2239 decode depth: the top-k select with its bin search and output prefix as workgroup prefix sums (<c>qsa_select_f32_v2</c>) instead of
+    /// thread-0 loops. Same algorithm and integer sums, so the selected set is bit-identical. <c>DOTLLM_VK_QSA_SELECT_V2=0</c> restores v1.
+    /// </summary>
+    public static bool SelectV2 { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_QSA_SELECT_V2") != "0";
+
+    /// <summary>
+    /// #2239 decode depth: decode / verify rows (fewer than <see cref="CoopmatMinQueries"/>) over an F16 cache read every listed K / V row once per
+    /// KV head (<c>qsa_attention_gqa_f16kv</c>) instead of once per query head. <c>DOTLLM_VK_QSA_GQA=0</c> restores the per-head gather.
+    /// </summary>
+    public static bool GqaGather { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_QSA_GQA") != "0";
+
+    /// <summary>Largest KV split count of the grouped gather (sizes the partial scratch).</summary>
+    public const int GqaMaxSplits = 64;
+
+    /// <summary>Workgroups the grouped gather aims for per sub-chunk (splits = target / (queries x KV heads), clamped to 1..<see cref="GqaMaxSplits"/>).</summary>
+    public static int GqaTargetWorkgroups { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_QSA_GQA_TARGET_WG"), out int gw) && gw > 0 ? gw : 128;
+
+    /// <summary>Dispatches of the grouped gather (test hook).</summary>
+    public long GqaAttentionDispatches { get; private set; }
+
+    /// <summary>True when <see cref="RecordAttention"/> takes the grouped gather for this shape.</summary>
+    public bool UsesGqaGather(VulkanKvStorage kvStorage, int qCount, int numHeads, int numKvHeads, int headDim)
+        => GqaGather && kvStorage == VulkanKvStorage.F16 && headDim == 256 && Opt("qsa_attention_gqa_f16kv") is not null
+           && numKvHeads > 0 && numHeads % numKvHeads == 0 && numHeads / numKvHeads <= 8
+           && qCount < CoopmatMinQueries;   // decode / verify rows only (tested to 15); larger sub-chunks keep the coopmat or per-head gather
+
+    /// <summary>Fewest keys a split of the grouped gather gets (one 64-key tile): more splits only add merge work.</summary>
+    public static int GqaMinKeysPerSplit { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_QSA_GQA_MIN_KEYS"), out int mk) && mk > 0 ? mk : 64;
+
+    /// <summary>
+    /// KV splits of the grouped gather for a sub-chunk of <paramref name="qCount"/> queries whose longest key list is <paramref name="maxKeys"/>:
+    /// target / (queries x KV heads) workgroups, at least <see cref="GqaMinKeysPerSplit"/> keys per split, clamped to 1..<see cref="GqaMaxSplits"/>.
+    /// </summary>
+    public static int GqaSplitsFor(int qCount, int numKvHeads, int maxKeys = int.MaxValue)
+    {
+        int byWg = (GqaTargetWorkgroups + qCount * numKvHeads - 1) / (qCount * numKvHeads);
+        int byKeys = (int)Math.Min(int.MaxValue, ((long)maxKeys + GqaMinKeysPerSplit - 1) / GqaMinKeysPerSplit);
+        return Math.Clamp(Math.Min(byWg, byKeys), 1, GqaMaxSplits);
+    }
+
     /// <summary>True when the Q8_0 K/V gather kernels and the Q8_0 convert kernel were all found (#2254).</summary>
     public bool Q8Supported => Opt("qsa_attention_q8kv") is not null && Opt("convert_f32_to_q8_0_kv_range") is not null;
 
@@ -160,6 +241,7 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
     public static Qwen4ExpQsaKernels Create(VulkanDevice device, string spvDir)
     {
         var made = new List<Stage>();
+        int ixRowsPerWg = 1;
         try
         {
             Stage Make(string n, int b, int pc) { var s = new Stage(device, spvDir, n, b, pc); made.Add(s); return s; }
@@ -180,6 +262,12 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
             var opt = new Dictionary<string, Stage>();
             void MakeOpt(string n, int b, int pc) { if (File.Exists(Path.Combine(spvDir, n + ".spv"))) opt[n] = Make(n, b, pc); }
             MakeOpt("qsa_attention_q8kv", 6, AttnPcBytes);
+            MakeOpt("qsa_select_f32_v2", 2, SelectPcBytes);
+            MakeOpt("qsa_score_f32_v2", 3, ScorePcBytes);
+            MakeOpt("qsa_bf16_gemv2_f32", 5, 3 * 4);
+            ixRowsPerWg = Math.Max(1, 256 / Math.Max(1, (int)device.SubgroupSize));
+            // The grouped gather bakes 32 lanes per key into a 64-lane subgroup (two key slots per wave).
+            if (device.SubgroupSize == 64) MakeOpt("qsa_attention_gqa_f16kv", 6, AttnPcBytes);
             MakeOpt("convert_f32_to_q8_0_kv_range", 2, Q8ConvertPcBytes);
             if (VulkanFlashAttentionCoopmatKernel.SupportsDevice(device))
             {
@@ -189,7 +277,7 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
                     foreach (var n in DenseFlashShaders)
                         MakeOpt(n, 4, DensePcBytes);
             }
-            return new Qwen4ExpQsaKernels(pool, score, select, attn, merge, attn16, pool16, convert, attnCm, opt);
+            return new Qwen4ExpQsaKernels(pool, score, select, attn, merge, attn16, pool16, convert, attnCm, opt) { _ixRowsPerWg = ixRowsPerWg };
         }
         catch { foreach (var s in made) s.Dispose(); throw; }
     }
@@ -230,7 +318,10 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
         Span<byte> pc = stackalloc byte[ScorePcBytes];
         U(pc, 0, (uint)qBase); U(pc, 1, (uint)qCount); U(pc, 2, (uint)firstPos); U(pc, 3, (uint)heads); U(pc, 4, (uint)dim);
         U(pc, 5, (uint)blockSize); U(pc, 6, (uint)budgetBlocks); U(pc, 7, (uint)nbCap); F(pc, 8, 1.0f / MathF.Sqrt(dim));
-        _score.Dispatch(cmd, [iq.Handle, pooled.Handle, scores.Handle], pc, (uint)((maxBlocks + ScoreTileBlocks - 1) / ScoreTileBlocks), (uint)qCount);
+        if (ScoreV2 && dim <= 256 && Opt("qsa_score_f32_v2") is { } v2)
+            v2.Dispatch(cmd, [iq.Handle, pooled.Handle, scores.Handle], pc, (uint)((maxBlocks + ScoreV2TileBlocks - 1) / ScoreV2TileBlocks), (uint)qCount);
+        else
+            _score.Dispatch(cmd, [iq.Handle, pooled.Handle, scores.Handle], pc, (uint)((maxBlocks + ScoreTileBlocks - 1) / ScoreTileBlocks), (uint)qCount);
     }
 
     /// <summary>Selects the top <paramref name="budgetBlocks"/> blocks per scored query into <paramref name="sel"/> <c>[qCount, budgetBlocks]</c> (ascending ids).</summary>
@@ -240,7 +331,7 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
         Span<byte> pc = stackalloc byte[SelectPcBytes];
         U(pc, 0, (uint)qBase); U(pc, 1, (uint)qCount); U(pc, 2, (uint)firstPos); U(pc, 3, (uint)blockSize);
         U(pc, 4, (uint)budgetBlocks); U(pc, 5, (uint)nbCap);
-        _select.Dispatch(cmd, [scores.Handle, sel.Handle], pc, (uint)qCount, 1);
+        (SelectV2 && Opt("qsa_select_f32_v2") is { } v2 ? v2 : _select).Dispatch(cmd, [scores.Handle, sel.Handle], pc, (uint)qCount, 1);
     }
 
     /// <summary>
@@ -265,7 +356,13 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
         U(pc, 9, (uint)budgetBlocks); F(pc, 10, 1.0f / MathF.Sqrt(headDim));
         if (kvF16) F16AttentionDispatches++;
         Stage? cm = kvF16 ? _attnCm : kvQ8 ? Opt("qsa_attention_cm_q8kv") : null;
-        if (cm is not null && CoopmatGather && headDim == 256 && qCount >= CoopmatMinQueries
+        if (UsesGqaGather(kvStorage, qCount, numHeads, numKvHeads, headDim))
+        {
+            if (numSplits > GqaMaxSplits) throw new ArgumentOutOfRangeException(nameof(numSplits));
+            GqaAttentionDispatches++;
+            Opt("qsa_attention_gqa_f16kv")!.Dispatch(cmd, [q.Handle, k.Handle, v.Handle, sel.Handle, partOut.Handle, partMs.Handle], pc, (uint)(numKvHeads * numSplits), (uint)qCount);
+        }
+        else if (cm is not null && CoopmatGather && headDim == 256 && qCount >= CoopmatMinQueries
             && numKvHeads > 0 && numHeads % numKvHeads == 0 && numHeads / numKvHeads <= 16)
         {
             CoopmatAttentionDispatches++;

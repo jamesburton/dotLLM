@@ -70,7 +70,7 @@ public sealed class Qwen4Exp35BRealModelTests
     /// Streams the oracle chunks through <paramref name="forward"/> (token ids, first position -> logits of every row) in <paramref name="sub"/>-token calls and scores
     /// the second half of every chunk; nothing larger than one sub-chunk of logits is held.
     /// </summary>
-    internal static KlScore Score(Func<int[], int, float[]> forward, int vocab, string file, int maxChunks, int sub)
+    internal static KlScore Score(Func<int[], int, float[]> forward, int vocab, string file, int maxChunks, int sub, int prefillSub = 0)
     {
         var r = Inkling2RealModelTests.LoadKlRef(Path.Combine(OracleDir, file))!;
         int first = r.NCtx / 2;
@@ -79,9 +79,10 @@ public sealed class Qwen4Exp35BRealModelTests
         for (int chunk = 0; chunk < Math.Min(r.NChunk, maxChunks); chunk++)
         {
             var ids = r.Tokens.AsSpan(chunk * r.NCtx, r.NCtx).ToArray();
-            for (int at = 0; at < r.NCtx; at += sub)
+            for (int at = 0, len; at < r.NCtx; at += len)
             {
-                int len = Math.Min(sub, r.NCtx - at);
+                // prefillSub > 0: the unscored first half runs in prefillSub-row forwards, the scored half in sub-row forwards (decode / verify rows deep in a context).
+                len = prefillSub > 0 && at < first ? Math.Min(prefillSub, first - at) : Math.Min(sub, r.NCtx - at);
                 float[] rows = forward(ids.AsSpan(at, len).ToArray(), at);   // every sub-chunk runs: positions before the scored half still advance the state
                 for (int j = 0; j < len; j++)
                 {
@@ -288,6 +289,58 @@ public sealed class Qwen4Exp35BRealModelTests
             Assert.True(tgOff.Top1 > 0.9, $"token grouping off: top-1 {tgOff.Top1:P1} too low");
         }
         finally { VulkanQwen3MoeHybridTransformerModel.KQuantV2 = true; VulkanQwen3MoeHybridTransformerModel.TokenGroupedEnabled = true; VulkanQwen3MoeHybridTransformerModel.TokenGroupedDownF32In = false; }
+    }
+
+    /// <summary>
+    /// #2239 decode depth: decode (1 row) and MTP-verify (5 rows) forwards DEEP in a context, where the QSA indexer selects: the 8K oracle chunk's first half
+    /// is prefilled in 512-row forwards, then every position of the scored half (4096..8190) runs in <paramref name="rows"/>-row forwards. These rows take the
+    /// grouped decode gather, score v2, select v2 and (1 row) the fused indexer projection; the other gates never reach them (c256 stays below the dense
+    /// limit, the 8K gates run 128 / 512-row forwards). Control: the pre-#2239 decode kernels (per-head gather, v1 score / select, generic projections).
+    /// </summary>
+    [SkippableTheory]
+    [Trait("Category", "GPU")]
+    [InlineData(1)]
+    [InlineData(5)]
+    public void Vulkan_Kl_SparseDecodeAndVerifyRows_OnThe8KChunk_VsLlamaCppCpu(int rows)
+    {
+        SkipUnlessReady("wiki-c8192.kld", gpu: true);
+        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
+        using var ggufFile = GgufFile.Open(FindGguf()!);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        using var device = VulkanDevice.Create();
+        using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
+        Assert.True(vk.TrySetAllRowLogitsLimit(512), "all-row logits of a 512-row sub-chunk");
+        static void Kernels(bool on)
+        {
+            DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.GqaGather = on; DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.ScoreV2 = on;
+            DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.SelectV2 = on; DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.IndexerGemv2 = on;
+        }
+        KlScore Run(bool on)
+        {
+            Kernels(on);
+            return Score((ids, at) =>
+            {
+                if (at == 0) vk.ResetSequenceState();
+                using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
+                return Rows(t, ids.Length, cfg.VocabSize);
+            }, cfg.VocabSize, "wiki-c8192.kld", 1, rows, prefillSub: 512);
+        }
+        try
+        {
+            var k = vk.Qsa.QsaKernels;
+            long gqa0 = k.GqaAttentionDispatches, ix0 = k.IndexerGemv2Dispatches, sparse0 = vk.Qsa.SparseLayerRecordings;
+            var on = Run(true);
+            Assert.True(k.GqaAttentionDispatches > gqa0, "the grouped decode gather never ran");
+            if (rows == 1) Assert.True(k.IndexerGemv2Dispatches > ix0, "the fused indexer projection never ran");
+            Assert.True(vk.Qsa.SparseLayerRecordings > sparse0, "no forward reached the sparse regime");
+            long gqa1 = k.GqaAttentionDispatches;
+            var off = Run(false);
+            Assert.Equal(gqa1, k.GqaAttentionDispatches);
+            _output.WriteLine($"rows={rows} deep (4096..8190): #2239 kernels mean KL {on.MeanKl:E3} max {on.MaxKl:F3} top-1 {on.Top1:P1} | pre-#2239 control {off.MeanKl:E3} max {off.MaxKl:F3} top-1 {off.Top1:P1} over {on.N} positions (gate {VulkanGateFactor * NoiseFloorKl:E3})");
+            Assert.True(on.MeanKl < VulkanGateFactor * NoiseFloorKl, $"mean KL {on.MeanKl:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
+            Assert.True(on.Top1 > 0.9, $"top-1 {on.Top1:P1} too low");
+        }
+        finally { Kernels(true); }
     }
 
     /// <summary>

@@ -1,0 +1,43 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// #2239 decode depth: the QSA indexer projections at one row (k_proj [Ma, K] -> ya and, on sparse forwards, q_proj [Mb, K] -> yb) in ONE
+// dispatch. BF16 weights, F32 activations and accumulation. One subgroup per output row, each lane reading 8 weights (16 bytes) per
+// step, finished by subgroupAdd. The generic BF16 GEMV (matmul_bf16_gemv_f32.comp) reads 4 bytes per lane and reduces through 7 LDS
+// barriers per row, which made the 512-row indexer q projection cost ~29 us per layer at decode (72 GB/s).
+// Bounds (host-gated): K a multiple of 8, each row 16-byte aligned (K * 2 bytes).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufWa { uvec4 wa[]; };   // [Ma, K] BF16, 8 per element
+layout(set = 0, binding = 1, std430) readonly  buffer BufWb { uvec4 wb[]; };   // [Mb, K] BF16
+layout(set = 0, binding = 2, std430) readonly  buffer BufX  { vec4  x4[]; };   // [K]
+layout(set = 0, binding = 3, std430) writeonly buffer BufYa { float ya[]; };   // [Ma]
+layout(set = 0, binding = 4, std430) writeonly buffer BufYb { float yb[]; };   // [Mb]
+
+layout(push_constant) uniform PushConstants {
+    uint Ma;
+    uint Mb;   // 0 = k projection only
+    uint K;
+} pc;
+
+float lo(uint w) { return uintBitsToFloat(w << 16); }
+float hi(uint w) { return uintBitsToFloat(w & 0xFFFF0000u); }
+
+void main() {
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= pc.Ma + pc.Mb) return;
+    bool isA = row < pc.Ma;
+    uint r = isA ? row : row - pc.Ma;
+    uint k8 = pc.K >> 3u;
+    uint base = r * k8;
+    float acc = 0.0;
+    for (uint i = gl_SubgroupInvocationID; i < k8; i += gl_SubgroupSize) {
+        uvec4 w = isA ? wa[base + i] : wb[base + i];
+        vec4 xa = x4[2u * i], xb = x4[2u * i + 1u];
+        acc += lo(w.x) * xa.x + hi(w.x) * xa.y + lo(w.y) * xa.z + hi(w.y) * xa.w
+             + lo(w.z) * xb.x + hi(w.z) * xb.y + lo(w.w) * xb.z + hi(w.w) * xb.w;
+    }
+    float s = subgroupAdd(acc);
+    if (subgroupElect()) { if (isA) ya[r] = s; else yb[r] = s; }
+}

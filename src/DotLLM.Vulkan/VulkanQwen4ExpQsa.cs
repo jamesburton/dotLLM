@@ -227,6 +227,8 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
         }
         long partRows = 1;
         for (int n = 1; n <= qc; n++) partRows = Math.Max(partRows, (long)n * MaxSplitsFor(n));
+        // The grouped decode gather (#2239) serves fewer than CoopmatMinQueries rows with up to GqaMaxSplits splits.
+        partRows = Math.Max(partRows, (long)Math.Min(qc, Qwen4ExpQsaKernels.CoopmatMinQueries - 1) * Qwen4ExpQsaKernels.GqaMaxSplits);
         partRows *= _attnHeads;
         if (_partOut is null || partRows > _partFloats)
         {
@@ -238,6 +240,13 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
         }
         if (changed) _k.InvalidateDescriptorCache();
         _qc = qc;
+    }
+
+    /// <summary>Length of the virtual key list of the query at absolute position <paramref name="pos"/> (selected or all blocks, plus the tail).</summary>
+    private int MaxKeysFor(int pos)
+    {
+        int nb = (pos + 1) / _blockSize;
+        return Math.Min(nb, _budgetBlocks) * _blockSize + (pos + 1 - nb * _blockSize);
     }
 
     private int MaxSplitsFor(int queries) => Math.Clamp((256 + queries * _attnHeads - 1) / (queries * _attnHeads), 1, 16);
@@ -270,9 +279,14 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
 
         // Raw key of every row -> the position-indexed store; the (cheap) key projection runs on every forward so history exists
         // when a later forward crosses the dense limit.
-        _core.Q4RecordMatmul(cmd, w.KProj, w.KQt, st.NormOutput, _ik!, outputDim: _dim, inputDim: _hidden, seqLen: seqLen);
-        if (sparse)
-            _core.Q4RecordMatmul(cmd, w.QProj, w.QQt, st.NormOutput, _iq!, outputDim: _heads * _dim, inputDim: _hidden, seqLen: seqLen);
+        if (seqLen == 1 && w.KQt == QuantizationType.BF16 && (!sparse || w.QQt == QuantizationType.BF16) && _k.IndexerGemv2Supported(_hidden))
+            _k.RecordIndexerProjections(cmd, w.KProj, st.NormOutput, _ik!, _dim, sparse ? w.QProj : null, sparse ? _iq! : null, _heads * _dim, _hidden);   // #2239
+        else
+        {
+            _core.Q4RecordMatmul(cmd, w.KProj, w.KQt, st.NormOutput, _ik!, outputDim: _dim, inputDim: _hidden, seqLen: seqLen);
+            if (sparse)
+                _core.Q4RecordMatmul(cmd, w.QProj, w.QQt, st.NormOutput, _iq!, outputDim: _heads * _dim, inputDim: _hidden, seqLen: seqLen);
+        }
         KernelSupport.ComputeTransferFullBarrier(cmd);
         if (ist.RawF16)
             _k.RecordF32ToF16(cmd, _ik!, ist.Raw[ord], (long)first * _dim, (long)seqLen * _dim);
@@ -329,7 +343,9 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
                 KernelSupport.ComputeToComputeBarrier(cmd);
                 _core.Q4Stage("ar_ix_select");
             }
-            int splits = SplitsFor(n);
+            int splits = _k.UsesGqaGather(kvStorage, n, _attnHeads, _kvHeads, _headDim)
+                ? (SplitsOverride > 0 ? Math.Min(SplitsOverride, Qwen4ExpQsaKernels.GqaMaxSplits) : Qwen4ExpQsaKernels.GqaSplitsFor(n, _kvHeads, MaxKeysFor(first + q0 + n - 1)))
+                : SplitsFor(n);
             _k.RecordAttention(cmd, st.Q, kSrc, vSrc, _sel!, _partOut!, _partMs!, st.AttnOutput, q0, n, first, _attnHeads, _kvHeads,
                 _headDim, _blockSize, _budgetBlocks, splits, kvStorage, _core.Q4StageProfiling ? _core.Q4Stage : null);
             KernelSupport.ComputeToComputeBarrier(cmd);
