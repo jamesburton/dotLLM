@@ -604,6 +604,54 @@ KL vs the llama.cpp CPU oracle (gate 0.0389 = 1.8 x the 0.0216 noise floor), all
 the table. Every arm is inside the gate and inside the band of the tiling control. Q8_0 is KL-equivalent and 44 % smaller but measured 0.5-2 % slower in
 decode (gather reads with per-element dequant) and ~0.5 % slower in prefill, so F16 stays the default; use `q8_0` for long contexts.
 
+### Decode deep in a context (#2239 decode depth)
+
+At depth 512 a decoded token's QSA work is the gather attention over ~512 keys. Past the dense limit, three more stages run on every QSA layer: indexer scoring, top-k select and the indexer q projection. The attention also reads the full 2051-key budget. Stage profile (GPU timestamps, ms per token summed over the 10 QSA layers, Qwen4-35B UD-Q4_K_M, Strix Halo):
+
+| stage | depth 512 | depth 8K before | depth 8K after | depth 16K after | what changed |
+|---|---:|---:|---:|---:|---|
+| gather attention (partial + merge) | 0.27 | 0.86 | 0.43 | 0.46 | `qsa_attention_gqa_f16kv`: one workgroup per (KV head, split) reads each listed K/V row once for all 8 query heads (was once per query head, 8 x 4 MiB per layer). Splits = min(128 / (rows x KV heads), keys / 64), at most 64. The merge (`qsa_merge_f32`) computes the split weights once in LDS. |
+| score | - | 0.37 | 0.12 | 0.17 | `qsa_score_f32_v2`: 32-block tiles instead of 128 (a decode query at 8K had 16 workgroups), and the pooled key is loaded once per lane for all heads. Bit-identical scores. |
+| select | - | 0.34 | 0.08 | 0.12 | `qsa_select_f32_v2`: the bin search and the output prefix are workgroup prefix sums instead of thread-0 loops. Integer sums, so the selected set is identical. |
+| indexer projection + raw-key copy | 0.10 | 0.39 | 0.34 | - | at one row, `qsa_bf16_gemv2_f32` computes the BF16 k and q projections in one dispatch (a subgroup per row, 16-byte loads) |
+
+The grouped gather serves decode and verify rows (fewer than `CoopmatMinQueries` = 16) over an F16 cache. Rows of 16 or more keep the coopmat gather, and Q8_0 keeps the per-head gather.
+
+Switches, read at startup and settable at runtime (all default on; `=0` restores the previous kernel):
+- `DOTLLM_VK_QSA_GQA` (`DOTLLM_VK_QSA_GQA_TARGET_WG`, `DOTLLM_VK_QSA_GQA_MIN_KEYS`)
+- `DOTLLM_VK_QSA_SCORE_V2`
+- `DOTLLM_VK_QSA_SELECT_V2`
+- `DOTLLM_VK_QSA_IXGEMV2`
+
+**Wall time.** These are in-process interleaved 1-row decode steps (probe `decab`: one prefill, then 96 steps with the arms in A B B A order). All four switches together against all off, median ms per token:
+
+| depth | before | after | ratio |
+|---|---:|---:|---:|
+| 512 | 22.01 | 21.96 | 0.997 |
+| 4K | 23.14 | 22.34 | 0.965 |
+| 8K | 23.54 | 22.86 | 0.971 |
+| 16K | 23.84 | 22.70 | 0.952 |
+
+The fused indexer projection measured 0.993 at 8K on top of these.
+
+Same window, llama.cpp `c3e91d61` tg32 at depth 512 / 4K / 8K / 16K: 44.9 / 42.1 / 42.1 / 41.3 tok/s. Its QSA ops per token at depth 8K (perf logger):
+
+| op | ms per token |
+|---|---:|
+| `FLASH_ATTN_EXT` (over all 8448 cells with the selection mask) | 0.55 |
+| `LIGHTNING_INDEXER` | 0.10 |
+| `TOP_K` + `TOP_K_MASK` | 0.30 |
+| BF16 indexer projections | 0.34 |
+
+Correctness:
+- **Kernel tests** (`VulkanQwen4ExpQsaDecodeDepthTests`):
+  - grouped gather vs per-head gather: worst relL2 per (row, head) is 3.8e-7 against a 2e-5 bound;
+  - select v2 == v1 == oracle (exact set, ties included);
+  - score v2 bit-identical to v1;
+  - fused projection vs a double reference: 1e-8.
+- **Mutants**, all killed: tie rule flipped to the higher index, wave key-slot reduction dropped, key list one past the query, merge dropping the last split, score lane slice dropped, projection term dropped.
+- **KL vs llama.cpp CPU** (gate 0.0389): the new deep-context gate `Vulkan_Kl_SparseDecodeAndVerifyRows_OnThe8KChunk_VsLlamaCppCpu` decodes the 8K chunk's scored half one row (5 rows) at a time. It scored 0.0176 (0.0179), against 0.0173 (0.0176) for the old kernels.
+
 ### Lazy growth and F16 K/V (issue #898, lifts the ~16K ceiling)
 
 * **Lazy growth (default on, `DOTLLM_VK_QWEN4EXP_KV_LAZY=0` restores eager).** A sequence's K/V cache (`VulkanNemotronHKvCache`, `lazy: true`) and indexer state
