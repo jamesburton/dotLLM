@@ -50,6 +50,35 @@ public sealed class VulkanMoeTokenGroupedMmvqTests
     public void GroupsLargerThanTokensPerPass_TakeExtraPasses(MoeTokenGroupedQuant q, int tokens, int tokensPerPass)
         => Run(q, tokens, Routing.AllSame, 512, 2048, perToken: true, wave64: false, tokensPerPass);
 
+    /// <summary>
+    /// #2239 D5: the vectorised-read Q5_K shader (<c>moe_indexed_matmul_q5_k_mmvq_tg_v.comp</c>) is BIT-identical to the scalar-read one (same integer dots, same float
+    /// expressions), on the gate/up shape (per-token activation) and the down shape, including the multi-pass group.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(3, Routing.Shared, 512, 2048, true, 3)]
+    [InlineData(2, Routing.Disjoint, 512, 2048, true, 2)]
+    [InlineData(5, Routing.AllSame, 2048, 512, false, 2)]
+    [InlineData(8, Routing.Shared, 2048, 512, false, 8)]
+    public void Q5K_VectorisedReads_AreBitIdenticalToScalarReads(int tokens, Routing routing, int m, int k, bool perToken, int tokensPerPass)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var device = VulkanDevice.Create();
+        Skip.IfNot(device.HasIntegerDotProduct, "integer-dot-product unavailable.");
+        using var quant = QuantizeQ8_1RowsKernel.TryCreate(device, spvDir) ?? throw new Xunit.Sdk.XunitException("quantize_q8_1_rows.spv missing.");
+        using var tg = MoeIndexedMatmulTokenGroupedKernel.TryCreate(device, spvDir, MoeTokenGroupedQuant.Q5_K, 2);
+        Skip.If(tg is null, "token-grouped kernel unavailable");
+        var rng = new Random(0x2239D5 + tokens * 13 + m);
+        byte[] bank = Enumerable.Range(0, NumExperts).SelectMany(_ => Q5KFixture.QuantizeRows(Q4KFixture.RandomFloats(rng, m * k, 0.1f), m, k)).ToArray();
+        int[] indices = Route(rng, tokens, routing);
+        int n = tokens * TopK, xDiv = perToken ? TopK : 1, xRows = perToken ? tokens : n;
+        float[] x = Q4KFixture.RandomFloats(rng, xRows * k, 1f);
+        float[] scalar = Launch(device, quant, bank, x, indices, xRows, k, m, n, (cb, b, xq, xds, idx, y) => tg!.Record(cb, b, xq, xds, idx, y, m, k, n, NumExperts, tokensPerPass, xDiv, vectorized: false));
+        float[] vec = Launch(device, quant, bank, x, indices, xRows, k, m, n, (cb, b, xq, xds, idx, y) => tg!.Record(cb, b, xq, xds, idx, y, m, k, n, NumExperts, tokensPerPass, xDiv, vectorized: true));
+        Assert.True(scalar.Max(MathF.Abs) > 0);
+        for (int i = 0; i < scalar.Length; i++)
+            Assert.True(BitConverter.SingleToInt32Bits(scalar[i]) == BitConverter.SingleToInt32Bits(vec[i]), $"cell {i}: scalar {scalar[i]:G9} vs vectorised {vec[i]:G9}");
+    }
+
     private static void Run(MoeTokenGroupedQuant q, int tokens, Routing routing, int m, int k, bool perToken, bool wave64, int tokensPerPass)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);

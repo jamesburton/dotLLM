@@ -1827,6 +1827,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// </summary>
     internal static bool TokenGroupedDownF32In { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_DOWN_F32IN") != "0";
 
+    /// <summary>
+    /// #2239 D5: the Q5_K token-grouped MMVQ (class C gate/up, the Q8_1 down) reads each super-block as uvec4s and unpacks nibbles / high bits word-parallel
+    /// (<c>moe_indexed_matmul_q5_k_mmvq_tg_v.comp</c>, bit-identical to the scalar-read shader). On by default; <c>DOTLLM_VK_MOE_TG_Q5K_VEC=0</c> or setting this (A/B) restores the scalar reads.
+    /// </summary>
+    internal static bool TokenGroupedQ5KVec { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_Q5K_VEC") != "0";
+
     /// <summary>Output rows per workgroup of the F32-activation token-grouped down (0 = 2). Runtime A/B knob (<c>DOTLLM_VK_MOE_TG_DOWN_F32IN_NR</c>).</summary>
     internal static int TokenGroupedDownF32InRows { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_TG_DOWN_F32IN_NR"), out int fnr) ? fnr : 0;
 
@@ -2828,9 +2834,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             CountMoePath(MoePath.TokenGroupedGateUp);
             int tpp = Math.Min(seqLen, MoeIndexedMatmulTokenGroupedKernel.MaxTokensPerPass);
             tgGateUp.Record(cmdBuf, moeW.W1Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeTopkIndices, _state.MoeGateInter,
-                m: interm, k: hidden, n: expandedRows, numExperts: numE, tokensPerPass: tpp, xDiv: topK);
+                m: interm, k: hidden, n: expandedRows, numExperts: numE, tokensPerPass: tpp, xDiv: topK, vectorized: TokenGroupedQ5KVec);
             tgGateUp.Record(cmdBuf, moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeTopkIndices, _state.MoeUpInter,
-                m: interm, k: hidden, n: expandedRows, numExperts: numE, tokensPerPass: tpp, xDiv: topK);
+                m: interm, k: hidden, n: expandedRows, numExperts: numE, tokensPerPass: tpp, xDiv: topK, vectorized: TokenGroupedQ5KVec);
         }
         else if (useGateUpMmq)
         {
@@ -2963,7 +2969,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             }
             CountMoePath(MoePath.TokenGroupedDown);
             tgDown.Record(cmdBuf, moeW.W2Bank, _state.MoeSiluInterXq, _state.MoeSiluInterXds, _state.MoeTopkIndices, _state.MoeDownRows,
-                m: hidden, k: interm, n: expandedRows, numExperts: numE, tokensPerPass: Math.Min(seqLen, MoeIndexedMatmulTokenGroupedKernel.MaxTokensPerPass));
+                m: hidden, k: interm, n: expandedRows, numExperts: numE, tokensPerPass: Math.Min(seqLen, MoeIndexedMatmulTokenGroupedKernel.MaxTokensPerPass), vectorized: TokenGroupedQ5KVec);
         }
         else if (downMmvq)
         {
