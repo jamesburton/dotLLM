@@ -1306,6 +1306,21 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         RecordMatmul(cmdBuf, attnW.QWeight, attnW.QDeviceQuantType,
             _state.NormOutput, _state.QGateScratch,
             outputDim: attnW.QOutputDim, inputDim: attnW.QInputDim, seqLen: seqLen, xqReady: attnXq);
+        // #2239 P9: K, V (and the QSA indexer key / query projections) read the same NormOutput and write buffers of their own, so they issue in the q projection's
+        // barrier window instead of behind it: the small K / V / indexer GEMMs (m = 512 / 512 / 128) only fill a fraction of the CUs, the big q GEMM hides them.
+        // Same kernels, same inputs -> bit-identical. Not when a projection quantises into / dequantises through the shared scratch the q projection reads.
+        bool kvOverlap = AttnProjOverlap && Q4AttentionHook is not null && !bidirectionalBlock
+            && (attnXq || (seqLen > 16 && !IsScratchQuant(attnW.QDeviceQuantType) && !IsScratchQuant(attnW.KDeviceQuantType) && !IsScratchQuant(attnW.VDeviceQuantType)));
+        if (kvOverlap)
+        {
+            RecordMatmul(cmdBuf, attnW.KWeight, attnW.KDeviceQuantType,
+                _state.NormOutput, _state.K,
+                outputDim: attnW.KOutputDim, inputDim: attnW.KInputDim, seqLen: seqLen, xqReady: attnXq);
+            RecordMatmul(cmdBuf, attnW.VWeight, attnW.VDeviceQuantType,
+                _state.NormOutput, _state.V,
+                outputDim: attnW.VOutputDim, inputDim: attnW.VInputDim, seqLen: seqLen, xqReady: attnXq);
+            if (kvCache is VulkanNemotronHKvCache) Q4AttentionHook!.RecordIndexerProjection(cmdBuf, absoluteLayerIdx, seqLen, positions);
+        }
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         if (_currentLora is not null) ApplyLoraVk(cmdBuf, absoluteLayerIdx, "q_proj", _state.NormOutput, _state.QGateScratch, seqLen, attnW.QInputDim, attnW.QOutputDim);   // #2121: on the FUSED [q | gate] output, before the de-interleave
         TmStage("attn_qproj", seqLen);
@@ -1340,14 +1355,17 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         KernelSupport.TransferToComputeBarrier(cmdBuf);
         }
 
-        // 3. K and V projections.
-        RecordMatmul(cmdBuf, attnW.KWeight, attnW.KDeviceQuantType,
-            _state.NormOutput, _state.K,
-            outputDim: attnW.KOutputDim, inputDim: attnW.KInputDim, seqLen: seqLen, xqReady: attnXq);
-        RecordMatmul(cmdBuf, attnW.VWeight, attnW.VDeviceQuantType,
-            _state.NormOutput, _state.V,
-            outputDim: attnW.VOutputDim, inputDim: attnW.VInputDim, seqLen: seqLen, xqReady: attnXq);
-        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        // 3. K and V projections (already issued with the q projection when kvOverlap).
+        if (!kvOverlap)
+        {
+            RecordMatmul(cmdBuf, attnW.KWeight, attnW.KDeviceQuantType,
+                _state.NormOutput, _state.K,
+                outputDim: attnW.KOutputDim, inputDim: attnW.KInputDim, seqLen: seqLen, xqReady: attnXq);
+            RecordMatmul(cmdBuf, attnW.VWeight, attnW.VDeviceQuantType,
+                _state.NormOutput, _state.V,
+                outputDim: attnW.VOutputDim, inputDim: attnW.VInputDim, seqLen: seqLen, xqReady: attnXq);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        }
         if (_currentLora is not null)   // #2121: before QK-norm / RoPE, as the base k and v
         {
             ApplyLoraVk(cmdBuf, absoluteLayerIdx, "k_proj", _state.NormOutput, _state.K, seqLen, attnW.KInputDim, attnW.KOutputDim);
@@ -3645,6 +3663,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
     /// <summary>#921: legacy-quant decode GEMVs that took the dp4a MMVQ (Q8_1 activations) rather than the F32-in GEMV; test / proof hook.</summary>
     internal long LegacyQuantMmvqDispatchCount { get; private set; }
+
+    /// <summary>#2239 P9: <c>DOTLLM_VK_ATTN_PROJ_OVERLAP=0</c> at startup (or the property at run time, for in-process A/B) issues K / V / indexer projections after the q projection's barrier again.</summary>
+    internal static bool AttnProjOverlap { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_ATTN_PROJ_OVERLAP") != "0";
+
+    /// <summary>True for quant types whose prefill GEMM goes through a shared dequant scratch (the IQ-to-F16 path), so two of them cannot run unsynchronised.</summary>
+    private static bool IsScratchQuant(QuantizationType qt) => qt is QuantizationType.IQ2_XXS or QuantizationType.IQ2_XS or QuantizationType.IQ2_S or QuantizationType.IQ3_XXS or QuantizationType.IQ3_S or QuantizationType.IQ1_S or QuantizationType.IQ4_NL or QuantizationType.IQ4_XS;
 
     private void RecordMatmul(
         nint cmdBuf,
