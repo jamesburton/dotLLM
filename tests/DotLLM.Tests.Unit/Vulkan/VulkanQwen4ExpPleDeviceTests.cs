@@ -134,14 +134,12 @@ public sealed class VulkanQwen4ExpPleDeviceTests
     /// The rows of a multi-row forward must agree with the same tokens run one row at a time, on the device branch as tightly as on the host branch (the conv history crosses rows inside the
     /// chunk in one and through the carried history in the other). A device branch whose multi-row path differs from its 1-row path would show up as a larger gap than the host's.
     /// </summary>
-    [SkippableFact]
-    public void DeviceBranch_MultiRowForward_AgreesWithOneRowForwards_AsTightlyAsTheHostBranch()
+    private (double Host, double Dev) MultiRowGaps(VulkanQwen4ExpTransformerModel.PleDevMutant mutant)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
-        using var scope = new Scope();
+        using var scope = new Scope(mutant);
         using var rig = new Q4eRig(VulkanQwen4ExpParityTests.Build(24), spvDir);
         var ids = VulkanQwen4ExpParityTests.Ids(30, rig.Config.VocabSize, seed: 17);
-        int V = rig.Config.VocabSize;
         double Gap(bool dev)
         {
             VulkanQwen4ExpTransformerModel.PleDevice = dev;
@@ -159,9 +157,30 @@ public sealed class VulkanQwen4ExpPleDeviceTests
             for (int r = 0; r < 4; r++) worst = Math.Max(worst, VulkanQwen4ExpParityTests.Compare(one[r], Q4eRig.Row(batch, r)).RelL2);
             return worst;
         }
-        double host = Gap(false), dev = Gap(true);
+        return (Gap(false), Gap(true));
+    }
+
+    /// <summary>
+    /// The rows of a multi-row forward must agree with the same tokens run one row at a time, on the device branch as tightly as on the host branch (the conv history crosses rows inside the
+    /// chunk in one and through the carried history in the other). Measured: host 2.6e-7, device 3.0e-7 (both pure F32 reorder noise), so the bound is 2x the host gap.
+    /// </summary>
+    [SkippableFact]
+    public void DeviceBranch_MultiRowForward_AgreesWithOneRowForwards_AsTightlyAsTheHostBranch()
+    {
+        var (host, dev) = MultiRowGaps(VulkanQwen4ExpTransformerModel.PleDevMutant.None);
         _out.WriteLine($"multi-row vs 1-row relL2: host branch {host:E3}, device branch {dev:E3}");
-        Assert.True(dev < Math.Max(5 * host, 1e-4), $"device multi-row gap {dev:E3} vs host {host:E3}");
+        Assert.True(dev < 2 * host, $"device multi-row gap {dev:E3} vs host {host:E3}");
+    }
+
+    /// <summary>The tightened multi-row bound can fail: a device branch whose ping-pong never flips or whose window is off by one has a multi-row path that differs from its 1-row path.</summary>
+    [SkippableTheory]
+    [InlineData(VulkanQwen4ExpTransformerModel.PleDevMutant.SkipFlip)]
+    [InlineData(VulkanQwen4ExpTransformerModel.PleDevMutant.WindowOffByOne)]
+    public void DeviceBranch_MultiRowGap_Mutants_ExceedTheTightBound(VulkanQwen4ExpTransformerModel.PleDevMutant mutant)
+    {
+        var (host, dev) = MultiRowGaps(mutant);
+        _out.WriteLine($"MULTIROW MUTANT {mutant}: device gap {dev:E3} vs bound {2 * host:E3}");
+        Assert.True(dev >= 2 * host, $"mutant {mutant} stayed inside the multi-row bound ({dev:E3} < {2 * host:E3})");
     }
 
     [SkippableTheory]
