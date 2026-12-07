@@ -64,7 +64,7 @@
          These kernels are dispatch-gated to GeForce-Ampere-or-newer devices in C# (see
          CudaFlashAttention.ConfigureDefault / CudaAttentionMmaDecodeGqaSplit), so raising their
          arch does not reduce portability for the rest of the PTX tree. -->
-    <CudaKernel Update="$(CudaKernelDir)\pq2_0_mmq_mma.cu;$(CudaKernelDir)\attention_flash_mma.cu;$(CudaKernelDir)\attention_flash_mma_decode_gqa_split.cu;$(CudaKernelDir)\attention_flash_mma_decode_gqa_split_kvq.cu;$(CudaKernelDir)\attention_flash_mma_prefill_hd256.cu;$(CudaKernelDir)\attention_flash_mma_prefill_hd256_kvq.cu;$(CudaKernelDir)\attention_flash_mma_prefill_kvq.cu;$(CudaKernelDir)\attention_mma_decode_v2_dense.cu">
+    <CudaKernel Update="$(CudaKernelDir)\pq2_0_mmq_mma.cu;$(CudaKernelDir)\q2_0_mmq_mma.cu;$(CudaKernelDir)\attention_flash_mma.cu;$(CudaKernelDir)\attention_flash_mma_decode_gqa_split.cu;$(CudaKernelDir)\attention_flash_mma_decode_gqa_split_kvq.cu;$(CudaKernelDir)\attention_flash_mma_prefill_hd256.cu;$(CudaKernelDir)\attention_flash_mma_prefill_hd256_kvq.cu;$(CudaKernelDir)\attention_flash_mma_prefill_kvq.cu;$(CudaKernelDir)\attention_mma_decode_v2_dense.cu">
       <Arch>compute_86</Arch>
     </CudaKernel>
     <!-- Element-wise kernels: safe for fast_math (no expf/rsqrtf/sinf/cosf accumulation) -->
@@ -78,8 +78,11 @@
          Qwen3MoeHybrid recurrence (GDN) compounds those tiny errors over time steps,
          so the kernels backing it must be compiled with FMA fusion disabled.
          elementwise_f32.cu hosts sigmoid/silu/sigmoid_mul (host fallbacks the agent
-         is replacing) and is here for the same reason. -->
-    <CudaKernel Update="$(CudaKernelDir)\lfm2.cu;$(CudaKernelDir)\conv1d_causal.cu;$(CudaKernelDir)\gated_delta_net_scan.cu;$(CudaKernelDir)\elementwise_f32.cu;$(CudaKernelDir)\mamba2_selective_scan.cu;$(CudaKernelDir)\mamba3_data_rope_f32.cu;$(CudaKernelDir)\mamba3_chunk_boundary_f32.cu;$(CudaKernelDir)\mamba3_ssd_scan_siso_f32.cu;$(CudaKernelDir)\mamba3_ssd_scan_mimo_f32.cu;$(CudaKernelDir)\hadamard_fwht.cu;$(CudaKernelDir)\turboquant.cu;$(CudaKernelDir)\turboquant_rotate.cu">
+         is replacing) and is here for the same reason.
+         lora_delta_f16act.cu (#2143): CudaLoraDeltaF16ActKernelTests asserts the kernel equals its
+         scalar C# model bit for bit, which only holds without FMA contraction. Keep this list in
+         step with NO_FMA in native/build_ptx.bat and $bitPerfect in native/build.ps1. -->
+    <CudaKernel Update="$(CudaKernelDir)\lfm2.cu;$(CudaKernelDir)\conv1d_causal.cu;$(CudaKernelDir)\gated_delta_net_scan.cu;$(CudaKernelDir)\elementwise_f32.cu;$(CudaKernelDir)\mamba2_selective_scan.cu;$(CudaKernelDir)\mamba3_data_rope_f32.cu;$(CudaKernelDir)\mamba3_chunk_boundary_f32.cu;$(CudaKernelDir)\mamba3_ssd_scan_siso_f32.cu;$(CudaKernelDir)\mamba3_ssd_scan_mimo_f32.cu;$(CudaKernelDir)\hadamard_fwht.cu;$(CudaKernelDir)\turboquant.cu;$(CudaKernelDir)\turboquant_rotate.cu;$(CudaKernelDir)\lora_delta_f16act.cu">
       <FmadFlag>-fmad=false</FmadFlag>
     </CudaKernel>
   </ItemGroup>

@@ -71,6 +71,7 @@ public static unsafe class LoraDelta
             fixed (float* tmp = tmpBuf)
             {
                 MatMul.GemmF32(bWeight, x, tmp, rank, inputDim, seqLen);
+                TestStage1Hook?.Invoke(new Span<float>(tmp, tmpElems));   // test seam: emulate a device's stage-1 tmp storage rounding (null in production)
 
                 // Stage 2: y[t, o] += scale × sum_r A[o, r] · tmp[t, r].
                 // Phase 4d.6 — when a pre-built [rank, outputDim] transposed-A
@@ -87,6 +88,12 @@ public static unsafe class LoraDelta
             ArrayPool<float>.Shared.Return(tmpBuf);
         }
     }
+
+    /// <summary>
+    /// Test seam (thread-local, null in production): invoked on the F32 stage-1 <c>tmp[seqLen, rank]</c> right after it is computed, so a test can round it the way a GPU stores it
+    /// (BF16, round-to-nearest-even) and predict the device's deviation from an F32-tmp reference on the CPU model (#2159).
+    /// </summary>
+    [ThreadStatic] internal static Action<Span<float>>? TestStage1Hook;
 
     /// <summary>
     /// Quantised-weight overload (Phase 4d.1). Dequantises B and A from
@@ -466,6 +473,13 @@ public static unsafe class LoraDelta
         {
             ArrayPool<float>.Shared.Return(deltaBuf);
         }
+    }
+
+    /// <summary>Dequantises a row-major <c>[rows, cols]</c> factor of any adapter dtype (incl. Q8_0 rows) to F32.</summary>
+    internal static void DequantRowsToF32(void* src, LoraWeightDType dtype, float[] dst, int rows, int cols)
+    {
+        if (dtype == LoraWeightDType.Q8_0) DequantizeQ8_0RowsToF32((byte*)src, dst.AsSpan(0, rows * cols), rows, cols);
+        else DequantToF32(src, dtype, dst, rows * cols);
     }
 
     private static void DequantToF32(void* src, LoraWeightDType dtype, float[] dst, int count)

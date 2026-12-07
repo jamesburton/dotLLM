@@ -38,9 +38,11 @@ internal sealed class ModelPullCommand : AsyncCommand<ModelPullCommand.Settings>
                 AnsiConsole.MarkupLine("[red]--variant pins its own file and location: it cannot be combined with --file or --dir.[/]");
                 return 1;
             }
-            string? variantPath = GgufFileResolver.ResolveVariant(settings.RepoId, null, settings.Variant, allowPull: true);
-            if (variantPath is null) return 1;
-            AnsiConsole.MarkupLine($"[green]Saved to:[/] {variantPath.EscapeMarkup()}");
+            var variantFiles = GgufFileResolver.ResolveVariantFull(settings.RepoId, null, settings.Variant, allowPull: true);
+            if (variantFiles is null) return 1;
+            AnsiConsole.MarkupLine($"[green]Saved to:[/] {variantFiles.ModelPath.EscapeMarkup()}");
+            if (variantFiles.AdapterPath is not null)
+                AnsiConsole.MarkupLine($"[green]Adapter:[/] {variantFiles.AdapterPath.EscapeMarkup()}  [grey](variant '{variantFiles.Entry.Spec.EscapeMarkup()}' = stock base + this LoRA adapter; serve it with: dotllm serve {variantFiles.Entry.Base.EscapeMarkup()}:{variantFiles.Entry.Quant.EscapeMarkup()} --variant {variantFiles.Entry.Spec.EscapeMarkup()})[/]");
             return 0;
         }
 

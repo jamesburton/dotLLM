@@ -88,7 +88,17 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             {
                 var r = requests[i];
                 if (ts is not null) ts.SeqId = i;
-                results[i] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.LastTokenLogitsOnly);
+                // Each request carries its own adapter (#2108) AND its own GDN state (#2143): without the latter every request would read and advance the model-owned state.
+                if (r.GdnState is { } gs)
+                {
+                    var own = gs as CudaGdnStateCache
+                        ?? throw new ArgumentException($"CudaQwen3MoeHybridTransformerModel requires a CudaGdnStateCache; got {gs.GetType().Name}.", nameof(requests));
+                    if (own.NumGdnLayers != _gdnCache.NumGdnLayers)
+                        throw new ArgumentException($"GdnState NumGdnLayers ({own.NumGdnLayers}) does not match the model's ({_gdnCache.NumGdnLayers}).", nameof(requests));
+                    _activeGdn = own;
+                }
+                try { results[i] = ForwardWithAdapter(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter, r.LastTokenLogitsOnly); }
+                finally { _activeGdn = _gdnCache; }
                 done++;
             }
         }
@@ -175,6 +185,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     internal float[] DebugReadKvRowsForTest(int rows)
     {
         if (_f16KCache is null || rows <= 0) return [];
+        if (_q4eKvQ8) throw new NotSupportedException("DebugReadKvRowsForTest reads F16 K/V rows; this model holds a Q8_0 cache (use DebugReadQ8KvRowsForTest).");
         _context.MakeCurrent();
         _stream.Synchronize();
         int elems = rows * Config.NumKvHeads * Config.HeadDim;

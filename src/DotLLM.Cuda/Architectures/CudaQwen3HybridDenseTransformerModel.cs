@@ -42,6 +42,16 @@ namespace DotLLM.Cuda.Architectures;
 /// </remarks>
 public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel, IContextLimitable, IRecurrentPrefixSnapshotProvider, DotLLM.Core.Diagnostics.IHiddenStateTapHost, ICudaResidualModifierHost
 {
+    /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
+    public bool SupportsRuntimeLora => true;
+
+    /// <inheritdoc/>
+    public bool SupportsMtpWithAdapter => true;
+
+    /// <inheritdoc/>
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
     /// <summary>Optional PostLayer residual modifier (#1919): called on the F32 HiddenState after every layer's closing add; a set modifier bypasses the decode graph. Null costs one branch per layer.</summary>
     public ICudaResidualModifier? ResidualModifier { get; set; }
 
@@ -122,6 +132,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     private bool _warnedNoPQ2_0Mmq;     // #490
     // #2074: set once the Q2_0 dequant + cuBLAS fallback (> Q2_0GemvMaxCols rows) has been logged (rule 2: an expansion fallback is logged).
     private bool _warnedQ2_0DequantFallback;
+    private bool _warnedNoQ2_0Mmq;          // #2079
+    private int _q2_0MmqLaunches;           // #2079 (Q2_0MmqLaunchCount)
     private int _dp4aGemvLaunches;      // test-visible launch counters (Dp4aLaunchCounts)
     private int _dp4aQuantizeLaunches;
     private int _pq2_0MmqLaunches;      // #490 (Pq2_0MmqLaunchCount)
@@ -648,7 +660,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         {
             var s = Interlocked.Exchange(ref _snapshot, null);
             if (s is null) return;
-            if (owner._disposed || Interlocked.CompareExchange(ref owner._spareGdnCheckpoint, s, null) is not null)
+            // #2143: disposed after its model, the CUDA context that owned this memory is destroyed (which released it), and a cuMemFree now could
+            // release an address since handed to another model's allocation (the CUDA runner saw exactly that, through a finalizer). Drop it.
+            if (owner._disposed) return;
+            if (Interlocked.CompareExchange(ref owner._spareGdnCheckpoint, s, null) is not null)
                 s.Dispose();
         }
     }
@@ -1109,6 +1124,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     {
         ArgumentNullException.ThrowIfNull(gguf);
         ArgumentNullException.ThrowIfNull(config);
+        ValidateLoraTmpEnv();   // a typo in DOTLLM_LORA_TMP fails here, before any device allocation, not on the first decode step
         if (config.Architecture != Architecture.Qwen3HybridDense)
             throw new ArgumentException(
                 $"CudaQwen3HybridDenseTransformerModel requires Architecture.Qwen3HybridDense, got {config.Architecture}.",
@@ -1332,7 +1348,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// model — the GPU half of a CPU/GPU partial-offload split (issue #291). Pairs with a
     /// CPU-side tail instance (<c>DotLLM.Models.Architectures.Qwen3HybridDenseTransformerModel.LoadTailFromGguf</c>)
     /// covering the remaining layers; the composition model D2H-transfers this instance's boundary
-    /// hidden state (via <see cref="ForwardHead"/>) into the tail.
+    /// hidden state (via <c>ForwardHead</c>) into the tail.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -2984,6 +3000,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// reuses), so a test that switches the path on can prove it is not measuring the fallback.
     /// </summary>
     internal bool PQ2_0MmqAvailable => _kernels.HasPQ2_0MmqDp4a && _kernels.HasPQ2_0GemvDp4a;
+    internal bool Q2_0MmqAvailable => _kernels.HasQ2_0Mmq;   // #2079
 
     /// <inheritdoc/>
     public ITensor ForwardMtp(IMtpState state, int tokenId, int position)
@@ -4930,6 +4947,17 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             return;
         }
 
+        // #2079: wider Q2_0 batches (prefill, perplexity) read the raw blocks in place through the dp4a / int8-mma MMQ on Q8-style
+        // activations (the PQ2_0 quantizer), instead of widening the matrix to F16 scratch for cuBLAS below.
+        if (Q2_0MmqActive(qt, k, seqLen))
+        {
+            QuantizeDp4aInput(x, k, seqLen);
+            _kernels.LaunchQ2_0Mmq(weight, _activQ8InScratch, _activQ8MetaScratch, y, m, k, seqLen,
+                CudaSmallSGemvDispatch.MmqTileColumns(seqLen, _kernels.HasQ2_0MmqMma), streamH);
+            _q2_0MmqLaunches++;
+            return;
+        }
+
         // #482: 2..8 token rows (an MTP / speculative verify, a short prefill) read the packed PQ2_0
         // weights once for all rows instead of dequantizing the whole matrix to F16 for cuBLAS below.
         if (qt == QuantizationType.PQ2_0 && CudaSmallSGemvDispatch.Covers(seqLen)
@@ -5005,11 +5033,11 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         EnsureActivF16OutScratch(activOutElems);
         if (qt == QuantizationType.Q2_0 && !_warnedQ2_0DequantFallback)
         {
-            // #2074 / CLAUDE.md rule 2: no in-place Q2_0 prefill GEMM on CUDA yet, so this projection is widened to F16 scratch
+            // #2074 / CLAUDE.md rule 2: the in-place Q2_0 prefill GEMM is off (DOTLLM_CUDA_Q2_0_MMQ=0) or its PTX / the dp4a quantizer PTX is missing or stale, so this projection is widened to F16 scratch
             // (admitted against free VRAM by EnsureDequantScratchF16Weight). Logged once per model.
             _warnedQ2_0DequantFallback = true;
             Console.Error.WriteLine(
-                $"[dotLLM.Cuda] Q2_0 has no packed CUDA kernel above {CudaKernels.Q2_0GemvMaxCols} rows: {seqLen}-row projections dequantize " +
+                $"[dotLLM.Cuda] Q2_0 prefill GEMM not in use above {CudaKernels.Q2_0GemvMaxCols} rows (DOTLLM_CUDA_Q2_0_MMQ=0 or PTX missing): {seqLen}-row projections dequantize " +
                 $"the weight to F16 scratch for cuBLAS (this one {totalElems * sizeof(ushort) >> 20} MiB; grow-only, admitted against free VRAM) (issue #2074).");
         }
         EnsureDequantScratchF16Weight(totalElems);   // #495: demand-sized, grow-only
@@ -5044,7 +5072,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     private void GemmLmHead(nint weight, QuantizationType qt, nint x, nint y, int m, int k, int seqLen)
     {
         if (seqLen == 1 || qt == QuantizationType.F32 || CudaWideProjection.BoundedLmHeadOverride == false
-            || (qt == QuantizationType.Q2_0 && seqLen <= CudaKernels.Q2_0GemvMaxCols))   // #2074: packed GEMV, no head expansion
+            || (qt == QuantizationType.Q2_0 && seqLen <= CudaKernels.Q2_0GemvMaxCols)    // #2074: packed GEMV, no head expansion
+            || Q2_0MmqActive(qt, k, seqLen))                                              // #2079: in-place MMQ, no head expansion
         {
             Gemm(weight, qt, x, y, m, k, seqLen);
             return;
@@ -5195,6 +5224,27 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     }
 
     /// <summary>
+    /// Whether a <paramref name="qt"/> projection over <paramref name="seqLen"/> rows takes the in-place Q2_0 prefill GEMM
+    /// (issue #2079): upstream-ggml Q2_0, wider than the 8-column GEMV, not opted out
+    /// (<see cref="CudaSmallSGemvDispatch.Q2_0MmqEnvVar"/>=0), and the Q2_0 MMQ plus the dp4a quantizer PTX loaded. When the PTX is
+    /// missing or stale it warns once and returns <see langword="false"/>, so the #2074 dequant + cuBLAS expansion keeps running
+    /// (and logs that it is doing so).
+    /// </summary>
+    private bool Q2_0MmqActive(QuantizationType qt, int k, int seqLen)
+    {
+        if (qt != QuantizationType.Q2_0 || !CudaSmallSGemvDispatch.CoversQ2_0Mmq(seqLen)) return false;
+        System.Diagnostics.Debug.Assert(k % 64 == 0, "a Q2_0 row is whole 64-element blocks, so k is always a multiple of 64");
+        if (_kernels.HasQ2_0Mmq) return true;
+        if (!_warnedNoQ2_0Mmq)
+        {
+            _warnedNoQ2_0Mmq = true;
+            Console.Error.WriteLine("[dotLLM.Cuda] the in-place Q2_0 prefill GEMM is unavailable (" + _kernels.Q2_0MmqUnavailableReason +
+                ") - keeping dequant-to-F16 + cuBLAS for wide Q2_0 projections (issue #2079).");
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Runs the PQ2_0 projection that matches <paramref name="seqLen"/> over the already-quantized
     /// activation scratch: #485's exact-width GEMV at 1..8 rows, #490's tiled GEMM above.
     /// </summary>
@@ -5242,9 +5292,12 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// </summary>
     internal int Pq2_0MmqLaunchCount => _pq2_0MmqLaunches;
 
+    /// <summary>Test hook (issue #2079): in-place Q2_0 prefill GEMM launches - the control proving a wide forward took the new kernel, not dequant + cuBLAS.</summary>
+    internal int Q2_0MmqLaunchCount => _q2_0MmqLaunches;
+
     /// <summary>Resets <see cref="Dp4aLaunchCounts"/> and <see cref="Pq2_0MmqLaunchCount"/>.</summary>
     internal void ResetDp4aLaunchCounts()
-        => (_dp4aGemvLaunches, _dp4aQuantizeLaunches, _pq2_0MmqLaunches) = (0, 0, 0);
+        => (_dp4aGemvLaunches, _dp4aQuantizeLaunches, _pq2_0MmqLaunches, _q2_0MmqLaunches) = (0, 0, 0, 0);
 
     /// <summary>
     /// Quantizes <paramref name="x"/> (<c>[seqLen, k]</c> F32) into the dp4a int8 scratch (issue #485).

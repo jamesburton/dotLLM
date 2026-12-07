@@ -761,6 +761,87 @@ Residual F32 cost (inventory V5): the partial scratch is still **allocated** at 
 passes, `numHeads x 256 x 256 x 4 B` = 8.4 MB at 32 query heads, one buffer for all layers; the v2 F16 pass uses about 0.66 MB of
 it. A separately sized F16 buffer when v2 is the only consumer is the follow-up.
 
+### E22 - LoRA stage-1 `tmp[rows, rank]`, F32 vs BF16 (#2110; the F32 exception of 2026-12-02 is WITHDRAWN 2026-12-03 (#2126): BF16 is the default, `DOTLLM_LORA_TMP=f32` opts out)
+
+**Decision (James, 2026-12-03): BF16 `tmp` is the default on CUDA and Vulkan; the F32 exception is withdrawn.** The 2026-12-02 decision (F32 default as a measured precision-rule-1 exception)
+rested on the CUDA KL 1.1e-3 image / 2.1e-3 text and the CPU reference 3.4e-4. #2126 showed those are not the cost of the rounding: the CPU and CUDA PQ2_0 kernels read int8 activations (W2A8) and digitise every small
+perturbation to a noise floor, so any re-roll of `tmp` (even a different F32 summation order, KL 1.9e-4) lands in it, while Vulkan, whose PQ2_0 kernels read float activations (F32 in the multi-column GEMV used up to 16 tokens, F16-cast in the coopmat GEMM that larger prefills use), shows the rounding's own cost, KL 1.1e-7 .. 2.8e-6 (table below),
+and the CPU run with float activations (`DOTLLM_PQ2_W2A8=0`) confirms it: about 4e-8 (evidence below). BF16 is therefore not free, but its cost is negligible (about 4e-8 KL on float activations) and elsewhere it is hidden under the W2A8 floor. `tmp` is `rows * rank * 2` bytes (at most 256 KB: 2 B at decode with rank 1, 64 B at rank 32, 256 KB for a 4096-row prefill at rank 32); F32 stays available as `DOTLLM_LORA_TMP=f32`
+(`rows * rank * 4` bytes). On Vulkan BF16 needs 16-bit factors (F32 factors, a measurement control, keep F32 `tmp`) and the device's `storageBuffer16BitAccess`; without them the F32 `tmp` is used.
+Parity bounds of tests that run on the default path were re-checked rather than loosened: the CUDA text stage-0 bound stays 5e-3, now justified as 2.4x the largest measured re-roll (see below).
+
+The fused low-rank LoRA delta is two launches, `tmp[t, r] = sum_k B[r, k] x[t, k]` (K = in, 5,120 .. 17,408) then
+`y[t, m] += scale * sum_r A[m, r] tmp[t, r]`. The factors are F16 (read directly, widened in registers) and every sum accumulates in
+F32; the only stored partial is `tmp`. It is stored as **BF16** by default (round to nearest even, widened on read). The alternative, F32 (opt-out
+`DOTLLM_LORA_TMP=f32`), is `rows * rank * 4` bytes; BF16 is `rows * rank * 2` bytes: 2 B at decode with rank 1, 64 B at rank 32, 256 KB for a 4096-row prefill at rank 32. BF16 rather than F16 because
+the 17k-term `x.B` sums can leave the F16 range; BF16 keeps the F32 exponent. F32-factor adapters (a measurement control on Vulkan) always keep F32 `tmp`.
+
+Vulkan arm (Strix 8060S, Bonsai 2.5 27B PQ2_0-mtp, same kernels except the `tmp` storage, teacher-forced over the F32 run's greedy tokens, 5 stages per
+cell; `Bonsai25LoraTmpPrecisionTests`). The real AtomicChat adapter is rank 1; the synthetic adapters are all-site, rank 16 / 32, so the `x.B` sums are
+long and O(1):
+
+| adapter, prompt | KL(F32 tmp, BF16 tmp) max | max abs dlogit | argmax | adapter effect KL(off, on) |
+|---|---|---|---|---|
+| AtomicChat r1, image | 1.8e-6 | 9.9e-3 | 5/5 | 0.28 |
+| AtomicChat r1, text | 4.7e-7 | 7.0e-3 | 5/5 | 0.42 |
+| synthetic r16, image | 4.0e-7 | 4.3e-3 | 5/5 | 3.2e-2 |
+| synthetic r16, text | 1.1e-7 | 6.0e-3 | 5/5 | 2.3e-2 |
+| synthetic r32, image | 2.8e-6 | 2.1e-2 | 5/5 | 0.32 |
+| synthetic r32, text | 1.6e-7 | 4.1e-3 | 5/5 | 0.19 |
+
+Reading: the worst cell is KL 2.8e-6 and |dlogit| 0.021; the loss is about 1e-5 of the adapter's own effect and three orders under the 3e-3
+Vulkan/CPU parity bound. The F32 rerun is bit-identical (noise floor 0), so every difference above is the BF16 rounding. Time: decode ms/token
+(medians of 4 alternated reps, one process) 58.7 F32 vs 59.0 BF16 at rank 1 and 74.8 vs 75.2 at rank 32 - no measurable change, the saving is
+bytes only (and the 2.5 KB .. 512 KB scratch). With BF16 (the default), the Vulkan and CUDA scratch is allocated at the BF16 size, half the F32 bytes. 8-bit `tmp` (E4M3 or int8 with a
+per-row scale) was not tried: at decode the whole scratch is 1-64 B (rank 1-32), so there is no byte to save, and an 8-bit store would add a scale pass
+and a 2^-4-class rounding to every site for no measurable gain.
+
+CUDA arm (RTX 3060, framework, head 6e5bf673; real checkpoint, AtomicChat rank-1 adapter, teacher-forced, BF16 tmp vs F32 tmp): image max KL **1.08e-3**, max |dlogit| 0.47;
+text max KL **2.13e-3**, max |dlogit| 0.39 (text per stage 2.1e-3 1.1e-4 2.0e-6 2.3e-7 1.2e-4); F32 rerun KL 0. That is about 1000x the Vulkan figures and near the 3e-3 parity
+bound. Decode time is the same (28.8 ms/token both), so on CUDA BF16 buys only bytes. **Resolved: BF16 is the default since 2026-12-03 (decision above; the CUDA KL here is the W2A8 noise floor, see #2126 below).**
+
+**Why Vulkan is ~1000x less sensitive (#2126, explained; this is what withdrew the F32 exception).** Not a Vulkan bug and not a stage or prompt difference. Evidence on the Strix with the real AtomicChat adapter and the text prompt (`Bonsai25LoraSensitivityTraceTests`, `VulkanLoraTmpBf16KernelTests`) unless noted:
+
+1. *Vulkan really stored BF16 tmp.* The tapped Vulkan forward reproduces the E22 number (BF16 vs F32 tmp KL 4.66e-7 over the prompt's last row, the F32 rerun exactly 0), and a kernel test with tmp values chosen so that round-to-nearest, truncation and F32 give three different deltas passes only for a round-to-nearest store (an F32-tmp kernel and a truncating `_w16t` shader both die; the truncating mutant's output equals the truncated value). The fixture avoids ties, so it does not pin the tie-to-even rule (the shader implements it; a tie case would be needed to claim RNE specifically).
+2. *The injected error is not smaller by 1000x.* Per site, the last-row relative L2 change of the layer-0 residual from BF16 vs F32 tmp is CPU 1.6e-4 vs Vulkan 3.7e-6 for `out_proj` (CPU 6.6e-6 vs 1.3e-5 for `down_proj`, i.e. the same size). The difference appears in the NEXT layer: the CPU turns `down_proj`'s 6.6e-6 into 4.4e-4 at layer 1 (x66), Vulkan keeps 1.1e-5 (x1).
+3. *Causal control with no rounding at all.* Scale the layer-0 `out_proj` alpha by (1 + eta) and follow the relative L2 change of the last-row hidden state through layers 0..7 (these are hidden-state changes, not KL). Vulkan is linear for eta from 1e-3 to 10: layer-7 change 3.9e-5, 3.7e-4, 3.9e-3, 4.5e-2, 0.39 (about eta x 0.04 at every layer, gain 1). The CPU is sub-linear: at layer 0, eta = 1e-3 and 1e-2 give 3.2e-4 and 7.4e-4 (10x the perturbation, 2.3x the response, roughly the square-root law of a digitised input), and by layer 7 it has saturated: 1.8e-3 for both, a floor that a 1000x smaller eta does not lower; it only turns linear above eta of about 0.1 (layer 7: 4.7e-3, 4.5e-2, 0.39, equal to Vulkan there). The same effect explains the CPU F32 reduction-order noise (KL 1.9e-4) and the F16-vs-F32 factor narrowing (text stage 0: CPU KL 8.3e-4 vs Vulkan 8.3e-8).
+4. *Mechanism, confirmed by a control.* The CPU PQ2_0 kernels are W2A8: the activation row is quantised to int8 blocks before the ternary dot (`MatMul.PQ2PlanarBlocked`, `MatMul.PQ2S`). A perturbation below the int8 step flips a few roundings, each flip a full step, so the response is about sqrt(perturbation x step) for small perturbations and saturates at a floor. The CPU can run float activations instead (`DOTLLM_PQ2_W2A8=0`, `MatMul.PQ2S.cs:93-103`); the #2142 review ran text stage 0 both ways:
+
+| CPU, text stage 0, real adapter (KL) | W2A8 (int8 activations, default) | float activations (`DOTLLM_PQ2_W2A8=0`) |
+|---|---|---|
+| spread across valid F32 orders of `tmp` | 6.6e-5 .. 1.5e-3 | 5e-13 .. 1e-11 |
+| BF16 vs F32 `tmp` | 3.4e-4 (same order) / 5.2e-4 (vs the normal kernel) | 3.7e-8 |
+
+With float activations the order noise vanishes (nine orders of magnitude) and BF16 tmp costs about 4e-8 KL, about one to two orders below Vulkan's 1.1e-7 .. 2.8e-6 (the gap is not isolated; Vulkan's larger prefills F16-cast the activations, a coarser step than the CPU float path; Vulkan reads F32 activations only in the multi-column GEMV used up to 16 tokens and in decode; prefills above 16 tokens, which includes the image prompt, take `matmul_pq2_0_f32_gemm_coopmat`, whose B cast is F16, 2^-11 relative, and is still linear in the measured range). So the earlier Vulkan figure is the faithful cost of the rounding and the CPU/CUDA figures are the int8 floor.
+
+Inferred, not measured here: that the CUDA figures (1.1e-3 image, 2.1e-3 text) are the same int8 floor, from the CUDA PQ2_0 path being the int8-mma W2A8 MMQ (GX1, #1222) and from the figures sitting in the CPU W2A8 floor's range; no float-activation CUDA control exists. The roughly 6x gap between CUDA text (2.1e-3) and the CPU reference (3.4e-4) is not explained (both are re-rolls of a floor of order 1e-3; the spread of re-rolls is wide, 6.6e-5 .. 1.5e-3, so it may be one more draw, but that is not shown).
+
+Consequence: the CPU 3.4e-4 and CUDA 1.1e-3 / 2.1e-3 KL above are the W2A8 noise floor that ANY perturbation of this size produces (a different F32 summation order gives 1.9e-4 on the CPU), not a measurement of BF16 tmp's own cost. The cost of the rounding is about 4e-8 (CPU, float activations) to 1.1e-7 .. 2.8e-6 (Vulkan, |dlogit| <= 0.02); on W2A8 backends it is hidden under that floor and is a re-roll of the same noise (no worse than the reduction order). On that evidence James withdrew the F32 exception on 2026-12-03 and made BF16 the default. Test bounds: CPU-vs-GPU parity of the real-model LoRA tests is set by the noise floor, not by the rounding; the CUDA text stage-0 bound stays 5e-3 (3x the largest CPU order spread of 1.5e-3, 2.4x the largest measured BF16 re-roll of 2.1e-3, 7x below the dropped-adapter effect 3.6e-2), the 3e-3 bound of the other stages is unchanged (Vulkan with the BF16 default re-measured against the CPU, `Bonsai25ImageLoraTests`), and the synthetic-fixture CUDA tests pin F32 tmp for their tight bounds, covering the BF16 default with its own looser bound. That the default IS BF16 is pinned per model by `LoraTmpDefaultTests` (CPU only, no device: CUDA dense hybrid, CUDA MoE hook, Vulkan dense hybrid, Vulkan MoE hybrid; the Vulkan ones also pin the F32 fallback without `storageBuffer16BitAccess` and for F32 factors; each of the four `?? false` mutants of the default was applied and killed by its test) and, on a device, by bit-identity of the default output to the explicit BF16 arm (`DefaultTmp_IsBf16` in the CUDA and Vulkan MoE LoRA classes); a plain decode with no adapter never reads `DOTLLM_LORA_TMP` (the CUDA decode-graph key ignores the mode without an adapter), and a bad value fails at model load. Not measured: a float-activation CUDA control, and the image prompt per site.
+
+Earlier CPU reference (2026-12-02, kept for its numbers). The CUDA kernel arithmetic is correct: the exact-RNE test, the one-hot packing test and the random-data bound test pass on the 3060, and `FusedKernel_Bf16Tmp_MatchesHostBf16Emulation_Elementwise` checks the output element by element against a host emulation on Bonsai shapes with outlier activations and a cancelling y0. A CPU reference with no GPU involved (`Bonsai25LoraTmpBf16CpuReferenceTests`: scalar delta, tmp optionally rounded to BF16 with RNE, everything else identical, text prompt) gives BF16 vs F32 tmp max KL 3.4e-4 / max |dlogit| 0.30 (per stage 3.4e-4 1.6e-4 2.6e-6 3.0e-8 8.3e-5), the same stage pattern as CUDA; merely changing the F32 summation order of tmp already moves the logits by KL 1.9e-4 / |dlogit| 0.22, and CUDA-vs-CPU parity sits at 2.6e-4 .. 3.3e-4. That note then called Vulkan the unexplained outlier; the control above shows it is the CPU and CUDA that are amplified.
+
+Order-noise floor and the CUDA text stage-0 parity bound (#2110, 2026-12-02). With F32 tmp the CUDA-vs-CPU text stage 0 (final prefill row, real adapter) was KL 3.0e-3
+against the 3e-3 bound (BF16 tmp 4.0e-4, the #2101 cuBLAS path 9.9e-4); stages 1-4 are 3.2e-5 .. 1.3e-4. To tell order noise from a real F32-path defect, the CPU
+model was run with the same adapter and prompt and nothing varied but how the F32 `tmp = x.B` is reduced (`Bonsai25LoraTmpBf16CpuReferenceTests`, CPU, stage 0 only; the adapter's own effect there is KL 3.6e-2):
+
+| tmp reduction (all F32 unless noted) | KL(normal CPU kernel, v) | KL(exact double, v) |
+|---|---|---|
+| sequential | 1.9e-4 | 7.1e-4 |
+| reverse | 6.4e-4 | 6.6e-5 |
+| CUDA kernel order, block 128, FMA (the shipped kernel) | 1.0e-3 | 2.2e-4 |
+| CUDA kernel order, block 128, no FMA | 2.7e-4 | 1.5e-3 |
+| CUDA kernel order, block 64 / 256 / 32 | 8.1e-4 / 4.1e-4 / 9.4e-4 | 3.7e-4 / 1.7e-4 / 1.3e-3 |
+| exact (double sum, rounded to F32) | 9.0e-4 | 0 |
+| sequential, then rounded to BF16 | 5.2e-4 | 2.8e-4 |
+
+Across all valid F32 reductions, the normal CPU kernel and exact, pairwise stage-0 KL runs from 6.6e-5 to 1.5e-3. The relative error of each F32 tmp against the exact sum is
+tiny on average (mean 1e-7 .. 1e-6 per projection; worst single site 7e-4 sequential, 3e-5 for the CUDA order), so the stage-0 sensitivity is not explained by a uniform tmp error (it
+responds to 1e-7-scale mean changes: that is the int8-activation digitisation isolated by the #2126 control above, and the earlier "~2^-9 relative" cancellation estimate is superseded). The conclusion is (a): 3.0e-3 is inside 2x of what two correct reductions already differ by on the CPU alone, the CUDA kernel's own order is
+closer to the exact sum than the normal CPU kernel is (2.2e-4 vs 9.0e-4), and the three CUDA variants (BF16 tmp 4.0e-4, cuBLAS 9.9e-4, F32 fused 3.0e-3) span the same
+decade as the CPU orders. The text stage-0 bound is therefore `Stage0TextBound` = 5e-3 (3x the largest CPU order spread, 1.5e-3), for that stage of that prompt only; all other
+stages and the image prompt keep 3e-3, and the test asserts the adapter's own effect (3.6e-2) is at least 5x the bound so a dropped adapter still fails it. Still to confirm on
+the 3060: the no-adapter CUDA-vs-CPU stage-0 KL on the same prompt (the test now prints it), to bound how much of 3.0e-3 is base-model rather than adapter noise.
+
 ## 6. Decision table: CLAUDE.md rule → evidence
 
 | CLAUDE.md rule (Precision & Expansion) | evidence | verdict |
@@ -843,9 +924,12 @@ PRs #1103, #1122, #1125, #1126.
 | Q2 | Vulkan qwen4exp | router BF16 → F32 | +0.117 GiB | open | #1145 |
 | Q3 | Vulkan qwen4exp | PLE BF16 → F32 device + host copy | +0.061 GiB device, +0.122 GiB host | open | #1145 |
 | Q4 | Vulkan qwen4exp | `hc_*_inject` BF16 → F32 | +7.5 MiB | open | #1145 |
-| Q5 | Vulkan qwen4exp | QSA KV F32 default; indexer keys F32 | 48 vs 24 KiB/token (12 → 6 GiB @262k) | open | #1145 |
+| Q5 | Vulkan qwen4exp | QSA KV F32 default; indexer keys F32 | K/V: **fixed by #2239 P1** (F16 default, Qwen4-35B 40 → 20 KiB/token; `q8_0` opt-in 11.25 KiB, #2254); indexer keys still F32 | QSA-layer K/V done; indexer keys and the MTP head's own K/V (Q9) open | #1145, #2239, #2254 |
+| QC1 | CUDA qwen4exp | QSA K/V stored F16 (#2180); the rule-1 evaluation of q8_0 below F16 was open | Qwen4-35B-A3B: 20,480 B/token at F16, **10,880 B/token at Q8_0** (-46.9 %; 34-byte ggml blocks, F16 scale) | **evaluated (#2254)**: Q8_0 K/V is an opt-in (`DOTLLM_CUDA_QWEN4EXP_KV=q8_0`), read in place (no expansion); **decision: F16 stays the default**; q8_0 is opt-in for long context on 12 GB cards. Measured (RTX 3060, real Qwen4-35B-A3B, one process): mean KL vs the llama.cpp CPU oracle f16 0.0229 / 0.0187 (wiki-c256 / 8K), q8_0 0.0257 / 0.0185 (gate 0.0389); pp512 about 0.8x, decode neutral; table in docs/CUDA.md | #2254 |
 | Q6 | Vulkan qwen4exp | activation scratch F32 @1024 planned rows | 3,753 MiB | open | #1138 |
 | Q7 | Vulkan qwen4exp | MTP head routed bank re-quantised Q8_0 → Q4_K/Q5_1 | smaller than file (lossy, not an expansion) | noted only | — |
+| Q8 | Vulkan qwen4exp | host-embedding stage `_embStageAbsorb` (#2239 V3b): the second host-visible F32 staging buffer for an MTP absorb recorded into the same submission as its forward (the first, `_embStage`, serves the forward). Rows are dequantised from the mmap'd table on the host and copied into `HiddenState`; storage is F32 because the hidden state is | `rows x hidden x 4` B, allocated at max(that, 1 MiB) and regrown to the largest absorb (a few MiB at most; one extra buffer beside `_embStage`) | open; staging scratch, not a resident table; same fate as `_embStage` under #1138 | #1138 |
+| Q9 | Vulkan qwen4exp | MTP head's own K/V cache is F32: `CreateMtpState` (`VulkanQwen4ExpTransformerModel.Mtp.cs:524`) calls `Q4CreateKvCache(len)`, whose storage defaults to F32 (`VulkanQwen3MoeHybridTransformerModel.Qwen4Exp.cs:181`), so #2239 P1's F16 default does not reach it | 1 attention layer x 2 x 2 KV heads x 256 x 4 B = 4 KiB/token (2 KiB at F16), small but a stored F32 K/V on a hot path | open (rule 1; needs the MTP draft step's attention to read F16/Q8_0, then KL + acceptance gate) | #1107, #2239 |
 | H1 | Vulkan hybrid | IQ4_NL / K-quant prefill on scalar F32 GEMMs (not an expansion; the missing MMQ/coopmat path) | Tev1 63 tok/s Strix, 3.7 tok/s Arc | hybrid-dense host now selects from the dense host's table (`VulkanDensePrefillGemmPolicy`): dp4a MMQ on Q8_1 rows for IQ4_NL and for K-quants below the coopmat crossover / without coopmat; weights stay packed | #1149 |
 | L2 | Vulkan LFM2 MoE | F32 KV (`VulkanNemotronHKvCache` F32 path) | per token | open; not measured | #1151 |
 

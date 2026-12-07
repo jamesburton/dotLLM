@@ -1,0 +1,6 @@
+#version 450
+// Shared-expert gate + up + SwiGLU in one int8-coopmat dispatch (#2239 P4); see mmq_cm1_main.glsl (MMQ_GATEUP).
+#extension GL_GOOGLE_include_directive : require
+#define MMQ_Q8_0 1
+#define MMQ_GATEUP 1
+#include "mmq_cm1_main.glsl"

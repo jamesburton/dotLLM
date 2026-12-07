@@ -116,8 +116,9 @@ public static partial class GgufModelConfigExtractor
         int convKernel = RequiredPositive(metadata, $"{arch}.ple.conv_kernel");
         int eos = RequiredInt(metadata, $"{arch}.ple.eos_token_id");
         int rowDim = RequiredPositive(metadata, $"{arch}.embedding_length_per_layer_input");
-        int? image = metadata.ContainsKey($"{arch}.ple.image_token_id")
-            ? RequiredInt(metadata, $"{arch}.ple.image_token_id")
+        // llama.cpp keeps the key as a plain uint32 that defaults to 0 and tests `!= 0` (qwen4exp.cpp ple_embd_token), so an explicit 0 is "absent".
+        int? image = metadata.ContainsKey($"{arch}.ple.image_token_id") && RequiredInt(metadata, $"{arch}.ple.image_token_id") is var img && img != 0
+            ? img
             : null;
 
         if (ngram < 2)

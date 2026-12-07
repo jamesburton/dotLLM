@@ -85,7 +85,7 @@ public sealed class ModelVariantsTests : IDisposable
     {
         var index = ModelVariantIndex.Embedded();
         var e = index.For("prism-ml/Ternary-Bonsai-2.5-27B-GGUF");
-        Assert.Equal(2, e.Count);
+        Assert.Equal(4, e.Count);   // heretic, kelsey, then the two LoRA adapter variants (#2111)
 
         Assert.Equal("OS-Software/Ternary-Bonsai-2.5-27B-Uncensored-Heretic-GGUF", e[0].Repo);
         Assert.Equal("Ternary-Bonsai-2.5-27B-Uncensored-Heretic-PQ2_0-mtp.gguf", e[0].File);
@@ -112,7 +112,7 @@ public sealed class ModelVariantsTests : IDisposable
 
     [Theory]
     [InlineData("not json")]
-    [InlineData("{\"version\":2,\"variants\":[]}")]
+    [InlineData("{\"version\":3,\"variants\":[]}")]
     [InlineData("{\"variants\":[]}")]
     public void Parse_RejectsMalformedDocumentsAndUnknownVersions(string json) =>
         Assert.Throws<ModelVariantIndexException>(() => ModelVariantIndex.Parse(json, "t"));

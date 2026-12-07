@@ -195,9 +195,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
                            ILoraAdapter? adapter, IMtpState? mtpState)
     {
-        if (adapter is not null)
-            throw new NotSupportedException("VulkanQwen3MoeHybridTransformerModel has no LoRA path.");
-        return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState);
+        return ForwardAdapter(tokenIds, positions, deviceId, kvCache, gdnState: null, adapter, mtpState);   // #2121: null adapter = the base path; MTP with an adapter is refused
     }
 
     /// <inheritdoc/>

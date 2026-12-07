@@ -266,6 +266,8 @@ internal sealed class ChunkCacheRuntime : IDisposable
             return "no model loaded";
         if (state.DiffusionGenerator is not null)
             return "diffusion model";
+        if (state.Generator?.DefaultAdapter is not null)
+            return "LoRA adapter variant";   // #2111: the encoder would run the served model with or without the adapter, and the keys could not tell which
         if (ServerStartup.IsHybridOrRecurrentCpuModel(state.Config, state.Model) || state.Model.RequiresPerSequenceState)
             return "recurrent or hybrid model";
         if (ServerModelIdentity.BackendTagFor(state.Options.ResolvedDevice ?? state.Options.Device) is null)

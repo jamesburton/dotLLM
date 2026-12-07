@@ -19,6 +19,10 @@ namespace DotLLM.Cuda;
 internal sealed unsafe class CudaMoeHostExperts : IDisposable
 {
     private readonly ComputeThreadPool? _pool;
+
+    /// <summary>The leg's compute pool (null with one thread). A host op that runs between legs (the Qwen4-Exp n-gram layer, #2184) borrows it instead of
+    /// starting a second set of spinning workers that would oversubscribe the cores.</summary>
+    internal ComputeThreadPool? Pool => _pool;
     private readonly bool _packedLegacyExperts;
     private float* _host;          // [hidden rows | routed rows | top-k weights], F32
     private long _hostFloats;
@@ -35,6 +39,43 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
     {
         _pool = threads >= 2 ? new ComputeThreadPool(threads) : null;
         _packedLegacyExperts = packedLegacyExperts;
+    }
+
+    /// <summary>Test seam (mutants of the CPU leg's runtime LoRA, #2184), default none.</summary>
+    internal enum LoraMutant
+    {
+        /// <summary>The real behaviour.</summary>
+        None,
+        /// <summary>Drops every <c>down_proj</c> expert delta, keeps gate and up.</summary>
+        DropDown,
+        /// <summary>Applies <c>alpha / rank</c> x 0.5.</summary>
+        HalfScale,
+        /// <summary>Looks every expert's delta up under expert id <c>(e + 1) % E</c>.</summary>
+        WrongExpert,
+    }
+
+    /// <summary>Test seam: the active CPU-leg LoRA mutant.</summary>
+    internal static LoraMutant TestLoraMutant { get; set; }
+
+    private sealed class MutatedAdapter(DotLLM.Core.Lora.ILoraAdapter inner, LoraMutant mutant, int numExperts) : DotLLM.Core.Lora.ILoraAdapter
+    {
+        public string Name => inner.Name;
+        public int Rank => inner.Rank;
+        public float Alpha => mutant == LoraMutant.HalfScale ? inner.Alpha * 0.5f : inner.Alpha;
+        public IReadOnlyList<string> TargetModules => inner.TargetModules;
+        public bool IsCompatible(DotLLM.Core.Models.ModelConfig baseConfig) => inner.IsCompatible(baseConfig);
+        public DotLLM.Core.Lora.LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, DotLLM.Core.Lora.LoraRegion region = DotLLM.Core.Lora.LoraRegion.Any)
+        {
+            if (mutant == LoraMutant.DropDown && projName.EndsWith(".down_proj", StringComparison.Ordinal)) return null;
+            if (mutant == LoraMutant.WrongExpert && projName.StartsWith("mlp.experts.", StringComparison.Ordinal))
+            {
+                int dot = projName.IndexOf('.', 12);
+                if (dot > 12 && int.TryParse(projName.AsSpan(12, dot - 12), out int e))
+                    projName = $"mlp.experts.{(e + 1) % numExperts}{projName.AsSpan(dot)}";
+            }
+            return inner.GetLayerWeights(layerIndex, projName, region);
+        }
+        public void Dispose() { }   // the inner adapter is owned by the caller
     }
 
     /// <summary>Routed experts computed on the CPU so far.</summary>
@@ -55,10 +96,12 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
     /// <param name="seqLen">Tokens in this call.</param>
     /// <param name="routedOutF32">Device F32 output <c>[seqLen, hidden]</c>; fully overwritten.</param>
     /// <param name="stream">Stream the upload is queued on.</param>
+    /// <param name="lora">Adapter whose <c>mlp.experts.{j}.*</c> deltas the CPU leg adds (#2143), or null. Passed per call, never kept on this shared object: a replayed decode graph (<see cref="EnqueueRun"/>) always computes with no adapter.</param>
+    /// <param name="loraLayer">Layer index <paramref name="lora"/> addresses.</param>
     public void Run(DotLLM.Models.Architectures.MoeLayerWeights moe, ReadOnlySpan<int> topkIdx, int seqLen, nint routedOutF32,
-        nint stream)
+        nint stream, DotLLM.Core.Lora.ILoraAdapter? lora = null, int loraLayer = -1)
     {
-        var rows = Compute(moe, topkIdx, seqLen, firstExpert: 0, out _);
+        var rows = Compute(moe, topkIdx, seqLen, firstExpert: 0, out _, lora, loraLayer);
         fixed (float* p = rows)
             CudaDriverApi.cuMemcpyHtoDAsync_v2(routedOutF32, (nint)p, (nuint)((long)rows.Length * sizeof(float)), stream).ThrowOnError();
     }
@@ -142,10 +185,11 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
     /// </summary>
     /// <returns>The host F32 rows <c>[seqLen, hidden]</c>, valid until the next call.</returns>
     public ReadOnlySpan<float> Compute(DotLLM.Models.Architectures.MoeLayerWeights moe, ReadOnlySpan<int> topkIdx, int seqLen,
-        int firstExpert, out int assignments)
+        int firstExpert, out int assignments, DotLLM.Core.Lora.ILoraAdapter? lora = null, int loraLayer = -1)
     {
         long t0 = Stopwatch.GetTimestamp();
         int hidden = moe.HiddenSize, k = moe.NumExpertsPerTok, numExperts = moe.NumExperts, inter = moe.IntermediateSize;
+        if (lora is not null && TestLoraMutant != LoraMutant.None) lora = new MutatedAdapter(lora, TestLoraMutant, numExperts);
         int total = seqLen * k;
         long rowFloats = (long)seqLen * hidden;
         float* hIn = _host, hOut = _host + rowFloats, hW = _host + 2 * rowFloats;
@@ -205,7 +249,7 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
                 numExperts: numExperts, numExpertsPerTok: k, hiddenSize: hidden, intermediateSize: inter, seqLen: seqLen,
                 sharedGateProj: default, sharedUpProj: default, sharedDownProj: default,
                 sharedIntermediateSize: 0, sharedExpertGate: default,
-                loraAdapter: null, loraLayer: -1,
+                loraAdapter: lora, loraLayer: loraLayer,
                 threadPool: _pool,
                 packedLegacyExperts: _packedLegacyExperts);
             ExpertsComputed += uniqueCount;

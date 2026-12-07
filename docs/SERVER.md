@@ -98,7 +98,9 @@ processors these fields drive. `POST /v1/completions` accepts the same sampling 
 > **Adapter selection**: `lora_adapter` (a dotLLM extension, not part of the OpenAI surface)
 > selects a registered LoRA adapter for this request on `/v1/chat/completions` and
 > `/v1/completions`. Omit it, or send null, to run the base model. An unknown name is a `400`
-> (`param: "lora_adapter"`) that lists the loaded adapters. `GET /v1/lora` lists the registered
+> (`param: "lora_adapter"`) that lists the loaded adapters. A model that cannot apply adapters (see the
+> [support matrix](LORA.md#lora-support-matrix-and-the-no-silent-drop-rule-2108)) answers `400` with
+> `code: "lora_not_supported"` rather than running the base model. `GET /v1/lora` lists the registered
 > names. Adapters are registered at run time with `POST /v1/lora/load` (`{"name", "path"}`, a
 > HuggingFace PEFT directory with `adapter_config.json` + `adapter_model.safetensors`) and removed
 > with `DELETE /v1/lora/{name}`. Both admin routes need `--allow-lora-admin` (otherwise `403`). A
@@ -471,8 +473,28 @@ During the activation hand-off (a request that just loaded a model keeps first u
 does not swap it away and force a reload) `/v1/status` reports `busy` with `busy_with: "req#N (activated <id>, preparing to generate)"`,
 and yielding requests count in `waiting_requests`.
 
-`/ready` answers 503 during a load. Requests arriving while a model loads queue behind it. Known gap: requests routed
-through the continuous-batch scheduler (streaming or not) bypass the lock, so they are not re-validated after a swap.
+`/ready` answers 503 during a load. Requests arriving while a model loads queue behind it. Requests routed
+through the continuous-batch scheduler (streaming or not) do not hold the lock while generating, but they are bound to their model
+the same way (#2116): each takes the lock briefly, re-activates the model it was admitted for if a swap replaced it, and captures that model's
+scheduler and tokenizer as a pair, so a request is never enqueued on another model's scheduler. A model with no scheduler (a "base + adapter"
+variant) takes the generator path. Binding does not release the #1023 activation grant: a request for another model still waits for the
+requester that just activated its model until that request ends (or the grant window passes), so it cannot dispose the scheduler under the
+generation.
+
+The prompt is rendered, and the context length checked, from a view captured together with the activated model's id
+(`ServerState.ActivateForRequestAsync`): its tokenizer, chat template, config, tool-call parser, options and profile (system prompt,
+sampling overlay). A swap between activation and rendering cannot give a request another model's template format, system prompt or
+tool-call parser. `/v1/messages/count_tokens` and `/v1/embeddings` use the same view. Not yet covered: the image-input path, the diffusion
+route and chunk-cache lookup still read live state (#2136, #2137, #2138).
+
+**503 when the admitted model is gone.** Two cases end in `ModelUnavailable`: the admitted model could not be re-activated when the request
+bound to its scheduler (or ran on the generator path), and a swap disposed the scheduler, or cancelled its in-flight sequences while the
+request's own token was untouched. The wire shape depends on the API: `/v1/chat/completions`, `/v1/completions`, `/api/generate`,
+`/api/chat` and the other OpenAI-shaped routes answer `503` with `{"error": {"type": "api_error", "code": "model_not_loaded", ...}}`;
+`/v1/messages` answers `503` with the Anthropic envelope `{"type": "error", "error": {"type": "api_error", ...}}`. `/v1/embeddings` reports
+it through its own error envelope with status 503. Once an SSE stream has started the same error is sent in-stream (`data: {"error": ...}`
+then `data: [DONE]` on the OpenAI shape; `event: error` on Anthropic's). A swap that lands mid-generation therefore ends the request with
+this error, never a bare 500 or a silently truncated stream. Tracked: nothing drains in-flight scheduler work before a swap (#2135).
 
 **SSE keep-alive.** A streaming request (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`) that waits - for a load or for the lock,
 in the model-activation phase as well as the generation phase - receives an SSE comment every 10 s:
@@ -573,6 +595,28 @@ variant, sha256 and size it was verified against; never written into the Hugging
 `GET /v1/models` (resident models; a profile reports its own `variant`), the ollama `/api/tags` entries and `dotllm list`; it is omitted for stock files.
 A copy fetched by other tools (`hf download`) is hashed once on first use, hardlinked (never copied) into the model store and recorded, so it is listed as downloaded and not hashed again; where no hardlink is possible (another volume) it is used in place and hashed on each resolution. The pinned revision's snapshot is tried first, so a newer snapshot of another revision cannot hide it. After a download the blob is hashed and so is any store entry that already existed (an older same-size stock pull is moved aside as `*.stale-<time>` and replaced by a link to the verified blob). A cached blob that does not match its own content-hash name is removed with its links so a retry downloads again; if the Hub serves other bytes than the index pins, the error names the snapshot and blob to remove. Index validation: `revision` must be a 40-character hex commit, `repo`/`base` an `owner/name` id, `file` plain `/`-separated names (no `..`, drive, `:stream`), and entries that share a base, quant and tag must each have a `source`. Error codes (`variant_not_found`, `variant_checksum_mismatch`, `variant_index_invalid`) are reported by `POST /v1/models/pull`, `POST /v1/models/load` and by chat/completion/embedding requests that trigger a load. The tray's pull dialog reads `/v1/models/variants`.
 Only Apache-2.0 entries are listed for now; there is no licence-acceptance flow.
+
+**Adapter variants (#2111): a variant that is the stock base plus a LoRA adapter.** An index entry with an `adapter` block (index version 2) pins the
+stock base file in its own `repo`/`file`/`revision`/`sha256` and the adapter (repo, file, revision, sha256, licence, default `scale`) in the block; both
+are verified, and the adapter is applied at runtime by the model's own generator (never merged). What the server guarantees:
+
+- **Identity.** The variant's model id is the stock base's id plus `+<tag>+<source>` (`.../Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf+abliterated+atomicchat-lora`).
+  It resolves to the stock base file but is a different model: residency, the model catalog, `/v1/models` and request matching key by the id, so a
+  request for the plain base id is answered by the stock model and a request for the variant id by base + adapter (the server activates the one asked for; with the default single resident model that is a swap, with `--max-resident-models` > 1 the other is stashed with its adapter intact). The adapter
+  belongs to the load: every activation recomputes it (the stock id after a variant inherits nothing), and a variant whose adapter is missing or fails
+  its sha256 fails the request with `model_not_found` / `variant_checksum_mismatch` instead of loading without it. `POST /v1/models/load` with an explicit `path` for a variant id (or a variant profile) is 400 `variant_path_conflict`: the path names one file, and the id would otherwise register the stock file under the variant's id.
+- **Every path applies it.** The adapter is the *default adapter of that model's `TextGenerator`*, so chat, completions, the Anthropic Messages route,
+  the Ollama routes and tool calling all run it with no per-endpoint wiring. The continuous-batch scheduler is not built for such a model (its batch
+  forward carries no adapter), MTP and DFlash stay on where the model claims `IModel.SupportsMtpWithAdapter` (#2143: the verify forwards carry the adapter, so greedy text equals `--no-mtp`; the Qwen3.5 dense hybrid on CPU, Vulkan and CUDA) and are off elsewhere, recurrent prefix checkpoints taken
+  under an adapter are never left for a base request to restore, `/v1/chunk-cache` annotations are ignored, and a generation session is refused.
+  A request-level `lora_adapter` on a variant model is a 400 (it would stack on, or be ignored by, the variant's own adapter).
+- **Where it is chosen.** `dotllm serve <base> --variant abliterated:atomicchat-lora`, a request/`/v1/models/load` naming the variant id, or a model
+  profile whose `variant` is the entry. `POST /v1/models/pull` with such a variant downloads the adapter, then the stock base, and completes when both
+  match their pins; the job reports `adapter_path` and `adapter_sha256`. `GET /v1/models/variants` shows an `adapter` object (pin, scale, `model_id`).
+- **Listings.** `GET /v1/models` adds `variant_adapter` (`repo/file` of the adapter) beside `variant`; `GET /v1/models/available` lists the pair as one row
+  (`variant_adapter` set, `full_path` = the stock base, load it by `model_id`, never by path) and hides the adapter GGUF itself; `/api/tags` lists it under
+  its own id. The sidecar sits on the **adapter** (`kind: "adapter"`, `scale`, `applies_to`); the stock base never gets one, so it keeps listing as stock.
+  The stock base's verification is cached beside it as `<file>.dotllm-verified.json` (sha256 + length + write time; the file is hashed again when its length or write time changed). The adapter itself is small and is hashed on every resolve.
 
 ## Custom models: `model add`, profiles (Modelfile equivalent), `ps` / `stop` (#716)
 
@@ -1056,7 +1100,7 @@ The model sizes its K/V + indexer caches at load, so the window it serves (`/pro
 `context_length_exceeded` check) is that capacity, not the checkpoint's 262,144. Before #1324 the server advertised the checkpoint
 window while the caches held 8192 tokens, so a long reply threw an unhandled `NotSupportedException` mid-stream.
 
-* `serve` stores K/V as **F16** (24 KiB/token; 31.5 KiB with the indexer keys) unless `DOTLLM_VK_QWEN4EXP_KV` is set; the default
+* K/V is stored as **F16** (the default everywhere since #2239 P1; `DOTLLM_VK_QWEN4EXP_KV=f32|q8_0` overrides); the default
   window is **32768** (8192 with F32 K/V). `--ctx-size N` (or `DOTLLM_VK_QWEN4EXP_CONTEXT`, which wins) requests another window,
   capped at the checkpoint's and reduced to the largest that the device residency plan fits (the load log says so).
 * Growth is lazy: the capacity is only *reserved* in the plan; a sequence allocates what it uses.

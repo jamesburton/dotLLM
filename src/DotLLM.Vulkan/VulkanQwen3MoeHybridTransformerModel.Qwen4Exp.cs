@@ -21,6 +21,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>Grows the per-forward scratch to <paramref name="seqLen"/> rows; true when buffers were re-created (descriptor caches were dropped).</summary>
     internal bool Q4EnsureCapacity(int seqLen)
     {
+        _submit.DrainPipelined();   // never re-create scratch / reset descriptor pools under submissions an aborted forward left in flight (#2239 V4)
         bool resized;
         try { resized = _state.EnsureCapacity(seqLen); }
         catch (Interop.VulkanException e) when (e.ErrorCode is -2 or -1)   // out of device / host memory (#880)
@@ -68,8 +69,120 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
             Config.NumAttentionHeads, _weights.Layers[layer].Attention!.Value.NumKvHeads, Config.HeadDim, kvCache);
 
     /// <summary>MoE on the block input already in <c>NormOutput</c>; the caller staged a copy of it in <c>MoeSharedInput</c> (no post-attention norm exists). Result lands in <c>NormOutput</c>.</summary>
-    internal void Q4RecordMoe(nint cmdBuf, VulkanQwen3MoeMoeUpload.LayerBundle bundle, int seqLen)
-        => RecordMoeLayer(cmdBuf, bundle, postAttnNormWeight: null, seqLen, Config.HiddenSize, Config.NormEpsilon);
+    internal void Q4RecordMoe(nint cmdBuf, VulkanQwen3MoeMoeUpload.LayerBundle bundle, int seqLen, int layer = -1)
+    {
+        if (_currentLora is not null && layer < 0) throw new InvalidOperationException("A LoRA adapter is active but the MoE record was not told its layer.");
+        _loraLayer = layer;   // both branches below record the MoE with this layer's LoRA sites
+        // Diagnostics only (#2239 S0), both off by default: the class suffix labels the MoE stage rows, the census logs per-layer counter deltas.
+        if (MoeStageProfileEnabled) Q4MoeClass = Q4MoeClassLast = MoeClassLabel(bundle);
+        _q4RouteLayer = layer;
+        if (!Q4CensusEnabled) { RecordMoeLayer(cmdBuf, bundle, postAttnNormWeight: null, seqLen, Config.HiddenSize, Config.NormEpsilon); Q4MoeClass = null; return; }
+        var moe0 = (long[])MoePathCounts.Clone(); var sr0 = (long[])SmallRowPathCounts.Clone(); long f0 = Q4MoeFusedLayers, c0 = Q4CombineFusedLayers;
+        RecordMoeLayer(cmdBuf, bundle, postAttnNormWeight: null, seqLen, Config.HiddenSize, Config.NormEpsilon);
+        var parts = new List<string>();
+        foreach (var p in Enum.GetValues<MoePath>()) if (MoePathCounts[(int)p] != moe0[(int)p]) parts.Add($"{p}+{MoePathCounts[(int)p] - moe0[(int)p]}");
+        foreach (var p in Enum.GetValues<SmallRowPath>()) if (SmallRowPathCounts[(int)p] != sr0[(int)p]) parts.Add($"{p}+{SmallRowPathCounts[(int)p] - sr0[(int)p]}");
+        if (Q4MoeFusedLayers != f0) parts.Add("Q4MoeFused");
+        if (Q4CombineFusedLayers != c0) parts.Add("Q4CombineFused");
+        Q4MoeClass = null;
+        Q4CensusLog.Add((layer, seqLen, MoeClassLabel(bundle), string.Join(" ", parts)));
+    }
+
+    /// <summary>
+    /// Diagnostic (#2239 multi-row experts), timing/analysis only, off by default: 1 = capture the 2..8-row top-k expert ids of every layer
+    /// (read with <see cref="Q4TakeRouteCapture"/>); 2 = overwrite rows 1..N-1 of the ids with row 0's (perfect expert reuse ceiling arm: OUTPUTS ARE GARBAGE).
+    /// </summary>
+    internal static int Q4RouteDebug { get; set; }
+    private int _q4RouteLayer = -1;
+    private VulkanDevice.Buffer? _q4RouteCapture;
+    private const int RouteCaptureSlots = 64;
+    internal const int RouteFullLayers = 64, RouteFullRows = 2048, RouteFullSlots = RouteFullRows * 8;
+    private VulkanDevice.Buffer? _q4RouteFull, _q4RouteReplayBuf;
+    private int[]? _q4RouteReplaySrc;
+    /// <summary>Diagnostic (#2239 P8): <c>[RouteFullLayers][RouteFullSlots]</c> top-k ids replayed while <see cref="Q4RouteDebug"/> = 4.</summary>
+    internal static int[]? Q4RouteReplay { get; set; }
+
+    /// <summary>Reads back the ids captured by <see cref="Q4RouteDebug"/> = 3: <c>[RouteFullLayers][RouteFullSlots]</c>.</summary>
+    internal int[] Q4TakeRouteFull()
+    {
+        var raw = new float[RouteFullLayers * RouteFullSlots];
+        if (_q4RouteFull is null) return new int[raw.Length];
+        _device.Download(_q4RouteFull, raw);
+        return System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(raw.AsSpan()).ToArray();
+    }
+
+    private void RecordRouteDebug(nint cmdBuf, int seqLen, int topK)
+    {
+        int bytes = seqLen * topK * sizeof(int);
+        if (Q4RouteDebug == 1 && _q4RouteLayer >= 0 && seqLen * topK <= RouteCaptureSlots)
+        {
+            _q4RouteCapture ??= _device.AllocateDeviceLocal(256L * RouteCaptureSlots * sizeof(int));
+            if (_q4RouteLayer >= 256) return;
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+            RecordCopyBufferRange(cmdBuf, _state.MoeTopkIndices, _q4RouteCapture, 0, (ulong)(_q4RouteLayer * RouteCaptureSlots * sizeof(int)), (ulong)bytes);
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+        }
+        else if (Q4RouteDebug == 3 && _q4RouteLayer is >= 0 and < RouteFullLayers && seqLen <= RouteFullRows && topK <= 8)
+        {
+            // #2239 P8: capture every row's top-k ids of every layer (real-vs-random routing histograms).
+            _q4RouteFull ??= _device.AllocateDeviceLocal((long)RouteFullLayers * RouteFullSlots * sizeof(int));
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+            RecordCopyBufferRange(cmdBuf, _state.MoeTopkIndices, _q4RouteFull, 0, (ulong)((long)_q4RouteLayer * RouteFullSlots * sizeof(int)), (ulong)bytes);
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+        }
+        else if (Q4RouteDebug == 4 && _q4RouteLayer is >= 0 and < RouteFullLayers && seqLen <= RouteFullRows && topK <= 8 && Q4RouteReplay is { } replay)
+        {
+            // #2239 P8: replay a captured routing (ids only; the router weights stay this forward's) so the MoE runs another prompt's
+            // expert histogram on this prompt's activations. Timing attribution only: OUTPUTS ARE GARBAGE.
+            if (_q4RouteReplayBuf is null || _q4RouteReplaySrc != replay)
+            {
+                _q4RouteReplayBuf?.Dispose();
+                _q4RouteReplayBuf = _device.AllocateDeviceLocal((long)replay.Length * sizeof(int));
+                _device.Upload(System.Runtime.InteropServices.MemoryMarshal.Cast<int, float>(replay.AsSpan()), _q4RouteReplayBuf);
+                _q4RouteReplaySrc = replay;
+            }
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+            RecordCopyBufferRange(cmdBuf, _q4RouteReplayBuf, _state.MoeTopkIndices, (ulong)((long)_q4RouteLayer * RouteFullSlots * sizeof(int)), 0, (ulong)bytes);
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+        }
+        else if (Q4RouteDebug == 2)
+        {
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+            for (int r = 1; r < seqLen; r++)
+                RecordCopyBufferRange(cmdBuf, _state.MoeTopkIndices, _state.MoeTopkIndices, 0, (ulong)(r * topK * sizeof(int)), (ulong)(topK * sizeof(int)));
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+        }
+    }
+
+    /// <summary>Reads back the ids captured by <see cref="Q4RouteDebug"/> = 1: <c>[layers][RouteCaptureSlots]</c>, valid slots = rows * topK.</summary>
+    internal int[] Q4TakeRouteCapture(int layers)
+    {
+        var raw = new float[layers * RouteCaptureSlots];
+        if (_q4RouteCapture is null) return new int[raw.Length];
+        _device.Download(_q4RouteCapture, raw);
+        return System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(raw.AsSpan()).ToArray();
+    }
+
+    /// <summary>Diagnostic (#2239 S0): per-layer record of which MoE arms ran (counter deltas around one <see cref="Q4RecordMoe"/>). Off unless <see cref="Q4CensusEnabled"/>.</summary>
+    internal static bool Q4CensusEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_CENSUS") == "1";
+    internal readonly List<(int Layer, int Rows, string Class, string Paths)> Q4CensusLog = new();
+
+    /// <summary>Layer-class suffix appended to MoE stage labels while stage profiling is on, e.g. <c>[IQ4_XS/Q5_K]</c> = gate+up type / down type.</summary>
+    internal string? Q4MoeClass;
+    internal string? Q4MoeClassLast;
+    private static string MoeClassLabel(VulkanQwen3MoeMoeUpload.LayerBundle b)
+        => $"[{b.W1QuantType}{(b.W3QuantType == b.W1QuantType ? "" : "+" + b.W3QuantType)}/{b.W2QuantType}]";
+
+    /// <summary>The delta of a qwen4exp site the host records itself (the gated-residual mixers, #2252): <paramref name="proj"/> of <paramref name="layer"/> (-1 = the head mixer), a no-op without an active adapter or a staged entry.</summary>
+    internal void Q4RecordLora(nint cmdBuf, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int rows, int inputDim, int outputDim)
+        => ApplyLoraVk(cmdBuf, layer, proj, x, y, rows, inputDim, outputDim);
+
+    /// <summary>True while a LoRA adapter is active and targets <paramref name="proj"/> of <paramref name="layer"/> (lets a host skip a fused path that has no delta hook).</summary>
+    /// <remarks>A non-counting probe (<see cref="VulkanLoraAdapter.Has(int, string)"/>, #2219): the delta's own apply is the read. Honours the wrong-layer mutants like the apply.</remarks>
+    internal bool Q4LoraTargets(int layer, string proj) => _currentLora is { } l && l.Scale != 0f && l.Has(LoraLayerOf(layer), proj);
+
+    /// <summary>Test seam (#2252): the active LoRA mutant, for the host-side mutants (<see cref="LoraMutantVk.InjectAfterActivation"/>).</summary>
+    internal LoraMutantVk Q4LoraMut => LoraMut;
 
     internal void Q4RecordMatmul(nint cmdBuf, VulkanDevice.Buffer weights, QuantizationType qt, VulkanDevice.Buffer input,
         VulkanDevice.Buffer output, int outputDim, int inputDim, int seqLen, bool xqReady = false)
@@ -88,6 +201,19 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         return true;
     }
 
+    /// <summary>
+    /// #2239 D2: records the gated-residual low-rank down (<paramref name="m0"/> rows of <paramref name="down"/> into <paramref name="yDown"/>) and the inject
+    /// projection (<paramref name="m1"/> rows of <paramref name="inject"/> into <paramref name="yInject"/>) as one F32-activation Q8_0 GEMV over
+    /// <paramref name="x"/>. False when the paired kernel is unavailable (the caller records the two projections itself).
+    /// </summary>
+    internal bool Q4RecordGrDownInjectPair(nint cmdBuf, VulkanDevice.Buffer down, VulkanDevice.Buffer inject, VulkanDevice.Buffer x,
+        VulkanDevice.Buffer yDown, VulkanDevice.Buffer yInject, int m0, int m1, int k)
+    {
+        if (_kernels.GrDownInjectPair is not { } pair) return false;
+        pair.Record(cmdBuf, down, inject, x, yDown, yInject, m0, m1, k);
+        return true;
+    }
+
     /// <summary>Test hook (#885): GEMVs recorded through the wide Q8_0 MMVQ twins.</summary>
     internal long Q4WideDispatches { get; private set; }
 
@@ -100,6 +226,13 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// False when the Q8 MMVQ kernels are unavailable or the row does not fit.
     /// </summary>
     internal bool Q4PrepareQ8Row(nint cmdBuf, VulkanDevice.Buffer input, int k) => TryPrepareQ8Activations(cmdBuf, input, k);
+
+    /// <summary>
+    /// 2..8 rows (#2239): quantizes <paramref name="n"/> rows of <paramref name="input"/> into the shared activation scratch, behind a barrier, so several
+    /// Q8_0 multi-column GEMVs over the same rows can then be recorded with <c>xqReady: true</c>. False when the small-row Q8 path does not apply.
+    /// </summary>
+    internal bool Q4PrepareQ8Rows(nint cmdBuf, VulkanDevice.Buffer input, int k, int n)
+        => SmallRowQ8(n) && (k & 31) == 0 && SmallRowQ8Prepare(cmdBuf, input, k, n, xqReady: false);
 
     internal static void Q4Copy(nint cmdBuf, VulkanDevice.Buffer src, VulkanDevice.Buffer dst, ulong srcOffset, ulong dstOffset, ulong size)
         => RecordCopyBufferRange(cmdBuf, src, dst, srcOffset, dstOffset, size);
@@ -118,9 +251,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
 /// </summary>
 internal interface IQ4AttentionHook
 {
-    /// <remarks><paramref name="kvStorage"/> is the element format of <paramref name="kSrc"/> / <paramref name="vSrc"/>; an F16 cache MUST be handled (true), the dense kernels cannot read it.</remarks>
+    /// <remarks><paramref name="kvStorage"/> is the element format of <paramref name="kSrc"/> / <paramref name="vSrc"/>; a non-F32 cache (F16 or Q8_0) MUST be handled (true), the dense kernels cannot read it.</remarks>
     bool RecordAttention(nint cmd, int layer, int seqLen, ReadOnlySpan<int> positions, VulkanDevice.Buffer kSrc, VulkanDevice.Buffer vSrc,
         VulkanKvStorage kvStorage = VulkanKvStorage.F32);
+
+    /// <summary>
+    /// #2239 P9: optional early issue of this layer's indexer key / query projections in the q projection's barrier window (they read NormOutput and write indexer scratch only).
+    /// Returns true when recorded; <see cref="RecordAttention"/> then skips them. Default: not supported.
+    /// </summary>
+    bool RecordIndexerProjection(nint cmd, int layer, int seqLen, ReadOnlySpan<int> positions) => false;
 
     /// <summary>Kernels that convert the F32 K/V rows into an F16 cache (null when F16 caches are unsupported).</summary>
     Kernels.Qwen4ExpQsaKernels? F16Writer { get; }

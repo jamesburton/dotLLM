@@ -179,6 +179,7 @@ public static class Qwen35MoeConfigExtractor
             TiedEmbeddings = tieEmbeddings,
             HybridLayout = hybridLayout,
             GdnConfig = gdnConfig,
+            GdnValueHeadsHfGrouped = true,
             Moe = moeConfig,
             ChatTemplate = null,
         };

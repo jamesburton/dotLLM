@@ -167,7 +167,7 @@ internal sealed class ModelShowCommand : Command<ModelShowCommand.Settings>
         try
         {
             path = variantSpec is not null
-                ? ModelVariantStore.FindVerifiedLocal(ModelVariantIndex.SelectFor(reference, null, variantSpec))
+                ? ModelVariantStore.FindResolvedLocal(ModelVariantIndex.SelectFor(reference, null, variantSpec))?.ModelPath
                 : ModelResolver.ResolveLocal(reference);
         }
         catch (AmbiguousModelReferenceException ex) { GgufFileResolver.PrintAmbiguous(ex); return 1; }

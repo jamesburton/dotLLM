@@ -24,6 +24,13 @@ namespace DotLLM.Models.Architectures;
 /// </summary>
 public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotLLM.Core.Diagnostics.IResidualModifierHost, DotLLM.Core.Diagnostics.IHiddenStateTapHost
 {
+    /// <summary>Applies a runtime LoRA adapter (#2108, #2121): routed experts, GDN, attention and the shared expert (<see cref="Qwen3MoeHybridLora"/>); an entry with no hook is refused whole (<see cref="RequireAdapterAcceptable"/>).</summary>
+    public bool SupportsRuntimeLora => true;
+
+    /// <inheritdoc/>
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
     private const int Q8_0BlockBytes = QuantFormat.Q8_0BlockBytes;
     private const int Q8_0GroupSize = QuantFormat.LegacyGroupSize;
 
@@ -995,6 +1002,67 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
         => Forward(tokenIds, positions, deviceId, kvCache, gdnState: null);
 
     /// <summary>
+    /// Refuses, before any compute or state change, an adapter that targets a projection this class has no apply site for (#2108, #2121). Routed-expert, GDN,
+    /// full-attention and shared-expert projections have a hook; anything else (the router, the shared-expert gate vector, a bare dense FFN name) used to be
+    /// skipped silently, which is a partly ignored adapter.
+    /// </summary>
+    private void ValidateAdapterSites(ILoraAdapter adapter) => RequireAdapterAcceptable(adapter);
+
+    private ILoraAdapter? _validatedAdapter;   // the last adapter that passed validation: the per-forward call is one reference compare
+
+    /// <inheritdoc/>
+    /// <remarks>Sites first (no model state needed), then fit against this model's layers / layer kinds / experts / shapes; cached per adapter instance (no per-forward walk or allocation).</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _validatedAdapter)) return;
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(Qwen3MoeHybridTransformerModel));   // #2171
+        Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(Qwen3MoeHybridTransformerModel));
+        var moe = Config.Moe!;
+        Qwen3MoeHybridLora.RequireFit(adapter, nameof(Qwen3MoeHybridTransformerModel), Config.NumLayers, Config.HiddenSize,
+            layer => moe.IsMoeLayer(layer) ? (moe.NumExperts, moe.MoeIntermediateSize) : (0, 0),
+            NonExpertSiteShape);
+        _validatedAdapter = adapter;
+    }
+
+    /// <summary>Base-projection (input, output) dims of a non-expert LoRA site, or null when the layer has no such projection.</summary>
+    private (int In, int Out)? NonExpertSiteShape(int layer, string proj)
+    {
+        var lw = _layers[layer];
+        var kind = Qwen3MoeHybridLora.Classify(proj);
+        if (kind == Qwen3MoeHybridLora.SiteKind.Router) return lw.Moe.NumExperts > 0 ? (Config.HiddenSize, lw.Moe.NumExperts) : null;
+        if (kind == Qwen3MoeHybridLora.SiteKind.SharedGateVector)
+            return lw.Moe.HasSharedExpert && lw.Moe.SharedExpertGate is { Length: > 0 } ? (Config.HiddenSize, 1) : null;
+        if (kind == Qwen3MoeHybridLora.SiteKind.Shared)
+        {
+            // One shared expert with its own weights (F32 or raw quant view).
+            var m = lw.Moe;
+            if (!m.HasSharedExpert || m.NumSharedExperts != 1) return null;
+            int sI = m.SharedIntermediateSize;
+            return proj == Qwen3MoeHybridLora.SharedDownProj ? (sI, Config.HiddenSize) : (Config.HiddenSize, sI);
+        }
+        if (lw.Gdn is { } g)
+            return proj switch
+            {
+                "in_proj_qkv" => (g.QkvInputDim, g.QkvOutputDim),
+                "in_proj_z" => (g.GateInputDim, g.GateOutputDim),
+                "in_proj_a" => (g.AlphaInputDim, g.AlphaOutputDim),
+                "in_proj_b" => (g.BetaInputDim, g.BetaOutputDim),
+                "out_proj" => (g.OutInputDim, g.OutOutputDim),
+                _ => null,
+            };
+        if (lw.FullAttn is { } a)
+            return proj switch
+            {
+                "q_proj" => (a.QInputDim, a.QOutputDim),
+                "k_proj" => (a.KInputDim, a.KOutputDim),
+                "v_proj" => (a.VInputDim, a.VOutputDim),
+                "o_proj" => (a.OInputDim, a.OOutputDim),
+                _ => null,
+            };
+        return null;
+    }
+
+    /// <summary>
     /// LoRA-aware forward. When <paramref name="adapter"/> is non-null, the routed MoE
     /// FFN sub-layer (present on every layer of this architecture) adds the per-expert
     /// LoRA delta for any <c>mlp.experts.{j}.{gate,up,down}_proj</c> entry the adapter
@@ -1004,20 +1072,12 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Scope: ONLY the routed-expert MoE projections are LoRA-adapted here. The GDN
-    /// (Gated DeltaNet) recurrent-mixing projections (qkv/gate/alpha/beta/out — see
-    /// <see cref="ForwardGdnBody"/>) and the full-attention q/k/v/o projections (see
-    /// <see cref="ForwardFullAttnBody"/>) have no LoRA hook on this class — wiring
-    /// those is separate, out-of-scope future work. An adapter entry that targets one
-    /// of those projection names is simply never looked up by this class, so it is a
-    /// silent no-op — same contract as <see cref="LoraAdapter.GetLayerWeights"/>
-    /// returning <see langword="null"/> for any <c>(layer, proj)</c> key nobody
-    /// queries. This class deliberately does NOT call <c>adapter.IsCompatible(Config)</c>
-    /// (unlike <c>TransformerModel.ValidateAdapterForModel</c>): a whole-adapter
-    /// compatibility gate would reject an otherwise-useful adapter that ALSO carries
-    /// entries for GDN/full-attention projections outside this class's generic
-    /// q/k/v/o-or-gate/up/down shape switch, even though those entries are harmless
-    /// here. Per-expert MoE shape mismatches are still caught — and throw — inside
+    /// Scope (#2121, <see cref="Qwen3MoeHybridLora"/>): the routed experts, the GDN recurrent-mixing projections (qkv/z/a/b/out — see
+    /// <see cref="ForwardGdnBody"/>), the full-attention q/k/v/o projections (see <see cref="ForwardFullAttnBody"/>) and the shared expert are
+    /// LoRA-adapted. An adapter entry with no hook (the router, the shared-expert gate vector, a bare dense FFN name) or that does not fit the model is REFUSED
+    /// up front (<c>ValidateAdapterSites</c>) with the site named: such entries used to be skipped silently, which is a partly ignored adapter. This class deliberately does NOT call <c>adapter.IsCompatible(Config)</c>
+    /// (unlike <c>TransformerModel.ValidateAdapterForModel</c>).
+    /// Per-expert MoE shape mismatches are still caught — and throw — inside
     /// <c>MoeSwiGluMlp</c>'s own <c>ApplyLoraDelta</c> at the point an entry actually
     /// matches and is about to be applied.
     /// </para>
@@ -1033,6 +1093,7 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
         if (adapter is null)
             return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null);
 
+        ValidateAdapterSites(adapter);
         _currentAdapter = adapter;
         try
         {
@@ -1087,6 +1148,7 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
         if (adapter is null)
             return ForwardCore(tokenIds, ReadOnlySpan<float>.Empty, positions, deviceId, kvCache, null,
                                firstLayer: 0, layerCount: _layers.Length, hiddenOut: Span<float>.Empty, mtpState, lastTokenLogitsOnly)!;
+        ValidateAdapterSites(adapter);
         _currentAdapter = adapter;
         try
         {
@@ -1530,11 +1592,9 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
     /// <para>
     /// The single-request <see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, ILoraAdapter?)"/>
     /// overload now supports per-expert MoE LoRA (see its remarks for scope), but batched
-    /// dispatch through this method still rejects adapter-bearing requests up-front — same
-    /// shape as the Vulkan host's override. Wiring <see cref="SequenceForwardRequest.Adapter"/>
-    /// through the per-seq loop below is straightforward (each iteration could call the
-    /// 5-arg adapter overload) but is left for a follow-up so this change stays scoped to
-    /// the single-Forward MoE call-site fix. Per-seq fusion across the GDN scan + MoE
+    /// dispatch through this method applies each request's own <see cref="SequenceForwardRequest.Adapter"/>
+    /// (#2143; it used to refuse one): every adapter is validated before any compute and the
+    /// loop below sets it around that request's forward only. Per-seq fusion across the GDN scan + MoE
     /// routing is not viable (the scan is per-token recurrent and the MoE routing mask is
     /// per-token); this override simply loops Forward, trading the per-iter
     /// dispatch-overhead amortisation for correctness.
@@ -1546,13 +1606,10 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
 
+        // #2143: each request runs with its OWN adapter (or none): validated for every request before any compute, applied around that
+        // request's forward only, so a mixed batch (adapter A, adapter B, none) never lets one request's adapter reach another.
         for (int i = 0; i < requests.Count; i++)
-        {
-            if (requests[i].Adapter is not null)
-                throw new NotSupportedException(
-                    "Qwen3MoeHybridTransformerModel.ForwardBatch does not support LoRA adapters " +
-                    "(no Qwen3MoeHybrid LoRA path today). Re-issue the request without an adapter.");
-        }
+            if (requests[i].Adapter is { } a) ValidateAdapterSites(a);
 
         DotLLM.Core.Diagnostics.AbortableTapKvGuard.RefuseAbortableBatch(_taps.Current);
         var results = new ITensor[requests.Count];
@@ -1563,8 +1620,13 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
             {
                 var r = requests[i];
                 _tapSeqId = i;
-                results[i] = ForwardCore(r.TokenIds.Span, ReadOnlySpan<float>.Empty, r.Positions.Span, deviceId, r.KvCache, r.GdnState,
-                firstLayer: 0, layerCount: _layers.Length, hiddenOut: Span<float>.Empty, null, r.LastTokenLogitsOnly)!;
+                _currentAdapter = r.Adapter;
+                try
+                {
+                    results[i] = ForwardCore(r.TokenIds.Span, ReadOnlySpan<float>.Empty, r.Positions.Span, deviceId, r.KvCache, r.GdnState,
+                        firstLayer: 0, layerCount: _layers.Length, hiddenOut: Span<float>.Empty, null, r.LastTokenLogitsOnly)!;
+                }
+                finally { _currentAdapter = null; }
                 done++;
             }
         }
@@ -1600,6 +1662,7 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
             new Span<float>((float*)_state.GdnConvInput, (dC - 1 + T) * convDim), new Span<float>((float*)_state.GdnQBuf, T * kDim),
             new Span<float>((float*)_state.GdnKBuf, T * kDim), new Span<float>((float*)_state.GdnVBuf, T * vDim),
             new Span<float>((float*)_state.GdnOut, T * vDim));
+        _gdnLoraLayer = absoluteLayerIdx;
         GdnTokenMixer.Forward(gdnW, _gdn, absoluteLayerIdx, _gdnLayerOrdinal[absoluteLayerIdx], T, hiddenSize, eps, GdnOutputGate.SiLu,
                               new ReadOnlySpan<float>(normOut, T * hiddenSize), new Span<float>(normOut, T * hiddenSize),
                               _gdnGemm ??= GdnGemmAdapter, scratch, gdnCache);
@@ -1611,7 +1674,26 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
     {
         fixed (float* b = input)
         fixed (float* c = output)
+        {
             Gemm(weight, qt, b, c, outDim, inDim, seqLen, preQuantizedInput: null);
+            // #2121: the delta joins the projection output; for out_proj the input is the gated scan output and the output is the (aliased) normOut.
+            if (_currentAdapter is not null)
+                ApplyLora(_gdnLoraLayer, projection switch
+                {
+                    GdnProjection.Qkv => "in_proj_qkv", GdnProjection.Gate => "in_proj_z", GdnProjection.Alpha => "in_proj_a",
+                    GdnProjection.Beta => "in_proj_b", _ => "out_proj",
+                }, b, c, seqLen, inDim, outDim);
+        }
+    }
+
+    private int _gdnLoraLayer;
+
+    /// <summary>Adds the active adapter's delta for (<paramref name="layer"/>, <paramref name="proj"/>) to <paramref name="y"/> when it targets that site (#2121); a scale of 0 leaves <paramref name="y"/> untouched.</summary>
+    private void ApplyLora(int layer, string proj, float* x, float* y, int seqLen, int inDim, int outDim)
+    {
+        var a = _currentAdapter;
+        if (a is null || a.Alpha == 0f) return;
+        LoraProjection.Apply(a, layer, proj, x, y, seqLen, inDim, outDim, _threadPool);
     }
 
     /// <summary>
@@ -1646,6 +1728,7 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
 
         // 1. Fused Q+Gate projection.
         Gemm(attn.QWeight, attn.QQuantType, normOut, qgBuf, attn.QOutputDim, attn.QInputDim, seqLen, preQuantizedInput: null);
+        ApplyLora(layer, "q_proj", normOut, qgBuf, seqLen, attn.QInputDim, attn.QOutputDim);   // #2121: on the FUSED [q | gate] output, before the de-interleave
         if (TensorDump.Enabled)
             TensorDump.Dump2D($"blk.{layer}.fa_qg", qgBuf, seqLen, qgElems);
 
@@ -1676,6 +1759,8 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
         // 3. K and V projections.
         Gemm(attn.KWeight, attn.KQuantType, normOut, k, attn.KOutputDim, attn.KInputDim, seqLen, preQuantizedInput: null);
         Gemm(attn.VWeight, attn.VQuantType, normOut, v, attn.VOutputDim, attn.VInputDim, seqLen, preQuantizedInput: null);
+        ApplyLora(layer, "k_proj", normOut, k, seqLen, attn.KInputDim, attn.KOutputDim);   // #2121: before QK-norm / RoPE, as the base k
+        ApplyLora(layer, "v_proj", normOut, v, seqLen, attn.VInputDim, attn.VOutputDim);
         if (TensorDump.Enabled)
         {
             TensorDump.Dump2D($"blk.{layer}.fa_k", k, seqLen, numKvHeads * headDim);
@@ -1771,6 +1856,7 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
 
         // 8. Output projection.
         Gemm(attn.OWeight, attn.OQuantType, attnOut, normOut, attn.OOutputDim, attn.OInputDim, seqLen, preQuantizedInput: null);
+        ApplyLora(layer, "o_proj", attnOut, normOut, seqLen, attn.OInputDim, attn.OOutputDim);   // #2121: input is the sigmoid-gated attention output
     }
 
     /// <summary>
@@ -1818,7 +1904,8 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
             hiddenSize: hiddenSize,
             seqLen: seqLen,
             normTopKProb: moe.NormTopKProb,
-            blockCoresetTopP: blockCoresetTopP);
+            blockCoresetTopP: blockCoresetTopP,
+            loraAdapter: _currentAdapter, loraLayer: layer, routerLora: true);
 
         // Phase 2: per-expert SwiGLU directly against the raw GGUF quant view (no per-call
         // dequant). When the load path didn't populate the raw view (synthetic F32 fixtures,
@@ -1880,7 +1967,8 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
             sharedExpertGate: sharedGateSpan,
             loraAdapter: _currentAdapter,
             loraLayer: layer,
-            threadPool: _threadPool);
+            threadPool: _threadPool,
+            sharedLora: true);
     }
 
     private void EmbedTokens(ReadOnlySpan<int> tokenIds, float* hidden, int hiddenSize)

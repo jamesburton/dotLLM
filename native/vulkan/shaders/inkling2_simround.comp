@@ -1,0 +1,44 @@
+#version 450
+// STUDY ONLY (issue #2122): rounds an F32 buffer region in place to F16 (FMT = 1) or BF16 (FMT = 2), or to a 10-bit mantissa with the full F32 exponent range (FMT = 3: F16 precision without F16's range, a study control), round to nearest even, overflow to +-inf. Used by the
+// F32-activation arm to simulate "this one store is F16 / BF16" while every other store stays F32 (Inkling2VulkanOptions.SimRound). Never part of a shipped path.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint FMT = 1u;
+layout(set = 0, binding = 0, std430) buffer BufD { float d[]; };
+layout(push_constant) uniform PushConstants { uint n; uint off; uint seed; float eps; } pc;
+
+float roundHalf(float f) {
+    uint b = floatBitsToUint(f);
+    uint sg = (b >> 16) & 0x8000u;
+    uint a = b & 0x7fffffffu;
+    if (a > 0x7f800000u) return f;                                       // NaN stays NaN
+    uint h;
+    if (a >= 0x477ff000u) h = sg | 0x7c00u;
+    else if (a < 0x38800000u) h = sg | uint(roundEven(abs(f) * 16777216.0));
+    else { uint r = a + 0xfffu + ((a >> 13u) & 1u); h = sg | ((r - 0x38000000u) >> 13u); }
+    return unpackHalf2x16(h).x;
+}
+float roundBf16(float f) {
+    uint b = floatBitsToUint(f);
+    if ((b & 0x7fffffffu) > 0x7f800000u) return f;
+    b += 0x7fffu + ((b >> 16) & 1u);
+    return uintBitsToFloat(b & 0xffff0000u);
+}
+float roundM10(float f) {
+    uint b = floatBitsToUint(f);
+    if ((b & 0x7fffffffu) >= 0x7f800000u) return f;
+    b += 0xfffu + ((b >> 13) & 1u);
+    return uintBitsToFloat(b & 0xffffe000u);
+}
+// FMT = 4: multiplies by (1 + eps * u), u uniform in [-1, 1) from a hash of (element, seed): a random relative perturbation of the size of a storage format's rounding error (noise control).
+float noiseU(uint i, uint seed) {
+    uint x = i * 747796405u + seed * 2891336453u + 12345u;
+    x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+    x = (x >> 22u) ^ x;
+    return float(x >> 8u) * (1.0 / 8388608.0) - 1.0;
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    float v = d[pc.off + i];
+    d[pc.off + i] = FMT == 1u ? roundHalf(v) : FMT == 2u ? roundBf16(v) : FMT == 3u ? roundM10(v) : v * (1.0 + pc.eps * noiseU(pc.off + i, pc.seed));
+}

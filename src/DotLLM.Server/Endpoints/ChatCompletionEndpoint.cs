@@ -34,21 +34,22 @@ public static class ChatCompletionEndpoint
         // (#1023) A streaming request may wait minutes here (a load in progress, or the lock). Keep-alive comments every ~10 s
         // tell the client it is queued, not dead; nothing is written when the wait is shorter, so the fast path is unchanged.
         await using var keepAlive = request.Stream ? SseKeepAlive.Start(httpContext, state.DescribeWait, state.KeepAliveInterval) : null;
-        var activationError = await state.EnsureActiveAsync(request.Model, request.KeepAlive, httpContext.RequestAborted);
+        var activation = await state.ActivateForRequestAsync(request.Model, request.KeepAlive, httpContext.RequestAborted);
+        var (activationError, activatedModelId, view) = activation;
         if (activationError is not null)
         {
             await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(activationError, param: "model", code: DotLLM.HuggingFace.AmbiguousModelReferenceException.CodeFor(activationError)), keepAlive);
             return;
         }
 
-        if (!state.IsReady || state.Generator is null || state.ChatTemplate is null)
+        if (!state.IsReady || state.Generator is null || view.ChatTemplate is null)
         {
             await WriteErrorAsync(httpContext, 503, ErrorResponse.Internal("No model loaded", code: "model_not_loaded"), keepAlive);
             return;
         }
 
         // Validate request structure
-        var validationError = RequestValidator.ValidateChatRequest(request, state.Options.EffectiveMaxMessages);
+        var validationError = RequestValidator.ValidateChatRequest(request, view.Options.EffectiveMaxMessages);
         if (validationError is not null)
         {
             await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(validationError), keepAlive);
@@ -58,7 +59,7 @@ public static class ChatCompletionEndpoint
         // chunk_cache (docs/CHUNK_CACHE.md): with --chunk-cache on and an annotated body only; otherwise null and nothing
         // below changes. The namespace is server-assigned (ChunkCacheAuth: the caller's API key's namespace, or the default for
         // a local caller); an unauthenticated caller is served normally but its chunks are never looked up.
-        var chunkCache = state.Options.ChunkCache.Enabled
+        var chunkCache = view.Options.ChunkCache.Enabled
             ? BeginChunkCache(request, state, httpContext)
             : null;
         if (chunkCache?.Parsed.Error is { } chunkParseError)
@@ -81,7 +82,8 @@ public static class ChatCompletionEndpoint
 
         var ct = httpContext.RequestAborted;
         var requestId = RequestConverter.GenerateRequestId();
-        var modelId = state.Options.ModelId;
+        // (#2116) The id the activation returned (read under the gate), not view.Options.ModelId: a swap between the two would name another model.
+        var modelId = activatedModelId;
 
         // Validate prefix_id reference (Step 37): must be registered if supplied.
         if (!string.IsNullOrWhiteSpace(request.PrefixId))
@@ -98,21 +100,21 @@ public static class ChatCompletionEndpoint
         DotLLM.Core.Lora.ILoraAdapter? adapter;
         try
         {
-            adapter = LoraEndpoints.Resolve(request.LoraAdapter, state);
+            adapter = LoraEndpoints.Resolve(request.LoraAdapter, state, view);
         }
-        catch (LoraAdapterNotFoundException ex)
+        catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException or DotLLM.Core.Lora.LoraStateConflictException)
         {
-            await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter"), keepAlive);
+            await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter", code: ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : ex is DotLLM.Core.Lora.LoraStateConflictException ? DotLLM.Core.Lora.LoraStateConflictException.ErrorCode : null), keepAlive);
             return;
         }
 
-        if (!TryRender(request, state, out var rendered, out string? templateError, out string? templateParam))
+        if (!TryRender(request, state, out var rendered, out string? templateError, out string? templateParam, view))
         {
             await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(templateError!, param: templateParam), keepAlive);
             return;
         }
         var (engineMessages, messages, tools, toolChoice, constrained, templateOptions, prompt) = rendered;
-        var plan = ReasoningSupport.Plan(state.Options.ReasoningFormat, request.ReasoningFormat, constrained, prompt, out string? planError, state.ChatTemplate);
+        var plan = ReasoningSupport.Plan(view.Options.ReasoningFormat, request.ReasoningFormat, constrained, prompt, out string? planError, view.ChatTemplate);
         if (planError is not null)
         {
             await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(planError, param: "reasoning_format"), keepAlive);
@@ -121,11 +123,11 @@ public static class ChatCompletionEndpoint
 
         // Validate prompt length against model context. A thinking budget raises max_tokens to leave room for the
         // answer (#1292); the context window still caps it below.
-        int? thinkingBudget = plan.ThinkingBudget(request.ThinkingBudgetTokens ?? request.ReasoningBudgetTokens, state.Options.ReasoningBudget);
+        int? thinkingBudget = plan.ThinkingBudget(request.ThinkingBudgetTokens ?? request.ReasoningBudgetTokens, view.Options.ReasoningBudget);
         int maxTokens = ReasoningSupport.WithAnswerReserve(
-            request.MaxTokens ?? state.EffectiveSamplingDefaults.MaxTokens, thinkingBudget, state.Options.ReasoningAnswerReserve);
+            request.MaxTokens ?? state.EffectiveSamplingDefaultsFor(view).MaxTokens, thinkingBudget, view.Options.ReasoningAnswerReserve);
         var promptError = RequestValidator.ValidatePromptLength(
-            prompt, state.Tokenizer!, state.Config!.MaxSequenceLength,
+            prompt, view.Tokenizer!, view.Config!.MaxSequenceLength,
             maxTokens, out int effectiveMaxTokens, out int promptTokenCount);
         if (promptError is not null)
         {
@@ -136,19 +138,19 @@ public static class ChatCompletionEndpoint
         // Build inference options with clamped max_tokens
         var stopSequences = plan.FilterStops(CommonStopSequences);
         var options = RequestConverter.ToInferenceOptions(request, stopSequences,
-            state.EffectiveSamplingDefaults,
+            state.EffectiveSamplingDefaultsFor(view),
             new DotLLM.Core.Configuration.ThreadingConfig(
-                state.Options.Threads, state.Options.DecodeThreads));
+                view.Options.Threads, view.Options.DecodeThreads));
         options = plan.Gate(options with { MaxTokens = effectiveMaxTokens }, ReasoningSupport.UngatedStops);
-        options = plan.WithThinkingBudget(options, thinkingBudget, request.ReasoningBudgetMessage ?? state.Options.ReasoningBudgetMessage);
+        options = plan.WithThinkingBudget(options, thinkingBudget, request.ReasoningBudgetMessage ?? view.Options.ReasoningBudgetMessage);
         // (#1093) Tell the engine where the generation prompt starts so the recurrent-prefix snapshot lands before it.
         // Set once here: every dispatch below (scheduler, Generate, streaming) carries these options.
         options = options with
         {
-            GenerationPromptSuffix = ReasoningSupport.GenerationPromptSuffix(state.ChatTemplate, messages, templateOptions, prompt),
+            GenerationPromptSuffix = ReasoningSupport.GenerationPromptSuffix(view.ChatTemplate, messages, templateOptions, prompt),
             // (#1654) And where its last user message starts: the conversation's save point for the agent-aware prefix policy.
-            SavePointPrefix = state.Options.PromptCachePolicy == PrefixCachePolicy.Agent
-                ? ReasoningSupport.SavePointPrefix(state.ChatTemplate, messages, templateOptions, prompt) : null,
+            SavePointPrefix = view.Options.PromptCachePolicy == PrefixCachePolicy.Agent
+                ? ReasoningSupport.SavePointPrefix(view.ChatTemplate, messages, templateOptions, prompt) : null,
         };
 
         // #456: tool_choice was parsed at the top of this method and then DISCARDED — the local
@@ -156,7 +158,7 @@ public static class ChatCompletionEndpoint
         // effect on generation. The Anthropic surface has honoured it since #449; this shares
         // that implementation rather than forking a second one.
         var effectiveToolParser = ToolChoiceBinder.Apply(
-            toolChoice, tools, state.ToolCallParser, ref options, out bool forcedToolCall);
+            toolChoice, tools, view.ToolCallParser, ref options, out bool forcedToolCall);
 
         // chunk_cache: locate, verify and look up the annotated spans in the prompt exactly as rendered. Read-only: the
         // prompt, the options and the dispatch below are those of the unannotated request. A per-request adapter changes the
@@ -179,17 +181,17 @@ public static class ChatCompletionEndpoint
                 // A LoRA adapter rides the image prefill (#2097) on a model that applies it there; any other model would silently answer from the base model: refuse.
                 if (adapter is not null && state.Model is not DotLLM.Core.Vision.IImageInputModel { SupportsImageLora: true })
                     throw new ImageInputException("Image input cannot be combined with a LoRA adapter on this model: its image prefill does not apply the adapter.");
-                var placeholder = state.Tokenizer!.Encode(DotLLM.Models.Vision.VisionSupport.ImagePlaceholderText(state.Config!.Architecture));
+                var placeholder = view.Tokenizer!.Encode(DotLLM.Models.Vision.VisionSupport.ImagePlaceholderText(view.Config!.Architecture));
                 if (placeholder.Length != 1) throw new ImageInputException("The tokenizer does not define the image placeholder token.");
                 // Every image needs exactly one rendered placeholder (an image in a turn the template does not render would otherwise fail
                 // in the engine after the encode): checked on the rendered prompt before anything is decoded or encoded.
                 int renderedPlaceholders = 0;
-                foreach (int id in state.Tokenizer.Encode(prompt)) if (id == placeholder[0]) renderedPlaceholders++;
+                foreach (int id in view.Tokenizer.Encode(prompt)) if (id == placeholder[0]) renderedPlaceholders++;
                 if (renderedPlaceholders != imageUrls.Count)
                     throw new ImageInputException($"The chat template rendered {renderedPlaceholders} image placeholder(s) for {imageUrls.Count} image(s); images are only supported where the template places them.");
                 // The images widen the prompt (each placeholder becomes the image's token count): it must still fit the context with room for
                 // one generated token, checked before the encode (ImageInput), and max_tokens is clamped to what is left after the widening.
-                int ctx = state.Config!.MaxSequenceLength;
+                int ctx = view.Config!.MaxSequenceLength;
                 imageEmbeddings = await ImageInput.EncodeAsync(state, imageUrls, ctx - promptTokenCount - 1, ct);
                 options = ImageInput.WithImages(options, imageEmbeddings, placeholder[0], ctx, promptTokenCount);
             }
@@ -207,6 +209,8 @@ public static class ChatCompletionEndpoint
         if (state.DiffusionGenerator is { } diffusionGenerator)
         {
             if (keepAlive is not null) await keepAlive.StopAsync();
+            // #2143: the adapter rides every denoise forward (and the prompt-KV prefill / decode when enabled). A model that cannot
+            // apply it was already refused at admission above (LoraEndpoints.Resolve: 400 lora_not_supported), never run as the base model.
             // Per-request diffusion overrides (canvas length / steps / temperature schedule) build a
             // fresh generator over the same model with a tweaked DiffusionConfig; absent overrides reuse
             // the load-time generator (verified DiffusionConfig defaults). max_tokens → target length.
@@ -221,10 +225,10 @@ public static class ChatCompletionEndpoint
 
             if (request.Stream)
                 await HandleDiffusionStreamingAsync(request, effective, state, httpContext,
-                    prompt, effectiveMaxTokens, requestId, modelId, ct);
+                    prompt, effectiveMaxTokens, requestId, modelId, ct, adapter);
             else
                 await HandleDiffusionNonStreamingAsync(request, effective, state, httpContext,
-                    prompt, effectiveMaxTokens, requestId, modelId, ct);
+                    prompt, effectiveMaxTokens, requestId, modelId, ct, adapter);
             return;
         }
 
@@ -234,7 +238,7 @@ public static class ChatCompletionEndpoint
                 await HandleStreamingAsync(request, state, httpContext, prompt, options,
                     requestId, modelId, tools, effectiveToolParser, adapter, plan, ct, forcedToolCall, keepAlive, chunkCache);
             else
-                await HandleNonStreamingAsync(request, state, httpContext, prompt, options,
+                await HandleNonStreamingAsync(request, state, view.Tokenizer!, httpContext, prompt, options,
                     requestId, modelId, tools, effectiveToolParser, adapter, plan, ct, chunkCache);
         }
         finally
@@ -260,11 +264,12 @@ public static class ChatCompletionEndpoint
     /// </summary>
     /// <returns>False with the template error (400) when the template refuses the request.</returns>
     internal static bool TryRender(ChatCompletionRequest request, ServerState state, out RenderedChat rendered,
-        out string? templateError, out string? templateParam)
+        out string? templateError, out string? templateParam, ServerState.ModelView? view = null)
     {
         // Convert DTOs to engine types
         var engineMessages = RequestConverter.ToMessages(request.Messages);
-        var messages = ProfileSystemPrompt.Apply(state.ActiveProfile?.System, engineMessages.ToArray());
+        var profile = view is null ? state.ActiveProfile : view.Profile;
+        var messages = ProfileSystemPrompt.Apply(profile?.System, engineMessages.ToArray());
         var tools = RequestConverter.ToTools(request.Tools);
         var toolChoice = RequestConverter.ParseToolChoice(request.ToolChoice);
 
@@ -273,10 +278,10 @@ public static class ChatCompletionEndpoint
         // coexist with an open <think> block, so such requests default thinking off.
         var parsedResponseFormat = RequestConverter.ParseResponseFormat(request.ResponseFormat);
         bool constrained = parsedResponseFormat is not (null or DotLLM.Core.Configuration.ResponseFormat.Text)
-            || ReasoningSupport.ToolChoiceConstrains(toolChoice, tools, state.ToolCallParser);
+            || ReasoningSupport.ToolChoiceConstrains(toolChoice, tools, view is null ? state.ToolCallParser : view.ToolCallParser);
         var templateOptions = ReasoningSupport.BuildTemplateOptions(
             tools, request.EnableThinking, request.ReasoningEffort, request.ChatTemplateKwargs, constrained);
-        bool ok = ReasoningSupport.TryApply(state.ChatTemplate!, messages, templateOptions,
+        bool ok = ReasoningSupport.TryApply(view?.ChatTemplate ?? state.ChatTemplate!, messages, templateOptions,
             out string prompt, out templateError, out templateParam);
         rendered = new RenderedChat(engineMessages, messages, tools, toolChoice, constrained, templateOptions, prompt);
         return ok;
@@ -303,6 +308,7 @@ public static class ChatCompletionEndpoint
     private static async Task HandleNonStreamingAsync(
         ChatCompletionRequest request,
         ServerState state,
+        DotLLM.Tokenizers.ITokenizer admittedTokenizer,   // (#2116) the admitted model's, for reasoning-token counting
         HttpContext httpContext,
         string prompt,
         DotLLM.Core.Configuration.InferenceOptions options,
@@ -317,12 +323,17 @@ public static class ChatCompletionEndpoint
         int choiceCount = request.ChoiceCount;
         var results = new InferenceResponse[choiceCount];
 
-        // Route through the continuous-batch scheduler when it's the right shape for it: no LoRA
-        // adapter, no logprobs capture. Multiple concurrent requests pipeline through one model
-        // dispatch per scheduler iteration.
-        if (state.Scheduler is { } scheduler && adapter is null && !options.Logprobs && options.Images is null)
+        // Route through the continuous-batch scheduler when it's the right shape for it: no logprobs capture. A LoRA adapter rides the scheduler
+        // (#2143): it is carried on every forward of the sequence, a mixed batch is grouped by adapter, and an adapter sequence never touches a prefix cache.
+        // Multiple concurrent requests pipeline through one model dispatch per scheduler iteration.
+        // (#2116) The scheduler (and tokenizer) of the model this request was admitted for, captured together under the gate.
+        var binding = !options.Logprobs && options.Images is null
+            ? await state.BindSchedulerAsync(modelId, ct)
+            : null;
+        if (binding is not null)
         {
-            int[] promptIds = state.Tokenizer!.Encode(prompt);
+            var scheduler = binding.Scheduler;
+            int[] promptIds = binding.Tokenizer.Encode(prompt);
             var inFlight = new Task<InferenceResponse>[choiceCount];
             for (int i = 0; i < choiceCount; i++)
             {
@@ -330,7 +341,8 @@ public static class ChatCompletionEndpoint
                 {
                     TokenIds = promptIds,
                     Options = SeedForChoice(options, i),
-                }, ct);
+                    Adapter = adapter,
+                }, ct, modelId);
             }
             // All n submitted before awaiting any: the scheduler batches concurrent sequences into
             // one model dispatch per iteration, so n choices cost far less than n sequential runs.
@@ -357,7 +369,7 @@ public static class ChatCompletionEndpoint
         int reasoningTokens = 0;
         for (int i = 0; i < choiceCount; i++)
         {
-            choices[i] = BuildChoice(request, options, tools, toolParser, plan, state.Tokenizer, results[i], i, out int rt);
+            choices[i] = BuildChoice(request, options, tools, toolParser, plan, admittedTokenizer, results[i], i, out int rt);
             reasoningTokens += rt;
         }
 
@@ -501,7 +513,7 @@ public static class ChatCompletionEndpoint
             ? options
             : options with { Seed = unchecked(options.Seed.Value + index) };
 
-    private static Task HandleStreamingAsync(
+    private static async Task HandleStreamingAsync(
         ChatCompletionRequest request,
         ServerState state,
         HttpContext httpContext,
@@ -518,20 +530,25 @@ public static class ChatCompletionEndpoint
         ChunkCacheExchange? chunkCache = null)
     {
         // (#1266) Same routing as the non-streaming path: on the scheduler, with no gate or model lease.
-        if (state.Scheduler is { } scheduler && adapter is null && !options.Logprobs && options.Images is null)
+        // (#2116) Bound to the admitted model's scheduler under the gate (re-activating it if a swap replaced it).
+        var binding = !options.Logprobs && options.Images is null
+            ? await state.BindSchedulerAsync(modelId, ct)
+            : null;
+        if (binding is not null)
         {
-            return WriteChatStreamAsync(
+            await WriteChatStreamAsync(
                 request, httpContext,
-                ServerState.SchedulerStream(state, scheduler, httpContext, state.Tokenizer!.Encode(prompt), options),
+                ServerState.SchedulerStream(state, binding.Scheduler, httpContext, binding.Tokenizer.Encode(prompt), options, modelId, adapter),
                 ServerState.WithoutGate,
                 requestId, modelId, tools, toolParser, plan, ct, forcedToolCall,
                 keepAlive, state.DescribeWait, state.KeepAliveInterval, chunkCache);
+            return;
         }
 
         // (#1023) The generator is resolved under the gate (re-activating the admitted model if a queued swap replaced it), so the
         // token source reads it only once the gate is held.
         TextGenerator? current = null;
-        return WriteChatStreamAsync(
+        await WriteChatStreamAsync(
             request, httpContext,
             innerCt => current!.GenerateStreamingTokensAsync(prompt, options, innerCt, adapter),
             (work, gateCt) => state.ExecuteAsync(modelId, generator => { current = generator; return work(); }, gateCt),
@@ -722,7 +739,7 @@ public static class ChatCompletionEndpoint
         }, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not ModelUnavailableException
-                                   and not DotLLM.Core.Configuration.DeviceMemoryAdmissionException && !ct.IsCancellationRequested)
+                                   and not DotLLM.Core.Configuration.DeviceMemoryAdmissionException and not DotLLM.Core.Lora.LoraNotSupportedException && !ct.IsCancellationRequested)
         {
             // #1324: a fault after the SSE response has started (a model that cannot continue) used to escape as an unhandled Kestrel
             // exception and a truncated stream. A GPU-memory/context refusal still goes to UseModelUnavailableHandler (400
@@ -894,12 +911,13 @@ public static class ChatCompletionEndpoint
     /// </summary>
     /// <returns>The completed diffusion result.</returns>
     internal static DiffusionResult RunDiffusionStreaming(
-        DiffusionTextGenerator generator, string prompt, int targetLength, List<string> deltas)
+        DiffusionTextGenerator generator, string prompt, int targetLength, List<string> deltas,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         string emittedForCanvas = string.Empty;
         int lastCanvasIndex = -1;
 
-        return generator.Generate(prompt, targetLength: targetLength, onCanvasStep: snapshot =>
+        return generator.Generate(prompt, targetLength: targetLength, adapter: adapter, onCanvasStep: snapshot =>
         {
             if (snapshot.CanvasIndex != lastCanvasIndex)
             {
@@ -932,12 +950,13 @@ public static class ChatCompletionEndpoint
         string prompt,
         int targetLength,
         string requestId, string modelId,
-        CancellationToken ct)
+        CancellationToken ct,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         DiffusionResult? result = null;
         await state.ExecuteAsync(() =>
         {
-            result = generator.Generate(prompt, targetLength: targetLength);
+            result = generator.Generate(prompt, targetLength: targetLength, adapter: adapter);
             return Task.CompletedTask;
         }, ct);
 
@@ -983,7 +1002,8 @@ public static class ChatCompletionEndpoint
         string prompt,
         int targetLength,
         string requestId, string modelId,
-        CancellationToken ct)
+        CancellationToken ct,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         httpContext.Response.ContentType = "text/event-stream";
         httpContext.Response.Headers.CacheControl = "no-cache";
@@ -1005,7 +1025,7 @@ public static class ChatCompletionEndpoint
         DiffusionResult? result = null;
         await state.ExecuteAsync(() =>
         {
-            result = RunDiffusionStreaming(generator, prompt, targetLength, deltas);
+            result = RunDiffusionStreaming(generator, prompt, targetLength, deltas, adapter);
             return Task.CompletedTask;
         }, ct);
 

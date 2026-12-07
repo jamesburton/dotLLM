@@ -35,12 +35,14 @@ public sealed class MatMulMmqCm1Kernel : IDisposable
     private readonly DescriptorSetCache _descriptorCache;
     private readonly QuantizationType _quant;
     private readonly bool _grouped;
+    private readonly bool _gateUp;
     private readonly int _tileN;
     private bool _disposed;
 
     private MatMulMmqCm1Kernel(VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool, QuantizationType quant, bool grouped,
-        int tileN)
+        int tileN, bool gateUp = false)
     {
+        _gateUp = gateUp;
         _tileN = tileN;
         _device = device;
         _module = module;
@@ -48,7 +50,7 @@ public sealed class MatMulMmqCm1Kernel : IDisposable
         _descriptorPool = pool;
         _quant = quant;
         _grouped = grouped;
-        _descriptorCache = new DescriptorSetCache(device, pool, pipeline, buffersPerSet: grouped ? 5 : 4);
+        _descriptorCache = new DescriptorSetCache(device, pool, pipeline, buffersPerSet: grouped || gateUp ? 5 : 4);
     }
 
     /// <summary><c>DOTLLM_VK_MMQ_CM1=0</c> disables the int8-coopmat GEMMs (A/B against the F16 coopmat GEMMs).</summary>
@@ -61,8 +63,9 @@ public sealed class MatMulMmqCm1Kernel : IDisposable
         => qt is QuantizationType.Q8_0 or QuantizationType.Q5_0 or QuantizationType.Q4_K or QuantizationType.Q4_1 or QuantizationType.Q4_0
             or QuantizationType.Q5_1;
 
-    private static string SpvName(QuantizationType qt, bool grouped, int rowTile = RowTile)
+    private static string SpvName(QuantizationType qt, bool grouped, int rowTile = RowTile, bool gateUp = false)
     {
+        if (gateUp) return "matmul_q8_0_mmq_cm1_gateup.spv";
         string q = qt switch { QuantizationType.Q8_0 => "q8_0", QuantizationType.Q5_0 => "q5_0", QuantizationType.Q4_1 => "q4_1", QuantizationType.Q4_0 => "q4_0", QuantizationType.Q5_1 => "q5_1", _ => "q4_k" };
         if (rowTile != RowTile && (!grouped || rowTile != 32))
             throw new ArgumentOutOfRangeException(nameof(rowTile), rowTile, "Only the grouped form has a 32-row tile variant (#2041).");
@@ -78,9 +81,10 @@ public sealed class MatMulMmqCm1Kernel : IDisposable
     /// <param name="quant">Weight format.</param>
     /// <param name="grouped">The MoE expert-grouped form.</param>
     /// <param name="rowTile">Token rows per tile of the grouped form (64 or 32).</param>
+    /// <param name="gateUp">The fused Q8_0 shared-expert gate + up + SwiGLU form (#2239 P4).</param>
     /// <returns><see langword="true"/> when <see cref="TryCreate"/> would succeed.</returns>
-    public static bool IsSupportedOn(VulkanDevice device, string spvDir, QuantizationType quant, bool grouped = false, int rowTile = RowTile)
-        => Enabled && IsSupportedQuant(quant)
+    public static bool IsSupportedOn(VulkanDevice device, string spvDir, QuantizationType quant, bool grouped = false, int rowTile = RowTile, bool gateUp = false)
+        => Enabled && IsSupportedQuant(quant) && (!gateUp || quant == QuantizationType.Q8_0 && !grouped)
             && device.VendorId == AmdVendorId
             && device.HasCooperativeMatrix
             && device.SupportsRequiredSubgroupSize(64, (uint)VkShaderStageFlags.Compute)
@@ -88,7 +92,7 @@ public sealed class MatMulMmqCm1Kernel : IDisposable
                 p.MSize == 16 && p.NSize == 16 && p.KSize == 16 && p.Scope == VkScopeKhr.Subgroup
                 && p.AType == VkComponentTypeKhr.Sint8 && p.BType == VkComponentTypeKhr.Sint8
                 && p.CType == VkComponentTypeKhr.Sint32 && p.ResultType == VkComponentTypeKhr.Sint32)
-            && File.Exists(Path.Combine(spvDir, SpvName(quant, grouped, rowTile)));
+            && File.Exists(Path.Combine(spvDir, SpvName(quant, grouped, rowTile, gateUp)));
 
     /// <summary>Creates the kernel, or returns <see langword="null"/> when <see cref="IsSupportedOn"/> is false.</summary>
     /// <param name="device">The device.</param>
@@ -103,10 +107,23 @@ public sealed class MatMulMmqCm1Kernel : IDisposable
         return CreateCore(device, spvDir, quant, grouped, rowTile);
     }
 
-    private static MatMulMmqCm1Kernel CreateCore(VulkanDevice device, string spvDir, QuantizationType quant, bool grouped, int rowTile = RowTile)
+    /// <summary>
+    /// Creates the Q8_0 shared-expert gate + up + SwiGLU kernel (#2239 P4): one dispatch reads both packed weight matrices in place against one Q8_1
+    /// activation tile and writes <c>silu(gate) * up</c>. Null when <see cref="IsSupportedOn"/> is false.
+    /// </summary>
+    /// <param name="device">The device.</param>
+    /// <param name="spvDir">Directory holding the compiled shaders.</param>
+    /// <returns>The kernel, or <see langword="null"/>.</returns>
+    public static MatMulMmqCm1Kernel? TryCreateGateUpSwiGlu(VulkanDevice device, string spvDir)
     {
-        var module = VulkanModule.LoadFromFile(device, Path.Combine(spvDir, SpvName(quant, grouped, rowTile)));
-        int bufferCount = grouped ? 5 : 4;
+        if (!IsSupportedOn(device, spvDir, QuantizationType.Q8_0, gateUp: true) || !LayoutValidated(device, spvDir)) return null;
+        return CreateCore(device, spvDir, QuantizationType.Q8_0, grouped: false, gateUp: true);
+    }
+
+    private static MatMulMmqCm1Kernel CreateCore(VulkanDevice device, string spvDir, QuantizationType quant, bool grouped, int rowTile = RowTile, bool gateUp = false)
+    {
+        var module = VulkanModule.LoadFromFile(device, Path.Combine(spvDir, SpvName(quant, grouped, rowTile, gateUp)));
+        int bufferCount = grouped || gateUp ? 5 : 4;
         ComputePipeline pipeline;
         try
         {
@@ -122,7 +139,7 @@ public sealed class MatMulMmqCm1Kernel : IDisposable
         nint pool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: (uint)bufferCount);
         // matmul_q4_1_mmq_cm1 is compiled with a 64 x 128 tile (#1235); every other form uses 64 x 64.
         int tileN = quant == QuantizationType.Q4_1 && !grouped ? 2 * Tile : grouped ? rowTile : Tile;
-        return new MatMulMmqCm1Kernel(device, module, pipeline, pool, quant, grouped, tileN);
+        return new MatMulMmqCm1Kernel(device, module, pipeline, pool, quant, grouped, tileN, gateUp);
     }
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<VulkanDevice, object> LayoutChecks = new();
@@ -240,6 +257,7 @@ public sealed class MatMulMmqCm1Kernel : IDisposable
     public void Record(nint cmdBuf, VulkanDevice.Buffer weights, VulkanDevice.Buffer xq, VulkanDevice.Buffer xds,
         VulkanDevice.Buffer output, int m, int k, int n)
     {
+        if (_gateUp) throw new InvalidOperationException("This is the gate+up+SwiGLU kernel; use RecordGateUpSwiGlu.");
         if (_grouped) throw new InvalidOperationException("This is the grouped kernel; use RecordGrouped.");
         Validate(weights, xq, xds, output, m, k, n, numExperts: 1);
         Bind(cmdBuf, [weights.Handle, xq.Handle, xds.Handle, output.Handle], m, k, n, numExperts: 0, tileList: 0);
@@ -297,6 +315,36 @@ public sealed class MatMulMmqCm1Kernel : IDisposable
         Bind(cmdBuf, [bank.Handle, xq.Handle, xds.Handle, output.Handle, offsets.Handle], m, k, rows, numExperts, tileList: 0);
         int rowTiles = maxRowsPerExpert > 0 ? Math.Min(maxRowsPerExpert, rows) : rows;
         VulkanApi.vkCmdDispatch(cmdBuf, (uint)MTiles(m), (uint)((rowTiles + _tileN - 1) / _tileN), (uint)numExperts);
+    }
+
+    /// <summary>Records <c>output[r, m] = silu(gate[m] . x[r]) * (up[m] . x[r])</c> in one dispatch (the shared expert's gate, up and SwiGLU).</summary>
+    /// <param name="cmdBuf">Command buffer in the recording state.</param>
+    /// <param name="gate">Packed Q8_0 gate weight rows <c>[m, k]</c>.</param>
+    /// <param name="up">Packed Q8_0 up weight rows <c>[m, k]</c>.</param>
+    /// <param name="xq">Q8_1 int8 activations.</param>
+    /// <param name="xds">Q8_1 per-block (d, d*sum).</param>
+    /// <param name="output">F32 <c>[n, m]</c> SwiGLU output.</param>
+    /// <param name="m">Weight rows of each of gate and up.</param>
+    /// <param name="k">Contraction length.</param>
+    /// <param name="n">Token rows.</param>
+    public void RecordGateUpSwiGlu(nint cmdBuf, VulkanDevice.Buffer gate, VulkanDevice.Buffer up, VulkanDevice.Buffer xq, VulkanDevice.Buffer xds,
+        VulkanDevice.Buffer output, int m, int k, int n)
+    {
+        if (!_gateUp) throw new InvalidOperationException("Not the gate+up+SwiGLU kernel.");
+        Validate(gate, xq, xds, output, m, k, n, numExperts: 1);
+        Validate(up, xq, xds, output, m, k, n, numExperts: 1);
+        Bind(cmdBuf, [gate.Handle, xq.Handle, xds.Handle, output.Handle, up.Handle], m, k, n, numExperts: 0, tileList: 0);
+        VulkanApi.vkCmdDispatch(cmdBuf, (uint)((m + 31) / 32), (uint)((n + Tile - 1) / Tile), 1);
+    }
+
+    /// <summary>Synchronous gate+up+SwiGLU launch (tests).</summary>
+    public void LaunchGateUpSwiGlu(VulkanDevice.Buffer gate, VulkanDevice.Buffer up, VulkanDevice.Buffer xq, VulkanDevice.Buffer xds,
+        VulkanDevice.Buffer output, int m, int k, int n)
+    {
+        using var ctx = _device.CreateSubmitContext();
+        ctx.Begin();
+        RecordGateUpSwiGlu(ctx.CommandBuffer, gate, up, xq, xds, output, m, k, n);
+        ctx.SubmitAndWait();
     }
 
     private void Validate(VulkanDevice.Buffer weights, VulkanDevice.Buffer xq, VulkanDevice.Buffer xds, VulkanDevice.Buffer output,

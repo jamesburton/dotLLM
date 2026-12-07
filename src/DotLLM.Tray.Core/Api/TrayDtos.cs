@@ -40,6 +40,14 @@ public sealed record TrayModelInfo
     /// <summary>Variants-index tag (<c>abliterated</c>, <c>abliterated:kelsey</c>, #2105); null for a stock model.</summary>
     [JsonPropertyName("variant")]
     public string? Variant { get; init; }
+
+    /// <summary><c>repo/file</c> of the LoRA adapter when this model is the stock base plus an adapter (#2111); null otherwise.</summary>
+    [JsonPropertyName("variant_adapter")]
+    public string? VariantAdapter { get; init; }
+
+    /// <summary>The Variant column text: the tag, marked "+ LoRA" when the variant is the stock base plus an adapter.</summary>
+    [JsonIgnore]
+    public string VariantLabel => TrayVariantText.Label(Variant, VariantAdapter);
 }
 
 /// <summary>Response body of <c>GET /v1/models</c>.</summary>
@@ -72,6 +80,21 @@ public sealed record TrayAvailableModel
     /// <summary>Variants-index tag this file is (#2105); null for a stock file.</summary>
     [JsonPropertyName("variant")]
     public string? Variant { get; init; }
+
+    /// <summary>
+    /// <c>repo/file</c> of the LoRA adapter when this row is the stock base plus an adapter (#2111): the row is not a file, <see cref="FullPath"/> is
+    /// the stock base, and a load must name <see cref="ModelId"/> (see <see cref="LoadReference"/>) or the stock model would load without the adapter.
+    /// </summary>
+    [JsonPropertyName("variant_adapter")]
+    public string? VariantAdapter { get; init; }
+
+    /// <summary>The Variant column text: the tag, marked "+ LoRA" when the variant is the stock base plus an adapter.</summary>
+    [JsonIgnore]
+    public string VariantLabel => TrayVariantText.Label(Variant, VariantAdapter);
+
+    /// <summary>What to send as <c>model</c> to load this row: the model id for a base + adapter variant (never the base's path), the file path otherwise.</summary>
+    [JsonIgnore]
+    public string? LoadReference => VariantAdapter is not null ? ModelId : FullPath;
 
     /// <summary>(#454) The model key a load of this file produces — correlates with <see cref="TrayModelInfo.Id"/>.</summary>
     [JsonPropertyName("model_id")]
@@ -470,8 +493,33 @@ public sealed record TrayVariantInfo
     [JsonPropertyName("notes")] public string? Notes { get; init; }
     /// <summary>Warning flags.</summary>
     [JsonPropertyName("flags")] public string[]? Flags { get; init; }
-    /// <summary>True when a verified copy is already local.</summary>
+    /// <summary>True when a verified copy is already local (for a base + adapter variant: both files).</summary>
     [JsonPropertyName("downloaded")] public bool? Downloaded { get; init; }
+    /// <summary>The adapter of a "base + LoRA adapter" variant (#2111), whose <see cref="Repo"/>/<see cref="File"/> then name the stock base; null for a whole-file variant.</summary>
+    [JsonPropertyName("adapter")] public TrayVariantAdapterInfo? Adapter { get; init; }
+}
+
+/// <summary>The adapter pin of a base + LoRA adapter entry of <c>GET /v1/models/variants</c> (#2111).</summary>
+public sealed record TrayVariantAdapterInfo
+{
+    /// <summary>Adapter repo.</summary>
+    [JsonPropertyName("repo")] public string? Repo { get; init; }
+    /// <summary>Adapter file.</summary>
+    [JsonPropertyName("file")] public string? File { get; init; }
+    /// <summary>Adapter licence.</summary>
+    [JsonPropertyName("license")] public string? License { get; init; }
+    /// <summary>Default scale.</summary>
+    [JsonPropertyName("scale")] public double? Scale { get; init; }
+    /// <summary>The model id the variant is served as.</summary>
+    [JsonPropertyName("model_id")] public string? ModelId { get; init; }
+}
+
+/// <summary>Text for the tray's variant columns.</summary>
+public static class TrayVariantText
+{
+    /// <summary>The tag, with "+ LoRA" appended for a variant that is the stock base plus an adapter; empty for stock.</summary>
+    public static string Label(string? variant, string? adapter) =>
+        string.IsNullOrEmpty(variant) ? "" : adapter is null ? variant : variant + " (+ LoRA)";
 }
 
 /// <summary>Response body of <c>GET /v1/models/variants</c>.</summary>

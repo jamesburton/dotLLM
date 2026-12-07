@@ -1131,13 +1131,19 @@ async function populateModalDropdown() {
             optgroup.label = repo;
             for (const f of files) {
                 const opt = document.createElement('option');
-                opt.value = f.full_path;
                 const size = formatFileSize(f.size_bytes);
-                const isCurrent = state.config?.model_path === f.full_path;
-                opt.textContent = `${f.filename} (${size})${isCurrent ? ' ✓ loaded' : ''}`;
+                const isAdapterVariant = !!f.variant_adapter;   // #2111: stock base + LoRA adapter, not a file
+                // Such a row shares the stock base's path, so it gets its own option value and is loaded by model id (a path would load stock).
+                opt.value = isAdapterVariant ? `variant::${f.model_id}` : f.full_path;
+                const isCurrent = !isAdapterVariant && state.config?.model_path === f.full_path;
+                opt.textContent = isAdapterVariant
+                    ? `${f.filename} + LoRA ${f.variant_adapter} [${f.variant}] (${size})`
+                    : `${f.filename} (${size})${isCurrent ? ' ✓ loaded' : ''}`;
                 opt.dataset.repo = repo;
                 opt.dataset.filename = f.filename;
                 opt.dataset.sizeBytes = f.size_bytes;
+                opt.dataset.path = f.full_path;
+                if (isAdapterVariant) opt.dataset.modelId = f.model_id;
                 optgroup.appendChild(opt);
             }
             modalModelSelect.appendChild(optgroup);
@@ -1163,6 +1169,7 @@ function populateSpeculativeDropdown(excludePath) {
         const optgroup = document.createElement('optgroup');
         optgroup.label = repo;
         for (const f of files) {
+            if (f.variant_adapter) continue;   // not a draft-model file
             const opt = document.createElement('option');
             opt.value = f.full_path;
             const size = formatFileSize(f.size_bytes);
@@ -1195,7 +1202,7 @@ async function onModalModelChange() {
     modalModelInfo.textContent = 'Inspecting model...';
 
     // Inspect the selected model to get layer count
-    const inspected = await inspectModel(fullPath);
+    const inspected = await inspectModel(modalModelSelect.selectedOptions[0]?.dataset.path || fullPath);
     if (modalSelectedFullPath !== fullPath) return;   // a newer selection superseded this (out-of-order response)
     modalInspect = inspected;
     if (modalInspect) {
@@ -1310,8 +1317,9 @@ async function handleModalLoad() {
     const specK = parseInt(modalSpeculativeK.value) || 3;
 
     try {
-        const res = await loadModel(repo, quant, {
-            path: modalSelectedFullPath,
+        const variantModelId = opt?.dataset.modelId;   // stock base + LoRA adapter (#2111): load by model id, never by the base's path
+        const res = await loadModel(variantModelId || repo, variantModelId ? undefined : quant, {
+            path: variantModelId ? undefined : modalSelectedFullPath,
             device,
             isGpu,
             gpuLayers,

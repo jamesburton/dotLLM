@@ -25,8 +25,9 @@ public interface IModel : IDisposable
 
     /// <summary>
     /// The MTP draft depth K this model runs best at, or 0 for "no preference". <c>TextGenerator</c> uses it instead of its library default
-    /// (<c>DefaultSpeculativeCandidates</c> = 3) when the caller did not pick a different K. qwen4exp returns 4: its verify rows cost ~11 ms each
-    /// against a ~4 ms draft step, so a 5-row verify still beats three shorter rounds at the measured 3-4 tokens committed per round (#900).
+    /// (<c>DefaultSpeculativeCandidates</c> = 3) when the caller did not pick a different K. The CPU qwen4exp returns 4 (verify rows cost ~11 ms each
+    /// against a ~4 ms draft step, #900); the Vulkan one returns 2: with the small-row verify kernels a 3-row verify is ~31 ms and a 5-row ~38 ms, and draft
+    /// positions 3-4 accept only 0.3 / 0.15, so fixed K=2 ran at 1.30x plain and K=4 at 0.99x (#2239).
     /// </summary>
     int MtpPreferredDraftTokens => 0;
 
@@ -115,12 +116,55 @@ public interface IModel : IDisposable
     /// <param name="adapter">
     /// Optional LoRA adapter. When null, behaves byte-equivalently to the
     /// adapter-less <see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?)"/>
-    /// overload (default implementation forwards to it).
+    /// overload (the default implementation forwards to it when null, and throws
+    /// <see cref="NotSupportedException"/> when non-null: a model never silently drops an adapter).
     /// </param>
     /// <returns>Logits tensor of shape [seq, vocab_size] for all input positions.</returns>
     ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
                     IKvCache? kvCache, ILoraAdapter? adapter)
-        => Forward(tokenIds, positions, deviceId, kvCache);
+        => adapter is null
+            ? Forward(tokenIds, positions, deviceId, kvCache)
+            : throw new LoraNotSupportedException(GetType());
+
+    /// <summary>
+    /// True when this model instance applies a runtime LoRA adapter passed to the adapter-aware
+    /// <c>Forward</c> (#2108). The default is <see langword="false"/>, matching the default
+    /// <c>Forward</c>, which throws <see cref="LoraNotSupportedException"/> on a non-null adapter: no
+    /// model silently ignores an adapter. A model that overrides the adapter-aware <c>Forward</c> to
+    /// apply the adapter also overrides this to <see langword="true"/>; engine, server and CLI use it
+    /// to refuse an adapter request up front (HTTP 400 <c>lora_not_supported</c>) instead of failing
+    /// mid-prefill.
+    /// </summary>
+    bool SupportsRuntimeLora => false;
+
+    /// <summary>
+    /// Adapter-level admission, called by <see cref="LoraAdmission.EnsureSupported"/> after <see cref="SupportsRuntimeLora"/> and before any prefill: a model that
+    /// applies adapters only at some sites (or only some shapes) throws <see cref="LoraNotSupportedException"/> here for an adapter it cannot apply WHOLE, instead of
+    /// skipping the unsupported entries or failing mid-generation. The default accepts every adapter. Implementations cache the result per adapter instance.
+    /// </summary>
+    /// <param name="adapter">The adapter requested for a forward.</param>
+    void RequireAdapterAcceptable(ILoraAdapter adapter) => LoraDora.RequireSupported(this, adapter);
+
+    /// <summary>
+    /// True when this model applies DoRA adapters (<see cref="ILoraAdapter.HasDora"/>: a per-output magnitude scale on top of the LoRA delta, #2171).
+    /// The default is <see langword="false"/>: a DoRA adapter is refused by name rather than run as plain LoRA. Only the dense CPU <c>TransformerModel</c> declares it today.
+    /// </summary>
+    bool SupportsDoraLora => false;
+
+    /// <summary>
+    /// The scheduler's question at <c>Submit</c> (#2143): can this model's BATCHED forward (<see cref="ForwardBatch"/>) carry <paramref name="adapter"/>? A model whose batched
+    /// path is narrower than its single-request path (a batch that refuses an adapter the single forward applies) throws <see cref="LoraNotSupportedException"/> here, so the
+    /// request is refused up front instead of being admitted and then throwing inside a batch it shares with other requests. The default is the single-request answer.
+    /// </summary>
+    /// <param name="adapter">The adapter requested for a scheduled sequence.</param>
+    void RequireBatchedAdapterAcceptable(ILoraAdapter adapter) => RequireAdapterAcceptable(adapter);
+
+    /// <summary>
+    /// Frees device state this model staged for LoRA adapters the registry has released since (#2143, <see cref="LoraAdapterLifetime"/>). A model also does
+    /// this at its next forward; the server calls it under the model's gate when an adapter goes, so an idle model does not keep a deleted adapter's memory.
+    /// Call it only where a forward could run (the model's own thread or gate), never concurrently with one. The default does nothing (nothing staged).
+    /// </summary>
+    void DrainReleasedLoraAdapters() { }
 
     /// <summary>
     /// Runs a forward pass with an explicit attention-mask mode (causal / bidirectional / hybrid).
@@ -177,8 +221,8 @@ public interface IModel : IDisposable
     /// <summary>
     /// True when this model implements the DiffusionGemma prompt-KV (PKV) prefill/decode
     /// cache — the throughput optimisation that captures the prompt's per-layer K/V once
-    /// (<see cref="DiffusionPrefillPromptKv"/>) and reuses them on every denoise step
-    /// (<see cref="DiffusionDecodeWithPromptKv"/>) instead of recomputing the prompt prefix.
+    /// (<c>DiffusionPrefillPromptKv</c>) and reuses them on every denoise step
+    /// (<c>DiffusionDecodeWithPromptKv</c>) instead of recomputing the prompt prefix.
     /// Default false: callers fall back to the cacheless unified <c>[prompt | canvas]</c> forward.
     /// </summary>
     bool SupportsDiffusionPromptKv => false;
@@ -186,7 +230,7 @@ public interface IModel : IDisposable
     /// <summary>
     /// PKV <b>prefill</b>: runs a prompt-only causal forward (over the <paramref name="promptTokens"/>)
     /// and captures each transformer layer's post-norm/post-rope prompt <c>K</c> and weight-less-normed
-    /// prompt <c>V</c> into <paramref name="store"/> for reuse by <see cref="DiffusionDecodeWithPromptKv"/>.
+    /// prompt <c>V</c> into <paramref name="store"/> for reuse by <c>DiffusionDecodeWithPromptKv</c>.
     /// </summary>
     /// <remarks>
     /// <para>The captured K/V are byte-equivalent to the prompt rows the cacheless unified forward would
@@ -221,13 +265,52 @@ public interface IModel : IDisposable
     /// <param name="canvasTokens">Canvas token ids for this step (length C).</param>
     /// <param name="positions">Canvas RoPE positions (<c>promptLen .. promptLen+C-1</c>).</param>
     /// <param name="deviceId">Target device for computation.</param>
-    /// <param name="store">Prompt-KV store filled by a prior <see cref="DiffusionPrefillPromptKv"/>.</param>
+    /// <param name="store">Prompt-KV store filled by a prior <c>DiffusionPrefillPromptKv</c>.</param>
     /// <returns>Logits tensor of shape <c>[C, vocabSize]</c> for the canvas positions.</returns>
     ITensor DiffusionDecodeWithPromptKv(
         ReadOnlySpan<int> canvasTokens, ReadOnlySpan<int> positions, int deviceId,
         DiffusionPromptKvStore store)
         => throw new NotSupportedException(
             $"{GetType().Name} does not support DiffusionGemma prompt-KV decode.");
+
+    /// <summary>
+    /// Adapter-aware PKV <b>prefill</b>: the plain prefill with a runtime LoRA adapter applied to the prompt rows, so the
+    /// captured K/V are the adapter-applied ones the unified forward would compute (#2143). A <see langword="null"/>
+    /// adapter is the plain overload. The default refuses a non-null adapter
+    /// (<see cref="DotLLM.Core.Lora.LoraNotSupportedException"/>), never ignoring it. A store filled under one adapter must
+    /// only be decoded with the same adapter (the store is per generation, never shared).
+    /// </summary>
+    /// <param name="promptTokens">Prompt token ids (the causal prefix to cache).</param>
+    /// <param name="positions">Position indices for the prompt tokens.</param>
+    /// <param name="store">Destination prompt-KV store.</param>
+    /// <param name="adapter">LoRA adapter to apply, or <see langword="null"/> for the base model.</param>
+    void DiffusionPrefillPromptKv(
+        ReadOnlySpan<int> promptTokens, ReadOnlySpan<int> positions, DiffusionPromptKvStore store,
+        DotLLM.Core.Lora.ILoraAdapter? adapter)
+    {
+        if (adapter is not null)
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(), "Its diffusion prompt-KV prefill does not apply an adapter.");
+        DiffusionPrefillPromptKv(promptTokens, positions, store);
+    }
+
+    /// <summary>
+    /// Adapter-aware PKV <b>decode</b>: the plain canvas-only decode with a runtime LoRA adapter applied to the canvas
+    /// rows (#2143). Must be the adapter the store was prefilled with. The default refuses a non-null adapter.
+    /// </summary>
+    /// <param name="canvasTokens">Canvas token ids for this step.</param>
+    /// <param name="positions">Canvas RoPE positions.</param>
+    /// <param name="deviceId">Target device for computation.</param>
+    /// <param name="store">Prompt-KV store filled by the adapter-aware prefill.</param>
+    /// <param name="adapter">LoRA adapter to apply, or <see langword="null"/> for the base model.</param>
+    /// <returns>Logits tensor of shape <c>[C, vocabSize]</c>.</returns>
+    ITensor DiffusionDecodeWithPromptKv(
+        ReadOnlySpan<int> canvasTokens, ReadOnlySpan<int> positions, int deviceId,
+        DiffusionPromptKvStore store, DotLLM.Core.Lora.ILoraAdapter? adapter)
+    {
+        if (adapter is not null)
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(), "Its diffusion prompt-KV decode does not apply an adapter.");
+        return DiffusionDecodeWithPromptKv(canvasTokens, positions, deviceId, store);
+    }
 
     /// <summary>
     /// True when this model's per-sequence forward carries recurrent state (SSM / linear-attention)
@@ -516,6 +599,22 @@ public interface IModel : IDisposable
     string? SpeculationBlocker => null;
 
     /// <summary>
+    /// True when this model's <c>Forward(..., adapter, mtpState)</c> applies the adapter AND captures the MTP / DFlash hidden rows in the same
+    /// pass (#2143), so a speculated step verifies against the adapter-applied target and the greedy output equals plain decode under that adapter.
+    /// The drafter (MTP head or DFlash) is not adapted: it consumes the adapter-applied trunk's hidden state and may mis-predict more, which costs
+    /// acceptance, never correctness. Default <see langword="false"/>: a model that does not claim it decodes plain under an adapter.
+    /// </summary>
+    bool SupportsMtpWithAdapter => false;
+
+    /// <summary>
+    /// True when this model's multi-row <c>Forward(..., adapter)</c> applies the adapter to every returned logit row and to the recurrent replay
+    /// after a rejection, so draft-model and prompt-lookup speculation verify against the adapter-applied target (#2143) and greedy output equals plain
+    /// decode under that adapter. Set only where a greedy-identity test under an adapter that changes the output covers it. Default
+    /// <see langword="false"/>: the engine decodes such a request plain and logs why (never verifying against the base model).
+    /// </summary>
+    bool SupportsSpeculativeVerifyWithAdapter => false;
+
+    /// <summary>
     /// Longest <c>tokenIds</c> length for which <c>Forward</c> returns a logit row per input
     /// position rather than the last position's row alone. <see cref="int.MaxValue"/> (the default)
     /// means the documented <c>[seq, vocab]</c> contract always holds.
@@ -725,6 +824,31 @@ public interface IModel : IDisposable
     int ForwardMtpArgMax(IMtpState state, int tokenId, int position)
         => throw new NotSupportedException(
             $"{GetType().Name} has no native MTP draft argmax (SupportsMtpArgMax=false); use ForwardMtp.");
+
+    /// <summary>
+    /// True when <see cref="ForwardGreedyArgMax"/> is implemented: a verify forward that reduces every row's logits to its argmax on the device and
+    /// returns only the ids (#2239 V3b). Default <see langword="false"/>.
+    /// </summary>
+    bool SupportsDeviceGreedyVerify => false;
+
+    /// <summary>
+    /// A verify forward (<see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, ILoraAdapter?, IMtpState?)"/>, or
+    /// <see cref="ForwardWithRecurrentSnapshots"/> when <paramref name="recurrentRowSnapshots"/>) whose per-row logits are not returned: row <c>r</c>'s
+    /// argmax is written to <paramref name="argMaxIds"/>[r] under the <c>TensorPrimitives.IndexOfMax</c> contract (lowest index on a tie, the first NaN,
+    /// +0 above -0) over the row the plain forward would have returned. Every side effect of the plain forward is identical. Only for an unconstrained
+    /// greedy pipeline with no logit processors.
+    /// </summary>
+    /// <param name="tokenIds">Verify tokens, one per row.</param>
+    /// <param name="positions">Their positions.</param>
+    /// <param name="deviceId">As for <c>Forward</c>.</param>
+    /// <param name="kvCache">As for <c>Forward</c>.</param>
+    /// <param name="mtpState">As for <c>Forward</c>.</param>
+    /// <param name="recurrentRowSnapshots">Run as <see cref="ForwardWithRecurrentSnapshots"/>.</param>
+    /// <param name="argMaxIds">Receives one token id per row.</param>
+    /// <exception cref="NotSupportedException"><see cref="SupportsDeviceGreedyVerify"/> is false.</exception>
+    void ForwardGreedyArgMax(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
+                             IMtpState? mtpState, bool recurrentRowSnapshots, Span<int> argMaxIds)
+        => throw new NotSupportedException($"{GetType().Name} has no device greedy verify (SupportsDeviceGreedyVerify=false).");
 
     /// <summary>
     /// True when <c>ForwardGumbelSampled</c> is implemented: the model draws the position-seeded Gumbel-max sample

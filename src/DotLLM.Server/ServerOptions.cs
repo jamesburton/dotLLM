@@ -212,7 +212,11 @@ public sealed record ServerOptions
     /// <summary>Number of draft candidates per speculative step (K). Also used as K for MTP
     /// self-speculative decoding (<see cref="MtpEnabled"/>) — both are the same "candidates per
     /// round" concept.</summary>
-    public int SpeculativeCandidates { get; init; } = DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates;
+    /// <remarks><see langword="null"/> = not chosen: the library default K, and for MTP the model's preferred K. An explicit value always wins.</remarks>
+    public int? SpeculativeCandidates { get; init; }
+
+    /// <summary>K for draft-model speculation: the explicit value or the library default.</summary>
+    public int EffectiveSpeculativeCandidates => SpeculativeCandidates ?? DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates;
 
     /// <summary>
     /// Prompt-lookup (n-gram) speculative decoding settings (issue #1293), null = off. Like a draft model, it serves through the
@@ -356,6 +360,20 @@ public sealed record ServerOptions
 
     /// <summary>Model display name (derived from file path).</summary>
     public string ModelId { get; init; } = "default";
+
+    /// <summary>
+    /// The LoRA adapter GGUF of a "base + adapter" model variant (#2111), or null for every other model. It is a property of the LOADED MODEL:
+    /// <see cref="ServerStartup.LoadModel"/> loads it, binds it to that model's generator as the default adapter, and builds no scheduler (the
+    /// continuous-batch path carries no adapter). Activating any other model id resets it to null (<see cref="ServerState"/>), so the adapter
+    /// can never leak onto the plain base id.
+    /// </summary>
+    public string? VariantAdapterPath { get; init; }
+
+    /// <summary>Weight applied to <see cref="VariantAdapterPath"/> on top of its own alpha/rank scale (the index entry's default scale); null = 1.</summary>
+    public float? VariantAdapterScale { get; init; }
+
+    /// <summary>The variant spec (<c>tag[:source]</c>) the loaded model is, for listings; null for a stock model.</summary>
+    public string? VariantSpec { get; init; }
 
     /// <summary>
     /// RoPE scaling overrides applied on top of the GGUF-derived config at load time
@@ -528,7 +546,7 @@ public sealed record ServerOptions
         int warmupIterations = 3;
         bool schedulerFairness = false;
         string? speculativeModel = null;
-        int speculativeCandidates = DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates;
+        int? speculativeCandidates = null;
         bool promptLookup = false;
         int lookupDraft = DotLLM.Engine.PromptLookupOptions.DefaultDraftTokens;
         int lookupNgram = DotLLM.Engine.PromptLookupOptions.DefaultMaxNgram;

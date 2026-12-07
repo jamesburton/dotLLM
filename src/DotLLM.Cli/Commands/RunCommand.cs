@@ -325,8 +325,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         /// <summary>Number of draft candidates per speculative step.</summary>
         [CommandOption("--speculative-k|--draft-tokens")]
         [Description("Number of draft tokens per speculative step (K). Default 3. Also used as K for --no-mtp/MTP self-speculative decoding.")]
-        [DefaultValue(DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates)]
-        public int SpeculativeK { get; set; } = DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates;
+        public int? SpeculativeK { get; set; }
 
         /// <summary>Prompt-lookup (n-gram) speculative decoding (issue #1293).</summary>
         [CommandOption("--prompt-lookup|--lookup")]
@@ -496,10 +495,11 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         // so what --auto chose is validated like any flag. Without --auto this is skipped and the order is unchanged.
         string? hfDir = null;
         string? resolvedPath = null;
+        string? variantAdapterSpec = null;   // "path=scale" of a base + LoRA adapter variant (#2111); runs through the --lora machinery
         if (settings.Auto)
         {
             hfDir = string.IsNullOrWhiteSpace(settings.Variant) ? TryResolveHfDirectory(settings.Model) : null;
-            resolvedPath = hfDir ?? GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true, variant: settings.Variant);
+            resolvedPath = hfDir ?? ResolveModelFile(settings, out variantAdapterSpec);
             if (resolvedPath is null)
                 return 1;
             var applied = DotLLM.Cli.Helpers.AutoCli.Resolve(DotLLM.Server.Tuning.AutoCommand.Run, settings.Model, resolvedPath, settings.Device,
@@ -541,7 +541,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             }
             else
             {
-                var ggufPath = GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true, variant: settings.Variant);
+                var ggufPath = ResolveModelFile(settings, out variantAdapterSpec);
                 if (ggufPath is null)
                     return 1;
                 resolvedPath = ggufPath;
@@ -710,12 +710,25 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         ILoraAdapter? compositeAdapter = null;
         ILoraAdapter? loraAdapter = null;
 
-        if (settings.LoraPaths.Length > 0)
+        // A "base + adapter" variant (#2111) is applied through the same path as --lora (runtime, never merged), first in the stack.
+        string[] loraSpecs = variantAdapterSpec is null ? settings.LoraPaths : [variantAdapterSpec, .. settings.LoraPaths];
+
+        // #2108: a model that does not apply adapters (e.g. a hybrid --gpu-layers N split, Mamba/NemotronH, the pipeline models) is refused
+        // up front with a one-line error, before any adapter file is read. It used to fail inside the first forward with a stack trace.
+        // Based on loraSpecs (not settings.LoraPaths) so an adapter VARIANT is covered too.
+        if (loraSpecs.Length > 0 && !model.SupportsRuntimeLora)
         {
-            var stack = new List<(ILoraAdapter adapter, float weight)>(settings.LoraPaths.Length);
-            for (int i = 0; i < settings.LoraPaths.Length; i++)
+            Console.Error.WriteLine($"--lora: {new LoraNotSupportedException(model.GetType()).Message}");
+            model.Dispose(); gguf?.Dispose(); safetensorsSource?.Dispose();
+            return 1;
+        }
+
+        if (loraSpecs.Length > 0)
+        {
+            var stack = new List<(ILoraAdapter adapter, float weight)>(loraSpecs.Length);
+            for (int i = 0; i < loraSpecs.Length; i++)
             {
-                var (path, weight) = LoraSpec.Parse(settings.LoraPaths[i]);
+                var (path, weight) = LoraSpec.Parse(loraSpecs[i]);
                 string adapterName = $"cli[{i}]";
                 var inner = GgufLoraAdapterLoader.LoadAny(adapterName, path, config);
                 innerAdapters.Add(inner);
@@ -736,6 +749,16 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 compositeAdapter = LoraComposer.Compose(stack, config);
                 loraAdapter = compositeAdapter;
             }
+        }
+        // #2108: adapter-level admission (sites / shapes the model cannot apply whole): one line before any prefill, no stack trace.
+        try { LoraAdmission.EnsureSupported(model, loraAdapter); }
+        catch (LoraNotSupportedException ex)
+        {
+            Console.Error.WriteLine($"--lora: {ex.Message}");
+            foreach (var inner in innerAdapters) inner.Dispose();
+            compositeAdapter?.Dispose();
+            model.Dispose(); gguf?.Dispose(); safetensorsSource?.Dispose();
+            return 1;
         }
 
         // Ternary residual adapter(s) (#1616, #1711): attached through the shared TernaryAdapterAttach (CPU hook or Vulkan device modifier);
@@ -1019,6 +1042,14 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     Console.Error.WriteLine("WARNING: Paged KV-cache not supported for CUDA LFM2; using the model's own sparse cache.");
                 kvFactory = (cfg, size) => lfmGpu.CreateKvCache(size);
             }
+            else if (model is DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel qwen3MoeHybridGpu)
+            {
+                DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel.ValidateKvStorage(kvConfig.KeyDType, kvConfig.ValueDType, settings.CacheWindow);
+                // #2185: the Qwen3.5 MoE / Qwen4Exp CUDA host owns its K/V (F16 slots behind a length-only handle), as the server path already does (#274); the generic caches are refused by the model.
+                if (settings.Paged)
+                    Console.Error.WriteLine("WARNING: Paged KV-cache not supported for the CUDA Qwen3.5-MoE-hybrid model, using its own KV cache.");
+                kvFactory = (cfg, size) => qwen3MoeHybridGpu.CreateKvCache(size);
+            }
             else if (model is DotLLM.Cuda.Architectures.CudaNemotronHTransformerModel nemotronHGpu)
             {
                 // #729: all-GPU fallback for a partial request on Nemotron-H (sparse attention-only KV).
@@ -1078,7 +1109,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 }
 
                 // #2064: the draft goes on the target's device; a target that cannot verify drafts loads none.
-                var draft = DotLLM.Server.DraftModelLoader.Load(model, deviceOutcome.Resolved, draftGguf, draftConfig, settings.SpeculativeK,
+                var draft = DotLLM.Server.DraftModelLoader.Load(model, deviceOutcome.Resolved, draftGguf, draftConfig, settings.SpeculativeK ?? DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates,
                     new ThreadingConfig(settings.Threads, settings.DecodeThreads),
                     message =>
                     {
@@ -1089,11 +1120,12 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 draftKvFactory = draft?.KvCacheFactory;
 
                 if (draft is not null && !settings.Json)
-                    AnsiConsole.MarkupLine($"[dim]Speculative decoding: K={settings.SpeculativeK}, draft={System.IO.Path.GetFileName(draftPath)} on {draft.Device}[/]");
+                    AnsiConsole.MarkupLine($"[dim]Speculative decoding: K={settings.SpeculativeK ?? DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates}, draft={System.IO.Path.GetFileName(draftPath)} on {draft.Device}[/]");
 
-                if (settings.LoraPaths.Length > 0)
+                // #2143: the verify forwards carry the adapter on a model that claims it; elsewhere the draft is ignored for an adapter request.
+                if (loraSpecs.Length > 0 && draft is not null && DotLLM.Engine.SpeculationSupport.AdapterBlocker(model) is { } specLoraBlocker)
                 {
-                    const string specLoraWarning = "WARNING: --lora turns draft-model speculation off: the speculative forwards do not apply the adapter.";
+                    string specLoraWarning = $"WARNING: --lora turns draft-model speculation off on this model: {specLoraBlocker}.";
                     if (settings.Json) Console.Error.WriteLine(specLoraWarning);
                     else AnsiConsole.MarkupLine($"[yellow]{Markup.Escape(specLoraWarning)}[/]");
                 }
@@ -1104,7 +1136,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             using IModel? ownedDraft = draftModel;
 
             if (!settings.Json && draftModel is null && !settings.NoMtp && model.SupportsMtp)
-                AnsiConsole.MarkupLine($"[dim]MTP self-speculative decoding: K={(settings.SpeculativeK == DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates && model.MtpPreferredDraftTokens > 0 ? model.MtpPreferredDraftTokens : settings.SpeculativeK)} ({(mtpHeadPath is null ? "model carries an MTP head" : (System.IO.Directory.Exists(mtpHeadPath) ? "Edge0 head: " + Markup.Escape(mtpHeadPath) + "; adaptive gate on; DOTLLM_EDGE0_MTP=0 opts out" : "head: " + Markup.Escape(System.IO.Path.GetFileName(mtpHeadPath))))}; disable with --no-mtp)[/]");
+                AnsiConsole.MarkupLine($"[dim]MTP self-speculative decoding: K={(settings.SpeculativeK is null && model.MtpPreferredDraftTokens > 0 ? model.MtpPreferredDraftTokens : settings.SpeculativeK ?? DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates)} ({(mtpHeadPath is null ? "model carries an MTP head" : (System.IO.Directory.Exists(mtpHeadPath) ? "Edge0 head: " + Markup.Escape(mtpHeadPath) + "; adaptive gate on; DOTLLM_EDGE0_MTP=0 opts out" : "head: " + Markup.Escape(System.IO.Path.GetFileName(mtpHeadPath))))}; disable with --no-mtp)[/]");
 
             var generator = new TextGenerator(model, tokenizer, kvFactory,
                 draftModel: draftModel, draftKvCacheFactory: draftKvFactory, speculativeCandidates: settings.SpeculativeK,
@@ -1137,6 +1169,18 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                         timings = token.Timings ?? default;
                     }
                 }
+            }
+            catch (LoraNotSupportedException ex)
+            {
+                // #2108: the generator refused an adapter the model cannot apply; a one-line error, not a stack trace.
+                if (settings.Json)
+                    Console.Error.WriteLine($"Error: {ex.Message}");
+                else
+                {
+                    Console.WriteLine();
+                    AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]");
+                }
+                return 1;
             }
             catch (DotLLM.Core.Configuration.DeviceMemoryAdmissionException ex)
             {
@@ -1442,6 +1486,22 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
 
         var match = Regex.Match(Path.GetFileName(resolvedPath), @"\.(Q[\w]+)\.gguf$", RegexOptions.IgnoreCase);
         return match.Success ? match.Groups[1].Value : "unknown";
+    }
+
+    /// <summary>
+    /// Resolves the GGUF to load. With <c>--variant</c> (#2105, #2111) it is the verified variant file, or for a "base + adapter" variant the verified
+    /// stock base, and <paramref name="variantAdapterSpec"/> receives the <c>path=scale</c> spec of its LoRA adapter (null otherwise).
+    /// </summary>
+    private static string? ResolveModelFile(Settings settings, out string? variantAdapterSpec)
+    {
+        variantAdapterSpec = null;
+        if (string.IsNullOrWhiteSpace(settings.Variant))
+            return GgufFileResolver.Resolve(settings.Model, settings.Quant, allowPull: true);
+        var r = GgufFileResolver.ResolveVariantFull(settings.Model, settings.Quant, settings.Variant, allowPull: true);
+        if (r is null) return null;
+        if (r.AdapterPath is not null)
+            variantAdapterSpec = r.AdapterPath + "=" + r.AdapterScale.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+        return r.ModelPath;
     }
 
     /// <summary>

@@ -16,7 +16,7 @@ internal sealed partial class ModelListCommand : Command<ModelListCommand.Settin
     public sealed class Settings : CommandSettings
     {
         [CommandOption("--json")]
-        [Description("Print one JSON object {\"version\": 1, \"models\": array, \"profiles\": array} instead of tables (model: repo, filename, quant, size_bytes, path, downloaded_at, variant: the variants-index tag recorded at pull time, null for stock). Nothing else is written to stdout.")]
+        [Description("Print one JSON object {\"version\": 1, \"models\": array, \"profiles\": array} instead of tables (model: repo, filename, quant, size_bytes, path, downloaded_at, variant: the variants-index tag recorded at pull time, null for stock, or '<tag> (adapter)' for the LoRA adapter file of a base + adapter variant; adapter_variants: id, variant, base, quant, base_path, adapter_path and scale of each downloaded base + LoRA adapter variant). Nothing else is written to stdout.")]
         [DefaultValue(false)]
         public bool Json { get; set; }
 
@@ -36,9 +36,30 @@ internal sealed partial class ModelListCommand : Command<ModelListCommand.Settin
         return m.Success ? m.Groups[1].Value.ToUpperInvariant() : "-";
     }
 
+    /// <summary>
+    /// The variant column of a local file: the variants-index spec recorded at pull time, <c>spec (adapter)</c> for the LoRA adapter file of a
+    /// "base + adapter" variant, null for a stock file. The stock base file of an adapter variant carries no record, so it stays stock.
+    /// </summary>
+    internal static string? VariantLabel(LocalModel m) =>
+        ModelVariantStore.ReadRecord(m) is { } r ? (r.IsAdapter ? r.Spec + " (adapter)" : r.Spec) : null;
+
+    /// <summary>The downloaded adapter variants (both files on record); an unreadable index lists none.</summary>
+    internal static List<ResolvedVariant> DownloadedAdapterVariants()
+    {
+        var list = new List<ResolvedVariant>();
+        try
+        {
+            foreach (var e in ModelVariantIndex.Load().Entries.Where(e => e.IsAdapter))
+                if (ModelVariantStore.TryFindRecordedResolved(e) is { } r) list.Add(r);
+        }
+        catch (ModelVariantException) { /* the variants command reports a broken index; a list must still work */ }
+        return list;
+    }
+
     public override int Execute(CommandContext context, Settings settings)
     {
         var models = ModelResolver.EnumerateLocal(includeOllama: true);
+        var adapterVariants = DownloadedAdapterVariants();
         var profiles = ModelProfileStore.List();
 
         if (settings.Json)
@@ -49,18 +70,23 @@ internal sealed partial class ModelListCommand : Command<ModelListCommand.Settin
                 Models = models.OrderByDescending(m => m.DownloadedAt).Select(m => new ModelListJsonModel
                 {
                     Repo = m.RepoId, Filename = m.Filename, Quant = InferQuant(m.Filename), SizeBytes = m.SizeBytes,
-                    Path = m.FullPath, DownloadedAt = m.DownloadedAt.ToString("O"), Variant = ModelVariantStore.ReadRecord(m)?.Spec,
+                    Path = m.FullPath, DownloadedAt = m.DownloadedAt.ToString("O"), Variant = VariantLabel(m),
                 }).ToArray(),
                 Profiles = profiles.Select(p => new ModelListJsonProfile
                 {
                     Name = p.Item1, From = p.Item2.From, Device = p.Item2.Device,
+                }).ToArray(),
+                AdapterVariants = adapterVariants.Count == 0 ? null : adapterVariants.Select(r => new ModelListJsonAdapterVariant
+                {
+                    Id = r.ModelId, Variant = r.Entry.Spec, Base = r.Entry.Base, Quant = r.Entry.Quant,
+                    BasePath = r.ModelPath, AdapterPath = r.AdapterPath!, Scale = r.AdapterScale,
                 }).ToArray(),
             };
             Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(result, CliJsonContext.Default.ModelListJsonResult));
             return 0;
         }
 
-        if (models.Count == 0 && profiles.Count == 0)
+        if (models.Count == 0 && profiles.Count == 0 && adapterVariants.Count == 0)
         {
             AnsiConsole.MarkupLine("[yellow]No locally downloaded models found.[/]");
             AnsiConsole.MarkupLine($"[dim]Models directory: {HuggingFaceDownloader.DefaultModelsDirectory.EscapeMarkup()}[/]");
@@ -85,7 +111,7 @@ internal sealed partial class ModelListCommand : Command<ModelListCommand.Settin
                 $"[bold]{model.RepoId.EscapeMarkup()}[/]",
                 model.Filename.EscapeMarkup(),
                 InferQuant(model.Filename).EscapeMarkup(),
-                (ModelVariantStore.ReadRecord(model)?.Spec ?? "-").EscapeMarkup(),
+                (VariantLabel(model) ?? "-").EscapeMarkup(),
                 FormatHelpers.FormatSize(model.SizeBytes),
                 model.DownloadedAt.LocalDateTime.ToString("yyyy-MM-dd HH:mm"),
             };
@@ -94,6 +120,16 @@ internal sealed partial class ModelListCommand : Command<ModelListCommand.Settin
         }
 
         if (models.Count > 0) AnsiConsole.Write(table);
+
+        if (adapterVariants.Count > 0)
+        {
+            var at = new Table().Border(TableBorder.Rounded).Title("Variants = stock base + LoRA adapter (applied at runtime, never merged)");
+            at.AddColumn("Model id"); at.AddColumn("--variant"); at.AddColumn("Base"); at.AddColumn("Adapter"); at.AddColumn("Scale");
+            foreach (var r in adapterVariants)
+                at.AddRow($"[bold]{r.ModelId.EscapeMarkup()}[/]", r.Entry.Spec.EscapeMarkup(), $"{r.Entry.Base}:{r.Entry.Quant}".EscapeMarkup(),
+                    $"{r.Entry.Adapter!.Repo}/{r.Entry.Adapter.File}".EscapeMarkup(), r.AdapterScale.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture));
+            AnsiConsole.Write(at);
+        }
 
         if (profiles.Count > 0)
         {

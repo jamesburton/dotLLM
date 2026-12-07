@@ -41,6 +41,9 @@ public sealed partial class TextGenerator
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(provenanceTag);
+        // A session's forwards carry no adapter: on a model served as "base + adapter" (#2111) it would silently answer from the BASE model.
+        if (DefaultAdapter is not null)
+            throw new NotSupportedException("A generation session cannot be opened on a model served with a LoRA adapter variant: the session's forwards do not apply the adapter.");
         ArgumentOutOfRangeException.ThrowIfNegative(maxContextTokens);
         ArgumentOutOfRangeException.ThrowIfNegative(checkpointBudgetBytes);
         int modelMax = _model.Config.MaxSequenceLength;

@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
 using DotLLM.Models.Architectures.DSpark;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Core.Vision;
@@ -27,7 +28,7 @@ public sealed record Inkling2Options(
     Inkling2ConvStateStorage ConvState = Inkling2ConvStateStorage.BF16)
 {
     /// <summary>
-    /// Options from <c>DOTLLM_INKLING2_LOOP_CONTROLLER</c> (<c>f32|q8_0|f16|bf16</c>) and <c>DOTLLM_INKLING2_CONV_STATE</c> (<c>f32|bf16</c>; F16 is ruled out);
+    /// Options from <c>DOTLLM_INKLING2_LOOP_CONTROLLER</c> (<c>f32|q8_0|f16|bf16</c>) and <c>DOTLLM_INKLING2_CONV_STATE</c> (<c>f32|bf16|f16</c>; F16 is the #2084 trial arm);
     /// unset variables keep the defaults. Used by the measurement harness; a bad value throws rather than silently running the default.
     /// </summary>
     public static Inkling2Options FromEnvironment()
@@ -54,7 +55,8 @@ public sealed record Inkling2Options(
                 {
                     "f32" => Inkling2ConvStateStorage.F32,
                     "bf16" => Inkling2ConvStateStorage.BF16,
-                    _ => throw new ArgumentException($"DOTLLM_INKLING2_CONV_STATE='{cs}': expected f32 or bf16."),
+                    "f16" => Inkling2ConvStateStorage.F16,
+                    _ => throw new ArgumentException($"DOTLLM_INKLING2_CONV_STATE='{cs}': expected f32, bf16 or f16."),
                 },
             };
         return o;
@@ -77,6 +79,22 @@ internal enum Inkling2Mutant
     SkipRestore,
     /// <summary>Image embeddings go through <c>token_embd_norm</c> like token rows (they must bypass it).</summary>
     NormalizeImageEmbeddings,
+    /// <summary>LoRA (#2143): the adapter site named by <see cref="Inkling2TransformerModel.LoraMutantSite"/> is skipped.</summary>
+    LoraSkipSite,
+    /// <summary>LoRA: the adapter is looked up by the cache SLOT instead of the physical layer (wrong from the second pass of the looped core).</summary>
+    LoraSlotKeyed,
+    /// <summary>LoRA: the adapter of another layer of the same kind (<c>(layer + 2) % layers</c>) is applied.</summary>
+    LoraWrongLayer,
+    /// <summary>LoRA: the adapter applies on the first pass only (no delta on a looped core layer's later visits).</summary>
+    LoraPass0Only,
+    /// <summary>LoRA: the expert gate / up delta is added BEFORE the per-expert scale (the base matmul and the delta are both scaled).</summary>
+    LoraBeforeExpertScale,
+    /// <summary>LoRA: the expert gate and up deltas swap halves.</summary>
+    LoraSwapGateUp,
+    /// <summary>LoRA: the expert down delta is added after the routing weight multiplies the row (the delta is routing-weighted twice).</summary>
+    LoraDownAfterRouteWeight,
+    /// <summary>LoRA: the image prefill (<c>ForwardWithImages</c>) runs the base model.</summary>
+    LoraDropOnImages,
 }
 
 /// <summary>Receives <c>(name, data, rows, cols)</c> tensors from <see cref="Inkling2TransformerModel"/>'s trace hook (tests / bisection).</summary>
@@ -159,6 +177,9 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
 
     /// <summary>Test/diagnostic hook: receives named intermediates (null = off, zero cost).</summary>
     internal Inkling2TraceSink? Trace { get; set; }
+
+    /// <summary>Test/diagnostic hook (#2143): each MoE slot's expert selection <c>[T, top-k]</c> and selection scores <c>sigmoid(logit) + bias</c> <c>[T, E]</c> (null = off, zero cost).</summary>
+    internal Action<int, int[], float[]>? RouteTrace { get; set; }
 
     private Inkling2TransformerModel(ModelConfig config, GgufFile? gguf, Layer[] layers, nint tokenEmbed, MatRef output,
                                      F32Ref tokEmbNorm, F32Ref outputNorm, F32Ref outputResQuery, Inkling2Options options,
@@ -360,19 +381,77 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         => ForwardCore(tokenIds, positions, deviceId, _defaultState, lastTokenLogitsOnly: false);
 
     /// <inheritdoc/>
-    /// <remarks>Inkling 2 has no runtime LoRA path (#2097): a non-null adapter is refused instead of silently running the base model.</remarks>
+    /// <remarks>Runtime LoRA (#2143, <see cref="Inkling2Lora"/>): every linear projection of the model is an adapter site; the delta is added after the base projection, never merged.</remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
-        => adapter is null
-            ? Forward(tokenIds, positions, deviceId, kvCache)
-            : throw new NotSupportedException("Inkling 2 does not support LoRA adapters (no runtime LoRA path on this architecture); the request would silently run the base model.");
+    {
+        if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
+        RequireAdapterAcceptable(adapter);
+        return ForwardCore(tokenIds, positions, deviceId, _defaultState, lastTokenLogitsOnly: false, adapter: adapter);
+    }
+
+    /// <inheritdoc/>
+    public bool SupportsRuntimeLora => true;
+
+    /// <inheritdoc/>
+    public bool SupportsImageLora => true;
+
+    private ILoraAdapter? _loraValidated;   // the last adapter that passed admission: the per-forward check is one reference compare
+
+    /// <inheritdoc/>
+    /// <remarks>Whole-adapter admission before any compute (<see cref="Inkling2Lora.Validate"/>): every entry must be a linear site of this model with the base projection's shape.</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _loraValidated)) return;
+        Inkling2Lora.Validate(adapter, Config, nameof(Inkling2TransformerModel));
+        _loraValidated = adapter;
+    }
+
+    /// <summary>Test seam: the projection name skipped by <see cref="Inkling2Mutant.LoraSkipSite"/>.</summary>
+    internal string? LoraMutantSite { get; set; }
+
+    private (string[] Gate, string[] Up, string[] Down)? _expertSiteNames;   // built on first adapter use: the hot loop builds no strings
+
+    /// <summary>
+    /// Adds the active adapter's delta for (<paramref name="ip"/>, <paramref name="proj"/>) to <paramref name="y"/> (<c>[T, outDim]</c>) when it targets that site: <c>y += (alpha / rank) (x B) A</c>.
+    /// The layer key is the PHYSICAL layer (<paramref name="slot"/> is only the cache slot of this visit), so a looped core layer is adapted on every pass.
+    /// </summary>
+    private void ApplyLora(Inkling2Scratch sc, int slot, int ip, string proj, ReadOnlySpan<float> x, Span<float> y, int T, int inDim, int outDim)
+    {
+        var ad = sc.Adapter;
+        if (ad is null) return;
+        int layer = LoraLayerKey(slot, ip, proj);
+        if (layer < 0) return;
+        fixed (float* xp = x) fixed (float* yp = y)
+            LoraProjection.Apply(ad, layer, proj, xp, yp, T, inDim, outDim, _pool);
+    }
+
+    private static bool SiteMatches(string proj, string? pattern)
+        => pattern is not null && (pattern.EndsWith('*') ? proj.StartsWith(pattern.AsSpan(0, pattern.Length - 1), StringComparison.Ordinal) : proj == pattern);
+
+    /// <summary>The layer the adapter is consulted at for this visit, or -1 when the (mutated) site is skipped. Production: always the physical layer.</summary>
+    private int LoraLayerKey(int slot, int ip, string proj)
+    {
+        switch (Mutant)
+        {
+            case Inkling2Mutant.LoraSkipSite: return SiteMatches(proj, LoraMutantSite) ? -1 : ip;
+            case Inkling2Mutant.LoraSlotKeyed: return slot;
+            case Inkling2Mutant.LoraWrongLayer: return (ip + 2) % _nPhys;
+            case Inkling2Mutant.LoraPass0Only: return slot >= _nPhys ? -1 : ip;
+            default: return ip;
+        }
+    }
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly)
         => ForwardCore(tokenIds, positions, deviceId, _defaultState, lastTokenLogitsOnly);
 
     /// <summary>Forward on an explicit sequence state (tests, multi-sequence callers).</summary>
-    public ITensor ForwardWithState(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, Inkling2SequenceState state, bool lastTokenLogitsOnly = false)
-        => ForwardCore(tokenIds, positions, deviceId, state, lastTokenLogitsOnly);
+    public ITensor ForwardWithState(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, Inkling2SequenceState state, bool lastTokenLogitsOnly = false,
+                                    ILoraAdapter? adapter = null)
+    {
+        if (adapter is not null) RequireAdapterAcceptable(adapter);
+        return ForwardCore(tokenIds, positions, deviceId, state, lastTokenLogitsOnly, adapter: adapter);
+    }
 
     /// <summary>
     /// Forward with image embeddings (issue #2035): the rows of every <see cref="ImageSpan"/> replace the token embeddings at the positions they
@@ -388,12 +467,28 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     public ITensor ForwardWithImages(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IReadOnlyList<ImageSpan> images, IKvCache? kvCache, bool lastTokenLogitsOnly)
         => ForwardCore(tokenIds, positions, deviceId, _defaultState, lastTokenLogitsOnly, images);
 
-    /// <summary><see cref="ForwardWithImages"/> on an explicit sequence state (tests, multi-sequence callers).</summary>
-    public ITensor ForwardWithImagesAndState(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, Inkling2SequenceState state, IReadOnlyList<ImageSpan> images, bool lastTokenLogitsOnly)
-        => ForwardCore(tokenIds, positions, deviceId, state, lastTokenLogitsOnly, images);
+    /// <summary>
+    /// <see cref="ForwardWithImages(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IReadOnlyList{ImageSpan}, IKvCache?, bool)"/> with a runtime LoRA adapter (#2143): the delta applies to EVERY row of the text graph,
+    /// image-embedding rows included, and never to the vision encoder (a separate graph).
+    /// </summary>
+    public ITensor ForwardWithImages(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IReadOnlyList<ImageSpan> images, IKvCache? kvCache, bool lastTokenLogitsOnly,
+                                     ILoraAdapter? adapter)
+    {
+        if (adapter is null) return ForwardWithImages(tokenIds, positions, deviceId, images, kvCache, lastTokenLogitsOnly);
+        RequireAdapterAcceptable(adapter);
+        return ForwardCore(tokenIds, positions, deviceId, _defaultState, lastTokenLogitsOnly, images, adapter: Mutant == Inkling2Mutant.LoraDropOnImages ? null : adapter);
+    }
+
+    /// <summary><c>ForwardWithImages</c> on an explicit sequence state (tests, multi-sequence callers).</summary>
+    public ITensor ForwardWithImagesAndState(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, Inkling2SequenceState state, IReadOnlyList<ImageSpan> images, bool lastTokenLogitsOnly,
+                                             ILoraAdapter? adapter = null)
+    {
+        if (adapter is not null) RequireAdapterAcceptable(adapter);
+        return ForwardCore(tokenIds, positions, deviceId, state, lastTokenLogitsOnly, images, adapter: adapter);
+    }
 
     private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, Inkling2SequenceState state, bool lastTokenLogitsOnly,
-        IReadOnlyList<ImageSpan>? images = null, IInkling2Tap? tap = null, bool recordRows = false)
+        IReadOnlyList<ImageSpan>? images = null, IInkling2Tap? tap = null, bool recordRows = false, ILoraAdapter? adapter = null)
     {
         ArgumentNullException.ThrowIfNull(state);
         int T = tokenIds.Length;
@@ -404,8 +499,10 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
                 throw new ArgumentException($"inkling2 keeps its own sequence state: positions[{i}] = {positions[i]} but the state is at {state.Length + i}.");
         if (state.Length + T > Config.MaxSequenceLength)
             throw new ArgumentOutOfRangeException(nameof(positions), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
+        if (ReferenceEquals(state, _defaultState)) _defaultSeqAdapted = (positions[0] != 0 && _defaultSeqAdapted) || adapter is not null;   // see ForwardWithRecurrentSnapshots
 
         Inkling2Scratch sc = RentScratch();
+        sc.Adapter = adapter;
         int posStart = state.Length;
         try
         {
@@ -413,7 +510,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             if (recordRows) _recordedPos0 = posStart;
             return ForwardBody(tokenIds, deviceId, state, lastTokenLogitsOnly, sc, images, tap);
         }
-        finally { state.RecordRows = false; ReturnScratch(sc); }
+        finally { state.RecordRows = false; sc.Adapter = null; ReturnScratch(sc); }
     }
 
     private bool TryImageRow(IReadOnlyList<ImageSpan> images, int position, Span<float> dest)
@@ -473,7 +570,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         int start = _c.LoopStart, end = _c.LoopEnd;
         int coreStart = _c.LoopPasses > 1 ? start : _nPhys;
 
-        for (int il = 0; il < coreStart; il++) { tap?.Capture(Mutant == Inkling2Mutant.TapEarlyPrelude ? visit + 1 : Mutant == Inkling2Mutant.TapLate ? visit - 1 : visit, cur, T); visit++; cur = ForwardLayer(il, il, cur, sc, default, null, T, pos0, st); }
+        for (int il = 0; il < coreStart; il++) { tap?.Capture(Mutant == Inkling2Mutant.TapEarlyPrelude ? visit + 1 : Mutant == Inkling2Mutant.TapLate ? visit - 1 : visit, cur, T); visit++; cur = ForwardLayer(il, il, cur, sc, default, null, T, pos0, st); Trace?.Invoke($"pre.l{il}", cur, T, H); }
 
         if (_c.LoopPasses > 1)
         {
@@ -518,7 +615,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
                     Trace?.Invoke($"pass{pass}.l{ip}", cur, T, H);
                 }
             }
-            for (int il = end; il < _nPhys; il++) { tap?.Capture(Mutant == Inkling2Mutant.TapLate ? visit - 1 : visit, cur, T); visit++; cur = ForwardLayer(il, il, cur, sc, default, null, T, pos0, st); }
+            for (int il = end; il < _nPhys; il++) { tap?.Capture(Mutant == Inkling2Mutant.TapLate ? visit - 1 : visit, cur, T); visit++; cur = ForwardLayer(il, il, cur, sc, default, null, T, pos0, st); Trace?.Invoke($"post.l{il}", cur, T, H); }
         }
 
         // Output: depth mix with output_res_query, gain-ed RMS norm, LM head (unpadded rows only), final logit softcap.
@@ -574,7 +671,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     /// <c>[rms(cur); rms(message)]</c>; <c>out = (cur - tanh(forget) * cur) + tanh(gain) * message</c>. <paramref name="msgs"/> is
     /// <c>[T][4][H]</c> and <paramref name="ctrl"/> selects the controller (Q, K, V, FFN).
     /// </summary>
-    private Span<float> Control(Inkling2Scratch sc, ReadOnlySpan<float> cur, ReadOnlySpan<float> msgs, LoopWeights loop, int ctrl, int T)
+    private Span<float> Control(Inkling2Scratch sc, ReadOnlySpan<float> cur, ReadOnlySpan<float> msgs, LoopWeights loop, int ctrl, int T, int slot, int ip)
     {
         int H = _hidden, rank = _c.LoopGateRank;
         var a = sc.Layer;
@@ -588,10 +685,13 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         }
         var gate = a.Alloc<float>(T * rank);
         GemmSpan(loop.Down[ctrl], gateIn, gate, T);
+        ApplyLora(sc, slot, ip, Inkling2Lora.ControllerSite(ctrl, 0), gateIn, gate, T, 2 * H, rank);
         var gainPre = a.Alloc<float>(T * H);
         var forgetPre = a.Alloc<float>(T * H);
         GemmSpan(loop.Gain[ctrl], gate, gainPre, T);
         GemmSpan(loop.Forget[ctrl], gate, forgetPre, T);
+        ApplyLora(sc, slot, ip, Inkling2Lora.ControllerSite(ctrl, 1), gate, gainPre, T, rank, H);
+        ApplyLora(sc, slot, ip, Inkling2Lora.ControllerSite(ctrl, 2), gate, forgetPre, T, rank, H);
         var o = a.Alloc<float>(T * H);
         for (int t = 0; t < T; t++)
             Inkling2Ops.ControlCombine(cur.Slice(t * H, H), msg.Slice(t * H, H), gainPre.Slice(t * H, H), forgetPre.Slice(t * H, H), o.Slice(t * H, H));
@@ -633,9 +733,9 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         }
         if (!messages.IsEmpty)
         {
-            in0 = Control(sc, in0, messages, loop!, 0, T);
-            in1 = Control(sc, in1, messages, loop!, 1, T);
-            in2 = Control(sc, in2, messages, loop!, 2, T);
+            in0 = Control(sc, in0, messages, loop!, 0, T, slot, ip);
+            in1 = Control(sc, in1, messages, loop!, 1, T, slot, ip);
+            in2 = Control(sc, in2, messages, loop!, 2, T, slot, ip);
         }
 
         if (lw.Local && !messages.IsEmpty)
@@ -669,6 +769,15 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         GemmSpan(lw.Rel, in0, rel, T);
         GemmSpan(lw.Sink, in0, sink, T);
         GemmSpan(lw.Gate, in0, gate, T);
+        if (sc.Adapter is not null)
+        {
+            ApplyLora(sc, slot, ip, "q_proj", in0, q4, T, H, qW);
+            ApplyLora(sc, slot, ip, "k_proj", in1, kRaw, T, H, kvW);
+            ApplyLora(sc, slot, ip, "v_proj", in2, vRaw, T, H, kvW);
+            ApplyLora(sc, slot, ip, "rel_proj", in0, rel, T, H, relLen * nh);
+            ApplyLora(sc, slot, ip, "attn_sink_proj", in0, sink, T, H, nh);
+            ApplyLora(sc, slot, ip, "gate_attn", in0, gate, T, H, qW);
+        }
         if (Mutant == Inkling2Mutant.NoSink) sink.Clear();
 
         Span<float> kDyn = default, vDyn = default;
@@ -678,6 +787,8 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             vDyn = A.Alloc<float>(T * _c.ConvKernel * nkv);
             GemmSpan(lw.KConvProj, in1, kDyn, T);
             GemmSpan(lw.VConvProj, in2, vDyn, T);
+            ApplyLora(sc, slot, ip, "k_conv_proj", in1, kDyn, T, H, _c.ConvKernel * nkv);
+            ApplyLora(sc, slot, ip, "v_conv_proj", in2, vDyn, T, H, _c.ConvKernel * nkv);
         }
         var convScratch = A.Alloc<float>(Math.Max(ss.KConv.ScratchFloats(T), ss.AttnPostConv.ScratchFloats(T)));
         ss.KConv.Run(T, kRaw, lw.KConv.Span, kDyn, nkv, kRaw, convScratch);
@@ -715,6 +826,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
 
         var attnOut = A.Alloc<float>(T * H);
         GemmSpan(lw.Wo, attn, attnOut, T);
+        ApplyLora(sc, slot, ip, "o_proj", attn, attnOut, T, qW, H);
         ss.AttnPostConv.Run(T, attnOut, lw.PostConv.Span, default, 0, attnOut, convScratch);
         Trace?.Invoke($"slot{slot}.attn_out", attnOut, T, H);
 
@@ -734,10 +846,10 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
 
         // ── MoE ──
         var m = DepthMix(sc, blocks, ffnInp, lw.FfnResQuery.Span, 1, T, A);
-        if (!messages.IsEmpty) m = Control(sc, m, messages, loop!, 3, T);
+        if (!messages.IsEmpty) m = Control(sc, m, messages, loop!, 3, T, slot, ip);
         m = RmsNormRows(sc, m, lw.FfnNorm, T);
         var moe = A.Alloc<float>(T * H);
-        ForwardMoe(lw, A, m, moe, T);
+        ForwardMoe(lw, A, m, moe, T, sc, slot, ip);
         ss.FfnPostConv.Run(T, moe, lw.FfnPostConv.Span, default, 0, moe, convScratch);
         Trace?.Invoke($"slot{slot}.ffn_out", moe, T, H);
 
@@ -823,13 +935,14 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     /// <c>expert_weights_scale</c>. Each expert is a merged gate_up bank (gate rows first) then SITU then <c>down</c>; NVFP4 banks carry a per-expert
     /// <c>.scale</c> that multiplies the matmul output (llama.cpp <c>build_lora_mm_id</c>).
     /// </summary>
-    private void ForwardMoe(Layer lw, Inkling2Arena A, ReadOnlySpan<float> x, Span<float> y, int T)
+    private void ForwardMoe(Layer lw, Inkling2Arena A, ReadOnlySpan<float> x, Span<float> y, int T, Inkling2Scratch sc, int slot, int ip)
     {
         int H = _hidden, E = _c.ExpertCount, K = _c.ExpertUsedCount, ff = _c.ExpertFfLength;
         var logits = A.Alloc<float>(T * E);
         var selExpert = A.Alloc<int>(T * K);
         var selWeight = A.Alloc<float>(T * K);
         GemmSpan(lw.Router, x.Slice(0, T * H), logits, T);
+        ApplyLora(sc, slot, ip, Inkling2Lora.Router, x, logits, T, H, E);
         Span<float> scored = stackalloc float[E];
         Span<float> sig = stackalloc float[E];
         var bias = lw.ExpBias.Span;
@@ -847,11 +960,18 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             for (int i = 0; i < K; i++)
                 selWeight[t * K + i] = sig[selExpert[t * K + i]] / sum * _c.ExpertWeightsScale;
         }
+        if (RouteTrace is { } routeTrace)
+        {
+            var scores = new float[T * E];
+            for (int i = 0; i < scores.Length; i++) scores[i] = Inkling2Ops.Sigmoid(logits[i]) + bias[i % E];
+            routeTrace(slot, selExpert.Slice(0, T * K).ToArray(), scores);
+        }
         y.Slice(0, T * H).Clear();
-        ExecuteExperts(lw, A, x, y, selExpert, selWeight, T, K, E, H, ff);
+        ExecuteExperts(lw, A, x, y, selExpert, selWeight, T, K, E, H, ff, sc, slot, ip);
     }
 
-    private void ExecuteExperts(Layer lw, Inkling2Arena A, ReadOnlySpan<float> x, Span<float> y, ReadOnlySpan<int> selExpert, ReadOnlySpan<float> selWeight, int T, int K, int E, int H, int ff)
+    private void ExecuteExperts(Layer lw, Inkling2Arena A, ReadOnlySpan<float> x, Span<float> y, ReadOnlySpan<int> selExpert, ReadOnlySpan<float> selWeight, int T, int K, int E, int H, int ff,
+        Inkling2Scratch sc, int slot, int ip)
     {
         // Bucket (token, slot) assignments by expert so each expert runs one batched GEMM over its tokens.
         var count = A.Alloc<int>(E + 1); var cursor = A.Alloc<int>(E + 1);
@@ -875,15 +995,29 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         var gu = A.Alloc<float>(maxN * 2 * ff);
         var act = A.Alloc<float>(maxN * ff);
         var yo = A.Alloc<float>(maxN * H);
+        // LoRA (#2143): the half-row (gate | up) deltas are computed into a contiguous temp and added into their half of the fused row; the down delta joins the down output in place.
+        var ad = sc.Adapter;
+        (string[] Gate, string[] Up, string[] Down) siteNames = ([], [], []);
+        Span<float> halfDelta = default, downDelta = default;
+        if (ad is not null)
+        {
+            siteNames = _expertSiteNames ??= Inkling2Lora.ExpertSiteNames(E);
+            halfDelta = A.Alloc<float>(maxN * ff);
+            if (Mutant == Inkling2Mutant.LoraDownAfterRouteWeight) downDelta = A.Alloc<float>(maxN * H);
+        }
+        bool swap = Mutant == Inkling2Mutant.LoraSwapGateUp, deltaBeforeScale = Mutant == Inkling2Mutant.LoraBeforeExpertScale;
         for (int e = 0; e < E; e++)
         {
             int n = count[e + 1] - count[e], start = count[e];
             if (n == 0) continue;
             for (int i = 0; i < n; i++) x.Slice(tokenOf[start + i] * H, H).CopyTo(xin.Slice(i * H, H));
+            bool hasDownDelta = false;
             fixed (float* xp = xin) fixed (float* gp = gu) fixed (float* ap = act) fixed (float* yp = yo)
             {
                 Gemm(lw.GateUp + (nint)(e * lw.GateUpExpertBytes), lw.GateUpQt, xp, gp, 2 * ff, H, n, _pool);
+                if (ad is not null && deltaBeforeScale) AddGateUpDelta(sc, slot, ip, siteNames.Gate[e], siteNames.Up[e], xin, gu, halfDelta, n, H, ff, swap);
                 if (!guScale.IsEmpty) TensorPrimitives.Multiply(gu.Slice(0, n * 2 * ff), guScale.Span[e], gu.Slice(0, n * 2 * ff));
+                if (ad is not null && !deltaBeforeScale) AddGateUpDelta(sc, slot, ip, siteNames.Gate[e], siteNames.Up[e], xin, gu, halfDelta, n, H, ff, swap);
                 for (int i = 0; i < n; i++)
                 {
                     var row = gu.Slice(i * 2 * ff, 2 * ff);
@@ -892,12 +1026,45 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
                 }
                 Gemm(lw.Down + (nint)(e * lw.DownExpertBytes), lw.DownQt, ap, yp, H, ff, n, _pool);
                 if (!dnScale.IsEmpty) TensorPrimitives.Multiply(yo.Slice(0, n * H), dnScale.Span[e], yo.Slice(0, n * H));
+                if (ad is not null)
+                {
+                    if (downDelta.IsEmpty) ApplyLora(sc, slot, ip, siteNames.Down[e], act, yo, n, ff, H);
+                    else
+                    {
+                        downDelta.Slice(0, n * H).Clear();
+                        ApplyLora(sc, slot, ip, siteNames.Down[e], act, downDelta, n, ff, H);
+                        hasDownDelta = true;
+                    }
+                }
             }
             for (int i = 0; i < n; i++)
             {
                 float w = weightOf[start + i];
                 var dst = y.Slice(tokenOf[start + i] * H, H);
                 TensorPrimitives.MultiplyAdd(yo.Slice(i * H, H), w, dst, dst);
+                if (hasDownDelta) TensorPrimitives.Add(dst, downDelta.Slice(i * H, H), dst);   // mutant: the delta skips the routing weight
+            }
+        }
+    }
+
+    /// <summary>
+    /// Adds the adapter's expert gate and up deltas into the two halves (gate rows first, then up rows) of the fused <c>[n, 2 * ff]</c> gate-up rows. Each delta is computed into the contiguous
+    /// <paramref name="tmp"/> (<c>[n, ff]</c>) and then added into its half, because <see cref="LoraProjection"/> writes a dense <c>[n, out]</c> block.
+    /// </summary>
+    private void AddGateUpDelta(Inkling2Scratch sc, int slot, int ip, string gateSite, string upSite, Span<float> xin, Span<float> gu, Span<float> tmp, int n, int H, int ff, bool swapHalves)
+    {
+        for (int half = 0; half < 2; half++)
+        {
+            string site = half == 0 ? gateSite : upSite;
+            int layer = LoraLayerKey(slot, ip, site);
+            if (layer < 0 || sc.Adapter!.GetLayerWeights(layer, site) is null) continue;
+            tmp.Slice(0, n * ff).Clear();
+            ApplyLora(sc, slot, ip, site, xin, tmp, n, H, ff);
+            int off = (half == 0) != swapHalves ? 0 : ff;
+            for (int i = 0; i < n; i++)
+            {
+                var dst = gu.Slice(i * 2 * ff + off, ff);
+                TensorPrimitives.Add(dst, tmp.Slice(i * ff, ff), dst);
             }
         }
     }

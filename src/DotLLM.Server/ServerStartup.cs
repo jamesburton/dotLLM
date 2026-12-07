@@ -76,15 +76,37 @@ public static class ServerStartup
     /// </summary>
     public static string? ResolveModelPath(string modelArg, string? quant)
     {
+        // The id of a "base + LoRA adapter" variant (#2111) names the stock base FILE; the adapter is bound at load (ResolveVariantAdapter).
+        // Both files are verified here, so an id never loads an unverified base or adapter.
+        if (AdapterVariantId.TryParse(modelArg) is { } adapterEntry)
+            return ModelVariantStore.FindResolvedLocal(adapterEntry)?.ModelPath;
+
         // A profile name resolves to its base model (#716); profiles shadow a model that happens to share the name.
         if (ModelProfileStore.Resolve(modelArg) is { } resolved)
         {
             // A profile's `variant` (#2105) replaces the stock file by the index's pinned one - or fails loudly; it never falls back to stock.
             if (ProfileVariant(resolved) is { } variant)
-                return ModelVariantStore.FindVerifiedLocal(ModelVariantIndex.SelectFor(resolved.BaseReference, quant, variant));
+                return ModelVariantStore.FindResolvedLocal(ModelVariantIndex.SelectFor(resolved.BaseReference, quant, variant))?.ModelPath;
             return ModelResolver.ResolveLocal(resolved.BaseReference, quant, includeOllama: true);
         }
         return ModelResolver.ResolveLocal(modelArg, quant, includeOllama: true);
+    }
+
+    /// <summary>
+    /// What a model name adds to its file (#2111): for the id of an adapter variant (<see cref="AdapterVariantId"/>) or a profile whose
+    /// <c>variant</c> is an adapter entry, the adapter file, its default scale and the variant spec; null for every other name (the stock file,
+    /// a whole-file variant). The adapter is VERIFIED against its pin here; a missing or mismatching adapter throws, never "no adapter".
+    /// </summary>
+    /// <exception cref="ModelVariantException">The variant is not in the index, or its adapter is missing or fails its sha256.</exception>
+    public static (string AdapterPath, float Scale, string Spec)? ResolveVariantAdapter(string modelArg, string? quant = null)
+    {
+        ModelVariant? entry = AdapterVariantId.TryParse(modelArg);
+        if (entry is null && ModelProfileStore.Resolve(modelArg) is { } resolved && ProfileVariant(resolved) is { } variant)
+            entry = ModelVariantIndex.SelectFor(resolved.BaseReference, quant, variant);
+        if (entry is not { IsAdapter: true }) return null;
+        var files = ModelVariantStore.FindResolvedLocal(entry)
+            ?? throw new ModelVariantNotDownloadedException($"Variant '{entry.Spec}' of '{entry.Base}' is not fully downloaded (base file and LoRA adapter). Download it with `dotllm model pull {entry.Base}:{entry.Quant} --variant {entry.Spec}`.");
+        return (files.AdapterPath!, files.AdapterScale, entry.Spec);
     }
 
     private static string? ProfileVariant((string BaseReference, IReadOnlyList<ModelProfile> Chain) resolved) =>
@@ -96,7 +118,9 @@ public static class ServerStartup
     /// (<c>owner/repo/file.gguf</c>; the bare file stem only for a file outside the model stores).
     /// </summary>
     public static string ModelIdFor(string requested, string resolvedPath) =>
-        ModelProfileStore.NormalizeName(requested) is { } n && ModelProfileStore.TryGet(n) is not null
+        // The id of a base + adapter variant is its own (the stock base's id plus the variant suffix): it must never collapse to the stock id.
+        AdapterVariantId.TryParse(requested) is { } adapterEntry ? AdapterVariantId.Of(adapterEntry)
+        : ModelProfileStore.NormalizeName(requested) is { } n && ModelProfileStore.TryGet(n) is not null
             ? n
             // An ollama blob is named sha256-<hex>: key the model by the ollama name it was requested under.
             : OllamaStore.IsBlobPath(resolvedPath) && OllamaRef.TryParse(requested) is { } o ? o.ToString()
@@ -112,8 +136,10 @@ public static class ServerStartup
         if (path is not null || !autoPull) return path;
 
         string baseRef = ModelProfileStore.Resolve(modelArg)?.BaseReference ?? modelArg;
+        if (AdapterVariantId.TryParse(modelArg) is { } adapterEntry)
+            return (await ModelVariantStore.EnsureResolvedAsync(adapterEntry, allowPull: true, null, null, ct).ConfigureAwait(false)).ModelPath;
         if (ModelProfileStore.Resolve(modelArg) is { } vp && ProfileVariant(vp) is { } profileVariant)
-            return await ModelVariantStore.EnsureAsync(ModelVariantIndex.SelectFor(baseRef, quant, profileVariant), allowPull: true, null, null, ct).ConfigureAwait(false);
+            return (await ModelVariantStore.EnsureResolvedAsync(ModelVariantIndex.SelectFor(baseRef, quant, profileVariant), allowPull: true, null, null, ct).ConfigureAwait(false)).ModelPath;
         if (OllamaRef.TryParse(baseRef) is { } ollamaRef && !ModelResolver.Parse(baseRef).IsRepo)
         {
             using var registry = new OllamaRegistry();
@@ -131,6 +157,8 @@ public static class ServerStartup
     /// <summary>The message for an unresolvable model name, with the way out.</summary>
     public static string NotFoundMessage(string modelArg)
     {
+        if (AdapterVariantId.TryParse(modelArg) is { } adapterEntry)
+            return $"Model not found: {modelArg}. It is the stock base plus a LoRA adapter (variant '{adapterEntry.Spec}' of {adapterEntry.Base}); download both files with `dotllm model pull {adapterEntry.Base}:{adapterEntry.Quant} --variant {adapterEntry.Spec}` or POST /v1/models/pull with a variant, or start the server with --auto-pull.";
         string baseRef = ModelProfileStore.Resolve(modelArg)?.BaseReference ?? modelArg;
         if (ModelProfileStore.Resolve(modelArg) is { } vp && ProfileVariant(vp) is { } profileVariant)
             return $"Model not found: {modelArg}. It is the '{profileVariant}' variant of {baseRef}; download it with `dotllm model pull {baseRef} --variant {profileVariant}` or POST /v1/models/pull with a variant, or start the server with --auto-pull.";
@@ -168,9 +196,13 @@ public static class ServerStartup
     /// uses <see cref="PeftAdapterLoader.LoadFromDirectory"/> so adapters can
     /// be loaded from disk via <c>POST /v1/lora/load</c>.
     /// </summary>
-    public static ILoraAdapterRegistry CreateLoraRegistry()
+    /// <param name="currentConfig">
+    /// Reads the CURRENT model's config at each adapter load (not one captured at construction, so a model swap is honoured). A PEFT adapter with Gated-DeltaNet tensors needs it (the value-head
+    /// permutation depends on the head counts, #2143) and is refused when it returns null.
+    /// </param>
+    public static ILoraAdapterRegistry CreateLoraRegistry(Func<ModelConfig?>? currentConfig = null)
         => new LoraAdapterRegistry(
-            (name, path) => GgufLoraAdapterLoader.LoadAny(name, path, baseConfig: null));
+            (name, path) => GgufLoraAdapterLoader.LoadAny(name, path, currentConfig?.Invoke()));
 
     /// <summary>
     /// Loads a model from the given GGUF path and returns a fully populated <see cref="ServerState"/>.
@@ -325,7 +357,7 @@ public static class ServerStartup
             Tokenizer = tokenizer,
             LoadedModelPath = resolvedPath,
             CurrentGguf = gguf,
-            LoraRegistry = CreateLoraRegistry(),
+            LoraRegistry = CreateLoraRegistry(() => config),
             Residency = CreateResidencyManager(options),
             EstimatedBytes = SafeFileLength(resolvedPath),
             LastUsedUtc = DateTimeOffset.UtcNow,
@@ -510,7 +542,7 @@ public static class ServerStartup
     /// <summary>
     /// Issue #1324: qwen4exp on Vulkan sizes its K/V + indexer caches at load, so the serve options that decide the window are handed to it first:
     /// <c>--ctx-size</c> becomes the requested capacity (reduced to what fits the device) and the K/V is stored as F16 unless
-    /// <c>DOTLLM_VK_QWEN4EXP_KV</c> says otherwise (24 instead of 48 KiB per token; measured against F32 in docs/ATTENTION.md).
+    /// <c>DOTLLM_VK_QWEN4EXP_KV</c> says otherwise (half the F32 bytes; the library default too since #2239 P1, measured in docs/ATTENTION.md).
     /// </summary>
     /// <param name="config">The checkpoint's configuration.</param>
     /// <param name="options">Server options.</param>
@@ -686,6 +718,8 @@ public static class ServerStartup
     private static ServerState LoadModelCore(string resolvedPath, ServerOptions options)
     {
         Console.WriteLine($"[dotllm] Loading model from {resolvedPath}...");
+        // MTP / DFlash stay on for an adapter variant (#2143): the verify forwards carry the adapter; a model that does not claim
+        // IModel.SupportsMtpWithAdapter decodes plain (TextGenerator logs why).
         var gguf = GgufFile.Open(resolvedPath);
         string? overlayDigest = null;
         if (options.TensorOverlayPath is { } overlayPath)
@@ -1036,7 +1070,7 @@ public static class ServerStartup
 
             var draftThreading = new ThreadingConfig(options.Threads, options.DecodeThreads);
             // #2064: the draft goes on the target's device (options.Device is concrete here).
-            var draft = DraftModelLoader.Load(model, options.Device, draftGguf, draftConfig, options.SpeculativeCandidates, draftThreading,
+            var draft = DraftModelLoader.Load(model, options.Device, draftGguf, draftConfig, options.EffectiveSpeculativeCandidates, draftThreading,
                 message => Console.WriteLine($"[dotllm] WARNING: {message}"));
             if (draft is null)
             {
@@ -1048,7 +1082,7 @@ public static class ServerStartup
                 draftModel = draft.Model;
                 draftKvFactory = draft.KvCacheFactory;
                 draftModelPath = draftPath;
-                Console.WriteLine($"[dotllm] Speculative decoding: draft={Path.GetFileName(draftPath)} on {draft.Device}, K={options.SpeculativeCandidates}");
+                Console.WriteLine($"[dotllm] Speculative decoding: draft={Path.GetFileName(draftPath)} on {draft.Device}, K={options.EffectiveSpeculativeCandidates}");
             }
         }
 
@@ -1064,8 +1098,8 @@ public static class ServerStartup
         // serve path actually speculates; a head that does not fit the device is declined with a message, never fatal.
         if (options.MtpEnabled && !concurrencyOverMtp && draftModel is null && (!model.SupportsMtp || options.DFlashPath is not null))
             TryAttachSeparateMtpHead(model, resolvedPath, options);
-        int mtpK = options.SpeculativeCandidates == TextGenerator.DefaultSpeculativeCandidates && model.MtpPreferredDraftTokens > 0
-            ? model.MtpPreferredDraftTokens : options.SpeculativeCandidates;
+        int mtpK = options.SpeculativeCandidates is null && model.MtpPreferredDraftTokens > 0
+            ? model.MtpPreferredDraftTokens : options.EffectiveSpeculativeCandidates;
         mtpK = Math.Min(mtpK, model.MtpMaxDraftTokens);
         var mtpDecision = DecideMtp(options, model.SupportsMtp, draftModel is not null, concurrencyOverMtp, schedulerAvailable, mtpK);
         bool mtpActive = mtpDecision.Active;
@@ -1080,6 +1114,24 @@ public static class ServerStartup
             prefixCacheHeadroomTokens: prefixCacheHeadroom,
             prefillChunkSize: prefillChunk,
             recurrentPrefixCacheOptions: options.GetPrefixSnapshotOptions());
+        ILoraAdapter? variantAdapter = null;
+        if (options.VariantAdapterPath is { } variantAdapterPath)
+        {
+            try
+            {
+                variantAdapter = LoadVariantAdapter(variantAdapterPath, options.VariantAdapterScale ?? 1f, config, model, options.VariantSpec);
+            }
+            catch
+            {
+                (model as IDisposable)?.Dispose();
+                gguf.Dispose();
+                throw;
+            }
+            generator.DefaultAdapter = variantAdapter;
+            Console.WriteLine($"[dotllm] LoRA adapter variant '{options.VariantSpec}': {Path.GetFileName(variantAdapterPath)} x{(options.VariantAdapterScale ?? 1f).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} applied to every request of this model (runtime delta, no merge); no scheduler; " +
+                $"MTP/DFlash {(!model.SupportsMtp ? "n/a (no head)" : model.SupportsMtpWithAdapter ? "verify under the adapter" : "off (verify forwards do not claim the adapter)")}, " +
+                $"draft-model / prompt-lookup speculation {(model.SupportsSpeculativeVerifyWithAdapter ? "verify under the adapter" : "off (verify forwards do not claim the adapter)")}.");
+        }
         if (prefillChunk > 0)
             Console.WriteLine($"[dotllm] Prefill chunk size: {prefillChunk} tokens per forward pass" +
                               (splitModel && prefillChunk != options.PrefillChunkSize ? " (GPU/CPU split default; --prefill-chunk-size overrides)"
@@ -1152,8 +1204,9 @@ public static class ServerStartup
         // Clover block diffusion (#1828) is a TextGenerator path: the scheduler would decode those requests causally.
         bool cloverBlock = model.Config.Clover is not null
             && TextGenerator.ParseCloverDecodeOption(Environment.GetEnvironmentVariable("DOTLLM_CLOVER_DECODE") ?? "causal") == CloverDecodeMode.Block;
+        // A model served as "base + adapter" (#2111) builds no scheduler: its batch forward carries no adapter, so a scheduled request would be answered by the BASE model.
         if ((pagedFactory is not null || vulkanScheduler) && kvFactory is not null && draftModel is null && !mtpActive && options.PromptLookup is null
-            && !cloverBlock)
+            && !cloverBlock && SchedulerAllowed(options, null))
         {
             var schedulerOptions = ResolveSchedulerOptions(options);
             if (vulkanScheduler)
@@ -1216,11 +1269,55 @@ public static class ServerStartup
             DraftGguf = draftGguf,
             MtpActive = mtpActive,
             MtpStatus = mtpDecision.Status,
-            LoraRegistry = CreateLoraRegistry(),
+            LoraRegistry = CreateLoraRegistry(() => config),
             Residency = CreateResidencyManager(options),
             EstimatedBytes = estimatedBytes,
             LastUsedUtc = DateTimeOffset.UtcNow,
         };
+    }
+
+    /// <summary>Model classes whose forward applies a runtime LoRA adapter on every projection of a Qwen3.5 hybrid (Bonsai 2 / 2.5), checked by name (#2097, #2111).</summary>
+    private static readonly string[] AdapterVariantModelTypes =
+    [
+        "Qwen3HybridDenseTransformerModel", "VulkanQwen3HybridDenseTransformerModel", "CudaQwen3HybridDenseTransformerModel",
+    ];
+
+    /// <summary>
+    /// Whether a continuous-batch scheduler may be built for a model (#2111): never for one served as "base + adapter" (<paramref name="options"/> name its adapter, or its
+    /// <paramref name="generator"/> carries one): the batch forward carries no adapter, so a scheduled request would be answered by the base model. Used at load and at rebuild.
+    /// </summary>
+    internal static bool SchedulerAllowed(ServerOptions options, TextGenerator? generator) =>
+        options.VariantAdapterPath is null && generator?.DefaultAdapter is null;
+
+    /// <summary>True when <paramref name="model"/> applies a runtime LoRA adapter on every projection (the Qwen3.5 hybrid on CPU, Vulkan and CUDA, #2097); any other model would ignore or reject one.</summary>
+    public static bool ModelAppliesRuntimeAdapters(IModel model) =>
+        AdapterVariantModelTypes.Contains(model.GetType().Name, StringComparer.Ordinal);
+
+    /// <summary>
+    /// Loads the adapter of a "base + adapter" variant (#2111) for <paramref name="model"/>: the GGUF adapter, checked against the model's config,
+    /// at the index entry's default scale. A model that does not apply adapters refuses here: a variant that silently answered from the stock
+    /// model would be worse than a failed load.
+    /// </summary>
+    internal static ILoraAdapter LoadVariantAdapter(string path, float scale, ModelConfig config, IModel model, string? spec)
+    {
+        if (!ModelAppliesRuntimeAdapters(model))
+            throw new InvalidServerOptionException(
+                $"Variant '{spec}' is a LoRA adapter variant, but the loaded {model.GetType().Name} ({config.Architecture}) does not apply runtime LoRA adapters on this device " +
+                "(a partial GPU offload or another backend); it would answer from the stock model. Choose a device that holds the whole model.");
+        var adapter = GgufLoraAdapterLoader.LoadAny("variant:" + spec, path, config);
+        if (!adapter.IsCompatible(config))
+        {
+            adapter.Dispose();
+            throw new InvalidServerOptionException($"The LoRA adapter '{Path.GetFileName(path)}' of variant '{spec}' is incompatible with this base model.");
+        }
+        // The narrow type list above is the set an adapter VARIANT is verified on (the recurrent Qwen3.5 hybrid); the general admission (#2108) must hold as well.
+        try { LoraAdmission.EnsureSupported(model, adapter); }
+        catch (Exception ex) when (ex is LoraNotSupportedException or NotSupportedException or ArgumentException)
+        {
+            adapter.Dispose();
+            throw new InvalidServerOptionException($"The LoRA adapter '{Path.GetFileName(path)}' of variant '{spec}' cannot be applied by this model: {ex.Message}");
+        }
+        return scale == 1f ? adapter : new ScaledLoraAdapter(adapter, scale);
     }
 
     /// <summary>
@@ -1231,6 +1328,14 @@ public static class ServerStartup
     /// </summary>
     internal static void TryAttachSeparateMtpHead(IModel model, string resolvedPath, ServerOptions options)
     {
+        // An adapter variant applies its adapter to every request of this model (#2143). A model whose MTP / DFlash / DSpark verify forwards do not
+        // claim the adapter would decode plain on every request, so attaching a head would only burn device memory: skip it, by name.
+        if (options.VariantAdapterPath is not null && !model.SupportsMtpWithAdapter)
+        {
+            Console.WriteLine($"[dotllm] MTP/DFlash/DSpark head not attached for LoRA variant '{options.VariantSpec}': {model.GetType().Name} does not claim " +
+                              "IModel.SupportsMtpWithAdapter (its verify forwards do not apply the adapter), so the head could never be used; decoding without it.");
+            return;
+        }
         if (model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost || options.DSparkPath is not null)
         {
             // Inkling 2 DSpark drafter (#2039): an explicit --dspark that cannot attach refuses to start; an auto-detected sibling is logged and ignored.
@@ -1254,6 +1359,13 @@ public static class ServerStartup
                 throw new NotSupportedException($"--dflash: {model.GetType().Name} cannot drive a DFlash drafter (qwen35 targets on CPU, CUDA or Vulkan only).");
             dflash.AttachDFlashDrafter(dflashPath);
             Console.WriteLine($"[dotllm] DFlash: attached drafter {Path.GetFileName(dflashPath)}.");
+            return;
+        }
+        if (model is IMtpHeadUnavailable { MtpHeadUnavailableReason: { } mtpWhy })
+        {
+            // Named refusal (#2185): an explicit --mtp-head or an mtp-*.gguf sibling is reported, never silently ignored.
+            if (options.MtpHeadPath is not null || Qwen4ExpMtpHeadResolver.Find(resolvedPath) is not null)
+                Console.WriteLine($"[dotllm] MTP: head not attached ({mtpWhy}); decoding without speculation.");
             return;
         }
         if (model is not IMtpHeadAttachable) return;
@@ -1311,7 +1423,7 @@ public static class ServerStartup
         string tradeoff = schedulerAvailable
             ? " Tradeoff: continuous batching is off for this model; for many concurrent clients pass --no-mtp or --expected-concurrency 5."
             : "";
-        return new(true, $"[dotllm] MTP: {how}, K={draftDepth ?? options.SpeculativeCandidates}, adaptive gate on.{tradeoff}", "active");
+        return new(true, $"[dotllm] MTP: {how}, K={draftDepth ?? options.EffectiveSpeculativeCandidates}, adaptive gate on.{tradeoff}", "active");
     }
 
     /// <summary>

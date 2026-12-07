@@ -96,8 +96,9 @@ public static class CudaModelLoader
 
             case Architecture.Qwen3MoeHybrid:
             {
+                // #2261: --cpu-moe / --n-cpu-moe / auto keep the routed experts of the leading layers on the CPU when they do not fit.
                 var moe = Architectures.CudaQwen3MoeHybridTransformerModel
-                    .LoadFromGguf(gguf, config, deviceId);
+                    .LoadFromGguf(gguf, config, deviceId, ptxDir, MoeOffloadOptions.WithEnvironmentFallback(moeOffload));
                 return (moe, size => moe.CreateKvCache(size));
             }
 
@@ -127,7 +128,29 @@ public static class CudaModelLoader
                     + "and weight the wrong experts. Use the CPU backend. Tracked in issue #742.");
 
             case Architecture.Qwen4Exp:
-                throw new NotSupportedException(Qwen4ExpConfig.UnsupportedMessage("CUDA"));
+            {
+                // #2168: Qwen4Exp runs on the Qwen3.5 hybrid's building blocks (GDN / MoE / quantized GEMM) in "Q4 mode"; see
+                // CudaQwen3MoeHybridTransformerModel.Qwen4Exp.cs. The MTP head has no CUDA path yet.
+                // #2183: an Edge0 skeleton (experts in a strata pack, 145B) opens its siblings (pack, FP8 n-gram file) and runs through the Edge0 placement
+                // (CudaQwen3MoeHybridTransformerModel.Edge0.cs): router and experts read in place on the host, D / U on the device.
+                Architectures.CudaQwen3MoeHybridTransformerModel q4e;
+                if (DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf))
+                {
+                    var (pack, ple) = DotLLM.Models.Edge0.Edge0Model.OpenSiblings(gguf, config);
+                    try
+                    {
+                        q4e = Architectures.CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(
+                            gguf, config, Architectures.CudaQwen4ExpPrecisionSetting.FromEnvironment(), deviceId, ptxDir,
+                            MoeOffloadOptions.WithEnvironmentFallback(moeOffload), pack, ple);   // on success the model owns both; both disposals are idempotent
+                    }
+                    catch { ple.Dispose(); pack.Dispose(); throw; }
+                    return (q4e, size => q4e.CreateKvCache(size));
+                }
+                q4e = Architectures.CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(
+                    gguf, config, Architectures.CudaQwen4ExpPrecisionSetting.FromEnvironment(), deviceId, ptxDir,
+                    MoeOffloadOptions.WithEnvironmentFallback(moeOffload));   // #2184: --cpu-moe / --n-cpu-moe / auto when the experts do not fit
+                return (q4e, size => q4e.CreateKvCache(size));
+            }
 
             case Architecture.Glm4Moe:
                 throw new NotSupportedException(ModelConfig.Glm4MoeUnsupportedMessage("CUDA"));

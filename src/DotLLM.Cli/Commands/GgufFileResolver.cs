@@ -80,23 +80,42 @@ internal static class GgufFileResolver
     /// <summary>
     /// Resolves <paramref name="baseReference"/> + <paramref name="variant"/> through the variants index to the verified local file (downloading
     /// and sha256-checking it when <paramref name="allowPull"/>). Prints the failure and returns null when the variant does not exist.
+    /// A "base + LoRA adapter" variant is two files, so this path-only form refuses it (it would silently run stock): use
+    /// <see cref="ResolveVariantFull"/>.
     /// </summary>
     internal static string? ResolveVariant(string baseReference, string? quant, string variant, bool allowPull)
+    {
+        var r = ResolveVariantFull(baseReference, quant, variant, allowPull);
+        if (r is null) return null;
+        if (r.AdapterPath is not null)
+        {
+            AnsiConsole.MarkupLine($"[red]Variant '{r.Entry.Spec.EscapeMarkup()}' is the stock base plus a LoRA adapter; this command takes a single model file and would run the stock model without the adapter.[/]");
+            return null;
+        }
+        return r.ModelPath;
+    }
+
+    /// <summary>
+    /// <see cref="ResolveVariant"/> for commands that can apply an adapter: the file to load, plus the adapter file for a "base + adapter"
+    /// variant (both verified against their pins).
+    /// </summary>
+    internal static ResolvedVariant? ResolveVariantFull(string baseReference, string? quant, string variant, bool allowPull)
     {
         try
         {
             var v = ModelVariantIndex.SelectFor(baseReference, quant, variant);
             AnsiConsole.MarkupLine($"[grey]Variant[/] [bold]{v.Spec.EscapeMarkup()}[/] [grey]of {v.Base.EscapeMarkup()} ({v.Quant.EscapeMarkup()}): {v.Repo.EscapeMarkup()}/{v.File.EscapeMarkup()} @ {v.Revision[..8]}, {v.License.EscapeMarkup()}[/]");
+            if (v.Adapter is { } ad)
+                AnsiConsole.MarkupLine($"[grey]  + LoRA adapter {ad.Repo.EscapeMarkup()}/{ad.File.EscapeMarkup()} @ {ad.Revision[..8]}, {ad.License.EscapeMarkup()}, scale {ad.Scale.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} (applied at runtime, never merged)[/]");
             foreach (string flag in v.Flags)
                 AnsiConsole.MarkupLine($"[yellow]Flag {flag.EscapeMarkup()}:[/] {(v.Notes ?? "see the variants index").EscapeMarkup()}");
 
-            if (ModelVariantStore.FindVerifiedLocal(v) is { } local) return local;
+            if (ModelVariantStore.FindResolvedLocal(v) is { } local) return local;
             if (!allowPull)
                 throw new ModelVariantNotDownloadedException($"Variant '{v.Spec}' of '{v.Base}' is not downloaded. Download it with `dotllm model pull {v.Base}:{v.Quant} --variant {v.Spec}`.");
 
-            using var downloader = new HuggingFaceDownloader();
             string? warning = null;
-            string path = AnsiConsole.Progress()
+            var resolved = AnsiConsole.Progress()
                 .AutoClear(false)
                 .Columns(new TaskDescriptionColumn(), new ProgressBarColumn(), new PercentageColumn(), new TransferSpeedColumn(), new RemainingTimeColumn())
                 .Start(ctx =>
@@ -109,11 +128,11 @@ internal static class GgufFileResolver
                         if (lastTotal != p.totalBytes.Value) { task.MaxValue = p.totalBytes.Value; lastTotal = p.totalBytes.Value; }
                         task.Value = p.bytesDownloaded;
                     });
-                    return ModelVariantStore.PullAsync(v, downloader, progress, CancellationToken.None, warn: w => warning = w).GetAwaiter().GetResult();
+                    return ModelVariantStore.EnsureResolvedAsync(v, allowPull: true, null, progress, CancellationToken.None, warn: w => warning = w).GetAwaiter().GetResult();
                 });
             if (warning is not null) AnsiConsole.MarkupLine($"[bold yellow]WARNING:[/] {warning.EscapeMarkup()}");
-            AnsiConsole.MarkupLine($"[green]Verified sha256[/] [grey]{v.Sha256.EscapeMarkup()}[/]");
-            return path;
+            AnsiConsole.MarkupLine($"[green]Verified sha256[/] [grey]{v.Sha256.EscapeMarkup()}[/]" + (v.Adapter is { } a ? $" [grey](adapter {a.Sha256.EscapeMarkup()})[/]" : ""));
+            return resolved;
         }
         catch (Exception ex) when (ex is ModelVariantException or HttpRequestException or IOException or InsufficientDiskSpaceException)
         {

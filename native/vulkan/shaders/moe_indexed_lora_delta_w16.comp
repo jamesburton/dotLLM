@@ -1,0 +1,86 @@
+#version 450
+// Packed indexed per-expert LoRA delta for routed MoE rows (#2121).
+//
+// All of a layer's adapted experts of one projection live in ONE factor pair (so one descriptor set and one dispatch per (layer, projection),
+// however many experts the adapter targets). For each expanded MoE row n with e = indices[n] and slot = slotOf[e] >= 0:
+//   y[n,m] += sum_r A[slot,m,r] * tmp[r],   tmp[r] = sum_k B[slot,r,k] * x[n,k]      (F32 accumulate)
+// Rows routed to an expert the adapter does not target (slotOf[e] < 0, or e out of range) are untouched.
+//
+// B is pre-scaled by alpha/rank at upload. Factors are F16 / BF16 (two elements per uint, widened in registers) or F32:
+// fmt 0 = IEEE half, 1 = bfloat16, 2 = float. tmp stays in shared memory (never stored: precision rule 1).
+// Dispatch: workgroup (64,1,1), groupCount (ceil(outputDim / 64), rows, 1); any rank (the rank axis is tiled by RANK_TILE in shared memory).
+
+#define WG 64
+#define RANK_TILE 32
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufX       { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufIndices { int indices[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufSlots   { int slotOf[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufB       { uint bWeight[]; };
+layout(set = 0, binding = 4, std430) readonly buffer BufA       { uint aWeight[]; };
+layout(set = 0, binding = 5, std430)          buffer BufY       { float y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint outputDim;
+    uint inputDim;
+    uint rank;
+    uint rows;
+    uint numExperts;
+    uint fmt;
+} pc;
+
+shared float red[WG];
+shared float tmpS[RANK_TILE];
+
+float widen(uint word, uint e) {
+    if (pc.fmt == 0u) {
+        vec2 h = unpackHalf2x16(word);
+        return (e & 1u) == 0u ? h.x : h.y;
+    }
+    uint bits = ((e & 1u) == 0u ? word : (word >> 16)) & 0xFFFFu;
+    return uintBitsToFloat(bits << 16);
+}
+
+float loadB(uint e) { return pc.fmt == 2u ? uintBitsToFloat(bWeight[e]) : widen(bWeight[e >> 1], e); }
+float loadA(uint e) { return pc.fmt == 2u ? uintBitsToFloat(aWeight[e]) : widen(aWeight[e >> 1], e); }
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+    if (row >= pc.rows) return;                       // workgroup-uniform
+    int expert = indices[row];
+    if (expert < 0 || uint(expert) >= pc.numExperts) return;
+    int slot = slotOf[expert];
+    if (slot < 0) return;                             // workgroup-uniform
+
+    uint lid = gl_LocalInvocationID.x;
+    uint xBase = row * pc.inputDim;
+    uint bSlot = uint(slot) * pc.rank * pc.inputDim;
+    uint m = gl_WorkGroupID.x * WG + lid;
+    uint aBase = uint(slot) * pc.outputDim * pc.rank + m * pc.rank;   // only read when m < outputDim
+    float acc = 0.0;
+    // Any rank: the rank axis is walked in tiles of RANK_TILE (the shared tmp holds one tile; B x of a tile is reduced, consumed by A, then the next tile
+    // overwrites it). Accumulation stays F32 in the same ascending-r order a single pass would use.
+    for (uint r0 = 0u; r0 < pc.rank; r0 += RANK_TILE) {
+        uint rc = min(uint(RANK_TILE), pc.rank - r0);
+        for (uint rr = 0u; rr < rc; rr++) {
+            uint bBase = bSlot + (r0 + rr) * pc.inputDim;
+            float part = 0.0;
+            for (uint k = lid; k < pc.inputDim; k += WG) part += loadB(bBase + k) * x[xBase + k];
+            red[lid] = part;
+            barrier();
+            for (uint s = WG / 2u; s > 0u; s >>= 1) {
+                if (lid < s) red[lid] += red[lid + s];
+                barrier();
+            }
+            if (lid == 0u) tmpS[rr] = red[0];
+            barrier();
+        }
+        if (m < pc.outputDim)
+            for (uint rr = 0u; rr < rc; rr++) acc += loadA(aBase + r0 + rr) * tmpS[rr];
+        barrier();   // every lane has read this tile's tmpS before the next tile overwrites it
+    }
+    if (m >= pc.outputDim) return;
+    y[row * pc.outputDim + m] += acc;
+}

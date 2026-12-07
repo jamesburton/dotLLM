@@ -65,6 +65,7 @@ public sealed class ResidentModelSnapshot : IDisposable
     public void Dispose()
     {
         Generator?.ClearRecurrentPrefixCache();
+        Generator?.ReleaseDefaultAdapter();
         PrefixCache?.Dispose();
         PrefixTrieManager?.Dispose();
         PagedFactory?.Dispose();

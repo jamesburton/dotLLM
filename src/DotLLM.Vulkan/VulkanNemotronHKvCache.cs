@@ -236,6 +236,7 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
     private readonly int _kvStride;
     private readonly VulkanKvStorage _storage;
     private readonly int _elemBytes;
+    private readonly long _rowBytes;   // bytes of one cached position's K (or V) row of one layer
     private readonly bool _lazy;
     private int _allocLength;
     private int _currentLength;
@@ -266,17 +267,17 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
     /// <summary>Element format of the K/V rows.</summary>
     public VulkanKvStorage Storage => _storage;
 
-    /// <summary>Bytes per cached element (4 for F32, 2 for F16).</summary>
+    /// <summary>Bytes per cached element (4 for F32, 2 for F16; 0 for the Q8_0 block format, whose rows are sized by blocks).</summary>
     public int ElementBytes => _elemBytes;
 
     /// <summary>Positions the device buffers can hold right now (equals <see cref="MaxLength"/> unless the cache is lazy).</summary>
     public int AllocatedLength => _allocLength;
 
     /// <summary>Device bytes currently held by the K/V buffers.</summary>
-    public long AllocatedBytes => 2L * _attentionLayerCount * _allocLength * _kvStride * _elemBytes;
+    public long AllocatedBytes => 2L * _attentionLayerCount * _allocLength * _rowBytes;
 
     /// <summary>Device bytes per cached position across all layers (K and V).</summary>
-    public long BytesPerPosition => 2L * _attentionLayerCount * _kvStride * _elemBytes;
+    public long BytesPerPosition => 2L * _attentionLayerCount * _rowBytes;
 
     /// <inheritdoc/>
     public int CurrentLength => _currentLength;
@@ -319,7 +320,10 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
         _growthLimit = Math.Max(maxSeqLen, growthLimit);
         _kvStride = numKvHeads * headDim;
         _storage = storage;
-        _elemBytes = storage.ElementBytes();
+        if (storage is not (VulkanKvStorage.F32 or VulkanKvStorage.F16 or VulkanKvStorage.Q8_0))
+            throw new ArgumentException($"The hybrid KV cache stores F32, F16 or Q8_0 rows, not {storage}.", nameof(storage));
+        _elemBytes = storage == VulkanKvStorage.Q8_0 ? 0 : storage.ElementBytes();
+        _rowBytes = storage.RowBytes(_kvStride);   // Q8_0: throws unless the row is a multiple of 32 elements
         _lazy = lazy;
         if (storage == VulkanKvStorage.F16 && (_kvStride & 1) != 0)
             throw new ArgumentException("An F16 KV cache needs an even row width.", nameof(numKvHeads));
@@ -330,7 +334,7 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
         if (attentionLayerCount == 0) { _allocLength = maxSeqLen; return; }
         if (lazy) return;
 
-        long bytesPerLayer = (long)maxSeqLen * _kvStride * _elemBytes;
+        long bytesPerLayer = (long)maxSeqLen * _rowBytes;
         for (int i = 0; i < attentionLayerCount; i++)
         {
             _keys[i] = device.AllocateDeviceLocal(bytesPerLayer);
@@ -418,9 +422,9 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
     /// </summary>
     private bool AdmitEagerGrowth(int newLength)
     {
-        long perLayerNew = 2L * newLength * _kvStride * _elemBytes;
+        long perLayerNew = 2L * newLength * _rowBytes;
         // Net growth once every layer is swapped, plus one layer's new buffers alive while its old ones are still held.
-        long required = 2L * _attentionLayerCount * (newLength - _allocLength) * _kvStride * _elemBytes + perLayerNew;
+        long required = 2L * _attentionLayerCount * (newLength - _allocLength) * _rowBytes + perLayerNew;
         long capacity = _device.ResidentCapacityBytes();
         long other = 0;
         try { other = _device.ReadOtherProcessPressure()?.OtherBytes ?? 0; } catch (Exception) { /* diagnostics only */ }
@@ -483,8 +487,8 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
 
     private void GrowTo(int newLength)
     {
-        long newBytes = (long)newLength * _kvStride * _elemBytes;
-        ulong keep = (ulong)_currentLength * (ulong)_kvStride * (ulong)_elemBytes;
+        long newBytes = (long)newLength * _rowBytes;
+        ulong keep = (ulong)_currentLength * (ulong)_rowBytes;
         for (int i = 0; i < _attentionLayerCount; i++)
         {
             var nk = _device.AllocateDeviceLocal(newBytes);
@@ -564,7 +568,7 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
             throw new ArgumentException("positions.Length must equal seqLen", nameof(positions));
 
         int slot = RequireSlot(absoluteLayerIndex);
-        int rowBytes = _kvStride * _elemBytes;
+        long rowBytes = _rowBytes;
         int maxPos = ValidateAndFindMaxPos(positions, seqLen);
         bool contiguous = IsContiguousAscending(positions);
 
@@ -576,6 +580,18 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
             long elemOffset = (long)positions[0] * _kvStride, count = (long)seqLen * _kvStride;
             f16Writer.RecordF32ToF16(cmdBuf, kDev, _keys[slot], elemOffset, count);
             f16Writer.RecordF32ToF16(cmdBuf, vDev, _values[slot], elemOffset, count);
+            if (maxPos + 1 > _currentLength) _currentLength = maxPos + 1;
+            return;
+        }
+        if (_storage == VulkanKvStorage.Q8_0)
+        {
+            // Q8_0 rows (#2254) are quantised on the device from the F32 projections, block by block; the row width is a multiple of 32.
+            if (!contiguous || f16Writer is not Kernels.IVulkanBlockKvQ8Writer q8Writer)
+                throw new InvalidOperationException("A Q8_0 KV cache is written by the Q8_0 convert kernel from contiguous positions only.");
+            long blockOffset = (long)positions[0] * _kvStride / VulkanKvStorageExtensions.Q8BlockElements;
+            long blocks = (long)seqLen * _kvStride / VulkanKvStorageExtensions.Q8BlockElements;
+            q8Writer.RecordF32ToQ8_0(cmdBuf, kDev, _keys[slot], blockOffset, blocks);
+            q8Writer.RecordF32ToQ8_0(cmdBuf, vDev, _values[slot], blockOffset, blocks);
             if (maxPos + 1 > _currentLength) _currentLength = maxPos + 1;
             return;
         }
@@ -666,12 +682,35 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
     public ITensor GetValues(int layerIndex)
         => throw new NotSupportedException("VulkanNemotronHKvCache does not materialise cached values as CPU tensors.");
 
+    // Adapter that produced the cached K/V (#2167): the attention K/V of an adapted model are adapter-dependent, so a prefix written under one adapter (or the
+    // base model) must not be continued under another. Tracked by reference; copied by snapshot / restore; cleared when the cache empties.
+    private object? _loraOwner;
+    private bool _loraOwnerSet;
+
+    /// <summary>The owner this cache records (for a check that must not bind, e.g. a batch admitted before any request runs).</summary>
+    internal (bool Bound, object? Owner) LoraOwnerState => (_loraOwnerSet, _loraOwner);
+
+    /// <summary>
+    /// Binds this cache to the adapter (null = base) of the forward that is about to run. Continuing (<paramref name="continuing"/>: position &gt; 0) a non-empty cache that
+    /// another owner wrote is refused; a forward at position 0 rebinds.
+    /// </summary>
+    internal void BindLoraOwner(object? adapter, bool continuing)
+    {
+        if (_loraOwnerSet && !ReferenceEquals(_loraOwner, adapter) && continuing && _currentLength > 0)
+            throw new DotLLM.Core.Lora.LoraStateConflictException(
+                "The KV cache holds K/V written by " + (_loraOwner is null ? "the base model" : "another LoRA adapter") + " and cannot be continued under "
+                + (adapter is null ? "the base model" : "this LoRA adapter") + ": cached K/V are never shared across adapters. Start a new sequence (position 0) or use a fresh cache.");
+        _loraOwner = adapter;
+        _loraOwnerSet = true;
+    }
+
     /// <inheritdoc/>
     public void Rollback(int length)
     {
         if ((uint)length > (uint)_currentLength)
             throw new ArgumentOutOfRangeException(nameof(length));
         _currentLength = length;
+        if (length == 0) { _loraOwner = null; _loraOwnerSet = false; }
     }
 
     /// <inheritdoc/>
@@ -690,6 +729,8 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
         var copy = new VulkanNemotronHKvCache(_device, _kvSlotForLayer, _attentionLayerCount, _numKvHeads, _headDim, length, _storage);
         copy.CopyPrefixFrom(this, length);
         copy._currentLength = length;
+        copy._loraOwner = _loraOwner;
+        copy._loraOwnerSet = _loraOwnerSet;
         return copy;
     }
 
@@ -705,14 +746,16 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
         EnsureCapacity(length);   // lazy destinations only grow here; the caller drops its descriptor caches when it restores into one
         CopyPrefixFrom(source, length);
         _currentLength = length;
+        _loraOwner = source._loraOwner;
+        _loraOwnerSet = source._loraOwnerSet;
     }
 
     private void CopyPrefixFrom(VulkanNemotronHKvCache source, int length)
     {
-        if (source._attentionLayerCount != _attentionLayerCount || source._kvStride != _kvStride || source._elemBytes != _elemBytes)
+        if (source._attentionLayerCount != _attentionLayerCount || source._kvStride != _kvStride || source._rowBytes != _rowBytes)
             throw new ArgumentException("KV cache geometry mismatch.", nameof(source));
         if (_attentionLayerCount == 0 || length == 0) return;
-        ulong bytes = (ulong)length * (ulong)_kvStride * (ulong)_elemBytes;
+        ulong bytes = (ulong)length * (ulong)_rowBytes;
         using var ctx = _device.CreateSubmitContext();
         ctx.Begin();
         nint cmdBuf = ctx.CommandBuffer;
@@ -728,7 +771,7 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
     }
 
     /// <summary>Resets the visible length. Used when starting a new sequence.</summary>
-    public void Reset() => _currentLength = 0;
+    public void Reset() { _currentLength = 0; _loraOwner = null; _loraOwnerSet = false; }
 
     /// <inheritdoc/>
     public void Dispose()

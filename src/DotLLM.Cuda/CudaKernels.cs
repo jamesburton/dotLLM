@@ -74,6 +74,12 @@ public sealed unsafe partial class CudaKernels : IDisposable
     private readonly CudaModule _perHeadRmsNormF32Module;
     private readonly CudaModule _rmsnormF32Module;
     private readonly CudaModule? _copyRmsNormF32Module;
+    private readonly CudaModule? _loraDeltaF16Module;
+    private readonly nint _loraBReduceF16Func, _loraAApplyF16Func;
+    private readonly CudaModule? _loraDeltaQ8Module;
+    private readonly nint _loraBReduceQ8Func, _loraAApplyQ8Func;
+    private readonly CudaModule? _loraDeltaF16ActModule;
+    private readonly nint _loraBReduceF16ActFunc, _loraAApplyF16ActFunc;
     private readonly CudaModule _quantizedGemvF32InModule;
     private readonly CudaModule? _quantizedGemvMmqModule;
     private readonly nint _quantizedGemvQ2_KMmqFunc;
@@ -155,6 +161,16 @@ public sealed unsafe partial class CudaKernels : IDisposable
     // int8 tensor-core tile of the same GEMM (pq2_0_mmq_mma.ptx, issue #1222): compute_86 PTX, so it
     // only loads on sm_80+; absent, the 64-column tile falls back to the dp4a 32-column one.
     private readonly CudaModule? _pq2_0MmqMmaModule;
+    // Packed upstream-ggml Q2_0 PREFILL GEMM (issue #2079): q2_0_mmq_dp4a.ptx (two dp4a tiles) and q2_0_mmq_mma.ptx (sm_86+, compute_86 PTX
+    // int8 tensor-core tile). Both optional and read the raw 18-byte GGUF blocks in place; they consume the PQ2_0 dp4a quantizer's
+    // activation scratch, so HasPQ2_0GemvDp4a must hold too. All zero when absent/stale/unJITable: Q2_0 prefill then keeps the
+    // #2074 dequant-to-F16 + cuBLAS expansion fallback.
+    private readonly CudaModule? _q2_0MmqDp4aModule;
+    private readonly nint _q2_0MmqDp4aBn32Func;
+    private readonly nint _q2_0MmqDp4aBn16Func;
+    private readonly string? _q2_0MmqUnavailableReason;
+    private readonly CudaModule? _q2_0MmqMmaModule;
+    private readonly nint _q2_0MmqMmaFunc;
     private readonly nint _pq2_0MmqMmaFunc;
     private readonly nint _quantizedGemvQ2_KMmqPreqFunc;
     private readonly nint _quantizedGemvQ4_KMmqPreqFunc;
@@ -797,6 +813,30 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _copyRmsNormF32Module = CudaModule.LoadFromFile(copyRmsNormF32Path);
             _copyRmsNormF32Func = _copyRmsNormF32Module.TryGetFunction("copy_rmsnorm_f32");
         }
+        // Optional (#2110): fused low-rank LoRA delta over F16 factors; HasLoraDeltaF16 is false on a stale PTX directory.
+        string loraDeltaPath = Path.Combine(ptxDir, "lora_delta_f16.ptx");
+        if (File.Exists(loraDeltaPath))
+        {
+            _loraDeltaF16Module = CudaModule.LoadFromFile(loraDeltaPath);
+            _loraBReduceF16Func = _loraDeltaF16Module.TryGetFunction("lora_delta_b_reduce_f16");
+            _loraAApplyF16Func = _loraDeltaF16Module.TryGetFunction("lora_delta_a_apply_f16");
+        }
+        // Optional (#2228): the q8_0 stage-1 tmp sibling; HasLoraDeltaQ8 is false on a stale PTX directory.
+        string loraDeltaQ8Path = Path.Combine(ptxDir, "lora_delta_f16_q8.ptx");
+        if (File.Exists(loraDeltaQ8Path))
+        {
+            _loraDeltaQ8Module = CudaModule.LoadFromFile(loraDeltaQ8Path);
+            _loraBReduceQ8Func = _loraDeltaQ8Module.TryGetFunction("lora_delta_b_reduce_q8");
+            _loraAApplyQ8Func = _loraDeltaQ8Module.TryGetFunction("lora_delta_a_apply_q8");
+        }
+        // Optional (#2143): the F16-activation sibling (F16 x / y in place, no F32 shadow); HasLoraDeltaF16Act is false on a stale PTX directory.
+        string loraDeltaActPath = Path.Combine(ptxDir, "lora_delta_f16act.ptx");
+        if (File.Exists(loraDeltaActPath))
+        {
+            _loraDeltaF16ActModule = CudaModule.LoadFromFile(loraDeltaActPath);
+            _loraBReduceF16ActFunc = _loraDeltaF16ActModule.TryGetFunction("lora_delta_b_reduce_f16act");
+            _loraAApplyF16ActFunc = _loraDeltaF16ActModule.TryGetFunction("lora_delta_a_apply_f16act");
+        }
         _quantizedGemvF32InModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "quantized_gemv_f32in.ptx"));
         _i2sGemvModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "i2_s_gemv.ptx"));
         _dequantI2sModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "dequant_i2_s.ptx"));
@@ -1029,6 +1069,46 @@ public sealed unsafe partial class CudaKernels : IDisposable
             catch (CudaException)
             {
                 _pq2_0MmqMmaFunc = 0;   // pre-Ampere device: the compute_86 PTX does not JIT
+            }
+        }
+
+        string q2_0MmqDp4aPath = Path.Combine(ptxDir, "q2_0_mmq_dp4a.ptx");
+        if (File.Exists(q2_0MmqDp4aPath))
+        {
+            try
+            {
+                _q2_0MmqDp4aModule = CudaModule.LoadFromFile(q2_0MmqDp4aPath);
+                _q2_0MmqDp4aBn32Func = _q2_0MmqDp4aModule.TryGetFunction("q2_0_mmq_dp4a_f32y_bn32");
+                _q2_0MmqDp4aBn16Func = _q2_0MmqDp4aModule.TryGetFunction("q2_0_mmq_dp4a_f32y_bn16");
+                if (_q2_0MmqDp4aBn32Func == 0 || _q2_0MmqDp4aBn16Func == 0)
+                    _q2_0MmqUnavailableReason = "q2_0_mmq_dp4a.ptx is stale (missing q2_0_mmq_dp4a_f32y_bn32 or _bn16)";
+            }
+            catch (CudaException ex)
+            {
+                _q2_0MmqDp4aBn32Func = 0;
+                _q2_0MmqDp4aBn16Func = 0;
+                _q2_0MmqUnavailableReason = $"q2_0_mmq_dp4a.ptx failed to load: {ex.Message}";
+            }
+        }
+        else
+        {
+            _q2_0MmqUnavailableReason = $"q2_0_mmq_dp4a.ptx not found in {ptxDir}";
+        }
+
+        string q2_0MmqMmaPath = Path.Combine(ptxDir, "q2_0_mmq_mma.ptx");
+        if (File.Exists(q2_0MmqMmaPath))
+        {
+            try
+            {
+                _q2_0MmqMmaModule = CudaModule.LoadFromFile(q2_0MmqMmaPath);
+                _q2_0MmqMmaFunc = _q2_0MmqMmaModule.TryGetFunction("q2_0_mmq_mma_f32y");
+                if (_q2_0MmqMmaFunc == 0)
+                    Console.Error.WriteLine("[dotLLM.Cuda] q2_0_mmq_mma.ptx is stale (missing q2_0_mmq_mma_f32y) - Q2_0 prefill uses the dp4a MMQ tiles (issue #2079).");
+            }
+            catch (CudaException ex)
+            {
+                _q2_0MmqMmaFunc = 0;   // pre-sm_86 device: the compute_86 PTX does not JIT
+                Console.Error.WriteLine($"[dotLLM.Cuda] q2_0_mmq_mma.ptx did not load (needs sm_86+: {ex.Message}) - Q2_0 prefill uses the dp4a MMQ tiles (issue #2079).");
             }
         }
 
@@ -1396,6 +1476,8 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _mropeF32Module = CudaModule.LoadFromFile(mropeF32Path);
             _mropeF32Func = _mropeF32Module.TryGetFunction("rope_mrope_f32");
         }
+
+        LoadQwen4ExpModule(ptxDir);   // issue #2168: optional, absent on a stale PTX directory
 
         string mamba3DataRopeF32Path = Path.Combine(ptxDir, "mamba3_data_rope_f32.ptx");
         if (File.Exists(mamba3DataRopeF32Path))
@@ -2269,6 +2351,110 @@ public sealed unsafe partial class CudaKernels : IDisposable
         CudaDriverApi.cuLaunchKernel(_copyRmsNormF32Func,
                 (uint)rows, 1, 1, BlockSize, 1, 1,
                 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>True when the fused F16-factor LoRA delta kernels (<see cref="LaunchLoraDeltaF16"/>) are loaded.</summary>
+    public bool HasLoraDeltaF16 => _loraBReduceF16Func != 0 && _loraAApplyF16Func != 0;
+
+    /// <summary>Token rows served by one block of the LoRA delta kernels (must match <c>ROWS</c> in lora_delta_f16.cu).</summary>
+    private const int LoraRowsPerBlock = 4;
+
+    /// <summary>
+    /// Fused low-rank LoRA delta (#2110): <c>y[t,:] += scale * A (B x[t,:])</c> with F16 factors <paramref name="bF16"/> <c>[rank, inDim]</c> and
+    /// <paramref name="aF16"/> <c>[outDim, rank]</c> widened in registers, F32 accumulation, F32 <paramref name="x"/>/<paramref name="y"/>. Two stream-ordered
+    /// launches through <paramref name="tmpF32"/> <c>[rows, rank]</c> (F32, or BF16 when <paramref name="tmpBf16"/>); no allocation, no host sync (graph-capturable). Any rank. <paramref name="rankA"/> is
+    /// defaults to the rank (it differs only in a test mutant).
+    /// </summary>
+    public void LaunchLoraDeltaF16(nint x, nint bF16, nint aF16, nint tmpF32, nint y, int rows, int inDim, int outDim, int rank, float scale, nint stream,
+        int rankA = -1, bool tmpBf16 = false, bool truncateTmpMutant = false)
+    {
+        if (rankA < 0) rankA = rank;
+        uint rowTiles = (uint)((rows + LoraRowsPerBlock - 1) / LoraRowsPerBlock);
+        nint xArg = x, bArg = bF16, tmpArg = tmpF32;
+        int inArg = inDim, rankArg = rank, rowsArg = rows, bf = tmpBf16 ? (truncateTmpMutant ? 2 : 1) : 0;
+        void** a1 = stackalloc void*[] { &xArg, &bArg, &tmpArg, &inArg, &rankArg, &rowsArg, &bf };
+        CudaDriverApi.cuLaunchKernel(_loraBReduceF16Func, (uint)rank, rowTiles, 1, 128, 1, 1, 0, stream, (nint)a1, 0).ThrowOnError();
+
+        nint t2 = tmpF32, aArg = aF16, yArg = y;
+        int outArg = outDim, rankArgA = rankA; float scaleArg = scale;
+        void** a2 = stackalloc void*[] { &t2, &aArg, &yArg, &outArg, &rankArgA, &rowsArg, &scaleArg, &bf };
+        CudaDriverApi.cuLaunchKernel(_loraAApplyF16Func, (uint)((outDim + 127) / 128), rowTiles, 1, 128, 1, 1, 0, stream, (nint)a2, 0).ThrowOnError();
+    }
+
+    /// <summary>True when the q8_0-tmp LoRA delta kernels (<see cref="LaunchLoraDeltaQ8"/>, lora_delta_f16_q8.ptx) are loaded.</summary>
+    public bool HasLoraDeltaQ8 => _loraBReduceQ8Func != 0 && _loraAApplyQ8Func != 0;
+
+    /// <summary>Bytes of the q8_0 stage-1 tmp for <paramref name="rows"/> rows of <paramref name="rank"/>: F16 scales <c>[rows, ceil(rank/32)]</c>, then (16-byte aligned) int8 quants <c>[rows, rank]</c>.</summary>
+    public static long LoraQ8TmpBytes(long rows, int rank)
+    {
+        long nb = (rank + 31) / 32;
+        return ((rows * nb * 2 + 15) & ~15L) + rows * rank;
+    }
+
+    /// <summary>
+    /// <see cref="LaunchLoraDeltaF16"/> with a q8_0 stage-1 tmp (#2228): int8 quants plus one F16 scale per 32 ranks (layout in lora_delta_f16_q8.cu, size <see cref="LoraQ8TmpBytes"/>),
+    /// written by stage 1 and widened in registers by stage 2 (no F32 / BF16 copy of the tmp). <paramref name="mutant"/> is a test seam (1 = scale stored as 1, 2 = truncate instead of round).
+    /// </summary>
+    public void LaunchLoraDeltaQ8(nint x, nint bF16, nint aF16, nint tmpQ8, nint y, int rows, int inDim, int outDim, int rank, float scale, nint stream, int mutant = 0)
+    {
+        uint rowTiles = (uint)((rows + LoraRowsPerBlock - 1) / LoraRowsPerBlock);
+        nint xArg = x, bArg = bF16, tmpArg = tmpQ8;
+        int inArg = inDim, rankArg = rank, rowsArg = rows, mut = mutant;
+        void** a1 = stackalloc void*[] { &xArg, &bArg, &tmpArg, &inArg, &rankArg, &rowsArg, &mut };
+        CudaDriverApi.cuLaunchKernel(_loraBReduceQ8Func, (uint)((rank + 31) / 32), rowTiles, 1, 128, 1, 1, 0, stream, (nint)a1, 0).ThrowOnError();
+
+        nint t2 = tmpQ8, aArg = aF16, yArg = y;
+        int outArg = outDim; float scaleArg = scale;
+        void** a2 = stackalloc void*[] { &t2, &aArg, &yArg, &outArg, &rankArg, &rowsArg, &scaleArg };
+        CudaDriverApi.cuLaunchKernel(_loraAApplyQ8Func, (uint)((outDim + 127) / 128), rowTiles, 1, 128, 1, 1, 0, stream, (nint)a2, 0).ThrowOnError();
+    }
+
+    /// <summary>True when the F16-activation LoRA delta kernels (<see cref="LaunchLoraDeltaF16Act"/>, lora_delta_f16act.ptx) are loaded.</summary>
+    public bool HasLoraDeltaF16Act => _loraBReduceF16ActFunc != 0 && _loraAApplyF16ActFunc != 0;
+
+    /// <summary>Stage-1 tmp storage of <see cref="LaunchLoraDeltaF16Act"/>.</summary>
+    public enum LoraTmpMode
+    {
+        /// <summary>F32 partials (4 bytes per element).</summary>
+        F32 = 0,
+        /// <summary>BF16 partials, round to nearest even (2 bytes per element).</summary>
+        Bf16 = 1,
+        /// <summary>Test mutant: BF16 by truncation.</summary>
+        Bf16TruncateMutant = 2,
+    }
+
+    /// <summary>
+    /// Fused low-rank LoRA delta over F16 activations (#2143): <c>y[t,:] = rn_f16(y[t,:] + scale * A (B x[t,:]))</c> with F16 <paramref name="xF16"/> <c>[rows, inDim]</c> and
+    /// <paramref name="yF16"/> <c>[rows, outDim]</c> read and written in place (no F32 copy of either), factors <paramref name="b"/> <c>[rank, inDim]</c> and <paramref name="a"/>
+    /// <c>[outDim, rank]</c> as F16 (or BF16 bits when <paramref name="factorsBf16"/>) widened in registers, F32 accumulation. Two stream-ordered launches through
+    /// <paramref name="tmp"/> <c>[rows, rank]</c> (<c>rows * rank * 4</c> bytes as F32, <c>* 2</c> as BF16); no allocation, no host sync. Any rank. The kernels are built
+    /// without FMA contraction and reduce in a fixed order, so the result is bit-identical to the scalar reference the tests carry.
+    /// </summary>
+    public void LaunchLoraDeltaF16Act(nint xF16, nint b, nint a, nint tmp, nint yF16, int rows, int inDim, int outDim, int rank, float scale, nint stream,
+        LoraTmpMode tmpMode = LoraTmpMode.Bf16, bool factorsBf16 = false)
+    {
+        LaunchLoraDeltaF16ActReduce(xF16, b, tmp, rows, inDim, rank, stream, tmpMode, factorsBf16);
+        LaunchLoraDeltaF16ActApply(tmp, a, yF16, rows, outDim, rank, scale, stream, tmpMode, factorsBf16);
+    }
+
+    /// <summary>Stage 1 of <see cref="LaunchLoraDeltaF16Act"/>: <c>tmp[t, r] = sum_k B[r, k] * x[t, k]</c>.</summary>
+    public void LaunchLoraDeltaF16ActReduce(nint xF16, nint b, nint tmp, int rows, int inDim, int rank, nint stream, LoraTmpMode tmpMode = LoraTmpMode.Bf16, bool factorsBf16 = false)
+    {
+        uint rowTiles = (uint)((rows + LoraRowsPerBlock - 1) / LoraRowsPerBlock);
+        nint xArg = xF16, bArg = b, tmpArg = tmp;
+        int inArg = inDim, rankArg = rank, rowsArg = rows, tm = (int)tmpMode, fb = factorsBf16 ? 1 : 0;
+        void** args = stackalloc void*[] { &xArg, &bArg, &tmpArg, &inArg, &rankArg, &rowsArg, &tm, &fb };
+        CudaDriverApi.cuLaunchKernel(_loraBReduceF16ActFunc, (uint)rank, rowTiles, 1, 128, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>Stage 2 of <see cref="LaunchLoraDeltaF16Act"/>: <c>y[t, m] = rn_f16(y[t, m] + scale * sum_r A[m, r] * tmp[t, r])</c>, in place on the F16 rows.</summary>
+    public void LaunchLoraDeltaF16ActApply(nint tmp, nint a, nint yF16, int rows, int outDim, int rank, float scale, nint stream, LoraTmpMode tmpMode = LoraTmpMode.Bf16, bool factorsBf16 = false)
+    {
+        uint rowTiles = (uint)((rows + LoraRowsPerBlock - 1) / LoraRowsPerBlock);
+        nint tmpArg = tmp, aArg = a, yArg = yF16;
+        int outArg = outDim, rankArg = rank, rowsArg = rows, tm = (int)tmpMode, fb = factorsBf16 ? 1 : 0; float scaleArg = scale;
+        void** args = stackalloc void*[] { &tmpArg, &aArg, &yArg, &outArg, &rankArg, &rowsArg, &scaleArg, &tm, &fb };
+        CudaDriverApi.cuLaunchKernel(_loraAApplyF16ActFunc, (uint)((outDim + 127) / 128), rowTiles, 1, 128, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
     /// <summary>Quantized GEMV with FP32 input: y_f32[n] = W_q8_0[n,k] @ x_f32[k].</summary>
@@ -7552,6 +7738,79 @@ public sealed unsafe partial class CudaKernels : IDisposable
                 0, stream, (nint)args, 0).ThrowOnError();
     }
 
+    /// <summary>Token columns per tile of the Q2_0 int8 tensor-core MMQ (<c>q2_0_mmq_mma_f32y</c>, issue #2079).</summary>
+    public const int Q2_0MmqTileColumnsMma = 64;
+
+    /// <summary>Output rows per tile of the Q2_0 int8 tensor-core MMQ.</summary>
+    public const int Q2_0MmqTileRowsMma = 128;
+
+    /// <summary>Whether the Q2_0 int8 tensor-core prefill GEMM (<c>q2_0_mmq_mma.ptx</c>, sm_86+ / compute_86 PTX) loaded.</summary>
+    public bool HasQ2_0MmqMma => _q2_0MmqMmaFunc != 0;
+
+    /// <summary>
+    /// Whether the in-place Q2_0 prefill GEMM (<c>q2_0_mmq_dp4a.ptx</c>, issue #2079) is loaded. It consumes
+    /// <see cref="LaunchPQ2_0Dp4aQuantizeX"/>'s output, so <see cref="HasPQ2_0GemvDp4a"/> must hold too.
+    /// </summary>
+    public bool HasQ2_0Mmq => _q2_0MmqDp4aBn32Func != 0 && _q2_0MmqDp4aBn16Func != 0 && _hasPQ2_0GemvDp4a;
+
+    /// <summary>Why <see cref="HasQ2_0Mmq"/> is false, or <see langword="null"/> when it is true.</summary>
+    public string? Q2_0MmqUnavailableReason =>
+        HasQ2_0Mmq ? null : _q2_0MmqUnavailableReason ?? _pq2_0GemvDp4aUnavailableReason ?? "pq2_0_gemv_dp4a.ptx (activation quantizer) not loaded";
+
+    /// <summary>
+    /// In-place upstream-ggml Q2_0 prefill GEMM (issue #2079): <c>y[s, row] = W[row, :] · x[s, :]</c> for <c>s &lt; columns</c>,
+    /// reading the raw GGUF Q2_0 blocks (18 B per 64 elements, row stride <c>k/64*18</c>) and decoding them in registers, on int8
+    /// activations from <see cref="LaunchPQ2_0Dp4aQuantizeX"/> (the CPU W2A8 numerics). No F16 weight scratch.
+    /// </summary>
+    /// <param name="quantWeight">Raw Q2_0 weight <c>[n, k]</c>.</param>
+    /// <param name="xQ8">Quantized activations <c>[columns, k]</c>.</param>
+    /// <param name="xMeta">Quantizer metadata <c>[columns, k/32]</c>.</param>
+    /// <param name="yF32">F32 output <c>[columns, n]</c>.</param>
+    /// <param name="n">Output rows.</param>
+    /// <param name="k">Input width, a multiple of 64.</param>
+    /// <param name="columns">Token columns (any positive count; tails are masked).</param>
+    /// <param name="tileColumns">16 or 32 (dp4a tiles) or <see cref="Q2_0MmqTileColumnsMma"/> (falls back to 32 when not loaded).</param>
+    /// <param name="stream">CUDA stream.</param>
+    public void LaunchQ2_0Mmq(nint quantWeight, nint xQ8, nint xMeta, nint yF32,
+        int n, int k, int columns, int tileColumns, nint stream)
+    {
+        if (columns <= 0)
+            throw new ArgumentOutOfRangeException(nameof(columns), columns, "columns must be positive.");
+        if (k <= 0 || k % 64 != 0)
+            throw new ArgumentException($"Q2_0 k must be a positive multiple of 64, got {k}.", nameof(k));
+        if (n <= 0) return;
+
+        nint wArg = quantWeight, qArg = xQ8, mArg = xMeta, yArg = yF32;
+        int nArg = n, kArg = k, cArg = columns;
+        void** args = stackalloc void*[] { &wArg, &qArg, &mArg, &yArg, &nArg, &kArg, &cArg };
+
+        if (tileColumns == Q2_0MmqTileColumnsMma)
+        {
+            if (_q2_0MmqMmaFunc != 0)
+            {
+                CudaDriverApi.cuLaunchKernel(_q2_0MmqMmaFunc,
+                        (uint)((columns + Q2_0MmqTileColumnsMma - 1) / Q2_0MmqTileColumnsMma),
+                        (uint)((n + Q2_0MmqTileRowsMma - 1) / Q2_0MmqTileRowsMma), 1,
+                        BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+                return;
+            }
+            tileColumns = Pq2_0MmqTileColumnsWide;
+        }
+
+        bool narrow = tileColumns == Pq2_0MmqTileColumnsNarrow;
+        if (!narrow && tileColumns != Pq2_0MmqTileColumnsWide)
+            throw new ArgumentOutOfRangeException(nameof(tileColumns), tileColumns,
+                $"Q2_0 MMQ tiles are {Pq2_0MmqTileColumnsNarrow}, {Pq2_0MmqTileColumnsWide} or {Q2_0MmqTileColumnsMma} columns.");
+        nint func = narrow ? _q2_0MmqDp4aBn16Func : _q2_0MmqDp4aBn32Func;
+        if (func == 0)
+            throw new InvalidOperationException($"q2_0_mmq_dp4a_f32y_bn{tileColumns} not loaded ({_q2_0MmqUnavailableReason}).");
+        int tileRows = narrow ? Pq2_0MmqTileRowsNarrow : Pq2_0MmqTileRowsWide;
+        CudaDriverApi.cuLaunchKernel(func,
+                (uint)((columns + tileColumns - 1) / tileColumns),
+                (uint)((n + tileRows - 1) / tileRows), 1,
+                BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
     /// <summary>Whether the TurboQuant KV codec kernels are loaded (turboquant.ptx present).</summary>
     public bool TurboQuantAvailable => _turboquantDequantF32Func != 0 && _turboquantEncodeF32Func != 0;
 
@@ -9039,6 +9298,9 @@ public sealed unsafe partial class CudaKernels : IDisposable
         _perHeadRmsNormF32Module.Dispose();
         _rmsnormF32Module.Dispose();
         _copyRmsNormF32Module?.Dispose();
+        _loraDeltaF16Module?.Dispose();
+        _loraDeltaQ8Module?.Dispose();
+        _loraDeltaF16ActModule?.Dispose();
         _quantizedGemvF32InModule.Dispose();
         _quantizedGemvMmqModule?.Dispose();
         _i2sGemvModule.Dispose();
@@ -9060,6 +9322,8 @@ public sealed unsafe partial class CudaKernels : IDisposable
         _pq2_0GemvDp4aModule?.Dispose();
         _pq2_0MmqDp4aModule?.Dispose();
         _pq2_0MmqMmaModule?.Dispose();
+        _q2_0MmqDp4aModule?.Dispose();
+        _q2_0MmqMmaModule?.Dispose();
         _kvWriteModule?.Dispose();
         _fusedRopeKvWriteModule?.Dispose();
         _attentionMlaModule?.Dispose();
@@ -9075,6 +9339,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
         _gdnScanF32Module?.Dispose();
         _mamba3DataRopeF32Module?.Dispose();
         _mropeF32Module?.Dispose();
+        DisposeQwen4ExpModule();
         _mamba3ChunkBoundaryF32Module?.Dispose();
         _mamba3SsdScanSisoF32Module?.Dispose();
         _mamba3SsdScanMimoF32Module?.Dispose();

@@ -43,6 +43,44 @@ public sealed class PullVariantViewModelTests
         Assert.Contains("[!]", choices[2].Label);
     }
 
+    // ── #2111: base + LoRA adapter variants ──
+
+    [Fact]
+    public void Choices_ABasePlusAdapterVariantSaysSo_AndShowsTheAdaptersLicenceAndScale()
+    {
+        var choices = PullVariantViewModel.BuildChoices([new TrayVariantInfo
+        {
+            Variant = "abliterated:atomicchat-lora", Quant = "PQ2_0-mtp", License = "Apache-2.0",
+            Adapter = new TrayVariantAdapterInfo { Repo = "AtomicChat/x-LoRA-GGUF", License = "MIT", Scale = 1.25 },
+        }]);
+
+        Assert.Contains("base + LoRA AtomicChat/x-LoRA-GGUF x1.25", choices[1].Label);
+        Assert.Contains("MIT", choices[1].Label);                 // the adapter's licence, not only the base's
+        Assert.Equal("abliterated:atomicchat-lora", choices[1].Spec);
+    }
+
+    [Fact]
+    public void AvailableModel_ABasePlusAdapterRowLoadsByItsModelId_NeverByTheBaseFilesPath()
+    {
+        var variant = new TrayAvailableModel { ModelId = "o/r/base.gguf+abliterated+x", FullPath = @"C:\mase.gguf", Variant = "abliterated:x", VariantAdapter = "a/b.gguf" };
+        var stock = new TrayAvailableModel { ModelId = "o/r/base.gguf", FullPath = @"C:\mase.gguf" };
+
+        Assert.Equal("o/r/base.gguf+abliterated+x", variant.LoadReference);   // the path would load the stock model WITHOUT the adapter
+        Assert.Equal(@"C:\mase.gguf", stock.LoadReference);
+        Assert.Equal("abliterated:x (+ LoRA)", variant.VariantLabel);
+        Assert.Equal("", stock.VariantLabel);
+        Assert.Equal("abliterated:kelsey", new TrayAvailableModel { Variant = "abliterated:kelsey" }.VariantLabel);   // a whole-file variant is not marked
+        Assert.Equal("abliterated:x (+ LoRA)", new TrayModelInfo { Variant = "abliterated:x", VariantAdapter = "a/b.gguf" }.VariantLabel);
+    }
+
+    [Fact]
+    public void AvailableModel_VariantAdapter_RoundTripsThroughTheSourceGeneratedContext()
+    {
+        var m = JsonSerializer.Deserialize("{\"model_id\":\"i\",\"variant\":\"v\",\"variant_adapter\":\"a/b.gguf\"}", TrayJsonContext.Default.TrayAvailableModel)!;
+        Assert.Equal("a/b.gguf", m.VariantAdapter);
+        Assert.Null(JsonSerializer.Deserialize("{}", TrayJsonContext.Default.TrayAvailableModel)!.VariantAdapter);   // absent stays null (no initialiser to drop)
+    }
+
     [Fact]
     public void Choices_SkipsEntriesWithoutAVariantSpec()
     {
