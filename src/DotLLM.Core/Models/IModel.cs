@@ -592,6 +592,13 @@ public interface IModel : IDisposable
     bool SupportsMtp => false;
 
     /// <summary>
+    /// Why this model must not verify drafted tokens (draft models and prompt lookup), or <see langword="null"/> (the default)
+    /// when it may. A model that can return every verify row can still refuse, for example when those rows differ enough from
+    /// one-token decode that greedy output would change (#2085). The reason is shown to the user.
+    /// </summary>
+    string? SpeculationBlocker => null;
+
+    /// <summary>
     /// True when this model's <c>Forward(..., adapter, mtpState)</c> applies the adapter AND captures the MTP / DFlash hidden rows in the same
     /// pass (#2143), so a speculated step verifies against the adapter-applied target and the greedy output equals plain decode under that adapter.
     /// The drafter (MTP head or DFlash) is not adapted: it consumes the adapter-applied trunk's hidden state and may mis-predict more, which costs
