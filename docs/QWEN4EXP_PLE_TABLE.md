@@ -128,9 +128,8 @@ residual add (`q4e_ple_apply_b`) and the conv-history advance (`q4e_ple_hist`). 
   the pre-verify buffer and the verify forward's conv inputs (Vulkan) / the checkpoint (CUDA).
 - Switches: both backends default ON; Vulkan `DOTLLM_VK_Q4E_PLE_DEVICE=0` and CUDA `DOTLLM_CUDA_Q4E_PLE_DEVICE=0` opt out (the host branch stays the reference arm). A sequence picks
   its branch at its first forward. A table type without a device row decoder (Q8_0, FP8 Edge0) keeps the host branch and logs why.
-- Vulkan conv-input / history storage: BF16 by default (`DOTLLM_VK_Q4E_PLE_CONV=f16|bf16|q8`); measured best of F16 / BF16 / int8 per group on greedy plain-vs-verify divergence, KL and
-  the LoRA cross-device error (table in the PR). CUDA keeps F16.
+- Conv-input / history storage: **F32 on both backends** (James 2026-12-07, a precision-rule-1 exception, [PRECISION.md E23](PRECISION.md); +16 KB per row over BF16). Vulkan opt-ins `DOTLLM_VK_Q4E_PLE_CONV=bf16|f16|q8` size the buffers narrow at startup. CUDA gathered rows and key / value projections stay F16.
 - Not bit-identical to the host branch (reduction order, `exp`, F16 conv-input / history storage); gated on the qwen4exp KL tests and a unit parity gate with a tolerance scaling with
   the reduction length (`VulkanQwen4ExpPleDeviceTests`, `CudaQwen4ExpPleDeviceTests`) whose mutants (window off by one, wrong hash multiplier, wrong head row, a window that never
   advances) all die.
-- Open item: BF16 leaves more greedy plain-vs-verify divergence than the host branch (3/4 prompts vs 2/4); the opt-in F32 conv input (`DOTLLM_VK_Q4E_PLE_CONV=f32`, +16 KB per row over BF16) restores the host-level LoRA cross-device error but not the greedy divergence (3/4): the remainder is ULP-level non-identity of the device arithmetic digitised downstream, not the conv storage.
+- The remaining greedy plain-vs-verify divergence (3/4 prompts vs the host branch's 2/4) is reduction-order drift of the device arithmetic digitised by the downstream Q8 activations, not storage; F32 restored the LoRA cross-device error to the host level (1.02e-4).
