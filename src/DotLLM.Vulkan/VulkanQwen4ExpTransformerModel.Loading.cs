@@ -385,7 +385,11 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
                     Console.Error.WriteLine($"[dotLLM] qwen4exp PLE stays on the host: {why}.");
                 else
                 {
-                    var table = VulkanQwen4ExpPleTable.Upload(device, ple.TablePointer, ple.TableQuantType, ple.RowDim, ple.TableRows);
+                    // The table is registered host-only so no generic path can take it; this is the one deliberate upload (the packed bytes, row chunks), so lift the guard for it only.
+                    VulkanWeightImportPolicy.UnregisterHostOnly(ple.TablePointer);
+                    VulkanQwen4ExpPleTable table;
+                    try { table = VulkanQwen4ExpPleTable.Upload(device, ple.TablePointer, ple.TableQuantType, ple.RowDim, ple.TableRows); }
+                    finally { VulkanWeightImportPolicy.RegisterHostOnly(ple.TablePointer, Dequantize.RowByteSize(ple.RowDim, ple.TableQuantType) * ple.TableRows); }
                     pleDev = new VulkanQwen4ExpPleDevice(device, spvDir, ple, table, pleGpu.MaxRows);
                     Console.Error.WriteLine($"[dotLLM] qwen4exp PLE on the device: {table.Bytes / (1024.0 * 1024 * 1024):F2} GiB table ({ple.TableQuantType}, {table.Rows} rows, row chunks of {table.RowsPerChunk}).");
                 }
