@@ -570,4 +570,57 @@ public sealed class Qwen4Exp35BRealModelTests
         }
         finally { VulkanQwen3MoeHybridTransformerModel.Cm1GateUp = saved; }
     }
+
+    /// <summary>
+    /// #2239 P8 (prove the test can fail): with the cm1 gate/up ON at 512 rows, each deliberate wrong dispatch in the grouped call must push the KL-vs-llama.cpp score past the gate
+    /// (or drop top-1 under 0.9) -- the same assertions <see cref="Vulkan_Kl_Cm1GateUp_OnVsOff_BothUnderTheGate"/> makes -- so a wrong expert row offset (tile-list base from a short
+    /// expert count), a wrong row count (halved) and a swapped bank (up read from the gate bank) cannot pass it.
+    /// </summary>
+    [SkippableTheory]
+    [Trait("Category", "GPU")]
+    [InlineData(1)]   // UpFromGateBank
+    [InlineData(2)]   // RowsHalved
+    [InlineData(3)]   // ExpertsShort
+    public void Vulkan_Kl_Cm1GateUp_Mutants_AreCaught(int mutantId)
+    {
+        var mutant = (VulkanQwen3MoeHybridTransformerModel.Cm1MutantKind)mutantId;
+        RunCm1Mutant(mutant);
+    }
+
+    private void RunCm1Mutant(VulkanQwen3MoeHybridTransformerModel.Cm1MutantKind mutant)
+    {
+        const string file = "wiki-c8192.kld";
+        const int sub = 512;
+        SkipUnlessReady(file, gpu: true);
+        string gguf = FindGguf()!;
+        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
+        using var ggufFile = GgufFile.Open(gguf);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        using var device = VulkanDevice.Create();
+        using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
+        Skip.IfNot(vk.TrySetAllRowLogitsLimit(sub), $"{sub} all-row logits do not fit on this device");
+        bool saved = VulkanQwen3MoeHybridTransformerModel.Cm1GateUp;
+        var savedMut = VulkanQwen3MoeHybridTransformerModel.Cm1Mutant;
+        try
+        {
+            VulkanQwen3MoeHybridTransformerModel.Cm1GateUp = true;
+            VulkanQwen3MoeHybridTransformerModel.Cm1Mutant = mutant;
+            long c0 = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.GroupedCm1GateUp);
+            var s = Score((ids, at) =>
+            {
+                if (at == 0) vk.ResetSequenceState();
+                using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
+                return Rows(t, ids.Length, cfg.VocabSize);
+            }, cfg.VocabSize, file, 1, sub);
+            long d = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.GroupedCm1GateUp) - c0;
+            _output.WriteLine($"[mutant {mutant}] mean KL {s.MeanKl:E4} max {s.MaxKl:E3} top-1 {s.Top1:P2}; GroupedCm1GateUp {d}");
+            Assert.True(d > 0, "the cm1 path never ran, so the mutant was not exercised");
+            Assert.True(s.MeanKl >= VulkanGateFactor * NoiseFloorKl || s.Top1 <= 0.9, $"mutant {mutant} SURVIVED: KL {s.MeanKl:E3}, top-1 {s.Top1:P1} would pass the gate");
+        }
+        finally
+        {
+            VulkanQwen3MoeHybridTransformerModel.Cm1GateUp = saved;
+            VulkanQwen3MoeHybridTransformerModel.Cm1Mutant = savedMut;
+        }
+    }
 }

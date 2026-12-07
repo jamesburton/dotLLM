@@ -2329,6 +2329,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// <summary>True when <c>DOTLLM_VK_MOE_CM1_GATEUP</c> was set to a valid 0/1: the value then applies to every host, not only qwen4exp.</summary>
     internal static bool Cm1GateUpExplicit { get; set; } = VulkanQwen3MoeHybridKernels.ParseCm1GateUp(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_CM1_GATEUP")).Explicit;
 
+    /// <summary>Test seam (#2239 P8): deliberate wrong dispatches of the int8-coopmat grouped gate/up, each of which the KL gate must catch. <see cref="None"/> in production.</summary>
+    internal enum Cm1MutantKind { None, UpFromGateBank, RowsHalved, ExpertsShort }
+
+    /// <summary>Test seam (#2239 P8): the active <see cref="Cm1MutantKind"/>; read once per grouped layer record.</summary>
+    internal static Cm1MutantKind Cm1Mutant { get; set; }
+
     /// <summary>Whether the int8-coopmat gate/up is in force for a host: qwen4exp gets <see cref="Cm1GateUp"/>; others only when explicit.</summary>
     internal static bool Cm1GateUpFor(bool qwen4Host) => (qwen4Host || Cm1GateUpExplicit) && Cm1GateUp;
 
@@ -2546,9 +2552,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 if (cm1 is not null && cm1.MTiles(interm) == gateUpMmq.MTiles(interm) && cm1.SupportsK(hidden))
                 {
                     CountMoePath(MoePath.GroupedCm1GateUp);
+                    var cm1Mut = Cm1Mutant;   // test seam (#2239 P8): None in production
                     cm1.RecordGroupedIndirect(cmdBuf, moeW.W1Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeGroupOffsets,
-                        _state.MoeGateInter, _state.MoeGroupDispatchArgs, 0, m: interm, k: hidden, rows: expandedRows, numExperts: numE);
-                    cm1.RecordGroupedIndirect(cmdBuf, moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeGroupOffsets,
+                        _state.MoeGateInter, _state.MoeGroupDispatchArgs, 0, m: interm, k: hidden,
+                        rows: cm1Mut == Cm1MutantKind.RowsHalved ? expandedRows / 2 : expandedRows,
+                        numExperts: cm1Mut == Cm1MutantKind.ExpertsShort ? numE - 1 : numE);
+                    cm1.RecordGroupedIndirect(cmdBuf, cm1Mut == Cm1MutantKind.UpFromGateBank ? moeW.W1Bank : moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeGroupOffsets,
                         _state.MoeUpInter, _state.MoeGroupDispatchArgs, 0, m: interm, k: hidden, rows: expandedRows, numExperts: numE);
                 }
                 else
