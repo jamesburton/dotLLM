@@ -736,7 +736,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// </summary>
     internal static bool PleDeviceEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_CUDA_Q4E_PLE_DEVICE") != "0";
 
-    /// <summary>Test seam (#2239 mutants): 0 none, 1 hash window one token off, 2 wrong hash multiplier, 3 the carried window never advances, 4 wrong table-row offset (all read per forward by the host row gather).</summary>
+    /// <summary>Test seam (#2239 mutants): 0 none, 1 hash window one token off, 2 wrong hash multiplier, 3 the carried window never advances, 4 wrong table-row offset (all read per forward by the host row gather), 5 the checkpoint restore skips the device conv history, 6 the ping-pong never flips, 7 conv taps read with dilation - 1.</summary>
     internal static int PleDeviceMutant { get; set; }
 
     /// <summary>Test hook: forwards (chunks) the device n-gram branch ran for layer <paramref name="layer"/>.</summary>
@@ -777,9 +777,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         Q4Gemm(pd.KeyW, pd.KeyQt, pd.Emb, true, pd.Key, true, pd.KeyOut, pd.KeyIn, tc);
         Q4Gemm(pd.ValW, pd.ValQt, pd.Emb, true, pd.Val, true, pd.ValOut, pd.ValIn, tc);
         _kernels.LaunchQ4ePleA(false, pd.Key, q4.Residual, pd.Val, pd.Gamma, pd.Normed, pd.Gate, tc, hc, hidden, Config.NormEpsilon, s);
-        _kernels.LaunchQ4ePleB(false, q4.Residual, pd.Val, pd.Gate, pd.Normed, pd.Live, pd.Tap, tc, hc, hidden, ple.ConvKernel, ple.NgramSize, pd.HistRows, s);
+        _kernels.LaunchQ4ePleB(false, q4.Residual, pd.Val, pd.Gate, pd.Normed, pd.Live, pd.Tap, tc, hc, hidden, ple.ConvKernel, PleDeviceMutant == 7 ? ple.NgramSize - 1 : ple.NgramSize, pd.HistRows, s);   // mutant 7: taps one row too close
         _kernels.LaunchQ4ePleHist(pd.Live, pd.Normed, pd.Other, row, pd.HistRows, tc, s);
-        pd.Cur ^= 1;
+        if (PleDeviceMutant != 6) pd.Cur ^= 1;   // mutant 6: the ping-pong never flips
         if (PleDeviceMutant != 3) Qwen4ExpPle.AdvanceHistory(st.TokenHistory, tokens);   // mutant 3: stale previous-token ids at decode
         pd.ForwardCount++;
     }
@@ -846,6 +846,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         fixed (ushort* hp = host) CudaDriverApi.cuMemcpyDtoH_v2((nint)hp, q4.Residual, (nuint)(n * sizeof(ushort))).ThrowOnError();
         return host;
     }
+
+    /// <summary>Test seam (#2239): a recurrent checkpoint of the n-gram state (host window + device conv history) only; pair with <see cref="Q4PleRestoreForTests"/>.</summary>
+    internal object Q4PleCheckpointForTests() => CheckpointQwen4Exp(null)!;
+
+    /// <summary>Test seam (#2239): restores a <see cref="Q4PleCheckpointForTests"/> checkpoint.</summary>
+    internal void Q4PleRestoreForTests(object checkpoint) => RestoreQwen4Exp((Q4Checkpoint)checkpoint);
 
     /// <summary>Test seam: the host reference branch (<see cref="Qwen4ExpPleBranch.ApplyBf16"/>'s owner) of <paramref name="layer"/>.</summary>
     internal Qwen4ExpPleBranch? Q4PleBranchForTests(int layer) => _q4?.Ple[layer];
@@ -1150,7 +1156,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 ix.TokenCount = cp.Counts[i];
             }
             if (q4.PleState[i] is { } ps && cp.Ple[i] is { } saved) ps.CopyFrom(saved);
-            if (q4.PleDev?[i] is { HistA: not 0 } pd && cp.PleHist[i] != 0)
+            if (PleDeviceMutant != 5 && q4.PleDev?[i] is { HistA: not 0 } pd && cp.PleHist[i] != 0)   // mutant 5: the device conv history is not restored
                 CudaDriverApi.cuMemcpyDtoDAsync_v2(pd.Live, cp.PleHist[i], (nuint)((long)pd.HistRows * pd.Row * sizeof(float)), _stream.Handle).ThrowOnError();
         }
         _stream.Synchronize();

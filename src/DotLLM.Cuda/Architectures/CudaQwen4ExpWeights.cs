@@ -179,6 +179,7 @@ internal sealed class Qwen4ExpDevice : IDisposable
                 if (pd is not null && pd.HistA != 0)
                 {
                     long bytes = (long)pd.HistRows * pd.Row * sizeof(float);
+                    // Synchronous memset on the legacy default stream: the model stream is created with flags 0 (a BLOCKING stream, CudaStream.cs), which implicitly synchronizes with it, so it is ordered against queued work.
                     CudaDriverApi.cuMemsetD8_v2(pd.HistA, 0, (nuint)bytes).ThrowOnError();
                     CudaDriverApi.cuMemsetD8_v2(pd.HistB, 0, (nuint)bytes).ThrowOnError();
                     pd.Cur = 0;
