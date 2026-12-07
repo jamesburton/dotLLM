@@ -728,12 +728,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
 
 
     /// <summary>
-    /// #2239: run the n-gram (PLE) branch on the device (<c>DOTLLM_CUDA_Q4E_PLE_DEVICE=1</c> at load, or <see cref="PleDeviceEnabled"/> before the model is built): hash, table gather +
+    /// #2239: run the n-gram (PLE) branch on the device (<b>on by default</b>; <c>DOTLLM_CUDA_Q4E_PLE_DEVICE=0</c> at load, or <see cref="PleDeviceEnabled"/> false before the model is built, keeps the host branch): hash, table gather +
     /// dequant in place from the device-mapped GGUF mapping, both projections (BF16 weights, F16 activations), norms + gate + dilated conv + the BF16 residual add, all stream-ordered:
     /// no host synchronisation, no residual download / upload. Token ids are the forward's own (<c>TokenIdsDevice</c>); only the 2-id hash window is copied. Not bit-identical to the host
     /// branch (reduction order, <c>expf</c>, F16 projections / conv input): gated on KL. The conv history of a sequence lives on the device while this is on, so the switch must not flip mid-sequence.
     /// </summary>
-    internal static bool PleDeviceEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_CUDA_Q4E_PLE_DEVICE") == "1";
+    internal static bool PleDeviceEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_CUDA_Q4E_PLE_DEVICE") != "0";
 
     /// <summary>Test seam (#2239 mutants): 0 none, 1 hash window one token off, 2 wrong hash multiplier (read at load), 3 the carried window never advances, 4 wrong table-row offset (read at load).</summary>
     internal static int PleDeviceMutant { get; set; }
