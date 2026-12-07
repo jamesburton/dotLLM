@@ -1313,12 +1313,13 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     internal long PleDeviceTableBytes => 0;
 
     /// <summary>
-    /// #2239: run the whole n-gram branch on the device (hash, table gather and dequant in registers, both projections, norms + gate + dilated conv + residual add; token ids are the only
-    /// host-to-device traffic). Needs the table uploaded at LOAD (<c>DOTLLM_VK_Q4E_PLE_DEVICE=1</c> or this switch set before the model is built: the packed table, 11.5 GB for the
-    /// 35B file, is held on the device) and is decided per sequence at its first forward; the host branch (<c>=0</c>) stays the reference arm. Not bit-identical to it
-    /// (reduction order, exp, F16 conv-input storage): gated on the qwen4exp KL tests.
+    /// #2239: run the n-gram branch on the device, llama.cpp style. The host hashes the token ids before the forward and copies only the needed table rows, still PACKED, out of the
+    /// GGUF mapping (1152 B per token on Qwen4-35B-A3B: the one host-to-device PLE bounce; the table itself stays a host mapping, nothing resident); the device decodes the rows,
+    /// runs both projections, norms + gate, the dilated conv and the residual add inside the forward, with no download and no host step. Decided per sequence at its first forward.
+    /// <b>On by default</b>; <c>DOTLLM_VK_Q4E_PLE_DEVICE=0</c> (or setting this false) keeps the host branch, the reference arm. Not bit-identical to it (reduction order, <c>exp</c>,
+    /// F16 conv-input storage): in-process interleaved A/B on the real 35B file: pp512 +3.1%, pp2048 +1.9%, decode -0.5 ms, KL inside the gate in every shape.
     /// </summary>
-    public static bool PleDevice { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_DEVICE") == "1";
+    public static bool PleDevice { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_DEVICE") != "0";
 
     /// <summary>Gathers the table rows on the host, writes them to the device scratch and records both projections (key, value).</summary>
     private void RecordPleProjections(nint cmd, ReadOnlySpan<int> tokenIds, Qwen4ExpPleState pleState, int T)
