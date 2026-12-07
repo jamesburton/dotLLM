@@ -226,6 +226,56 @@ public sealed class Qwen4Exp35BRealModelTests
     /// #2239 multi-row experts: verify rows (2..8) take the token-grouped expert kernels on all 40 layers (gate/up and down); the per-row kernels (token
     /// grouping off) are scored as a second control.
     /// </summary>
+    /// <summary>
+    /// #2239: the n-gram branch on the device (hash, gather, projections, apply) against the host branch, ONE model load and one process: the table is uploaded at load, and each arm
+    /// re-decides at the start of its sequence. Both arms are scored on the same oracle and printed together; both must hold the gate. <paramref name="sub"/> = rows per call
+    /// (1 = decode, 3 = verify-sized, 32 / 128 = prefill chunks).
+    /// </summary>
+    [SkippableTheory]
+    [Trait("Category", "GPU")]
+    [InlineData("wiki-c256.kld", int.MaxValue, 32)]
+    [InlineData("wiki-c256.kld", 2, 1)]
+    [InlineData("wiki-c256.kld", 2, 3)]
+    [InlineData("wiki-c8192.kld", 1, 128)]
+    public void Vulkan_Kl_PleDeviceVsHost_BothWithinTheGate(string file, int chunks, int sub)
+    {
+        SkipUnlessReady(file, gpu: true);
+        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
+        using var ggufFile = GgufFile.Open(FindGguf()!);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        bool prior = VulkanQwen4ExpTransformerModel.PleDevice;
+        VulkanQwen4ExpTransformerModel.PleDevice = true;   // read at load: the table goes to the device
+        try
+        {
+            using var device = VulkanDevice.Create();
+            using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
+            Assert.True(vk.PleDeviceResident, "the n-gram table did not go to the device");
+            Assert.True(vk.TrySetAllRowLogitsLimit(sub), "all-row logits of a sub-chunk");
+            KlScore Arm(bool dev, out long devForwards)
+            {
+                VulkanQwen4ExpTransformerModel.PleDevice = dev;
+                long f0 = vk.PleDeviceForwards;
+                var sc = Score((ids, at) =>
+                {
+                    if (at == 0) vk.ResetSequenceState();
+                    using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
+                    return Rows(t, ids.Length, cfg.VocabSize);
+                }, cfg.VocabSize, file, chunks, sub, prefillSub: sub == 1 || sub == 3 ? 32 : 0);
+                devForwards = vk.PleDeviceForwards - f0;
+                return sc;
+            }
+            var host = Arm(false, out long hostDev);
+            var dev = Arm(true, out long devDev);
+            double gate = VulkanGateFactor * NoiseFloorKl;
+            _output.WriteLine($"KL-PLE [{file} x{chunks} sub {sub}] host arm {host.MeanKl:E4} (top-1 {host.Top1:P2}) vs device arm {dev.MeanKl:E4} (top-1 {dev.Top1:P2}); gate {gate:E4}; device forwards host arm {hostDev}, device arm {devDev}; table {vk.PleDeviceTableBytes / (1024.0 * 1024 * 1024):F2} GiB on the device");
+            Assert.Equal(0, hostDev);
+            Assert.True(devDev > 0, "the device arm never ran the device branch");
+            Assert.True(host.MeanKl < gate, $"host arm {host.MeanKl:E3} above the gate");
+            Assert.True(dev.MeanKl < gate, $"device arm {dev.MeanKl:E3} above the gate");
+        }
+        finally { VulkanQwen4ExpTransformerModel.PleDevice = prior; }
+    }
+
     [SkippableTheory]
     [Trait("Category", "GPU")]
     [InlineData(1)]

@@ -33,7 +33,17 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         => ScoreCuda(ptx, file, maxChunks, sub, ctx, out _, out _, mutate);
 
     private Qwen4Exp35BRealModelTests.KlScore ScoreCuda(string ptx, string file, int maxChunks, int sub, int ctx, out int cpuLayers, out long streamed,
-        Func<ModelConfig, ModelConfig>? mutate = null, bool? gqaGather = null, int decodeRowsFrom = int.MaxValue, int decodeRows = 1)
+        Func<ModelConfig, ModelConfig>? mutate = null, bool? gqaGather = null, int decodeRowsFrom = int.MaxValue, int decodeRows = 1, bool? pleDevice = null)
+    {
+        // #2239: pleDevice true/false pins the device n-gram branch (it is mapped at LOAD and used per forward) for this model; null follows DOTLLM_CUDA_Q4E_PLE_DEVICE.
+        bool priorPle = CudaQwen3MoeHybridTransformerModel.PleDeviceEnabled;
+        if (pleDevice is { } pd) CudaQwen3MoeHybridTransformerModel.PleDeviceEnabled = pd;
+        try { return ScoreCudaCore(ptx, file, maxChunks, sub, ctx, out cpuLayers, out streamed, mutate, gqaGather, decodeRowsFrom, decodeRows); }
+        finally { CudaQwen3MoeHybridTransformerModel.PleDeviceEnabled = priorPle; }
+    }
+
+    private Qwen4Exp35BRealModelTests.KlScore ScoreCudaCore(string ptx, string file, int maxChunks, int sub, int ctx, out int cpuLayers, out long streamed,
+        Func<ModelConfig, ModelConfig>? mutate, bool? gqaGather, int decodeRowsFrom, int decodeRows)
     {
         using var gguf = GgufFile.Open(Qwen4Exp35BRealModelTests.FindGguf()!);
         var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
@@ -72,6 +82,21 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         var s = ScoreCuda(ptx, "wiki-c256.kld", int.MaxValue, 32, 256);
         Assert.True(s.MeanKl < CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl, $"mean KL {s.MeanKl:E3} above {CudaGateFactor} x the noise floor");
         Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
+    }
+
+    /// <summary>#2239: the host n-gram branch and the device one, one model each, one process, same oracle: both arms are reported and both must hold the gate.</summary>
+    [SkippableTheory]
+    [InlineData("wiki-c256.kld", int.MaxValue, 32, 256)]
+    [InlineData("wiki-c8192.kld", 1, 128, 8192)]
+    public void Cuda_Kl_PleDeviceVsHost_BothWithinTheGate(string file, int chunks, int sub, int ctx)
+    {
+        SkipUnlessReady(file, out string ptx);
+        var host = ScoreCuda(ptx, file, chunks, sub, ctx, out _, out _, pleDevice: false);
+        var dev = ScoreCuda(ptx, file, chunks, sub, ctx, out _, out _, pleDevice: true);
+        double gate = CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl;
+        output.WriteLine($"KL-PLE [{file}] host arm {host.MeanKl:E4} (top-1 {host.Top1:P2}) vs device arm {dev.MeanKl:E4} (top-1 {dev.Top1:P2}); gate {gate:E4}");
+        Assert.True(host.MeanKl < gate, $"host arm {host.MeanKl:E3} above the gate");
+        Assert.True(dev.MeanKl < gate, $"device arm {dev.MeanKl:E3} above the gate");
     }
 
     /// <summary>The gate can fail on CUDA: one n-gram hash multiplier off by two must score above it (2 chunks).</summary>
