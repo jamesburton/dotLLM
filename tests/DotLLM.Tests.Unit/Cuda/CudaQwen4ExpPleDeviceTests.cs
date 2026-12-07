@@ -61,7 +61,7 @@ public sealed class CudaQwen4ExpPleDeviceTests
             ids[3] = eos; ids[9] = eos; ids[10] = eos;
             int[] plan = [7, 6, 1, 1, 1, 1, 4, 1, 1, 3];
             var hostState = ple.CreateState();
-            double rel = 6 * Math.Sqrt(k) * Math.Pow(2, -24) + 16 * Math.Pow(2, -11), bf = Math.Pow(2, -8);   // F16 gathered rows, key / value projections and conv input: each ~one half-ulp (2^-11) per element, 4 taps, measured worst 1.16x of 8 * 2^-11
+            double rel = 6 * Math.Sqrt(k) * Math.Pow(2, -24) + 16 * Math.Pow(2, -11), bf = Math.Pow(2, -8);   // the F16 gathered rows and F16 key / value projections (the conv input is F32 now, which left the worst case unchanged at 0.86x: it was never the dominant term); measured worst 13.8 * 2^-11 of this 16 * 2^-11 budget
             double worst = 0; int at = 0, seed = 5; chunks = plan.Length;
             foreach (int n in plan)
             {
