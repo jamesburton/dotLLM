@@ -307,7 +307,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         if (rawF16 && !_qsa.F16Supported) throw new NotSupportedException("F16 indexer keys need qsa_pool_f16raw.spv / convert_f32_to_f16_range.spv next to the other SPIR-V blobs.");
         var state = new VulkanQwen4ExpSequenceState(_core.Q4CreateGdnState(), () => _core.Q4CreateKvCache(_kvCapacity, storage, lazy), _ple?.CreateState(),
             () => new VulkanQwen4ExpIndexerState(_device, _qsa.Ordinal.Count(o => o >= 0), _kvCapacity, _q4.IndexerKeyLength, _q4.IndexerBlockSize, lazy, rawF16));
-        if (_pleDev is not null) state.PleDev = _pleDev.CreateSeqState();   // #2239: 2 x 147 KiB of conv history, allocated with the state so no forward pays for it
+        if (_pleDev is not null) state.PleDev = _pleDev.CreateSeqState();   // #2239: a ping-pong pair of conv history (2 x 288 KiB at F32 on Qwen4-35B-A3B), allocated with the state so no forward pays for it
         return state;
     }
 
@@ -1208,8 +1208,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     internal long PleGpuForwards { get; private set; }
 
     /// <summary>
-    /// #2239: the device n-gram branch. Token ids (with the carried hash window) are the only host-to-device PLE traffic of the forward; the hash, the table gather +
-    /// dequant and both projections are recorded ahead of layer 0 (they depend on the ids only).
+    /// #2239: the device n-gram branch, ahead of layer 0 (it depends on the ids only): the host hashes the ids and uploads the needed PACKED table rows (the only PLE host-to-device
+    /// traffic of the forward); the row dequant and both projections are recorded here.
     /// </summary>
     private void RecordPleDeviceStart(nint cmd, ReadOnlySpan<int> tokenIds, VulkanQwen4ExpSequenceState state, int T)
     {
@@ -1257,7 +1257,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         StaleIds,
     }
 
-    /// <summary>Test seam: the active <see cref="PleDevMutant"/>. <c>WrongSeed</c> / <c>WrongRow</c> bite at model load (the device constants are built then).</summary>
+    /// <summary>Test seam: the active <see cref="PleDevMutant"/> (read per forward by the host row gather).</summary>
     internal static PleDevMutant PleDeviceMutant { get; set; }
 
     /// <summary>
@@ -1314,20 +1314,17 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     public static PleConvFormat PleConvStorage { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_CONV")?.ToLowerInvariant() switch { "f16" => PleConvFormat.F16, "bf16" => PleConvFormat.Bf16, "q8" => PleConvFormat.Q8, _ => PleConvFormat.F32 };
 
     /// <summary>True unless a narrower <c>DOTLLM_VK_Q4E_PLE_CONV</c> was chosen at startup (default and <c>f32</c>): the conv-input buffers are sized for F32 (an in-process A/B can then flip <see cref="PleConvStorage"/> to <see cref="PleConvFormat.F32"/>).</summary>
-    internal static bool PleConvWide { get; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_CONV")?.ToLowerInvariant() is null or "" or "f32";
+    internal static bool PleConvWide { get; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_CONV")?.ToLowerInvariant() is not ("f16" or "bf16" or "q8");   // exactly the values PleConvStorage maps to F32
 
-    /// <summary>Whether the n-gram table is resident on the device (the table was uploaded at load: <see cref="PleDevice"/> was on, and the table type and size are supported).</summary>
+    /// <summary>Whether the device n-gram branch was built at load (the table type has a device row decoder; the table itself stays a host mapping).</summary>
     internal bool PleDeviceResident => _pleDev is not null;
-
-    /// <summary>Device bytes the n-gram table holds (0 when it stayed host-side).</summary>
-    internal long PleDeviceTableBytes => 0;
 
     /// <summary>
     /// #2239: run the n-gram branch on the device, llama.cpp style. The host hashes the token ids before the forward and copies only the needed table rows, still PACKED, out of the
     /// GGUF mapping (1152 B per token on Qwen4-35B-A3B: the one host-to-device PLE bounce; the table itself stays a host mapping, nothing resident); the device decodes the rows,
     /// runs both projections, norms + gate, the dilated conv and the residual add inside the forward, with no download and no host step. Decided per sequence at its first forward.
     /// <b>On by default</b>; <c>DOTLLM_VK_Q4E_PLE_DEVICE=0</c> (or setting this false) keeps the host branch, the reference arm. Not bit-identical to it (reduction order, <c>exp</c>,
-    /// F16 conv-input storage): in-process interleaved A/B on the real 35B file: pp512 +3.1%, pp2048 +1.9%, decode -0.5 ms, KL inside the gate in every shape.
+    /// device conv-input storage when an opt-in narrow format is chosen): in-process interleaved A/B on the real 35B file: pp512 +3.1%, pp2048 +1.9%, decode -0.5 ms, KL inside the gate in every shape.
     /// </summary>
     public static bool PleDevice { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_DEVICE") != "0";
 

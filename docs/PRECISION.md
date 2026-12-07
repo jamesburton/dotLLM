@@ -845,8 +845,8 @@ the 3060: the no-adapter CUDA-vs-CPU stage-0 KL on the same prompt (the test now
 ### E23 - qwen4exp n-gram (PLE) dilated-conv input and history, F32 vs BF16 vs F16 vs int8 (#2239 / PR #2289; James 2026-12-07: F32 default, an exception to rule 1)
 
 **Decision (James, 2026-12-07): the PLE conv input (`normed`) and its 9-row history are stored F32 on Vulkan and CUDA, by default.** This is an exception to precision rule 1
-(no FP32 tensor storage on hot paths). Cost: **+16 KB per row over BF16 / F16** (8192 channels x 2 extra bytes; 32 KB vs 16 KB per row), +32 MB of scratch at 2048 rows and +147 KB per
-sequence for the history; speed-neutral. Reason: it restores the cross-device LoRA parity (`mlp.shared_expert.up_proj` vk-vs-cpu error 1.02e-4, the host-branch level; BF16 2.9e-3, F16 2.4e-2).
+(no FP32 tensor storage on hot paths). Cost: **+16 KB per row over BF16 / F16** (8192 channels x 2 extra bytes; 32 KB vs 16 KB per row), +32 MB of scratch at 2048 rows and +295 KB per
+sequence for the history (a ping-pong pair of 9 x 8192 rows, 2 x 147 KB more than BF16, per n-gram layer); speed-neutral. Reason: it restores the cross-device LoRA parity (`mlp.shared_expert.up_proj` vk-vs-cpu error 1.02e-4, the host-branch level; BF16 2.9e-3, F16 2.4e-2).
 Opt-ins on Vulkan: `DOTLLM_VK_Q4E_PLE_CONV=bf16|f16|q8` (the buffers are then sized narrow at startup). The gathered rows are F32 on Vulkan and F16 on CUDA (with F16 key / value projections on CUDA).
 
 Evidence (Strix 8060S, Qwen4-35B-A3B UD-Q4_K_M, device branch against the host branch in the same run; KL against llama.cpp CPU, gate 0.0389):

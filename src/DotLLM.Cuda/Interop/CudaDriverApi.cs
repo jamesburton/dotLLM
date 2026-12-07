@@ -423,13 +423,6 @@ internal static partial class CudaDriverApi
     /// <summary>CU_MEMHOSTREGISTER_READ_ONLY: the device only reads the registered range (required for a read-only file mapping).</summary>
     internal const uint CU_MEMHOSTREGISTER_READ_ONLY = 0x08;
 
-    /// <summary>CU_MEMHOSTREGISTER_DEVICEMAP: map the registered range into the device address space (kernels read it in place over the bus).</summary>
-    internal const uint CU_MEMHOSTREGISTER_DEVICEMAP = 0x02;
-
-    /// <summary>Device pointer of a <see cref="cuMemHostRegister_v2"/> range registered with <see cref="CU_MEMHOSTREGISTER_DEVICEMAP"/>.</summary>
-    [LibraryImport(LibName)]
-    internal static partial int cuMemHostGetDevicePointer_v2(out nint pdptr, nint p, uint flags);
-
     // ── Streams ─────────────────────────────────────────────────────
 
     [LibraryImport(LibName)]

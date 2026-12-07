@@ -219,18 +219,6 @@ public sealed class Qwen4Exp35BRealModelTests
         Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
     }
 
-    /// <summary>
-    /// #2239 V2: the decode (1 row) and MTP-verify (2..5 rows) paths against llama.cpp CPU. The prefill gates above run 32/128-row sub-chunks and never touch
-    /// the single-row fused chain or the small-row MoE kernels, so a wrong Q5_K / Q6_K gate/up or multi-row down kernel is invisible to them. Also asserts the
-    /// fused chain covers all 40 layers (Q4MoeFusedLayers = 40 per decode forward) and that the K-quant multi-row picks ran; scores the pre-V2 route as a control.
-    /// #2239 multi-row experts: verify rows (2..8) take the token-grouped expert kernels on all 40 layers (gate/up and down); the per-row kernels (token
-    /// grouping off) are scored as a second control.
-    /// </summary>
-    /// <summary>
-    /// #2239: the n-gram branch on the device (hash, gather, projections, apply) against the host branch, ONE model load and one process: the table is uploaded at load, and each arm
-    /// re-decides at the start of its sequence. Both arms are scored on the same oracle and printed together; both must hold the gate. <paramref name="sub"/> = rows per call
-    /// (1 = decode, 3 = verify-sized, 32 / 128 = prefill chunks).
-    /// </summary>
     /// <summary>#2239: the device n-gram branch on the REAL table (IQ4_NL, 160M rows, 6 row chunks, the real hash constants) against the host branch on real token ids, chunk by chunk.</summary>
     [SkippableFact]
     [Trait("Category", "GPU")]
@@ -275,6 +263,11 @@ public sealed class Qwen4Exp35BRealModelTests
         finally { VulkanQwen4ExpTransformerModel.PleDevice = prior; }
     }
 
+    /// <summary>
+    /// #2239: the n-gram branch on the device (host-gathered packed rows, device decode, projections, apply) against the host branch, ONE model load and one process; each arm
+    /// re-decides at the start of its sequence. Both arms are scored on the same oracle and printed together; both must hold the gate. <paramref name="sub"/> = rows per call
+    /// (1 = decode, 3 = verify-sized, 32 / 128 = prefill chunks).
+    /// </summary>
     [SkippableTheory]
     [Trait("Category", "GPU")]
     [InlineData("wiki-c256.kld", int.MaxValue, 32)]
@@ -288,12 +281,12 @@ public sealed class Qwen4Exp35BRealModelTests
         using var ggufFile = GgufFile.Open(FindGguf()!);
         var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
         bool prior = VulkanQwen4ExpTransformerModel.PleDevice;
-        VulkanQwen4ExpTransformerModel.PleDevice = true;   // read at load: the table goes to the device
+        VulkanQwen4ExpTransformerModel.PleDevice = true;
         try
         {
             using var device = VulkanDevice.Create();
             using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
-            Assert.True(vk.PleDeviceResident, "the n-gram table did not go to the device");
+            Assert.True(vk.PleDeviceResident, "the device n-gram branch was not built");
             Assert.True(vk.TrySetAllRowLogitsLimit(Math.Max(sub, 32)), "all-row logits of a sub-chunk (the unscored first half of a decode / verify run is prefilled in 32-row calls)");
             KlScore Arm(bool dev, out long devForwards)
             {
@@ -311,7 +304,7 @@ public sealed class Qwen4Exp35BRealModelTests
             var host = Arm(false, out long hostDev);
             var dev = Arm(true, out long devDev);
             double gate = VulkanGateFactor * NoiseFloorKl;
-            _output.WriteLine($"KL-PLE [{file} x{chunks} sub {sub}] host arm {host.MeanKl:E4} (top-1 {host.Top1:P2}) vs device arm {dev.MeanKl:E4} (top-1 {dev.Top1:P2}); gate {gate:E4}; device forwards host arm {hostDev}, device arm {devDev}; table {vk.PleDeviceTableBytes / (1024.0 * 1024 * 1024):F2} GiB on the device");
+            _output.WriteLine($"KL-PLE [{file} x{chunks} sub {sub}] host arm {host.MeanKl:E4} (top-1 {host.Top1:P2}) vs device arm {dev.MeanKl:E4} (top-1 {dev.Top1:P2}); gate {gate:E4}; device forwards host arm {hostDev}, device arm {devDev}; {vk.PleDeviceRowBytes} packed row bytes uploaded");
             Assert.Equal(0, hostDev);
             Assert.True(devDev > 0, "the device arm never ran the device branch");
             Assert.True(host.MeanKl < gate, $"host arm {host.MeanKl:E3} above the gate");
@@ -320,6 +313,13 @@ public sealed class Qwen4Exp35BRealModelTests
         finally { VulkanQwen4ExpTransformerModel.PleDevice = prior; }
     }
 
+    /// <summary>
+    /// #2239 V2: the decode (1 row) and MTP-verify (2..5 rows) paths against llama.cpp CPU. The prefill gates above run 32/128-row sub-chunks and never touch
+    /// the single-row fused chain or the small-row MoE kernels, so a wrong Q5_K / Q6_K gate/up or multi-row down kernel is invisible to them. Also asserts the
+    /// fused chain covers all 40 layers (Q4MoeFusedLayers = 40 per decode forward) and that the K-quant multi-row picks ran; scores the pre-V2 route as a control.
+    /// #2239 multi-row experts: verify rows (2..8) take the token-grouped expert kernels on all 40 layers (gate/up and down); the per-row kernels (token
+    /// grouping off) are scored as a second control.
+    /// </summary>
     [SkippableTheory]
     [Trait("Category", "GPU")]
     [InlineData(1)]

@@ -678,7 +678,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         var q4 = _q4!;
         if (PleDeviceEnabled && !q4.Reference && q4.PleDev?[layer] is { } pdev && _kernels.HasQwen4ExpPleDevice)
         {
-            Q4ApplyPleDevice(layer, pdev, ple, tokens, tc, _state.TokenIdsDevice);
+            Q4ApplyPleDevice(layer, pdev, ple, tokens, tc);
             return;
         }
         nint streamH = _stream.Handle;
@@ -728,14 +728,15 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
 
 
     /// <summary>
-    /// #2239: run the n-gram (PLE) branch on the device (<b>on by default</b>; <c>DOTLLM_CUDA_Q4E_PLE_DEVICE=0</c> at load, or <see cref="PleDeviceEnabled"/> false before the model is built, keeps the host branch): hash, table gather +
-    /// dequant in place from the device-mapped GGUF mapping, both projections (BF16 weights, F16 activations), norms + gate + dilated conv + the BF16 residual add, all stream-ordered:
-    /// no host synchronisation, no residual download / upload. Token ids are the forward's own (<c>TokenIdsDevice</c>); only the 2-id hash window is copied. Not bit-identical to the host
-    /// branch (reduction order, <c>expf</c>, F16 projections / conv input): gated on KL. The conv history of a sequence lives on the device while this is on, so the switch must not flip mid-sequence.
+    /// #2239: run the n-gram (PLE) branch on the device (<b>on by default</b>; <c>DOTLLM_CUDA_Q4E_PLE_DEVICE=0</c> at load, or <see cref="PleDeviceEnabled"/> false before the model is built, keeps the host branch).
+    /// The host hashes the ids and copies the needed PACKED table rows (<c>numHeads * RowBytes</c> per token, the one PLE host bounce); the device decodes them, runs both projections
+    /// (BF16 weights, F16 activations), norms + gate + dilated conv (F32 conv input / history, PRECISION.md E23) + the BF16 residual add, all stream-ordered: no residual download / upload.
+    /// Not bit-identical to the host branch (reduction order, <c>expf</c>, F16 gathered rows / projections): gated on KL. The conv history of a sequence lives on the device while this is on,
+    /// so the switch must not flip mid-sequence.
     /// </summary>
     internal static bool PleDeviceEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_CUDA_Q4E_PLE_DEVICE") != "0";
 
-    /// <summary>Test seam (#2239 mutants): 0 none, 1 hash window one token off, 2 wrong hash multiplier (read at load), 3 the carried window never advances, 4 wrong table-row offset (read at load).</summary>
+    /// <summary>Test seam (#2239 mutants): 0 none, 1 hash window one token off, 2 wrong hash multiplier, 3 the carried window never advances, 4 wrong table-row offset (all read per forward by the host row gather).</summary>
     internal static int PleDeviceMutant { get; set; }
 
     /// <summary>Test hook: forwards (chunks) the device n-gram branch ran for layer <paramref name="layer"/>.</summary>
@@ -744,7 +745,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// <summary>Test hook: whether layer <paramref name="layer"/>'s n-gram table is mapped for the device kernels.</summary>
     internal bool PleDeviceResident(int layer) => _q4?.PleDev?[layer] is not null;
 
-    private void Q4ApplyPleDevice(int layer, Q4PleDevice pd, Qwen4ExpPleBranch ple, ReadOnlySpan<int> tokens, int tc, nint tokensDevice)
+    private void Q4ApplyPleDevice(int layer, Q4PleDevice pd, Qwen4ExpPleBranch ple, ReadOnlySpan<int> tokens, int tc)
     {
         var q4 = _q4!;
         nint s = _stream.Handle;
@@ -797,7 +798,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         var pd = new Q4PleDevice
         {
             TableKind = kind, RowBytes = Dequantize.RowByteSize(ple.RowDim, ple.TableQuantType),
-            HistRows = (ple.ConvKernel - 1) * ple.NgramSize, Row = row, RowDim = ple.RowDim, NumHeads = numHeads, HeadsPerNgram = ple.HeadsPerNgram, Eos = ple.EosTokenId,
+            HistRows = (ple.ConvKernel - 1) * ple.NgramSize, Row = row, RowDim = ple.RowDim, NumHeads = numHeads,
         };
         try
         {
@@ -835,15 +836,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         long n = (long)tc * q4.Streams * Config.HiddenSize;
         if (residualBf16.Length != n) throw new ArgumentException("residual must be [tokens, streams*hidden] BF16 bits.", nameof(residualBf16));
         Q4EnsureChunkScratch(tc);
-        nint tokDev = AllocDevice((long)tc * sizeof(int));
-        fixed (int* tp = tokens) CudaDriverApi.cuMemcpyHtoD_v2(tokDev, (nint)tp, (nuint)(tc * sizeof(int))).ThrowOnError();
         fixed (ushort* rp = residualBf16) CudaDriverApi.cuMemcpyHtoD_v2(q4.Residual, (nint)rp, (nuint)(n * sizeof(ushort))).ThrowOnError();
         bool prior = PleDeviceEnabled;
         PleDeviceEnabled = true;
-        try { Q4ApplyPleDevice(layer, q4.PleDev![layer]!, q4.Ple[layer]!, tokens, tc, tokDev); }
+        try { Q4ApplyPleDevice(layer, q4.PleDev![layer]!, q4.Ple[layer]!, tokens, tc); }
         finally { PleDeviceEnabled = prior; }
         _stream.Synchronize();
-        CudaDriverApi.cuMemFree_v2(tokDev);
         var host = new ushort[n];
         fixed (ushort* hp = host) CudaDriverApi.cuMemcpyDtoH_v2((nint)hp, q4.Residual, (nuint)(n * sizeof(ushort))).ThrowOnError();
         return host;

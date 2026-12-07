@@ -109,7 +109,7 @@ public sealed unsafe partial class CudaKernels
         CudaDriverApi.cuLaunchKernel(_q4ePleGather, (uint)(tokens * numHeads), 1, 1, 128, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
-    /// <summary>n-gram part A (norms + gate + the F16 conv input), see <c>q4e_ple_a</c>.</summary>
+    /// <summary>n-gram part A (norms + gate + the F32 conv input), see <c>q4e_ple_a</c>.</summary>
     public void LaunchQ4ePleA(bool reference, nint key, nint res, nint value, nint gamma, nint normed, nint gate, int tokens, int hc, int hidden, float eps, nint stream)
     {
         nint a0 = key, a1 = res, a2 = value, a3 = gamma, a4 = normed, a5 = gate; int a6 = hc, a7 = hidden; float a8 = eps;

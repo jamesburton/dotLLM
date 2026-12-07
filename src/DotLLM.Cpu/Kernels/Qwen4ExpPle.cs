@@ -603,8 +603,6 @@ public sealed class Qwen4ExpPleBranch : IDisposable
 
     // ── geometry / constants the device twins (Vulkan, CUDA #2239) build their own copies from ──
     internal int NgramSize => _ngram;
-    internal int HeadsPerNgram => _headsPerNgram;
-    internal int EosTokenId => _eos;
     internal int Hc => _hc;
     internal int Hidden => _hidden;
     internal int RowDim => _rowDim;
@@ -612,16 +610,12 @@ public sealed class Qwen4ExpPleBranch : IDisposable
     internal float Eps => _eps;
     internal long[] Multipliers => _multipliers;
     internal long[] HeadOffsets => _offsets;
-    internal long[] HeadVocabSizes => _vocab;
     internal float[] NormKey => _normKey;
     internal float[] NormQuery => _normQuery;
     internal float[] NormConv => _normConv;
     /// <summary>Conv weight tap-major <c>[kernel, hc*hidden]</c>.</summary>
     internal float[] ConvTapMajor => _convTap;
-    internal nint TablePointer => _table;
     internal QuantizationType TableQuantType => _tableQt;
-    internal long TableRows => _tableRows;
-    internal float TableScale => _tableScale;
 
     /// <summary>The n-gram table service (null = plain demand-faulting gather).</summary>
     public PleRowPrefetcher? Prefetcher => _prefetcher;

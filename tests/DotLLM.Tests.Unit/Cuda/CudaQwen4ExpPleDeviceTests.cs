@@ -10,8 +10,8 @@ using Xunit.Abstractions;
 namespace DotLLM.Tests.Unit.Cuda;
 
 /// <summary>
-/// The qwen4exp n-gram (PLE) branch on the CUDA device (#2239): hash + table gather (in place from the device-mapped GGUF mapping), projections, norms + gate, dilated conv and the BF16
-/// residual add, stream-ordered with no host step. Not bit-identical to <see cref="Qwen4ExpPleBranch.ApplyBf16"/> (reduction order, <c>expf</c>, F16 projections and conv input), so the gate
+/// The qwen4exp n-gram (PLE) branch on the CUDA device (#2239): the host hashes the ids and uploads the packed table rows; row decode, projections, norms + gate, dilated conv and the BF16
+/// residual add run stream-ordered. Not bit-identical to <see cref="Qwen4ExpPleBranch.ApplyBf16"/> (reduction order, <c>expf</c>, F16 gathered rows and projections), so the gate
 /// is a tolerance scaling with the reduction length; its mutants prove the gate can fail.
 /// </summary>
 [Trait("Category", "GPU")]
@@ -80,7 +80,7 @@ public sealed class CudaQwen4ExpPleDeviceTests
                         outMax = Math.Max(outMax, Math.Abs(Wide(host[t * width + i])));
                     }
                     maxDelta = Math.Max(maxDelta, rowMax);
-                    double allowed = rel * rowMax + bf * outMax + 1e-5;   // F32-reorder + F16 conv input, plus one BF16 ulp of the output the final rounding can flip
+                    double allowed = rel * rowMax + bf * outMax + 1e-5;   // F32-reorder + F16 rows / projections, plus one BF16 ulp of the output the final rounding can flip
                     for (int i = 0; i < width; i++)
                         worst = Math.Max(worst, Math.Abs(Wide(dev[t * width + i]) - Wide(host[t * width + i])) / allowed);
                 }

@@ -880,7 +880,7 @@ extern "C" __global__ void __launch_bounds__(128) q4e_ple_gather(const unsigned 
     }
 }
 
-// Part A: one block per (stream, token). key / value F16 projections, residual RT. gate F32 [T, hc], normed F16 [T, hc*hidden]. gamma = [normKey | normQuery | normConv] F32.
+// Part A: one block per (stream, token). key / value F16 projections, residual RT. gate F32 [T, hc], normed F32 [T, hc*hidden] (E23). gamma = [normKey | normQuery | normConv] F32.
 template <typename RT>
 __device__ void q4e_ple_a_impl(const __half* __restrict__ key, const RT* __restrict__ res, const __half* __restrict__ value, const float* __restrict__ gamma,
     float* __restrict__ normed, float* __restrict__ gateOut, int hc, int hidden, float eps)

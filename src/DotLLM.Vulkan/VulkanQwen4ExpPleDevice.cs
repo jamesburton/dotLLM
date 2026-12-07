@@ -6,7 +6,7 @@ using DotLLM.Vulkan.Kernels;
 
 namespace DotLLM.Vulkan;
 
-/// <summary>Storage of the PLE dilated-conv input and its history on the device (#2239): F16 (default), BF16, or int8 with one F32 scale per (row, stream) group.</summary>
+/// <summary>Storage of the PLE dilated-conv input and its history on the device (#2239): F32 (default, signed-off rule-1 exception, PRECISION.md E23), or the opt-ins F16, BF16, int8 with one F32 scale per (row, stream) group.</summary>
 public enum PleConvFormat
 {
     /// <summary>Half precision pairs.</summary>
@@ -15,11 +15,11 @@ public enum PleConvFormat
     Bf16 = 1,
     /// <summary>Signed 8-bit with a scale per (row, stream) group of the hidden width.</summary>
     Q8 = 2,
-    /// <summary>Single precision, one word per element (opt-in: <c>DOTLLM_VK_Q4E_PLE_CONV=f32</c> at startup sizes the buffers for it).</summary>
+    /// <summary>Single precision, one word per element (the default; a narrow <c>DOTLLM_VK_Q4E_PLE_CONV</c> at startup sizes the buffers too small for it).</summary>
     F32 = 3,
 }
 
-/// <summary>Per-sequence device state of the PLE conv history (#2239): a ping-pong pair of <c>[(K-1)*dilation, hc*hidden]</c> F16 buffers.</summary>
+/// <summary>Per-sequence device state of the PLE conv history (#2239): a ping-pong pair of <c>[(K-1)*dilation, hc*hidden]</c> buffers in the sequence's <see cref="Fmt"/>.</summary>
 internal sealed class VulkanQwen4ExpPleSeqState : IDisposable
 {
     public VulkanDevice.Buffer A { get; }
@@ -153,7 +153,7 @@ internal sealed class VulkanQwen4ExpPleDevice : IDisposable
         _gate = _device.Allocate((long)maxRows * _hc * 4);
     }
 
-    /// <summary>Bytes of per-row scratch (packed rows, F16 normed rows, gates) per planned row.</summary>
+    /// <summary>Bytes of per-row scratch (packed rows, normed rows at <see cref="ElemBytes"/>, gates) per planned row.</summary>
     public long RowBytes => RowBytesPerToken + (long)_row * ElemBytes + _hc * 8L;
 
     /// <summary>Re-creates the row scratch for <paramref name="maxRows"/> rows (load time only); drop the descriptor caches afterwards.</summary>

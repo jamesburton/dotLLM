@@ -16,8 +16,8 @@ internal sealed class PleHostScope : IDisposable
 }
 
 /// <summary>
-/// The whole qwen4exp n-gram (PLE) branch on the device (#2239): hash, table gather + dequant in registers, both projections, norms + gate, dilated conv and the
-/// residual add, all inside the forward's command buffer. Not bit-identical to the host branch (reduction order, <c>exp</c>, F16 conv-input storage), so the unit
+/// The qwen4exp n-gram (PLE) branch on the device (#2239): the host hashes the ids and uploads the packed table rows; row decode, both projections, norms + gate, dilated conv
+/// and the residual add run inside the forward's command buffer. Not bit-identical to the host branch (reduction order, <c>exp</c>, narrow conv-input storage when opted in), so the unit
 /// gate is a tolerance that scales with the reduction length, and its mutants (a window one token off, a wrong hash multiplier or table row, a window that never
 /// advances) are the proof it can fail.
 /// </summary>
@@ -54,8 +54,9 @@ public sealed class VulkanQwen4ExpPleDeviceTests
     /// <summary>Largest |device - host| / allowed over a chunk's PLE contribution (out - in), allowed scaling with the reduction length K.</summary>
     private static double Worst(float[] input, float[] dev, float[] host, int rows, int width, int k, out double hostMag)
     {
-        // K = the longest reduction (projection input width / group width): F32 reorder error grows ~ sqrt(K) eps; the F16 conv-input rounding is a flat 2^-10.
-        double rel = 6 * Math.Sqrt(k) * Math.Pow(2, -24) + 4 * (VulkanQwen4ExpTransformerModel.PleConvStorage switch { PleConvFormat.F32 => 0.0, PleConvFormat.F16 => Math.Pow(2, -11), _ => Math.Pow(2, -9) });   // F32 conv input (the default): reorder only; measured worst 5e-5 of the old 2^-9 budget   // F32 reorder ~ sqrt(K) eps; F16 conv input: 4 taps x one half-ulp (2^-11)
+        // K = the longest reduction (projection input width / group width): F32 reorder error grows ~ sqrt(K) eps. A narrow conv input adds 4 taps x one half-ulp of its format
+        // (F16 2^-11, BF16 / int8 2^-9); the F32 default adds nothing.
+        double rel = 6 * Math.Sqrt(k) * Math.Pow(2, -24) + 4 * (VulkanQwen4ExpTransformerModel.PleConvStorage switch { PleConvFormat.F32 => 0.0, PleConvFormat.F16 => Math.Pow(2, -11), _ => Math.Pow(2, -9) });
         double worst = 0; hostMag = 0;
         for (int t = 0; t < rows; t++)
         {

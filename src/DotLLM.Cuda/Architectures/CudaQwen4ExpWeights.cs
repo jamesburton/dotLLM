@@ -68,9 +68,8 @@ internal sealed class Q4Indexer
 }
 
 /// <summary>
-/// Device side of one n-gram (PLE) layer (#2239): the key / value projection weights (raw BF16, read in place by the GEMM), the hash constants, norms and conv taps,
-/// the n-gram table as the kernels read it (a device-mapped, page-locked, READ-ONLY view of the GGUF mapping: never copied, never widened), the conv history
-/// (ping-pong F16) and grow-only row scratch.
+/// Device side of one n-gram (PLE) layer (#2239): the key / value projection weights (raw BF16, read in place by the GEMM), norms and conv taps, the conv history
+/// (ping-pong F32) and grow-only row scratch, including the packed table rows the host gathers per forward (the table itself stays a host mapping).
 /// </summary>
 internal sealed class Q4PleDevice
 {
@@ -83,7 +82,7 @@ internal sealed class Q4PleDevice
     public int TableKind; public long RowBytes;
     /// <summary>Grow-only device buffer of the host-gathered packed rows.</summary>
     public nint Rows; public long RowsBytes;
-    public int HistRows, Row, RowDim, NumHeads, HeadsPerNgram, Eos;
+    public int HistRows, Row, RowDim, NumHeads;
     /// <summary>Ping-pong F32 conv history <c>[HistRows, Row]</c>; <see cref="Cur"/> is the live one.</summary>
     public nint HistA, HistB; public int Cur;
     public nint Live => Cur == 0 ? HistA : HistB;
