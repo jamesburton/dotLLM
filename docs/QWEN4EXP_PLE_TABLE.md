@@ -114,3 +114,22 @@ faults). `DOTLLM_VK_Q4E_PREFETCH=0` disables it for A/B. Item 3 (prefetching chu
    `Gather` later; `historyAfterThisChunk` is `Qwen4ExpPle.AdvanceHistory` over the current history.
 4. MTP verification passes: the draft tokens are known before verify, so `BeginPrefetch` on the verify batch hides the (cold) rows of
    the speculative positions the same way.
+
+## The whole branch on the device (#2239, opt-in)
+
+Vulkan (`DOTLLM_VK_Q4E_PLE_DEVICE=1` at load, or `VulkanQwen4ExpTransformerModel.PleDevice`) and CUDA (`DOTLLM_CUDA_Q4E_PLE_DEVICE=1` at load) can run the
+n-gram branch inside the forward with no host step: the hash (exact wrapping int64, emulated on uint32 limbs in GLSL), the table gather + dequant
+(IQ4_NL / F16 / BF16 / F32 rows decoded in registers from the GGUF bytes, never widened), both projections, the norms + gate, the dilated conv and the
+residual add. Token ids (and the 2-id hash window) are the only host-to-device traffic; the host keeps the window authoritative, the conv history lives on
+the device (ping-pong F16 `[9, hc*hidden]` per sequence), and a speculative rollback re-derives it from the pre-verify buffer and the verify forward's conv
+inputs. The host branch stays the default and the reference (`=0`); a sequence picks its branch at its first forward.
+
+- **Vulkan table residency**: the packed table (10.73 GiB IQ4_NL on Qwen4-35B-A3B, 6 row chunks of 29,826,161 rows, byte offsets below 2^31) is uploaded to
+  device memory at load (staging copy: the platform driver refuses read-only host imports). That is 10.73 GiB of GPU residency the host branch does not need.
+- **CUDA table residency**: the table does NOT fit a 12 GB card next to the trunk; its GGUF pages are page-locked read-only and device-mapped in place
+  (`cuMemHostRegister` READ_ONLY | DEVICEMAP), so the gather reads ~72 B rows over the bus. Pinning the table costs 10.7 GiB of host RAM (read from disk at load).
+- **Not bit-identical** to the host branch (reduction order, `exp`, F16 conv-input / history storage). Gated on the qwen4exp KL tests and on a unit
+  parity gate with a tolerance scaling with the reduction length (`VulkanQwen4ExpPleDeviceTests`, `CudaQwen4ExpPleDeviceTests`), whose mutants
+  (window off by one, wrong hash multiplier, wrong head row offset, a window that never advances) are killed at 500-970x the allowance.
+- A table type without a device kernel (Q8_0, FP8 Edge0, ...) keeps the host branch and logs why.
+
