@@ -2330,7 +2330,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     internal static bool Cm1GateUpExplicit { get; set; } = VulkanQwen3MoeHybridKernels.ParseCm1GateUp(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_CM1_GATEUP")).Explicit;
 
     /// <summary>Test seam (#2239 P8): deliberate wrong dispatches of the int8-coopmat grouped gate/up, each of which the KL gate must catch. <see cref="None"/> in production.</summary>
-    internal enum Cm1MutantKind { None, UpFromGateBank, RowsHalved, ExpertsShort }
+    internal enum Cm1MutantKind { None, UpFromGateBank, ExpertsShort }
 
     /// <summary>Test seam (#2239 P8): the active <see cref="Cm1MutantKind"/>; read once per grouped layer record.</summary>
     internal static Cm1MutantKind Cm1Mutant { get; set; }
@@ -2555,7 +2555,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                     var cm1Mut = Cm1Mutant;   // test seam (#2239 P8): None in production
                     cm1.RecordGroupedIndirect(cmdBuf, moeW.W1Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeGroupOffsets,
                         _state.MoeGateInter, _state.MoeGroupDispatchArgs, 0, m: interm, k: hidden,
-                        rows: cm1Mut == Cm1MutantKind.RowsHalved ? expandedRows / 2 : expandedRows,
+                        rows: expandedRows,
                         numExperts: cm1Mut == Cm1MutantKind.ExpertsShort ? numE - 1 : numE);
                     cm1.RecordGroupedIndirect(cmdBuf, cm1Mut == Cm1MutantKind.UpFromGateBank ? moeW.W1Bank : moeW.W3Bank, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, _state.MoeGroupOffsets,
                         _state.MoeUpInter, _state.MoeGroupDispatchArgs, 0, m: interm, k: hidden, rows: expandedRows, numExperts: numE);

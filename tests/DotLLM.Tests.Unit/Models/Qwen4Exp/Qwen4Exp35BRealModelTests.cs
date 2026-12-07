@@ -573,14 +573,12 @@ public sealed class Qwen4Exp35BRealModelTests
 
     /// <summary>
     /// #2239 P8 (prove the test can fail): with the cm1 gate/up ON at 512 rows, each deliberate wrong dispatch in the grouped call must push the KL-vs-llama.cpp score past the gate
-    /// (or drop top-1 under 0.9) -- the same assertions <see cref="Vulkan_Kl_Cm1GateUp_OnVsOff_BothUnderTheGate"/> makes -- so a wrong expert row offset (tile-list base from a short
-    /// expert count), a wrong row count (halved) and a swapped bank (up read from the gate bank) cannot pass it.
+    /// (or drop top-1 under 0.9) -- the same assertions <see cref="Vulkan_Kl_Cm1GateUp_OnVsOff_BothUnderTheGate"/> makes -- so a wrong expert row offset (tile-list base from a short expert count) and a swapped bank (up read from the gate bank) cannot pass it. Two other mutants (a halved `rows` push constant; the down projection's indirect tile args used for gate) SURVIVED with KL identical to ON: equivalent mutants, the grouped kernel takes its extents from the offsets/tile list.
     /// </summary>
     [SkippableTheory]
     [Trait("Category", "GPU")]
     [InlineData(1)]   // UpFromGateBank
-    [InlineData(2)]   // RowsHalved
-    [InlineData(3)]   // ExpertsShort
+    [InlineData(2)]   // ExpertsShort
     public void Vulkan_Kl_Cm1GateUp_Mutants_AreCaught(int mutantId)
     {
         var mutant = (VulkanQwen3MoeHybridTransformerModel.Cm1MutantKind)mutantId;
