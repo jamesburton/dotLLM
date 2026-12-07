@@ -202,7 +202,7 @@ public sealed class HybridDraftPlanner
     {
         if (_suffixEma >= MinSuffixAcceptance) return true;
         // Backed off: spend a probe round every few eligible matches so a copy-heavy stretch that starts later is still noticed.
-        if (++_suffixSkipped >= ProbeEvery) { _suffixSkipped = 0; _suffixEma = MinSuffixAcceptance; return true; }
+        if (++_suffixSkipped >= ProbeEvery) { _suffixSkipped = 0; return true; }
         return false;
     }
 

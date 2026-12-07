@@ -2102,8 +2102,11 @@ public sealed partial class TextGenerator
         if (_hybridDrafts is null) return null;
         var stops = new List<int> { _tokenizer.EosTokenId };
         foreach (int id in _tokenizer.ExtraEndOfGenerationTokenIds) stops.Add(id);
-        return new HybridDraftPlanner(_hybridDrafts, promptIds, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(generatedIds), stops.ToArray());
+        return LastDraftPlanner = new HybridDraftPlanner(_hybridDrafts, promptIds, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(generatedIds), stops.ToArray());
     }
+
+    /// <summary>The forced / suffix planner of the most recent request that built one (its counters outlive the request), or null. Diagnostics and tests.</summary>
+    internal HybridDraftPlanner? LastDraftPlanner { get; private set; }
 
     /// <summary>Builds the request's n-gram index.</summary>
     /// <param name="promptIds">Prompt tokens.</param>
