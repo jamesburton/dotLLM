@@ -133,4 +133,4 @@ residual add (`q4e_ple_apply_b`) and the conv-history advance (`q4e_ple_hist`). 
 - Not bit-identical to the host branch (reduction order, `exp`, F16 conv-input / history storage); gated on the qwen4exp KL tests and a unit parity gate with a tolerance scaling with
   the reduction length (`VulkanQwen4ExpPleDeviceTests`, `CudaQwen4ExpPleDeviceTests`) whose mutants (window off by one, wrong hash multiplier, wrong head row, a window that never
   advances) all die.
-- Open item: even BF16 leaves more greedy plain-vs-verify divergence than the host branch (3/4 prompts vs 2/4); F32 would cost +32 KB per row.
+- Open item: BF16 leaves more greedy plain-vs-verify divergence than the host branch (3/4 prompts vs 2/4); the opt-in F32 conv input (`DOTLLM_VK_Q4E_PLE_CONV=f32`, +16 KB per row over BF16) restores the host-level LoRA cross-device error but not the greedy divergence (3/4): the remainder is ULP-level non-identity of the device arithmetic digitised downstream, not the conv storage.
