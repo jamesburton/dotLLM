@@ -761,7 +761,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         if (PleDeviceMutant == 1) window = new[] { window[1], tokens[0] };   // mutant: the hash window slid one token too far
         long[]? mult = null, offs = null;
         if (PleDeviceMutant == 2) { mult = (long[])ple.Multipliers.Clone(); mult[0] += 2; }   // mutant: a wrong hash multiplier
-        if (PleDeviceMutant == 4) { offs = (long[])ple.HeadOffsets.Clone(); offs[3] += 1; }   // mutant: a wrong table row of one head
+        if (PleDeviceMutant == 4) { offs = (long[])ple.HeadOffsets.Clone(); offs[0] += 1; }   // mutant: a wrong table row of one head
         long packed = (long)tc * pd.NumHeads * pd.RowBytes;
         Q4Ensure(ref pd.Rows, ref pd.RowsBytes, packed, "Qwen4Exp n-gram packed rows");
         byte[] raw = System.Buffers.ArrayPool<byte>.Shared.Rent((int)packed);

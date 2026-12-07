@@ -1216,7 +1216,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         if (PleDeviceMutant == PleDevMutant.WindowOffByOne) window = new[] { window[1], tokenIds[0] };   // mutant: the hash window slid one token too far
         long[]? mult = null, offs = null;
         if (PleDeviceMutant == PleDevMutant.WrongSeed) { mult = (long[])_ple!.Multipliers.Clone(); mult[0] += 2; }   // mutant: a wrong hash multiplier
-        if (PleDeviceMutant == PleDevMutant.WrongRow) { offs = (long[])_ple!.HeadOffsets.Clone(); offs[3] += 1; }   // mutant: a wrong table row of one head
+        if (PleDeviceMutant == PleDevMutant.WrongRow) { offs = (long[])_ple!.HeadOffsets.Clone(); offs[0] += 1; }   // mutant: a wrong table row of one head
         // llama.cpp-style host get_rows BEFORE the graph: hash the ids and copy only the needed rows, still packed, out of the mapping in place.
         long packed = (long)T * _pleDev!.RowBytesPerToken;
         byte[] raw = System.Buffers.ArrayPool<byte>.Shared.Rent((int)packed);
