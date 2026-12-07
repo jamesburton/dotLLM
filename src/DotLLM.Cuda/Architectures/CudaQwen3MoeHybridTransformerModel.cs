@@ -1520,8 +1520,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         MoeLayerWeights.ValidateF32ExpertSource(moe.W3, E, "ffn_up_exps.weight");
         MoeLayerWeights.ValidateF32ExpertSource(moe.W2, E, "ffn_down_exps.weight");
 
-        // Router gate — F32 [E, hidden] managed array.
-        nint gateRouterDevice = UploadF32Array(moe.Gate, allocs);
+        // Router gate [E, hidden]: F32 by default; Q8_0 on DOTLLM_MOE_ROUTER=q8_0 (#2239).
+        nint gateRouterDevice = UploadRouter(moe, hiddenSize, allocs, out var gateRouterQt);
 
         // Routed experts — concatenate W1/W3 ([I, hidden]) and W2 ([hidden, I]) into fused
         // device buffers. Per-expert byte stride = M*K*4 (F32). The forward path in
@@ -1567,7 +1567,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
         return new DeviceMoe
         {
-            GateRouterDevice = gateRouterDevice,
+            GateRouterDevice = gateRouterDevice, GateRouterQt = gateRouterQt,
             NumExperts = E,
             NumExpertsPerTok = moe.NumExpertsPerTok,
             IntermediateSize = I,
@@ -1878,19 +1878,36 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     }
 
     /// <summary>
+    /// Uploads the router (<c>ffn_gate_inp</c>) of one MoE layer: the host Q8_0 copy (<see cref="MoeLayerWeights.GateQ8"/>, same bytes the CPU and Vulkan read) or, with
+    /// <c>DOTLLM_MOE_ROUTER=f32</c> / a hidden size that is not a multiple of 32, the F32 matrix.
+    /// </summary>
+    private static nint UploadRouter(MoeLayerWeights moe, int hiddenSize, List<nint> allocs, out QuantizationType qt)
+    {
+        long elems = (long)moe.NumExperts * hiddenSize;
+        nint q8 = moe.GateQ8(moe.NumExperts, hiddenSize);
+        if (q8 != 0)
+        {
+            qt = QuantizationType.Q8_0;
+            long bytes = Dequantize.RowByteSize(elems, QuantizationType.Q8_0);
+            nint dev = AllocDevice(bytes, allocs);
+            CopyHtoD(dev, q8, bytes);
+            return dev;
+        }
+        qt = QuantizationType.F32;
+        nint f32 = AllocDevice(elems * sizeof(float), allocs);
+        fixed (float* pGate = moe.Gate) CopyHtoD(f32, (nint)pGate, elems * sizeof(float));
+        return f32;
+    }
+
+    /// <summary>
     /// Uploads the per-layer MoE weights to device. Routed experts are stored as raw
     /// quant bytes (host mmap → device). Shared expert F32 dequants are uploaded as F32.
     /// The router gate.weight is F32 (already produced by the CPU loader).
     /// </summary>
     private static DeviceMoe UploadMoeLayer(MoeLayerWeights moe, int hiddenSize, List<nint> allocs, bool uploadRouted = true, bool sharedRaw = false)
     {
-        // Router gate weight [numExperts, hiddenSize] F32 — small, upload directly.
-        long routerFloats = (long)moe.NumExperts * hiddenSize;
-        nint gateDevice = AllocDevice(routerFloats * sizeof(float), allocs);
-        fixed (float* pGate = moe.Gate)
-        {
-            CopyHtoD(gateDevice, (nint)pGate, routerFloats * sizeof(float));
-        }
+        // Router gate weight [numExperts, hiddenSize]: F32 by default; Q8_0 with DOTLLM_MOE_ROUTER=q8_0 (#2239).
+        nint gateDevice = UploadRouter(moe, hiddenSize, allocs, out var gateRouterQt);
 
         // Routed expert raw quant views — single contiguous H2D per fused-experts tensor.
         long gateExpsBytes = Dequantize.RowByteSize(moe.GateExpsKDim, moe.GateExpsRawQt) *
@@ -1967,7 +1984,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
         return new DeviceMoe
         {
-            GateRouterDevice = gateDevice,
+            GateRouterDevice = gateDevice, GateRouterQt = gateRouterQt,
             NumExperts = moe.NumExperts,
             NumExpertsPerTok = moe.NumExpertsPerTok,
             IntermediateSize = moe.IntermediateSize,
@@ -2989,6 +3006,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             moeIntermediateSize: moe.IntermediateSize,
             normTopKProb: moe.NormTopKProb,
             router: moe.GateRouterDevice,
+            routerQuantType: moe.GateRouterQt,
             gateProj: gateProj,
             upProj: upProj,
             downProj: downProj,
@@ -3790,7 +3808,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// <summary>Device-side MoE weights — router + routed-expert raw views + shared experts.</summary>
     internal struct DeviceMoe
     {
-        public nint GateRouterDevice;     // F32 [numExperts, hiddenSize]
+        public nint GateRouterDevice;     // [numExperts, hiddenSize]; type = GateRouterQt
+        public QuantizationType GateRouterQt;   // Q8_0 (#2239 default) or F32
         public int NumExperts;
         public int NumExpertsPerTok;
         public int IntermediateSize;

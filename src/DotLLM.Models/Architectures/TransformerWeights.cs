@@ -103,6 +103,11 @@ internal sealed class MoeLayerWeights
         }
     }
 
+    private MoeRouterNarrowing.Q8Router? _gateQ8;
+
+    /// <summary>#2239: Q8_0 host copy of <see cref="Gate"/> (0 when the F32 router is selected, the default); built once, read in place by <c>MoeSwiGluMlp.Route</c>.</summary>
+    internal nint GateQ8(int numExperts, int hidden) => MoeRouterNarrowing.GetQ8(Gate, numExperts, hidden, ref _gateQ8);
+
     /// <summary>Points <see cref="Gate"/> at F32 mmap memory instead of the managed array (which should then be empty).</summary>
     internal void SetGateView(nint ptr, int length) { _gateView = ptr; _gateViewLength = length; }
 

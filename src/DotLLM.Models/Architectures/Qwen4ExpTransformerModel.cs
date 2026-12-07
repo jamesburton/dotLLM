@@ -958,7 +958,8 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
             int uniqueCount = MoeSwiGluMlp.Route(
                 x.AsSpan(0, T * H), moe.Gate, assignExpert, assignWeight, cursors, bucketTokens, bucketSlots, unique,
                 ne, k, H, T, moe.NormTopKProb,
-                loraAdapter: layer >= 0 ? _lora.Adapter : null, loraLayer: layer, routerLora: true);   // #2252: the router delta joins the logits before softmax / top-k
+                loraAdapter: layer >= 0 ? _lora.Adapter : null, loraLayer: layer, routerLora: true,   // #2252: the router delta joins the logits before softmax / top-k
+                gateWeightsQ8: moe.GateQ8(ne, H));   // #2239: Q8_0 router only when DOTLLM_MOE_ROUTER=q8_0 (default F32)
             RoutingTrace?.Invoke(layer, T, k, assignExpert.AsSpan(0, total));
 
             long gateRow = Dequantize.RowByteSize((long)inter * H, moe.GateExpsRawQt);
