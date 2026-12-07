@@ -209,10 +209,11 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
         int maxPos = kvCacheTarget.MaxLength;
         // #2290: externalDrafts (a constraint-forced run, or a suffix-automaton continuation) replace the head's draft. They are verified exactly like
         // head drafts, in the same forward, so the head still absorbs every verify row and the round's accept/rollback is unchanged.
+        // The drafter's width cap applies to them too: the verify still absorbs its rows into the MTP state, whose capture buffer (CUDA qwen4exp) or block
+        // (DFlash / DSpark) is sized for that width.
         bool external = !externalDrafts.IsEmpty;
-        int k = external
-            ? Math.Min(externalDrafts.Length, maxPos - position - 1)
-            : Math.Min(Math.Min(numCandidates, ApplyDraftCap ? targetModel.MtpMaxDraftTokens : int.MaxValue), maxPos - position - 1);   // a block drafter has no draft past its width
+        int draftCap = ApplyDraftCap ? targetModel.MtpMaxDraftTokens : int.MaxValue;
+        int k = Math.Min(Math.Min(external ? externalDrafts.Length : numCandidates, draftCap), maxPos - position - 1);   // a block drafter has no draft past its width
         if (k < 0 || (k == 0 && !(allowZeroDraft && numCandidates == 0)))
             return default;
 

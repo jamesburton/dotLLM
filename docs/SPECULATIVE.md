@@ -2015,11 +2015,12 @@ host grows its recurrent-snapshot scratch by about 113 MiB per extra verify row,
 `DOTLLM_MTP_TRACE=1` also prints `[spec-src]` counters (rounds, drafted, accepted per source).
 
 **Where it runs.** In `DotLLM.Engine`, so CPU, Vulkan and CUDA hosts all get it through the existing interfaces:
-- with an MTP head: `MtpSpeculativeDecoder.DraftAndVerify(..., externalDrafts)` replaces the head's draft steps by the chosen tokens; the verify forward still absorbs every row into the head, so
+- with an MTP head: `MtpSpeculativeDecoder.DraftAndVerify(..., externalDrafts)` replaces the head's draft steps by the chosen tokens (capped at the drafter's width, `IModel.MtpMaxDraftTokens`, like the head's own); the verify forward still absorbs every row into the head, so
   the head stays in sync. Works for greedy and sampled requests: the draft is a point mass, so the existing exact token-level rule (accept with probability `p(draft)`, resample the residual)
   is distribution-correct for it, forced tokens included (`p = 1` after the mask).
-- without an MTP round (CPU qwen4exp, and any MTP-less model): `SpeculativeDecoder.PlannedAndVerify`, greedy requests only (same gate as prompt lookup). It supersedes the n-gram
-  prompt-lookup index when both are configured. Under a LoRA adapter this needs `IModel.SupportsSpeculativeVerifyWithAdapter` (CPU qwen4exp: yes; Vulkan and CUDA qwen4exp: no, so the source is refused with a logged reason, never verified against the base weights: #2291).
+- without an MTP round (CPU qwen4exp, and any MTP-less model): `SpeculativeDecoder.PlannedAndVerify`, greedy requests only (same gate as prompt lookup). The suffix source supersedes the n-gram
+  prompt-lookup index when both are configured; a forced-only configuration keeps the index for the rounds with no forced run. `dotllm serve` keeps a model with either
+  source on the serial `TextGenerator` path (no continuous-batching scheduler), as it does for prompt lookup. Under a LoRA adapter this needs `IModel.SupportsSpeculativeVerifyWithAdapter` (CPU qwen4exp: yes; Vulkan and CUDA qwen4exp: no, so the source is refused with a logged reason, never verified against the base weights: #2291).
   MTP rounds under an adapter stay off on qwen4exp for the same reason (#2291), so on those hosts the adapter case is covered once #2291 lands.
 
 Rounds drafted by these sources stay out of the MTP adaptive gate's cost model and K statistics (they say nothing about the head).

@@ -298,6 +298,61 @@ public sealed class HybridDraftingTests : IDisposable
         Assert.True(gen.LastDraftPlanner!.SuffixRounds > 0, "suffix drafting did not engage under the adapter");
     }
 
+    // ── end to end at T > 0: the sampled MTP verify accepts an external (point-mass) draft with probability p(draft) ────────────────
+    // With position-seeded Gumbel sampling every emitted token is a pure function of (logits, seed, index), so speculative text must equal plain
+    // sampled text token for token: a draft that is accepted when the row's own sample differs would show up as a different token.
+
+    private static InferenceOptions Sampled(int max, int seed, ResponseFormat? format = null, float temperature = 0.8f)
+        => new() { Temperature = temperature, RepetitionPenalty = 1f, MaxTokens = max, Seed = seed, GumbelSampling = true, ResponseFormat = format };
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MtpLoop_Sampled_SuffixDrafts_EqualPlainSampledText(bool streaming)
+    {
+        int[] seed = MtpLongContextHarness.Prompt(14, 12);
+        string prompt = Csv([.. seed, .. seed, .. seed]);
+        int rounds = 0, drafted = 0, accepted = 0;
+        for (int s = 1; s <= 6; s++)
+        {
+            var options = Sampled(60, s, temperature: 0.2f);   // the synthetic model's rows are flat: a low temperature lets some copied drafts hold
+            var (o1, m1, kv1) = LoadMtp($"ts{s}a"); using var _1 = o1;
+            var (o2, m2, kv2) = LoadMtp($"ts{s}b"); using var _2 = o2;
+            var plain = (await Run(new TextGenerator(m1, new TokenIdsTokenizer(12), kv1, mtpEnabled: false), prompt, options, streaming)).Ids;
+            var (spec, gen) = await Run(new TextGenerator(m2, new TokenIdsTokenizer(12), kv2, mtpEnabled: true, speculativeCandidates: 3,
+                hybridDrafts: new HybridDraftOptions(Forced: false, Suffix: true, MinSuffixMatch: 3)), prompt, options, streaming);
+            var planner = gen.LastDraftPlanner!;
+            _out.WriteLine($"seed {s}: plain=[{string.Join(",", plain)}] {planner.Describe()}");
+            Assert.Equal(plain, spec);
+            rounds += planner.SuffixRounds; drafted += planner.SuffixDrafted; accepted += planner.SuffixAccepted;
+        }
+        // The sampled path is only reached through the MTP loop (the no-MTP verify loop is greedy-only), so suffix rounds prove it ran.
+        Assert.True(rounds > 0, "the suffix source never drafted at T > 0");
+        Assert.True(accepted > 0, "no suffix draft was accepted at T > 0");
+        Assert.True(accepted < drafted, "no suffix draft was rejected at T > 0: the residual draw went unexercised");
+    }
+
+    [Fact]
+    public async Task MtpLoop_Sampled_ForcedRuns_EqualPlainSampledText()
+    {
+        const string pattern = "(abc[def]){6}";
+        string prompt = Csv(MtpLongContextHarness.Prompt(16, 12));
+        for (int s = 1; s <= 3; s++)
+        {
+            var options = Sampled(40, s, new ResponseFormat.Regex { Pattern = pattern });
+            var (o1, m1, kv1) = LoadMtp($"tf{s}a"); using var _1 = o1;
+            var (o2, m2, kv2) = LoadMtp($"tf{s}b"); using var _2 = o2;
+            var plain = (await Run(new TextGenerator(m1, new LetterTokenizer(12), kv1, mtpEnabled: false), prompt, options, false)).Ids;
+            var (forced, gen) = await Run(new TextGenerator(m2, new LetterTokenizer(12), kv2, mtpEnabled: true, speculativeCandidates: 3,
+                hybridDrafts: new HybridDraftOptions(Forced: true, Suffix: false)), prompt, options, false);
+            var planner = gen.LastDraftPlanner!;
+            _out.WriteLine($"seed {s}: {planner.Describe()}");
+            Assert.Equal(plain, forced);
+            Assert.True(planner.ForcedRounds > 0, "no round drafted a forced run at T > 0");
+            Assert.Equal(planner.ForcedDrafted, planner.ForcedAccepted);   // p(forced) = 1 after the mask
+        }
+    }
+
     // ── end to end: no-MTP verify loop on the CPU qwen4exp fixture (also under an adapter) ─────────────────────
 
     private LoadedSpecModel LoadQwen4Exp(string tag) => AdapterSpeculationCases.CpuQwen4Exp.Load(_dir, tag);
@@ -327,6 +382,25 @@ public sealed class HybridDraftingTests : IDisposable
         Assert.Equal(plain, hybrid);
         Assert.True(planner.SuffixRounds > 0, "the suffix source never drafted");
         if (withAdapter) Assert.True(planner.SuffixAccepted > 0, "no suffix draft was accepted");   // the adapter makes this fixture repeat itself; the base model's output only has bigram repeats
+    }
+
+    [Fact]
+    public async Task Qwen4Exp_Cpu_ForcedOnly_KeepsPromptLookup_ForRoundsWithNoForcedRun()
+    {
+        // A forced-only planner has nothing to propose without a constraint: prompt lookup, also configured, must still draft those rounds.
+        using var a = LoadQwen4Exp("pl1");
+        using var b = LoadQwen4Exp("pl2");
+        string prompt = Csv(SpecCase.LookupPrompt(a.Config.VocabSize));
+        var options = Greedy(48);
+        var lookup = new PromptLookupOptions(DraftTokens: 4, MaxNgram: 3, MinNgram: 1);
+
+        var plain = (await Run(Q4Gen(a, null), prompt, options, false)).Ids;
+        var gen = new TextGenerator(b.Model, new TokenIdsTokenizer(b.Config.VocabSize), (cfg, size) => b.NewKv(size), mtpEnabled: false,
+            promptLookup: lookup, hybridDrafts: new HybridDraftOptions(Forced: true, Suffix: false));
+        var response = gen.Generate(prompt, options);
+        Assert.Equal(plain, response.GeneratedTokenIds);
+        Assert.Equal(0, gen.LastDraftPlanner!.ForcedRounds);
+        Assert.True(response.Timings.SpeculativeDraftTokens > 0, "prompt lookup drafted nothing: the forced-only planner displaced it");
     }
 
     [Theory]

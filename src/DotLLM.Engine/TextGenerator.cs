@@ -786,10 +786,11 @@ public sealed partial class TextGenerator
                 var specDecoder = new SpeculativeDecoder(
                     greedy: true, seed: options.Seed);
                 Core.Attention.IKvCache? draftKvCache = useDraftSpec ? AllocateDraftKvCache(cacheSize) : null;
-                // #2290: with the forced / suffix sources on they replace the n-gram index as the lookup draft source.
+                // #2290: the suffix automaton supersedes the n-gram index; a forced-only planner keeps the index for the rounds it has no forced run for.
                 HybridDraftPlanner? planner = useLookupSpec ? CreateHybridPlanner(promptIds, generatedIds) : null;
-                PromptLookupDrafter? lookup = useLookupSpec && planner is null ? CreatePromptLookupDrafter(promptIds, generatedIds, cacheSize) : null;
-                int specK = Math.Min(planner is not null ? HybridWindow : lookup is null ? _speculativeCandidates : _promptLookup!.DraftTokens, _model.MaxAllRowLogitsLength - 1);
+                PromptLookupDrafter? lookup = useLookupSpec && _promptLookup is not null && planner?.Options.Suffix != true
+                    ? CreatePromptLookupDrafter(promptIds, generatedIds, cacheSize) : null;
+                int specK = Math.Min(planner is null && lookup is null ? _speculativeCandidates : LookupWindow(planner, lookup), _model.MaxAllRowLogitsLength - 1);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(specK + 1);
                 int[] plannedBuffer = planner is null ? [] : ArrayPool<int>.Shared.Rent(specK + 1);
                 try
@@ -811,12 +812,12 @@ public sealed partial class TextGenerator
 
                         int planN = 0; DraftSource planSrc = DraftSource.None;
                         if (planner is not null)
-                            planN = planner.Plan(constraint, k, plannedBuffer, out planSrc);
+                            planN = planner.Plan(constraint, Math.Min(k, HybridWindow), plannedBuffer, out planSrc);
 
-                        var result = planner is not null
+                        var result = planner is not null && (planN > 0 || lookup is null)
                             ? specDecoder.PlannedAndVerify(_model, kvCache, plannedBuffer.AsSpan(0, planN), generatedIds[^1], constraint, pos, vocabSize, specBuffer, adapter)
                             : lookup is not null
-                            ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, k, specBuffer, adapter)
+                            ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, Math.Min(k, _promptLookup!.DraftTokens), specBuffer, adapter)
                             : specDecoder.DraftAndVerify(
                                 _model, _draftModel!, kvCache, draftKvCache!,
                                 pipeline, generatedIds, constraint,
@@ -824,7 +825,7 @@ public sealed partial class TextGenerator
 
                         if (result.AcceptedCount == 0) break;
 
-                        if (planner is not null)
+                        if (planner is not null && planSrc != DraftSource.None)   // a round with no forced / suffix draft says nothing about them (and must not trace)
                         {
                             planner.Record(planSrc, result.DraftedCount, Math.Max(result.AcceptedCount - 1, 0));
                             if (MtpAdaptiveGate.TraceEnabled && (planner.ForcedRounds + planner.SuffixRounds) % 16 == 0) Console.Error.WriteLine(planner.Describe());
@@ -1379,10 +1380,11 @@ public sealed partial class TextGenerator
                 var specDecoder = new SpeculativeDecoder(
                     greedy: true, seed: options.Seed);
                 Core.Attention.IKvCache? draftKvCache = useDraftSpec ? AllocateDraftKvCache(cacheSize) : null;
-                // #2290: with the forced / suffix sources on they replace the n-gram index as the lookup draft source.
+                // #2290: the suffix automaton supersedes the n-gram index; a forced-only planner keeps the index for the rounds it has no forced run for.
                 HybridDraftPlanner? planner = useLookupSpec ? CreateHybridPlanner(promptIds, generatedIds) : null;
-                PromptLookupDrafter? lookup = useLookupSpec && planner is null ? CreatePromptLookupDrafter(promptIds, generatedIds, cacheSize) : null;
-                int specK = Math.Min(planner is not null ? HybridWindow : lookup is null ? _speculativeCandidates : _promptLookup!.DraftTokens, _model.MaxAllRowLogitsLength - 1);
+                PromptLookupDrafter? lookup = useLookupSpec && _promptLookup is not null && planner?.Options.Suffix != true
+                    ? CreatePromptLookupDrafter(promptIds, generatedIds, cacheSize) : null;
+                int specK = Math.Min(planner is null && lookup is null ? _speculativeCandidates : LookupWindow(planner, lookup), _model.MaxAllRowLogitsLength - 1);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(specK + 1);
                 int[] plannedBuffer = planner is null ? [] : ArrayPool<int>.Shared.Rent(specK + 1);
                 try
@@ -1403,12 +1405,12 @@ public sealed partial class TextGenerator
 
                         int planN = 0; DraftSource planSrc = DraftSource.None;
                         if (planner is not null)
-                            planN = planner.Plan(constraint, kk, plannedBuffer, out planSrc);
+                            planN = planner.Plan(constraint, Math.Min(kk, HybridWindow), plannedBuffer, out planSrc);
 
-                        var result = planner is not null
+                        var result = planner is not null && (planN > 0 || lookup is null)
                             ? specDecoder.PlannedAndVerify(_model, kvCache, plannedBuffer.AsSpan(0, planN), generatedIds[^1], constraint, pos, vocabSize, specBuffer, adapter)
                             : lookup is not null
-                            ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, kk, specBuffer, adapter)
+                            ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, Math.Min(kk, _promptLookup!.DraftTokens), specBuffer, adapter)
                             : specDecoder.DraftAndVerify(
                                 _model, _draftModel!, kvCache, draftKvCache!,
                                 pipeline, generatedIds, constraint,
@@ -1416,7 +1418,7 @@ public sealed partial class TextGenerator
 
                         if (result.AcceptedCount == 0) break;
 
-                        if (planner is not null)
+                        if (planner is not null && planSrc != DraftSource.None)   // a round with no forced / suffix draft says nothing about them (and must not trace)
                         {
                             planner.Record(planSrc, result.DraftedCount, Math.Max(result.AcceptedCount - 1, 0));
                             if (MtpAdaptiveGate.TraceEnabled && (planner.ForcedRounds + planner.SuffixRounds) % 16 == 0) Console.Error.WriteLine(planner.Describe());
@@ -2089,13 +2091,17 @@ public sealed partial class TextGenerator
         if ((_promptLookup is null && _hybridDrafts is null) || useDraftSpec || useMtp || captureLogprobs || !IsEffectivelyGreedy(options)
             || SpeculationBlocked(_hybridDrafts is null ? "prompt lookup" : "forced/suffix drafting", kvCache, adapter))
             return false;
-        _model.TrySetAllRowLogitsLimit((_hybridDrafts is null ? _promptLookup!.DraftTokens : HybridWindow) + 1);
+        _model.TrySetAllRowLogitsLimit(Math.Max(HybridWindow, _promptLookup?.DraftTokens ?? 0) + 1);
         return _model.MaxAllRowLogitsLength > 1;
     }
 
     /// <summary>Most drafts per round the forced / suffix sources propose: the configured window, else the MTP depth K.</summary>
     private int HybridWindow
         => _hybridDrafts is null ? 0 : Math.Clamp(_hybridDrafts.WindowTokens > 0 ? _hybridDrafts.WindowTokens : Math.Max(_mtpCandidates, 1), 1, HybridDraftOptions.MaxWindow);
+
+    /// <summary>Most drafts per round of the greedy verify loop when the forced / suffix planner and / or the n-gram index draft for it (issue #2290).</summary>
+    private int LookupWindow(HybridDraftPlanner? planner, PromptLookupDrafter? lookup)
+        => Math.Max(planner is null ? 0 : HybridWindow, lookup is null ? 0 : _promptLookup!.DraftTokens);
 
     /// <summary>Builds the request's forced / suffix draft planner (issue #2290), or null when neither source is on.</summary>
     private HybridDraftPlanner? CreateHybridPlanner(int[] promptIds, List<int> generatedIds)

@@ -29,19 +29,19 @@ public sealed record HybridDraftOptions(
     int MinForcedRun = HybridDraftOptions.DefaultMinForcedRun,
     int WindowTokens = 0)
 {
-    /// <summary>Env switch: <c>DOTLLM_SPEC_FORCED=1</c> turns grammar-forced drafting on.</summary>
+    /// <summary>Env switch: <c>DOTLLM_SPEC_FORCED=1</c> turns grammar-forced speculative drafting on (#2290): a run of tokens the response-format constraint allows exactly one of is drafted without a model call. Off by default.</summary>
     public const string ForcedEnvVar = "DOTLLM_SPEC_FORCED";
 
-    /// <summary>Env switch: <c>DOTLLM_SPEC_SAM=1</c> turns suffix-automaton drafting on.</summary>
+    /// <summary>Env switch: <c>DOTLLM_SPEC_SAM=1</c> turns suffix-automaton speculative drafting on (#2290): the continuation of an earlier occurrence of the recent prompt + output suffix is drafted. Off by default.</summary>
     public const string SuffixEnvVar = "DOTLLM_SPEC_SAM";
 
-    /// <summary>Env: shortest suffix match that may replace the MTP head's draft.</summary>
+    /// <summary>Env: shortest suffix match (tokens) before a suffix-automaton draft replaces the MTP head's (default 8; DOTLLM_SPEC_SAM, #2290).</summary>
     public const string MinMatchEnvVar = "DOTLLM_SPEC_SAM_MIN_MATCH";
 
-    /// <summary>Env: shortest forced run proposed.</summary>
+    /// <summary>Env: shortest run of constraint-forced tokens drafted (default 2; DOTLLM_SPEC_FORCED, #2290).</summary>
     public const string MinForcedEnvVar = "DOTLLM_SPEC_FORCED_MIN_RUN";
 
-    /// <summary>Env: most drafts per round from these sources.</summary>
+    /// <summary>Env: most drafts per round from the forced / suffix-automaton sources (default = MTP depth K, max 15; #2290). Above K a Vulkan / CUDA hybrid host grows its recurrent-snapshot scratch.</summary>
     public const string WindowEnvVar = "DOTLLM_SPEC_DRAFT_WINDOW";
 
     /// <summary>Default mix threshold: a match this long copies text far more reliably than the head predicts it.</summary>
