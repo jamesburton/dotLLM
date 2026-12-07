@@ -415,6 +415,7 @@ public sealed class VulkanQwen4ExpParityTests
     [InlineData(4, 96)]
     public void PipelinedHalfLayerSplits_AreBitIdenticalToSubmitAndWait(int variant, int T)
     {
+        using var hostPle = new PleHostScope();   // #2239: this test pins the host n-gram branch (the device branch is gated by its own tests)
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         int priorDepth = VulkanQwen4ExpTransformerModel.PipelinedSplitDepth, priorSplit = VulkanQwen4ExpTransformerModel.SplitAbove;
         bool priorDefer = VulkanQwen4ExpTransformerModel.PleDeferGather;

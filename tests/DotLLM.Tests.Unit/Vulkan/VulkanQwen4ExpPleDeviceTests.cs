@@ -6,6 +6,14 @@ using Xunit.Abstractions;
 
 namespace DotLLM.Tests.Unit.Vulkan;
 
+/// <summary>Pins the HOST n-gram branch for a test that is about something else (host prefetch, host deferred gather, a LoRA site's cross-device number).</summary>
+internal sealed class PleHostScope : IDisposable
+{
+    private readonly bool _prior = VulkanQwen4ExpTransformerModel.PleDevice;
+    public PleHostScope() => VulkanQwen4ExpTransformerModel.PleDevice = false;
+    public void Dispose() => VulkanQwen4ExpTransformerModel.PleDevice = _prior;
+}
+
 /// <summary>
 /// The whole qwen4exp n-gram (PLE) branch on the device (#2239): hash, table gather + dequant in registers, both projections, norms + gate, dilated conv and the
 /// residual add, all inside the forward's command buffer. Not bit-identical to the host branch (reduction order, <c>exp</c>, F16 conv-input storage), so the unit

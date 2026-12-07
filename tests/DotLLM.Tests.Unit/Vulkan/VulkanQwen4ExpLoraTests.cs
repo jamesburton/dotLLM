@@ -298,6 +298,7 @@ public sealed class VulkanQwen4ExpLoraTests : IDisposable
     [MemberData(nameof(NewKindData))]
     public void NewSite_MatchesTheCpuModel(string kind)
     {
+        using var hostPle = new PleHostScope();   // #2239: this test pins the host n-gram branch (the device branch is gated by its own tests)
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         var kit = Kit();
         using var rig = Rig(spvDir);
