@@ -55,7 +55,7 @@ public sealed class VulkanQwen4ExpPleDeviceTests
     private static double Worst(float[] input, float[] dev, float[] host, int rows, int width, int k, out double hostMag)
     {
         // K = the longest reduction (projection input width / group width): F32 reorder error grows ~ sqrt(K) eps; the F16 conv-input rounding is a flat 2^-10.
-        double rel = 6 * Math.Sqrt(k) * Math.Pow(2, -24) + 4 * (VulkanQwen4ExpTransformerModel.PleConvStorage == PleConvFormat.F16 ? Math.Pow(2, -11) : Math.Pow(2, -9));   // F32 reorder ~ sqrt(K) eps; F16 conv input: 4 taps x one half-ulp (2^-11)
+        double rel = 6 * Math.Sqrt(k) * Math.Pow(2, -24) + 4 * (VulkanQwen4ExpTransformerModel.PleConvStorage switch { PleConvFormat.F32 => 0.0, PleConvFormat.F16 => Math.Pow(2, -11), _ => Math.Pow(2, -9) });   // F32 conv input (the default): reorder only; measured worst 5e-5 of the old 2^-9 budget   // F32 reorder ~ sqrt(K) eps; F16 conv input: 4 taps x one half-ulp (2^-11)
         double worst = 0; hostMag = 0;
         for (int t = 0; t < rows; t++)
         {

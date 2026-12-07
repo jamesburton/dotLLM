@@ -1078,6 +1078,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_PQ2_SMALLN_MAX` | Largest token count routed to the W2A8 GEMM tier (DOTLLM_PQ2_SMALLN_MAX, default unbounded since #1386; 1 restores the float tier for every n>=2). | `MatMul.PQ2S.cs` |
 | `DOTLLM_PQ2_W2A8` | True when the planar PQ2_0 kernels are enabled: on by default with AVX2 (#1620), off with DOTLLM_PQ2_PLANAR=0, and off when DOTLLM_PQ2_W2A8=0 asks for the unquantized-activation float tier (planar also quantizes activations, so... | `MatMul.PQ2Planar.cs`, `MatMul.PQ2S.cs` |
 | `DOTLLM_Q4E_DIAG_F32ACT` | Diagnostic (#873): when true every quantized expert GEMM dequantizes the weights to F32 and dots them with the UNQUANTIZED F32 activations (no Q8_K/Q8_0 activation quantization) - the "F32-decoded control" that separates activa... | `MoeSwiGluMlp.cs` |
+| `DOTLLM_QSA_GROUPED_GATHER` | Whether AttendKeys uses the KV-head-grouped loop (default; DOTLLM_QSA_GROUPED_GATHER=0 keeps the per-head loop, for A/B). | `Qwen4ExpQsa.cs` |
 | `DOTLLM_TERN_F32ACT` | True when DOTLLM_TERN_F32ACT=1: dense/expert ternary projections run the F32-activation scalar reference kernel (oracle mode). | `TernB64F16.cs` |
 
 #### Cuda
@@ -1127,7 +1128,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_CUDA_Q8_RB_GEMV` | Env switch: DOTLLM_CUDA_Q8_RB_GEMV=0 disables this kernel. | `CudaQ8_0RbGemv.cs` |
 | `DOTLLM_CUDA_Q8_RB_MULTI_SPECIALIZED` | Env switch (issue #492): DOTLLM_CUDA_Q8_RB_MULTI_SPECIALIZED=0 keeps LaunchMulti on the generic _rb_multi kernel, so the specialised entry points can be A/B'd against the exact code that shipped with #486. | `CudaQ8_0RbGemv.cs` |
 | `DOTLLM_CUDA_Q8_STAGED_GEMV` | when DOTLLM_CUDA_Q8_STAGED_GEMV=0 disables the staged kernel. | `CudaQ8_0StagedGemv.cs` |
-| `DOTLLM_CUDA_QSA_GQA` | Qwen4Exp CUDA (#2239): `0` keeps the per-head QSA gather for decode / MTP-verify rows; default uses the GQA-grouped gather (each K/V row read once per KV head) on F16 K/V, head_dim 256, 2..8 query heads per KV head, 1..15 rows. | `CudaQwen3MoeHybridTransformerModel.Qwen4Exp.cs` |
+| `DOTLLM_CUDA_QSA_GQA` | Whether the GQA-grouped QSA gather (#2239) serves decode / verify rows (1..15) on F16 K/V. DOTLLM_CUDA_QSA_GQA=0 keeps the per-head gather; unset or 1 uses the grouped one where its shape gate passes. Q4QsaGqaOverride wins for... | `CudaQwen3MoeHybridTransformerModel.Qwen4Exp.cs` |
 | `DOTLLM_CUDA_RESIDUAL_SCALE` | Power of two the F16 residual stream is carried at on architectures whose residual nears the F16 range (Flint, #1191): default 1/8 (DOTLLM_CUDA_RESIDUAL_SCALE; 1 disables it for A/B). Exact: every residual read is an RMSNorm. | `CudaTransformerModel.cs` |
 | `DOTLLM_CUDA_SMALL_S_MAX` | Environment variable overriding DefaultMaxColumns; 0 disables the path. | `CudaSmallSGemvDispatch.cs` |
 | `DOTLLM_CUDA_SPLIT_MIN_KV` | Minimum KV rows per split before further splitting stops paying for its own grid.sync + combine overhead. Override via DOTLLM_CUDA_SPLIT_MIN_KV. Issue #219 fix (was 128): at 128, this term was the BINDING clamp in ComputeAttent... | `CudaKernels.cs` |
@@ -1189,7 +1190,6 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_MTP_TRACE_ROUNDS` | Trace switch: DOTLLM_MTP_TRACE_ROUNDS=1 prints one line per MTP round (K, tokens emitted, draft / verify / round ms, cost-model state) to stderr (#2239). | `MtpAdaptiveGate.cs` |
 | `DOTLLM_PPL_LOGITS_DUMP` | Debug aid (#862): DOTLLM_PPL_LOGITS_DUMP= appends every window's raw float32 logits (all rows, [context][vocab], row i predicts token i+1) so a cross-engine KL can be computed offline over the FULL vocabulary (not a top-k trunc... | `PerplexityEvaluator.cs` |
 | `DOTLLM_PPL_NLL_DUMP` | Debug aid (#737): DOTLLM_PPL_NLL_DUMP= writes one "window pos token nll" line per scored token, for per-token diffing against llama.cpp's --kl-divergence-base log-probs. | `PerplexityEvaluator.cs` |
-| `DOTLLM_QSA_GROUPED_GATHER` | Qwen4Exp CPU (#2239): `0` keeps the per-head QSA gather loop; default loops KV head -> key -> query head (bit-identical, K/V rows read once per KV head). | `Qwen4ExpQsa.cs` |
 
 #### Models
 
@@ -1260,6 +1260,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_TIER_DEBUG` | (not described in source) | `VulkanExpertTier.cs` |
 | `DOTLLM_VISION_ACT` | DOTLLM_VISION_ACT=f16\|bf16\|f32: ViT activation storage format (default f16 since #2075; bf16 = the previous default; f32 = measurement arm). | `VulkanInkling2VisionEncoder.cs`, `VulkanQwenVlVisionEncoder.cs` |
 | `DOTLLM_VISION_ROPE_F32` | DOTLLM_VISION_ROPE_F32=1: measurement arm, RoPE cos/sin table in F32 instead of F16 (the F16 table is not part of the BF16 gap, docs/INKLING2.md 12c). | `VulkanInkling2VisionEncoder.cs` |
+| `DOTLLM_VK_ATTN_PROJ_OVERLAP` | #2239 P9: DOTLLM_VK_ATTN_PROJ_OVERLAP=0 at startup (or the property at run time, for in-process A/B) issues K / V / indexer projections after the q projection's barrier again. | `VulkanQwen3MoeHybridTransformerModel.cs` |
 | `DOTLLM_VK_BATCH_FUSE` | Opt-out for the fused batched forward (DOTLLM_VK_BATCH_FUSE=0): falls back to the serial per-sequence loop, which is the bit-identity oracle. | `VulkanQwen3HybridDenseTransformerModel.cs` |
 | `DOTLLM_VK_BATCH_FUSE_GDN` | Opt-out for stacking the GDN projections (DOTLLM_VK_BATCH_FUSE_GDN=0); the stacked FFN stays on. | `VulkanQwen3HybridDenseTransformerModel.cs` |
 | `DOTLLM_VK_BATCH_FUSE_MIN_ROWS` | Smallest total row count worth stacking. Measured on Tev1-4B decode (one row per sequence, same-window interleaved, reference-checked): stacked vs the serial loop = 0.56x at 2 sequences, 0.79x at 3, 1.00x at 4, 1.18x at 5, 1.35... | `VulkanQwen3HybridDenseTransformerModel.cs` |
@@ -1304,7 +1305,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_VK_MLA_LEGACY` | (not described in source) | `VulkanWeights.cs` |
 | `DOTLLM_VK_MMQ_CM1` | DOTLLM_VK_MMQ_CM1=0 disables the int8-coopmat GEMMs (A/B against the F16 coopmat GEMMs). | `MatMulMmqCm1Kernel.cs` |
 | `DOTLLM_VK_MMQ_CM1_DENSE` | #1226: opt-in (DOTLLM_VK_MMQ_CM1_DENSE=1). Measured on the 8060S (Qwen3.8-27B pp512): 300 tok/s against 335-348 for the F16 coopmat GEMM, whose 128x128 tile already runs these shapes at 17-20 TFLOP/s; the MoE grouped form is wh... | `VulkanQwen3MoeHybridKernels.cs` |
-| `DOTLLM_VK_MOE_CM1_GATEUP` | #2239 V4 (A/B switch): Q4_K gate/up banks on the grouped MMQ path run the int8 cooperative-matrix GEMM instead of dp4a. Off by default; DOTLLM_VK_MOE_CM1_GATEUP=1 at startup or setting this per call. | `VulkanQwen3MoeHybridTransformerModel.cs` |
+| `DOTLLM_VK_MOE_CM1_GATEUP` | #2239 P8: Q4_K gate/up banks on the grouped MMQ path run the int8 cooperative-matrix GEMM instead of dp4a. Unset (DOTLLM_VK_MOE_CM1_GATEUP), this is ON for the qwen4exp host only (32/32 interleaved blocks favoured it there, pp5... | `VulkanQwen3MoeHybridTransformerModel.cs` |
 | `DOTLLM_VK_MOE_DECODE_FUSED` | One-line diagnostic that makes the chosen bank storage type observable (#371): the only place that knows whether the resident-quant overlay engaged or silently fell back to F32. | `VulkanQwen3MoeHybridKernels.cs`, `VulkanQwen3MoeHybridTransformerModel.cs`, `VulkanTransformerModel.cs` |
 | `DOTLLM_VK_MOE_DOWN_RESCALE` | A/B and test switch for the grouped MoE down-input rescale (#1171); DOTLLM_VK_MOE_DOWN_RESCALE=0 disables it. | `VulkanTransformerModel.cs` |
 | `DOTLLM_VK_MOE_FUSED_GLUE` | (not described in source) | `VulkanQwen3MoeHybridKernels.cs` |

@@ -729,6 +729,19 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
     }
 
     /// <summary>
+    /// Strict parse of <c>DOTLLM_VK_MOE_CM1_GATEUP</c> (#2239 P8): <c>0</c> or <c>1</c> is an explicit value that applies to every host; unset is the default (on, qwen4exp only);
+    /// anything else warns on stderr and falls back to the default.
+    /// </summary>
+    internal static (bool On, bool Explicit) ParseCm1GateUp(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return (true, false);
+        string t = raw.Trim();
+        if (t is "0" or "1") return (t == "1", true);
+        Console.Error.WriteLine($"[vulkan] DOTLLM_VK_MOE_CM1_GATEUP='{raw}' is not 0 or 1; using the default (on for qwen4exp, off elsewhere).");
+        return (true, false);
+    }
+
+    /// <summary>
     /// Strict parse of <c>DOTLLM_VK_SHARED_CM1</c> (#2239 P4): <c>0</c>, <c>1</c> or <c>2</c> is an explicit mode that applies to every host; unset is the default (mode 2,
     /// qwen4exp only, the one host it was measured on); anything else warns on stderr and falls back to the default.
     /// </summary>
@@ -1089,7 +1102,8 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
             if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Iq4Xs))
                 kernels.MoeGroupedIq4XsMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Iq4Xs);
             kernels.SwiGluQuantizeRows = SwiGluQuantizeRowsKernel.TryCreate(device, spvDir);
-            if (kernels.MoeGroupedQ4KMmq is not null && VulkanQwen3MoeHybridTransformerModel.Cm1GateUp)   // #2239 V4: only when the (measured-neutral) A/B switch is on at load
+            if (kernels.MoeGroupedQ4KMmq is not null && VulkanQwen3MoeHybridTransformerModel.Cm1GateUp
+                && (VulkanQwen3MoeHybridTransformerModel.Cm1GateUpExplicit || architecture == Architecture.Qwen4Exp))   // #2239 P8: qwen4exp default-on; other hosts only on an explicit =1
             {
                 kernels.MoeGroupedQ4KCm1N32 = MatMulMmqCm1Kernel.TryCreate(device, spvDir, QuantizationType.Q4_K, grouped: true, rowTile: 32);
                 kernels.MoeGroupedQ4KCm1N64 = MatMulMmqCm1Kernel.TryCreate(device, spvDir, QuantizationType.Q4_K, grouped: true, rowTile: 64);
