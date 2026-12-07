@@ -850,3 +850,129 @@ extern "C" __global__ void __launch_bounds__(128) q4e_dense_window_attention(
         out[((size_t)tok * nH + h) * d + c] = acc / sum;
     }
 }
+
+// ───────────────────────────── n-gram (PLE) branch on the device (#2239) ─────────────────────────────
+// CPU references: Qwen4ExpPle.BuildRowIndices / PleRowCodec.Decode, Qwen4ExpPleBranch.ApplyProjectedBf16. The residual stays BF16 (widen, add in F32 registers,
+// round once); the gathered embedding and the key / value projections are F16 (the GEMMs read and write them directly), the dilated-conv input and its history F16.
+
+// One block per (head, token): derive the table row (wrapping int64 hash, EOS-reset window), decode one row of the table in place into emb (F16).
+// `win` = the carried hash window (ngram-1 = 2 ids, oldest first), `tok` = this chunk's ids. par = [m0 m1 m2 | offsets x numHeads | vocabs x numHeads] int64.
+// kind: 0 F32, 1 F16, 2 BF16, 3 IQ4_NL. table is read where it lives (device memory or a host-registered, device-mapped GGUF mapping).
+__device__ __constant__ int q4e_kv_iq4nl[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+
+extern "C" __global__ void __launch_bounds__(128) q4e_ple_gather(const int* __restrict__ win, const int* __restrict__ tok, const long long* __restrict__ par,
+    const unsigned char* __restrict__ table, __half* __restrict__ emb, int rowDim, int numHeads, int headsPerNgram, int eos, int kind, long long rowBytes)
+{
+    __shared__ long long sRow;
+    const int h = blockIdx.x, t = blockIdx.y;
+    if (threadIdx.x == 0)
+    {
+        long long c[3];
+        c[0] = tok[t];
+        bool cut = false;
+        for (int s = 1; s < 3; ++s)
+        {
+            const int src = t - s;
+            int v = src >= 0 ? tok[src] : win[2 + src];
+            cut = cut || (v == eos);
+            c[s] = cut ? eos : v;
+        }
+        const int n = (h < headsPerNgram) ? 2 : 3;
+        unsigned long long mixed = (unsigned long long)c[0] * (unsigned long long)par[0];
+        mixed ^= (unsigned long long)c[1] * (unsigned long long)par[1];
+        if (n == 3) mixed ^= (unsigned long long)c[2] * (unsigned long long)par[2];
+        const long long a = (long long)mixed, m = par[3 + numHeads + h];
+        long long r = a % m;
+        if (r != 0 && ((r ^ m) < 0)) r += m;
+        sRow = r + par[3 + h];
+    }
+    __syncthreads();
+    const unsigned char* row = table + (size_t)sRow * (size_t)rowBytes;
+    for (int e = threadIdx.x; e < rowDim; e += blockDim.x)
+    {
+        float v;
+        if (kind == 3)
+        {
+            const unsigned char* blk = row + (size_t)(e >> 5) * 18;
+            const int i = e & 31;
+            const float d = __half2float(*(const __half*)blk);
+            const unsigned q = blk[2 + (i & 15)];
+            v = d * (float)q4e_kv_iq4nl[i < 16 ? (q & 0xF) : (q >> 4)];
+        }
+        else if (kind == 1) v = __half2float(((const __half*)row)[e]);
+        else if (kind == 2) v = __bfloat162float(((const __nv_bfloat16*)row)[e]);
+        else v = ((const float*)row)[e];
+        emb[((size_t)t * numHeads + h) * rowDim + e] = __float2half_rn(v);
+    }
+}
+
+// Part A: one block per (stream, token). key / value F16 projections, residual RT. gate F32 [T, hc], normed F16 [T, hc*hidden]. gamma = [normKey | normQuery | normConv] F32.
+template <typename RT>
+__device__ void q4e_ple_a_impl(const __half* __restrict__ key, const RT* __restrict__ res, const __half* __restrict__ value, const float* __restrict__ gamma,
+    __half* __restrict__ normed, float* __restrict__ gateOut, int hc, int hidden, float eps)
+{
+    __shared__ float red[32];
+    const int s = blockIdx.x, t = blockIdx.y;
+    const size_t row = (size_t)hc * hidden, off = (size_t)t * row + (size_t)s * hidden, go = (size_t)s * hidden;
+    float sk = 0.0f, sq = 0.0f;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) { const float k = __half2float(key[off + i]), q = Q4eCvt<RT>::ld(res, off + i); sk += k * k; sq += q * q; }
+    const float rk = 1.0f / sqrtf(q4e_block_sum(sk, red) / (float)hidden + eps);
+    const float rq = 1.0f / sqrtf(q4e_block_sum(sq, red) / (float)hidden + eps);
+    float dp = 0.0f;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x)
+        dp += (__half2float(key[off + i]) * rk * gamma[go + i]) * (Q4eCvt<RT>::ld(res, off + i) * rq * gamma[row + go + i]);
+    const float g = q4e_block_sum(dp, red) / sqrtf((float)hidden);
+    const float m = sqrtf(fmaxf(fabsf(g), 1e-6f));
+    const float sg = g > 0.0f ? m : (g < 0.0f ? -m : 0.0f);
+    const float gate = 1.0f / (1.0f + expf(-sg));
+    if (threadIdx.x == 0) gateOut[(size_t)t * hc + s] = gate;
+    float sgq = 0.0f;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) { const float gv = gate * __half2float(value[(size_t)t * hidden + i]); sgq += gv * gv; }
+    const float rg = 1.0f / sqrtf(q4e_block_sum(sgq, red) / (float)hidden + eps);
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x)
+        normed[off + i] = __float2half_rn(gate * __half2float(value[(size_t)t * hidden + i]) * rg * gamma[2 * row + go + i]);
+}
+
+// Part B: dilated depthwise causal conv + SiLU over [hist ; normed], then res = rn((res + gate * value) + silu(conv)). One thread per (channel, token).
+template <typename RT>
+__device__ void q4e_ple_b_impl(RT* __restrict__ res, const __half* __restrict__ value, const float* __restrict__ gate, const __half* __restrict__ normed,
+    const __half* __restrict__ hist, const float* __restrict__ tap, int hc, int hidden, int kernelSize, int dilation, int histRows)
+{
+    const size_t row = (size_t)hc * hidden;
+    const int t = blockIdx.y;
+    const size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= row) return;
+    float acc = 0.0f;
+    for (int k = 0; k < kernelSize; ++k)
+    {
+        const int src = t + k * dilation;
+        const float x = src < histRows ? __half2float(hist[(size_t)src * row + c]) : __half2float(normed[(size_t)(src - histRows) * row + c]);
+        const float w = tap[(size_t)k * row + c];
+        acc = k == 0 ? x * w : fmaf(x, w, acc);
+    }
+    const float y = acc / (1.0f + expf(-acc));
+    const int si = (int)(c / (size_t)hidden);
+    const float gated = __half2float(value[(size_t)t * hidden + (c - (size_t)si * hidden)]) * gate[(size_t)t * hc + si];
+    const size_t ro = (size_t)t * row + c;
+    float r = Q4eCvt<RT>::ld(res, ro);
+    r = r + gated;
+    r = r + y;
+    Q4eCvt<RT>::st(res, ro, r);
+}
+
+#define Q4E_PLE_KERNELS(SUF, RT) \
+extern "C" __global__ void __launch_bounds__(256) q4e_ple_a_##SUF(const __half* key, const RT* res, const __half* value, const float* gamma, __half* normed, float* gateOut, int hc, int hidden, float eps) { q4e_ple_a_impl<RT>(key, res, value, gamma, normed, gateOut, hc, hidden, eps); } \
+extern "C" __global__ void __launch_bounds__(256) q4e_ple_b_##SUF(RT* res, const __half* value, const float* gate, const __half* normed, const __half* hist, const float* tap, int hc, int hidden, int kernelSize, int dilation, int histRows) { q4e_ple_b_impl<RT>(res, value, gate, normed, hist, tap, hc, hidden, kernelSize, dilation, histRows); }
+
+Q4E_PLE_KERNELS(f32, float)
+Q4E_PLE_KERNELS(bf16, __nv_bfloat16)
+
+// dst[j] = [src ; normed] row (shift + j), j in [0, histRows): the conv-history advance (shift = rows of the chunk). src and dst are different buffers. grid = (ceil(row / 256), histRows).
+extern "C" __global__ void __launch_bounds__(256) q4e_ple_hist(const __half* __restrict__ src, const __half* __restrict__ normed, __half* __restrict__ dst, int row, int histRows, int shift)
+{
+    const int j = blockIdx.y;
+    const size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= (size_t)row) return;
+    const int s = shift + j;
+    dst[(size_t)j * row + c] = s < histRows ? src[(size_t)s * row + c] : normed[(size_t)(s - histRows) * row + c];
+}
