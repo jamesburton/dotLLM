@@ -866,6 +866,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         {
             state.PleOnDevice ??= PleDevice && PleOnGpu && T <= _pleGpu.MaxRows;
             pleDevice = state.PleOnDevice.Value;
+            if (pleDevice && state.PleDev is { } pds0 && state.Length == 0) pds0.Fmt = PleConvStorage;   // the history is stored in this format for the whole sequence
             if (pleDevice && T > _pleGpu.MaxRows)
                 throw new InvalidOperationException($"PLE on the device handles {_pleGpu.MaxRows} rows per forward, got {T}: split the call.");
         }
@@ -1270,6 +1271,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         EnsureScratch(T);
         if (resized) { _pleDev.InvalidateDescriptorCache(); }
         state.PleOnDevice = true;
+        if (state.PleDev is { } hp) hp.Fmt = PleConvStorage;
         state.Ple!.InvalidateRows();
         _device.Upload(residual, _res);
         var submit = _core.Q4Submit;
@@ -1293,7 +1295,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         state.Ple!.RestoreRow(row);
         using var ctx = _device.CreateSubmitContext();
         ctx.Begin();
-        _pleDev!.RecordHistory(ctx.CommandBuffer, state.PleDev!.Other, state.PleDev.Live, row + 1);
+        _pleDev!.RecordHistory(ctx.CommandBuffer, state.PleDev!.Other, state.PleDev.Live, row + 1, state.PleDev.Fmt);
         ctx.SubmitAndWait();
     }
 
@@ -1305,6 +1307,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     /// <summary>Diagnostic (#2239): packed table bytes copied host-to-device for the device n-gram branch (the only PLE bounce; <c>1152</c> per token on Qwen4-35B-A3B).</summary>
     internal long PleDeviceRowBytes { get; private set; }
+
+    /// <summary>#2239: storage format of the device PLE conv input / history for new sequences (F16 default; <c>DOTLLM_VK_Q4E_PLE_CONV=bf16|q8</c>).</summary>
+    public static PleConvFormat PleConvStorage { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_CONV")?.ToLowerInvariant() switch { "bf16" => PleConvFormat.Bf16, "q8" => PleConvFormat.Q8, _ => PleConvFormat.F16 };
 
     /// <summary>Whether the n-gram table is resident on the device (the table was uploaded at load: <see cref="PleDevice"/> was on, and the table type and size are supported).</summary>
     internal bool PleDeviceResident => _pleDev is not null;

@@ -2,7 +2,8 @@
 // qwen4exp PLE residual-dependent step, part A (#2239): one workgroup per (token, stream).
 //   keyN = groupRms(key) * normKey; qN = groupRms(residual) * normQuery; g = dot(keyN, qN) / sqrt(hidden)
 //   gate = sigmoid(sign(g) * sqrt(max(|g|, 1e-6))); gated = gate * value (value shared by every stream); normed = groupRms(gated) * normConv
-// `normed` (the dilated-conv input) is stored F16 (two per uint); `gate` is kept so part B can rebuild gated = gate * value without a stored copy.
+// `normed` (the dilated-conv input) is stored in `fmt`: 0 = F16 pairs, 1 = BF16 pairs, 2 = int8 with one F32 scale per (token, stream) group (4 per uint; the scales live in the
+// same blob at uint offset scaleBase). `gate` is kept so part B can rebuild gated = gate * value without a stored copy.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -10,7 +11,7 @@ layout(set = 0, binding = 0, std430) readonly  buffer BufKey   { float key[];   
 layout(set = 0, binding = 1, std430) readonly  buffer BufRes   { float res[];   };   // [T, hc*hidden] residual (query source)
 layout(set = 0, binding = 2, std430) readonly  buffer BufValue { float value[]; };   // [T, hidden]
 layout(set = 0, binding = 3, std430) readonly  buffer BufGamma { float gamma[]; };   // [3, hc*hidden]: normKey, normQuery, normConv
-layout(set = 0, binding = 4, std430) writeonly buffer BufNormed{ uint  normed[]; };  // [T, hc*hidden] F16 pairs
+layout(set = 0, binding = 4, std430)           buffer BufNormed{ uint  normed[]; };  // [T, hc*hidden] in `fmt` + scales
 layout(set = 0, binding = 5, std430) writeonly buffer BufGate  { float gateOut[]; }; // [T, hc]
 
 layout(push_constant) uniform PushConstants {
@@ -18,6 +19,8 @@ layout(push_constant) uniform PushConstants {
     uint  hidden;
     uint  numTokens;
     float eps;
+    uint  fmt;
+    uint  scaleBase;   // uint offset of the per-(token, stream) scales (fmt 2)
 } pc;
 
 shared float pa[256];
@@ -32,6 +35,23 @@ float reduceSum(float v, uint tid) {
     float r = pa[0];
     barrier();
     return r;
+}
+
+float reduceMax(float v, uint tid) {
+    pa[tid] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) pa[tid] = max(pa[tid], pa[tid + s]);
+        barrier();
+    }
+    float r = pa[0];
+    barrier();
+    return r;
+}
+
+uint bf16Bits(float f) {
+    uint u = floatBitsToUint(f);
+    return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
 }
 
 void main() {
@@ -68,11 +88,31 @@ void main() {
         sgq += gv * gv;
     }
     float rg = inversesqrt(reduceSum(sgq, tid) / float(pc.hidden) + pc.eps);
+    float vscale = gate * rg;
 
-    // two adjacent elements per thread so the F16 pair is one write (hidden is even)
-    for (uint i = tid * 2u; i < pc.hidden; i += 512u) {
-        float g0 = gate * value[t * pc.hidden + i]      * rg * gamma[2u * row + go + i];
-        float g1 = gate * value[t * pc.hidden + i + 1u] * rg * gamma[2u * row + go + i + 1u];
-        normed[(off + i) >> 1u] = packHalf2x16(vec2(g0, g1));
+    if (pc.fmt == 2u) {
+        float am = 0.0;
+        for (uint i = tid; i < pc.hidden; i += 256u)
+            am = max(am, abs(value[t * pc.hidden + i] * vscale * gamma[2u * row + go + i]));
+        am = reduceMax(am, tid);
+        float scale = am > 0.0 ? am / 127.0 : 1.0;
+        float inv = 1.0 / scale;
+        if (tid == 0u) normed[pc.scaleBase + t * pc.hc + s] = floatBitsToUint(scale);
+        for (uint i = tid * 4u; i < pc.hidden; i += 1024u) {
+            uint w = 0u;
+            for (uint k = 0u; k < 4u; ++k) {
+                float v = value[t * pc.hidden + i + k] * vscale * gamma[2u * row + go + i + k];
+                int q = clamp(int(round(v * inv)), -127, 127);
+                w |= (uint(q) & 0xFFu) << (8u * k);
+            }
+            normed[(off + i) >> 2u] = w;
+        }
+    } else {
+        // two adjacent elements per thread so the pair is one write (hidden is even)
+        for (uint i = tid * 2u; i < pc.hidden; i += 512u) {
+            float g0 = value[t * pc.hidden + i]      * vscale * gamma[2u * row + go + i];
+            float g1 = value[t * pc.hidden + i + 1u] * vscale * gamma[2u * row + go + i + 1u];
+            normed[(off + i) >> 1u] = pc.fmt == 0u ? packHalf2x16(vec2(g0, g1)) : (bf16Bits(g0) | (bf16Bits(g1) << 16u));
+        }
     }
 }
