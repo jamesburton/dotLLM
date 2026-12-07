@@ -259,6 +259,33 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
 
     private int SplitsFor(int queries) => SplitsOverride > 0 ? Math.Min(SplitsOverride, MaxSplitsFor(queries)) : MaxSplitsFor(queries);
 
+    private int _preProjLayer = -1;
+
+    private static bool PlainProj(QuantizationType qt) => qt is QuantizationType.BF16 or QuantizationType.F16 or QuantizationType.F32;
+
+    /// <inheritdoc/>
+    public bool RecordIndexerProjection(nint cmd, int layer, int seqLen, ReadOnlySpan<int> positions)
+    {
+        _preProjLayer = -1;
+        var ist = _cur;
+        if (!VulkanQwen3MoeHybridTransformerModel.AttnProjOverlap || !Enabled || ist is null || _ordinal[layer] < 0) return false;
+        var w = _w[_ordinal[layer]];
+        int first = positions[0];
+        if (first + seqLen > ist.Capacity || first + seqLen > ist.AllocatedPositions) return false;   // RecordAttention throws the diagnostic
+        bool sparse = first + seqLen > DenseLimit;
+        if (!PlainProj(w.KQt) || (sparse && !PlainProj(w.QQt))) return false;   // a quantising projection would write the Q8_1 scratch the concurrent q projection reads
+        if (seqLen == 1 && w.KQt == QuantizationType.BF16 && (!sparse || w.QQt == QuantizationType.BF16) && _k.IndexerGemv2Supported(_hidden))
+            _k.RecordIndexerProjections(cmd, w.KProj, _core.Q4State.NormOutput, _ik!, _dim, sparse ? w.QProj : null, sparse ? _iq! : null, _heads * _dim, _hidden);
+        else
+        {
+            _core.Q4RecordMatmul(cmd, w.KProj, w.KQt, _core.Q4State.NormOutput, _ik!, outputDim: _dim, inputDim: _hidden, seqLen: seqLen);
+            if (sparse)
+                _core.Q4RecordMatmul(cmd, w.QProj, w.QQt, _core.Q4State.NormOutput, _iq!, outputDim: _heads * _dim, inputDim: _hidden, seqLen: seqLen);
+        }
+        _preProjLayer = layer;
+        return true;
+    }
+
     /// <inheritdoc/>
     public bool RecordAttention(nint cmd, int layer, int seqLen, ReadOnlySpan<int> positions,
         VulkanDevice.Buffer kSrc, VulkanDevice.Buffer vSrc, VulkanKvStorage kvStorage = VulkanKvStorage.F32)
@@ -279,7 +306,8 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
 
         // Raw key of every row -> the position-indexed store; the (cheap) key projection runs on every forward so history exists
         // when a later forward crosses the dense limit.
-        if (seqLen == 1 && w.KQt == QuantizationType.BF16 && (!sparse || w.QQt == QuantizationType.BF16) && _k.IndexerGemv2Supported(_hidden))
+        if (_preProjLayer == layer) _preProjLayer = -1;   // recorded ahead, in the q projection's barrier window (RecordIndexerProjection)
+        else if (seqLen == 1 && w.KQt == QuantizationType.BF16 && (!sparse || w.QQt == QuantizationType.BF16) && _k.IndexerGemv2Supported(_hidden))
             _k.RecordIndexerProjections(cmd, w.KProj, st.NormOutput, _ik!, _dim, sparse ? w.QProj : null, sparse ? _iq! : null, _heads * _dim, _hidden);   // #2239
         else
         {

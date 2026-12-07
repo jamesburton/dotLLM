@@ -255,6 +255,12 @@ internal interface IQ4AttentionHook
     bool RecordAttention(nint cmd, int layer, int seqLen, ReadOnlySpan<int> positions, VulkanDevice.Buffer kSrc, VulkanDevice.Buffer vSrc,
         VulkanKvStorage kvStorage = VulkanKvStorage.F32);
 
+    /// <summary>
+    /// #2239 P9: optional early issue of this layer's indexer key / query projections in the q projection's barrier window (they read NormOutput and write indexer scratch only).
+    /// Returns true when recorded; <see cref="RecordAttention"/> then skips them. Default: not supported.
+    /// </summary>
+    bool RecordIndexerProjection(nint cmd, int layer, int seqLen, ReadOnlySpan<int> positions) => false;
+
     /// <summary>Kernels that convert the F32 K/V rows into an F16 cache (null when F16 caches are unsupported).</summary>
     Kernels.Qwen4ExpQsaKernels? F16Writer { get; }
 }
