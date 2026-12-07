@@ -169,6 +169,9 @@ public sealed class VulkanQwen4ExpPleDeviceTests
     [InlineData(VulkanQwen4ExpTransformerModel.PleDevMutant.WrongSeed)]
     [InlineData(VulkanQwen4ExpTransformerModel.PleDevMutant.WrongRow)]
     [InlineData(VulkanQwen4ExpTransformerModel.PleDevMutant.StaleIds)]
+    [InlineData(VulkanQwen4ExpTransformerModel.PleDevMutant.RestoreShiftOff)]   // rollback shifts by row, not row + 1 (device-side history copy)
+    [InlineData(VulkanQwen4ExpTransformerModel.PleDevMutant.SkipFlip)]          // ping-pong live pointer never flips
+    [InlineData(VulkanQwen4ExpTransformerModel.PleDevMutant.WrongTap)]          // conv taps read with dilation - 1
     public void DeviceBranch_Mutants_AreKilledByTheParityGate(VulkanQwen4ExpTransformerModel.PleDevMutant mutant)
     {
         double worst = RunComponent(24, mutant, out _, out _);

@@ -1255,6 +1255,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         WrongRow,
         /// <summary>The carried hash window never advances (stale previous-token ids at decode).</summary>
         StaleIds,
+        /// <summary>The conv-history rollback to "after row r" shifts by <c>r</c> instead of <c>r + 1</c> (both the lazy-restore recording and its test seam).</summary>
+        RestoreShiftOff,
+        /// <summary>The ping-pong live pointer never flips after a forward (the next chunk reads the stale history).</summary>
+        SkipFlip,
+        /// <summary>The dilated conv reads its taps one row too close (dilation - 1).</summary>
+        WrongTap,
     }
 
     /// <summary>Test seam: the active <see cref="PleDevMutant"/> (read per forward by the host row gather).</summary>
@@ -1297,7 +1303,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         state.Ple!.RestoreRow(row);
         using var ctx = _device.CreateSubmitContext();
         ctx.Begin();
-        _pleDev!.RecordHistory(ctx.CommandBuffer, state.PleDev!.Other, state.PleDev.Live, row + 1, state.PleDev.Fmt);
+        _pleDev!.RecordHistory(ctx.CommandBuffer, state.PleDev!.Other, state.PleDev.Live, VulkanQwen4ExpPleDevice.RestoreShift(row), state.PleDev.Fmt);
         ctx.SubmitAndWait();
     }
 

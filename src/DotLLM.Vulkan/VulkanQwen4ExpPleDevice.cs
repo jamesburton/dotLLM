@@ -104,7 +104,7 @@ internal sealed class VulkanQwen4ExpPleDevice : IDisposable
     public int HistRows { get; }
     /// <summary>Bytes of one sequence's conv history buffer.</summary>
     public long HistBytes => (long)HistRows * _row * ElemBytes + (long)HistRows * _hc * 4;   // data region sized for the widest enabled format + per-(row, stream) scales (int8 only)
-    /// <summary>Bytes per element of the widest conv storage this process can run: 4 only when <c>DOTLLM_VK_Q4E_PLE_CONV=f32</c> was set at startup, else 2 (BF16 / F16).</summary>
+    /// <summary>Bytes per element of the widest conv storage this process can run: 4 by default (F32), 2 only when a narrow <c>DOTLLM_VK_Q4E_PLE_CONV</c> (f16 / bf16 / q8) was set at startup.</summary>
     public static int ElemBytes => VulkanQwen4ExpTransformerModel.PleConvWide ? 4 : 2;
     /// <summary>Packed table bytes copied to the device per token (<c>numHeads * rowBytes</c>).</summary>
     public long RowBytesPerToken { get; }
@@ -116,6 +116,7 @@ internal sealed class VulkanQwen4ExpPleDevice : IDisposable
     {
         if (KindOf(ple.TableQuantType) is null) return $"the table type {ple.TableQuantType} has no device row decoder (F32, F16, BF16, IQ4_NL only)";
         if (ple.Hidden % 2 != 0) return "odd hidden size";
+        if (VulkanQwen4ExpTransformerModel.PleConvStorage == PleConvFormat.Q8 && ple.Hidden % 4 != 0) return "the int8 conv storage packs four values per word: hidden % 4 != 0";
         if (ple.TableQuantType == QuantizationType.IQ4_NL && ple.RowDim % 32 != 0) return "IQ4_NL rows are not a whole number of 32-element blocks";
         return null;
     }
@@ -193,12 +194,15 @@ internal sealed class VulkanQwen4ExpPleDevice : IDisposable
         _applyA.Record(cmd, a, pa, (uint)_hc, (uint)rows);
         barrier();
         Span<nint> bb = stackalloc nint[6] { res.Handle, value.Handle, _gate.Handle, _normed.Handle, st.Live.Handle, _tap.Handle };
-        Span<uint> pb = stackalloc uint[9] { (uint)_hc, (uint)_hidden, (uint)rows, (uint)_kernel, (uint)_dilation, (uint)HistRows, (uint)st.Fmt, NormScaleBase, HistScaleBase };
+        Span<uint> pb = stackalloc uint[9] { (uint)_hc, (uint)_hidden, (uint)rows, (uint)_kernel, (uint)(VulkanQwen4ExpTransformerModel.PleDeviceMutant == VulkanQwen4ExpTransformerModel.PleDevMutant.WrongTap ? _dilation - 1 : _dilation), (uint)HistRows, (uint)st.Fmt, NormScaleBase, HistScaleBase };
         _applyB.Record(cmd, bb, pb, (uint)((_row / 2 + 255) / 256), (uint)rows);
         barrier();
         RecordHistory(cmd, st.Live, st.Other, rows, st.Fmt);
-        st.Cur ^= 1;
+        if (VulkanQwen4ExpTransformerModel.PleDeviceMutant != VulkanQwen4ExpTransformerModel.PleDevMutant.SkipFlip) st.Cur ^= 1;   // mutant: the ping-pong never flips
     }
+
+    /// <summary>The history shift of a rollback to "after verify row <paramref name="row"/>" (<c>row + 1</c>; one test mutant uses <c>row</c>).</summary>
+    public static int RestoreShift(int row) => VulkanQwen4ExpTransformerModel.PleDeviceMutant == VulkanQwen4ExpTransformerModel.PleDevMutant.RestoreShiftOff ? row : row + 1;
 
     private uint NormScaleBase => (uint)((long)_maxRows * _row * ElemBytes / 4);
     private uint HistScaleBase => (uint)((long)HistRows * _row * ElemBytes / 4);

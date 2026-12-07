@@ -645,7 +645,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
         {
             // #2239: the PLE conv history after verify row `row` = rows row+1 .. row+HistRows of [pre-verify history ; the verify forward's normed rows]. The pre-verify
             // history is the ping-pong buffer the verify forward did NOT write; the normed rows are the (unchanged) PLE scratch.
-            _pleDev!.RecordHistory(cmd, pd.Other, pd.Live, row + 1, pd.Fmt);
+            _pleDev!.RecordHistory(cmd, pd.Other, pd.Live, VulkanQwen4ExpPleDevice.RestoreShift(row), pd.Fmt);
         }
         KernelSupport.ComputeTransferFullBarrier(cmd);
         st.PendingRestoreRow = -1;

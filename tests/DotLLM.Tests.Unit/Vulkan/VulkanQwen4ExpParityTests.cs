@@ -411,11 +411,14 @@ public sealed class VulkanQwen4ExpParityTests
     /// </para>
     /// </summary>
     [SkippableTheory]
-    [InlineData(22, 160)]
-    [InlineData(4, 96)]
-    public void PipelinedHalfLayerSplits_AreBitIdenticalToSubmitAndWait(int variant, int T)
+    [InlineData(22, 160, false)]
+    [InlineData(4, 96, false)]
+    [InlineData(22, 160, true)]   // default device n-gram branch (#2239): the split bit identity only; the deferred-gather half is a host-branch feature
+    [InlineData(4, 96, true)]
+    public void PipelinedHalfLayerSplits_AreBitIdenticalToSubmitAndWait(int variant, int T, bool devicePle)
     {
-        using var hostPle = new PleHostScope();   // #2239: this test pins the host n-gram branch (the device branch is gated by its own tests)
+        // The host-branch cases pin the host n-gram branch (PleDeferGather and PleDeferredGathers only exist there); the device cases run the default.
+        using var hostPle = devicePle ? null : new PleHostScope();
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         int priorDepth = VulkanQwen4ExpTransformerModel.PipelinedSplitDepth, priorSplit = VulkanQwen4ExpTransformerModel.SplitAbove;
         bool priorDefer = VulkanQwen4ExpTransformerModel.PleDeferGather;
@@ -463,6 +466,7 @@ public sealed class VulkanQwen4ExpParityTests
             Same(waited, d1, "pipelined depth 1");
             Same(waited, d3b, "pipelined depth 3, repeat");
             Assert.Contains(waited, x => x != 0f);
+            if (devicePle) return;
 
             // #2239 split-gap: the PLE gather + projections deferred to the PLE layer (the GPU runs the layers before it meanwhile) must be
             // bit-identical to the gather-first order, at depth 3 and depth 1, and must have actually run (the fixture's PLE is on layer 1).
