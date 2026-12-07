@@ -99,6 +99,72 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         Assert.True(dev.MeanKl < gate, $"device arm {dev.MeanKl:E3} above the gate");
     }
 
+    /// <summary>
+    /// #2239: in-process interleaved A/B of the device n-gram branch against the host branch on the real model (one load; <c>PleDeviceEnabled</c> is flipped per rep, the sequence state is
+    /// reset before every rep). pp512 prefill and 1-row decode, arms ordered A B B A and B A A B. Timing only (a decode arm switch mid-sequence leaves one side's conv history stale,
+    /// which does not change the work done). Set <c>DOTLLM_Q4E_PLE_BENCH=1</c>.
+    /// </summary>
+    [SkippableFact]
+    public void Cuda_PleDevice_Ab_Interleaved()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_Q4E_PLE_BENCH") == "1", "set DOTLLM_Q4E_PLE_BENCH=1 to run the PLE A/B");
+        SkipUnlessReady("wiki-c256.kld", out string ptx);
+        var r = Inkling2RealModelTests.LoadKlRef(Path.Combine(Qwen4Exp35BRealModelTests.OracleDir, "wiki-c8192.kld"))!;
+        using var gguf = GgufFile.Open(Qwen4Exp35BRealModelTests.FindGguf()!);
+        var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        const int Ctx = 1024;
+        bool prior = CudaQwen3MoeHybridTransformerModel.PleDeviceEnabled;
+        CudaQwen3MoeHybridTransformerModel.PleDeviceEnabled = true;   // built at load; flipped per rep below
+        try
+        {
+            var offload = MoeOffloadOptions.WithEnvironmentFallback(new MoeOffloadOptions { ContextTokens = Ctx, Log = output.WriteLine });
+            using var cuda = CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, cfg, CudaQwen4ExpPrecisionSetting.FromEnvironment(), 0, ptx, offload);
+            Assert.True(Enumerable.Range(0, cfg.NumLayers).Any(cuda.PleDeviceResident), "the device n-gram branch was not built");
+            int Tok(int p) => r.Tokens[(p * 7919 + 13) % r.Tokens.Length];
+            double Pp(bool dev, int seed)
+            {
+                CudaQwen3MoeHybridTransformerModel.PleDeviceEnabled = dev;
+                cuda.ResetSequenceState();
+                using var kv = cuda.CreateKvCache(Ctx);
+                var ids = Enumerable.Range(0, 512).Select(i => Tok(i + seed * 997)).ToArray();
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                using var t = cuda.Forward(ids, Enumerable.Range(0, 512).ToArray(), -1, kv, lastTokenLogitsOnly: true);
+                return 512 / sw.Elapsed.TotalSeconds;
+            }
+            Pp(true, 0); Pp(false, 0);   // warm both
+            var a = new List<double>(); var b = new List<double>();
+            for (int blk = 0; blk < 8; blk++)
+                foreach (bool dev in blk % 2 == 0 ? new[] { false, true, true, false } : new[] { true, false, false, true })
+                    (dev ? b : a).Add(Pp(dev, blk + 1));
+            string Rng(List<double> x) { var y = x.OrderBy(v => v).ToList(); return $"med {y[y.Count / 2]:F1} range {y[0]:F1}-{y[^1]:F1}"; }
+            output.WriteLine($"PLE-AB pp512 (tok/s, n={a.Count}+{b.Count}): host {Rng(a)} | device {Rng(b)}");
+
+            // decode: prefill 256 tokens (host arm), then 6 rounds x 4 groups of 8 steps
+            cuda.ResetSequenceState();
+            using var kv2 = cuda.CreateKvCache(Ctx);
+            CudaQwen3MoeHybridTransformerModel.PleDeviceEnabled = false;
+            using (var w = cuda.Forward(Enumerable.Range(0, 256).Select(Tok).ToArray(), Enumerable.Range(0, 256).ToArray(), -1, kv2, lastTokenLogitsOnly: true)) { }
+            int at = 256;
+            double Step(bool dev)
+            {
+                CudaQwen3MoeHybridTransformerModel.PleDeviceEnabled = dev;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                using var t = cuda.Forward([Tok(at)], [at], -1, kv2);
+                at++;
+                return sw.Elapsed.TotalMilliseconds;
+            }
+            for (int i = 0; i < 4; i++) { Step(false); Step(true); }
+            var da = new List<double>(); var db = new List<double>();
+            for (int round = 0; round < 6; round++)
+                foreach (bool dev in round % 2 == 0 ? new[] { false, true, true, false } : new[] { true, false, false, true })
+                    for (int i = 0; i < 8; i++) (dev ? db : da).Add(Step(dev));
+            string RngMs(List<double> x) { var y = x.OrderBy(v => v).ToList(); return $"med {y[y.Count / 2]:F1} min {y[0]:F1} max {y[^1]:F1} ms"; }
+            output.WriteLine($"PLE-AB decode 1-row (n={da.Count}+{db.Count}): host {RngMs(da)} | device {RngMs(db)}");
+            output.WriteLine($"placement: {cuda.MoeOffloadSummary ?? "all experts resident"}");
+        }
+        finally { CudaQwen3MoeHybridTransformerModel.PleDeviceEnabled = prior; }
+    }
+
     /// <summary>The gate can fail on CUDA: one n-gram hash multiplier off by two must score above it (2 chunks).</summary>
     [SkippableFact]
     public void Mutant_WrongNgramHash_Cuda_ScoresAboveTheGate()
