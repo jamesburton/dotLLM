@@ -753,7 +753,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         Q4Ensure(ref pd.Emb, ref pd.EmbBytes, (long)tc * emb * sizeof(ushort), "Qwen4Exp n-gram embedding rows");
         Q4Ensure(ref pd.Key, ref pd.KeyBytes, (long)tc * row * sizeof(ushort), "Qwen4Exp n-gram key rows");
         Q4Ensure(ref pd.Val, ref pd.ValBytes, (long)tc * hidden * sizeof(ushort), "Qwen4Exp n-gram value rows");
-        Q4Ensure(ref pd.Normed, ref pd.NormedBytes, (long)tc * row * sizeof(ushort), "Qwen4Exp n-gram conv input rows");
+        Q4Ensure(ref pd.Normed, ref pd.NormedBytes, (long)tc * row * sizeof(float), "Qwen4Exp n-gram conv input rows");
         Q4Ensure(ref pd.Gate, ref pd.GateBytes, (long)tc * hc * sizeof(float), "Qwen4Exp n-gram gates");
         // llama.cpp-style host get_rows BEFORE the graph: hash the ids, copy only the needed rows (still packed) out of the table mapping in place, upload them (rule 3: this
         // is the one PLE host bounce, numHeads * RowBytes per token = 1152 B on Qwen4-35B-A3B); the device decodes them.
@@ -807,7 +807,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             ple.NormKey.CopyTo(gamma, 0); ple.NormQuery.CopyTo(gamma, row); ple.NormConv.CopyTo(gamma, 2 * row);
             pd.Gamma = UploadFloats(gamma, allocs);
             pd.Tap = UploadFloats(ple.ConvTapMajor, allocs);
-            long histBytes = (long)pd.HistRows * row * sizeof(ushort);
+            long histBytes = (long)pd.HistRows * row * sizeof(float);
             pd.HistA = AllocDevice(histBytes); pd.HistB = AllocDevice(histBytes);
             CudaDriverApi.cuMemsetD8_v2(pd.HistA, 0, (nuint)histBytes).ThrowOnError();
             CudaDriverApi.cuMemsetD8_v2(pd.HistB, 0, (nuint)histBytes).ThrowOnError();
@@ -1120,7 +1120,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                     ple[i]!.CopyFrom(ps);
                     if (q4.PleDev?[i] is { HistA: not 0 } pd)
                     {
-                        long hb = (long)pd.HistRows * pd.Row * sizeof(ushort);
+                        long hb = (long)pd.HistRows * pd.Row * sizeof(float);
                         AdmitDeviceGrowth(hb, "Qwen4Exp n-gram conv history checkpoint");
                         pleHist[i] = AllocDevice(hb);
                         CudaDriverApi.cuMemcpyDtoDAsync_v2(pleHist[i], pd.Live, (nuint)hb, _stream.Handle).ThrowOnError();
@@ -1153,7 +1153,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             }
             if (q4.PleState[i] is { } ps && cp.Ple[i] is { } saved) ps.CopyFrom(saved);
             if (q4.PleDev?[i] is { HistA: not 0 } pd && cp.PleHist[i] != 0)
-                CudaDriverApi.cuMemcpyDtoDAsync_v2(pd.Live, cp.PleHist[i], (nuint)((long)pd.HistRows * pd.Row * sizeof(ushort)), _stream.Handle).ThrowOnError();
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(pd.Live, cp.PleHist[i], (nuint)((long)pd.HistRows * pd.Row * sizeof(float)), _stream.Handle).ThrowOnError();
         }
         _stream.Synchronize();
     }
@@ -1165,7 +1165,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         long bytes = 0;
         foreach (var ix in q4.Indexers) if (ix is not null) bytes += (long)q4.IndexerBlockSize * q4.Q4.IndexerKeyLength * q4.IndexerBytesPerElement;
         foreach (var s in q4.PleState) if (s is not null) bytes += s.StateBytes;
-        if (q4.PleDev is { } pds) foreach (var pd in pds) if (pd is { HistA: not 0 }) bytes += (long)pd.HistRows * pd.Row * sizeof(ushort);
+        if (q4.PleDev is { } pds) foreach (var pd in pds) if (pd is { HistA: not 0 }) bytes += (long)pd.HistRows * pd.Row * sizeof(float);
         return bytes;
     }
 }

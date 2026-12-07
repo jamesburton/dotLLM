@@ -84,11 +84,11 @@ internal sealed class Q4PleDevice
     /// <summary>Grow-only device buffer of the host-gathered packed rows.</summary>
     public nint Rows; public long RowsBytes;
     public int HistRows, Row, RowDim, NumHeads, HeadsPerNgram, Eos;
-    /// <summary>Ping-pong F16 conv history <c>[HistRows, Row]</c>; <see cref="Cur"/> is the live one.</summary>
+    /// <summary>Ping-pong F32 conv history <c>[HistRows, Row]</c>; <see cref="Cur"/> is the live one.</summary>
     public nint HistA, HistB; public int Cur;
     public nint Live => Cur == 0 ? HistA : HistB;
     public nint Other => Cur == 0 ? HistB : HistA;
-    /// <summary>Grow-only per-row scratch: F16 embedding / key / value / conv input, F32 gates.</summary>
+    /// <summary>Grow-only per-row scratch: F16 embedding / key / value, F32 conv input, F32 gates.</summary>
     public nint Emb, Key, Val, Normed, Gate;
     public long EmbBytes, KeyBytes, ValBytes, NormedBytes, GateBytes;
     public long ForwardCount;
@@ -179,7 +179,7 @@ internal sealed class Qwen4ExpDevice : IDisposable
             foreach (var pd in pds)
                 if (pd is not null && pd.HistA != 0)
                 {
-                    long bytes = (long)pd.HistRows * pd.Row * sizeof(ushort);
+                    long bytes = (long)pd.HistRows * pd.Row * sizeof(float);
                     CudaDriverApi.cuMemsetD8_v2(pd.HistA, 0, (nuint)bytes).ThrowOnError();
                     CudaDriverApi.cuMemsetD8_v2(pd.HistB, 0, (nuint)bytes).ThrowOnError();
                     pd.Cur = 0;

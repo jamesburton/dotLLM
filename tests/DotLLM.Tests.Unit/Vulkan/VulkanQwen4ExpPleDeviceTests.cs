@@ -102,7 +102,7 @@ public sealed class VulkanQwen4ExpPleDeviceTests
             hostState.RecordRowCount = 0;
             var devOut = rig.Vk.PleDeviceApplyForTests(tok, devState, input, recordRows: verify ? 3 : 0);
             double w = Worst(input, devOut, hostOut, n, width, k, out double mag);
-            _out.WriteLine($"variant {variant} chunk {c} ({n} rows): worst {w:F3} x allowed, host contribution max {mag:E2}");
+            _out.WriteLine($"variant {variant} chunk {c} ({n} rows): worst {w:F5} x allowed, host contribution max {mag:E2}");
             Assert.True(mag > 1e-2, $"chunk {c}: the host PLE contribution is ~0 ({mag:E2}); the fixture cannot distinguish right from wrong");
             hostMagnitude = Math.Max(hostMagnitude, mag);
             worst = Math.Max(worst, w);
@@ -124,7 +124,7 @@ public sealed class VulkanQwen4ExpPleDeviceTests
     public void DeviceBranch_MatchesTheHostBranch_ToAToleranceScalingWithTheReductionLength(int variant)
     {
         double worst = RunComponent(variant, VulkanQwen4ExpTransformerModel.PleDevMutant.None, out _, out long forwards);
-        _out.WriteLine($"variant {variant}: worst {worst:F3} x allowed over all chunks; {forwards} device forwards");
+        _out.WriteLine($"variant {variant}: worst {worst:F5} x allowed over all chunks; {forwards} device forwards");
         Assert.True(forwards >= 10, $"the device path ran {forwards} times, expected one per chunk");
         Assert.True(worst <= 1.0, $"device PLE output off the host branch: {worst:F2} x the allowed error");
     }
