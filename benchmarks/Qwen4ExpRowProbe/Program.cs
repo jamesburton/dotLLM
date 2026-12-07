@@ -532,6 +532,9 @@ void Exec(string line, StringBuilder o)
         case "spec":   // spec <ctx> <n> <k> : the shared long text, ctx tokens
             SpecRun(Ids(int.Parse(a[1]), 11), int.Parse(a[2]), int.Parse(a[3]), o, "spec");
             break;
+        case "hybab":   // hybab <copy|json|prose> <tokens> <reps> <arm,arm,...> : #2290 forced/suffix drafting vs MTP, interleaved, through TextGenerator (needs `attach`)
+            HybridAb.Run(model, tok, a, o);
+            break;
         case "specp":  // specp <promptIdx|all> <n> <k> : the short chat/code prompts
         {
             for (int pi = 0; pi < prompts.Length; pi++)

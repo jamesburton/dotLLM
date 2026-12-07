@@ -298,6 +298,7 @@ public sealed partial class TextGenerator
                           HybridDraftOptions? hybridDrafts = null)
     {
         _hybridDrafts = hybridDrafts ?? HybridDraftOptions.FromEnvironment();
+        if (_hybridDrafts is { Forced: false, Suffix: false }) _hybridDrafts = null;   // both sources off: nothing to arbitrate
         ArgumentOutOfRangeException.ThrowIfNegative(prefixCacheHeadroomTokens);
         _prefixCacheHeadroomTokens = prefixCacheHeadroomTokens;
         promptLookup?.Validate();
@@ -2106,7 +2107,7 @@ public sealed partial class TextGenerator
     }
 
     /// <summary>The forced / suffix planner of the most recent request that built one (its counters outlive the request), or null. Diagnostics and tests.</summary>
-    internal HybridDraftPlanner? LastDraftPlanner { get; private set; }
+    public HybridDraftPlanner? LastDraftPlanner { get; private set; }
 
     /// <summary>Builds the request's n-gram index.</summary>
     /// <param name="promptIds">Prompt tokens.</param>
