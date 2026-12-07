@@ -1308,8 +1308,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>Diagnostic (#2239): packed table bytes copied host-to-device for the device n-gram branch (the only PLE bounce; <c>1152</c> per token on Qwen4-35B-A3B).</summary>
     internal long PleDeviceRowBytes { get; private set; }
 
-    /// <summary>#2239: storage format of the device PLE conv input / history for new sequences (F16 default; <c>DOTLLM_VK_Q4E_PLE_CONV=bf16|q8</c>).</summary>
-    public static PleConvFormat PleConvStorage { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_CONV")?.ToLowerInvariant() switch { "bf16" => PleConvFormat.Bf16, "q8" => PleConvFormat.Q8, _ => PleConvFormat.F16 };
+    /// <summary>#2239: storage format of the device PLE conv input / history for new sequences (BF16 default, measured best of F16 / BF16 / int8 on greedy plain-vs-verify divergence, KL and the LoRA cross-device error; <c>DOTLLM_VK_Q4E_PLE_CONV=f16|bf16|q8</c>).</summary>
+    public static PleConvFormat PleConvStorage { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_CONV")?.ToLowerInvariant() switch { "f16" => PleConvFormat.F16, "q8" => PleConvFormat.Q8, _ => PleConvFormat.Bf16 };
 
     /// <summary>Whether the n-gram table is resident on the device (the table was uploaded at load: <see cref="PleDevice"/> was on, and the table type and size are supported).</summary>
     internal bool PleDeviceResident => _pleDev is not null;

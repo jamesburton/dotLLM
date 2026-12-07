@@ -10,7 +10,8 @@ namespace DotLLM.Tests.Unit.Vulkan;
 internal sealed class PleHostScope : IDisposable
 {
     private readonly bool _prior = VulkanQwen4ExpTransformerModel.PleDevice;
-    public PleHostScope() => VulkanQwen4ExpTransformerModel.PleDevice = false;
+    // DOTLLM_TEST_UNPIN_PLE=1 leaves the device branch on (the conv-format evaluation reads the pinned LoRA test with it)
+    public PleHostScope() { if (Environment.GetEnvironmentVariable("DOTLLM_TEST_UNPIN_PLE") != "1") VulkanQwen4ExpTransformerModel.PleDevice = false; }
     public void Dispose() => VulkanQwen4ExpTransformerModel.PleDevice = _prior;
 }
 
@@ -54,7 +55,7 @@ public sealed class VulkanQwen4ExpPleDeviceTests
     private static double Worst(float[] input, float[] dev, float[] host, int rows, int width, int k, out double hostMag)
     {
         // K = the longest reduction (projection input width / group width): F32 reorder error grows ~ sqrt(K) eps; the F16 conv-input rounding is a flat 2^-10.
-        double rel = 6 * Math.Sqrt(k) * Math.Pow(2, -24) + 4 * Math.Pow(2, -11);   // F32 reorder ~ sqrt(K) eps; F16 conv input: 4 taps x one half-ulp (2^-11)
+        double rel = 6 * Math.Sqrt(k) * Math.Pow(2, -24) + 4 * (VulkanQwen4ExpTransformerModel.PleConvStorage == PleConvFormat.F16 ? Math.Pow(2, -11) : Math.Pow(2, -9));   // F32 reorder ~ sqrt(K) eps; F16 conv input: 4 taps x one half-ulp (2^-11)
         double worst = 0; hostMag = 0;
         for (int t = 0; t < rows; t++)
         {
