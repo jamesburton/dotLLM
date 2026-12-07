@@ -120,6 +120,40 @@ public sealed class VulkanQwen4ExpPleDeviceTests
         Assert.True(worst <= 1.0, $"device PLE output off the host branch: {worst:F2} x the allowed error");
     }
 
+    /// <summary>
+    /// The rows of a multi-row forward must agree with the same tokens run one row at a time, on the device branch as tightly as on the host branch (the conv history crosses rows inside the
+    /// chunk in one and through the carried history in the other). A device branch whose multi-row path differs from its 1-row path would show up as a larger gap than the host's.
+    /// </summary>
+    [SkippableFact]
+    public void DeviceBranch_MultiRowForward_AgreesWithOneRowForwards_AsTightlyAsTheHostBranch()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var scope = new Scope();
+        using var rig = new Q4eRig(VulkanQwen4ExpParityTests.Build(24), spvDir);
+        var ids = VulkanQwen4ExpParityTests.Ids(30, rig.Config.VocabSize, seed: 17);
+        int V = rig.Config.VocabSize;
+        double Gap(bool dev)
+        {
+            VulkanQwen4ExpTransformerModel.PleDevice = dev;
+            using var kv = rig.Vk.CreateKvCache(64);
+            rig.Vk.ResetSequenceState();
+            rig.Vk.TrySetAllRowLogitsLimit(8);
+            rig.Vk.Forward(ids.AsSpan(0, 20), Enumerable.Range(0, 20).ToArray(), -1, kv).Dispose();
+            var one = new List<float[]>();
+            for (int i = 0; i < 4; i++) one.Add(Q4eRig.Row(rig.Vk.Forward(ids.AsSpan(20 + i, 1), [20 + i], -1, kv), 0));
+            rig.Vk.ResetSequenceState();
+            using var kv2 = rig.Vk.CreateKvCache(64);
+            rig.Vk.Forward(ids.AsSpan(0, 20), Enumerable.Range(0, 20).ToArray(), -1, kv2).Dispose();
+            using var batch = rig.Vk.Forward(ids.AsSpan(20, 4), Enumerable.Range(20, 4).ToArray(), -1, kv2);
+            double worst = 0;
+            for (int r = 0; r < 4; r++) worst = Math.Max(worst, VulkanQwen4ExpParityTests.Compare(one[r], Q4eRig.Row(batch, r)).RelL2);
+            return worst;
+        }
+        double host = Gap(false), dev = Gap(true);
+        _out.WriteLine($"multi-row vs 1-row relL2: host branch {host:E3}, device branch {dev:E3}");
+        Assert.True(dev < Math.Max(5 * host, 1e-4), $"device multi-row gap {dev:E3} vs host {host:E3}");
+    }
+
     [SkippableTheory]
     [InlineData(VulkanQwen4ExpTransformerModel.PleDevMutant.WindowOffByOne)]
     [InlineData(VulkanQwen4ExpTransformerModel.PleDevMutant.WrongSeed)]
