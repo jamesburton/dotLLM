@@ -863,6 +863,8 @@ Evidence (Strix 8060S, Qwen4-35B-A3B UD-Q4_K_M, device branch against the host b
 | conv-input bytes per row | | 16 KB | 16 KB | 8 KB + 16 B | 32 KB |
 | pp512 / 1-row decode vs BF16 | | neutral | | neutral | neutral (1068 vs 1067 tok/s; 21.8 vs 21.8 ms) |
 
+**Known rule-2 expansion (the gathered rows are widened, not read packed).** The table rows are copied to the device packed (1152 B per token) but a gather kernel decodes them into a wider scratch before the key / value projections: **Vulkan F32, 16 heads x 2048 x 4 B ~ 8 KB per token** (16 MB at 2048 rows), **CUDA F16 ~ 4 KB per token** (8 MB at 2048 rows). It is bounded by the chunk's row count (scratch, grown at load / first use, not by context) and is a gap to fill with a projection kernel that reads the IQ4_NL / F16 rows directly; it is listed here, not budgeted around.
+
 **The remaining greedy plain-vs-verify divergence is reduction-order drift, not storage.** F32 storage leaves 3 of 4 prompts divergent, like BF16, while the host branch itself diverges on 2 of 4.
 The device branch is not bit-identical to the host branch (reduction order of the group norms and the gate dot, `exp` in the sigmoid / SiLU, FMA order in the conv); that ~1e-7 difference is digitised
 by the downstream Q8 activations and routing into occasional discrete flips (E14, `quantization-digitizes-ulp-reduction-drift`). Storage precision buys the LoRA number, not greedy identity.
