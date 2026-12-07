@@ -1,0 +1,24 @@
+#version 450
+// qwen4exp PLE conv-history advance (#2239): dst[j] = [src ; normed] row (shift + j) for j in [0, histRows), F16 pairs.
+// Normal advance: shift = T (the last histRows rows of [history ; chunk]). Speculative rollback to verify row r: shift = r + 1 over the
+// pre-verify history (dst and src are different buffers: the state keeps a ping-pong pair).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufSrc    { uint src[];    };   // [histRows, row] F16 pairs
+layout(set = 0, binding = 1, std430) readonly  buffer BufNormed { uint normed[]; };   // [T, row] F16 pairs
+layout(set = 0, binding = 2, std430) writeonly buffer BufDst    { uint dst[];    };   // [histRows, row] F16 pairs
+
+layout(push_constant) uniform PushConstants {
+    uint rowPairs;     // row / 2
+    uint histRows;
+    uint shift;
+} pc;
+
+void main() {
+    uint j = gl_WorkGroupID.y;
+    uint w = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (w >= pc.rowPairs) return;
+    uint s = pc.shift + j;
+    dst[j * pc.rowPairs + w] = s < pc.histRows ? src[s * pc.rowPairs + w] : normed[(s - pc.histRows) * pc.rowPairs + w];
+}

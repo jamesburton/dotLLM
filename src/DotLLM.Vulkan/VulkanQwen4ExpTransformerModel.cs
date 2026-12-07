@@ -26,6 +26,15 @@ public sealed class VulkanQwen4ExpSequenceState : IGdnState
     internal VulkanGdnStateCache Gdn { get; }
     internal Qwen4ExpPleState? Ple { get; }
 
+    /// <summary>
+    /// #2239: the sequence's device PLE conv history (ping-pong pair), allocated on the first device-PLE forward. When <see cref="PleOnDevice"/> is true the HOST
+    /// <see cref="Ple"/> conv history is stale by design (only its hash window is live); the choice is made once per sequence, at its first forward.
+    /// </summary>
+    internal VulkanQwen4ExpPleSeqState? PleDev { get; set; }
+
+    /// <summary>#2239: whether this sequence's PLE branch runs on the device (null = not decided yet; <see cref="Reset"/> clears it so the next sequence re-decides).</summary>
+    internal bool? PleOnDevice { get; set; }
+
     /// <inheritdoc/>
     public int NumGdnLayers => Gdn.NumGdnLayers;
 
@@ -60,6 +69,8 @@ public sealed class VulkanQwen4ExpSequenceState : IGdnState
         Gdn.Reset();
         _kv?.Rollback(0);
         Ple?.Reset();
+        if (PleDev is not null) PleDev.NeedsZero = true;
+        PleOnDevice = null;
         Length = 0;
     }
 
@@ -69,6 +80,7 @@ public sealed class VulkanQwen4ExpSequenceState : IGdnState
         Gdn.Dispose();
         _kv?.Dispose();
         _indexer?.Dispose();
+        PleDev?.Dispose();
     }
 }
 
@@ -118,6 +130,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     private GgufFile? _edge0Ple;
     private readonly Qwen4ExpPleBranch? _ple;
     private readonly VulkanQwen4ExpPleGpu? _pleGpu;
+    private readonly VulkanQwen4ExpPleDevice? _pleDev;
     private readonly int _pleLayer;
     private readonly List<nint> _owned;
     private readonly (nint Ptr, long Bytes)? _hostOnlyTable;
@@ -252,9 +265,10 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         VulkanQwen3MoeMoeUpload.LayerBundle[] moe, Qwen4ExpPleBranch? ple, int pleLayer, List<nint> owned,
         (nint, long)? hostOnlyTable, Qwen4ExpGatedResidualKernel gr, GroupRmsNormF32Kernel groupRms,
         GdnPostScanGateF32Kernel sigmoidGate, int kvCapacity, long weightBytes, VulkanQwen4ExpQsa qsa, bool hostEmbedding,
-        VulkanQwen4ExpPleGpu? pleGpu = null)
+        VulkanQwen4ExpPleGpu? pleGpu = null, VulkanQwen4ExpPleDevice? pleDev = null)
     {
         _pleGpu = pleGpu;
+        _pleDev = pleDev;
         _plannedRows = Qwen4ExpResidencyPlan.PlannedRows(kvCapacity);   // what the loader allocated first; SetPlannedRows may widen it
         _qsa = qsa;
         _hostEmbedding = hostEmbedding;
@@ -620,6 +634,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         if (rows > _plannedRows)
         {
             _pleGpu?.GrowRows(_device, rows);
+            _pleDev?.GrowRows(rows);
             _core.Q4EnsureCapacity(rows);
             EnsureScratch(rows);
             _core.Q4InvalidateCaches();   // the PLE row buffers were re-created too (only when something grew: an idle invalidate re-allocates lazily)
@@ -734,7 +749,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
         bool resized = _core.Q4EnsureCapacity(T);
         EnsureScratch(T);
-        if (resized) { _gr.InvalidateDescriptorCache(); _argMax?.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _groupRmsOop?.InvalidateDescriptorCache(); _grNormInject?.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
+        if (resized) { _pleDev?.InvalidateDescriptorCache(); _gr.InvalidateDescriptorCache(); _argMax?.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _groupRmsOop?.InvalidateDescriptorCache(); _grNormInject?.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
         _core.Q4UploadPositions(positions);
         if (!VulkanQwen4ExpQsa.Enabled && state.Length + T > _qsa.DenseLimit)
             throw new NotSupportedException("The QSA indexer is disabled (DOTLLM_VK_QWEN4EXP_QSA=0): attention is dense and only exact up to " +
@@ -842,15 +857,26 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             tier.Begin = () => { Begin(); return cmd; };
         }
         _core.Q4StageBegin();
-        if (NgramPrefetch) _ple?.BeginPrefetch(tokenIds, state.Ple!);   // #822: the n-gram rows depend only on token ids - start paging the table in before layer 0
+        // #2239: the whole n-gram branch on the device (hash + gather + projections + apply), decided once per sequence at its first forward. The host
+        // conv history of such a sequence is stale by design, so a later forward never changes the choice (flipping PleOnGpu / PleDevice mid-sequence is inert).
+        bool pleDevice = false;
+        if (_ple is not null && _pleDev is not null && _pleGpu is not null)
+        {
+            state.PleOnDevice ??= PleDevice && PleOnGpu && T <= _pleGpu.MaxRows;
+            pleDevice = state.PleOnDevice.Value;
+            if (pleDevice && T > _pleGpu.MaxRows)
+                throw new InvalidOperationException($"PLE on the device handles {_pleGpu.MaxRows} rows per forward, got {T}: split the call.");
+        }
+        if (NgramPrefetch && !pleDevice) _ple?.BeginPrefetch(tokenIds, state.Ple!);   // #822: the n-gram rows depend only on token ids - start paging the table in before layer 0
         // #885: the PLE key/value projections need only the token ids: run them on the GPU ahead of layer 0 (short forwards), so the host step
         // between layer 0 and layer 1 is just the residual-dependent remainder (no 131 MB F32 CPU GEMM).
-        bool pleOnGpu = _ple is not null && _pleGpu is not null && PleOnGpu && T <= _pleGpu.MaxRows;
+        bool pleOnGpu = _ple is not null && _pleGpu is not null && PleOnGpu && T <= _pleGpu.MaxRows && !pleDevice;
         // #2239 split-gap: on a per-half-layer split forward the host gather (8 ms at 512 rows, 26 ms at 2048) ran before the first submit, with
         // the GPU idle. Deferred, it runs at the PLE layer while the GPU executes the layers before it (already submitted), and the projections
         // are recorded right before the host step. Same kernels on the same inputs: bit-identical.
         bool pleDefer = pleOnGpu && splitHalves && PleDeferGather && _pleLayer > 0 && PipelinedSplitDepth > 0;
         if (pleOnGpu && !pleDefer) { RecordPleProjections(cmd, tokenIds, state.Ple!, T); PleGpuForwards++; }
+        if (pleDevice) RecordPleDeviceStart(cmd, tokenIds, state, T);
         RecordEmbedding(cmd, tokenIds);
         Barrier();
         _core.Q4Stage("embed");
@@ -859,8 +885,18 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
         for (int il = 0; il < Config.NumLayers; il++)
         {
-            // ── n-gram branch (host): R += PLE(R, token history) ──
-            if (pleOnGpu && il == _pleLayer)
+            // ── n-gram branch: R += PLE(R, token history) ──
+            if (pleDevice && il == _pleLayer)
+            {
+                // #2239: on the device, inside this command buffer: no download, no host step, no upload.
+                var pst = state.PleDev!;
+                if (recorded > 0) state.Ple!.RecordTokenRows(tokenIds, recorded);
+                _pleDev!.RecordApply(cmd, Barrier, _res, _pleGpu!.KeyOut, _pleGpu.ValueOut, pst, T);
+                if (PleDeviceMutant != PleDevMutant.StaleIds) Qwen4ExpPle.AdvanceHistory(state.Ple!.TokenHistory, tokenIds);   // mutant: the carried hash window never advances
+                Barrier();
+                _core.Q4Stage("ple_apply_dev");
+            }
+            else if (pleOnGpu && il == _pleLayer)
             {
                 if (pleDefer) { RecordPleProjections(cmd, tokenIds, state.Ple!, T); PleGpuForwards++; PleDeferredGathers++; }
                 var pg = _pleGpu!;
@@ -901,7 +937,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                 Barrier();
                 _core.Q4Stage("~ple");
             }
-            else if (_ple is not null && il == _pleLayer)
+            else if (_ple is not null && il == _pleLayer && !pleDevice)
             {
                 End();
                 int n = T * row;
@@ -1165,6 +1201,105 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     /// <summary>Test hook (#885): forwards whose PLE key/value projections ran on the GPU.</summary>
     internal long PleGpuForwards { get; private set; }
+
+    /// <summary>
+    /// #2239: the device n-gram branch. Token ids (with the carried hash window) are the only host-to-device PLE traffic of the forward; the hash, the table gather +
+    /// dequant and both projections are recorded ahead of layer 0 (they depend on the ids only).
+    /// </summary>
+    private void RecordPleDeviceStart(nint cmd, ReadOnlySpan<int> tokenIds, VulkanQwen4ExpSequenceState state, int T)
+    {
+        var pst = state.PleDev ??= _pleDev!.CreateSeqState();
+        if (pst.NeedsZero) { VulkanQwen4ExpPleDevice.RecordZero(cmd, pst); KernelSupport.ComputeTransferFullBarrier(cmd); }
+        ReadOnlySpan<int> window = state.Ple!.TokenHistory;
+        if (PleDeviceMutant == PleDevMutant.WindowOffByOne) window = new[] { window[1], tokenIds[0] };   // mutant: the hash window slid one token too far
+        _pleDev!.UploadIds(window, tokenIds);
+        var pg = _pleGpu!;
+        _pleDev.RecordGather(cmd, pg.Emb, T);
+        KernelSupport.ComputeTransferFullBarrier(cmd);
+        _core.Q4Stage("ple_gather_dev");
+        pg.Record(_core, cmd, T);
+        KernelSupport.ComputeTransferFullBarrier(cmd);
+        _core.Q4Stage("ple_proj");
+        PleDeviceForwards++; PleGpuForwards++;
+    }
+
+    /// <summary>Deliberately wrong device-PLE behaviours the unit parity test must catch (#2239 mutants; None in production).</summary>
+    public enum PleDevMutant
+    {
+        /// <summary>Production behaviour.</summary>
+        None,
+        /// <summary>The uploaded hash window slid one token too far.</summary>
+        WindowOffByOne,
+        /// <summary>A wrong hash multiplier in the device constants.</summary>
+        WrongSeed,
+        /// <summary>A wrong table row offset of one head in the device constants.</summary>
+        WrongRow,
+        /// <summary>The carried hash window never advances (stale previous-token ids at decode).</summary>
+        StaleIds,
+    }
+
+    /// <summary>Test seam: the active <see cref="PleDevMutant"/>. <c>WrongSeed</c> / <c>WrongRow</c> bite at model load (the device constants are built then).</summary>
+    internal static PleDevMutant PleDeviceMutant { get; set; }
+
+    /// <summary>
+    /// Test hook (#2239): runs ONLY the device n-gram branch on <paramref name="residual"/> (<c>[tokens, streams*hidden]</c> F32) for a sequence state and returns the corrected residual,
+    /// so a test can compare the device output against <see cref="Qwen4ExpPleBranch.Apply"/> chunk by chunk (the conv history carries across calls on both sides).
+    /// </summary>
+    internal float[] PleDeviceApplyForTests(ReadOnlySpan<int> tokenIds, VulkanQwen4ExpSequenceState state, ReadOnlySpan<float> residual, int recordRows = 0)
+    {
+        if (_pleDev is null || _pleGpu is null || _ple is null) throw new InvalidOperationException("The device PLE branch is not resident (load with PleDevice on).");
+        int T = tokenIds.Length, row = _streams * _hidden;
+        if (residual.Length != T * row) throw new ArgumentException("residual must be [tokens, streams*hidden].", nameof(residual));
+        bool resized = _core.Q4EnsureCapacity(T);
+        EnsureScratch(T);
+        if (resized) { _pleDev.InvalidateDescriptorCache(); }
+        state.PleOnDevice = true;
+        state.Ple!.InvalidateRows();
+        _device.Upload(residual, _res);
+        var submit = _core.Q4Submit;
+        submit.Begin();
+        nint cmd = submit.CommandBuffer;
+        KernelSupport.HostToComputeBarrier(cmd);
+        RecordPleDeviceStart(cmd, tokenIds, state, T);
+        if (recordRows > 0) state.Ple.RecordTokenRows(tokenIds, recordRows);
+        _pleDev.RecordApply(cmd, () => KernelSupport.ComputeTransferFullBarrier(cmd), _res, _pleGpu.KeyOut, _pleGpu.ValueOut, state.PleDev!, T);
+        if (PleDeviceMutant != PleDevMutant.StaleIds) Qwen4ExpPle.AdvanceHistory(state.Ple.TokenHistory, tokenIds);
+        KernelSupport.ComputeToHostBarrier(cmd);
+        submit.SubmitAndWait();
+        var host = new float[T * row];
+        _device.Download(_res, host);
+        return host;
+    }
+
+    /// <summary>Test hook (#2239): rolls the device conv history back to "after row <paramref name="row"/>" of the last recorded chunk (the lazy-restore recording, run in its own submission).</summary>
+    internal void PleDeviceRestoreForTests(VulkanQwen4ExpSequenceState state, int row)
+    {
+        state.Ple!.RestoreRow(row);
+        using var ctx = _device.CreateSubmitContext();
+        ctx.Begin();
+        _pleDev!.RecordHistory(ctx.CommandBuffer, state.PleDev!.Other, state.PleDev.Live, row + 1);
+        ctx.SubmitAndWait();
+    }
+
+    /// <summary>Test hook (#2239): the host n-gram branch (the reference arm of the device-parity tests).</summary>
+    internal Qwen4ExpPleBranch? PleBranchForTests => _ple;
+
+    /// <summary>Test hook (#2239): forwards whose whole n-gram branch (hash, gather, projections, apply) ran on the device.</summary>
+    internal long PleDeviceForwards { get; private set; }
+
+    /// <summary>Whether the n-gram table is resident on the device (the table was uploaded at load: <see cref="PleDevice"/> was on, and the table type and size are supported).</summary>
+    internal bool PleDeviceResident => _pleDev is not null;
+
+    /// <summary>Device bytes the n-gram table holds (0 when it stayed host-side).</summary>
+    internal long PleDeviceTableBytes => _pleDev?.Table.Bytes ?? 0;
+
+    /// <summary>
+    /// #2239: run the whole n-gram branch on the device (hash, table gather and dequant in registers, both projections, norms + gate + dilated conv + residual add; token ids are the only
+    /// host-to-device traffic). Needs the table uploaded at LOAD (<c>DOTLLM_VK_Q4E_PLE_DEVICE=1</c> or this switch set before the model is built: the packed table, 11.5 GB for the
+    /// 35B file, is held on the device) and is decided per sequence at its first forward; the host branch (<c>=0</c>) stays the reference arm. Not bit-identical to it
+    /// (reduction order, exp, F16 conv-input storage): gated on the qwen4exp KL tests.
+    /// </summary>
+    public static bool PleDevice { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_DEVICE") == "1";
 
     /// <summary>Gathers the table rows on the host, writes them to the device scratch and records both projections (key, value).</summary>
     private void RecordPleProjections(nint cmd, ReadOnlySpan<int> tokenIds, Qwen4ExpPleState pleState, int T)
@@ -1568,6 +1703,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _ple?.Prefetcher?.Dispose();
         _ple?.Dispose();   // the branch's private PLE host pool (#2239)
         _pleGpu?.Dispose();
+        _pleDev?.Dispose();
         _splitTrace?.Dispose();
         _defaultState.Dispose();
         foreach (var m in _moe) m.Dispose();

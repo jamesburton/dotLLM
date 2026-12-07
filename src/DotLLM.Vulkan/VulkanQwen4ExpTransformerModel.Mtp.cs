@@ -641,6 +641,13 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
             if (convBytes > 0)
                 VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, snap.Conv[l], st.Gdn.GetConvStateBuffer(l), (ulong)(row * convBytes), 0, (ulong)convBytes);
         }
+        if (st.PleOnDevice == true && st.PleDev is { } pd)
+        {
+            // #2239: the PLE conv history after verify row `row` = rows row+1 .. row+HistRows of [pre-verify history ; the verify forward's normed rows]. The pre-verify
+            // history is the ping-pong buffer the verify forward did NOT write; the normed rows are the (unchanged) PLE scratch.
+            _pleDev!.RecordHistory(cmd, pd.Other, pd.Live, row + 1);
+            KernelSupport.ComputeTransferFullBarrier(cmd);
+        }
         KernelSupport.ComputeTransferFullBarrier(cmd);
         st.PendingRestoreRow = -1;
         DeferredRestores++;
@@ -922,7 +929,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
 
         // #822: the verify forward will be [last token, d1 .. dK]; its n-gram table rows depend only on those ids, and the prefix known so far
         // is enough to start paging them in while the remaining draft steps run (a later call wins; an abandoned request is harmless).
-        if (_ple is not null && NgramPrefetch)
+        if (_ple is not null && NgramPrefetch && _defaultState.PleOnDevice != true)   // #2239: a device-PLE sequence never touches the host table
         {
             if (st.Run.Count == 0 || position != st.RunNextPosition) { st.Run.Clear(); st.RunStart = position; }
             st.Run.Add(tokenId);

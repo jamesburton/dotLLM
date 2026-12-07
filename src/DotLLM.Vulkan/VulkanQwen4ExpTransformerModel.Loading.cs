@@ -375,6 +375,22 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
                     q4.HyperConnectionCount * config.HiddenSize, Qwen4ExpResidencyPlan.PlannedRows(kvCapacity));
             }
 
+            // #2239: the whole n-gram branch on the device. Opt-in at load (the packed table, 11.5 GB on the 35B file, is uploaded then); a table type / size the shaders
+            // do not cover keeps the host branch and says so.
+            VulkanQwen4ExpPleDevice? pleDev = null;
+            if (ple is not null && pleGpu is not null && VulkanQwen4ExpTransformerModel.PleDevice)
+            {
+                string? why = pleFile is not null ? "an Edge0 FP8 table has no device gather kernel" : VulkanQwen4ExpPleDevice.Unsupported(ple, device);
+                if (why is not null)
+                    Console.Error.WriteLine($"[dotLLM] qwen4exp PLE stays on the host: {why}.");
+                else
+                {
+                    var table = VulkanQwen4ExpPleTable.Upload(device, ple.TablePointer, ple.TableQuantType, ple.RowDim, ple.TableRows);
+                    pleDev = new VulkanQwen4ExpPleDevice(device, spvDir, ple, table, pleGpu.MaxRows);
+                    Console.Error.WriteLine($"[dotLLM] qwen4exp PLE on the device: {table.Bytes / (1024.0 * 1024 * 1024):F2} GiB table ({ple.TableQuantType}, {table.Rows} rows, row chunks of {table.RowsPerChunk}).");
+                }
+            }
+
             gr = Qwen4ExpGatedResidualKernel.Create(device, spvDir);
             groupRms = GroupRmsNormF32Kernel.Create(device, spvDir);
             sigmoidGate = GdnPostScanGateF32Kernel.Create(device, spvDir, sigmoidGate: true);
@@ -397,7 +413,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
                                         $"staging memcpy={VulkanStagingBuffer.MemcpyMilliseconds / 1000:F1}s/{VulkanStagingBuffer.MemcpyBytes / (1024 * 1024)} MiB (thread-sum), " +
                                         $"bank uploads={VulkanQwen3MoeMoeUpload.BanksMilliseconds / 1000:F1}s, submitter waited {VulkanStagingBuffer.CopyWaitMilliseconds / 1000:F1}s on memcpy and {VulkanBankPrealloc.WaitMilliseconds / 1000:F1}s on bank allocation; {device.MemorySnapshot()}");
             model = new VulkanQwen4ExpTransformerModel(device, gguf, config, core, attnGr.ToArray(), ffnGr.ToArray(), head, moeBundles.ToArray(),
-                ple, pleLayer, owned, hostOnly, gr, groupRms, sigmoidGate, kvCapacity, weightBytes, qsa, hostEmbedding, pleGpu);
+                ple, pleLayer, owned, hostOnly, gr, groupRms, sigmoidGate, kvCapacity, weightBytes, qsa, hostEmbedding, pleGpu, pleDev);
             model._spvDir = spvDir;
             if (edge0Pack is not null) { model._edge0Pack = edge0Pack; model._edge0Ple = pleFile; edge0Pack = null; pleFile = null; }   // the model owns them now
             if (slots > 0)
@@ -710,11 +726,16 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
             var d = t[name];
             int inDim = d.Shape[0], outDim = d.Shape[1];
             long count = (long)inDim * outDim;
-            nint w = (nint)NativeMemory.AlignedAlloc((nuint)(count * sizeof(float)), 64);
-            owned.Add(w);
-            Dequantize.ToFloat32(gguf.TensorDataPointer(d), count, d.QuantizationType, new Span<float>((void*)w, checked((int)count)));
+            // #2239: the F32 widening (131 MB for key + value) happens on first use: a device-PLE model (and the GPU-projection model) never calls it.
+            nint w = 0;
             return (input, output, tokens) =>
             {
+                if (w == 0)
+                {
+                    w = (nint)NativeMemory.AlignedAlloc((nuint)(count * sizeof(float)), 64);
+                    owned.Add(w);
+                    Dequantize.ToFloat32(gguf.TensorDataPointer(d), count, d.QuantizationType, new Span<float>((void*)w, checked((int)count)));
+                }
                 fixed (float* x = input) fixed (float* y = output)
                     MatMul.GemmF32((float*)w, x, y, outDim, inDim, tokens);
             };

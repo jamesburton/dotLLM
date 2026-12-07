@@ -92,7 +92,28 @@ public sealed class Qwen4ExpPleState : IDisposable
             }
         }
         _snapRows = rows;
+        _snapTokensOnly = false;
     }
+
+    /// <summary>
+    /// Records only the hash window after each of rows <c>0 .. rows-1</c> (a device twin keeps the conv history on the device and rolls it back there,
+    /// #2239). <see cref="RestoreRow"/> then restores the window and leaves the host conv history alone. Must be called before the chunk advances the window.
+    /// </summary>
+    internal void RecordTokenRows(ReadOnlySpan<int> tokens, int rows)
+    {
+        int n1 = TokenHistory.Length;
+        if (_snapTokens.Length < rows * n1) _snapTokens = new int[rows * n1];
+        for (int t = 0; t < rows; t++)
+        {
+            var tokDst = _snapTokens.AsSpan(t * n1, n1);
+            TokenHistory.CopyTo(tokDst);
+            Qwen4ExpPle.AdvanceHistory(tokDst, tokens.Slice(0, t + 1));
+        }
+        _snapRows = rows;
+        _snapTokensOnly = true;
+    }
+
+    private bool _snapTokensOnly;
 
     /// <summary>Sets the state to what it was right after row <paramref name="row"/> of the last recorded chunk.</summary>
     internal void RestoreRow(int row)
@@ -100,11 +121,12 @@ public sealed class Qwen4ExpPleState : IDisposable
         if ((uint)row >= (uint)_snapRows) throw new InvalidOperationException($"No PLE row snapshot for row {row} ({_snapRows} recorded).");
         int n1 = TokenHistory.Length;
         _snapTokens.AsSpan(row * n1, n1).CopyTo(TokenHistory);
+        if (_snapTokensOnly) return;
         _snapConv.Slice((long)row * _histRows * _channels, _histRows * _channels).CopyTo(ConvHistory);
     }
 
     /// <summary>Drops recorded row snapshots (a later forward invalidates them).</summary>
-    internal void InvalidateRows() => _snapRows = 0;
+    internal void InvalidateRows() { _snapRows = 0; _snapTokensOnly = false; }
 
     /// <inheritdoc/>
     public void Dispose() { _conv.Dispose(); _snapConv.Dispose(); }
@@ -578,6 +600,28 @@ public sealed class Qwen4ExpPleBranch : IDisposable
 
     /// <summary>Releases the host pool when this branch created it (a pool injected by the model stays the model's).</summary>
     public void Dispose() { if (_ownsHostPool) _hostPool.Dispose(); }
+
+    // ── geometry / constants the device twins (Vulkan, CUDA #2239) build their own copies from ──
+    internal int NgramSize => _ngram;
+    internal int HeadsPerNgram => _headsPerNgram;
+    internal int EosTokenId => _eos;
+    internal int Hc => _hc;
+    internal int Hidden => _hidden;
+    internal int RowDim => _rowDim;
+    internal int ConvKernel => _convKernel;
+    internal float Eps => _eps;
+    internal long[] Multipliers => _multipliers;
+    internal long[] HeadOffsets => _offsets;
+    internal long[] HeadVocabSizes => _vocab;
+    internal float[] NormKey => _normKey;
+    internal float[] NormQuery => _normQuery;
+    internal float[] NormConv => _normConv;
+    /// <summary>Conv weight tap-major <c>[kernel, hc*hidden]</c>.</summary>
+    internal float[] ConvTapMajor => _convTap;
+    internal nint TablePointer => _table;
+    internal QuantizationType TableQuantType => _tableQt;
+    internal long TableRows => _tableRows;
+    internal float TableScale => _tableScale;
 
     /// <summary>The n-gram table service (null = plain demand-faulting gather).</summary>
     public PleRowPrefetcher? Prefetcher => _prefetcher;

@@ -122,6 +122,7 @@ public sealed class VulkanQwen4ExpParityTests
         21 => SyntheticQwen4ExpGguf.Build35BShaped(),
         22 => Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Inter512, Q4eQuant.ClassA),
         23 => Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Inter512, Q4eQuant.ClassAGrQ8),
+        24 => Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.KQuant256, Q4eQuant.F32 with { Table = QuantizationType.IQ4_NL }),   // #2239: an IQ4_NL n-gram table (the real file's type), row = 2 blocks
         _ => throw new ArgumentOutOfRangeException(nameof(variant)),
     };
 
