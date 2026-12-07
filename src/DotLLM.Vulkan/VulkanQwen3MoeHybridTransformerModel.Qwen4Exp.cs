@@ -96,6 +96,20 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     private int _q4RouteLayer = -1;
     private VulkanDevice.Buffer? _q4RouteCapture;
     private const int RouteCaptureSlots = 64;
+    internal const int RouteFullLayers = 64, RouteFullRows = 2048, RouteFullSlots = RouteFullRows * 8;
+    private VulkanDevice.Buffer? _q4RouteFull, _q4RouteReplayBuf;
+    private int[]? _q4RouteReplaySrc;
+    /// <summary>Diagnostic (#2239 P8): <c>[RouteFullLayers][RouteFullSlots]</c> top-k ids replayed while <see cref="Q4RouteDebug"/> = 4.</summary>
+    internal static int[]? Q4RouteReplay { get; set; }
+
+    /// <summary>Reads back the ids captured by <see cref="Q4RouteDebug"/> = 3: <c>[RouteFullLayers][RouteFullSlots]</c>.</summary>
+    internal int[] Q4TakeRouteFull()
+    {
+        var raw = new float[RouteFullLayers * RouteFullSlots];
+        if (_q4RouteFull is null) return new int[raw.Length];
+        _device.Download(_q4RouteFull, raw);
+        return System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(raw.AsSpan()).ToArray();
+    }
 
     private void RecordRouteDebug(nint cmdBuf, int seqLen, int topK)
     {
@@ -106,6 +120,29 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
             if (_q4RouteLayer >= 256) return;
             KernelSupport.ComputeTransferFullBarrier(cmdBuf);
             RecordCopyBufferRange(cmdBuf, _state.MoeTopkIndices, _q4RouteCapture, 0, (ulong)(_q4RouteLayer * RouteCaptureSlots * sizeof(int)), (ulong)bytes);
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+        }
+        else if (Q4RouteDebug == 3 && _q4RouteLayer is >= 0 and < RouteFullLayers && seqLen <= RouteFullRows && topK <= 8)
+        {
+            // #2239 P8: capture every row's top-k ids of every layer (real-vs-random routing histograms).
+            _q4RouteFull ??= _device.AllocateDeviceLocal((long)RouteFullLayers * RouteFullSlots * sizeof(int));
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+            RecordCopyBufferRange(cmdBuf, _state.MoeTopkIndices, _q4RouteFull, 0, (ulong)((long)_q4RouteLayer * RouteFullSlots * sizeof(int)), (ulong)bytes);
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+        }
+        else if (Q4RouteDebug == 4 && _q4RouteLayer is >= 0 and < RouteFullLayers && seqLen <= RouteFullRows && topK <= 8 && Q4RouteReplay is { } replay)
+        {
+            // #2239 P8: replay a captured routing (ids only; the router weights stay this forward's) so the MoE runs another prompt's
+            // expert histogram on this prompt's activations. Timing attribution only: OUTPUTS ARE GARBAGE.
+            if (_q4RouteReplayBuf is null || _q4RouteReplaySrc != replay)
+            {
+                _q4RouteReplayBuf?.Dispose();
+                _q4RouteReplayBuf = _device.AllocateDeviceLocal((long)replay.Length * sizeof(int));
+                _device.Upload(System.Runtime.InteropServices.MemoryMarshal.Cast<int, float>(replay.AsSpan()), _q4RouteReplayBuf);
+                _q4RouteReplaySrc = replay;
+            }
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+            RecordCopyBufferRange(cmdBuf, _q4RouteReplayBuf, _state.MoeTopkIndices, (ulong)((long)_q4RouteLayer * RouteFullSlots * sizeof(int)), 0, (ulong)bytes);
             KernelSupport.ComputeTransferFullBarrier(cmdBuf);
         }
         else if (Q4RouteDebug == 2)
