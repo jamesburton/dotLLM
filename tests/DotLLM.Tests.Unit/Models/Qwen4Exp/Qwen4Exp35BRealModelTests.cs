@@ -347,8 +347,7 @@ public sealed class Qwen4Exp35BRealModelTests
                 var sc = Score((ids, at) =>
                 {
                     if (at == 0) vk.ResetSequenceState();
-                    if (Environment.GetEnvironmentVariable("DOTLLM_TRACE_FWD") is { Length: > 1 } tf) File.AppendAllText(tf, $"dev={dev} at={at} n={ids.Length}
-");
+                    if (Environment.GetEnvironmentVariable("DOTLLM_TRACE_FWD") is { Length: > 1 } tf) File.AppendAllText(tf, $"dev={dev} at={at} n={ids.Length}" + Environment.NewLine);
                     using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
                     return Rows(t, ids.Length, cfg.VocabSize);
                 }, cfg.VocabSize, file, chunks, sub, prefillSub: sub == 1 || sub == 3 ? 32 : 0);
