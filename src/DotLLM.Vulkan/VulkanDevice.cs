@@ -312,6 +312,23 @@ public sealed class VulkanDevice : IDisposable
     /// </summary>
     public bool HasPipelineExecutableProperties { get; }
 
+    /// <summary>
+    /// <c>timestampValidBits</c> of the compute queue family (64 = every bit of a timestamp is valid; 0 = the family cannot timestamp).
+    /// Read lazily for the split trace (#2239), which needs full-width stamps.
+    /// </summary>
+    internal uint QueueTimestampValidBits
+    {
+        get
+        {
+            uint count = 0;
+            VulkanApi.vkGetPhysicalDeviceQueueFamilyProperties(_physicalDevice, ref count, null);
+            if (QueueFamilyIndex >= count) return 0;
+            var families = new VkQueueFamilyProperties[count];
+            VulkanApi.vkGetPhysicalDeviceQueueFamilyProperties(_physicalDevice, ref count, families);
+            return families[QueueFamilyIndex].timestampValidBits;
+        }
+    }
+
     internal nint Handle => _device;
     internal nint Queue => _queue;
     internal nint CommandPool => _commandPool;
@@ -335,6 +352,55 @@ public sealed class VulkanDevice : IDisposable
             float p = *(float*)(props.tail + 428);
             return p >= 0.01f && p < 10_000f ? p : 0f;
         }
+    }
+
+    /// <summary>
+    /// <c>VkPhysicalDeviceLimits.maxComputeWorkGroupCount[0]</c> (spec minimum 65535): the largest X dimension of one <c>vkCmdDispatch</c> (#2239 V4).
+    /// Limits offset 220 (after maxComputeSharedMemorySize at 216) → <c>tail + 224</c>. Returns 65535 when the limit reads as zero.
+    /// </summary>
+    internal unsafe uint MaxComputeWorkGroupCountX
+    {
+        get
+        {
+            VulkanApi.vkGetPhysicalDeviceProperties(_physicalDevice, out var props);
+            uint v = *(uint*)(props.tail + 224);
+            return v == 0 ? 65535u : v;
+        }
+    }
+
+    private int _clusteredOps = -1;
+    private int _shuffleOps = -1;
+
+    /// <summary>
+    /// Whether compute shaders may use the CLUSTERED subgroup operations (<c>VkPhysicalDeviceSubgroupProperties.supportedOperations</c> has
+    /// <c>VK_SUBGROUP_FEATURE_CLUSTERED_BIT</c> and <c>supportedStages</c> has compute). The coalesced SwiGLU-Q8_1 kernel needs it (#2239 V4).
+    /// </summary>
+    internal bool HasClusteredSubgroupOps => QuerySubgroupOps(ref _clusteredOps, VkSubgroupFeatureFlags.Clustered);
+
+    /// <summary>
+    /// Whether compute shaders may use the SHUFFLE subgroup operations (<c>subgroupShuffleXor</c>: <c>VK_SUBGROUP_FEATURE_SHUFFLE_BIT</c> in
+    /// <c>supportedOperations</c> and compute in <c>supportedStages</c>). The subgroup-reduce GDN scan needs it (#2239 P5).
+    /// </summary>
+    internal bool HasShuffleSubgroupOps => QuerySubgroupOps(ref _shuffleOps, VkSubgroupFeatureFlags.Shuffle);
+
+    private unsafe bool QuerySubgroupOps(ref int cache, VkSubgroupFeatureFlags required)
+    {
+        if (cache >= 0) return cache == 1;
+        bool ok = false;
+        try
+        {
+            VkPhysicalDeviceSubgroupProperties sub = default;
+            sub.sType = VkStructureType.PhysicalDeviceSubgroupProperties;
+            VkPhysicalDeviceProperties2 props2 = default;
+            props2.sType = VkStructureType.PhysicalDeviceProperties2;
+            props2.pNext = (nint)(&sub);
+            VulkanApi.vkGetPhysicalDeviceProperties2(_physicalDevice, ref props2);
+            ok = (sub.supportedStages & VkShaderStageFlags.Compute) != 0
+                 && ((VkSubgroupFeatureFlags)sub.supportedOperations & required) != 0;
+        }
+        catch { ok = false; }
+        cache = ok ? 1 : 0;
+        return ok;
     }
 
     /// <summary>
@@ -430,6 +496,7 @@ public sealed class VulkanDevice : IDisposable
     /// </summary>
     public static bool IsAvailable()
     {
+        VulkanTestGate.Check(); // #2190: before the try, which would swallow the guard's exception
         try
         {
             string lib = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
@@ -633,6 +700,7 @@ public sealed class VulkanDevice : IDisposable
 
     private static VulkanDevice CreateCore(int? forcedIndex)
     {
+        VulkanTestGate.Check(); // #2190
         VulkanLibraryResolver.Register();
 
         // #369: the whole instance→device sequence runs under the
@@ -1821,6 +1889,9 @@ public sealed class VulkanDevice : IDisposable
         private readonly uint _heapIndex;
         private readonly long _allocatedBytes;
 
+        /// <summary>Bytes this buffer added to the device's live-byte accounting (<c>VkMemoryRequirements.size</c>); 0 for a sub-buffer of a slab or an imported host range.</summary>
+        internal long AllocatedBytes => _allocatedBytes;
+
         // Sub-allocation (#1174): a buffer bound into another buffer's memory (a VulkanWeightArena slab)
         // releases its slab reference instead of freeing memory; a slab frees its memory when the last
         // reference (the arena's own, plus one per sub-buffer) goes.
@@ -1893,14 +1964,29 @@ public sealed class VulkanDevice : IDisposable
         /// <inheritdoc/>
         public void Dispose()
         {
+            // #2143: a buffer disposed after its device (a pooled recurrent checkpoint or state cache released late) must not call vk* on the
+            // destroyed, zeroed device handle (undefined behaviour); vkDestroyDevice already released its memory. Drop the handles. This covers a
+            // host import too (its VkBuffer / VkDeviceMemory are device objects; the host pages belong to the caller's mapping, not to us).
+            // The check is repeated under the read lock around each vk* call (TOCTOU against a concurrent VulkanDevice.Dispose, which zeroes the
+            // handle under the write lock).
+            if (_device._device == 0)
+            {
+                _hostImport?.Dispose();   // guarded the same way: marks it disposed, no vk* call
+                _buffer = 0;
+                _memory = 0;
+                return;
+            }
             if (_slab is not null)
             {
                 if (_buffer == 0) return;
                 s_lifecycleLock.EnterReadLock();
                 try
                 {
-                    _device.RecordBufferDestroyed(_buffer);
-                    VulkanApi.vkDestroyBuffer(_device._device, _buffer, 0);
+                    if (_device._device != 0)
+                    {
+                        _device.RecordBufferDestroyed(_buffer);
+                        VulkanApi.vkDestroyBuffer(_device._device, _buffer, 0);
+                    }
                     _buffer = 0;
                     _memory = 0;
                 }
@@ -1935,15 +2021,19 @@ public sealed class VulkanDevice : IDisposable
             s_lifecycleLock.EnterReadLock();
             try
             {
+                bool alive = _device._device != 0;   // re-checked under the lock: VulkanDevice.Dispose zeroes it under the write lock
                 if (_buffer != 0)
                 {
-                    _device.RecordBufferDestroyed(_buffer);
-                    VulkanApi.vkDestroyBuffer(_device._device, _buffer, 0);
+                    if (alive)
+                    {
+                        _device.RecordBufferDestroyed(_buffer);
+                        VulkanApi.vkDestroyBuffer(_device._device, _buffer, 0);
+                    }
                     _buffer = 0;
                 }
                 if (_memory != 0)
                 {
-                    VulkanApi.vkFreeMemory(_device._device, _memory, 0);
+                    if (alive) VulkanApi.vkFreeMemory(_device._device, _memory, 0);
                     _memory = 0;
                     if (_allocatedBytes != 0)
                     {
@@ -2913,6 +3003,23 @@ public sealed class VulkanDevice : IDisposable
     }
 
     /// <summary>
+    /// Copies <paramref name="source"/> through <paramref name="staging"/> into <paramref name="dst"/> at byte offset <paramref name="dstOffset"/> and waits: lets a caller stream a large
+    /// device-local buffer through one bounded staging buffer, chunk by chunk (#2143).
+    /// </summary>
+    public unsafe void UploadToDeviceLocalAt(ReadOnlySpan<byte> source, Buffer staging, Buffer dst, ulong dstOffset)
+    {
+        if (source.Length > staging.Size)
+            throw new ArgumentException("Staging buffer too small.", nameof(staging));
+        if (dstOffset + (ulong)source.Length > (ulong)dst.Size)
+            throw new ArgumentException("Destination buffer too small.", nameof(dst));
+        if (source.Length == 0) return;
+        nint mapped = MapMemoryWithRetry(staging.Memory, 0, (ulong)source.Length, "vkMapMemory staging");
+        try { source.CopyTo(new Span<byte>((void*)mapped, source.Length)); }
+        finally { VulkanApi.vkUnmapMemory(_device, staging.Memory); }
+        CopyBufferRangeSynchronous(staging, dst, 0, dstOffset, (ulong)source.Length);
+    }
+
+    /// <summary>
     /// Copies <paramref name="source"/> bytes from host memory into
     /// <paramref name="dst"/> (which may be device-local, i.e. not
     /// host-mappable) via an intermediate <paramref name="staging"/> buffer.
@@ -3861,6 +3968,9 @@ public sealed class VulkanDevice : IDisposable
             // the hazard tracker for its tracked path after Begin returns.
             _device.ActiveHazards = null;
             _splitThisForward = false;
+            // A forward that threw mid-recording can leave pipelined split submissions in flight (their fences were never retired by the
+            // final SubmitAndWait). Drain them before this recording resets buffers or the caller recycles anything they read (#2239 V4).
+            DrainPipelined();
             VulkanApi.vkResetCommandBuffer(_cmdBuf, 0).ThrowOnError("vkResetCommandBuffer");
             var begin = new VkCommandBufferBeginInfo
             {
@@ -3888,10 +3998,12 @@ public sealed class VulkanDevice : IDisposable
                 pCommandBuffers = (nint)(&cmdBufLocal),
             };
             _device.QueueSubmit(submit, _fence, "vkQueueSubmit SubmitContext");
+            if (DiagTiming) DiagLastSubmitTicks = System.Diagnostics.Stopwatch.GetTimestamp();
 
             nint fenceLocal = _fence;
             WaitForFenceAdaptive(fenceLocal);
             VulkanApi.vkResetFences(_device._device, 1, fenceLocal).ThrowOnError("vkResetFences SubmitContext");
+            if (_inflight.Count > 0) RetireAllPipelined();
         }
 
         // Fence wait policy. A blocking vkWaitForFences sleeps the host thread, and on this class of machine (Strix Halo UMA, Windows/WDDM) the
@@ -3941,6 +4053,11 @@ public sealed class VulkanDevice : IDisposable
         public static long DiagFenceWaits;
 
         /// <summary>Diagnostic (#1660): longest fence wait in ms since the caller last reset it; see <see cref="DiagFenceWaits"/>.</summary>
+        /// <remarks>
+        /// With pipelined splits (#2239 V4) the final fence wait covers every split submission still in flight on the same queue (up to the
+        /// ring depth, default 3, earlier halves plus the last one), so for a long prefill this figure is the GPU time of up to
+        /// <c>depth + 1</c> submissions, not of one: a per-submission TDR budget read from it is conservative by that factor.
+        /// </remarks>
         public static double DiagFenceWaitMaxMs;
 
         // Lazily-allocated second command buffer for SplitSubmit. At most ONE
@@ -3979,6 +4096,7 @@ public sealed class VulkanDevice : IDisposable
                 pCommandBuffers = (nint)(&cmdBufLocal),
             };
             _device.QueueSubmit(submit, 0, "vkQueueSubmit SplitSubmit");
+            if (DiagTiming) DiagLastSubmitTicks = System.Diagnostics.Stopwatch.GetTimestamp();
 
             if (_cmdBufAlt == 0)
             {
@@ -4006,6 +4124,169 @@ public sealed class VulkanDevice : IDisposable
             // Epoch state carries across the chunk boundary: pipeline barriers
             // synchronize prior command buffers in same-queue submission order.
             _device.ActiveHazards?.OnCommandBufferSwitch(_cmdBuf);
+        }
+
+        // #2239 V4: pipelined splits. Every split submission carries its own fence and goes into _inflight; the host only waits when it
+        // needs a buffer and `depth` submissions are already queued (it then retires the OLDEST, which is normally long done). Unlike
+        // SplitSubmit there is no once-per-forward limit, so a long prefill can split per half layer (watchdog budget per submission is
+        // unchanged) without the GPU idling through fence wait + host recording + submit at every boundary.
+        private readonly Queue<(nint Cmd, nint Fence)> _inflight = new();
+        private readonly Stack<nint> _freeCmd = new();
+        private readonly Stack<nint> _freeFence = new();
+        private readonly List<nint> _ownedFences = new();
+
+        /// <summary>Diagnostic (#2239 V4): host waits taken by <see cref="SplitSubmitPipelined"/> because the ring was full.</summary>
+        public long PipelinedRingWaits { get; private set; }
+
+        /// <summary>Diagnostic (#2239 V4): pipelined split submissions since construction.</summary>
+        public long PipelinedSplits { get; private set; }
+
+        /// <summary>
+        /// Diagnostic (#2239 split-gap): enables the host timestamp reads behind <see cref="DiagLastSubmitTicks"/> / <see cref="DiagRingWaitTicks"/>.
+        /// Off by default so the submit path pays no QueryPerformanceCounter reads; set by <c>VulkanQwen4ExpTransformerModel.SplitTraceEnabled</c>.
+        /// </summary>
+        internal static volatile bool DiagTiming;
+
+        /// <summary>Diagnostic (#2239 split-gap): <see cref="System.Diagnostics.Stopwatch"/> ticks right after the most recent <c>vkQueueSubmit</c> returned (only while <see cref="DiagTiming"/>).</summary>
+        internal long DiagLastSubmitTicks;
+
+        /// <summary>Diagnostic (#2239 split-gap): host ticks spent blocked in <see cref="SplitSubmitPipelined"/> on a full ring, accumulated.</summary>
+        internal long DiagRingWaitTicks;
+
+        /// <summary>
+        /// Diagnostic (#2239 split-gap): GPU-clock / host-clock correlation. Submits one buffer that writes a timestamp into
+        /// <paramref name="queryPool"/>[<paramref name="query"/>] and spins on its fence. Returns the host ticks before the submit and after
+        /// the spin: the GPU stamp lies between them. Must be called outside an open recording (between forwards). Leaves the
+        /// adaptive-wait history untouched.
+        /// </summary>
+        internal unsafe (long Before, long After) SyncTimestamp(nint queryPool, uint query)
+        {
+            System.Diagnostics.Debug.Assert(_inflight.Count == 0, "SyncTimestamp reuses _cmdBuf/_fence: no pipelined split may be in flight");
+            _device.ActiveHazards = null;
+            VulkanApi.vkResetCommandBuffer(_cmdBuf, 0).ThrowOnError("vkResetCommandBuffer SyncTimestamp");
+            var begin = new VkCommandBufferBeginInfo { sType = VkStructureType.CommandBufferBeginInfo, flags = VkCommandBufferUsageFlags.OneTimeSubmit };
+            VulkanApi.vkBeginCommandBuffer(_cmdBuf, begin).ThrowOnError("vkBeginCommandBuffer SyncTimestamp");
+            VulkanApi.vkCmdResetQueryPool(_cmdBuf, queryPool, query, 1);
+            VulkanApi.vkCmdWriteTimestamp(_cmdBuf, VkPipelineStageFlags.BottomOfPipe, queryPool, query);
+            VulkanApi.vkEndCommandBuffer(_cmdBuf).ThrowOnError("vkEndCommandBuffer SyncTimestamp");
+            nint cmdBufLocal = _cmdBuf;
+            var submit = new VkSubmitInfo { sType = VkStructureType.SubmitInfo, commandBufferCount = 1, pCommandBuffers = (nint)(&cmdBufLocal) };
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            _device.QueueSubmit(submit, _fence, "vkQueueSubmit SyncTimestamp");
+            while (true)
+            {
+                int s = VulkanApi.vkGetFenceStatus(_device._device, _fence);
+                if (s == 0) break;
+                if (s != 1) s.ThrowOnError("vkGetFenceStatus SyncTimestamp");
+            }
+            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+            nint fenceLocal = _fence;
+            VulkanApi.vkResetFences(_device._device, 1, fenceLocal).ThrowOnError("vkResetFences SyncTimestamp");
+            return (t0, t1);
+        }
+
+        /// <summary>
+        /// Mid-forward split with no host wait and no per-forward limit (#2239 V4): ends and submits everything recorded so far with a
+        /// private fence, then re-opens recording on a free command buffer. At most <paramref name="depth"/> split submissions are in
+        /// flight; beyond that the host waits for the oldest. Same-queue submission order plus the barriers already recorded keep the
+        /// dependency chain unchanged (bit-identical results), and the final <see cref="SubmitAndWait"/> fence covers every earlier split.
+        /// </summary>
+        public unsafe void SplitSubmitPipelined(int depth = 3)
+        {
+            if (depth < 1) throw new ArgumentOutOfRangeException(nameof(depth));
+            VulkanApi.vkEndCommandBuffer(_cmdBuf).ThrowOnError("vkEndCommandBuffer SplitSubmitPipelined");
+            long tRing = DiagTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            bool waited = false;
+
+            // Acquire the NEXT command buffer and the fence BEFORE the ended one is submitted and enqueued: a throw anywhere below then leaves
+            // _cmdBuf pointing at a buffer that is not in flight (the ended one, never submitted), so the next Begin() can reset it safely.
+            // Making room first: the ring holds at most `depth` submissions including the one about to be added.
+            while (_inflight.Count >= depth)
+            {
+                PipelinedRingWaits++;
+                waited = true;
+                RetireOldest(wait: true);
+            }
+            if (waited && DiagTiming) DiagRingWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tRing;
+            nint next;
+            if (_freeCmd.Count > 0) next = _freeCmd.Pop();
+            else
+            {
+                var cbai = new VkCommandBufferAllocateInfo
+                {
+                    sType = VkStructureType.CommandBufferAllocateInfo,
+                    commandPool = _pool,
+                    level = VkCommandBufferLevel.Primary,
+                    commandBufferCount = 1,
+                };
+                VulkanApi.vkAllocateCommandBuffers(_device._device, cbai, out next).ThrowOnError("vkAllocateCommandBuffers SplitSubmitPipelined");
+            }
+            nint fence;
+            if (_freeFence.Count > 0) fence = _freeFence.Pop();
+            else
+            {
+                try { fence = _device.CreateUnsignalledFence(); }
+                catch { _freeCmd.Push(next); throw; }
+                _ownedFences.Add(fence);
+            }
+            nint cmdBufLocal = _cmdBuf;
+            var submit = new VkSubmitInfo
+            {
+                sType = VkStructureType.SubmitInfo,
+                commandBufferCount = 1,
+                pCommandBuffers = (nint)(&cmdBufLocal),
+            };
+            try { _device.QueueSubmit(submit, fence, "vkQueueSubmit SplitSubmitPipelined"); }
+            catch { _freeCmd.Push(next); _freeFence.Push(fence); throw; }
+            if (DiagTiming) DiagLastSubmitTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            _inflight.Enqueue((_cmdBuf, fence));
+            PipelinedSplits++;
+            _cmdBuf = next;   // never aliases an in-flight buffer from here on
+
+            VulkanApi.vkResetCommandBuffer(_cmdBuf, 0).ThrowOnError("vkResetCommandBuffer SplitSubmitPipelined");
+            var begin = new VkCommandBufferBeginInfo
+            {
+                sType = VkStructureType.CommandBufferBeginInfo,
+                flags = VkCommandBufferUsageFlags.OneTimeSubmit,
+            };
+            VulkanApi.vkBeginCommandBuffer(_cmdBuf, begin).ThrowOnError("vkBeginCommandBuffer SplitSubmitPipelined");
+            _device.ActiveHazards?.OnCommandBufferSwitch(_cmdBuf);
+        }
+
+        /// <summary>Pipelined split submissions not yet retired (their fences are still tracked). Zero outside a forward.</summary>
+        internal int InFlightSplits => _inflight.Count;
+
+        /// <summary>Diagnostic / test hook (#2239 V4): times <see cref="DrainPipelined"/> found submissions left over from an aborted forward.</summary>
+        internal long OrphanDrains { get; private set; }
+
+        /// <summary>
+        /// Waits for and retires every pipelined split submission still in flight (no-op when none). Call before freeing or re-creating any
+        /// buffer or descriptor pool an earlier, possibly aborted, forward's submissions may still be reading.
+        /// </summary>
+        internal void DrainPipelined()
+        {
+            if (_inflight.Count == 0) return;
+            OrphanDrains++;
+            RetireAllPipelined();
+        }
+
+        private void RetireOldest(bool wait)
+        {
+            var (cmd, fence) = _inflight.Peek();   // dequeue only once the fence is retired: a throwing wait must not orphan the entry
+            nint f = fence;
+            if (wait)
+                VulkanApi.vkWaitForFences(_device._device, 1, f, waitAll: 1, ulong.MaxValue).ThrowOnError("vkWaitForFences SplitSubmitPipelined");
+            VulkanApi.vkResetFences(_device._device, 1, f).ThrowOnError("vkResetFences SplitSubmitPipelined");
+            _inflight.Dequeue();
+            _freeFence.Push(fence);
+            _freeCmd.Push(cmd);
+        }
+
+        /// <summary>After the final fence of a forward: every earlier pipelined split is complete (same queue), so recycle them all.</summary>
+        private void RetireAllPipelined()
+        {
+            // Waiting is free here (the later submission's fence already signalled) and guards against a caller that skipped the final wait.
+            while (_inflight.Count > 0) RetireOldest(wait: true);
         }
 
         /// <summary>
@@ -4114,8 +4395,11 @@ public sealed class VulkanDevice : IDisposable
                 VulkanApi.vkDestroyFence(_device._device, _fence, 0);
                 _fence = 0;
             }
+            if (_inflight.Count > 0) { try { RetireAllPipelined(); } catch { } }
+            foreach (var f in _ownedFences) VulkanApi.vkDestroyFence(_device._device, f, 0);
+            _ownedFences.Clear();
             _cmdBuf = 0; _cmdBufAlt = 0;
-            _device.DestroyPrivateCommandPool(_pool);   // frees both command buffers
+            _device.DestroyPrivateCommandPool(_pool);   // frees every command buffer allocated from it (incl. the pipelined ring)
         }
     }
 

@@ -28,40 +28,113 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
     {
         if (adapter is null) return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState);
-        if (mtpState is not null)
-            throw new NotSupportedException("CUDA Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
+        // The whole-model forward validates (single-slot memo); only the split host's head window skips it (ForwardHead, admitted by the host).
+        ValidateLoraAdapter(adapter);
+        // #2131: a zero delta would still turn -0 into +0 at every site; the base forward is bit-identical. It is exactly a no-adapter request, so the MTP state goes through
+        // (its hidden-row capture must happen, or the next draft seeds from stale rows).
+        if (LoraScale.IsZero(adapter))
+            return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState);
+        StageLora(adapter, tokenIds.Length);
+        _lora = adapter;
+        try { return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState); }
+        finally { _lora = null; }
+    }
+
+    /// <summary>
+    /// <c>ForwardHead</c> with a LoRA adapter (a <see cref="LayerWindowLoraAdapter"/> over the head's layers, #2143): stages the factors on THIS device as F16 and runs
+    /// the head's layers with the adapter applied, like the whole-model forward.
+    /// </summary>
+    internal ITensor ForwardHead(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache, ILoraAdapter? adapter)
+    {
+        if (adapter is null || LoraScale.IsZero(adapter)) return ForwardHead(tokenIds, positions, kvCache);   // #2131: a zero delta is the base forward, bit-identical
+        StageLora(adapter, tokenIds.Length);
+        _lora = adapter;
+        try { return ForwardHead(tokenIds, positions, kvCache); }
+        finally { _lora = null; }
+    }
+
+    /// <summary>Validates the adapter against this model's layers (before any compute).</summary>
+    internal void ValidateHeadAdapter(ILoraAdapter adapter) => ValidateLoraAdapter(adapter);
+
+    /// <summary>
+    /// Stages <paramref name="adapter"/>'s factors on this device (F16) and sizes the stage-1 tmp for <paramref name="rows"/> tokens, both admitted against free VRAM
+    /// (<see cref="CudaAdmission"/>, like <c>CudaWindowLora</c>): a shortfall is a <see cref="DotLLM.Core.Configuration.DeviceMemoryAdmissionException"/>, a factor dtype or
+    /// value the device cannot hold a <see cref="LoraNotSupportedException"/>. Nothing is allocated before admission, and on a refusal the previous adapter's factors stay
+    /// live. Steady state (same adapter, tmp large enough) checks nothing and allocates nothing.
+    /// </summary>
+    private void StageLora(ILoraAdapter adapter, int rows)
+    {
         _context.MakeCurrent();
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA Qwen3.5 hybrid: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
-        ValidateLoraAdapter(adapter);
+        if (!_loraReleasedRoots.IsEmpty) DrainReleasedHeadLora();
+        // No ValidateLoraAdapter here: the split host admitted this window (ValidateHeadAdapter, cached per adapter), and the head's single-slot validation cache
+        // would re-walk the adapter on every step of interleaved requests with different adapters (#2152 review item 5).
         if (!ReferenceEquals(_loraWeights?.Source, adapter))
         {
-            // Stage first: if it throws (F16 range, dtype, OOM) the previous adapter's factors are still live and still the active ones.
-            var staged = CudaLoraWeightsF16.Stage(adapter);
+            // Stage (CudaLoraWeightsF16.Stage admits its F16 factors against free VRAM before allocating, #2140): if it throws the previous adapter's factors are still
+            // live (they are freed only once the new ones exist, so they count as used).
+            CudaLoraWeightsF16 staged;
+            try { staged = CudaLoraWeightsF16.Stage(adapter); }
+            catch (LoraNotSupportedException) { throw; }
+            catch (Exception ex) when (ex is NotSupportedException or ArgumentException)
+            {
+                // A factor dtype or value this device cannot hold (e.g. Q8_0 factors, an F16 overflow): typed, so the server answers 4xx, not 500.
+                throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' cannot be staged on this CUDA device: {ex.Message}");
+            }
             var old = _loraWeights;
             _loraWeights = staged;
             DeviceAllocEpoch++;   // a graph captured ahead baked the old factor pointers
             old?.Dispose();
         }
-        long need = (long)tokenIds.Length * adapter.Rank;
-        long needBytes = need * (LoraTmpBf16 ? sizeof(ushort) : sizeof(float));
+        long needBytes = (long)rows * adapter.Rank * (LoraTmpBf16 ? sizeof(ushort) : sizeof(float));
         if (_loraTmp == 0 || _loraTmpBytes < needBytes)
         {
+            CudaAdmission.EnsureFits($"LoRA delta scratch for {rows} rows x rank {adapter.Rank}", needBytes, releasedBytes: _loraTmpBytes,
+                remedies: "Use a lower-rank adapter, a shorter prompt chunk, or free GPU memory");
             if (_loraTmp != 0) CudaDriverApi.cuMemFree_v2(_loraTmp);
             _loraTmp = 0; _loraTmpBytes = 0;   // freed: nothing may use the old pointer even if the allocation below fails
             DeviceAllocEpoch++;                // a graph captured ahead baked the old tmp pointer
             CudaDriverApi.cuMemAlloc_v2(out _loraTmp, (nuint)needBytes).ThrowOnError();
             _loraTmpBytes = needBytes;
         }
-        _lora = adapter;
-        try { return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState: null); }
-        finally { _lora = null; }
+    }
+
+    // Adapters released by their owner (#2143), as roots: the staged factors of a view of one (the split host's head window) go with it. Drained on the forward thread.
+    private readonly System.Collections.Concurrent.ConcurrentQueue<ILoraAdapter> _loraReleasedRoots = new();
+
+    /// <summary>Queues the release of this head's staged factors when they belong to <paramref name="adapter"/> or a view of it; freed at the next adapter forward. Any thread.</summary>
+    /// <param name="adapter">The released adapter.</param>
+    internal void ReleaseAdapter(ILoraAdapter adapter) => _loraReleasedRoots.Enqueue(LoraAdapterIdentity.Root(adapter));
+
+    private void DrainReleasedHeadLora()
+    {
+        while (_loraReleasedRoots.TryDequeue(out var root))
+        {
+            if (_loraValidated is { } v && ReferenceEquals(LoraAdapterIdentity.Root(v), root)) _loraValidated = null;
+            if (_loraWeights is { } staged && ReferenceEquals(LoraAdapterIdentity.Root(staged.Source), root))
+            {
+                _loraWeights = null;
+                DeviceAllocEpoch++;   // a graph captured ahead baked these factor pointers
+                staged.Dispose();
+            }
+        }
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>Admission surface: the forward's own site / shape validation, reported as a refusal before any request runs (#2143). Device staging (F16 range, VRAM) is checked when the factors are staged.</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        try { ValidateLoraAdapter(adapter); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException and not LoraNotSupportedException)
+        { throw new LoraNotSupportedException(ex.Message); }
     }
 
     /// <summary>Every adapted site must exist on that layer kind with the base projection's shape (checked before anything is enqueued).</summary>
     private void ValidateLoraAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaQwen3HybridDenseTransformerModel));   // #2171
         var entries = adapter.EnumerateWeights()
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
         var kinds = _layout.LayerKind;
@@ -75,15 +148,15 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
             bool gdn = kinds[layer] == HybridLayerKind.GatedDeltaNet;
             (int inDim, int outDim) = proj switch
             {
-                "in_proj_qkv" when gdn => (lw.Gdn!.Value.QkvInputDim, lw.Gdn.Value.QkvOutputDim),
-                "in_proj_z" when gdn => (lw.Gdn!.Value.GateInputDim, lw.Gdn.Value.GateOutputDim),
-                "in_proj_a" when gdn => (lw.Gdn!.Value.AlphaInputDim, lw.Gdn.Value.AlphaOutputDim),
-                "in_proj_b" when gdn => (lw.Gdn!.Value.BetaInputDim, lw.Gdn.Value.BetaOutputDim),
-                "out_proj" when gdn => (lw.Gdn!.Value.OutInputDim, lw.Gdn.Value.OutOutputDim),
-                "q_proj" when !gdn => (lw.FullAttn!.Value.QInputDim, lw.FullAttn.Value.QOutputDim),
-                "k_proj" when !gdn => (lw.FullAttn!.Value.KInputDim, lw.FullAttn.Value.KOutputDim),
-                "v_proj" when !gdn => (lw.FullAttn!.Value.VInputDim, lw.FullAttn.Value.VOutputDim),
-                "o_proj" when !gdn => (lw.FullAttn!.Value.OInputDim, lw.FullAttn.Value.OOutputDim),
+                "in_proj_qkv" when gdn && lw.Gdn is not null => (lw.Gdn.Value.QkvInputDim, lw.Gdn.Value.QkvOutputDim),
+                "in_proj_z" when gdn && lw.Gdn is not null => (lw.Gdn.Value.GateInputDim, lw.Gdn.Value.GateOutputDim),
+                "in_proj_a" when gdn && lw.Gdn is not null => (lw.Gdn.Value.AlphaInputDim, lw.Gdn.Value.AlphaOutputDim),
+                "in_proj_b" when gdn && lw.Gdn is not null => (lw.Gdn.Value.BetaInputDim, lw.Gdn.Value.BetaOutputDim),
+                "out_proj" when gdn && lw.Gdn is not null => (lw.Gdn.Value.OutInputDim, lw.Gdn.Value.OutOutputDim),
+                "q_proj" when !gdn && lw.FullAttn is not null => (lw.FullAttn.Value.QInputDim, lw.FullAttn.Value.QOutputDim),
+                "k_proj" when !gdn && lw.FullAttn is not null => (lw.FullAttn.Value.KInputDim, lw.FullAttn.Value.KOutputDim),
+                "v_proj" when !gdn && lw.FullAttn is not null => (lw.FullAttn.Value.VInputDim, lw.FullAttn.Value.VOutputDim),
+                "o_proj" when !gdn && lw.FullAttn is not null => (lw.FullAttn.Value.OInputDim, lw.FullAttn.Value.OOutputDim),
                 "gate_proj" => (lw.GateInputDim, lw.GateOutputDim),
                 "up_proj" => (lw.UpInputDim, lw.UpOutputDim),
                 "down_proj" => (lw.DownInputDim, lw.DownOutputDim),
@@ -112,28 +185,32 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
             _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmp, y, seqLen, inDim, outDim, rank, scale, _stream.Handle, rankA, LoraTmpBf16);
     }
 
-    // LoRA stage-1 tmp[rows, rank] storage (#2110): F32 by default (a measured precision-rule-1 exception, docs/PRECISION.md E22: BF16 tmp is measurably lossy for
-    // cancelling adapters, CUDA KL 1.1e-3 / 2.1e-3). DOTLLM_LORA_TMP=bf16 opts in to BF16 tmp (2 bytes, widened on read, F32 accumulate); f32 is also accepted.
+    // LoRA stage-1 tmp[rows, rank] storage (#2110): BF16 by default since 2026-12-03 (docs/PRECISION.md E22: the F32 exception was withdrawn; the CUDA KL 1e-3 that motivated it is the W2A8 int8-activation noise floor,
+    // not the rounding's cost). DOTLLM_LORA_TMP=f32 opts out to F32 tmp (4 bytes); bf16 is also accepted (2 bytes, widened on read, F32 accumulate).
     private static bool? s_loraTmpBf16Env;
 
     /// <summary>Test hook: the staged adapter and whether its device factors are still live (a failed re-staging must leave the previous adapter intact).</summary>
     internal (ILoraAdapter? Source, bool Live) LoraWeightsStateForTest => (_loraWeights?.Source, _loraWeights is { IsDisposed: false });
 
+    /// <summary>Parses <c>DOTLLM_LORA_TMP</c> once (throws an <see cref="ArgumentException"/> naming the bad value); called at model load so a typo never surfaces mid-decode.</summary>
+    internal static void ValidateLoraTmpEnv() => _ = LoraTmpBf16FromEnv();
+
     private static bool LoraTmpBf16FromEnv() => s_loraTmpBf16Env ??= ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
 
-    /// <summary>Unset or <c>f32</c> means F32 (the default), <c>bf16</c> means BF16; any other value (for example <c>fp32</c>) is an error rather than a silent default.</summary>
-    internal static bool ParseLoraTmpEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? false
-        : v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
-        : throw new ArgumentException($"DOTLLM_LORA_TMP='{v}' is not one of f32, bf16.");
+    /// <summary>Unset or <c>bf16</c> means BF16 (the default since 2026-12-03, docs/PRECISION.md E22), <c>f32</c> means F32 (the opt-out); any other value (for example <c>fp32</c>) is an error rather than a silent default.</summary>
+    internal static bool ParseLoraTmpEnv(string? v) => CudaMoeLoraHook.ParseTmpEnv(v, allowQ8: false) == CudaMoeLoraHook.TmpStorage.Bf16;   // q8_0 (Qwen4-Exp only, #2228) is ignored with a one-time warning here, never an error mid-forward
 
     /// <summary>
-    /// Store the stage-1 <c>tmp[rows, rank]</c> as BF16 (2 bytes, widened on read, F32 accumulate) instead of F32 (#2110). Default off (F32);
-    /// <c>DOTLLM_LORA_TMP=bf16</c> or this override (tests) turns it on. Part of the captured graph body, so a change takes effect on the next capture
+    /// Store the stage-1 <c>tmp[rows, rank]</c> as BF16 (2 bytes, widened on read, F32 accumulate) instead of F32 (#2110). Default on (BF16);
+    /// <c>DOTLLM_LORA_TMP=f32</c> or this override (tests) turns it off. Part of the captured graph body, so a change takes effect on the next capture
     /// (the ahead capture is invalidated when it flips).
     /// </summary>
     internal bool? LoraTmpBf16Override { get; set; }
 
     private bool LoraTmpBf16 => LoraTmpBf16Override ?? LoraTmpBf16FromEnv();
+
+    /// <summary>The tmp mode as part of the decode-graph key: irrelevant (false) when no adapter is active, so a plain decode never reads the env.</summary>
+    private bool GraphTmpBf16 => _lora is not null && LoraTmpBf16;
 
     /// <summary>Test seam (mutants), default none.</summary>
     internal enum LoraMutantCuda { None, ApplyTwice, SkipAll, DropScale, RankOffByOne, StaleGraphKey }

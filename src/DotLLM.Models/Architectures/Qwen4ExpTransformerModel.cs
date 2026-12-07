@@ -35,6 +35,10 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
     /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
     private readonly record struct MatRef(nint Ptr, QuantizationType Qt, int In, int Out);
 
     private sealed class GrWeights
@@ -77,6 +81,13 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
     private readonly int _hidden, _hc, _lowRank, _numGdn, _numQsa;
     private readonly float _eps;
     private readonly ComputeThreadPool? _threadPool;
+    private Qwen4ExpPleHostPool? _pleHostPool;   // shared by every PLE branch; disposed with the model (#2239)
+
+    /// <summary>Test hook (#2239): the host-step pool holder shared by every PLE branch of this model.</summary>
+    internal Qwen4ExpPleHostPool? PleHostPool => _pleHostPool;
+
+    /// <summary>Test hook (#2239): this model's PLE branches.</summary>
+    internal IEnumerable<Qwen4ExpPleBranch> PleBranches => _blocks.Where(b => b.Ple is not null).Select(b => b.Ple!);
     private readonly bool _ownsPool;
     private readonly List<nint> _owned;
     private readonly Qwen4ExpSequenceState _defaultState;
@@ -272,6 +283,8 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
 
         var blocks = new Block[config.NumLayers];
         int gdnOrd = 0, qsaOrd = 0, pleOrd = 0;
+        // ONE host-step pool for every PLE layer of this model (the model disposes it; a branch must not create its own).
+        var pleHostPool = new Qwen4ExpPleHostPool(pool);
         for (int il = 0; il < config.NumLayers; il++)
         {
             string b = $"blk.{il}.";
@@ -322,7 +335,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
                     F32(b + "ple_norm_key.weight", hcDim), F32(b + "ple_norm_query.weight", hcDim), F32(b + "ple_norm_conv.weight", hcDim),
                     Qwen4ExpPle.TransposeConvWeight(convRaw, hcDim, ple.ConvKernel),
                     Projection(Mat(b + "ple_key.weight"), pool), Projection(Mat(b + "ple_value.weight"), pool),
-                    tableOptions: null, tableScale: tableScale);
+                    tableOptions: null, tableScale: tableScale, hostPool: pleHostPool);
                 block.PleOrdinal = pleOrd++;
             }
             blocks[il] = block;
@@ -330,6 +343,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
 
         var model = new Qwen4ExpTransformerModel(config, gguf, blocks, head, embPtr, embDesc.QuantizationType, output,
                                                  pool, ownsPool: pool is not null, owned, lora);
+        model._pleHostPool = pleHostPool;
         model._ropeCos = ropeCos; model._ropeSin = ropeSin;   // shared with the MTP head's QSA layer (AttachMtpHead)
         return model;
     }
@@ -488,6 +502,13 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
 
     // ───────────────────────────── projections ─────────────────────────────
 
+    /// <summary>
+    /// A host GEMM projection over a mapped weight, for GPU hosts that run the n-gram (PLE) branch on the host (CUDA, #2168): the same
+    /// <see cref="GemmSpan"/> the CPU model uses, single-threaded when <paramref name="pool"/> is null.
+    /// </summary>
+    internal static Qwen4ExpProjection HostProjection(nint weights, QuantizationType qt, int inDim, int outDim, ComputeThreadPool? pool = null)
+        => Projection(new MatRef(weights, qt, inDim, outDim), pool);
+
     private static Qwen4ExpProjection Projection(MatRef w, ComputeThreadPool? pool, Qwen4ExpLoraContext? lora = null, int layer = -1, string? loraName = null)
     {
         if (lora is null || loraName is null)
@@ -542,7 +563,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
             case QuantizationType.IQ4_NL:
                 MatMul.GemmLegacyQuantOrDequant((byte*)weights, qt, b, c, m, k, n, pool, null); return;
             default:
-                MatMul.GemmDequantRows((byte*)weights, qt, b, c, m, k, n, pool: null); return;
+                MatMul.GemmDequantRows((byte*)weights, qt, b, c, m, k, n, pool); return;   // row-parallel: every row is one thread's, so threading is bit-identical (#2184)
         }
     }
 
@@ -567,7 +588,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
     /// LoRA (#845): the adapter's delta <c>y += (alpha / rank) (x B) A</c> is added after the base GEMM of every adapted projection - QSA
     /// q/k/v/o, Gated-DeltaNet in_proj_qkv/z/a/b + out_proj, routed-expert gate/up/down - and never merged into the weights, so adapters switch
     /// per call. An adapter targeting anything else, a name on the wrong layer kind or a mis-shaped factor is rejected before any compute
-    /// (<see cref="NotSupportedException"/> / <see cref="ArgumentException"/>), see <c>Qwen4ExpLoraContext.Validate</c>. Model-owned state.
+    /// (<see cref="LoraNotSupportedException"/> naming the site, before any state is touched), see <c>Qwen4ExpLoraContext.RequireAcceptable</c>. Model-owned state.
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
         => ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, snapRows: 0, adapter: adapter);
@@ -577,13 +598,18 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
                            Qwen4ExpSequenceState state, IKvCache? kvCache, bool lastTokenLogitsOnly, ILoraAdapter? adapter)
         => ForwardCore(tokenIds, positions, deviceId, state, kvCache, lastTokenLogitsOnly, snapRows: 0, adapter: adapter);
 
+    /// <inheritdoc/>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+        => Qwen4ExpLoraContext.RequireAcceptable(adapter, Config, l => (uint)l < (uint)_blocks.Length && _blocks[l].Edge0 is not null, nameof(Qwen4ExpTransformerModel));
+
     private ILoraAdapter? _validatedAdapter;
     private readonly Qwen4ExpLoraContext _lora;
 
+    /// <summary>Whole-adapter admission (<see cref="RequireAdapterAcceptable"/>: DoRA, sites, shapes, Edge0 MoE sites), cached per adapter instance; runs before any state is touched.</summary>
     private void ValidateAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _validatedAdapter)) return;
-        Qwen4ExpLoraContext.Validate(adapter, Config);
+        RequireAdapterAcceptable(adapter);
         _validatedAdapter = adapter;
     }
 
@@ -650,6 +676,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
                                 Qwen4ExpMtpState? mtp = null)
     {
         ArgumentNullException.ThrowIfNull(state);
+        if (adapter is not null) ValidateAdapter(adapter);   // #2252 review: whole-adapter admission before the state reset / any row invalidation below
         int T = tokenIds.Length;
         if (T == 0 || T != positions.Length) throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
         if (ReferenceEquals(state, _defaultState) && positions[0] == 0 && state.Length != 0) state.Reset();
@@ -668,7 +695,6 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
         _snapValid = false;   // any forward moves the live state on: earlier row snapshots no longer describe it
         foreach (var p in state.Ple) p?.InvalidateRows();
         foreach (var q in state.Qsa) q?.Indexer.InvalidateRows();
-        if (adapter is not null) ValidateAdapter(adapter);
         if (snapRows > 0) BeginRowRecording(state, snapRows, T);
         _lora.Adapter = adapter;   // consulted by the projections for the duration of this call only (not reentrant, like TransformerModel)
         try
@@ -723,7 +749,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
             if (!externalEmbeddings.IsEmpty && Config.Qwen4Exp!.Ple is { } pleCfg)
             {
                 pleIdBuf = ArrayPool<int>.Shared.Rent(T);
-                int stand = pleCfg.ImageTokenId ?? pleCfg.EosTokenId;
+                int stand = pleCfg.PadTokenId;
                 for (int t = 0; t < T; t++) pleIdBuf[t] = tokenIds[t] == ExternalEmbeddingToken ? stand : tokenIds[t];
                 pleIds = pleIdBuf.AsSpan(0, T);
             }
@@ -740,7 +766,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
                     ple.Apply(pleIds, state.Ple[il]!, res.AsSpan(0, T * row));
 
                 // ── token mixer ──
-                GrRead(blk.AttnGr, res, xn, low, mix, h, gains, T, wantInject: true);
+                GrRead(blk.AttnGr, res, xn, low, mix, h, gains, T, wantInject: true, Qwen4ExpLoraSites.AttnHc, il);
                 if (blk.Gdn is { } g)
                     ForwardGdn(g, blk.GdnOrdinal, il, h, y, T, state.Gdn, snapRows);
                 else
@@ -748,7 +774,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
                 Qwen4ExpGatedResidual.Write(res.AsSpan(0, T * row), y, gains, S, H, T);
 
                 // ── MoE ──
-                GrRead(blk.FfnGr, res, xn, low, mix, h, gains, T, wantInject: true);
+                GrRead(blk.FfnGr, res, xn, low, mix, h, gains, T, wantInject: true, Qwen4ExpLoraSites.MlpHc, il);
                 if (blk.Edge0 is { } e0)
                     Edge0LatentMoe.ForwardBf16Router(_edge0Pack!, il, e0.RouterBf16, Config.Moe!.NumExpertsPerTok, Config.Moe.NormTopKProb, e0.Shared,
                         h.AsSpan(0, T * H), y.AsSpan(0, T * H), T, _threadPool);
@@ -764,7 +790,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
             if (mtp is not null) mtp.SetCapturedRows(res.AsSpan(0, T * row), T);
 
             // ── head mixer (replaces the final norm) + LM head ──
-            GrRead(_head, res, xn, low, mix, h, gains, T, wantInject: false);
+            GrRead(_head, res, xn, low, mix, h, gains, T, wantInject: false, Qwen4ExpLoraSites.HeadHc, Qwen4ExpLoraSites.HeadLayer);
             if (Trace is { } trh) trh("hidden_final", h.AsSpan(0, T * H), T, H);
 
             int rows = lastTokenLogitsOnly ? 1 : T;
@@ -792,17 +818,23 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
     }
 
     /// <summary>GR read: group-RMS → low-rank mix → block input <paramref name="h"/>; and the write gains when requested.</summary>
-    private void GrRead(GrWeights gr, float[] res, float[] xn, float[] low, float[] mix, float[] h, float[] gains, int T, bool wantInject)
+    // loraStem: the adapter module stem of this mixer (Qwen4ExpLoraSites), or null when it takes no adapter (the MTP head's mixers); loraLayer is its layer.
+    private void GrRead(GrWeights gr, float[] res, float[] xn, float[] low, float[] mix, float[] h, float[] gains, int T, bool wantInject,
+                        string? loraStem = null, int loraLayer = -1)
     {
         int H = _hidden, S = _hc, row = S * H;
+        bool lora = loraStem is not null && _lora.Adapter is not null;
         Qwen4ExpGatedResidual.GroupRmsNorm(res, gr.Norm, S, H, _eps, xn, T);
         GemmSpan(gr.Down, xn, low, T, _threadPool);
+        if (lora) _lora.Apply(loraLayer, loraStem + Qwen4ExpLoraSites.Down, xn.AsSpan(0, T * row), low.AsSpan(0, T * _lowRank), T, row, _lowRank);   // before the low-rank activation
         Qwen4ExpGatedResidual.ActivateLowRank(low.AsSpan(0, T * _lowRank), S);
         GemmSpan(gr.Up, low, mix, T, _threadPool);
+        if (lora) _lora.Apply(loraLayer, loraStem + Qwen4ExpLoraSites.Up, low.AsSpan(0, T * _lowRank), mix.AsSpan(0, T * row), T, _lowRank, row);   // before the mix-and-mean
         Qwen4ExpGatedResidual.MixAndMean(mix.AsSpan(0, T * row), xn, S, H, h, T);
         if (wantInject && gr.Inject is { } inj)
         {
             GemmSpan(inj, xn, gains, T, _threadPool);
+            if (lora) _lora.Apply(loraLayer, loraStem + Qwen4ExpLoraSites.Inject, xn.AsSpan(0, T * row), gains.AsSpan(0, T * S), T, row, S);   // before the inject-gain activation
             Qwen4ExpGatedResidual.InjectGains(gains.AsSpan(0, T * S), S);
         }
     }
@@ -925,7 +957,8 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
         {
             int uniqueCount = MoeSwiGluMlp.Route(
                 x.AsSpan(0, T * H), moe.Gate, assignExpert, assignWeight, cursors, bucketTokens, bucketSlots, unique,
-                ne, k, H, T, moe.NormTopKProb);
+                ne, k, H, T, moe.NormTopKProb,
+                loraAdapter: layer >= 0 ? _lora.Adapter : null, loraLayer: layer, routerLora: true);   // #2252: the router delta joins the logits before softmax / top-k
             RoutingTrace?.Invoke(layer, T, k, assignExpert.AsSpan(0, total));
 
             long gateRow = Dequantize.RowByteSize((long)inter * H, moe.GateExpsRawQt);
@@ -941,7 +974,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
                 ne, k, H, inter, T,
                 moe.SharedGateProj, moe.SharedUpProj, moe.SharedDownProj, moe.SharedIntermediateSize,
                 moe.SharedExpertGate is null ? ReadOnlySpan<float>.Empty : moe.SharedExpertGate,
-                loraAdapter: _lora.Adapter, loraLayer: layer, threadPool: _threadPool);
+                loraAdapter: layer >= 0 ? _lora.Adapter : null, loraLayer: layer, threadPool: _threadPool, sharedLora: true);   // #2252: shared expert + shared-expert gate
         }
         finally
         {
@@ -1305,6 +1338,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
         // #1927: free this thread's CPU kernel scratch (attention tiles, split-KV partials, Q4_K row-lane tile); an owned pool trims its
         // workers when it is disposed.
         DotLLM.Cpu.Kernels.CpuKernelScratch.Trim(null);
+        _pleHostPool?.Dispose();
         if (_ownsPool) _threadPool?.Dispose();
         _defaultState.Dispose();
         foreach (var b in _blocks) b.Ple?.Prefetcher?.Dispose();

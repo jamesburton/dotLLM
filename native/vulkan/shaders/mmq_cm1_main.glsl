@@ -94,6 +94,21 @@ layout(set = 0, binding = 3, std430) writeonly buffer BufC   { float c[]; };
 #ifdef MMQ_GROUPED
 layout(set = 0, binding = 4, std430) readonly  buffer BufOff { uint offsets[]; };   // [E+1] group offsets (+ tile list)
 #endif
+#ifdef MMQ_GATEUP
+// #2239 P4: shared-expert gate + up in ONE dispatch (Q8_0 only, dense). Binding 0 = gate weights, binding 4 = up weights (both [M, K] packed, in place).
+// A workgroup owns 32 output rows of BOTH: LDS rows 0..31 stage gate rows, 32..63 up rows (warp 0 = gate accumulators, warp 1 = up), the SAME
+// token tile feeds both, and the epilogue exchanges the up accumulators through LDS and writes silu(gate) * up. C is [N, M] = the SwiGLU output.
+#ifndef MMQ_Q8_0
+#error "MMQ_GATEUP supports Q8_0 only"
+#endif
+layout(set = 0, binding = 4, std430) readonly buffer BufW2 { uint16_t w2_16[]; };
+shared float gu_x[(MMQ_WM / 16u) * (MMQ_WN / 16u) * 4u * 64u];
+#define A_ROW(mb, local) (((mb) + ((local) & 31u)) | (((local) >> 5u) << 30u))
+#define A_MROWS 32u
+#else
+#define A_ROW(mb, local) ((mb) + (local))
+#define A_MROWS BM
+#endif
 
 layout(push_constant) uniform PushConstants {
     uint M;          // weight rows (per expert when grouped)
@@ -135,8 +150,19 @@ struct block_a_prefetch { uint qs; float d; };
 // Block kb (32 elements) of weight row `row`; lane loadr (0..7) takes int8 lanes 4*loadr .. 4*loadr+3.
 block_a_prefetch block_a_load(uint row, uint kb, uint loadr) {
     block_a_prefetch blk;
+#ifdef MMQ_GATEUP
+    bool isUp = (row >> 30u) != 0u;
+    row &= 0x3FFFFFFFu;
+#endif
     if (row >= pc.M || kb >= g_kBlocks) { blk.qs = 0u; blk.d = 0.0; return blk; }
     uint base = (g_aRowBase + row) * pc.rowStride + kb * 17u;   // 34-byte block = 17 uint16
+#ifdef MMQ_GATEUP
+    if (isUp) {
+        blk.d = float(uint16BitsToHalf(w2_16[base]));
+        blk.qs = uint(w2_16[base + 1u + 2u * loadr]) | (uint(w2_16[base + 2u + 2u * loadr]) << 16);
+        return blk;
+    }
+#endif
     blk.d = float(uint16BitsToHalf(w16[base]));
     blk.qs = uint(w16[base + 1u + 2u * loadr]) | (uint(w16[base + 2u + 2u * loadr]) << 16);
     return blk;
@@ -343,6 +369,14 @@ void main() {
 #else
     // L2-friendly order: consecutive workgroups sweep the N tiles of a group of M tiles whose weights fit GROUP_A_BUDGET,
     // so a weight panel is reused from L2 by every token tile before the next group streams in.
+#ifdef MMQ_GATEUP
+    // 1.1 MB per weight matrix: L2-resident, so no swizzle. x = 32-row pair tile, y = token tile.
+    uint ir = gl_WorkGroupID.x;
+    uint ic = gl_WorkGroupID.y;
+    g_aRowBase = 0u;
+    g_bRowBase = ic * BN;
+    g_bRowLimit = pc.N - g_bRowBase;
+#else
     uint blocks_m = (pc.M + BM - 1u) / BM;
     uint blocks_n = (pc.N + BN - 1u) / BN;
 #if defined(MMQ_Q8_0)
@@ -369,6 +403,7 @@ void main() {
     g_bRowBase = ic * BN;
     g_bRowLimit = pc.N - g_bRowBase;
 #endif
+#endif
 
     uint tid = gl_LocalInvocationID.x;
     uint warp_i = gl_SubgroupID;
@@ -393,12 +428,12 @@ void main() {
 
     uint kBlocks = pc.K / BK;
     g_kBlocks = kBlocks;
-    uint mBase = ir * BM;
+    uint mBase = ir * A_MROWS;
 
     // Prefetch the first K step.
     [[unroll]] for (uint li = 0u; li < A_LOADS; li++)
         [[unroll]] for (uint ks = 0u; ks < BK_STEP; ks++)
-            pre_a[li * BK_STEP + ks] = block_a_load(mBase + loadc_a + li * A_LOADSTRIDE, ks, loadr_a);
+            pre_a[li * BK_STEP + ks] = block_a_load(A_ROW(mBase, loadc_a + li * A_LOADSTRIDE), ks, loadr_a);
     [[unroll]] for (uint li = 0u; li < B_LOADS; li++)
         [[unroll]] for (uint ks = 0u; ks < BK_STEP; ks++)
             pre_b[li * BK_STEP + ks] = block_b_load(loadc_b + li * B_LOADSTRIDE < BN ? loadc_b + li * B_LOADSTRIDE : 0xFFFFFFFFu, ks, loadr_b);
@@ -421,7 +456,7 @@ void main() {
         if (next < kBlocks) {
             [[unroll]] for (uint li = 0u; li < A_LOADS; li++)
                 [[unroll]] for (uint ks = 0u; ks < BK_STEP; ks++)
-                    pre_a[li * BK_STEP + ks] = block_a_load(mBase + loadc_a + li * A_LOADSTRIDE, next + ks, loadr_a);
+                    pre_a[li * BK_STEP + ks] = block_a_load(A_ROW(mBase, loadc_a + li * A_LOADSTRIDE), next + ks, loadr_a);
             [[unroll]] for (uint li = 0u; li < B_LOADS; li++)
                 [[unroll]] for (uint ks = 0u; ks < BK_STEP; ks++)
                     pre_b[li * BK_STEP + ks] = block_b_load(loadc_b + li * B_LOADSTRIDE < BN ? loadc_b + li * B_LOADSTRIDE : 0xFFFFFFFFu, next + ks, loadr_b);
@@ -485,6 +520,27 @@ void main() {
         barrier();
     }
 
+#ifdef MMQ_GATEUP
+    // warp 1 (up) hands its accumulators to warp 0 (gate): same (r, cc, e) fragment slot = same output row and token column.
+    if (warp_r == 1u) {
+        [[unroll]] for (uint i = 0u; i < CMS_ROW * CMS_COL * CM_ELEMS; i++) gu_x[i * 64u + cm_lane()] = sums[i];
+    }
+    barrier();
+    if (warp_r == 0u) {
+        [[unroll]] for (uint r = 0u; r < CMS_ROW; r++) {
+            [[unroll]] for (uint cc = 0u; cc < CMS_COL; cc++) {
+                uint t = (r * CMS_COL + cc) * CM_ELEMS;
+                [[unroll]] for (uint e = 0u; e < CM_ELEMS; e++) {
+                    uint row_g = mBase + r * TM + cm_elem_row(e);
+                    uint col_l = cc * TN + elem_col0;
+                    float g = sums[t + e];
+                    float u = gu_x[(t + e) * 64u + cm_lane()];
+                    if (row_g < pc.M && col_l < g_bRowLimit) c[(g_bRowBase + col_l) * pc.M + row_g] = (g / (1.0 + exp(-g))) * u;
+                }
+            }
+        }
+    }
+#else
     uint dr = mBase + a_row0;
     [[unroll]] for (uint r = 0u; r < CMS_ROW; r++) {
         [[unroll]] for (uint cc = 0u; cc < CMS_COL; cc++) {
@@ -496,4 +552,5 @@ void main() {
             }
         }
     }
+#endif
 }

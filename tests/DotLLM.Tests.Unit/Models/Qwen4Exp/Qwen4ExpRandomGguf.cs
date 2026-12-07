@@ -47,6 +47,8 @@ internal sealed record Q4eQuant
     public QuantizationType HcDown { get; init; } = QuantizationType.F32;
     /// <summary>Gated-residual up projections (F32 unless a fixture mirrors the ISTA files' BF16 ones, #823).</summary>
     public QuantizationType HcUp { get; init; } = QuantizationType.F32;
+    /// <summary>Gated-residual inject projections (F32 unless a fixture mirrors the real 35B file's Q8_0 <c>down_inject</c>, #2239 V4).</summary>
+    public QuantizationType HcInject { get; init; } = QuantizationType.F32;
     public QuantizationType Embed { get; init; } = QuantizationType.F32;
     public QuantizationType Table { get; init; } = QuantizationType.F32;
     public QuantizationType Indexer { get; init; } = QuantizationType.F32;
@@ -72,6 +74,10 @@ internal sealed record Q4eQuant
     /// <summary>The real UD-IQ4_XS mix (#823): IQ3_S gate/up experts, IQ4_NL down experts (Q8_0 projections). Expert bytes are random IQ blocks.</summary>
     public static Q4eQuant RealMixIq4Xs => RealMixQ51 with { ExpertGateUp = QuantizationType.IQ3_S, ExpertDown = QuantizationType.IQ4_NL };
     /// <summary>The UD-IQ4_XS layer whose gate/up is IQ4_XS (#823), IQ4_NL down.</summary>
+    /// <summary>The real Qwen4-35B-A3B UD-Q4_K_M layers 0-7 (#2239 V1, "class A"): IQ4_XS gate/up experts (random IQ blocks) with a Q5_K down.</summary>
+    public static Q4eQuant ClassA => RealMixQ51 with { ExpertGateUp = QuantizationType.IQ4_XS, ExpertDown = QuantizationType.Q5_K };
+    /// <summary>Class A experts with the real 35B file's Q8_0 gated-residual down + inject (#2239 V4: the F16-activation GR GEMM path).</summary>
+    public static Q4eQuant ClassAGrQ8 => ClassA with { HcDown = QuantizationType.Q8_0, HcInject = QuantizationType.Q8_0 };
     /// <summary>ISTA-style BF16 gated-residual projections with the UD-Q4_K_XL mix otherwise (#823).</summary>
     public static Q4eQuant HcBf16 => RealMixQ51 with { HcDown = QuantizationType.BF16, HcUp = QuantizationType.BF16 };
     public static Q4eQuant RealMixIq4XsGate => RealMixIq4Xs with { ExpertGateUp = QuantizationType.IQ4_XS };
@@ -154,7 +160,8 @@ internal static class Qwen4ExpRandomGguf
     /// </summary>
     public static byte[] BuildMtpOnly(Q4eGeometry g, Q4eQuant q, uint seed = 0xBEEF01u) => Build(g, q, seed, mtpHeadOnly: true);
 
-    public static byte[] Build(Q4eGeometry g, Q4eQuant q, uint seed = 0xA11CEu, bool mtpHeadOnly = false)
+    /// <param name="editTensor">Optional rewrite of one tensor's F32 values by name before it is encoded (the merged-weights oracle of the LoRA tests, #2161: use it with <see cref="Q4eQuant.F32"/>, where encoding is lossless).</param>
+    public static byte[] Build(Q4eGeometry g, Q4eQuant q, uint seed = 0xA11CEu, bool mtpHeadOnly = false, bool edge0Skeleton = false, Func<string, float[], float[]>? editTensor = null)
     {
         const string arch = "qwen4exp";
         var rng = new Random(unchecked((int)seed));
@@ -231,6 +238,7 @@ internal static class Qwen4ExpRandomGguf
             int block = qt switch { QuantizationType.Q4_K or QuantizationType.Q5_K or QuantizationType.Q6_K or QuantizationType.IQ3_S or QuantizationType.IQ4_XS
                 or QuantizationType.IQ2_XXS or QuantizationType.IQ2_XS or QuantizationType.IQ2_S or QuantizationType.IQ3_XXS or QuantizationType.IQ1_M => 256, QuantizationType.Q2_0 => 64, QuantizationType.F32 or QuantizationType.F16 or QuantizationType.BF16 => 1, _ => 32 };
             if (dims[0] % block != 0) qt = QuantizationType.F32;
+            if (editTensor is not null) data = editTensor(name, data);
             byte[] bytes;
             if (qt == QuantizationType.F32)
             {
@@ -270,7 +278,7 @@ internal static class Qwen4ExpRandomGguf
             Norm("output_hc_norm.weight", hcDim);
             Mat("output_hc_down.weight", hcDim, g.HcLowRank, q.HcDown);
             Mat("output_hc_up.weight", g.HcLowRank, hcDim, q.HcUp, gain: 2f);
-            Add("per_layer_token_embd.weight", [g.PleRowDim, g.TableRows], Randn((long)g.PleRowDim * g.TableRows, 0.5f), q.Table);
+            if (!edge0Skeleton) Add("per_layer_token_embd.weight", [g.PleRowDim, g.TableRows], Randn((long)g.PleRowDim * g.TableRows, 0.5f), q.Table);   // an Edge0 skeleton keeps the table in ple-fp8.gguf
         }
 
         if (mtpHeadOnly)
@@ -289,7 +297,7 @@ internal static class Qwen4ExpRandomGguf
                 Norm(b + m + "norm.weight", hcDim);
                 Mat(b + m + "down.weight", hcDim, g.HcLowRank, q.HcDown);
                 Mat(b + m + "up.weight", g.HcLowRank, hcDim, q.HcUp, gain: 2f);
-                Add(b + m + "inject.weight", [hcDim, S], Randn((long)hcDim * S, 1f / MathF.Sqrt(hcDim)), QuantizationType.F32);
+                Mat(b + m + "inject.weight", hcDim, S, q.HcInject);   // same random stream as the former F32-only Add
             }
 
             if (attention)
@@ -331,11 +339,15 @@ internal static class Qwen4ExpRandomGguf
             }
 
             // Router weights scaled up so the top-k boundary has margin (discrete routing flips are the usual parity-noise source).
-            Mat(b + "ffn_gate_inp.weight", H, g.Experts, QuantizationType.F32, gain: 4f);
-            Add(b + "ffn_down_exps.weight", [g.MoeInter, H, g.Experts], Randn((long)g.MoeInter * H * g.Experts, 1f / MathF.Sqrt(g.MoeInter)), q.ExpertDown);
-            Add(b + "ffn_gate_exps.weight", [H, g.MoeInter, g.Experts], Randn((long)H * g.MoeInter * g.Experts, 1f / MathF.Sqrt(H)), q.ExpertGateUp);
-            Add(b + "ffn_up_exps.weight", [H, g.MoeInter, g.Experts], Randn((long)H * g.MoeInter * g.Experts, 1f / MathF.Sqrt(H)), q.ExpertGateUp);
-            Add(b + "ffn_gate_inp_shexp.weight", [H], Randn(H, 1f / MathF.Sqrt(H)), QuantizationType.F32);
+            // An Edge0 skeleton (#2183) has a BF16 router, no routed banks (they are the strata pack) and the sigmoid gate shaped [embd, 1].
+            Mat(b + "ffn_gate_inp.weight", H, g.Experts, edge0Skeleton ? QuantizationType.BF16 : QuantizationType.F32, gain: edge0Skeleton ? 16f : 4f);   // Edge0: a wider top-k margin (the routed output is large, so one flipped expert dominates a logit row)
+            if (!edge0Skeleton)
+            {
+                Add(b + "ffn_down_exps.weight", [g.MoeInter, H, g.Experts], Randn((long)g.MoeInter * H * g.Experts, 1f / MathF.Sqrt(g.MoeInter)), q.ExpertDown);
+                Add(b + "ffn_gate_exps.weight", [H, g.MoeInter, g.Experts], Randn((long)H * g.MoeInter * g.Experts, 1f / MathF.Sqrt(H)), q.ExpertGateUp);
+                Add(b + "ffn_up_exps.weight", [H, g.MoeInter, g.Experts], Randn((long)H * g.MoeInter * g.Experts, 1f / MathF.Sqrt(H)), q.ExpertGateUp);
+            }
+            Add(b + "ffn_gate_inp_shexp.weight", edge0Skeleton ? [H, 1] : [H], Randn(H, 1f / MathF.Sqrt(H)), QuantizationType.F32);
             Mat(b + "ffn_gate_shexp.weight", H, g.SharedInter, q.Proj);
             Mat(b + "ffn_up_shexp.weight", H, g.SharedInter, q.Proj);
             Mat(b + "ffn_down_shexp.weight", g.SharedInter, H, q.Proj);
@@ -420,6 +432,9 @@ internal static class Qwen4ExpRandomGguf
 
     /// <summary>The real file's expert count with 640-wide experts (#849): 512 experts, top-10, K-quant-legal hidden.</summary>
     public static Q4eGeometry Real512x640 => KQuant256 with { MoeInter = 640, Experts = 512, TopK = 10 };
+
+    /// <summary>#2239: 512-wide experts (two Q5_K super-blocks per down row) on the K-quant-legal 256 hidden; the 4/16-expert router leaves ~2-10 rows per expert at 40 tokens.</summary>
+    public static Q4eGeometry Inter512 => KQuant256 with { MoeInter = 512 };
 
     public static Q4eGeometry KQuant256 => new()
     {

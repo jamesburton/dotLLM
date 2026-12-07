@@ -1,0 +1,110 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// MoE INDEXED Q5_K decode down GEMV on an F32 activation, with the SwiGLU fused into the activation read and the router weight folded
+// into the epilogue (#2239 D1).
+//
+//   y[n, m] = w[n] * sum_k dequant(bank[indices[n], m, k]) * ( silu(gate[n, k]) * up[n, k] )
+//
+// llama.cpp skips the Q8_1 activation quantise on AMD for K < 2048 (ggml_vk_should_use_mmvq) and reads the activation as F32: at the expert
+// intermediate of Qwen4-35B-A3B (K = 512) the quantise + dp4a MMVQ costs more than it saves (56 us vs 36 us per call there). This kernel is
+// that shape: the quantized weights stay Q5_K in place, the activation is the SwiGLU of the gate/up rows read straight from the two F32
+// expert-intermediate buffers (no SwiGLU dispatch, no Q8_1 round trip, no stored silu row), and the routing weight multiplies the sum, so the
+// combine pass adds the slot rows unweighted.
+//
+// Lane layout = the Q5_K MMVQ's (moe_indexed_matmul_q5_k_mmvq_mr.comp): lane L owns, per 256-block, sub-blocks j0 = 2*(L>>3) and j1 = j0 + 1,
+// elements 4*(L&7) .. +3 of each (one qs word, one qh word, two activation vec4s per sub-block). w = d*sc*q - dmin*mn, so per sub-block
+// d*sc * sum(q*x) - dmin*mn * sum(x): both sums stay in the lane and the subgroupAdd at the end does the cross-lane reduction.
+// NR output rows per workgroup share the activation reads. Dispatch: (M / NR, N), one wave32 per workgroup. Requires M % NR == 0, K % 256 == 0.
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint NR = 4u;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufBank { uvec4 bank[]; };       // Q5_K blob, 16-byte indexable (176 = 11 x 16)
+layout(set = 0, binding = 1, std430) readonly  buffer BufGate { vec4  gate[]; };       // [N * K / 4]
+layout(set = 0, binding = 2, std430) readonly  buffer BufUp   { vec4  up[]; };         // [N * K / 4]
+layout(set = 0, binding = 3, std430) readonly  buffer BufIdx  { int   indices[]; };    // [N]
+layout(set = 0, binding = 4, std430) readonly  buffer BufW    { float weights[]; };    // [N] router weight per expanded row
+layout(set = 0, binding = 5, std430) writeonly buffer BufY    { float y[]; };          // [N * M]
+
+layout(push_constant) uniform PushConstants {
+    uint M;             // output dim   (per-expert weight row count)
+    uint K;             // input dim    (multiple of 256)
+    uint N;             // expanded rows (seqLen * topK)
+    uint numExperts;    // bank's first axis size - bounds-check only
+    uint blocksPerRow;  // = K / 256
+} pc;
+
+const uint BLOCK_V4 = 11u;   // 176 bytes = 11 uvec4: [0] d, dmin, scales[0..11]; [1,2] qh; [3..10] qs
+
+vec4 swiglu(vec4 g, vec4 u) {
+    // the exact expression order of swiglu_f32.comp: g * sig * u
+    vec4 sig = vec4(1.0) / (vec4(1.0) + exp(-g));
+    return g * sig * u;
+}
+
+// j-th (0..7) (scale, min) pair of the 12 scale bytes held in three words (get_scale_min_k4, same packing as Q4_K).
+uint sbyte(uvec3 sw, uint i) { return (sw[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu; }
+
+uvec2 scaleMin(uvec3 sw, uint j) {
+    if (j < 4u)
+        return uvec2(sbyte(sw, j) & 63u, sbyte(sw, j + 4u) & 63u);
+    uint lo = sbyte(sw, j + 4u);
+    return uvec2((lo & 0xFu) | ((sbyte(sw, j - 4u) >> 6u) << 4u), (lo >> 4u) | ((sbyte(sw, j) >> 6u) << 4u));
+}
+
+void main() {
+    uint m0 = gl_WorkGroupID.x * NR;
+    uint n  = gl_WorkGroupID.y;
+    if (m0 >= pc.M || n >= pc.N) return;
+
+    uint expert = uint(indices[n]);
+    if (expert >= pc.numExperts) return;   // defensive: a bad index leaves y untouched
+
+    uint lane = gl_LocalInvocationID.x;
+    uint p = lane >> 3u;
+    uint g = lane & 7u;
+    uint j0 = p * 2u;
+    uint j1 = j0 + 1u;
+
+    uint rowWords = pc.blocksPerRow * BLOCK_V4;
+    uint rowBase0 = (expert * pc.M + m0) * rowWords;
+    uint xBase = n * (pc.K >> 2u) + g;
+    uvec4 sh = uvec4(0u, 8u, 16u, 24u);
+
+    float acc[NR];
+    for (uint r = 0u; r < NR; ++r) acc[r] = 0.0;
+
+    for (uint b = 0u; b < pc.blocksPerRow; b++) {
+        uint xi = xBase + b * 64u;
+        vec4 a0 = swiglu(gate[xi + j0 * 8u], up[xi + j0 * 8u]);
+        vec4 a1 = swiglu(gate[xi + j1 * 8u], up[xi + j1 * 8u]);
+        float sx0 = a0.x + a0.y + a0.z + a0.w;
+        float sx1 = a1.x + a1.y + a1.z + a1.w;
+
+        for (uint r = 0u; r < NR; ++r) {
+            uint wb = rowBase0 + r * rowWords + b * BLOCK_V4;
+            uvec4 hd = bank[wb];
+            vec2 dm = unpackHalf2x16(hd.x);
+            uvec3 sw = hd.yzw;
+            uint qh4 = bank[wb + 1u + (g >> 2u)][g & 3u];
+            uint qs4 = bank[wb + 3u + (lane >> 2u)][lane & 3u];
+            uvec2 sm0 = scaleMin(sw, j0);
+            uvec2 sm1 = scaleMin(sw, j1);
+
+            uvec4 q0 = ((uvec4(qs4) >> sh) & 15u)         | (((uvec4(qh4) >> (sh + j0)) & 1u) << 4u);
+            uvec4 q1 = (((uvec4(qs4) >> sh) >> 4u) & 15u) | (((uvec4(qh4) >> (sh + j1)) & 1u) << 4u);
+
+            acc[r] += (dm.x * float(sm0.x)) * dot(vec4(q0), a0) - (dm.y * float(sm0.y)) * sx0;
+            acc[r] += (dm.x * float(sm1.x)) * dot(vec4(q1), a1) - (dm.y * float(sm1.y)) * sx1;
+        }
+    }
+
+    float wgt = weights[n];
+    for (uint r = 0u; r < NR; ++r) {
+        float total = subgroupAdd(acc[r]);
+        if (subgroupElect())
+            y[n * pc.M + m0 + r] = total * wgt;
+    }
+}

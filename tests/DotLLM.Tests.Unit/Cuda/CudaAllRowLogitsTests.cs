@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using DotLLM.Core.Tensors;
 using DotLLM.Cuda;
+using DotLLM.Engine;
 using DotLLM.Models.Gguf;
 using DotLLM.Tests.Integration.Fixtures;
 using Xunit;
@@ -46,6 +47,30 @@ public sealed class CudaAllRowLogitsTests(ITestOutputHelper output)
     private static int ArgMax(float[] row) => Array.IndexOf(row, row.Max());
 
     private static float MaxAbsDiff(float[] a, float[] b) => a.Zip(b, (x, y) => Math.Abs(x - y)).Max();
+
+    // #2085: on NVIDIA the verify rows changed greedy output, so this host refuses speculation unless a developer opts in.
+    [SkippableFact]
+    public void DenseCuda_RefusesSpeculation_UnlessOptedIn()
+    {
+        Skip.IfNot(IsCudaDriverPresent(), "No CUDA GPU available");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir is null, "PTX files not found");
+        string? path = TestFixtureResolver.ResolveFile("DOTLLM_QWEN25_05B_Q8_GGUF", "Qwen", "Qwen2.5-0.5B-Instruct-GGUF", "*q8_0.gguf").Path;
+        Skip.If(path is null, "Qwen2.5-0.5B q8_0 GGUF not found.");
+
+        using var gguf = GgufFile.Open(path!);
+        using var model = CudaTransformerModel.LoadFromGguf(gguf, GgufModelConfigExtractor.Extract(gguf.Metadata), 0, ptxDir);
+
+        bool saved = CudaTransformerModel.SpeculationOptIn;
+        try
+        {
+            CudaTransformerModel.SpeculationOptIn = false;
+            Assert.Contains("#2085", SpeculationSupport.TargetBlocker(model));
+            CudaTransformerModel.SpeculationOptIn = true;
+            Assert.Null(SpeculationSupport.TargetBlocker(model));
+        }
+        finally { CudaTransformerModel.SpeculationOptIn = saved; }
+    }
 
     [SkippableFact]
     public void WidenedForward_ReturnsTheRowEachSingleTokenDecodeWouldReturn()

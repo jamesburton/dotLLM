@@ -260,6 +260,8 @@ internal static class KvStorageCli
     {
         if (model is CudaLfm2MoeTransformerModel)
             CudaLfm2MoeTransformerModel.ValidateKvStorage(request.Key ?? KvCacheDType.F32, request.Value ?? KvCacheDType.F32, request.CacheWindow);
+        if (model is CudaQwen3MoeHybridTransformerModel)
+            CudaQwen3MoeHybridTransformerModel.ValidateKvStorage(request.Key ?? KvCacheDType.F32, request.Value ?? KvCacheDType.F32, request.CacheWindow);
         if (model is CudaQwen3HybridDenseTransformerModel dense && (request.Key is not null || request.Value is not null))
             dense.ConfigureKvStorage(request.Key, request.Value);
         if (model is DotLLM.Vulkan.VulkanQwen3HybridDenseTransformerModel vkDense && (request.KeyText is not null || request.ValueText is not null))

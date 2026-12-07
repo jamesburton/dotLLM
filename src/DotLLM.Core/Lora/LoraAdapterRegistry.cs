@@ -79,7 +79,7 @@ public sealed class LoraAdapterRegistry : ILoraAdapterRegistry
         {
             if (_disposed) return;
             if (_adapters.TryRemove(name, out var adapter))
-                adapter.Dispose();
+                DisposeAdapter(adapter);
         }
     }
 
@@ -107,8 +107,15 @@ public sealed class LoraAdapterRegistry : ILoraAdapterRegistry
             if (_disposed) return;
             _disposed = true;
             foreach (var adapter in _adapters.Values)
-                adapter.Dispose();
+                DisposeAdapter(adapter);
             _adapters.Clear();
         }
+    }
+
+    // #2143: models and split hosts that staged the adapter's factors on a device (LoraAdapterLifetime watchers) are told first, and free them on their own thread.
+    private static void DisposeAdapter(ILoraAdapter adapter)
+    {
+        try { LoraAdapterLifetime.NotifyReleased(adapter); }
+        finally { adapter.Dispose(); }
     }
 }

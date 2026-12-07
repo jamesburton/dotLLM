@@ -196,9 +196,13 @@ public static class ServerStartup
     /// uses <see cref="PeftAdapterLoader.LoadFromDirectory"/> so adapters can
     /// be loaded from disk via <c>POST /v1/lora/load</c>.
     /// </summary>
-    public static ILoraAdapterRegistry CreateLoraRegistry()
+    /// <param name="currentConfig">
+    /// Reads the CURRENT model's config at each adapter load (not one captured at construction, so a model swap is honoured). A PEFT adapter with Gated-DeltaNet tensors needs it (the value-head
+    /// permutation depends on the head counts, #2143) and is refused when it returns null.
+    /// </param>
+    public static ILoraAdapterRegistry CreateLoraRegistry(Func<ModelConfig?>? currentConfig = null)
         => new LoraAdapterRegistry(
-            (name, path) => GgufLoraAdapterLoader.LoadAny(name, path, baseConfig: null));
+            (name, path) => GgufLoraAdapterLoader.LoadAny(name, path, currentConfig?.Invoke()));
 
     /// <summary>
     /// Loads a model from the given GGUF path and returns a fully populated <see cref="ServerState"/>.
@@ -353,7 +357,7 @@ public static class ServerStartup
             Tokenizer = tokenizer,
             LoadedModelPath = resolvedPath,
             CurrentGguf = gguf,
-            LoraRegistry = CreateLoraRegistry(),
+            LoraRegistry = CreateLoraRegistry(() => config),
             Residency = CreateResidencyManager(options),
             EstimatedBytes = SafeFileLength(resolvedPath),
             LastUsedUtc = DateTimeOffset.UtcNow,
@@ -538,7 +542,7 @@ public static class ServerStartup
     /// <summary>
     /// Issue #1324: qwen4exp on Vulkan sizes its K/V + indexer caches at load, so the serve options that decide the window are handed to it first:
     /// <c>--ctx-size</c> becomes the requested capacity (reduced to what fits the device) and the K/V is stored as F16 unless
-    /// <c>DOTLLM_VK_QWEN4EXP_KV</c> says otherwise (24 instead of 48 KiB per token; measured against F32 in docs/ATTENTION.md).
+    /// <c>DOTLLM_VK_QWEN4EXP_KV</c> says otherwise (half the F32 bytes; the library default too since #2239 P1, measured in docs/ATTENTION.md).
     /// </summary>
     /// <param name="config">The checkpoint's configuration.</param>
     /// <param name="options">Server options.</param>
@@ -714,13 +718,8 @@ public static class ServerStartup
     private static ServerState LoadModelCore(string resolvedPath, ServerOptions options)
     {
         Console.WriteLine($"[dotllm] Loading model from {resolvedPath}...");
-        if (options.VariantAdapterPath is not null)
-        {
-            // MTP / DFlash verify forwards carry no adapter: a speculated step would verify against the BASE model. Off for this model, said once.
-            if (options.MtpEnabled || options.DFlashPath is not null)
-                Console.WriteLine("[dotllm] LoRA adapter variant: MTP and DFlash speculation are off for this model (their verify forwards do not apply the adapter); decoding plain.");
-            options = options with { MtpEnabled = false, DFlashPath = null };
-        }
+        // MTP / DFlash stay on for an adapter variant (#2143): the verify forwards carry the adapter; a model that does not claim
+        // IModel.SupportsMtpWithAdapter decodes plain (TextGenerator logs why).
         var gguf = GgufFile.Open(resolvedPath);
         string? overlayDigest = null;
         if (options.TensorOverlayPath is { } overlayPath)
@@ -1071,7 +1070,7 @@ public static class ServerStartup
 
             var draftThreading = new ThreadingConfig(options.Threads, options.DecodeThreads);
             // #2064: the draft goes on the target's device (options.Device is concrete here).
-            var draft = DraftModelLoader.Load(model, options.Device, draftGguf, draftConfig, options.SpeculativeCandidates, draftThreading,
+            var draft = DraftModelLoader.Load(model, options.Device, draftGguf, draftConfig, options.EffectiveSpeculativeCandidates, draftThreading,
                 message => Console.WriteLine($"[dotllm] WARNING: {message}"));
             if (draft is null)
             {
@@ -1083,7 +1082,7 @@ public static class ServerStartup
                 draftModel = draft.Model;
                 draftKvFactory = draft.KvCacheFactory;
                 draftModelPath = draftPath;
-                Console.WriteLine($"[dotllm] Speculative decoding: draft={Path.GetFileName(draftPath)} on {draft.Device}, K={options.SpeculativeCandidates}");
+                Console.WriteLine($"[dotllm] Speculative decoding: draft={Path.GetFileName(draftPath)} on {draft.Device}, K={options.EffectiveSpeculativeCandidates}");
             }
         }
 
@@ -1099,8 +1098,8 @@ public static class ServerStartup
         // serve path actually speculates; a head that does not fit the device is declined with a message, never fatal.
         if (options.MtpEnabled && !concurrencyOverMtp && draftModel is null && (!model.SupportsMtp || options.DFlashPath is not null))
             TryAttachSeparateMtpHead(model, resolvedPath, options);
-        int mtpK = options.SpeculativeCandidates == TextGenerator.DefaultSpeculativeCandidates && model.MtpPreferredDraftTokens > 0
-            ? model.MtpPreferredDraftTokens : options.SpeculativeCandidates;
+        int mtpK = options.SpeculativeCandidates is null && model.MtpPreferredDraftTokens > 0
+            ? model.MtpPreferredDraftTokens : options.EffectiveSpeculativeCandidates;
         mtpK = Math.Min(mtpK, model.MtpMaxDraftTokens);
         var mtpDecision = DecideMtp(options, model.SupportsMtp, draftModel is not null, concurrencyOverMtp, schedulerAvailable, mtpK);
         bool mtpActive = mtpDecision.Active;
@@ -1129,14 +1128,18 @@ public static class ServerStartup
                 throw;
             }
             generator.DefaultAdapter = variantAdapter;
-            Console.WriteLine($"[dotllm] LoRA adapter variant '{options.VariantSpec}': {Path.GetFileName(variantAdapterPath)} x{(options.VariantAdapterScale ?? 1f).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} applied to every request of this model (runtime delta, no merge); no scheduler, no speculation.");
+            Console.WriteLine($"[dotllm] LoRA adapter variant '{options.VariantSpec}': {Path.GetFileName(variantAdapterPath)} x{(options.VariantAdapterScale ?? 1f).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} applied to every request of this model (runtime delta, no merge); no scheduler; " +
+                $"MTP/DFlash {(!model.SupportsMtp ? "n/a (no head)" : model.SupportsMtpWithAdapter ? "verify under the adapter" : "off (verify forwards do not claim the adapter)")}, " +
+                $"draft-model / prompt-lookup speculation {(model.SupportsSpeculativeVerifyWithAdapter ? "verify under the adapter" : "off (verify forwards do not claim the adapter)")}.");
         }
         if (prefillChunk > 0)
             Console.WriteLine($"[dotllm] Prefill chunk size: {prefillChunk} tokens per forward pass" +
                               (splitModel && prefillChunk != options.PrefillChunkSize ? " (GPU/CPU split default; --prefill-chunk-size overrides)"
                                : options.PrefillChunkSize is null ? " (dense CUDA default; --prefill-chunk-size 0 for one pass)" : ""));
         if (options.PromptLookup is { } lookup)
-            Console.WriteLine($"[dotllm] Prompt lookup: up to {lookup.DraftTokens} drafts, n-gram {lookup.MinNgram}..{lookup.MaxNgram} (greedy requests; continuous batching off)");
+            Console.WriteLine(SpeculationSupport.TargetBlocker(model) is { } lookupBlocker
+                ? $"[dotllm] Prompt lookup: off - {lookupBlocker}"
+                : $"[dotllm] Prompt lookup: up to {lookup.DraftTokens} drafts, n-gram {lookup.MinNgram}..{lookup.MaxNgram} (greedy requests; continuous batching off)");
         if (generator.RecurrentStepCheckpointBytes > 0)
             Console.WriteLine($"[dotllm] Prompt-cache steps: a {generator.RecurrentStepCheckpointBytes / 1048576.0:F1} MiB recurrent checkpoint every {options.PromptCacheStep} prefill tokens, keeping {options.PromptCacheStepKeep ?? 8}");
         if (options.PrefixSnapshotDiskDirectory is not null)
@@ -1266,7 +1269,7 @@ public static class ServerStartup
             DraftGguf = draftGguf,
             MtpActive = mtpActive,
             MtpStatus = mtpDecision.Status,
-            LoraRegistry = CreateLoraRegistry(),
+            LoraRegistry = CreateLoraRegistry(() => config),
             Residency = CreateResidencyManager(options),
             EstimatedBytes = estimatedBytes,
             LastUsedUtc = DateTimeOffset.UtcNow,
@@ -1325,6 +1328,14 @@ public static class ServerStartup
     /// </summary>
     internal static void TryAttachSeparateMtpHead(IModel model, string resolvedPath, ServerOptions options)
     {
+        // An adapter variant applies its adapter to every request of this model (#2143). A model whose MTP / DFlash / DSpark verify forwards do not
+        // claim the adapter would decode plain on every request, so attaching a head would only burn device memory: skip it, by name.
+        if (options.VariantAdapterPath is not null && !model.SupportsMtpWithAdapter)
+        {
+            Console.WriteLine($"[dotllm] MTP/DFlash/DSpark head not attached for LoRA variant '{options.VariantSpec}': {model.GetType().Name} does not claim " +
+                              "IModel.SupportsMtpWithAdapter (its verify forwards do not apply the adapter), so the head could never be used; decoding without it.");
+            return;
+        }
         if (model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost || options.DSparkPath is not null)
         {
             // Inkling 2 DSpark drafter (#2039): an explicit --dspark that cannot attach refuses to start; an auto-detected sibling is logged and ignored.
@@ -1348,6 +1359,13 @@ public static class ServerStartup
                 throw new NotSupportedException($"--dflash: {model.GetType().Name} cannot drive a DFlash drafter (qwen35 targets on CPU, CUDA or Vulkan only).");
             dflash.AttachDFlashDrafter(dflashPath);
             Console.WriteLine($"[dotllm] DFlash: attached drafter {Path.GetFileName(dflashPath)}.");
+            return;
+        }
+        if (model is IMtpHeadUnavailable { MtpHeadUnavailableReason: { } mtpWhy })
+        {
+            // Named refusal (#2185): an explicit --mtp-head or an mtp-*.gguf sibling is reported, never silently ignored.
+            if (options.MtpHeadPath is not null || Qwen4ExpMtpHeadResolver.Find(resolvedPath) is not null)
+                Console.WriteLine($"[dotllm] MTP: head not attached ({mtpWhy}); decoding without speculation.");
             return;
         }
         if (model is not IMtpHeadAttachable) return;
@@ -1405,7 +1423,7 @@ public static class ServerStartup
         string tradeoff = schedulerAvailable
             ? " Tradeoff: continuous batching is off for this model; for many concurrent clients pass --no-mtp or --expected-concurrency 5."
             : "";
-        return new(true, $"[dotllm] MTP: {how}, K={draftDepth ?? options.SpeculativeCandidates}, adaptive gate on.{tradeoff}", "active");
+        return new(true, $"[dotllm] MTP: {how}, K={draftDepth ?? options.EffectiveSpeculativeCandidates}, adaptive gate on.{tradeoff}", "active");
     }
 
     /// <summary>

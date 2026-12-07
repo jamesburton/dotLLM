@@ -1,0 +1,5 @@
+#version 450
+// Dense causal QSA flash attention (#2239 P1): Q8_0 K/V (#2254), dequantised into the F16 LDS tile in the load. Body: qsa_dense_flash.glsl.
+#define KV_Q8 1
+#extension GL_GOOGLE_include_directive : require
+#include "qsa_dense_flash.glsl"

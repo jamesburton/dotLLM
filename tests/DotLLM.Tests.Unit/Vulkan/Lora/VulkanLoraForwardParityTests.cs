@@ -38,9 +38,11 @@ public sealed class VulkanLoraForwardParityTests : IDisposable
     private const float RelTol = 1e-3f;
 
     private readonly string _scratch;
+    private readonly Xunit.Abstractions.ITestOutputHelper _out;
 
-    public VulkanLoraForwardParityTests()
+    public VulkanLoraForwardParityTests(Xunit.Abstractions.ITestOutputHelper output)
     {
+        _out = output;
         _scratch = Path.Combine(Path.GetTempPath(), $"dotllm-vk-lora-{Guid.NewGuid():N}");
         Directory.CreateDirectory(_scratch);
     }
@@ -48,6 +50,28 @@ public sealed class VulkanLoraForwardParityTests : IDisposable
     public void Dispose()
     {
         try { Directory.Delete(_scratch, recursive: true); } catch { /* best-effort */ }
+    }
+
+    /// <summary>#2219: every site the dense host staged is read by the prefill AND, on its own, by a seqLen-1 decode forward (red arm: <see cref="VulkanLoraReadTracking.AssertRedArm"/>).</summary>
+    [SkippableFact]
+    public void EveryStagedSite_IsReadByTheForward()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        string fixturePath = Path.Combine(_scratch, "base-reads.safetensors");
+        WriteSyntheticFixture(fixturePath);
+        var cfg = BuildConfig();
+        using var adapter = BuildSyntheticAdapter(cfg, rank: 4, alpha: 16f, zeroFactors: false, seed: 7);
+        using var tracker = new VulkanLoraReadTracking(_out.WriteLine);
+        {
+            using var sf = SafetensorsFile.Open(fixturePath);
+            using var model = VulkanTransformerModel.LoadFromSafetensors(sf, cfg, spvDir);
+            using var kv = model.CreateKvCache(16);
+            using (model.Forward([1, 2, 3], [0, 1, 2], -1, kv, adapter)) { }
+            tracker.Check("prefill");
+            using (model.Forward([4], [3], -1, kv, adapter)) { }   // seqLen == 1: the decode path must apply every site on its own
+            tracker.Check("decode");
+        }
+        tracker.AssertRedArm();
     }
 
     [SkippableFact]

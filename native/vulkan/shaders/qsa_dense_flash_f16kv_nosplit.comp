@@ -1,0 +1,6 @@
+#version 450
+// Dense causal QSA flash attention (#2239 P1): F16 K/V without the hi/lo Q split (llama.cpp form; KL probe arm only). Body: qsa_dense_flash.glsl.
+#define KV_F16 1
+#define NO_QK_SPLIT 1
+#extension GL_GOOGLE_include_directive : require
+#include "qsa_dense_flash.glsl"

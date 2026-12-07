@@ -45,6 +45,13 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    public bool SupportsMtpWithAdapter => true;
+
+    /// <inheritdoc/>
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
     /// <summary>Optional PostLayer residual modifier (#1919): called on the F32 HiddenState after every layer's closing add; a set modifier bypasses the decode graph. Null costs one branch per layer.</summary>
     public ICudaResidualModifier? ResidualModifier { get; set; }
 
@@ -653,7 +660,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         {
             var s = Interlocked.Exchange(ref _snapshot, null);
             if (s is null) return;
-            if (owner._disposed || Interlocked.CompareExchange(ref owner._spareGdnCheckpoint, s, null) is not null)
+            // #2143: disposed after its model, the CUDA context that owned this memory is destroyed (which released it), and a cuMemFree now could
+            // release an address since handed to another model's allocation (the CUDA runner saw exactly that, through a finalizer). Drop it.
+            if (owner._disposed) return;
+            if (Interlocked.CompareExchange(ref owner._spareGdnCheckpoint, s, null) is not null)
                 s.Dispose();
         }
     }
@@ -1114,6 +1124,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     {
         ArgumentNullException.ThrowIfNull(gguf);
         ArgumentNullException.ThrowIfNull(config);
+        ValidateLoraTmpEnv();   // a typo in DOTLLM_LORA_TMP fails here, before any device allocation, not on the first decode step
         if (config.Architecture != Architecture.Qwen3HybridDense)
             throw new ArgumentException(
                 $"CudaQwen3HybridDenseTransformerModel requires Architecture.Qwen3HybridDense, got {config.Architecture}.",
@@ -1337,7 +1348,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// model — the GPU half of a CPU/GPU partial-offload split (issue #291). Pairs with a
     /// CPU-side tail instance (<c>DotLLM.Models.Architectures.Qwen3HybridDenseTransformerModel.LoadTailFromGguf</c>)
     /// covering the remaining layers; the composition model D2H-transfers this instance's boundary
-    /// hidden state (via <see cref="ForwardHead"/>) into the tail.
+    /// hidden state (via <c>ForwardHead</c>) into the tail.
     /// </summary>
     /// <remarks>
     /// <para>

@@ -15,7 +15,6 @@ namespace DotLLM.Cuda.Architectures;
 /// (<see cref="Qwen3MoeHybridLora.RequireKnownSites"/>). Factors are resident as F16 (<see cref="CudaLoraWeightsF16"/>, the #2101 approach) and the
 /// delta is the fused low-rank kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110) per expert site with an F32 stage-1 tmp by default, BF16 opt-in (<see cref="CudaMoeLoraHook"/>); no F32 widen scratch.
 /// While an adapter is active the MoE layer takes the per-expert loop (no device-routed decode, no bucketed prefill, no grouped GEMV). There is no decode graph.
-/// <b>Build-verified only on the dev host (no NVIDIA GPU).</b>
 /// </summary>
 public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
 {
@@ -28,8 +27,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>Test seam: a deliberately wrong delta (mutants); <see cref="CudaMoeLoraHook.Mutant.None"/> in production.</summary>
     internal CudaMoeLoraHook.Mutant LoraMutation { get; set; }
 
-    /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (F32 by default, <c>bf16</c> opts in; as the Qwen3.5 hybrid).</summary>
+    /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 by default, <c>f32</c> opts out; as the Qwen3.5 hybrid).</summary>
     internal bool? LoraTmpBf16Override { get; set; }
+
+    /// <summary>Test seam (#2228): stage-1 tmp storage including q8_0 (wins over <see cref="LoraTmpBf16Override"/> and the env); null = unchanged.</summary>
+    internal CudaMoeLoraHook.TmpStorage? LoraTmpStorageOverride { get; set; }
 
     /// <summary>The staged hook of the last adapter, for tests (mutants, applied-site counts); null before the first adapter forward.</summary>
     internal CudaMoeLoraHook? StagedLoraHook => _moeLoraStaged;
@@ -44,6 +46,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);
         ObjectDisposedException.ThrowIf(_disposed, this);
         RequireAdapterAcceptable(adapter);   // before any device work or state change (cached per adapter)
+        // #2131 / #2168: a zero-scale adapter adds exactly nothing, so it takes the un-adapted path (for qwen4exp: the MoE grouped / bucketed kernels, whose summation order
+        // differs from the per-expert loop an active adapter forces): logits are bit-identical to no adapter. It is still validated above, so a bad zero-scale adapter is refused.
+        if (LoraScale.IsZero(adapter))
+            return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);
         _context.MakeCurrent();
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA Qwen3.5 MoE hybrid: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
@@ -51,9 +57,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         {
             _moeLoraStaged?.Dispose();
             _moeLoraStaged = null;
-            _moeLoraStaged = new CudaMoeLoraHook(adapter, MoeNumExperts());
+            _moeLoraStaged = new CudaMoeLoraHook(adapter, MoeNumExperts(), allowQ8Tmp: _q4 is not null);   // #2228: q8_0 stage-1 tmp is Qwen4-Exp only; other hosts ignore DOTLLM_LORA_TMP=q8_0 with a one-time warning
         }
+        // #2168: the stage-1 tmp defaults to BF16 (owner decision 2026-12-03; DOTLLM_LORA_TMP=f32 opts out), resolved once by the hook at staging (no per-forward environment read).
         _moeLoraStaged.TmpBf16Override = LoraTmpBf16Override;
+        _moeLoraStaged.TmpStorageOverride = LoraTmpStorageOverride;
         _moeLora = _moeLoraStaged;
         try { return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly); }
         finally { _moeLora = null; }
@@ -76,7 +84,25 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _validatedAdapter)) return;
+        if (_q4 is not null)
+        {
+            // #2168 / #2252: the CPU model's admission (DoRA, names, layer kinds, shapes, the model-level head mixer), every refusal a LoraNotSupportedException naming the site
+            // (server 400 lora_not_supported). The Qwen3.5 name check below does not know the gated-residual mixers (they are not Qwen3.5 sites: adding them there would let the
+            // Qwen3.5 hosts admit a site they have no hook for), so a qwen4exp trunk stops here after confirming the device layers really hold the MoE sites it admitted.
+            // An Edge0 skeleton loads on this host (#2183): its routed-expert / router sites are refused by name (#2260), and every MoE layer runs through the Edge0 pack, which has no hook for the shared expert either.
+            if (_edge0 is not null) RequireNoEdge0MoeSites(adapter);
+            Qwen4ExpLoraContext.RequireAcceptable(adapter, Config, _edge0 is null ? null : static _ => true, nameof(CudaQwen3MoeHybridTransformerModel));
+            if (adapter.EnumerateWeights() is { } entries)
+                foreach (var (layer, proj, _, _) in entries)
+                    if (Qwen4ExpLoraSites.IsMoeNonExpert(proj) && NonExpertSiteShape(layer, proj) is null)
+                        throw new LoraNotSupportedException(
+                            $"LoRA adapter '{adapter.Name}' layer {layer} '{proj}': this CUDA qwen4exp layer has no such resident projection (shared expert / router / shared-expert gate); the adapter is refused rather than half applied.");
+            _validatedAdapter = adapter;
+            return;
+        }
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaQwen3MoeHybridTransformerModel));   // #2171
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(CudaQwen3MoeHybridTransformerModel));
+        if (_edge0 is not null) RequireNoEdge0MoeSites(adapter);   // #2183 / #2260: routed-expert and router sites have no hook on an Edge0 layer
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(CudaQwen3MoeHybridTransformerModel), _layers.Length, Config.HiddenSize,
             layer => (_layers[layer].Moe.NumExperts, _layers[layer].Moe.IntermediateSize), NonExpertSiteShape);
         _validatedAdapter = adapter;
