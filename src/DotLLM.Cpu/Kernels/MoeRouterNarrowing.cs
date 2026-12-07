@@ -106,7 +106,7 @@ public static unsafe class MoeRouterNarrowing
             {
                 float* xt = x + (long)t * hidden;
                 float acc = 0f;
-                if (Vector256.IsHardwareAccelerated)
+                if (CpuFeatures.Vector256Accelerated)
                 {
                     var accV = Vector256<float>.Zero;
                     for (int b = 0; b < nb; b++)
