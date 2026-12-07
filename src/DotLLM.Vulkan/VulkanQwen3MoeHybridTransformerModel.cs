@@ -2319,10 +2319,18 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     }
 
     /// <summary>
-    /// #2239 V4 (A/B switch): Q4_K gate/up banks on the grouped MMQ path run the int8 cooperative-matrix GEMM instead of dp4a. Off by default;
-    /// <c>DOTLLM_VK_MOE_CM1_GATEUP=1</c> at startup or setting this per call.
+    /// #2239 P8: Q4_K gate/up banks on the grouped MMQ path run the int8 cooperative-matrix GEMM instead of dp4a. Unset
+    /// (<c>DOTLLM_VK_MOE_CM1_GATEUP</c>), this is ON for the qwen4exp host only (32/32 interleaved blocks favoured it there, pp512 1.009-1.085); an explicit
+    /// <c>1</c>/<c>0</c> applies to every host (opt-in for Qwen3.5/3.6-style hosts, opt-out for qwen4exp). Set per call to A/B (kernels must exist: they are created at load
+    /// for qwen4exp, or on any host when the env is explicitly <c>1</c>). See <see cref="Cm1GateUpExplicit"/>.
     /// </summary>
-    internal static bool Cm1GateUp { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_CM1_GATEUP") == "1";
+    internal static bool Cm1GateUp { get; set; } = VulkanQwen3MoeHybridKernels.ParseCm1GateUp(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_CM1_GATEUP")).On;
+
+    /// <summary>True when <c>DOTLLM_VK_MOE_CM1_GATEUP</c> was set to a valid 0/1: the value then applies to every host, not only qwen4exp.</summary>
+    internal static bool Cm1GateUpExplicit { get; set; } = VulkanQwen3MoeHybridKernels.ParseCm1GateUp(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_CM1_GATEUP")).Explicit;
+
+    /// <summary>Whether the int8-coopmat gate/up is in force for a host: qwen4exp gets <see cref="Cm1GateUp"/>; others only when explicit.</summary>
+    internal static bool Cm1GateUpFor(bool qwen4Host) => (qwen4Host || Cm1GateUpExplicit) && Cm1GateUp;
 
     /// <summary>
     /// #2239 prefill-B: grouped dp4a MMQ layers at the 32-row tile give experts owning &lt;= 16 rows the 16-row kernels (two work lists; bit-identical).
@@ -2498,7 +2506,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             var tileBuildMmq = _kernels.MoeBuildTileList;
             // #2239 prefill-B: per-expert tile height. Experts with <= 16 rows (most of them at pp512) run the 16-row kernels, the rest the 32-row
             // kernels, from two work lists built in one pass; both read the same expert-sorted rows and write disjoint ones (bit-identical outputs).
-            var splitBuild = tileBuildMmq is not null && MoeTileSplit && mmqTileN == 32 && !Cm1GateUp && gateUpMmq.HasSixteenRow && downMmq!.HasSixteenRow
+            var splitBuild = tileBuildMmq is not null && MoeTileSplit && mmqTileN == 32 && !Cm1GateUpFor(Config.Architecture == Architecture.Qwen4Exp) && gateUpMmq.HasSixteenRow && downMmq!.HasSixteenRow
                 ? _kernels.MoeBuildTileListSplit : null;
             int splitBaseB = MoeBuildTileListSplitKernel.ListBBase(numE);
             const int splitArgsB = 2 * MoeBuildTileListKernel.ArgsStrideBytes;
@@ -2533,7 +2541,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                     }
                 }
                 // #2239 V4: Q4_K gate/up on the int8 cooperative-matrix grouped GEMM (same Q8_1 activations, same tile list) when switched on.
-                var cm1 = Cm1GateUp && moeW.W1QuantType == QuantizationType.Q4_K
+                var cm1 = Cm1GateUpFor(Config.Architecture == Architecture.Qwen4Exp) && moeW.W1QuantType == QuantizationType.Q4_K
                     ? (mmqTileN == 32 ? _kernels.MoeGroupedQ4KCm1N32 : _kernels.MoeGroupedQ4KCm1N64) : null;
                 if (cm1 is not null && cm1.MTiles(interm) == gateUpMmq.MTiles(interm) && cm1.SupportsK(hidden))
                 {
