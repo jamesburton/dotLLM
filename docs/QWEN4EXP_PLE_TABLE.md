@@ -126,9 +126,11 @@ residual add (`q4e_ple_apply_b`) and the conv-history advance (`q4e_ple_hist`). 
   72 B IQ4_NL): 590 KB at pp512, 1.2 KB at decode, against an 10.73 GiB table.
 - State: the host keeps the hash window authoritative; the conv history is device state (ping-pong F16 `[9, hc*hidden]` per sequence); a speculative rollback re-derives it from
   the pre-verify buffer and the verify forward's conv inputs (Vulkan) / the checkpoint (CUDA).
-- Switches: Vulkan `DOTLLM_VK_Q4E_PLE_DEVICE=0` opts out (`VulkanQwen4ExpTransformerModel.PleDevice`); CUDA `DOTLLM_CUDA_Q4E_PLE_DEVICE=1` opts in (default off until its KL / A/B).
-  A sequence picks its branch at its first forward. A table type without a device row decoder (Q8_0, FP8 Edge0) keeps the host branch and logs why.
+- Switches: both backends default ON; Vulkan `DOTLLM_VK_Q4E_PLE_DEVICE=0` and CUDA `DOTLLM_CUDA_Q4E_PLE_DEVICE=0` opt out (the host branch stays the reference arm). A sequence picks
+  its branch at its first forward. A table type without a device row decoder (Q8_0, FP8 Edge0) keeps the host branch and logs why.
+- Vulkan conv-input / history storage: BF16 by default (`DOTLLM_VK_Q4E_PLE_CONV=f16|bf16|q8`); measured best of F16 / BF16 / int8 per group on greedy plain-vs-verify divergence, KL and
+  the LoRA cross-device error (table in the PR). CUDA keeps F16.
 - Not bit-identical to the host branch (reduction order, `exp`, F16 conv-input / history storage); gated on the qwen4exp KL tests and a unit parity gate with a tolerance scaling with
   the reduction length (`VulkanQwen4ExpPleDeviceTests`, `CudaQwen4ExpPleDeviceTests`) whose mutants (window off by one, wrong hash multiplier, wrong head row, a window that never
   advances) all die.
-- Open item: the F16 conv input / history digitises ULP differences between the 1-row GEMV and the multi-row GEMM into larger greedy plain-vs-verify divergence; F32 costs +32 KB per row.
+- Open item: even BF16 leaves more greedy plain-vs-verify divergence than the host branch (3/4 prompts vs 2/4); F32 would cost +32 KB per row.
