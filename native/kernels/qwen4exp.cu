@@ -855,39 +855,13 @@ extern "C" __global__ void __launch_bounds__(128) q4e_dense_window_attention(
 // CPU references: Qwen4ExpPle.BuildRowIndices / PleRowCodec.Decode, Qwen4ExpPleBranch.ApplyProjectedBf16. The residual stays BF16 (widen, add in F32 registers,
 // round once); the gathered embedding and the key / value projections are F16 (the GEMMs read and write them directly), the dilated-conv input and its history F16.
 
-// One block per (head, token): derive the table row (wrapping int64 hash, EOS-reset window), decode one row of the table in place into emb (F16).
-// `win` = the carried hash window (ngram-1 = 2 ids, oldest first), `tok` = this chunk's ids. par = [m0 m1 m2 | offsets x numHeads | vocabs x numHeads] int64.
-// kind: 0 F32, 1 F16, 2 BF16, 3 IQ4_NL. table is read where it lives (device memory or a host-registered, device-mapped GGUF mapping).
+// llama.cpp-style "host get_rows before the graph": the host hashed the ids and copied only the needed table rows, still PACKED, to the device (`rows`, rowBytes each, row
+// t * numHeads + h at that index * rowBytes). One block per row: decode it into emb (F16). kind: 0 F32, 1 F16, 2 BF16, 3 IQ4_NL.
 __device__ __constant__ int q4e_kv_iq4nl[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
 
-extern "C" __global__ void __launch_bounds__(128) q4e_ple_gather(const int* __restrict__ win, const int* __restrict__ tok, const long long* __restrict__ par,
-    const unsigned char* __restrict__ table, __half* __restrict__ emb, int rowDim, int numHeads, int headsPerNgram, int eos, int kind, long long rowBytes)
+extern "C" __global__ void __launch_bounds__(128) q4e_ple_gather(const unsigned char* __restrict__ rows, __half* __restrict__ emb, int rowDim, int kind, long long rowBytes)
 {
-    __shared__ long long sRow;
-    const int h = blockIdx.x, t = blockIdx.y;
-    if (threadIdx.x == 0)
-    {
-        long long c[3];
-        c[0] = tok[t];
-        bool cut = false;
-        for (int s = 1; s < 3; ++s)
-        {
-            const int src = t - s;
-            int v = src >= 0 ? tok[src] : win[2 + src];
-            cut = cut || (v == eos);
-            c[s] = cut ? eos : v;
-        }
-        const int n = (h < headsPerNgram) ? 2 : 3;
-        unsigned long long mixed = (unsigned long long)c[0] * (unsigned long long)par[0];
-        mixed ^= (unsigned long long)c[1] * (unsigned long long)par[1];
-        if (n == 3) mixed ^= (unsigned long long)c[2] * (unsigned long long)par[2];
-        const long long a = (long long)mixed, m = par[3 + numHeads + h];
-        long long r = a % m;
-        if (r != 0 && ((r ^ m) < 0)) r += m;
-        sRow = r + par[3 + h];
-    }
-    __syncthreads();
-    const unsigned char* row = table + (size_t)sRow * (size_t)rowBytes;
+    const unsigned char* row = rows + (size_t)blockIdx.x * (size_t)rowBytes;
     for (int e = threadIdx.x; e < rowDim; e += blockDim.x)
     {
         float v;
@@ -902,7 +876,7 @@ extern "C" __global__ void __launch_bounds__(128) q4e_ple_gather(const int* __re
         else if (kind == 1) v = __half2float(((const __half*)row)[e]);
         else if (kind == 2) v = __bfloat162float(((const __nv_bfloat16*)row)[e]);
         else v = ((const float*)row)[e];
-        emb[((size_t)t * numHeads + h) * rowDim + e] = __float2half_rn(v);
+        emb[(size_t)blockIdx.x * rowDim + e] = __float2half_rn(v);
     }
 }
 

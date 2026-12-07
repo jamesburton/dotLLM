@@ -1214,9 +1214,23 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         if (pst.NeedsZero) { VulkanQwen4ExpPleDevice.RecordZero(cmd, pst); KernelSupport.ComputeTransferFullBarrier(cmd); }
         ReadOnlySpan<int> window = state.Ple!.TokenHistory;
         if (PleDeviceMutant == PleDevMutant.WindowOffByOne) window = new[] { window[1], tokenIds[0] };   // mutant: the hash window slid one token too far
-        _pleDev!.UploadIds(window, tokenIds);
+        long[]? mult = null, offs = null;
+        if (PleDeviceMutant == PleDevMutant.WrongSeed) { mult = (long[])_ple!.Multipliers.Clone(); mult[0] += 2; }   // mutant: a wrong hash multiplier
+        if (PleDeviceMutant == PleDevMutant.WrongRow) { offs = (long[])_ple!.HeadOffsets.Clone(); offs[3] += 1; }   // mutant: a wrong table row of one head
+        // llama.cpp-style host get_rows BEFORE the graph: hash the ids and copy only the needed rows, still packed, out of the mapping in place.
+        long packed = (long)T * _pleDev!.RowBytesPerToken;
+        byte[] raw = System.Buffers.ArrayPool<byte>.Shared.Rent((int)packed);
+        try
+        {
+            long g0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            _ple!.GatherRawRows(tokenIds, window, raw.AsSpan(0, (int)packed), mult, offs);
+            _pleDev.UploadRows(raw.AsSpan(0, (int)packed));
+            _core.Q4AddStageMs("host.ple_rows", (System.Diagnostics.Stopwatch.GetTimestamp() - g0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+            PleDeviceRowBytes += packed;
+        }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(raw); }
         var pg = _pleGpu!;
-        _pleDev.RecordGather(cmd, pg.Emb, T);
+        _pleDev.RecordDequant(cmd, pg.Emb, T);
         KernelSupport.ComputeTransferFullBarrier(cmd);
         _core.Q4Stage("ple_gather_dev");
         pg.Record(_core, cmd, T);
@@ -1286,14 +1300,17 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>Test hook (#2239): the host n-gram branch (the reference arm of the device-parity tests).</summary>
     internal Qwen4ExpPleBranch? PleBranchForTests => _ple;
 
-    /// <summary>Test hook (#2239): forwards whose whole n-gram branch (hash, gather, projections, apply) ran on the device.</summary>
+    /// <summary>Test hook (#2239): forwards whose n-gram branch (row dequant, projections, apply) ran on the device.</summary>
     internal long PleDeviceForwards { get; private set; }
+
+    /// <summary>Diagnostic (#2239): packed table bytes copied host-to-device for the device n-gram branch (the only PLE bounce; <c>1152</c> per token on Qwen4-35B-A3B).</summary>
+    internal long PleDeviceRowBytes { get; private set; }
 
     /// <summary>Whether the n-gram table is resident on the device (the table was uploaded at load: <see cref="PleDevice"/> was on, and the table type and size are supported).</summary>
     internal bool PleDeviceResident => _pleDev is not null;
 
     /// <summary>Device bytes the n-gram table holds (0 when it stayed host-side).</summary>
-    internal long PleDeviceTableBytes => _pleDev?.Table.Bytes ?? 0;
+    internal long PleDeviceTableBytes => 0;
 
     /// <summary>
     /// #2239: run the whole n-gram branch on the device (hash, table gather and dequant in registers, both projections, norms + gate + dilated conv + residual add; token ids are the only

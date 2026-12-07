@@ -1,131 +1,47 @@
 #version 450
-// qwen4exp n-gram (PLE) device gather (#2239): hash + table-row gather + dequant, all on the device.
+// qwen4exp n-gram (PLE) row dequant (#2239). The host hashes the token ids and copies ONLY the needed table rows in their packed (quantized) form
+// (llama.cpp's "host get_rows before the graph"); this kernel decodes them on the device into the F32 projection input. One workgroup per gathered row.
 //
-// One workgroup per (token, head): thread 0 derives the table row of this (token, head) from the token ids with the exact
-// wrapping-int64 hash of Qwen4ExpPle.BuildRowIndices (emulated on uint32 limbs: umulExtended + XOR + a shift-subtract mod),
-// then every thread decodes one element of the row straight from the GGUF table's bytes (never widened: IQ4_NL / F16 / BF16 / F32 are read
-// in place and dequantised in registers) and writes F32 into the projection input.
-//
-// ids[]: [window(ngram-1), tokens(T)] raw token ids (window = hash context carried from the previous chunk, EOS-filled at sequence start).
-// par[]: [m0.lo m0.hi m1.lo m1.hi m2.lo m2.hi | offset[h] x numHeads | vocab[h] x numHeads | (2^64 mod vocab[h]) x numHeads]
-//
-// Context of position i (EOS cuts everything at or before it; a missing predecessor reads as EOS):
-//   c0 = tok[i]; c1 = tok[i-1]; c2 = tok[i-2], cut propagated; mixed_n = (c0*m0) ^ (c1*m1) [^ (c2*m2)]; row = floorMod(mixed_n, vocab[h]) + offset[h]
-// n = 2 feeds heads [0, headsPerNgram), n = 3 the next block.
+// rows[]: [T * numHeads] packed rows, rowBytes each, row (t * numHeads + h) at byte offset (t * numHeads + h) * rowBytes.
+// kind: 0 = F32, 1 = F16, 2 = BF16, 3 = IQ4_NL (18-byte blocks of 32 elements).
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, std430) readonly  buffer BufIds { int  ids[]; };
-layout(set = 0, binding = 1, std430) readonly  buffer BufPar { uint par[]; };
-layout(set = 0, binding = 2, std430) writeonly buffer BufEmb { float emb[]; };
-layout(set = 0, binding = 3, std430) readonly  buffer BufT0  { uint t0[]; };
-layout(set = 0, binding = 4, std430) readonly  buffer BufT1  { uint t1[]; };
-layout(set = 0, binding = 5, std430) readonly  buffer BufT2  { uint t2[]; };
-layout(set = 0, binding = 6, std430) readonly  buffer BufT3  { uint t3[]; };
-layout(set = 0, binding = 7, std430) readonly  buffer BufT4  { uint t4[]; };
-layout(set = 0, binding = 8, std430) readonly  buffer BufT5  { uint t5[]; };
+layout(set = 0, binding = 0, std430) readonly  buffer BufRows { uint rows[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufEmb  { float emb[]; };
 
 layout(push_constant) uniform PushConstants {
-    uint numTokens;
-    uint rowDim;        // elements per table row
-    uint numHeads;      // (ngram-1) * headsPerNgram
-    uint headsPerNgram;
-    uint eos;
-    uint rowsPerChunk;  // table rows held by each chunk binding (the last may hold fewer)
-    uint kind;          // 0 = F32, 1 = F16, 2 = BF16, 3 = IQ4_NL
+    uint rowDim;     // elements per row
     uint rowBytes;
+    uint kind;
+    uint pad;
 } pc;
 
 const int KV[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
 
-shared uint sRow;
-
-// (c * m) mod 2^64 as (lo, hi), c < 2^32, m = (m.x low, m.y high): the product of two uint32 limbs plus the wrapped cross term.
-uvec2 mulTok(uint c, uvec2 m) {
-    uint hi, lo;
-    umulExtended(c, m.x, hi, lo);
-    hi += c * m.y;
-    return uvec2(lo, hi);
-}
-
-// floorMod of the 64-bit two's-complement value v = (v.y << 32 | v.x) by m (0 < m < 2^31); p64 = 2^64 mod m (for a negative value).
-uint floorMod64(uvec2 v, uint m, uint p64) {
-    uint r = v.y % m;
-    for (int b = 31; b >= 0; --b) {
-        r = (r << 1) | ((v.x >> uint(b)) & 1u);
-        if (r >= m) r -= m;
-    }
-    if ((v.y >> 31) != 0u) {            // negative as int64: (v - 2^64) mod m
-        r = r + m - p64;
-        if (r >= m) r -= m;
-    }
-    return r;
-}
-
-uint tabWord(uint chunk, uint idx) {
-    if (chunk == 0u) return t0[idx];
-    if (chunk == 1u) return t1[idx];
-    if (chunk == 2u) return t2[idx];
-    if (chunk == 3u) return t3[idx];
-    if (chunk == 4u) return t4[idx];
-    return t5[idx];
-}
-
-uint tabByte(uint chunk, uint off) {
-    return (tabWord(chunk, off >> 2u) >> ((off & 3u) * 8u)) & 0xFFu;
-}
-
-uint tabHalf(uint chunk, uint off) {   // 16-bit little-endian at a 2-aligned byte offset
-    return (tabWord(chunk, off >> 2u) >> ((off & 2u) * 8u)) & 0xFFFFu;
-}
+uint byteAt(uint off) { return (rows[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu; }
+uint halfAt(uint off) { return (rows[off >> 2u] >> ((off & 2u) * 8u)) & 0xFFFFu; }   // 2-aligned
 
 void main() {
-    uint tok = gl_WorkGroupID.y;
-    uint h   = gl_WorkGroupID.x;
+    uint r = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
-
-    if (tid == 0u) {
-        uint nPrev = 2u;
-        uint c[3];
-        c[0] = uint(ids[nPrev + tok]);
-        bool cut = false;
-        for (uint s = 1u; s < 3u; ++s) {
-            uint src = tok + nPrev - s;                 // window rows are ids[0 .. nPrev), token i is ids[nPrev + i]
-            uint t = uint(ids[src]);
-            cut = cut || (t == pc.eos);
-            c[s] = cut ? pc.eos : t;
-        }
-        uint n = (h < pc.headsPerNgram) ? 2u : 3u;
-        uvec2 mixed = mulTok(c[0], uvec2(par[0], par[1]));
-        mixed ^= mulTok(c[1], uvec2(par[2], par[3]));
-        if (n == 3u) mixed ^= mulTok(c[2], uvec2(par[4], par[5]));
-        uint offset = par[6u + h];
-        uint vocab  = par[6u + pc.numHeads + h];
-        uint p64    = par[6u + 2u * pc.numHeads + h];
-        sRow = floorMod64(mixed, vocab, p64) + offset;
-    }
-    barrier();
-
-    uint row   = sRow;
-    uint chunk = row / pc.rowsPerChunk;
-    uint local = row - chunk * pc.rowsPerChunk;
-    uint rowOff = local * pc.rowBytes;                  // byte offset in the chunk (< 2^31 by construction)
+    uint rowOff = r * pc.rowBytes;   // < 2^32: 2048 rows x 16 heads x 72 B
     for (uint e = tid; e < pc.rowDim; e += 128u) {
         float val;
         if (pc.kind == 3u) {
-            uint blk = e >> 5u, i = e & 31u;
-            uint boff = rowOff + blk * 18u;
-            float d = unpackHalf2x16(tabHalf(chunk, boff)).x;
-            uint q = tabByte(chunk, boff + 2u + (i & 15u));
+            uint boff = rowOff + (e >> 5u) * 18u;
+            uint i = e & 31u;
+            float d = unpackHalf2x16(halfAt(boff)).x;
+            uint q = byteAt(boff + 2u + (i & 15u));
             q = (i < 16u) ? (q & 0xFu) : (q >> 4u);
             val = d * float(KV[q]);
         } else if (pc.kind == 1u) {
-            val = unpackHalf2x16(tabHalf(chunk, rowOff + e * 2u)).x;
+            val = unpackHalf2x16(halfAt(rowOff + e * 2u)).x;
         } else if (pc.kind == 2u) {
-            val = uintBitsToFloat(tabHalf(chunk, rowOff + e * 2u) << 16u);
+            val = uintBitsToFloat(halfAt(rowOff + e * 2u) << 16u);
         } else {
-            val = uintBitsToFloat(tabWord(chunk, (rowOff >> 2u) + e));
+            val = uintBitsToFloat(rows[(rowOff >> 2u) + e]);
         }
-        emb[(tok * pc.numHeads + h) * pc.rowDim + e] = val;
+        emb[r * pc.rowDim + e] = val;
     }
 }

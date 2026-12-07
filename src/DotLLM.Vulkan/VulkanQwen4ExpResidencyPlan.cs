@@ -153,14 +153,7 @@ internal readonly record struct Qwen4ExpResidencyPlan(
             long packed = d.QuantizationType == QuantizationType.F32 ? elems * 4
                 : Dequantize.RowByteSize(d.Shape[0], d.QuantizationType) * (elems / d.Shape[0]);
 
-            if (name == Qwen4ExpTensors.PerLayerTokenEmbd)
-            {
-                // #2239: with the device PLE switch on, the packed table (IQ4_NL / F16 / BF16 / F32 rows, never widened) is resident on the device in row chunks.
-                if (VulkanQwen4ExpTransformerModel.PleDevice && config.Qwen4Exp?.Ple is { } pleCfg
-                    && VulkanQwen4ExpPleTable.Unsupported(d.QuantizationType, d.Shape[0], d.Shape[1], 1UL << 32) is null) device += packed;
-                else hostOnly += packed;
-                continue;
-            }
+            if (name == Qwen4ExpTensors.PerLayerTokenEmbd) { hostOnly += packed; continue; }
             // PLE projections / norms / conv run on the host branch. The QSA indexer projections are device weights (#819).
             if (name.Contains(".ple_", StringComparison.Ordinal))
             { hostOnly += packed; continue; }

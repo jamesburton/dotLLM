@@ -375,24 +375,15 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
                     q4.HyperConnectionCount * config.HiddenSize, Qwen4ExpResidencyPlan.PlannedRows(kvCapacity));
             }
 
-            // #2239: the whole n-gram branch on the device. Opt-in at load (the packed table, 11.5 GB on the 35B file, is uploaded then); a table type / size the shaders
-            // do not cover keeps the host branch and says so.
+            // #2239: the n-gram branch on the device, llama.cpp style: the host copies the needed PACKED table rows before the forward (the table stays a host mapping,
+            // nothing resident), the device decodes them and does the rest. Built whenever the table type has a device row decoder (small: norms, taps, row scratch);
+            // PleDevice decides per sequence whether it is used.
             VulkanQwen4ExpPleDevice? pleDev = null;
-            if (ple is not null && pleGpu is not null && VulkanQwen4ExpTransformerModel.PleDevice)
+            if (ple is not null && pleGpu is not null)
             {
-                string? why = pleFile is not null ? "an Edge0 FP8 table has no device gather kernel" : VulkanQwen4ExpPleDevice.Unsupported(ple, device);
-                if (why is not null)
-                    Console.Error.WriteLine($"[dotLLM] qwen4exp PLE stays on the host: {why}.");
-                else
-                {
-                    // The table is registered host-only so no generic path can take it; this is the one deliberate upload (the packed bytes, row chunks), so lift the guard for it only.
-                    VulkanWeightImportPolicy.UnregisterHostOnly(ple.TablePointer);
-                    VulkanQwen4ExpPleTable table;
-                    try { table = VulkanQwen4ExpPleTable.Upload(device, ple.TablePointer, ple.TableQuantType, ple.RowDim, ple.TableRows); }
-                    finally { VulkanWeightImportPolicy.RegisterHostOnly(ple.TablePointer, Dequantize.RowByteSize(ple.RowDim, ple.TableQuantType) * ple.TableRows); }
-                    pleDev = new VulkanQwen4ExpPleDevice(device, spvDir, ple, table, pleGpu.MaxRows);
-                    Console.Error.WriteLine($"[dotLLM] qwen4exp PLE on the device: {table.Bytes / (1024.0 * 1024 * 1024):F2} GiB table ({ple.TableQuantType}, {table.Rows} rows, row chunks of {table.RowsPerChunk}).");
-                }
+                string? why = pleFile is not null ? "an Edge0 FP8 table has no device row decoder" : VulkanQwen4ExpPleDevice.Unsupported(ple);
+                if (why is not null) Console.Error.WriteLine($"[dotLLM] qwen4exp PLE stays on the host: {why}.");
+                else pleDev = new VulkanQwen4ExpPleDevice(device, spvDir, ple, pleGpu.MaxRows);
             }
 
             gr = Qwen4ExpGatedResidualKernel.Create(device, spvDir);

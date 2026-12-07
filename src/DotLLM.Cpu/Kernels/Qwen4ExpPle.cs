@@ -829,6 +829,45 @@ public sealed class Qwen4ExpPleBranch : IDisposable
         return (ushort)(u >> 16);
     }
 
+    /// <summary>Packed bytes of one table row (what <see cref="GatherRawRows"/> copies per (token, head)).</summary>
+    internal long RawRowBytes => Dequantize.RowByteSize(_rowDim, _tableQt);
+
+    /// <summary>
+    /// llama.cpp's "host get_rows before the graph" (#2239): hashes the token ids and copies ONLY the needed table rows, still PACKED (no dequant), out of the table mapping in place into
+    /// <paramref name="dest"/> (<c>tokens * NumHeads * RawRowBytes</c>, row <c>(t * NumHeads + h)</c> at that index times <see cref="RawRowBytes"/>). A device decodes them. Does NOT advance
+    /// <paramref name="history"/>. <paramref name="multipliers"/> / <paramref name="offsets"/> override the branch's hash constants (test mutants only).
+    /// </summary>
+    internal void GatherRawRows(ReadOnlySpan<int> tokens, ReadOnlySpan<int> history, Span<byte> dest, long[]? multipliers = null, long[]? offsets = null)
+    {
+        int T = tokens.Length, numHeads = NumHeads;
+        long rowBytes = RawRowBytes;
+        if (dest.Length < T * numHeads * rowBytes) throw new ArgumentException("dest too small.", nameof(dest));
+        PleRowCodec.Validate(_tableQt, _tableScale);
+        long[] rows = ArrayPool<long>.Shared.Rent(T * numHeads);
+        try
+        {
+            Qwen4ExpPle.BuildRowIndices(tokens, history, _ngram, _headsPerNgram, _eos, multipliers ?? _multipliers, offsets ?? _offsets, _vocab, rows);
+            int count = T * numHeads;
+            for (int i = 0; i < count; i++)
+                if ((ulong)rows[i] >= (ulong)_tableRows) throw new ArgumentOutOfRangeException(nameof(tokens), $"PLE row {rows[i]} outside table of {_tableRows} rows.");
+            unsafe
+            {
+                fixed (byte* d = dest)
+                {
+                    byte* dp = d; long[] rr = rows; nint tbl = _table;
+                    void Copy(int a, int b) { for (int i = a; i < b; i++) Buffer.MemoryCopy((void*)(tbl + (nint)(rr[i] * rowBytes)), dp + (long)i * rowBytes, rowBytes, rowBytes); }
+                    if (count < 1024) Copy(0, count);
+                    else
+                    {
+                        int parts = Math.Min(Environment.ProcessorCount, 16), per = (count + parts - 1) / parts;
+                        Parallel.For(0, parts, p => Copy(p * per, Math.Min(count, (p + 1) * per)));   // cold table pages fault in parallel
+                    }
+                }
+            }
+        }
+        finally { ArrayPool<long>.Shared.Return(rows); }
+    }
+
     /// <summary>Elements of the gathered embedding of <paramref name="tokens"/> tokens (<c>tokens * NumHeads * rowDim</c>).</summary>
     public int EmbeddingLength(int tokens) => tokens * NumHeads * _rowDim;
 

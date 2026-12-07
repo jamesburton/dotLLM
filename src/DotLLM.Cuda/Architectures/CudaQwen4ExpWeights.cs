@@ -75,18 +75,14 @@ internal sealed class Q4Indexer
 internal sealed class Q4PleDevice
 {
     public nint KeyW, ValW; public QuantizationType KeyQt, ValQt; public int KeyIn, KeyOut, ValIn, ValOut;
-    /// <summary>int64 <c>[m0 m1 m2 | offsets x numHeads | vocabs x numHeads]</c>.</summary>
-    public nint Par;
     /// <summary>F32 <c>[normKey | normQuery | normConv]</c>, each <c>[hc*hidden]</c>.</summary>
     public nint Gamma;
     /// <summary>F32 tap-major conv weights <c>[kernel, hc*hidden]</c>.</summary>
     public nint Tap;
-    /// <summary>The 2-id hash window (device int32[2]) of the chunk being processed.</summary>
-    public nint Win;
-    /// <summary>Device pointer to the table's first byte (inside the registered mapping), its kind (0 F32, 1 F16, 2 BF16, 3 IQ4_NL) and row bytes.</summary>
-    public nint Table; public int TableKind; public long RowBytes;
-    /// <summary>The page-aligned host range registered for the table (to unregister), and its size.</summary>
-    public nint RegStart; public long RegBytes;
+    /// <summary>Table type kind (0 F32, 1 F16, 2 BF16, 3 IQ4_NL) and packed bytes of one row; the host copies <c>numHeads * RowBytes</c> per token to <see cref="Rows"/>.</summary>
+    public int TableKind; public long RowBytes;
+    /// <summary>Grow-only device buffer of the host-gathered packed rows.</summary>
+    public nint Rows; public long RowsBytes;
     public int HistRows, Row, RowDim, NumHeads, HeadsPerNgram, Eos;
     /// <summary>Ping-pong F16 conv history <c>[HistRows, Row]</c>; <see cref="Cur"/> is the live one.</summary>
     public nint HistA, HistB; public int Cur;
@@ -95,15 +91,14 @@ internal sealed class Q4PleDevice
     /// <summary>Grow-only per-row scratch: F16 embedding / key / value / conv input, F32 gates.</summary>
     public nint Emb, Key, Val, Normed, Gate;
     public long EmbBytes, KeyBytes, ValBytes, NormedBytes, GateBytes;
-    /// <summary>Test seam (#2239 mutants): 0 none; 1 window off by one; 2 wrong hash multiplier (applied when built); 3 the host window never advances.</summary>
-    public int Mutant;
     public long ForwardCount;
+    /// <summary>Packed table bytes copied host-to-device for this layer (the only PLE bounce).</summary>
+    public long RowBytesCopied;
 
     public void Free()
     {
-        if (RegStart != 0) { CudaDriverApi.cuMemHostUnregister(RegStart); RegStart = 0; }
-        foreach (nint p in new[] { HistA, HistB, Emb, Key, Val, Normed, Gate }) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
-        HistA = HistB = Emb = Key = Val = Normed = Gate = 0;
+        foreach (nint p in new[] { HistA, HistB, Emb, Key, Val, Normed, Gate, Rows }) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
+        HistA = HistB = Emb = Key = Val = Normed = Gate = Rows = 0;
     }
 }
 

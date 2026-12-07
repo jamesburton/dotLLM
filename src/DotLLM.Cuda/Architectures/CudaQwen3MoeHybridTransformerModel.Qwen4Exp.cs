@@ -755,11 +755,24 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         Q4Ensure(ref pd.Val, ref pd.ValBytes, (long)tc * hidden * sizeof(ushort), "Qwen4Exp n-gram value rows");
         Q4Ensure(ref pd.Normed, ref pd.NormedBytes, (long)tc * row * sizeof(ushort), "Qwen4Exp n-gram conv input rows");
         Q4Ensure(ref pd.Gate, ref pd.GateBytes, (long)tc * hc * sizeof(float), "Qwen4Exp n-gram gates");
-        int* w = stackalloc int[2];
-        w[0] = st.TokenHistory[0]; w[1] = st.TokenHistory[1];
-        if (PleDeviceMutant == 1) { w[0] = st.TokenHistory[1]; w[1] = tokens[0]; }   // mutant: the hash window slid one token too far
-        CudaDriverApi.cuMemcpyHtoDAsync_v2(pd.Win, (nint)w, 2 * sizeof(int), s).ThrowOnError();
-        _kernels.LaunchQ4ePleGather(pd.Win, tokensDevice, pd.Par, pd.Table, pd.Emb, tc, pd.RowDim, pd.NumHeads, pd.HeadsPerNgram, pd.Eos, pd.TableKind, pd.RowBytes, s);
+        // llama.cpp-style host get_rows BEFORE the graph: hash the ids, copy only the needed rows (still packed) out of the table mapping in place, upload them (rule 3: this
+        // is the one PLE host bounce, numHeads * RowBytes per token = 1152 B on Qwen4-35B-A3B); the device decodes them.
+        ReadOnlySpan<int> window = st.TokenHistory;
+        if (PleDeviceMutant == 1) window = new[] { window[1], tokens[0] };   // mutant: the hash window slid one token too far
+        long[]? mult = null, offs = null;
+        if (PleDeviceMutant == 2) { mult = (long[])ple.Multipliers.Clone(); mult[0] += 2; }   // mutant: a wrong hash multiplier
+        if (PleDeviceMutant == 4) { offs = (long[])ple.HeadOffsets.Clone(); offs[3] += 1; }   // mutant: a wrong table row of one head
+        long packed = (long)tc * pd.NumHeads * pd.RowBytes;
+        Q4Ensure(ref pd.Rows, ref pd.RowsBytes, packed, "Qwen4Exp n-gram packed rows");
+        byte[] raw = System.Buffers.ArrayPool<byte>.Shared.Rent((int)packed);
+        try
+        {
+            ple.GatherRawRows(tokens, window, raw.AsSpan(0, (int)packed), mult, offs);
+            fixed (byte* rp = raw) CudaDriverApi.cuMemcpyHtoDAsync_v2(pd.Rows, (nint)rp, (nuint)packed, s).ThrowOnError();
+        }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(raw); }
+        pd.RowBytesCopied += packed;
+        _kernels.LaunchQ4ePleGather(pd.Rows, pd.Emb, tc, pd.NumHeads, pd.RowDim, pd.TableKind, pd.RowBytes, s);
         Q4Gemm(pd.KeyW, pd.KeyQt, pd.Emb, true, pd.Key, true, pd.KeyOut, pd.KeyIn, tc);
         Q4Gemm(pd.ValW, pd.ValQt, pd.Emb, true, pd.Val, true, pd.ValOut, pd.ValIn, tc);
         _kernels.LaunchQ4ePleA(false, pd.Key, q4.Residual, pd.Val, pd.Gamma, pd.Normed, pd.Gate, tc, hc, hidden, Config.NormEpsilon, s);
@@ -771,50 +784,36 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     }
 
     /// <summary>
-    /// Builds the device side of one n-gram layer, or returns null (logged, never silent) when it cannot run there: an unsupported table type / n-gram order, or the
-    /// table's mapping could not be page-locked and device-mapped. The table is NOT copied: its GGUF pages are registered read-only and device-mapped in place.
+    /// Builds the device side of one n-gram layer, or returns null (logged, never silent) when it cannot run there (an unsupported table type / n-gram order). The table stays a
+    /// host mapping (nothing resident, nothing pinned): the host copies the needed packed rows per forward.
     /// </summary>
     private static Q4PleDevice? TryBuildPleDevice(GgufDataBase dataBase, GgufTensorDescriptor keyD, GgufTensorDescriptor valD, Qwen4ExpPleBranch ple, List<nint> allocs)
     {
         void Log(string m) => Console.Error.WriteLine("[dotLLM] qwen4exp PLE on the device: " + m);
         int kind = ple.TableQuantType switch { QuantizationType.F32 => 0, QuantizationType.F16 => 1, QuantizationType.BF16 => 2, QuantizationType.IQ4_NL => 3, _ => -1 };
-        if (kind < 0) { Log($"stays on the host: the table type {ple.TableQuantType} has no device gather kernel."); return null; }
+        if (kind < 0) { Log($"stays on the host: the table type {ple.TableQuantType} has no device row decoder."); return null; }
         if (ple.NgramSize != 3 || ple.Hidden % 2 != 0 || (kind == 3 && ple.RowDim % 32 != 0)) { Log("stays on the host: n-gram order / row geometry not covered by the kernels."); return null; }
-        long rowBytes = Dequantize.RowByteSize(ple.RowDim, ple.TableQuantType), bytes = rowBytes * ple.TableRows;
-        const long Page = 4096;
-        long hostStart = (long)ple.TablePointer, start = hostStart & ~(Page - 1), end = (hostStart + bytes + Page - 1) & ~(Page - 1);
-        int rc = CudaDriverApi.cuMemHostRegister_v2((nint)start, (nuint)(end - start), CudaDriverApi.CU_MEMHOSTREGISTER_READ_ONLY | CudaDriverApi.CU_MEMHOSTREGISTER_DEVICEMAP);
-        if (rc != 0) { Log($"stays on the host: page-locking the {bytes >> 20} MiB table mapping failed (CUDA error {rc})."); return null; }
-        rc = CudaDriverApi.cuMemHostGetDevicePointer_v2(out nint devStart, (nint)start, 0);
-        if (rc != 0) { CudaDriverApi.cuMemHostUnregister((nint)start); Log($"stays on the host: the table mapping has no device pointer (CUDA error {rc})."); return null; }
-
         int hc = ple.Hc, hidden = ple.Hidden, row = hc * hidden, numHeads = ple.NumHeads;
         var pd = new Q4PleDevice
         {
-            Table = devStart + (nint)(hostStart - start), TableKind = kind, RowBytes = rowBytes, RegStart = (nint)start, RegBytes = end - start,
+            TableKind = kind, RowBytes = Dequantize.RowByteSize(ple.RowDim, ple.TableQuantType),
             HistRows = (ple.ConvKernel - 1) * ple.NgramSize, Row = row, RowDim = ple.RowDim, NumHeads = numHeads, HeadsPerNgram = ple.HeadsPerNgram, Eos = ple.EosTokenId,
         };
         try
         {
             pd.KeyW = UploadRawTensor(dataBase, keyD, allocs); pd.KeyQt = keyD.QuantizationType; pd.KeyIn = keyD.Shape[0]; pd.KeyOut = keyD.Shape[1];
             pd.ValW = UploadRawTensor(dataBase, valD, allocs); pd.ValQt = valD.QuantizationType; pd.ValIn = valD.Shape[0]; pd.ValOut = valD.Shape[1];
-            var par = new long[3 + 2 * numHeads];
-            for (int i = 0; i < 3; i++) par[i] = ple.Multipliers[i];
-            if (PleDeviceMutant == 2) par[0] += 2;   // mutant: a wrong hash multiplier on the device only
-            for (int h = 0; h < numHeads; h++) { par[3 + h] = ple.HeadOffsets[h] + (PleDeviceMutant == 4 && h == 3 ? 1 : 0); par[3 + numHeads + h] = ple.HeadVocabSizes[h]; }
-            pd.Par = UploadLongs(par, allocs);
             var gamma = new float[3 * row];
             ple.NormKey.CopyTo(gamma, 0); ple.NormQuery.CopyTo(gamma, row); ple.NormConv.CopyTo(gamma, 2 * row);
             pd.Gamma = UploadFloats(gamma, allocs);
             pd.Tap = UploadFloats(ple.ConvTapMajor, allocs);
-            pd.Win = AllocDevice(2 * sizeof(int), allocs);
             long histBytes = (long)pd.HistRows * row * sizeof(ushort);
             pd.HistA = AllocDevice(histBytes); pd.HistB = AllocDevice(histBytes);
             CudaDriverApi.cuMemsetD8_v2(pd.HistA, 0, (nuint)histBytes).ThrowOnError();
             CudaDriverApi.cuMemsetD8_v2(pd.HistB, 0, (nuint)histBytes).ThrowOnError();
         }
         catch { pd.Free(); throw; }
-        Log($"{bytes / (1024.0 * 1024 * 1024):F2} GiB {ple.TableQuantType} table page-locked and device-mapped in place (read-only, no copy); key / value weights {pd.KeyQt} resident.");
+        Log($"key / value weights {pd.KeyQt} resident; the table stays a host mapping, {numHeads * pd.RowBytes} B of packed rows per token are copied per forward.");
         return pd;
     }
 
@@ -822,13 +821,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     {
         nint d = AllocDevice((long)data.Length * sizeof(float), allocs);
         fixed (float* p = data) CudaDriverApi.cuMemcpyHtoD_v2(d, (nint)p, (nuint)((long)data.Length * sizeof(float))).ThrowOnError();
-        return d;
-    }
-
-    private static nint UploadLongs(long[] data, List<nint> allocs)
-    {
-        nint d = AllocDevice((long)data.Length * sizeof(long), allocs);
-        fixed (long* p = data) CudaDriverApi.cuMemcpyHtoD_v2(d, (nint)p, (nuint)((long)data.Length * sizeof(long))).ThrowOnError();
         return d;
     }
 

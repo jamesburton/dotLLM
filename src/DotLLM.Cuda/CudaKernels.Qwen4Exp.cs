@@ -99,15 +99,14 @@ public sealed unsafe partial class CudaKernels
     public bool HasQwen4ExpPleDevice => _q4ePleGather != 0;
 
     /// <summary>
-    /// Hash + gather + dequant of the n-gram table rows of <paramref name="tokens"/> tokens into the F16 projection input <paramref name="emb"/> (<c>[tokens, numHeads * rowDim]</c>).
-    /// <paramref name="win"/> = the 2-id hash window, <paramref name="tok"/> = this chunk's ids, <paramref name="par"/> = int64 <c>[m0 m1 m2 | offsets | vocabs]</c>,
-    /// <paramref name="table"/> read in place (kind 0 F32, 1 F16, 2 BF16, 3 IQ4_NL).
+    /// Dequant of the host-gathered PACKED n-gram table rows (<paramref name="rows"/>, <c>tokens * numHeads</c> rows of <paramref name="rowBytes"/>) into the F16 projection input
+    /// <paramref name="emb"/> (<c>[tokens, numHeads * rowDim]</c>); kind 0 F32, 1 F16, 2 BF16, 3 IQ4_NL.
     /// </summary>
-    public void LaunchQ4ePleGather(nint win, nint tok, nint par, nint table, nint emb, int tokens, int rowDim, int numHeads, int headsPerNgram, int eos, int kind, long rowBytes, nint stream)
+    public void LaunchQ4ePleGather(nint rows, nint emb, int tokens, int numHeads, int rowDim, int kind, long rowBytes, nint stream)
     {
-        nint a0 = win, a1 = tok, a2 = par, a3 = table, a4 = emb; int a5 = rowDim, a6 = numHeads, a7 = headsPerNgram, a8 = eos, a9 = kind; long a10 = rowBytes;
-        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10 };
-        CudaDriverApi.cuLaunchKernel(_q4ePleGather, (uint)numHeads, (uint)tokens, 1, 128, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+        nint a0 = rows, a1 = emb; int a2 = rowDim, a3 = kind; long a4 = rowBytes;
+        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4 };
+        CudaDriverApi.cuLaunchKernel(_q4ePleGather, (uint)(tokens * numHeads), 1, 1, 128, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
     /// <summary>n-gram part A (norms + gate + the F16 conv input), see <c>q4e_ple_a</c>.</summary>
