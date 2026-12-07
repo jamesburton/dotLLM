@@ -542,7 +542,7 @@ public static class ServerStartup
     /// <summary>
     /// Issue #1324: qwen4exp on Vulkan sizes its K/V + indexer caches at load, so the serve options that decide the window are handed to it first:
     /// <c>--ctx-size</c> becomes the requested capacity (reduced to what fits the device) and the K/V is stored as F16 unless
-    /// <c>DOTLLM_VK_QWEN4EXP_KV</c> says otherwise (24 instead of 48 KiB per token; measured against F32 in docs/ATTENTION.md).
+    /// <c>DOTLLM_VK_QWEN4EXP_KV</c> says otherwise (half the F32 bytes; the library default too since #2239 P1, measured in docs/ATTENTION.md).
     /// </summary>
     /// <param name="config">The checkpoint's configuration.</param>
     /// <param name="options">Server options.</param>
@@ -1070,7 +1070,7 @@ public static class ServerStartup
 
             var draftThreading = new ThreadingConfig(options.Threads, options.DecodeThreads);
             // #2064: the draft goes on the target's device (options.Device is concrete here).
-            var draft = DraftModelLoader.Load(model, options.Device, draftGguf, draftConfig, options.SpeculativeCandidates, draftThreading,
+            var draft = DraftModelLoader.Load(model, options.Device, draftGguf, draftConfig, options.EffectiveSpeculativeCandidates, draftThreading,
                 message => Console.WriteLine($"[dotllm] WARNING: {message}"));
             if (draft is null)
             {
@@ -1082,7 +1082,7 @@ public static class ServerStartup
                 draftModel = draft.Model;
                 draftKvFactory = draft.KvCacheFactory;
                 draftModelPath = draftPath;
-                Console.WriteLine($"[dotllm] Speculative decoding: draft={Path.GetFileName(draftPath)} on {draft.Device}, K={options.SpeculativeCandidates}");
+                Console.WriteLine($"[dotllm] Speculative decoding: draft={Path.GetFileName(draftPath)} on {draft.Device}, K={options.EffectiveSpeculativeCandidates}");
             }
         }
 
@@ -1098,8 +1098,8 @@ public static class ServerStartup
         // serve path actually speculates; a head that does not fit the device is declined with a message, never fatal.
         if (options.MtpEnabled && !concurrencyOverMtp && draftModel is null && (!model.SupportsMtp || options.DFlashPath is not null))
             TryAttachSeparateMtpHead(model, resolvedPath, options);
-        int mtpK = options.SpeculativeCandidates == TextGenerator.DefaultSpeculativeCandidates && model.MtpPreferredDraftTokens > 0
-            ? model.MtpPreferredDraftTokens : options.SpeculativeCandidates;
+        int mtpK = options.SpeculativeCandidates is null && model.MtpPreferredDraftTokens > 0
+            ? model.MtpPreferredDraftTokens : options.EffectiveSpeculativeCandidates;
         mtpK = Math.Min(mtpK, model.MtpMaxDraftTokens);
         var mtpDecision = DecideMtp(options, model.SupportsMtp, draftModel is not null, concurrencyOverMtp, schedulerAvailable, mtpK);
         bool mtpActive = mtpDecision.Active;
@@ -1137,7 +1137,9 @@ public static class ServerStartup
                               (splitModel && prefillChunk != options.PrefillChunkSize ? " (GPU/CPU split default; --prefill-chunk-size overrides)"
                                : options.PrefillChunkSize is null ? " (dense CUDA default; --prefill-chunk-size 0 for one pass)" : ""));
         if (options.PromptLookup is { } lookup)
-            Console.WriteLine($"[dotllm] Prompt lookup: up to {lookup.DraftTokens} drafts, n-gram {lookup.MinNgram}..{lookup.MaxNgram} (greedy requests; continuous batching off)");
+            Console.WriteLine(SpeculationSupport.TargetBlocker(model) is { } lookupBlocker
+                ? $"[dotllm] Prompt lookup: off - {lookupBlocker}"
+                : $"[dotllm] Prompt lookup: up to {lookup.DraftTokens} drafts, n-gram {lookup.MinNgram}..{lookup.MaxNgram} (greedy requests; continuous batching off)");
         if (generator.RecurrentStepCheckpointBytes > 0)
             Console.WriteLine($"[dotllm] Prompt-cache steps: a {generator.RecurrentStepCheckpointBytes / 1048576.0:F1} MiB recurrent checkpoint every {options.PromptCacheStep} prefill tokens, keeping {options.PromptCacheStepKeep ?? 8}");
         if (options.PrefixSnapshotDiskDirectory is not null)
@@ -1421,7 +1423,7 @@ public static class ServerStartup
         string tradeoff = schedulerAvailable
             ? " Tradeoff: continuous batching is off for this model; for many concurrent clients pass --no-mtp or --expected-concurrency 5."
             : "";
-        return new(true, $"[dotllm] MTP: {how}, K={draftDepth ?? options.SpeculativeCandidates}, adaptive gate on.{tradeoff}", "active");
+        return new(true, $"[dotllm] MTP: {how}, K={draftDepth ?? options.EffectiveSpeculativeCandidates}, adaptive gate on.{tradeoff}", "active");
     }
 
     /// <summary>

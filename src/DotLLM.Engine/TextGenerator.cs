@@ -280,7 +280,7 @@ public sealed partial class TextGenerator
                           PrefixCache? prefixCache = null,
                           IModel? draftModel = null,
                           Func<ModelConfig, int, Core.Attention.IKvCache>? draftKvCacheFactory = null,
-                          int speculativeCandidates = DefaultSpeculativeCandidates,
+                          int? speculativeCandidates = null,
                           bool mtpEnabled = true,
                           HybridPrefillDecodeStrategy? hybridStrategy = null,
                           PrefixTrieManager? prefixTrieManager = null,
@@ -302,9 +302,13 @@ public sealed partial class TextGenerator
         _prefixTrieManager = prefixTrieManager;
         _draftModel = draftModel;
         _draftKvCacheFactory = draftKvCacheFactory;
-        _speculativeCandidates = speculativeCandidates;
-        _mtpCandidates = speculativeCandidates == DefaultSpeculativeCandidates && model.MtpPreferredDraftTokens > 0
-            ? Math.Min(model.MtpPreferredDraftTokens, MtpCostModel.MaxK) : speculativeCandidates;
+        // null = the caller did not pick K: the library default, and for MTP the model's preferred K. An explicit value (even 3) always wins.
+        _speculativeCandidates = speculativeCandidates ?? DefaultSpeculativeCandidates;
+        _mtpCandidates = speculativeCandidates is null && model.MtpPreferredDraftTokens > 0
+            ? Math.Min(model.MtpPreferredDraftTokens, MtpCostModel.MaxK) : _speculativeCandidates;
+        // Diagnostic (#2239): forces the MTP K regardless of flags.
+        if (int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_MTP_K"), out int envK) && envK >= 1)
+            _mtpCandidates = Math.Min(envK, MtpCostModel.MaxK);
         if (model.SupportsMtp && _mtpCandidates > model.MtpMaxDraftTokens)
         {
             Console.Error.WriteLine($"[mtp] K={_mtpCandidates} exceeds the {model.MtpMaxDraftTokens} drafts this model's drafter produces per round; using K={model.MtpMaxDraftTokens}.");
@@ -897,7 +901,7 @@ public sealed partial class TextGenerator
                             mtpTicks += result.RoundTicks;
                             mtpTokens += result.AcceptedCount;
                         }
-                        mtpCtl?.Record(result.DraftedCount, result.AcceptedCount, result.RoundTicks * 1000.0 / Stopwatch.Frequency);
+                        mtpCtl?.Record(result.DraftedCount, result.AcceptedCount, result.RoundTicks * 1000.0 / Stopwatch.Frequency, result.DraftTicks * 1000.0 / Stopwatch.Frequency, result.VerifyTicks * 1000.0 / Stopwatch.Frequency);
                         specDrafted += result.DraftedCount;
                         specSteps++;
 
@@ -1465,7 +1469,7 @@ public sealed partial class TextGenerator
                             mtpTicks += result.RoundTicks;
                             mtpTokens += result.AcceptedCount;
                         }
-                        mtpCtl?.Record(result.DraftedCount, result.AcceptedCount, result.RoundTicks * 1000.0 / Stopwatch.Frequency);
+                        mtpCtl?.Record(result.DraftedCount, result.AcceptedCount, result.RoundTicks * 1000.0 / Stopwatch.Frequency, result.DraftTicks * 1000.0 / Stopwatch.Frequency, result.VerifyTicks * 1000.0 / Stopwatch.Frequency);
                         specDrafted += result.DraftedCount;
                         specSteps++;
 

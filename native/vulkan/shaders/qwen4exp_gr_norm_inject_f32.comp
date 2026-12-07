@@ -14,6 +14,9 @@
 // group's H elements, then the same shared-memory tree), so rinv and xn are bit-identical to group_rmsnorm_oop_f32.comp.
 // The inject is F32 throughout (the GEMM it replaces staged xn and the weight through F16): numerically closer, not identical.
 //
+// Row block (#2239 P2): row0 is the first row of x and gains this dispatch covers; xn is written block-local (row t of the dispatch at
+// t * S * H) so a blocked GR read keeps its scratch compact. row0 = 0 is the unblocked kernel.
+//
 // Dispatch: groupCount = (seqLen, 1, 1); local_size_x = 256. S <= MAX_S.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -34,6 +37,7 @@ layout(push_constant) uniform PushConstants {
     float eps;
     uint  rowBytes;   // bytes of one inject row = (S*H / 32) * 34 (a multiple of 4 when S*H % 64 == 0; see the host check)
     float invS;
+    uint  row0;       // first row of x / gains (row block); xn is block-local
 } pc;
 
 shared float partials[MAX_S * THREADS];
@@ -57,13 +61,14 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint S = pc.S, H = pc.H;
     uint row = S * H;
-    uint rowBase = t * row;
+    uint rowBase = t * row;                // xn (block-local)
+    uint srcBase = (t + pc.row0) * row;    // x
 
     // 1. Per-group sums of squares, reference order.
     for (uint s = 0u; s < MAX_S; s++) {
         float sumSq = 0.0;
         if (s < S) {
-            uint gb = rowBase + s * H;
+            uint gb = srcBase + s * H;
             for (uint i = tid; i < H; i += THREADS) {
                 float v = data[gb + i];
                 sumSq += v * v;
@@ -89,10 +94,11 @@ void main() {
     float acc[MAX_S];
     for (uint r = 0u; r < MAX_S; r++) acc[r] = 0.0;
     for (uint s = 0u; s < S; s++) {
-        uint gb = rowBase + s * H;
+        uint gb = srcBase + s * H;
+        uint ob = rowBase + s * H;
         for (uint i = tid; i < H; i += THREADS) {
             float xv = data[gb + i] * rinv[s] * weight[s * H + i];
-            outp[gb + i] = xv;
+            outp[ob + i] = xv;
             uint e = s * H + i;
             uint blk = (e >> 5u) * 34u;
             uint q = blk + 2u + (e & 31u);
@@ -114,6 +120,6 @@ void main() {
     }
     if (tid < S) {
         float v = partials[tid * THREADS] * pc.invS;
-        gains[t * S + tid] = 2.0 * sigmoidf(v);
+        gains[(t + pc.row0) * S + tid] = 2.0 * sigmoidf(v);
     }
 }

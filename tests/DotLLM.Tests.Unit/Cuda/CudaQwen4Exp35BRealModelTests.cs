@@ -3,6 +3,7 @@ using DotLLM.Core.Models;
 using DotLLM.Core.Moe;
 using DotLLM.Cuda.Architectures;
 using DotLLM.Models.Gguf;
+using DotLLM.Tests.Unit.Models.Architectures;
 using DotLLM.Tests.Unit.Models.Qwen4Exp;
 using Xunit;
 using Xunit.Abstractions;
@@ -32,7 +33,7 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         => ScoreCuda(ptx, file, maxChunks, sub, ctx, out _, out _, mutate);
 
     private Qwen4Exp35BRealModelTests.KlScore ScoreCuda(string ptx, string file, int maxChunks, int sub, int ctx, out int cpuLayers, out long streamed,
-        Func<ModelConfig, ModelConfig>? mutate = null)
+        Func<ModelConfig, ModelConfig>? mutate = null, bool? gqaGather = null, int decodeRowsFrom = int.MaxValue, int decodeRows = 1)
     {
         using var gguf = GgufFile.Open(Qwen4Exp35BRealModelTests.FindGguf()!);
         var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
@@ -40,14 +41,21 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         var offload = MoeOffloadOptions.WithEnvironmentFallback(new MoeOffloadOptions { ContextTokens = ctx, Log = output.WriteLine });
         using var cuda = CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, cfg, CudaQwen4ExpPrecisionSetting.FromEnvironment(), 0, ptx, offload);
         output.WriteLine($"placement: {cuda.MoeOffloadSummary ?? "all experts resident"}");
+        cuda.Q4QsaGqaOverride = gqaGather;
         IKvCache? kv = null;
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var s = Qwen4Exp35BRealModelTests.Score((ids, at) =>
         {
             if (at == 0) kv = cuda.CreateKvCache(ctx);
-            using var t = cuda.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1, kv);
+            // From decodeRowsFrom on the sub-chunk is fed in calls of decodeRows rows (1 = token-by-token decode), the shapes the grouped QSA gather serves.
+            int step = at >= decodeRowsFrom ? decodeRows : ids.Length;
             var a = new float[(long)ids.Length * cfg.VocabSize];
-            new ReadOnlySpan<float>((void*)t.DataPointer, a.Length).CopyTo(a);
+            for (int o = 0; o < ids.Length; o += step)
+            {
+                int n = Math.Min(step, ids.Length - o);
+                using var t = cuda.Forward(ids.AsSpan(o, n).ToArray(), Enumerable.Range(at + o, n).ToArray(), -1, kv);
+                new ReadOnlySpan<float>((void*)t.DataPointer, n * cfg.VocabSize).CopyTo(a.AsSpan((int)((long)o * cfg.VocabSize), n * cfg.VocabSize));
+            }
             return a;
         }, cfg.VocabSize, file, maxChunks, sub);
         output.WriteLine($"CUDA vs llama.cpp CPU [{file}]: mean KL {s.MeanKl:E3} max {s.MaxKl:E3} top-1 {s.Top1:P1} over {s.N} positions ({sw.Elapsed.TotalSeconds:F0}s); " +
@@ -119,5 +127,91 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         // 128-token sub-chunks over CPU-expert layers with mixed bank layouts: the per-layout GPU streaming legs must have taken part of the prefill.
         if (cpuLayers > 0 && DotLLM.Cuda.CudaTransformerModel.StreamCpuExperts)
             Assert.True(streamed > 0, "no expert of a CPU layer was streamed to the GPU on 128-token calls: the streaming legs did not engage");
+    }
+
+    /// <summary>
+    /// One 8192-token chunk fed in calls of <paramref name="rows"/> rows once past the dense limit (position 2048), so the QSA indexer selects blocks AND the gather runs as decode (1 row) or
+    /// MTP-verify (8 rows) calls: the shapes of the GQA-grouped gather (#2239). <paramref name="grouped"/> picks the gather; the per-head arm is the baseline of the same shapes.
+    /// </summary>
+    [SkippableFact] public void Cuda_KlGather_Rows1_Grouped() => KlOnA8KChunkThroughTheGatherArm(1, true);
+    /// <summary>See <see cref="Cuda_KlGather_Rows1_Grouped"/>.</summary>
+    [SkippableFact] public void Cuda_KlGather_Rows8_Grouped() => KlOnA8KChunkThroughTheGatherArm(8, true);
+    /// <summary>See <see cref="Cuda_KlGather_Rows1_Grouped"/>; the per-head baseline of the same call shapes.</summary>
+    [SkippableFact] public void Cuda_KlGather_Rows8_PerHead() => KlOnA8KChunkThroughTheGatherArm(8, false);
+
+    private void KlOnA8KChunkThroughTheGatherArm(int rows, bool grouped)
+    {
+        SkipUnlessReady("wiki-c8192.kld", out string ptx);
+        var s = ScoreCuda(ptx, "wiki-c8192.kld", 1, 128, 8192, out _, out _, null, grouped, 2048, rows);
+        output.WriteLine($"KL-GATHER rows={rows} grouped={grouped}: mean KL {s.MeanKl:E4} max {s.MaxKl:E3} top-1 {s.Top1:P2} over {s.N} positions (gate {CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl:E4})");
+        Assert.True(s.MeanKl < CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl, $"mean KL {s.MeanKl:E3} above {CudaGateFactor} x the noise floor");
+        Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
+    }
+
+    /// <summary>
+    /// Same-process interleaved A/B of the 1-row decode step, per-head (A) against GQA-grouped (B) QSA gather (#2239), at 512 / 4K / 8K / 16K positions of one growing
+    /// sequence (prefilled in 512-row chunks between depths). ABBA blocks of 8 steps; reports the median ms/token per arm. Opt-in: <c>DOTLLM_Q4E_GQA_BENCH=1</c>.
+    /// </summary>
+    [SkippableFact]
+    public void Cuda_DecodeGatherAb_Interleaved_AtDepth()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_Q4E_GQA_BENCH") == "1", "set DOTLLM_Q4E_GQA_BENCH=1 to run the decode A/B");
+        SkipUnlessReady("wiki-c8192.kld", out string ptx);
+        var r = Inkling2RealModelTests.LoadKlRef(Path.Combine(Qwen4Exp35BRealModelTests.OracleDir, "wiki-c8192.kld"))!;
+        using var gguf = GgufFile.Open(Qwen4Exp35BRealModelTests.FindGguf()!);
+        var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        const int Ctx = 16896;
+        var offload = MoeOffloadOptions.WithEnvironmentFallback(new MoeOffloadOptions { ContextTokens = Ctx, Log = output.WriteLine });
+        using var cuda = CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, cfg, CudaQwen4ExpPrecisionSetting.FromEnvironment(), 0, ptx, offload);
+        output.WriteLine($"placement: {cuda.MoeOffloadSummary ?? "all experts resident"}");
+        var kv = cuda.CreateKvCache(Ctx);
+        int Tok(int p) => r.Tokens[(int)(((long)p * 7919 + p / r.NCtx) % r.Tokens.Length)];
+        int at = 0;
+        void PrefillTo(int target)
+        {
+            while (at < target)
+            {
+                int n = Math.Min(512, target - at);
+                using var t = cuda.Forward(Enumerable.Range(at, n).Select(Tok).ToArray(), Enumerable.Range(at, n).ToArray(), -1, kv, lastTokenLogitsOnly: true);
+                at += n;
+            }
+        }
+        double Step()
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            using var t = cuda.Forward([Tok(at)], [at], -1, kv);
+            at++;
+            return sw.Elapsed.TotalMilliseconds;
+        }
+        foreach (int depth in new[] { 512, 4096, 8192, 16384 })
+        {
+            PrefillTo(depth - 40);
+            cuda.Q4QsaGqaOverride = false; for (int i = 0; i < 4; i++) Step();
+            cuda.Q4QsaGqaOverride = true; for (int i = 0; i < 4; i++) Step();
+            var a = new List<double>(); var b = new List<double>();
+            for (int round = 0; round < 6; round++)
+                foreach (bool grouped in round % 2 == 0 ? new[] { false, true, true, false } : new[] { true, false, false, true })
+                {
+                    cuda.Q4QsaGqaOverride = grouped;
+                    for (int i = 0; i < 8; i++) (grouped ? b : a).Add(Step());
+                }
+            double Med(List<double> x) { x.Sort(); return x[x.Count / 2]; }
+            output.WriteLine($"DECODE-AB depth {depth}: per-head {Med(a):F2} ms/token, grouped {Med(b):F2} ms/token, ratio {Med(b) / Med(a):F3} (n={a.Count}+{b.Count}, positions {at - 4 * 6 * 8 - 8}..{at})");
+            // The same A/B on the split-submit "qsa" stage alone (every stage synchronises, so absolute values include the sync latency; the arm difference is the gather): a less noisy
+            // instrument than the wall step when 27 of 40 layers' experts run on the CPU leg.
+            var qa = new List<double>(); var qb = new List<double>();
+            for (int round = 0; round < 4; round++)
+                foreach (bool grouped in round % 2 == 0 ? new[] { false, true, true, false } : new[] { true, false, false, true })
+                {
+                    cuda.Q4QsaGqaOverride = grouped;
+                    var prof = new Dictionary<string, double>();
+                    cuda.Q4StageProfile = prof;
+                    for (int i = 0; i < 8; i++) Step();
+                    cuda.Q4StageProfile = null;
+                    (grouped ? qb : qa).Add(prof["qsa"] / 8);
+                }
+            output.WriteLine($"DECODE-AB-QSA-STAGE depth {depth}: per-head {Med(qa):F3} ms/token, grouped {Med(qb):F3} ms/token, delta {Med(qb) - Med(qa):F3} ms/token (10 QSA layers, split-submit)");
+        }
+        cuda.Q4QsaGqaOverride = null;
     }
 }

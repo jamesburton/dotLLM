@@ -335,6 +335,12 @@ List<double> PfRun(int total, int hist, int reps, int prof, int chunk, StringBui
 
 void Setp(string name, string val)
 {
+    if (name.Contains(','))   // "P1,P2" "v1,v2": several switches flipped together (#2239 decode depth all-old vs all-new arm)
+    {
+        var ns = name.Split(','); var vs = val.Split(',');
+        for (int i = 0; i < ns.Length; i++) Setp(ns[i], vs[Math.Min(i, vs.Length - 1)]);
+        return;
+    }
     if (name == "PleHost") { DotLLM.Cpu.Kernels.Qwen4ExpPleBranch.ParallelHost = val == "1" || val == "true"; return; }   // #2239 PLE host A/B arm (serial = 0)
     // Union of both sides (#2239): split at the LAST dot so "Kernels.Foo.Prop" reaches DotLLM.Vulkan.Kernels.Foo, and fall back to the
     // Kernels namespace so a bare "Foo.Prop" also resolves a kernel type.
@@ -343,7 +349,7 @@ void Setp(string name, string val)
     var asm = typeof(VulkanQwen4ExpTransformerModel).Assembly;
     var t = asm.GetType("DotLLM.Vulkan." + typeName) ?? asm.GetType("DotLLM.Vulkan.Kernels." + typeName) ?? throw new Exception("no type " + typeName);
     var pi = t.GetProperty(propName, System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic) ?? throw new Exception("no prop");
-    object v = pi.PropertyType == typeof(bool) ? (val == "1" || val == "true") : Convert.ChangeType(val, pi.PropertyType);
+    object v = pi.PropertyType == typeof(bool) ? (val == "1" || val == "true") : pi.PropertyType.IsEnum ? Enum.Parse(pi.PropertyType, val, true) : Convert.ChangeType(val, pi.PropertyType);   // enums: e.g. KvStorage F16 (#2239 P1)
     pi.SetValue(null, v);
 }
 
@@ -374,6 +380,76 @@ void Exec(string line, StringBuilder o)
             Setp(a[4], a[5]);
             ta.Sort(); tb.Sort();
             o.AppendLine($"abfwd rows={rows} ctx={ctx} {a[4]}: A={a[5]} min {ta[0]:F1} med {ta[ta.Count / 2]:F1} | B={a[6]} min {tb[0]:F1} med {tb[tb.Count / 2]:F1} ms");
+            break;
+        }
+        case "sleep":   // sleep <seconds> : idle gap between blocks (the box throttles under minutes of sustained GPU load)
+            Thread.Sleep(int.Parse(a[1]) * 1000);
+            o.AppendLine($"slept {a[1]} s");
+            break;
+        case "decab":
+        case "decstage":
+        {
+            // decab <ctx> <steps> <Prop> <valA> <valB> : prefill ONCE to ctx (2048-row chunks), then <steps> sequential 1-row decode steps,
+            //   arms in A B B A order per 4 steps (the context grows by one token per step, as in llama-bench tg at depth).
+            // decstage <ctx> <steps> : same prefill, then GPU-timestamp stage profile (PROBE_TS=1) of <steps> decode steps (#2239 decode depth).
+            int ctx = int.Parse(a[1]), steps = int.Parse(a[2]);
+            bool ab = a[0] == "decab";
+            var ctxIds = Ids(ctx, 11);
+            var stepIds = Ids(steps + 8, 3);
+            using var st = model.CreateState();
+            for (int p = 0; p < ctx; p += 2048)
+            {
+                int n = Math.Min(2048, ctx - p);
+                using var w = model.ForwardLastRowLogits(ctxIds.AsSpan(p, n), Enumerable.Range(p, n).ToArray(), -1, st);
+            }
+            int pos = ctx;
+            double Step(int i)
+            {
+                var t0 = Stopwatch.GetTimestamp();
+                using var lg = model.Forward(stepIds.AsSpan(i % stepIds.Length, 1), [pos], -1, st);
+                pos++;
+                return Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            }
+            if (ab) { Setp(a[3], a[4]); Step(0); Step(1); Setp(a[3], a[5]); Step(2); Step(3); }
+            else for (int i = 0; i < 4; i++) Step(i);
+            if (!ab)
+            {
+                VulkanQwen4ExpTransformerModel.StageProfile = true;
+                VulkanQwen4ExpTransformerModel.StageTimestamps = true;
+                model.TakeStageTimes();
+                double tot = 0;
+                var sums = new Dictionary<string, double>();
+                for (int i = 0; i < steps; i++)
+                {
+                    tot += Step(4 + i);
+                    foreach (var kv in model.TakeStageTimes()) sums[kv.Key] = sums.GetValueOrDefault(kv.Key) + kv.Value;
+                }
+                VulkanQwen4ExpTransformerModel.StageProfile = false;
+                VulkanQwen4ExpTransformerModel.StageTimestamps = false;
+                o.AppendLine($"decstage ctx={ctx} steps={steps}: forward {tot / steps:F2} ms, stages sum {sums.Values.Sum() / steps:F2} ms");
+                foreach (var kv in sums.OrderByDescending(k => k.Value)) o.AppendLine($"   {kv.Key,-22} {kv.Value / steps,8:F3} ms");
+                break;
+            }
+            var ta = new List<double>(); var tb = new List<double>();
+            for (int i = 0; i < steps; i++)
+            {
+                bool isA = (i & 3) is 0 or 3;
+                Setp(a[3], isA ? a[4] : a[5]);
+                (isA ? ta : tb).Add(Step(4 + i));
+            }
+            Setp(a[3], a[4]);
+            ta.Sort(); tb.Sort();
+            static double q1(List<double> l) => l[l.Count / 4];
+            static double q3(List<double> l) => l[3 * l.Count / 4];
+            o.AppendLine($"decab ctx={ctx} steps={steps} {a[3]}: A={a[4]} min {ta[0]:F2} q1 {q1(ta):F2} med {ta[ta.Count / 2]:F2} q3 {q3(ta):F2} | " +
+                         $"B={a[5]} min {tb[0]:F2} q1 {q1(tb):F2} med {tb[tb.Count / 2]:F2} q3 {q3(tb):F2} ms | med B/A {tb[tb.Count / 2] / ta[ta.Count / 2]:F3}");
+            break;
+        }
+        case "realloc":
+        {
+            // realloc <padMiB>: #2239 P2 two-state: free + re-allocate the GR scratch at the same capacity after a kept pad allocation (placement probe).
+            var mi = typeof(VulkanQwen4ExpTransformerModel).GetMethod("ReallocateGrScratchForTest", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            o.AppendLine("realloc " + (string)mi.Invoke(model, new object[] { long.Parse(a[1]) << 20 })!);
             break;
         }
         case "smallrow":
@@ -847,6 +923,28 @@ void Exec(string line, StringBuilder o)
                          $"B={vb} med-of-blocks {meds[vb].OrderBy(x => x).ElementAt(meds[vb].Count / 2):F1} range {all[vb].Min():F1}-{all[vb].Max():F1} | B/A block ratios {string.Join(" ", ratios.Select(x => x.ToString("F3")))}");
             break;
         }
+        case "strace":
+        {
+            // strace <total> <reps> [ctx=0]: #2239 split-gap per-submission host/GPU attribution of a <total>-row forward (wiki ids when loaded).
+            // One untimed warm-up forward, then <reps> traced forwards (fresh state each). Also prints descriptor writes / dispatches per forward.
+            int total = int.Parse(a[1]), reps = int.Parse(a[2]), ctx = a.Length > 3 ? int.Parse(a[3]) : 0;
+            int[] TIds(int n, int r) => pfIds is not null ? pfIds.AsSpan((r * 20011) % Math.Max(1, pfIds.Length - n - ctx), n + ctx).ToArray() : Ids(n + ctx, 2 + r);
+            double wall = 0;
+            for (int r = -1; r < reps; r++)
+            {
+                var ids = TIds(total, Math.Max(r, 0));
+                using var st = model.CreateState();
+                if (ctx > 0) { using var w = model.Forward(ids.AsSpan(0, ctx), Enumerable.Range(0, ctx).ToArray(), -1, st); }
+                VulkanQwen4ExpTransformerModel.SplitTraceEnabled = r >= 0;
+                var t0 = Stopwatch.GetTimestamp();
+                using var lg = model.Forward(ids.AsSpan(ctx, total), Enumerable.Range(ctx, total).ToArray(), -1, st);
+                if (r >= 0) wall += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                VulkanQwen4ExpTransformerModel.SplitTraceEnabled = false;
+            }
+            o.AppendLine($"strace total={total} ctx={ctx} reps={reps}: caller wall {wall / reps:F1} ms ({total * 1000.0 * reps / wall:F1} tok/s incl. trace overhead)");
+            o.Append(model.TakeSplitTraceReport());
+            break;
+        }
         case "dumpcounts":
         {
             // dumpcounts <rows> <file>: #2239 prefill-B: per-expert routed-row counts of the LAST MoE layer of one <rows>-row forward (real text when `ids` is loaded), for `moetile`.
@@ -925,6 +1023,55 @@ void Exec(string line, StringBuilder o)
             finally { VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug = 0; }
             o.AppendLine($"route rows={rows} reps={reps} ctx={ctx} text={(realText ? "real" : "random")}: distinct/total " + string.Join(", ", cls.Select((x, j) => $"{x.Item3} {distinct[j] / Math.Max(1, total[j]):F3}"))
                 + $" | all {distinct.Sum() / total.Sum():F3}; tokens-per-expert histogram {string.Join(" ", hist.Select((h, k) => $"{k}:{h}").Skip(1))}");
+            break;
+        }
+        case "rcap":
+        {
+            // rcap <rows> <off> <file>: #2239 P8: one <rows>-row forward over the loaded ids at offset <off>; capture every layer's top-k ids
+            // (Q4RouteDebug 3), save them (replay format) and print per-class routing histograms + tile counts per row-tile height.
+            int rows = int.Parse(a[1]), off = int.Parse(a[2]);
+            var core = typeof(VulkanQwen3MoeHybridTransformerModel);
+            VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug = 3;
+            try
+            {
+                using var st = model.CreateState();
+                var ids = pfIds!.AsSpan(off, rows).ToArray();
+                using var lg = model.Forward(ids, Enumerable.Range(0, rows).ToArray(), -1, st);
+            }
+            finally { VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug = 0; }
+            var cap = model.TakeRouteFull();
+            File.WriteAllBytes(a[3], MemoryMarshal.AsBytes(cap.AsSpan()).ToArray());
+            int ne = cfg.Moe!.NumExperts, topK = cfg.Moe.NumExpertsPerTok, slots = VulkanQwen3MoeHybridTransformerModel.RouteFullSlots;
+            var types = model.ExpertBankDeviceTypes;
+            var byClass = new SortedDictionary<string, List<int[]>>();
+            for (int l = 0; l < types.Count; l++)
+            {
+                var c = new int[ne];
+                for (int i = 0; i < rows * topK; i++) { int e = cap[l * slots + i]; if ((uint)e < (uint)ne) c[e]++; }
+                string key = $"{types[l].Gate}/{types[l].Down}";
+                if (!byClass.TryGetValue(key, out var lst)) byClass[key] = lst = new();
+                lst.Add(c);
+            }
+            o.AppendLine($"rcap rows={rows} off={off} -> {a[3]}");
+            foreach (var (key, lst) in byClass)
+            {
+                double Avg(Func<int[], double> f) => lst.Average(f);
+                int Tiles(int[] c, int t) => c.Sum(x => (x + t - 1) / t);
+                o.AppendLine($"   {key} (n={lst.Count}): active {Avg(c => c.Count(x => x > 0)):F1} max {Avg(c => c.Max()):F1} sum(rows^2)/rows {Avg(c => c.Sum(x => (double)x * x) / c.Sum()):F1} | " +
+                             $"tiles n16 {Avg(c => Tiles(c, 16)):F1} n32 {Avg(c => Tiles(c, 32)):F1} n64 {Avg(c => Tiles(c, 64)):F1} | rows in tiles>=50%-full n32 {Avg(c => c.Sum(x => x - (x % 32 is > 0 and < 16 ? x % 32 : 0)) / (double)c.Sum()):F3}");
+                string Bin(int x) => x == 0 ? "0" : x <= 8 ? "1-8" : x <= 16 ? "9-16" : x <= 32 ? "17-32" : x <= 64 ? "33-64" : x <= 128 ? "65-128" : "129+";
+                var bins = new[] { "0", "1-8", "9-16", "17-32", "33-64", "65-128", "129+" };
+                o.AppendLine("      experts per bin (avg/layer): " + string.Join(" ", bins.Select(b => $"{b}:{lst.Average(c => c.Count(x => Bin(x) == b)):F1}")));
+            }
+            break;
+        }
+        case "rrep":
+        {
+            // rrep <file>|off: #2239 P8: replay a routing captured by rcap in every following forward (Q4RouteDebug 4; OUTPUTS ARE GARBAGE).
+            if (a[1] == "off") { VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug = 0; o.AppendLine("rrep off"); break; }
+            VulkanQwen3MoeHybridTransformerModel.Q4RouteReplay = MemoryMarshal.Cast<byte, int>(File.ReadAllBytes(a[1]).AsSpan()).ToArray();
+            VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug = 4;
+            o.AppendLine($"rrep {a[1]}");
             break;
         }
         case "stage":

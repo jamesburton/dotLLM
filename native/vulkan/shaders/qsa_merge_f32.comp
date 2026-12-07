@@ -18,6 +18,12 @@ layout(push_constant) uniform PushConstants {
     uint numSplits;
 } pc;
 
+// #2239 decode depth: the per-split weights exp(m_s - M) are computed once per workgroup into shared memory instead of once per output column
+// (the grouped decode gather uses up to 64 splits). Same expressions and the same summation order as before, so the output is bit-identical.
+#define MAX_SPLITS 64
+shared float wS[MAX_SPLITS];
+shared float shInvL;
+
 void main() {
     uint hq = gl_WorkGroupID.x;
     uint lq = gl_WorkGroupID.y;
@@ -25,20 +31,29 @@ void main() {
     uint row = lq * pc.numHeads + hq;
     uint base = row * pc.numSplits;
 
-    float M = NEG_INF;
-    for (uint s = 0u; s < pc.numSplits; s++) M = max(M, partMS[(base + s) * 2u]);
-    float L = 0.0;
-    for (uint s = 0u; s < pc.numSplits; s++) {
-        float ms = partMS[(base + s) * 2u];
-        if (ms > NEG_INF * 0.5) L += exp(ms - M) * partMS[(base + s) * 2u + 1u];
+    if (tid < pc.numSplits) {
+        float M = NEG_INF;
+        for (uint s = 0u; s < pc.numSplits; s++) M = max(M, partMS[(base + s) * 2u]);
+        float ms = partMS[(base + tid) * 2u];
+        wS[tid] = (ms > NEG_INF * 0.5) ? exp(ms - M) : 0.0;
     }
-    float invL = (L > 1e-20) ? (1.0 / L) : 0.0;
+    barrier();
+    if (tid == 0u) {
+        float L = 0.0;
+        for (uint s = 0u; s < pc.numSplits; s++) {
+            float ms = partMS[(base + s) * 2u];
+            if (ms > NEG_INF * 0.5) L += wS[s] * partMS[(base + s) * 2u + 1u];
+        }
+        shInvL = (L > 1e-20) ? (1.0 / L) : 0.0;
+    }
+    barrier();
+    float invL = shInvL;
     uint outBase = (pc.qBase + lq) * pc.numHeads * pc.headDim + hq * pc.headDim;
     for (uint d = tid; d < pc.headDim; d += WG_SIZE) {
         float acc = 0.0;
         for (uint s = 0u; s < pc.numSplits; s++) {
-            float ms = partMS[(base + s) * 2u];
-            if (ms > NEG_INF * 0.5) acc += exp(ms - M) * partOut[(base + s) * pc.headDim + d];
+            float w = wS[s];
+            if (w != 0.0 || partMS[(base + s) * 2u] > NEG_INF * 0.5) acc += w * partOut[(base + s) * pc.headDim + d];
         }
         outp[outBase + d] = acc * invL;
     }

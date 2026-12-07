@@ -70,7 +70,7 @@ public sealed class Qwen4Exp35BRealModelTests
     /// Streams the oracle chunks through <paramref name="forward"/> (token ids, first position -> logits of every row) in <paramref name="sub"/>-token calls and scores
     /// the second half of every chunk; nothing larger than one sub-chunk of logits is held.
     /// </summary>
-    internal static KlScore Score(Func<int[], int, float[]> forward, int vocab, string file, int maxChunks, int sub)
+    internal static KlScore Score(Func<int[], int, float[]> forward, int vocab, string file, int maxChunks, int sub, int prefillSub = 0)
     {
         var r = Inkling2RealModelTests.LoadKlRef(Path.Combine(OracleDir, file))!;
         int first = r.NCtx / 2;
@@ -79,9 +79,10 @@ public sealed class Qwen4Exp35BRealModelTests
         for (int chunk = 0; chunk < Math.Min(r.NChunk, maxChunks); chunk++)
         {
             var ids = r.Tokens.AsSpan(chunk * r.NCtx, r.NCtx).ToArray();
-            for (int at = 0; at < r.NCtx; at += sub)
+            for (int at = 0, len; at < r.NCtx; at += len)
             {
-                int len = Math.Min(sub, r.NCtx - at);
+                // prefillSub > 0: the unscored first half runs in prefillSub-row forwards, the scored half in sub-row forwards (decode / verify rows deep in a context).
+                len = prefillSub > 0 && at < first ? Math.Min(prefillSub, first - at) : Math.Min(sub, r.NCtx - at);
                 float[] rows = forward(ids.AsSpan(at, len).ToArray(), at);   // every sub-chunk runs: positions before the scored half still advance the state
                 for (int j = 0; j < len; j++)
                 {
@@ -257,6 +258,8 @@ public sealed class Qwen4Exp35BRealModelTests
             long kgu0 = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.KQuantMmvqGateUp);
             long tgu0 = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.TokenGroupedGateUp);
             long tgd0 = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.TokenGroupedDown);
+            long tgf0 = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.TokenGroupedDownF32In);
+            VulkanQwen3MoeHybridTransformerModel.TokenGroupedDownF32In = true;   // #2239 D4 is opt-in: score and count it explicitly
             var on = Run(true);
             long forwards = (256 / rows) * 3 + (256 % rows == 0 ? 0 : 3);
             long tail = 256 % rows == 1 ? 3 : 0;   // a 1-row tail forward per chunk takes the fused decode chain, not the token-grouped kernels
@@ -269,20 +272,75 @@ public sealed class Qwen4Exp35BRealModelTests
             {
                 Assert.Equal(40 * (forwards - tail), vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.TokenGroupedGateUp) - tgu0);   // every layer, gate/up
                 Assert.Equal(40 * (forwards - tail), vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.TokenGroupedDown) - tgd0);     // and down
+                Assert.True(vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.TokenGroupedDownF32In) > tgf0, "#2239 D4: the F32-activation token-grouped Q5_K down never ran");
             }
             long kgu1 = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.KQuantMmvqGateUp);
             var tgOff = rows == 1 ? on : Run(true, tg: false);
             // The token-grouping-OFF arm is the host-level coverage of #2240's K-quant gate/up MMVQ at 2..8 rows (token grouping takes those layers otherwise).
             if (rows > 1)
                 Assert.True(vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.KQuantMmvqGateUp) - kgu1 > 0, "token grouping off: the K-quant gate/up MMVQ never ran");
+            VulkanQwen3MoeHybridTransformerModel.TokenGroupedDownF32In = false;   // #2239 D4 control (and the default): the Q8_1 token-grouped down
+            var tgQ8 = rows == 1 ? on : Run(true);
             var off = Run(false, tg: false);
-            _output.WriteLine($"rows={rows}: default mean KL {on.MeanKl:E3} top-1 {on.Top1:P1} | token-grouping off {tgOff.MeanKl:E3} top-1 {tgOff.Top1:P1} | pre-V2 control {off.MeanKl:E3} top-1 {off.Top1:P1} over {on.N} positions (floor {NoiseFloorKl})");
+            _output.WriteLine($"rows={rows}: default mean KL {on.MeanKl:E3} top-1 {on.Top1:P1} | token-grouping off {tgOff.MeanKl:E3} top-1 {tgOff.Top1:P1} | Q8_1 token-grouped down {tgQ8.MeanKl:E3} | pre-V2 control {off.MeanKl:E3} top-1 {off.Top1:P1} over {on.N} positions (floor {NoiseFloorKl})");
             Assert.True(on.MeanKl < VulkanGateFactor * NoiseFloorKl, $"mean KL {on.MeanKl:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
             Assert.True(on.Top1 > 0.9, $"top-1 {on.Top1:P1} too low");
             Assert.True(tgOff.MeanKl < VulkanGateFactor * NoiseFloorKl, $"token grouping off: mean KL {tgOff.MeanKl:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
             Assert.True(tgOff.Top1 > 0.9, $"token grouping off: top-1 {tgOff.Top1:P1} too low");
         }
-        finally { VulkanQwen3MoeHybridTransformerModel.KQuantV2 = true; VulkanQwen3MoeHybridTransformerModel.TokenGroupedEnabled = true; }
+        finally { VulkanQwen3MoeHybridTransformerModel.KQuantV2 = true; VulkanQwen3MoeHybridTransformerModel.TokenGroupedEnabled = true; VulkanQwen3MoeHybridTransformerModel.TokenGroupedDownF32In = false; }
+    }
+
+    /// <summary>
+    /// #2239 decode depth: decode (1 row) and MTP-verify (5 rows) forwards DEEP in a context, where the QSA indexer selects: the 8K oracle chunk's first half
+    /// is prefilled in 512-row forwards, then every position of the scored half (4096..8190) runs in <paramref name="rows"/>-row forwards. These rows take the
+    /// grouped decode gather, score v2, select v2 and (1 row) the fused indexer projection; the other gates never reach them (c256 stays below the dense
+    /// limit, the 8K gates run 128 / 512-row forwards). Control: the pre-#2239 decode kernels (per-head gather, v1 score / select, generic projections).
+    /// </summary>
+    [SkippableTheory]
+    [Trait("Category", "GPU")]
+    [InlineData(1)]
+    [InlineData(5)]
+    public void Vulkan_Kl_SparseDecodeAndVerifyRows_OnThe8KChunk_VsLlamaCppCpu(int rows)
+    {
+        SkipUnlessReady("wiki-c8192.kld", gpu: true);
+        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
+        using var ggufFile = GgufFile.Open(FindGguf()!);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        using var device = VulkanDevice.Create();
+        using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
+        Assert.True(vk.TrySetAllRowLogitsLimit(512), "all-row logits of a 512-row sub-chunk");
+        static void Kernels(bool on)
+        {
+            DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.GqaGather = on; DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.ScoreV2 = on;
+            DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.SelectV2 = on; DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.IndexerGemv2 = on;
+        }
+        KlScore Run(bool on)
+        {
+            Kernels(on);
+            return Score((ids, at) =>
+            {
+                if (at == 0) vk.ResetSequenceState();
+                using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
+                return Rows(t, ids.Length, cfg.VocabSize);
+            }, cfg.VocabSize, "wiki-c8192.kld", 1, rows, prefillSub: 512);
+        }
+        try
+        {
+            var k = vk.Qsa.QsaKernels;
+            long gqa0 = k.GqaAttentionDispatches, ix0 = k.IndexerGemv2Dispatches, sparse0 = vk.Qsa.SparseLayerRecordings;
+            var on = Run(true);
+            Assert.True(k.GqaAttentionDispatches > gqa0, "the grouped decode gather never ran");
+            if (rows == 1) Assert.True(k.IndexerGemv2Dispatches > ix0, "the fused indexer projection never ran");
+            Assert.True(vk.Qsa.SparseLayerRecordings > sparse0, "no forward reached the sparse regime");
+            long gqa1 = k.GqaAttentionDispatches;
+            var off = Run(false);
+            Assert.Equal(gqa1, k.GqaAttentionDispatches);
+            _output.WriteLine($"rows={rows} deep (4096..8190): #2239 kernels mean KL {on.MeanKl:E3} max {on.MaxKl:F3} top-1 {on.Top1:P1} | pre-#2239 control {off.MeanKl:E3} max {off.MaxKl:F3} top-1 {off.Top1:P1} over {on.N} positions (gate {VulkanGateFactor * NoiseFloorKl:E3})");
+            Assert.True(on.MeanKl < VulkanGateFactor * NoiseFloorKl, $"mean KL {on.MeanKl:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
+            Assert.True(on.Top1 > 0.9, $"top-1 {on.Top1:P1} too low");
+        }
+        finally { Kernels(true); }
     }
 
     /// <summary>
@@ -296,6 +354,40 @@ public sealed class Qwen4Exp35BRealModelTests
     {
         SkipUnlessReady("wiki-c8192.kld", gpu: true);
         var s = ScoreVulkan("wiki-c8192.kld", 1, 512);
+        Assert.True(s.MeanKl < VulkanGateFactor * NoiseFloorKl, $"mean KL {s.MeanKl:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
+        Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
+    }
+
+    /// <summary>
+    /// #2239 P2: the same 8K chunk prefilled in 2048-row forwards (the engine's default rows per forward on this box). Row-blocked gated-residual
+    /// reads (default 256-row blocks) are bit-identical to the unblocked read only up to 512 rows; above that, the gr.down split-K count follows the
+    /// block's rows. So this geometry is the one where blocking changes the arithmetic, and no other gate runs it. The test asserts that the blocked
+    /// reads actually ran, with 8 blocks per read.
+    /// </summary>
+    [SkippableFact]
+    [Trait("Category", "GPU")]
+    public void Vulkan_Kl_OnA8KChunk_In2048RowForwards_RowBlockedGrReads()
+    {
+        SkipUnlessReady("wiki-c8192.kld", gpu: true);
+        Skip.If(VulkanQwen4ExpTransformerModel.GrRowBlock != 256, "expects the default 256-row GR blocks");
+        string gguf = FindGguf()!;
+        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
+        using var ggufFile = GgufFile.Open(gguf);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        using var device = VulkanDevice.Create();
+        using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
+        Skip.IfNot(vk.TrySetAllRowLogitsLimit(2048), "2048 all-row logits do not fit on this device");
+        long r0 = vk.GrBlockedReads, b0 = vk.GrRowBlocks;
+        var s = Score((ids, at) =>
+        {
+            if (at == 0) vk.ResetSequenceState();
+            using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
+            return Rows(t, ids.Length, cfg.VocabSize);
+        }, cfg.VocabSize, "wiki-c8192.kld", 1, 2048);
+        long reads = vk.GrBlockedReads - r0, blocks = vk.GrRowBlocks - b0;
+        _output.WriteLine($"Vulkan 2048-row forwards, GR blocks 256: mean KL {s.MeanKl:E3} max {s.MaxKl:E3} top-1 {s.Top1:P1} over {s.N} positions; blocked reads {reads}, blocks {blocks}");
+        Assert.Equal(4L * 2 * cfg.NumLayers, reads);   // 4 forwards x (token mixer + MoE) per layer
+        Assert.Equal(8 * reads, blocks);
         Assert.True(s.MeanKl < VulkanGateFactor * NoiseFloorKl, $"mean KL {s.MeanKl:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
         Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
     }
@@ -426,5 +518,107 @@ public sealed class Qwen4Exp35BRealModelTests
         int agree = 0; for (int i = 0; i < Math.Min(cpu.Argmax.Length, vk.Argmax.Length); i++) if (cpu.Argmax[i] == vk.Argmax[i]) agree++;
         _output.WriteLine($"Vulkan vs dotLLM CPU top-1 agreement: {agree}/{cpu.Argmax.Length} = {(double)agree / cpu.Argmax.Length:P1}");
         Assert.True((double)agree / cpu.Argmax.Length > 0.9);
+    }
+
+    /// <summary>
+    /// #2239 P8: the int8-coopmat class-B gate/up (<c>Cm1GateUp</c>, default ON for qwen4exp) scored against llama.cpp CPU with the SWITCH OFF (dp4a) as the control arm, in the same
+    /// process on the same loaded model, over the geometries that reach the grouped MMQ path: 128-row chunks of the 8K oracle chunk, 512-row forwards (pp512) and 2048-row forwards.
+    /// The wiki-c256 geometry (32-row sub-chunks) is reported but need not reach the grouped path; the counter says whether it did. Asserts the ON arm really ran the cm1 kernels
+    /// (<c>GroupedCm1GateUp</c> delta &gt; 0, and 0 in the OFF arm) and that both arms are under the Vulkan gate. Killed by: gate/up banks swapped, a wrong expert row base (KL far above the gate).
+    /// </summary>
+    [SkippableTheory]
+    [Trait("Category", "GPU")]
+    [InlineData("wiki-c256.kld", int.MaxValue, 32)]
+    [InlineData("wiki-c8192.kld", 1, 128)]
+    [InlineData("wiki-c8192.kld", 1, 512)]
+    [InlineData("wiki-c8192.kld", 1, 2048)]
+    public void Vulkan_Kl_Cm1GateUp_OnVsOff_BothUnderTheGate(string file, int maxChunks, int sub)
+    {
+        SkipUnlessReady(file, gpu: true);
+        string gguf = FindGguf()!;
+        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
+        using var ggufFile = GgufFile.Open(gguf);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        using var device = VulkanDevice.Create();
+        using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
+        Skip.IfNot(vk.TrySetAllRowLogitsLimit(sub), $"{sub} all-row logits do not fit on this device");
+        bool saved = VulkanQwen3MoeHybridTransformerModel.Cm1GateUp;
+        try
+        {
+            var res = new List<(string Arm, KlScore S, long Cm1)>();
+            foreach (bool on in new[] { false, true })
+            {
+                VulkanQwen3MoeHybridTransformerModel.Cm1GateUp = on;
+                long c0 = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.GroupedCm1GateUp);
+                var s = Score((ids, at) =>
+                {
+                    if (at == 0) vk.ResetSequenceState();
+                    using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
+                    return Rows(t, ids.Length, cfg.VocabSize);
+                }, cfg.VocabSize, file, maxChunks, sub);
+                long d = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.GroupedCm1GateUp) - c0;
+                res.Add((on ? "cm1 ON" : "cm1 OFF", s, d));
+                _output.WriteLine($"[{file} sub={sub}] {(on ? "cm1 ON " : "cm1 OFF")}: mean KL {s.MeanKl:E4} max {s.MaxKl:E3} top-1 {s.Top1:P2} over {s.N} positions; GroupedCm1GateUp {d}");
+            }
+            Assert.Equal(0L, res[0].Cm1);
+            if (sub >= 512) Assert.True(res[1].Cm1 > 0, "the int8-coopmat gate/up never ran in the ON arm");
+            foreach (var (arm, s, _) in res)
+            {
+                Assert.True(s.MeanKl < VulkanGateFactor * NoiseFloorKl, $"{arm}: mean KL {s.MeanKl:E3} above {VulkanGateFactor} x the noise floor {NoiseFloorKl}");
+                Assert.True(s.Top1 > 0.9, $"{arm}: top-1 {s.Top1:P1} too low");
+            }
+        }
+        finally { VulkanQwen3MoeHybridTransformerModel.Cm1GateUp = saved; }
+    }
+
+    /// <summary>
+    /// #2239 P8 (prove the test can fail): with the cm1 gate/up ON at 512 rows, each deliberate wrong dispatch in the grouped call must push the KL-vs-llama.cpp score past the gate
+    /// (or drop top-1 under 0.9) -- the same assertions <see cref="Vulkan_Kl_Cm1GateUp_OnVsOff_BothUnderTheGate"/> makes -- so a wrong expert row offset (tile-list base from a short expert count) and a swapped bank (up read from the gate bank) cannot pass it. Two other mutants (a halved `rows` push constant; the down projection's indirect tile args used for gate) SURVIVED with KL identical to ON: equivalent mutants, the grouped kernel takes its extents from the offsets/tile list.
+    /// </summary>
+    [SkippableTheory]
+    [Trait("Category", "GPU")]
+    [InlineData(1)]   // UpFromGateBank
+    [InlineData(2)]   // ExpertsShort
+    public void Vulkan_Kl_Cm1GateUp_Mutants_AreCaught(int mutantId)
+    {
+        var mutant = (VulkanQwen3MoeHybridTransformerModel.Cm1MutantKind)mutantId;
+        RunCm1Mutant(mutant);
+    }
+
+    private void RunCm1Mutant(VulkanQwen3MoeHybridTransformerModel.Cm1MutantKind mutant)
+    {
+        const string file = "wiki-c8192.kld";
+        const int sub = 512;
+        SkipUnlessReady(file, gpu: true);
+        string gguf = FindGguf()!;
+        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
+        using var ggufFile = GgufFile.Open(gguf);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        using var device = VulkanDevice.Create();
+        using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
+        Skip.IfNot(vk.TrySetAllRowLogitsLimit(sub), $"{sub} all-row logits do not fit on this device");
+        bool saved = VulkanQwen3MoeHybridTransformerModel.Cm1GateUp;
+        var savedMut = VulkanQwen3MoeHybridTransformerModel.Cm1Mutant;
+        try
+        {
+            VulkanQwen3MoeHybridTransformerModel.Cm1GateUp = true;
+            VulkanQwen3MoeHybridTransformerModel.Cm1Mutant = mutant;
+            long c0 = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.GroupedCm1GateUp);
+            var s = Score((ids, at) =>
+            {
+                if (at == 0) vk.ResetSequenceState();
+                using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
+                return Rows(t, ids.Length, cfg.VocabSize);
+            }, cfg.VocabSize, file, 1, sub);
+            long d = vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.GroupedCm1GateUp) - c0;
+            _output.WriteLine($"[mutant {mutant}] mean KL {s.MeanKl:E4} max {s.MaxKl:E3} top-1 {s.Top1:P2}; GroupedCm1GateUp {d}");
+            Assert.True(d > 0, "the cm1 path never ran, so the mutant was not exercised");
+            Assert.True(s.MeanKl >= VulkanGateFactor * NoiseFloorKl || s.Top1 <= 0.9, $"mutant {mutant} SURVIVED: KL {s.MeanKl:E3}, top-1 {s.Top1:P1} would pass the gate");
+        }
+        finally
+        {
+            VulkanQwen3MoeHybridTransformerModel.Cm1GateUp = saved;
+            VulkanQwen3MoeHybridTransformerModel.Cm1Mutant = savedMut;
+        }
     }
 }

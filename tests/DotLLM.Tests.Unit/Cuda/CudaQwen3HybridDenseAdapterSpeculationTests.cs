@@ -24,15 +24,19 @@ public sealed class CudaQwen3HybridDenseAdapterSpeculationTests : IDisposable
     private readonly string _dir = Path.Combine(Path.GetTempPath(), $"dotllm-cuda-adapter-spec-{Guid.NewGuid():N}");
     private readonly ITestOutputHelper _out;
     private string _ptx = "";
+    private readonly bool _speculationOptIn = CudaTransformerModel.SpeculationOptIn;
 
     public CudaQwen3HybridDenseAdapterSpeculationTests(ITestOutputHelper output)
     {
         _out = output;
+        // #2085: dense CUDA refuses speculation by default; these cases test the speculative path itself. The CUDA collection runs serially.
+        CudaTransformerModel.SpeculationOptIn = true;
         Directory.CreateDirectory(_dir);
     }
 
     public void Dispose()
     {
+        CudaTransformerModel.SpeculationOptIn = _speculationOptIn;
         try { Directory.Delete(_dir, recursive: true); } catch { /* best-effort */ }
     }
 

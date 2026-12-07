@@ -268,8 +268,7 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         /// <summary>Number of draft candidates per speculative step.</summary>
         [CommandOption("--speculative-k|--draft-tokens")]
         [Description("Number of draft tokens per speculative step (K). Default 3.")]
-        [DefaultValue(DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates)]
-        public int SpeculativeK { get; set; } = DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates;
+        public int? SpeculativeK { get; set; }
 
         /// <summary>Prompt-lookup (n-gram) speculative decoding (issue #1293).</summary>
         [CommandOption("--prompt-lookup|--lookup")]
@@ -780,6 +779,14 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
                 Console.Error.WriteLine("WARNING: Paged KV-cache not supported for CUDA LFM2; using the model's own sparse cache.");
             kvFactory = (cfg, size) => lfmGpu.CreateKvCache(size);
         }
+        else if (model is DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel qwen3MoeHybridGpu)
+        {
+            DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel.ValidateKvStorage(kvConfig.KeyDType, kvConfig.ValueDType, settings.CacheWindow);
+            // #2185: owns its K/V (F16 slots behind a length-only handle), as the server path does (#274).
+            if (settings.Paged)
+                Console.Error.WriteLine("WARNING: Paged KV-cache not supported for the CUDA Qwen3.5-MoE-hybrid model, using its own KV cache.");
+            kvFactory = (cfg, size) => qwen3MoeHybridGpu.CreateKvCache(size);
+        }
         else if (model is DotLLM.Cuda.Architectures.CudaNemotronHTransformerModel nemotronHGpu)
         {
             // #729: all-GPU fallback for a partial request on Nemotron-H (sparse attention-only KV).
@@ -848,13 +855,13 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
             }
 
             // #2064: the draft goes on the target's device; a target that cannot verify drafts loads none.
-            var draft = DotLLM.Server.DraftModelLoader.Load(model!, deviceOutcome.Resolved, draftGguf, draftConfig, settings.SpeculativeK,
+            var draft = DotLLM.Server.DraftModelLoader.Load(model!, deviceOutcome.Resolved, draftGguf, draftConfig, settings.SpeculativeK ?? DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates,
                 new ThreadingConfig(settings.Threads, settings.DecodeThreads),
                 message => AnsiConsole.MarkupLine($"[yellow]WARNING: {Markup.Escape(message)}[/]"));
             draftModel = draft?.Model;
             draftKvFactory = draft?.KvCacheFactory;
             if (draft is not null)
-                AnsiConsole.MarkupLine($"[dim]Speculative decoding: K={settings.SpeculativeK}, draft={Path.GetFileName(draftPath)} on {draft.Device}[/]");
+                AnsiConsole.MarkupLine($"[dim]Speculative decoding: K={settings.SpeculativeK ?? DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates}, draft={Path.GetFileName(draftPath)} on {draft.Device}[/]");
         }
 
         var generator = new TextGenerator(model!, tokenizer!, kvFactory, prefixCache,

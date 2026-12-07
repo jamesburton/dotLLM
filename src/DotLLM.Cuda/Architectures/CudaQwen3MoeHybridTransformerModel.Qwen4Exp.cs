@@ -23,8 +23,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     private Qwen4ExpDevice? _q4;
 
     /// <inheritdoc/>
-    public string? MtpHeadUnavailableReason => _q4 is null ? null
-        : "the CUDA Qwen4Exp host has no MTP head yet (#2185); run on the CPU or Vulkan backend for MTP speculation";
+    /// <remarks>Only a stale PTX directory (no MTP kernels, #2185) makes a qwen4exp trunk refuse a head by name; otherwise it attaches one (<see cref="AttachMtpHead(string)"/>).</remarks>
+    public string? MtpHeadUnavailableReason => _edge0 is not null ? Edge0MtpRefusal
+        : _q4 is null || _kernels.HasQwen4ExpMtp ? null
+        : "qwen4exp.ptx in this build has no MTP head kernels (#2185); rebuild native/ptx with native/build.ps1, or run with --no-mtp";
 
     /// <summary>Rows per internal chunk of a forward (bounds the 4-stream scratch: 2 x rows x streams x hidden x 4 B). <c>DOTLLM_Q4E_CUDA_CHUNK</c> overrides.</summary>
     private static readonly int s_q4ChunkRows = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_Q4E_CUDA_CHUNK"), out int c) && c > 0 ? c : 512;
@@ -49,10 +51,132 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         SkipPle,
         /// <summary>The indexer's partial-block tail is never rewritten after a chunk.</summary>
         SkipIndexerTail,
+        /// <summary>Q8_0 K/V (#2254): the quantiser truncates toward zero instead of rounding.</summary>
+        Q8Truncate,
+        /// <summary>Q8_0 K/V (#2254): the attention kernel reads the NEIGHBOUR block's scale (wrong scale index).</summary>
+        Q8WrongScaleIndex,
+        /// <summary>Q8_0 K/V (#2254): the attention kernel dequantises a V block with K's scale.</summary>
+        Q8VReadsKScale,
     }
 
     /// <summary>Test seam, see <see cref="Q4Mutant"/>.</summary>
     internal Q4Mutant Q4Mutation { get; set; }
+
+    // ── Q8_0 K/V cache for the QSA layers (#2254) ──
+
+    /// <summary>
+    /// K/V element format of the QSA layers (precision rule 1 evaluation, #2254): F16 (default) or Q8_0, selected by <c>DOTLLM_CUDA_QWEN4EXP_KV=q8_0</c> at load (or
+    /// <see cref="Q4eKvQ8"/> before the first cached forward). Q8_0 rows are ggml blocks (34 bytes: F16 scale + 32 int8), quantised on the device from the F32
+    /// projections (round half away from zero) and read in place by <c>q4e_qsa_attention_q8</c>: no widened copy exists (rule 2).
+    /// </summary>
+    private bool _q4eKvQ8;
+
+    /// <summary>
+    /// True when <c>DOTLLM_CUDA_QWEN4EXP_KV</c> selects Q8_0 K/V; <c>f16</c> / unset is the default; anything else is refused by name.
+    /// </summary>
+    internal static bool Q4eKvQ8FromEnvironment()
+    {
+        string? v = Environment.GetEnvironmentVariable("DOTLLM_CUDA_QWEN4EXP_KV");
+        if (string.IsNullOrWhiteSpace(v) || v.Equals("f16", StringComparison.OrdinalIgnoreCase)) return false;
+        if (v.Equals("q8_0", StringComparison.OrdinalIgnoreCase) || v.Equals("q8", StringComparison.OrdinalIgnoreCase)) return true;
+        throw new NotSupportedException($"DOTLLM_CUDA_QWEN4EXP_KV='{v}' is not supported on the Qwen4-Exp CUDA host (f16 | q8_0).");
+    }
+
+    /// <summary>
+    /// Selects the QSA K/V format (<see langword="true"/> = Q8_0). Frees any allocated K/V storage (the next cached forward re-allocates it in the new format),
+    /// so call it between sequences; tests use it to score both formats in one process.
+    /// </summary>
+    internal bool Q4eKvQ8
+    {
+        get => _q4eKvQ8;
+        set
+        {
+            if (value == _q4eKvQ8) return;
+            if (value && (_q4 is null || !_kernels.HasQwen4ExpQ8Kv)) throw new NotSupportedException("Q8_0 K/V needs qwen4exp.ptx with q4e_qsa_attention_q8 / q4e_quant_q8_kv (rebuild native/ptx).");
+            _context.MakeCurrent();
+            _stream.Synchronize();
+            FreeF16KvStorage(_f16KCache, _f16VCache);
+            _f16KCache = null; _f16VCache = null;
+            _f16CacheMaxSeqLen = 0; _f16CacheCurrentLength = 0;
+            _lastForwardKvCache = null;
+            _q4eKvQ8 = value;
+        }
+    }
+
+    internal bool Q8KvAvailableForTest => _kernels.HasQwen4ExpQ8Kv;
+
+    /// <summary>Bytes of one K or V row of <paramref name="kvElems"/> elements in the current K/V format.</summary>
+    private long KvRowBytes(int kvElems) => _q4eKvQ8 ? CudaKernels.Q8KvRowBytes(kvElems) : (long)kvElems * sizeof(ushort);
+
+    /// <summary>Device bytes of one position of K plus V across every QSA layer in the current format (the PR table's "K/V bytes per token").</summary>
+    internal long KvBytesPerToken => 2L * _attentionLayerCount * KvRowBytes(Config.NumKvHeads * Config.HeadDim);
+
+    /// <summary>Test hook: K/V rows quantised so far by the Q8_0 write kernel (launches).</summary>
+    internal long Q8KvQuantLaunches { get; private set; }
+
+    /// <summary>
+    /// Quantises the F32 K / V rows of one QSA layer into the cached Q8_0 slot (the uncached window quantises into its scratch slab in ForwardQsaBody; the
+    /// same kernel). Contiguous positions are one launch; scattered positions one per row.
+    /// </summary>
+    private void WriteQ8KvRows(int layerSlot, nint kSrcF32, nint vSrcF32, ReadOnlySpan<int> positions, int kvElems)
+    {
+        nint streamH = _stream.Handle;
+        int seqLen = positions.Length;
+        long rowBytes = CudaKernels.Q8KvRowBytes(kvElems);
+        long rowBlocks = kvElems / 32;
+        bool contiguous = seqLen > 0;
+        int maxPos = positions[0];
+        for (int i = 0; i < seqLen; i++)
+        {
+            int p = positions[i];
+            if ((uint)p >= (uint)_f16CacheMaxSeqLen)
+                throw new ArgumentOutOfRangeException(nameof(positions), $"Position {p} at index {i} exceeds Q8_0 KV cache capacity {_f16CacheMaxSeqLen}.");
+            if (p > maxPos) maxPos = p;
+            if (i > 0 && positions[i] != positions[i - 1] + 1) contiguous = false;
+        }
+        int mutant = Q4Mutation == Q4Mutant.Q8Truncate ? 2 : 0;
+        nint kBase = _f16KCache![layerSlot], vBase = _f16VCache![layerSlot];
+        if (contiguous)
+        {
+            _kernels.LaunchQ4eQuantQ8Kv(kSrcF32, kBase + (nint)((long)positions[0] * rowBytes), seqLen * rowBlocks, mutant, streamH);
+            _kernels.LaunchQ4eQuantQ8Kv(vSrcF32, vBase + (nint)((long)positions[0] * rowBytes), seqLen * rowBlocks, mutant, streamH);
+            Q8KvQuantLaunches += 2;
+        }
+        else
+        {
+            for (int i = 0; i < seqLen; i++)
+            {
+                _kernels.LaunchQ4eQuantQ8Kv(kSrcF32 + (nint)((long)i * kvElems * sizeof(float)), kBase + (nint)((long)positions[i] * rowBytes), rowBlocks, mutant, streamH);
+                _kernels.LaunchQ4eQuantQ8Kv(vSrcF32 + (nint)((long)i * kvElems * sizeof(float)), vBase + (nint)((long)positions[i] * rowBytes), rowBlocks, mutant, streamH);
+                Q8KvQuantLaunches += 2;
+            }
+        }
+        int newLength = maxPos + 1;
+        if (newLength > _f16CacheCurrentLength) _f16CacheCurrentLength = newLength;
+    }
+
+    /// <summary>Test hook: the cached Q8_0 K / V rows <c>[0, rows)</c> of attention slot <paramref name="slot"/>, dequantised to F32 on the host (K then V).</summary>
+    internal float[] DebugReadQ8KvRowsForTest(int slot, int rows)
+    {
+        if (!_q4eKvQ8 || _f16KCache is null || rows <= 0) return [];
+        _context.MakeCurrent();
+        _stream.Synchronize();
+        int kvElems = Config.NumKvHeads * Config.HeadDim;
+        long rowBytes = CudaKernels.Q8KvRowBytes(kvElems);
+        var all = new float[2 * rows * kvElems];
+        var host = new byte[rows * rowBytes];
+        int o = 0;
+        foreach (nint dev in new[] { _f16KCache[slot], _f16VCache![slot] })
+        {
+            fixed (byte* p = host) CudaDriverApi.cuMemcpyDtoH_v2((nint)p, dev, (nuint)host.Length).ThrowOnError();
+            for (long b = 0; b < (long)rows * kvElems / 32; b++)
+            {
+                float scale = (float)BitConverter.ToHalf(host, (int)(b * 34));
+                for (int i = 0; i < 32; i++) all[o++] = (sbyte)host[b * 34 + 2 + i] * scale;
+            }
+        }
+        return all;
+    }
 
     /// <summary>
     /// Diagnostics seam (null in production, so the forward pays one null check per stage): when set, every stage of a Qwen4-Exp chunk synchronises
@@ -102,7 +226,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// </summary>
     internal static CudaQwen3MoeHybridTransformerModel LoadQwen4ExpFromGguf(
         GgufFile gguf, ModelConfig config, CudaQwen4ExpPrecision precision, int deviceId = 0, string? ptxDir = null,
-        MoeOffloadOptions? moeOffload = null)
+        MoeOffloadOptions? moeOffload = null, DotLLM.Models.Edge0.Edge0Pack? edge0Pack = null, GgufFile? edge0Ple = null)
     {
         ArgumentNullException.ThrowIfNull(gguf);
         ArgumentNullException.ThrowIfNull(config);
@@ -119,13 +243,36 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         if (q4.IndexerBlockSize <= 1 || q4.IndexerTopK % q4.IndexerBlockSize != 0)
             throw new InvalidDataException($"Qwen4Exp indexer geometry is invalid (block {q4.IndexerBlockSize}, budget {q4.IndexerTopK}).");
 
-        var model = LoadFromGgufCore(gguf, config, deviceId, ptxDir, qwen4Exp: true, moeOffload);   // #2184: null = every expert resident
+        if (edge0Pack is not null)
+        {
+            // #2183: the same contract checks as the CPU LoadEdge0, before any device resource exists.
+            if (edge0Ple is null || q4.Ple is null)
+                throw new ArgumentException("An Edge0 model needs the opened FP8 n-gram file and a configuration with a PLE module.", nameof(edge0Ple));
+            var moeCfg = config.Moe ?? throw new InvalidDataException("Edge0 skeleton has no MoE configuration.");
+            if (edge0Pack.Layers != config.NumLayers || edge0Pack.Experts != moeCfg.NumExperts || edge0Pack.Hidden != config.HiddenSize || edge0Pack.ExpertFf != moeCfg.MoeIntermediateSize)
+                throw new InvalidDataException(
+                    $"Edge0 pack ({edge0Pack.Layers} layers, {edge0Pack.Experts} experts, hidden {edge0Pack.Hidden}, ff {edge0Pack.ExpertFf}) does not match the skeleton " +
+                    $"({config.NumLayers} layers, {moeCfg.NumExperts} experts, hidden {config.HiddenSize}, ff {moeCfg.MoeIntermediateSize}).");
+            if (edge0Pack.LatentDenseType != QuantizationType.Q8_0)
+                throw new NotSupportedException($"Edge0 CUDA: D / U are {edge0Pack.LatentDenseType}; only the Q8_0 latent file is supported (DOTLLM_EDGE0_LATENT=q4 packs run on the CPU).");
+            var problems = Qwen4ExpTensors.FindProblems(gguf.TensorsByName, config, includeTrunk: true, includeMtp: false, skeleton: true);
+            if (problems.Count > 0)
+                throw new InvalidDataException("Edge0 skeleton tensor table does not match the qwen4exp contract: " + string.Join("; ", problems.Take(8)) + (problems.Count > 8 ? $"; (+{problems.Count - 8} more)" : ""));
+        }
+
+        var model = LoadFromGgufCore(gguf, config, deviceId, ptxDir, qwen4Exp: true, moeOffload, edge0Pack, edge0Ple);   // #2184: null = every expert resident
         try
         {
             if (!model._kernels.HasQwen4Exp)
                 throw new NotSupportedException("Qwen4Exp CUDA: qwen4exp.ptx is missing from the PTX directory (stale build); rebuild native/ptx with native/build.ps1.");
             model._context.MakeCurrent();
-            model._q4 = BuildQwen4ExpDevice(gguf, config, q4, precision, model._moeHostLeg?.Pool);
+            model._q4 = BuildQwen4ExpDevice(gguf, config, q4, precision, model._moeHostLeg?.Pool ?? model._edge0?.Pool, model._edge0?.Ple);
+            if (Q4eKvQ8FromEnvironment())
+            {
+                if (!model._kernels.HasQwen4ExpQ8Kv)
+                    throw new NotSupportedException("DOTLLM_CUDA_QWEN4EXP_KV=q8_0: qwen4exp.ptx has no Q8_0 K/V kernels (stale build); rebuild native/ptx with native/build.ps1.");
+                model._q4eKvQ8 = true;
+            }
             return model;
         }
         catch
@@ -136,7 +283,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     }
 
     private static Qwen4ExpDevice BuildQwen4ExpDevice(GgufFile gguf, ModelConfig config, Qwen4ExpConfig q4, CudaQwen4ExpPrecision precision,
-        DotLLM.Cpu.Threading.ComputeThreadPool? sharedPool = null)
+        DotLLM.Cpu.Threading.ComputeThreadPool? sharedPool = null, GgufFile? pleFile = null)
     {
         var dataBase = new GgufDataBase(gguf);
         var tensors = gguf.TensorsByName;
@@ -216,12 +363,22 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 if (q4.Ple is { } pleCfg && pleCfg.Layers.Contains(il))
                 {
                     int module = pleCfg.Layers.ToList().IndexOf(il);
-                    var tdesc = tensors[Qwen4ExpTensors.PerLayerTokenEmbd];
-                    nint tablePtr = dataBase.Of(tdesc);    // host mapping: the table never enters device memory
+                    // Stock file: the table is a tensor of the GGUF (host mapping; it never enters device memory). Edge0 (#2183): the FP8 file, I8 bytes with one table-wide scale, read in place.
+                    nint tablePtr; QuantizationType tableQt; long tableRows; float tableScale = 0f;
+                    if (pleFile is not null)
+                    {
+                        (tablePtr, tableRows, tableScale) = DotLLM.Models.Gguf.Fp8PleTable.Open(pleFile, pleCfg.RowDim);
+                        tableQt = QuantizationType.I8;
+                    }
+                    else
+                    {
+                        var tdesc = tensors[Qwen4ExpTensors.PerLayerTokenEmbd];
+                        tablePtr = dataBase.Of(tdesc); tableQt = tdesc.QuantizationType; tableRows = tdesc.Shape[1];
+                    }
                     var convRaw = F32(b + "ple_conv1d.weight", (long)pleCfg.ConvKernel * hcDim);
                     var keyD = tensors[b + "ple_key.weight"]; var valD = tensors[b + "ple_value.weight"];
                     ple[il] = new Qwen4ExpPleBranch(
-                        tablePtr, tdesc.QuantizationType, tdesc.Shape[1], pleCfg.RowDim,
+                        tablePtr, tableQt, tableRows, pleCfg.RowDim,
                         pleCfg.NgramSize, pleCfg.HeadsPerNgram, pleCfg.EosTokenId, pleCfg.ConvKernel,
                         pleCfg.MultipliersOf(module).Select(v => unchecked((long)v)).ToArray(),
                         pleCfg.HeadOffsetsOf(module).Select(v => checked((long)v)).ToArray(),
@@ -231,7 +388,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                         Qwen4ExpPle.TransposeConvWeight(convRaw, hcDim, pleCfg.ConvKernel),
                         Qwen4ExpTransformerModel.HostProjection(dataBase.Of(keyD), keyD.QuantizationType, keyD.Shape[0], keyD.Shape[1], plePool),
                         Qwen4ExpTransformerModel.HostProjection(dataBase.Of(valD), valD.QuantizationType, valD.Shape[0], valD.Shape[1], plePool),
-                        tableOptions: null, tableScale: 0f);
+                        tableOptions: null, tableScale: tableScale);
                     pleState[il] = ple[il]!.CreateState();
                 }
             }
@@ -345,7 +502,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             // Uncached window: this call's K/V for EVERY QSA layer live in per-call F16 scratch, one [T, kvElems] slab per attention layer (a later chunk reads
             // its own layer's earlier rows, so the layers cannot share a slab), indexed by absolute position.
             int kvElems = Config.NumKvHeads * Config.HeadDim;
-            long slabBytes = (long)T * kvElems * sizeof(ushort) * _attentionLayerCount;
+            long slabBytes = (long)T * KvRowBytes(kvElems) * _attentionLayerCount;
             Q4Ensure(ref q4.UncachedK, ref q4.UncachedKBytes, slabBytes, "Qwen4Exp uncached K scratch (per attention layer)");
             Q4Ensure(ref q4.UncachedV, ref q4.UncachedVBytes, slabBytes, "Qwen4Exp uncached V scratch (per attention layer)");
             _q4UncachedRows = T;
@@ -354,6 +511,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         int chunk = Math.Min(T, Math.Max(1, Q4ChunkRows));
         Q4EnsureChunkScratch(chunk);
         _state.EnsureCapacity(chunk);
+        // #2185: a forward that carries an MTP state absorbs every chunk into the head as it goes (the chunk's residual rows are overwritten by the next chunk).
+        var mtp = _fwdMtp;
+        int capFirst = 0;
+        if (mtp is not null)
+        {
+            mtp.BeginAbsorb(positions[0], T);
+            capFirst = T - Math.Min(T, CudaQwen4ExpMtpState.CaptureRows);
+            mtp.CapturedFirst = capFirst;
+            mtp.CapturedTotal = T;
+        }
         int vocab = Config.VocabSize;
         int totalRows = lastTokenLogitsOnly ? 1 : T;
         var result = UnmanagedTensor.Allocate(new TensorShape(totalRows, vocab), DType.Float32, deviceId);
@@ -366,6 +533,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 int headRows = lastTokenLogitsOnly ? (lastChunk ? 1 : 0) : tc;
                 int resultRow = lastTokenLogitsOnly ? 0 : c0;
                 ForwardQwen4ExpChunk(tokenIds.Slice(c0, tc), positions.Slice(c0, tc), kvCache, tc, headRows, result, resultRow);
+                if (mtp is not null) AbsorbMtpChunk(mtp, tokenIds.Slice(c0, tc), positions[0], c0, tc, capFirst);
+            }
+            if (mtp is not null)
+            {
+                mtp.SetCovered(positions[0] + T);
+                mtp.SeedFromCapturedRow(T - 1);   // the next draft step pairs the last token with the batch's last residual row (the decoder re-seeds after a verify)
             }
             _stream.Synchronize();
         }
@@ -402,7 +575,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             if (q4.Ple[il] is { } ple && Q4Mutation != Q4Mutant.SkipPle) { Q4ApplyPle(il, ple, tokens, tc); Q4Stage("ple"); }
 
             // ── token mixer: GR read -> block -> GR write ──
-            Q4GrRead(q4.AttnGr[il], tc, wantInject: true);
+            Q4GrRead(q4.AttnGr[il], tc, wantInject: true, Qwen4ExpLoraSites.AttnHc);
             Q4Stage("gr_read");
             if (lw.Gdn is { } gdnW) { ForwardGdnBody(gdnW, il, tc, H, eps); Q4Stage("gdn"); }
             else { ForwardQsaBody(lw.FullAttn!.Value, q4.Indexers[il]!, il, tc, positions, kvCache); Q4Stage("qsa"); }
@@ -410,11 +583,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             Q4Stage("gr_write");
 
             // ── MoE ──
-            Q4GrRead(q4.FfnGr[il], tc, wantInject: true);
+            Q4GrRead(q4.FfnGr[il], tc, wantInject: true, Qwen4ExpLoraSites.MlpHc);
             Q4Stage("gr_read");
             if (lw.Moe.SharedGateDevice is { Length: > 0 })
                 CudaDriverApi.cuMemcpyDtoDAsync_v2(_state.GateScratch, _state.NormOutput, (nuint)((long)tc * H * sizeof(float)), streamH).ThrowOnError();
-            ForwardMoeBody(lw, tc, H);
+            ForwardMoeBody(lw, il, tc, H);
             Q4Stage(IsCpuMoeLayer(lw) ? "moe_cpu_leg" : "moe");
             _kernels.LaunchQ4eWrite(reference, q4.Residual, _state.NormOutput, q4.Gains, tc, S, H, streamH);
             Q4Stage("gr_write");
@@ -425,7 +598,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         // ── head mixer (replaces the final norm) + LM head, on the last `headRows` rows ──
         int firstRow = tc - headRows;
         nint resRows = q4.Residual + (nint)((long)firstRow * S * H * q4.ResidualBytesPerElement);
-        Q4GrReadFrom(q4.Head, resRows, headRows, wantInject: false);
+        if (_moeLora is { } headLora) headLora.Layer = Qwen4ExpLoraSites.HeadLayer;   // the head mixer's sites are model level (#2252)
+        Q4GrReadFrom(q4.Head, resRows, headRows, wantInject: false, Qwen4ExpLoraSites.HeadHc);
         _state.EnsureLogitsCapacity(headRows);
         GemmLmHead(_outputDevice, _outputQt, _state.NormOutput, _state.Logits, _outputOutputDim, _outputInputDim, headRows);
         Q4Stage("head");
@@ -435,9 +609,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     }
 
     /// <summary>Gated-residual read over the whole chunk residual: leaves the block input in NormOutput and (optionally) the write gains in <c>Gains</c>.</summary>
-    private void Q4GrRead(Q4GrWeights gr, int rows, bool wantInject) => Q4GrReadFrom(gr, _q4!.Residual, rows, wantInject);
+    private void Q4GrRead(Q4GrWeights gr, int rows, bool wantInject, string? loraStem = null) => Q4GrReadFrom(gr, _q4!.Residual, rows, wantInject, loraStem);
 
-    private void Q4GrReadFrom(Q4GrWeights gr, nint residual, int rows, bool wantInject)
+    /// <summary>
+    /// <paramref name="loraStem"/> is the adapter module of this mixer (<see cref="Qwen4ExpLoraSites"/>) of <see cref="CudaMoeLoraHook.Layer"/>; its three deltas join the projection outputs where the CPU host's do (#2252):
+    /// down before the low-rank activation, up before the mix-and-mean, inject before the inject-gain activation. The compact arm's scratch is F16 (F16-activation kernels, in place), the reference arm's F32.
+    /// </summary>
+    private void Q4GrReadFrom(Q4GrWeights gr, nint residual, int rows, bool wantInject, string? loraStem = null)
     {
         var q4 = _q4!;
         nint streamH = _stream.Handle;
@@ -446,17 +624,28 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         _kernels.LaunchQ4eGroupRmsNorm(reference, residual, gr.Norm, q4.Xn, rows * S, S, H, Config.NormEpsilon, streamH);
         Q4FakeQ8(q4.Xn, rows * S, H);
         Q4Gemm(gr.Down, gr.DownQt, q4.Xn, h, q4.Low, h, gr.DownOut, gr.DownIn, rows);
+        Q4GrLora(loraStem, Qwen4ExpLoraSites.Down, q4.Xn, q4.Low, rows, h);
         _kernels.LaunchQ4eActivateLowRank(reference, q4.Low, (long)rows * gr.DownOut, S, streamH);
         Q4FakeQ8(q4.Low, rows, gr.DownOut);
         Q4Gemm(gr.Up, gr.UpQt, q4.Low, h, q4.Mix, h, gr.UpOut, gr.UpIn, rows);
+        Q4GrLora(loraStem, Qwen4ExpLoraSites.Up, q4.Low, q4.Mix, rows, h);
         Q4FakeQ8(q4.Mix, rows * S, H);
         _kernels.LaunchQ4eMixAndMean(reference, q4.Mix, q4.Xn, _state.NormOutput, rows, S, H, streamH);
         if (wantInject && gr.Inject != 0)
         {
             Q4Gemm(gr.Inject, gr.InjectQt, q4.Xn, h, q4.Gains, h, gr.InjectOut, gr.InjectIn, rows);
+            Q4GrLora(loraStem, Qwen4ExpLoraSites.Inject, q4.Xn, q4.Gains, rows, h);
             _kernels.LaunchQ4eInjectGains(reference, q4.Gains, (long)rows * S, S, streamH);
             Q4FakeQ8(q4.Gains, rows, S);
         }
+    }
+
+    /// <summary>One gated-residual mixer delta (#2252) over <paramref name="rows"/> token rows: the input and output scratch are <c>[rows, inDim]</c> / <c>[rows, outDim]</c> views, F16 on the compact arm, F32 on the reference arm.</summary>
+    private void Q4GrLora(string? stem, string part, nint x, nint y, int rows, bool f16)
+    {
+        if (stem is null || _moeLora is not { } lora) return;
+        if (f16) lora.ApplySiteF16(_kernels, _stream.Handle, stem + part, x, y, rows);
+        else lora.ApplySite(_kernels, _stream.Handle, stem + part, x, y, rows);
     }
 
     private void Q4EmbedRows(ReadOnlySpan<int> tokens, int tc)
@@ -487,11 +676,24 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         long n = (long)tc * q4.Streams * Config.HiddenSize;
         if (!q4.Reference)
         {
-            // Compact: the BF16 residual goes to the host as is and is widened / narrowed there with exactly the device conversions (BF16 -> F32 is exact,
-            // F32 -> BF16 rounds to nearest even), so no F32 device staging is needed.
+            // Compact: the BF16 residual goes to the host as is. Default (f32) widens / narrows there with exactly the device conversions (BF16 -> F32 is exact, F32 -> BF16 rounds
+            // to nearest even), so no F32 device staging is needed. DOTLLM_CUDA_Q4E_PLE_STAGE=bf16 (#2228) skips the F32 host copy too: the branch reads the BF16 bits and rounds once
+            // after its F32 adds (Qwen4ExpPleBranch.ApplyBf16), staging 2 bytes per element instead of 6. Proven: the branch's output is bit-identical to the f32 path per op (unit tests on the branch, same inputs).
+            // NOT proven: end-to-end greedy text on the real model. The f32-vs-bf16 greedy text differed there, but that run is confounded by #2270 (the CPU expert leg's timing-chosen GPU/CPU split makes logits
+            // non-deterministic run to run) and had no same-arm control, so it neither confirms nor refutes the per-op identity at model level.
             _stream.Synchronize();
-            if (q4.PleHost is null || q4.PleHost.Length < n) q4.PleHost = new float[n];
             if (q4.PleHostBf16 is null || q4.PleHostBf16.Length < n) q4.PleHostBf16 = new ushort[n];
+            if (PleStageBf16)
+            {
+                fixed (ushort* bp = q4.PleHostBf16)
+                {
+                    CudaDriverApi.cuMemcpyDtoH_v2((nint)bp, q4.Residual, (nuint)(n * sizeof(ushort))).ThrowOnError();
+                    ple.ApplyBf16(tokens, q4.PleState[layer]!, new Span<ushort>(bp, checked((int)n)));
+                    CudaDriverApi.cuMemcpyHtoD_v2(q4.Residual, (nint)bp, (nuint)(n * sizeof(ushort))).ThrowOnError();
+                }
+                return;
+            }
+            if (q4.PleHost is null || q4.PleHost.Length < n) q4.PleHost = new float[n];
             fixed (ushort* bp = q4.PleHostBf16)
             fixed (float* hp = q4.PleHost)
             {
@@ -514,6 +716,21 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         }
         _kernels.LaunchQ4eResidualFromF32(q4.Reference, q4.Xn, q4.Residual, n, streamH);
     }
+
+    /// <summary>Test seam (#2228): host staging of the n-gram layer's residual, true = BF16 bits, false = F32; null follows <c>DOTLLM_CUDA_Q4E_PLE_STAGE</c> (<c>f32</c> by default).</summary>
+    internal bool? PleStageBf16Override { get; set; }
+
+    /// <summary>Host bytes currently held for the n-gram layer's residual staging (F32 copy + BF16 bounce, or BF16 alone); for the #2228 byte accounting.</summary>
+    internal long PleStagingBytes => (_q4?.PleHost?.Length ?? 0) * 4L + (_q4?.PleHostBf16?.Length ?? 0) * 2L;
+
+    private static bool? s_pleStageBf16Env;
+
+    private bool PleStageBf16 => PleStageBf16Override ?? (s_pleStageBf16Env ??= ParsePleStageEnv(Environment.GetEnvironmentVariable("DOTLLM_CUDA_Q4E_PLE_STAGE")));
+
+    /// <summary>Unset or <c>f32</c> = F32 host staging (default until decided), <c>bf16</c> = BF16 staging; any other value is an error rather than a silent default.</summary>
+    internal static bool ParsePleStageEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? false
+        : v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
+        : throw new ArgumentException($"DOTLLM_CUDA_Q4E_PLE_STAGE='{v}' is not one of f32, bf16.");
 
     /// <summary>F32 -> BF16 round to nearest even, as <c>__float2bfloat16_rn</c> (NaN -> the canonical quiet NaN 0x7FFF).</summary>
     internal static ushort Q4Bf16RoundNearestEven(float f)
@@ -618,9 +835,20 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         }
         else
         {
-            long slab = (long)_kvSlotForLayer[layer] * _q4UncachedRows * kvElems * sizeof(ushort);
-            _kernels.LaunchConvertF32ToF16(k, q4.UncachedK + (nint)(slab + (long)positions[0] * kvElems * sizeof(ushort)), tc * kvElems, streamH);
-            _kernels.LaunchConvertF32ToF16(v, q4.UncachedV + (nint)(slab + (long)positions[0] * kvElems * sizeof(ushort)), tc * kvElems, streamH);
+            long rowBytes = KvRowBytes(kvElems);
+            long slab = (long)_kvSlotForLayer[layer] * _q4UncachedRows * rowBytes;
+            if (_q4eKvQ8)
+            {
+                int mut = Q4Mutation == Q4Mutant.Q8Truncate ? 2 : 0;
+                long rowBlocks = kvElems / 32;
+                _kernels.LaunchQ4eQuantQ8Kv(k, q4.UncachedK + (nint)(slab + (long)positions[0] * rowBytes), tc * rowBlocks, mut, streamH);
+                _kernels.LaunchQ4eQuantQ8Kv(v, q4.UncachedV + (nint)(slab + (long)positions[0] * rowBytes), tc * rowBlocks, mut, streamH);
+            }
+            else
+            {
+                _kernels.LaunchConvertF32ToF16(k, q4.UncachedK + (nint)(slab + (long)positions[0] * rowBytes), tc * kvElems, streamH);
+                _kernels.LaunchConvertF32ToF16(v, q4.UncachedV + (nint)(slab + (long)positions[0] * rowBytes), tc * kvElems, streamH);
+            }
             kc = q4.UncachedK + (nint)slab; vc = q4.UncachedV + (nint)slab;
         }
 
@@ -638,7 +866,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         int maxVisible = (positions[tc - 1] + 1) / bs;
         if (maxVisible <= budget)
         {
-            _kernels.LaunchQ4eQsaAttention(q, kc, vc, 0, _state.PositionsDevice, attnOut, 0, tc, nH, nKv, d, bs, budget, scale, streamH);
+            LaunchQsaAttention(q4, q, kc, vc, 0, positions, attnOut, 0, tc, nH, nKv, d, bs, budget, scale, streamH);
         }
         else
         {
@@ -652,7 +880,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 int rows = Math.Min(rowsPerStep, tc - r0);
                 _kernels.LaunchQ4eIdxScore(q4.Reference, q4.Iq, ix.Pooled, q4.Scores, _state.PositionsDevice, r0, rows, idxHeads, idxDim, bs, budget, maxVisible, stride, streamH);
                 _kernels.LaunchQ4eQsaSelect(q4.Reference, q4.Scores, q4.Sel, _state.PositionsDevice, r0, rows, bs, budget, stride, streamH);
-                _kernels.LaunchQ4eQsaAttention(q, kc, vc, q4.Sel, _state.PositionsDevice, attnOut, r0, rows, nH, nKv, d, bs, budget, scale, streamH);
+                LaunchQsaAttention(q4, q, kc, vc, q4.Sel, positions, attnOut, r0, rows, nH, nKv, d, bs, budget, scale, streamH);
             }
         }
 
@@ -660,6 +888,55 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         else LaunchSigmoidMulHostFallback(attnOut, gate, (long)tc * qElems);
         Gemm(attn.ODevice, attn.OQt, attnOut, _state.NormOutput, attn.OOutputDim, attn.OInputDim, tc);
         ApplyLoraSite("o_proj", attnOut, _state.NormOutput, tc);
+    }
+
+    private static bool? s_q4QsaGqaEnv;
+
+    /// <summary>
+    /// Whether the GQA-grouped QSA gather (#2239) serves decode / verify rows (1..15) on F16 K/V. <c>DOTLLM_CUDA_QSA_GQA=0</c> keeps the per-head gather; unset or
+    /// <c>1</c> uses the grouped one where its shape gate passes. <see cref="Q4QsaGqaOverride"/> wins for in-process A/B.
+    /// </summary>
+    internal bool Q4QsaGqa => Q4QsaGqaOverride ?? (s_q4QsaGqaEnv ??= Environment.GetEnvironmentVariable("DOTLLM_CUDA_QSA_GQA") != "0");
+
+    /// <summary>Test / bench seam over <see cref="Q4QsaGqa"/> (null = environment).</summary>
+    internal bool? Q4QsaGqaOverride { get; set; }
+
+    /// <summary>Keys the QSA gather attends for the token at <paramref name="position"/> (<c>Qwen4ExpQsa.BuildKeyList</c>'s count).</summary>
+    internal static int Q4QsaKeyCount(int position, int bs, int budget)
+    {
+        int nb = (position + 1) / bs;
+        return nb <= budget ? position + 1 : budget * bs + (position + 1 - nb * bs);
+    }
+
+    /// <summary>
+    /// Whether a QSA gather launch takes the grouped kernel. The grouped kernel reads F16 K/V only (16-byte half loads): a Q8_0 cache (#2254) always keeps the
+    /// per-head Q8_0 gather, whatever the switch and shape, so Q8_0 blocks are never read as F16.
+    /// </summary>
+    internal static bool Q4QsaUsesGrouped(bool kvQ8, bool enabled, bool hasKernels, int rows, int nH, int nKv, int d)
+        => !kvQ8 && enabled && hasKernels && CudaKernels.Qwen4ExpGqaSupports(rows, nH, nKv, d);
+
+    /// <summary>
+    /// One QSA gather launch over <paramref name="rows"/> rows from <paramref name="row0"/> on the F16 or Q8_0 K/V slot (dense and sparse rows share it): the Q8_0
+    /// per-head kernel on a Q8_0 cache, else the grouped kernel when it applies (#2239), else the F16 per-head kernel.
+    /// </summary>
+    private void LaunchQsaAttention(Qwen4ExpDevice q4, nint q, nint kc, nint vc, nint sel, ReadOnlySpan<int> positions, nint attnOut, int row0, int rows, int nH, int nKv,
+                                    int d, int bs, int budget, float scale, nint streamH)
+    {
+        if (_q4eKvQ8)
+        {
+            int mutant = Q4Mutation switch { Q4Mutant.Q8WrongScaleIndex => 1, Q4Mutant.Q8VReadsKScale => 3, _ => 0 };
+            _kernels.LaunchQ4eQsaAttentionQ8(q, kc, vc, sel, _state.PositionsDevice, attnOut, row0, rows, nH, nKv, d, bs, budget, scale, mutant, streamH);
+            return;
+        }
+        if (Q4QsaUsesGrouped(_q4eKvQ8, Q4QsaGqa, _kernels.HasQwen4ExpQsaGqa, rows, nH, nKv, d))
+        {
+            int maxKeys = 0;
+            for (int r = 0; r < rows; r++) maxKeys = Math.Max(maxKeys, Q4QsaKeyCount(positions[row0 + r], bs, budget));
+            Q4Ensure(ref q4.GqaPartial, ref q4.GqaPartialBytes, CudaKernels.Qwen4ExpGqaPartialBytes(rows, nH, CudaKernels.Qwen4ExpGqaSplits(rows, nKv, maxKeys)), "Qwen4Exp grouped QSA gather partials");
+            _kernels.LaunchQ4eQsaAttentionGqa(q, kc, vc, sel, _state.PositionsDevice, attnOut, q4.GqaPartial, row0, rows, nH, nKv, d, bs, budget, scale, maxKeys, streamH);
+            return;
+        }
+        _kernels.LaunchQ4eQsaAttention(q, kc, vc, sel, _state.PositionsDevice, attnOut, row0, rows, nH, nKv, d, bs, budget, scale, streamH);
     }
 
     // ───────────────────────────────── checkpoint ─────────────────────────────────

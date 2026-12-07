@@ -274,6 +274,21 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                 }
             }
 
+            // Qwen4-Exp gated-residual (hyper-connection) mixers (#2252): {attn,mlp}_hyper_connection.{input_mix_weight_down,input_mix_weight_up,block_inject_weight} per layer and the
+            // model-level head mixer (hyper_connection_mixer.{down,up}, stored at the layer -1 sentinel). Names / shapes are Qwen4ExpLoraSites' (Models); the host's own admission decides whether it applies them.
+            if (baseConfig.Qwen4Exp is not null && (proj.EndsWith("_hyper_connection.input_mix_weight_down", StringComparison.Ordinal) | proj.EndsWith("_hyper_connection.input_mix_weight_up", StringComparison.Ordinal)
+                | proj.EndsWith("_hyper_connection.block_inject_weight", StringComparison.Ordinal) | proj is "hyper_connection_mixer.input_mix_weight_down" or "hyper_connection_mixer.input_mix_weight_up"))
+            {
+                var q4 = baseConfig.Qwen4Exp!;
+                int hcRow = q4.HyperConnectionCount * baseConfig.HiddenSize, hcLow = q4.HyperConnectionLowRank;
+                return proj switch
+                {
+                    _ when proj.EndsWith(".input_mix_weight_down", StringComparison.Ordinal) => w.InputDim == hcRow && w.OutputDim == hcLow,
+                    _ when proj.EndsWith(".input_mix_weight_up", StringComparison.Ordinal) => w.InputDim == hcLow && w.OutputDim == hcRow,
+                    _ => w.InputDim == hcRow && w.OutputDim == q4.HyperConnectionCount,
+                };
+            }
+
             // Validate the projection's input/output dimensions match the
             // base model's per-projection shape.
             switch (proj)

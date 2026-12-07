@@ -56,8 +56,9 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
     }
 
     private sealed class Wrapped(IModel inner, bool recurrent = false, bool checkpoint = false, bool adapterVerify = false,
-        CheckpointTracker? tracker = null, bool throwInVerify = false) : IModel
+        CheckpointTracker? tracker = null, bool throwInVerify = false, string? declared = null) : IModel
     {
+        public string? SpeculationBlocker => declared;
         public ModelConfig Config => inner.Config;
         public long ComputeMemoryBytes => 0;
         public bool RequiresPerSequenceState => recurrent;
@@ -241,6 +242,27 @@ public sealed class SpeculationRefusalTests : IClassFixture<TinyQwen>
         Assert.True(control.Prepared > 0, "control: without an adapter the gate is consulted");
 
         Assert.DoesNotContain("MTP ignored", Run(new Gated(_tiny.Model, hasDrafter: false), adapter));
+    }
+
+    // #2085: a model that says it cannot speculate (dense CUDA) must not, even though it returns every verify row.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TargetThatDeclaresABlocker_DoesNotSpeculate(bool lookup)
+    {
+        Assert.True(Drafted(new Wrapped(_tiny.Model), _tiny.Model, lookup) > 0, "control arm drafted nothing");
+        Assert.Equal(0, Drafted(new Wrapped(_tiny.Model, declared: "its verify rows differ from decode"), _tiny.Model, lookup));
+    }
+
+    [Fact]
+    public void DraftLoader_LoadsNothingForATargetThatDeclaresABlocker_AndSaysWhy()
+    {
+        var warnings = new List<string>();
+        var result = DraftModelLoader.LoadWith(new Wrapped(_tiny.Model, declared: "its verify rows differ from decode"), "cpu",
+            _tiny.Config, speculativeCandidates: 3, warnings.Add, _ => throw new InvalidOperationException("must not load"));
+
+        Assert.Null(result);
+        Assert.Contains("its verify rows differ from decode", Assert.Single(warnings));
     }
 
     [Fact]

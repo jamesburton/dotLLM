@@ -295,11 +295,29 @@ on all three surfaces.
 
 **When speculation is refused** (`SpeculationSupport`, draft models and prompt lookup; #2030): a recurrent target with no
 state checkpoint, a request with a LoRA adapter on a target that does not claim `IModel.SupportsSpeculativeVerifyWithAdapter` (#2143; claimed by `TransformerModel` and the Qwen3.5 dense hybrid on CPU, Vulkan and CUDA, and by the CPU qwen35moe, LFM2-MoE and Qwen4Exp hosts: their verify and replay forwards run the adapter and the base draft only costs acceptance), and a quantized KV-cache with
-an FP16 window (`--cache-window`; rows that left the window cannot be restored). Each decodes plain and says why.
+an FP16 window (`--cache-window`; rows that left the window cannot be restored), and a target that declares
+`IModel.SpeculationBlocker`, which dense CUDA does (below; with or without an adapter). Each decodes plain and says why.
+
+### Dense CUDA: off by default (#2085)
+
+`CudaTransformerModel` can return a logit row per token (up to 8), but on an RTX 3060 speculation on it changed greedy
+output in 9 of 24 arms. Every draft-model arm, and 3 of 4 prompt-lookup arms, also decoded slower than plain; treat that as
+indicative only (single runs on a host used for functional checks, not benchmarks). A trace of five diverging arms found no sign of a state bug: each flipped between two
+tokens that plain decode separates by 0.016-0.063.
+
+- Q4_K: from 512 cached tokens, one-token decode switches to dense decode v2 and verify does not. With
+  `DOTLLM_CUDA_DENSE_DECODE_V2=0`, two 700-token Q4_K draft arms matched plain.
+- Q8_0 and F16: verify rows differ from plain at every depth, including through the KV they wrote. The dequantize and
+  F16-accumulate projection path (#495) is the likely source; it has not been isolated.
+
+The flips happen at margins that small, so identity needs bit-identical rows, not closer ones. `DOTLLM_CUDA_SPECULATION=1`
+turns speculation on for development. What has to be fixed first is in #2091. Perplexity scoring still uses the multi-row
+forward.
 
 **Where the draft runs** (`DraftModelLoader`, shared by `run`, `chat` and `serve`; #2064): on the target's device (CPU, the
 same Vulkan device, or the same CUDA ordinal). It runs on the CPU, with a warning, when it is not a dense-host architecture,
-when it is an MLA model on CUDA, or when loading it on the GPU fails. A target that cannot verify drafts loads no draft at all. A draft the size of the
+when it is an MLA model on CUDA, or when loading it on the GPU fails (on CUDA this placement applies only with
+`DOTLLM_CUDA_SPECULATION=1`). A target that cannot verify drafts loads no draft at all. A draft the size of the
 target cannot be faster than plain decode, because it costs one forward per output token; use a much smaller one.
 
 Note: when a draft model is configured, `serve` uses the single-request `TextGenerator`
@@ -326,10 +344,10 @@ plain step, with no recurrent checkpoint.
   and confirms each by comparing tokens, so bucket collisions never match. Buffers are pooled and sized once to the KV
   capacity; the decode loop allocates nothing.
 - **When it engages**: greedy requests with no logprobs, no draft model and no MTP round (both take priority), on a backend
-  whose verify forward returns every row's logits (`IModel.MaxAllRowLogitsLength > 1` after `TrySetAllRowLogitsLimit`). CPU,
-  Vulkan and the dense CUDA model qualify. Dense CUDA widens to at most 8 rows, projecting each with its own in-place GEMV
-  (#2030); its Gemma forwards, its MLA models (their K/V cache cannot be rolled back), the CUDA pipeline, the CUDA hybrid
-  hosts and Mamba-3 return one row, so lookup and draft models stay off there. `serve` takes the continuous-batch scheduler offline while it is on, as for a draft model. Settings: `ServerOptions.PromptLookup`; per-request override not yet.
+  whose verify forward returns every row's logits (`IModel.MaxAllRowLogitsLength > 1` after `TrySetAllRowLogitsLimit`) and
+  that declares no `SpeculationBlocker`. CPU and Vulkan qualify. Dense CUDA is off by default (#2085, above); its Gemma
+  forwards, its MLA models (their K/V cache cannot be rolled back), the CUDA pipeline, the CUDA hybrid hosts and Mamba-3
+  return one row, so lookup and draft models stay off there even with the opt-in. `serve` takes the continuous-batch scheduler offline while it is on, as for a draft model. Settings: `ServerOptions.PromptLookup`; per-request override not yet.
 - **Stats**: `speculative_draft_tokens` / `speculative_accepted_tokens` count drafts and accepted drafts only (the round's
   bonus/correction token is the target's own); this now holds for the draft-model loop too.
 
@@ -854,6 +872,30 @@ copying it to the host-cached logits buffer (neutral), and NR = 8 (no better tha
 - What is left: the 4-row verify is still ~1.3x a decode (Q4_K FFN at 4 columns is the largest share, then the Q8_0 GDN projections), and
   the 5-row verify jumps to 156 ms, which caps K at 3.
 
+### qwen4exp MTP head on CUDA (issue #2185)
+
+The CUDA Qwen4Exp host (`CudaQwen3MoeHybridTransformerModel`, #2168) takes the separate `mtp-*.gguf` head (`Qwen4ExpMtpHeadResolver`, `--mtp-head`, the server). The head is an extra
+`DeviceLayer` of the same instance (one context / stream / cuBLAS handle): `Q4GrReadFrom`, `LaunchQ4eWrite`, `ForwardMoeBody` and `GemmLmHead` run it unchanged. New: `q4e_mtp_cat_*`,
+`q4e_mtp_to_res_*` (the `eh_proj` front) and `q4e_dense_window_attention` (dense attention over the head's own F16 K/V cells; exact below 12 000 cells, a trailing window beyond, draft-only
+since verify decides every token) in `native/kernels/qwen4exp.cu`.
+
+- **Absorb** runs per trunk chunk inside `ForwardQwen4Exp` (the chunk's residual rows are overwritten by the next chunk): K/V cells of the pairs `(R_{p-1}, token_p)` only, the chunk's last row carried to the next chunk.
+- **Rollback** is checkpoint + replay: `CheckpointRecurrentState` already covers the GDN state, each indexer's partial block and count, and the n-gram state; the replay forward carries no head state (the head already absorbed those rows). No per-row snapshot scan for qwen4exp on CUDA yet (follow-up: it would also need per-row n-gram state).
+- **Precision**: the head's pending / carry / captured / working residual rows are BF16 (F32 only in the reference arm), its K/V cells F16 (2 KiB per position on Qwen4-35B-A3B; q8_0 would save 8 MiB at an 8192-token context, not worth a kernel), scratch is the trunk's F16 scratch.
+- **Placement** of the head's ~0.8 GiB of Q8_0 routed experts: device when admitted against free memory, else the CPU leg of the trunk (`DOTLLM_MTP_HEAD_EXPERTS=auto|gpu|cpu`; a trunk without a leg that does not fit refuses by name). Draft steps are 1 row, so only the attach cost matters.
+- **LoRA**: speculation under an adapter is refused by name (the engine blocks it; the head is not adapted).
+
+**Measured (RTX 3060 12 GB, Qwen4-35B-A3B UD-Q4_K_M + Q8_0 head, `--n-cpu-moe 27`, code prompt, 64 tokens, greedy, framework 2026-12-05, one run per arm, box shared):**
+
+| arm | decode tok/s | drafted / accepted | note |
+|---|---|---|---|
+| plain (two runs) | 2.6, 3.4 (calibration rounds 217-293 ms/token) | | |
+| MTP K=2 | 3.2 | 22 / 19 (86%) | adaptive gate settled on K=1 |
+| MTP K=3 | 2.5 | 11 / 6 | rounds of 2.1-4.6 s |
+| MTP K=4 | 3.7 | 21 / 13 (62%) | |
+
+A 2-row verify (K=1) costs 380-480 ms for ~2 tokens, i.e. ~200-250 ms/token, break-even with plain decode; K >= 3 rounds cost 1.1-4.6 s because every extra row touches new CPU-leg experts. Draft steps themselves are cheap (21-29 ms). On this split MTP is therefore not a win; it is expected to pay on a card that holds all experts. llama.cpp `--spec-type draft-mtp` on the same split could not be measured reliably (llama-cli runs of 500-700 s wall reported 0.1-0.3 t/s, dominated by cold mmap paging with the head added); plain llama-bench tg128 on this split is 2.6 tok/s (`docs/COMPARISONS.md` needs-re-measure).
+
 ### qwen4exp MTP head (issue #820, CPU oracle)
 
 Qwen3.8-Flash-Next (`qwen4exp`) ships its MTP head as a **separate 49-block GGUF** (`mtp-Qwen3.8-Flash-Next-Q8_0.gguf`, 4.1 GB: `blk.48.*`
@@ -1326,6 +1368,26 @@ Result (same session, clean block): K=2 1.21 / 1.38 / 1.30 / 1.22x over plain (b
 K=2 51.6-58.8 (its best K; K=3 45.9-53.8). K=3 is worse here. Greedy MTP text equals plain 1-row text on 0/4 prompts at 128 tokens: the verify rows still
 differ from 1-row rows in the row-count-specialised projection / MoE / attention kernels (`rowident`: argmax equal 100 / 94 / 100 % for rows 0-2, every row
 diverges at layer 0); see #909. Sampled MTP stays exact speculative sampling.
+
+### Vulkan qwen4exp default K and first-use rounds (issue #2239)
+
+Strix Halo, Vulkan, Qwen4-35B-A3B UD-Q4_K_M + `mtp-Qwen4-35B-A3B-Q8_0.gguf`, shipped CLI (`dotllm run --device vulkan --mtp-head ...`), one process per run, 4 prompts, greedy, plain 44.5-45.8 tok/s.
+`DOTLLM_MTP_TRACE_ROUNDS=1` prints one line per round (K, tokens, draft / verify / round ms, acceptance per position and cost per K as the model sees them). `DOTLLM_MTP_K=n` forces K (the CLI cannot express K=3: it equals the library default, which a model's preferred K replaces).
+
+| fixed K, 128 tokens, warm, 3 runs | p0 | p1 | p2 | p3 | mean vs plain |
+|---|---|---|---|---|---|
+| K=1 | 57.6 | 58.5 | 61.1 | 58.2 | 1.30 |
+| K=2 | 53.4 | 59.5 | 62.2 | 60.6 | 1.30 |
+| K=3 | 40.6 | 53.9 | 50.2 | 51.1 | 1.08 |
+| K=4 | 36.6 | 47.9 | 45.5 | 49.2 | 0.99 |
+
+Round cost (median ms): 1 row (plain) 23.1; K=1 (2 rows) 31.4 = draft 3.4 + verify 27.9; K=2 37.9 = 6.7 + 31.1; K=3 47.4 = 9.9 + 37.5; K=4 53.9 = 13.5 + 40.3. Conditional acceptance by draft position 0.86 / 0.60 / 0.28 / ~0.1:
+the third position adds about 9.5 ms to a round for 0.1 expected tokens, so K=3 and K=4 lose. Hence `MtpPreferredDraftTokens` = 2 on the Vulkan qwen4exp model (the CPU model keeps 4: no data).
+
+**Why the old default lost on a fresh process.** The first round at each verify row count costs 250-330 ms (a 2-row, 3-row, 5-row first use; against 31-54 ms warm) on a cold pipeline cache (first run from a new install path). `MtpCostModel` recorded
+those as costs, so K=1 and K=2 looked 5-8x too slow and were never chosen again (cost[2] = 299 ms from one sample), and the fall-back window (12 tokens) read 76 ms/token against a real 33 and dropped MTP after 8 rounds. Fix: the first round at a draft
+length that takes more than `FirstUseFactor` (2x) its predicted time is not a cost sample (one drop per K), is kept out of the fall-back window, and an unseen K is only explored with at least `ExploreUnseenMinRemaining` (192) tokens left.
+Fresh-path default vs plain, 128 tokens, 3 runs per prompt: old 0.84x (min 0.80), new 1.11x (min 1.07). Warm: old 1.25x, new 1.21-1.24x (K=2 cap; 512 tokens 1.26x against old 1.18x and fixed K=2 1.27x).
 
 ### LiLiCorr drafter for Nemotron-3.5 Bolt (issue #1237)
 

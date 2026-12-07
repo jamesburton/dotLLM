@@ -18,6 +18,7 @@ public static class SpeculationSupport
     public static string? TargetBlocker(IModel target)
     {
         ArgumentNullException.ThrowIfNull(target);
+        if (target.SpeculationBlocker is { } declared) return declared;
         return target.RequiresPerSequenceState && !target.SupportsRecurrentStateCheckpoint
             ? $"{target.GetType().Name} keeps sequence state it cannot checkpoint, so a rejected draft could not be undone"
             : null;
