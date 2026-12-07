@@ -13,6 +13,7 @@ using DotLLM.Engine.Constraints;
 using DotLLM.Engine.KvCache;
 using DotLLM.Engine.PromptCache;
 using DotLLM.Engine.Samplers;
+using DotLLM.Engine.Speculation;
 using DotLLM.Engine.Samplers.StopConditions;
 using DotLLM.Engine.Strategies;
 using DotLLM.Telemetry;
@@ -34,6 +35,7 @@ public sealed partial class TextGenerator
     private readonly PrefixTrieManager? _prefixTrieManager;
     private readonly IModel? _draftModel;
     private readonly PromptLookupOptions? _promptLookup;
+    private readonly HybridDraftOptions? _hybridDrafts;   // #2290: grammar-forced + suffix-automaton drafts, mixed with the MTP head per round
     private readonly Func<ModelConfig, int, Core.Attention.IKvCache>? _draftKvCacheFactory;
     private readonly int _speculativeCandidates;
     private bool _warnedDraftUnsupported;
@@ -272,6 +274,9 @@ public sealed partial class TextGenerator
     /// <param name="promptLookup">Enables prompt-lookup (n-gram) speculative decoding (issue #1293) with these settings: drafts are
     /// copied from earlier context and verified by <paramref name="model"/>, so greedy output is unchanged. Engages only when no
     /// draft model and no MTP round runs, decoding is effectively greedy and logprobs are not requested. Null (default) = off.</param>
+    /// <param name="hybridDrafts">Grammar-forced and suffix-automaton draft sources (issue #2290); null (default) reads <c>DOTLLM_SPEC_FORCED</c> /
+    /// <c>DOTLLM_SPEC_SAM</c>, and both off means no change. They run inside the MTP round (replacing the head's draft when they have one) or, with no MTP round, in a
+    /// greedy verify loop like prompt lookup; both verify every draft with the target, adapter included.</param>
     /// <param name="prefixCacheHeadroomTokens">Extra positions a KV-cache that will be handed to <paramref name="prefixCache"/> is allocated
     /// with, so the next (longer) turn of the same conversation still fits it and reuses its prefix instead of missing on size
     /// (issue #1591). Device caches cannot grow in place, so this is the only slack; 0 (default) allocates exactly prompt + max tokens.</param>
@@ -289,8 +294,10 @@ public sealed partial class TextGenerator
                           bool recurrentPrefixCache = false,
                           RecurrentPrefixCacheOptions? recurrentPrefixCacheOptions = null,
                           PromptLookupOptions? promptLookup = null,
-                          int prefixCacheHeadroomTokens = 0)
+                          int prefixCacheHeadroomTokens = 0,
+                          HybridDraftOptions? hybridDrafts = null)
     {
+        _hybridDrafts = hybridDrafts ?? HybridDraftOptions.FromEnvironment();
         ArgumentOutOfRangeException.ThrowIfNegative(prefixCacheHeadroomTokens);
         _prefixCacheHeadroomTokens = prefixCacheHeadroomTokens;
         promptLookup?.Validate();
@@ -508,7 +515,7 @@ public sealed partial class TextGenerator
             && (mtpGate?.ShouldUseMtp(maxTokens) ?? true);
         TraceGate(mtpGate, pipeline.IsStochastic, useMtp, captureLogprobs, cachedTokenCount);
         if (useMtp)
-            _model.TrySetAllRowLogitsLimit(_mtpCandidates + 1);
+            _model.TrySetAllRowLogitsLimit(Math.Max(_mtpCandidates, HybridWindow) + 1);
         bool useHybrid = _hybridStrategy is not null
             && _hybridStrategy.ShouldRunHybrid(promptLen)
             && cachedTokenCount == 0
@@ -778,9 +785,12 @@ public sealed partial class TextGenerator
                 var specDecoder = new SpeculativeDecoder(
                     greedy: true, seed: options.Seed);
                 Core.Attention.IKvCache? draftKvCache = useDraftSpec ? AllocateDraftKvCache(cacheSize) : null;
-                PromptLookupDrafter? lookup = useLookupSpec ? CreatePromptLookupDrafter(promptIds, generatedIds, cacheSize) : null;
-                int specK = Math.Min(lookup is null ? _speculativeCandidates : _promptLookup!.DraftTokens, _model.MaxAllRowLogitsLength - 1);
+                // #2290: with the forced / suffix sources on they replace the n-gram index as the lookup draft source.
+                HybridDraftPlanner? planner = useLookupSpec ? CreateHybridPlanner(promptIds, generatedIds) : null;
+                PromptLookupDrafter? lookup = useLookupSpec && planner is null ? CreatePromptLookupDrafter(promptIds, generatedIds, cacheSize) : null;
+                int specK = Math.Min(planner is not null ? HybridWindow : lookup is null ? _speculativeCandidates : _promptLookup!.DraftTokens, _model.MaxAllRowLogitsLength - 1);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(specK + 1);
+                int[] plannedBuffer = planner is null ? [] : ArrayPool<int>.Shared.Rent(specK + 1);
                 try
                 {
                     // Prefill draft model with prompt
@@ -798,7 +808,13 @@ public sealed partial class TextGenerator
                         int remaining = maxTokens - step;
                         int k = Math.Min(specK, remaining);
 
-                        var result = lookup is not null
+                        int planN = 0; DraftSource planSrc = DraftSource.None;
+                        if (planner is not null)
+                            planN = planner.Plan(constraint, k, plannedBuffer, out planSrc);
+
+                        var result = planner is not null
+                            ? specDecoder.PlannedAndVerify(_model, kvCache, plannedBuffer.AsSpan(0, planN), generatedIds[^1], constraint, pos, vocabSize, specBuffer, adapter)
+                            : lookup is not null
                             ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, k, specBuffer, adapter)
                             : specDecoder.DraftAndVerify(
                                 _model, _draftModel!, kvCache, draftKvCache!,
@@ -807,6 +823,11 @@ public sealed partial class TextGenerator
 
                         if (result.AcceptedCount == 0) break;
 
+                        if (planner is not null)
+                        {
+                            planner.Record(planSrc, result.DraftedCount, Math.Max(result.AcceptedCount - 1, 0));
+                            if (MtpAdaptiveGate.TraceEnabled && (planner.ForcedRounds + planner.SuffixRounds) % 16 == 0) Console.Error.WriteLine(planner.Describe());
+                        }
                         decodeTicks += result.DraftTicks + result.VerifyTicks;
                         specDrafted += result.DraftedCount;
                         specSteps++;
@@ -819,6 +840,7 @@ public sealed partial class TextGenerator
                             int tokenId = specBuffer[i];
                             generatedIds.Add(tokenId);
                             lookup?.Append(tokenId);
+                            planner?.Append(tokenId);
                             detok.Append(tokenId);
 
                             ReadOnlySpan<char> specTail = detok.GetTailView(stopTailSize, stopScratch);
@@ -858,6 +880,7 @@ public sealed partial class TextGenerator
                 {
                     draftKvCache?.Dispose();
                     lookup?.Dispose();
+                    if (planner is not null) ArrayPool<int>.Shared.Return(plannedBuffer);
                     ArrayPool<int>.Shared.Return(specBuffer);
                 }
             }
@@ -867,7 +890,10 @@ public sealed partial class TextGenerator
                 //    lightweight head drafts candidates from its own hidden state — no second
                 //    model, no second full-model KV-cache, just the model's own IMtpState. ──
                 var mtpDecoder = new MtpSpeculativeDecoder();
-                int[] specBuffer = ArrayPool<int>.Shared.Rent(_mtpCandidates + 1);
+                HybridDraftPlanner? hybrid = CreateHybridPlanner(promptIds, generatedIds);
+                int extWindow = HybridWindow;
+                int[] extBuffer = hybrid is null ? [] : ArrayPool<int>.Shared.Rent(extWindow);
+                int[] specBuffer = ArrayPool<int>.Shared.Rent(Math.Max(_mtpCandidates, extWindow) + 1);
                 var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG) : null;
                 try
                 {
@@ -885,10 +911,15 @@ public sealed partial class TextGenerator
                         int remaining = maxTokens - step;
                         int k = mtpCtl?.NextK(remaining) ?? Math.Min(_mtpCandidates, remaining);
 
+                        // #2290: a constraint-forced run or a suffix-automaton continuation replaces the head's draft for this round.
+                        int extN = 0; DraftSource extSrc = DraftSource.None;
+                        if (hybrid is not null && k > 0)
+                            extN = hybrid.Plan(constraint, Math.Min(extWindow, remaining), extBuffer, out extSrc);
+
                         var result = mtpDecoder.DraftAndVerify(
                             _model, kvCache, mtpState!,
                             pipeline, generatedIds, constraint,
-                            pos, vocabSize, k, specBuffer, allowZeroDraft: true, adapter: adapter);
+                            pos, vocabSize, extN > 0 ? extN : k, specBuffer, allowZeroDraft: true, adapter: adapter, externalDrafts: extBuffer.AsSpan(0, extN));
 
                         if (result.AcceptedCount == 0) break;
 
@@ -896,12 +927,21 @@ public sealed partial class TextGenerator
                         decodeTicks += result.RoundTicks;
                         // Zero-draft calibration rounds are plain decode steps: they stay out of the MTP segment, so the end-of-request record
                         // hands them to the gate as the plain sample.
-                        if (result.DraftedCount > 0)
+                        // Rounds drafted by the forced / suffix sources stay out of the head's gate and K statistics: they say nothing about the head.
+                        if (extN > 0)
                         {
-                            mtpTicks += result.RoundTicks;
-                            mtpTokens += result.AcceptedCount;
+                            hybrid!.Record(extSrc, result.DraftedCount, Math.Max(result.AcceptedCount - 1, 0));
+                            if (MtpAdaptiveGate.TraceEnabled && (hybrid.ForcedRounds + hybrid.SuffixRounds) % 16 == 0) Console.Error.WriteLine(hybrid.Describe());
                         }
-                        mtpCtl?.Record(result.DraftedCount, result.AcceptedCount, result.RoundTicks * 1000.0 / Stopwatch.Frequency, result.DraftTicks * 1000.0 / Stopwatch.Frequency, result.VerifyTicks * 1000.0 / Stopwatch.Frequency);
+                        else
+                        {
+                            if (result.DraftedCount > 0)
+                            {
+                                mtpTicks += result.RoundTicks;
+                                mtpTokens += result.AcceptedCount;
+                            }
+                            mtpCtl?.Record(result.DraftedCount, result.AcceptedCount, result.RoundTicks * 1000.0 / Stopwatch.Frequency, result.DraftTicks * 1000.0 / Stopwatch.Frequency, result.VerifyTicks * 1000.0 / Stopwatch.Frequency);
+                        }
                         specDrafted += result.DraftedCount;
                         specSteps++;
 
@@ -911,6 +951,7 @@ public sealed partial class TextGenerator
                         {
                             int tokenId = specBuffer[i];
                             generatedIds.Add(tokenId);
+                            hybrid?.Append(tokenId);
                             detok.Append(tokenId);
 
                             // The MTP loop postdates #296, so it never received that PR's
@@ -952,6 +993,7 @@ public sealed partial class TextGenerator
                 finally
                 {
                     ArrayPool<int>.Shared.Return(specBuffer);
+                    if (hybrid is not null) ArrayPool<int>.Shared.Return(extBuffer);
                 }
             }
 
@@ -1141,7 +1183,7 @@ public sealed partial class TextGenerator
             && (mtpGate?.ShouldUseMtp(maxTokens) ?? true);
         TraceGate(mtpGate, pipeline.IsStochastic, useMtp, captureLogprobs, cachedTokenCount);
         if (useMtp)
-            _model.TrySetAllRowLogitsLimit(_mtpCandidates + 1);
+            _model.TrySetAllRowLogitsLimit(Math.Max(_mtpCandidates, HybridWindow) + 1);
         bool useHybrid = _hybridStrategy is not null
             && _hybridStrategy.ShouldRunHybrid(promptLen)
             && cachedTokenCount == 0
@@ -1336,9 +1378,12 @@ public sealed partial class TextGenerator
                 var specDecoder = new SpeculativeDecoder(
                     greedy: true, seed: options.Seed);
                 Core.Attention.IKvCache? draftKvCache = useDraftSpec ? AllocateDraftKvCache(cacheSize) : null;
-                PromptLookupDrafter? lookup = useLookupSpec ? CreatePromptLookupDrafter(promptIds, generatedIds, cacheSize) : null;
-                int specK = Math.Min(lookup is null ? _speculativeCandidates : _promptLookup!.DraftTokens, _model.MaxAllRowLogitsLength - 1);
+                // #2290: with the forced / suffix sources on they replace the n-gram index as the lookup draft source.
+                HybridDraftPlanner? planner = useLookupSpec ? CreateHybridPlanner(promptIds, generatedIds) : null;
+                PromptLookupDrafter? lookup = useLookupSpec && planner is null ? CreatePromptLookupDrafter(promptIds, generatedIds, cacheSize) : null;
+                int specK = Math.Min(planner is not null ? HybridWindow : lookup is null ? _speculativeCandidates : _promptLookup!.DraftTokens, _model.MaxAllRowLogitsLength - 1);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(specK + 1);
+                int[] plannedBuffer = planner is null ? [] : ArrayPool<int>.Shared.Rent(specK + 1);
                 try
                 {
                     if (draftKvCache is not null)
@@ -1355,7 +1400,13 @@ public sealed partial class TextGenerator
                         int remaining = maxTokens - step;
                         int kk = Math.Min(specK, remaining);
 
-                        var result = lookup is not null
+                        int planN = 0; DraftSource planSrc = DraftSource.None;
+                        if (planner is not null)
+                            planN = planner.Plan(constraint, kk, plannedBuffer, out planSrc);
+
+                        var result = planner is not null
+                            ? specDecoder.PlannedAndVerify(_model, kvCache, plannedBuffer.AsSpan(0, planN), generatedIds[^1], constraint, pos, vocabSize, specBuffer, adapter)
+                            : lookup is not null
                             ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, kk, specBuffer, adapter)
                             : specDecoder.DraftAndVerify(
                                 _model, _draftModel!, kvCache, draftKvCache!,
@@ -1364,6 +1415,11 @@ public sealed partial class TextGenerator
 
                         if (result.AcceptedCount == 0) break;
 
+                        if (planner is not null)
+                        {
+                            planner.Record(planSrc, result.DraftedCount, Math.Max(result.AcceptedCount - 1, 0));
+                            if (MtpAdaptiveGate.TraceEnabled && (planner.ForcedRounds + planner.SuffixRounds) % 16 == 0) Console.Error.WriteLine(planner.Describe());
+                        }
                         decodeTicks += result.DraftTicks + result.VerifyTicks;
                         specDrafted += result.DraftedCount;
                         specSteps++;
@@ -1376,6 +1432,7 @@ public sealed partial class TextGenerator
                             int tokenId = specBuffer[i];
                             generatedIds.Add(tokenId);
                             lookup?.Append(tokenId);
+                            planner?.Append(tokenId);
                             detok.Append(tokenId);
 
                             stopResult = CheckStopConditions(stopConditions, tokenId, generatedIds,
@@ -1429,6 +1486,7 @@ public sealed partial class TextGenerator
                 {
                     draftKvCache?.Dispose();
                     lookup?.Dispose();
+                    if (planner is not null) ArrayPool<int>.Shared.Return(plannedBuffer);
                     ArrayPool<int>.Shared.Return(specBuffer);
                 }
             }
@@ -1436,7 +1494,10 @@ public sealed partial class TextGenerator
             {
                 // ── MTP self-speculative decode loop (issue #253) — streaming variant. ──
                 var mtpDecoder = new MtpSpeculativeDecoder();
-                int[] specBuffer = ArrayPool<int>.Shared.Rent(_mtpCandidates + 1);
+                HybridDraftPlanner? hybrid = CreateHybridPlanner(promptIds, generatedIds);
+                int extWindow = HybridWindow;
+                int[] extBuffer = hybrid is null ? [] : ArrayPool<int>.Shared.Rent(extWindow);
+                int[] specBuffer = ArrayPool<int>.Shared.Rent(Math.Max(_mtpCandidates, extWindow) + 1);
                 var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG) : null;
                 try
                 {
@@ -1454,22 +1515,36 @@ public sealed partial class TextGenerator
                         int remaining = maxTokens - step;
                         int kk = mtpCtl?.NextK(remaining) ?? Math.Min(_mtpCandidates, remaining);
 
+                        // #2290: a constraint-forced run or a suffix-automaton continuation replaces the head's draft for this round.
+                        int extN = 0; DraftSource extSrc = DraftSource.None;
+                        if (hybrid is not null && kk > 0)
+                            extN = hybrid.Plan(constraint, Math.Min(extWindow, remaining), extBuffer, out extSrc);
+
                         var result = mtpDecoder.DraftAndVerify(
                             _model, kvCache, mtpState!,
                             pipeline, generatedIds, constraint,
-                            pos, vocabSize, kk, specBuffer, allowZeroDraft: true, adapter: adapter);
+                            pos, vocabSize, extN > 0 ? extN : kk, specBuffer, allowZeroDraft: true, adapter: adapter, externalDrafts: extBuffer.AsSpan(0, extN));
 
                         if (result.AcceptedCount == 0) break;
 
                         decodeTicks += result.RoundTicks;
                         // Zero-draft calibration rounds are plain decode steps: they stay out of the MTP segment, so the end-of-request record
                         // hands them to the gate as the plain sample.
-                        if (result.DraftedCount > 0)
+                        // Rounds drafted by the forced / suffix sources stay out of the head's gate and K statistics: they say nothing about the head.
+                        if (extN > 0)
                         {
-                            mtpTicks += result.RoundTicks;
-                            mtpTokens += result.AcceptedCount;
+                            hybrid!.Record(extSrc, result.DraftedCount, Math.Max(result.AcceptedCount - 1, 0));
+                            if (MtpAdaptiveGate.TraceEnabled && (hybrid.ForcedRounds + hybrid.SuffixRounds) % 16 == 0) Console.Error.WriteLine(hybrid.Describe());
                         }
-                        mtpCtl?.Record(result.DraftedCount, result.AcceptedCount, result.RoundTicks * 1000.0 / Stopwatch.Frequency, result.DraftTicks * 1000.0 / Stopwatch.Frequency, result.VerifyTicks * 1000.0 / Stopwatch.Frequency);
+                        else
+                        {
+                            if (result.DraftedCount > 0)
+                            {
+                                mtpTicks += result.RoundTicks;
+                                mtpTokens += result.AcceptedCount;
+                            }
+                            mtpCtl?.Record(result.DraftedCount, result.AcceptedCount, result.RoundTicks * 1000.0 / Stopwatch.Frequency, result.DraftTicks * 1000.0 / Stopwatch.Frequency, result.VerifyTicks * 1000.0 / Stopwatch.Frequency);
+                        }
                         specDrafted += result.DraftedCount;
                         specSteps++;
 
@@ -1479,6 +1554,7 @@ public sealed partial class TextGenerator
                         {
                             int tokenId = specBuffer[i];
                             generatedIds.Add(tokenId);
+                            hybrid?.Append(tokenId);
                             detok.Append(tokenId);
 
                             stopResult = CheckStopConditions(stopConditions, tokenId, generatedIds,
@@ -1531,6 +1607,7 @@ public sealed partial class TextGenerator
                 finally
                 {
                     ArrayPool<int>.Shared.Return(specBuffer);
+                    if (hybrid is not null) ArrayPool<int>.Shared.Return(extBuffer);
                 }
             }
 
@@ -2008,11 +2085,24 @@ public sealed partial class TextGenerator
     private bool UsePromptLookup(bool useDraftSpec, bool useMtp, bool captureLogprobs, DotLLM.Core.Configuration.InferenceOptions options,
         Core.Attention.IKvCache kvCache, ILoraAdapter? adapter)
     {
-        if (_promptLookup is null || useDraftSpec || useMtp || captureLogprobs || !IsEffectivelyGreedy(options)
-            || SpeculationBlocked("prompt lookup", kvCache, adapter))
+        if ((_promptLookup is null && _hybridDrafts is null) || useDraftSpec || useMtp || captureLogprobs || !IsEffectivelyGreedy(options)
+            || SpeculationBlocked(_hybridDrafts is null ? "prompt lookup" : "forced/suffix drafting", kvCache, adapter))
             return false;
-        _model.TrySetAllRowLogitsLimit(_promptLookup.DraftTokens + 1);
+        _model.TrySetAllRowLogitsLimit((_hybridDrafts is null ? _promptLookup!.DraftTokens : HybridWindow) + 1);
         return _model.MaxAllRowLogitsLength > 1;
+    }
+
+    /// <summary>Most drafts per round the forced / suffix sources propose: the configured window, else the MTP depth K.</summary>
+    private int HybridWindow
+        => _hybridDrafts is null ? 0 : Math.Clamp(_hybridDrafts.WindowTokens > 0 ? _hybridDrafts.WindowTokens : Math.Max(_mtpCandidates, 1), 1, HybridDraftOptions.MaxWindow);
+
+    /// <summary>Builds the request's forced / suffix draft planner (issue #2290), or null when neither source is on.</summary>
+    private HybridDraftPlanner? CreateHybridPlanner(int[] promptIds, List<int> generatedIds)
+    {
+        if (_hybridDrafts is null) return null;
+        var stops = new List<int> { _tokenizer.EosTokenId };
+        foreach (int id in _tokenizer.ExtraEndOfGenerationTokenIds) stops.Add(id);
+        return new HybridDraftPlanner(_hybridDrafts, promptIds, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(generatedIds), stops.ToArray());
     }
 
     /// <summary>Builds the request's n-gram index.</summary>
