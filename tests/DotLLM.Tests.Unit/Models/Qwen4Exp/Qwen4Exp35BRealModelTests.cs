@@ -277,51 +277,6 @@ public sealed class Qwen4Exp35BRealModelTests
 
     [SkippableTheory]
     [Trait("Category", "GPU")]
-    [InlineData(false, 1)]
-    [InlineData(false, 32)]
-    [InlineData(true, 1)]
-    [InlineData(true, 32)]
-    public void Vulkan_PleDevice_ForwardSmoke(bool dev, int rows)
-    {
-        SkipUnlessReady("wiki-c256.kld", gpu: true);
-        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
-        using var ggufFile = GgufFile.Open(FindGguf()!);
-        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
-        bool prior = VulkanQwen4ExpTransformerModel.PleDevice;
-        VulkanQwen4ExpTransformerModel.PleDevice = true;
-        try
-        {
-            using var device = VulkanDevice.Create();
-            using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
-            VulkanQwen4ExpTransformerModel.PleDevice = dev;
-            var kld = Inkling2RealModelTests.LoadKlRef(Path.Combine(OracleDir, "wiki-c256.kld"))!;
-            Assert.True(vk.TrySetAllRowLogitsLimit(rows), "all-row logits");
-            vk.ResetSequenceState();
-            var ids = kld.Tokens.AsSpan(0, rows).ToArray();
-            _output.WriteLine("forward start");
-            using var t = vk.Forward(ids, Enumerable.Range(0, rows).ToArray(), -1);
-            _output.WriteLine($"forward done; device forwards {vk.PleDeviceForwards}; logits shape [{t.Shape[0]}, {t.Shape[1]}]");
-            Console.Error.WriteLine($"[smoke] shape {t.Shape[0]}x{t.Shape[1]}");
-            var r = Rows(t, Math.Min(rows, t.Shape[0]), cfg.VocabSize);
-            Console.Error.WriteLine($"[smoke] rows read {r.Length}");
-            if (rows == 32)
-            {
-                var sc = Score((ids2, at) =>
-                {
-                    if (at == 0) vk.ResetSequenceState();
-                    Console.Error.WriteLine($"[smoke] score fwd at={at}");
-                    using var tt = vk.Forward(ids2, Enumerable.Range(at, ids2.Length).ToArray(), -1);
-                    Console.Error.WriteLine("[smoke] score fwd done");
-                    return Rows(tt, ids2.Length, cfg.VocabSize);
-                }, cfg.VocabSize, "wiki-c256.kld", 1, 32);
-                Console.Error.WriteLine($"[smoke] score KL {sc.MeanKl}");
-            }
-        }
-        finally { VulkanQwen4ExpTransformerModel.PleDevice = prior; }
-    }
-
-    [SkippableTheory]
-    [Trait("Category", "GPU")]
     [InlineData("wiki-c256.kld", int.MaxValue, 32)]
     [InlineData("wiki-c256.kld", 2, 1)]
     [InlineData("wiki-c256.kld", 2, 3)]
@@ -339,7 +294,7 @@ public sealed class Qwen4Exp35BRealModelTests
             using var device = VulkanDevice.Create();
             using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
             Assert.True(vk.PleDeviceResident, "the n-gram table did not go to the device");
-            Assert.True(vk.TrySetAllRowLogitsLimit(sub), "all-row logits of a sub-chunk");
+            Assert.True(vk.TrySetAllRowLogitsLimit(Math.Max(sub, 32)), "all-row logits of a sub-chunk (the unscored first half of a decode / verify run is prefilled in 32-row calls)");
             KlScore Arm(bool dev, out long devForwards)
             {
                 VulkanQwen4ExpTransformerModel.PleDevice = dev;
@@ -347,7 +302,6 @@ public sealed class Qwen4Exp35BRealModelTests
                 var sc = Score((ids, at) =>
                 {
                     if (at == 0) vk.ResetSequenceState();
-                    if (Environment.GetEnvironmentVariable("DOTLLM_TRACE_FWD") is { Length: > 1 } tf) File.AppendAllText(tf, $"dev={dev} at={at} n={ids.Length}" + Environment.NewLine);
                     using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
                     return Rows(t, ids.Length, cfg.VocabSize);
                 }, cfg.VocabSize, file, chunks, sub, prefillSub: sub == 1 || sub == 3 ? 32 : 0);
